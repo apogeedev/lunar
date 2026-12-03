@@ -1,0 +1,39 @@
+project:
+  name: lunar
+default_agent: codex-luna
+ask_user_email: true
+dispatch:
+  max-active: 3
+agents:
+  - name: opencode-glm
+    model: openrouter/z-ai/glm-5.3
+    permission_mode: yolo
+    reviewer: codex
+  - name: opencode-glm-flash
+    model: openrouter/z-ai/glm-5.3-flash
+    permission_mode: yolo
+    reviewer: codex
+  - name: codex-luna
+    model: gpt-6-luna
+    effort: high
+    reviewer: codex-director
+llm:
+  base-url: http://localhost:8083
+  model: gemma-4-e2b-qat
+  manage-server: true
+  models-dir: ~/local-llm/models
+  hf-repo: unsloth/gemma-4-E2B-it-qat-GGUF
+  model-file: gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
+  draft-model-file: mtp-gemma-4-E2B-it.gguf
+  ctx-size: 131072
+  min-ram-gb: 10
+  server-binary: llama-server
+  server-args:
+    - --temp
+    - "1.0"
+    - --top-p
+    - "0.95"
+    - --min-p
+    - "0.01"
+    - --top-k
+    - "64"

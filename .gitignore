@@ -1,0 +1,10 @@
+# Local orchestration state and machine-specific hooks
+/.bdd/
+/.claude/settings.json
+/.claude/settings.local.json
+
+# Local environment and OS files
+.env
+.env.*
+!.env.example
+.DS_Store

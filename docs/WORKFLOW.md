@@ -1,0 +1,31 @@
+# lunar workflow
+
+The Director creates scoped work with explicit `role:<name>` and
+`runtime:<name>` labels. Available roles are director, programmer, it, and qa.
+The default worker runtime is `codex-luna`; `opencode-glm` and
+`opencode-glm-flash` are also configured, using GLM-5.3 and GLM-5.3 Flash
+through OpenRouter.
+Use blocking parents for real prerequisites and `blocked` or `deferred` for
+intentional holds. Do not create placeholder work to test the dispatcher.
+
+1. The daemon claims a ready card and starts its agent in a dedicated worktree.
+2. The implementer works only in that worktree, verifies the change, commits it,
+   and records useful handoff context with `bdd note <card-id> "..."`.
+3. The implementer submits with
+   `bdd update <card-id> --status awaiting_review`.
+4. The daemon creates or reopens the linked review card and dispatches the
+   configured reviewer. The reviewer records actionable feedback with `bdd note`
+   and applies exactly one verdict: `bdd label add <review-id> review-approved`
+   or `bdd label add <review-id> review-changes-needed`.
+5. The daemon consumes the verdict and either resumes implementation or
+   fast-forwards the change into local `main` and closes the cards.
+
+Implementers and reviewers never claim or close cards, create or reopen review
+cards, review their own implementation, merge, or push. Review rounds are owned
+by the daemon; do not add round labels or legacy lifecycle labels. Self-test
+cards labeled `orcha-selftest` use the same submission command and are approved
+automatically without a review card.
+
+Keep communication and handoff context in bdd. Use `bdd human` only after
+exhausting recovery and recording the blocker. Publishing and remote setup
+require a separate operator decision.
