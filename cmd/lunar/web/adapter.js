@@ -28,3 +28,17 @@ export async function createProject(name) {
 export async function deleteProject(slug) {
   await request(`/api/projects/${encodeURIComponent(slug)}`, { method: "DELETE" });
 }
+
+export async function createCard(project, prompt) {
+  const response = await request("/api/cards", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project, prompt }),
+  });
+  return response.json();
+}
+
+// Resolves to a card with its projectName and columnName.
+export async function loadCard(id) {
+  return (await request(`/api/cards/${encodeURIComponent(id)}`)).json();
+}

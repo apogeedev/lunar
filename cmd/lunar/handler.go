@@ -11,8 +11,12 @@ import (
 	"lunar/internal/board"
 )
 
-// maxRequestBytes bounds a request body.
-const maxRequestBytes = 4 << 10
+// maxRequestBytes bounds a request body, and maxCardBytes that of a new card,
+// which carries a whole prompt.
+const (
+	maxRequestBytes = 4 << 10
+	maxCardBytes    = 1 << 20
+)
 
 // newHandler serves the embedded web assets, with the Overview at "/", and the
 // board API under /api/. Requests must name a loopback host, and cross-origin
@@ -54,6 +58,32 @@ func newHandler(store *board.Store) (http.Handler, error) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("POST /api/cards", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Project string `json:"project"`
+			Prompt  string `json:"prompt"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCardBytes)).Decode(&in); err != nil {
+			writeError(w, board.ErrInvalid)
+			return
+		}
+		// A blank prompt gives a blank title, which CreateCard refuses.
+		card, err := store.CreateCard(r.Context(), in.Project, board.Title(in.Prompt), in.Prompt)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, card)
+	})
+	mux.HandleFunc("GET /api/cards/{id}", func(w http.ResponseWriter, r *http.Request) {
+		card, err := store.Card(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, card)
 	})
 
 	protected := http.NewCrossOriginProtection().Handler(mux)
@@ -98,6 +128,8 @@ func writeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, board.ErrInvalid):
 		status, code = http.StatusBadRequest, "invalid"
+	case errors.Is(err, board.ErrCardNotFound):
+		status, code = http.StatusNotFound, "card_not_found"
 	case errors.Is(err, board.ErrProjectNotFound):
 		status, code = http.StatusNotFound, "project_not_found"
 	case errors.Is(err, board.ErrProjectOccupied):

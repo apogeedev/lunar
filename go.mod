@@ -3,6 +3,7 @@ module lunar
 go 1.26.5
 
 require (
+	github.com/rivo/uniseg v0.4.7
 	github.com/viq111/bdd v1.1.1
 	modernc.org/sqlite v1.53.0
 )

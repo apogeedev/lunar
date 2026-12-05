@@ -3,6 +3,7 @@ package board
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -86,6 +87,32 @@ type Card struct {
 	Title       string `json:"title"`
 	Description string `json:"description"`
 	Archived    bool   `json:"archived"`
+}
+
+// CardDetail is a visible card with the display names of its lane and column.
+type CardDetail struct {
+	Card
+	ProjectName string `json:"projectName"`
+	ColumnName  string `json:"columnName"`
+}
+
+// Card returns the card with id if the board shows it, and ErrCardNotFound
+// otherwise.
+func (s *Store) Card(ctx context.Context, id string) (CardDetail, error) {
+	b, err := s.Read(ctx)
+	if err != nil {
+		return CardDetail{}, err
+	}
+	for _, lane := range b.Lanes {
+		for _, cell := range lane.Cells {
+			for _, card := range cell.Cards {
+				if card.ID == id {
+					return CardDetail{Card: card, ProjectName: lane.Name, ColumnName: columnNames[cell.Column]}, nil
+				}
+			}
+		}
+	}
+	return CardDetail{}, fmt.Errorf("card %q: %w", id, ErrCardNotFound)
 }
 
 // Read returns the current board. Archived cards and cards of hidden projects

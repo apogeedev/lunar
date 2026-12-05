@@ -168,6 +168,7 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 .empty-cell { position: relative; color: var(--muted); text-align: center; }
 
 .card {
+  position: relative;
   padding: 9px 11px 12px;
   background: var(--card);
   border: 1px solid var(--line);
@@ -185,6 +186,11 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 
 .card-id { min-width: 0; color: var(--muted); }
 .card h3 { font-size: 13px; font-weight: 600; }
+.card:hover { border-color: var(--muted); }
+.card-open { width: 100%; padding: 0; background: none; border: 0; text-align: left; font-weight: inherit; overflow-wrap: anywhere; }
+.card-open::after { content: ""; position: absolute; inset: 0; border-radius: 7px; }
+.card-open:focus-visible { outline: none; }
+.card-open:focus-visible::after { outline: 2px solid var(--work); outline-offset: 1px; }
 
 /* The matrix can be wider than the screen, so the empty state takes the visible
    width of the board and stays there while the column headers scroll. */
@@ -196,7 +202,7 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 .add-project { padding: 10px 12px; }
 .empty-state .add-project { text-align: center; }
 
-button, input {
+button, input, textarea {
   padding: 6px 14px;
   background: var(--card);
   border: 1px solid var(--line);
@@ -208,7 +214,8 @@ button, input {
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: 0.6; }
 
-.add-project button.add { border: 1px dashed var(--muted); color: var(--muted); }
+.add-project button.add, .new-card-button { border: 1px dashed var(--muted); color: var(--muted); }
+.new-card-button { display: block; width: 100%; margin-bottom: 6px; }
 
 .add-project form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .add-project input { width: 260px; max-width: 100%; padding: 6px 10px; border-color: var(--muted); }
@@ -232,6 +239,41 @@ dialog::backdrop { background: rgb(48 57 49 / 0.35); }
 dialog h2 { font-size: 15px; overflow-wrap: anywhere; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 button.danger { background: var(--danger); border-color: var(--danger); color: var(--card); }
+
+button.primary { background: var(--work); border-color: var(--work); color: var(--card); }
+
+/* Card dialogs: a fixed top strip over a body that scrolls. */
+dialog.new-card, dialog.card-detail {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+}
+
+dialog.card-detail[open], dialog.new-card[open] { display: flex; flex-direction: column; }
+.new-card form { display: flex; flex-direction: column; min-height: 0; }
+
+.dialog-strip {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px 6px 20px;
+  background: var(--band);
+  border-bottom: 1px solid var(--line);
+}
+
+.dialog-strip > * { min-width: 0; }
+.dialog-strip > span:first-child { margin-right: auto; }
+.dialog-strip h2 + span { margin-right: auto; color: var(--muted); }
+.dialog-strip button.close { flex: none; padding: 0 8px; font-size: 16px; }
+
+.dialog-body { min-height: 0; overflow: auto; padding: 16px 20px 20px; }
+.dialog-body h3 { margin: 16px 0 6px; color: var(--muted); font-weight: 400; }
+.description { white-space: pre-wrap; }
+
+.new-card label { display: block; margin-bottom: 8px; font-weight: 600; }
+.new-card textarea { display: block; width: 100%; resize: vertical; padding: 8px 10px; border-color: var(--muted); }
+.new-card .notice:not(:empty) { margin-top: 8px; }
 
 .load-error { padding: 20px; }
 

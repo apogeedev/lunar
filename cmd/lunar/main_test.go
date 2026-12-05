@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -79,6 +80,67 @@ func TestProjectAPI(t *testing.T) {
 	do("DELETE", "/api/projects/estuary", "", http.StatusNotFound, "project_not_found")
 	do("GET", "/api/board", "", http.StatusOK, `"slug":"estuary-2"`)
 	do("GET", "/api/board", "", http.StatusOK, `"name":"Atlas"`)
+}
+
+func TestCardAPI(t *testing.T) {
+	handler, store := testHandler(t)
+	do := func(method, path, body string, status int) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, "http://127.0.0.1:7420"+path, strings.NewReader(body)))
+		if rec.Code != status {
+			t.Errorf("%s %s: status %d, body %q", method, path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	create := func(project, prompt string, status int) board.Card {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"project": project, "prompt": prompt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var card board.Card
+		if err := json.Unmarshal([]byte(do("POST", "/api/cards", string(body), status)), &card); err != nil {
+			t.Fatal(err)
+		}
+		return card
+	}
+	do("POST", "/api/projects", `{"name":"Atlas"}`, http.StatusCreated)
+
+	// Longer than the limit on other requests.
+	prompt := "  Plan <the>\tweek\n\n" + strings.Repeat("and more\n", 1000)
+	card := create("atlas", prompt, http.StatusCreated)
+	if card.Description != prompt || card.Title != board.Title(prompt) || card.Column != board.Draft || card.Project != "atlas" {
+		t.Errorf("created %+v", card)
+	}
+	var detail board.CardDetail
+	if err := json.Unmarshal([]byte(do("GET", "/api/cards/"+card.ID, "", http.StatusOK)), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Card != card || detail.ProjectName != "Atlas" || detail.ColumnName != "Draft" {
+		t.Errorf("detail %+v", detail)
+	}
+	loose := create("", "Short", http.StatusCreated)
+	if got := do("GET", "/api/cards/"+loose.ID, "", http.StatusOK); !strings.Contains(got, `"title":"Short"`) || !strings.Contains(got, `"projectName":"Unassigned"`) {
+		t.Errorf("detail %s", got)
+	}
+
+	create("atlas", " \n\t ", http.StatusBadRequest)
+	create("missing", "Text", http.StatusNotFound)
+	create("atlas", strings.Repeat("x", maxCardBytes), http.StatusBadRequest)
+	do("POST", "/api/cards", "nonsense", http.StatusBadRequest)
+	do("GET", "/api/cards/lunar-missing", "", http.StatusNotFound)
+
+	// A card the board does not show has no details.
+	if err := store.AddProject(context.Background(), board.Project{Slug: "secret", Label: "Hidden", Color: "red", Hidden: true}); err != nil {
+		t.Fatal(err)
+	}
+	unseen := create("secret", "Unseen", http.StatusCreated)
+	do("GET", "/api/cards/"+unseen.ID, "", http.StatusNotFound)
+
+	if got := do("GET", "/api/board", "", http.StatusOK); !strings.Contains(got, `"cardCount":2`) {
+		t.Errorf("board %s", got)
+	}
 }
 
 func TestHandlerRefusesForeignRequests(t *testing.T) {

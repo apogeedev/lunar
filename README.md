@@ -7,6 +7,9 @@ The Overview shows the stored board. Create a project (a swimlane) with
 "+ add project" and delete an empty one with "Delete project". A project with
 cards on the board cannot be deleted; archived cards stay stored when it is.
 
+Add a card with "+ new card" in a Draft cell. The prompt is stored as written
+and its first 72 characters make the title. Select a card to read it in full.
+
 ## Build and run
 
 Prerequisites: Go 1.26.5 or newer and `make`. The first build downloads Go modules.

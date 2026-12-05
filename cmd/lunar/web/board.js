@@ -1,4 +1,4 @@
-import { createProject, deleteProject, loadBoard } from "./adapter.js";
+import { createCard, createProject, deleteProject, loadBoard, loadCard } from "./adapter.js";
 
 const OCCUPIED = "Move or archive the remaining cards before deleting this project.";
 
@@ -31,13 +31,133 @@ function columnHeaders(columns) {
   );
 }
 
+const cardButton = (id) => document.querySelector(`.card-open[data-id="${CSS.escape(id)}"]`);
+
+// A modal dialog that removes itself once closed.
+function openDialog(attrs, ...children) {
+  const dialog = el("dialog", attrs, ...children);
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+  return dialog;
+}
+
+const closeButton = (onClick) => button("×", { class: "close", "aria-label": "Close" }, onClick);
+
+let openingCard = false;
+
+async function showCard(id) {
+  if (openingCard || document.querySelector("dialog")) return;
+  openingCard = true;
+  let card, failure;
+  try {
+    card = await loadCard(id);
+  } catch (error) {
+    console.error(error);
+    failure = error.code === "card_not_found"
+      ? "This card is no longer on the board."
+      : "Couldn’t open card. Try again.";
+  }
+  openingCard = false;
+  // Another dialog may have been opened while the card was loading.
+  if (document.querySelector("dialog")) return;
+
+  let dialog;
+  const close = closeButton(() => dialog.close());
+  close.autofocus = true;
+  const strip = el("div", { class: "dialog-strip" },
+    el("span", { class: "mono" }, card ? `${card.projectName} / ${card.columnName} / ${card.id}` : id),
+    el("span", { class: "mono", "aria-hidden": "true" }, "esc"),
+    close,
+  );
+  const body = card
+    ? [
+        el("h2", { id: "card-title" }, card.title),
+        el("h3", { class: "mono" }, "description"),
+        el("p", { class: "description" }, card.description),
+      ]
+    : [el("h2", { id: "card-title" }, failure)];
+  dialog = openDialog({ class: "card-detail", "aria-labelledby": "card-title" },
+    strip,
+    el("div", { class: "dialog-body", tabindex: "0" }, ...body),
+  );
+  dialog.addEventListener("close", () => cardButton(id)?.focus());
+}
+
+function newCard(lane) {
+  const input = el("textarea", { id: "card-prompt", rows: "6", placeholder: "Describe the task…", autofocus: "" });
+  const error = el("p", { class: "notice", role: "alert" });
+  const cancel = button("cancel", {}, () => dialog.close());
+  const close = closeButton(() => dialog.close());
+  const create = el("button", { type: "submit", class: "primary", disabled: "" }, "create");
+  let saving = false;
+  let created = false;
+  const setSaving = (value) => {
+    saving = input.readOnly = cancel.disabled = close.disabled = value;
+    create.disabled = value || !input.value.trim();
+  };
+  input.addEventListener("input", () => setSaving(false));
+  const form = el("form", {},
+    el("div", { class: "dialog-strip" },
+      el("h2", { id: "new-card-title" }, "new card"),
+      el("span", { class: "mono" }, lane.name),
+      close,
+    ),
+    el("div", { class: "dialog-body" },
+      el("label", { for: "card-prompt" }, "What do you want to do today?"),
+      input,
+      error,
+      el("div", { class: "actions" }, cancel, create),
+    ),
+  );
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (create.disabled) return;
+    error.textContent = "";
+    // Disabling the button would drop focus outside the dialog, where the
+    // Escape guard below cannot see the key.
+    input.focus();
+    setSaving(true);
+    let card;
+    try {
+      card = await createCard(lane.slug, input.value);
+    } catch (failure) {
+      console.error(failure);
+      setSaving(false);
+      error.textContent = "Couldn’t create card. Try again.";
+      input.focus();
+      return;
+    }
+    created = true;
+    dialog.close();
+    try {
+      render(await loadBoard());
+    } catch (failure) {
+      console.error(failure);
+      return showLoadError();
+    }
+    cardButton(card.id)?.focus();
+  });
+  const dialog = openDialog({ class: "new-card", "aria-labelledby": "new-card-title" }, form);
+  // Escape must not discard a draft that is still being saved.
+  dialog.addEventListener("keydown", (event) => { if (saving && event.key === "Escape") event.preventDefault(); });
+  dialog.addEventListener("cancel", (event) => { if (saving) event.preventDefault(); });
+  dialog.addEventListener("close", () => {
+    // After a save the board is rendered again and the new card takes focus.
+    // The close event is late, and must not take focus from the new card.
+    if (!created) laneElement(lane.slug)?.querySelector(".new-card-button").focus();
+  });
+}
+
 function cardItem(card, column) {
+  // The button's hit area is stretched over the whole card in CSS.
+  const open = button(card.title, { class: "card-open", "data-id": card.id }, () => showCard(card.id));
   return el("li", { class: "card" },
     el("div", { class: "card-top" },
       el("span", { class: "card-id mono" }, card.id),
       marker(column.key),
     ),
-    el("h3", {}, card.title),
+    el("h3", {}, open),
   );
 }
 
@@ -48,7 +168,11 @@ function cellGroup(lane, cell, column) {
         el("span", { "aria-hidden": "true" }, "—"),
         el("span", { class: "visually-hidden" }, "No cards"),
       );
-  return el("div", { class: "cell", role: "group", "aria-label": `${lane.name}, ${column.name}` }, body);
+  const cellNode = el("div", { class: "cell", role: "group", "aria-label": `${lane.name}, ${column.name}` }, body);
+  if (column.key === "draft") {
+    cellNode.prepend(button("+ new card", { class: "new-card-button" }, () => newCard(lane)));
+  }
+  return cellNode;
 }
 
 function laneSection(lane, columns) {
@@ -114,15 +238,12 @@ function confirmDelete(lane) {
       document.querySelector(".add-project button")?.focus();
     }
   });
-  const dialog = el("dialog", { "aria-labelledby": "confirm-title" },
+  const dialog = openDialog({ class: "confirm", "aria-labelledby": "confirm-title" },
     title,
     el("div", { class: "actions" }, cancel, confirm),
   );
   // Escape must not hide a delete that is still running.
   dialog.addEventListener("cancel", (event) => { if (confirm.disabled) event.preventDefault(); });
-  dialog.addEventListener("close", () => dialog.remove());
-  document.body.append(dialog);
-  dialog.showModal();
 }
 
 // The "+ add project" row, which expands in place into the creation form.
