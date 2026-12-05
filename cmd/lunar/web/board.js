@@ -44,6 +44,19 @@ function openDialog(attrs, ...children) {
 
 const closeButton = (onClick) => button("×", { class: "close", "aria-label": "Close" }, onClick);
 
+// Archiving updates the board in place, so a read that overlaps an archive may
+// still hold the archived card. Such a read is repeated.
+let archives = 0;
+
+async function freshBoard() {
+  let seen, board;
+  do {
+    seen = archives;
+    board = await loadBoard();
+  } while (seen !== archives);
+  return board;
+}
+
 let openingCard = false;
 
 async function showCard(id) {
@@ -134,7 +147,7 @@ function newCard(lane) {
     created = true;
     dialog.close();
     try {
-      render(await loadBoard());
+      render(await freshBoard());
     } catch (failure) {
       console.error(failure);
       return showLoadError();
@@ -180,25 +193,38 @@ async function archive(id) {
   } finally {
     archiving.delete(id);
   }
+  archives++;
   announce("Archived");
-  let board;
-  try {
-    board = await loadBoard();
-  } catch (error) {
-    console.error(error);
-    return showLoadError();
-  }
-  // Focus moves on only if it was on the card that is going away.
+  removeCard(id);
+}
+
+// Takes an archived card off the board without reading or redrawing the rest,
+// which keeps open forms and their input.
+function removeCard(id) {
+  // Absent if the board was read again after the card was archived.
   const item = cardButton(id)?.closest(".card");
-  const hadFocus = item?.contains(document.activeElement) || document.activeElement === document.body;
-  const next = (item?.nextElementSibling ?? item?.previousElementSibling)?.querySelector(".card-open").dataset.id;
-  const slug = item?.closest(".lane").dataset.slug;
-  render(board);
-  if (!hadFocus || document.querySelector("dialog")) return;
-  const target = (next && cardButton(next))
-    || laneElement(slug ?? "")?.querySelector(".new-card-button")
-    || document.querySelector(".add-project button");
-  target?.focus({ preventScroll: true });
+  if (!item) return;
+  const lane = current.lanes.find((l) => l.cells.some((c) => c.cards.some((card) => card.id === id)));
+  const column = lane.cells.findIndex((c) => c.cards.some((card) => card.id === id));
+  const cell = lane.cells[column];
+  cell.cards = cell.cards.filter((card) => card.id !== id);
+  cell.count--;
+  current.columns[column].count--;
+  current.cardCount--;
+
+  // Focus moves on only if it was on the card that is going away.
+  const hadFocus = item.contains(document.activeElement) || document.activeElement === document.body;
+  const next = (item.nextElementSibling ?? item.previousElementSibling)?.querySelector(".card-open");
+  const section = item.closest(".lane");
+  if (cell.cards.length) item.remove();
+  else item.parentElement.replaceWith(emptyCell());
+  section.querySelector(".band > span").textContent = plural(cardCount(lane), "card");
+  if (!cardCount(lane)) section.querySelector(".notice")?.replaceChildren();
+  document.querySelectorAll(".columns .count").forEach((node, i) => {
+    node.textContent = String(current.columns[i].count);
+  });
+  renderTotals();
+  if (hadFocus) (next ?? section.querySelector(".new-card-button")).focus({ preventScroll: true });
 }
 
 function cardItem(card, column) {
@@ -217,13 +243,15 @@ function cardItem(card, column) {
   );
 }
 
+const emptyCell = () => el("p", { class: "empty-cell" },
+  el("span", { "aria-hidden": "true" }, "—"),
+  el("span", { class: "visually-hidden" }, "No cards"),
+);
+
 function cellGroup(lane, cell, column) {
   const body = cell.cards.length
     ? el("ul", {}, ...cell.cards.map((card) => cardItem(card, column)))
-    : el("p", { class: "empty-cell" },
-        el("span", { "aria-hidden": "true" }, "—"),
-        el("span", { class: "visually-hidden" }, "No cards"),
-      );
+    : emptyCell();
   const cellNode = el("div", { class: "cell", role: "group", "aria-label": `${lane.name}, ${column.name}` }, body);
   if (column.key === "draft") {
     cellNode.prepend(button("+ new card", { class: "new-card-button" }, () => newCard(lane)));
@@ -282,7 +310,7 @@ function confirmDelete(lane) {
     // A refused delete usually means the board is stale, so reload either way.
     // If that fails after a failed delete, the lane stays as it was.
     try {
-      render(await loadBoard());
+      render(await freshBoard());
     } catch (error) {
       console.error(error);
       if (!failure) return showLoadError();
@@ -347,7 +375,7 @@ function addProject() {
       return;
     }
     try {
-      render(await loadBoard());
+      render(await freshBoard());
     } catch (failure) {
       console.error(failure);
       return showLoadError();
@@ -359,13 +387,23 @@ function addProject() {
   return row;
 }
 
-function render({ columns, lanes, cardCount: total }) {
+// The board as last drawn.
+let current;
+
+function renderTotals() {
+  const { columns, lanes, cardCount: total } = current;
   const projects = lanes.filter((lane) => lane.slug).length;
   document.getElementById("totals").textContent =
     `${plural(projects, "project")} · ${plural(total, "card")}`;
   document.getElementById("stage-counts").replaceChildren(
     ...columns.map((column) => el("li", {}, `${column.name} ${column.count}`)),
   );
+}
+
+function render(data) {
+  current = data;
+  renderTotals();
+  const { columns, lanes } = data;
 
   const rows = lanes.length ? [...lanes.map((lane) => laneSection(lane, columns)), addProject()] : [
     el("div", { class: "empty-state" },
@@ -389,7 +427,7 @@ function showLoadError() {
 }
 
 try {
-  render(await loadBoard());
+  render(await freshBoard());
 } catch (error) {
   console.error(error);
   showLoadError();
