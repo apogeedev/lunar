@@ -1,8 +1,48 @@
 # lunar
 
-An open-source project coordinated with Orcha. Product scope and implementation
-will be defined through future work; this repository currently contains only
-orchestration scaffolding.
+Lunar is a local board served by a single executable. The current milestone is
+the local Overview entry page.
+
+## Build and run
+
+Prerequisites: Go 1.22 or newer and `make`.
+
+From the repository root, build first and run second:
+
+```sh
+make build
+make run
+```
+
+When the server is ready it prints `Lunar Overview` followed by the URL, by
+default `http://127.0.0.1:7420/`. Open that URL in a browser. Press Ctrl-C to
+stop, and run `make run` again to restart.
+
+The web page is embedded in `bin/lunar`, so the executable can be copied or
+started from any directory. It listens on loopback only.
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `-addr` | `127.0.0.1:7420` | Loopback IP and port; port `0` picks a free one |
+| `-data` | `$LUNAR_DATA`, else `~/.lunar` | Data root, as an absolute path |
+
+### Local data
+
+Lunar keeps product data under `~/.lunar`, creating the directory on startup.
+Nothing is stored in it yet. For an isolated run, name another data root:
+
+```sh
+make run ARGS="-data /tmp/lunar-demo -addr 127.0.0.1:0"
+# or
+LUNAR_DATA=/tmp/lunar-demo make run
+```
+
+The product data root is separate from the `.bdd` workspace used to develop this
+repository.
+
+Run the tests with `make test`.
+
+## Development orchestration
 
 With `orcha`, `bdd`, `tmux`, the configured agent CLIs, and `llama-server` installed,
 run from the repository root:
