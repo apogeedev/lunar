@@ -64,10 +64,15 @@ type Store struct {
 }
 
 // Open opens the store under root, creating it if needed. root must be an
-// absolute path, so the current directory never selects the data.
+// absolute path, so the current directory never selects the data, and must not
+// contain '?', which bdd rejects in a database path.
 func Open(ctx context.Context, root string) (*Store, error) {
 	if !filepath.IsAbs(root) {
 		return nil, fmt.Errorf("data root %q must be an absolute path: %w", root, ErrInvalid)
+	}
+	// Checked here so that a refused root is left untouched.
+	if strings.ContainsRune(root, '?') {
+		return nil, fmt.Errorf("data root %q must not contain '?': %w", root, ErrInvalid)
 	}
 	catalogPath := filepath.Join(root, "board", "db.sqlite")
 	cardsPath := filepath.Join(root, ".bdd", "bdd.sqlite")

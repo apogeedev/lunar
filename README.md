@@ -27,7 +27,7 @@ started from any directory. It listens on loopback only.
 | Flag | Default | Purpose |
 | --- | --- | --- |
 | `-addr` | `127.0.0.1:7420` | Loopback IP and port; port `0` picks a free one |
-| `-data` | `$LUNAR_DATA`, else `~/.lunar` | Data root, as an absolute path |
+| `-data` | `$LUNAR_DATA`, else `~/.lunar` | Data root, as an absolute path without `?` |
 
 ### Local data
 

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -82,9 +83,15 @@ func TestEmptyStore(t *testing.T) {
 	}
 }
 
-func TestOpenRequiresAbsoluteRoot(t *testing.T) {
-	if s, err := Open(ctx, "relative"); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("Open = %v, %v", s, err)
+func TestOpenRefusesDataRoot(t *testing.T) {
+	parent := t.TempDir()
+	for _, root := range []string{"relative", filepath.Join(parent, "Lunar ? board")} {
+		if s, err := Open(ctx, root); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Open(%q) = %v, %v", root, s, err)
+		}
+	}
+	if entries, err := os.ReadDir(parent); err != nil || len(entries) != 0 {
+		t.Fatalf("refused root left %v, %v", entries, err)
 	}
 }
 

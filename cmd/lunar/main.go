@@ -43,7 +43,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("lunar", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	addr := flags.String("addr", defaultAddr, "loopback listen address (port 0 picks a free port)")
-	data := flags.String("data", os.Getenv("LUNAR_DATA"), "absolute path of the data root (default $LUNAR_DATA, else ~/.lunar)")
+	data := flags.String("data", os.Getenv("LUNAR_DATA"), "absolute path of the data root, without '?' (default $LUNAR_DATA, else ~/.lunar)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -54,9 +54,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	root, err := dataRoot(*data)
 	if err != nil {
 		return err
-	}
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return fmt.Errorf("create data root: %w", err)
 	}
 	store, err := board.Open(ctx, root)
 	if err != nil {
