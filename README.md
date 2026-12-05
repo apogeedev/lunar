@@ -8,7 +8,7 @@ The Overview currently shows built-in sample data, not stored data. Add
 
 ## Build and run
 
-Prerequisites: Go 1.24 or newer and `make`.
+Prerequisites: Go 1.26.5 or newer and `make`. The first build downloads Go modules.
 
 From the repository root, build first and run second:
 
@@ -31,8 +31,13 @@ started from any directory. It listens on loopback only.
 
 ### Local data
 
-Lunar keeps product data under `~/.lunar`, creating the directory on startup.
-Nothing is stored in it yet. For an isolated run, name another data root:
+Lunar keeps product data under `~/.lunar`, creating it on startup:
+
+- `.bdd/bdd.sqlite` holds the cards, as a [bdd](https://github.com/viq111/bdd)
+  workspace
+- `board/db.sqlite` holds the project catalog
+
+The page does not show this data yet. For an isolated run, name another data root:
 
 ```sh
 make run ARGS="-data /tmp/lunar-demo -addr 127.0.0.1:0"

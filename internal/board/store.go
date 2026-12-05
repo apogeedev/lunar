@@ -1,0 +1,326 @@
+// Package board stores Lunar's product data and builds the board read model.
+//
+// A data root holds two SQLite files: the bdd workspace at .bdd/bdd.sqlite
+// for cards, and the project catalog at board/db.sqlite. Neither is related
+// to the bdd workspace used to develop Lunar.
+package board
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/viq111/bdd"
+	_ "modernc.org/sqlite" // database/sql driver "sqlite"
+)
+
+const (
+	cardPrefix = "lunar"
+	actor      = "lunar"
+)
+
+const catalogSchema = `CREATE TABLE IF NOT EXISTS projects(
+	slug TEXT PRIMARY KEY,
+	label TEXT NOT NULL,
+	hint TEXT NOT NULL DEFAULT '',
+	color TEXT NOT NULL,
+	ordering INTEGER NOT NULL DEFAULT 0,
+	hidden INTEGER NOT NULL DEFAULT 0,
+	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`
+
+var (
+	ErrInvalid         = errors.New("invalid input")
+	ErrCardNotFound    = errors.New("card not found")
+	ErrProjectNotFound = errors.New("project not found")
+	ErrProjectExists   = errors.New("project already exists")
+	ErrProjectOccupied = errors.New("project still has cards")
+)
+
+var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+
+// Project is a catalog row.
+type Project struct {
+	Slug     string
+	Label    string
+	Hint     string
+	Color    string
+	Ordering int
+	Hidden   bool
+}
+
+// Store is the product data under one data root. It is safe for concurrent use.
+type Store struct {
+	catalog *sql.DB
+	cards   *bdd.DB
+}
+
+// Open opens the store under root, creating it if needed. root must be an
+// absolute path, so the current directory never selects the data.
+func Open(ctx context.Context, root string) (*Store, error) {
+	if !filepath.IsAbs(root) {
+		return nil, fmt.Errorf("data root %q must be an absolute path: %w", root, ErrInvalid)
+	}
+	catalogPath := filepath.Join(root, "board", "db.sqlite")
+	cardsPath := filepath.Join(root, ".bdd", "bdd.sqlite")
+	for _, path := range []string{catalogPath, cardsPath} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, fmt.Errorf("create data directory: %w", err)
+		}
+	}
+
+	// Immediate transactions take the write lock up front, which serializes
+	// board operations across processes sharing a data root.
+	dsn := url.URL{Scheme: "file", Path: catalogPath, RawQuery: "_txlock=immediate&_pragma=busy_timeout(5000)"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, fmt.Errorf("open project catalog: %w", err)
+	}
+	// One connection also serializes operations within this process.
+	db.SetMaxOpenConns(1)
+	s := &Store{catalog: db}
+
+	err = s.locked(ctx, func(c catalog) error {
+		if _, err := c.tx.ExecContext(ctx, catalogSchema); err != nil {
+			return fmt.Errorf("create project catalog: %w", err)
+		}
+		s.cards, err = openCards(ctx, cardsPath)
+		return err
+	})
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// openCards opens the bdd workspace at path. The caller holds the store lock.
+func openCards(ctx context.Context, path string) (*bdd.DB, error) {
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		// Initialize aside and rename, so an interrupted first start
+		// cannot leave a half-built database behind.
+		partial := path + ".partial"
+		for _, stale := range []string{partial, partial + "-wal", partial + "-shm"} {
+			if err := os.Remove(stale); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return nil, fmt.Errorf("create card store: %w", err)
+			}
+		}
+		db, err := bdd.Init(ctx, bdd.InitOptions{DBPath: partial, Prefix: cardPrefix})
+		if err != nil {
+			return nil, fmt.Errorf("create card store: %w", err)
+		}
+		if err := db.Close(); err != nil {
+			return nil, fmt.Errorf("create card store: %w", err)
+		}
+		if err := os.Rename(partial, path); err != nil {
+			return nil, fmt.Errorf("create card store: %w", err)
+		}
+	}
+	db, err := bdd.Open(ctx, bdd.OpenOptions{Path: path})
+	if err != nil {
+		return nil, fmt.Errorf("open card store: %w", err)
+	}
+	if err := db.Upgrade(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("upgrade card store: %w", err)
+	}
+	return db, nil
+}
+
+// Close releases both databases.
+func (s *Store) Close() error {
+	var err error
+	if s.cards != nil {
+		err = s.cards.Close()
+	}
+	return errors.Join(err, s.catalog.Close())
+}
+
+// locked runs fn holding the store lock. Catalog changes made through c commit
+// only if fn succeeds. Card writes commit on their own, so fn must make them
+// last.
+func (s *Store) locked(ctx context.Context, fn func(c catalog) error) error {
+	conn, err := s.catalog.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("lock board: %w", err)
+	}
+	defer conn.Close()
+	// Cancelling ctx must not roll back the lock while fn is still writing,
+	// nor turn a completed card write into a reported failure.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		return fmt.Errorf("lock board: %w", err)
+	}
+	defer tx.Rollback()
+	if err := fn(catalog{tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type catalog struct{ tx *sql.Tx }
+
+// projects returns every project, hidden ones included, in display order.
+func (c catalog) projects(ctx context.Context) ([]Project, error) {
+	rows, err := c.tx.QueryContext(ctx,
+		`SELECT slug, label, hint, color, ordering, hidden FROM projects ORDER BY ordering, created_at, slug`)
+	if err != nil {
+		return nil, fmt.Errorf("read project catalog: %w", err)
+	}
+	defer rows.Close()
+	var projects []Project
+	for rows.Next() {
+		var p Project
+		if err := rows.Scan(&p.Slug, &p.Label, &p.Hint, &p.Color, &p.Ordering, &p.Hidden); err != nil {
+			return nil, fmt.Errorf("read project catalog: %w", err)
+		}
+		projects = append(projects, p)
+	}
+	return projects, rows.Err()
+}
+
+// require checks that slug names a project; empty means Unassigned.
+func (c catalog) require(ctx context.Context, slug string) error {
+	if slug == "" {
+		return nil
+	}
+	var found int
+	err := c.tx.QueryRowContext(ctx, `SELECT 1 FROM projects WHERE slug = ?`, slug).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("project %q: %w", slug, ErrProjectNotFound)
+	}
+	return err
+}
+
+// AddProject adds a catalog row.
+func (s *Store) AddProject(ctx context.Context, p Project) error {
+	if !slugPattern.MatchString(p.Slug) {
+		return fmt.Errorf("project slug %q: %w", p.Slug, ErrInvalid)
+	}
+	if strings.TrimSpace(p.Label) == "" || p.Color == "" {
+		return fmt.Errorf("project needs a label and a color: %w", ErrInvalid)
+	}
+	return s.locked(ctx, func(c catalog) error {
+		err := c.require(ctx, p.Slug)
+		if err == nil {
+			return fmt.Errorf("project %q: %w", p.Slug, ErrProjectExists)
+		}
+		if !errors.Is(err, ErrProjectNotFound) {
+			return err
+		}
+		_, err = c.tx.ExecContext(ctx,
+			`INSERT INTO projects (slug, label, hint, color, ordering, hidden) VALUES (?, ?, ?, ?, ?, ?)`,
+			p.Slug, p.Label, p.Hint, p.Color, p.Ordering, p.Hidden)
+		return err
+	})
+}
+
+// RemoveProject removes a project that has no unarchived cards. Archived cards
+// keep their records and labels.
+func (s *Store) RemoveProject(ctx context.Context, slug string) error {
+	if slug == "" {
+		return fmt.Errorf("the %s lane cannot be removed: %w", Unassigned, ErrInvalid)
+	}
+	return s.locked(ctx, func(c catalog) error {
+		if err := c.require(ctx, slug); err != nil {
+			return err
+		}
+		cards, err := s.cards.ListCards(ctx, bdd.ListOptions{All: true, Labels: []string{projectPrefix + slug}})
+		if err != nil {
+			return err
+		}
+		for _, card := range cards {
+			if !slices.Contains(card.Labels, archivedLabel) {
+				return fmt.Errorf("project %q: %w", slug, ErrProjectOccupied)
+			}
+		}
+		_, err = c.tx.ExecContext(ctx, `DELETE FROM projects WHERE slug = ?`, slug)
+		return err
+	})
+}
+
+// CreateCard adds a Draft card to a project, or to Unassigned when project is
+// empty. The title and description are stored exactly as given.
+func (s *Store) CreateCard(ctx context.Context, project, title, description string) (Card, error) {
+	if strings.TrimSpace(title) == "" {
+		return Card{}, fmt.Errorf("card needs a title: %w", ErrInvalid)
+	}
+	in := bdd.CreateCard{Title: title, Type: bdd.CardTypeTask, Description: &description, CreatedBy: actor}
+	if project != "" {
+		in.Labels = []string{projectPrefix + project}
+	}
+	var card Card
+	err := s.locked(ctx, func(c catalog) error {
+		if err := c.require(ctx, project); err != nil {
+			return err
+		}
+		stored, err := s.cards.CreateCard(ctx, in)
+		if err != nil {
+			return err
+		}
+		card = Card{ID: stored.ID, Project: project, Column: Draft, Title: stored.Title, Description: stored.Description}
+		return nil
+	})
+	return card, err
+}
+
+// Move puts a card in a project (empty for Unassigned) and column. Both change
+// in one write, and a failed move leaves the card where the board showed it.
+func (s *Store) Move(ctx context.Context, id, project string, column Column) error {
+	status, ok := columnStatus[column]
+	if !ok {
+		return fmt.Errorf("column %q: %w", column, ErrInvalid)
+	}
+	return s.locked(ctx, func(c catalog) error {
+		if err := c.require(ctx, project); err != nil {
+			return err
+		}
+		card, err := s.cards.GetCard(ctx, id)
+		if errors.Is(err, bdd.ErrNotFound) || err == nil && slices.Contains(card.Labels, archivedLabel) {
+			return fmt.Errorf("card %q: %w", id, ErrCardNotFound)
+		}
+		if err != nil {
+			return err
+		}
+
+		update := bdd.UpdateCard{Actor: actor}
+		target := projectPrefix + project
+		for _, label := range card.Labels {
+			stale := strings.HasPrefix(label, projectPrefix) && label != target
+			if stale || strings.HasPrefix(label, columnPrefix) || label == reopeningLabel {
+				update.RemoveLabels = append(update.RemoveLabels, label)
+			}
+		}
+		if project != "" {
+			update.AddLabels = []string{target}
+		}
+
+		switch {
+		case card.Status == status:
+		case card.Status == bdd.StatusClosed:
+			// bdd leaves a closed status only through ReopenCard, a separate
+			// write. The marker keeps the card in Done, in its old lane,
+			// until the update below commits.
+			if _, err := s.cards.AddLabel(ctx, id, reopeningLabel, actor); err != nil {
+				return err
+			}
+			if _, err := s.cards.ReopenCard(ctx, id, actor); err != nil {
+				return err
+			}
+			update.RemoveLabels = append(update.RemoveLabels, reopeningLabel)
+			update.Status = &status
+		default:
+			update.Status = &status
+		}
+		_, err = s.cards.UpdateCard(ctx, id, update)
+		return err
+	})
+}

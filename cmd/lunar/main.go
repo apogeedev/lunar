@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"lunar/internal/board"
 )
 
 const defaultAddr = "127.0.0.1:7420"
@@ -56,6 +58,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return fmt.Errorf("create data root: %w", err)
 	}
+	store, err := board.Open(ctx, root)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
 
 	listener, err := listenLoopback(*addr)
 	if err != nil {
