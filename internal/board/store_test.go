@@ -435,3 +435,40 @@ func TestRemovedSlugNotReused(t *testing.T) {
 		t.Fatalf("lanes = %+v", lanes)
 	}
 }
+
+func TestArchive(t *testing.T) {
+	root := t.TempDir()
+	s := open(t, root)
+	project(t, s, "atlas", 0)
+	c := card(t, s, "atlas", "title", "line one\nline two")
+
+	if err := s.Archive(ctx, c.ID); !errors.Is(err, ErrCardNotDone) {
+		t.Fatalf("archive draft = %v", err)
+	}
+	if err := s.Archive(ctx, "lunar-missing"); !errors.Is(err, ErrCardNotFound) {
+		t.Fatalf("archive missing = %v", err)
+	}
+	must(t, s.Move(ctx, c.ID, "atlas", Done))
+	before, err := s.cards.GetCard(ctx, c.ID)
+	must(t, err)
+
+	must(t, s.Archive(ctx, c.ID))
+	archived, err := s.cards.GetCard(ctx, c.ID)
+	must(t, err)
+	must(t, s.Archive(ctx, c.ID))
+	must(t, s.Close())
+
+	s = open(t, root)
+	if b := read(t, s); b.CardCount != 0 || b.Columns[3].Count != 0 || b.Lanes[0].Cells[3].Count != 0 {
+		t.Fatalf("archived card still shown: %+v", b)
+	}
+	kept, err := s.cards.GetCard(ctx, c.ID)
+	must(t, err)
+	if kept.Revision != archived.Revision {
+		t.Errorf("repeat changed the record: revision %d, then %d", archived.Revision, kept.Revision)
+	}
+	if kept.Title != before.Title || kept.Description != before.Description || kept.Status != before.Status ||
+		!slices.Contains(kept.Labels, projectPrefix+"atlas") || !slices.Contains(kept.Labels, archivedLabel) {
+		t.Errorf("record = %+v", kept)
+	}
+}

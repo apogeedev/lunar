@@ -42,3 +42,7 @@ export async function createCard(project, prompt) {
 export async function loadCard(id) {
   return (await request(`/api/cards/${encodeURIComponent(id)}`)).json();
 }
+
+export async function archiveCard(id) {
+  await request(`/api/cards/${encodeURIComponent(id)}/archive`, { method: "POST" });
+}

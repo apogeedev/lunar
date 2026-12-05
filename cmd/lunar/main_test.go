@@ -143,6 +143,32 @@ func TestCardAPI(t *testing.T) {
 	}
 }
 
+func TestArchiveAPI(t *testing.T) {
+	handler, store := testHandler(t)
+	card, err := store.CreateCard(context.Background(), "", "title", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func(method, path string, status int, contains string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, "http://127.0.0.1:7420"+path, nil))
+		if rec.Code != status || !strings.Contains(rec.Body.String(), contains) {
+			t.Errorf("%s %s: status %d, body %q", method, path, rec.Code, rec.Body.String())
+		}
+	}
+	archive := "/api/cards/" + card.ID + "/archive"
+	do("POST", archive, http.StatusConflict, "card_not_done")
+	do("POST", "/api/cards/lunar-missing/archive", http.StatusNotFound, "card_not_found")
+	if err := store.Move(context.Background(), card.ID, "", board.Done); err != nil {
+		t.Fatal(err)
+	}
+	do("POST", archive, http.StatusNoContent, "")
+	do("POST", archive, http.StatusNoContent, "")
+	do("GET", "/api/board", http.StatusOK, `"cardCount":0`)
+	do("GET", "/api/cards/"+card.ID, http.StatusNotFound, "card_not_found")
+}
+
 func TestHandlerRefusesForeignRequests(t *testing.T) {
 	handler, _ := testHandler(t)
 	for _, tc := range []struct {

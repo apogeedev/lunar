@@ -1,4 +1,4 @@
-import { createCard, createProject, deleteProject, loadBoard, loadCard } from "./adapter.js";
+import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard } from "./adapter.js";
 
 const OCCUPIED = "Move or archive the remaining cards before deleting this project.";
 
@@ -152,14 +152,67 @@ function newCard(lane) {
   });
 }
 
+let noticeTimer;
+
+// The notice is a live region that stays in the page, so changes are announced.
+function announce(text, failed = false) {
+  const toast = document.getElementById("toast");
+  clearTimeout(noticeTimer);
+  toast.classList.toggle("failed", failed);
+  toast.textContent = text;
+  noticeTimer = setTimeout(() => { toast.textContent = ""; }, 5000);
+}
+
+const archiving = new Set();
+
+async function archive(id) {
+  // The button stays enabled while saving, so that it keeps focus.
+  if (archiving.has(id)) return;
+  archiving.add(id);
+  // Cleared so that a repeated message is announced again.
+  announce("");
+  try {
+    await archiveCard(id);
+  } catch (error) {
+    console.error(error);
+    announce("Couldn’t archive card. Try again.", true);
+    return;
+  } finally {
+    archiving.delete(id);
+  }
+  announce("Archived");
+  let board;
+  try {
+    board = await loadBoard();
+  } catch (error) {
+    console.error(error);
+    return showLoadError();
+  }
+  // Focus moves on only if it was on the card that is going away.
+  const item = cardButton(id)?.closest(".card");
+  const hadFocus = item?.contains(document.activeElement) || document.activeElement === document.body;
+  const next = (item?.nextElementSibling ?? item?.previousElementSibling)?.querySelector(".card-open").dataset.id;
+  const slug = item?.closest(".lane").dataset.slug;
+  render(board);
+  if (!hadFocus || document.querySelector("dialog")) return;
+  const target = (next && cardButton(next))
+    || laneElement(slug ?? "")?.querySelector(".new-card-button")
+    || document.querySelector(".add-project button");
+  target?.focus({ preventScroll: true });
+}
+
 function cardItem(card, column) {
   // The button's hit area is stretched over the whole card in CSS.
   const open = button(card.title, { class: "card-open", "data-id": card.id }, () => showCard(card.id));
+  const top = el("div", { class: "card-top" },
+    el("span", { class: "card-id mono" }, card.id),
+    marker(column.key),
+  );
+  if (column.key === "done") {
+    top.lastChild.before(button("archive", { class: "archive mono", "aria-label": `archive ${card.id}` }, () => archive(card.id)));
+  }
   return el("li", { class: "card" },
-    el("div", { class: "card-top" },
-      el("span", { class: "card-id mono" }, card.id),
-      marker(column.key),
-    ),
+    top,
     el("h3", {}, open),
   );
 }

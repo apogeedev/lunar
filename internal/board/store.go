@@ -45,6 +45,7 @@ var (
 	ErrProjectNotFound = errors.New("project not found")
 	ErrProjectExists   = errors.New("project already exists")
 	ErrProjectOccupied = errors.New("project still has cards")
+	ErrCardNotDone     = errors.New("card is not done")
 )
 
 var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
@@ -440,6 +441,29 @@ func (s *Store) Move(ctx context.Context, id, project string, column Column) err
 			update.Status = &status
 		}
 		_, err = s.cards.UpdateCard(ctx, id, update)
+		return err
+	})
+}
+
+// Archive takes a Done card off the board. The stored record is kept whole, and
+// archiving an archived card changes nothing. A card in another column is
+// refused with ErrCardNotDone.
+func (s *Store) Archive(ctx context.Context, id string) error {
+	return s.locked(ctx, func(catalog) error {
+		card, err := s.cards.GetCard(ctx, id)
+		if errors.Is(err, bdd.ErrNotFound) {
+			return fmt.Errorf("card %q: %w", id, ErrCardNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		if slices.Contains(card.Labels, archivedLabel) {
+			return nil
+		}
+		if columnOf(*card) != Done {
+			return fmt.Errorf("card %q: %w", id, ErrCardNotDone)
+		}
+		_, err = s.cards.AddLabel(ctx, id, archivedLabel, actor)
 		return err
 	})
 }

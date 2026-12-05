@@ -85,6 +85,13 @@ func newHandler(store *board.Store) (http.Handler, error) {
 		}
 		writeJSON(w, http.StatusOK, card)
 	})
+	mux.HandleFunc("POST /api/cards/{id}/archive", func(w http.ResponseWriter, r *http.Request) {
+		if err := store.Archive(r.Context(), r.PathValue("id")); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	protected := http.NewCrossOriginProtection().Handler(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -134,6 +141,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusNotFound, "project_not_found"
 	case errors.Is(err, board.ErrProjectOccupied):
 		status, code = http.StatusConflict, "project_occupied"
+	case errors.Is(err, board.ErrCardNotDone):
+		status, code = http.StatusConflict, "card_not_done"
 	default:
 		log.Print("lunar: ", err)
 	}
