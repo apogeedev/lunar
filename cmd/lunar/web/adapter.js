@@ -38,6 +38,15 @@ export async function createCard(project, prompt) {
   return response.json();
 }
 
+// Sets the card's project (empty for Unassigned) and column together.
+export async function moveCard(id, project, column) {
+  await request(`/api/cards/${encodeURIComponent(id)}/move`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project, column }),
+  });
+}
+
 // Resolves to a card with its projectName and columnName.
 export async function loadCard(id) {
   return (await request(`/api/cards/${encodeURIComponent(id)}`)).json();

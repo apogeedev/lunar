@@ -166,6 +166,12 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 .cell { min-height: 112px; padding: 8px; }
 .cell ul { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .empty-cell { position: relative; color: var(--muted); text-align: center; }
+/* Outline and background take no space, so the grid stays put during a drag. */
+.cell.drop-target {
+  outline: 2px dashed var(--work);
+  outline-offset: -3px;
+  background: color-mix(in srgb, var(--work) 8%, transparent);
+}
 
 .card {
   position: relative;
@@ -208,7 +214,7 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 .add-project { padding: 10px 12px; }
 .empty-state .add-project { text-align: center; }
 
-button, input, textarea {
+button, input, textarea, select {
   padding: 6px 14px;
   background: var(--card);
   border: 1px solid var(--line);
@@ -280,6 +286,14 @@ dialog.card-detail[open], dialog.new-card[open] { display: flex; flex-direction:
 .new-card label { display: block; margin-bottom: 8px; font-weight: 600; }
 .new-card textarea { display: block; width: 100%; resize: vertical; padding: 8px 10px; border-color: var(--muted); }
 .new-card .notice:not(:empty) { margin-top: 8px; }
+
+.move { flex: none; padding: 10px 20px; border-top: 1px solid var(--line); }
+.move form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; }
+.move label { display: grid; flex: 1 1 140px; min-width: 0; gap: 4px; font-weight: 600; }
+.move select { width: 100%; min-width: 0; padding: 6px 8px; border-color: var(--muted); font-weight: 400; }
+.move .actions { margin: 0 0 0 auto; }
+.move .notice { flex-basis: 100%; }
+.move .notice:empty { margin-top: -8px; }
 
 .load-error { padding: 20px; }
 

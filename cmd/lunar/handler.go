@@ -77,6 +77,22 @@ func newHandler(store *board.Store) (http.Handler, error) {
 		}
 		writeJSON(w, http.StatusCreated, card)
 	})
+	mux.HandleFunc("POST /api/cards/{id}/move", func(w http.ResponseWriter, r *http.Request) {
+		// An empty project means Unassigned, so a missing one is refused.
+		var in struct {
+			Project *string      `json:"project"`
+			Column  board.Column `json:"column"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(&in); err != nil || in.Project == nil {
+			writeError(w, board.ErrInvalid)
+			return
+		}
+		if err := store.Move(r.Context(), r.PathValue("id"), *in.Project, in.Column); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("GET /api/cards/{id}", func(w http.ResponseWriter, r *http.Request) {
 		card, err := store.Card(r.Context(), r.PathValue("id"))
 		if err != nil {

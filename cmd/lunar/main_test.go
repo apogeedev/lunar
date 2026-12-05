@@ -169,6 +169,89 @@ func TestArchiveAPI(t *testing.T) {
 	do("GET", "/api/cards/"+card.ID, http.StatusNotFound, "card_not_found")
 }
 
+func TestMoveAPI(t *testing.T) {
+	h, store := testHandler(t)
+	ctx := t.Context()
+	var slugs []string
+	for _, name := range []string{"One", "Two"} {
+		p, err := store.CreateProject(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slugs = append(slugs, p.Slug)
+	}
+	card, err := store.CreateCard(ctx, slugs[0], "title", "prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	move := func(id, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/cards/"+id+"/move", strings.NewReader(body))
+		req.Host = "127.0.0.1"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	// saved checks that the card is on the board once, at the given place.
+	saved := func(project string, column board.Column) {
+		t.Helper()
+		b, err := store.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found []string
+		for _, lane := range b.Lanes {
+			for _, cell := range lane.Cells {
+				for range cell.Cards {
+					found = append(found, lane.Slug+"/"+string(cell.Column))
+				}
+			}
+		}
+		if want := project + "/" + string(column); len(found) != 1 || found[0] != want || b.CardCount != 1 {
+			t.Fatalf("card at %v (count %d), want %s", found, b.CardCount, want)
+		}
+	}
+
+	for _, to := range []struct {
+		project string
+		column  board.Column
+	}{
+		{slugs[0], board.InProgress},
+		{slugs[0], board.InReview},
+		{slugs[0], board.Done},
+		{slugs[0], board.InReview},
+		{slugs[0], board.InProgress},
+		{slugs[0], board.Draft},
+		{slugs[1], board.Done},
+		{slugs[0], board.Done},
+		{slugs[1], board.Draft},
+		{"", board.InReview},
+		{slugs[0], board.InReview},
+	} {
+		body := `{"project":"` + to.project + `","column":"` + string(to.column) + `"}`
+		if rec := move(card.ID, body); rec.Code != http.StatusNoContent {
+			t.Fatalf("move %s: %d %s", body, rec.Code, rec.Body)
+		}
+		saved(to.project, to.column)
+	}
+
+	for _, tc := range []struct {
+		id, body string
+		status   int
+	}{
+		{card.ID, `{"column":"done"}`, http.StatusBadRequest},
+		{card.ID, `{"project":"` + slugs[1] + `"}`, http.StatusBadRequest},
+		{card.ID, `{"project":"` + slugs[1] + `","column":"nope"}`, http.StatusBadRequest},
+		{card.ID, `not json`, http.StatusBadRequest},
+		{card.ID, `{"project":"missing","column":"done"}`, http.StatusNotFound},
+		{"lunar-missing", `{"project":"","column":"done"}`, http.StatusNotFound},
+	} {
+		if rec := move(tc.id, tc.body); rec.Code != tc.status {
+			t.Errorf("move %s %s: %d, want %d", tc.id, tc.body, rec.Code, tc.status)
+		}
+		saved(slugs[0], board.InReview)
+	}
+}
+
 func TestHandlerRefusesForeignRequests(t *testing.T) {
 	handler, _ := testHandler(t)
 	for _, tc := range []struct {

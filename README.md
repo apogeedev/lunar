@@ -10,6 +10,7 @@ cards on the board cannot be deleted; archived cards stay stored when it is.
 Add a card with "+ new card" in a Draft cell. The prompt is stored as written
 and its first 72 characters make the title. Select a card to read it in full.
 "archive" on a Done card takes it off the board and keeps its stored record.
+Drag a card to any column of any lane, or use "Move card" in its details.
 
 ## Build and run
 

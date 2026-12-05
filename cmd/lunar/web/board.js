@@ -1,6 +1,11 @@
-import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard } from "./adapter.js";
+import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard } from "./adapter.js";
 
 const OCCUPIED = "Move or archive the remaining cards before deleting this project.";
+const MOVE_FAILED = "Couldn’t move card. Try again.";
+const DRAG_TYPE = "application/x-lunar-card";
+
+// The board as last drawn; its lanes and columns are the move destinations.
+let current;
 
 // All board text goes through textContent, so stored titles stay inert.
 function el(tag, attrs = {}, ...children) {
@@ -101,7 +106,156 @@ async function showCard(id) {
     strip,
     el("div", { class: "dialog-body", tabindex: "0" }, ...body),
   );
-  dialog.addEventListener("close", () => cardButton(id)?.focus());
+  let moved = false;
+  if (card) {
+    dialog.append(moveControls(card, dialog, close, () => { moved = true; }));
+  }
+  // After a move the board is rendered again and the moved card takes focus.
+  // The close event is late, and must not take focus from it.
+  dialog.addEventListener("close", () => { if (!moved) cardButton(id)?.focus(); });
+}
+
+let moving = false;
+
+// Renders the board after a successful move, focusing and announcing the card.
+async function showMoved(id, project, column) {
+  try {
+    render(await freshBoard());
+  } catch (error) {
+    console.error(error);
+    return showLoadError();
+  }
+  cardButton(id)?.focus();
+  const lane = current.lanes.find((l) => l.slug === project);
+  const stage = current.columns.find((c) => c.key === column);
+  if (lane) announce(`Moved to ${lane.name} / ${stage.name}.`);
+}
+
+// The "Move card" button of the card details, which expands into the form.
+function moveControls(card, dialog, close, onMoved) {
+  const row = el("div", { class: "move" });
+  const open = button("Move card", {}, () => {
+    fill(project, current.lanes.map((lane) => [lane.slug, lane.name]), card.project);
+    fill(column, current.columns.map((stage) => [stage.key, stage.name]), card.column);
+    error.textContent = "";
+    row.replaceChildren(form);
+    project.focus();
+  });
+  const fill = (select, options, selected) => {
+    select.replaceChildren(...options.map(([value, name]) => new Option(name, value)));
+    select.value = selected;
+  };
+  const project = el("select", { id: "move-project", required: "" });
+  const column = el("select", { id: "move-column", required: "" });
+  const collapse = () => {
+    row.replaceChildren(open);
+    open.focus();
+  };
+  const cancel = button("Cancel", {}, collapse);
+  const submit = el("button", { type: "submit", class: "primary" }, "Move");
+  const error = el("p", { class: "notice", role: "alert" });
+  const form = el("form", {},
+    el("label", { for: "move-project" }, "Project", project),
+    el("label", { for: "move-column" }, "Column", column),
+    el("div", { class: "actions" }, cancel, submit),
+    error,
+  );
+  let saving = false;
+  const setSaving = (value) => {
+    saving = moving = cancel.disabled = submit.disabled = close.disabled = value;
+  };
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (moving) return;
+    const to = { project: project.value, column: column.value };
+    if (to.project === card.project && to.column === card.column) return collapse();
+    error.textContent = "";
+    // Disabling the button would drop focus outside the dialog, where the
+    // Escape guard below cannot see the key.
+    project.focus();
+    setSaving(true);
+    try {
+      await moveCard(card.id, to.project, to.column);
+    } catch (failure) {
+      console.error(failure);
+      // A refused move can mean the board is stale, so offer fresh choices.
+      try {
+        render(await freshBoard());
+        fill(project, current.lanes.map((lane) => [lane.slug, lane.name]), to.project);
+      } catch (reload) {
+        console.error(reload);
+      }
+      setSaving(false);
+      error.textContent = MOVE_FAILED;
+      return;
+    }
+    setSaving(false);
+    onMoved();
+    dialog.close();
+    await showMoved(card.id, to.project, to.column);
+  });
+  // Escape must not hide a move that is still being saved.
+  dialog.addEventListener("keydown", (event) => { if (saving && event.key === "Escape") event.preventDefault(); });
+  dialog.addEventListener("cancel", (event) => { if (saving) event.preventDefault(); });
+  row.append(open);
+  return row;
+}
+
+// The card being dragged from this page, with its saved location.
+let dragged = null;
+
+const clearDropTargets = () => {
+  for (const cell of document.querySelectorAll(".drop-target")) cell.classList.remove("drop-target");
+};
+
+async function dropCard({ id, project, column }, to) {
+  if (moving || (to.project === project && to.column === column)) return;
+  moving = true;
+  showNotice(project, "");
+  try {
+    await moveCard(id, to.project, to.column);
+  } catch (failure) {
+    console.error(failure);
+    try {
+      render(await freshBoard());
+    } catch (reload) {
+      // The board on screen still shows the card where it was.
+      console.error(reload);
+    }
+    showNotice(project, MOVE_FAILED);
+    cardButton(id)?.focus();
+    return;
+  } finally {
+    moving = false;
+  }
+  await showMoved(id, to.project, to.column);
+}
+
+// Makes a cell accept cards dragged from this page.
+function dropTarget(node, to) {
+  const accepts = (event) => dragged && event.dataTransfer.types.includes(DRAG_TYPE);
+  const over = (event) => {
+    if (!accepts(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    if (!node.classList.contains("drop-target")) {
+      clearDropTargets();
+      node.classList.add("drop-target");
+    }
+  };
+  node.addEventListener("dragenter", over);
+  node.addEventListener("dragover", over);
+  node.addEventListener("dragleave", (event) => {
+    if (!node.contains(event.relatedTarget)) node.classList.remove("drop-target");
+  });
+  node.addEventListener("drop", (event) => {
+    if (!accepts(event)) return;
+    event.preventDefault();
+    clearDropTargets();
+    const card = dragged;
+    dragged = null;
+    dropCard(card, to);
+  });
 }
 
 // Blank as the server defines it. trim() differs: it keeps U+0085 and drops U+FEFF.
@@ -247,10 +401,20 @@ function cardItem(card, column) {
   if (column.key === "done") {
     top.lastChild.before(button("archive", { class: "archive mono", "aria-label": `archive ${card.id}` }, () => archive(card.id)));
   }
-  return el("li", { class: "card" },
+  const item = el("li", { class: "card", draggable: "true" },
     top,
     el("h3", {}, open),
   );
+  item.addEventListener("dragstart", (event) => {
+    dragged = { id: card.id, project: card.project, column: card.column };
+    event.dataTransfer.setData(DRAG_TYPE, card.id);
+    event.dataTransfer.effectAllowed = "move";
+  });
+  item.addEventListener("dragend", () => {
+    dragged = null;
+    clearDropTargets();
+  });
+  return item;
 }
 
 const emptyCell = () => el("p", { class: "empty-cell" },
@@ -266,6 +430,7 @@ function cellGroup(lane, cell, column) {
   if (column.key === "draft") {
     cellNode.prepend(button("+ new card", { class: "new-card-button" }, () => newCard(lane)));
   }
+  dropTarget(cellNode, { project: lane.slug, column: column.key });
   return cellNode;
 }
 
@@ -274,16 +439,17 @@ function laneSection(lane, columns) {
     el("h2", {}, lane.name),
     el("span", { class: "mono" }, plural(cardCount(lane), "card")),
   );
+  const notice = el("p", { class: "notice", role: "alert" });
+  band.append(notice);
   // Unassigned is not a project, so it has nothing to delete.
   if (lane.slug) {
-    const notice = el("p", { class: "notice", role: "alert" });
     const remove = button("Delete project", { class: "delete-project", "data-slug": lane.slug }, () => {
       notice.textContent = "";
       // The server decides again on delete; the board may be out of date.
       if (cardCount(lane)) setTimeout(() => { notice.textContent = OCCUPIED; });
       else confirmDelete(lane);
     });
-    band.append(notice, remove);
+    band.append(remove);
   }
   return el("section", { class: "lane", "aria-label": lane.name, "data-slug": lane.slug },
     band,
@@ -396,9 +562,6 @@ function addProject() {
   row.append(open);
   return row;
 }
-
-// The board as last drawn.
-let current;
 
 function renderTotals() {
   const { columns, lanes, cardCount: total } = current;
