@@ -36,7 +36,8 @@ const catalogSchema = `CREATE TABLE IF NOT EXISTS projects(
 	ordering INTEGER NOT NULL DEFAULT 0,
 	hidden INTEGER NOT NULL DEFAULT 0,
 	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-)`
+);
+CREATE TABLE IF NOT EXISTS removed_projects(slug TEXT PRIMARY KEY)`
 
 var (
 	ErrInvalid         = errors.New("invalid input")
@@ -206,7 +207,27 @@ func (c catalog) require(ctx context.Context, slug string) error {
 	return err
 }
 
-// AddProject adds a catalog row.
+// removed returns the slugs of removed projects. A slug identifies one project
+// for good, so that a request made against a stale board never reaches another.
+func (c catalog) removed(ctx context.Context) (map[string]bool, error) {
+	rows, err := c.tx.QueryContext(ctx, `SELECT slug FROM removed_projects`)
+	if err != nil {
+		return nil, fmt.Errorf("read removed projects: %w", err)
+	}
+	defer rows.Close()
+	slugs := map[string]bool{}
+	for rows.Next() {
+		var slug string
+		if err := rows.Scan(&slug); err != nil {
+			return nil, fmt.Errorf("read removed projects: %w", err)
+		}
+		slugs[slug] = true
+	}
+	return slugs, rows.Err()
+}
+
+// AddProject adds a catalog row. The slug of a removed project is refused with
+// ErrProjectExists.
 func (s *Store) AddProject(ctx context.Context, p Project) error {
 	if !slugPattern.MatchString(p.Slug) {
 		return fmt.Errorf("project slug %q: %w", p.Slug, ErrInvalid)
@@ -222,6 +243,13 @@ func (s *Store) AddProject(ctx context.Context, p Project) error {
 		if !errors.Is(err, ErrProjectNotFound) {
 			return err
 		}
+		removed, err := c.removed(ctx)
+		if err != nil {
+			return err
+		}
+		if removed[p.Slug] {
+			return fmt.Errorf("project slug %q was used by a removed project: %w", p.Slug, ErrProjectExists)
+		}
 		_, err = c.tx.ExecContext(ctx,
 			`INSERT INTO projects (slug, label, hint, color, ordering, hidden) VALUES (?, ?, ?, ?, ?, ?)`,
 			p.Slug, p.Label, p.Hint, p.Color, p.Ordering, p.Hidden)
@@ -236,8 +264,8 @@ const MaxProjectName = 80
 const newProjectColor = "#52745C"
 
 // CreateProject adds a project called name, trimmed, after the existing ones.
-// Its slug is derived from the name and is one that no catalog row or stored
-// card uses, so a new project never adopts the records of a removed one.
+// Its slug is derived from the name and is one that no project, past or present,
+// or stored card has used.
 func (s *Store) CreateProject(ctx context.Context, name string) (Project, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > MaxProjectName {
@@ -249,7 +277,10 @@ func (s *Store) CreateProject(ctx context.Context, name string) (Project, error)
 		if err != nil {
 			return err
 		}
-		used := map[string]bool{}
+		used, err := c.removed(ctx)
+		if err != nil {
+			return err
+		}
 		for _, other := range projects {
 			used[other.Slug] = true
 			p.Ordering = max(p.Ordering, other.Ordering+1)
@@ -312,6 +343,9 @@ func (s *Store) RemoveProject(ctx context.Context, slug string) error {
 			if !slices.Contains(card.Labels, archivedLabel) {
 				return fmt.Errorf("project %q: %w", slug, ErrProjectOccupied)
 			}
+		}
+		if _, err := c.tx.ExecContext(ctx, `INSERT INTO removed_projects (slug) VALUES (?)`, slug); err != nil {
+			return err
 		}
 		_, err = c.tx.ExecContext(ctx, `DELETE FROM projects WHERE slug = ?`, slug)
 		return err

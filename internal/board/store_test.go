@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -322,19 +323,20 @@ func TestProjects(t *testing.T) {
 func TestRemovalSerializedWithCreation(t *testing.T) {
 	root := t.TempDir()
 	first, second := open(t, root), open(t, root)
-	for range 20 {
-		project(t, first, "p", 0)
+	for i := range 20 {
+		slug := fmt.Sprintf("p%d", i)
+		project(t, first, slug, 0)
 		var wg sync.WaitGroup
 		var createErr, removeErr error
 		var made Card
 		wg.Add(2)
-		go func() { defer wg.Done(); made, createErr = first.CreateCard(ctx, "p", "t", "") }()
-		go func() { defer wg.Done(); removeErr = second.RemoveProject(ctx, "p") }()
+		go func() { defer wg.Done(); made, createErr = first.CreateCard(ctx, slug, "t", "") }()
+		go func() { defer wg.Done(); removeErr = second.RemoveProject(ctx, slug) }()
 		wg.Wait()
 		switch {
 		case createErr == nil && errors.Is(removeErr, ErrProjectOccupied):
 			must(t, first.Move(ctx, made.ID, "", Draft))
-			must(t, first.RemoveProject(ctx, "p"))
+			must(t, first.RemoveProject(ctx, slug))
 		case removeErr == nil && errors.Is(createErr, ErrProjectNotFound):
 		default:
 			t.Fatalf("create = %v, remove = %v", createErr, removeErr)
@@ -405,4 +407,31 @@ func TestCreateProject(t *testing.T) {
 	must(t, err)
 	must(t, s.RemoveProject(ctx, "zeta-lane"))
 	create("Zeta lane", "zeta-lane-3")
+}
+
+// A removed project's slug stays taken, even with no record carrying it, so a
+// delete confirmed against a stale board cannot remove a replacement.
+func TestRemovedSlugNotReused(t *testing.T) {
+	root := t.TempDir()
+	s := open(t, root)
+	old, err := s.CreateProject(ctx, "Field-Notes")
+	must(t, err)
+	must(t, s.RemoveProject(ctx, old.Slug))
+	must(t, s.Close())
+
+	s = open(t, root)
+	replacement, err := s.CreateProject(ctx, "Field Notes")
+	must(t, err)
+	if replacement.Slug == old.Slug {
+		t.Fatalf("slug %q reused", old.Slug)
+	}
+	if err := s.RemoveProject(ctx, old.Slug); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("stale remove = %v", err)
+	}
+	if err := s.AddProject(ctx, Project{Slug: old.Slug, Label: "x", Color: "red"}); !errors.Is(err, ErrProjectExists) {
+		t.Fatalf("add removed slug = %v", err)
+	}
+	if lanes := read(t, s).Lanes; len(lanes) != 1 || lanes[0].Slug != replacement.Slug {
+		t.Fatalf("lanes = %+v", lanes)
+	}
 }

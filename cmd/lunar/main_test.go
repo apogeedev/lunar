@@ -74,6 +74,10 @@ func TestProjectAPI(t *testing.T) {
 	do("DELETE", "/api/projects/atlas", "", http.StatusConflict, "project_occupied")
 	do("DELETE", "/api/projects/estuary", "", http.StatusNoContent, "")
 	do("DELETE", "/api/projects/estuary", "", http.StatusNotFound, "project_not_found")
+	// A confirmation opened before the removal cannot delete a replacement.
+	do("POST", "/api/projects", `{"name":"Estuary"}`, http.StatusCreated, `"slug":"estuary-2"`)
+	do("DELETE", "/api/projects/estuary", "", http.StatusNotFound, "project_not_found")
+	do("GET", "/api/board", "", http.StatusOK, `"slug":"estuary-2"`)
 	do("GET", "/api/board", "", http.StatusOK, `"name":"Atlas"`)
 }
 
