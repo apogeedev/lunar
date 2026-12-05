@@ -9,6 +9,8 @@ func TestTitle(t *testing.T) {
 	// One character each, made of several code points.
 	family := "👨‍👩‍👧‍👦"
 	accent := "é"
+	// A consonant, virama, consonant conjunct (Unicode rule GB9c).
+	conjunct := "क्ष"
 	x := func(n int) string { return strings.Repeat("x", n) }
 	for _, tc := range []struct{ prompt, want string }{
 		{"", ""},
@@ -20,6 +22,8 @@ func TestTitle(t *testing.T) {
 		{x(70) + " yz", x(70) + "…"},
 		{strings.Repeat(family, 72), strings.Repeat(family, 72)},
 		{strings.Repeat(family, 73), strings.Repeat(family, 71) + "…"},
+		{strings.Repeat(conjunct, 72), strings.Repeat(conjunct, 72)},
+		{strings.Repeat(conjunct, 73), strings.Repeat(conjunct, 71) + "…"},
 		{strings.Repeat(accent, 73), strings.Repeat(accent, 71) + "…"},
 	} {
 		if got := Title(tc.prompt); got != tc.want {

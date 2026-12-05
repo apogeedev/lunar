@@ -3,7 +3,7 @@ package board
 import (
 	"strings"
 
-	"github.com/rivo/uniseg"
+	"github.com/clipperhouse/uax29/v2/graphemes"
 )
 
 // MaxTitle is the longest title Title returns, in user-perceived characters
@@ -16,15 +16,14 @@ const MaxTitle = 72
 func Title(prompt string) string {
 	text := strings.Join(strings.Fields(prompt), " ")
 	// cut is the length in bytes of the first MaxTitle-1 characters.
-	cut, n, state := 0, 0, -1
-	for rest := text; rest != ""; n++ {
+	cut := 0
+	clusters := graphemes.FromString(text)
+	for n := 0; clusters.Next(); n++ {
 		if n == MaxTitle {
 			return strings.TrimRight(text[:cut], " ") + "…"
 		}
-		var cluster string
-		cluster, rest, _, state = uniseg.FirstGraphemeClusterInString(rest, state)
-		if n < MaxTitle-1 {
-			cut += len(cluster)
+		if n == MaxTitle-2 {
+			cut = clusters.End()
 		}
 	}
 	return text

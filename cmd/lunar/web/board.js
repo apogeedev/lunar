@@ -84,6 +84,9 @@ async function showCard(id) {
   dialog.addEventListener("close", () => cardButton(id)?.focus());
 }
 
+// Blank as the server defines it. trim() differs: it keeps U+0085 and drops U+FEFF.
+const isBlank = (text) => !/\P{White_Space}/u.test(text);
+
 function newCard(lane) {
   const input = el("textarea", { id: "card-prompt", rows: "6", placeholder: "Describe the task…", autofocus: "" });
   const error = el("p", { class: "notice", role: "alert" });
@@ -94,7 +97,7 @@ function newCard(lane) {
   let created = false;
   const setSaving = (value) => {
     saving = input.readOnly = cancel.disabled = close.disabled = value;
-    create.disabled = value || !input.value.trim();
+    create.disabled = value || isBlank(input.value);
   };
   input.addEventListener("input", () => setSaving(false));
   const form = el("form", {},
