@@ -24,21 +24,4 @@ agents:
     
 llm:
   base-url: http://localhost:8083
-  model: gemma-4-e2b-qat
-  manage-server: true
-  models-dir: ~/local-llm/models
-  hf-repo: unsloth/gemma-4-E2B-it-qat-GGUF
-  model-file: gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
-  draft-model-file: mtp-gemma-4-E2B-it.gguf
-  ctx-size: 131072
-  min-ram-gb: 10
-  server-binary: llama-server
-  server-args:
-    - --temp
-    - "1.0"
-    - --top-p
-    - "0.95"
-    - --min-p
-    - "0.01"
-    - --top-k
-    - "64"
+  model: gemma-4-12b-qat
