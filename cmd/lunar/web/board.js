@@ -81,16 +81,19 @@ function render({ projects }) {
     ...STAGES.map((stage) => el("li", {}, `${stage.name} ${inStage(cards, stage).length}`)),
   );
 
-  const empty = projects.length ? [] : [el("div", { class: "empty-board" },
-    el("h2", {}, "No projects yet"),
-    el("p", {}, "Your first project will appear here as a lane with four columns."),
-  )];
+  const lanes = projects.length ? [...projects.map(lane), addProject()] : [
+    el("div", { class: "empty-state" },
+      el("div", { class: "empty-board" },
+        el("h2", {}, "No projects yet"),
+        el("p", {}, "Your first project will appear here as a lane with four columns."),
+      ),
+      addProject(),
+    ),
+  ];
   document.getElementById("board").replaceChildren(
     el("div", { class: "matrix" },
       columnHeaders(cards),
-      ...projects.map(lane),
-      ...empty,
-      addProject(),
+      ...lanes,
     ),
   );
 }

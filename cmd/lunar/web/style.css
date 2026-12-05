@@ -103,7 +103,7 @@ h1 { font-size: 19px; line-height: 1.2; }
 }
 
 /* Board. One scroll container, so headers and lanes move together. */
-main { flex: 1; min-height: 0; overflow: auto; }
+main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 
 /* Narrower than this, the whole matrix scrolls sideways. */
 .matrix { min-width: 950px; }
@@ -185,12 +185,15 @@ main { flex: 1; min-height: 0; overflow: auto; }
 .card-id { min-width: 0; color: var(--muted); }
 .card h3 { font-size: 13px; font-weight: 600; }
 
+/* The matrix can be wider than the screen, so the empty state takes the visible
+   width of the board and stays there while the column headers scroll. */
+.empty-state { position: sticky; left: 0; width: 100cqw; }
 .empty-board { padding: 40px 20px 24px; text-align: center; }
 .empty-board h2 { font-size: 15px; }
 .empty-board p { color: var(--muted); }
 
 .add-project { padding: 10px 12px; }
-.empty-board + .add-project { text-align: center; }
+.empty-state .add-project { text-align: center; }
 
 .add-project button {
   padding: 6px 14px;
