@@ -5,7 +5,7 @@ the local Overview entry page.
 
 ## Build and run
 
-Prerequisites: Go 1.22 or newer and `make`.
+Prerequisites: Go 1.24 or newer and `make`.
 
 From the repository root, build first and run second:
 
