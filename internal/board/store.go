@@ -229,6 +229,71 @@ func (s *Store) AddProject(ctx context.Context, p Project) error {
 	})
 }
 
+// MaxProjectName is the longest project name CreateProject accepts, in runes.
+const MaxProjectName = 80
+
+// newProjectColor is the catalog color of projects created by name.
+const newProjectColor = "#52745C"
+
+// CreateProject adds a project called name, trimmed, after the existing ones.
+// Its slug is derived from the name and is one that no catalog row or stored
+// card uses, so a new project never adopts the records of a removed one.
+func (s *Store) CreateProject(ctx context.Context, name string) (Project, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > MaxProjectName {
+		return Project{}, fmt.Errorf("project name must have 1 to %d characters: %w", MaxProjectName, ErrInvalid)
+	}
+	p := Project{Label: name, Color: newProjectColor}
+	err := s.locked(ctx, func(c catalog) error {
+		projects, err := c.projects(ctx)
+		if err != nil {
+			return err
+		}
+		used := map[string]bool{}
+		for _, other := range projects {
+			used[other.Slug] = true
+			p.Ordering = max(p.Ordering, other.Ordering+1)
+		}
+		cards, err := s.cards.ListCards(ctx, bdd.ListOptions{All: true})
+		if err != nil {
+			return err
+		}
+		for _, card := range cards {
+			for _, label := range card.Labels {
+				if slug, ok := strings.CutPrefix(label, projectPrefix); ok {
+					used[slug] = true
+				}
+			}
+		}
+		base := slugify(name)
+		p.Slug = base
+		for n := 2; used[p.Slug]; n++ {
+			p.Slug = fmt.Sprintf("%s-%d", base, n)
+		}
+		_, err = c.tx.ExecContext(ctx,
+			`INSERT INTO projects (slug, label, color, ordering) VALUES (?, ?, ?, ?)`,
+			p.Slug, p.Label, p.Color, p.Ordering)
+		return err
+	})
+	if err != nil {
+		return Project{}, err
+	}
+	return p, nil
+}
+
+var nonSlug = regexp.MustCompile(`[^a-z0-9]+`)
+
+// slugify reduces name to at most 48 slug characters, leaving room within
+// slugPattern for a numeric suffix.
+func slugify(name string) string {
+	slug := strings.Trim(nonSlug.ReplaceAllString(strings.ToLower(name), "-"), "-")
+	slug = strings.TrimRight(slug[:min(len(slug), 48)], "-")
+	if slug == "" {
+		return "project"
+	}
+	return slug
+}
+
 // RemoveProject removes a project that has no unarchived cards. Archived cards
 // keep their records and labels.
 func (s *Store) RemoveProject(ctx context.Context, slug string) error {

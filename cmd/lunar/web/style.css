@@ -8,6 +8,7 @@
   --review: #94703C;
   --muted: #6B7068;
   --line: #E0DCD0;
+  --danger: #9A3F32;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -157,7 +158,7 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 }
 
 /* The name sits in the gutter and the count starts with the Draft column. */
-.band h2 { flex: 0 0 138px; font-size: 13px; }
+.band h2 { flex: 0 0 138px; min-width: 0; font-size: 13px; }
 .band span { color: var(--muted); }
 
 .cells { border-bottom: 1px solid var(--line); }
@@ -195,14 +196,42 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 .add-project { padding: 10px 12px; }
 .empty-state .add-project { text-align: center; }
 
-.add-project button {
+button, input {
   padding: 6px 14px;
   background: var(--card);
-  border: 1px dashed var(--muted);
+  border: 1px solid var(--line);
   border-radius: 6px;
-  color: var(--muted);
+  color: var(--text);
   font: inherit;
 }
+
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: 0.6; }
+
+.add-project button.add { border: 1px dashed var(--muted); color: var(--muted); }
+
+.add-project form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.add-project input { width: 260px; max-width: 100%; padding: 6px 10px; border-color: var(--muted); }
+.empty-state .add-project form { justify-content: center; }
+
+.notice { color: var(--danger); }
+.band .notice { margin-left: auto; }
+.band .delete-project { align-self: center; padding: 2px 10px; color: var(--muted); }
+
+dialog {
+  margin: auto;
+  width: min(360px, calc(100vw - 32px));
+  padding: 20px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--text);
+}
+
+dialog::backdrop { background: rgb(48 57 49 / 0.35); }
+dialog h2 { font-size: 15px; overflow-wrap: anywhere; }
+.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+button.danger { background: var(--danger); border-color: var(--danger); color: var(--card); }
 
 .load-error { padding: 20px; }
 

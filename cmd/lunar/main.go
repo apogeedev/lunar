@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -65,7 +64,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	handler, err := newHandler()
+	handler, err := newHandler(store)
 	if err != nil {
 		listener.Close()
 		return err
@@ -116,24 +115,4 @@ func listenLoopback(addr string) (net.Listener, error) {
 		return nil, fmt.Errorf("address %q is not a loopback IP such as 127.0.0.1", addr)
 	}
 	return net.Listen("tcp", addr)
-}
-
-// newHandler serves the embedded web assets, with the Overview at "/".
-func newHandler() (http.Handler, error) {
-	assets, err := fs.Sub(webFiles, "web")
-	if err != nil {
-		return nil, err
-	}
-	files := http.FileServerFS(assets)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		// Embedded files carry no modification time; avoid stale pages
-		// after a rebuild.
-		w.Header().Set("Cache-Control", "no-store")
-		files.ServeHTTP(w, r)
-	}), nil
 }

@@ -3,8 +3,9 @@
 Lunar is a local board served by a single executable. The current milestone is
 the local Overview entry page.
 
-The Overview currently shows built-in sample data, not stored data. Add
-`?fixture=empty` to the URL to see the empty board.
+The Overview shows the stored board. Create a project (a swimlane) with
+"+ add project" and delete an empty one with "Delete project". A project with
+cards on the board cannot be deleted; archived cards stay stored when it is.
 
 ## Build and run
 
@@ -22,7 +23,9 @@ default `http://127.0.0.1:7420/`. Open that URL in a browser. Press Ctrl-C to
 stop, and run `make run` again to restart.
 
 The web page is embedded in `bin/lunar`, so the executable can be copied or
-started from any directory. It listens on loopback only.
+started from any directory. It listens on loopback only,
+answers only requests addressed to a loopback host, and refuses cross-origin
+writes.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
@@ -37,7 +40,7 @@ Lunar keeps product data under `~/.lunar`, creating it on startup:
   workspace
 - `board/db.sqlite` holds the project catalog
 
-The page does not show this data yet. For an isolated run, name another data root:
+For an isolated run, name another data root:
 
 ```sh
 make run ARGS="-data /tmp/lunar-demo -addr 127.0.0.1:0"

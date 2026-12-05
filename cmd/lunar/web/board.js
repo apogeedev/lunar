@@ -1,11 +1,6 @@
-import { loadBoard } from "./adapter.js";
+import { createProject, deleteProject, loadBoard } from "./adapter.js";
 
-const STAGES = [
-  { key: "draft", name: "Draft" },
-  { key: "in_progress", name: "In progress" },
-  { key: "in_review", name: "In review" },
-  { key: "done", name: "Done" },
-];
+const OCCUPIED = "Move or archive the remaining cards before deleting this project.";
 
 // All board text goes through textContent, so stored titles stay inert.
 function el(tag, attrs = {}, ...children) {
@@ -15,73 +10,187 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
-const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-const inStage = (cards, stage) => cards.filter((c) => c.stage === stage.key);
-const marker = (stage) => el("span", { class: `marker ${stage.key}`, "aria-hidden": "true" });
+function button(text, attrs, onClick) {
+  const node = el("button", { type: "button", ...attrs }, text);
+  if (onClick) node.addEventListener("click", onClick);
+  return node;
+}
 
-function columnHeaders(cards) {
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const marker = (key) => el("span", { class: `marker ${key}`, "aria-hidden": "true" });
+const cardCount = (lane) => lane.cells.reduce((sum, cell) => sum + cell.count, 0);
+
+function columnHeaders(columns) {
   return el("div", { class: "row columns" },
     el("div", {}, "Project"),
-    ...STAGES.map((stage) => el("div", {},
-      marker(stage),
-      el("span", {}, stage.name),
-      el("span", { class: "count mono" }, String(inStage(cards, stage).length)),
+    ...columns.map((column) => el("div", {},
+      marker(column.key),
+      el("span", {}, column.name),
+      el("span", { class: "count mono" }, String(column.count)),
     )),
   );
 }
 
-function cardItem(card, stage) {
+function cardItem(card, column) {
   return el("li", { class: "card" },
     el("div", { class: "card-top" },
       el("span", { class: "card-id mono" }, card.id),
-      marker(stage),
+      marker(column.key),
     ),
     el("h3", {}, card.title),
   );
 }
 
-function cell(project, stage) {
-  const cards = inStage(project.cards, stage);
-  const body = cards.length
-    ? el("ul", {}, ...cards.map((card) => cardItem(card, stage)))
+function cellGroup(lane, cell, column) {
+  const body = cell.cards.length
+    ? el("ul", {}, ...cell.cards.map((card) => cardItem(card, column)))
     : el("p", { class: "empty-cell" },
         el("span", { "aria-hidden": "true" }, "—"),
         el("span", { class: "visually-hidden" }, "No cards"),
       );
-  return el("div", { class: "cell", role: "group", "aria-label": `${project.label}, ${stage.name}` }, body);
+  return el("div", { class: "cell", role: "group", "aria-label": `${lane.name}, ${column.name}` }, body);
 }
 
-function lane(project) {
-  return el("section", { class: "lane", "aria-label": project.label },
-    el("div", { class: "band" },
-      el("h2", {}, project.label),
-      el("span", { class: "mono" }, plural(project.cards.length, "card")),
-    ),
+function laneSection(lane, columns) {
+  const band = el("div", { class: "band" },
+    el("h2", {}, lane.name),
+    el("span", { class: "mono" }, plural(cardCount(lane), "card")),
+  );
+  // Unassigned is not a project, so it has nothing to delete.
+  if (lane.slug) {
+    const notice = el("p", { class: "notice", role: "alert" });
+    const remove = button("Delete project", { class: "delete-project", "data-slug": lane.slug }, () => {
+      notice.textContent = "";
+      // The server decides again on delete; the board may be out of date.
+      if (cardCount(lane)) setTimeout(() => { notice.textContent = OCCUPIED; });
+      else confirmDelete(lane);
+    });
+    band.append(notice, remove);
+  }
+  return el("section", { class: "lane", "aria-label": lane.name, "data-slug": lane.slug },
+    band,
     el("div", { class: "row cells" },
       el("div", { class: "gutter" }),
-      ...STAGES.map((stage) => cell(project, stage)),
+      ...lane.cells.map((cell, i) => cellGroup(lane, cell, columns[i])),
     ),
   );
 }
 
-// The project controls are wired up together with storage; until then the
-// button marks where projects are created.
-function addProject() {
-  return el("div", { class: "add-project" },
-    el("button", { type: "button", disabled: "" }, "+ add project"),
-  );
+const laneElement = (slug) => document.querySelector(`.lane[data-slug="${CSS.escape(slug)}"]`);
+
+function showNotice(slug, text) {
+  const notice = laneElement(slug)?.querySelector(".notice");
+  if (notice) notice.textContent = text;
 }
 
-function render({ projects }) {
-  const cards = projects.flatMap((project) => project.cards);
+function confirmDelete(lane) {
+  const title = el("h2", { id: "confirm-title" }, `Delete ${lane.name}?`);
+  const cancel = button("Cancel", { autofocus: "" }, () => dialog.close());
+  const confirm = button("Delete project", { class: "danger" }, async () => {
+    confirm.disabled = cancel.disabled = true;
+    let failure = "";
+    try {
+      await deleteProject(lane.slug);
+    } catch (error) {
+      // Already gone, for example deleted in another tab, is what was asked.
+      if (error.code !== "project_not_found") {
+        console.error(error);
+        failure = error.code === "project_occupied" ? OCCUPIED : "Couldn’t delete project. Try again.";
+      }
+    }
+    dialog.close();
+    // A refused delete usually means the board is stale, so reload either way.
+    // If that fails after a failed delete, the lane stays as it was.
+    try {
+      render(await loadBoard());
+    } catch (error) {
+      console.error(error);
+      if (!failure) return showLoadError();
+    }
+    if (failure) {
+      showNotice(lane.slug, failure);
+      laneElement(lane.slug)?.querySelector(".delete-project").focus();
+    } else {
+      document.querySelector(".add-project button")?.focus();
+    }
+  });
+  const dialog = el("dialog", { "aria-labelledby": "confirm-title" },
+    title,
+    el("div", { class: "actions" }, cancel, confirm),
+  );
+  // Escape must not hide a delete that is still running.
+  dialog.addEventListener("cancel", (event) => { if (confirm.disabled) event.preventDefault(); });
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+}
 
+// The "+ add project" row, which expands in place into the creation form.
+function addProject() {
+  const row = el("div", { class: "add-project" });
+  const open = button("+ add project", { class: "add" }, () => {
+    row.replaceChildren(form);
+    input.focus();
+  });
+  const input = el("input", { id: "project-name", maxlength: "80", autocomplete: "off", required: "" });
+  const create = el("button", { type: "submit" }, "Create");
+  const cancel = button("Cancel", {}, () => close());
+  const error = el("p", { class: "notice", role: "alert" });
+  const form = el("form", { novalidate: "" },
+    el("label", { for: "project-name" }, "Project name"),
+    input, create, cancel, error,
+  );
+  const close = () => {
+    form.reset();
+    error.textContent = "";
+    row.replaceChildren(open);
+    open.focus();
+  };
+  form.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !create.disabled) close();
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (create.disabled) return;
+    error.textContent = "";
+    if (!input.value.trim()) {
+      error.textContent = "Enter a project name.";
+      input.focus();
+      return;
+    }
+    create.disabled = cancel.disabled = input.readOnly = true;
+    let project;
+    try {
+      project = await createProject(input.value);
+    } catch (failure) {
+      console.error(failure);
+      create.disabled = cancel.disabled = input.readOnly = false;
+      error.textContent = "Couldn’t create project. Try again.";
+      input.focus();
+      return;
+    }
+    try {
+      render(await loadBoard());
+    } catch (failure) {
+      console.error(failure);
+      return showLoadError();
+    }
+    document.querySelector(".add-project button")?.focus({ preventScroll: true });
+    laneElement(project.slug)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  });
+  row.append(open);
+  return row;
+}
+
+function render({ columns, lanes, cardCount: total }) {
+  const projects = lanes.filter((lane) => lane.slug).length;
   document.getElementById("totals").textContent =
-    `${plural(projects.length, "project")} · ${plural(cards.length, "card")}`;
+    `${plural(projects, "project")} · ${plural(total, "card")}`;
   document.getElementById("stage-counts").replaceChildren(
-    ...STAGES.map((stage) => el("li", {}, `${stage.name} ${inStage(cards, stage).length}`)),
+    ...columns.map((column) => el("li", {}, `${column.name} ${column.count}`)),
   );
 
-  const lanes = projects.length ? [...projects.map(lane), addProject()] : [
+  const rows = lanes.length ? [...lanes.map((lane) => laneSection(lane, columns)), addProject()] : [
     el("div", { class: "empty-state" },
       el("div", { class: "empty-board" },
         el("h2", {}, "No projects yet"),
@@ -90,11 +199,15 @@ function render({ projects }) {
       addProject(),
     ),
   ];
+  const board = document.getElementById("board");
+  const { scrollTop, scrollLeft } = board;
+  board.replaceChildren(el("div", { class: "matrix" }, columnHeaders(columns), ...rows));
+  board.scrollTo(scrollLeft, scrollTop);
+}
+
+function showLoadError() {
   document.getElementById("board").replaceChildren(
-    el("div", { class: "matrix" },
-      columnHeaders(cards),
-      ...lanes,
-    ),
+    el("p", { class: "load-error", role: "alert" }, "Couldn’t load the board. Reload to try again."),
   );
 }
 
@@ -102,7 +215,5 @@ try {
   render(await loadBoard());
 } catch (error) {
   console.error(error);
-  document.getElementById("board").replaceChildren(
-    el("p", { class: "load-error", role: "alert" }, "Couldn’t load the board. Reload to try again."),
-  );
+  showLoadError();
 }

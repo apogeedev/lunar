@@ -1,37 +1,30 @@
-// Fixture adapter. Storage replaces this module; the renderer only relies on
-// loadBoard() resolving to:
-//   { projects: [{ slug, label, cards: [{ id, title, stage }] }] }
-// with projects in display order, only visible (unarchived) cards, and stage
-// one of "draft", "in_progress", "in_review" or "done".
-//
-// Open /?fixture=empty to see the empty board.
+// Board API client. loadBoard() resolves to the board read contract:
+//   { columns: [{ key, name, count }], lanes: [{ slug, name, cells }], cardCount }
+// where cells has one { column, count, cards: [{ id, title }] } per column and
+// the lane with an empty slug is Unassigned.
 
-const card = (id, stage, title) => ({ id, stage, title });
-
-const populated = {
-  projects: [
-    { slug: "atlas", label: "Atlas", cards: [
-      card("LN-101", "draft", "Sketch keyboard shortcuts"),
-      card("LN-102", "draft", "Map empty states"),
-      card("LN-103", "in_progress", "Build the command menu"),
-      card("LN-104", "in_review", "Check focus indicators"),
-      card("LN-105", "done", "Align button spacing"),
-    ] },
-    { slug: "estuary", label: "Estuary", cards: [
-      card("LN-106", "draft", "Plan index refresh"),
-      card("LN-107", "in_progress", "Index sample assets"),
-      card("LN-108", "in_progress", "Cache recent results"),
-      card("LN-109", "done", "Document the data format"),
-    ] },
-    { slug: "solstice", label: "Solstice", cards: [
-      card("LN-110", "in_progress", "Tune contrast levels"),
-      card("LN-111", "in_review", "Review type scale"),
-      card("LN-112", "done", "Export color tokens"),
-    ] },
-  ],
-};
+// Failed requests throw an Error whose code is the server's error code, if any.
+async function request(path, options) {
+  const response = await fetch(path, options);
+  if (response.ok) return response;
+  const error = new Error(`${path}: ${response.status}`);
+  error.code = (await response.json().catch(() => ({}))).error;
+  throw error;
+}
 
 export async function loadBoard() {
-  const name = new URLSearchParams(location.search).get("fixture");
-  return name === "empty" ? { projects: [] } : populated;
+  return (await request("/api/board")).json();
+}
+
+export async function createProject(name) {
+  const response = await request("/api/projects", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  return response.json();
+}
+
+export async function deleteProject(slug) {
+  await request(`/api/projects/${encodeURIComponent(slug)}`, { method: "DELETE" });
 }

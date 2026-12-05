@@ -368,3 +368,41 @@ func TestConcurrentFirstOpen(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCreateProject(t *testing.T) {
+	s := open(t, t.TempDir())
+	project(t, s, "seeded", 5)
+	create := func(name, slug string) {
+		t.Helper()
+		p, err := s.CreateProject(ctx, name)
+		must(t, err)
+		if p.Slug != slug || p.Label != strings.TrimSpace(name) {
+			t.Fatalf("CreateProject(%q) = %+v", name, p)
+		}
+	}
+	create(" Zeta Lane! ", "zeta-lane")
+	create("Zeta lane", "zeta-lane-2")
+	create("月", "project")
+	create(strings.Repeat("é", MaxProjectName), "project-2")
+	create(strings.Repeat("a", 47)+" bc", strings.Repeat("a", 47))
+
+	var names []string
+	for _, lane := range read(t, s).Lanes[:3] {
+		names = append(names, lane.Name)
+	}
+	if want := []string{"Label seeded", "Zeta Lane!", "Zeta lane"}; !slices.Equal(names, want) {
+		t.Fatalf("lanes = %v", names)
+	}
+	for _, name := range []string{"", " \t", strings.Repeat("a", MaxProjectName+1), "\xff"} {
+		if _, err := s.CreateProject(ctx, name); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("CreateProject(%q) = %v", name, err)
+		}
+	}
+
+	// A slug still carried by an archived record is not reused.
+	c := card(t, s, "zeta-lane", "old", "")
+	_, err := s.cards.AddLabel(ctx, c.ID, archivedLabel, actor)
+	must(t, err)
+	must(t, s.RemoveProject(ctx, "zeta-lane"))
+	create("Zeta lane", "zeta-lane-3")
+}

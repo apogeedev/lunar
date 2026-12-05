@@ -1,0 +1,109 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+
+	"lunar/internal/board"
+)
+
+// maxRequestBytes bounds a request body.
+const maxRequestBytes = 4 << 10
+
+// newHandler serves the embedded web assets, with the Overview at "/", and the
+// board API under /api/. Requests must name a loopback host, and cross-origin
+// writes are refused.
+func newHandler(store *board.Store) (http.Handler, error) {
+	assets, err := fs.Sub(webFiles, "web")
+	if err != nil {
+		return nil, err
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("GET /", http.FileServerFS(assets))
+	mux.HandleFunc("GET /api/board", func(w http.ResponseWriter, r *http.Request) {
+		b, err := store.Read(r.Context())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, b)
+	})
+	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(&in); err != nil {
+			writeError(w, board.ErrInvalid)
+			return
+		}
+		p, err := store.CreateProject(r.Context(), in.Name)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{"slug": p.Slug, "name": p.Label})
+	})
+	mux.HandleFunc("DELETE /api/projects/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		if err := store.RemoveProject(r.Context(), r.PathValue("slug")); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	protected := http.NewCrossOriginProtection().Handler(mux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A page on another name can be rebound to this address; only
+		// loopback names may reach the board.
+		if !loopbackHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		// Embedded files carry no modification time; avoid stale pages
+		// after a rebuild. Board data must not be cached either.
+		w.Header().Set("Cache-Control", "no-store")
+		protected.ServeHTTP(w, r)
+	}), nil
+}
+
+// loopbackHost reports whether a Host header names this machine's loopback.
+func loopbackHost(host string) bool {
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	} else if len(host) > 1 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	// A failed write means the client has gone.
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// writeError answers with a stable code; unexpected errors are only logged.
+func writeError(w http.ResponseWriter, err error) {
+	status, code := http.StatusInternalServerError, "internal"
+	switch {
+	case errors.Is(err, board.ErrInvalid):
+		status, code = http.StatusBadRequest, "invalid"
+	case errors.Is(err, board.ErrProjectNotFound):
+		status, code = http.StatusNotFound, "project_not_found"
+	case errors.Is(err, board.ErrProjectOccupied):
+		status, code = http.StatusConflict, "project_occupied"
+	default:
+		log.Print("lunar: ", err)
+	}
+	writeJSON(w, status, map[string]string{"error": code})
+}
