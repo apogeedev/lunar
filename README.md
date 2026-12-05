@@ -3,6 +3,9 @@
 Lunar is a local board served by a single executable. The current milestone is
 the local Overview entry page.
 
+The Overview currently shows built-in sample data, not stored data. Add
+`?fixture=empty` to the URL to see the empty board.
+
 ## Build and run
 
 Prerequisites: Go 1.24 or newer and `make`.

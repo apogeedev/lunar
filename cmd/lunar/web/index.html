@@ -5,16 +5,26 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Overview · Lunar</title>
   <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/board.js"></script>
 </head>
 <body>
   <nav aria-label="Workspace">
-    <p class="brand">Lunar</p>
+    <p class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 1a11.5 11.5 0 1 0 14 14A10 10 0 0 1 9 1Z"/></svg>
+      Lunar
+    </p>
     <p class="section">Workspace</p>
     <a href="/" aria-current="page">Overview</a>
   </nav>
   <div class="content">
-    <header><h1>Overview</h1></header>
-    <main></main>
+    <header>
+      <div>
+        <h1>Overview</h1>
+        <p id="totals" class="mono"></p>
+      </div>
+      <ul id="stage-counts" class="mono" aria-label="Cards by stage"></ul>
+    </header>
+    <main id="board" tabindex="0" aria-label="Board"></main>
   </div>
 </body>
 </html>
