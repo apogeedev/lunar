@@ -7,6 +7,16 @@ const DRAG_TYPE = "application/x-lunar-card";
 // The board as last drawn; its lanes and columns are the move destinations.
 let current;
 
+// Reloads run one at a time, so an earlier response cannot overwrite a later
+// one, and what follows each reload (focus, notices) happens in the same order.
+let refreshed = Promise.resolve();
+
+function refreshBoard() {
+  const next = refreshed.then(async () => render(await freshBoard()));
+  refreshed = next.catch(() => {});
+  return next;
+}
+
 // All board text goes through textContent, so stored titles stay inert.
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -120,7 +130,7 @@ let moving = false;
 // Renders the board after a successful move, focusing and announcing the card.
 async function showMoved(id, project, column) {
   try {
-    render(await freshBoard());
+    await refreshBoard();
   } catch (error) {
     console.error(error);
     return showLoadError();
@@ -131,11 +141,17 @@ async function showMoved(id, project, column) {
   if (lane) announce(`Moved to ${lane.name} / ${stage.name}.`);
 }
 
+// Unassigned has an empty slug, which a required select treats as no choice,
+// so project option values carry a prefix.
+const projectValue = (slug) => `p:${slug}`;
+const projectSlug = (value) => value.slice(projectValue("").length);
+const projectOptions = () => current.lanes.map((lane) => [projectValue(lane.slug), lane.name]);
+
 // The "Move card" button of the card details, which expands into the form.
 function moveControls(card, dialog, close, onMoved) {
   const row = el("div", { class: "move" });
   const open = button("Move card", {}, () => {
-    fill(project, current.lanes.map((lane) => [lane.slug, lane.name]), card.project);
+    fill(project, projectOptions(), projectValue(card.project));
     fill(column, current.columns.map((stage) => [stage.key, stage.name]), card.column);
     error.textContent = "";
     row.replaceChildren(form);
@@ -167,7 +183,7 @@ function moveControls(card, dialog, close, onMoved) {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (moving) return;
-    const to = { project: project.value, column: column.value };
+    const to = { project: projectSlug(project.value), column: column.value };
     if (to.project === card.project && to.column === card.column) return collapse();
     error.textContent = "";
     // Disabling the button would drop focus outside the dialog, where the
@@ -180,8 +196,8 @@ function moveControls(card, dialog, close, onMoved) {
       console.error(failure);
       // A refused move can mean the board is stale, so offer fresh choices.
       try {
-        render(await freshBoard());
-        fill(project, current.lanes.map((lane) => [lane.slug, lane.name]), to.project);
+        await refreshBoard();
+        fill(project, projectOptions(), projectValue(to.project));
       } catch (reload) {
         console.error(reload);
       }
@@ -217,7 +233,7 @@ async function dropCard({ id, project, column }, to) {
   } catch (failure) {
     console.error(failure);
     try {
-      render(await freshBoard());
+      await refreshBoard();
     } catch (reload) {
       // The board on screen still shows the card where it was.
       console.error(reload);
@@ -308,7 +324,7 @@ function newCard(lane) {
     created = true;
     dialog.close();
     try {
-      render(await freshBoard());
+      await refreshBoard();
     } catch (failure) {
       console.error(failure);
       return showLoadError();
@@ -486,7 +502,7 @@ function confirmDelete(lane) {
     // A refused delete usually means the board is stale, so reload either way.
     // If that fails after a failed delete, the lane stays as it was.
     try {
-      render(await freshBoard());
+      await refreshBoard();
     } catch (error) {
       console.error(error);
       if (!failure) return showLoadError();
@@ -551,7 +567,7 @@ function addProject() {
       return;
     }
     try {
-      render(await freshBoard());
+      await refreshBoard();
     } catch (failure) {
       console.error(failure);
       return showLoadError();
@@ -600,7 +616,7 @@ function showLoadError() {
 }
 
 try {
-  render(await freshBoard());
+  await refreshBoard();
 } catch (error) {
   console.error(error);
   showLoadError();
