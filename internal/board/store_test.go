@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -204,8 +205,8 @@ func TestMove(t *testing.T) {
 	}
 }
 
-// A write that fails inside the database leaves the previous board, including
-// on the two-step path out of Done.
+// A failed write leaves the previous board. It also leaves the stored card,
+// except on the path out of Done, where Move documents what remains.
 func TestFailedWriteKeepsBoard(t *testing.T) {
 	root := t.TempDir()
 	s := open(t, root)
@@ -215,6 +216,13 @@ func TestFailedWriteKeepsBoard(t *testing.T) {
 	done := card(t, s, "a", "done", "")
 	must(t, s.Move(ctx, done.ID, "a", Done))
 	before := read(t, s)
+	stored := func(id string) bdd.Card {
+		t.Helper()
+		c, err := s.cards.GetCard(ctx, id)
+		must(t, err)
+		return *c
+	}
+	openBefore, doneBefore := stored(open1.ID), stored(done.ID)
 
 	raw, err := sql.Open("sqlite", filepath.Join(root, ".bdd", "bdd.sqlite"))
 	must(t, err)
@@ -231,8 +239,18 @@ func TestFailedWriteKeepsBoard(t *testing.T) {
 	if _, err := s.CreateCard(ctx, "b", "new", ""); err == nil {
 		t.Fatal("create succeeded")
 	}
+	must(t, s.Close())
+	s = open(t, root)
 	if after := read(t, s); !reflect.DeepEqual(before, after) {
 		t.Fatalf("board changed:\n%+v\n%+v", before, after)
+	}
+	if got := stored(open1.ID); !reflect.DeepEqual(got, openBefore) {
+		t.Fatalf("open card changed:\n%+v\n%+v", openBefore, got)
+	}
+	got := stored(done.ID)
+	if got.Status != bdd.StatusOpen || got.ClosedAt != nil || got.Revision <= doneBefore.Revision ||
+		!slices.Contains(got.Labels, reopeningLabel) || !slices.Contains(got.Labels, "project:a") {
+		t.Fatalf("half-reopened card = %+v", got)
 	}
 
 	// The half-reopened card can still be moved once writes work again.
@@ -243,6 +261,28 @@ func TestFailedWriteKeepsBoard(t *testing.T) {
 		if got := find(t, read(t, s), done.ID); got.Column != column || got.Project != "b" {
 			t.Fatalf("card = %+v", got)
 		}
+	}
+}
+
+// A target that cannot be stored as a label is refused before a move out of
+// Done writes anything. Only a catalog row written outside AddProject can be one.
+func TestMoveOutOfDoneValidatesFirst(t *testing.T) {
+	s := open(t, t.TempDir())
+	c := card(t, s, "", "done", "")
+	must(t, s.Move(ctx, c.ID, "", Done))
+	long := strings.Repeat("x", bdd.MaxLabelBytes)
+	_, err := s.catalog.ExecContext(ctx, `INSERT INTO projects (slug, label, color) VALUES (?, 'Long', 'red')`, long)
+	must(t, err)
+	before, err := s.cards.GetCard(ctx, c.ID)
+	must(t, err)
+
+	if err := s.Move(ctx, c.ID, long, Draft); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("move = %v", err)
+	}
+	after, err := s.cards.GetCard(ctx, c.ID)
+	must(t, err)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("card changed:\n%+v\n%+v", before, after)
 	}
 }
 

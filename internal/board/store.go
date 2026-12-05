@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/viq111/bdd"
 	_ "modernc.org/sqlite" // database/sql driver "sqlite"
@@ -278,7 +279,14 @@ func (s *Store) CreateCard(ctx context.Context, project, title, description stri
 }
 
 // Move puts a card in a project (empty for Unassigned) and column. Both change
-// in one write, and a failed move leaves the card where the board showed it.
+// in one write, and a failed move leaves the card unchanged.
+//
+// A move out of Done is the accepted exception. bdd has no atomic
+// reopen-with-update, so ReopenCard and UpdateCard are separate transactions,
+// preceded by one that adds reopeningLabel. If the move fails or the process
+// stops after ReopenCard, the stored card stays open, with closed_at cleared,
+// its revision bumped and the marker present. The board still shows it in Done,
+// in its old lane, and moving it again completes the transition.
 func (s *Store) Move(ctx context.Context, id, project string, column Column) error {
 	status, ok := columnStatus[column]
 	if !ok {
@@ -308,12 +316,19 @@ func (s *Store) Move(ctx context.Context, id, project string, column Column) err
 			update.AddLabels = []string{target}
 		}
 
+		// Reject what UpdateCard would refuse before the path out of Done has
+		// written anything.
+		for _, label := range slices.Concat(update.AddLabels, update.RemoveLabels) {
+			if label == "" || len(label) > bdd.MaxLabelBytes || !utf8.ValidString(label) {
+				return fmt.Errorf("label %q: %w", label, ErrInvalid)
+			}
+		}
+
 		switch {
 		case card.Status == status:
 		case card.Status == bdd.StatusClosed:
-			// bdd leaves a closed status only through ReopenCard, a separate
-			// write. The marker keeps the card in Done, in its old lane,
-			// until the update below commits.
+			// bdd leaves a closed status only through ReopenCard. The marker
+			// keeps the card in Done until the update below commits.
 			if _, err := s.cards.AddLabel(ctx, id, reopeningLabel, actor); err != nil {
 				return err
 			}
