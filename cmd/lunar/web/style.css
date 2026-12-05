@@ -283,7 +283,7 @@ dialog.card-detail[open], dialog.new-card[open] { display: flex; flex-direction:
 
 .load-error { padding: 20px; }
 
-#toast {
+.toast {
   position: fixed;
   bottom: 20px;
   left: 50%;
@@ -297,9 +297,9 @@ dialog.card-detail[open], dialog.new-card[open] { display: flex; flex-direction:
   color: var(--card);
 }
 
-#toast.failed { background: var(--danger); }
+.toast.failed { background: var(--danger); }
 /* Kept rendered while empty, as a hidden live region may not be announced. */
-#toast:empty { padding: 0; background: none; }
+.toast:empty { padding: 0; background: none; }
 
 @media (max-width: 640px) {
   nav { flex-basis: 128px; padding: 16px 8px; }

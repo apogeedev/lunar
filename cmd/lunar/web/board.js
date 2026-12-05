@@ -35,8 +35,15 @@ const cardButton = (id) => document.querySelector(`.card-open[data-id="${CSS.esc
 
 // A modal dialog that removes itself once closed.
 function openDialog(attrs, ...children) {
-  const dialog = el("dialog", attrs, ...children);
-  dialog.addEventListener("close", () => dialog.remove());
+  // A modal hides the rest of the page from assistive technology, so it carries
+  // its own live region for notices that arrive while it is open.
+  const toast = el("p", { class: "toast", role: "status" });
+  const dialog = el("dialog", attrs, ...children, toast);
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    // A notice still showing moves to the page, so closing does not cut it off.
+    if (toast.textContent) announce(toast.textContent, toast.classList.contains("failed"));
+  });
   document.body.append(dialog);
   dialog.showModal();
   return dialog;
@@ -167,10 +174,13 @@ function newCard(lane) {
 
 let noticeTimer;
 
-// The notice is a live region that stays in the page, so changes are announced.
+// Notices go to a live region that exists before its text changes, so that they
+// are announced: the open dialog's if there is one, else the page's.
 function announce(text, failed = false) {
-  const toast = document.getElementById("toast");
+  const toast = document.querySelector("dialog[open] .toast") ?? document.getElementById("toast");
   clearTimeout(noticeTimer);
+  // A region left behind would keep its old message.
+  for (const other of document.querySelectorAll(".toast")) other.textContent = "";
   toast.classList.toggle("failed", failed);
   toast.textContent = text;
   noticeTimer = setTimeout(() => { toast.textContent = ""; }, 5000);
