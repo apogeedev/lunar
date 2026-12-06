@@ -48,9 +48,15 @@ export function fixtureSource(name) {
   let current = name;
   const calls = (window.__runtimeCalls = []);
   const record = (kind) => (id) => { calls.push({ kind, id }); return Promise.resolve(); };
-  window.__runtimes = { set: (next) => { current = next; } };
+  let gate = null;
+  window.__runtimes = {
+    set: (next) => { current = next; },
+    // hold() makes the next loads wait until release(), like slow probes.
+    hold: () => { gate = new Promise((resolve) => { window.__runtimes.release = () => { gate = null; resolve(); }; }); },
+  };
   return {
-    load() {
+    async load() {
+      if (gate) await gate;
       const make = FIXTURES[current];
       if (!make) return Promise.reject(new Error(`unknown fixture ${current}`));
       const value = make();

@@ -126,6 +126,60 @@ try {
   check("recheck keeps the focused control focused", await page.evaluate(() => document.activeElement.dataset.focus) === before);
   await page.close();
 
+  console.log("\nReview feedback regressions");
+  // 1. Poll keeps banner link focus; activating and closing returns to it.
+  page = await context.newPage();
+  await page.clock.install();
+  await page.goto(`${base}/?runtimes=oneHealthyOneUnhealthy`);
+  await page.locator("#attention:not([hidden])").waitFor();
+  const link = page.locator("#attention").getByRole("link", { name: "Review runtimes" });
+  await link.focus();
+  await page.clock.fastForward(31000);
+  await page.waitForTimeout(100);
+  check("interval poll keeps the banner link focused", await page.evaluate(() => document.activeElement?.textContent) === "Review runtimes");
+  await page.keyboard.press("Enter");
+  await dialog(page).waitFor();
+  await page.clock.fastForward(31000);
+  await page.keyboard.press("Escape");
+  check("closing returns focus to the Review runtimes link", await page.evaluate(() => document.activeElement?.textContent) === "Review runtimes");
+  await page.close();
+
+  // 2. Dismissal during a pending check, and passive focus after a changed state.
+  page = await open("allReady");
+  await page.evaluate(() => { window.__runtimes.set("noneInstalled"); window.__runtimes.hold(); window.dispatchEvent(new Event("focus")); });
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => window.__runtimes.release());
+  await settle(page);
+  check("pending check does not reopen a dismissed dialog", await dialog(page).count() === 0);
+  await page.close();
+  page = await open("noneInstalled");
+  await dialog(page).waitFor();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { window.__runtimes.set("zeroLoggedIn"); window.dispatchEvent(new Event("focus")); });
+  await settle(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await settle(page);
+  check("tab return after a changed state stays passive", await dialog(page).count() === 0);
+  await page.close();
+
+  // 3. A row's Check again refreshes without a false error.
+  page = await open("checkFailed");
+  await dialog(page).waitFor();
+  await dialog(page).getByRole("button", { name: "Check again Claude Code" }).click();
+  await settle(page);
+  check("row Check again shows no false failure", await dialog(page).getByText("Couldn’t finish").count() === 0);
+  await page.close();
+
+  // 4. Login panel closes when a return snapshot reports Ready.
+  page = await open("zeroLoggedIn");
+  await dialog(page).waitFor();
+  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await page.evaluate(() => { window.__runtimes.set("allReady"); window.dispatchEvent(new Event("focus")); });
+  await settle(page);
+  check("login panel gives way to the Ready row", await dialog(page).getByText("Log in to Claude Code").count() === 0 && await page.evaluate(() => document.activeElement?.dataset.id) === "claude");
+  await page.close();
+
   console.log("\nMissing optional and ready");
   page = await open("missingOptional");
   await settle(page);

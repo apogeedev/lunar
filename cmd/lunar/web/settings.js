@@ -15,8 +15,11 @@ function button(text, attrs, onClick) {
 
 // Settings > Runtimes. `source` is { load(): Promise<snapshot>, actions } as in
 // adapter.js. Checks run on landing, on return from the provider, when an
-// action completes and on "Check again"; only those may open the dialog, and
-// only once per attention state. Polling only refreshes what is on screen.
+// action completes and on "Check again". Only the landing check and explicit
+// ones (action completion, "Check again") may open the dialog, once per
+// attention state and never after the person opened or dismissed Settings
+// while the check was pending. Polling and focus/visibility returns only
+// refresh what is on screen.
 export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   let summary = classify(null);
   let loadFailed = false;
@@ -28,9 +31,12 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   const expanded = new Set();
   const autoOpened = new Set();
   let checks = 0;
+  let dialogEvents = 0; // opens and closes, to honor a dismissal during a pending check
+  let bannerKey = null;
 
-  async function check({ auto }) {
+  async function check({ mode }) {
     const mine = ++checks;
+    const events = dialogEvents;
     let snapshot;
     try {
       snapshot = await source.load();
@@ -44,23 +50,38 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     if (mine !== checks) return; // a newer check owns the result
     if (!loadFailed) summary = classify(snapshot);
     paintBanner();
-    paint();
-    if (auto && autoOpens(summary) && !autoOpened.has(summary.key) && !document.querySelector("dialog[open]")) {
+    // An accepted snapshot that reports the runtime configured ends its login.
+    const finished = loginFor && summary.rows.find((r) => r.id === loginFor)?.configured;
+    if (finished) {
+      const id = loginFor;
+      loginFor = null;
+      notice = "";
+      paint();
+      content?.querySelector(`[data-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+    } else {
+      paint();
+    }
+    if (mode !== "passive" && events === dialogEvents && autoOpens(summary) && !autoOpened.has(summary.key) && !document.querySelector("dialog[open]")) {
       autoOpened.add(summary.key);
       open({ target: "anchor" });
     }
   }
 
   function paintBanner() {
-    const show = !dialog && needsAttention(summary);
+    // The banner stays while Settings is open so its link survives for focus
+    // restoration; an unchanged banner is left alone so a poll cannot drop focus.
+    const show = needsAttention(summary);
     banner.hidden = !show;
+    const next = show ? bannerText(summary) : null;
+    if (next === bannerKey) return;
+    bannerKey = next;
     if (!show) return banner.replaceChildren();
     const link = el("a", { href: "#runtimes" }, "Review runtimes");
     link.addEventListener("click", (event) => {
       event.preventDefault();
       open({ target: "row" });
     });
-    banner.replaceChildren(el("span", {}, bannerText(summary)), " ", link);
+    banner.replaceChildren(el("span", {}, next), " ", link);
   }
 
   // Replaces the content, keeping the focused control focused. A poll must not
@@ -177,6 +198,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       return;
     }
     const id = row.id;
+    if (kind === "check") return recheck();
     const name = kind === "loginStart" ? "login" : kind;
     busy.add(id);
     notice = "";
@@ -187,26 +209,19 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       notice = error.code === "unavailable" ? "That action isn’t available yet." : `Couldn’t finish. Try again.`;
     }
     busy.delete(id);
-    await check({ auto: true });
-    if (loginFor === id && summary.rows.find((r) => r.id === id)?.configured) {
-      loginFor = null;
-      notice = "";
-      paint();
-      content.querySelector(`[data-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
-    } else {
-      paint();
-    }
+    await check({ mode: "explicit" });
   }
 
   function recheck() {
     notice = "";
     paint();
-    return check({ auto: true });
+    return check({ mode: "explicit" });
   }
 
   // target: "anchor" focuses "Detected runtimes"; "row" the first affected row.
   function open({ target }) {
     if (dialog) return focusTarget(target);
+    dialogEvents++;
     const returnTo = document.activeElement && document.activeElement !== document.body ? document.activeElement : opener;
     const close = button("×", { class: "close", "aria-label": "Close" }, () => dialog.close());
     const rail = el("div", { class: "settings-rail", role: "navigation", "aria-label": "Settings sections" });
@@ -219,6 +234,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       el("div", { class: "settings-layout" }, rail, content),
     );
     dialog.addEventListener("close", () => {
+      dialogEvents++;
       dialog.remove();
       dialog = content = null;
       loginFor = null;
@@ -247,10 +263,10 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   opener.addEventListener("click", () => open({ target: "anchor" }));
 
   // Return from the provider's sign-in page.
-  window.addEventListener("focus", () => check({ auto: true }));
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) check({ auto: true }); });
-  setInterval(() => { if (!document.hidden) check({ auto: false }); }, pollMs);
+  window.addEventListener("focus", () => check({ mode: "passive" }));
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) check({ mode: "passive" }); });
+  setInterval(() => { if (!document.hidden) check({ mode: "passive" }); }, pollMs);
 
   paintBanner();
-  return check({ auto: true });
+  return check({ mode: "landing" });
 }
