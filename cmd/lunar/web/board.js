@@ -1,4 +1,5 @@
-import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard } from "./adapter.js";
+import { initSettings } from "./settings.js";
+import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveRuntimes } from "./adapter.js";
 
 const OCCUPIED = "Move or archive the remaining cards before deleting this project.";
 const MOVE_FAILED = "Couldn’t move card. Try again.";
@@ -614,6 +615,19 @@ function showLoadError() {
     el("p", { class: "load-error", role: "alert" }, "Couldn’t load the board. Reload to try again."),
   );
 }
+
+// Runtime checks never block the board; ?runtimes=<name> selects a fixture.
+async function startSettings() {
+  const fixture = new URLSearchParams(location.search).get("runtimes");
+  const source = fixture ? (await import("./fixtures.js")).fixtureSource(fixture) : liveRuntimes;
+  await initSettings({
+    source,
+    opener: document.getElementById("settings-open"),
+    banner: document.getElementById("attention"),
+  });
+}
+
+startSettings().catch(console.error);
 
 try {
   await refreshBoard();

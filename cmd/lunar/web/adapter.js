@@ -55,3 +55,28 @@ export async function loadCard(id) {
 export async function archiveCard(id) {
   await request(`/api/cards/${encodeURIComponent(id)}/archive`, { method: "POST" });
 }
+
+// Runtime status for Settings; resolves to { runtimes: [...] }.
+export async function loadRuntimes() {
+  return (await request("/api/runtimes")).json();
+}
+
+// The typed action interface Settings calls. Each action takes a runtime id and
+// resolves when it is done, after which Settings checks again. The live
+// implementations arrive with the actions milestone; until then they refuse.
+//   install is a link, not an action.
+//   { update(id), login(id), cancelLogin(id), retryModels(id) }
+function unavailable() {
+  const error = new Error("not available");
+  error.code = "unavailable";
+  return Promise.reject(error);
+}
+
+export const runtimeActions = {
+  update: unavailable,
+  login: unavailable,
+  cancelLogin: () => Promise.resolve(),
+  retryModels: unavailable,
+};
+
+export const liveRuntimes = { load: loadRuntimes, actions: runtimeActions };

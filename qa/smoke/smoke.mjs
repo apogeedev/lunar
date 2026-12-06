@@ -87,6 +87,10 @@ const description = "Ship the release notes\nSecond line with detail\n\nFourth l
 try {
   browser = await chromium.launch({ executablePath: findChrome() });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  // The Overview journey is about the board; a healthy runtime snapshot keeps
+  // Settings from opening over it. Settings has its own checks (settings.mjs).
+  const ready = { install: { state: "installed" }, version: { state: "supported", floor: "0" }, auth: { state: "signed_in" }, models: { state: "not_probed" } };
+  await context.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [{ id: "claude", name: "Claude Code", ...ready }] } }));
   const page = await context.newPage();
   const pageErrors = [];
   page.on("pageerror", (e) => pageErrors.push(String(e)));

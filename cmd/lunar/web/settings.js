@@ -1,0 +1,359 @@
+import { autoOpens, bannerText, classify, introText, needsAttention } from "./runtimes-model.js";
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+  node.append(...children);
+  return node;
+}
+
+function button(text, attrs, onClick) {
+  const node = el("button", { type: "button", ...attrs }, text);
+  node.addEventListener("click", onClick);
+  return node;
+}
+
+// Settings > Runtimes. `source` is { load(): Promise<snapshot>, actions } as in
+// adapter.js. Checks run on landing, on return from the provider, when an
+// action completes and on "Check again". Only the landing check and explicit
+// ones (action completion, "Check again") may open the dialog, once per
+// attention state and never after the person opened or dismissed Settings
+// while the check was pending. Polling and focus/visibility returns only
+// refresh what is on screen.
+export function initSettings({ source, opener, banner, pollMs = 30000 }) {
+  let summary = classify(null);
+  let loadFailed = false;
+  let haveSnapshot = false; // a snapshot was accepted; kept when a later refresh fails
+  let dialog = null;
+  let content = null;
+  let loginFor = null;
+  let loginName = "";
+  let loginPanelSeq = 0; // identifies the login panel an action was launched from
+  let notice = "";
+  const busy = new Set();
+  const expanded = new Set();
+  const autoOpened = new Set();
+  let checks = 0;
+  let dialogEvents = 0; // opens and closes, to honor a dismissal during a pending check
+  let landingEvents = null; // dialogEvents when the landing check began, until a snapshot is accepted
+  const bannerText_ = el("span");
+  const bannerLink = el("a", { href: "#runtimes" }, "Review runtimes");
+  bannerLink.addEventListener("click", (event) => {
+    event.preventDefault();
+    open({ target: "row", from: bannerLink });
+  });
+  banner.replaceChildren(bannerText_, " ", bannerLink);
+
+  async function check({ mode, since }) {
+    const mine = ++checks;
+    let events = since ?? dialogEvents;
+    if (mode === "landing") landingEvents = events;
+    let snapshot;
+    let failed = false;
+    try {
+      snapshot = await source.load();
+    } catch (error) {
+      console.error(error);
+      failed = true;
+    }
+    if (mine !== checks) return; // a newer check owns the result, success or failure
+    loadFailed = failed;
+    // A failed refresh never confirms anything: keep the last accepted state
+    // (and its banner) and only report the failure.
+    if (failed && !haveSnapshot) {
+      summary = classify(null);
+      summary.state = "check_failed";
+    }
+    // The landing decision survives a passive refresh that superseded it.
+    let mayOpen = mode !== "passive";
+    if (landingEvents !== null) {
+      mayOpen = true;
+      events = landingEvents;
+      landingEvents = null;
+    }
+    if (!failed) {
+      summary = classify(snapshot);
+      haveSnapshot = true;
+    }
+    paintBanner();
+    // Sign-in only makes sense while the runtime is installed, supported and
+    // signed out. An accepted snapshot that says otherwise (now configured, or
+    // outdated, missing...) ends the panel and shows the row, with its action.
+    const loginRow = !failed && loginFor && summary.rows.find((r) => r.id === loginFor);
+    if (loginRow && loginRow.state !== "signed_out") {
+      const id = loginFor;
+      loginFor = null;
+      notice = "";
+      paint();
+      const row = content?.querySelector(`[data-id="${CSS.escape(id)}"]`);
+      (loginRow.configured ? row : row?.querySelector("[data-focus]") ?? row)?.focus({ preventScroll: true });
+    } else {
+      paint();
+    }
+    if (mayOpen && events === dialogEvents && autoOpens(summary) && !autoOpened.has(summary.key) && !document.querySelector("dialog[open]")) {
+      autoOpened.add(summary.key);
+      open({ target: "anchor" });
+    }
+  }
+
+  function paintBanner() {
+    // The banner stays while Settings is open so its link survives for focus restoration.
+    const show = needsAttention(summary);
+    // Hiding a focused banner would drop focus to the body; hand it to the opener.
+    if (!show && banner.contains(document.activeElement)) opener.focus({ preventScroll: true });
+    banner.hidden = !show;
+    // One persistent link; only the message changes, so focus is never dropped.
+    if (show) {
+      const next = bannerText(summary);
+      if (bannerText_.textContent !== next) bannerText_.textContent = next;
+    }
+  }
+
+  // Replaces the content, keeping the focused control focused. A poll must not
+  // move focus, so nothing is focused unless focus would otherwise be lost.
+  function paint() {
+    if (!dialog) return;
+    const active = document.activeElement;
+    const key = content.contains(active) ? active.dataset.focus : null;
+    const next = loginFor ? loginPanel() : runtimesPanel();
+    // An unchanged view keeps its nodes, so a poll cannot interrupt a native
+    // activation (key or pointer held down) on the focused control.
+    if (content.childElementCount === 1 && content.firstElementChild.outerHTML === next.outerHTML) return;
+    const { scrollTop } = content;
+    if (!patch(content.firstElementChild, next)) content.replaceChildren(next);
+    content.scrollTop = scrollTop;
+    if (key && !content.contains(document.activeElement)) {
+      (content.querySelector(`[data-focus="${CSS.escape(key)}"]`) ?? content.querySelector("[data-anchor]"))?.focus({ preventScroll: true });
+    }
+  }
+
+  // Updates `old` in place from `next`, keeping every unchanged descendant (and
+  // so any control mid-activation) while replacing only what differs. Rows are
+  // matched by runtime id; inside a row only the differing children change, so
+  // a metadata update (such as a version) leaves its controls untouched.
+  function patch(old, next) {
+    if (!old || old.tagName !== next.tagName || old.id !== next.id) return false;
+    if (old.outerHTML === next.outerHTML) return true;
+    // Controls carry handlers bound to their own render, so they are replaced.
+    // The disclosure reads the current catalog when activated, so it only needs
+    // its label and state refreshed.
+    if (old.matches("button.more") && next.matches("button.more")) {
+      syncAttributes(old, next);
+      if (old.textContent !== next.textContent) old.textContent = next.textContent;
+      return true;
+    }
+    if (old.matches("button, a")) return false;
+    const hasText = (n) => [...n.childNodes].some((c) => c.nodeType === 3 && c.textContent.trim());
+    if (!next.childElementCount) {
+      if (old.childElementCount) return false;
+      syncAttributes(old, next);
+      if (old.textContent !== next.textContent) old.textContent = next.textContent;
+      return true;
+    }
+    if (old.childElementCount !== next.childElementCount || hasText(old) || hasText(next)) return false;
+    if (old.classList.contains("runtime-rows") &&
+        ![...old.children].every((li, j) => li.dataset.id === next.children[j].dataset.id)) return false;
+    syncAttributes(old, next);
+    // Snapshot both lists: replaceWith moves nodes out of `next` mid-loop.
+    const olds = [...old.children], news = [...next.children];
+    news.forEach((b, i) => { if (!patch(olds[i], b)) olds[i].replaceWith(b); });
+    return true;
+  }
+
+  function syncAttributes(old, next) {
+    for (const { name } of [...old.attributes]) if (!next.hasAttribute(name)) old.removeAttribute(name);
+    for (const { name, value } of next.attributes) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
+  }
+
+  function runtimesPanel() {
+    const section = el("section", { id: "runtimes", "aria-labelledby": "runtimes-anchor" });
+    const anchor = el("h3", { id: "runtimes-anchor", tabindex: "-1", "data-anchor": "", "data-focus": "anchor" }, "Detected runtimes");
+    const head = el("div", { class: "runtimes-head" }, anchor,
+      button("Check again", { "data-focus": "check-again" }, () => recheck()));
+    const intro = el("p", { class: "runtimes-intro" },
+      loadFailed ? "Couldn’t check your runtimes. Check again to continue." : introText(summary));
+    section.append(head, intro, el("p", { class: "settings-notice", role: "status" }, notice));
+    if (summary.state === "checking") return section;
+    section.append(el("ul", { class: "runtime-rows" }, ...summary.rows.map(rowItem)));
+    return section;
+  }
+
+  function rowItem(row) {
+    const li = el("li", { class: `runtime-row ${row.state}`, "data-id": row.id, tabindex: "-1", "data-focus": `row:${row.id}` });
+    const head = el("div", { class: "runtime-line" },
+      el("h4", {}, row.name),
+      el("span", { class: "mono runtime-version" }, row.version),
+      el("span", { class: "runtime-status" }, row.status),
+    );
+    const a = row.action;
+    if (a?.kind === "install") {
+      head.append(el("a", { class: "button-link", href: a.href, target: "_blank", rel: "noopener noreferrer", "data-focus": `${row.id}:install` }, `${a.label} ${row.name}`));
+    } else if (a) {
+      const node = button(a.label, { "aria-label": `${a.label} ${row.name}`, "data-focus": `${row.id}:${a.kind}` }, () => { if (!busy.has(row.id)) runAction(row, a.kind); });
+      if (busy.has(row.id)) { node.setAttribute("aria-disabled", "true"); node.setAttribute("aria-busy", "true"); }
+      head.append(node);
+    }
+    li.append(head);
+    if (row.note) li.append(el("p", { class: "runtime-note" }, row.note));
+    if (row.pills?.total) li.append(pillList(row));
+    return li;
+  }
+
+  function pillList(row) {
+    const { total, visible, hidden } = row.pills;
+    const open = expanded.has(row.id) || !hidden.length;
+    const shown = open ? [...visible, ...hidden] : visible;
+    // Groups of the same provider across the cut are merged for display.
+    const merged = [];
+    for (const group of shown) {
+      const last = merged.find((g) => g.provider === group.provider);
+      if (last) last.models.push(...group.models); else merged.push({ provider: group.provider, models: [...group.models] });
+    }
+    const wrap = el("div", { class: "models", "aria-label": `${row.name} models, ${total}` });
+    for (const group of merged) {
+      const list = el("ul", { class: "pills" },
+        ...group.models.map((m) => el("li", { class: "pill", tabindex: "-1", "data-focus": `pill:${row.id}:${m.index}` }, m.name)));
+      if (group.provider) wrap.append(el("p", { class: "provider mono" }, group.provider));
+      wrap.append(list);
+    }
+    if (!open) {
+      const last = [...wrap.querySelectorAll("ul.pills")].at(-1);
+      const more = button("more...", { class: "pill more", "aria-expanded": "false", title: `Show ${hidden.reduce((n, g) => n + g.models.length, 0)} more models`, "data-focus": `more:${row.id}` }, () => {
+        // Use the catalog rendered now, not the one this button was built from.
+        const current = summary.rows.find((r) => r.id === row.id)?.pills?.hidden ?? [];
+        expanded.add(row.id);
+        paint();
+        const first = current[0]?.models[0];
+        if (first) content.querySelector(`[data-focus="pill:${row.id}:${first.index}"]`)?.focus({ preventScroll: true });
+      });
+      last.append(el("li", {}, more));
+    }
+    return wrap;
+  }
+
+  function loginPanel() {
+    const row = summary.rows.find((r) => r.id === loginFor);
+    const section = el("section", { "aria-labelledby": "login-title" });
+    const name = row?.name ?? loginName;
+    section.append(
+      el("h3", { id: "login-title", tabindex: "-1", "data-anchor": "", "data-focus": "anchor" }, `Log in to ${name}`),
+      el("p", {}, `Sign in with ${name} in your browser, then come back here. Lunar checks again when you return.`),
+      el("p", { class: "settings-notice", role: "status" }, notice || (loadFailed ? "Couldn’t check your runtimes. Go back to check again, or open sign-in to continue." : "")),
+    );
+    const open = button("Open sign-in", { class: "primary", "data-focus": "login-open" }, () => {
+      const current = summary.rows.find((r) => r.id === loginFor);
+      if (current && current.state !== "signed_out") return; // obsolete panel; the next check closes it
+      if (!busy.has(loginFor)) runAction({ id: loginFor, name }, "loginStart");
+    });
+    if (busy.has(loginFor)) open.setAttribute("aria-disabled", "true");
+    section.append(el("div", { class: "actions" },
+      button("Back", { "data-focus": "login-back" }, () => leaveLogin(false)),
+      button("Cancel", { "data-focus": "login-cancel" }, () => leaveLogin(true)),
+      open,
+    ));
+    return section;
+  }
+
+  async function leaveLogin(cancelled) {
+    const id = loginFor;
+    // Leave the panel at once so a slow cancellation can never dismiss a newer one.
+    loginFor = null;
+    notice = "";
+    const since = dialogEvents; // a dismissal while cancellation runs must hold
+    paint();
+    content?.querySelector(`[data-focus="${CSS.escape(`${id}:login`)}"]`)?.focus({ preventScroll: true });
+    if (!cancelled) return;
+    await source.actions.cancelLogin(id).catch(console.error);
+    // The account may have changed while the provider page was open, even if
+    // Settings has since closed.
+    await check({ mode: "explicit", since });
+  }
+
+  async function runAction(row, kind) {
+    if (kind === "login") {
+      loginFor = row.id;
+      loginPanelSeq++;
+      loginName = row.name;
+      notice = "";
+      paint();
+      content.querySelector("[data-anchor]")?.focus({ preventScroll: true });
+      return;
+    }
+    const id = row.id;
+    if (kind === "check") return recheck();
+    const name = kind === "loginStart" ? "login" : kind;
+    const since = dialogEvents; // a dismissal while the action runs must hold
+    const panel = loginPanelSeq;
+    busy.add(id);
+    notice = "";
+    paint();
+    try {
+      await source.actions[name](id);
+    } catch (error) {
+      // A failure belongs to the login panel that launched it, never a newer one.
+      if (kind === "loginStart" && (loginFor !== id || loginPanelSeq !== panel)) {
+        console.error(error);
+      } else notice = error.code === "unavailable" ? "That action isn’t available yet." : `Couldn’t finish. Try again.`;
+    }
+    busy.delete(id);
+    await check({ mode: "explicit", since });
+  }
+
+  function recheck() {
+    notice = "";
+    paint();
+    return check({ mode: "explicit" });
+  }
+
+  // target: "anchor" focuses "Detected runtimes"; "row" the first affected row.
+  function open({ target, from }) {
+    if (dialog) return focusTarget(target);
+    dialogEvents++;
+    const returnTo = from ?? (document.activeElement && document.activeElement !== document.body ? document.activeElement : opener);
+    const close = button("×", { class: "close", "aria-label": "Close" }, () => dialog.close());
+    const rail = el("div", { class: "settings-rail", role: "navigation", "aria-label": "Settings sections" });
+    const railLink = el("a", { href: "#runtimes", "aria-current": "page" }, "Runtimes");
+    railLink.addEventListener("click", (event) => { event.preventDefault(); loginFor = null; paint(); focusTarget("anchor"); });
+    rail.append(railLink);
+    content = el("div", { class: "settings-content", tabindex: "-1" });
+    dialog = el("dialog", { class: "settings", "aria-labelledby": "settings-title" },
+      el("div", { class: "dialog-strip" }, el("h2", { id: "settings-title" }, "Settings"), close),
+      el("div", { class: "settings-layout" }, rail, content),
+    );
+    dialog.addEventListener("close", () => {
+      dialogEvents++;
+      dialog.remove();
+      dialog = content = null;
+      loginFor = null;
+      notice = "";
+      paintBanner();
+      // The board underneath was never touched, so only focus needs restoring.
+      (returnTo.isConnected && !returnTo.closest("[hidden]") ? returnTo : opener).focus({ preventScroll: true });
+    });
+    document.body.append(dialog);
+    paintBanner();
+    dialog.showModal();
+    paint();
+    focusTarget(target);
+  }
+
+  function focusTarget(target) {
+    if (loginFor) return;
+    let node;
+    if (target === "row") {
+      const first = summary.affected[0];
+      node = first && content.querySelector(`.runtime-row[data-id="${CSS.escape(first.id)}"]`);
+    }
+    (node ?? content.querySelector("[data-anchor]"))?.focus({ preventScroll: false });
+  }
+
+  opener.addEventListener("click", () => open({ target: "anchor", from: opener }));
+
+  // Return from the provider's sign-in page.
+  window.addEventListener("focus", () => check({ mode: "passive" }));
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) check({ mode: "passive" }); });
+  setInterval(() => { if (!document.hidden) check({ mode: "passive" }); }, pollMs);
+
+  paintBanner();
+  return check({ mode: "landing" });
+}

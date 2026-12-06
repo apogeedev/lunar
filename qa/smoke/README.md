@@ -15,3 +15,8 @@ Needs Node 20+ and a Chromium/Chrome. Set `CHROME_PATH` to choose one;
 otherwise a Playwright cache browser (`~/Library/Caches/ms-playwright`,
 `~/.cache/ms-playwright`) or system Chrome is used. Set `SMOKE_SHOTS=<dir>` to
 keep desktop and narrow screenshots for the Soft Parchment visual comparison.
+
+`make smoke` also runs `settings.mjs`, which opens the packaged page with
+`?runtimes=<fixture>` (fixtures live in `cmd/lunar/web/fixtures.js`) to check
+Settings > Runtimes: auto-open, banners, focus, login panel and model pills.
+`make webtest` runs the node unit tests of the Settings view model.
