@@ -94,6 +94,7 @@ func (c *Client) slot(id string, waiter bool) *loginSlot {
 		for i, old := range c.order {
 			if o := c.logins[old]; o != nil && !o.waited {
 				delete(c.logins, old)
+				c.dropped++
 				c.order = append(c.order[:i], c.order[i+1:]...)
 				evicted = true
 				break

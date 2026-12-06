@@ -68,7 +68,10 @@ type Client struct {
 	order   []string // slot IDs in arrival order
 	// startIDs holds request IDs of in-flight account/login/start calls so the
 	// reader can pin the accepted login ID as its response is read.
-	startIDs map[int64]bool
+	// The value is the count of dropped early completions when it was sent.
+	startIDs map[int64]int
+	// dropped counts early completions evicted from the bounded cache.
+	dropped int
 	// starting counts in-flight login start requests.
 	starting int
 }
@@ -100,7 +103,7 @@ func Start(path string, env []string) (*Client, error) {
 		return nil, err
 	}
 	c := &Client{cmd: cmd, in: inW, out: outR, exited: make(chan struct{}),
-		pending: map[int64]chan reply{}, logins: map[string]*loginSlot{}, startIDs: map[int64]bool{}}
+		pending: map[int64]chan reply{}, logins: map[string]*loginSlot{}, startIDs: map[int64]int{}}
 	go c.read()
 	go func() {
 		cmd.Wait()
@@ -132,11 +135,12 @@ func (c *Client) fail() {
 }
 
 type wire struct {
-	ID     json.RawMessage `json:"id,omitempty"`
-	Method string          `json:"method,omitempty"`
-	Params json.RawMessage `json:"params,omitempty"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  json.RawMessage `json:"error,omitempty"`
+	JSONRPC json.RawMessage `json:"jsonrpc,omitempty"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   json.RawMessage `json:"error,omitempty"`
 }
 
 // errCode decodes a JSON-RPC error object's code; ok is false when the error
@@ -158,6 +162,10 @@ func (c *Client) read() {
 		var m wire
 		if json.Unmarshal(sc.Bytes(), &m) != nil {
 			continue // malformed lines are ignored
+		}
+		// App-server messages may omit the version; an explicit one must be "2.0".
+		if len(m.JSONRPC) > 0 && string(m.JSONRPC) != `"2.0"` {
+			continue
 		}
 		switch {
 		case m.Method != "" && len(m.ID) > 0:
@@ -184,7 +192,7 @@ func (c *Client) read() {
 			c.mu.Lock()
 			ch := c.pending[id]
 			delete(c.pending, id)
-			if c.startIDs[id] {
+			if snap, ok := c.startIDs[id]; ok {
 				delete(c.startIDs, id)
 				// Pin the accepted login ID before any later notification
 				// can evict its early completion; it stays protected until
@@ -193,7 +201,15 @@ func (c *Client) read() {
 					LoginID string `json:"loginId"`
 				}
 				if r.err == nil && json.Unmarshal(m.Result, &st) == nil && st.LoginID != "" {
-					c.slot(st.LoginID, true)
+					if c.logins[st.LoginID] == nil && c.dropped > snap {
+						// The matching completion may have been evicted
+						// while the cache overflowed: fail the start so the
+						// caller retries or switches method instead of
+						// waiting for a completion that will never come.
+						r.err = ErrProtocol
+					} else {
+						c.slot(st.LoginID, true)
+					}
 				}
 			}
 			c.mu.Unlock()
@@ -250,7 +266,7 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 	id := c.nextID
 	c.pending[id] = ch
 	if method == "account/login/start" {
-		c.startIDs[id] = true
+		c.startIDs[id] = c.dropped
 	}
 	c.mu.Unlock()
 	forget := func() {

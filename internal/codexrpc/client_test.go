@@ -2,6 +2,7 @@ package codexrpc
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -227,5 +228,12 @@ func TestEarlyCompletionPinnedAcrossLaterFlood(t *testing.T) {
 	}
 	if ok, err := c.WaitLogin(ctx(t), "L1"); err != nil || !ok {
 		t.Fatalf("%v %v", ok, err)
+	}
+}
+
+func TestOverflowBeforeStartReplyIsExplicitProtocolFailure(t *testing.T) {
+	c := ready(t, "overflow")
+	if _, err := c.StartLogin(ctx(t), LoginBrowser, ""); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("overflow not reported as a protocol failure: %v", err)
 	}
 }

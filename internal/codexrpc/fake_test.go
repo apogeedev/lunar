@@ -64,13 +64,18 @@ func fakeServer(scenario string) {
 					out(`{"id":` + id + `,"result":{"type":"apiKey"}}`)
 				}
 			case "chatgpt":
-				if scenario == "flood" || scenario == "floodboth" {
+				if scenario == "flood" || scenario == "floodboth" || scenario == "overflow" {
 					// Completions arrive before the start response: many
 					// unrelated IDs, then the matching one.
 					for i := 0; i < 40; i++ {
 						out(fmt.Sprintf(`{"method":"account/login/completed","params":{"loginId":"U%d","success":true}}`, i))
 					}
 					out(`{"method":"account/login/completed","params":{"loginId":"L1","success":true}}`)
+				}
+				if scenario == "overflow" {
+					for i := 0; i < 1100; i++ {
+						out(fmt.Sprintf(`{"method":"account/login/completed","params":{"loginId":"W%d","success":true}}`, i))
+					}
 				}
 				out(`{"id":` + id + `,"result":{"type":"chatgpt","loginId":"L1","authUrl":"https://auth.openai.com/oauth/authorize?x=1"}}`)
 				if scenario == "floodboth" {
@@ -121,6 +126,8 @@ func noise(out func(string), scenario string) {
 	out(`{"id":99,"method":"account/chatgptAuthTokens/refresh","params":{}}`)               // server request
 	switch scenario {
 	case "malformederr":
+		out(`{"jsonrpc":7,"method":"account/login/completed","params":{"loginId":"L1","success":true}}`)
+		out(`{"jsonrpc":"1.0","method":"account/login/completed","params":{"loginId":"L1","success":true}}`)
 		// Response-shaped envelopes are not notifications, even when the params match.
 		out(`{"method":"account/login/completed","result":{},"params":{"loginId":"L1","success":true}}`)
 		out(`{"method":"account/login/completed","error":{"code":1},"params":{"loginId":"L1","success":true}}`)
