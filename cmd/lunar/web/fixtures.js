@@ -39,6 +39,7 @@ export const FIXTURES = {
   modelTimeout: () => snapshot({ modelState: "timeout" }, ready([models("", 2, "gpt")]), missing),
   models9: () => snapshot(ready([models("", 9)]), missing, missing),
   models10: () => snapshot(ready([models("", 10)]), missing, missing),
+  models10NewerClaude: () => { const s = FIXTURES.models10(); s.runtimes[0].version.value = `${s.runtimes[0].version.value}.1`; return s; },
   models10CodexSignedOut: () => snapshot(ready([models("", 10)]), { auth: "signed_out" }, missing),
   models12: () => snapshot(ready([models("", 12)]), missing, missing),
   multiProvider: () => snapshot(ready(), missing, ready([models("OpenRouter", 6, "or"), models("Anthropic", 5, "an")])),

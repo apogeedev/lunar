@@ -123,23 +123,35 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     }
   }
 
-  // Updates `old` in place from `next`, keeping every unchanged child node (and
+  // Updates `old` in place from `next`, keeping every unchanged descendant (and
   // so any control mid-activation) while replacing only what differs. Rows are
-  // matched by runtime id so a change in one row leaves the others untouched.
+  // matched by runtime id; inside a row only the differing children change, so
+  // a metadata update (such as a version) leaves its controls untouched.
   function patch(old, next) {
     if (!old || old.tagName !== next.tagName || old.id !== next.id) return false;
-    if (old.childElementCount !== next.childElementCount) return false;
-    for (let i = 0; i < next.childElementCount; i++) {
-      const a = old.children[i], b = next.children[i];
-      if (a.outerHTML === b.outerHTML) continue;
-      if (a.classList.contains("runtime-rows") && b.classList.contains("runtime-rows") && a.childElementCount === b.childElementCount
-        && [...a.children].every((li, j) => li.dataset.id === b.children[j].dataset.id)) {
-        for (let j = 0; j < b.childElementCount; j++) {
-          if (a.children[j].outerHTML !== b.children[j].outerHTML) a.children[j].replaceWith(b.children[j]);
-        }
-      } else a.replaceWith(b);
+    if (old.outerHTML === next.outerHTML) return true;
+    // Controls carry handlers bound to their own render, so they are replaced.
+    if (old.matches("button, a")) return false;
+    const hasText = (n) => [...n.childNodes].some((c) => c.nodeType === 3 && c.textContent.trim());
+    if (!next.childElementCount) {
+      if (old.childElementCount) return false;
+      syncAttributes(old, next);
+      if (old.textContent !== next.textContent) old.textContent = next.textContent;
+      return true;
     }
+    if (old.childElementCount !== next.childElementCount || hasText(old) || hasText(next)) return false;
+    if (old.classList.contains("runtime-rows") &&
+        ![...old.children].every((li, j) => li.dataset.id === next.children[j].dataset.id)) return false;
+    syncAttributes(old, next);
+    // Snapshot both lists: replaceWith moves nodes out of `next` mid-loop.
+    const olds = [...old.children], news = [...next.children];
+    news.forEach((b, i) => { if (!patch(olds[i], b)) olds[i].replaceWith(b); });
     return true;
+  }
+
+  function syncAttributes(old, next) {
+    for (const { name } of [...old.attributes]) if (!next.hasAttribute(name)) old.removeAttribute(name);
+    for (const { name, value } of next.attributes) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
   }
 
   function runtimesPanel() {

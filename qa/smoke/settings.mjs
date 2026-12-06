@@ -396,6 +396,28 @@ try {
     await page.close();
   }
 
+  // Round 8: a poll that changes metadata in the focused row keeps its control.
+  for (const mode of ["keyboard", "pointer"]) {
+    page = await context.newPage();
+    await page.clock.install();
+    await page.goto(`${base}/?runtimes=models10`);
+    await page.getByRole("button", { name: "Settings" }).click();
+    const claude = dialog(page).locator('.runtime-row[data-id="claude"]');
+    const before = await claude.locator(".runtime-version").textContent();
+    const target = claude.getByRole("button", { name: /more\.\.\./ });
+    await page.evaluate(() => { window.__runtimes.set("models10NewerClaude"); });
+    if (mode === "keyboard") { await target.focus(); await page.evaluate(() => { document.activeElement.__same = true; }); await page.keyboard.down("Space"); }
+    else { await page.evaluate(() => { document.querySelector('[data-focus="more:claude"]').__same = true; }); const box = await target.boundingBox(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); }
+    await page.clock.fastForward(31000);
+    await page.waitForTimeout(100);
+    check(`${mode}: version updates in the focused row`, (await claude.locator(".runtime-version").textContent()) !== before);
+    check(`${mode}: version update keeps the held control node`, await page.evaluate(() => document.querySelector('[data-focus="more:claude"]')?.__same === true));
+    if (mode === "keyboard") await page.keyboard.up("Space"); else await page.mouse.up();
+    await page.waitForTimeout(100);
+    check(`${mode}: activation completes after version update and shows all 10`, await claude.locator("li.pill").count() === 10);
+    await page.close();
+  }
+
   page = await open("multiProvider");
   await page.getByRole("button", { name: "Settings" }).click();
   const multi = dialog(page).locator('.runtime-row[data-id="opencode"]');
