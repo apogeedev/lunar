@@ -92,6 +92,9 @@ func TestPromptConditions(t *testing.T) {
 	if (Prompt{When: &When{Key: "k", Op: "weird", Value: "v"}}).Active(nil) {
 		t.Fatal("unknown op must hide")
 	}
+	if (Prompt{When: &When{Key: "k", Op: "neq", Value: "v"}}).Active(nil) || (Prompt{When: &When{Key: "k", Op: "eq", Value: ""}}).Active(nil) {
+		t.Fatal("undefined dependency must skip for both operators")
+	}
 	if !(Prompt{}).Active(nil) {
 		t.Fatal("no condition")
 	}
@@ -825,5 +828,37 @@ func TestPluginExchangeFailureWithZeroExitKeepsExistingCredential(t *testing.T) 
 	stt, err := Inspect(context.Background(), p.e(), rej)
 	if err != nil || len(stt.Rejected) != 1 || stt.Rejected[0].ID != "exch" {
 		t.Fatalf("rejection not recorded: %+v %v", stt.Rejected, err)
+	}
+}
+
+func TestSkippedDependencyHidesDownstreamPromptAndIsNotSent(t *testing.T) {
+	p := newProfile(t)
+	c := controller(t, p, onboarding.Options{})
+	st := start(t, c)
+	answer(t, c, st, onboarding.EventChoice, "chain")
+	answer(t, c, st, onboarding.EventChoice, "public")
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done || s.Event.Kind == onboarding.EventInput })
+	if done.Event.Kind == onboarding.EventInput {
+		t.Fatalf("asked for a field the CLI skips: %+v", done.Event)
+	}
+	done = waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+	obs := observed(t, p, "authorize")
+	if done.Event.Kind != onboarding.EventSuccess || strings.Contains(obs, "tenant") || strings.Contains(obs, "sub") {
+		t.Fatalf("%+v inputs %q", done, obs)
+	}
+}
+
+func TestDuplicateMethodLabelsStopBeforeKeyOrChild(t *testing.T) {
+	p := newProfile(t)
+	c := controller(t, p, onboarding.Options{})
+	st := start(t, c)
+	answer(t, c, st, onboarding.EventChoice, "dup")
+	next := answer(t, c, st, onboarding.EventChoice, "1")
+	done := next
+	if !done.Done {
+		done = waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done || s.Event.Kind == onboarding.EventInput })
+	}
+	if done.Event.Reason != "unsupported_step" || observed(t, p, "terminal") != "" || observed(t, p, "pid") != "" {
+		t.Fatalf("%+v", done)
 	}
 }

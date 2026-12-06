@@ -84,6 +84,8 @@ var fakeProviders = []fprov{
 	{"anthropic", "Anthropic", "custom", "ANTHROPIC_API_KEY", []string{"claude-x"}},
 	{"exch", "Exchange Co", "custom", "EXCH_KEY", []string{"e1"}},
 	{"weird", "Weird Co", "custom", "WEIRD_KEY", []string{"w1"}},
+	{"chain", "Chain Co", "custom", "CHAIN_KEY", []string{"ch1"}},
+	{"dup", "Dup Co", "custom", "DUP_KEY", []string{"d1"}},
 }
 
 func fakeAuth() map[string]map[string]string {
@@ -211,6 +213,12 @@ func fakeServe(args []string) {
 			}}},
 			"exch":  []map[string]any{{"type": "api", "label": "Exchange key"}},
 			"weird": []map[string]any{{"type": "api", "label": "Weird key"}},
+			"chain": []map[string]any{{"type": "oauth", "label": "Chain", "prompts": []map[string]any{
+				{"type": "select", "key": "kind", "message": "Kind", "options": []map[string]string{{"label": "Public", "value": "public"}, {"label": "Enterprise", "value": "enterprise"}}},
+				{"type": "text", "key": "tenant", "message": "Tenant", "when": map[string]string{"key": "kind", "op": "eq", "value": "enterprise"}},
+				{"type": "text", "key": "sub", "message": "Sub", "when": map[string]string{"key": "tenant", "op": "neq", "value": "other"}},
+			}}},
+			"dup": []map[string]any{{"type": "api", "label": "API key"}, {"type": "api", "label": "API Key"}},
 		})
 	})
 	mux.HandleFunc("POST /provider/{id}/oauth/authorize", func(w http.ResponseWriter, r *http.Request) {

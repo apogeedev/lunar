@@ -73,11 +73,17 @@ func (p Prompt) Active(answers map[string]string) bool {
 	if p.When == nil {
 		return true
 	}
+	// OpenCode skips a conditional field whose referenced answer is undefined
+	// (for example because an earlier condition skipped it), for both operators.
+	got, ok := answers[p.When.Key]
+	if !ok {
+		return false
+	}
 	switch p.When.Op {
 	case "eq":
-		return answers[p.When.Key] == p.When.Value
+		return got == p.When.Value
 	case "neq":
-		return answers[p.When.Key] != p.When.Value
+		return got != p.When.Value
 	}
 	return false
 }

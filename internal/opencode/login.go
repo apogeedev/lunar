@@ -74,6 +74,16 @@ func Login(base []string, rej *Rejections) onboarding.Driver {
 			}
 		}
 		m := ms[mi]
+		if m.Type == "api" && !m.standard {
+			// The CLI resolves --method by its label, first case-insensitive
+			// match; refuse a label that would start a different method.
+			for j, o := range ms {
+				if j != mi && norm(o.Label) == norm(m.Label) {
+					srv.Close()
+					return step("unsupported_step", "OpenCode lists more than one sign-in method named \""+m.Label+"\" for "+name+", so Lunar cannot pick the right one. In a terminal, run: opencode auth login --provider "+pid)
+				}
+			}
+		}
 		answers, err := askPrompts(ctx, h, m.Prompts)
 		if err != nil {
 			srv.Close()
