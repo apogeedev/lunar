@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"lunar/internal/onboarding"
+	"lunar/internal/runtimes"
 )
 
 func step(reason, detail string) error { return &onboarding.StepError{Reason: reason, Detail: detail} }
@@ -307,29 +308,22 @@ func Upgrade(base []string) onboarding.Driver {
 }
 
 // InstallMethod maps an executable's location to an `opencode upgrade
-// --method` value, or "" when it cannot tell.
+// --method` value, or "" when it cannot tell. Package-manager ownership comes
+// from the same resolution the update guidance uses, so the command and its
+// instructions agree; OpenCode's own installer is the one native case.
 func InstallMethod(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		if m := installMethod(resolved); m != "" {
-			return m
-		}
+	if ch := runtimes.ResolveChannel(path); ch != "" {
+		return string(ch)
 	}
-	return installMethod(path)
-}
-
-func installMethod(path string) string {
-	p := filepath.ToSlash(path)
-	switch {
-	case strings.Contains(p, "/Cellar/"), strings.Contains(p, "/homebrew/"), strings.Contains(p, "/linuxbrew/"):
-		return "brew"
-	case strings.Contains(p, "/.bun/"):
-		return "bun"
-	case strings.Contains(p, "/pnpm/"):
-		return "pnpm"
-	case strings.Contains(p, "/node_modules/"), strings.Contains(p, "/.npm"), strings.Contains(p, "/npm/"):
-		return "npm"
-	case strings.Contains(p, "/.opencode/bin/"):
+	if resolved, err := filepath.EvalSymlinks(path); err == nil && isNativeInstall(resolved) {
+		return "curl"
+	}
+	if isNativeInstall(path) {
 		return "curl"
 	}
 	return ""
+}
+
+func isNativeInstall(path string) bool {
+	return strings.Contains(filepath.ToSlash(path), "/.opencode/bin/")
 }

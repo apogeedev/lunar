@@ -331,6 +331,28 @@ try {
   check("all ready: no banner", await page.locator("#attention").isHidden());
   await page.close();
 
+  console.log("\nRoutine poll during a provider return");
+  page = await context.newPage();
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.addInitScript(() => {
+    const real = window.setInterval.bind(window);
+    window.__ticks = [];
+    window.setInterval = (fn, ms, ...rest) => { window.__ticks.push(fn); return real(fn, ms, ...rest); };
+  });
+  await page.goto(`${base}/?runtimes=allReady`);
+  await page.locator("#board .matrix").waitFor();
+  await settle(page);
+  await page.evaluate(() => { window.__runtimeLoads.length = 0; window.__runtimes.hold(); window.dispatchEvent(new Event("focus")); });
+  await page.evaluate(() => window.__ticks.forEach((fn) => fn()));
+  const loadsDuring = await page.evaluate(() => window.__runtimeLoads.map((l) => l.refresh));
+  check("a routine poll does not supersede a provider return in flight", JSON.stringify(loadsDuring) === "[true]");
+  await page.evaluate(() => window.__runtimes.release());
+  await settle(page);
+  await page.evaluate(() => { window.__runtimeLoads.length = 0; window.__ticks.forEach((fn) => fn()); });
+  check("routine polls resume once the return ends", await page.evaluate(() => window.__runtimeLoads.length) === 1);
+  check("provider return leaves the dialog closed", await dialog(page).count() === 0);
+  await page.close();
+
   console.log("\nModel catalog timeout");
   page = await open("modelTimeout");
   await settle(page);

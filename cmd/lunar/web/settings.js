@@ -48,6 +48,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
 
   let explicitChecks = 0; // explicit checks still in flight
   let returnQueued = false; // a provider return arrived during an explicit check
+  let returnsRunning = 0; // provider-return checks in flight
   async function check({ mode, since, refresh = mode !== "passive" }) {
     // A routine poll never supersedes an explicit check under way: the explicit
     // check owns the result, however far along its probe and reads are.
@@ -57,7 +58,17 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       if (refresh) returnQueued = true;
       return;
     }
-    if (mode === "passive") return run({ mode, since, refresh });
+    if (mode === "passive" && refresh) {
+      // A provider return owns the result until it ends: a routine poll cannot
+      // supersede it, though it keeps the dialog and focus alone.
+      returnsRunning++;
+      try {
+        return await run({ mode, since, refresh });
+      } finally {
+        returnsRunning--;
+      }
+    }
+    if (mode === "passive") return returnsRunning > 0 ? undefined : run({ mode, since, refresh });
     explicitChecks++;
     try {
       return await run({ mode, since, refresh });

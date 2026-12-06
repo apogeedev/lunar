@@ -169,6 +169,38 @@ func TestUpdateEndpointOpenCodeManagedUpgrade(t *testing.T) {
 	}
 }
 
+// An npm global under a Homebrew prefix is npm's: the upgrade runs with
+// --method npm and the guidance names npm, never brew.
+func TestUpdateEndpointOpenCodeNPMUnderHomebrewPrefix(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "opt/homebrew/lib/node_modules/opencode-ai/bin")
+	os.MkdirAll(real, 0o755)
+	argsFile := filepath.Join(t.TempDir(), "args")
+	script := "#!/bin/sh\ncase \"$1\" in --version) echo 1.0.0;; upgrade) echo \"$@\" > " + argsFile + "; exit 1;; esac\n"
+	os.WriteFile(filepath.Join(real, "opencode"), []byte(script), 0o755)
+	h, bin := updateHandler(t, map[string]string{
+		"codex": `case "$1" in --version) echo "codex 0.200.0";; login) echo "Logged in using ChatGPT";; esac`,
+	})
+	link := filepath.Join(root, "opt/homebrew/bin")
+	os.MkdirAll(link, 0o755)
+	if err := os.Symlink(filepath.Join(real, "opencode"), filepath.Join(link, "opencode")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(link, "opencode"), filepath.Join(bin, "opencode")); err != nil {
+		t.Fatal(err)
+	}
+	rec := postUpdate(t, h, "opencode", true)
+	var res runtimes.UpdateResult
+	json.Unmarshal(rec.Body.Bytes(), &res)
+	args, err := os.ReadFile(argsFile)
+	if err != nil || !strings.Contains(string(args), "upgrade --method npm") {
+		t.Fatalf("upgrade command: %q %v", args, err)
+	}
+	if res.State != runtimes.UpdateManual || !strings.Contains(res.Guidance, "npm install -g opencode-ai@latest") || strings.Contains(res.Guidance, "brew") {
+		t.Fatalf("%s", rec.Body)
+	}
+}
+
 // A package-manager failure for one runtime leaves a ready one usable, and the
 // guidance names the manager that owns the failing install.
 func TestUpdateEndpointManagedFailureWithAnotherReadyRuntime(t *testing.T) {

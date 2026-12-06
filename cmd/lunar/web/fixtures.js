@@ -64,7 +64,8 @@ export function fixtureSource(name) {
   // ?hold starts with the first load held, like slow initial probes.
   if (new URLSearchParams(location.search).has("hold")) window.__runtimes.hold();
   return {
-    async load() {
+    async load({ refresh = false } = {}) {
+      (window.__runtimeLoads ??= []).push({ refresh });
       if (gate) await gate;
       const make = FIXTURES[current];
       if (!make) return Promise.reject(new Error(`unknown fixture ${current}`));
