@@ -862,3 +862,35 @@ func TestDuplicateMethodLabelsStopBeforeKeyOrChild(t *testing.T) {
 		t.Fatalf("%+v", done)
 	}
 }
+
+func TestTerminalKeyPromptMatchesOnlyTheKnownQuestion(t *testing.T) {
+	asked := false
+	h := stubHandle{ask: func(context.Context, onboarding.Event) (string, error) { asked = true; return synthetic, nil }}
+	key := Method{Type: "api", Label: "Weird key"}
+	for _, msg := range []string{"Enter your organization recovery token", "Paste secret", "Enter your API key for staging"} {
+		reply, err := answerPrompt(context.Background(), h, "weird", key, nil, map[string]bool{}, new(bool), &screenPrompt{message: msg}, "Weird Co")
+		if reply != "" || err != nil || asked {
+			t.Fatalf("%q was treated as the API-key question: %q %v asked=%v", msg, reply, err, asked)
+		}
+	}
+	reply, err := answerPrompt(context.Background(), h, "weird", key, nil, map[string]bool{}, new(bool), &screenPrompt{message: " Enter your API key "}, "Weird Co")
+	if err != nil || reply != synthetic+"\r" || !asked {
+		t.Fatalf("known API-key prompt: %q %v", reply, err)
+	}
+}
+
+func TestTerminalDeclaredFieldMustMatchRenderedPromptType(t *testing.T) {
+	h := stubHandle{}
+	text := Method{Type: "api", Label: "x", Prompts: []Prompt{{Type: "text", Key: "tenant", Message: "Tenant"}}}
+	sel := &screenPrompt{message: "Tenant", options: []screenOption{{"US", true}, {"EU", false}}}
+	reply, err := answerPrompt(context.Background(), h, "acme", text, map[string]string{"tenant": "t1"}, map[string]bool{}, new(bool), sel, "Acme")
+	var se *onboarding.StepError
+	if reply != "" || !errors.As(err, &se) || se.Reason != "unsupported_step" {
+		t.Fatalf("text field answered a select prompt: %q %v", reply, err)
+	}
+	pick := Method{Type: "api", Label: "x", Prompts: []Prompt{{Type: "select", Key: "tenant", Message: "Tenant", Options: []Option{{Label: "US", Value: "us"}, {Label: "EU", Value: "eu"}}}}}
+	reply, err = answerPrompt(context.Background(), h, "acme", pick, map[string]string{"tenant": "eu"}, map[string]bool{}, new(bool), &screenPrompt{message: "Tenant"}, "Acme")
+	if reply != "" || !errors.As(err, &se) {
+		t.Fatalf("select field answered a text prompt: %q %v", reply, err)
+	}
+}

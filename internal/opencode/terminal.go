@@ -22,6 +22,10 @@ import (
 // terminal and never to argv, events, logs or the environment. Anything else
 // stops the flow with an actionable error.
 
+// apiKeyPrompt is the CLI's own API-key question, matched by its complete
+// normalized text. Any other undeclared prompt stops the flow.
+const apiKeyPrompt = "enter your api key"
+
 const (
 	quiet      = 200 * time.Millisecond // output pause that means "waiting for input"
 	keyDown    = "\x1b[B"
@@ -32,8 +36,7 @@ const (
 )
 
 var (
-	csi       = regexp.MustCompile(`\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])`)
-	keyPrompt = regexp.MustCompile(`(?i)\b(api[ _-]?key|access key|token|secret)\b`)
+	csi = regexp.MustCompile(`\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])`)
 	// exchangeFailure is the CLI's explicit outcome for a rejected plugin exchange.
 	exchangeFailure = regexp.MustCompile(`(?i)failed to authorize`)
 	pageURL         = regexp.MustCompile(`https://[^\s"'<>]+`)
@@ -271,6 +274,11 @@ func answerPrompt(ctx context.Context, h onboarding.Handle, provider string, m M
 		if used[d.Key] || !d.Active(answers) || norm(d.Message) != norm(p.message) {
 			continue
 		}
+		// The rendered prompt must be the declared type: a select has option
+		// rows, a text prompt has none. Mismatches write nothing.
+		if (d.Type == "select") != (len(p.options) > 0) {
+			return "", step("unsupported_step", "OpenCode asked a different kind of question than this method declares. In a terminal, run: opencode auth login --provider "+provider)
+		}
 		used[d.Key] = true
 		v := answers[d.Key]
 		if d.Type != "select" {
@@ -328,7 +336,7 @@ func answerPrompt(ctx context.Context, h onboarding.Handle, provider string, m M
 		}
 		return keys + enter, nil
 	}
-	if m.Type == "api" && !*keyAsked && len(p.options) == 0 && keyPrompt.MatchString(p.message) {
+	if m.Type == "api" && !*keyAsked && len(p.options) == 0 && norm(p.message) == apiKeyPrompt {
 		*keyAsked = true
 		key, err := h.Ask(ctx, onboarding.Event{Kind: onboarding.EventInput, Label: name + " API key", Masked: true})
 		if err != nil {
