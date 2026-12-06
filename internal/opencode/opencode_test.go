@@ -666,7 +666,7 @@ func TestTerminalAmbiguousSelectStops(t *testing.T) {
 func TestTerminalSelectKeepsLiteralParentheses(t *testing.T) {
 	m := Method{Type: "api", Label: "x", Prompts: []Prompt{{Type: "select", Key: "region", Message: "Region",
 		Options: []Option{{Label: "US", Value: "us"}, {Label: "US (Government)", Value: "gov"}, {Label: "EU", Value: "eu", Hint: "Frankfurt"}}}}}
-	pr := &screenPrompt{message: "Region", options: []screenOption{{"US", true}, {"US (Government)", false}, {"EU (Frankfurt)", false}}}
+	pr := &screenPrompt{message: "Region", options: []screenOption{{"US", true}, {"US (Government)", false}, {"EU", false}}}
 	for value, want := range map[string]string{"us": "\r", "gov": keyDown + "\r", "eu": keyDown + keyDown + "\r"} {
 		got, err := answerPrompt(context.Background(), stubHandle{}, "acme", m, map[string]string{"region": value}, map[string]bool{}, new(bool), pr, "Acme")
 		if err != nil || got != want {
@@ -778,5 +778,52 @@ func TestConfiguredOpenCodeKeepsFreeModelsSeparateFromKeyScopedChoices(t *testin
 	m := BuildModels(all, []string{FreeProvider, "x"})
 	if m.Shown != 9 || len(m.Free) != 12 || len(m.More) != 0 {
 		t.Fatalf("%+v", m)
+	}
+}
+
+func TestTerminalSelectHintShownOnlyOnActiveRow(t *testing.T) {
+	m := regionMethod() // "US", and "US Government" with hint "federal"
+	// Real renderer: the hint appears on the active row only.
+	inactive := &screenPrompt{message: "Region", options: []screenOption{{"US", true}, {"US Government", false}}}
+	got, err := answerPrompt(context.Background(), stubHandle{}, "acme", m, map[string]string{"region": "gov"}, map[string]bool{}, new(bool), inactive, "Acme")
+	if err != nil || got != keyDown+"\r" {
+		t.Fatalf("hinted option while inactive: %q %v", got, err)
+	}
+	active := &screenPrompt{message: "Region", options: []screenOption{{"US", false}, {"US Government (federal)", true}}}
+	got, err = answerPrompt(context.Background(), stubHandle{}, "acme", m, map[string]string{"region": "us"}, map[string]bool{}, new(bool), active, "Acme")
+	if err != nil || got != keyUp+"\r" {
+		t.Fatalf("hinted option while active: %q %v", got, err)
+	}
+	// Two inactive rows with the same label cannot be told apart.
+	dup := &screenPrompt{message: "Region", options: []screenOption{{"EU", true}, {"US", false}, {"US", false}}}
+	_, err = answerPrompt(context.Background(), stubHandle{}, "acme", m, map[string]string{"region": "us"}, map[string]bool{}, new(bool), dup, "Acme")
+	var se *onboarding.StepError
+	if !errors.As(err, &se) || se.Reason != "unsupported_step" {
+		t.Fatalf("duplicate rows: %v", err)
+	}
+}
+
+func TestPluginExchangeFailureWithZeroExitKeepsExistingCredential(t *testing.T) {
+	p := newProfile(t)
+	p.writeAuth(t, map[string]string{"exch": "api"}) // already connected
+	os.WriteFile(filepath.Join(p.state, "refuse"), nil, 0o644)
+	before, _ := os.ReadFile(filepath.Join(p.data, "opencode", "auth.json"))
+	rej := &Rejections{}
+	c := controller(t, p, onboarding.Options{}, rej)
+	st := start(t, c)
+	answer(t, c, st, onboarding.EventChoice, "exch")
+	waitFor(t, c, st.Flow, kind(onboarding.EventInput))
+	reply(c, st, synthetic)
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+	if done.Event.Kind == onboarding.EventSuccess || done.Event.Reason != "login_failed" {
+		t.Fatalf("%+v", done)
+	}
+	after, _ := os.ReadFile(filepath.Join(p.data, "opencode", "auth.json"))
+	if string(before) != string(after) {
+		t.Fatal("existing credential changed")
+	}
+	stt, err := Inspect(context.Background(), p.e(), rej)
+	if err != nil || len(stt.Rejected) != 1 || stt.Rejected[0].ID != "exch" {
+		t.Fatalf("rejection not recorded: %+v %v", stt.Rejected, err)
 	}
 }

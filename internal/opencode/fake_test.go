@@ -305,7 +305,7 @@ func fakeTerminalLogin(provider, method string) {
 		line()
 	case "overlap":
 		// "US" and "US Government" both appear; the cursor starts on "US".
-		fmt.Print("◆  Region\r\n│  ● US\r\n│  ○ US Government (federal)\r\n└\r\n")
+		fmt.Print("◆  Region\r\n│  ● US\r\n│  ○ US Government\r\n└\r\n")
 		fakeObserve("terminal", fmt.Sprintf("downs=%d", strings.Count(line(), "\x1b[B")))
 		fmt.Print("◇  Region\r\n")
 	case "flood":
@@ -319,6 +319,11 @@ func fakeTerminalLogin(provider, method string) {
 	case "exch":
 		fmt.Print("◆  Enter your API key\r\n│  _\r\n└\r\n")
 		line()
+		if _, err := os.Stat(filepath.Join(os.Getenv("FAKE_STATE"), "refuse")); err == nil {
+			// OpenCode reports a failed plugin exchange and still exits 0.
+			fmt.Print("▲  Failed to authorize\r\n└  Done\r\n")
+			return
+		}
 		fmt.Print("◇  Enter your API key\r\n│  ▪▪▪▪\r\n│\r\n│  Verify at https://auth.example.test/verify?s=1\r\n")
 		time.Sleep(300 * time.Millisecond)
 	default:

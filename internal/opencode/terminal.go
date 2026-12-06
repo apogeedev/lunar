@@ -34,7 +34,9 @@ const (
 var (
 	csi       = regexp.MustCompile(`\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])`)
 	keyPrompt = regexp.MustCompile(`(?i)\b(api[ _-]?key|access key|token|secret)\b`)
-	pageURL   = regexp.MustCompile(`https://[^\s"'<>]+`)
+	// exchangeFailure is the CLI's explicit outcome for a rejected plugin exchange.
+	exchangeFailure = regexp.MustCompile(`(?i)failed to authorize`)
+	pageURL         = regexp.MustCompile(`https://[^\s"'<>]+`)
 )
 
 // screenPrompt is the CLI's active prompt as read from its output.
@@ -57,6 +59,15 @@ func rendered(o Option) string {
 		return o.Label + " (" + o.Hint + ")"
 	}
 	return o.Label
+}
+
+// rowMatches reports whether a rendered select row can be the declared
+// option: the active row shows label and hint, every other row its label.
+func rowMatches(row screenOption, o Option) bool {
+	if row.active {
+		return norm(row.text) == norm(rendered(o))
+	}
+	return norm(row.text) == norm(o.Label)
 }
 
 // plainAnswer reports whether a value is safe to type into the terminal:
@@ -184,6 +195,7 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 	keyAsked := false
 	published := ""
 	eof := false
+	exchangeFailed := false
 	for !eof {
 		// Collect output until the CLI pauses (waiting for input) or exits.
 		for paused := false; !paused && !eof; {
@@ -212,6 +224,9 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 			}
 			published = u
 		}
+		if exchangeFailure.MatchString(clean) {
+			exchangeFailed = true
+		}
 		p := activePrompt(clean)
 		if p == nil {
 			continue
@@ -238,6 +253,10 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 	finish()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// The CLI reports a failed plugin exchange and still exits normally.
+	if exchangeFailed {
+		return step("login_failed", "The provider did not accept the sign-in. Log in again.")
 	}
 	if waitErr != nil {
 		return step("login_failed", "Sign-in was not completed. Check your answers and try again.")
@@ -272,19 +291,25 @@ func answerPrompt(ctx context.Context, h onboarding.Handle, provider string, m M
 				chosen = &d.Options[i]
 			}
 		}
+		// The renderer prints a hint only on the active row; other rows show
+		// the literal label. Resolve every row against the declared options
+		// and stop when the chosen option is not exactly one row, or when a
+		// row could be another declared option too.
 		matches := 0
 		if chosen != nil {
-			target := norm(rendered(*chosen))
-			// Another declared option rendering identically cannot be told apart.
-			for i := range d.Options {
-				if &d.Options[i] != chosen && norm(rendered(d.Options[i])) == target {
-					matches++
-				}
-			}
 			for i, o := range p.options {
-				if norm(o.text) == target {
-					want = i
-					matches++
+				var hits []*Option
+				for j := range d.Options {
+					if rowMatches(o, d.Options[j]) {
+						hits = append(hits, &d.Options[j])
+					}
+				}
+				for _, h := range hits {
+					if h == chosen {
+						want = i
+						matches++
+						matches += len(hits) - 1
+					}
 				}
 			}
 		}
