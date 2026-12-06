@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Spec describes one supported CLI. The registry below is the only place the
@@ -21,6 +22,10 @@ type Spec struct {
 	AuthArgs    []string
 	// parseAuth maps a successful or failed auth probe to a state.
 	parseAuth func(out string, exitOK bool) AuthState
+	// parseExpiry extracts a reported login expiry, if the CLI has one.
+	parseExpiry func(out string) string
+	// probeModels says the CLI can list models without a user turn.
+	probeModels bool
 }
 
 // Registry lists the supported CLIs in display order.
@@ -29,8 +34,10 @@ func Registry() []Spec {
 		{
 			ID: "claude", Name: "Claude Code", Executable: "claude", Floor: "2.1.337",
 			VersionArgs: []string{"--version"},
-			AuthArgs:    []string{"auth", "status"},
+			AuthArgs:    []string{"auth", "status", "--json"},
 			parseAuth:   parseClaudeAuth,
+			parseExpiry: parseClaudeExpiry,
+			probeModels: true,
 		},
 		{
 			ID: "codex", Name: "Codex", Executable: "codex", Floor: "0.174.0",
@@ -58,6 +65,21 @@ func parseClaudeAuth(out string, _ bool) AuthState {
 		return AuthSignedIn
 	}
 	return AuthSignedOut
+}
+
+// parseClaudeExpiry returns the reported login expiry as an RFC 3339 time, or
+// "" when absent or malformed. Nothing else from the status is retained.
+func parseClaudeExpiry(out string) string {
+	var v struct {
+		LoginExpiresAt string `json:"loginExpiresAt"`
+	}
+	if json.Unmarshal([]byte(out), &v) != nil {
+		return ""
+	}
+	if _, err := time.Parse(time.RFC3339, v.LoginExpiresAt); err != nil {
+		return ""
+	}
+	return v.LoginExpiresAt
 }
 
 func parseCodexAuth(out string, exitOK bool) AuthState {

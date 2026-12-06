@@ -51,3 +51,32 @@ func TestIntegrationRealPATH(t *testing.T) {
 		t.Logf("%s %s at %s", r.Executable, r.Version.Value, r.Install.Path)
 	}
 }
+
+// TestIntegrationClaudeIsolated checks the real Claude Code in an empty
+// profile: status must parse as signed out despite exit 1, and the stream
+// initialize handshake must yield a decoded control response with no user
+// turn. Exact model counts are fixture-only because catalogs change.
+func TestIntegrationClaudeIsolated(t *testing.T) {
+	home := t.TempDir()
+	env := []string{"HOME=" + home, "XDG_CONFIG_HOME=" + home + "/.config", "TMPDIR=" + os.TempDir(), "CI=1", "NO_COLOR=1", "PATH=" + os.Getenv("PATH")}
+	path, err := resolve("claude", os.Getenv("PATH"))
+	if err != nil {
+		t.Fatal("claude not found on PATH")
+	}
+	out, runErr := run(context.Background(), path, []string{"auth", "status", "--json"}, env, 20*time.Second)
+	if runErr == nil {
+		t.Error("isolated signed-out status should exit nonzero")
+	}
+	if got := parseClaudeAuth(out, runErr == nil); got != AuthSignedOut {
+		t.Errorf("auth = %s, want signed_out", got)
+	}
+	models, err := ProbeClaudeModels(context.Background(), path, env, 30*time.Second)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	for _, m := range models {
+		if m.Value == "" || m.DisplayName == "" {
+			t.Errorf("undecoded model %+v", m)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package runtimes
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -290,5 +291,74 @@ func TestRegistryFloors(t *testing.T) {
 			t.Errorf("%s: floor %s exe %s", s.ID, s.Floor, s.Executable)
 		}
 		mustVersion(s.Floor)
+	}
+}
+
+const catalogLine = `{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":[{"value":"default","resolvedModel":"claude-x","displayName":"Default (recommended)","description":"d"},{"value":"opus","displayName":"Opus"}]}}}`
+
+func TestClaudeSignedOutExitOne(t *testing.T) {
+	dir := t.TempDir()
+	fake(t, dir, "claude", `case "$1" in --version) echo 2.1.337 ;; auth) echo '{"loggedIn": false}'; exit 1 ;; esac`)
+	r := row(t, Detect(context.Background(), Options{Path: dir, Timeout: 2 * time.Second, ProbeModels: true}), "claude")
+	if r.Auth.State != AuthSignedOut || r.Models.State != ModelsNotProbed {
+		t.Fatalf("auth %s models %s", r.Auth.State, r.Models.State)
+	}
+}
+
+func TestClaudeStatusExpiryAndTruncation(t *testing.T) {
+	if got := parseClaudeExpiry(`{"loggedIn":true,"loginExpiresAt":"2026-12-31T03:28:55.062Z","email":"x"}`); got != "2026-12-31T03:28:55.062Z" {
+		t.Errorf("expiry %q", got)
+	}
+	if got := parseClaudeExpiry(`{"loggedIn":true,"loginExpiresAt":"soon"}`); got != "" {
+		t.Errorf("malformed expiry kept: %q", got)
+	}
+	if parseClaudeAuth(`{"loggedIn": tr`, false) != AuthUnknown {
+		t.Error("truncated status must be unknown")
+	}
+	b, _ := json.Marshal(Snapshot{Runtimes: []Row{{}}})
+	if strings.Contains(string(b), "email") {
+		t.Error("row leaks status fields")
+	}
+}
+
+func TestModelProbeNoTurn(t *testing.T) {
+	dir := t.TempDir()
+	// The fake answers only a control_request initialize and records any other input.
+	fake(t, dir, "claude", `case "$1" in
+--version) echo 2.1.337 ;;
+auth) echo '{"loggedIn": true}' ;;
+-p) echo '{"type":"system","subtype":"init"}'
+while read -r line; do
+  case "$line" in *'"request_id":"models"'*'"subtype":"initialize"'*) echo '{"type":"control_response","response":{"request_id":"other","subtype":"success","response":{"models":[]}}}'
+  echo '`+catalogLine+`' ;; *) : > `+dir+`/unexpected ;; esac
+done ;;
+esac`)
+	r := row(t, Detect(context.Background(), Options{Path: dir, Timeout: 3 * time.Second, ProbeModels: true}), "claude")
+	if r.Models.State != ModelsReady || r.Models.Profile != ProfileIsolated || len(r.Models.Items) != 2 {
+		t.Fatalf("models %+v", r.Models)
+	}
+	if m := r.Models.Items[0]; m.Value != "default" || m.DisplayName != "Default (recommended)" || m.ResolvedModel != "claude-x" {
+		t.Errorf("model %+v", m)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "unexpected")); err == nil {
+		t.Error("probe sent something other than initialize")
+	}
+}
+
+func TestModelProbeFailureKeepsSignIn(t *testing.T) {
+	for name, body := range map[string]string{
+		"exit":      `echo boom; exit 3`,
+		"truncated": `echo '{"type":"control_response","response":{"request_id":"models","subt'`,
+		"error":     `echo '{"type":"control_response","response":{"subtype":"error","request_id":"models","error":"x"}}'`,
+		"hang":      `sleep 30`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			fake(t, dir, "claude", `case "$1" in --version) echo 2.1.337 ;; auth) echo '{"loggedIn": true}' ;; -p) `+body+` ;; esac`)
+			r := row(t, Detect(context.Background(), Options{Path: dir, Timeout: time.Second, ProbeModels: true}), "claude")
+			if r.Auth.State != AuthSignedIn || r.Models.State != ModelsFailed || len(r.Models.Items) != 0 {
+				t.Fatalf("auth %s models %+v", r.Auth.State, r.Models)
+			}
+		})
 	}
 }
