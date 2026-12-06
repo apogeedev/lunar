@@ -211,3 +211,41 @@ func sessionToken(t *testing.T, h http.Handler) string {
 	}
 	return s.Token
 }
+
+func TestRuntimesRowPublishesClaudeModels(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\ncase \"$1\" in --version) echo 2.1.337;; auth) echo '{\"loggedIn\": true}';; -p) read line; echo '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"models\",\"response\":{\"models\":[{\"value\":\"opus\",\"displayName\":\"Opus\"}]}}}';; esac\n"
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store, err := board.Open(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	opts := runtimes.Options{Path: bin, Env: []string{}, Timeout: 3 * time.Second}
+	flows := newOnboarding(opts)
+	t.Cleanup(flows.Close)
+	h, err := newHandler(store, appDetect(opts), flows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/runtimes", nil))
+	var snap runtimes.Snapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, r := range snap.Runtimes {
+		if r.ID == "claude" {
+			found = true
+			if r.Models.State != runtimes.ModelsReady || len(r.Models.Items) != 1 || r.Models.Items[0].Value != "opus" {
+				t.Fatalf("models %+v", r.Models)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no claude row")
+	}
+}

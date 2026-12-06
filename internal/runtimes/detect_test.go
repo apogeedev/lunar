@@ -351,6 +351,10 @@ func TestModelProbeFailureKeepsSignIn(t *testing.T) {
 		"truncated": `echo '{"type":"control_response","response":{"request_id":"models","subt'`,
 		"error":     `echo '{"type":"control_response","response":{"subtype":"error","request_id":"models","error":"x"}}'`,
 		"hang":      `sleep 30`,
+		"missing":   `echo '{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{}}}'`,
+		"null":      `echo '{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":null}}}'`,
+		"malformed": `echo '{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":[{}]}}}'`,
+		"partial":   `echo '{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":[{"value":"a","displayName":"A"},{"value":"b"}]}}}'`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -360,5 +364,14 @@ func TestModelProbeFailureKeepsSignIn(t *testing.T) {
 				t.Fatalf("auth %s models %+v", r.Auth.State, r.Models)
 			}
 		})
+	}
+}
+
+func TestModelProbeExplicitEmptyCatalog(t *testing.T) {
+	dir := t.TempDir()
+	fake(t, dir, "claude", `case "$1" in --version) echo 2.1.337 ;; auth) echo '{"loggedIn": true}' ;; -p) echo '{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":[]}}}' ;; esac`)
+	r := row(t, Detect(context.Background(), Options{Path: dir, Timeout: 2 * time.Second, ProbeModels: true}), "claude")
+	if r.Models.State != ModelsReady || len(r.Models.Items) != 0 {
+		t.Fatalf("models %+v", r.Models)
 	}
 }

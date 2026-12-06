@@ -448,3 +448,24 @@ func TestDisconnectDuringReadinessStartsNothing(t *testing.T) {
 		t.Fatalf("subsequent start: %v", err)
 	}
 }
+
+func TestClaudeBrowserCompletionWithoutInput(t *testing.T) {
+	signed := false
+	script := "echo \"Opening browser to sign in...\"\necho \"If the browser didn't open, visit: https://claude.ai/oauth/authorize?x=1\"\nprintf 'Paste code here if prompted > '\nsleep 0.5\n"
+	c, _ := fakeCLI(t, script, func() bool { return signed }, Options{})
+	c.opts.Hosts = nil // exercise the real provider hosts
+	st, err := c.Start(context.Background(), "claude", "claude.subscription")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := wait(t, c, st.Flow, func(s Status) bool { return s.Event.URL != "" })
+	if got.Event.URL != "https://claude.ai/oauth/authorize?x=1" {
+		t.Fatalf("%+v", got.Event)
+	}
+	// The simulated browser callback signs the CLI in; the child exits with no code entered.
+	signed = true
+	done := wait(t, c, st.Flow, func(s Status) bool { return s.Done })
+	if done.Event.Kind != EventSuccess {
+		t.Fatalf("%+v", done)
+	}
+}

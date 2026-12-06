@@ -81,7 +81,7 @@ func parseModelsResponse(out string) ([]Model, error) {
 				Subtype   string `json:"subtype"`
 				RequestID string `json:"request_id"`
 				Response  struct {
-					Models []Model `json:"models"`
+					Models json.RawMessage `json:"models"`
 				} `json:"response"`
 			} `json:"response"`
 		}
@@ -91,10 +91,22 @@ func parseModelsResponse(out string) ([]Model, error) {
 		if msg.Response.Subtype != "success" {
 			return nil, errNoCatalog
 		}
-		models := make([]Model, 0, len(msg.Response.Response.Models))
-		for _, m := range msg.Response.Response.Models {
-			if m.Value != "" && m.DisplayName != "" {
-				models = append(models, m)
+		// The catalog must be an actual array; a missing or null field is a
+		// protocol failure, while an explicit empty array is a valid catalog.
+		raw := bytes.TrimSpace(msg.Response.Response.Models)
+		if len(raw) == 0 || raw[0] != '[' {
+			return nil, errNoCatalog
+		}
+		var models []Model
+		if json.Unmarshal(raw, &models) != nil {
+			return nil, errNoCatalog
+		}
+		if models == nil {
+			models = []Model{}
+		}
+		for _, m := range models {
+			if m.Value == "" || m.DisplayName == "" {
+				return nil, errNoCatalog // malformed entry
 			}
 		}
 		return models, nil
