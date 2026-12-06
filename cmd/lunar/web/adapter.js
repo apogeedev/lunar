@@ -202,6 +202,7 @@ const LOGIN_METHODS = {
   opencode: [{ action: "opencode.login", label: "Choose a provider" }],
 };
 const loginMethods = (id) => LOGIN_METHODS[id] ?? [];
+const POLL_MISSES = 5; // consecutive failed status reads before a sign-in is abandoned
 const logins = new Map(); // runtime id -> the one active attempt
 
 // Starts a sign-in and resolves once the flow ends; each new question or link is
@@ -235,6 +236,7 @@ async function login(id, { action, onEvent } = {}) {
     }
     let seen = "";
     let opened = "";
+    let misses = 0;
     for (;;) {
       const event = status.event ?? {};
       const signature = JSON.stringify(event);
@@ -254,7 +256,22 @@ async function login(id, { action, onEvent } = {}) {
       }
       await sleep(1000);
       if (attempt.cancelled) throw cancelled();
-      status = await (await session(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}`)).json();
+      try {
+        status = await (await session(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}`)).json();
+        misses = 0;
+      } catch (error) {
+        // The server keeps the flow alive whether or not a status read worked,
+        // so a failed read is retried while the attempt stays cancellable. Only
+        // a persistent failure gives up, and then the flow is cancelled first so
+        // the runtime can start a new sign-in.
+        if (attempt.cancelled) throw cancelled();
+        if (++misses >= POLL_MISSES) {
+          attempt.cancelled = true;
+          await sendCancel(attempt);
+          throw error;
+        }
+        continue;
+      }
       if (attempt.cancelled) throw cancelled(); // a status reply that outlived the cancellation
     }
   } finally {

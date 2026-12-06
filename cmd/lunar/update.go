@@ -45,20 +45,23 @@ func updateRuntime(ctx context.Context, id string, opts runtimes.Options, flows 
 	row := runtimes.Detect(ctx, opts).Runtimes[0]
 	res := runtimes.UpdateResult{State: runtimes.Updated, Row: row}
 	// What the executable says now, not the flow's verdict, tells a missing
-	// runtime from one that is still too old.
+	// runtime from one that is still too old. A flow that exited cleanly and
+	// then found the CLI below the floor ends as not_ready; any other failure
+	// (upgrade_failed, unsupported_install, a timeout) means the upgrade did
+	// not complete, so the owning manager's instructions are given instead.
 	installed := row.Install.State == runtimes.Installed
+	completed := st.Event.Kind == onboarding.EventSuccess ||
+		(st.Event.Kind == onboarding.EventFailure && st.Event.Reason == onboarding.ReasonNotReady)
+	outdated := row.Version.State == runtimes.VersionOutdated
 	switch {
-	case st.Event.Kind == onboarding.EventSuccess && row.Version.State != runtimes.VersionOutdated:
 	case !installed:
 		res.State = runtimes.UpdateNotInstalled
-	case row.Version.State == runtimes.VersionOutdated:
+	case completed && outdated:
 		res.State, res.Guidance = runtimes.UpdateStillOutdated, runtimes.GuidanceFor(id, row.Install.Path, true)
+	case st.Event.Kind == onboarding.EventSuccess:
 	default:
 		res.State = runtimes.UpdateManual
-		res.Guidance = st.Event.Detail
-		if res.Guidance == "" {
-			res.Guidance = runtimes.GuidanceFor(id, row.Install.Path, false)
-		}
+		res.Guidance = runtimes.GuidanceFor(id, row.Install.Path, false)
 	}
 	return res, nil
 }

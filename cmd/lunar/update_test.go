@@ -108,16 +108,59 @@ esac`,
 }
 
 // OpenCode installed somewhere Lunar cannot map to a channel gets guidance
-// instead of a guessed command.
+// instead of a guessed command, and no upgrade is claimed.
 func TestUpdateEndpointOpenCodeUnknownChannel(t *testing.T) {
 	h, _ := updateHandler(t, map[string]string{"opencode": "case \"$1\" in --version) echo 1.0.0;; esac"})
 	rec := postUpdate(t, h, "opencode", true)
 	var res runtimes.UpdateResult
 	json.Unmarshal(rec.Body.Bytes(), &res)
-	// The upgrade flow reports "not ready" because the binary is still old;
-	// the re-probed row says installed-but-outdated, not missing.
-	if rec.Code != 200 || res.State != runtimes.UpdateStillOutdated || res.Guidance == "" || res.Row.Install.State != runtimes.Installed {
+	if rec.Code != 200 || res.State != runtimes.UpdateManual || res.Guidance == "" || res.Row.Install.State != runtimes.Installed ||
+		strings.Contains(res.Guidance, "was updated") {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+// A failing managed upgrade is reported as a failure naming the owning
+// manager, not as a completed update, and another Ready runtime stays usable.
+// A command that exits cleanly but leaves the CLI old is still "outdated".
+func TestUpdateEndpointOpenCodeManagedUpgrade(t *testing.T) {
+	for name, tc := range map[string]struct {
+		upgrade string
+		state   runtimes.UpdateState
+	}{
+		"failed":    {"exit 1", runtimes.UpdateManual},
+		"unchanged": {"exit 0", runtimes.UpdateStillOutdated},
+	} {
+		t.Run(name, func(t *testing.T) {
+			real := filepath.Join(t.TempDir(), "Cellar/opencode/1.0.0/bin")
+			os.MkdirAll(real, 0o755)
+			script := "#!/bin/sh\ncase \"$1\" in --version) echo 1.0.0;; upgrade) " + tc.upgrade + ";; esac\n"
+			os.WriteFile(filepath.Join(real, "opencode"), []byte(script), 0o755)
+			h, bin := updateHandler(t, map[string]string{
+				"codex": `case "$1" in --version) echo "codex 0.200.0";; login) echo "Logged in using ChatGPT";; esac`,
+			})
+			if err := os.Symlink(filepath.Join(real, "opencode"), filepath.Join(bin, "opencode")); err != nil {
+				t.Fatal(err)
+			}
+			rec := postUpdate(t, h, "opencode", true)
+			var res runtimes.UpdateResult
+			json.Unmarshal(rec.Body.Bytes(), &res)
+			if res.State != tc.state || !strings.Contains(res.Guidance, "brew upgrade opencode") || res.Row.Install.State != runtimes.Installed {
+				t.Fatalf("%s", rec.Body)
+			}
+			if tc.state == runtimes.UpdateManual && strings.Contains(res.Guidance, "was updated") {
+				t.Fatalf("failure reported as completed: %s", res.Guidance)
+			}
+			get := httptest.NewRecorder()
+			h.ServeHTTP(get, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/runtimes", nil))
+			var snap runtimes.Snapshot
+			json.Unmarshal(get.Body.Bytes(), &snap)
+			for _, r := range snap.Runtimes {
+				if r.ID == "codex" && (r.Version.State != runtimes.VersionSupported || r.Auth.State != runtimes.AuthSignedIn) {
+					t.Fatalf("codex not usable: %+v", r)
+				}
+			}
+		})
 	}
 }
 

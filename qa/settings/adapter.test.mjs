@@ -40,3 +40,51 @@ test("a failed refresh evicts the older successful inspection", async () => {
   assert.equal(calls.filter((c) => c.endsWith("/signin")).length, before + 1);
   assert.equal(passive.runtimes[0].auth.state, "failed");
 });
+
+// A failed flow-status read must not strand a running sign-in: the attempt stays
+// cancellable, the cancel carries the nonce, and the runtime can start again.
+test("a failed status read keeps the sign-in recoverable", async () => {
+  const posts = [];
+  let statusReads = 0;
+  let starts = 0;
+  let flowActive = false;
+  globalThis.window = { open() {} };
+  globalThis.fetch = async (path, options = {}) => {
+    const body = (value, status = 200) => ({ ok: status < 400, status, json: async () => value });
+    if (path === "/api/session") return body({ token: "t" });
+    if (path === "/api/onboarding/claude/start") {
+      if (flowActive) return body({ error: "conflict" }, 409);
+      flowActive = true;
+      starts++;
+      return body({ flow: `f${starts}`, nonce: `n${starts}`, event: { kind: "input", question: "q1", label: "Code", masked: true } });
+    }
+    if (path.startsWith("/api/onboarding/flows/") && path.endsWith("/cancel")) {
+      posts.push({ path, body: JSON.parse(options.body) });
+      flowActive = false;
+      return body({});
+    }
+    if (path.startsWith("/api/onboarding/flows/")) {
+      statusReads++;
+      return statusReads === 1 ? body({ error: "unavailable" }, 503)
+        : body({ flow: "f1", event: { kind: "input", question: "q1", label: "Code", masked: true } });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { runtimeActions } = await import("../../cmd/lunar/web/adapter.js");
+  const events = [];
+  const first = runtimeActions.login("claude", { action: "claude.subscription", onEvent: (e) => events.push(e) });
+  const settled = first.then(() => "done", (e) => e.code);
+  await new Promise((resolve) => setTimeout(resolve, 2500)); // past the failed read and one good one
+  assert.ok(statusReads >= 2, "the poll retried after the failed read");
+  // Still answerable and cancellable after the failure.
+  await runtimeActions.cancelLogin("claude");
+  assert.equal(await settled, "cancelled");
+  assert.deepEqual(posts.map((p) => p.body), [{ nonce: "n1" }]);
+  // The runtime can start again: the server-side flow was released.
+  const second = runtimeActions.login("claude", { action: "claude.subscription" });
+  const secondSettled = second.then(() => "done", (e) => e.code);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await runtimeActions.cancelLogin("claude");
+  assert.equal(await secondSettled, "cancelled");
+  assert.equal(starts, 2);
+});
