@@ -334,6 +334,37 @@ try {
     await page.close();
   }
 
+  console.log("\nCodex: a provider return during Check again still refreshes the catalog");
+  {
+    let version = "Old catalog";
+    let reads = 0;
+    let release;
+    const held = new Promise((r) => { release = r; });
+    const state = {
+      rows: () => [missing("claude"), row("codex", "signed_in"), missing("opencode")],
+      codexModels: async () => {
+        reads++;
+        const captured = version;
+        if (reads === 2) await held; // the explicit check's read
+        return { models: [{ id: captured, name: captured }] };
+      },
+    };
+    const page = await open(state);
+    await page.getByRole("button", { name: "Settings" }).click();
+    const codex = dialog(page).locator('.runtime-row[data-id="codex"]');
+    await codex.getByText("Old catalog").waitFor();
+    await dialog(page).getByRole("button", { name: "Check again" }).click();
+    await sleep(page, 200);
+    version = "New catalog";
+    await page.evaluate(() => { window.dispatchEvent(new Event("focus")); document.dispatchEvent(new Event("visibilitychange")); });
+    await sleep(page, 200);
+    release();
+    await codex.getByText("New catalog").waitFor({ timeout: 5000 });
+    check("the return alone brings in the new catalog", await codex.getByText("Old catalog").count() === 0);
+    check("the dialog stays open", await dialog(page).isVisible());
+    await page.close();
+  }
+
   console.log("\nOpenCode: sign-in stays actionable after an inconclusive check before Start");
   {
     let broken = false;

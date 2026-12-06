@@ -47,16 +47,26 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   banner.replaceChildren(bannerText_, " ", bannerLink);
 
   let explicitChecks = 0; // explicit checks still in flight
+  let returnQueued = false; // a provider return arrived during an explicit check
   async function check({ mode, since, refresh = mode !== "passive" }) {
     // A routine poll never supersedes an explicit check under way: the explicit
     // check owns the result, however far along its probe and reads are.
-    if (mode === "passive" && explicitChecks > 0) return;
+    // A provider return still needs its fresh read, so it runs once the
+    // explicit check ends, without opening the dialog or taking focus.
+    if (mode === "passive" && explicitChecks > 0) {
+      if (refresh) returnQueued = true;
+      return;
+    }
     if (mode === "passive") return run({ mode, since, refresh });
     explicitChecks++;
     try {
       return await run({ mode, since, refresh });
     } finally {
       explicitChecks--;
+      if (explicitChecks === 0 && returnQueued) {
+        returnQueued = false;
+        check({ mode: "passive", refresh: true });
+      }
     }
   }
 

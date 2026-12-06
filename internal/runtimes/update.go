@@ -68,17 +68,28 @@ func ResolveChannel(path string) Channel {
 	if err != nil {
 		real = path
 	}
-	for _, p := range []string{path, real} {
-		p = filepath.ToSlash(p)
+	targets := []string{filepath.ToSlash(path), filepath.ToSlash(real)}
+	// Concrete ownership evidence in either location outranks the shared
+	// Homebrew prefix, which npm globals can also live under.
+	for _, p := range targets {
 		switch {
-		case strings.Contains(p, "/Cellar/"), strings.Contains(p, "/Caskroom/"), strings.Contains(p, "/Homebrew/"), strings.Contains(p, "/homebrew/"), strings.Contains(p, "/linuxbrew/"):
+		case strings.Contains(p, "/Cellar/"), strings.Contains(p, "/Caskroom/"):
 			return ChannelBrew
+		}
+	}
+	for _, p := range targets {
+		switch {
 		case strings.Contains(p, "/.bun/"):
 			return ChannelBun
 		case strings.Contains(p, "/pnpm/"), strings.Contains(p, "/.pnpm"):
 			return ChannelPNPM
 		case strings.Contains(p, "/node_modules/"), strings.Contains(p, "/.npm"), strings.Contains(p, "/lib/node_modules"), strings.Contains(p, "/.nvm/"):
 			return ChannelNPM
+		}
+	}
+	for _, p := range targets {
+		if strings.Contains(p, "/Homebrew/") || strings.Contains(p, "/homebrew/") || strings.Contains(p, "/linuxbrew/") {
+			return ChannelBrew
 		}
 	}
 	return ""
