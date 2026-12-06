@@ -111,8 +111,12 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     if (!dialog) return;
     const active = document.activeElement;
     const key = content.contains(active) ? active.dataset.focus : null;
+    const next = loginFor ? loginPanel() : runtimesPanel();
+    // An unchanged view keeps its nodes, so a poll cannot interrupt a native
+    // activation (key or pointer held down) on the focused control.
+    if (content.childElementCount === 1 && content.firstElementChild.outerHTML === next.outerHTML) return;
     const { scrollTop } = content;
-    content.replaceChildren(loginFor ? loginPanel() : runtimesPanel());
+    content.replaceChildren(next);
     content.scrollTop = scrollTop;
     if (key && !content.contains(document.activeElement)) {
       (content.querySelector(`[data-focus="${CSS.escape(key)}"]`) ?? content.querySelector("[data-anchor]"))?.focus({ preventScroll: true });

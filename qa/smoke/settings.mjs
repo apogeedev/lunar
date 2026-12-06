@@ -359,6 +359,23 @@ try {
     }
     await page.close();
   }
+  // Round 6: an unchanged poll keeps nodes so native activation completes.
+  page = await context.newPage();
+  await page.clock.install();
+  await page.goto(`${base}/?runtimes=models10`);
+  await page.getByRole("button", { name: "Settings" }).click();
+  const polled = dialog(page).locator('.runtime-row [data-focus]', { hasText: "more..." }).first();
+  await polled.focus();
+  await page.evaluate(() => { document.activeElement.__same = true; });
+  await page.keyboard.down("Space");
+  await page.clock.fastForward(31000);
+  await page.waitForTimeout(100);
+  check("unchanged poll keeps the focused control node", await page.evaluate(() => document.activeElement?.__same === true));
+  await page.keyboard.up("Space");
+  await page.waitForTimeout(100);
+  check("keyboard activation completes across a poll", await dialog(page).locator("li.pill").count() === 10);
+  await page.close();
+
   page = await open("multiProvider");
   await page.getByRole("button", { name: "Settings" }).click();
   const multi = dialog(page).locator('.runtime-row[data-id="opencode"]');
