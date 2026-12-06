@@ -17,6 +17,11 @@ func isolatedEnv(t *testing.T) []string {
 	if err := os.Mkdir(home+"/codex", 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Keep credentials in a file inside the isolated profile, never the OS
+	// credential store.
+	if err := os.WriteFile(home+"/codex/config.toml", []byte("cli_auth_credentials_store = \"file\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return []string{
 		"HOME=" + home, "CODEX_HOME=" + home + "/codex",
 		"XDG_CONFIG_HOME=" + home + "/.config", "XDG_DATA_HOME=" + home + "/.local/share",

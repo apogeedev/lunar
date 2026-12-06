@@ -1,6 +1,7 @@
 package codexrpc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 )
@@ -76,10 +77,16 @@ func (c *Client) slot(id string, create bool) *loginSlot {
 // the server's error text is discarded.
 func (c *Client) loginCompleted(params json.RawMessage) {
 	var p struct {
-		LoginID *string `json:"loginId"`
-		Success *bool   `json:"success"`
+		LoginID *string         `json:"loginId"`
+		Success *bool           `json:"success"`
+		Error   json.RawMessage `json:"error"`
 	}
 	if json.Unmarshal(params, &p) != nil || p.LoginID == nil || *p.LoginID == "" || p.Success == nil {
+		return
+	}
+	// The schema allows only a string or null error; anything else is a
+	// malformed envelope and must not complete the login.
+	if e := bytes.TrimSpace(p.Error); len(e) > 0 && string(e) != "null" && e[0] != '"' {
 		return
 	}
 	c.mu.Lock()

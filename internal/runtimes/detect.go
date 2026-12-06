@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -60,6 +61,8 @@ type Row struct {
 		State AuthState `json:"state"`
 		// ExpiresAt is the CLI's reported login expiry, when it reports one.
 		ExpiresAt string `json:"expiresAt,omitempty"`
+		// Method is "chatgpt", "apikey" or empty when signed out or unknown.
+		Method string `json:"method,omitempty"`
 	} `json:"auth"`
 	Models struct {
 		State ModelsState `json:"state"`
@@ -91,6 +94,8 @@ type Options struct {
 	// ProbeModels reads the model catalog of signed-in runtimes that support
 	// it. It never sends a user turn.
 	ProbeModels bool
+	// Only restricts the probe to these runtime IDs; empty probes all.
+	Only []string
 }
 
 const (
@@ -108,6 +113,15 @@ func Detect(ctx context.Context, opts Options) Snapshot {
 		opts.Path = os.Getenv("PATH")
 	}
 	specs := Registry()
+	if len(opts.Only) > 0 {
+		var keep []Spec
+		for _, sp := range specs {
+			if slices.Contains(opts.Only, sp.ID) {
+				keep = append(keep, sp)
+			}
+		}
+		specs = keep
+	}
 	snap := Snapshot{Runtimes: make([]Row, len(specs))}
 	var wg sync.WaitGroup
 	for i, spec := range specs {
@@ -157,6 +171,9 @@ func detectOne(ctx context.Context, spec Spec, opts Options) Row {
 			row.Auth.State = spec.parseAuth(out, err == nil)
 			if spec.parseExpiry != nil {
 				row.Auth.ExpiresAt = spec.parseExpiry(out)
+			}
+			if row.Auth.State == AuthSignedIn && spec.parseMethod != nil {
+				row.Auth.Method = spec.parseMethod(out)
 			}
 		}
 	}

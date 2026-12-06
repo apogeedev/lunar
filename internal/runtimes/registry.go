@@ -20,12 +20,18 @@ type Spec struct {
 	Floor       string
 	VersionArgs []string
 	AuthArgs    []string
+	// UpdateArgs is the CLI's own self-update command; empty when the CLI has
+	// none Lunar may run. Only these exact arguments are ever started.
+	UpdateArgs []string
 	// parseAuth maps a successful or failed auth probe to a state.
 	parseAuth func(out string, exitOK bool) AuthState
 	// parseExpiry extracts a reported login expiry, if the CLI has one.
 	parseExpiry func(out string) string
 	// probeModels says the CLI can list models without a user turn.
 	probeModels bool
+	// parseMethod maps a signed-in probe output to a whitelisted method
+	// ("chatgpt" or "apikey"); nil or an unrecognized output yields "".
+	parseMethod func(out string) string
 }
 
 // Registry lists the supported CLIs in display order.
@@ -43,7 +49,9 @@ func Registry() []Spec {
 			ID: "codex", Name: "Codex", Executable: "codex", Floor: "0.174.0",
 			VersionArgs: []string{"--version"},
 			AuthArgs:    []string{"login", "status"},
+			UpdateArgs:  []string{"update"},
 			parseAuth:   parseCodexAuth,
+			parseMethod: parseCodexMethod,
 		},
 		{
 			ID: "opencode", Name: "OpenCode", Executable: "opencode", Floor: "1.19.6",
@@ -90,6 +98,18 @@ func parseCodexAuth(out string, exitOK bool) AuthState {
 		return AuthSignedOut
 	}
 	return AuthUnknown
+}
+
+// parseCodexMethod keeps only the whitelisted sign-in method; the rest of the
+// status text (which may name an account or a key fragment) is discarded.
+func parseCodexMethod(out string) string {
+	switch {
+	case strings.HasPrefix(out, "Logged in using ChatGPT"):
+		return "chatgpt"
+	case strings.HasPrefix(out, "Logged in using an API key"), strings.HasPrefix(out, "API key configured"):
+		return "apikey"
+	}
+	return ""
 }
 
 var (

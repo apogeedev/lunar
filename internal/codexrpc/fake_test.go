@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The test binary doubles as a protocol fixture server: when LUNAR_FAKE_CODEX
@@ -21,6 +22,9 @@ func TestMain(m *testing.M) {
 }
 
 func fakeServer(scenario string) {
+	if scenario == "stuck" {
+		time.Sleep(time.Hour) // never reads stdin
+	}
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 0, 1<<16), 1<<22)
 	out := func(s string) { fmt.Println(s) }
@@ -103,6 +107,14 @@ func noise(out func(string), scenario string) {
 	out(`{"method":"account/login/completed","params":"garbage"}`)                          // malformed
 	out(`{"id":99,"method":"account/chatgptAuthTokens/refresh","params":{}}`)               // server request
 	switch scenario {
+	case "malformederr":
+		// Response-shaped envelopes are not notifications, even when the params match.
+		out(`{"method":"account/login/completed","result":{},"params":{"loginId":"L1","success":true}}`)
+		out(`{"method":"account/login/completed","error":{"code":1},"params":{"loginId":"L1","success":true}}`)
+		out(`{"method":"account/login/completed","error":"x","params":{"loginId":"L1","success":true}}`)
+		out(`{"method":"account/login/completed","params":{"loginId":"L1","success":true,"error":{"unexpected":true}}}`)
+		out(`{"method":"account/login/completed","params":{"loginId":"L1","success":true,"error":7}}`)
+		out(`{"method":"account/login/completed","params":{"loginId":"L1","success":false,"error":null}}`)
 	case "complete":
 		out(`{"method":"account/login/completed","params":{"loginId":"L1","success":true}}`)
 		out(`{"method":"account/login/completed","params":{"loginId":"L2","success":true}}`)

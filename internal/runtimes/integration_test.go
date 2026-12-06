@@ -122,3 +122,34 @@ func isolateCredentialStore(t *testing.T, home string) {
 	}
 	t.Fatalf("live Claude checks need isolated OS credential storage on %s: run as a disposable user or VM and set LUNAR_ISOLATED_CREDENTIAL_STORE=1", runtime.GOOS)
 }
+
+// TestIntegrationCodexSignedOutStatus runs the production codex status probe
+// against an isolated profile whose credential backend is a file inside that
+// profile, so neither the OS keychain nor developer credentials are read.
+func TestIntegrationCodexSignedOutStatus(t *testing.T) {
+	home := t.TempDir()
+	codexHome := filepath.Join(home, "codex")
+	if err := os.Mkdir(codexHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := []byte("cli_auth_credentials_store = \"file\"\n")
+	if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{
+		"HOME=" + home, "CODEX_HOME=" + codexHome,
+		"XDG_CONFIG_HOME=" + home + "/.config", "XDG_DATA_HOME=" + home + "/.local/share",
+		"XDG_CACHE_HOME=" + home + "/.cache", "TMPDIR=" + os.TempDir(), "CI=1", "NO_COLOR=1",
+	}
+	snap := Detect(context.Background(), Options{Env: env, Timeout: 20 * time.Second, Only: []string{"codex"}})
+	if len(snap.Runtimes) != 1 {
+		t.Fatalf("rows = %d, want 1", len(snap.Runtimes))
+	}
+	r := snap.Runtimes[0]
+	if r.Install.State != Installed {
+		t.Fatalf("preflight: codex not found on PATH")
+	}
+	if r.Auth.State != AuthSignedOut || r.Auth.Method != "" {
+		t.Fatalf("isolated codex auth = %s/%q, want signed_out with no method", r.Auth.State, r.Auth.Method)
+	}
+}

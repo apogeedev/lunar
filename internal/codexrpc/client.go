@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // Errors.
@@ -32,6 +33,8 @@ func (e *RPCError) Error() string { return fmt.Sprintf("codexrpc: server error %
 const (
 	maxMessage   = 4 << 20
 	maxLoginSlot = 32
+	// writeTimeout bounds replies the client volunteers to the server.
+	writeTimeout = 5 * time.Second
 )
 
 // AppServerArgs is the only argument vector ever used to start the server.
@@ -103,10 +106,7 @@ func Start(path string, env []string) (*Client, error) {
 
 // Close kills the server and its descendants and waits until it is reaped.
 func (c *Client) Close() {
-	c.once.Do(func() {
-		syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
-		c.in.Close()
-	})
+	c.kill()
 	<-c.exited
 	c.out.Close()
 }
@@ -129,9 +129,19 @@ type wire struct {
 	Method string          `json:"method,omitempty"`
 	Params json.RawMessage `json:"params,omitempty"`
 	Result json.RawMessage `json:"result,omitempty"`
-	Error  *struct {
+	Error  json.RawMessage `json:"error,omitempty"`
+}
+
+// errCode decodes a JSON-RPC error object's code; ok is false when the error
+// field is absent, null or not an object.
+func (m wire) errCode() (code int, ok bool) {
+	var e struct {
 		Code int `json:"code"`
-	} `json:"error,omitempty"`
+	}
+	if len(m.Error) == 0 || string(m.Error) == "null" || json.Unmarshal(m.Error, &e) != nil {
+		return 0, false
+	}
+	return e.Code, true
 }
 
 func (c *Client) read() {
@@ -146,9 +156,13 @@ func (c *Client) read() {
 		case m.Method != "" && len(m.ID) > 0:
 			// The server asks the client for something (approvals, tokens);
 			// onboarding supports none of it.
-			c.write(map[string]any{"id": m.ID, "error": map[string]any{"code": -32601, "message": "unsupported"}})
+			wctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+			c.write(wctx, map[string]any{"id": m.ID, "error": map[string]any{"code": -32601, "message": "unsupported"}})
+			cancel()
 		case m.Method != "":
-			if m.Method == "account/login/completed" {
+			// A notification carries neither a result nor an error; anything
+			// with those fields is a malformed envelope, not a completion.
+			if m.Method == "account/login/completed" && len(m.Result) == 0 && len(m.Error) == 0 {
 				c.loginCompleted(m.Params)
 			}
 		case len(m.ID) > 0:
@@ -157,8 +171,8 @@ func (c *Client) read() {
 				continue
 			}
 			r := reply{result: m.Result}
-			if m.Error != nil {
-				r.err = &RPCError{Code: m.Error.Code}
+			if code, ok := m.errCode(); ok {
+				r.err = &RPCError{Code: code}
 			}
 			c.mu.Lock()
 			ch := c.pending[id]
@@ -170,21 +184,39 @@ func (c *Client) read() {
 		}
 	}
 	// EOF or an oversized line: the stream is unusable, so end the child.
+	c.kill()
+}
+
+// kill ends the child and its descendants and unblocks any pending write.
+func (c *Client) kill() {
 	c.once.Do(func() {
 		syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
 		c.in.Close()
 	})
 }
 
-func (c *Client) write(v any) error {
+// write sends one message. It gives up when ctx ends; a write that cannot
+// complete leaves the stream in an unknown state, so the child is killed
+// (which also releases the writer) rather than left holding the write lock.
+func (c *Client) write(ctx context.Context, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	_, err = c.in.Write(append(b, '\n'))
-	return err
+	done := make(chan error, 1)
+	go func() {
+		c.wmu.Lock()
+		defer c.wmu.Unlock()
+		_, err := c.in.Write(append(b, '\n'))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		c.kill()
+		return ctx.Err()
+	}
 }
 
 // Call sends a request and decodes the result into out (nil to discard).
@@ -207,8 +239,11 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 	if params == nil {
 		params = map[string]any{}
 	}
-	if err := c.write(map[string]any{"id": id, "method": method, "params": params}); err != nil {
+	if err := c.write(ctx, map[string]any{"id": id, "method": method, "params": params}); err != nil {
 		forget()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return ErrClosed
 	}
 	select {
@@ -239,7 +274,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return c.write(map[string]any{"method": "initialized"})
+	return c.write(ctx, map[string]any{"method": "initialized"})
 }
 
 // Account is the whitelisted sign-in state; nothing else is kept.

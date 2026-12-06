@@ -168,3 +168,38 @@ func TestDecodeCatalog(t *testing.T) {
 		}
 	}
 }
+
+func TestMalformedCompletionForCurrentIDIsIgnored(t *testing.T) {
+	c := ready(t, "malformederr")
+	st, err := c.StartLogin(ctx(t), LoginBrowser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first two notifications carry a non-string error and would have
+	// reported success; only the later valid one counts.
+	if ok, err := c.WaitLogin(ctx(t), st.LoginID); err != nil || ok {
+		t.Fatalf("malformed completion was honored: %v %v", ok, err)
+	}
+}
+
+func TestStuckStdinIsBoundedAndTearsDownChild(t *testing.T) {
+	c := start(t, "stuck")
+	big := strings.Repeat("x", 4<<20) // far beyond the pipe buffer
+	short, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	err := c.Call(short, "initialize", map[string]any{"pad": big}, nil)
+	if err == nil || time.Since(began) > 3*time.Second {
+		t.Fatalf("stalled write not bounded: %v after %v", err, time.Since(began))
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("child not torn down after the stalled write")
+	}
+	c.Close() // must not hang
+	// The mutation slot is free: a fresh server starts and works.
+	if _, err := ready(t, "x").Account(ctx(t)); err != nil {
+		t.Fatalf("start after teardown: %v", err)
+	}
+}
