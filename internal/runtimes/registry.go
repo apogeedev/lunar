@@ -62,7 +62,7 @@ func parseClaudeAuth(out string, _ bool) AuthState {
 
 func parseCodexAuth(out string, exitOK bool) AuthState {
 	switch {
-	case exitOK && strings.HasPrefix(out, "Logged in"):
+	case exitOK && (strings.HasPrefix(out, "Logged in") || strings.HasPrefix(out, "API key configured")):
 		return AuthSignedIn
 	case strings.Contains(out, "Not logged in"):
 		return AuthSignedOut
@@ -70,17 +70,22 @@ func parseCodexAuth(out string, exitOK bool) AuthState {
 	return AuthUnknown
 }
 
-var credentialCount = regexp.MustCompile(`(\d+) credentials?`)
+var (
+	ansiEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	// The summary is a line holding only drawing characters and the count;
+	// headings that merely contain a path never match.
+	credentialCount = regexp.MustCompile(`(?m)^[^\p{L}\p{N}]*(\d+) credentials?\s*$`)
+)
 
 func parseOpenCodeAuth(out string, exitOK bool) AuthState {
 	if !exitOK {
 		return AuthUnknown
 	}
-	m := credentialCount.FindStringSubmatch(out)
-	if m == nil {
+	all := credentialCount.FindAllStringSubmatch(ansiEscape.ReplaceAllString(out, ""), -1)
+	if len(all) == 0 {
 		return AuthUnknown
 	}
-	if m[1] == "0" {
+	if m := all[len(all)-1]; m[1] == "0" {
 		return AuthSignedOut
 	}
 	return AuthSignedIn

@@ -264,10 +264,13 @@ func TestAuthParsers(t *testing.T) {
 		{"claude out", parseClaudeAuth(`{"loggedIn": false}`, true), AuthSignedOut},
 		{"claude junk", parseClaudeAuth("hello", true), AuthUnknown},
 		{"codex in", parseCodexAuth("Logged in using an API key", true), AuthSignedIn},
+		{"codex api key", parseCodexAuth("API key configured - sk-***\nAuthentication is checked when you send a request.", true), AuthSignedIn},
 		{"codex out", parseCodexAuth("Not logged in", false), AuthSignedOut},
 		{"codex junk", parseCodexAuth("boom", false), AuthUnknown},
 		{"opencode none", parseOpenCodeAuth("└  0 credentials", true), AuthSignedOut},
 		{"opencode one", parseOpenCodeAuth("└  1 credential", true), AuthSignedIn},
+		{"opencode path heading", parseOpenCodeAuth("┌  Credentials /tmp/1 credential/opencode/auth.json\n│\n└  0 credentials", true), AuthSignedOut},
+		{"opencode ansi", parseOpenCodeAuth("\x1b[90m└\x1b[39m  \x1b[0m1 credential\x1b[0m", true), AuthSignedIn},
 		{"opencode junk", parseOpenCodeAuth("???", true), AuthUnknown},
 	} {
 		if tc.got != tc.want {
