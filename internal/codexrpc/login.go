@@ -30,6 +30,14 @@ func (c *Client) StartLogin(ctx context.Context, kind LoginKind, apiKey string) 
 	if kind == LoginAPIKey {
 		params["apiKey"] = apiKey
 	}
+	c.mu.Lock()
+	c.starting++
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.starting--
+		c.mu.Unlock()
+	}()
 	var res struct {
 		Type            string `json:"type"`
 		LoginID         string `json:"loginId"`
@@ -63,12 +71,41 @@ func (c *Client) CancelLogin(ctx context.Context, loginID string) error {
 	return c.Call(ctx, "account/login/cancel", map[string]any{"loginId": loginID}, nil)
 }
 
-func (c *Client) slot(id string, create bool) *loginSlot {
+// slot returns the slot for id, creating it when absent. Callers hold c.mu.
+// Early completions that nobody waits for are kept in arrival order; when the
+// cache is full the oldest unclaimed one is evicted, so a flood of unrelated
+// IDs can never push out a newer completion. While a start request is in
+// flight the cache is larger, so the completion for the login being started
+// survives however many unrelated notifications precede the response.
+func (c *Client) slot(id string, waiter bool) *loginSlot {
 	s := c.logins[id]
-	if s == nil && create {
-		s = &loginSlot{done: make(chan struct{})}
-		c.logins[id] = s
+	if s != nil {
+		if waiter {
+			s.waited = true
+		}
+		return s
 	}
+	limit := maxLoginSlot
+	if c.starting > 0 {
+		limit = maxLoginSlot * 32
+	}
+	for len(c.logins) >= limit {
+		evicted := false
+		for i, old := range c.order {
+			if o := c.logins[old]; o != nil && !o.waited {
+				delete(c.logins, old)
+				c.order = append(c.order[:i], c.order[i+1:]...)
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			break
+		}
+	}
+	s = &loginSlot{done: make(chan struct{}), waited: waiter}
+	c.logins[id] = s
+	c.order = append(c.order, id)
 	return s
 }
 
@@ -91,10 +128,7 @@ func (c *Client) loginCompleted(params json.RawMessage) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	s := c.slot(*p.LoginID, len(c.logins) < maxLoginSlot)
-	if s == nil {
-		return
-	}
+	s := c.slot(*p.LoginID, false)
 	select {
 	case <-s.done:
 		return // first completion wins

@@ -203,3 +203,14 @@ func TestStuckStdinIsBoundedAndTearsDownChild(t *testing.T) {
 		t.Fatalf("start after teardown: %v", err)
 	}
 }
+
+func TestEarlyCompletionSurvivesUnrelatedFlood(t *testing.T) {
+	c := ready(t, "flood")
+	st, err := c.StartLogin(ctx(t), LoginBrowser, "")
+	if err != nil || st.LoginID != "L1" {
+		t.Fatalf("%+v %v", st, err)
+	}
+	if ok, err := c.WaitLogin(ctx(t), "L1"); err != nil || !ok {
+		t.Fatalf("%v %v", ok, err)
+	}
+}

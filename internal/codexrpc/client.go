@@ -48,6 +48,7 @@ type reply struct {
 type loginSlot struct {
 	done    chan struct{}
 	success bool
+	waited  bool
 }
 
 // Client is one app-server child. Methods are safe for concurrent use.
@@ -64,6 +65,9 @@ type Client struct {
 	pending map[int64]chan reply
 	gone    bool
 	logins  map[string]*loginSlot
+	order   []string // slot IDs in arrival order
+	// starting counts in-flight login start requests.
+	starting int
 }
 
 // Start launches the server in its own process group. env is the complete

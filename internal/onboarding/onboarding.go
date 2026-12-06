@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -489,6 +490,11 @@ const (
 // anything arriving after the flow ended is ignored.
 func (c *Controller) launchLocked(f *flow, secret string) {
 	f.started = true
+	if f.runtime == "codex" && !ensureCodexProfile(c.opts.Env) {
+		c.finishLocked(f, Event{Kind: EventFailure, Reason: ReasonFailed})
+		c.releaseLocked(f)
+		return
+	}
 	if f.action.Login != "" {
 		go c.runAppServer(f, secret)
 		return
@@ -751,4 +757,30 @@ func (c *Controller) Models(ctx context.Context, runtime string) ([]codexrpc.Mod
 		return nil, ErrNoModels
 	}
 	return models, nil
+}
+
+// ensureCodexProfile creates an explicitly configured but missing CODEX_HOME
+// (private, empty) because Codex exits before replying when it is absent. It
+// never touches an existing directory or the default profile location, and
+// refuses relative paths. env nil means the process environment.
+func ensureCodexProfile(env []string) bool {
+	if env == nil {
+		env = os.Environ()
+	}
+	home := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "CODEX_HOME="); ok {
+			home = v // the last assignment wins
+		}
+	}
+	if home == "" {
+		return true
+	}
+	if !filepath.IsAbs(home) {
+		return false
+	}
+	if _, err := os.Stat(home); err == nil {
+		return true
+	}
+	return os.MkdirAll(home, 0o700) == nil
 }

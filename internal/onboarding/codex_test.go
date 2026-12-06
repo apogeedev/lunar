@@ -26,6 +26,11 @@ func fakeAppServer(scenario string) {
 	if f := os.Getenv("LUNAR_FAKE_ARGV"); f != "" {
 		os.WriteFile(f, []byte(strings.Join(os.Args[1:], " ")), 0o600)
 	}
+	if h := os.Getenv("CODEX_HOME"); h != "" {
+		if _, err := os.Stat(h); err != nil {
+			os.Exit(1) // like the real CLI: exits before replying
+		}
+	}
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 0, 1<<16), 1<<22)
 	out := func(s string) { fmt.Println(s) }
@@ -289,5 +294,31 @@ func TestCodexModelsArePagedAndNeedSignedInAccount(t *testing.T) {
 	}
 	if _, err := c.Models(context.Background(), "claude"); err != ErrNoModels {
 		t.Fatalf("other runtime: %v", err)
+	}
+}
+
+func TestCodexMissingConfiguredProfileIsInitialized(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "fresh", "codex")
+	signed := false
+	c := codexController(t, "complete", func() bool { return signed }, Options{}, "CODEX_HOME="+home)
+	st, _ := c.Start(context.Background(), "codex", "codex.browser")
+	wait(t, c, st.Flow, func(s Status) bool { return s.Event.URL != "" })
+	fi, err := os.Stat(home)
+	if err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("%v %v", fi, err)
+	}
+	signed = true
+	wait(t, c, st.Flow, func(s Status) bool { return s.Done && s.Event.Kind == EventSuccess })
+}
+
+func TestCodexRelativeProfileIsRefused(t *testing.T) {
+	c := codexController(t, "complete", nil, Options{}, "CODEX_HOME=rel/dir")
+	st, _ := c.Start(context.Background(), "codex", "codex.browser")
+	got := wait(t, c, st.Flow, func(s Status) bool { return s.Done })
+	if got.Event.Kind != EventFailure {
+		t.Fatalf("%+v", got)
+	}
+	if _, err := os.Stat("rel"); err == nil {
+		t.Fatal("created relative dir")
 	}
 }
