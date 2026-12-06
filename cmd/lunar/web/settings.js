@@ -23,6 +23,7 @@ function button(text, attrs, onClick) {
 export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   let summary = classify(null);
   let loadFailed = false;
+  let haveSnapshot = false; // a snapshot was accepted; kept when a later refresh fails
   let dialog = null;
   let content = null;
   let loginFor = null;
@@ -42,9 +43,9 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   });
   banner.replaceChildren(bannerText_, " ", bannerLink);
 
-  async function check({ mode }) {
+  async function check({ mode, since }) {
     const mine = ++checks;
-    let events = dialogEvents;
+    let events = since ?? dialogEvents;
     if (mode === "landing") landingEvents = events;
     let snapshot;
     let failed = false;
@@ -56,7 +57,9 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     }
     if (mine !== checks) return; // a newer check owns the result, success or failure
     loadFailed = failed;
-    if (failed) {
+    // A failed refresh never confirms anything: keep the last accepted state
+    // (and its banner) and only report the failure.
+    if (failed && !haveSnapshot) {
       summary = classify(null);
       summary.state = "check_failed";
     }
@@ -67,7 +70,10 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       events = landingEvents;
       landingEvents = null;
     }
-    if (!loadFailed) summary = classify(snapshot);
+    if (!failed) {
+      summary = classify(snapshot);
+      haveSnapshot = true;
+    }
     paintBanner();
     // An accepted snapshot that reports the runtime configured ends its login.
     const finished = loginFor && summary.rows.find((r) => r.id === loginFor)?.configured;
@@ -137,8 +143,8 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     if (a?.kind === "install") {
       head.append(el("a", { class: "button-link", href: a.href, target: "_blank", rel: "noopener noreferrer", "data-focus": `${row.id}:install` }, `${a.label} ${row.name}`));
     } else if (a) {
-      const node = button(a.label, { "aria-label": `${a.label} ${row.name}`, "data-focus": `${row.id}:${a.kind}` }, () => runAction(row, a.kind));
-      if (busy.has(row.id)) { node.disabled = true; node.setAttribute("aria-busy", "true"); }
+      const node = button(a.label, { "aria-label": `${a.label} ${row.name}`, "data-focus": `${row.id}:${a.kind}` }, () => { if (!busy.has(row.id)) runAction(row, a.kind); });
+      if (busy.has(row.id)) { node.setAttribute("aria-disabled", "true"); node.setAttribute("aria-busy", "true"); }
       head.append(node);
     }
     li.append(head);
@@ -185,8 +191,8 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       el("p", {}, `Sign in with ${name} in your browser, then come back here. Lunar checks again when you return.`),
       el("p", { class: "settings-notice", role: "status" }, notice || (loadFailed ? "Couldn’t check your runtimes. Go back to check again, or open sign-in to continue." : "")),
     );
-    const open = button("Open sign-in", { class: "primary", "data-focus": "login-open" }, () => runAction({ id: loginFor, name }, "loginStart"));
-    if (busy.has(loginFor)) open.disabled = true;
+    const open = button("Open sign-in", { class: "primary", "data-focus": "login-open" }, () => { if (!busy.has(loginFor)) runAction({ id: loginFor, name }, "loginStart"); });
+    if (busy.has(loginFor)) open.setAttribute("aria-disabled", "true");
     section.append(el("div", { class: "actions" },
       button("Back", { "data-focus": "login-back" }, () => leaveLogin(false)),
       button("Cancel", { "data-focus": "login-cancel" }, () => leaveLogin(true)),
@@ -198,10 +204,13 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   async function leaveLogin(cancelled) {
     const id = loginFor;
     if (cancelled) await source.actions.cancelLogin(id).catch(console.error);
+    if (!dialog) return;
     loginFor = null;
     notice = "";
     paint();
     content.querySelector(`[data-focus="${CSS.escape(`${id}:login`)}"]`)?.focus({ preventScroll: true });
+    // The account may have changed while the provider page was open.
+    if (cancelled) await check({ mode: "explicit" });
   }
 
   async function runAction(row, kind) {
@@ -216,6 +225,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     const id = row.id;
     if (kind === "check") return recheck();
     const name = kind === "loginStart" ? "login" : kind;
+    const since = dialogEvents; // a dismissal while the action runs must hold
     busy.add(id);
     notice = "";
     paint();
@@ -225,7 +235,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       notice = error.code === "unavailable" ? "That action isn’t available yet." : `Couldn’t finish. Try again.`;
     }
     busy.delete(id);
-    await check({ mode: "explicit" });
+    await check({ mode: "explicit", since });
   }
 
   function recheck() {

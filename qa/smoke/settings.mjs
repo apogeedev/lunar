@@ -254,6 +254,45 @@ try {
   check("older failure does not overwrite a newer Ready snapshot", await dialog(page).getByText("Couldn’t check your runtimes").count() === 0 && await dialog(page).getByText("Ready").count() === 3);
   await page.close();
 
+  console.log("\nRound 4 regressions");
+  page = await open("twoUnhealthy");
+  await settle(page);
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.evaluate(() => window.__runtimes.holdActions());
+  const update = dialog(page).getByRole("button", { name: "Update OpenCode" });
+  await update.focus();
+  await page.keyboard.press("Enter");
+  await settle(page);
+  check("focus stays on a usable control while the action is pending", (await page.evaluate(() => document.activeElement?.getAttribute("aria-disabled"))) === "true");
+  await page.keyboard.press("Escape");
+  await settle(page);
+  await page.evaluate(() => { window.__runtimes.set("zeroLoggedIn"); window.__runtimes.releaseActions(); });
+  await settle(page);
+  check("dismissal during a pending action holds", await dialog(page).count() === 0);
+  await page.close();
+
+  page = await open("oneHealthyOneUnhealthy");
+  await settle(page);
+  check("banner shown", await page.locator("#attention").isVisible());
+  await page.evaluate(() => { window.__runtimes.set("nonexistent"); window.dispatchEvent(new Event("focus")); });
+  await settle(page);
+  check("failed refresh keeps the unresolved banner", await page.locator("#attention").isVisible());
+  await page.getByRole("button", { name: "Settings" }).click();
+  check("failure is surfaced in Settings", await dialog(page).getByText("Couldn’t check your runtimes").count() === 1);
+  await page.evaluate(() => { window.__runtimes.set("allReady"); window.dispatchEvent(new Event("focus")); });
+  await settle(page);
+  check("a later Ready snapshot clears the banner", await page.locator("#attention").isHidden() && await dialog(page).getByText("Couldn’t check your runtimes").count() === 0);
+  await page.close();
+
+  page = await open("zeroLoggedIn");
+  await dialog(page).waitFor();
+  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await page.evaluate(() => window.__runtimes.set("allReady"));
+  await dialog(page).getByRole("button", { name: "Cancel" }).click();
+  await settle(page);
+  check("Cancel rechecks and renders refreshed rows", await dialog(page).getByText("Ready").count() === 3);
+  await page.close();
+
   console.log("\nMissing optional and ready");
   page = await open("missingOptional");
   await settle(page);

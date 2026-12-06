@@ -47,7 +47,8 @@ export const FIXTURES = {
 export function fixtureSource(name) {
   let current = name;
   const calls = (window.__runtimeCalls = []);
-  const record = (kind) => (id) => { calls.push({ kind, id }); return Promise.resolve(); };
+  let actionGate = null;
+  const record = (kind) => (id) => { calls.push({ kind, id }); return actionGate ?? Promise.resolve(); };
   let gate = null;
   window.__runtimes = {
     set: (next) => { current = next; },
@@ -55,6 +56,8 @@ export function fixtureSource(name) {
     hold: () => { gate = new Promise((resolve, reject) => { window.__runtimes.release = () => { gate = null; resolve(); }; window.__runtimes.failHeld = () => { gate = null; reject(new Error("held load failed")); }; }); },
     // pass() lets later loads through while loads already held stay pending.
     pass: () => { gate = null; },
+    // holdActions() makes later actions wait until releaseActions().
+    holdActions: () => { actionGate = new Promise((resolve) => { window.__runtimes.releaseActions = () => { actionGate = null; resolve(); }; }); },
   };
   // ?hold starts with the first load held, like slow initial probes.
   if (new URLSearchParams(location.search).has("hold")) window.__runtimes.hold();
