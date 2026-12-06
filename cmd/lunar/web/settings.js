@@ -203,14 +203,17 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
 
   async function leaveLogin(cancelled) {
     const id = loginFor;
-    if (cancelled) await source.actions.cancelLogin(id).catch(console.error);
-    if (!dialog) return;
+    // Leave the panel at once so a slow cancellation can never dismiss a newer one.
     loginFor = null;
     notice = "";
+    const since = dialogEvents; // a dismissal while cancellation runs must hold
     paint();
-    content.querySelector(`[data-focus="${CSS.escape(`${id}:login`)}"]`)?.focus({ preventScroll: true });
-    // The account may have changed while the provider page was open.
-    if (cancelled) await check({ mode: "explicit" });
+    content?.querySelector(`[data-focus="${CSS.escape(`${id}:login`)}"]`)?.focus({ preventScroll: true });
+    if (!cancelled) return;
+    await source.actions.cancelLogin(id).catch(console.error);
+    // The account may have changed while the provider page was open, even if
+    // Settings has since closed.
+    await check({ mode: "explicit", since });
   }
 
   async function runAction(row, kind) {

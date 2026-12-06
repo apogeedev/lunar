@@ -293,6 +293,32 @@ try {
   check("Cancel rechecks and renders refreshed rows", await dialog(page).getByText("Ready").count() === 3);
   await page.close();
 
+  console.log("\nRound 5 regressions");
+  page = await open("zeroLoggedIn");
+  await dialog(page).waitFor();
+  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await page.evaluate(() => window.__runtimes.holdActions());
+  await dialog(page).getByRole("button", { name: "Cancel" }).click();
+  await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
+  await page.evaluate(() => window.__runtimes.releaseActions());
+  await settle(page);
+  check("older cancellation leaves the newer login panel alone", await dialog(page).getByRole("heading", { name: "Log in to Codex" }).count() === 1);
+  check("older cancellation leaves focus on the newer panel", (await page.evaluate(() => document.activeElement?.id)) === "login-title");
+  await page.close();
+
+  page = await open("zeroLoggedIn");
+  await dialog(page).waitFor();
+  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await page.evaluate(() => window.__runtimes.holdActions());
+  await dialog(page).getByRole("button", { name: "Cancel" }).click();
+  await page.keyboard.press("Escape");
+  await settle(page);
+  await page.evaluate(() => { window.__runtimes.set("allReady"); window.__runtimes.releaseActions(); });
+  await settle(page);
+  check("cancellation completing after close still rechecks", await page.locator("#attention").isHidden());
+  check("dismissal holds after delayed cancellation", await dialog(page).count() === 0);
+  await page.close();
+
   console.log("\nMissing optional and ready");
   page = await open("missingOptional");
   await settle(page);
