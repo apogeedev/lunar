@@ -9,6 +9,7 @@ import (
 	"net/http"
 
 	"lunar/internal/board"
+	"lunar/internal/codexrpc"
 	"lunar/internal/onboarding"
 	"lunar/internal/runtimes"
 )
@@ -81,6 +82,17 @@ func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller) {
 		if r.Context().Err() != nil || !deliverJSON(w, http.StatusCreated, st) {
 			_ = flows.Cancel(st.Flow, st.Nonce)
 		}
+	}))
+	mux.HandleFunc("GET /api/onboarding/runtimes/{runtime}/models", guarded(func(w http.ResponseWriter, r *http.Request) {
+		models, err := flows.Models(r.Context(), r.PathValue("runtime"))
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "models_unavailable"})
+			return
+		}
+		if models == nil {
+			models = []codexrpc.Model{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"models": models})
 	}))
 	mux.HandleFunc("GET /api/onboarding/flows/{flow}", guarded(func(w http.ResponseWriter, r *http.Request) {
 		st, err := flows.Status(r.PathValue("flow"))

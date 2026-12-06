@@ -1,0 +1,272 @@
+// Package codexrpc speaks the Codex app-server JSON-RPC protocol over a private
+// stdio child. It exposes only what onboarding needs: initialization, a
+// read-only account state, login start/cancel with completion matched by login
+// ID, and paged model listing. Server messages are decoded into whitelisted
+// fields; raw output, server error text and secrets are never surfaced.
+package codexrpc
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"sync"
+	"syscall"
+)
+
+// Errors.
+var (
+	ErrClosed   = errors.New("codexrpc: server closed")
+	ErrProtocol = errors.New("codexrpc: unexpected server message")
+)
+
+// RPCError is a JSON-RPC error response. The server's message text is dropped
+// on purpose: it could echo request content.
+type RPCError struct{ Code int }
+
+func (e *RPCError) Error() string { return fmt.Sprintf("codexrpc: server error %d", e.Code) }
+
+const (
+	maxMessage   = 4 << 20
+	maxLoginSlot = 32
+)
+
+// AppServerArgs is the only argument vector ever used to start the server.
+var AppServerArgs = []string{"app-server", "--listen", "stdio://"}
+
+type reply struct {
+	result json.RawMessage
+	err    error
+}
+
+type loginSlot struct {
+	done    chan struct{}
+	success bool
+}
+
+// Client is one app-server child. Methods are safe for concurrent use.
+type Client struct {
+	cmd    *exec.Cmd
+	in     *os.File
+	out    *os.File
+	wmu    sync.Mutex
+	exited chan struct{} // closed once the child is reaped
+	once   sync.Once
+
+	mu      sync.Mutex
+	nextID  int64
+	pending map[int64]chan reply
+	gone    bool
+	logins  map[string]*loginSlot
+}
+
+// Start launches the server in its own process group. env is the complete
+// child environment.
+func Start(path string, env []string) (*Client, error) {
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		inR.Close()
+		inW.Close()
+		return nil, err
+	}
+	cmd := exec.Command(path, AppServerArgs...)
+	cmd.Env = env
+	cmd.Dir = os.TempDir()
+	cmd.Stdin, cmd.Stdout = inR, outW // stderr is discarded
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	err = cmd.Start()
+	inR.Close()
+	outW.Close()
+	if err != nil {
+		inW.Close()
+		outR.Close()
+		return nil, err
+	}
+	c := &Client{cmd: cmd, in: inW, out: outR, exited: make(chan struct{}),
+		pending: map[int64]chan reply{}, logins: map[string]*loginSlot{}}
+	go c.read()
+	go func() {
+		cmd.Wait()
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // descendants
+		close(c.exited)
+		c.fail()
+	}()
+	return c, nil
+}
+
+// Close kills the server and its descendants and waits until it is reaped.
+func (c *Client) Close() {
+	c.once.Do(func() {
+		syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
+		c.in.Close()
+	})
+	<-c.exited
+	c.out.Close()
+}
+
+// Done is closed when the server has exited.
+func (c *Client) Done() <-chan struct{} { return c.exited }
+
+func (c *Client) fail() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gone = true
+	for id, ch := range c.pending {
+		ch <- reply{err: ErrClosed}
+		delete(c.pending, id)
+	}
+}
+
+type wire struct {
+	ID     json.RawMessage `json:"id,omitempty"`
+	Method string          `json:"method,omitempty"`
+	Params json.RawMessage `json:"params,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *struct {
+		Code int `json:"code"`
+	} `json:"error,omitempty"`
+}
+
+func (c *Client) read() {
+	sc := bufio.NewScanner(c.out)
+	sc.Buffer(make([]byte, 0, 64<<10), maxMessage)
+	for sc.Scan() {
+		var m wire
+		if json.Unmarshal(sc.Bytes(), &m) != nil {
+			continue // malformed lines are ignored
+		}
+		switch {
+		case m.Method != "" && len(m.ID) > 0:
+			// The server asks the client for something (approvals, tokens);
+			// onboarding supports none of it.
+			c.write(map[string]any{"id": m.ID, "error": map[string]any{"code": -32601, "message": "unsupported"}})
+		case m.Method != "":
+			if m.Method == "account/login/completed" {
+				c.loginCompleted(m.Params)
+			}
+		case len(m.ID) > 0:
+			var id int64
+			if json.Unmarshal(m.ID, &id) != nil {
+				continue
+			}
+			r := reply{result: m.Result}
+			if m.Error != nil {
+				r.err = &RPCError{Code: m.Error.Code}
+			}
+			c.mu.Lock()
+			ch := c.pending[id]
+			delete(c.pending, id)
+			c.mu.Unlock()
+			if ch != nil {
+				ch <- r
+			}
+		}
+	}
+	// EOF or an oversized line: the stream is unusable, so end the child.
+	c.once.Do(func() {
+		syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
+		c.in.Close()
+	})
+}
+
+func (c *Client) write(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_, err = c.in.Write(append(b, '\n'))
+	return err
+}
+
+// Call sends a request and decodes the result into out (nil to discard).
+func (c *Client) Call(ctx context.Context, method string, params, out any) error {
+	ch := make(chan reply, 1)
+	c.mu.Lock()
+	if c.gone {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	c.nextID++
+	id := c.nextID
+	c.pending[id] = ch
+	c.mu.Unlock()
+	forget := func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}
+	if params == nil {
+		params = map[string]any{}
+	}
+	if err := c.write(map[string]any{"id": id, "method": method, "params": params}); err != nil {
+		forget()
+		return ErrClosed
+	}
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return r.err
+		}
+		if out != nil {
+			if json.Unmarshal(r.result, out) != nil {
+				return ErrProtocol
+			}
+		}
+		return nil
+	case <-ctx.Done():
+		forget()
+		return ctx.Err()
+	}
+}
+
+// Initialize performs the initialize/initialized handshake.
+func (c *Client) Initialize(ctx context.Context) error {
+	var res struct {
+		CodexHome string `json:"codexHome"`
+	}
+	err := c.Call(ctx, "initialize", map[string]any{
+		"clientInfo": map[string]any{"name": "lunar", "version": "0"},
+	}, &res)
+	if err != nil {
+		return err
+	}
+	return c.write(map[string]any{"method": "initialized"})
+}
+
+// Account is the whitelisted sign-in state; nothing else is kept.
+type Account struct {
+	SignedIn bool
+	// Method is "chatgpt", "apikey" or "" when signed out or unrecognized.
+	Method string
+}
+
+// Account reads the account state (read-only).
+func (c *Client) Account(ctx context.Context) (Account, error) {
+	var res struct {
+		Account *struct {
+			Type string `json:"type"`
+		} `json:"account"`
+	}
+	if err := c.Call(ctx, "account/read", map[string]any{}, &res); err != nil {
+		return Account{}, err
+	}
+	if res.Account == nil {
+		return Account{}, nil
+	}
+	switch res.Account.Type {
+	case "chatgpt":
+		return Account{SignedIn: true, Method: "chatgpt"}, nil
+	case "apiKey":
+		return Account{SignedIn: true, Method: "apikey"}, nil
+	}
+	return Account{SignedIn: true}, nil // another managed account type
+}

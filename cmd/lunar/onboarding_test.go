@@ -20,11 +20,33 @@ import (
 	"lunar/internal/runtimes"
 )
 
+// fakeCodex is a stand-in codex executable: it reports a supported version and
+// a signed-out profile, and its app-server answers initialize and
+// account/login/start (browser) over stdio, then idles like a pending login.
+// setup runs before the server loop starts.
+func fakeCodex(setup string) string {
+	return `#!/bin/sh
+case "$1" in
+--version) echo 'codex 0.200.0';;
+login) echo 'Not logged in'; exit 1;;
+app-server)
+` + setup + `
+while IFS= read -r l; do
+  id=$(printf %s "$l" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$l" in
+  *'"initialize"'*) echo "{\"id\":$id,\"result\":{}}";;
+  *'"account/login/start"'*) echo "{\"id\":$id,\"result\":{\"type\":\"chatgpt\",\"loginId\":\"L\",\"authUrl\":\"https://auth.openai.com/oauth/authorize?x=1\"}}";;
+  esac
+done;;
+esac
+`
+}
+
 // onboardingHandler serves a fake codex that prints a URL and sleeps.
 func onboardingHandler(t *testing.T) http.Handler {
 	t.Helper()
 	bin := t.TempDir()
-	script := "#!/bin/sh\ncase \"$1\" in --version) echo 'codex 0.200.0';; login) case \"$2\" in status) echo 'Not logged in';exit 1;; *) echo https://example.test/x; sleep 30;; esac;; esac\n"
+	script := fakeCodex("")
 	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +114,31 @@ func TestOnboardingAPI(t *testing.T) {
 	}
 }
 
+// TestOnboardingModelsRequiresSession checks the models route is guarded and
+// refuses a signed-out runtime.
+func TestOnboardingModelsRequiresSession(t *testing.T) {
+	h := onboardingHandler(t)
+	get := func(token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "http://127.0.0.1:7420/api/onboarding/runtimes/codex/models", nil)
+		if token != "" {
+			req.Header.Set(sessionHeader, token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := get(""); rec.Code != http.StatusForbidden {
+		t.Fatalf("no session: %d", rec.Code)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/session", nil))
+	var sess struct{ Token string }
+	json.Unmarshal(rec.Body.Bytes(), &sess)
+	if rec := get(sess.Token); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "models_unavailable") {
+		t.Fatalf("signed out: %d %s", rec.Code, rec.Body)
+	}
+}
+
 // TestSIGTERMReleasesOnboardingChildren runs the real binary, starts a sign-in
 // whose CLI leaves a grandchild, and checks nothing survives the shutdown.
 func TestSIGTERMReleasesOnboardingChildren(t *testing.T) {
@@ -103,7 +150,7 @@ func TestSIGTERMReleasesOnboardingChildren(t *testing.T) {
 	cli := filepath.Join(work, "cli")
 	os.Mkdir(cli, 0o755)
 	pidFile := filepath.Join(work, "pid")
-	script := "#!/bin/sh\ncase \"$1\" in --version) echo 'codex 0.200.0';; login) case \"$2\" in status) echo 'Not logged in';exit 1;; *) sleep 60 &\necho $! > " + pidFile + "\nwait;; esac;; esac\n"
+	script := fakeCodex("sleep 60 &\necho $! > " + pidFile + "\n")
 	if err := os.WriteFile(filepath.Join(cli, "codex"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

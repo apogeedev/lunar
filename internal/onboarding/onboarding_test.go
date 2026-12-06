@@ -58,78 +58,6 @@ func TestChoiceOffersOnlyAllowlistedActions(t *testing.T) {
 	}
 }
 
-func TestBrowserFlowSucceedsOnlyWhenSignedIn(t *testing.T) {
-	signed := false
-	c, _ := fakeCLI(t, devicePrompt+"sleep 0.2\n", func() bool { return signed }, Options{})
-	st, _ := c.Start(context.Background(), "codex", "codex.device")
-	got := wait(t, c, st.Flow, func(s Status) bool { return s.Event.URL != "" && s.Event.Code != "" })
-	if got.Event.Kind != EventBrowser || got.Event.URL != "https://example.test/codex/device" || got.Event.Code != "ABCD-12345" {
-		t.Fatalf("%+v", got)
-	}
-	signed = true
-	wait(t, c, st.Flow, func(s Status) bool { return s.Done && s.Event.Kind == EventSuccess })
-
-	// A clean exit that left the CLI signed out is a recoverable failure.
-	signed = false
-	st, _ = c.Start(context.Background(), "codex", "codex.device")
-	got = wait(t, c, st.Flow, func(s Status) bool { return s.Done })
-	if got.Event.Kind != EventFailure || got.Event.Reason != ReasonNotSigned {
-		t.Fatalf("%+v", got)
-	}
-}
-
-func TestSecretTravelsOnStdinOnly(t *testing.T) {
-	dir := t.TempDir()
-	argvFile := filepath.Join(dir, "argv")
-	c, _ := fakeCLI(t, `echo "$@" > `+argvFile+`
-read key
-echo "got $key"
-echo "echo of "$key" https://example.test/"$key
-`, func() bool { return true }, Options{})
-	st, _ := c.Start(context.Background(), "codex", "codex.apikey")
-	if st.Event.Kind != EventInput || st.Event.Label == "" {
-		t.Fatalf("%+v", st)
-	}
-	if err := c.Input(st.Flow, "wrong", secret); err != ErrBadNonce {
-		t.Fatalf("wrong nonce: %v", err)
-	}
-	if err := c.Input(st.Flow, st.Nonce, secret); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Input(st.Flow, st.Nonce, secret); err != ErrNotExpecting {
-		t.Fatalf("second input: %v", err)
-	}
-	done := wait(t, c, st.Flow, func(s Status) bool { return s.Done })
-	if done.Event.Kind != EventSuccess {
-		t.Fatalf("%+v", done)
-	}
-	argv, _ := os.ReadFile(argvFile)
-	if strings.Contains(string(argv), secret) || strings.TrimSpace(string(argv)) != "login --with-api-key" {
-		t.Fatalf("argv %q", argv)
-	}
-	if b, _ := marshal(done); strings.Contains(b, secret) {
-		t.Fatalf("status leaks secret: %s", b)
-	}
-}
-
-func TestSecretActionOutputIsNeverPublished(t *testing.T) {
-	// The child normalizes (trims) the key and echoes it in a URL, so exact-match
-	// redaction alone would miss it.
-	c, _ := fakeCLI(t, "read key\necho \"https://example.test/$key\"\necho \"ABCD-1234\"\nsleep 0.5\n", nil, Options{})
-	st, _ := c.Start(context.Background(), "codex", "codex.apikey")
-	if err := c.Input(st.Flow, st.Nonce, "  "+secret+"  "); err != nil {
-		t.Fatal(err)
-	}
-	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-		got, _ := c.Status(st.Flow)
-		if b, _ := marshal(got); strings.Contains(b, "SYNTHETIC") || got.Event.URL != "" || got.Event.Code != "" {
-			t.Fatalf("leaked: %s", b)
-		}
-	}
-}
-
-const devicePrompt = "printf '%s\\n' 'Follow these steps:' '' '1. Open this link in your browser and sign in to your account' '   https://example.test/codex/device' '' '2. Enter this one-time code (expires in 15 minutes)' '   ABCD-12345'\n"
-
 func TestBrowserURLsMustBeExpectedProviderPrompt(t *testing.T) {
 	// Every URL is introduced by the cue, so only host/path/scheme/userinfo decide.
 	script := "echo 'If the browser did not open, visit:'\n" +
@@ -145,25 +73,9 @@ func TestBrowserURLsMustBeExpectedProviderPrompt(t *testing.T) {
 	}
 }
 
-func TestUnrelatedOutputDoesNotReplaceDevicePrompt(t *testing.T) {
-	script := devicePrompt + "sleep 0.2\necho 'For troubleshooting see https://example.test/en/ for help'\necho 'DIAG-5555'\necho 'Enter this one-time code again: ZZZZ-99999'\nsleep 1\n"
-	c, _ := fakeCLI(t, script, nil, Options{})
-	st, _ := c.Start(context.Background(), "codex", "codex.device")
-	wait(t, c, st.Flow, func(s Status) bool { return s.Event.Code != "" })
-	for end := time.Now().Add(700 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-		got, _ := c.Status(st.Flow)
-		if got.Event.URL != "https://example.test/codex/device" || got.Event.Code != "ABCD-12345" {
-			t.Fatalf("prompt replaced: %+v", got.Event)
-		}
-	}
-}
-
 func TestDefaultProviderPromptFormats(t *testing.T) {
 	cases := []struct{ action, out, url string }{
-		{"codex.device", "Open this link in your browser\n   https://auth.openai.com/codex/device\nEnter this one-time code\n   AB12-CD345\n", "https://auth.openai.com/codex/device"},
-		{"codex.browser", "Starting local login server on http://localhost:1455.\nIf your browser did not open, navigate to this URL to authenticate:\n\nhttps://auth.openai.com/oauth/authorize?a=1\n", "https://auth.openai.com/oauth/authorize?a=1"},
 		{"claude.subscription", "Opening browser to sign in...\nIf the browser didn't open, visit: https://claude.ai/oauth/authorize?a=1\n", "https://claude.ai/oauth/authorize?a=1"},
-		{"codex.device", "Open this link\nhttps://help.openai.com/en/\n", ""},
 	}
 	for _, tc := range cases {
 		rt := strings.SplitN(tc.action, ".", 2)[0]

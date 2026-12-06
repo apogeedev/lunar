@@ -21,6 +21,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"lunar/internal/codexrpc"
 )
 
 // EventKind is the type of an Event.
@@ -60,6 +62,9 @@ type Event struct {
 	Reason  string    `json:"reason,omitempty"` // failure
 }
 
+// A failed sign-in that another method may fix (callback port taken, expired
+// or rejected login, protocol error) lists those methods in Choices.
+
 // Status is a snapshot of a flow.
 type Status struct {
 	Flow    string `json:"flow"`
@@ -83,6 +88,9 @@ type Action struct {
 	Args    []string
 	// SecretLabel, when set, asks for masked input delivered on stdin.
 	SecretLabel string
+	// Login, when set, runs the action over the runtime's app-server protocol
+	// instead of a login subcommand: nothing is parsed from process output.
+	Login codexrpc.LoginKind
 	// CodeLabel, when set, means the child prints a manual authorization URL
 	// and then reads a pasted code from stdin. The input event (carrying the
 	// URL) is published once the URL is recognized, and the code goes to the
@@ -95,9 +103,9 @@ func Actions() []Action {
 	return []Action{
 		{ID: "claude.subscription", Runtime: "claude", Label: "Sign in with Claude subscription", Args: []string{"auth", "login", "--claudeai"}, CodeLabel: "Authorization code"},
 		{ID: "claude.console", Runtime: "claude", Label: "Sign in with Anthropic Console", Args: []string{"auth", "login", "--console"}, CodeLabel: "Authorization code"},
-		{ID: "codex.browser", Runtime: "codex", Label: "Sign in with ChatGPT", Args: []string{"login"}},
-		{ID: "codex.device", Runtime: "codex", Label: "Sign in with a device code", Args: []string{"login", "--device-auth"}},
-		{ID: "codex.apikey", Runtime: "codex", Label: "Use an API key", Args: []string{"login", "--with-api-key"}, SecretLabel: "OpenAI API key"},
+		{ID: "codex.browser", Runtime: "codex", Label: "Continue with ChatGPT", Login: codexrpc.LoginBrowser},
+		{ID: "codex.device", Runtime: "codex", Label: "Use a device code", Login: codexrpc.LoginDevice},
+		{ID: "codex.apikey", Runtime: "codex", Label: "Use an API key", Login: codexrpc.LoginAPIKey, SecretLabel: "OpenAI API key"},
 		// OpenCode sign-in is interactive (provider and method selection) and
 		// needs an authenticated short-lived server adapter; it is not offered
 		// or launchable until that adapter exists.
@@ -146,6 +154,9 @@ type Controller struct {
 	flows  map[string]*flow
 	active map[string]*flow // by runtime
 	closed bool
+	// stop ends read-only app-server queries when the controller closes.
+	stop context.Context
+	halt context.CancelFunc
 }
 
 // New returns a Controller.
@@ -156,7 +167,9 @@ func New(opts Options) *Controller {
 	if opts.Grace <= 0 {
 		opts.Grace = time.Minute
 	}
-	return &Controller{opts: opts, flows: map[string]*flow{}, active: map[string]*flow{}}
+	c := &Controller{opts: opts, flows: map[string]*flow{}, active: map[string]*flow{}}
+	c.stop, c.halt = context.WithCancel(context.Background())
+	return c
 }
 
 type flow struct {
@@ -190,8 +203,8 @@ type prompt struct {
 var prompts = map[string]prompt{
 	"claude.subscription": {hosts: []string{"claude.ai", "claude.com", "platform.claude.com"}, pathPrefix: []string{"/oauth/authorize", "/cai/oauth/authorize"}, urlCue: "visit"},
 	"claude.console":      {hosts: []string{"console.anthropic.com", "platform.claude.com"}, pathPrefix: []string{"/oauth/authorize"}, urlCue: "visit"},
-	"codex.browser":       {hosts: []string{"auth.openai.com"}, pathPrefix: []string{"/oauth/authorize"}, urlCue: "navigate to this url"},
-	"codex.device":        {hosts: []string{"auth.openai.com"}, pathPrefix: []string{"/codex/device"}, urlCue: "open this link", codeCue: "one-time code"},
+	"codex.browser":       {hosts: []string{"auth.openai.com"}, pathPrefix: []string{"/oauth/authorize"}},
+	"codex.device":        {hosts: []string{"auth.openai.com"}, pathPrefix: []string{"/codex/device"}},
 }
 
 // browserURL returns raw only when it is an https URL on the action's expected
@@ -387,6 +400,7 @@ func (c *Controller) Cancel(id, nonce string) error {
 
 // Close ends every flow and waits (bounded) until every child is reaped.
 func (c *Controller) Close() {
+	c.halt()
 	c.mu.Lock()
 	c.closed = true
 	var all []*flow
@@ -435,6 +449,13 @@ func (c *Controller) finishLocked(f *flow, ev Event) {
 	if f.done {
 		return
 	}
+	if ev.Kind == EventFailure && f.action.Login != "" && ev.Reason != ReasonCancelled && ev.Reason != ReasonShutdown {
+		for _, ch := range Choices(f.runtime) {
+			if ch.Action != f.action.ID {
+				ev.Choices = append(ev.Choices, ch)
+			}
+		}
+	}
 	f.done, f.event, f.secrets = true, ev, nil
 	if !f.started {
 		c.releaseLocked(f) // no child: nothing to reap
@@ -455,6 +476,7 @@ func (c *Controller) finishLocked(f *flow, ev Event) {
 var (
 	urlPattern  = regexp.MustCompile(`https://[^\s"'<>\x1b]+`)
 	codePattern = regexp.MustCompile(`\b[A-Z0-9]{4,5}-[A-Z0-9]{4,5}\b`)
+	deviceCode  = regexp.MustCompile(`^[A-Z0-9]{4,5}-[A-Z0-9]{4,5}$`)
 	ansi        = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 )
 
@@ -467,6 +489,10 @@ const (
 // anything arriving after the flow ended is ignored.
 func (c *Controller) launchLocked(f *flow, secret string) {
 	f.started = true
+	if f.action.Login != "" {
+		go c.runAppServer(f, secret)
+		return
+	}
 	cmd := exec.CommandContext(f.ctx, f.path, f.action.Args...)
 	env := c.opts.Env
 	if env == nil {
@@ -610,4 +636,119 @@ func (c *Controller) complete(f *flow, exitedOK bool) {
 		return
 	}
 	c.end(f, Event{Kind: EventFailure, Reason: ReasonNotSigned})
+}
+
+// runAppServer drives a Codex login through a private app-server child. The
+// attempt's link or code is published only if it passes the same host, path and
+// shape checks as scanned prompts. Completion counts only for this attempt's
+// login ID, and success is confirmed by a fresh readiness probe. The slot is
+// released after the child is reaped.
+func (c *Controller) runAppServer(f *flow, secret string) {
+	defer func() {
+		c.mu.Lock()
+		c.releaseLocked(f)
+		c.mu.Unlock()
+	}()
+	fail := func(reason string) { c.end(f, Event{Kind: EventFailure, Reason: reason}) }
+	env := c.opts.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	cl, err := codexrpc.Start(f.path, env)
+	if err != nil {
+		fail(ReasonFailed)
+		return
+	}
+	defer cl.Close()
+	call := func() (context.Context, context.CancelFunc) { return context.WithTimeout(f.ctx, 30*time.Second) }
+
+	ctx, cancel := call()
+	err = cl.Initialize(ctx)
+	cancel()
+	if err != nil {
+		fail(ReasonFailed)
+		return
+	}
+	ctx, cancel = call()
+	st, err := cl.StartLogin(ctx, f.action.Login, secret)
+	cancel()
+	if err != nil {
+		fail(ReasonFailed)
+		return
+	}
+	if st.LoginID == "" { // an API key completes immediately
+		c.complete(f, true)
+		return
+	}
+	cancelPending := func() {
+		bg, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		cl.CancelLogin(bg, st.LoginID)
+	}
+	p := prompts[f.action.ID]
+	link := c.browserURL(f.runtime, p, st.URL)
+	if link == "" || (f.action.Login == codexrpc.LoginDevice && !deviceCode.MatchString(st.Code)) {
+		cancelPending()
+		fail(ReasonFailed)
+		return
+	}
+	c.mu.Lock()
+	if !f.done {
+		f.event = Event{Kind: EventBrowser, URL: link, Code: st.Code}
+	}
+	c.mu.Unlock()
+
+	ok, err := cl.WaitLogin(f.ctx, st.LoginID)
+	switch {
+	case err == codexrpc.ErrClosed:
+		fail(ReasonFailed)
+	case err != nil: // cancelled, expired or shut down: stop the pending login
+		cancelPending()
+	default:
+		c.complete(f, ok)
+	}
+}
+
+// ErrNoModels is returned when models cannot be listed: the runtime has no
+// model protocol here, or it is not installed, supported and signed in.
+var ErrNoModels = errors.New("onboarding: models unavailable")
+
+// Models lists the signed-in Codex account's visible models through a private,
+// short-lived app-server. It is read-only and never takes the flow slot. A
+// bundled catalog cannot show what an account may use, so nothing is returned
+// without a signed-in account.
+func (c *Controller) Models(ctx context.Context, runtime string) ([]codexrpc.Model, error) {
+	if runtime != "codex" {
+		return nil, ErrNoModels
+	}
+	r := c.opts.Ready(ctx, runtime)
+	if r.Path == "" || !r.Supported || !r.SignedIn {
+		return nil, ErrNoModels
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	go func() { // a closing controller ends the query
+		select {
+		case <-c.stop.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	env := c.opts.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	cl, err := codexrpc.Start(r.Path, env)
+	if err != nil {
+		return nil, ErrNoModels
+	}
+	defer cl.Close()
+	if err := cl.Initialize(ctx); err != nil {
+		return nil, ErrNoModels
+	}
+	models, err := cl.Models(ctx)
+	if err != nil {
+		return nil, ErrNoModels
+	}
+	return models, nil
 }
