@@ -60,10 +60,10 @@ func TestChoiceOffersOnlyAllowlistedActions(t *testing.T) {
 
 func TestBrowserFlowSucceedsOnlyWhenSignedIn(t *testing.T) {
 	signed := false
-	c, _ := fakeCLI(t, "echo 'Open https://example.test/auth?x=1 and enter ABCD-1234'\nsleep 0.2\n", func() bool { return signed }, Options{})
-	st, _ := c.Start(context.Background(), "claude", "claude.subscription")
-	got := wait(t, c, st.Flow, func(s Status) bool { return s.Event.URL != "" })
-	if got.Event.Kind != EventBrowser || got.Event.URL != "https://example.test/auth?x=1" || got.Event.Code != "ABCD-1234" {
+	c, _ := fakeCLI(t, devicePrompt+"sleep 0.2\n", func() bool { return signed }, Options{})
+	st, _ := c.Start(context.Background(), "codex", "codex.device")
+	got := wait(t, c, st.Flow, func(s Status) bool { return s.Event.URL != "" && s.Event.Code != "" })
+	if got.Event.Kind != EventBrowser || got.Event.URL != "https://example.test/codex/device" || got.Event.Code != "ABCD-12345" {
 		t.Fatalf("%+v", got)
 	}
 	signed = true
@@ -71,7 +71,7 @@ func TestBrowserFlowSucceedsOnlyWhenSignedIn(t *testing.T) {
 
 	// A clean exit that left the CLI signed out is a recoverable failure.
 	signed = false
-	st, _ = c.Start(context.Background(), "claude", "claude.subscription")
+	st, _ = c.Start(context.Background(), "codex", "codex.device")
 	got = wait(t, c, st.Flow, func(s Status) bool { return s.Done })
 	if got.Event.Kind != EventFailure || got.Event.Reason != ReasonNotSigned {
 		t.Fatalf("%+v", got)
@@ -128,13 +128,57 @@ func TestSecretActionOutputIsNeverPublished(t *testing.T) {
 	}
 }
 
-func TestBrowserURLsMustBeProviderHosts(t *testing.T) {
-	script := "echo https://evil.test/a\necho https://user:pw@claude.ai/x\necho http://claude.ai/x\necho https://claude.ai.evil.test/x\nsleep 0.3\necho https://console.anthropic.com/ok\nsleep 5\n"
-	c, _ := fakeCLI(t, script, nil, Options{Hosts: defaultHosts})
-	st, _ := c.Start(context.Background(), "claude", "claude.console")
-	got := wait(t, c, st.Flow, func(s Status) bool { return s.Event.URL != "" })
-	if got.Event.URL != "https://console.anthropic.com/ok" {
+const devicePrompt = "printf '%s\\n' 'Follow these steps:' '' '1. Open this link in your browser and sign in to your account' '   https://example.test/codex/device' '' '2. Enter this one-time code (expires in 15 minutes)' '   ABCD-12345'\n"
+
+func TestBrowserURLsMustBeExpectedProviderPrompt(t *testing.T) {
+	// Every URL is introduced by the cue, so only host/path/scheme/userinfo decide.
+	script := "echo 'If the browser did not open, visit:'\n" +
+		"echo https://evil.test/oauth/authorize\necho https://user:pw@claude.ai/oauth/authorize\n" +
+		"echo 'visit http://claude.ai/oauth/authorize'\necho 'visit https://claude.ai.evil.test/oauth/authorize'\n" +
+		"echo 'visit https://claude.ai/other/path'\nsleep 0.3\n" +
+		"echo 'visit https://console.anthropic.com/oauth/authorize?ok=1'\nsleep 5\n"
+	c2, _ := fakeCLI(t, script, nil, Options{Hosts: map[string][]string{"claude": {"console.anthropic.com", "claude.ai"}}})
+	st, _ := c2.Start(context.Background(), "claude", "claude.console")
+	got := wait(t, c2, st.Flow, func(s Status) bool { return s.Event.URL != "" })
+	if got.Event.URL != "https://console.anthropic.com/oauth/authorize?ok=1" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+func TestUnrelatedOutputDoesNotReplaceDevicePrompt(t *testing.T) {
+	script := devicePrompt + "sleep 0.2\necho 'For troubleshooting see https://example.test/en/ for help'\necho 'DIAG-5555'\necho 'Enter this one-time code again: ZZZZ-99999'\nsleep 1\n"
+	c, _ := fakeCLI(t, script, nil, Options{})
+	st, _ := c.Start(context.Background(), "codex", "codex.device")
+	wait(t, c, st.Flow, func(s Status) bool { return s.Event.Code != "" })
+	for end := time.Now().Add(700 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		got, _ := c.Status(st.Flow)
+		if got.Event.URL != "https://example.test/codex/device" || got.Event.Code != "ABCD-12345" {
+			t.Fatalf("prompt replaced: %+v", got.Event)
+		}
+	}
+}
+
+func TestDefaultProviderPromptFormats(t *testing.T) {
+	cases := []struct{ action, out, url string }{
+		{"codex.device", "Open this link in your browser\n   https://auth.openai.com/codex/device\nEnter this one-time code\n   AB12-CD345\n", "https://auth.openai.com/codex/device"},
+		{"codex.browser", "Starting local login server on http://localhost:1455.\nIf your browser did not open, navigate to this URL to authenticate:\n\nhttps://auth.openai.com/oauth/authorize?a=1\n", "https://auth.openai.com/oauth/authorize?a=1"},
+		{"claude.subscription", "Opening browser to sign in...\nIf the browser didn't open, visit: https://claude.ai/oauth/authorize?a=1\n", "https://claude.ai/oauth/authorize?a=1"},
+		{"codex.device", "Open this link\nhttps://help.openai.com/en/\n", ""},
+	}
+	for _, tc := range cases {
+		rt := strings.SplitN(tc.action, ".", 2)[0]
+		script := "cat <<'EOF'\n" + tc.out + "EOF\nsleep 1\n"
+		c, _ := fakeCLI(t, script, nil, Options{})
+		c.opts.Hosts = nil // exercise the real provider hosts
+		st, err := c.Start(context.Background(), rt, tc.action)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(400 * time.Millisecond)
+		got, _ := c.Status(st.Flow)
+		if got.Event.URL != tc.url {
+			t.Fatalf("%s: url %q, want %q", tc.action, got.Event.URL, tc.url)
+		}
 	}
 }
 

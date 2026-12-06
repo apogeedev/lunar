@@ -110,8 +110,8 @@ type Readiness struct {
 type Options struct {
 	// Ready probes one runtime by registry ID.
 	Ready func(ctx context.Context, runtime string) Readiness
-	// Hosts maps a runtime to the domains its browser URLs may point at (a
-	// host matches a domain or any subdomain); nil uses the provider defaults.
+	// Hosts maps a runtime to the exact hostnames its browser URLs may point
+	// at; nil uses each action's provider hosts (tests override it).
 	Hosts map[string][]string
 	// CloseWait bounds how long Close waits for children to be reaped; zero
 	// means 5 seconds.
@@ -171,25 +171,40 @@ type flow struct {
 	secrets []string
 }
 
-var defaultHosts = map[string][]string{
-	"claude": {"claude.ai", "claude.com", "anthropic.com"},
-	"codex":  {"openai.com", "chatgpt.com"},
+// prompt describes the one login prompt an action's CLI prints. Only a URL
+// (and code) introduced by the cue lines, on the expected host and path, is
+// ever published; all other output is ignored.
+type prompt struct {
+	hosts      []string // exact hostnames
+	pathPrefix string
+	urlCue     string // lowercase text of the line that introduces the URL
+	codeCue    string // lowercase text of the line that introduces the code; "" = no code
 }
 
-// browserURL returns raw only when it is an https URL on an allowed provider
-// domain of the runtime, with no credentials in it.
-func (c *Controller) browserURL(runtime, raw string) string {
-	hosts := defaultHosts
+var prompts = map[string]prompt{
+	"claude.subscription": {hosts: []string{"claude.ai", "claude.com", "platform.claude.com"}, pathPrefix: "/oauth/authorize", urlCue: "visit"},
+	"claude.console":      {hosts: []string{"console.anthropic.com", "platform.claude.com"}, pathPrefix: "/oauth/authorize", urlCue: "visit"},
+	"codex.browser":       {hosts: []string{"auth.openai.com"}, pathPrefix: "/oauth/authorize", urlCue: "navigate to this url"},
+	"codex.device":        {hosts: []string{"auth.openai.com"}, pathPrefix: "/codex/device", urlCue: "open this link", codeCue: "one-time code"},
+}
+
+// browserURL returns raw only when it is an https URL on the action's expected
+// host and path, with no credentials in it.
+func (c *Controller) browserURL(runtime string, p prompt, raw string) string {
+	hosts := p.hosts
 	if c.opts.Hosts != nil {
-		hosts = c.opts.Hosts
+		hosts = c.opts.Hosts[runtime]
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
 		return ""
 	}
+	if !strings.HasPrefix(u.Path, p.pathPrefix) {
+		return ""
+	}
 	h := strings.ToLower(u.Hostname())
-	for _, d := range hosts[runtime] {
-		if h == d || strings.HasSuffix(h, "."+d) {
+	for _, d := range hosts {
+		if h == d {
 			return raw
 		}
 	}
@@ -445,20 +460,55 @@ func (c *Controller) launchLocked(f *flow, secret string) {
 	}()
 }
 
-// scan turns child output into browser events. Output of secret-bearing
-// actions is never published: the child could echo or transform the key.
+// scan turns the recognized login prompt of the child into one browser event.
+// Output of secret-bearing actions is never published: the child could echo or
+// transform the key. The first recognized URL wins and later output (help
+// links, diagnostics) cannot replace it; a code is accepted once, only after
+// the URL and only from the line its cue introduces.
 func (c *Controller) scan(f *flow, r io.Reader, publish bool) {
-	if !publish {
+	p, ok := prompts[f.action.ID]
+	if !publish || !ok {
 		io.Copy(io.Discard, r)
 		return
 	}
+	var link, code string
+	urlArmed, codeArmed := false, false
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 4096), maxLine)
 	for sc.Scan() {
-		line := ansi.ReplaceAllString(sc.Text(), "")
-		link := c.browserURL(f.runtime, strings.TrimRight(urlPattern.FindString(line), ".,)"))
-		code := codePattern.FindString(line)
-		if link == "" && code == "" {
+		line := strings.TrimSpace(ansi.ReplaceAllString(sc.Text(), ""))
+		if line == "" {
+			continue
+		}
+		low := strings.ToLower(line)
+		changed := false
+		// A cue arms the same line and the next non-empty line.
+		if link == "" {
+			if strings.Contains(low, p.urlCue) {
+				urlArmed = true
+			}
+			if urlArmed {
+				if l := c.browserURL(f.runtime, p, strings.TrimRight(urlPattern.FindString(line), ".,)")); l != "" {
+					link, changed = l, true
+					urlArmed = false
+				} else if !strings.Contains(low, p.urlCue) {
+					urlArmed = false
+				}
+			}
+		} else if code == "" && p.codeCue != "" {
+			if strings.Contains(low, p.codeCue) {
+				codeArmed = true
+			}
+			if codeArmed {
+				if m := codePattern.FindString(line); m != "" {
+					code, changed = m, true
+					codeArmed = false
+				} else if !strings.Contains(low, p.codeCue) {
+					codeArmed = false
+				}
+			}
+		}
+		if !changed {
 			continue
 		}
 		c.mu.Lock()
@@ -466,13 +516,7 @@ func (c *Controller) scan(f *flow, r io.Reader, publish bool) {
 			ev := f.event
 			ev.Kind = EventBrowser
 			ev.Label = ""
-			if link != "" {
-				ev.URL = link
-			}
-			if code != "" {
-				ev.Code = code
-			}
-			ev.URL, ev.Code = redact(ev.URL, f.secrets), redact(ev.Code, f.secrets)
+			ev.URL, ev.Code = redact(link, f.secrets), redact(code, f.secrets)
 			f.event = ev
 		}
 		c.mu.Unlock()
