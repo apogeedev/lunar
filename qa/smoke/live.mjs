@@ -303,6 +303,61 @@ try {
     await page.close();
   }
 
+  console.log("\nCodex: a poll overlapping Check again's probe cannot hide its result");
+  {
+    let version = "Old catalog";
+    let holdRuntimes = null;
+    const state = {
+      rows: () => [missing("claude"), row("codex", "signed_in"), missing("opencode")],
+      codexModels: async () => ({ models: [{ id: version, name: version }] }),
+    };
+    const page = await open(state);
+    await page.getByRole("button", { name: "Settings" }).click();
+    const codex = dialog(page).locator('.runtime-row[data-id="codex"]');
+    await codex.getByText("Old catalog").waitFor();
+    version = "New catalog";
+    let release;
+    holdRuntimes = new Promise((r) => { release = r; });
+    let first = true;
+    await page.unroute("**/api/runtimes");
+    await page.route("**/api/runtimes", async (route) => {
+      if (first) { first = false; await holdRuntimes; }
+      json(route, { runtimes: state.rows() });
+    });
+    await dialog(page).getByRole("button", { name: "Check again" }).click(); // held probe
+    await sleep(page, 150);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus"))); // overlapping passive check
+    await sleep(page, 300);
+    release();
+    await codex.getByText("New catalog").waitFor({ timeout: 5000 });
+    check("the explicit check's catalog reaches the UI without another poll", await codex.getByText("Old catalog").count() === 0);
+    await page.close();
+  }
+
+  console.log("\nOpenCode: sign-in stays actionable after an inconclusive check before Start");
+  {
+    let broken = false;
+    const state = {
+      rows: () => [missing("claude"), missing("codex"), row("opencode", "signed_in")],
+      signin: () => ({ signedIn: false, providers: [], free: true, models: { groups: [], more: [] } }),
+      first: { kind: "browser", url: "https://auth.opencode.test/login" },
+      status: () => ({ flow: "f1", done: false, event: state.first }),
+    };
+    const page = await open(state);
+    await dialog(page).waitFor();
+    const opencode = dialog(page).locator('.runtime-row[data-id="opencode"]');
+    await opencode.getByRole("button", { name: "Log in OpenCode" }).click();
+    await page.unroute("**/api/runtimes/opencode/signin");
+    await page.route("**/api/runtimes/opencode/signin", (route) => json(route, { error: "internal" }, 500));
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await sleep(page, 800);
+    check("the panel stays open", await dialog(page).getByRole("heading", { name: "Log in to OpenCode" }).count() === 1);
+    await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+    await sleep(page, 400);
+    check("Open sign-in sends a Start", state.log.some((l) => l.startsWith("start:")), state.log.join(" | "));
+    await page.close();
+  }
+
   check("no page errors", errors.length === 0, errors.join("; "));
 } catch (error) {
   failures.push("harness error");

@@ -46,7 +46,21 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   });
   banner.replaceChildren(bannerText_, " ", bannerLink);
 
+  let explicitChecks = 0; // explicit checks still in flight
   async function check({ mode, since, refresh = mode !== "passive" }) {
+    // A routine poll never supersedes an explicit check under way: the explicit
+    // check owns the result, however far along its probe and reads are.
+    if (mode === "passive" && explicitChecks > 0) return;
+    if (mode === "passive") return run({ mode, since, refresh });
+    explicitChecks++;
+    try {
+      return await run({ mode, since, refresh });
+    } finally {
+      explicitChecks--;
+    }
+  }
+
+  async function run({ mode, since, refresh }) {
     const mine = ++checks;
     let events = since ?? dialogEvents;
     if (mode === "landing") landingEvents = events;
@@ -250,7 +264,13 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     if (step) section.append(step);
     const start = (action) => () => {
       const current = summary.rows.find((r) => r.id === loginFor);
-      if (current && current.state !== "signed_out") return; // obsolete panel; the next check closes it
+      // An inconclusive sign-in check cannot show the runtime is signed in, so
+      // sign-in stays available; any other state is an obsolete panel.
+      if (current && !["signed_out", "auth_failed", "auth_timeout", "auth_unknown"].includes(current.state)) {
+        notice = "Sign-in isn’t available for this runtime right now. Go back to check again.";
+        paint();
+        return;
+      }
       if (!busy.has(loginFor)) runAction({ id: loginFor, name }, "loginStart", action);
     };
     const methods = source.actions.loginMethods?.(loginFor) ?? [];
