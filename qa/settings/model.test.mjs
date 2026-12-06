@@ -86,3 +86,13 @@ test("pills: repeated models are counted once", () => {
   const p = modelPills({ groups: [{ provider: "a", models: ["x", "x", "y"] }, { provider: "b", models: ["x"] }] });
   assert.equal(p.total, 3);
 });
+
+test("models with the same label but different keys stay distinct and count toward the cutoff", async () => {
+  const { modelPills } = await import("../../cmd/lunar/web/runtimes-model.js");
+  const same = Array.from({ length: 10 }, (_, i) => ({ key: `p/m${i}`, name: "Same" }));
+  const pills = modelPills({ groups: [{ provider: "P", models: same }] });
+  assert.equal(pills.total, 10);
+  assert.equal(pills.visible[0].models.length, 9);
+  assert.equal(pills.hidden[0].models.length, 1);
+  assert.equal(modelPills({ groups: [{ provider: "", models: ["a", "a", { key: "a", name: "A" }] }] }).total, 1);
+});

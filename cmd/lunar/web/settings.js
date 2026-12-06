@@ -29,6 +29,8 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   let loginFor = null;
   let loginName = "";
   let loginPanelSeq = 0; // identifies the login panel an action was launched from
+  let loginEvent = null; // what the running sign-in is waiting for, from the adapter
+  let loginAlternates = null; // methods offered after a failure that another one may fix
   let notice = "";
   const busy = new Set();
   const expanded = new Set();
@@ -44,14 +46,14 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   });
   banner.replaceChildren(bannerText_, " ", bannerLink);
 
-  async function check({ mode, since }) {
+  async function check({ mode, since, refresh = mode !== "passive" }) {
     const mine = ++checks;
     let events = since ?? dialogEvents;
     if (mode === "landing") landingEvents = events;
     let snapshot;
     let failed = false;
     try {
-      snapshot = await source.load();
+      snapshot = await source.load({ refresh });
     } catch (error) {
       console.error(error);
       failed = true;
@@ -235,29 +237,92 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     const row = summary.rows.find((r) => r.id === loginFor);
     const section = el("section", { "aria-labelledby": "login-title" });
     const name = row?.name ?? loginName;
+    const running = busy.has(loginFor);
     section.append(
       el("h3", { id: "login-title", tabindex: "-1", "data-anchor": "", "data-focus": "anchor" }, `Log in to ${name}`),
       el("p", {}, `Sign in with ${name} in your browser, then come back here. Lunar checks again when you return.`),
       el("p", { class: "settings-notice", role: "status" }, notice || (loadFailed ? "Couldn’t check your runtimes. Go back to check again, or open sign-in to continue." : "")),
     );
-    const open = button("Open sign-in", { class: "primary", "data-focus": "login-open" }, () => {
+    const step = running ? flowStep(name) : null;
+    if (step) section.append(step);
+    const start = (action) => () => {
       const current = summary.rows.find((r) => r.id === loginFor);
       if (current && current.state !== "signed_out") return; // obsolete panel; the next check closes it
-      if (!busy.has(loginFor)) runAction({ id: loginFor, name }, "loginStart");
-    });
-    if (busy.has(loginFor)) open.setAttribute("aria-disabled", "true");
-    section.append(el("div", { class: "actions" },
+      if (!busy.has(loginFor)) runAction({ id: loginFor, name }, "loginStart", action);
+    };
+    const methods = source.actions.loginMethods?.(loginFor) ?? [];
+    const open = button("Open sign-in", { class: "primary", "data-focus": "login-open" }, start(methods[0]?.action));
+    if (running) open.setAttribute("aria-disabled", "true");
+    const actions = el("div", { class: "actions" },
       button("Back", { "data-focus": "login-back" }, () => leaveLogin(false)),
       button("Cancel", { "data-focus": "login-cancel" }, () => leaveLogin(true)),
       open,
-    ));
+    );
+    section.append(actions);
+    // Other methods the runtime declares, or the ones its failure suggested.
+    const others = loginAlternates ?? methods.slice(1);
+    if (!running && others.length) {
+      section.append(el("p", { class: "login-other" }, "Other ways to sign in"),
+        el("div", { class: "actions" }, ...others.map((m) => button(m.label, { "data-focus": `login:${m.action}` }, start(m.action)))));
+    }
     return section;
+  }
+
+  // The question or link the running sign-in is showing, as controls.
+  function flowStep(name) {
+    const ev = loginEvent;
+    const box = el("div", { class: "login-step", "aria-live": "polite" });
+    if (!ev) {
+      box.append("Starting sign-in…");
+      return box;
+    }
+    if (ev.detail) box.append(el("p", {}, ev.detail));
+    if (ev.kind === "browser" && /^https:\/\//.test(ev.url ?? "")) {
+      box.append(el("p", {}, "Finish signing in at the provider’s page. Lunar continues when you are done."),
+        el("a", { class: "button-link", href: ev.url, target: "_blank", rel: "noopener noreferrer", "data-focus": "login-link" }, "Open provider page"));
+      if (ev.code) box.append(el("p", {}, "Enter this code there: ", el("span", { class: "mono" }, ev.code)));
+    } else if (ev.kind === "input") {
+      if (/^https:\/\//.test(ev.url ?? "")) {
+        box.append(el("a", { class: "button-link", href: ev.url, target: "_blank", rel: "noopener noreferrer", "data-focus": "login-link" }, "Open provider page"));
+      }
+      const id = "login-input";
+      const input = el("input", { id, class: "login-input", type: ev.masked ? "password" : "text", autocomplete: "off", spellcheck: "false", "data-focus": "login-input" });
+      const submit = () => {
+        const value = input.value;
+        if (!value.trim()) return;
+        input.value = "";
+        answer(value);
+      };
+      input.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); submit(); } });
+      box.append(el("label", { for: id }, ev.label || "Enter the requested value"), input, button("Submit", { class: "primary", "data-focus": "login-submit" }, submit));
+    } else if (ev.kind === "choice") {
+      box.append(el("p", {}, ev.label || "Choose how to continue"),
+        el("div", { class: "actions" }, ...(ev.choices ?? []).map((c) => button(c.label, { "data-focus": `choice:${c.action}` }, () => answer(c.action)))));
+    } else if (!ev.detail) {
+      box.append(el("p", {}, `Waiting for ${name}…`));
+    }
+    return box;
+  }
+
+  async function answer(value) {
+    const id = loginFor;
+    const panel = loginPanelSeq;
+    try {
+      await source.actions.answerLogin(id, value);
+    } catch (error) {
+      if (loginFor !== id || loginPanelSeq !== panel) return console.error(error);
+      notice = error.notice ?? "Couldn’t send that. Try again.";
+      paint();
+    }
   }
 
   async function leaveLogin(cancelled) {
     const id = loginFor;
+    // Going back with a sign-in running abandons it too, so no flow lingers.
+    cancelled ||= busy.has(id);
     // Leave the panel at once so a slow cancellation can never dismiss a newer one.
     loginFor = null;
+    loginEvent = loginAlternates = null;
     notice = "";
     const since = dialogEvents; // a dismissal while cancellation runs must hold
     paint();
@@ -269,11 +334,12 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     await check({ mode: "explicit", since });
   }
 
-  async function runAction(row, kind) {
+  async function runAction(row, kind, method) {
     if (kind === "login") {
       loginFor = row.id;
       loginPanelSeq++;
       loginName = row.name;
+      loginEvent = loginAlternates = null;
       notice = "";
       paint();
       content.querySelector("[data-anchor]")?.focus({ preventScroll: true });
@@ -287,14 +353,37 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     busy.add(id);
     notice = "";
     paint();
+    const mine = () => loginFor === id && loginPanelSeq === panel;
+    if (kind === "loginStart") { loginEvent = loginAlternates = null; paint(); }
     try {
-      await source.actions[name](id);
+      if (kind === "loginStart") {
+        await source.actions.login(id, {
+          action: method,
+          onEvent: (event) => {
+            if (!mine()) return; // a late event of an abandoned attempt
+            const next = event.kind === "input" || event.kind === "choice";
+            loginEvent = event;
+            paint();
+            if (next) content.querySelector("[data-focus='login-input'], [data-focus^='choice:']")?.focus({ preventScroll: true });
+          },
+        });
+      } else {
+        await source.actions[name](id);
+      }
     } catch (error) {
       // A failure belongs to the login panel that launched it, never a newer one.
-      if (kind === "loginStart" && (loginFor !== id || loginPanelSeq !== panel)) {
+      if (kind === "loginStart" && !mine()) {
         console.error(error);
-      } else notice = error.notice ?? (error.code === "unavailable" ? "That action isn’t available yet." : "Couldn’t finish. Try again.");
+      } else if (error.code === "cancelled") {
+        notice = "";
+      } else {
+        notice = error.notice ?? (error.code === "unavailable" ? "That action isn’t available yet." : "Couldn’t finish. Try again.");
+        if (kind === "loginStart" && error.choices?.length) {
+          loginAlternates = error.choices.map((c) => ({ action: c.action, label: c.label }));
+        }
+      }
     }
+    if (kind === "loginStart" && mine()) loginEvent = null;
     busy.delete(id);
     await check({ mode: "explicit", since });
   }
@@ -350,8 +439,10 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   opener.addEventListener("click", () => open({ target: "anchor", from: opener }));
 
   // Return from the provider's sign-in page.
-  window.addEventListener("focus", () => check({ mode: "passive" }));
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) check({ mode: "passive" }); });
+  // A return rereads model catalogs, since the account may have changed; the
+  // background poll reuses recent ones.
+  window.addEventListener("focus", () => check({ mode: "passive", refresh: true }));
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) check({ mode: "passive", refresh: true }); });
   setInterval(() => { if (!document.hidden) check({ mode: "passive" }); }, pollMs);
 
   paintBanner();

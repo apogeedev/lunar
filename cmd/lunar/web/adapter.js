@@ -58,53 +58,89 @@ export async function archiveCard(id) {
 
 // Runtime status for Settings. Resolves to the /api/runtimes contract with each
 // signed-in runtime's models filled in as
-//   models: { state: "listed" | "timeout" | "not_probed", groups: [{ provider, models: [name] }] }
-// Claude's catalog comes with the row; Codex's and OpenCode's come from their
-// own read-only endpoints. A catalog that cannot be read is a model timeout,
-// which never affects sign-in.
-export async function loadRuntimes() {
+//   models: { state: "listed" | "timeout" | "not_probed", groups: [{ provider, models: [{ key, name }] }] }
+// `key` is the model's identity and `name` only its label, so two models that
+// share a label stay distinct. Claude's catalog comes with the row; Codex's and
+// OpenCode's come from their own read-only endpoints. A catalog that cannot be
+// read is a model timeout, which never affects sign-in.
+//
+// OpenCode's aggregate credential list cannot tell a signed-in provider from
+// the free fallback, so its sign-in state comes from the provider-aware check.
+// `refresh` reads every catalog again: it is set for explicit checks and for
+// returns from the provider, and left off for background polling.
+export async function loadRuntimes({ refresh = false } = {}) {
   const snapshot = await (await request("/api/runtimes")).json();
   await Promise.all(snapshot.runtimes.map(async (row) => {
-    row.models = await cachedModels(row);
+    const { auth, models } = await cachedDetails(row, refresh);
+    if (auth) row.auth = auth;
+    row.models = models;
   }));
   return snapshot;
 }
 
 // Codex and OpenCode catalogs cost a child process, so polling reuses them for
-// a short while. Any action, and any change of version, path or sign-in, reads
-// them again, and a failed read is never kept.
+// a short while. Any action, change of version, path or sign-in, and every
+// explicit check reads them again; a failed read is never kept. A response that
+// was overtaken by a newer request or an invalidation is never stored.
 const MODELS_TTL_MS = 2 * 60 * 1000;
 const modelCache = new Map(); // runtime id -> { key, at, value }
+const modelRequests = new Map(); // runtime id -> sequence of the newest request
 
-async function cachedModels(row) {
-  if (row.id === "claude") return loadModels(row); // read with the row itself
+function invalidateModels(id) {
+  modelCache.delete(id);
+  modelRequests.set(id, (modelRequests.get(id) ?? 0) + 1); // orphans reads in flight
+}
+
+async function cachedDetails(row, refresh) {
+  if (row.id === "claude") return { models: await loadModels(row) }; // read with the row itself
   const key = [row.version?.value, row.install?.path, row.auth?.state, row.auth?.method].join("|");
   const hit = modelCache.get(row.id);
-  if (hit && hit.key === key && Date.now() - hit.at < MODELS_TTL_MS) return hit.value;
-  const value = await loadModels(row);
-  if (value.state === "timeout") modelCache.delete(row.id);
-  else modelCache.set(row.id, { key, at: Date.now(), value });
+  if (!refresh && hit && hit.key === key && Date.now() - hit.at < MODELS_TTL_MS) return hit.value;
+  const seq = (modelRequests.get(row.id) ?? 0) + 1;
+  modelRequests.set(row.id, seq);
+  const value = await loadDetails(row);
+  const current = modelRequests.get(row.id) === seq;
+  if (current && value.models.state !== "timeout" && !value.failed) modelCache.set(row.id, { key, at: Date.now(), value });
   return value;
 }
 
+const usable = (row) => row.install?.state === "installed" && row.version?.state === "supported";
+
+const modelItem = (key, name) => ({ key: String(key ?? name), name: name || String(key) });
+
+async function loadDetails(row) {
+  if (row.id !== "opencode") return { models: await loadModels(row) };
+  if (!usable(row)) return { models: { state: "not_probed", groups: [] } };
+  try {
+    const status = await (await session("/api/runtimes/opencode/signin")).json();
+    if (!status.signedIn) {
+      // Free-only access and rejected providers are not a login.
+      return { auth: { state: "signed_out" }, models: { state: "not_probed", groups: [] } };
+    }
+    const groups = [...(status.models?.groups ?? []), ...(status.models?.more ?? [])].map((g) => ({
+      provider: g.name || g.provider,
+      models: (g.models ?? []).map((m) => modelItem(m.key, m.name)),
+    }));
+    return { auth: { state: "signed_in" }, models: { state: "listed", groups } };
+  } catch (error) {
+    // A failed inspection is not "signed out", and never counts as signed in.
+    console.error(error);
+    return { auth: { state: "failed" }, models: { state: "not_probed", groups: [] }, failed: true };
+  }
+}
+
 async function loadModels(row) {
-  const signedIn = row.install?.state === "installed" && row.version?.state === "supported" && row.auth?.state === "signed_in";
+  const signedIn = usable(row) && row.auth?.state === "signed_in";
   if (!signedIn) return { state: "not_probed", groups: [] };
   try {
     if (row.id === "claude") {
       if (row.models?.state === "failed") return { state: "timeout", groups: [] };
-      const names = (row.models?.items ?? []).map((m) => m.displayName || m.value);
-      return { state: "listed", groups: [{ provider: "", models: names }] };
+      const items = (row.models?.items ?? []).map((m) => modelItem(m.value, m.displayName));
+      return { state: "listed", groups: [{ provider: "", models: items }] };
     }
     if (row.id === "codex") {
       const { models } = await (await session("/api/onboarding/runtimes/codex/models")).json();
-      return { state: "listed", groups: [{ provider: "", models: models.map((m) => m.name || m.id) }] };
-    }
-    if (row.id === "opencode") {
-      const { models } = await (await session("/api/runtimes/opencode/signin")).json();
-      const groups = [...(models?.groups ?? []), ...(models?.more ?? [])]
-        .map((g) => ({ provider: g.name || g.provider, models: (g.models ?? []).map((m) => m.name) }));
-      return { state: "listed", groups };
+      return { state: "listed", groups: [{ provider: "", models: models.map((m) => modelItem(m.id, m.name)) }] };
     }
   } catch (error) {
     console.error(error);
@@ -124,11 +160,11 @@ function post(path, body) {
   return session(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
 }
 
-function failure(code, notice) {
+function failure(code, notice, extra) {
   const error = new Error(code);
   error.code = code;
   if (notice) error.notice = notice;
-  return error;
+  return Object.assign(error, extra);
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -136,68 +172,129 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // The typed action interface Settings calls. Each action takes a runtime id and
 // resolves when it is done, after which Settings checks again; a refusal throws
 // an Error whose optional `notice` is the text to show. install is a link.
-//   { update(id), login(id), cancelLogin(id), retryModels(id) }
+//   { update(id), login(id, { action, onEvent }), answerLogin(id, value),
+//     cancelLogin(id), loginMethods(id), retryModels(id) }
 
 // Updates only the runtime named. The server runs that runtime's own updater and
-// answers with fixed guidance when it cannot (a managed or elevated install).
+// answers with fixed guidance when it cannot (a managed or elevated install, or
+// a binary that is still too old afterwards).
 async function update(id) {
-  modelCache.delete(id);
+  invalidateModels(id);
   const result = await (await post(`/api/runtimes/${encodeURIComponent(id)}/update`)).json();
   if (result.state === "updated") return;
   throw failure(result.state, result.guidance || "That runtime couldn’t be updated from here. Update it yourself, then choose Check again.");
 }
 
-// The sign-in each runtime starts from Settings. Everything after the browser
-// step is the CLI's own; Lunar only opens the provider page and waits.
-const LOGIN_ACTIONS = { claude: "claude.subscription", codex: "codex.browser" };
-const logins = new Map(); // runtime id -> { flow, nonce, cancelled }
+// Every sign-in method each runtime declares, the first being the default.
+// Everything after the provider step is the CLI's own.
+const LOGIN_METHODS = {
+  claude: [
+    { action: "claude.subscription", label: "Claude subscription" },
+    { action: "claude.console", label: "Anthropic Console" },
+  ],
+  codex: [
+    { action: "codex.browser", label: "ChatGPT in the browser" },
+    { action: "codex.device", label: "Device code" },
+    { action: "codex.apikey", label: "API key" },
+  ],
+  opencode: [{ action: "opencode.login", label: "Choose a provider" }],
+};
+const loginMethods = (id) => LOGIN_METHODS[id] ?? [];
+const logins = new Map(); // runtime id -> the one active attempt
 
-// Starts the runtime's sign-in, opens the provider page and resolves once the
-// flow ends. Success or not, Settings then checks the runtime again.
-async function login(id) {
-  modelCache.delete(id);
-  const action = LOGIN_ACTIONS[id];
+// Starts a sign-in and resolves once the flow ends; each new question or link is
+// handed to onEvent. The attempt is registered before the first await so a
+// cancellation can never miss it, and anything that arrives after a
+// cancellation is dropped.
+async function login(id, { action, onEvent } = {}) {
+  invalidateModels(id);
+  action ??= loginMethods(id)[0]?.action;
   if (!action) {
     throw failure("terminal_login", "Log in to this runtime with its own command in a terminal, then choose Check again.");
   }
-  const started = await (await post(`/api/onboarding/${encodeURIComponent(id)}/start`, { action })).json();
-  const attempt = { flow: started.flow, nonce: started.nonce, cancelled: false };
+  if (logins.has(id)) throw failure("conflict", "A sign-in is already in progress for this runtime.");
+  const attempt = { flow: null, nonce: null, cancelled: false, event: null };
+  attempt.finished = new Promise((resolve) => { attempt.finish = resolve; });
   logins.set(id, attempt);
-  let status = started;
-  let opened = "";
+  const cancelled = () => failure("cancelled");
   try {
+    let status;
+    try {
+      status = await (await post(`/api/onboarding/${encodeURIComponent(id)}/start`, { action })).json();
+    } catch (error) {
+      if (attempt.cancelled) throw cancelled();
+      throw error;
+    }
+    attempt.flow = status.flow;
+    attempt.nonce = status.nonce;
+    if (attempt.cancelled) {
+      await sendCancel(attempt); // the start reply arrived after the cancellation
+      throw cancelled();
+    }
+    let seen = "";
+    let opened = "";
     for (;;) {
       const event = status.event ?? {};
-      if (event.url && event.url !== opened) {
-        opened = event.url;
-        window.open(event.url, "_blank", "noopener,noreferrer");
+      const signature = JSON.stringify(event);
+      if (signature !== seen) {
+        seen = signature;
+        attempt.event = event;
+        if (/^https:\/\//.test(event.url ?? "") && event.url !== opened) {
+          opened = event.url;
+          // A blocked popup is not an error: the panel also shows the link.
+          window.open(event.url, "_blank", "noopener,noreferrer");
+        }
+        onEvent?.(event);
       }
       if (status.done) {
         if (event.kind === "success") return;
-        throw failure(event.reason || "failed", event.detail);
+        throw failure(event.reason || "failed", event.detail, { choices: event.choices });
       }
       await sleep(1000);
-      if (attempt.cancelled) throw failure("cancelled");
+      if (attempt.cancelled) throw cancelled();
       status = await (await session(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}`)).json();
+      if (attempt.cancelled) throw cancelled(); // a status reply that outlived the cancellation
     }
   } finally {
     if (logins.get(id) === attempt) logins.delete(id);
+    attempt.finish();
   }
 }
 
+function sendCancel(attempt) {
+  return post(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}/cancel`, { nonce: attempt.nonce }).catch(console.error);
+}
+
+// Answers the question the flow is waiting on: a choice's action or a typed
+// value. The question ID travels with it so a late answer is refused.
+async function answerLogin(id, value) {
+  const attempt = logins.get(id);
+  if (!attempt?.flow || attempt.cancelled) throw failure("conflict", "That sign-in isn’t waiting for an answer.");
+  await post(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}/input`, {
+    nonce: attempt.nonce,
+    question: attempt.event?.question,
+    value,
+  });
+}
+
+// Cancels the active sign-in, whether or not the server has replied to its
+// start yet, and resolves once the attempt has ended.
 async function cancelLogin(id) {
   const attempt = logins.get(id);
   if (!attempt) return;
   attempt.cancelled = true;
-  await post(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}/cancel`, { nonce: attempt.nonce });
+  if (attempt.flow) await sendCancel(attempt);
+  await attempt.finished;
 }
 
 export const runtimeActions = {
   update,
   login,
+  answerLogin,
   cancelLogin,
+  loginMethods,
   // The check that follows every action rereads the catalog.
-  retryModels: (id) => { modelCache.delete(id); return Promise.resolve(); },
+  retryModels: (id) => { invalidateModels(id); return Promise.resolve(); },
 };
 
 export const liveRuntimes = { load: loadRuntimes, actions: runtimeActions };

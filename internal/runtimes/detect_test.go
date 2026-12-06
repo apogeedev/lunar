@@ -431,7 +431,7 @@ func TestUpdateFailureGivesManualGuidanceAndKeepsAuth(t *testing.T) {
 	dir := t.TempDir()
 	fake(t, dir, "codex", `case "$1" in --version) echo "0.173.0" ;; update) echo "EACCES /usr/lib"; exit 1 ;; login) echo "Logged in using ChatGPT" ;; esac`)
 	res := Update(context.Background(), "codex", Options{Path: dir, Timeout: 2 * time.Second})
-	if res.State != UpdateManual || !strings.Contains(res.Guidance, "package manager") || strings.Contains(res.Guidance, "EACCES") {
+	if res.State != UpdateManual || !strings.Contains(res.Guidance, "tool you used to install") || strings.Contains(res.Guidance, "EACCES") {
 		t.Fatalf("%+v", res)
 	}
 	if res.Row.Version.State != VersionOutdated || res.Row.Auth.State != AuthSignedIn {
@@ -448,5 +448,56 @@ func TestUpdateUnsupportedAndMissing(t *testing.T) {
 	}
 	if r := Update(context.Background(), "codex", Options{Path: t.TempDir(), Timeout: time.Second}); r.State != UpdateNotInstalled {
 		t.Fatalf("%+v", r)
+	}
+}
+
+// A managed install names its owning package manager when it cannot update.
+func TestUpdateFailureNamesOwningPackageManager(t *testing.T) {
+	for dir, want := range map[string]string{
+		"opt/homebrew/Cellar/codex/0.173.0/bin": "brew upgrade codex",
+		"lib/node_modules/.bin":                 "npm install -g @openai/codex@latest",
+		".bun/bin":                              "bun add -g @openai/codex@latest",
+	} {
+		bin := filepath.Join(t.TempDir(), dir)
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fake(t, bin, "codex", `case "$1" in --version) echo "0.173.0" ;; update) exit 1 ;; login) echo "Logged in using ChatGPT" ;; esac`)
+		res := Update(context.Background(), "codex", Options{Path: bin, Timeout: 2 * time.Second})
+		if res.State != UpdateManual || !strings.Contains(res.Guidance, want) {
+			t.Fatalf("%s: %+v", dir, res)
+		}
+	}
+}
+
+// A clean exit from the updater is not readiness: the re-probed binary decides.
+func TestUpdateSuccessWithStillOutdatedBinary(t *testing.T) {
+	dir := t.TempDir()
+	fake(t, dir, "codex", `case "$1" in --version) echo "0.173.0" ;; update) exit 0 ;; login) echo "Logged in using ChatGPT" ;; esac`)
+	res := Update(context.Background(), "codex", Options{Path: dir, Timeout: 2 * time.Second})
+	if res.State != UpdateStillOutdated || res.Guidance == "" || res.Row.Version.State != VersionOutdated {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// Two updates of one runtime never run at once.
+func TestUpdateSameRuntimeIsSerialized(t *testing.T) {
+	release, ok := BeginUpdate("codex")
+	if !ok {
+		t.Fatal("slot busy")
+	}
+	dir := t.TempDir()
+	log := filepath.Join(dir, "ran")
+	fake(t, dir, "codex", `case "$1" in --version) echo "0.200.0" ;; update) echo ran >> `+log+` ;; esac`)
+	res := Update(context.Background(), "codex", Options{Path: dir, Timeout: 2 * time.Second})
+	if res.State != UpdateBusy || res.Guidance == "" {
+		t.Fatalf("%+v", res)
+	}
+	if _, err := os.Stat(log); err == nil {
+		t.Fatal("updater ran while another update held the slot")
+	}
+	release()
+	if res := Update(context.Background(), "codex", Options{Path: dir, Timeout: 2 * time.Second}); res.State != Updated {
+		t.Fatalf("after release: %+v", res)
 	}
 }

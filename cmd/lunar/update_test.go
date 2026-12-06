@@ -96,7 +96,7 @@ esac`,
 	rec := postUpdate(t, h, "claude", true)
 	var res runtimes.UpdateResult
 	json.Unmarshal(rec.Body.Bytes(), &res)
-	if res.State != runtimes.UpdateManual || !strings.Contains(res.Guidance, "package manager") || strings.Contains(rec.Body.String(), "EACCES") {
+	if res.State != runtimes.UpdateManual || !strings.Contains(res.Guidance, "install") || strings.Contains(rec.Body.String(), "EACCES") {
 		t.Fatalf("%s", rec.Body)
 	}
 	if res.Row.Version.State != runtimes.VersionOutdated {
@@ -114,7 +114,33 @@ func TestUpdateEndpointOpenCodeUnknownChannel(t *testing.T) {
 	rec := postUpdate(t, h, "opencode", true)
 	var res runtimes.UpdateResult
 	json.Unmarshal(rec.Body.Bytes(), &res)
-	if rec.Code != 200 || res.State != runtimes.UpdateManual || res.Guidance == "" {
+	// The upgrade flow reports "not ready" because the binary is still old;
+	// the re-probed row says installed-but-outdated, not missing.
+	if rec.Code != 200 || res.State != runtimes.UpdateStillOutdated || res.Guidance == "" || res.Row.Install.State != runtimes.Installed {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+// A package-manager failure for one runtime leaves a ready one usable, and the
+// guidance names the manager that owns the failing install.
+func TestUpdateEndpointManagedFailureWithAnotherReadyRuntime(t *testing.T) {
+	h, _ := updateHandler(t, map[string]string{
+		"claude": `case "$1" in --version) echo 2.0.0;; update) exit 1;; auth) echo '{"loggedIn":true}';; esac`,
+		"codex":  `case "$1" in --version) echo "codex 0.200.0";; login) echo "Logged in using ChatGPT";; esac`,
+	})
+	rec := postUpdate(t, h, "claude", true)
+	var res runtimes.UpdateResult
+	json.Unmarshal(rec.Body.Bytes(), &res)
+	if res.State != runtimes.UpdateManual || res.Row.Version.State != runtimes.VersionOutdated {
+		t.Fatalf("%s", rec.Body)
+	}
+	get := httptest.NewRecorder()
+	h.ServeHTTP(get, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/runtimes", nil))
+	var snap runtimes.Snapshot
+	json.Unmarshal(get.Body.Bytes(), &snap)
+	for _, r := range snap.Runtimes {
+		if r.ID == "codex" && (r.Version.State != runtimes.VersionSupported || r.Auth.State != runtimes.AuthSignedIn) {
+			t.Fatalf("codex not usable: %+v", r)
+		}
 	}
 }

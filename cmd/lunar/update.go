@@ -18,6 +18,11 @@ func updateRuntime(ctx context.Context, id string, opts runtimes.Options, flows 
 	if id != "opencode" {
 		return runtimes.Update(ctx, id, opts), nil
 	}
+	done, ok := runtimes.BeginUpdate(id)
+	if !ok {
+		return runtimes.UpdateResult{State: runtimes.UpdateBusy, Guidance: "Another update of OpenCode is already running. Wait for it to finish, then choose Check again."}, nil
+	}
+	defer done()
 	started, err := flows.Start(ctx, id, "opencode.upgrade")
 	if err != nil {
 		return runtimes.UpdateResult{}, err
@@ -37,16 +42,22 @@ func updateRuntime(ctx context.Context, id string, opts runtimes.Options, flows 
 		}
 	}
 	opts.Only = []string{id}
-	res := runtimes.UpdateResult{State: runtimes.Updated, Row: runtimes.Detect(ctx, opts).Runtimes[0]}
+	row := runtimes.Detect(ctx, opts).Runtimes[0]
+	res := runtimes.UpdateResult{State: runtimes.Updated, Row: row}
+	// What the executable says now, not the flow's verdict, tells a missing
+	// runtime from one that is still too old.
+	installed := row.Install.State == runtimes.Installed
 	switch {
-	case st.Event.Kind == onboarding.EventSuccess:
-	case st.Event.Reason == onboarding.ReasonNotReady:
+	case st.Event.Kind == onboarding.EventSuccess && row.Version.State != runtimes.VersionOutdated:
+	case !installed:
 		res.State = runtimes.UpdateNotInstalled
+	case row.Version.State == runtimes.VersionOutdated:
+		res.State, res.Guidance = runtimes.UpdateStillOutdated, runtimes.GuidanceFor(id, row.Install.Path, true)
 	default:
 		res.State = runtimes.UpdateManual
 		res.Guidance = st.Event.Detail
 		if res.Guidance == "" {
-			res.Guidance = "OpenCode could not update itself. Update it with the tool you used to install it, then choose Check again."
+			res.Guidance = runtimes.GuidanceFor(id, row.Install.Path, false)
 		}
 	}
 	return res, nil

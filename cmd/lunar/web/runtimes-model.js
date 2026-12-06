@@ -72,11 +72,14 @@ export function modelPills(models) {
   for (const group of models?.groups ?? []) {
     const provider = group.provider ?? "";
     const names = [];
-    for (const name of group.models ?? []) {
-      const key = `${provider}\0${name}`;
+    // A model is a name, or { key, name } when its identity differs from its
+    // label; only identical identities collapse, never identical labels.
+    for (const model of group.models ?? []) {
+      const item = typeof model === "string" ? { key: model, name: model } : { key: model.key ?? model.name, name: model.name ?? model.key };
+      const key = `${provider}\0${item.key}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      names.push(name);
+      names.push(item);
     }
     if (!names.length) continue;
     const existing = groups.find((g) => g.provider === provider);
@@ -89,8 +92,8 @@ export function modelPills(models) {
     let index = 0;
     for (const group of groups) {
       const picked = [];
-      for (const name of group.models) {
-        if (index >= from && index < to) picked.push({ name, index });
+      for (const item of group.models) {
+        if (index >= from && index < to) picked.push({ name: item.name, key: item.key, index });
         index++;
       }
       if (picked.length) out.push({ provider: group.provider, models: picked });

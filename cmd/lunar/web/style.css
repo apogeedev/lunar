@@ -382,6 +382,11 @@ dialog.settings .dialog-strip h2 { margin-right: auto; }
   text-decoration: none;
 }
 
+.login-step { display: grid; justify-items: start; gap: 8px; margin-top: 10px; }
+.login-step .actions { justify-content: flex-start; margin-top: 0; flex-wrap: wrap; }
+.login-input { width: 100%; max-width: 420px; padding: 6px 8px; background: var(--card); border: 1px solid var(--line); border-radius: 6px; color: var(--text); font: inherit; }
+.login-other { margin-top: 14px; color: var(--muted); }
+
 .models { margin-top: 8px; }
 .provider { margin: 6px 0 2px; color: var(--muted); }
 .pills { display: flex; flex-wrap: wrap; gap: 4px; }

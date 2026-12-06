@@ -25,4 +25,4 @@ integration:
 
 # Browser smoke test of the packaged binary with a temporary data root.
 smoke: build
-	cd qa/smoke && npm install --no-audit --no-fund --silent && node smoke.mjs && node settings.mjs
+	cd qa/smoke && npm install --no-audit --no-fund --silent && node smoke.mjs && node settings.mjs && node live.mjs

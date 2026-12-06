@@ -3,6 +3,9 @@ package runtimes
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -20,6 +23,12 @@ const (
 	UpdateUnsupported UpdateState = "unsupported"
 	// UpdateNotInstalled: there is nothing to update.
 	UpdateNotInstalled UpdateState = "not_installed"
+	// UpdateStillOutdated: the update finished but the re-probed executable is
+	// still below the supported floor (a different copy on PATH, or a package
+	// manager that holds the version back).
+	UpdateStillOutdated UpdateState = "outdated"
+	// UpdateBusy: another update of the same runtime is already running.
+	UpdateBusy UpdateState = "busy"
 )
 
 // UpdateResult carries only a whitelisted state, fixed guidance text and the
@@ -32,11 +41,99 @@ type UpdateResult struct {
 
 const updateTimeout = 5 * time.Minute
 
-var updateGuidance = map[string]string{
-	"claude": "Claude Code could not update itself. Update it with the package manager that installed it, " +
-		"for example `npm install -g @anthropic-ai/claude-code@latest` or `brew upgrade claude-code`, then choose Check again.",
-	"codex": "Codex could not update itself. Update it with the package manager that installed it, " +
-		"for example `npm install -g @openai/codex@latest` or `brew upgrade codex`, then choose Check again.",
+// Channel names the package manager that owns an installed executable, as far
+// as its resolved path shows; "" when it cannot be told.
+type Channel string
+
+const (
+	ChannelBrew Channel = "brew"
+	ChannelNPM  Channel = "npm"
+	ChannelPNPM Channel = "pnpm"
+	ChannelBun  Channel = "bun"
+)
+
+// packages maps a runtime to its package name per channel.
+var packages = map[string]map[Channel]string{
+	"claude":   {ChannelBrew: "claude-code", ChannelNPM: "@anthropic-ai/claude-code", ChannelPNPM: "@anthropic-ai/claude-code", ChannelBun: "@anthropic-ai/claude-code"},
+	"codex":    {ChannelBrew: "codex", ChannelNPM: "@openai/codex", ChannelPNPM: "@openai/codex", ChannelBun: "@openai/codex"},
+	"opencode": {ChannelBrew: "opencode", ChannelNPM: "opencode-ai", ChannelPNPM: "opencode-ai", ChannelBun: "opencode-ai"},
+}
+
+// ResolveChannel inspects the executable's real location. It never runs it.
+func ResolveChannel(path string) Channel {
+	if path == "" {
+		return ""
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		real = path
+	}
+	for _, p := range []string{path, real} {
+		p = filepath.ToSlash(p)
+		switch {
+		case strings.Contains(p, "/Cellar/"), strings.Contains(p, "/Homebrew/"), strings.Contains(p, "/homebrew/"), strings.Contains(p, "/linuxbrew/"):
+			return ChannelBrew
+		case strings.Contains(p, "/.bun/"):
+			return ChannelBun
+		case strings.Contains(p, "/pnpm/"), strings.Contains(p, "/.pnpm"):
+			return ChannelPNPM
+		case strings.Contains(p, "/node_modules/"), strings.Contains(p, "/.npm"), strings.Contains(p, "/lib/node_modules"), strings.Contains(p, "/.nvm/"):
+			return ChannelNPM
+		}
+	}
+	return ""
+}
+
+// GuidanceFor is the fixed instruction for updating a runtime by hand, naming
+// the owning package manager when the installation reveals it.
+func GuidanceFor(id string, path string, stillOutdated bool) string {
+	name := id
+	for _, sp := range Registry() {
+		if sp.ID == id {
+			name = sp.Name
+		}
+	}
+	lead := name + " could not update itself."
+	if stillOutdated {
+		lead = name + " was updated but is still below the supported version."
+	}
+	pkg := packages[id]
+	switch ch := ResolveChannel(path); ch {
+	case ChannelBrew:
+		return lead + " It was installed with Homebrew: run `brew upgrade " + pkg[ch] + "`, then choose Check again."
+	case ChannelNPM:
+		return lead + " It was installed with npm: run `npm install -g " + pkg[ch] + "@latest`, then choose Check again."
+	case ChannelPNPM:
+		return lead + " It was installed with pnpm: run `pnpm add -g " + pkg[ch] + "@latest`, then choose Check again."
+	case ChannelBun:
+		return lead + " It was installed with Bun: run `bun add -g " + pkg[ch] + "@latest`, then choose Check again."
+	}
+	if stillOutdated {
+		return lead + " Another copy earlier on your PATH may be the one in use. Update the installation that `" + id + "` resolves to, then choose Check again."
+	}
+	return lead + " Update it with the tool you used to install it, then choose Check again."
+}
+
+// Same-runtime updates never overlap, whichever tab asked.
+var (
+	updatingMu sync.Mutex
+	updating   = map[string]bool{}
+)
+
+// BeginUpdate claims the runtime's update slot; it reports false when another
+// update of that runtime is running. Call the returned function when done.
+func BeginUpdate(id string) (func(), bool) {
+	updatingMu.Lock()
+	defer updatingMu.Unlock()
+	if updating[id] {
+		return nil, false
+	}
+	updating[id] = true
+	return func() {
+		updatingMu.Lock()
+		delete(updating, id)
+		updatingMu.Unlock()
+	}, true
 }
 
 // Update runs the runtime's own update command, which selects its installation
@@ -56,6 +153,11 @@ func Update(ctx context.Context, id string, opts Options) UpdateResult {
 	if spec.ID == "" || len(spec.UpdateArgs) == 0 {
 		return UpdateResult{State: UpdateUnsupported}
 	}
+	done, ok := BeginUpdate(id)
+	if !ok {
+		return UpdateResult{State: UpdateBusy, Guidance: "Another update of " + spec.Name + " is already running. Wait for it to finish, then choose Check again."}
+	}
+	defer done()
 	opts.Only = []string{id}
 	probe := func() Row { return Detect(ctx, opts).Runtimes[0] }
 	path, err := resolve(spec.Executable, opts.Path)
@@ -68,8 +170,11 @@ func Update(ctx context.Context, id string, opts Options) UpdateResult {
 	}
 	_, err = run(ctx, path, spec.UpdateArgs, childEnv(opts), timeout)
 	res := UpdateResult{State: Updated, Row: probe()}
-	if err != nil {
-		res.State, res.Guidance = UpdateManual, updateGuidance[id]
+	switch {
+	case err != nil:
+		res.State, res.Guidance = UpdateManual, GuidanceFor(id, path, false)
+	case res.Row.Version.State == VersionOutdated:
+		res.State, res.Guidance = UpdateStillOutdated, GuidanceFor(id, path, true)
 	}
 	return res
 }

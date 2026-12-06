@@ -1,0 +1,255 @@
+// Browser checks of the live Settings adapter (no ?runtimes fixture) against
+// deterministic API responses, so no provider or CLI is contacted. The real
+// binary serves the page and the board; /api/runtimes, /api/session,
+// /api/onboarding/* and /signin are stubbed per scenario.
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const binary = join(root, "bin", "lunar");
+let passed = 0;
+const failures = [];
+function check(name, ok, detail = "") {
+  if (ok) { passed++; console.log(`  ok   ${name}`); } else { failures.push(name); console.log(`  FAIL ${name}${detail ? ` — ${detail}` : ""}`); }
+}
+function findChrome() {
+  const candidates = [process.env.CHROME_PATH];
+  for (const base of [join(homedir(), "Library/Caches/ms-playwright"), join(homedir(), ".cache/ms-playwright")]) {
+    if (!existsSync(base)) continue;
+    for (const dir of readdirSync(base).filter((d) => /^chromium-\d+$/.test(d)).sort().reverse()) {
+      for (const sub of ["chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium", "chrome-mac/Chromium.app/Contents/MacOS/Chromium", "chrome-linux/chrome"]) candidates.push(join(base, dir, sub));
+    }
+  }
+  candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+  const found = candidates.find((p) => p && existsSync(p));
+  if (!found) throw new Error("no Chromium found; set CHROME_PATH");
+  return found;
+}
+if (!existsSync(binary)) throw new Error("bin/lunar missing; run make build");
+const data = mkdtempSync(join(tmpdir(), "lunar-live-"));
+const child = spawn(binary, ["-addr", "127.0.0.1:0", "-data", data], { stdio: ["ignore", "pipe", "pipe"] });
+const base = await new Promise((ok, fail) => {
+  const timer = setTimeout(() => fail(new Error("lunar did not start")), 15000);
+  let out = "";
+  child.stdout.on("data", (d) => { out += d; const m = out.match(/https?:\/\/127\.0\.0\.1:\d+/); if (m) { clearTimeout(timer); ok(m[0]); } });
+  child.once("exit", () => fail(new Error("lunar exited")));
+});
+
+const NAMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
+const row = (id, auth, extra = {}) => ({
+  id, name: NAMES[id], executable: id,
+  install: { state: "installed", path: `/bin/${id}` },
+  version: { state: "supported", value: "9.9.9", floor: "1.0.0" },
+  auth: { state: auth },
+  models: { state: "not_probed" },
+  ...extra,
+});
+const missing = (id) => ({ id, name: NAMES[id], executable: id, install: { state: "missing" }, version: { state: "unavailable" }, auth: { state: "unknown" }, models: { state: "not_probed" } });
+const json = (route, body, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+
+// A stub of the runtime and onboarding APIs. `state` is mutated by scenarios.
+async function stub(page, state) {
+  state.log = [];
+  await page.route("**/api/session", (route) => json(route, { token: "t" }));
+  await page.route("**/api/runtimes", (route) => json(route, { runtimes: state.rows() }));
+  await page.route("**/api/runtimes/opencode/signin", (route) => state.signin ? json(route, state.signin()) : json(route, { error: "internal" }, 500));
+  await page.route("**/api/onboarding/runtimes/codex/models", async (route) => {
+    state.log.push("codex-models");
+    json(route, await state.codexModels());
+  });
+  await page.route("**/api/onboarding/*/start", async (route) => {
+    const action = route.request().postDataJSON().action;
+    state.log.push(`start:${action}`);
+    if (state.holdStart) await state.holdStart;
+    json(route, { flow: "f1", nonce: "n1", runtime: action.split(".")[0], done: false, event: state.first }, 201);
+  });
+  await page.route("**/api/onboarding/flows/f1", (route) => { state.log.push("poll"); json(route, state.status()); });
+  await page.route("**/api/onboarding/flows/f1/input", (route) => { state.log.push(`input:${route.request().postData()}`); state.onInput?.(); route.fulfill({ status: 204 }); });
+  await page.route("**/api/onboarding/flows/f1/cancel", (route) => { state.log.push(`cancel:${route.request().postData()}`); route.fulfill({ status: 204 }); });
+}
+
+let browser;
+try {
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  const open = async (state) => {
+    const page = await context.newPage();
+    page.on("pageerror", (e) => errors.push(String(e)));
+    await stub(page, state);
+    await page.goto(`${base}/`);
+    await page.locator("#board .matrix").waitFor();
+    return page;
+  };
+  const dialog = (page) => page.locator("dialog.settings[open]");
+  const sleep = (page, ms = 300) => page.waitForTimeout(ms);
+
+  console.log("\nClaude sign-in: manual authorization code");
+  {
+    let signedIn = false;
+    const state = {
+      rows: () => [row("claude", signedIn ? "signed_in" : "signed_out"), missing("codex"), missing("opencode")],
+      first: { kind: "input", label: "Authorization code", masked: true, url: "https://claude.ai/oauth/authorize?x=1" },
+      status: () => signedIn ? { flow: "f1", done: true, event: { kind: "success" } } : { flow: "f1", done: false, event: state.first },
+      onInput: () => { signedIn = true; },
+    };
+    const page = await open(state);
+    await dialog(page).waitFor();
+    await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+    await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+    const input = dialog(page).locator("input.login-input");
+    await input.waitFor();
+    check("masked code input is rendered", await input.getAttribute("type") === "password");
+    check("provider link is a clickable control", await dialog(page).getByRole("link", { name: "Open provider page" }).getAttribute("href") === "https://claude.ai/oauth/authorize?x=1");
+    check("other methods are hidden while a flow runs", await dialog(page).getByRole("button", { name: "Anthropic Console" }).count() === 0);
+    await input.fill("secret-code");
+    await dialog(page).getByRole("button", { name: "Submit" }).click();
+    await dialog(page).getByText("Ready").first().waitFor({ timeout: 8000 });
+    check("code reaches the flow with its nonce", state.log.includes('input:{"nonce":"n1","value":"secret-code"}'), state.log.join(" | "));
+    check("login resolves the blocking state to Ready", await dialog(page).locator('.runtime-row[data-id="claude"]').getByText("Ready").count() === 1);
+    await page.close();
+  }
+
+  console.log("\nCodex: other methods and cancel racing Start");
+  {
+    let release;
+    const state = {
+      rows: () => [missing("claude"), row("codex", "signed_out"), missing("opencode")],
+      first: { kind: "browser", url: "https://auth.openai.com/oauth/authorize?a=1" },
+      status: () => ({ flow: "f1", done: false, event: state.first }),
+      holdStart: new Promise((r) => { release = r; }),
+    };
+    const page = await open(state);
+    await dialog(page).waitFor();
+    await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
+    for (const label of ["Device code", "API key"]) {
+      check(`Codex offers ${label}`, await dialog(page).getByRole("button", { name: label }).count() === 1);
+    }
+    let popups = 0;
+    context.on("page", () => { popups++; });
+    const before = popups;
+    await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+    await page.waitForFunction(() => true);
+    await sleep(page, 150);
+    await dialog(page).getByRole("button", { name: "Cancel" }).click();
+    release();
+    await sleep(page, 1500);
+    check("a cancel POST with the nonce follows the late Start reply", state.log.includes('cancel:{"nonce":"n1"}'), state.log.join(" | "));
+    check("no flow poll after cancellation", !state.log.includes("poll"), state.log.join(" | "));
+    check("no provider popup after cancellation", popups === before);
+    check("Settings left the login panel", await dialog(page).getByRole("heading", { name: "Log in to Codex" }).count() === 0);
+    await page.close();
+  }
+
+  console.log("\nCodex: cancel while a status request is in flight");
+  {
+    let releasePoll;
+    const state = {
+      rows: () => [missing("claude"), row("codex", "signed_out"), missing("opencode")],
+      first: { kind: "browser", url: "https://auth.openai.com/oauth/authorize?a=1" },
+      status: () => ({ flow: "f1", done: false, event: { kind: "input", label: "Late question", question: "q9" } }),
+    };
+    const page = await open(state);
+    await page.unroute("**/api/onboarding/flows/f1");
+    const gate = new Promise((r) => { releasePoll = r; });
+    await page.route("**/api/onboarding/flows/f1", async (route) => { state.log.push("poll"); await gate; json(route, state.status()); });
+    await dialog(page).waitFor();
+    await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
+    await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+    await page.waitForFunction(() => document.querySelector("dialog.settings a[href^='https://auth.openai.com']"));
+    await page.waitForTimeout(1300);
+    await dialog(page).getByRole("button", { name: "Cancel" }).click();
+    releasePoll();
+    await sleep(page, 400);
+    check("cancel POST sent while polling", state.log.includes('cancel:{"nonce":"n1"}'));
+    check("late status event is dropped", await page.locator("input.login-input").count() === 0 && !(await dialog(page).textContent()).includes("Late question"));
+    await page.close();
+  }
+
+  console.log("\nOpenCode: provider choice and provider-aware readiness");
+  {
+    let signedIn = false;
+    const state = {
+      rows: () => [missing("claude"), missing("codex"), row("opencode", "signed_in")], // aggregate list says signed in
+      signin: () => signedIn
+        ? { signedIn: true, providers: [{ id: "a", name: "Acme" }], free: true, models: { groups: [{ provider: "a", name: "Acme", models: [{ key: "a/x", name: "Same" }, { key: "a/y", name: "Same" }] }], more: [] } }
+        : { signedIn: false, providers: [], free: true, models: { groups: [], more: [] } },
+      first: { kind: "choice", question: "q1", label: "Provider", choices: [{ action: "acme", label: "Acme" }, { action: "other", label: "Other" }] },
+      status: () => signedIn ? { flow: "f1", done: true, event: { kind: "success" } } : { flow: "f1", done: false, event: state.first },
+      onInput: () => { signedIn = true; },
+    };
+    const page = await open(state);
+    await dialog(page).waitFor();
+    const opencode = dialog(page).locator('.runtime-row[data-id="opencode"]');
+    check("free-only OpenCode is not Ready", await opencode.getByText("Signed out").count() === 1 && await opencode.getByText("Ready", { exact: true }).count() === 0);
+    check("blocked board auto-opens Settings", await dialog(page).getByText("Log in to a runtime to continue.").count() === 1);
+    await opencode.getByRole("button", { name: "Log in OpenCode" }).click();
+    await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+    await dialog(page).getByRole("button", { name: "Acme", exact: true }).click();
+    check("choice carries the nonce and question ID", state.log.includes('input:{"nonce":"n1","question":"q1","value":"acme"}'), state.log.join(" | "));
+    await opencode.getByText("Ready", { exact: true }).waitFor({ timeout: 8000 });
+    check("same-label models with distinct keys stay distinct", await opencode.locator("li.pill").count() === 2);
+    await page.close();
+  }
+
+  console.log("\nOpenCode: failed inspection is not signed out or Ready");
+  {
+    const state = { rows: () => [missing("claude"), missing("codex"), row("opencode", "signed_in")] };
+    const page = await open(state);
+    await dialog(page).waitFor();
+    const opencode = dialog(page).locator('.runtime-row[data-id="opencode"]');
+    check("failed inspection reads as a failed check", await opencode.getByText("Sign-in check failed").count() === 1);
+    await page.close();
+  }
+
+  console.log("\nModel catalogs: stale responses and explicit rechecks");
+  {
+    let version = "Old catalog";
+    const holds = [];
+    const state = {
+      rows: () => [missing("claude"), row("codex", "signed_in"), missing("opencode")],
+      codexModels: () => {
+        const name = version;
+        return new Promise((resolve) => { const done = () => resolve({ models: [{ id: name, name }] }); if (holds.length === 0 && state.hold) holds.push(done); else done(); });
+      },
+    };
+    const page = await open(state);
+    await page.getByRole("button", { name: "Settings" }).click();
+    const codex = dialog(page).locator('.runtime-row[data-id="codex"]');
+    await codex.getByText("Old catalog").waitFor();
+    version = "New catalog";
+    await dialog(page).getByRole("button", { name: "Check again" }).click();
+    await codex.getByText("New catalog").waitFor({ timeout: 5000 });
+    check("Check again rereads a catalog that changed without an auth change", true);
+    // An overtaken response must not be cached.
+    state.hold = true;
+    version = "Stale catalog";
+    await page.evaluate(() => window.dispatchEvent(new Event("focus"))); // held request
+    await sleep(page, 150);
+    version = "Newest catalog";
+    state.hold = false;
+    await dialog(page).getByRole("button", { name: "Check again" }).click();
+    await codex.getByText("Newest catalog").waitFor({ timeout: 5000 });
+    holds.shift()(); // release the stale response
+    await sleep(page, 200);
+    await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+    await sleep(page, 400);
+    check("a stale response never replaces the newer catalog", await codex.getByText("Newest catalog").count() === 1 && await codex.getByText("Stale catalog").count() === 0);
+    await page.close();
+  }
+
+  check("no page errors", errors.length === 0, errors.join("; "));
+} catch (error) {
+  failures.push("harness error");
+  console.log(`\nERROR ${error.stack ?? error}`);
+} finally {
+  await browser?.close().catch(() => {});
+  child.kill("SIGINT");
+  rmSync(data, { recursive: true, force: true });
+}
+console.log(`\n${passed} checks passed, ${failures.length} failed`);
+if (failures.length) { console.log(failures.map((f) => `  - ${f}`).join("\n")); process.exit(1); }
