@@ -52,7 +52,9 @@ export function fixtureSource(name) {
   window.__runtimes = {
     set: (next) => { current = next; },
     // hold() makes the next loads wait until release(), like slow probes.
-    hold: () => { gate = new Promise((resolve) => { window.__runtimes.release = () => { gate = null; resolve(); }; }); },
+    hold: () => { gate = new Promise((resolve, reject) => { window.__runtimes.release = () => { gate = null; resolve(); }; window.__runtimes.failHeld = () => { gate = null; reject(new Error("held load failed")); }; }); },
+    // pass() lets later loads through while loads already held stay pending.
+    pass: () => { gate = null; },
   };
   // ?hold starts with the first load held, like slow initial probes.
   if (new URLSearchParams(location.search).has("hold")) window.__runtimes.hold();

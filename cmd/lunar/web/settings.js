@@ -26,6 +26,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   let dialog = null;
   let content = null;
   let loginFor = null;
+  let loginName = "";
   let notice = "";
   const busy = new Set();
   const expanded = new Set();
@@ -46,16 +47,19 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     let events = dialogEvents;
     if (mode === "landing") landingEvents = events;
     let snapshot;
+    let failed = false;
     try {
       snapshot = await source.load();
-      loadFailed = false;
     } catch (error) {
       console.error(error);
-      loadFailed = true;
+      failed = true;
+    }
+    if (mine !== checks) return; // a newer check owns the result, success or failure
+    loadFailed = failed;
+    if (failed) {
       summary = classify(null);
       summary.state = "check_failed";
     }
-    if (mine !== checks) return; // a newer check owns the result
     // The landing decision survives a passive refresh that superseded it.
     let mayOpen = mode !== "passive";
     if (landingEvents !== null) {
@@ -85,6 +89,8 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   function paintBanner() {
     // The banner stays while Settings is open so its link survives for focus restoration.
     const show = needsAttention(summary);
+    // Hiding a focused banner would drop focus to the body; hand it to the opener.
+    if (!show && banner.contains(document.activeElement)) opener.focus({ preventScroll: true });
     banner.hidden = !show;
     // One persistent link; only the message changes, so focus is never dropped.
     if (show) {
@@ -173,13 +179,13 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   function loginPanel() {
     const row = summary.rows.find((r) => r.id === loginFor);
     const section = el("section", { "aria-labelledby": "login-title" });
-    const name = row?.name ?? loginFor;
+    const name = row?.name ?? loginName;
     section.append(
       el("h3", { id: "login-title", tabindex: "-1", "data-anchor": "", "data-focus": "anchor" }, `Log in to ${name}`),
       el("p", {}, `Sign in with ${name} in your browser, then come back here. Lunar checks again when you return.`),
-      el("p", { class: "settings-notice", role: "status" }, notice),
+      el("p", { class: "settings-notice", role: "status" }, notice || (loadFailed ? "Couldn’t check your runtimes. Go back to check again, or open sign-in to continue." : "")),
     );
-    const open = button("Open sign-in", { class: "primary", "data-focus": "login-open" }, () => runAction(row, "loginStart"));
+    const open = button("Open sign-in", { class: "primary", "data-focus": "login-open" }, () => runAction({ id: loginFor, name }, "loginStart"));
     if (busy.has(loginFor)) open.disabled = true;
     section.append(el("div", { class: "actions" },
       button("Back", { "data-focus": "login-back" }, () => leaveLogin(false)),
@@ -201,6 +207,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   async function runAction(row, kind) {
     if (kind === "login") {
       loginFor = row.id;
+      loginName = row.name;
       notice = "";
       paint();
       content.querySelector("[data-anchor]")?.focus({ preventScroll: true });
@@ -250,7 +257,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       notice = "";
       paintBanner();
       // The board underneath was never touched, so only focus needs restoring.
-      (returnTo.isConnected ? returnTo : opener).focus({ preventScroll: true });
+      (returnTo.isConnected && !returnTo.closest("[hidden]") ? returnTo : opener).focus({ preventScroll: true });
     });
     document.body.append(dialog);
     paintBanner();

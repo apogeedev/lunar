@@ -205,6 +205,55 @@ try {
   check("login panel gives way to the Ready row", await dialog(page).getByText("Log in to Claude Code").count() === 0 && await page.evaluate(() => document.activeElement?.dataset.id) === "claude");
   await page.close();
 
+  // Round 3: banner removal, failed refresh during login, out-of-order failure.
+  page = await context.newPage();
+  await page.clock.install();
+  await page.goto(`${base}/?runtimes=oneHealthyOneUnhealthy`);
+  await page.locator("#attention:not([hidden])").waitFor();
+  await page.locator("#attention").getByRole("link", { name: "Review runtimes" }).focus();
+  await page.evaluate(() => window.__runtimes.set("allReady"));
+  await page.clock.fastForward(31000);
+  await page.waitForTimeout(100);
+  check("resolving a focused banner moves focus to Settings", await page.locator("#attention").isHidden() && (await focused(page)) === "settings-open");
+  await page.evaluate(() => window.__runtimes.set("oneHealthyOneUnhealthy"));
+  await page.clock.fastForward(31000);
+  await page.waitForTimeout(100);
+  await page.locator("#attention").getByRole("link", { name: "Review runtimes" }).focus();
+  await page.keyboard.press("Enter");
+  await dialog(page).waitFor();
+  await page.evaluate(() => window.__runtimes.set("allReady"));
+  await page.clock.fastForward(31000);
+  await page.waitForTimeout(100);
+  await page.keyboard.press("Escape");
+  check("hidden opener falls back to Settings on close", (await focused(page)) === "settings-open");
+  await page.close();
+
+  page = await open("zeroLoggedIn");
+  await dialog(page).waitFor();
+  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await page.evaluate(() => { window.__runtimes.set("nonexistent"); window.dispatchEvent(new Event("focus")); });
+  await settle(page);
+  check("failed refresh keeps the login panel identity", await dialog(page).getByRole("heading", { name: "Log in to Claude Code" }).count() === 1);
+  await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+  await settle(page);
+  check("Open sign-in still calls the action after a failed refresh", JSON.stringify(await page.evaluate(() => window.__runtimeCalls)) === JSON.stringify([{ kind: "login", id: "claude" }]) && await dialog(page).getByRole("button", { name: "Back" }).count() === 1);
+  await page.close();
+
+  page = await browser.newPage();
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(`${base}/?runtimes=allReady&hold`);
+  await page.locator("#board .matrix").waitFor();
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.evaluate(() => window.__runtimes.pass());
+  await dialog(page).getByRole("button", { name: "Check again" }).click();
+  await settle(page);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => window.__runtimes.failHeld());
+  await settle(page);
+  await page.getByRole("button", { name: "Settings" }).click();
+  check("older failure does not overwrite a newer Ready snapshot", await dialog(page).getByText("Couldn’t check your runtimes").count() === 0 && await dialog(page).getByText("Ready").count() === 3);
+  await page.close();
+
   console.log("\nMissing optional and ready");
   page = await open("missingOptional");
   await settle(page);
