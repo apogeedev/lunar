@@ -204,6 +204,9 @@ const LOGIN_METHODS = {
 const loginMethods = (id) => LOGIN_METHODS[id] ?? [];
 const POLL_MISSES = 5; // consecutive failed status reads before a sign-in is abandoned
 const logins = new Map(); // runtime id -> the one active attempt
+const stranded = new Map(); // runtime id -> an attempt whose cancel was never acknowledged
+const CANCEL_TRIES = 3;
+const CANCEL_RETRY_MS = 300;
 
 // Starts a sign-in and resolves once the flow ends; each new question or link is
 // handed to onEvent. The attempt is registered before the first await so a
@@ -216,7 +219,12 @@ async function login(id, { action, onEvent } = {}) {
     throw failure("terminal_login", "Log in to this runtime with its own command in a terminal, then choose Check again.");
   }
   if (logins.has(id)) throw failure("conflict", "A sign-in is already in progress for this runtime.");
-  const attempt = { flow: null, nonce: null, cancelled: false, event: null };
+  // A flow whose cancellation never got through still holds the runtime.
+  if (stranded.has(id) && !(await sendCancel(stranded.get(id)))) {
+    throw failure("conflict", "The previous sign-in couldn’t be cancelled yet. Try again in a moment.");
+  }
+  if (logins.has(id)) throw failure("conflict", "A sign-in is already in progress for this runtime.");
+  const attempt = { id, flow: null, nonce: null, cancelled: false, event: null };
   attempt.finished = new Promise((resolve) => { attempt.finish = resolve; });
   logins.set(id, attempt);
   const cancelled = () => failure("cancelled");
@@ -280,8 +288,23 @@ async function login(id, { action, onEvent } = {}) {
   }
 }
 
-function sendCancel(attempt) {
-  return post(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}/cancel`, { nonce: attempt.nonce }).catch(console.error);
+// Cancels the server-side flow, retrying transient failures. Only an
+// acknowledgement (or the server saying the flow no longer exists) releases it;
+// otherwise the attempt is kept in `stranded` so a later Cancel or Start retries.
+async function sendCancel(attempt) {
+  for (let tries = 0; tries < CANCEL_TRIES; tries++) {
+    if (tries) await sleep(CANCEL_RETRY_MS);
+    try {
+      await post(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}/cancel`, { nonce: attempt.nonce });
+      stranded.delete(attempt.id);
+      return true;
+    } catch (error) {
+      if (/: (404|410)$/.test(error.message)) { stranded.delete(attempt.id); return true; }
+      console.error(error);
+    }
+  }
+  stranded.set(attempt.id, attempt);
+  return false;
 }
 
 // Answers the question the flow is waiting on: a choice's action or a typed
@@ -300,7 +323,10 @@ async function answerLogin(id, value) {
 // start yet, and resolves once the attempt has ended.
 async function cancelLogin(id) {
   const attempt = logins.get(id);
-  if (!attempt) return;
+  if (!attempt) {
+    if (stranded.has(id)) await sendCancel(stranded.get(id));
+    return;
+  }
   attempt.cancelled = true;
   if (attempt.flow) await sendCancel(attempt);
   await attempt.finished;

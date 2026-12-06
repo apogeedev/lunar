@@ -82,7 +82,10 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     // signed out. An accepted snapshot that says otherwise (now configured, or
     // outdated, missing...) ends the panel and shows the row, with its action.
     const loginRow = !failed && loginFor && summary.rows.find((r) => r.id === loginFor);
-    if (loginRow && loginRow.state !== "signed_out") {
+    // A failed, timed-out or inconclusive check cannot show the flow is obsolete:
+    // the panel (and its draft and focus) stays and the flow reports its own end.
+    const inconclusive = ["signed_out", "auth_failed", "auth_timeout", "auth_unknown", "version_unknown"];
+    if (loginRow && !inconclusive.includes(loginRow.state)) {
       const id = loginFor;
       abandonLogin(); // the snapshot ended the panel; cancel its flow if one runs
       notice = "";

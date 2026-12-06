@@ -87,12 +87,7 @@ func ResolveChannel(path string) Channel {
 // GuidanceFor is the fixed instruction for updating a runtime by hand, naming
 // the owning package manager when the installation reveals it.
 func GuidanceFor(id string, path string, stillOutdated bool) string {
-	name := id
-	for _, sp := range Registry() {
-		if sp.ID == id {
-			name = sp.Name
-		}
-	}
+	name := runtimeName(id)
 	lead := name + " could not update itself."
 	if selfUpdaterSkipped(ResolveChannel(path)) {
 		lead = name + " is managed by a package manager, so Lunar did not run its updater."
@@ -100,6 +95,25 @@ func GuidanceFor(id string, path string, stillOutdated bool) string {
 	if stillOutdated {
 		lead = name + " was updated but is still below the supported version."
 	}
+	return guidance(id, path, lead, stillOutdated)
+}
+
+// FailedUpgradeGuidance is the instruction after an upgrade command that was
+// run and did not complete, so it never claims the updater was skipped.
+func FailedUpgradeGuidance(id string, path string) string {
+	return guidance(id, path, runtimeName(id)+"’s upgrade ran but did not complete.", false)
+}
+
+func runtimeName(id string) string {
+	for _, sp := range Registry() {
+		if sp.ID == id {
+			return sp.Name
+		}
+	}
+	return id
+}
+
+func guidance(id string, path string, lead string, stillOutdated bool) string {
 	pkg := packages[id]
 	switch ch := ResolveChannel(path); ch {
 	case ChannelBrew:

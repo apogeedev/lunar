@@ -61,7 +61,12 @@ func updateRuntime(ctx context.Context, id string, opts runtimes.Options, flows 
 	case st.Event.Kind == onboarding.EventSuccess:
 	default:
 		res.State = runtimes.UpdateManual
-		res.Guidance = runtimes.GuidanceFor(id, row.Install.Path, false)
+		// An unsupported install never ran a command; anything else did.
+		if st.Event.Reason == "unsupported_install" {
+			res.Guidance = runtimes.GuidanceFor(id, row.Install.Path, false)
+		} else {
+			res.Guidance = runtimes.FailedUpgradeGuidance(id, row.Install.Path)
+		}
 	}
 	return res, nil
 }

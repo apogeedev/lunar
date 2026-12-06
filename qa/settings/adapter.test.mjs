@@ -88,3 +88,48 @@ test("a failed status read keeps the sign-in recoverable", async () => {
   assert.equal(await secondSettled, "cancelled");
   assert.equal(starts, 2);
 });
+
+// A cancel the server never acknowledged must not strand the flow: it is
+// retried, stays cancellable, and the runtime can start again afterwards.
+test("a failed cancel is retried and never strands the flow", async () => {
+  const cancels = [];
+  let failCancels = 6; // two full rounds of retries
+  let flowActive = false;
+  let starts = 0;
+  globalThis.window = { open() {} };
+  globalThis.fetch = async (path, options = {}) => {
+    const body = (value, status = 200) => ({ ok: status < 400, status, json: async () => value });
+    if (path === "/api/session") return body({ token: "t" });
+    if (path === "/api/onboarding/claude/start") {
+      if (flowActive) return body({ error: "conflict" }, 409);
+      flowActive = true;
+      starts++;
+      return body({ flow: `g${starts}`, nonce: `m${starts}`, event: { kind: "input", question: "q", label: "Code", masked: true } });
+    }
+    if (path.endsWith("/cancel")) {
+      cancels.push(JSON.parse(options.body));
+      if (failCancels-- > 0) return body({ error: "unavailable" }, 503);
+      flowActive = false;
+      return body({});
+    }
+    if (path.startsWith("/api/onboarding/flows/")) return body({ flow: "g1", event: { kind: "input", question: "q", label: "Code", masked: true } });
+    throw new Error(`unexpected ${path}`);
+  };
+  const { runtimeActions } = await import("../../cmd/lunar/web/adapter.js");
+  const first = runtimeActions.login("claude", { action: "claude.subscription" }).then(() => "done", (e) => e.code);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await runtimeActions.cancelLogin("claude"); // all three tries fail
+  assert.equal(await first, "cancelled");
+  assert.equal(cancels.length, 3);
+  // Start is refused while the cancel is still unacknowledged (tries 4-6 fail).
+  const refused = await runtimeActions.login("claude", { action: "claude.subscription" }).then(() => "started", (e) => e.code);
+  assert.equal(refused, "conflict");
+  await runtimeActions.cancelLogin("claude"); // explicit Cancel retries the stranded flow
+  assert.equal(flowActive, false);
+  assert.ok(cancels.every((c) => c.nonce === "m1"));
+  const again = runtimeActions.login("claude", { action: "claude.subscription" }).then(() => "done", (e) => e.code);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await runtimeActions.cancelLogin("claude");
+  assert.equal(await again, "cancelled");
+  assert.equal(starts, 2);
+});

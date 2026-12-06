@@ -134,7 +134,8 @@ func TestUpdateEndpointOpenCodeManagedUpgrade(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			real := filepath.Join(t.TempDir(), "Cellar/opencode/1.0.0/bin")
 			os.MkdirAll(real, 0o755)
-			script := "#!/bin/sh\ncase \"$1\" in --version) echo 1.0.0;; upgrade) " + tc.upgrade + ";; esac\n"
+			marker := filepath.Join(t.TempDir(), "ran")
+			script := "#!/bin/sh\ncase \"$1\" in --version) echo 1.0.0;; upgrade) touch " + marker + "; " + tc.upgrade + ";; esac\n"
 			os.WriteFile(filepath.Join(real, "opencode"), []byte(script), 0o755)
 			h, bin := updateHandler(t, map[string]string{
 				"codex": `case "$1" in --version) echo "codex 0.200.0";; login) echo "Logged in using ChatGPT";; esac`,
@@ -148,8 +149,12 @@ func TestUpdateEndpointOpenCodeManagedUpgrade(t *testing.T) {
 			if res.State != tc.state || !strings.Contains(res.Guidance, "brew upgrade opencode") || res.Row.Install.State != runtimes.Installed {
 				t.Fatalf("%s", rec.Body)
 			}
-			if tc.state == runtimes.UpdateManual && strings.Contains(res.Guidance, "was updated") {
-				t.Fatalf("failure reported as completed: %s", res.Guidance)
+			if _, err := os.Stat(marker); err != nil {
+				t.Fatalf("the managed upgrade command did not run: %v", err)
+			}
+			if tc.state == runtimes.UpdateManual && (strings.Contains(res.Guidance, "was updated") ||
+				strings.Contains(res.Guidance, "did not run") || !strings.Contains(res.Guidance, "did not complete")) {
+				t.Fatalf("failure not reported as an attempted, failed upgrade: %s", res.Guidance)
 			}
 			get := httptest.NewRecorder()
 			h.ServeHTTP(get, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/runtimes", nil))

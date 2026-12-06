@@ -170,6 +170,44 @@ try {
     await page.close();
   }
 
+  console.log("\nOpenCode: a failed check on provider return keeps the sign-in");
+  {
+    let signedIn = false;
+    let broken = false;
+    const ok = () => signedIn
+      ? { signedIn: true, providers: [{ id: "a", name: "Acme" }], free: false, models: { groups: [{ provider: "a", name: "Acme", models: [{ key: "a/x", name: "X" }] }], more: [] } }
+      : { signedIn: false, providers: [], free: true, models: { groups: [], more: [] } };
+    const input = { kind: "input", question: "q1", label: "Authorization code", masked: true };
+    const state = {
+      rows: () => [missing("claude"), missing("codex"), row("opencode", "signed_in")],
+      signin: () => ok(),
+      first: input,
+      status: () => signedIn ? { flow: "f1", done: true, event: { kind: "success" } } : { flow: "f1", done: false, event: input },
+      onInput: () => { signedIn = true; },
+    };
+    const page = await open(state);
+    await dialog(page).waitFor();
+    const opencode = dialog(page).locator('.runtime-row[data-id="opencode"]');
+    await opencode.getByRole("button", { name: "Log in OpenCode" }).click();
+    await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+    const code = dialog(page).locator("input.login-input");
+    await code.waitFor();
+    await code.fill("draft-code");
+    broken = true;
+    await page.unroute("**/api/runtimes/opencode/signin");
+    await page.route("**/api/runtimes/opencode/signin", (route) => broken ? json(route, { error: "internal" }, 500) : json(route, ok()));
+    await page.evaluate(() => window.dispatchEvent(new Event("focus"))); // return from the provider
+    await sleep(page, 800);
+    check("input and draft survive a failed check", await code.count() === 1 && await code.inputValue() === "draft-code");
+    check("the input keeps focus", await code.evaluate((el) => el === document.activeElement));
+    check("no cancel was sent", !state.log.some((l) => l.startsWith("cancel")), state.log.join(" | "));
+    broken = false;
+    await code.press("Enter");
+    check("the same question is then submitted", state.log.some((l) => l.startsWith("input:") && l.includes('"question":"q1"') && l.includes("draft-code")), state.log.join(" | "));
+    await opencode.getByText("Ready", { exact: true }).waitFor({ timeout: 8000 });
+    await page.close();
+  }
+
   console.log("\nOpenCode: provider choice and provider-aware readiness");
   {
     let signedIn = false;
