@@ -11,3 +11,4 @@
 
 # Build output
 /bin/
+/qa/smoke/node_modules/
