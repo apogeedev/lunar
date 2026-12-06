@@ -250,6 +250,36 @@ func TestLoginCodeOAuthUsesMaskedCodeAndRejectsWrongCode(t *testing.T) {
 	}
 }
 
+func TestLoginOpenAIStandardAPIMethodUsesPutNotTerminal(t *testing.T) {
+	p := newProfile(t)
+	c := controller(t, p, onboarding.Options{})
+	st := start(t, c)
+	answer(t, c, st, onboarding.EventChoice, "openai")
+	mc := waitFor(t, c, st.Flow, kind(onboarding.EventChoice))
+	if len(mc.Event.Choices) != 3 || mc.Event.Choices[2].Label != "Manually enter API Key" {
+		t.Fatalf("%+v", mc.Event.Choices)
+	}
+	answer(t, c, st, onboarding.EventChoice, "2")
+	in := waitFor(t, c, st.Flow, kind(onboarding.EventInput))
+	if !in.Event.Masked || !strings.Contains(in.Event.Label, "OpenAI") {
+		t.Fatalf("%+v", in.Event)
+	}
+	reply(c, st, synthetic)
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+	if done.Event.Kind != onboarding.EventSuccess {
+		t.Fatalf("%+v", done)
+	}
+	auth, _ := os.ReadFile(filepath.Join(p.data, "opencode", "auth.json"))
+	if !strings.Contains(string(auth), `"openai"`) {
+		t.Fatalf("PUT did not store the key: %s", auth)
+	}
+	// The terminal adapter was never started.
+	if obs, _ := os.ReadFile(filepath.Join(p.state, "terminal")); len(obs) != 0 {
+		t.Fatalf("terminal used: %q", obs)
+	}
+	reaped(t, p)
+}
+
 func TestLoginAPIKeyIsKeyedToChosenProviderAndNeverLeaks(t *testing.T) {
 	p := newProfile(t)
 	c := controller(t, p, onboarding.Options{})
@@ -599,7 +629,7 @@ func (h stubHandle) Ask(ctx context.Context, ev onboarding.Event) (string, error
 
 func regionMethod() Method {
 	return Method{Type: "api", Label: "x", Prompts: []Prompt{{Type: "select", Key: "region", Message: "Region",
-		Options: []Option{{Label: "US", Value: "us"}, {Label: "US Government", Value: "gov"}}}}}
+		Options: []Option{{Label: "US", Value: "us"}, {Label: "US Government", Value: "gov", Hint: "federal"}}}}}
 }
 
 func TestTerminalSelectNeedsOneExactLabelMatch(t *testing.T) {
@@ -625,14 +655,33 @@ func TestTerminalSelectNeedsOneExactLabelMatch(t *testing.T) {
 
 func TestTerminalAmbiguousSelectStops(t *testing.T) {
 	m := regionMethod()
-	pr := &screenPrompt{message: "Region", options: []screenOption{{"US", "", true}, {"US", "second", false}}}
+	pr := &screenPrompt{message: "Region", options: []screenOption{{"US", true}, {"US", false}}}
 	_, err := answerPrompt(context.Background(), stubHandle{}, "acme", m, map[string]string{"region": "us"}, map[string]bool{}, new(bool), pr, "Acme")
 	var se *onboarding.StepError
 	if !errors.As(err, &se) || se.Reason != "unsupported_step" {
 		t.Fatalf("ambiguous select: %v", err)
 	}
-	if l, h := parseOption("US Government (federal)"); l != "US Government" || h != "federal" {
-		t.Fatalf("%q %q", l, h)
+}
+
+func TestTerminalSelectKeepsLiteralParentheses(t *testing.T) {
+	m := Method{Type: "api", Label: "x", Prompts: []Prompt{{Type: "select", Key: "region", Message: "Region",
+		Options: []Option{{Label: "US", Value: "us"}, {Label: "US (Government)", Value: "gov"}, {Label: "EU", Value: "eu", Hint: "Frankfurt"}}}}}
+	pr := &screenPrompt{message: "Region", options: []screenOption{{"US", true}, {"US (Government)", false}, {"EU (Frankfurt)", false}}}
+	for value, want := range map[string]string{"us": "\r", "gov": keyDown + "\r", "eu": keyDown + keyDown + "\r"} {
+		got, err := answerPrompt(context.Background(), stubHandle{}, "acme", m, map[string]string{"region": value}, map[string]bool{}, new(bool), pr, "Acme")
+		if err != nil || got != want {
+			t.Fatalf("%s: %q %v", value, got, err)
+		}
+	}
+	// A declared "US" with hint "Government" renders exactly like the
+	// parenthesized label, so the two cannot be told apart.
+	amb := Method{Type: "api", Label: "x", Prompts: []Prompt{{Type: "select", Key: "region", Message: "Region",
+		Options: []Option{{Label: "US", Value: "a", Hint: "Government"}, {Label: "US (Government)", Value: "b"}}}}}
+	_, err := answerPrompt(context.Background(), stubHandle{}, "acme", amb, map[string]string{"region": "a"}, map[string]bool{}, new(bool),
+		&screenPrompt{message: "Region", options: []screenOption{{"US (Government)", true}}}, "Acme")
+	var se *onboarding.StepError
+	if !errors.As(err, &se) || se.Reason != "unsupported_step" {
+		t.Fatalf("identical rendering: %v", err)
 	}
 }
 

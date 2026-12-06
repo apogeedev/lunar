@@ -44,21 +44,19 @@ type screenPrompt struct {
 }
 
 type screenOption struct {
-	label  string // the option's own label, without its hint
-	hint   string
+	text   string // the rendered line, literal parentheses included
 	active bool
 }
 
-// parseOption splits "Label (hint)" so a hint can never be matched as, or
-// alter, the label.
-func parseOption(t string) (label, hint string) {
-	t = strings.TrimSpace(t)
-	if strings.HasSuffix(t, ")") {
-		if i := strings.LastIndex(t, " ("); i > 0 {
-			return strings.TrimSpace(t[:i]), strings.TrimSpace(t[i+2 : len(t)-1])
-		}
+// rendered is how a declared option appears in the terminal: its label, plus
+// its hint in parentheses when it has one. Matching whole rendered lines
+// against declared labels and hints keeps a label that itself ends in
+// parentheses from being mistaken for a hint.
+func rendered(o Option) string {
+	if o.Hint != "" {
+		return o.Label + " (" + o.Hint + ")"
 	}
-	return t, ""
+	return o.Label
 }
 
 // plainAnswer reports whether a value is safe to type into the terminal:
@@ -96,11 +94,9 @@ func activePrompt(clean string) *screenPrompt {
 		t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "│"))
 		switch {
 		case strings.HasPrefix(t, "●"):
-			l, h := parseOption(strings.TrimPrefix(t, "●"))
-			p.options = append(p.options, screenOption{l, h, true})
+			p.options = append(p.options, screenOption{strings.TrimSpace(strings.TrimPrefix(t, "●")), true})
 		case strings.HasPrefix(t, "○"):
-			l, h := parseOption(strings.TrimPrefix(t, "○"))
-			p.options = append(p.options, screenOption{l, h, false})
+			p.options = append(p.options, screenOption{strings.TrimSpace(strings.TrimPrefix(t, "○")), false})
 		}
 	}
 	return p
@@ -270,17 +266,26 @@ func answerPrompt(ctx context.Context, h onboarding.Handle, provider string, m M
 				cur = i
 			}
 		}
-		label := ""
-		for _, d := range d.Options {
-			if d.Value == v {
-				label = d.Label
+		var chosen *Option
+		for i := range d.Options {
+			if d.Options[i].Value == v {
+				chosen = &d.Options[i]
 			}
 		}
 		matches := 0
-		for i, o := range p.options {
-			if label != "" && norm(o.label) == norm(label) {
-				want = i
-				matches++
+		if chosen != nil {
+			target := norm(rendered(*chosen))
+			// Another declared option rendering identically cannot be told apart.
+			for i := range d.Options {
+				if &d.Options[i] != chosen && norm(rendered(d.Options[i])) == target {
+					matches++
+				}
+			}
+			for i, o := range p.options {
+				if norm(o.text) == target {
+					want = i
+					matches++
+				}
 			}
 		}
 		if matches > 1 {

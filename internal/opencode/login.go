@@ -171,9 +171,23 @@ func chooseProvider(ctx context.Context, h onboarding.Handle, prov Providers, me
 // API-key method when it advertises none.
 func methodsFor(id string, advertised map[string][]Method) []Method {
 	if ms := advertised[id]; len(ms) > 0 {
-		return ms
+		out := make([]Method, len(ms))
+		copy(out, ms)
+		for i := range out {
+			out[i].standard = out[i].standard || standardAPIMethod(id, out[i])
+		}
+		return out
 	}
 	return []Method{{Type: "api", Label: "API key", standard: true}}
+}
+
+// standardAPIMethod recognizes the one advertised API-key method known to be
+// a plain key entry: OpenAI's "Manually enter API Key" (on 1.19.6 the CLI goes
+// straight to the key prompt, with no extra fields or exchange). Every other
+// advertised API method, including exchange methods that declare no fields,
+// is plugin-specific and stays on the private terminal path.
+func standardAPIMethod(provider string, m Method) bool {
+	return provider == "openai" && m.Type == "api" && len(m.Prompts) == 0 && norm(m.Label) == "manually enter api key"
 }
 
 // apiKey stores a standard API key through the loopback server.

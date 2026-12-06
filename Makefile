@@ -13,9 +13,11 @@ test:
 	go test ./...
 
 # Unattended discovery check against the real PATH; fails if a supported CLI
-# is missing or below its version floor. Uses an empty HOME: no credentials.
+# is missing or below its version floor, then starts the installed codex
+# app-server and decodes its bundled model catalog. Uses an empty HOME and
+# CODEX_HOME: no credentials, browser consent, model requests or quota.
 integration:
-	go test -count=1 -tags integration -run Integration -v ./internal/runtimes ./internal/opencode
+	go test -count=1 -tags integration -run Integration -v ./internal/runtimes ./internal/codexrpc ./internal/opencode
 
 # Browser smoke test of the packaged binary with a temporary data root.
 smoke: build

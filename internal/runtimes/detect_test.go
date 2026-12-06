@@ -376,3 +376,77 @@ func TestModelProbeExplicitEmptyCatalog(t *testing.T) {
 		t.Fatalf("models %+v", r.Models)
 	}
 }
+
+func TestCodexAuthMethodIsWhitelisted(t *testing.T) {
+	for _, tc := range []struct{ out, want string }{
+		{"Logged in using ChatGPT", "chatgpt"},
+		{"Logged in using an API key - sk-***", "apikey"},
+		{"API key configured - sk-***", "apikey"},
+		{"Logged in using something else", ""},
+	} {
+		dir := t.TempDir()
+		fake(t, dir, "codex", `case "$1" in --version) echo "0.174.0" ;; login) echo '`+tc.out+`' ;; esac`)
+		r := row(t, Detect(context.Background(), Options{Path: dir, Timeout: 2 * time.Second, Only: []string{"codex"}}), "codex")
+		if r.Auth.State != AuthSignedIn || r.Auth.Method != tc.want {
+			t.Errorf("%q: state %s method %q, want %q", tc.out, r.Auth.State, r.Auth.Method, tc.want)
+		}
+	}
+	dir := t.TempDir()
+	fake(t, dir, "codex", `case "$1" in --version) echo "0.174.0" ;; login) echo "Not logged in"; exit 1 ;; esac`)
+	snap := Detect(context.Background(), Options{Path: dir, Timeout: 2 * time.Second, Only: []string{"codex"}})
+	if len(snap.Runtimes) != 1 || snap.Runtimes[0].Auth.State != AuthSignedOut || snap.Runtimes[0].Auth.Method != "" {
+		t.Fatalf("%+v", snap)
+	}
+}
+
+func TestUpdateRunsOnlyAllowlistedCommandAndReprobes(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "log")
+	state := filepath.Join(dir, "ver")
+	os.WriteFile(state, []byte("0.173.0"), 0o600)
+	fake(t, dir, "codex", `echo "$@" >> `+log+`
+case "$1" in
+--version) /bin/cat `+state+` ;;
+update) echo "0.175.0" > `+state+` ;;
+login) echo "Logged in using ChatGPT" ;;
+esac`)
+	res := Update(context.Background(), "codex", Options{Path: dir, Timeout: 2 * time.Second})
+	if res.State != Updated || res.Row.Version.State != VersionSupported || res.Row.Version.Value != "0.175.0" || res.Guidance != "" {
+		t.Fatalf("%+v", res)
+	}
+	b, _ := os.ReadFile(log)
+	for _, line := range strings.Fields(strings.ReplaceAll(string(b), " ", "_")) {
+		switch line {
+		case "update", "--version", "login_status":
+		default:
+			t.Fatalf("unexpected invocation %q in:\n%s", line, b)
+		}
+	}
+	if !strings.Contains(string(b), "update\n") {
+		t.Fatalf("update not run:\n%s", b)
+	}
+}
+
+func TestUpdateFailureGivesManualGuidanceAndKeepsAuth(t *testing.T) {
+	dir := t.TempDir()
+	fake(t, dir, "codex", `case "$1" in --version) echo "0.173.0" ;; update) echo "EACCES /usr/lib"; exit 1 ;; login) echo "Logged in using ChatGPT" ;; esac`)
+	res := Update(context.Background(), "codex", Options{Path: dir, Timeout: 2 * time.Second})
+	if res.State != UpdateManual || !strings.Contains(res.Guidance, "package manager") || strings.Contains(res.Guidance, "EACCES") {
+		t.Fatalf("%+v", res)
+	}
+	if res.Row.Version.State != VersionOutdated || res.Row.Auth.State != AuthSignedIn {
+		t.Fatalf("row after failed update: %+v", res.Row)
+	}
+}
+
+func TestUpdateUnsupportedAndMissing(t *testing.T) {
+	if r := Update(context.Background(), "claude", Options{Path: t.TempDir()}); r.State != UpdateUnsupported {
+		t.Fatalf("%+v", r)
+	}
+	if r := Update(context.Background(), "nope", Options{Path: t.TempDir()}); r.State != UpdateUnsupported {
+		t.Fatalf("%+v", r)
+	}
+	if r := Update(context.Background(), "codex", Options{Path: t.TempDir(), Timeout: time.Second}); r.State != UpdateNotInstalled {
+		t.Fatalf("%+v", r)
+	}
+}
