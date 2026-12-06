@@ -10,6 +10,7 @@ import (
 
 	"lunar/internal/board"
 	"lunar/internal/onboarding"
+	"lunar/internal/opencode"
 	"lunar/internal/runtimes"
 )
 
@@ -18,6 +19,15 @@ const sessionHeader = "X-Lunar-Session"
 // newOnboarding builds the flow controller that probes the real runtimes.
 func newOnboarding(opts runtimes.Options) *onboarding.Controller {
 	return onboarding.New(onboarding.Options{
+		Drivers: map[string]onboarding.Driver{
+			"opencode.login":   opencode.Login(opts.Env),
+			"opencode.upgrade": opencode.Upgrade(opts.Env),
+		},
+		Inspectors: map[string]func(context.Context, string) (any, error){
+			"opencode": func(ctx context.Context, path string) (any, error) {
+				return opencode.Inspect(ctx, opencode.Env{Path: path, Env: opts.Env})
+			},
+		},
 		Ready: func(ctx context.Context, id string) onboarding.Readiness {
 			for _, row := range runtimes.Detect(ctx, opts).Runtimes {
 				if row.ID == id {
@@ -81,6 +91,15 @@ func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller) {
 		if r.Context().Err() != nil || !deliverJSON(w, http.StatusCreated, st) {
 			_ = flows.Cancel(st.Flow, st.Nonce)
 		}
+	}))
+	// Detailed provider-aware sign-in state and provider-scoped models.
+	mux.HandleFunc("GET /api/runtimes/{runtime}/signin", guarded(func(w http.ResponseWriter, r *http.Request) {
+		st, err := flows.Inspect(r.Context(), r.PathValue("runtime"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
 	}))
 	mux.HandleFunc("GET /api/onboarding/flows/{flow}", guarded(func(w http.ResponseWriter, r *http.Request) {
 		st, err := flows.Status(r.PathValue("flow"))

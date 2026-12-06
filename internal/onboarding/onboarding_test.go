@@ -234,18 +234,15 @@ func TestClaudeCodeRejectedBeforePrompt(t *testing.T) {
 	}
 }
 
-func TestOpenCodeIsNotOfferedOrLaunchable(t *testing.T) {
+func TestManagedActionWithoutDriverFailsToStart(t *testing.T) {
 	c, _ := fakeCLI(t, "", nil, Options{})
-	if _, err := c.Start(context.Background(), "opencode", ""); err != ErrUnknownAction {
-		t.Fatalf("offered: %v", err)
+	st, err := c.Start(context.Background(), "opencode", "opencode.login")
+	if err != nil || !st.Done || st.Event.Kind != EventFailure {
+		t.Fatalf("%+v %v", st, err)
 	}
-	if _, err := c.Start(context.Background(), "opencode", "opencode.login"); err != ErrUnknownAction {
-		t.Fatalf("launched: %v", err)
-	}
-	for _, a := range Actions() {
-		if a.Runtime == "opencode" {
-			t.Fatalf("allowlisted: %+v", a)
-		}
+	// The slot is free again.
+	if _, err := c.Start(context.Background(), "opencode", ""); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -211,3 +211,26 @@ func sessionToken(t *testing.T, h http.Handler) string {
 	}
 	return s.Token
 }
+
+func TestSignInStatusNeedsSessionAndInstalledRuntime(t *testing.T) {
+	h := onboardingHandler(t)
+	get := func(path, token string) int {
+		req := httptest.NewRequest("GET", "http://127.0.0.1:7420"+path, nil)
+		if token != "" {
+			req.Header.Set(sessionHeader, token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := get("/api/runtimes/opencode/signin", ""); code != http.StatusForbidden {
+		t.Fatalf("no session: %d", code)
+	}
+	tok := sessionToken(t, h)
+	if code := get("/api/runtimes/opencode/signin", tok); code != http.StatusConflict { // not installed here
+		t.Fatalf("missing runtime: %d", code)
+	}
+	if code := get("/api/runtimes/codex/signin", tok); code != http.StatusNotFound { // no inspector
+		t.Fatalf("no inspector: %d", code)
+	}
+}

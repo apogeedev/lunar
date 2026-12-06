@@ -188,6 +188,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusNotFound, "not_found"
 	case errors.Is(err, onboarding.ErrBadNonce):
 		status, code = http.StatusForbidden, "wrong_attempt"
+	case errors.Is(err, onboarding.ErrNotReady):
+		status, code = http.StatusConflict, "not_ready"
 	case errors.Is(err, onboarding.ErrBusy), errors.Is(err, onboarding.ErrNotExpecting):
 		status, code = http.StatusConflict, "conflict"
 	case errors.Is(err, onboarding.ErrClosed):

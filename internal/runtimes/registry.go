@@ -75,6 +75,9 @@ var (
 	// The summary is a line holding only drawing characters and the count;
 	// headings that merely contain a path never match.
 	credentialCount = regexp.MustCompile(`(?m)^[^\p{L}\p{N}]*(\d+) credentials?\s*$`)
+	// Provider credentials supplied by environment variables are listed in a
+	// second section with its own summary line.
+	environmentCount = regexp.MustCompile(`(?m)^[^\p{L}\p{N}]*(\d+) environment variables?\s*$`)
 )
 
 func parseOpenCodeAuth(out string, exitOK bool) AuthState {
@@ -84,6 +87,13 @@ func parseOpenCodeAuth(out string, exitOK bool) AuthState {
 	all := credentialCount.FindAllStringSubmatch(ansiEscape.ReplaceAllString(out, ""), -1)
 	if len(all) == 0 {
 		return AuthUnknown
+	}
+	// An environment credential counts as signed in; the free built-in
+	// provider is never listed in either section.
+	for _, m := range environmentCount.FindAllStringSubmatch(ansiEscape.ReplaceAllString(out, ""), -1) {
+		if m[1] != "0" {
+			return AuthSignedIn
+		}
 	}
 	if m := all[len(all)-1]; m[1] == "0" {
 		return AuthSignedOut

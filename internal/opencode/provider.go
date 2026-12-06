@@ -1,0 +1,215 @@
+package opencode
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Provider is the part of GET /provider Lunar reads.
+type Provider struct {
+	ID     string           `json:"id"`
+	Name   string           `json:"name"`
+	Source string           `json:"source"`
+	Models map[string]Model `json:"models"`
+}
+
+// Model is one catalog entry.
+type Model struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Status      string `json:"status"`
+	ReleaseDate string `json:"release_date"`
+}
+
+// Providers is the GET /provider response.
+type Providers struct {
+	All       []Provider `json:"all"`
+	Connected []string   `json:"connected"`
+}
+
+// Prompt is one declared field of a login method.
+type Prompt struct {
+	Type        string   `json:"type"` // "text" or "select"
+	Key         string   `json:"key"`
+	Message     string   `json:"message"`
+	Placeholder string   `json:"placeholder,omitempty"`
+	Options     []Option `json:"options,omitempty"`
+	When        *When    `json:"when,omitempty"`
+}
+
+// Option is one choice of a select prompt.
+type Option struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+	Hint  string `json:"hint,omitempty"`
+}
+
+// When makes a prompt conditional on an earlier answer.
+type When struct {
+	Key   string `json:"key"`
+	Op    string `json:"op"` // "eq" or "neq"
+	Value string `json:"value"`
+}
+
+// Active reports whether the prompt applies given earlier answers. An
+// unknown operator hides the prompt rather than guessing.
+func (p Prompt) Active(answers map[string]string) bool {
+	if p.When == nil {
+		return true
+	}
+	switch p.When.Op {
+	case "eq":
+		return answers[p.When.Key] == p.When.Value
+	case "neq":
+		return answers[p.When.Key] != p.When.Value
+	}
+	return false
+}
+
+// Method is one way to log in to a provider; its position in the provider's
+// list is the index the server expects.
+type Method struct {
+	Type    string   `json:"type"` // "oauth" or "api"
+	Label   string   `json:"label"`
+	Prompts []Prompt `json:"prompts,omitempty"`
+}
+
+// Authorization is the response of oauth/authorize.
+type Authorization struct {
+	URL          string `json:"url"`
+	Method       string `json:"method"` // "auto" or "code"
+	Instructions string `json:"instructions"`
+}
+
+// Providers reads the catalog and connected providers.
+func (s *Server) Providers(ctx context.Context) (Providers, error) {
+	var p Providers
+	err := s.call(ctx, "GET", "/provider", nil, &p)
+	return p, err
+}
+
+// AuthMethods reads the login methods per provider ID.
+func (s *Server) AuthMethods(ctx context.Context) (map[string][]Method, error) {
+	var m map[string][]Method
+	err := s.call(ctx, "GET", "/provider/auth", nil, &m)
+	return m, err
+}
+
+// Authorize starts an OAuth method with its declared inputs.
+func (s *Server) Authorize(ctx context.Context, provider string, method int, inputs map[string]string) (Authorization, error) {
+	var a Authorization
+	body := map[string]any{"method": method}
+	if len(inputs) > 0 {
+		body["inputs"] = inputs
+	}
+	err := s.call(ctx, "POST", "/provider/"+url.PathEscape(provider)+"/oauth/authorize", body, &a)
+	return a, err
+}
+
+// Callback completes an OAuth method; code is empty for "auto" methods, where
+// the call blocks until the provider redirects back.
+func (s *Server) Callback(ctx context.Context, provider string, method int, code string) error {
+	body := map[string]any{"method": method}
+	if code != "" {
+		body["code"] = code
+	}
+	var ok bool
+	if err := s.callFor(ctx, 15*time.Minute, "POST", "/provider/"+url.PathEscape(provider)+"/oauth/callback", body, &ok); err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("opencode: sign-in was not completed")
+	}
+	return nil
+}
+
+// SetAPIKey stores a standard API key for a provider.
+func (s *Server) SetAPIKey(ctx context.Context, provider, key string) error {
+	return s.call(ctx, "PUT", "/auth/"+url.PathEscape(provider), map[string]string{"type": "api", "key": key}, nil)
+}
+
+// FreeProvider is the built-in provider that is connected on a fresh profile.
+// It never counts as a login.
+const FreeProvider = "opencode"
+
+// MaxModels is the shared cutoff across provider groups.
+const MaxModels = 9
+
+// ModelPill is one selectable model, keyed provider/model.
+type ModelPill struct {
+	Key  string `json:"key"`
+	Name string `json:"name"`
+}
+
+// ModelGroup holds the pills of one provider.
+type ModelGroup struct {
+	Provider string      `json:"provider"`
+	Name     string      `json:"name"`
+	Models   []ModelPill `json:"models"`
+}
+
+// Models is the provider-scoped model choice. Groups only contain providers
+// the user is logged in to; the free provider's models are never mixed in.
+type Models struct {
+	Groups []ModelGroup `json:"groups"`
+	Shown  int          `json:"shown"`
+	Total  int          `json:"total"`
+}
+
+// BuildModels groups the models of the given providers and applies the
+// shared cutoff across groups (in provider order, newest models first).
+func BuildModels(all []Provider, providers []string) Models {
+	byID := map[string]Provider{}
+	for _, p := range all {
+		byID[p.ID] = p
+	}
+	var out Models
+	for _, id := range providers {
+		p, ok := byID[id]
+		if !ok {
+			continue
+		}
+		var ms []Model
+		for key, m := range p.Models {
+			if m.Status == "deprecated" {
+				continue
+			}
+			if m.ID == "" {
+				m.ID = key
+			}
+			ms = append(ms, m)
+		}
+		sort.Slice(ms, func(i, j int) bool {
+			if ms[i].ReleaseDate != ms[j].ReleaseDate {
+				return ms[i].ReleaseDate > ms[j].ReleaseDate
+			}
+			return ms[i].ID < ms[j].ID
+		})
+		g := ModelGroup{Provider: p.ID, Name: p.Name, Models: []ModelPill{}}
+		for _, m := range ms {
+			out.Total++
+			if out.Shown >= MaxModels {
+				continue
+			}
+			name := m.Name
+			if name == "" {
+				name = m.ID
+			}
+			g.Models = append(g.Models, ModelPill{Key: p.ID + "/" + m.ID, Name: name})
+			out.Shown++
+		}
+		if len(g.Models) > 0 {
+			out.Groups = append(out.Groups, g)
+		}
+	}
+	if out.Groups == nil {
+		out.Groups = []ModelGroup{}
+	}
+	return out
+}
+
+func norm(s string) string { return strings.ToLower(strings.TrimSpace(s)) }

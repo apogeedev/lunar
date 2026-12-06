@@ -1,0 +1,407 @@
+package opencode
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"lunar/internal/onboarding"
+)
+
+const synthetic = "sk-SYNTHETIC-key-424242"
+
+func TestFreeOnlyFreshProfileIsNotSignedIn(t *testing.T) {
+	p := newProfile(t)
+	st, err := Inspect(context.Background(), p.e())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.SignedIn || !st.Free || len(st.Providers) != 0 || len(st.Models.Groups) != 0 {
+		t.Fatalf("%+v", st)
+	}
+	reaped(t, p)
+}
+
+func TestEnvironmentAndPersistedCredentials(t *testing.T) {
+	p := newProfile(t, "OPENROUTER_API_KEY=x")
+	st, err := Inspect(context.Background(), p.e())
+	if err != nil || !st.SignedIn || len(st.Providers) != 1 || st.Providers[0].ID != "openrouter" || st.Providers[0].Source != "environment" {
+		t.Fatalf("env: %+v %v", st, err)
+	}
+	p = newProfile(t)
+	p.writeAuth(t, map[string]string{"openai": "api"})
+	st, err = Inspect(context.Background(), p.e())
+	if err != nil || !st.SignedIn || st.Providers[0].ID != "openai" || st.Providers[0].Source != "stored" {
+		t.Fatalf("stored: %+v %v", st, err)
+	}
+	// An OAuth credential for a provider the server reports as "custom".
+	p.writeAuth(t, map[string]string{"github-copilot": "oauth"})
+	if st, _ = Inspect(context.Background(), p.e()); !st.SignedIn || st.Providers[0].ID != "github-copilot" {
+		t.Fatalf("oauth: %+v", st)
+	}
+}
+
+func TestOverlappingModelNamesStayProviderScopedAndCutoffIsShared(t *testing.T) {
+	p := newProfile(t, "OPENROUTER_API_KEY=x")
+	p.writeAuth(t, map[string]string{"openai": "api"})
+	st, err := Inspect(context.Background(), p.e())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	n := 0
+	for _, g := range st.Models.Groups {
+		for _, m := range g.Models {
+			if !strings.HasPrefix(m.Key, g.Provider+"/") || seen[m.Key] || strings.HasPrefix(m.Key, "opencode/") {
+				t.Fatalf("bad pill %q in %s", m.Key, g.Provider)
+			}
+			seen[m.Key] = true
+			n++
+		}
+	}
+	if n != MaxModels || st.Models.Shown != MaxModels || st.Models.Total != 3+9 {
+		t.Fatalf("shown=%d total=%d pills=%d", st.Models.Shown, st.Models.Total, n)
+	}
+	// Both providers have a "gpt-5"; ensure whichever are shown are distinct keys.
+	if len(st.Models.Groups) != 2 {
+		t.Fatalf("groups: %+v", st.Models.Groups)
+	}
+}
+
+func TestParseAuthListIncludesEnvironmentSection(t *testing.T) {
+	out := "\x1b[0m\n┌  Credentials ~/x/auth.json\n│\n●  OpenAI api\n│\n●  GitHub Copilot oauth\n│\n└  2 credentials\n\n┌  Environment\n│\n●  OpenRouter OPENROUTER_API_KEY\n│\n└  1 environment variable\n"
+	got := ParseAuthList(out)
+	if len(got) != 3 || got[0].Name != "OpenAI" || got[1].Name != "GitHub Copilot" || got[2].Name != "OpenRouter" || !got[2].Environment || got[0].Environment {
+		t.Fatalf("%+v", got)
+	}
+	if len(ParseAuthList("└  0 credentials")) != 0 {
+		t.Fatal("zero credentials")
+	}
+}
+
+func TestPromptConditions(t *testing.T) {
+	pr := Prompt{When: &When{Key: "k", Op: "eq", Value: "v"}}
+	if pr.Active(map[string]string{"k": "x"}) || !pr.Active(map[string]string{"k": "v"}) {
+		t.Fatal("eq")
+	}
+	if (Prompt{When: &When{Key: "k", Op: "weird", Value: "v"}}).Active(nil) {
+		t.Fatal("unknown op must hide")
+	}
+	if !(Prompt{}).Active(nil) {
+		t.Fatal("no condition")
+	}
+}
+
+func TestServerRequiresCredentialsBindsLoopbackAndIsReaped(t *testing.T) {
+	p := newProfile(t)
+	srv, err := StartServer(context.Background(), p.e())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(srv.base, "http://127.0.0.1:") {
+		t.Fatalf("base %q", srv.base)
+	}
+	other := &Server{base: srv.base, user: "lunar", pass: "wrong", client: srv.client}
+	if _, err := other.Providers(context.Background()); err == nil {
+		t.Fatal("wrong password accepted")
+	}
+	if _, err := srv.Providers(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	srv.Close()
+	srv.Close() // idempotent
+	reaped(t, p)
+	if argv, _ := os.ReadFile(filepath.Join(p.state, "argv")); strings.Contains(string(argv), srv.pass) {
+		t.Fatal("server password in argv")
+	}
+}
+
+// reaped fails if any fake server recorded for the profile is still alive.
+func reaped(t *testing.T, p profile) {
+	t.Helper()
+	ents, _ := os.ReadDir(p.state)
+	n := 0
+	for _, e := range ents {
+		var pid int
+		if _, err := fmtSscanf(e.Name(), &pid); err != nil {
+			continue
+		}
+		n++
+		for end := time.Now().Add(3 * time.Second); syscall.Kill(pid, 0) == nil && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		}
+		if syscall.Kill(pid, 0) == nil {
+			t.Fatalf("server %d still running", pid)
+		}
+	}
+	if n == 0 {
+		t.Fatal("no server was started")
+	}
+}
+
+// ---- login flows through the onboarding controller ----
+
+func controller(t *testing.T, p profile, opts onboarding.Options) *onboarding.Controller {
+	t.Helper()
+	opts.Drivers = map[string]onboarding.Driver{"opencode.login": Login(p.env), "opencode.upgrade": Upgrade(p.env)}
+	opts.Ready = func(ctx context.Context, _ string) onboarding.Readiness {
+		creds, err := AuthList(ctx, p.e())
+		return onboarding.Readiness{Path: p.path, Supported: true, SignedIn: err == nil && len(creds) > 0}
+	}
+	c := onboarding.New(opts)
+	t.Cleanup(c.Close)
+	return c
+}
+
+func waitFor(t *testing.T, c *onboarding.Controller, id string, pred func(onboarding.Status) bool) onboarding.Status {
+	t.Helper()
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if st, err := c.Status(id); err == nil && pred(st) {
+			return st
+		}
+	}
+	st, _ := c.Status(id)
+	t.Fatalf("timed out; last %+v", st)
+	return st
+}
+
+func kind(k onboarding.EventKind) func(onboarding.Status) bool {
+	return func(s onboarding.Status) bool { return s.Event.Kind == k }
+}
+
+func answer(t *testing.T, c *onboarding.Controller, st onboarding.Started, k onboarding.EventKind, value string) onboarding.Status {
+	t.Helper()
+	got := waitFor(t, c, st.Flow, kind(k))
+	if err := c.Input(st.Flow, st.Nonce, value); err != nil {
+		t.Fatalf("input %q: %v (%+v)", value, err, got)
+	}
+	return got
+}
+
+func start(t *testing.T, c *onboarding.Controller) onboarding.Started {
+	t.Helper()
+	st, err := c.Start(context.Background(), "opencode", "opencode.login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestLoginAutoOAuth(t *testing.T) {
+	p := newProfile(t)
+	c := controller(t, p, onboarding.Options{})
+	st := start(t, c)
+	chooser := answer(t, c, st, onboarding.EventChoice, "openai")
+	for _, ch := range chooser.Event.Choices {
+		if ch.Action == FreeProvider {
+			t.Fatal("free provider offered as a login")
+		}
+	}
+	m := answer(t, c, st, onboarding.EventChoice, "0") // method chooser
+	if len(m.Event.Choices) != 3 || m.Event.Choices[0].Label != "Browser" {
+		t.Fatalf("methods: %+v", m.Event)
+	}
+	b := waitFor(t, c, st.Flow, kind(onboarding.EventBrowser))
+	_ = b
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+	if done.Event.Kind != onboarding.EventSuccess {
+		t.Fatalf("%+v", done)
+	}
+	if obs, _ := os.ReadFile(filepath.Join(p.state, "authorize")); !strings.Contains(string(obs), "openai 0") {
+		t.Fatalf("authorize: %q", obs)
+	}
+	reaped(t, p)
+}
+
+func TestLoginCodeOAuthUsesMaskedCodeAndRejectsWrongCode(t *testing.T) {
+	for _, code := range []string{"CODE-OK", "WRONG-CODE"} {
+		p := newProfile(t)
+		c := controller(t, p, onboarding.Options{})
+		st := start(t, c)
+		answer(t, c, st, onboarding.EventChoice, "openai")
+		answer(t, c, st, onboarding.EventChoice, "1")
+		in := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Event.Kind == onboarding.EventInput && s.Event.URL != "" })
+		if !in.Event.Masked || in.Event.URL != "https://auth.example.test/authorize?state=abc" || in.Event.Detail == "" {
+			t.Fatalf("%+v", in.Event)
+		}
+		c.Input(st.Flow, st.Nonce, code)
+		done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+		if (code == "CODE-OK") != (done.Event.Kind == onboarding.EventSuccess) {
+			t.Fatalf("%s: %+v", code, done)
+		}
+		if b, _ := jsonOf(done); strings.Contains(b, code) {
+			t.Fatalf("code in status: %s", b)
+		}
+		reaped(t, p)
+	}
+}
+
+func TestLoginAPIKeyIsKeyedToChosenProviderAndNeverLeaks(t *testing.T) {
+	p := newProfile(t)
+	c := controller(t, p, onboarding.Options{})
+	st := start(t, c)
+	answer(t, c, st, onboarding.EventChoice, "openrouter")
+	in := waitFor(t, c, st.Flow, kind(onboarding.EventInput)) // single method: no chooser
+	if !in.Event.Masked || !strings.Contains(in.Event.Label, "OpenRouter") {
+		t.Fatalf("%+v", in.Event)
+	}
+	c.Input(st.Flow, st.Nonce, synthetic)
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+	if done.Event.Kind != onboarding.EventSuccess {
+		t.Fatalf("%+v", done)
+	}
+	if b, _ := jsonOf(done); strings.Contains(b, synthetic) {
+		t.Fatalf("key in status: %s", b)
+	}
+	auth, _ := os.ReadFile(filepath.Join(p.data, "opencode", "auth.json"))
+	if !strings.Contains(string(auth), "openrouter") || strings.Contains(string(auth), `"openai"`) {
+		t.Fatalf("auth: %s", auth)
+	}
+	// Nothing in argv or the fake's observations holds the key.
+	ents, _ := os.ReadDir(p.state)
+	for _, e := range ents {
+		if b, _ := os.ReadFile(filepath.Join(p.state, e.Name())); strings.Contains(string(b), synthetic) {
+			t.Fatalf("key observed in %s", e.Name())
+		}
+	}
+	reaped(t, p)
+}
+
+func TestLoginExtraPromptsAreConditionalAndForwarded(t *testing.T) {
+	for _, tc := range []struct {
+		deployment string
+		wantURLAsk bool
+	}{{"github.com", false}, {"enterprise", true}} {
+		p := newProfile(t)
+		c := controller(t, p, onboarding.Options{})
+		st := start(t, c)
+		answer(t, c, st, onboarding.EventChoice, "github-copilot")
+		answer(t, c, st, onboarding.EventChoice, tc.deployment)
+		if tc.wantURLAsk {
+			in := answer(t, c, st, onboarding.EventInput, "company.ghe.com")
+			if in.Event.Masked || in.Event.Label != "Enterprise URL" {
+				t.Fatalf("%+v", in.Event)
+			}
+		}
+		done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+		if done.Event.Kind != onboarding.EventSuccess {
+			t.Fatalf("%s: %+v", tc.deployment, done)
+		}
+		obs, _ := os.ReadFile(filepath.Join(p.state, "authorize"))
+		if !strings.Contains(string(obs), `"deploymentType":"`+tc.deployment+`"`) || strings.Contains(string(obs), "enterpriseUrl") != tc.wantURLAsk {
+			t.Fatalf("%s: inputs %q", tc.deployment, obs)
+		}
+	}
+}
+
+func TestPluginAPIMethodWithPromptsStopsWithActionableError(t *testing.T) {
+	p := newProfile(t)
+	c := controller(t, p, onboarding.Options{})
+	st := start(t, c)
+	answer(t, c, st, onboarding.EventChoice, "acme")
+	answer(t, c, st, onboarding.EventInput, "tenant-1")
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+	if done.Event.Reason != "unsupported_step" || !strings.Contains(done.Event.Detail, "opencode auth login --provider acme") {
+		t.Fatalf("%+v", done)
+	}
+	reaped(t, p)
+}
+
+func TestUnsafeAuthorizationLinkFailsTheFlow(t *testing.T) {
+	p := newProfile(t, "FAKE_BAD_URL=1")
+	c := controller(t, p, onboarding.Options{})
+	st := start(t, c)
+	answer(t, c, st, onboarding.EventChoice, "github-copilot")
+	answer(t, c, st, onboarding.EventChoice, "github.com")
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+	if done.Event.Kind != onboarding.EventFailure || done.Event.URL != "" {
+		t.Fatalf("%+v", done)
+	}
+	reaped(t, p)
+}
+
+func TestExpiredAndCancelledFlowsReapServerAndKeepCredentials(t *testing.T) {
+	for _, how := range []string{"expiry", "cancel"} {
+		t.Run(how, func(t *testing.T) {
+			p := newProfile(t, "FAKE_HOLD_CALLBACK=1")
+			p.writeAuth(t, map[string]string{"openrouter": "api"}) // existing credential
+			opts := onboarding.Options{}
+			if how == "expiry" {
+				opts.Expiry = 600 * time.Millisecond
+			}
+			c := controller(t, p, opts)
+			st := start(t, c)
+			answer(t, c, st, onboarding.EventChoice, "openai")
+			answer(t, c, st, onboarding.EventChoice, "0")
+			waitFor(t, c, st.Flow, kind(onboarding.EventBrowser))
+			time.Sleep(100 * time.Millisecond)
+			if how == "cancel" {
+				c.Cancel(st.Flow, st.Nonce)
+			}
+			done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+			want := map[string]string{"expiry": onboarding.ReasonTimeout, "cancel": onboarding.ReasonCancelled}[how]
+			if done.Event.Reason != want {
+				t.Fatalf("%+v", done)
+			}
+			// Late input is ignored and the slot frees only after the child is gone.
+			if err := c.Input(st.Flow, st.Nonce, "late"); err == nil {
+				t.Fatal("late input accepted")
+			}
+			for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+				if s2, err := c.Start(context.Background(), "opencode", ""); err == nil && s2.Event.Kind == onboarding.EventChoice {
+					break
+				}
+			}
+			reaped(t, p)
+			auth, _ := os.ReadFile(filepath.Join(p.data, "opencode", "auth.json"))
+			if !strings.Contains(string(auth), "openrouter") {
+				t.Fatalf("existing credential lost: %s", auth)
+			}
+		})
+	}
+}
+
+func TestInstallMethodAndUpgradeStaysOnMajor(t *testing.T) {
+	for path, want := range map[string]string{
+		"/opt/homebrew/Cellar/opencode/1.19.6/bin/opencode": "brew",
+		"/home/u/.bun/bin/opencode":                         "bun",
+		"/usr/lib/node_modules/opencode-ai/bin/opencode":    "npm",
+		"/home/u/.opencode/bin/opencode":                    "curl",
+		"/usr/local/bin/mystery":                            "",
+	} {
+		if got := InstallMethod(path); got != want {
+			t.Errorf("%s: %q want %q", path, got, want)
+		}
+	}
+	// The detected method is passed; --major never is.
+	dir := t.TempDir()
+	cellar := filepath.Join(dir, "Cellar", "opencode", "1.19.6", "bin")
+	os.MkdirAll(cellar, 0o755)
+	p := newProfile(t)
+	link := filepath.Join(cellar, "opencode")
+	os.Symlink(p.path, link)
+	p2 := p
+	p2.path = link
+	c := controller(t, p2, onboarding.Options{})
+	st, err := c.Start(context.Background(), "opencode", "opencode.upgrade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+	if done.Event.Kind != onboarding.EventSuccess {
+		t.Fatalf("%+v", done)
+	}
+	if obs, _ := os.ReadFile(filepath.Join(p.state, "upgrade")); strings.TrimSpace(string(obs)) != "upgrade --method brew" {
+		t.Fatalf("argv %q", obs)
+	}
+}
+
+func fmtSscanf(name string, pid *int) (int, error) {
+	if !strings.HasPrefix(name, "pid-") {
+		return 0, os.ErrInvalid
+	}
+	return fmtSscan(strings.TrimPrefix(name, "pid-"), pid)
+}

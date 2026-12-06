@@ -268,6 +268,7 @@ func TestAuthParsers(t *testing.T) {
 		{"codex out", parseCodexAuth("Not logged in", false), AuthSignedOut},
 		{"codex junk", parseCodexAuth("boom", false), AuthUnknown},
 		{"opencode none", parseOpenCodeAuth("└  0 credentials", true), AuthSignedOut},
+		{"opencode env only", parseOpenCodeAuth("└  0 credentials\n\n┌  Environment\n│\n●  OpenRouter OPENROUTER_API_KEY\n│\n└  1 environment variable", true), AuthSignedIn},
 		{"opencode one", parseOpenCodeAuth("└  1 credential", true), AuthSignedIn},
 		{"opencode path heading", parseOpenCodeAuth("┌  Credentials /tmp/1 credential/opencode/auth.json\n│\n└  0 credentials", true), AuthSignedOut},
 		{"opencode ansi", parseOpenCodeAuth("\x1b[90m└\x1b[39m  \x1b[0m1 credential\x1b[0m", true), AuthSignedIn},

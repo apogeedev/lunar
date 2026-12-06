@@ -54,7 +54,9 @@ type Choice struct {
 type Event struct {
 	Kind    EventKind `json:"kind"`
 	Choices []Choice  `json:"choices,omitempty"`
-	Label   string    `json:"label,omitempty"`  // input prompt
+	Label   string    `json:"label,omitempty"`  // input prompt or choice question
+	Masked  bool      `json:"masked,omitempty"` // input: the value is a secret
+	Detail  string    `json:"detail,omitempty"` // short instruction or actionable error text
 	URL     string    `json:"url,omitempty"`    // browser
 	Code    string    `json:"code,omitempty"`   // browser, transient
 	Reason  string    `json:"reason,omitempty"` // failure
@@ -88,7 +90,36 @@ type Action struct {
 	// URL) is published once the URL is recognized, and the code goes to the
 	// same child's private stdin.
 	CodeLabel string
+	// Managed actions run a Driver (see Options.Drivers) instead of a plain
+	// child: the driver asks for choices and inputs through a Handle.
+	Managed bool
+	// SkipSignIn makes success mean installed and supported only.
+	SkipSignIn bool
 }
+
+// Handle is what a Driver uses to talk to the user. All of it is a no-op or an
+// error once the flow has ended.
+type Handle interface {
+	// Path is the resolved executable of the flow's runtime.
+	Path() string
+	// Publish shows a status event (for example a browser link). Browser URLs
+	// must be https without credentials.
+	Publish(Event) error
+	// Ask shows a choice or input event and waits for the user's answer, which
+	// goes straight back to the driver and is never stored. A choice answer is
+	// always one of ev.Choices. Masked input values are redacted from events.
+	Ask(ctx context.Context, ev Event) (string, error)
+}
+
+// Driver runs one managed action. It must terminate and reap every child it
+// started before returning; a nil error means the sign-in check should run.
+type Driver func(ctx context.Context, h Handle) error
+
+// StepError is a recoverable driver failure with a stable reason and a fixed,
+// secret-free explanation shown to the user.
+type StepError struct{ Reason, Detail string }
+
+func (e *StepError) Error() string { return "onboarding: " + e.Reason }
 
 // Actions is the allowlist, in display order. Nothing else is ever executed.
 func Actions() []Action {
@@ -98,9 +129,8 @@ func Actions() []Action {
 		{ID: "codex.browser", Runtime: "codex", Label: "Sign in with ChatGPT", Args: []string{"login"}},
 		{ID: "codex.device", Runtime: "codex", Label: "Sign in with a device code", Args: []string{"login", "--device-auth"}},
 		{ID: "codex.apikey", Runtime: "codex", Label: "Use an API key", Args: []string{"login", "--with-api-key"}, SecretLabel: "OpenAI API key"},
-		// OpenCode sign-in is interactive (provider and method selection) and
-		// needs an authenticated short-lived server adapter; it is not offered
-		// or launchable until that adapter exists.
+		{ID: "opencode.login", Runtime: "opencode", Label: "Sign in to a provider", Managed: true},
+		{ID: "opencode.upgrade", Runtime: "opencode", Label: "Update OpenCode", Managed: true, SkipSignIn: true},
 	}
 }
 
@@ -121,6 +151,12 @@ type Options struct {
 	// CloseWait bounds how long Close waits for children to be reaped; zero
 	// means 5 seconds.
 	CloseWait time.Duration
+	// Drivers runs managed actions by action ID; a managed action without a
+	// driver fails to start.
+	Drivers map[string]Driver
+	// Inspectors report a runtime's detailed, secret-free sign-in state (for
+	// example providers and models) given its resolved executable.
+	Inspectors map[string]func(ctx context.Context, path string) (any, error)
 	// Env is the child environment base; nil means os.Environ().
 	Env []string
 	// Expiry bounds a flow; zero means 10 minutes.
@@ -137,6 +173,7 @@ var (
 	ErrBusy          = errors.New("onboarding: runtime already has an active flow")
 	ErrNotExpecting  = errors.New("onboarding: flow is not waiting for input")
 	ErrClosed        = errors.New("onboarding: closed")
+	ErrNotReady      = errors.New("onboarding: runtime is not installed or supported")
 )
 
 // Controller owns all flows.
@@ -175,6 +212,7 @@ type flow struct {
 	freed   bool
 	secrets []string
 	stdin   io.WriteCloser // code-input actions: the child's private stdin
+	answers chan string    // managed actions: the driver's pending answer
 }
 
 // prompt describes the one login prompt an action's CLI prints. Only a URL
@@ -297,8 +335,11 @@ func (c *Controller) Start(ctx context.Context, runtime, actionID string) (Start
 	c.active[runtime] = f
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	f.timer = time.AfterFunc(c.opts.Expiry, func() { c.end(f, Event{Kind: EventFailure, Reason: ReasonTimeout}) })
-	if action.SecretLabel != "" {
-		f.event = Event{Kind: EventInput, Label: action.SecretLabel}
+	if action.Managed {
+		f.event = Event{Kind: EventBrowser}
+		c.launchManagedLocked(f)
+	} else if action.SecretLabel != "" {
+		f.event = Event{Kind: EventInput, Label: action.SecretLabel, Masked: true}
 	} else {
 		f.event = Event{Kind: EventBrowser}
 		c.launchLocked(f, "")
@@ -312,6 +353,20 @@ func (c *Controller) startedLocked(f *flow) Started {
 
 func (c *Controller) statusLocked(f *flow) Status {
 	return Status{Flow: f.id, Runtime: f.runtime, Done: f.done, Event: f.event}
+}
+
+// Inspect runs a runtime's inspector against a fresh probe. It never changes
+// credentials; a failed check is an error, not a sign-out.
+func (c *Controller) Inspect(ctx context.Context, runtime string) (any, error) {
+	in := c.opts.Inspectors[runtime]
+	if in == nil {
+		return nil, ErrUnknownAction
+	}
+	r := c.opts.Ready(ctx, runtime)
+	if r.Path == "" || !r.Supported {
+		return nil, ErrNotReady
+	}
+	return in(ctx, r.Path)
 }
 
 // Status reports a flow's current event.
@@ -346,6 +401,9 @@ func (c *Controller) Input(id, nonce, value string) error {
 	}
 	if f.done || value == "" || len(value) > maxCode {
 		return ErrNotExpecting
+	}
+	if f.answers != nil {
+		return c.answerLocked(f, value)
 	}
 	if f.action.CodeLabel != "" {
 		// The child is already running and has printed its URL prompt; the code
@@ -571,7 +629,7 @@ func (c *Controller) scan(f *flow, r io.Reader, publish bool) {
 			ev.URL, ev.Code = redact(link, f.secrets), redact(code, f.secrets)
 			if f.action.CodeLabel != "" && f.stdin != nil && ev.URL != "" {
 				// URL recognized: ask for the code the provider page shows.
-				ev.Kind, ev.Label = EventInput, f.action.CodeLabel
+				ev.Kind, ev.Label, ev.Masked = EventInput, f.action.CodeLabel, true
 			}
 			f.event = ev
 		}
@@ -605,7 +663,7 @@ func (c *Controller) complete(f *flow, exitedOK bool) {
 	ctx, cancel := context.WithTimeout(f.ctx, 15*time.Second)
 	defer cancel()
 	r := c.opts.Ready(ctx, f.runtime)
-	if r.Path != "" && r.Supported && r.SignedIn {
+	if r.Path != "" && r.Supported && (r.SignedIn || f.action.SkipSignIn) {
 		c.end(f, Event{Kind: EventSuccess})
 		return
 	}

@@ -15,7 +15,7 @@ test:
 # Unattended discovery check against the real PATH; fails if a supported CLI
 # is missing or below its version floor. Uses an empty HOME: no credentials.
 integration:
-	go test -count=1 -tags integration -run Integration -v ./internal/runtimes
+	go test -count=1 -tags integration -run Integration -v ./internal/runtimes ./internal/opencode
 
 # Browser smoke test of the packaged binary with a temporary data root.
 smoke: build
