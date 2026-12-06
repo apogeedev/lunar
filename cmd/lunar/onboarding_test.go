@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -153,4 +154,60 @@ func TestSIGTERMReleasesOnboardingChildren(t *testing.T) {
 	if syscall.Kill(pid, 0) == nil {
 		t.Fatalf("fixture child %d survived shutdown", pid)
 	}
+}
+
+// failingWriter simulates a connection that breaks while the response is
+// delivered (failFlush: the body is buffered, the flush fails).
+type failingWriter struct {
+	http.ResponseWriter
+	failFlush bool
+}
+
+func (w failingWriter) Write(b []byte) (int, error) {
+	if w.failFlush {
+		return len(b), nil
+	}
+	return 0, io.ErrClosedPipe
+}
+
+func (w failingWriter) FlushError() error {
+	if w.failFlush {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
+
+func TestOnboardingStartDeliveryFailureReleasesFlow(t *testing.T) {
+	for _, failFlush := range []bool{false, true} {
+		h := onboardingHandler(t)
+		send := func(w http.ResponseWriter, path, body string) {
+			req := httptest.NewRequest("POST", "http://127.0.0.1:7420"+path, strings.NewReader(body))
+			req.Header.Set(sessionHeader, sessionToken(t, h))
+			h.ServeHTTP(w, req)
+		}
+		send(failingWriter{httptest.NewRecorder(), failFlush}, "/api/onboarding/codex/start", `{"action":"codex.browser"}`)
+		// The abandoned flow is cancelled, so a retry can proceed once reaped.
+		var code int
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			rec := httptest.NewRecorder()
+			send(rec, "/api/onboarding/codex/start", `{"action":"codex.browser"}`)
+			if code = rec.Code; code == http.StatusCreated {
+				break
+			}
+		}
+		if code != http.StatusCreated {
+			t.Fatalf("failFlush=%v: retry after failed delivery got %d", failFlush, code)
+		}
+	}
+}
+
+func sessionToken(t *testing.T, h http.Handler) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/session", nil))
+	var s struct{ Token string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &s); err != nil {
+		t.Fatal(err)
+	}
+	return s.Token
 }

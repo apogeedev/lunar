@@ -76,12 +76,11 @@ func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller) {
 			writeError(w, err)
 			return
 		}
-		if r.Context().Err() != nil {
-			// The caller never received the flow ID or nonce; release it.
+		// The caller only learns the flow ID and nonce from this response; if
+		// it cannot be delivered, nobody can cancel the flow, so release it.
+		if r.Context().Err() != nil || !deliverJSON(w, http.StatusCreated, st) {
 			_ = flows.Cancel(st.Flow, st.Nonce)
-			return
 		}
-		writeJSON(w, http.StatusCreated, st)
 	}))
 	mux.HandleFunc("GET /api/onboarding/flows/{flow}", guarded(func(w http.ResponseWriter, r *http.Request) {
 		st, err := flows.Status(r.PathValue("flow"))

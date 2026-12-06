@@ -133,6 +133,24 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	}), nil
 }
 
+// deliverJSON writes a JSON response and flushes it so that buffered write
+// failures surface. It reports whether the body reached the connection.
+func deliverJSON(w http.ResponseWriter, status int, v any) bool {
+	body, err := json.Marshal(v)
+	if err != nil {
+		return false
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if _, err := w.Write(append(body, '\n')); err != nil {
+		return false
+	}
+	if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return false
+	}
+	return true
+}
+
 // loopbackHost reports whether a Host header names this machine's loopback.
 func loopbackHost(host string) bool {
 	if name, _, err := net.SplitHostPort(host); err == nil {
