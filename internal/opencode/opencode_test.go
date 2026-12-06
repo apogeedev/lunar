@@ -384,6 +384,31 @@ func TestPluginAPIMethodWithPromptsCompletesThroughPrivateTerminal(t *testing.T)
 }
 
 func TestTerminalPublishesOnlyVerificationLinksNotEchoedAnswers(t *testing.T) {
+	for _, tenant := range []string{"https://tenant.example.test", "Visit https://tenant.example.test"} {
+		t.Run(tenant, func(t *testing.T) { verificationLinksCase(t, tenant) })
+	}
+}
+
+func TestVerificationURLIgnoresPromptHeadingsAndEchoes(t *testing.T) {
+	for name, in := range map[string]string{
+		"active heading": "◆  Open https://docs.example.test/tenant to find your tenant ID\n│  _\n└\n",
+		"echo":           "◇  Tenant\n│  Visit https://tenant.example.test\n│\n",
+	} {
+		if u := verificationURL(in); u != "" {
+			t.Errorf("%s: published %q", name, u)
+		}
+	}
+	for name, in := range map[string]string{
+		"same line":      "◇  Key\n│  ▪▪▪▪\n│\n│  Verify at https://a.example.test/v\n",
+		"following line": "◇  Key\n│  ▪▪▪▪\n│\n│  Open this link to verify:\n│  https://a.example.test/v\n",
+	} {
+		if u := verificationURL(in); u != "https://a.example.test/v" {
+			t.Errorf("%s: got %q", name, u)
+		}
+	}
+}
+
+func verificationLinksCase(t *testing.T, tenant string) {
 	p := newProfile(t)
 	c := controller(t, p, onboarding.Options{})
 	st := start(t, c)
@@ -406,7 +431,7 @@ func TestTerminalPublishesOnlyVerificationLinksNotEchoedAnswers(t *testing.T) {
 		}
 	}()
 	answer(t, c, st, onboarding.EventChoice, "acme")
-	answer(t, c, st, onboarding.EventInput, "https://tenant.example.test")
+	answer(t, c, st, onboarding.EventInput, tenant)
 	answer(t, c, st, onboarding.EventChoice, "us")
 	key := waitFor(t, c, st.Flow, kind(onboarding.EventInput))
 	time.Sleep(300 * time.Millisecond) // the echoed URL stays on screen while the CLI pauses

@@ -302,7 +302,7 @@ func fakeTerminalLogin(provider, method string) {
 		fmt.Print("\x1b[36m◆\x1b[39m  Tenant\r\n│  _\r\n└\r\n")
 		tenant := line()
 		fmt.Print("\x1b[32m◇\x1b[39m  Tenant\r\n│  " + tenant + "\r\n│\r\n")
-		if strings.HasPrefix(tenant, "https://") {
+		if strings.Contains(tenant, "https://") {
 			time.Sleep(400 * time.Millisecond) // the echoed URL sits on screen while the CLI pauses
 		}
 		fmt.Print("◆  Region\r\n│  ● US\r\n│  ○ EU\r\n└\r\n")
@@ -314,7 +314,7 @@ func fakeTerminalLogin(provider, method string) {
 		fakeObserve("terminal", "tenant="+tenant+" region="+region)
 		fmt.Print("◆  Enter your API key\r\n│  _\r\n└\r\n")
 		line()
-		if strings.HasPrefix(tenant, "https://") {
+		if strings.Contains(tenant, "https://") {
 			fmt.Print("◇  Enter your API key\r\n│  ▪▪▪▪\r\n│\r\n│  Verify at https://auth.example.test/verify?s=2\r\n")
 			time.Sleep(300 * time.Millisecond)
 		}
