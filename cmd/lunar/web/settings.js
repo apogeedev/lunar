@@ -75,14 +75,17 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       haveSnapshot = true;
     }
     paintBanner();
-    // An accepted snapshot that reports the runtime configured ends its login.
-    const finished = loginFor && summary.rows.find((r) => r.id === loginFor)?.configured;
-    if (finished) {
+    // Sign-in only makes sense while the runtime is installed, supported and
+    // signed out. An accepted snapshot that says otherwise (now configured, or
+    // outdated, missing...) ends the panel and shows the row, with its action.
+    const loginRow = !failed && loginFor && summary.rows.find((r) => r.id === loginFor);
+    if (loginRow && loginRow.state !== "signed_out") {
       const id = loginFor;
       loginFor = null;
       notice = "";
       paint();
-      content?.querySelector(`[data-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+      const row = content?.querySelector(`[data-id="${CSS.escape(id)}"]`);
+      (loginRow.configured ? row : row?.querySelector("[data-focus]") ?? row)?.focus({ preventScroll: true });
     } else {
       paint();
     }
@@ -131,6 +134,13 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     if (!old || old.tagName !== next.tagName || old.id !== next.id) return false;
     if (old.outerHTML === next.outerHTML) return true;
     // Controls carry handlers bound to their own render, so they are replaced.
+    // The disclosure reads the current catalog when activated, so it only needs
+    // its label and state refreshed.
+    if (old.matches("button.more") && next.matches("button.more")) {
+      syncAttributes(old, next);
+      if (old.textContent !== next.textContent) old.textContent = next.textContent;
+      return true;
+    }
     if (old.matches("button, a")) return false;
     const hasText = (n) => [...n.childNodes].some((c) => c.nodeType === 3 && c.textContent.trim());
     if (!next.childElementCount) {
@@ -208,9 +218,12 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     if (!open) {
       const last = [...wrap.querySelectorAll("ul.pills")].at(-1);
       const more = button("more...", { class: "pill more", "aria-expanded": "false", title: `Show ${hidden.reduce((n, g) => n + g.models.length, 0)} more models`, "data-focus": `more:${row.id}` }, () => {
+        // Use the catalog rendered now, not the one this button was built from.
+        const current = summary.rows.find((r) => r.id === row.id)?.pills?.hidden ?? [];
         expanded.add(row.id);
         paint();
-        content.querySelector(`[data-focus="pill:${row.id}:${hidden[0].models[0].index}"]`)?.focus({ preventScroll: true });
+        const first = current[0]?.models[0];
+        if (first) content.querySelector(`[data-focus="pill:${row.id}:${first.index}"]`)?.focus({ preventScroll: true });
       });
       last.append(el("li", {}, more));
     }
@@ -226,7 +239,11 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       el("p", {}, `Sign in with ${name} in your browser, then come back here. Lunar checks again when you return.`),
       el("p", { class: "settings-notice", role: "status" }, notice || (loadFailed ? "Couldn’t check your runtimes. Go back to check again, or open sign-in to continue." : "")),
     );
-    const open = button("Open sign-in", { class: "primary", "data-focus": "login-open" }, () => { if (!busy.has(loginFor)) runAction({ id: loginFor, name }, "loginStart"); });
+    const open = button("Open sign-in", { class: "primary", "data-focus": "login-open" }, () => {
+      const current = summary.rows.find((r) => r.id === loginFor);
+      if (current && current.state !== "signed_out") return; // obsolete panel; the next check closes it
+      if (!busy.has(loginFor)) runAction({ id: loginFor, name }, "loginStart");
+    });
     if (busy.has(loginFor)) open.setAttribute("aria-disabled", "true");
     section.append(el("div", { class: "actions" },
       button("Back", { "data-focus": "login-back" }, () => leaveLogin(false)),

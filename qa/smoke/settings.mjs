@@ -418,6 +418,41 @@ try {
     await page.close();
   }
 
+  // Round 9: a status change while the login panel is open closes the obsolete panel.
+  page = await context.newPage();
+  await page.clock.install();
+  await page.goto(`${base}/?runtimes=zeroLoggedIn`);
+  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await page.evaluate(() => { window.__runtimes.set("allOutdated"); });
+  await page.clock.fastForward(31000);
+  await page.waitForTimeout(100);
+  check("outdated while login open: panel closes", await dialog(page).getByRole("button", { name: "Open sign-in" }).count() === 0);
+  check("outdated while login open: shows Update required and its action", /Update required/.test(await dialog(page).locator('.runtime-row[data-id="claude"]').textContent()) && await dialog(page).getByRole("button", { name: "Update Claude Code" }).count() === 1);
+  check("outdated while login open: no login dispatched", (await page.evaluate(() => window.__runtimeCalls)).every((c) => c.kind !== "login"));
+  await page.close();
+
+  // Round 9: a catalog refresh (10 -> 12) keeps the held control and reveals the current catalog.
+  for (const mode of ["keyboard", "pointer"]) {
+    page = await context.newPage();
+    await page.clock.install();
+    await page.goto(`${base}/?runtimes=models10`);
+    await page.getByRole("button", { name: "Settings" }).click();
+    const claude = dialog(page).locator('.runtime-row[data-id="claude"]');
+    const target = claude.getByRole("button", { name: /more\.\.\./ });
+    await page.evaluate(() => { window.__runtimes.set("models12"); });
+    if (mode === "keyboard") { await target.focus(); await page.evaluate(() => { document.activeElement.__same = true; }); await page.keyboard.down("Space"); }
+    else { await page.evaluate(() => { document.querySelector('[data-focus="more:claude"]').__same = true; }); const box = await target.boundingBox(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); }
+    await page.clock.fastForward(31000);
+    await page.waitForTimeout(100);
+    check(`${mode}: title reads the new count`, await page.evaluate(() => document.querySelector('[data-focus="more:claude"]')?.title) === "Show 3 more models");
+    check(`${mode}: catalog update keeps the held control node`, await page.evaluate(() => document.querySelector('[data-focus="more:claude"]')?.__same === true));
+    if (mode === "keyboard") await page.keyboard.up("Space"); else await page.mouse.up();
+    await page.waitForTimeout(100);
+    check(`${mode}: activation shows all 12`, await claude.locator("li.pill").count() === 12);
+    check(`${mode}: focus moves to the first newly revealed pill`, await page.evaluate(() => document.activeElement?.dataset.focus) === "pill:claude:9");
+    await page.close();
+  }
+
   page = await open("multiProvider");
   await page.getByRole("button", { name: "Settings" }).click();
   const multi = dialog(page).locator('.runtime-row[data-id="opencode"]');
