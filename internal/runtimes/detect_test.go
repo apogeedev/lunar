@@ -189,7 +189,7 @@ func TestDetectHangingProbeDoesNotBlock(t *testing.T) {
 
 func TestDetectSkipAuth(t *testing.T) {
 	dir := t.TempDir()
-	fake(t, dir, "claude", `case "$1" in --version) echo 2.1.337 ;; *) touch `+dir+`/authcalled ;; esac`)
+	fake(t, dir, "claude", `case "$1" in --version) echo 2.1.337 ;; *) : > `+dir+`/authcalled ;; esac`)
 	r := row(t, Detect(context.Background(), Options{Path: dir, Timeout: 2 * time.Second, SkipAuth: true}), "claude")
 	if r.Version.State != VersionSupported || r.Auth.State != AuthUnknown {
 		t.Errorf("claude: %+v", r)
@@ -197,6 +197,49 @@ func TestDetectSkipAuth(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "authcalled")); err == nil {
 		t.Error("auth probe ran despite SkipAuth")
 	}
+	// The same fixture must write the marker when auth is not skipped.
+	Detect(context.Background(), Options{Path: dir, Timeout: 2 * time.Second})
+	if _, err := os.Stat(filepath.Join(dir, "authcalled")); err != nil {
+		t.Error("fixture does not record auth runs; SkipAuth check is vacuous")
+	}
+}
+
+func TestResolveSkipsUnexecutableEntry(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can execute anything with an x bit")
+	}
+	first, second := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(first, "claude"), []byte("x"), 0o001); err != nil {
+		t.Fatal(err)
+	}
+	fake(t, second, "claude", "echo 2.1.337")
+	got, err := resolve("claude", first+":"+second)
+	if err != nil || got != filepath.Join(second, "claude") {
+		t.Errorf("resolved %q, %v; want the runnable later entry", got, err)
+	}
+}
+
+func TestDetectKillsDescendantHoldingPipe(t *testing.T) {
+	dir := t.TempDir()
+	pidfile := filepath.Join(dir, "pid")
+	fake(t, dir, "opencode", `case "$1" in --version) /bin/sleep 30 & echo $! > `+pidfile+`; exit 0 ;; esac`)
+	r := row(t, Detect(context.Background(), Options{Path: dir, Timeout: 2 * time.Second, SkipAuth: true}), "opencode")
+	if r.Version.State != VersionUnknown {
+		t.Errorf("version: %+v", r.Version)
+	}
+	b, err := os.ReadFile(pidfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	for i := 0; i < 50; i++ {
+		if syscall.Kill(pid, 0) != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	syscall.Kill(pid, syscall.SIGKILL)
+	t.Errorf("descendant %d survived", pid)
 }
 
 func TestResolveIgnoresRelativeAndNonExecutable(t *testing.T) {

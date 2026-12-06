@@ -169,7 +169,7 @@ func resolve(name, path string) (string, error) {
 		}
 		candidate := filepath.Join(dir, name)
 		info, err := os.Stat(candidate)
-		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+		if err == nil && info.Mode().IsRegular() && syscall.Access(candidate, 1) == nil { // X_OK for this user
 			return candidate, nil
 		}
 	}
@@ -208,6 +208,11 @@ func run(ctx context.Context, path string, args, env []string, timeout time.Dura
 	var buf limitedBuffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := cmd.Run()
+	// A wrapper may exit while a descendant still holds the output pipes;
+	// the group outlives it, so always reap the whole group.
+	if cmd.Process != nil {
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	if ctx.Err() != nil {
 		return "", &timeoutError{}
 	}
