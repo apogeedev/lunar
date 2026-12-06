@@ -40,6 +40,9 @@ var (
 	// exchangeFailure is the CLI's explicit outcome for a rejected plugin exchange.
 	exchangeFailure = regexp.MustCompile(`(?i)failed to authorize`)
 	pageURL         = regexp.MustCompile(`https://[^\s"'<>]+`)
+	// verifyCue marks a provider instruction to open a link. A URL that is
+	// merely echoed from an answer (an enterprise URL field) has no cue.
+	verifyCue = regexp.MustCompile(`(?i)\b(verify|verification|authori[sz]e|authori[sz]ation|approve|sign[ -]?in|log[ -]?in|go to|visit|open|browse|continue (at|in)|activate)\b`)
 )
 
 // screenPrompt is the CLI's active prompt as read from its output.
@@ -122,6 +125,31 @@ func render(raw string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 	return s
+}
+
+// verificationURL returns the first HTTPS link that a recognized verification
+// cue introduces: the cue is in the same line (outside the URL) or in the
+// line just before it. Prompt headings and answer lines never count.
+func verificationURL(clean string) string {
+	lines := strings.Split(clean, "\n")
+	prev := ""
+	for _, l := range lines {
+		t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "│"))
+		if t == "" {
+			continue
+		}
+		if loc := pageURL.FindStringIndex(t); loc != nil {
+			around := t[:loc[0]] + " " + t[loc[1]:]
+			if verifyCue.MatchString(around) || (strings.TrimSpace(t[:loc[0]]) == "" && verifyCue.MatchString(prev)) {
+				return strings.TrimRight(t[loc[0]:loc[1]], ".,)")
+			}
+		}
+		prev = t
+		if strings.ContainsAny(t[:min(len(t), 3)], "◆◇▲■") {
+			prev = "" // a prompt heading is not an instruction
+		}
+	}
+	return ""
 }
 
 // terminalLogin runs the CLI's login for one plugin API method.
@@ -221,7 +249,7 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 			}
 		}
 		clean := render(screen.String())
-		if u := strings.TrimRight(pageURL.FindString(clean), ".,)"); u != "" && u != published {
+		if u := verificationURL(clean); u != "" && u != published {
 			if err := h.Publish(onboarding.Event{Kind: onboarding.EventBrowser, URL: u}); err != nil {
 				return failed(ctx, "login_failed", "The provider returned a sign-in link Lunar will not open.")
 			}

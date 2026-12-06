@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -380,6 +381,45 @@ func TestPluginAPIMethodWithPromptsCompletesThroughPrivateTerminal(t *testing.T)
 		}
 	}
 	reaped(t, p)
+}
+
+func TestTerminalPublishesOnlyVerificationLinksNotEchoedAnswers(t *testing.T) {
+	p := newProfile(t)
+	c := controller(t, p, onboarding.Options{})
+	st := start(t, c)
+	var mu sync.Mutex
+	urls := map[string]bool{}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+			if s, err := c.Status(st.Flow); err == nil && s.Event.URL != "" {
+				mu.Lock()
+				urls[s.Event.URL] = true
+				mu.Unlock()
+			}
+		}
+	}()
+	answer(t, c, st, onboarding.EventChoice, "acme")
+	answer(t, c, st, onboarding.EventInput, "https://tenant.example.test")
+	answer(t, c, st, onboarding.EventChoice, "us")
+	key := waitFor(t, c, st.Flow, kind(onboarding.EventInput))
+	time.Sleep(300 * time.Millisecond) // the echoed URL stays on screen while the CLI pauses
+	reply(c, st, synthetic)
+	waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Event.URL == "https://auth.example.test/verify?s=2" })
+	if done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done }); done.Event.Kind != onboarding.EventSuccess || !key.Event.Masked {
+		t.Fatalf("%+v", done)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(urls) != 1 || !urls["https://auth.example.test/verify?s=2"] {
+		t.Fatalf("published links: %v", urls)
+	}
 }
 
 func TestPluginAPIMethodWithExchangeButNoPromptsUsesTerminalNotPutAuth(t *testing.T) {
