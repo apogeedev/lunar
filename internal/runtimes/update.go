@@ -33,6 +33,8 @@ type UpdateResult struct {
 const updateTimeout = 5 * time.Minute
 
 var updateGuidance = map[string]string{
+	"claude": "Claude Code could not update itself. Update it with the package manager that installed it, " +
+		"for example `npm install -g @anthropic-ai/claude-code@latest` or `brew upgrade claude-code`, then choose Check again.",
 	"codex": "Codex could not update itself. Update it with the package manager that installed it, " +
 		"for example `npm install -g @openai/codex@latest` or `brew upgrade codex`, then choose Check again.",
 }

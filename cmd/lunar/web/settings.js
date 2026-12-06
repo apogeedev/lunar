@@ -293,7 +293,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       // A failure belongs to the login panel that launched it, never a newer one.
       if (kind === "loginStart" && (loginFor !== id || loginPanelSeq !== panel)) {
         console.error(error);
-      } else notice = error.code === "unavailable" ? "That action isn’t available yet." : `Couldn’t finish. Try again.`;
+      } else notice = error.notice ?? (error.code === "unavailable" ? "That action isn’t available yet." : "Couldn’t finish. Try again.");
     }
     busy.delete(id);
     await check({ mode: "explicit", since });

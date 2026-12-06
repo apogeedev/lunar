@@ -440,7 +440,7 @@ func TestUpdateFailureGivesManualGuidanceAndKeepsAuth(t *testing.T) {
 }
 
 func TestUpdateUnsupportedAndMissing(t *testing.T) {
-	if r := Update(context.Background(), "claude", Options{Path: t.TempDir()}); r.State != UpdateUnsupported {
+	if r := Update(context.Background(), "opencode", Options{Path: t.TempDir()}); r.State != UpdateUnsupported {
 		t.Fatalf("%+v", r)
 	}
 	if r := Update(context.Background(), "nope", Options{Path: t.TempDir()}); r.State != UpdateUnsupported {

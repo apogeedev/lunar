@@ -68,7 +68,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flows := newOnboarding(runtimes.Options{})
 	// Shutdown releases every child, after the server stops taking requests.
 	defer flows.Close()
-	handler, err := newHandler(store, appDetect(runtimes.Options{}), flows)
+	handler, err := newHandler(store, appDetect(runtimes.Options{}), flows, runtimes.Options{})
 	if err != nil {
 		listener.Close()
 		return err

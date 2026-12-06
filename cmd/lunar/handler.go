@@ -24,7 +24,7 @@ const (
 // newHandler serves the embedded web assets, with the Overview at "/", and the
 // board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
 // writes are refused.
-func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller) (http.Handler, error) {
+func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options) (http.Handler, error) {
 	assets, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		return nil, err
@@ -45,7 +45,7 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	mux.HandleFunc("GET /api/runtimes", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, detect(r.Context()))
 	})
-	registerOnboarding(mux, flows)
+	registerOnboarding(mux, flows, opts)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Name string `json:"name"`

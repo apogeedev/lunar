@@ -41,6 +41,7 @@ func Registry() []Spec {
 			ID: "claude", Name: "Claude Code", Executable: "claude", Floor: "2.1.337",
 			VersionArgs: []string{"--version"},
 			AuthArgs:    []string{"auth", "status", "--json"},
+			UpdateArgs:  []string{"update"},
 			parseAuth:   parseClaudeAuth,
 			parseExpiry: parseClaudeExpiry,
 			probeModels: true,

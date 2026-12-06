@@ -62,7 +62,7 @@ func newOnboarding(opts runtimes.Options) *onboarding.Controller {
 // onboarding call must echo it in a header a foreign page cannot set without
 // a preflight this server never grants. Each flow additionally has its own
 // nonce, so a second tab cannot drive another tab's attempt.
-func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller) {
+func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller, opts runtimes.Options) {
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
 		panic(err)
@@ -88,6 +88,20 @@ func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller) {
 	mux.HandleFunc("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"token": session})
 	})
+	// A user-triggered update of one explicitly named runtime. The answer is
+	// the whitelisted state, fixed guidance and the re-probed row.
+	mux.HandleFunc("POST /api/runtimes/{runtime}/update", guarded(func(w http.ResponseWriter, r *http.Request) {
+		res, err := updateRuntime(r.Context(), r.PathValue("runtime"), opts, flows)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if res.State == runtimes.UpdateUnsupported {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
 	mux.HandleFunc("POST /api/onboarding/{runtime}/start", guarded(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Action string `json:"action"`
