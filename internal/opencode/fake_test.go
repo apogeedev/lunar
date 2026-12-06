@@ -76,7 +76,7 @@ type fprov struct {
 }
 
 var fakeProviders = []fprov{
-	{"opencode", "OpenCode", "custom", "OPENCODE_API_KEY", []string{"free-a", "free-b"}},
+	{"opencode", "OpenCode", "custom", "OPENCODE_API_KEY", []string{"free-a", "free-b", "pro-a"}},
 	{"openai", "OpenAI", "api", "OPENAI_API_KEY", []string{"gpt-5", "gpt-5-mini", "o9"}},
 	{"openrouter", "OpenRouter", "env", "OPENROUTER_API_KEY", []string{"gpt-5", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8"}},
 	{"github-copilot", "GitHub Copilot", "custom", "", []string{"c1"}},
@@ -179,7 +179,7 @@ func fakeServe(args []string) {
 		for _, p := range fakeProviders {
 			models := map[string]any{}
 			for i, m := range p.models {
-				models[m] = map[string]any{"id": m, "name": strings.ToUpper(m), "status": "active", "release_date": fmt.Sprintf("2026-01-%02d", i+1)}
+				models[m] = map[string]any{"id": m, "name": strings.ToUpper(m), "status": "active", "release_date": fmt.Sprintf("2026-01-%02d", i+1), "cost": map[string]any{"input": map[bool]float64{true: 0, false: 1}[strings.HasPrefix(m, "free-")], "output": map[bool]float64{true: 0, false: 2}[strings.HasPrefix(m, "free-")]}}
 			}
 			src := p.source
 			if _, ok := auth[p.id]; ok && auth[p.id]["type"] == "api" {
@@ -303,6 +303,19 @@ func fakeTerminalLogin(provider, method string) {
 		fakeObserve("terminal", "tenant="+tenant+" region="+region)
 		fmt.Print("◆  Enter your API key\r\n│  _\r\n└\r\n")
 		line()
+	case "overlap":
+		// "US" and "US Government" both appear; the cursor starts on "US".
+		fmt.Print("◆  Region\r\n│  ● US\r\n│  ○ US Government (federal)\r\n└\r\n")
+		fakeObserve("terminal", fmt.Sprintf("downs=%d", strings.Count(line(), "\x1b[B")))
+		fmt.Print("◇  Region\r\n")
+	case "flood":
+		fmt.Print("◆  Enter your API key\r\n│  _\r\n└\r\n")
+		time.Sleep(400 * time.Millisecond)
+		chunk := strings.Repeat("x", 4000) + "\r\n"
+		for i := 0; i < 2000; i++ {
+			fmt.Print(chunk)
+		}
+		select {}
 	case "exch":
 		fmt.Print("◆  Enter your API key\r\n│  _\r\n└\r\n")
 		line()

@@ -36,20 +36,20 @@ func TestManagedFlowChoiceInputBrowserSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(t, c, st.Flow, func(s Status) bool { return s.Event.Kind == EventChoice })
-	if err := c.Input(st.Flow, st.Nonce, "zzz"); err != ErrNotExpecting {
+	if err := reply(c, st, "zzz"); err != ErrNotExpecting {
 		t.Fatalf("unoffered choice accepted: %v", err)
 	}
 	if err := c.Input(st.Flow, "wrong", "a"); err != ErrBadNonce {
 		t.Fatalf("wrong nonce: %v", err)
 	}
-	if err := c.Input(st.Flow, st.Nonce, "b"); err != nil {
+	if err := reply(c, st, "b"); err != nil {
 		t.Fatal(err)
 	}
 	in := wait(t, c, st.Flow, func(s Status) bool { return s.Event.Kind == EventInput })
 	if !in.Event.Masked {
 		t.Fatal("secret input not masked")
 	}
-	if err := c.Input(st.Flow, st.Nonce, secret); err != nil {
+	if err := reply(c, st, secret); err != nil {
 		t.Fatal(err)
 	}
 	done := wait(t, c, st.Flow, func(s Status) bool { return s.Done })
@@ -81,7 +81,7 @@ func TestManagedRedactsPublishedSecretAndRejectsUnsafeLinks(t *testing.T) {
 	c := managedController(t, drv, nil)
 	st, _ := c.Start(context.Background(), "opencode", "opencode.login")
 	wait(t, c, st.Flow, func(s Status) bool { return s.Event.Kind == EventInput })
-	c.Input(st.Flow, st.Nonce, secret)
+	reply(c, st, secret)
 	if err := <-published; err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestManagedCancelExpiryAndCloseReleaseDriver(t *testing.T) {
 				t.Fatalf("%+v", got)
 			}
 			// Late answers are ignored.
-			if err := c.Input(st.Flow, st.Nonce, secret); err != ErrNotExpecting {
+			if err := reply(c, st, secret); err != ErrNotExpecting {
 				t.Fatalf("late input: %v", err)
 			}
 		})
@@ -232,5 +232,63 @@ func TestManagedLoginSuccessIsNotSatisfiedByAggregateSignIn(t *testing.T) {
 		if (driverErr == nil) != (got.Event.Kind == EventSuccess) {
 			t.Fatalf("driver error %v -> %+v", driverErr, got)
 		}
+	}
+}
+
+func reply(c *Controller, st Started, value string) error {
+	cur, _ := c.Status(st.Flow)
+	return c.Answer(st.Flow, st.Nonce, cur.Event.Question, value)
+}
+
+func TestManagedAnswerNeedsCurrentQuestion(t *testing.T) {
+	var got []string
+	drv := func(ctx context.Context, h Handle) error {
+		for _, ev := range []Event{
+			{Kind: EventInput, Label: "Tenant"},
+			{Kind: EventInput, Label: "API key", Masked: true},
+		} {
+			v, err := h.Ask(ctx, ev)
+			if err != nil {
+				return err
+			}
+			got = append(got, v)
+		}
+		return nil
+	}
+	c := managedController(t, drv, func() bool { return true })
+	st, _ := c.Start(context.Background(), "opencode", "opencode.login")
+	first := wait(t, c, st.Flow, func(s Status) bool { return s.Event.Kind == EventInput })
+	if first.Event.Question == "" {
+		t.Fatal("question has no identifier")
+	}
+	if err := c.Answer(st.Flow, st.Nonce, "", "x"); err != ErrNotExpecting {
+		t.Fatalf("missing question: %v", err)
+	}
+	if err := c.Answer(st.Flow, st.Nonce, "guess", "x"); err != ErrNotExpecting {
+		t.Fatalf("wrong question: %v", err)
+	}
+	if err := c.Input(st.Flow, st.Nonce, "x"); err != ErrNotExpecting {
+		t.Fatalf("nonce-only input: %v", err)
+	}
+	if err := c.Answer(st.Flow, st.Nonce, first.Event.Question, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	second := wait(t, c, st.Flow, func(s Status) bool { return s.Event.Masked })
+	if second.Event.Question == first.Event.Question {
+		t.Fatal("question identifiers repeat")
+	}
+	// A delayed duplicate of the Tenant submission must not become the key.
+	if err := c.Answer(st.Flow, st.Nonce, first.Event.Question, "acme"); err != ErrNotExpecting {
+		t.Fatalf("stale duplicate accepted: %v", err)
+	}
+	if err := c.Answer(st.Flow, st.Nonce, second.Event.Question, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Answer(st.Flow, st.Nonce, second.Event.Question, secret); err != ErrNotExpecting {
+		t.Fatalf("second answer accepted: %v", err)
+	}
+	wait(t, c, st.Flow, func(s Status) bool { return s.Done })
+	if len(got) != 2 || got[0] != "acme" || got[1] != secret {
+		t.Fatalf("%q", got)
 	}
 }

@@ -52,14 +52,18 @@ type Choice struct {
 
 // Event is what the UI sees; it never contains process output or secrets.
 type Event struct {
-	Kind    EventKind `json:"kind"`
-	Choices []Choice  `json:"choices,omitempty"`
-	Label   string    `json:"label,omitempty"`  // input prompt or choice question
-	Masked  bool      `json:"masked,omitempty"` // input: the value is a secret
-	Detail  string    `json:"detail,omitempty"` // short instruction or actionable error text
-	URL     string    `json:"url,omitempty"`    // browser
-	Code    string    `json:"code,omitempty"`   // browser, transient
-	Reason  string    `json:"reason,omitempty"` // failure
+	// Question identifies one published question. Answers to a managed flow
+	// must carry it, so a delayed or duplicate submission for an earlier
+	// question is rejected instead of answering the next one.
+	Question string    `json:"question,omitempty"`
+	Kind     EventKind `json:"kind"`
+	Choices  []Choice  `json:"choices,omitempty"`
+	Label    string    `json:"label,omitempty"`  // input prompt or choice question
+	Masked   bool      `json:"masked,omitempty"` // input: the value is a secret
+	Detail   string    `json:"detail,omitempty"` // short instruction or actionable error text
+	URL      string    `json:"url,omitempty"`    // browser
+	Code     string    `json:"code,omitempty"`   // browser, transient
+	Reason   string    `json:"reason,omitempty"` // failure
 }
 
 // Status is a snapshot of a flow.
@@ -217,6 +221,7 @@ type flow struct {
 	secrets []string
 	stdin   io.WriteCloser // code-input actions: the child's private stdin
 	answers chan string    // managed actions: the driver's pending answer
+	pending string         // managed actions: the open question's ID, "" when none
 }
 
 // prompt describes the one login prompt an action's CLI prints. Only a URL
@@ -407,7 +412,7 @@ func (c *Controller) Input(id, nonce, value string) error {
 		return ErrNotExpecting
 	}
 	if f.answers != nil {
-		return c.answerLocked(f, value)
+		return ErrNotExpecting // managed flows need Answer, which names the question
 	}
 	if f.action.CodeLabel != "" {
 		// The child is already running and has printed its URL prompt; the code
@@ -432,6 +437,23 @@ func (c *Controller) Input(id, nonce, value string) error {
 	f.event = Event{Kind: EventBrowser} // waiting on the child
 	c.launchLocked(f, value)
 	return nil
+}
+
+// Answer delivers the user's answer to a managed flow's open question. The
+// question ID from the published event must match; an answer to an earlier
+// question, or a second answer to the same one, is rejected.
+func (c *Controller) Answer(id, nonce, question, value string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f, err := c.lookup(id, nonce)
+	if err != nil {
+		return err
+	}
+	if f.done || f.answers == nil || value == "" || len(value) > maxCode ||
+		question == "" || f.pending == "" || subtle.ConstantTimeCompare([]byte(question), []byte(f.pending)) != 1 {
+		return ErrNotExpecting
+	}
+	return c.answerLocked(f, value)
 }
 
 // Cancel stops a flow and releases its child. Existing credentials are not

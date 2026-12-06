@@ -60,6 +60,7 @@ func (c *Controller) answerLocked(f *flow, value string) error {
 	}
 	select {
 	case f.answers <- value:
+		f.pending = ""
 		f.event = Event{Kind: EventBrowser} // waiting on the driver
 		return nil
 	default:
@@ -83,6 +84,8 @@ func (h *handle) Publish(ev Event) error {
 	if h.f.done {
 		return context.Canceled
 	}
+	ev.Question = ""
+	h.f.pending = ""
 	h.f.event = h.redactLocked(ev)
 	return nil
 }
@@ -100,6 +103,8 @@ func (h *handle) Ask(ctx context.Context, ev Event) (string, error) {
 	case <-h.f.answers:
 	default:
 	}
+	ev.Question = newToken()
+	h.f.pending = ev.Question
 	h.f.event = h.redactLocked(ev)
 	h.c.mu.Unlock()
 	select {

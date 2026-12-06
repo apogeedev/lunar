@@ -44,8 +44,28 @@ type screenPrompt struct {
 }
 
 type screenOption struct {
-	text   string
+	label  string // the option's own label, without its hint
+	hint   string
 	active bool
+}
+
+// parseOption splits "Label (hint)" so a hint can never be matched as, or
+// alter, the label.
+func parseOption(t string) (label, hint string) {
+	t = strings.TrimSpace(t)
+	if strings.HasSuffix(t, ")") {
+		if i := strings.LastIndex(t, " ("); i > 0 {
+			return strings.TrimSpace(t[:i]), strings.TrimSpace(t[i+2 : len(t)-1])
+		}
+	}
+	return t, ""
+}
+
+// plainAnswer reports whether a value is safe to type into the terminal:
+// no line breaks, escape sequences or other control characters that could
+// submit or steer another prompt.
+func plainAnswer(v string) bool {
+	return !strings.ContainsFunc(v, func(r rune) bool { return r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 })
 }
 
 // activePrompt returns the last prompt drawn on the screen when it is still
@@ -76,9 +96,11 @@ func activePrompt(clean string) *screenPrompt {
 		t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "│"))
 		switch {
 		case strings.HasPrefix(t, "●"):
-			p.options = append(p.options, screenOption{strings.TrimSpace(strings.TrimPrefix(t, "●")), true})
+			l, h := parseOption(strings.TrimPrefix(t, "●"))
+			p.options = append(p.options, screenOption{l, h, true})
 		case strings.HasPrefix(t, "○"):
-			p.options = append(p.options, screenOption{strings.TrimSpace(strings.TrimPrefix(t, "○")), false})
+			l, h := parseOption(strings.TrimPrefix(t, "○"))
+			p.options = append(p.options, screenOption{l, h, false})
 		}
 	}
 	return p
@@ -113,6 +135,10 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 	}
 	slave.Close()
 
+	// The reader has its own context so finish can release it even when it is
+	// blocked handing output to a driver that has already returned.
+	readCtx, stopReader := context.WithCancel(ctx)
+	defer stopReader()
 	out := make(chan []byte, 16)
 	readerDone := make(chan struct{})
 	go func() {
@@ -124,7 +150,7 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 			if n > 0 {
 				select {
 				case out <- append([]byte(nil), buf[:n]...):
-				case <-ctx.Done():
+				case <-readCtx.Done():
 					return
 				}
 			}
@@ -148,8 +174,11 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 		}
 		finished = true
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		waitErr = <-exited
+		// Release the reader and the terminal before waiting: a child with
+		// unread output can sit in exit until its terminal is closed.
+		stopReader()
 		master.Close()
+		waitErr = <-exited
 		<-readerDone
 	}
 	defer finish()
@@ -191,7 +220,7 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 		if p == nil {
 			continue
 		}
-		reply, err := answerPrompt(ctx, h, m, answers, used, &keyAsked, p, name)
+		reply, err := answerPrompt(ctx, h, provider, m, answers, used, &keyAsked, p, name)
 		if err != nil {
 			return err
 		}
@@ -222,7 +251,7 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 
 // answerPrompt maps the recognized prompt to its keystrokes. An empty result
 // with a nil error means the prompt is not one of the method's steps.
-func answerPrompt(ctx context.Context, h onboarding.Handle, m Method, answers map[string]string, used map[string]bool, keyAsked *bool, p *screenPrompt, name string) (string, error) {
+func answerPrompt(ctx context.Context, h onboarding.Handle, provider string, m Method, answers map[string]string, used map[string]bool, keyAsked *bool, p *screenPrompt, name string) (string, error) {
 	for _, d := range m.Prompts {
 		if used[d.Key] || !d.Active(answers) || norm(d.Message) != norm(p.message) {
 			continue
@@ -230,6 +259,9 @@ func answerPrompt(ctx context.Context, h onboarding.Handle, m Method, answers ma
 		used[d.Key] = true
 		v := answers[d.Key]
 		if d.Type != "select" {
+			if !plainAnswer(v) {
+				return "", step("invalid_input", "That value contains line breaks or control characters. Enter plain text and try again.")
+			}
 			return v + enter, nil
 		}
 		cur, want := -1, -1
@@ -237,11 +269,22 @@ func answerPrompt(ctx context.Context, h onboarding.Handle, m Method, answers ma
 			if o.active {
 				cur = i
 			}
-			for _, d := range d.Options {
-				if d.Value == v && strings.Contains(norm(o.text), norm(d.Label)) {
-					want = i
-				}
+		}
+		label := ""
+		for _, d := range d.Options {
+			if d.Value == v {
+				label = d.Label
 			}
+		}
+		matches := 0
+		for i, o := range p.options {
+			if label != "" && norm(o.label) == norm(label) {
+				want = i
+				matches++
+			}
+		}
+		if matches > 1 {
+			return "", step("unsupported_step", "OpenCode listed the same choice twice, so Lunar cannot pick one safely. In a terminal, run: opencode auth login --provider "+provider)
 		}
 		if cur < 0 || want < 0 {
 			return "", nil
@@ -260,6 +303,9 @@ func answerPrompt(ctx context.Context, h onboarding.Handle, m Method, answers ma
 		key, err := h.Ask(ctx, onboarding.Event{Kind: onboarding.EventInput, Label: name + " API key", Masked: true})
 		if err != nil {
 			return "", err
+		}
+		if !plainAnswer(key) {
+			return "", step("invalid_input", "That key contains line breaks or control characters. Paste only the key and try again.")
 		}
 		return key + enter, nil
 	}

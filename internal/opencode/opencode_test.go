@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,7 +180,7 @@ func kind(k onboarding.EventKind) func(onboarding.Status) bool {
 func answer(t *testing.T, c *onboarding.Controller, st onboarding.Started, k onboarding.EventKind, value string) onboarding.Status {
 	t.Helper()
 	got := waitFor(t, c, st.Flow, kind(k))
-	if err := c.Input(st.Flow, st.Nonce, value); err != nil {
+	if err := c.Answer(st.Flow, st.Nonce, got.Event.Question, value); err != nil {
 		t.Fatalf("input %q: %v (%+v)", value, err, got)
 	}
 	return got
@@ -237,7 +238,7 @@ func TestLoginCodeOAuthUsesMaskedCodeAndRejectsWrongCode(t *testing.T) {
 		if !in.Event.Masked || in.Event.URL != "https://auth.example.test/authorize?state=abc" || in.Event.Detail == "" {
 			t.Fatalf("%+v", in.Event)
 		}
-		c.Input(st.Flow, st.Nonce, code)
+		reply(c, st, code)
 		done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
 		if (code == "CODE-OK") != (done.Event.Kind == onboarding.EventSuccess) {
 			t.Fatalf("%s: %+v", code, done)
@@ -258,7 +259,7 @@ func TestLoginAPIKeyIsKeyedToChosenProviderAndNeverLeaks(t *testing.T) {
 	if !in.Event.Masked || !strings.Contains(in.Event.Label, "OpenRouter") {
 		t.Fatalf("%+v", in.Event)
 	}
-	c.Input(st.Flow, st.Nonce, synthetic)
+	reply(c, st, synthetic)
 	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
 	if done.Event.Kind != onboarding.EventSuccess {
 		t.Fatalf("%+v", done)
@@ -327,7 +328,7 @@ func TestPluginAPIMethodWithPromptsCompletesThroughPrivateTerminal(t *testing.T)
 	if !key.Event.Masked || !strings.Contains(key.Event.Label, "Acme") {
 		t.Fatalf("%+v", key.Event)
 	}
-	c.Input(st.Flow, st.Nonce, synthetic)
+	reply(c, st, synthetic)
 	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
 	if done.Event.Kind != onboarding.EventSuccess {
 		t.Fatalf("%+v", done)
@@ -357,7 +358,7 @@ func TestPluginAPIMethodWithExchangeButNoPromptsUsesTerminalNotPutAuth(t *testin
 	if !key.Event.Masked {
 		t.Fatalf("%+v", key.Event)
 	}
-	c.Input(st.Flow, st.Nonce, synthetic)
+	reply(c, st, synthetic)
 	b := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Event.URL != "" })
 	if b.Event.URL != "https://auth.example.test/verify?s=1" {
 		t.Fatalf("%+v", b.Event)
@@ -521,7 +522,7 @@ func TestExpiredAndCancelledFlowsReapServerAndKeepCredentials(t *testing.T) {
 				t.Fatalf("%+v", done)
 			}
 			// Late input is ignored and the slot frees only after the child is gone.
-			if err := c.Input(st.Flow, st.Nonce, "late"); err == nil {
+			if err := c.Answer(st.Flow, st.Nonce, "late", "late"); err == nil {
 				t.Fatal("late input accepted")
 			}
 			for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
@@ -578,4 +579,155 @@ func fmtSscanf(name string, pid *int) (int, error) {
 		return 0, os.ErrInvalid
 	}
 	return fmtSscan(strings.TrimPrefix(name, "pid-"), pid)
+}
+
+func reply(c *onboarding.Controller, st onboarding.Started, value string) error {
+	cur, _ := c.Status(st.Flow)
+	return c.Answer(st.Flow, st.Nonce, cur.Event.Question, value)
+}
+
+type stubHandle struct {
+	path string
+	ask  func(context.Context, onboarding.Event) (string, error)
+}
+
+func (h stubHandle) Path() string                   { return h.path }
+func (h stubHandle) Publish(onboarding.Event) error { return nil }
+func (h stubHandle) Ask(ctx context.Context, ev onboarding.Event) (string, error) {
+	return h.ask(ctx, ev)
+}
+
+func regionMethod() Method {
+	return Method{Type: "api", Label: "x", Prompts: []Prompt{{Type: "select", Key: "region", Message: "Region",
+		Options: []Option{{Label: "US", Value: "us"}, {Label: "US Government", Value: "gov"}}}}}
+}
+
+func TestTerminalSelectNeedsOneExactLabelMatch(t *testing.T) {
+	// "US" must not pick "US Government" (or the other way round), even though
+	// each label contains the other's text or a hint is attached.
+	p := newProfile(t)
+	for _, tc := range []struct {
+		value string
+		downs string
+	}{{"us", "downs=0"}, {"gov", "downs=1"}} {
+		m := regionMethod()
+		h := stubHandle{path: p.path}
+		err := terminalLogin(context.Background(), h, p.env, "overlap", m, map[string]string{"region": tc.value}, "Overlap")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.value, err)
+		}
+	}
+	got := observed(t, p, "terminal")
+	if !strings.Contains(got, "downs=0\n") || !strings.Contains(got, "downs=1\n") {
+		t.Fatalf("terminal saw %q", got)
+	}
+}
+
+func TestTerminalAmbiguousSelectStops(t *testing.T) {
+	m := regionMethod()
+	pr := &screenPrompt{message: "Region", options: []screenOption{{"US", "", true}, {"US", "second", false}}}
+	_, err := answerPrompt(context.Background(), stubHandle{}, "acme", m, map[string]string{"region": "us"}, map[string]bool{}, new(bool), pr, "Acme")
+	var se *onboarding.StepError
+	if !errors.As(err, &se) || se.Reason != "unsupported_step" {
+		t.Fatalf("ambiguous select: %v", err)
+	}
+	if l, h := parseOption("US Government (federal)"); l != "US Government" || h != "federal" {
+		t.Fatalf("%q %q", l, h)
+	}
+}
+
+func TestTerminalAnswersRejectControlCharacters(t *testing.T) {
+	m := Method{Type: "api", Label: "x", Prompts: []Prompt{{Type: "text", Key: "tenant", Message: "Tenant"}}}
+	for _, bad := range []string{"a\nb", "a\rb", "\x1b[B", "a\x03", "a\u0085b"} {
+		_, err := answerPrompt(context.Background(), stubHandle{}, "acme", m, map[string]string{"tenant": bad}, map[string]bool{}, new(bool),
+			&screenPrompt{message: "Tenant"}, "Acme")
+		var se *onboarding.StepError
+		if !errors.As(err, &se) || se.Reason != "invalid_input" {
+			t.Fatalf("%q accepted: %v", bad, err)
+		}
+	}
+	key := Method{Type: "api", Label: "x"}
+	h := stubHandle{ask: func(context.Context, onboarding.Event) (string, error) { return synthetic + "\r2nd", nil }}
+	_, err := answerPrompt(context.Background(), h, "acme", key, nil, map[string]bool{}, new(bool), &screenPrompt{message: "Enter your API key"}, "Acme")
+	var se *onboarding.StepError
+	if !errors.As(err, &se) || se.Reason != "invalid_input" || strings.Contains(se.Detail, synthetic) {
+		t.Fatalf("key with line break: %v", err)
+	}
+	ok, err := answerPrompt(context.Background(), stubHandle{}, "acme", m, map[string]string{"tenant": "tenant 1"}, map[string]bool{}, new(bool), &screenPrompt{message: "Tenant"}, "Acme")
+	if err != nil || ok != "tenant 1\r" {
+		t.Fatalf("%q %v", ok, err)
+	}
+}
+
+func TestTerminalEarlyReturnWithBufferedOutputReleasesRunner(t *testing.T) {
+	p := newProfile(t)
+	h := stubHandle{path: p.path, ask: func(ctx context.Context, _ onboarding.Event) (string, error) {
+		// Hold the key question while the child floods the terminal and the
+		// reader fills its buffer, then fail.
+		time.Sleep(1500 * time.Millisecond)
+		return "", errors.New("stop")
+	}}
+	done := make(chan error, 1)
+	go func() {
+		done <- terminalLogin(context.Background(), h, p.env, "flood", Method{Type: "api", Label: "x"}, nil, "Flood")
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected the driver's error")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("terminalLogin did not return; the runtime slot would stay held")
+	}
+	var pid int
+	fmtSscan(strings.TrimSpace(observed(t, p, "pid")), &pid)
+	for end := time.Now().Add(3 * time.Second); syscall.Kill(pid, 0) == nil && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+	}
+	if pid == 0 || syscall.Kill(pid, 0) == nil {
+		t.Fatalf("terminal child %d still running", pid)
+	}
+}
+
+func TestConfiguredOpenCodeKeepsFreeModelsSeparateFromKeyScopedChoices(t *testing.T) {
+	p := newProfile(t)
+	// Free-only: free models are listed apart and nothing is grouped.
+	st, err := Inspect(context.Background(), p.e(), nil)
+	if err != nil || st.SignedIn || len(st.Models.Groups) != 0 || len(st.Models.Free) != 2 {
+		t.Fatalf("free only: %+v %v", st, err)
+	}
+	// Configured: the provider is signed in and exposes free and paid models.
+	p.writeAuth(t, map[string]string{"opencode": "api"})
+	st, err = Inspect(context.Background(), p.e(), nil)
+	if err != nil || !st.SignedIn {
+		t.Fatalf("configured: %+v %v", st, err)
+	}
+	if len(st.Models.Groups) != 1 || st.Models.Groups[0].Provider != FreeProvider ||
+		len(st.Models.Groups[0].Models) != 1 || st.Models.Groups[0].Models[0].Key != "opencode/pro-a" ||
+		st.Models.Total != 1 || st.Models.Shown != 1 {
+		t.Fatalf("groups: %+v total=%d", st.Models.Groups, st.Models.Total)
+	}
+	keys := map[string]bool{}
+	for _, m := range st.Models.Free {
+		keys[m.Key] = true
+	}
+	if len(keys) != 2 || !keys["opencode/free-a"] || !keys["opencode/free-b"] {
+		t.Fatalf("free: %+v", st.Models.Free)
+	}
+	// Free entries do not count against the shared nine-model cutoff.
+	all := []Provider{{ID: FreeProvider, Name: "OpenCode", Models: map[string]Model{}}, {ID: "x", Name: "X", Models: map[string]Model{}}}
+	for i := 0; i < 12; i++ {
+		id := string(rune('a'+i)) + "-free"
+		all[0].Models[id] = Model{ID: id, Cost: &struct {
+			Input  float64 `json:"input"`
+			Output float64 `json:"output"`
+		}{}}
+	}
+	for i := 0; i < 9; i++ {
+		id := "m" + string(rune('a'+i))
+		all[1].Models[id] = Model{ID: id}
+	}
+	m := BuildModels(all, []string{FreeProvider, "x"})
+	if m.Shown != 9 || len(m.Free) != 12 || len(m.More) != 0 {
+		t.Fatalf("%+v", m)
+	}
 }

@@ -24,6 +24,17 @@ type Model struct {
 	Name        string `json:"name"`
 	Status      string `json:"status"`
 	ReleaseDate string `json:"release_date"`
+	Cost        *struct {
+		Input  float64 `json:"input"`
+		Output float64 `json:"output"`
+	} `json:"cost,omitempty"`
+}
+
+// freeAccess reports whether the model is the built-in provider's free
+// access, which needs no credential. A model without cost data is not
+// assumed to be free.
+func freeAccess(providerID string, m Model) bool {
+	return providerID == FreeProvider && m.Cost != nil && m.Cost.Input == 0 && m.Cost.Output == 0
 }
 
 // Providers is the GET /provider response.
@@ -164,9 +175,14 @@ type Models struct {
 	// More holds the choices past the shared cutoff, grouped by provider in
 	// the same order, for a "more..." action. A provider whose models all
 	// fall after the cutoff appears only here.
-	More  []ModelGroup `json:"more"`
-	Shown int          `json:"shown"`
-	Total int          `json:"total"`
+	More []ModelGroup `json:"more"`
+	// Free lists the built-in provider's free models. They need no login, are
+	// not part of any group, the total or the cutoff, even when OpenCode's own
+	// provider is configured with a key and also exposes credential-scoped
+	// models.
+	Free  []ModelPill `json:"free"`
+	Shown int         `json:"shown"`
+	Total int         `json:"total"`
 }
 
 // BuildModels groups the models of the given providers and applies the
@@ -189,6 +205,9 @@ func BuildModels(all []Provider, providers []string) Models {
 			}
 			if m.ID == "" {
 				m.ID = key
+			}
+			if freeAccess(p.ID, m) {
+				continue
 			}
 			ms = append(ms, m)
 		}
@@ -221,6 +240,7 @@ func BuildModels(all []Provider, providers []string) Models {
 			out.More = append(out.More, rest)
 		}
 	}
+	out.Free = FreeModels(all)
 	if out.Groups == nil {
 		out.Groups = []ModelGroup{}
 	}
@@ -231,3 +251,36 @@ func BuildModels(all []Provider, providers []string) Models {
 }
 
 func norm(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+
+// FreeModels lists the built-in provider's free models, newest first.
+func FreeModels(all []Provider) []ModelPill {
+	out := []ModelPill{}
+	for _, p := range all {
+		if p.ID != FreeProvider {
+			continue
+		}
+		var ms []Model
+		for key, m := range p.Models {
+			if m.ID == "" {
+				m.ID = key
+			}
+			if m.Status != "deprecated" && freeAccess(p.ID, m) {
+				ms = append(ms, m)
+			}
+		}
+		sort.Slice(ms, func(i, j int) bool {
+			if ms[i].ReleaseDate != ms[j].ReleaseDate {
+				return ms[i].ReleaseDate > ms[j].ReleaseDate
+			}
+			return ms[i].ID < ms[j].ID
+		})
+		for _, m := range ms {
+			name := m.Name
+			if name == "" {
+				name = m.ID
+			}
+			out = append(out, ModelPill{Key: p.ID + "/" + m.ID, Name: name})
+		}
+	}
+	return out
+}

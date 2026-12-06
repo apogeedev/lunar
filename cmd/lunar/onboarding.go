@@ -124,13 +124,21 @@ func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller) {
 	}))
 	mux.HandleFunc("POST /api/onboarding/flows/{flow}/input", guarded(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Nonce string `json:"nonce"`
-			Value string `json:"value"`
+			Nonce    string `json:"nonce"`
+			Question string `json:"question"`
+			Value    string `json:"value"`
 		}
 		if !decode(w, r, &in) {
 			return
 		}
-		if err := flows.Input(r.PathValue("flow"), in.Nonce, in.Value); err != nil {
+		flow := r.PathValue("flow")
+		var err error
+		if in.Question != "" {
+			err = flows.Answer(flow, in.Nonce, in.Question, in.Value)
+		} else {
+			err = flows.Input(flow, in.Nonce, in.Value)
+		}
+		if err != nil {
 			writeError(w, err)
 			return
 		}
