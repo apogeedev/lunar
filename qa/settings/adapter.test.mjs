@@ -133,3 +133,48 @@ test("a failed cancel is retried and never strands the flow", async () => {
   assert.equal(await again, "cancelled");
   assert.equal(starts, 2);
 });
+
+// Cancelling a replacement sign-in while the old flow's cancel is still pending
+// must not let the replacement start or open a provider page afterwards.
+test("a replacement cancelled during old-flow cleanup never starts", async () => {
+  let starts = 0;
+  let opened = 0;
+  let failCancels = 3; // the first Cancel exhausts its tries
+  let release = null;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let held = false;
+  const cancels = [];
+  globalThis.window = { open() { opened++; } };
+  globalThis.fetch = async (path, options = {}) => {
+    const body = (value, status = 200) => ({ ok: status < 400, status, json: async () => value });
+    if (path === "/api/session") return body({ token: "t" });
+    if (path === "/api/onboarding/codex/start") {
+      starts++;
+      return body({ flow: `c${starts}`, nonce: `n${starts}`, event: { kind: "link", url: "https://example.test/login" } });
+    }
+    if (path.endsWith("/cancel")) {
+      cancels.push(path);
+      if (failCancels > 0) { failCancels--; return body({ error: "unavailable" }, 503); }
+      if (!held) { held = true; await gate; }
+      return body({});
+    }
+    if (path.startsWith("/api/onboarding/flows/")) return body({ flow: "c1", event: { kind: "link", url: "https://example.test/login" } });
+    throw new Error(`unexpected ${path}`);
+  };
+  const { runtimeActions } = await import("../../cmd/lunar/web/adapter.js");
+  const first = runtimeActions.login("codex", { action: "codex.browser" }).then(() => "done", (e) => e.code);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await runtimeActions.cancelLogin("codex"); // fails three times: the flow is stranded
+  assert.equal(await first, "cancelled");
+  const startsBefore = starts;
+  const openedBefore = opened;
+  // The replacement waits on the old flow's cleanup, which is held open.
+  const second = runtimeActions.login("codex", { action: "codex.browser" }).then(() => "done", (e) => e.code);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const cancelled = runtimeActions.cancelLogin("codex"); // Cancel on the replacement panel
+  release();
+  await cancelled;
+  assert.equal(await second, "cancelled");
+  assert.equal(starts, startsBefore, "no new Start after the replacement was cancelled");
+  assert.equal(opened, openedBefore, "no provider page opened");
+});

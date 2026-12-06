@@ -219,16 +219,17 @@ async function login(id, { action, onEvent } = {}) {
     throw failure("terminal_login", "Log in to this runtime with its own command in a terminal, then choose Check again.");
   }
   if (logins.has(id)) throw failure("conflict", "A sign-in is already in progress for this runtime.");
-  // A flow whose cancellation never got through still holds the runtime.
-  if (stranded.has(id) && !(await sendCancel(stranded.get(id)))) {
-    throw failure("conflict", "The previous sign-in couldn’t be cancelled yet. Try again in a moment.");
-  }
-  if (logins.has(id)) throw failure("conflict", "A sign-in is already in progress for this runtime.");
   const attempt = { id, flow: null, nonce: null, cancelled: false, event: null };
   attempt.finished = new Promise((resolve) => { attempt.finish = resolve; });
-  logins.set(id, attempt);
+  logins.set(id, attempt); // registered before any await so a Cancel always finds it
   const cancelled = () => failure("cancelled");
   try {
+    // A flow whose cancellation never got through still holds the runtime.
+    const previous = stranded.get(id);
+    if (previous && !(await sendCancel(previous))) {
+      throw failure("conflict", "The previous sign-in couldn’t be cancelled yet. Try again in a moment.");
+    }
+    if (attempt.cancelled) throw cancelled(); // cancelled while the old flow was being released
     let status;
     try {
       status = await (await post(`/api/onboarding/${encodeURIComponent(id)}/start`, { action })).json();
@@ -291,15 +292,22 @@ async function login(id, { action, onEvent } = {}) {
 // Cancels the server-side flow, retrying transient failures. Only an
 // acknowledgement (or the server saying the flow no longer exists) releases it;
 // otherwise the attempt is kept in `stranded` so a later Cancel or Start retries.
-async function sendCancel(attempt) {
+function sendCancel(attempt) {
+  // Overlapping calls for one attempt share a single acknowledgement.
+  attempt.cancelling ??= cancelFlow(attempt).finally(() => { attempt.cancelling = null; });
+  return attempt.cancelling;
+}
+
+async function cancelFlow(attempt) {
+  const release = () => { if (stranded.get(attempt.id) === attempt) stranded.delete(attempt.id); };
   for (let tries = 0; tries < CANCEL_TRIES; tries++) {
     if (tries) await sleep(CANCEL_RETRY_MS);
     try {
       await post(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}/cancel`, { nonce: attempt.nonce });
-      stranded.delete(attempt.id);
+      release();
       return true;
     } catch (error) {
-      if (/: (404|410)$/.test(error.message)) { stranded.delete(attempt.id); return true; }
+      if (/: (404|410)$/.test(error.message)) { release(); return true; }
       console.error(error);
     }
   }
