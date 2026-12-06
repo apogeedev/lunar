@@ -1,0 +1,441 @@
+// Package onboarding runs sign-in flows for the supported agent CLIs. A flow
+// starts one allowlisted CLI action as a private child process, turns its
+// output into typed events, and guarantees the child is released on cancel,
+// expiry, completion or Close. Secrets only travel over the child's stdin; they
+// are never put in argv, events, logs or stored state.
+package onboarding
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// EventKind is the type of an Event.
+type EventKind string
+
+const (
+	EventChoice  EventKind = "choice"  // pick one of Choices
+	EventInput   EventKind = "input"   // masked input is expected
+	EventBrowser EventKind = "browser" // open URL (and enter Code) in the provider's page
+	EventSuccess EventKind = "success" // installed, supported and signed in
+	EventFailure EventKind = "failure" // recoverable; Reason is a stable code
+)
+
+// Failure reasons.
+const (
+	ReasonNotReady  = "not_ready"  // CLI missing or unsupported
+	ReasonFailed    = "failed"     // the CLI exited unsuccessfully
+	ReasonNotSigned = "not_signed" // CLI exited cleanly but is still signed out
+	ReasonTimeout   = "timeout"
+	ReasonCancelled = "cancelled"
+	ReasonShutdown  = "shutdown"
+)
+
+// Choice is one allowed action offered to the user.
+type Choice struct {
+	Action string `json:"action"`
+	Label  string `json:"label"`
+}
+
+// Event is what the UI sees; it never contains process output or secrets.
+type Event struct {
+	Kind    EventKind `json:"kind"`
+	Choices []Choice  `json:"choices,omitempty"`
+	Label   string    `json:"label,omitempty"`  // input prompt
+	URL     string    `json:"url,omitempty"`    // browser
+	Code    string    `json:"code,omitempty"`   // browser, transient
+	Reason  string    `json:"reason,omitempty"` // failure
+}
+
+// Status is a snapshot of a flow.
+type Status struct {
+	Flow    string `json:"flow"`
+	Runtime string `json:"runtime"`
+	Done    bool   `json:"done"`
+	Event   Event  `json:"event"`
+}
+
+// Started is returned by Start. Nonce must accompany Input and Cancel; it is
+// only ever returned here.
+type Started struct {
+	Status
+	Nonce string `json:"nonce"`
+}
+
+// Action is an allowlisted CLI invocation.
+type Action struct {
+	ID      string
+	Runtime string
+	Label   string
+	Args    []string
+	// SecretLabel, when set, asks for masked input delivered on stdin.
+	SecretLabel string
+}
+
+// Actions is the allowlist, in display order. Nothing else is ever executed.
+func Actions() []Action {
+	return []Action{
+		{ID: "claude.subscription", Runtime: "claude", Label: "Sign in with Claude subscription", Args: []string{"auth", "login", "--claudeai"}},
+		{ID: "claude.console", Runtime: "claude", Label: "Sign in with Anthropic Console", Args: []string{"auth", "login", "--console"}},
+		{ID: "codex.browser", Runtime: "codex", Label: "Sign in with ChatGPT", Args: []string{"login"}},
+		{ID: "codex.device", Runtime: "codex", Label: "Sign in with a device code", Args: []string{"login", "--device-auth"}},
+		{ID: "codex.apikey", Runtime: "codex", Label: "Use an API key", Args: []string{"login", "--with-api-key"}, SecretLabel: "OpenAI API key"},
+		{ID: "opencode.login", Runtime: "opencode", Label: "Sign in to a provider", Args: []string{"auth", "login"}},
+	}
+}
+
+// Readiness reports whether a runtime is installed, supported, and signed in.
+type Readiness struct {
+	Path      string // resolved executable; empty when missing
+	Supported bool
+	SignedIn  bool
+}
+
+// Options configures a Controller. Ready is required.
+type Options struct {
+	// Ready probes one runtime by registry ID.
+	Ready func(ctx context.Context, runtime string) Readiness
+	// Env is the child environment base; nil means os.Environ().
+	Env []string
+	// Expiry bounds a flow; zero means 10 minutes.
+	Expiry time.Duration
+	// Grace is how long finished flows stay queryable; zero means 1 minute.
+	Grace time.Duration
+}
+
+// Errors returned for bad requests.
+var (
+	ErrUnknownAction = errors.New("onboarding: unknown action")
+	ErrUnknownFlow   = errors.New("onboarding: unknown flow")
+	ErrBadNonce      = errors.New("onboarding: wrong attempt")
+	ErrBusy          = errors.New("onboarding: runtime already has an active flow")
+	ErrNotExpecting  = errors.New("onboarding: flow is not waiting for input")
+	ErrClosed        = errors.New("onboarding: closed")
+)
+
+// Controller owns all flows.
+type Controller struct {
+	opts   Options
+	mu     sync.Mutex
+	flows  map[string]*flow
+	active map[string]*flow // by runtime
+	closed bool
+}
+
+// New returns a Controller.
+func New(opts Options) *Controller {
+	if opts.Expiry <= 0 {
+		opts.Expiry = 10 * time.Minute
+	}
+	if opts.Grace <= 0 {
+		opts.Grace = time.Minute
+	}
+	return &Controller{opts: opts, flows: map[string]*flow{}, active: map[string]*flow{}}
+}
+
+type flow struct {
+	id, nonce, runtime string
+	action             Action
+	path               string
+	ctx                context.Context
+	cancel             context.CancelFunc
+	timer              *time.Timer
+
+	// Guarded by Controller.mu.
+	event   Event
+	done    bool
+	started bool // process launched
+	secrets []string
+}
+
+func newToken() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err) // the system random source failing is unrecoverable
+	}
+	return hex.EncodeToString(b)
+}
+
+// Choices lists the allowed actions of a runtime.
+func Choices(runtime string) []Choice {
+	var out []Choice
+	for _, a := range Actions() {
+		if a.Runtime == runtime {
+			out = append(out, Choice{a.ID, a.Label})
+		}
+	}
+	return out
+}
+
+// Start begins a flow. With an empty action it only offers the runtime's
+// choices and holds no process. Starting while the runtime has an active flow fails with ErrBusy.
+func (c *Controller) Start(ctx context.Context, runtime, actionID string) (Started, error) {
+	var action Action
+	if actionID != "" {
+		found := false
+		for _, a := range Actions() {
+			if a.ID == actionID && a.Runtime == runtime {
+				action, found = a, true
+			}
+		}
+		if !found {
+			return Started{}, ErrUnknownAction
+		}
+	} else if len(Choices(runtime)) == 0 {
+		return Started{}, ErrUnknownAction
+	}
+
+	// Probe before taking the slot, so a slow probe never blocks others.
+	var ready Readiness
+	if actionID != "" {
+		ready = c.opts.Ready(ctx, runtime)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return Started{}, ErrClosed
+	}
+	if c.active[runtime] != nil {
+		return Started{}, ErrBusy
+	}
+	f := &flow{id: newToken(), nonce: newToken(), runtime: runtime, action: action}
+	c.flows[f.id] = f
+	switch {
+	case actionID == "":
+		f.event = Event{Kind: EventChoice, Choices: Choices(runtime)}
+		c.finishLocked(f, f.event) // choosing holds no process; the next Start is a new flow
+		return c.startedLocked(f), nil
+	case ready.Path == "" || !ready.Supported:
+		c.finishLocked(f, Event{Kind: EventFailure, Reason: ReasonNotReady})
+		return c.startedLocked(f), nil
+	}
+	f.path = ready.Path
+	c.active[runtime] = f
+	f.ctx, f.cancel = context.WithCancel(context.Background())
+	f.timer = time.AfterFunc(c.opts.Expiry, func() { c.end(f, Event{Kind: EventFailure, Reason: ReasonTimeout}) })
+	if action.SecretLabel != "" {
+		f.event = Event{Kind: EventInput, Label: action.SecretLabel}
+	} else {
+		f.event = Event{Kind: EventBrowser}
+		c.launchLocked(f, "")
+	}
+	return c.startedLocked(f), nil
+}
+
+func (c *Controller) startedLocked(f *flow) Started {
+	return Started{Status: c.statusLocked(f), Nonce: f.nonce}
+}
+
+func (c *Controller) statusLocked(f *flow) Status {
+	return Status{Flow: f.id, Runtime: f.runtime, Done: f.done, Event: f.event}
+}
+
+// Status reports a flow's current event.
+func (c *Controller) Status(id string) (Status, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f := c.flows[id]
+	if f == nil {
+		return Status{}, ErrUnknownFlow
+	}
+	return c.statusLocked(f), nil
+}
+
+func (c *Controller) lookup(id, nonce string) (*flow, error) {
+	f := c.flows[id]
+	if f == nil {
+		return nil, ErrUnknownFlow
+	}
+	if subtle.ConstantTimeCompare([]byte(nonce), []byte(f.nonce)) != 1 {
+		return nil, ErrBadNonce
+	}
+	return f, nil
+}
+
+// Input delivers a masked value to the flow's child over stdin.
+func (c *Controller) Input(id, nonce, value string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f, err := c.lookup(id, nonce)
+	if err != nil {
+		return err
+	}
+	if f.done || f.started || f.action.SecretLabel == "" || value == "" {
+		return ErrNotExpecting
+	}
+	f.secrets = append(f.secrets, value)
+	f.event = Event{Kind: EventBrowser} // waiting on the child
+	c.launchLocked(f, value)
+	return nil
+}
+
+// Cancel stops a flow and releases its child. Existing credentials are not
+// touched; the child is only killed.
+func (c *Controller) Cancel(id, nonce string) error {
+	c.mu.Lock()
+	f, err := c.lookup(id, nonce)
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	c.end(f, Event{Kind: EventFailure, Reason: ReasonCancelled})
+	return nil
+}
+
+// Close ends every flow and waits for no child to remain.
+func (c *Controller) Close() {
+	c.mu.Lock()
+	c.closed = true
+	var all []*flow
+	for _, f := range c.active {
+		all = append(all, f)
+	}
+	c.mu.Unlock()
+	for _, f := range all {
+		c.end(f, Event{Kind: EventFailure, Reason: ReasonShutdown})
+	}
+}
+
+// end finishes f once; later callers and late callbacks are ignored.
+func (c *Controller) end(f *flow, ev Event) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.finishLocked(f, ev)
+}
+
+func (c *Controller) finishLocked(f *flow, ev Event) {
+	if f.done {
+		return
+	}
+	f.done, f.event, f.secrets = true, ev, nil
+	if c.active[f.runtime] == f {
+		delete(c.active, f.runtime)
+	}
+	if f.timer != nil {
+		f.timer.Stop()
+	}
+	if f.cancel != nil {
+		f.cancel()
+	}
+	time.AfterFunc(c.opts.Grace, func() {
+		c.mu.Lock()
+		delete(c.flows, f.id)
+		c.mu.Unlock()
+	})
+}
+
+var (
+	urlPattern  = regexp.MustCompile(`https://[^\s"'<>\x1b]+`)
+	codePattern = regexp.MustCompile(`\b[A-Z0-9]{4,5}-[A-Z0-9]{4,5}\b`)
+	ansi        = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+)
+
+const maxLine = 8 << 10
+
+// launchLocked starts the child. Callbacks check f.done under the lock, so
+// anything arriving after the flow ended is ignored.
+func (c *Controller) launchLocked(f *flow, secret string) {
+	f.started = true
+	cmd := exec.CommandContext(f.ctx, f.path, f.action.Args...)
+	env := c.opts.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	cmd.Env = env
+	cmd.Dir = os.TempDir()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 500 * time.Millisecond
+	pr, pw := io.Pipe()
+	cmd.Stdout, cmd.Stderr = pw, pw
+	if secret != "" {
+		cmd.Stdin = strings.NewReader(secret + "\n")
+	}
+	if err := cmd.Start(); err != nil {
+		pw.Close()
+		c.finishLocked(f, Event{Kind: EventFailure, Reason: ReasonFailed})
+		return
+	}
+	go c.scan(f, pr)
+	go func() {
+		err := cmd.Wait()
+		// Reap descendants that outlive the CLI.
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		pw.Close()
+		c.complete(f, err == nil)
+	}()
+}
+
+func (c *Controller) scan(f *flow, r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 4096), maxLine)
+	for sc.Scan() {
+		line := ansi.ReplaceAllString(sc.Text(), "")
+		url := urlPattern.FindString(line)
+		code := codePattern.FindString(line)
+		if url == "" && code == "" {
+			continue
+		}
+		c.mu.Lock()
+		if !f.done {
+			ev := f.event
+			ev.Kind = EventBrowser
+			ev.Label = ""
+			if url != "" {
+				ev.URL = strings.TrimRight(url, ".,)")
+			}
+			if code != "" {
+				ev.Code = code
+			}
+			ev.URL, ev.Code = redact(ev.URL, f.secrets), redact(ev.Code, f.secrets)
+			f.event = ev
+		}
+		c.mu.Unlock()
+	}
+	io.Copy(io.Discard, r) // never block the child on a long line
+}
+
+func redact(s string, secrets []string) string {
+	for _, sec := range secrets {
+		if sec != "" {
+			s = strings.ReplaceAll(s, sec, "[redacted]")
+		}
+	}
+	return s
+}
+
+// complete verifies the outcome with a fresh probe, so success always means
+// installed, supported and signed in.
+func (c *Controller) complete(f *flow, exitedOK bool) {
+	c.mu.Lock()
+	if f.done {
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	if !exitedOK {
+		c.end(f, Event{Kind: EventFailure, Reason: ReasonFailed})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	r := c.opts.Ready(ctx, f.runtime)
+	if r.Path != "" && r.Supported && r.SignedIn {
+		c.end(f, Event{Kind: EventSuccess})
+		return
+	}
+	c.end(f, Event{Kind: EventFailure, Reason: ReasonNotSigned})
+}

@@ -1,0 +1,116 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+
+	"lunar/internal/board"
+	"lunar/internal/onboarding"
+	"lunar/internal/runtimes"
+)
+
+const sessionHeader = "X-Lunar-Session"
+
+// newOnboarding builds the flow controller that probes the real runtimes.
+func newOnboarding(opts runtimes.Options) *onboarding.Controller {
+	return onboarding.New(onboarding.Options{
+		Ready: func(ctx context.Context, id string) onboarding.Readiness {
+			for _, row := range runtimes.Detect(ctx, opts).Runtimes {
+				if row.ID == id {
+					return onboarding.Readiness{
+						Path:      row.Install.Path,
+						Supported: row.Version.State == runtimes.VersionSupported,
+						SignedIn:  row.Auth.State == runtimes.AuthSignedIn,
+					}
+				}
+			}
+			return onboarding.Readiness{}
+		},
+	})
+}
+
+// registerOnboarding binds the onboarding API to the local app session: GET
+// /api/session hands the page a random token for this process, and every
+// onboarding call must echo it in a header a foreign page cannot set without
+// a preflight this server never grants. Each flow additionally has its own
+// nonce, so a second tab cannot drive another tab's attempt.
+func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		panic(err)
+	}
+	session := hex.EncodeToString(raw)
+	guarded := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if subtle.ConstantTimeCompare([]byte(r.Header.Get(sessionHeader)), []byte(session)) != 1 {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "no_session"})
+				return
+			}
+			h(w, r)
+		}
+	}
+	decode := func(w http.ResponseWriter, r *http.Request, v any) bool {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(v); err != nil {
+			writeError(w, board.ErrInvalid)
+			return false
+		}
+		return true
+	}
+
+	mux.HandleFunc("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"token": session})
+	})
+	mux.HandleFunc("POST /api/onboarding/{runtime}/start", guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Action string `json:"action"`
+		}
+		if r.ContentLength != 0 && !decode(w, r, &in) {
+			return
+		}
+		st, err := flows.Start(r.Context(), r.PathValue("runtime"), in.Action)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, st)
+	}))
+	mux.HandleFunc("GET /api/onboarding/flows/{flow}", guarded(func(w http.ResponseWriter, r *http.Request) {
+		st, err := flows.Status(r.PathValue("flow"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	}))
+	mux.HandleFunc("POST /api/onboarding/flows/{flow}/input", guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Nonce string `json:"nonce"`
+			Value string `json:"value"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		if err := flows.Input(r.PathValue("flow"), in.Nonce, in.Value); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	mux.HandleFunc("POST /api/onboarding/flows/{flow}/cancel", guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Nonce string `json:"nonce"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		if err := flows.Cancel(r.PathValue("flow"), in.Nonce); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"lunar/internal/board"
+	"lunar/internal/onboarding"
 	"lunar/internal/runtimes"
 )
 
@@ -23,7 +24,7 @@ const (
 // newHandler serves the embedded web assets, with the Overview at "/", and the
 // board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
 // writes are refused.
-func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot) (http.Handler, error) {
+func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller) (http.Handler, error) {
 	assets, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		return nil, err
@@ -44,6 +45,7 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	mux.HandleFunc("GET /api/runtimes", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, detect(r.Context()))
 	})
+	registerOnboarding(mux, flows)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Name string `json:"name"`
@@ -164,6 +166,14 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusNotFound, "project_not_found"
 	case errors.Is(err, board.ErrProjectOccupied):
 		status, code = http.StatusConflict, "project_occupied"
+	case errors.Is(err, onboarding.ErrUnknownAction), errors.Is(err, onboarding.ErrUnknownFlow):
+		status, code = http.StatusNotFound, "not_found"
+	case errors.Is(err, onboarding.ErrBadNonce):
+		status, code = http.StatusForbidden, "wrong_attempt"
+	case errors.Is(err, onboarding.ErrBusy), errors.Is(err, onboarding.ErrNotExpecting):
+		status, code = http.StatusConflict, "conflict"
+	case errors.Is(err, onboarding.ErrClosed):
+		status, code = http.StatusServiceUnavailable, "shutting_down"
 	case errors.Is(err, board.ErrCardNotDone):
 		status, code = http.StatusConflict, "card_not_done"
 	default:
