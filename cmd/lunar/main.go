@@ -68,9 +68,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flows := newOnboarding(runtimes.Options{})
 	// Shutdown releases every child, after the server stops taking requests.
 	defer flows.Close()
-	handler, err := newHandler(store, func(ctx context.Context) runtimes.Snapshot {
-		return runtimes.Detect(ctx, runtimes.Options{})
-	}, flows)
+	handler, err := newHandler(store, appDetect(runtimes.Options{}), flows)
 	if err != nil {
 		listener.Close()
 		return err
@@ -121,4 +119,11 @@ func listenLoopback(addr string) (net.Listener, error) {
 		return nil, fmt.Errorf("address %q is not a loopback IP such as 127.0.0.1", addr)
 	}
 	return net.Listen("tcp", addr)
+}
+
+// appDetect is the runtime detection the app serves: the common row, with the
+// no-turn model probe for signed-in runtimes that support it.
+func appDetect(opts runtimes.Options) func(context.Context) runtimes.Snapshot {
+	opts.ProbeModels = true
+	return func(ctx context.Context) runtimes.Snapshot { return runtimes.Detect(ctx, opts) }
 }

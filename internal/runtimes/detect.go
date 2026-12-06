@@ -20,7 +20,7 @@ type (
 	VersionState string
 	// AuthState says whether the CLI holds credentials.
 	AuthState string
-	// ModelsState is reserved: model discovery is a later milestone.
+	// ModelsState says whether the model catalog was read.
 	ModelsState string
 )
 
@@ -38,6 +38,8 @@ const (
 	AuthUnknown   AuthState = "unknown"
 
 	ModelsNotProbed ModelsState = "not_probed"
+	ModelsReady     ModelsState = "ready"
+	ModelsFailed    ModelsState = "failed" // probe ran but gave no catalog; sign-in is unaffected
 )
 
 // Row is the independent status of one CLI.
@@ -56,9 +58,16 @@ type Row struct {
 	} `json:"version"`
 	Auth struct {
 		State AuthState `json:"state"`
+		// ExpiresAt is the CLI's reported login expiry, when it reports one.
+		ExpiresAt string `json:"expiresAt,omitempty"`
 	} `json:"auth"`
 	Models struct {
 		State ModelsState `json:"state"`
+		// Profile names the profile the catalog came from: "isolated" means a
+		// neutral directory with no user, project or local settings, so it may
+		// differ from the profile agents will actually run with.
+		Profile string  `json:"profile,omitempty"`
+		Items   []Model `json:"items,omitempty"`
 	} `json:"models"`
 }
 
@@ -79,6 +88,9 @@ type Options struct {
 	// SkipAuth omits the sign-in probes, leaving auth unknown. Preflights use
 	// it so they never touch credential storage.
 	SkipAuth bool
+	// ProbeModels reads the model catalog of signed-in runtimes that support
+	// it. It never sends a user turn.
+	ProbeModels bool
 }
 
 const (
@@ -141,10 +153,22 @@ func detectOne(ctx context.Context, spec Spec, opts Options) Row {
 		out, err := run(ctx, path, spec.AuthArgs, env, opts.Timeout)
 		var timedOut *timeoutError
 		if !errors.As(err, &timedOut) {
-			row.Auth.State = spec.parseAuth(strings.TrimSpace(out), err == nil)
+			out = strings.TrimSpace(out)
+			row.Auth.State = spec.parseAuth(out, err == nil)
+			if spec.parseExpiry != nil {
+				row.Auth.ExpiresAt = spec.parseExpiry(out)
+			}
 		}
 	}
 	wg.Wait()
+	if opts.ProbeModels && spec.probeModels && row.Auth.State == AuthSignedIn && row.Version.State == VersionSupported {
+		models, err := ProbeClaudeModels(ctx, path, env, opts.Timeout)
+		if err != nil {
+			row.Models.State = ModelsFailed
+		} else {
+			row.Models.State, row.Models.Items, row.Models.Profile = ModelsReady, models, ProfileIsolated
+		}
+	}
 	return row
 }
 
