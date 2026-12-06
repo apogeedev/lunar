@@ -32,11 +32,19 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   const autoOpened = new Set();
   let checks = 0;
   let dialogEvents = 0; // opens and closes, to honor a dismissal during a pending check
-  let bannerKey = null;
+  let landingEvents = null; // dialogEvents when the landing check began, until a snapshot is accepted
+  const bannerText_ = el("span");
+  const bannerLink = el("a", { href: "#runtimes" }, "Review runtimes");
+  bannerLink.addEventListener("click", (event) => {
+    event.preventDefault();
+    open({ target: "row" });
+  });
+  banner.replaceChildren(bannerText_, " ", bannerLink);
 
   async function check({ mode }) {
     const mine = ++checks;
-    const events = dialogEvents;
+    let events = dialogEvents;
+    if (mode === "landing") landingEvents = events;
     let snapshot;
     try {
       snapshot = await source.load();
@@ -48,6 +56,13 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       summary.state = "check_failed";
     }
     if (mine !== checks) return; // a newer check owns the result
+    // The landing decision survives a passive refresh that superseded it.
+    let mayOpen = mode !== "passive";
+    if (landingEvents !== null) {
+      mayOpen = true;
+      events = landingEvents;
+      landingEvents = null;
+    }
     if (!loadFailed) summary = classify(snapshot);
     paintBanner();
     // An accepted snapshot that reports the runtime configured ends its login.
@@ -61,27 +76,21 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     } else {
       paint();
     }
-    if (mode !== "passive" && events === dialogEvents && autoOpens(summary) && !autoOpened.has(summary.key) && !document.querySelector("dialog[open]")) {
+    if (mayOpen && events === dialogEvents && autoOpens(summary) && !autoOpened.has(summary.key) && !document.querySelector("dialog[open]")) {
       autoOpened.add(summary.key);
       open({ target: "anchor" });
     }
   }
 
   function paintBanner() {
-    // The banner stays while Settings is open so its link survives for focus
-    // restoration; an unchanged banner is left alone so a poll cannot drop focus.
+    // The banner stays while Settings is open so its link survives for focus restoration.
     const show = needsAttention(summary);
     banner.hidden = !show;
-    const next = show ? bannerText(summary) : null;
-    if (next === bannerKey) return;
-    bannerKey = next;
-    if (!show) return banner.replaceChildren();
-    const link = el("a", { href: "#runtimes" }, "Review runtimes");
-    link.addEventListener("click", (event) => {
-      event.preventDefault();
-      open({ target: "row" });
-    });
-    banner.replaceChildren(el("span", {}, next), " ", link);
+    // One persistent link; only the message changes, so focus is never dropped.
+    if (show) {
+      const next = bannerText(summary);
+      if (bannerText_.textContent !== next) bannerText_.textContent = next;
+    }
   }
 
   // Replaces the content, keeping the focused control focused. A poll must not

@@ -73,6 +73,7 @@ try {
   check("dialog has Settings heading and Runtimes rail", await dialog(page).getByRole("heading", { name: "Settings" }).count() === 1 && await dialog(page).getByRole("link", { name: "Runtimes" }).count() === 1);
   await page.keyboard.press("Escape");
   check("dismissing leaves a Review runtimes banner", await page.locator("#attention").getByRole("link", { name: "Review runtimes" }).isVisible());
+  await page.waitForFunction(() => document.activeElement?.id === "settings-open", null, { timeout: 2000 }).catch(() => {});
   check("focus restored to the opener", (await focused(page)) === "settings-open");
   await page.evaluate(() => window.__runtimes.set("noneInstalled"));
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
@@ -112,6 +113,7 @@ try {
   await page.locator("#attention").getByRole("link", { name: "Review runtimes" }).click();
   check("banner focuses the first affected row", await page.evaluate(() => document.activeElement.dataset.id) === "codex");
   await page.keyboard.press("Escape");
+  await dialog(page).waitFor({ state: "detached" });
   check("closing restores board scroll", await page.locator("#board").evaluate((b) => b.scrollLeft) === 30);
   await page.getByRole("button", { name: "Settings" }).focus();
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
@@ -142,6 +144,29 @@ try {
   await page.clock.fastForward(31000);
   await page.keyboard.press("Escape");
   check("closing returns focus to the Review runtimes link", await page.evaluate(() => document.activeElement?.textContent) === "Review runtimes");
+  // Changing the affected runtimes updates the message, not the link node.
+  await link.focus();
+  await page.evaluate(() => window.__runtimes.set("twoUnhealthy"));
+  await page.clock.fastForward(31000);
+  await page.waitForTimeout(100);
+  check("changed banner text keeps the link focused", await page.evaluate(() => document.activeElement?.textContent) === "Review runtimes"
+    && (await page.locator("#attention").textContent()).includes("Codex and OpenCode"));
+  await page.keyboard.press("Enter");
+  await dialog(page).waitFor();
+  await page.evaluate(() => window.__runtimes.set("oneHealthyOneUnhealthy"));
+  await page.clock.fastForward(31000);
+  await page.waitForTimeout(100);
+  await page.keyboard.press("Escape");
+  check("opener restored after banner text changed under the dialog", await page.evaluate(() => document.activeElement?.textContent) === "Review runtimes");
+  await page.close();
+
+  // Landing check superseded by a passive refresh still auto-opens.
+  page = await browser.newPage();
+  await page.goto(`${base}/?runtimes=noneInstalled&hold`);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.evaluate(() => window.__runtimes.release());
+  await settle(page);
+  check("passive refresh during landing does not suppress auto-open", await dialog(page).count() === 1);
   await page.close();
 
   // 2. Dismissal during a pending check, and passive focus after a changed state.

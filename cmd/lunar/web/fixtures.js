@@ -54,6 +54,8 @@ export function fixtureSource(name) {
     // hold() makes the next loads wait until release(), like slow probes.
     hold: () => { gate = new Promise((resolve) => { window.__runtimes.release = () => { gate = null; resolve(); }; }); },
   };
+  // ?hold starts with the first load held, like slow initial probes.
+  if (new URLSearchParams(location.search).has("hold")) window.__runtimes.hold();
   return {
     async load() {
       if (gate) await gate;
