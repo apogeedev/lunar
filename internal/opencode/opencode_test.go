@@ -384,7 +384,7 @@ func TestPluginAPIMethodWithPromptsCompletesThroughPrivateTerminal(t *testing.T)
 }
 
 func TestTerminalPublishesOnlyVerificationLinksNotEchoedAnswers(t *testing.T) {
-	for _, tenant := range []string{"https://tenant.example.test", "Visit https://tenant.example.test"} {
+	for _, tenant := range []string{"https://tenant.example.test", "Visit https://tenant.example.test", "example", "a"} {
 		t.Run(tenant, func(t *testing.T) { verificationLinksCase(t, tenant) })
 	}
 }
@@ -405,6 +405,19 @@ func TestVerificationURLIgnoresPromptHeadingsAndEchoes(t *testing.T) {
 		if u := verificationURL(in); u != "https://a.example.test/v" {
 			t.Errorf("%s: got %q", name, u)
 		}
+	}
+}
+
+func TestVerificationURLEchoNeedsWholeLineMatch(t *testing.T) {
+	in := "◇  Key\n│  ▪▪▪▪\n│\n│  Verify at https://auth.example.test/verify?s=2\n"
+	for _, typed := range []string{"example", "a", "Verify"} {
+		if u := verificationURL(in, typed); u != "https://auth.example.test/verify?s=2" {
+			t.Errorf("typed %q: got %q", typed, u)
+		}
+	}
+	echo := "Verify at https://x.example.test/v\n"
+	if u := verificationURL(echo, "Verify at https://x.example.test/v"); u != "" {
+		t.Errorf("standalone echo published %q", u)
 	}
 }
 

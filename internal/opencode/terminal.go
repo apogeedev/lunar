@@ -161,11 +161,17 @@ func verificationURL(clean string, sent ...string) string {
 	return ""
 }
 
-// echoes reports whether a line repeats an answer Lunar itself typed (the
-// terminal may echo it back outside any prompt block).
+// echoes reports whether a line is a standalone repeat of an answer Lunar
+// itself typed (the terminal may echo it back outside any prompt block). The
+// whole line must equal the answer once terminal decoration is removed, so a
+// genuine instruction that merely contains the answer is never an echo.
 func echoes(line string, sent []string) bool {
+	line = strings.TrimSpace(strings.Trim(line, " \t│┃|◇◆└┌├"))
+	if line == "" {
+		return false
+	}
 	for _, a := range sent {
-		if a != "" && strings.Contains(line, a) {
+		if strings.TrimSpace(a) == line {
 			return true
 		}
 	}

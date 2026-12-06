@@ -314,7 +314,7 @@ func fakeTerminalLogin(provider, method string) {
 		fakeObserve("terminal", "tenant="+tenant+" region="+region)
 		fmt.Print("◆  Enter your API key\r\n│  _\r\n└\r\n")
 		line()
-		if strings.Contains(tenant, "https://") {
+		if strings.Contains(tenant, "https://") || tenant == "example" || tenant == "a" {
 			fmt.Print("◇  Enter your API key\r\n│  ▪▪▪▪\r\n│\r\n│  Verify at https://auth.example.test/verify?s=2\r\n")
 			time.Sleep(300 * time.Millisecond)
 		}
