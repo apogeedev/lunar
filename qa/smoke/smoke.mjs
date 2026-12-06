@@ -38,22 +38,33 @@ function findChrome() {
 function startServer(data) {
   const child = spawn(binary, ["-addr", "127.0.0.1:0", "-data", data], { stdio: ["ignore", "pipe", "pipe"] });
   let log = "";
+  let exited = false;
   child.stderr.on("data", (d) => { log += d; });
+  // Resolves once the child is gone, whether it exited or never started.
+  const gone = new Promise((done) => {
+    child.once("exit", () => { exited = true; done(); });
+    child.once("error", () => { exited = true; done(); });
+  });
   const url = new Promise((ok, fail) => {
     let out = "";
+    const timer = setTimeout(() => fail(new Error("lunar did not start")), 15000);
+    const settle = (fn, value) => { clearTimeout(timer); fn(value); };
     child.stdout.on("data", (d) => {
       out += d;
       const m = out.match(/Lunar Overview (http:\/\/\S+)/);
-      if (m) ok(m[1]);
+      if (m) settle(ok, m[1]);
     });
-    child.on("exit", (code) => fail(new Error(`lunar exited ${code}: ${log}`)));
-    setTimeout(() => fail(new Error("lunar did not start")), 15000);
+    child.once("error", (e) => settle(fail, e));
+    child.once("exit", (code) => settle(fail, new Error(`lunar exited ${code} before printing its URL: ${log}`)));
   });
-  const stop = () => new Promise((done) => {
-    child.removeAllListeners("exit");
-    child.once("exit", done);
+  url.catch(() => {}); // the caller's await reports it; this only avoids an unhandled rejection
+  const stop = async () => {
+    if (exited) return;
     child.kill("SIGINT");
-  });
+    const force = setTimeout(() => child.kill("SIGKILL"), 5000);
+    await gone;
+    clearTimeout(force);
+  };
   return { url, stop, log: () => log };
 }
 
@@ -145,22 +156,35 @@ try {
   if (shots) await page.screenshot({ path: join(shots, "details-desktop.png") });
 
   step("Move across lanes to Done using only the keyboard");
-  await page.getByRole("button", { name: "Move card" }).focus();
+  const focused = () => page.evaluate(() => { const n = document.activeElement; return n ? (n.id || n.textContent.trim() || n.tagName) : ""; });
+  const order = [];
+  for (let i = 0; i < 4 && (await focused()) !== "Move card"; i++) { await page.keyboard.press("Tab"); order.push(await focused()); }
+  check("Tab from the dialog reaches “Move card”", (await focused()) === "Move card", order.join(" > "));
   await page.keyboard.press("Enter");
-  check("project select focused", await page.locator("#move-project").evaluate((n) => n === document.activeElement));
-  await page.locator("#move-project").selectOption({ label: "Beta" });
+  check("project select focused", (await focused()) === "move-project");
+  check("project select starts at Alpha", (await page.locator("#move-project option:checked").textContent()) === "Alpha");
+  await page.keyboard.type("B"); // type-ahead: arrow keys open the popup on macOS
+  check("typing B selects Beta", (await page.locator("#move-project option:checked").textContent()) === "Beta");
   await page.keyboard.press("Tab");
-  await page.locator("#move-column").selectOption({ label: "Done" });
+  check("Tab reaches the column select", (await focused()) === "move-column");
+  check("column select starts at Draft", (await page.locator("#move-column option:checked").textContent()) === "Draft");
+  await page.keyboard.type("Done");
+  check("typing Done selects Done", (await page.locator("#move-column option:checked").textContent()) === "Done");
   await page.keyboard.press("Tab");
-  await page.keyboard.press("Tab"); // Cancel -> Move
-  check("Move button reached by Tab", await page.evaluate(() => document.activeElement.textContent) === "Move");
+  check("Tab reaches Cancel", (await focused()) === "Cancel");
+  await page.keyboard.press("Tab");
+  check("Tab reaches Move", (await focused()) === "Move");
   await page.keyboard.press("Enter");
   await detail.waitFor({ state: "detached" });
   const betaDone = await cell(page, "Beta", "Done");
+  // The board reloads after the dialog closes: wait for the card to arrive before checking where it is not.
+  await betaDone.locator(".card-id", { hasText: cardId }).waitFor();
   check("card now in Beta / Done", (await count(betaDone.locator(".card"))) === 1);
-  check("Alpha lane is vacated", (await count(page.locator(".card-id", { hasText: cardId }))) === 1 && (await count((await lane(page, "Alpha")).locator(".card"))) === 0);
+  check("Alpha lane is vacated", (await count((await lane(page, "Alpha")).locator(".card"))) === 0);
+  await page.locator("#toast", { hasText: "Moved to Beta / Done" }).waitFor();
+  check("move is announced", true);
+  await page.waitForFunction(() => document.activeElement?.classList.contains("card-open"));
   check("moved card takes focus", await betaDone.locator(".card-open").evaluate((n) => n === document.activeElement));
-  check("move is announced", (await page.locator("#toast").textContent()).includes("Moved to Beta / Done"));
   check("Done count is 1", (await page.locator("#stage-counts").textContent()).includes("Done 1"));
 
   step("Occupied-lane deletion is refused");
@@ -212,9 +236,12 @@ try {
   base = await server.url;
   await page.goto(base);
   await page.locator("section.lane").first().waitFor();
-  check("project survives restart", (await count(await lane(page, "Keep me"))) === 1);
-  check("card survives restart", (await page.locator(".card-id").allTextContents()).includes(keptId));
-  check("archived card is still absent", (await count(page.locator(".card"))) === 1);
+  const laneNames = await page.locator("section.lane").evaluateAll((nodes) => nodes.map((n) => n.getAttribute("aria-label")));
+  check("exactly the one kept project survives restart", laneNames.join("|") === "Keep me", laneNames.join("|"));
+  const keptCards = await page.locator(".card-id").allTextContents();
+  check("exactly the kept card survives restart", keptCards.map((t) => t.trim()).join("|") === keptId, keptCards.join("|"));
+  check("kept card is in Keep me / Draft", (await count((await cell(page, "Keep me", "Draft")).locator(".card"))) === 1);
+  check("archived card is still absent", !keptCards.some((t) => t.trim() === cardId));
   await page.locator(".card-open").click();
   check("description survives restart", (await page.locator("dialog .description").textContent()) === "Persisted card\nwith a second line");
   await page.keyboard.press("Escape");
@@ -224,8 +251,11 @@ try {
   const longPrompt = "A very long unbroken title " + "supercalifragilistic".repeat(8) + " and then ordinary words that continue past any sensible card width";
   await page.locator("#card-prompt").fill(longPrompt);
   await page.getByRole("button", { name: "create" }).click();
-  await page.locator(".card").nth(1).waitFor();
-  check("title is cut at 72 characters", [...(await page.locator(".card-open").nth(0).textContent()).trim()].length <= 73 + 1);
+  const longCard = page.locator(".card", { hasText: "A very long unbroken title" });
+  await longCard.waitFor();
+  // The title keeps 71 characters and an ellipsis, 72 in all.
+  const longTitle = (await longCard.locator(".card-open").textContent()).trim();
+  check("long title is cut to 71 characters and an ellipsis", longTitle === longPrompt.slice(0, 71).trimEnd() + "…", longTitle);
   await page.setViewportSize({ width: 390, height: 800 });
   const overflow = await page.evaluate(() => ({ doc: document.documentElement.scrollWidth - innerWidth, cards: [...document.querySelectorAll(".card")].filter((c) => c.scrollWidth > c.clientWidth + 1).length }));
   check("page does not scroll sideways at 390px", overflow.doc <= 0, `overflow ${overflow.doc}px`);
@@ -241,8 +271,8 @@ try {
   failures.push("harness error");
   console.log(`\nERROR ${error.stack ?? error}`);
 } finally {
-  await browser?.close();
-  await server.stop().catch(() => {});
+  try { await browser?.close(); } catch (e) { console.log(`browser cleanup failed: ${e}`); }
+  try { await server.stop(); } catch (e) { console.log(`server cleanup failed: ${e}`); }
   rmSync(data, { recursive: true, force: true });
 }
 
