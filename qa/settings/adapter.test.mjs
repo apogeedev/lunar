@@ -178,3 +178,84 @@ test("a replacement cancelled during old-flow cleanup never starts", async () =>
   assert.equal(starts, startsBefore, "no new Start after the replacement was cancelled");
   assert.equal(opened, openedBefore, "no provider page opened");
 });
+
+// The runtime stays unavailable until a cancel under way is acknowledged, even
+// when the in-flight status read settles first.
+test("login stays busy until its cancellation is acknowledged", async () => {
+  let starts = 0;
+  let releaseStatus = null;
+  let releaseCancel = null;
+  const statusGate = new Promise((r) => { releaseStatus = r; });
+  const cancelGate = new Promise((r) => { releaseCancel = r; });
+  let flowActive = false;
+  let statusHeld = false;
+  globalThis.window = { open() {} };
+  globalThis.fetch = async (path) => {
+    const body = (value, status = 200) => ({ ok: status < 400, status, json: async () => value });
+    if (path === "/api/session") return body({ token: "t" });
+    if (path === "/api/onboarding/codex/start") {
+      if (flowActive) return body({ error: "conflict" }, 409);
+      flowActive = true; starts++;
+      return body({ flow: `d${starts}`, nonce: "n", event: { kind: "wait" } });
+    }
+    if (path.endsWith("/cancel")) { await cancelGate; flowActive = false; return body({}); }
+    if (path.startsWith("/api/onboarding/flows/")) {
+      if (!statusHeld) { statusHeld = true; await statusGate; }
+      return body({ flow: "d1", event: { kind: "wait" } });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { runtimeActions } = await import("../../cmd/lunar/web/adapter.js");
+  let settled = false;
+  const first = runtimeActions.login("codex", { action: "codex.browser" }).then(() => "done", (e) => e.code).then((v) => { settled = true; return v; });
+  await new Promise((r) => setTimeout(r, 1100)); // first status read now held
+  const cancelled = runtimeActions.cancelLogin("codex");
+  releaseStatus();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(settled, false, "login must not settle before the cancel is acknowledged");
+  await assert.rejects(runtimeActions.login("codex", { action: "codex.browser" }), (e) => e.code === "conflict");
+  releaseCancel();
+  await cancelled;
+  assert.equal(await first, "cancelled");
+  const replacement = runtimeActions.login("codex", { action: "codex.browser" }).then(() => "done", (e) => e.code);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(starts, 2, "a replacement starts once cleanup finished");
+  await runtimeActions.cancelLogin("codex");
+  await replacement;
+});
+
+// A routine poll during an explicit refresh joins it instead of using the cache.
+test("a passive check joins an in-flight explicit refresh", async () => {
+  let catalog = "Old catalog";
+  let gate = null;
+  globalThis.fetch = async (path) => {
+    const body = (value, status = 200) => ({ ok: status < 400, status, json: async () => value });
+    if (path === "/api/session") return body({ token: "t" });
+    if (path === "/api/runtimes") {
+      return body({ runtimes: [{
+        id: "codex", name: "Codex",
+        install: { state: "installed", path: "/bin/codex" },
+        version: { state: "supported", value: "1.0.0" },
+        auth: { state: "signed_in", method: "chatgpt" }, models: { state: "not_probed" },
+      }] });
+    }
+    if (path === "/api/onboarding/runtimes/codex/models") {
+      const name = catalog;
+      if (gate) await gate;
+      return body({ models: [{ id: "m", name }] });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { loadRuntimes } = await import("../../cmd/lunar/web/adapter.js");
+  const name = (s) => s.runtimes[0].models.groups[0].models[0].name;
+  assert.equal(name(await loadRuntimes()), "Old catalog");
+  catalog = "New catalog";
+  let release;
+  gate = new Promise((r) => { release = r; });
+  const explicit = loadRuntimes({ refresh: true });
+  await new Promise((r) => setTimeout(r, 20));
+  const passive = loadRuntimes();
+  release();
+  assert.equal(name(await explicit), "New catalog");
+  assert.equal(name(await passive), "New catalog");
+});

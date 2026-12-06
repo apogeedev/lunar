@@ -85,20 +85,33 @@ export async function loadRuntimes({ refresh = false } = {}) {
 const MODELS_TTL_MS = 2 * 60 * 1000;
 const modelCache = new Map(); // runtime id -> { key, at, value }
 const modelRequests = new Map(); // runtime id -> sequence of the newest request
+const modelReads = new Map(); // runtime id -> the read in flight, so passive checks join it
 
 function invalidateModels(id) {
   modelCache.delete(id);
+  modelReads.delete(id);
   modelRequests.set(id, (modelRequests.get(id) ?? 0) + 1); // orphans reads in flight
 }
 
 async function cachedDetails(row, refresh) {
   if (row.id === "claude") return { models: await loadModels(row) }; // read with the row itself
   const key = [row.version?.value, row.install?.path, row.auth?.state, row.auth?.method].join("|");
+  // A passive check never answers from the cache while a fresh read is under
+  // way: it joins that read, so an explicit refresh's result reaches the UI.
+  const pending = modelReads.get(row.id);
+  if (!refresh && pending && pending.key === key) return pending.read;
   const hit = modelCache.get(row.id);
   if (!refresh && hit && hit.key === key && Date.now() - hit.at < MODELS_TTL_MS) return hit.value;
   const seq = (modelRequests.get(row.id) ?? 0) + 1;
   modelRequests.set(row.id, seq);
-  const value = await loadDetails(row);
+  const read = loadDetails(row);
+  modelReads.set(row.id, { key, read });
+  let value;
+  try {
+    value = await read;
+  } finally {
+    if (modelRequests.get(row.id) === seq) modelReads.delete(row.id);
+  }
   if (modelRequests.get(row.id) === seq) {
     if (value.models.state !== "timeout" && !value.failed) modelCache.set(row.id, { key, at: Date.now(), value });
     else modelCache.delete(row.id); // the newest read failed: an older success must not stand in for it
@@ -284,6 +297,9 @@ async function login(id, { action, onEvent } = {}) {
       if (attempt.cancelled) throw cancelled(); // a status reply that outlived the cancellation
     }
   } finally {
+    // The runtime stays unavailable until a cancellation under way has been
+    // acknowledged (or failed and left the attempt stranded for a retry).
+    if (attempt.cancelling) await attempt.cancelling.catch(() => {});
     if (logins.get(id) === attempt) logins.delete(id);
     attempt.finish();
   }
