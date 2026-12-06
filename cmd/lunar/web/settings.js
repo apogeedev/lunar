@@ -116,11 +116,30 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     // activation (key or pointer held down) on the focused control.
     if (content.childElementCount === 1 && content.firstElementChild.outerHTML === next.outerHTML) return;
     const { scrollTop } = content;
-    content.replaceChildren(next);
+    if (!patch(content.firstElementChild, next)) content.replaceChildren(next);
     content.scrollTop = scrollTop;
     if (key && !content.contains(document.activeElement)) {
       (content.querySelector(`[data-focus="${CSS.escape(key)}"]`) ?? content.querySelector("[data-anchor]"))?.focus({ preventScroll: true });
     }
+  }
+
+  // Updates `old` in place from `next`, keeping every unchanged child node (and
+  // so any control mid-activation) while replacing only what differs. Rows are
+  // matched by runtime id so a change in one row leaves the others untouched.
+  function patch(old, next) {
+    if (!old || old.tagName !== next.tagName || old.id !== next.id) return false;
+    if (old.childElementCount !== next.childElementCount) return false;
+    for (let i = 0; i < next.childElementCount; i++) {
+      const a = old.children[i], b = next.children[i];
+      if (a.outerHTML === b.outerHTML) continue;
+      if (a.classList.contains("runtime-rows") && b.classList.contains("runtime-rows") && a.childElementCount === b.childElementCount
+        && [...a.children].every((li, j) => li.dataset.id === b.children[j].dataset.id)) {
+        for (let j = 0; j < b.childElementCount; j++) {
+          if (a.children[j].outerHTML !== b.children[j].outerHTML) a.children[j].replaceWith(b.children[j]);
+        }
+      } else a.replaceWith(b);
+    }
+    return true;
   }
 
   function runtimesPanel() {

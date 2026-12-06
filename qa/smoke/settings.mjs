@@ -376,6 +376,26 @@ try {
   check("keyboard activation completes across a poll", await dialog(page).locator("li.pill").count() === 10);
   await page.close();
 
+  // Round 7: a poll that changes a different row keeps this row's control.
+  for (const mode of ["keyboard", "pointer"]) {
+    page = await context.newPage();
+    await page.clock.install();
+    await page.goto(`${base}/?runtimes=models10`);
+    await page.getByRole("button", { name: "Settings" }).click();
+    const target = dialog(page).locator('.runtime-row[data-id="claude"]').getByRole("button", { name: /more\.\.\./ });
+    await page.evaluate(() => { window.__runtimes.set("models10CodexSignedOut"); });
+    if (mode === "keyboard") { await target.focus(); await page.evaluate(() => { document.activeElement.__same = true; }); await page.keyboard.down("Space"); }
+    else { await page.evaluate(() => { document.querySelector('[data-focus="more:claude"]').__same = true; }); const box = await target.boundingBox(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); }
+    await page.clock.fastForward(31000);
+    await page.waitForTimeout(100);
+    check(`${mode}: other-row poll shows Codex signed out`, /Signed out/.test(await dialog(page).locator('.runtime-row[data-id="codex"]').textContent()));
+    check(`${mode}: other-row poll keeps the held control node`, await page.evaluate(() => document.querySelector('[data-focus="more:claude"]')?.__same === true));
+    if (mode === "keyboard") await page.keyboard.up("Space"); else await page.mouse.up();
+    await page.waitForTimeout(100);
+    check(`${mode}: activation completes and shows all 10`, await dialog(page).locator('.runtime-row[data-id="claude"] li.pill').count() === 10);
+    await page.close();
+  }
+
   page = await open("multiProvider");
   await page.getByRole("button", { name: "Settings" }).click();
   const multi = dialog(page).locator('.runtime-row[data-id="opencode"]');
