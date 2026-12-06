@@ -417,3 +417,34 @@ func TestLateCallbackAfterCancelIsIgnored(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestDisconnectDuringReadinessStartsNothing(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cli")
+	os.WriteFile(path, []byte("#!/bin/sh\n: > "+filepath.Join(dir, "started")+"\nsleep 30\n"), 0o755)
+	var calls atomic.Int32
+	c := New(Options{Ready: func(ctx context.Context, _ string) Readiness {
+		if calls.Add(1) == 1 {
+			<-ctx.Done()
+		}
+		return Readiness{Path: path, Supported: true}
+	}})
+	t.Cleanup(c.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { _, err := c.Start(ctx, "claude", "claude.subscription"); errc <- err }()
+	for calls.Load() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if err := <-errc; err == nil {
+		t.Fatal("start for a disconnected caller succeeded")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+		t.Fatal("login child started for a disconnected caller")
+	}
+	if _, err := c.Start(context.Background(), "claude", "claude.subscription"); err != nil {
+		t.Fatalf("subsequent start: %v", err)
+	}
+}

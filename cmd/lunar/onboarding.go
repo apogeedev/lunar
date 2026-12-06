@@ -76,6 +76,11 @@ func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller) {
 			writeError(w, err)
 			return
 		}
+		if r.Context().Err() != nil {
+			// The caller never received the flow ID or nonce; release it.
+			_ = flows.Cancel(st.Flow, st.Nonce)
+			return
+		}
 		writeJSON(w, http.StatusCreated, st)
 	}))
 	mux.HandleFunc("GET /api/onboarding/flows/{flow}", guarded(func(w http.ResponseWriter, r *http.Request) {

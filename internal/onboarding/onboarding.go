@@ -264,12 +264,20 @@ func (c *Controller) Start(ctx context.Context, runtime, actionID string) (Start
 	var ready Readiness
 	if actionID != "" {
 		ready = c.opts.Ready(ctx, runtime)
+		// A caller that went away during the probe must not leave a login
+		// running that nobody can cancel.
+		if err := ctx.Err(); err != nil {
+			return Started{}, err
+		}
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return Started{}, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return Started{}, err
 	}
 	if c.active[runtime] != nil {
 		return Started{}, ErrBusy
