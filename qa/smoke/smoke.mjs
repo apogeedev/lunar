@@ -139,6 +139,7 @@ try {
   await page.getByRole("button", { name: "create" }).click();
   await page.locator("dialog.new-card").waitFor({ state: "detached" });
   const card = page.locator(".card");
+  await alphaDraft.locator(".card").waitFor();
   check("card appears in Alpha / Draft", (await count(alphaDraft.locator(".card"))) === 1);
   const cardTitle = (await card.locator(".card-open").textContent()).trim();
   check("title is the prompt with whitespace collapsed", cardTitle === description.split(/\s+/).join(" "), cardTitle);
