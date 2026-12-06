@@ -99,8 +99,10 @@ async function cachedDetails(row, refresh) {
   const seq = (modelRequests.get(row.id) ?? 0) + 1;
   modelRequests.set(row.id, seq);
   const value = await loadDetails(row);
-  const current = modelRequests.get(row.id) === seq;
-  if (current && value.models.state !== "timeout" && !value.failed) modelCache.set(row.id, { key, at: Date.now(), value });
+  if (modelRequests.get(row.id) === seq) {
+    if (value.models.state !== "timeout" && !value.failed) modelCache.set(row.id, { key, at: Date.now(), value });
+    else modelCache.delete(row.id); // the newest read failed: an older success must not stand in for it
+  }
   return value;
 }
 

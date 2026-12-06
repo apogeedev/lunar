@@ -71,7 +71,7 @@ func ResolveChannel(path string) Channel {
 	for _, p := range []string{path, real} {
 		p = filepath.ToSlash(p)
 		switch {
-		case strings.Contains(p, "/Cellar/"), strings.Contains(p, "/Homebrew/"), strings.Contains(p, "/homebrew/"), strings.Contains(p, "/linuxbrew/"):
+		case strings.Contains(p, "/Cellar/"), strings.Contains(p, "/Caskroom/"), strings.Contains(p, "/Homebrew/"), strings.Contains(p, "/homebrew/"), strings.Contains(p, "/linuxbrew/"):
 			return ChannelBrew
 		case strings.Contains(p, "/.bun/"):
 			return ChannelBun
@@ -94,6 +94,9 @@ func GuidanceFor(id string, path string, stillOutdated bool) string {
 		}
 	}
 	lead := name + " could not update itself."
+	if selfUpdaterSkipped(ResolveChannel(path)) {
+		lead = name + " is managed by a package manager, so Lunar did not run its updater."
+	}
 	if stillOutdated {
 		lead = name + " was updated but is still below the supported version."
 	}
@@ -112,6 +115,13 @@ func GuidanceFor(id string, path string, stillOutdated bool) string {
 		return lead + " Another copy earlier on your PATH may be the one in use. Update the installation that `" + id + "` resolves to, then choose Check again."
 	}
 	return lead + " Update it with the tool you used to install it, then choose Check again."
+}
+
+// selfUpdaterSkipped reports whether the channel is one the runtimes' own
+// updaters do not own: Homebrew formulas and casks, pnpm and Bun globals.
+// npm and native installs are the ones `<runtime> update` handles itself.
+func selfUpdaterSkipped(ch Channel) bool {
+	return ch == ChannelBrew || ch == ChannelPNPM || ch == ChannelBun
 }
 
 // Same-runtime updates never overlap, whichever tab asked.
@@ -167,6 +177,11 @@ func Update(ctx context.Context, id string, opts Options) UpdateResult {
 	timeout := updateTimeout
 	if opts.Timeout > 0 {
 		timeout = opts.Timeout
+	}
+	// A package manager owns these installations; the runtime's own updater
+	// would fight it or fail half way, so the user gets the manager's command.
+	if selfUpdaterSkipped(ResolveChannel(path)) {
+		return UpdateResult{State: UpdateManual, Guidance: GuidanceFor(id, path, false), Row: probe()}
 	}
 	_, err = run(ctx, path, spec.UpdateArgs, childEnv(opts), timeout)
 	res := UpdateResult{State: Updated, Row: probe()}

@@ -242,6 +242,29 @@ try {
     await page.close();
   }
 
+  console.log("\nCodex: leaving sign-in through the rail or Escape cancels the flow");
+  for (const how of ["rail", "escape"]) {
+    let release;
+    const state = {
+      rows: () => [missing("claude"), row("codex", "signed_out"), missing("opencode")],
+      first: { kind: "browser", url: "https://auth.openai.com/oauth/authorize?a=1" },
+      status: () => ({ flow: "f1", done: false, event: state.first }),
+      holdStart: new Promise((r) => { release = r; }),
+    };
+    const page = await open(state);
+    await dialog(page).waitFor();
+    await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
+    await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+    await sleep(page, 150);
+    if (how === "rail") await dialog(page).getByRole("link", { name: "Runtimes" }).click();
+    else await page.keyboard.press("Escape");
+    release();
+    await sleep(page, 1500);
+    check(`${how}: a cancel POST with the nonce follows the late Start reply`, state.log.includes('cancel:{"nonce":"n1"}'), state.log.join(" | "));
+    check(`${how}: no flow poll after leaving`, !state.log.includes("poll"), state.log.join(" | "));
+    await page.close();
+  }
+
   check("no page errors", errors.length === 0, errors.join("; "));
 } catch (error) {
   failures.push("harness error");

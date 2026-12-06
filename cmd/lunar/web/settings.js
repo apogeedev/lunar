@@ -84,7 +84,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     const loginRow = !failed && loginFor && summary.rows.find((r) => r.id === loginFor);
     if (loginRow && loginRow.state !== "signed_out") {
       const id = loginFor;
-      loginFor = null;
+      abandonLogin(); // the snapshot ended the panel; cancel its flow if one runs
       notice = "";
       paint();
       const row = content?.querySelector(`[data-id="${CSS.escape(id)}"]`);
@@ -316,6 +316,16 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     }
   }
 
+  // Drops the sign-in panel and cancels its flow when one is running, so no
+  // attempt outlives the controls that could answer it.
+  function abandonLogin() {
+    const id = loginFor;
+    if (!id) return;
+    loginFor = null;
+    loginEvent = loginAlternates = null;
+    if (busy.has(id)) source.actions.cancelLogin(id).catch(console.error);
+  }
+
   async function leaveLogin(cancelled) {
     const id = loginFor;
     // Going back with a sign-in running abandons it too, so no flow lingers.
@@ -402,7 +412,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     const close = button("×", { class: "close", "aria-label": "Close" }, () => dialog.close());
     const rail = el("div", { class: "settings-rail", role: "navigation", "aria-label": "Settings sections" });
     const railLink = el("a", { href: "#runtimes", "aria-current": "page" }, "Runtimes");
-    railLink.addEventListener("click", (event) => { event.preventDefault(); loginFor = null; paint(); focusTarget("anchor"); });
+    railLink.addEventListener("click", (event) => { event.preventDefault(); if (loginFor) leaveLogin(false); else paint(); focusTarget("anchor"); });
     rail.append(railLink);
     content = el("div", { class: "settings-content", tabindex: "-1" });
     dialog = el("dialog", { class: "settings", "aria-labelledby": "settings-title" },
@@ -413,7 +423,8 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       dialogEvents++;
       dialog.remove();
       dialog = content = null;
-      loginFor = null;
+      // Dismissing Settings (Escape included) abandons a running sign-in.
+      abandonLogin();
       notice = "";
       paintBanner();
       // The board underneath was never touched, so only focus needs restoring.

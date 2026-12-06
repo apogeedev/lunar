@@ -144,3 +144,41 @@ func TestUpdateEndpointManagedFailureWithAnotherReadyRuntime(t *testing.T) {
 		}
 	}
 }
+
+// A Homebrew (formula or cask) install is updated with brew, not the runtime's
+// own updater; the guidance names brew and a Ready runtime stays usable.
+func TestUpdateEndpointManagedChannelSkipsUpdater(t *testing.T) {
+	for _, layout := range []string{"Cellar/claude-code/2.0.0/bin", "Caskroom/claude-code/2.0.0"} {
+		t.Run(layout, func(t *testing.T) {
+			ran := filepath.Join(t.TempDir(), "ran")
+			real := filepath.Join(t.TempDir(), layout)
+			os.MkdirAll(real, 0o755)
+			script := "#!/bin/sh\ncase \"$1\" in --version) echo 2.0.0;; update) echo x > " + ran + ";; auth) echo '{\"loggedIn\":true}';; esac\n"
+			os.WriteFile(filepath.Join(real, "claude"), []byte(script), 0o755)
+			h, bin := updateHandler(t, map[string]string{
+				"codex": `case "$1" in --version) echo "codex 0.200.0";; login) echo "Logged in using ChatGPT";; esac`,
+			})
+			if err := os.Symlink(filepath.Join(real, "claude"), filepath.Join(bin, "claude")); err != nil {
+				t.Fatal(err)
+			}
+			rec := postUpdate(t, h, "claude", true)
+			var res runtimes.UpdateResult
+			json.Unmarshal(rec.Body.Bytes(), &res)
+			if res.State != runtimes.UpdateManual || !strings.Contains(res.Guidance, "brew upgrade claude-code") {
+				t.Fatalf("%s", rec.Body)
+			}
+			if _, err := os.Stat(ran); err == nil {
+				t.Fatal("the runtime's own updater ran for a managed install")
+			}
+			get := httptest.NewRecorder()
+			h.ServeHTTP(get, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/runtimes", nil))
+			var snap runtimes.Snapshot
+			json.Unmarshal(get.Body.Bytes(), &snap)
+			for _, r := range snap.Runtimes {
+				if r.ID == "codex" && (r.Version.State != runtimes.VersionSupported || r.Auth.State != runtimes.AuthSignedIn) {
+					t.Fatalf("codex not usable: %+v", r)
+				}
+			}
+		})
+	}
+}
