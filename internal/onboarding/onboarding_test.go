@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -19,6 +20,9 @@ func fakeCLI(t *testing.T, script string, signedIn func() bool, opts Options) (*
 	path := filepath.Join(dir, "cli")
 	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	if opts.Hosts == nil {
+		opts.Hosts = map[string][]string{"claude": {"example.test"}, "codex": {"example.test"}}
 	}
 	opts.Ready = func(context.Context, string) Readiness {
 		return Readiness{Path: path, Supported: true, SignedIn: signedIn != nil && signedIn()}
@@ -79,7 +83,7 @@ func TestSecretTravelsOnStdinOnly(t *testing.T) {
 	argvFile := filepath.Join(dir, "argv")
 	c, _ := fakeCLI(t, `echo "$@" > `+argvFile+`
 read key
-echo "got $key" 
+echo "got $key"
 echo "echo of "$key" https://example.test/"$key
 `, func() bool { return true }, Options{})
 	st, _ := c.Start(context.Background(), "codex", "codex.apikey")
@@ -108,13 +112,100 @@ echo "echo of "$key" https://example.test/"$key
 	}
 }
 
-func TestEchoedSecretIsRedactedFromEvents(t *testing.T) {
-	c, _ := fakeCLI(t, "read key\necho \"https://example.test/$key\"\nsleep 5\n", nil, Options{})
+func TestSecretActionOutputIsNeverPublished(t *testing.T) {
+	// The child normalizes (trims) the key and echoes it in a URL, so exact-match
+	// redaction alone would miss it.
+	c, _ := fakeCLI(t, "read key\necho \"https://example.test/$key\"\necho \"ABCD-1234\"\nsleep 0.5\n", nil, Options{})
 	st, _ := c.Start(context.Background(), "codex", "codex.apikey")
-	c.Input(st.Flow, st.Nonce, secret)
+	if err := c.Input(st.Flow, st.Nonce, "  "+secret+"  "); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		got, _ := c.Status(st.Flow)
+		if b, _ := marshal(got); strings.Contains(b, "SYNTHETIC") || got.Event.URL != "" || got.Event.Code != "" {
+			t.Fatalf("leaked: %s", b)
+		}
+	}
+}
+
+func TestBrowserURLsMustBeProviderHosts(t *testing.T) {
+	script := "echo https://evil.test/a\necho https://user:pw@claude.ai/x\necho http://claude.ai/x\necho https://claude.ai.evil.test/x\nsleep 0.3\necho https://console.anthropic.com/ok\nsleep 5\n"
+	c, _ := fakeCLI(t, script, nil, Options{Hosts: defaultHosts})
+	st, _ := c.Start(context.Background(), "claude", "claude.console")
 	got := wait(t, c, st.Flow, func(s Status) bool { return s.Event.URL != "" })
-	if strings.Contains(got.Event.URL, secret) {
-		t.Fatalf("leaked: %+v", got)
+	if got.Event.URL != "https://console.anthropic.com/ok" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestOpenCodeIsNotOfferedOrLaunchable(t *testing.T) {
+	c, _ := fakeCLI(t, "", nil, Options{})
+	if _, err := c.Start(context.Background(), "opencode", ""); err != ErrUnknownAction {
+		t.Fatalf("offered: %v", err)
+	}
+	if _, err := c.Start(context.Background(), "opencode", "opencode.login"); err != ErrUnknownAction {
+		t.Fatalf("launched: %v", err)
+	}
+	for _, a := range Actions() {
+		if a.Runtime == "opencode" {
+			t.Fatalf("allowlisted: %+v", a)
+		}
+	}
+}
+
+func TestSlotHeldUntilTeardownCompletes(t *testing.T) {
+	var calls atomic.Int32
+	release := make(chan struct{})
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cli")
+	os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	c := New(Options{Ready: func(context.Context, string) Readiness {
+		if calls.Add(1) == 2 { // the post-login check ignores its context
+			<-release
+		}
+		return Readiness{Path: path, Supported: true}
+	}})
+	st, _ := c.Start(context.Background(), "claude", "claude.subscription")
+	for calls.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.Cancel(st.Flow, st.Nonce)
+	if _, err := c.Start(context.Background(), "claude", "claude.subscription"); err != ErrBusy {
+		t.Fatalf("replacement during teardown: %v", err)
+	}
+	close(release)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		_, err := c.Start(context.Background(), "claude", "claude.subscription")
+		if err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("slot never released: %v", err)
+		}
+	}
+	c.Close()
+}
+
+func TestCloseCancelsPostLoginCheck(t *testing.T) {
+	var calls atomic.Int32
+	path := filepath.Join(t.TempDir(), "cli")
+	os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	c := New(Options{Ready: func(ctx context.Context, _ string) Readiness {
+		if calls.Add(1) > 1 {
+			<-ctx.Done()
+		}
+		return Readiness{Path: path, Supported: true}
+	}})
+	c.Start(context.Background(), "claude", "claude.subscription")
+	for calls.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	done := make(chan struct{})
+	go func() { c.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not cancel the readiness check")
 	}
 }
 
@@ -136,12 +227,22 @@ func TestTwoAttemptsCannotCross(t *testing.T) {
 	if err := c.Cancel(a.Flow, a.Nonce); err != nil {
 		t.Fatal(err)
 	}
-	b, err := c.Start(context.Background(), "claude", "claude.console")
+	b, err := startWhenFree(c, "claude", "claude.console")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Cancel(a.Flow, b.Nonce); err != ErrBadNonce {
 		t.Fatalf("nonce of another flow: %v", err)
+	}
+}
+
+// startWhenFree retries while a previous flow is still being reaped.
+func startWhenFree(c *Controller, runtime, action string) (Started, error) {
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		st, err := c.Start(context.Background(), runtime, action)
+		if err != ErrBusy || time.Now().After(end) {
+			return st, err
+		}
 	}
 }
 
@@ -196,7 +297,7 @@ func TestCancelTimeoutAndCloseReleaseDescendants(t *testing.T) {
 				t.Fatalf("%+v", got)
 			}
 			// The runtime is free again unless the controller is closed.
-			if _, err := c.Start(context.Background(), "claude", "claude.subscription"); (mode == "close") != (err == ErrClosed) {
+			if _, err := startWhenFree(c, "claude", "claude.subscription"); (mode == "close") != (err == ErrClosed) {
 				t.Fatalf("restart: %v", err)
 			}
 		})

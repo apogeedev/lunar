@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -92,7 +93,9 @@ func Actions() []Action {
 		{ID: "codex.browser", Runtime: "codex", Label: "Sign in with ChatGPT", Args: []string{"login"}},
 		{ID: "codex.device", Runtime: "codex", Label: "Sign in with a device code", Args: []string{"login", "--device-auth"}},
 		{ID: "codex.apikey", Runtime: "codex", Label: "Use an API key", Args: []string{"login", "--with-api-key"}, SecretLabel: "OpenAI API key"},
-		{ID: "opencode.login", Runtime: "opencode", Label: "Sign in to a provider", Args: []string{"auth", "login"}},
+		// OpenCode sign-in is interactive (provider and method selection) and
+		// needs an authenticated short-lived server adapter; it is not offered
+		// or launchable until that adapter exists.
 	}
 }
 
@@ -107,6 +110,12 @@ type Readiness struct {
 type Options struct {
 	// Ready probes one runtime by registry ID.
 	Ready func(ctx context.Context, runtime string) Readiness
+	// Hosts maps a runtime to the domains its browser URLs may point at (a
+	// host matches a domain or any subdomain); nil uses the provider defaults.
+	Hosts map[string][]string
+	// CloseWait bounds how long Close waits for children to be reaped; zero
+	// means 5 seconds.
+	CloseWait time.Duration
 	// Env is the child environment base; nil means os.Environ().
 	Env []string
 	// Expiry bounds a flow; zero means 10 minutes.
@@ -156,8 +165,35 @@ type flow struct {
 	// Guarded by Controller.mu.
 	event   Event
 	done    bool
-	started bool // process launched
+	started bool          // process launched
+	reaped  chan struct{} // closed once the slot is released (child reaped)
+	freed   bool
 	secrets []string
+}
+
+var defaultHosts = map[string][]string{
+	"claude": {"claude.ai", "claude.com", "anthropic.com"},
+	"codex":  {"openai.com", "chatgpt.com"},
+}
+
+// browserURL returns raw only when it is an https URL on an allowed provider
+// domain of the runtime, with no credentials in it.
+func (c *Controller) browserURL(runtime, raw string) string {
+	hosts := defaultHosts
+	if c.opts.Hosts != nil {
+		hosts = c.opts.Hosts
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
+		return ""
+	}
+	h := strings.ToLower(u.Hostname())
+	for _, d := range hosts[runtime] {
+		if h == d || strings.HasSuffix(h, "."+d) {
+			return raw
+		}
+	}
+	return ""
 }
 
 func newToken() string {
@@ -211,7 +247,7 @@ func (c *Controller) Start(ctx context.Context, runtime, actionID string) (Start
 	if c.active[runtime] != nil {
 		return Started{}, ErrBusy
 	}
-	f := &flow{id: newToken(), nonce: newToken(), runtime: runtime, action: action}
+	f := &flow{id: newToken(), nonce: newToken(), runtime: runtime, action: action, reaped: make(chan struct{})}
 	c.flows[f.id] = f
 	switch {
 	case actionID == "":
@@ -295,7 +331,7 @@ func (c *Controller) Cancel(id, nonce string) error {
 	return nil
 }
 
-// Close ends every flow and waits for no child to remain.
+// Close ends every flow and waits (bounded) until every child is reaped.
 func (c *Controller) Close() {
 	c.mu.Lock()
 	c.closed = true
@@ -307,6 +343,31 @@ func (c *Controller) Close() {
 	for _, f := range all {
 		c.end(f, Event{Kind: EventFailure, Reason: ReasonShutdown})
 	}
+	wait := c.opts.CloseWait
+	if wait <= 0 {
+		wait = 5 * time.Second
+	}
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	for _, f := range all {
+		select {
+		case <-f.reaped:
+		case <-deadline.C:
+			return
+		}
+	}
+}
+
+// releaseLocked frees the runtime slot; it is called once the child is gone.
+func (c *Controller) releaseLocked(f *flow) {
+	if f.freed {
+		return
+	}
+	f.freed = true
+	if c.active[f.runtime] == f {
+		delete(c.active, f.runtime)
+	}
+	close(f.reaped)
 }
 
 // end finishes f once; later callers and late callbacks are ignored.
@@ -321,8 +382,8 @@ func (c *Controller) finishLocked(f *flow, ev Event) {
 		return
 	}
 	f.done, f.event, f.secrets = true, ev, nil
-	if c.active[f.runtime] == f {
-		delete(c.active, f.runtime)
+	if !f.started {
+		c.releaseLocked(f) // no child: nothing to reap
 	}
 	if f.timer != nil {
 		f.timer.Stop()
@@ -367,26 +428,37 @@ func (c *Controller) launchLocked(f *flow, secret string) {
 	if err := cmd.Start(); err != nil {
 		pw.Close()
 		c.finishLocked(f, Event{Kind: EventFailure, Reason: ReasonFailed})
+		c.releaseLocked(f)
 		return
 	}
-	go c.scan(f, pr)
+	go c.scan(f, pr, f.action.SecretLabel == "")
 	go func() {
 		err := cmd.Wait()
 		// Reap descendants that outlive the CLI.
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		pw.Close()
 		c.complete(f, err == nil)
+		// The slot is only free once the child is reaped and the check is over.
+		c.mu.Lock()
+		c.releaseLocked(f)
+		c.mu.Unlock()
 	}()
 }
 
-func (c *Controller) scan(f *flow, r io.Reader) {
+// scan turns child output into browser events. Output of secret-bearing
+// actions is never published: the child could echo or transform the key.
+func (c *Controller) scan(f *flow, r io.Reader, publish bool) {
+	if !publish {
+		io.Copy(io.Discard, r)
+		return
+	}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 4096), maxLine)
 	for sc.Scan() {
 		line := ansi.ReplaceAllString(sc.Text(), "")
-		url := urlPattern.FindString(line)
+		link := c.browserURL(f.runtime, strings.TrimRight(urlPattern.FindString(line), ".,)"))
 		code := codePattern.FindString(line)
-		if url == "" && code == "" {
+		if link == "" && code == "" {
 			continue
 		}
 		c.mu.Lock()
@@ -394,8 +466,8 @@ func (c *Controller) scan(f *flow, r io.Reader) {
 			ev := f.event
 			ev.Kind = EventBrowser
 			ev.Label = ""
-			if url != "" {
-				ev.URL = strings.TrimRight(url, ".,)")
+			if link != "" {
+				ev.URL = link
 			}
 			if code != "" {
 				ev.Code = code
@@ -430,7 +502,7 @@ func (c *Controller) complete(f *flow, exitedOK bool) {
 		c.end(f, Event{Kind: EventFailure, Reason: ReasonFailed})
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(f.ctx, 15*time.Second)
 	defer cancel()
 	r := c.opts.Ready(ctx, f.runtime)
 	if r.Path != "" && r.Supported && r.SignedIn {

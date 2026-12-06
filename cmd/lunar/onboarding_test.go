@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -84,5 +88,69 @@ func TestOnboardingAPI(t *testing.T) {
 	}
 	if rec := do("GET", "/api/onboarding/flows/"+st.Flow, sess.Token, ""); !strings.Contains(rec.Body.String(), `"reason":"cancelled"`) || strings.Contains(rec.Body.String(), st.Nonce) {
 		t.Fatalf("status: %s", rec.Body)
+	}
+}
+
+// TestSIGTERMReleasesOnboardingChildren runs the real binary, starts a sign-in
+// whose CLI leaves a grandchild, and checks nothing survives the shutdown.
+func TestSIGTERMReleasesOnboardingChildren(t *testing.T) {
+	work := t.TempDir()
+	bin := filepath.Join(work, "lunar")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	cli := filepath.Join(work, "cli")
+	os.Mkdir(cli, 0o755)
+	pidFile := filepath.Join(work, "pid")
+	script := "#!/bin/sh\ncase \"$1\" in --version) echo 'codex 0.200.0';; login) case \"$2\" in status) echo 'Not logged in';exit 1;; *) sleep 60 &\necho $! > " + pidFile + "\nwait;; esac;; esac\n"
+	if err := os.WriteFile(filepath.Join(cli, "codex"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "-addr", "127.0.0.1:0", "-data", filepath.Join(work, "data"))
+	cmd.Env = []string{"PATH=" + cli + ":/usr/bin:/bin", "HOME=" + work}
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	t.Cleanup(func() { cmd.Process.Kill() })
+
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(line), "Lunar Overview "), "/")
+	var sess struct{ Token string }
+	res, err := http.Get(base + "/api/session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	json.NewDecoder(res.Body).Decode(&sess)
+	res.Body.Close()
+	req, _ := http.NewRequest("POST", base+"/api/onboarding/codex/start", strings.NewReader(`{"action":"codex.browser"}`))
+	req.Header.Set(sessionHeader, sess.Token)
+	if res, err = http.DefaultClient.Do(req); err != nil || res.StatusCode != http.StatusCreated {
+		t.Fatalf("start: %v %v", res, err)
+	}
+	res.Body.Close()
+
+	var pid int
+	for end := time.Now().Add(10 * time.Second); pid == 0 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		b, _ := os.ReadFile(pidFile)
+		fmt.Sscan(string(b), &pid)
+	}
+	if pid == 0 {
+		t.Fatal("fixture child never started")
+	}
+	cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("lunar did not exit on SIGTERM")
+	}
+	// The grandchild must be gone by the time Lunar has exited.
+	if syscall.Kill(pid, 0) == nil {
+		t.Fatalf("fixture child %d survived shutdown", pid)
 	}
 }
