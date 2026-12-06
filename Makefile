@@ -1,4 +1,4 @@
-.PHONY: build run test smoke
+.PHONY: build run test integration smoke
 
 # Extra flags for the executable, e.g. make run ARGS="-addr 127.0.0.1:0"
 ARGS ?=
@@ -11,6 +11,11 @@ run: build
 
 test:
 	go test ./...
+
+# Unattended discovery check against the real PATH; fails if a supported CLI
+# is missing or below its version floor. Uses an empty HOME: no credentials.
+integration:
+	go test -count=1 -tags integration -run Integration -v ./internal/runtimes
 
 # Browser smoke test of the packaged binary with a temporary data root.
 smoke: build

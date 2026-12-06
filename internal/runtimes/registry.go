@@ -1,0 +1,87 @@
+// Package runtimes detects the agent CLIs Lunar supports. For each one it
+// reports installation, version support, sign-in and models as independent
+// fields, so a failure in one never hides the others.
+package runtimes
+
+import (
+	"encoding/json"
+	"regexp"
+	"strings"
+)
+
+// Spec describes one supported CLI. The registry below is the only place the
+// executable names and minimum versions are written down.
+type Spec struct {
+	ID         string
+	Name       string
+	Executable string
+	// Floor is the lowest supported version, measured 5 December 2026.
+	Floor       string
+	VersionArgs []string
+	AuthArgs    []string
+	// parseAuth maps a successful or failed auth probe to a state.
+	parseAuth func(out string, exitOK bool) AuthState
+}
+
+// Registry lists the supported CLIs in display order.
+func Registry() []Spec {
+	return []Spec{
+		{
+			ID: "claude", Name: "Claude Code", Executable: "claude", Floor: "2.1.337",
+			VersionArgs: []string{"--version"},
+			AuthArgs:    []string{"auth", "status"},
+			parseAuth:   parseClaudeAuth,
+		},
+		{
+			ID: "codex", Name: "Codex", Executable: "codex", Floor: "0.174.0",
+			VersionArgs: []string{"--version"},
+			AuthArgs:    []string{"login", "status"},
+			parseAuth:   parseCodexAuth,
+		},
+		{
+			ID: "opencode", Name: "OpenCode", Executable: "opencode", Floor: "1.19.6",
+			VersionArgs: []string{"--version"},
+			AuthArgs:    []string{"auth", "list"},
+			parseAuth:   parseOpenCodeAuth,
+		},
+	}
+}
+
+func parseClaudeAuth(out string, _ bool) AuthState {
+	var v struct {
+		LoggedIn *bool `json:"loggedIn"`
+	}
+	if json.Unmarshal([]byte(out), &v) != nil || v.LoggedIn == nil {
+		return AuthUnknown
+	}
+	if *v.LoggedIn {
+		return AuthSignedIn
+	}
+	return AuthSignedOut
+}
+
+func parseCodexAuth(out string, exitOK bool) AuthState {
+	switch {
+	case exitOK && strings.HasPrefix(out, "Logged in"):
+		return AuthSignedIn
+	case strings.Contains(out, "Not logged in"):
+		return AuthSignedOut
+	}
+	return AuthUnknown
+}
+
+var credentialCount = regexp.MustCompile(`(\d+) credentials?`)
+
+func parseOpenCodeAuth(out string, exitOK bool) AuthState {
+	if !exitOK {
+		return AuthUnknown
+	}
+	m := credentialCount.FindStringSubmatch(out)
+	if m == nil {
+		return AuthUnknown
+	}
+	if m[1] == "0" {
+		return AuthSignedOut
+	}
+	return AuthSignedIn
+}

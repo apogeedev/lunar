@@ -1,0 +1,186 @@
+package runtimes
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// fake writes an executable shell script named name into dir.
+func fake(t *testing.T, dir, name, script string) {
+	t.Helper()
+	body := "#!/bin/sh\n" + script + "\n"
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// versionScript prints v for --version and signed-in answers otherwise.
+func versionScript(v string) string {
+	return `case "$1" in
+--version) echo "` + v + `" ;;
+auth) if [ "$2" = status ]; then echo '{"loggedIn": true}'; else echo "└  2 credentials"; fi ;;
+login) echo "Logged in using ChatGPT" ;;
+esac`
+}
+
+func row(t *testing.T, s Snapshot, id string) Row {
+	t.Helper()
+	for _, r := range s.Runtimes {
+		if r.ID == id {
+			return r
+		}
+	}
+	t.Fatalf("no row %q", id)
+	return Row{}
+}
+
+func TestDetectReturnsAllRowsForMissingExecutables(t *testing.T) {
+	snap := Detect(context.Background(), Options{Path: t.TempDir(), Timeout: time.Second})
+	if len(snap.Runtimes) != 3 {
+		t.Fatalf("rows = %d, want 3", len(snap.Runtimes))
+	}
+	for _, r := range snap.Runtimes {
+		if r.Install.State != NotInstalled || r.Version.State != VersionUnavailable || r.Auth.State != AuthUnknown {
+			t.Errorf("%s: %+v", r.ID, r)
+		}
+		if r.Version.Floor == "" || r.Executable == "" {
+			t.Errorf("%s lost registry fields: %+v", r.ID, r)
+		}
+	}
+}
+
+func TestDetectVersionFloors(t *testing.T) {
+	for _, tc := range []struct {
+		output string
+		want   VersionState
+		value  string
+	}{
+		{"2.1.337 (Claude Code)", VersionSupported, "2.1.337"},
+		{"2.1.338", VersionSupported, "2.1.338"},
+		{"3.0.0", VersionSupported, "3.0.0"},
+		{"2.1.336", VersionOutdated, "2.1.336"},
+		{"1.99.99", VersionOutdated, "1.99.99"},
+		{"2.1.337-rc.1", VersionOutdated, "2.1.337-rc.1"},
+		{"2.1.337-beta+build5", VersionOutdated, "2.1.337-beta"},
+		{"2.1.338-rc.1", VersionSupported, "2.1.338-rc.1"},
+		{"v2.1.337", VersionSupported, "2.1.337"},
+		{"garbage", VersionUnknown, ""},
+		{"2.1", VersionUnknown, ""},
+		{"", VersionUnknown, ""},
+	} {
+		dir := t.TempDir()
+		fake(t, dir, "claude", "echo '"+tc.output+"'")
+		r := row(t, Detect(context.Background(), Options{Path: dir, Timeout: 2 * time.Second}), "claude")
+		if r.Install.State != Installed || r.Version.State != tc.want || r.Version.Value != tc.value {
+			t.Errorf("%q: install %s version %s %q, want %s %q", tc.output, r.Install.State, r.Version.State, r.Version.Value, tc.want, tc.value)
+		}
+	}
+}
+
+func TestDetectPrereleaseOrdering(t *testing.T) {
+	order := []string{"1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0"}
+	for i := range order {
+		for j := range order {
+			got := mustVersion(order[i]).compare(mustVersion(order[j]))
+			want := 0
+			if i < j {
+				want = -1
+			} else if i > j {
+				want = 1
+			}
+			if got != want {
+				t.Errorf("compare(%s, %s) = %d, want %d", order[i], order[j], got, want)
+			}
+		}
+	}
+}
+
+func TestDetectFieldsAreIndependent(t *testing.T) {
+	dir := t.TempDir()
+	// Old version but signed in; version output unreadable but signed out.
+	fake(t, dir, "claude", versionScript("2.0.0"))
+	fake(t, dir, "codex", `case "$1" in --version) echo nope ;; login) echo "Not logged in"; exit 1 ;; esac`)
+	r := Detect(context.Background(), Options{Path: dir, Timeout: 2 * time.Second})
+	if c := row(t, r, "claude"); c.Version.State != VersionOutdated || c.Auth.State != AuthSignedIn {
+		t.Errorf("claude: %+v", c)
+	}
+	if c := row(t, r, "codex"); c.Version.State != VersionUnknown || c.Auth.State != AuthSignedOut {
+		t.Errorf("codex: %+v", c)
+	}
+	if c := row(t, r, "opencode"); c.Install.State != NotInstalled {
+		t.Errorf("opencode: %+v", c)
+	}
+}
+
+func TestDetectHangingProbeDoesNotBlock(t *testing.T) {
+	dir := t.TempDir()
+	// The child spawns a grandchild holding stdout; both must be killed.
+	fake(t, dir, "claude", "sleep 30 & sleep 30")
+	fake(t, dir, "codex", versionScript("0.174.0"))
+	fake(t, dir, "opencode", versionScript("1.19.6"))
+	start := time.Now()
+	snap := Detect(context.Background(), Options{Path: dir, Timeout: 300 * time.Millisecond})
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Detect took %v", d)
+	}
+	c := row(t, snap, "claude")
+	if c.Install.State != Installed || c.Version.State != VersionUnknown || c.Auth.State != AuthUnknown {
+		t.Errorf("claude: %+v", c)
+	}
+	for _, id := range []string{"codex", "opencode"} {
+		if r := row(t, snap, id); r.Version.State != VersionSupported || r.Auth.State != AuthSignedIn {
+			t.Errorf("%s: %+v", id, r)
+		}
+	}
+}
+
+func TestResolveIgnoresRelativeAndNonExecutable(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolve("claude", dir); err == nil {
+		t.Error("resolved a non-executable file")
+	}
+	if _, err := resolve("claude", ".:"+dir+":"); err == nil {
+		t.Error("resolved through a relative or empty entry")
+	}
+}
+
+func TestAuthParsers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		got  AuthState
+		want AuthState
+	}{
+		{"claude out", parseClaudeAuth(`{"loggedIn": false}`, true), AuthSignedOut},
+		{"claude junk", parseClaudeAuth("hello", true), AuthUnknown},
+		{"codex in", parseCodexAuth("Logged in using an API key", true), AuthSignedIn},
+		{"codex out", parseCodexAuth("Not logged in", false), AuthSignedOut},
+		{"codex junk", parseCodexAuth("boom", false), AuthUnknown},
+		{"opencode none", parseOpenCodeAuth("└  0 credentials", true), AuthSignedOut},
+		{"opencode one", parseOpenCodeAuth("└  1 credential", true), AuthSignedIn},
+		{"opencode junk", parseOpenCodeAuth("???", true), AuthUnknown},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: %s, want %s", tc.name, tc.got, tc.want)
+		}
+	}
+}
+
+func TestRegistryFloors(t *testing.T) {
+	want := map[string]string{"claude": "2.1.337", "codex": "0.174.0", "opencode": "1.19.6"}
+	specs := Registry()
+	if len(specs) != len(want) {
+		t.Fatalf("registry has %d entries", len(specs))
+	}
+	for _, s := range specs {
+		if want[s.ID] != s.Floor || s.Executable != s.ID {
+			t.Errorf("%s: floor %s exe %s", s.ID, s.Floor, s.Executable)
+		}
+		mustVersion(s.Floor)
+	}
+}

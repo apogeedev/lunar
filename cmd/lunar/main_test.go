@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"lunar/internal/board"
+	"lunar/internal/runtimes"
 )
 
 func TestHandlerServesEmbeddedAssets(t *testing.T) {
@@ -45,7 +46,9 @@ func testHandler(t *testing.T) (http.Handler, *board.Store) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	handler, err := newHandler(store)
+	handler, err := newHandler(store, func(context.Context) runtimes.Snapshot {
+		return runtimes.Detect(context.Background(), runtimes.Options{Path: t.TempDir()})
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,5 +349,18 @@ func TestListenLoopbackRejectsOtherHosts(t *testing.T) {
 			l.Close()
 			t.Errorf("%q accepted", addr)
 		}
+	}
+}
+
+func TestRuntimesAPIReturnsAllRows(t *testing.T) {
+	handler, _ := testHandler(t)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1/api/runtimes", nil))
+	var snap runtimes.Snapshot
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &snap) != nil || len(snap.Runtimes) != 3 {
+		t.Fatalf("status %d, body %s", rec.Code, rec.Body.String())
+	}
+	if r := snap.Runtimes[0]; r.ID != "claude" || r.Install.State != runtimes.NotInstalled || r.Version.Floor != "2.1.337" {
+		t.Errorf("first row: %+v", r)
 	}
 }

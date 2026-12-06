@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"lunar/internal/board"
+	"lunar/internal/runtimes"
 )
 
 const defaultAddr = "127.0.0.1:7420"
@@ -64,7 +65,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	handler, err := newHandler(store)
+	handler, err := newHandler(store, func(ctx context.Context) runtimes.Snapshot {
+		return runtimes.Detect(ctx, runtimes.Options{})
+	})
 	if err != nil {
 		listener.Close()
 		return err

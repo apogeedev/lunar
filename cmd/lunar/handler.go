@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 
 	"lunar/internal/board"
+	"lunar/internal/runtimes"
 )
 
 // maxRequestBytes bounds a request body, and maxCardBytes that of a new card,
@@ -19,9 +21,9 @@ const (
 )
 
 // newHandler serves the embedded web assets, with the Overview at "/", and the
-// board API under /api/. Requests must name a loopback host, and cross-origin
+// board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
 // writes are refused.
-func newHandler(store *board.Store) (http.Handler, error) {
+func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot) (http.Handler, error) {
 	assets, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		return nil, err
@@ -36,6 +38,11 @@ func newHandler(store *board.Store) (http.Handler, error) {
 			return
 		}
 		writeJSON(w, http.StatusOK, b)
+	})
+	// Runtime probes run per request and are bounded by their timeout, so a
+	// slow CLI never delays the board, which is a separate endpoint.
+	mux.HandleFunc("GET /api/runtimes", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, detect(r.Context()))
 	})
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
