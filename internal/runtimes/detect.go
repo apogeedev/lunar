@@ -76,6 +76,9 @@ type Options struct {
 	Env []string
 	// Timeout bounds each child process; zero means 5 seconds.
 	Timeout time.Duration
+	// SkipAuth omits the sign-in probes, leaving auth unknown. Preflights use
+	// it so they never touch credential storage.
+	SkipAuth bool
 }
 
 const (
@@ -127,13 +130,19 @@ func detectOne(ctx context.Context, spec Spec, opts Options) Row {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		out, _ := run(ctx, path, spec.VersionArgs, env, opts.Timeout)
+		out, err := run(ctx, path, spec.VersionArgs, env, opts.Timeout)
+		if err != nil {
+			row.Version.State = VersionUnknown // failed or hung probe
+			return
+		}
 		row.Version.State, row.Version.Value = judge(out, spec.Floor)
 	}()
-	out, err := run(ctx, path, spec.AuthArgs, env, opts.Timeout)
-	var timedOut *timeoutError
-	if !errors.As(err, &timedOut) {
-		row.Auth.State = spec.parseAuth(strings.TrimSpace(out), err == nil)
+	if !opts.SkipAuth {
+		out, err := run(ctx, path, spec.AuthArgs, env, opts.Timeout)
+		var timedOut *timeoutError
+		if !errors.As(err, &timedOut) {
+			row.Auth.State = spec.parseAuth(strings.TrimSpace(out), err == nil)
+		}
 	}
 	wg.Wait()
 	return row

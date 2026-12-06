@@ -5,6 +5,7 @@ package runtimes
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -13,6 +14,8 @@ import (
 // fails, naming the executable, if any supported CLI is missing, unreadable
 // or below its floor. Probes use an empty temporary HOME so no developer
 // credentials, browser consent, model requests or paid quota are involved.
+// The preflight is install and version only (SkipAuth), so no sign-in probe
+// ever reads OS credential storage; auth parsing is covered by fixtures.
 func TestIntegrationRealPATH(t *testing.T) {
 	home := t.TempDir()
 	env := []string{
@@ -24,14 +27,22 @@ func TestIntegrationRealPATH(t *testing.T) {
 		"CI=1",
 		"NO_COLOR=1",
 	}
-	snap := Detect(context.Background(), Options{Env: env, Timeout: 20 * time.Second})
+	snap := Detect(context.Background(), Options{Env: env, Timeout: 20 * time.Second, SkipAuth: true})
 	if len(snap.Runtimes) != 3 {
 		t.Fatalf("rows = %d, want 3", len(snap.Runtimes))
+	}
+	for i, want := range []string{"claude", "codex", "opencode"} {
+		if got := snap.Runtimes[i].Executable; got != want {
+			t.Fatalf("row %d executable = %q, want %q", i, got, want)
+		}
 	}
 	for _, r := range snap.Runtimes {
 		if r.Install.State != Installed {
 			t.Errorf("preflight: executable %q not found on PATH", r.Executable)
 			continue
+		}
+		if filepath.Base(r.Install.Path) != r.Executable {
+			t.Errorf("%s resolved to unexpected identity %q", r.Executable, r.Install.Path)
 		}
 		if r.Version.State != VersionSupported {
 			t.Errorf("%s (%s): version %s %q, want supported (floor %s)", r.Executable, r.Install.Path, r.Version.State, r.Version.Value, r.Version.Floor)

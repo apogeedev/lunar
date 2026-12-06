@@ -3,7 +3,11 @@ package runtimes
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -68,6 +72,17 @@ func TestDetectVersionFloors(t *testing.T) {
 		{"2.1.338-rc.1", VersionSupported, "2.1.338-rc.1"},
 		{"v2.1.337", VersionSupported, "2.1.337"},
 		{"garbage", VersionUnknown, ""},
+		{"2.1.337.9", VersionUnknown, ""},
+		{"2.1.337.9 (Claude Code)", VersionUnknown, ""},
+		{"01.19.6", VersionUnknown, ""},
+		{"2.01.337", VersionUnknown, ""},
+		{"2.1.337-01", VersionUnknown, ""},
+		{"2.1.337-rc..1", VersionUnknown, ""},
+		{"2.1.337-rc_1", VersionUnknown, ""},
+		{"2.1.337-", VersionUnknown, ""},
+		{"2.1.337+", VersionUnknown, ""},
+		{"2.1.337+b!d", VersionUnknown, ""},
+		{"claude-wrapper 2.1.338", VersionSupported, "2.1.338"},
 		{"2.1", VersionUnknown, ""},
 		{"", VersionUnknown, ""},
 	} {
@@ -77,6 +92,15 @@ func TestDetectVersionFloors(t *testing.T) {
 		if r.Install.State != Installed || r.Version.State != tc.want || r.Version.Value != tc.value {
 			t.Errorf("%q: install %s version %s %q, want %s %q", tc.output, r.Install.State, r.Version.State, r.Version.Value, tc.want, tc.value)
 		}
+	}
+}
+
+func TestDetectFailedVersionCommandIsUnknown(t *testing.T) {
+	dir := t.TempDir()
+	fake(t, dir, "codex", "echo 0.174.0; exit 1")
+	r := row(t, Detect(context.Background(), Options{Path: dir, Timeout: 2 * time.Second}), "codex")
+	if r.Install.State != Installed || r.Version.State != VersionUnknown || r.Version.Value != "" {
+		t.Errorf("codex: %+v", r)
 	}
 }
 
@@ -116,15 +140,20 @@ func TestDetectFieldsAreIndependent(t *testing.T) {
 }
 
 func TestDetectHangingProbeDoesNotBlock(t *testing.T) {
-	dir := t.TempDir()
-	// The child spawns a grandchild holding stdout; both must be killed.
-	fake(t, dir, "claude", "sleep 30 & sleep 30")
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("no sleep binary")
+	}
+	dir, state := t.TempDir(), t.TempDir()
+	// The child spawns a grandchild that inherits stdout; both must be killed.
+	fake(t, dir, "claude", "echo $$ > "+state+"/child\n"+sleep+" 30 &\necho $! > "+state+"/grandchild\nwait")
 	fake(t, dir, "codex", versionScript("0.174.0"))
 	fake(t, dir, "opencode", versionScript("1.19.6"))
 	start := time.Now()
 	snap := Detect(context.Background(), Options{Path: dir, Timeout: 300 * time.Millisecond})
-	if d := time.Since(start); d > 5*time.Second {
-		t.Fatalf("Detect took %v", d)
+	elapsed := time.Since(start)
+	if elapsed < 250*time.Millisecond || elapsed > 3*time.Second {
+		t.Fatalf("Detect took %v, want about the 300ms deadline", elapsed)
 	}
 	c := row(t, snap, "claude")
 	if c.Install.State != Installed || c.Version.State != VersionUnknown || c.Auth.State != AuthUnknown {
@@ -134,6 +163,39 @@ func TestDetectHangingProbeDoesNotBlock(t *testing.T) {
 		if r := row(t, snap, id); r.Version.State != VersionSupported || r.Auth.State != AuthSignedIn {
 			t.Errorf("%s: %+v", id, r)
 		}
+	}
+	for _, name := range []string{"child", "grandchild"} {
+		b, err := os.ReadFile(filepath.Join(state, name))
+		if err != nil {
+			t.Fatalf("hanging fixture never ran (%s pid missing): %v", name, err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dead := false
+		for i := 0; i < 50 && !dead; i++ {
+			dead = syscall.Kill(pid, 0) != nil
+			if !dead {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		if !dead {
+			syscall.Kill(pid, syscall.SIGKILL)
+			t.Errorf("%s process %d survived the deadline", name, pid)
+		}
+	}
+}
+
+func TestDetectSkipAuth(t *testing.T) {
+	dir := t.TempDir()
+	fake(t, dir, "claude", `case "$1" in --version) echo 2.1.337 ;; *) touch `+dir+`/authcalled ;; esac`)
+	r := row(t, Detect(context.Background(), Options{Path: dir, Timeout: 2 * time.Second, SkipAuth: true}), "claude")
+	if r.Version.State != VersionSupported || r.Auth.State != AuthUnknown {
+		t.Errorf("claude: %+v", r)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "authcalled")); err == nil {
+		t.Error("auth probe ran despite SkipAuth")
 	}
 }
 

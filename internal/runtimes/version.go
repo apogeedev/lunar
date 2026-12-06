@@ -12,11 +12,34 @@ type semver struct {
 	pre                 []string
 }
 
-var semverToken = regexp.MustCompile(`\bv?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?`)
+const (
+	numIdent   = `(0|[1-9]\d*)`
+	preIdent   = `(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)`
+	buildIdent = `[0-9A-Za-z-]+`
+)
 
-// parseVersion extracts the first semantic version in a --version output.
+// semverStrict matches one whole token as SemVer 2.0.0, with an optional
+// leading "v" wrapper.
+var semverStrict = regexp.MustCompile(`^v?` + numIdent + `\.` + numIdent + `\.` + numIdent +
+	`(?:-(` + preIdent + `(?:\.` + preIdent + `)*))?(?:\+` + buildIdent + `(?:\.` + buildIdent + `)*)?$`)
+
+// versionLike marks a token that is clearly meant to be a version, so a
+// malformed one is rejected instead of skipped.
+var versionLike = regexp.MustCompile(`^v?\d`)
+
+// parseVersion finds the version token in a --version output, accepting
+// wrappers such as "codex-cli 0.174.0" or "2.1.337 (Claude Code)". The
+// first version-like token must be entirely valid SemVer; otherwise the
+// output is unreadable.
 func parseVersion(out string) (semver, bool) {
-	m := semverToken.FindStringSubmatch(out)
+	var tok string
+	for _, f := range strings.Fields(out) {
+		if versionLike.MatchString(f) {
+			tok = f
+			break
+		}
+	}
+	m := semverStrict.FindStringSubmatch(tok)
 	if m == nil {
 		return semver{}, false
 	}
