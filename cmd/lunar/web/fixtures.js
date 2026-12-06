@@ -59,7 +59,7 @@ export function fixtureSource(name) {
     // pass() lets later loads through while loads already held stay pending.
     pass: () => { gate = null; },
     // holdActions() makes later actions wait until releaseActions().
-    holdActions: () => { actionGate = new Promise((resolve) => { window.__runtimes.releaseActions = () => { actionGate = null; resolve(); }; }); },
+    holdActions: () => { actionGate = new Promise((resolve, reject) => { window.__runtimes.releaseActions = () => { actionGate = null; resolve(); }; window.__runtimes.failActions = () => { actionGate = null; reject(new Error("held action failed")); }; }); },
   };
   // ?hold starts with the first load held, like slow initial probes.
   if (new URLSearchParams(location.search).has("hold")) window.__runtimes.hold();

@@ -28,6 +28,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   let content = null;
   let loginFor = null;
   let loginName = "";
+  let loginPanelSeq = 0; // identifies the login panel an action was launched from
   let notice = "";
   const busy = new Set();
   const expanded = new Set();
@@ -39,7 +40,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   const bannerLink = el("a", { href: "#runtimes" }, "Review runtimes");
   bannerLink.addEventListener("click", (event) => {
     event.preventDefault();
-    open({ target: "row" });
+    open({ target: "row", from: bannerLink });
   });
   banner.replaceChildren(bannerText_, " ", bannerLink);
 
@@ -271,6 +272,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   async function runAction(row, kind) {
     if (kind === "login") {
       loginFor = row.id;
+      loginPanelSeq++;
       loginName = row.name;
       notice = "";
       paint();
@@ -281,13 +283,17 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     if (kind === "check") return recheck();
     const name = kind === "loginStart" ? "login" : kind;
     const since = dialogEvents; // a dismissal while the action runs must hold
+    const panel = loginPanelSeq;
     busy.add(id);
     notice = "";
     paint();
     try {
       await source.actions[name](id);
     } catch (error) {
-      notice = error.code === "unavailable" ? "That action isn’t available yet." : `Couldn’t finish. Try again.`;
+      // A failure belongs to the login panel that launched it, never a newer one.
+      if (kind === "loginStart" && (loginFor !== id || loginPanelSeq !== panel)) {
+        console.error(error);
+      } else notice = error.code === "unavailable" ? "That action isn’t available yet." : `Couldn’t finish. Try again.`;
     }
     busy.delete(id);
     await check({ mode: "explicit", since });
@@ -300,10 +306,10 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   }
 
   // target: "anchor" focuses "Detected runtimes"; "row" the first affected row.
-  function open({ target }) {
+  function open({ target, from }) {
     if (dialog) return focusTarget(target);
     dialogEvents++;
-    const returnTo = document.activeElement && document.activeElement !== document.body ? document.activeElement : opener;
+    const returnTo = from ?? (document.activeElement && document.activeElement !== document.body ? document.activeElement : opener);
     const close = button("×", { class: "close", "aria-label": "Close" }, () => dialog.close());
     const rail = el("div", { class: "settings-rail", role: "navigation", "aria-label": "Settings sections" });
     const railLink = el("a", { href: "#runtimes", "aria-current": "page" }, "Runtimes");
@@ -341,7 +347,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     (node ?? content.querySelector("[data-anchor]"))?.focus({ preventScroll: false });
   }
 
-  opener.addEventListener("click", () => open({ target: "anchor" }));
+  opener.addEventListener("click", () => open({ target: "anchor", from: opener }));
 
   // Return from the provider's sign-in page.
   window.addEventListener("focus", () => check({ mode: "passive" }));

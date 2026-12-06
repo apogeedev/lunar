@@ -453,6 +453,33 @@ try {
     await page.close();
   }
 
+  // Opener is the control that was activated, even if activation leaves focus elsewhere.
+  for (const [label, locator] of [["banner link", (pg) => pg.locator("#attention").getByRole("link", { name: "Review runtimes" })], ["Settings button", (pg) => pg.getByRole("button", { name: "Settings" })]]) {
+    page = await open("oneHealthyOneUnhealthy");
+    await page.waitForTimeout(100);
+    await page.evaluate(() => document.getElementById("board").focus());
+    await locator(page).evaluate((node) => node.click());
+    await dialog(page).waitFor();
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(100);
+    check(`${label}: focus returns to the activated control, not the board`, await page.evaluate(() => document.activeElement?.id !== "board" && document.activeElement !== document.body));
+    await page.close();
+  }
+
+  // A delayed login rejection belongs to the panel that launched it.
+  page = await open("zeroLoggedIn");
+  await dialog(page).waitFor();
+  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await page.evaluate(() => window.__runtimes.holdActions());
+  await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+  await dialog(page).getByRole("button", { name: "Back" }).click();
+  await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
+  await page.evaluate(() => window.__runtimes.failActions());
+  await page.waitForTimeout(150);
+  check("stale rejection leaves the Codex panel's notice alone", !(await dialog(page).textContent()).includes("Couldn’t finish"));
+  check("Codex panel still open", await dialog(page).getByRole("heading", { name: "Log in to Codex" }).count() === 1);
+  await page.close();
+
   page = await open("multiProvider");
   await page.getByRole("button", { name: "Settings" }).click();
   const multi = dialog(page).locator('.runtime-row[data-id="opencode"]');
