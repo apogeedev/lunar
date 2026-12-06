@@ -157,3 +157,80 @@ func TestManagedUpgradeSuccessNeedsNoSignIn(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// belowFloor builds a controller whose runtime is installed but below its
+// floor until the upgrade driver runs; becomesSupported decides what the
+// post-upgrade probe reports.
+func belowFloor(t *testing.T, becomesSupported bool) (*Controller, *bool) {
+	t.Helper()
+	upgraded := new(bool)
+	c := New(Options{
+		Drivers: map[string]Driver{
+			"opencode.upgrade": func(context.Context, Handle) error { *upgraded = true; return nil },
+			"opencode.login":   func(context.Context, Handle) error { t.Error("login ran on an unsupported runtime"); return nil },
+		},
+		Ready: func(context.Context, string) Readiness {
+			return Readiness{Path: "/bin/true", Supported: *upgraded && becomesSupported}
+		},
+	})
+	t.Cleanup(c.Close)
+	return c, upgraded
+}
+
+func TestUpgradeStartsForInstalledButUnsupportedRuntime(t *testing.T) {
+	c, upgraded := belowFloor(t, true)
+	// Other managed actions still need a supported runtime.
+	st, err := c.Start(context.Background(), "opencode", "opencode.login")
+	if err != nil || !st.Done || st.Event.Reason != ReasonNotReady {
+		t.Fatalf("login on old runtime: %+v %v", st, err)
+	}
+	st, err = c.Start(context.Background(), "opencode", "opencode.upgrade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := wait(t, c, st.Flow, func(s Status) bool { return s.Done })
+	if got.Event.Kind != EventSuccess || !*upgraded {
+		t.Fatalf("%+v upgraded=%v", got, *upgraded)
+	}
+}
+
+func TestUpgradeFailsWhenRuntimeStaysBelowFloor(t *testing.T) {
+	c, upgraded := belowFloor(t, false)
+	st, err := c.Start(context.Background(), "opencode", "opencode.upgrade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := wait(t, c, st.Flow, func(s Status) bool { return s.Done })
+	if got.Event.Kind != EventFailure || got.Event.Reason != ReasonNotReady || !*upgraded {
+		t.Fatalf("%+v upgraded=%v", got, *upgraded)
+	}
+}
+
+func TestUpgradeNeedsAnInstalledRuntime(t *testing.T) {
+	c := New(Options{
+		Drivers: map[string]Driver{"opencode.upgrade": func(context.Context, Handle) error { t.Error("ran"); return nil }},
+		Ready:   func(context.Context, string) Readiness { return Readiness{} },
+	})
+	t.Cleanup(c.Close)
+	st, err := c.Start(context.Background(), "opencode", "opencode.upgrade")
+	if err != nil || st.Event.Reason != ReasonNotReady {
+		t.Fatalf("%+v %v", st, err)
+	}
+}
+
+func TestManagedLoginSuccessIsNotSatisfiedByAggregateSignIn(t *testing.T) {
+	// The driver's own verification is the completion check: a driver that
+	// reports failure is a failure even when another provider keeps the
+	// runtime "signed in", and a verified driver succeeds without relying on
+	// the aggregate.
+	for _, driverErr := range []error{&StepError{Reason: ReasonNotSigned, Detail: "log in again"}, nil} {
+		c, _ := fakeCLI(t, "", func() bool { return false }, Options{Drivers: map[string]Driver{
+			"opencode.login": func(context.Context, Handle) error { return driverErr },
+		}})
+		st, _ := c.Start(context.Background(), "opencode", "opencode.login")
+		got := wait(t, c, st.Flow, func(s Status) bool { return s.Done })
+		if (driverErr == nil) != (got.Event.Kind == EventSuccess) {
+			t.Fatalf("driver error %v -> %+v", driverErr, got)
+		}
+	}
+}

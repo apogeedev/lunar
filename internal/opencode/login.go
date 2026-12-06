@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,93 +22,170 @@ const maxAnswer = 512
 // Login returns the driver for "opencode.login". It runs a private
 // authenticated loopback server for the flow, renders the provider chooser
 // and the methods and prompts the server declares, and stores the credential
-// through the server. The server is reaped before the driver returns, on
-// success, failure, cancellation and expiry alike. Existing credentials are
-// never removed here.
-func Login(base []string) onboarding.Driver {
+// through the server (or, for plugin-specific API methods, through the
+// CLI's own prompts on a private terminal). The server is reaped before the
+// driver returns, on success, failure, cancellation and expiry alike. Existing
+// credentials are never removed here. After the credential is stored, a fresh
+// process must report the chosen provider as signed in; otherwise the failure
+// is remembered against that provider in rej so the UI can offer "Log in
+// again".
+func Login(base []string, rej *Rejections) onboarding.Driver {
 	return func(ctx context.Context, h onboarding.Handle) error {
 		srv, err := StartServer(ctx, Env{Path: h.Path(), Env: base})
 		if err != nil {
 			return step("opencode_unavailable", "OpenCode's local helper could not start. Check the installation and try again.")
 		}
-		defer srv.Close()
 		prov, err := srv.Providers(ctx)
+		var methods map[string][]Method
+		if err == nil {
+			methods, err = srv.AuthMethods(ctx)
+		}
 		if err != nil {
-			return step("opencode_unavailable", "OpenCode could not list its providers. Try again.")
+			srv.Close()
+			return step("opencode_unavailable", "OpenCode could not list its providers or sign-in methods. Try again.")
 		}
-		methods, err := srv.AuthMethods(ctx)
+		pid, err := chooseProvider(ctx, h, prov, methods)
 		if err != nil {
-			return step("opencode_unavailable", "OpenCode could not list its sign-in methods. Try again.")
-		}
-		names := map[string]string{}
-		for _, p := range prov.All {
-			names[p.ID] = p.Name
-		}
-		var ids []string
-		for id, ms := range methods {
-			if len(ms) > 0 && id != FreeProvider {
-				ids = append(ids, id)
-			}
-		}
-		if len(ids) == 0 {
-			return step("no_providers", "OpenCode offers no providers to sign in to.")
-		}
-		display := func(id string) string {
-			if n := names[id]; n != "" {
-				return n
-			}
-			return id
-		}
-		sort.Slice(ids, func(i, j int) bool { return norm(display(ids[i])) < norm(display(ids[j])) })
-		choices := make([]onboarding.Choice, len(ids))
-		for i, id := range ids {
-			choices[i] = onboarding.Choice{Action: id, Label: display(id)}
-		}
-		pid, err := h.Ask(ctx, onboarding.Event{Kind: onboarding.EventChoice, Label: "Choose a provider", Choices: choices})
-		if err != nil {
+			srv.Close()
 			return err
 		}
-		ms := methods[pid]
+		name := pid
+		for _, p := range prov.All {
+			if p.ID == pid && p.Name != "" {
+				name = p.Name
+			}
+		}
+		ms := methodsFor(pid, methods)
 		mi := 0
 		if len(ms) > 1 {
 			mc := make([]onboarding.Choice, len(ms))
 			for i, m := range ms {
 				mc[i] = onboarding.Choice{Action: strconv.Itoa(i), Label: m.Label}
 			}
-			v, err := h.Ask(ctx, onboarding.Event{Kind: onboarding.EventChoice, Label: "How do you want to sign in to " + display(pid) + "?", Choices: mc})
-			if err != nil {
-				return err
+			v, err := h.Ask(ctx, onboarding.Event{Kind: onboarding.EventChoice, Label: "How do you want to sign in to " + name + "?", Choices: mc})
+			if err == nil {
+				if mi, err = strconv.Atoi(v); err != nil || mi < 0 || mi >= len(ms) {
+					err = step("failed", "")
+				}
 			}
-			if mi, err = strconv.Atoi(v); err != nil || mi < 0 || mi >= len(ms) {
-				return step("failed", "")
+			if err != nil {
+				srv.Close()
+				return err
 			}
 		}
 		m := ms[mi]
-
 		answers, err := askPrompts(ctx, h, m.Prompts)
 		if err != nil {
+			srv.Close()
 			return err
 		}
-		switch m.Type {
-		case "api":
-			if len(m.Prompts) > 0 {
-				// A plugin API method with extra prompts or an exchange needs the
-				// CLI's own terminal flow, which Lunar does not drive yet.
-				return step("unsupported_step", "This sign-in method needs extra steps Lunar cannot run yet. In a terminal, run: opencode auth login --provider "+pid)
-			}
-			key, err := h.Ask(ctx, onboarding.Event{Kind: onboarding.EventInput, Label: display(pid) + " API key", Masked: true})
-			if err != nil {
-				return err
-			}
-			if err := srv.SetAPIKey(ctx, pid, key); err != nil {
-				return failed(ctx, "login_failed", "OpenCode did not accept the key. Check it and try again.")
-			}
-			return nil
-		case "oauth":
-			return oauth(ctx, h, srv, pid, mi, answers)
+		switch {
+		case m.Type == "api" && m.standard:
+			err = apiKey(ctx, h, srv, pid, name)
+			srv.Close()
+		case m.Type == "api":
+			// A plugin-specific method: its extra prompts and exchange belong to
+			// the CLI. Only the server is not needed any more.
+			srv.Close()
+			err = terminalLogin(ctx, h, base, pid, m, answers, name)
+		case m.Type == "oauth":
+			err = oauth(ctx, h, srv, pid, mi, answers)
+			srv.Close()
+		default:
+			srv.Close()
+			return step("unsupported_step", "This sign-in method is not supported by Lunar yet. In a terminal, run: opencode auth login --provider "+pid)
 		}
-		return step("unsupported_step", "This sign-in method is not supported by Lunar yet. In a terminal, run: opencode auth login --provider "+pid)
+		if err != nil {
+			var se *onboarding.StepError
+			if errors.As(err, &se) && se.Reason == "login_failed" {
+				rej.Set(pid, ReasonRejected)
+			}
+			return err
+		}
+		// Recheck with a fresh process: the chosen provider itself must be
+		// signed in, not just any provider.
+		st, err := Inspect(ctx, Env{Path: h.Path(), Env: base}, nil)
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+			return step("check_failed", "Sign-in finished but OpenCode could not confirm it. Check again in a moment.")
+		}
+		if !st.Has(pid) {
+			rej.Set(pid, ReasonNotConnected)
+			return step(onboarding.ReasonNotSigned, "OpenCode did not report "+name+" as signed in. Log in again.")
+		}
+		rej.Clear(pid)
+		return nil
 	}
+}
+
+// chooseProvider asks which provider to sign in to. Providers that advertise
+// methods are offered with them; catalog providers that take an API key
+// (and the free fallback, whose own key is optional) get the standard
+// API-key path.
+func chooseProvider(ctx context.Context, h onboarding.Handle, prov Providers, methods map[string][]Method) (string, error) {
+	names := map[string]string{}
+	var ids []string
+	seen := map[string]bool{}
+	add := func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	for _, p := range prov.All {
+		names[p.ID] = p.Name
+		if len(methods[p.ID]) > 0 || len(p.Env) > 0 {
+			add(p.ID)
+		}
+	}
+	for id, ms := range methods {
+		if len(ms) > 0 {
+			add(id)
+		}
+	}
+	if len(ids) == 0 {
+		return "", step("no_providers", "OpenCode offers no providers to sign in to.")
+	}
+	display := func(id string) string {
+		if n := names[id]; n != "" {
+			return n
+		}
+		return id
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		if a, b := norm(display(ids[i])), norm(display(ids[j])); a != b {
+			return a < b
+		}
+		return ids[i] < ids[j]
+	})
+	choices := make([]onboarding.Choice, len(ids))
+	for i, id := range ids {
+		choices[i] = onboarding.Choice{Action: id, Label: display(id)}
+	}
+	return h.Ask(ctx, onboarding.Event{Kind: onboarding.EventChoice, Label: "Choose a provider", Choices: choices})
+}
+
+// methodsFor returns the provider's advertised methods, or the standard
+// API-key method when it advertises none.
+func methodsFor(id string, advertised map[string][]Method) []Method {
+	if ms := advertised[id]; len(ms) > 0 {
+		return ms
+	}
+	return []Method{{Type: "api", Label: "API key", standard: true}}
+}
+
+// apiKey stores a standard API key through the loopback server.
+func apiKey(ctx context.Context, h onboarding.Handle, srv *Server, pid, name string) error {
+	key, err := h.Ask(ctx, onboarding.Event{Kind: onboarding.EventInput, Label: name + " API key", Masked: true})
+	if err != nil {
+		return err
+	}
+	if err := srv.SetAPIKey(ctx, pid, key); err != nil {
+		return failed(ctx, "login_failed", "OpenCode did not accept the key. Check it and try again.")
+	}
+	return nil
 }
 
 // failed reports a step failure, or the context's error when the flow ended.

@@ -95,6 +95,10 @@ type Action struct {
 	Managed bool
 	// SkipSignIn makes success mean installed and supported only.
 	SkipSignIn bool
+	// InstalledOnly lets the action start when the runtime is installed but
+	// below its supported floor, for actions that fix that (an update). The
+	// supported check still runs after the action exits.
+	InstalledOnly bool
 }
 
 // Handle is what a Driver uses to talk to the user. All of it is a no-op or an
@@ -130,7 +134,7 @@ func Actions() []Action {
 		{ID: "codex.device", Runtime: "codex", Label: "Sign in with a device code", Args: []string{"login", "--device-auth"}},
 		{ID: "codex.apikey", Runtime: "codex", Label: "Use an API key", Args: []string{"login", "--with-api-key"}, SecretLabel: "OpenAI API key"},
 		{ID: "opencode.login", Runtime: "opencode", Label: "Sign in to a provider", Managed: true},
-		{ID: "opencode.upgrade", Runtime: "opencode", Label: "Update OpenCode", Managed: true, SkipSignIn: true},
+		{ID: "opencode.upgrade", Runtime: "opencode", Label: "Update OpenCode", Managed: true, SkipSignIn: true, InstalledOnly: true},
 	}
 }
 
@@ -327,7 +331,7 @@ func (c *Controller) Start(ctx context.Context, runtime, actionID string) (Start
 		f.event = Event{Kind: EventChoice, Choices: Choices(runtime)}
 		c.finishLocked(f, f.event) // choosing holds no process; the next Start is a new flow
 		return c.startedLocked(f), nil
-	case ready.Path == "" || !ready.Supported:
+	case ready.Path == "" || (!ready.Supported && !action.InstalledOnly):
 		c.finishLocked(f, Event{Kind: EventFailure, Reason: ReasonNotReady})
 		return c.startedLocked(f), nil
 	}
@@ -663,7 +667,13 @@ func (c *Controller) complete(f *flow, exitedOK bool) {
 	ctx, cancel := context.WithTimeout(f.ctx, 15*time.Second)
 	defer cancel()
 	r := c.opts.Ready(ctx, f.runtime)
-	if r.Path != "" && r.Supported && (r.SignedIn || f.action.SkipSignIn) {
+	if r.Path == "" || !r.Supported {
+		c.end(f, Event{Kind: EventFailure, Reason: ReasonNotReady})
+		return
+	}
+	// A managed driver confirms the sign-in itself against the provider the
+	// user chose, so an unrelated existing login cannot satisfy it here.
+	if r.SignedIn || f.action.SkipSignIn || f.action.Managed {
 		c.end(f, Event{Kind: EventSuccess})
 		return
 	}

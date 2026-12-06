@@ -16,7 +16,7 @@ const synthetic = "sk-SYNTHETIC-key-424242"
 
 func TestFreeOnlyFreshProfileIsNotSignedIn(t *testing.T) {
 	p := newProfile(t)
-	st, err := Inspect(context.Background(), p.e())
+	st, err := Inspect(context.Background(), p.e(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,19 +28,19 @@ func TestFreeOnlyFreshProfileIsNotSignedIn(t *testing.T) {
 
 func TestEnvironmentAndPersistedCredentials(t *testing.T) {
 	p := newProfile(t, "OPENROUTER_API_KEY=x")
-	st, err := Inspect(context.Background(), p.e())
+	st, err := Inspect(context.Background(), p.e(), nil)
 	if err != nil || !st.SignedIn || len(st.Providers) != 1 || st.Providers[0].ID != "openrouter" || st.Providers[0].Source != "environment" {
 		t.Fatalf("env: %+v %v", st, err)
 	}
 	p = newProfile(t)
 	p.writeAuth(t, map[string]string{"openai": "api"})
-	st, err = Inspect(context.Background(), p.e())
+	st, err = Inspect(context.Background(), p.e(), nil)
 	if err != nil || !st.SignedIn || st.Providers[0].ID != "openai" || st.Providers[0].Source != "stored" {
 		t.Fatalf("stored: %+v %v", st, err)
 	}
 	// An OAuth credential for a provider the server reports as "custom".
 	p.writeAuth(t, map[string]string{"github-copilot": "oauth"})
-	if st, _ = Inspect(context.Background(), p.e()); !st.SignedIn || st.Providers[0].ID != "github-copilot" {
+	if st, _ = Inspect(context.Background(), p.e(), nil); !st.SignedIn || st.Providers[0].ID != "github-copilot" {
 		t.Fatalf("oauth: %+v", st)
 	}
 }
@@ -48,7 +48,7 @@ func TestEnvironmentAndPersistedCredentials(t *testing.T) {
 func TestOverlappingModelNamesStayProviderScopedAndCutoffIsShared(t *testing.T) {
 	p := newProfile(t, "OPENROUTER_API_KEY=x")
 	p.writeAuth(t, map[string]string{"openai": "api"})
-	st, err := Inspect(context.Background(), p.e())
+	st, err := Inspect(context.Background(), p.e(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,9 +144,13 @@ func reaped(t *testing.T, p profile) {
 
 // ---- login flows through the onboarding controller ----
 
-func controller(t *testing.T, p profile, opts onboarding.Options) *onboarding.Controller {
+func controller(t *testing.T, p profile, opts onboarding.Options, rej ...*Rejections) *onboarding.Controller {
 	t.Helper()
-	opts.Drivers = map[string]onboarding.Driver{"opencode.login": Login(p.env), "opencode.upgrade": Upgrade(p.env)}
+	var r *Rejections
+	if len(rej) > 0 {
+		r = rej[0]
+	}
+	opts.Drivers = map[string]onboarding.Driver{"opencode.login": Login(p.env, r), "opencode.upgrade": Upgrade(p.env)}
 	opts.Ready = func(ctx context.Context, _ string) onboarding.Readiness {
 		creds, err := AuthList(ctx, p.e())
 		return onboarding.Readiness{Path: p.path, Supported: true, SignedIn: err == nil && len(creds) > 0}
@@ -195,9 +199,15 @@ func TestLoginAutoOAuth(t *testing.T) {
 	c := controller(t, p, onboarding.Options{})
 	st := start(t, c)
 	chooser := answer(t, c, st, onboarding.EventChoice, "openai")
+	// Providers that advertise no method on the real build (OpenRouter,
+	// Anthropic, OpenCode) are still offered, with the standard API key.
+	offered := map[string]bool{}
 	for _, ch := range chooser.Event.Choices {
-		if ch.Action == FreeProvider {
-			t.Fatal("free provider offered as a login")
+		offered[ch.Action] = true
+	}
+	for _, id := range []string{"openai", "openrouter", "anthropic", FreeProvider} {
+		if !offered[id] {
+			t.Fatalf("%s not offered: %+v", id, chooser.Event.Choices)
 		}
 	}
 	m := answer(t, c, st, onboarding.EventChoice, "0") // method chooser
@@ -297,17 +307,181 @@ func TestLoginExtraPromptsAreConditionalAndForwarded(t *testing.T) {
 	}
 }
 
-func TestPluginAPIMethodWithPromptsStopsWithActionableError(t *testing.T) {
+func observed(t *testing.T, p profile, name string) string {
+	t.Helper()
+	b, _ := os.ReadFile(filepath.Join(p.state, name))
+	return string(b)
+}
+
+func TestPluginAPIMethodWithPromptsCompletesThroughPrivateTerminal(t *testing.T) {
 	p := newProfile(t)
 	c := controller(t, p, onboarding.Options{})
 	st := start(t, c)
 	answer(t, c, st, onboarding.EventChoice, "acme")
-	answer(t, c, st, onboarding.EventInput, "tenant-1")
+	in := answer(t, c, st, onboarding.EventInput, "tenant-1")
+	if in.Event.Label != "Tenant" || in.Event.Masked {
+		t.Fatalf("%+v", in.Event)
+	}
+	answer(t, c, st, onboarding.EventChoice, "eu") // select: moves the terminal's cursor
+	key := waitFor(t, c, st.Flow, kind(onboarding.EventInput))
+	if !key.Event.Masked || !strings.Contains(key.Event.Label, "Acme") {
+		t.Fatalf("%+v", key.Event)
+	}
+	c.Input(st.Flow, st.Nonce, synthetic)
 	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
-	if done.Event.Reason != "unsupported_step" || !strings.Contains(done.Event.Detail, "opencode auth login --provider acme") {
+	if done.Event.Kind != onboarding.EventSuccess {
 		t.Fatalf("%+v", done)
 	}
+	obs := observed(t, p, "terminal")
+	if !strings.Contains(obs, "argv acme Acme key") || !strings.Contains(obs, "tenant=tenant-1 region=EU") {
+		t.Fatalf("terminal saw %q", obs)
+	}
+	if b, _ := jsonOf(done); strings.Contains(b, synthetic) {
+		t.Fatalf("key in status: %s", b)
+	}
+	ents, _ := os.ReadDir(p.state)
+	for _, e := range ents {
+		if b, _ := os.ReadFile(filepath.Join(p.state, e.Name())); strings.Contains(string(b), synthetic) {
+			t.Fatalf("key observed in %s", e.Name())
+		}
+	}
 	reaped(t, p)
+}
+
+func TestPluginAPIMethodWithExchangeButNoPromptsUsesTerminalNotPutAuth(t *testing.T) {
+	p := newProfile(t)
+	c := controller(t, p, onboarding.Options{})
+	st := start(t, c)
+	answer(t, c, st, onboarding.EventChoice, "exch")
+	key := waitFor(t, c, st.Flow, kind(onboarding.EventInput))
+	if !key.Event.Masked {
+		t.Fatalf("%+v", key.Event)
+	}
+	c.Input(st.Flow, st.Nonce, synthetic)
+	b := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Event.URL != "" })
+	if b.Event.URL != "https://auth.example.test/verify?s=1" {
+		t.Fatalf("%+v", b.Event)
+	}
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+	if done.Event.Kind != onboarding.EventSuccess || !strings.Contains(observed(t, p, "terminal"), "argv exch Exchange key") {
+		t.Fatalf("%+v", done)
+	}
+}
+
+func TestPluginAPIMethodUnknownStepStopsCleanlyAndReapsChild(t *testing.T) {
+	p := newProfile(t)
+	c := controller(t, p, onboarding.Options{})
+	st := start(t, c)
+	answer(t, c, st, onboarding.EventChoice, "weird")
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+	if done.Event.Reason != "unsupported_step" || !strings.Contains(done.Event.Detail, "opencode auth login --provider weird") {
+		t.Fatalf("%+v", done)
+	}
+	var pid int
+	fmtSscan(strings.TrimSpace(observed(t, p, "pid")), &pid)
+	for end := time.Now().Add(3 * time.Second); syscall.Kill(pid, 0) == nil && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+	}
+	if pid == 0 || syscall.Kill(pid, 0) == nil {
+		t.Fatalf("terminal child %d still running", pid)
+	}
+	if _, err := os.Stat(filepath.Join(p.data, "opencode", "auth.json")); err == nil {
+		t.Fatal("a credential was stored")
+	}
+}
+
+func TestFreeOnlyVersusConfiguredOpenCodeCredential(t *testing.T) {
+	p := newProfile(t)
+	st, _ := Inspect(context.Background(), p.e(), nil)
+	if st.SignedIn || !st.Free {
+		t.Fatalf("free only: %+v", st)
+	}
+	p.writeAuth(t, map[string]string{"opencode": "api"})
+	st, err := Inspect(context.Background(), p.e(), nil)
+	if err != nil || !st.SignedIn || !st.Free || len(st.Providers) != 1 || st.Providers[0].ID != FreeProvider || st.Providers[0].Source != "stored" {
+		t.Fatalf("configured: %+v %v", st, err)
+	}
+	// Login to it through the chooser stores the key and counts.
+	p = newProfile(t)
+	c := controller(t, p, onboarding.Options{})
+	fl := start(t, c)
+	answer(t, c, fl, onboarding.EventChoice, FreeProvider)
+	answer(t, c, fl, onboarding.EventInput, synthetic)
+	if done := waitFor(t, c, fl.Flow, func(s onboarding.Status) bool { return s.Done }); done.Event.Kind != onboarding.EventSuccess {
+		t.Fatalf("%+v", done)
+	}
+}
+
+func TestExistingProviderCannotSatisfyAnotherProvidersLogin(t *testing.T) {
+	// Provider A (openai) is signed in; provider B's (openrouter) key is saved
+	// but B is absent from the fresh connected list.
+	p := newProfile(t, "FAKE_NOT_CONNECTED=openrouter")
+	p.writeAuth(t, map[string]string{"openai": "api"})
+	rej := &Rejections{}
+	c := controller(t, p, onboarding.Options{}, rej)
+	st := start(t, c)
+	answer(t, c, st, onboarding.EventChoice, "openrouter")
+	answer(t, c, st, onboarding.EventInput, synthetic)
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool { return s.Done })
+	if done.Event.Kind != onboarding.EventFailure || done.Event.Reason != onboarding.ReasonNotSigned {
+		t.Fatalf("A satisfied B's login: %+v", done)
+	}
+	s, err := Inspect(context.Background(), p.e(), rej)
+	if err != nil || !s.Has("openai") || s.Has("openrouter") || len(s.Rejected) != 1 || s.Rejected[0].ID != "openrouter" || s.Rejected[0].Reason != ReasonNotConnected {
+		t.Fatalf("%+v %v", s, err)
+	}
+	// Existing credentials survive, and a later successful login clears it.
+	auth, _ := os.ReadFile(filepath.Join(p.data, "opencode", "auth.json"))
+	if !strings.Contains(string(auth), "openai") {
+		t.Fatalf("existing credential lost: %s", auth)
+	}
+	rej.Clear("openrouter")
+	if s, _ = Inspect(context.Background(), p.e(), rej); len(s.Rejected) != 0 {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestRejectedStoredProviderIsReportedForLogInAgain(t *testing.T) {
+	p := newProfile(t)
+	p.writeAuth(t, map[string]string{"openai": "api", "openrouter": "api"})
+	rej := &Rejections{}
+	rej.Set("openai", ReasonRejected)
+	s, err := Inspect(context.Background(), p.e(), rej)
+	if err != nil || s.Has("openai") || !s.Has("openrouter") || !s.SignedIn || len(s.Rejected) != 1 || s.Rejected[0].Name != "OpenAI" {
+		t.Fatalf("%+v %v", s, err)
+	}
+	for _, g := range s.Models.Groups {
+		if g.Provider == "openai" {
+			t.Fatal("rejected provider's models offered")
+		}
+	}
+}
+
+func TestModelsBeyondCutoffAreExposedGroupedByProvider(t *testing.T) {
+	mk := func(id string, n int) Provider {
+		p := Provider{ID: id, Name: id, Models: map[string]Model{}}
+		for i := 0; i < n; i++ {
+			k := string(rune('a' + i))
+			p.Models[k] = Model{ID: k, Name: "shared-" + k, ReleaseDate: "2026-01-01"}
+		}
+		return p
+	}
+	ms := BuildModels([]Provider{mk("p1", 9), mk("p2", 3)}, []string{"p1", "p2"})
+	// p1 fills the cutoff, so p2's group starts after it.
+	if ms.Shown != 9 || ms.Total != 12 || len(ms.Groups) != 1 || ms.Groups[0].Provider != "p1" {
+		t.Fatalf("%+v", ms)
+	}
+	if len(ms.More) != 1 || ms.More[0].Provider != "p2" || len(ms.More[0].Models) != 3 {
+		t.Fatalf("more: %+v", ms.More)
+	}
+	// Overlapping display names keep distinct provider-scoped keys.
+	if ms.Groups[0].Models[0].Name != ms.More[0].Models[0].Name || ms.Groups[0].Models[0].Key == ms.More[0].Models[0].Key {
+		t.Fatalf("keys %q %q", ms.Groups[0].Models[0].Key, ms.More[0].Models[0].Key)
+	}
+	// A group split by the cutoff continues in More.
+	ms = BuildModels([]Provider{mk("p1", 6), mk("p2", 6)}, []string{"p1", "p2"})
+	if len(ms.Groups) != 2 || len(ms.Groups[1].Models) != 3 || len(ms.More) != 1 || len(ms.More[0].Models) != 3 {
+		t.Fatalf("%+v", ms)
+	}
 }
 
 func TestUnsafeAuthorizationLinkFailsTheFlow(t *testing.T) {

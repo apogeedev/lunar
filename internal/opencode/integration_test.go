@@ -46,7 +46,7 @@ func TestIntegrationRealOpenCode(t *testing.T) {
 	if err != nil || len(prov.All) == 0 {
 		t.Fatalf("providers: %v", err)
 	}
-	st := Classify(creds, prov)
+	st := Classify(creds, prov, nil)
 	if st.SignedIn || len(st.Providers) != 0 {
 		t.Fatalf("a fresh profile must not count as signed in: %+v", st)
 	}
@@ -60,6 +60,17 @@ func TestIntegrationRealOpenCode(t *testing.T) {
 	}
 	if len(openai) < 3 {
 		t.Fatalf("openai methods: %v", strings.Join(openai, ", "))
+	}
+	// Providers without an advertised method still have the standard API key
+	// path through the catalog's credential variables.
+	for _, id := range []string{"openrouter", "anthropic"} {
+		var found bool
+		for _, p := range prov.All {
+			found = found || (p.ID == id && len(p.Env) > 0 && len(methods[id]) == 0)
+		}
+		if !found {
+			t.Errorf("%s: expected a catalog provider with an env variable and no method", id)
+		}
 	}
 	var models int
 	for _, p := range prov.All {

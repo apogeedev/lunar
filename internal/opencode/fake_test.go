@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -80,6 +81,9 @@ var fakeProviders = []fprov{
 	{"openrouter", "OpenRouter", "env", "OPENROUTER_API_KEY", []string{"gpt-5", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8"}},
 	{"github-copilot", "GitHub Copilot", "custom", "", []string{"c1"}},
 	{"acme", "Acme", "custom", "ACME_KEY", []string{"a1"}},
+	{"anthropic", "Anthropic", "custom", "ANTHROPIC_API_KEY", []string{"claude-x"}},
+	{"exch", "Exchange Co", "custom", "EXCH_KEY", []string{"e1"}},
+	{"weird", "Weird Co", "custom", "WEIRD_KEY", []string{"w1"}},
 }
 
 func fakeAuth() map[string]map[string]string {
@@ -116,6 +120,8 @@ func fakeMain(args []string) {
 	case len(args) > 0 && args[0] == "serve":
 		fakeObserve("argv", strings.Join(args, " "))
 		fakeServe(args)
+	case len(args) == 6 && args[0] == "auth" && args[1] == "login" && args[2] == "--provider" && args[4] == "--method":
+		fakeTerminalLogin(args[3], args[5])
 	case len(args) > 0 && args[0] == "upgrade":
 		fakeObserve("upgrade", strings.Join(args, " "))
 	default:
@@ -183,6 +189,9 @@ func fakeServe(args []string) {
 			}
 			all = append(all, map[string]any{"id": p.id, "name": p.name, "source": src, "env": []string{p.env}, "models": models})
 			_, stored := auth[p.id]
+			if p.id == os.Getenv("FAKE_NOT_CONNECTED") {
+				continue // a saved key the server does not connect
+			}
 			if p.id == "opencode" || stored || (p.env != "" && os.Getenv(p.env) != "") {
 				connected = append(connected, p.id)
 			}
@@ -191,14 +200,17 @@ func fakeServe(args []string) {
 	})
 	mux.HandleFunc("GET /provider/auth", func(w http.ResponseWriter, r *http.Request) {
 		write(w, map[string]any{
-			"openai":     []map[string]any{{"type": "oauth", "label": "Browser"}, {"type": "oauth", "label": "Headless"}, {"type": "api", "label": "Manually enter API Key"}},
-			"openrouter": []map[string]any{{"type": "api", "label": "API key"}},
+			"openai": []map[string]any{{"type": "oauth", "label": "Browser"}, {"type": "oauth", "label": "Headless"}, {"type": "api", "label": "Manually enter API Key"}},
 			"github-copilot": []map[string]any{{"type": "oauth", "label": "GitHub", "prompts": []map[string]any{
 				{"type": "select", "key": "deploymentType", "message": "Deployment", "options": []map[string]string{{"label": "GitHub.com", "value": "github.com"}, {"label": "Enterprise", "value": "enterprise"}}},
 				{"type": "text", "key": "enterpriseUrl", "message": "Enterprise URL", "when": map[string]string{"key": "deploymentType", "op": "eq", "value": "enterprise"}},
 			}}},
-			"acme":     []map[string]any{{"type": "api", "label": "Acme key", "prompts": []map[string]any{{"type": "text", "key": "tenant", "message": "Tenant"}}}},
-			"opencode": []map[string]any{{"type": "api", "label": "Zen key"}},
+			"acme": []map[string]any{{"type": "api", "label": "Acme key", "prompts": []map[string]any{
+				{"type": "text", "key": "tenant", "message": "Tenant"},
+				{"type": "select", "key": "region", "message": "Region", "options": []map[string]string{{"label": "US", "value": "us"}, {"label": "EU", "value": "eu"}}},
+			}}},
+			"exch":  []map[string]any{{"type": "api", "label": "Exchange key"}},
+			"weird": []map[string]any{{"type": "api", "label": "Weird key"}},
 		})
 	})
 	mux.HandleFunc("POST /provider/{id}/oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
@@ -263,4 +275,43 @@ func fakeServe(args []string) {
 	if err := http.ListenAndServe("127.0.0.1:"+port, h); err != nil {
 		os.Exit(1)
 	}
+}
+
+// fakeTerminalLogin emulates `opencode auth login --provider ID --method
+// LABEL` on a terminal with clack-style prompts. It records the non-secret
+// answers it received and stores a credential only after the whole exchange.
+func fakeTerminalLogin(provider, method string) {
+	fakeObserve("terminal", "argv "+provider+" "+method)
+	fakeObserve("pid", fmt.Sprint(os.Getpid()))
+	in := bufio.NewReader(os.Stdin)
+	line := func() string {
+		l, _ := in.ReadString('\n')
+		return strings.TrimRight(l, "\r\n")
+	}
+	fmt.Print("\x1b[90m┌\x1b[39m  Add credential\r\n│\r\n")
+	switch provider {
+	case "acme":
+		fmt.Print("\x1b[36m◆\x1b[39m  Tenant\r\n│  _\r\n└\r\n")
+		tenant := line()
+		fmt.Print("\x1b[32m◇\x1b[39m  Tenant\r\n│  " + tenant + "\r\n│\r\n")
+		fmt.Print("◆  Region\r\n│  ● US\r\n│  ○ EU\r\n└\r\n")
+		region := "US"
+		if strings.Count(line(), "\x1b[B") > 0 {
+			region = "EU"
+		}
+		fmt.Print("◇  Region\r\n│  " + region + "\r\n│\r\n")
+		fakeObserve("terminal", "tenant="+tenant+" region="+region)
+		fmt.Print("◆  Enter your API key\r\n│  _\r\n└\r\n")
+		line()
+	case "exch":
+		fmt.Print("◆  Enter your API key\r\n│  _\r\n└\r\n")
+		line()
+		fmt.Print("◇  Enter your API key\r\n│  ▪▪▪▪\r\n│\r\n│  Verify at https://auth.example.test/verify?s=1\r\n")
+		time.Sleep(300 * time.Millisecond)
+	default:
+		fmt.Print("◆  Something unexpected\r\n│  _\r\n└\r\n")
+		select {} // waits until the caller stops it
+	}
+	fakeSave(provider, "api")
+	fmt.Print("└  Login successful\r\n")
 }

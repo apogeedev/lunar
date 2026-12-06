@@ -18,24 +18,37 @@ const sessionHeader = "X-Lunar-Session"
 
 // newOnboarding builds the flow controller that probes the real runtimes.
 func newOnboarding(opts runtimes.Options) *onboarding.Controller {
+	rejections := &opencode.Rejections{}
 	return onboarding.New(onboarding.Options{
 		Drivers: map[string]onboarding.Driver{
-			"opencode.login":   opencode.Login(opts.Env),
+			"opencode.login":   opencode.Login(opts.Env, rejections),
 			"opencode.upgrade": opencode.Upgrade(opts.Env),
 		},
 		Inspectors: map[string]func(context.Context, string) (any, error){
 			"opencode": func(ctx context.Context, path string) (any, error) {
-				return opencode.Inspect(ctx, opencode.Env{Path: path, Env: opts.Env})
+				return opencode.Inspect(ctx, opencode.Env{Path: path, Env: opts.Env}, rejections)
 			},
 		},
 		Ready: func(ctx context.Context, id string) onboarding.Readiness {
 			for _, row := range runtimes.Detect(ctx, opts).Runtimes {
 				if row.ID == id {
-					return onboarding.Readiness{
+					r := onboarding.Readiness{
 						Path:      row.Install.Path,
 						Supported: row.Version.State == runtimes.VersionSupported,
 						SignedIn:  row.Auth.State == runtimes.AuthSignedIn,
 					}
+					if id == "opencode" {
+						// The aggregate credential list cannot tell which provider
+						// is signed in or that the free fallback is not a login:
+						// readiness comes from a fresh provider-aware check, and a
+						// failed check never counts as signed in.
+						r.SignedIn = false
+						if r.Path != "" && r.Supported {
+							st, err := opencode.Inspect(ctx, opencode.Env{Path: r.Path, Env: opts.Env}, rejections)
+							r.SignedIn = err == nil && st.SignedIn
+						}
+					}
+					return r
 				}
 			}
 			return onboarding.Readiness{}

@@ -14,6 +14,7 @@ type Provider struct {
 	ID     string           `json:"id"`
 	Name   string           `json:"name"`
 	Source string           `json:"source"`
+	Env    []string         `json:"env"`
 	Models map[string]Model `json:"models"`
 }
 
@@ -76,6 +77,10 @@ type Method struct {
 	Type    string   `json:"type"` // "oauth" or "api"
 	Label   string   `json:"label"`
 	Prompts []Prompt `json:"prompts,omitempty"`
+
+	// standard marks the synthetic API-key method offered for a catalog
+	// provider that advertises no method: the key is stored with PUT /auth.
+	standard bool
 }
 
 // Authorization is the response of oauth/authorize.
@@ -156,8 +161,12 @@ type ModelGroup struct {
 // the user is logged in to; the free provider's models are never mixed in.
 type Models struct {
 	Groups []ModelGroup `json:"groups"`
-	Shown  int          `json:"shown"`
-	Total  int          `json:"total"`
+	// More holds the choices past the shared cutoff, grouped by provider in
+	// the same order, for a "more..." action. A provider whose models all
+	// fall after the cutoff appears only here.
+	More  []ModelGroup `json:"more"`
+	Shown int          `json:"shown"`
+	Total int          `json:"total"`
 }
 
 // BuildModels groups the models of the given providers and applies the
@@ -190,24 +199,33 @@ func BuildModels(all []Provider, providers []string) Models {
 			return ms[i].ID < ms[j].ID
 		})
 		g := ModelGroup{Provider: p.ID, Name: p.Name, Models: []ModelPill{}}
+		rest := ModelGroup{Provider: p.ID, Name: p.Name, Models: []ModelPill{}}
 		for _, m := range ms {
 			out.Total++
-			if out.Shown >= MaxModels {
-				continue
-			}
 			name := m.Name
 			if name == "" {
 				name = m.ID
 			}
-			g.Models = append(g.Models, ModelPill{Key: p.ID + "/" + m.ID, Name: name})
+			pill := ModelPill{Key: p.ID + "/" + m.ID, Name: name}
+			if out.Shown >= MaxModels {
+				rest.Models = append(rest.Models, pill)
+				continue
+			}
+			g.Models = append(g.Models, pill)
 			out.Shown++
 		}
 		if len(g.Models) > 0 {
 			out.Groups = append(out.Groups, g)
 		}
+		if len(rest.Models) > 0 {
+			out.More = append(out.More, rest)
+		}
 	}
 	if out.Groups == nil {
 		out.Groups = []ModelGroup{}
+	}
+	if out.More == nil {
+		out.More = []ModelGroup{}
 	}
 	return out
 }

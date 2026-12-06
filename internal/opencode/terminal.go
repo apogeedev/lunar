@@ -1,0 +1,267 @@
+package opencode
+
+import (
+	"context"
+	"io"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+
+	"lunar/internal/onboarding"
+)
+
+// The private terminal adapter drives `opencode auth login --provider ID
+// --method LABEL` for plugin-specific API methods (extra prompts or an
+// exchange the REST endpoints do not cover). The child runs on a private
+// pseudo-terminal in a neutral directory. Only the CLI's own active prompts
+// are recognized, and each answer is bound to one: a declared prompt of the
+// chosen method, or the method's API-key prompt. Answers are written to the
+// terminal and never to argv, events, logs or the environment. Anything else
+// stops the flow with an actionable error.
+
+const (
+	quiet      = 200 * time.Millisecond // output pause that means "waiting for input"
+	keyDown    = "\x1b[B"
+	keyUp      = "\x1b[A"
+	enter      = "\r"
+	maxScreen  = 64 << 10
+	promptMark = "◆"
+)
+
+var (
+	csi       = regexp.MustCompile(`\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])`)
+	keyPrompt = regexp.MustCompile(`(?i)\b(api[ _-]?key|access key|token|secret)\b`)
+	pageURL   = regexp.MustCompile(`https://[^\s"'<>]+`)
+)
+
+// screenPrompt is the CLI's active prompt as read from its output.
+type screenPrompt struct {
+	message string
+	options []screenOption // select prompts
+}
+
+type screenOption struct {
+	text   string
+	active bool
+}
+
+// activePrompt returns the last prompt drawn on the screen when it is still
+// waiting for an answer (◆); a submitted (◇) or failed one is not active.
+func activePrompt(clean string) *screenPrompt {
+	lines := strings.Split(clean, "\n")
+	last := -1
+	for i, l := range lines {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		for _, mark := range []string{"◆", "◇", "▲", "■"} {
+			if strings.HasPrefix(t, mark) {
+				last = i
+			}
+		}
+	}
+	if last < 0 {
+		return nil
+	}
+	head := strings.TrimSpace(lines[last])
+	if !strings.HasPrefix(head, promptMark) {
+		return nil
+	}
+	p := &screenPrompt{message: strings.TrimSpace(strings.TrimPrefix(head, promptMark))}
+	for _, l := range lines[last+1:] {
+		t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "│"))
+		switch {
+		case strings.HasPrefix(t, "●"):
+			p.options = append(p.options, screenOption{strings.TrimSpace(strings.TrimPrefix(t, "●")), true})
+		case strings.HasPrefix(t, "○"):
+			p.options = append(p.options, screenOption{strings.TrimSpace(strings.TrimPrefix(t, "○")), false})
+		}
+	}
+	return p
+}
+
+// render turns raw terminal output into plain lines.
+func render(raw string) string {
+	s := csi.ReplaceAllString(raw, "")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return s
+}
+
+// terminalLogin runs the CLI's login for one plugin API method.
+func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, provider string, m Method, answers map[string]string, name string) error {
+	hint := "In a terminal, run: opencode auth login --provider " + provider
+	master, slave, err := openPty()
+	if err != nil {
+		return step("unsupported_step", "Lunar could not open a private terminal for this sign-in method. "+hint)
+	}
+	cmd := exec.CommandContext(ctx, h.Path(), "auth", "login", "--provider", provider, "--method", m.Label)
+	cmd.Env = Env{Env: base}.base()
+	cmd.Dir = os.TempDir()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 500 * time.Millisecond
+	if err := cmd.Start(); err != nil {
+		slave.Close()
+		master.Close()
+		return step("opencode_unavailable", "OpenCode's sign-in could not start. Check the installation and try again.")
+	}
+	slave.Close()
+
+	out := make(chan []byte, 16)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer close(out)
+		buf := make([]byte, 4096)
+		for {
+			n, err := master.Read(buf)
+			if n > 0 {
+				select {
+				case out <- append([]byte(nil), buf[:n]...):
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	exited := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // reap descendants
+		exited <- err
+	}()
+	// On every path: kill the group, close the terminal, wait for both goroutines.
+	var waitErr error
+	finished := false
+	finish := func() {
+		if finished {
+			return
+		}
+		finished = true
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		waitErr = <-exited
+		master.Close()
+		<-readerDone
+	}
+	defer finish()
+
+	var screen strings.Builder
+	used := map[string]bool{}
+	keyAsked := false
+	published := ""
+	eof := false
+	for !eof {
+		// Collect output until the CLI pauses (waiting for input) or exits.
+		for paused := false; !paused && !eof; {
+			select {
+			case b, ok := <-out:
+				if !ok {
+					eof = true
+					break
+				}
+				screen.Write(b)
+				if screen.Len() > maxScreen {
+					s := screen.String()
+					screen.Reset()
+					screen.WriteString(s[len(s)-maxScreen/2:])
+				}
+			case <-time.After(quiet):
+				paused = true
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		clean := render(screen.String())
+		if u := strings.TrimRight(pageURL.FindString(clean), ".,)"); u != "" && u != published {
+			if err := h.Publish(onboarding.Event{Kind: onboarding.EventBrowser, URL: u}); err != nil {
+				return failed(ctx, "login_failed", "The provider returned a sign-in link Lunar will not open.")
+			}
+			published = u
+		}
+		p := activePrompt(clean)
+		if p == nil {
+			continue
+		}
+		reply, err := answerPrompt(ctx, h, m, answers, used, &keyAsked, p, name)
+		if err != nil {
+			return err
+		}
+		if reply == "" {
+			return step("unsupported_step", "This sign-in method has a step Lunar does not know. "+hint)
+		}
+		if _, err := io.WriteString(master, reply); err != nil {
+			return failed(ctx, "login_failed", "Sign-in was not completed. Try again.")
+		}
+		screen.Reset()
+	}
+	// The terminal closed: let the CLI report its own exit status.
+	select {
+	case waitErr = <-exited:
+		exited <- waitErr // finish collects it again
+	case <-time.After(5 * time.Second):
+	case <-ctx.Done():
+	}
+	finish()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if waitErr != nil {
+		return step("login_failed", "Sign-in was not completed. Check your answers and try again.")
+	}
+	return nil
+}
+
+// answerPrompt maps the recognized prompt to its keystrokes. An empty result
+// with a nil error means the prompt is not one of the method's steps.
+func answerPrompt(ctx context.Context, h onboarding.Handle, m Method, answers map[string]string, used map[string]bool, keyAsked *bool, p *screenPrompt, name string) (string, error) {
+	for _, d := range m.Prompts {
+		if used[d.Key] || !d.Active(answers) || norm(d.Message) != norm(p.message) {
+			continue
+		}
+		used[d.Key] = true
+		v := answers[d.Key]
+		if d.Type != "select" {
+			return v + enter, nil
+		}
+		cur, want := -1, -1
+		for i, o := range p.options {
+			if o.active {
+				cur = i
+			}
+			for _, d := range d.Options {
+				if d.Value == v && strings.Contains(norm(o.text), norm(d.Label)) {
+					want = i
+				}
+			}
+		}
+		if cur < 0 || want < 0 {
+			return "", nil
+		}
+		keys := ""
+		for i := cur; i < want; i++ {
+			keys += keyDown
+		}
+		for i := cur; i > want; i-- {
+			keys += keyUp
+		}
+		return keys + enter, nil
+	}
+	if m.Type == "api" && !*keyAsked && len(p.options) == 0 && keyPrompt.MatchString(p.message) {
+		*keyAsked = true
+		key, err := h.Ask(ctx, onboarding.Event{Kind: onboarding.EventInput, Label: name + " API key", Masked: true})
+		if err != nil {
+			return "", err
+		}
+		return key + enter, nil
+	}
+	return "", nil
+}
