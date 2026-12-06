@@ -1,4 +1,4 @@
-.PHONY: build run test integration smoke
+.PHONY: build run test webtest integration smoke
 
 # Extra flags for the executable, e.g. make run ARGS="-addr 127.0.0.1:0"
 ARGS ?=
@@ -12,6 +12,10 @@ run: build
 test:
 	go test ./...
 
+# Settings view-model unit tests (node, no browser).
+webtest:
+	node --test qa/settings/
+
 # Unattended discovery check against the real PATH; fails if a supported CLI
 # is missing or below its version floor, then starts the installed codex
 # app-server and decodes its bundled model catalog. Uses an empty HOME and
@@ -21,4 +25,4 @@ integration:
 
 # Browser smoke test of the packaged binary with a temporary data root.
 smoke: build
-	cd qa/smoke && npm install --no-audit --no-fund --silent && node smoke.mjs
+	cd qa/smoke && npm install --no-audit --no-fund --silent && node smoke.mjs && node settings.mjs

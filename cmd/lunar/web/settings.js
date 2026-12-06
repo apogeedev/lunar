@@ -1,0 +1,256 @@
+import { autoOpens, bannerText, classify, introText, needsAttention } from "./runtimes-model.js";
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+  node.append(...children);
+  return node;
+}
+
+function button(text, attrs, onClick) {
+  const node = el("button", { type: "button", ...attrs }, text);
+  node.addEventListener("click", onClick);
+  return node;
+}
+
+// Settings > Runtimes. `source` is { load(): Promise<snapshot>, actions } as in
+// adapter.js. Checks run on landing, on return from the provider, when an
+// action completes and on "Check again"; only those may open the dialog, and
+// only once per attention state. Polling only refreshes what is on screen.
+export function initSettings({ source, opener, banner, pollMs = 30000 }) {
+  let summary = classify(null);
+  let loadFailed = false;
+  let dialog = null;
+  let content = null;
+  let loginFor = null;
+  let notice = "";
+  const busy = new Set();
+  const expanded = new Set();
+  const autoOpened = new Set();
+  let checks = 0;
+
+  async function check({ auto }) {
+    const mine = ++checks;
+    let snapshot;
+    try {
+      snapshot = await source.load();
+      loadFailed = false;
+    } catch (error) {
+      console.error(error);
+      loadFailed = true;
+      summary = classify(null);
+      summary.state = "check_failed";
+    }
+    if (mine !== checks) return; // a newer check owns the result
+    if (!loadFailed) summary = classify(snapshot);
+    paintBanner();
+    paint();
+    if (auto && autoOpens(summary) && !autoOpened.has(summary.key) && !document.querySelector("dialog[open]")) {
+      autoOpened.add(summary.key);
+      open({ target: "anchor" });
+    }
+  }
+
+  function paintBanner() {
+    const show = !dialog && needsAttention(summary);
+    banner.hidden = !show;
+    if (!show) return banner.replaceChildren();
+    const link = el("a", { href: "#runtimes" }, "Review runtimes");
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      open({ target: "row" });
+    });
+    banner.replaceChildren(el("span", {}, bannerText(summary)), " ", link);
+  }
+
+  // Replaces the content, keeping the focused control focused. A poll must not
+  // move focus, so nothing is focused unless focus would otherwise be lost.
+  function paint() {
+    if (!dialog) return;
+    const active = document.activeElement;
+    const key = content.contains(active) ? active.dataset.focus : null;
+    const { scrollTop } = content;
+    content.replaceChildren(loginFor ? loginPanel() : runtimesPanel());
+    content.scrollTop = scrollTop;
+    if (key && !content.contains(document.activeElement)) {
+      (content.querySelector(`[data-focus="${CSS.escape(key)}"]`) ?? content.querySelector("[data-anchor]"))?.focus({ preventScroll: true });
+    }
+  }
+
+  function runtimesPanel() {
+    const section = el("section", { id: "runtimes", "aria-labelledby": "runtimes-anchor" });
+    const anchor = el("h3", { id: "runtimes-anchor", tabindex: "-1", "data-anchor": "", "data-focus": "anchor" }, "Detected runtimes");
+    const head = el("div", { class: "runtimes-head" }, anchor,
+      button("Check again", { "data-focus": "check-again" }, () => recheck()));
+    const intro = el("p", { class: "runtimes-intro" },
+      loadFailed ? "Couldn’t check your runtimes. Check again to continue." : introText(summary));
+    section.append(head, intro, el("p", { class: "settings-notice", role: "status" }, notice));
+    if (summary.state === "checking") return section;
+    section.append(el("ul", { class: "runtime-rows" }, ...summary.rows.map(rowItem)));
+    return section;
+  }
+
+  function rowItem(row) {
+    const li = el("li", { class: `runtime-row ${row.state}`, "data-id": row.id, tabindex: "-1", "data-focus": `row:${row.id}` });
+    const head = el("div", { class: "runtime-line" },
+      el("h4", {}, row.name),
+      el("span", { class: "mono runtime-version" }, row.version),
+      el("span", { class: "runtime-status" }, row.status),
+    );
+    const a = row.action;
+    if (a?.kind === "install") {
+      head.append(el("a", { class: "button-link", href: a.href, target: "_blank", rel: "noopener noreferrer", "data-focus": `${row.id}:install` }, `${a.label} ${row.name}`));
+    } else if (a) {
+      const node = button(a.label, { "aria-label": `${a.label} ${row.name}`, "data-focus": `${row.id}:${a.kind}` }, () => runAction(row, a.kind));
+      if (busy.has(row.id)) { node.disabled = true; node.setAttribute("aria-busy", "true"); }
+      head.append(node);
+    }
+    li.append(head);
+    if (row.note) li.append(el("p", { class: "runtime-note" }, row.note));
+    if (row.pills?.total) li.append(pillList(row));
+    return li;
+  }
+
+  function pillList(row) {
+    const { total, visible, hidden } = row.pills;
+    const open = expanded.has(row.id) || !hidden.length;
+    const shown = open ? [...visible, ...hidden] : visible;
+    // Groups of the same provider across the cut are merged for display.
+    const merged = [];
+    for (const group of shown) {
+      const last = merged.find((g) => g.provider === group.provider);
+      if (last) last.models.push(...group.models); else merged.push({ provider: group.provider, models: [...group.models] });
+    }
+    const wrap = el("div", { class: "models", "aria-label": `${row.name} models, ${total}` });
+    for (const group of merged) {
+      const list = el("ul", { class: "pills" },
+        ...group.models.map((m) => el("li", { class: "pill", tabindex: "-1", "data-focus": `pill:${row.id}:${m.index}` }, m.name)));
+      if (group.provider) wrap.append(el("p", { class: "provider mono" }, group.provider));
+      wrap.append(list);
+    }
+    if (!open) {
+      const last = [...wrap.querySelectorAll("ul.pills")].at(-1);
+      const more = button("more...", { class: "pill more", "aria-expanded": "false", title: `Show ${hidden.reduce((n, g) => n + g.models.length, 0)} more models`, "data-focus": `more:${row.id}` }, () => {
+        expanded.add(row.id);
+        paint();
+        content.querySelector(`[data-focus="pill:${row.id}:${hidden[0].models[0].index}"]`)?.focus({ preventScroll: true });
+      });
+      last.append(el("li", {}, more));
+    }
+    return wrap;
+  }
+
+  function loginPanel() {
+    const row = summary.rows.find((r) => r.id === loginFor);
+    const section = el("section", { "aria-labelledby": "login-title" });
+    const name = row?.name ?? loginFor;
+    section.append(
+      el("h3", { id: "login-title", tabindex: "-1", "data-anchor": "", "data-focus": "anchor" }, `Log in to ${name}`),
+      el("p", {}, `Sign in with ${name} in your browser, then come back here. Lunar checks again when you return.`),
+      el("p", { class: "settings-notice", role: "status" }, notice),
+    );
+    const open = button("Open sign-in", { class: "primary", "data-focus": "login-open" }, () => runAction(row, "loginStart"));
+    if (busy.has(loginFor)) open.disabled = true;
+    section.append(el("div", { class: "actions" },
+      button("Back", { "data-focus": "login-back" }, () => leaveLogin(false)),
+      button("Cancel", { "data-focus": "login-cancel" }, () => leaveLogin(true)),
+      open,
+    ));
+    return section;
+  }
+
+  async function leaveLogin(cancelled) {
+    const id = loginFor;
+    if (cancelled) await source.actions.cancelLogin(id).catch(console.error);
+    loginFor = null;
+    notice = "";
+    paint();
+    content.querySelector(`[data-focus="${CSS.escape(`${id}:login`)}"]`)?.focus({ preventScroll: true });
+  }
+
+  async function runAction(row, kind) {
+    if (kind === "login") {
+      loginFor = row.id;
+      notice = "";
+      paint();
+      content.querySelector("[data-anchor]")?.focus({ preventScroll: true });
+      return;
+    }
+    const id = row.id;
+    const name = kind === "loginStart" ? "login" : kind;
+    busy.add(id);
+    notice = "";
+    paint();
+    try {
+      await source.actions[name](id);
+    } catch (error) {
+      notice = error.code === "unavailable" ? "That action isn’t available yet." : `Couldn’t finish. Try again.`;
+    }
+    busy.delete(id);
+    await check({ auto: true });
+    if (loginFor === id && summary.rows.find((r) => r.id === id)?.configured) {
+      loginFor = null;
+      notice = "";
+      paint();
+      content.querySelector(`[data-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+    } else {
+      paint();
+    }
+  }
+
+  function recheck() {
+    notice = "";
+    paint();
+    return check({ auto: true });
+  }
+
+  // target: "anchor" focuses "Detected runtimes"; "row" the first affected row.
+  function open({ target }) {
+    if (dialog) return focusTarget(target);
+    const returnTo = document.activeElement && document.activeElement !== document.body ? document.activeElement : opener;
+    const close = button("×", { class: "close", "aria-label": "Close" }, () => dialog.close());
+    const rail = el("div", { class: "settings-rail", role: "navigation", "aria-label": "Settings sections" });
+    const railLink = el("a", { href: "#runtimes", "aria-current": "page" }, "Runtimes");
+    railLink.addEventListener("click", (event) => { event.preventDefault(); loginFor = null; paint(); focusTarget("anchor"); });
+    rail.append(railLink);
+    content = el("div", { class: "settings-content", tabindex: "-1" });
+    dialog = el("dialog", { class: "settings", "aria-labelledby": "settings-title" },
+      el("div", { class: "dialog-strip" }, el("h2", { id: "settings-title" }, "Settings"), close),
+      el("div", { class: "settings-layout" }, rail, content),
+    );
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      dialog = content = null;
+      loginFor = null;
+      notice = "";
+      paintBanner();
+      // The board underneath was never touched, so only focus needs restoring.
+      (returnTo.isConnected ? returnTo : opener).focus({ preventScroll: true });
+    });
+    document.body.append(dialog);
+    paintBanner();
+    dialog.showModal();
+    paint();
+    focusTarget(target);
+  }
+
+  function focusTarget(target) {
+    if (loginFor) return;
+    let node;
+    if (target === "row") {
+      const first = summary.affected[0];
+      node = first && content.querySelector(`.runtime-row[data-id="${CSS.escape(first.id)}"]`);
+    }
+    (node ?? content.querySelector("[data-anchor]"))?.focus({ preventScroll: false });
+  }
+
+  opener.addEventListener("click", () => open({ target: "anchor" }));
+
+  // Return from the provider's sign-in page.
+  window.addEventListener("focus", () => check({ auto: true }));
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) check({ auto: true }); });
+  setInterval(() => { if (!document.hidden) check({ auto: false }); }, pollMs);
+
+  paintBanner();
+  return check({ auto: true });
+}

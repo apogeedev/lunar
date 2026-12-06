@@ -1,0 +1,187 @@
+// Browser checks of Settings > Runtimes against fixture snapshots (?runtimes=<name>).
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const binary = join(root, "bin", "lunar");
+let passed = 0;
+const failures = [];
+function check(name, ok, detail = "") {
+  if (ok) { passed++; console.log(`  ok   ${name}`); } else { failures.push(name); console.log(`  FAIL ${name}${detail ? ` — ${detail}` : ""}`); }
+}
+
+function findChrome() {
+  const candidates = [process.env.CHROME_PATH];
+  for (const base of [join(homedir(), "Library/Caches/ms-playwright"), join(homedir(), ".cache/ms-playwright")]) {
+    if (!existsSync(base)) continue;
+    for (const dir of readdirSync(base).filter((d) => /^chromium-\d+$/.test(d)).sort().reverse()) {
+      for (const sub of ["chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium", "chrome-mac/Chromium.app/Contents/MacOS/Chromium", "chrome-linux/chrome"]) candidates.push(join(base, dir, sub));
+    }
+  }
+  candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+  const found = candidates.find((p) => p && existsSync(p));
+  if (!found) throw new Error("no Chromium found; set CHROME_PATH");
+  return found;
+}
+
+if (!existsSync(binary)) throw new Error("bin/lunar missing; run make build");
+const data = mkdtempSync(join(tmpdir(), "lunar-settings-"));
+const child = spawn(binary, ["-addr", "127.0.0.1:0", "-data", data], { stdio: ["ignore", "pipe", "pipe"] });
+const base = await new Promise((ok, fail) => {
+  const timer = setTimeout(() => fail(new Error("lunar did not start")), 15000);
+  let out = "";
+  child.stdout.on("data", (d) => { out += d; const m = out.match(/https?:\/\/127\.0\.0\.1:\d+/); if (m) { clearTimeout(timer); ok(m[0]); } });
+  child.once("exit", () => fail(new Error("lunar exited")));
+});
+
+let browser;
+try {
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  const open = async (fixture) => {
+    const page = await context.newPage();
+    page.on("pageerror", (e) => errors.push(String(e)));
+    await page.goto(`${base}/?runtimes=${fixture}`);
+    await page.locator("#board .matrix").waitFor();
+    return page;
+  };
+  const dialog = (page) => page.locator("dialog.settings[open]");
+  const focused = (page) => page.evaluate(() => document.activeElement?.id || document.activeElement?.className || document.activeElement?.tagName);
+  const settle = (page) => page.waitForTimeout(300);
+
+  console.log("\nStill checking");
+  let page = await open("checking");
+  await settle(page);
+  check("board renders immediately", await page.locator("#board .matrix").count() === 1);
+  check("no auto-open while checking", await dialog(page).count() === 0);
+  await page.getByRole("button", { name: "Settings" }).click();
+  check("Settings says Checking runtimes…", await dialog(page).getByText("Checking runtimes…").count() > 0);
+  await page.close();
+
+  console.log("\nNone installed");
+  page = await open("noneInstalled");
+  await dialog(page).waitFor();
+  check("auto-opens with install prompt", await dialog(page).getByText("Install an agent runtime to get started.").count() > 0);
+  check("three install links", await dialog(page).locator("a.button-link").count() === 3);
+  check("Check again offered", await dialog(page).getByRole("button", { name: "Check again" }).count() === 1);
+  check("anchor takes focus", (await focused(page)) === "runtimes-anchor");
+  check("dialog has Settings heading and Runtimes rail", await dialog(page).getByRole("heading", { name: "Settings" }).count() === 1 && await dialog(page).getByRole("link", { name: "Runtimes" }).count() === 1);
+  await page.keyboard.press("Escape");
+  check("dismissing leaves a Review runtimes banner", await page.locator("#attention").getByRole("link", { name: "Review runtimes" }).isVisible());
+  check("focus restored to the opener", (await focused(page)) === "settings-open");
+  await page.evaluate(() => window.__runtimes.set("noneInstalled"));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await settle(page);
+  check("recheck does not reopen a dismissed dialog", await dialog(page).count() === 0);
+  await page.close();
+
+  console.log("\nZero logged in, login panel");
+  page = await open("zeroLoggedIn");
+  await dialog(page).waitFor();
+  check("asks to log in", await dialog(page).getByText("Log in to a runtime to continue.").count() > 0);
+  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  check("login is the next panel", await dialog(page).getByRole("heading", { name: "Log in to Claude Code" }).count() === 1);
+  check("Back and Cancel present", await dialog(page).getByRole("button", { name: "Back" }).count() === 1 && await dialog(page).getByRole("button", { name: "Cancel" }).count() === 1);
+  await dialog(page).getByRole("button", { name: "Back" }).click();
+  check("Back returns to the list, focusing Log in", await page.evaluate(() => document.activeElement.textContent) === "Log in");
+  await page.close();
+
+  console.log("\nOutdated and failures");
+  page = await open("allOutdated");
+  await dialog(page).waitFor();
+  check("Update required shown, no login offered", await dialog(page).getByText("Update required").count() > 0 && await dialog(page).getByRole("button", { name: /^Log in/ }).count() === 0);
+  await page.close();
+  page = await open("checkFailed");
+  await dialog(page).waitFor();
+  check("failure and timeout are not Signed out", await dialog(page).getByText("Sign-in check failed").count() === 1 && await dialog(page).getByText("Sign-in check timed out").count() === 1 && await dialog(page).getByText("Signed out").count() === 0);
+  await page.close();
+
+  console.log("\nOne healthy, one unhealthy");
+  page = await open("oneHealthyOneUnhealthy");
+  await page.locator("#attention:not([hidden])").waitFor();
+  await settle(page);
+  check("board stays visible, dialog not opened", await dialog(page).count() === 0);
+  check("banner names Codex", (await page.locator("#attention").textContent()).includes("Codex needs attention."));
+  await page.setViewportSize({ width: 700, height: 800 });
+  await page.locator("#board").evaluate((b) => { b.scrollLeft = 30; });
+  await page.locator("#attention").getByRole("link", { name: "Review runtimes" }).click();
+  check("banner focuses the first affected row", await page.evaluate(() => document.activeElement.dataset.id) === "codex");
+  await page.keyboard.press("Escape");
+  check("closing restores board scroll", await page.locator("#board").evaluate((b) => b.scrollLeft) === 30);
+  await page.getByRole("button", { name: "Settings" }).focus();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await settle(page);
+  check("polling/recheck does not steal focus", (await focused(page)) === "settings-open");
+  await page.getByRole("button", { name: "Settings" }).click();
+  check("Settings button focuses the anchor", (await focused(page)) === "runtimes-anchor");
+  await page.keyboard.press("Tab");
+  const before = await page.evaluate(() => document.activeElement.dataset.focus);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await settle(page);
+  check("recheck keeps the focused control focused", await page.evaluate(() => document.activeElement.dataset.focus) === before);
+  await page.close();
+
+  console.log("\nMissing optional and ready");
+  page = await open("missingOptional");
+  await settle(page);
+  check("no banner, no dialog", await dialog(page).count() === 0 && await page.locator("#attention").isHidden());
+  await page.getByRole("button", { name: "Settings" }).click();
+  check("Ready shown and missing rows keep their place", await dialog(page).locator(".runtime-row").count() === 3 && await dialog(page).getByText("Ready").count() === 1);
+  await page.close();
+  page = await open("allReady");
+  await settle(page);
+  check("all ready: no banner", await page.locator("#attention").isHidden());
+  await page.close();
+
+  console.log("\nModel catalog timeout");
+  page = await open("modelTimeout");
+  await settle(page);
+  check("no banner for a model timeout", await page.locator("#attention").isHidden());
+  await page.getByRole("button", { name: "Settings" }).click();
+  await dialog(page).getByRole("button", { name: "Retry Claude Code" }).click();
+  await settle(page);
+  check("Retry calls the typed action", JSON.stringify(await page.evaluate(() => window.__runtimeCalls)) === JSON.stringify([{ kind: "retryModels", id: "claude" }]));
+  await page.close();
+
+  console.log("\nModel pills");
+  for (const [fixture, total] of [["models9", 9], ["models10", 10], ["models12", 12]]) {
+    page = await open(fixture);
+    await page.getByRole("button", { name: "Settings" }).click();
+    const row = dialog(page).locator('.runtime-row[data-id="claude"]');
+    const pills = row.locator("li.pill");
+    const more = row.getByRole("button", { name: /more\.\.\./ });
+    if (total === 9) {
+      check("9 models: 9 pills, no disclosure", await pills.count() === 9 && await more.count() === 0);
+    } else {
+      check(`${total} models: 9 pills plus more...`, await pills.count() === 9 && await more.count() === 1 && (await more.textContent()) === "more...");
+      await more.focus();
+      await page.keyboard.press("Enter");
+      check(`${total} models: all visible after keyboard activation`, await row.locator("li.pill").count() === total && await more.count() === 0);
+      check("focus lands on first revealed model", await page.evaluate(() => document.activeElement.textContent) === "model-10");
+    }
+    await page.close();
+  }
+  page = await open("multiProvider");
+  await page.getByRole("button", { name: "Settings" }).click();
+  const multi = dialog(page).locator('.runtime-row[data-id="opencode"]');
+  check("multi-provider 6+5: nine pills + more...", await multi.locator("li.pill").count() === 9 && await multi.getByRole("button", { name: /more\.\.\./ }).count() === 1);
+  await multi.getByRole("button", { name: /more\.\.\./ }).click();
+  check("reveals all 11, grouping preserved", await multi.locator("li.pill").count() === 11 && (await multi.locator("p.provider").allTextContents()).join() === "OpenRouter,Anthropic");
+  await page.close();
+
+  check("no page errors", errors.length === 0, errors.join("; "));
+} catch (error) {
+  failures.push("harness error");
+  console.log(`\nERROR ${error.stack ?? error}`);
+} finally {
+  await browser?.close().catch(() => {});
+  child.kill("SIGINT");
+  rmSync(data, { recursive: true, force: true });
+}
+console.log(`\n${passed} checks passed, ${failures.length} failed`);
+if (failures.length) { console.log(failures.map((f) => `  - ${f}`).join("\n")); process.exit(1); }
