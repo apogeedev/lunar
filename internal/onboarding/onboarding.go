@@ -83,13 +83,18 @@ type Action struct {
 	Args    []string
 	// SecretLabel, when set, asks for masked input delivered on stdin.
 	SecretLabel string
+	// CodeLabel, when set, means the child prints a manual authorization URL
+	// and then reads a pasted code from stdin. The input event (carrying the
+	// URL) is published once the URL is recognized, and the code goes to the
+	// same child's private stdin.
+	CodeLabel string
 }
 
 // Actions is the allowlist, in display order. Nothing else is ever executed.
 func Actions() []Action {
 	return []Action{
-		{ID: "claude.subscription", Runtime: "claude", Label: "Sign in with Claude subscription", Args: []string{"auth", "login", "--claudeai"}},
-		{ID: "claude.console", Runtime: "claude", Label: "Sign in with Anthropic Console", Args: []string{"auth", "login", "--console"}},
+		{ID: "claude.subscription", Runtime: "claude", Label: "Sign in with Claude subscription", Args: []string{"auth", "login", "--claudeai"}, CodeLabel: "Authorization code"},
+		{ID: "claude.console", Runtime: "claude", Label: "Sign in with Anthropic Console", Args: []string{"auth", "login", "--console"}, CodeLabel: "Authorization code"},
 		{ID: "codex.browser", Runtime: "codex", Label: "Sign in with ChatGPT", Args: []string{"login"}},
 		{ID: "codex.device", Runtime: "codex", Label: "Sign in with a device code", Args: []string{"login", "--device-auth"}},
 		{ID: "codex.apikey", Runtime: "codex", Label: "Use an API key", Args: []string{"login", "--with-api-key"}, SecretLabel: "OpenAI API key"},
@@ -169,6 +174,7 @@ type flow struct {
 	reaped  chan struct{} // closed once the slot is released (child reaped)
 	freed   bool
 	secrets []string
+	stdin   io.WriteCloser // code-input actions: the child's private stdin
 }
 
 // prompt describes the one login prompt an action's CLI prints. Only a URL
@@ -176,16 +182,16 @@ type flow struct {
 // ever published; all other output is ignored.
 type prompt struct {
 	hosts      []string // exact hostnames
-	pathPrefix string
-	urlCue     string // lowercase text of the line that introduces the URL
-	codeCue    string // lowercase text of the line that introduces the code; "" = no code
+	pathPrefix []string // accepted URL path prefixes
+	urlCue     string   // lowercase text of the line that introduces the URL
+	codeCue    string   // lowercase text of the line that introduces the code; "" = no code
 }
 
 var prompts = map[string]prompt{
-	"claude.subscription": {hosts: []string{"claude.ai", "claude.com", "platform.claude.com"}, pathPrefix: "/oauth/authorize", urlCue: "visit"},
-	"claude.console":      {hosts: []string{"console.anthropic.com", "platform.claude.com"}, pathPrefix: "/oauth/authorize", urlCue: "visit"},
-	"codex.browser":       {hosts: []string{"auth.openai.com"}, pathPrefix: "/oauth/authorize", urlCue: "navigate to this url"},
-	"codex.device":        {hosts: []string{"auth.openai.com"}, pathPrefix: "/codex/device", urlCue: "open this link", codeCue: "one-time code"},
+	"claude.subscription": {hosts: []string{"claude.ai", "claude.com", "platform.claude.com"}, pathPrefix: []string{"/oauth/authorize", "/cai/oauth/authorize"}, urlCue: "visit"},
+	"claude.console":      {hosts: []string{"console.anthropic.com", "platform.claude.com"}, pathPrefix: []string{"/oauth/authorize"}, urlCue: "visit"},
+	"codex.browser":       {hosts: []string{"auth.openai.com"}, pathPrefix: []string{"/oauth/authorize"}, urlCue: "navigate to this url"},
+	"codex.device":        {hosts: []string{"auth.openai.com"}, pathPrefix: []string{"/codex/device"}, urlCue: "open this link", codeCue: "one-time code"},
 }
 
 // browserURL returns raw only when it is an https URL on the action's expected
@@ -199,7 +205,13 @@ func (c *Controller) browserURL(runtime string, p prompt, raw string) string {
 	if err != nil || u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
 		return ""
 	}
-	if !strings.HasPrefix(u.Path, p.pathPrefix) {
+	pathOK := false
+	for _, pre := range p.pathPrefix {
+		if strings.HasPrefix(u.Path, pre) {
+			pathOK = true
+		}
+	}
+	if !pathOK {
 		return ""
 	}
 	h := strings.ToLower(u.Hostname())
@@ -324,7 +336,26 @@ func (c *Controller) Input(id, nonce, value string) error {
 	if err != nil {
 		return err
 	}
-	if f.done || f.started || f.action.SecretLabel == "" || value == "" {
+	if f.done || value == "" || len(value) > maxCode {
+		return ErrNotExpecting
+	}
+	if f.action.CodeLabel != "" {
+		// The child is already running and has printed its URL prompt; the code
+		// goes to its stdin once.
+		if f.stdin == nil || f.event.Kind != EventInput {
+			return ErrNotExpecting
+		}
+		in := f.stdin
+		f.stdin = nil
+		f.secrets = append(f.secrets, value)
+		f.event = Event{Kind: EventBrowser} // waiting on the child
+		go func() {
+			io.WriteString(in, value+"\n")
+			in.Close()
+		}()
+		return nil
+	}
+	if f.started || f.action.SecretLabel == "" {
 		return ErrNotExpecting
 	}
 	f.secrets = append(f.secrets, value)
@@ -419,7 +450,10 @@ var (
 	ansi        = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 )
 
-const maxLine = 8 << 10
+const (
+	maxLine = 8 << 10
+	maxCode = 4 << 10
+)
 
 // launchLocked starts the child. Callbacks check f.done under the lock, so
 // anything arriving after the flow ended is ignored.
@@ -437,8 +471,17 @@ func (c *Controller) launchLocked(f *flow, secret string) {
 	cmd.WaitDelay = 500 * time.Millisecond
 	pr, pw := io.Pipe()
 	cmd.Stdout, cmd.Stderr = pw, pw
+	var codeIn io.WriteCloser
 	if secret != "" {
 		cmd.Stdin = strings.NewReader(secret + "\n")
+	} else if f.action.CodeLabel != "" {
+		w, err := cmd.StdinPipe()
+		if err != nil {
+			c.finishLocked(f, Event{Kind: EventFailure, Reason: ReasonFailed})
+			c.releaseLocked(f)
+			return
+		}
+		codeIn = w
 	}
 	if err := cmd.Start(); err != nil {
 		pw.Close()
@@ -446,6 +489,7 @@ func (c *Controller) launchLocked(f *flow, secret string) {
 		c.releaseLocked(f)
 		return
 	}
+	f.stdin = codeIn
 	go c.scan(f, pr, f.action.SecretLabel == "")
 	go func() {
 		err := cmd.Wait()
@@ -517,6 +561,10 @@ func (c *Controller) scan(f *flow, r io.Reader, publish bool) {
 			ev.Kind = EventBrowser
 			ev.Label = ""
 			ev.URL, ev.Code = redact(link, f.secrets), redact(code, f.secrets)
+			if f.action.CodeLabel != "" && f.stdin != nil && ev.URL != "" {
+				// URL recognized: ask for the code the provider page shows.
+				ev.Kind, ev.Label = EventInput, f.action.CodeLabel
+			}
 			f.event = ev
 		}
 		c.mu.Unlock()

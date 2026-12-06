@@ -182,6 +182,58 @@ func TestDefaultProviderPromptFormats(t *testing.T) {
 	}
 }
 
+func TestClaudeURLVariantsAndCodeInput(t *testing.T) {
+	for _, tc := range []struct{ action, out, url string }{
+		{"claude.subscription", "If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=s\n", "https://claude.com/cai/oauth/authorize?code=true&state=s"},
+		{"claude.subscription", "Opening browser...\nIf the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?x=1\n", "https://claude.ai/oauth/authorize?x=1"},
+		{"claude.console", "If the browser didn't open, visit: https://platform.claude.com/oauth/authorize?x=1\n", "https://platform.claude.com/oauth/authorize?x=1"},
+	} {
+		dir := t.TempDir()
+		argvFile, inFile := filepath.Join(dir, "argv"), filepath.Join(dir, "in")
+		script := "echo \"$@\" > " + argvFile + "\ncat <<'EOF'\n" + tc.out + "Paste code here if prompted > \nEOF\nread code\necho \"$code\" > " + inFile + "\necho \"https://claude.ai/oauth/authorize?c=$code\"\nsleep 0.3\n"
+		c, _ := fakeCLI(t, script, func() bool { return true }, Options{})
+		c.opts.Hosts = nil
+		st, err := c.Start(context.Background(), "claude", tc.action)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := wait(t, c, st.Flow, func(s Status) bool { return s.Event.URL != "" })
+		if got.Event.Kind != EventInput || got.Event.Label == "" || got.Event.URL != tc.url {
+			t.Fatalf("%s: %+v", tc.action, got.Event)
+		}
+		if err := c.Input(st.Flow, "wrong", secret); err != ErrBadNonce {
+			t.Fatalf("wrong nonce: %v", err)
+		}
+		if err := c.Input(st.Flow, st.Nonce, secret); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Input(st.Flow, st.Nonce, secret); err != ErrNotExpecting {
+			t.Fatalf("second input: %v", err)
+		}
+		done := wait(t, c, st.Flow, func(s Status) bool { return s.Done })
+		if done.Event.Kind != EventSuccess {
+			t.Fatalf("%+v", done)
+		}
+		if b, _ := marshal(done); strings.Contains(b, "SYNTHETIC") {
+			t.Fatalf("leak: %s", b)
+		}
+		if in, _ := os.ReadFile(inFile); strings.TrimSpace(string(in)) != secret {
+			t.Fatalf("child stdin %q", in)
+		}
+		if argv, _ := os.ReadFile(argvFile); strings.Contains(string(argv), secret) {
+			t.Fatalf("argv %q", argv)
+		}
+	}
+}
+
+func TestClaudeCodeRejectedBeforePrompt(t *testing.T) {
+	c, _ := fakeCLI(t, "sleep 5\n", nil, Options{})
+	st, _ := c.Start(context.Background(), "claude", "claude.subscription")
+	if err := c.Input(st.Flow, st.Nonce, secret); err != ErrNotExpecting {
+		t.Fatalf("input before prompt: %v", err)
+	}
+}
+
 func TestOpenCodeIsNotOfferedOrLaunchable(t *testing.T) {
 	c, _ := fakeCLI(t, "", nil, Options{})
 	if _, err := c.Start(context.Background(), "opencode", ""); err != ErrUnknownAction {
