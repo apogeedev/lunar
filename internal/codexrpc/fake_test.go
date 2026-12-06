@@ -64,7 +64,7 @@ func fakeServer(scenario string) {
 					out(`{"id":` + id + `,"result":{"type":"apiKey"}}`)
 				}
 			case "chatgpt":
-				if scenario == "flood" {
+				if scenario == "flood" || scenario == "floodboth" {
 					// Completions arrive before the start response: many
 					// unrelated IDs, then the matching one.
 					for i := 0; i < 40; i++ {
@@ -73,6 +73,11 @@ func fakeServer(scenario string) {
 					out(`{"method":"account/login/completed","params":{"loginId":"L1","success":true}}`)
 				}
 				out(`{"id":` + id + `,"result":{"type":"chatgpt","loginId":"L1","authUrl":"https://auth.openai.com/oauth/authorize?x=1"}}`)
+				if scenario == "floodboth" {
+					for i := 0; i < 64; i++ {
+						out(fmt.Sprintf(`{"method":"account/login/completed","params":{"loginId":"V%d","success":true}}`, i))
+					}
+				}
 				noise(out, scenario)
 			case "chatgptDeviceCode":
 				if scenario == "badresp" {

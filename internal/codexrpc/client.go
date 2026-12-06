@@ -66,6 +66,9 @@ type Client struct {
 	gone    bool
 	logins  map[string]*loginSlot
 	order   []string // slot IDs in arrival order
+	// startIDs holds request IDs of in-flight account/login/start calls so the
+	// reader can pin the accepted login ID as its response is read.
+	startIDs map[int64]bool
 	// starting counts in-flight login start requests.
 	starting int
 }
@@ -97,7 +100,7 @@ func Start(path string, env []string) (*Client, error) {
 		return nil, err
 	}
 	c := &Client{cmd: cmd, in: inW, out: outR, exited: make(chan struct{}),
-		pending: map[int64]chan reply{}, logins: map[string]*loginSlot{}}
+		pending: map[int64]chan reply{}, logins: map[string]*loginSlot{}, startIDs: map[int64]bool{}}
 	go c.read()
 	go func() {
 		cmd.Wait()
@@ -181,6 +184,18 @@ func (c *Client) read() {
 			c.mu.Lock()
 			ch := c.pending[id]
 			delete(c.pending, id)
+			if c.startIDs[id] {
+				delete(c.startIDs, id)
+				// Pin the accepted login ID before any later notification
+				// can evict its early completion; it stays protected until
+				// its waiter consumes it or the client closes.
+				var st struct {
+					LoginID string `json:"loginId"`
+				}
+				if r.err == nil && json.Unmarshal(m.Result, &st) == nil && st.LoginID != "" {
+					c.slot(st.LoginID, true)
+				}
+			}
 			c.mu.Unlock()
 			if ch != nil {
 				ch <- r
@@ -234,10 +249,14 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 	c.nextID++
 	id := c.nextID
 	c.pending[id] = ch
+	if method == "account/login/start" {
+		c.startIDs[id] = true
+	}
 	c.mu.Unlock()
 	forget := func() {
 		c.mu.Lock()
 		delete(c.pending, id)
+		delete(c.startIDs, id)
 		c.mu.Unlock()
 	}
 	if params == nil {

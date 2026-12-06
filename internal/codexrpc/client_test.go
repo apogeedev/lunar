@@ -214,3 +214,18 @@ func TestEarlyCompletionSurvivesUnrelatedFlood(t *testing.T) {
 		t.Fatalf("%v %v", ok, err)
 	}
 }
+
+func TestEarlyCompletionPinnedAcrossLaterFlood(t *testing.T) {
+	c := ready(t, "floodboth")
+	st, err := c.StartLogin(ctx(t), LoginBrowser, "")
+	if err != nil || st.LoginID != "L1" {
+		t.Fatalf("%+v %v", st, err)
+	}
+	// account/read is a barrier: its reply follows every flood notification.
+	if _, err := c.Account(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := c.WaitLogin(ctx(t), "L1"); err != nil || !ok {
+		t.Fatalf("%v %v", ok, err)
+	}
+}
