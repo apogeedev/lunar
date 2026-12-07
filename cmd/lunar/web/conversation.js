@@ -1,0 +1,540 @@
+// The live agents of the rail, their state on board cards, and the conversation
+// that replaces the board. The same reader shows a live run and an ended one.
+// All recorded text goes through textContent.
+import { loadCard, loadEvents, loadLatestRun, loadRuns } from "./adapter.js";
+import { blocks, diffLines, elapsed, looksLikeDiff, markdown, toolInput, transcript } from "./transcript.js";
+
+const RUNS_MS = 2000;
+const EVENTS_MS = 1000;
+const ENDED_MS = 5000;
+const PAGE = 200;
+const RUNTIMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
+const STATES = {
+  starting: "Starting",
+  idle: "Idle",
+  working: "Working",
+  attention: "Needs attention",
+  disconnected: "Disconnected",
+  ended: "Ended",
+};
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+  node.append(...children);
+  return node;
+}
+
+const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+
+function chip(state) {
+  const node = el("span", { class: "state" });
+  paintChip(node, state);
+  return node;
+}
+
+function paintChip(node, state) {
+  if (node.dataset.state === state) return;
+  node.dataset.state = state;
+  const icon = state === "attention" ? "!" : "";
+  node.replaceChildren(el("span", { class: "state-icon", "aria-hidden": "true" }, icon), STATES[state] ?? state);
+}
+
+// Brings parent's children to `wanted` without moving those already in place, so
+// that focus and scrolling survive.
+function arrange(parent, wanted) {
+  const keep = new Set(wanted);
+  for (const child of [...parent.children]) if (!keep.has(child)) child.remove();
+  wanted.forEach((node, i) => {
+    if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] ?? null);
+  });
+}
+
+// --- Live runs: the rail and the board ---
+
+let live = [];
+let liveKnown = false;
+const titles = new Map(); // card id -> title
+const railItems = new Map(); // run id -> node
+let rail, railList, showDetails;
+
+export const liveRun = (card) => live.find((run) => run.cardId === card);
+
+async function readTitle(card) {
+  try {
+    titles.set(card, (await loadCard(card)).title);
+  } catch (error) {
+    // An archived card keeps the title it was last seen with.
+    if (!titles.has(card)) console.warn(error);
+  }
+}
+
+// Marks the board cards that have a live run. Also called after each redraw.
+export function decorate() {
+  for (const open of document.querySelectorAll(".card-open")) {
+    const card = open.closest(".card");
+    const run = liveRun(open.dataset.id);
+    let mark = card.querySelector(".state");
+    if (!run) mark?.remove();
+    else if (mark) paintChip(mark, run.activity);
+    else card.append(chip(run.activity));
+  }
+}
+
+function drawRail() {
+  rail.hidden = live.length === 0;
+  for (const id of railItems.keys()) if (!live.some((run) => run.id === id)) railItems.delete(id);
+  arrange(railList, live.map((run) => {
+    let item = railItems.get(run.id);
+    if (!item) {
+      const button = el("button", { type: "button", class: "rail-item", "data-run": run.id },
+        el("strong"), el("span", { class: "mono" }, RUNTIMES[run.runtime] ?? run.runtime), chip(run.activity));
+      button.addEventListener("click", () => openConversation(run.cardId));
+      item = el("li", {}, button);
+      railItems.set(run.id, item);
+    }
+    const button = item.firstChild;
+    setText(button.querySelector("strong"), titles.get(run.cardId) ?? run.cardId);
+    paintChip(button.querySelector(".state"), run.activity);
+    if (view?.run?.id === run.id) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+    return item;
+  }));
+}
+
+let runsTimer;
+let readingRuns = false;
+
+async function pollRuns() {
+  clearTimeout(runsTimer);
+  if (readingRuns || document.visibilityState !== "visible") return;
+  readingRuns = true;
+  try {
+    const next = await loadRuns();
+    await Promise.all(next.filter((run) => !titles.has(run.cardId) || !liveRun(run.cardId)).map((run) => readTitle(run.cardId)));
+    live = next;
+    liveKnown = true;
+    drawRail();
+    decorate();
+    view?.update();
+  } catch (error) {
+    // What is on screen stays; losing sight of Lunar ends nothing.
+    console.warn(error);
+    view?.offline();
+  }
+  readingRuns = false;
+  runsTimer = setTimeout(pollRuns, RUNS_MS);
+}
+
+// --- Routing: #conversation=<card id> ---
+
+const ROUTE = "#conversation=";
+let view = null;
+
+export function openConversation(card) {
+  const hash = ROUTE + encodeURIComponent(card);
+  if (location.hash === hash) view?.focus();
+  else location.hash = hash;
+}
+
+export const conversationOpen = () => view !== null;
+export const focusConversation = () => view?.focus();
+
+function route() {
+  const card = location.hash.startsWith(ROUTE) ? decodeURIComponent(location.hash.slice(ROUTE.length)) : null;
+  if (view?.card === card) return;
+  view?.close();
+  view = card ? conversation(card) : null;
+  document.querySelector(".content").hidden = view !== null;
+  const overview = document.querySelector("nav a");
+  if (view) overview.removeAttribute("aria-current");
+  else overview.setAttribute("aria-current", "page");
+  drawRail();
+}
+
+export function initConversations({ details }) {
+  showDetails = details;
+  railList = el("ul");
+  rail = el("section", { class: "live-agents", "aria-label": "Live agents", hidden: "" },
+    el("h2", { class: "section" }, "Live agents"), railList);
+  document.querySelector("nav").append(rail);
+  // Overview is the page without a hash; following it must not reload.
+  document.querySelector("nav a").addEventListener("click", (event) => {
+    event.preventDefault();
+    if (!location.hash) return;
+    history.pushState(null, "", location.pathname + location.search);
+    route();
+  });
+  window.addEventListener("hashchange", route);
+  window.addEventListener("popstate", route);
+  document.addEventListener("visibilitychange", pollRuns);
+  route();
+  pollRuns();
+}
+
+// --- Rendering content ---
+
+function inlineNodes(nodes) {
+  return nodes.map((node) => {
+    if (typeof node === "string") return node;
+    if (node.type === "code") return el("code", {}, node.text);
+    if (node.type === "link") {
+      return el("a", { href: node.href, target: "_blank", rel: "noopener noreferrer" }, ...inlineNodes(node.children));
+    }
+    return el(node.type, {}, ...inlineNodes(node.children));
+  });
+}
+
+function blockNodes(nodes) {
+  return nodes.map((node) => {
+    switch (node.type) {
+      case "pre": return code(node.text);
+      case "heading": return el(`h${Math.min(node.level + 2, 6)}`, {}, ...inlineNodes(node.children));
+      case "quote": return el("blockquote", {}, ...blockNodes(node.blocks));
+      case "list": {
+        const list = el(node.ordered ? "ol" : "ul", {}, ...node.items.map((item) => el("li", {}, ...blockNodes(item))));
+        if (node.start !== 1) list.start = node.start;
+        return list;
+      }
+      case "table": return el("div", { class: "table" }, el("table", {},
+        el("thead", {}, el("tr", {}, ...node.head.map((cell) => el("th", {}, ...inlineNodes(cell))))),
+        el("tbody", {}, ...node.rows.map((row) => el("tr", {}, ...row.map((cell) => el("td", {}, ...inlineNodes(cell))))))));
+      default: return el("p", {}, ...inlineNodes(node.children));
+    }
+  });
+}
+
+const rich = (text) => el("div", { class: "markdown" }, ...blockNodes(markdown(text)));
+const code = (text) => el("pre", { tabindex: "0" }, el("code", {}, text));
+const diff = (lines) => el("pre", { class: "diff", tabindex: "0" },
+  ...lines.map((line) => el("span", { class: line.kind }, `${line.text}\n`)));
+const placeholder = () => el("p", { class: "image-placeholder" }, "[Image — not shown in Lunar]");
+
+function toolBody(tool) {
+  const out = [];
+  if (tool.input !== undefined) {
+    const input = toolInput(tool.input);
+    out.push(el("h4", {}, "Input"), input.diff ? diff(input.diff) : code(input.text));
+  }
+  if (tool.done) {
+    out.push(el("h4", {}, tool.error ? "Error" : "Result"));
+    for (const part of tool.output) {
+      if (part.type === "image") out.push(placeholder());
+      else out.push(looksLikeDiff(part.text) ? diff(diffLines(part.text)) : code(part.text));
+    }
+    if (!tool.output.length) out.push(el("p", {}, "No output."));
+  }
+  return out;
+}
+
+function answerRecap(questions, resolved) {
+  return questions.map((q, i) => {
+    const answer = resolved?.answers?.[i];
+    const options = (q.options ?? []).map((option) => {
+      const chosen = answer?.selected?.includes(option.label);
+      return el("li", chosen ? { class: "chosen" } : {},
+        `${chosen ? "✓ " : ""}${option.label}${option.description ? ` — ${option.description}` : ""}`);
+    });
+    return el("div", { class: "question" },
+      el("p", {}, el("strong", {}, q.question ?? "")),
+      el("ul", {}, ...options),
+      ...(answer?.text ? [el("p", { class: "custom-answer" }, `Answer: ${answer.text}`)] : []));
+  });
+}
+
+const planStatus = { approved: "Plan approved", declined: "Plan declined" };
+
+function requestBody({ request, resolved }) {
+  const kinds = { question: "Question", permission: "Tool permission", selection: "Input required", plan: "Plan" };
+  let heading = kinds[request.type] ?? "Input required";
+  if (resolved) {
+    heading = request.type === "question" && !resolved.error ? "Answered question"
+      : request.type === "plan" && planStatus[resolved.outcome] ? planStatus[resolved.outcome]
+        : `${heading} · ${resolved.error ? "failed" : resolved.outcome ?? "closed"}`;
+  }
+  const out = [el("h3", {}, heading)];
+  if (request.title) out.push(el("p", {}, request.title));
+  if (request.command) out.push(code(String(request.command)));
+  if (request.plan) out.push(rich(request.plan));
+  if (request.questions) out.push(...answerRecap(request.questions, resolved));
+  else if (request.options) out.push(el("ul", {}, ...request.options.map((o) => el("li", {}, String(o.label ?? o)))));
+  if (resolved?.error) out.push(el("p", { class: "notice" }, String(resolved.error)));
+  if (!resolved) out.push(el("p", { class: "waiting" }, "Waiting for a decision."));
+  return out;
+}
+
+function itemBody(item, runtime) {
+  switch (item.type) {
+    case "message": return [
+      el("p", { class: "who" }, item.role === "user" ? "You" : RUNTIMES[runtime] ?? runtime),
+      // What the user typed is shown as typed; the agent writes Markdown.
+      ...item.parts.map((part) => part.type === "image" ? placeholder()
+        : item.role === "user" ? el("p", { class: "typed" }, part.text) : rich(part.text)),
+    ];
+    case "plan": return [el("h3", {}, planStatus[item.status] ?? "Plan"), rich(item.text ?? "Plan text is unavailable.")];
+    case "request": return requestBody(item);
+    default: return [el("p", {}, item.text)];
+  }
+}
+
+const itemClass = (item) => item.type === "message" ? `message ${item.role}`
+  : item.type === "notice" && item.failed ? "task-notice failed"
+    : item.type === "notice" ? "task-notice"
+      : item.type === "request" && !item.resolved ? "request pending" : item.type;
+
+// --- The conversation view ---
+
+function conversation(card) {
+  let closed = false;
+  let events = [];
+  let timer;
+  let reading = false;
+  let loaded = false;
+  let follow = true;
+  const nodes = new Map(); // block or tool key -> { node, signature }
+  const openClusters = new Set(); // keys of tools whose cluster is expanded
+
+  const title = el("h1", {}, titles.get(card) ?? card);
+  const meta = el("p", { class: "mono meta" });
+  const state = el("span", { class: "state", role: "status" });
+  const details = el("button", { type: "button", class: "details" }, "Card details");
+  const hide = el("button", { type: "button", class: "hide-tools", "aria-pressed": "false" }, "Hide tool calls");
+  const earlier = el("button", { type: "button", class: "earlier", hidden: "" }, "Show earlier messages");
+  const list = el("div", { class: "turns" });
+  const empty = el("p", { class: "empty" }, "Loading conversation…");
+  const scroller = el("div", { class: "reading", tabindex: "0", role: "region", "aria-label": "Transcript" }, earlier, empty, list);
+  const jump = el("button", { type: "button", class: "jump", hidden: "" }, "Jump to latest");
+  const working = el("p", { class: "working-for" });
+  const root = el("section", { class: "conversation", "aria-label": "Conversation" },
+    el("header", {}, el("div", { class: "heading" }, title, meta), state, hide, details),
+    scroller,
+    el("div", { class: "foot" }, working, jump),
+  );
+  document.body.insertBefore(root, document.getElementById("toast"));
+
+  details.addEventListener("click", () => showDetails(card));
+  hide.addEventListener("click", () => keepingPlace(() => {
+    const on = root.classList.toggle("tools-hidden");
+    hide.setAttribute("aria-pressed", String(on));
+  }));
+  const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
+  scroller.addEventListener("scroll", () => {
+    follow = atBottom();
+    jump.hidden = follow;
+  });
+  jump.addEventListener("click", () => {
+    follow = true;
+    scroller.scrollTop = scroller.scrollHeight;
+    jump.hidden = true;
+    scroller.focus({ preventScroll: true });
+  });
+
+  // Runs a change, then follows the end or keeps the first visible row put.
+  function keepingPlace(change) {
+    const top = scroller.getBoundingClientRect().top;
+    const anchor = follow ? null : [...list.querySelectorAll("[data-anchor]")]
+      .find((node) => node.checkVisibility() && node.getBoundingClientRect().bottom > top);
+    const was = anchor?.getBoundingClientRect().top;
+    change();
+    if (follow) scroller.scrollTop = scroller.scrollHeight;
+    else if (anchor?.isConnected && anchor.checkVisibility()) scroller.scrollTop += anchor.getBoundingClientRect().top - was;
+    jump.hidden = follow || atBottom();
+  }
+
+  function toolRow(tool) {
+    let entry = nodes.get(tool.key);
+    if (!entry) {
+      const node = el("details", { class: "tool", "data-anchor": "", "data-tool": tool.key },
+        el("summary"), el("div", { class: "tool-body" }));
+      entry = { node };
+      nodes.set(tool.key, entry);
+    }
+    const signature = JSON.stringify(tool);
+    if (entry.signature !== signature) {
+      entry.signature = signature;
+      const [summary, body] = entry.node.children;
+      const status = !tool.done ? "running" : tool.error ? "error" : "done";
+      entry.node.dataset.status = status;
+      setText(summary, `${tool.name ?? "Tool"}  ${toolInput(tool.input ?? "").subject}  · ${status}`);
+      body.replaceChildren(...toolBody(tool));
+    }
+    return entry.node;
+  }
+
+  function cluster(block, taken) {
+    // Found by any member, so earlier pages may add calls in front.
+    let node = block.tools.map((tool) => nodes.get(tool.key)?.node.parentElement?.parentElement)
+      .find((found) => found && !taken.has(found));
+    if (!node) {
+      const summary = el("summary", { "data-anchor": "" });
+      node = el("details", { class: "cluster" }, summary, el("div", { class: "rows" }));
+      summary.addEventListener("click", () => {
+        // The click toggles after this handler.
+        const opening = !node.open;
+        for (const row of node.lastChild.children) openClusters[opening ? "add" : "delete"](row.dataset.tool);
+      });
+    }
+    taken.add(node);
+    const failed = block.tools.filter((tool) => tool.error).length;
+    const running = block.tools.filter((tool) => !tool.done).length;
+    setText(node.firstChild, [
+      `${block.tools.length} tool call${block.tools.length === 1 ? "" : "s"}`,
+      [...new Set(block.tools.map((tool) => tool.name ?? "Tool"))].join(", "),
+      ...(running ? [`${running} running`] : []),
+      ...(failed ? [`${failed} failed`] : []),
+    ].join(" · "));
+    arrange(node.lastChild, block.tools.map(toolRow));
+    if (block.tools.some((tool) => openClusters.has(tool.key))) {
+      node.open = true;
+      for (const tool of block.tools) openClusters.add(tool.key);
+    }
+    return node;
+  }
+
+  function draw() {
+    const shown = blocks(transcript(events));
+    const taken = new Set();
+    keepingPlace(() => {
+      const focused = document.activeElement;
+      arrange(list, shown.map((block) => {
+        if (block.type === "cluster") return cluster(block, taken);
+        let entry = nodes.get(block.key);
+        if (!entry) {
+          entry = { node: el("article", { "data-anchor": "" }) };
+          nodes.set(block.key, entry);
+        }
+        const signature = JSON.stringify(block);
+        if (entry.signature !== signature) {
+          entry.signature = signature;
+          entry.node.className = itemClass(block);
+          entry.node.replaceChildren(...itemBody(block, current.run.runtime));
+        }
+        return entry.node;
+      }));
+      // A row moved between clusters loses focus on the way.
+      if (focused !== document.activeElement && focused.isConnected) focused.focus({ preventScroll: true });
+      empty.hidden = shown.length > 0;
+      empty.textContent = "No messages recorded yet.";
+      const more = events.length > 0 && events[0].seq > 1;
+      if (!more && document.activeElement === earlier) scroller.focus({ preventScroll: true });
+      earlier.hidden = !more;
+    });
+  }
+
+  // Reads what follows the last event held, so a gap of any length, a restart of
+  // Lunar included, is filled from where it began.
+  async function read() {
+    clearTimeout(timer);
+    if (closed || reading || !current.run) return;
+    reading = true;
+    let more = false;
+    try {
+      const last = events.at(-1)?.seq;
+      const page = await loadEvents(current.run.id, last ? { after: last } : { limit: PAGE });
+      if (closed) return;
+      // The first read of an empty record is also the latest page.
+      const fresh = page.filter((event) => event.seq > (events.at(-1)?.seq ?? 0));
+      events = events.concat(fresh);
+      more = Boolean(last) && page.length === 500;
+      if (fresh.length || !loaded) draw();
+      loaded = true;
+    } catch (error) {
+      console.warn(error);
+      if (!loaded) empty.textContent = "Couldn’t read the conversation. Retrying…";
+    } finally {
+      reading = false;
+    }
+    // An ended run is still read now and then, for output flushed after exit.
+    if (!closed) timer = setTimeout(read, more ? 0 : current.ended ? ENDED_MS : EVENTS_MS);
+  }
+
+  earlier.addEventListener("click", async () => {
+    if (earlier.hasAttribute("aria-busy") || !events.length) return;
+    earlier.setAttribute("aria-busy", "true");
+    try {
+      const page = await loadEvents(current.run.id, { before: events[0].seq, limit: PAGE });
+      if (closed) return;
+      follow = false;
+      events = page.filter((event) => event.seq < events[0].seq).concat(events);
+      draw();
+    } catch (error) {
+      console.warn(error);
+    }
+    earlier.removeAttribute("aria-busy");
+  });
+
+  function header() {
+    const { run, ended } = current;
+    setText(title, titles.get(card) ?? card);
+    document.title = `${title.textContent} · Lunar`;
+    if (!run) return;
+    setText(meta, [card, run.cwd, RUNTIMES[run.runtime] ?? run.runtime, run.model, run.effort, run.mode].filter(Boolean).join("  ·  "));
+    paintChip(state, ended ? "ended" : run.activity ?? "starting");
+    root.classList.toggle("ended", ended);
+    tick();
+  }
+
+  function tick() {
+    const { run, ended } = current;
+    let text = "";
+    if (ended) text = "Session ended · Transcript is read-only";
+    else if (run?.activity === "working" && run.since) {
+      text = `Working for ${elapsed(Date.now() - Date.parse(run.since))}${run.stalled ? " · the runtime reports no progress" : ""}`;
+    }
+    setText(working, text);
+  }
+  const clock = setInterval(tick, 1000);
+
+  // The run shown. It stays this one, even if the card gets a later run.
+  const current = { card, run: null, ended: false };
+  let finding = false;
+
+  current.update = async () => {
+    if (closed) return;
+    const now = current.run ? live.find((run) => run.id === current.run.id) : liveRun(card);
+    if (now) {
+      const first = !current.run;
+      current.run = now;
+      current.ended = false;
+      header();
+      if (first) read();
+    } else if (current.run && liveKnown) {
+      const was = current.ended;
+      current.ended = true;
+      header();
+      if (!was) read(); // the final output
+    } else if (!current.run && liveKnown && !finding) {
+      finding = true;
+      try {
+        const latest = await loadLatestRun(card);
+        if (closed) return;
+        if (!latest) empty.textContent = "This card has no conversation.";
+        else {
+          current.run = latest;
+          current.ended = latest.state === "ended";
+          header();
+          read();
+        }
+      } catch (error) {
+        console.warn(error);
+      } finally {
+        finding = false;
+      }
+    }
+  };
+  current.offline = () => { if (!current.ended && current.run) paintChip(state, "disconnected"); };
+  current.focus = () => details.focus();
+  current.close = () => {
+    closed = true;
+    clearTimeout(timer);
+    clearInterval(clock);
+    root.remove();
+    document.title = "Overview · Lunar";
+  };
+  if (!titles.has(card)) readTitle(card).then(() => { if (!closed) header(); });
+  queueMicrotask(() => {
+    current.update();
+    scroller.focus({ preventScroll: true });
+  });
+  return current;
+}

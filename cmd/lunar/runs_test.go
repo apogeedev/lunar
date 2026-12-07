@@ -48,7 +48,7 @@ func TestRunAPI(t *testing.T) {
 		}
 	}
 	do("GET", "/api/runs", "token", http.StatusOK, `{"runs":[]}`)
-	do("GET", "/api/cards/c/run", "token", http.StatusNotFound, "run_not_found")
+	do("GET", "/api/cards/c/run", "token", http.StatusOK, "null")
 
 	run, err := agents.Start(ctx, runs.Spec{CardID: "c", Cwd: t.TempDir(), Runtime: "fixture"}, "",
 		func(runs.Run) (runs.Command, error) { return runs.Command{Argv: []string{"/bin/sleep", "60"}}, nil })
@@ -64,6 +64,7 @@ func TestRunAPI(t *testing.T) {
 	}
 	do("POST", "/api/runs/"+run.ID+"/end", "", http.StatusForbidden, "no_session")
 	do("GET", "/api/runs", "token", http.StatusOK, `"id":"`+run.ID+`"`)
+	do("GET", "/api/runs", "token", http.StatusOK, `"activity":"starting"`)
 	do("GET", "/api/runs/"+run.ID+"/events?after=0", "token", http.StatusOK, `"payload":{"t":1}`)
 	do("GET", "/api/runs/"+run.ID+"/events?after=1", "token", http.StatusOK, `{"events":[]}`)
 	do("GET", "/api/runs/"+run.ID+"/events?after=x", "token", http.StatusBadRequest, "invalid")

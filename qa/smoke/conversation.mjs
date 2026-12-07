@@ -1,0 +1,155 @@
+// Live sidebar, transcript and read-only view: bin/lunar, a temporary data root,
+// real tmux sessions seeded with scripted events, and a real browser.
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { findChrome, reporter, startLunar, until } from "./harness.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const { check, finish } = reporter();
+const step = (name) => console.log(`\n${name}`);
+
+const work = mkdtempSync(join(tmpdir(), "lunar-conversation-"));
+const data = realpathSync(work);
+const seedBin = join(data, "seed");
+execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: root });
+const seed = (command, id, events) => execFileSync(seedBin, [data, command, id], { input: events && JSON.stringify(events), encoding: "utf8" }).trim();
+const say = (id, text, role = "assistant") => ["message", { id, role, text }];
+
+let server, browser;
+const started = [];
+try {
+  const env = { PATH: process.env.PATH, HOME: data };
+  server = await startLunar(data, env);
+  const api = async (path, body) => (await fetch(server.url + path, body && { method: "POST", body: JSON.stringify(body) })).json();
+  const project = (await api("/api/projects", { name: "Atlas" })).slug;
+  const first = (await api("/api/cards", { project, prompt: "First card" })).id;
+  const second = (await api("/api/cards", { project, prompt: "Second card" })).id;
+  const one = seed("start", first);
+  const two = seed("start", second);
+  started.push(one, two);
+
+  seed("append", one, [
+    ...Array.from({ length: 230 }, (_, i) => say(`old${i}`, `Earlier turn number ${i}`)),
+    say("u", "Please <b>look</b>", "user"),
+    ["status", { state: "working" }],
+    say("a", "Reading **the file** <img src=x onerror=\"window.pwned=1\"> [bad](javascript:alert(1)) [good](https://example.com)"),
+    ["tool_call", { id: "t1", name: "Bash", input: { command: "ls -la" } }],
+    ["tool_result", { id: "t1", output: "total 0" }],
+    ["message", { id: "s", role: "assistant", delta: "Stream", partial: true }],
+  ]);
+  seed("append", two, [say("b", "Second agent here", "user"), ["request", { id: "q", type: "question", questions: [{ question: "Which?", options: [{ label: "A" }, { label: "B" }] }] }]]);
+
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  const ready = { install: { state: "installed" }, version: { state: "supported", floor: "0" }, auth: { state: "signed_in" }, models: { state: "not_probed" } };
+  await context.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [{ id: "claude", name: "Claude Code", ...ready }] } }));
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(server.url);
+
+  const rail = page.locator(".rail-item");
+  const boardState = (id) => page.locator(`.card:has(.card-open[data-id="${id}"]) .state`);
+  const view = page.locator(".conversation");
+  const reading = page.locator(".reading");
+  const header = view.locator("header .state");
+  const gap = () => reading.evaluate((n) => n.scrollHeight - n.scrollTop - n.clientHeight);
+  const shows = (text, ms = 6000) => view.getByText(text).first().waitFor({ timeout: ms }).then(() => true, () => false);
+  const focused = (locator) => locator.evaluate((n) => n === document.activeElement);
+
+  step("Sidebar and board");
+  check("both agents are listed", await until(async () => (await rail.count()) === 2));
+  check("board states are worded", await until(async () => (await boardState(first).textContent()) === "Working" && (await boardState(second).textContent()).includes("Needs attention")));
+
+  step("Open, reload mid-stream");
+  await page.locator(`.card-open[data-id="${first}"]`).click();
+  check("a live card opens its conversation", await shows("Stream"));
+  check("header names folder, model and effort", (await view.locator(".meta").textContent()).includes("fixture-model  ·  high"));
+  await page.reload();
+  seed("append", one, [["message", { id: "s", delta: "ing done", partial: true }]]);
+  check("the stream continues after reload", await shows("Streaming done"));
+  check("as one bubble", (await view.getByText("Stream").count()) === 1);
+  check("starts at the end", await until(async () => (await gap()) < 2));
+  check("elapsed work is shown", await until(async () => /Working for \d/.test(await view.locator(".working-for").textContent())));
+  check("HTML is inert", (await view.locator("img").count()) === 0 && await page.evaluate(() => !window.pwned));
+  check("only the safe link is a link", (await view.locator(".markdown a").allTextContents()).join() === "good");
+
+  step("Page older events");
+  await reading.evaluate((n) => { n.scrollTop = 0; });
+  const oldest = view.getByText("Earlier turn number 36", { exact: true });
+  const firstRow = (await view.locator(".turns > article").first().textContent());
+  const anchor = view.locator(".turns > article").filter({ hasText: firstRow }).first();
+  const y = (await anchor.boundingBox()).y;
+  await view.getByRole("button", { name: "Show earlier messages" }).click();
+  check("older turns arrive", await until(async () => (await view.getByText("Earlier turn number 0", { exact: true }).count()) === 1));
+  check("none dropped", (await oldest.count()) === 1 && (await view.locator(".message").count()) === 233);
+  check("the first visible row stays", Math.abs((await anchor.boundingBox()).y - y) < 2, `${(await anchor.boundingBox()).y} vs ${y}`);
+
+  step("Scrolled up while output arrives");
+  const toggle = view.locator(".cluster > summary");
+  await toggle.click();
+  const tool = view.locator(".tool summary").first();
+  await tool.click();
+  check("the tool result expands", await shows("total 0"));
+  await reading.evaluate((n) => { n.scrollTop -= 300; });
+  await tool.focus({ preventScroll: true });
+  const top = await reading.evaluate((n) => n.scrollTop);
+  seed("append", one, [["tool_call", { id: "t2", name: "apply_patch", input: "*** Begin Patch\n*** Update File: a.js\n+new line\n*** End Patch" }], say("late", "A later turn")]);
+  check("the turn arrives", await shows("A later turn"));
+  check("the viewport stays", Math.abs((await reading.evaluate((n) => n.scrollTop)) - top) < 2);
+  seed("append", one, [["tool_result", { id: "t1", output: "total 1" }]]);
+  check("an updated row stays expanded and focused", await shows("total 1") && await focused(tool) && await view.locator(".tool").first().evaluate((n) => n.open));
+  await view.getByRole("button", { name: "Jump to latest" }).click();
+  seed("append", one, [say("next", "Followed turn")]);
+  check("Jump to latest follows again", await shows("Followed turn") && await until(async () => (await gap()) < 2));
+
+  step("Hide tool calls");
+  const hide = view.getByRole("button", { name: "Hide tool calls" });
+  await hide.click();
+  check("tools are hidden", !(await view.locator(".cluster").first().isVisible()));
+  await hide.click();
+  check("expanded rows come back expanded", await view.locator(".tool").first().evaluate((n) => n.open && n.closest(".cluster").open));
+
+  step("Switch between cards");
+  await rail.filter({ hasText: "Second card" }).click();
+  check("the other transcript shows", await shows("Second agent here") && (await view.getByText("Followed turn").count()) === 0);
+  check("its status follows", await until(async () => (await header.textContent()).includes("Needs attention")));
+  seed("append", two, [["resolved", { id: "q", answers: [{ selected: ["B"] }] }], ["message", { id: "i", role: "user", content: [{ type: "image" }] }]]);
+  check("the answered question is recapped", await shows("✓ B") && await shows("[Image"));
+  await rail.filter({ hasText: "First card" }).click();
+  check("back to the first", await shows("Followed turn") && await until(async () => (await header.textContent()) === "Working"));
+
+  step("Restart Lunar with tmux alive");
+  const addr = new URL(server.url).host;
+  await server.stop();
+  seed("append", one, [say("missed", "Written while Lunar was down")]);
+  server = await startLunar(data, env, addr);
+  check("missed output is picked up", await shows("Written while Lunar was down", 10000));
+
+  step("End a session");
+  seed("end", one);
+  check("only its live entry disappears", await until(async () => (await rail.count()) === 1 && (await rail.textContent()).includes("Second card")));
+  check("the open view turns read-only", await shows("Transcript is read-only") && (await header.textContent()) === "Ended");
+  await page.getByRole("link", { name: "Overview" }).click();
+  check("its board state is gone", (await boardState(first).count()) === 0 && (await boardState(second).count()) === 1);
+  await page.locator(`.card-open[data-id="${first}"]`).click();
+  await page.getByRole("button", { name: "Read transcript" }).click();
+  check("the transcript reads back from the card", await shows("Followed turn"));
+  check("with no composer or actions", (await view.locator("textarea, input").count()) === 0);
+  await view.getByRole("button", { name: "Card details" }).click();
+  check("details open over the conversation", await page.locator("dialog.card-detail").getByText("Latest conversation · Ended").waitFor().then(() => true));
+  await page.keyboard.press("Escape");
+  check("focus returns", await until(() => focused(view.getByRole("button", { name: "Card details" }))));
+  if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "conversation.png") });
+  check("no page errors", errors.length === 0, errors.join("; "));
+} finally {
+  await browser?.close();
+  await server?.stop();
+  for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); }
+  rmSync(work, { recursive: true, force: true });
+}
+finish();

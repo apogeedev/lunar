@@ -79,5 +79,9 @@ because a temporary HOME does not move the login keychain. Run there with
 being skipped. Never set it in an account that holds real credentials. Linux
 needs no setting.
 
+`make smoke` includes `conversation.mjs`, which needs `go` and `tmux`: it seeds
+real tmux runs with scripted events through `qa/smoke/seed`, as nothing here
+launches a runtime.
+
 Left to a person: giving consent on a provider's page and returning from it with
 a real account.

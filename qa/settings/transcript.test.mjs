@@ -1,0 +1,75 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { blocks, elapsed, markdown, safeHref, toolInput, transcript } from "../../cmd/lunar/web/transcript.js";
+
+const events = (...list) => list.map(([kind, payload], i) => ({ seq: i + 1, kind, payload }));
+
+test("partial text and the committed turn make one bubble, in first-seen order", () => {
+  const items = transcript(events(
+    ["message", { id: "tmp", role: "user", text: "hi" }],
+    ["message", { id: "a", delta: "Hel", partial: true }],
+    ["message", { id: "u1", replaces: "tmp", role: "user", text: "hi" }],
+    ["message", { id: "a", delta: "lo", partial: true }],
+    ["message", { id: "a", role: "assistant", text: "Hello." }],
+    ["message", { id: "a", text: "Hel", partial: true }],
+  ));
+  assert.deepEqual(items.map((m) => [m.role, m.parts[0].text, m.partial]), [["user", "hi", false], ["assistant", "Hello.", false]]);
+});
+
+test("parallel and out-of-order tool results pair by id and cluster", () => {
+  const items = transcript(events(
+    ["tool_call", { id: "1", name: "Bash", input: { command: "ls" } }],
+    ["tool_call", { id: "2", name: "custom__thing", input: { a: 1 } }],
+    ["tool_result", { id: "3", output: "early" }],
+    ["tool_result", { id: "2", output: [{ type: "image" }, { type: "text", text: "two" }] }],
+    ["tool_result", { id: "1", output: "boom", error: true }],
+    ["tool_call", { id: "3", name: "Read" }],
+    ["message", { id: "m", text: "done" }],
+  ));
+  const [cluster, message] = blocks(items);
+  assert.equal(message.type, "message");
+  assert.deepEqual(cluster.tools.map((t) => [t.name, t.done, t.error]), [["Bash", true, true], ["custom__thing", true, false], ["Read", true, false]]);
+  assert.equal(cluster.tools[1].output[0].type, "image");
+});
+
+test("answers, plans, notices and model errors are recorded", () => {
+  const items = transcript(events(
+    ["request", { id: "tmp", type: "question", questions: [{ question: "Q" }] }],
+    ["request", { id: "q", replaces: "tmp" }],
+    ["resolved", { id: "q", answers: [{ selected: ["B"] }] }],
+    ["plan", { id: "p", text: "1. Go" }],
+    ["plan", { id: "p", status: "approved" }],
+    ["notice", { text: "Task done" }],
+    ["status", { state: "idle", error: "model overloaded" }],
+    ["status", { state: "working" }],
+  ));
+  assert.deepEqual(items.map((i) => i.type), ["request", "plan", "notice", "notice"]);
+  assert.deepEqual(items[0].resolved.answers[0].selected, ["B"]);
+  assert.deepEqual([items[1].text, items[1].status, items[3].failed], ["1. Go", "approved", true]);
+});
+
+test("patches and edits keep their paths and diff lines", () => {
+  const patch = toolInput({ patch: "*** Begin Patch\n*** Update File: src/a.js\n@@\n-old\n+new\n*** End Patch" });
+  assert.equal(patch.subject, "src/a.js");
+  assert.deepEqual(patch.diff.map((l) => l.kind), ["file", "file", "hunk", "del", "add", "file"]);
+  const edit = toolInput({ file_path: "b.txt", old_string: "x", new_string: "y" });
+  assert.deepEqual([edit.subject, ...edit.diff.map((l) => l.text)], ["b.txt", "-x", "+y"]);
+});
+
+test("only http, https and mailto become links, and HTML stays text", () => {
+  for (const url of ["javascript:alert(1)", "JAVASCRIPT:alert(1)", "data:text/html,x", "//evil", "/api/session", "vbscript:x"]) {
+    assert.equal(safeHref(url), null, url);
+    assert.ok(!JSON.stringify(markdown(`[go](${url})`)).includes('"link"'), url);
+  }
+  assert.deepEqual(markdown("<img src=x onerror=alert(1)>"), [{ type: "p", children: ["<img src=x onerror=alert(1)>"] }]);
+  assert.equal(markdown("see https://example.com/a.")[0].children[1].href, "https://example.com/a");
+});
+
+test("markdown blocks", () => {
+  const nodes = markdown("# T\n\n- a\n  - b\n- `c`\n\n```js\n<x>\n```\n\n|h|i|\n|-|-|\n|1|2|\n\n```\nopen");
+  assert.deepEqual(nodes.map((n) => n.type), ["heading", "list", "pre", "table", "pre"]);
+  assert.equal(nodes[1].items.length, 2);
+  assert.equal(nodes[1].items[0][1].type, "list");
+  assert.equal(nodes[2].text, "<x>");
+  assert.equal(elapsed(64000), "1m 04s");
+});

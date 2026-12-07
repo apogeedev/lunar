@@ -1,5 +1,6 @@
 import { initSettings } from "./settings.js";
-import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveRuntimes } from "./adapter.js";
+import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveRuntimes, loadLatestRun } from "./adapter.js";
+import { conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation } from "./conversation.js";
 
 const OCCUPIED = "Move or archive the remaining cards before deleting this project.";
 const MOVE_FAILED = "Couldn’t move card. Try again.";
@@ -112,12 +113,15 @@ async function freshBoard() {
 
 let openingCard = false;
 
-async function showCard(id) {
+// A card with a live agent opens its conversation; `details` asks for the card.
+async function showCard(id, { details = false } = {}) {
   if (openingCard || document.querySelector("dialog")) return;
+  if (!details && liveRun(id)) return openConversation(id);
   openingCard = true;
-  let card, failure;
+  let card, failure, run;
   try {
-    card = await loadCard(id);
+    // The card stays readable if its runs cannot be read.
+    [card, run] = await Promise.all([loadCard(id), loadLatestRun(id).catch((error) => { console.warn(error); })]);
   } catch (error) {
     console.error(error);
     failure = error.code === "card_not_found"
@@ -148,12 +152,28 @@ async function showCard(id) {
     el("div", { class: "dialog-body", tabindex: "0" }, ...body),
   );
   let moved = false;
+  let leaving = false;
+  if (card && run) {
+    const ended = run.state === "ended";
+    dialog.append(el("div", { class: "latest-run" },
+      el("span", {}, ended ? "Latest conversation · Ended" : "Live conversation"),
+      button(ended ? "Read transcript" : "Open conversation", { class: "primary" }, () => {
+        leaving = true;
+        dialog.close();
+        openConversation(id);
+      }),
+    ));
+  }
   if (card) {
     dialog.append(moveControls(card, dialog, close, () => { moved = true; }));
   }
   // After a move the board is rendered again and the moved card takes focus.
   // The close event is late, and must not take focus from it.
-  dialog.addEventListener("close", () => { if (!moved) focusCard(id); });
+  dialog.addEventListener("close", () => {
+    if (moved || leaving) return;
+    if (conversationOpen()) focusConversation();
+    else focusCard(id);
+  });
 }
 
 let moving = false;
@@ -665,6 +685,7 @@ function render(data) {
   const { scrollTop, scrollLeft } = board;
   board.replaceChildren(el("div", { class: "matrix" }, columnHeaders(columns), ...rows));
   board.scrollTo(scrollLeft, scrollTop);
+  decorate();
 }
 
 function showLoadError() {
@@ -780,6 +801,7 @@ async function startSettings() {
 }
 
 startSettings().catch(console.error);
+initConversations({ details: (id) => showCard(id, { details: true }) });
 
 try {
   await refreshBoard();

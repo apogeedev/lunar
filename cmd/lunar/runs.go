@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -17,11 +18,29 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager) {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"runs": live})
+		type liveRun struct {
+			runs.Run
+			runs.Activity
+		}
+		out := make([]liveRun, len(live))
+		for i, run := range live {
+			activity, err := agents.Activity(r.Context(), run)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			out[i] = liveRun{run, activity}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"runs": out})
 	}))
-	// The card's latest run, for reading its record after it has ended.
+	// The card's latest run, for reading its record after it has ended; null if
+	// it never had one.
 	mux.HandleFunc("GET /api/cards/{id}/run", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		run, err := agents.Latest(r.Context(), r.PathValue("id"))
+		if errors.Is(err, runs.ErrNotFound) {
+			writeJSON(w, http.StatusOK, nil)
+			return
+		}
 		if err != nil {
 			writeError(w, err)
 			return

@@ -59,6 +59,23 @@ export async function archiveCard(id) {
   await request(`/api/cards/${encodeURIComponent(id)}/archive`, { method: "POST" });
 }
 
+// The live runs, each with its `activity` (see internal/runs).
+export async function loadRuns() {
+  return (await (await session("/api/runs", { signal: AbortSignal.timeout(10000) })).json()).runs;
+}
+
+// The card's latest run, live or ended, or null if it never had one.
+export async function loadLatestRun(card) {
+  return (await session(`/api/cards/${encodeURIComponent(card)}/run`, { signal: AbortSignal.timeout(10000) })).json();
+}
+
+// A page of a run's events in ascending order: those after `after`, or else the
+// latest ones before `before`.
+export async function loadEvents(run, query) {
+  const path = `/api/runs/${encodeURIComponent(run)}/events?${new URLSearchParams(query)}`;
+  return (await (await session(path, { signal: AbortSignal.timeout(10000) })).json()).events;
+}
+
 // Runtime status for Settings. Resolves to the /api/runtimes contract with each
 // signed-in runtime's models filled in as
 //   models: { state: "listed" | "timeout" | "not_probed", groups: [{ id?, provider, models: [{ key, name }] }] }

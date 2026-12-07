@@ -1,0 +1,229 @@
+// The conversation model: run events (see internal/runs/activity.go) folded into
+// the items a transcript shows, and a Markdown subset parsed into a tree. Pure
+// data, so that nothing here can turn recorded text into markup.
+
+const asText = (value) => typeof value === "string" ? value
+  : value === undefined || value === null ? "" : JSON.stringify(value, null, 2);
+
+// Content as a list of { type: "text", text } and { type: "image" } parts.
+export function parts(value) {
+  if (!Array.isArray(value)) return value ? [{ type: "text", text: asText(value) }] : [];
+  return value.map((block) => {
+    if (typeof block === "string") return { type: "text", text: block };
+    if (String(block?.type).includes("image")) return { type: "image" };
+    return { type: "text", text: typeof block?.text === "string" ? block.text : asText(block) };
+  });
+}
+
+// Folds events, in sequence order, into items placed where each first appeared.
+// Events sharing an id update one item, whichever of them came first.
+export function transcript(events) {
+  const items = [];
+  const byKey = new Map();
+  const item = (type, event, id, replaces) => {
+    const key = `${type}:${id ?? `#${event.seq}`}`;
+    let found = byKey.get(key);
+    if (!found && replaces !== undefined) found = byKey.get(`${type}:${replaces}`);
+    if (!found) {
+      found = { type, key, seq: event.seq, time: event.createdAt };
+      items.push(found);
+    }
+    byKey.set(key, found);
+    return found;
+  };
+  for (const event of events) {
+    const p = event.payload ?? {};
+    switch (event.kind) {
+      case "message": {
+        const m = item("message", event, p.id, p.replaces);
+        // A late partial never undoes the committed turn.
+        if (m.committed && p.partial) break;
+        m.role = p.role ?? m.role ?? "assistant";
+        if (typeof p.delta === "string") m.parts = [{ type: "text", text: (m.parts?.[0]?.text ?? "") + p.delta }];
+        else if (p.content !== undefined || p.text !== undefined) m.parts = parts(p.content ?? p.text);
+        m.parts ??= [];
+        m.partial = Boolean(p.partial);
+        m.committed = !p.partial;
+        break;
+      }
+      case "tool_call": {
+        const t = item("tool", event, p.id, p.replaces);
+        t.name = p.name ?? t.name;
+        t.input = p.input ?? t.input;
+        break;
+      }
+      case "tool_result": {
+        const t = item("tool", event, p.id, p.replaces);
+        t.done = true;
+        t.error = Boolean(p.error);
+        t.output = parts(p.output);
+        break;
+      }
+      case "plan": {
+        const plan = item("plan", event, p.id, p.replaces);
+        plan.text = p.text ?? plan.text;
+        plan.status = p.status ?? plan.status;
+        break;
+      }
+      case "request": {
+        const r = item("request", event, p.id, p.replaces);
+        r.request = { ...r.request, ...p };
+        break;
+      }
+      case "resolved": {
+        // The request may be on an earlier page; its answer then waits for it.
+        const r = byKey.get(`request:${p.id}`);
+        if (r) r.resolved = p;
+        break;
+      }
+      case "notice":
+        item("notice", event).text = asText(p.text);
+        break;
+      case "status":
+        if (p.error) Object.assign(item("notice", event), { text: asText(p.error), failed: true });
+        break;
+    }
+  }
+  return items;
+}
+
+// Runs of consecutive tool calls become one activity cluster.
+export function blocks(items) {
+  const out = [];
+  for (const next of items) {
+    if (next.type !== "tool") out.push(next);
+    else if (out.at(-1)?.type === "cluster") out.at(-1).tools.push(next);
+    else out.push({ type: "cluster", key: `cluster:${next.key}`, tools: [next] });
+  }
+  return out;
+}
+
+const PATCH_LINE = /^(\*\*\* (Begin|Add|Update|Delete|End)|diff --git |@@|--- |\+\+\+ )/m;
+
+// Each line of a patch with how to mark it.
+export function diffLines(text) {
+  return text.replace(/\n$/, "").split("\n").map((line) => ({
+    text: line,
+    kind: /^(\*\*\*|diff --git |index |--- |\+\+\+ )/.test(line) ? "file"
+      : line.startsWith("@@") ? "hunk"
+        : line.startsWith("+") ? "add"
+          : line.startsWith("-") ? "del" : "",
+  }));
+}
+
+// What a tool was asked to do: a short subject, and the full input as text or,
+// for patches and edits, as diff lines.
+export function toolInput(input) {
+  const o = input && typeof input === "object" ? input : {};
+  const path = o.file_path ?? o.path ?? o.filePath;
+  const patch = typeof input === "string" && PATCH_LINE.test(input) ? input : o.patch ?? o.diff;
+  if (typeof patch === "string") {
+    const files = [...patch.matchAll(/^(?:\*\*\* (?:Add|Update|Delete) File: |\+\+\+ (?:b\/)?)(.+)$/gm)].map((m) => m[1]);
+    return { subject: asText(path ?? files.join(", ")), diff: diffLines(patch) };
+  }
+  const before = o.old_string ?? o.oldString;
+  const after = o.new_string ?? o.newString;
+  if (typeof before === "string" && typeof after === "string") {
+    const side = (text, sign, kind) => text.split("\n").map((line) => ({ text: sign + line, kind }));
+    return { subject: asText(path), diff: [...side(before, "-", "del"), ...side(after, "+", "add")] };
+  }
+  const subject = o.command ?? o.cmd ?? path ?? o.pattern ?? o.query ?? o.url ?? o.description ?? "";
+  return { subject: asText(Array.isArray(subject) ? subject.join(" ") : subject).split("\n")[0], text: asText(input) };
+}
+
+export const looksLikeDiff = (text) => /^(diff --git |\*\*\* Begin Patch|@@ )|^--- .*\n\+\+\+ /m.test(text);
+
+// Only these may become links. Anything else, relative targets included, stays text.
+export function safeHref(url) {
+  return /^(https?:\/\/|mailto:)[^\s]+$/i.test(url) ? url : null;
+}
+
+const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|(!?)\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*<?([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)>?(?:\s+"[^"]*")?\s*\)|\*\*([\s\S]+?)\*\*|(?<![\w*])\*([^\s*](?:[^*]*[^\s*])?)\*(?![\w*])|\bhttps?:\/\/[^\s<>()\[\]"'`]*[^\s<>()\[\]"'`.,;:!?*]/g;
+
+// Inline nodes: plain strings and { type, ... }.
+export function inline(text) {
+  const out = [];
+  let end = 0;
+  for (const m of text.matchAll(INLINE)) {
+    if (m.index > end) out.push(text.slice(end, m.index));
+    end = m.index + m[0].length;
+    if (m[1]) out.push({ type: "code", text: m[2] });
+    else if (m[5] !== undefined) {
+      if (m[3]) out.push(`[image: ${m[4] || "no description"}]`);
+      else if (safeHref(m[5])) out.push({ type: "link", href: m[5], children: inline(m[4]) });
+      else out.push(m[0]);
+    } else if (m[6] !== undefined) out.push({ type: "strong", children: inline(m[6]) });
+    else if (m[7] !== undefined) out.push({ type: "em", children: inline(m[7]) });
+    else out.push({ type: "link", href: m[0], children: [m[0]] });
+  }
+  if (end < text.length) out.push(text.slice(end));
+  return out;
+}
+
+const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([\w+-]*)/;
+const HEADING = /^(#{1,6})\s+(.*)$/;
+const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+const QUOTE = /^ {0,3}>\s?/;
+const DIVIDER = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((cell) => inline(cell.trim()));
+
+// Block nodes of a Markdown text. Raw HTML has no meaning here and stays text.
+export function markdown(text) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let i = 0;
+  const startsBlock = (line) => FENCE.test(line) || HEADING.test(line) || ITEM.test(line) || QUOTE.test(line);
+  while (i < lines.length) {
+    const line = lines[i];
+    let m;
+    if (!line.trim()) i++;
+    else if ((m = line.match(FENCE))) {
+      const body = [];
+      // An unclosed fence, as while streaming, runs to the end.
+      for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) body.push(lines[i]);
+      i++;
+      out.push({ type: "pre", lang: m[2], text: body.join("\n") });
+    } else if ((m = line.match(HEADING))) {
+      out.push({ type: "heading", level: m[1].length, children: inline(m[2]) });
+      i++;
+    } else if (QUOTE.test(line)) {
+      const body = [];
+      for (; i < lines.length && QUOTE.test(lines[i]); i++) body.push(lines[i].replace(QUOTE, ""));
+      out.push({ type: "quote", blocks: markdown(body.join("\n")) });
+    } else if (ITEM.test(line)) {
+      const first = line.match(ITEM);
+      const ordered = /\d/.test(first[2]);
+      const items = [];
+      while (i < lines.length && (m = lines[i].match(ITEM)) && m[1].length <= first[1].length && /\d/.test(m[2]) === ordered) {
+        const body = [m[3]];
+        // Indented lines, nested lists and fences included, belong to the item.
+        for (i++; i < lines.length; i++) {
+          const indent = lines[i].length - lines[i].trimStart().length;
+          const resumes = !lines[i].trim() && /^\s/.test(lines[i + 1] ?? "") && lines[i + 1].trim();
+          if (indent <= first[1].length && !resumes) break;
+          body.push(lines[i].slice(Math.min(indent, first[1].length + first[2].length + 1)));
+        }
+        items.push(markdown(body.join("\n")));
+        if (!lines[i]?.trim() && ITEM.test(lines[i + 1] ?? "")) i++;
+      }
+      out.push({ type: "list", ordered, start: ordered ? parseInt(first[2], 10) : 1, items });
+    } else if (line.includes("|") && DIVIDER.test(lines[i + 1] ?? "") && lines[i + 1].includes("-")) {
+      const head = cells(line);
+      const rows = [];
+      for (i += 2; i < lines.length && lines[i].includes("|"); i++) rows.push(cells(lines[i]));
+      out.push({ type: "table", head, rows });
+    } else {
+      const body = [line];
+      for (i++; i < lines.length && lines[i].trim() && !startsBlock(lines[i]); i++) body.push(lines[i]);
+      out.push({ type: "p", children: inline(body.join("\n")) });
+    }
+  }
+  return out;
+}
+
+export function elapsed(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(s / 60);
+  if (m >= 60) return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+  return m ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
+}
