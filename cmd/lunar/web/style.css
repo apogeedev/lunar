@@ -428,7 +428,7 @@ button.pill { padding: 1px 8px; color: var(--work); }
 .hide-tools[aria-pressed="true"] { background: var(--line); }
 .reading { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; padding: 20px max(3%, calc((100% - 850px) / 2)); }
 .reading :is(summary, pre, a, button):focus-visible, .reading:focus-visible { outline: 2px solid var(--work); outline-offset: -2px; }
-.earlier { display: block; margin: 0 auto 12px; }
+.earlier:not([hidden]) { display: block; margin: 0 auto 12px; }
 .empty { color: var(--muted); }
 .turns > * { margin-bottom: 14px; overflow-wrap: anywhere; }
 .who { margin-bottom: 4px; font-weight: 600; }

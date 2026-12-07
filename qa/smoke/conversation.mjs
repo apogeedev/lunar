@@ -84,10 +84,14 @@ try {
   const firstRow = (await view.locator(".turns > article").first().textContent());
   const anchor = view.locator(".turns > article").filter({ hasText: firstRow }).first();
   const y = (await anchor.boundingBox()).y;
-  await view.getByRole("button", { name: "Show earlier messages" }).click();
+  const pager = view.locator(".earlier");
+  await pager.focus({ preventScroll: true });
+  await page.keyboard.press("Enter");
   check("older turns arrive", await until(async () => (await view.getByText("Earlier turn number 0", { exact: true }).count()) === 1));
   check("none dropped", (await oldest.count()) === 1 && (await view.locator(".message").count()) === 233);
   check("the first visible row stays", Math.abs((await anchor.boundingBox()).y - y) < 2, `${(await anchor.boundingBox()).y} vs ${y}`);
+  check("no control is left after the final page", await pager.isHidden());
+  check("and its focus moves to the transcript", await focused(reading));
 
   step("Scrolled up while output arrives");
   const toggle = view.locator(".cluster > summary");
@@ -117,6 +121,7 @@ try {
   step("Switch between cards");
   await rail.filter({ hasText: "Second card" }).click();
   check("the other transcript shows", await shows("Second agent here") && (await view.getByText("Followed turn").count()) === 0);
+  check("a short transcript offers no earlier page", await view.locator(".earlier").isHidden());
   check("its status follows", await until(async () => (await header.textContent()).includes("Needs attention")));
   seed("append", two, [["resolved", { id: "q", answers: [{ selected: ["B"] }] }], ["message", { id: "i", role: "user", content: [{ type: "image" }] }]]);
   check("the answered question is recapped", await shows("✓ B") && await shows("[Image"));
