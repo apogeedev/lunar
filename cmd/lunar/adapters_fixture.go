@@ -5,7 +5,8 @@
 // real pane, which never talks to a provider.
 //
 // Files under the data root: "fixture.<runtime>" chooses how that runtime
-// starts: "trust", "fail", "noack", or anything else for a ready composer.
+// starts: "trust", "fail", "noack", or anything else for a ready composer. A prompt
+// containing "<pasted_content" is refused as one that cannot be sent unchanged.
 // "fixture-runs/<run>.jsonl" logs each turn the run received.
 package main
 
@@ -101,6 +102,9 @@ func (a fixtureAdapter) Observe(_ context.Context, run runs.Run, frame, cursor s
 }
 
 func (fixtureAdapter) Submit(ctx context.Context, _ runs.Run, term launch.Terminal, text string) error {
+	if strings.Contains(text, "<pasted_content") {
+		return fmt.Errorf("fixture: %w", launch.ErrUnsupportedInput)
+	}
 	if err := term.Paste(ctx, text); err != nil {
 		return err
 	}

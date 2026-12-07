@@ -550,6 +550,19 @@ try {
     await endRun(modeCard);
   }
 
+  step("A prompt the runtime refuses");
+  const refused = "Quote <pasted_content> literally";
+  await launcherFor(modeCard, "Refine");
+  await prompt.fill(refused);
+  await start.click();
+  await conversation.waitFor();
+  check("the refusal is explained", await until(async () => (await banner.textContent()).includes("can’t receive this prompt unchanged")));
+  check("nothing is sent", sent(refused) === 0);
+  await endRun(modeCard);
+  await launcherFor(modeCard, "Refine");
+  check("the refused prompt is still there", (await value("#launch-prompt")) === refused);
+  await page.keyboard.press("Escape");
+
   step("Unavailable storage");
   const bare = await context.newPage();
   bare.on("pageerror", (e) => errors.push(String(e)));

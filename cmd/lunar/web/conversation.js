@@ -385,6 +385,11 @@ function launchBanner(card, shownRun, changed) {
         run.endReason === "spawn_failed" ? `${runtime} couldn’t start` : "The session ended before your prompt was confirmed",
         "Your prompt is saved in the launcher."), retry];
     }
+    // The runtime would have changed the text, so none of it was written.
+    if (kickoff.state === "failed") {
+      return text("rejected", `${runtime} can’t receive this prompt unchanged`,
+        "It was not sent. Your prompt is saved; edit it and start again after this session ends.");
+    }
     if (kickoff.state === "unknown") {
       return text("unknown", `Couldn’t confirm that ${runtime} received your prompt`,
         "It was not sent again. Your prompt is saved in this card’s launcher.");
