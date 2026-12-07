@@ -1,20 +1,19 @@
 #!/bin/sh
 # Runs "$@" with outbound network access limited to loopback, and refuses to run
 # it if that cannot be shown. macOS uses sandbox-exec. Linux runs directly when
-# the machine has no outbound route (e.g. docker --network none) and otherwise
-# in its own network namespace.
+# loopback is the only interface that is up (e.g. docker --network none) and
+# otherwise in its own network namespace.
 set -eu
-
-# Succeeds only if connecting off the machine is refused at once. 192.0.2.1 is a
-# documentation address: with a route, the attempt hangs instead.
-probe='const s = require("node:net").connect(443, "192.0.2.1");
-s.setTimeout(2000, () => process.exit(1));
-s.on("connect", () => process.exit(1));
-s.on("error", (e) => process.exit(["EPERM", "ENETUNREACH"].includes(e.code) ? 0 : 1));'
-guard='node -e "$0" || { echo "offline.sh: outbound network is not blocked" >&2; exit 1; }; exec "$@"'
 
 case "$(uname -s)" in
 Darwin)
+  # Succeeds only if connecting off the machine is refused at once. 192.0.2.1 is
+  # a documentation address: unsandboxed, the attempt hangs instead.
+  probe='const s = require("node:net").connect(443, "192.0.2.1");
+s.setTimeout(2000, () => process.exit(1));
+s.on("connect", () => process.exit(1));
+s.on("error", (e) => process.exit(["EPERM", "ENETUNREACH"].includes(e.code) ? 0 : 1));'
+  guard='node -e "$0" || { echo "offline.sh: outbound network is not blocked" >&2; exit 1; }; exec "$@"'
   # ps is setuid, which a sandbox may not execute, so it alone runs outside.
   exec sandbox-exec -p '(version 1)
     (allow default)
@@ -24,8 +23,12 @@ Darwin)
     sh -c "$guard" "$probe" "$@"
   ;;
 Linux)
-  if node -e "$probe"; then exec "$@"; fi
-  exec unshare --user --map-root-user --net sh -c "ip link set lo up && $guard" "$probe" "$@"
+  # No single failed connection shows isolation: other routes can stay open. So
+  # require that no interface but loopback is up in this namespace.
+  only_loopback='links=$(ip -o link show up) && [ -n "$links" ] && ! printf "%s\n" "$links" | grep -qv "^[0-9]*: lo:"'
+  if sh -c "$only_loopback"; then exec "$@"; fi
+  exec unshare --user --map-root-user --net sh -c "ip link set lo up && { $only_loopback; } ||
+    { echo 'offline.sh: outbound network is not blocked' >&2; exit 1; }; exec \"\$@\"" sh "$@"
   ;;
 *)
   echo "offline.sh: no way to block the network on $(uname -s)" >&2

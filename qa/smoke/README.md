@@ -41,8 +41,8 @@ PATH at supported versions; a missing or old one fails the target.
 Both installed-CLI stages (the Go tests and `real.mjs`) run under `offline.sh`,
 which allows loopback only and refuses to run if outbound connections are not
 blocked. The CLIs answer from their bundled catalogs. macOS uses
-`sandbox-exec`. Linux needs either no outbound route or permission to create a
-user and network namespace (`unshare`, `ip`). `npm install`, Go module
+`sandbox-exec`. Linux needs `ip`, and either loopback as the only interface up or
+permission to create a user and network namespace (`unshare`). `npm install`, Go module
 downloads and `onboarding.mjs` (fixture CLIs only) run outside it.
 
 ## Disposable runner
@@ -57,7 +57,12 @@ docker run --rm --network none lunar-integration
 
 Building downloads the toolchain, Chromium and the CLI versions pinned in the
 Dockerfile; the run uses none of it from the network. This checks the Linux
-builds of the CLIs, not the ones installed on your machine.
+builds of the CLIs, not the ones installed on your machine. The build copies only
+the sources and fixtures listed in `integration.Dockerfile.dockerignore`, and no
+hidden files.
+
+After changing `offline.sh`, run `qa/smoke/offline-check.sh` against the built
+image. It uses a privileged container for one case.
 
 On macOS the Claude sign-in checks otherwise need a disposable user or VM,
 because a temporary HOME does not move the login keychain. Run there with
