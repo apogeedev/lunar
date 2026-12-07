@@ -447,11 +447,7 @@ func verifiable(frame string, p *TrustPrompt) bool {
 // press answers the dialog last read from term. Nothing is pressed if the screen
 // has changed since, and a replacement dialog needs consent of its own.
 func press(ctx context.Context, term Terminal, keys []string) error {
-	err := term.Keys(ctx, keys...)
-	if errors.Is(err, runs.ErrNotSent) {
-		return errors.Join(ErrStale, err)
-	}
-	return err
+	return stale(term.Keys(ctx, keys...))
 }
 
 // Trust accepts the dialog requestID on the user's behalf, whatever the
@@ -530,7 +526,8 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 }
 
 // CancelLaunch ends a run that has not become ready, from its trust dialog
-// requestID. It presses nothing.
+// requestID. It presses nothing, and ends the run only while the pane still
+// shows that dialog: a replaced or unreadable one is stale.
 func (c *Controller) CancelLaunch(ctx context.Context, runID, requestID string) (runs.Run, error) {
 	defer c.lock(runID)()
 	ctx = context.WithoutCancel(ctx)
@@ -542,18 +539,34 @@ func (c *Controller) CancelLaunch(ctx context.Context, runID, requestID string) 
 	if adapter == nil || !run.Live() || run.State == runs.Ready {
 		return run, ErrStale
 	}
+	// Save what the runtime has recorded first, so that nothing slow comes
+	// between reading the dialog and ending the run.
+	_ = c.step(ctx, runID, false)
 	term, err := c.runs.Terminal(ctx, runID)
 	if err != nil {
-		return run, err
+		return run, stale(err)
 	}
 	prompt, err := c.dialog(ctx, adapter, run, term, requestID)
 	if err != nil {
-		return run, err
+		return run, stale(err)
 	}
 	if prompt == nil {
 		return run, ErrStale
 	}
-	return c.end(ctx, runID)
+	run, err = c.runs.EndShowing(ctx, runID, term)
+	if err != nil {
+		return run, stale(err)
+	}
+	_ = c.step(ctx, runID, false)
+	return run, nil
+}
+
+// stale marks a refusal to touch a screen that is not the one the caller saw.
+func stale(err error) error {
+	if errors.Is(err, runs.ErrNotSent) {
+		return errors.Join(ErrStale, err)
+	}
+	return err
 }
 
 // End saves what the runtime has recorded, ends one run and no other, and
@@ -583,6 +596,33 @@ func (c *Controller) refresh(ctx context.Context, runID string) error {
 		return err
 	}
 	return c.step(ctx, runID, false)
+}
+
+// bound returns the pane of a run, whose lock is held, bound to a frame that may
+// take a decision or an interrupt: a composer or a selector, never a trust
+// dialog or anything unrecognized. Writes to it fail once the screen changes.
+func (c *Controller) bound(ctx context.Context, adapter Adapter, run runs.Run) (Terminal, error) {
+	term, err := c.runs.Terminal(ctx, run.ID)
+	if err != nil {
+		return nil, err
+	}
+	frame, err := term.Frame(ctx)
+	if err != nil {
+		return nil, err
+	}
+	state, err := c.runs.Interaction(ctx, run.ID)
+	if err != nil {
+		return nil, err
+	}
+	seen, err := c.observe(ctx, adapter, run, frame, state.Cursor)
+	if err != nil {
+		return nil, err
+	}
+	c.setTrust(run, seen.Trust)
+	if seen.Phase != Composer && seen.Phase != Selector {
+		return nil, ErrStale
+	}
+	return term, nil
 }
 
 // current checks that requestID names the run's outstanding request, or that
@@ -665,19 +705,35 @@ func (c *Controller) Cancel(ctx context.Context, runID, inputID string) (runs.In
 }
 
 // Interrupt stops the turn in progress. requestID is the outstanding request the
-// caller saw, if any.
+// caller saw, if any. A screen that changes before the interrupt is written, as
+// a working one may, is read and checked again.
 func (c *Controller) Interrupt(ctx context.Context, runID, requestID string) error {
 	defer c.lock(runID)()
+	ctx = context.WithoutCancel(ctx)
 	if err := c.refresh(ctx, runID); err != nil {
 		return err
 	}
+	for deadline := time.Now().Add(c.opts.TrustTimeout); ; time.Sleep(20 * time.Millisecond) {
+		err := c.interrupt(ctx, runID, requestID)
+		if !errors.Is(err, runs.ErrNotSent) || time.Now().After(deadline) {
+			return err
+		}
+	}
+}
+
+// interrupt makes one attempt on a run whose lock is held.
+func (c *Controller) interrupt(ctx context.Context, runID, requestID string) error {
 	run, err := c.runs.Run(ctx, runID)
 	if err != nil {
 		return err
 	}
 	adapter := c.opts.Adapters[run.Runtime]
-	if adapter == nil || run.State != runs.Ready || c.PendingTrust(runID) != nil {
+	if adapter == nil || run.State != runs.Ready {
 		return ErrStale
+	}
+	term, err := c.bound(ctx, adapter, run)
+	if err != nil {
+		return err
 	}
 	if _, err := c.current(ctx, runID, requestID); err != nil {
 		return err
@@ -690,11 +746,7 @@ func (c *Controller) Interrupt(ctx context.Context, runID, requestID string) err
 	if !slices.Contains([]string{runs.ActivityWorking, runs.ActivityAttention}, activity.State) {
 		return ErrStale
 	}
-	term, err := c.runs.Terminal(ctx, runID)
-	if err != nil {
-		return err
-	}
-	return adapter.Interrupt(context.WithoutCancel(ctx), run, term)
+	return adapter.Interrupt(ctx, run, term)
 }
 
 // Respond delivers one decision on the outstanding request requestID. A second
@@ -713,11 +765,11 @@ func (c *Controller) Respond(ctx context.Context, runID, requestID string, a Ans
 	if adapter == nil || !run.Live() || requestID == "" {
 		return ErrStale
 	}
-	pending, err := c.current(ctx, runID, requestID)
+	term, err := c.bound(ctx, adapter, run)
 	if err != nil {
 		return err
 	}
-	term, err := c.runs.Terminal(ctx, runID)
+	pending, err := c.current(ctx, runID, requestID)
 	if err != nil {
 		return err
 	}

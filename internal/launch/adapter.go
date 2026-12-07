@@ -28,7 +28,8 @@ type Phase string
 const (
 	// Booting is anything unrecognized. Nothing is ever written to it.
 	Booting Phase = "booting"
-	// Trust is a recognized folder trust dialog.
+	// Trust is a recognized folder trust dialog. Never report one as Selector,
+	// which takes interrupts and decisions.
 	Trust Phase = "trust"
 	// Composer accepts a turn, whether or not one is running. It is never a
 	// trust, permission, sign-in or other selector.
@@ -124,11 +125,14 @@ type Adapter interface {
 	// writes only while that frame shows. A paste changes the screen: before
 	// submitting, wait until a new Frame shows a composer holding the text.
 	Submit(ctx context.Context, run runs.Run, term Terminal, text string) error
-	// Interrupt stops the turn in progress, keeping the process.
+	// Interrupt stops the turn in progress, keeping the process. Like Respond,
+	// it is called only on a Composer or Selector frame, and term writes only
+	// while that frame shows. After ErrNotSent it is tried again on a new frame.
 	Interrupt(ctx context.Context, run runs.Run, term Terminal) error
 	// Respond delivers a decision on request, the payload of its event. It must
 	// verify that the dialog it writes to is that request's. Success shows as a
-	// resolved record, not as a nil error.
+	// resolved record, not as a nil error. Reading term.Frame again rebinds the
+	// writes to it, so check what that frame shows.
 	Respond(ctx context.Context, run runs.Run, term Terminal, request json.RawMessage, a Answer) error
 	// End releases what the adapter holds for an ended run.
 	End(ctx context.Context, run runs.Run) error

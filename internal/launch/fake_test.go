@@ -175,6 +175,7 @@ type fakeAdapter struct {
 	fail, respond error
 	// gate, if set, runs once, in the first call of the method gateAt names.
 	gateAt    string
+	gateSkip  int
 	gate      func()
 	ended     int
 	responses int
@@ -191,6 +192,10 @@ func (a *fakeAdapter) Command(_ context.Context, s Start) (runs.Command, error) 
 
 func (a *fakeAdapter) pause(at string) {
 	if gate := a.gate; gate != nil && a.gateAt == at {
+		if a.gateSkip > 0 {
+			a.gateSkip--
+			return
+		}
 		a.gate = nil
 		gate()
 	}

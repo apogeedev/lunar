@@ -70,7 +70,9 @@ func (t *Terminal) readable(height int) string {
 // done, a condition did not hold and nothing was written.
 func (t *Terminal) run(ctx context.Context, stdin string, args ...string) (string, error) {
 	stdout, stderr, err := t.tmux.input(ctx, stdin, t.socket, args...)
-	if err != nil {
+	// done is printed after the write: a later failure, such as tidying up a
+	// pane the write closed, does not undo it.
+	if err != nil && !strings.HasSuffix(stdout, done+"\n") {
 		if noServer(stderr) || strings.Contains(stderr, "can't find pane") || strings.Contains(stderr, "no such pane") {
 			return "", ErrNotSent
 		}
@@ -171,6 +173,11 @@ func (t *Terminal) write(ctx context.Context, command string) error {
 		"set-option -p -u" + target + " " + now + "\n"
 	_, err = t.run(ctx, script, "source-file", "-")
 	return err
+}
+
+// close ends the pane, only while it still shows the last frame read.
+func (t *Terminal) close(ctx context.Context) error {
+	return t.write(ctx, "kill-pane -t "+t.pane.PaneID)
 }
 
 // quoted makes any one line a literal argument in a tmux script.

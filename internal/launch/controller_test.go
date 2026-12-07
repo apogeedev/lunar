@@ -1312,3 +1312,84 @@ func TestScrolledBackPaneStillSettlesSends(t *testing.T) {
 		})
 	}
 }
+
+// The screen may be replaced during either reading that an interrupt makes.
+func TestInterruptNeverReachesAReplacedScreen(t *testing.T) {
+	for name, skip := range map[string]int{"first reading": 0, "last reading": 1} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, "composer")
+			run := f.launch()
+			f.until(run.ID, "delivered", delivered)
+			before := len(f.inputs())
+			f.adapter.gateSkip = skip
+			f.replaceDuringObserve(run.ID, "trust", "TRUST ")
+			if err := f.c.Interrupt(context.Background(), run.ID, ""); !errors.Is(err, ErrStale) {
+				t.Fatalf("interrupt: %v", err)
+			}
+			f.settle()
+			if got := f.inputs()[before:]; len(got) != 0 {
+				t.Fatalf("the trust dialog received %q", got)
+			}
+		})
+	}
+}
+
+// A working turn redraws; the interrupt still gets through, once.
+func TestInterruptFollowsAWorkingScreen(t *testing.T) {
+	f := newFixture(t, "composer")
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	before := len(f.inputs())
+	f.adapter.gateSkip = 1
+	f.replaceDuringObserve(run.ID, "raw:COMPOSER\r\nstill working", "COMPOSER\nstill")
+	if err := f.c.Interrupt(context.Background(), run.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.settle()
+	if got := f.inputs()[before:]; !slices.Equal(got, []string{"Escape"}) {
+		t.Fatalf("inputs %q", got)
+	}
+}
+
+func TestDecisionNeverReachesATrustDialog(t *testing.T) {
+	f := newFixture(t, "composer")
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	record(f.adapter.dir, runs.EventRequest, map[string]string{"id": "r1"}, "")
+	f.settle()
+	f.replaceDuringObserve(run.ID, "trust", "TRUST ")
+	if err := f.c.Respond(context.Background(), run.ID, "r1", Answer{}); !errors.Is(err, ErrStale) || f.adapter.responses != 0 {
+		t.Fatalf("respond: %v, %d responses", err, f.adapter.responses)
+	}
+}
+
+func TestCancelKeepsARunWhoseDialogChanged(t *testing.T) {
+	for _, change := range []string{"other folder", "scrolled back"} {
+		for name, skip := range map[string]int{"first reading": 0, "last reading": 1} {
+			t.Run(change+", "+name, func(t *testing.T) {
+				f := newFixture(t, "trust-yes")
+				ctx := context.Background()
+				run := f.launch()
+				shown := f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil })
+				f.adapter.gateSkip = skip
+				if change == "other folder" {
+					other := t.TempDir()
+					f.replaceDuringObserve(run.ID, "trust:"+other, "TRUST "+other)
+				} else {
+					live := f.view(run.ID).Run
+					f.adapter.gateAt, f.adapter.gate = "observe", func() {
+						if out, err := exec.Command("tmux", "-S", live.Socket, "copy-mode", "-t", live.Pane.PaneID).CombinedOutput(); err != nil {
+							t.Fatalf("copy mode: %v: %s", err, out)
+						}
+					}
+				}
+				if _, err := f.c.CancelLaunch(ctx, run.ID, shown.Trust.ID); !errors.Is(err, ErrStale) {
+					t.Fatalf("cancel: %v", err)
+				}
+				if v := f.view(run.ID); !v.Run.Live() || len(f.inputs()) != 0 {
+					t.Fatalf("run %+v, inputs %q", v.Run, f.inputs())
+				}
+			})
+		}
+	}
+}

@@ -369,6 +369,20 @@ func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneR
 // changes nothing. If either cannot be confirmed gone the run stays live and the
 // error is ErrUncertain.
 func (m *Manager) End(ctx context.Context, id string) (Run, error) {
+	return m.end(ctx, id, nil)
+}
+
+// EndShowing is End, only while the pane still shows the last frame read from
+// term, which the tmux server checks in one step with closing it. Otherwise the
+// run is left as it is and the error wraps ErrNotSent.
+func (m *Manager) EndShowing(ctx context.Context, id string, term *Terminal) (Run, error) {
+	if term.runID != id || term.height == 0 {
+		return Run{}, ErrNotSent
+	}
+	return m.end(ctx, id, term)
+}
+
+func (m *Manager) end(ctx context.Context, id string, term *Terminal) (Run, error) {
 	ctx = context.WithoutCancel(ctx)
 	var run Run
 	err := m.exclusive(func() error {
@@ -384,11 +398,19 @@ func (m *Manager) End(ctx context.Context, id string) (Run, error) {
 		}
 		// An unclaimed pane is left alone: fencing below keeps it from becoming
 		// this run's worker.
-		switch seen, pane := m.observe(ctx, run, m.lister(ctx)); seen {
+		seen, pane := m.observe(ctx, run, m.lister(ctx))
+		if term != nil && seen != present {
+			return ErrNotSent
+		}
+		switch seen {
 		case unclear:
 			return ErrUncertain
 		case present:
-			if err := m.tmux.kill(ctx, run.Socket, run.ID, pane); err != nil {
+			kill := func() error { return m.tmux.kill(ctx, run.Socket, run.ID, pane) }
+			if term != nil {
+				kill = func() error { return term.close(ctx) }
+			}
+			if err := kill(); err != nil {
 				return err
 			}
 			rows, err := m.tmux.panes(ctx, run.Socket)
