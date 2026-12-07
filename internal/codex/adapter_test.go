@@ -55,7 +55,7 @@ func approvalFrame(cursor int) string {
 
 func formFrame(number, cursor int) string {
 	questions := []string{"Which color?", "Which size?"}
-	options := [][]string{{"Red     first", "Blue    second"}, {"Small   first", "Large   second"}}
+	options := [][]string{{"Red                first", "Blue               second"}, {"Small              first", "Large              second"}}
 	last := "answer"
 	if number == 2 {
 		last = "all"
@@ -89,6 +89,8 @@ func TestScreens(t *testing.T) {
 		"stale scrollback": {approvalFrame(0) + "\nsome later output\n", unknown},
 		"stale trust":      {trustFrame + "\n" + composerFrame(placeholder), composerScreen},
 		"shell":            {"$ ls\n› \n", unknown},
+		// Drawn under load before the trust dialog, which then replaces it.
+		"starting composer": {"  >_ OpenAI Codex (v0.174.0)\n\n" + rule + "\n› " + placeholder + "\n" + rule + "\n  ? for shortcuts\n", unknown},
 	} {
 		if got := parse(c.frame).kind; got != c.want {
 			t.Errorf("%s: kind %d, want %d", name, got, c.want)
@@ -237,7 +239,11 @@ func (p *pane) Keys(_ context.Context, keys ...string) error { return p.wrote(st
 func (p *pane) Paste(_ context.Context, text string) error   { return p.wrote("paste:" + text) }
 
 func TestRespondChecksTheDialog(t *testing.T) {
-	a := New(Options{Timeout: 50 * time.Millisecond})
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second), escalate,
+		`{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"c","arguments":"{\"questions\":[{\"question\":\"Which color?\"}]}"}}`)
+	a := New(Options{Home: home, Timeout: 50 * time.Millisecond})
 	form := request{ID: "c", Type: "question", Questions: []question{
 		{Question: "Which color?", Options: []choice{{Label: "Red", Description: "first"}, {Label: "Blue", Description: "second"}}},
 		{Question: "Which size?", Options: []choice{{Label: "Small", Description: "first"}, {Label: "Large", Description: "second"}}},
@@ -245,7 +251,7 @@ func TestRespondChecksTheDialog(t *testing.T) {
 	raw, _ := json.Marshal(form)
 	answer := launch.Answer{Answers: []launch.Reply{{Selected: []string{"Blue"}}, {Selected: []string{"Small"}}}}
 	p := &pane{frames: []string{formFrame(1, 0), formFrame(1, 1), formFrame(2, 0), composerFrame(placeholder)}}
-	if err := a.Respond(context.Background(), runs.Run{}, p, raw, answer); err != nil {
+	if err := a.Respond(context.Background(), run, p, raw, answer); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"Down", "Enter", "Enter"}; !slices.Equal(p.writes, want) {
@@ -266,7 +272,7 @@ func TestRespondChecksTheDialog(t *testing.T) {
 		"trust":              {trustFrame, permission, launch.Answer{Outcome: "allow"}},
 	} {
 		p := &pane{frames: []string{c.frame}}
-		err := a.Respond(context.Background(), runs.Run{}, p, c.request, c.answer)
+		err := a.Respond(context.Background(), run, p, c.request, c.answer)
 		if !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
 			t.Errorf("%s: err %v, wrote %v", name, err, p.writes)
 		}
@@ -329,7 +335,10 @@ func TestCommand(t *testing.T) {
 }
 
 func TestApprovalChangedUnderTheAnswer(t *testing.T) {
-	a := New(Options{Timeout: 50 * time.Millisecond})
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second), escalate)
+	a := New(Options{Home: home, Timeout: 50 * time.Millisecond})
 	raw, _ := json.Marshal(dialogRequest(&state{}, parse(approvalFrame(0)), "c1"))
 	other := func(cursor int) string {
 		return strings.Replace(approvalFrame(cursor), "Entering plan mode", "Deleting everything", 1)
@@ -343,7 +352,7 @@ func TestApprovalChangedUnderTheAnswer(t *testing.T) {
 		"as the cursor moves":  {[]string{approvalFrame(0), approvalFrame(1), other(2)}, "deny", []string{"Down", "Down"}},
 	} {
 		p := &pane{frames: c.frames}
-		err := a.Respond(context.Background(), runs.Run{}, p, raw, launch.Answer{Outcome: c.outcome})
+		err := a.Respond(context.Background(), run, p, raw, launch.Answer{Outcome: c.outcome})
 		if err == nil || !slices.Equal(p.writes, c.writes) {
 			t.Errorf("%s: err %v, wrote %v", name, err, p.writes)
 		}
@@ -427,8 +436,11 @@ func TestQuestionNeedsItsForm(t *testing.T) {
 		}
 	}
 	requests(composerFrame(placeholder), 0, false)
-	different := strings.Replace(strings.Replace(formFrame(1, 0), "Red ", "Redwood ", 1), "Blue ", "Blueberry ", 1)
+	different := strings.Replace(strings.Replace(formFrame(1, 0), "Red    ", "Redwood", 1), "Blue     ", "Blueberry", 1)
 	requests(different, 0, false)
+	// The same words, divided otherwise between label and description.
+	merged := strings.Replace(formFrame(1, 0), "Red                first", "Red first", 1)
+	requests(merged, 0, false)
 	requests(formFrame(1, 0), 1, true)
 	requests("half drawn", 0, false)
 	requests(formFrame(1, 1), 0, true)
@@ -453,5 +465,101 @@ func TestQuestionNeedsItsForm(t *testing.T) {
 	}
 	if !slices.Equal(kinds[len(kinds)-2:], []string{runs.EventRequest, runs.EventResolved}) {
 		t.Fatal(kinds)
+	}
+}
+
+// scripted is a pane that does something at its n-th write, and may refuse one.
+type scripted struct {
+	pane
+	before func(n int) error
+	n      int
+}
+
+func (p *scripted) Keys(ctx context.Context, keys ...string) error {
+	p.n++
+	if err := p.before(p.n); err != nil {
+		return err
+	}
+	return p.pane.Keys(ctx, keys...)
+}
+
+func TestIdenticalDialogOfAnotherCall(t *testing.T) {
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second), escalate)
+	a := New(Options{Home: home, Timeout: 50 * time.Millisecond})
+	raw, _ := json.Marshal(dialogRequest(&state{}, parse(approvalFrame(0)), "c1"))
+	// As the cursor moves, c1 ends and c2 asks the very same.
+	p := &scripted{pane: pane{frames: []string{approvalFrame(0), approvalFrame(1), approvalFrame(2)}}}
+	p.before = func(n int) error {
+		if n == 2 {
+			appendTo(t, path, `{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"\"\""}}`)
+			appendTo(t, path, strings.Replace(escalate, "c1", "c2", 1))
+		}
+		return nil
+	}
+	err := a.Respond(context.Background(), run, p, raw, launch.Answer{Outcome: "deny"})
+	if !errors.Is(err, launch.ErrUnconfirmed) || !slices.Equal(p.writes, []string{"Down", "Down"}) {
+		t.Fatal(err, p.writes)
+	}
+	// Replaced before the first key, nothing is written.
+	again := &pane{frames: []string{approvalFrame(0)}}
+	err = a.Respond(context.Background(), run, again, raw, launch.Answer{Outcome: "allow"})
+	if !errors.Is(err, runs.ErrNotSent) || len(again.writes) != 0 {
+		t.Fatal(err, again.writes)
+	}
+}
+
+func TestCommandMustBeProved(t *testing.T) {
+	frame := func(rows ...string) screen {
+		return parse("  Would you like to run the following command?\n\n  $ " + strings.Join(rows, "\n") +
+			"\n\n› 1. Yes, proceed (y)\n  2. No (esc)\n\n  Press enter to confirm or esc to cancel\n")
+	}
+	long := "echo " + strings.Repeat("a", 185)
+	for _, c := range []struct {
+		command string
+		rows    []string
+		want    bool
+	}{
+		{"printf 'A B'", []string{"printf 'A B'"}, true},
+		{"printf 'AB'", []string{"printf 'A B'"}, false},
+		{"printf 'A  B'", []string{"printf 'A B'"}, false},
+		{"echo one\n  two\n\necho  3\n", []string{"echo one", "    two", "", "  echo  3"}, true},
+		{"echo one\ntwo", []string{"echo one", "    two"}, false},
+		{"echo onetwo", []string{"echo one", "  two"}, false},
+		{"echo one two", []string{"echo one", "  two"}, false},
+		{long + "    tail-word", []string{long, "  tail-word"}, true},
+		{long + "tail-word", []string{long, "  tail-word"}, false},
+		{"echo '" + long + " tail-word'", []string{"echo '" + long, "  tail-word'"}, false},
+		{"a\tb", []string{"ab"}, false},
+	} {
+		if got := proves(frame(c.rows...).commandRows, c.command); got != c.want {
+			t.Errorf("%q shown as %q: %v", c.command, c.rows, got)
+		}
+	}
+}
+
+// A folded kickoff whose Enter is refused by a redraw, as seen under load, or
+// that is slow to show, is still submitted exactly once.
+func TestFoldedKickoffSubmission(t *testing.T) {
+	a := New(Options{Timeout: 50 * time.Millisecond})
+	text := strings.Repeat("x", 2251)
+	empty, folded := composerFrame(placeholder), composerFrame("[Pasted Content 2251 chars]")
+	p := &scripted{pane: pane{frames: []string{empty, folded, empty}}}
+	p.before = func(n int) error {
+		if n < 3 {
+			return runs.ErrNotSent
+		}
+		return nil
+	}
+	if err := a.Submit(context.Background(), runs.Run{}, p, text); err != nil ||
+		!slices.Equal(p.writes, []string{"paste:" + text, "Enter"}) {
+		t.Fatal(err, p.writes)
+	}
+	// Refused throughout, delivery stays unknown: the paste did happen.
+	p = &scripted{pane: pane{frames: []string{empty, folded}}, before: func(int) error { return runs.ErrNotSent }}
+	err := a.Submit(context.Background(), runs.Run{}, p, text)
+	if !errors.Is(err, launch.ErrUnconfirmed) || errors.Is(err, runs.ErrNotSent) {
+		t.Fatal(err)
 	}
 }

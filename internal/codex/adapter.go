@@ -212,7 +212,7 @@ func bind(s *state, sc screen) string {
 		switch {
 		case s.Asking != nil && s.Asking.ID == c.ID:
 		case c.Command != "":
-			if sc.shell && squash(c.Command) == squash(sc.command) {
+			if sc.shell && proves(sc.commandRows, c.Command) {
 				exact = append(exact, c)
 			}
 		case len(c.Files) > 0 && sc.destination != "":
@@ -271,7 +271,11 @@ func dialogRequest(s *state, sc screen, bound string) request {
 	}
 	sum := sha256.Sum256(fmt.Appendf(nil, "%q\n%d\n%s", about, s.Closed, sc.dialog))
 	req := request{ID: fmt.Sprintf("dialog-%x", sum[:12]), Type: "selection", Title: sc.title, Command: sc.command,
-		Dialog: fingerprint(sc)}
+		Dialog: fingerprint(sc), Call: bound, Items: s.Items}
+	// The user decides on the command as asked, not as it was wrapped.
+	if i := slices.IndexFunc(s.Calls, func(c call) bool { return c.ID == bound }); i >= 0 && s.Calls[i].Command != "" {
+		req.Command = s.Calls[i].Command
+	}
 	if sc.kind == approvalScreen {
 		req.Type = "permission"
 		if sc.reason != "" {
@@ -293,17 +297,108 @@ func shows(sc screen, req request) int {
 	}
 	q := req.Questions[i]
 	extra := len(sc.options) - len(q.Options)
-	if squash(q.Question) != squash(sc.question) || extra < 0 || extra > 1 ||
-		extra == 1 && !strings.HasPrefix(sc.options[len(q.Options)].text, "None of the above") {
+	if squash(q.Question) != squash(sc.question) || extra < 0 || extra > 1 {
 		return -1
 	}
+	// Descriptions share one column, which sets them apart from the labels.
+	column := 0
 	for j, o := range q.Options {
-		// A row reads as the label and its description, and nothing else.
-		if squash(sc.options[j].text) != squash(o.Label+o.Description) {
+		if !reads(sc.options[j], o, &column) {
 			return -1
 		}
 	}
+	if extra == 1 && !reads(sc.options[len(q.Options)], choice{"None of the above", "Optionally, add details in notes (tab)"}, &column) {
+		return -1
+	}
 	return i
+}
+
+// reads reports whether the row shows exactly this option: the whole label on
+// its first line, then the description set apart in the column all of them
+// share, where it also wraps. A label that wraps cannot be told from its
+// description and is not accepted.
+func reads(row option, want choice, column *int) bool {
+	after, ok := strings.CutPrefix(row.first, want.Label)
+	if !ok || strings.Contains(want.Label, "  ") {
+		return false
+	}
+	if want.Description == "" {
+		return after == "" && len(row.rest) == 0
+	}
+	shown := strings.TrimLeft(after, " ")
+	gap := len(after) - len(shown)
+	at := row.column + utf8.RuneCountInString(want.Label) + gap
+	if gap < 2 || *column != 0 && at != *column {
+		return false
+	}
+	*column = at
+	words := strings.Fields(shown)
+	for _, r := range row.rest {
+		if len(r)-len(strings.TrimLeft(r, " ")) != at {
+			return false
+		}
+		words = append(words, strings.Fields(r)...)
+	}
+	return slices.Equal(words, strings.Fields(want.Description))
+}
+
+// commandWidth is how many characters of a command Codex puts on a row of the
+// run's 200 column pane, the "$ " of the first one included.
+const commandWidth = 196
+
+// proves reports whether the rows of an approval can only be read as command.
+// Within a row every character counts. Between rows the command has a line
+// break, or spaces that separate words outside any quoting where the next word
+// did not fit. Codex drops tabs and splits long words, so neither is proof.
+func proves(rows []string, command string) bool {
+	command = strings.TrimRight(command, " \n")
+	if len(rows) == 0 || strings.ContainsFunc(command, func(r rune) bool { return r < ' ' && r != '\n' }) {
+		return false
+	}
+	rest, ok := strings.CutPrefix(command, rows[0])
+	for i := 1; ok && i < len(rows); i++ {
+		next := strings.TrimLeft(rest, " ")
+		if after, broke := strings.CutPrefix(next, "\n"); broke {
+			rest, ok = strings.CutPrefix(after, rows[i])
+			continue
+		}
+		width := utf8.RuneCountInString(rows[i-1])
+		if i == 1 {
+			width += len("$ ")
+		}
+		word, _, _ := strings.Cut(rows[i], " ")
+		if len(next) == len(rest) || width+1+utf8.RuneCountInString(word) <= commandWidth ||
+			!unquoted(command[:len(command)-len(rest)]) {
+			return false
+		}
+		rest, ok = strings.CutPrefix(next, rows[i])
+	}
+	return ok && strings.TrimLeft(rest, " ") == ""
+}
+
+// unquoted reports whether a space after this much of a shell command surely
+// only separates words. Anything that would take a shell parser to tell is not.
+func unquoted(before string) bool {
+	for _, unsure := range []string{"#", "<<", "`", "$'"} {
+		if strings.Contains(before, unsure) {
+			return false
+		}
+	}
+	var quote rune
+	escaped := false
+	for _, r := range before {
+		switch {
+		case escaped:
+			escaped = false
+		case r == '\\' && quote != '\'':
+			escaped = true
+		case quote == 0 && (r == '\'' || r == '"'):
+			quote = r
+		case r == quote:
+			quote = 0
+		}
+	}
+	return quote == 0 && !escaped
 }
 
 // await reads the screen until ok accepts it, binding later writes to it.
@@ -356,12 +451,23 @@ func (a *Adapter) Submit(ctx context.Context, _ runs.Run, term launch.Terminal, 
 	if err := term.Paste(ctx, paste); err != nil {
 		return err
 	}
-	if _, err := a.await(ctx, term, func(sc screen) bool {
-		return sc.kind == composerScreen && holds(sc.input, paste)
-	}); err != nil {
-		return fmt.Errorf("pasted text did not show: %w", err)
+	// A long paste can take a busy Codex a while to draw, and a redraw between
+	// reading the screen and pressing Enter has the press refused. Nothing was
+	// written then, so the screen is read again.
+	for deadline := time.Now().Add(5 * a.opts.Timeout); ; time.Sleep(20 * time.Millisecond) {
+		frame, err := term.Frame(ctx)
+		if err != nil && !errors.Is(err, runs.ErrNotSent) {
+			return fmt.Errorf("read pasted text: %w", err)
+		}
+		if sc := parse(frame); err == nil && sc.kind == composerScreen && holds(sc.input, paste) {
+			if err = term.Keys(ctx, "Enter"); !errors.Is(err, runs.ErrNotSent) {
+				return err
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("pasted text was not submitted: %w", launch.ErrUnconfirmed)
+		}
 	}
-	return written(term.Keys(ctx, "Enter"))
 }
 
 // written hides ErrNotSent once something has reached the runtime.
@@ -380,7 +486,7 @@ func (a *Adapter) Interrupt(ctx context.Context, _ runs.Run, term launch.Termina
 }
 
 // Respond implements launch.Adapter.
-func (a *Adapter) Respond(ctx context.Context, _ runs.Run, term launch.Terminal, raw json.RawMessage, answer launch.Answer) error {
+func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Terminal, raw json.RawMessage, answer launch.Answer) error {
 	var req request
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return errors.Join(err, runs.ErrNotSent)
@@ -391,11 +497,12 @@ func (a *Adapter) Respond(ctx context.Context, _ runs.Run, term launch.Terminal,
 	}
 	sc := parse(frame)
 	if req.Type == "question" {
-		return a.answer(ctx, term, sc, req, answer)
+		return a.answer(ctx, run, term, sc, req, answer)
 	}
-	// Which call it is about only the cursor knows; the controller has just
-	// matched that, so all the dialog says is what is checked here.
-	if sc.kind != approvalScreen && sc.kind != selectionScreen || !sameDialog(sc, req) {
+	// A later call can show the very same dialog, so the rollout is asked again
+	// with every screen what it is about.
+	same := func(sc screen) bool { return sameDialog(sc, req) && a.live(run, req, sc) }
+	if sc.kind != approvalScreen && sc.kind != selectionScreen || !same(sc) {
 		return fmt.Errorf("another dialog is showing: %w", runs.ErrNotSent)
 	}
 	target := -1
@@ -411,7 +518,7 @@ func (a *Adapter) Respond(ctx context.Context, _ runs.Run, term launch.Terminal,
 		return fmt.Errorf("no such choice: %w", runs.ErrNotSent)
 	}
 	wrote := false
-	if _, err := a.highlight(ctx, term, sc, target, &wrote, func(sc screen) bool { return sameDialog(sc, req) }); err != nil {
+	if _, err := a.highlight(ctx, term, sc, target, &wrote, same); err != nil {
 		return err
 	}
 	return after(wrote, term.Keys(ctx, "Enter"))
@@ -422,6 +529,30 @@ func after(wrote bool, err error) error {
 		return written(err)
 	}
 	return err
+}
+
+// live reports whether the run's rollout, read anew, still has what req is
+// about: its question open, its call the one the dialog binds to, or for a
+// selection no result since. It must be asked after sc was read.
+func (a *Adapter) live(run runs.Run, req request, sc screen) bool {
+	home, err := a.home()
+	if err != nil {
+		return false
+	}
+	s := state{Bound: req.Call, Fingerprint: req.Dialog}
+	if s.Path, s.Session, err = find(home, run); err != nil || s.Path == "" {
+		return false
+	}
+	if (&recorder{state: &s}).read() != nil {
+		return false
+	}
+	switch req.Type {
+	case "question":
+		return s.Asking != nil && s.Asking.ID == req.ID
+	case "permission":
+		return req.Call != "" && bind(&s, sc) == req.Call
+	}
+	return s.Items == req.Items
 }
 
 func sameDialog(sc screen, req request) bool {
@@ -450,11 +581,11 @@ func (a *Adapter) highlight(ctx context.Context, term launch.Terminal, sc screen
 }
 
 // answer fills in a request_user_input form, a question at a time.
-func (a *Adapter) answer(ctx context.Context, term launch.Terminal, sc screen, req request, answer launch.Answer) error {
+func (a *Adapter) answer(ctx context.Context, run runs.Run, term launch.Terminal, sc screen, req request, answer launch.Answer) error {
 	if len(answer.Answers) != len(req.Questions) {
 		return fmt.Errorf("each question needs an answer: %w", runs.ErrNotSent)
 	}
-	if shows(sc, req) != 0 || sc.notes {
+	if shows(sc, req) != 0 || sc.notes || !a.live(run, req, sc) {
 		return fmt.Errorf("the first question is not showing: %w", runs.ErrNotSent)
 	}
 	// Everything is checked before the first key.
@@ -479,7 +610,7 @@ func (a *Adapter) answer(ctx context.Context, term launch.Terminal, sc screen, r
 	}
 	wrote := false
 	for i, reply := range answer.Answers {
-		on := func(sc screen) bool { return shows(sc, req) == i }
+		on := func(sc screen) bool { return shows(sc, req) == i && a.live(run, req, sc) }
 		if i > 0 {
 			var err error
 			if sc, err = a.await(ctx, term, on); err != nil {

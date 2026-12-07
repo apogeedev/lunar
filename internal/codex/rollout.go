@@ -101,6 +101,10 @@ type request struct {
 	Options   []choice   `json:"options,omitempty"`
 	// Dialog fingerprints all that an approval or selection says.
 	Dialog string `json:"dialog,omitempty"`
+	// Call is the tool call an approval is about, and Items the results
+	// recorded when a dialog appeared.
+	Call  string `json:"call,omitempty"`
+	Items int    `json:"items,omitempty"`
 }
 
 // call is a tool call without an output yet, with what an approval can show of

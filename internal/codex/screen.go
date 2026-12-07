@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // The screens of the Codex TUI, as measured on 0.174.0. A dialog counts only
@@ -27,6 +28,11 @@ const (
 type option struct {
 	text        string
 	highlighted bool
+	// first is the text of the numbered row itself, starting in column, and
+	// rest the rows it wraps onto, as they read.
+	first  string
+	column int
+	rest   []string
 }
 
 type screen struct {
@@ -44,10 +50,11 @@ type screen struct {
 	notes         bool   // question: the notes box is open
 	input         string // composer and notes: what has been typed
 
-	title, reason, command string // approval and selection
-	shell                  bool   // approval: command is a shell command, all of it as shown
-	destination            string // approval: the file an edit goes to
-	dialog                 string // approval and selection: all it says, without the cursor
+	title, reason, command string   // approval and selection
+	shell                  bool     // approval: command is a shell command, all of it as shown
+	commandRows            []string // approval: the rows of a shell command, indentation kept
+	destination            string   // approval: the file an edit goes to
+	dialog                 string   // approval and selection: all it says, without the cursor
 }
 
 const (
@@ -117,12 +124,13 @@ func (s *screen) numbered(end int) int {
 		i--
 	}
 	var found []option
-	var wrapped []string
+	var wrapped, raw []string
 	marked, last := 0, 0
 	for ; i >= 0 && s.rows[i] != ""; i-- {
 		m := optionRow.FindStringSubmatch(s.rows[i])
 		if m == nil {
 			wrapped = append([]string{strings.TrimSpace(s.rows[i])}, wrapped...)
+			raw = append([]string{s.rows[i]}, raw...)
 			continue
 		}
 		n, _ := strconv.Atoi(m[2])
@@ -130,11 +138,12 @@ func (s *screen) numbered(end int) int {
 			return -1
 		}
 		last = n
-		o := option{text: strings.Join(append([]string{m[3]}, wrapped...), " "), highlighted: m[1] != ""}
+		o := option{text: strings.Join(append([]string{m[3]}, wrapped...), " "), highlighted: m[1] != "",
+			first: m[3], column: utf8.RuneCountInString(s.rows[i][:len(s.rows[i])-len(m[3])]), rest: raw}
 		if o.highlighted {
 			marked, s.row = marked+1, i
 		}
-		found, wrapped = append([]option{o}, found...), nil
+		found, wrapped, raw = append([]option{o}, found...), nil, nil
 		if n == 1 {
 			break
 		}
@@ -233,13 +242,23 @@ func (s *screen) selector() {
 		s.kind, s.title = approvalScreen, strings.TrimSpace(s.rows[head])
 		var reason, command []string
 		inReason := false
+		gutter := ""
 		for _, r := range s.rows[head+1 : first] {
 			t := strings.TrimSpace(r)
 			switch {
 			case s.shell:
 				// Everything down to the options is the command, blank rows too.
 				command = append(command, t)
+				row, ok := strings.CutPrefix(r, gutter)
+				if !ok && t != "" {
+					row = t
+					s.commandRows = nil
+					gutter = "\x00"
+				}
+				s.commandRows = append(s.commandRows, row)
 			case strings.HasPrefix(t, "$ "):
+				gutter = r[:len(r)-len(strings.TrimLeft(r, " "))]
+				s.commandRows = []string{strings.TrimPrefix(t, "$ ")}
 				command, s.shell, inReason = append(command, strings.TrimPrefix(t, "$ ")), true, false
 			case strings.HasPrefix(t, "Reason: "):
 				reason, inReason = append(reason, strings.TrimPrefix(t, "Reason: ")), true
@@ -251,6 +270,9 @@ func (s *screen) selector() {
 			case inReason:
 				reason = append(reason, t)
 			}
+		}
+		for n := len(s.commandRows); n > 0 && strings.TrimSpace(s.commandRows[n-1]) == ""; n-- {
+			s.commandRows = s.commandRows[:n-1]
 		}
 		s.reason = strings.Join(reason, " ")
 		s.command = strings.TrimSpace(strings.Join(command, "\n"))
@@ -274,7 +296,8 @@ func (s *screen) selector() {
 }
 
 // composer recognizes the input box: text between two rules above the status
-// line, at the bottom of the screen.
+// line, at the bottom of the screen. While it starts, Codex can draw a box with
+// no status line before asking to trust the folder; that one is not ready.
 func (s *screen) composer() {
 	var rules []int
 	below := 0
@@ -287,6 +310,9 @@ func (s *screen) composer() {
 		}
 	}
 	if len(rules) != 2 || below > 4 || rules[0]-rules[1] < 2 || !strings.HasPrefix(s.rows[rules[1]+1], cursorMark) {
+		return
+	}
+	if below == 1 && strings.TrimSpace(s.rows[len(s.rows)-1]) == "? for shortcuts" {
 		return
 	}
 	s.kind, s.input = composerScreen, typed(s.rows[rules[1]+1:rules[0]])
