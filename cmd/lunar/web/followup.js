@@ -43,6 +43,13 @@ export function accepted(draft, id) {
   return { ...draft, attempt: null, text: draft.text === draft.attempt.text ? "" : draft.text };
 }
 
+// Lunar refused the input `id`: its text goes back to the composer, ahead of
+// anything typed since it was first sent.
+export function rejected(draft, id) {
+  if (draft.attempt?.id !== id) return draft;
+  return { ...draft, attempt: null, text: restore(draft.text, draft.attempt.text) };
+}
+
 // Brings a draft up to what the run's interaction view shows, which may settle
 // a send whose answer was lost.
 export const reconcile = (draft, view) => view.queue ? accepted(draft, view.queue.id) : draft;

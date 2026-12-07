@@ -145,6 +145,25 @@ try {
   await queued.getByRole("button", { name: "Cancel and edit" }).click();
   await value("keep me");
 
+  step("A retry that is refused");
+  for (const [i, draft] of ["typed since", ""].entries()) {
+    await page.route("**/queue", (route) => route.abort());
+    await type("do not lose me");
+    await box.press("Enter");
+    await until(() => doubt.isVisible());
+    await box.fill(draft);
+    seed("append", one, [["request", { id: `r${i}`, type: "permission", title: "Run it?" }]]);
+    await until(async () => (await view(one)).request?.id === `r${i}`);
+    await page.unroute("**/queue");
+    await page.locator(".retry-send").click();
+    check(`keeps its text beside ${draft ? "an edited" : "a cleared"} draft`,
+      await value(draft ? `do not lose me\n\n${draft}` : "do not lose me") && await until(() => doubt.isHidden()) && await noQueue());
+    seed("append", one, [["resolved", { id: `r${i}` }]]);
+    await until(async () => !(await view(one)).request);
+    await page.waitForTimeout(1500); // for the page to read that too
+    await box.fill("");
+  }
+
   step("An unconfirmed send that was delivered is not queued again");
   const ids = [];
   await page.route("**/interaction", (route) => route.abort());
@@ -264,16 +283,33 @@ try {
   await context.route("**/inputs/*", offline);
   await queued.getByRole("button", { name: "Cancel and edit" }).click();
   await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
-  const [child] = await Promise.all([context.waitForEvent("page"), page.evaluate(() => { window.open(location.href); })]);
-  child.on("pageerror", (e) => errors.push(String(e)));
-  const childBox = child.locator(".composer textarea");
-  await childBox.waitFor();
-  await child.waitForTimeout(2000); // past the wait for the original's lock
-  await context.unroute("**/inputs/*", offline);
-  await value("withdraw me once");
-  await child.waitForTimeout(2500);
-  check("only the original takes the text back", (await box.inputValue()) === "withdraw me once" && (await childBox.inputValue()) === "");
-  await child.close();
+  const copy = async () => {
+    const [child] = await Promise.all([context.waitForEvent("page"), page.evaluate(() => { window.open(location.href); })]);
+    child.on("pageerror", (e) => errors.push(String(e)));
+    await child.locator(".composer textarea").waitFor();
+    return child;
+  };
+  // The copy is up first, either way; the second time the original is also
+  // reloading while the copy could take over.
+  for (const reloads of [false, true]) {
+    if (reloads) {
+      await box.press("Enter");
+      await queuedText("withdraw me once");
+      await context.route("**/inputs/*", offline);
+      await queued.getByRole("button", { name: "Cancel and edit" }).click();
+      await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
+    }
+    const child = await copy();
+    const childBox = child.locator(".composer textarea");
+    if (reloads) await page.reload();
+    await child.waitForTimeout(2000);
+    await context.unroute("**/inputs/*", offline);
+    await value("withdraw me once");
+    await child.waitForTimeout(2500);
+    check(`only the original takes the text back${reloads ? " after reloading beside its copy" : ""}`,
+      (await box.inputValue()) === "withdraw me once" && (await childBox.inputValue()) === "");
+    await child.close();
+  }
   await box.press("Enter");
   await queuedText("withdraw me once");
   await context.route("**/inputs/*", offline);

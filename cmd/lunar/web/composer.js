@@ -5,7 +5,7 @@ import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from
 import { button, el } from "./dom.js";
 import {
   accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, isEmpty, maySend,
-  reconcile, refused, turnActive,
+  reconcile, refused, rejected, turnActive,
 } from "./followup.js";
 
 const LIVE_MS = 1000;
@@ -43,35 +43,34 @@ const change = (run, edit) => saveDraft(run, edit(loadDraft(run)));
 
 // A tab opened from this one, or duplicated, starts with a copy of its storage.
 // The pending withdrawals stay with the original, so their text comes back once.
-// A tab is told apart by a lock its document holds for as long as it lives.
-const TAB_KEY = "lunar.tab";
+// A document marks the storage only as it goes away, for its successor in the
+// same tab; a copy taken while it is open has no mark.
+const HANDOVER = "lunar.handover";
 
-// Waits a moment, as a reload may ask before the old document has let go.
-const holdTab = (tab) => new Promise((resolve) => {
-  navigator.locks.request(`${TAB_KEY}.${tab}`, { signal: AbortSignal.timeout(1000) }, () => {
-    resolve(true);
-    return new Promise(() => {});
-  }).catch(() => resolve(false));
-});
-
-async function claimTab() {
+function claimDrafts() {
   try {
-    const stored = sessionStorage.getItem(TAB_KEY);
-    if (stored && await holdTab(stored)) return;
-    if (stored) {
-      for (const name of Object.keys(sessionStorage).filter((name) => name.startsWith(key("")))) {
-        change(name.slice(key("").length), (draft) => ({ ...draft, cancels: [] }));
-      }
+    // A discarded tab leaves no mark, but is still itself.
+    const own = sessionStorage.getItem(HANDOVER) || document.wasDiscarded;
+    sessionStorage.removeItem(HANDOVER);
+    if (own) return;
+    for (const name of Object.keys(sessionStorage).filter((name) => name.startsWith(key("")))) {
+      change(name.slice(key("").length), (draft) => ({ ...draft, cancels: [] }));
     }
-    const tab = crypto.randomUUID();
-    sessionStorage.setItem(TAB_KEY, tab);
-    await holdTab(tab);
   } catch (error) {
     console.warn(error);
   }
 }
 
-const claimed = claimTab();
+claimDrafts();
+addEventListener("pagehide", () => {
+  try {
+    sessionStorage.setItem(HANDOVER, "1");
+  } catch (error) {
+    console.warn(error);
+  }
+});
+// Back from the page cache, the mark has no successor to reach: take it back.
+addEventListener("pageshow", (event) => { if (event.persisted) claimDrafts(); });
 
 const CANCEL_UNCONFIRMED = "Couldn’t confirm the cancel. Lunar will keep trying, and the text returns here once it succeeds.";
 
@@ -206,8 +205,6 @@ export function composer(first, { activity, ended }) {
 
   async function poll() {
     clearTimeout(timer);
-    await claimed; // nothing is withdrawn on inherited say-so
-    if (closed) return;
     if (!busy) {
       try {
         for (const cancel of loadDraft(id).cancels) await settle(cancel);
@@ -248,7 +245,7 @@ export function composer(first, { activity, ended }) {
     } catch (error) {
       console.warn(error);
       if (!refused(error)) return; // the draft keeps the attempt, and says so
-      change(id, (draft) => ({ ...draft, attempt: null }));
+      change(id, (draft) => rejected(draft, attempt.id));
       say(SEND_REFUSED[error.code] ?? "Lunar refused that message. Your text is kept.");
     }
   }

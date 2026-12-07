@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, maySend, reconcile, refused, restore } from "../../cmd/lunar/web/followup.js";
+import { accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, maySend, reconcile, refused, rejected, restore } from "../../cmd/lunar/web/followup.js";
 
 const draft = (more) => ({ ...emptyDraft, ...more });
 const attempt = { id: "a", text: "hello" };
@@ -21,6 +21,14 @@ test("a send that Lunar holds is cleared, keeping what was typed since", () => {
   assert.deepEqual(reconcile(draft({ text: "hello", attempt }), { queue: { id: "a", state: "delivered" } }), emptyDraft);
   const other = draft({ text: "hello", attempt });
   assert.equal(reconcile(other, { queue: { id: "z", state: "queued" } }), other);
+});
+
+test("a refused send gives its text back beside what was typed since", () => {
+  assert.deepEqual(rejected(draft({ text: "hello", attempt }), "a"), draft({ text: "hello" }));
+  assert.deepEqual(rejected(draft({ attempt }), "a"), draft({ text: "hello" }));
+  assert.deepEqual(rejected(draft({ text: "more", attempt }), "a"), draft({ text: "hello\n\nmore" }));
+  const other = draft({ text: "more", attempt });
+  assert.equal(rejected(other, "z"), other);
 });
 
 test("each withdrawal is kept until answered, and answered once", () => {
