@@ -885,6 +885,50 @@ func TestReplacementPermissionOwnership(t *testing.T) {
 	}
 }
 
+// The replacement is recorded before its permission hook arrives, in the
+// transcript or, for a subagent, by the hook ahead of the call.
+func TestTranscriptFirstPermissionReplacement(t *testing.T) {
+	input := map[string]string{"command": "printf 'a\nb'"}
+	other := map[string]string{"command": "printf 'a \nb'"}
+	dialog := permissionScreen(input["command"], 0, "Yes", "No")
+	for _, c := range []struct{ subagent, observed, moving bool }{
+		{false, false, false}, {false, false, true}, {false, true, false}, {false, true, true},
+		{true, false, false}, {true, false, true}, {true, true, false}, {true, true, true},
+	} {
+		observed, moving := c.observed, c.moving
+		r := newRig(t)
+		first := r.ask("p1", input)
+		replace := func() {
+			if c.subagent {
+				r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": other, "tool_use_id": "p2", "agent_id": "b"})
+			} else {
+				r.use("p2", "Bash", other)
+			}
+			if observed {
+				if got := r.observe(dialog).SelectorRequestID; got != "" {
+					t.Error("owner:", got)
+				}
+			}
+		}
+		p := &pane{frame: dialog}
+		var want []string
+		if moving {
+			want = []string{"Up"}
+			p.frame = permissionScreen(input["command"], 1, "Yes", "No")
+			p.react = func(p *pane, _ string) {
+				p.frame = dialog
+				replace()
+			}
+		} else {
+			replace()
+		}
+		err := r.a.Respond(context.Background(), r.run, p, first, launch.Answer{Outcome: "Yes"})
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || !slices.Equal(p.got, want) {
+			t.Error(c, err, p.got)
+		}
+	}
+}
+
 func TestPlanResultMustConfirmDecision(t *testing.T) {
 	for name, tc := range map[string]struct {
 		outcome string

@@ -43,6 +43,8 @@ type call struct {
 	Asked bool `json:"asked,omitempty"`
 	// Shown holds the options last recorded with a permission request.
 	Shown []string `json:"shown,omitempty"`
+	// Listed means the transcript holds the call.
+	Listed bool `json:"listed,omitempty"`
 	// Temporary means ID stands in until the tool-use ID is known.
 	Temporary bool `json:"temporary,omitempty"`
 }
@@ -541,17 +543,27 @@ func (o *observation) owner(s screen) string {
 	return ""
 }
 
+// competes reports whether the call at i may be the one on screen in place of
+// the asked call at owner: it was asked about too, the transcript holds it, or it
+// was recorded later and its own hook may still be on the way.
+func competes(calls []*call, i, owner int) bool {
+	c := calls[i]
+	return c.Name != askTool && c.Name != planTool && (c.Asked || c.Listed || i > owner)
+}
+
 // permissionOwner is the one waiting call a permission dialog shows. When another
 // could be drawn the same, nothing says which it asks about, and none is offered.
 func (o *observation) permissionOwner(s screen) string {
 	var found, possible []*call
-	for _, c := range o.st.Calls {
-		if !c.Asked || c.Name == askTool || c.Name == planTool || !mayShow(s, c, o.run.Spec.Cwd) {
-			continue
+	owner := 0
+	for i, c := range o.st.Calls {
+		if c.Asked && c.Name != askTool && c.Name != planTool && shows(s, c, o.run.Spec.Cwd) {
+			found, owner = append(found, c), i
 		}
-		possible = append(possible, c)
-		if shows(s, c, o.run.Spec.Cwd) {
-			found = append(found, c)
+	}
+	for i, c := range o.st.Calls {
+		if competes(o.st.Calls, i, owner) && mayShow(s, c, o.run.Spec.Cwd) {
+			possible = append(possible, c)
 		}
 	}
 	if len(found) == 0 {
@@ -571,18 +583,19 @@ func (o *observation) permissionOwner(s screen) string {
 	return c.ID
 }
 
-// waiting is what Respond knows of the permissions asked for: the calls without
-// a result, and the hook files that had been seen.
+// waiting is what Respond knows of permissions: the calls without a result,
+// asked about or not, and how far the transcript and hooks had been read.
 type waiting struct {
-	Calls []*call  `json:"calls"`
-	Hooks []string `json:"hooks"`
+	Calls  []*call  `json:"calls"`
+	Hooks  []string `json:"hooks"`
+	Offset int64    `json:"offset"`
 }
 
 func (o *observation) noteWaiting() error {
-	now := waiting{Hooks: o.hooks}
+	now := waiting{Hooks: o.hooks, Offset: o.st.Offset}
 	for _, c := range o.st.Calls {
-		if c.Asked && c.Name != askTool && c.Name != planTool {
-			now.Calls = append(now.Calls, &call{ID: c.ID, Name: c.Name, Input: c.Input})
+		if c.Name != askTool && c.Name != planTool {
+			now.Calls = append(now.Calls, &call{ID: c.ID, Name: c.Name, Input: c.Input, Asked: c.Asked, Listed: c.Listed})
 		}
 	}
 	b, err := json.Marshal(now)
@@ -723,17 +736,9 @@ func (a *Adapter) canonical(run runs.Run, id string) (real string, sole bool) {
 		if err != nil && !errors.Is(err, fs.ErrNotExist) || int64(len(b)) < from.Offset {
 			return "", false
 		}
-		for line := range bytes.Lines(b[from.Offset:]) {
-			var e entry
-			var blocks []block
-			if json.Unmarshal(line, &e) != nil || e.Sidechain || e.Type != "assistant" ||
-				json.Unmarshal(e.Message.Content, &blocks) != nil {
-				continue
-			}
-			for _, b := range blocks {
-				if b.Type == "tool_use" && same(b.Name, b.Input) {
-					found(b.ID)
-				}
+		for _, b := range toolUses(b[from.Offset:]) {
+			if same(b.Name, b.Input) {
+				found(b.ID)
 			}
 		}
 	}
@@ -748,6 +753,24 @@ func (a *Adapter) canonical(run runs.Run, id string) (real string, sole bool) {
 		}
 	}
 	return real, sole && !asked
+}
+
+// toolUses returns the session's tool calls in lines of its transcript.
+func toolUses(b []byte) (out []block) {
+	for line := range bytes.Lines(b) {
+		var e entry
+		var blocks []block
+		if json.Unmarshal(line, &e) != nil || e.Sidechain || e.Type != "assistant" ||
+			json.Unmarshal(e.Message.Content, &blocks) != nil {
+			continue
+		}
+		for _, b := range blocks {
+			if b.Type == "tool_use" {
+				out = append(out, b)
+			}
+		}
+	}
+	return out
 }
 
 // transcriptPath finds the session's transcript, as hooks name it or by ID.
@@ -874,6 +897,9 @@ func (o *observation) entry(e entry, sent []json.RawMessage) {
 			said = append(said, "[image]")
 		case "tool_use":
 			o.called(b.ID, "", b.Name, b.Input)
+			if c := o.st.find(b.ID); c != nil {
+				c.Listed = true
+			}
 			if b.Name != askTool && b.Name != planTool {
 				o.emit("call:"+b.ID, "tool_call", map[string]any{"id": b.ID, "name": b.Name, "input": b.Input})
 			}

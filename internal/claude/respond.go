@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"slices"
 	"strings"
@@ -317,15 +318,33 @@ func (a *Adapter) owns(run runs.Run, id string, s screen) bool {
 	real, sole := a.canonical(run, id)
 	self := func(other string) bool { return other == id || real != "" && other == real }
 	cwd := run.Spec.Cwd
-	if !sole || !slices.ContainsFunc(now.Calls, func(c *call) bool { return self(c.ID) && shows(s, c, cwd) }) {
+	owner := slices.IndexFunc(now.Calls, func(c *call) bool { return self(c.ID) && c.Asked && shows(s, c, cwd) })
+	if !sole || owner < 0 {
 		return false
 	}
-	if slices.ContainsFunc(now.Calls, func(c *call) bool { return !self(c.ID) && mayShow(s, c, cwd) && !a.resulted(run, c.ID) }) {
-		return false
+	for i, c := range now.Calls {
+		if !self(c.ID) && competes(now.Calls, i, owner) && mayShow(s, c, cwd) && !a.resulted(run, c.ID) {
+			return false
+		}
 	}
-	// Hooks not observed yet may tell of the call now on screen.
+	// The transcript and hooks not observed yet may tell of the call now on
+	// screen.
 	hooks, err := a.readHooks(run)
-	return err == nil && !slices.ContainsFunc(hooks, func(h hookFile) bool {
+	if err != nil {
+		return false
+	}
+	if path := a.transcriptPath(run, hooks); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) || int64(len(b)) < now.Offset {
+			return false
+		}
+		if slices.ContainsFunc(toolUses(b[now.Offset:]), func(u block) bool {
+			return !self(u.ID) && mayShow(s, &call{Name: u.Name, Input: u.Input}, cwd) && !a.resulted(run, u.ID)
+		}) {
+			return false
+		}
+	}
+	return !slices.ContainsFunc(hooks, func(h hookFile) bool {
 		return (h.Event == "PreToolUse" || h.Event == "PermissionRequest") && !slices.Contains(now.Hooks, h.file) &&
 			!self(h.ToolUseID) && mayShow(s, &call{Name: h.Tool, Input: h.Input}, cwd)
 	})
