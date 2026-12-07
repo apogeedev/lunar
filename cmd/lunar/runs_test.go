@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"lunar/internal/launch"
 	"lunar/internal/runs"
 )
 
@@ -36,7 +37,9 @@ func TestRunAPI(t *testing.T) {
 	ctx := context.Background()
 	agents := testRuns(t)
 	mux := http.NewServeMux()
-	registerRuns(mux, "token", agents)
+	control := launch.New(agents, nil, launch.Options{})
+	registerRuns(mux, "token", agents, control)
+	registerInteraction(mux, "token", control)
 	do := func(method, path, token string, status int, contains string) {
 		t.Helper()
 		req := httptest.NewRequest(method, "http://127.0.0.1"+path, nil)
@@ -68,6 +71,13 @@ func TestRunAPI(t *testing.T) {
 	do("GET", "/api/runs/"+run.ID+"/events?after=0", "token", http.StatusOK, `"payload":{"t":1}`)
 	do("GET", "/api/runs/"+run.ID+"/events?after=1", "token", http.StatusOK, `{"events":[]}`)
 	do("GET", "/api/runs/"+run.ID+"/events?after=x", "token", http.StatusBadRequest, "invalid")
+	for _, route := range [][2]string{{"POST", "/api/cards/c/run"}, {"GET", "/api/runs/x/interaction"},
+		{"POST", "/api/runs/x/trust"}, {"PUT", "/api/runs/x/queue"}, {"DELETE", "/api/runs/x/inputs/i"},
+		{"POST", "/api/runs/x/interrupt"}, {"POST", "/api/runs/x/requests/r"}} {
+		do(route[0], route[1], "wrong", http.StatusForbidden, "no_session")
+	}
+	do("GET", "/api/runs/"+run.ID+"/interaction", "token", http.StatusOK, `"kickoff":null`)
+	do("GET", "/api/runs/other/interaction", "token", http.StatusNotFound, "run_not_found")
 	do("GET", "/api/runs/other/events", "token", http.StatusNotFound, "run_not_found")
 	do("POST", "/api/runs/other/end", "token", http.StatusNotFound, "run_not_found")
 	do("POST", "/api/runs/"+run.ID+"/end", "token", http.StatusOK, `"endReason":"stopped"`)

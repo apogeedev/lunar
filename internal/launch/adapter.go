@@ -1,0 +1,121 @@
+// Package launch is the controller every runtime shares: it starts a card's
+// run, waits at folder trust, delivers the kickoff and follow-ups, and carries
+// interrupts, decisions and the end of a run to a runtime Adapter.
+//
+// It never changes a card.
+package launch
+
+import (
+	"context"
+	"encoding/json"
+
+	"lunar/internal/runs"
+)
+
+// Terminal is the owned pane of one run; see runs.Terminal.
+type Terminal interface {
+	Frame(ctx context.Context) (string, error)
+	Keys(ctx context.Context, keys ...string) error
+	Paste(ctx context.Context, text string) error
+}
+
+// Phase is what the current frame of a run is waiting for.
+type Phase string
+
+const (
+	// Booting is anything unrecognized. Nothing is ever written to it.
+	Booting Phase = "booting"
+	// Trust is a recognized folder trust dialog.
+	Trust Phase = "trust"
+	// Composer accepts a turn, whether or not one is running. It is never a
+	// trust, permission, sign-in or other selector.
+	Composer Phase = "composer"
+	// Selector is a dialog that takes a decision and never free input.
+	Selector Phase = "selector"
+)
+
+// TrustPrompt is a folder trust dialog as it currently looks.
+type TrustPrompt struct {
+	// Dir is the directory the dialog asks about.
+	Dir string
+	// Selected means the highlighted option is the one that trusts Dir.
+	Selected bool
+	// Move are keys that bring the highlight to that option.
+	Move []string
+	// Confirm are keys that accept the highlighted option.
+	Confirm []string
+}
+
+// Record is one entry for the run's transcript; see the kinds in package runs.
+type Record struct {
+	// SourceKey identifies the entry in the runtime, so that reading it again
+	// adds nothing.
+	SourceKey string
+	Kind      string
+	Payload   json.RawMessage
+	// Accepts is set, exactly as passed to Submit, on the record by which the
+	// runtime's own structured history shows that text as received. A display
+	// echo is not such proof.
+	Accepts string
+}
+
+// Observation is what an adapter sees of a run.
+type Observation struct {
+	Phase Phase
+	// Trust is set in the Trust phase.
+	Trust   *TrustPrompt
+	Records []Record
+	// Cursor is where to read the runtime's record from next time.
+	Cursor string
+	// RuntimeSession is the runtime's own session ID, once known.
+	RuntimeSession string
+}
+
+// Start is what an adapter builds a run's process from.
+type Start struct {
+	Run runs.Run
+	// System is Lunar's card context, kept apart from the user's message.
+	System string
+}
+
+// Answer is a decision on an outstanding request. Which fields apply depends on
+// the request's type.
+type Answer struct {
+	Outcome string  `json:"outcome,omitempty"`
+	Answers []Reply `json:"answers,omitempty"`
+}
+
+// Reply answers one question.
+type Reply struct {
+	Selected []string `json:"selected"`
+	Text     string   `json:"text,omitempty"`
+}
+
+// Adapter runs one runtime. Calls for one run are never concurrent. Whatever an
+// adapter must remember across a Lunar restart goes in its cursor or is found
+// again from the run.
+//
+// A method that writes returns an error wrapping runs.ErrNotSent only when
+// nothing reached the runtime (so not once a paste succeeded); any other error leaves delivery unknown, and the
+// controller does not retry.
+type Adapter interface {
+	// Command builds the process to run; it resolves the installed binary and
+	// applies the run's model, effort and permission mode.
+	Command(ctx context.Context, s Start) (runs.Command, error)
+	// FirstTurn is the text to submit first. A runtime that takes System at
+	// startup returns prompt; another puts both in the turn.
+	FirstTurn(system, prompt string) string
+	// Observe reads the frame and whatever the runtime recorded since cursor.
+	// frame is empty once the pane is gone.
+	Observe(ctx context.Context, run runs.Run, frame, cursor string) (Observation, error)
+	// Submit sends one turn. It is called only on a Composer frame.
+	Submit(ctx context.Context, run runs.Run, term Terminal, text string) error
+	// Interrupt stops the turn in progress, keeping the process.
+	Interrupt(ctx context.Context, run runs.Run, term Terminal) error
+	// Respond delivers a decision on request, the payload of its event. It must
+	// verify that the dialog it writes to is that request's. Success shows as a
+	// resolved record, not as a nil error.
+	Respond(ctx context.Context, run runs.Run, term Terminal, request json.RawMessage, a Answer) error
+	// End releases what the adapter holds for an ended run.
+	End(ctx context.Context, run runs.Run) error
+}

@@ -5,13 +5,14 @@ import (
 	"net/http"
 	"strconv"
 
+	"lunar/internal/launch"
 	"lunar/internal/runs"
 )
 
 // registerRuns serves the runs to the app page only. Every call about one run
 // names it, so a stale page never reaches a later run of the same card.
-// Starting a run is not served here.
-func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager) {
+// Starting a run and acting on one are in registerInteraction.
+func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, control *launch.Controller) {
 	mux.HandleFunc("GET /api/runs", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		live, err := agents.Live(r.Context())
 		if err != nil {
@@ -28,6 +29,10 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager) {
 			if err != nil {
 				writeError(w, err)
 				return
+			}
+			// A launch waiting at folder trust needs the user.
+			if control.PendingTrust(run.ID) != nil {
+				activity.State = runs.ActivityAttention
 			}
 			out[i] = liveRun{run, activity}
 		}
@@ -61,7 +66,7 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager) {
 		writeJSON(w, http.StatusOK, map[string]any{"events": events})
 	}))
 	mux.HandleFunc("POST /api/runs/{run}/end", app.guarded(func(w http.ResponseWriter, r *http.Request) {
-		run, err := agents.End(r.Context(), r.PathValue("run"))
+		run, err := control.End(r.Context(), r.PathValue("run"))
 		if err != nil {
 			writeError(w, err)
 			return

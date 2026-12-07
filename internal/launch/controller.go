@@ -1,0 +1,705 @@
+package launch
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"lunar/internal/board"
+	"lunar/internal/runs"
+)
+
+var (
+	ErrUnsupported = errors.New("runtime cannot be launched")
+	// ErrStale means the caller acted on a request or dialog that is no longer
+	// the current one.
+	ErrStale = errors.New("request is no longer current")
+	// ErrUnconfirmed means something may have been written without effect.
+	ErrUnconfirmed = errors.New("delivery is unconfirmed")
+)
+
+// Options configures a Controller.
+type Options struct {
+	// Workspace is the root of Lunar's product tracker.
+	Workspace string
+	// Adapters by runtime name.
+	Adapters map[string]Adapter
+	// AckTimeout is how long a sent input waits for its acknowledgment before
+	// its delivery is unknown; 30s by default.
+	AckTimeout time.Duration
+	// TrustTimeout bounds each wait for a trust dialog to react; 3s by default.
+	TrustTimeout time.Duration
+}
+
+// Controller drives the runs of one data root. It is safe for concurrent use.
+type Controller struct {
+	runs  *runs.Manager
+	board *board.Store
+	opts  Options
+
+	mu     sync.Mutex
+	locks  map[string]*sync.Mutex
+	prompt map[string]trustState
+}
+
+// New makes a Controller. Its state is read back from the run store, so a new
+// one carries on where an earlier process stopped.
+func New(agents *runs.Manager, store *board.Store, opts Options) *Controller {
+	if opts.AckTimeout == 0 {
+		opts.AckTimeout = 30 * time.Second
+	}
+	if opts.TrustTimeout == 0 {
+		opts.TrustTimeout = 3 * time.Second
+	}
+	return &Controller{runs: agents, board: store, opts: opts,
+		locks: map[string]*sync.Mutex{}, prompt: map[string]trustState{}}
+}
+
+func (c *Controller) lock(runID string) func() {
+	c.mu.Lock()
+	l := c.locks[runID]
+	if l == nil {
+		l = &sync.Mutex{}
+		c.locks[runID] = l
+	}
+	c.mu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+// Request asks for a run on a card.
+type Request struct {
+	// Key makes retries of one launch return its run.
+	Key      string `json:"key"`
+	CardID   string `json:"-"`
+	FolderID int64  `json:"folderId"`
+	Runtime  string `json:"runtime"`
+	Model    string `json:"model"`
+	Effort   string `json:"effort"`
+	Prompt   string `json:"prompt"`
+}
+
+// kickoff is the Lunar-authored context of a run.
+func kickoff(card board.CardDetail) string {
+	policy := "Follow the user's request. If it is unclear whether they want the card refined or the work carried out, ask."
+	if card.Column == board.Draft {
+		policy = "The card is a draft: by default investigate and refine it. Implement it only when the user explicitly asks for implementation."
+	}
+	return fmt.Sprintf(`You were started from Lunar on card %[1]s, in the %[2]s column.
+Run "bdd prime" and "bdd show %[1]s" for its current title, description, acceptance criteria and notes. Read the card again after it is edited. BDD_WORKSPACE already selects Lunar's tracker, which holds this card even if this directory has a tracker of its own.
+%[3]s
+Starting this session did not claim, move or close the card.`, card.ID, card.ColumnName, policy)
+}
+
+// clean normalizes user text, refusing what could not be sent as typed: control
+// characters could end a paste early or act as keys.
+func clean(text string) (string, error) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	if !utf8.ValidString(text) || strings.TrimSpace(text) == "" || strings.ContainsFunc(text, func(r rune) bool {
+		return r != '\n' && r != '\t' && unicode.IsControl(r)
+	}) {
+		return "", fmt.Errorf("text is blank or has control characters: %w", runs.ErrInvalid)
+	}
+	return text, nil
+}
+
+// Launch starts a run on a card. It returns the run along with an error when one
+// was reserved. The card is left as it is.
+func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) {
+	prompt, err := clean(req.Prompt)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	if req.Key == "" {
+		return runs.Run{}, fmt.Errorf("launch needs a request key: %w", runs.ErrInvalid)
+	}
+	// A retry is answered from the first attempt, even if the folder or the
+	// permission mode has changed since.
+	if run, err := c.runs.ByKey(ctx, req.CardID, req.Key); err == nil {
+		return run, c.sameLaunch(ctx, run, req, prompt)
+	} else if !errors.Is(err, runs.ErrNotFound) {
+		return runs.Run{}, err
+	}
+	adapter := c.opts.Adapters[req.Runtime]
+	if adapter == nil {
+		return runs.Run{}, ErrUnsupported
+	}
+	card, err := c.board.Card(ctx, req.CardID)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	prepared, err := c.board.PrepareLaunch(ctx, req.FolderID)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	spec := runs.Spec{CardID: card.ID, Cwd: prepared.Dir, Runtime: req.Runtime, Model: req.Model,
+		Effort: req.Effort, Mode: string(prepared.PermissionMode)}
+	system := kickoff(card)
+	run, err := c.runs.Start(ctx, spec, req.Key, func(run runs.Run) (runs.Command, error) {
+		// Recorded before anything is spawned, so a restart finds it.
+		ctx := context.WithoutCancel(ctx)
+		err := c.runs.Begin(ctx, run.ID, req.FolderID,
+			runs.Input{ID: req.Key, Text: prompt, Wire: adapter.FirstTurn(system, prompt)})
+		if err != nil {
+			return runs.Command{}, err
+		}
+		command, err := adapter.Command(ctx, Start{Run: run, System: system})
+		command.Env = append(command.Env, "BDD_WORKSPACE="+c.opts.Workspace)
+		return command, err
+	})
+	return run, err
+}
+
+func (c *Controller) sameLaunch(ctx context.Context, run runs.Run, req Request, prompt string) error {
+	state, err := c.runs.Interaction(ctx, run.ID)
+	// Lunar stopped between reserving and recording; that run started nothing.
+	if errors.Is(err, runs.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	first, err := c.runs.Input(ctx, run.ID, runs.Kickoff)
+	if err != nil {
+		return err
+	}
+	if run.Runtime != req.Runtime || run.Model != req.Model || run.Effort != req.Effort ||
+		state.FolderID != req.FolderID || first == nil || first.Text != prompt {
+		return fmt.Errorf("request key reused with other selections: %w", runs.ErrConflict)
+	}
+	return nil
+}
+
+// Tick brings every run forward: it records what the runtimes report, delivers
+// what is due, and settles runs that have ended. It needs no browser.
+func (c *Controller) Tick(ctx context.Context) error {
+	live, err := c.runs.Live(ctx)
+	if err != nil {
+		return err
+	}
+	ended, err := c.runs.Unclosed(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, run := range append(live, ended...) {
+		errs = append(errs, c.Step(ctx, run.ID))
+	}
+	return errors.Join(errs...)
+}
+
+// Step is Tick for one run.
+func (c *Controller) Step(ctx context.Context, runID string) error {
+	defer c.lock(runID)()
+	run, err := c.runs.Run(ctx, runID)
+	if err != nil {
+		return err
+	}
+	adapter := c.opts.Adapters[run.Runtime]
+	if adapter == nil {
+		return nil
+	}
+	state, err := c.runs.Interaction(ctx, runID)
+	if errors.Is(err, runs.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !run.Live() {
+		c.setTrust(run, nil)
+		if _, err := c.observe(ctx, adapter, run, "", state.Cursor); err != nil {
+			return err
+		}
+		if err := adapter.End(ctx, run); err != nil {
+			return err
+		}
+		return c.runs.CloseInteraction(ctx, runID)
+	}
+	term, err := c.runs.Terminal(ctx, runID)
+	if errors.Is(err, runs.ErrNotSent) {
+		c.setTrust(run, nil)
+		return c.expire(ctx, runID)
+	}
+	if err != nil {
+		return err
+	}
+	frame, err := term.Frame(ctx)
+	if errors.Is(err, runs.ErrNotSent) {
+		// The pane went just now; reconciling will end the run.
+		c.setTrust(run, nil)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	seen, err := c.observe(ctx, adapter, run, frame, state.Cursor)
+	if err != nil {
+		return err
+	}
+	c.setTrust(run, seen.Trust)
+	if seen.Phase == Composer && run.State == runs.Starting {
+		if err := c.runs.MarkReady(ctx, runID); err != nil {
+			return err
+		}
+		run.State = runs.Ready
+	}
+	if err := c.expire(ctx, runID); err != nil {
+		return err
+	}
+	if seen.Phase != Composer || run.State != runs.Ready {
+		return nil
+	}
+	return c.deliver(ctx, adapter, run, term)
+}
+
+// observe records what the adapter reports. The cursor moves only after the
+// records are stored; reading them again adds nothing.
+func (c *Controller) observe(ctx context.Context, adapter Adapter, run runs.Run, frame, cursor string) (Observation, error) {
+	seen, err := adapter.Observe(ctx, run, frame, cursor)
+	if err != nil {
+		return seen, fmt.Errorf("observe run %s: %w", run.ID, err)
+	}
+	if seen.RuntimeSession != "" && seen.RuntimeSession != run.RuntimeSession {
+		if err := c.runs.SetRuntimeSession(ctx, run.ID, seen.RuntimeSession); err != nil {
+			return seen, err
+		}
+	}
+	for _, r := range seen.Records {
+		ev, _, err := c.runs.Append(ctx, run.ID, r.SourceKey, r.Kind, r.Payload)
+		if err != nil {
+			return seen, err
+		}
+		if r.Accepts != "" {
+			if err := c.runs.Accept(ctx, run.ID, r.Accepts, ev.Seq); err != nil {
+				return seen, err
+			}
+		}
+	}
+	if seen.Cursor != cursor {
+		err = c.runs.SetCursor(ctx, run.ID, seen.Cursor)
+	}
+	return seen, err
+}
+
+// expire gives up waiting for acknowledgments that are overdue.
+func (c *Controller) expire(ctx context.Context, runID string) error {
+	for _, slot := range []runs.Slot{runs.Kickoff, runs.Queue} {
+		in, err := c.runs.Input(ctx, runID, slot)
+		if err != nil {
+			return err
+		}
+		if in != nil && in.State == runs.Sending && time.Since(in.SentAt) > c.opts.AckTimeout {
+			if err := c.runs.SettleInput(ctx, runID, in.ID, runs.Unknown, "no_acknowledgment"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// deliver sends the input that is due on a ready composer, if any. The kickoff
+// comes first, and holds the queue until it is delivered or dismissed.
+func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run, term Terminal) error {
+	first, err := c.runs.Input(ctx, run.ID, runs.Kickoff)
+	if err != nil || first == nil {
+		return err
+	}
+	next := first
+	if first.State == runs.Delivered || first.State == runs.Cancelled {
+		if next, err = c.runs.Input(ctx, run.ID, runs.Queue); err != nil || next == nil {
+			return err
+		}
+	}
+	if next.State != runs.Queued {
+		return nil
+	}
+	if next != first {
+		activity, err := c.runs.Activity(ctx, run)
+		if err != nil || activity.State != runs.ActivityIdle {
+			return err
+		}
+		// After a turn was accepted, wait for it to be reported over.
+		state, err := c.runs.Interaction(ctx, run.ID)
+		if err != nil {
+			return err
+		}
+		if state.AcceptedSeq > 0 {
+			if idle, err := c.runs.IdleSince(ctx, run.ID, state.AcceptedSeq); err != nil || !idle {
+				return err
+			}
+		}
+	}
+	if ok, err := c.runs.ClaimInput(ctx, run.ID, next.ID); err != nil || !ok {
+		return err
+	}
+	err = adapter.Submit(ctx, run, term, next.Wire)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, runs.ErrNotSent):
+		return c.runs.SettleInput(ctx, run.ID, next.ID, runs.Queued, "not_sent")
+	default:
+		return errors.Join(err, c.runs.SettleInput(ctx, run.ID, next.ID, runs.Unknown, "send_failed"))
+	}
+}
+
+// TrustRequest is a folder trust dialog waiting for the user.
+type TrustRequest struct {
+	ID      string `json:"id"`
+	Runtime string `json:"runtime"`
+	Dir     string `json:"dir"`
+}
+
+type trustState struct {
+	TrustRequest
+	prompt TrustPrompt
+}
+
+// trustRequest identifies the dialog of a run. Only one asking about the run's
+// own directory can be answered.
+func trustRequest(run runs.Run, p *TrustPrompt) (TrustRequest, bool) {
+	if p == nil {
+		return TrustRequest{}, false
+	}
+	dir, err := filepath.EvalSymlinks(p.Dir)
+	if err != nil || dir != run.Cwd {
+		return TrustRequest{}, false
+	}
+	sum := sha256.Sum256([]byte(run.ID + "\x00" + dir))
+	return TrustRequest{ID: fmt.Sprintf("trust-%x", sum[:8]), Runtime: run.Runtime, Dir: dir}, true
+}
+
+func (c *Controller) setTrust(run runs.Run, p *TrustPrompt) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if request, ok := trustRequest(run, p); ok {
+		c.prompt[run.ID] = trustState{request, *p}
+	} else {
+		delete(c.prompt, run.ID)
+	}
+}
+
+// PendingTrust returns the trust dialog a run is waiting at, or nil.
+func (c *Controller) PendingTrust(runID string) *TrustRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s, ok := c.prompt[runID]; ok {
+		return &s.TrustRequest
+	}
+	return nil
+}
+
+// Trust accepts the dialog requestID on the user's behalf, whatever the
+// permission mode. The frame is read again before anything is pressed, and
+// confirmation is pressed only on a frame that highlights trusting this folder.
+func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
+	defer c.lock(runID)()
+	ctx = context.WithoutCancel(ctx)
+	run, err := c.runs.Run(ctx, runID)
+	if err != nil {
+		return err
+	}
+	adapter := c.opts.Adapters[run.Runtime]
+	if adapter == nil || !run.Live() {
+		return ErrStale
+	}
+	term, err := c.runs.Terminal(ctx, runID)
+	if err != nil {
+		return err
+	}
+	state, err := c.runs.Interaction(ctx, runID)
+	if err != nil {
+		return err
+	}
+	// look reads the dialog without recording anything.
+	look := func() (*TrustPrompt, error) {
+		frame, err := term.Frame(ctx)
+		if err != nil {
+			return nil, err
+		}
+		seen, err := adapter.Observe(ctx, run, frame, state.Cursor)
+		if err != nil || seen.Phase != Trust {
+			return nil, err
+		}
+		if request, ok := trustRequest(run, seen.Trust); !ok || request.ID != requestID {
+			return nil, nil
+		}
+		return seen.Trust, nil
+	}
+	prompt, err := look()
+	if err != nil {
+		return err
+	}
+	if prompt == nil {
+		return ErrStale
+	}
+	if !prompt.Selected {
+		if err := term.Keys(ctx, prompt.Move...); err != nil {
+			return err
+		}
+		for deadline := time.Now().Add(c.opts.TrustTimeout); ; time.Sleep(20 * time.Millisecond) {
+			if prompt, err = look(); err != nil {
+				return err
+			}
+			if prompt == nil {
+				return ErrStale
+			}
+			if prompt.Selected {
+				break
+			}
+			if time.Now().After(deadline) {
+				return ErrUnconfirmed
+			}
+		}
+	}
+	if err := term.Keys(ctx, prompt.Confirm...); err != nil {
+		return err
+	}
+	// Hold the run until the dialog has gone, so that a second click cannot
+	// press confirm again on a frame that is only slow to change.
+	for deadline := time.Now().Add(c.opts.TrustTimeout); ; time.Sleep(20 * time.Millisecond) {
+		prompt, err = look()
+		switch {
+		case errors.Is(err, runs.ErrNotSent) || err == nil && prompt == nil:
+			c.setTrust(run, nil)
+			return nil
+		case err != nil:
+			return err
+		case time.Now().After(deadline):
+			return ErrUnconfirmed
+		}
+	}
+}
+
+// CancelLaunch ends a run that has not become ready. It presses nothing.
+func (c *Controller) CancelLaunch(ctx context.Context, runID string) (runs.Run, error) {
+	defer c.lock(runID)()
+	run, err := c.runs.Run(ctx, runID)
+	if err != nil {
+		return run, err
+	}
+	if run.State == runs.Ready {
+		return run, ErrStale
+	}
+	return c.runs.End(ctx, runID)
+}
+
+// End saves what the runtime has recorded, ends one run and no other, and
+// settles it.
+func (c *Controller) End(ctx context.Context, runID string) (runs.Run, error) {
+	// A failure to read the runtime must not keep the user from ending it.
+	_ = c.Step(ctx, runID)
+	unlock := c.lock(runID)
+	run, err := c.runs.End(ctx, runID)
+	unlock()
+	if err != nil {
+		return run, err
+	}
+	// Tick retries a flush that fails here.
+	_ = c.Step(ctx, runID)
+	return run, nil
+}
+
+// current checks that requestID names the run's outstanding request, or that
+// there is none when it is empty.
+func (c *Controller) current(ctx context.Context, runID, requestID string) (*runs.Event, error) {
+	pending, err := c.runs.Pending(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	id := ""
+	if pending != nil {
+		id = requestIDs(pending.Payload).ID
+	}
+	if id != requestID {
+		return nil, ErrStale
+	}
+	return pending, nil
+}
+
+type ids struct {
+	ID       string `json:"id"`
+	Replaces string `json:"replaces"`
+}
+
+func requestIDs(payload json.RawMessage) (out ids) {
+	// A request without ids is matched by the empty one.
+	_ = json.Unmarshal(payload, &out)
+	return out
+}
+
+// Input is a follow-up from one browser tab.
+type Input struct {
+	// ID is new for each message, and repeated when its request is retried.
+	ID string `json:"id"`
+	// Replaces is the queued item the tab saw, if any.
+	Replaces string `json:"replaces"`
+	// Request is the outstanding request the tab saw, if any.
+	Request string `json:"request"`
+	Text    string `json:"text"`
+}
+
+// Send queues a follow-up, which is delivered at once if the run is idle.
+func (c *Controller) Send(ctx context.Context, runID string, in Input) error {
+	text, err := clean(in.Text)
+	if err != nil {
+		return err
+	}
+	if in.ID == "" {
+		return runs.ErrInvalid
+	}
+	err = func() error {
+		defer c.lock(runID)()
+		// A retry of an accepted send does not depend on the request.
+		held, err := c.runs.Input(ctx, runID, runs.Queue)
+		if err != nil {
+			return err
+		}
+		if held == nil || held.ID != in.ID {
+			if _, err := c.current(ctx, runID, in.Request); err != nil {
+				return err
+			}
+		}
+		return c.runs.PutQueued(ctx, runID, in.ID, in.Replaces, text)
+	}()
+	if err != nil {
+		return err
+	}
+	// The item is stored; a failure to deliver now shows on it or on a tick.
+	_ = c.Step(context.WithoutCancel(ctx), runID)
+	return nil
+}
+
+// Cancel withdraws a queued or unresolved input and returns it.
+func (c *Controller) Cancel(ctx context.Context, runID, inputID string) (runs.Input, error) {
+	defer c.lock(runID)()
+	return c.runs.CancelInput(ctx, runID, inputID)
+}
+
+// Interrupt stops the turn in progress. requestID is the outstanding request the
+// caller saw, if any.
+func (c *Controller) Interrupt(ctx context.Context, runID, requestID string) error {
+	defer c.lock(runID)()
+	run, err := c.runs.Run(ctx, runID)
+	if err != nil {
+		return err
+	}
+	adapter := c.opts.Adapters[run.Runtime]
+	if adapter == nil || run.State != runs.Ready || c.PendingTrust(runID) != nil {
+		return ErrStale
+	}
+	if _, err := c.current(ctx, runID, requestID); err != nil {
+		return err
+	}
+	activity, err := c.runs.Activity(ctx, run)
+	if err != nil {
+		return err
+	}
+	// An idle run has no turn to stop, and the key could mean something else.
+	if !slices.Contains([]string{runs.ActivityWorking, runs.ActivityAttention}, activity.State) {
+		return ErrStale
+	}
+	term, err := c.runs.Terminal(ctx, runID)
+	if err != nil {
+		return err
+	}
+	return adapter.Interrupt(context.WithoutCancel(ctx), run, term)
+}
+
+// Respond delivers one decision on the outstanding request requestID. A second
+// answer is refused unless the first certainly was not delivered.
+func (c *Controller) Respond(ctx context.Context, runID, requestID string, a Answer) error {
+	defer c.lock(runID)()
+	ctx = context.WithoutCancel(ctx)
+	run, err := c.runs.Run(ctx, runID)
+	if err != nil {
+		return err
+	}
+	adapter := c.opts.Adapters[run.Runtime]
+	if adapter == nil || !run.Live() || requestID == "" {
+		return ErrStale
+	}
+	pending, err := c.current(ctx, runID, requestID)
+	if err != nil {
+		return err
+	}
+	// A request renamed by the runtime is still the one already answered.
+	if old := requestIDs(pending.Payload).Replaces; old != "" {
+		state, _, err := c.runs.Answer(ctx, runID, old)
+		if err != nil {
+			return err
+		}
+		if state == runs.Sending || state == runs.Unknown {
+			return ErrUnconfirmed
+		}
+	}
+	term, err := c.runs.Terminal(ctx, runID)
+	if err != nil {
+		return err
+	}
+	ok, err := c.runs.ClaimAnswer(ctx, runID, requestID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrUnconfirmed
+	}
+	err = adapter.Respond(ctx, run, term, pending.Payload, a)
+	if err == nil {
+		return nil
+	}
+	state, reason := runs.Unknown, "send_failed"
+	if errors.Is(err, runs.ErrNotSent) {
+		state, reason = runs.Failed, "not_sent"
+	}
+	return errors.Join(err, c.runs.SettleAnswer(ctx, runID, requestID, state, reason))
+}
+
+// View is what the app shows of a run beside its transcript.
+type View struct {
+	Run     runs.Run      `json:"run"`
+	Trust   *TrustRequest `json:"trust"`
+	Kickoff *runs.Input   `json:"kickoff"`
+	Queue   *runs.Input   `json:"queue"`
+	Request *RequestState `json:"request"`
+}
+
+// RequestState is the outstanding request and how answering it has gone.
+type RequestState struct {
+	ID     string        `json:"id"`
+	Answer runs.Delivery `json:"answer,omitempty"`
+	Error  string        `json:"error,omitempty"`
+}
+
+// View reads a run's interaction state.
+func (c *Controller) View(ctx context.Context, runID string) (View, error) {
+	var v View
+	var err error
+	if v.Run, err = c.runs.Run(ctx, runID); err != nil {
+		return v, err
+	}
+	v.Trust = c.PendingTrust(runID)
+	if v.Kickoff, err = c.runs.Input(ctx, runID, runs.Kickoff); err != nil {
+		return v, err
+	}
+	if v.Queue, err = c.runs.Input(ctx, runID, runs.Queue); err != nil {
+		return v, err
+	}
+	pending, err := c.runs.Pending(ctx, runID)
+	if err != nil || pending == nil || !v.Run.Live() {
+		return v, err
+	}
+	v.Request = &RequestState{ID: requestIDs(pending.Payload).ID}
+	v.Request.Answer, v.Request.Error, err = c.runs.Answer(ctx, runID, v.Request.ID)
+	return v, err
+}

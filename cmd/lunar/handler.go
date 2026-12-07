@@ -11,6 +11,7 @@ import (
 
 	"lunar/internal/board"
 	"lunar/internal/folderpick"
+	"lunar/internal/launch"
 	"lunar/internal/onboarding"
 	"lunar/internal/runs"
 	"lunar/internal/runtimes"
@@ -26,7 +27,7 @@ const (
 // newHandler serves the embedded web assets, with the Overview at "/", and the
 // board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
 // writes are refused.
-func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker *folderpick.Picker) (http.Handler, error) {
+func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker *folderpick.Picker, control *launch.Controller) (http.Handler, error) {
 	assets, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		return nil, err
@@ -49,7 +50,8 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	})
 	app := newAppSession()
 	registerOnboarding(mux, app, flows, opts)
-	registerRuns(mux, app, agents)
+	registerRuns(mux, app, agents, control)
+	registerInteraction(mux, app, control)
 	registerSettings(mux, store, picker)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -207,6 +209,18 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusNotFound, "run_not_found"
 	case errors.Is(err, runs.ErrUncertain):
 		status, code = http.StatusServiceUnavailable, "tmux_unreachable"
+	case errors.Is(err, runs.ErrConflict):
+		status, code = http.StatusConflict, "conflict"
+	case errors.Is(err, runs.ErrNotSent):
+		status, code = http.StatusConflict, "not_sent"
+	case errors.Is(err, launch.ErrStale):
+		status, code = http.StatusConflict, "stale"
+	case errors.Is(err, launch.ErrUnconfirmed):
+		status, code = http.StatusConflict, "unconfirmed"
+	case errors.Is(err, launch.ErrUnsupported):
+		status, code = http.StatusUnprocessableEntity, "runtime_unsupported"
+	case errors.Is(err, board.ErrFolderNotFound):
+		status, code = http.StatusNotFound, "folder_not_found"
 	case errors.Is(err, board.ErrFolderUnavailable):
 		status, code = http.StatusUnprocessableEntity, "folder_unavailable"
 	case errors.Is(err, folderpick.ErrBusy):

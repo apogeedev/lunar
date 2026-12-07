@@ -57,7 +57,8 @@ Lunar keeps product data under `~/.lunar`, creating it on startup:
   workspace
 - `board/db.sqlite` holds the project catalog, registered folders and permission
   mode
-- `runs/db.sqlite` holds agent runs and their events
+- `runs/db.sqlite` holds agent runs, their events and the messages waiting to be
+  delivered to them
 
 Each live run is a tmux session on a server of its own for the data root, with
 its socket under `/tmp/lunar-<uid>/`. Stopping Lunar leaves these sessions

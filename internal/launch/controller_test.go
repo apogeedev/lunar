@@ -1,0 +1,601 @@
+package launch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"lunar/internal/board"
+	"lunar/internal/runs"
+)
+
+type fixture struct {
+	t       *testing.T
+	root    string
+	sockets string
+	folder  board.Folder
+	card    board.Card
+	adapter *fakeAdapter
+	store   *board.Store
+	m       *runs.Manager
+	c       *Controller
+	ack     time.Duration
+}
+
+func newFixture(t *testing.T, scenario string) *fixture {
+	t.Helper()
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux is not installed")
+	}
+	sockets, err := os.MkdirTemp("/tmp", "ll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{t: t, root: t.TempDir(), sockets: sockets, adapter: &fakeAdapter{dir: t.TempDir()}, ack: time.Minute}
+	f.write("scenario", scenario)
+	f.restart()
+	t.Cleanup(func() {
+		live, _ := f.m.Live(context.Background())
+		for _, run := range live {
+			f.m.End(context.Background(), run.ID)
+		}
+		f.m.Close()
+		f.store.Close()
+		os.RemoveAll(sockets)
+	})
+	ctx := context.Background()
+	if f.folder, err = f.store.AddFolder(ctx, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if f.card, err = f.store.CreateCard(ctx, "", "Fix it", "details"); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// restart opens everything again, as a restarted Lunar would. The pane lives on.
+func (f *fixture) restart() {
+	f.t.Helper()
+	ctx := context.Background()
+	if f.m != nil {
+		f.m.Close()
+		f.store.Close()
+	}
+	var err error
+	if f.store, err = board.Open(ctx, f.root); err != nil {
+		f.t.Fatal(err)
+	}
+	if f.m, err = runs.Open(ctx, f.root, runs.Options{SocketDir: f.sockets}); err != nil {
+		f.t.Fatal(err)
+	}
+	f.c = New(f.m, f.store, Options{Workspace: f.root, Adapters: map[string]Adapter{"fake": f.adapter}, AckTimeout: f.ack})
+}
+
+func (f *fixture) write(name, content string) {
+	f.t.Helper()
+	if err := os.WriteFile(filepath.Join(f.adapter.dir, name), []byte(content), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// inputs is what the agent received.
+func (f *fixture) inputs() (out []string) {
+	for line := range strings.Lines(read(filepath.Join(f.adapter.dir, "input"))) {
+		var s string
+		if err := json.Unmarshal([]byte(line), &s); err != nil {
+			f.t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func (f *fixture) pastes() (out []string) {
+	for _, in := range f.inputs() {
+		if text, ok := strings.CutPrefix(in, "paste:"); ok {
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
+func (f *fixture) request(key string) Request {
+	return Request{Key: key, CardID: f.card.ID, FolderID: f.folder.ID, Runtime: "fake", Model: "m", Prompt: "please look"}
+}
+
+func (f *fixture) launch() runs.Run {
+	f.t.Helper()
+	run, err := f.c.Launch(context.Background(), f.request("k1"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return run
+}
+
+func (f *fixture) view(id string) View {
+	f.t.Helper()
+	v, err := f.c.View(context.Background(), id)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return v
+}
+
+// until ticks and reconciles until ok.
+func (f *fixture) until(id, what string, ok func(View) bool) View {
+	f.t.Helper()
+	ctx := context.Background()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if err := errors.Join(f.m.Reconcile(ctx), f.c.Tick(ctx)); err != nil {
+			f.t.Fatal(err)
+		}
+		v := f.view(id)
+		if ok(v) {
+			return v
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("never %s: %+v, kickoff %+v, queue %+v, inputs %q", what, v.Run, v.Kickoff, v.Queue, f.inputs())
+		}
+	}
+}
+
+// settle gives wrong deliveries a chance to happen.
+func (f *fixture) settle() {
+	f.t.Helper()
+	for range 10 {
+		if err := f.c.Tick(context.Background()); err != nil {
+			f.t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (f *fixture) activity(id string) string {
+	f.t.Helper()
+	a, err := f.m.Activity(context.Background(), f.view(id).Run)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return a.State
+}
+
+func (f *fixture) idle(id string) {
+	f.t.Helper()
+	record(f.adapter.dir, runs.EventStatus, map[string]string{"state": "idle"}, "")
+}
+
+func delivered(v View) bool { return v.Kickoff.State == runs.Delivered }
+
+func (f *fixture) unchanged() {
+	f.t.Helper()
+	card, err := f.store.Card(context.Background(), f.card.ID)
+	if err != nil || card.Card != f.card {
+		f.t.Fatalf("card changed: %+v, %v", card.Card, err)
+	}
+}
+
+func TestLaunchToEndAcrossRestarts(t *testing.T) {
+	f := newFixture(t, "trust-no")
+	ctx := context.Background()
+	run := f.launch()
+	f.restart() // after spawn, before ready
+	v := f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil })
+	if v.Trust.Dir != f.folder.Path || v.Trust.Runtime != "fake" || v.Run.State != runs.Starting {
+		t.Fatalf("trust = %+v, run %+v", v.Trust, v.Run)
+	}
+	f.settle()
+	if got := f.inputs(); len(got) != 0 {
+		t.Fatalf("wrote to a trust dialog: %q", got)
+	}
+	if err := f.c.Send(ctx, run.ID, Input{ID: "q0", Text: "early"}); err != nil {
+		t.Fatal(err)
+	}
+	f.restart() // waiting at trust
+	v = f.until(run.ID, "asked for trust again", func(v View) bool { return v.Trust != nil })
+	if err := f.c.Trust(ctx, run.ID, v.Trust.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.until(run.ID, "delivered the kickoff", delivered)
+	f.settle()
+	pastes := f.pastes()
+	if len(pastes) != 1 || !strings.HasSuffix(pastes[0], "\n\nplease look") || !strings.Contains(pastes[0], "bdd show "+f.card.ID) {
+		t.Fatalf("pastes = %q", pastes)
+	}
+	if got := f.inputs(); !slices.Equal(got[:2], []string{"Down", "Enter"}) {
+		t.Fatalf("trust keys = %q", got)
+	}
+	if got := f.activity(run.ID); got != runs.ActivityWorking {
+		t.Fatalf("activity = %s", got)
+	}
+	f.restart() // working
+
+	record(f.adapter.dir, runs.EventRequest, map[string]string{"id": "r1", "type": "permission"}, "")
+	f.write("screen", "selector")
+	v = f.until(run.ID, "pending", func(v View) bool { return v.Request != nil })
+	f.restart() // pending
+	f.settle()
+	if got := f.activity(run.ID); got != runs.ActivityAttention || len(f.pastes()) != 1 {
+		t.Fatalf("activity = %s, pastes %q", got, f.pastes())
+	}
+	if err := f.c.Respond(ctx, run.ID, "old", Answer{}); !errors.Is(err, ErrStale) {
+		t.Fatalf("stale answer: %v", err)
+	}
+	if err := f.c.Send(ctx, run.ID, Input{ID: "q1", Replaces: "q0", Text: "x"}); !errors.Is(err, ErrStale) {
+		t.Fatalf("send unaware of the request: %v", err)
+	}
+	if err := f.c.Respond(ctx, run.ID, "r1", Answer{Outcome: "once"}); err != nil {
+		t.Fatal(err)
+	}
+	f.restart()
+	if err := f.c.Respond(ctx, run.ID, "r1", Answer{Outcome: "once"}); !errors.Is(err, ErrUnconfirmed) || f.adapter.responses != 1 {
+		t.Fatalf("second answer: %v, %d deliveries", err, f.adapter.responses)
+	}
+	record(f.adapter.dir, runs.EventResolved, map[string]string{"id": "r1"}, "")
+	f.write("screen", "composer")
+	f.until(run.ID, "resolved", func(v View) bool { return v.Request == nil })
+
+	f.idle(run.ID)
+	f.until(run.ID, "delivered the follow-up", func(v View) bool { return v.Queue.State == runs.Delivered })
+	f.idle(run.ID)
+	f.settle()
+	f.restart() // idle
+	f.settle()
+	if got := f.pastes(); len(got) != 2 || got[1] != "early" || f.activity(run.ID) != runs.ActivityIdle {
+		t.Fatalf("pastes = %q", got)
+	}
+	if v := f.view(run.ID); v.Run.ID != run.ID || v.Run.State != runs.Ready {
+		t.Fatalf("run = %+v", v.Run)
+	}
+
+	record(f.adapter.dir, "notice", map[string]string{"text": "last words"}, "")
+	ended, err := f.c.End(ctx, run.ID)
+	if err != nil || ended.State != runs.Ended {
+		t.Fatalf("end = %+v, %v", ended, err)
+	}
+	f.restart()
+	f.settle()
+	events, err := f.m.Events(ctx, run.ID, runs.Page{})
+	if err != nil || !strings.Contains(string(events[len(events)-1].Payload), "last words") || f.adapter.ended != 1 {
+		t.Fatalf("final record = %v, %v, ended %d", events, err, f.adapter.ended)
+	}
+	if err := f.c.Send(ctx, run.ID, Input{ID: "late", Replaces: "q0", Text: "x"}); !errors.Is(err, runs.ErrConflict) {
+		t.Fatalf("send to an ended run: %v", err)
+	}
+	f.unchanged()
+}
+
+func TestTrust(t *testing.T) {
+	ctx := context.Background()
+	for _, scenario := range []string{"trust-yes", "none"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newFixture(t, scenario)
+			if err := f.store.SetPermissionMode(ctx, board.ModeYOLO); err != nil {
+				t.Fatal(err)
+			}
+			run := f.launch()
+			want := []string(nil)
+			if scenario == "trust-yes" {
+				v := f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil })
+				if err := f.c.Trust(ctx, run.ID, v.Trust.ID); err != nil {
+					t.Fatal(err)
+				}
+				want = []string{"Enter"}
+			}
+			f.until(run.ID, "delivered", delivered)
+			if got := f.inputs(); !slices.Equal(got[:len(want)], want) || !strings.HasPrefix(got[len(want)], "paste:") {
+				t.Fatalf("inputs = %q", got)
+			}
+			// A later dialog still waits for the user, in YOLO too.
+			before := len(f.inputs())
+			f.write("screen", "trust")
+			f.until(run.ID, "asked later", func(v View) bool { return v.Trust != nil })
+			f.settle()
+			if len(f.inputs()) != before {
+				t.Fatalf("answered by itself: %q", f.inputs())
+			}
+		})
+	}
+	t.Run("replaced frame", func(t *testing.T) {
+		f := newFixture(t, "trust-yes")
+		run := f.launch()
+		v := f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil })
+		for _, screen := range []string{"trust:" + t.TempDir(), "selector"} {
+			f.write("screen", screen)
+			f.until(run.ID, "changed", func(v View) bool { return v.Trust == nil })
+			if err := f.c.Trust(ctx, run.ID, v.Trust.ID); !errors.Is(err, ErrStale) {
+				t.Fatalf("%s: %v", screen, err)
+			}
+		}
+		if got := f.inputs(); len(got) != 0 {
+			t.Fatalf("keys sent: %q", got)
+		}
+	})
+	t.Run("cancel", func(t *testing.T) {
+		f := newFixture(t, "trust-no")
+		run := f.launch()
+		f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil })
+		if _, err := f.c.CancelLaunch(ctx, run.ID); err != nil {
+			t.Fatal(err)
+		}
+		v := f.until(run.ID, "settled", func(v View) bool { return v.Kickoff.State == runs.Failed })
+		if v.Run.State != runs.Ended || v.Kickoff.Text != "please look" || len(f.inputs()) != 0 {
+			t.Fatalf("run %+v, inputs %q", v.Run, f.inputs())
+		}
+		f.unchanged()
+	})
+}
+
+func TestFailedStartKeepsCardAndPrompt(t *testing.T) {
+	f := newFixture(t, "none")
+	f.adapter.fail = errors.New("no binary")
+	run, err := f.c.Launch(context.Background(), f.request("k1"))
+	if err == nil || run.State != runs.Ended || run.EndReason != runs.SpawnFailed {
+		t.Fatalf("launch = %+v, %v", run, err)
+	}
+	f.settle()
+	if v := f.view(run.ID); v.Kickoff.Text != "please look" || v.Kickoff.State != runs.Failed {
+		t.Fatalf("kickoff = %+v", v.Kickoff)
+	}
+	f.unchanged()
+}
+
+func TestOneWorkerOneKickoff(t *testing.T) {
+	f := newFixture(t, "none")
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	started := map[string]bool{}
+	for i := range 6 {
+		wg.Go(func() {
+			// Two tabs, each retrying its own request.
+			run, err := f.c.Launch(ctx, f.request(fmt.Sprint("tab", i%2)))
+			if err != nil && !errors.Is(err, runs.ErrCardBusy) {
+				t.Error(err)
+			}
+			mu.Lock()
+			started[run.ID] = true
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	live, err := f.m.Live(ctx)
+	if err != nil || len(live) != 1 || len(started) != 1 {
+		t.Fatalf("live %v, started %v, %v", live, started, err)
+	}
+	id := live[0].ID
+	for range 4 {
+		wg.Go(func() {
+			if err := f.c.Step(ctx, id); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	f.until(id, "delivered", delivered)
+	f.settle()
+	if got := f.pastes(); len(got) != 1 {
+		t.Fatalf("pastes = %q", got)
+	}
+}
+
+func TestRetryIsAnsweredFromTheFirstAttempt(t *testing.T) {
+	f := newFixture(t, "none")
+	ctx := context.Background()
+	run := f.launch()
+	if err := f.store.SetPermissionMode(ctx, board.ModeYOLO); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.RemoveFolder(ctx, f.folder.ID); err != nil {
+		t.Fatal(err)
+	}
+	again, err := f.c.Launch(ctx, f.request("k1"))
+	if err != nil || again.ID != run.ID || again.Mode != "auto" {
+		t.Fatalf("retry = %+v, %v", again, err)
+	}
+	other := f.request("k1")
+	other.Prompt = "something else"
+	if _, err := f.c.Launch(ctx, other); !errors.Is(err, runs.ErrConflict) {
+		t.Fatalf("changed retry: %v", err)
+	}
+}
+
+func TestMessagesArriveAsTyped(t *testing.T) {
+	f := newFixture(t, "none")
+	ctx := context.Background()
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	want := []string{
+		"- first line\n\tindented  twice\nünïcode 🌙\n$(rm -rf /) `x` ; | && 'q' \"q\" \\;",
+		strings.Repeat("a long folded paste line\n", 4000) + "end;",
+		"--help",
+	}
+	last := ""
+	for i, text := range want {
+		f.idle(run.ID)
+		id := fmt.Sprint("m", i)
+		if err := f.c.Send(ctx, run.ID, Input{ID: id, Replaces: last, Text: text}); err != nil {
+			t.Fatal(err)
+		}
+		f.until(run.ID, "delivered "+id, func(v View) bool { return v.Queue.ID == id && v.Queue.State == runs.Delivered })
+		last = id
+	}
+	if got := f.pastes()[1:]; !slices.Equal(got, want) {
+		t.Fatalf("pastes differ: %d of %d", len(got), len(want))
+	}
+	if err := f.c.Send(ctx, run.ID, Input{ID: "esc", Text: "a\x1b[201~b"}); !errors.Is(err, runs.ErrInvalid) {
+		t.Fatalf("control characters: %v", err)
+	}
+}
+
+func TestQueue(t *testing.T) {
+	f := newFixture(t, "none")
+	ctx := context.Background()
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	f.settle() // working
+
+	send := func(id, replaces string) error {
+		return f.c.Send(ctx, run.ID, Input{ID: id, Replaces: replaces, Text: "text " + id})
+	}
+	if err := errors.Join(send("a", ""), send("a", "")); err != nil {
+		t.Fatal(err)
+	}
+	// Another tab that has not seen "a" cannot take its place.
+	if err := send("b", ""); !errors.Is(err, runs.ErrConflict) {
+		t.Fatalf("blind replace: %v", err)
+	}
+	if err := send("b", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if in, err := f.c.Cancel(ctx, run.ID, "b"); err != nil || in.Text != "text b" {
+		t.Fatalf("cancel = %+v, %v", in, err)
+	}
+	if _, err := f.c.Cancel(ctx, run.ID, "a"); !errors.Is(err, runs.ErrConflict) {
+		t.Fatalf("cancel of a replaced item: %v", err)
+	}
+	if err := f.c.Interrupt(ctx, run.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.until(run.ID, "idle", func(View) bool { return f.activity(run.ID) == runs.ActivityIdle })
+	if err := f.c.Interrupt(ctx, run.ID, ""); !errors.Is(err, ErrStale) {
+		t.Fatalf("interrupt when idle: %v", err)
+	}
+	f.settle()
+	if got := f.pastes(); len(got) != 1 {
+		t.Fatalf("cancelled item sent: %q", got)
+	}
+
+	// Idle: sent at once, and a following one waits for the turn to end.
+	if err := send("c", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.until(run.ID, "delivered c", func(v View) bool { return v.Queue.State == runs.Delivered })
+	if err := send("d", "c"); err != nil {
+		t.Fatal(err)
+	}
+	f.settle()
+	if got := f.view(run.ID).Queue.State; got != runs.Queued {
+		t.Fatalf("d = %s while working", got)
+	}
+	f.restart()
+	f.idle(run.ID)
+	f.until(run.ID, "delivered d", func(v View) bool { return v.Queue.ID == "d" && v.Queue.State == runs.Delivered })
+	f.settle()
+	if got := f.pastes(); len(got) != 3 || got[2] != "text d" {
+		t.Fatalf("pastes = %q", got)
+	}
+
+	// A queued item stays with its run.
+	if err := send("e", "d"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.c.End(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	next, err := f.c.Launch(ctx, f.request("k2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.until(next.ID, "delivered", delivered)
+	f.idle(next.ID)
+	f.settle()
+	if v := f.view(next.ID); v.Queue != nil {
+		t.Fatalf("new run has %+v", v.Queue)
+	}
+	if v := f.view(run.ID); v.Queue.State != runs.Failed || v.Queue.Text != "text e" {
+		t.Fatalf("old queue = %+v", v.Queue)
+	}
+}
+
+func TestUnacknowledgedInputIsNeverResent(t *testing.T) {
+	for _, scenario := range []string{"noack", "exit-on-submit"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newFixture(t, scenario)
+			if scenario == "noack" {
+				f.ack = 300 * time.Millisecond
+				f.restart()
+			}
+			run := f.launch()
+			f.until(run.ID, "sent", func(v View) bool { return v.Kickoff.State != runs.Queued })
+			f.restart()
+			v := f.until(run.ID, "unknown", func(v View) bool { return v.Kickoff.State == runs.Unknown })
+			f.settle()
+			if got := f.pastes(); len(got) > 1 || v.Kickoff.Text != "please look" {
+				t.Fatalf("pastes = %q, kickoff %+v", got, v.Kickoff)
+			}
+		})
+	}
+}
+
+func TestNothingReachesAReplacedPane(t *testing.T) {
+	f := newFixture(t, "trust-no")
+	ctx := context.Background()
+	run := f.launch()
+	f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil })
+	term, err := f.m.Terminal(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := f.view(run.ID).Run.Socket
+	out, err := exec.Command("tmux", "-S", socket, "respawn-pane", "-k", "-t", f.view(run.ID).Run.Pane.PaneID, "/bin/cat").CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	for name, err := range map[string]error{"keys": term.Keys(ctx, "Enter"), "paste": term.Paste(ctx, "secret")} {
+		if !errors.Is(err, runs.ErrNotSent) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	screen, _ := exec.Command("tmux", "-S", socket, "capture-pane", "-p", "-t", f.view(run.ID).Run.Pane.PaneID).Output()
+	buffers, _ := exec.Command("tmux", "-S", socket, "list-buffers").Output()
+	if strings.Contains(string(screen), "secret") || len(buffers) != 0 {
+		t.Fatalf("screen %q, buffers %q", screen, buffers)
+	}
+}
+
+func TestWorkerAddressesTheProductTracker(t *testing.T) {
+	if _, err := exec.LookPath("bdd"); err != nil {
+		t.Skip("bdd is not installed")
+	}
+	for _, column := range board.Columns {
+		t.Run(string(column), func(t *testing.T) {
+			f := newFixture(t, "none bdd")
+			ctx := context.Background()
+			// The selected folder has a tracker of its own.
+			if out, err := exec.Command("bdd", "init", "--prefix", "other", f.folder.Path).CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			if column != board.Draft {
+				if err := f.store.Move(ctx, f.card.ID, "", column); err != nil {
+					t.Fatal(err)
+				}
+				f.card.Column = column
+			}
+			run := f.launch()
+			f.until(run.ID, "delivered", delivered)
+			if got := read(filepath.Join(f.adapter.dir, "bdd")); !strings.Contains(got, "Fix it") || !strings.Contains(got, "err=<nil>") {
+				t.Fatalf("bdd in the worker: %s", got)
+			}
+			draft := strings.Contains(f.pastes()[0], "investigate and refine")
+			if draft != (column == board.Draft) {
+				t.Fatalf("kickoff for %s: %s", column, f.pastes()[0])
+			}
+			if err := f.c.Interrupt(ctx, run.ID, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.c.End(ctx, run.ID); err != nil {
+				t.Fatal(err)
+			}
+			f.unchanged()
+		})
+	}
+}

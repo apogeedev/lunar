@@ -54,24 +54,11 @@ func (m *Manager) Activity(ctx context.Context, run Run) (Activity, error) {
 	if run.Disconnected {
 		return Activity{State: ActivityDisconnected}, nil
 	}
-	var pending bool
-	// "settled" is every id answered, spread along replacements in both
-	// directions, however long the chain.
-	err := m.store.db.QueryRowContext(ctx, `WITH RECURSIVE
-		pair(a, b) AS MATERIALIZED (
-			SELECT json_extract(payload, '$.id'), json_extract(payload, '$.replaces') FROM events
-			WHERE run_id = ?1 AND kind = ?2 AND json_extract(payload, '$.replaces') IS NOT NULL),
-		link(a, b) AS MATERIALIZED (SELECT a, b FROM pair UNION ALL SELECT b, a FROM pair),
-		settled(id) AS (
-			SELECT json_extract(payload, '$.id') FROM events WHERE run_id = ?1 AND kind = ?3
-			UNION SELECT link.b FROM settled JOIN link ON link.a = settled.id)
-		SELECT EXISTS(SELECT 1 FROM events q WHERE q.run_id = ?1 AND q.kind = ?2
-			AND NOT EXISTS(SELECT 1 FROM settled WHERE settled.id = json_extract(q.payload, '$.id')))`,
-		run.ID, EventRequest, EventResolved).Scan(&pending)
+	pending, err := m.Pending(ctx, run.ID)
 	if err != nil {
-		return Activity{}, fmt.Errorf("read activity: %w", err)
+		return Activity{}, err
 	}
-	if pending {
+	if pending != nil {
 		return Activity{State: ActivityAttention}, nil
 	}
 	if run.State != Ready {
@@ -97,4 +84,29 @@ func (m *Manager) Activity(ctx context.Context, run Run) (Activity, error) {
 	}
 	t := time.UnixMilli(since.Int64).UTC()
 	return Activity{State: ActivityWorking, Since: &t, Stalled: stalled}, nil
+}
+
+// Pending returns the latest outstanding request of a run, or nil.
+func (m *Manager) Pending(ctx context.Context, runID string) (*Event, error) {
+	// "settled" is every id answered, spread along replacements in both
+	// directions, however long the chain.
+	ev, err := scanEvent(m.store.db.QueryRowContext(ctx, `WITH RECURSIVE
+		pair(a, b) AS MATERIALIZED (
+			SELECT json_extract(payload, '$.id'), json_extract(payload, '$.replaces') FROM events
+			WHERE run_id = ?1 AND kind = ?2 AND json_extract(payload, '$.replaces') IS NOT NULL),
+		link(a, b) AS MATERIALIZED (SELECT a, b FROM pair UNION ALL SELECT b, a FROM pair),
+		settled(id) AS (
+			SELECT json_extract(payload, '$.id') FROM events WHERE run_id = ?1 AND kind = ?3
+			UNION SELECT link.b FROM settled JOIN link ON link.a = settled.id)
+		SELECT q.seq, q.kind, q.payload, q.created_at FROM events q WHERE q.run_id = ?1 AND q.kind = ?2
+			AND NOT EXISTS(SELECT 1 FROM settled WHERE settled.id = json_extract(q.payload, '$.id'))
+		ORDER BY q.seq DESC LIMIT 1`,
+		runID, EventRequest, EventResolved))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read pending request: %w", err)
+	}
+	return &ev, nil
 }

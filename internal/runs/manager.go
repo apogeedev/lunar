@@ -415,6 +415,12 @@ func (m *Manager) Live(ctx context.Context) ([]Run, error) {
 	return m.store.runs(ctx, `state <> ?`, Ended)
 }
 
+// ByKey returns the run a request key first made on a card.
+func (m *Manager) ByKey(ctx context.Context, cardID, key string) (Run, error) {
+	return scanRun(m.store.db.QueryRowContext(ctx,
+		`SELECT `+columns+` FROM runs WHERE card_id = ? AND request_key = ?`, cardID, key))
+}
+
 // Latest returns the card's most recent run, live or ended.
 func (m *Manager) Latest(ctx context.Context, cardID string) (Run, error) {
 	all, err := m.store.runs(ctx, `card_id = ?`, cardID)
@@ -442,18 +448,6 @@ func (m *Manager) SetRuntimeSession(ctx context.Context, id, session string) err
 	ok, err := m.store.change(ctx, `UPDATE runs SET runtime_session = ?1 WHERE id = ?2 AND runtime_session IN ('', ?1)`,
 		session, id)
 	return m.allowed(ctx, id, ok, err)
-}
-
-// ClaimKickoff reports true to exactly one caller per live run, which may then
-// send the kickoff. The claim is durable, so a restart never sends it again.
-func (m *Manager) ClaimKickoff(ctx context.Context, id string) (bool, error) {
-	ok, err := m.store.change(ctx, `UPDATE runs SET kickoff_claimed = 1 WHERE id = ? AND state = ? AND kickoff_claimed = 0`,
-		id, Ready)
-	if err != nil || ok {
-		return ok, err
-	}
-	_, err = m.store.run(ctx, id)
-	return false, err
 }
 
 func (m *Manager) allowed(ctx context.Context, id string, ok bool, err error) error {

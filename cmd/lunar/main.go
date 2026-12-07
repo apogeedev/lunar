@@ -18,6 +18,7 @@ import (
 
 	"lunar/internal/board"
 	"lunar/internal/folderpick"
+	"lunar/internal/launch"
 	"lunar/internal/runs"
 	"lunar/internal/runtimes"
 )
@@ -69,6 +70,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	defer agents.Close()
 
+	// No runtime has an adapter yet, so launching answers runtime_unsupported.
+	control := launch.New(agents, store, launch.Options{Workspace: root})
+
 	listener, err := listenLoopback(*addr)
 	if err != nil {
 		return err
@@ -78,7 +82,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	defer flows.Close()
 	picker := folderpick.New()
 	defer picker.Close()
-	handler, err := newHandler(store, appDetect(runtimes.Options{}), flows, runtimes.Options{}, agents, picker)
+	handler, err := newHandler(store, appDetect(runtimes.Options{}), flows, runtimes.Options{}, agents, picker, control)
 	if err != nil {
 		listener.Close()
 		return err
@@ -92,7 +96,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		defer close(supervised)
 		supervise(superviseCtx, agents, stderr)
 	}()
-	defer func() { stopSupervising(); <-supervised }()
+	controlled := make(chan struct{})
+	go func() {
+		defer close(controlled)
+		// Often enough that a queued message follows an idle report closely.
+		every(superviseCtx, 500*time.Millisecond, "drive runs", control.Tick, stderr)
+	}()
+	defer func() { stopSupervising(); <-supervised; <-controlled }()
 
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
@@ -116,14 +126,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 // with the runs left by an earlier process, and leaves tmux running when it
 // stops.
 func supervise(ctx context.Context, agents *runs.Manager, stderr io.Writer) {
-	tick := time.NewTicker(2 * time.Second)
+	every(ctx, 2*time.Second, "reconcile runs", agents.Reconcile, stderr)
+}
+
+// every runs fn now and then at each interval until ctx is cancelled.
+func every(ctx context.Context, interval time.Duration, name string, fn func(context.Context) error, stderr io.Writer) {
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	last := ""
 	for {
-		err := agents.Reconcile(ctx)
+		err := fn(ctx)
 		// A lasting failure is reported once.
 		if err != nil && ctx.Err() == nil && err.Error() != last {
-			fmt.Fprintln(stderr, "lunar: reconcile runs:", err)
+			fmt.Fprintf(stderr, "lunar: %s: %v\n", name, err)
 		}
 		last = ""
 		if err != nil {

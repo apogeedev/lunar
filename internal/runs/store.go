@@ -116,7 +116,6 @@ const schema = `CREATE TABLE IF NOT EXISTS runs(
 	pane_id TEXT NOT NULL DEFAULT '',
 	pane_pid INTEGER NOT NULL DEFAULT 0,
 	runtime_session TEXT NOT NULL DEFAULT '',
-	kickoff_claimed INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	ended_at INTEGER
 );
@@ -131,7 +130,8 @@ CREATE TABLE IF NOT EXISTS events(
 	created_at INTEGER NOT NULL,
 	PRIMARY KEY(run_id, seq),
 	UNIQUE(run_id, source_key)
-)`
+);
+` + interactionSchema
 
 const columns = `id, card_id, cwd, runtime, model, effort, mode, state, end_reason, disconnected,
 	socket, server_pid, server_started, session_id, pane_id, pane_pid, runtime_session, created_at, ended_at`

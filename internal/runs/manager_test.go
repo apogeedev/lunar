@@ -177,26 +177,16 @@ func TestRetryWithSameKeySpawnsNothing(t *testing.T) {
 	}
 }
 
-func TestRestartAdoptsLiveSessionAndKickoffStaysClaimed(t *testing.T) {
+func TestRestartAdoptsLiveSession(t *testing.T) {
 	f := newFixture(t)
-	ctx := context.Background()
 	run := f.start("card")
-	if ok, _ := f.m.ClaimKickoff(ctx, run.ID); ok {
-		t.Fatal("kickoff claimed before ready")
-	}
-	if err := f.m.MarkReady(ctx, run.ID); err != nil {
+	if err := f.m.MarkReady(context.Background(), run.ID); err != nil {
 		t.Fatal(err)
-	}
-	if ok, err := f.m.ClaimKickoff(ctx, run.ID); !ok || err != nil {
-		t.Fatal(ok, err)
 	}
 	f.open()
 	got := f.settle(run.ID, Ready)
 	if got.Pane != run.Pane || got.Spec != run.Spec {
 		t.Fatalf("identity changed: %+v, was %+v", got, run)
-	}
-	if ok, err := f.m.ClaimKickoff(ctx, run.ID); ok || err != nil {
-		t.Fatal("kickoff claimed twice", ok, err)
 	}
 }
 
