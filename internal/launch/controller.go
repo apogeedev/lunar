@@ -433,6 +433,16 @@ func (c *Controller) dialog(ctx context.Context, adapter Adapter, run runs.Run, 
 	return seen.Trust, nil
 }
 
+// press answers the dialog last read from term. Nothing is pressed if the screen
+// has changed since, and a replacement dialog needs consent of its own.
+func press(ctx context.Context, term Terminal, keys []string) error {
+	err := term.Keys(ctx, keys...)
+	if errors.Is(err, runs.ErrNotSent) {
+		return errors.Join(ErrStale, err)
+	}
+	return err
+}
+
 // Trust accepts the dialog requestID on the user's behalf, whatever the
 // permission mode. The frame is read again before anything is pressed, and
 // confirmation is pressed only on a frame that highlights trusting this folder.
@@ -463,7 +473,7 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 		return ErrStale
 	}
 	if !prompt.Selected {
-		if err := term.Keys(ctx, prompt.Move...); err != nil {
+		if err := press(ctx, term, prompt.Move); err != nil {
 			return err
 		}
 		for deadline := time.Now().Add(c.opts.TrustTimeout); ; time.Sleep(20 * time.Millisecond) {
@@ -483,7 +493,7 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 	}
 	// One consent confirms once: whatever shows from here on needs another.
 	c.setTrust(run, nil)
-	if err := term.Keys(ctx, prompt.Confirm...); err != nil {
+	if err := press(ctx, term, prompt.Confirm); err != nil {
 		return err
 	}
 	// Wait for the dialog to go, so that success means it was accepted.

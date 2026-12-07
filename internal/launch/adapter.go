@@ -12,7 +12,9 @@ import (
 	"lunar/internal/runs"
 )
 
-// Terminal is the owned pane of one run; see runs.Terminal.
+// Terminal is the owned pane of one run; see runs.Terminal. After a Frame, Keys
+// and Paste write only while the screen is still that frame, and otherwise return
+// runs.ErrNotSent.
 type Terminal interface {
 	Frame(ctx context.Context) (string, error)
 	Keys(ctx context.Context, keys ...string) error
@@ -111,7 +113,9 @@ type Adapter interface {
 	// Observe reads the frame and whatever the runtime recorded since cursor.
 	// frame is empty once the pane is gone.
 	Observe(ctx context.Context, run runs.Run, frame, cursor string) (Observation, error)
-	// Submit sends one turn. It is called only on a Composer frame.
+	// Submit sends one turn. It is called only on a Composer frame, and term
+	// writes only while that frame shows. A paste changes the screen: before
+	// submitting, wait until a new Frame shows a composer holding the text.
 	Submit(ctx context.Context, run runs.Run, term Terminal, text string) error
 	// Interrupt stops the turn in progress, keeping the process.
 	Interrupt(ctx context.Context, run runs.Run, term Terminal) error

@@ -200,6 +200,7 @@ func (a *fakeAdapter) FirstTurn(system, prompt string) string {
 }
 
 func (a *fakeAdapter) Observe(_ context.Context, _ runs.Run, frame, cursor string) (Observation, error) {
+	a.pause("observe")
 	seen := Observation{Phase: Booting, Cursor: cursor}
 	switch first, _, _ := strings.Cut(frame, "\n"); {
 	case first == "COMPOSER":
@@ -228,6 +229,10 @@ func (a *fakeAdapter) Observe(_ context.Context, _ runs.Run, frame, cursor strin
 func (a *fakeAdapter) Submit(ctx context.Context, _ runs.Run, term Terminal, text string) error {
 	if err := term.Paste(ctx, text); err != nil {
 		return err
+	}
+	frame, err := term.Frame(ctx)
+	if err != nil || !strings.HasPrefix(frame, "COMPOSER") {
+		return fmt.Errorf("pasted into %q: %v", frame, err)
 	}
 	if err := term.Keys(ctx, "Enter"); err != nil {
 		return fmt.Errorf("pasted but not submitted: %v", err)

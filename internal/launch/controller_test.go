@@ -1090,3 +1090,110 @@ func TestDismissedSendNeedsAFreshIdle(t *testing.T) {
 		t.Fatalf("pastes = %q", got)
 	}
 }
+
+// replaceDuringObserve swaps the screen after the next frame has been captured
+// and before the adapter has finished with it.
+func (f *fixture) replaceDuringObserve(id, screen, shows string) {
+	f.adapter.gateAt, f.adapter.gate = "observe", func() {
+		f.write("screen", screen)
+		f.shows(id, shows)
+	}
+}
+
+func TestTrustNeverConfirmsAScreenThatChanged(t *testing.T) {
+	for _, scenario := range []string{"trust-yes", "trust-no"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newFixture(t, scenario)
+			ctx := context.Background()
+			run := f.launch()
+			shown := f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil })
+			other := t.TempDir()
+			f.replaceDuringObserve(run.ID, "trust:"+other, "TRUST "+other)
+			if err := f.c.Trust(ctx, run.ID, shown.Trust.ID); !errors.Is(err, ErrStale) {
+				t.Fatalf("trust: %v", err)
+			}
+			f.settle()
+			if got := f.inputs(); len(got) != 0 {
+				t.Fatalf("the replacement dialog received %q", got)
+			}
+		})
+	}
+}
+
+func TestKickoffNeverReachesAScreenThatChanged(t *testing.T) {
+	f := newFixture(t, "")
+	ctx := context.Background()
+	run := f.launch()
+	f.shows(run.ID, "COMPOSER")
+	f.replaceDuringObserve(run.ID, "trust", "TRUST ")
+	if err := f.c.Step(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.settle()
+	if got := f.inputs(); len(got) != 0 {
+		t.Fatalf("the selector received %q", got)
+	}
+	if v := f.view(run.ID); v.Kickoff.State != runs.Queued {
+		t.Fatalf("kickoff %+v", v.Kickoff)
+	}
+	f.write("screen", "composer")
+	f.until(run.ID, "delivered", delivered)
+	if got := f.pastes(); len(got) != 1 {
+		t.Fatalf("pastes %q", got)
+	}
+}
+
+// What is on screen is compared as text, whatever it holds.
+func TestWritesFollowTheLastFrame(t *testing.T) {
+	f := newFixture(t, "")
+	ctx := context.Background()
+	run, err := f.c.Launch(ctx, f.request("k1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.shows(run.ID, "COMPOSER")
+	busy := "odd #{pane_id} #[x] a,b} ; \\ ^$.*+?()|[] {2} é漢 ─│╭╮ \"'`~;"
+	var rows []string
+	for i := range 45 {
+		rows = append(rows, fmt.Sprintf("%d %s", i, strings.Repeat("─", 190)))
+	}
+	for _, screen := range []string{busy + "\r\n\r\nrepeat\r\nrepeat\r\n" + strings.Repeat("wrapped ", 60) + ";", strings.Join(rows, "\r\n")} {
+		term, err := f.m.Terminal(ctx, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.write("screen", screen)
+		f.shows(run.ID, strings.ToUpper(string([]rune(screen)[:2])))
+		time.Sleep(100 * time.Millisecond)
+		if _, err := term.Frame(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := term.Keys(ctx, "Up"); err != nil {
+			t.Fatalf("unchanged screen: %v", err)
+		}
+		f.write("screen", screen+"!")
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			other, err := f.m.Terminal(ctx, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame, err := other.Frame(ctx)
+			if err != nil || time.Now().After(deadline) {
+				t.Fatalf("never changed: %q, %v", frame, err)
+			}
+			if strings.Contains(frame, "!") {
+				break
+			}
+		}
+		if err := term.Keys(ctx, "Down"); !errors.Is(err, runs.ErrNotSent) {
+			t.Fatalf("keys on a changed screen: %v", err)
+		}
+		if err := term.Paste(ctx, "late"); !errors.Is(err, runs.ErrNotSent) {
+			t.Fatalf("paste on a changed screen: %v", err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := f.inputs(); !slices.Equal(got, []string{"Up", "Up"}) {
+		t.Fatalf("inputs %q", got)
+	}
+}
