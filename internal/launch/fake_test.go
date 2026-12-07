@@ -213,7 +213,19 @@ func (a *fakeAdapter) Observe(_ context.Context, _ runs.Run, frame, cursor strin
 		seen.Phase = Selector
 	case strings.HasPrefix(first, "TRUST "):
 		seen.Phase = Trust
-		seen.Trust = &TrustPrompt{Dir: strings.TrimPrefix(first, "TRUST "), Selected: strings.Contains(frame, "> Yes"),
+		var marked string
+		for _, row := range strings.Split(frame, "\n") {
+			if strings.HasPrefix(row, "> ") {
+				marked = row
+			}
+		}
+		// A dialog highlighted by styling alone is read from the scenario's
+		// own knowledge, as a careless adapter might.
+		styled := read(filepath.Join(a.dir, "styled"))
+		if styled != "" {
+			marked = "  " + styled
+		}
+		seen.Trust = &TrustPrompt{Highlighted: marked, Dir: strings.TrimPrefix(first, "TRUST "), Selected: strings.Contains(frame, "> Yes") || styled == "Yes",
 			Text: strings.Replace(frame, "> ", "  ", 1),
 			Move: []string{"Down"}, Confirm: []string{"Enter"}}
 	}

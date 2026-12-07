@@ -233,26 +233,23 @@ func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 		}
 		return c.runs.CloseInteraction(ctx, runID)
 	}
+	// Without a pane to read, what the runtime records still counts and
+	// overdue sends still expire; only readiness and writes need a frame.
+	var frame string
 	term, err := c.runs.Terminal(ctx, runID)
-	if errors.Is(err, runs.ErrNotSent) {
-		c.setTrust(run, nil)
-		return c.expire(ctx, runID)
+	if err == nil {
+		frame, err = term.Frame(ctx)
 	}
-	if err != nil {
-		return err
-	}
-	frame, err := term.Frame(ctx)
-	if errors.Is(err, runs.ErrNotSent) {
-		// The pane went just now; reconciling will end the run.
-		c.setTrust(run, nil)
-		return nil
-	}
-	if err != nil {
+	readable := err == nil
+	if err != nil && !errors.Is(err, runs.ErrNotSent) {
 		return err
 	}
 	seen, err := c.observe(ctx, adapter, run, frame, state.Cursor)
 	if err != nil {
 		return err
+	}
+	if !readable {
+		seen.Phase, seen.Trust = Booting, nil
 	}
 	c.setTrust(run, seen.Trust)
 	if seen.Phase == Composer && run.State == runs.Starting {
@@ -430,7 +427,21 @@ func (c *Controller) dialog(ctx context.Context, adapter Adapter, run runs.Run, 
 	if id := c.setTrust(run, seen.Trust); id == "" || id != requestID {
 		return nil, nil
 	}
+	if seen.Trust != nil && !verifiable(frame, seen.Trust) {
+		seen.Trust.Highlighted = ""
+	}
 	return seen.Trust, nil
+}
+
+// verifiable reports whether the highlight of a dialog is part of the frame's
+// text, which is all that is compared when keys are written.
+func verifiable(frame string, p *TrustPrompt) bool {
+	has := func(text string) bool {
+		return slices.ContainsFunc(strings.Split(text, "\n"), func(row string) bool {
+			return strings.TrimRight(row, " \r") == strings.TrimRight(p.Highlighted, " \r")
+		})
+	}
+	return strings.TrimSpace(p.Highlighted) != "" && p.Text != "" && has(frame) && !has(p.Text)
 }
 
 // press answers the dialog last read from term. Nothing is pressed if the screen
@@ -469,7 +480,7 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 	if err != nil {
 		return err
 	}
-	if prompt == nil {
+	if prompt == nil || prompt.Highlighted == "" {
 		return ErrStale
 	}
 	if !prompt.Selected {
@@ -480,7 +491,7 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 			if prompt, err = c.dialog(ctx, adapter, run, term, requestID); err != nil {
 				return err
 			}
-			if prompt == nil {
+			if prompt == nil || prompt.Highlighted == "" {
 				return ErrStale
 			}
 			if prompt.Selected {
@@ -499,18 +510,18 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 	// Wait for the dialog to go, so that success means it was accepted.
 	for deadline := time.Now().Add(c.opts.TrustTimeout); ; time.Sleep(20 * time.Millisecond) {
 		frame, err := term.Frame(ctx)
-		if errors.Is(err, runs.ErrNotSent) {
-			return nil
-		}
-		if err != nil {
+		// A pane that cannot be read does not show that the dialog went.
+		if err != nil && !errors.Is(err, runs.ErrNotSent) {
 			return err
 		}
-		seen, err := adapter.Observe(ctx, run, frame, state.Cursor)
-		if err != nil {
-			return err
-		}
-		if _, ok := trustDir(run, seen.Trust); !ok || seen.Phase != Trust {
-			return nil
+		if err == nil {
+			seen, err := adapter.Observe(ctx, run, frame, state.Cursor)
+			if err != nil {
+				return err
+			}
+			if _, ok := trustDir(run, seen.Trust); !ok || seen.Phase != Trust {
+				return nil
+			}
 		}
 		if time.Now().After(deadline) {
 			return ErrUnconfirmed

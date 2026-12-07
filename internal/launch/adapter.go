@@ -14,7 +14,8 @@ import (
 
 // Terminal is the owned pane of one run; see runs.Terminal. After a Frame, Keys
 // and Paste write only while the screen is still that frame, and otherwise return
-// runs.ErrNotSent.
+// runs.ErrNotSent. A frame is text only, without colors or other attributes, and
+// so is that comparison: never take a selection from anything else.
 type Terminal interface {
 	Frame(ctx context.Context) (string, error)
 	Keys(ctx context.Context, keys ...string) error
@@ -43,6 +44,11 @@ type TrustPrompt struct {
 	// Text is everything the dialog says, leaving out which option is
 	// highlighted. A dialog with another Text or Dir is another dialog.
 	Text string
+	// Highlighted is the row of the frame that a textual marker, such as ">",
+	// shows as highlighted, exactly as it reads there; that row of Text is
+	// without the marker. Leave it empty if only styling shows the highlight:
+	// such a dialog cannot be verified, and nothing is pressed on it.
+	Highlighted string
 	// Selected means the highlighted option is the one that trusts Dir.
 	Selected bool
 	// Move are keys that bring the highlight to that option.
@@ -111,7 +117,8 @@ type Adapter interface {
 	// startup returns prompt; another puts both in the turn.
 	FirstTurn(system, prompt string) string
 	// Observe reads the frame and whatever the runtime recorded since cursor.
-	// frame is empty once the pane is gone.
+	// frame is empty while none can be read: the pane is gone, or scrolled back
+	// in a tmux mode. Records are still to be reported then.
 	Observe(ctx context.Context, run runs.Run, frame, cursor string) (Observation, error)
 	// Submit sends one turn. It is called only on a Composer frame, and term
 	// writes only while that frame shows. A paste changes the screen: before

@@ -1250,3 +1250,65 @@ func TestWritesFollowTheLastFrame(t *testing.T) {
 		t.Fatalf("inputs %q", got)
 	}
 }
+
+// A highlight shown by styling alone cannot be checked when keys are written, so
+// nothing is pressed, whether it stays or moves while the frame is read.
+func TestStyleOnlyHighlightIsNeverConfirmed(t *testing.T) {
+	for _, moves := range []bool{false, true} {
+		t.Run(fmt.Sprint(moves), func(t *testing.T) {
+			f := newFixture(t, "trust")
+			run := f.launch()
+			cwd := f.view(run.ID).Run.Cwd
+			dialog := func(yes, no string) string {
+				return "raw:TRUST " + cwd + "\r\n  " + yes + "Yes\x1b[0m\r\n  " + no + "No\x1b[0m"
+			}
+			f.write("styled", "Yes")
+			f.write("screen", dialog("\x1b[7m", ""))
+			f.shows(run.ID, "TRUST "+cwd+"\n  Yes")
+			v := f.until(run.ID, "asking", func(v View) bool { return v.Trust != nil })
+			if moves {
+				f.adapter.gateAt, f.adapter.gate = "observe", func() {
+					f.write("screen", dialog("", "\x1b[7m"))
+					time.Sleep(200 * time.Millisecond)
+				}
+			}
+			if err := f.c.Trust(context.Background(), run.ID, v.Trust.ID); !errors.Is(err, ErrStale) {
+				t.Fatalf("trust: %v", err)
+			}
+			f.settle()
+			if got := f.inputs(); len(got) != 0 {
+				t.Fatalf("inputs %q", got)
+			}
+		})
+	}
+}
+
+// Scrolling a pane back stops reads of its screen, not of what the runtime
+// records, nor the wait for an acknowledgment.
+func TestScrolledBackPaneStillSettlesSends(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ack  bool
+		want runs.Delivery
+	}{{"acknowledged", true, runs.Delivered}, {"timed out", false, runs.Unknown}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, "noack")
+			f.ack = 2 * time.Second
+			f.restart()
+			run := f.launch()
+			f.until(run.ID, "sending", func(v View) bool { return v.Kickoff.State == runs.Sending })
+			f.until(run.ID, "submitted", func(View) bool { return slices.Contains(f.inputs(), "Enter") })
+			pane := f.view(run.ID).Run
+			if out, err := exec.Command("tmux", "-S", pane.Socket, "copy-mode", "-t", pane.Pane.PaneID).CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			if tc.ack {
+				record(f.adapter.dir, "message", map[string]string{"id": "m", "role": "user", "text": f.pastes()[0]}, f.pastes()[0])
+			}
+			f.until(run.ID, string(tc.want), func(v View) bool { return v.Kickoff.State == tc.want })
+			if got := f.pastes(); len(got) != 1 {
+				t.Fatalf("pastes %q", got)
+			}
+		})
+	}
+}
