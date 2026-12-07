@@ -153,3 +153,18 @@ func (a *Adapter) answered(run runs.Run, c *call, payload map[string]any, result
 		payload["answers"] = answers
 	}
 }
+
+// Check implements launch.Checker: a call closed without a result says nothing
+// of the answer sent to it.
+func (a *Adapter) Check(_ launch.Answer, resolved json.RawMessage) json.RawMessage {
+	var got struct {
+		ID      string `json:"id"`
+		Outcome string `json:"outcome"`
+	}
+	if json.Unmarshal(resolved, &got) != nil || got.Outcome != "closed" && got.Outcome != "interrupted" {
+		return resolved
+	}
+	// Every value here is a string.
+	raw, _ := json.Marshal(map[string]string{"id": got.ID, "error": "Claude Code recorded no result for the answer sent."})
+	return raw
+}

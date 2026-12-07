@@ -1114,3 +1114,18 @@ func mustJSON(v any) json.RawMessage {
 	b, _ := json.Marshal(v)
 	return b
 }
+
+// A call closed without a result confirms nothing that was sent to it.
+func TestClosedAfterAnAnswerIsUnconfirmed(t *testing.T) {
+	a := &Adapter{}
+	for _, outcome := range []string{"closed", "interrupted"} {
+		got := string(a.Check(launch.Answer{}, json.RawMessage(`{"id":"q","outcome":"`+outcome+`"}`)))
+		if !strings.Contains(got, `"error"`) || strings.Contains(got, `"outcome"`) {
+			t.Fatal(got)
+		}
+	}
+	const answered = `{"id":"q","outcome":"answered"}`
+	if got := string(a.Check(launch.Answer{}, json.RawMessage(answered))); got != answered {
+		t.Fatal(got)
+	}
+}

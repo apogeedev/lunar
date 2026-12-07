@@ -24,6 +24,8 @@ type fakeAPI struct {
 	permissions, question string
 	messages              string
 	posts                 []string
+	// drop loses the response to a reply the server has taken.
+	drop bool
 }
 
 func (f *fakeAPI) set(fn func()) {
@@ -47,6 +49,9 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var body json.RawMessage
 		json.NewDecoder(r.Body).Decode(&body)
 		f.posts = append(f.posts, strings.TrimSpace(r.URL.Path+" "+string(body)))
+	}
+	if f.drop && r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/reply") {
+		panic(http.ErrAbortHandler)
 	}
 	switch r.URL.Path {
 	case "/session":
@@ -479,6 +484,43 @@ func TestResultAfterAcknowledgmentIsReconciled(t *testing.T) {
 		if c.want == "" && strings.Contains(got, "resolved") || c.want != "" && !strings.Contains(got, c.want) ||
 			strings.Contains(done.Cursor, "closing") {
 			t.Fatal(c.name, got, done.Cursor)
+		}
+	}
+}
+
+// A reply whose acknowledgment was lost leaves its request unconfirmed rather
+// than merely closed, until a result says what arrived.
+func TestLostAcknowledgmentIsUnconfirmed(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		ask  func(*fakeAPI)
+		ans  launch.Answer
+	}{
+		{"question", func(f *fakeAPI) { f.question = oneQuestion },
+			launch.Answer{Answers: []launch.Reply{{Selected: []string{"B"}}, {Selected: []string{"x"}}}}},
+		{"permission", func(f *fakeAPI) { f.permissions = twoPermissions }, launch.Answer{Outcome: "once"}},
+	} {
+		a, api, run, frame := fakeRun(t, "auto")
+		api.set(func() { c.ask(api) })
+		seen := observe(t, a, run, frame, "")
+		api.set(func() { api.drop = true })
+		err := a.Respond(context.Background(), run, nil, seen.Records[0].Payload, c.ans)
+		if err == nil || errors.Is(err, runs.ErrNotSent) {
+			t.Fatal(c.name, err)
+		}
+		api.set(func() { api.permissions, api.question = "", "" })
+		gone := observe(t, NewAdapter(a.dir), run, frame, seen.Cursor)
+		if got := payloads(gone); !strings.Contains(got, "has not confirmed it") || strings.Contains(got, `"closed"`) {
+			t.Fatal(c.name, got)
+		}
+		if c.name != "question" {
+			continue
+		}
+		api.set(func() {
+			api.messages = `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question","state":{"status":"completed","metadata":{"answers":[["B"],["x"]]}}}]}]`
+		})
+		if got := payloads(observe(t, a, run, frame, gone.Cursor)); !strings.Contains(got, `"outcome":"answered"`) {
+			t.Fatal(c.name, got)
 		}
 	}
 }

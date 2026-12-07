@@ -658,8 +658,9 @@ func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor
 		case status == "error" && result.Outcome != "rejected":
 			result = resolvedPayload{ID: o.ID, Error: "OpenCode reported an error for this question."}
 		case !known:
-			// A permission has nothing more to say.
-			if len(o.Questions) > 0 {
+			// A permission has nothing more to say, unless the acknowledgment
+			// of one sent from Lunar may yet come.
+			if _, sent := st.Sent[o.ID]; sent || len(o.Questions) > 0 {
 				return false
 			}
 			result = resolvedPayload{ID: o.ID, Outcome: "closed"}
@@ -689,7 +690,12 @@ func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor
 		if !settle(&o) {
 			// Taken from the user at once; a later event completes it.
 			if !o.Told {
-				b.add("closed:"+o.ID, runs.EventResolved, resolvedPayload{ID: o.ID, Outcome: "closed"}, "")
+				gone := resolvedPayload{ID: o.ID, Outcome: "closed"}
+				// A reply whose acknowledgment was lost may have arrived.
+				if _, sent := st.Sent[o.ID]; sent {
+					gone = resolvedPayload{ID: o.ID, Error: "Lunar sent a reply, but OpenCode has not confirmed it."}
+				}
+				b.add("closed:"+o.ID, runs.EventResolved, gone, "")
 			}
 			closing = append(closing, o)
 		}

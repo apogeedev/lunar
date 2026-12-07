@@ -211,6 +211,21 @@ try {
   await page.reload();
   check("and still is after reload", await failedTool());
 
+  step("A reply whose acknowledgment is lost");
+  await one.ask({ ...asked("que_lost"), lose: true });
+  await shows(form.getByText("Store que_lost?"));
+  await form.getByRole("radio", { name: "Alpha" }).check();
+  await submit.click();
+  const lost = async () => await shows(last.getByText("Store que_lost?")) && await shows(last.getByText("Question · not confirmed")) && await shows(last.getByText("has not confirmed it"));
+  check("is recorded as unconfirmed", await lost());
+  await page.waitForTimeout(32000); // past the acknowledgment timeout
+  await page.reload();
+  check("and still is after reload", await lost() && (await last.locator(".chosen").count()) === 0 && await gone(form));
+  const repeat = await api(`/api/runs/${one.id}/requests/que_lost`, { answers: [{ selected: ["Alpha"] }] });
+  check("with nothing delivered twice", repeat.error === "stale" && (await one.log()).filter((entry) => entry.path === "/question/que_lost/reply").length === 1, JSON.stringify(repeat));
+  await one.ask(completed("que_lost", [["Alpha"]]));
+  check("a later result confirms it", await shows(last.getByText("Answered question")) && await shows(last.getByText("✓ Alpha")));
+
   step("Two tabs, and an older response still on its way");
   const store1 = (id) => ({ question: [{ id, sessionID: "ses_1", questions: [{ question: `Store ${id}?`, options: [option("Alpha", "")] }] }] });
   const deliveries = async (id) => (await one.log()).filter((entry) => entry.path === `/question/${id}/reply`).length;

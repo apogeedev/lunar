@@ -9,6 +9,7 @@ const port = Number(args[args.indexOf("--port") + 1]);
 const messages = [];
 const log = [];
 let pending = { permission: [], question: [] };
+let drop = false; // lose the response to the next reply taken
 
 createServer(async (req, res) => {
   let body = "";
@@ -19,7 +20,8 @@ createServer(async (req, res) => {
   if (path === "/event") return res.writeHead(200, { "Content-Type": "text/event-stream" }).flushHeaders();
   if (path === "/_control") {
     // `parts` are tool calls the session's record shows from now on.
-    const { parts, ...asked } = input;
+    const { parts, lose, ...asked } = input;
+    drop = Boolean(lose);
     if (parts) messages.push({ info: { id: `msg_${messages.length + 1}`, role: "assistant", time: { created: Date.now(), completed: Date.now() } }, parts });
     pending = { permission: [], question: [], ...asked };
     return send(true);
@@ -40,6 +42,7 @@ createServer(async (req, res) => {
     if (!pending[kind].some((p) => p.id === id)) return send({}, 404);
     pending[kind] = pending[kind].filter((p) => p.id !== id);
     log.push({ path, body: input });
+    if (drop) return void res.destroy();
     return send(true);
   }
   send({}, 404);
