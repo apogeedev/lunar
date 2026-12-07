@@ -584,11 +584,11 @@ func TestRepeatedRequestGetsItsOwnTemporaryID(t *testing.T) {
 func TestOnlyAResultRecordConfirms(t *testing.T) {
 	r := newRig(t)
 	r.use("other", "Bash", map[string]string{"tool_use_id": "q1"})
-	if err := r.a.confirm(r.run, asked{ID: "q1"}); !errors.Is(err, launch.ErrUnconfirmed) {
+	if err := r.a.confirm(r.run, asked{ID: "q1"}, ""); !errors.Is(err, launch.ErrUnconfirmed) {
 		t.Fatal(err)
 	}
 	r.result("q1", "done", false)
-	if err := r.a.confirm(r.run, asked{ID: "q1"}); err != nil {
+	if err := r.a.confirm(r.run, asked{ID: "q1"}, ""); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -838,6 +838,104 @@ func TestQuestionResultMustConfirmSubmittedAnswer(t *testing.T) {
 		r.observe(p.frame)
 		if got := r.of(runs.EventResolved); len(got) != 1 || tc.ok != strings.Contains(got[0], `"answers":`) {
 			t.Error(name, got)
+		}
+	}
+}
+
+// The pane drops space ending a line, so these two commands are drawn the same.
+func TestReplacementPermissionOwnership(t *testing.T) {
+	input := map[string]string{"command": "printf 'a\nb'"}
+	other := map[string]string{"command": "printf 'a \nb'"}
+	yes := launch.Answer{Outcome: "Yes"}
+	replace := func(r *rig) {
+		r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": other, "tool_use_id": "p2"})
+		r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": other})
+	}
+	dialog := permissionScreen(input["command"], 0, "Yes", "No")
+	for _, observed := range []bool{false, true} {
+		r := newRig(t)
+		first := r.ask("p1", input)
+		replace(r)
+		if observed {
+			if got := r.observe(dialog).SelectorRequestID; got != "" {
+				t.Error("owner:", got)
+			}
+		}
+		p := &pane{frame: dialog}
+		err := r.a.Respond(context.Background(), r.run, p, first, yes)
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+			t.Error(observed, err, p.got)
+		}
+	}
+	// It replaces the first as the cursor moves.
+	for _, observed := range []bool{false, true} {
+		r := newRig(t)
+		first := r.ask("p1", input)
+		p := &pane{frame: permissionScreen(input["command"], 1, "Yes", "No"), react: func(p *pane, _ string) {
+			p.frame = dialog
+			replace(r)
+			if observed {
+				r.observe(dialog)
+			}
+		}}
+		err := r.a.Respond(context.Background(), r.run, p, first, yes)
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || !slices.Equal(p.got, []string{"Up"}) {
+			t.Error("moving", observed, err, p.got)
+		}
+	}
+}
+
+func TestPlanResultMustConfirmDecision(t *testing.T) {
+	for name, tc := range map[string]struct {
+		outcome string
+		result  any
+		failed  bool
+		ok      bool
+	}{
+		"approved":          {"approved", map[string]any{"plan": "p"}, false, true},
+		"approval declined": {"approved", rejection, true, false},
+		"late error":        {"approved", "Error: it failed late", true, false},
+		"declined":          {"declined", rejection, true, true},
+		"decline approved":  {"declined", map[string]any{"plan": "p"}, false, false},
+		"decline error":     {"declined", "Error: boom", true, false},
+	} {
+		r := newRig(t)
+		r.use("e1", planTool, map[string]string{"plan": "p"})
+		r.observe(planDialog)
+		p := &pane{frame: planDialog}
+		p.react = func(p *pane, key string) {
+			if key == "Down" {
+				p.frame = strings.Replace(strings.Replace(planDialog, "❯ 1.", "  1.", 1), "  2. Yes", "❯ 2. Yes", 1)
+				return
+			}
+			p.frame = composer("", "x")
+			r.result("e1", tc.result, tc.failed)
+		}
+		err := r.a.Respond(context.Background(), r.run, p, json.RawMessage(`{"id":"e1","type":"plan"}`), launch.Answer{Outcome: tc.outcome})
+		if tc.ok != (err == nil) || !tc.ok && (!errors.Is(err, launch.ErrUnconfirmed) || errors.Is(err, runs.ErrNotSent)) {
+			t.Error(name, err, p.got)
+		}
+	}
+}
+
+func TestPermissionResultMustMatchTheChoice(t *testing.T) {
+	for _, tc := range []struct {
+		outcome, result string
+		ok              bool
+	}{{"Yes", "done", true}, {"Yes", rejection, false}, {"No", rejection, true}, {"No", "done", false}} {
+		r := newRig(t)
+		perm := r.ask("p1", map[string]string{"command": "make"})
+		cursor := 0
+		if tc.outcome == "No" {
+			cursor = 1
+		}
+		p := &pane{frame: permissionScreen("make", cursor, "Yes", "No"), react: func(p *pane, _ string) {
+			p.frame = composer("", "x")
+			r.result("p1", tc.result, tc.result == rejection)
+		}}
+		err := r.a.Respond(context.Background(), r.run, p, perm, launch.Answer{Outcome: tc.outcome})
+		if tc.ok != (err == nil) || !tc.ok && !errors.Is(err, launch.ErrUnconfirmed) {
+			t.Error(tc, err, p.got)
 		}
 	}
 }

@@ -178,22 +178,50 @@ func (a *Adapter) ended(run runs.Run, id string) *ending {
 func (a *Adapter) resulted(run runs.Run, id string) bool { return a.ended(run, id) != nil }
 
 // confirm waits for the runtime's own record of how a call ended. Keys alone
-// never show that an answer arrived, and for questions the record has to hold
-// the answers, by the same reading the transcript shows.
-func (a *Adapter) confirm(run runs.Run, req asked) error {
+// never show that an answer arrived: the record has to agree with the decision,
+// and for questions hold the answers, by the same reading the transcript shows.
+// decision is the plan outcome or the permission row chosen.
+func (a *Adapter) confirm(run runs.Run, req asked, decision string) error {
 	for deadline := time.Now().Add(a.opts.Wait); ; time.Sleep(50 * time.Millisecond) {
 		if real, _ := a.canonical(run, req.ID); real != "" {
 			if end := a.ended(run, real); end != nil {
-				if req.Type != "question" {
-					return nil
+				switch req.Type {
+				case "question":
+					return a.accepted(run, req, end)
+				case "plan":
+					return decided(decision, end)
 				}
-				return a.accepted(run, req, end)
+				return permitted(decision, end)
 			}
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("no result was recorded: %w", launch.ErrUnconfirmed)
 		}
 	}
+}
+
+// decided checks a plan's result against the decision sent.
+func decided(decision string, end *ending) error {
+	outcome, problem := planResult(end.result, end.failed, end.output)
+	switch {
+	case problem != "":
+		return fmt.Errorf("%s: %w", problem, launch.ErrUnconfirmed)
+	case outcome != decision:
+		return fmt.Errorf("the plan was %s: %w", outcome, launch.ErrUnconfirmed)
+	}
+	return nil
+}
+
+// permitted checks a permission's result against the row chosen. A tool that was
+// allowed may fail on its own, so only a refusal tells the two apart.
+func permitted(label string, end *ending) error {
+	var reason string
+	_ = json.Unmarshal(end.result, &reason)
+	refused := reason == rejection
+	if refused && strings.HasPrefix(label, "Yes") || !refused && strings.HasPrefix(label, "No") {
+		return fmt.Errorf("the recorded result does not match %q: %w", label, launch.ErrUnconfirmed)
+	}
+	return nil
 }
 
 // accepted checks a question's result against the answers sent.
@@ -280,7 +308,7 @@ func matches(s screen, req asked) bool {
 }
 
 // owns reports whether the dialog shows the call of request id and nothing else
-// recorded could be what it shows instead.
+// recorded could be drawn the same.
 func (a *Adapter) owns(run runs.Run, id string, s screen) bool {
 	var now waiting
 	if json.Unmarshal([]byte(a.lastNote(run, "waiting")), &now) != nil {
@@ -292,19 +320,23 @@ func (a *Adapter) owns(run runs.Run, id string, s screen) bool {
 	if !sole || !slices.ContainsFunc(now.Calls, func(c *call) bool { return self(c.ID) && shows(s, c, cwd) }) {
 		return false
 	}
-	if slices.ContainsFunc(now.Calls, func(c *call) bool { return !self(c.ID) && shows(s, c, cwd) && !a.resulted(run, c.ID) }) {
+	if slices.ContainsFunc(now.Calls, func(c *call) bool { return !self(c.ID) && mayShow(s, c, cwd) && !a.resulted(run, c.ID) }) {
 		return false
 	}
 	// Hooks not observed yet may tell of the call now on screen.
 	hooks, err := a.readHooks(run)
 	return err == nil && !slices.ContainsFunc(hooks, func(h hookFile) bool {
 		return (h.Event == "PreToolUse" || h.Event == "PermissionRequest") && !slices.Contains(now.Hooks, h.file) &&
-			!self(h.ToolUseID) && shows(s, &call{Name: h.Tool, Input: h.Input}, cwd)
+			!self(h.ToolUseID) && mayShow(s, &call{Name: h.Tool, Input: h.Input}, cwd)
 	})
 }
 
 // choose picks row target of the dialog s and waits for it to go.
-func (a *Adapter) choose(ctx context.Context, run runs.Run, term launch.Terminal, s screen, target int, req asked) error {
+func (a *Adapter) choose(ctx context.Context, run runs.Run, term launch.Terminal, s screen, target int, req asked, decision string) error {
+	label := s.rows[target].label
+	if decision == "" {
+		decision = label
+	}
 	s, err := a.moveTo(ctx, term, s, target, sameAs(s, 0))
 	if err != nil {
 		return errors.Join(err, runs.ErrNotSent)
@@ -312,7 +344,7 @@ func (a *Adapter) choose(ctx context.Context, run runs.Run, term launch.Terminal
 	if err := term.Keys(ctx, "Enter"); err != nil {
 		return err
 	}
-	return a.confirm(run, req)
+	return a.confirm(run, req, decision)
 }
 
 func (a *Adapter) decide(ctx context.Context, run runs.Run, term launch.Terminal, req asked, outcome string) error {
@@ -334,7 +366,7 @@ func (a *Adapter) decide(ctx context.Context, run runs.Run, term launch.Terminal
 	if target < 0 {
 		return errUnsupported
 	}
-	return a.choose(ctx, run, term, s, target, req)
+	return a.choose(ctx, run, term, s, target, req, "")
 }
 
 // planChoice picks the row that approves a plan while granting the least.
@@ -361,13 +393,13 @@ func (a *Adapter) decidePlan(ctx context.Context, run runs.Run, term launch.Term
 		if target < 0 {
 			return errUnsupported
 		}
-		return a.choose(ctx, run, term, s, target, req)
+		return a.choose(ctx, run, term, s, target, req, outcome)
 	case "declined":
 		// Escape rejects the plan whatever the dialog offers.
 		if err := term.Keys(ctx, "Escape"); err != nil {
 			return err
 		}
-		return a.confirm(run, req)
+		return a.confirm(run, req, outcome)
 	}
 	return errUnsupported
 }
@@ -428,7 +460,7 @@ func (a *Adapter) answerQuestions(ctx context.Context, run runs.Run, term launch
 		case questionScreen:
 		default:
 			// A form of one question goes when it is answered.
-			return a.confirm(run, req)
+			return a.confirm(run, req, "")
 		}
 		i := activeQuestion(s, req.Questions)
 		if i < 0 || done[i] {
@@ -506,10 +538,10 @@ func (a *Adapter) submit(ctx context.Context, run runs.Run, term launch.Terminal
 		}
 		next, err := a.await(ctx, term, func(n screen) bool { return n.kind != reviewScreen })
 		if err == nil {
-			return a.confirm(run, req)
+			return a.confirm(run, req, "")
 		}
 		if a.resulted(run, req.ID) {
-			return a.confirm(run, req)
+			return a.confirm(run, req, "")
 		}
 		if !same(next) || next.text != s.text {
 			return err

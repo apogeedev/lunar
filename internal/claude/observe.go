@@ -442,6 +442,43 @@ func shows(s screen, c *call, cwd string) bool {
 	return regexp.MustCompile(`(^|[^\w-])` + name + `($|[^\w-])`).MatchString(s.head)
 }
 
+// mayShow reports whether a dialog could be drawn for the call once the pane has
+// lost whitespace: space ending a line, tabs and wraps. It never gives a dialog
+// to a call; it says which calls make one that shows another ambiguous.
+func mayShow(s screen, c *call, cwd string) bool {
+	if shows(s, c, cwd) {
+		return true
+	}
+	var in struct {
+		Command  string `json:"command"`
+		FilePath string `json:"file_path"`
+		URL      string `json:"url"`
+	}
+	_ = json.Unmarshal(c.Input, &in)
+	header, body, _ := dialogContext(s)
+	switch {
+	case in.Command != "":
+		var unbarred []string
+		for _, line := range body {
+			unbarred = append(unbarred, strings.TrimPrefix(line, " │"))
+		}
+		return squash(strings.Join(unbarred, "")) == squash(in.Command)
+	case in.FilePath != "":
+		if squash(strings.Join(body, "")) == squash("Read("+in.FilePath+")") {
+			return true
+		}
+		shown := squash(strings.Join(header, ""))
+		rel, err := filepath.Rel(cwd, in.FilePath)
+		return shown == squash(in.FilePath) || err == nil && shown == squash(rel)
+	case in.URL != "":
+		if i := slices.IndexFunc(body, func(l string) bool { return strings.HasPrefix(l, " prompt:") }); i >= 0 {
+			body = body[:i]
+		}
+		return squash(strings.Join(body, "")) == squash("url:"+in.URL)
+	}
+	return false
+}
+
 // isPlanDialog goes by what is next to the options: a long plan pushes the title
 // off the screen.
 func isPlanDialog(s screen) bool {
@@ -504,20 +541,24 @@ func (o *observation) owner(s screen) string {
 	return ""
 }
 
-// permissionOwner is the one waiting call a permission dialog shows. With more
-// than one, nothing says which it asks about, and none is offered.
+// permissionOwner is the one waiting call a permission dialog shows. When another
+// could be drawn the same, nothing says which it asks about, and none is offered.
 func (o *observation) permissionOwner(s screen) string {
-	var found []*call
+	var found, possible []*call
 	for _, c := range o.st.Calls {
-		if c.Asked && c.Name != askTool && c.Name != planTool && shows(s, c, o.run.Spec.Cwd) {
+		if !c.Asked || c.Name == askTool || c.Name == planTool || !mayShow(s, c, o.run.Spec.Cwd) {
+			continue
+		}
+		possible = append(possible, c)
+		if shows(s, c, o.run.Spec.Cwd) {
 			found = append(found, c)
 		}
 	}
 	if len(found) == 0 {
 		return ""
 	}
-	if len(found) > 1 {
-		o.emit("ambiguous:"+found[len(found)-1].ID, "notice", map[string]string{"text": "Claude Code's permission dialog could be " +
+	if len(possible) > 1 {
+		o.emit("ambiguous:"+possible[len(possible)-1].ID, "notice", map[string]string{"text": "Claude Code's permission dialog could be " +
 			"for more than one tool call. Answer it in the terminal."})
 		return ""
 	}
@@ -923,6 +964,20 @@ func (o *observation) closeCalls(outcome string) {
 // rejection is the result Claude Code records for a call the user refused.
 const rejection = "User rejected tool use"
 
+// planResult reads how a plan was decided. problem is set when it failed for
+// another reason than the user declining it.
+func planResult(result json.RawMessage, failed bool, output string) (outcome, problem string) {
+	if !failed {
+		return "approved", ""
+	}
+	var reason string
+	_ = json.Unmarshal(result, &reason)
+	if reason == rejection {
+		return "declined", ""
+	}
+	return "declined", cmp.Or(reason, output, "The plan decision failed.")
+}
+
 // finished resolves the request of a call that now has a result.
 func (o *observation) finished(id string, result json.RawMessage, failed bool, output string) {
 	c := o.st.find(id)
@@ -940,12 +995,10 @@ func (o *observation) finished(id string, result json.RawMessage, failed bool, o
 	case c.Name == askTool:
 		o.a.answered(o.run, c, payload, result, rejected, failed, output)
 	case c.Name == planTool:
-		payload["outcome"] = "approved"
-		if failed {
-			payload["outcome"] = "declined"
-			if !rejected {
-				payload["error"] = cmp.Or(reason, output, "The plan decision failed.")
-			}
+		outcome, problem := planResult(result, failed, output)
+		payload["outcome"] = outcome
+		if problem != "" {
+			payload["error"] = problem
 		}
 	case c.Asked:
 		payload["outcome"] = "allowed"
