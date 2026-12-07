@@ -254,7 +254,8 @@ func (m *Manager) PutQueued(ctx context.Context, runID, id, replaces, text strin
 // and returns it. op names the caller's withdrawal: repeating it returns the same
 // result, even after the slot is reused, so a lost answer can be asked for again.
 // Any other op on that input, and one that is being sent or was delivered, is
-// ErrConflict, so that only one caller takes the text back.
+// ErrConflict, so that only one caller takes the text back. An ended run takes no
+// new withdrawal, but still answers for one made while it was live.
 func (m *Manager) CancelInput(ctx context.Context, runID, id, op string) (Input, error) {
 	in := Input{ID: id, State: Cancelled}
 	if op == "" {
@@ -276,6 +277,13 @@ func (m *Manager) CancelInput(ctx context.Context, runID, id, op string) (Input,
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return in, fmt.Errorf("cancel input: %w", err)
+	}
+	run, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM runs WHERE id = ?`, runID))
+	if err != nil {
+		return in, err
+	}
+	if !run.Live() {
+		return in, ErrConflict
 	}
 	err = tx.QueryRowContext(ctx, `UPDATE inputs SET state = ?, error = ''
 		WHERE run_id = ? AND id = ? AND state IN (?, ?, ?) RETURNING text`,

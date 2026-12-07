@@ -252,6 +252,40 @@ try {
   await other.unroute("**/interaction");
   await other.close();
 
+  step("A tab that inherits this one's storage");
+  const spare = await open(first);
+  const spareBox = spare.locator(".composer textarea");
+  await spareBox.fill("");
+  await type("withdraw me once");
+  await box.press("Enter");
+  await queuedText("withdraw me once");
+  await spare.close();
+  const offline = (route) => route.abort();
+  await context.route("**/inputs/*", offline);
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
+  const [child] = await Promise.all([context.waitForEvent("page"), page.evaluate(() => { window.open(location.href); })]);
+  child.on("pageerror", (e) => errors.push(String(e)));
+  const childBox = child.locator(".composer textarea");
+  await childBox.waitFor();
+  await child.waitForTimeout(2000); // past the wait for the original's lock
+  await context.unroute("**/inputs/*", offline);
+  await value("withdraw me once");
+  await child.waitForTimeout(2500);
+  check("only the original takes the text back", (await box.inputValue()) === "withdraw me once" && (await childBox.inputValue()) === "");
+  await child.close();
+  await box.press("Enter");
+  await queuedText("withdraw me once");
+  await context.route("**/inputs/*", offline);
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
+  await page.reload();
+  await context.unroute("**/inputs/*", offline);
+  check("while a reload still recovers it", await value("withdraw me once") && await noQueue());
+  await box.fill("tab one again");
+  await box.press("Enter");
+  await queuedText("tab one again");
+
   step("Drafts stay with their run");
   await box.fill("draft for one");
   await page.locator(".rail-item").filter({ hasText: "Second card" }).click();
@@ -299,6 +333,61 @@ try {
     return sendFollowUp(id, { id: "late", replaces: "", request: "", text: "late" }).then(() => "", (e) => e.code);
   }, one);
   check("an ended run takes no input", refused === "conflict", refused);
+
+  step("What an ended run leaves behind");
+  // `lose` leaves something unconfirmed on a fresh run, which then ends.
+  const endedWith = async (title, lose) => {
+    const card = (await api("/api/cards", { project, prompt: title })).id;
+    const run = seed("start", card);
+    started.push(run);
+    seed("append", run, [working]);
+    const tab = await open(card);
+    await until(async () => (await tab.locator(".composer .send").textContent()) === "Queue");
+    await lose(tab, run);
+    seed("end", run);
+    await until(async () => (await tab.locator(".composer textarea").count()) === 0);
+    return { tab, run };
+  };
+  const lostSend = (draft) => async (tab) => {
+    await tab.route("**/queue", (route) => route.abort());
+    await tab.locator(".composer textarea").fill("was it sent?");
+    await tab.locator(".composer textarea").press("Enter");
+    await tab.locator(".unconfirmed").waitFor();
+    await tab.locator(".composer textarea").fill(draft);
+  };
+  for (const draft of ["typed since", ""]) {
+    const { tab } = await endedWith(`Lost send ${draft}`, lostSend(draft));
+    await tab.reload();
+    const attempt = tab.locator('.input-slot[data-slot="attempt"]');
+    const kept = tab.locator('.input-slot[data-slot="draft"] .typed');
+    check(`an unconfirmed send stays readable beside ${draft ? "an edited" : "a cleared"} draft`,
+      await until(async () => (await attempt.count()) === 1 && (await attempt.textContent()).includes("Delivery unconfirmed")
+        && (await attempt.locator(".typed").textContent()) === "was it sent?"
+        && (draft ? (await kept.textContent()) === draft : (await kept.count()) === 0)));
+    await tab.close();
+  }
+  for (const committed of [false, true]) {
+    const lose = async (tab) => {
+      await tab.locator(".composer textarea").fill("take me back");
+      await tab.locator(".composer textarea").press("Enter");
+      await tab.route("**/inputs/*", async (route) => { if (committed) await route.fetch(); await route.abort(); });
+      await tab.getByRole("button", { name: "Cancel and edit" }).click();
+      await until(async () => (await tab.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
+    };
+    const { tab, run } = await endedWith(`Lost cancel ${committed}`, lose);
+    const answered = tab.waitForResponse((r) => r.request().method() === "DELETE");
+    await tab.unroute("**/inputs/*");
+    const status = (await answered).status();
+    const state = (await view(run)).queue.state;
+    if (committed) {
+      const kept = tab.locator('.input-slot[data-slot="draft"] .typed');
+      check("a cancel made while live is still recovered", status === 200 && state === "cancelled"
+        && await until(async () => (await kept.count()) === 1 && (await kept.textContent()) === "take me back"), `${status} ${state}`);
+    } else {
+      check("an ended run's queue cannot be cancelled", status === 409 && state !== "cancelled", `${status} ${state}`);
+    }
+    await tab.close();
+  }
 
   step("A new run of the same card");
   const next = seed("start", first);

@@ -41,6 +41,38 @@ function saveDraft(run, draft) {
 
 const change = (run, edit) => saveDraft(run, edit(loadDraft(run)));
 
+// A tab opened from this one, or duplicated, starts with a copy of its storage.
+// The pending withdrawals stay with the original, so their text comes back once.
+// A tab is told apart by a lock its document holds for as long as it lives.
+const TAB_KEY = "lunar.tab";
+
+// Waits a moment, as a reload may ask before the old document has let go.
+const holdTab = (tab) => new Promise((resolve) => {
+  navigator.locks.request(`${TAB_KEY}.${tab}`, { signal: AbortSignal.timeout(1000) }, () => {
+    resolve(true);
+    return new Promise(() => {});
+  }).catch(() => resolve(false));
+});
+
+async function claimTab() {
+  try {
+    const stored = sessionStorage.getItem(TAB_KEY);
+    if (stored && await holdTab(stored)) return;
+    if (stored) {
+      for (const name of Object.keys(sessionStorage).filter((name) => name.startsWith(key("")))) {
+        change(name.slice(key("").length), (draft) => ({ ...draft, cancels: [] }));
+      }
+    }
+    const tab = crypto.randomUUID();
+    sessionStorage.setItem(TAB_KEY, tab);
+    await holdTab(tab);
+  } catch (error) {
+    console.warn(error);
+  }
+}
+
+const claimed = claimTab();
+
 const CANCEL_UNCONFIRMED = "Couldn’t confirm the cancel. Lunar will keep trying, and the text returns here once it succeeds.";
 
 const SEND_REFUSED = {
@@ -134,16 +166,21 @@ export function composer(first, { activity, ended }) {
   function draw() {
     if (closed) return;
     const draft = over ? loadDraft(id) : null;
-    const signature = JSON.stringify([over, view?.kickoff, view?.queue, draft?.text]);
+    const signature = JSON.stringify([over, view?.kickoff, view?.queue, draft?.text, draft?.attempt]);
     if (signature !== drawn) {
       drawn = signature;
       const held = slots.contains(document.activeElement);
       const nodes = [slot("kickoff", view?.kickoff), slot("queue", view?.queue)].filter(Boolean);
-      // What was never sent stays readable after the run has gone.
-      if (draft?.text) {
-        nodes.push(el("div", { class: "input-slot", "data-slot": "draft" },
-          el("p", {}, el("strong", {}, "Unsent draft"), draft.attempt?.text === draft.text ? " · Delivery unconfirmed" : " · Not delivered"),
-          el("p", { class: "typed" }, draft.text)));
+      // What was never confirmed or never sent stays readable after the run has
+      // gone. A send the queue slot already shows is not repeated.
+      const left = (kind, name, status, text) => el("div", { class: "input-slot", "data-slot": kind },
+        el("p", {}, el("strong", {}, name), ` · ${status}`), el("p", { class: "typed" }, text));
+      const attempt = draft?.attempt;
+      if (attempt && attempt.id !== view?.queue?.id) {
+        nodes.push(left("attempt", "Unconfirmed send", "Delivery unconfirmed", attempt.text));
+      }
+      if (draft?.text && draft.text !== attempt?.text) {
+        nodes.push(left("draft", "Unsent draft", "Not delivered", draft.text));
       }
       slots.replaceChildren(...nodes);
       if (held && !over) input.focus();
@@ -169,6 +206,7 @@ export function composer(first, { activity, ended }) {
 
   async function poll() {
     clearTimeout(timer);
+    await claimed; // nothing is withdrawn on inherited say-so
     if (closed) return;
     if (!busy) {
       try {
