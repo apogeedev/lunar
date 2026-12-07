@@ -5,6 +5,7 @@ package main
 import (
 	"path/filepath"
 
+	"lunar/internal/claude"
 	"lunar/internal/launch"
 	"lunar/internal/opencode"
 )
@@ -12,5 +13,8 @@ import (
 // runtimeAdapters are the runtimes that can be launched. A runtime without an
 // adapter answers runtime_unsupported.
 func runtimeAdapters(root string) map[string]launch.Adapter {
-	return map[string]launch.Adapter{"opencode": opencode.NewAdapter(filepath.Join(root, "runs", "opencode"))}
+	return map[string]launch.Adapter{
+		"claude":   claude.New(claude.Options{Dir: filepath.Join(root, "runs", "claude")}),
+		"opencode": opencode.NewAdapter(filepath.Join(root, "runs", "opencode")),
+	}
 }

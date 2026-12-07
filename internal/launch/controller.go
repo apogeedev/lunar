@@ -28,6 +28,9 @@ var (
 	// ErrModeChanged means the permission mode is no longer the one the caller
 	// showed for the launch.
 	ErrModeChanged = errors.New("permission mode has changed")
+	// ErrUnsupportedInput means the runtime would change this input before it
+	// reaches the agent. Nothing was written and the original text is retained.
+	ErrUnsupportedInput = errors.New("runtime cannot deliver this input unchanged")
 )
 
 // Options configures a Controller.
@@ -359,6 +362,8 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, ErrUnsupportedInput):
+		return errors.Join(err, c.runs.SettleInput(ctx, run.ID, next.ID, runs.Failed, "unsupported_input"))
 	case errors.Is(err, runs.ErrNotSent):
 		return c.runs.SettleInput(ctx, run.ID, next.ID, runs.Queued, "not_sent")
 	default:

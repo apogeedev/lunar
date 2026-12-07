@@ -1,0 +1,1115 @@
+package claude
+
+// Quota-free checks on screens and records as Claude Code 2.1.337 shows and
+// writes them.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"lunar/internal/launch"
+	"lunar/internal/runs"
+)
+
+var rule = strings.Repeat("─", 80)
+
+// An earlier reply, and an old dialog, above whatever is live.
+var scrollback = "⏺ Here is a list:\n\n  1. Yes\n  2. No\n\n Enter to confirm · Esc to cancel\n"
+
+func composer(content, footer string) string {
+	return scrollback + rule + "\n❯ " + content + "\n" + rule + "\n  " + footer
+}
+
+func trust(dir string, yes bool) string {
+	no, ok := "❯ No, exit", "  Yes, I trust this folder"
+	if yes {
+		no, ok = "  No, exit", "❯ Yes, I trust this folder"
+	}
+	return rule + "\n Accessing workspace:\n\n " + dir + "\n\n Quick safety check: Is this a project you trust?\n\n " +
+		no + "\n " + ok + "\n\n Enter to confirm · Esc to cancel\n\n\n"
+}
+
+func permissionScreen(command string, cursor int, options ...string) string {
+	dashes := strings.Repeat("╌", 80)
+	if strings.Contains(command, "\n") {
+		command = "│ " + strings.ReplaceAll(command, "\n", "\n │ ")
+	}
+	out := scrollback + rule + "\n Bash command\n Remove things\n\n" + dashes + "\n " + command + "\n" + dashes + "\n\n Do you want to proceed?\n"
+	for i, o := range options {
+		mark := "  "
+		if i == cursor {
+			mark = "❯ "
+		}
+		out += fmt.Sprintf(" %s%d. %s\n", mark, i+1, o)
+	}
+	return out + "\n Esc to cancel · Tab to amend\n"
+}
+
+const planDialog = `▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Ready to code?
+   Here is Claude's plan:
+
+   1. Do the first thing
+  ────────────────────────────
+   Would you like to proceed?
+
+   ❯ 1. Yes, and use auto mode
+     2. Yes, manually approve edits
+     3. Tell Claude what to change
+        shift+tab to approve with this feedback
+
+   ctrl+g to edit in VS Code · plan.md`
+
+func TestScreens(t *testing.T) {
+	two := []string{"Yes", "No"}
+	four := []string{"Yes", "Yes, and don’t ask again for: python3", "Yes, and switch to auto mode", "No"}
+	for name, tc := range map[string]struct {
+		frame string
+		kind  screenKind
+		rows  int
+	}{
+		"idle composer":                {composer("Try \"fix the tests\"", "⏵⏵ accept edits on · ? for shortcuts"), composerScreen, 0},
+		"numbered text in composer":    {composer("1. one\n  2. two", "accept edits on"), composerScreen, 0},
+		"markdown list alone":          {scrollback, otherScreen, 0},
+		"list without a cursor":        {rule + "\n Pick\n   1. Yes\n   2. No\n", otherScreen, 0},
+		"two choices":                  {permissionScreen("rm x", 0, two...), choiceScreen, 2},
+		"three, cursor later":          {permissionScreen("rm x", 2, four[:3]...), choiceScreen, 3},
+		"four, with a footer":          {permissionScreen("rm x", 1, four...) + " ctrl+e to explain\n", choiceScreen, 4},
+		"new permission footer":        {strings.Replace(permissionScreen("rm x", 1, four...), "Esc to cancel · Tab to amend", "Tab to amend · Esc to cancel", 1), choiceScreen, 4},
+		"plan review":                  {planDialog, choiceScreen, 3},
+		"trust":                        {trust("/tmp/x", false), trustScreen, 2},
+		"stale trust above a composer": {trust("/tmp/x", false) + composer("", "x"), composerScreen, 0},
+		"waiting for a dialog":         {"  Waiting for permission…\n" + rule + "\n❯ \n" + rule, pendingScreen, 0},
+		"shell prompt":                 {rule + "\n! ls\n" + rule + "\n  ! for shell mode", otherScreen, 0},
+	} {
+		if s := parseScreen(tc.frame); s.kind != tc.kind || len(s.rows) != tc.rows {
+			t.Errorf("%s: kind %d with %d rows", name, s.kind, len(s.rows))
+		}
+	}
+	if !parseScreen(composer("", "esc to interrupt")).working {
+		t.Error("working composer")
+	}
+	if !holds("[Pasted text #3 +2 lines]", "a\nb\nc") || holds("draft [Pasted text #3]", "x") || holds("old text new", "new") {
+		t.Error("composer content")
+	}
+}
+
+func TestClaude339QuestionScreens(t *testing.T) {
+	footer := "\n  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel\n"
+	single := rule + "\n  Ask · Letter\n\n  Which letter?\n  ❯ 1. Alpha\n       About Alpha\n    2. Beta\n       About Beta\n    3. Gamma\n       About Gamma\n    4. Type something else\n" + footer
+	multi := rule + "\n  Ask  Colour ✔   Fruit   Shape   Size   Submit\n\n  Which fruits, if any?\n  ❯ 1. [ ] Apple\n           About Apple\n    2. [x] Banana\n           About Banana\n    3. [ ] Cherry\n           About Cherry\n    4. [ ] Type something else\n       Next\n\n  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel\n"
+	custom := strings.Replace(single, "4. Type something else", "4. A sentence, with é漢", 1)
+	review := rule + "\n  Ask  Colour ✔   Fruit ✔   Shape ✔   Size ✔   Submit\n\n  Colour: Green\n  Fruit: Apple, Cherry, \"plums, and Banana\"\n  Shape: A sentence, with Large, \"quotes\" and é漢 — long\n         long end\n  Size: Large\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel\n"
+	for name, tc := range map[string]struct {
+		frame string
+		kind  screenKind
+		rows  int
+	}{
+		"single":     {single, questionScreen, 4},
+		"multiple":   {multi, questionScreen, 5},
+		"custom":     {custom, questionScreen, 4},
+		"review":     {review, reviewScreen, 2},
+		"scrollback": {single + composer("", "idle"), composerScreen, 0},
+		"no cursor":  {strings.Replace(single, "❯ 1.", "  1.", 1), otherScreen, 0},
+	} {
+		s := parseScreen(tc.frame)
+		if s.kind != tc.kind || len(s.rows) != tc.rows {
+			t.Errorf("%s: kind %d rows %d", name, s.kind, len(s.rows))
+		}
+	}
+	if !emptyField(parseScreen(single).rows[3].label) || parseScreen(multi).rows[1].checked != true {
+		t.Fatal("new custom row or checkbox")
+	}
+	questions := []question{
+		{Header: "Colour"}, {Header: "Fruit", MultiSelect: true}, {Header: "Shape"}, {Header: "Size"},
+	}
+	replies := []launch.Reply{{Selected: []string{"Green"}}, {Selected: []string{"Cherry", "Apple"}, Text: "plums, and Banana"}, {Text: "A sentence, with Large, \"quotes\" and é漢 — long long end"}, {Selected: []string{"Large"}}}
+	for i := range questions {
+		for _, label := range replies[i].Selected {
+			questions[i].Options = append(questions[i].Options, option{Label: label})
+		}
+	}
+	if !reviewed(parseScreen(review), questions, replies) {
+		t.Fatal("review recap")
+	}
+	replies[1].Text = "different"
+	if reviewed(parseScreen(review), questions, replies) {
+		t.Fatal("accepted different recap")
+	}
+}
+
+func TestUnknownAskLayoutDoesNotReportStale(t *testing.T) {
+	r := newRig(t)
+	p := &pane{frame: rule + "\n  Ask · Pick\n\n  Which?\n  ❯ 1. A\n    2. B\n\n  Press F to choose · Esc to cancel\n"}
+	err := r.a.Respond(context.Background(), r.run, p, questionRequest(),
+		launch.Answer{Answers: []launch.Reply{{Selected: []string{"A"}}}})
+	if !errors.Is(err, runs.ErrInvalid) || !errors.Is(err, runs.ErrNotSent) || errors.Is(err, launch.ErrStale) || len(p.got) != 0 {
+		t.Fatal(err, p.got)
+	}
+}
+
+type rig struct {
+	t      *testing.T
+	a      *Adapter
+	run    runs.Run
+	cursor string
+	log    string
+	// events are the records seen so far, by source key.
+	events []launch.Record
+	keys   map[string]bool
+}
+
+func newRig(t *testing.T) *rig {
+	root := t.TempDir()
+	r := &rig{t: t, run: runs.Run{ID: "run1", Spec: runs.Spec{Cwd: root, Mode: "auto"}}, keys: map[string]bool{},
+		a: New(Options{Dir: filepath.Join(root, "state"), Config: filepath.Join(root, "config"), Bin: "/bin/claude",
+			Wait: 200 * time.Millisecond, Settle: time.Millisecond})}
+	if _, err := r.a.Command(context.Background(), launch.Start{Run: r.run}); err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "config", "projects", "p")
+	os.MkdirAll(project, 0o700)
+	r.log = filepath.Join(project, sessionID(r.run)+".jsonl")
+	return r
+}
+
+func (r *rig) append(v map[string]any) {
+	b, _ := json.Marshal(v)
+	f, _ := os.OpenFile(r.log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f.Write(append(b, '\n'))
+	f.Close()
+}
+
+func (r *rig) said(uuid, role string, content any) {
+	r.append(map[string]any{"type": role, "uuid": uuid, "message": map[string]any{"content": content}})
+}
+
+func (r *rig) use(id, name string, input any) {
+	r.said("u-"+id, "assistant", []any{map[string]any{"type": "tool_use", "id": id, "name": name, "input": input}})
+}
+
+func (r *rig) result(id string, structured any, failed bool) {
+	r.append(map[string]any{"type": "user", "uuid": "r-" + id, "toolUseResult": structured, "message": map[string]any{
+		"content": []any{map[string]any{"type": "tool_result", "tool_use_id": id, "content": "prose", "is_error": failed}}}})
+}
+
+var hookNumber int
+
+func (r *rig) hook(event string, fields map[string]any) {
+	hookNumber++
+	fields["hook_event_name"], fields["session_id"] = event, sessionID(r.run)
+	b, _ := json.Marshal(fields)
+	os.WriteFile(filepath.Join(r.a.hooks(r.run), fmt.Sprintf("new.%04d.json", hookNumber)), b, 0o600)
+}
+
+// observe stores records as the controller does: once per source key.
+func (r *rig) observe(frame string) launch.Observation {
+	r.t.Helper()
+	seen, err := r.a.Observe(context.Background(), r.run, frame, r.cursor)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.cursor = seen.Cursor
+	for _, rec := range seen.Records {
+		if !r.keys[rec.SourceKey] {
+			r.keys[rec.SourceKey] = true
+			r.events = append(r.events, rec)
+		}
+	}
+	return seen
+}
+
+func (r *rig) of(kind string) (out []string) {
+	for _, e := range r.events {
+		if e.Kind == kind {
+			out = append(out, string(e.Payload))
+		}
+	}
+	return out
+}
+
+func TestCommand(t *testing.T) {
+	r := newRig(t)
+	run := r.run
+	run.Model, run.Effort = "sonnet", "high"
+	auto, err := r.a.Command(context.Background(), launch.Start{Run: run, System: "card context"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.Join(auto.Argv, "\x00")
+	for _, want := range []string{"--session-id\x00" + sessionID(run), "--append-system-prompt\x00card context",
+		"--model\x00sonnet", "--effort\x00high", "--permission-mode\x00acceptEdits", "--settings\x00{"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	run.Mode = "yolo"
+	yolo, _ := r.a.Command(context.Background(), launch.Start{Run: run})
+	if !slices.Contains(yolo.Argv, "--dangerously-skip-permissions") || slices.Contains(yolo.Argv, "--permission-mode") {
+		t.Error("yolo:", yolo.Argv)
+	}
+	run.Effort = "extreme"
+	if _, err := r.a.Command(context.Background(), launch.Start{Run: run}); !errors.Is(err, runs.ErrInvalid) {
+		t.Error("effort:", err)
+	}
+	other := r.run
+	other.ID = "run2"
+	if sessionID(other) == sessionID(r.run) || r.a.FirstTurn("system", "prompt") != "prompt" {
+		t.Error("session or first turn")
+	}
+}
+
+func TestTranscriptCursorAndAcknowledgment(t *testing.T) {
+	r := newRig(t)
+	wire := "-a\n\tb"
+	r.a.note(r.run, "sent", wire)
+	r.said("m1", "user", "\n\n<pasted_content id=\"ab\">\n-a\n    b\n</pasted_content id=\"ab\">\n")
+	r.said("m2", "assistant", []any{map[string]any{"type": "text", "text": "hi"}})
+	r.use("t1", "Read", map[string]string{"file_path": "/x"})
+	// A line half written is left for the next look.
+	f, _ := os.OpenFile(r.log, os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString(`{"type":"user","uuid":"m3","message":{"content":"lat`)
+	seen := r.observe("")
+	if len(seen.Records) != 3 || seen.Records[0].Accepts != wire || seen.Records[1].Accepts != "" ||
+		!strings.Contains(string(seen.Records[0].Payload), `"text":"-a\n    b"`) {
+		t.Fatalf("%+v", seen.Records)
+	}
+	f.WriteString("er\"}}\n")
+	f.Close()
+	r.result("t1", map[string]any{}, false)
+	// A restarted adapter carries on from the cursor.
+	r.a = New(r.a.opts)
+	seen = r.observe("")
+	if len(seen.Records) != 2 || seen.Records[0].SourceKey != "message:m3" || seen.Records[1].Kind != "tool_result" {
+		t.Fatalf("%+v", seen.Records)
+	}
+	if len(r.observe("").Records) != 0 {
+		t.Fatal("read twice")
+	}
+}
+
+func TestTypedMarkupIsTheUsersOwn(t *testing.T) {
+	r := newRig(t)
+	human, system := map[string]any{"kind": "human"}, map[string]any{"kind": "task-notification"}
+	record := func(uuid, text string, origin map[string]any, source string) {
+		v := map[string]any{"type": "user", "uuid": uuid, "origin": origin, "message": map[string]any{"content": text}}
+		if source != "" {
+			v["promptSource"] = source
+		}
+		r.append(v)
+	}
+	literal := []string{
+		"<task-notification> scen:one </task-notification>",
+		"<local-command-stdout>x</local-command-stdout>",
+		"<command-name>/a</command-name><command-args>b</command-args>",
+		"[Request interrupted by user",
+	}
+	for i, text := range literal {
+		r.a.note(r.run, "sent", text)
+		record(fmt.Sprint("typed", i), text, human, "typed")
+	}
+	// What Claude Code wrote itself acknowledges nothing, even the same words.
+	record("generated", literal[0], system, "system")
+	record("command", "<command-name>/init</command-name>\n<command-args>now</command-args>", human, "")
+	seen := r.observe("")
+	var got, accepted []string
+	for _, rec := range seen.Records {
+		var p struct{ Role, Text string }
+		json.Unmarshal(rec.Payload, &p)
+		if rec.Kind != "message" || p.Role != "user" {
+			t.Fatalf("%s %s", rec.Kind, rec.Payload)
+		}
+		got = append(got, p.Text)
+		if rec.Accepts != "" {
+			accepted = append(accepted, rec.Accepts)
+		}
+	}
+	if !slices.Equal(got, append(slices.Clone(literal), "/init now")) || !slices.Equal(accepted, literal) {
+		t.Fatalf("said %q accepted %q", got, accepted)
+	}
+	// Neither another look nor a restarted adapter repeats them.
+	r.a = New(r.a.opts)
+	if again := r.observe("").Records; len(again) != 0 {
+		t.Fatalf("%+v", again)
+	}
+}
+
+var ab = map[string]any{"questions": []any{map[string]any{"question": "Which?", "options": []any{
+	map[string]any{"label": "A"}, map[string]any{"label": "B, too"}}, "multiSelect": true}}}
+
+func TestCorrelation(t *testing.T) {
+	for name, hookFirst := range map[string]bool{"hook first": true, "transcript first": false} {
+		r := newRig(t)
+		pre := map[string]any{"tool_name": askTool, "tool_input": ab, "tool_use_id": "q1"}
+		if hookFirst {
+			r.hook("PreToolUse", pre)
+			r.hook("PermissionRequest", map[string]any{"tool_name": askTool, "tool_input": ab})
+		} else {
+			r.use("q1", askTool, ab)
+		}
+		r.observe("")
+		r.use("q1", askTool, ab)
+		r.hook("PreToolUse", pre) // duplicate
+		r.observe("")
+		r.result("q1", map[string]any{"answers": map[string]string{"Which?": `B, too, A`}}, false)
+		r.observe("")
+		// A late hook and a repeated result after a reload add nothing.
+		r.hook("PreToolUse", pre)
+		r.result("q1", map[string]any{"answers": map[string]string{"Which?": "A"}}, false)
+		r.observe("")
+		if q, a := r.of(runs.EventRequest), r.of(runs.EventResolved); len(q) != 1 || len(a) != 1 ||
+			a[0] != `{"answers":[{"selected":["B, too","A"]}],"id":"q1"}` || len(r.of("tool_call")) != 0 {
+			t.Errorf("%s: %q %q", name, q, a)
+		}
+	}
+}
+
+func TestPermissionRequests(t *testing.T) {
+	r := newRig(t)
+	input := map[string]string{"command": "rm -rf ./build"}
+	ask := func(id string) {
+		r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": input, "tool_use_id": id})
+		r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input})
+	}
+	ask("p1")
+	dialog := permissionScreen("rm -rf ./build", 0, "Yes", "No")
+	if seen := r.observe(dialog); seen.Phase != launch.Selector || seen.SelectorRequestID != "p1" {
+		t.Fatalf("%+v", seen)
+	}
+	// The cursor moving changes neither the ID nor the record.
+	r.observe(permissionScreen("rm -rf ./build", 1, "Yes", "No"))
+	if q := r.of(runs.EventRequest); len(q) != 1 || !strings.Contains(q[0], `"options":[{"label":"Yes"},{"label":"No"}]`) {
+		t.Fatalf("%q", q)
+	}
+	if seen := r.observe(permissionScreen("something else", 0, "Yes", "No")); seen.SelectorRequestID != "" {
+		t.Fatal("claimed another dialog")
+	}
+	r.result("p1", "User rejected tool use", true)
+	ask("p2")
+	if seen := r.observe(dialog); seen.SelectorRequestID != "p2" {
+		t.Fatalf("%+v", seen)
+	}
+	if got := r.of(runs.EventResolved); len(got) != 1 || got[0] != `{"id":"p1","outcome":"denied"}` {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestSubagentRefusalDoesNotStayOutstanding(t *testing.T) {
+	r := newRig(t)
+	input := map[string]string{"command": "make"}
+	r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": input, "tool_use_id": "s1", "agent_id": "a"})
+	r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input, "agent_id": "a"})
+	r.observe(permissionScreen("make", 0, "Yes", "No"))
+	r.hook("Stop", map[string]any{})
+	r.observe(composer("", "x"))
+	if got := r.of(runs.EventResolved); len(got) != 1 || got[0] != `{"id":"s1","outcome":"closed"}` {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestTemporaryID(t *testing.T) {
+	r := newRig(t)
+	input := map[string]string{"command": "make"}
+	r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input})
+	dialog := permissionScreen("make", 0, "Yes", "No")
+	temporary := r.observe(dialog).SelectorRequestID
+	r.use("p9", "Bash", input)
+	if seen := r.observe(dialog); seen.SelectorRequestID != "p9" {
+		t.Fatalf("%+v", seen)
+	}
+	q := r.of(runs.EventRequest)
+	if len(q) != 2 || !strings.Contains(q[1], `"replaces":"`+temporary+`"`) {
+		t.Fatalf("%q", q)
+	}
+}
+
+func TestQuestionResults(t *testing.T) {
+	for name, tc := range map[string]struct {
+		result any
+		failed bool
+		sent   []launch.Reply
+		want   string
+	}{
+		"confirmed":     {map[string]any{"answers": map[string]string{"Which?": `A, "x, y"`}}, false, []launch.Reply{{Selected: []string{"A"}, Text: "x, y"}}, `"answers":[{"selected":["A"],"text":"x, y"}]`},
+		"tool error":    {"Error: boom", true, nil, `"error":"prose"`},
+		"mismatch":      {map[string]any{"answers": map[string]string{"Which?": "A"}}, false, []launch.Reply{{Selected: []string{"B, too"}}}, `"error":"the recorded answers differ`},
+		"empty map":     {map[string]any{"answers": map[string]string{}}, false, nil, `"error":"no answers were recorded"`},
+		"prose only":    {"The user answered A", false, nil, `"error":"unconfirmed`},
+		"unrelated key": {map[string]any{"answers": map[string]string{"unrelated": "A"}}, false, nil, `"error":"unconfirmed`},
+		"extra key":     {map[string]any{"answers": map[string]string{"Which?": "A", "unrelated": "A"}}, false, nil, `"error":"unconfirmed`},
+		"blank answer":  {map[string]any{"answers": map[string]string{"Which?": " "}}, false, nil, `"error":"unconfirmed`},
+		"custom alone":  {map[string]any{"answers": map[string]string{"Which?": "I like B, too, honestly"}}, false, nil, `"selected":[],"text":"I like B, too, honestly"`},
+	} {
+		r := newRig(t)
+		r.use("q1", askTool, ab)
+		if tc.sent != nil {
+			r.a.note(r.run, "answers", map[string]any{"id": "q1", "answers": tc.sent})
+		}
+		r.result("q1", tc.result, tc.failed)
+		r.observe("")
+		// Anything unresolved shows no selection, also to a later look.
+		r.observe("")
+		got := r.of(runs.EventResolved)
+		if len(got) != 1 || !strings.Contains(got[0], tc.want) ||
+			strings.Contains(got[0], `"error"`) && strings.Contains(got[0], `"answers":`) {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
+
+func TestPlanAndInterrupt(t *testing.T) {
+	for text, want := range map[string]string{"# Plan": `"plan":"# Plan"`, "": "plan text is unavailable"} {
+		r := newRig(t)
+		r.use("e1", planTool, map[string]string{"plan": text})
+		if seen := r.observe(planDialog); seen.SelectorRequestID != "e1" {
+			t.Fatalf("%+v", seen)
+		}
+		if q := r.of(runs.EventRequest); len(q) != 1 || !strings.Contains(q[0], want) {
+			t.Errorf("%q", q)
+		}
+		r.result("e1", "Error: it failed late", true)
+		r.observe("")
+		if got := r.of(runs.EventResolved); len(got) != 1 || !strings.Contains(got[0], `"outcome":"declined"`) ||
+			!strings.Contains(got[0], "failed late") {
+			t.Errorf("%q", got)
+		}
+	}
+	r := newRig(t)
+	r.a.note(r.run, "interrupt", "now")
+	r.observe(composer("", "esc to interrupt"))
+	if len(r.of(runs.EventStatus)) != 0 {
+		t.Fatal("idle while still working")
+	}
+	r.observe(composer("", "accept edits on"))
+	r.observe(composer("", "accept edits on"))
+	if got := r.of(runs.EventStatus); len(got) != 1 || got[0] != `{"state":"idle"}` {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestBypassWarningIsLeftToTheUser(t *testing.T) {
+	r := newRig(t)
+	frame := rule + "\n WARNING: Claude Code running in Bypass Permissions mode\n\n ❯ No, exit\n   Yes, I accept\n\n Enter to confirm · Esc to cancel"
+	for range 2 {
+		if seen := r.observe(frame); seen.Phase != launch.Booting || seen.Trust != nil {
+			t.Fatalf("%+v", seen)
+		}
+	}
+	if len(r.of("notice")) != 1 {
+		t.Fatal(r.of("notice"))
+	}
+}
+
+func TestTrustPrompt(t *testing.T) {
+	r := newRig(t)
+	r.a.opts.Settle = 20 * time.Millisecond
+	if r.observe(trust("/tmp/x", false)).Phase != launch.Booting {
+		t.Fatal("offered before keys are taken")
+	}
+	time.Sleep(30 * time.Millisecond)
+	no, yes := r.observe(trust("/tmp/x", false)), r.observe(trust("/tmp/x", true))
+	if no.Phase != launch.Trust || no.Trust.Dir != "/tmp/x" || no.Trust.Selected || !yes.Trust.Selected ||
+		no.Trust.Text != yes.Trust.Text || no.Trust.Highlighted != " ❯ No, exit" || no.Trust.Move[0] != "Down" {
+		t.Fatalf("%+v %+v", no.Trust, yes.Trust)
+	}
+}
+
+// pane is a scripted terminal. react says what a key does to the screen.
+type pane struct {
+	frame string
+	react func(p *pane, input string)
+	got   []string
+}
+
+func (p *pane) Frame(context.Context) (string, error) { return p.frame, nil }
+func (p *pane) Keys(_ context.Context, keys ...string) error {
+	for _, k := range keys {
+		p.got = append(p.got, k)
+		if p.react != nil {
+			p.react(p, k)
+		}
+	}
+	return nil
+}
+func (p *pane) Paste(_ context.Context, text string) error {
+	p.got = append(p.got, "paste:"+text)
+	if p.react != nil {
+		p.react(p, "paste:"+text)
+	}
+	return nil
+}
+
+func TestSubmitNeverSendsADraftAlong(t *testing.T) {
+	r := newRig(t)
+	p := &pane{frame: composer("", "x"), react: func(p *pane, in string) {
+		if text, ok := strings.CutPrefix(in, "paste:"); ok {
+			p.frame = composer("half typed "+text, "x")
+		}
+	}}
+	err := r.a.Submit(context.Background(), r.run, p, "hello")
+	if err == nil || errors.Is(err, runs.ErrNotSent) || slices.Contains(p.got, "Enter") {
+		t.Fatal(err, p.got)
+	}
+	p = &pane{frame: permissionScreen("x", 0, "Yes", "No")}
+	if err := r.a.Submit(context.Background(), r.run, p, "hello"); !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+		t.Fatal("typed into a selector:", err, p.got)
+	}
+}
+
+func TestLiteralPasteMarkupFailsBeforeWriting(t *testing.T) {
+	for _, tag := range []string{
+		"pasted_content id=\"literal\"",
+		"PASTED_CONTENT id=\"literal\"",
+		"Pasted_Content id=\"literal\"",
+		"pasted_content/",
+		"ｐａｓｔｅｄ＿ｃｏｎｔｅｎｔ id=\"literal\"",
+		"pasted_\u200bcontent id=\"literal\"",
+	} {
+		t.Run(tag, func(t *testing.T) {
+			r := newRig(t)
+			p := &pane{frame: composer("", "x")}
+			text := "Context:\n<" + tag + ">\nscen:one\nEnd."
+			err := r.a.Submit(context.Background(), r.run, p, text)
+			if !errors.Is(err, launch.ErrUnsupportedInput) || len(p.got) != 0 {
+				t.Fatalf("err %v, writes %q", err, p.got)
+			}
+			if sent := r.a.lastNote(r.run, "sent"); sent != "" {
+				t.Fatalf("unexpected send note %q", sent)
+			}
+		})
+	}
+}
+
+func review(answer string) string {
+	return rule + "\n←  ☒ Fruit  ✔ Submit  →\n\nReview your answers\n\n ● Which?\n   → " + answer +
+		"\n\n❯ 1. Submit answers\n  2. Cancel\n"
+}
+
+func questionRequest() json.RawMessage {
+	b, _ := json.Marshal(map[string]any{"id": "q1", "type": "question", "questions": ab["questions"]})
+	return b
+}
+
+func TestStuckReviewIsRetriedOnceAndStaysRetryable(t *testing.T) {
+	r := newRig(t)
+	p := &pane{frame: review("A")}
+	err := r.a.Respond(context.Background(), r.run, p, questionRequest(),
+		launch.Answer{Answers: []launch.Reply{{Selected: []string{"A"}}}})
+	if !errors.Is(err, runs.ErrNotSent) || !errors.Is(err, launch.ErrUnconfirmed) || !slices.Equal(p.got, []string{"Enter", "Enter"}) {
+		t.Fatal(err, p.got)
+	}
+	// Submitted without a recorded result: unconfirmed, and nothing more is
+	// pressed on the composer that follows.
+	p = &pane{frame: review("A"), react: func(p *pane, _ string) { p.frame = composer("", "x") }}
+	err = r.a.Respond(context.Background(), r.run, p, questionRequest(),
+		launch.Answer{Answers: []launch.Reply{{Selected: []string{"A"}}}})
+	if !errors.Is(err, launch.ErrUnconfirmed) || errors.Is(err, runs.ErrNotSent) || !slices.Equal(p.got, []string{"Enter"}) {
+		t.Fatal(err, p.got)
+	}
+}
+
+func TestRefusalsPressNothing(t *testing.T) {
+	r := newRig(t)
+	previews := json.RawMessage(`{"id":"q1","type":"question","questions":[{"question":"Which?","options":[{"label":"A","preview":"p"},{"label":"B"}]}]}`)
+	perm := r.ask("p1", map[string]string{"command": "rm x"})
+	for name, tc := range map[string]struct {
+		frame   string
+		request json.RawMessage
+		answer  launch.Answer
+		want    error
+	}{
+		"custom beside previews": {review("A"), previews, launch.Answer{Answers: []launch.Reply{{Text: "mine"}}}, runs.ErrInvalid},
+		"choice not offered":     {review("A"), questionRequest(), launch.Answer{Answers: []launch.Reply{{Selected: []string{"Z"}}}}, runs.ErrInvalid},
+		"review shows another":   {review("B, too"), questionRequest(), launch.Answer{Answers: []launch.Reply{{Selected: []string{"A"}}}}, launch.ErrUnconfirmed},
+		"dialog gone":            {composer("", "x"), perm, launch.Answer{Outcome: "Yes"}, launch.ErrStale},
+		"another command":        {permissionScreen("rm y", 0, "Yes", "No"), perm, launch.Answer{Outcome: "Yes"}, launch.ErrStale},
+		"outcome not offered":    {permissionScreen("rm x", 0, "Yes", "No"), perm, launch.Answer{Outcome: "Always"}, runs.ErrInvalid},
+	} {
+		p := &pane{frame: tc.frame}
+		err := r.a.Respond(context.Background(), r.run, p, tc.request, tc.answer)
+		if !errors.Is(err, tc.want) || !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+			t.Errorf("%s: %v, pressed %q", name, err, p.got)
+		}
+	}
+}
+
+func TestPlanChoices(t *testing.T) {
+	r := newRig(t)
+	r.use("e1", planTool, map[string]string{"plan": "p"})
+	plan := json.RawMessage(`{"id":"e1","type":"plan"}`)
+	rows := []string{"Yes, and use auto mode", "Yes, manually approve edits", "Tell Claude what to change"}
+	if planChoice(rows) != 1 || planChoice([]string{"Yes, and switch to default (ask each time)", "No"}) != 0 ||
+		planChoice([]string{"Yes, and bypass permissions", "No"}) != -1 {
+		t.Fatal("plan choice")
+	}
+	p := &pane{frame: planDialog, react: func(p *pane, key string) {
+		p.frame = composer("", "x")
+		r.result("e1", "User rejected tool use", true)
+	}}
+	if err := r.a.Respond(context.Background(), r.run, p, plan, launch.Answer{Outcome: "declined"}); err != nil ||
+		!slices.Equal(p.got, []string{"Escape"}) {
+		t.Fatal(err, p.got)
+	}
+}
+
+func TestReplacedPermissionIsNeverConfirmed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		next     string
+		resolved bool
+	}{
+		// Its command holds the old one, and its cursor is where it is wanted.
+		"another command": {"make clean", false},
+		// Only the record of p1 tells these two apart.
+		"the same command": {"make", true},
+	} {
+		r := newRig(t)
+		perm := r.ask("p1", map[string]string{"command": "make"})
+		p := &pane{frame: permissionScreen("make", 1, "Yes", "No"), react: func(p *pane, _ string) {
+			p.frame = permissionScreen(tc.next, 0, "Yes", "No")
+			r.result("p1", "User rejected tool use", true)
+		}}
+		if !tc.resolved {
+			p.react = func(p *pane, _ string) { p.frame = permissionScreen(tc.next, 0, "Yes", "No") }
+		}
+		err := r.a.Respond(context.Background(), r.run, p, perm, launch.Answer{Outcome: "Yes"})
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || !slices.Equal(p.got, []string{"Up"}) {
+			t.Errorf("%s: %v, pressed %q", name, err, p.got)
+		}
+	}
+}
+
+func TestRepeatedRequestGetsItsOwnTemporaryID(t *testing.T) {
+	r := newRig(t)
+	input := map[string]string{"command": "make"}
+	dialog := permissionScreen("make", 0, "Yes", "No")
+	r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input})
+	first := r.observe(dialog).SelectorRequestID
+	if again := r.observe(dialog).SelectorRequestID; again != first {
+		t.Fatal("a redraw renamed the request:", first, again)
+	}
+	r.use("p1", "Bash", input)
+	r.observe(dialog)
+	r.result("p1", "done", false)
+	r.observe("")
+	r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input})
+	second := r.observe(dialog).SelectorRequestID
+	if q := r.of(runs.EventRequest); second == "" || second == first || len(q) != 3 || !strings.Contains(q[2], `"id":"`+second+`"`) {
+		t.Fatal(first, second, q)
+	}
+}
+
+func TestOnlyAResultRecordConfirms(t *testing.T) {
+	r := newRig(t)
+	r.use("other", "Bash", map[string]string{"tool_use_id": "q1"})
+	if err := r.a.confirm(r.run, asked{ID: "q1"}, ""); !errors.Is(err, launch.ErrUnconfirmed) {
+		t.Fatal(err)
+	}
+	r.result("q1", "done", false)
+	if err := r.a.confirm(r.run, asked{ID: "q1"}, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDroppedPasteNeverSubmitsAFoldedDraft(t *testing.T) {
+	r := newRig(t)
+	for _, draft := range []string{"[Pasted text #1 +2 lines]", "a\n  b\n  c"} {
+		p := &pane{frame: composer(draft, "x")}
+		err := r.a.Submit(context.Background(), r.run, p, "a\nb\nc")
+		if !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+			t.Fatal(err, p.got)
+		}
+	}
+	// The paste itself is lost: the frame does not change.
+	p := &pane{frame: composer("", "x")}
+	if err := r.a.Submit(context.Background(), r.run, p, "a\nb\nc"); !errors.Is(err, launch.ErrUnconfirmed) || slices.Contains(p.got, "Enter") {
+		t.Fatal(err, p.got)
+	}
+}
+
+func TestRespondFollowsATemporaryPermission(t *testing.T) {
+	input := map[string]string{"command": "make"}
+	for name, replaced := range map[string]bool{"replaced": true, "delivered": false} {
+		r := newRig(t)
+		// An earlier run of the same command is not this request.
+		r.use("p0", "Bash", input)
+		r.result("p0", "done", false)
+		r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input})
+		first := r.observe(permissionScreen("make", 1, "Yes", "No")).SelectorRequestID
+		if !strings.HasPrefix(first, temporary) {
+			t.Fatal(first)
+		}
+		request := json.RawMessage(r.of(runs.EventRequest)[0])
+		p := &pane{frame: permissionScreen("make", 1, "Yes", "No")}
+		p.react = func(p *pane, key string) {
+			switch {
+			case key == "Up" && replaced:
+				r.use("p1", "Bash", input)
+				r.result("p1", "User rejected tool use", true)
+				r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input})
+				p.frame = permissionScreen("make", 0, "Yes", "No")
+			case key == "Up":
+				p.frame = permissionScreen("make", 0, "Yes", "No")
+			case key == "Enter":
+				p.frame = composer("", "x")
+				r.use("p1", "Bash", input)
+				r.result("p1", "done", false)
+			}
+		}
+		err := r.a.Respond(context.Background(), r.run, p, request, launch.Answer{Outcome: "Yes"})
+		after := r.observe(p.frame)
+		r.observe(p.frame)
+		resolved := r.of(runs.EventResolved)
+		if replaced {
+			if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || !slices.Equal(p.got, []string{"Up"}) {
+				t.Error(name, err, p.got)
+			}
+			// The second request waits under its own name.
+			if after.SelectorRequestID == "" || after.SelectorRequestID == first ||
+				strings.Contains(strings.Join(resolved, ""), after.SelectorRequestID) {
+				t.Error(name, after.SelectorRequestID, resolved)
+			}
+			continue
+		}
+		if err != nil || !slices.Equal(p.got, []string{"Up", "Enter"}) {
+			t.Error(name, err, p.got)
+		}
+		if len(resolved) != 1 || !strings.Contains(resolved[0], `"id":"p1"`) {
+			t.Error(name, resolved)
+		}
+	}
+}
+
+// ask has a subagent's call wait on its dialog and returns the request recorded.
+func (r *rig) ask(id string, input map[string]string) json.RawMessage {
+	r.t.Helper()
+	r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": input, "tool_use_id": id, "agent_id": "a"})
+	r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input, "agent_id": "a"})
+	r.observe(permissionScreen(input["command"], 0, "Yes", "No"))
+	all := r.of(runs.EventRequest)
+	return json.RawMessage(all[len(all)-1])
+}
+
+// A refused subagent call keeps no result, so it still waits when the next one
+// asks. A late click for it must not reach that one.
+func TestStalePermissionBeforeFirstWrite(t *testing.T) {
+	for name, next := range map[string]string{"longer": "make clean", "holds it on a line": "cd x\nmake", "identical": "make"} {
+		for _, observed := range []bool{true, false} {
+			r := newRig(t)
+			first := r.ask("p1", map[string]string{"command": "make"})
+			input := map[string]string{"command": next}
+			r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": input, "tool_use_id": "p2", "agent_id": "b"})
+			r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input, "agent_id": "b"})
+			dialog := permissionScreen(next, 0, "Yes", "No")
+			if observed {
+				want := "p2"
+				if next == "make" {
+					want = "" // nothing tells the two apart
+				}
+				if got := r.observe(dialog).SelectorRequestID; got != want {
+					t.Error(name, "owner:", got)
+				}
+			}
+			p := &pane{frame: dialog}
+			err := r.a.Respond(context.Background(), r.run, p, first, launch.Answer{Outcome: "Yes"})
+			if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+				t.Error(name, observed, err, p.got)
+			}
+		}
+	}
+}
+
+func TestObservedHookOnlyReplacementIsStale(t *testing.T) {
+	input := map[string]string{"command": "make"}
+	// Another subagent's request, or the same one's again.
+	for _, agent := range []string{"a", "b"} {
+		r := newRig(t)
+		first := r.ask("p1", input)
+		dialog := permissionScreen("make", 0, "Yes", "No")
+		r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input, "agent_id": agent})
+		for range 2 { // the second after the hook file is gone
+			if got := r.observe(dialog).SelectorRequestID; got != "" {
+				t.Error(agent, "owner:", got)
+			}
+		}
+		p := &pane{frame: dialog}
+		err := r.a.Respond(context.Background(), r.run, p, first, launch.Answer{Outcome: "Yes"})
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+			t.Error(agent, err, p.got)
+		}
+		var st state
+		if err := json.Unmarshal([]byte(r.cursor), &st); err != nil || len(st.Calls) != 2 || !st.Calls[1].Temporary || !st.Calls[1].Asked {
+			t.Error(agent, "the new request is not kept:", r.cursor, err)
+		}
+	}
+}
+
+func TestPermissionHookMatchesItsAgent(t *testing.T) {
+	r := newRig(t)
+	input := map[string]string{"command": "make"}
+	for _, who := range [][2]string{{"p1", "a"}, {"p2", "b"}} {
+		id, agent := who[0], who[1]
+		r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": input, "tool_use_id": id, "agent_id": agent})
+	}
+	r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input, "agent_id": "b"})
+	dialog := permissionScreen("make", 0, "Yes", "No")
+	if got := r.observe(dialog).SelectorRequestID; got != "p2" {
+		t.Fatal("owner:", got)
+	}
+	p := &pane{frame: dialog}
+	p.react = func(p *pane, _ string) {
+		r.hook("PostToolUse", map[string]any{"tool_name": "Bash", "tool_input": input, "tool_use_id": "p2", "agent_id": "b"})
+		p.frame = composer("", "")
+	}
+	request := mustJSON(map[string]any{"id": "p2", "type": "permission", "options": []map[string]string{{"label": "Yes"}, {"label": "No"}}})
+	if err := r.a.Respond(context.Background(), r.run, p, request, launch.Answer{Outcome: "Yes"}); err != nil || !slices.Equal(p.got, []string{"Enter"}) {
+		t.Fatal(err, p.got)
+	}
+}
+
+// Dialogs as Claude Code 2.1.337 draws them.
+func TestDialogShowsTheWholeInput(t *testing.T) {
+	dashes := strings.Repeat("╌", 80)
+	dialog := func(title, under, body string) screen {
+		return parseScreen(rule + "\n " + title + "\n " + under + "\n\n" + dashes + "\n" + body + "\n" + dashes +
+			"\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n")
+	}
+	fetch := dialog("Fetch", "Claude wants to fetch content from example.com", " url: https://example.com/a\n prompt: read")
+	create := dialog("Create file", "../../etc/x.txt", "  1 hi")
+	read := dialog("Read file", "", " Read(/etc/hosts)")
+	lines := dialog("Bash command", "Several lines", " │ python3 -c 1\n │\n │   echo done")
+	for i, tc := range []struct {
+		s     screen
+		input map[string]string
+		want  bool
+	}{
+		{fetch, map[string]string{"url": "https://example.com/a"}, true},
+		{fetch, map[string]string{"url": "https://example.com/"}, false},
+		{create, map[string]string{"file_path": "/etc/x.txt"}, true},
+		{create, map[string]string{"file_path": "/srv/etc/x.txt"}, false},
+		{read, map[string]string{"file_path": "/etc/hosts"}, true},
+		{read, map[string]string{"file_path": "/etc/host"}, false},
+		{lines, map[string]string{"command": "python3 -c 1\n\n  echo done"}, true},
+		{lines, map[string]string{"command": "echo done"}, false},
+	} {
+		if got := shows(tc.s, &call{Input: mustJSON(tc.input)}, "/srv/project"); got != tc.want {
+			t.Error(i, got)
+		}
+	}
+}
+
+// A command that differs only in its spacing is another command.
+func TestVisiblePermissionMustMatchMeaningfulWhitespace(t *testing.T) {
+	for name, tc := range map[string][2]string{
+		"inside quotes": {"printf '%s' 'a b'", "printf '%s' 'ab'"},
+		"doubled":       {"printf '%s' 'a b'", "printf '%s' 'a  b'"},
+		"a later line":  {"cd x\necho 'a b'", "cd x\necho 'ab'"},
+		"indentation":   {"if x:\n    y()\nz()", "if x:\n    y()\n    z()"},
+	} {
+		r := newRig(t)
+		first := r.ask("p1", map[string]string{"command": tc[0]})
+		dialog := permissionScreen(tc[1], 0, "Yes", "No")
+		if got := r.observe(dialog).SelectorRequestID; got != "" {
+			t.Error(name, "owner:", got)
+		}
+		p := &pane{frame: dialog}
+		err := r.a.Respond(context.Background(), r.run, p, first, launch.Answer{Outcome: "Yes"})
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+			t.Error(name, err, p.got)
+		}
+		// Nor is it the same dialog while a key is on its way.
+		a, b := parseScreen(permissionScreen(tc[0], 0, "Yes", "No")), parseScreen(dialog)
+		if sameAs(a, 0)(b) {
+			t.Error(name, "taken for the same dialog")
+		}
+	}
+}
+
+func TestQuestionResultMustConfirmSubmittedAnswer(t *testing.T) {
+	form := rule + "\n ☐ Pick\n\nWhich?\n\n❯ 1. A\n  2. B\n  3. Type something.\n" + rule +
+		"\n  4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"
+	for name, tc := range map[string]struct {
+		result any
+		failed bool
+		ok     bool
+	}{
+		"matching":   {map[string]any{"answers": map[string]string{"Which?": "A"}}, false, true},
+		"another":    {map[string]any{"answers": map[string]string{"Which?": "B"}}, false, false},
+		"empty map":  {map[string]any{"answers": map[string]string{}}, false, false},
+		"prose only": {"The user answered A", false, false},
+		"tool error": {"Error: boom", true, false},
+		"declined":   {rejection, true, false},
+	} {
+		r := newRig(t)
+		r.use("q1", askTool, map[string]any{"questions": []question{{Question: "Which?", Options: []option{{Label: "A"}, {Label: "B"}}}}})
+		r.observe(form)
+		request := json.RawMessage(r.of(runs.EventRequest)[0])
+		p := &pane{frame: form, react: func(p *pane, _ string) {
+			r.result("q1", tc.result, tc.failed)
+			p.frame = composer("", "x")
+		}}
+		err := r.a.Respond(context.Background(), r.run, p, request, launch.Answer{Answers: []launch.Reply{{Selected: []string{"A"}}}})
+		if tc.ok != (err == nil) || !tc.ok && (!errors.Is(err, launch.ErrUnconfirmed) || errors.Is(err, runs.ErrNotSent)) ||
+			!slices.Equal(p.got, []string{"Enter"}) {
+			t.Error(name, err, p.got)
+		}
+		r.observe(p.frame)
+		if got := r.of(runs.EventResolved); len(got) != 1 || tc.ok != strings.Contains(got[0], `"answers":`) {
+			t.Error(name, got)
+		}
+	}
+}
+
+// The pane drops space ending a line, so these two commands are drawn the same.
+func TestReplacementPermissionOwnership(t *testing.T) {
+	input := map[string]string{"command": "printf 'a\nb'"}
+	other := map[string]string{"command": "printf 'a \nb'"}
+	yes := launch.Answer{Outcome: "Yes"}
+	replace := func(r *rig) {
+		r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": other, "tool_use_id": "p2"})
+		r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": other})
+	}
+	dialog := permissionScreen(input["command"], 0, "Yes", "No")
+	for _, observed := range []bool{false, true} {
+		r := newRig(t)
+		first := r.ask("p1", input)
+		replace(r)
+		if observed {
+			if got := r.observe(dialog).SelectorRequestID; got != "" {
+				t.Error("owner:", got)
+			}
+		}
+		p := &pane{frame: dialog}
+		err := r.a.Respond(context.Background(), r.run, p, first, yes)
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+			t.Error(observed, err, p.got)
+		}
+	}
+	// It replaces the first as the cursor moves.
+	for _, observed := range []bool{false, true} {
+		r := newRig(t)
+		first := r.ask("p1", input)
+		p := &pane{frame: permissionScreen(input["command"], 1, "Yes", "No"), react: func(p *pane, _ string) {
+			p.frame = dialog
+			replace(r)
+			if observed {
+				r.observe(dialog)
+			}
+		}}
+		err := r.a.Respond(context.Background(), r.run, p, first, yes)
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || !slices.Equal(p.got, []string{"Up"}) {
+			t.Error("moving", observed, err, p.got)
+		}
+	}
+}
+
+// The replacement is recorded before its permission hook arrives, in the
+// transcript or, for a subagent, by the hook ahead of the call.
+func TestTranscriptFirstPermissionReplacement(t *testing.T) {
+	input := map[string]string{"command": "printf 'a\nb'"}
+	other := map[string]string{"command": "printf 'a \nb'"}
+	dialog := permissionScreen(input["command"], 0, "Yes", "No")
+	for _, c := range []struct{ subagent, observed, moving bool }{
+		{false, false, false}, {false, false, true}, {false, true, false}, {false, true, true},
+		{true, false, false}, {true, false, true}, {true, true, false}, {true, true, true},
+	} {
+		observed, moving := c.observed, c.moving
+		r := newRig(t)
+		first := r.ask("p1", input)
+		replace := func() {
+			if c.subagent {
+				r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": other, "tool_use_id": "p2", "agent_id": "b"})
+			} else {
+				r.use("p2", "Bash", other)
+			}
+			if observed {
+				if got := r.observe(dialog).SelectorRequestID; got != "" {
+					t.Error("owner:", got)
+				}
+			}
+		}
+		p := &pane{frame: dialog}
+		var want []string
+		if moving {
+			want = []string{"Up"}
+			p.frame = permissionScreen(input["command"], 1, "Yes", "No")
+			p.react = func(p *pane, _ string) {
+				p.frame = dialog
+				replace()
+			}
+		} else {
+			replace()
+		}
+		err := r.a.Respond(context.Background(), r.run, p, first, launch.Answer{Outcome: "Yes"})
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || !slices.Equal(p.got, want) {
+			t.Error(c, err, p.got)
+		}
+	}
+}
+
+func TestPlanResultMustConfirmDecision(t *testing.T) {
+	for name, tc := range map[string]struct {
+		outcome string
+		result  any
+		failed  bool
+		ok      bool
+	}{
+		"approved":          {"approved", map[string]any{"plan": "p"}, false, true},
+		"approval declined": {"approved", rejection, true, false},
+		"late error":        {"approved", "Error: it failed late", true, false},
+		"declined":          {"declined", rejection, true, true},
+		"decline approved":  {"declined", map[string]any{"plan": "p"}, false, false},
+		"decline error":     {"declined", "Error: boom", true, false},
+	} {
+		r := newRig(t)
+		r.use("e1", planTool, map[string]string{"plan": "p"})
+		r.observe(planDialog)
+		p := &pane{frame: planDialog}
+		p.react = func(p *pane, key string) {
+			if key == "Down" {
+				p.frame = strings.Replace(strings.Replace(planDialog, "❯ 1.", "  1.", 1), "  2. Yes", "❯ 2. Yes", 1)
+				return
+			}
+			p.frame = composer("", "x")
+			r.result("e1", tc.result, tc.failed)
+		}
+		err := r.a.Respond(context.Background(), r.run, p, json.RawMessage(`{"id":"e1","type":"plan"}`), launch.Answer{Outcome: tc.outcome})
+		if tc.ok != (err == nil) || !tc.ok && (!errors.Is(err, launch.ErrUnconfirmed) || errors.Is(err, runs.ErrNotSent)) {
+			t.Error(name, err, p.got)
+		}
+	}
+}
+
+func TestPermissionResultMustMatchTheChoice(t *testing.T) {
+	for _, tc := range []struct {
+		outcome, result string
+		ok              bool
+	}{{"Yes", "done", true}, {"Yes", rejection, false}, {"No", rejection, true}, {"No", "done", false}} {
+		r := newRig(t)
+		perm := r.ask("p1", map[string]string{"command": "make"})
+		cursor := 0
+		if tc.outcome == "No" {
+			cursor = 1
+		}
+		p := &pane{frame: permissionScreen("make", cursor, "Yes", "No"), react: func(p *pane, _ string) {
+			p.frame = composer("", "x")
+			r.result("p1", tc.result, tc.result == rejection)
+		}}
+		err := r.a.Respond(context.Background(), r.run, p, perm, launch.Answer{Outcome: tc.outcome})
+		if tc.ok != (err == nil) || !tc.ok && !errors.Is(err, launch.ErrUnconfirmed) {
+			t.Error(tc, err, p.got)
+		}
+	}
+}
+
+func mustJSON(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
+}
