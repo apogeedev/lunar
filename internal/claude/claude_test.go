@@ -604,3 +604,56 @@ func TestDroppedPasteNeverSubmitsAFoldedDraft(t *testing.T) {
 		t.Fatal(err, p.got)
 	}
 }
+
+func TestRespondFollowsATemporaryPermission(t *testing.T) {
+	input := map[string]string{"command": "make"}
+	for name, replaced := range map[string]bool{"replaced": true, "delivered": false} {
+		r := newRig(t)
+		// An earlier run of the same command is not this request.
+		r.use("p0", "Bash", input)
+		r.result("p0", "done", false)
+		r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input})
+		first := r.observe(permissionScreen("make", 1, "Yes", "No")).SelectorRequestID
+		if !strings.HasPrefix(first, temporary) {
+			t.Fatal(first)
+		}
+		request := json.RawMessage(r.of(runs.EventRequest)[0])
+		p := &pane{frame: permissionScreen("make", 1, "Yes", "No")}
+		p.react = func(p *pane, key string) {
+			switch {
+			case key == "Up" && replaced:
+				r.use("p1", "Bash", input)
+				r.result("p1", "User rejected tool use", true)
+				r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input})
+				p.frame = permissionScreen("make", 0, "Yes", "No")
+			case key == "Up":
+				p.frame = permissionScreen("make", 0, "Yes", "No")
+			case key == "Enter":
+				p.frame = composer("", "x")
+				r.use("p1", "Bash", input)
+				r.result("p1", "done", false)
+			}
+		}
+		err := r.a.Respond(context.Background(), r.run, p, request, launch.Answer{Outcome: "Yes"})
+		after := r.observe(p.frame)
+		r.observe(p.frame)
+		resolved := r.of(runs.EventResolved)
+		if replaced {
+			if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || !slices.Equal(p.got, []string{"Up"}) {
+				t.Error(name, err, p.got)
+			}
+			// The second request waits under its own name.
+			if after.SelectorRequestID == "" || after.SelectorRequestID == first ||
+				strings.Contains(strings.Join(resolved, ""), after.SelectorRequestID) {
+				t.Error(name, after.SelectorRequestID, resolved)
+			}
+			continue
+		}
+		if err != nil || !slices.Equal(p.got, []string{"Up", "Enter"}) {
+			t.Error(name, err, p.got)
+		}
+		if len(resolved) != 1 || !strings.Contains(resolved[0], `"id":"p1"`) {
+			t.Error(name, resolved)
+		}
+	}
+}

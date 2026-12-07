@@ -86,6 +86,8 @@ type observation struct {
 	run runs.Run
 	st  state
 	out []launch.Record
+	// hooks names the hook files this Observe found.
+	hooks []string
 }
 
 func (o *observation) emit(key, kind string, payload any) *launch.Record {
@@ -129,12 +131,15 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 		return launch.Observation{}, err
 	}
 	for _, h := range hooks {
+		o.hooks = append(o.hooks, h.file)
 		if h.Event == "PreToolUse" {
 			o.called(h.ToolUseID, h.Tool, h.Input)
 		}
 	}
 	for _, h := range hooks {
-		o.hook(h)
+		if err := o.hook(h); err != nil {
+			return launch.Observation{}, err
+		}
 		o.st.Read = append(o.st.Read, h.file)
 	}
 
@@ -440,26 +445,28 @@ func (a *Adapter) readHooks(run runs.Run) (out []hookFile, err error) {
 	return out, err
 }
 
-func (o *observation) hook(h hookFile) {
+func (o *observation) hook(h hookFile) error {
 	switch h.Event {
 	case "UserPromptSubmit":
 		o.status("hook:"+h.file, "working", "")
 	case "PermissionRequest":
 		if h.Tool == askTool || h.Tool == planTool {
-			return
+			return nil
 		}
 		for _, c := range o.st.Calls {
 			if !c.Asked && c.Name == h.Tool && sameJSON(c.Input, h.Input) {
 				c.Asked = true
-				return
+				return nil
 			}
 		}
 		if !slices.ContainsFunc(o.st.Calls, func(c *call) bool { return c.Name == h.Tool && sameJSON(c.Input, h.Input) }) {
 			// Named for this hook, not for what it asks: the same call may
 			// be asked about again.
 			sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d", h.file, h.modified))
-			o.st.Calls = append(o.st.Calls, &call{ID: fmt.Sprintf("pending-%x", sum[:8]), Name: h.Tool,
-				Input: h.Input, Asked: true, Temporary: true})
+			id := fmt.Sprintf("%s%x", temporary, sum[:8])
+			o.st.Calls = append(o.st.Calls, &call{ID: id, Name: h.Tool, Input: h.Input, Asked: true, Temporary: true})
+			// Noted before the request can be answered, for Respond.
+			return o.a.note(o.run, "pending", occurrence{ID: id, Tool: h.Tool, Input: h.Input, Offset: o.st.Offset, Hooks: o.hooks})
 		}
 	case "PostToolUse", "PostToolUseFailure":
 		// The transcript says more, but has nothing of a subagent's calls.
@@ -472,6 +479,78 @@ func (o *observation) hook(h hookFile) {
 	case "StopFailure":
 		o.status("hook:"+h.file, "idle", cmp.Or(h.Message, h.Error, "The turn failed."))
 	}
+	return nil
+}
+
+// temporary starts the ID of a request whose tool-use ID is not known yet.
+const temporary = "pending-"
+
+// occurrence is where a temporary request began: what was recorded by then is
+// of earlier calls.
+type occurrence struct {
+	ID     string          `json:"id"`
+	Tool   string          `json:"tool"`
+	Input  json.RawMessage `json:"input"`
+	Offset int64           `json:"offset"`
+	Hooks  []string        `json:"hooks"`
+}
+
+// canonical follows a request to its tool-use ID, which is empty while none is
+// recorded. sole reports that nothing recorded could be another occurrence of
+// the same call. Any other ID is its own.
+func (a *Adapter) canonical(run runs.Run, id string) (real string, sole bool) {
+	if !strings.HasPrefix(id, temporary) {
+		return id, true
+	}
+	all, _ := a.notes(run, "pending")
+	var from occurrence
+	if !slices.ContainsFunc(all, func(raw json.RawMessage) bool {
+		return json.Unmarshal(raw, &from) == nil && from.ID == id
+	}) {
+		return "", false
+	}
+	sole = true
+	found := func(other string) {
+		if real == "" {
+			real = other
+		}
+		sole = sole && other == real
+	}
+	same := func(tool string, input json.RawMessage) bool { return tool == from.Tool && sameJSON(input, from.Input) }
+	hooks, err := a.readHooks(run)
+	if err != nil {
+		return "", false
+	}
+	if path := a.transcriptPath(run, hooks); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) || int64(len(b)) < from.Offset {
+			return "", false
+		}
+		for line := range bytes.Lines(b[from.Offset:]) {
+			var e entry
+			var blocks []block
+			if json.Unmarshal(line, &e) != nil || e.Sidechain || e.Type != "assistant" ||
+				json.Unmarshal(e.Message.Content, &blocks) != nil {
+				continue
+			}
+			for _, b := range blocks {
+				if b.Type == "tool_use" && same(b.Name, b.Input) {
+					found(b.ID)
+				}
+			}
+		}
+	}
+	asked := false
+	for _, h := range hooks {
+		switch {
+		case slices.Contains(from.Hooks, h.file) || !same(h.Tool, h.Input):
+		case h.ToolUseID != "":
+			found(h.ToolUseID)
+		case h.Event == "PermissionRequest":
+			asked = true
+		}
+	}
+	return real, sole && !asked
 }
 
 // transcriptPath finds the session's transcript, as hooks name it or by ID.

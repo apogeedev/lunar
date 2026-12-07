@@ -38,8 +38,8 @@ var (
 	errUnsupported = errors.Join(runs.ErrInvalid, runs.ErrNotSent)
 )
 
-// steady writes only while the request has no result: a dialog that looks the
-// same afterwards is another one. It repeats a write refused because the screen
+// steady writes only while the request is verifiably the one waiting and has no
+// result: a dialog that looks the same afterwards is another one. It repeats a write refused because the screen
 // redrew, having written nothing, as long as the dialog itself reads the same.
 type steady struct {
 	launch.Terminal
@@ -92,7 +92,10 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 	if err := json.Unmarshal(request, &req); err != nil {
 		return errors.Join(err, errUnsupported)
 	}
-	term = &steady{Terminal: term, wait: a.opts.Wait, over: func() bool { return a.resulted(run, req.ID) }}
+	term = &steady{Terminal: term, wait: a.opts.Wait, over: func() bool {
+		id, sole := a.canonical(run, req.ID)
+		return !sole || id != "" && a.resulted(run, id)
+	}}
 	switch req.Type {
 	case "question":
 		return a.answerQuestions(ctx, run, term, req, answer.Answers)
@@ -164,7 +167,7 @@ func (a *Adapter) resulted(run runs.Run, id string) bool {
 // never show that an answer arrived.
 func (a *Adapter) confirm(run runs.Run, id string) error {
 	for deadline := time.Now().Add(a.opts.Wait); ; time.Sleep(50 * time.Millisecond) {
-		if a.resulted(run, id) {
+		if real, _ := a.canonical(run, id); real != "" && a.resulted(run, real) {
 			return nil
 		}
 		if time.Now().After(deadline) {
