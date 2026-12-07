@@ -60,6 +60,7 @@ try {
   const raceCard = await card("Racing starts card");
   const revisedCard = await card("Revised while reserved card");
   const replacedCard = await card("Replaced draft card");
+  const modeCard = await card("Changed mode card");
 
   browser = await chromium.launch({ executablePath: findChrome() });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -399,6 +400,43 @@ try {
     await launcherFor(replacedCard, "Refine");
     check("the replacement is still unsent", (await value("#launch-prompt")) === text);
     await page.keyboard.press("Escape");
+  }
+
+  step("The permission mode changes under a Start");
+  {
+    scenario("claude", "");
+    const setMode = (mode) => fetch(`${server.url}/api/settings/permission-mode`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode }),
+    });
+    const summary = () => launcher.locator(".launch-mode").textContent();
+    const notice = () => launcher.locator(".notice").textContent();
+    const text = "Only in the mode shown";
+    await launcherFor(modeCard, "Refine");
+    await launcher.locator("#launch-runtime").selectOption("claude");
+    await prompt.fill(text);
+    for (const [mode, label, when] of [["yolo", "YOLO", "during the checks"], ["auto", "Auto", "before the click"]]) {
+      let passCheck, checking = false;
+      const checked = new Promise((resolve) => { passCheck = resolve; });
+      await page.route("**/api/runtimes", async (route) => { checking = true; await checked; await route.fallback(); });
+      if (when === "before the click") await setMode(mode);
+      await start.click();
+      await until(() => checking);
+      if (when === "during the checks") await setMode(mode);
+      passCheck();
+      check(`a change ${when} asks for review`, await until(async () => (await notice()).includes("permission mode has changed")));
+      check("the new mode is shown", (await summary()).includes(label));
+      check("the prompt is kept", (await value("#launch-prompt")) === text);
+      check("nothing is launched", !(await runOf(modeCard))?.id && sent(text) === 0);
+      await page.unroute("**/api/runtimes");
+    }
+    await setMode("yolo");
+    await start.click();
+    await until(async () => (await summary()).includes("YOLO") && await start.isEnabled());
+    await start.click();
+    check("a confirmed Start is delivered", await delivered(modeCard));
+    check("in the mode shown, once", (await runOf(modeCard)).mode === "yolo" && sent(text) === 1);
+    await endRun(modeCard);
+    await setMode("auto");
   }
 
   step("Folder trust");

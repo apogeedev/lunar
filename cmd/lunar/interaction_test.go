@@ -15,8 +15,9 @@ import (
 // hear that what it saw is stale.
 func TestRefusedWriteCodes(t *testing.T) {
 	for code, err := range map[string]error{
-		"stale":    errors.Join(launch.ErrStale, runs.ErrNotSent),
-		"not_sent": runs.ErrNotSent,
+		"stale":        errors.Join(launch.ErrStale, runs.ErrNotSent),
+		"not_sent":     runs.ErrNotSent,
+		"mode_changed": launch.ErrModeChanged,
 	} {
 		w := httptest.NewRecorder()
 		writeError(w, err)

@@ -467,6 +467,32 @@ func TestRetryIsAnsweredFromTheFirstAttempt(t *testing.T) {
 	}
 }
 
+func TestLaunchRefusesAModeThatWasNotShown(t *testing.T) {
+	f := newFixture(t, "none")
+	ctx := context.Background()
+	if err := f.store.SetPermissionMode(ctx, board.ModeYOLO); err != nil {
+		t.Fatal(err)
+	}
+	req := f.request("k1")
+	req.Mode = board.ModeAuto
+	if run, err := f.c.Launch(ctx, req); !errors.Is(err, ErrModeChanged) || run.ID != "" {
+		t.Fatalf("launch = %+v, %v", run, err)
+	}
+	if _, err := f.m.ByKey(ctx, req.CardID, req.Key); !errors.Is(err, runs.ErrNotFound) {
+		t.Fatalf("a run was reserved: %v", err)
+	}
+	req.Mode = board.ModeYOLO
+	run, err := f.c.Launch(ctx, req)
+	if err != nil || run.Mode != "yolo" {
+		t.Fatalf("confirmed launch = %+v, %v", run, err)
+	}
+	// The key still resolves to its run, whatever mode a retry was shown.
+	req.Mode = board.ModeAuto
+	if again, err := f.c.Launch(ctx, req); err != nil || again.ID != run.ID {
+		t.Fatalf("retry = %+v, %v", again, err)
+	}
+}
+
 func TestMessagesArriveAsTyped(t *testing.T) {
 	f := newFixture(t, "none")
 	ctx := context.Background()

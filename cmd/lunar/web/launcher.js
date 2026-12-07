@@ -16,6 +16,7 @@ const LAUNCH_ERRORS = {
   runtime_unsupported: "Lunar can’t start this runtime yet.",
   card_not_found: "This card is no longer on the board.",
   card_busy: "This card already has a live conversation.",
+  mode_changed: "The permission mode has changed. Review it before starting.",
 };
 
 const CHANGED = {
@@ -378,7 +379,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     if (!ready()) return;
     const request = {
       folderId: wanted.folderId, runtime: chosen.runtime, model: chosen.model,
-      effort: chosen.effort, prompt: prompt.value,
+      effort: chosen.effort, prompt: prompt.value, mode: settings.permissionMode,
     };
     // What was clicked: the draft may be replaced while the checks below wait.
     const shown = shownRev;
@@ -436,6 +437,8 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       busyRun = failure.run;
       open.hidden = false;
     }
+    // The new mode is on screen before Start can be clicked again.
+    if (failure?.code === "mode_changed") await loadSettings();
     stay(unknown ? unconfirmed : LAUNCH_ERRORS[failure?.code] ?? failed);
     uncertain = unknown ? { key, rev } : null;
     if (failure?.code?.startsWith("folder_")) loadSettings().then(paint);

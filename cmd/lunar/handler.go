@@ -218,6 +218,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusConflict, "not_sent"
 	case errors.Is(err, launch.ErrUnconfirmed):
 		status, code = http.StatusConflict, "unconfirmed"
+	case errors.Is(err, launch.ErrModeChanged):
+		status, code = http.StatusConflict, "mode_changed"
 	case errors.Is(err, launch.ErrUnsupported):
 		status, code = http.StatusUnprocessableEntity, "runtime_unsupported"
 	case errors.Is(err, board.ErrFolderNotFound):

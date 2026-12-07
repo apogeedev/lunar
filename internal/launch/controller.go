@@ -25,6 +25,9 @@ var (
 	ErrStale = errors.New("request is no longer current")
 	// ErrUnconfirmed means something may have been written without effect.
 	ErrUnconfirmed = errors.New("delivery is unconfirmed")
+	// ErrModeChanged means the permission mode is no longer the one the caller
+	// showed for the launch.
+	ErrModeChanged = errors.New("permission mode has changed")
 )
 
 // Options configures a Controller.
@@ -86,6 +89,9 @@ type Request struct {
 	Model    string `json:"model"`
 	Effort   string `json:"effort"`
 	Prompt   string `json:"prompt"`
+	// Mode, if set, is the permission mode the user was shown. A new run is
+	// refused under any other.
+	Mode board.PermissionMode `json:"mode"`
 }
 
 // kickoff is the Lunar-authored context of a run.
@@ -140,6 +146,9 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 	prepared, err := c.board.PrepareLaunch(ctx, req.FolderID)
 	if err != nil {
 		return runs.Run{}, err
+	}
+	if req.Mode != "" && req.Mode != prepared.PermissionMode {
+		return runs.Run{}, ErrModeChanged
 	}
 	spec := runs.Spec{CardID: card.ID, Cwd: prepared.Dir, Runtime: req.Runtime, Model: req.Model,
 		Effort: req.Effort, Mode: string(prepared.PermissionMode)}
