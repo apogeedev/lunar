@@ -61,6 +61,9 @@ try {
   const revisedCard = await card("Revised while reserved card");
   const replacedCard = await card("Replaced draft card");
   const modeCard = await card("Changed mode card");
+  const silentCard = await card("Unanswered launch card");
+  const unsentCard = await card("Unarrived launch card");
+  const slowCard = await card("Slow check card");
 
   browser = await chromium.launch({ executablePath: findChrome() });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -458,6 +461,78 @@ try {
   check("trusting delivers the prompt", await until(() => turns().includes("After trust")));
   check("the banner clears", await until(() => banner.isHidden()));
   check("the card has not moved", (await column(trustCard)) === "in_progress");
+
+  step("A launch that is never answered");
+  {
+    scenario("claude", "trust");
+    const text = "Waiting on trust";
+    const url = `**/api/cards/${silentCard}/run`;
+    let posts = 0;
+    await page.route(url, async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      posts++;
+      await route.fetch(); // Lunar answers; the page is never told
+    });
+    await launcherFor(silentCard, "Refine");
+    await launcher.locator("#launch-runtime").selectOption("claude");
+    await prompt.fill(text);
+    await start.click();
+    check("the pending conversation opens", await until(() => trust.isVisible(), 20000));
+    const run = (await runOf(silentCard)).id;
+    await trust.click();
+    check("trust delivers the prompt", await delivered(silentCard) && await settled(silentCard));
+    check("with one launch, run and kickoff", posts === 1 && (await runOf(silentCard)).id === run && sent(text) === 1);
+    await page.unroute(url);
+    await endRun(silentCard);
+  }
+
+  step("A launch that never arrives");
+  {
+    scenario("claude", "");
+    const text = "Held on the way";
+    const url = `**/api/cards/${unsentCard}/run`;
+    const keys = [];
+    await page.route(url, async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      keys.push(route.request().postDataJSON().key);
+      if (keys.length > 1) await route.fallback();
+    });
+    await launcherFor(unsentCard, "Refine");
+    await prompt.fill(text);
+    await start.click();
+    check("the launcher becomes usable", await until(() => start.isEnabled(), 20000) && await prompt.isEditable()
+      && (await launcher.locator(".notice").textContent()).includes("Couldn’t confirm"));
+    check("with the prompt kept and nothing sent", (await value("#launch-prompt")) === text && sent(text) === 0);
+    await start.click();
+    check("a retry is delivered", await delivered(unsentCard));
+    check("under the same key, once", keys.length === 2 && keys[0] === keys[1] && sent(text) === 1);
+    await page.unroute(url);
+    await endRun(unsentCard);
+  }
+
+  step("A runtime check that is never answered");
+  {
+    const slow = await context.newPage();
+    slow.on("pageerror", (e) => errors.push(String(e)));
+    await slow.clock.install();
+    await slow.goto(server.url);
+    await slow.locator(`.card-open[data-id="${slowCard}"]`).click();
+    await slow.locator("dialog").getByRole("button", { name: "Refine" }).click();
+    const dialog = slow.locator("dialog.launcher");
+    const go = dialog.getByRole("button", { name: "Start", exact: true });
+    await until(() => dialog.locator("#launch-prompt").isEditable());
+    await dialog.locator("#launch-prompt").fill("Unchecked");
+    await until(() => go.isEnabled());
+    let checking = false;
+    await slow.route("**/api/runtimes", () => { checking = true; });
+    await go.click();
+    await until(() => checking);
+    await slow.clock.fastForward(31000);
+    check("the launcher becomes usable", await until(async () => (await dialog.locator(".notice").textContent()).includes("Couldn’t check"))
+      && await dialog.getByRole("button", { name: "Cancel" }).isEnabled());
+    check("nothing is launched", !(await runOf(slowCard))?.id && sent("Unchecked") === 0);
+    await slow.close();
+  }
 
   step("Malformed saved draft");
   scenario("claude", "");

@@ -5,6 +5,7 @@ import { PICK_ERRORS } from "./folders.js";
 import { claim, createMemory, drop, edit, follow, isBlank, outcome, select, settle } from "./launch-model.js";
 
 const SETTLE_MS = 2000;
+const CHECK_MS = 30000; // how long Start waits for the runtime check
 const MODES = {
   auto: "Auto — the runtime asks when an action needs your approval.",
   yolo: "YOLO — runtime actions run without the usual approval prompts.",
@@ -328,7 +329,11 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   // Whether the runtime still offers what a request for a new run asks of it.
   // Returns the reason if not. Also brings the draft up to date before a claim.
   async function stale(request) {
-    if (!await loadRows(true)) return "unchecked";
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, CHECK_MS, false); });
+    const checked = await Promise.race([loadRows(true), late]);
+    clearTimeout(timer);
+    if (!checked) return "unchecked";
     if (["runtime", "model", "effort"].some((k) => chosen[k] !== request[k])) return "selection";
     await settleDraft(memory, card.id);
     return null;
@@ -420,8 +425,9 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       console.error(thrown);
       failure = thrown;
       if (thrown.code === "launch_failed") run = thrown.run;
-      // Another tab may have used the key first, with other selections.
-      else if (thrown.status < 500) run = await loadRunByKey(card.id, key).catch(() => null) ?? undefined;
+      // An unanswered launch may be waiting on a decision in its conversation.
+      // And another tab may have used the key first, with other selections.
+      else if (thrown.code === "timeout" || thrown.status < 500) run = await loadRunByKey(card.id, key).catch(() => null) ?? undefined;
     }
     // A repeated key can answer with a run that has already ended, whether or
     // not it received the prompt.

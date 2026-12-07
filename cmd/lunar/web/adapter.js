@@ -78,9 +78,16 @@ export async function loadRunByKey(card, key) {
 }
 
 // Starts a run on a card. `body` is { key, folderId, runtime, model, effort,
-// prompt }; repeating a key returns the run it first made.
+// prompt }; repeating a key returns the run it first made. A launch that is not
+// answered in time throws with the code "timeout": Lunar may have made the run.
 export async function launchRun(card, body) {
-  return (await post(`/api/cards/${encodeURIComponent(card)}/run`, body)).json();
+  try {
+    const options = { ...json(body), signal: AbortSignal.timeout(10000) };
+    return await (await session(`/api/cards/${encodeURIComponent(card)}/run`, options)).json();
+  } catch (error) {
+    if (error.name !== "TimeoutError") throw error;
+    throw failure("timeout");
+  }
 }
 
 // A run's { run, trust, kickoff, queue, request }.
@@ -235,7 +242,7 @@ let sessionToken = null; // promise of the token, shared by every caller
 
 function currentToken() {
   if (!sessionToken) {
-    const pending = request("/api/session")
+    const pending = request("/api/session", { signal: AbortSignal.timeout(10000) })
       .then(async (response) => (await response.json()).token)
       .catch((error) => { throw Object.assign(error, { noToken: true }); });
     pending.catch(() => { if (sessionToken === pending) sessionToken = null; });
@@ -489,7 +496,7 @@ export const liveRuntimes = { load: loadRuntimes, actions: runtimeActions };
 //   load() -> { instance, permissionMode: "auto" | "yolo", folders: [{ id, name, path, available }] }
 //   pick() -> the registered folder, or null when the chooser was cancelled
 export const liveFolders = {
-  load: async () => (await request("/api/settings")).json(),
+  load: async () => (await request("/api/settings", { signal: AbortSignal.timeout(10000) })).json(),
   pick: async () => {
     const response = await request("/api/folders/pick", { method: "POST" });
     return response.status === 204 ? null : response.json();
