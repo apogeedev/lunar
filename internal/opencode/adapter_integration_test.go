@@ -118,6 +118,7 @@ type world struct {
 	folder  int64
 	cards   int
 	adapter *Adapter
+	root    string
 }
 
 func newWorld(t *testing.T) *world {
@@ -176,7 +177,7 @@ func newWorld(t *testing.T) *world {
 	if _, err := store.CreateProject(ctx, "demo"); err != nil {
 		t.Fatal(err)
 	}
-	w := &world{t: t, ctx: ctx, agents: agents, store: store, model: model, folder: folder.ID}
+	w := &world{t: t, ctx: ctx, root: root, agents: agents, store: store, model: model, folder: folder.ID}
 	w.adapter = NewAdapter(filepath.Join(root, "runs", "opencode"))
 	w.control = launch.New(agents, store, launch.Options{Workspace: root,
 		Adapters: map[string]launch.Adapter{"opencode": w.adapter}})
@@ -392,5 +393,45 @@ func TestIntegrationOpenCodeYOLOEnd(t *testing.T) {
 	}
 	if got := <-events; strings.Contains(got, "permission.replied") {
 		t.Fatalf("ending approved a tool: %s", got)
+	}
+}
+
+// restart replaces the controller and adapter, as a restart of Lunar does.
+func (w *world) restart() {
+	w.adapter = NewAdapter(w.adapter.dir)
+	w.control = launch.New(w.agents, w.store, launch.Options{Workspace: w.root,
+		Adapters: map[string]launch.Adapter{"opencode": w.adapter}})
+}
+
+// An acknowledged decision reaches the transcript even if Lunar restarts, or the
+// run ends, before the next poll.
+func TestIntegrationOpenCodeUnpolledDecisions(t *testing.T) {
+	w := newWorld(t)
+	respond := func(prompt string, ans launch.Answer) runs.Run {
+		run := w.launch(prompt)
+		view := w.until(run.ID, "request", asking)
+		if err := w.control.Respond(w.ctx, run.ID, view.Request.ID, ans); err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	question := respond("ASK", launch.Answer{Outcome: "reject"})
+	w.restart()
+	w.until(question.ID, "rejected question", has(`"outcome":"rejected"`))
+	permission := respond("BASH", launch.Answer{Outcome: "reject"})
+	w.restart()
+	w.until(permission.ID, "rejected permission", has(`"outcome":"reject"`, "rejected permission"))
+
+	answered := respond("ASK", launch.Answer{Answers: []launch.Reply{
+		{Selected: []string{"B", "A"}}, {Text: "x, né"}}})
+	if _, err := w.agents.End(w.ctx, answered.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.control.Tick(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := `"outcome":"answered","answers":[{"selected":["B","A"]},{"selected":[],"text":"x, né"}]`
+	if events := w.events(answered.ID); !strings.Contains(events, want) {
+		t.Fatal(events)
 	}
 }

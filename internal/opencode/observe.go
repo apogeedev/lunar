@@ -382,14 +382,48 @@ func (b *batch) add(key, kind string, payload any, accepts string) {
 	b.records = append(b.records, launch.Record{SourceKey: key, Kind: kind, Payload: raw, Accepts: accepts})
 }
 
+// decided is how a request ended, as far as is known without the server: by
+// Lunar's acknowledged decision, or else by what the event stream said.
+func (l *liveRun) decided(st runState, id string) (resolvedPayload, bool) {
+	if sent := st.Sent[id]; sent.Confirmed {
+		return resolvedPayload{ID: id, Outcome: sent.Outcome, Answers: sent.Answers}, true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	result := l.outcomes[id]
+	return result, result.Outcome != ""
+}
+
+// final records, for an ended run, the decisions its server was not polled for.
+func (a *Adapter) final(seen launch.Observation, runID string, st runState, mark string) (launch.Observation, error) {
+	var at cursor
+	if mark != "" {
+		if err := json.Unmarshal([]byte(mark), &at); err != nil {
+			return seen, fmt.Errorf("opencode cursor: %w", err)
+		}
+	}
+	l := a.run(runID)
+	b := &batch{l: l}
+	for _, o := range slices.Concat(at.Closing, at.Open) {
+		if result, ok := l.decided(st, o.ID); ok {
+			b.add("resolved:"+o.ID, runs.EventResolved, result, "")
+		}
+	}
+	seen.Records = b.records
+	return seen, b.err
+}
+
 // Observe reports a run as its server has it. The frame only matters before the
 // session exists: it must show this run's server listening, which ties the port
 // to the pane. An unreachable server reports nothing, and is not an error.
 func (a *Adapter) Observe(ctx context.Context, run runs.Run, frame, mark string) (launch.Observation, error) {
 	seen := launch.Observation{Phase: launch.Booting, Cursor: mark, RuntimeSession: run.RuntimeSession}
 	st, srv, err := a.open(run.ID)
-	if err != nil || !run.Live() {
+	if err != nil {
 		return seen, nil
+	}
+	if !run.Live() {
+		return a.final(seen, run.ID, st, mark)
 	}
 	l := a.run(run.ID)
 	if st.Session == "" {
@@ -600,16 +634,11 @@ func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor
 		if len(o.Questions) > 0 {
 			status, wire = callOf(o)
 		}
-		b.l.mu.Lock()
-		result, known := b.l.outcomes[o.ID]
-		b.l.mu.Unlock()
-		sent := st.Sent[o.ID]
+		result, known := b.l.decided(st, o.ID)
 		switch {
 		case status == "completed":
 			result = answered(o, wire)
-		case sent.Confirmed:
-			result = resolvedPayload{ID: o.ID, Outcome: "answered", Answers: sent.Answers}
-		case !known || result.Outcome == "":
+		case !known:
 			// A permission has nothing more to say, nor does a failed call.
 			if len(o.Questions) > 0 && status != "error" {
 				return false

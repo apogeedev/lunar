@@ -333,3 +333,53 @@ func TestRecapArrivingAfterTheQuestionIsGone(t *testing.T) {
 		t.Fatal(payloads(done), done.Cursor)
 	}
 }
+
+// An acknowledged decision is recorded by an adapter started after it, whether
+// its server is then polled or the run has already ended.
+func TestAcknowledgedDecisionsSurviveRestartAndExit(t *testing.T) {
+	permission := func(api *fakeAPI) { api.permissions = twoPermissions }
+	ask := func(api *fakeAPI) { api.question = oneQuestion }
+	for _, c := range []struct {
+		name string
+		ask  func(*fakeAPI)
+		ans  launch.Answer
+		want string
+	}{
+		{"permission", permission, launch.Answer{Outcome: "reject"}, `"outcome":"reject"`},
+		{"rejected question", ask, launch.Answer{Outcome: "reject"}, `"outcome":"rejected"`},
+		{"answered question", ask, launch.Answer{Answers: []launch.Reply{{Selected: []string{"B", "A"}, Text: "x"}, {Selected: []string{"x"}}}},
+			`"outcome":"answered","answers":[{"selected":["B","A"],"text":"x"},{"selected":["x"]}]`},
+	} {
+		for _, ended := range []bool{false, true} {
+			a, api, run, frame := fakeRun(t, "auto")
+			api.set(func() { c.ask(api) })
+			seen := observe(t, a, run, frame, "")
+			if err := a.Respond(context.Background(), run, nil, seen.Records[0].Payload, c.ans); err != nil {
+				t.Fatal(err)
+			}
+			api.set(func() { api.permissions, api.question = "", "" })
+			if ended {
+				run.State, frame = runs.Ended, ""
+			}
+			got := payloads(observe(t, NewAdapter(a.dir), run, frame, seen.Cursor))
+			if !strings.Contains(got, c.want) || strings.Contains(got, `"closed"`) {
+				t.Fatal(c.name, ended, got)
+			}
+		}
+	}
+}
+
+// What an interrupt rejected is recorded even if the run ends unpolled.
+func TestInterruptRejectionSurvivesExit(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "auto")
+	api.set(func() { api.question = oneQuestion })
+	seen := observe(t, a, run, frame, "")
+	if err := a.Interrupt(context.Background(), run, nil); err != nil {
+		t.Fatal(err)
+	}
+	run.State = runs.Ended
+	got := payloads(observe(t, NewAdapter(a.dir), run, "", seen.Cursor))
+	if !strings.Contains(got, `resolved {"id":"que_1","outcome":"rejected"}`) {
+		t.Fatal(got)
+	}
+}

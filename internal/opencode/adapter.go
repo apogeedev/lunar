@@ -71,16 +71,26 @@ type runState struct {
 	// rules ask about is approved once, as its own --auto does. What they deny
 	// never asks, and so stays denied.
 	Auto bool `json:"auto,omitempty"`
-	// Sent are the question replies posted from Lunar, by request ID. OpenCode
-	// keeps only flat strings, which cannot tell custom text from a choice.
-	Sent map[string]sentReply `json:"sent,omitempty"`
+	// Sent are the decisions posted from Lunar, by request ID. They outlive a
+	// restart and the server, which keeps no trace of some of them.
+	Sent map[string]sentDecision `json:"sent,omitempty"`
 }
 
-type sentReply struct {
-	Wire    [][]string     `json:"wire"`
-	Answers []launch.Reply `json:"answers"`
-	// Confirmed means the server acknowledged the reply.
+type sentDecision struct {
+	Outcome string `json:"outcome"`
+	// Wire and Answers are a question's reply as posted and as given. OpenCode
+	// keeps only flat strings, which cannot tell custom text from a choice.
+	Wire    [][]string     `json:"wire,omitempty"`
+	Answers []launch.Reply `json:"answers,omitempty"`
+	// Confirmed means the server acknowledged the decision.
 	Confirmed bool `json:"confirmed,omitempty"`
+}
+
+func (st *runState) keep(id string, d sentDecision) {
+	if st.Sent == nil {
+		st.Sent = map[string]sentDecision{}
+	}
+	st.Sent[id] = d
 }
 
 func (a *Adapter) runDir(id string) string { return filepath.Join(a.dir, id) }
@@ -298,6 +308,7 @@ func (a *Adapter) Interrupt(ctx context.Context, run runs.Run, _ launch.Terminal
 	if err := srv.callFor(ctx, pollBound, "POST", "/session/"+st.Session+"/abort", nil, nil); err != nil {
 		return refused(err)
 	}
+	var unsaved error
 	for _, p := range pending {
 		path, body, outcome := "/question/"+p.payload.ID+"/reject", any(nil), "rejected"
 		if p.payload.Type == "permission" {
@@ -307,13 +318,14 @@ func (a *Adapter) Interrupt(ctx context.Context, run runs.Run, _ launch.Terminal
 		var api *APIError
 		switch {
 		case err == nil:
-			l.setOutcome(resolvedPayload{ID: p.payload.ID, Outcome: outcome})
+			st.keep(p.payload.ID, sentDecision{Outcome: outcome, Confirmed: true})
+			unsaved = errors.Join(unsaved, a.save(run.ID, st))
 		// The abort already removed it.
 		case !errors.As(err, &api) || api.Status != http.StatusNotFound:
-			return err
+			return errors.Join(err, unsaved)
 		}
 	}
-	return nil
+	return unsaved
 }
 
 // Drive approves, in YOLO, the permissions the run is waiting on. One that
@@ -365,49 +377,44 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, _ launch.Terminal, 
 	}
 	path := "/" + req.Type + "/" + req.ID
 	var body any
-	result := resolvedPayload{ID: req.ID}
+	var sent sentDecision
 	switch {
 	case req.Type == "permission":
 		if !slices.ContainsFunc(req.Options, func(o option) bool { return o.ID == ans.Outcome }) {
 			return invalid("not an offered action")
 		}
-		path, body, result.Outcome = path+"/reply", map[string]string{"reply": ans.Outcome}, ans.Outcome
+		path, body, sent.Outcome = path+"/reply", map[string]string{"reply": ans.Outcome}, ans.Outcome
 	case req.Type == "question" && ans.Outcome == "reject":
-		path, result.Outcome = path+"/reject", "rejected"
+		path, sent.Outcome = path+"/reject", "rejected"
 	case req.Type == "question":
 		wire, given, why := questionAnswers(req.Questions, ans.Answers)
 		if why != "" {
 			return invalid(why)
 		}
-		path, body, result.Outcome = path+"/reply", map[string]any{"answers": wire}, "answered"
-		result.Answers = given
-		// Kept before posting, so that a restart cannot lose what was sent.
-		if st.Sent == nil {
-			st.Sent = map[string]sentReply{}
-		}
-		st.Sent[req.ID] = sentReply{Wire: wire, Answers: given}
-		if err := a.save(run.ID, st); err != nil {
-			return errors.Join(err, runs.ErrNotSent)
-		}
+		path, body = path+"/reply", map[string]any{"answers": wire}
+		sent = sentDecision{Outcome: "answered", Wire: wire, Answers: given}
 	default:
 		return invalid("unknown request type")
 	}
+	// Kept before posting, so that a restart cannot lose what was sent.
+	st.keep(req.ID, sent)
+	if err := a.save(run.ID, st); err != nil {
+		return errors.Join(err, runs.ErrNotSent)
+	}
 	if err := srv.callFor(ctx, pollBound, "POST", path, body, nil); err != nil {
 		err = refused(err)
-		if _, kept := st.Sent[req.ID]; kept && errors.Is(err, runs.ErrNotSent) {
+		if errors.Is(err, runs.ErrNotSent) {
 			delete(st.Sent, req.ID)
 			err = errors.Join(err, a.save(run.ID, st))
 		}
 		return err
 	}
-	a.run(run.ID).setOutcome(result)
-	if sent, ok := st.Sent[req.ID]; ok {
-		sent.Confirmed = true
-		st.Sent[req.ID] = sent
-		// The reply was delivered; unconfirmed, it is still matched against
-		// what the tool call records.
-		_ = a.save(run.ID, st)
-	}
+	sent.Confirmed = true
+	st.keep(req.ID, sent)
+	// The decision was delivered, so a failure to note that is not one to send it.
+	// Until Lunar restarts it is still known from memory.
+	a.run(run.ID).setOutcome(resolvedPayload{ID: req.ID, Outcome: sent.Outcome, Answers: sent.Answers})
+	_ = a.save(run.ID, st)
 	return nil
 }
 
