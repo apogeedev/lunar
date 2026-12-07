@@ -191,7 +191,7 @@ func (m *Manager) WasQueued(ctx context.Context, runID, id string) (bool, error)
 
 // PutQueued fills a live run's queue. replaces is the id of the item the caller
 // saw there, empty if it saw none, so that one browser tab cannot silently
-// overwrite what another queued. Repeating an accepted put changes nothing, however
+// overwrite what another queued, and it must still be queued. Repeating an accepted put changes nothing, however
 // long ago it was: the item may since have been delivered and the slot reused.
 func (m *Manager) PutQueued(ctx context.Context, runID, id, replaces, text string) error {
 	if id == string(Kickoff) {
@@ -227,18 +227,16 @@ func (m *Manager) PutQueued(ctx context.Context, runID, id, replaces, text strin
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("queue input: %w", err)
 	}
-	switch state {
-	case Sending:
+	// A replacement is an edit of an item that is still waiting. Once that item
+	// has left the queue, or may have, putting the edit would send it again.
+	free := state == "" || state == Delivered || state == Cancelled
+	switch {
+	case replaces != "":
+		if replaces != held || state != Queued {
+			return ErrConflict
+		}
+	case !free:
 		return ErrConflict
-	case Delivered, Cancelled:
-		// The slot is free, though the caller may not have seen that yet.
-		if replaces != "" && replaces != held {
-			return ErrConflict
-		}
-	default:
-		if replaces != held {
-			return ErrConflict
-		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO inputs (run_id, slot, id, text, wire, state) VALUES (?, ?, ?, ?, ?, ?)`,
 		runID, Queue, id, text, text, Queued); err != nil {

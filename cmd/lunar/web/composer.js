@@ -182,7 +182,7 @@ const OWNED = "Another open tab is still handling that cancel, so its text will 
 
 const SEND_REFUSED = {
   stale: "The agent’s request changed before this arrived. Check it, then send again.",
-  conflict: "The queued message changed elsewhere. Check it, then send again.",
+  conflict: "The queued message changed elsewhere or was already sent. Check before sending again.",
   invalid: "This can’t be sent: it holds control characters or is too long.",
 };
 

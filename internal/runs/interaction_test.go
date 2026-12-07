@@ -16,7 +16,7 @@ func TestEndedRunOnlyAnswersEarlierWithdrawals(t *testing.T) {
 	if _, err := f.m.CancelInput(ctx, run.ID, "a", "op-a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.m.PutQueued(ctx, run.ID, "b", "a", "second"); err != nil {
+	if err := f.m.PutQueued(ctx, run.ID, "b", "", "second"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.m.End(ctx, run.ID); err != nil {

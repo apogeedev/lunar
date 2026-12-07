@@ -477,15 +477,13 @@ func TestMessagesArriveAsTyped(t *testing.T) {
 		strings.Repeat("a long folded paste line\n", 4000) + "end;",
 		"--help",
 	}
-	last := ""
 	for i, text := range want {
 		f.idle(run.ID)
 		id := fmt.Sprint("m", i)
-		if err := f.c.Send(ctx, run.ID, Input{ID: id, Replaces: last, Text: text}); err != nil {
+		if err := f.c.Send(ctx, run.ID, Input{ID: id, Text: text}); err != nil {
 			t.Fatal(err)
 		}
 		f.until(run.ID, "delivered "+id, func(v View) bool { return v.Queue.ID == id && v.Queue.State == runs.Delivered })
-		last = id
 	}
 	if got := f.pastes()[1:]; !slices.Equal(got, want) {
 		t.Fatalf("pastes differ: %d of %d", len(got), len(want))
@@ -559,7 +557,7 @@ func TestQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.until(run.ID, "delivered c", func(v View) bool { return v.Queue.State == runs.Delivered })
-	if err := send("d", "c"); err != nil {
+	if err := send("d", ""); err != nil {
 		t.Fatal(err)
 	}
 	f.settle()
@@ -575,7 +573,7 @@ func TestQueue(t *testing.T) {
 	}
 
 	// A queued item stays with its run.
-	if err := send("e", "d"); err != nil {
+	if err := send("e", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.c.End(ctx, run.ID); err != nil {
@@ -985,7 +983,7 @@ func TestLateAcknowledgmentDoesNotDeliverAnotherSend(t *testing.T) {
 	f.ack = time.Minute
 	f.restart()
 	f.idle(run.ID)
-	send("b", "a")
+	send("b", "")
 	f.until(run.ID, "sent b", queued(runs.Sending))
 	acknowledge("late", "again")
 	f.settle()
@@ -996,6 +994,62 @@ func TestLateAcknowledgmentDoesNotDeliverAnotherSend(t *testing.T) {
 	}
 	acknowledge("own", "again")
 	f.until(run.ID, "delivered b", queued(runs.Delivered))
+}
+
+// A replacement that arrives after its original has left the queue is refused,
+// so that an edit never sends the same follow-up a second time.
+func TestLateReplacementIsNotSent(t *testing.T) {
+	for _, outcome := range []runs.Delivery{runs.Unknown, runs.Delivered} {
+		t.Run(string(outcome), func(t *testing.T) {
+			f := newFixture(t, "noack")
+			ctx := context.Background()
+			f.ack = 300 * time.Millisecond
+			if outcome == runs.Delivered {
+				f.ack = time.Minute
+			}
+			f.restart()
+			run := f.launch()
+			acknowledge := func(key, text string) {
+				appendLine(filepath.Join(f.adapter.dir, "record"), fakeRecord{Key: key, Kind: "message",
+					Payload: json.RawMessage(`{"id":"` + key + `","role":"user"}`), Accepts: text})
+			}
+			f.until(run.ID, "sent", func(v View) bool { return v.Kickoff.State != runs.Queued })
+			acknowledge("kickoff", f.view(run.ID).Kickoff.Wire)
+			f.until(run.ID, "delivered", delivered)
+
+			original := Input{ID: "a", Text: "again"}
+			if err := f.c.Send(ctx, run.ID, original); err != nil {
+				t.Fatal(err)
+			}
+			f.idle(run.ID)
+			queued := func(state runs.Delivery) func(View) bool {
+				return func(v View) bool { return v.Queue != nil && v.Queue.State == state }
+			}
+			if outcome == runs.Delivered {
+				f.until(run.ID, "sent a", queued(runs.Sending))
+				acknowledge("a", "again")
+			}
+			f.until(run.ID, string(outcome), queued(outcome))
+			sent := len(f.pastes())
+
+			err := f.c.Send(ctx, run.ID, Input{ID: "b", Replaces: "a", Text: "again"})
+			if !errors.Is(err, runs.ErrConflict) {
+				t.Fatalf("late replacement = %v, want conflict", err)
+			}
+			// The original's own request is still safe to repeat.
+			if err := f.c.Send(ctx, run.ID, original); err != nil {
+				t.Fatal(err)
+			}
+			f.idle(run.ID)
+			f.settle()
+			if v := f.view(run.ID); v.Queue.ID != "a" || v.Queue.State != outcome {
+				t.Fatalf("queue = %+v", v.Queue)
+			}
+			if got := f.pastes(); len(got) != sent {
+				t.Fatalf("sent again: %q", got)
+			}
+		})
+	}
 }
 
 // Requests that race past the first look for their key are still compared with
@@ -1113,7 +1167,7 @@ func TestDismissedSendNeedsAFreshIdle(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.restart()
-	if err := f.c.Send(ctx, run.ID, Input{ID: "b", Replaces: "a", Text: "second"}); err != nil {
+	if err := f.c.Send(ctx, run.ID, Input{ID: "b", Text: "second"}); err != nil {
 		t.Fatal(err)
 	}
 	f.settle()
