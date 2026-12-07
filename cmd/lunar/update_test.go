@@ -169,11 +169,20 @@ func TestUpdateEndpointOpenCodeManagedUpgrade(t *testing.T) {
 	}
 }
 
-// An npm global under a Homebrew prefix is npm's: the upgrade runs with
-// --method npm and the guidance names npm, never brew.
-func TestUpdateEndpointOpenCodeNPMUnderHomebrewPrefix(t *testing.T) {
+// An npm global, under a Homebrew prefix or a custom npm prefix, is npm's: the
+// upgrade runs with --method npm and the guidance names npm, never brew.
+func TestUpdateEndpointOpenCodeNPMLayouts(t *testing.T) {
+	for name, layout := range map[string]string{
+		"homebrew prefix": "opt/homebrew/lib/node_modules/opencode-ai/bin",
+		"custom prefix":   "npm/bin",
+	} {
+		t.Run(name, func(t *testing.T) { checkOpenCodeNPMUpdate(t, layout) })
+	}
+}
+
+func checkOpenCodeNPMUpdate(t *testing.T, layout string) {
 	root := t.TempDir()
-	real := filepath.Join(root, "opt/homebrew/lib/node_modules/opencode-ai/bin")
+	real := filepath.Join(root, layout)
 	os.MkdirAll(real, 0o755)
 	argsFile := filepath.Join(t.TempDir(), "args")
 	script := "#!/bin/sh\ncase \"$1\" in --version) echo 1.0.0;; upgrade) echo \"$@\" > " + argsFile + "; exit 1;; esac\n"
@@ -258,6 +267,44 @@ func TestUpdateEndpointManagedChannelSkipsUpdater(t *testing.T) {
 				if r.ID == "codex" && (r.Version.State != runtimes.VersionSupported || r.Auth.State != runtimes.AuthSignedIn) {
 					t.Fatalf("codex not usable: %+v", r)
 				}
+			}
+		})
+	}
+}
+
+// The runtime endpoint tells a failed or expired sign-in check apart from a
+// signed-out answer, including one that arrives on a nonzero exit.
+func TestRuntimesEndpointAuthProbeOutcomes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		claude, codex         string
+		wantClaude, wantCodex runtimes.AuthState
+	}{
+		"failure and timeout": {
+			"echo boom >&2; exit 2", "exec /bin/sleep 30",
+			runtimes.AuthFailed, runtimes.AuthTimeout,
+		},
+		"signed out on nonzero exit": {
+			`echo '{"loggedIn":false}'; exit 1`, "echo 'Not logged in'; exit 1",
+			runtimes.AuthSignedOut, runtimes.AuthSignedOut,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _ := updateHandler(t, map[string]string{
+				"claude": `case "$1" in --version) echo 2.2.0;; auth) ` + tc.claude + `;; esac`,
+				"codex":  `case "$1" in --version) echo "codex 0.200.0";; login) ` + tc.codex + `;; esac`,
+			})
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/runtimes", nil))
+			var snap runtimes.Snapshot
+			if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]runtimes.AuthState{}
+			for _, r := range snap.Runtimes {
+				got[r.ID] = r.Auth.State
+			}
+			if got["claude"] != tc.wantClaude || got["codex"] != tc.wantCodex {
+				t.Fatalf("%s", rec.Body)
 			}
 		})
 	}

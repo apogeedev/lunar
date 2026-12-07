@@ -83,7 +83,7 @@ func ResolveChannel(path string) Channel {
 			return ChannelBun
 		case strings.Contains(p, "/pnpm/"), strings.Contains(p, "/.pnpm"):
 			return ChannelPNPM
-		case strings.Contains(p, "/node_modules/"), strings.Contains(p, "/.npm"), strings.Contains(p, "/lib/node_modules"), strings.Contains(p, "/.nvm/"):
+		case strings.Contains(p, "/node_modules/"), strings.Contains(p, "/.npm"), strings.Contains(p, "/npm/"), strings.Contains(p, "/.nvm/"):
 			return ChannelNPM
 		}
 	}

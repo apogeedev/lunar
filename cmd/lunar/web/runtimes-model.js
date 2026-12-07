@@ -1,10 +1,9 @@
 // Pure view model for Settings > Runtimes. No DOM, so it is unit tested in node.
 //
 // A snapshot is the /api/runtimes contract: { runtimes: [{ id, name, install,
-// version, auth, models }] }. Beyond what the server emits today, auth.state
-// may also be "failed" or "timeout" and models may carry
-// { state: "listed" | "timeout", groups: [{ provider, models: [name] }] };
-// both are produced by fixtures until live probing lands.
+// version, auth, models }] }. auth.state is "signed_in", "signed_out",
+// "failed", "timeout" or "unknown". The live adapter and the fixtures give
+// models as { state: "listed" | "timeout", groups: [{ provider, models }] }.
 
 export const INSTALL_LINKS = {
   claude: "https://docs.claude.com/en/docs/claude-code/setup",

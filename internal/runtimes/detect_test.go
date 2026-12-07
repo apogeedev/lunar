@@ -157,7 +157,7 @@ func TestDetectHangingProbeDoesNotBlock(t *testing.T) {
 		t.Fatalf("Detect took %v, want about the 300ms deadline", elapsed)
 	}
 	c := row(t, snap, "claude")
-	if c.Install.State != Installed || c.Version.State != VersionUnknown || c.Auth.State != AuthUnknown {
+	if c.Install.State != Installed || c.Version.State != VersionUnknown || c.Auth.State != AuthTimeout {
 		t.Errorf("claude: %+v", c)
 	}
 	for _, id := range []string{"codex", "opencode"} {

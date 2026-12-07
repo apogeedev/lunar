@@ -36,7 +36,9 @@ const (
 
 	AuthSignedIn  AuthState = "signed_in"
 	AuthSignedOut AuthState = "signed_out"
-	AuthUnknown   AuthState = "unknown"
+	AuthUnknown   AuthState = "unknown" // not probed, or an unrecognized answer
+	AuthFailed    AuthState = "failed"  // the probe failed without an auth answer
+	AuthTimeout   AuthState = "timeout" // the probe outlived its deadline
 
 	ModelsNotProbed ModelsState = "not_probed"
 	ModelsReady     ModelsState = "ready"
@@ -166,9 +168,15 @@ func detectOne(ctx context.Context, spec Spec, opts Options) Row {
 	if !opts.SkipAuth {
 		out, err := run(ctx, path, spec.AuthArgs, env, opts.Timeout)
 		var timedOut *timeoutError
-		if !errors.As(err, &timedOut) {
+		if errors.As(err, &timedOut) {
+			row.Auth.State = AuthTimeout
+		} else {
 			out = strings.TrimSpace(out)
+			// Parse first: signed-out answers can arrive on a nonzero exit.
 			row.Auth.State = spec.parseAuth(out, err == nil)
+			if err != nil && row.Auth.State == AuthUnknown {
+				row.Auth.State = AuthFailed
+			}
 			if spec.parseExpiry != nil {
 				row.Auth.ExpiresAt = spec.parseExpiry(out)
 			}

@@ -12,6 +12,7 @@ func TestResolveChannelPrefersConcreteOwnership(t *testing.T) {
 		target string
 		want   Channel
 	}{
+		{"custom npm prefix", "home/u/npm/bin/opencode", ChannelNPM},
 		{"npm under a Homebrew prefix", "opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js", ChannelNPM},
 		{"formula", "opt/homebrew/Cellar/codex/1.0.0/bin/codex", ChannelBrew},
 		{"cask", "opt/homebrew/Caskroom/codex/1.0.0/codex", ChannelBrew},
