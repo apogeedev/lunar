@@ -18,6 +18,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 
 	"lunar/internal/launch"
 	"lunar/internal/runs"
@@ -150,7 +153,19 @@ func typed(text string) string {
 // Claude Code escapes literal pasted_content tags inside its own folded-paste
 // envelope. The model receives extra backslashes, and the transcript cannot
 // acknowledge the original text. Refuse this input before touching the pane.
-var literalPasteTag = regexp.MustCompile(`</?pasted_content(?:\s|>)`)
+var literalPasteTag = regexp.MustCompile(`(?i)</?pasted_content`)
+
+func hasLiteralPasteTag(text string) bool {
+	// The CLI's escaping is not limited to lowercase ASCII. Normalize common
+	// lookalikes and remove invisible format characters before checking.
+	text = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, norm.NFKC.String(text))
+	return literalPasteTag.MatchString(text)
+}
 
 // await reads frames until ok, or fails after the adapter's wait.
 func (a *Adapter) await(ctx context.Context, term launch.Terminal, ok func(screen) bool) (screen, error) {
@@ -184,7 +199,7 @@ func (a *Adapter) Submit(ctx context.Context, run runs.Run, term launch.Terminal
 	if before.kind != composerScreen {
 		return fmt.Errorf("no composer: %w", runs.ErrNotSent)
 	}
-	if literalPasteTag.MatchString(text) {
+	if hasLiteralPasteTag(text) {
 		return fmt.Errorf("Claude Code escapes literal pasted_content markup: %w", launch.ErrUnsupportedInput)
 	}
 	paste := typed(text)

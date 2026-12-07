@@ -438,7 +438,13 @@ func TestE2ETypedMarkup(t *testing.T) {
 }
 
 func TestE2ELiteralPasteMarkupIsRetained(t *testing.T) {
-	prompt := "Context:\n<pasted_content id=\"literal\">\nscen:one\n</pasted_content id=\"literal\">\nEnd."
+	for _, tag := range []string{"pasted_content", "PASTED_CONTENT", "Pasted_Content"} {
+		t.Run(tag, func(t *testing.T) { testE2ELiteralPasteMarkupIsRetained(t, tag) })
+	}
+}
+
+func testE2ELiteralPasteMarkupIsRetained(t *testing.T, tag string) {
+	prompt := "Context:\n<" + tag + " id=\"literal\">\nscen:one\n</" + tag + " id=\"literal\">\nEnd."
 	e := startE2E(t, prompt)
 	e.trust()
 	ctx := context.Background()

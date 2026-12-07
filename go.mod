@@ -6,6 +6,7 @@ require (
 	github.com/clipperhouse/uax29/v2 v2.7.0
 	github.com/viq111/bdd v1.1.1
 	golang.org/x/sys v0.44.0
+	golang.org/x/text v0.31.0
 	modernc.org/sqlite v1.53.0
 )
 
