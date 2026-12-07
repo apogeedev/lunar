@@ -260,6 +260,34 @@ try {
   await shows("Still collapsed");
   check("a collapsed merged cluster stays closed", await view.locator(".cluster").evaluate((n) => !n.open));
 
+  step("The row being read is merged away");
+  const sixth = (await api("/api/cards", { project, prompt: "Sixth card" })).id;
+  const f = seed("start", sixth);
+  started.push(f);
+  const long = Array.from({ length: 10 }, (_, i) => `Paragraph ${i + 1}.`).join("\n\n");
+  seed("append", f, [
+    say("temp", long),
+    ...filler.slice(0, 35),
+    say("canonical", long),
+    ["notice", { text: "Just below" }],
+    ...filler.slice(0, 45),
+  ]);
+  await rail.filter({ hasText: "Sixth card" }).click();
+  await shows("Just below");
+  const twin = view.locator("article").filter({ hasText: "Paragraph 10." }).last();
+  await twin.evaluate((n) => {
+    const scroller = n.closest(".reading");
+    scroller.scrollTop += n.getBoundingClientRect().top - scroller.getBoundingClientRect().top + 20;
+  });
+  const below = view.getByText("Just below", { exact: true });
+  const offset = () => below.evaluate((n) => n.getBoundingClientRect().top);
+  const before = await offset();
+  check("reading the later copy", await view.getByRole("button", { name: "Jump to latest" }).isVisible());
+  seed("append", f, [["message", { id: "canonical", replaces: "temp" }]]);
+  check("the copy is merged away", await until(async () => (await view.getByText("Paragraph 10.").count()) === 1));
+  const moved = (await offset()) - before;
+  check("the row below it stays put", Math.abs(moved) < 2, `moved ${moved}px`);
+
   step("Lunar's runs cannot be read");
   seed("append", e, [["status", { state: "working" }]]);
   await page.getByRole("link", { name: "Overview" }).click();

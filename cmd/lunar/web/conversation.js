@@ -342,15 +342,20 @@ function conversation(card, run) {
     scroller.focus({ preventScroll: true });
   });
 
-  // Runs a change, then follows the end or keeps the first visible row put.
+  // Runs a change, then follows the end or keeps put the first visible row that
+  // is still shown afterwards: a merge or Hide tool calls can take the first away.
   function keepingPlace(change) {
     const top = scroller.getBoundingClientRect().top;
-    const anchor = follow ? null : [...list.querySelectorAll("[data-anchor]")]
-      .find((node) => node.checkVisibility() && node.getBoundingClientRect().bottom > top);
-    const was = anchor?.getBoundingClientRect().top;
+    const held = follow ? [] : [...list.querySelectorAll("[data-anchor]")]
+      .filter((node) => node.checkVisibility())
+      .map((node) => ({ node, box: node.getBoundingClientRect() }))
+      .filter(({ box }) => box.bottom > top);
     change();
     if (follow) scroller.scrollTop = scroller.scrollHeight;
-    else if (anchor?.isConnected && anchor.checkVisibility()) scroller.scrollTop += anchor.getBoundingClientRect().top - was;
+    else {
+      const anchor = held.find(({ node }) => node.isConnected && node.checkVisibility());
+      if (anchor) scroller.scrollTop += anchor.node.getBoundingClientRect().top - anchor.box.top;
+    }
     jump.hidden = follow || atBottom();
   }
 
