@@ -459,6 +459,22 @@ try {
   check("the banner clears", await until(() => banner.isHidden()));
   check("the card has not moved", (await column(trustCard)) === "in_progress");
 
+  step("Malformed saved draft");
+  scenario("claude", "");
+  const { instance } = await api("/api/settings");
+  for (const [i, pending] of [{}, [null]].entries()) {
+    const text = `Keep this draft ${i}`;
+    await page.evaluate(([key, value]) => localStorage.setItem(key, value),
+      [`lunar.draft.${instance}.${modeCard}`, JSON.stringify({ text, pending })]);
+    await launcherFor(modeCard, "Refine");
+    check("the saved prompt is editable", (await value("#launch-prompt")) === text && await prompt.isEditable());
+    await prompt.fill(`${text}, edited`);
+    await start.click();
+    check("and can be submitted", await until(() => sent(`${text}, edited`) === 1));
+    await conversation.waitFor();
+    await endRun(modeCard);
+  }
+
   step("Unavailable storage");
   const bare = await context.newPage();
   bare.on("pageerror", (e) => errors.push(String(e)));

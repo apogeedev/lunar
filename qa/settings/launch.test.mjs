@@ -70,9 +70,26 @@ test("drafts are kept apart by card and instance, and bad JSON is ignored", () =
   assert.equal(one.draft("y").text, "for y");
 });
 
+test("malformed draft metadata is left out, and valid launch keys stay", () => {
+  const storage = fakeStorage();
+  const memory = createMemory(() => storage, "i");
+  const read = (saved) => {
+    storage.values.set("lunar.draft.i.x", JSON.stringify(saved));
+    return memory.draft("x");
+  };
+  for (const pending of [{}, [null], "k", 1, [{ key: 2, rev: "1" }], [{ key: "k" }]]) {
+    assert.deepEqual(read({ text: "kept", rev: "1", pending }), { text: "kept", rev: "1" });
+  }
+  assert.deepEqual(read({ text: "kept", rev: 5 }), { text: "kept" });
+  assert.deepEqual(read({ text: "kept", rev: "1", pending: [null, { key: "k", rev: "1", run: {} }] }),
+    { text: "kept", rev: "1", pending: [{ key: "k", rev: "1" }] });
+  assert.deepEqual(read({ text: 3, pending: [{ key: "k", rev: "1", run: "r" }] }),
+    { text: "", pending: [{ key: "k", rev: "1", run: "r" }] });
+});
+
 test("unavailable storage keeps values for the page", () => {
   const memory = createMemory(() => { throw new Error("denied"); }, "i");
-  memory.saveDraft("x", { text: "kept", pending: [{ key: "k", run: "r" }] });
+  memory.saveDraft("x", { text: "kept", pending: [{ key: "k", rev: "1", run: "r" }] });
   memory.savePrefs({ folderId: 1, runtime: "codex", models: {} });
   assert.equal(memory.draft("x").text, "kept");
   assert.equal(memory.prefs().runtime, "codex");

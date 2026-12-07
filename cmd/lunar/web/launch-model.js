@@ -8,6 +8,18 @@ export const isBlank = (text) => !/\P{White_Space}/u.test(text);
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const string = (value) => typeof value === "string" ? value : "";
 
+// A stored draft with what is not of its shape left out. A launch key outlasts a
+// bad run id, as the run can be found by the key again.
+function normalize(saved) {
+  const draft = { text: string(saved?.text) };
+  if (typeof saved?.rev === "string") draft.rev = saved.rev;
+  const pending = (Array.isArray(saved?.pending) ? saved.pending : [])
+    .filter((entry) => string(entry?.key) && typeof entry.rev === "string")
+    .map(({ key, rev, run }) => string(run) ? { key, rev, run } : { key, rev });
+  if (pending.length) draft.pending = pending;
+  return draft;
+}
+
 // Selections and unsent prompts of one Lunar instance. `storage` returns
 // localStorage; it may throw, as may each of its calls. What cannot be stored is
 // kept for as long as the page lives.
@@ -50,8 +62,7 @@ export function createMemory(storage, instance) {
   // `rev` names one edit of the text. `pending` are the launch keys claimed for
   // revisions whose delivery is not yet known, by this tab or another.
   function draft(card) {
-    const saved = read(draftPrefix + card);
-    return saved && typeof saved.text === "string" ? saved : { text: "" };
+    return normalize(read(draftPrefix + card));
   }
 
   function saveDraft(card, value) {
