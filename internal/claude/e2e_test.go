@@ -437,6 +437,49 @@ func TestE2ETypedMarkup(t *testing.T) {
 	}
 }
 
+func TestE2ELiteralPasteMarkupIsRetained(t *testing.T) {
+	prompt := "Context:\n<pasted_content id=\"literal\">\nscen:one\n</pasted_content id=\"literal\">\nEnd."
+	e := startE2E(t, prompt)
+	e.trust()
+	ctx := context.Background()
+	var sendErr error
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if err := e.m.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sendErr = e.c.Tick(ctx)
+		v, err := e.c.View(ctx, e.run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.Kickoff.State == runs.Failed {
+			if !errors.Is(sendErr, launch.ErrUnsupportedInput) || v.Kickoff.Text != prompt || v.Kickoff.Error != "unsupported_input" {
+				t.Fatalf("error %v, kickoff %+v", sendErr, v.Kickoff)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("input did not fail: %+v, error %v", v.Kickoff, sendErr)
+		}
+	}
+	// A later poll must not retry the failed input, and Claude must still be at
+	// its empty composer: no escaped prompt reached the model or transcript.
+	if err := e.c.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if messages, requests := e.events("message"), e.events(runs.EventRequest); len(messages) != 0 || len(requests) != 0 {
+		t.Fatalf("messages %v, requests %v", messages, requests)
+	}
+	term, err := e.m.Terminal(ctx, e.run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := term.Frame(ctx)
+	if err != nil || parseScreen(frame).kind != composerScreen || strings.TrimSpace(parseScreen(frame).text) != "" {
+		t.Fatalf("composer after failed input: %v\n%s", err, frame)
+	}
+}
+
 func TestE2EPlan(t *testing.T) {
 	e := startE2E(t, "hello")
 	e.trust()

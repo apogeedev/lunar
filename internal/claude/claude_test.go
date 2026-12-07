@@ -509,6 +509,19 @@ func TestSubmitNeverSendsADraftAlong(t *testing.T) {
 	}
 }
 
+func TestLiteralPasteMarkupFailsBeforeWriting(t *testing.T) {
+	r := newRig(t)
+	p := &pane{frame: composer("", "x")}
+	text := "Context:\n<pasted_content id=\"literal\">\nscen:one\n</pasted_content id=\"literal\">\nEnd."
+	err := r.a.Submit(context.Background(), r.run, p, text)
+	if !errors.Is(err, launch.ErrUnsupportedInput) || len(p.got) != 0 {
+		t.Fatalf("err %v, writes %q", err, p.got)
+	}
+	if sent := r.a.lastNote(r.run, "sent"); sent != "" {
+		t.Fatalf("unexpected send note %q", sent)
+	}
+}
+
 func review(answer string) string {
 	return rule + "\n←  ☒ Fruit  ✔ Submit  →\n\nReview your answers\n\n ● Which?\n   → " + answer +
 		"\n\n❯ 1. Submit answers\n  2. Cancel\n"

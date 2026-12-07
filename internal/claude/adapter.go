@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -146,6 +147,11 @@ func typed(text string) string {
 	return text
 }
 
+// Claude Code escapes literal pasted_content tags inside its own folded-paste
+// envelope. The model receives extra backslashes, and the transcript cannot
+// acknowledge the original text. Refuse this input before touching the pane.
+var literalPasteTag = regexp.MustCompile(`</?pasted_content(?:\s|>)`)
+
 // await reads frames until ok, or fails after the adapter's wait.
 func (a *Adapter) await(ctx context.Context, term launch.Terminal, ok func(screen) bool) (screen, error) {
 	var last screen
@@ -177,6 +183,9 @@ func (a *Adapter) Submit(ctx context.Context, run runs.Run, term launch.Terminal
 	before := parseScreen(frame)
 	if before.kind != composerScreen {
 		return fmt.Errorf("no composer: %w", runs.ErrNotSent)
+	}
+	if literalPasteTag.MatchString(text) {
+		return fmt.Errorf("Claude Code escapes literal pasted_content markup: %w", launch.ErrUnsupportedInput)
 	}
 	paste := typed(text)
 	// A folded paste, or this very text, would pass for the new one.
