@@ -1,0 +1,554 @@
+package codex
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"lunar/internal/launch"
+	"lunar/internal/runs"
+)
+
+// A rollout is the record Codex keeps of one session, a JSON object per line.
+
+type line struct {
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+type payload struct {
+	Type string `json:"type"`
+
+	// session_meta
+	ID           string    `json:"id"`
+	Cwd          string    `json:"cwd"`
+	Timestamp    time.Time `json:"timestamp"`
+	ThreadSource string    `json:"thread_source"`
+
+	// response_item
+	CallID    string          `json:"call_id"`
+	Name      string          `json:"name"`
+	Arguments string          `json:"arguments"`
+	Input     string          `json:"input"`
+	Output    json.RawMessage `json:"output"`
+
+	// event_msg
+	TurnID  string `json:"turn_id"`
+	Message string `json:"message"`
+	Item    *item  `json:"item"`
+}
+
+type item struct {
+	Type    string `json:"type"`
+	ID      string `json:"id"`
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	Command  []string          `json:"command"`
+	Output   string            `json:"aggregated_output"`
+	ExitCode *int              `json:"exit_code"`
+	Status   string            `json:"status"`
+	Changes  map[string]change `json:"changes"`
+	Stdout   string            `json:"stdout"`
+	Stderr   string            `json:"stderr"`
+}
+
+type change struct {
+	Type    string `json:"type"`
+	Content string `json:"content"`
+	Diff    string `json:"unified_diff"`
+}
+
+func (i *item) text() string {
+	var parts []string
+	for _, c := range i.Content {
+		if c.Text != "" {
+			parts = append(parts, c.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+type question struct {
+	ID       string   `json:"id,omitempty"`
+	Header   string   `json:"header,omitempty"`
+	Question string   `json:"question"`
+	Options  []choice `json:"options,omitempty"`
+}
+
+type choice struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// request is the payload of a request event.
+type request struct {
+	ID        string     `json:"id"`
+	Type      string     `json:"type"`
+	Title     string     `json:"title,omitempty"`
+	Command   string     `json:"command,omitempty"`
+	Questions []question `json:"questions,omitempty"`
+	Options   []choice   `json:"options,omitempty"`
+	// Dialog fingerprints all that an approval or selection says.
+	Dialog string `json:"dialog,omitempty"`
+	// Call is the tool call an approval is about, and Items the results
+	// recorded when a dialog appeared.
+	Call  string `json:"call,omitempty"`
+	Items int    `json:"items,omitempty"`
+}
+
+// call is a tool call without an output yet, with what an approval can show of
+// it: the command and reason, or the files a patch touches, as sorted full
+// paths.
+type call struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name,omitempty"`
+	Command string   `json:"command,omitempty"`
+	Reason  string   `json:"reason,omitempty"`
+	Files   []string `json:"files,omitempty"`
+}
+
+// state is the adapter's cursor.
+type state struct {
+	// Path and Offset are where the run's rollout is read from, once found.
+	Path    string `json:"path,omitempty"`
+	Offset  int64  `json:"offset,omitempty"`
+	Session string `json:"session,omitempty"`
+	// Cwd is the working directory of the turn, which a patch's relative paths
+	// start from.
+	Cwd string `json:"cwd,omitempty"`
+	// Calls are the tool calls without an output yet, and Items counts the
+	// results recorded.
+	Calls []call `json:"calls,omitempty"`
+	Items int    `json:"items,omitempty"`
+	// Shown are the open calls whose result an item already gave.
+	Shown []string `json:"shown,omitempty"`
+	// Asking is the open request_user_input, and Asked that it was published.
+	Asking *request `json:"asking,omitempty"`
+	Asked  bool     `json:"asked,omitempty"`
+	// Dialog is the request of the approval or selection on screen, and
+	// Answered the one that left it, until its result says how it went. Bound
+	// and AnsweredCall are the calls they are about, and Fingerprint what the
+	// bound dialog said.
+	Dialog       string `json:"dialog,omitempty"`
+	Bound        string `json:"bound,omitempty"`
+	Fingerprint  string `json:"fingerprint,omitempty"`
+	Answered     string `json:"answered,omitempty"`
+	AnsweredCall string `json:"answeredCall,omitempty"`
+	// Closed counts the dialogs that have left, so that one coming back is a
+	// new request.
+	Closed int `json:"closed,omitempty"`
+}
+
+func (s *state) open(id string) bool {
+	return slices.ContainsFunc(s.Calls, func(c call) bool { return c.ID == id })
+}
+
+type recorder struct {
+	state   *state
+	records []launch.Record
+	key     string
+	n       int
+}
+
+func (r *recorder) add(kind string, v any) {
+	r.addAs(fmt.Sprintf("codex:%s:%s:%d", r.state.Session, r.key, r.n), kind, v)
+	r.n++
+}
+
+func (r *recorder) addAs(source, kind string, v any) {
+	// Every value here is made of strings and decoded JSON.
+	raw, _ := json.Marshal(v)
+	r.records = append(r.records, launch.Record{SourceKey: source, Kind: kind, Payload: raw})
+}
+
+type object = map[string]any
+
+// read records what the rollout gained since the cursor. A line still being
+// written is left for later.
+func (r *recorder) read() error {
+	f, err := os.Open(r.state.Path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read rollout: %w", err)
+	}
+	defer f.Close()
+	if _, err := f.Seek(r.state.Offset, io.SeekStart); err != nil {
+		return fmt.Errorf("read rollout: %w", err)
+	}
+	in := bufio.NewReader(f)
+	for {
+		raw, err := in.ReadBytes('\n')
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read rollout: %w", err)
+		}
+		r.key, r.n = fmt.Sprint(r.state.Offset), 0
+		r.state.Offset += int64(len(raw))
+		var l line
+		var p payload
+		// A line of a shape not known here is passed over.
+		if json.Unmarshal(raw, &l) != nil || json.Unmarshal(l.Payload, &p) != nil {
+			continue
+		}
+		switch l.Type {
+		case "session_meta", "turn_context":
+			if p.Cwd != "" {
+				r.state.Cwd = p.Cwd
+			}
+		case "response_item":
+			r.response(p)
+		case "event_msg":
+			r.event(p)
+		}
+	}
+}
+
+func (r *recorder) response(p payload) {
+	s := r.state
+	switch p.Type {
+	case "function_call", "custom_tool_call":
+		s.Calls = append(s.Calls, opened(p, s.Cwd))
+		if p.Name == "request_user_input" {
+			var args struct {
+				Questions []question `json:"questions"`
+			}
+			if json.Unmarshal([]byte(p.Arguments), &args) == nil && len(args.Questions) > 0 {
+				// The form is published when the screen shows it.
+				s.Asking, s.Asked = &request{ID: p.CallID, Type: "question", Questions: args.Questions}, false
+				return
+			}
+		}
+		var input any = p.Input
+		if p.Type == "function_call" {
+			if json.Unmarshal([]byte(p.Arguments), &input) != nil {
+				input = p.Arguments
+			}
+		}
+		r.add("tool_call", object{"id": p.CallID, "name": p.Name, "input": input})
+	case "function_call_output", "custom_tool_call_output":
+		s.Calls = slices.DeleteFunc(s.Calls, func(c call) bool { return c.ID == p.CallID })
+		var output any
+		_ = json.Unmarshal(p.Output, &output)
+		if s.Asking != nil && s.Asking.ID == p.CallID {
+			r.answered(output)
+			return
+		}
+		if i := slices.Index(s.Shown, p.CallID); i >= 0 {
+			s.Shown = slices.Delete(s.Shown, i, i+1)
+			return
+		}
+		s.Items++
+		r.add("tool_result", object{"id": p.CallID, "output": output})
+	}
+}
+
+// opened reads what a call asks to do.
+func opened(p payload, cwd string) call {
+	c := call{ID: p.CallID, Name: p.Name}
+	var args struct {
+		Cmd           string          `json:"cmd"`
+		Command       json.RawMessage `json:"command"`
+		Justification string          `json:"justification"`
+	}
+	if json.Unmarshal([]byte(p.Arguments), &args) == nil {
+		c.Command, c.Reason = args.Cmd, args.Justification
+		var argv []string
+		if json.Unmarshal(args.Command, &argv) == nil && len(argv) > 0 {
+			c.Command = strings.Join(shellless(argv), " ")
+		} else if c.Command == "" {
+			_ = json.Unmarshal(args.Command, &c.Command)
+		}
+	}
+	if p.Name == "apply_patch" {
+		for _, l := range strings.Split(p.Input, "\n") {
+			_, file, ok := strings.Cut(l, " File: ")
+			if !ok {
+				// A move is shown as both where it was and where it goes.
+				file, ok = strings.CutPrefix(l, "*** Move to: ")
+			} else {
+				ok = strings.HasPrefix(l, "*** ")
+			}
+			if !ok {
+				continue
+			}
+			if file = strings.TrimSpace(file); !filepath.IsAbs(file) {
+				file = filepath.Join(cwd, file)
+			}
+			c.Files = append(c.Files, filepath.Clean(file))
+		}
+		slices.Sort(c.Files)
+		c.Files = slices.Compact(c.Files)
+	}
+	return c
+}
+
+// shellless drops the shell that a command is run through.
+func shellless(argv []string) []string {
+	if len(argv) == 3 && argv[1] == "-lc" {
+		return argv[2:]
+	}
+	return argv
+}
+
+// ask publishes the open question once.
+func (r *recorder) ask() {
+	if r.state.Asked {
+		return
+	}
+	r.state.Asked = true
+	r.addAs("codex:"+r.state.Session+":ask:"+r.state.Asking.ID, runs.EventRequest, r.state.Asking)
+}
+
+// answered records how Codex says the open question went.
+func (r *recorder) answered(output any) {
+	// One answered without Lunar seeing the form is still part of the recap.
+	r.ask()
+	asked := r.state.Asking
+	r.state.Asking, r.state.Asked = nil, false
+	text, _ := output.(string)
+	var got struct {
+		Answers map[string]struct {
+			Answers []string `json:"answers"`
+		} `json:"answers"`
+	}
+	if json.Unmarshal([]byte(text), &got) != nil || got.Answers == nil {
+		r.add(runs.EventResolved, object{"id": asked.ID, "error": "The question was closed without an answer."})
+		return
+	}
+	var answers []launch.Reply
+	for _, q := range asked.Questions {
+		reply := launch.Reply{Selected: []string{}}
+		for _, a := range got.Answers[q.ID].Answers {
+			if note, ok := strings.CutPrefix(a, "user_note: "); ok {
+				reply.Text = note
+			} else {
+				reply.Selected = append(reply.Selected, a)
+			}
+		}
+		answers = append(answers, reply)
+	}
+	r.add(runs.EventResolved, object{"id": asked.ID, "outcome": "answered", "answers": answers})
+}
+
+func (r *recorder) event(p payload) {
+	switch p.Type {
+	case "task_started":
+		r.add(runs.EventStatus, object{"state": "working"})
+	case "task_complete", "turn_aborted":
+		// No call or dialog outlives its turn.
+		if r.state.Asking != nil {
+			r.answered(nil)
+		}
+		r.close("closed")
+		r.state.Calls, r.state.Shown, r.state.Answered, r.state.AnsweredCall = nil, nil, "", ""
+		r.add(runs.EventStatus, object{"state": "idle"})
+	case "error", "stream_error":
+		if p.Message != "" {
+			r.add("notice", object{"text": p.Message})
+		}
+	case "item_completed":
+		if p.Item != nil {
+			r.item(p.Item)
+		}
+	}
+}
+
+func (r *recorder) item(i *item) {
+	switch i.Type {
+	case "UserMessage":
+		r.user(i)
+	case "AgentMessage":
+		r.add("message", object{"id": i.ID, "role": "assistant", "text": i.text()})
+	case "CommandExecution":
+		command := shellless(i.Command)
+		r.add("tool_call", object{"id": i.ID, "name": "shell", "input": object{"command": strings.Join(command, " ")}})
+		failed := i.Status != "completed" || i.ExitCode != nil && *i.ExitCode != 0
+		output := i.Output
+		if i.Status == "declined" {
+			output = "Declined."
+		}
+		r.result(i, output, failed)
+	case "FileChange":
+		r.add("tool_call", object{"id": i.ID, "name": "apply_patch", "input": object{"patch": patch(i.Changes)}})
+		r.result(i, strings.TrimSpace(i.Stdout+i.Stderr), i.Status != "completed")
+	}
+}
+
+func (r *recorder) result(i *item, output string, failed bool) {
+	s := r.state
+	r.add("tool_result", object{"id": i.ID, "output": output, "error": failed})
+	s.Items++
+	open := s.open(i.ID)
+	if open {
+		s.Shown = append(s.Shown, i.ID)
+	}
+	outcome := "allowed"
+	if i.Status == "declined" {
+		outcome = "denied"
+	}
+	// The result of another call says nothing about a dialog. An item that is
+	// no open call of its own was run from within the bound one.
+	about := func(bound string) bool { return bound == "" || bound == i.ID || !open }
+	if s.Dialog != "" {
+		if about(s.Bound) {
+			r.close(outcome)
+			s.Answered, s.AnsweredCall = "", ""
+		}
+	} else if s.Answered != "" && about(s.AnsweredCall) {
+		r.add(runs.EventResolved, object{"id": s.Answered, "outcome": outcome})
+		s.Answered, s.AnsweredCall = "", ""
+	}
+}
+
+// close resolves the request of the dialog that was on screen.
+func (r *recorder) close(outcome string) {
+	s := r.state
+	if s.Dialog == "" {
+		return
+	}
+	r.add(runs.EventResolved, object{"id": s.Dialog, "outcome": outcome})
+	s.Answered, s.AnsweredCall = s.Dialog, s.Bound
+	s.Dialog, s.Bound, s.Fingerprint = "", "", ""
+	s.Closed++
+}
+
+// user records a message Codex received, which is what acknowledges a send.
+func (r *recorder) user(i *item) {
+	text := i.text()
+	shown := text
+	// The first turn also carries Lunar's context, which is not the user's.
+	if context, prompt, ok := strings.Cut(text, separator); ok && strings.HasPrefix(context, opening) {
+		r.add("notice", object{"text": context})
+		shown = prompt
+	}
+	raw, _ := json.Marshal(object{"id": i.ID, "role": "user", "text": shown})
+	r.records = append(r.records, launch.Record{
+		SourceKey: fmt.Sprintf("codex:%s:%s:user", r.state.Session, r.key), Kind: "message", Payload: raw,
+		Accepts: text, Trimmed: true})
+}
+
+func patch(changes map[string]change) string {
+	paths := make([]string, 0, len(changes))
+	for path := range changes {
+		paths = append(paths, path)
+	}
+	slices.Sort(paths)
+	var b strings.Builder
+	for _, path := range paths {
+		c := changes[path]
+		switch c.Type {
+		case "add", "delete":
+			verb, sign := "Add", "+"
+			if c.Type == "delete" {
+				verb, sign = "Delete", "-"
+			}
+			fmt.Fprintf(&b, "*** %s File: %s\n", verb, path)
+			if c.Content != "" {
+				for _, l := range strings.Split(strings.TrimSuffix(c.Content, "\n"), "\n") {
+					b.WriteString(sign + l + "\n")
+				}
+			}
+		default:
+			fmt.Fprintf(&b, "*** Update File: %s\n%s", path, c.Diff)
+		}
+	}
+	return b.String()
+}
+
+// find returns the rollout of the session this run started: one of the user's,
+// in the run's directory, begun after the run, whose first message is the
+// run's own kickoff, naming the run.
+func find(home string, run runs.Run) (path, session string, err error) {
+	since := run.CreatedAt
+	seen := map[string]bool{}
+	// Codex files sessions by local date; allow for a change of zone.
+	for day := since.Add(-24 * time.Hour); day.Before(time.Now().Add(48 * time.Hour)); day = day.Add(24 * time.Hour) {
+		dir := filepath.Join(home, "sessions", day.Local().Format("2006/01/02"))
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("list rollouts: %w", err)
+		}
+		for _, e := range entries {
+			info, err := e.Info()
+			if err != nil || !strings.HasSuffix(e.Name(), ".jsonl") || info.ModTime().Before(since.Add(-time.Second)) {
+				continue
+			}
+			file := filepath.Join(dir, e.Name())
+			if id := started(file, run); id != "" {
+				return file, id, nil
+			}
+		}
+	}
+	return "", "", nil
+}
+
+// started returns the session ID of a rollout if it is this run's.
+func started(path string, run runs.Run) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	in := bufio.NewReader(f)
+	session := ""
+	for {
+		raw, err := in.ReadBytes('\n')
+		if err != nil {
+			return ""
+		}
+		if session != "" && !bytes.Contains(raw, []byte(`"UserMessage"`)) {
+			continue
+		}
+		var l line
+		var p payload
+		if json.Unmarshal(raw, &l) != nil || json.Unmarshal(l.Payload, &p) != nil {
+			return ""
+		}
+		switch {
+		case session == "":
+			// Run times are stored to the millisecond.
+			if l.Type != "session_meta" || p.ThreadSource != "user" || !sameDir(p.Cwd, run.Cwd) ||
+				p.Timestamp.Before(run.CreatedAt.Truncate(time.Millisecond)) {
+				return ""
+			}
+			session = p.ID
+		case p.Item != nil && p.Item.Type == "UserMessage":
+			// The user's message comes after the separator and is not looked at.
+			context, _, ok := strings.Cut(p.Item.text(), separator)
+			if ok && strings.HasPrefix(context, opening+run.CardID+",") &&
+				strings.HasSuffix(context, "\n"+launch.RunMark(run.ID)) {
+				return session
+			}
+			return ""
+		}
+	}
+}
+
+func sameDir(a, b string) bool {
+	if resolved, err := filepath.EvalSymlinks(a); err == nil {
+		a = resolved
+	}
+	return a == b
+}

@@ -54,6 +54,10 @@ The OpenCode adapter test also needs `tmux`. It launches runs on the installed
 OpenCode with a disposable profile whose only model is a loopback stub, so it
 drives real turns, permissions, questions and interrupts without any provider.
 
+The Codex session test also needs `tmux` and `git`. It runs the installed `codex`
+in a real pane against a model server inside the test, so trust, follow-ups,
+questions, approvals and interrupt are exercised without an account or quota.
+
 Both installed-CLI stages (the Go tests and `real.mjs`) run under `offline.sh`,
 which allows loopback only and refuses to run if outbound connections are not
 blocked. The CLIs answer from their bundled catalogs. macOS uses

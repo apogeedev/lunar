@@ -55,6 +55,12 @@ type Controller struct {
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
 	prompt map[string]shownDialog
+	// offScreen is the request each run's latest observation could not answer,
+	// empty if it could answer any. A run without an entry has not been observed
+	// since Lunar started, or could not be lately: nothing of it is offered.
+	offScreen map[string]string
+	// blocked is the Blocked of each run's latest observation.
+	blocked map[string]string
 }
 
 // New makes a Controller. Its state is read back from the run store, so a new
@@ -67,7 +73,8 @@ func New(agents *runs.Manager, store *board.Store, opts Options) *Controller {
 		opts.TrustTimeout = 3 * time.Second
 	}
 	return &Controller{runs: agents, board: store, opts: opts,
-		locks: map[string]*sync.Mutex{}, prompt: map[string]shownDialog{}}
+		locks: map[string]*sync.Mutex{}, prompt: map[string]shownDialog{},
+		offScreen: map[string]string{}, blocked: map[string]string{}}
 }
 
 func (c *Controller) lock(runID string) func() {
@@ -108,6 +115,10 @@ Run "bdd prime" and "bdd show %[1]s" for its current title, description, accepta
 %[3]s
 Starting this session did not claim, move or close the card.`, card.ID, card.ColumnName, policy)
 }
+
+// RunMark is the last line of a run's System text. A runtime's record that holds
+// it is that run's own.
+func RunMark(runID string) string { return "Lunar run: " + runID }
 
 // clean normalizes user text, refusing what could not be sent as typed: control
 // characters could end a paste early or act as keys.
@@ -156,7 +167,12 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 	spec := runs.Spec{CardID: card.ID, Cwd: prepared.Dir, Runtime: req.Runtime, Model: req.Model,
 		Effort: req.Effort, Mode: string(prepared.PermissionMode)}
 	system := kickoff(card)
-	first := runs.Kickstart{FolderID: req.FolderID,
+	runID, err := runs.NewRunID()
+	if err != nil {
+		return runs.Run{}, err
+	}
+	system += "\n" + RunMark(runID)
+	first := runs.Kickstart{FolderID: req.FolderID, RunID: runID,
 		Input: runs.Input{Text: prompt, Wire: adapter.FirstTurn(system, prompt)}}
 	run, err := c.runs.StartWithKickoff(ctx, spec, req.Key, first, func(run runs.Run) (runs.Command, error) {
 		ctx := context.WithoutCancel(ctx)
@@ -259,6 +275,7 @@ func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 	}
 	readable := err == nil
 	if err != nil && !errors.Is(err, runs.ErrNotSent) {
+		c.unobserved(runID)
 		return err
 	}
 	seen, err := c.observe(ctx, adapter, run, frame, state.Cursor)
@@ -289,6 +306,7 @@ func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 func (c *Controller) observe(ctx context.Context, adapter Adapter, run runs.Run, frame, cursor string) (Observation, error) {
 	seen, err := adapter.Observe(ctx, run, frame, cursor)
 	if err != nil {
+		c.unobserved(run.ID)
 		return seen, fmt.Errorf("observe run %s: %w", run.ID, err)
 	}
 	if seen.RuntimeSession != "" && seen.RuntimeSession != run.RuntimeSession {
@@ -302,15 +320,27 @@ func (c *Controller) observe(ctx context.Context, adapter Adapter, run runs.Run,
 			return seen, err
 		}
 		if r.Accepts != "" {
-			if err := c.runs.Accept(ctx, run.ID, r.Accepts, ev.Seq); err != nil {
+			if err := c.runs.Accept(ctx, run.ID, r.Accepts, ev.Seq, r.Trimmed); err != nil {
 				return seen, err
 			}
 		}
 	}
+	c.mu.Lock()
+	c.offScreen[run.ID] = seen.OffScreen
+	c.blocked[run.ID] = seen.Blocked
+	c.mu.Unlock()
 	if seen.Cursor != cursor {
 		err = c.runs.SetCursor(ctx, run.ID, seen.Cursor)
 	}
 	return seen, err
+}
+
+// unobserved forgets what the run's last observation allowed.
+func (c *Controller) unobserved(runID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.offScreen, runID)
+	delete(c.blocked, runID)
 }
 
 // expire gives up waiting for acknowledgments that are overdue.
@@ -644,10 +674,24 @@ func (c *Controller) bound(ctx context.Context, adapter Adapter, run runs.Run) (
 	return term, seen, nil
 }
 
-// current checks that requestID names the run's outstanding request, or that
+// actionable returns the outstanding request that can be decided on, or nil.
+func (c *Controller) actionable(ctx context.Context, runID string) (*runs.Event, error) {
+	pending, err := c.runs.Pending(ctx, runID)
+	if err != nil || pending == nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id, seen := c.offScreen[runID]; !seen || id != "" && id == requestIDs(pending.Payload).ID {
+		return nil, nil
+	}
+	return pending, nil
+}
+
+// current checks that requestID names the run's actionable request, or that
 // there is none when it is empty.
 func (c *Controller) current(ctx context.Context, runID, requestID string) (*runs.Event, error) {
-	pending, err := c.runs.Pending(ctx, runID)
+	pending, err := c.actionable(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -841,6 +885,8 @@ type View struct {
 	Kickoff *runs.Input   `json:"kickoff"`
 	Queue   *runs.Input   `json:"queue"`
 	Request *RequestState `json:"request"`
+	// Blocked says why a starting run cannot go on by itself, if it is known.
+	Blocked string `json:"blocked,omitempty"`
 }
 
 // RequestState is the outstanding request and how answering it has gone.
@@ -858,13 +904,18 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 		return v, err
 	}
 	v.Trust = c.PendingTrust(runID)
+	if v.Run.State == runs.Starting {
+		c.mu.Lock()
+		v.Blocked = c.blocked[runID]
+		c.mu.Unlock()
+	}
 	if v.Kickoff, err = c.runs.Input(ctx, runID, runs.Kickoff); err != nil {
 		return v, err
 	}
 	if v.Queue, err = c.runs.Input(ctx, runID, runs.Queue); err != nil {
 		return v, err
 	}
-	pending, err := c.runs.Pending(ctx, runID)
+	pending, err := c.actionable(ctx, runID)
 	if err != nil || pending == nil || !v.Run.Live() {
 		return v, err
 	}

@@ -5,7 +5,7 @@
 // real pane, which never talks to a provider.
 //
 // Files under the data root: "fixture.<runtime>" chooses how that runtime
-// starts: "trust", "fail", "noack", or anything else for a ready composer. A prompt
+// starts: "trust", "fail", "noack", "blocked", or anything else for a ready composer. A prompt
 // containing "<pasted_content" is refused as one that cannot be sent unchanged.
 // "fixture-runs/<run>.jsonl" logs each turn the run received.
 package main
@@ -66,6 +66,8 @@ func (a fixtureAdapter) Observe(_ context.Context, run runs.Run, frame, cursor s
 	first, _, _ := strings.Cut(frame, "\n")
 	first = strings.TrimRight(first, " \r")
 	switch {
+	case first == "BLOCKED":
+		seen.Blocked = "The fixture waits for a choice in its terminal."
 	case strings.HasPrefix(first, "COMPOSER"):
 		seen.Phase = launch.Composer
 	case strings.HasPrefix(first, "TRUST "):
@@ -147,6 +149,8 @@ func fixtureAgent(record, scenario string) {
 			mark := []string{"  ", "  "}
 			mark[selected] = "> "
 			frame = "TRUST " + cwd + "\r\n" + mark[0] + "No\r\n" + mark[1] + "Yes"
+		} else if scenario == "blocked" {
+			frame = "BLOCKED"
 		} else if draft != "" {
 			frame = "COMPOSER holding"
 		}

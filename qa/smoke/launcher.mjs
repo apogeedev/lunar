@@ -563,6 +563,21 @@ try {
   check("the refused prompt is still there", (await value("#launch-prompt")) === refused);
   await page.keyboard.press("Escape");
 
+  step("A runtime waiting on its own screen");
+  scenario("claude", "blocked");
+  const stuck = "Held by the runtime";
+  await launcherFor(modeCard, "Refine");
+  await prompt.fill(stuck);
+  await start.click();
+  await conversation.waitFor();
+  check("the wait is explained", await until(async () => (await banner.textContent()).includes("waits for a choice in its terminal")));
+  check("nothing is sent", sent(stuck) === 0);
+  await endRun(modeCard);
+  scenario("claude", "");
+  await launcherFor(modeCard, "Refine");
+  check("the held prompt is still there", (await value("#launch-prompt")) === stuck);
+  await page.keyboard.press("Escape");
+
   step("Unavailable storage");
   const bare = await context.newPage();
   bare.on("pageerror", (e) => errors.push(String(e)));

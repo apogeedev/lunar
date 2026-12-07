@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -906,6 +907,7 @@ func TestRenamedRequestIsAnsweredOnce(t *testing.T) {
 			if failure != nil {
 				want, answer, responses = nil, runs.Failed, 2
 			}
+			f.until(run.ID, "seen after the restart", func(v View) bool { return v.Request != nil })
 			if v := f.view(run.ID); v.Request.Answer != answer {
 				t.Errorf("shown as %+v", v.Request)
 			}
@@ -1549,5 +1551,139 @@ func TestInterruptRejectsRequestBeforeItsSelectorRedraw(t *testing.T) {
 	f.settle()
 	if got := f.inputs()[before:]; !slices.Equal(got, []string{"Escape"}) {
 		t.Fatalf("inputs %q", got)
+	}
+}
+
+// A runtime that trims what it records acknowledges the outstanding sends in
+// order, whatever their spelling, also after a restart.
+func TestTrimmedReceipts(t *testing.T) {
+	f := newFixture(t, "noack")
+	run := f.launch()
+	f.until(run.ID, "sent", func(v View) bool { return v.Kickoff.State != runs.Queued })
+	acknowledge := func(key, text string) {
+		appendLine(filepath.Join(f.adapter.dir, "record"), fakeRecord{Key: key, Kind: "message",
+			Payload: json.RawMessage(`{"id":"` + key + `","role":"user"}`), Accepts: text, Trimmed: true})
+	}
+	kickoff := f.view(run.ID).Kickoff.Wire
+	if !strings.Contains(kickoff, "\n"+RunMark(run.ID)+"\n") {
+		t.Fatalf("kickoff does not name its run: %q", kickoff)
+	}
+	acknowledge("kickoff", strings.TrimSpace(kickoff))
+	f.idle(run.ID)
+	f.until(run.ID, "delivered", delivered)
+	previous := ""
+	for i, text := range []string{" repeat ", "repeat\n", "repeat"} {
+		id := strconv.Itoa(i)
+		if err := f.c.Send(context.Background(), run.ID, Input{ID: id, Replaces: previous, Text: text}); err != nil {
+			t.Fatal(err)
+		}
+		f.until(run.ID, "sending "+id, func(v View) bool { return v.Queue.ID == id && v.Queue.State == runs.Sending })
+		f.restart()
+		acknowledge(id, "repeat")
+		f.idle(run.ID)
+		f.until(run.ID, "delivered "+id, func(v View) bool { return v.Queue.State == runs.Delivered })
+		previous = id
+	}
+	// Whatever lost white space at either end is noted, once, as written.
+	indented := "  one\n    two\n"
+	if err := f.c.Send(context.Background(), run.ID, Input{ID: "indented", Replaces: previous, Text: indented}); err != nil {
+		t.Fatal(err)
+	}
+	f.until(run.ID, "sending indented", func(v View) bool { return v.Queue.ID == "indented" && v.Queue.State == runs.Sending })
+	acknowledge("indented", strings.TrimSpace(indented))
+	f.settle()
+	f.settle()
+	events, err := f.m.Events(context.Background(), run.ID, runs.Page{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notes []string
+	for _, e := range events {
+		var p struct{ Text string }
+		if e.Kind == "notice" && json.Unmarshal(e.Payload, &p) == nil {
+			notes = append(notes, p.Text)
+		}
+	}
+	if want := []string{runs.TrimmedNotice + " repeat ", runs.TrimmedNotice + "repeat\n", runs.TrimmedNotice + indented}; !slices.Equal(notes, want) {
+		t.Fatalf("notices %q", notes)
+	}
+}
+
+// A kickoff's notice holds the user's own text, without Lunar's context.
+func TestTrimmedKickoff(t *testing.T) {
+	f := newFixture(t, "noack")
+	request := f.request("k1")
+	request.Prompt = "finish  \n\n"
+	run, err := f.c.Launch(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.until(run.ID, "sent", func(v View) bool { return v.Kickoff.State != runs.Queued })
+	wire := f.view(run.ID).Kickoff.Wire
+	appendLine(filepath.Join(f.adapter.dir, "record"), fakeRecord{Key: "k", Kind: "message",
+		Payload: json.RawMessage(`{"id":"k","role":"user"}`), Accepts: strings.TrimSpace(wire), Trimmed: true})
+	f.until(run.ID, "delivered", delivered)
+	events, err := f.m.Events(context.Background(), run.ID, runs.Page{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notes []string
+	for _, e := range events {
+		var p struct{ Text string }
+		if e.Kind == "notice" && json.Unmarshal(e.Payload, &p) == nil {
+			notes = append(notes, p.Text)
+		}
+	}
+	if want := []string{runs.TrimmedNotice + "finish  \n\n"}; !slices.Equal(notes, want) {
+		t.Fatalf("notices %q", notes)
+	}
+}
+
+// A request whose form has left the screen is neither shown nor answerable, yet
+// stays outstanding until its result is recorded.
+func TestRequestOffScreenIsNotOffered(t *testing.T) {
+	f := newFixture(t, "none")
+	ctx := context.Background()
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	record(f.adapter.dir, runs.EventRequest, map[string]string{"id": "q", "type": "question"}, "")
+	f.write("screen", "selector:q")
+	f.shows(run.ID, "SELECTOR")
+	f.until(run.ID, "asking", func(v View) bool { return v.Request != nil && v.Request.ID == "q" })
+
+	f.write("screen", "raw:OFF\r\nq")
+	f.shows(run.ID, "OFF")
+	f.until(run.ID, "withdrawn", func(v View) bool { return v.Request == nil })
+	if err := f.c.Respond(ctx, run.ID, "q", Answer{}); !errors.Is(err, ErrStale) || f.adapter.responses != 0 {
+		t.Fatal(err, f.adapter.responses)
+	}
+	// A tab that sees no request can still queue a message.
+	if err := f.c.Send(ctx, run.ID, Input{ID: "a", Text: "next"}); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := f.m.Pending(ctx, run.ID); err != nil || pending == nil {
+		t.Fatal("no longer outstanding", err)
+	}
+	// A restarted Lunar offers nothing before it has seen the screen for itself.
+	f.restart()
+	if v := f.view(run.ID); v.Request != nil {
+		t.Fatal("offered unseen after a restart:", v.Request)
+	}
+	f.settle()
+	if v := f.view(run.ID); v.Request != nil {
+		t.Fatal("offered off screen after a restart:", v.Request)
+	}
+	f.write("screen", "selector:q")
+	f.shows(run.ID, "SELECTOR")
+	f.until(run.ID, "asking again", func(v View) bool { return v.Request != nil && v.Request.ID == "q" })
+	f.restart()
+	if v := f.view(run.ID); v.Request != nil {
+		t.Fatal("offered unseen after a restart:", v.Request)
+	}
+	f.until(run.ID, "seen again", func(v View) bool { return v.Request != nil && v.Request.ID == "q" })
+	record(f.adapter.dir, runs.EventResolved, map[string]string{"id": "q", "outcome": "answered"}, "")
+	f.settle()
+	if pending, err := f.m.Pending(ctx, run.ID); err != nil || pending != nil {
+		t.Fatal(pending, err)
 	}
 }

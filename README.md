@@ -34,6 +34,10 @@ default) or YOLO, for sessions started afterwards.
 
 Prerequisites: Go 1.26.5 or newer and `make`. The first build downloads Go modules.
 Agent runs also need `tmux` 3.2 or newer.
+On tmux 3.2–3.7, Codex input uses a styled-screen recheck before writing.
+A redraw between that recheck and the final row guard can change styling
+without being detected. tmux 3.8 or newer closes that gap with its pane output
+generation check.
 
 From the repository root, build first and run second:
 

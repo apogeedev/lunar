@@ -530,6 +530,7 @@ type pane struct {
 }
 
 func (p *pane) Frame(context.Context) (string, error) { return p.frame, nil }
+func (p *pane) Solid(context.Context) (string, error) { return p.frame, nil }
 func (p *pane) Keys(_ context.Context, keys ...string) error {
 	for _, k := range keys {
 		p.got = append(p.got, k)

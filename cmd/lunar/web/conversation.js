@@ -394,6 +394,8 @@ function launchBanner(card, shownRun, changed) {
       return text("unknown", `Couldn’t confirm that ${runtime} received your prompt`,
         "It was not sent again. Your prompt is saved in this card’s launcher.");
     }
+    // A screen only the user can get past, outside Lunar.
+    if (view.blocked) return text(`blocked ${view.blocked}`, `${runtime} is waiting for you`, view.blocked);
     return text("pending", `Starting ${runtime}…`, "Your prompt will be sent when it is ready.");
   }
 
