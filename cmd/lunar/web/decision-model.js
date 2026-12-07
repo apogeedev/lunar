@@ -83,11 +83,44 @@ export function deliveryState(answer) {
 
 const OUTCOMES = { once: "allowed once", always: "always allowed", reject: "rejected" };
 
+// Whether a reply is one the question could have been given.
+function validReply(runtime, question, answer) {
+  const spec = questionSpec(runtime, question);
+  const { selected, text = "" } = answer ?? {};
+  if (!Array.isArray(selected) || typeof text !== "string") return false;
+  // A question with no listed options takes whatever the runtime recorded.
+  const labels = spec.options.map((option) => option.label);
+  if (labels.length && !selected.every((label) => labels.includes(label))) return false;
+  if (!selected.every((label) => typeof label === "string" && filled(label))) return false;
+  if (new Set(selected).size !== selected.length) return false;
+  if (runtime === "opencode" && !question.custom && text !== "") return false;
+  const custom = filled(text);
+  if (!spec.multiple && (selected.length > 1 || (spec.custom !== "notes" && selected.length && custom))) return false;
+  return selected.length > 0 || custom;
+}
+
+// The answers a resolution confirms: one valid reply to every question, or null.
+export function confirmedAnswers(runtime, request, resolved) {
+  const { questions } = request;
+  const answers = resolved?.answers;
+  if (!questions?.length || resolved.error || (resolved.outcome ?? "answered") !== "answered") return null;
+  if (!Array.isArray(answers) || answers.length !== questions.length) return null;
+  return questions.every((question, i) => validReply(runtime, question, answers[i])) ? answers : null;
+}
+
+// Whether a resolution leaves it unknown what the runtime was told. A question
+// closed or rejected says so; any other must carry its answers.
+export function unconfirmed(runtime, request, resolved) {
+  if (resolved.error) return true;
+  if (request.type !== "question" || confirmedAnswers(runtime, request, resolved)) return false;
+  return Boolean(resolved.answers) || (resolved.outcome ?? "answered") === "answered";
+}
+
 // The heading of a request that has been resolved.
-export function resolvedHeading(request, resolved) {
+export function resolvedHeading(runtime, request, resolved) {
   const heading = HEADINGS[request.type] ?? HEADINGS.selection;
-  if (resolved.error) return `${heading} · not confirmed`;
-  if (request.type === "question" && resolved.answers) return "Answered question";
+  if (unconfirmed(runtime, request, resolved)) return `${heading} · not confirmed`;
+  if (confirmedAnswers(runtime, request, resolved)) return "Answered question";
   if (request.type === "plan" && resolved.outcome === "approved") return "Plan approved";
   if (request.type === "plan" && resolved.outcome === "declined") return "Plan declined";
   return `${heading} · ${OUTCOMES[resolved.outcome] ?? resolved.outcome ?? "closed"}`;

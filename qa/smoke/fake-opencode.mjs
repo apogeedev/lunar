@@ -17,7 +17,13 @@ createServer(async (req, res) => {
   const send = (value, status = 200) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(value));
   const path = req.url;
   if (path === "/event") return res.writeHead(200, { "Content-Type": "text/event-stream" }).flushHeaders();
-  if (path === "/_control") { pending = { permission: [], question: [], ...input }; return send(true); }
+  if (path === "/_control") {
+    // `parts` are tool calls the session's record shows from now on.
+    const { parts, ...asked } = input;
+    if (parts) messages.push({ info: { id: `msg_${messages.length + 1}`, role: "assistant", time: { created: Date.now(), completed: Date.now() } }, parts });
+    pending = { permission: [], question: [], ...asked };
+    return send(true);
+  }
   if (path === "/_log") return send(log);
   if (path === "/session" && req.method === "POST") return send({ id: "ses_1" });
   if (path === "/session/ses_1") return send({ id: "ses_1" });

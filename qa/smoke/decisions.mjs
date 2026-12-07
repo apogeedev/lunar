@@ -159,6 +159,19 @@ try {
   await form.getByRole("button", { name: "Reject" }).click();
   check("deny reaches it", await shows(view.getByText("Tool permission · rejected")));
 
+  step("Results that confirm nothing");
+  const asked = (id) => ({ question: [{ id, sessionID: "ses_1", tool: { callID: id }, questions: [{ question: `Store ${id}?`, options: [option("Alpha", "")] }] }] });
+  const completed = (id, answers) => ({ parts: [{ id: `prt_${id}`, type: "tool", callID: id, tool: "question", state: { status: "completed", metadata: { answers } } }] });
+  const last = view.locator("article.request").last();
+  for (const [id, answers] of [["que_empty", []], ["que_other", [["Elsewhere", "and more"]]]]) {
+    await one.ask(asked(id));
+    await shows(form.getByText(`Store ${id}?`));
+    await one.ask(completed(id, answers));
+    check(`${id}: OpenCode's result is not called an answer`, await shows(last.getByText(`Store ${id}?`)) && await shows(last.getByText("Question · not confirmed")));
+    await page.reload();
+    check(`${id}: nor after reload`, await shows(last.getByText("Question · not confirmed")) && (await last.locator(".chosen").count()) === 0);
+  }
+
   step("A run that ends while asked");
   await open(two.card);
   await shows(form.getByText("Which store?"));
@@ -209,6 +222,44 @@ try {
   check("custom only has an empty list", JSON.stringify(posts[0]) === JSON.stringify({ answers: [{ selected: ["List"], text: "" }, { selected: [], text: "only custom" }] }));
   seed("append", claude, [["resolved", { id: "cq", error: "the recorded answers differ from what was sent" }]]);
   check("a reported error is not a success", await shows(view.getByText("Question · not confirmed")) && (await view.getByText("Answered question").count()) === 0);
+
+  const hollow = await seeded("Hollow card", [["request", { id: "h", type: "question", questions: [{ question: "Empty?", options: [{ label: "Yes" }] }] }],
+    ["resolved", { id: "h", outcome: "answered", answers: [] }]]);
+  await page.reload();
+  check("an empty seeded result is unconfirmed after reload", await shows(view.getByText("Question · not confirmed")) && (await view.getByText("Answered question").count()) === 0);
+  seed("end", hollow);
+
+  step("A temporary id replaced while away");
+  const typed = [{ question: "Name it?", options: [{ label: "Short" }] }];
+  const aliased = await seeded("Alias card", [["request", { id: "temp", type: "question", questions: typed }]]);
+  const draft = form.locator(".custom-text");
+  await draft.fill("typed before leaving");
+  await open(one.card);
+  await page.reload();
+  seed("append", aliased, [["request", { id: "canonical", replaces: "temp", type: "question", questions: typed }]]);
+  await open((await api(`/api/runs/${aliased}/interaction`)).run.cardId);
+  check("the draft follows", await shows(panel.locator('[data-request="canonical"]')) && (await draft.inputValue()) === "typed before leaving" && await form.getByRole("radio", { name: "Other" }).isChecked());
+  seed("end", aliased);
+
+  step("A late response to a replaced request");
+  const late = await seeded("Late card", [["request", { id: "old", type: "plan", plan: "Old plan" }]]);
+  await shows(form.getByText("Old plan"));
+  let finishOld;
+  hold = new Promise((done) => { finishOld = done; });
+  reply = { json: { run: { state: "ready" }, request: { id: "old", answer: "sending", payload: { id: "old", type: "plan", plan: "Old plan" } } } };
+  posts.length = 0;
+  await form.getByRole("button", { name: "Approve plan" }).click();
+  await until(() => posts.length === 1);
+  seed("append", late, [["resolved", { id: "old", outcome: "approved" }], ["request", { id: "new", type: "question", questions: typed }]]);
+  await shows(form.getByText("Name it?"));
+  await draft.fill("new input");
+  const answered = page.waitForResponse("**/requests/old");
+  finishOld();
+  await answered;
+  await page.waitForTimeout(300);
+  check("the newer form stays, with its input, focus and lock", (await form.getAttribute("data-request")) === "new" && (await draft.inputValue()) === "new input" && await focused(draft) && !(await submit.isDisabled()));
+  seed("end", late);
+  hold = Promise.resolve();
 
   const planned = await seeded("Plan card", [["request", { id: "pl", type: "plan", plan: "## Steps\n\n1. Build" }]]);
   check("the plan text shows", await shows(form.getByRole("heading", { name: "Steps" })));

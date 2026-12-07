@@ -51,6 +51,8 @@ type resolvedPayload struct {
 	ID      string         `json:"id"`
 	Outcome string         `json:"outcome,omitempty"`
 	Answers []launch.Reply `json:"answers,omitempty"`
+	// Error says why what the runtime was told cannot be confirmed.
+	Error string `json:"error,omitempty"`
 }
 
 type pendingRequest struct {
@@ -621,11 +623,19 @@ func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor
 		return "", nil
 	}
 	answered := func(o openRequest, wire [][]string) resolvedPayload {
-		sent, ok := st.Sent[o.ID]
-		if !ok || !slices.EqualFunc(sent.Wire, wire, slices.Equal[[]string]) {
-			sent.Answers = replies(o.Questions, wire)
+		unconfirmed := func(why string) resolvedPayload { return resolvedPayload{ID: o.ID, Error: why} }
+		given := replies(o.Questions, wire)
+		// A reply that could not have been sent confirms nothing.
+		if valid, _, why := questionAnswers(o.Questions, given); why != "" || !sameAnswers(valid, wire) {
+			return unconfirmed("OpenCode recorded no usable answer to every question.")
 		}
-		return resolvedPayload{ID: o.ID, Outcome: "answered", Answers: sent.Answers}
+		if sent, ok := st.Sent[o.ID]; ok {
+			if !sameAnswers(sent.Wire, wire) {
+				return unconfirmed("OpenCode recorded answers that differ from those sent.")
+			}
+			given = sent.Answers
+		}
+		return resolvedPayload{ID: o.ID, Outcome: "answered", Answers: given}
 	}
 	// settle records how a request that is gone ended, if that can be told yet.
 	settle := func(o openRequest) bool {
@@ -638,6 +648,8 @@ func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor
 		switch {
 		case status == "completed":
 			result = answered(o, wire)
+		case status == "error" && result.Outcome == "answered":
+			result = resolvedPayload{ID: o.ID, Error: "OpenCode reported an error for this question."}
 		case !known:
 			// A permission has nothing more to say, nor does a failed call.
 			if len(o.Questions) > 0 && status != "error" {

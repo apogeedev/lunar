@@ -312,6 +312,46 @@ func TestRecapKeepsTheSentReply(t *testing.T) {
 	}
 }
 
+// A result that is empty, incomplete, different from what was sent or failed
+// is not recorded as an answer.
+func TestUnusableResultsAreNotAnswers(t *testing.T) {
+	completed := func(answers string) string {
+		return `{"status":"completed","metadata":{"answers":` + answers + `}}`
+	}
+	for _, c := range []struct {
+		name  string
+		send  bool
+		state string
+	}{
+		{"no map", false, `{"status":"completed"}`},
+		{"empty", false, completed(`[]`)},
+		{"short", false, completed(`[["A"]]`)},
+		{"blank", false, completed(`[["A"],[]]`)},
+		{"unoffered", false, completed(`[["A"],["free"]]`)},
+		{"differs", true, completed(`[["A"],["x"]]`)},
+		{"empty after sending", true, completed(`[]`)},
+		{"tool error", true, `{"status":"error","error":"boom"}`},
+	} {
+		a, api, run, frame := fakeRun(t, "auto")
+		api.set(func() { api.question = oneQuestion })
+		seen := observe(t, a, run, frame, "")
+		if c.send {
+			ans := launch.Answer{Answers: []launch.Reply{{Selected: []string{"B"}}, {Selected: []string{"x"}}}}
+			if err := a.Respond(context.Background(), run, nil, seen.Records[0].Payload, ans); err != nil {
+				t.Fatal(err)
+			}
+		}
+		api.set(func() {
+			api.question = ""
+			api.messages = `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question","state":` + c.state + `}]}]`
+		})
+		got := payloads(observe(t, a, run, frame, seen.Cursor))
+		if !strings.Contains(got, `resolved {"id":"que_1","error":`) || strings.Contains(got, `"answered"`) {
+			t.Fatal(c.name, got)
+		}
+	}
+}
+
 // A question gone before its tool call says how it was answered is retired at
 // once and completed later, even across restarts.
 func TestRecapArrivingAfterTheQuestionIsGone(t *testing.T) {

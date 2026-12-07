@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { answered, decisions, deliveryState, emptyEntry, questionSpec, reply, resolvedHeading } from "../../cmd/lunar/web/decision-model.js";
+import { answered, confirmedAnswers, decisions, deliveryState, emptyEntry, questionSpec, reply, resolvedHeading } from "../../cmd/lunar/web/decision-model.js";
 
 const options = [{ label: "A" }, { label: "B" }, { label: "C" }];
 const entry = (more) => ({ ...emptyEntry(), ...more });
@@ -38,8 +38,23 @@ test("each kind of request has its own choices and answer", () => {
 
 test("delivery and resolution never claim more than was confirmed", () => {
   assert.deepEqual(["", "failed", "sending", "unknown"].map((a) => deliveryState(a).locked), [false, false, true, true]);
-  assert.equal(resolvedHeading({ type: "question" }, { error: "x" }), "Question · not confirmed");
-  assert.equal(resolvedHeading({ type: "question" }, { outcome: "rejected" }), "Question · rejected");
-  assert.equal(resolvedHeading({ type: "question" }, { answers: [] }), "Answered question");
-  assert.equal(resolvedHeading({ type: "plan" }, { outcome: "declined" }), "Plan declined");
+  const heading = (type, resolved) => resolvedHeading("claude", { type, questions: type === "question" ? [{ options }] : undefined }, resolved);
+  assert.equal(heading("question", { error: "x" }), "Question · not confirmed");
+  assert.equal(heading("question", { outcome: "rejected" }), "Question · rejected");
+  assert.equal(heading("question", { answers: [{ selected: ["B"] }] }), "Answered question");
+  assert.equal(heading("plan", { outcome: "declined" }), "Plan declined");
+});
+
+test("only one valid answer to every question confirms a question", () => {
+  const request = { type: "question", questions: [{ options }, { options, multiple: true, custom: true }] };
+  const good = [{ selected: ["A"] }, { selected: ["B"], text: "mine" }];
+  assert.equal(confirmedAnswers("opencode", request, { outcome: "answered", answers: good }), good);
+  const bad = [
+    {}, { outcome: "answered" }, { answers: [] }, { answers: {} }, { answers: "A" }, { answers: [good[0]] },
+    { answers: [good[0], { selected: [] }] }, { answers: [good[0], { selected: [], text: " " }] },
+    { answers: [good[0], null] }, { answers: [{ selected: ["Z"] }, good[1]] },
+    { answers: [{ selected: ["A", "B"] }, good[1]] }, { answers: [{ selected: [], text: "free" }, good[1]] },
+    { answers: good, outcome: "rejected" }, { answers: good, error: "differs" },
+  ];
+  for (const resolved of bad) assert.equal(resolvedHeading("opencode", request, resolved), "Question · not confirmed", JSON.stringify(resolved));
 });

@@ -12,23 +12,36 @@ const SLOW_MS = 30000;
 
 // Kept outside any view, so that edits survive navigation and reload, and one
 // request being sent never locks or unlocks another.
-const drafts = new Map(); // "run/request" -> entries, one per question
+const drafts = new Map(); // "run/request" -> { questions, entries }
 const sending = new Set(); // "run/request"
 
 const storageKey = (key) => `lunar-draft:${key}`;
 
-function readDraft(key, length) {
-  let draft = drafts.get(key);
-  if (!draft) {
-    try {
-      draft = JSON.parse(sessionStorage.getItem(storageKey(key)));
-    } catch (error) {
-      console.warn(error);
-    }
+function findDraft(key) {
+  if (drafts.has(key)) return drafts.get(key);
+  try {
+    return JSON.parse(sessionStorage.getItem(storageKey(key)));
+  } catch (error) {
+    console.warn(error);
+    return null;
   }
-  if (!Array.isArray(draft) || draft.length !== length) draft = Array.from({ length }, emptyEntry);
+}
+
+// The entries typed for a request. `former` is the temporary id its own id
+// replaced, whose draft moves over only if it was for the very same questions.
+function readDraft(key, questions, former) {
+  const asked = JSON.stringify(questions);
+  const fits = (draft) => draft?.questions === asked;
+  let draft = findDraft(key);
+  const migrated = !fits(draft) && former && fits(findDraft(former));
+  if (migrated) draft = findDraft(former);
+  if (!fits(draft)) draft = { questions: asked, entries: questions.map(emptyEntry) };
   drafts.set(key, draft);
-  return draft;
+  if (migrated) {
+    saveDraft(key);
+    dropDraft(former);
+  }
+  return draft.entries;
 }
 
 function saveDraft(key) {
@@ -93,6 +106,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
     // A disabled control would drop focus out of the conversation.
     heading.focus({ preventScroll: true });
     place(paint);
+    const asked = generation;
     let view;
     try {
       view = await respondRequest(run.id, payload.id, answer);
@@ -102,7 +116,9 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
     }
     sending.delete(key);
     if (closed) return;
-    if (view) apply(view);
+    // A response can arrive after polling has moved on to something newer,
+    // which it must not replace.
+    if (view && (asked === generation || state?.id === id)) apply(view);
     else {
       place(paint);
       read();
@@ -111,7 +127,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
 
   function questionForm(payload, key) {
     const questions = payload.questions;
-    const entries = readDraft(key, questions.length);
+    const entries = readDraft(key, questions, payload.replaces && `${run.id}/${payload.replaces}`);
     const specs = questions.map((q) => questionSpec(run.runtime, q));
     const answerable = specs.every((spec) => spec.options.length || spec.custom !== "none");
     const progress = el("p", { class: "progress", "aria-live": "polite" });
@@ -245,12 +261,6 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
       const key = `${run.id}/${state.id}`;
       const signature = JSON.stringify(payload);
       if (shown?.key !== key || shown.signature !== signature) {
-        // A temporary id replaced by the real one keeps what was typed.
-        const former = `${run.id}/${payload.replaces}`;
-        if (payload.replaces && drafts.has(former) && !drafts.has(key)) {
-          drafts.set(key, drafts.get(former));
-          dropDraft(former);
-        }
         const another = shown && shown.key !== key;
         shown = { id: state.id, key, signature, payload };
         form.dataset.request = state.id;

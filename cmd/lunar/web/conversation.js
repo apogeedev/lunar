@@ -2,7 +2,7 @@
 // that replaces the board. The same reader shows a live run and an ended one.
 // All recorded text goes through textContent.
 import { loadCard, loadEvents, loadLatestRun, loadRuns } from "./adapter.js";
-import { HEADINGS, resolvedHeading } from "./decision-model.js";
+import { HEADINGS, confirmedAnswers, resolvedHeading, unconfirmed } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
 import { blocks, diffLines, elapsed, looksLikeDiff, markdown, toolInput, transcript } from "./transcript.js";
 
@@ -242,9 +242,9 @@ function toolBody(tool) {
   return out;
 }
 
-function answerRecap(questions, resolved) {
+function answerRecap(questions, answers) {
   return questions.map((q, i) => {
-    const answer = resolved?.answers?.[i];
+    const answer = answers?.[i];
     const options = (q.options ?? []).map((option) => {
       const chosen = answer?.selected?.includes(option.label);
       return el("li", chosen ? { class: "chosen" } : {},
@@ -260,13 +260,13 @@ function answerRecap(questions, resolved) {
 const planStatus = { approved: "Plan approved", declined: "Plan declined" };
 
 // The read-only record of a request: what was asked and what was confirmed.
-function requestBody({ request, resolved }, ended) {
-  const out = [el("h3", {}, resolved ? resolvedHeading(request, resolved) : HEADINGS[request.type] ?? HEADINGS.selection)];
+function requestBody({ request, resolved }, runtime, ended) {
+  const out = [el("h3", {}, resolved ? resolvedHeading(runtime, request, resolved) : HEADINGS[request.type] ?? HEADINGS.selection)];
   if (request.title) out.push(el("p", {}, request.title));
   if (request.command) out.push(code(String(request.command)));
   if (request.plan) out.push(rich(request.plan));
   else if (request.type === "plan") out.push(el("p", {}, "The plan text is unavailable."));
-  if (request.questions) out.push(...answerRecap(request.questions, resolved));
+  if (request.questions) out.push(...answerRecap(request.questions, resolved && confirmedAnswers(runtime, request, resolved)));
   else if (request.options) {
     out.push(el("ul", {}, ...request.options.map((o) => {
       const chosen = resolved && !resolved.error && [o.id, o.label].includes(resolved.outcome);
@@ -274,6 +274,9 @@ function requestBody({ request, resolved }, ended) {
     })));
   }
   if (resolved?.error) out.push(el("p", { class: "notice" }, String(resolved.error)));
+  else if (resolved && unconfirmed(runtime, request, resolved)) {
+    out.push(el("p", { class: "notice" }, "The runtime’s result doesn’t confirm an answer to every question."));
+  }
   if (!resolved) {
     out.push(el("p", { class: "waiting" }, ended ? "No decision was confirmed before the session ended." : "Waiting for a decision."));
   }
@@ -289,7 +292,7 @@ function itemBody(item, runtime, ended) {
         : item.role === "user" ? el("p", { class: "typed" }, part.text) : rich(part.text)),
     ];
     case "plan": return [el("h3", {}, planStatus[item.status] ?? "Plan"), rich(item.text ?? "Plan text is unavailable.")];
-    case "request": return requestBody(item, ended);
+    case "request": return requestBody(item, runtime, ended);
     default: return [el("p", {}, item.text)];
   }
 }
@@ -492,7 +495,7 @@ function conversation(card, run) {
       }));
       hideDecided();
       restoreFocus();
-      deciding?.confirmed(shown.filter((block) => block.resolved && !block.resolved.error)
+      deciding?.confirmed(shown.filter((block) => block.resolved && !unconfirmed(current.run.runtime, block.request, block.resolved))
         .flatMap((block) => block.keys.map((key) => key.slice("request:".length))));
       empty.hidden = shown.length > 0 || decidingId !== null;
       empty.textContent = "No messages recorded yet.";
