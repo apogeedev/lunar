@@ -27,6 +27,10 @@ default) or YOLO, for sessions started afterwards.
 
 Prerequisites: Go 1.26.5 or newer and `make`. The first build downloads Go modules.
 Agent runs also need `tmux` 3.2 or newer.
+On tmux 3.2–3.7, Codex input uses a styled-screen recheck before writing.
+A redraw between that recheck and the final row guard can change styling
+without being detected. tmux 3.8 or newer closes that gap with its pane output
+generation check.
 
 From the repository root, build first and run second:
 
@@ -77,6 +81,25 @@ with your own configuration; Lunar changes none of it. In Auto mode its
 permission rules ask as usual. In YOLO mode Lunar approves, once each, whatever
 those rules ask about while Lunar is running; what they deny stays denied.
 
+### Claude Code runs
+
+Claude Code runs start in the chosen folder under a session of their own, in
+Auto (`--permission-mode acceptEdits`) or YOLO
+(`--dangerously-skip-permissions`). Lunar registers hooks for that launch only
+and never writes your Claude Code settings; it keeps what they report under
+`runs/claude/` until the run ends.
+
+Lunar reads and answers the dialogs of Claude Code 2.1.337 and 2.1.339: folder trust,
+questions, tool permissions and plan review. It types nothing into a screen it
+does not recognize. Before using YOLO the first time, run
+`claude --dangerously-skip-permissions` once in a terminal and accept its
+warning, which Lunar leaves to you. Claude Code 2.1.337 offers no custom answer
+to a question that shows previews; 2.1.339 rejects preview fields before opening
+a question form. Answer a permission in the terminal when its
+dialog is too tall for the pane, or could be for more than one tool call, or
+wraps a long command or path, or the command holds tabs or lines ending in
+space.
+
 For an isolated run, name another data root:
 
 ```sh
@@ -90,6 +113,9 @@ repository.
 
 Run the tests with `make test`. `make integration` checks onboarding, and the
 OpenCode adapter, against the installed CLIs; see [qa/smoke/README.md](qa/smoke/README.md).
+`LUNAR_CLAUDE_E2E=1 go test ./internal/claude` also drives the installed `claude`
+through a conversation, against a local stand-in for the model, in a disposable
+profile and without using any quota.
 
 ## Development orchestration
 

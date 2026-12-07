@@ -1,18 +1,39 @@
 project:
   name: lunar
-default_agent: claude
 ask_user_email: true
 dispatch:
   max-active: 3
+llm:
+  base-url: http://localhost:8083
+  model: gemma-4-12b-qat
+default_agent: claude
+fallback_threshold: 99
 agents:
+  - name: claude
+    model: opus
+    effort: medium
+    reviewer: codex-reviewer
+    fallback: claude-sonnet
+  - name: claude-sonnet
+    model: sonnet
+    effort: medium
+    reviewer: codex-reviewer
   - name: codex
     model: gpt-6.2-sol
     effort: medium
-    reviewer: claude
-  - name: claude
-    model: sonnet
+    reviewer: opencode-deepseek
+  - name: codex-director
+    reviewer: opencode-deepseek
+  - name: codex-reviewer
+    model: gpt-6.2-sol
     effort: medium
-    reviewer: codex
+    reviewer: opencode-deepseek
+    fallback: opencode-deepseek
+  - name: opencode-deepseek
+    model: openrouter/deepseek/deepseek-v4.1-flash
+    effort: high
+    permission_mode: yolo
+    reviewer: codex-director
   - name: opencode-glm
     model: openrouter/z-ai/glm-5.3
     permission_mode: yolo
@@ -21,7 +42,3 @@ agents:
     model: openrouter/z-ai/glm-5.3-flash
     permission_mode: yolo
     reviewer: codex
-    
-llm:
-  base-url: http://localhost:8083
-  model: gemma-4-12b-qat

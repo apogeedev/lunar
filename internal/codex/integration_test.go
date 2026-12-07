@@ -1,0 +1,470 @@
+//go:build integration
+
+package codex
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"lunar/internal/board"
+	"lunar/internal/launch"
+	"lunar/internal/runs"
+)
+
+// asked is the model Codex named on the turn ending REPEAT-MODEL.
+var asked atomic.Value
+
+// model answers the installed Codex in place of a provider. The last user
+// message picks what it does, so no account, quota or network is involved.
+func model(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("content-type", "application/json")
+		io.WriteString(w, `{"models":[]}`)
+		return
+	}
+	var body struct {
+		Model string `json:"model"`
+		Input []struct {
+			Type    string `json:"type"`
+			Role    string `json:"role"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"input"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	last := ""
+	for i := len(body.Input) - 1; i >= 0 && last == ""; i-- {
+		in := body.Input[i]
+		switch {
+		case strings.HasSuffix(in.Type, "_output"):
+			last = "done"
+		case in.Role == "user" && len(in.Content) > 0:
+			last = in.Content[0].Text
+		}
+	}
+	if strings.HasSuffix(last, "REPEAT-MODEL") {
+		asked.Store(body.Model)
+	}
+	call := fmt.Sprintf("call_%d", time.Now().UnixNano())
+	function := func(name string, args any) map[string]any {
+		raw, _ := json.Marshal(args)
+		return map[string]any{"type": "function_call", "call_id": call, "name": name, "arguments": string(raw)}
+	}
+	item := map[string]any{"type": "message", "role": "assistant", "id": "msg_" + call,
+		"content": []any{map[string]any{"type": "output_text", "text": "Mock reply.\n\n1. one\n2. two"}}}
+	// Codex asks for a session title with the message quoted.
+	switch title := strings.HasPrefix(last, "Generate a concise"); {
+	case title:
+	case strings.HasSuffix(last, "ASK"):
+		options := func(a, b string) []any {
+			return []any{map[string]any{"label": a, "description": "first"}, map[string]any{"label": b, "description": "second"}}
+		}
+		item = function("request_user_input", map[string]any{"questions": []any{
+			map[string]any{"id": "q1", "header": "Color", "question": "Which color?", "options": options("Red", "Blue")},
+			map[string]any{"id": "q2", "header": "Size", "question": "Which size?", "options": options("Small", "Large")},
+		}})
+	case strings.HasSuffix(last, "ESCALATE"):
+		item = function("exec_command", map[string]any{"cmd": "echo escalated\n\necho  twice", "sandbox_permissions": "require_escalated",
+			"justification": "May I run this outside the sandbox?"})
+	}
+	w.Header().Set("content-type", "text/event-stream")
+	send := func(kind string, v map[string]any) {
+		v["type"] = kind
+		raw, _ := json.Marshal(v)
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, raw)
+		w.(http.Flusher).Flush()
+	}
+	send("response.created", map[string]any{"response": map[string]any{"id": call}})
+	if strings.HasSuffix(last, "SLOW") {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(time.Minute):
+		}
+	}
+	send("response.output_item.done", map[string]any{"item": item})
+	send("response.completed", map[string]any{"response": map[string]any{"id": call, "usage": map[string]any{
+		"input_tokens": 1, "input_tokens_details": nil, "output_tokens": 1, "output_tokens_details": nil, "total_tokens": 2}}})
+}
+
+type session struct {
+	t    *testing.T
+	ctx  context.Context
+	m    *runs.Manager
+	c    *launch.Controller
+	run  runs.Run
+	sent int
+}
+
+// until drives the run until ok.
+func (s *session) until(what string, ok func(launch.View) bool) launch.View {
+	s.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if err := s.c.Step(s.ctx, s.run.ID); err != nil {
+			s.t.Log("step:", err)
+		}
+		v, err := s.c.View(s.ctx, s.run.ID)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		if ok(v) {
+			return v
+		}
+		if time.Now().After(deadline) {
+			frame := s.frame()
+			raw, _ := json.Marshal(v)
+			s.t.Fatalf("no %s\nview %s\nevents %s\nframe:\n%s", what, raw, s.events(), frame)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (s *session) frame() string {
+	term, err := s.m.Terminal(s.ctx, s.run.ID)
+	if err != nil {
+		return ""
+	}
+	frame, _ := term.Frame(s.ctx)
+	return frame
+}
+
+// press types a key as someone attached to the pane would.
+func (s *session) press(key string) {
+	s.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		term, err := s.m.Terminal(s.ctx, s.run.ID)
+		if err == nil {
+			if _, err = term.Frame(s.ctx); err == nil {
+				err = term.Keys(s.ctx, key)
+			}
+		}
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			s.t.Fatal("press ", key, ": ", err)
+		}
+	}
+}
+
+func (s *session) events() string {
+	page, err := s.m.Events(s.ctx, s.run.ID, runs.Page{})
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, e := range page {
+		fmt.Fprintf(&b, "%s %s\n", e.Kind, e.Payload)
+	}
+	return b.String()
+}
+
+func (s *session) send(text string) {
+	s.t.Helper()
+	s.sent++
+	if err := s.c.Send(s.ctx, s.run.ID, launch.Input{ID: fmt.Sprint("in", s.sent), Replaces: s.queued(), Text: text}); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func (s *session) queued() string {
+	v, err := s.c.View(s.ctx, s.run.ID)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if v.Queue == nil {
+		return ""
+	}
+	return v.Queue.ID
+}
+
+func (s *session) idle(what string) {
+	s.t.Helper()
+	s.until(what+" delivered and over", func(v launch.View) bool {
+		in := v.Queue
+		if s.sent == 0 {
+			in = v.Kickoff
+		}
+		activity, err := s.m.Activity(s.ctx, v.Run)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		return in != nil && in.State == runs.Delivered && activity.State == runs.ActivityIdle
+	})
+}
+
+// TestIntegrationCodexSession runs the installed codex through the shared
+// controller: trust, kickoff, follow-ups, questions, approvals, interrupt, end.
+func TestIntegrationCodexSession(t *testing.T) {
+	for _, bin := range []string{"codex", "tmux", "git"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Codex draws its composer without rules under NO_COLOR.
+	t.Setenv("NO_COLOR", "1")
+	server := httptest.NewServer(http.HandlerFunc(model))
+	defer server.Close()
+	ctx := context.Background()
+
+	home, dir, root := t.TempDir(), t.TempDir(), t.TempDir()
+	// A repository is what Codex asks to trust.
+	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	config := fmt.Sprintf(`model_provider = "mock"
+cli_auth_credentials_store = "file"
+[model_providers.mock]
+name = "mock"
+base_url = %q
+wire_api = "responses"
+[analytics]
+enabled = false
+[features]
+default_mode_request_user_input = true
+`, server.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sockets, err := os.MkdirTemp("/tmp", "lunar-it-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockets)
+	store, err := board.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	m, err := runs.Open(ctx, root, runs.Options{SocketDir: sockets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	folder, err := store.AddFolder(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, err := store.CreateCard(ctx, "", "Try Codex", "details")
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := launch.Options{Workspace: root, Adapters: map[string]launch.Adapter{"codex": New(Options{Home: home})}}
+	s := &session{t: t, ctx: ctx, m: m, c: launch.New(m, store, options)}
+	prompt := "  look at this\n\tindented $HOME `x` — ünï\n" + strings.Repeat("a long line to fold\n", 80)
+	s.run, err = s.c.Launch(ctx, launch.Request{Key: "k", CardID: card.ID, FolderID: folder.ID, Runtime: "codex",
+		Model: "gpt-5.5", Effort: "low", Prompt: prompt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.End(ctx, s.run.ID)
+
+	trust := s.until("trust dialog", func(v launch.View) bool { return v.Trust != nil }).Trust
+	if err := s.c.Trust(ctx, s.run.ID, trust.ID); err != nil {
+		t.Fatal("trust: ", err)
+	}
+	// Codex then announces a newer model than the one selected. Nothing is
+	// pressed or pasted there; the user is told, and the message waits.
+	blocked := s.until("model announcement", func(v launch.View) bool { return v.Blocked != "" })
+	if blocked.Run.State != runs.Starting || blocked.Kickoff.State != runs.Queued ||
+		blocked.Kickoff.Text != prompt || blocked.Request != nil || !strings.Contains(blocked.Blocked, "attach -t") {
+		t.Fatalf("blocked launch: %+v %+v", blocked, blocked.Kickoff)
+	}
+	s.press("Down")
+	s.until("existing model highlighted", func(launch.View) bool { return strings.Contains(s.frame(), "› 2. Use existing") })
+	s.press("Enter")
+	s.idle("long kickoff")
+	if v, err := s.c.View(ctx, s.run.ID); err != nil || v.Blocked != "" {
+		t.Fatal("still blocked: ", v.Blocked, err)
+	}
+	// The kickoff ends in a newline, which Codex trims: the notice has what the
+	// user wrote, without Lunar's context.
+	raw, _ := json.Marshal(runs.TrimmedNotice + prompt)
+	if got := s.events(); !strings.Contains(got, `notice {"text":`+string(raw)) {
+		t.Fatal("no notice of the trimmed kickoff:\n", got)
+	}
+	s.send("REPEAT-MODEL")
+	s.idle("model check")
+	if got := asked.Load(); got != "gpt-5.5" {
+		t.Fatal("selected model not kept: ", got)
+	}
+	if got := s.events(); !strings.Contains(got, "a long line to fold") || !strings.Contains(got, `notice {"text":"You were started`) {
+		t.Fatal("kickoff not recorded:\n", got)
+	}
+
+	for _, text := range []string{"!echo not a shell command", "/status", "  padded @file\n\n", " repeat ", "repeat\n", "repeat"} {
+		s.send(text)
+		s.idle(text)
+	}
+	// A literal continuation-line glyph is user content, not the composer's
+	// leading cursor marker.
+	unicode := "first line\n› second line"
+	s.send(unicode)
+	s.idle("multiline glyph")
+	if got := strings.Count(s.events(), `"text":"first line\n› second line"`); got != 1 {
+		t.Fatal("multiline glyph arrived ", got, " times:\n", s.events())
+	}
+
+	// Codex trims a message: all inside it arrives exactly, and what either end
+	// lost is noted with the message as written.
+	for _, m := range []struct{ written, received string }{
+		{"  first\n    second", "first\n    second"},
+		{"finish  \n\n", "finish"},
+	} {
+		s.send(m.written)
+		s.idle(m.received)
+		message, _ := json.Marshal(m.received)
+		notice, _ := json.Marshal(runs.TrimmedNotice + m.written)
+		got := s.events()
+		for _, want := range []string{`"text":` + string(message), `notice {"text":` + string(notice)} {
+			if !strings.Contains(got, want) {
+				t.Fatal("no ", want, " in\n", got)
+			}
+		}
+	}
+
+	// The words of the empty composer's hint are a message like any other.
+	s.send(placeholder)
+	s.idle("the hint as a message")
+	if got := strings.Count(s.events(), `"text":"`+placeholder+`"`); got != 1 {
+		t.Fatal("arrived ", got, " times:\n", s.events())
+	}
+	// Typed in tmux and not sent, they are a draft that nothing is added to.
+	for _, key := range strings.Split(placeholder, "") {
+		if key == " " {
+			key = "Space"
+		}
+		s.press(key)
+	}
+	drawn := func(launch.View) bool { return strings.Contains(s.frame(), "› "+placeholder) }
+	s.until("draft", drawn)
+	s.send("DO-NOT-COMBINE")
+	for range 5 {
+		s.until("draft kept", drawn)
+		time.Sleep(100 * time.Millisecond)
+	}
+	if frame, got := s.frame(), s.events(); strings.Contains(frame, "COMBINE") || strings.Contains(got, "COMBINE") {
+		t.Fatal("added to a draft:\n", frame, got)
+	}
+	s.press("C-c")
+	s.idle("message after the draft")
+
+	s.send("ASK")
+	asked := s.until("question", func(v launch.View) bool { return v.Request != nil }).Request
+	// Another server instance carries the question on.
+	s.c = launch.New(m, store, options)
+	answer := launch.Answer{Answers: []launch.Reply{{Selected: []string{"Blue"}, Text: "my note"}, {Selected: []string{"Large"}}}}
+	if err := s.c.Respond(ctx, s.run.ID, asked.ID, answer); err != nil {
+		t.Fatal("answer: ", err)
+	}
+	s.idle("answered turn")
+	if got := s.events(); !strings.Contains(got, `{"selected":["Blue"],"text":"my note"},{"selected":["Large"]}`) {
+		t.Fatal("answers not recorded:\n", got)
+	}
+	if err := s.c.Respond(ctx, s.run.ID, asked.ID, answer); err == nil {
+		t.Fatal("a late answer was accepted")
+	}
+
+	for _, outcome := range []string{"allow", "deny"} {
+		s.send("ESCALATE")
+		pending := s.until("approval", func(v launch.View) bool { return v.Request != nil && v.Request.ID != asked.ID }).Request
+		if err := s.c.Respond(ctx, s.run.ID, pending.ID, launch.Answer{Outcome: outcome}); err != nil {
+			t.Fatal(outcome, ": ", err)
+		}
+		s.until(outcome, func(v launch.View) bool {
+			activity, _ := m.Activity(ctx, v.Run)
+			return v.Request == nil && activity.State == runs.ActivityIdle
+		})
+		asked = pending
+	}
+	got := s.events()
+	for _, want := range []string{`"type":"permission"`, `"outcome":"allowed"`, `"outcome":"denied"`, "escalated"} {
+		if !strings.Contains(got, want) {
+			t.Fatal("missing ", want, " in\n", got)
+		}
+	}
+
+	// A form that was taken up in tmux is offered only while Lunar could fill it
+	// in from the start, and an approval only while its pane can be read.
+	s.send("ASK")
+	form := s.until("second question", func(v launch.View) bool { return v.Request != nil }).Request.ID
+	withdrawn := func(what, shows string) {
+		t.Helper()
+		s.until(what, func(v launch.View) bool { return v.Request == nil && strings.Contains(s.frame(), shows) })
+	}
+	offered := func(id string) {
+		t.Helper()
+		s.until("offered again", func(v launch.View) bool { return v.Request != nil && v.Request.ID == id })
+	}
+	s.press("Tab")
+	withdrawn("notes box", "clear notes")
+	s.press("Escape")
+	offered(form)
+	s.press("Enter")
+	withdrawn("later page", "Question 2/2")
+	if err := s.c.Respond(ctx, s.run.ID, form, answer); err == nil {
+		t.Fatal("answered a form already advanced")
+	}
+	s.press("Enter")
+	s.idle("form answered in tmux")
+	if got := s.events(); !strings.Contains(got, `"answers":[{"selected":["Red"]`) {
+		t.Fatal("terminal answers not recorded:\n", got)
+	}
+
+	s.send("ESCALATE")
+	held := s.until("third approval", func(v launch.View) bool { return v.Request != nil }).Request.ID
+	tmux := func(args ...string) {
+		t.Helper()
+		args = append([]string{"-S", s.run.Socket}, args...)
+		if out, err := exec.Command("tmux", args...).CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+	}
+	// The run of Launch's return does not yet know its pane.
+	if s.run, err = m.Run(ctx, s.run.ID); err != nil {
+		t.Fatal(err)
+	}
+	tmux("copy-mode", "-t", s.run.Pane.PaneID)
+	s.until("unreadable pane", func(v launch.View) bool { return v.Request == nil })
+	// Nor does a restarted Lunar offer it, before or after looking.
+	s.c = launch.New(m, store, options)
+	if v, err := s.c.View(ctx, s.run.ID); err != nil || v.Request != nil {
+		t.Fatal("offered unseen after a restart: ", v.Request, err)
+	}
+	s.until("still unreadable", func(v launch.View) bool { return v.Request == nil })
+	tmux("send-keys", "-X", "-t", s.run.Pane.PaneID, "cancel")
+	offered(held)
+	if err := s.c.Respond(ctx, s.run.ID, held, launch.Answer{Outcome: "deny"}); err != nil {
+		t.Fatal(err)
+	}
+	s.until("denied again", func(v launch.View) bool {
+		activity, _ := m.Activity(ctx, v.Run)
+		return v.Request == nil && activity.State == runs.ActivityIdle
+	})
+
+	s.send("SLOW")
+	s.until("working", func(v launch.View) bool {
+		activity, _ := m.Activity(ctx, v.Run)
+		return activity.State == runs.ActivityWorking
+	})
+	if err := s.c.Interrupt(ctx, s.run.ID, ""); err != nil {
+		t.Fatal("interrupt: ", err)
+	}
+	s.idle("interrupted turn")
+
+	if _, err := s.c.End(ctx, s.run.ID); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -3,8 +3,10 @@ package runs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -103,6 +105,9 @@ type Interaction struct {
 type Kickstart struct {
 	FolderID int64
 	Input    Input
+	// RunID, from NewRunID, is the ID the run is to have, so that Input.Wire can
+	// name it. Empty leaves the choice to the store.
+	RunID string
 }
 
 // record stores a run's kickoff. Its id is the slot's name, which no follow-up
@@ -314,13 +319,20 @@ func (m *Manager) SettleInput(ctx context.Context, runID, id string, state Deliv
 // even if since given up on or dismissed. Text cannot tell equal sends apart, so
 // a later one stays unconfirmed rather than take an earlier one's proof. The
 // input still in a slot becomes delivered. All of it is stored or none, so the
-// queue never sees part, and reading the event again changes nothing.
-func (m *Manager) Accept(ctx context.Context, runID, wire string, seq int64) error {
+// queue never sees part, and reading the event again changes nothing. If trimming
+// changed the message at either end, a notice keeps it as the user wrote it.
+func (m *Manager) Accept(ctx context.Context, runID, wire string, seq int64, trimmed bool) error {
 	tx, err := m.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("accept input: %w", err)
 	}
 	defer tx.Rollback()
+	received := wire
+	if trimmed {
+		if wire, err = outstanding(ctx, tx, runID, wire, seq); err != nil {
+			return fmt.Errorf("accept input: %w", err)
+		}
+	}
 	var id string
 	err = tx.QueryRowContext(ctx, `UPDATE sends SET ack_seq = ?3 WHERE rowid = (
 			SELECT rowid FROM sends WHERE run_id = ?1 AND wire = ?2 AND ack_seq IS NULL AND after_seq < ?3
@@ -341,7 +353,57 @@ func (m *Manager) Accept(ctx context.Context, runID, wire string, seq int64) err
 		seq, runID); err != nil {
 		return fmt.Errorf("accept input: %w", err)
 	}
+	if trimmed && wire != received {
+		written := wire
+		// A kickoff's wire also carries Lunar's context, which the user did not
+		// write.
+		if id == string(Kickoff) {
+			if err := tx.QueryRowContext(ctx, `SELECT text FROM inputs WHERE run_id = ? AND slot = ?`,
+				runID, Kickoff).Scan(&written); err != nil {
+				return fmt.Errorf("accept input: %w", err)
+			}
+		}
+		if err := noteTrimmed(ctx, tx, runID, written, seq); err != nil {
+			return fmt.Errorf("accept input: %w", err)
+		}
+	}
 	return tx.Commit()
+}
+
+// noteTrimmed records, for the message of event seq, what the user wrote.
+func noteTrimmed(ctx context.Context, tx *sql.Tx, runID, written string, seq int64) error {
+	payload, err := json.Marshal(map[string]string{"text": TrimmedNotice + written})
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO events (run_id, seq, source_key, kind, payload, created_at)
+		SELECT ?1, MAX(seq) + 1, ?2, 'notice', ?3, ?4 FROM events WHERE run_id = ?1`,
+		runID, fmt.Sprintf("lunar:trimmed:%d", seq), string(payload), time.Now().UnixMilli())
+	return err
+}
+
+// TrimmedNotice precedes, in a notice, a message as it was written.
+const TrimmedNotice = "The agent received this message with white space trimmed from its ends. As you wrote it:\n"
+
+// outstanding returns the wire of the oldest unacknowledged send, from before
+// seq, that is text once trimmed; text itself if there is none.
+func outstanding(ctx context.Context, tx *sql.Tx, runID, text string, seq int64) (string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT wire FROM sends
+		WHERE run_id = ? AND ack_seq IS NULL AND after_seq < ? ORDER BY rowid`, runID, seq)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var wire string
+		if err := rows.Scan(&wire); err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(wire) == strings.TrimSpace(text) {
+			return wire, nil
+		}
+	}
+	return text, rows.Err()
 }
 
 // TurnOver reports whether the runtime has reported idle since the latest input
