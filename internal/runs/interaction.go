@@ -51,6 +51,13 @@ CREATE TABLE IF NOT EXISTS answers(
 	state TEXT NOT NULL,
 	error TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY(run_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS sent_answers(
+	run_id TEXT NOT NULL REFERENCES runs(id),
+	request_id TEXT NOT NULL,
+	answer TEXT NOT NULL,
+	sent_at INTEGER NOT NULL,
+	PRIMARY KEY(run_id, request_id)
 )`
 
 // Slot names the one input of its kind a run can hold.
@@ -439,6 +446,36 @@ func (m *Manager) ClaimAnswer(ctx context.Context, runID, requestID string) (boo
 			WHERE run_id = ?1 AND request_id IN (SELECT id FROM chain) AND state <> ?4)
 		ON CONFLICT DO UPDATE SET state = excluded.state, error = ''`,
 		runID, requestID, Sending, Failed)
+}
+
+// NoteAnswer keeps what a claimed answer is about to send, and when.
+func (m *Manager) NoteAnswer(ctx context.Context, runID, requestID string, answer []byte) error {
+	_, err := m.store.change(ctx, `INSERT INTO sent_answers (run_id, request_id, answer, sent_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT DO UPDATE SET answer = excluded.answer, sent_at = excluded.sent_at`,
+		runID, requestID, string(answer), time.Now().UnixMilli())
+	return err
+}
+
+// SentAnswer returns what was last sent in answer to a request, or nil if
+// nothing was, or it certainly did not arrive.
+func (m *Manager) SentAnswer(ctx context.Context, runID, requestID string) ([]byte, error) {
+	var answer string
+	err := m.store.db.QueryRowContext(ctx, `SELECT s.answer FROM sent_answers s JOIN answers a USING (run_id, request_id)
+		WHERE s.run_id = ? AND s.request_id = ? AND a.state <> ?`, runID, requestID, Failed).Scan(&answer)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return []byte(answer), err
+}
+
+// ExpireAnswers records as unknown the answers sent before t that still await
+// the runtime.
+func (m *Manager) ExpireAnswers(ctx context.Context, runID string, t time.Time) error {
+	_, err := m.store.change(ctx, `UPDATE answers SET state = ?, error = 'no_acknowledgment'
+		WHERE run_id = ? AND state = ? AND request_id IN
+			(SELECT request_id FROM sent_answers WHERE run_id = ? AND sent_at < ?)`,
+		Unknown, runID, Sending, runID, t.UnixMilli())
+	return err
 }
 
 // SettleAnswer records that a claimed answer failed or is unknown.

@@ -794,6 +794,23 @@ func TestQuestionSaysWhereNotesStandAlone(t *testing.T) {
 	}
 }
 
+func TestResultIsCheckedAgainstWhatWasSent(t *testing.T) {
+	a := New(Options{})
+	sent := launch.Answer{Answers: []launch.Reply{{Selected: []string{"Blue"}}, {Text: " a note\n"}}}
+	for answers, same := range map[string]bool{
+		`[{"selected":["Blue"]},{"selected":[],"text":"a note"}]`: true,
+		`[{"selected":["Red"]},{"selected":[],"text":"a note"}]`:  false,
+		`[{"selected":["Blue"]},{"selected":[],"text":"other"}]`:  false,
+		`[{"selected":["Blue"]}]`:                                 false,
+	} {
+		in := `{"id":"q","outcome":"answered","answers":` + answers + `}`
+		got := string(a.Check(sent, json.RawMessage(in)))
+		if same != (got == in) || !same && (!strings.Contains(got, `"error"`) || strings.Contains(got, "answers\":")) {
+			t.Errorf("%s: %s", answers, got)
+		}
+	}
+}
+
 // A form is offered only where Lunar can start filling it in.
 func TestQuestionTakenUpInTmux(t *testing.T) {
 	home := t.TempDir()

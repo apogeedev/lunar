@@ -356,6 +356,27 @@ func (r *recorder) answered(output any) {
 	r.add(runs.EventResolved, object{"id": asked.ID, "outcome": "answered", "answers": answers})
 }
 
+// Check implements launch.Checker: answers other than those sent confirm
+// nothing, however valid they are.
+func (a *Adapter) Check(sent launch.Answer, resolved json.RawMessage) json.RawMessage {
+	var got struct {
+		ID      string         `json:"id"`
+		Answers []launch.Reply `json:"answers"`
+	}
+	if json.Unmarshal(resolved, &got) != nil || got.Answers == nil {
+		return resolved
+	}
+	same := func(want, got launch.Reply) bool {
+		return slices.Equal(want.Selected, got.Selected) && strings.TrimSpace(want.Text) == strings.TrimSpace(got.Text)
+	}
+	if slices.EqualFunc(sent.Answers, got.Answers, same) {
+		return resolved
+	}
+	// Every value here is a string.
+	raw, _ := json.Marshal(object{"id": got.ID, "error": "The recorded answers differ from those sent."})
+	return raw
+}
+
 func (r *recorder) event(p payload) {
 	switch p.Type {
 	case "task_started":

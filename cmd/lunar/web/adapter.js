@@ -76,7 +76,7 @@ export async function loadEvents(run, query) {
   return (await (await session(path, { signal: AbortSignal.timeout(10000) })).json()).events;
 }
 
-// A run's { run, trust, kickoff, queue, request }.
+// A run's { run, trust, kickoff, queue, request, awaiting? }.
 export async function loadInteraction(run) {
   return (await session(`/api/runs/${encodeURIComponent(run)}/interaction`, { signal: AbortSignal.timeout(10000) })).json();
 }

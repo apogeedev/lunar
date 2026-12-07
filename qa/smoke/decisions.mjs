@@ -367,6 +367,38 @@ try {
   check("which are acknowledged with their notes", await shows(view.getByText("Answered question")) && await shows(view.getByText("✓ Blue")) && await shows(view.getByText("Answer: a later note")));
   seed("end", plain.id);
 
+  const chooseBoth = async (scen) => {
+    const run = await native("codex", scen);
+    check("the form shows", await shows(form.getByText("Which color?"), 20000));
+    const id = await pending(run);
+    await form.getByRole("radio", { name: "Blue" }).check();
+    await form.getByRole("radio", { name: "Small" }).check();
+    const post = await decide(submit);
+    check("the adapter takes the choices", addressed(post, run, id) && run.results().length === 1 &&
+      run.results()[0].result.q1.answers[0] === "Blue", JSON.stringify([post, run.results()]));
+    return { ...run, request: id };
+  };
+
+  step("Codex records another choice than the one sent");
+  const conflicting = await chooseBoth("conflict");
+  check("which is not confirmed", await shows(view.getByText("Question · not confirmed")));
+  await page.reload();
+  check("nor after reload, with nothing checked", await shows(view.getByText("differ from those sent")) &&
+    (await view.getByText("Answered question").count()) === 0 && (await view.locator(".chosen").count()) === 0);
+  seed("end", conflicting.id);
+
+  step("Codex records no result at all");
+  const silent = await chooseBoth("silent");
+  const pressed = silent.keys();
+  check("delivery stays in view once the form has gone", await shows(form.getByText("Waiting for the runtime to confirm")) && await submit.isDisabled());
+  check("and is given up on after a while", await shows(form.getByText("Delivery is unconfirmed"), 45000));
+  await page.reload();
+  check("the message and lock survive reload", await shows(form.getByText("Delivery is unconfirmed")) && await submit.isDisabled() &&
+    await form.getByRole("radio", { name: "Blue" }).isDisabled());
+  const again = await api(`/api/runs/${silent.id}/requests/${silent.request}`, { answers: [{ selected: ["Red"] }, { selected: ["Large"] }] });
+  check("and nothing more reaches the terminal", again.error === "stale" && silent.keys() === pressed, JSON.stringify(again));
+  seed("end", silent.id);
+
   step("Codex selection through its adapter");
   const picking = await native("codex", "selection");
   check("input is required", await shows(form.getByRole("heading", { name: "Input required" }), 20000));

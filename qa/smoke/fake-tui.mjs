@@ -108,8 +108,9 @@ const asked = [
   { id: "q2", header: "Size", question: "Which size?", options: [{ label: "Small", description: "less" }, { label: "Large", description: "more" }] },
 ];
 
-// `none` says whether the form has the row that takes notes alone.
-function codexQuestions(none) {
+// `none` says whether the form has the row that takes notes alone. `records`
+// gives what the rollout says was answered, or null if it never says.
+function codexQuestions(none, records = (answers) => answers) {
   item({ type: "function_call", name: "request_user_input", call_id: "call_q", arguments: JSON.stringify({ questions: asked }) });
   const answers = {};
   let page = 0;
@@ -131,7 +132,9 @@ function codexQuestions(none) {
       [page, cursor, notes] = [page + 1, 0, null];
       if (page === asked.length) {
         log({ result: answers });
-        item({ type: "function_call_output", call_id: "call_q", output: JSON.stringify({ answers }) });
+        const recorded = records(answers);
+        if (!recorded) return composer();
+        item({ type: "function_call_output", call_id: "call_q", output: JSON.stringify({ answers: recorded }) });
         return done();
       }
     } else cursor = move(cursor, key, rows().length);
@@ -160,6 +163,8 @@ function codexSelection() {
 const scenarios = {
   question: claudeQuestion, plan: claudePlan,
   other: () => codexQuestions(true), plain: () => codexQuestions(false), selection: codexSelection,
+  conflict: () => codexQuestions(false, (answers) => ({ ...answers, q1: { answers: ["Red"] } })),
+  silent: () => codexQuestions(false, () => null),
 };
 
 function start(text) {

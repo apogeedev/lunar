@@ -94,7 +94,9 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
 
   const apply = (view) => {
     generation++;
-    state = view.run.state === "ended" ? null : view.request;
+    // One answered and off its screen shows only how that went.
+    state = view.run.state === "ended" ? null
+      : view.request ?? (view.awaiting && { ...view.awaiting, closed: true });
     place(paint);
   };
 
@@ -273,7 +275,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
       const delivery = deliveryState(state.answer);
       const busy = sending.has(shown.key);
       shown.since = state.answer === "sending" ? shown.since ?? Date.now() : null;
-      shown.lock(busy || delivery.locked);
+      shown.lock(busy || delivery.locked || Boolean(state.closed));
       const slow = shown.since && Date.now() - shown.since > SLOW_MS;
       const text = busy ? "Sending your answer…"
         : slow ? "Still unconfirmed. Lunar will not send it again; check the runtime."

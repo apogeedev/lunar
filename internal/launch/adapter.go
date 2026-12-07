@@ -124,6 +124,13 @@ type Reply struct {
 	Text     string   `json:"text,omitempty"`
 }
 
+// Checker is implemented by an adapter whose record of a result does not by
+// itself show whether it is the answer that was sent. Check returns the payload
+// to record for a resolved event of a request that sent was written to.
+type Checker interface {
+	Check(sent Answer, resolved json.RawMessage) json.RawMessage
+}
+
 // Adapter runs one runtime. Calls for one run are never concurrent. Whatever an
 // adapter must remember across a Lunar restart goes in its cursor or is found
 // again from the run.
