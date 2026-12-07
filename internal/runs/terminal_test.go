@@ -3,6 +3,8 @@ package runs
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +131,131 @@ func TestSolidGuardRejectsStyleOnlyReplacement(t *testing.T) {
 			}
 			if err := term.Keys(ctx, "Enter"); !errors.Is(err, ErrNotSent) {
 				t.Fatal("enter reached replacement: ", err)
+			}
+		})
+	}
+}
+
+func TestSolidGuardRejectsIdenticalRedraw(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	script := "stty -echo; printf '\\033[1;1H\\033[2mhint\\033[0m'; read x; " +
+		"printf '\\033[1;1H\\033[2mhint\\033[0m'; read y; sleep 60"
+	run, err := f.m.Start(ctx, f.spec("c"), "", func(Run) (Command, error) {
+		return Command{Argv: []string{"/bin/sh", "-c", script}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	term, err := f.m.Terminal(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.m.Terminal(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		frame, err := term.Frame(ctx)
+		if err == nil && strings.Contains(frame, "hint") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no initial frame: ", frame, err)
+		}
+	}
+	if _, err := term.Solid(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := term.generation
+	if err := other.Keys(ctx, "Enter"); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		frame, err := other.Frame(ctx)
+		if err == nil && strings.Contains(frame, "hint") {
+			if _, err := other.Solid(ctx); err == nil && other.generation != before {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no redraw")
+		}
+	}
+	if err := term.Paste(ctx, "DO-NOT-APPEND"); !errors.Is(err, ErrNotSent) {
+		t.Fatal("paste reached redrawn pane: ", err)
+	}
+	if err := term.Keys(ctx, "Enter"); !errors.Is(err, ErrNotSent) {
+		t.Fatal("enter reached redrawn pane: ", err)
+	}
+}
+
+func TestSolidGuardRejectsRedrawDuringWrite(t *testing.T) {
+	for _, tc := range []struct{ name, second string }{
+		{"text", "DRAFT"},
+		{"style", "\\033[0mhint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := context.Background()
+			script := "stty -echo; printf '\\033[1;1H\\033[2mhint\\033[0m'; read x; " +
+				"printf '\\033[1;1H" + tc.second + "'; read y; sleep 60"
+			run, err := f.m.Start(ctx, f.spec("c"), "", func(Run) (Command, error) {
+				return Command{Argv: []string{"/bin/sh", "-c", script}}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			term, err := f.m.Terminal(ctx, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				frame, err := term.Frame(ctx)
+				if err == nil && strings.Contains(frame, "hint") {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("no initial frame: ", frame, err)
+				}
+			}
+			if _, err := term.Solid(ctx); err != nil {
+				t.Fatal(err)
+			}
+			// Insert a blocking shell command between row capture and the final
+			// tmux format check. The pane redraws while that shell is running.
+			// The old guard checked style before this wait and then sent input.
+			wrapper := filepath.Join(t.TempDir(), "tmux")
+			injection := "run-shell " + quoted(quoted(f.opts.Tmux)+" -S "+quoted(f.m.socket)+
+				" send-keys -t "+term.pane.PaneID+" Enter; sleep 0.2")
+			body := "#!/bin/sh\nif [ \"$6\" = source-file ]; then\n" +
+				"  awk -v inject=" + quoted(injection) + " '" +
+				"/^[[:space:]]*if-shell -F/ { n++; if (n == 2) print inject } { print }' | " +
+				quoted(f.opts.Tmux) + " \"$@\"\nelse\n  exec " + quoted(f.opts.Tmux) + " \"$@\"\nfi\n"
+			if err := os.WriteFile(wrapper, []byte(body), 0700); err != nil {
+				t.Fatal(err)
+			}
+			term.tmux.bin = wrapper
+			if err := term.Paste(ctx, "DO-NOT-APPEND"); !errors.Is(err, ErrNotSent) {
+				t.Fatal("paste reached pane redrawn during guard: ", err)
+			}
+			other, err := f.m.Terminal(ctx, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame, err := other.Frame(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(frame, "DO-NOT-APPEND") ||
+				(tc.name == "text" && !strings.Contains(frame, "DRAFT")) {
+				t.Fatalf("unexpected pane after guarded write: %q", frame)
+			}
+			if tc.name == "style" {
+				styled, err := other.Solid(ctx)
+				if err != nil || !strings.Contains(styled, "hint") {
+					t.Fatalf("pane did not change styling: %q, %v", styled, err)
+				}
 			}
 		})
 	}

@@ -3,7 +3,6 @@ package runs
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,10 +20,11 @@ var ErrNotSent = errors.New("nothing was written to the pane")
 // the pane and its process, so nothing reaches a reused pane or whatever follows
 // the worker once it has exited.
 //
-// Once Frame has been called, Keys and Paste are checked in the same step against
-// the screen it last returned, row by row, and write nothing if any row has
-// changed or the pane is scrolled back in a mode: what was recognized in a frame
-// is still what receives the input. A Terminal is not safe for concurrent use.
+// Once Frame has been called, Keys and Paste check the last visible rows before
+// writing. After Solid, they also require the same pane output generation, so
+// a redraw with the same text but different styling cannot pass the guard.
+// The final checks and write run in tmux without an asynchronous shell command.
+// A Terminal is not safe for concurrent use.
 type Terminal struct {
 	tmux   tmux
 	socket string
@@ -34,10 +34,9 @@ type Terminal struct {
 	// the first one.
 	screen string
 	height int
-	// styled is the styled capture inspected by Solid. Writes after Solid must
-	// still see these cells, even if their plain text has not changed.
-	styled    string
-	styledSet bool
+	// generation is the pane output generation at the styled capture inspected
+	// by Solid. A subsequent redraw invalidates the observation.
+	generation string
 }
 
 // Terminal returns the pane of a live run.
@@ -152,7 +151,7 @@ func (t *Terminal) Frame(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("unrecognized capture: %w", ErrUncertain)
 	}
 	t.screen, t.height = strings.TrimSuffix(screen, "\n"), height
-	t.styled, t.styledSet = "", false
+	t.generation = ""
 	return frame, nil
 }
 
@@ -181,28 +180,22 @@ func (t *Terminal) unchanged(ctx context.Context, command string) (string, error
 	script := "set-option -p" + target + " " + seen + " " + quoted(t.screen) + "\n" +
 		"if-shell -F" + target + " '" + t.readable(t.height) + "' {\n" +
 		t.readRows(now, t.height) +
-		"if-shell -F" + target + " '" + equals(now, "#{"+seen+"}") + "' {\n" +
-		t.guardedWrite(name, command) + "}\n}\n" +
+		"if-shell -F" + target + " '" + t.writeGuard(now, seen) + "' {\n" +
+		command + "\ndisplay-message -p " + done + "\n}\n}\n" +
 		"set-option -p -u" + target + " " + seen + "\n" +
 		"set-option -p -u" + target + " " + now + "\n"
 	return t.run(ctx, script, "source-file", "-")
 }
 
-// guardedWrite keeps a style-sensitive Solid observation attached to the
-// following pane write. tmux captures the styled pane and checks it within the
-// same source-file operation that checks the plain rows and sends the input.
-func (t *Terminal) guardedWrite(name, command string) string {
-	write := command + "\ndisplay-message -p " + done + "\n"
-	if !t.styledSet {
-		return write
+// writeGuard is evaluated by the tmux server directly before the pane write.
+// Comparing the generation catches both text and style redraws, including a
+// redraw that happens while the row-reading commands execute.
+func (t *Terminal) writeGuard(now, seen string) string {
+	checks := []string{equals(now, "#{"+seen+"}")}
+	if t.generation != "" {
+		checks = append(checks, equals("pane_output_generation", t.generation))
 	}
-	buffer := name + "_style"
-	want := base64.StdEncoding.EncodeToString([]byte(t.styled))
-	check := "test \"$(" + quoted(t.tmux.bin) + " -S " + quoted(t.socket) +
-		" show-buffer -b " + buffer + " | base64 | tr -d '\\n')\" = " + quoted(want)
-	return "capture-pane -e -J -b " + buffer + " -t " + t.pane.PaneID + "\n" +
-		"if-shell " + quoted(check) + " {\n" + write + "}\n" +
-		"delete-buffer -b " + buffer + "\n"
+	return all(checks)
 }
 
 // Solid returns the last frame with its faint characters blanked, which is how a
@@ -212,12 +205,28 @@ func (t *Terminal) Solid(ctx context.Context) (string, error) {
 	if t.height == 0 {
 		return "", ErrNotSent
 	}
-	out, err := t.unchanged(ctx, "capture-pane -p -e -J -t "+t.pane.PaneID)
+	name, err := token()
 	if err != nil {
 		return "", err
 	}
-	t.styled, t.styledSet = out, true
-	return solid(out), nil
+	out, err := t.unchanged(ctx, "display-message -p -t "+t.pane.PaneID+" '#{pane_output_generation}'"+
+		"\ndisplay-message -p "+name+
+		"\ncapture-pane -p -e -J -t "+t.pane.PaneID+
+		"\ndisplay-message -p "+name+
+		"\ndisplay-message -p -t "+t.pane.PaneID+" '#{pane_output_generation}'")
+	if err != nil {
+		return "", err
+	}
+	before, rest, ok := strings.Cut(out, "\n"+name+"\n")
+	if !ok {
+		return "", fmt.Errorf("pane output generation unavailable: %w", ErrUncertain)
+	}
+	styled, after, ok := strings.Cut(rest, name+"\n")
+	if !ok || strings.TrimSpace(before) == "" || strings.TrimSpace(before) != strings.TrimSpace(after) {
+		return "", fmt.Errorf("pane changed during styled capture: %w", ErrNotSent)
+	}
+	t.generation = strings.TrimSpace(after)
+	return solid(styled), nil
 }
 
 // sequence is an escape sequence of capture-pane -e; its first group holds the
