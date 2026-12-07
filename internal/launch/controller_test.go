@@ -725,3 +725,102 @@ func TestWorkerAddressesTheProductTracker(t *testing.T) {
 		})
 	}
 }
+
+// A dialog swapped for another about the same folder, with no tick in between,
+// takes no consent or cancel meant for the first.
+func TestReplacedTrustDialog(t *testing.T) {
+	ctx := context.Background()
+	for _, name := range []string{"symlinked path", "other wording"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, "trust-yes")
+			run := f.launch()
+			first := f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil }).Trust.ID
+			screen, shown := "trust:"+f.folder.Path+"\r\nagain", "TRUST "+f.folder.Path+"\nagain"
+			if name == "symlinked path" {
+				link := filepath.Join(t.TempDir(), "link")
+				if err := os.Symlink(f.folder.Path, link); err != nil {
+					t.Fatal(err)
+				}
+				screen, shown = "trust:"+link, "TRUST "+link
+			}
+			f.write("screen", screen)
+			f.shows(run.ID, shown)
+			if err := f.c.Trust(ctx, run.ID, first); !errors.Is(err, ErrStale) {
+				t.Fatalf("trust: %v", err)
+			}
+			if _, err := f.c.CancelLaunch(ctx, run.ID, first); !errors.Is(err, ErrStale) {
+				t.Fatalf("cancel: %v", err)
+			}
+			if v := f.view(run.ID); !v.Run.Live() || len(f.inputs()) != 0 || v.Trust == nil || v.Trust.ID == first {
+				t.Fatalf("run %+v, trust %+v, inputs %q", v.Run, v.Trust, f.inputs())
+			}
+		})
+	}
+}
+
+// The launch key is the caller's own, and may name a follow-up as well.
+func TestFollowUpSharingTheLaunchKey(t *testing.T) {
+	f := newFixture(t, "trust-yes")
+	ctx := context.Background()
+	run := f.launch() // key k1
+	v := f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil })
+	if err := f.c.Send(ctx, run.ID, Input{ID: "k1", Text: "follow up"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.Send(ctx, run.ID, Input{ID: v.Kickoff.ID, Replaces: "k1", Text: "x"}); !errors.Is(err, runs.ErrConflict) {
+		t.Fatalf("follow-up taking the kickoff's id: %v", err)
+	}
+	if err := f.c.Trust(ctx, run.ID, v.Trust.ID); err != nil {
+		t.Fatal(err)
+	}
+	v = f.until(run.ID, "delivered", delivered)
+	if v.Queue.State != runs.Queued {
+		t.Fatalf("queue = %+v", v.Queue)
+	}
+	f.idle(run.ID)
+	f.until(run.ID, "delivered the follow-up", func(v View) bool { return v.Queue.State == runs.Delivered })
+	if got := f.pastes(); len(got) != 2 || got[1] != "follow up" {
+		t.Fatalf("pastes = %q", got)
+	}
+}
+
+// Actions are checked against what the runtime has recorded by now, not by the
+// last tick.
+func TestRequestReplacedBetweenTicks(t *testing.T) {
+	f := newFixture(t, "none")
+	ctx := context.Background()
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	record(f.adapter.dir, runs.EventRequest, map[string]string{"id": "old", "type": "permission"}, "")
+	f.until(run.ID, "pending", func(v View) bool { return v.Request != nil })
+	if err := f.c.Send(ctx, run.ID, Input{ID: "a", Request: "old", Text: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	before := f.inputs()
+	// Each acts on the request it saw, replaced since anything last looked.
+	last := "old"
+	for _, action := range []struct {
+		name string
+		do   func(request string) error
+	}{
+		{"interrupt", func(r string) error { return f.c.Interrupt(ctx, run.ID, r) }},
+		{"respond", func(r string) error { return f.c.Respond(ctx, run.ID, r, Answer{}) }},
+		{"send", func(r string) error {
+			return f.c.Send(ctx, run.ID, Input{ID: "b", Replaces: "a", Request: r, Text: "second"})
+		}},
+	} {
+		record(f.adapter.dir, runs.EventRequest, map[string]string{"id": action.name, "replaces": last, "type": "permission"}, "")
+		if err := action.do(last); !errors.Is(err, ErrStale) {
+			t.Errorf("%s: %v", action.name, err)
+		}
+		last = action.name
+		f.until(run.ID, "pending "+last, func(v View) bool { return v.Request.ID == last })
+	}
+	// A retry of what was accepted still succeeds.
+	if err := f.c.Send(ctx, run.ID, Input{ID: "a", Request: "old", Text: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	if v := f.view(run.ID); v.Queue.ID != "a" || v.Request.ID != last || f.adapter.responses != 0 || !slices.Equal(f.inputs(), before) {
+		t.Fatalf("queue %+v, request %+v, inputs %q", v.Queue, v.Request, f.inputs())
+	}
+}

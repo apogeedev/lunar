@@ -195,6 +195,7 @@ func (a *fakeAdapter) Observe(_ context.Context, _ runs.Run, frame, cursor strin
 	case strings.HasPrefix(first, "TRUST "):
 		seen.Phase = Trust
 		seen.Trust = &TrustPrompt{Dir: strings.TrimPrefix(first, "TRUST "), Selected: strings.Contains(frame, "> Yes"),
+			Text: strings.Replace(frame, "> ", "  ", 1),
 			Move: []string{"Down"}, Confirm: []string{"Enter"}}
 	}
 	all := read(filepath.Join(a.dir, "record"))

@@ -38,6 +38,9 @@ const (
 type TrustPrompt struct {
 	// Dir is the directory the dialog asks about.
 	Dir string
+	// Text is everything the dialog says, leaving out which option is
+	// highlighted. A dialog with another Text or Dir is another dialog.
+	Text string
 	// Selected means the highlighted option is the one that trusts Dir.
 	Selected bool
 	// Move are keys that bring the highlight to that option.

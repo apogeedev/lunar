@@ -93,7 +93,8 @@ type Interaction struct {
 	AcceptedSeq int64
 }
 
-// Begin records a run's kickoff before its session is spawned.
+// Begin records a run's kickoff before its session is spawned. Its id is the
+// slot's name, which no follow-up can take, so an id names one input of a run.
 func (m *Manager) Begin(ctx context.Context, runID string, folderID int64, kickoff Input) error {
 	tx, err := m.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -104,7 +105,7 @@ func (m *Manager) Begin(ctx context.Context, runID string, folderID int64, kicko
 		return fmt.Errorf("record kickoff: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO inputs (run_id, slot, id, text, wire, state) VALUES (?, ?, ?, ?, ?, ?)`,
-		runID, Kickoff, kickoff.ID, kickoff.Text, kickoff.Wire, Queued); err != nil {
+		runID, Kickoff, Kickoff, kickoff.Text, kickoff.Wire, Queued); err != nil {
 		return fmt.Errorf("record kickoff: %w", err)
 	}
 	return tx.Commit()
@@ -179,6 +180,9 @@ func (m *Manager) WasQueued(ctx context.Context, runID, id string) (bool, error)
 // overwrite what another queued. Repeating an accepted put changes nothing, however
 // long ago it was: the item may since have been delivered and the slot reused.
 func (m *Manager) PutQueued(ctx context.Context, runID, id, replaces, text string) error {
+	if id == string(Kickoff) {
+		return fmt.Errorf("input id %q is the kickoff's: %w", id, ErrConflict)
+	}
 	tx, err := m.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("queue input: %w", err)

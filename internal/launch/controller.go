@@ -48,7 +48,7 @@ type Controller struct {
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
-	prompt map[string]TrustRequest
+	prompt map[string]shownDialog
 }
 
 // New makes a Controller. Its state is read back from the run store, so a new
@@ -61,7 +61,7 @@ func New(agents *runs.Manager, store *board.Store, opts Options) *Controller {
 		opts.TrustTimeout = 3 * time.Second
 	}
 	return &Controller{runs: agents, board: store, opts: opts,
-		locks: map[string]*sync.Mutex{}, prompt: map[string]TrustRequest{}}
+		locks: map[string]*sync.Mutex{}, prompt: map[string]shownDialog{}}
 }
 
 func (c *Controller) lock(runID string) func() {
@@ -148,7 +148,7 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 		// Recorded before anything is spawned, so a restart finds it.
 		ctx := context.WithoutCancel(ctx)
 		err := c.runs.Begin(ctx, run.ID, req.FolderID,
-			runs.Input{ID: req.Key, Text: prompt, Wire: adapter.FirstTurn(system, prompt)})
+			runs.Input{Text: prompt, Wire: adapter.FirstTurn(system, prompt)})
 		if err != nil {
 			return runs.Command{}, err
 		}
@@ -368,6 +368,12 @@ type TrustRequest struct {
 	Dir     string `json:"dir"`
 }
 
+// shownDialog is a TrustRequest and what its dialog read as.
+type shownDialog struct {
+	request   TrustRequest
+	dir, text string
+}
+
 // trustDir is the directory of a dialog that can be answered: only one asking
 // about the run's own directory.
 func trustDir(run runs.Run, p *TrustPrompt) (string, bool) {
@@ -379,7 +385,7 @@ func trustDir(run runs.Run, p *TrustPrompt) (string, bool) {
 }
 
 // setTrust records the dialog a run now shows, if any, and returns its ID. The
-// ID lasts while the dialog stays in view.
+// ID lasts while the same dialog stays in view.
 func (c *Controller) setTrust(run runs.Run, p *TrustPrompt) string {
 	dir, ok := trustDir(run, p)
 	c.mu.Lock()
@@ -388,20 +394,21 @@ func (c *Controller) setTrust(run runs.Run, p *TrustPrompt) string {
 		delete(c.prompt, run.ID)
 		return ""
 	}
-	request, held := c.prompt[run.ID]
-	if !held {
-		request = TrustRequest{ID: "trust-" + rand.Text(), Runtime: run.Runtime, Dir: dir}
-		c.prompt[run.ID] = request
+	// The path is compared as the dialog spells it, before resolving.
+	shown, held := c.prompt[run.ID]
+	if !held || shown.dir != p.Dir || shown.text != p.Text {
+		shown = shownDialog{TrustRequest{ID: "trust-" + rand.Text(), Runtime: run.Runtime, Dir: dir}, p.Dir, p.Text}
+		c.prompt[run.ID] = shown
 	}
-	return request.ID
+	return shown.request.ID
 }
 
 // PendingTrust returns the trust dialog a run is waiting at, or nil.
 func (c *Controller) PendingTrust(runID string) *TrustRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if request, ok := c.prompt[runID]; ok {
-		return &request
+	if shown, ok := c.prompt[runID]; ok {
+		return &shown.request
 	}
 	return nil
 }
@@ -551,6 +558,16 @@ func (c *Controller) end(ctx context.Context, runID string) (runs.Run, error) {
 	return run, nil
 }
 
+// refresh records what a live run, whose lock is held, has reported since the
+// last tick, sending nothing. It comes before checking a caller's request ID.
+func (c *Controller) refresh(ctx context.Context, runID string) error {
+	run, err := c.runs.Run(ctx, runID)
+	if err != nil || !run.Live() {
+		return err
+	}
+	return c.step(ctx, runID, false)
+}
+
 // current checks that requestID names the run's outstanding request, or that
 // there is none when it is empty.
 func (c *Controller) current(ctx context.Context, runID, requestID string) (*runs.Event, error) {
@@ -607,6 +624,9 @@ func (c *Controller) Send(ctx context.Context, runID string, in Input) error {
 			return err
 		}
 		if !accepted {
+			if err := c.refresh(ctx, runID); err != nil {
+				return err
+			}
 			if _, err := c.current(ctx, runID, in.Request); err != nil {
 				return err
 			}
@@ -631,6 +651,9 @@ func (c *Controller) Cancel(ctx context.Context, runID, inputID string) (runs.In
 // caller saw, if any.
 func (c *Controller) Interrupt(ctx context.Context, runID, requestID string) error {
 	defer c.lock(runID)()
+	if err := c.refresh(ctx, runID); err != nil {
+		return err
+	}
 	run, err := c.runs.Run(ctx, runID)
 	if err != nil {
 		return err
@@ -662,6 +685,9 @@ func (c *Controller) Interrupt(ctx context.Context, runID, requestID string) err
 func (c *Controller) Respond(ctx context.Context, runID, requestID string, a Answer) error {
 	defer c.lock(runID)()
 	ctx = context.WithoutCancel(ctx)
+	if err := c.refresh(ctx, runID); err != nil {
+		return err
+	}
 	run, err := c.runs.Run(ctx, runID)
 	if err != nil {
 		return err
