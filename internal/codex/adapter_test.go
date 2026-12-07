@@ -616,7 +616,7 @@ func TestApprovalNeedsAMatchingCall(t *testing.T) {
 }
 
 func TestEditApprovalShowsEveryFile(t *testing.T) {
-	s := &state{Calls: []call{{ID: "p", Files: []string{"b", "c"}}}}
+	s := &state{Calls: []call{{ID: "p", Files: []string{"/work/repo/b", "/work/repo/c"}}}}
 	shown := func(files ...string) screen {
 		about := ""
 		for _, f := range files {
@@ -654,5 +654,79 @@ func TestQuestionKeepsItsWords(t *testing.T) {
 		if got := asks(rows(c.shown), c.question); got != c.want {
 			t.Errorf("%q shown as %q: %v", c.question, c.shown, got)
 		}
+	}
+}
+
+// A destination is the whole path, resolved from the turn's directory, and each
+// file of the patch has its own, when published and again when answered.
+func TestEditApprovalDestinations(t *testing.T) {
+	edit := func(about ...string) string {
+		return "  " + editsTitle + "\n\n  " + strings.Join(about, "\n  ") +
+			"\n\n› 1. Yes, proceed (y)\n  2. No (esc)\n\n  Press enter to confirm or esc to cancel\n"
+	}
+	to := func(paths ...string) string {
+		for i := range paths {
+			paths[i] = "Destination: " + paths[i]
+		}
+		return edit(paths...)
+	}
+	for name, c := range map[string]struct {
+		patch string
+		frame string
+		want  bool
+	}{
+		"relative":          {`*** Add File: b`, to("/work/repo/sub/b"), true},
+		"parent":            {`*** Add File: ../b`, to("/work/repo/b"), true},
+		"move":              {`*** Update File: b\n*** Move to: /else/c`, to("/else/c", "/work/repo/sub/b"), true},
+		"same suffix":       {`*** Add File: b`, to("/work/other/b"), false},
+		"run directory":     {`*** Add File: b`, to("/work/repo/b"), false},
+		"one file twice":    {`*** Add File: b\n*** Add File: c`, to("/work/repo/sub/b", "/work/repo/sub/b"), false},
+		"move not shown":    {`*** Update File: b\n*** Move to: c`, to("/work/repo/sub/b"), false},
+		"wrapped":           {`*** Add File: b c`, edit("Destination: /work/repo/sub/b", "c"), false},
+		"on the next row":   {`*** Add File: b`, edit("Destination:", "/work/repo/sub/b"), false},
+		"wrapped, and sole": {`*** Add File: b`, edit("Destination:", "/work/other/b"), false},
+	} {
+		home := t.TempDir()
+		run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+		path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second),
+			`{"type":"turn_context","payload":{"cwd":"/work/repo/sub"}}`)
+		appendTo(t, path, `{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"p","input":"*** Begin Patch\n`+c.patch+`\n*** End Patch"}}`)
+		a := New(Options{Home: home, Timeout: 50 * time.Millisecond})
+		seen := observe(t, a, run, c.frame, "")
+		raw, _ := json.Marshal(dialogRequest(&state{}, parse(c.frame), "p"))
+		p := &pane{frames: []string{c.frame}}
+		err := a.Respond(context.Background(), run, p, raw, launch.Answer{Outcome: "allow"})
+		if (seen.SelectorRequestID != "") != c.want || (err == nil) != c.want || (len(p.writes) != 0) != c.want {
+			t.Errorf("%s: published %q, err %v, wrote %v", name, seen.SelectorRequestID, err, p.writes)
+		}
+	}
+}
+
+// A question whose form has gone is reported off screen, and is still recapped
+// when its answer is recorded.
+func TestQuestionLeavesWithItsForm(t *testing.T) {
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	args, _ := json.Marshal(`{"questions":[{"id":"q1","question":"Which color?","options":[{"label":"Red","description":"first"},{"label":"Blue","description":"second"}]},{"id":"q2","question":"Which size?","options":[{"label":"Small","description":"first"},{"label":"Large","description":"second"}]}]}`)
+	path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second),
+		`{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":`+string(args)+`}}`)
+	a := New(Options{Home: home})
+	shown := observe(t, a, run, formFrame(1, 0), "")
+	if shown.OffScreen != "" || shown.SelectorRequestID != "q" {
+		t.Fatalf("%+v", shown)
+	}
+	cursor := shown.Cursor
+	for _, frame := range []string{composerFrame(placeholder), "half drawn", ""} {
+		gone := observe(t, a, run, frame, cursor)
+		cursor = gone.Cursor
+		if gone.OffScreen != "q" || len(gone.Records) != 0 {
+			t.Fatalf("%q: %+v", frame, gone)
+		}
+	}
+	appendTo(t, path, `{"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"{\"answers\":{\"q1\":{\"answers\":[\"Red\"]}}}"}}`)
+	done := observe(t, a, run, composerFrame(placeholder), cursor)
+	if done.OffScreen != "" || len(done.Records) != 1 || done.Records[0].Kind != runs.EventResolved ||
+		!strings.Contains(string(done.Records[0].Payload), `"selected":["Red"]`) {
+		t.Fatalf("%+v", done)
 	}
 }

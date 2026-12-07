@@ -108,7 +108,8 @@ type request struct {
 }
 
 // call is a tool call without an output yet, with what an approval can show of
-// it: the command and reason, or the files a patch touches.
+// it: the command and reason, or the files a patch touches, as sorted full
+// paths.
 type call struct {
 	ID      string   `json:"id"`
 	Name    string   `json:"name,omitempty"`
@@ -123,6 +124,9 @@ type state struct {
 	Path    string `json:"path,omitempty"`
 	Offset  int64  `json:"offset,omitempty"`
 	Session string `json:"session,omitempty"`
+	// Cwd is the working directory of the turn, which a patch's relative paths
+	// start from.
+	Cwd string `json:"cwd,omitempty"`
 	// Calls are the tool calls without an output yet, and Items counts the
 	// results recorded.
 	Calls []call `json:"calls,omitempty"`
@@ -202,6 +206,10 @@ func (r *recorder) read() error {
 			continue
 		}
 		switch l.Type {
+		case "session_meta", "turn_context":
+			if p.Cwd != "" {
+				r.state.Cwd = p.Cwd
+			}
 		case "response_item":
 			r.response(p)
 		case "event_msg":
@@ -214,7 +222,7 @@ func (r *recorder) response(p payload) {
 	s := r.state
 	switch p.Type {
 	case "function_call", "custom_tool_call":
-		s.Calls = append(s.Calls, opened(p))
+		s.Calls = append(s.Calls, opened(p, s.Cwd))
 		if p.Name == "request_user_input" {
 			var args struct {
 				Questions []question `json:"questions"`
@@ -250,7 +258,7 @@ func (r *recorder) response(p payload) {
 }
 
 // opened reads what a call asks to do.
-func opened(p payload) call {
+func opened(p payload, cwd string) call {
 	c := call{ID: p.CallID, Name: p.Name}
 	var args struct {
 		Cmd           string          `json:"cmd"`
@@ -268,10 +276,23 @@ func opened(p payload) call {
 	}
 	if p.Name == "apply_patch" {
 		for _, l := range strings.Split(p.Input, "\n") {
-			if _, file, ok := strings.Cut(l, " File: "); ok && strings.HasPrefix(l, "*** ") {
-				c.Files = append(c.Files, strings.TrimSpace(file))
+			_, file, ok := strings.Cut(l, " File: ")
+			if !ok {
+				// A move is shown as both where it was and where it goes.
+				file, ok = strings.CutPrefix(l, "*** Move to: ")
+			} else {
+				ok = strings.HasPrefix(l, "*** ")
 			}
+			if !ok {
+				continue
+			}
+			if file = strings.TrimSpace(file); !filepath.IsAbs(file) {
+				file = filepath.Join(cwd, file)
+			}
+			c.Files = append(c.Files, filepath.Clean(file))
 		}
+		slices.Sort(c.Files)
+		c.Files = slices.Compact(c.Files)
 	}
 	return c
 }

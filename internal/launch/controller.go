@@ -52,6 +52,8 @@ type Controller struct {
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
 	prompt map[string]shownDialog
+	// offScreen is the request each run's latest observation could not answer.
+	offScreen map[string]string
 }
 
 // New makes a Controller. Its state is read back from the run store, so a new
@@ -64,7 +66,8 @@ func New(agents *runs.Manager, store *board.Store, opts Options) *Controller {
 		opts.TrustTimeout = 3 * time.Second
 	}
 	return &Controller{runs: agents, board: store, opts: opts,
-		locks: map[string]*sync.Mutex{}, prompt: map[string]shownDialog{}}
+		locks: map[string]*sync.Mutex{}, prompt: map[string]shownDialog{},
+		offScreen: map[string]string{}}
 }
 
 func (c *Controller) lock(runID string) func() {
@@ -307,6 +310,9 @@ func (c *Controller) observe(ctx context.Context, adapter Adapter, run runs.Run,
 			}
 		}
 	}
+	c.mu.Lock()
+	c.offScreen[run.ID] = seen.OffScreen
+	c.mu.Unlock()
 	if seen.Cursor != cursor {
 		err = c.runs.SetCursor(ctx, run.ID, seen.Cursor)
 	}
@@ -644,10 +650,24 @@ func (c *Controller) bound(ctx context.Context, adapter Adapter, run runs.Run) (
 	return term, seen, nil
 }
 
-// current checks that requestID names the run's outstanding request, or that
+// actionable returns the outstanding request that can be decided on, or nil.
+func (c *Controller) actionable(ctx context.Context, runID string) (*runs.Event, error) {
+	pending, err := c.runs.Pending(ctx, runID)
+	if err != nil || pending == nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id := c.offScreen[runID]; id != "" && id == requestIDs(pending.Payload).ID {
+		return nil, nil
+	}
+	return pending, nil
+}
+
+// current checks that requestID names the run's actionable request, or that
 // there is none when it is empty.
 func (c *Controller) current(ctx context.Context, runID, requestID string) (*runs.Event, error) {
-	pending, err := c.runs.Pending(ctx, runID)
+	pending, err := c.actionable(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -864,7 +884,7 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 	if v.Queue, err = c.runs.Input(ctx, runID, runs.Queue); err != nil {
 		return v, err
 	}
-	pending, err := c.runs.Pending(ctx, runID)
+	pending, err := c.actionable(ctx, runID)
 	if err != nil || pending == nil || !v.Run.Live() {
 		return v, err
 	}

@@ -223,6 +223,10 @@ func (a *fakeAdapter) Observe(_ context.Context, _ runs.Run, frame, cursor strin
 		seen.Phase = Selector
 	case first == "COMPOSER":
 		seen.Phase = Composer
+	case first == "OFF":
+		seen.Phase = Composer
+		_, seen.OffScreen, _ = strings.Cut(frame, "\n")
+		seen.OffScreen = strings.TrimSpace(seen.OffScreen)
 	case first == "SELECTOR":
 		seen.Phase = Selector
 		_, body, _ := strings.Cut(frame, "\n")

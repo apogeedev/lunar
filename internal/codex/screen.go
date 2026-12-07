@@ -54,6 +54,7 @@ type screen struct {
 	shell                  bool     // approval: command is a shell command, all of it as shown
 	commandRows            []string // approval: the rows of a shell command, indentation kept
 	destinations           []string // approval: the files an edit goes to
+	cut                    bool     // approval: a destination is not whole on its row
 	dialog                 string   // approval and selection: all it says, without the cursor
 }
 
@@ -250,8 +251,16 @@ func (s *screen) selector() {
 		var reason, command []string
 		inReason := false
 		gutter := ""
+		destination := false
 		for _, r := range s.rows[head+1 : first] {
 			t := strings.TrimSpace(r)
+			// A path too long for its row goes on below it, or starts there.
+			if !s.shell {
+				if destination && t != "" && !strings.HasPrefix(t, "Destination: ") || t == "Destination:" {
+					s.cut = true
+				}
+				destination = strings.HasPrefix(t, "Destination: ")
+			}
 			switch {
 			case s.shell:
 				// Everything down to the options is the command, blank rows too.

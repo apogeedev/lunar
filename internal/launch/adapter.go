@@ -85,7 +85,11 @@ type Observation struct {
 	// verified. The latest request record alone does not identify the frame:
 	// the runtime may still be showing the previous selector.
 	SelectorRequestID string
-	Records           []Record
+	// OffScreen names a recorded request that takes an answer only on its form,
+	// which this frame does not show. It stays outstanding, for its result still
+	// to resolve, but is not offered for a decision.
+	OffScreen string
+	Records   []Record
 	// Cursor is where to read the runtime's record from next time.
 	Cursor string
 	// RuntimeSession is the runtime's own session ID, once known.

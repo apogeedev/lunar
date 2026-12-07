@@ -1558,3 +1558,35 @@ func TestTrimmedReceipts(t *testing.T) {
 		previous = id
 	}
 }
+
+// A request whose form has left the screen is neither shown nor answerable, yet
+// stays outstanding until its result is recorded.
+func TestRequestOffScreenIsNotOffered(t *testing.T) {
+	f := newFixture(t, "none")
+	ctx := context.Background()
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	record(f.adapter.dir, runs.EventRequest, map[string]string{"id": "q", "type": "question"}, "")
+	f.write("screen", "selector:q")
+	f.shows(run.ID, "SELECTOR")
+	f.until(run.ID, "asking", func(v View) bool { return v.Request != nil && v.Request.ID == "q" })
+
+	f.write("screen", "raw:OFF\r\nq")
+	f.shows(run.ID, "OFF")
+	f.until(run.ID, "withdrawn", func(v View) bool { return v.Request == nil })
+	if err := f.c.Respond(ctx, run.ID, "q", Answer{}); !errors.Is(err, ErrStale) || f.adapter.responses != 0 {
+		t.Fatal(err, f.adapter.responses)
+	}
+	// A tab that sees no request can still queue a message.
+	if err := f.c.Send(ctx, run.ID, Input{ID: "a", Text: "next"}); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := f.m.Pending(ctx, run.ID); err != nil || pending == nil {
+		t.Fatal("no longer outstanding", err)
+	}
+	record(f.adapter.dir, runs.EventResolved, map[string]string{"id": "q", "outcome": "answered"}, "")
+	f.settle()
+	if pending, err := f.m.Pending(ctx, run.ID); err != nil || pending != nil {
+		t.Fatal(pending, err)
+	}
+}

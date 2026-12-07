@@ -141,6 +141,10 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	if frame != "" {
 		view(r, parse(frame), &seen)
 	}
+	// The rollout can still have a question open after its form has gone.
+	if s.Asking != nil && seen.SelectorRequestID != s.Asking.ID {
+		seen.OffScreen = s.Asking.ID
+	}
 	raw, err := json.Marshal(s)
 	if err != nil {
 		return seen, err
@@ -215,6 +219,8 @@ func bind(s *state, sc screen) string {
 		}
 		var matches bool
 		switch {
+		case sc.cut:
+			// Part of a path is not the path.
 		case sc.shell:
 			matches = c.Command != "" && proves(sc.commandRows, c.Command)
 		case len(sc.destinations) > 0:
@@ -238,11 +244,10 @@ func bind(s *state, sc screen) string {
 	return found[0].ID
 }
 
-// edits reports whether the patch c touches just the files shown.
+// edits reports whether the files shown are, one for one, those the patch c
+// touches.
 func edits(c call, shown []string) bool {
-	return len(c.Files) == len(shown) && !slices.ContainsFunc(shown, func(d string) bool {
-		return !slices.ContainsFunc(c.Files, func(f string) bool { return d == f || strings.HasSuffix(d, "/"+f) })
-	})
+	return slices.Equal(slices.Sorted(slices.Values(shown)), c.Files)
 }
 
 func fingerprint(sc screen) string {
