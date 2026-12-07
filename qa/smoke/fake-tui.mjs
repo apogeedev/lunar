@@ -80,14 +80,14 @@ function claudeQuestion() {
   show();
 }
 
-function claudePlan() {
+// `options` are the dialog's rows; `records` overrides what Enter records.
+function claudePlan(options = ["Yes, and auto-accept edits", "Yes, and manually approve edits", "Tell Claude what to change"], records) {
   const end = toolUse("ExitPlanMode", { plan: "## Steps\n\n1. Build" });
-  const options = ["Yes, and auto-accept edits", "Yes, and manually approve edits", "Tell Claude what to change"];
   let cursor = 0;
   const show = () => draw([rule, " Would you like to proceed?", "", ...numbered(options, cursor, "❯", " "), "", " Esc to cancel"]);
   onKey = (key) => {
     if (key === "Escape") return end("User rejected tool use", true);
-    if (key === "Enter") return end({ approved: options[cursor] });
+    if (key === "Enter") return records ? end(records, true) : end({ approved: options[cursor] });
     cursor = move(cursor, key, options.length);
     show();
   };
@@ -161,9 +161,12 @@ function codexSelection() {
 // ----
 
 const scenarios = {
-  question: claudeQuestion, plan: claudePlan,
+  question: claudeQuestion, plan: () => claudePlan(),
+  narrow: () => claudePlan(["Yes, and auto-accept edits", "Tell Claude what to change"]),
+  refused: () => claudePlan(undefined, "User rejected tool use"),
   other: () => codexQuestions(true), plain: () => codexQuestions(false), selection: codexSelection,
   conflict: () => codexQuestions(false, (answers) => ({ ...answers, q1: { answers: ["Red"] } })),
+  extra: () => codexQuestions(false, (answers) => ({ ...answers, unasked: { answers: ["Unknown"] } })),
   silent: () => codexQuestions(false, () => null),
 };
 

@@ -248,6 +248,8 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
       ...(payload.command ? [code(String(payload.command))] : []),
       ...(payload.type !== "plan" ? []
         : [payload.plan ? rich(payload.plan) : el("p", {}, "The plan text is unavailable.")]),
+      ...(payload.type === "plan" && payload.actions && !payload.actions.includes("approved")
+        ? [el("p", {}, "Lunar can’t approve from this dialog. To approve, use the runtime’s terminal.")] : []),
       rows.length ? el("ul", { class: "decision-choices" }, ...rows)
         : el("p", {}, "No choices were offered to Lunar. Answer it in the runtime’s terminal."));
     return { controls, lock: (locked) => { for (const control of controls) control.disabled = locked; } };

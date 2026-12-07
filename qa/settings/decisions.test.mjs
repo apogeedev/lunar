@@ -32,7 +32,10 @@ test("each kind of request has its own choices and answer", () => {
   assert.deepEqual(decisions("opencode", { type: "permission", options: list }).map((d) => d.answer), [{ outcome: "once" }, { outcome: "reject" }]);
   assert.deepEqual(decisions("claude", { type: "permission", options: [{ label: "Yes" }] })[0].answer, { outcome: "Yes" });
   assert.deepEqual(decisions("codex", { type: "selection", options: [{ label: "Fast" }] })[0].answer, { answers: [{ selected: ["Fast"] }] });
-  assert.deepEqual(decisions("claude", { type: "plan" }).map((d) => d.answer.outcome), ["approved", "declined"]);
+  const offered = (actions) => decisions("claude", { type: "plan", actions }).map((d) => d.answer.outcome);
+  assert.deepEqual(offered(["approved", "declined"]), ["approved", "declined"]);
+  assert.deepEqual(offered(["declined"]), ["declined"]);
+  assert.deepEqual(offered(undefined), []);
   assert.deepEqual(decisions("claude", { type: "permission" }), []);
 });
 
@@ -43,6 +46,7 @@ test("delivery and resolution never claim more than was confirmed", () => {
   assert.equal(heading("question", { outcome: "rejected" }), "Question · rejected");
   assert.equal(heading("question", { answers: [{ selected: ["B"] }] }), "Answered question");
   assert.equal(heading("plan", { outcome: "declined" }), "Plan declined");
+  assert.equal(heading("plan", { outcome: "declined", differs: true, error: "x" }), "Plan declined");
 });
 
 test("only one valid answer to every question confirms a question", () => {

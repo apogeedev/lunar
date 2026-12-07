@@ -336,6 +336,14 @@ func (r *recorder) answered(output any) {
 		r.add(runs.EventResolved, object{"id": asked.ID, "error": "The question was closed without an answer."})
 		return
 	}
+	// An answer map for other questions than those asked confirms none of them.
+	if len(got.Answers) != len(asked.Questions) || slices.ContainsFunc(asked.Questions, func(q question) bool {
+		_, ok := got.Answers[q.ID]
+		return !ok
+	}) {
+		r.add(runs.EventResolved, object{"id": asked.ID, "error": "The recorded answers are not for the questions asked."})
+		return
+	}
 	var answers []launch.Reply
 	for _, q := range asked.Questions {
 		reply := launch.Reply{Selected: []string{}}

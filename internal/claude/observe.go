@@ -300,14 +300,35 @@ func (o *observation) ask(c *call) {
 	case askTool:
 		o.emit("request:"+c.ID, runs.EventRequest, map[string]any{"id": c.ID, "type": "question", "questions": questions(c.Input)})
 	case planTool:
-		payload := map[string]any{"id": c.ID, "type": "plan", "title": "Claude is ready to leave plan mode"}
-		if plan := planText(c.Input); plan != "" {
-			payload["plan"] = plan
-		} else {
-			payload["title"] = "Claude is ready to leave plan mode. The plan text is unavailable."
-		}
-		o.emit("request:"+c.ID, runs.EventRequest, payload)
+		o.emit("request:"+c.ID, runs.EventRequest, planRequest(c))
 	}
+}
+
+func planRequest(c *call) map[string]any {
+	payload := map[string]any{"id": c.ID, "type": "plan", "title": "Claude is ready to leave plan mode"}
+	if plan := planText(c.Input); plan != "" {
+		payload["plan"] = plan
+	} else {
+		payload["title"] = "Claude is ready to leave plan mode. The plan text is unavailable."
+	}
+	return payload
+}
+
+// offerPlan records which decisions the plan dialog on screen takes: none can
+// be offered before it is seen.
+func (o *observation) offerPlan(c *call, options []string) {
+	// Escape declines whatever the dialog offers.
+	actions := []string{"declined"}
+	if planChoice(options) >= 0 {
+		actions = []string{"approved", "declined"}
+	}
+	if slices.Equal(actions, c.Shown) {
+		return
+	}
+	c.Shown = actions
+	payload := planRequest(c)
+	payload["actions"] = actions
+	o.emit("request:"+c.ID+":"+strings.Join(actions, ","), runs.EventRequest, payload)
 }
 
 // subject is the part of a tool's input that its permission dialog shows.
@@ -536,6 +557,7 @@ func (o *observation) owner(s screen) string {
 			return c.ID
 		case s.kind == choiceScreen && c.Name == planTool:
 			if isPlanDialog(s) {
+				o.offerPlan(c, labels(s))
 				return c.ID
 			}
 		}

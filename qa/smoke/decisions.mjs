@@ -344,6 +344,32 @@ try {
     seed("end", planning.id);
   }
 
+  step("Claude Code: a plan dialog with no approval Lunar can use");
+  const narrow = await native("claude", "narrow");
+  check("only declining is offered", await shows(form.getByText("Lunar can’t approve from this dialog"), 20000) &&
+    await shows(form.getByRole("button", { name: "Decline plan" })) && (await form.getByRole("button", { name: "Approve plan" }).count()) === 0);
+  const narrowId = await pending(narrow);
+  const untouched = narrow.keys();
+  const forced = await api(`/api/runs/${narrow.id}/requests/${narrowId}`, { outcome: "approved" });
+  check("a forced approval types nothing", Boolean(forced.error) && narrow.keys() === untouched && narrow.results().length === 0, JSON.stringify(forced));
+  // That attempt locks nothing: nothing was sent.
+  await page.reload();
+  sentPost = await decide(form.getByRole("button", { name: "Decline plan" }));
+  check("it can still be declined", addressed(sentPost, narrow, narrowId) && await shows(view.getByText("Plan declined")), JSON.stringify(sentPost));
+  seed("end", narrow.id);
+
+  step("Claude Code records a refusal for an approval");
+  const refused = await native("claude", "refused");
+  check("the plan shows", await shows(form.getByRole("button", { name: "Approve plan" }), 20000));
+  sentPost = await decide(form.getByRole("button", { name: "Approve plan" }));
+  check("the approval is not accepted", sentPost.status !== 200 && refused.results().length === 1, JSON.stringify(sentPost));
+  const both = async () => await shows(view.getByText("Plan declined", { exact: true })) &&
+    await shows(view.getByText("Your approval was not confirmed")) && (await view.getByText("Plan approved").count()) === 0;
+  check("the decline and the unconfirmed approval show", await both());
+  await page.reload();
+  check("and both survive reload", await both());
+  seed("end", refused.id);
+
   step("Codex questions that take notes alone on the first page");
   const noted = await native("codex", "other");
   check("the form shows", await shows(form.getByText("Which color?"), 20000));
@@ -401,6 +427,14 @@ try {
   check("nor after reload, with nothing checked", await shows(view.getByText("differ from those sent")) &&
     (await view.getByText("Answered question").count()) === 0 && (await view.locator(".chosen").count()) === 0);
   seed("end", conflicting.id);
+
+  step("Codex records an answer to a question never asked");
+  const unasked = await chooseBoth("extra");
+  check("which is not confirmed", await shows(view.getByText("Question · not confirmed")));
+  await page.reload();
+  check("nor after reload, with nothing checked", await shows(view.getByText("not for the questions asked")) &&
+    (await view.getByText("Answered question").count()) === 0 && (await view.locator(".chosen").count()) === 0);
+  seed("end", unasked.id);
 
   step("Codex records no result at all");
   const silent = await chooseBoth("silent");
@@ -489,11 +523,11 @@ try {
   seed("end", aliased);
 
   step("A late response to a replaced request");
-  const late = await seeded("Late card", [["request", { id: "old", type: "plan", plan: "Old plan" }]]);
+  const late = await seeded("Late card", [["request", { id: "old", type: "plan", actions: ["approved", "declined"], plan: "Old plan" }]]);
   await shows(form.getByText("Old plan"));
   let finishOld;
   hold = new Promise((done) => { finishOld = done; });
-  reply = { json: { run: { state: "ready" }, request: { id: "old", answer: "sending", payload: { id: "old", type: "plan", plan: "Old plan" } } } };
+  reply = { json: { run: { state: "ready" }, request: { id: "old", answer: "sending", payload: { id: "old", type: "plan", actions: ["approved", "declined"], plan: "Old plan" } } } };
   posts.length = 0;
   await form.getByRole("button", { name: "Approve plan" }).click();
   await until(() => posts.length === 1);
@@ -508,11 +542,11 @@ try {
   seed("end", late);
   hold = Promise.resolve();
 
-  const planned = await seeded("Plan card", [["request", { id: "pl", type: "plan", plan: "## Steps\n\n1. Build" }]]);
+  const planned = await seeded("Plan card", [["request", { id: "pl", type: "plan", actions: ["approved", "declined"], plan: "## Steps\n\n1. Build" }]]);
   check("the plan text shows", await shows(form.getByRole("heading", { name: "Steps" })));
   let release;
   hold = new Promise((done) => { release = done; });
-  reply = { json: { run: { state: "ready" }, request: { id: "pl", answer: "sending", payload: { id: "pl", type: "plan", plan: "## Steps" } } } };
+  reply = { json: { run: { state: "ready" }, request: { id: "pl", answer: "sending", payload: { id: "pl", type: "plan", actions: ["approved", "declined"], plan: "## Steps" } } } };
   posts.length = 0;
   const approve = form.getByRole("button", { name: "Approve plan" });
   await approve.dblclick({ force: true });
@@ -525,7 +559,7 @@ try {
   await page.unroute("**/interaction");
   seed("append", planned, [["resolved", { id: "pl", outcome: "approved" }]]);
   check("acceptance shows the plan approved", await shows(view.getByText("Plan approved")));
-  seed("append", planned, [["request", { id: "pl2", type: "plan" }]]);
+  seed("append", planned, [["request", { id: "pl2", type: "plan", actions: ["approved", "declined"] }]]);
   check("missing plan text is said", await shows(form.getByText("The plan text is unavailable.")));
   seed("append", planned, [["resolved", { id: "pl2", outcome: "declined" }]]);
   check("a declined plan is recorded", await shows(view.getByText("Plan declined")));

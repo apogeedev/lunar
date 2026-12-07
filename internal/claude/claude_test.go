@@ -472,7 +472,7 @@ func TestPlanAndInterrupt(t *testing.T) {
 		if seen := r.observe(planDialog); seen.SelectorRequestID != "e1" {
 			t.Fatalf("%+v", seen)
 		}
-		if q := r.of(runs.EventRequest); len(q) != 1 || !strings.Contains(q[0], want) {
+		if q := r.of(runs.EventRequest); len(q) != 2 || !strings.Contains(q[1], want) {
 			t.Errorf("%q", q)
 		}
 		r.result("e1", "Error: it failed late", true)
@@ -1127,5 +1127,40 @@ func TestClosedAfterAnAnswerIsUnconfirmed(t *testing.T) {
 	const answered = `{"id":"q","outcome":"answered"}`
 	if got := string(a.Check(launch.Answer{}, json.RawMessage(answered))); got != answered {
 		t.Fatal(got)
+	}
+}
+
+// A plan recorded the other way keeps what Claude Code did and says that what
+// was sent is unconfirmed.
+func TestPlanDecidedOtherwiseThanSent(t *testing.T) {
+	a := &Adapter{}
+	const declined = `{"id":"p","outcome":"declined"}`
+	got := string(a.Check(launch.Answer{Outcome: "approved"}, json.RawMessage(declined)))
+	for _, want := range []string{`"outcome":"declined"`, `"differs":true`, "Your approval was not confirmed"} {
+		if !strings.Contains(got, want) {
+			t.Error(got)
+		}
+	}
+	if got := string(a.Check(launch.Answer{Outcome: "declined"}, json.RawMessage(declined))); got != declined {
+		t.Error(got)
+	}
+}
+
+func TestPlanActionsFollowTheDialog(t *testing.T) {
+	for frame, want := range map[string]string{
+		planDialog: `"actions":["approved","declined"]`,
+		strings.Replace(planDialog, "manually approve edits", "auto-accept edits", 1): `"actions":["declined"]`,
+	} {
+		r := newRig(t)
+		r.use("e1", planTool, map[string]string{"plan": "p"})
+		r.observe("")
+		if q := r.of(runs.EventRequest); len(q) != 1 || strings.Contains(q[0], "actions") {
+			t.Fatalf("offered before the dialog is seen: %q", q)
+		}
+		r.observe(frame)
+		r.observe(frame)
+		if q := r.of(runs.EventRequest); len(q) == 0 || !strings.Contains(q[len(q)-1], want) {
+			t.Errorf("%q", q)
+		}
 	}
 }

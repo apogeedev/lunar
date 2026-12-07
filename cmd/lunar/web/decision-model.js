@@ -48,10 +48,12 @@ export function answered(spec, entry) {
 // the answer it sends. None is made up for a request that lists none.
 export function decisions(runtime, request) {
   if (request.type === "plan") {
+    // Claude Code says which of these its dialog takes, once it has been seen.
+    const actions = request.actions ?? (runtime === "claude" ? [] : ["approved", "declined"]);
     return [
       { label: "Approve plan", answer: { outcome: "approved" } },
       { label: "Decline plan", answer: { outcome: "declined" } },
-    ];
+    ].filter((decision) => actions.includes(decision.answer.outcome));
   }
   return (request.options ?? []).map((option) => ({
     label: String(option.label ?? option),
@@ -124,7 +126,8 @@ export function unconfirmed(runtime, request, resolved) {
 // The heading of a request that has been resolved.
 export function resolvedHeading(runtime, request, resolved) {
   const heading = HEADINGS[request.type] ?? HEADINGS.selection;
-  if (unconfirmed(runtime, request, resolved)) return `${heading} · not confirmed`;
+  // A plan decided otherwise than was sent still shows what the runtime did.
+  if (unconfirmed(runtime, request, resolved) && !resolved.differs) return `${heading} · not confirmed`;
   if (confirmedAnswers(runtime, request, resolved)) return "Answered question";
   if (request.type === "plan" && resolved.outcome === "approved") return "Plan approved";
   if (request.type === "plan" && resolved.outcome === "declined") return "Plan declined";
