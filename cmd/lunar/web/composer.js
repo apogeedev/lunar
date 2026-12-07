@@ -3,19 +3,23 @@
 // so nothing here can reach a later run of the same card.
 import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from "./adapter.js";
 import { button, el } from "./dom.js";
-import { accepted, attemptFor, canQueue, emptyDraft, escapeAction, isEmpty, reconcile, restore, turnActive } from "./followup.js";
+import {
+  accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, isEmpty, maySend,
+  reconcile, refused, turnActive,
+} from "./followup.js";
 
 const LIVE_MS = 1000;
 const ENDED_MS = 5000;
 
-// Drafts outlive the view and the page. They are keyed by run, apart from any
-// launch prompt, so another run of the card starts blank.
+// Drafts outlive the view and a reload. They belong to this tab, so tabs never
+// overwrite each other, and are keyed by run, apart from any launch prompt, so
+// another run of the card starts blank.
 const memory = new Map(); // for when storage is unavailable
 const key = (run) => `lunar.followup.${run}`;
 
 function loadDraft(run) {
   try {
-    const stored = localStorage.getItem(key(run));
+    const stored = sessionStorage.getItem(key(run));
     if (stored) return { ...emptyDraft, ...JSON.parse(stored) };
     if (!memory.has(run)) return emptyDraft;
   } catch (error) {
@@ -27,8 +31,8 @@ function loadDraft(run) {
 function saveDraft(run, draft) {
   memory.delete(run);
   try {
-    if (isEmpty(draft)) localStorage.removeItem(key(run));
-    else localStorage.setItem(key(run), JSON.stringify(draft));
+    if (isEmpty(draft)) sessionStorage.removeItem(key(run));
+    else sessionStorage.setItem(key(run), JSON.stringify(draft));
   } catch (error) {
     console.warn(error);
     memory.set(run, draft);
@@ -37,8 +41,7 @@ function saveDraft(run, draft) {
 
 const change = (run, edit) => saveDraft(run, edit(loadDraft(run)));
 
-// A failure that says the request was refused, rather than leaving its fate open.
-const refused = (error) => error.status >= 400 && error.status < 500;
+const CANCEL_UNCONFIRMED = "Couldn’t confirm the cancel. Lunar will keep trying, and the text returns here once it succeeds.";
 
 const SEND_REFUSED = {
   stale: "The agent’s request changed before this arrived. Check it, then send again.",
@@ -65,8 +68,11 @@ export function composer(first, { activity, ended }) {
   const end = button("End session", { class: "end-session" }, () => confirmEnd());
   const slots = el("div", { class: "inputs" });
   const notice = el("p", { class: "notice", role: "status" });
-  const unconfirmed = el("p", { class: "notice unconfirmed", hidden: "" },
-    "Lunar didn’t confirm your last send. Sending the same text again won’t deliver it twice.");
+  const retry = button("Retry send", { class: "retry-send" }, () => resend());
+  const attempted = el("span", { class: "typed" });
+  const unconfirmed = el("div", { class: "input-slot unknown unconfirmed", hidden: "" },
+    el("p", {}, "Lunar didn’t confirm this send. Retry it before sending anything else; it won’t be delivered twice."),
+    el("p", {}, attempted), retry);
   const form = el("div", { class: "composer-row" }, input, el("div", { class: "composer-actions" }, send, stop));
   const hint = el("p", { class: "hint" }, "Enter sends · Shift+Enter adds a line · Esc takes back a queued message, then stops the turn");
   const root = el("div", { class: "composer" }, slots, unconfirmed, notice, form, hint);
@@ -84,7 +90,8 @@ export function composer(first, { activity, ended }) {
       input.value = draft.text;
       resize();
     }
-    unconfirmed.hidden = over || busy || !draft.attempt;
+    unconfirmed.hidden = over || !draft.attempt;
+    attempted.textContent = draft.attempt?.text ?? "";
   }
 
   function controls() {
@@ -92,7 +99,8 @@ export function composer(first, { activity, ended }) {
     const queued = view?.queue?.state === "queued";
     const waits = queued || activity() !== "idle";
     send.textContent = queued ? "Replace queued" : waits ? "Queue" : "Send";
-    send.disabled = busy || !canQueue(view) || !input.value.trim();
+    send.disabled = busy || !canQueue(view) || !input.value.trim() || !maySend(loadDraft(id), input.value);
+    retry.disabled = busy || !canQueue(view);
     stop.hidden = !turnActive(run, activity());
     stop.disabled = busy || !view;
     for (const node of slots.querySelectorAll("button")) node.disabled = busy;
@@ -134,7 +142,8 @@ export function composer(first, { activity, ended }) {
       // What was never sent stays readable after the run has gone.
       if (draft?.text) {
         nodes.push(el("div", { class: "input-slot", "data-slot": "draft" },
-          el("p", {}, el("strong", {}, "Unsent draft"), " · Not delivered"), el("p", { class: "typed" }, draft.text)));
+          el("p", {}, el("strong", {}, "Unsent draft"), draft.attempt?.text === draft.text ? " · Delivery unconfirmed" : " · Not delivered"),
+          el("p", { class: "typed" }, draft.text)));
       }
       slots.replaceChildren(...nodes);
       if (held && !over) input.focus();
@@ -163,6 +172,7 @@ export function composer(first, { activity, ended }) {
     if (closed) return;
     if (!busy) {
       try {
+        for (const cancel of loadDraft(id).cancels) await settle(cancel);
         await read();
       } catch (error) {
         console.warn(error);
@@ -191,54 +201,71 @@ export function composer(first, { activity, ended }) {
     draw();
   }
 
+  // Sends `attempt`, which stays in the draft until Lunar says what became of it.
+  async function deliver(attempt) {
+    try {
+      const next = await sendFollowUp(id, attempt);
+      change(id, (draft) => accepted(draft, attempt.id));
+      view = next;
+    } catch (error) {
+      console.warn(error);
+      if (!refused(error)) return; // the draft keeps the attempt, and says so
+      change(id, (draft) => ({ ...draft, attempt: null }));
+      say(SEND_REFUSED[error.code] ?? "Lunar refused that message. Your text is kept.");
+    }
+  }
+
   function submit() {
     const text = input.value;
-    if (!text.trim() || !canQueue(view)) return;
+    if (!text.trim() || !canQueue(view) || !maySend(loadDraft(id), text)) return;
     const replaces = view.queue?.state === "queued" ? view.queue.id : "";
     const request = view.request?.id ?? "";
     act(async () => {
-      const attempt = attemptFor(loadDraft(id), text, () => crypto.randomUUID());
+      const attempt = attemptFor(loadDraft(id), { text, replaces, request }, () => crypto.randomUUID());
       change(id, (draft) => ({ ...draft, text, attempt }));
-      try {
-        const next = await sendFollowUp(id, { id: attempt.id, replaces, request, text });
-        change(id, (draft) => accepted(draft, attempt.id));
-        view = next;
-      } catch (error) {
-        console.warn(error);
-        if (!refused(error)) return; // the draft keeps the attempt, and says so
-        change(id, (draft) => ({ ...draft, attempt: null }));
-        say(SEND_REFUSED[error.code] ?? "Lunar refused that message. Your text is kept.");
-      }
+      await deliver(attempt);
     });
+  }
+
+  function resend() {
+    const { attempt } = loadDraft(id);
+    if (attempt && canQueue(view)) act(() => deliver(attempt));
+  }
+
+  // Asks for a withdrawal whose text is to come back. It is safe to repeat, and
+  // stays in the draft until answered.
+  async function settle(cancel) {
+    try {
+      const item = await cancelInput(id, cancel.input, cancel.op);
+      writes++;
+      change(id, (draft) => cancelled(draft, cancel.op, item.text));
+      if (notice.textContent === CANCEL_UNCONFIRMED) say("");
+    } catch (error) {
+      console.warn(error);
+      if (!refused(error)) {
+        say(CANCEL_UNCONFIRMED);
+        return;
+      }
+      change(id, (draft) => cancelled(draft, cancel.op));
+      say("That message was already sent or taken back elsewhere, so it wasn’t returned here.");
+    }
   }
 
   // Takes a queued or unresolved input out of its slot; `keep` returns its text
   // to the composer.
   async function cancel(inputID, keep) {
-    // Read first: another tab may have taken it, and its text must not come back
-    // here as well.
-    const now = await loadInteraction(id);
-    apply(now);
-    const there = [now.kickoff, now.queue].some((item) =>
-      item?.id === inputID && ["queued", "unknown", "failed"].includes(item.state));
-    if (!there) {
-      say("That message changed elsewhere, so nothing was cancelled.");
+    if (!keep) {
+      try {
+        await cancelInput(id, inputID, crypto.randomUUID());
+      } catch (error) {
+        if (!refused(error)) throw error;
+        say("That message changed elsewhere, so nothing was dismissed.");
+      }
       return;
     }
-    if (keep) change(id, (draft) => ({ ...draft, cancelling: inputID }));
-    try {
-      const item = await cancelInput(id, inputID);
-      change(id, (draft) => draft.cancelling !== inputID ? draft
-        : { ...draft, cancelling: null, text: restore(draft.text, item.text) });
-    } catch (error) {
-      console.warn(error);
-      if (refused(error)) {
-        change(id, (draft) => ({ ...draft, cancelling: null }));
-        say("That message is already on its way, so it couldn’t be cancelled.");
-      } else {
-        say("Couldn’t confirm the cancel. The text returns here once the message is cancelled.");
-      }
-    }
+    const wanted = cancelFor(loadDraft(id), inputID, () => crypto.randomUUID());
+    change(id, (draft) => cancelling(draft, wanted));
+    await settle(wanted);
   }
 
   function withdraw(inputID, keep) {

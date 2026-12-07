@@ -92,9 +92,11 @@ export async function sendFollowUp(run, input) {
   return (await session(`${runPath(run)}/queue`, jsonAs("PUT", input))).json();
 }
 
-// Withdraws a queued or unresolved input and resolves to it.
-export async function cancelInput(run, input) {
-  return (await session(`${runPath(run)}/inputs/${encodeURIComponent(input)}`, bounded({ method: "DELETE" }))).json();
+// Withdraws a queued or unresolved input and resolves to it. Repeating the same
+// `op` resolves to it again; another one is refused.
+export async function cancelInput(run, input, op) {
+  const path = `${runPath(run)}/inputs/${encodeURIComponent(input)}?op=${encodeURIComponent(op)}`;
+  return (await session(path, bounded({ method: "DELETE" }))).json();
 }
 
 // Stops the turn in progress; `request` is the outstanding request seen, or "".

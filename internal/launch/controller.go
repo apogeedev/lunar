@@ -703,10 +703,11 @@ func (c *Controller) Send(ctx context.Context, runID string, in Input) error {
 	return nil
 }
 
-// Cancel withdraws a queued or unresolved input and returns it.
-func (c *Controller) Cancel(ctx context.Context, runID, inputID string) (runs.Input, error) {
+// Cancel withdraws a queued or unresolved input and returns it. op identifies
+// the withdrawal across retries.
+func (c *Controller) Cancel(ctx context.Context, runID, inputID, op string) (runs.Input, error) {
 	defer c.lock(runID)()
-	return c.runs.CancelInput(ctx, runID, inputID)
+	return c.runs.CancelInput(ctx, runID, inputID, op)
 }
 
 // Interrupt stops the turn in progress. requestID is the outstanding request the

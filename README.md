@@ -68,7 +68,7 @@ a run ends, its transcript stays readable from the card's details.
 In a live conversation you can send a follow-up, or queue one while the agent is
 busy; Lunar delivers it once the agent is idle, even with the browser closed.
 Escape takes a queued message back, then stops the turn. End session stops that
-run's process only.
+run's process only. An unsent draft stays with its browser tab.
 A card stays held while its agent process is still running, even without its
 tmux pane. Ending the run stops the process, forcibly if it must.
 

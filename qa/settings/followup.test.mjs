@@ -1,13 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { accepted, attemptFor, canQueue, emptyDraft, escapeAction, reconcile, restore } from "../../cmd/lunar/web/followup.js";
+import { accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, maySend, reconcile, refused, restore } from "../../cmd/lunar/web/followup.js";
 
 const draft = (more) => ({ ...emptyDraft, ...more });
 const attempt = { id: "a", text: "hello" };
 
-test("an unconfirmed send keeps its id while the text is unchanged", () => {
-  assert.equal(attemptFor(draft({ attempt }), "hello", () => "b").id, "a");
-  assert.equal(attemptFor(draft({ attempt }), "hello!", () => "b").id, "b");
+test("an unconfirmed send blocks any other until it is resolved", () => {
+  const open = draft({ attempt });
+  assert.equal(maySend(open, "hello!"), false);
+  assert.equal(maySend(open, "hello"), true);
+  assert.equal(attemptFor(open, { text: "hello" }, () => "b"), attempt);
+  assert.equal(attemptFor(emptyDraft, { text: "x" }, () => "b").id, "b");
+  assert.equal(refused({ status: 409 }), true);
+  for (const status of [undefined, 403, 500, 503]) assert.equal(refused({ status }), false);
 });
 
 test("a send that Lunar holds is cleared, keeping what was typed since", () => {
@@ -18,13 +23,15 @@ test("a send that Lunar holds is cleared, keeping what was typed since", () => {
   assert.equal(reconcile(other, { queue: { id: "z", state: "queued" } }), other);
 });
 
-test("a lost cancel returns the text once the input is cancelled", () => {
-  const waiting = draft({ cancelling: "q" });
-  const slot = (state) => ({ queue: { id: "q", state, text: "take me back" } });
-  assert.equal(reconcile(waiting, slot("queued")), waiting);
-  assert.deepEqual(reconcile(waiting, slot("cancelled")), draft({ text: "take me back" }));
-  assert.deepEqual(reconcile(waiting, slot("delivered")), emptyDraft);
-  assert.equal(reconcile(waiting, slot("unknown")).cancelling, "q");
+test("each withdrawal is kept until answered, and answered once", () => {
+  const first = cancelFor(emptyDraft, "q", () => "op1");
+  let waiting = cancelling(emptyDraft, first);
+  assert.equal(cancelFor(waiting, "q", () => "op2"), first);
+  waiting = cancelling(waiting, cancelFor(waiting, "r", () => "op2"));
+  const back = cancelled(waiting, "op1", "take me back");
+  assert.deepEqual(back, draft({ text: "take me back", cancels: [{ input: "r", op: "op2" }] }));
+  assert.equal(cancelled(back, "op1", "take me back"), back);
+  assert.deepEqual(cancelled(back, "op2"), draft({ text: "take me back" }));
 });
 
 test("restored text goes ahead of newer typing, once", () => {

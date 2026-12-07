@@ -1,16 +1,37 @@
 // The rules of the follow-up composer, without a page.
 //
-// A draft belongs to one run: { text, attempt, cancelling }. `attempt` is a send
-// that was not confirmed, { id, text }: sending the same text again repeats its
-// id, which Lunar accepts once. `cancelling` is the id of an input this page
-// asked to withdraw and has not yet got back.
+// A draft belongs to one run in one tab: { text, attempt, cancels }. `attempt`
+// is a send that was not confirmed, { id, text, replaces, request }: until its
+// fate is known only that request may be repeated, which Lunar accepts once.
+// `cancels` are the withdrawals, { input, op }, whose text has not come back yet;
+// repeating one returns the same answer.
 
-export const emptyDraft = { text: "", attempt: null, cancelling: null };
+export const emptyDraft = { text: "", attempt: null, cancels: [] };
 
-export const isEmpty = (draft) => !draft.text && !draft.attempt && !draft.cancelling;
+export const isEmpty = (draft) => !draft.text && !draft.attempt && !draft.cancels.length;
 
-export const attemptFor = (draft, text, newID) =>
-  draft.attempt?.text === text ? draft.attempt : { id: newID(), text };
+// Whether `text` may be sent: not while another message's fate is open.
+export const maySend = (draft, text) => !draft.attempt || draft.attempt.text === text;
+
+export const attemptFor = (draft, request, newID) => draft.attempt ?? { id: newID(), ...request };
+
+// A refusal that proves Lunar does not hold what was asked; other failures leave
+// its fate open.
+export const refused = (error) => [400, 404, 409].includes(error.status);
+
+export const cancelFor = (draft, input, newID) =>
+  draft.cancels.find((cancel) => cancel.input === input) ?? { input, op: newID() };
+
+export const cancelling = (draft, cancel) =>
+  draft.cancels.some(({ op }) => op === cancel.op) ? draft : { ...draft, cancels: [...draft.cancels, cancel] };
+
+// Settles a withdrawal, taking back `text` if it succeeded. Only the first answer
+// to an operation counts.
+export function cancelled(draft, op, text) {
+  const cancels = draft.cancels.filter((cancel) => cancel.op !== op);
+  if (cancels.length === draft.cancels.length) return draft;
+  return { ...draft, cancels, text: text === undefined ? draft.text : restore(draft.text, text) };
+}
 
 // Puts withdrawn text back, ahead of anything typed since.
 export const restore = (typed, withdrawn) =>
@@ -22,19 +43,9 @@ export function accepted(draft, id) {
   return { ...draft, attempt: null, text: draft.text === draft.attempt.text ? "" : draft.text };
 }
 
-// Brings a draft up to what the run's interaction view shows, which settles
-// requests whose answers were lost.
-export function reconcile(draft, view) {
-  const slot = view.queue;
-  let next = slot ? accepted(draft, slot.id) : draft;
-  for (const input of [view.kickoff, slot]) {
-    if (!input || input.id !== next.cancelling || input.state === "queued") continue;
-    if (input.state === "cancelled") next = { ...next, text: restore(next.text, input.text) };
-    // An unresolved input is still there to be withdrawn.
-    if (input.state !== "unknown" && input.state !== "failed") next = { ...next, cancelling: null };
-  }
-  return next;
-}
+// Brings a draft up to what the run's interaction view shows, which may settle
+// a send whose answer was lost.
+export const reconcile = (draft, view) => view.queue ? accepted(draft, view.queue.id) : draft;
 
 const unresolved = (input) => input?.state === "unknown" || input?.state === "failed";
 

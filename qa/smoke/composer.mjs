@@ -136,7 +136,40 @@ try {
   check("a failed send keeps the text and says so", await until(() => doubt.isVisible()) && (await box.inputValue()) === "keep me");
   await page.reload();
   check("across a reload", await value("keep me") && await until(() => doubt.isVisible()));
+  await box.fill("something else");
+  check("and blocks sending anything else", await send.isDisabled());
   await page.unroute("**/queue");
+  await page.locator(".retry-send").click();
+  check("until it is retried", await queuedText("keep me") && await until(() => doubt.isHidden()) && (await box.inputValue()) === "something else");
+  await box.fill("");
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  await value("keep me");
+
+  step("An unconfirmed send that was delivered is not queued again");
+  const ids = [];
+  await page.route("**/interaction", (route) => route.abort());
+  await page.route("**/queue", async (route) => {
+    ids.push(route.request().postDataJSON().id);
+    await route.fetch();
+    await route.abort();
+  });
+  await type("only once");
+  await box.press("Enter");
+  await until(() => doubt.isVisible());
+  // Delivered, as far as the slot goes: it is free again.
+  await page.evaluate(async ([run, id]) => {
+    const { cancelInput } = await import("/adapter.js");
+    await cancelInput(run, id, "stand-in");
+  }, [one, ids[0]]);
+  await box.fill("a different one");
+  await box.press("Enter");
+  await box.fill("only once");
+  await page.unroute("**/queue");
+  page.on("request", (r) => { if (r.method() === "PUT") ids.push(r.postDataJSON().id); });
+  await box.press("Enter");
+  const settled = await until(() => doubt.isHidden());
+  await page.unroute("**/interaction");
+  check("the retry keeps its id and queues nothing", settled && ids.length === 2 && ids[0] === ids[1] && (await view(one)).queue.state === "cancelled");
 
   step("A lost acknowledgment");
   const puts = [];
@@ -155,10 +188,24 @@ try {
   await queued.getByRole("button", { name: "Cancel and edit" }).click();
   check("a failed cancel leaves it queued", await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel")) && await queuedText("arrived once") && (await box.inputValue()) === "");
   await page.unroute("**/inputs/*");
+  check("and is retried", await value("arrived once") && await noQueue());
+
+  await box.press("Enter");
+  await queuedText("arrived once");
   await page.route("**/inputs/*", async (route) => { await route.fetch(); await route.abort(); });
   await queued.getByRole("button", { name: "Cancel and edit" }).click();
-  check("a lost cancel still returns the text", await value("arrived once") && await noQueue());
+  await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
+  // Another tab fills the freed slot before this one hears back.
+  await page.evaluate(async (run) => {
+    const { sendFollowUp } = await import("/adapter.js");
+    await sendFollowUp(run, { id: "elsewhere", replaces: "", request: "", text: "someone else's" });
+  }, one);
+  await page.reload();
   await page.unroute("**/inputs/*");
+  check("a lost cancel returns the text after the slot is reused", await value("arrived once") && await queuedText("someone else's"));
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  await value("someone else's\n\narrived once");
+  await box.fill("");
 
   step("Two tabs");
   const other = await open(first);
@@ -167,6 +214,31 @@ try {
   await queuedText("from tab one");
   const theirs = other.locator('.input-slot[data-slot="queue"] .typed');
   check("both see the one queued message", await until(async () => (await theirs.count()) === 1 && (await theirs.textContent()) === "from tab one"));
+  const theirBox = other.locator(".composer textarea");
+  await box.fill("tab one's draft");
+  await theirBox.fill("tab two's draft");
+  await page.waitForTimeout(2500);
+  check("each tab keeps its own draft", (await box.inputValue()) === "tab one's draft" && (await theirBox.inputValue()) === "tab two's draft");
+  await theirBox.fill("");
+  await box.fill("");
+
+  // Both withdraw at once: the DELETEs are held until both have been asked for.
+  const held = [];
+  for (const tab of [page, other]) await tab.route("**/inputs/*", (route) => { held.push(route); });
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  await other.getByRole("button", { name: "Cancel and edit" }).click();
+  await until(() => held.length === 2);
+  for (const route of held) await route.continue();
+  for (const tab of [page, other]) await tab.unroute("**/inputs/*");
+  await until(async () => (await box.inputValue()) + (await theirBox.inputValue()) !== "");
+  await page.waitForTimeout(1500);
+  check("only one tab takes the text back", (await box.inputValue()) + (await theirBox.inputValue()) === "from tab one");
+  await theirBox.fill("");
+  await type("from tab one");
+  await box.press("Enter");
+  await queuedText("from tab one");
+  await until(async () => (await theirs.count()) === 1);
+
   // The second tab stops hearing about changes, then acts on what it last saw.
   await other.route("**/interaction", (route) => route.abort());
   await queued.getByRole("button", { name: "Cancel and edit" }).click();
@@ -196,7 +268,7 @@ try {
     if (state) json.queue = { id: "lost", state, text: "did it arrive?" };
     await route.fulfill({ json });
   });
-  await page.route("**/inputs/lost", async (route) => {
+  await page.route("**/inputs/lost*", async (route) => {
     dismissed.push(route.request().method());
     state = "";
     await route.fulfill({ json: { id: "lost", state: "cancelled", text: "did it arrive?" } });
@@ -206,7 +278,7 @@ try {
   await queued.getByRole("button", { name: "Move to composer" }).click();
   check("it moves back on request", await value("did it arrive?\n\ndraft for one") && dismissed.join() === "DELETE");
   await page.unroute("**/interaction");
-  await page.unroute("**/inputs/lost");
+  await page.unroute("**/inputs/lost*");
 
   step("End session");
   await queuedText("tab one again");

@@ -92,9 +92,9 @@ func registerInteraction(mux *http.ServeMux, app appSession, control *launch.Con
 		view(w, r.Context(), r.PathValue("run"))
 	}))
 	// Withdraws a queued input, or dismisses an unresolved one, returning its
-	// text for the composer.
+	// text for the composer. The op parameter makes a retry safe.
 	mux.HandleFunc("DELETE /api/runs/{run}/inputs/{input}", app.guarded(func(w http.ResponseWriter, r *http.Request) {
-		in, err := control.Cancel(r.Context(), r.PathValue("run"), r.PathValue("input"))
+		in, err := control.Cancel(r.Context(), r.PathValue("run"), r.PathValue("input"), r.URL.Query().Get("op"))
 		if err != nil {
 			writeError(w, err)
 			return

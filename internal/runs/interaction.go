@@ -43,6 +43,13 @@ CREATE TABLE IF NOT EXISTS queued_ids(
 	text TEXT NOT NULL,
 	PRIMARY KEY(run_id, id)
 );
+CREATE TABLE IF NOT EXISTS withdrawals(
+	run_id TEXT NOT NULL REFERENCES runs(id),
+	input_id TEXT NOT NULL,
+	op TEXT NOT NULL,
+	text TEXT NOT NULL,
+	PRIMARY KEY(run_id, input_id)
+);
 CREATE TABLE IF NOT EXISTS answers(
 	run_id TEXT NOT NULL REFERENCES runs(id),
 	request_id TEXT NOT NULL,
@@ -244,16 +251,46 @@ func (m *Manager) PutQueued(ctx context.Context, runID, id, replaces, text strin
 }
 
 // CancelInput withdraws a queued input, or dismisses a failed or unknown one,
-// and returns it. One that is being sent or was delivered is ErrConflict.
-func (m *Manager) CancelInput(ctx context.Context, runID, id string) (Input, error) {
-	var in Input
-	err := m.store.db.QueryRowContext(ctx, `UPDATE inputs SET state = ?, error = ''
-		WHERE run_id = ? AND id = ? AND state IN (?, ?, ?, ?) RETURNING id, text, state`,
-		Cancelled, runID, id, Queued, Failed, Unknown, Cancelled).Scan(&in.ID, &in.Text, &in.State)
+// and returns it. op names the caller's withdrawal: repeating it returns the same
+// result, even after the slot is reused, so a lost answer can be asked for again.
+// Any other op on that input, and one that is being sent or was delivered, is
+// ErrConflict, so that only one caller takes the text back.
+func (m *Manager) CancelInput(ctx context.Context, runID, id, op string) (Input, error) {
+	in := Input{ID: id, State: Cancelled}
+	if op == "" {
+		return in, ErrInvalid
+	}
+	tx, err := m.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return in, fmt.Errorf("cancel input: %w", err)
+	}
+	defer tx.Rollback()
+	var took string
+	err = tx.QueryRowContext(ctx, `SELECT op, text FROM withdrawals WHERE run_id = ? AND input_id = ?`, runID, id).
+		Scan(&took, &in.Text)
+	if err == nil {
+		if took != op {
+			return Input{}, ErrConflict
+		}
+		return in, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return in, fmt.Errorf("cancel input: %w", err)
+	}
+	err = tx.QueryRowContext(ctx, `UPDATE inputs SET state = ?, error = ''
+		WHERE run_id = ? AND id = ? AND state IN (?, ?, ?) RETURNING text`,
+		Cancelled, runID, id, Queued, Failed, Unknown).Scan(&in.Text)
 	if errors.Is(err, sql.ErrNoRows) {
 		return in, ErrConflict
 	}
-	return in, err
+	if err != nil {
+		return in, fmt.Errorf("cancel input: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO withdrawals (run_id, input_id, op, text) VALUES (?, ?, ?, ?)`,
+		runID, id, op, in.Text); err != nil {
+		return in, fmt.Errorf("cancel input: %w", err)
+	}
+	return in, tx.Commit()
 }
 
 // ClaimInput marks a queued input as being sent, reporting true to one caller.

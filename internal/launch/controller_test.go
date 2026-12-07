@@ -515,11 +515,25 @@ func TestQueue(t *testing.T) {
 	if err := send("b", "a"); err != nil {
 		t.Fatal(err)
 	}
-	if in, err := f.c.Cancel(ctx, run.ID, "b"); err != nil || in.Text != "text b" {
+	if in, err := f.c.Cancel(ctx, run.ID, "b", "op"); err != nil || in.Text != "text b" {
 		t.Fatalf("cancel = %+v, %v", in, err)
 	}
-	if _, err := f.c.Cancel(ctx, run.ID, "a"); !errors.Is(err, runs.ErrConflict) {
+	if _, err := f.c.Cancel(ctx, run.ID, "a", "op"); !errors.Is(err, runs.ErrConflict) {
 		t.Fatalf("cancel of a replaced item: %v", err)
+	}
+	// A second withdrawal cannot take the same text, while the first can ask
+	// again, even once the slot holds something else.
+	if _, err := f.c.Cancel(ctx, run.ID, "b", "other"); !errors.Is(err, runs.ErrConflict) {
+		t.Fatalf("second withdrawal: %v", err)
+	}
+	if err := send("x", ""); err != nil {
+		t.Fatal(err)
+	}
+	if in, err := f.c.Cancel(ctx, run.ID, "b", "op"); err != nil || in.Text != "text b" {
+		t.Fatalf("repeated cancel = %+v, %v", in, err)
+	}
+	if _, err := f.c.Cancel(ctx, run.ID, "x", "op"); err != nil {
+		t.Fatal(err)
 	}
 	if err := f.c.Interrupt(ctx, run.ID, ""); err != nil {
 		t.Fatal(err)
@@ -958,7 +972,7 @@ func TestLateAcknowledgmentDoesNotDeliverAnotherSend(t *testing.T) {
 	}
 	send("a", "")
 	f.until(run.ID, "gave up on a", queued(runs.Unknown))
-	if _, err := f.c.Cancel(ctx, run.ID, "a"); err != nil {
+	if _, err := f.c.Cancel(ctx, run.ID, "a", "op"); err != nil {
 		t.Fatal(err)
 	}
 	f.ack = time.Minute
@@ -1088,7 +1102,7 @@ func TestDismissedSendNeedsAFreshIdle(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.until(run.ID, "gave up on a", func(v View) bool { return v.Queue.State == runs.Unknown })
-	if _, err := f.c.Cancel(ctx, run.ID, "a"); err != nil {
+	if _, err := f.c.Cancel(ctx, run.ID, "a", "op"); err != nil {
 		t.Fatal(err)
 	}
 	f.restart()
