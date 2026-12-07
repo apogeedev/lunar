@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -910,4 +911,101 @@ func TestFailedAcknowledgmentWriteHoldsTheQueue(t *testing.T) {
 	}
 	f.idle(run.ID)
 	f.until(run.ID, "sent the follow-up", func(v View) bool { return v.Queue.State == runs.Sending })
+}
+
+// A runtime that acknowledges by text alone cannot say which of two equal sends
+// it means, so the newer one stays unconfirmed.
+func TestLateAcknowledgmentDoesNotDeliverAnotherSend(t *testing.T) {
+	f := newFixture(t, "noack")
+	ctx := context.Background()
+	f.ack = 300 * time.Millisecond
+	f.restart()
+	run := f.launch()
+	acknowledge := func(key, text string) {
+		appendLine(filepath.Join(f.adapter.dir, "record"), fakeRecord{Key: key, Kind: "message",
+			Payload: json.RawMessage(`{"id":"` + key + `","role":"user"}`), Accepts: text})
+	}
+	f.until(run.ID, "sent", func(v View) bool { return v.Kickoff.State != runs.Queued })
+	acknowledge("kickoff", f.view(run.ID).Kickoff.Wire)
+	f.idle(run.ID)
+	f.until(run.ID, "delivered", delivered)
+	queued := func(state runs.Delivery) func(View) bool {
+		return func(v View) bool { return v.Queue != nil && v.Queue.State == state }
+	}
+	send := func(id, replaces string) {
+		t.Helper()
+		if err := f.c.Send(ctx, run.ID, Input{ID: id, Replaces: replaces, Text: "again"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("a", "")
+	f.until(run.ID, "gave up on a", queued(runs.Unknown))
+	if _, err := f.c.Cancel(ctx, run.ID, "a"); err != nil {
+		t.Fatal(err)
+	}
+	f.ack = time.Minute
+	f.restart()
+	send("b", "a")
+	f.until(run.ID, "sent b", queued(runs.Sending))
+	acknowledge("late", "again")
+	f.settle()
+	f.restart()
+	f.settle()
+	if v := f.view(run.ID); v.Queue.ID != "b" || v.Queue.State != runs.Sending {
+		t.Fatalf("after a's acknowledgment: %+v", v.Queue)
+	}
+	acknowledge("own", "again")
+	f.until(run.ID, "delivered b", queued(runs.Delivered))
+}
+
+// Requests that race past the first look for their key are still compared with
+// what the winner stored.
+func TestConcurrentRetries(t *testing.T) {
+	for name, change := range map[string]func(*fixture, *Request){
+		"same":         func(*fixture, *Request) {},
+		"other prompt": func(_ *fixture, r *Request) { r.Prompt = "something else" },
+		"mode changed": func(f *fixture, _ *Request) {
+			if err := f.store.SetPermissionMode(context.Background(), board.ModeYOLO); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, "none")
+			lock, err := os.OpenFile(filepath.Join(f.root, "runs", "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+				t.Fatal(err)
+			}
+			var got [2]runs.Run
+			var errs [2]error
+			var wg sync.WaitGroup
+			requests := [2]Request{f.request("k1"), f.request("k1")}
+			for i := range requests {
+				if i == 1 {
+					change(f, &requests[i])
+				}
+				wg.Go(func() { got[i], errs[i] = f.c.Launch(context.Background(), requests[i]) })
+				// Long enough to reach the lock.
+				time.Sleep(300 * time.Millisecond)
+			}
+			if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+				t.Fatal(err)
+			}
+			wg.Wait()
+			if name == "other prompt" {
+				// Either may win; the other conflicts.
+				if (errs[0] == nil) == (errs[1] == nil) || !errors.Is(errors.Join(errs[:]...), runs.ErrConflict) {
+					t.Fatalf("errors = %v", errs)
+				}
+				return
+			}
+			if errs[0] != nil || errs[1] != nil || got[0].ID != got[1].ID {
+				t.Fatalf("runs %q and %q, errors %v", got[0].ID, got[1].ID, errs)
+			}
+		})
+	}
 }

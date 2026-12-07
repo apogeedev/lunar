@@ -26,9 +26,16 @@ CREATE TABLE IF NOT EXISTS inputs(
 	wire TEXT NOT NULL,
 	state TEXT NOT NULL,
 	error TEXT NOT NULL DEFAULT '',
-	after_seq INTEGER NOT NULL DEFAULT 0,
 	sent_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY(run_id, slot)
+);
+CREATE TABLE IF NOT EXISTS sends(
+	run_id TEXT NOT NULL REFERENCES runs(id),
+	input_id TEXT NOT NULL,
+	wire TEXT NOT NULL,
+	after_seq INTEGER NOT NULL,
+	ack_seq INTEGER,
+	PRIMARY KEY(run_id, input_id)
 );
 CREATE TABLE IF NOT EXISTS queued_ids(
 	run_id TEXT NOT NULL REFERENCES runs(id),
@@ -76,12 +83,11 @@ const (
 type Input struct {
 	ID string `json:"id"`
 	// Text is what the user wrote; Wire is what is written to the runtime.
-	Text     string    `json:"text"`
-	Wire     string    `json:"-"`
-	State    Delivery  `json:"state"`
-	Error    string    `json:"error,omitempty"`
-	AfterSeq int64     `json:"-"`
-	SentAt   time.Time `json:"-"`
+	Text   string    `json:"text"`
+	Wire   string    `json:"-"`
+	State  Delivery  `json:"state"`
+	Error  string    `json:"error,omitempty"`
+	SentAt time.Time `json:"-"`
 }
 
 // Interaction is what a run's controller keeps across restarts.
@@ -154,9 +160,9 @@ func (m *Manager) CloseInteraction(ctx context.Context, runID string) error {
 func (m *Manager) Input(ctx context.Context, runID string, slot Slot) (*Input, error) {
 	var in Input
 	var sent int64
-	err := m.store.db.QueryRowContext(ctx, `SELECT id, text, wire, state, error, after_seq, sent_at
+	err := m.store.db.QueryRowContext(ctx, `SELECT id, text, wire, state, error, sent_at
 		FROM inputs WHERE run_id = ? AND slot = ?`, runID, slot).
-		Scan(&in.ID, &in.Text, &in.Wire, &in.State, &in.Error, &in.AfterSeq, &sent)
+		Scan(&in.ID, &in.Text, &in.Wire, &in.State, &in.Error, &sent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -250,37 +256,85 @@ func (m *Manager) CancelInput(ctx context.Context, runID, id string) (Input, err
 }
 
 // ClaimInput marks a queued input as being sent, reporting true to one caller.
-// It must be called before writing.
+// It must be called before writing. The send is remembered apart from its slot,
+// which another input may take while the acknowledgment is still to come.
 func (m *Manager) ClaimInput(ctx context.Context, runID, id string) (bool, error) {
-	return m.store.change(ctx, `UPDATE inputs SET state = ?1, error = '', sent_at = ?2,
-		after_seq = (SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = ?3)
-		WHERE run_id = ?3 AND id = ?4 AND state = ?5`, Sending, time.Now().UnixMilli(), runID, id, Queued)
+	tx, err := m.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("claim input: %w", err)
+	}
+	defer tx.Rollback()
+	var wire string
+	err = tx.QueryRowContext(ctx, `UPDATE inputs SET state = ?, error = '', sent_at = ?
+		WHERE run_id = ? AND id = ? AND state = ? RETURNING wire`,
+		Sending, time.Now().UnixMilli(), runID, id, Queued).Scan(&wire)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("claim input: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO sends (run_id, input_id, wire, after_seq)
+		SELECT ?1, ?2, ?3, COALESCE(MAX(seq), 0) FROM events WHERE run_id = ?1`, runID, id, wire); err != nil {
+		return false, fmt.Errorf("claim input: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("claim input: %w", err)
+	}
+	return true, nil
 }
 
 // SettleInput records the outcome of a claimed input. Queued returns one that
-// was certainly not written.
+// was certainly not written, whose send is then forgotten.
 func (m *Manager) SettleInput(ctx context.Context, runID, id string, state Delivery, reason string) error {
-	_, err := m.store.change(ctx, `UPDATE inputs SET state = ?, error = ? WHERE run_id = ? AND id = ? AND state = ?`,
+	tx, err := m.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("settle input: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE inputs SET state = ?, error = ? WHERE run_id = ? AND id = ? AND state = ?`,
 		state, reason, runID, id, Sending)
-	return err
+	if err != nil {
+		return fmt.Errorf("settle input: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if state == Queued {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sends WHERE run_id = ? AND input_id = ?`, runID, id); err != nil {
+			return fmt.Errorf("settle input: %w", err)
+		}
+	}
+	return tx.Commit()
 }
 
-// Accept records that event seq shows the runtime received wire: the input sent
-// before it with that text is delivered, even one given up on as unknown. Both
-// are stored or neither is, so the queue never sees one without the other.
+// Accept records that event seq shows the runtime received wire. It acknowledges
+// one send: the oldest unacknowledged one of that text made before the event,
+// even if since given up on or dismissed. Text cannot tell equal sends apart, so
+// a later one stays unconfirmed rather than take an earlier one's proof. The
+// input still in a slot becomes delivered. All of it is stored or none, so the
+// queue never sees part, and reading the event again changes nothing.
 func (m *Manager) Accept(ctx context.Context, runID, wire string, seq int64) error {
 	tx, err := m.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("accept input: %w", err)
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE inputs SET state = ?, error = '' WHERE run_id = ? AND wire = ?
-		AND state IN (?, ?) AND after_seq < ?`, Delivered, runID, wire, Sending, Unknown, seq)
+	var id string
+	err = tx.QueryRowContext(ctx, `UPDATE sends SET ack_seq = ?3 WHERE rowid = (
+			SELECT rowid FROM sends WHERE run_id = ?1 AND wire = ?2 AND ack_seq IS NULL AND after_seq < ?3
+			ORDER BY rowid LIMIT 1)
+		AND NOT EXISTS(SELECT 1 FROM sends WHERE run_id = ?1 AND ack_seq = ?3)
+		RETURNING input_id`, runID, wire, seq).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("accept input: %w", err)
 	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return err
+	if _, err := tx.ExecContext(ctx, `UPDATE inputs SET state = ?, error = '' WHERE run_id = ? AND id = ?
+		AND state IN (?, ?)`, Delivered, runID, id, Sending, Unknown); err != nil {
+		return fmt.Errorf("accept input: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE interactions SET accepted_seq = MAX(accepted_seq, ?) WHERE run_id = ?`,
 		seq, runID); err != nil {

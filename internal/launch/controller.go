@@ -156,6 +156,16 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 		command.Env = append(command.Env, "BDD_WORKSPACE="+c.opts.Workspace)
 		return command, err
 	})
+	// The same key may have won while this request waited to reserve, which the
+	// run store judges by the spec alone: compare what the winner was asked.
+	if run.ID == "" && errors.Is(err, runs.ErrConflict) {
+		if first, findErr := c.runs.ByKey(ctx, req.CardID, req.Key); findErr == nil {
+			return first, c.sameLaunch(ctx, first, req, prompt)
+		}
+	}
+	if err == nil {
+		err = c.sameLaunch(ctx, run, req, prompt)
+	}
 	return run, err
 }
 
