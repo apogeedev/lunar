@@ -532,6 +532,8 @@ func TestCommandMustBeProved(t *testing.T) {
 		{long + "tail-word", []string{long, "  tail-word"}, false},
 		{"echo '" + long + " tail-word'", []string{"echo '" + long, "  tail-word'"}, false},
 		{"a\tb", []string{"ab"}, false},
+		// A full row may have split a word.
+		{strings.Repeat("a", 194) + " b", []string{strings.Repeat("a", 194), "  b"}, false},
 	} {
 		if got := proves(frame(c.rows...).commandRows, c.command); got != c.want {
 			t.Errorf("%q shown as %q: %v", c.command, c.rows, got)
@@ -561,5 +563,96 @@ func TestFoldedKickoffSubmission(t *testing.T) {
 	err := a.Submit(context.Background(), runs.Run{}, p, text)
 	if !errors.Is(err, launch.ErrUnconfirmed) || errors.Is(err, runs.ErrNotSent) {
 		t.Fatal(err)
+	}
+}
+
+// A command that has its result takes no decision, even while its dialog is
+// still drawn and its output not yet recorded.
+func TestCompletedCallTakesNoApproval(t *testing.T) {
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second), escalate)
+	a := New(Options{Home: home})
+	first := observe(t, a, run, approvalFrame(0), "")
+	raw := first.Records[len(first.Records)-1].Payload
+	appendTo(t, path, `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c1","status":"completed","command":["touch","/x"]}}}`)
+	next := observe(t, a, run, approvalFrame(0), first.Cursor)
+	for _, r := range next.Records {
+		if r.Kind == runs.EventRequest {
+			t.Fatalf("published %s", r.Payload)
+		}
+	}
+	p := &pane{frames: []string{approvalFrame(0)}}
+	err := a.Respond(context.Background(), run, p, raw, launch.Answer{Outcome: "allow"})
+	if next.SelectorRequestID != "" || !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+		t.Fatal(next.SelectorRequestID, err, p.writes)
+	}
+}
+
+// A dialog is not put down to a call that shows nothing of it.
+func TestApprovalNeedsAMatchingCall(t *testing.T) {
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second),
+		`{"type":"response_item","payload":{"type":"function_call","name":"view_image","call_id":"v","arguments":"{}"}}`)
+	a := New(Options{Home: home})
+	edit := func(about string) string {
+		return "  " + editsTitle + "\n\n" + about + "› 1. Yes, proceed (y)\n  2. No (esc)\n\n  Press enter to confirm or esc to cancel\n"
+	}
+	for _, frame := range []string{approvalFrame(0), edit(""), edit("  Destination: /work/repo/a\n\n")} {
+		seen := observe(t, a, run, frame, "")
+		for _, r := range seen.Records {
+			if r.Kind == runs.EventRequest {
+				t.Fatalf("published %s", r.Payload)
+			}
+		}
+		raw, _ := json.Marshal(dialogRequest(&state{}, parse(frame), "v"))
+		p := &pane{frames: []string{frame}}
+		err := a.Respond(context.Background(), run, p, raw, launch.Answer{Outcome: "allow"})
+		if seen.SelectorRequestID != "" || !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+			t.Fatal(seen.SelectorRequestID, err, p.writes)
+		}
+	}
+}
+
+func TestEditApprovalShowsEveryFile(t *testing.T) {
+	s := &state{Calls: []call{{ID: "p", Files: []string{"b", "c"}}}}
+	shown := func(files ...string) screen {
+		about := ""
+		for _, f := range files {
+			about += "  Destination: /work/repo/" + f + "\n"
+		}
+		return parse("  " + editsTitle + "\n\n" + about + "\n› 1. Yes, proceed (y)\n  2. No (esc)\n\n  Press enter to confirm or esc to cancel\n")
+	}
+	if got := bind(s, shown("b", "c")); got != "p" {
+		t.Errorf("its own files: bound %q", got)
+	}
+	for _, files := range [][]string{{"a", "b"}, {"b"}, {"b", "c", "d"}} {
+		if got := bind(s, shown(files...)); got != "" {
+			t.Errorf("%v: bound %q", files, got)
+		}
+	}
+}
+
+func TestQuestionKeepsItsWords(t *testing.T) {
+	rows := func(question string) []string {
+		return parse(strings.Replace(formFrame(1, 0), "Which color?", question, 1)).questionRows
+	}
+	long := strings.Repeat("z", 196)
+	for _, c := range []struct {
+		question, shown string
+		want            bool
+	}{
+		{"Pick A B?", "Pick A B?", true},
+		{"Pick A B?", "Pick AB?", false},
+		{"Pick AB?", "Pick A B?", false},
+		{"Pick A B?", "Pick A\n  B?", true},
+		{"Pick AB?", "Pick A\n  B?", false},
+		{"Pick  two:\n\n  one?", "Pick  two:\n\n    one?", true},
+		{long + " b?", long + "\n  b?", false},
+	} {
+		if got := asks(rows(c.shown), c.question); got != c.want {
+			t.Errorf("%q shown as %q: %v", c.question, c.shown, got)
+		}
 	}
 }

@@ -45,20 +45,21 @@ type screen struct {
 
 	dir string // trust
 
-	number, total int    // question
-	question      string // question
-	notes         bool   // question: the notes box is open
-	input         string // composer and notes: what has been typed
+	number, total int      // question
+	questionRows  []string // question: its rows, further indentation kept
+	notes         bool     // question: the notes box is open
+	input         string   // composer and notes: what has been typed
 
 	title, reason, command string   // approval and selection
 	shell                  bool     // approval: command is a shell command, all of it as shown
 	commandRows            []string // approval: the rows of a shell command, indentation kept
-	destination            string   // approval: the file an edit goes to
+	destinations           []string // approval: the files an edit goes to
 	dialog                 string   // approval and selection: all it says, without the cursor
 }
 
 const (
 	cursorMark  = "›"
+	editsTitle  = "Would you like to make the following edits?"
 	placeholder = "Ask Codex to do anything"
 	notesHint   = "Add notes"
 )
@@ -215,12 +216,18 @@ func (s *screen) form(notes bool) bool {
 	}
 	var question []string
 	for _, r := range s.rows[head+1 : first] {
-		question = append(question, strings.TrimSpace(r))
+		question = append(question, strings.TrimPrefix(r, "  "))
+	}
+	for len(question) > 0 && question[0] == "" {
+		question = question[1:]
+	}
+	for len(question) > 0 && question[len(question)-1] == "" {
+		question = question[:len(question)-1]
 	}
 	m := questionRow.FindStringSubmatch(s.rows[head])
 	s.number, _ = strconv.Atoi(m[1])
 	s.total, _ = strconv.Atoi(m[2])
-	s.question = strings.TrimSpace(strings.Join(question, " "))
+	s.questionRows = question
 	s.kind, s.notes = questionScreen, notes
 	return true
 }
@@ -263,8 +270,8 @@ func (s *screen) selector() {
 			case strings.HasPrefix(t, "Reason: "):
 				reason, inReason = append(reason, strings.TrimPrefix(t, "Reason: ")), true
 			case strings.HasPrefix(t, "Destination: "):
-				s.destination = strings.TrimPrefix(t, "Destination: ")
-				command = append(command, s.destination)
+				d := strings.TrimPrefix(t, "Destination: ")
+				s.destinations, command = append(s.destinations, d), append(command, d)
 			case t == "":
 				inReason = false
 			case inReason:

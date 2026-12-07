@@ -204,47 +204,45 @@ func view(r *recorder, sc screen, seen *launch.Observation) {
 }
 
 // bind returns the one open call an approval is about, or "" if that cannot be
-// told. Calls that show what the dialog shows come first; failing that, the call
-// it was already tied to, or the only one that could be behind it.
+// told. Only what the dialog shows ties it to a call: its command, the file it
+// edits (all of them), or for edits that name no file, there being one patch. A call that
+// already has its result is past being approved.
 func bind(s *state, sc screen) string {
-	var exact, other []call
+	var found []call
 	for _, c := range s.Calls {
+		if slices.Contains(s.Shown, c.ID) {
+			continue
+		}
+		var matches bool
 		switch {
-		case s.Asking != nil && s.Asking.ID == c.ID:
-		case c.Command != "":
-			if sc.shell && proves(sc.commandRows, c.Command) {
-				exact = append(exact, c)
-			}
-		case len(c.Files) > 0 && sc.destination != "":
-			if slices.ContainsFunc(c.Files, func(f string) bool {
-				return sc.destination == f || strings.HasSuffix(sc.destination, "/"+f)
-			}) {
-				exact = append(exact, c)
-			}
-		case len(c.Files) > 0 && sc.shell:
-		default:
-			other = append(other, c)
+		case sc.shell:
+			matches = c.Command != "" && proves(sc.commandRows, c.Command)
+		case len(sc.destinations) > 0:
+			matches = edits(c, sc.destinations)
+		case sc.title == editsTitle:
+			matches = len(c.Files) > 0
+		}
+		if matches {
+			found = append(found, c)
 		}
 	}
 	// Two calls alike but for their reason are told apart by it.
-	if len(exact) > 1 {
-		exact = slices.DeleteFunc(exact, func(c call) bool { return squash(c.Reason) != squash(sc.reason) })
-		if len(exact) != 1 {
-			return ""
-		}
+	if len(found) > 1 {
+		found = slices.DeleteFunc(found, func(c call) bool {
+			return !slices.Equal(strings.Fields(c.Reason), strings.Fields(sc.reason))
+		})
 	}
-	switch {
-	case len(exact) == 1:
-		return exact[0].ID
-	case s.Bound != "" && s.Fingerprint == fingerprint(sc) && slices.ContainsFunc(other, func(c call) bool { return c.ID == s.Bound }):
-		return s.Bound
-	// A command that is none of the commands asked for is not put down to
-	// some other call.
-	case sc.shell && slices.ContainsFunc(s.Calls, func(c call) bool { return c.Command != "" }):
-	case len(other) == 1:
-		return other[0].ID
+	if len(found) != 1 {
+		return ""
 	}
-	return ""
+	return found[0].ID
+}
+
+// edits reports whether the patch c touches just the files shown.
+func edits(c call, shown []string) bool {
+	return len(c.Files) == len(shown) && !slices.ContainsFunc(shown, func(d string) bool {
+		return !slices.ContainsFunc(c.Files, func(f string) bool { return d == f || strings.HasSuffix(d, "/"+f) })
+	})
 }
 
 func fingerprint(sc screen) string {
@@ -297,7 +295,7 @@ func shows(sc screen, req request) int {
 	}
 	q := req.Questions[i]
 	extra := len(sc.options) - len(q.Options)
-	if squash(q.Question) != squash(sc.question) || extra < 0 || extra > 1 {
+	if !asks(sc.questionRows, q.Question) || extra < 0 || extra > 1 {
 		return -1
 	}
 	// Descriptions share one column, which sets them apart from the labels.
@@ -333,13 +331,50 @@ func reads(row option, want choice, column *int) bool {
 	}
 	*column = at
 	words := strings.Fields(shown)
+	// width is that of the row before the one being read.
+	width := row.column + utf8.RuneCountInString(row.first)
 	for _, r := range row.rest {
-		if len(r)-len(strings.TrimLeft(r, " ")) != at {
+		if full(width, r) || len(r)-len(strings.TrimLeft(r, " ")) != at {
 			return false
 		}
 		words = append(words, strings.Fields(r)...)
+		width = utf8.RuneCountInString(r)
 	}
 	return slices.Equal(words, strings.Fields(want.Description))
+}
+
+// rowWidth is the last column Codex writes dialog text in, in the run's 200
+// column pane. A word too long for a row is split there.
+const rowWidth = 198
+
+// full reports whether a row of this width, followed by next, reaches so far
+// that the break between them may be inside a word.
+func full(width int, next string) bool { return next != "" && width >= rowWidth }
+
+// asks reports whether the rows of a form read as question. Within a row every
+// character counts, and a break between rows stands for white space in the
+// question, never for nothing.
+func asks(rows []string, question string) bool {
+	if len(rows) == 0 {
+		return false
+	}
+	rest, ok := strings.CutPrefix(strings.TrimSpace(question), rows[0])
+	for i := 1; ok && i < len(rows); i++ {
+		// The rows are without the two columns the form is indented by.
+		if full(utf8.RuneCountInString(rows[i-1])+2, rows[i]) {
+			return false
+		}
+		next := strings.TrimLeft(rest, " ")
+		if after, broke := strings.CutPrefix(next, "\n"); broke {
+			rest, ok = strings.CutPrefix(after, rows[i])
+			continue
+		}
+		if len(next) == len(rest) || rows[i-1] == "" || rows[i] == "" {
+			return false
+		}
+		rest, ok = strings.CutPrefix(next, rows[i])
+	}
+	return ok && rest == ""
 }
 
 // commandWidth is how many characters of a command Codex puts on a row of the
@@ -367,7 +402,7 @@ func proves(rows []string, command string) bool {
 			width += len("$ ")
 		}
 		word, _, _ := strings.Cut(rows[i], " ")
-		if len(next) == len(rest) || width+1+utf8.RuneCountInString(word) <= commandWidth ||
+		if len(next) == len(rest) || width >= commandWidth || width+1+utf8.RuneCountInString(word) <= commandWidth ||
 			!unquoted(command[:len(command)-len(rest)]) {
 			return false
 		}
@@ -539,7 +574,7 @@ func (a *Adapter) live(run runs.Run, req request, sc screen) bool {
 	if err != nil {
 		return false
 	}
-	s := state{Bound: req.Call, Fingerprint: req.Dialog}
+	var s state
 	if s.Path, s.Session, err = find(home, run); err != nil || s.Path == "" {
 		return false
 	}
