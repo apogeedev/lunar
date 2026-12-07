@@ -127,7 +127,9 @@ type Adapter interface {
 	Submit(ctx context.Context, run runs.Run, term Terminal, text string) error
 	// Interrupt stops the turn in progress, keeping the process. Like Respond,
 	// it is called only on a Composer or Selector frame, and term writes only
-	// while that frame shows. After ErrNotSent it is tried again on a new frame.
+	// while that frame shows. A Selector frame is passed only to stop a turn
+	// waiting at its recorded request. After ErrNotSent on a Composer it is tried
+	// again on a new frame of the same turn.
 	Interrupt(ctx context.Context, run runs.Run, term Terminal) error
 	// Respond delivers a decision on request, the payload of its event. It must
 	// verify that the dialog it writes to is that request's. Success shows as a

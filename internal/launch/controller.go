@@ -466,7 +466,7 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 	}
 	term, err := c.runs.Terminal(ctx, runID)
 	if err != nil {
-		return err
+		return stale(err)
 	}
 	state, err := c.runs.Interaction(ctx, runID)
 	if err != nil {
@@ -474,7 +474,7 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 	}
 	prompt, err := c.dialog(ctx, adapter, run, term, requestID)
 	if err != nil {
-		return err
+		return stale(err)
 	}
 	if prompt == nil || prompt.Highlighted == "" {
 		return ErrStale
@@ -485,7 +485,7 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 		}
 		for deadline := time.Now().Add(c.opts.TrustTimeout); ; time.Sleep(20 * time.Millisecond) {
 			if prompt, err = c.dialog(ctx, adapter, run, term, requestID); err != nil {
-				return err
+				return stale(err)
 			}
 			if prompt == nil || prompt.Highlighted == "" {
 				return ErrStale
@@ -601,28 +601,28 @@ func (c *Controller) refresh(ctx context.Context, runID string) error {
 // bound returns the pane of a run, whose lock is held, bound to a frame that may
 // take a decision or an interrupt: a composer or a selector, never a trust
 // dialog or anything unrecognized. Writes to it fail once the screen changes.
-func (c *Controller) bound(ctx context.Context, adapter Adapter, run runs.Run) (Terminal, error) {
+func (c *Controller) bound(ctx context.Context, adapter Adapter, run runs.Run) (Terminal, Phase, error) {
 	term, err := c.runs.Terminal(ctx, run.ID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	frame, err := term.Frame(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	state, err := c.runs.Interaction(ctx, run.ID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	seen, err := c.observe(ctx, adapter, run, frame, state.Cursor)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	c.setTrust(run, seen.Trust)
 	if seen.Phase != Composer && seen.Phase != Selector {
-		return nil, ErrStale
+		return nil, "", ErrStale
 	}
-	return term, nil
+	return term, seen.Phase, nil
 }
 
 // current checks that requestID names the run's outstanding request, or that
@@ -705,48 +705,71 @@ func (c *Controller) Cancel(ctx context.Context, runID, inputID string) (runs.In
 }
 
 // Interrupt stops the turn in progress. requestID is the outstanding request the
-// caller saw, if any. A screen that changes before the interrupt is written, as
-// a working one may, is read and checked again.
+// caller saw, if any. A composer that changes before the interrupt is written, as
+// a working one may, is read and checked again, but only for the turn and request
+// first found. A selector is interrupted only for its recorded request, and once.
 func (c *Controller) Interrupt(ctx context.Context, runID, requestID string) error {
 	defer c.lock(runID)()
 	ctx = context.WithoutCancel(ctx)
 	if err := c.refresh(ctx, runID); err != nil {
 		return err
 	}
-	for deadline := time.Now().Add(c.opts.TrustTimeout); ; time.Sleep(20 * time.Millisecond) {
-		err := c.interrupt(ctx, runID, requestID)
+	turn, err := c.runs.Turn(ctx, runID)
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(c.opts.TrustTimeout)
+	for retry := false; ; retry = true {
+		phase, err := c.interrupt(ctx, runID, requestID, turn, retry)
+		if phase == Selector {
+			// A selector that changed may be asking something else.
+			return stale(err)
+		}
 		if !errors.Is(err, runs.ErrNotSent) || time.Now().After(deadline) {
 			return err
 		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
-// interrupt makes one attempt on a run whose lock is held.
-func (c *Controller) interrupt(ctx context.Context, runID, requestID string) error {
+// interrupt makes one attempt, on a run whose lock is held, to stop turn. It
+// returns the phase of the frame it acted on, if it read one.
+func (c *Controller) interrupt(ctx context.Context, runID, requestID string, turn int64, retry bool) (Phase, error) {
 	run, err := c.runs.Run(ctx, runID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	adapter := c.opts.Adapters[run.Runtime]
 	if adapter == nil || run.State != runs.Ready {
-		return ErrStale
+		return "", ErrStale
 	}
-	term, err := c.bound(ctx, adapter, run)
+	term, phase, err := c.bound(ctx, adapter, run)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err := c.current(ctx, runID, requestID); err != nil {
-		return err
+	pending, err := c.current(ctx, runID, requestID)
+	if err != nil {
+		return "", err
+	}
+	// A selector nothing is recorded about, or one that has appeared since the
+	// first attempt, cannot be told to be what the caller meant.
+	if phase == Selector && (retry || pending == nil || requestID == "") {
+		return "", ErrStale
+	}
+	if now, err := c.runs.Turn(ctx, runID); err != nil {
+		return "", err
+	} else if now != turn {
+		return "", ErrStale
 	}
 	activity, err := c.runs.Activity(ctx, run)
 	if err != nil {
-		return err
+		return "", err
 	}
 	// An idle run has no turn to stop, and the key could mean something else.
 	if !slices.Contains([]string{runs.ActivityWorking, runs.ActivityAttention}, activity.State) {
-		return ErrStale
+		return "", ErrStale
 	}
-	return adapter.Interrupt(ctx, run, term)
+	return phase, adapter.Interrupt(ctx, run, term)
 }
 
 // Respond delivers one decision on the outstanding request requestID. A second
@@ -765,7 +788,7 @@ func (c *Controller) Respond(ctx context.Context, runID, requestID string, a Ans
 	if adapter == nil || !run.Live() || requestID == "" {
 		return ErrStale
 	}
-	term, err := c.bound(ctx, adapter, run)
+	term, _, err := c.bound(ctx, adapter, run)
 	if err != nil {
 		return err
 	}

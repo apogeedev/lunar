@@ -1393,3 +1393,72 @@ func TestCancelKeepsARunWhoseDialogChanged(t *testing.T) {
 		}
 	}
 }
+
+// A retried interrupt stays with the turn first found, and never moves on to a
+// selector.
+func TestInterruptRetryKeepsItsTarget(t *testing.T) {
+	for name, next := range map[string]struct {
+		screen, shows string
+		reports       []string
+	}{
+		"unrecorded selector": {screen: "selector", shows: "SELECTOR"},
+		"later turn":          {"raw:COMPOSER\r\nanother turn", "COMPOSER\nanother", []string{"idle", "working"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, "composer")
+			run := f.launch()
+			f.until(run.ID, "delivered", delivered)
+			f.settle()
+			before := len(f.inputs())
+			f.adapter.gateAt, f.adapter.gateSkip = "observe", 1
+			f.adapter.gate = func() {
+				f.write("screen", next.screen)
+				f.shows(run.ID, next.shows)
+				for _, state := range next.reports {
+					record(f.adapter.dir, runs.EventStatus, map[string]string{"state": state}, "")
+				}
+			}
+			if err := f.c.Interrupt(context.Background(), run.ID, ""); !errors.Is(err, ErrStale) {
+				t.Fatalf("interrupt: %v", err)
+			}
+			f.settle()
+			if got := f.inputs()[before:]; len(got) != 0 {
+				t.Fatalf("inputs %q", got)
+			}
+		})
+	}
+}
+
+func TestInterruptOfASelectorNeedsItsRequest(t *testing.T) {
+	f := newFixture(t, "composer")
+	ctx := context.Background()
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	f.write("screen", "selector")
+	f.shows(run.ID, "SELECTOR")
+	before := len(f.inputs())
+	if err := f.c.Interrupt(ctx, run.ID, ""); !errors.Is(err, ErrStale) {
+		t.Fatalf("unrecorded: %v", err)
+	}
+	record(f.adapter.dir, runs.EventRequest, map[string]string{"id": "r1"}, "")
+	if err := f.c.Interrupt(ctx, run.ID, ""); !errors.Is(err, ErrStale) {
+		t.Fatalf("unnamed: %v", err)
+	}
+	// A selector that changes under the write is not tried again.
+	f.adapter.gateSkip = 1
+	f.replaceDuringObserve(run.ID, "raw:SELECTOR\r\nanother", "SELECTOR\nanother")
+	if err := f.c.Interrupt(ctx, run.ID, "r1"); !errors.Is(err, ErrStale) {
+		t.Fatalf("changed: %v", err)
+	}
+	f.settle()
+	if got := f.inputs()[before:]; len(got) != 0 {
+		t.Fatalf("inputs %q", got)
+	}
+	if err := f.c.Interrupt(ctx, run.ID, "r1"); err != nil {
+		t.Fatal(err)
+	}
+	f.settle()
+	if got := f.inputs()[before:]; !slices.Equal(got, []string{"Escape"}) {
+		t.Fatalf("inputs %q", got)
+	}
+}

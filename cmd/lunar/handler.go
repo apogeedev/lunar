@@ -211,10 +211,11 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusServiceUnavailable, "tmux_unreachable"
 	case errors.Is(err, runs.ErrConflict):
 		status, code = http.StatusConflict, "conflict"
-	case errors.Is(err, runs.ErrNotSent):
-		status, code = http.StatusConflict, "not_sent"
+	// Before not_sent: a write refused for a changed screen is both.
 	case errors.Is(err, launch.ErrStale):
 		status, code = http.StatusConflict, "stale"
+	case errors.Is(err, runs.ErrNotSent):
+		status, code = http.StatusConflict, "not_sent"
 	case errors.Is(err, launch.ErrUnconfirmed):
 		status, code = http.StatusConflict, "unconfirmed"
 	case errors.Is(err, launch.ErrUnsupported):

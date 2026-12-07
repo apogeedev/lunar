@@ -86,6 +86,19 @@ func (m *Manager) Activity(ctx context.Context, run Run) (Activity, error) {
 	return Activity{State: ActivityWorking, Since: &t, Stalled: stalled}, nil
 }
 
+// Turn identifies the turn a run is in: it changes with every report that one
+// is over.
+func (m *Manager) Turn(ctx context.Context, runID string) (int64, error) {
+	var seq int64
+	err := m.store.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events
+		WHERE run_id = ? AND kind = ? AND json_extract(payload, '$.state') IS NOT 'working'`,
+		runID, EventStatus).Scan(&seq)
+	if err != nil {
+		return 0, fmt.Errorf("read turn: %w", err)
+	}
+	return seq, nil
+}
+
 // Pending returns the latest outstanding request of a run, or nil.
 func (m *Manager) Pending(ctx context.Context, runID string) (*Event, error) {
 	// "settled" is every id answered, spread along replacements in both
