@@ -172,6 +172,77 @@ try {
     check(`${id}: nor after reload`, await shows(last.getByText("Question · not confirmed")) && (await last.locator(".chosen").count()) === 0);
   }
 
+  step("A result that arrives after the acknowledgment");
+  const answerAlpha = async (id, multiple) => {
+    await one.ask({ question: [{ id, sessionID: "ses_1", tool: { callID: id }, questions: [{ question: `Store ${id}?`, multiple, options: [option("Alpha", ""), option("Beta", "")] }] }] });
+    await shows(form.getByText(`Store ${id}?`));
+    await form.getByRole(multiple ? "checkbox" : "radio", { name: "Alpha" }).check();
+    if (multiple) await form.locator(".custom-text").fill("Alpha");
+    await submit.click();
+    return await shows(last.getByText(`Store ${id}?`)) && await shows(last.getByText("Answered question"));
+  };
+  check("the acknowledged answer is recapped", await answerAlpha("que_late", false) && await shows(last.getByText("✓ Alpha")));
+  await one.ask(completed("que_late", [["Beta"]]));
+  check("a differing result withdraws it", await shows(last.getByText("Question · not confirmed")));
+  await page.reload();
+  check("and stays withdrawn after reload", await shows(last.getByText("differ from those sent")) && (await last.locator(".chosen").count()) === 0);
+  check("custom text naming a choice is acknowledged", await answerAlpha("que_same", true));
+  await one.ask(completed("que_same", [["Alpha", "Alpha"]]));
+  await page.waitForTimeout(2000);
+  await page.reload();
+  check("and its matching result keeps both", await shows(last.getByText("Answered question")) && await shows(last.getByText("✓ Alpha")) && await shows(last.getByText("Answer: Alpha")));
+
+  step("Two tabs, and an older response still on its way");
+  const store1 = (id) => ({ question: [{ id, sessionID: "ses_1", questions: [{ question: `Store ${id}?`, options: [option("Alpha", "")] }] }] });
+  const deliveries = async (id) => (await one.log()).filter((entry) => entry.path === `/question/${id}/reply`).length;
+  // Lunar takes the first tab's older answer at once and only its response is
+  // kept back; the newer answer is kept from reaching Lunar until released.
+  const held = new Map();
+  await page.route("**/requests/*", async (route) => {
+    const id = route.request().url().split("/").at(-1);
+    if (id === "que_new") return void held.set(id, () => route.continue());
+    const response = await route.fetch();
+    held.set(id, () => route.fulfill({ response }));
+  });
+  const other = await context.newPage();
+  other.on("pageerror", (e) => errors.push(String(e)));
+  const otherForm = other.locator(".conversation .decision .request");
+  await one.ask(store1("que_old"));
+  await shows(form.getByText("Store que_old?"));
+  await other.goto(`${server.url}/#conversation=${one.card}`);
+  await shows(otherForm.getByText("Store que_old?"));
+  await other.route("**/interaction", async () => {}); // this tab stops hearing of changes
+  await other.waitForTimeout(1500);
+  await form.getByRole("radio", { name: "Alpha" }).check();
+  await submit.click();
+  await until(() => held.has("que_old"));
+  await one.ask(store1("que_new"));
+  await shows(form.getByText("Store que_new?"));
+  await otherForm.getByRole("radio", { name: "Alpha" }).check();
+  await otherForm.locator(".submit").click();
+  check("the other tab's stale answer is refused", await shows(other.getByText("has changed or is gone")) && await deliveries("que_old") === 1 && await deliveries("que_new") === 0);
+  await other.unroute("**/interaction");
+  await other.reload();
+  await shows(otherForm.getByText("Store que_new?"));
+  await other.route("**/interaction", async () => {});
+  await other.waitForTimeout(1500);
+  await form.getByRole("radio", { name: "Alpha" }).check();
+  await submit.click();
+  await until(() => held.has("que_new"));
+  const oldDone = page.waitForResponse("**/requests/que_old");
+  await held.get("que_old")();
+  await oldDone;
+  await page.waitForTimeout(300);
+  check("the older response leaves the newer form locked", (await form.getAttribute("data-request")) === "que_new" && await submit.isDisabled() && await shows(form.getByText("Sending your answer")));
+  await otherForm.getByRole("radio", { name: "Alpha" }).check();
+  await otherForm.locator(".submit").click();
+  check("the other tab answers the newer request first", await until(async () => await deliveries("que_new") === 1));
+  const newDone = page.waitForResponse("**/requests/que_new");
+  await held.get("que_new")();
+  check("and the first tab's concurrent answer is not delivered", (await newDone).status() === 409 && await deliveries("que_new") === 1);
+  await page.unroute("**/requests/*");
+  await other.close();
+
   step("A run that ends while asked");
   await open(two.card);
   await shows(form.getByText("Which store?"));

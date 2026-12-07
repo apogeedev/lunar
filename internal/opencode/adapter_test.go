@@ -423,3 +423,47 @@ func TestInterruptRejectionSurvivesExit(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// An answer recorded on acknowledgment stands unless its tool call, finishing
+// later and perhaps after a restart, contradicts it.
+func TestResultAfterAcknowledgmentIsReconciled(t *testing.T) {
+	part := func(state string) string {
+		return `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question","state":` + state + `}]}]`
+	}
+	completed := func(first string) string {
+		return `{"status":"completed","metadata":{"answers":[` + first + `,["x"]]}}`
+	}
+	chose := launch.Reply{Selected: []string{"B"}}
+	for _, c := range []struct {
+		name  string
+		first launch.Reply
+		state string
+		want  string
+	}{
+		{"reordered", launch.Reply{Selected: []string{"B"}, Text: "free"}, completed(`["free","B"]`), ""},
+		{"text naming the choice", launch.Reply{Selected: []string{"B"}, Text: "B"}, completed(`["B","B"]`), ""},
+		{"differs", chose, completed(`["A"]`), "differ from those sent"},
+		{"tool error", chose, `{"status":"error","error":"boom"}`, "reported an error"},
+	} {
+		a, api, run, frame := fakeRun(t, "auto")
+		api.set(func() { api.question = oneQuestion })
+		seen := observe(t, a, run, frame, "")
+		ans := launch.Answer{Answers: []launch.Reply{c.first, {Selected: []string{"x"}}}}
+		if err := a.Respond(context.Background(), run, nil, seen.Records[0].Payload, ans); err != nil {
+			t.Fatal(c.name, err)
+		}
+		api.set(func() { api.question, api.messages = "", part(`{"status":"running"}`) })
+		told := observe(t, a, run, frame, seen.Cursor)
+		if got := payloads(told); !strings.Contains(got, `"outcome":"answered"`) || strings.Contains(got, `"closed"`) {
+			t.Fatal(c.name, got)
+		}
+		api.set(func() { api.messages = part(c.state) })
+		a = NewAdapter(a.dir)
+		done := observe(t, a, run, frame, told.Cursor)
+		got := payloads(done)
+		if c.want == "" && strings.Contains(got, "resolved") || c.want != "" && !strings.Contains(got, c.want) ||
+			strings.Contains(done.Cursor, "closing") {
+			t.Fatal(c.name, got, done.Cursor)
+		}
+	}
+}
