@@ -11,6 +11,7 @@ import (
 
 	"lunar/internal/board"
 	"lunar/internal/onboarding"
+	"lunar/internal/runs"
 	"lunar/internal/runtimes"
 )
 
@@ -24,7 +25,7 @@ const (
 // newHandler serves the embedded web assets, with the Overview at "/", and the
 // board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
 // writes are refused.
-func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options) (http.Handler, error) {
+func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager) (http.Handler, error) {
 	assets, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		return nil, err
@@ -45,7 +46,9 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	mux.HandleFunc("GET /api/runtimes", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, detect(r.Context()))
 	})
-	registerOnboarding(mux, flows, opts)
+	app := newAppSession()
+	registerOnboarding(mux, app, flows, opts)
+	registerRuns(mux, app, agents)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Name string `json:"name"`
@@ -196,6 +199,12 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusServiceUnavailable, "shutting_down"
 	case errors.Is(err, board.ErrCardNotDone):
 		status, code = http.StatusConflict, "card_not_done"
+	case errors.Is(err, runs.ErrInvalid):
+		status, code = http.StatusBadRequest, "invalid"
+	case errors.Is(err, runs.ErrNotFound):
+		status, code = http.StatusNotFound, "run_not_found"
+	case errors.Is(err, runs.ErrUncertain):
+		status, code = http.StatusServiceUnavailable, "tmux_unreachable"
 	default:
 		log.Print("lunar: ", err)
 	}

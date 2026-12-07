@@ -1,0 +1,151 @@
+package runs
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// marker is the tmux session option naming the run that owns a session.
+// Ownership rests on it, never on a session name.
+const marker = "@lunar_run"
+
+const tmuxTimeout = 10 * time.Second
+
+// paneRow is a pane as tmux lists it.
+type paneRow struct {
+	Pane
+	dead  bool
+	owner string
+}
+
+const paneFormat = "#{pid}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{" + marker + "}"
+
+type tmux struct{ bin string }
+
+// command runs tmux against one server socket. The user's configuration is not
+// read, so it cannot change how sessions behave.
+func (t tmux) command(ctx context.Context, socket string, args ...string) (string, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, tmuxTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, t.bin, append([]string{"-u", "-f", "/dev/null", "-S", socket}, args...)...)
+	// Lunar may itself run inside tmux.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool {
+		return strings.HasPrefix(v, "TMUX=") || strings.HasPrefix(v, "TMUX_PANE=")
+	})
+	cmd.WaitDelay = time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	return stdout.String(), strings.TrimSpace(stderr.String()), err
+}
+
+// panes lists every pane of the server at socket. No server there is an empty
+// list; any answer that leaves that in doubt is ErrUncertain.
+func (t tmux) panes(ctx context.Context, socket string) ([]paneRow, error) {
+	stdout, stderr, err := t.command(ctx, socket, "list-panes", "-a", "-F", paneFormat)
+	if err != nil {
+		if noServer(stderr) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list tmux panes: %v: %s: %w", err, stderr, ErrUncertain)
+	}
+	var rows []paneRow
+	for line := range strings.Lines(stdout) {
+		row, err := parsePane(strings.TrimSuffix(line, "\n"))
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+func noServer(stderr string) bool {
+	return strings.HasPrefix(stderr, "no server running on ") ||
+		strings.HasPrefix(stderr, "error connecting to ") &&
+			(strings.HasSuffix(stderr, "(No such file or directory)") || strings.HasSuffix(stderr, "(Connection refused)"))
+}
+
+func parsePane(line string) (paneRow, error) {
+	f := strings.SplitN(line, "|", 6)
+	if len(f) == 6 {
+		server, err1 := strconv.Atoi(f[0])
+		pid, err2 := strconv.Atoi(f[3])
+		if errors.Join(err1, err2) == nil {
+			return paneRow{
+				Pane:  Pane{ServerPID: server, SessionID: f[1], PaneID: f[2], PanePID: pid},
+				dead:  f[4] == "1",
+				owner: f[5],
+			}, nil
+		}
+	}
+	return paneRow{}, fmt.Errorf("unrecognized tmux pane %q: %w", line, ErrUncertain)
+}
+
+// spawn starts argv in a new detached session marked as runID's, in one tmux
+// command sequence so that no session of ours is ever left unmarked.
+func (t tmux) spawn(ctx context.Context, socket, runID, cwd string, env, argv []string) (Pane, error) {
+	name := "lunar-" + runID
+	args := []string{"new-session", "-d", "-P", "-F", paneFormat, "-s", name, "-x", "200", "-y", "50",
+		// tmux expands formats in the start directory.
+		"-c", argument(strings.ReplaceAll(cwd, "#", "##"))}
+	for _, v := range env {
+		args = append(args, "-e", argument(v))
+	}
+	// A lone command argument would be run through a shell; env keeps there
+	// being at least two.
+	args = append(args, "--", "/usr/bin/env")
+	for _, v := range argv {
+		args = append(args, argument(v))
+	}
+	args = append(args, ";", "set-option", "-t", "="+name+":", marker, runID)
+	stdout, stderr, err := t.command(ctx, socket, args...)
+	if err != nil {
+		return Pane{}, fmt.Errorf("start tmux session: %v: %s", err, stderr)
+	}
+	row, err := parsePane(strings.TrimSuffix(stdout, "\n"))
+	return row.Pane, err
+}
+
+// argument keeps tmux from reading a trailing ';' as a command separator.
+func argument(v string) string {
+	if rest, ok := strings.CutSuffix(v, ";"); ok {
+		return rest + `\;`
+	}
+	return v
+}
+
+// kill ends the session holding paneID if it still belongs to runID. The check
+// runs inside the server, so a reused pane ID is never killed.
+func (t tmux) kill(ctx context.Context, socket, runID, paneID string) error {
+	_, stderr, err := t.command(ctx, socket, "if-shell", "-F", "-t", paneID,
+		"#{==:#{"+marker+"},"+runID+"}", "kill-session -t "+paneID)
+	if err != nil && !noServer(stderr) {
+		return fmt.Errorf("end tmux session: %v: %s: %w", err, stderr, ErrUncertain)
+	}
+	return nil
+}
+
+// processStarted identifies the process holding pid, or returns "" if there is
+// none. An error means that could not be established.
+func processStarted(ctx context.Context, pid int) (string, error) {
+	if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		return "", nil
+	}
+	cmd := exec.CommandContext(ctx, "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("identify process %d: %v: %w", pid, err, ErrUncertain)
+	}
+	return strings.TrimSpace(string(out)), nil
+}

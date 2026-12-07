@@ -58,26 +58,35 @@ func newOnboarding(opts runtimes.Options) *onboarding.Controller {
 	})
 }
 
+// appSession is the random token of this process's app page.
+type appSession string
+
+func newAppSession() appSession {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		panic(err)
+	}
+	return appSession(hex.EncodeToString(raw))
+}
+
+// guarded serves h only to requests carrying the token.
+func (s appSession) guarded(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get(sessionHeader)), []byte(s)) != 1 {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "no_session"})
+			return
+		}
+		h(w, r)
+	}
+}
+
 // registerOnboarding binds the onboarding API to the local app session: GET
 // /api/session hands the page a random token for this process, and every
 // onboarding call must echo it in a header a foreign page cannot set without
 // a preflight this server never grants. Each flow additionally has its own
 // nonce, so a second tab cannot drive another tab's attempt.
-func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller, opts runtimes.Options) {
-	raw := make([]byte, 16)
-	if _, err := rand.Read(raw); err != nil {
-		panic(err)
-	}
-	session := hex.EncodeToString(raw)
-	guarded := func(h http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if subtle.ConstantTimeCompare([]byte(r.Header.Get(sessionHeader)), []byte(session)) != 1 {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "no_session"})
-				return
-			}
-			h(w, r)
-		}
-	}
+func registerOnboarding(mux *http.ServeMux, app appSession, flows *onboarding.Controller, opts runtimes.Options) {
+	guarded := app.guarded
 	decode := func(w http.ResponseWriter, r *http.Request, v any) bool {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(v); err != nil {
 			writeError(w, board.ErrInvalid)
@@ -87,7 +96,7 @@ func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller, opts r
 	}
 
 	mux.HandleFunc("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"token": session})
+		writeJSON(w, http.StatusOK, map[string]string{"token": string(app)})
 	})
 	// A user-triggered update of one explicitly named runtime. The answer is
 	// the whitelisted state, fixed guidance and the re-probed row.

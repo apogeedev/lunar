@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"lunar/internal/board"
+	"lunar/internal/runs"
 	"lunar/internal/runtimes"
 )
 
@@ -61,6 +62,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	defer store.Close()
 
+	agents, err := runs.Open(ctx, root, runs.Options{})
+	if err != nil {
+		return err
+	}
+	defer agents.Close()
+
 	listener, err := listenLoopback(*addr)
 	if err != nil {
 		return err
@@ -68,12 +75,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flows := newOnboarding(runtimes.Options{})
 	// Shutdown releases every child, after the server stops taking requests.
 	defer flows.Close()
-	handler, err := newHandler(store, appDetect(runtimes.Options{}), flows, runtimes.Options{})
+	handler, err := newHandler(store, appDetect(runtimes.Options{}), flows, runtimes.Options{}, agents)
 	if err != nil {
 		listener.Close()
 		return err
 	}
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+
+	// Deferred after agents.Close, so that it stops first.
+	supervised := make(chan struct{})
+	superviseCtx, stopSupervising := context.WithCancel(ctx)
+	go func() {
+		defer close(supervised)
+		supervise(superviseCtx, agents, stderr)
+	}()
+	defer func() { stopSupervising(); <-supervised }()
 
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
@@ -91,6 +107,31 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return server.Close()
 	}
 	return nil
+}
+
+// supervise reconciles the runs with tmux until ctx is cancelled. It starts
+// with the runs left by an earlier process, and leaves tmux running when it
+// stops.
+func supervise(ctx context.Context, agents *runs.Manager, stderr io.Writer) {
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	last := ""
+	for {
+		err := agents.Reconcile(ctx)
+		// A lasting failure is reported once.
+		if err != nil && ctx.Err() == nil && err.Error() != last {
+			fmt.Fprintln(stderr, "lunar: reconcile runs:", err)
+		}
+		last = ""
+		if err != nil {
+			last = err.Error()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // dataRoot resolves the product data root. It never depends on the current

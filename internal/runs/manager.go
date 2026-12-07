@@ -1,0 +1,402 @@
+// Package runs owns Lunar's agent runs: at most one live tmux session per card,
+// recorded under the data root at runs/db.sqlite so that it outlives Lunar.
+//
+// Runs never read or change the board. Closing a Manager leaves tmux running.
+package runs
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Options configures a Manager. The zero value is the app's.
+type Options struct {
+	// Tmux is the tmux executable, "tmux" by default.
+	Tmux string
+	// SocketDir holds the tmux server socket, by default a private directory
+	// in /tmp: socket paths have a short length limit.
+	SocketDir string
+}
+
+// Manager is the run store of one data root together with its tmux sessions.
+// It is safe for concurrent use, also by several processes.
+type Manager struct {
+	store  *store
+	tmux   tmux
+	socket string
+	lock   string
+}
+
+// Open opens the runs under the absolute data root.
+func Open(ctx context.Context, root string, opts Options) (*Manager, error) {
+	if !filepath.IsAbs(root) {
+		return nil, fmt.Errorf("data root %q must be an absolute path: %w", root, ErrInvalid)
+	}
+	if opts.Tmux == "" {
+		opts.Tmux = "tmux"
+	}
+	if opts.SocketDir == "" {
+		opts.SocketDir = "/tmp/lunar-" + strconv.Itoa(os.Getuid())
+	}
+	dir := filepath.Join(root, "runs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create run directory: %w", err)
+	}
+	st, err := openStore(ctx, filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(root)))
+	return &Manager{
+		store:  st,
+		tmux:   tmux{opts.Tmux},
+		socket: filepath.Join(opts.SocketDir, fmt.Sprintf("%x", sum[:8])),
+		lock:   filepath.Join(dir, "lock"),
+	}, nil
+}
+
+// Close releases the store.
+func (m *Manager) Close() error { return m.store.db.Close() }
+
+// exclusive runs fn holding the supervision lock of the data root. Spawning,
+// reconciling and ending all hold it, so none of them ever sees another's
+// half-made session, in this process or another.
+func (m *Manager) exclusive(fn func() error) error {
+	f, err := os.OpenFile(m.lock, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("lock runs: %w", err)
+	}
+	defer f.Close() // releases the lock
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("lock runs: %w", err)
+	}
+	return fn()
+}
+
+// Command is the process a run executes in its pane.
+type Command struct {
+	// Argv starts with an absolute path.
+	Argv []string
+	// Env holds KEY=VALUE additions to the tmux server's environment.
+	Env []string
+}
+
+// Start reserves the card and spawns its session. build is called once, after
+// the reservation, with the new run; it must not call Start, End or Reconcile.
+//
+// A retry with the same non-empty requestKey returns the run of the first
+// attempt, whatever became of it, and spawns nothing. A card that already has a
+// live run returns that run with ErrCardBusy. If spawning fails the run is
+// ended; if its outcome is unknown the run stays reserved, holding the card,
+// until Reconcile can tell. In both cases the error comes with the run.
+func (m *Manager) Start(ctx context.Context, spec Spec, requestKey string, build func(Run) (Command, error)) (Run, error) {
+	if spec.CardID == "" || spec.Runtime == "" || !filepath.IsAbs(spec.Cwd) {
+		return Run{}, fmt.Errorf("run needs a card, a runtime and an absolute directory: %w", ErrInvalid)
+	}
+	// Once reserved, a caller going away must not abandon the spawn half way.
+	ctx = context.WithoutCancel(ctx)
+	var run Run
+	err := m.exclusive(func() error {
+		// Finalize a dead run of this card, so that it does not block.
+		if err := m.reconcile(ctx, spec.CardID); err != nil {
+			return err
+		}
+		if err := privateDir(filepath.Dir(m.socket)); err != nil {
+			return err
+		}
+		var created bool
+		var err error
+		run, created, err = m.store.reserve(ctx, spec, requestKey, m.socket)
+		if err != nil || !created {
+			return err
+		}
+		err = m.spawn(ctx, run, build)
+		if after, readErr := m.store.run(ctx, run.ID); readErr == nil {
+			run = after
+		}
+		return err
+	})
+	return run, err
+}
+
+func (m *Manager) spawn(ctx context.Context, run Run, build func(Run) (Command, error)) error {
+	var command Command
+	var err error
+	// tmux would silently start elsewhere if the directory were missing.
+	if info, statErr := os.Stat(run.Cwd); statErr != nil || !info.IsDir() {
+		err = fmt.Errorf("directory %q is not available: %w", run.Cwd, ErrInvalid)
+	} else {
+		command, err = build(run)
+	}
+	if err == nil && (len(command.Argv) == 0 || !filepath.IsAbs(command.Argv[0]) || strings.Contains(command.Argv[0], "=")) {
+		err = fmt.Errorf("command must start with an absolute path without '=': %w", ErrInvalid)
+	}
+	if err != nil {
+		return errors.Join(err, m.store.finish(ctx, run.ID, SpawnFailed))
+	}
+	pane, err := m.tmux.spawn(ctx, run.Socket, run.ID, run.Cwd, command.Env, command.Argv)
+	if err == nil {
+		pane.ServerStarted, err = processStarted(ctx, pane.ServerPID)
+		if err == nil && pane.ServerStarted != "" {
+			return m.store.attach(ctx, run.ID, pane)
+		}
+	}
+	// The session may exist all the same: ask tmux.
+	if checkErr := m.check(ctx, run, m.lister(ctx)); checkErr != nil {
+		return errors.Join(err, checkErr)
+	}
+	after, readErr := m.store.run(ctx, run.ID)
+	if readErr != nil || after.State == Starting {
+		return readErr
+	}
+	if err == nil {
+		err = errors.New("tmux session ended as it started")
+	}
+	return err
+}
+
+// privateDir creates dir, refusing one that another user could write to.
+func privateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create socket directory: %w", err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("check socket directory: %w", err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 || !ok || int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("socket directory %q is not private to this user", dir)
+	}
+	return nil
+}
+
+// Reconcile compares every live run with tmux: a matching session is adopted, a
+// missing pane ends its run, and an unclear answer only marks the run
+// disconnected.
+func (m *Manager) Reconcile(ctx context.Context) error {
+	return m.exclusive(func() error { return m.reconcile(ctx, "") })
+}
+
+// orphanWindow is how long a failed spawn is watched for a session that its
+// tmux client created late, after Lunar had stopped waiting.
+const orphanWindow = time.Hour
+
+// reconcile checks the live runs of cardID, or all of them when it is empty.
+// The caller holds the supervision lock.
+func (m *Manager) reconcile(ctx context.Context, cardID string) error {
+	live, err := m.store.runs(ctx, `state <> ? AND (? = '' OR card_id = ?)`, Ended, cardID, cardID)
+	if err != nil {
+		return err
+	}
+	list := m.lister(ctx)
+	var errs []error
+	for _, run := range live {
+		errs = append(errs, m.check(ctx, run, list))
+	}
+	failed, err := m.store.runs(ctx, `end_reason = ? AND ended_at > ? AND (? = '' OR card_id = ?)`,
+		SpawnFailed, time.Now().Add(-orphanWindow).UnixMilli(), cardID, cardID)
+	if err != nil {
+		return err
+	}
+	for _, run := range failed {
+		rows, err := list(run.Socket)
+		if err != nil {
+			continue // looked at again next time
+		}
+		for _, row := range rows {
+			if row.owner == run.ID {
+				errs = append(errs, m.tmux.kill(ctx, run.Socket, run.ID, row.PaneID))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// lister lists each server's panes once.
+func (m *Manager) lister(ctx context.Context) func(string) ([]paneRow, error) {
+	type result struct {
+		rows []paneRow
+		err  error
+	}
+	seen := map[string]result{}
+	return func(socket string) ([]paneRow, error) {
+		r, ok := seen[socket]
+		if !ok {
+			r.rows, r.err = m.tmux.panes(ctx, socket)
+			seen[socket] = r
+		}
+		return r.rows, r.err
+	}
+}
+
+// find returns run's pane among rows. With a recorded identity every part of it
+// must match; without one, the ownership marker does.
+func find(run Run, rows []paneRow) (paneRow, bool) {
+	for _, row := range rows {
+		if row.owner != run.ID {
+			continue
+		}
+		if p := run.Pane; p.PaneID == "" || row.ServerPID == p.ServerPID && row.SessionID == p.SessionID &&
+			row.PaneID == p.PaneID && row.PanePID == p.PanePID {
+			return row, true
+		}
+	}
+	return paneRow{}, false
+}
+
+// check brings one live run up to date. Only a store failure is an error.
+func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneRow, error)) error {
+	rows, err := list(run.Socket)
+	if err != nil {
+		return m.store.setDisconnected(ctx, run.ID, true)
+	}
+	row, found := find(run, rows)
+	switch {
+	case found && !row.dead:
+		if run.State == Reserved {
+			pane := row.Pane
+			pane.ServerStarted, err = processStarted(ctx, pane.ServerPID)
+			if err != nil || pane.ServerStarted == "" {
+				return m.store.setDisconnected(ctx, run.ID, true)
+			}
+			return m.store.attach(ctx, run.ID, pane)
+		}
+		return m.store.setDisconnected(ctx, run.ID, false)
+	case found:
+		if err := m.tmux.kill(ctx, run.Socket, run.ID, row.PaneID); err != nil {
+			return m.store.setDisconnected(ctx, run.ID, true)
+		}
+	case run.Pane.ServerPID != 0 && !slices.ContainsFunc(rows, func(r paneRow) bool { return r.ServerPID == run.Pane.ServerPID }):
+		// The run's server did not answer at the socket. If it is still running
+		// it has only become unreachable, as when the socket file is removed,
+		// even if a newer server now listens there.
+		started, err := processStarted(ctx, run.Pane.ServerPID)
+		if err != nil || started == run.Pane.ServerStarted {
+			return m.store.setDisconnected(ctx, run.ID, true)
+		}
+	}
+	if run.State == Reserved {
+		return m.store.finish(ctx, run.ID, SpawnFailed)
+	}
+	return m.store.finish(ctx, run.ID, Exited)
+}
+
+// End terminates one run's session and no other. Ending an ended run changes
+// nothing. If tmux cannot confirm the session is gone the run stays live and
+// the error is ErrUncertain.
+func (m *Manager) End(ctx context.Context, id string) (Run, error) {
+	ctx = context.WithoutCancel(ctx)
+	var run Run
+	err := m.exclusive(func() error {
+		var err error
+		if run, err = m.store.run(ctx, id); err != nil || !run.Live() {
+			return err
+		}
+		if err := m.check(ctx, run, m.lister(ctx)); err != nil {
+			return err
+		}
+		if run, err = m.store.run(ctx, id); err != nil || !run.Live() {
+			return err
+		}
+		if run.Disconnected {
+			return ErrUncertain
+		}
+		if err := m.tmux.kill(ctx, run.Socket, run.ID, run.Pane.PaneID); err != nil {
+			return err
+		}
+		rows, err := m.tmux.panes(ctx, run.Socket)
+		if err != nil {
+			return err
+		}
+		if _, found := find(run, rows); found {
+			return fmt.Errorf("session survived: %w", ErrUncertain)
+		}
+		if err := m.store.finish(ctx, id, Stopped); err != nil {
+			return err
+		}
+		run, err = m.store.run(ctx, id)
+		return err
+	})
+	return run, err
+}
+
+// Run returns the run with id.
+func (m *Manager) Run(ctx context.Context, id string) (Run, error) { return m.store.run(ctx, id) }
+
+// Live returns the runs that hold their cards, oldest first.
+func (m *Manager) Live(ctx context.Context) ([]Run, error) {
+	return m.store.runs(ctx, `state <> ?`, Ended)
+}
+
+// Latest returns the card's most recent run, live or ended.
+func (m *Manager) Latest(ctx context.Context, cardID string) (Run, error) {
+	all, err := m.store.runs(ctx, `card_id = ?`, cardID)
+	if err != nil {
+		return Run{}, err
+	}
+	if len(all) == 0 {
+		return Run{}, ErrNotFound
+	}
+	return all[len(all)-1], nil
+}
+
+// MarkReady records that a starting run accepts input.
+func (m *Manager) MarkReady(ctx context.Context, id string) error {
+	ok, err := m.store.change(ctx, `UPDATE runs SET state = ? WHERE id = ? AND state IN (?, ?)`,
+		Ready, id, Starting, Ready)
+	return m.allowed(ctx, id, ok, err)
+}
+
+// SetRuntimeSession records the runtime's own session ID, which then stays.
+func (m *Manager) SetRuntimeSession(ctx context.Context, id, session string) error {
+	if session == "" {
+		return ErrInvalid
+	}
+	ok, err := m.store.change(ctx, `UPDATE runs SET runtime_session = ?1 WHERE id = ?2 AND runtime_session IN ('', ?1)`,
+		session, id)
+	return m.allowed(ctx, id, ok, err)
+}
+
+// ClaimKickoff reports true to exactly one caller per live run, which may then
+// send the kickoff. The claim is durable, so a restart never sends it again.
+func (m *Manager) ClaimKickoff(ctx context.Context, id string) (bool, error) {
+	ok, err := m.store.change(ctx, `UPDATE runs SET kickoff_claimed = 1 WHERE id = ? AND state = ? AND kickoff_claimed = 0`,
+		id, Ready)
+	if err != nil || ok {
+		return ok, err
+	}
+	_, err = m.store.run(ctx, id)
+	return false, err
+}
+
+func (m *Manager) allowed(ctx context.Context, id string, ok bool, err error) error {
+	if err != nil || ok {
+		return err
+	}
+	if _, err := m.store.run(ctx, id); err != nil {
+		return err
+	}
+	return ErrConflict
+}
+
+// Append records an event of a run, once per source key. Ended runs accept
+// events too, so that the end of a transcript can be saved.
+func (m *Manager) Append(ctx context.Context, id, sourceKey, kind string, payload json.RawMessage) (Event, bool, error) {
+	return m.store.appendEvent(ctx, id, sourceKey, kind, payload)
+}
+
+// Events returns a page of a run's events in order.
+func (m *Manager) Events(ctx context.Context, id string, p Page) ([]Event, error) {
+	return m.store.events(ctx, id, p)
+}

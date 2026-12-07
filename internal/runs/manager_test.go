@@ -1,0 +1,448 @@
+package runs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fixture is a data root with its own tmux server.
+type fixture struct {
+	t    *testing.T
+	root string
+	cwd  string
+	opts Options
+	m    *Manager
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	bin, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux is not installed")
+	}
+	// Short, because of the socket path limit.
+	sockets, err := os.MkdirTemp("/tmp", "lr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{t: t, root: t.TempDir(), cwd: t.TempDir(), opts: Options{Tmux: bin, SocketDir: sockets}}
+	f.open()
+	t.Cleanup(func() {
+		f.tmux("kill-server")
+		f.m.Close()
+		os.RemoveAll(sockets)
+	})
+	return f
+}
+
+// open starts a Manager as a restarted Lunar would.
+func (f *fixture) open() {
+	f.t.Helper()
+	if f.m != nil {
+		f.m.Close()
+	}
+	m, err := Open(context.Background(), f.root, f.opts)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.m = m
+}
+
+func (f *fixture) spec(card string) Spec {
+	return Spec{CardID: card, Cwd: f.cwd, Runtime: "fixture", Model: "m", Effort: "high", Mode: "auto"}
+}
+
+func sleeper(Run) (Command, error) { return Command{Argv: []string{"/bin/sleep", "60"}}, nil }
+
+func (f *fixture) start(card string) Run {
+	f.t.Helper()
+	run, err := f.m.Start(context.Background(), f.spec(card), "", sleeper)
+	if err != nil || run.State != Starting {
+		f.t.Fatalf("start = %+v, %v", run, err)
+	}
+	return run
+}
+
+func (f *fixture) tmux(args ...string) string {
+	out, _, _ := tmux{f.opts.Tmux}.command(context.Background(), f.m.socket, args...)
+	return strings.TrimSpace(out)
+}
+
+func (f *fixture) sessions() int {
+	return len(strings.Fields(f.tmux("list-sessions", "-F", "#{session_id}")))
+}
+
+// settle reconciles until the run is in state; a dying tmux server can leave
+// one look unclear.
+func (f *fixture) settle(id string, state State) Run {
+	f.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := f.m.Reconcile(context.Background()); err != nil {
+			f.t.Fatal(err)
+		}
+		run, err := f.m.Run(context.Background(), id)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if run.State == state && !run.Disconnected {
+			return run
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("run stayed %+v, want %s", run, state)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestConcurrentStartsReserveOnce(t *testing.T) {
+	f := newFixture(t)
+	other, err := Open(context.Background(), f.root, f.opts) // a second process
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	builds, winners, ids := 0, 0, map[string]bool{}
+	for i := range 8 {
+		m := f.m
+		if i%2 == 1 {
+			m = other
+		}
+		wg.Go(func() {
+			run, err := m.Start(context.Background(), f.spec("card"), fmt.Sprint("key", i), func(r Run) (Command, error) {
+				mu.Lock()
+				builds++
+				mu.Unlock()
+				time.Sleep(50 * time.Millisecond) // slow spawn
+				return sleeper(r)
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			ids[run.ID] = true
+			if err == nil {
+				winners++
+			} else if !errors.Is(err, ErrCardBusy) {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if builds != 1 || winners != 1 || len(ids) != 1 || f.sessions() != 1 {
+		t.Fatalf("builds %d, winners %d, runs %d, sessions %d", builds, winners, len(ids), f.sessions())
+	}
+}
+
+func TestRetryWithSameKeySpawnsNothing(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	first, err := f.m.Start(ctx, f.spec("card"), "k", sleeper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	never := func(Run) (Command, error) { t.Fatal("spawned again"); return Command{}, nil }
+	again, err := f.m.Start(ctx, f.spec("card"), "k", never)
+	if err != nil || again.ID != first.ID {
+		t.Fatalf("retry = %+v, %v", again, err)
+	}
+	changed := f.spec("card")
+	changed.Model = "other"
+	if _, err := f.m.Start(ctx, changed, "k", never); !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed retry: %v", err)
+	}
+	if _, err := f.m.End(ctx, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	again, err = f.m.Start(ctx, f.spec("card"), "k", never)
+	if err != nil || again.ID != first.ID || again.State != Ended {
+		t.Fatalf("retry after end = %+v, %v", again, err)
+	}
+	fresh := f.start("card")
+	if fresh.ID == first.ID {
+		t.Fatal("run ID reused")
+	}
+}
+
+func TestRestartAdoptsLiveSessionAndKickoffStaysClaimed(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run := f.start("card")
+	if ok, _ := f.m.ClaimKickoff(ctx, run.ID); ok {
+		t.Fatal("kickoff claimed before ready")
+	}
+	if err := f.m.MarkReady(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.m.ClaimKickoff(ctx, run.ID); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	f.open()
+	got := f.settle(run.ID, Ready)
+	if got.Pane != run.Pane || got.Spec != run.Spec {
+		t.Fatalf("identity changed: %+v, was %+v", got, run)
+	}
+	if ok, err := f.m.ClaimKickoff(ctx, run.ID); ok || err != nil {
+		t.Fatal("kickoff claimed twice", ok, err)
+	}
+}
+
+func TestCrashAroundSpawn(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// After the reservation, before tmux exists.
+	lost, _, err := f.m.store.reserve(ctx, f.spec("lost"), "", f.m.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// After tmux appears, before its identity is recorded.
+	if err := privateDir(f.opts.SocketDir); err != nil {
+		t.Fatal(err)
+	}
+	made, _, err := f.m.store.reserve(ctx, f.spec("made"), "", f.m.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane, err := f.m.tmux.spawn(ctx, f.m.socket, made.ID, f.cwd, nil, []string{"/bin/sleep", "60"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.open()
+	if got := f.settle(lost.ID, Ended); got.EndReason != SpawnFailed {
+		t.Fatalf("lost = %+v", got)
+	}
+	if got := f.settle(made.ID, Starting); got.Pane.PaneID != pane.PaneID || got.Pane.PanePID != pane.PanePID {
+		t.Fatalf("adopted %+v, spawned %+v", got.Pane, pane)
+	}
+
+	// The lost run's tmux client finishing late leaves no second worker.
+	if _, err := f.m.tmux.spawn(ctx, f.m.socket, lost.ID, f.cwd, nil, []string{"/bin/sleep", "60"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.sessions(); n != 1 {
+		t.Fatalf("%d sessions", n)
+	}
+}
+
+func TestMissingPaneEndsOnlyItsRun(t *testing.T) {
+	f := newFixture(t)
+	a, b := f.start("a"), f.start("b")
+	f.tmux("kill-session", "-t", a.Pane.PaneID)
+	if got := f.settle(a.ID, Ended); got.EndReason != Exited || got.EndedAt == nil {
+		t.Fatalf("a = %+v", got)
+	}
+	f.settle(b.ID, Starting)
+}
+
+func TestEndLeavesOtherPaneLive(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	a, b := f.start("a"), f.start("b")
+	for range 2 {
+		got, err := f.m.End(ctx, a.ID)
+		if err != nil || got.State != Ended || got.EndReason != Stopped {
+			t.Fatalf("end = %+v, %v", got, err)
+		}
+	}
+	f.settle(b.ID, Starting)
+	if f.sessions() != 1 {
+		t.Fatal("wrong number of sessions")
+	}
+}
+
+func TestReusedNamesAndIDsAreNotAdopted(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run := f.start("card")
+	// A new server hands out the same session and pane IDs, under our name.
+	f.tmux("kill-server")
+	time.Sleep(200 * time.Millisecond)
+	f.tmux("new-session", "-d", "-s", "lunar-"+run.ID, "/bin/sleep", "60")
+	if got := f.settle(run.ID, Ended); got.EndReason != Exited {
+		t.Fatalf("got %+v", got)
+	}
+	if _, err := f.m.End(ctx, run.ID); err != nil || f.sessions() != 1 {
+		t.Fatal("the unrelated session was touched", err)
+	}
+	// Nor is a reservation matched by name alone.
+	reserved, _, err := f.m.store.reserve(ctx, f.spec("other"), "", f.m.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.tmux("new-session", "-d", "-s", "lunar-"+reserved.ID, "/bin/sleep", "60")
+	f.settle(reserved.ID, Ended)
+	if f.sessions() != 2 {
+		t.Fatal("an unrelated session was killed")
+	}
+}
+
+func TestRespawnedPaneIsNotAdopted(t *testing.T) {
+	f := newFixture(t)
+	run := f.start("card")
+	f.tmux("respawn-pane", "-k", "-t", run.Pane.PaneID, "/bin/sleep 60")
+	f.settle(run.ID, Ended)
+	if f.sessions() != 1 {
+		t.Fatal("another process was killed")
+	}
+}
+
+func TestUncertainConnectionKeepsRun(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run := f.start("card")
+
+	broken := filepath.Join(t.TempDir(), "tmux")
+	if err := os.WriteFile(broken, []byte("#!/bin/sh\necho 'lost server' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	check := func(why string) {
+		t.Helper()
+		if err := f.m.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got, err := f.m.End(ctx, run.ID)
+		if !errors.Is(err, ErrUncertain) || !got.Live() || !got.Disconnected {
+			t.Fatalf("%s: %+v, %v", why, got, err)
+		}
+		if _, err := f.m.Start(ctx, f.spec("card"), "", sleeper); !errors.Is(err, ErrCardBusy) {
+			t.Fatalf("%s: second start: %v", why, err)
+		}
+	}
+	for _, bin := range []string{broken, filepath.Join(t.TempDir(), "absent")} {
+		f.m.tmux.bin = bin
+		check(bin)
+	}
+	f.m.tmux.bin = f.opts.Tmux
+
+	// A running server whose socket file has been removed.
+	moved := f.m.socket + ".moved"
+	if err := os.Rename(f.m.socket, moved); err != nil {
+		t.Fatal(err)
+	}
+	check("socket removed")
+	// Even once another card has started a new server on that path.
+	other := f.start("other")
+	check("socket replaced")
+	if _, err := f.m.End(ctx, other.ID); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := os.Rename(moved, f.m.socket); err != nil {
+		t.Fatal(err)
+	}
+	f.settle(run.ID, Starting)
+}
+
+func TestFailedSpawnFreesCard(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run, err := f.m.Start(ctx, f.spec("card"), "", func(Run) (Command, error) { return Command{}, errors.New("no adapter") })
+	if err == nil || run.State != Ended || run.EndReason != SpawnFailed {
+		t.Fatalf("got %+v, %v", run, err)
+	}
+	gone := f.spec("card")
+	gone.Cwd = filepath.Join(f.cwd, "gone")
+	if _, err := f.m.Start(ctx, gone, "", sleeper); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	f.start("card")
+}
+
+// The command gets its directory, environment and arguments verbatim, with no
+// shell in between.
+func TestSpawnPassesArgumentsVerbatim(t *testing.T) {
+	f := newFixture(t)
+	f.cwd = filepath.Join(f.cwd, "a #{pid} dir;")
+	if err := os.Mkdir(f.cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "out")
+	args := []string{"-lead", "two\nlines", "$HOME `x` 'q' \"d\"", "semi;", ";", `\;`, "ünï #{pid}"}
+	_, err := f.m.Start(context.Background(), f.spec("card"), "", func(Run) (Command, error) {
+		script := `{ pwd -P; printf '[%s]' "$X" "$@"; } > "$0.tmp"; mv "$0.tmp" "$0"; sleep 60`
+		return Command{Argv: append([]string{"/bin/sh", "-c", script, out}, args...), Env: []string{"X=v #{pid};"}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := filepath.EvalSymlinks(f.cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := cwd + "\n[v #{pid};][" + strings.Join(args, "][") + "]"
+	var got []byte
+	for range 250 {
+		if got, err = os.ReadFile(out); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if string(got) != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestEvents(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	a, b := f.start("a"), f.start("b")
+	add := func(id, key string, wantSeq int64, wantAdded bool) {
+		t.Helper()
+		ev, added, err := f.m.Append(ctx, id, key, "text", json.RawMessage(`{"k":"`+key+`"}`))
+		if err != nil || ev.Seq != wantSeq || added != wantAdded {
+			t.Fatalf("append %s = %+v, %v, %v", key, ev, added, err)
+		}
+	}
+	add(a.ID, "x", 1, true)
+	add(a.ID, "y", 2, true)
+	add(a.ID, "x", 1, false)
+	add(b.ID, "x", 1, true)
+	if _, err := f.m.End(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	add(a.ID, "z", 3, true)
+
+	seqs := func(p Page) string {
+		t.Helper()
+		events, err := f.m.Events(ctx, a.ID, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s []int64
+		for _, ev := range events {
+			s = append(s, ev.Seq)
+		}
+		return fmt.Sprint(s)
+	}
+	zero, one := int64(0), int64(1)
+	for _, c := range []struct {
+		page Page
+		want string
+	}{
+		{Page{}, "[1 2 3]"}, {Page{Limit: 2}, "[2 3]"}, {Page{Before: 2}, "[1]"},
+		{Page{After: &zero, Limit: 2}, "[1 2]"}, {Page{After: &one}, "[2 3]"},
+	} {
+		if got := seqs(c.page); got != c.want {
+			t.Errorf("%+v = %s, want %s", c.page, got, c.want)
+		}
+	}
+	if _, _, err := f.m.Append(ctx, "nope", "k", "text", json.RawMessage(`{}`)); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+}

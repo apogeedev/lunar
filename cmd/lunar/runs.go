@@ -1,0 +1,76 @@
+package main
+
+import (
+	"net/http"
+	"strconv"
+
+	"lunar/internal/runs"
+)
+
+// registerRuns serves the runs to the app page only. Every call about one run
+// names it, so a stale page never reaches a later run of the same card.
+// Starting a run is not served here.
+func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager) {
+	mux.HandleFunc("GET /api/runs", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		live, err := agents.Live(r.Context())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"runs": live})
+	}))
+	// The card's latest run, for reading its record after it has ended.
+	mux.HandleFunc("GET /api/cards/{id}/run", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		run, err := agents.Latest(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, run)
+	}))
+	mux.HandleFunc("GET /api/runs/{run}/events", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		page, err := eventPage(r)
+		if err != nil {
+			writeError(w, runs.ErrInvalid)
+			return
+		}
+		events, err := agents.Events(r.Context(), r.PathValue("run"), page)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	}))
+	mux.HandleFunc("POST /api/runs/{run}/end", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		run, err := agents.End(r.Context(), r.PathValue("run"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, run)
+	}))
+}
+
+// eventPage reads the optional after, before and limit query parameters.
+func eventPage(r *http.Request) (runs.Page, error) {
+	var page runs.Page
+	query := r.URL.Query()
+	for _, name := range []string{"after", "before", "limit"} {
+		if !query.Has(name) {
+			continue
+		}
+		n, err := strconv.ParseInt(query.Get(name), 10, 64)
+		if err != nil || n < 0 {
+			return page, runs.ErrInvalid
+		}
+		switch name {
+		case "after":
+			page.After = &n
+		case "before":
+			page.Before = n
+		case "limit":
+			page.Limit = int(min(n, runs.MaxPage))
+		}
+	}
+	return page, nil
+}

@@ -20,6 +20,7 @@ a project, and catches up within 5 seconds afterwards.
 ## Build and run
 
 Prerequisites: Go 1.26.5 or newer and `make`. The first build downloads Go modules.
+Agent runs also need `tmux` 3.2 or newer.
 
 From the repository root, build first and run second:
 
@@ -49,6 +50,11 @@ Lunar keeps product data under `~/.lunar`, creating it on startup:
 - `.bdd/bdd.sqlite` holds the cards, as a [bdd](https://github.com/viq111/bdd)
   workspace
 - `board/db.sqlite` holds the project catalog
+- `runs/db.sqlite` holds agent runs and their events
+
+Each live run is a tmux session on a server of its own for the data root, with
+its socket under `/tmp/lunar-<uid>/`. Stopping Lunar leaves these sessions
+running, and the next start picks them up.
 
 For an isolated run, name another data root:
 

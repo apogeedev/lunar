@@ -32,7 +32,7 @@ func updateHandler(t *testing.T, scripts map[string]string) (http.Handler, strin
 	opts := runtimes.Options{Path: bin, Env: []string{}, Timeout: 3 * time.Second}
 	flows := newOnboarding(opts)
 	t.Cleanup(flows.Close)
-	h, err := newHandler(store, appDetect(opts), flows, opts)
+	h, err := newHandler(store, appDetect(opts), flows, opts, testRuns(t))
 	if err != nil {
 		t.Fatal(err)
 	}

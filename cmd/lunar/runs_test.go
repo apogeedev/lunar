@@ -1,0 +1,75 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"lunar/internal/runs"
+)
+
+func testRuns(t *testing.T) *runs.Manager {
+	t.Helper()
+	// Short, because of the socket path limit.
+	sockets, err := os.MkdirTemp("/tmp", "lr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockets) })
+	m, err := runs.Open(context.Background(), t.TempDir(), runs.Options{SocketDir: sockets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	return m
+}
+
+func TestRunAPI(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux is not installed")
+	}
+	ctx := context.Background()
+	agents := testRuns(t)
+	mux := http.NewServeMux()
+	registerRuns(mux, "token", agents)
+	do := func(method, path, token string, status int, contains string) {
+		t.Helper()
+		req := httptest.NewRequest(method, "http://127.0.0.1"+path, nil)
+		req.Header.Set(sessionHeader, token)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != status || !strings.Contains(rec.Body.String(), contains) {
+			t.Errorf("%s %s: status %d, body %q", method, path, rec.Code, rec.Body.String())
+		}
+	}
+	do("GET", "/api/runs", "token", http.StatusOK, `{"runs":[]}`)
+	do("GET", "/api/cards/c/run", "token", http.StatusNotFound, "run_not_found")
+
+	run, err := agents.Start(ctx, runs.Spec{CardID: "c", Cwd: t.TempDir(), Runtime: "fixture"}, "",
+		func(runs.Run) (runs.Command, error) { return runs.Command{Argv: []string{"/bin/sleep", "60"}}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { agents.End(ctx, run.ID) })
+	if _, _, err := agents.Append(ctx, run.ID, "k", "text", json.RawMessage(`{"t":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/runs", "/api/cards/c/run", "/api/runs/" + run.ID + "/events"} {
+		do("GET", path, "wrong", http.StatusForbidden, "no_session")
+	}
+	do("POST", "/api/runs/"+run.ID+"/end", "", http.StatusForbidden, "no_session")
+	do("GET", "/api/runs", "token", http.StatusOK, `"id":"`+run.ID+`"`)
+	do("GET", "/api/runs/"+run.ID+"/events?after=0", "token", http.StatusOK, `"payload":{"t":1}`)
+	do("GET", "/api/runs/"+run.ID+"/events?after=1", "token", http.StatusOK, `{"events":[]}`)
+	do("GET", "/api/runs/"+run.ID+"/events?after=x", "token", http.StatusBadRequest, "invalid")
+	do("GET", "/api/runs/other/events", "token", http.StatusNotFound, "run_not_found")
+	do("POST", "/api/runs/other/end", "token", http.StatusNotFound, "run_not_found")
+	do("POST", "/api/runs/"+run.ID+"/end", "token", http.StatusOK, `"endReason":"stopped"`)
+	do("GET", "/api/runs", "token", http.StatusOK, `{"runs":[]}`)
+	do("GET", "/api/cards/c/run", "token", http.StatusOK, `"state":"ended"`)
+}

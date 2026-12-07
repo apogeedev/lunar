@@ -1,0 +1,369 @@
+package runs
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"time"
+
+	_ "modernc.org/sqlite" // database/sql driver "sqlite"
+)
+
+// State is a run's lifecycle stage. It only moves forward, and is unrelated to
+// the card's board column.
+type State string
+
+const (
+	// Reserved holds the card before its tmux session is known to exist.
+	Reserved State = "reserved"
+	// Starting has a live pane that is not yet ready for input.
+	Starting State = "starting"
+	Ready    State = "ready"
+	Ended    State = "ended"
+)
+
+// EndReason says why a run ended.
+type EndReason string
+
+const (
+	// Exited means the run's pane is gone or its process has exited.
+	Exited EndReason = "exited"
+	// Stopped means Lunar ended the run.
+	Stopped EndReason = "stopped"
+	// SpawnFailed means no tmux session was ever found for the run.
+	SpawnFailed EndReason = "spawn_failed"
+)
+
+var (
+	ErrInvalid     = errors.New("invalid run input")
+	ErrNotFound    = errors.New("run not found")
+	ErrCardBusy    = errors.New("card already has a live run")
+	ErrUncertain   = errors.New("tmux state is unknown")
+	ErrConflict    = errors.New("run is not in a state that allows this")
+	errKeyMismatch = fmt.Errorf("request key reused with other selections: %w", ErrConflict)
+)
+
+// Spec is what a run is launched with. It never changes afterwards.
+type Spec struct {
+	CardID  string `json:"cardId"`
+	Cwd     string `json:"cwd"`
+	Runtime string `json:"runtime"`
+	Model   string `json:"model"`
+	Effort  string `json:"effort"`
+	Mode    string `json:"mode"`
+}
+
+// Pane identifies the process Lunar owns. A tmux server restart reuses session
+// and pane IDs, so the server and pane processes are part of the identity.
+type Pane struct {
+	ServerPID int
+	// ServerStarted tells the server process from a later one with its PID.
+	ServerStarted string
+	SessionID     string
+	PaneID        string
+	PanePID       int
+}
+
+// Run is one launch of an agent on a card.
+type Run struct {
+	ID string `json:"id"`
+	Spec
+	State     State     `json:"state"`
+	EndReason EndReason `json:"endReason,omitempty"`
+	// Disconnected means the last look at tmux could not tell whether the run
+	// is alive.
+	Disconnected   bool       `json:"disconnected"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	EndedAt        *time.Time `json:"endedAt,omitempty"`
+	RuntimeSession string     `json:"-"`
+	Socket         string     `json:"-"`
+	Pane           Pane       `json:"-"`
+}
+
+// Live reports whether the run still holds its card.
+func (r Run) Live() bool { return r.State != Ended }
+
+// Event is one entry of a run's record, numbered from 1 within the run.
+type Event struct {
+	Seq       int64           `json:"seq"`
+	Kind      string          `json:"kind"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt time.Time       `json:"createdAt"`
+}
+
+// The partial index makes the reservation atomic across processes.
+const schema = `CREATE TABLE IF NOT EXISTS runs(
+	id TEXT PRIMARY KEY,
+	card_id TEXT NOT NULL,
+	request_key TEXT,
+	cwd TEXT NOT NULL,
+	runtime TEXT NOT NULL,
+	model TEXT NOT NULL,
+	effort TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	state TEXT NOT NULL,
+	end_reason TEXT NOT NULL DEFAULT '',
+	disconnected INTEGER NOT NULL DEFAULT 0,
+	socket TEXT NOT NULL,
+	server_pid INTEGER NOT NULL DEFAULT 0,
+	server_started TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	pane_id TEXT NOT NULL DEFAULT '',
+	pane_pid INTEGER NOT NULL DEFAULT 0,
+	runtime_session TEXT NOT NULL DEFAULT '',
+	kickoff_claimed INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	ended_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS runs_one_live ON runs(card_id) WHERE state <> 'ended';
+CREATE UNIQUE INDEX IF NOT EXISTS runs_request ON runs(card_id, request_key);
+CREATE TABLE IF NOT EXISTS events(
+	run_id TEXT NOT NULL REFERENCES runs(id),
+	seq INTEGER NOT NULL,
+	source_key TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	payload TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY(run_id, seq),
+	UNIQUE(run_id, source_key)
+)`
+
+const columns = `id, card_id, cwd, runtime, model, effort, mode, state, end_reason, disconnected,
+	socket, server_pid, server_started, session_id, pane_id, pane_pid, runtime_session, created_at, ended_at`
+
+// store is the run database. It is safe for concurrent use.
+type store struct{ db *sql.DB }
+
+func openStore(ctx context.Context, path string) (*store, error) {
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, fmt.Errorf("open run store: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create run store: %w", err)
+	}
+	return &store{db}, nil
+}
+
+type row interface{ Scan(...any) error }
+
+func scanRun(r row) (Run, error) {
+	var run Run
+	var created int64
+	var ended sql.NullInt64
+	err := r.Scan(&run.ID, &run.CardID, &run.Cwd, &run.Runtime, &run.Model, &run.Effort, &run.Mode,
+		&run.State, &run.EndReason, &run.Disconnected, &run.Socket,
+		&run.Pane.ServerPID, &run.Pane.ServerStarted, &run.Pane.SessionID, &run.Pane.PaneID, &run.Pane.PanePID,
+		&run.RuntimeSession, &created, &ended)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Run{}, ErrNotFound
+	}
+	if err != nil {
+		return Run{}, fmt.Errorf("read run: %w", err)
+	}
+	run.CreatedAt = time.UnixMilli(created).UTC()
+	if ended.Valid {
+		t := time.UnixMilli(ended.Int64).UTC()
+		run.EndedAt = &t
+	}
+	return run, nil
+}
+
+func (s *store) run(ctx context.Context, id string) (Run, error) {
+	return scanRun(s.db.QueryRowContext(ctx, `SELECT `+columns+` FROM runs WHERE id = ?`, id))
+}
+
+func (s *store) runs(ctx context.Context, where string, args ...any) ([]Run, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+columns+` FROM runs WHERE `+where+` ORDER BY created_at, rowid`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read runs: %w", err)
+	}
+	defer rows.Close()
+	out := []Run{}
+	for rows.Next() {
+		run, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, run)
+	}
+	return out, rows.Err()
+}
+
+// reserve inserts a Reserved run. A repeated request key returns the run it
+// first made, with created false; a card with a live run returns that run and
+// ErrCardBusy.
+func (s *store) reserve(ctx context.Context, spec Spec, key, socket string) (run Run, created bool, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Run{}, false, fmt.Errorf("reserve run: %w", err)
+	}
+	defer tx.Rollback()
+	if key != "" {
+		run, err = scanRun(tx.QueryRowContext(ctx,
+			`SELECT `+columns+` FROM runs WHERE card_id = ? AND request_key = ?`, spec.CardID, key))
+		if err == nil {
+			if run.Spec != spec {
+				return Run{}, false, errKeyMismatch
+			}
+			return run, false, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return Run{}, false, err
+		}
+	}
+	run, err = scanRun(tx.QueryRowContext(ctx,
+		`SELECT `+columns+` FROM runs WHERE card_id = ? AND state <> ?`, spec.CardID, Ended))
+	if err == nil {
+		return run, false, ErrCardBusy
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return Run{}, false, err
+	}
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return Run{}, false, err
+	}
+	run = Run{ID: hex.EncodeToString(raw), Spec: spec, State: Reserved, Socket: socket,
+		CreatedAt: time.UnixMilli(time.Now().UnixMilli()).UTC()}
+	_, err = tx.ExecContext(ctx, `INSERT INTO runs
+		(id, card_id, request_key, cwd, runtime, model, effort, mode, state, socket, created_at)
+		VALUES (?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?)`,
+		run.ID, spec.CardID, key, spec.Cwd, spec.Runtime, spec.Model, spec.Effort, spec.Mode,
+		run.State, socket, run.CreatedAt.UnixMilli())
+	if err != nil {
+		return Run{}, false, fmt.Errorf("reserve run: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Run{}, false, fmt.Errorf("reserve run: %w", err)
+	}
+	return run, true, nil
+}
+
+// change runs an update of one run, reporting whether it matched.
+func (s *store) change(ctx context.Context, query string, args ...any) (bool, error) {
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, fmt.Errorf("update run: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// attach records the pane of a reserved run.
+func (s *store) attach(ctx context.Context, id string, p Pane) error {
+	_, err := s.change(ctx, `UPDATE runs SET state = ?, disconnected = 0,
+		server_pid = ?, server_started = ?, session_id = ?, pane_id = ?, pane_pid = ?
+		WHERE id = ? AND state = ?`,
+		Starting, p.ServerPID, p.ServerStarted, p.SessionID, p.PaneID, p.PanePID, id, Reserved)
+	return err
+}
+
+func (s *store) finish(ctx context.Context, id string, reason EndReason) error {
+	_, err := s.change(ctx, `UPDATE runs SET state = ?, end_reason = ?, disconnected = 0, ended_at = ?
+		WHERE id = ? AND state <> ?`, Ended, reason, time.Now().UnixMilli(), id, Ended)
+	return err
+}
+
+func (s *store) setDisconnected(ctx context.Context, id string, v bool) error {
+	_, err := s.change(ctx, `UPDATE runs SET disconnected = ? WHERE id = ? AND state <> ?`, v, id, Ended)
+	return err
+}
+
+// appendEvent adds an event unless the run already has one from sourceKey, in
+// which case it returns that one with added false.
+func (s *store) appendEvent(ctx context.Context, runID, sourceKey, kind string, payload json.RawMessage) (ev Event, added bool, err error) {
+	if sourceKey == "" || kind == "" || !json.Valid(payload) {
+		return Event{}, false, fmt.Errorf("event needs a source key, a kind and a JSON payload: %w", ErrInvalid)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Event{}, false, fmt.Errorf("append event: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM runs WHERE id = ?`, runID)); err != nil {
+		return Event{}, false, err
+	}
+	ev, err = scanEvent(tx.QueryRowContext(ctx,
+		`SELECT seq, kind, payload, created_at FROM events WHERE run_id = ? AND source_key = ?`, runID, sourceKey))
+	if err == nil {
+		return ev, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Event{}, false, fmt.Errorf("append event: %w", err)
+	}
+	ev = Event{Kind: kind, Payload: payload, CreatedAt: time.UnixMilli(time.Now().UnixMilli()).UTC()}
+	err = tx.QueryRowContext(ctx, `INSERT INTO events (run_id, seq, source_key, kind, payload, created_at)
+		SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4, ?5 FROM events WHERE run_id = ?1 RETURNING seq`,
+		runID, sourceKey, kind, string(payload), ev.CreatedAt.UnixMilli()).Scan(&ev.Seq)
+	if err != nil {
+		return Event{}, false, fmt.Errorf("append event: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Event{}, false, fmt.Errorf("append event: %w", err)
+	}
+	return ev, true, nil
+}
+
+func scanEvent(r row) (Event, error) {
+	var ev Event
+	var payload string
+	var created int64
+	if err := r.Scan(&ev.Seq, &ev.Kind, &payload, &created); err != nil {
+		return Event{}, err
+	}
+	ev.Payload, ev.CreatedAt = json.RawMessage(payload), time.UnixMilli(created).UTC()
+	return ev, nil
+}
+
+// Page selects events: those following After, or else the latest ones before
+// Before (0 for the end of the record).
+type Page struct {
+	After  *int64
+	Before int64
+	Limit  int
+}
+
+// MaxPage is the most events one read returns, and the default.
+const MaxPage = 500
+
+// events returns a page of a run's events in ascending order.
+func (s *store) events(ctx context.Context, runID string, p Page) ([]Event, error) {
+	if _, err := s.run(ctx, runID); err != nil {
+		return nil, err
+	}
+	if p.Limit <= 0 || p.Limit > MaxPage {
+		p.Limit = MaxPage
+	}
+	const cols = `SELECT seq, kind, payload, created_at FROM events WHERE run_id = ?`
+	var rows *sql.Rows
+	var err error
+	switch {
+	case p.After != nil:
+		rows, err = s.db.QueryContext(ctx, cols+` AND seq > ? ORDER BY seq LIMIT ?`, runID, *p.After, p.Limit)
+	default:
+		rows, err = s.db.QueryContext(ctx, `SELECT * FROM (`+cols+
+			` AND (?2 = 0 OR seq < ?2) ORDER BY seq DESC LIMIT ?3) ORDER BY seq`, runID, p.Before, p.Limit)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read events: %w", err)
+	}
+	defer rows.Close()
+	out := []Event{}
+	for rows.Next() {
+		ev, err := scanEvent(rows)
+		if err != nil {
+			return nil, fmt.Errorf("read events: %w", err)
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
