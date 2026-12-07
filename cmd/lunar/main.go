@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"lunar/internal/board"
+	"lunar/internal/claude"
 	"lunar/internal/folderpick"
 	"lunar/internal/launch"
 	"lunar/internal/runs"
@@ -70,8 +71,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	defer agents.Close()
 
-	// No runtime has an adapter yet, so launching answers runtime_unsupported.
-	control := launch.New(agents, store, launch.Options{Workspace: root})
+	// A runtime without an adapter here answers runtime_unsupported.
+	control := launch.New(agents, store, launch.Options{Workspace: root, Adapters: map[string]launch.Adapter{
+		"claude": claude.New(claude.Options{Dir: filepath.Join(root, "runs", "claude")}),
+	}})
 
 	listener, err := listenLoopback(*addr)
 	if err != nil {

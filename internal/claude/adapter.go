@@ -1,0 +1,272 @@
+// Package claude runs Claude Code for a card. It starts the interactive CLI in
+// the run's pane under a session ID of its own, follows that session's
+// transcript and the hooks it registers for this launch only, and drives the
+// forms it recognizes. User settings are never written.
+package claude
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"lunar/internal/launch"
+	"lunar/internal/runs"
+)
+
+// Options configures an Adapter.
+type Options struct {
+	// Dir is an absolute directory for what each run needs across restarts.
+	Dir string
+	// Bin is the executable; by default "claude" as found on PATH at launch.
+	Bin string
+	// Config is Claude Code's configuration directory; by default
+	// $CLAUDE_CONFIG_DIR, or .claude in the home directory.
+	Config string
+	// Env holds KEY=VALUE additions for the worker.
+	Env []string
+	// Wait bounds each wait for the screen to react, 5s by default.
+	Wait time.Duration
+	// Settle is how long a dialog is on screen before it is offered or typed
+	// into, 1s by default: Claude Code drops keys pressed as one appears.
+	Settle time.Duration
+}
+
+// Adapter implements launch.Adapter for Claude Code.
+type Adapter struct{ opts Options }
+
+var _ launch.Adapter = (*Adapter)(nil)
+
+// New makes an Adapter.
+func New(opts Options) *Adapter {
+	if opts.Config == "" {
+		if opts.Config = os.Getenv("CLAUDE_CONFIG_DIR"); opts.Config == "" {
+			home, _ := os.UserHomeDir()
+			opts.Config = filepath.Join(home, ".claude")
+		}
+	}
+	if opts.Wait == 0 {
+		opts.Wait = 5 * time.Second
+	}
+	if opts.Settle == 0 {
+		opts.Settle = time.Second
+	}
+	return &Adapter{opts}
+}
+
+var efforts = []string{"low", "medium", "high", "xhigh", "max"}
+
+// sessionID is the run's own Claude session: a UUID made from the run's random
+// ID, so that it is known again after a restart.
+func sessionID(run runs.Run) string {
+	sum := sha256.Sum256([]byte("lunar-claude-session:" + run.ID))
+	sum[6] = sum[6]&0x0f | 0x40
+	sum[8] = sum[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
+func (a *Adapter) dir(run runs.Run) string   { return filepath.Join(a.opts.Dir, run.ID) }
+func (a *Adapter) hooks(run runs.Run) string { return filepath.Join(a.dir(run), "hooks") }
+
+// hookEvents are the events recorded from the run's own session.
+var hookEvents = []string{"UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure"}
+
+func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }
+
+// settings registers, for this launch, hooks that save what they are given. They
+// decide nothing: they print nothing and always succeed.
+func settings(dir string) (string, error) {
+	command := "d=" + quote(dir) + `; f=$(mktemp "$d/new.XXXXXXXX") && cat >"$f" && mv "$f" "$f.json"; exit 0`
+	hooks := map[string]any{}
+	for _, event := range hookEvents {
+		hooks[event] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command}}}}
+	}
+	b, err := json.Marshal(map[string]any{"hooks": hooks})
+	return string(b), err
+}
+
+// Command implements launch.Adapter.
+func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, error) {
+	bin := a.opts.Bin
+	if bin == "" {
+		found, err := exec.LookPath("claude")
+		if err != nil {
+			return runs.Command{}, fmt.Errorf("find claude: %w", err)
+		}
+		if bin, err = filepath.Abs(found); err != nil {
+			return runs.Command{}, err
+		}
+	}
+	run := s.Run
+	if err := os.MkdirAll(a.hooks(run), 0o700); err != nil {
+		return runs.Command{}, err
+	}
+	hooks, err := settings(a.hooks(run))
+	if err != nil {
+		return runs.Command{}, err
+	}
+	argv := []string{bin, "--session-id", sessionID(run), "--settings", hooks, "--append-system-prompt", s.System}
+	if run.Model != "" {
+		argv = append(argv, "--model", run.Model)
+	}
+	if run.Effort != "" {
+		if !slices.Contains(efforts, run.Effort) {
+			return runs.Command{}, fmt.Errorf("effort %q is not supported: %w", run.Effort, runs.ErrInvalid)
+		}
+		argv = append(argv, "--effort", run.Effort)
+	}
+	switch run.Mode {
+	case "auto":
+		argv = append(argv, "--permission-mode", "acceptEdits")
+	case "yolo":
+		argv = append(argv, "--dangerously-skip-permissions")
+	default:
+		return runs.Command{}, fmt.Errorf("permission mode %q: %w", run.Mode, runs.ErrInvalid)
+	}
+	return runs.Command{Argv: argv, Env: slices.Clone(a.opts.Env)}, nil
+}
+
+// FirstTurn implements launch.Adapter: the context goes in at startup.
+func (a *Adapter) FirstTurn(_, prompt string) string { return prompt }
+
+// typed is what is pasted for text. A leading "!" would turn the composer into
+// a shell prompt, which a leading space prevents.
+func typed(text string) string {
+	if strings.HasPrefix(text, "!") {
+		return " " + text
+	}
+	return text
+}
+
+// await reads frames until ok, or fails after the adapter's wait.
+func (a *Adapter) await(ctx context.Context, term launch.Terminal, ok func(screen) bool) (screen, error) {
+	var last screen
+	var err error
+	for deadline := time.Now().Add(a.opts.Wait); ; time.Sleep(30 * time.Millisecond) {
+		var frame string
+		frame, err = term.Frame(ctx)
+		if err == nil {
+			if last = parseScreen(frame); ok(last) {
+				return last, nil
+			}
+		} else if !errors.Is(err, runs.ErrNotSent) {
+			return last, err
+		}
+		if time.Now().After(deadline) {
+			return last, launch.ErrUnconfirmed
+		}
+	}
+}
+
+// Submit implements launch.Adapter. Enter is pressed only on a composer that
+// shows the text and nothing else, so a draft already there is never sent along.
+func (a *Adapter) Submit(ctx context.Context, run runs.Run, term launch.Terminal, text string) error {
+	frame, err := term.Frame(ctx)
+	if err != nil {
+		return err
+	}
+	if s := parseScreen(frame); s.kind != composerScreen {
+		return fmt.Errorf("no composer: %w", runs.ErrNotSent)
+	}
+	// Noted first, so that the transcript can be matched even after a crash.
+	if err := a.note(run, "sent", text); err != nil {
+		return errors.Join(err, runs.ErrNotSent)
+	}
+	paste := typed(text)
+	if err := term.Paste(ctx, paste); err != nil {
+		return err
+	}
+	// Enter is refused, having written nothing, if the screen redraws after it
+	// was read, as a starting CLI does: read it again.
+	for deadline := time.Now().Add(a.opts.Wait); ; time.Sleep(30 * time.Millisecond) {
+		_, err = a.await(ctx, term, func(s screen) bool { return s.kind == composerScreen && holds(s.text, paste) })
+		if err != nil {
+			return fmt.Errorf("the composer does not show the pasted text alone: %w", err)
+		}
+		err = term.Keys(ctx, "Enter")
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, runs.ErrNotSent) || time.Now().After(deadline) {
+			// The text is in the composer, so this is not "nothing sent".
+			return fmt.Errorf("pasted but not submitted: %v: %w", err, launch.ErrUnconfirmed)
+		}
+	}
+}
+
+// Interrupt implements launch.Adapter. Claude Code puts a prompt it had not yet
+// answered back in the composer, which is then cleared for the next one.
+func (a *Adapter) Interrupt(ctx context.Context, run runs.Run, term launch.Terminal) error {
+	if err := term.Keys(ctx, "Escape"); err != nil {
+		return err
+	}
+	// An interrupted turn runs no hook; Observe reports it over from this.
+	if err := a.note(run, "interrupt", time.Now().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	last := a.lastNote(run, "sent")
+	restored := func(s screen) bool {
+		return last != "" && s.kind == composerScreen && !s.working && holds(s.text, typed(last))
+	}
+	deadline := time.Now().Add(min(a.opts.Wait, time.Second))
+	for time.Now().Before(deadline) {
+		frame, err := term.Frame(ctx)
+		if err == nil && restored(parseScreen(frame)) {
+			// Once only: Ctrl-C on an empty composer starts to quit.
+			_ = term.Keys(ctx, "C-c")
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return nil
+}
+
+// End implements launch.Adapter.
+func (a *Adapter) End(_ context.Context, run runs.Run) error { return os.RemoveAll(a.dir(run)) }
+
+// note appends one value to a run's list of that name.
+func (a *Adapter) note(run runs.Run, name string, value any) error {
+	if err := os.MkdirAll(a.dir(run), 0o700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(a.dir(run), name), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(append(b, '\n'))
+	return errors.Join(err, f.Close())
+}
+
+// notes returns the values of a list, oldest first.
+func (a *Adapter) notes(run runs.Run, name string) (out []json.RawMessage, err error) {
+	b, err := os.ReadFile(filepath.Join(a.dir(run), name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	for line := range strings.Lines(string(b)) {
+		if json.Valid([]byte(line)) {
+			out = append(out, json.RawMessage(strings.TrimSpace(line)))
+		}
+	}
+	return out, err
+}
+
+func (a *Adapter) lastNote(run runs.Run, name string) (value string) {
+	all, _ := a.notes(run, name)
+	if len(all) > 0 {
+		_ = json.Unmarshal(all[len(all)-1], &value)
+	}
+	return value
+}
