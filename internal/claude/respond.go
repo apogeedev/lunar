@@ -458,9 +458,19 @@ func (a *Adapter) answerQuestions(ctx context.Context, run runs.Run, term launch
 	}
 	s, err := a.dialog(ctx, term)
 	if err != nil {
+		if errors.Is(err, launch.ErrStale) {
+			if frame, readErr := term.Frame(ctx); readErr == nil && looksLikeQuestionForm(lines(frame)) {
+				return fmt.Errorf("Claude Code question layout is unsupported; answer in the terminal: %w", errUnsupported)
+			}
+		}
 		return err
 	}
 	if s.kind == questionScreen && activeQuestion(s, req.Questions) < 0 || s.kind != questionScreen && s.kind != reviewScreen {
+		if s.kind != questionScreen && s.kind != reviewScreen {
+			if frame, readErr := term.Frame(ctx); readErr == nil && looksLikeQuestionForm(lines(frame)) {
+				return fmt.Errorf("Claude Code question layout is unsupported; answer in the terminal: %w", errUnsupported)
+			}
+		}
 		return errStale
 	}
 	if err := a.note(run, "answers", map[string]any{"id": req.ID, "answers": replies}); err != nil {
@@ -509,6 +519,9 @@ func (a *Adapter) answerQuestions(ctx context.Context, run runs.Run, term launch
 
 // reviewed reports whether the review lists each question with its answer.
 func reviewed(s screen, all []question, replies []launch.Reply) bool {
+	if !strings.Contains(s.text, "Review your answers") {
+		return reviewedByHeader(s, all, replies)
+	}
 	text := squash(s.text)
 	for i, q := range all {
 		_, after, ok := strings.Cut(text, "●"+squash(q.Question)+"→")
@@ -528,6 +541,56 @@ func reviewed(s screen, all []question, replies []launch.Reply) bool {
 		}
 		// Squashed, the separator is a bare comma.
 		if !joined(strings.ReplaceAll(got, ",", ", "), spaced(want)) {
+			return false
+		}
+	}
+	return true
+}
+
+// Newer Claude Code reviews use each question's short header as the summary
+// key. The value can wrap onto following screen rows.
+func reviewedByHeader(s screen, all []question, replies []launch.Reply) bool {
+	if len(all) != len(replies) {
+		return false
+	}
+	lines := strings.Split(s.text, "\n")
+	from := 0
+	for i, q := range all {
+		if q.Header == "" {
+			return false
+		}
+		prefix := q.Header + ":"
+		at := -1
+		for j := from; j < len(lines); j++ {
+			if strings.HasPrefix(strings.TrimSpace(lines[j]), prefix) {
+				at = j
+				break
+			}
+		}
+		if at < 0 {
+			return false
+		}
+		from = at + 1
+		got := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[at]), prefix))
+		for j := at + 1; j < len(lines); j++ {
+			line := strings.TrimSpace(lines[j])
+			if line == "" || strings.Contains(line, "Submit answers") || strings.Contains(line, "2. Cancel") {
+				break
+			}
+			if slices.ContainsFunc(all, func(other question) bool { return strings.HasPrefix(line, other.Header+":") }) {
+				break
+			}
+			got += line
+		}
+		selected, custom := values(q, replies[i])
+		want := append([]string{}, selected...)
+		if custom != "" {
+			want = append(want, custom)
+		}
+		for j := range want {
+			want[j] = strings.ReplaceAll(squash(want[j]), ",", ", ")
+		}
+		if !joined(strings.ReplaceAll(squash(got), ",", ", "), want) {
 			return false
 		}
 	}
@@ -661,7 +724,9 @@ func (a *Adapter) page(ctx context.Context, term launch.Terminal, s screen, q qu
 	return true, term.Keys(ctx, "Enter")
 }
 
-func emptyField(label string) bool { return strings.TrimSuffix(label, ".") == "Type something" }
+func emptyField(label string) bool {
+	return strings.TrimSuffix(label, ".") == "Type something" || label == "Type something else"
+}
 
 // fill puts text, and only text, in the row to type in.
 func (a *Adapter) fill(ctx context.Context, term launch.Terminal, s *screen, custom int, text string, same func(screen) bool) error {

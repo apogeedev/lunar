@@ -81,12 +81,13 @@ Auto (`--permission-mode acceptEdits`) or YOLO
 and never writes your Claude Code settings; it keeps what they report under
 `runs/claude/` until the run ends.
 
-Lunar reads and answers the dialogs of Claude Code 2.1.337: folder trust,
+Lunar reads and answers the dialogs of Claude Code 2.1.337 and 2.1.339: folder trust,
 questions, tool permissions and plan review. It types nothing into a screen it
 does not recognize. Before using YOLO the first time, run
 `claude --dangerously-skip-permissions` once in a terminal and accept its
-warning, which Lunar leaves to you. Claude Code offers no custom answer to a
-question that shows previews. Answer a permission in the terminal when its
+warning, which Lunar leaves to you. Claude Code 2.1.337 offers no custom answer
+to a question that shows previews; 2.1.339 rejects preview fields before opening
+a question form. Answer a permission in the terminal when its
 dialog is too tall for the pane, or could be for more than one tool call, or
 wraps a long command or path, or the command holds tabs or lines ending in
 space.

@@ -83,6 +83,7 @@ func TestScreens(t *testing.T) {
 		"two choices":                  {permissionScreen("rm x", 0, two...), choiceScreen, 2},
 		"three, cursor later":          {permissionScreen("rm x", 2, four[:3]...), choiceScreen, 3},
 		"four, with a footer":          {permissionScreen("rm x", 1, four...) + " ctrl+e to explain\n", choiceScreen, 4},
+		"new permission footer":        {strings.Replace(permissionScreen("rm x", 1, four...), "Esc to cancel · Tab to amend", "Tab to amend · Esc to cancel", 1), choiceScreen, 4},
 		"plan review":                  {planDialog, choiceScreen, 3},
 		"trust":                        {trust("/tmp/x", false), trustScreen, 2},
 		"stale trust above a composer": {trust("/tmp/x", false) + composer("", "x"), composerScreen, 0},
@@ -98,6 +99,60 @@ func TestScreens(t *testing.T) {
 	}
 	if !holds("[Pasted text #3 +2 lines]", "a\nb\nc") || holds("draft [Pasted text #3]", "x") || holds("old text new", "new") {
 		t.Error("composer content")
+	}
+}
+
+func TestClaude339QuestionScreens(t *testing.T) {
+	footer := "\n  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel\n"
+	single := rule + "\n  Ask · Letter\n\n  Which letter?\n  ❯ 1. Alpha\n       About Alpha\n    2. Beta\n       About Beta\n    3. Gamma\n       About Gamma\n    4. Type something else\n" + footer
+	multi := rule + "\n  Ask  Colour ✔   Fruit   Shape   Size   Submit\n\n  Which fruits, if any?\n  ❯ 1. [ ] Apple\n           About Apple\n    2. [x] Banana\n           About Banana\n    3. [ ] Cherry\n           About Cherry\n    4. [ ] Type something else\n       Next\n\n  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel\n"
+	custom := strings.Replace(single, "4. Type something else", "4. A sentence, with é漢", 1)
+	review := rule + "\n  Ask  Colour ✔   Fruit ✔   Shape ✔   Size ✔   Submit\n\n  Colour: Green\n  Fruit: Apple, Cherry, \"plums, and Banana\"\n  Shape: A sentence, with Large, \"quotes\" and é漢 — long\n         long end\n  Size: Large\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel\n"
+	for name, tc := range map[string]struct {
+		frame string
+		kind  screenKind
+		rows  int
+	}{
+		"single":     {single, questionScreen, 4},
+		"multiple":   {multi, questionScreen, 5},
+		"custom":     {custom, questionScreen, 4},
+		"review":     {review, reviewScreen, 2},
+		"scrollback": {single + composer("", "idle"), composerScreen, 0},
+		"no cursor":  {strings.Replace(single, "❯ 1.", "  1.", 1), otherScreen, 0},
+	} {
+		s := parseScreen(tc.frame)
+		if s.kind != tc.kind || len(s.rows) != tc.rows {
+			t.Errorf("%s: kind %d rows %d", name, s.kind, len(s.rows))
+		}
+	}
+	if !emptyField(parseScreen(single).rows[3].label) || parseScreen(multi).rows[1].checked != true {
+		t.Fatal("new custom row or checkbox")
+	}
+	questions := []question{
+		{Header: "Colour"}, {Header: "Fruit", MultiSelect: true}, {Header: "Shape"}, {Header: "Size"},
+	}
+	replies := []launch.Reply{{Selected: []string{"Green"}}, {Selected: []string{"Cherry", "Apple"}, Text: "plums, and Banana"}, {Text: "A sentence, with Large, \"quotes\" and é漢 — long long end"}, {Selected: []string{"Large"}}}
+	for i := range questions {
+		for _, label := range replies[i].Selected {
+			questions[i].Options = append(questions[i].Options, option{Label: label})
+		}
+	}
+	if !reviewed(parseScreen(review), questions, replies) {
+		t.Fatal("review recap")
+	}
+	replies[1].Text = "different"
+	if reviewed(parseScreen(review), questions, replies) {
+		t.Fatal("accepted different recap")
+	}
+}
+
+func TestUnknownAskLayoutDoesNotReportStale(t *testing.T) {
+	r := newRig(t)
+	p := &pane{frame: rule + "\n  Ask · Pick\n\n  Which?\n  ❯ 1. A\n    2. B\n\n  Press F to choose · Esc to cancel\n"}
+	err := r.a.Respond(context.Background(), r.run, p, questionRequest(),
+		launch.Answer{Answers: []launch.Reply{{Selected: []string{"A"}}}})
+	if !errors.Is(err, runs.ErrInvalid) || !errors.Is(err, runs.ErrNotSent) || errors.Is(err, launch.ErrStale) || len(p.got) != 0 {
+		t.Fatal(err, p.got)
 	}
 }
 

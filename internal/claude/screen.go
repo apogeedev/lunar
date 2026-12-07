@@ -205,10 +205,11 @@ func parseComposer(all []string) (screen, bool) {
 
 // parseQuestion reads a page of an AskUserQuestion form or its review.
 func parseQuestion(all []string) (screen, bool) {
-	// The tab bar is the first row of the form.
+	// The tab bar, or the newer Ask header, is the first row of the form.
 	start := -1
 	for i := len(all) - 1; i > 0; i-- {
-		if isRule(all[i-1], '─') && strings.ContainsAny(all[i], "☐☒") {
+		if isRule(all[i-1], '─') && (strings.ContainsAny(all[i], "☐☒") ||
+			strings.HasPrefix(strings.TrimSpace(all[i]), "Ask ")) {
 			start = i
 			break
 		}
@@ -219,7 +220,8 @@ func parseQuestion(all []string) (screen, bool) {
 	block := all[start+1:]
 	s := screen{kind: questionScreen, text: strings.Join(block, "\n")}
 	last := strings.TrimSpace(all[len(all)-1])
-	if strings.Contains(s.text, "Review your answers") && strings.Contains(s.text, "Submit answers") {
+	if strings.Contains(s.text, "Submit answers") && strings.Contains(s.text, "2. Cancel") &&
+		(strings.Contains(s.text, "Review your answers") || strings.HasPrefix(strings.TrimSpace(all[start]), "Ask ")) {
 		s.kind = reviewScreen
 		for _, line := range block {
 			if m := optionRow.FindStringSubmatch(line); m != nil && (m[4] == "Submit answers" || m[4] == "Cancel") {
@@ -227,9 +229,11 @@ func parseQuestion(all []string) (screen, bool) {
 				s.rows = append(s.rows, row{number: n, label: m[4], marked: m[1] != ""})
 			}
 		}
-		return s, len(s.rows) == 2 && (last == "2. Cancel" || last == cursorMark+" 2. Cancel")
+		return s, len(s.rows) == 2 && s.marked() >= 0 &&
+			(last == "2. Cancel" || last == cursorMark+" 2. Cancel" ||
+				strings.Contains(last, "Esc to cancel"))
 	}
-	if !strings.Contains(last, "Esc to cancel") {
+	if !strings.Contains(last, "Esc to cancel") || !strings.Contains(last, "to navigate") {
 		return screen{}, false
 	}
 	var head []string
@@ -257,7 +261,19 @@ func parseQuestion(all []string) (screen, bool) {
 		}
 	}
 	s.head = strings.Join(head, "\n")
-	return s, len(s.rows) > 0
+	return s, len(s.rows) > 0 && s.marked() >= 0
+}
+
+func looksLikeQuestionForm(all []string) bool {
+	if len(all) == 0 || !strings.Contains(all[len(all)-1], "Esc to cancel") {
+		return false
+	}
+	for i := len(all) - 1; i > 0; i-- {
+		if isRule(all[i-1], '─') && (strings.HasPrefix(strings.TrimSpace(all[i]), "Ask ") || strings.ContainsAny(all[i], "☐☒")) {
+			return true
+		}
+	}
+	return false
 }
 
 // parseChoice reads a numbered selector at the bottom of the screen.
@@ -297,7 +313,7 @@ func parseChoice(all []string) (screen, bool) {
 			}
 			continue
 		}
-		if trimmed == "" || strings.HasPrefix(trimmed, "Esc to ") || strings.HasPrefix(trimmed, "ctrl+") ||
+		if trimmed == "" || strings.HasPrefix(trimmed, "Esc to ") || strings.HasPrefix(trimmed, "Tab to amend") || strings.HasPrefix(trimmed, "ctrl+") ||
 			strings.HasPrefix(trimmed, "Enter to ") || len(line)-len(strings.TrimLeft(line, " ")) > indent {
 			continue
 		}

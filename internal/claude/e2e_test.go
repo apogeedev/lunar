@@ -341,16 +341,26 @@ func TestE2EConversation(t *testing.T) {
 	}
 	e.idle()
 
+	beforePreview := len(e.events(runs.EventResolved))
 	e.send("look scen:preview")
-	v := e.until("asked", func(v launch.View) bool { return v.Request != nil })
-	err := e.c.Respond(context.Background(), e.run.ID, v.Request.ID,
-		launch.Answer{Answers: []launch.Reply{{Text: "neither"}, {Selected: []string{"Dark"}}}})
-	if !errors.Is(err, runs.ErrInvalid) {
-		t.Fatal("custom answer beside previews:", err)
-	}
-	got = e.respond(launch.Answer{Answers: []launch.Reply{{Selected: []string{"List"}}, {Selected: []string{"Light"}}}})
-	if got["error"] != nil || compact(got["answers"]) != `[{"selected":["List"]},{"selected":["Light"]}]` {
-		t.Fatal(compact(got))
+	v := e.until("preview request or validation error", func(v launch.View) bool {
+		return v.Request != nil || len(e.events(runs.EventResolved)) > beforePreview
+	})
+	if v.Request == nil {
+		resolved := e.events(runs.EventResolved)
+		if !strings.Contains(fmt.Sprint(resolved[len(resolved)-1]["error"]), "InputValidationError") {
+			t.Fatal("unexpected preview result:", compact(resolved[len(resolved)-1]))
+		}
+	} else {
+		err := e.c.Respond(context.Background(), e.run.ID, v.Request.ID,
+			launch.Answer{Answers: []launch.Reply{{Text: "neither"}, {Selected: []string{"Dark"}}}})
+		if !errors.Is(err, runs.ErrInvalid) {
+			t.Fatal("custom answer beside previews:", err)
+		}
+		got = e.respond(launch.Answer{Answers: []launch.Reply{{Selected: []string{"List"}}, {Selected: []string{"Light"}}}})
+		if got["error"] != nil || compact(got["answers"]) != `[{"selected":["List"]},{"selected":["Light"]}]` {
+			t.Fatal(compact(got))
+		}
 	}
 	e.idle()
 
