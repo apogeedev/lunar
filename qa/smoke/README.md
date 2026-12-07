@@ -101,5 +101,10 @@ needs no setting.
 real tmux runs with scripted events through `qa/smoke/seed`, as nothing here
 launches a runtime.
 
+`composer.mjs` drives the live composer, queue, Escape and End session on the
+same kind of runs. They have no adapter, so a queued message stays queued;
+interrupts and unconfirmed deliveries are scripted in the browser. Delivery to a
+runtime is covered by the `internal/launch` tests.
+
 Left to a person: giving consent on a provider's page and returning from it with
 a real account.

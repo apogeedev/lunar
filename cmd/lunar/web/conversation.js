@@ -2,6 +2,7 @@
 // that replaces the board. The same reader shows a live run and an ended one.
 // All recorded text goes through textContent.
 import { loadCard, loadEvents, loadLatestRun, loadRuns } from "./adapter.js";
+import { composer } from "./composer.js";
 import { blocks, diffLines, elapsed, looksLikeDiff, markdown, toolInput, transcript } from "./transcript.js";
 
 const RUNS_MS = 2000;
@@ -325,6 +326,30 @@ function conversation(card, run) {
   );
   document.body.insertBefore(root, document.getElementById("toast"));
 
+  let composing = null; // the composer, once the run is known
+
+  // A live run gets a composer; an ended one only shows what was not delivered.
+  function compose() {
+    const { run, ended } = current;
+    if (!run) return;
+    // A run newer than the live list can look ended until the next read of it.
+    if (!ended && composing?.over) {
+      composing.close();
+      composing.root.remove();
+      composing = null;
+    }
+    if (!composing) {
+      composing = composer(run, {
+        activity: () => activity(current.run),
+        ended: () => pollRuns(),
+      });
+      root.append(composing.root);
+      if (!ended) root.querySelector("header").append(composing.end);
+    }
+    if (ended) composing.finish();
+    else composing.update(run);
+  }
+
   details.addEventListener("click", () => showDetails(card));
   hide.addEventListener("click", () => keepingPlace(() => {
     const on = root.classList.toggle("tools-hidden");
@@ -341,6 +366,10 @@ function conversation(card, run) {
     jump.hidden = true;
     scroller.focus({ preventScroll: true });
   });
+
+  // The composer below grows and shrinks; a reader at the end stays there.
+  const resized = new ResizeObserver(() => { if (follow) scroller.scrollTop = scroller.scrollHeight; });
+  resized.observe(scroller);
 
   // Runs a change, then follows the end or keeps put the first visible row that
   // is still shown afterwards: a merge or Hide tool calls can take the first away.
@@ -514,6 +543,7 @@ function conversation(card, run) {
     setText(meta, [card, run.cwd, RUNTIMES[run.runtime] ?? run.runtime, run.model, run.effort, run.mode].filter(Boolean).join("  ·  "));
     paintChip(state, ended ? "ended" : activity(run));
     root.classList.toggle("ended", ended);
+    compose();
     tick();
   }
 
@@ -572,6 +602,8 @@ function conversation(card, run) {
     closed = true;
     clearTimeout(timer);
     clearInterval(clock);
+    composing?.close();
+    resized.disconnect();
     root.remove();
     document.title = "Overview · Lunar";
   };

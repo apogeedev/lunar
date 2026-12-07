@@ -76,6 +76,36 @@ export async function loadEvents(run, query) {
   return (await (await session(path, { signal: AbortSignal.timeout(10000) })).json()).events;
 }
 
+const runPath = (run) => `/api/runs/${encodeURIComponent(run)}`;
+// Bounded, so that a lost answer is reported rather than waited for.
+const bounded = (options = {}) => ({ ...options, signal: AbortSignal.timeout(15000) });
+const jsonAs = (method, body) => bounded({ method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+// A run's { run, trust, kickoff, queue, request }.
+export async function loadInteraction(run) {
+  return (await session(`${runPath(run)}/interaction`, bounded())).json();
+}
+
+// Fills the run's queue with { id, replaces, request, text }. Repeating an id
+// that was accepted changes nothing.
+export async function sendFollowUp(run, input) {
+  return (await session(`${runPath(run)}/queue`, jsonAs("PUT", input))).json();
+}
+
+// Withdraws a queued or unresolved input and resolves to it.
+export async function cancelInput(run, input) {
+  return (await session(`${runPath(run)}/inputs/${encodeURIComponent(input)}`, bounded({ method: "DELETE" }))).json();
+}
+
+// Stops the turn in progress; `request` is the outstanding request seen, or "".
+export async function interruptRun(run, request) {
+  return (await session(`${runPath(run)}/interrupt`, jsonAs("POST", { request }))).json();
+}
+
+export async function endRun(run) {
+  await session(`${runPath(run)}/end`, bounded({ method: "POST" }));
+}
+
 // Runtime status for Settings. Resolves to the /api/runtimes contract with each
 // signed-in runtime's models filled in as
 //   models: { state: "listed" | "timeout" | "not_probed", groups: [{ id?, provider, models: [{ key, name }] }] }

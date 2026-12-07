@@ -1,0 +1,264 @@
+// The live composer, queue, interrupt and End session: bin/lunar, a temporary
+// data root, real tmux sessions and a real browser. The seeded runs have no
+// adapter, so a queued message stays queued; delivery is covered by the
+// internal/launch tests. Interrupts and unresolved deliveries are scripted.
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { findChrome, reporter, startLunar, until } from "./harness.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const { check, finish } = reporter();
+const step = (name) => console.log(`\n${name}`);
+
+const work = mkdtempSync(join(tmpdir(), "lunar-composer-"));
+const data = realpathSync(work);
+const seedBin = join(data, "seed");
+execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: root });
+const seed = (command, id, events) => execFileSync(seedBin, [data, command, id], { input: events && JSON.stringify(events), encoding: "utf8" }).trim();
+const working = ["status", { state: "working" }];
+
+let server, browser;
+const started = [];
+try {
+  server = await startLunar(data, { PATH: process.env.PATH, HOME: data });
+  const api = async (path, body) => (await fetch(server.url + path, body && { method: "POST", body: JSON.stringify(body) })).json();
+  const project = (await api("/api/projects", { name: "Atlas" })).slug;
+  const first = (await api("/api/cards", { project, prompt: "First card" })).id;
+  const second = (await api("/api/cards", { project, prompt: "Second card" })).id;
+  const one = seed("start", first);
+  const two = seed("start", second);
+  started.push(one, two);
+  seed("append", one, [["status", { state: "idle" }]]);
+  seed("append", two, [["status", { state: "idle" }]]);
+
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  const ready = { install: { state: "installed" }, version: { state: "supported", floor: "0" }, auth: { state: "signed_in" }, models: { state: "not_probed" } };
+  await context.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [{ id: "claude", name: "Claude Code", ...ready }] } }));
+  const errors = [];
+  const open = async (card) => {
+    const page = await context.newPage();
+    page.on("pageerror", (e) => errors.push(String(e)));
+    await page.goto(`${server.url}/#conversation=${card}`);
+    await page.locator(".composer textarea").waitFor();
+    return page;
+  };
+  const page = await open(first);
+  const box = page.locator(".composer textarea");
+  const send = page.locator(".composer .send");
+  const queued = page.locator('.input-slot[data-slot="queue"]');
+  const label = (text) => until(async () => (await send.textContent()) === text);
+  const value = (text) => until(async () => (await box.inputValue()) === text);
+  const queuedText = (text) => until(async () => (await queued.count()) === 1 && (await queued.locator(".typed").textContent()) === text);
+  const noQueue = () => until(async () => (await queued.count()) === 0);
+  const view = async (run) => page.evaluate(async (id) => {
+    const { loadInteraction } = await import("/adapter.js");
+    return loadInteraction(id);
+  }, run);
+  const type = async (text) => { await box.fill(text); await until(() => send.isEnabled()); };
+
+  step("Composing");
+  check("an idle agent offers Send", await label("Send"));
+  const height = () => box.evaluate((n) => n.getBoundingClientRect().height);
+  const resting = await height();
+  await box.pressSequentially("one");
+  await box.press("Shift+Enter");
+  await box.pressSequentially("  two");
+  await box.press("Shift+Enter");
+  await box.press("Shift+Enter");
+  await box.pressSequentially("-- $(three) ✓");
+  const typed = "one\n  two\n\n-- $(three) ✓";
+  check("Shift+Enter inserts a newline", (await box.inputValue()) === typed && (await height()) > resting);
+  seed("append", one, [working]);
+  check("a working agent offers Queue", await label("Queue"));
+  await box.press("Enter");
+  check("the message is queued as typed", await queuedText(typed) && (await view(one)).queue.text === typed);
+  check("the composer returns to rest", await value("") && (await height()) === resting);
+
+  const gap = () => page.locator(".reading").evaluate((n) => n.scrollHeight - n.scrollTop - n.clientHeight);
+  seed("append", one, Array.from({ length: 40 }, (_, i) => ["notice", { text: `Notice ${i}` }]));
+  await page.getByText("Notice 39").waitFor();
+  await until(async () => (await gap()) < 2);
+  await box.fill("a\nb\nc\nd\ne\nf");
+  check("a growing composer keeps the end in view", await until(async () => (await gap()) < 2), `${await gap()}px`);
+  await box.fill("");
+
+  step("Replace, cancel and edit");
+  await type("second thought");
+  check("the button says it replaces", await label("Replace queued"));
+  await send.click();
+  check("the second message replaces the first", await queuedText("second thought"));
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  check("cancelling restores the text", await value("second thought") && await noQueue() && (await view(one)).queue.state === "cancelled");
+
+  step("Escape");
+  const interrupts = [];
+  await page.route("**/interrupt", async (route) => {
+    interrupts.push(route.request().postDataJSON());
+    await route.fulfill({ json: await view(one) });
+  });
+  await box.press("Enter");
+  await queuedText("second thought");
+  await box.press("Escape");
+  check("the first takes the queued message back", await value("second thought") && await noQueue() && interrupts.length === 0);
+  await box.press("Escape");
+  check("the second interrupts the turn", await until(() => interrupts.length === 1) && interrupts[0].request === "");
+  check("and keeps the session and draft", (await box.inputValue()) === "second thought" && (await page.locator(".rail-item").count()) === 2);
+  await page.locator(".stop-turn").click();
+  check("Stop turn interrupts too", await until(() => interrupts.length === 2));
+  seed("append", one, [["status", { state: "idle" }]]);
+  await until(async () => (await page.locator(".stop-turn").isHidden()));
+  await box.press("Escape");
+  await page.waitForTimeout(500);
+  check("an idle agent is not interrupted", interrupts.length === 2);
+  seed("append", one, [working, ["request", { id: "q1", type: "permission", title: "Run it?" }]]);
+  await until(async () => (await view(one)).request?.id === "q1");
+  await page.waitForTimeout(1500);
+  await box.press("Escape");
+  check("a pending request is named", await until(() => interrupts.length === 3) && interrupts[2].request === "q1");
+  seed("append", one, [["resolved", { id: "q1" }]]);
+  await page.unroute("**/interrupt");
+  await page.waitForTimeout(1500);
+
+  step("A refused or unconfirmed send");
+  await page.route("**/queue", (route) => route.fulfill({ status: 409, json: { error: "conflict" } }));
+  await type("keep me");
+  await box.press("Enter");
+  check("a rejected send keeps the text", await until(async () => (await page.locator(".composer").textContent()).includes("changed elsewhere")) && (await box.inputValue()) === "keep me");
+  await page.unroute("**/queue");
+  await page.route("**/queue", (route) => route.abort());
+  await box.press("Enter");
+  const doubt = page.locator(".unconfirmed");
+  check("a failed send keeps the text and says so", await until(() => doubt.isVisible()) && (await box.inputValue()) === "keep me");
+  await page.reload();
+  check("across a reload", await value("keep me") && await until(() => doubt.isVisible()));
+  await page.unroute("**/queue");
+
+  step("A lost acknowledgment");
+  const puts = [];
+  await page.route("**/queue", async (route) => {
+    puts.push(route.request().postDataJSON());
+    await route.fetch();
+    await route.abort();
+  });
+  await type("arrived once");
+  await box.press("Enter");
+  check("the view settles it without resending", await value("") && await queuedText("arrived once") && puts.length === 1 && await until(() => doubt.isHidden()));
+  await page.unroute("**/queue");
+
+  step("A lost or failed cancel");
+  await page.route("**/inputs/*", (route) => route.abort());
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  check("a failed cancel leaves it queued", await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel")) && await queuedText("arrived once") && (await box.inputValue()) === "");
+  await page.unroute("**/inputs/*");
+  await page.route("**/inputs/*", async (route) => { await route.fetch(); await route.abort(); });
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  check("a lost cancel still returns the text", await value("arrived once") && await noQueue());
+  await page.unroute("**/inputs/*");
+
+  step("Two tabs");
+  const other = await open(first);
+  await type("from tab one");
+  await box.press("Enter");
+  await queuedText("from tab one");
+  const theirs = other.locator('.input-slot[data-slot="queue"] .typed');
+  check("both see the one queued message", await until(async () => (await theirs.count()) === 1 && (await theirs.textContent()) === "from tab one"));
+  // The second tab stops hearing about changes, then acts on what it last saw.
+  await other.route("**/interaction", (route) => route.abort());
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  await value("from tab one");
+  await type("tab one again");
+  await box.press("Enter");
+  await queuedText("tab one again");
+  await other.locator(".composer textarea").fill("from tab two");
+  await other.locator(".composer .send").click();
+  check("a stale tab cannot overwrite it", await until(async () => (await other.locator(".composer").textContent()).includes("changed elsewhere")) && (await view(one)).queue.text === "tab one again");
+  await other.unroute("**/interaction");
+  await other.close();
+
+  step("Drafts stay with their run");
+  await box.fill("draft for one");
+  await page.locator(".rail-item").filter({ hasText: "Second card" }).click();
+  check("another agent has its own composer", await value("") && await noQueue());
+  await box.fill("draft for two");
+  await page.locator(".rail-item").filter({ hasText: "First card" }).click();
+  check("and its own queued message and draft", await value("draft for one") && await queuedText("tab one again") && (await view(two)).queue === null);
+
+  step("An unresolved delivery");
+  let state = "unknown";
+  const dismissed = [];
+  await page.route("**/interaction", async (route) => {
+    const json = await (await route.fetch()).json();
+    if (state) json.queue = { id: "lost", state, text: "did it arrive?" };
+    await route.fulfill({ json });
+  });
+  await page.route("**/inputs/lost", async (route) => {
+    dismissed.push(route.request().method());
+    state = "";
+    await route.fulfill({ json: { id: "lost", state: "cancelled", text: "did it arrive?" } });
+  });
+  check("the doubt is shown", await until(async () => (await queued.textContent()).includes("Delivery unconfirmed")));
+  check("and nothing can silently replace it", await send.isDisabled());
+  await queued.getByRole("button", { name: "Move to composer" }).click();
+  check("it moves back on request", await value("did it arrive?\n\ndraft for one") && dismissed.join() === "DELETE");
+  await page.unroute("**/interaction");
+  await page.unroute("**/inputs/lost");
+
+  step("End session");
+  await queuedText("tab one again");
+  await box.fill("never sent");
+  const end = page.getByRole("button", { name: "End session" });
+  await end.click();
+  const dialog = page.locator("dialog.end-confirm");
+  await page.keyboard.press("Escape");
+  check("it asks first, and Escape only closes the question", await until(async () => (await dialog.count()) === 0) && (await page.locator(".rail-item").count()) === 2 && (await queued.count()) === 1);
+  await end.click();
+  await dialog.getByRole("button", { name: "End session" }).click();
+  check("only this run ends", await until(async () => (await page.locator(".rail-item").count()) === 1 && (await page.locator(".rail-item").textContent()).includes("Second card")));
+  check("the view loses its controls", await until(async () => (await page.locator(".conversation :is(textarea, .send, .stop-turn, .end-session, .composer button)").count()) === 0));
+  const left = page.locator(".conversation .composer");
+  check("what was not delivered stays readable", await until(async () => (await left.textContent()).includes("never sent") && (await left.textContent()).includes("tab one again") && (await left.textContent()).includes("Not delivered")));
+  const refused = await page.evaluate(async (id) => {
+    const { sendFollowUp } = await import("/adapter.js");
+    return sendFollowUp(id, { id: "late", replaces: "", request: "", text: "late" }).then(() => "", (e) => e.code);
+  }, one);
+  check("an ended run takes no input", refused === "conflict", refused);
+
+  step("A new run of the same card");
+  const next = seed("start", first);
+  started.push(next);
+  seed("append", next, [["status", { state: "idle" }]]);
+  await page.getByRole("link", { name: "Overview" }).click();
+  await page.locator(".rail-item").filter({ hasText: "First card" }).click();
+  check("it starts blank", await value("") && await noQueue() && (await view(next)).queue === null);
+
+  step("A run the live list has not caught up with");
+  await page.getByRole("link", { name: "Overview" }).click();
+  await page.route("**/api/runs", (route) => route.fulfill({ json: { runs: [] } }));
+  await page.reload();
+  await page.locator(`.card-open[data-id="${first}"]`).click();
+  await page.getByRole("button", { name: /Open conversation|Read transcript/ }).click();
+  await until(async () => (await page.locator(".conversation .working-for").textContent()).includes("read-only"));
+  await page.unroute("**/api/runs");
+  check("gets its composer once seen live", await until(async () => (await box.count()) === 1 && (await end.count()) === 1));
+
+  if (process.env.SMOKE_SHOTS) {
+    await box.fill("A queued follow-up");
+    seed("append", next, [working]);
+    await label("Queue");
+    await box.press("Enter");
+    await queuedText("A queued follow-up");
+    await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "composer.png") });
+  }
+  check("no page errors", errors.length === 0, errors.join("; "));
+} finally {
+  await browser?.close();
+  await server?.stop();
+  for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); }
+  rmSync(work, { recursive: true, force: true });
+}
+finish();

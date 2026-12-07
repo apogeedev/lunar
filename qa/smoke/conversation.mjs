@@ -132,7 +132,8 @@ try {
   seed("append", one, [["message", { id: "f", delta: "See [the docs](https://example.com/docs).", partial: true }]]);
   const link = view.getByRole("link", { name: "the docs" });
   await link.waitFor();
-  await reading.evaluate((n) => { n.scrollTop -= 100; });
+  // Far enough to stop following, near enough that focusing does not scroll.
+  await reading.evaluate((n) => { n.scrollTop -= 40; });
   await link.focus();
   const held = await reading.evaluate((n) => n.scrollTop);
   seed("append", one, [["message", { id: "f", delta: " More text.", partial: true }]]);
@@ -287,7 +288,7 @@ try {
   const below = view.getByText("Just below", { exact: true });
   const offset = () => below.evaluate((n) => n.getBoundingClientRect().top);
   const before = await offset();
-  check("reading the later copy", await view.getByRole("button", { name: "Jump to latest" }).isVisible());
+  check("reading the later copy", await until(() => view.getByRole("button", { name: "Jump to latest" }).isVisible()));
   seed("append", f, [["message", { id: "canonical", replaces: "temp" }]]);
   check("the copy is merged away", await until(async () => (await view.getByText("Paragraph 10.").count()) === 1));
   const moved = (await offset()) - before;
