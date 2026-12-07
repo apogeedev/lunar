@@ -38,8 +38,29 @@ Runs the Go `integration` tests, `onboarding.mjs` and `real.mjs` (the packaged
 binary against the installed CLIs). It needs `claude`, `codex` and `opencode` on
 PATH at supported versions; a missing or old one fails the target.
 
-On macOS the Claude sign-in checks need a disposable user or VM, because a
-temporary HOME does not move the login keychain. Run there with
+Both installed-CLI stages (the Go tests and `real.mjs`) run under `offline.sh`,
+which allows loopback only and refuses to run if outbound connections are not
+blocked. The CLIs answer from their bundled catalogs. macOS uses
+`sandbox-exec`. Linux needs either no outbound route or permission to create a
+user and network namespace (`unshare`, `ip`). `npm install`, Go module
+downloads and `onboarding.mjs` (fixture CLIs only) run outside it.
+
+## Disposable runner
+
+A container gives a fresh credential store and no network. From the repository
+root:
+
+```sh
+docker build -t lunar-integration -f qa/smoke/integration.Dockerfile .
+docker run --rm --network none lunar-integration
+```
+
+Building downloads the toolchain, Chromium and the CLI versions pinned in the
+Dockerfile; the run uses none of it from the network. This checks the Linux
+builds of the CLIs, not the ones installed on your machine.
+
+On macOS the Claude sign-in checks otherwise need a disposable user or VM,
+because a temporary HOME does not move the login keychain. Run there with
 `LUNAR_ISOLATED_CREDENTIAL_STORE=1`. Without it those checks fail instead of
 being skipped. Never set it in an account that holds real credentials. Linux
 needs no setting.

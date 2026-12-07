@@ -4,8 +4,12 @@ package codexrpc
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -63,10 +67,7 @@ func TestIntegrationBundledCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("preflight: codex not found on PATH: %v", err)
 	}
-	cmd := exec.Command(path, "debug", "models", "--bundled")
-	cmd.Env = isolatedEnv(t)
-	cmd.Dir = os.TempDir()
-	out, err := cmd.Output()
+	out, err := boundedOutput(20*time.Second, isolatedEnv(t), path, "debug", "models", "--bundled")
 	if err != nil {
 		t.Fatalf("codex debug models --bundled: %v", err)
 	}
@@ -77,6 +78,52 @@ func TestIntegrationBundledCatalog(t *testing.T) {
 	for _, m := range models {
 		if m.ID == "" || m.Name == "" {
 			t.Fatalf("incomplete entry %+v", m)
+		}
+	}
+}
+
+// boundedOutput runs a one-shot CLI command in its own process group, and kills
+// and reaps the group at the deadline or once the command has exited.
+func boundedOutput(timeout time.Duration, env []string, path string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = env
+	cmd.Dir = os.TempDir()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 500 * time.Millisecond
+	out, err := cmd.Output()
+	if cmd.Process != nil {
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return out, err
+}
+
+// TestIntegrationBoundedOutput hangs a wrapper and its child, and expects both
+// gone at the deadline.
+func TestIntegrationBoundedOutput(t *testing.T) {
+	pidFile := t.TempDir() + "/pid"
+	start := time.Now()
+	_, err := boundedOutput(time.Second, []string{"PATH=/usr/bin:/bin"}, "/bin/sh", "-c", `sleep 60 & echo $! > "$0"; wait`, pidFile)
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 10*time.Second {
+		t.Fatalf("after %v: %v", time.Since(start), err)
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The orphan is reaped by init, which can lag the kill.
+	for end := time.Now().Add(5 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("descendant %d survived", pid)
 		}
 	}
 }

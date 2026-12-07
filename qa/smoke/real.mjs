@@ -1,7 +1,7 @@
 // The packaged binary against the installed claude, codex and opencode, with a
 // disposable HOME and profiles and an environment built from nothing, so no
-// provider variable is inherited. Proxies point at a closed port, which keeps
-// CLIs that honor them off the network. It submits no model turn, starts no
+// provider variable is inherited. `make integration` runs it under offline.sh;
+// proxies also point at a closed port, so CLIs fail fast. It submits no model turn, starts no
 // authorization and runs no upgrade.
 //
 // Claude Code reads the OS credential store, which a temporary HOME does not
