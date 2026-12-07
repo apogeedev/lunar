@@ -82,7 +82,7 @@ test("unavailable storage keeps values for the page", () => {
 });
 
 const view = (kickoff, state = "ready") => ({ run: { id: "r", state }, kickoff: { state: kickoff } });
-const submitted = (text = "go") => claim(edit({ text: "" }, text, "1"), text, () => "k").draft;
+const submitted = (text = "go") => claim(edit({ text: "" }, text, "1"), text, "1", () => "k").draft;
 
 test("only the delivered revision is cleared", () => {
   const draft = follow(submitted(), "k", "r");
@@ -95,10 +95,12 @@ test("only the delivered revision is cleared", () => {
 
 test("a revision has one launch key, and a newer one its own", () => {
   const draft = submitted();
-  assert.equal(claim(draft, "go", () => "other").key, "k");
-  assert.equal(claim(draft, "older", () => "other"), null);
+  assert.equal(claim(draft, "go", "1", () => "other").key, "k");
+  assert.equal(claim(draft, "older", "1", () => "other"), null);
+  // A replacement with the same words is not the revision that was shown.
+  assert.equal(claim(edit(draft, "go", "2"), "go", "1", () => "other"), null);
   // Edited away and back, it is a new revision; the first stays unsent text.
-  const newer = claim(edit(edit(draft, "g", "2"), "go", "3"), "go", () => "next");
+  const newer = claim(edit(edit(draft, "g", "2"), "go", "3"), "go", "3", () => "next");
   assert.deepEqual([newer.key, newer.rev, newer.draft.pending.length], ["next", "3", 1]);
   assert.equal(settle(edit(draft, "go", "3"), "k", view("delivered")).text, "go");
 });

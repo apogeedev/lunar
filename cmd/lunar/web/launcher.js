@@ -91,6 +91,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   let picking = false;
   let started = false;
   let busyRun = null;
+  let shownRev = ""; // the draft revision in the textarea
   let uncertain = null; // { key, rev } of a launch this dialog lost track of
 
   const label = (id, text) => el("label", { for: id }, text);
@@ -186,7 +187,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
         await settleDraft(held, card.id);
         const prefs = held.prefs();
         wanted = { ...prefs, folderId: prefs.folderId ?? next.folders.find((f) => f.available)?.id ?? null };
-        prompt.value = held.draft(card.id).text;
+        display(held.draft(card.id));
         error.textContent = "";
         memory = held;
       }
@@ -232,12 +233,18 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     [chosen.runtime]: { ...wanted.models[chosen.runtime], model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) },
   });
 
+  function display({ text, rev = "" }) {
+    prompt.value = text;
+    shownRev = rev;
+  }
+
   // Shows the draft as it is now: another tab may have edited or sent it.
   function reconcile() {
     if (!memory || saving) return;
-    const { text } = memory.draft(card.id);
-    if (text === prompt.value) return;
-    prompt.value = text;
+    const draft = memory.draft(card.id);
+    const same = draft.text === prompt.value;
+    display(draft);
+    if (same) return;
     uncertain = null;
     paint();
   }
@@ -291,7 +298,8 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   });
   prompt.addEventListener("input", () => {
     uncertain = null;
-    memory.update(card.id, (draft) => edit(draft, prompt.value, crypto.randomUUID()));
+    shownRev = crypto.randomUUID();
+    memory.update(card.id, (draft) => edit(draft, prompt.value, shownRev));
     start.disabled = !ready();
   });
 
@@ -316,22 +324,22 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     paint();
   }
 
-  // Whether a request that would reserve a new run is still what the person
-  // sees and the runtime offers. Returns the reason if not.
+  // Whether the runtime still offers what a request for a new run asks of it.
+  // Returns the reason if not. Also brings the draft up to date before a claim.
   async function stale(request) {
     if (!await loadRows(true)) return "unchecked";
     if (["runtime", "model", "effort"].some((k) => chosen[k] !== request[k])) return "selection";
     await settleDraft(memory, card.id);
-    return memory.draft(card.id).text === request.prompt ? null : "draft";
+    return null;
   }
 
   // The launch already claimed for what is on screen, if any: this dialog's
-  // lost one, or that of the draft's current revision.
-  function earlier(text) {
+  // lost one, or that of the shown revision.
+  function earlier(rev) {
     const draft = memory.draft(card.id);
     // An emptied draft means the lost launch was seen to deliver.
     if (uncertain && (!draft.text || (draft.rev ?? "") === uncertain.rev)) return uncertain;
-    return draft.text === text ? draft.pending?.find((entry) => entry.rev === (draft.rev ?? "")) : undefined;
+    return draft.pending?.find((entry) => entry.rev === rev);
   }
 
   // What became of a run: `result` is "live" while it holds the card.
@@ -372,8 +380,10 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       folderId: wanted.folderId, runtime: chosen.runtime, model: chosen.model,
       effort: chosen.effort, prompt: prompt.value,
     };
+    // What was clicked: the draft may be replaced while the checks below wait.
+    const shown = shownRev;
     choose({ runtime: chosen.runtime });
-    const known = earlier(request.prompt);
+    const known = earlier(shown);
     error.textContent = "";
     open.hidden = true;
     // Disabling the button would drop focus outside the dialog.
@@ -395,7 +405,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     if (reason) return stay(CHANGED[reason]);
     // Checked and claimed in one step, so that two tabs cannot each make a key.
     const claimed = await navigator.locks.request(`lunar.launch.${card.id}`, () => {
-      const next = claim(memory.draft(card.id), request.prompt, () => crypto.randomUUID());
+      const next = claim(memory.draft(card.id), request.prompt, shown, () => crypto.randomUUID());
       if (next) memory.saveDraft(card.id, next.draft);
       return next;
     });

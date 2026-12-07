@@ -59,6 +59,7 @@ try {
   const staleCard = await card("Stale runtime card");
   const raceCard = await card("Racing starts card");
   const revisedCard = await card("Revised while reserved card");
+  const replacedCard = await card("Replaced draft card");
 
   browser = await chromium.launch({ executablePath: findChrome() });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -363,6 +364,42 @@ try {
   await launcherFor(revisedCard, "Refine");
   check("the newer revision is still unsent", (await value("#launch-prompt")) === "Same words" && sent("Same words") === 1);
   await page.keyboard.press("Escape");
+
+  step("A same-text replacement during a Start's checks");
+  {
+    const text = "Typed twice";
+    scenario("claude", "");
+    await launcherFor(replacedCard, "Refine");
+    await launcher.locator("#launch-runtime").selectOption("claude");
+    await prompt.fill(text);
+    const second = await context.newPage();
+    second.on("pageerror", (e) => errors.push(String(e)));
+    await second.goto(server.url);
+    await second.locator(`.card-open[data-id="${replacedCard}"]`).click();
+    await second.locator("dialog").getByRole("button", { name: "Refine" }).click();
+    const delayed = second.locator("dialog.launcher");
+    const again = delayed.getByRole("button", { name: "Start", exact: true });
+    await until(() => again.isEnabled());
+    let passCheck, checking = false;
+    const checked = new Promise((resolve) => { passCheck = resolve; });
+    await second.route("**/api/runtimes", async (route) => { checking = true; await checked; await route.fallback(); });
+    await again.click();
+    await until(() => checking);
+    await start.click();
+    check("the first is delivered and settled", await delivered(replacedCard) && await settled(replacedCard));
+    const firstRun = (await runOf(replacedCard)).id;
+    await endRun(replacedCard);
+    await launcherFor(replacedCard, "Refine");
+    await prompt.fill(text);
+    await page.keyboard.press("Escape");
+    passCheck();
+    check("the delayed Start asks for review", await until(async () => (await delayed.locator(".notice").textContent()).includes("changed or sent elsewhere")));
+    check("with one run and one kickoff", (await runOf(replacedCard)).id === firstRun && sent(text) === 1);
+    await second.close();
+    await launcherFor(replacedCard, "Refine");
+    check("the replacement is still unsent", (await value("#launch-prompt")) === text);
+    await page.keyboard.press("Escape");
+  }
 
   step("Folder trust");
   scenario("claude", "trust");

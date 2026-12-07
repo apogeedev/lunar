@@ -86,13 +86,12 @@ export const edit = (draft, text, rev) => ({ ...draft, text, rev });
 
 const without = (draft, key) => (draft.pending ?? []).filter((entry) => entry.key !== key);
 
-// Claims the launch key of the revision that holds `prompt`, making one with
+// Claims the launch key of revision `rev`, which holds `prompt`, making one with
 // `newKey` if it has none. Every tab that sends this revision sends this key, so
 // Lunar starts at most one run for it. Only a run that ended without the prompt
-// retires it. Null if the draft no longer holds `prompt`.
-export function claim(draft, prompt, newKey) {
-  if (draft.text !== prompt) return null;
-  const rev = draft.rev ?? "";
+// retires it. Null if the draft is no longer that revision, even with its words.
+export function claim(draft, prompt, rev, newKey) {
+  if (draft.text !== prompt || (draft.rev ?? "") !== rev) return null;
   const held = (draft.pending ?? []).find((entry) => entry.rev === rev);
   const entry = held ?? { key: newKey(), rev };
   // Entries of older revisions can no longer clear anything.
