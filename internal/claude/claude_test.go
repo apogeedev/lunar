@@ -38,7 +38,11 @@ func trust(dir string, yes bool) string {
 }
 
 func permissionScreen(command string, cursor int, options ...string) string {
-	out := scrollback + rule + "\n Bash command\n Remove things\n\n " + command + "\n\n Do you want to proceed?\n"
+	dashes := strings.Repeat("╌", 80)
+	if strings.Contains(command, "\n") {
+		command = "│ " + strings.ReplaceAll(command, "\n", "\n │ ")
+	}
+	out := scrollback + rule + "\n Bash command\n Remove things\n\n" + dashes + "\n " + command + "\n" + dashes + "\n\n Do you want to proceed?\n"
 	for i, o := range options {
 		mark := "  "
 		if i == cursor {
@@ -490,7 +494,7 @@ func TestStuckReviewIsRetriedOnceAndStaysRetryable(t *testing.T) {
 func TestRefusalsPressNothing(t *testing.T) {
 	r := newRig(t)
 	previews := json.RawMessage(`{"id":"q1","type":"question","questions":[{"question":"Which?","options":[{"label":"A","preview":"p"},{"label":"B"}]}]}`)
-	perm := json.RawMessage(`{"id":"p1","type":"permission","command":"rm x","options":[{"label":"Yes"},{"label":"No"}]}`)
+	perm := r.ask("p1", map[string]string{"command": "rm x"})
 	for name, tc := range map[string]struct {
 		frame   string
 		request json.RawMessage
@@ -532,7 +536,6 @@ func TestPlanChoices(t *testing.T) {
 }
 
 func TestReplacedPermissionIsNeverConfirmed(t *testing.T) {
-	perm := json.RawMessage(`{"id":"p1","type":"permission","command":"make","options":[{"label":"Yes"},{"label":"No"}]}`)
 	for name, tc := range map[string]struct {
 		next     string
 		resolved bool
@@ -543,6 +546,7 @@ func TestReplacedPermissionIsNeverConfirmed(t *testing.T) {
 		"the same command": {"make", true},
 	} {
 		r := newRig(t)
+		perm := r.ask("p1", map[string]string{"command": "make"})
 		p := &pane{frame: permissionScreen("make", 1, "Yes", "No"), react: func(p *pane, _ string) {
 			p.frame = permissionScreen(tc.next, 0, "Yes", "No")
 			r.result("p1", "User rejected tool use", true)
@@ -656,4 +660,79 @@ func TestRespondFollowsATemporaryPermission(t *testing.T) {
 			t.Error(name, resolved)
 		}
 	}
+}
+
+// ask has a subagent's call wait on its dialog and returns the request recorded.
+func (r *rig) ask(id string, input map[string]string) json.RawMessage {
+	r.t.Helper()
+	r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": input, "tool_use_id": id, "agent_id": "a"})
+	r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input, "agent_id": "a"})
+	r.observe(permissionScreen(input["command"], 0, "Yes", "No"))
+	all := r.of(runs.EventRequest)
+	return json.RawMessage(all[len(all)-1])
+}
+
+// A refused subagent call keeps no result, so it still waits when the next one
+// asks. A late click for it must not reach that one.
+func TestStalePermissionBeforeFirstWrite(t *testing.T) {
+	for name, next := range map[string]string{"longer": "make clean", "holds it on a line": "cd x\nmake", "identical": "make"} {
+		for _, observed := range []bool{true, false} {
+			r := newRig(t)
+			first := r.ask("p1", map[string]string{"command": "make"})
+			input := map[string]string{"command": next}
+			r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": input, "tool_use_id": "p2", "agent_id": "b"})
+			r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input, "agent_id": "b"})
+			dialog := permissionScreen(next, 0, "Yes", "No")
+			if observed {
+				want := "p2"
+				if next == "make" {
+					want = "" // nothing tells the two apart
+				}
+				if got := r.observe(dialog).SelectorRequestID; got != want {
+					t.Error(name, "owner:", got)
+				}
+			}
+			p := &pane{frame: dialog}
+			err := r.a.Respond(context.Background(), r.run, p, first, launch.Answer{Outcome: "Yes"})
+			if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+				t.Error(name, observed, err, p.got)
+			}
+		}
+	}
+}
+
+// Dialogs as Claude Code 2.1.337 draws them.
+func TestDialogShowsTheWholeInput(t *testing.T) {
+	dashes := strings.Repeat("╌", 80)
+	dialog := func(title, under, body string) screen {
+		return parseScreen(rule + "\n " + title + "\n " + under + "\n\n" + dashes + "\n" + body + "\n" + dashes +
+			"\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n")
+	}
+	fetch := dialog("Fetch", "Claude wants to fetch content from example.com", " url: https://example.com/a\n prompt: read")
+	create := dialog("Create file", "../../etc/x.txt", "  1 hi")
+	read := dialog("Read file", "", " Read(/etc/hosts)")
+	lines := dialog("Bash command", "Several lines", " │ python3 -c 1\n │\n │   echo done")
+	for i, tc := range []struct {
+		s     screen
+		input map[string]string
+		want  bool
+	}{
+		{fetch, map[string]string{"url": "https://example.com/a"}, true},
+		{fetch, map[string]string{"url": "https://example.com/"}, false},
+		{create, map[string]string{"file_path": "/etc/x.txt"}, true},
+		{create, map[string]string{"file_path": "/srv/etc/x.txt"}, false},
+		{read, map[string]string{"file_path": "/etc/hosts"}, true},
+		{read, map[string]string{"file_path": "/etc/host"}, false},
+		{lines, map[string]string{"command": "python3 -c 1\n\n  echo done"}, true},
+		{lines, map[string]string{"command": "echo done"}, false},
+	} {
+		if got := shows(tc.s, &call{Input: mustJSON(tc.input)}, "/srv/project"); got != tc.want {
+			t.Error(i, got)
+		}
+	}
+}
+
+func mustJSON(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
 }

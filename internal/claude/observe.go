@@ -179,6 +179,10 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 		seen.Phase = launch.Selector
 	}
 	o.st.Calls = o.st.Calls[max(0, len(o.st.Calls)-200):]
+	// Noted before a request can be answered, for Respond.
+	if err := o.noteWaiting(); err != nil {
+		return seen, err
+	}
 	next, err := json.Marshal(o.st)
 	if err != nil {
 		return seen, err
@@ -317,18 +321,78 @@ func subject(c *call) string {
 	return ""
 }
 
-// shows reports whether a dialog is about the call.
-func shows(s screen, c *call) bool {
-	want := squash(subject(c))
-	if want == "" {
-		// Such as an MCP tool, which the dialog names.
-		parts := strings.Split(c.Name, "__")
-		want = parts[len(parts)-1]
+// dialogContext splits what a permission dialog says above its options into its
+// header, less the title, and the block it sets off between dashed rules.
+func dialogContext(s screen) (header, body []string) {
+	all := strings.Split(s.head, "\n")
+	first, last := -1, -1
+	for i, line := range all {
+		if isRule(line, '╌') {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		}
 	}
-	if r := []rune(want); len(r) > 120 {
-		want = string(r[:120])
+	if first < 0 || first == last {
+		return nil, nil
 	}
-	return strings.Contains(squash(s.text), want)
+	for _, line := range all[:first] {
+		if line = strings.TrimSpace(line); line != "" {
+			header = append(header, line)
+		}
+	}
+	if len(header) > 0 {
+		header = header[1:]
+	}
+	return header, all[first+1 : last]
+}
+
+// shows reports whether a dialog is about the call: what it shows of the input
+// is all of it, not merely something that holds it. A layout not known here
+// shows nothing, which leaves the dialog to the terminal.
+func shows(s screen, c *call, cwd string) bool {
+	var in struct {
+		Command  string `json:"command"`
+		FilePath string `json:"file_path"`
+		Path     string `json:"path"`
+		URL      string `json:"url"`
+	}
+	_ = json.Unmarshal(c.Input, &in)
+	header, body := dialogContext(s)
+	switch {
+	case in.Command != "":
+		// Several lines are drawn behind a bar.
+		if strings.Contains(in.Command, "\n") {
+			body = slices.Clone(body)
+			for i := range body {
+				body[i] = strings.TrimPrefix(strings.TrimSpace(body[i]), "│")
+			}
+		}
+		return squash(strings.Join(body, "")) == squash(in.Command)
+	case in.FilePath != "":
+		if squash(strings.Join(body, "")) == squash("Read("+in.FilePath+")") {
+			return true
+		}
+		// An edit names the file under its title, from the run's folder.
+		shown := strings.Join(header, "")
+		if shown == "" {
+			return false
+		}
+		if !filepath.IsAbs(shown) {
+			shown = filepath.Join(cwd, shown)
+		}
+		return squash(shown) == squash(in.FilePath)
+	case in.URL != "":
+		text := squash(strings.Join(body, ""))
+		return text == squash("url:"+in.URL) || strings.HasPrefix(text, squash("url:"+in.URL)+"prompt:")
+	case in.Path != "":
+		return false
+	}
+	// Such as an MCP tool, which the dialog names.
+	parts := strings.Split(c.Name, "__")
+	name := regexp.QuoteMeta(parts[len(parts)-1])
+	return regexp.MustCompile(`(^|[^\w-])` + name + `($|[^\w-])`).MatchString(s.head)
 }
 
 // isPlanDialog goes by what is next to the options: a long plan pushes the title
@@ -373,6 +437,9 @@ func activeQuestion(s screen, all []question) int {
 // owner names the recorded request a dialog on screen belongs to. A permission
 // is recorded here, with the choices the dialog offers, once it is on screen.
 func (o *observation) owner(s screen) string {
+	if s.kind == choiceScreen && !isPlanDialog(s) {
+		return o.permissionOwner(s)
+	}
 	for _, c := range o.st.Calls {
 		switch {
 		case s.kind == questionScreen && c.Name == askTool:
@@ -385,19 +452,56 @@ func (o *observation) owner(s screen) string {
 			if isPlanDialog(s) {
 				return c.ID
 			}
-		case s.kind == choiceScreen && c.Asked && c.Name != askTool:
-			if isPlanDialog(s) || !shows(s, c) {
-				continue
-			}
-			if options := labels(s); !slices.Equal(options, c.Shown) {
-				c.Shown = options
-				sum := sha256.Sum256([]byte(strings.Join(options, "\x00")))
-				o.emit(fmt.Sprintf("request:%s:%x", c.ID, sum[:6]), runs.EventRequest, permission(c, options))
-			}
-			return c.ID
 		}
 	}
 	return ""
+}
+
+// permissionOwner is the one waiting call a permission dialog shows. With more
+// than one, nothing says which it asks about, and none is offered.
+func (o *observation) permissionOwner(s screen) string {
+	var found []*call
+	for _, c := range o.st.Calls {
+		if c.Asked && c.Name != askTool && c.Name != planTool && shows(s, c, o.run.Spec.Cwd) {
+			found = append(found, c)
+		}
+	}
+	if len(found) == 0 {
+		return ""
+	}
+	if len(found) > 1 {
+		o.emit("ambiguous:"+found[len(found)-1].ID, "notice", map[string]string{"text": "Claude Code's permission dialog could be " +
+			"for more than one tool call. Answer it in the terminal."})
+		return ""
+	}
+	c := found[0]
+	if options := labels(s); !slices.Equal(options, c.Shown) {
+		c.Shown = options
+		sum := sha256.Sum256([]byte(strings.Join(options, "\x00")))
+		o.emit(fmt.Sprintf("request:%s:%x", c.ID, sum[:6]), runs.EventRequest, permission(c, options))
+	}
+	return c.ID
+}
+
+// waiting is what Respond knows of the permissions asked for: the calls without
+// a result, and the hook files that had been seen.
+type waiting struct {
+	Calls []*call  `json:"calls"`
+	Hooks []string `json:"hooks"`
+}
+
+func (o *observation) noteWaiting() error {
+	now := waiting{Hooks: o.hooks}
+	for _, c := range o.st.Calls {
+		if c.Asked && c.Name != askTool && c.Name != planTool {
+			now.Calls = append(now.Calls, &call{ID: c.ID, Name: c.Name, Input: c.Input})
+		}
+	}
+	b, err := json.Marshal(now)
+	if err != nil || string(b) == o.a.lastNote(o.run, "waiting") {
+		return err
+	}
+	return o.a.note(o.run, "waiting", string(b))
 }
 
 // hookFile is one hook's input.

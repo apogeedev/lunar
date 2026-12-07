@@ -55,6 +55,7 @@ var scenarios = map[string]struct {
 	"multi":   {askTool, form(ask("Which tools?", "Tools", true, false, "Saw", "Drill", "File"))},
 	"preview": {askTool, form(ask("Which layout?", "Layout", false, true, "Grid", "List"), ask("Which theme?", "Theme", false, true, "Dark", "Light"))},
 	"bash":    {"Bash", map[string]string{"command": "python3 -c 'print(1)' && rm -rf ./no-such-directory", "description": "Remove a build directory"}},
+	"lines":   {"Bash", map[string]string{"command": "python3 -c 1\nnode -e 2 && rm -rf ./no-such-directory\n\n  echo done"}},
 }
 
 // model answers a turn by the "scen:name" word in it, and a tool result with a
@@ -376,6 +377,12 @@ func TestE2EConversation(t *testing.T) {
 	}
 	e.idle()
 
+	e.send("several scen:lines")
+	if got = e.respond(launch.Answer{Outcome: "Yes"}); got["outcome"] != "allowed" {
+		t.Fatal(compact(got))
+	}
+	e.idle()
+
 	// Interrupting before any reply restores the prompt, which is cleared.
 	e.send("answer slowly")
 	if err := e.c.Interrupt(context.Background(), e.run.ID, ""); err != nil {
@@ -391,7 +398,7 @@ func TestE2EConversation(t *testing.T) {
 			said = append(said, p["text"].(string))
 		}
 	}
-	if len(said) != 11 || said[0] != strings.ReplaceAll(prompt, "\t", "    ") {
+	if len(said) != 12 || said[0] != strings.ReplaceAll(prompt, "\t", "    ") {
 		t.Fatalf("user messages: %d %q", len(said), said)
 	}
 	if n := len(e.events(runs.EventRequest)); n < 6 {

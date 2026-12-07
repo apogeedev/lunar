@@ -236,13 +236,31 @@ func matches(s screen, req asked) bool {
 	for _, o := range req.Options {
 		want = append(want, o.Label)
 	}
-	return s.kind == choiceScreen && slices.Equal(labels(s), want) &&
-		(req.Command == "" || shows(s, &call{Input: mustJSON(map[string]string{"command": req.Command})}))
+	return s.kind == choiceScreen && slices.Equal(labels(s), want)
 }
 
-func mustJSON(v any) json.RawMessage {
-	b, _ := json.Marshal(v)
-	return b
+// owns reports whether the dialog shows the call of request id and nothing else
+// recorded could be what it shows instead.
+func (a *Adapter) owns(run runs.Run, id string, s screen) bool {
+	var now waiting
+	if json.Unmarshal([]byte(a.lastNote(run, "waiting")), &now) != nil {
+		return false
+	}
+	real, sole := a.canonical(run, id)
+	self := func(other string) bool { return other == id || real != "" && other == real }
+	cwd := run.Spec.Cwd
+	if !sole || !slices.ContainsFunc(now.Calls, func(c *call) bool { return self(c.ID) && shows(s, c, cwd) }) {
+		return false
+	}
+	if slices.ContainsFunc(now.Calls, func(c *call) bool { return !self(c.ID) && shows(s, c, cwd) && !a.resulted(run, c.ID) }) {
+		return false
+	}
+	// Hooks not observed yet may tell of the call now on screen.
+	hooks, err := a.readHooks(run)
+	return err == nil && !slices.ContainsFunc(hooks, func(h hookFile) bool {
+		return (h.Event == "PreToolUse" || h.Event == "PermissionRequest") && !slices.Contains(now.Hooks, h.file) &&
+			!self(h.ToolUseID) && shows(s, &call{Name: h.Tool, Input: h.Input}, cwd)
+	})
 }
 
 // choose picks row target of the dialog s and waits for it to go.
@@ -262,8 +280,15 @@ func (a *Adapter) decide(ctx context.Context, run runs.Run, term launch.Terminal
 	if err != nil {
 		return err
 	}
-	if !matches(s, req) || isPlanDialog(s) {
+	if !matches(s, req) || isPlanDialog(s) || !a.owns(run, req.ID, s) {
 		return errStale
+	}
+	// Asked again before every key.
+	if t, ok := term.(*steady); ok {
+		t.over = func() bool {
+			id, _ := a.canonical(run, req.ID)
+			return id != "" && a.resulted(run, id) || !a.owns(run, req.ID, s)
+		}
 	}
 	target := slices.Index(labels(s), outcome)
 	if target < 0 {
