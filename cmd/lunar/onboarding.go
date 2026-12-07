@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"lunar/internal/board"
@@ -123,6 +124,11 @@ func registerOnboarding(mux *http.ServeMux, flows *onboarding.Controller, opts r
 	// Detailed provider-aware sign-in state and provider-scoped models.
 	mux.HandleFunc("GET /api/runtimes/{runtime}/signin", guarded(func(w http.ResponseWriter, r *http.Request) {
 		st, err := flows.Inspect(r.Context(), r.PathValue("runtime"))
+		// A check that ran out of time is its own outcome, not a failed one.
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeJSON(w, http.StatusGatewayTimeout, map[string]string{"error": "timeout"})
+			return
+		}
 		if err != nil {
 			writeError(w, err)
 			return

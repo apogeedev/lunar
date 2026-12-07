@@ -124,9 +124,14 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
       const id = loginFor;
       abandonLogin(); // the snapshot ended the panel; cancel its flow if one runs
       notice = "";
+      const active = document.activeElement;
       paint();
-      const row = content?.querySelector(`[data-id="${CSS.escape(id)}"]`);
-      (loginRow.configured ? row : row?.querySelector("[data-focus]") ?? row)?.focus({ preventScroll: true });
+      // Focus moves only when retiring the panel removed the focused control;
+      // Close, the rail and anything else still mounted keep it.
+      if (!active?.isConnected) {
+        const row = content?.querySelector(`[data-id="${CSS.escape(id)}"]`);
+        (loginRow.configured ? row : row?.querySelector("[data-focus]") ?? row)?.focus({ preventScroll: true });
+      }
     } else {
       paint();
     }

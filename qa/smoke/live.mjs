@@ -389,6 +389,46 @@ try {
     await page.close();
   }
 
+  console.log("\nOpenCode: timed-out, failed and free-only inspections are distinct");
+  for (const [name, status, body, text] of [
+    ["timeout", 504, { error: "timeout" }, "Sign-in check timed out"],
+    ["failure", 500, { error: "internal" }, "Sign-in check failed"],
+    ["free-only", 200, { signedIn: false, providers: [], free: true, models: { groups: [], more: [] } }, "Signed out"],
+  ]) {
+    const state = { rows: () => [missing("claude"), missing("codex"), row("opencode", "signed_in")] };
+    const page = await context.newPage();
+    page.on("pageerror", (e) => errors.push(String(e)));
+    await stub(page, state);
+    await page.unroute("**/api/runtimes/opencode/signin");
+    await page.route("**/api/runtimes/opencode/signin", (route) => json(route, body, status));
+    await page.goto(`${base}/`);
+    await dialog(page).waitFor();
+    const opencode = dialog(page).locator('.runtime-row[data-id="opencode"]');
+    check(`${name} reads "${text}" and not Ready`, await opencode.getByText(text, { exact: true }).count() === 1 && await opencode.getByText("Ready", { exact: true }).count() === 0);
+    await page.close();
+  }
+
+  console.log("\nCodex: a refresh that ends sign-in leaves focus on controls still shown");
+  for (const target of ["Close", "Runtimes", "Cancel"]) {
+    let auth = "signed_out";
+    const state = {
+      rows: () => [missing("claude"), row("codex", auth), missing("opencode")],
+      codexModels: async () => ({ models: [{ id: "m", name: "M" }] }),
+    };
+    const page = await open(state);
+    await dialog(page).waitFor();
+    await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
+    const control = dialog(page).getByRole(target === "Runtimes" ? "link" : "button", { name: target, exact: true });
+    await control.focus();
+    auth = "signed_in";
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    const codex = dialog(page).locator('.runtime-row[data-id="codex"]');
+    await codex.getByText("Ready", { exact: true }).waitFor({ timeout: 5000 });
+    if (target === "Cancel") check("a removed control hands focus to the runtime row", await codex.evaluate((el) => el === document.activeElement));
+    else check(`focus stays on ${target}`, await control.evaluate((el) => el === document.activeElement));
+    await page.close();
+  }
+
   check("no page errors", errors.length === 0, errors.join("; "));
 } catch (error) {
   failures.push("harness error");

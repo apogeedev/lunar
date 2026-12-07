@@ -129,7 +129,7 @@ func StartServer(ctx context.Context, e Env) (*Server, error) {
 		return nil, errors.New("opencode: server exited before listening")
 	case <-time.After(20 * time.Second):
 		s.Close()
-		return nil, errors.New("opencode: server did not start")
+		return nil, fmt.Errorf("opencode: server did not start: %w", context.DeadlineExceeded)
 	case <-ctx.Done():
 		s.Close()
 		return nil, ctx.Err()

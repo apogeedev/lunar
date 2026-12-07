@@ -138,9 +138,10 @@ async function loadDetails(row) {
     }));
     return { auth: { state: "signed_in" }, models: { state: "listed", groups } };
   } catch (error) {
-    // A failed inspection is not "signed out", and never counts as signed in.
+    // A failed or timed-out inspection is not "signed out", and never counts
+    // as signed in.
     console.error(error);
-    return { auth: { state: "failed" }, models: { state: "not_probed", groups: [] }, failed: true };
+    return { auth: { state: error.code === "timeout" ? "timeout" : "failed" }, models: { state: "not_probed", groups: [] }, failed: true };
   }
 }
 

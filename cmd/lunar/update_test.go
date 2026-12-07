@@ -309,3 +309,29 @@ func TestRuntimesEndpointAuthProbeOutcomes(t *testing.T) {
 		})
 	}
 }
+
+// The provider-aware sign-in check answers a deadline with its own code.
+func TestSignInEndpointReportsTimeoutDistinctly(t *testing.T) {
+	for name, tc := range map[string]struct {
+		authList, code string
+		status         int
+	}{
+		"timeout": {"exec /bin/sleep 30", "timeout", http.StatusGatewayTimeout},
+		"failure": {"exit 2", "internal", http.StatusInternalServerError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _ := updateHandler(t, map[string]string{
+				"opencode": `case "$1" in --version) echo 9.9.9;; auth) ` + tc.authList + `;; esac`,
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			req := httptest.NewRequest("GET", "http://127.0.0.1:7420/api/runtimes/opencode/signin", nil).WithContext(ctx)
+			req.Header.Set(sessionHeader, sessionToken(t, h))
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), `"`+tc.code+`"`) {
+				t.Fatalf("%d %s", rec.Code, rec.Body)
+			}
+		})
+	}
+}

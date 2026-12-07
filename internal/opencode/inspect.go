@@ -3,6 +3,8 @@ package opencode
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"regexp"
@@ -209,9 +211,13 @@ func (s Status) Has(provider string) bool {
 	return false
 }
 
-// AuthList runs `opencode auth list` in a fresh process.
+// authListTimeout bounds `opencode auth list`; tests shorten it.
+var authListTimeout = 15 * time.Second
+
+// AuthList runs `opencode auth list` in a fresh process. An expired deadline
+// is reported as context.DeadlineExceeded, not as the killed child's status.
 func AuthList(ctx context.Context, e Env) ([]Credential, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, authListTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, e.Path, "auth", "list")
 	cmd.Env = e.base()
@@ -226,6 +232,9 @@ func AuthList(ctx context.Context, e Env) ([]Credential, error) {
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("opencode: auth list: %w", context.DeadlineExceeded)
+		}
 		return nil, err
 	}
 	return ParseAuthList(buf.String()), nil
