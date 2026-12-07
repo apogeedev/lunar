@@ -784,3 +784,19 @@ func TestDialogOffScreen(t *testing.T) {
 		}
 	}
 }
+
+// A model announcement takes nothing from Lunar, which says what to do instead.
+func TestModelAnnouncement(t *testing.T) {
+	frame := "\n  Meet GPT-6 Sol\n\n  Our latest Sol is more intelligent.\n\n" +
+		"› 1. Try new model\n  2. Use existing model\n\n  enter/esc confirm · ⌃c quit\n\n\n"
+	run := runs.Run{Socket: "/tmp/it's.sock", Pane: runs.Pane{PaneID: "%3"}}
+	seen := observe(t, New(Options{Home: t.TempDir()}), run, frame, "")
+	if seen.Phase != launch.Booting || seen.SelectorRequestID != "" || len(seen.Records) != 0 ||
+		!strings.Contains(seen.Blocked, `tmux -S '/tmp/it'\''s.sock' attach -t '%3'`) {
+		t.Fatalf("%+v", seen)
+	}
+	other := strings.Replace(frame, "Use existing model", "Sign in", 1)
+	if seen := observe(t, New(Options{Home: t.TempDir()}), run, other, ""); seen.Blocked != "" {
+		t.Fatal("another screen taken for the announcement")
+	}
+}

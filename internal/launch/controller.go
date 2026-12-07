@@ -56,6 +56,8 @@ type Controller struct {
 	// empty if it could answer any. A run without an entry has not been observed
 	// since Lunar started, or could not be lately: nothing of it is offered.
 	offScreen map[string]string
+	// blocked is the Blocked of each run's latest observation.
+	blocked map[string]string
 }
 
 // New makes a Controller. Its state is read back from the run store, so a new
@@ -69,7 +71,7 @@ func New(agents *runs.Manager, store *board.Store, opts Options) *Controller {
 	}
 	return &Controller{runs: agents, board: store, opts: opts,
 		locks: map[string]*sync.Mutex{}, prompt: map[string]shownDialog{},
-		offScreen: map[string]string{}}
+		offScreen: map[string]string{}, blocked: map[string]string{}}
 }
 
 func (c *Controller) lock(runID string) func() {
@@ -316,6 +318,7 @@ func (c *Controller) observe(ctx context.Context, adapter Adapter, run runs.Run,
 	}
 	c.mu.Lock()
 	c.offScreen[run.ID] = seen.OffScreen
+	c.blocked[run.ID] = seen.Blocked
 	c.mu.Unlock()
 	if seen.Cursor != cursor {
 		err = c.runs.SetCursor(ctx, run.ID, seen.Cursor)
@@ -328,6 +331,7 @@ func (c *Controller) unobserved(runID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.offScreen, runID)
+	delete(c.blocked, runID)
 }
 
 // expire gives up waiting for acknowledgments that are overdue.
@@ -872,6 +876,8 @@ type View struct {
 	Kickoff *runs.Input   `json:"kickoff"`
 	Queue   *runs.Input   `json:"queue"`
 	Request *RequestState `json:"request"`
+	// Blocked says why a starting run cannot go on by itself, if it is known.
+	Blocked string `json:"blocked,omitempty"`
 }
 
 // RequestState is the outstanding request and how answering it has gone.
@@ -889,6 +895,11 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 		return v, err
 	}
 	v.Trust = c.PendingTrust(runID)
+	if v.Run.State == runs.Starting {
+		c.mu.Lock()
+		v.Blocked = c.blocked[runID]
+		c.mu.Unlock()
+	}
 	if v.Kickoff, err = c.runs.Input(ctx, runID, runs.Kickoff); err != nil {
 		return v, err
 	}

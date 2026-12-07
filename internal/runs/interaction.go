@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // What Lunar sends to a run is recorded before it is written to the pane, so
@@ -321,7 +320,7 @@ func (m *Manager) SettleInput(ctx context.Context, runID, id string, state Deliv
 // a later one stays unconfirmed rather than take an earlier one's proof. The
 // input still in a slot becomes delivered. All of it is stored or none, so the
 // queue never sees part, and reading the event again changes nothing. If trimming
-// cost the message its indentation, a notice keeps it as it was written.
+// changed the message at either end, a notice keeps it as the user wrote it.
 func (m *Manager) Accept(ctx context.Context, runID, wire string, seq int64, trimmed bool) error {
 	tx, err := m.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -354,18 +353,26 @@ func (m *Manager) Accept(ctx context.Context, runID, wire string, seq int64, tri
 		seq, runID); err != nil {
 		return fmt.Errorf("accept input: %w", err)
 	}
-	// White space lost at the end alone changes nothing a reader would miss.
-	if trimmed && strings.TrimRightFunc(wire, unicode.IsSpace) != strings.TrimRightFunc(received, unicode.IsSpace) {
-		if err := noteTrimmed(ctx, tx, runID, wire, seq); err != nil {
+	if trimmed && wire != received {
+		written := wire
+		// A kickoff's wire also carries Lunar's context, which the user did not
+		// write.
+		if id == string(Kickoff) {
+			if err := tx.QueryRowContext(ctx, `SELECT text FROM inputs WHERE run_id = ? AND slot = ?`,
+				runID, Kickoff).Scan(&written); err != nil {
+				return fmt.Errorf("accept input: %w", err)
+			}
+		}
+		if err := noteTrimmed(ctx, tx, runID, written, seq); err != nil {
 			return fmt.Errorf("accept input: %w", err)
 		}
 	}
 	return tx.Commit()
 }
 
-// noteTrimmed records, for the message of event seq, what was really sent.
-func noteTrimmed(ctx context.Context, tx *sql.Tx, runID, wire string, seq int64) error {
-	payload, err := json.Marshal(map[string]string{"text": TrimmedNotice + wire})
+// noteTrimmed records, for the message of event seq, what the user wrote.
+func noteTrimmed(ctx context.Context, tx *sql.Tx, runID, written string, seq int64) error {
+	payload, err := json.Marshal(map[string]string{"text": TrimmedNotice + written})
 	if err != nil {
 		return err
 	}
@@ -376,7 +383,7 @@ func noteTrimmed(ctx context.Context, tx *sql.Tx, runID, wire string, seq int64)
 }
 
 // TrimmedNotice precedes, in a notice, a message as it was written.
-const TrimmedNotice = "The agent received this message without its leading white space. As you wrote it:\n"
+const TrimmedNotice = "The agent received this message with white space trimmed from its ends. As you wrote it:\n"
 
 // outstanding returns the wire of the oldest unacknowledged send, from before
 // seq, that is text once trimmed; text itself if there is none.

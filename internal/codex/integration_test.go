@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,9 @@ import (
 	"lunar/internal/launch"
 	"lunar/internal/runs"
 )
+
+// asked is the model Codex named on the turn ending REPEAT-MODEL.
+var asked atomic.Value
 
 // model answers the installed Codex in place of a provider. The last user
 // message picks what it does, so no account, quota or network is involved.
@@ -30,6 +34,7 @@ func model(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
+		Model string `json:"model"`
 		Input []struct {
 			Type    string `json:"type"`
 			Role    string `json:"role"`
@@ -48,6 +53,9 @@ func model(w http.ResponseWriter, r *http.Request) {
 		case in.Role == "user" && len(in.Content) > 0:
 			last = in.Content[0].Text
 		}
+	}
+	if strings.HasSuffix(last, "REPEAT-MODEL") {
+		asked.Store(body.Model)
 	}
 	call := fmt.Sprintf("call_%d", time.Now().UnixNano())
 	function := func(name string, args any) map[string]any {
@@ -257,7 +265,7 @@ default_mode_request_user_input = true
 	s := &session{t: t, ctx: ctx, m: m, c: launch.New(m, store, options)}
 	prompt := "  look at this\n\tindented $HOME `x` — ünï\n" + strings.Repeat("a long line to fold\n", 80)
 	s.run, err = s.c.Launch(ctx, launch.Request{Key: "k", CardID: card.ID, FolderID: folder.ID, Runtime: "codex",
-		Model: "gpt-6-sol", Effort: "low", Prompt: prompt})
+		Model: "gpt-5.5", Effort: "low", Prompt: prompt})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +275,31 @@ default_mode_request_user_input = true
 	if err := s.c.Trust(ctx, s.run.ID, trust.ID); err != nil {
 		t.Fatal("trust: ", err)
 	}
+	// Codex then announces a newer model than the one selected. Nothing is
+	// pressed or pasted there; the user is told, and the message waits.
+	blocked := s.until("model announcement", func(v launch.View) bool { return v.Blocked != "" })
+	if blocked.Run.State != runs.Starting || blocked.Kickoff.State != runs.Queued ||
+		blocked.Kickoff.Text != prompt || blocked.Request != nil || !strings.Contains(blocked.Blocked, "attach -t") {
+		t.Fatalf("blocked launch: %+v %+v", blocked, blocked.Kickoff)
+	}
+	s.press("Down")
+	s.until("existing model highlighted", func(launch.View) bool { return strings.Contains(s.frame(), "› 2. Use existing") })
+	s.press("Enter")
 	s.idle("long kickoff")
+	if v, err := s.c.View(ctx, s.run.ID); err != nil || v.Blocked != "" {
+		t.Fatal("still blocked: ", v.Blocked, err)
+	}
+	// The kickoff ends in a newline, which Codex trims: the notice has what the
+	// user wrote, without Lunar's context.
+	raw, _ := json.Marshal(runs.TrimmedNotice + prompt)
+	if got := s.events(); !strings.Contains(got, `notice {"text":`+string(raw)) {
+		t.Fatal("no notice of the trimmed kickoff:\n", got)
+	}
+	s.send("REPEAT-MODEL")
+	s.idle("model check")
+	if got := asked.Load(); got != "gpt-5.5" {
+		t.Fatal("selected model not kept: ", got)
+	}
 	if got := s.events(); !strings.Contains(got, "a long line to fold") || !strings.Contains(got, `notice {"text":"You were started`) {
 		t.Fatal("kickoff not recorded:\n", got)
 	}
@@ -277,18 +309,21 @@ default_mode_request_user_input = true
 		s.idle(text)
 	}
 
-	// Codex trims a message: all inside it arrives exactly, and what the first
-	// line lost is noted with the message as written.
-	written := "  first\n    second"
-	s.send(written)
-	s.idle("indented")
-	for _, want := range []struct{ kind, key, text string }{
-		{"message", "text", "first\n    second"},
-		{"notice", "text", runs.TrimmedNotice + written},
+	// Codex trims a message: all inside it arrives exactly, and what either end
+	// lost is noted with the message as written.
+	for _, m := range []struct{ written, received string }{
+		{"  first\n    second", "first\n    second"},
+		{"finish  \n\n", "finish"},
 	} {
-		raw, _ := json.Marshal(want.text)
-		if got := s.events(); !strings.Contains(got, `"`+want.key+`":`+string(raw)) {
-			t.Fatal("no ", want.kind, " reading ", string(raw), " in\n", got)
+		s.send(m.written)
+		s.idle(m.received)
+		message, _ := json.Marshal(m.received)
+		notice, _ := json.Marshal(runs.TrimmedNotice + m.written)
+		got := s.events()
+		for _, want := range []string{`"text":` + string(message), `notice {"text":` + string(notice)} {
+			if !strings.Contains(got, want) {
+				t.Fatal("no ", want, " in\n", got)
+			}
 		}
 	}
 

@@ -22,6 +22,8 @@ const (
 	questionScreen
 	approvalScreen
 	selectionScreen
+	// announcementScreen offers a new model before the session starts.
+	announcementScreen
 )
 
 // option is one numbered row of a dialog, with the rows it wraps onto.
@@ -104,6 +106,12 @@ func parse(frame string) screen {
 		if s.trust() {
 			return s
 		}
+	case strings.HasPrefix(footer, "enter/esc confirm"):
+		if s.numbered(len(rows)-1) >= 0 && len(s.options) == 2 &&
+			s.options[0].text == "Try new model" && s.options[1].text == "Use existing model" {
+			s.kind = announcementScreen
+		}
+		return s
 	case strings.HasPrefix(footer, "tab or esc to clear notes"), strings.Contains(footer, "enter to submit"):
 		if s.form(strings.HasPrefix(footer, "tab or esc")) {
 			return s

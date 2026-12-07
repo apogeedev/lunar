@@ -1558,7 +1558,7 @@ func TestTrimmedReceipts(t *testing.T) {
 		f.until(run.ID, "delivered "+id, func(v View) bool { return v.Queue.State == runs.Delivered })
 		previous = id
 	}
-	// Only the message that lost its indentation is noted, once, as written.
+	// Whatever lost white space at either end is noted, once, as written.
 	indented := "  one\n    two\n"
 	if err := f.c.Send(context.Background(), run.ID, Input{ID: "indented", Replaces: previous, Text: indented}); err != nil {
 		t.Fatal(err)
@@ -1578,8 +1578,37 @@ func TestTrimmedReceipts(t *testing.T) {
 			notes = append(notes, p.Text)
 		}
 	}
-	// " repeat " lost its indentation too.
-	if want := []string{runs.TrimmedNotice + " repeat ", runs.TrimmedNotice + indented}; !slices.Equal(notes, want) {
+	if want := []string{runs.TrimmedNotice + " repeat ", runs.TrimmedNotice + "repeat\n", runs.TrimmedNotice + indented}; !slices.Equal(notes, want) {
+		t.Fatalf("notices %q", notes)
+	}
+}
+
+// A kickoff's notice holds the user's own text, without Lunar's context.
+func TestTrimmedKickoff(t *testing.T) {
+	f := newFixture(t, "noack")
+	request := f.request("k1")
+	request.Prompt = "finish  \n\n"
+	run, err := f.c.Launch(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.until(run.ID, "sent", func(v View) bool { return v.Kickoff.State != runs.Queued })
+	wire := f.view(run.ID).Kickoff.Wire
+	appendLine(filepath.Join(f.adapter.dir, "record"), fakeRecord{Key: "k", Kind: "message",
+		Payload: json.RawMessage(`{"id":"k","role":"user"}`), Accepts: strings.TrimSpace(wire), Trimmed: true})
+	f.until(run.ID, "delivered", delivered)
+	events, err := f.m.Events(context.Background(), run.ID, runs.Page{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notes []string
+	for _, e := range events {
+		var p struct{ Text string }
+		if e.Kind == "notice" && json.Unmarshal(e.Payload, &p) == nil {
+			notes = append(notes, p.Text)
+		}
+	}
+	if want := []string{runs.TrimmedNotice + "finish  \n\n"}; !slices.Equal(notes, want) {
 		t.Fatalf("notices %q", notes)
 	}
 }

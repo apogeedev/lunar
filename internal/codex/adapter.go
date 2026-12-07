@@ -139,7 +139,11 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	}
 	seen := launch.Observation{Phase: launch.Booting, RuntimeSession: s.Session}
 	if frame != "" {
-		view(r, parse(frame), &seen)
+		sc := parse(frame)
+		view(r, sc, &seen)
+		if sc.kind == announcementScreen {
+			seen.Blocked = announced(run)
+		}
 	}
 	// A request can stay open while this frame, or the lack of one, gives no way
 	// to answer it. A dialog is always the later of the two.
@@ -156,6 +160,14 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	}
 	seen.Records, seen.Cursor = r.records, string(raw)
 	return seen, nil
+}
+
+// announced is what to tell the user at a model announcement. Choosing is left
+// to them: Codex remembers the choice in their own configuration.
+func announced(run runs.Run) string {
+	return fmt.Sprintf("Codex is offering a new model and waits for your choice, so your message has not been sent. "+
+		"In a terminal, run: tmux -S '%s' attach -t '%s' and choose “Use existing model” to keep the model you "+
+		"selected. Or end the run.", strings.ReplaceAll(run.Socket, "'", `'\''`), run.Pane.PaneID)
 }
 
 // view says what the screen waits for, and records the dialogs that only the

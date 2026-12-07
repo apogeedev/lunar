@@ -90,7 +90,10 @@ type Observation struct {
 	// outstanding, for its result still to resolve, but is not offered for a
 	// decision until a later frame does.
 	OffScreen string
-	Records   []Record
+	// Blocked says, in the Booting phase, that the runtime waits on a screen
+	// Lunar offers no control for, and what the user can do about it.
+	Blocked string
+	Records []Record
 	// Cursor is where to read the runtime's record from next time.
 	Cursor string
 	// RuntimeSession is the runtime's own session ID, once known.
