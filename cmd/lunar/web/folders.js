@@ -15,6 +15,7 @@ const PICK_ERRORS = {
 // the dialog with panel() when this section is showing.
 export function createFolders({ source, repaint }) {
   let settings = null; // the last settings read
+  let permissionMode = null; // as last read or acknowledged; null is unknown
   let loadFailed = false;
   let notice = "";
   let picking = false;
@@ -32,7 +33,10 @@ export function createFolders({ source, repaint }) {
     }
     if (mine !== loads) return; // a newer read owns the result
     loadFailed = failed;
-    if (!failed) settings = next;
+    if (!failed) {
+      settings = next;
+      permissionMode = next.permissionMode;
+    }
     repaint();
   }
 
@@ -57,12 +61,24 @@ export function createFolders({ source, repaint }) {
     repaint();
   }
 
+  // Always writes, even the mode already shown: another window or process may
+  // have changed it since. The acknowledgement updates the display without
+  // waiting for the reread, and outdates any read still in flight.
   async function setMode(mode) {
-    if (saving || settings?.permissionMode === mode) return;
+    if (saving) return;
     saving = true;
-    await change(() => source.setPermissionMode(mode), () => "Couldn’t change the permission mode. Try again.");
-    saving = false;
-    repaint();
+    await change(async () => {
+      let written = false;
+      try {
+        await source.setPermissionMode(mode);
+        written = true;
+      } finally {
+        loads++;
+        permissionMode = written ? mode : null; // a failed write may still have landed
+        saving = false;
+        repaint();
+      }
+    }, () => "Couldn’t change the permission mode. Try again.");
   }
 
   function row(folder) {
@@ -84,24 +100,25 @@ export function createFolders({ source, repaint }) {
         el("h3", { id: "folders-anchor", tabindex: "-1", "data-anchor": "", "data-focus": "anchor" }, "Folders"), add_),
       el("p", { class: "runtimes-intro" }, "Agents work in these folders. Removing one only forgets it here; its files stay."),
       el("p", { class: "settings-notice", role: "status" },
-        notice || (loadFailed ? "Couldn’t load your folders. Reopen this section to try again." : "")),
+        notice || (loadFailed ? "Couldn’t load your folders and permission mode. Reopen this section to try again." : "")),
     );
     if (!settings) {
       if (!loadFailed) section.append(el("p", {}, "Loading…"));
-      return section;
+    } else {
+      section.append(settings.folders.length
+        ? el("ul", { class: "folder-rows" }, ...settings.folders.map(row))
+        : el("p", {}, "No folders yet."));
     }
-    section.append(settings.folders.length
-      ? el("ul", { class: "folder-rows" }, ...settings.folders.map(row))
-      : el("p", {}, "No folders yet."));
+    // Shown even when the settings can't be read, so Auto can always be restored.
     const options = MODES.map((m) => {
-      const node = button(m.label, { "aria-pressed": String(settings.permissionMode === m.value), "data-focus": `mode:${m.value}` }, () => setMode(m.value));
+      const node = button(m.label, { "aria-pressed": String(permissionMode === m.value), "aria-describedby": `mode-help-${m.value}`, "data-focus": `mode:${m.value}` }, () => setMode(m.value));
       if (saving) node.setAttribute("aria-disabled", "true");
       return node;
     });
     section.append(
       el("h3", { id: "mode-title", class: "mode-title" }, "Permission mode"),
       el("div", { class: "mode-options", role: "group", "aria-labelledby": "mode-title" }, ...options),
-      el("p", {}, MODES.find((m) => m.value === settings.permissionMode)?.help ?? ""),
+      ...MODES.map((m) => el("p", { id: `mode-help-${m.value}` }, `${m.label}: ${m.help}`)),
       el("p", { class: "runtimes-intro" }, "Applies to agents started from now on, in every runtime. A runtime’s folder trust prompt always waits for your decision."),
     );
     return section;

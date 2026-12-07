@@ -84,7 +84,7 @@ try {
     await page.goto(`${base}/?runtimes=allReady`);
     if (!await dialog.count()) await page.getByRole("button", { name: "Settings" }).click();
     await dialog.getByRole("link", { name: "Folders" }).click();
-    await mode("Auto").waitFor();
+    await rows.or(dialog.getByText("No folders yet.")).first().waitFor();
   }
   async function pick(path) {
     writeFileSync(answer, path);
@@ -100,6 +100,7 @@ try {
   check("Folders is the current rail section", await dialog.getByRole("link", { name: "Folders" }).getAttribute("aria-current") === "page");
   check("starts empty", await dialog.getByText("No folders yet.").count() === 1);
   check("Auto is the default", await pressed("Auto") && !await pressed("YOLO"));
+  check("YOLO is explained before it is enabled", await dialog.getByText("without the usual approval prompts").isVisible());
 
   await pick(repo);
   check("a path with spaces is listed by name and canonical path", await rows.count() === 1 && await rows.locator("h4").textContent() === "my repo" && await rows.locator(".folder-path").textContent() === repo);
@@ -112,7 +113,6 @@ try {
 
   await mode("YOLO").click();
   await dialog.locator("[data-focus='mode:yolo'][aria-pressed='true']").waitFor();
-  check("YOLO explains itself", await dialog.getByText("without the usual approval prompts").count() === 1);
 
   await stop();
   base = await start();
@@ -135,6 +135,42 @@ try {
   await openFolders();
   check("a removed directory is marked unavailable", await dialog.getByText("Unavailable", { exact: false }).count() === 1);
   check("and is not recreated", !existsSync(repo));
+
+  // The reread after a write fails: the acknowledged mode must still show, and
+  // Auto must be restorable. `stored` asks the server, bypassing the page.
+  const stored = async () => (await (await fetch(`${base}/api/settings`)).json()).permissionMode;
+  const failReads = (route) => route.fulfill({ status: 503, body: "{}" });
+  async function choose(name) {
+    const [written] = await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith("/api/settings/permission-mode"), { timeout: 5000 }),
+      page.waitForResponse((r) => r.url().endsWith("/api/settings"), { timeout: 5000 }),
+      mode(name).click(),
+    ]);
+    return written.status();
+  }
+  await openFolders();
+  await page.route("**/api/settings", failReads);
+  check("YOLO is written", await choose("YOLO") === 204);
+  check("an acknowledged YOLO shows although the reread fails", await pressed("YOLO") && !await pressed("Auto"));
+  await choose("Auto");
+  check("Auto can then be restored", await pressed("Auto") && !await pressed("YOLO") && await stored() === "auto");
+
+  // Changed behind the page's back: Auto still shows, and choosing it writes.
+  await fetch(`${base}/api/settings/permission-mode`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "yolo" }) });
+  check("the page is stale", await pressed("Auto") && await stored() === "yolo");
+  await choose("Auto");
+  check("choosing the shown mode overwrites the stored one", await stored() === "auto");
+
+  // Never read at all: the mode is unknown and Auto is still offered.
+  await fetch(`${base}/api/settings/permission-mode`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "yolo" }) });
+  await page.goto(`${base}/?runtimes=allReady`);
+  if (!await dialog.count()) await page.getByRole("button", { name: "Settings" }).click();
+  await dialog.getByRole("link", { name: "Folders" }).click();
+  await dialog.getByText("Couldn’t load", { exact: false }).waitFor();
+  check("an unknown mode shows neither choice", !await pressed("Auto") && !await pressed("YOLO"));
+  await choose("Auto");
+  check("and Auto can be restored", await pressed("Auto") && await stored() === "auto");
+  await page.unroute("**/api/settings", failReads);
 
   await dialog.getByRole("link", { name: "Runtimes" }).click();
   check("Runtimes is still reachable", await dialog.getByRole("heading", { name: "Detected runtimes" }).count() === 1);
