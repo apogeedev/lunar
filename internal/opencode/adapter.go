@@ -51,7 +51,10 @@ type Adapter struct {
 	live map[string]*liveRun
 }
 
-var _ launch.Adapter = (*Adapter)(nil)
+var (
+	_ launch.Adapter = (*Adapter)(nil)
+	_ launch.Driver  = (*Adapter)(nil)
+)
 
 // NewAdapter keeps what it must remember of each run in a private directory
 // under dir.
@@ -68,6 +71,16 @@ type runState struct {
 	// rules ask about is approved once, as its own --auto does. What they deny
 	// never asks, and so stays denied.
 	Auto bool `json:"auto,omitempty"`
+	// Sent are the question replies posted from Lunar, by request ID. OpenCode
+	// keeps only flat strings, which cannot tell custom text from a choice.
+	Sent map[string]sentReply `json:"sent,omitempty"`
+}
+
+type sentReply struct {
+	Wire    [][]string     `json:"wire"`
+	Answers []launch.Reply `json:"answers"`
+	// Confirmed means the server acknowledged the reply.
+	Confirmed bool `json:"confirmed,omitempty"`
 }
 
 func (a *Adapter) runDir(id string) string { return filepath.Join(a.dir, id) }
@@ -303,6 +316,30 @@ func (a *Adapter) Interrupt(ctx context.Context, run runs.Run, _ launch.Terminal
 	return nil
 }
 
+// Drive approves, in YOLO, the permissions the run is waiting on. One that
+// cannot be approved is left for Observe to put to the user.
+func (a *Adapter) Drive(ctx context.Context, run runs.Run) error {
+	st, srv, err := a.open(run.ID)
+	if err != nil || !st.Auto || st.Session == "" || !run.Live() {
+		return nil
+	}
+	l := a.run(run.ID)
+	pending, err := srv.pending(ctx, st.Session, l)
+	if err != nil {
+		return nil
+	}
+	for _, p := range pending {
+		id := p.payload.ID
+		if p.payload.Type != "permission" || l.refused[id] {
+			continue
+		}
+		if srv.callFor(ctx, pollBound, "POST", "/permission/"+id+"/reply", map[string]string{"reply": "once"}, nil) != nil {
+			l.refused[id] = true
+		}
+	}
+	return nil
+}
+
 // Respond answers a permission or question through its reply endpoint, only
 // while the server still lists it under the same session and request ID.
 func (a *Adapter) Respond(ctx context.Context, run runs.Run, _ launch.Terminal, payload json.RawMessage, ans launch.Answer) error {
@@ -338,34 +375,56 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, _ launch.Terminal, 
 	case req.Type == "question" && ans.Outcome == "reject":
 		path, result.Outcome = path+"/reject", "rejected"
 	case req.Type == "question":
-		answers, why := questionAnswers(req.Questions, ans.Answers)
+		wire, given, why := questionAnswers(req.Questions, ans.Answers)
 		if why != "" {
 			return invalid(why)
 		}
-		path, body, result.Outcome = path+"/reply", map[string]any{"answers": answers}, "answered"
-		result.Answers = replies(req.Questions, answers)
+		path, body, result.Outcome = path+"/reply", map[string]any{"answers": wire}, "answered"
+		result.Answers = given
+		// Kept before posting, so that a restart cannot lose what was sent.
+		if st.Sent == nil {
+			st.Sent = map[string]sentReply{}
+		}
+		st.Sent[req.ID] = sentReply{Wire: wire, Answers: given}
+		if err := a.save(run.ID, st); err != nil {
+			return errors.Join(err, runs.ErrNotSent)
+		}
 	default:
 		return invalid("unknown request type")
 	}
 	if err := srv.callFor(ctx, pollBound, "POST", path, body, nil); err != nil {
-		return refused(err)
+		err = refused(err)
+		if _, kept := st.Sent[req.ID]; kept && errors.Is(err, runs.ErrNotSent) {
+			delete(st.Sent, req.ID)
+			err = errors.Join(err, a.save(run.ID, st))
+		}
+		return err
 	}
 	a.run(run.ID).setOutcome(result)
+	if sent, ok := st.Sent[req.ID]; ok {
+		sent.Confirmed = true
+		st.Sent[req.ID] = sent
+		// The reply was delivered; unconfirmed, it is still matched against
+		// what the tool call records.
+		_ = a.save(run.ID, st)
+	}
 	return nil
 }
 
 // questionAnswers turns the user's replies into OpenCode's array of chosen
-// strings per question, or says why they cannot be sent.
-func questionAnswers(questions []question, given []launch.Reply) ([][]string, string) {
+// strings per question and the same replies as accepted, or says why they cannot
+// be sent.
+func questionAnswers(questions []question, given []launch.Reply) ([][]string, []launch.Reply, string) {
 	if len(given) != len(questions) {
-		return nil, "every question needs one reply"
+		return nil, nil, "every question needs one reply"
 	}
 	out := make([][]string, len(questions))
+	accepted := make([]launch.Reply, len(questions))
 	for i, q := range questions {
 		chosen := []string{}
 		for _, label := range given[i].Selected {
 			if !slices.ContainsFunc(q.Options, func(o option) bool { return o.Label == label }) {
-				return nil, "not an offered choice"
+				return nil, nil, "not an offered choice"
 			}
 			if !slices.Contains(chosen, label) {
 				chosen = append(chosen, label)
@@ -373,23 +432,28 @@ func questionAnswers(questions []question, given []launch.Reply) ([][]string, st
 		}
 		if text := given[i].Text; strings.TrimSpace(text) != "" {
 			if !q.Custom {
-				return nil, "the question takes no custom answer"
+				return nil, nil, "the question takes no custom answer"
 			}
 			// Custom text replaces the choice of a single-choice question.
 			if !q.Multiple {
 				chosen = chosen[:0]
 			}
-			chosen = append(chosen, text)
+			accepted[i].Text = text
+		}
+		accepted[i].Selected = slices.Clone(chosen)
+		if accepted[i].Text != "" {
+			chosen = append(chosen, accepted[i].Text)
 		}
 		if len(chosen) == 0 || !q.Multiple && len(chosen) > 1 {
-			return nil, "wrong number of choices"
+			return nil, nil, "wrong number of choices"
 		}
 		out[i] = chosen
 	}
-	return out, ""
+	return out, accepted, ""
 }
 
-// replies splits OpenCode's answers into listed choices and custom text.
+// replies splits OpenCode's answers into listed choices and custom text, for a
+// reply that Lunar did not send.
 func replies(questions []question, answers [][]string) []launch.Reply {
 	out := make([]launch.Reply, len(answers))
 	for i, answer := range answers {

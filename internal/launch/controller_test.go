@@ -575,6 +575,24 @@ func TestQueue(t *testing.T) {
 	}
 }
 
+// An adapter decides for the user only while a run is driven, not while it is
+// read for ending.
+func TestEndDoesNotDrive(t *testing.T) {
+	f := newFixture(t, "none")
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	before := f.adapter.driven
+	if before == 0 {
+		t.Fatal("ticks did not drive the run")
+	}
+	if _, err := f.c.End(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if f.adapter.driven != before {
+		t.Fatal("ending drove the run")
+	}
+}
+
 func TestEndSendsNothing(t *testing.T) {
 	ctx := context.Background()
 	t.Run("queued follow-up", func(t *testing.T) {

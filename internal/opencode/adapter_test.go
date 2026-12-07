@@ -202,8 +202,16 @@ func TestQuestionReplies(t *testing.T) {
 // answers a question.
 func TestYOLO(t *testing.T) {
 	a, api, run, frame := fakeRun(t, "yolo")
-	api.set(func() { api.permissions, api.question = twoPermissions, oneQuestion })
+	observe(t, a, run, frame, "")
+	api.set(func() { api.permissions, api.question, api.posts = twoPermissions, oneQuestion, nil })
+	// Reading a run, as ending it does, approves nothing.
 	seen := observe(t, a, run, frame, "")
+	if len(api.posts) != 0 || strings.Contains(payloads(seen), "per_") {
+		t.Fatal(api.posts, payloads(seen))
+	}
+	if err := a.Drive(context.Background(), run); err != nil {
+		t.Fatal(err)
+	}
 	var replies []string
 	for _, p := range api.posts {
 		if strings.HasPrefix(p, "/permission/") || strings.HasPrefix(p, "/question/") {
@@ -275,5 +283,53 @@ func TestSubmitInterruptAndEnd(t *testing.T) {
 	}
 	if err := a.Submit(ctx, run, nil, "after the end"); !errors.Is(err, runs.ErrNotSent) {
 		t.Fatal(err)
+	}
+}
+
+// Custom text that reads like an option stays custom text, in selection order,
+// also for an adapter started after the reply.
+func TestRecapKeepsTheSentReply(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		a, api, run, frame := fakeRun(t, "auto")
+		api.set(func() { api.question = oneQuestion })
+		seen := observe(t, a, run, frame, "")
+		answers := []launch.Reply{{Selected: []string{"B"}, Text: "A"}, {Selected: []string{"x"}}}
+		if err := a.Respond(context.Background(), run, nil, seen.Records[0].Payload, launch.Answer{Answers: answers}); err != nil {
+			t.Fatal(err)
+		}
+		api.set(func() {
+			api.question = ""
+			api.messages = `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question",
+				"state":{"status":"completed","metadata":{"answers":[["B","A"],["x"]]}}}]}]`
+		})
+		if restart {
+			a = NewAdapter(a.dir)
+		}
+		got := payloads(observe(t, a, run, frame, seen.Cursor))
+		if !strings.Contains(got, `"answers":[{"selected":["B"],"text":"A"},{"selected":["x"]}]`) {
+			t.Fatal(restart, got)
+		}
+	}
+}
+
+// A question gone before its tool call says how it was answered is retired at
+// once and completed later, even across restarts.
+func TestRecapArrivingAfterTheQuestionIsGone(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "auto")
+	api.set(func() { api.question = oneQuestion })
+	seen := observe(t, a, run, frame, "")
+	part := func(state string) string {
+		return `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question","state":` + state + `}]}]`
+	}
+	api.set(func() { api.question, api.messages = "", part(`{"status":"running"}`) })
+	gone := observe(t, NewAdapter(a.dir), run, frame, seen.Cursor)
+	if gone.Phase != launch.Composer || !strings.Contains(payloads(gone), `resolved {"id":"que_1","outcome":"closed"}`) {
+		t.Fatal(payloads(gone))
+	}
+	api.set(func() { api.messages = part(`{"status":"completed","metadata":{"answers":[["A"],["x"]]}}`) })
+	done := observe(t, NewAdapter(a.dir), run, frame, gone.Cursor)
+	if !strings.Contains(payloads(done), `"outcome":"answered","answers":[{"selected":["A"]},{"selected":["x"]}]`) ||
+		strings.Contains(payloads(done), `"closed"`) || strings.Contains(done.Cursor, "closing") {
+		t.Fatal(payloads(done), done.Cursor)
 	}
 }

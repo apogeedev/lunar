@@ -129,6 +129,8 @@ type liveRun struct {
 	stored, sent map[string]bool
 	mark         string
 	owned        map[string]bool
+	// refused are the permissions YOLO could not approve.
+	refused map[string]bool
 	// retries counts the provider retries, so that work resuming after one is
 	// recorded again.
 	retries int
@@ -136,7 +138,7 @@ type liveRun struct {
 
 func newLiveRun() *liveRun {
 	return &liveRun{text: map[string]string{}, outcomes: map[string]resolvedPayload{},
-		stored: map[string]bool{}, owned: map[string]bool{}}
+		stored: map[string]bool{}, owned: map[string]bool{}, refused: map[string]bool{}}
 }
 
 func (l *liveRun) stop() {
@@ -352,10 +354,14 @@ type cursor struct {
 	N int `json:"n"`
 	// Open are the requests recorded and not yet resolved, oldest first.
 	Open []openRequest `json:"open,omitempty"`
+	// Closing are the questions recorded as closed whose tool call has yet to
+	// say how they were answered.
+	Closing []openRequest `json:"closing,omitempty"`
 }
 
 type openRequest struct {
 	ID        string     `json:"id"`
+	Session   string     `json:"session,omitempty"`
 	Call      string     `json:"call,omitempty"`
 	Questions []question `json:"questions,omitempty"`
 }
@@ -441,7 +447,7 @@ func (a *Adapter) Observe(ctx context.Context, run runs.Run, frame, mark string)
 	failure := l.failure
 	l.mu.Unlock()
 
-	open := a.requests(ctx, b, srv, st, at.Open, pending, messages)
+	open, closing := requests(ctx, b, srv, st, at, pending, messages)
 
 	status := statuses[st.Session]
 	var user string
@@ -476,7 +482,7 @@ func (a *Adapter) Observe(ctx context.Context, run runs.Run, frame, mark string)
 		return seen, b.err
 	}
 
-	next := cursor{N: at.N, Open: open}
+	next := cursor{N: at.N, Open: open, Closing: closing}
 	if len(b.records) > 0 {
 		next.N++
 	}
@@ -551,46 +557,94 @@ func (b *batch) message(m message) {
 	}
 }
 
-// requests records new requests and the resolution of those that are gone, and
-// returns the ones still open. In YOLO a permission is approved instead.
-func (a *Adapter) requests(ctx context.Context, b *batch, srv *Server, st runState, was []openRequest,
-	pending []pendingRequest, messages []message) []openRequest {
-	var open []openRequest
-	for _, o := range was {
-		if slices.ContainsFunc(pending, func(p pendingRequest) bool { return p.payload.ID == o.ID }) {
-			open = append(open, o)
-			continue
+// requests records new requests and the resolution of those that are gone. It
+// returns the ones still open, and the questions whose outcome is still to come.
+// It only reads: YOLO's approvals are Drive's.
+func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor,
+	pending []pendingRequest, messages []message) (open, closing []openRequest) {
+	// A subagent's tool calls are in its own session.
+	read := map[string][]message{st.Session: messages}
+	callOf := func(o openRequest) (status string, answers [][]string) {
+		session := o.Session
+		if session == "" {
+			session = st.Session
+		}
+		list, ok := read[session]
+		if !ok {
+			// Unread, the call counts as unsettled and is read again.
+			if srv.callFor(ctx, pollBound, "GET", "/session/"+session+"/message", nil, &list) != nil {
+				return "", nil
+			}
+			read[session] = list
+		}
+		for _, m := range list {
+			for _, p := range m.Parts {
+				if p.Type == "tool" && p.CallID == o.Call {
+					return p.State.Status, p.State.Metadata.Answers
+				}
+			}
+		}
+		return "", nil
+	}
+	answered := func(o openRequest, wire [][]string) resolvedPayload {
+		sent, ok := st.Sent[o.ID]
+		if !ok || !slices.EqualFunc(sent.Wire, wire, slices.Equal[[]string]) {
+			sent.Answers = replies(o.Questions, wire)
+		}
+		return resolvedPayload{ID: o.ID, Outcome: "answered", Answers: sent.Answers}
+	}
+	// settle records how a request that is gone ended, if that can be told yet.
+	settle := func(o openRequest) bool {
+		var status string
+		var wire [][]string
+		if len(o.Questions) > 0 {
+			status, wire = callOf(o)
 		}
 		b.l.mu.Lock()
 		result, known := b.l.outcomes[o.ID]
 		b.l.mu.Unlock()
-		// A question's tool call keeps its answers, which outlives a restart.
-		if (!known || result.Outcome == "") && len(o.Questions) > 0 {
-			for _, m := range messages {
-				for _, p := range m.Parts {
-					if p.CallID == o.Call && p.State.Status == "completed" {
-						result.Outcome, result.Answers = "answered", replies(o.Questions, p.State.Metadata.Answers)
-					}
-				}
+		sent := st.Sent[o.ID]
+		switch {
+		case status == "completed":
+			result = answered(o, wire)
+		case sent.Confirmed:
+			result = resolvedPayload{ID: o.ID, Outcome: "answered", Answers: sent.Answers}
+		case !known || result.Outcome == "":
+			// A permission has nothing more to say, nor does a failed call.
+			if len(o.Questions) > 0 && status != "error" {
+				return false
 			}
-		}
-		result.ID = o.ID
-		if result.Outcome == "" {
-			result.Outcome = "closed"
+			result = resolvedPayload{ID: o.ID, Outcome: "closed"}
 		}
 		b.add("resolved:"+o.ID, runs.EventResolved, result, "")
+		return true
+	}
+	for _, o := range at.Closing {
+		if !settle(o) {
+			closing = append(closing, o)
+		}
+	}
+	for _, o := range at.Open {
+		if slices.ContainsFunc(pending, func(p pendingRequest) bool { return p.payload.ID == o.ID }) {
+			open = append(open, o)
+			continue
+		}
+		if !settle(o) {
+			// Taken from the user at once; a later event completes it.
+			b.add("closed:"+o.ID, runs.EventResolved, resolvedPayload{ID: o.ID, Outcome: "closed"}, "")
+			closing = append(closing, o)
+		}
 	}
 	for _, p := range pending {
 		req := p.payload
 		if slices.ContainsFunc(open, func(o openRequest) bool { return o.ID == req.ID }) {
 			continue
 		}
-		if st.Auto && req.Type == "permission" && !b.l.stored["request:"+req.ID] &&
-			srv.callFor(ctx, pollBound, "POST", "/permission/"+req.ID+"/reply", map[string]string{"reply": "once"}, nil) == nil {
+		if st.Auto && req.Type == "permission" && !b.l.refused[req.ID] {
 			continue
 		}
 		b.add("request:"+req.ID, runs.EventRequest, req, "")
-		open = append(open, openRequest{ID: req.ID, Call: p.call, Questions: req.Questions})
+		open = append(open, openRequest{ID: req.ID, Session: req.Session, Call: p.call, Questions: req.Questions})
 	}
-	return open
+	return open, closing
 }

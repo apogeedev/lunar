@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -116,6 +117,7 @@ type world struct {
 	model   *stubModel
 	folder  int64
 	cards   int
+	adapter *Adapter
 }
 
 func newWorld(t *testing.T) *world {
@@ -175,8 +177,9 @@ func newWorld(t *testing.T) *world {
 		t.Fatal(err)
 	}
 	w := &world{t: t, ctx: ctx, agents: agents, store: store, model: model, folder: folder.ID}
-	w.control = launch.New(agents, store, launch.Options{Workspace: root, Adapters: map[string]launch.Adapter{
-		"opencode": NewAdapter(filepath.Join(root, "runs", "opencode"))}})
+	w.adapter = NewAdapter(filepath.Join(root, "runs", "opencode"))
+	w.control = launch.New(agents, store, launch.Options{Workspace: root,
+		Adapters: map[string]launch.Adapter{"opencode": w.adapter}})
 	return w
 }
 
@@ -337,5 +340,57 @@ func TestIntegrationOpenCodeYOLO(t *testing.T) {
 	// The denied edit tools are never offered, so auto-approval cannot reach them.
 	if seen := w.model.seen(); strings.Contains(seen, `"name":"edit"`) || strings.Contains(seen, `"name":"write"`) {
 		t.Fatal("a denied tool was offered")
+	}
+}
+
+// Ending a YOLO run must not approve what it was waiting on.
+func TestIntegrationOpenCodeYOLOEnd(t *testing.T) {
+	w := newWorld(t)
+	if err := w.store.SetPermissionMode(w.ctx, board.ModeYOLO); err != nil {
+		t.Fatal(err)
+	}
+	run := w.launch("BASH")
+	// Ticks stop at the first sight of the permission. One that comes before the
+	// next tick is still unanswered.
+	var srv *Server
+	var session string
+	for deadline := time.Now().Add(45 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		st, s, err := w.adapter.open(run.ID)
+		if err == nil && st.Session != "" {
+			srv, session = s, st.Session
+			if p, err := srv.pending(w.ctx, session, newLiveRun()); err == nil && len(p) > 0 {
+				break
+			}
+		}
+		view, err := w.control.View(w.ctx, run.ID)
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("no permission: %+v %v", view, err)
+		}
+		if view.Kickoff.State != runs.Delivered {
+			if err := w.control.Step(w.ctx, run.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	req, err := http.NewRequestWithContext(w.ctx, "GET", srv.base+"/event", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth(srv.user, srv.pass)
+	stream, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+	events := make(chan string)
+	go func() {
+		b, _ := io.ReadAll(stream.Body)
+		events <- string(b)
+	}()
+	if _, err := w.control.End(w.ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-events; strings.Contains(got, "permission.replied") {
+		t.Fatalf("ending approved a tool: %s", got)
 	}
 }
