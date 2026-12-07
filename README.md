@@ -56,7 +56,8 @@ LUNAR_DATA=/tmp/lunar-demo make run
 The product data root is separate from the `.bdd` workspace used to develop this
 repository.
 
-Run the tests with `make test`.
+Run the tests with `make test`. `make integration` checks onboarding against the
+installed CLIs; see [qa/smoke/README.md](qa/smoke/README.md).
 
 ## Development orchestration
 

@@ -20,3 +20,29 @@ keep desktop and narrow screenshots for the Soft Parchment visual comparison.
 `?runtimes=<fixture>` (fixtures live in `cmd/lunar/web/fixtures.js`) to check
 Settings > Runtimes: auto-open, banners, focus, login panel and model pills.
 `make webtest` runs the node unit tests of the Settings view model.
+
+`make smoke` finishes with `onboarding.mjs`: the packaged binary with no stubbed
+API, driven in the browser from install guidance to ready. The three CLIs are
+fixtures (`fixture-cli.mjs`) on a PATH that holds nothing else. It covers
+update needed, partial setup, cancel and retry, a stale provider return, restart
+during a sign-in, the OpenCode private terminal and a sign-in completed outside
+Lunar.
+
+# Integration target
+
+```sh
+make integration
+```
+
+Runs the Go `integration` tests, `onboarding.mjs` and `real.mjs` (the packaged
+binary against the installed CLIs). It needs `claude`, `codex` and `opencode` on
+PATH at supported versions; a missing or old one fails the target.
+
+On macOS the Claude sign-in checks need a disposable user or VM, because a
+temporary HOME does not move the login keychain. Run there with
+`LUNAR_ISOLATED_CREDENTIAL_STORE=1`. Without it those checks fail instead of
+being skipped. Never set it in an account that holds real credentials. Linux
+needs no setting.
+
+Left to a person: giving consent on a provider's page and returning from it with
+a real account.

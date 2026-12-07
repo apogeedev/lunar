@@ -16,13 +16,18 @@ test:
 webtest:
 	node --test qa/settings/
 
-# Unattended discovery check against the real PATH; fails if a supported CLI
-# is missing or below its version floor, then starts the installed codex
-# app-server and decodes its bundled model catalog. Uses an empty HOME and
-# CODEX_HOME: no credentials, browser consent, model requests or quota.
-integration:
-	go test -count=1 -tags integration -run Integration -v ./internal/runtimes ./internal/codexrpc ./internal/opencode
+# Unattended checks against the installed claude, codex and opencode, then the
+# packaged binary: against fixture CLIs in a browser, and against the installed
+# ones. Disposable profiles; no credentials, browser consent, model requests or
+# quota. Every part runs, and any failure fails the target. See qa/smoke/README.md.
+integration: build
+	@status=0; \
+	go test -count=1 -tags integration -run Integration -v ./internal/runtimes ./internal/codexrpc ./internal/opencode || status=1; \
+	(cd qa/smoke && npm install --no-audit --no-fund --silent) || exit 1; \
+	(cd qa/smoke && node onboarding.mjs) || status=1; \
+	(cd qa/smoke && node real.mjs) || status=1; \
+	exit $$status
 
 # Browser smoke test of the packaged binary with a temporary data root.
 smoke: build
-	cd qa/smoke && npm install --no-audit --no-fund --silent && node smoke.mjs && node settings.mjs && node live.mjs
+	cd qa/smoke && npm install --no-audit --no-fund --silent && node smoke.mjs && node settings.mjs && node live.mjs && node onboarding.mjs
