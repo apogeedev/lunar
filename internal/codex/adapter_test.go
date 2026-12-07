@@ -730,3 +730,57 @@ func TestQuestionLeavesWithItsForm(t *testing.T) {
 		t.Fatalf("%+v", done)
 	}
 }
+
+// A form is offered only where Lunar can start filling it in.
+func TestQuestionTakenUpInTmux(t *testing.T) {
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	args, _ := json.Marshal(`{"questions":[{"id":"q1","question":"Which color?","options":[{"label":"Red","description":"first"},{"label":"Blue","description":"second"}]},{"id":"q2","question":"Which size?","options":[{"label":"Small","description":"first"},{"label":"Large","description":"second"}]}]}`)
+	rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second),
+		`{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":`+string(args)+`}}`)
+	a := New(Options{Home: home})
+	notes := formFrame(1, 0)
+	notes = notes[:strings.LastIndex(strings.TrimRight(notes, "\n"), "\n")] +
+		"\n" + rule + "\n› Add notes\n" + rule + "\n  tab or esc to clear notes\n"
+	if sc := parse(notes); sc.kind != questionScreen || !sc.notes {
+		t.Fatalf("not a notes box: %+v", sc)
+	}
+	cursor := observe(t, a, run, formFrame(1, 0), "").Cursor
+	for _, frame := range []string{formFrame(2, 0), notes, formFrame(1, 1)} {
+		seen := observe(t, a, run, frame, cursor)
+		cursor = seen.Cursor
+		offered := frame == formFrame(1, 1)
+		if (seen.SelectorRequestID == "q") != offered || (seen.OffScreen == "") != offered || len(seen.Records) != 0 {
+			t.Fatalf("selector %q, off screen %q, frame\n%s", seen.SelectorRequestID, seen.OffScreen, frame)
+		}
+	}
+}
+
+// An approval or selection is withdrawn while its frame cannot be verified, and
+// is the same request when it can again.
+func TestDialogOffScreen(t *testing.T) {
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second), escalate)
+	a := New(Options{Home: home})
+	selection := "  Select a model\n\n› 1. one\n  2. two\n\n  Press enter to confirm or esc to go back\n"
+	for _, dialog := range []string{approvalFrame(0), selection} {
+		first := observe(t, a, run, dialog, "")
+		id, cursor := first.SelectorRequestID, first.Cursor
+		if id == "" || first.OffScreen != "" {
+			t.Fatalf("not offered: %+v", first)
+		}
+		for _, frame := range []string{"", "something else entirely\n", dialog} {
+			seen := observe(t, a, run, frame, cursor)
+			cursor = seen.Cursor
+			back := frame == dialog
+			want := id
+			if back {
+				want = ""
+			}
+			if seen.OffScreen != want || (seen.SelectorRequestID == id) != back || len(seen.Records) != 0 {
+				t.Fatalf("off screen %q, selector %q, records %v, frame\n%s", seen.OffScreen, seen.SelectorRequestID, seen.Records, frame)
+			}
+		}
+	}
+}

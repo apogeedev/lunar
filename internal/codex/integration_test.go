@@ -115,14 +115,39 @@ func (s *session) until(what string, ok func(launch.View) bool) launch.View {
 			return v
 		}
 		if time.Now().After(deadline) {
-			frame := ""
-			if term, err := s.m.Terminal(s.ctx, s.run.ID); err == nil {
-				frame, _ = term.Frame(s.ctx)
-			}
+			frame := s.frame()
 			raw, _ := json.Marshal(v)
 			s.t.Fatalf("no %s\nview %s\nevents %s\nframe:\n%s", what, raw, s.events(), frame)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (s *session) frame() string {
+	term, err := s.m.Terminal(s.ctx, s.run.ID)
+	if err != nil {
+		return ""
+	}
+	frame, _ := term.Frame(s.ctx)
+	return frame
+}
+
+// press types a key as someone attached to the pane would.
+func (s *session) press(key string) {
+	s.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		term, err := s.m.Terminal(s.ctx, s.run.ID)
+		if err == nil {
+			if _, err = term.Frame(s.ctx); err == nil {
+				err = term.Keys(s.ctx, key)
+			}
+		}
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			s.t.Fatal("press ", key, ": ", err)
+		}
 	}
 }
 
@@ -286,6 +311,58 @@ default_mode_request_user_input = true
 			t.Fatal("missing ", want, " in\n", got)
 		}
 	}
+
+	// A form that was taken up in tmux is offered only while Lunar could fill it
+	// in from the start, and an approval only while its pane can be read.
+	s.send("ASK")
+	form := s.until("second question", func(v launch.View) bool { return v.Request != nil }).Request.ID
+	withdrawn := func(what, shows string) {
+		t.Helper()
+		s.until(what, func(v launch.View) bool { return v.Request == nil && strings.Contains(s.frame(), shows) })
+	}
+	offered := func(id string) {
+		t.Helper()
+		s.until("offered again", func(v launch.View) bool { return v.Request != nil && v.Request.ID == id })
+	}
+	s.press("Tab")
+	withdrawn("notes box", "clear notes")
+	s.press("Escape")
+	offered(form)
+	s.press("Enter")
+	withdrawn("later page", "Question 2/2")
+	if err := s.c.Respond(ctx, s.run.ID, form, answer); err == nil {
+		t.Fatal("answered a form already advanced")
+	}
+	s.press("Enter")
+	s.idle("form answered in tmux")
+	if got := s.events(); !strings.Contains(got, `"answers":[{"selected":["Red"]`) {
+		t.Fatal("terminal answers not recorded:\n", got)
+	}
+
+	s.send("ESCALATE")
+	held := s.until("third approval", func(v launch.View) bool { return v.Request != nil }).Request.ID
+	tmux := func(args ...string) {
+		t.Helper()
+		args = append([]string{"-S", s.run.Socket}, args...)
+		if out, err := exec.Command("tmux", args...).CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+	}
+	// The run of Launch's return does not yet know its pane.
+	if s.run, err = m.Run(ctx, s.run.ID); err != nil {
+		t.Fatal(err)
+	}
+	tmux("copy-mode", "-t", s.run.Pane.PaneID)
+	s.until("unreadable pane", func(v launch.View) bool { return v.Request == nil })
+	tmux("send-keys", "-X", "-t", s.run.Pane.PaneID, "cancel")
+	offered(held)
+	if err := s.c.Respond(ctx, s.run.ID, held, launch.Answer{Outcome: "deny"}); err != nil {
+		t.Fatal(err)
+	}
+	s.until("denied again", func(v launch.View) bool {
+		activity, _ := m.Activity(ctx, v.Run)
+		return v.Request == nil && activity.State == runs.ActivityIdle
+	})
 
 	s.send("SLOW")
 	s.until("working", func(v launch.View) bool {

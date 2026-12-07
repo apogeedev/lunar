@@ -141,9 +141,14 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	if frame != "" {
 		view(r, parse(frame), &seen)
 	}
-	// The rollout can still have a question open after its form has gone.
-	if s.Asking != nil && seen.SelectorRequestID != s.Asking.ID {
-		seen.OffScreen = s.Asking.ID
+	// A request can stay open while this frame, or the lack of one, gives no way
+	// to answer it. A dialog is always the later of the two.
+	open := s.Dialog
+	if open == "" && s.Asking != nil {
+		open = s.Asking.ID
+	}
+	if seen.SelectorRequestID != open {
+		seen.OffScreen = open
 	}
 	raw, err := json.Marshal(s)
 	if err != nil {
@@ -173,7 +178,9 @@ func view(r *recorder, sc screen, seen *launch.Observation) {
 		r.dismiss()
 		if s.Asking != nil && shows(sc, *s.Asking) >= 0 {
 			r.ask()
-			seen.SelectorRequestID = s.Asking.ID
+			if answerable(sc, *s.Asking) {
+				seen.SelectorRequestID = s.Asking.ID
+			}
 		}
 	case approvalScreen, selectionScreen:
 		seen.Phase = launch.Selector
@@ -315,6 +322,10 @@ func shows(sc screen, req request) int {
 	}
 	return i
 }
+
+// answerable reports whether Lunar can fill in req from this screen: it starts
+// at the first question, with the notes box closed.
+func answerable(sc screen, req request) bool { return shows(sc, req) == 0 && !sc.notes }
 
 // reads reports whether the row shows exactly this option: the whole label on
 // its first line, then the description set apart in the column all of them
@@ -625,7 +636,7 @@ func (a *Adapter) answer(ctx context.Context, run runs.Run, term launch.Terminal
 	if len(answer.Answers) != len(req.Questions) {
 		return fmt.Errorf("each question needs an answer: %w", runs.ErrNotSent)
 	}
-	if shows(sc, req) != 0 || sc.notes || !a.live(run, req, sc) {
+	if !answerable(sc, req) || !a.live(run, req, sc) {
 		return fmt.Errorf("the first question is not showing: %w", runs.ErrNotSent)
 	}
 	// Everything is checked before the first key.

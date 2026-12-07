@@ -86,8 +86,9 @@ type Observation struct {
 	// the runtime may still be showing the previous selector.
 	SelectorRequestID string
 	// OffScreen names a recorded request that takes an answer only on its form,
-	// which this frame does not show. It stays outstanding, for its result still
-	// to resolve, but is not offered for a decision.
+	// which this frame, if there is one, does not show ready for it. It stays
+	// outstanding, for its result still to resolve, but is not offered for a
+	// decision until a later frame does.
 	OffScreen string
 	Records   []Record
 	// Cursor is where to read the runtime's record from next time.
