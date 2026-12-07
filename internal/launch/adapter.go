@@ -123,6 +123,8 @@ type Adapter interface {
 	// startup returns prompt; another puts both in the turn.
 	FirstTurn(system, prompt string) string
 	// Observe reads the frame and whatever the runtime recorded since cursor.
+	// It never decides anything for the user: it is also how a run is read
+	// before it is ended or before a decision is checked.
 	// frame is empty while none can be read: the pane is gone, or scrolled back
 	// in a tmux mode. Records are still to be reported then.
 	Observe(ctx context.Context, run runs.Run, frame, cursor string) (Observation, error)
@@ -144,4 +146,11 @@ type Adapter interface {
 	Respond(ctx context.Context, run runs.Run, term Terminal, request json.RawMessage, a Answer) error
 	// End releases what the adapter holds for an ended run.
 	End(ctx context.Context, run runs.Run) error
+}
+
+// Driver is an Adapter that also acts on a run unprompted, as one that approves
+// requests under the run's permission mode does. Drive is called only on a live
+// run being driven forward, never while it is only being read or ended.
+type Driver interface {
+	Drive(ctx context.Context, run runs.Run) error
 }

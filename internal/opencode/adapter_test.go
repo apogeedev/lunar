@@ -1,0 +1,385 @@
+package opencode
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"lunar/internal/launch"
+	"lunar/internal/runs"
+)
+
+// fakeAPI is a run's server holding two sessions of one folder, ses_run (with
+// the subagent ses_child) and ses_other.
+type fakeAPI struct {
+	mu                    sync.Mutex
+	permissions, question string
+	messages              string
+	posts                 []string
+}
+
+func (f *fakeAPI) set(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn()
+}
+
+func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if _, pass, ok := r.BasicAuth(); !ok || pass == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if r.URL.Path == "/event" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Method == "POST" {
+		var body json.RawMessage
+		json.NewDecoder(r.Body).Decode(&body)
+		f.posts = append(f.posts, strings.TrimSpace(r.URL.Path+" "+string(body)))
+	}
+	switch r.URL.Path {
+	case "/session":
+		fmt.Fprint(w, `{"id":"ses_run"}`)
+	case "/session/ses_run":
+		fmt.Fprint(w, `{"id":"ses_run"}`)
+	case "/session/ses_child":
+		fmt.Fprint(w, `{"id":"ses_child","parentID":"ses_run"}`)
+	case "/session/ses_other":
+		fmt.Fprint(w, `{"id":"ses_other"}`)
+	case "/session/status":
+		fmt.Fprint(w, `{}`)
+	case "/session/ses_run/message":
+		fmt.Fprint(w, or(f.messages, "[]"))
+	case "/permission":
+		fmt.Fprint(w, or(f.permissions, "[]"))
+	case "/question":
+		fmt.Fprint(w, or(f.question, "[]"))
+	case "/config/providers":
+		fmt.Fprint(w, `{"providers":[{"id":"p","models":{"m/x":{"variants":{"high":{}}}}}]}`)
+	default:
+		fmt.Fprint(w, `true`)
+	}
+}
+
+func or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func fakeRun(t *testing.T, mode string) (*Adapter, *fakeAPI, runs.Run, string) {
+	t.Helper()
+	api := &fakeAPI{}
+	server := httptest.NewServer(api)
+	t.Cleanup(server.Close)
+	a := NewAdapter(t.TempDir())
+	a.Path = "/bin/true"
+	a.port = func() (int, error) { return server.Listener.Addr().(*net.TCPAddr).Port, nil }
+	run := runs.Run{ID: "r1", State: runs.Starting,
+		Spec: runs.Spec{Runtime: "opencode", Model: "p/m/x", Effort: "high", Mode: mode}}
+	command, err := a.Command(context.Background(), launch.Start{Run: run, System: "card context"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass, err := os.ReadFile(command.Argv[4])
+	if err != nil || len(pass) == 0 || strings.Contains(strings.Join(append(command.Argv, command.Env...), " "), string(pass)) {
+		t.Fatalf("password must live only in its file: %v %v", command, err)
+	}
+	return a, api, run, "opencode server listening on " + server.URL
+}
+
+func observe(t *testing.T, a *Adapter, run runs.Run, frame, mark string) launch.Observation {
+	t.Helper()
+	seen, err := a.Observe(context.Background(), run, frame, mark)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return seen
+}
+
+func payloads(seen launch.Observation) string {
+	var b strings.Builder
+	for _, r := range seen.Records {
+		fmt.Fprintf(&b, "%s %s\n", r.Kind, r.Payload)
+	}
+	return b.String()
+}
+
+const (
+	twoPermissions = `[{"id":"per_other","sessionID":"ses_other","permission":"bash","patterns":["rm"],"metadata":{},"always":[]},
+		{"id":"per_child","sessionID":"ses_child","permission":"bash","patterns":["ls"],"metadata":{},"always":[]}]`
+	oneQuestion = `[{"id":"que_1","sessionID":"ses_run","tool":{"callID":"c1"},"questions":[
+		{"question":"Q1","header":"h","multiple":true,"options":[{"label":"A","description":""},{"label":"B","description":""}]},
+		{"question":"Q2","header":"h","custom":false,"options":[{"label":"x","description":""}]}]}]`
+)
+
+func TestSessionNeedsThisRunsServerLine(t *testing.T) {
+	a, api, run, _ := fakeRun(t, "auto")
+	seen := observe(t, a, run, "opencode server listening on http://127.0.0.1:1", "")
+	if seen.Phase != launch.Booting || len(api.posts) != 0 {
+		t.Fatalf("%+v %v", seen, api.posts)
+	}
+}
+
+func TestOnlyOwnRequestsAndOfferedActions(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "auto")
+	api.set(func() { api.permissions = twoPermissions })
+	seen := observe(t, a, run, frame, "")
+	records := payloads(seen)
+	if seen.RuntimeSession != "ses_run" || seen.Phase != launch.Selector || seen.SelectorRequestID != "per_child" ||
+		strings.Contains(records, "per_other") || strings.Contains(records, `"always"`) {
+		t.Fatalf("%+v\n%s", seen, records)
+	}
+	request := seen.Records[0].Payload
+	respond := func(payload json.RawMessage, outcome string) error {
+		return a.Respond(context.Background(), run, nil, payload, launch.Answer{Outcome: outcome})
+	}
+	api.set(func() { api.posts = nil })
+	// "always" was not offered, and another session's request is not this run's.
+	if err := respond(request, "always"); !errors.Is(err, runs.ErrNotSent) || !errors.Is(err, runs.ErrInvalid) {
+		t.Fatal(err)
+	}
+	other := json.RawMessage(`{"id":"per_other","session":"ses_other","type":"permission","options":[{"id":"once"}]}`)
+	if err := respond(other, "once"); !errors.Is(err, launch.ErrStale) || len(api.posts) != 0 {
+		t.Fatal(err, api.posts)
+	}
+	if err := respond(request, "once"); err != nil || len(api.posts) != 1 ||
+		api.posts[0] != `/permission/per_child/reply {"reply":"once"}` {
+		t.Fatal(err, api.posts)
+	}
+	api.set(func() { api.permissions = "[]" })
+	// A late click after dismissal is stale and sends nothing.
+	if err := respond(request, "once"); !errors.Is(err, launch.ErrStale) || len(api.posts) != 1 {
+		t.Fatal(err, api.posts)
+	}
+	next := observe(t, a, run, frame, seen.Cursor)
+	if !strings.Contains(payloads(next), `resolved {"id":"per_child","outcome":"once"}`) || next.Phase != launch.Composer {
+		t.Fatal(payloads(next))
+	}
+}
+
+func TestQuestionReplies(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "yolo")
+	api.set(func() { api.question = oneQuestion })
+	seen := observe(t, a, run, frame, "")
+	request := seen.Records[0].Payload
+	api.set(func() { api.posts = nil })
+	respond := func(answers ...launch.Reply) error {
+		return a.Respond(context.Background(), run, nil, request, launch.Answer{Answers: answers})
+	}
+	x := launch.Reply{Selected: []string{"x"}}
+	for _, bad := range [][]launch.Reply{
+		{x}, {{Selected: []string{"C"}}, x}, {{}, x}, {{Selected: []string{"A"}}, {Text: "custom is off"}},
+	} {
+		if err := respond(bad...); !errors.Is(err, runs.ErrNotSent) {
+			t.Fatal(bad, err)
+		}
+	}
+	if len(api.posts) != 0 {
+		t.Fatal(api.posts)
+	}
+	if err := respond(launch.Reply{Selected: []string{"B", "A"}, Text: "né, A and B"}, x); err != nil {
+		t.Fatal(err)
+	}
+	if want := `/question/que_1/reply {"answers":[["B","A","né, A and B"],["x"]]}`; api.posts[0] != want {
+		t.Fatal(api.posts)
+	}
+}
+
+// YOLO approves what the runtime asks, only in the run's own sessions, and never
+// answers a question.
+func TestYOLO(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "yolo")
+	observe(t, a, run, frame, "")
+	api.set(func() { api.permissions, api.question, api.posts = twoPermissions, oneQuestion, nil })
+	// Reading a run, as ending it does, approves nothing.
+	seen := observe(t, a, run, frame, "")
+	if len(api.posts) != 0 || strings.Contains(payloads(seen), "per_") {
+		t.Fatal(api.posts, payloads(seen))
+	}
+	if err := a.Drive(context.Background(), run); err != nil {
+		t.Fatal(err)
+	}
+	var replies []string
+	for _, p := range api.posts {
+		if strings.HasPrefix(p, "/permission/") || strings.HasPrefix(p, "/question/") {
+			replies = append(replies, p)
+		}
+	}
+	if len(replies) != 1 || replies[0] != `/permission/per_child/reply {"reply":"once"}` ||
+		seen.SelectorRequestID != "que_1" || strings.Contains(payloads(seen), "per_") {
+		t.Fatal(replies, payloads(seen))
+	}
+}
+
+// Records repeat until their cursor comes back, and again after a restart with
+// the same source keys, which the store ignores.
+func TestRecordsFollowTheCursorAcrossRestart(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "auto")
+	api.set(func() {
+		api.messages = `[{"info":{"id":"msg_u","role":"user","time":{"created":1}},"parts":[{"id":"p0","type":"text","text":"hi"}]},
+		{"info":{"id":"msg_a","role":"assistant","time":{"created":2,"completed":3},"error":{"name":"APIError","data":{"message":"quota","responseBody":"secret"}}},"parts":[]}]`
+	})
+	first := observe(t, a, run, frame, "")
+	records := payloads(first)
+	if first.Records[0].Accepts != "hi" || !strings.Contains(records, "quota") || strings.Contains(records, "secret") ||
+		!strings.Contains(records, `"state":"idle"`) {
+		t.Fatal(records)
+	}
+	if again := observe(t, a, run, frame, ""); len(again.Records) != len(first.Records) {
+		t.Fatal("records that were never stored must be offered again", payloads(again))
+	} else if after := observe(t, a, run, frame, again.Cursor); len(after.Records) != 0 || after.Cursor != again.Cursor {
+		t.Fatal(payloads(after), after.Cursor)
+	}
+	restarted := NewAdapter(a.dir)
+	replay := observe(t, restarted, run, "", first.Cursor)
+	if len(replay.Records) != len(first.Records) || replay.Records[0].SourceKey != first.Records[0].SourceKey {
+		t.Fatal(payloads(replay))
+	}
+}
+
+func TestSubmitInterruptAndEnd(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "auto")
+	ctx := context.Background()
+	if err := a.Submit(ctx, run, nil, "too early"); !errors.Is(err, runs.ErrNotSent) {
+		t.Fatal(err)
+	}
+	observe(t, a, run, frame, "")
+	api.set(func() { api.posts = nil })
+	text := "-n \"multi\"\n  line; $(x)"
+	if err := a.Submit(ctx, run, nil, text); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := json.Marshal(text)
+	if api.posts[0] != `/session/ses_run/prompt_async {"model":{"providerID":"p","modelID":"m/x"},"variant":"high","system":"card context","parts":[{"type":"text","text":`+string(want)+`}]}` {
+		t.Fatal(api.posts)
+	}
+	run.Effort = "invented"
+	if err := a.Submit(ctx, run, nil, "x"); err != nil || strings.Contains(api.posts[1], "variant") {
+		t.Fatal(err, api.posts)
+	}
+	api.set(func() { api.posts, api.question = nil, oneQuestion })
+	if err := a.Interrupt(ctx, run, nil); err != nil ||
+		strings.Join(api.posts, ";") != "/session/ses_run/abort;/question/que_1/reject" {
+		t.Fatal(err, api.posts)
+	}
+	if err := a.End(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(a.runDir(run.ID)); !os.IsNotExist(err) {
+		t.Fatal("state kept", err)
+	}
+	if err := a.Submit(ctx, run, nil, "after the end"); !errors.Is(err, runs.ErrNotSent) {
+		t.Fatal(err)
+	}
+}
+
+// Custom text that reads like an option stays custom text, in selection order,
+// also for an adapter started after the reply.
+func TestRecapKeepsTheSentReply(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		a, api, run, frame := fakeRun(t, "auto")
+		api.set(func() { api.question = oneQuestion })
+		seen := observe(t, a, run, frame, "")
+		answers := []launch.Reply{{Selected: []string{"B"}, Text: "A"}, {Selected: []string{"x"}}}
+		if err := a.Respond(context.Background(), run, nil, seen.Records[0].Payload, launch.Answer{Answers: answers}); err != nil {
+			t.Fatal(err)
+		}
+		api.set(func() {
+			api.question = ""
+			api.messages = `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question",
+				"state":{"status":"completed","metadata":{"answers":[["B","A"],["x"]]}}}]}]`
+		})
+		if restart {
+			a = NewAdapter(a.dir)
+		}
+		got := payloads(observe(t, a, run, frame, seen.Cursor))
+		if !strings.Contains(got, `"answers":[{"selected":["B"],"text":"A"},{"selected":["x"]}]`) {
+			t.Fatal(restart, got)
+		}
+	}
+}
+
+// A question gone before its tool call says how it was answered is retired at
+// once and completed later, even across restarts.
+func TestRecapArrivingAfterTheQuestionIsGone(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "auto")
+	api.set(func() { api.question = oneQuestion })
+	seen := observe(t, a, run, frame, "")
+	part := func(state string) string {
+		return `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question","state":` + state + `}]}]`
+	}
+	api.set(func() { api.question, api.messages = "", part(`{"status":"running"}`) })
+	gone := observe(t, NewAdapter(a.dir), run, frame, seen.Cursor)
+	if gone.Phase != launch.Composer || !strings.Contains(payloads(gone), `resolved {"id":"que_1","outcome":"closed"}`) {
+		t.Fatal(payloads(gone))
+	}
+	api.set(func() { api.messages = part(`{"status":"completed","metadata":{"answers":[["A"],["x"]]}}`) })
+	done := observe(t, NewAdapter(a.dir), run, frame, gone.Cursor)
+	if !strings.Contains(payloads(done), `"outcome":"answered","answers":[{"selected":["A"]},{"selected":["x"]}]`) ||
+		strings.Contains(payloads(done), `"closed"`) || strings.Contains(done.Cursor, "closing") {
+		t.Fatal(payloads(done), done.Cursor)
+	}
+}
+
+// An acknowledged decision is recorded by an adapter started after it, whether
+// its server is then polled or the run has already ended.
+func TestAcknowledgedDecisionsSurviveRestartAndExit(t *testing.T) {
+	permission := func(api *fakeAPI) { api.permissions = twoPermissions }
+	ask := func(api *fakeAPI) { api.question = oneQuestion }
+	for _, c := range []struct {
+		name string
+		ask  func(*fakeAPI)
+		ans  launch.Answer
+		want string
+	}{
+		{"permission", permission, launch.Answer{Outcome: "reject"}, `"outcome":"reject"`},
+		{"rejected question", ask, launch.Answer{Outcome: "reject"}, `"outcome":"rejected"`},
+		{"answered question", ask, launch.Answer{Answers: []launch.Reply{{Selected: []string{"B", "A"}, Text: "x"}, {Selected: []string{"x"}}}},
+			`"outcome":"answered","answers":[{"selected":["B","A"],"text":"x"},{"selected":["x"]}]`},
+	} {
+		for _, ended := range []bool{false, true} {
+			a, api, run, frame := fakeRun(t, "auto")
+			api.set(func() { c.ask(api) })
+			seen := observe(t, a, run, frame, "")
+			if err := a.Respond(context.Background(), run, nil, seen.Records[0].Payload, c.ans); err != nil {
+				t.Fatal(err)
+			}
+			api.set(func() { api.permissions, api.question = "", "" })
+			if ended {
+				run.State, frame = runs.Ended, ""
+			}
+			got := payloads(observe(t, NewAdapter(a.dir), run, frame, seen.Cursor))
+			if !strings.Contains(got, c.want) || strings.Contains(got, `"closed"`) {
+				t.Fatal(c.name, ended, got)
+			}
+		}
+	}
+}
+
+// What an interrupt rejected is recorded even if the run ends unpolled.
+func TestInterruptRejectionSurvivesExit(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "auto")
+	api.set(func() { api.question = oneQuestion })
+	seen := observe(t, a, run, frame, "")
+	if err := a.Interrupt(context.Background(), run, nil); err != nil {
+		t.Fatal(err)
+	}
+	run.State = runs.Ended
+	got := payloads(observe(t, NewAdapter(a.dir), run, "", seen.Cursor))
+	if !strings.Contains(got, `resolved {"id":"que_1","outcome":"rejected"}`) {
+		t.Fatal(got)
+	}
+}

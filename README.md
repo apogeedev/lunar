@@ -68,6 +68,11 @@ a run ends, its transcript stays readable from the card's details.
 A card stays held while its agent process is still running, even without its
 tmux pane. Ending the run stops the process, forcibly if it must.
 
+OpenCode runs as a private `opencode serve` on a loopback port in that session,
+with your own configuration; Lunar changes none of it. In Auto mode its
+permission rules ask as usual. In YOLO mode Lunar approves, once each, whatever
+those rules ask about while Lunar is running; what they deny stays denied.
+
 ### Claude Code runs
 
 Claude Code runs start in the chosen folder under a session of their own, in
@@ -81,7 +86,8 @@ questions, tool permissions and plan review. It types nothing into a screen it
 does not recognize. Before using YOLO the first time, run
 `claude --dangerously-skip-permissions` once in a terminal and accept its
 warning, which Lunar leaves to you. Claude Code offers no custom answer to a
-question that shows previews.
+question that shows previews. Answer a permission in the terminal when its
+dialog is too tall for the pane, or could be for more than one tool call.
 
 For an isolated run, name another data root:
 
@@ -94,8 +100,8 @@ LUNAR_DATA=/tmp/lunar-demo make run
 The product data root is separate from the `.bdd` workspace used to develop this
 repository.
 
-Run the tests with `make test`. `make integration` checks onboarding against the
-installed CLIs; see [qa/smoke/README.md](qa/smoke/README.md).
+Run the tests with `make test`. `make integration` checks onboarding, and the
+OpenCode adapter, against the installed CLIs; see [qa/smoke/README.md](qa/smoke/README.md).
 `LUNAR_CLAUDE_E2E=1 go test ./internal/claude` also drives the installed `claude`
 through a conversation, against a local stand-in for the model, in a disposable
 profile and without using any quota.

@@ -46,6 +46,10 @@ Runs the Go `integration` tests, `onboarding.mjs` and `real.mjs` (the packaged
 binary against the installed CLIs). It needs `claude`, `codex` and `opencode` on
 PATH at supported versions; a missing or old one fails the target.
 
+The OpenCode adapter test also needs `tmux`. It launches runs on the installed
+OpenCode with a disposable profile whose only model is a loopback stub, so it
+drives real turns, permissions, questions and interrupts without any provider.
+
 Both installed-CLI stages (the Go tests and `real.mjs`) run under `offline.sh`,
 which allows loopback only and refuses to run if outbound connections are not
 blocked. The CLIs answer from their bundled catalogs. macOS uses

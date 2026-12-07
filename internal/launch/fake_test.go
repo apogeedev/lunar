@@ -181,6 +181,7 @@ type fakeAdapter struct {
 	gate      func()
 	ended     int
 	responses int
+	driven    int
 }
 
 func (a *fakeAdapter) Command(_ context.Context, s Start) (runs.Command, error) {
@@ -201,6 +202,11 @@ func (a *fakeAdapter) pause(at string) {
 		a.gate = nil
 		gate()
 	}
+}
+
+func (a *fakeAdapter) Drive(context.Context, runs.Run) error {
+	a.driven++
+	return nil
 }
 
 func (a *fakeAdapter) FirstTurn(system, prompt string) string {

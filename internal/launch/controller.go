@@ -206,7 +206,7 @@ func (c *Controller) Step(ctx context.Context, runID string) error {
 }
 
 // step records and settles one run, whose lock is held. Nothing is written to
-// its pane unless send is set.
+// its pane or decided by its adapter unless send is set.
 func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 	run, err := c.runs.Run(ctx, runID)
 	if err != nil {
@@ -232,6 +232,11 @@ func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 			return err
 		}
 		return c.runs.CloseInteraction(ctx, runID)
+	}
+	if driver, ok := adapter.(Driver); ok && send {
+		if err := driver.Drive(ctx, run); err != nil {
+			return fmt.Errorf("drive run %s: %w", run.ID, err)
+		}
 	}
 	// Without a pane to read, what the runtime records still counts and
 	// overdue sends still expire; only readiness and writes need a frame.
