@@ -4,7 +4,7 @@
 import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from "./adapter.js";
 import { button, el } from "./dom.js";
 import {
-  accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, isEmpty, maySend,
+  accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, isEmpty, maySend,
   reconcile, refused, rejected, turnActive,
 } from "./followup.js";
 
@@ -14,38 +14,49 @@ const ENDED_MS = 5000;
 // Drafts outlive the view and a reload. They belong to this tab, so tabs never
 // overwrite each other, and are keyed by run, apart from any launch prompt, so
 // another run of the card starts blank.
-const memory = new Map(); // for when storage is unavailable
+const memory = new Map(); // drafts storage would not take; newer than what it holds
 const key = (run) => `lunar.followup.${run}`;
 
 function loadDraft(run) {
+  if (memory.has(run)) return memory.get(run);
   try {
     const stored = sessionStorage.getItem(key(run));
     if (stored) return { ...emptyDraft, ...JSON.parse(stored) };
-    if (!memory.has(run)) return emptyDraft;
   } catch (error) {
     console.warn(error);
   }
-  return memory.get(run) ?? emptyDraft;
+  return emptyDraft;
+}
+
+function store(run, draft) {
+  try {
+    if (isEmpty(draft)) sessionStorage.removeItem(key(run));
+    else sessionStorage.setItem(key(run), JSON.stringify(draft));
+    return true;
+  } catch (error) {
+    console.warn(error);
+    return false;
+  }
 }
 
 function saveDraft(run, draft) {
   memory.delete(run);
-  try {
-    if (isEmpty(draft)) sessionStorage.removeItem(key(run));
-    else sessionStorage.setItem(key(run), JSON.stringify(draft));
-  } catch (error) {
-    console.warn(error);
-    memory.set(run, draft);
-  }
+  if (store(run, draft)) return;
+  memory.set(run, draft);
+  // Without the text it may still fit, so that a reload keeps what is pending
+  // and does not bring older text back.
+  store(run, { ...draft, text: "" });
 }
 
 const change = (run, edit) => saveDraft(run, edit(loadDraft(run)));
 
 // A tab opened from this one, or duplicated, starts with a copy of its storage.
-// The pending withdrawals stay with the original, so their text comes back once.
-// The original is recognised by two things: its window.name matches the id in
-// storage, which a tab it opens does not get at any moment; and a document marks
-// the storage only as it goes away, so a copy taken while it is open has no mark.
+// Only the original repeats pending withdrawals by itself. It is recognised by
+// two things: its window.name matches the id in storage, which a tab it opens
+// does not get at any moment; and a document marks the storage only as it goes
+// away, so a copy taken while it is open has no mark. The original can lose its
+// name too, by visiting another site, so a tab that is not recognised keeps the
+// withdrawals and offers them to be asked for.
 const HANDOVER = "lunar.handover";
 const TAB = "lunar.tab";
 
@@ -56,7 +67,7 @@ function claimDrafts() {
     // A discarded tab leaves no mark, but is still itself.
     if (document.wasDiscarded || (marked && window.name && window.name === sessionStorage.getItem(TAB))) return;
     for (const name of Object.keys(sessionStorage).filter((name) => name.startsWith(key("")))) {
-      change(name.slice(key("").length), (draft) => ({ ...draft, cancels: [] }));
+      change(name.slice(key("").length), hold);
     }
     window.name = crypto.randomUUID();
     sessionStorage.setItem(TAB, window.name);
@@ -75,6 +86,35 @@ addEventListener("pagehide", () => {
 });
 // Back from the page cache, the mark has no successor to reach: take it back.
 addEventListener("pageshow", (event) => { if (event.persisted) claimDrafts(); });
+
+// The text of a withdrawal goes to one tab only, whichever has it first. The
+// operations already answered are shared by the tabs.
+const TAKEN = "lunar.taken";
+
+function taken() {
+  try {
+    return JSON.parse(localStorage.getItem(TAKEN)) ?? [];
+  } catch (error) {
+    console.warn(error);
+    return [];
+  }
+}
+
+// Runs `restore` unless another tab already had the text of `op`.
+function takeOnce(op, restore) {
+  const claim = () => {
+    const ops = taken();
+    if (ops.includes(op)) return false;
+    restore();
+    try {
+      localStorage.setItem(TAKEN, JSON.stringify([...ops, op].slice(-200)));
+    } catch (error) {
+      console.warn(error);
+    }
+    return true;
+  };
+  return navigator.locks ? navigator.locks.request(TAKEN, claim) : claim();
+}
 
 const CANCEL_UNCONFIRMED = "Couldn’t confirm the cancel. Lunar will keep trying, and the text returns here once it succeeds.";
 
@@ -168,11 +208,13 @@ export function composer(first, { activity, ended }) {
   let drawn = "";
   function draw() {
     if (closed) return;
-    const draft = over ? loadDraft(id) : null;
-    const signature = JSON.stringify([over, view?.kickoff, view?.queue, draft?.text, draft?.attempt]);
+    const { cancels, ...current } = loadDraft(id);
+    const draft = over ? current : null;
+    const held = cancels.filter((cancel) => cancel.held);
+    const signature = JSON.stringify([over, view?.kickoff, view?.queue, draft?.text, draft?.attempt, held]);
     if (signature !== drawn) {
       drawn = signature;
-      const held = slots.contains(document.activeElement);
+      const focused = slots.contains(document.activeElement);
       const nodes = [slot("kickoff", view?.kickoff), slot("queue", view?.queue)].filter(Boolean);
       // What was never confirmed or never sent stays readable after the run has
       // gone. A send the queue slot already shows is not repeated.
@@ -185,8 +227,13 @@ export function composer(first, { activity, ended }) {
       if (draft?.text && draft.text !== attempt?.text) {
         nodes.push(left("draft", "Unsent draft", "Not delivered", draft.text));
       }
+      for (const cancel of held) {
+        nodes.push(el("div", { class: "input-slot unknown", "data-slot": "held" },
+          el("p", {}, "A cancel was never confirmed. Take its text back here if this is the tab you want it in."),
+          button("Take text back", { class: "recover" }, () => recover(cancel))));
+      }
       slots.replaceChildren(...nodes);
-      if (held && !over) input.focus();
+      if (focused && !over) input.focus();
     }
     showDraft();
     if (!over) controls();
@@ -211,10 +258,14 @@ export function composer(first, { activity, ended }) {
     clearTimeout(timer);
     if (!busy) {
       try {
-        for (const cancel of loadDraft(id).cancels) await settle(cancel);
+        for (const cancel of loadDraft(id).cancels) {
+          if (!cancel.held) await settle(cancel);
+          else if (taken().includes(cancel.op)) change(id, (draft) => cancelled(draft, cancel.op));
+        }
         await read();
       } catch (error) {
         console.warn(error);
+        draw();
       }
     }
     clearTimeout(timer);
@@ -277,7 +328,8 @@ export function composer(first, { activity, ended }) {
     try {
       const item = await cancelInput(id, cancel.input, cancel.op);
       writes++;
-      change(id, (draft) => cancelled(draft, cancel.op, item.text));
+      const mine = await takeOnce(cancel.op, () => change(id, (draft) => cancelled(draft, cancel.op, item.text)));
+      if (!mine) change(id, (draft) => cancelled(draft, cancel.op));
       if (notice.textContent === CANCEL_UNCONFIRMED) say("");
     } catch (error) {
       console.warn(error);
@@ -305,6 +357,16 @@ export function composer(first, { activity, ended }) {
     const wanted = cancelFor(loadDraft(id), inputID, () => crypto.randomUUID());
     change(id, (draft) => cancelling(draft, wanted));
     await settle(wanted);
+  }
+
+  // Asks again for a held withdrawal. An ended run still answers for one made
+  // while it was live, and `act` does nothing there.
+  async function recover(cancel) {
+    if (!over) return withdraw(cancel.input, true);
+    change(id, (draft) => cancelling(draft, cancel));
+    draw();
+    await poll();
+    draw();
   }
 
   function withdraw(inputID, keep) {

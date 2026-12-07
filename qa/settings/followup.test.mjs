@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, maySend, reconcile, refused, rejected, restore } from "../../cmd/lunar/web/followup.js";
+import { accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, maySend, reconcile, refused, rejected, restore } from "../../cmd/lunar/web/followup.js";
 
 const draft = (more) => ({ ...emptyDraft, ...more });
 const attempt = { id: "a", text: "hello" };
@@ -63,4 +63,10 @@ test("Escape takes back the queue before it stops the turn", () => {
   assert.equal(escapeAction({}, run, "idle"), null);
   assert.equal(escapeAction({}, run, "disconnected"), null);
   assert.equal(escapeAction({}, { state: "starting" }, "attention"), null);
+});
+
+test("a held withdrawal is released by asking for it again", () => {
+  const held = hold(cancelling(emptyDraft, { input: "q", op: "op1" }));
+  assert.deepEqual(held.cancels, [{ input: "q", op: "op1", held: true }]);
+  assert.deepEqual(cancelling(held, held.cancels[0]).cancels, [{ input: "q", op: "op1" }]);
 });

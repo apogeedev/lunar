@@ -4,7 +4,8 @@
 // is a send that was not confirmed, { id, text, replaces, request }: until its
 // fate is known only that request may be repeated, which Lunar accepts once.
 // `cancels` are the withdrawals, { input, op }, whose text has not come back yet;
-// repeating one returns the same answer.
+// repeating one returns the same answer. One marked `held` is not repeated until
+// asked for, because this tab may only hold a copy of it.
 
 export const emptyDraft = { text: "", attempt: null, cancels: [] };
 
@@ -22,8 +23,13 @@ export const refused = (error) => [400, 404, 409].includes(error.status);
 export const cancelFor = (draft, input, newID) =>
   draft.cancels.find((cancel) => cancel.input === input) ?? { input, op: newID() };
 
-export const cancelling = (draft, cancel) =>
-  draft.cancels.some(({ op }) => op === cancel.op) ? draft : { ...draft, cancels: [...draft.cancels, cancel] };
+// Adds a withdrawal being asked for, which also releases it if it was held.
+export function cancelling(draft, wanted) {
+  const { held, ...cancel } = wanted;
+  return { ...draft, cancels: [...draft.cancels.filter(({ op }) => op !== cancel.op), held ? cancel : wanted] };
+}
+
+export const hold = (draft) => ({ ...draft, cancels: draft.cancels.map((cancel) => ({ ...cancel, held: true })) });
 
 // Settles a withdrawal, taking back `text` if it succeeded. Only the first answer
 // to an operation counts.

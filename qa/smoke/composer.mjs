@@ -4,6 +4,7 @@
 // internal/launch tests. Interrupts and unresolved deliveries are scripted.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -347,6 +348,62 @@ try {
   await page.reload();
   await context.unroute("**/inputs/*", offline);
   check("while a reload still recovers it", await value("withdraw me once") && await noQueue());
+
+  // The DELETE commits but its answer is lost, and the tab leaves for another
+  // origin that takes its window.name away.
+  const elsewhere = createServer((_, response) => {
+    response.writeHead(200, { "Content-Type": "text/html", "Cross-Origin-Opener-Policy": "same-origin" });
+    response.end("<p>elsewhere</p>");
+  });
+  await new Promise((resolve) => elsewhere.listen(0, "::1", resolve));
+  const lose = async (route) => { await route.fetch(); await route.abort(); };
+  const recoverButton = page.getByRole("button", { name: "Take text back" });
+  await box.press("Enter");
+  await queuedText("withdraw me once");
+  await context.route("**/inputs/*", lose);
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
+  const back = page.url();
+  await page.goto(`http://[::1]:${elsewhere.address().port}/`);
+  await context.unroute("**/inputs/*", lose);
+  await page.goto(back);
+  elsewhere.close();
+  const offered = await until(() => recoverButton.isVisible());
+  const [twin] = await Promise.all([context.waitForEvent("page"), page.evaluate(() => { window.open(location.href); })]);
+  const theirRecover = twin.getByRole("button", { name: "Take text back" });
+  await theirRecover.waitFor();
+  if (offered) await recoverButton.click();
+  check("the text can be taken back after visiting another origin", offered && await value("withdraw me once"));
+  check("and then in no other tab", await until(async () => (await theirRecover.count()) === 0)
+    && (await twin.locator(".composer textarea").inputValue()) === "");
+  await twin.close();
+
+  // Storage that refuses a newer draft must not bring the older one back.
+  await box.fill("old text");
+  await page.evaluate(() => {
+    const { setItem } = Storage.prototype;
+    Storage.prototype.setItem = function (name, value) {
+      if (value.includes("too big")) throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, name, value);
+    };
+    window.unfill = () => { Storage.prototype.setItem = setItem; };
+  });
+  await box.fill("too big");
+  await page.waitForTimeout(2500);
+  check("a draft storage refuses survives polling", (await box.inputValue()) === "too big");
+  await page.route("**/queue", (route) => route.abort());
+  await box.press("Enter");
+  check("with its unconfirmed send", await until(() => doubt.isVisible()));
+  await page.unroute("**/queue");
+  await page.locator(".retry-send").click();
+  await queuedText("too big");
+  await box.fill("");
+  await page.route("**/inputs/*", offline);
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
+  await page.unroute("**/inputs/*", offline);
+  check("and its pending cancel", await value("too big") && await noQueue());
+  await page.evaluate(() => window.unfill());
   await box.fill("tab one again");
   await box.press("Enter");
   await queuedText("tab one again");
