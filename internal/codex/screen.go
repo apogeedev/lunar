@@ -45,6 +45,8 @@ type screen struct {
 	input         string // composer and notes: what has been typed
 
 	title, reason, command string // approval and selection
+	shell                  bool   // approval: command is a shell command, all of it as shown
+	destination            string // approval: the file an edit goes to
 	dialog                 string // approval and selection: all it says, without the cursor
 }
 
@@ -229,24 +231,29 @@ func (s *screen) selector() {
 	}
 	if head >= 0 {
 		s.kind, s.title = approvalScreen, strings.TrimSpace(s.rows[head])
-		var command []string
-		inCommand := false
+		var reason, command []string
+		inReason := false
 		for _, r := range s.rows[head+1 : first] {
 			t := strings.TrimSpace(r)
 			switch {
-			case strings.HasPrefix(t, "Reason: "):
-				s.reason = strings.TrimPrefix(t, "Reason: ")
-			case strings.HasPrefix(t, "$ "):
-				command, inCommand = append(command, strings.TrimPrefix(t, "$ ")), true
-			case strings.HasPrefix(t, "Destination: "):
-				command = append(command, strings.TrimPrefix(t, "Destination: "))
-			case t == "":
-				inCommand = false
-			case inCommand:
+			case s.shell:
+				// Everything down to the options is the command, blank rows too.
 				command = append(command, t)
+			case strings.HasPrefix(t, "$ "):
+				command, s.shell, inReason = append(command, strings.TrimPrefix(t, "$ ")), true, false
+			case strings.HasPrefix(t, "Reason: "):
+				reason, inReason = append(reason, strings.TrimPrefix(t, "Reason: ")), true
+			case strings.HasPrefix(t, "Destination: "):
+				s.destination = strings.TrimPrefix(t, "Destination: ")
+				command = append(command, s.destination)
+			case t == "":
+				inReason = false
+			case inReason:
+				reason = append(reason, t)
 			}
 		}
-		s.command = strings.Join(command, "\n")
+		s.reason = strings.Join(reason, " ")
+		s.command = strings.TrimSpace(strings.Join(command, "\n"))
 	} else {
 		// The title is the block of text above the options.
 		head = first - 1
@@ -257,6 +264,10 @@ func (s *screen) selector() {
 			head--
 		}
 		head = max(head, 0)
+		// An approval whose heading has scrolled away cannot be tied to a call.
+		if slices.ContainsFunc(s.options, func(o option) bool { return label(o) == "Yes, proceed" }) {
+			return
+		}
 		s.kind, s.title = selectionScreen, strings.TrimSpace(s.rows[head])
 	}
 	s.dialog = s.unmarked(head)

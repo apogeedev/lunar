@@ -119,13 +119,19 @@ func TestTrustPrompt(t *testing.T) {
 	}
 }
 
+// rollout writes the record of a session started by the run "r".
 func rollout(t *testing.T, home, name, cwd, card string, at time.Time, more ...string) string {
+	t.Helper()
+	return rolloutOf(t, home, name, cwd, card, "r", at, more...)
+}
+
+func rolloutOf(t *testing.T, home, name, cwd, card, run string, at time.Time, more ...string) string {
 	t.Helper()
 	dir := filepath.Join(home, "sessions", time.Now().Format("2006/01/02"))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	user, _ := json.Marshal(opening + card + ", in the Draft column." + separator + "hello")
+	user, _ := json.Marshal(opening + card + ", in the Draft column.\n" + launch.RunMark(run) + separator + "hello")
 	lines := append([]string{
 		`{"type":"session_meta","payload":{"id":"` + name + `","cwd":"` + cwd + `","thread_source":"user","timestamp":"` + at.UTC().Format(time.RFC3339Nano) + `"}}`,
 		`{"type":"event_msg","payload":{"type":"task_started"}}`,
@@ -147,6 +153,8 @@ func TestBindsOnlyThisRunsSession(t *testing.T) {
 	rollout(t, home, "earlier", "/work/repo", "x-1", now.Add(-time.Minute))
 	rollout(t, home, "elsewhere", "/work/other", "x-1", now.Add(time.Second))
 	rollout(t, home, "othercard", "/work/repo", "x-10", now.Add(time.Second))
+	// Same directory and card, another invocation, and first by name.
+	rolloutOf(t, home, "another", "/work/repo", "x-1", "other-run", now.Add(time.Second), escalate)
 	a := New(Options{Home: home})
 	if seen := observe(t, a, run, "", ""); seen.RuntimeSession != "" || len(seen.Records) != 0 {
 		t.Fatalf("bound to %q", seen.RuntimeSession)
@@ -177,7 +185,7 @@ func TestBindsOnlyThisRunsSession(t *testing.T) {
 
 func TestPermissionIdentity(t *testing.T) {
 	home := t.TempDir()
-	run := runs.Run{Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
 	path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second), escalate)
 	a := New(Options{Home: home})
 	first := observe(t, a, run, approvalFrame(0), "")
@@ -231,8 +239,8 @@ func (p *pane) Paste(_ context.Context, text string) error   { return p.wrote("p
 func TestRespondChecksTheDialog(t *testing.T) {
 	a := New(Options{Timeout: 50 * time.Millisecond})
 	form := request{ID: "c", Type: "question", Questions: []question{
-		{Question: "Which color?", Options: []choice{{Label: "Red"}, {Label: "Blue"}}},
-		{Question: "Which size?", Options: []choice{{Label: "Small"}, {Label: "Large"}}},
+		{Question: "Which color?", Options: []choice{{Label: "Red", Description: "first"}, {Label: "Blue", Description: "second"}}},
+		{Question: "Which size?", Options: []choice{{Label: "Small", Description: "first"}, {Label: "Large", Description: "second"}}},
 	}}
 	raw, _ := json.Marshal(form)
 	answer := launch.Answer{Answers: []launch.Reply{{Selected: []string{"Blue"}}, {Selected: []string{"Small"}}}}
@@ -244,8 +252,8 @@ func TestRespondChecksTheDialog(t *testing.T) {
 		t.Fatalf("wrote %v", p.writes)
 	}
 	unsupported := launch.Answer{Answers: []launch.Reply{{Selected: []string{"Green"}}, {Selected: []string{"Small"}}}}
-	permission, _ := json.Marshal(request{Type: "permission", Title: "Would you like to run the following command?",
-		Command: "rm -rf /y", Options: []choice{{Label: "Yes, proceed"}}})
+	shown := parse(strings.Replace(approvalFrame(0), "touch /x", "rm -rf /y", 2))
+	permission, _ := json.Marshal(dialogRequest(&state{}, shown, "c1"))
 	for name, c := range map[string]struct {
 		frame   string
 		request []byte
@@ -300,10 +308,11 @@ func TestCommand(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !filepath.IsAbs(c.Argv[0]) || !slices.Contains(c.Env, "CODEX_HOME=/home/codex") {
+		// An inherited NO_COLOR would hide the composer from the adapter.
+		if !filepath.IsAbs(c.Argv[0]) || !slices.Contains(c.Env, "CODEX_HOME=/home/codex") || !slices.Equal(c.Argv[:3], []string{"/usr/bin/env", "-u", "NO_COLOR"}) {
 			t.Fatal(c)
 		}
-		return strings.Join(c.Argv[1:], " ")
+		return strings.Join(c.Argv[4:], " ")
 	}
 	auto := command("auto", "gpt-6-sol", "high")
 	for _, want := range []string{"--no-daemon", "--sandbox workspace-write --ask-for-approval on-request",
@@ -316,5 +325,133 @@ func TestCommand(t *testing.T) {
 	if !strings.Contains(yolo, "--dangerously-bypass-approvals-and-sandbox") || strings.Contains(yolo, "--model") ||
 		strings.Contains(yolo, "effort") || strings.Contains(yolo, "--sandbox") {
 		t.Error(yolo)
+	}
+}
+
+func TestApprovalChangedUnderTheAnswer(t *testing.T) {
+	a := New(Options{Timeout: 50 * time.Millisecond})
+	raw, _ := json.Marshal(dialogRequest(&state{}, parse(approvalFrame(0)), "c1"))
+	other := func(cursor int) string {
+		return strings.Replace(approvalFrame(cursor), "Entering plan mode", "Deleting everything", 1)
+	}
+	for name, c := range map[string]struct {
+		frames  []string
+		outcome string
+		writes  []string
+	}{
+		"before the first key": {[]string{other(0)}, "allow", nil},
+		"as the cursor moves":  {[]string{approvalFrame(0), approvalFrame(1), other(2)}, "deny", []string{"Down", "Down"}},
+	} {
+		p := &pane{frames: c.frames}
+		err := a.Respond(context.Background(), runs.Run{}, p, raw, launch.Answer{Outcome: c.outcome})
+		if err == nil || !slices.Equal(p.writes, c.writes) {
+			t.Errorf("%s: err %v, wrote %v", name, err, p.writes)
+		}
+	}
+}
+
+// appendTo adds a line to a rollout.
+func appendTo(t *testing.T, path, line string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(line + "\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApprovalBelongsToOneCall(t *testing.T) {
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second), escalate)
+	a := New(Options{Home: home})
+	first := observe(t, a, run, approvalFrame(0), "")
+	id := first.SelectorRequestID
+	if id == "" {
+		t.Fatal("no request")
+	}
+	// Unrelated calls, and the result of one, leave the approval as it was.
+	for _, unrelated := range []string{
+		`{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c2","arguments":"{\"cmd\":\"ls\"}"}}`,
+		`{"type":"response_item","payload":{"type":"function_call","name":"view_image","call_id":"c3","arguments":"{}"}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c2","status":"completed","command":["ls"]}}}`,
+	} {
+		appendTo(t, path, unrelated)
+		next := observe(t, a, run, approvalFrame(0), first.Cursor)
+		if next.SelectorRequestID != id {
+			t.Fatal("rekeyed by", unrelated)
+		}
+		for _, r := range next.Records {
+			if r.Kind == runs.EventRequest || r.Kind == runs.EventResolved {
+				t.Fatalf("%s %s", r.Kind, r.Payload)
+			}
+		}
+		first = next
+	}
+	// A second call that reads the same makes the dialog ambiguous.
+	appendTo(t, path, strings.Replace(escalate, "c1", "c4", 1))
+	twice := observe(t, a, run, approvalFrame(0), first.Cursor)
+	if twice.SelectorRequestID != "" || len(twice.Records) != 2 || twice.Records[1].Kind != runs.EventResolved {
+		t.Fatalf("ambiguous: %q %v", twice.SelectorRequestID, twice.Records)
+	}
+	// So does a command that no open call asked for.
+	foreign := strings.Replace(approvalFrame(0), "touch /x", "touch /y", 2)
+	if seen := observe(t, a, run, foreign, twice.Cursor); seen.SelectorRequestID != "" {
+		t.Fatal("bound a command nothing asked for")
+	}
+}
+
+func TestQuestionNeedsItsForm(t *testing.T) {
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	args, _ := json.Marshal(`{"questions":[{"id":"q1","question":"Which color?","options":[{"label":"Red","description":"first"},{"label":"Blue","description":"second"}]},{"id":"q2","question":"Which size?","options":[{"label":"Small","description":"first"},{"label":"Large","description":"second"}]}]}`)
+	path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second),
+		`{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":`+string(args)+`}}`)
+	a := New(Options{Home: home})
+	cursor := ""
+	requests := func(frame string, want int, owned bool) {
+		t.Helper()
+		seen := observe(t, a, run, frame, cursor)
+		cursor = seen.Cursor
+		n := 0
+		for _, r := range seen.Records {
+			if r.Kind == runs.EventRequest {
+				n++
+			}
+		}
+		if n != want || (seen.SelectorRequestID == "q") != owned {
+			t.Fatalf("%d requests, owner %q, frame\n%s", n, seen.SelectorRequestID, frame)
+		}
+	}
+	requests(composerFrame(placeholder), 0, false)
+	different := strings.Replace(strings.Replace(formFrame(1, 0), "Red ", "Redwood ", 1), "Blue ", "Blueberry ", 1)
+	requests(different, 0, false)
+	requests(formFrame(1, 0), 1, true)
+	requests("half drawn", 0, false)
+	requests(formFrame(1, 1), 0, true)
+	p := &pane{frames: []string{different}}
+	form := observe(t, a, run, "", "").Cursor
+	var s state
+	if err := json.Unmarshal([]byte(form), &s); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(s.Asking)
+	err := a.Respond(context.Background(), run, p, raw,
+		launch.Answer{Answers: []launch.Reply{{Selected: []string{"Red"}}, {Selected: []string{"Small"}}}})
+	if !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+		t.Fatal(err, p.writes)
+	}
+	// Answered where Lunar never saw the form, it is still recapped.
+	appendTo(t, path, `{"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"{\"answers\":{}}"}}`)
+	unseen := observe(t, a, run, "", "")
+	var kinds []string
+	for _, r := range unseen.Records {
+		kinds = append(kinds, r.Kind)
+	}
+	if !slices.Equal(kinds[len(kinds)-2:], []string{runs.EventRequest, runs.EventResolved}) {
+		t.Fatal(kinds)
 	}
 }

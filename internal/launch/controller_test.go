@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -1523,5 +1524,37 @@ func TestInterruptRejectsRequestBeforeItsSelectorRedraw(t *testing.T) {
 	f.settle()
 	if got := f.inputs()[before:]; !slices.Equal(got, []string{"Escape"}) {
 		t.Fatalf("inputs %q", got)
+	}
+}
+
+// A runtime that trims what it records acknowledges the outstanding sends in
+// order, whatever their spelling, also after a restart.
+func TestTrimmedReceipts(t *testing.T) {
+	f := newFixture(t, "noack")
+	run := f.launch()
+	f.until(run.ID, "sent", func(v View) bool { return v.Kickoff.State != runs.Queued })
+	acknowledge := func(key, text string) {
+		appendLine(filepath.Join(f.adapter.dir, "record"), fakeRecord{Key: key, Kind: "message",
+			Payload: json.RawMessage(`{"id":"` + key + `","role":"user"}`), Accepts: text, Trimmed: true})
+	}
+	kickoff := f.view(run.ID).Kickoff.Wire
+	if !strings.Contains(kickoff, "\n"+RunMark(run.ID)+"\n") {
+		t.Fatalf("kickoff does not name its run: %q", kickoff)
+	}
+	acknowledge("kickoff", strings.TrimSpace(kickoff))
+	f.idle(run.ID)
+	f.until(run.ID, "delivered", delivered)
+	previous := ""
+	for i, text := range []string{" repeat ", "repeat\n", "repeat"} {
+		id := strconv.Itoa(i)
+		if err := f.c.Send(context.Background(), run.ID, Input{ID: id, Replaces: previous, Text: text}); err != nil {
+			t.Fatal(err)
+		}
+		f.until(run.ID, "sending "+id, func(v View) bool { return v.Queue.ID == id && v.Queue.State == runs.Sending })
+		f.restart()
+		acknowledge(id, "repeat")
+		f.idle(run.ID)
+		f.until(run.ID, "delivered "+id, func(v View) bool { return v.Queue.State == runs.Delivered })
+		previous = id
 	}
 }

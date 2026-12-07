@@ -103,6 +103,10 @@ Run "bdd prime" and "bdd show %[1]s" for its current title, description, accepta
 Starting this session did not claim, move or close the card.`, card.ID, card.ColumnName, policy)
 }
 
+// RunMark is the last line of a run's System text. A runtime's record that holds
+// it is that run's own.
+func RunMark(runID string) string { return "Lunar run: " + runID }
+
 // clean normalizes user text, refusing what could not be sent as typed: control
 // characters could end a paste early or act as keys.
 func clean(text string) (string, error) {
@@ -147,7 +151,12 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 	spec := runs.Spec{CardID: card.ID, Cwd: prepared.Dir, Runtime: req.Runtime, Model: req.Model,
 		Effort: req.Effort, Mode: string(prepared.PermissionMode)}
 	system := kickoff(card)
-	first := runs.Kickstart{FolderID: req.FolderID,
+	runID, err := runs.NewRunID()
+	if err != nil {
+		return runs.Run{}, err
+	}
+	system += "\n" + RunMark(runID)
+	first := runs.Kickstart{FolderID: req.FolderID, RunID: runID,
 		Input: runs.Input{Text: prompt, Wire: adapter.FirstTurn(system, prompt)}}
 	run, err := c.runs.StartWithKickoff(ctx, spec, req.Key, first, func(run runs.Run) (runs.Command, error) {
 		ctx := context.WithoutCancel(ctx)
@@ -293,7 +302,7 @@ func (c *Controller) observe(ctx context.Context, adapter Adapter, run runs.Run,
 			return seen, err
 		}
 		if r.Accepts != "" {
-			if err := c.runs.Accept(ctx, run.ID, r.Accepts, ev.Seq); err != nil {
+			if err := c.runs.Accept(ctx, run.ID, r.Accepts, ev.Seq, r.Trimmed); err != nil {
 				return seen, err
 			}
 		}

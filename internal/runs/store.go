@@ -229,11 +229,16 @@ func (s *store) reserve(ctx context.Context, spec Spec, key, socket string, kick
 	if !errors.Is(err, ErrNotFound) {
 		return Run{}, false, err
 	}
-	raw := make([]byte, 16)
-	if _, err := rand.Read(raw); err != nil {
-		return Run{}, false, err
+	id := ""
+	if kickoff != nil {
+		id = kickoff.RunID
 	}
-	run = Run{ID: hex.EncodeToString(raw), Spec: spec, State: Reserved, Socket: socket,
+	if id == "" {
+		if id, err = NewRunID(); err != nil {
+			return Run{}, false, err
+		}
+	}
+	run = Run{ID: id, Spec: spec, State: Reserved, Socket: socket,
 		CreatedAt: time.UnixMilli(time.Now().UnixMilli()).UTC()}
 	_, err = tx.ExecContext(ctx, `INSERT INTO runs
 		(id, card_id, request_key, cwd, runtime, model, effort, mode, state, socket, created_at)
@@ -252,6 +257,15 @@ func (s *store) reserve(ctx context.Context, spec Spec, key, socket string, kick
 		return Run{}, false, fmt.Errorf("reserve run: %w", err)
 	}
 	return run, true, nil
+}
+
+// NewRunID makes an ID for a run.
+func NewRunID() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw), nil
 }
 
 // change runs an update of one run, reporting whether it matched.

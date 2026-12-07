@@ -15,7 +15,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -42,9 +41,6 @@ type Options struct {
 // Adapter is the launch.Adapter of Codex.
 type Adapter struct {
 	opts Options
-	mu   sync.Mutex
-	// sent holds, by run, what was written and has yet to reach a cursor.
-	sent map[string][]string
 }
 
 var _ launch.Adapter = (*Adapter)(nil)
@@ -57,7 +53,7 @@ func New(opts Options) *Adapter {
 	if opts.Timeout == 0 {
 		opts.Timeout = 3 * time.Second
 	}
-	return &Adapter{opts: opts, sent: map[string][]string{}}
+	return &Adapter{opts: opts}
 }
 
 func (a *Adapter) home() (string, error) {
@@ -90,7 +86,9 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 	if err != nil {
 		return runs.Command{}, err
 	}
-	argv := []string{binary, "--no-daemon",
+	// With NO_COLOR set, even empty, the composer has no rules to be recognized
+	// by.
+	argv := []string{"/usr/bin/env", "-u", "NO_COLOR", binary, "--no-daemon",
 		// An animated screen would never hold still long enough to be written to.
 		"-c", "tui.animations=false", "-c", "check_for_update_on_startup=false"}
 	switch s.Run.Mode {
@@ -116,9 +114,6 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 // FirstTurn puts Lunar's context ahead of the user's message, marked apart.
 func (a *Adapter) FirstTurn(system, prompt string) string { return system + separator + prompt }
 
-// received is a message as Codex records it.
-func received(wire string) string { return strings.TrimSpace(wire) }
-
 // Observe implements launch.Adapter.
 func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string) (launch.Observation, error) {
 	var s state
@@ -127,20 +122,13 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 			return launch.Observation{}, fmt.Errorf("read cursor: %w", err)
 		}
 	}
-	a.mu.Lock()
-	for _, wire := range a.sent[run.ID] {
-		if !slices.Contains(s.Sent, wire) {
-			s.Sent = append(s.Sent, wire)
-		}
-	}
-	a.mu.Unlock()
 	r := &recorder{state: &s}
 	if s.Path == "" {
 		home, err := a.home()
 		if err != nil {
 			return launch.Observation{}, err
 		}
-		if s.Path, s.Session, err = find(home, run.Cwd, run.CardID, run.CreatedAt); err != nil {
+		if s.Path, s.Session, err = find(home, run); err != nil {
 			return launch.Observation{}, err
 		}
 	}
@@ -180,6 +168,7 @@ func view(r *recorder, sc screen, seen *launch.Observation) {
 		seen.Phase = launch.Selector
 		r.dismiss()
 		if s.Asking != nil && shows(sc, *s.Asking) >= 0 {
+			r.ask()
 			seen.SelectorRequestID = s.Asking.ID
 		}
 	case approvalScreen, selectionScreen:
@@ -190,14 +179,77 @@ func view(r *recorder, sc screen, seen *launch.Observation) {
 			seen.Phase = launch.Booting
 			return
 		}
-		req := dialogRequest(s, sc)
+		bound := ""
+		if sc.kind == approvalScreen {
+			// A dialog that cannot be tied to one call takes no decision.
+			if bound = bind(s, sc); bound == "" {
+				r.dismiss()
+				return
+			}
+		}
+		req := dialogRequest(s, sc, bound)
+		// The ID of an approval holds for as long as it says the same of the
+		// same call.
+		if s.Dialog != "" && sc.kind == approvalScreen && s.Bound == bound && s.Fingerprint == req.Dialog {
+			req.ID = s.Dialog
+		}
 		if s.Dialog != req.ID {
 			r.dismiss()
-			s.Dialog = req.ID
-			r.addAs("codex:"+s.Session+":"+req.ID, runs.EventRequest, req, "")
+			req = dialogRequest(s, sc, bound)
+			s.Dialog, s.Bound, s.Fingerprint = req.ID, bound, req.Dialog
+			r.addAs("codex:"+s.Session+":"+req.ID, runs.EventRequest, req)
 		}
 		seen.SelectorRequestID = req.ID
 	}
+}
+
+// bind returns the one open call an approval is about, or "" if that cannot be
+// told. Calls that show what the dialog shows come first; failing that, the call
+// it was already tied to, or the only one that could be behind it.
+func bind(s *state, sc screen) string {
+	var exact, other []call
+	for _, c := range s.Calls {
+		switch {
+		case s.Asking != nil && s.Asking.ID == c.ID:
+		case c.Command != "":
+			if sc.shell && squash(c.Command) == squash(sc.command) {
+				exact = append(exact, c)
+			}
+		case len(c.Files) > 0 && sc.destination != "":
+			if slices.ContainsFunc(c.Files, func(f string) bool {
+				return sc.destination == f || strings.HasSuffix(sc.destination, "/"+f)
+			}) {
+				exact = append(exact, c)
+			}
+		case len(c.Files) > 0 && sc.shell:
+		default:
+			other = append(other, c)
+		}
+	}
+	// Two calls alike but for their reason are told apart by it.
+	if len(exact) > 1 {
+		exact = slices.DeleteFunc(exact, func(c call) bool { return squash(c.Reason) != squash(sc.reason) })
+		if len(exact) != 1 {
+			return ""
+		}
+	}
+	switch {
+	case len(exact) == 1:
+		return exact[0].ID
+	case s.Bound != "" && s.Fingerprint == fingerprint(sc) && slices.ContainsFunc(other, func(c call) bool { return c.ID == s.Bound }):
+		return s.Bound
+	// A command that is none of the commands asked for is not put down to
+	// some other call.
+	case sc.shell && slices.ContainsFunc(s.Calls, func(c call) bool { return c.Command != "" }):
+	case len(other) == 1:
+		return other[0].ID
+	}
+	return ""
+}
+
+func fingerprint(sc screen) string {
+	sum := sha256.Sum256([]byte(sc.dialog))
+	return fmt.Sprintf("%x", sum[:12])
 }
 
 // dismiss resolves a dialog that is no longer on screen.
@@ -209,11 +261,17 @@ func (r *recorder) dismiss() {
 	r.close("closed")
 }
 
-// dialogRequest names an approval or selection by what it says and the calls it
-// can be about, so the ID holds while the cursor moves.
-func dialogRequest(s *state, sc screen) request {
-	sum := sha256.Sum256(fmt.Appendf(nil, "%q\n%d\n%s", s.Calls, s.Items, sc.dialog))
-	req := request{ID: fmt.Sprintf("dialog-%x", sum[:12]), Type: "selection", Title: sc.title, Command: sc.command}
+// dialogRequest names an approval by what it says and the call it is about, and
+// a selection by what it says and where the session has got to, so the ID holds
+// while the cursor moves.
+func dialogRequest(s *state, sc screen, bound string) request {
+	about := bound
+	if about == "" {
+		about = fmt.Sprint(s.Items)
+	}
+	sum := sha256.Sum256(fmt.Appendf(nil, "%q\n%d\n%s", about, s.Closed, sc.dialog))
+	req := request{ID: fmt.Sprintf("dialog-%x", sum[:12]), Type: "selection", Title: sc.title, Command: sc.command,
+		Dialog: fingerprint(sc)}
 	if sc.kind == approvalScreen {
 		req.Type = "permission"
 		if sc.reason != "" {
@@ -234,11 +292,14 @@ func shows(sc screen, req request) int {
 		return -1
 	}
 	q := req.Questions[i]
-	if squash(q.Question) != squash(sc.question) || len(sc.options) < len(q.Options) {
+	extra := len(sc.options) - len(q.Options)
+	if squash(q.Question) != squash(sc.question) || extra < 0 || extra > 1 ||
+		extra == 1 && !strings.HasPrefix(sc.options[len(q.Options)].text, "None of the above") {
 		return -1
 	}
 	for j, o := range q.Options {
-		if !strings.HasPrefix(squash(sc.options[j].text), squash(o.Label)) {
+		// A row reads as the label and its description, and nothing else.
+		if squash(sc.options[j].text) != squash(o.Label+o.Description) {
 			return -1
 		}
 	}
@@ -272,7 +333,7 @@ func holds(input, text string) bool {
 }
 
 // Submit implements launch.Adapter.
-func (a *Adapter) Submit(ctx context.Context, run runs.Run, term launch.Terminal, text string) error {
+func (a *Adapter) Submit(ctx context.Context, _ runs.Run, term launch.Terminal, text string) error {
 	frame, err := term.Frame(ctx)
 	if err != nil {
 		return err
@@ -282,7 +343,7 @@ func (a *Adapter) Submit(ctx context.Context, run runs.Run, term launch.Terminal
 		return fmt.Errorf("composer is not empty: %w", runs.ErrNotSent)
 	}
 	paste := text
-	trimmed := received(text)
+	trimmed := strings.TrimSpace(text)
 	// A leading ! runs a shell command and / a Codex command; a space keeps
 	// the message a message, and Codex trims it off again.
 	if strings.HasPrefix(trimmed, "!") || strings.HasPrefix(trimmed, "/") {
@@ -291,11 +352,6 @@ func (a *Adapter) Submit(ctx context.Context, run runs.Run, term launch.Terminal
 	// A trailing @file or $skill opens a menu that would take the Enter.
 	if words := strings.Fields(paste); len(words) > 0 && strings.ContainsAny(words[len(words)-1], "@$") {
 		paste = strings.TrimRight(paste, " \t\n") + " "
-	}
-	if trimmed != text {
-		a.mu.Lock()
-		a.sent[run.ID] = append(a.sent[run.ID], text)
-		a.mu.Unlock()
 	}
 	if err := term.Paste(ctx, paste); err != nil {
 		return err
@@ -337,8 +393,8 @@ func (a *Adapter) Respond(ctx context.Context, _ runs.Run, term launch.Terminal,
 	if req.Type == "question" {
 		return a.answer(ctx, term, sc, req, answer)
 	}
-	// The ID covers the calls, which only the cursor knows; the controller has
-	// just matched them, so what the dialog says is what is checked here.
+	// Which call it is about only the cursor knows; the controller has just
+	// matched that, so all the dialog says is what is checked here.
 	if sc.kind != approvalScreen && sc.kind != selectionScreen || !sameDialog(sc, req) {
 		return fmt.Errorf("another dialog is showing: %w", runs.ErrNotSent)
 	}
@@ -369,9 +425,7 @@ func after(wrote bool, err error) error {
 }
 
 func sameDialog(sc screen, req request) bool {
-	title, _, _ := strings.Cut(req.Title, "\n")
-	return sc.title == title && sc.command == req.Command && slices.EqualFunc(sc.options, req.Options,
-		func(o option, c choice) bool { return label(o) == c.Label })
+	return (sc.kind == approvalScreen) == (req.Type == "permission") && fingerprint(sc) == req.Dialog
 }
 
 // highlight moves the cursor to the option target one key at a time, checking
@@ -399,12 +453,6 @@ func (a *Adapter) highlight(ctx context.Context, term launch.Terminal, sc screen
 func (a *Adapter) answer(ctx context.Context, term launch.Terminal, sc screen, req request, answer launch.Answer) error {
 	if len(answer.Answers) != len(req.Questions) {
 		return fmt.Errorf("each question needs an answer: %w", runs.ErrNotSent)
-	}
-	// The rollout records a question just before the form is drawn.
-	if sc.kind == composerScreen {
-		if drawn, err := a.await(ctx, term, func(sc screen) bool { return shows(sc, req) >= 0 }); err == nil {
-			sc = drawn
-		}
 	}
 	if shows(sc, req) != 0 || sc.notes {
 		return fmt.Errorf("the first question is not showing: %w", runs.ErrNotSent)
@@ -474,10 +522,5 @@ func (a *Adapter) answer(ctx context.Context, term launch.Terminal, sc screen, r
 	return nil
 }
 
-// End implements launch.Adapter.
-func (a *Adapter) End(_ context.Context, run runs.Run) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	delete(a.sent, run.ID)
-	return nil
-}
+// End implements launch.Adapter. Nothing is held for a run.
+func (a *Adapter) End(context.Context, runs.Run) error { return nil }

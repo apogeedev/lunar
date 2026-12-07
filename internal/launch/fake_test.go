@@ -53,6 +53,7 @@ type fakeRecord struct {
 	Kind    string          `json:"kind"`
 	Payload json.RawMessage `json:"payload"`
 	Accepts string          `json:"accepts,omitempty"`
+	Trimmed bool            `json:"trimmed,omitempty"`
 }
 
 func record(dir, kind string, payload any, accepts string) {
@@ -251,7 +252,7 @@ func (a *fakeAdapter) Observe(_ context.Context, _ runs.Run, frame, cursor strin
 		if err := json.Unmarshal([]byte(line), &r); err != nil {
 			return seen, err
 		}
-		seen.Records = append(seen.Records, Record{SourceKey: r.Key, Kind: r.Kind, Payload: r.Payload, Accepts: r.Accepts})
+		seen.Records = append(seen.Records, Record{SourceKey: r.Key, Kind: r.Kind, Payload: r.Payload, Accepts: r.Accepts, Trimmed: r.Trimmed})
 	}
 	seen.Cursor = strconv.Itoa(len(all))
 	return seen, nil

@@ -68,7 +68,7 @@ func model(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"id": "q2", "header": "Size", "question": "Which size?", "options": options("Small", "Large")},
 		}})
 	case strings.HasSuffix(last, "ESCALATE"):
-		item = function("exec_command", map[string]any{"cmd": "echo escalated", "sandbox_permissions": "require_escalated",
+		item = function("exec_command", map[string]any{"cmd": "echo escalated\n\necho  twice", "sandbox_permissions": "require_escalated",
 			"justification": "May I run this outside the sandbox?"})
 	}
 	w.Header().Set("content-type", "text/event-stream")
@@ -180,6 +180,8 @@ func TestIntegrationCodexSession(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Codex draws its composer without rules under NO_COLOR.
+	t.Setenv("NO_COLOR", "1")
 	server := httptest.NewServer(http.HandlerFunc(model))
 	defer server.Close()
 	ctx := context.Background()
@@ -245,7 +247,7 @@ default_mode_request_user_input = true
 		t.Fatal("kickoff not recorded:\n", got)
 	}
 
-	for _, text := range []string{"!echo not a shell command", "/status", "  padded @file\n\n"} {
+	for _, text := range []string{"!echo not a shell command", "/status", "  padded @file\n\n", " repeat ", "repeat\n", "repeat"} {
 		s.send(text)
 		s.idle(text)
 	}

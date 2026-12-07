@@ -69,6 +69,10 @@ type Record struct {
 	// runtime's own structured history shows that text as received. A display
 	// echo is not such proof.
 	Accepts string
+	// Trimmed says the runtime records a message without its leading and
+	// trailing white space. Accepts is then the text as recorded, and
+	// acknowledges the oldest outstanding send that reads so when trimmed.
+	Trimmed bool
 }
 
 // Observation is what an adapter sees of a run.
@@ -91,7 +95,8 @@ type Observation struct {
 // Start is what an adapter builds a run's process from.
 type Start struct {
 	Run runs.Run
-	// System is Lunar's card context, kept apart from the user's message.
+	// System is Lunar's card context, kept apart from the user's message. It
+	// ends with RunMark, which no other run's does.
 	System string
 }
 
