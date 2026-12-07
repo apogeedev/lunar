@@ -332,7 +332,8 @@ type Page struct {
 	Limit  int
 }
 
-// MaxPage is the most events one read returns, and the default.
+// MaxPage is the default page size and the largest that can be asked for. A page
+// of latest events is longer where it has to be, to hold streamed messages whole.
 const MaxPage = 500
 
 // events returns a page of a run's events in ascending order.
@@ -353,6 +354,43 @@ func (s *store) events(ctx context.Context, runID string, p Page) ([]Event, erro
 		rows, err = s.db.QueryContext(ctx, `SELECT * FROM (`+cols+
 			` AND (?2 = 0 OR seq < ?2) ORDER BY seq DESC LIMIT ?3) ORDER BY seq`, runID, p.Before, p.Limit)
 	}
+	out, err := scanEvents(rows, err)
+	if err != nil || p.After != nil {
+		return out, err
+	}
+	return s.wholeMessages(ctx, runID, out)
+}
+
+// wholeMessages extends a page backwards until it starts no later than any
+// message it holds a part of: deltas mean nothing without those before them.
+func (s *store) wholeMessages(ctx context.Context, runID string, page []Event) ([]Event, error) {
+	for len(page) > 0 {
+		first, last := page[0].Seq, page[len(page)-1].Seq
+		var start sql.NullInt64
+		err := s.db.QueryRowContext(ctx, `
+			WITH parts AS (SELECT payload FROM events WHERE run_id = ?1 AND kind = 'message' AND seq BETWEEN ?2 AND ?3
+				AND (json_type(payload, '$.delta') = 'text' OR json_extract(payload, '$.partial')))
+			SELECT MIN(seq) FROM events WHERE run_id = ?1 AND kind = 'message' AND seq < ?2
+				AND json_extract(payload, '$.id') IN (
+					SELECT json_extract(payload, '$.id') FROM parts UNION SELECT json_extract(payload, '$.replaces') FROM parts)`,
+			runID, first, last).Scan(&start)
+		if err != nil {
+			return nil, fmt.Errorf("read events: %w", err)
+		}
+		if !start.Valid {
+			break
+		}
+		earlier, err := scanEvents(s.db.QueryContext(ctx, `SELECT seq, kind, payload, created_at FROM events
+			WHERE run_id = ? AND seq >= ? AND seq < ? ORDER BY seq`, runID, start.Int64, first))
+		if err != nil {
+			return nil, err
+		}
+		page = append(earlier, page...)
+	}
+	return page, nil
+}
+
+func scanEvents(rows *sql.Rows, err error) ([]Event, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read events: %w", err)
 	}

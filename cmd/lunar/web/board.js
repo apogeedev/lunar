@@ -160,7 +160,7 @@ async function showCard(id, { details = false } = {}) {
       button(ended ? "Read transcript" : "Open conversation", { class: "primary" }, () => {
         leaving = true;
         dialog.close();
-        openConversation(id);
+        openConversation(id, liveRun(id) ?? run);
       }),
     ));
   }

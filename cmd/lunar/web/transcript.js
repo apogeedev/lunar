@@ -15,6 +15,18 @@ export function parts(value) {
   });
 }
 
+const defined = (object) => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined));
+
+// One item out of two that turned out to be the same: it takes the place of the
+// earlier, and the canonical one's content, unless only the other was committed.
+function merge(canonical, temporary) {
+  const [first, second] = canonical.seq < temporary.seq ? [canonical, temporary] : [temporary, canonical];
+  const [weak, strong] = temporary.committed && !canonical.committed ? [canonical, temporary] : [temporary, canonical];
+  const merged = { ...defined(weak), ...defined(strong), key: first.key, seq: first.seq, time: first.time };
+  if (merged.request) merged.request = { ...weak.request, ...strong.request };
+  return [Object.assign(first, merged), second];
+}
+
 // Folds events, in sequence order, into items placed where each first appeared.
 // Events sharing an id update one item, whichever of them came first.
 export function transcript(events) {
@@ -23,12 +35,20 @@ export function transcript(events) {
   const item = (type, event, id, replaces) => {
     const key = `${type}:${id ?? `#${event.seq}`}`;
     let found = byKey.get(key);
-    if (!found && replaces !== undefined) found = byKey.get(`${type}:${replaces}`);
+    const former = replaces === undefined ? undefined : byKey.get(`${type}:${replaces}`);
+    if (found && former && found !== former) {
+      const [kept, dropped] = merge(found, former);
+      items.splice(items.indexOf(dropped), 1);
+      for (const [other, value] of byKey) if (value === dropped) byKey.set(other, kept);
+      found = kept;
+    }
+    found ??= former;
     if (!found) {
       found = { type, key, seq: event.seq, time: event.createdAt };
       items.push(found);
     }
     byKey.set(key, found);
+    if (replaces !== undefined) byKey.set(`${type}:${replaces}`, found);
     return found;
   };
   for (const event of events) {

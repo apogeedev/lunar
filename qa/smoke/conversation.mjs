@@ -123,6 +123,17 @@ try {
   await rail.filter({ hasText: "First card" }).click();
   check("back to the first", await shows("Followed turn") && await until(async () => (await header.textContent()) === "Working"));
 
+  step("Focus inside a streaming message");
+  seed("append", one, [["message", { id: "f", delta: "See [the docs](https://example.com/docs).", partial: true }]]);
+  const link = view.getByRole("link", { name: "the docs" });
+  await link.waitFor();
+  await reading.evaluate((n) => { n.scrollTop -= 100; });
+  await link.focus();
+  const held = await reading.evaluate((n) => n.scrollTop);
+  seed("append", one, [["message", { id: "f", delta: " More text.", partial: true }]]);
+  check("the link keeps focus", await shows("More text.") && await focused(link));
+  check("and the viewport stays", Math.abs((await reading.evaluate((n) => n.scrollTop)) - held) < 2);
+
   step("Restart Lunar with tmux alive");
   const addr = new URL(server.url).host;
   await server.stop();
@@ -144,6 +155,55 @@ try {
   check("details open over the conversation", await page.locator("dialog.card-detail").getByText("Latest conversation · Ended").waitFor().then(() => true));
   await page.keyboard.press("Escape");
   check("focus returns", await until(() => focused(view.getByRole("button", { name: "Card details" }))));
+  step("A later run of the same card");
+  const third = (await api("/api/cards", { project, prompt: "Third card" })).id;
+  const a = seed("start", third);
+  started.push(a);
+  seed("append", a, [say("m", "Turn of run A")]);
+  await page.getByRole("link", { name: "Overview" }).click();
+  await page.reload();
+  const entry = rail.filter({ hasText: "Third card" });
+  await entry.click();
+  await shows("Turn of run A");
+  seed("end", a);
+  await shows("Transcript is read-only");
+  const b = seed("start", third);
+  started.push(b);
+  seed("append", b, [
+    ["message", { id: "long", delta: "Opening words. ", partial: true }],
+    ...Array.from({ length: 201 }, (_, i) => ["message", { id: "long", delta: `w${i} `, partial: true }]),
+    ["status", { state: "working" }],
+  ]);
+  await entry.click();
+  check("the rail opens the new run", await shows("Opening words.") && (await view.getByText("Turn of run A").count()) === 0);
+  check("with its own state", await until(async () => (await header.textContent()) === "Working"));
+  await page.reload();
+  check("a turn longer than a page reloads whole", await shows("Opening words. w0 ") && await shows("w200"));
+
+  // The latest-run answer is held while the live poll finds a newer run.
+  seed("end", b);
+  await page.getByRole("link", { name: "Overview" }).click();
+  let release, asked = false;
+  const gate = new Promise((done) => { release = done; });
+  await page.route("**/api/runs", (route) => route.fulfill({ json: { runs: [] } }));
+  await page.route(`**/api/cards/${third}/run`, async (route) => {
+    const response = await route.fetch();
+    asked = true;
+    await gate;
+    await route.fulfill({ response });
+  });
+  await page.reload();
+  await page.evaluate((id) => { location.hash = `conversation=${id}`; }, third);
+  await until(() => asked);
+  const c = seed("start", third);
+  started.push(c);
+  seed("append", c, [say("n", "Turn of run C")]);
+  await page.unroute("**/api/runs");
+  await shows("Turn of run C");
+  release();
+  await page.waitForTimeout(1500);
+  check("a late answer changes nothing", (await header.textContent()) !== "Ended" && (await view.getByText("Opening words.").count()) === 0 && await shows("Turn of run C"));
+
   if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "conversation.png") });
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {

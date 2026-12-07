@@ -73,3 +73,28 @@ test("markdown blocks", () => {
   assert.equal(nodes[2].text, "<x>");
   assert.equal(elapsed(64000), "1m 04s");
 });
+
+test("a late link between two ids merges their items", () => {
+  const temporary = ["message", { id: "tmp", role: "user", text: "hi" }];
+  const canonical = ["message", { id: "u", role: "user", text: "hi!" }];
+  const link = ["message", { id: "u", replaces: "tmp" }];
+  for (const order of [[temporary, canonical], [canonical, temporary]]) {
+    const items = transcript(events(...order, ["notice", { text: "n" }], link));
+    assert.deepEqual(items.map((i) => i.type), ["message", "notice"]);
+    assert.deepEqual([items[0].seq, items[0].parts[0].text], [1, "hi!"]);
+  }
+
+  const call = ["tool_call", { id: "tmp", name: "Bash", input: { command: "ls" } }];
+  const result = ["tool_result", { id: "c", output: "done" }];
+  for (const order of [[call, result], [result, call]]) {
+    const items = transcript(events(...order, ["tool_call", { id: "c", replaces: "tmp" }]));
+    assert.deepEqual(items.map((t) => [t.name, t.done, t.output[0].text]), [["Bash", true, "done"]]);
+  }
+
+  const [only, ...rest] = transcript(events(
+    ["message", { id: "tmp", text: "Whole." }],
+    ["message", { id: "a", delta: "Who", partial: true }],
+    ["message", { id: "a", replaces: "tmp", delta: "le", partial: true }],
+  ));
+  assert.deepEqual([only.parts[0].text, only.partial, rest.length], ["Whole.", false, 0]);
+});

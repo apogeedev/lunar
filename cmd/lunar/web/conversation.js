@@ -89,7 +89,7 @@ function drawRail() {
     if (!item) {
       const button = el("button", { type: "button", class: "rail-item", "data-run": run.id },
         el("strong"), el("span", { class: "mono" }, RUNTIMES[run.runtime] ?? run.runtime), chip(run.activity));
-      button.addEventListener("click", () => openConversation(run.cardId));
+      button.addEventListener("click", () => openConversation(run.cardId, run));
       item = el("li", {}, button);
       railItems.set(run.id, item);
     }
@@ -131,25 +131,30 @@ async function pollRuns() {
 const ROUTE = "#conversation=";
 let view = null;
 
-export function openConversation(card) {
+// Shows `run` of the card; without one, its live run or else its latest.
+export function openConversation(card, run = liveRun(card)) {
   const hash = ROUTE + encodeURIComponent(card);
-  if (location.hash === hash) view?.focus();
-  else location.hash = hash;
+  if (location.hash !== hash) history.pushState(null, "", hash);
+  if (!route(run)) view.focus();
 }
 
 export const conversationOpen = () => view !== null;
 export const focusConversation = () => view?.focus();
 
-function route() {
+// Makes the view match the address and `run`, and reports whether it changed. A
+// view only ever shows one run: another one gets a new view, so nothing read for
+// the former can reach it.
+function route(run) {
   const card = location.hash.startsWith(ROUTE) ? decodeURIComponent(location.hash.slice(ROUTE.length)) : null;
-  if (view?.card === card) return;
+  if ((view?.card ?? null) === card && (!run || view.run?.id === run.id)) return false;
   view?.close();
-  view = card ? conversation(card) : null;
+  view = card ? conversation(card, run) : null;
   document.querySelector(".content").hidden = view !== null;
   const overview = document.querySelector("nav a");
   if (view) overview.removeAttribute("aria-current");
   else overview.setAttribute("aria-current", "page");
   drawRail();
+  return true;
 }
 
 export function initConversations({ details }) {
@@ -165,8 +170,8 @@ export function initConversations({ details }) {
     history.pushState(null, "", location.pathname + location.search);
     route();
   });
-  window.addEventListener("hashchange", route);
-  window.addEventListener("popstate", route);
+  window.addEventListener("hashchange", () => route());
+  window.addEventListener("popstate", () => route());
   document.addEventListener("visibilitychange", pollRuns);
   route();
   pollRuns();
@@ -284,7 +289,7 @@ const itemClass = (item) => item.type === "message" ? `message ${item.role}`
 
 // --- The conversation view ---
 
-function conversation(card) {
+function conversation(card, run) {
   let closed = false;
   let events = [];
   let timer;
@@ -391,11 +396,27 @@ function conversation(card) {
     return node;
   }
 
+  // Finds the way back to a focused link or code block whose message or tool is
+  // about to be rendered anew.
+  function holdFocus() {
+    const focused = document.activeElement;
+    const owner = list.contains(focused) ? focused.closest("article, .tool") : null;
+    const alike = () => [...owner.querySelectorAll(focused.tagName)]
+      .filter((node) => node.getAttribute("href") === focused.getAttribute("href"));
+    const nth = owner ? alike().indexOf(focused) : -1;
+    return () => {
+      if (focused === document.activeElement) return;
+      // A row moved between clusters loses focus on the way.
+      if (focused.isConnected) focused.focus({ preventScroll: true });
+      else if (owner) (alike()[nth] ?? scroller).focus({ preventScroll: true });
+    };
+  }
+
   function draw() {
     const shown = blocks(transcript(events));
     const taken = new Set();
     keepingPlace(() => {
-      const focused = document.activeElement;
+      const restoreFocus = holdFocus();
       arrange(list, shown.map((block) => {
         if (block.type === "cluster") return cluster(block, taken);
         let entry = nodes.get(block.key);
@@ -411,8 +432,7 @@ function conversation(card) {
         }
         return entry.node;
       }));
-      // A row moved between clusters loses focus on the way.
-      if (focused !== document.activeElement && focused.isConnected) focused.focus({ preventScroll: true });
+      restoreFocus();
       empty.hidden = shown.length > 0;
       empty.textContent = "No messages recorded yet.";
       const more = events.length > 0 && events[0].seq > 1;
@@ -486,7 +506,7 @@ function conversation(card) {
   const clock = setInterval(tick, 1000);
 
   // The run shown. It stays this one, even if the card gets a later run.
-  const current = { card, run: null, ended: false };
+  const current = { card, run: run ?? null, ended: run?.state === "ended" };
   let finding = false;
 
   current.update = async () => {
@@ -507,7 +527,8 @@ function conversation(card) {
       finding = true;
       try {
         const latest = await loadLatestRun(card);
-        if (closed) return;
+        // The live poll may have chosen a run while this was on its way.
+        if (closed || current.run) return;
         if (!latest) empty.textContent = "This card has no conversation.";
         else {
           current.run = latest;
@@ -533,6 +554,10 @@ function conversation(card) {
   };
   if (!titles.has(card)) readTitle(card).then(() => { if (!closed) header(); });
   queueMicrotask(() => {
+    if (current.run) {
+      header();
+      read();
+    }
     current.update();
     scroller.focus({ preventScroll: true });
   });
