@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -312,16 +313,52 @@ func TestRuntimesEndpointAuthProbeOutcomes(t *testing.T) {
 
 // The provider-aware sign-in check answers a deadline with its own code.
 func TestSignInEndpointReportsTimeoutDistinctly(t *testing.T) {
+	// A listening loopback server whose /provider never sends headers, or
+	// never finishes its body, or refuses the request.
+	provider := func(h http.HandlerFunc) string {
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		return `echo "listening on ` + srv.URL + `"; exec /bin/sleep 30`
+	}
+	release := make(chan struct{})
+	stall := func(r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}
+	// The readiness probe asks /provider first; it is answered so that the
+	// stall hits the inspection whose error reaches the endpoint.
+	secondStalls := func(partial string) string {
+		var calls atomic.Int32
+		return provider(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Write([]byte(`{}`))
+				return
+			}
+			if partial != "" {
+				w.Write([]byte(partial))
+				w.(http.Flusher).Flush()
+			}
+			stall(r)
+		})
+	}
+	noHeaders, noBody := secondStalls(""), secondStalls(`{`)
+	refused := provider(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
+	t.Cleanup(func() { close(release) }) // runs before the servers close
 	for name, tc := range map[string]struct {
-		authList, code string
-		status         int
+		authList, serve, code string
+		status                int
 	}{
-		"timeout": {"exec /bin/sleep 30", "timeout", http.StatusGatewayTimeout},
-		"failure": {"exit 2", "internal", http.StatusInternalServerError},
+		"auth list timeout": {"exec /bin/sleep 30", "exit 1", "timeout", http.StatusGatewayTimeout},
+		"auth list failure": {"exit 2", "exit 1", "internal", http.StatusInternalServerError},
+		"stalled provider":  {"exit 0", noHeaders, "timeout", http.StatusGatewayTimeout},
+		"stalled body":      {"exit 0", noBody, "timeout", http.StatusGatewayTimeout},
+		"refused provider":  {"exit 0", refused, "internal", http.StatusInternalServerError},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, _ := updateHandler(t, map[string]string{
-				"opencode": `case "$1" in --version) echo 9.9.9;; auth) ` + tc.authList + `;; esac`,
+				"opencode": `case "$1" in --version) echo 9.9.9;; auth) ` + tc.authList + `;; serve) ` + tc.serve + `;; esac`,
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()

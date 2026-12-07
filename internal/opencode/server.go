@@ -176,6 +176,11 @@ func (s *Server) callFor(ctx context.Context, bound time.Duration, method, path 
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
+		// Transport errors are sanitized, but an expired deadline stays
+		// recognizable so a slow check is not reported as a failed one.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("opencode: request failed: %w", context.DeadlineExceeded)
+		}
 		return errors.New("opencode: request failed")
 	}
 	defer resp.Body.Close()
