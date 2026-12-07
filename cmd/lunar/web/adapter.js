@@ -58,7 +58,8 @@ export async function archiveCard(id) {
 
 // Runtime status for Settings. Resolves to the /api/runtimes contract with each
 // signed-in runtime's models filled in as
-//   models: { state: "listed" | "timeout" | "not_probed", groups: [{ provider, models: [{ key, name }] }] }
+//   models: { state: "listed" | "timeout" | "not_probed", groups: [{ id?, provider, models: [{ key, name }] }] }
+// A group's `id` is the provider's identity where its label `provider` is not.
 // `key` is the model's identity and `name` only its label, so two models that
 // share a label stay distinct. Claude's catalog comes with the row; Codex's and
 // OpenCode's come from their own read-only endpoints. A catalog that cannot be
@@ -133,6 +134,7 @@ async function loadDetails(row) {
       return { auth: { state: "signed_out" }, models: { state: "not_probed", groups: [] } };
     }
     const groups = [...(status.models?.groups ?? []), ...(status.models?.more ?? [])].map((g) => ({
+      id: g.provider, // identity: two providers may share a display name
       provider: g.name || g.provider,
       models: (g.models ?? []).map((m) => modelItem(m.key, m.name)),
     }));

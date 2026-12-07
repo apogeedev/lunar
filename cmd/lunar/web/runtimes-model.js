@@ -3,7 +3,7 @@
 // A snapshot is the /api/runtimes contract: { runtimes: [{ id, name, install,
 // version, auth, models }] }. auth.state is "signed_in", "signed_out",
 // "failed", "timeout" or "unknown". The live adapter and the fixtures give
-// models as { state: "listed" | "timeout", groups: [{ provider, models }] }.
+// models as { state: "listed" | "timeout", groups: [{ id?, provider, models }] }.
 
 export const INSTALL_LINKS = {
   claude: "https://docs.claude.com/en/docs/claude-code/setup",
@@ -70,20 +70,21 @@ export function modelPills(models) {
   const groups = [];
   for (const group of models?.groups ?? []) {
     const provider = group.provider ?? "";
+    const id = group.id ?? provider; // labels may repeat across providers
     const names = [];
     // A model is a name, or { key, name } when its identity differs from its
     // label; only identical identities collapse, never identical labels.
     for (const model of group.models ?? []) {
       const item = typeof model === "string" ? { key: model, name: model } : { key: model.key ?? model.name, name: model.name ?? model.key };
-      const key = `${provider}\0${item.key}`;
+      const key = `${id}\0${item.key}`;
       if (seen.has(key)) continue;
       seen.add(key);
       names.push(item);
     }
     if (!names.length) continue;
-    const existing = groups.find((g) => g.provider === provider);
+    const existing = groups.find((g) => g.id === id);
     if (existing) existing.models.push(...names);
-    else groups.push({ provider, models: names });
+    else groups.push({ id, provider, models: names });
   }
   const total = seen.size;
   const split = (from, to) => {
@@ -95,7 +96,7 @@ export function modelPills(models) {
         if (index >= from && index < to) picked.push({ name: item.name, key: item.key, index });
         index++;
       }
-      if (picked.length) out.push({ provider: group.provider, models: picked });
+      if (picked.length) out.push({ id: group.id, provider: group.provider, models: picked });
     }
     return out;
   };

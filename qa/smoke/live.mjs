@@ -234,6 +234,24 @@ try {
     await page.close();
   }
 
+  console.log("\nOpenCode: providers sharing a display name stay separate groups");
+  {
+    const group = (id, from, to) => ({ provider: id, name: "Shared Gateway", models: Array.from({ length: to - from }, (_, i) => ({ key: `${id}/m${from + i}`, name: `${id} m${from + i}` })) });
+    const state = {
+      rows: () => [missing("claude"), missing("codex"), row("opencode", "signed_in")],
+      signin: () => ({ signedIn: true, providers: [{ id: "first", name: "Shared Gateway" }, { id: "second", name: "Shared Gateway" }], free: false, models: { groups: [group("first", 0, 6), group("second", 0, 3)], more: [group("second", 3, 6)] } }),
+    };
+    const page = await open(state);
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const opencode = dialog(page).locator('.runtime-row[data-id="opencode"]');
+    await opencode.getByText("Ready", { exact: true }).waitFor({ timeout: 5000 });
+    const sizes = () => opencode.locator("ul.pills").evaluateAll((lists) => lists.map((l) => l.querySelectorAll("li.pill").length));
+    check("two groups before disclosure", String(await sizes()) === "6,3" && await opencode.locator("p.provider").count() === 2, String(await sizes()));
+    await opencode.getByRole("button", { name: "more..." }).press("Enter");
+    check("two groups after disclosure", String(await sizes()) === "6,6" && await opencode.locator("p.provider").count() === 2, String(await sizes()));
+    await page.close();
+  }
+
   console.log("\nOpenCode: failed inspection is not signed out or Ready");
   {
     const state = { rows: () => [missing("claude"), missing("codex"), row("opencode", "signed_in")] };

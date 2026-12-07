@@ -251,8 +251,8 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     // Groups of the same provider across the cut are merged for display.
     const merged = [];
     for (const group of shown) {
-      const last = merged.find((g) => g.provider === group.provider);
-      if (last) last.models.push(...group.models); else merged.push({ provider: group.provider, models: [...group.models] });
+      const last = merged.find((g) => g.id === group.id);
+      if (last) last.models.push(...group.models); else merged.push({ id: group.id, provider: group.provider, models: [...group.models] });
     }
     const wrap = el("div", { class: "models", "aria-label": `${row.name} models, ${total}` });
     for (const group of merged) {

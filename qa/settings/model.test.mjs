@@ -96,3 +96,11 @@ test("models with the same label but different keys stay distinct and count towa
   assert.equal(pills.hidden[0].models.length, 1);
   assert.equal(modelPills({ groups: [{ provider: "", models: ["a", "a", { key: "a", name: "A" }] }] }).total, 1);
 });
+
+test("pills: providers sharing a label stay separate groups across the cut", () => {
+  const group = (id, n) => ({ id, provider: "Shared Gateway", models: Array.from({ length: n }, (_, i) => ({ key: `${id}/${i}`, name: `${i}` })) });
+  const pills = modelPills({ groups: [group("first", 6), group("second", 6)] });
+  assert.equal(pills.total, 12);
+  assert.deepEqual(pills.visible.map((g) => [g.id, g.models.length]), [["first", 6], ["second", 3]]);
+  assert.deepEqual(pills.hidden.map((g) => [g.id, g.models.length]), [["second", 3]]);
+});
