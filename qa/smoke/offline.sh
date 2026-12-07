@@ -27,8 +27,10 @@ Linux)
   # require that no interface but loopback is up in this namespace.
   only_loopback='links=$(ip -o link show up) && [ -n "$links" ] && ! printf "%s\n" "$links" | grep -qv "^[0-9]*: lo:"'
   if sh -c "$only_loopback"; then exec "$@"; fi
+  refuse="echo 'offline.sh: outbound network is not blocked' >&2; exit 1"
+  unshare --user --map-root-user --net true || eval "$refuse"
   exec unshare --user --map-root-user --net sh -c "ip link set lo up && { $only_loopback; } ||
-    { echo 'offline.sh: outbound network is not blocked' >&2; exit 1; }; exec \"\$@\"" sh "$@"
+    { $refuse; }; exec \"\$@\"" sh "$@"
   ;;
 *)
   echo "offline.sh: no way to block the network on $(uname -s)" >&2

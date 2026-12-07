@@ -1,5 +1,6 @@
 # Disposable runner for `make integration`: a fresh user with no credential
-# store. Building it needs the network; run it with --network none.
+# store. Building it needs the network; run it with --network none. Build from
+# `git archive HEAD` (see README.md) so only committed files are copied.
 FROM node:22-bookworm AS node
 
 FROM golang:1.26.5-bookworm

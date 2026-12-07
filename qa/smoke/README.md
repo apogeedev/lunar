@@ -51,15 +51,16 @@ A container gives a fresh credential store and no network. From the repository
 root:
 
 ```sh
-docker build -t lunar-integration -f qa/smoke/integration.Dockerfile .
+git archive HEAD | docker build -t lunar-integration -f qa/smoke/integration.Dockerfile -
 docker run --rm --network none lunar-integration
 ```
 
 Building downloads the toolchain, Chromium and the CLI versions pinned in the
 Dockerfile; the run uses none of it from the network. This checks the Linux
-builds of the CLIs, not the ones installed on your machine. The build copies only
-the sources and fixtures listed in `integration.Dockerfile.dockerignore`, and no
-hidden files.
+builds of the CLIs, not the ones installed on your machine. The build context is
+the files committed at `HEAD`, so commit what you want tested; untracked and
+ignored files never reach the builder. Do not pass the working directory as the
+context.
 
 After changing `offline.sh`, run `qa/smoke/offline-check.sh` against the built
 image. It uses a privileged container for one case.
