@@ -148,6 +148,25 @@ func (f *fixture) until(id, what string, ok func(View) bool) View {
 	}
 }
 
+// shows waits for the pane to show a screen, without ticking.
+func (f *fixture) shows(id, screen string) {
+	f.t.Helper()
+	ctx := context.Background()
+	term, err := f.m.Terminal(ctx, id)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		frame, err := term.Frame(ctx)
+		if err != nil || time.Now().After(deadline) {
+			f.t.Fatalf("never showed %s: %q, %v", screen, frame, err)
+		}
+		if strings.HasPrefix(frame, screen) {
+			return
+		}
+	}
+}
+
 // settle gives wrong deliveries a chance to happen.
 func (f *fixture) settle() {
 	f.t.Helper()
@@ -319,14 +338,52 @@ func TestTrust(t *testing.T) {
 			t.Fatalf("keys sent: %q", got)
 		}
 	})
+	t.Run("later dialog", func(t *testing.T) {
+		f := newFixture(t, "trust-yes")
+		run := f.launch()
+		first := f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil }).Trust.ID
+		if err := f.c.Trust(ctx, run.ID, first); err != nil {
+			t.Fatal(err)
+		}
+		f.until(run.ID, "delivered", delivered)
+		before := len(f.inputs())
+		f.write("screen", "trust")
+		v := f.until(run.ID, "asked later", func(v View) bool { return v.Trust != nil })
+		if err := f.c.Trust(ctx, run.ID, first); !errors.Is(err, ErrStale) || v.Trust.ID == first {
+			t.Fatalf("old consent: %v, id %s", err, v.Trust.ID)
+		}
+		f.settle()
+		if len(f.inputs()) != before {
+			t.Fatalf("keys sent: %q", f.inputs())
+		}
+	})
+	t.Run("stale cancel", func(t *testing.T) {
+		f := newFixture(t, "trust-no")
+		run := f.launch()
+		first := f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil }).Trust.ID
+		// Replaced since the last tick, so only reading again can tell.
+		f.write("screen", "selector")
+		f.shows(run.ID, "SELECTOR")
+		if _, err := f.c.CancelLaunch(ctx, run.ID, first); !errors.Is(err, ErrStale) {
+			t.Fatalf("cancel at another screen: %v", err)
+		}
+		f.write("screen", "trust")
+		f.until(run.ID, "asked again", func(v View) bool { return v.Trust != nil })
+		if _, err := f.c.CancelLaunch(ctx, run.ID, first); !errors.Is(err, ErrStale) {
+			t.Fatalf("cancel of an earlier dialog: %v", err)
+		}
+		if v := f.view(run.ID); !v.Run.Live() {
+			t.Fatalf("run = %+v", v.Run)
+		}
+	})
 	t.Run("cancel", func(t *testing.T) {
 		f := newFixture(t, "trust-no")
 		run := f.launch()
-		f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil })
-		if _, err := f.c.CancelLaunch(ctx, run.ID); err != nil {
+		v := f.until(run.ID, "asked for trust", func(v View) bool { return v.Trust != nil })
+		if _, err := f.c.CancelLaunch(ctx, run.ID, v.Trust.ID); err != nil {
 			t.Fatal(err)
 		}
-		v := f.until(run.ID, "settled", func(v View) bool { return v.Kickoff.State == runs.Failed })
+		v = f.until(run.ID, "settled", func(v View) bool { return v.Kickoff.State == runs.Failed })
 		if v.Run.State != runs.Ended || v.Kickoff.Text != "please look" || len(f.inputs()) != 0 {
 			t.Fatalf("run %+v, inputs %q", v.Run, f.inputs())
 		}
@@ -513,6 +570,75 @@ func TestQueue(t *testing.T) {
 	}
 	if v := f.view(run.ID); v.Queue.State != runs.Failed || v.Queue.Text != "text e" {
 		t.Fatalf("old queue = %+v", v.Queue)
+	}
+}
+
+func TestEndSendsNothing(t *testing.T) {
+	ctx := context.Background()
+	t.Run("queued follow-up", func(t *testing.T) {
+		f := newFixture(t, "none")
+		run := f.launch()
+		f.until(run.ID, "delivered", delivered)
+		f.settle() // working
+		if err := f.c.Send(ctx, run.ID, Input{ID: "a", Text: "next"}); err != nil {
+			t.Fatal(err)
+		}
+		before := f.inputs()
+		f.idle(run.ID) // not yet seen by a tick
+		if _, err := f.c.End(ctx, run.ID); err != nil {
+			t.Fatal(err)
+		}
+		if v := f.view(run.ID); v.Queue.State != runs.Failed || v.Queue.Text != "next" || !slices.Equal(f.inputs(), before) {
+			t.Fatalf("queue %+v, inputs %q", v.Queue, f.inputs())
+		}
+	})
+	t.Run("queued kickoff", func(t *testing.T) {
+		f := newFixture(t, "none")
+		run := f.launch()
+		// The composer is up, but no tick has seen it.
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if _, err := f.m.Terminal(ctx, run.ID); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("no pane")
+			}
+		}
+		f.shows(run.ID, "COMPOSER")
+		if _, err := f.c.End(ctx, run.ID); err != nil {
+			t.Fatal(err)
+		}
+		if v := f.view(run.ID); v.Kickoff.State != runs.Failed || len(f.inputs()) != 0 {
+			t.Fatalf("kickoff %+v, inputs %q", v.Kickoff, f.inputs())
+		}
+	})
+}
+
+func TestDelayedRetryIsNotSentAgain(t *testing.T) {
+	f := newFixture(t, "none")
+	ctx := context.Background()
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	for _, id := range []string{"a", "b"} {
+		f.idle(run.ID)
+		if err := f.c.Send(ctx, run.ID, Input{ID: id, Text: "text " + id}); err != nil {
+			t.Fatal(err)
+		}
+		f.until(run.ID, "delivered "+id, func(v View) bool { return v.Queue.ID == id && v.Queue.State == runs.Delivered })
+	}
+	f.idle(run.ID)
+	for range 2 {
+		if err := f.c.Send(ctx, run.ID, Input{ID: "a", Text: "text a"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.c.Send(ctx, run.ID, Input{ID: "a", Text: "other"}); !errors.Is(err, runs.ErrConflict) {
+			t.Fatalf("reused id: %v", err)
+		}
+		f.settle()
+		if v := f.view(run.ID); v.Queue.ID != "b" || len(f.pastes()) != 3 {
+			t.Fatalf("queue %+v, pastes %q", v.Queue, f.pastes())
+		}
+		f.restart()
 	}
 }
 

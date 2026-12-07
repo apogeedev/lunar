@@ -70,7 +70,7 @@ func registerInteraction(mux *http.ServeMux, app appSession, control *launch.Con
 		case "trust":
 			err = control.Trust(r.Context(), r.PathValue("run"), in.Request)
 		case "cancel":
-			_, err = control.CancelLaunch(r.Context(), r.PathValue("run"))
+			_, err = control.CancelLaunch(r.Context(), r.PathValue("run"), in.Request)
 		default:
 			err = runs.ErrInvalid
 		}

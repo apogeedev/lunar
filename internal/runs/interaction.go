@@ -30,6 +30,12 @@ CREATE TABLE IF NOT EXISTS inputs(
 	sent_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY(run_id, slot)
 );
+CREATE TABLE IF NOT EXISTS queued_ids(
+	run_id TEXT NOT NULL REFERENCES runs(id),
+	id TEXT NOT NULL,
+	text TEXT NOT NULL,
+	PRIMARY KEY(run_id, id)
+);
 CREATE TABLE IF NOT EXISTS answers(
 	run_id TEXT NOT NULL REFERENCES runs(id),
 	request_id TEXT NOT NULL,
@@ -160,15 +166,35 @@ func (m *Manager) Input(ctx context.Context, runID string, slot Slot) (*Input, e
 	return &in, nil
 }
 
+// WasQueued reports whether the queue of a run has ever accepted the input id.
+func (m *Manager) WasQueued(ctx context.Context, runID, id string) (bool, error) {
+	var found bool
+	err := m.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM queued_ids WHERE run_id = ? AND id = ?)`,
+		runID, id).Scan(&found)
+	return found, err
+}
+
 // PutQueued fills a live run's queue. replaces is the id of the item the caller
 // saw there, empty if it saw none, so that one browser tab cannot silently
-// overwrite what another queued. Repeating a put changes nothing.
+// overwrite what another queued. Repeating an accepted put changes nothing, however
+// long ago it was: the item may since have been delivered and the slot reused.
 func (m *Manager) PutQueued(ctx context.Context, runID, id, replaces, text string) error {
 	tx, err := m.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("queue input: %w", err)
 	}
 	defer tx.Rollback()
+	var accepted string
+	err = tx.QueryRowContext(ctx, `SELECT text FROM queued_ids WHERE run_id = ? AND id = ?`, runID, id).Scan(&accepted)
+	if err == nil {
+		if accepted != text {
+			return errKeyMismatch
+		}
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("queue input: %w", err)
+	}
 	run, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM runs WHERE id = ?`, runID))
 	if err != nil {
 		return err
@@ -176,18 +202,12 @@ func (m *Manager) PutQueued(ctx context.Context, runID, id, replaces, text strin
 	if !run.Live() {
 		return ErrConflict
 	}
-	var held, heldText string
+	var held string
 	var state Delivery
-	err = tx.QueryRowContext(ctx, `SELECT id, text, state FROM inputs WHERE run_id = ? AND slot = ?`, runID, Queue).
-		Scan(&held, &heldText, &state)
+	err = tx.QueryRowContext(ctx, `SELECT id, state FROM inputs WHERE run_id = ? AND slot = ?`, runID, Queue).
+		Scan(&held, &state)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("queue input: %w", err)
-	}
-	if held == id {
-		if heldText != text {
-			return errKeyMismatch
-		}
-		return nil
 	}
 	switch state {
 	case Sending:
@@ -204,6 +224,9 @@ func (m *Manager) PutQueued(ctx context.Context, runID, id, replaces, text strin
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO inputs (run_id, slot, id, text, wire, state) VALUES (?, ?, ?, ?, ?, ?)`,
 		runID, Queue, id, text, text, Queued); err != nil {
+		return fmt.Errorf("queue input: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO queued_ids (run_id, id, text) VALUES (?, ?, ?)`, runID, id, text); err != nil {
 		return fmt.Errorf("queue input: %w", err)
 	}
 	return tx.Commit()

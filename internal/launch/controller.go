@@ -2,7 +2,7 @@ package launch
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,7 +48,7 @@ type Controller struct {
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
-	prompt map[string]trustState
+	prompt map[string]TrustRequest
 }
 
 // New makes a Controller. Its state is read back from the run store, so a new
@@ -61,7 +61,7 @@ func New(agents *runs.Manager, store *board.Store, opts Options) *Controller {
 		opts.TrustTimeout = 3 * time.Second
 	}
 	return &Controller{runs: agents, board: store, opts: opts,
-		locks: map[string]*sync.Mutex{}, prompt: map[string]trustState{}}
+		locks: map[string]*sync.Mutex{}, prompt: map[string]TrustRequest{}}
 }
 
 func (c *Controller) lock(runID string) func() {
@@ -200,6 +200,12 @@ func (c *Controller) Tick(ctx context.Context) error {
 // Step is Tick for one run.
 func (c *Controller) Step(ctx context.Context, runID string) error {
 	defer c.lock(runID)()
+	return c.step(ctx, runID, true)
+}
+
+// step records and settles one run, whose lock is held. Nothing is written to
+// its pane unless send is set.
+func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 	run, err := c.runs.Run(ctx, runID)
 	if err != nil {
 		return err
@@ -256,7 +262,7 @@ func (c *Controller) Step(ctx context.Context, runID string) error {
 	if err := c.expire(ctx, runID); err != nil {
 		return err
 	}
-	if seen.Phase != Composer || run.State != runs.Ready {
+	if !send || seen.Phase != Composer || run.State != runs.Ready {
 		return nil
 	}
 	return c.deliver(ctx, adapter, run, term)
@@ -355,48 +361,73 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 
 // TrustRequest is a folder trust dialog waiting for the user.
 type TrustRequest struct {
+	// ID names one appearance of a dialog. A later one, even about the same
+	// folder, has another, so consent never carries over to it.
 	ID      string `json:"id"`
 	Runtime string `json:"runtime"`
 	Dir     string `json:"dir"`
 }
 
-type trustState struct {
-	TrustRequest
-	prompt TrustPrompt
-}
-
-// trustRequest identifies the dialog of a run. Only one asking about the run's
-// own directory can be answered.
-func trustRequest(run runs.Run, p *TrustPrompt) (TrustRequest, bool) {
+// trustDir is the directory of a dialog that can be answered: only one asking
+// about the run's own directory.
+func trustDir(run runs.Run, p *TrustPrompt) (string, bool) {
 	if p == nil {
-		return TrustRequest{}, false
+		return "", false
 	}
 	dir, err := filepath.EvalSymlinks(p.Dir)
-	if err != nil || dir != run.Cwd {
-		return TrustRequest{}, false
-	}
-	sum := sha256.Sum256([]byte(run.ID + "\x00" + dir))
-	return TrustRequest{ID: fmt.Sprintf("trust-%x", sum[:8]), Runtime: run.Runtime, Dir: dir}, true
+	return dir, err == nil && dir == run.Cwd
 }
 
-func (c *Controller) setTrust(run runs.Run, p *TrustPrompt) {
+// setTrust records the dialog a run now shows, if any, and returns its ID. The
+// ID lasts while the dialog stays in view.
+func (c *Controller) setTrust(run runs.Run, p *TrustPrompt) string {
+	dir, ok := trustDir(run, p)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if request, ok := trustRequest(run, p); ok {
-		c.prompt[run.ID] = trustState{request, *p}
-	} else {
+	if !ok {
 		delete(c.prompt, run.ID)
+		return ""
 	}
+	request, held := c.prompt[run.ID]
+	if !held {
+		request = TrustRequest{ID: "trust-" + rand.Text(), Runtime: run.Runtime, Dir: dir}
+		c.prompt[run.ID] = request
+	}
+	return request.ID
 }
 
 // PendingTrust returns the trust dialog a run is waiting at, or nil.
 func (c *Controller) PendingTrust(runID string) *TrustRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if s, ok := c.prompt[runID]; ok {
-		return &s.TrustRequest
+	if request, ok := c.prompt[runID]; ok {
+		return &request
 	}
 	return nil
+}
+
+// dialog reads the pane of a run again, without recording anything, and returns
+// its trust dialog if that is still the one named requestID.
+func (c *Controller) dialog(ctx context.Context, adapter Adapter, run runs.Run, term Terminal, requestID string) (*TrustPrompt, error) {
+	state, err := c.runs.Interaction(ctx, run.ID)
+	if err != nil {
+		return nil, err
+	}
+	frame, err := term.Frame(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seen, err := adapter.Observe(ctx, run, frame, state.Cursor)
+	if err != nil {
+		return nil, err
+	}
+	if seen.Phase != Trust {
+		seen.Trust = nil
+	}
+	if id := c.setTrust(run, seen.Trust); id == "" || id != requestID {
+		return nil, nil
+	}
+	return seen.Trust, nil
 }
 
 // Trust accepts the dialog requestID on the user's behalf, whatever the
@@ -421,22 +452,7 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 	if err != nil {
 		return err
 	}
-	// look reads the dialog without recording anything.
-	look := func() (*TrustPrompt, error) {
-		frame, err := term.Frame(ctx)
-		if err != nil {
-			return nil, err
-		}
-		seen, err := adapter.Observe(ctx, run, frame, state.Cursor)
-		if err != nil || seen.Phase != Trust {
-			return nil, err
-		}
-		if request, ok := trustRequest(run, seen.Trust); !ok || request.ID != requestID {
-			return nil, nil
-		}
-		return seen.Trust, nil
-	}
-	prompt, err := look()
+	prompt, err := c.dialog(ctx, adapter, run, term, requestID)
 	if err != nil {
 		return err
 	}
@@ -448,7 +464,7 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 			return err
 		}
 		for deadline := time.Now().Add(c.opts.TrustTimeout); ; time.Sleep(20 * time.Millisecond) {
-			if prompt, err = look(); err != nil {
+			if prompt, err = c.dialog(ctx, adapter, run, term, requestID); err != nil {
 				return err
 			}
 			if prompt == nil {
@@ -462,51 +478,76 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 			}
 		}
 	}
+	// One consent confirms once: whatever shows from here on needs another.
+	c.setTrust(run, nil)
 	if err := term.Keys(ctx, prompt.Confirm...); err != nil {
 		return err
 	}
-	// Hold the run until the dialog has gone, so that a second click cannot
-	// press confirm again on a frame that is only slow to change.
+	// Wait for the dialog to go, so that success means it was accepted.
 	for deadline := time.Now().Add(c.opts.TrustTimeout); ; time.Sleep(20 * time.Millisecond) {
-		prompt, err = look()
-		switch {
-		case errors.Is(err, runs.ErrNotSent) || err == nil && prompt == nil:
-			c.setTrust(run, nil)
+		frame, err := term.Frame(ctx)
+		if errors.Is(err, runs.ErrNotSent) {
 			return nil
-		case err != nil:
+		}
+		if err != nil {
 			return err
-		case time.Now().After(deadline):
+		}
+		seen, err := adapter.Observe(ctx, run, frame, state.Cursor)
+		if err != nil {
+			return err
+		}
+		if _, ok := trustDir(run, seen.Trust); !ok || seen.Phase != Trust {
+			return nil
+		}
+		if time.Now().After(deadline) {
 			return ErrUnconfirmed
 		}
 	}
 }
 
-// CancelLaunch ends a run that has not become ready. It presses nothing.
-func (c *Controller) CancelLaunch(ctx context.Context, runID string) (runs.Run, error) {
+// CancelLaunch ends a run that has not become ready, from its trust dialog
+// requestID. It presses nothing.
+func (c *Controller) CancelLaunch(ctx context.Context, runID, requestID string) (runs.Run, error) {
 	defer c.lock(runID)()
+	ctx = context.WithoutCancel(ctx)
 	run, err := c.runs.Run(ctx, runID)
 	if err != nil {
 		return run, err
 	}
-	if run.State == runs.Ready {
+	adapter := c.opts.Adapters[run.Runtime]
+	if adapter == nil || !run.Live() || run.State == runs.Ready {
 		return run, ErrStale
 	}
-	return c.runs.End(ctx, runID)
+	term, err := c.runs.Terminal(ctx, runID)
+	if err != nil {
+		return run, err
+	}
+	prompt, err := c.dialog(ctx, adapter, run, term, requestID)
+	if err != nil {
+		return run, err
+	}
+	if prompt == nil {
+		return run, ErrStale
+	}
+	return c.end(ctx, runID)
 }
 
 // End saves what the runtime has recorded, ends one run and no other, and
-// settles it.
+// settles it. A queued input is not sent on the way.
 func (c *Controller) End(ctx context.Context, runID string) (runs.Run, error) {
+	defer c.lock(runID)()
+	return c.end(ctx, runID)
+}
+
+func (c *Controller) end(ctx context.Context, runID string) (runs.Run, error) {
 	// A failure to read the runtime must not keep the user from ending it.
-	_ = c.Step(ctx, runID)
-	unlock := c.lock(runID)
+	_ = c.step(ctx, runID, false)
 	run, err := c.runs.End(ctx, runID)
-	unlock()
 	if err != nil {
 		return run, err
 	}
 	// Tick retries a flush that fails here.
-	_ = c.Step(ctx, runID)
+	_ = c.step(ctx, runID, false)
 	return run, nil
 }
 
@@ -561,11 +602,11 @@ func (c *Controller) Send(ctx context.Context, runID string, in Input) error {
 	err = func() error {
 		defer c.lock(runID)()
 		// A retry of an accepted send does not depend on the request.
-		held, err := c.runs.Input(ctx, runID, runs.Queue)
+		accepted, err := c.runs.WasQueued(ctx, runID, in.ID)
 		if err != nil {
 			return err
 		}
-		if held == nil || held.ID != in.ID {
+		if !accepted {
 			if _, err := c.current(ctx, runID, in.Request); err != nil {
 				return err
 			}
