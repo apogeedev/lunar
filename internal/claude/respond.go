@@ -140,9 +140,16 @@ func (a *Adapter) expected(run runs.Run, id string) (out []launch.Reply) {
 	return out
 }
 
-// resulted reports whether the runtime recorded a result for the call itself:
-// a tool_result block of the transcript, or a hook that follows the tool.
-func (a *Adapter) resulted(run runs.Run, id string) bool {
+// ending is the runtime's record of how a call ended.
+type ending struct {
+	result json.RawMessage
+	failed bool
+	output string
+}
+
+// ended returns the record of the call itself, if there is one: a tool_result
+// block of the transcript, or a hook that follows the tool.
+func (a *Adapter) ended(run runs.Run, id string) *ending {
 	if path := a.transcriptPath(run, nil); path != "" {
 		b, _ := os.ReadFile(path)
 		for line := range bytes.Lines(b) {
@@ -152,28 +159,61 @@ func (a *Adapter) resulted(run runs.Run, id string) bool {
 				json.Unmarshal(e.Message.Content, &blocks) != nil {
 				continue
 			}
-			if slices.ContainsFunc(blocks, func(b block) bool { return b.Type == "tool_result" && b.ToolUseID == id }) {
-				return true
+			for _, b := range blocks {
+				if b.Type == "tool_result" && b.ToolUseID == id {
+					return &ending{e.Result, b.IsError, b.output()}
+				}
 			}
 		}
 	}
 	hooks, _ := a.readHooks(run)
-	return slices.ContainsFunc(hooks, func(h hookFile) bool {
-		return h.ToolUseID == id && strings.HasPrefix(h.Event, "PostToolUse")
-	})
+	for _, h := range hooks {
+		if h.ToolUseID == id && strings.HasPrefix(h.Event, "PostToolUse") {
+			return &ending{h.Response, h.Error != "", h.Error}
+		}
+	}
+	return nil
 }
 
+func (a *Adapter) resulted(run runs.Run, id string) bool { return a.ended(run, id) != nil }
+
 // confirm waits for the runtime's own record of how a call ended. Keys alone
-// never show that an answer arrived.
-func (a *Adapter) confirm(run runs.Run, id string) error {
+// never show that an answer arrived, and for questions the record has to hold
+// the answers, by the same reading the transcript shows.
+func (a *Adapter) confirm(run runs.Run, req asked) error {
 	for deadline := time.Now().Add(a.opts.Wait); ; time.Sleep(50 * time.Millisecond) {
-		if real, _ := a.canonical(run, id); real != "" && a.resulted(run, real) {
-			return nil
+		if real, _ := a.canonical(run, req.ID); real != "" {
+			if end := a.ended(run, real); end != nil {
+				if req.Type != "question" {
+					return nil
+				}
+				return a.accepted(run, req, end)
+			}
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("no result was recorded: %w", launch.ErrUnconfirmed)
 		}
 	}
+}
+
+// accepted checks a question's result against the answers sent.
+func (a *Adapter) accepted(run runs.Run, req asked, end *ending) error {
+	input, err := json.Marshal(map[string]any{"questions": req.Questions})
+	if err != nil {
+		return errors.Join(err, launch.ErrUnconfirmed)
+	}
+	var reason string
+	_ = json.Unmarshal(end.result, &reason)
+	payload := map[string]any{}
+	a.answered(run, &call{ID: req.ID, Input: input}, payload, end.result, reason == rejection, end.failed, end.output)
+	if payload["answers"] != nil {
+		return nil
+	}
+	why, ok := payload["error"]
+	if !ok {
+		why = "the questions were declined"
+	}
+	return fmt.Errorf("%v: %w", why, launch.ErrUnconfirmed)
 }
 
 // sameAs reports whether a frame still shows the dialog first, wherever its
@@ -185,7 +225,7 @@ func sameAs(first screen, options int) func(screen) bool {
 			return fmt.Sprintf("%q %q", squash(s.head), labels(s)[:min(options, len(s.rows))])
 		case choiceScreen:
 			// The footer may change with the cursor.
-			return fmt.Sprintf("%q %q", squash(s.head), labels(s))
+			return fmt.Sprintf("%q %q", s.head, labels(s))
 		}
 		return squash(strings.ReplaceAll(s.text, cursorMark, ""))
 	}
@@ -264,7 +304,7 @@ func (a *Adapter) owns(run runs.Run, id string, s screen) bool {
 }
 
 // choose picks row target of the dialog s and waits for it to go.
-func (a *Adapter) choose(ctx context.Context, run runs.Run, term launch.Terminal, s screen, target int, id string) error {
+func (a *Adapter) choose(ctx context.Context, run runs.Run, term launch.Terminal, s screen, target int, req asked) error {
 	s, err := a.moveTo(ctx, term, s, target, sameAs(s, 0))
 	if err != nil {
 		return errors.Join(err, runs.ErrNotSent)
@@ -272,7 +312,7 @@ func (a *Adapter) choose(ctx context.Context, run runs.Run, term launch.Terminal
 	if err := term.Keys(ctx, "Enter"); err != nil {
 		return err
 	}
-	return a.confirm(run, id)
+	return a.confirm(run, req)
 }
 
 func (a *Adapter) decide(ctx context.Context, run runs.Run, term launch.Terminal, req asked, outcome string) error {
@@ -294,7 +334,7 @@ func (a *Adapter) decide(ctx context.Context, run runs.Run, term launch.Terminal
 	if target < 0 {
 		return errUnsupported
 	}
-	return a.choose(ctx, run, term, s, target, req.ID)
+	return a.choose(ctx, run, term, s, target, req)
 }
 
 // planChoice picks the row that approves a plan while granting the least.
@@ -321,13 +361,13 @@ func (a *Adapter) decidePlan(ctx context.Context, run runs.Run, term launch.Term
 		if target < 0 {
 			return errUnsupported
 		}
-		return a.choose(ctx, run, term, s, target, req.ID)
+		return a.choose(ctx, run, term, s, target, req)
 	case "declined":
 		// Escape rejects the plan whatever the dialog offers.
 		if err := term.Keys(ctx, "Escape"); err != nil {
 			return err
 		}
-		return a.confirm(run, req.ID)
+		return a.confirm(run, req)
 	}
 	return errUnsupported
 }
@@ -384,11 +424,11 @@ func (a *Adapter) answerQuestions(ctx context.Context, run runs.Run, term launch
 			if !reviewed(s, req.Questions, replies) {
 				return unsent(fmt.Errorf("the review does not show these answers: %w", launch.ErrUnconfirmed))
 			}
-			return a.submit(ctx, run, term, s, req.ID)
+			return a.submit(ctx, run, term, s, req)
 		case questionScreen:
 		default:
 			// A form of one question goes when it is answered.
-			return a.confirm(run, req.ID)
+			return a.confirm(run, req)
 		}
 		i := activeQuestion(s, req.Questions)
 		if i < 0 || done[i] {
@@ -453,7 +493,7 @@ func spaced(values []string) []string {
 
 // submit sends the reviewed form. A confirmation that had no effect is pressed
 // once more, on the very same screen.
-func (a *Adapter) submit(ctx context.Context, run runs.Run, term launch.Terminal, s screen, id string) error {
+func (a *Adapter) submit(ctx context.Context, run runs.Run, term launch.Terminal, s screen, req asked) error {
 	target := slices.IndexFunc(s.rows, func(r row) bool { return r.label == "Submit answers" })
 	same := sameAs(s, 0)
 	s, err := a.moveTo(ctx, term, s, target, same)
@@ -466,10 +506,10 @@ func (a *Adapter) submit(ctx context.Context, run runs.Run, term launch.Terminal
 		}
 		next, err := a.await(ctx, term, func(n screen) bool { return n.kind != reviewScreen })
 		if err == nil {
-			return a.confirm(run, id)
+			return a.confirm(run, req)
 		}
-		if a.resulted(run, id) {
-			return nil
+		if a.resulted(run, req.ID) {
+			return a.confirm(run, req)
 		}
 		if !same(next) || next.text != s.text {
 			return err

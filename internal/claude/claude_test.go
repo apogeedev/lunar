@@ -584,11 +584,11 @@ func TestRepeatedRequestGetsItsOwnTemporaryID(t *testing.T) {
 func TestOnlyAResultRecordConfirms(t *testing.T) {
 	r := newRig(t)
 	r.use("other", "Bash", map[string]string{"tool_use_id": "q1"})
-	if err := r.a.confirm(r.run, "q1"); !errors.Is(err, launch.ErrUnconfirmed) {
+	if err := r.a.confirm(r.run, asked{ID: "q1"}); !errors.Is(err, launch.ErrUnconfirmed) {
 		t.Fatal(err)
 	}
 	r.result("q1", "done", false)
-	if err := r.a.confirm(r.run, "q1"); err != nil {
+	if err := r.a.confirm(r.run, asked{ID: "q1"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -776,6 +776,68 @@ func TestDialogShowsTheWholeInput(t *testing.T) {
 	} {
 		if got := shows(tc.s, &call{Input: mustJSON(tc.input)}, "/srv/project"); got != tc.want {
 			t.Error(i, got)
+		}
+	}
+}
+
+// A command that differs only in its spacing is another command.
+func TestVisiblePermissionMustMatchMeaningfulWhitespace(t *testing.T) {
+	for name, tc := range map[string][2]string{
+		"inside quotes": {"printf '%s' 'a b'", "printf '%s' 'ab'"},
+		"doubled":       {"printf '%s' 'a b'", "printf '%s' 'a  b'"},
+		"a later line":  {"cd x\necho 'a b'", "cd x\necho 'ab'"},
+		"indentation":   {"if x:\n    y()\nz()", "if x:\n    y()\n    z()"},
+	} {
+		r := newRig(t)
+		first := r.ask("p1", map[string]string{"command": tc[0]})
+		dialog := permissionScreen(tc[1], 0, "Yes", "No")
+		if got := r.observe(dialog).SelectorRequestID; got != "" {
+			t.Error(name, "owner:", got)
+		}
+		p := &pane{frame: dialog}
+		err := r.a.Respond(context.Background(), r.run, p, first, launch.Answer{Outcome: "Yes"})
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+			t.Error(name, err, p.got)
+		}
+		// Nor is it the same dialog while a key is on its way.
+		a, b := parseScreen(permissionScreen(tc[0], 0, "Yes", "No")), parseScreen(dialog)
+		if sameAs(a, 0)(b) {
+			t.Error(name, "taken for the same dialog")
+		}
+	}
+}
+
+func TestQuestionResultMustConfirmSubmittedAnswer(t *testing.T) {
+	form := rule + "\n ☐ Pick\n\nWhich?\n\n❯ 1. A\n  2. B\n  3. Type something.\n" + rule +
+		"\n  4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"
+	for name, tc := range map[string]struct {
+		result any
+		failed bool
+		ok     bool
+	}{
+		"matching":   {map[string]any{"answers": map[string]string{"Which?": "A"}}, false, true},
+		"another":    {map[string]any{"answers": map[string]string{"Which?": "B"}}, false, false},
+		"empty map":  {map[string]any{"answers": map[string]string{}}, false, false},
+		"prose only": {"The user answered A", false, false},
+		"tool error": {"Error: boom", true, false},
+		"declined":   {rejection, true, false},
+	} {
+		r := newRig(t)
+		r.use("q1", askTool, map[string]any{"questions": []question{{Question: "Which?", Options: []option{{Label: "A"}, {Label: "B"}}}}})
+		r.observe(form)
+		request := json.RawMessage(r.of(runs.EventRequest)[0])
+		p := &pane{frame: form, react: func(p *pane, _ string) {
+			r.result("q1", tc.result, tc.failed)
+			p.frame = composer("", "x")
+		}}
+		err := r.a.Respond(context.Background(), r.run, p, request, launch.Answer{Answers: []launch.Reply{{Selected: []string{"A"}}}})
+		if tc.ok != (err == nil) || !tc.ok && (!errors.Is(err, launch.ErrUnconfirmed) || errors.Is(err, runs.ErrNotSent)) ||
+			!slices.Equal(p.got, []string{"Enter"}) {
+			t.Error(name, err, p.got)
+		}
+		r.observe(p.frame)
+		if got := r.of(runs.EventResolved); len(got) != 1 || tc.ok != strings.Contains(got[0], `"answers":`) {
+			t.Error(name, got)
 		}
 	}
 }

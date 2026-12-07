@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"lunar/internal/launch"
 	"lunar/internal/runs"
@@ -330,8 +331,9 @@ func subject(c *call) string {
 }
 
 // dialogContext splits what a permission dialog says above its options into its
-// header, less the title, and the block it sets off between dashed rules.
-func dialogContext(s screen) (header, body []string) {
+// header, less the title, and the block it sets off between dashed rules. width
+// is that of those rules.
+func dialogContext(s screen) (header, body []string, width int) {
 	all := strings.Split(s.head, "\n")
 	first, last := -1, -1
 	for i, line := range all {
@@ -343,17 +345,62 @@ func dialogContext(s screen) (header, body []string) {
 		}
 	}
 	if first < 0 || first == last {
-		return nil, nil
+		return nil, nil, 0
 	}
 	for _, line := range all[:first] {
-		if line = strings.TrimSpace(line); line != "" {
-			header = append(header, line)
+		if line != "" {
+			header = append(header, strings.TrimPrefix(line, " "))
 		}
 	}
 	if len(header) > 0 {
 		header = header[1:]
 	}
-	return header, all[first+1 : last]
+	return header, all[first+1 : last], utf8.RuneCountInString(strings.TrimSpace(all[first]))
+}
+
+// cells is an upper bound of the columns s takes.
+func cells(s string) (n int) {
+	for _, r := range s {
+		n++
+		if r >= 0x1100 {
+			n++
+		}
+	}
+	return n
+}
+
+// showsCommand reports whether the block is the command, space for space, one
+// row a line. A command of several lines, or a wrapped one, is drawn behind a
+// bar. Tabs, space ending a line and rows that may be a wrap cannot be told from
+// other commands.
+func showsCommand(body []string, width int, command string) bool {
+	want := strings.Split(command, "\n")
+	if len(body) != len(want) || strings.Contains(command, "\t") {
+		return false
+	}
+	for i, line := range want {
+		if line != strings.TrimRight(line, " \r") {
+			return false
+		}
+		if len(want) == 1 {
+			return body[0] == " "+line
+		}
+		bar := " │"
+		if line != "" {
+			bar += " " + line
+		}
+		if body[i] != bar {
+			return false
+		}
+		// The next line's first word would not have fit after this one.
+		if i+1 < len(want) {
+			next, _, _ := strings.Cut(strings.TrimLeft(want[i+1], " "), " ")
+			if cells(line)+1+cells(next) > width-8 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // shows reports whether a dialog is about the call: what it shows of the input
@@ -367,33 +414,25 @@ func shows(s screen, c *call, cwd string) bool {
 		URL      string `json:"url"`
 	}
 	_ = json.Unmarshal(c.Input, &in)
-	header, body := dialogContext(s)
+	header, body, width := dialogContext(s)
 	switch {
 	case in.Command != "":
-		// Several lines are drawn behind a bar.
-		if strings.Contains(in.Command, "\n") {
-			body = slices.Clone(body)
-			for i := range body {
-				body[i] = strings.TrimPrefix(strings.TrimSpace(body[i]), "│")
-			}
-		}
-		return squash(strings.Join(body, "")) == squash(in.Command)
+		return showsCommand(body, width, in.Command)
 	case in.FilePath != "":
-		if squash(strings.Join(body, "")) == squash("Read("+in.FilePath+")") {
+		if len(body) == 1 && body[0] == " Read("+in.FilePath+")" {
 			return true
 		}
 		// An edit names the file under its title, from the run's folder.
-		shown := strings.Join(header, "")
-		if shown == "" {
+		if len(header) != 1 {
 			return false
 		}
+		shown := header[0]
 		if !filepath.IsAbs(shown) {
 			shown = filepath.Join(cwd, shown)
 		}
-		return squash(shown) == squash(in.FilePath)
+		return shown == in.FilePath
 	case in.URL != "":
-		text := squash(strings.Join(body, ""))
-		return text == squash("url:"+in.URL) || strings.HasPrefix(text, squash("url:"+in.URL)+"prompt:")
+		return len(body) > 0 && body[0] == " url: "+in.URL && (len(body) == 1 || strings.HasPrefix(body[1], " prompt:"))
 	case in.Path != "":
 		return false
 	}
@@ -712,6 +751,14 @@ type block struct {
 	IsError   bool            `json:"is_error"`
 }
 
+// output is a tool result's content as text.
+func (b block) output() (out string) {
+	if json.Unmarshal(b.Content, &out) != nil {
+		out = string(b.Content)
+	}
+	return out
+}
+
 func (o *observation) transcript(hooks []hookFile) error {
 	path := o.a.transcriptPath(o.run, hooks)
 	if path == "" {
@@ -790,10 +837,7 @@ func (o *observation) entry(e entry, sent []json.RawMessage) {
 				o.emit("call:"+b.ID, "tool_call", map[string]any{"id": b.ID, "name": b.Name, "input": b.Input})
 			}
 		case "tool_result":
-			var output string
-			if json.Unmarshal(b.Content, &output) != nil {
-				output = string(b.Content)
-			}
+			output := b.output()
 			c := o.st.find(b.ToolUseID)
 			if c == nil || c.Name != askTool && c.Name != planTool {
 				var content any = output
@@ -876,6 +920,9 @@ func (o *observation) closeCalls(outcome string) {
 	o.st.Calls = nil
 }
 
+// rejection is the result Claude Code records for a call the user refused.
+const rejection = "User rejected tool use"
+
 // finished resolves the request of a call that now has a result.
 func (o *observation) finished(id string, result json.RawMessage, failed bool, output string) {
 	c := o.st.find(id)
@@ -887,11 +934,11 @@ func (o *observation) finished(id string, result json.RawMessage, failed bool, o
 	o.st.Calls = slices.DeleteFunc(o.st.Calls, func(x *call) bool { return x == c })
 	var reason string
 	_ = json.Unmarshal(result, &reason)
-	rejected := reason == "User rejected tool use"
+	rejected := reason == rejection
 	payload := map[string]any{"id": id}
 	switch {
 	case c.Name == askTool:
-		o.answered(c, payload, result, rejected, failed, output)
+		o.a.answered(o.run, c, payload, result, rejected, failed, output)
 	case c.Name == planTool:
 		payload["outcome"] = "approved"
 		if failed {

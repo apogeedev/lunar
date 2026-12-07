@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"lunar/internal/launch"
+	"lunar/internal/runs"
 )
 
 // Claude Code records each answer as one string per question. A multiple choice
@@ -100,7 +101,7 @@ func reply(q question, s string) launch.Reply {
 
 // answered fills in the resolution of a question from its result, checked
 // against what Lunar sent, if it sent anything.
-func (o *observation) answered(c *call, payload map[string]any, result json.RawMessage, rejected, failed bool, output string) {
+func (a *Adapter) answered(run runs.Run, c *call, payload map[string]any, result json.RawMessage, rejected, failed bool, output string) {
 	if rejected {
 		payload["outcome"] = "declined"
 		return
@@ -117,7 +118,7 @@ func (o *observation) answered(c *call, payload map[string]any, result json.RawM
 		return
 	}
 	all := questions(c.Input)
-	expected := o.a.expected(o.run, c.ID)
+	expected := a.expected(run, c.ID)
 	answers := []launch.Reply{}
 	mismatch := false
 	// Each question has its answer, and nothing else is answered.

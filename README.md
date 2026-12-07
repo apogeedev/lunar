@@ -87,7 +87,9 @@ does not recognize. Before using YOLO the first time, run
 `claude --dangerously-skip-permissions` once in a terminal and accept its
 warning, which Lunar leaves to you. Claude Code offers no custom answer to a
 question that shows previews. Answer a permission in the terminal when its
-dialog is too tall for the pane, or could be for more than one tool call.
+dialog is too tall for the pane, or could be for more than one tool call, or
+wraps a long command or path, or the command holds tabs or lines ending in
+space.
 
 For an isolated run, name another data root:
 
