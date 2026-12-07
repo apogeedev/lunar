@@ -76,3 +76,60 @@ func TestActivity(t *testing.T) {
 	run.Disconnected = true
 	want(ActivityDisconnected, false, false)
 }
+
+// A status landing during a read must not fail it or mix two stretches.
+func TestActivityDuringStatusChanges(t *testing.T) {
+	ctx := context.Background()
+	m, err := Open(ctx, t.TempDir(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	run, _, err := m.store.reserve(ctx, Spec{CardID: "c", Cwd: filepath.Clean("/"), Runtime: "fixture"}, "", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.State = Ready
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		// Only working reports are stalled, so a mix of two states shows.
+		for i := 0; i < 1000; i++ {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			payload := `{"state":"working","stalled":true}`
+			if i%2 == 1 {
+				payload = `{"state":"idle"}`
+			}
+			if _, _, err := m.Append(ctx, run.ID, fmt.Sprint(i), EventStatus, json.RawMessage(payload)); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	defer func() {
+		close(stop)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	seen := map[string]int{}
+	for i := 0; i < 1000; i++ {
+		got, err := m.Activity(ctx, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		working := got.State == ActivityWorking
+		if !working && got.State != ActivityIdle || (got.Since != nil) != working || got.Stalled != working {
+			t.Fatalf("incoherent activity: %+v", got)
+		}
+		seen[got.State]++
+	}
+	if seen[ActivityWorking] == 0 || seen[ActivityIdle] == 0 {
+		t.Errorf("did not read through a transition: %v", seen)
+	}
+}

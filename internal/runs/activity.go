@@ -77,24 +77,24 @@ func (m *Manager) Activity(ctx context.Context, run Run) (Activity, error) {
 	if run.State != Ready {
 		return Activity{State: ActivityStarting}, nil
 	}
+	// One statement, so a report arriving meanwhile cannot come between the
+	// latest status and the start of its stretch.
 	var working, stalled bool
+	var since sql.NullInt64
 	err = m.store.db.QueryRowContext(ctx, `SELECT
-		COALESCE(json_extract(payload, '$.state') = 'working', 0), COALESCE(json_extract(payload, '$.stalled'), 0)
-		FROM events WHERE run_id = ? AND kind = ? ORDER BY seq DESC LIMIT 1`, run.ID, EventStatus).Scan(&working, &stalled)
+		COALESCE(json_extract(payload, '$.state') = 'working', 0), COALESCE(json_extract(payload, '$.stalled'), 0),
+		(SELECT created_at FROM events WHERE run_id = ?1 AND kind = ?2 AND seq >
+			COALESCE((SELECT MAX(seq) FROM events WHERE run_id = ?1 AND kind = ?2
+				AND json_extract(payload, '$.state') IS NOT 'working'), 0)
+			ORDER BY seq LIMIT 1)
+		FROM events WHERE run_id = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT 1`,
+		run.ID, EventStatus).Scan(&working, &stalled, &since)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && !working {
 		return Activity{State: ActivityIdle}, nil
 	}
 	if err != nil {
 		return Activity{}, fmt.Errorf("read activity: %w", err)
 	}
-	var since int64
-	err = m.store.db.QueryRowContext(ctx, `SELECT created_at FROM events WHERE run_id = ?1 AND kind = ?2 AND seq >
-		COALESCE((SELECT MAX(seq) FROM events WHERE run_id = ?1 AND kind = ?2
-			AND json_extract(payload, '$.state') IS NOT 'working'), 0)
-		ORDER BY seq LIMIT 1`, run.ID, EventStatus).Scan(&since)
-	if err != nil {
-		return Activity{}, fmt.Errorf("read activity: %w", err)
-	}
-	t := time.UnixMilli(since).UTC()
+	t := time.UnixMilli(since.Int64).UTC()
 	return Activity{State: ActivityWorking, Since: &t, Stalled: stalled}, nil
 }
