@@ -644,8 +644,11 @@ function showLoadError() {
 // A pointer that is down may be about to click or drag a card.
 let pointerHeld = false;
 
+// Space held on a button clicks it on release, so the button must survive.
+let spaceHeld = false;
+
 // Whether redrawing now would disturb something the user is in the middle of.
-const engaged = () => pending > 0 || openingCard || pointerHeld || dragged !== null ||
+const engaged = () => pending > 0 || openingCard || pointerHeld || spaceHeld || dragged !== null ||
   document.querySelector("dialog[open], .add-project form") !== null;
 
 // The control of the board that has focus, as a way to find it again.
@@ -661,8 +664,9 @@ function boardFocus() {
       if (card) return (node.matches(".archive") && card.closest(".card").querySelector(".archive")) || card;
     }
     const lane = slug === undefined ? null : laneElement(slug);
-    if (node.matches(".delete-project")) return lane?.querySelector(".delete-project");
-    return lane?.querySelector(".new-card-button") ?? document.querySelector(".add-project button");
+    // A lane that was deleted, or gained cards, no longer has the same control.
+    return (node.matches(".delete-project") && lane?.querySelector(".delete-project")) ||
+      lane?.querySelector(".new-card-button") || document.querySelector(".add-project button");
   };
 }
 
@@ -699,11 +703,11 @@ async function revalidate() {
   revalidating = true;
   do {
     revalidateAgain = false;
-    if (engaged()) break;
+    if (document.visibilityState !== "visible" || engaged()) break;
     const seen = started;
     try {
       const data = await loadBoard();
-      if (seen === started && !engaged()) applyOutsideChange(data);
+      if (document.visibilityState === "visible" && seen === started && !engaged()) applyOutsideChange(data);
     } catch (error) {
       // The board on screen stays, and the next read tries again.
       console.warn(error);
@@ -721,7 +725,10 @@ document.addEventListener("pointerdown", () => {
 for (const type of ["pointerup", "pointercancel", "contextmenu"]) {
   document.addEventListener(type, () => { pointerHeld = false; }, true);
 }
-window.addEventListener("blur", () => { pointerHeld = false; });
+document.addEventListener("keydown", (event) => { if (event.key === " ") spaceHeld = true; }, true);
+document.addEventListener("keyup", (event) => { if (event.key === " ") spaceHeld = false; }, true);
+// A release outside the window is never reported.
+window.addEventListener("blur", () => { pointerHeld = spaceHeld = false; });
 // Returning to the tab or the window reads at once.
 document.addEventListener("visibilitychange", revalidate);
 window.addEventListener("focus", revalidate);

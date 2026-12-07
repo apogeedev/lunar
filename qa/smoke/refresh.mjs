@@ -21,8 +21,8 @@ const bdd = (...args) => execFileSync("bdd", ["--actor", "smoke", ...args], { en
 let server, browser;
 try {
   server = await startLunar(data, { PATH: "", HOME: data });
-  const api = async (path, body) => {
-    const response = await fetch(server.url + path, body && { method: "POST", body: JSON.stringify(body) });
+  const api = async (path, body, method = body && "POST") => {
+    const response = await fetch(server.url + path, { method, body: body && JSON.stringify(body) });
     if (!response.ok) throw new Error(`${path}: ${response.status}`);
     return response.status === 204 ? null : response.json();
   };
@@ -52,6 +52,16 @@ try {
   await card(first).waitFor();
   await page.evaluate(() => { window.notReloaded = true; });
 
+  // Holds the next background read, already answered with the board as it is
+  // now, and returns a function that delivers it.
+  const holdRead = async () => {
+    let held;
+    const caught = new Promise((done) => { held = done; });
+    await page.route("**/api/board", async (route) => held({ route, response: await route.fetch() }), { times: 1 });
+    const { route, response } = await caught;
+    return () => route.fulfill({ response });
+  };
+
   step("An outside move appears");
   await card(first).focus();
   await page.locator("#board").evaluate((n) => n.scrollTo(60, 20));
@@ -80,6 +90,21 @@ try {
   check("a hidden page does not read", reads === 0, `${reads} reads`);
   await visibility("visible");
   check("returning reads at once", await arrives(first, "In review", 2000));
+
+  step("Hiding the tab during a read");
+  bdd("update", first, "--status", "in_progress");
+  let deliver = await holdRead();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await visibility("hidden");
+  reads = 0;
+  await deliver();
+  await sleep(500);
+  check("the queued read is not sent", reads === 0, `${reads} reads`);
+  check("the response is not applied", (await inColumn(first, "In review").count()) === 1);
+  await visibility("visible");
+  check("returning catches up", await arrives(first, "In progress", 2000));
+  bdd("update", first, "--status", "awaiting_review");
+  await arrives(first, "In review");
 
   step("An open dialog and an open editor are left alone");
   await card(second).click();
@@ -114,16 +139,6 @@ try {
   check("the drop still moves the card", await arrives(second, "In progress"));
   check("and the outside change arrives", await arrives(first, "In progress"));
 
-  // Holds the next background read, already answered with the board as it is
-  // now, and returns a function that delivers it.
-  const holdRead = async () => {
-    let held;
-    const caught = new Promise((done) => { held = done; });
-    await page.route("**/api/board", async (route) => held({ route, response: await route.fetch() }), { times: 1 });
-    const { route, response } = await caught;
-    return () => route.fulfill({ response });
-  };
-
   step("A delayed older response cannot undo a move");
   let release = await holdRead();
   await card(second).click();
@@ -149,6 +164,25 @@ try {
   bdd("label", "add", first, "archived");
   check("card leaves the board", await until(async () => (await card(first).count()) === 0, WITHIN));
   check("focus stays in its lane", await focused(cell("Draft").getByRole("button", { name: "+ new card" })));
+  step("A held Space still activates its button");
+  const newCard = cell("Draft").getByRole("button", { name: "+ new card" });
+  await newCard.focus();
+  await api("/api/projects", { name: "Beacon" });
+  deliver = await holdRead();
+  await page.keyboard.down("Space");
+  await deliver();
+  await sleep(500);
+  await page.keyboard.up("Space");
+  check("the new-card dialog opens", await page.locator("dialog[open]").waitFor({ timeout: 2000 }).then(() => true, () => false));
+  await page.keyboard.press("Escape");
+  const beacon = page.locator('.lane[data-slug="beacon"]');
+  check("the outside project then arrives", await beacon.waitFor({ timeout: WITHIN }).then(() => true, () => false));
+
+  step("Focus survives an outside project deletion");
+  await beacon.locator(".delete-project").focus();
+  await api("/api/projects/beacon", undefined, "DELETE");
+  await beacon.waitFor({ state: "detached", timeout: WITHIN });
+  check("focus moves to add project", await focused(page.getByRole("button", { name: "+ add project" })));
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await browser?.close();
