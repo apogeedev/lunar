@@ -2,6 +2,7 @@ package launch
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -823,4 +824,90 @@ func TestRequestReplacedBetweenTicks(t *testing.T) {
 	if v := f.view(run.ID); v.Queue.ID != "a" || v.Request.ID != last || f.adapter.responses != 0 || !slices.Equal(f.inputs(), before) {
 		t.Fatalf("queue %+v, request %+v, inputs %q", v.Queue, v.Request, f.inputs())
 	}
+}
+
+// A request stays answered however often the runtime renames it, unless the
+// answer certainly was not sent.
+func TestRenamedRequestIsAnsweredOnce(t *testing.T) {
+	for name, failure := range map[string]error{"unconfirmed": nil, "not sent": runs.ErrNotSent} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, "none")
+			ctx := context.Background()
+			run := f.launch()
+			f.until(run.ID, "delivered", delivered)
+			ask := func(id, replaces string) {
+				request := map[string]string{"id": id, "type": "permission"}
+				if replaces != "" {
+					request["replaces"] = replaces
+				}
+				record(f.adapter.dir, runs.EventRequest, request, "")
+				f.until(run.ID, "pending "+id, func(v View) bool { return v.Request != nil && v.Request.ID == id })
+			}
+			ask("a", "")
+			f.adapter.respond = failure
+			if err := f.c.Respond(ctx, run.ID, "a", Answer{}); !errors.Is(err, failure) {
+				t.Fatal(err)
+			}
+			ask("b", "a")
+			if failure == nil {
+				if err := f.c.Respond(ctx, run.ID, "b", Answer{}); !errors.Is(err, ErrUnconfirmed) {
+					t.Fatalf("reply to b: %v", err)
+				}
+			}
+			ask("c", "b")
+			f.restart()
+			f.adapter.respond = nil
+			want, answer, responses := ErrUnconfirmed, runs.Sending, 1
+			if failure != nil {
+				want, answer, responses = nil, runs.Failed, 2
+			}
+			if v := f.view(run.ID); v.Request.Answer != answer {
+				t.Errorf("shown as %+v", v.Request)
+			}
+			if err := f.c.Respond(ctx, run.ID, "c", Answer{}); !errors.Is(err, want) || f.adapter.responses != responses {
+				t.Fatalf("reply to c: %v, %d responses", err, f.adapter.responses)
+			}
+			if v := f.view(run.ID); v.Request.Answer != runs.Sending {
+				t.Fatalf("after replying: %+v", v.Request)
+			}
+		})
+	}
+}
+
+// An acknowledgment that is only half stored must not release the queue on an
+// idle report from before it.
+func TestFailedAcknowledgmentWriteHoldsTheQueue(t *testing.T) {
+	f := newFixture(t, "noack")
+	ctx := context.Background()
+	run := f.launch()
+	f.until(run.ID, "sent", func(v View) bool { return v.Kickoff.State == runs.Sending })
+	if err := f.c.Send(ctx, run.ID, Input{ID: "a", Text: "next"}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(f.root, "runs", "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec := func(query string) {
+		t.Helper()
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE TRIGGER broken BEFORE UPDATE OF accepted_seq ON interactions BEGIN SELECT RAISE(ABORT, 'broken'); END`)
+	f.idle(run.ID)
+	record(f.adapter.dir, "message", map[string]string{"id": "k", "role": "user"}, f.view(run.ID).Kickoff.Wire)
+	if err := f.c.Step(ctx, run.ID); err == nil {
+		t.Fatal("the write did not fail")
+	}
+	exec(`DROP TRIGGER broken`)
+	f.restart()
+	f.until(run.ID, "delivered", delivered)
+	f.settle()
+	if got := f.pastes(); len(got) != 1 {
+		t.Fatalf("pastes = %q", got)
+	}
+	f.idle(run.ID)
+	f.until(run.ID, "sent the follow-up", func(v View) bool { return v.Queue.State == runs.Sending })
 }

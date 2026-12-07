@@ -266,15 +266,27 @@ func (m *Manager) SettleInput(ctx context.Context, runID, id string, state Deliv
 }
 
 // Accept records that event seq shows the runtime received wire: the input sent
-// before it with that text is delivered, even one given up on as unknown.
+// before it with that text is delivered, even one given up on as unknown. Both
+// are stored or neither is, so the queue never sees one without the other.
 func (m *Manager) Accept(ctx context.Context, runID, wire string, seq int64) error {
-	ok, err := m.store.change(ctx, `UPDATE inputs SET state = ?, error = '' WHERE run_id = ? AND wire = ?
+	tx, err := m.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("accept input: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE inputs SET state = ?, error = '' WHERE run_id = ? AND wire = ?
 		AND state IN (?, ?) AND after_seq < ?`, Delivered, runID, wire, Sending, Unknown, seq)
-	if err != nil || !ok {
+	if err != nil {
+		return fmt.Errorf("accept input: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return err
 	}
-	_, err = m.store.change(ctx, `UPDATE interactions SET accepted_seq = MAX(accepted_seq, ?) WHERE run_id = ?`, seq, runID)
-	return err
+	if _, err := tx.ExecContext(ctx, `UPDATE interactions SET accepted_seq = MAX(accepted_seq, ?) WHERE run_id = ?`,
+		seq, runID); err != nil {
+		return fmt.Errorf("accept input: %w", err)
+	}
+	return tx.Commit()
 }
 
 // IdleSince reports whether the runtime has reported idle after event seq.
@@ -286,11 +298,23 @@ func (m *Manager) IdleSince(ctx context.Context, runID string, seq int64) (bool,
 	return idle, err
 }
 
-// ClaimAnswer reserves the one delivery of an answer to a request. A request
-// whose earlier answer certainly failed can be claimed again.
+// renamed lists, as "chain", every id of the request ?2 of run ?1: those linked
+// to it through "replaces" in either direction, however long the chain.
+const renamed = `WITH RECURSIVE
+	pair(a, b) AS MATERIALIZED (
+		SELECT json_extract(payload, '$.id'), json_extract(payload, '$.replaces') FROM events
+		WHERE run_id = ?1 AND kind = '` + EventRequest + `' AND json_extract(payload, '$.replaces') IS NOT NULL),
+	link(a, b) AS MATERIALIZED (SELECT a, b FROM pair UNION ALL SELECT b, a FROM pair),
+	chain(id) AS (SELECT ?2 UNION SELECT link.b FROM chain JOIN link ON link.a = chain.id)
+`
+
+// ClaimAnswer reserves the one delivery of an answer to a request, under any of
+// its ids. A request whose earlier answers certainly failed can be claimed again.
 func (m *Manager) ClaimAnswer(ctx context.Context, runID, requestID string) (bool, error) {
-	return m.store.change(ctx, `INSERT INTO answers (run_id, request_id, state) VALUES (?, ?, ?)
-		ON CONFLICT DO UPDATE SET state = excluded.state, error = '' WHERE answers.state = ?`,
+	return m.store.change(ctx, renamed+`INSERT INTO answers (run_id, request_id, state)
+		SELECT ?1, ?2, ?3 WHERE NOT EXISTS(SELECT 1 FROM answers
+			WHERE run_id = ?1 AND request_id IN (SELECT id FROM chain) AND state <> ?4)
+		ON CONFLICT DO UPDATE SET state = excluded.state, error = ''`,
 		runID, requestID, Sending, Failed)
 }
 
@@ -301,11 +325,13 @@ func (m *Manager) SettleAnswer(ctx context.Context, runID, requestID string, sta
 	return err
 }
 
-// Answer returns how an answer to a request went, or "" if none was given.
+// Answer returns how answering a request has gone, under any of its ids, or ""
+// if no answer was given. One that may have arrived outweighs any that failed.
 // Success is not recorded here: it is the runtime's resolved event.
 func (m *Manager) Answer(ctx context.Context, runID, requestID string) (state Delivery, reason string, err error) {
-	err = m.store.db.QueryRowContext(ctx, `SELECT state, error FROM answers WHERE run_id = ? AND request_id = ?`,
-		runID, requestID).Scan(&state, &reason)
+	err = m.store.db.QueryRowContext(ctx, renamed+`SELECT state, error FROM answers
+		WHERE run_id = ?1 AND request_id IN (SELECT id FROM chain)
+		ORDER BY state = ?3, rowid DESC LIMIT 1`, runID, requestID, Failed).Scan(&state, &reason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", nil
 	}

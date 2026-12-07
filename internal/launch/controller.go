@@ -700,16 +700,6 @@ func (c *Controller) Respond(ctx context.Context, runID, requestID string, a Ans
 	if err != nil {
 		return err
 	}
-	// A request renamed by the runtime is still the one already answered.
-	if old := requestIDs(pending.Payload).Replaces; old != "" {
-		state, _, err := c.runs.Answer(ctx, runID, old)
-		if err != nil {
-			return err
-		}
-		if state == runs.Sending || state == runs.Unknown {
-			return ErrUnconfirmed
-		}
-	}
 	term, err := c.runs.Terminal(ctx, runID)
 	if err != nil {
 		return err
