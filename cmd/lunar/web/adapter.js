@@ -66,9 +66,9 @@ export async function archiveCard(id) {
 // `key` is the model's identity and `name` only its label, so two models that
 // share a label stay distinct. Claude's catalog comes with the row; Codex's and
 // OpenCode's come from their own read-only endpoints. A catalog that cannot be
-// read is a model timeout, which never affects sign-in. A session the server
-// still refuses after renewal fails the whole check instead: it says nothing
-// about any provider.
+// read is a model timeout, which never affects sign-in. A session token that
+// cannot be obtained, or is still refused after renewal, fails the whole check
+// instead: it says nothing about any provider.
 //
 // OpenCode's aggregate credential list cannot tell a signed-in provider from
 // the free fallback, so its sign-in state comes from the provider-aware check.
@@ -145,7 +145,7 @@ async function loadDetails(row) {
     }));
     return { auth: { state: "signed_in" }, models: { state: "listed", groups } };
   } catch (error) {
-    if (staleSession(error)) throw error;
+    if (sessionFailure(error)) throw error;
     // A failed or timed-out inspection is not "signed out", and never counts
     // as signed in.
     console.error(error);
@@ -167,7 +167,7 @@ async function loadModels(row) {
       return { state: "listed", groups: [{ provider: "", models: models.map((m) => modelItem(m.id, m.name)) }] };
     }
   } catch (error) {
-    if (staleSession(error)) throw error;
+    if (sessionFailure(error)) throw error;
     console.error(error);
     return { state: "timeout", groups: [] };
   }
@@ -178,11 +178,15 @@ async function loadModels(row) {
 // get. A restarted Lunar refuses the old one with no_session, before doing
 // anything else with the request.
 const staleSession = (error) => error.status === 403 && error.code === "no_session";
+// Either way the request never reached a provider.
+const sessionFailure = (error) => error.noToken || staleSession(error);
 let sessionToken = null; // promise of the token, shared by every caller
 
 function currentToken() {
   if (!sessionToken) {
-    const pending = request("/api/session").then(async (response) => (await response.json()).token);
+    const pending = request("/api/session")
+      .then(async (response) => (await response.json()).token)
+      .catch((error) => { throw Object.assign(error, { noToken: true }); });
     pending.catch(() => { if (sessionToken === pending) sessionToken = null; });
     sessionToken = pending;
   }
@@ -195,7 +199,7 @@ const withToken = (path, options, token) =>
 // On no_session only, renews the token and sends the request once more: the
 // refused one had no effect. Any other failure is left to the caller, so
 // nothing is repeated when its outcome is unknown. `onToken` is told the token
-// of each send.
+// just before each send, and may throw to stop it.
 async function session(path, options = {}, onToken) {
   for (let renewed = false; ; renewed = true) {
     const pending = currentToken();
@@ -289,7 +293,11 @@ async function login(id, { action, onEvent } = {}) {
     let status;
     try {
       const path = `/api/onboarding/${encodeURIComponent(id)}/start`;
-      status = await (await post(path, { action }, (token) => { attempt.token = token; })).json();
+      status = await (await post(path, { action }, (token) => {
+        // A Cancel during token renewal must not start a flow afterwards.
+        if (attempt.cancelled) throw cancelled();
+        attempt.token = token;
+      })).json();
     } catch (error) {
       if (attempt.cancelled) throw cancelled();
       throw error;

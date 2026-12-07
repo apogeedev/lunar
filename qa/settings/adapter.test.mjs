@@ -269,7 +269,11 @@ async function restartable(handle) {
   globalThis.window = { open() {} };
   globalThis.fetch = async (path, options = {}) => {
     const body = (value, status = 200) => ({ ok: status < 400, status, json: async () => value });
-    if (path === "/api/session") { lunar.sessions++; return body({ token: `t${lunar.generation}` }); }
+    if (path === "/api/session") {
+      lunar.sessions++;
+      await lunar.onSession?.();
+      return body({ token: `t${lunar.generation}` });
+    }
     if (path === "/api/runtimes") {
       return body({ runtimes: ["codex", "opencode"].map((id) => ({
         id, name: id,
@@ -364,4 +368,34 @@ test("cancelling a sign-in of the old process releases it at once", async () => 
   await runtimeActions.cancelLogin("claude");
   assert.equal(await ended, "cancelled");
   assert.deepEqual(lunar.sent("/cancel").map((c) => c.ok), [false]);
+});
+
+test("a failed renewal fails the check, not the providers, and a later check recovers", async () => {
+  const lunar = await restartable(catalogs);
+  const { loadRuntimes } = lunar.adapter;
+  await loadRuntimes();
+  lunar.restart();
+  lunar.onSession = () => { throw new TypeError("fetch failed"); };
+  await assert.rejects(loadRuntimes({ refresh: true }), /fetch failed/);
+  await tick(20);
+  lunar.onSession = null;
+  assert.deepEqual(states(await loadRuntimes({ refresh: true })), READY);
+});
+
+test("a sign-in cancelled during renewal never starts on the new process", async () => {
+  const lunar = await restartable((path, body) => path.endsWith("/update") ? body({ state: "updated" }) : signIn(path, body));
+  const { runtimeActions } = lunar.adapter;
+  await runtimeActions.update("claude"); // warms the token
+  lunar.restart();
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  lunar.onSession = () => held;
+  const ended = runtimeActions.login("claude", { action: "claude.console" }).then(() => "done", (e) => e.code);
+  await tick(20);
+  const cancelled = runtimeActions.cancelLogin("claude");
+  release();
+  await cancelled;
+  assert.equal(await ended, "cancelled");
+  assert.deepEqual(lunar.sent("/start").map((c) => c.ok), [false]);
+  assert.equal(lunar.sent("/cancel").length, 0);
 });
