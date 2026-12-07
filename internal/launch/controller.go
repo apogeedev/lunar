@@ -144,14 +144,10 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 	spec := runs.Spec{CardID: card.ID, Cwd: prepared.Dir, Runtime: req.Runtime, Model: req.Model,
 		Effort: req.Effort, Mode: string(prepared.PermissionMode)}
 	system := kickoff(card)
-	run, err := c.runs.Start(ctx, spec, req.Key, func(run runs.Run) (runs.Command, error) {
-		// Recorded before anything is spawned, so a restart finds it.
+	first := runs.Kickstart{FolderID: req.FolderID,
+		Input: runs.Input{Text: prompt, Wire: adapter.FirstTurn(system, prompt)}}
+	run, err := c.runs.StartWithKickoff(ctx, spec, req.Key, first, func(run runs.Run) (runs.Command, error) {
 		ctx := context.WithoutCancel(ctx)
-		err := c.runs.Begin(ctx, run.ID, req.FolderID,
-			runs.Input{Text: prompt, Wire: adapter.FirstTurn(system, prompt)})
-		if err != nil {
-			return runs.Command{}, err
-		}
 		command, err := adapter.Command(ctx, Start{Run: run, System: system})
 		command.Env = append(command.Env, "BDD_WORKSPACE="+c.opts.Workspace)
 		return command, err
@@ -171,10 +167,6 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 
 func (c *Controller) sameLaunch(ctx context.Context, run runs.Run, req Request, prompt string) error {
 	state, err := c.runs.Interaction(ctx, run.ID)
-	// Lunar stopped between reserving and recording; that run started nothing.
-	if errors.Is(err, runs.ErrNotFound) {
-		return nil
-	}
 	if err != nil {
 		return err
 	}
@@ -344,15 +336,9 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 		if err != nil || activity.State != runs.ActivityIdle {
 			return err
 		}
-		// After a turn was accepted, wait for it to be reported over.
-		state, err := c.runs.Interaction(ctx, run.ID)
-		if err != nil {
+		// After anything was written, wait for that turn to be reported over.
+		if over, err := c.runs.TurnOver(ctx, run.ID); err != nil || !over {
 			return err
-		}
-		if state.AcceptedSeq > 0 {
-			if idle, err := c.runs.IdleSince(ctx, run.ID, state.AcceptedSeq); err != nil || !idle {
-				return err
-			}
 		}
 	}
 	if ok, err := c.runs.ClaimInput(ctx, run.ID, next.ID); err != nil || !ok {

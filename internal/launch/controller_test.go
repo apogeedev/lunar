@@ -945,6 +945,7 @@ func TestLateAcknowledgmentDoesNotDeliverAnotherSend(t *testing.T) {
 	}
 	f.ack = time.Minute
 	f.restart()
+	f.idle(run.ID)
 	send("b", "a")
 	f.until(run.ID, "sent b", queued(runs.Sending))
 	acknowledge("late", "again")
@@ -1007,5 +1008,85 @@ func TestConcurrentRetries(t *testing.T) {
 				t.Fatalf("runs %q and %q, errors %v", got[0].ID, got[1].ID, errs)
 			}
 		})
+	}
+}
+
+// A retry arriving while the first launch is still being prepared, before or
+// after its reservation, cannot succeed with a prompt that is then discarded.
+func TestRetryDuringLaunch(t *testing.T) {
+	for _, at := range []string{"first turn", "command"} {
+		t.Run(at, func(t *testing.T) {
+			f := newFixture(t, "none")
+			ctx := context.Background()
+			reached, release := make(chan struct{}), make(chan struct{})
+			f.adapter.gateAt, f.adapter.gate = at, func() {
+				close(reached)
+				<-release
+			}
+			var first, other runs.Run
+			var firstErr, otherErr error
+			var wg, retry sync.WaitGroup
+			wg.Go(func() { first, firstErr = f.c.Launch(ctx, f.request("k1")) })
+			<-reached
+			changed := f.request("k1")
+			changed.Prompt = "something else"
+			retry.Go(func() { other, otherErr = f.c.Launch(ctx, changed) })
+			// Before the reservation the retry waits for nothing and wins.
+			if at == "first turn" {
+				retry.Wait()
+			}
+			time.Sleep(100 * time.Millisecond)
+			close(release)
+			wg.Wait()
+			retry.Wait()
+			won, lost, prompt := first, otherErr, "please look"
+			if at == "first turn" {
+				won, lost, prompt = other, firstErr, changed.Prompt
+			}
+			if !errors.Is(lost, runs.ErrConflict) || errors.Join(firstErr, otherErr).Error() != lost.Error() {
+				t.Fatalf("errors = %v and %v", firstErr, otherErr)
+			}
+			if v := f.view(won.ID); v.Kickoff.Text != prompt {
+				t.Fatalf("kickoff = %q", v.Kickoff.Text)
+			}
+		})
+	}
+}
+
+// A send that may have arrived may have started a turn, so dismissing it does
+// not make an earlier idle report good again.
+func TestDismissedSendNeedsAFreshIdle(t *testing.T) {
+	f := newFixture(t, "noack")
+	ctx := context.Background()
+	f.ack = 300 * time.Millisecond
+	f.restart()
+	run := f.launch()
+	f.until(run.ID, "sent", func(v View) bool { return v.Kickoff.State != runs.Queued })
+	appendLine(filepath.Join(f.adapter.dir, "record"), fakeRecord{Key: "ack", Kind: "message",
+		Payload: json.RawMessage(`{"id":"ack","role":"user"}`), Accepts: f.view(run.ID).Kickoff.Wire})
+	f.idle(run.ID)
+	f.until(run.ID, "delivered", delivered)
+	if err := f.c.Send(ctx, run.ID, Input{ID: "a", Text: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	f.until(run.ID, "gave up on a", func(v View) bool { return v.Queue.State == runs.Unknown })
+	if _, err := f.c.Cancel(ctx, run.ID, "a"); err != nil {
+		t.Fatal(err)
+	}
+	f.restart()
+	if err := f.c.Send(ctx, run.ID, Input{ID: "b", Replaces: "a", Text: "second"}); err != nil {
+		t.Fatal(err)
+	}
+	f.settle()
+	if v := f.view(run.ID); v.Queue.State != runs.Queued || len(f.pastes()) != 2 {
+		t.Fatalf("before a fresh idle: %+v, pastes %q", v.Queue, f.pastes())
+	}
+	f.idle(run.ID)
+	f.until(run.ID, "sent b", func(v View) bool { return v.Queue.State != runs.Queued })
+	f.restart()
+	f.idle(run.ID)
+	f.settle()
+	if got := f.pastes(); len(got) != 3 || got[2] != "second" {
+		t.Fatalf("pastes = %q", got)
 	}
 }

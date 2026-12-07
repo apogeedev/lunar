@@ -15,7 +15,7 @@ func TestActivity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	run, _, err := m.store.reserve(ctx, Spec{CardID: "c", Cwd: filepath.Clean("/"), Runtime: "fixture"}, "", "s")
+	run, _, err := m.store.reserve(ctx, Spec{CardID: "c", Cwd: filepath.Clean("/"), Runtime: "fixture"}, "", "s", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestActivityDuringStatusChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	run, _, err := m.store.reserve(ctx, Spec{CardID: "c", Cwd: filepath.Clean("/"), Runtime: "fixture"}, "", "s")
+	run, _, err := m.store.reserve(ctx, Spec{CardID: "c", Cwd: filepath.Clean("/"), Runtime: "fixture"}, "", "s", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

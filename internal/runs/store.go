@@ -200,8 +200,9 @@ func (s *store) runs(ctx context.Context, where string, args ...any) ([]Run, err
 
 // reserve inserts a Reserved run. A repeated request key returns the run it
 // first made, with created false; a card with a live run returns that run and
-// ErrCardBusy.
-func (s *store) reserve(ctx context.Context, spec Spec, key, socket string) (run Run, created bool, err error) {
+// ErrCardBusy. A kickoff is stored with a new run or not at all, so whoever finds
+// the run also finds what it was asked.
+func (s *store) reserve(ctx context.Context, spec Spec, key, socket string, kickoff *Kickstart) (run Run, created bool, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Run{}, false, fmt.Errorf("reserve run: %w", err)
@@ -241,6 +242,11 @@ func (s *store) reserve(ctx context.Context, spec Spec, key, socket string) (run
 		run.State, socket, run.CreatedAt.UnixMilli())
 	if err != nil {
 		return Run{}, false, fmt.Errorf("reserve run: %w", err)
+	}
+	if kickoff != nil {
+		if err := kickoff.record(ctx, tx, run.ID); err != nil {
+			return Run{}, false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Run{}, false, fmt.Errorf("reserve run: %w", err)

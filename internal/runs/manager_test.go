@@ -195,7 +195,7 @@ func TestCrashAroundSpawn(t *testing.T) {
 	ctx := context.Background()
 
 	// After the reservation, before tmux exists.
-	lost, _, err := f.m.store.reserve(ctx, f.spec("lost"), "", f.m.socket)
+	lost, _, err := f.m.store.reserve(ctx, f.spec("lost"), "", f.m.socket, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestCrashAroundSpawn(t *testing.T) {
 	if err := privateDir(f.opts.SocketDir); err != nil {
 		t.Fatal(err)
 	}
-	made, _, err := f.m.store.reserve(ctx, f.spec("made"), "", f.m.socket)
+	made, _, err := f.m.store.reserve(ctx, f.spec("made"), "", f.m.socket, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +245,7 @@ func TestLateSpawnCannotOverlapReplacement(t *testing.T) {
 	if err := privateDir(f.opts.SocketDir); err != nil {
 		t.Fatal(err)
 	}
-	old, _, err := f.m.store.reserve(ctx, f.spec("card"), "", f.m.socket)
+	old, _, err := f.m.store.reserve(ctx, f.spec("card"), "", f.m.socket, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +269,7 @@ func TestUnreachableUnrecordedWorkerKeepsReservation(t *testing.T) {
 	if err := privateDir(f.opts.SocketDir); err != nil {
 		t.Fatal(err)
 	}
-	run, _, err := f.m.store.reserve(ctx, f.spec("card"), "", f.m.socket)
+	run, _, err := f.m.store.reserve(ctx, f.spec("card"), "", f.m.socket, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +386,7 @@ func TestReusedNamesAndIDsAreNotAdopted(t *testing.T) {
 		t.Fatal("the unrelated session was touched", err)
 	}
 	// Nor is a reservation matched by name alone.
-	reserved, _, err := f.m.store.reserve(ctx, f.spec("other"), "", f.m.socket)
+	reserved, _, err := f.m.store.reserve(ctx, f.spec("other"), "", f.m.socket, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func (f *fixture) launchUnrecorded(card string, c Command) (Run, Pane) {
 	if err := privateDir(f.opts.SocketDir); err != nil {
 		f.t.Fatal(err)
 	}
-	run, _, err := f.m.store.reserve(context.Background(), f.spec(card), "", f.m.socket)
+	run, _, err := f.m.store.reserve(context.Background(), f.spec(card), "", f.m.socket, nil)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -574,7 +574,7 @@ func TestUnclaimedPaneWaits(t *testing.T) {
 	if err := privateDir(f.opts.SocketDir); err != nil {
 		t.Fatal(err)
 	}
-	run, _, err := f.m.store.reserve(ctx, f.spec("card"), "", f.m.socket)
+	run, _, err := f.m.store.reserve(ctx, f.spec("card"), "", f.m.socket, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -99,26 +99,27 @@ type Interaction struct {
 	AcceptedSeq int64
 }
 
-// Begin records a run's kickoff before its session is spawned. Its id is the
-// slot's name, which no follow-up can take, so an id names one input of a run.
-func (m *Manager) Begin(ctx context.Context, runID string, folderID int64, kickoff Input) error {
-	tx, err := m.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("record kickoff: %w", err)
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO interactions (run_id, folder_id) VALUES (?, ?)`, runID, folderID); err != nil {
+// Kickstart is what a run is started to do, stored along with its reservation.
+type Kickstart struct {
+	FolderID int64
+	Input    Input
+}
+
+// record stores a run's kickoff. Its id is the slot's name, which no follow-up
+// can take, so an id names one input of a run.
+func (k Kickstart) record(ctx context.Context, tx *sql.Tx, runID string) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO interactions (run_id, folder_id) VALUES (?, ?)`, runID, k.FolderID); err != nil {
 		return fmt.Errorf("record kickoff: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO inputs (run_id, slot, id, text, wire, state) VALUES (?, ?, ?, ?, ?, ?)`,
-		runID, Kickoff, Kickoff, kickoff.Text, kickoff.Wire, Queued); err != nil {
+		runID, Kickoff, Kickoff, k.Input.Text, k.Input.Wire, Queued); err != nil {
 		return fmt.Errorf("record kickoff: %w", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 // Interaction returns a run's controller state, or ErrNotFound for a run that
-// was not started through Begin.
+// was started without a kickoff.
 func (m *Manager) Interaction(ctx context.Context, runID string) (Interaction, error) {
 	var i Interaction
 	err := m.store.db.QueryRowContext(ctx, `SELECT folder_id, cursor, accepted_seq FROM interactions WHERE run_id = ?`, runID).
@@ -343,13 +344,19 @@ func (m *Manager) Accept(ctx context.Context, runID, wire string, seq int64) err
 	return tx.Commit()
 }
 
-// IdleSince reports whether the runtime has reported idle after event seq.
-func (m *Manager) IdleSince(ctx context.Context, runID string, seq int64) (bool, error) {
-	var idle bool
-	err := m.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events
-		WHERE run_id = ? AND kind = ? AND seq > ? AND json_extract(payload, '$.state') = 'idle')`,
-		runID, EventStatus, seq).Scan(&idle)
-	return idle, err
+// TurnOver reports whether the runtime has reported idle since the latest input
+// that may have been written to it, and since the latest acknowledgment. An
+// earlier report says nothing about the turn such an input may have started,
+// whatever has become of its slot. It is true if nothing was ever written.
+func (m *Manager) TurnOver(ctx context.Context, runID string) (bool, error) {
+	var over bool
+	err := m.store.db.QueryRowContext(ctx, `WITH since(seq) AS (
+			SELECT MAX(i.accepted_seq, MAX(s.after_seq))
+			FROM sends s JOIN interactions i ON i.run_id = s.run_id WHERE s.run_id = ?1)
+		SELECT seq IS NULL OR EXISTS(SELECT 1 FROM events WHERE run_id = ?1 AND kind = ?2
+			AND events.seq > since.seq AND json_extract(payload, '$.state') = 'idle') FROM since`,
+		runID, EventStatus).Scan(&over)
+	return over, err
 }
 
 // renamed lists, as "chain", every id of the request ?2 of run ?1: those linked

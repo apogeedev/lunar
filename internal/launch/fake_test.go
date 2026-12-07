@@ -171,11 +171,15 @@ type fakeAdapter struct {
 	dir string
 	// fail makes Command fail; respond is what Respond returns.
 	fail, respond error
-	ended         int
-	responses     int
+	// gate, if set, runs once, in the first call of the method gateAt names.
+	gateAt    string
+	gate      func()
+	ended     int
+	responses int
 }
 
 func (a *fakeAdapter) Command(_ context.Context, s Start) (runs.Command, error) {
+	a.pause("command")
 	self, err := os.Executable()
 	if a.fail != nil {
 		err = a.fail
@@ -183,7 +187,17 @@ func (a *fakeAdapter) Command(_ context.Context, s Start) (runs.Command, error) 
 	return runs.Command{Argv: []string{self}, Env: []string{fakeEnv + "=" + a.dir, "LUNAR_CARD=" + s.Run.CardID}}, err
 }
 
-func (a *fakeAdapter) FirstTurn(system, prompt string) string { return system + "\n\n" + prompt }
+func (a *fakeAdapter) pause(at string) {
+	if gate := a.gate; gate != nil && a.gateAt == at {
+		a.gate = nil
+		gate()
+	}
+}
+
+func (a *fakeAdapter) FirstTurn(system, prompt string) string {
+	a.pause("first turn")
+	return system + "\n\n" + prompt
+}
 
 func (a *fakeAdapter) Observe(_ context.Context, _ runs.Run, frame, cursor string) (Observation, error) {
 	seen := Observation{Phase: Booting, Cursor: cursor}

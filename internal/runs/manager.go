@@ -102,6 +102,17 @@ type Command struct {
 // ended; if its worker may be running unseen the run stays reserved, holding the
 // card, until Reconcile can tell. In both cases the error comes with the run.
 func (m *Manager) Start(ctx context.Context, spec Spec, requestKey string, build func(Run) (Command, error)) (Run, error) {
+	return m.start(ctx, spec, requestKey, nil, build)
+}
+
+// StartWithKickoff is Start for a run that has a first turn to deliver.
+func (m *Manager) StartWithKickoff(ctx context.Context, spec Spec, requestKey string, kickoff Kickstart,
+	build func(Run) (Command, error)) (Run, error) {
+	return m.start(ctx, spec, requestKey, &kickoff, build)
+}
+
+func (m *Manager) start(ctx context.Context, spec Spec, requestKey string, kickoff *Kickstart,
+	build func(Run) (Command, error)) (Run, error) {
 	if spec.CardID == "" || spec.Runtime == "" || !filepath.IsAbs(spec.Cwd) {
 		return Run{}, fmt.Errorf("run needs a card, a runtime and an absolute directory: %w", ErrInvalid)
 	}
@@ -118,7 +129,7 @@ func (m *Manager) Start(ctx context.Context, spec Spec, requestKey string, build
 		}
 		var created bool
 		var err error
-		run, created, err = m.store.reserve(ctx, spec, requestKey, m.socket)
+		run, created, err = m.store.reserve(ctx, spec, requestKey, m.socket, kickoff)
 		if err != nil || !created {
 			return err
 		}
