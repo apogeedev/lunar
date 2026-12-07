@@ -18,22 +18,25 @@ import (
 // pane, recording the identity of the process about to become the worker, or
 // Lunar, fencing the run so that a session tmux creates late runs nothing.
 
-// gate is the shell script a pane runs, with the claim path and then the
-// worker's command as its arguments. exec keeps the recorded PID.
-const gate = `lunar_started=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$) &&
+// gate is the shell script a pane runs, with the claim path, the run's
+// directory and then the worker's command as its arguments. exec keeps the
+// recorded PID. It enters the directory itself, before claiming, because tmux
+// starts a pane elsewhere without complaint when it cannot.
+const gate = `cd -P -- "$2" || exit 1
+lunar_started=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$) &&
 printf '%s\n%s\n' $$ "$lunar_started" >"$1.$$" &&
 /bin/ln "$1.$$" "$1" 2>/dev/null
 lunar_status=$?
 /bin/rm -f "$1.$$"
 [ $lunar_status -eq 0 ] || exit 1
-shift
+shift 2
 exec "$@"`
 
 const fenced = "fenced\n"
 
 // launch starts run's command in its session, behind the gate.
 func (m *Manager) launch(ctx context.Context, run Run, command Command) (Pane, error) {
-	argv := append([]string{"/bin/sh", "-c", gate, "lunar", filepath.Join(m.claims, run.ID)}, command.Argv...)
+	argv := append([]string{"/bin/sh", "-c", gate, "lunar", filepath.Join(m.claims, run.ID), run.Cwd}, command.Argv...)
 	return m.tmux.spawn(ctx, run.Socket, run.ID, run.Cwd, command.Env, argv)
 }
 

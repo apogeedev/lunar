@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -719,6 +720,29 @@ func TestFailedSpawnFreesCard(t *testing.T) {
 	gone.Cwd = filepath.Join(f.cwd, "gone")
 	if _, err := f.m.Start(ctx, gone, "", sleeper); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
+	}
+	f.start("card")
+}
+
+// A directory lost after Start checked it must not run the worker elsewhere.
+func TestDirectoryRemovedBeforeSpawnRunsNothing(t *testing.T) {
+	f := newFixture(t)
+	spec := f.spec("card")
+	spec.Cwd = filepath.Join(f.cwd, "selected")
+	if err := os.Mkdir(spec.Cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "ran")
+	// The pane may be gone before or after tmux answers, so Start may fail.
+	run, startErr := f.m.Start(context.Background(), spec, "", func(Run) (Command, error) {
+		return Command{Argv: []string{"/bin/sh", "-c", `pwd -P >"$0"; exec sleep 60`, marker}}, os.Remove(spec.Cwd)
+	})
+	if run.ID == "" {
+		t.Fatal(startErr)
+	}
+	f.settle(run.ID, Ended)
+	if got, err := os.ReadFile(marker); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("worker ran in %q, %v", got, err)
 	}
 	f.start("card")
 }

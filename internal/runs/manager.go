@@ -134,7 +134,7 @@ func (m *Manager) Start(ctx context.Context, spec Spec, requestKey string, build
 func (m *Manager) spawn(ctx context.Context, run Run, build func(Run) (Command, error)) error {
 	var command Command
 	var err error
-	// tmux would silently start elsewhere if the directory were missing.
+	// Fail early on a missing directory; the gate holds should it vanish later.
 	if info, statErr := os.Stat(run.Cwd); statErr != nil || !info.IsDir() {
 		err = fmt.Errorf("directory %q is not available: %w", run.Cwd, ErrInvalid)
 	} else {
