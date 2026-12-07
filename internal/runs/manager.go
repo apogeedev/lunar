@@ -354,7 +354,7 @@ func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneR
 	return m.store.finish(ctx, run.ID, Exited)
 }
 
-// End terminates one run's session and worker and no other. Ending an ended run
+// End terminates one run's pane and worker and no other. Ending an ended run
 // changes nothing. If either cannot be confirmed gone the run stays live and the
 // error is ErrUncertain.
 func (m *Manager) End(ctx context.Context, id string) (Run, error) {
@@ -387,7 +387,7 @@ func (m *Manager) End(ctx context.Context, id string) (Run, error) {
 			// A pane respawned since it was observed is no longer this run's:
 			// it stays, and the claim below decides whether the run can end.
 			if _, survived := find(Run{ID: run.ID, Pane: pane}, rows); survived {
-				return fmt.Errorf("session survived: %w", ErrUncertain)
+				return fmt.Errorf("pane survived: %w", ErrUncertain)
 			}
 		}
 		// Closing the pane only hangs the worker up, which it may ignore.

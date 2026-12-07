@@ -129,10 +129,11 @@ func argument(v string) string {
 	return v
 }
 
-// kill ends the session holding p if the pane is still runID's and still the
-// process that was observed. The server checks and kills in one step, so a pane
-// respawned or an ID reused since the observation is left alone. That is not an
-// error: the caller looks again to learn what happened.
+// kill removes the pane p if it is still runID's and still the process that was
+// observed. The server checks and kills in one step, so a pane respawned or an
+// ID reused since the observation is left alone. That is not an error: the
+// caller looks again to learn what happened. Only that pane goes, not any other
+// moved into its session; tmux closes a session with its last pane.
 func (t tmux) kill(ctx context.Context, socket, runID string, p Pane) error {
 	// A dead pane without a PID has no process to compare: require it to still
 	// be dead, which a respawned one is not.
@@ -149,9 +150,9 @@ func (t tmux) kill(ctx context.Context, socket, runID string, p Pane) error {
 	} {
 		owned = "#{&&:" + owned + "," + c + "}"
 	}
-	_, stderr, err := t.command(ctx, socket, "if-shell", "-F", "-t", p.PaneID, owned, "kill-session -t "+p.PaneID)
+	_, stderr, err := t.command(ctx, socket, "if-shell", "-F", "-t", p.PaneID, owned, "kill-pane -t "+p.PaneID)
 	if err != nil && !noServer(stderr) {
-		return fmt.Errorf("end tmux session: %v: %s: %w", err, stderr, ErrUncertain)
+		return fmt.Errorf("end tmux pane: %v: %s: %w", err, stderr, ErrUncertain)
 	}
 	return nil
 }

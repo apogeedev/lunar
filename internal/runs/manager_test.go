@@ -623,6 +623,44 @@ func TestDeadPaneIsRemoved(t *testing.T) {
 	}
 }
 
+// Another card's pane moved into a run's session survives that run's pane being
+// removed, whether by End or as a dead pane.
+func TestRemovingPaneSparesPaneJoinedToItsSession(t *testing.T) {
+	for _, dead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dead=%t", dead), func(t *testing.T) {
+			f := newFixture(t)
+			b := f.start("b")
+			f.tmux("set-option", "-g", "remain-on-exit", "on")
+			a := f.start("a")
+			for _, id := range []string{a.ID, b.ID} {
+				f.eventually("claim", func() bool { _, ok, _ := f.m.claim(id); return ok })
+			}
+			f.tmux("join-pane", "-s", b.Pane.PaneID, "-t", a.Pane.PaneID)
+			joined := func() string {
+				return f.tmux("display-message", "-p", "-t", b.Pane.PaneID, "#{session_id} #{pane_pid} #{pane_dead}")
+			}
+			want := fmt.Sprintf("%s %d 0", a.Pane.SessionID, b.Pane.PanePID)
+			if got := joined(); got != want {
+				t.Fatalf("join = %q, want %q", got, want)
+			}
+			if dead {
+				if err := syscall.Kill(a.Pane.PanePID, syscall.SIGKILL); err != nil {
+					t.Fatal(err)
+				}
+				f.settle(a.ID, Ended)
+			} else if got, err := f.m.End(context.Background(), a.ID); err != nil || got.State != Ended {
+				t.Fatalf("end = %+v, %v", got, err)
+			}
+			if got := joined(); got != want || !running(b.Pane.PanePID) {
+				t.Fatalf("other pane = %q, want %q", got, want)
+			}
+			if got := f.tmux("list-panes", "-a", "-F", "#{pane_id}"); got != b.Pane.PaneID {
+				t.Fatalf("panes = %q, want only %s", got, b.Pane.PaneID)
+			}
+		})
+	}
+}
+
 func TestUncertainConnectionKeepsRun(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
