@@ -18,6 +18,12 @@ const LAUNCH_ERRORS = {
   card_busy: "This card already has a live conversation.",
 };
 
+const CHANGED = {
+  draft: "This draft was changed or sent elsewhere. Review it before starting.",
+  selection: "What this runtime offers has changed. Review the selection before starting.",
+  unchecked: "Couldn’t check your runtimes. Try again.",
+};
+
 const memories = new Map(); // instance -> its memory, so unsaved values last
 let folderSource;
 
@@ -191,13 +197,49 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     }
   }
 
+  let reads = 0; // so that an overtaken runtime check is not applied
+
+  // Resolves to whether the runtimes could be read.
   async function loadRows(refresh) {
+    const read = ++reads;
     try {
-      rows = (await runtimes.load({ refresh })).runtimes;
+      const next = (await runtimes.load({ refresh })).runtimes;
+      if (read === reads) show(next);
+      return true;
     } catch (failure) {
       console.error(failure);
       rows ??= [];
+      return false;
     }
+  }
+
+  // Takes a newer runtime check, saying so if it changes what was selected.
+  function show(next) {
+    const before = chosen;
+    // What is on screen is what has to remain valid, chosen or defaulted.
+    if (before?.model) wanted = { ...wanted, runtime: before.runtime, models: shownModels() };
+    rows = next;
+    paint();
+    if (before?.model && ["runtime", "model", "effort"].some((k) => before[k] !== chosen[k])) {
+      error.textContent = CHANGED.selection;
+    }
+  }
+
+  // The remembered models, with the selection on screen. A model without
+  // efforts keeps the effort last chosen for the runtime.
+  const shownModels = () => ({
+    ...wanted.models,
+    [chosen.runtime]: { ...wanted.models[chosen.runtime], model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) },
+  });
+
+  // Shows the draft as it is now: another tab may have edited or sent it.
+  function reconcile() {
+    if (!memory || saving) return false;
+    const { text } = memory.draft(card.id);
+    if (text === prompt.value) return false;
+    prompt.value = text;
+    paint();
+    return true;
   }
 
   async function load(refresh = false) {
@@ -219,16 +261,9 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     memory.savePrefs(prefs);
   }
 
-  // Records a choice the person made. A model without efforts keeps the effort
-  // last chosen for the runtime.
+  // Records a choice the person made.
   function choose(change) {
-    const last = wanted.models[chosen.runtime] ?? {};
-    wanted = {
-      ...wanted,
-      runtime: chosen.runtime,
-      models: { ...wanted.models, [chosen.runtime]: { ...last, model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) } },
-      ...change,
-    };
+    wanted = { ...wanted, runtime: chosen.runtime, models: shownModels(), ...change };
     paint();
     remember();
   }
@@ -280,6 +315,16 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     paint();
   }
 
+  // Whether a request that would reserve a new run is still what the person
+  // sees and the runtime offers. Returns the reason if not.
+  async function stale(request) {
+    if (!await loadRows(true)) return "unchecked";
+    if (["runtime", "model", "effort"].some((k) => chosen[k] !== request[k])) return "selection";
+    // Read last, so that nothing is awaited between this and the submission.
+    await settleDraft(memory, card.id);
+    return memory.draft(card.id).text === request.prompt ? null : "draft";
+  }
+
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!ready()) return;
@@ -293,14 +338,27 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     const signature = JSON.stringify(request);
     const known = uncertain?.signature === signature ? uncertain
       : memory.draft(card.id).pending?.find((entry) => entry.signature === signature);
-    const key = known?.key ?? crypto.randomUUID();
-    memory.update(card.id, (draft) => submit(draft, { key, signature, prompt: request.prompt }));
     error.textContent = "";
     open.hidden = true;
     // Disabling the button would drop focus outside the dialog.
     prompt.focus();
     saving = true;
     paint();
+
+    // A key that already has a run only repeats it. Anything else is checked
+    // against what may have changed while the dialog was open.
+    const reserved = known && await loadRunByKey(card.id, known.key).catch(() => null);
+    const reason = reserved ? null : await stale(request);
+    if (reason) {
+      saving = false;
+      reconcile();
+      error.textContent = CHANGED[reason];
+      paint();
+      prompt.focus();
+      return;
+    }
+    const key = known?.key ?? crypto.randomUUID();
+    memory.update(card.id, (draft) => submit(draft, { key, signature, prompt: request.prompt }));
 
     let run, failure;
     try {
@@ -345,6 +403,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       busyRun = failure.run;
       open.hidden = false;
     }
+    reconcile();
     paint();
     if (failure?.code?.startsWith("folder_")) loadSettings().then(paint);
     prompt.focus();
@@ -354,11 +413,18 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   const guard = (event) => { if (saving) event.preventDefault(); };
   dialog.addEventListener("keydown", (event) => { if (event.key === "Escape") guard(event); });
   dialog.addEventListener("cancel", guard);
-  // Folders and the mode may have been changed elsewhere.
-  const refresh = () => { if (memory && !saving) loadSettings().then(paint); };
+  // Folders, the mode and sign-ins may have been changed elsewhere.
+  const refresh = () => {
+    if (!memory || saving) return;
+    reconcile();
+    loadSettings().then(paint);
+    loadRows(true).then(paint);
+  };
   window.addEventListener("focus", refresh);
+  window.addEventListener("storage", reconcile);
   dialog.addEventListener("close", () => {
     window.removeEventListener("focus", refresh);
+    window.removeEventListener("storage", reconcile);
     if (!started) onDismissed();
   });
   load().then(() => { if (dialog.open && memory) prompt.focus(); });

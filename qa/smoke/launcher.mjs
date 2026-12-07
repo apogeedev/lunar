@@ -55,11 +55,14 @@ try {
   const tabsCard = await card("Two tabs card");
   const lostCard = await card("Lost response card");
   const retryCard = await card("Retried card");
+  const bothCard = await card("Both open card");
+  const staleCard = await card("Stale runtime card");
 
   browser = await chromium.launch({ executablePath: findChrome() });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  let claudeAuth = "signed_in";
   await context.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [
-    { ...row("claude", "Claude Code"), models: claudeModels },
+    { ...row("claude", "Claude Code"), models: claudeModels, auth: { state: claudeAuth } },
     row("codex", "Codex"),
     { ...row("opencode", "OpenCode"), auth: { state: "signed_out" } },
   ] } }));
@@ -240,6 +243,48 @@ try {
   await start.click();
   await conversation.waitFor();
   check("a retry opens the run that got the prompt", sent("Retried once") === 1);
+
+  // Both launchers hold the draft before either starts. The second one is also
+  // tried without hearing of the change, as if the event were late.
+  for (const [name, deaf] of [["told of the change", false], ["not told of it", true]]) {
+    step(`A draft sent from another open launcher, ${name}`);
+    const text = `Shared draft ${name}`;
+    await launcherFor(bothCard, "Refine");
+    await prompt.fill(text);
+    const second = await context.newPage();
+    second.on("pageerror", (e) => errors.push(String(e)));
+    if (deaf) await second.addInitScript(() => window.addEventListener("storage", (e) => e.stopImmediatePropagation(), true));
+    await second.goto(server.url);
+    await second.locator(`.card-open[data-id="${bothCard}"]`).click();
+    await second.locator("dialog").getByRole("button", { name: "Refine" }).click();
+    const copy = second.locator("#launch-prompt");
+    const again = second.locator("dialog.launcher").getByRole("button", { name: "Start", exact: true });
+    check("both show the draft", await until(async () => (await copy.inputValue()) === text) && await until(() => again.isEnabled()));
+    await start.click();
+    await conversation.waitFor();
+    check("it is delivered and settled", await delivered(bothCard) && await settled(bothCard));
+    await endRun(bothCard);
+    if (deaf) await again.click();
+    check("the other copy is cleared", await until(async () => (await copy.inputValue()) === "") && await again.isDisabled());
+    check("with one kickoff", sent(text) === 1);
+    await second.close();
+  }
+
+  for (const [name, focus] of [["on return", true], ["at Start", false]]) {
+    step(`A runtime signed out while the launcher is open, seen ${name}`);
+    await launcherFor(staleCard, "Refine");
+    await launcher.locator("#launch-runtime").selectOption("claude");
+    await prompt.fill("Not for a signed-out runtime");
+    claudeAuth = "signed_out";
+    if (focus) await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    else await start.click();
+    check("the selection moves to a ready runtime", await until(async () => (await value("#launch-runtime")) === "codex"));
+    check("and says so", (await launcher.locator(".notice").textContent()).includes("Review the selection"));
+    check("the prompt is kept", (await value("#launch-prompt")) === "Not for a signed-out runtime");
+    check("nothing is launched", !(await runOf(staleCard))?.id && sent("Not for a signed-out runtime") === 0);
+    claudeAuth = "signed_in";
+    await page.keyboard.press("Escape");
+  }
 
   step("Folder trust");
   scenario("claude", "trust");
