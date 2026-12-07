@@ -17,6 +17,12 @@ a visible board reads again every 5 seconds, and at once when you return to its
 tab or window. It waits while you drag a card, have a dialog open or are adding
 a project, and catches up within 5 seconds afterwards.
 
+Settings > Folders registers the directories agents may work in. "Add repo…"
+opens the macOS folder chooser; any existing, readable directory is accepted,
+Git or not, and "Remove" only forgets it. Lunar never creates, clones, changes
+or deletes one. The same section sets the global permission mode, Auto (the
+default) or YOLO, for sessions started afterwards.
+
 ## Build and run
 
 Prerequisites: Go 1.26.5 or newer and `make`. The first build downloads Go modules.
@@ -49,7 +55,8 @@ Lunar keeps product data under `~/.lunar`, creating it on startup:
 
 - `.bdd/bdd.sqlite` holds the cards, as a [bdd](https://github.com/viq111/bdd)
   workspace
-- `board/db.sqlite` holds the project catalog
+- `board/db.sqlite` holds the project catalog, registered folders and permission
+  mode
 - `runs/db.sqlite` holds agent runs and their events
 
 Each live run is a tmux session on a server of its own for the data root, with

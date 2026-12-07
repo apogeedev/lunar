@@ -357,11 +357,11 @@ dialog.settings .dialog-strip h2 { margin-right: auto; }
   display: block;
   padding: 6px 10px;
   border-radius: 6px;
-  background: var(--line);
-  color: var(--work);
-  font-weight: 600;
+  color: var(--text);
   text-decoration: none;
 }
+
+.settings-rail a[aria-current] { background: var(--line); color: var(--work); font-weight: 600; }
 
 .settings-content { flex: 1; min-width: 0; overflow: auto; padding: 16px 20px 20px; }
 .settings-content :focus-visible, .settings-rail a:focus-visible { outline: 2px solid var(--work); outline-offset: 2px; }
@@ -380,6 +380,16 @@ dialog.settings .dialog-strip h2 { margin-right: auto; }
 .runtime-row.missing .runtime-status { color: var(--muted); }
 .runtime-row:not(.ready):not(.missing) .runtime-status { color: var(--review); font-weight: 600; }
 .runtime-note { margin-top: 6px; color: var(--review); }
+
+.folder-rows { display: grid; gap: 10px; margin-top: 6px; }
+.folder-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; background: var(--card); border: 1px solid var(--line); border-radius: 7px; }
+.folder-text { flex: 1; min-width: 0; }
+.folder-text h4 { font-size: 14px; }
+.folder-text h4, .folder-path { overflow-wrap: anywhere; white-space: pre-wrap; }
+.folder-path { color: var(--muted); }
+.mode-title { margin-top: 22px; font-size: 15px; }
+.mode-options { display: flex; gap: 6px; margin: 8px 0; }
+.mode-options button[aria-pressed="true"] { background: var(--work); border-color: var(--work); color: var(--card); font-weight: 600; }
 
 .button-link {
   padding: 6px 14px;

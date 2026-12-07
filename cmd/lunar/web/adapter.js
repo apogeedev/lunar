@@ -453,3 +453,22 @@ export const runtimeActions = {
 };
 
 export const liveRuntimes = { load: loadRuntimes, actions: runtimeActions };
+
+// Folders and the global permission mode.
+//   load() -> { permissionMode: "auto" | "yolo", folders: [{ id, name, path, available }] }
+//   pick() -> the registered folder, or null when the chooser was cancelled
+export const liveFolders = {
+  load: async () => (await request("/api/settings")).json(),
+  pick: async () => {
+    const response = await request("/api/folders/pick", { method: "POST" });
+    return response.status === 204 ? null : response.json();
+  },
+  remove: async (id) => { await request(`/api/folders/${encodeURIComponent(id)}`, { method: "DELETE" }); },
+  setPermissionMode: async (mode) => {
+    await request("/api/settings/permission-mode", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    });
+  },
+};

@@ -1,5 +1,5 @@
 import { initSettings } from "./settings.js";
-import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveRuntimes, loadLatestRun } from "./adapter.js";
+import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadLatestRun } from "./adapter.js";
 import { conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation } from "./conversation.js";
 
 const OCCUPIED = "Move or archive the remaining cards before deleting this project.";
@@ -795,6 +795,7 @@ async function startSettings() {
   const source = fixture ? (await import("./fixtures.js")).fixtureSource(fixture) : liveRuntimes;
   await initSettings({
     source,
+    folderSource: liveFolders,
     opener: document.getElementById("settings-open"),
     banner: document.getElementById("attention"),
   });

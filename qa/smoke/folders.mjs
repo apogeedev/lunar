@@ -1,0 +1,148 @@
+// Browser checks of Settings > Folders against the packaged binary. A scripted
+// `osascript` alone on PATH stands in for the macOS chooser; the dialog itself
+// is a manual check (see README.md).
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const binary = join(root, "bin", "lunar");
+let passed = 0;
+const failures = [];
+function check(name, ok, detail = "") {
+  if (ok) { passed++; console.log(`  ok   ${name}`); } else { failures.push(name); console.log(`  FAIL ${name}${detail ? ` — ${detail}` : ""}`); }
+}
+function findChrome() {
+  const candidates = [process.env.CHROME_PATH];
+  for (const base of [join(homedir(), "Library/Caches/ms-playwright"), join(homedir(), ".cache/ms-playwright")]) {
+    if (!existsSync(base)) continue;
+    for (const dir of readdirSync(base).filter((d) => /^chromium-\d+$/.test(d)).sort().reverse()) {
+      for (const sub of ["chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium", "chrome-mac/Chromium.app/Contents/MacOS/Chromium", "chrome-linux/chrome"]) candidates.push(join(base, dir, sub));
+    }
+  }
+  candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+  const found = candidates.find((p) => p && existsSync(p));
+  if (!found) throw new Error("no Chromium found; set CHROME_PATH");
+  return found;
+}
+if (!existsSync(binary)) throw new Error("bin/lunar missing; run make build");
+
+const work = realpathSync(mkdtempSync(join(tmpdir(), "lunar-folders-")));
+const bin = join(work, "bin");
+const answer = join(work, "answer"); // what the chooser returns; empty cancels
+const repo = join(work, "my repo");
+const alias = join(work, "alias");
+for (const dir of [bin, repo]) mkdirSync(dir);
+writeFileSync(join(repo, "notes.txt"), "kept\n");
+symlinkSync(repo, alias);
+writeFileSync(join(bin, "osascript"), `#!/bin/sh
+path=$(/bin/cat '${answer}')
+if [ -z "$path" ]; then echo 'execution error: User canceled. (-128)' >&2; exit 1; fi
+printf '%s/\\n' "$path"
+`);
+chmodSync(join(bin, "osascript"), 0o755);
+
+const describe = () => JSON.stringify([repo, join(repo, "notes.txt")].map((p) => {
+  const s = lstatSync(p);
+  return [p, s.mode, s.mtimeMs, s.isFile() ? readFileSync(p, "utf8") : readdirSync(p)];
+}));
+const before = describe();
+
+let child;
+async function start() {
+  child = spawn(binary, ["-addr", "127.0.0.1:0", "-data", join(work, "data")], { stdio: ["ignore", "pipe", "inherit"], env: { HOME: work, PATH: bin } });
+  return new Promise((ok, fail) => {
+    const timer = setTimeout(() => fail(new Error("lunar did not start")), 15000);
+    let out = "";
+    child.stdout.on("data", (d) => { out += d; const m = out.match(/https?:\/\/127\.0\.0\.1:\d+/); if (m) { clearTimeout(timer); ok(m[0]); } });
+    child.once("exit", () => fail(new Error("lunar exited")));
+  });
+}
+async function stop() {
+  if (!child || child.exitCode !== null) return;
+  const gone = new Promise((ok) => child.once("exit", ok));
+  child.kill("SIGINT");
+  await gone;
+}
+
+let browser;
+try {
+  let base = await start();
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  const dialog = page.locator("dialog.settings[open]");
+  const rows = dialog.locator(".folder-row");
+  const mode = (name) => dialog.getByRole("button", { name, exact: true });
+  const pressed = async (name) => await mode(name).getAttribute("aria-pressed") === "true";
+  const add = dialog.getByRole("button", { name: "Add repo…" });
+  async function openFolders() {
+    await page.goto(`${base}/?runtimes=allReady`);
+    if (!await dialog.count()) await page.getByRole("button", { name: "Settings" }).click();
+    await dialog.getByRole("link", { name: "Folders" }).click();
+    await mode("Auto").waitFor();
+  }
+  async function pick(path) {
+    writeFileSync(answer, path);
+    const done = page.waitForResponse((r) => r.url().endsWith("/api/folders/pick"));
+    const reread = page.waitForResponse((r) => r.url().endsWith("/api/settings"));
+    await add.click();
+    await done;
+    await reread;
+    await page.waitForFunction(() => !document.querySelector("[data-focus='add-folder'][aria-disabled]"));
+  }
+
+  await openFolders();
+  check("Folders is the current rail section", await dialog.getByRole("link", { name: "Folders" }).getAttribute("aria-current") === "page");
+  check("starts empty", await dialog.getByText("No folders yet.").count() === 1);
+  check("Auto is the default", await pressed("Auto") && !await pressed("YOLO"));
+
+  await pick(repo);
+  check("a path with spaces is listed by name and canonical path", await rows.count() === 1 && await rows.locator("h4").textContent() === "my repo" && await rows.locator(".folder-path").textContent() === repo);
+  await pick(alias);
+  check("a symlink to it adds nothing", await rows.count() === 1);
+  await pick("");
+  check("cancelling is silent", await rows.count() === 1 && await dialog.locator(".settings-notice").textContent() === "");
+  await pick(join(work, "absent"));
+  check("a missing choice is reported", await rows.count() === 1 && /can’t be opened/.test(await dialog.locator(".settings-notice").textContent()));
+
+  await mode("YOLO").click();
+  await dialog.locator("[data-focus='mode:yolo'][aria-pressed='true']").waitFor();
+  check("YOLO explains itself", await dialog.getByText("without the usual approval prompts").count() === 1);
+
+  await stop();
+  base = await start();
+  await openFolders();
+  check("folder and mode survive a restart", await rows.count() === 1 && await pressed("YOLO"));
+
+  await dialog.getByRole("button", { name: "Remove my repo" }).click();
+  await dialog.getByText("No folders yet.").waitFor();
+  check("removal leaves focus inside Settings", await page.evaluate(() => !!document.activeElement?.closest("dialog.settings")));
+  await mode("Auto").click();
+  await dialog.locator("[data-focus='mode:auto'][aria-pressed='true']").waitFor();
+  await stop();
+  base = await start();
+  await openFolders();
+  check("removal and Auto survive a restart", await rows.count() === 0 && await pressed("Auto"));
+  check("the directory is untouched", describe() === before);
+
+  await pick(repo);
+  rmSync(repo, { recursive: true });
+  await openFolders();
+  check("a removed directory is marked unavailable", await dialog.getByText("Unavailable", { exact: false }).count() === 1);
+  check("and is not recreated", !existsSync(repo));
+
+  await dialog.getByRole("link", { name: "Runtimes" }).click();
+  check("Runtimes is still reachable", await dialog.getByRole("heading", { name: "Detected runtimes" }).count() === 1);
+  check("no page errors", errors.length === 0, errors.join("; "));
+} finally {
+  await browser?.close();
+  await stop();
+  rmSync(work, { recursive: true, force: true });
+}
+console.log(`\n${passed} passed, ${failures.length} failed`);
+if (failures.length) process.exit(1);

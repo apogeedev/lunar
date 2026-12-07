@@ -1,0 +1,63 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSettingsAPI(t *testing.T) {
+	handler, _ := testHandler(t)
+	do := func(method, path, body string, status int, contains string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, "http://127.0.0.1:7420"+path, strings.NewReader(body)))
+		if rec.Code != status || !strings.Contains(rec.Body.String(), contains) {
+			t.Errorf("%s %s %q: status %d, body %q", method, path, body, rec.Code, rec.Body.String())
+		}
+	}
+	bin := t.TempDir()
+	chooser := func(script string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(bin, "osascript"), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	dir := filepath.Join(t.TempDir(), "my repo")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	do("GET", "/api/settings", "", http.StatusOK, `{"permissionMode":"auto","folders":[]}`)
+	chooser("printf '%s/\\n' '" + dir + "'")
+	do("POST", "/api/folders/pick", "", http.StatusOK, `"name":"my repo"`)
+	chooser("echo 'User canceled. (-128)' >&2; exit 1")
+	do("POST", "/api/folders/pick", "", http.StatusNoContent, "")
+	chooser("echo '/nonexistent/lunar/'")
+	do("POST", "/api/folders/pick", "", http.StatusUnprocessableEntity, "folder_unavailable")
+	do("GET", "/api/settings", "", http.StatusOK, `"id":1,"name":"my repo"`)
+
+	do("PUT", "/api/settings/permission-mode", `{"mode":"yolo"}`, http.StatusNoContent, "")
+	do("PUT", "/api/settings/permission-mode", `{"mode":"ask"}`, http.StatusBadRequest, "invalid")
+	do("PUT", "/api/settings/permission-mode", `nonsense`, http.StatusBadRequest, "invalid")
+	do("DELETE", "/api/folders/x", "", http.StatusBadRequest, "invalid")
+	do("DELETE", "/api/folders/1", "", http.StatusNoContent, "")
+	do("GET", "/api/settings", "", http.StatusOK, `{"permissionMode":"yolo","folders":[]}`)
+
+	// Another site cannot open the chooser or change the mode.
+	for _, req := range []*http.Request{
+		httptest.NewRequest("POST", "http://127.0.0.1:7420/api/folders/pick", nil),
+		httptest.NewRequest("PUT", "http://127.0.0.1:7420/api/settings/permission-mode", strings.NewReader(`{"mode":"auto"}`)),
+	} {
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("cross-site %s %s: %d", req.Method, req.URL.Path, rec.Code)
+		}
+	}
+}

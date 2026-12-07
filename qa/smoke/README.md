@@ -53,6 +53,20 @@ blocked. The CLIs answer from their bundled catalogs. macOS uses
 permission to create a user and network namespace (`unshare`). `npm install`, Go module
 downloads and `onboarding.mjs` (fixture CLIs only) run outside it.
 
+## Folders
+
+`make smoke` also runs `folders.mjs`, which drives Settings > Folders in the
+packaged binary with a scripted `osascript` standing in for the macOS chooser.
+
+The real dialog is a manual check on macOS. Run
+`make run ARGS="-data /tmp/lunar-demo -addr 127.0.0.1:0"`, open Settings >
+Folders and confirm that:
+
+1. "Add repo…" brings the chooser to the front.
+2. Choosing a folder whose name has spaces lists its full path.
+3. "Cancel" in a second chooser changes nothing and shows no message.
+4. Ctrl-C with a chooser open closes it.
+
 ## Disposable runner
 
 A container gives a fresh credential store and no network. From the repository

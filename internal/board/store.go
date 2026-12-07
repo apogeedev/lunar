@@ -1,7 +1,7 @@
 // Package board stores Lunar's product data and builds the board read model.
 //
 // A data root holds two SQLite files: the bdd workspace at .bdd/bdd.sqlite
-// for cards, and the project catalog at board/db.sqlite. Neither is related
+// for cards, and the project catalog and launch settings at board/db.sqlite. Neither is related
 // to the bdd workspace used to develop Lunar.
 package board
 
@@ -37,7 +37,9 @@ const catalogSchema = `CREATE TABLE IF NOT EXISTS projects(
 	hidden INTEGER NOT NULL DEFAULT 0,
 	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE TABLE IF NOT EXISTS removed_projects(slug TEXT PRIMARY KEY)`
+CREATE TABLE IF NOT EXISTS removed_projects(slug TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS folders(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)`
 
 var (
 	ErrInvalid         = errors.New("invalid input")

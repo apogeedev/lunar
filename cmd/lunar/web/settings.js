@@ -1,26 +1,17 @@
+import { button, el } from "./dom.js";
+import { createFolders } from "./folders.js";
 import { autoOpens, bannerText, classify, introText, needsAttention } from "./runtimes-model.js";
 
-function el(tag, attrs = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
-  node.append(...children);
-  return node;
-}
-
-function button(text, attrs, onClick) {
-  const node = el("button", { type: "button", ...attrs }, text);
-  node.addEventListener("click", onClick);
-  return node;
-}
-
-// Settings > Runtimes. `source` is { load(): Promise<snapshot>, actions } as in
+// The Settings dialog: Runtimes here, Folders in folders.js. `source` is { load(): Promise<snapshot>, actions } as in
 // adapter.js. Checks run on landing, on return from the provider, when an
 // action completes and on "Check again". Only the landing check and explicit
 // ones (action completion, "Check again") may open the dialog, once per
 // attention state and never after the person opened or dismissed Settings
 // while the check was pending. Polling and focus/visibility returns only
 // refresh what is on screen.
-export function initSettings({ source, opener, banner, pollMs = 30000 }) {
+export function initSettings({ source, folderSource, opener, banner, pollMs = 30000 }) {
+  let section = "runtimes"; // the rail section showing
+  const folders = createFolders({ source: folderSource, repaint: () => { if (section === "folders") paint(); } });
   let summary = classify(null);
   let loadFailed = false;
   let haveSnapshot = false; // a snapshot was accepted; kept when a later refresh fails
@@ -160,7 +151,7 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     if (!dialog) return;
     const active = document.activeElement;
     const key = content.contains(active) ? active.dataset.focus : null;
-    const next = loginFor ? loginPanel() : runtimesPanel();
+    const next = section === "folders" ? folders.panel() : loginFor ? loginPanel() : runtimesPanel();
     // An unchanged view keeps its nodes, so a poll cannot interrupt a native
     // activation (key or pointer held down) on the focused control.
     if (content.childElementCount === 1 && content.firstElementChild.outerHTML === next.outerHTML) return;
@@ -460,9 +451,12 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     const returnTo = from ?? (document.activeElement && document.activeElement !== document.body ? document.activeElement : opener);
     const close = button("×", { class: "close", "aria-label": "Close" }, () => dialog.close());
     const rail = el("div", { class: "settings-rail", role: "navigation", "aria-label": "Settings sections" });
-    const railLink = el("a", { href: "#runtimes", "aria-current": "page" }, "Runtimes");
-    railLink.addEventListener("click", (event) => { event.preventDefault(); if (loginFor) leaveLogin(false); else paint(); focusTarget("anchor"); });
-    rail.append(railLink);
+    const links = [["runtimes", "Runtimes"], ["folders", "Folders"]].map(([id, label]) => {
+      const link = el("a", { href: `#${id}`, "data-section": id }, label);
+      link.addEventListener("click", (event) => { event.preventDefault(); show(id); });
+      return link;
+    });
+    rail.append(...links);
     content = el("div", { class: "settings-content", tabindex: "-1" });
     dialog = el("dialog", { class: "settings", "aria-labelledby": "settings-title" },
       el("div", { class: "dialog-strip" }, el("h2", { id: "settings-title" }, "Settings"), close),
@@ -482,8 +476,27 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
     document.body.append(dialog);
     paintBanner();
     dialog.showModal();
+    section = "runtimes"; // every opening starts here
+    markRail();
     paint();
     focusTarget(target);
+  }
+
+  function markRail() {
+    for (const link of dialog.querySelectorAll(".settings-rail a")) {
+      if (link.dataset.section === section) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+  }
+
+  function show(id) {
+    // Leaving through the rail abandons a running sign-in.
+    const leaving = loginFor;
+    section = id;
+    markRail();
+    if (id === "folders") { folders.reset(); folders.load(); }
+    if (leaving) leaveLogin(false); else paint();
+    focusTarget("anchor");
   }
 
   function focusTarget(target) {
@@ -502,6 +515,8 @@ export function initSettings({ source, opener, banner, pollMs = 30000 }) {
   // A return rereads model catalogs, since the account may have changed; the
   // background poll reuses recent ones.
   window.addEventListener("focus", () => check({ mode: "passive", refresh: true }));
+  // A folder may have moved while the person was away.
+  window.addEventListener("focus", () => { if (dialog && section === "folders") folders.load(); });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) check({ mode: "passive", refresh: true }); });
   setInterval(() => { if (!document.hidden) check({ mode: "passive" }); }, pollMs);
 

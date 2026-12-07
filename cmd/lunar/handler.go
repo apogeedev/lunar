@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"lunar/internal/board"
+	"lunar/internal/folderpick"
 	"lunar/internal/onboarding"
 	"lunar/internal/runs"
 	"lunar/internal/runtimes"
@@ -25,7 +26,7 @@ const (
 // newHandler serves the embedded web assets, with the Overview at "/", and the
 // board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
 // writes are refused.
-func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager) (http.Handler, error) {
+func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker *folderpick.Picker) (http.Handler, error) {
 	assets, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		return nil, err
@@ -49,6 +50,7 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	app := newAppSession()
 	registerOnboarding(mux, app, flows, opts)
 	registerRuns(mux, app, agents)
+	registerSettings(mux, store, picker)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Name string `json:"name"`
@@ -205,6 +207,12 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusNotFound, "run_not_found"
 	case errors.Is(err, runs.ErrUncertain):
 		status, code = http.StatusServiceUnavailable, "tmux_unreachable"
+	case errors.Is(err, board.ErrFolderUnavailable):
+		status, code = http.StatusUnprocessableEntity, "folder_unavailable"
+	case errors.Is(err, folderpick.ErrBusy):
+		status, code = http.StatusConflict, "picker_busy"
+	case errors.Is(err, folderpick.ErrUnsupported):
+		status, code = http.StatusNotImplemented, "picker_unsupported"
 	default:
 		log.Print("lunar: ", err)
 	}
