@@ -146,6 +146,41 @@ try {
   check("the declared field reached the terminal", log().includes("opencode tenant example-tenant"));
   check("every banner is gone", await banner().isHidden());
 
+  step("Restart under an open Settings tab");
+  const restart = async () => {
+    output.push(lunar.output());
+    await lunar.stop();
+    lunar = await startLunar(data, env, address);
+  };
+  await page.evaluate(() => { window.sameDocument = true; });
+  const refused = [];
+  page.on("response", (r) => { if (r.status() === 403) refused.push(new URL(r.url()).pathname); });
+  const reread = (path) => page.waitForResponse((r) => r.url().endsWith(path) && r.ok(), { timeout: 15000 }).then(() => true, () => false);
+  await restart();
+  const rereads = [reread("/api/runtimes/opencode/signin"), reread("/api/onboarding/runtimes/codex/models")];
+  await click("Check again");
+  check("both protected reads succeed again", (await Promise.all(rereads)).every(Boolean));
+  check("they were first refused as stale", refused.length === 2, refused.join(", "));
+  check("all three rows are Ready", await status("claude", "Ready") && await status("codex", "Ready") && await status("opencode", "Ready"));
+  check("with their model pills", await row("claude").locator("li.pill").count() >= 9 && await shows(row("codex").getByText("GPT B", { exact: true })) && await row("opencode").locator("li.pill").count() === 2);
+
+  rmSync(join(state, "codex.signed"));
+  await click("Check again");
+  check("Codex is signed out", await status("codex", "Signed out"));
+  await restart();
+  await click("Log in Codex");
+  await click("Open sign-in");
+  check("a new action works with no check in between", await shows(link()));
+  const first = await link().getAttribute("href");
+  await restart();
+  check("an interrupted sign-in says why and how to retry", await shows(dialog().getByText("Lunar restarted, so that sign-in ended. Start it again.")));
+  await click("Open sign-in");
+  check("the retry gets a new link", await until(async () => await link().count() === 1 && await link().getAttribute("href") !== first));
+  const login = new URL(await link().getAttribute("href")).searchParams.get("login");
+  writeFileSync(join(state, `callback-${login}`), "");
+  check("and completes", await status("codex", "Ready"));
+  check("the tab was never reloaded", await page.evaluate(() => window.sameDocument === true));
+
   step("Sign-in completed outside Lunar");
   rmSync(join(state, "codex.signed"));
   await land();

@@ -259,3 +259,109 @@ test("a passive check joins an in-flight explicit refresh", async () => {
   assert.equal(name(await explicit), "New catalog");
   assert.equal(name(await passive), "New catalog");
 });
+
+// A scripted Lunar that can restart: protected paths refuse any token but the
+// current process's, before doing anything, as the real server does. Each test
+// takes a fresh module so no cached token or attempt leaks between them.
+let copies = 0;
+async function restartable(handle) {
+  const lunar = { generation: 1, sessions: 0, calls: [], restart() { this.generation++; } };
+  globalThis.window = { open() {} };
+  globalThis.fetch = async (path, options = {}) => {
+    const body = (value, status = 200) => ({ ok: status < 400, status, json: async () => value });
+    if (path === "/api/session") { lunar.sessions++; return body({ token: `t${lunar.generation}` }); }
+    if (path === "/api/runtimes") {
+      return body({ runtimes: ["codex", "opencode"].map((id) => ({
+        id, name: id,
+        install: { state: "installed", path: `/bin/${id}` },
+        version: { state: "supported", value: "1.0.0" },
+        auth: { state: "signed_in" }, models: { state: "not_probed" },
+      })) });
+    }
+    const token = options.headers["X-Lunar-Session"];
+    const ok = token === `t${lunar.generation}`;
+    lunar.calls.push({ path, ok, body: options.body });
+    if (!ok) return body({ error: "no_session" }, 403);
+    return handle(path, body);
+  };
+  lunar.sent = (suffix) => lunar.calls.filter((c) => c.path.endsWith(suffix));
+  lunar.adapter = await import(`../../cmd/lunar/web/adapter.js?restart=${++copies}`);
+  return lunar;
+}
+const catalogs = (path, body) => path.endsWith("/signin")
+  ? body({ signedIn: true, models: { groups: [{ name: "Acme", models: [{ key: "a/x", name: "X" }] }] } })
+  : body({ models: [{ id: "m", name: "M" }] });
+const states = (snapshot) => snapshot.runtimes.map((r) => `${r.auth.state}/${r.models.state}`);
+const READY = ["signed_in/listed", "signed_in/listed"];
+const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("simultaneous reads refused after a restart share one renewal", async () => {
+  const lunar = await restartable(catalogs);
+  assert.deepEqual(states(await lunar.adapter.loadRuntimes()), READY);
+  assert.equal(lunar.sessions, 1);
+  lunar.restart();
+  assert.deepEqual(states(await lunar.adapter.loadRuntimes({ refresh: true })), READY);
+  assert.equal(lunar.sessions, 2);
+  assert.equal(lunar.calls.filter((c) => !c.ok).length, 2);
+});
+
+test("a session still refused after renewal fails the check, not the providers", async () => {
+  const lunar = await restartable((path, body) => body({ error: "no_session" }, 403));
+  await assert.rejects(lunar.adapter.loadRuntimes(), (e) => e.code === "no_session");
+  await tick(20);
+  assert.equal(lunar.calls.length, 4, "each read is sent at most twice");
+});
+
+test("other refusals never renew the session or repeat a request", async () => {
+  for (const [error, status] of [["wrong_attempt", 403], [undefined, 403], ["no_session", 500]]) {
+    const lunar = await restartable((path, body) => body({ error }, status));
+    await assert.rejects(lunar.adapter.runtimeActions.update("claude"), (e) => e.status === status);
+    assert.equal(lunar.sessions, 1);
+    assert.equal(lunar.calls.length, 1);
+  }
+});
+
+test("an action after a restart takes effect exactly once", async () => {
+  const lunar = await restartable((path, body) => path.endsWith("/update") ? body({ state: "updated" }) : catalogs(path, body));
+  await lunar.adapter.loadRuntimes();
+  lunar.restart();
+  await lunar.adapter.runtimeActions.update("claude");
+  assert.deepEqual(lunar.sent("/update").map((c) => c.ok), [false, true]);
+});
+
+const signIn = (path, body) => path.endsWith("/start")
+  ? body({ flow: "f", nonce: "n", event: { kind: "input", question: "q", masked: true } })
+  : body({ flow: "f", event: { kind: "input", question: "q", masked: true } });
+
+test("a restart ends a sign-in without replaying its secret", async () => {
+  const lunar = await restartable((path, body) => path.endsWith("/signin") || path.endsWith("/models") ? catalogs(path, body) : signIn(path, body));
+  const { runtimeActions, loadRuntimes } = lunar.adapter;
+  const ended = runtimeActions.login("claude", { action: "claude.console" }).then(() => null, (e) => e);
+  await tick(20);
+  lunar.restart();
+  await loadRuntimes(); // renews the shared token; the old attempt must not borrow it
+  await assert.rejects(runtimeActions.answerLogin("claude", "secret"), (e) => e.code === "restarted");
+  const error = await ended;
+  assert.equal(error.code, "restarted");
+  assert.match(error.notice, /Start it again/);
+  assert.deepEqual(lunar.sent("/input").map((c) => c.ok), [false]);
+  assert.equal(lunar.sent("/start").length, 1, "the login is not replayed");
+  assert.equal(lunar.sent("/cancel").length, 0);
+  // The user's own retry works.
+  const again = runtimeActions.login("claude", { action: "claude.console" }).then(() => "done", (e) => e.code);
+  await tick(20);
+  await runtimeActions.cancelLogin("claude");
+  assert.equal(await again, "cancelled");
+  assert.equal(lunar.sent("/start").filter((c) => c.ok).length, 2);
+});
+
+test("cancelling a sign-in of the old process releases it at once", async () => {
+  const lunar = await restartable(signIn);
+  const { runtimeActions } = lunar.adapter;
+  const ended = runtimeActions.login("claude", { action: "claude.console" }).then(() => "done", (e) => e.code);
+  await tick(20);
+  lunar.restart();
+  await runtimeActions.cancelLogin("claude");
+  assert.equal(await ended, "cancelled");
+  assert.deepEqual(lunar.sent("/cancel").map((c) => c.ok), [false]);
+});

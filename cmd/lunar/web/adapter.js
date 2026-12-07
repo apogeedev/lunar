@@ -3,11 +3,13 @@
 // where cells has one { column, count, cards: [{ id, title }] } per column and
 // the lane with an empty slug is Unassigned.
 
-// Failed requests throw an Error whose code is the server's error code, if any.
+// Failed requests throw an Error with the HTTP status and, as its code, the
+// server's error code, if any.
 async function request(path, options) {
   const response = await fetch(path, options);
   if (response.ok) return response;
   const error = new Error(`${path}: ${response.status}`);
+  error.status = response.status;
   error.code = (await response.json().catch(() => ({}))).error;
   throw error;
 }
@@ -64,7 +66,9 @@ export async function archiveCard(id) {
 // `key` is the model's identity and `name` only its label, so two models that
 // share a label stay distinct. Claude's catalog comes with the row; Codex's and
 // OpenCode's come from their own read-only endpoints. A catalog that cannot be
-// read is a model timeout, which never affects sign-in.
+// read is a model timeout, which never affects sign-in. A session the server
+// still refuses after renewal fails the whole check instead: it says nothing
+// about any provider.
 //
 // OpenCode's aggregate credential list cannot tell a signed-in provider from
 // the free fallback, so its sign-in state comes from the provider-aware check.
@@ -141,6 +145,7 @@ async function loadDetails(row) {
     }));
     return { auth: { state: "signed_in" }, models: { state: "listed", groups } };
   } catch (error) {
+    if (staleSession(error)) throw error;
     // A failed or timed-out inspection is not "signed out", and never counts
     // as signed in.
     console.error(error);
@@ -162,21 +167,55 @@ async function loadModels(row) {
       return { state: "listed", groups: [{ provider: "", models: models.map((m) => modelItem(m.id, m.name)) }] };
     }
   } catch (error) {
+    if (staleSession(error)) throw error;
     console.error(error);
     return { state: "timeout", groups: [] };
   }
   return { state: "not_probed", groups: [] };
 }
 
-// Onboarding calls carry the per-process session token a foreign page cannot get.
-let sessionToken = null;
-async function session(path, options = {}) {
-  sessionToken ??= (await (await request("/api/session")).json()).token;
-  return request(path, { ...options, headers: { ...options.headers, "X-Lunar-Session": sessionToken } });
+// Onboarding calls carry the per-process session token a foreign page cannot
+// get. A restarted Lunar refuses the old one with no_session, before doing
+// anything else with the request.
+const staleSession = (error) => error.status === 403 && error.code === "no_session";
+let sessionToken = null; // promise of the token, shared by every caller
+
+function currentToken() {
+  if (!sessionToken) {
+    const pending = request("/api/session").then(async (response) => (await response.json()).token);
+    pending.catch(() => { if (sessionToken === pending) sessionToken = null; });
+    sessionToken = pending;
+  }
+  return sessionToken;
 }
 
-function post(path, body) {
-  return session(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
+const withToken = (path, options, token) =>
+  request(path, { ...options, headers: { ...options.headers, "X-Lunar-Session": token } });
+
+// On no_session only, renews the token and sends the request once more: the
+// refused one had no effect. Any other failure is left to the caller, so
+// nothing is repeated when its outcome is unknown. `onToken` is told the token
+// of each send.
+async function session(path, options = {}, onToken) {
+  for (let renewed = false; ; renewed = true) {
+    const pending = currentToken();
+    const token = await pending;
+    onToken?.(token);
+    try {
+      return await withToken(path, options, token);
+    } catch (error) {
+      if (renewed || !staleSession(error)) throw error;
+      // Callers refused together share one renewal; a late refusal of the old
+      // token leaves the new one in place.
+      if (sessionToken === pending) sessionToken = null;
+    }
+  }
+}
+
+const json = (body) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
+
+function post(path, body, onToken) {
+  return session(path, json(body), onToken);
 }
 
 function failure(code, notice, extra) {
@@ -236,7 +275,7 @@ async function login(id, { action, onEvent } = {}) {
     throw failure("terminal_login", "Log in to this runtime with its own command in a terminal, then choose Check again.");
   }
   if (logins.has(id)) throw failure("conflict", "A sign-in is already in progress for this runtime.");
-  const attempt = { id, flow: null, nonce: null, cancelled: false, event: null };
+  const attempt = { id, flow: null, nonce: null, token: null, cancelled: false, event: null };
   attempt.finished = new Promise((resolve) => { attempt.finish = resolve; });
   logins.set(id, attempt); // registered before any await so a Cancel always finds it
   const cancelled = () => failure("cancelled");
@@ -249,7 +288,8 @@ async function login(id, { action, onEvent } = {}) {
     if (attempt.cancelled) throw cancelled(); // cancelled while the old flow was being released
     let status;
     try {
-      status = await (await post(`/api/onboarding/${encodeURIComponent(id)}/start`, { action })).json();
+      const path = `/api/onboarding/${encodeURIComponent(id)}/start`;
+      status = await (await post(path, { action }, (token) => { attempt.token = token; })).json();
     } catch (error) {
       if (attempt.cancelled) throw cancelled();
       throw error;
@@ -283,7 +323,7 @@ async function login(id, { action, onEvent } = {}) {
       await sleep(1000);
       if (attempt.cancelled) throw cancelled();
       try {
-        status = await (await session(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}`)).json();
+        status = await (await flowRequest(attempt)).json();
         misses = 0;
       } catch (error) {
         // The server keeps the flow alive whether or not a status read worked,
@@ -291,6 +331,7 @@ async function login(id, { action, onEvent } = {}) {
         // a persistent failure gives up, and then the flow is cancelled first so
         // the runtime can start a new sign-in.
         if (attempt.cancelled) throw cancelled();
+        if (error.code === "restarted") throw error; // there is no flow left to cancel
         if (++misses >= POLL_MISSES) {
           attempt.cancelled = true;
           await sendCancel(attempt);
@@ -309,8 +350,21 @@ async function login(id, { action, onEvent } = {}) {
   }
 }
 
+// A flow lives and dies with the process that started it, so its requests keep
+// that process's token and are never renewed or repeated: no_session means the
+// attempt is over.
+async function flowRequest(attempt, suffix = "", options = {}) {
+  try {
+    return await withToken(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}${suffix}`, options, attempt.token);
+  } catch (error) {
+    if (!staleSession(error)) throw error;
+    throw failure("restarted", "Lunar restarted, so that sign-in ended. Start it again.");
+  }
+}
+
 // Cancels the server-side flow, retrying transient failures. Only an
-// acknowledgement (or the server saying the flow no longer exists) releases it;
+// acknowledgement (or the server saying the flow no longer exists, or a restart)
+// releases it;
 // otherwise the attempt is kept in `stranded` so a later Cancel or Start retries.
 function sendCancel(attempt) {
   // Overlapping calls for one attempt share a single acknowledgement.
@@ -323,11 +377,11 @@ async function cancelFlow(attempt) {
   for (let tries = 0; tries < CANCEL_TRIES; tries++) {
     if (tries) await sleep(CANCEL_RETRY_MS);
     try {
-      await post(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}/cancel`, { nonce: attempt.nonce });
+      await flowRequest(attempt, "/cancel", json({ nonce: attempt.nonce }));
       release();
       return true;
     } catch (error) {
-      if (/: (404|410)$/.test(error.message)) { release(); return true; }
+      if (error.code === "restarted" || error.status === 404 || error.status === 410) { release(); return true; }
       console.error(error);
     }
   }
@@ -340,11 +394,11 @@ async function cancelFlow(attempt) {
 async function answerLogin(id, value) {
   const attempt = logins.get(id);
   if (!attempt?.flow || attempt.cancelled) throw failure("conflict", "That sign-in isn’t waiting for an answer.");
-  await post(`/api/onboarding/flows/${encodeURIComponent(attempt.flow)}/input`, {
+  await flowRequest(attempt, "/input", json({
     nonce: attempt.nonce,
     question: attempt.event?.question,
     value,
-  });
+  }));
 }
 
 // Cancels the active sign-in, whether or not the server has replied to its
