@@ -136,7 +136,8 @@ addEventListener("pagehide", () => {
 addEventListener("pageshow", (event) => { if (event.persisted) claimDrafts(); });
 
 // The text of a withdrawal goes to one tab only, whichever has it first. The
-// operations already answered are shared by the tabs.
+// operations already answered are shared by the tabs. None is ever forgotten:
+// Lunar goes on answering for it, and a copy may ask at any later time.
 const TAKEN = "lunar.taken";
 
 function taken() {
@@ -150,7 +151,7 @@ function taken() {
 
 function record(ops) {
   try {
-    localStorage.setItem(TAKEN, JSON.stringify(ops.slice(-200)));
+    localStorage.setItem(TAKEN, JSON.stringify(ops));
     return true;
   } catch (error) {
     console.warn(error);
@@ -178,9 +179,6 @@ const TEXT_UNSTORED = "The message is cancelled, but browser storage is full, so
 const CANCEL_UNSTORED = "Browser storage is full, so the message wasn’t cancelled: its text could be lost. Free some space, then try again.";
 const SEND_UNSTORED = "Browser storage is full, so this wasn’t sent: an unconfirmed send could be lost. Free some space, then try again.";
 const OWNED = "Another open tab is still handling that cancel, so its text will return there.";
-// How long a held withdrawal waits before it is taken over, for the tab that
-// made it to come back from a reload.
-const RELOAD_MS = 2000;
 
 const SEND_REFUSED = {
   stale: "The agent’s request changed before this arrived. Check it, then send again.",
@@ -446,36 +444,57 @@ export function composer(first, { activity, ended }) {
     await settle(wanted);
   }
 
-  // Asks again for a held withdrawal, unless the tab that made it is still
-  // open. An ended run still answers for one made while it was live, and `act`
-  // does nothing there.
-  const recovering = new Set();
+  // Whether the tab that made a withdrawal is open and running.
+  async function ownedElsewhere(op) {
+    if (!navigator.locks || owners.has(op)) return false;
+    const { held } = await navigator.locks.query();
+    return held.some(({ name }) => name === `lunar.owner.${op}`);
+  }
+
+  // Asks again for a held withdrawal. A tab that is reloading looks the same as
+  // one that has gone, so no wait can tell them apart: only the user can.
   async function recover(cancel) {
-    if (recovering.has(cancel.op)) return;
-    recovering.add(cancel.op);
     say("");
-    await new Promise((resolve) => setTimeout(resolve, RELOAD_MS));
+    if (await ownedElsewhere(cancel.op)) {
+      say(OWNED);
+      return;
+    }
+    if (closed || dialog) return;
+    const keep = button("Keep waiting", { autofocus: "" }, () => dialog.close());
+    const take = button("Take it here", { class: "danger" }, () => {
+      dialog.close();
+      takeOver(cancel);
+    });
+    ask("take-confirm", "Take the text back here?",
+      [el("p", {}, "Do this only if the tab where you cancelled is closed, or is this one. If that tab is still open or reloading, keep waiting: the text returns there.")],
+      [keep, take]);
+  }
+
+  // An ended run still answers for a withdrawal made while it was live, and
+  // `act` does nothing there.
+  async function takeOver(cancel) {
     const wanted = () => !closed && loadDraft(id).cancels.some(({ op }) => op === cancel.op);
-    if (wanted() && !(await own(cancel.op))) say(OWNED);
-    else if (wanted() && !over) withdraw(cancel.input, true);
-    else if (wanted()) {
+    if (!wanted()) return;
+    if (!(await own(cancel.op))) say(OWNED);
+    else if (!over) withdraw(cancel.input, true);
+    else {
       change(id, (draft) => cancelling(draft, cancel));
       draw();
       await poll();
       draw();
     }
-    recovering.delete(cancel.op);
   }
 
   function withdraw(inputID, keep) {
     act(() => cancel(inputID, keep)).then(() => { if (keep && !closed && !over) input.focus(); });
   }
 
-  async function stopTurn(request) {
+  async function stopTurn(request, unlessQueued) {
     try {
-      view = await interruptRun(id, request);
+      view = await interruptRun(id, request, unlessQueued);
     } catch (error) {
       console.warn(error);
+      if (error.code === "queued") return error.code;
       say(error.code === "stale" ? "Nothing was interrupted: the turn or its request changed."
         : error.code === "not_sent" ? "The interrupt wasn’t sent. Try again."
           : "Couldn’t confirm the interrupt.");
@@ -494,11 +513,26 @@ export function composer(first, { activity, ended }) {
     const request = view.request?.id ?? "";
     act(async () => {
       // Another tab may have queued something: that comes back first.
+      if (await stopTurn(request, true) !== "queued") return;
       const now = await loadInteraction(id);
       apply(now);
       if (now.queue?.state === "queued") await cancel(now.queue.id, true);
-      else await stopTurn(request);
+      else say("Nothing was interrupted: the queued message changed.");
     });
+  }
+
+  // Asks before something that cannot be undone.
+  function ask(name, title, body, actions) {
+    dialog = el("dialog", { class: `confirm ${name}`, "aria-labelledby": `${name}-title` },
+      el("h2", { id: `${name}-title` }, title), ...body,
+      el("div", { class: "actions" }, ...actions));
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      dialog = null;
+      if (!closed && !over) (name === "end-confirm" ? end : input).focus();
+    });
+    document.body.append(dialog);
+    dialog.showModal();
   }
 
   function confirmEnd() {
@@ -518,19 +552,10 @@ export function composer(first, { activity, ended }) {
         confirm.disabled = keep.disabled = false;
       }
     });
-    dialog = el("dialog", { class: "confirm end-confirm", "aria-labelledby": "end-title" },
-      el("h2", { id: "end-title" }, "End this session?"),
-      el("p", {}, "This stops the agent’s process for this run only. A queued message will not be sent. The transcript stays readable from the card."),
-      failed,
-      el("div", { class: "actions" }, keep, confirm));
+    ask("end-confirm", "End this session?",
+      [el("p", {}, "This stops the agent’s process for this run only. A queued message will not be sent. The transcript stays readable from the card."), failed],
+      [keep, confirm]);
     dialog.addEventListener("cancel", (event) => { if (confirm.disabled) event.preventDefault(); });
-    dialog.addEventListener("close", () => {
-      dialog.remove();
-      dialog = null;
-      if (!closed && !over) end.focus();
-    });
-    document.body.append(dialog);
-    dialog.showModal();
   }
 
   input.addEventListener("input", () => {

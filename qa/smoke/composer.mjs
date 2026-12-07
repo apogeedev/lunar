@@ -121,9 +121,30 @@ try {
   await page.waitForTimeout(1500);
   await box.press("Escape");
   check("a pending request is named", await until(() => interrupts.length === 3) && interrupts[2].request === "q1");
+  await until(() => page.locator(".stop-turn").isEnabled()); // answered, before unrouting
   seed("append", one, [["resolved", { id: "q1" }]]);
   await page.unroute("**/interrupt");
   await page.waitForTimeout(1500);
+
+  // Another tab queues after Escape was pressed and before it reaches Lunar.
+  seed("append", one, [working]);
+  await until(() => page.locator(".stop-turn").isVisible());
+  await box.fill("");
+  let parked;
+  await page.route("**/interrupt", (route) => { parked = route; });
+  await box.press("Escape");
+  await until(() => parked);
+  await page.evaluate(async (run) => {
+    const { sendFollowUp } = await import("/adapter.js");
+    await sendFollowUp(run, { id: "raced", replaces: "", request: "", text: "queued meanwhile" });
+  }, one);
+  const reply = page.waitForResponse("**/interrupt");
+  await parked.continue();
+  const answer = await (await reply).json();
+  check("Escape does not interrupt over a follow-up queued meanwhile", answer.error === "queued"
+    && await value("queued meanwhile") && await noQueue(), answer.error);
+  await page.unroute("**/interrupt");
+  await box.fill("");
 
   step("A refused or unconfirmed send");
   await page.route("**/queue", (route) => route.fulfill({ status: 409, json: { error: "conflict" } }));
@@ -372,7 +393,10 @@ try {
   const [twin] = await Promise.all([context.waitForEvent("page"), page.evaluate(() => { window.open(location.href); })]);
   const theirRecover = twin.getByRole("button", { name: "Take text back" });
   await theirRecover.waitFor();
-  if (offered) await recoverButton.click();
+  if (offered) {
+    await recoverButton.click();
+    await page.getByRole("button", { name: "Take it here" }).click();
+  }
   check("the text can be taken back after visiting another origin", offered && await value("withdraw me once"));
   check("and then in no other tab", await until(async () => (await theirRecover.count()) === 0)
     && (await twin.locator(".composer textarea").inputValue()) === "");
@@ -392,6 +416,56 @@ try {
   await page.unroute("**/inputs/*", offline);
   check("and the original still gets it", await value("withdraw me once") && await noQueue());
   await eager.close();
+
+  // A copy asks while the original is reloading, for longer than any wait.
+  await pendingCancel();
+  const impatient = await copy();
+  let resume;
+  const stalled = new Promise((resolve) => { resume = resolve; });
+  const hang = async (route) => { await stalled; await route.continue(); };
+  await page.route("**/composer.js", hang);
+  const asked = page.waitForRequest("**/composer.js");
+  await page.reload({ waitUntil: "commit" });
+  await asked;
+  await context.unroute("**/inputs/*", offline);
+  await impatient.getByRole("button", { name: "Take text back" }).click();
+  const question = impatient.locator("dialog.take-confirm");
+  await question.waitFor();
+  await impatient.waitForTimeout(3000);
+  check("a copy asks before taking it from a tab that is reloading",
+    (await impatient.locator(".composer textarea").inputValue()) === "" && (await view(one)).queue.state === "queued");
+  await question.getByRole("button", { name: "Keep waiting" }).click();
+  resume();
+  await box.waitFor();
+  await page.unroute("**/composer.js", hang);
+  check("and the original gets it once loaded", await value("withdraw me once") && await noQueue()
+    && (await impatient.locator(".composer textarea").inputValue()) === "");
+  await impatient.close();
+
+  // A copy that was away while many later withdrawals were recorded.
+  await pendingCancel();
+  const stale = await copy();
+  const staleAt = stale.url();
+  await stale.goto(`${server.url}/style.css`);
+  await context.unroute("**/inputs/*", offline);
+  await value("withdraw me once");
+  await page.evaluate(() => {
+    const ops = JSON.parse(localStorage.getItem("lunar.taken"));
+    const later = Array.from({ length: 250 }, (_, i) => `later-${i}`);
+    localStorage.setItem("lunar.taken", JSON.stringify([...ops, ...later]));
+  });
+  await box.press("Enter");
+  await queuedText("withdraw me once");
+  await box.fill("");
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  await value("withdraw me once");
+  await stale.goto(staleAt);
+  await stale.locator(".composer textarea").waitFor();
+  await stale.waitForTimeout(2500);
+  check("an old copy is never offered text already returned",
+    (await stale.getByRole("button", { name: "Take text back" }).count()) === 0
+    && (await stale.locator(".composer textarea").inputValue()) === "");
+  await stale.close();
 
   // The claim that keeps a withdrawal to one tab cannot be written.
   await box.press("Enter");

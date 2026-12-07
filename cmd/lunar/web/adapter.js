@@ -100,8 +100,9 @@ export async function cancelInput(run, input, op) {
 }
 
 // Stops the turn in progress; `request` is the outstanding request seen, or "".
-export async function interruptRun(run, request) {
-  return (await session(`${runPath(run)}/interrupt`, jsonAs("POST", { request }))).json();
+// With `unlessQueued`, a waiting follow-up refuses it with the code "queued".
+export async function interruptRun(run, request, unlessQueued = false) {
+  return (await session(`${runPath(run)}/interrupt`, jsonAs("POST", { request, unlessQueued }))).json();
 }
 
 export async function endRun(run) {

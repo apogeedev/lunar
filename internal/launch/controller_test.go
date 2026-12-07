@@ -532,10 +532,17 @@ func TestQueue(t *testing.T) {
 	if in, err := f.c.Cancel(ctx, run.ID, "b", "op"); err != nil || in.Text != "text b" {
 		t.Fatalf("repeated cancel = %+v, %v", in, err)
 	}
+	// Queued after the caller last looked: the turn goes on, and the item stays.
+	if err := f.c.InterruptUnlessQueued(ctx, run.ID, ""); !errors.Is(err, ErrQueued) {
+		t.Fatalf("interrupt over a queued item: %v", err)
+	}
+	if got := f.view(run.ID).Queue.State; got != runs.Queued || f.activity(run.ID) == runs.ActivityIdle {
+		t.Fatalf("after a refused interrupt: %s, %s", got, f.activity(run.ID))
+	}
 	if _, err := f.c.Cancel(ctx, run.ID, "x", "op"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.c.Interrupt(ctx, run.ID, ""); err != nil {
+	if err := f.c.InterruptUnlessQueued(ctx, run.ID, ""); err != nil {
 		t.Fatal(err)
 	}
 	f.until(run.ID, "idle", func(View) bool { return f.activity(run.ID) == runs.ActivityIdle })
