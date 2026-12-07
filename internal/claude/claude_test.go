@@ -701,6 +701,54 @@ func TestStalePermissionBeforeFirstWrite(t *testing.T) {
 	}
 }
 
+func TestObservedHookOnlyReplacementIsStale(t *testing.T) {
+	input := map[string]string{"command": "make"}
+	// Another subagent's request, or the same one's again.
+	for _, agent := range []string{"a", "b"} {
+		r := newRig(t)
+		first := r.ask("p1", input)
+		dialog := permissionScreen("make", 0, "Yes", "No")
+		r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input, "agent_id": agent})
+		for range 2 { // the second after the hook file is gone
+			if got := r.observe(dialog).SelectorRequestID; got != "" {
+				t.Error(agent, "owner:", got)
+			}
+		}
+		p := &pane{frame: dialog}
+		err := r.a.Respond(context.Background(), r.run, p, first, launch.Answer{Outcome: "Yes"})
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+			t.Error(agent, err, p.got)
+		}
+		var st state
+		if err := json.Unmarshal([]byte(r.cursor), &st); err != nil || len(st.Calls) != 2 || !st.Calls[1].Temporary || !st.Calls[1].Asked {
+			t.Error(agent, "the new request is not kept:", r.cursor, err)
+		}
+	}
+}
+
+func TestPermissionHookMatchesItsAgent(t *testing.T) {
+	r := newRig(t)
+	input := map[string]string{"command": "make"}
+	for _, who := range [][2]string{{"p1", "a"}, {"p2", "b"}} {
+		id, agent := who[0], who[1]
+		r.hook("PreToolUse", map[string]any{"tool_name": "Bash", "tool_input": input, "tool_use_id": id, "agent_id": agent})
+	}
+	r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input, "agent_id": "b"})
+	dialog := permissionScreen("make", 0, "Yes", "No")
+	if got := r.observe(dialog).SelectorRequestID; got != "p2" {
+		t.Fatal("owner:", got)
+	}
+	p := &pane{frame: dialog}
+	p.react = func(p *pane, _ string) {
+		r.hook("PostToolUse", map[string]any{"tool_name": "Bash", "tool_input": input, "tool_use_id": "p2", "agent_id": "b"})
+		p.frame = composer("", "")
+	}
+	request := mustJSON(map[string]any{"id": "p2", "type": "permission", "options": []map[string]string{{"label": "Yes"}, {"label": "No"}}})
+	if err := r.a.Respond(context.Background(), r.run, p, request, launch.Answer{Outcome: "Yes"}); err != nil || !slices.Equal(p.got, []string{"Enter"}) {
+		t.Fatal(err, p.got)
+	}
+}
+
 // Dialogs as Claude Code 2.1.337 draws them.
 func TestDialogShowsTheWholeInput(t *testing.T) {
 	dashes := strings.Repeat("╌", 80)

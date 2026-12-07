@@ -23,7 +23,8 @@ import (
 
 // The session's transcript holds what was said and how each tool call ended.
 // Hooks tell sooner that a call is waiting for the user. Both name a call by its
-// tool-use ID, except the permission hook, which is matched by tool and input.
+// tool-use ID, except the permission hook, which is matched by agent, tool and
+// input.
 
 const (
 	askTool  = "AskUserQuestion"
@@ -35,6 +36,8 @@ type call struct {
 	ID    string          `json:"id"`
 	Name  string          `json:"name"`
 	Input json.RawMessage `json:"input,omitempty"`
+	// Agent is the subagent that made the call, empty for the session itself.
+	Agent string `json:"agent,omitempty"`
 	// Asked means a request was recorded, or, for a permission, is wanted.
 	Asked bool `json:"asked,omitempty"`
 	// Shown holds the options last recorded with a permission request.
@@ -59,6 +62,11 @@ type state struct {
 	Bypass     bool `json:"bypass,omitempty"`
 	// Stopped means a turn ended and no composer has been seen since.
 	Stopped bool `json:"stopped,omitempty"`
+}
+
+// is reports whether the call is that agent's, of that tool with that input.
+func (c *call) is(agent, name string, input json.RawMessage) bool {
+	return c.Agent == agent && c.Name == name && sameJSON(c.Input, input)
 }
 
 func (st *state) find(id string) *call {
@@ -133,7 +141,7 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	for _, h := range hooks {
 		o.hooks = append(o.hooks, h.file)
 		if h.Event == "PreToolUse" {
-			o.called(h.ToolUseID, h.Tool, h.Input)
+			o.called(h.ToolUseID, h.Agent, h.Tool, h.Input)
 		}
 	}
 	for _, h := range hooks {
@@ -227,13 +235,13 @@ func (o *observation) interrupted(s screen) error {
 }
 
 // called learns of a tool call, from a hook or the transcript.
-func (o *observation) called(id, name string, input json.RawMessage) {
+func (o *observation) called(id, agent, name string, input json.RawMessage) {
 	if id == "" || o.st.find(id) != nil || slices.Contains(o.st.Done, id) {
 		return
 	}
-	c := &call{ID: id, Name: name, Input: input}
+	c := &call{ID: id, Agent: agent, Name: name, Input: input}
 	// A request recorded under a temporary ID now gets the real one.
-	i := slices.IndexFunc(o.st.Calls, func(t *call) bool { return t.Temporary && t.Name == name && sameJSON(t.Input, input) })
+	i := slices.IndexFunc(o.st.Calls, func(t *call) bool { return t.Temporary && t.is(agent, name, input) })
 	if i >= 0 {
 		old := o.st.Calls[i]
 		c.Asked, c.Shown = old.Asked, old.Shown
@@ -557,21 +565,24 @@ func (o *observation) hook(h hookFile) error {
 		if h.Tool == askTool || h.Tool == planTool {
 			return nil
 		}
+		// Several identical calls not yet asked about are all marked: nothing
+		// says which this is, so none of them is offered.
+		claimed := false
 		for _, c := range o.st.Calls {
-			if !c.Asked && c.Name == h.Tool && sameJSON(c.Input, h.Input) {
-				c.Asked = true
-				return nil
+			if !c.Asked && c.is(h.Agent, h.Tool, h.Input) {
+				c.Asked, claimed = true, true
 			}
 		}
-		if !slices.ContainsFunc(o.st.Calls, func(c *call) bool { return c.Name == h.Tool && sameJSON(c.Input, h.Input) }) {
-			// Named for this hook, not for what it asks: the same call may
-			// be asked about again.
-			sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d", h.file, h.modified))
-			id := fmt.Sprintf("%s%x", temporary, sum[:8])
-			o.st.Calls = append(o.st.Calls, &call{ID: id, Name: h.Tool, Input: h.Input, Asked: true, Temporary: true})
-			// Noted before the request can be answered, for Respond.
-			return o.a.note(o.run, "pending", occurrence{ID: id, Tool: h.Tool, Input: h.Input, Offset: o.st.Offset, Hooks: o.hooks})
+		if claimed {
+			return nil
 		}
+		// A request of its own, even beside an identical one already asked
+		// about. Named for this hook, not for what it asks.
+		sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d", h.file, h.modified))
+		id := fmt.Sprintf("%s%x", temporary, sum[:8])
+		o.st.Calls = append(o.st.Calls, &call{ID: id, Agent: h.Agent, Name: h.Tool, Input: h.Input, Asked: true, Temporary: true})
+		// Noted before the request can be answered, for Respond.
+		return o.a.note(o.run, "pending", occurrence{ID: id, Agent: h.Agent, Tool: h.Tool, Input: h.Input, Offset: o.st.Offset, Hooks: o.hooks})
 	case "PostToolUse", "PostToolUseFailure":
 		// The transcript says more, but has nothing of a subagent's calls.
 		if h.Agent != "" {
@@ -593,6 +604,7 @@ const temporary = "pending-"
 // of earlier calls.
 type occurrence struct {
 	ID     string          `json:"id"`
+	Agent  string          `json:"agent,omitempty"`
 	Tool   string          `json:"tool"`
 	Input  json.RawMessage `json:"input"`
 	Offset int64           `json:"offset"`
@@ -625,7 +637,8 @@ func (a *Adapter) canonical(run runs.Run, id string) (real string, sole bool) {
 	if err != nil {
 		return "", false
 	}
-	if path := a.transcriptPath(run, hooks); path != "" {
+	// The transcript holds only the session's own calls.
+	if path := a.transcriptPath(run, hooks); path != "" && from.Agent == "" {
 		b, err := os.ReadFile(path)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) || int64(len(b)) < from.Offset {
 			return "", false
@@ -647,7 +660,7 @@ func (a *Adapter) canonical(run runs.Run, id string) (real string, sole bool) {
 	asked := false
 	for _, h := range hooks {
 		switch {
-		case slices.Contains(from.Hooks, h.file) || !same(h.Tool, h.Input):
+		case slices.Contains(from.Hooks, h.file) || h.Agent != from.Agent || !same(h.Tool, h.Input):
 		case h.ToolUseID != "":
 			found(h.ToolUseID)
 		case h.Event == "PermissionRequest":
@@ -772,7 +785,7 @@ func (o *observation) entry(e entry, sent []json.RawMessage) {
 		case "image":
 			said = append(said, "[image]")
 		case "tool_use":
-			o.called(b.ID, b.Name, b.Input)
+			o.called(b.ID, "", b.Name, b.Input)
 			if b.Name != askTool && b.Name != planTool {
 				o.emit("call:"+b.ID, "tool_call", map[string]any{"id": b.ID, "name": b.Name, "input": b.Input})
 			}
