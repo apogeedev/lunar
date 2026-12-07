@@ -3,6 +3,7 @@ package runs
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -33,6 +34,10 @@ type Terminal struct {
 	// the first one.
 	screen string
 	height int
+	// styled is the styled capture inspected by Solid. Writes after Solid must
+	// still see these cells, even if their plain text has not changed.
+	styled    string
+	styledSet bool
 }
 
 // Terminal returns the pane of a live run.
@@ -147,6 +152,7 @@ func (t *Terminal) Frame(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("unrecognized capture: %w", ErrUncertain)
 	}
 	t.screen, t.height = strings.TrimSuffix(screen, "\n"), height
+	t.styled, t.styledSet = "", false
 	return frame, nil
 }
 
@@ -176,10 +182,27 @@ func (t *Terminal) unchanged(ctx context.Context, command string) (string, error
 		"if-shell -F" + target + " '" + t.readable(t.height) + "' {\n" +
 		t.readRows(now, t.height) +
 		"if-shell -F" + target + " '" + equals(now, "#{"+seen+"}") + "' {\n" +
-		command + "\ndisplay-message -p " + done + "\n}\n}\n" +
+		t.guardedWrite(name, command) + "}\n}\n" +
 		"set-option -p -u" + target + " " + seen + "\n" +
 		"set-option -p -u" + target + " " + now + "\n"
 	return t.run(ctx, script, "source-file", "-")
+}
+
+// guardedWrite keeps a style-sensitive Solid observation attached to the
+// following pane write. tmux captures the styled pane and checks it within the
+// same source-file operation that checks the plain rows and sends the input.
+func (t *Terminal) guardedWrite(name, command string) string {
+	write := command + "\ndisplay-message -p " + done + "\n"
+	if !t.styledSet {
+		return write
+	}
+	buffer := name + "_style"
+	want := base64.StdEncoding.EncodeToString([]byte(t.styled))
+	check := "test \"$(" + quoted(t.tmux.bin) + " -S " + quoted(t.socket) +
+		" show-buffer -b " + buffer + " | base64 | tr -d '\\n')\" = " + quoted(want)
+	return "capture-pane -e -J -b " + buffer + " -t " + t.pane.PaneID + "\n" +
+		"if-shell " + quoted(check) + " {\n" + write + "}\n" +
+		"delete-buffer -b " + buffer + "\n"
 }
 
 // Solid returns the last frame with its faint characters blanked, which is how a
@@ -193,6 +216,7 @@ func (t *Terminal) Solid(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	t.styled, t.styledSet = out, true
 	return solid(out), nil
 }
 

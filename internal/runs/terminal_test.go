@@ -71,3 +71,65 @@ func TestSolidDescribesOnlyTheLastFrame(t *testing.T) {
 		}
 	}
 }
+
+func TestSolidGuardRejectsStyleOnlyReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+	}{
+		{"hint becomes draft", "\033[2mhint\033[0m", "\033[0mhint"},
+		{"draft becomes hint", "\033[0mhint", "\033[2mhint\033[0m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := context.Background()
+			script := "stty -echo; printf '\\033[1;1H" + tc.first +
+				"'; read x; printf '\\033[1;1H" + tc.second + "'; read y; sleep 60"
+			run, err := f.m.Start(ctx, f.spec("c"), "", func(Run) (Command, error) {
+				return Command{Argv: []string{"/bin/sh", "-c", script}}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			term, err := f.m.Terminal(ctx, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other, err := f.m.Terminal(ctx, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				frame, err := term.Frame(ctx)
+				if err == nil && strings.Contains(frame, "hint") {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("no initial frame: ", frame, err)
+				}
+			}
+			if _, err := term.Solid(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := other.Keys(ctx, "Enter"); err != nil {
+				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				if _, err := other.Frame(ctx); err == nil {
+					styled, err := other.Solid(ctx)
+					if err == nil && strings.Contains(styled, "hint") == !strings.Contains(tc.second, "[2m") {
+						break
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("no replacement frame")
+				}
+			}
+			if err := term.Paste(ctx, "DO-NOT-APPEND"); !errors.Is(err, ErrNotSent) {
+				t.Fatal("paste reached replacement: ", err)
+			}
+			if err := term.Keys(ctx, "Enter"); !errors.Is(err, ErrNotSent) {
+				t.Fatal("enter reached replacement: ", err)
+			}
+		})
+	}
+}

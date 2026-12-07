@@ -308,6 +308,14 @@ default_mode_request_user_input = true
 		s.send(text)
 		s.idle(text)
 	}
+	// A literal continuation-line glyph is user content, not the composer's
+	// leading cursor marker.
+	unicode := "first line\n› second line"
+	s.send(unicode)
+	s.idle("multiline glyph")
+	if got := strings.Count(s.events(), `"text":"first line\n› second line"`); got != 1 {
+		t.Fatal("multiline glyph arrived ", got, " times:\n", s.events())
+	}
 
 	// Codex trims a message: all inside it arrives exactly, and what either end
 	// lost is noted with the message as written.

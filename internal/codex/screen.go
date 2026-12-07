@@ -345,9 +345,12 @@ func (s *screen) composer() {
 // typed is the text of an input box.
 func typed(rows []string) string {
 	var out []string
-	for _, r := range rows {
+	for i, r := range rows {
 		r = strings.TrimSpace(r)
-		out = append(out, strings.TrimSpace(strings.TrimPrefix(r, cursorMark)))
+		if i == 0 {
+			r = strings.TrimPrefix(r, cursorMark)
+		}
+		out = append(out, strings.TrimSpace(r))
 	}
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }
