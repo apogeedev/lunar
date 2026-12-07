@@ -225,7 +225,21 @@ type pane struct {
 	writes []string
 }
 
-func (p *pane) Frame(context.Context) (string, error) { return p.frames[0], nil }
+// real marks a frame whose input box holds what reads like a hint as typed
+// text, which Codex does not draw faint.
+const real = "\x00"
+
+func (p *pane) Frame(context.Context) (string, error) {
+	return strings.TrimSuffix(p.frames[0], real), nil
+}
+
+func (p *pane) Solid(context.Context) (string, error) {
+	frame, typed := strings.CutSuffix(p.frames[0], real)
+	if !typed {
+		frame = strings.NewReplacer("› "+placeholder+"\n", "›\n", "› "+notesHint+"\n", "›\n").Replace(frame)
+	}
+	return frame, nil
+}
 
 func (p *pane) wrote(what string) error {
 	p.writes = append(p.writes, what)
@@ -303,6 +317,31 @@ func TestSubmit(t *testing.T) {
 	for _, frame := range []string{composerFrame("a draft"), trustFrame, approvalFrame(0)} {
 		if p, err = send("hello", frame); !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
 			t.Fatal(err, p.writes)
+		}
+	}
+}
+
+// The hint of an empty composer can be typed, or be the message itself.
+func TestSubmitTellsTheHintFromTypedText(t *testing.T) {
+	a := New(Options{Timeout: 50 * time.Millisecond})
+	send := func(text string, frames ...string) (*pane, error) {
+		p := &pane{frames: frames}
+		return p, a.Submit(context.Background(), runs.Run{ID: "r"}, p, text)
+	}
+	empty := composerFrame(placeholder)
+	p, err := send(placeholder, empty, empty+real, empty)
+	if err != nil || !slices.Equal(p.writes, []string{"paste:" + placeholder, "Enter"}) {
+		t.Fatal(err, p.writes)
+	}
+	// A draft that reads like the hint is left alone.
+	if p, err = send("DO-NOT-COMBINE", empty+real); !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+		t.Fatal(err, p.writes)
+	}
+	// Until the paste is drawn, the hint is not taken for it.
+	for _, text := range []string{placeholder, "do anything"} {
+		p, err = send(text, empty, empty)
+		if !errors.Is(err, launch.ErrUnconfirmed) || len(p.writes) != 1 {
+			t.Fatal(text, err, p.writes)
 		}
 	}
 }

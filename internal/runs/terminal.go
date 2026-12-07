@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -158,9 +159,16 @@ func (t *Terminal) write(ctx context.Context, command string) error {
 			command+" ; display-message -p "+done)
 		return err
 	}
+	_, err := t.unchanged(ctx, command)
+	return err
+}
+
+// unchanged runs a command only while the pane still shows the last frame read,
+// and returns what it printed.
+func (t *Terminal) unchanged(ctx context.Context, command string) (string, error) {
 	name, err := token()
 	if err != nil {
-		return err
+		return "", err
 	}
 	target := " -t " + t.pane.PaneID
 	seen, now := "@"+name+"_seen", "@"+name+"_now"
@@ -171,8 +179,65 @@ func (t *Terminal) write(ctx context.Context, command string) error {
 		command + "\ndisplay-message -p " + done + "\n}\n}\n" +
 		"set-option -p -u" + target + " " + seen + "\n" +
 		"set-option -p -u" + target + " " + now + "\n"
-	_, err = t.run(ctx, script, "source-file", "-")
-	return err
+	return t.run(ctx, script, "source-file", "-")
+}
+
+// Solid returns the last frame with its faint characters blanked, which is how a
+// program draws a hint in an empty input box and never what was typed there. It
+// returns ErrNotSent before a first Frame or once the screen has changed.
+func (t *Terminal) Solid(ctx context.Context) (string, error) {
+	if t.height == 0 {
+		return "", ErrNotSent
+	}
+	out, err := t.unchanged(ctx, "capture-pane -p -e -J -t "+t.pane.PaneID)
+	if err != nil {
+		return "", err
+	}
+	return solid(out), nil
+}
+
+// sequence is an escape sequence of capture-pane -e; its first group holds the
+// parameters of one that sets attributes.
+var sequence = regexp.MustCompile("\x1b(?:\\[([0-9;:]*)m|\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)|[()].|.)|[\x0e\x0f]")
+
+// solid drops the escape sequences of a styled capture and blanks what is faint.
+func solid(styled string) string {
+	var b strings.Builder
+	faint := false
+	text := func(s string) {
+		for _, r := range s {
+			if faint && r != '\n' {
+				r = ' '
+			}
+			b.WriteRune(r)
+		}
+	}
+	last := 0
+	for _, m := range sequence.FindAllStringSubmatchIndex(styled, -1) {
+		text(styled[last:m[0]])
+		last = m[1]
+		if m[2] < 0 {
+			continue
+		}
+		params := strings.Split(styled[m[2]:m[3]], ";")
+		for i := 0; i < len(params); i++ {
+			switch params[i] {
+			case "", "0", "22":
+				faint = false
+			case "2":
+				faint = true
+			case "38", "48", "58":
+				// A color's own numbers are not attributes.
+				if i+1 < len(params) && params[i+1] == "5" {
+					i += 2
+				} else if i+1 < len(params) && params[i+1] == "2" {
+					i += 4
+				}
+			}
+		}
+	}
+	text(styled[last:])
+	return b.String()
 }
 
 // close ends the pane, only while it still shows the last frame read.

@@ -480,6 +480,23 @@ func (a *Adapter) await(ctx context.Context, term launch.Terminal, ok func(scree
 	}
 }
 
+// hinted reports whether the input box of the last frame of term holds only a
+// hint: Codex draws those faint, and what was typed it does not. Much else is
+// faint too, so only the box is read, the last row with the cursor mark.
+func hinted(ctx context.Context, term launch.Terminal) (bool, error) {
+	solid, err := term.Solid(ctx)
+	if err != nil {
+		return false, err
+	}
+	rows := strings.Split(solid, "\n")
+	for i := len(rows) - 2; i >= 0; i-- {
+		if row := strings.TrimSpace(rows[i]); strings.HasPrefix(row, cursorMark) {
+			return row == cursorMark && isRule(strings.TrimSpace(rows[i+1])), nil
+		}
+	}
+	return false, nil
+}
+
 // holds reports whether the composer holds text: all of it, the end of it when
 // it scrolls, or the placeholder Codex folds a long paste into.
 func holds(input, text string) bool {
@@ -487,7 +504,7 @@ func holds(input, text string) bool {
 		return true
 	}
 	shown, want := squash(input), squash(text)
-	return input != placeholder && shown != "" && strings.HasSuffix(want, shown)
+	return shown != "" && strings.HasSuffix(want, shown)
 }
 
 // Submit implements launch.Adapter.
@@ -497,7 +514,14 @@ func (a *Adapter) Submit(ctx context.Context, _ runs.Run, term launch.Terminal, 
 		return err
 	}
 	// Text already in the box would be sent along with ours.
-	if sc := parse(frame); sc.kind != composerScreen || sc.input != placeholder {
+	sc := parse(frame)
+	empty := sc.kind == composerScreen && sc.input == placeholder
+	if empty {
+		if empty, err = hinted(ctx, term); err != nil {
+			return err
+		}
+	}
+	if !empty {
 		return fmt.Errorf("composer is not empty: %w", runs.ErrNotSent)
 	}
 	paste := text
@@ -522,7 +546,18 @@ func (a *Adapter) Submit(ctx context.Context, _ runs.Run, term launch.Terminal, 
 		if err != nil && !errors.Is(err, runs.ErrNotSent) {
 			return fmt.Errorf("read pasted text: %w", err)
 		}
-		if sc := parse(frame); err == nil && sc.kind == composerScreen && holds(sc.input, paste) {
+		sc := parse(frame)
+		ready := err == nil && sc.kind == composerScreen && holds(sc.input, paste)
+		// The message may read like the hint of a box still empty.
+		if ready && sc.input == placeholder {
+			var empty bool
+			empty, err = hinted(ctx, term)
+			if err != nil && !errors.Is(err, runs.ErrNotSent) {
+				return fmt.Errorf("read pasted text: %w", err)
+			}
+			ready = err == nil && !empty
+		}
+		if ready {
 			if err = term.Keys(ctx, "Enter"); !errors.Is(err, runs.ErrNotSent) {
 				return err
 			}
@@ -694,16 +729,27 @@ func (a *Adapter) answer(ctx context.Context, run runs.Run, term launch.Terminal
 				return after(wrote, err)
 			}
 			wrote = true
-			if _, err := a.await(ctx, term, func(sc screen) bool {
+			_, err := a.await(ctx, term, func(sc screen) bool {
 				return on(sc) && sc.notes && sc.cursor == target && sc.input == notesHint
-			}); err != nil {
+			})
+			if err != nil {
 				return written(err)
+			}
+			if empty, err := hinted(ctx, term); err != nil || !empty {
+				return fmt.Errorf("the notes box is not empty: %v: %w", err, launch.ErrUnconfirmed)
 			}
 			if err := term.Paste(ctx, note); err != nil {
 				return written(err)
 			}
 			if _, err := a.await(ctx, term, func(sc screen) bool {
-				return on(sc) && sc.notes && sc.cursor == target && holds(sc.input, note)
+				if !on(sc) || !sc.notes || sc.cursor != target || !holds(sc.input, note) {
+					return false
+				}
+				if sc.input != notesHint {
+					return true
+				}
+				empty, err := hinted(ctx, term)
+				return err == nil && !empty
 			}); err != nil {
 				return written(err)
 			}

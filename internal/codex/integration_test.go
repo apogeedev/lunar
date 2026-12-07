@@ -327,6 +327,32 @@ default_mode_request_user_input = true
 		}
 	}
 
+	// The words of the empty composer's hint are a message like any other.
+	s.send(placeholder)
+	s.idle("the hint as a message")
+	if got := strings.Count(s.events(), `"text":"`+placeholder+`"`); got != 1 {
+		t.Fatal("arrived ", got, " times:\n", s.events())
+	}
+	// Typed in tmux and not sent, they are a draft that nothing is added to.
+	for _, key := range strings.Split(placeholder, "") {
+		if key == " " {
+			key = "Space"
+		}
+		s.press(key)
+	}
+	drawn := func(launch.View) bool { return strings.Contains(s.frame(), "› "+placeholder) }
+	s.until("draft", drawn)
+	s.send("DO-NOT-COMBINE")
+	for range 5 {
+		s.until("draft kept", drawn)
+		time.Sleep(100 * time.Millisecond)
+	}
+	if frame, got := s.frame(), s.events(); strings.Contains(frame, "COMBINE") || strings.Contains(got, "COMBINE") {
+		t.Fatal("added to a draft:\n", frame, got)
+	}
+	s.press("C-c")
+	s.idle("message after the draft")
+
 	s.send("ASK")
 	asked := s.until("question", func(v launch.View) bool { return v.Request != nil }).Request
 	// Another server instance carries the question on.

@@ -15,9 +15,12 @@ import (
 // Terminal is the owned pane of one run; see runs.Terminal. After a Frame, Keys
 // and Paste write only while the screen is still that frame, and otherwise return
 // runs.ErrNotSent. A frame is text only, without colors or other attributes, and
-// so is that comparison: never take a selection from anything else.
+// so is that comparison: never take a selection from anything else. Solid is the
+// last frame with faint text blanked, to tell a hint in an empty input box from
+// the same words typed there.
 type Terminal interface {
 	Frame(ctx context.Context) (string, error)
+	Solid(ctx context.Context) (string, error)
 	Keys(ctx context.Context, keys ...string) error
 	Paste(ctx context.Context, text string) error
 }
