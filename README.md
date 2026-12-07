@@ -68,6 +68,11 @@ a run ends, its transcript stays readable from the card's details.
 A card stays held while its agent process is still running, even without its
 tmux pane. Ending the run stops the process, forcibly if it must.
 
+OpenCode runs as a private `opencode serve` on a loopback port in that session,
+with your own configuration; Lunar changes none of it. In Auto mode its
+permission rules ask as usual. In YOLO mode Lunar approves, once each, whatever
+those rules ask about while Lunar is running; what they deny stays denied.
+
 For an isolated run, name another data root:
 
 ```sh
@@ -79,8 +84,8 @@ LUNAR_DATA=/tmp/lunar-demo make run
 The product data root is separate from the `.bdd` workspace used to develop this
 repository.
 
-Run the tests with `make test`. `make integration` checks onboarding against the
-installed CLIs; see [qa/smoke/README.md](qa/smoke/README.md).
+Run the tests with `make test`. `make integration` checks onboarding, and the
+OpenCode adapter, against the installed CLIs; see [qa/smoke/README.md](qa/smoke/README.md).
 
 ## Development orchestration
 

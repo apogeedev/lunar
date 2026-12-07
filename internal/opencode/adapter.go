@@ -1,0 +1,408 @@
+package opencode
+
+// The adapter that runs OpenCode on a card. Each run owns one `opencode serve`
+// process in its pane, reached over an authenticated loopback port, and one
+// session on it. Turns, decisions and interrupts go to that server's API, so
+// nothing is ever typed into the pane. OpenCode has no folder trust dialog.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"lunar/internal/board"
+	"lunar/internal/launch"
+	"lunar/internal/runs"
+)
+
+const (
+	serverUser = "lunar"
+	// pollBound keeps a hung server from holding up a run's controller.
+	pollBound = 5 * time.Second
+	// servePass reads the password from a private file, which keeps it out of
+	// every command line.
+	servePass = `OPENCODE_SERVER_PASSWORD=$(/bin/cat "$1") || exit 1
+export OPENCODE_SERVER_PASSWORD
+shift
+exec "$@"`
+)
+
+// Adapter implements launch.Adapter for OpenCode.
+type Adapter struct {
+	// Path is the executable; looked up on PATH when empty.
+	Path string
+
+	dir  string
+	port func() (int, error)
+	// quiet is how long a turn that produced no reply must stay idle before it
+	// counts as over: a prompt is accepted a moment before the session is busy.
+	quiet time.Duration
+
+	mu   sync.Mutex
+	live map[string]*liveRun
+}
+
+var _ launch.Adapter = (*Adapter)(nil)
+
+// NewAdapter keeps what it must remember of each run in a private directory
+// under dir.
+func NewAdapter(dir string) *Adapter {
+	return &Adapter{dir: dir, port: freePort, quiet: 5 * time.Second, live: map[string]*liveRun{}}
+}
+
+// runState is what is kept of a run across a Lunar restart.
+type runState struct {
+	Port    int    `json:"port"`
+	Session string `json:"session,omitempty"`
+	System  string `json:"system"`
+	// Auto is the YOLO mode captured at launch: whatever OpenCode's effective
+	// rules ask about is approved once, as its own --auto does. What they deny
+	// never asks, and so stays denied.
+	Auto bool `json:"auto,omitempty"`
+}
+
+func (a *Adapter) runDir(id string) string { return filepath.Join(a.dir, id) }
+
+func (a *Adapter) save(id string, st runState) error {
+	b, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(a.runDir(id), "state.json")
+	if err := os.WriteFile(path+".new", b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".new", path)
+}
+
+// open reads a run's state and returns a client of its server.
+func (a *Adapter) open(id string) (runState, *Server, error) {
+	var st runState
+	b, err := os.ReadFile(filepath.Join(a.runDir(id), "state.json"))
+	if err != nil {
+		return st, nil, err
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return st, nil, err
+	}
+	pass, err := os.ReadFile(filepath.Join(a.runDir(id), "password"))
+	if err != nil {
+		return st, nil, err
+	}
+	return st, &Server{base: fmt.Sprintf("http://127.0.0.1:%d", st.Port), user: serverUser,
+		pass: string(pass), client: &http.Client{}}, nil
+}
+
+// Command starts a server for the run in the run's directory, with the user's
+// own configuration. Nothing of it is changed.
+func (a *Adapter) Command(ctx context.Context, s launch.Start) (runs.Command, error) {
+	path := a.Path
+	if path == "" {
+		found, err := exec.LookPath("opencode")
+		if err != nil {
+			return runs.Command{}, fmt.Errorf("opencode is not installed: %w", err)
+		}
+		path = found
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return runs.Command{}, err
+	}
+	if s.Run.Model != "" {
+		if _, _, ok := strings.Cut(s.Run.Model, "/"); !ok {
+			return runs.Command{}, fmt.Errorf("model %q is not provider/model: %w", s.Run.Model, runs.ErrInvalid)
+		}
+	}
+	migrate(ctx, path)
+	port, err := a.port()
+	if err != nil {
+		return runs.Command{}, err
+	}
+	dir := a.runDir(s.Run.ID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return runs.Command{}, err
+	}
+	pass := filepath.Join(dir, "password")
+	if err := os.WriteFile(pass, []byte(token()), 0o600); err != nil {
+		return runs.Command{}, err
+	}
+	st := runState{Port: port, System: s.System, Auto: s.Run.Mode == string(board.ModeYOLO)}
+	if err := a.save(s.Run.ID, st); err != nil {
+		return runs.Command{}, err
+	}
+	return runs.Command{
+		Argv: []string{"/bin/sh", "-c", servePass, "lunar", pass,
+			path, "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprint(port)},
+		Env: []string{"OPENCODE_SERVER_USERNAME=" + serverUser},
+	}, nil
+}
+
+// migrate has OpenCode bring its database up to date before a server starts.
+// Servers starting together on an old or new database race to migrate it, and
+// all but one exit; Command is never concurrent. A failure here is left for the
+// server to report.
+func migrate(ctx context.Context, path string) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "db", "SELECT 1")
+	cmd.WaitDelay = 500 * time.Millisecond
+	_ = cmd.Run()
+}
+
+// FirstTurn is the user's prompt alone: the card context goes in the system
+// field of each prompt.
+func (a *Adapter) FirstTurn(_, prompt string) string { return prompt }
+
+// End stops listening to an ended run and forgets its password.
+func (a *Adapter) End(_ context.Context, run runs.Run) error {
+	a.mu.Lock()
+	l := a.live[run.ID]
+	delete(a.live, run.ID)
+	a.mu.Unlock()
+	if l != nil {
+		l.stop()
+	}
+	return os.RemoveAll(a.runDir(run.ID))
+}
+
+func (a *Adapter) run(id string) *liveRun {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	l := a.live[id]
+	if l == nil {
+		l = newLiveRun()
+		a.live[id] = l
+	}
+	return l
+}
+
+// reachable returns the session and server of a run, or ErrNotSent if nothing
+// can be sent to it.
+func (a *Adapter) reachable(ctx context.Context, run runs.Run) (runState, *Server, error) {
+	st, srv, err := a.open(run.ID)
+	if err != nil || st.Session == "" {
+		return st, nil, fmt.Errorf("opencode run has no session: %w", runs.ErrNotSent)
+	}
+	if err := srv.callFor(ctx, pollBound, "GET", "/session/"+st.Session, nil, nil); err != nil {
+		return st, nil, errors.Join(err, runs.ErrNotSent)
+	}
+	return st, srv, nil
+}
+
+// refused marks a request the server rejected without acting on it.
+func refused(err error) error {
+	var api *APIError
+	if errors.As(err, &api) && api.Status >= 400 && api.Status < 500 {
+		if api.Status == http.StatusNotFound {
+			return errors.Join(launch.ErrStale, err, runs.ErrNotSent)
+		}
+		return errors.Join(err, runs.ErrNotSent)
+	}
+	return err
+}
+
+type promptModel struct {
+	ProviderID string `json:"providerID"`
+	ModelID    string `json:"modelID"`
+}
+
+type textInput struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+// Submit posts one turn to the run's session. The term is not used.
+func (a *Adapter) Submit(ctx context.Context, run runs.Run, _ launch.Terminal, text string) error {
+	st, srv, err := a.reachable(ctx, run)
+	if err != nil {
+		return err
+	}
+	in := struct {
+		Model   *promptModel `json:"model,omitempty"`
+		Variant string       `json:"variant,omitempty"`
+		System  string       `json:"system,omitempty"`
+		Parts   []textInput  `json:"parts"`
+	}{System: st.System, Parts: []textInput{{"text", text}}}
+	if provider, model, ok := strings.Cut(run.Model, "/"); ok {
+		in.Model = &promptModel{provider, model}
+		if run.Effort != "" {
+			offered, err := srv.hasVariant(ctx, provider, model, run.Effort)
+			if err != nil {
+				return errors.Join(err, runs.ErrNotSent)
+			}
+			// A variant the model does not offer is left to the model's default.
+			if offered {
+				in.Variant = run.Effort
+			}
+		}
+	}
+	return srv.callFor(ctx, pollBound, "POST", "/session/"+st.Session+"/prompt_async", in, nil)
+}
+
+func (s *Server) hasVariant(ctx context.Context, provider, model, variant string) (bool, error) {
+	var out struct {
+		Providers []struct {
+			ID     string `json:"id"`
+			Models map[string]struct {
+				Variants map[string]json.RawMessage `json:"variants"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if err := s.callFor(ctx, pollBound, "GET", "/config/providers", nil, &out); err != nil {
+		return false, err
+	}
+	for _, p := range out.Providers {
+		if p.ID == provider {
+			_, ok := p.Models[model].Variants[variant]
+			return ok, nil
+		}
+	}
+	return false, nil
+}
+
+// Interrupt aborts the session's turn, keeping the process. An abort can leave
+// the turn's question listed, so what is still waiting is then rejected.
+func (a *Adapter) Interrupt(ctx context.Context, run runs.Run, _ launch.Terminal) error {
+	st, srv, err := a.reachable(ctx, run)
+	if err != nil {
+		return err
+	}
+	l := a.run(run.ID)
+	// Listed before aborting, so that nothing of a later turn is rejected.
+	pending, err := srv.pending(ctx, st.Session, l)
+	if err != nil {
+		return errors.Join(err, runs.ErrNotSent)
+	}
+	if err := srv.callFor(ctx, pollBound, "POST", "/session/"+st.Session+"/abort", nil, nil); err != nil {
+		return refused(err)
+	}
+	for _, p := range pending {
+		path, body, outcome := "/question/"+p.payload.ID+"/reject", any(nil), "rejected"
+		if p.payload.Type == "permission" {
+			path, body, outcome = "/permission/"+p.payload.ID+"/reply", map[string]string{"reply": "reject"}, "reject"
+		}
+		err := srv.callFor(ctx, pollBound, "POST", path, body, nil)
+		var api *APIError
+		switch {
+		case err == nil:
+			l.setOutcome(resolvedPayload{ID: p.payload.ID, Outcome: outcome})
+		// The abort already removed it.
+		case !errors.As(err, &api) || api.Status != http.StatusNotFound:
+			return err
+		}
+	}
+	return nil
+}
+
+// Respond answers a permission or question through its reply endpoint, only
+// while the server still lists it under the same session and request ID.
+func (a *Adapter) Respond(ctx context.Context, run runs.Run, _ launch.Terminal, payload json.RawMessage, ans launch.Answer) error {
+	var req requestPayload
+	if err := json.Unmarshal(payload, &req); err != nil {
+		return errors.Join(err, runs.ErrNotSent)
+	}
+	st, srv, err := a.reachable(ctx, run)
+	if err != nil {
+		return err
+	}
+	pending, err := srv.pending(ctx, st.Session, a.run(run.ID))
+	if err != nil {
+		return errors.Join(err, runs.ErrNotSent)
+	}
+	if !slices.ContainsFunc(pending, func(p pendingRequest) bool {
+		return p.payload.ID == req.ID && p.payload.Session == req.Session && p.payload.Type == req.Type
+	}) {
+		return errors.Join(launch.ErrStale, runs.ErrNotSent)
+	}
+	invalid := func(why string) error {
+		return fmt.Errorf("%s: %w", why, errors.Join(runs.ErrInvalid, runs.ErrNotSent))
+	}
+	path := "/" + req.Type + "/" + req.ID
+	var body any
+	result := resolvedPayload{ID: req.ID}
+	switch {
+	case req.Type == "permission":
+		if !slices.ContainsFunc(req.Options, func(o option) bool { return o.ID == ans.Outcome }) {
+			return invalid("not an offered action")
+		}
+		path, body, result.Outcome = path+"/reply", map[string]string{"reply": ans.Outcome}, ans.Outcome
+	case req.Type == "question" && ans.Outcome == "reject":
+		path, result.Outcome = path+"/reject", "rejected"
+	case req.Type == "question":
+		answers, why := questionAnswers(req.Questions, ans.Answers)
+		if why != "" {
+			return invalid(why)
+		}
+		path, body, result.Outcome = path+"/reply", map[string]any{"answers": answers}, "answered"
+		result.Answers = replies(req.Questions, answers)
+	default:
+		return invalid("unknown request type")
+	}
+	if err := srv.callFor(ctx, pollBound, "POST", path, body, nil); err != nil {
+		return refused(err)
+	}
+	a.run(run.ID).setOutcome(result)
+	return nil
+}
+
+// questionAnswers turns the user's replies into OpenCode's array of chosen
+// strings per question, or says why they cannot be sent.
+func questionAnswers(questions []question, given []launch.Reply) ([][]string, string) {
+	if len(given) != len(questions) {
+		return nil, "every question needs one reply"
+	}
+	out := make([][]string, len(questions))
+	for i, q := range questions {
+		chosen := []string{}
+		for _, label := range given[i].Selected {
+			if !slices.ContainsFunc(q.Options, func(o option) bool { return o.Label == label }) {
+				return nil, "not an offered choice"
+			}
+			if !slices.Contains(chosen, label) {
+				chosen = append(chosen, label)
+			}
+		}
+		if text := given[i].Text; strings.TrimSpace(text) != "" {
+			if !q.Custom {
+				return nil, "the question takes no custom answer"
+			}
+			// Custom text replaces the choice of a single-choice question.
+			if !q.Multiple {
+				chosen = chosen[:0]
+			}
+			chosen = append(chosen, text)
+		}
+		if len(chosen) == 0 || !q.Multiple && len(chosen) > 1 {
+			return nil, "wrong number of choices"
+		}
+		out[i] = chosen
+	}
+	return out, ""
+}
+
+// replies splits OpenCode's answers into listed choices and custom text.
+func replies(questions []question, answers [][]string) []launch.Reply {
+	out := make([]launch.Reply, len(answers))
+	for i, answer := range answers {
+		out[i].Selected = []string{}
+		var custom []string
+		for _, v := range answer {
+			if i < len(questions) && slices.ContainsFunc(questions[i].Options, func(o option) bool { return o.Label == v }) {
+				out[i].Selected = append(out[i].Selected, v)
+			} else {
+				custom = append(custom, v)
+			}
+		}
+		out[i].Text = strings.Join(custom, "\n")
+	}
+	return out
+}

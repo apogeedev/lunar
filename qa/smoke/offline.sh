@@ -15,10 +15,12 @@ s.on("connect", () => process.exit(1));
 s.on("error", (e) => process.exit(["EPERM", "ENETUNREACH"].includes(e.code) ? 0 : 1));'
   guard='node -e "$0" || { echo "offline.sh: outbound network is not blocked" >&2; exit 1; }; exec "$@"'
   # ps is setuid, which a sandbox may not execute, so it alone runs outside.
+  # The one unix socket allowed is the tmux server of the OpenCode adapter test.
   exec sandbox-exec -p '(version 1)
     (allow default)
     (deny network-outbound)
     (allow network-outbound (remote ip "localhost:*"))
+    (allow network-outbound (remote unix-socket (path-regex #"^/private/tmp/lunar-oc-")))
     (allow process-exec (literal "/bin/ps") (with no-sandbox))' \
     sh -c "$guard" "$probe" "$@"
   ;;
