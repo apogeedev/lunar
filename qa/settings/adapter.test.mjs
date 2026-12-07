@@ -371,15 +371,21 @@ test("cancelling a sign-in of the old process releases it at once", async () => 
 });
 
 test("a failed renewal fails the check, not the providers, and a later check recovers", async () => {
-  const lunar = await restartable(catalogs);
+  let signedIn = true;
+  const lunar = await restartable((path, body) => path.endsWith("/signin") && !signedIn
+    ? body({ signedIn: false })
+    : catalogs(path, body));
   const { loadRuntimes } = lunar.adapter;
   await loadRuntimes();
   lunar.restart();
+  signedIn = false; // the new process answers differently behind an unchanged row
   lunar.onSession = () => { throw new TypeError("fetch failed"); };
   await assert.rejects(loadRuntimes({ refresh: true }), /fetch failed/);
   await tick(20);
   lunar.onSession = null;
-  assert.deepEqual(states(await loadRuntimes({ refresh: true })), READY);
+  // A passive poll must read again, not answer from before the restart.
+  assert.deepEqual(states(await loadRuntimes()), ["signed_in/listed", "signed_out/not_probed"]);
+  assert.equal(lunar.sent("/models").filter((c) => c.ok).length, 2);
 });
 
 test("a sign-in cancelled during renewal never starts on the new process", async () => {

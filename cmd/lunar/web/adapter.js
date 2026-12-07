@@ -115,6 +115,9 @@ async function cachedDetails(row, refresh) {
   let value;
   try {
     value = await read;
+  } catch (error) {
+    if (modelRequests.get(row.id) === seq) modelCache.delete(row.id); // as below
+    throw error;
   } finally {
     if (modelRequests.get(row.id) === seq) modelReads.delete(row.id);
   }
