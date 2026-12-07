@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -21,18 +20,18 @@ var ErrNotSent = errors.New("nothing was written to the pane")
 // the worker once it has exited.
 //
 // Once Frame has been called, Keys and Paste are checked in the same step against
-// the screen it last returned, and write nothing if that has changed: what was
-// recognized in a frame is still what receives the input. Rows are compared by
-// content and by where each first appears, so text added only on rows that
-// repeat an earlier one, such as blank rows, goes unnoticed. A Terminal is not
-// safe for concurrent use.
+// the screen it last returned, row by row, and write nothing if any row has
+// changed or the pane is scrolled back in a mode: what was recognized in a frame
+// is still what receives the input. A Terminal is not safe for concurrent use.
 type Terminal struct {
 	tmux   tmux
 	socket string
 	runID  string
 	pane   Pane
-	// rows is the screen of the last frame, nil before the first one.
-	rows []string
+	// screen is the rows of the last frame and height their number, 0 before
+	// the first one.
+	screen string
+	height int
 }
 
 // Terminal returns the pane of a live run.
@@ -49,26 +48,30 @@ func (m *Manager) Terminal(ctx context.Context, id string) (*Terminal, error) {
 
 const done = "lunar-done"
 
-// guarded runs a tmux command only while the pane is still the run's and, if
-// screen is a format, while that holds.
-func (t *Terminal) guarded(ctx context.Context, screen, command string) (string, error) {
-	owned := equals(marker, t.runID)
-	for _, c := range []string{
+// owned is a format that holds while the pane is still the run's.
+func (t *Terminal) owned() string {
+	return all([]string{
+		equals(marker, t.runID),
 		equals("pid", strconv.Itoa(t.pane.ServerPID)),
 		equals("session_id", t.pane.SessionID),
 		equals("pane_id", t.pane.PaneID),
 		equals("pane_pid", strconv.Itoa(t.pane.PanePID)),
 		equals("pane_dead", "0"),
-	} {
-		owned = "#{&&:" + owned + "," + c + "}"
-	}
-	if screen != "" {
-		owned = "#{&&:" + owned + "," + screen + "}"
-	}
-	stdout, stderr, err := t.tmux.command(ctx, t.socket, "if-shell", "-F", "-t", t.pane.PaneID, owned,
-		command+" ; display-message -p "+done)
+	})
+}
+
+// readable is a format that also requires the pane to have the given height and
+// to be in no mode, so that its rows can be read.
+func (t *Terminal) readable(height int) string {
+	return all([]string{t.owned(), equals("pane_in_mode", "0"), equals("pane_height", strconv.Itoa(height))})
+}
+
+// run executes tmux commands and returns what they printed before done. Without
+// done, a condition did not hold and nothing was written.
+func (t *Terminal) run(ctx context.Context, stdin string, args ...string) (string, error) {
+	stdout, stderr, err := t.tmux.input(ctx, stdin, t.socket, args...)
 	if err != nil {
-		if noServer(stderr) || strings.HasPrefix(stderr, "can't find pane") {
+		if noServer(stderr) || strings.Contains(stderr, "can't find pane") || strings.Contains(stderr, "no such pane") {
 			return "", ErrNotSent
 		}
 		return "", fmt.Errorf("write to pane: %v: %s: %w", err, stderr, ErrUncertain)
@@ -80,101 +83,106 @@ func (t *Terminal) guarded(ctx context.Context, screen, command string) (string,
 	return out, nil
 }
 
-// Frame returns the visible screen, without scrollback. Later writes require it
-// to be unchanged.
-func (t *Terminal) Frame(ctx context.Context) (string, error) {
-	// One step captures the screen both as returned, with wrapped lines joined,
-	// and row by row as it is compared.
-	const split = "lunar-rows"
+// readRows is a tmux script that puts every visible row into a pane option, by
+// position. Copy mode is the one way formats can read a given row. The rows are
+// separated by a control character, which no cell can show.
+func (t *Terminal) readRows(option string, height int) string {
 	target := " -t " + t.pane.PaneID
-	out, err := t.guarded(ctx, "", "capture-pane -p -J"+target+
-		" ; display-message -p "+split+" ; capture-pane -p"+target)
+	var b strings.Builder
+	b.WriteString("copy-mode" + target + "\n")
+	b.WriteString("send-keys" + target + " -X top-line\n")
+	b.WriteString("set-option -p" + target + " -F " + option + " \"#{copy_cursor_line}\"\n")
+	for range height - 1 {
+		b.WriteString("send-keys" + target + " -X cursor-down\n")
+		b.WriteString("set-option -p" + target + " -a -F " + option + " \"\x01#{copy_cursor_line}\"\n")
+	}
+	b.WriteString("send-keys" + target + " -X cancel\n")
+	return b.String()
+}
+
+// token is a name that nothing on a screen can have anticipated.
+func token() (string, error) {
+	raw := make([]byte, 8)
+	if _, err := rand.Read(raw); err != nil {
+		return "", errors.Join(err, ErrNotSent)
+	}
+	return "lunar_" + hex.EncodeToString(raw), nil
+}
+
+// Frame returns the visible screen, without scrollback, with wrapped lines
+// joined. Later writes require it to be unchanged.
+func (t *Terminal) Frame(ctx context.Context) (string, error) {
+	name, err := token()
 	if err != nil {
 		return "", err
 	}
-	i := strings.LastIndex(out, split+"\n")
-	if i < 0 {
+	target := " -t " + t.pane.PaneID
+	out, err := t.run(ctx, "", "if-shell", "-F", "-t", t.pane.PaneID, t.owned(),
+		"display-message -p"+target+" '#{pane_height}' ; display-message -p "+done)
+	if err != nil {
+		return "", err
+	}
+	height, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || height < 1 {
+		return "", fmt.Errorf("pane height %q: %w", out, ErrUncertain)
+	}
+	option := "@" + name
+	// One step captures the screen both as returned and as it is compared.
+	script := "if-shell -F" + target + " '" + t.readable(height) + "' {\n" +
+		"capture-pane -p -J" + target + "\n" +
+		"display-message -p " + name + "\n" +
+		t.readRows(option, height) +
+		"display-message -p" + target + " \"#{" + option + "}\"\n" +
+		"set-option -p -u" + target + " " + option + "\n" +
+		"display-message -p " + done + "\n}\n"
+	out, err = t.run(ctx, script, "source-file", "-")
+	if err != nil {
+		return "", err
+	}
+	frame, screen, ok := strings.Cut(out, name+"\n")
+	if !ok {
 		return "", fmt.Errorf("unrecognized capture: %w", ErrUncertain)
 	}
-	t.rows = strings.Split(strings.TrimSuffix(out[i+len(split)+1:], "\n"), "\n")
-	return out[:i], nil
+	t.screen, t.height = strings.TrimSuffix(screen, "\n"), height
+	return frame, nil
 }
 
 // write runs a command that writes to the pane, only while it still shows the
-// last frame read, if any.
-//
-// The check searches the screen for each distinct row and requires it to be
-// first found where it was. The patterns go through pane options, so that
-// nothing on screen is read as part of the format; they are named apart for each
-// write and removed after it.
+// last frame read, if any. The server reads the rows, compares them and writes
+// without taking more output from the program in between.
 func (t *Terminal) write(ctx context.Context, command string) error {
-	raw := make([]byte, 8)
-	if _, err := rand.Read(raw); err != nil {
-		return errors.Join(err, ErrNotSent)
-	}
-	var checks, set, unset []string
-	size := 0
-	flush := func() error {
-		if len(set) == 0 {
-			return nil
-		}
-		_, stderr, err := t.tmux.command(ctx, t.socket, set...)
-		set, size = nil, 0
-		if err != nil {
-			return fmt.Errorf("remember screen: %v: %s: %w", err, stderr, ErrNotSent)
-		}
-		return nil
-	}
-	defer func() {
-		if len(unset) > 0 {
-			// Best effort: the options go with the pane at the latest.
-			_, _, _ = t.tmux.command(context.WithoutCancel(ctx), t.socket, unset...)
-		}
-	}()
-	seen := map[string]bool{}
-	for i, row := range t.rows {
-		row = strings.TrimRight(row, " ")
-		if seen[row] {
-			continue
-		}
-		seen[row] = true
-		option := "@lunar_" + hex.EncodeToString(raw) + "_" + strconv.Itoa(i)
-		pattern := "^" + regexp.QuoteMeta(row) + " *$"
-		// A tmux client message is limited to about 16 KiB.
-		if size+len(pattern) > 8<<10 {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-		if len(set) > 0 {
-			set = append(set, ";")
-		}
-		set = append(set, "set-option", "-p", "-t", t.pane.PaneID, option, argument(pattern))
-		size += len(pattern) + 128
-		if len(unset) > 0 {
-			unset = append(unset, ";")
-		}
-		unset = append(unset, "set-option", "-p", "-u", "-t", t.pane.PaneID, option)
-		checks = append(checks, equals("C/r:#{"+option+"}", strconv.Itoa(i+1)))
-	}
-	if err := flush(); err != nil {
+	if t.height == 0 {
+		_, err := t.run(ctx, "", "if-shell", "-F", "-t", t.pane.PaneID, t.owned(),
+			command+" ; display-message -p "+done)
 		return err
 	}
-	screen := ""
-	if len(checks) > 0 {
-		screen = all(checks)
+	name, err := token()
+	if err != nil {
+		return err
 	}
-	_, err := t.guarded(ctx, screen, command)
+	target := " -t " + t.pane.PaneID
+	seen, now := "@"+name+"_seen", "@"+name+"_now"
+	script := "set-option -p" + target + " " + seen + " " + quoted(t.screen) + "\n" +
+		"if-shell -F" + target + " '" + t.readable(t.height) + "' {\n" +
+		t.readRows(now, t.height) +
+		"if-shell -F" + target + " '" + equals(now, "#{"+seen+"}") + "' {\n" +
+		command + "\ndisplay-message -p " + done + "\n}\n}\n" +
+		"set-option -p -u" + target + " " + seen + "\n" +
+		"set-option -p -u" + target + " " + now + "\n"
+	_, err = t.run(ctx, script, "source-file", "-")
 	return err
 }
 
-// all joins formats with "and", as a shallow tree: tmux limits nesting.
+// quoted makes any one line a literal argument in a tmux script.
+func quoted(v string) string { return "'" + strings.ReplaceAll(v, "'", `'"'"'`) + "'" }
+
+// all joins formats with "and".
 func all(formats []string) string {
-	if len(formats) == 1 {
-		return formats[0]
+	joined := formats[0]
+	for _, f := range formats[1:] {
+		joined = "#{&&:" + joined + "," + f + "}"
 	}
-	half := len(formats) / 2
-	return "#{&&:" + all(formats[:half]) + "," + all(formats[half:]) + "}"
+	return joined
 }
 
 // Keys presses keys named as tmux send-keys does, such as "Enter", "Up" and
@@ -191,18 +199,17 @@ func (t *Terminal) Keys(ctx context.Context, keys ...string) error {
 // Paste inserts text as one paste, bracketed if the program asked for that. It
 // passes through a tmux buffer, so it is never read as a command or key names.
 func (t *Terminal) Paste(ctx context.Context, text string) error {
-	raw := make([]byte, 8)
-	if _, err := rand.Read(raw); err != nil {
-		return errors.Join(err, ErrNotSent)
+	buffer, err := token()
+	if err != nil {
+		return err
 	}
-	buffer := "lunar-" + hex.EncodeToString(raw)
 	load := exec.CommandContext(ctx, t.tmux.bin, "-u", "-f", "/dev/null", "-S", t.socket, "load-buffer", "-b", buffer, "-")
 	load.Stdin = strings.NewReader(text)
 	if out, err := load.CombinedOutput(); err != nil {
 		return fmt.Errorf("load paste: %v: %s: %w", err, out, ErrNotSent)
 	}
 	// -r keeps line feeds from becoming carriage returns, which would submit.
-	err := t.write(ctx, "paste-buffer -p -r -d -b "+buffer+" -t "+t.pane.PaneID)
+	err = t.write(ctx, "paste-buffer -p -r -d -b "+buffer+" -t "+t.pane.PaneID)
 	if err != nil {
 		// Best effort; the buffer is gone already if the paste happened.
 		_, _, _ = t.tmux.command(ctx, t.socket, "delete-buffer", "-b", buffer)

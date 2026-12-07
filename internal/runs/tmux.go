@@ -34,6 +34,12 @@ type tmux struct{ bin string }
 // command runs tmux against one server socket. The user's configuration is not
 // read, so it cannot change how sessions behave.
 func (t tmux) command(ctx context.Context, socket string, args ...string) (string, string, error) {
+	return t.input(ctx, "", socket, args...)
+}
+
+// input is command with stdin, from which "source-file -" reads a script of any
+// length.
+func (t tmux) input(ctx context.Context, stdin, socket string, args ...string) (string, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, tmuxTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, t.bin, append([]string{"-u", "-f", "/dev/null", "-S", socket}, args...)...)
@@ -42,6 +48,7 @@ func (t tmux) command(ctx context.Context, socket string, args ...string) (strin
 		return strings.HasPrefix(v, "TMUX=") || strings.HasPrefix(v, "TMUX_PANE=")
 	})
 	cmd.WaitDelay = time.Second
+	cmd.Stdin = strings.NewReader(stdin)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()

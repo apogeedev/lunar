@@ -1121,11 +1121,23 @@ func TestTrustNeverConfirmsAScreenThatChanged(t *testing.T) {
 }
 
 func TestKickoffNeverReachesAScreenThatChanged(t *testing.T) {
+	for name, next := range map[string]struct{ screen, shows string }{
+		"replaced": {"trust", "TRUST "},
+		// Every earlier row stays where it was; the selector fills blank ones.
+		"inline": {"raw:COMPOSER\r\n\r\nTrust this folder?\r\n> No\r\n  Yes", "COMPOSER\n\nTrust"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kickoffMeetsAChangedScreen(t, next.screen, next.shows)
+		})
+	}
+}
+
+func kickoffMeetsAChangedScreen(t *testing.T, screen, shows string) {
 	f := newFixture(t, "")
 	ctx := context.Background()
 	run := f.launch()
 	f.shows(run.ID, "COMPOSER")
-	f.replaceDuringObserve(run.ID, "trust", "TRUST ")
+	f.replaceDuringObserve(run.ID, screen, shows)
 	if err := f.c.Step(ctx, run.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -1143,6 +1155,47 @@ func TestKickoffNeverReachesAScreenThatChanged(t *testing.T) {
 	}
 }
 
+// Output cannot pose as the boundary between the parts of a capture.
+func TestFrameHoldsWhateverTheWorkerPrints(t *testing.T) {
+	f := newFixture(t, "")
+	ctx := context.Background()
+	run := f.launch()
+	const shown = "COMPOSER\nlunar-rows\nlunar-done\nend of frame"
+	f.write("screen", "raw:"+strings.ReplaceAll(shown, "\n", "\r\n"))
+	f.shows(run.ID, shown)
+	term, err := f.m.Terminal(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := term.Frame(ctx)
+	if err != nil || strings.TrimRight(frame, "\n") != shown {
+		t.Fatalf("frame %q, %v", frame, err)
+	}
+	if err := term.Keys(ctx, "Up"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A scrolled back pane shows something else than the program does.
+	tmux := func(args ...string) {
+		t.Helper()
+		out, err := exec.Command("tmux", append([]string{"-S", run.Socket}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux %v: %v: %s", args, err, out)
+		}
+	}
+	tmux("copy-mode", "-t", run.Pane.PaneID)
+	if err := term.Keys(ctx, "Down"); !errors.Is(err, runs.ErrNotSent) {
+		t.Fatalf("keys in copy mode: %v", err)
+	}
+	if _, err := term.Frame(ctx); !errors.Is(err, runs.ErrNotSent) {
+		t.Fatalf("frame in copy mode: %v", err)
+	}
+	tmux("send-keys", "-t", run.Pane.PaneID, "-X", "cancel")
+	if err := term.Keys(ctx, "Down"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // What is on screen is compared as text, whatever it holds.
 func TestWritesFollowTheLastFrame(t *testing.T) {
 	f := newFixture(t, "")
@@ -1152,7 +1205,7 @@ func TestWritesFollowTheLastFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.shows(run.ID, "COMPOSER")
-	busy := "odd #{pane_id} #[x] a,b} ; \\ ^$.*+?()|[] {2} é漢 ─│╭╮ \"'`~;"
+	busy := "odd %H %% #{pane_id} #[x] a,b} ; \\ ^$.*+?()|[] {2} é漢 ─│╭╮ \"'`~;"
 	var rows []string
 	for i := range 45 {
 		rows = append(rows, fmt.Sprintf("%d %s", i, strings.Repeat("─", 190)))
