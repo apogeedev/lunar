@@ -1,0 +1,247 @@
+// Question, permission, selection and plan controls on the real conversation
+// route: bin/lunar, real tmux, a real browser. OpenCode runs are launched through
+// Lunar against a fake server; the other runtimes' requests are seeded events.
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { findChrome, reporter, startLunar, until } from "./harness.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, "../..");
+const { check, finish } = reporter();
+const step = (name) => console.log(`\n${name}`);
+
+const data = realpathSync(mkdtempSync(join(tmpdir(), "lunar-decisions-")));
+const seedBin = join(data, "seed");
+execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: root });
+const seed = (command, id, events) => execFileSync(seedBin, [data, command, id], { input: events && JSON.stringify(events), encoding: "utf8" }).trim();
+const bin = join(data, "bin");
+mkdirSync(bin);
+writeFileSync(join(bin, "opencode"), `#!/bin/sh\nexec '${process.execPath}' '${join(here, "fake-opencode.mjs")}' "$@"\n`);
+chmodSync(join(bin, "opencode"), 0o755);
+
+let server, browser;
+const started = [];
+try {
+  server = await startLunar(data, { PATH: `${bin}:${process.env.PATH}`, HOME: data });
+  const post = async (path, body) => (await fetch(server.url + path, { method: "POST", body: JSON.stringify(body) })).json();
+  const project = (await post("/api/projects", { name: "Atlas" })).slug;
+  const card = async (prompt) => (await post("/api/cards", { project, prompt })).id;
+  const folder = Number(seed("folder", data));
+  const { token } = await (await fetch(`${server.url}/api/session`)).json();
+  const api = async (path, body) => (await fetch(server.url + path, {
+    method: body ? "POST" : "GET", headers: { "X-Lunar-Session": token }, body: body && JSON.stringify(body),
+  })).json();
+
+  async function launch(prompt) {
+    const id = await card(prompt);
+    const run = await api(`/api/cards/${id}/run`, { key: prompt, folderId: folder, runtime: "opencode", model: "", effort: "", prompt });
+    started.push(run.id);
+    const view = () => api(`/api/runs/${run.id}/interaction`);
+    if (!(await until(async () => (await view()).kickoff.state === "delivered", 15000))) throw new Error("kickoff not delivered");
+    const { port } = JSON.parse(readFileSync(join(data, "runs", "opencode", run.id, "state.json"), "utf8"));
+    const fake = async (path, body) => (await fetch(`http://127.0.0.1:${port}${path}`, body && { method: "POST", body: JSON.stringify(body) })).json();
+    return { id: run.id, card: id, view, ask: (pending) => fake("/_control", pending), log: () => fake("/_log") };
+  }
+
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  const ready = { install: { state: "installed" }, version: { state: "supported", floor: "0" }, auth: { state: "signed_in" }, models: { state: "not_probed" } };
+  await context.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [{ id: "claude", name: "Claude Code", ...ready }] } }));
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(server.url);
+
+  const view = page.locator(".conversation");
+  const panel = view.locator(".decision");
+  const form = panel.locator(".request");
+  const failure = panel.locator(".decision-failure");
+  const submit = panel.locator(".submit");
+  const reading = view.locator(".reading");
+  const shows = (locator, ms = 8000) => locator.first().waitFor({ timeout: ms }).then(() => true, () => false);
+  const gone = (locator) => until(async () => !(await locator.isVisible()), 8000);
+  const focused = (locator) => locator.evaluate((n) => n === document.activeElement);
+  const open = async (id) => {
+    await page.evaluate((card) => { location.hash = `conversation=${card}`; }, id);
+    await until(async () => (await view.locator(".meta").textContent()).startsWith(id));
+  };
+
+  const option = (label, description) => ({ label, description });
+  const questions = (id) => ({ question: [{ id, sessionID: "ses_1", questions: [
+    { header: "Store", question: "Which store?", options: [option("Alpha", "the first"), option("Beta", "the second"), option("Gamma", "")] },
+    { header: "Parts", question: "Which parts?", multiple: true, options: [option("One", ""), option("Two, too", ""), option("Three", "")] },
+    { header: "Name", question: "What name?", options: [option("Short", "")] },
+  ] }] });
+
+  step("Question form on a launched run");
+  const one = await launch("First card");
+  const two = await launch("Second card");
+  await one.ask(questions("que_1"));
+  await two.ask(questions("que_1"));
+  await open(one.card);
+  check("the form shows", await shows(form.getByText("Which store?")));
+  check("with descriptions and progress", await shows(form.getByText("the second")) && (await form.locator(".progress").textContent()) === "0 of 3 answered");
+  check("no failure controls without a failure", await failure.isHidden());
+  check("submit waits for every answer", await submit.isDisabled());
+  check("the request is not shown twice", (await view.getByText("Which store?").filter({ visible: true }).count()) === 1);
+
+  await form.getByRole("radio", { name: "Beta" }).focus();
+  await page.keyboard.press("Space");
+  const store = form.locator(".question").nth(0).locator(".custom-text");
+  await store.fill("   ");
+  check("blank custom text leaves the choice", await form.getByRole("radio", { name: "Beta" }).isChecked());
+  await form.getByRole("checkbox", { name: "One" }).check();
+  const three = form.getByRole("checkbox", { name: "Three" });
+  await three.check();
+  await three.uncheck();
+  await three.check();
+  const parts = form.locator(".question").nth(1).locator(".custom-text");
+  await parts.fill("Two, too and One, more");
+  const name = form.locator(".question").nth(2);
+  await name.getByRole("radio", { name: "Short" }).check();
+  const long = "A long name — with spaces, “punctuation” & ünïcode ✓";
+  await name.locator(".custom-text").fill(long);
+  check("custom text replaces a single choice", !(await name.getByRole("radio", { name: "Short" }).isChecked()) && await name.getByRole("radio", { name: "Other" }).isChecked());
+  check("progress follows", (await form.locator(".progress").textContent()) === "3 of 3 answered");
+  await name.locator(".custom-text").focus();
+  await page.waitForTimeout(1500);
+  check("polling keeps edits and focus", (await name.locator(".custom-text").inputValue()) === long && await focused(name.locator(".custom-text")));
+  await page.keyboard.press("Escape");
+  check("Escape steps out and sends nothing", await focused(reading) && (await one.log()).length === 0);
+
+  step("Edits survive navigation and reload");
+  await open(two.card);
+  check("an identical question of another run is empty", await shows(form.getByText("Which store?")) && (await form.locator(".progress").textContent()) === "0 of 3 answered");
+  await open(one.card);
+  await page.reload();
+  check("the draft is back", await until(async () => (await name.locator(".custom-text").inputValue()) === long) && await three.isChecked());
+
+  step("Submit");
+  await submit.dblclick();
+  check("the recap shows the confirmed answers", await shows(view.getByText("Answered question")) && await gone(form));
+  const sent = await one.log();
+  check("delivered once, in order, to this run's request", sent.length === 1 && sent[0].path === "/question/que_1/reply" &&
+    JSON.stringify(sent[0].body.answers) === JSON.stringify([["Beta"], ["One", "Three", "Two, too and One, more"], [long]]), JSON.stringify(sent));
+  check("the other run was told nothing", (await two.log()).length === 0);
+  await page.reload();
+  check("the recap survives reload", await shows(view.getByText("✓ Beta")) && await shows(view.getByText(`Answer: ${long}`)) && await shows(view.getByText("Answer: Two, too and One, more")));
+  check("with no choices invented from text", (await view.getByText("✓ Two, too").count()) === 0);
+
+  step("Permission");
+  const permission = (id, command, always) => ({ permission: [{ id, sessionID: "ses_1", permission: "bash", patterns: [command], metadata: { command }, always }] });
+  await one.ask(permission("per_1", "rm -rf build", ["rm *"]));
+  check("tool permission shows its command", await shows(form.getByRole("heading", { name: "Tool permission" })) && await shows(form.getByText("rm -rf build")));
+  check("with exactly the offered choices", (await form.locator("button").allTextContents()).join() === "Allow once,Always allow,Reject");
+  await form.getByRole("button", { name: "Allow once" }).focus();
+  await page.keyboard.press("Enter");
+  check("the keyboard answers it", await shows(view.getByText("Tool permission · allowed once")) && (await one.log()).at(-1).body.reply === "once");
+  await one.ask(permission("per_2", "git push", []));
+  check("no broader grant unless offered", await shows(form.getByText("git push")) && (await form.locator("button").allTextContents()).join() === "Allow once,Reject");
+
+  step("A late click on a replaced request");
+  await page.route("**/interaction", async () => {}); // the tab stops hearing of changes
+  await page.waitForTimeout(1500);
+  await one.ask(permission("per_3", "curl example.com", []));
+  await until(async () => (await one.view()).request?.id === "per_3");
+  const told = (await one.log()).length;
+  await form.getByRole("button", { name: "Allow once" }).click();
+  check("the conflict is explained", await shows(failure.getByText("has changed or is gone")));
+  check("and authorizes nothing", (await one.log()).length === told);
+  await page.unroute("**/interaction");
+  await page.reload();
+  check("the new request is what shows", await shows(form.getByText("curl example.com")));
+  const foreign = await api(`/api/runs/${two.id}/requests/per_3`, { outcome: "once" });
+  check("another run cannot approve it", foreign.error === "stale" && (await two.log()).length === 0 && (await one.log()).length === told);
+  await form.getByRole("button", { name: "Reject" }).click();
+  check("deny reaches it", await shows(view.getByText("Tool permission · rejected")));
+
+  step("A run that ends while asked");
+  await open(two.card);
+  await shows(form.getByText("Which store?"));
+  await api(`/api/runs/${two.id}/end`, {});
+  check("controls leave", await shows(view.getByText("Transcript is read-only")) && await until(async () => (await panel.count()) === 0));
+  check("the record says no decision was confirmed", await shows(view.getByText("No decision was confirmed")) && (await view.locator("button.submit, input, textarea").count()) === 0);
+
+  step("Selection and plan");
+  const seeded = async (prompt, events) => {
+    const id = await card(prompt);
+    const run = seed("start", id);
+    started.push(run);
+    seed("append", run, events);
+    await open(id);
+    return run;
+  };
+  const filler = Array.from({ length: 220 }, (_, i) => ["notice", { text: `Notice ${i}` }]);
+  const sel = await seeded("Selection card", [["request", { id: "sel", type: "selection", title: "Pick a model", options: [{ label: "Fast" }, { label: "Careful" }] }], ...filler]);
+  await page.reload();
+  check("a request older than the first page is answerable", await shows(form.getByRole("heading", { name: "Input required" })) && await shows(form.getByRole("button", { name: "Careful" })));
+  // A seeded run has no adapter to take it.
+  await form.getByRole("button", { name: "Fast" }).click();
+  check("a refusal stays visible", await shows(failure));
+  seed("end", sel);
+
+  // From here the runtime's acceptance is scripted.
+  const posts = [];
+  let reply = { status: 409, json: { error: "invalid" } };
+  let hold = Promise.resolve();
+  await page.route("**/requests/*", async (route) => {
+    posts.push(route.request().postDataJSON());
+    await hold;
+    await route.fulfill(reply);
+  });
+  const claude = await seeded("Claude card", [["request", { id: "cq", type: "question", questions: [
+    { question: "Layout?", options: [{ label: "Grid", preview: "[][]" }, { label: "List", preview: "--" }] },
+    { question: "Extras?", multiSelect: true, options: [{ label: "Search" }] },
+  ] }]]);
+  check("previews show", await shows(form.getByText("[][]")));
+  check("no custom row where the runtime has none", (await form.locator(".question").nth(0).locator(".custom-text").count()) === 0 && await shows(form.getByText("takes no custom answer")));
+  await form.getByRole("radio", { name: "List" }).check();
+  const extra = form.locator(".question").nth(1).locator(".custom-text");
+  await extra.fill("only custom");
+  await extra.press("Enter");
+  check("Enter in a field submits nothing", posts.length === 0);
+  await submit.click();
+  check("an unsupported answer is told apart", await shows(failure.getByText("can’t take that answer")) && (await extra.inputValue()) === "only custom" && !(await submit.isDisabled()));
+  check("custom only has an empty list", JSON.stringify(posts[0]) === JSON.stringify({ answers: [{ selected: ["List"], text: "" }, { selected: [], text: "only custom" }] }));
+  seed("append", claude, [["resolved", { id: "cq", error: "the recorded answers differ from what was sent" }]]);
+  check("a reported error is not a success", await shows(view.getByText("Question · not confirmed")) && (await view.getByText("Answered question").count()) === 0);
+
+  const planned = await seeded("Plan card", [["request", { id: "pl", type: "plan", plan: "## Steps\n\n1. Build" }]]);
+  check("the plan text shows", await shows(form.getByRole("heading", { name: "Steps" })));
+  let release;
+  hold = new Promise((done) => { release = done; });
+  reply = { json: { run: { state: "ready" }, request: { id: "pl", answer: "sending", payload: { id: "pl", type: "plan", plan: "## Steps" } } } };
+  posts.length = 0;
+  const approve = form.getByRole("button", { name: "Approve plan" });
+  await approve.dblclick({ force: true });
+  await until(() => posts.length > 0);
+  await page.waitForTimeout(300);
+  check("a repeated click sends once", posts.length === 1 && posts[0].outcome === "approved" && await approve.isDisabled());
+  await page.route("**/interaction", (route) => route.fulfill(reply));
+  release();
+  check("sent is not yet success", await shows(form.getByText("Waiting for the runtime to confirm")) && (await view.getByText("Plan approved").count()) === 0);
+  await page.unroute("**/interaction");
+  seed("append", planned, [["resolved", { id: "pl", outcome: "approved" }]]);
+  check("acceptance shows the plan approved", await shows(view.getByText("Plan approved")));
+  seed("append", planned, [["request", { id: "pl2", type: "plan" }]]);
+  check("missing plan text is said", await shows(form.getByText("The plan text is unavailable.")));
+  seed("append", planned, [["resolved", { id: "pl2", outcome: "declined" }]]);
+  check("a declined plan is recorded", await shows(view.getByText("Plan declined")));
+
+  if (process.env.SMOKE_SHOTS) {
+    seed("append", planned, [["request", { id: "shot", type: "question", questions: [{ header: "Store", question: "Which store?", options: [{ label: "Alpha", description: "the first" }] }] }]]);
+    await shows(form.getByText("Which store?"));
+    await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "decisions.png") });
+  }
+  check("no page errors", errors.length === 0, errors.join("; "));
+} finally {
+  await browser?.close();
+  for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); }
+  await server?.stop();
+  rmSync(data, { recursive: true, force: true });
+}
+finish();

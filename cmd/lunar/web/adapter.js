@@ -76,6 +76,21 @@ export async function loadEvents(run, query) {
   return (await (await session(path, { signal: AbortSignal.timeout(10000) })).json()).events;
 }
 
+// A run's { run, trust, kickoff, queue, request }.
+export async function loadInteraction(run) {
+  return (await session(`/api/runs/${encodeURIComponent(run)}/interaction`, { signal: AbortSignal.timeout(10000) })).json();
+}
+
+// Answers the outstanding request of a run; resolving means it was written to
+// the runtime, not that the runtime accepted it. A runtime form can take a while.
+export async function respondRequest(run, request, answer) {
+  const path = `/api/runs/${encodeURIComponent(run)}/requests/${encodeURIComponent(request)}`;
+  return (await session(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(answer),
+    signal: AbortSignal.timeout(60000),
+  })).json();
+}
+
 // Runtime status for Settings. Resolves to the /api/runtimes contract with each
 // signed-in runtime's models filled in as
 //   models: { state: "listed" | "timeout" | "not_probed", groups: [{ id?, provider, models: [{ key, name }] }] }

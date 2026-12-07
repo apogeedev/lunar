@@ -244,6 +244,10 @@ func TestLaunchToEndAcrossRestarts(t *testing.T) {
 	v = f.until(run.ID, "pending", func(v View) bool { return v.Request != nil })
 	f.restart() // pending
 	f.settle()
+	// The view carries the request itself, for a page that has not loaded it.
+	if got := string(f.view(run.ID).Request.Payload); !strings.Contains(got, `"type":"permission"`) {
+		t.Fatalf("payload = %s", got)
+	}
 	if got := f.activity(run.ID); got != runs.ActivityAttention || len(f.pastes()) != 1 {
 		t.Fatalf("activity = %s, pastes %q", got, f.pastes())
 	}

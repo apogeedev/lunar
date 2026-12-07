@@ -834,6 +834,9 @@ type RequestState struct {
 	ID     string        `json:"id"`
 	Answer runs.Delivery `json:"answer,omitempty"`
 	Error  string        `json:"error,omitempty"`
+	// Payload is the request event, which may be older than the events a page
+	// has loaded.
+	Payload json.RawMessage `json:"payload"`
 }
 
 // View reads a run's interaction state.
@@ -854,7 +857,7 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 	if err != nil || pending == nil || !v.Run.Live() {
 		return v, err
 	}
-	v.Request = &RequestState{ID: requestIDs(pending.Payload).ID}
+	v.Request = &RequestState{ID: requestIDs(pending.Payload).ID, Payload: pending.Payload}
 	v.Request.Answer, v.Request.Error, err = c.runs.Answer(ctx, runID, v.Request.ID)
 	return v, err
 }

@@ -2,6 +2,8 @@
 // that replaces the board. The same reader shows a live run and an ended one.
 // All recorded text goes through textContent.
 import { loadCard, loadEvents, loadLatestRun, loadRuns } from "./adapter.js";
+import { HEADINGS, resolvedHeading } from "./decision-model.js";
+import { decisionPanel } from "./decisions.js";
 import { blocks, diffLines, elapsed, looksLikeDiff, markdown, toolInput, transcript } from "./transcript.js";
 
 const RUNS_MS = 2000;
@@ -257,26 +259,28 @@ function answerRecap(questions, resolved) {
 
 const planStatus = { approved: "Plan approved", declined: "Plan declined" };
 
-function requestBody({ request, resolved }) {
-  const kinds = { question: "Question", permission: "Tool permission", selection: "Input required", plan: "Plan" };
-  let heading = kinds[request.type] ?? "Input required";
-  if (resolved) {
-    heading = request.type === "question" && !resolved.error ? "Answered question"
-      : request.type === "plan" && planStatus[resolved.outcome] ? planStatus[resolved.outcome]
-        : `${heading} · ${resolved.error ? "failed" : resolved.outcome ?? "closed"}`;
-  }
-  const out = [el("h3", {}, heading)];
+// The read-only record of a request: what was asked and what was confirmed.
+function requestBody({ request, resolved }, ended) {
+  const out = [el("h3", {}, resolved ? resolvedHeading(request, resolved) : HEADINGS[request.type] ?? HEADINGS.selection)];
   if (request.title) out.push(el("p", {}, request.title));
   if (request.command) out.push(code(String(request.command)));
   if (request.plan) out.push(rich(request.plan));
+  else if (request.type === "plan") out.push(el("p", {}, "The plan text is unavailable."));
   if (request.questions) out.push(...answerRecap(request.questions, resolved));
-  else if (request.options) out.push(el("ul", {}, ...request.options.map((o) => el("li", {}, String(o.label ?? o)))));
+  else if (request.options) {
+    out.push(el("ul", {}, ...request.options.map((o) => {
+      const chosen = resolved && !resolved.error && [o.id, o.label].includes(resolved.outcome);
+      return el("li", chosen ? { class: "chosen" } : {}, `${chosen ? "✓ " : ""}${o.label ?? o}`);
+    })));
+  }
   if (resolved?.error) out.push(el("p", { class: "notice" }, String(resolved.error)));
-  if (!resolved) out.push(el("p", { class: "waiting" }, "Waiting for a decision."));
+  if (!resolved) {
+    out.push(el("p", { class: "waiting" }, ended ? "No decision was confirmed before the session ended." : "Waiting for a decision."));
+  }
   return out;
 }
 
-function itemBody(item, runtime) {
+function itemBody(item, runtime, ended) {
   switch (item.type) {
     case "message": return [
       el("p", { class: "who" }, item.role === "user" ? "You" : RUNTIMES[runtime] ?? runtime),
@@ -285,7 +289,7 @@ function itemBody(item, runtime) {
         : item.role === "user" ? el("p", { class: "typed" }, part.text) : rich(part.text)),
     ];
     case "plan": return [el("h3", {}, planStatus[item.status] ?? "Plan"), rich(item.text ?? "Plan text is unavailable.")];
-    case "request": return requestBody(item);
+    case "request": return requestBody(item, ended);
     default: return [el("p", {}, item.text)];
   }
 }
@@ -316,6 +320,8 @@ function conversation(card, run) {
   const list = el("div", { class: "turns" });
   const empty = el("p", { class: "empty" }, "Loading conversation…");
   const scroller = el("div", { class: "reading", tabindex: "0", role: "region", "aria-label": "Transcript" }, earlier, empty, list);
+  let deciding = null; // the controls of a pending request, while the run is live
+  let decidingId = null; // the request they show
   const jump = el("button", { type: "button", class: "jump", hidden: "" }, "Jump to latest");
   const working = el("p", { class: "working-for" });
   const root = el("section", { class: "conversation", "aria-label": "Conversation" },
@@ -436,6 +442,36 @@ function conversation(card, run) {
     };
   }
 
+  // The request with controls is not shown a second time in the transcript.
+  function hideDecided() {
+    for (const node of list.children) node.hidden = node.requestKeys?.includes(`request:${decidingId}`) ?? false;
+  }
+
+  // Gives a live run its controls, and takes them from an ended one.
+  function decide() {
+    if (current.ended) {
+      if (!deciding) return;
+      deciding.close();
+      deciding.root.remove();
+      deciding = null;
+      decidingId = null;
+      hideDecided();
+    } else if (!deciding && current.run) {
+      deciding = decisionPanel(current.run, {
+        rich,
+        code,
+        place: keepingPlace,
+        leave: () => scroller.focus({ preventScroll: true }),
+        showing: (id) => {
+          decidingId = id;
+          hideDecided();
+          if (id) empty.hidden = true;
+        },
+      });
+      scroller.append(deciding.root);
+    }
+  }
+
   function draw() {
     const shown = blocks(transcript(events));
     const taken = new Set();
@@ -445,16 +481,20 @@ function conversation(card, run) {
         if (block.type === "cluster") return cluster(block, taken);
         const entry = row(block, () => el("article", { "data-anchor": "" }));
         entry.node.dataset.key = block.key;
-        const signature = JSON.stringify(block);
+        if (block.type === "request") entry.node.requestKeys = block.keys;
+        const signature = JSON.stringify([block, block.type === "request" && current.ended]);
         if (entry.signature !== signature) {
           entry.signature = signature;
           entry.node.className = itemClass(block);
-          entry.node.replaceChildren(...itemBody(block, current.run.runtime));
+          entry.node.replaceChildren(...itemBody(block, current.run.runtime, current.ended));
         }
         return entry.node;
       }));
+      hideDecided();
       restoreFocus();
-      empty.hidden = shown.length > 0;
+      deciding?.confirmed(shown.filter((block) => block.resolved && !block.resolved.error)
+        .flatMap((block) => block.keys.map((key) => key.slice("request:".length))));
+      empty.hidden = shown.length > 0 || decidingId !== null;
       empty.textContent = "No messages recorded yet.";
       const more = events.length > 0 && events[0].seq > 1;
       if (!more && document.activeElement === earlier) scroller.focus({ preventScroll: true });
@@ -513,7 +553,10 @@ function conversation(card, run) {
     if (!run) return;
     setText(meta, [card, run.cwd, RUNTIMES[run.runtime] ?? run.runtime, run.model, run.effort, run.mode].filter(Boolean).join("  ·  "));
     paintChip(state, ended ? "ended" : activity(run));
+    const wasEnded = root.classList.contains("ended");
     root.classList.toggle("ended", ended);
+    decide();
+    if (ended !== wasEnded && loaded) draw();
     tick();
   }
 
@@ -572,6 +615,7 @@ function conversation(card, run) {
     closed = true;
     clearTimeout(timer);
     clearInterval(clock);
+    deciding?.close();
     root.remove();
     document.title = "Overview · Lunar";
   };

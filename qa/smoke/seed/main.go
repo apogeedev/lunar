@@ -5,6 +5,7 @@
 //	seed <data> start <card> [model]  prints the new, ready run's ID
 //	seed <data> append <run>          appends events read from stdin as [[kind, payload], …]
 //	seed <data> end <run>
+//	seed <data> folder <path>         registers a folder and prints its ID
 package main
 
 import (
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"os"
 
+	"lunar/internal/board"
 	"lunar/internal/runs"
 )
 
@@ -27,6 +29,18 @@ func main() {
 func run(ctx context.Context, args []string) error {
 	if len(args) < 3 {
 		return fmt.Errorf("usage: seed <data> start|append|end <id>")
+	}
+	if args[1] == "folder" {
+		store, err := board.Open(ctx, args[0])
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		folder, err := store.AddFolder(ctx, args[2])
+		if err == nil {
+			fmt.Println(folder.ID)
+		}
+		return err
 	}
 	m, err := runs.Open(ctx, args[0], runs.Options{})
 	if err != nil {

@@ -65,6 +65,10 @@ its socket under `/tmp/lunar-<uid>/`. Stopping Lunar leaves these sessions
 running, and the next start picks them up.
 The left rail lists the live runs, and a live card opens its conversation. After
 a run ends, its transcript stays readable from the card's details.
+A conversation shows controls for what a live run is waiting on: a question
+form, a tool permission, a selection or a plan decision, with only the choices
+that runtime offers. An answer counts once the runtime records it; until then it
+reads as sent or unconfirmed, and Lunar does not send it twice.
 A card stays held while its agent process is still running, even without its
 tmux pane. Ending the run stops the process, forcibly if it must.
 
