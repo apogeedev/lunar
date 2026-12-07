@@ -18,9 +18,14 @@ export function parts(value) {
 const defined = (object) => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined));
 
 // A message still streaming is built from its partial events in turn: each either
-// gives the text so far or adds to it.
-const stream = (before, chunk) => chunk.parts
-  ?? [{ type: "text", text: (before?.[0]?.text ?? "") + chunk.delta }];
+// gives the content so far or adds to the text it ends in.
+function stream(before = [], chunk) {
+  if (chunk.parts) return chunk.parts;
+  const last = before.at(-1);
+  return last?.type === "text"
+    ? [...before.slice(0, -1), { type: "text", text: last.text + chunk.delta }]
+    : [...before, { type: "text", text: chunk.delta }];
+}
 
 // One item out of two that turned out to be the same: it takes the place of the
 // earlier, and the canonical one's content, unless only the other was committed.
@@ -28,6 +33,7 @@ function merge(canonical, temporary) {
   const [first, second] = canonical.seq < temporary.seq ? [canonical, temporary] : [temporary, canonical];
   const [weak, strong] = temporary.committed && !canonical.committed ? [canonical, temporary] : [temporary, canonical];
   const merged = { ...defined(weak), ...defined(strong), key: first.key, seq: first.seq, time: first.time };
+  merged.keys = [...first.keys, ...second.keys];
   if (merged.request) merged.request = { ...weak.request, ...strong.request };
   // Neither message was committed, so each holds only some of the stream.
   if (merged.chunks && !merged.committed) {
@@ -38,10 +44,12 @@ function merge(canonical, temporary) {
 }
 
 // Folds events, in sequence order, into items placed where each first appeared.
-// Events sharing an id update one item, whichever of them came first.
+// Events sharing an id update one item, whichever of them came first. An item's
+// keys are those of every id it has gone by.
 export function transcript(events) {
   const items = [];
   const byKey = new Map();
+  const answers = new Map(); // request key -> its latest resolved event
   const item = (type, event, id, replaces) => {
     const key = `${type}:${id ?? `#${event.seq}`}`;
     let found = byKey.get(key);
@@ -54,11 +62,13 @@ export function transcript(events) {
     }
     found ??= former;
     if (!found) {
-      found = { type, key, seq: event.seq, time: event.createdAt };
+      found = { type, key, keys: [], seq: event.seq, time: event.createdAt };
       items.push(found);
     }
-    byKey.set(key, found);
-    if (replaces !== undefined) byKey.set(`${type}:${replaces}`, found);
+    for (const known of replaces === undefined ? [key] : [key, `${type}:${replaces}`]) {
+      byKey.set(known, found);
+      if (!found.keys.includes(known)) found.keys.push(known);
+    }
     return found;
   };
   for (const event of events) {
@@ -104,12 +114,10 @@ export function transcript(events) {
         r.request = { ...r.request, ...p };
         break;
       }
-      case "resolved": {
-        // The request may be on an earlier page; its answer then waits for it.
-        const r = byKey.get(`request:${p.id}`);
-        if (r) r.resolved = p;
+      case "resolved":
+        // Its request may not be known by this id yet, so answers are matched last.
+        answers.set(`request:${p.id}`, { seq: event.seq, payload: p });
         break;
-      }
       case "notice":
         item("notice", event).text = asText(p.text);
         break;
@@ -117,6 +125,11 @@ export function transcript(events) {
         if (p.error) Object.assign(item("notice", event), { text: asText(p.error), failed: true });
         break;
     }
+  }
+  for (const r of items) {
+    if (r.type !== "request") continue;
+    const answer = r.keys.map((key) => answers.get(key)).filter(Boolean).sort((a, b) => a.seq - b.seq).at(-1);
+    if (answer) r.resolved = answer.payload;
   }
   return items;
 }

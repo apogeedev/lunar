@@ -108,3 +108,28 @@ test("linking two streams keeps the text of both in order", () => {
   const whole = ["message", { id: "u", text: "ab", partial: true }];
   assert.deepEqual(text(say("tmp", "a"), whole, say("u", "c", { replaces: "tmp" })), ["abc"]);
 });
+
+test("a text delta keeps the other blocks of its message", () => {
+  const opening = ["message", { id: "tmp", content: [{ type: "image" }, { type: "text", text: "Opening " }], partial: true }];
+  const more = (id, extra) => ["message", { id, delta: "continuation", partial: true, ...extra }];
+  const whole = [{ type: "image" }, { type: "text", text: "Opening continuation" }];
+  assert.deepEqual(transcript(events(opening, more("tmp")))[0].parts, whole);
+  assert.deepEqual(transcript(events(opening, more("m"), ["message", { id: "m", replaces: "tmp", partial: true }]))[0].parts, whole);
+  const after = transcript(events(["message", { id: "a", content: [{ type: "image" }], partial: true }], more("a")))[0].parts;
+  assert.deepEqual(after, [{ type: "image" }, { type: "text", text: "continuation" }]);
+});
+
+test("an answer finds its request under any id, in any order", () => {
+  const ask = (id, extra) => ["request", { id, type: "question", ...extra }];
+  const answer = (id) => ["resolved", { id, answers: [{ selected: ["B"] }] }];
+  for (const order of [
+    [ask("tmp"), answer("q"), ask("q", { replaces: "tmp" })],
+    [ask("tmp"), answer("tmp"), ask("q", { replaces: "tmp" })],
+    [answer("q"), ask("tmp"), ask("q", { replaces: "tmp" })],
+    [ask("q", { replaces: "tmp" }), answer("tmp")],
+  ]) {
+    const items = transcript(events(...order));
+    assert.equal(items.length, 1);
+    assert.deepEqual(items[0].resolved?.answers[0].selected, ["B"]);
+  }
+});

@@ -52,6 +52,11 @@ func TestActivity(t *testing.T) {
 	want(ActivityAttention, false, false)
 	add("resolved", `{"id":"q"}`)
 	want(ActivityWorking, true, false)
+	// An answer under the temporary id settles the request that replaced it.
+	add("request", `{"id":"tmp2","type":"question"}`)
+	add("resolved", `{"id":"tmp2"}`)
+	add("request", `{"id":"q2","replaces":"tmp2","type":"question"}`)
+	want(ActivityWorking, true, false)
 	add("status", `{"state":"working","stalled":true}`)
 	want(ActivityWorking, true, true)
 	add("status", `{"state":"idle","error":"model error"}`)

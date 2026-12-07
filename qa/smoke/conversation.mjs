@@ -225,6 +225,51 @@ try {
   seed("append", d, [["message", { id: "s2", delta: "New continuation.", partial: true }]]);
   check("a continuation brings its opening", await shows("Saved beginning. New continuation."));
 
+  step("Focus through a backfilled alias");
+  const fifth = (await api("/api/cards", { project, prompt: "Fifth card" })).id;
+  const e = seed("start", fifth);
+  started.push(e);
+  const part = (id, delta, more) => ["message", { id, role: "assistant", delta, partial: true, ...more }];
+  seed("append", e, [
+    part("alias", "From the alias. "),
+    ["tool_call", { id: "ta", name: "Bash", input: { command: "ls" } }],
+    ...filler,
+    part("canon", "Read [the guide](https://example.com/guide). "),
+    ["tool_call", { id: "tc", name: "Bash", input: { command: "pwd" } }],
+    ...filler.slice(0, 20),
+  ]);
+  await rail.filter({ hasText: "Fifth card" }).click();
+  await shows("Notice 200");
+  await page.reload();
+  const guide = view.getByRole("link", { name: "the guide" });
+  await guide.waitFor();
+  await view.locator(".cluster > summary").last().click();
+  const row = view.locator(".tool summary").last();
+  await row.click();
+  await reading.evaluate((n) => { n.scrollTop -= 100; });
+  await guide.focus();
+  seed("append", e, [part("canon", "Merged.", { replaces: "alias" })]);
+  check("the merged bubble is whole", await shows("From the alias.") && await shows("Merged."));
+  check("and its link keeps focus", await focused(guide));
+  await row.focus();
+  seed("append", e, [["tool_call", { id: "tc", replaces: "ta" }], say("after", "Tools merged")]);
+  await shows("Tools merged");
+  check("a merged tool row stays expanded and focused", await view.locator(".tool").evaluateAll((n) => n.length === 1 && n[0].open && n[0].contains(document.activeElement) && n[0].closest(".cluster").open));
+
+  step("Lunar's runs cannot be read");
+  seed("append", e, [["status", { state: "working" }]]);
+  await page.getByRole("link", { name: "Overview" }).click();
+  await rail.filter({ hasText: "Fifth card" }).click();
+  const railState = rail.filter({ hasText: "Fifth card" }).locator(".state");
+  const states = async () => [await header.textContent(), await railState.textContent(), await boardState(fifth).textContent()].join();
+  const all = (word) => until(async () => (await states()) === [word, word, word].join());
+  check("all three start alike", await all("Working"));
+  await page.route("**/api/runs", (route) => route.abort());
+  check("all three say Disconnected", await all("Disconnected"), await states());
+  check("no elapsed work meanwhile", (await view.locator(".working-for").textContent()) === "");
+  await page.unroute("**/api/runs");
+  check("all three recover", await all("Working"), await states());
+
   if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "conversation.png") });
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {

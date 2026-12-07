@@ -54,11 +54,15 @@ function arrange(parent, wanted) {
 
 let live = [];
 let liveKnown = false;
+let observing = true; // false while the live runs cannot be read
 const titles = new Map(); // card id -> title
 const railItems = new Map(); // run id -> node
 let rail, railList, showDetails;
 
 export const liveRun = (card) => live.find((run) => run.cardId === card);
+
+// The state of a live run, worded alike in the rail, the board and the header.
+const activity = (run) => observing ? run.activity ?? "starting" : "disconnected";
 
 async function readTitle(card) {
   try {
@@ -76,8 +80,8 @@ export function decorate() {
     const run = liveRun(open.dataset.id);
     let mark = card.querySelector(".state");
     if (!run) mark?.remove();
-    else if (mark) paintChip(mark, run.activity);
-    else card.append(chip(run.activity));
+    else if (mark) paintChip(mark, activity(run));
+    else card.append(chip(activity(run)));
   }
 }
 
@@ -88,14 +92,14 @@ function drawRail() {
     let item = railItems.get(run.id);
     if (!item) {
       const button = el("button", { type: "button", class: "rail-item", "data-run": run.id },
-        el("strong"), el("span", { class: "mono" }, RUNTIMES[run.runtime] ?? run.runtime), chip(run.activity));
+        el("strong"), el("span", { class: "mono" }, RUNTIMES[run.runtime] ?? run.runtime), chip(activity(run)));
       button.addEventListener("click", () => openConversation(run.cardId, run));
       item = el("li", {}, button);
       railItems.set(run.id, item);
     }
     const button = item.firstChild;
     setText(button.querySelector("strong"), titles.get(run.cardId) ?? run.cardId);
-    paintChip(button.querySelector(".state"), run.activity);
+    paintChip(button.querySelector(".state"), activity(run));
     if (view?.run?.id === run.id) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
     return item;
@@ -114,13 +118,17 @@ async function pollRuns() {
     await Promise.all(next.filter((run) => !titles.has(run.cardId) || !liveRun(run.cardId)).map((run) => readTitle(run.cardId)));
     live = next;
     liveKnown = true;
+    observing = true;
     drawRail();
     decorate();
     view?.update();
   } catch (error) {
-    // What is on screen stays; losing sight of Lunar ends nothing.
+    // The live entries stay; losing sight of Lunar ends nothing.
     console.warn(error);
-    view?.offline();
+    observing = false;
+    drawRail();
+    decorate();
+    view?.header();
   }
   readingRuns = false;
   runsTimer = setTimeout(pollRuns, RUNS_MS);
@@ -296,7 +304,7 @@ function conversation(card, run) {
   let reading = false;
   let loaded = false;
   let follow = true;
-  const nodes = new Map(); // block or tool key -> { node, signature }
+  const nodes = new Map(); // every key of an item -> { node, signature }
   const openClusters = new Set(); // keys of tools whose cluster is expanded
 
   const title = el("h1", {}, titles.get(card) ?? card);
@@ -346,14 +354,19 @@ function conversation(card, run) {
     jump.hidden = follow || atBottom();
   }
 
+  // The row of an item, kept when it takes another id or two rows become one.
+  function row(item, create) {
+    const known = item.keys.map((key) => nodes.get(key)).filter(Boolean);
+    const entry = known[0] ?? { node: create() };
+    if (known.some((other) => other.node.open)) entry.node.open = true;
+    for (const key of item.keys) nodes.set(key, entry);
+    return entry;
+  }
+
   function toolRow(tool) {
-    let entry = nodes.get(tool.key);
-    if (!entry) {
-      const node = el("details", { class: "tool", "data-anchor": "", "data-tool": tool.key },
-        el("summary"), el("div", { class: "tool-body" }));
-      entry = { node };
-      nodes.set(tool.key, entry);
-    }
+    const entry = row(tool, () => el("details", { class: "tool", "data-anchor": "" },
+      el("summary"), el("div", { class: "tool-body" })));
+    entry.node.dataset.tool = tool.key;
     const signature = JSON.stringify(tool);
     if (entry.signature !== signature) {
       entry.signature = signature;
@@ -368,7 +381,8 @@ function conversation(card, run) {
 
   function cluster(block, taken) {
     // Found by any member, so earlier pages may add calls in front.
-    let node = block.tools.map((tool) => nodes.get(tool.key)?.node.parentElement?.parentElement)
+    let node = block.tools.flatMap((tool) => tool.keys)
+      .map((key) => nodes.get(key)?.node.parentElement?.parentElement)
       .find((found) => found && !taken.has(found));
     if (!node) {
       const summary = el("summary", { "data-anchor": "" });
@@ -376,7 +390,7 @@ function conversation(card, run) {
       summary.addEventListener("click", () => {
         // The click toggles after this handler.
         const opening = !node.open;
-        for (const row of node.lastChild.children) openClusters[opening ? "add" : "delete"](row.dataset.tool);
+        for (const tool of node.lastChild.children) openClusters[opening ? "add" : "delete"](tool.dataset.tool);
       });
     }
     taken.add(node);
@@ -389,7 +403,7 @@ function conversation(card, run) {
       ...(failed ? [`${failed} failed`] : []),
     ].join(" · "));
     arrange(node.lastChild, block.tools.map(toolRow));
-    if (block.tools.some((tool) => openClusters.has(tool.key))) {
+    if (block.tools.some((tool) => tool.keys.some((key) => openClusters.has(key)))) {
       node.open = true;
       for (const tool of block.tools) openClusters.add(tool.key);
     }
@@ -397,18 +411,21 @@ function conversation(card, run) {
   }
 
   // Finds the way back to a focused link or code block whose message or tool is
-  // about to be rendered anew.
+  // about to be rendered anew, or to the transcript if it is gone.
   function holdFocus() {
     const focused = document.activeElement;
-    const owner = list.contains(focused) ? focused.closest("article, .tool") : null;
-    const alike = () => [...owner.querySelectorAll(focused.tagName)]
+    if (!list.contains(focused)) return () => {};
+    const owner = focused.closest("article, .tool");
+    const key = owner?.dataset.key ?? owner?.dataset.tool;
+    const alike = (within) => [...within.querySelectorAll(focused.tagName)]
       .filter((node) => node.getAttribute("href") === focused.getAttribute("href"));
-    const nth = owner ? alike().indexOf(focused) : -1;
+    const nth = owner ? alike(owner).indexOf(focused) : -1;
     return () => {
       if (focused === document.activeElement) return;
       // A row moved between clusters loses focus on the way.
-      if (focused.isConnected) focused.focus({ preventScroll: true });
-      else if (owner) (alike()[nth] ?? scroller).focus({ preventScroll: true });
+      const survivor = nodes.get(key)?.node;
+      const target = focused.isConnected ? focused : survivor && alike(survivor)[nth];
+      (target?.isConnected ? target : scroller).focus({ preventScroll: true });
     };
   }
 
@@ -419,11 +436,8 @@ function conversation(card, run) {
       const restoreFocus = holdFocus();
       arrange(list, shown.map((block) => {
         if (block.type === "cluster") return cluster(block, taken);
-        let entry = nodes.get(block.key);
-        if (!entry) {
-          entry = { node: el("article", { "data-anchor": "" }) };
-          nodes.set(block.key, entry);
-        }
+        const entry = row(block, () => el("article", { "data-anchor": "" }));
+        entry.node.dataset.key = block.key;
         const signature = JSON.stringify(block);
         if (entry.signature !== signature) {
           entry.signature = signature;
@@ -491,7 +505,7 @@ function conversation(card, run) {
     document.title = `${title.textContent} · Lunar`;
     if (!run) return;
     setText(meta, [card, run.cwd, RUNTIMES[run.runtime] ?? run.runtime, run.model, run.effort, run.mode].filter(Boolean).join("  ·  "));
-    paintChip(state, ended ? "ended" : run.activity ?? "starting");
+    paintChip(state, ended ? "ended" : activity(run));
     root.classList.toggle("ended", ended);
     tick();
   }
@@ -500,7 +514,7 @@ function conversation(card, run) {
     const { run, ended } = current;
     let text = "";
     if (ended) text = "Session ended · Transcript is read-only";
-    else if (run?.activity === "working" && run.since) {
+    else if (run && activity(run) === "working" && run.since) {
       text = `Working for ${elapsed(Date.now() - Date.parse(run.since))}${run.stalled ? " · the runtime reports no progress" : ""}`;
     }
     setText(working, text);
@@ -545,7 +559,7 @@ function conversation(card, run) {
       }
     }
   };
-  current.offline = () => { if (!current.ended && current.run) paintChip(state, "disconnected"); };
+  current.header = header;
   current.focus = () => details.focus();
   current.close = () => {
     closed = true;
