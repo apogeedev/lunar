@@ -16,6 +16,10 @@ otherwise a Playwright cache browser (`~/Library/Caches/ms-playwright`,
 `~/.cache/ms-playwright`) or system Chrome is used. Set `SMOKE_SHOTS=<dir>` to
 keep desktop and narrow screenshots for the Soft Parchment visual comparison.
 
+`make smoke` also runs `refresh.mjs`, which changes cards in the temporary data
+root with the `bdd` CLI (needed on PATH) while the page is open, and checks that
+the board follows within its 5 second interval and keeps what the user is doing.
+
 `make smoke` also runs `settings.mjs`, which opens the packaged page with
 `?runtimes=<fixture>` (fixtures live in `cmd/lunar/web/fixtures.js`) to check
 Settings > Runtimes: auto-open, banners, focus, login panel and model pills.

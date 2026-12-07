@@ -13,7 +13,8 @@ async function request(path, options) {
 }
 
 export async function loadBoard() {
-  return (await request("/api/board")).json();
+  // Bounded, so a request that hangs cannot stop later reads.
+  return (await request("/api/board", { signal: AbortSignal.timeout(10000) })).json();
 }
 
 export async function createProject(name) {

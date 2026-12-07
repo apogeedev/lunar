@@ -4,6 +4,8 @@ import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadC
 const OCCUPIED = "Move or archive the remaining cards before deleting this project.";
 const MOVE_FAILED = "Couldn’t move card. Try again.";
 const DRAG_TYPE = "application/x-lunar-card";
+// How long a visible board waits between reads that pick up outside changes.
+const REVALIDATE_MS = 5000;
 
 // The board as last drawn; its lanes and columns are the move destinations.
 let current;
@@ -13,9 +15,27 @@ let current;
 let refreshed = Promise.resolve();
 
 function refreshBoard() {
-  const next = refreshed.then(async () => render(await freshBoard()));
-  refreshed = next.catch(() => {});
-  return next;
+  return local(() => {
+    const next = refreshed.then(async () => render(await freshBoard()));
+    refreshed = next.catch(() => {});
+    return next;
+  });
+}
+
+// This page's own writes and reloads: how many are running, and how many have
+// started. A background read that overlaps any of them may be older than what
+// the page already knows, so it is dropped.
+let pending = 0;
+let started = 0;
+
+async function local(task) {
+  pending++;
+  started++;
+  try {
+    return await task();
+  } finally {
+    pending--;
+  }
 }
 
 // All board text goes through textContent, so stored titles stay inert.
@@ -192,7 +212,7 @@ function moveControls(card, dialog, close, onMoved) {
     project.focus();
     setSaving(true);
     try {
-      await moveCard(card.id, to.project, to.column);
+      await local(() => moveCard(card.id, to.project, to.column));
     } catch (failure) {
       console.error(failure);
       // A refused move can mean the board is stale, so offer fresh choices.
@@ -230,7 +250,7 @@ async function dropCard({ id, project, column }, to) {
   moving = true;
   showNotice(project, "");
   try {
-    await moveCard(id, to.project, to.column);
+    await local(() => moveCard(id, to.project, to.column));
   } catch (failure) {
     console.error(failure);
     try {
@@ -314,7 +334,7 @@ function newCard(lane) {
     setSaving(true);
     let card;
     try {
-      card = await createCard(lane.slug, input.value);
+      card = await local(() => createCard(lane.slug, input.value));
     } catch (failure) {
       console.error(failure);
       setSaving(false);
@@ -366,7 +386,7 @@ async function archive(id) {
   // Cleared so that a repeated message is announced again.
   announce("");
   try {
-    await archiveCard(id);
+    await local(() => archiveCard(id));
   } catch (error) {
     console.error(error);
     announce("Couldn’t archive card. Try again.", true);
@@ -491,7 +511,7 @@ function confirmDelete(lane) {
     confirm.disabled = cancel.disabled = true;
     let failure = "";
     try {
-      await deleteProject(lane.slug);
+      await local(() => deleteProject(lane.slug));
     } catch (error) {
       // Already gone, for example deleted in another tab, is what was asked.
       if (error.code !== "project_not_found") {
@@ -559,7 +579,7 @@ function addProject() {
     create.disabled = cancel.disabled = input.readOnly = true;
     let project;
     try {
-      project = await createProject(input.value);
+      project = await local(() => createProject(input.value));
     } catch (failure) {
       console.error(failure);
       create.disabled = cancel.disabled = input.readOnly = false;
@@ -590,7 +610,11 @@ function renderTotals() {
   );
 }
 
+// Set while the load error stands in for the board.
+let loadFailed = false;
+
 function render(data) {
+  loadFailed = false;
   current = data;
   renderTotals();
   const { columns, lanes } = data;
@@ -611,10 +635,96 @@ function render(data) {
 }
 
 function showLoadError() {
+  loadFailed = true;
   document.getElementById("board").replaceChildren(
     el("p", { class: "load-error", role: "alert" }, "Couldn’t load the board. Reload to try again."),
   );
 }
+
+// A pointer that is down may be about to click or drag a card.
+let pointerHeld = false;
+
+// Whether redrawing now would disturb something the user is in the middle of.
+const engaged = () => pending > 0 || openingCard || pointerHeld || dragged !== null ||
+  document.querySelector("dialog[open], .add-project form") !== null;
+
+// The control of the board that has focus, as a way to find it again.
+function boardFocus() {
+  const node = document.activeElement;
+  if (!document.getElementById("board").contains(node)) return null;
+  const slug = node.closest(".lane")?.dataset.slug;
+  const id = node.closest(".card")?.querySelector(".card-open").dataset.id;
+  return () => {
+    if (id !== undefined) {
+      // A card that left Done has no archive button, and an archived one is gone.
+      const card = cardButton(id);
+      if (card) return (node.matches(".archive") && card.closest(".card").querySelector(".archive")) || card;
+    }
+    const lane = slug === undefined ? null : laneElement(slug);
+    if (node.matches(".delete-project")) return lane?.querySelector(".delete-project");
+    return lane?.querySelector(".new-card-button") ?? document.querySelector(".add-project button");
+  };
+}
+
+// Redraws for an outside change, keeping focus, scrolling and lane notices.
+function applyOutsideChange(data) {
+  // An unchanged board is left alone.
+  if (!loadFailed && JSON.stringify(data) === JSON.stringify(current)) return;
+  const focus = boardFocus();
+  const notices = [...document.querySelectorAll(".lane")]
+    .map((lane) => [lane.dataset.slug, lane.querySelector(".notice").textContent])
+    .filter(([, text]) => text);
+  render(data);
+  for (const [slug, text] of notices) {
+    const lane = data.lanes.find((l) => l.slug === slug);
+    if (lane && cardCount(lane)) showNotice(slug, text);
+  }
+  focus?.()?.focus({ preventScroll: true });
+}
+
+let revalidating = false;
+let revalidateAgain = false;
+let revalidateTimer;
+
+// Reads the board in the background while the page is visible, one read at a
+// time. A response that cannot be applied is dropped; a later read replaces it.
+async function revalidate() {
+  clearTimeout(revalidateTimer);
+  if (document.visibilityState !== "visible") return;
+  // The read in flight may predate this request, so another follows it.
+  if (revalidating) {
+    revalidateAgain = true;
+    return;
+  }
+  revalidating = true;
+  do {
+    revalidateAgain = false;
+    if (engaged()) break;
+    const seen = started;
+    try {
+      const data = await loadBoard();
+      if (seen === started && !engaged()) applyOutsideChange(data);
+    } catch (error) {
+      // The board on screen stays, and the next read tries again.
+      console.warn(error);
+    }
+  } while (revalidateAgain);
+  revalidating = false;
+  revalidateTimer = setTimeout(revalidate, REVALIDATE_MS);
+}
+
+document.addEventListener("pointerdown", () => {
+  // No drag survives a new press; a redraw can swallow its dragend.
+  dragged = null;
+  pointerHeld = true;
+}, true);
+for (const type of ["pointerup", "pointercancel", "contextmenu"]) {
+  document.addEventListener(type, () => { pointerHeld = false; }, true);
+}
+window.addEventListener("blur", () => { pointerHeld = false; });
+// Returning to the tab or the window reads at once.
+document.addEventListener("visibilitychange", revalidate);
+window.addEventListener("focus", revalidate);
 
 // Runtime checks never block the board; ?runtimes=<name> selects a fixture.
 async function startSettings() {
@@ -635,3 +745,4 @@ try {
   console.error(error);
   showLoadError();
 }
+revalidateTimer = setTimeout(revalidate, REVALIDATE_MS);

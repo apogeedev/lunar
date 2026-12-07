@@ -12,6 +12,11 @@ and its first 72 characters make the title. Select a card to read it in full.
 "archive" on a Done card takes it off the board and keeps its stored record.
 Drag a card to any column of any lane, or use "Move card" in its details.
 
+Changes made outside the page, for example with `bdd`, appear without a reload:
+a visible board reads again every 5 seconds, and at once when you return to its
+tab or window. It waits while you drag a card, have a dialog open or are adding
+a project, and catches up within 5 seconds afterwards.
+
 ## Build and run
 
 Prerequisites: Go 1.26.5 or newer and `make`. The first build downloads Go modules.
