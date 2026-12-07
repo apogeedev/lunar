@@ -57,6 +57,8 @@ try {
   const retryCard = await card("Retried card");
   const bothCard = await card("Both open card");
   const staleCard = await card("Stale runtime card");
+  const raceCard = await card("Racing starts card");
+  const revisedCard = await card("Revised while reserved card");
 
   browser = await chromium.launch({ executablePath: findChrome() });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -229,6 +231,22 @@ try {
     check("the launch is delivered all the same", await delivered(id));
   };
 
+  const loseAtTrust = async (id, text) => {
+    scenario("claude", "trust");
+    const url = `**/api/cards/${id}/run`;
+    await page.route(url, async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      await route.fetch();
+      await route.abort();
+    });
+    await launcherFor(id, "Refine");
+    await launcher.locator("#launch-runtime").selectOption("claude");
+    await prompt.fill(text);
+    await start.click();
+    await until(async () => (await launcher.locator(".notice").textContent()).includes("Couldn’t confirm"));
+    await page.unroute(url);
+  };
+
   step("A lost response");
   await lose(lostCard, "Lost once");
   await page.keyboard.press("Escape");
@@ -285,6 +303,66 @@ try {
     claudeAuth = "signed_in";
     await page.keyboard.press("Escape");
   }
+
+  // The second tab starts first, but its launch only arrives after the first
+  // tab's run was delivered and has ended. Alike or not in its selections.
+  for (const [name, effort] of [["alike", "high"], ["with another effort", "low"]]) {
+    step(`Two Starts of one draft, ${name}`);
+    const text = `Raced draft ${name}`;
+    scenario("claude", "trust");
+    await launcherFor(raceCard, "Refine");
+    await launcher.locator("#launch-runtime").selectOption("claude");
+    await launcher.locator("#launch-effort").selectOption("high");
+    await prompt.fill(text);
+    const second = await context.newPage();
+    second.on("pageerror", (e) => errors.push(String(e)));
+    await second.goto(server.url);
+    await second.locator(`.card-open[data-id="${raceCard}"]`).click();
+    await second.locator("dialog").getByRole("button", { name: "Refine" }).click();
+    const again = second.locator("dialog.launcher").getByRole("button", { name: "Start", exact: true });
+    await until(() => again.isEnabled());
+    await second.locator("#launch-effort").selectOption(effort);
+    let passCheck, post, checking = false, posting = false;
+    const checked = new Promise((resolve) => { passCheck = resolve; });
+    const posted = new Promise((resolve) => { post = resolve; });
+    await second.route("**/api/runtimes", async (route) => { checking = true; await checked; await route.fallback(); });
+    await second.route(`**/api/cards/${raceCard}/run`, async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      posting = true;
+      await posted;
+      await route.fallback();
+    });
+    await again.click();
+    await until(() => checking);
+    await start.click();
+    const trusted = banner.getByRole("button", { name: "Trust", exact: true });
+    await trusted.waitFor();
+    passCheck();
+    check("the second launch is on its way", await until(() => posting));
+    await trusted.click();
+    check("the first is delivered and settled", await delivered(raceCard) && await settled(raceCard));
+    const firstRun = (await runOf(raceCard)).id;
+    await endRun(raceCard);
+    post();
+    check("the late launch opens the first run", await until(() => second.locator(".conversation").isVisible()));
+    check("with one run and one kickoff", (await runOf(raceCard)).id === firstRun && sent(text) === 1);
+    await second.close();
+  }
+
+  step("A newer revision while the first is reserved");
+  await loseAtTrust(revisedCard, "Same words");
+  await prompt.fill("Other words");
+  await prompt.fill("Same words");
+  await start.click();
+  const openIt = launcher.getByRole("button", { name: "Open conversation" });
+  check("the newer revision is not sent to the busy card", await until(() => openIt.isVisible()));
+  await openIt.click();
+  await banner.getByRole("button", { name: "Trust", exact: true }).click();
+  check("the first is delivered", await delivered(revisedCard));
+  await endRun(revisedCard);
+  await launcherFor(revisedCard, "Refine");
+  check("the newer revision is still unsent", (await value("#launch-prompt")) === "Same words" && sent("Same words") === 1);
+  await page.keyboard.press("Escape");
 
   step("Folder trust");
   scenario("claude", "trust");

@@ -46,9 +46,9 @@ export function createMemory(storage, instance) {
     };
   }
 
-  // { text, rev?, pending?: [{ key, signature, rev, run? }] }
-  // `rev` names one edit of the text. `pending` are the submissions whose
-  // delivery is not yet known, from this tab or another.
+  // { text, rev?, pending?: [{ key, rev, run? }] }
+  // `rev` names one edit of the text. `pending` are the launch keys claimed for
+  // revisions whose delivery is not yet known, by this tab or another.
   function draft(card) {
     const saved = read(draftPrefix + card);
     return saved && typeof saved.text === "string" ? saved : { text: "" };
@@ -86,11 +86,17 @@ export const edit = (draft, text, rev) => ({ ...draft, text, rev });
 
 const without = (draft, key) => (draft.pending ?? []).filter((entry) => entry.key !== key);
 
-// Records a submission before it is sent. It stands for the draft's current
-// revision only if that is what was sent: another tab may hold newer text.
-export function submit(draft, { key, signature, prompt }) {
-  const rev = draft.text === prompt ? draft.rev ?? "" : null;
-  return { ...draft, pending: [...without(draft, key), { key, signature, rev }] };
+// Claims the launch key of the revision that holds `prompt`, making one with
+// `newKey` if it has none. Every tab that sends this revision sends this key, so
+// Lunar starts at most one run for it. Only a run that ended without the prompt
+// retires it. Null if the draft no longer holds `prompt`.
+export function claim(draft, prompt, newKey) {
+  if (draft.text !== prompt) return null;
+  const rev = draft.rev ?? "";
+  const held = (draft.pending ?? []).find((entry) => entry.rev === rev);
+  const entry = held ?? { key: newKey(), rev };
+  // Entries of older revisions can no longer clear anything.
+  return { key: entry.key, rev, draft: { ...draft, pending: [entry] } };
 }
 
 // Notes the run a submission made.
@@ -98,7 +104,7 @@ export const follow = (draft, key, run) => ({
   ...draft, pending: (draft.pending ?? []).map((entry) => entry.key === key ? { ...entry, run } : entry),
 });
 
-// Forgets a submission that is known not to need following; the text stays.
+// Retires a submission; the text stays.
 export const drop = (draft, key) => ({ ...draft, pending: without(draft, key) });
 
 // Whether a run's first prompt arrived: "delivered", "failed", or "waiting"

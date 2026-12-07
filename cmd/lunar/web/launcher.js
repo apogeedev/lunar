@@ -2,7 +2,7 @@
 import { launchRun, loadInteraction, loadRunByKey } from "./adapter.js";
 import { button, el } from "./dom.js";
 import { PICK_ERRORS } from "./folders.js";
-import { createMemory, drop, edit, follow, isBlank, outcome, select, settle, submit } from "./launch-model.js";
+import { claim, createMemory, drop, edit, follow, isBlank, outcome, select, settle } from "./launch-model.js";
 
 const SETTLE_MS = 2000;
 const MODES = {
@@ -44,7 +44,7 @@ async function readOutcome(run) {
 
 // Brings a card's draft up to date with the delivery of what was submitted from
 // it. A submission whose response was lost is found again by its key; until
-// Lunar has a run for it, it is kept so that a retry repeats the key.
+// Lunar has a run for it, its key is kept for the next attempt.
 async function settleDraft(memory, card) {
   for (const { key, run } of memory.draft(card).pending ?? []) {
     try {
@@ -91,7 +91,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   let picking = false;
   let started = false;
   let busyRun = null;
-  let uncertain = null; // { key, signature } of a launch this dialog lost track of
+  let uncertain = null; // { key, rev } of a launch this dialog lost track of
 
   const label = (id, text) => el("label", { for: id }, text);
   const folder = el("select", { id: "launch-folder" });
@@ -234,12 +234,12 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
 
   // Shows the draft as it is now: another tab may have edited or sent it.
   function reconcile() {
-    if (!memory || saving) return false;
+    if (!memory || saving) return;
     const { text } = memory.draft(card.id);
-    if (text === prompt.value) return false;
+    if (text === prompt.value) return;
     prompt.value = text;
+    uncertain = null;
     paint();
-    return true;
   }
 
   async function load(refresh = false) {
@@ -290,6 +290,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     chooseModel({ model: chosen.model, effort: effort.value });
   });
   prompt.addEventListener("input", () => {
+    uncertain = null;
     memory.update(card.id, (draft) => edit(draft, prompt.value, crypto.randomUUID()));
     start.disabled = !ready();
   });
@@ -320,10 +321,49 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   async function stale(request) {
     if (!await loadRows(true)) return "unchecked";
     if (["runtime", "model", "effort"].some((k) => chosen[k] !== request[k])) return "selection";
-    // Read last, so that nothing is awaited between this and the submission.
     await settleDraft(memory, card.id);
     return memory.draft(card.id).text === request.prompt ? null : "draft";
   }
+
+  // The launch already claimed for what is on screen, if any: this dialog's
+  // lost one, or that of the draft's current revision.
+  function earlier(text) {
+    const draft = memory.draft(card.id);
+    // An emptied draft means the lost launch was seen to deliver.
+    if (uncertain && (!draft.text || (draft.rev ?? "") === uncertain.rev)) return uncertain;
+    return draft.text === text ? draft.pending?.find((entry) => entry.rev === (draft.rev ?? "")) : undefined;
+  }
+
+  // What became of a run: `result` is "live" while it holds the card.
+  async function inspect(run) {
+    if (run.state !== "ended") return { run, result: "live" };
+    try {
+      const view = await readOutcome(run.id);
+      return { run, view, result: outcome(view) };
+    } catch (thrown) {
+      console.warn(thrown);
+      return { run, result: "waiting" };
+    }
+  }
+
+  function succeed(key, { run, view }) {
+    memory.update(card.id, (draft) => view ? settle(draft, key, view) : follow(draft, key, run.id));
+    started = true;
+    dialog.close();
+    onStarted(run);
+  }
+
+  // Ends an attempt that leaves the launcher open.
+  function stay(message) {
+    saving = false;
+    reconcile();
+    error.textContent = message;
+    paint();
+    prompt.focus();
+  }
+
+  const unconfirmed = "Couldn’t confirm the launch. Start again to retry; it won’t start twice.";
+  const failed = "The agent couldn’t start. Your prompt is saved; check the runtime and try again.";
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -333,11 +373,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       effort: chosen.effort, prompt: prompt.value,
     };
     choose({ runtime: chosen.runtime });
-    // The key is repeated while the outcome of the same request is unknown. The
-    // dialog keeps its own, as the draft forgets it once delivery is seen.
-    const signature = JSON.stringify(request);
-    const known = uncertain?.signature === signature ? uncertain
-      : memory.draft(card.id).pending?.find((entry) => entry.signature === signature);
+    const known = earlier(request.prompt);
     error.textContent = "";
     open.hidden = true;
     // Disabling the button would drop focus outside the dialog.
@@ -345,20 +381,26 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     saving = true;
     paint();
 
-    // A key that already has a run only repeats it. Anything else is checked
-    // against what may have changed while the dialog was open.
+    // A key that already has a run is answered by that run, unless it is known
+    // to have ended without the prompt.
     const reserved = known && await loadRunByKey(card.id, known.key).catch(() => null);
-    const reason = reserved ? null : await stale(request);
-    if (reason) {
-      saving = false;
-      reconcile();
-      error.textContent = CHANGED[reason];
-      paint();
-      prompt.focus();
-      return;
+    if (reserved) {
+      const seen = await inspect(reserved);
+      if (seen.result === "live" || seen.result === "delivered") return succeed(known.key, seen);
+      if (seen.result === "waiting") return stay(unconfirmed);
+      memory.update(card.id, (draft) => drop(draft, known.key));
+      uncertain = null;
     }
-    const key = known?.key ?? crypto.randomUUID();
-    memory.update(card.id, (draft) => submit(draft, { key, signature, prompt: request.prompt }));
+    const reason = await stale(request);
+    if (reason) return stay(CHANGED[reason]);
+    // Checked and claimed in one step, so that two tabs cannot each make a key.
+    const claimed = await navigator.locks.request(`lunar.launch.${card.id}`, () => {
+      const next = claim(memory.draft(card.id), request.prompt, () => crypto.randomUUID());
+      if (next) memory.saveDraft(card.id, next.draft);
+      return next;
+    });
+    if (!claimed) return stay(CHANGED.draft);
+    const { key, rev } = claimed;
 
     let run, failure;
     try {
@@ -366,47 +408,27 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     } catch (thrown) {
       console.error(thrown);
       failure = thrown;
-      // A reserved run that may yet start is followed like a started one.
-      if (thrown.code === "launch_failed" && thrown.run?.state !== "ended") run = thrown.run;
+      if (thrown.code === "launch_failed") run = thrown.run;
+      // Another tab may have used the key first, with other selections.
+      else if (thrown.status < 500) run = await loadRunByKey(card.id, key).catch(() => null) ?? undefined;
     }
-    // A retried key can answer with a run that has already ended, whether or
+    // A repeated key can answer with a run that has already ended, whether or
     // not it received the prompt.
-    if (failure?.code === "launch_failed") run ??= failure.run;
-    let result = "waiting";
-    let view;
-    if (run?.state === "ended") {
-      try {
-        view = await readOutcome(run.id);
-        result = outcome(view);
-      } catch (thrown) {
-        console.warn(thrown);
-      }
-    }
-    saving = false;
-
-    if (run && (run.state !== "ended" || result === "delivered")) {
-      memory.update(card.id, (draft) => view ? settle(draft, key, view) : follow(draft, key, run.id));
-      started = true;
-      dialog.close();
-      onStarted(run);
-      return;
-    }
+    const seen = run && await inspect(run);
+    if (seen?.result === "live" || seen?.result === "delivered") return succeed(key, seen);
     // No status, or an unexplained server error: the run may exist. So may the
     // delivery of an ended run that cannot be read yet.
-    const unknown = run ? result === "waiting"
+    const unknown = seen ? seen.result === "waiting"
       : failure.code !== "launch_failed" && !(failure.status < 500) && !LAUNCH_ERRORS[failure.code];
-    uncertain = unknown ? { key, signature } : null;
-    memory.update(card.id, (draft) => !unknown ? drop(draft, key) : run ? follow(draft, key, run.id) : draft);
-    if (unknown) error.textContent = "Couldn’t confirm the launch. Start again to retry; it won’t start twice.";
-    else error.textContent = LAUNCH_ERRORS[failure?.code] ?? "The agent couldn’t start. Your prompt is saved; check the runtime and try again.";
+    // A key Lunar made no run for stays claimed: a delayed request may use it.
+    if (run) memory.update(card.id, (draft) => unknown ? follow(draft, key, run.id) : drop(draft, key));
     if (failure?.code === "card_busy") {
       busyRun = failure.run;
       open.hidden = false;
     }
-    reconcile();
-    paint();
+    stay(unknown ? unconfirmed : LAUNCH_ERRORS[failure?.code] ?? failed);
+    uncertain = unknown ? { key, rev } : null;
     if (failure?.code?.startsWith("folder_")) loadSettings().then(paint);
-    prompt.focus();
   });
 
   const dialog = openDialog({ class: "launcher", "aria-labelledby": "launch-title" }, form);

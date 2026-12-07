@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createMemory, edit, follow, isBlank, modelGroups, select, settle, submit } from "../../cmd/lunar/web/launch-model.js";
+import { claim, createMemory, edit, follow, isBlank, modelGroups, select, settle } from "../../cmd/lunar/web/launch-model.js";
 
 const row = (id, models, extra = {}) => ({
   id, name: id, install: { state: "installed" }, version: { state: "supported" }, auth: { state: "signed_in" },
@@ -82,7 +82,7 @@ test("unavailable storage keeps values for the page", () => {
 });
 
 const view = (kickoff, state = "ready") => ({ run: { id: "r", state }, kickoff: { state: kickoff } });
-const submitted = (text = "go") => submit(edit({ text: "" }, text, "1"), { key: "k", signature: "s", prompt: text });
+const submitted = (text = "go") => claim(edit({ text: "" }, text, "1"), text, () => "k").draft;
 
 test("only the delivered revision is cleared", () => {
   const draft = follow(submitted(), "k", "r");
@@ -93,10 +93,14 @@ test("only the delivered revision is cleared", () => {
   assert.equal(settle(draft, "other", view("delivered")), draft);
 });
 
-test("a submission keeps another tab's newer text", () => {
-  const draft = submit(edit({ text: "" }, "newer", "2"), { key: "k", signature: "s", prompt: "older" });
-  assert.equal(draft.text, "newer");
-  assert.equal(settle(draft, "k", view("delivered")).text, "newer");
+test("a revision has one launch key, and a newer one its own", () => {
+  const draft = submitted();
+  assert.equal(claim(draft, "go", () => "other").key, "k");
+  assert.equal(claim(draft, "older", () => "other"), null);
+  // Edited away and back, it is a new revision; the first stays unsent text.
+  const newer = claim(edit(edit(draft, "g", "2"), "go", "3"), "go", () => "next");
+  assert.deepEqual([newer.key, newer.rev, newer.draft.pending.length], ["next", "3", 1]);
+  assert.equal(settle(edit(draft, "go", "3"), "k", view("delivered")).text, "go");
 });
 
 test("a submission is followed until its delivery is known", () => {
