@@ -5,7 +5,7 @@
 // fate is known only that request may be repeated, which Lunar accepts once.
 // `cancels` are the withdrawals, { input, op }, whose text has not come back yet;
 // repeating one returns the same answer. One marked `held` is not repeated until
-// asked for, because this tab may only hold a copy of it.
+// asked for and confirmed, because this tab may only hold a copy of it.
 
 export const emptyDraft = { text: "", attempt: null, cancels: [] };
 

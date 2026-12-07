@@ -417,30 +417,39 @@ try {
   check("and the original still gets it", await value("withdraw me once") && await noQueue());
   await eager.close();
 
-  // A copy asks while the original is reloading, for longer than any wait.
-  await pendingCancel();
-  const impatient = await copy();
-  let resume;
-  const stalled = new Promise((resolve) => { resume = resolve; });
-  const hang = async (route) => { await stalled; await route.continue(); };
-  await page.route("**/composer.js", hang);
-  const asked = page.waitForRequest("**/composer.js");
-  await page.reload({ waitUntil: "commit" });
-  await asked;
-  await context.unroute("**/inputs/*", offline);
-  await impatient.getByRole("button", { name: "Take text back" }).click();
-  const question = impatient.locator("dialog.take-confirm");
-  await question.waitFor();
-  await impatient.waitForTimeout(3000);
-  check("a copy asks before taking it from a tab that is reloading",
-    (await impatient.locator(".composer textarea").inputValue()) === "" && (await view(one)).queue.state === "queued");
-  await question.getByRole("button", { name: "Keep waiting" }).click();
-  resume();
-  await box.waitFor();
-  await page.unroute("**/composer.js", hang);
-  check("and the original gets it once loaded", await value("withdraw me once") && await noQueue()
-    && (await impatient.locator(".composer textarea").inputValue()) === "");
-  await impatient.close();
+  // A copy asks, by each control that can, while the original is reloading, for
+  // longer than any wait.
+  const controls = {
+    "Take text back": (tab) => tab.getByRole("button", { name: "Take text back" }).click(),
+    "Cancel and edit": (tab) => tab.getByRole("button", { name: "Cancel and edit" }).click(),
+    Escape: (tab) => tab.locator(".composer textarea").press("Escape"),
+  };
+  for (const [control, press] of Object.entries(controls)) {
+    await pendingCancel();
+    const impatient = await copy();
+    await impatient.getByRole("button", { name: "Cancel and edit" }).waitFor();
+    let resume;
+    const stalled = new Promise((resolve) => { resume = resolve; });
+    const hang = async (route) => { await stalled; await route.continue(); };
+    await page.route("**/composer.js", hang);
+    const asked = page.waitForRequest("**/composer.js");
+    await page.reload({ waitUntil: "commit" });
+    await asked;
+    await context.unroute("**/inputs/*", offline);
+    await press(impatient);
+    const question = impatient.locator("dialog.take-confirm");
+    const questioned = await until(() => question.isVisible());
+    await impatient.waitForTimeout(3000);
+    check(`${control} in a copy asks before taking it from a tab that is reloading`, questioned
+      && (await impatient.locator(".composer textarea").inputValue()) === "" && (await view(one)).queue?.state === "queued");
+    if (questioned) await question.getByRole("button", { name: "Keep waiting" }).click();
+    resume();
+    await box.waitFor();
+    await page.unroute("**/composer.js", hang);
+    check(`and the original gets it once loaded, after ${control}`, await value("withdraw me once") && await noQueue()
+      && (await impatient.locator(".composer textarea").inputValue()) === "");
+    await impatient.close();
+  }
 
   // A copy that was away while many later withdrawals were recorded.
   await pendingCancel();

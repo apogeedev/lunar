@@ -429,6 +429,14 @@ export function composer(first, { activity, ended }) {
       return;
     }
     const wanted = cancelFor(loadDraft(id), inputID, () => crypto.randomUUID());
+    // This may be a copy of another tab's withdrawal: however it was reached,
+    // it is asked about first.
+    if (wanted.held) await recover(wanted);
+    else await claim(wanted);
+  }
+
+  // Makes `wanted` this tab's withdrawal and asks for it.
+  async function claim(wanted) {
     const before = loadDraft(id);
     // Held by this tab before the copy of any other tab could want it.
     const owned = await own(wanted.op);
@@ -476,7 +484,7 @@ export function composer(first, { activity, ended }) {
     const wanted = () => !closed && loadDraft(id).cancels.some(({ op }) => op === cancel.op);
     if (!wanted()) return;
     if (!(await own(cancel.op))) say(OWNED);
-    else if (!over) withdraw(cancel.input, true);
+    else if (!over) act(() => claim(cancel)).then(() => { if (!closed && !over) input.focus(); });
     else {
       change(id, (draft) => cancelling(draft, cancel));
       draw();
