@@ -326,14 +326,20 @@ func scanEvent(r row) (Event, error) {
 
 // Page selects events: those following After, or else the latest ones before
 // Before (0 for the end of the record).
+//
+// A page also brings the earlier events of every item it touches (a message and
+// its deltas, a tool call and its result, a request and its answer), since the
+// later ones cannot be read without them. It stays one unbroken stretch of the
+// record, so it can then be longer than Limit. A reader following the record
+// gives From, the first event it holds, to be sent what it lacks before that.
 type Page struct {
 	After  *int64
+	From   int64
 	Before int64
 	Limit  int
 }
 
-// MaxPage is the default page size and the largest that can be asked for. A page
-// of latest events is longer where it has to be, to hold streamed messages whole.
+// MaxPage is the default page size and the largest that can be asked for.
 const MaxPage = 500
 
 // events returns a page of a run's events in ascending order.
@@ -355,39 +361,49 @@ func (s *store) events(ctx context.Context, runID string, p Page) ([]Event, erro
 			` AND (?2 = 0 OR seq < ?2) ORDER BY seq DESC LIMIT ?3) ORDER BY seq`, runID, p.Before, p.Limit)
 	}
 	out, err := scanEvents(rows, err)
-	if err != nil || p.After != nil {
+	if err != nil || len(out) == 0 || p.After != nil && p.From <= 0 {
 		return out, err
 	}
-	return s.wholeMessages(ctx, runID, out)
+	held := out[0].Seq
+	if p.After != nil {
+		held = min(p.From, held)
+	}
+	earlier, err := s.prerequisites(ctx, runID, held, out[0].Seq, out[len(out)-1].Seq)
+	return append(earlier, out...), err
 }
 
-// wholeMessages extends a page backwards until it starts no later than any
-// message it holds a part of: deltas mean nothing without those before them.
-func (s *store) wholeMessages(ctx context.Context, runID string, page []Event) ([]Event, error) {
-	for len(page) > 0 {
-		first, last := page[0].Seq, page[len(page)-1].Seq
+// prerequisites returns the events before held that those from lo to hi cannot be
+// read without: back to the first one of any item they touch, under any of its
+// ids, and so on for the events that this brings in.
+func (s *store) prerequisites(ctx context.Context, runID string, held, lo, hi int64) ([]Event, error) {
+	const item = `CASE kind WHEN 'message' THEN 'message' WHEN 'plan' THEN 'plan'
+		WHEN 'tool_call' THEN 'tool' WHEN 'tool_result' THEN 'tool'
+		WHEN 'request' THEN 'request' WHEN 'resolved' THEN 'request' END`
+	var out []Event
+	for {
 		var start sql.NullInt64
 		err := s.db.QueryRowContext(ctx, `
-			WITH parts AS (SELECT payload FROM events WHERE run_id = ?1 AND kind = 'message' AND seq BETWEEN ?2 AND ?3
-				AND (json_type(payload, '$.delta') = 'text' OR json_extract(payload, '$.partial')))
-			SELECT MIN(seq) FROM events WHERE run_id = ?1 AND kind = 'message' AND seq < ?2
-				AND json_extract(payload, '$.id') IN (
-					SELECT json_extract(payload, '$.id') FROM parts UNION SELECT json_extract(payload, '$.replaces') FROM parts)`,
-			runID, first, last).Scan(&start)
+			WITH touched AS (SELECT `+item+` AS item, payload FROM events WHERE run_id = ?1 AND seq BETWEEN ?3 AND ?4),
+			ids AS (SELECT item, json_extract(payload, '$.id') AS id FROM touched
+				UNION SELECT item, json_extract(payload, '$.replaces') FROM touched)
+			SELECT MIN(seq) FROM events WHERE run_id = ?1 AND seq < ?2 AND (
+				(`+item+`, json_extract(payload, '$.id')) IN (SELECT item, id FROM ids) OR
+				(`+item+`, json_extract(payload, '$.replaces')) IN (SELECT item, id FROM ids))`,
+			runID, held, lo, hi).Scan(&start)
 		if err != nil {
 			return nil, fmt.Errorf("read events: %w", err)
 		}
 		if !start.Valid {
-			break
+			return out, nil
 		}
 		earlier, err := scanEvents(s.db.QueryContext(ctx, `SELECT seq, kind, payload, created_at FROM events
-			WHERE run_id = ? AND seq >= ? AND seq < ? ORDER BY seq`, runID, start.Int64, first))
+			WHERE run_id = ? AND seq >= ? AND seq < ? ORDER BY seq`, runID, start.Int64, held))
 		if err != nil {
 			return nil, err
 		}
-		page = append(earlier, page...)
+		out = append(earlier, out...)
+		lo, hi, held = start.Int64, held-1, start.Int64
 	}
-	return page, nil
 }
 
 func scanEvents(rows *sql.Rows, err error) ([]Event, error) {

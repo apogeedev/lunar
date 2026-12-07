@@ -98,3 +98,13 @@ test("a late link between two ids merges their items", () => {
   ));
   assert.deepEqual([only.parts[0].text, only.partial, rest.length], ["Whole.", false, 0]);
 });
+
+test("linking two streams keeps the text of both in order", () => {
+  const say = (id, delta, more) => ["message", { id, delta, partial: true, ...more }];
+  const text = (...list) => transcript(events(...list)).map((m) => m.parts[0].text);
+  assert.deepEqual(text(say("tmp", "Opening "), say("u", "middle "), say("u", "end", { replaces: "tmp" })), ["Opening middle end"]);
+  assert.deepEqual(text(say("u", "a"), say("tmp", "b"), say("u", "c"), say("tmp", "d"), say("u", "e", { replaces: "tmp" })), ["abcde"]);
+  // A partial that gives the whole text so far supersedes what came before it.
+  const whole = ["message", { id: "u", text: "ab", partial: true }];
+  assert.deepEqual(text(say("tmp", "a"), whole, say("u", "c", { replaces: "tmp" })), ["abc"]);
+});

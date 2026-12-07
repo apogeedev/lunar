@@ -204,6 +204,27 @@ try {
   await page.waitForTimeout(1500);
   check("a late answer changes nothing", (await header.textContent()) !== "Ended" && (await view.getByText("Opening words.").count()) === 0 && await shows("Turn of run C"));
 
+  step("Items split across pages");
+  const fourth = (await api("/api/cards", { project, prompt: "Fourth card" })).id;
+  const d = seed("start", fourth);
+  started.push(d);
+  const filler = Array.from({ length: 201 }, (_, i) => ["notice", { text: `Notice ${i}` }]);
+  seed("append", d, [
+    ["message", { id: "s2", role: "assistant", delta: "Saved beginning. ", partial: true }],
+    ["tool_call", { id: "t2", name: "Read", input: { file_path: "known.txt" } }],
+    ...filler,
+    ["tool_result", { id: "t2", output: "contents" }],
+  ]);
+  await rail.filter({ hasText: "Fourth card" }).click();
+  await shows("Notice 200");
+  check("a result on the latest page has its call", await until(async () => /Read\s+known\.txt/.test(await view.locator(".tool summary").textContent())));
+  seed("append", d, [...filler, say("end", "Past the page")]);
+  await page.reload();
+  await shows("Past the page");
+  check("the opening is not yet loaded", (await view.getByText("Saved beginning.").count()) === 0);
+  seed("append", d, [["message", { id: "s2", delta: "New continuation.", partial: true }]]);
+  check("a continuation brings its opening", await shows("Saved beginning. New continuation."));
+
   if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "conversation.png") });
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {

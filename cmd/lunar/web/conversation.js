@@ -450,13 +450,15 @@ function conversation(card, run) {
     let more = false;
     try {
       const last = events.at(-1)?.seq;
-      const page = await loadEvents(current.run.id, last ? { after: last } : { limit: PAGE });
+      const page = await loadEvents(current.run.id, last ? { after: last, from: events[0].seq } : { limit: PAGE });
       if (closed) return;
-      // The first read of an empty record is also the latest page.
+      // The first read of an empty record is also the latest page. A later one
+      // may reach back for the start of something that has only now continued.
+      const lacking = events.length ? page.filter((event) => event.seq < events[0].seq) : [];
       const fresh = page.filter((event) => event.seq > (events.at(-1)?.seq ?? 0));
-      events = events.concat(fresh);
-      more = Boolean(last) && page.length === 500;
-      if (fresh.length || !loaded) draw();
+      events = lacking.concat(events, fresh);
+      more = Boolean(last) && fresh.length === 500;
+      if (lacking.length || fresh.length || !loaded) draw();
       loaded = true;
     } catch (error) {
       console.warn(error);

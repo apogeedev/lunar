@@ -17,6 +17,11 @@ export function parts(value) {
 
 const defined = (object) => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined));
 
+// A message still streaming is built from its partial events in turn: each either
+// gives the text so far or adds to it.
+const stream = (before, chunk) => chunk.parts
+  ?? [{ type: "text", text: (before?.[0]?.text ?? "") + chunk.delta }];
+
 // One item out of two that turned out to be the same: it takes the place of the
 // earlier, and the canonical one's content, unless only the other was committed.
 function merge(canonical, temporary) {
@@ -24,6 +29,11 @@ function merge(canonical, temporary) {
   const [weak, strong] = temporary.committed && !canonical.committed ? [canonical, temporary] : [temporary, canonical];
   const merged = { ...defined(weak), ...defined(strong), key: first.key, seq: first.seq, time: first.time };
   if (merged.request) merged.request = { ...weak.request, ...strong.request };
+  // Neither message was committed, so each holds only some of the stream.
+  if (merged.chunks && !merged.committed) {
+    merged.chunks = [...(canonical.chunks ?? []), ...(temporary.chunks ?? [])].sort((a, b) => a.seq - b.seq);
+    merged.parts = merged.chunks.reduce(stream, []);
+  }
   return [Object.assign(first, merged), second];
 }
 
@@ -59,8 +69,12 @@ export function transcript(events) {
         // A late partial never undoes the committed turn.
         if (m.committed && p.partial) break;
         m.role = p.role ?? m.role ?? "assistant";
-        if (typeof p.delta === "string") m.parts = [{ type: "text", text: (m.parts?.[0]?.text ?? "") + p.delta }];
-        else if (p.content !== undefined || p.text !== undefined) m.parts = parts(p.content ?? p.text);
+        const chunk = typeof p.delta === "string" ? { seq: event.seq, delta: p.delta }
+          : p.content !== undefined || p.text !== undefined ? { seq: event.seq, parts: parts(p.content ?? p.text) } : null;
+        if (chunk) {
+          m.parts = stream(m.parts, chunk);
+          (m.chunks ??= []).push(chunk);
+        }
         m.parts ??= [];
         m.partial = Boolean(p.partial);
         m.committed = !p.partial;

@@ -74,7 +74,7 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager) {
 func eventPage(r *http.Request) (runs.Page, error) {
 	var page runs.Page
 	query := r.URL.Query()
-	for _, name := range []string{"after", "before", "limit"} {
+	for _, name := range []string{"after", "from", "before", "limit"} {
 		if !query.Has(name) {
 			continue
 		}
@@ -85,6 +85,8 @@ func eventPage(r *http.Request) (runs.Page, error) {
 		switch name {
 		case "after":
 			page.After = &n
+		case "from":
+			page.From = n
 		case "before":
 			page.Before = n
 		case "limit":
