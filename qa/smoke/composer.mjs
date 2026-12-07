@@ -378,12 +378,79 @@ try {
     && (await twin.locator(".composer textarea").inputValue()) === "");
   await twin.close();
 
+  // A copy asks for the text while the original has yet to retry.
+  await box.press("Enter");
+  await queuedText("withdraw me once");
+  await page.route("**/inputs/*", offline);
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
+  const eager = await copy();
+  await eager.getByRole("button", { name: "Take text back" }).click();
+  check("a copy cannot take it while the original is open",
+    await until(async () => (await eager.locator(".composer").textContent()).includes("Another open tab"))
+    && (await eager.locator(".composer textarea").inputValue()) === "" && (await view(one)).queue.state === "queued");
+  await page.unroute("**/inputs/*", offline);
+  check("and the original still gets it", await value("withdraw me once") && await noQueue());
+  await eager.close();
+
+  // The claim that keeps a withdrawal to one tab cannot be written.
+  await box.press("Enter");
+  await queuedText("withdraw me once");
+  await context.route("**/inputs/*", lose);
+  await queued.getByRole("button", { name: "Cancel and edit" }).click();
+  await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
+  const blocked = await copy();
+  const fill = () => {
+    const { setItem } = Storage.prototype;
+    Storage.prototype.setItem = function (name, value) {
+      if (name === "lunar.taken") throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, name, value);
+    };
+    window.unfill = () => { Storage.prototype.setItem = setItem; };
+  };
+  for (const tab of [page, blocked]) await tab.evaluate(fill);
+  await context.unroute("**/inputs/*", lose);
+  const unstored = (tab) => until(async () => (await tab.locator(".composer").textContent()).includes("browser storage is full"));
+  check("an unrecorded claim returns no text and says so", await unstored(page) && (await box.inputValue()) === "");
+  await blocked.getByRole("button", { name: "Take text back" }).click();
+  await blocked.waitForTimeout(3000);
+  check("in neither tab", (await box.inputValue()) === "" && (await blocked.locator(".composer textarea").inputValue()) === "");
+  for (const tab of [page, blocked]) await tab.evaluate(() => window.unfill());
+  check("until it can be recorded", await value("withdraw me once")
+    && (await blocked.locator(".composer textarea").inputValue()) === "");
+  await blocked.close();
+
+  // Storage with no room for what a send would need after a reload.
+  await box.fill("");
+  const long = "  line of a long follow-up\n".repeat(1900);
+  const sent = [];
+  const count = (request) => { if (request.method() === "PUT") sent.push(request.url()); };
+  page.on("request", count);
+  await page.evaluate(() => {
+    let chunk = "x".repeat(1 << 20), n = 0;
+    while (chunk.length) {
+      try { sessionStorage.setItem(`pad${n++}`, chunk); } catch { chunk = chunk.slice(0, chunk.length >> 1); }
+    }
+    const last = Object.keys(sessionStorage).find((name) => name.startsWith("pad") && sessionStorage.getItem(name).length > 8192);
+    sessionStorage.setItem(last, sessionStorage.getItem(last).slice(8192));
+  });
+  await type(long);
+  await box.press("Enter");
+  check("a send that could not be recovered is not made",
+    await until(async () => (await page.locator(".composer").textContent()).includes("so this wasn’t sent")) && sent.length === 0);
+  check("and keeps the text", (await box.inputValue()) === long);
+  page.off("request", count);
+  await page.evaluate(() => {
+    for (const name of Object.keys(sessionStorage).filter((name) => name.startsWith("pad"))) sessionStorage.removeItem(name);
+  });
+  await box.fill("");
+
   // Storage that refuses a newer draft must not bring the older one back.
   await box.fill("old text");
   await page.evaluate(() => {
     const { setItem } = Storage.prototype;
     Storage.prototype.setItem = function (name, value) {
-      if (value.includes("too big")) throw new DOMException("full", "QuotaExceededError");
+      if (value.includes('"text":"too big"') && !value.includes('"attempt":{') && !value.includes('"cancels":[{')) throw new DOMException("full", "QuotaExceededError");
       setItem.call(this, name, value);
     };
     window.unfill = () => { Storage.prototype.setItem = setItem; };
@@ -402,8 +469,11 @@ try {
   await queued.getByRole("button", { name: "Cancel and edit" }).click();
   await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
   await page.unroute("**/inputs/*", offline);
-  check("and its pending cancel", await value("too big") && await noQueue());
+  check("and keeps a cancel pending while its text can't be stored",
+    await until(async () => (await page.locator(".composer").textContent()).includes("browser storage is full"))
+    && (await box.inputValue()) === "" && await noQueue());
   await page.evaluate(() => window.unfill());
+  check("then returns it", await value("too big"));
   await box.fill("tab one again");
   await box.press("Enter");
   await queuedText("tab one again");

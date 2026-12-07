@@ -39,16 +39,56 @@ function store(run, draft) {
   }
 }
 
+// Reports whether a reload would still find what is pending.
 function saveDraft(run, draft) {
   memory.delete(run);
-  if (store(run, draft)) return;
+  if (store(run, draft)) return true;
   memory.set(run, draft);
   // Without the text it may still fit, so that a reload keeps what is pending
   // and does not bring older text back.
-  store(run, { ...draft, text: "" });
+  return store(run, { ...draft, text: "" });
 }
 
 const change = (run, edit) => saveDraft(run, edit(loadDraft(run)));
+
+// Like `change`, but all of it is stored or none of it is applied.
+function changeStored(run, edit) {
+  if (!store(run, edit(loadDraft(run)))) return false;
+  memory.delete(run);
+  return true;
+}
+
+// A tab holds a lock on each withdrawal it repeats, for as long as it is open,
+// so that a tab holding a copy cannot take one from under it.
+const owners = new Map(); // op -> { held: whether the lock was got, release }
+
+function own(op) {
+  if (!navigator.locks) return Promise.resolve(true);
+  let owner = owners.get(op);
+  if (owner) return owner.held;
+  owner = {};
+  owners.set(op, owner);
+  owner.held = new Promise((answer) => {
+    navigator.locks.request(`lunar.owner.${op}`, { ifAvailable: true }, (lock) => {
+      answer(Boolean(lock));
+      if (!lock) {
+        owners.delete(op);
+        return undefined;
+      }
+      return new Promise((release) => { owner.release = release; });
+    }).catch((error) => {
+      console.warn(error);
+      owners.delete(op);
+      answer(false);
+    });
+  });
+  return owner.held;
+}
+
+function disown() {
+  for (const owner of owners.values()) owner.release?.();
+  owners.clear();
+}
 
 // A tab opened from this one, or duplicated, starts with a copy of its storage.
 // Only the original repeats pending withdrawals by itself. It is recognised by
@@ -60,15 +100,22 @@ const change = (run, edit) => saveDraft(run, edit(loadDraft(run)));
 const HANDOVER = "lunar.handover";
 const TAB = "lunar.tab";
 
+const storedRuns = () => Object.keys(sessionStorage)
+  .filter((name) => name.startsWith(key(""))).map((name) => name.slice(key("").length));
+
 function claimDrafts() {
   try {
     const marked = sessionStorage.getItem(HANDOVER);
     sessionStorage.removeItem(HANDOVER);
     // A discarded tab leaves no mark, but is still itself.
-    if (document.wasDiscarded || (marked && window.name && window.name === sessionStorage.getItem(TAB))) return;
-    for (const name of Object.keys(sessionStorage).filter((name) => name.startsWith(key("")))) {
-      change(name.slice(key("").length), hold);
+    if (document.wasDiscarded || (marked && window.name && window.name === sessionStorage.getItem(TAB))) {
+      // Of every run, not only the one on screen.
+      for (const run of storedRuns()) {
+        for (const cancel of loadDraft(run).cancels) if (!cancel.held) own(cancel.op);
+      }
+      return;
     }
+    for (const run of storedRuns()) change(run, hold);
     window.name = crypto.randomUUID();
     sessionStorage.setItem(TAB, window.name);
   } catch (error) {
@@ -78,6 +125,7 @@ function claimDrafts() {
 
 claimDrafts();
 addEventListener("pagehide", () => {
+  disown();
   try {
     sessionStorage.setItem(HANDOVER, "1");
   } catch (error) {
@@ -100,23 +148,39 @@ function taken() {
   }
 }
 
-// Runs `restore` unless another tab already had the text of `op`.
+function record(ops) {
+  try {
+    localStorage.setItem(TAKEN, JSON.stringify(ops.slice(-200)));
+    return true;
+  } catch (error) {
+    console.warn(error);
+    return false;
+  }
+}
+
+// Runs `restore` unless another tab already had the text of `op`. The claim is
+// recorded first: without it, or if `restore` cannot keep the text, nothing
+// changes and the withdrawal stays to be asked for again.
 function takeOnce(op, restore) {
   const claim = () => {
     const ops = taken();
-    if (ops.includes(op)) return false;
-    restore();
-    try {
-      localStorage.setItem(TAKEN, JSON.stringify([...ops, op].slice(-200)));
-    } catch (error) {
-      console.warn(error);
-    }
-    return true;
+    if (ops.includes(op)) return "elsewhere";
+    if (!record([...ops, op])) return "unrecorded";
+    if (restore()) return "restored";
+    record(ops);
+    return "unrecorded";
   };
   return navigator.locks ? navigator.locks.request(TAKEN, claim) : claim();
 }
 
 const CANCEL_UNCONFIRMED = "Couldn’t confirm the cancel. Lunar will keep trying, and the text returns here once it succeeds.";
+const TEXT_UNSTORED = "The message is cancelled, but browser storage is full, so its text can’t be returned safely yet. Lunar will keep trying.";
+const CANCEL_UNSTORED = "Browser storage is full, so the message wasn’t cancelled: its text could be lost. Free some space, then try again.";
+const SEND_UNSTORED = "Browser storage is full, so this wasn’t sent: an unconfirmed send could be lost. Free some space, then try again.";
+const OWNED = "Another open tab is still handling that cancel, so its text will return there.";
+// How long a held withdrawal waits before it is taken over, for the tab that
+// made it to come back from a reload.
+const RELOAD_MS = 2000;
 
 const SEND_REFUSED = {
   stale: "The agent’s request changed before this arrived. Check it, then send again.",
@@ -259,7 +323,9 @@ export function composer(first, { activity, ended }) {
     if (!busy) {
       try {
         for (const cancel of loadDraft(id).cancels) {
-          if (!cancel.held) await settle(cancel);
+          if (!cancel.held) {
+            if (await own(cancel.op)) await settle(cancel);
+          }
           else if (taken().includes(cancel.op)) change(id, (draft) => cancelled(draft, cancel.op));
         }
         await read();
@@ -312,7 +378,12 @@ export function composer(first, { activity, ended }) {
     const request = view.request?.id ?? "";
     act(async () => {
       const attempt = attemptFor(loadDraft(id), { text, replaces, request }, () => crypto.randomUUID());
-      change(id, (draft) => ({ ...draft, text, attempt }));
+      const before = loadDraft(id);
+      if (!change(id, (draft) => ({ ...draft, text, attempt }))) {
+        saveDraft(id, { ...before, text });
+        say(SEND_UNSTORED);
+        return;
+      }
       await deliver(attempt);
     });
   }
@@ -328,9 +399,14 @@ export function composer(first, { activity, ended }) {
     try {
       const item = await cancelInput(id, cancel.input, cancel.op);
       writes++;
-      const mine = await takeOnce(cancel.op, () => change(id, (draft) => cancelled(draft, cancel.op, item.text)));
-      if (!mine) change(id, (draft) => cancelled(draft, cancel.op));
-      if (notice.textContent === CANCEL_UNCONFIRMED) say("");
+      const outcome = await takeOnce(cancel.op,
+        () => changeStored(id, (draft) => cancelled(draft, cancel.op, item.text)));
+      if (outcome === "unrecorded") {
+        say(TEXT_UNSTORED);
+        return;
+      }
+      if (outcome === "elsewhere") change(id, (draft) => cancelled(draft, cancel.op));
+      if ([CANCEL_UNCONFIRMED, TEXT_UNSTORED].includes(notice.textContent)) say("");
     } catch (error) {
       console.warn(error);
       if (!refused(error)) {
@@ -355,18 +431,40 @@ export function composer(first, { activity, ended }) {
       return;
     }
     const wanted = cancelFor(loadDraft(id), inputID, () => crypto.randomUUID());
-    change(id, (draft) => cancelling(draft, wanted));
+    const before = loadDraft(id);
+    // Held by this tab before the copy of any other tab could want it.
+    const owned = await own(wanted.op);
+    if (!owned) {
+      say(OWNED);
+      return;
+    }
+    if (!change(id, (draft) => cancelling(draft, wanted))) {
+      saveDraft(id, before);
+      say(CANCEL_UNSTORED);
+      return;
+    }
     await settle(wanted);
   }
 
-  // Asks again for a held withdrawal. An ended run still answers for one made
-  // while it was live, and `act` does nothing there.
+  // Asks again for a held withdrawal, unless the tab that made it is still
+  // open. An ended run still answers for one made while it was live, and `act`
+  // does nothing there.
+  const recovering = new Set();
   async function recover(cancel) {
-    if (!over) return withdraw(cancel.input, true);
-    change(id, (draft) => cancelling(draft, cancel));
-    draw();
-    await poll();
-    draw();
+    if (recovering.has(cancel.op)) return;
+    recovering.add(cancel.op);
+    say("");
+    await new Promise((resolve) => setTimeout(resolve, RELOAD_MS));
+    const wanted = () => !closed && loadDraft(id).cancels.some(({ op }) => op === cancel.op);
+    if (wanted() && !(await own(cancel.op))) say(OWNED);
+    else if (wanted() && !over) withdraw(cancel.input, true);
+    else if (wanted()) {
+      change(id, (draft) => cancelling(draft, cancel));
+      draw();
+      await poll();
+      draw();
+    }
+    recovering.delete(cancel.op);
   }
 
   function withdraw(inputID, keep) {
@@ -479,7 +577,7 @@ export function composer(first, { activity, ended }) {
       form.remove();
       hint.remove();
       unconfirmed.remove();
-      notice.remove();
+      say("");
       draw();
       poll();
     },
