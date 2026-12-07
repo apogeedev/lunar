@@ -799,7 +799,12 @@ type entry struct {
 	Compact   bool            `json:"isCompactSummary"`
 	APIError  bool            `json:"isApiErrorMessage"`
 	Result    json.RawMessage `json:"toolUseResult"`
-	Message   struct {
+	// Who wrote a user record, and how it was entered.
+	Origin struct {
+		Kind string `json:"kind"`
+	} `json:"origin"`
+	Source  string `json:"promptSource"`
+	Message struct {
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
 }
@@ -930,13 +935,18 @@ func (o *observation) entry(e entry, sent []json.RawMessage) {
 		}
 		return
 	}
-	if strings.HasPrefix(all, "[Request interrupted by user") {
+	if e.Origin.Kind == "task-notification" {
+		return
+	}
+	// Typed text is the user's own, whatever it looks like.
+	typedIn := e.Source == "typed"
+	if !typedIn && strings.HasPrefix(all, "[Request interrupted by user") {
 		o.emit("message:"+e.UUID, "notice", map[string]string{"text": "Interrupted"})
 		o.closeCalls("interrupted")
 		o.status("turn:"+e.UUID, "idle", "")
 		return
 	}
-	shown, ok := userText(all)
+	shown, ok := userText(all, typedIn)
 	if !ok {
 		return
 	}
@@ -957,13 +967,16 @@ var (
 )
 
 // userText is what the user typed, from how the transcript stores it. It reports
-// false for what Claude Code wrote itself.
-func userText(s string) (string, bool) {
-	if m := command.FindStringSubmatch(s); m != nil {
-		return strings.TrimSpace(m[1] + " " + m[2]), true
-	}
-	if strings.HasPrefix(s, "<local-command-") || strings.HasPrefix(s, "<task-notification>") {
-		return "", false
+// false for what Claude Code wrote itself. Markup in text recorded as typed is
+// left as it is.
+func userText(s string, typedIn bool) (string, bool) {
+	if !typedIn {
+		if m := command.FindStringSubmatch(s); m != nil {
+			return strings.TrimSpace(m[1] + " " + m[2]), true
+		}
+		if strings.HasPrefix(s, "<local-command-") || strings.HasPrefix(s, "<task-notification>") {
+			return "", false
+		}
 	}
 	if pasted.MatchString(s) {
 		s = strings.Trim(pasted.ReplaceAllString(s, "$1"), "\n")

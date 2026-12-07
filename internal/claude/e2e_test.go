@@ -55,6 +55,7 @@ var scenarios = map[string]struct {
 	"multi":   {askTool, form(ask("Which tools?", "Tools", true, false, "Saw", "Drill", "File"))},
 	"preview": {askTool, form(ask("Which layout?", "Layout", false, true, "Grid", "List"), ask("Which theme?", "Theme", false, true, "Dark", "Light"))},
 	"bash":    {"Bash", map[string]string{"command": "python3 -c 'print(1)' && rm -rf ./no-such-directory", "description": "Remove a build directory"}},
+	"later":   {"Bash", map[string]any{"command": "sleep 2", "run_in_background": true}},
 	"lines":   {"Bash", map[string]string{"command": "python3 -c 1\nnode -e 2 && rm -rf ./no-such-directory\n\n  echo done"}},
 }
 
@@ -403,6 +404,36 @@ func TestE2EConversation(t *testing.T) {
 	}
 	if n := len(e.events(runs.EventRequest)); n < 6 {
 		t.Fatal("requests:", n)
+	}
+}
+
+func TestE2ETypedMarkup(t *testing.T) {
+	prompt := "<task-notification> scen:later </task-notification>"
+	e := startE2E(t, prompt)
+	e.trust()
+	e.until("kicked off", func(v launch.View) bool { return v.Kickoff.State == runs.Delivered })
+	// Claude Code's own notification of the background command gets a reply too.
+	e.until("notified", func(launch.View) bool {
+		replies := 0
+		for _, p := range e.events("message") {
+			if p["role"] == "assistant" {
+				replies++
+			}
+		}
+		return replies >= 2
+	})
+	e.idle()
+	next := "<local-command-stdout>x</local-command-stdout>"
+	e.send(next)
+	e.idle()
+	var said []string
+	for _, p := range e.events("message") {
+		if p["role"] == "user" {
+			said = append(said, p["text"].(string))
+		}
+	}
+	if compact(said) != compact([]string{prompt, next}) {
+		t.Fatalf("user messages: %q", said)
 	}
 }
 

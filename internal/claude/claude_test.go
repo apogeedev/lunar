@@ -241,6 +241,52 @@ func TestTranscriptCursorAndAcknowledgment(t *testing.T) {
 	}
 }
 
+func TestTypedMarkupIsTheUsersOwn(t *testing.T) {
+	r := newRig(t)
+	human, system := map[string]any{"kind": "human"}, map[string]any{"kind": "task-notification"}
+	record := func(uuid, text string, origin map[string]any, source string) {
+		v := map[string]any{"type": "user", "uuid": uuid, "origin": origin, "message": map[string]any{"content": text}}
+		if source != "" {
+			v["promptSource"] = source
+		}
+		r.append(v)
+	}
+	literal := []string{
+		"<task-notification> scen:one </task-notification>",
+		"<local-command-stdout>x</local-command-stdout>",
+		"<command-name>/a</command-name><command-args>b</command-args>",
+		"[Request interrupted by user",
+	}
+	for i, text := range literal {
+		r.a.note(r.run, "sent", text)
+		record(fmt.Sprint("typed", i), text, human, "typed")
+	}
+	// What Claude Code wrote itself acknowledges nothing, even the same words.
+	record("generated", literal[0], system, "system")
+	record("command", "<command-name>/init</command-name>\n<command-args>now</command-args>", human, "")
+	seen := r.observe("")
+	var got, accepted []string
+	for _, rec := range seen.Records {
+		var p struct{ Role, Text string }
+		json.Unmarshal(rec.Payload, &p)
+		if rec.Kind != "message" || p.Role != "user" {
+			t.Fatalf("%s %s", rec.Kind, rec.Payload)
+		}
+		got = append(got, p.Text)
+		if rec.Accepts != "" {
+			accepted = append(accepted, rec.Accepts)
+		}
+	}
+	if !slices.Equal(got, append(slices.Clone(literal), "/init now")) || !slices.Equal(accepted, literal) {
+		t.Fatalf("said %q accepted %q", got, accepted)
+	}
+	// Neither another look nor a restarted adapter repeats them.
+	r.a = New(r.a.opts)
+	if again := r.observe("").Records; len(again) != 0 {
+		t.Fatalf("%+v", again)
+	}
+}
+
 var ab = map[string]any{"questions": []any{map[string]any{"question": "Which?", "options": []any{
 	map[string]any{"label": "A"}, map[string]any{"label": "B, too"}}, "multiSelect": true}}}
 
