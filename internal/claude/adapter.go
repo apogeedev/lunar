@@ -167,27 +167,33 @@ func (a *Adapter) await(ctx context.Context, term launch.Terminal, ok func(scree
 }
 
 // Submit implements launch.Adapter. Enter is pressed only on a composer that
-// shows the text and nothing else, so a draft already there is never sent along.
+// the paste changed to show the text and nothing else, so a draft already there
+// is never sent along.
 func (a *Adapter) Submit(ctx context.Context, run runs.Run, term launch.Terminal, text string) error {
 	frame, err := term.Frame(ctx)
 	if err != nil {
 		return err
 	}
-	if s := parseScreen(frame); s.kind != composerScreen {
+	before := parseScreen(frame)
+	if before.kind != composerScreen {
 		return fmt.Errorf("no composer: %w", runs.ErrNotSent)
+	}
+	paste := typed(text)
+	// A folded paste, or this very text, would pass for the new one.
+	if strings.Contains(before.text, "[Pasted text #") || holds(before.text, paste) {
+		return fmt.Errorf("the composer already holds a draft: %w", runs.ErrNotSent)
 	}
 	// Noted first, so that the transcript can be matched even after a crash.
 	if err := a.note(run, "sent", text); err != nil {
 		return errors.Join(err, runs.ErrNotSent)
 	}
-	paste := typed(text)
 	if err := term.Paste(ctx, paste); err != nil {
 		return err
 	}
 	// Enter is refused, having written nothing, if the screen redraws after it
 	// was read, as a starting CLI does: read it again.
 	for deadline := time.Now().Add(a.opts.Wait); ; time.Sleep(30 * time.Millisecond) {
-		_, err = a.await(ctx, term, func(s screen) bool { return s.kind == composerScreen && holds(s.text, paste) })
+		_, err = a.await(ctx, term, func(s screen) bool { return s.kind == composerScreen && s.text != before.text && holds(s.text, paste) })
 		if err != nil {
 			return fmt.Errorf("the composer does not show the pasted text alone: %w", err)
 		}

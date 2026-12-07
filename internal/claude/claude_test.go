@@ -333,12 +333,15 @@ func TestQuestionResults(t *testing.T) {
 		sent   []launch.Reply
 		want   string
 	}{
-		"confirmed":    {map[string]any{"answers": map[string]string{"Which?": `A, "x, y"`}}, false, []launch.Reply{{Selected: []string{"A"}, Text: "x, y"}}, `"answers":[{"selected":["A"],"text":"x, y"}]`},
-		"tool error":   {"Error: boom", true, nil, `"error":"prose"`},
-		"mismatch":     {map[string]any{"answers": map[string]string{"Which?": "A"}}, false, []launch.Reply{{Selected: []string{"B, too"}}}, `"error":"the recorded answers differ`},
-		"empty map":    {map[string]any{"answers": map[string]string{}}, false, nil, `"error":"no answers were recorded"`},
-		"prose only":   {"The user answered A", false, nil, `"error":"unconfirmed`},
-		"custom alone": {map[string]any{"answers": map[string]string{"Which?": "I like B, too, honestly"}}, false, nil, `"selected":[],"text":"I like B, too, honestly"`},
+		"confirmed":     {map[string]any{"answers": map[string]string{"Which?": `A, "x, y"`}}, false, []launch.Reply{{Selected: []string{"A"}, Text: "x, y"}}, `"answers":[{"selected":["A"],"text":"x, y"}]`},
+		"tool error":    {"Error: boom", true, nil, `"error":"prose"`},
+		"mismatch":      {map[string]any{"answers": map[string]string{"Which?": "A"}}, false, []launch.Reply{{Selected: []string{"B, too"}}}, `"error":"the recorded answers differ`},
+		"empty map":     {map[string]any{"answers": map[string]string{}}, false, nil, `"error":"no answers were recorded"`},
+		"prose only":    {"The user answered A", false, nil, `"error":"unconfirmed`},
+		"unrelated key": {map[string]any{"answers": map[string]string{"unrelated": "A"}}, false, nil, `"error":"unconfirmed`},
+		"extra key":     {map[string]any{"answers": map[string]string{"Which?": "A", "unrelated": "A"}}, false, nil, `"error":"unconfirmed`},
+		"blank answer":  {map[string]any{"answers": map[string]string{"Which?": " "}}, false, nil, `"error":"unconfirmed`},
+		"custom alone":  {map[string]any{"answers": map[string]string{"Which?": "I like B, too, honestly"}}, false, nil, `"selected":[],"text":"I like B, too, honestly"`},
 	} {
 		r := newRig(t)
 		r.use("q1", askTool, ab)
@@ -347,7 +350,11 @@ func TestQuestionResults(t *testing.T) {
 		}
 		r.result("q1", tc.result, tc.failed)
 		r.observe("")
-		if got := r.of(runs.EventResolved); len(got) != 1 || !strings.Contains(got[0], tc.want) {
+		// Anything unresolved shows no selection, also to a later look.
+		r.observe("")
+		got := r.of(runs.EventResolved)
+		if len(got) != 1 || !strings.Contains(got[0], tc.want) ||
+			strings.Contains(got[0], `"error"`) && strings.Contains(got[0], `"answers":`) {
 			t.Errorf("%s: %q", name, got)
 		}
 	}
@@ -520,6 +527,80 @@ func TestPlanChoices(t *testing.T) {
 	}}
 	if err := r.a.Respond(context.Background(), r.run, p, plan, launch.Answer{Outcome: "declined"}); err != nil ||
 		!slices.Equal(p.got, []string{"Escape"}) {
+		t.Fatal(err, p.got)
+	}
+}
+
+func TestReplacedPermissionIsNeverConfirmed(t *testing.T) {
+	perm := json.RawMessage(`{"id":"p1","type":"permission","command":"make","options":[{"label":"Yes"},{"label":"No"}]}`)
+	for name, tc := range map[string]struct {
+		next     string
+		resolved bool
+	}{
+		// Its command holds the old one, and its cursor is where it is wanted.
+		"another command": {"make clean", false},
+		// Only the record of p1 tells these two apart.
+		"the same command": {"make", true},
+	} {
+		r := newRig(t)
+		p := &pane{frame: permissionScreen("make", 1, "Yes", "No"), react: func(p *pane, _ string) {
+			p.frame = permissionScreen(tc.next, 0, "Yes", "No")
+			r.result("p1", "User rejected tool use", true)
+		}}
+		if !tc.resolved {
+			p.react = func(p *pane, _ string) { p.frame = permissionScreen(tc.next, 0, "Yes", "No") }
+		}
+		err := r.a.Respond(context.Background(), r.run, p, perm, launch.Answer{Outcome: "Yes"})
+		if !errors.Is(err, launch.ErrStale) || !errors.Is(err, runs.ErrNotSent) || !slices.Equal(p.got, []string{"Up"}) {
+			t.Errorf("%s: %v, pressed %q", name, err, p.got)
+		}
+	}
+}
+
+func TestRepeatedRequestGetsItsOwnTemporaryID(t *testing.T) {
+	r := newRig(t)
+	input := map[string]string{"command": "make"}
+	dialog := permissionScreen("make", 0, "Yes", "No")
+	r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input})
+	first := r.observe(dialog).SelectorRequestID
+	if again := r.observe(dialog).SelectorRequestID; again != first {
+		t.Fatal("a redraw renamed the request:", first, again)
+	}
+	r.use("p1", "Bash", input)
+	r.observe(dialog)
+	r.result("p1", "done", false)
+	r.observe("")
+	r.hook("PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": input})
+	second := r.observe(dialog).SelectorRequestID
+	if q := r.of(runs.EventRequest); second == "" || second == first || len(q) != 3 || !strings.Contains(q[2], `"id":"`+second+`"`) {
+		t.Fatal(first, second, q)
+	}
+}
+
+func TestOnlyAResultRecordConfirms(t *testing.T) {
+	r := newRig(t)
+	r.use("other", "Bash", map[string]string{"tool_use_id": "q1"})
+	if err := r.a.confirm(r.run, "q1"); !errors.Is(err, launch.ErrUnconfirmed) {
+		t.Fatal(err)
+	}
+	r.result("q1", "done", false)
+	if err := r.a.confirm(r.run, "q1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDroppedPasteNeverSubmitsAFoldedDraft(t *testing.T) {
+	r := newRig(t)
+	for _, draft := range []string{"[Pasted text #1 +2 lines]", "a\n  b\n  c"} {
+		p := &pane{frame: composer(draft, "x")}
+		err := r.a.Submit(context.Background(), r.run, p, "a\nb\nc")
+		if !errors.Is(err, runs.ErrNotSent) || len(p.got) != 0 {
+			t.Fatal(err, p.got)
+		}
+	}
+	// The paste itself is lost: the frame does not change.
+	p := &pane{frame: composer("", "x")}
+	if err := r.a.Submit(context.Background(), r.run, p, "a\nb\nc"); !errors.Is(err, launch.ErrUnconfirmed) || slices.Contains(p.got, "Enter") {
 		t.Fatal(err, p.got)
 	}
 }

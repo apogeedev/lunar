@@ -46,7 +46,7 @@ type screen struct {
 	working bool
 	// rows are the options of a dialog, in order.
 	rows []row
-	// head is what a question page says above its options.
+	// head is what a question page or selector says above its options.
 	head string
 	// dir, highlighted and body describe a trust dialog.
 	dir, highlighted, body string
@@ -283,7 +283,7 @@ func parseChoice(all []string) (screen, bool) {
 	if top < 0 {
 		return screen{}, false
 	}
-	s := screen{kind: choiceScreen, text: strings.Join(all[top+1:], "\n")}
+	s := screen{kind: choiceScreen, text: strings.Join(all[top+1:], "\n"), head: strings.Join(all[top+1:first], "\n")}
 	marked, indent := 0, 0
 	for _, line := range all[first:] {
 		m := optionRow.FindStringSubmatch(line)

@@ -455,7 +455,9 @@ func (o *observation) hook(h hookFile) {
 			}
 		}
 		if !slices.ContainsFunc(o.st.Calls, func(c *call) bool { return c.Name == h.Tool && sameJSON(c.Input, h.Input) }) {
-			sum := sha256.Sum256(append([]byte(h.Tool+"\x00"), h.Input...))
+			// Named for this hook, not for what it asks: the same call may
+			// be asked about again.
+			sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d", h.file, h.modified))
 			o.st.Calls = append(o.st.Calls, &call{ID: fmt.Sprintf("pending-%x", sum[:8]), Name: h.Tool,
 				Input: h.Input, Asked: true, Temporary: true})
 		}

@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,11 +38,13 @@ var (
 	errUnsupported = errors.Join(runs.ErrInvalid, runs.ErrNotSent)
 )
 
-// steady repeats a write refused because the screen redrew, having written
-// nothing, as long as the dialog itself reads the same.
+// steady writes only while the request has no result: a dialog that looks the
+// same afterwards is another one. It repeats a write refused because the screen
+// redrew, having written nothing, as long as the dialog itself reads the same.
 type steady struct {
 	launch.Terminal
 	wait time.Duration
+	over func() bool
 	seen string
 }
 
@@ -62,6 +65,9 @@ func (t *steady) Frame(ctx context.Context) (string, error) {
 func (t *steady) retry(ctx context.Context, write func() error) error {
 	before := t.seen
 	for deadline := time.Now().Add(t.wait); ; time.Sleep(30 * time.Millisecond) {
+		if t.over() {
+			return errStale
+		}
 		err := write()
 		if !errors.Is(err, runs.ErrNotSent) || time.Now().After(deadline) {
 			return err
@@ -86,7 +92,7 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 	if err := json.Unmarshal(request, &req); err != nil {
 		return errors.Join(err, errUnsupported)
 	}
-	term = &steady{Terminal: term, wait: a.opts.Wait}
+	term = &steady{Terminal: term, wait: a.opts.Wait, over: func() bool { return a.resulted(run, req.ID) }}
 	switch req.Type {
 	case "question":
 		return a.answerQuestions(ctx, run, term, req, answer.Answers)
@@ -131,24 +137,35 @@ func (a *Adapter) expected(run runs.Run, id string) (out []launch.Reply) {
 	return out
 }
 
+// resulted reports whether the runtime recorded a result for the call itself:
+// a tool_result block of the transcript, or a hook that follows the tool.
+func (a *Adapter) resulted(run runs.Run, id string) bool {
+	if path := a.transcriptPath(run, nil); path != "" {
+		b, _ := os.ReadFile(path)
+		for line := range bytes.Lines(b) {
+			var e entry
+			var blocks []block
+			if !bytes.Contains(line, []byte(id)) || json.Unmarshal(line, &e) != nil || e.Type != "user" ||
+				json.Unmarshal(e.Message.Content, &blocks) != nil {
+				continue
+			}
+			if slices.ContainsFunc(blocks, func(b block) bool { return b.Type == "tool_result" && b.ToolUseID == id }) {
+				return true
+			}
+		}
+	}
+	hooks, _ := a.readHooks(run)
+	return slices.ContainsFunc(hooks, func(h hookFile) bool {
+		return h.ToolUseID == id && strings.HasPrefix(h.Event, "PostToolUse")
+	})
+}
+
 // confirm waits for the runtime's own record of how a call ended. Keys alone
 // never show that an answer arrived.
 func (a *Adapter) confirm(run runs.Run, id string) error {
 	for deadline := time.Now().Add(a.opts.Wait); ; time.Sleep(50 * time.Millisecond) {
-		if path := a.transcriptPath(run, nil); path != "" {
-			b, err := os.ReadFile(path)
-			if err == nil && strings.Contains(string(b), `"tool_use_id":"`+id+`"`) {
-				return nil
-			}
-		}
-		hooks, err := a.readHooks(run)
-		if err != nil {
-			return err
-		}
-		for _, h := range hooks {
-			if h.ToolUseID == id && strings.HasPrefix(h.Event, "PostToolUse") {
-				return nil
-			}
+		if a.resulted(run, id) {
+			return nil
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("no result was recorded: %w", launch.ErrUnconfirmed)
@@ -156,8 +173,34 @@ func (a *Adapter) confirm(run runs.Run, id string) error {
 	}
 }
 
-// moveTo brings the cursor to row target, one step at a time.
-func (a *Adapter) moveTo(ctx context.Context, term launch.Terminal, s screen, target int) (screen, error) {
+// sameAs reports whether a frame still shows the dialog first, wherever its
+// cursor is. options is how many leading rows name a question page.
+func sameAs(first screen, options int) func(screen) bool {
+	identity := func(s screen) string {
+		switch s.kind {
+		case questionScreen:
+			return fmt.Sprintf("%q %q", squash(s.head), labels(s)[:min(options, len(s.rows))])
+		case choiceScreen:
+			// The footer may change with the cursor.
+			return fmt.Sprintf("%q %q", squash(s.head), labels(s))
+		}
+		return squash(strings.ReplaceAll(s.text, cursorMark, ""))
+	}
+	want := identity(first)
+	return func(s screen) bool { return s.kind == first.kind && identity(s) == want }
+}
+
+// follow judges the frame awaited after a key: another dialog there is stale,
+// whatever its cursor is on.
+func follow(same func(screen) bool, s screen, err error) error {
+	if (err == nil || errors.Is(err, launch.ErrUnconfirmed)) && !same(s) {
+		return errStale
+	}
+	return err
+}
+
+// moveTo brings the cursor to row target of the dialog, one step at a time.
+func (a *Adapter) moveTo(ctx context.Context, term launch.Terminal, s screen, target int, same func(screen) bool) (screen, error) {
 	for range 2 * len(s.rows) {
 		at := s.marked()
 		if at == target {
@@ -173,11 +216,10 @@ func (a *Adapter) moveTo(ctx context.Context, term launch.Terminal, s screen, ta
 		if err := term.Keys(ctx, key); err != nil {
 			return s, err
 		}
-		kind := s.kind
-		next, err := a.await(ctx, term, func(n screen) bool { return n.kind == kind && n.marked() != at })
+		next, err := a.await(ctx, term, func(n screen) bool { return !same(n) || n.marked() != at })
 		// A key dropped as the dialog appeared leaves it as it was: the next
 		// round presses again from wherever the cursor then is.
-		if err != nil && !(errors.Is(err, launch.ErrUnconfirmed) && next.kind == kind && next.text == s.text) {
+		if err = follow(same, next, err); err != nil && (!errors.Is(err, launch.ErrUnconfirmed) || errors.Is(err, launch.ErrStale)) {
 			return next, err
 		}
 		s = next
@@ -202,7 +244,7 @@ func mustJSON(v any) json.RawMessage {
 
 // choose picks row target of the dialog s and waits for it to go.
 func (a *Adapter) choose(ctx context.Context, run runs.Run, term launch.Terminal, s screen, target int, id string) error {
-	s, err := a.moveTo(ctx, term, s, target)
+	s, err := a.moveTo(ctx, term, s, target, sameAs(s, 0))
 	if err != nil {
 		return errors.Join(err, runs.ErrNotSent)
 	}
@@ -385,7 +427,8 @@ func spaced(values []string) []string {
 // once more, on the very same screen.
 func (a *Adapter) submit(ctx context.Context, run runs.Run, term launch.Terminal, s screen, id string) error {
 	target := slices.IndexFunc(s.rows, func(r row) bool { return r.label == "Submit answers" })
-	s, err := a.moveTo(ctx, term, s, target)
+	same := sameAs(s, 0)
+	s, err := a.moveTo(ctx, term, s, target, same)
 	if err != nil {
 		return errors.Join(err, runs.ErrNotSent)
 	}
@@ -397,7 +440,10 @@ func (a *Adapter) submit(ctx context.Context, run runs.Run, term launch.Terminal
 		if err == nil {
 			return a.confirm(run, id)
 		}
-		if next.kind != reviewScreen || next.text != s.text {
+		if a.resulted(run, id) {
+			return nil
+		}
+		if !same(next) || next.text != s.text {
 			return err
 		}
 	}
@@ -427,16 +473,17 @@ func (a *Adapter) page(ctx context.Context, term launch.Terminal, s screen, q qu
 	if text != "" && custom < 0 {
 		return false, errUnsupported
 	}
+	same := sameAs(s, n)
 	press := func(key string, until func(screen) bool) error {
 		if err := term.Keys(ctx, key); err != nil {
 			return err
 		}
-		next, err := a.await(ctx, term, until)
+		next, err := a.await(ctx, term, func(x screen) bool { return !same(x) || until(x) })
 		s = next
-		return err
+		return follow(same, next, err)
 	}
 	move := func(target int) error {
-		next, err := a.moveTo(ctx, term, s, target)
+		next, err := a.moveTo(ctx, term, s, target, same)
 		s = next
 		return err
 	}
@@ -445,7 +492,7 @@ func (a *Adapter) page(ctx context.Context, term launch.Terminal, s screen, q qu
 			if err := move(slices.IndexFunc(q.Options, func(o option) bool { return o.Label == selected[0] })); err != nil {
 				return false, err
 			}
-		} else if err := a.fill(ctx, term, &s, custom, text); err != nil {
+		} else if err := a.fill(ctx, term, &s, custom, text, same); err != nil {
 			return false, err
 		}
 		return true, term.Keys(ctx, "Enter")
@@ -469,7 +516,7 @@ func (a *Adapter) page(ctx context.Context, term launch.Terminal, s screen, q qu
 	}
 	switch {
 	case text != "":
-		if err := a.fill(ctx, term, &s, custom, text); err != nil {
+		if err := a.fill(ctx, term, &s, custom, text, same); err != nil {
 			return false, err
 		}
 		if !s.rows[custom].checked {
@@ -498,8 +545,8 @@ func (a *Adapter) page(ctx context.Context, term launch.Terminal, s screen, q qu
 func emptyField(label string) bool { return strings.TrimSuffix(label, ".") == "Type something" }
 
 // fill puts text, and only text, in the row to type in.
-func (a *Adapter) fill(ctx context.Context, term launch.Terminal, s *screen, custom int, text string) error {
-	next, err := a.moveTo(ctx, term, *s, custom)
+func (a *Adapter) fill(ctx context.Context, term launch.Terminal, s *screen, custom int, text string, same func(screen) bool) error {
+	next, err := a.moveTo(ctx, term, *s, custom, same)
 	*s = next
 	if err != nil {
 		return err
@@ -516,17 +563,17 @@ func (a *Adapter) fill(ctx context.Context, term launch.Terminal, s *screen, cus
 			return err
 		}
 		next, err := a.await(ctx, term, func(n screen) bool {
-			return n.kind == questionScreen && len(n.rows) > custom && emptyField(n.rows[custom].label)
+			return !same(n) || len(n.rows) > custom && emptyField(n.rows[custom].label)
 		})
 		*s = next
-		if err != nil {
+		if err = follow(same, next, err); err != nil {
 			return err
 		}
 	}
 	if err := term.Paste(ctx, text); err != nil {
 		return err
 	}
-	next, err = a.await(ctx, term, func(n screen) bool { return has(n) && !emptyField(n.rows[custom].label) })
+	next, err = a.await(ctx, term, func(n screen) bool { return !same(n) || has(n) && !emptyField(n.rows[custom].label) })
 	*s = next
-	return err
+	return follow(same, next, err)
 }

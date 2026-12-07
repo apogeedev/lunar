@@ -120,8 +120,11 @@ func (o *observation) answered(c *call, payload map[string]any, result json.RawM
 	expected := o.a.expected(o.run, c.ID)
 	answers := []launch.Reply{}
 	mismatch := false
+	// Each question has its answer, and nothing else is answered.
+	complete := len(all) > 0 && len(recorded.Answers) == len(all)
 	for i, q := range all {
 		got := recorded.Answers[q.Question]
+		complete = complete && strings.TrimSpace(got) != ""
 		answer := reply(q, got)
 		if i < len(expected) {
 			selected, text := values(q, expected[i])
@@ -138,12 +141,14 @@ func (o *observation) answered(c *call, payload map[string]any, result json.RawM
 		}
 		answers = append(answers, answer)
 	}
-	payload["answers"] = answers
 	switch {
 	case len(recorded.Answers) == 0:
 		payload["error"] = "no answers were recorded"
-		delete(payload, "answers")
+	case !complete:
+		payload["error"] = "unconfirmed: the recorded answers do not match the questions"
 	case mismatch:
 		payload["error"] = "the recorded answers differ from what was sent"
+	default:
+		payload["answers"] = answers
 	}
 }
