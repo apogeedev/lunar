@@ -287,7 +287,8 @@ try {
   const below = view.getByText("Just below", { exact: true });
   const offset = () => below.evaluate((n) => n.getBoundingClientRect().top);
   const before = await offset();
-  check("reading the later copy", await view.getByRole("button", { name: "Jump to latest" }).isVisible());
+  // The button follows the scroll event, which comes with the next frame.
+  check("reading the later copy", await until(() => view.getByRole("button", { name: "Jump to latest" }).isVisible()));
   seed("append", f, [["message", { id: "canonical", replaces: "temp" }]]);
   check("the copy is merged away", await until(async () => (await view.getByText("Paragraph 10.").count()) === 1));
   const moved = (await offset()) - before;

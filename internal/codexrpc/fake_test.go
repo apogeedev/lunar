@@ -105,7 +105,7 @@ func fakeServer(scenario string) {
 			}
 			switch cur {
 			case "":
-				out(`{"id":` + id + `,"result":{"data":[{"id":"a","displayName":"Model A","hidden":false},{"id":"h","displayName":"Hidden","hidden":true}],"nextCursor":"c1"}}`)
+				out(`{"id":` + id + `,"result":{"data":[{"id":"a","displayName":"Model A","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"},{"id":"h","displayName":"Hidden","hidden":true}],"nextCursor":"c1"}}`)
 			case "c1":
 				out(`{"id":` + id + `,"result":{"data":[{"id":"b","displayName":"","hidden":false},{"id":"a","displayName":"dup","hidden":false}],"nextCursor":null}}`)
 			}

@@ -1,6 +1,8 @@
+import { initLauncher, openLauncher } from "./launcher.js";
+import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
 import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadLatestRun } from "./adapter.js";
-import { conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation } from "./conversation.js";
+import { conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, refreshRuns } from "./conversation.js";
 
 const OCCUPIED = "Move or archive the remaining cards before deleting this project.";
 const MOVE_FAILED = "Couldn’t move card. Try again.";
@@ -131,6 +133,12 @@ async function showCard(id, { details = false } = {}) {
   openingCard = false;
   // Another dialog may have been opened while the card was loading.
   if (document.querySelector("dialog")) return;
+  const liveNow = liveRun(id) ?? (run && run.state !== "ended" ? run : undefined);
+  // An agent started since the live runs were last read.
+  if (!details && card && liveNow) {
+    openConversation(id, liveNow);
+    return refreshRuns();
+  }
 
   let dialog;
   const close = closeButton(() => dialog.close());
@@ -153,6 +161,14 @@ async function showCard(id, { details = false } = {}) {
   );
   let moved = false;
   let leaving = false;
+  if (card && !liveNow) {
+    dialog.append(el("div", { class: "start-run" },
+      button(card.column === "draft" ? "Refine" : "Start conversation", { class: "primary" }, () => {
+        leaving = true;
+        dialog.close();
+        launch(card);
+      })));
+  }
   if (card && run) {
     const ended = run.state === "ended";
     dialog.append(el("div", { class: "latest-run" },
@@ -177,6 +193,36 @@ async function showCard(id, { details = false } = {}) {
 }
 
 let moving = false;
+// The runtime source Settings reads, which the launcher shares.
+let runtimeSource = liveRuntimes;
+
+function launch(card) {
+  openLauncher({
+    card,
+    runtimes: runtimeSource,
+    openDialog,
+    onStarted: (run) => {
+      openConversation(card.id, run);
+      refreshRuns();
+    },
+    onDismissed: () => {
+      if (conversationOpen()) focusConversation();
+      else focusCard(card.id);
+    },
+  });
+}
+
+// The launcher for a card named only by its ID.
+async function launchCard(id) {
+  let card;
+  try {
+    card = await loadCard(id);
+  } catch (error) {
+    console.error(error);
+    return announce("Couldn’t open card. Try again.", true);
+  }
+  if (!document.querySelector("dialog")) launch(card);
+}
 
 // Renders the board after a successful move, focusing and announcing the card.
 async function showMoved(id, project, column) {
@@ -324,9 +370,6 @@ function dropTarget(node, to) {
     dropCard(card, to);
   });
 }
-
-// Blank as the server defines it. trim() differs: it keeps U+0085 and drops U+FEFF.
-const isBlank = (text) => !/\P{White_Space}/u.test(text);
 
 function newCard(lane) {
   const input = el("textarea", { id: "card-prompt", rows: "6", placeholder: "Describe the task…", autofocus: "" });
@@ -793,6 +836,7 @@ window.addEventListener("focus", revalidate);
 async function startSettings() {
   const fixture = new URLSearchParams(location.search).get("runtimes");
   const source = fixture ? (await import("./fixtures.js")).fixtureSource(fixture) : liveRuntimes;
+  runtimeSource = source;
   await initSettings({
     source,
     folderSource: liveFolders,
@@ -802,7 +846,8 @@ async function startSettings() {
 }
 
 startSettings().catch(console.error);
-initConversations({ details: (id) => showCard(id, { details: true }) });
+initLauncher({ folders: liveFolders });
+initConversations({ details: (id) => showCard(id, { details: true }), launch: launchCard });
 
 try {
   await refreshBoard();

@@ -5,7 +5,7 @@ const MODES = [
   { value: "yolo", label: "YOLO", help: "Permits runtime actions without the usual approval prompts." },
 ];
 
-const PICK_ERRORS = {
+export const PICK_ERRORS = {
   folder_unavailable: "That folder can’t be opened. Check that it exists and that you can read it.",
   picker_busy: "A folder chooser is already open.",
   picker_unsupported: "Choosing a folder needs macOS.",

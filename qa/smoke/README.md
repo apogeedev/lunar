@@ -11,6 +11,10 @@ It builds the binary, installs `playwright-core` (first run only), starts
 `bin/lunar -addr 127.0.0.1:0 -data <tmp>`, runs the journey, restarts on the
 same store to verify persistence, and removes the temporary directory.
 
+`launcher.mjs` (part of `make smoke`) runs the card launcher against
+`bin/lunar-fixture`, a build with `-tags fixture` whose scripted runtime adapters
+run in real tmux panes. It never contacts a provider.
+
 Needs Node 20+ and a Chromium/Chrome. Set `CHROME_PATH` to choose one;
 otherwise a Playwright cache browser (`~/Library/Caches/ms-playwright`,
 `~/.cache/ms-playwright`) or system Chrome is used. Set `SMOKE_SHOTS=<dir>` to

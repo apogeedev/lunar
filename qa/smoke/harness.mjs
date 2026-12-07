@@ -38,9 +38,9 @@ export function findChrome() {
 }
 
 // Starts bin/lunar with exactly `env`: nothing is inherited from this process.
-export async function startLunar(data, env, addr = "127.0.0.1:0") {
-  if (!existsSync(binary)) throw new Error("bin/lunar missing; run make build");
-  const child = spawn(binary, ["-addr", addr, "-data", data], { env, stdio: ["ignore", "pipe", "pipe"] });
+export async function startLunar(data, env, addr = "127.0.0.1:0", executable = binary) {
+  if (!existsSync(executable)) throw new Error(`${executable} missing; run make build`);
+  const child = spawn(executable, ["-addr", addr, "-data", data], { env, stdio: ["ignore", "pipe", "pipe"] });
   let log = "";
   let out = "";
   child.stderr.on("data", (d) => { log += d; });

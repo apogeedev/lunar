@@ -10,7 +10,9 @@ async function request(path, options) {
   if (response.ok) return response;
   const error = new Error(`${path}: ${response.status}`);
   error.status = response.status;
-  error.code = (await response.json().catch(() => ({}))).error;
+  const body = await response.json().catch(() => ({}));
+  error.code = body.error;
+  error.run = body.run; // set on card_busy and launch_failed
   throw error;
 }
 
@@ -69,6 +71,22 @@ export async function loadLatestRun(card) {
   return (await session(`/api/cards/${encodeURIComponent(card)}/run`, { signal: AbortSignal.timeout(10000) })).json();
 }
 
+// Starts a run on a card. `body` is { key, folderId, runtime, model, effort,
+// prompt }; repeating a key returns the run it first made.
+export async function launchRun(card, body) {
+  return (await post(`/api/cards/${encodeURIComponent(card)}/run`, body)).json();
+}
+
+// A run's { run, trust, kickoff, queue, request }.
+export async function loadInteraction(run) {
+  return (await session(`/api/runs/${encodeURIComponent(run)}/interaction`, { signal: AbortSignal.timeout(10000) })).json();
+}
+
+// Answers the folder trust dialog `request`: "trust" or "cancel" the launch.
+export async function decideTrust(run, request, decision) {
+  return (await post(`/api/runs/${encodeURIComponent(run)}/trust`, { request, decision })).json();
+}
+
 // A page of a run's events in ascending order: those after `after`, or else the
 // latest ones before `before`.
 export async function loadEvents(run, query) {
@@ -78,7 +96,9 @@ export async function loadEvents(run, query) {
 
 // Runtime status for Settings. Resolves to the /api/runtimes contract with each
 // signed-in runtime's models filled in as
-//   models: { state: "listed" | "timeout" | "not_probed", groups: [{ id?, provider, models: [{ key, name }] }] }
+//   models: { state: "listed" | "timeout" | "not_probed", groups: [{ id?, provider, models: [{ key, name, efforts, defaultEffort? }] }] }
+// `efforts` are the effort levels or variants that model accepts, empty if it
+// has no such choice.
 // A group's `id` is the provider's identity where its label `provider` is not.
 // `key` is the model's identity and `name` only its label, so two models that
 // share a label stay distinct. Claude's catalog comes with the row; Codex's and
@@ -147,7 +167,12 @@ async function cachedDetails(row, refresh) {
 
 const usable = (row) => row.install?.state === "installed" && row.version?.state === "supported";
 
-const modelItem = (key, name) => ({ key: String(key ?? name), name: name || String(key) });
+const modelItem = (key, name, efforts, defaultEffort) => ({
+  key: String(key ?? name),
+  name: name || String(key),
+  efforts: efforts ?? [],
+  ...(defaultEffort ? { defaultEffort } : {}),
+});
 
 async function loadDetails(row) {
   if (row.id !== "opencode") return { models: await loadModels(row) };
@@ -161,7 +186,7 @@ async function loadDetails(row) {
     const groups = [...(status.models?.groups ?? []), ...(status.models?.more ?? [])].map((g) => ({
       id: g.provider, // identity: two providers may share a display name
       provider: g.name || g.provider,
-      models: (g.models ?? []).map((m) => modelItem(m.key, m.name)),
+      models: (g.models ?? []).map((m) => modelItem(m.key, m.name, m.efforts)),
     }));
     return { auth: { state: "signed_in" }, models: { state: "listed", groups } };
   } catch (error) {
@@ -179,12 +204,12 @@ async function loadModels(row) {
   try {
     if (row.id === "claude") {
       if (row.models?.state === "failed") return { state: "timeout", groups: [] };
-      const items = (row.models?.items ?? []).map((m) => modelItem(m.value, m.displayName));
+      const items = (row.models?.items ?? []).map((m) => modelItem(m.value, m.displayName, m.supportedEffortLevels));
       return { state: "listed", groups: [{ provider: "", models: items }] };
     }
     if (row.id === "codex") {
       const { models } = await (await session("/api/onboarding/runtimes/codex/models")).json();
-      return { state: "listed", groups: [{ provider: "", models: models.map((m) => modelItem(m.id, m.name)) }] };
+      return { state: "listed", groups: [{ provider: "", models: models.map((m) => modelItem(m.id, m.name, m.efforts, m.defaultEffort)) }] };
     }
   } catch (error) {
     if (sessionFailure(error)) throw error;
@@ -455,7 +480,7 @@ export const runtimeActions = {
 export const liveRuntimes = { load: loadRuntimes, actions: runtimeActions };
 
 // Folders and the global permission mode.
-//   load() -> { permissionMode: "auto" | "yolo", folders: [{ id, name, path, available }] }
+//   load() -> { instance, permissionMode: "auto" | "yolo", folders: [{ id, name, path, available }] }
 //   pick() -> the registered folder, or null when the chooser was cancelled
 export const liveFolders = {
   load: async () => (await request("/api/settings")).json(),

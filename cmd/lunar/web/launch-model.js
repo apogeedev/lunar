@@ -1,0 +1,124 @@
+// The launcher's rules and what it keeps in the browser. No DOM, so it is unit
+// tested in node.
+import { describeRow } from "./runtimes-model.js";
+
+// Blank as the server defines it. trim() differs: it keeps U+0085 and drops U+FEFF.
+export const isBlank = (text) => !/\P{White_Space}/u.test(text);
+
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const string = (value) => typeof value === "string" ? value : "";
+
+// Selections and unsent prompts of one Lunar instance. `storage` returns
+// localStorage; it may throw, as may each of its calls. What cannot be stored is
+// kept for as long as the page lives.
+export function createMemory(storage, instance) {
+  const prefsKey = `lunar.launch.${instance}`;
+  const draftPrefix = `lunar.draft.${instance}.`;
+  const unsaved = new Map(); // key -> value that storage does not hold
+
+  function read(key) {
+    if (unsaved.has(key)) return unsaved.get(key);
+    try {
+      const value = JSON.parse(storage().getItem(key));
+      return isObject(value) ? value : null;
+    } catch {
+      return null; // unavailable, or not what Lunar wrote
+    }
+  }
+
+  function write(key, value) {
+    try {
+      if (value) storage().setItem(key, JSON.stringify(value));
+      else storage().removeItem(key);
+      unsaved.delete(key);
+    } catch {
+      unsaved.set(key, value);
+    }
+  }
+
+  // { folderId, runtime, models: { runtime: { model, effort } } }
+  function prefs() {
+    const saved = read(prefsKey) ?? {};
+    return {
+      folderId: Number.isInteger(saved.folderId) ? saved.folderId : null,
+      runtime: string(saved.runtime),
+      models: isObject(saved.models) ? saved.models : {},
+    };
+  }
+
+  // { text, attempt?: { key, signature }, sent?: { run, text } }
+  function draft(card) {
+    const saved = read(draftPrefix + card);
+    return saved && typeof saved.text === "string" ? saved : { text: "" };
+  }
+
+  function saveDraft(card, value) {
+    write(draftPrefix + card, value && (value.text || value.sent || value.attempt) ? value : null);
+  }
+
+  // The cards whose submitted prompt is not yet known to be delivered.
+  function pending() {
+    const keys = new Set(unsaved.keys());
+    try {
+      const held = storage();
+      for (let i = 0; i < held.length; i++) keys.add(held.key(i));
+    } catch {
+      // only what the page holds can be listed
+    }
+    return [...keys].filter((key) => key?.startsWith(draftPrefix))
+      .map((key) => key.slice(draftPrefix.length))
+      .filter((card) => draft(card).sent?.run);
+  }
+
+  return { prefs, savePrefs: (value) => write(prefsKey, value), draft, saveDraft, pending };
+}
+
+// What a draft becomes given its run's interaction. Only the submitted text is
+// ever cleared, and only once it is known to be delivered. Null means no draft.
+export function settle(draft, view) {
+  const sent = draft.sent;
+  if (!sent || view.run.id !== sent.run) return draft;
+  const state = view.kickoff?.state;
+  const { sent: _, ...rest } = draft;
+  if (state === "delivered") return draft.text === sent.text ? null : rest;
+  // A run that has ended may still be reading its last records while sending.
+  if (state === "cancelled" || (view.run.state === "ended" && state !== "sending")) return rest;
+  return draft;
+}
+
+// The models a runtime row offers, in its order and grouped by provider. All of
+// them are offered, whatever Settings folds away.
+export function modelGroups(row) {
+  const groups = new Map();
+  const seen = new Set();
+  for (const group of row?.models?.groups ?? []) {
+    const id = group.id ?? group.provider ?? "";
+    for (const model of group.models ?? []) {
+      const item = typeof model === "string" ? { key: model, name: model } : model;
+      if (seen.has(item.key)) continue;
+      seen.add(item.key);
+      if (!groups.has(id)) groups.set(id, { provider: group.provider ?? "", models: [] });
+      groups.get(id).models.push({ ...item, efforts: item.efforts ?? [] });
+    }
+  }
+  return [...groups.values()];
+}
+
+// Makes a valid selection from what was wanted and what the runtimes offer now.
+// Only an installed, supported and signed-in runtime can be chosen. `effort` is
+// empty for a model without an effort choice.
+export function select(rows, wanted) {
+  const runtimes = rows.map((row) => {
+    const { id, name, configured, status } = describeRow(row);
+    return { id, name, ready: configured, status };
+  });
+  const ready = runtimes.filter((r) => r.ready);
+  const runtime = (ready.find((r) => r.id === wanted.runtime) ?? ready[0])?.id ?? "";
+  const groups = modelGroups(rows.find((row) => row.id === runtime));
+  const models = groups.flatMap((group) => group.models);
+  const last = wanted.models?.[runtime] ?? {};
+  const model = models.find((m) => m.key === last.model) ?? models[0];
+  const efforts = model?.efforts ?? [];
+  const effort = [last.effort, model?.defaultEffort, "medium", efforts[0]].find((e) => efforts.includes(e)) ?? "";
+  return { runtimes, runtime, groups, model: model?.key ?? "", efforts, effort };
+}

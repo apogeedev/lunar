@@ -32,7 +32,7 @@ func TestSettingsAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	do("GET", "/api/settings", "", http.StatusOK, `{"permissionMode":"auto","folders":[]}`)
+	do("GET", "/api/settings", "", http.StatusOK, `"permissionMode":"auto","folders":[]`)
 	chooser("printf '%s/\\n' '" + dir + "'")
 	do("POST", "/api/folders/pick", "", http.StatusOK, `"name":"my repo"`)
 	chooser("echo 'User canceled. (-128)' >&2; exit 1")
@@ -46,7 +46,7 @@ func TestSettingsAPI(t *testing.T) {
 	do("PUT", "/api/settings/permission-mode", `nonsense`, http.StatusBadRequest, "invalid")
 	do("DELETE", "/api/folders/x", "", http.StatusBadRequest, "invalid")
 	do("DELETE", "/api/folders/1", "", http.StatusNoContent, "")
-	do("GET", "/api/settings", "", http.StatusOK, `{"permissionMode":"yolo","folders":[]}`)
+	do("GET", "/api/settings", "", http.StatusOK, `"permissionMode":"yolo","folders":[]`)
 
 	// Another site cannot open the chooser or change the mode.
 	for _, req := range []*http.Request{

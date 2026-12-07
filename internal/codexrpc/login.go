@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 )
 
 // LoginKind selects a login method.
@@ -165,6 +166,10 @@ func (c *Client) WaitLogin(ctx context.Context, loginID string) (bool, error) {
 type Model struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// Efforts are the reasoning efforts the model accepts; empty if it has no
+	// such choice.
+	Efforts       []string `json:"efforts,omitempty"`
+	DefaultEffort string   `json:"defaultEffort,omitempty"`
 }
 
 const maxModelPages = 100
@@ -187,6 +192,10 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 				ID          string `json:"id"`
 				DisplayName string `json:"displayName"`
 				Hidden      bool   `json:"hidden"`
+				Efforts     []struct {
+					ReasoningEffort string `json:"reasoningEffort"`
+				} `json:"supportedReasoningEfforts"`
+				DefaultEffort string `json:"defaultReasoningEffort"`
 			} `json:"data"`
 			NextCursor *string `json:"nextCursor"`
 		}
@@ -202,7 +211,16 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 			if name == "" {
 				name = m.ID
 			}
-			out = append(out, Model{ID: m.ID, Name: name})
+			model := Model{ID: m.ID, Name: name}
+			for _, e := range m.Efforts {
+				if e.ReasoningEffort != "" {
+					model.Efforts = append(model.Efforts, e.ReasoningEffort)
+				}
+			}
+			if slices.Contains(model.Efforts, m.DefaultEffort) {
+				model.DefaultEffort = m.DefaultEffort
+			}
+			out = append(out, model)
 		}
 		if res.NextCursor == nil || *res.NextCursor == "" {
 			return out, nil

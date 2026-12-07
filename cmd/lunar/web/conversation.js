@@ -1,7 +1,7 @@
 // The live agents of the rail, their state on board cards, and the conversation
 // that replaces the board. The same reader shows a live run and an ended one.
 // All recorded text goes through textContent.
-import { loadCard, loadEvents, loadLatestRun, loadRuns } from "./adapter.js";
+import { decideTrust, loadCard, loadEvents, loadInteraction, loadLatestRun, loadRuns } from "./adapter.js";
 import { blocks, diffLines, elapsed, looksLikeDiff, markdown, toolInput, transcript } from "./transcript.js";
 
 const RUNS_MS = 2000;
@@ -57,7 +57,7 @@ let liveKnown = false;
 let observing = true; // false while the live runs cannot be read
 const titles = new Map(); // card id -> title
 const railItems = new Map(); // run id -> node
-let rail, railList, showDetails;
+let rail, railList, showDetails, startAgain;
 
 export const liveRun = (card) => live.find((run) => run.cardId === card);
 
@@ -108,10 +108,18 @@ function drawRail() {
 
 let runsTimer;
 let readingRuns = false;
+let readRunsAgain = false;
+
+// Reads the live runs now, after any read already on its way.
+export function refreshRuns() {
+  readRunsAgain = true;
+  pollRuns();
+}
 
 async function pollRuns() {
   clearTimeout(runsTimer);
   if (readingRuns || document.visibilityState !== "visible") return;
+  readRunsAgain = false;
   readingRuns = true;
   try {
     const next = await loadRuns();
@@ -131,7 +139,7 @@ async function pollRuns() {
     view?.header();
   }
   readingRuns = false;
-  runsTimer = setTimeout(pollRuns, RUNS_MS);
+  runsTimer = setTimeout(pollRuns, readRunsAgain ? 0 : RUNS_MS);
 }
 
 // --- Routing: #conversation=<card id> ---
@@ -165,8 +173,9 @@ function route(run) {
   return true;
 }
 
-export function initConversations({ details }) {
+export function initConversations({ details, launch }) {
   showDetails = details;
+  startAgain = launch;
   railList = el("ul");
   rail = el("section", { class: "live-agents", "aria-label": "Live agents", hidden: "" },
     el("h2", { class: "section" }, "Live agents"), railList);
@@ -295,6 +304,131 @@ const itemClass = (item) => item.type === "message" ? `message ${item.role}`
     : item.type === "notice" ? "task-notice"
       : item.type === "request" && !item.resolved ? "request pending" : item.type;
 
+// --- Pending launch: folder trust and delivery of the first prompt ---
+
+async function hasEnded(run) {
+  if (run.state === "ended") return true;
+  try {
+    return (await loadInteraction(run.id)).run.state === "ended";
+  } catch (error) {
+    console.warn(error);
+    return error.code === "run_not_found";
+  }
+}
+
+const TRUST_ERRORS = {
+  stale: "That prompt has changed. Check it and decide again.",
+  unconfirmed: "Couldn’t confirm that your answer took effect. Check again below.",
+};
+
+// The banner over a run's transcript. `shownRun` is the run of the view, and
+// `changed` follows a decision that may have changed it.
+function launchBanner(card, shownRun, changed) {
+  const node = el("div", { class: "launch-banner", role: "status", hidden: "" });
+  let shown = ""; // what the banner says, so that polling keeps its controls
+  let notice = "";
+  let deciding = false;
+  let closed = false;
+  let timer;
+  let last = null;
+
+  async function decide(run, request, decision) {
+    if (deciding) return;
+    deciding = true;
+    notice = "";
+    let view;
+    try {
+      view = await decideTrust(run, request, decision);
+    } catch (error) {
+      console.warn(error);
+      notice = TRUST_ERRORS[error.code] ?? "Couldn’t send your answer. Try again.";
+    }
+    deciding = false;
+    if (closed) return;
+    changed();
+    if (view) paint(view);
+    // A cancelled launch goes back to the launcher, with the prompt kept.
+    if (view && decision === "cancel") startAgain(card);
+    else watch();
+  }
+
+  function content(view) {
+    const { run, trust, kickoff } = view;
+    const runtime = RUNTIMES[run.runtime] ?? run.runtime;
+    const delivered = kickoff?.state === "delivered";
+    if (run.state !== "ended" && trust) {
+      const answer = (decision) => () => decide(run.id, trust.id, decision);
+      const buttons = [el("button", { type: "button", class: "primary" }, "Trust")];
+      buttons[0].addEventListener("click", answer("trust"));
+      // Only a launch that has not become ready can be cancelled.
+      if (run.state !== "ready") {
+        buttons.push(el("button", { type: "button" }, "Cancel launch"));
+        buttons[1].addEventListener("click", answer("cancel"));
+      }
+      return [
+        `trust ${trust.id} ${run.state} ${delivered}`,
+        el("div", { class: "launch-text" },
+          el("strong", {}, `${RUNTIMES[trust.runtime] ?? trust.runtime} needs your permission to open ${trust.dir}`),
+          el("p", {}, delivered ? "The agent is waiting for your decision."
+            : "The launch is waiting. Your prompt will be sent after folder access is confirmed.")),
+        ...buttons,
+      ];
+    }
+    if (!kickoff || delivered) return null;
+    const text = (key, title, detail) => [key, el("div", { class: "launch-text" }, el("strong", {}, title), el("p", {}, detail))];
+    if (run.state === "ended") {
+      // Its last records may still be on their way.
+      if (kickoff.state === "sending") return null;
+      const retry = el("button", { type: "button", class: "primary" }, "Try again");
+      retry.addEventListener("click", () => startAgain(card));
+      return [...text("failed",
+        run.endReason === "spawn_failed" ? `${runtime} couldn’t start` : "The session ended before your prompt was confirmed",
+        "Your prompt is saved in the launcher."), retry];
+    }
+    if (kickoff.state === "unknown") {
+      return text("unknown", `Couldn’t confirm that ${runtime} received your prompt`,
+        "It was not sent again. Your prompt is saved in this card’s launcher.");
+    }
+    return text("pending", `Starting ${runtime}…`, "Your prompt will be sent when it is ready.");
+  }
+
+  function paint(view) {
+    last = view;
+    const [key, ...children] = content(view) ?? [""];
+    const next = `${key} ${notice}`;
+    if (next === shown) return;
+    shown = next;
+    node.hidden = !key;
+    node.replaceChildren(...children, ...(key && notice ? [el("p", { class: "notice" }, notice)] : []));
+  }
+
+  async function watch() {
+    clearTimeout(timer);
+    const run = shownRun();
+    if (closed || !run) return;
+    try {
+      const view = await loadInteraction(run.id);
+      if (closed || shownRun()?.id !== view.run.id) return;
+      paint(view);
+    } catch (error) {
+      console.warn(error);
+    }
+    clearTimeout(timer);
+    // A trust dialog can appear at any point of a live run.
+    const settled = last?.run.state === "ended" && last.kickoff?.state !== "sending";
+    if (!closed && !settled) timer = setTimeout(watch, 1000);
+  }
+
+  return {
+    node,
+    watch,
+    close: () => {
+      closed = true;
+      clearTimeout(timer);
+    },
+  };
+}
+
 // --- The conversation view ---
 
 function conversation(card, run) {
@@ -318,8 +452,10 @@ function conversation(card, run) {
   const scroller = el("div", { class: "reading", tabindex: "0", role: "region", "aria-label": "Transcript" }, earlier, empty, list);
   const jump = el("button", { type: "button", class: "jump", hidden: "" }, "Jump to latest");
   const working = el("p", { class: "working-for" });
+  const banner = launchBanner(card, () => current.run, () => { current.update(); refreshRuns(); });
   const root = el("section", { class: "conversation", "aria-label": "Conversation" },
     el("header", {}, el("div", { class: "heading" }, title, meta), state, hide, details),
+    banner.node,
     scroller,
     el("div", { class: "foot" }, working, jump),
   );
@@ -541,11 +677,16 @@ function conversation(card, run) {
       current.ended = false;
       header();
       if (first) read();
+      banner.watch();
     } else if (current.run && liveKnown) {
+      // The list may be older than a run that was only just started.
+      if (!current.ended && !(await hasEnded(current.run))) return;
+      if (closed) return;
       const was = current.ended;
       current.ended = true;
       header();
       if (!was) read(); // the final output
+      banner.watch();
     } else if (!current.run && liveKnown && !finding) {
       finding = true;
       try {
@@ -558,6 +699,7 @@ function conversation(card, run) {
           current.ended = latest.state === "ended";
           header();
           read();
+          banner.watch();
         }
       } catch (error) {
         console.warn(error);
@@ -572,6 +714,7 @@ function conversation(card, run) {
     closed = true;
     clearTimeout(timer);
     clearInterval(clock);
+    banner.close();
     root.remove();
     document.title = "Overview · Lunar";
   };
@@ -580,6 +723,7 @@ function conversation(card, run) {
     if (current.run) {
       header();
       read();
+      banner.watch();
     }
     current.update();
     scroller.focus({ preventScroll: true });

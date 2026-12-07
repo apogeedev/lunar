@@ -17,6 +17,13 @@ a visible board reads again every 5 seconds, and at once when you return to its
 tab or window. It waits while you drag a card, have a dialog open or are adding
 a project, and catches up within 5 seconds afterwards.
 
+A card without a live agent offers "Refine" (Draft) or "Start conversation" in
+its details. The launcher takes a registered folder, a ready runtime, its model
+and effort, and your prompt. The browser remembers the selections, and keeps an
+unsent prompt for each card until it is delivered. Starting, ending or trusting a
+folder never moves the card. No runtime adapter is connected yet, so Start
+reports that the runtime can't be started.
+
 Settings > Folders registers the directories agents may work in. "Add repo…"
 opens the macOS folder chooser; any existing, readable directory is accepted,
 Git or not, and "Remove" only forgets it. Lunar never creates, clones, changes

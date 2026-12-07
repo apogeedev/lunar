@@ -1,9 +1,11 @@
 package opencode
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -28,6 +30,35 @@ type Model struct {
 		Input  float64 `json:"input"`
 		Output float64 `json:"output"`
 	} `json:"cost,omitempty"`
+	// Variants are the model's named settings, such as reasoning efforts. Only
+	// the names are used.
+	Variants map[string]struct {
+		Disabled bool `json:"disabled"`
+	} `json:"variants,omitempty"`
+}
+
+// effortOrder ranks the usual variant names from least to most effort.
+var effortOrder = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+// variants lists the model's enabled variant names, usual efforts first and in
+// order, then any others by name.
+func (m Model) variants() []string {
+	var names []string
+	for name, v := range m.Variants {
+		if !v.Disabled {
+			names = append(names, name)
+		}
+	}
+	rank := func(name string) int {
+		if i := slices.Index(effortOrder, name); i >= 0 {
+			return i
+		}
+		return len(effortOrder)
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(a, b))
+	})
+	return names
 }
 
 // freeAccess reports whether the model is the built-in provider's free
@@ -165,6 +196,8 @@ const MaxModels = 9
 type ModelPill struct {
 	Key  string `json:"key"`
 	Name string `json:"name"`
+	// Efforts are the variants the model accepts; empty if it has none.
+	Efforts []string `json:"efforts,omitempty"`
 }
 
 // ModelGroup holds the pills of one provider.
@@ -231,7 +264,7 @@ func BuildModels(all []Provider, providers []string) Models {
 			if name == "" {
 				name = m.ID
 			}
-			pill := ModelPill{Key: p.ID + "/" + m.ID, Name: name}
+			pill := ModelPill{Key: p.ID + "/" + m.ID, Name: name, Efforts: m.variants()}
 			if out.Shown >= MaxModels {
 				rest.Models = append(rest.Models, pill)
 				continue
@@ -285,7 +318,7 @@ func FreeModels(all []Provider) []ModelPill {
 			if name == "" {
 				name = m.ID
 			}
-			out = append(out, ModelPill{Key: p.ID + "/" + m.ID, Name: name})
+			out = append(out, ModelPill{Key: p.ID + "/" + m.ID, Name: name, Efforts: m.variants()})
 		}
 	}
 	return out

@@ -38,6 +38,9 @@ type Folder struct {
 
 // Settings is the stored launch configuration.
 type Settings struct {
+	// Instance is a random identity of this data root, so that what a browser
+	// keeps for one is never applied to another served at the same address.
+	Instance       string         `json:"instance"`
 	PermissionMode PermissionMode `json:"permissionMode"`
 	Folders        []Folder       `json:"folders"`
 }
@@ -134,8 +137,10 @@ func (s *Store) Settings(ctx context.Context) (Settings, error) {
 		if out.PermissionMode, err = c.permissionMode(ctx); err != nil {
 			return err
 		}
-		out.Folders, err = c.folders(ctx)
-		return err
+		if out.Folders, err = c.folders(ctx); err != nil {
+			return err
+		}
+		return c.tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'instance'`).Scan(&out.Instance)
 	})
 	return out, err
 }

@@ -34,4 +34,5 @@ integration: build
 
 # Browser smoke test of the packaged binary with a temporary data root.
 smoke: build
-	cd qa/smoke && npm install --no-audit --no-fund --silent && node smoke.mjs && node refresh.mjs && node collapse.mjs && node settings.mjs && node folders.mjs && node live.mjs && node conversation.mjs && node onboarding.mjs
+	go build -tags fixture -o bin/lunar-fixture ./cmd/lunar
+	cd qa/smoke && npm install --no-audit --no-fund --silent && node smoke.mjs && node refresh.mjs && node collapse.mjs && node settings.mjs && node folders.mjs && node live.mjs && node conversation.mjs && node onboarding.mjs && node launcher.mjs

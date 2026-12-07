@@ -476,3 +476,25 @@ button.pill { padding: 1px 8px; color: var(--work); }
 .conversation .foot { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 6px 20px; background: var(--card); border-top: 1px solid var(--line); color: var(--muted); }
 .jump { margin-left: auto; }
 .latest-run { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 20px; border-top: 1px solid var(--line); }
+
+/* Card launcher and pending launch */
+.start-run { display: flex; flex: none; justify-content: flex-end; padding: 10px 20px; border-top: 1px solid var(--line); }
+dialog.launcher { width: min(640px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 0; }
+dialog.launcher[open], .launcher form { display: flex; flex-direction: column; min-height: 0; }
+.launch-card { margin-bottom: 12px; font-size: 15px; font-weight: 600; }
+.launch-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 12px; }
+.launch-fields > :first-child { grid-column: 1 / -1; }
+.launch-field { display: grid; align-content: start; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.launch-field[hidden] { display: none; }
+.launcher label { font-weight: 600; }
+.launcher select { width: 100%; min-width: 0; padding: 6px 8px; border-color: var(--muted); }
+.launch-folder { display: flex; gap: 8px; }
+.launch-folder button { flex: none; }
+.launch-mode { margin: 10px 0 0; color: var(--muted); }
+.launch-status { display: flex; align-items: center; gap: 10px; margin: 6px 0; color: var(--review); }
+.launcher textarea { display: block; width: 100%; margin-top: 4px; resize: vertical; padding: 8px 10px; border-color: var(--muted); }
+.launcher .notice:not(:empty) { margin-top: 8px; }
+.launch-banner { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 20px; background: var(--sand); border-bottom: 1px solid var(--line); }
+.launch-banner[hidden] { display: none; }
+.launch-text { flex: 1 1 260px; min-width: 0; }
+.launch-banner .notice { flex-basis: 100%; }

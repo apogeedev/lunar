@@ -39,7 +39,8 @@ const catalogSchema = `CREATE TABLE IF NOT EXISTS projects(
 );
 CREATE TABLE IF NOT EXISTS removed_projects(slug TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS folders(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)`
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT OR IGNORE INTO settings(key, value) VALUES ('instance', lower(hex(randomblob(16))))`
 
 var (
 	ErrInvalid         = errors.New("invalid input")

@@ -1,0 +1,210 @@
+// The card launcher against bin/lunar-fixture: the packaged app with scripted
+// runtime adapters in real tmux panes, a scripted `osascript` for the chooser,
+// and stubbed runtime checks. No provider is contacted.
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { chromium } from "playwright-core";
+import { binary, findChrome, reporter, startLunar, until } from "./harness.mjs";
+
+const { check, finish } = reporter();
+const step = (name) => console.log(`\n${name}`);
+const work = realpathSync(mkdtempSync(join(tmpdir(), "lunar-launcher-")));
+const data = join(work, "data");
+const bin = join(work, "bin");
+const repo = join(work, "my repo");
+const answer = join(work, "answer"); // what the chooser returns; empty cancels
+for (const dir of [data, bin, repo]) mkdirSync(dir);
+writeFileSync(answer, "");
+writeFileSync(join(bin, "osascript"), `#!/bin/sh\np=$(cat '${answer}')\n[ -z "$p" ] && { echo 'User canceled. (-128)' >&2; exit 1; }\necho "$p/"\n`);
+chmodSync(join(bin, "osascript"), 0o755);
+const scenario = (runtime, value) => writeFileSync(join(data, `fixture.${runtime}`), value);
+const turns = () => {
+  const dir = join(data, "fixture-runs");
+  return existsSync(dir) ? readdirSync(dir).flatMap((f) => readFileSync(join(dir, f), "utf8").trim().split("\n").map((l) => JSON.parse(l))) : [];
+};
+
+const row = (id, name) => ({ id, name, install: { state: "installed" }, version: { state: "supported", floor: "0" }, auth: { state: "signed_in" } });
+const claudeModels = { state: "listed", items: [
+  { value: "opus", displayName: "Opus", supportedEffortLevels: ["low", "medium", "high"] },
+  { value: "plain", displayName: "Plain" },
+  ...Array.from({ length: 10 }, (_, i) => ({ value: `extra-${i}`, displayName: `Extra ${i}` })),
+] };
+
+let server, browser, api;
+const errors = [];
+try {
+  server = await startLunar(data, { PATH: `${bin}:${process.env.PATH}`, HOME: work }, "127.0.0.1:0", join(dirname(binary), "lunar-fixture"));
+  const token = (await (await fetch(`${server.url}/api/session`)).json()).token;
+  api = async (path, body) => {
+    const response = await fetch(server.url + path, {
+      method: body ? "POST" : "GET", headers: { "X-Lunar-Session": token }, body: body && JSON.stringify(body),
+    });
+    return response.json();
+  };
+  const project = (await api("/api/projects", { name: "Atlas" })).slug;
+  const card = async (prompt, column) => {
+    const { id } = await api("/api/cards", { project, prompt });
+    if (column) await fetch(`${server.url}/api/cards/${id}/move`, { method: "POST", body: JSON.stringify({ project, column }) });
+    return id;
+  };
+  const draftCard = await card("Draft card");
+  const doneCard = await card("Done card", "done");
+  const failCard = await card("Failing card", "in_review");
+  const trustCard = await card("Trust card", "in_progress");
+
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  await context.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [
+    { ...row("claude", "Claude Code"), models: claudeModels },
+    row("codex", "Codex"),
+    { ...row("opencode", "OpenCode"), auth: { state: "signed_out" } },
+  ] } }));
+  await context.route("**/api/onboarding/runtimes/codex/models", (route) => route.fulfill({ json: { models: [{ id: "gpt", name: "GPT", efforts: ["minimal", "xhigh"], defaultEffort: "xhigh" }] } }));
+  await context.route("**/api/runtimes/opencode/signin", (route) => route.fulfill({ json: { signedIn: false } }));
+  const page = await context.newPage();
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(server.url);
+
+  const launcher = page.locator("dialog.launcher");
+  const prompt = launcher.locator("#launch-prompt");
+  const start = launcher.getByRole("button", { name: "Start", exact: true });
+  const value = (id) => launcher.locator(id).inputValue();
+  const conversation = page.locator(".conversation");
+  const banner = conversation.locator(".launch-banner");
+  const open = async (id) => {
+    await page.getByRole("link", { name: "Overview" }).click();
+    await page.locator(`.card-open[data-id="${id}"]`).click();
+  };
+  const launcherFor = async (id, action) => {
+    await open(id);
+    await page.locator("dialog.card-detail").getByRole("button", { name: action, exact: true }).click();
+    await until(() => prompt.isEditable());
+    await until(async () => (await value("#launch-runtime")) !== "");
+  };
+  const column = async (id) => (await api(`/api/cards/${id}`)).column;
+  const runOf = (id) => api(`/api/cards/${id}/run`);
+
+  step("Blank launcher and folders");
+  await launcherFor(draftCard, "Refine");
+  check("the prompt starts blank", (await value("#launch-prompt")) === "");
+  check("the mode is summarized", (await launcher.locator(".launch-mode").textContent()).includes("Auto"));
+  await prompt.fill("Look at this");
+  check("Start needs a folder", await start.isDisabled());
+  await launcher.getByRole("button", { name: "Add repo…" }).click();
+  await until(() => launcher.getByRole("button", { name: "Add repo…" }).isEnabled());
+  check("a cancelled chooser changes nothing", (await value("#launch-folder")) === "" && (await launcher.locator(".notice").textContent()) === "");
+  writeFileSync(answer, repo);
+  await launcher.getByRole("button", { name: "Add repo…" }).click();
+  check("the added folder is selected", await until(async () => (await launcher.locator("#launch-folder option:checked").textContent()).includes("my repo")));
+  check("Start is enabled", await start.isEnabled());
+  await prompt.fill(" \n ");
+  check("a blank prompt cannot start", await start.isDisabled());
+
+  step("Selections");
+  check("signed-out runtimes cannot be chosen", await launcher.locator('#launch-runtime option[value="opencode"]').isDisabled());
+  check("all models are offered", (await launcher.locator("#launch-model option").count()) === 12);
+  await launcher.locator("#launch-effort").selectOption("high");
+  await launcher.locator("#launch-runtime").selectOption("codex");
+  await until(async () => (await value("#launch-model")) === "gpt");
+  check("another runtime has its own efforts", (await value("#launch-effort")) === "xhigh");
+  await launcher.locator("#launch-effort").selectOption("minimal");
+  await launcher.locator("#launch-runtime").selectOption("claude");
+  check("switching back restores them", (await value("#launch-model")) === "opus" && (await value("#launch-effort")) === "high");
+  await launcher.locator("#launch-model").selectOption("plain");
+  check("a model without efforts has no effort control", await launcher.locator("#launch-effort").isHidden());
+  await launcher.locator("#launch-model").selectOption("opus");
+  check("and the effort comes back", (await value("#launch-effort")) === "high");
+
+  step("Drafts");
+  await prompt.fill("Draft words\n  indented");
+  await page.keyboard.press("Escape");
+  await launcherFor(doneCard, "Start conversation");
+  check("another card has its own prompt", (await value("#launch-prompt")) === "");
+  await page.keyboard.press("Escape");
+  await page.reload();
+  await launcherFor(draftCard, "Refine");
+  check("the unsent prompt survives dismissal and reload", (await value("#launch-prompt")) === "Draft words\n  indented");
+  check("as do the selections", (await value("#launch-runtime")) === "claude" && (await value("#launch-effort")) === "high" && (await value("#launch-folder")) !== "");
+
+  step("Launch, then a fresh run");
+  await start.dblclick();
+  await conversation.waitFor();
+  check("the prompt is delivered once", await until(() => turns().length === 1) && turns()[0] === "Draft words\n  indented");
+  check("the banner clears on delivery", await until(() => banner.isHidden()));
+  const first = await runOf(draftCard);
+  check("with the chosen selections", first.model === "opus" && first.effort === "high" && first.mode === "auto" && first.cwd === repo);
+  check("the delivered draft is cleared", await until(() => page.evaluate((id) => !Object.keys(localStorage).some((k) => k.startsWith("lunar.draft.") && k.endsWith(id)), draftCard)));
+  await open(draftCard);
+  check("a live card opens its conversation", await conversation.isVisible() && (await page.locator("dialog").count()) === 0);
+  await conversation.getByRole("button", { name: "Card details" }).click();
+  await page.locator("dialog.card-detail").waitFor();
+  check("its details offer no second start", (await page.locator("dialog .start-run").count()) === 0);
+  await page.keyboard.press("Escape");
+  check("the card has not moved", (await column(draftCard)) === "draft");
+  await api(`/api/runs/${first.id}/end`, {});
+  await page.getByRole("link", { name: "Overview" }).click();
+  await until(async () => (await page.locator(".rail-item").count()) === 0);
+  await launcherFor(draftCard, "Refine");
+  check("a fresh run begins blank", (await value("#launch-prompt")) === "");
+  await page.keyboard.press("Escape");
+
+  step("Launch failure");
+  scenario("claude", "fail");
+  await launcherFor(failCard, "Start conversation");
+  await prompt.fill("Keep me");
+  await start.click();
+  check("the failure is explained", await until(async () => (await launcher.locator(".notice").textContent()).includes("couldn’t start")));
+  check("the prompt stays", (await value("#launch-prompt")) === "Keep me");
+  check("the card has not moved", (await column(failCard)) === "in_review");
+  scenario("claude", "");
+  await start.click();
+  await conversation.waitFor();
+  check("a second try starts a new run", await until(() => turns().includes("Keep me")));
+
+  step("Folder trust");
+  scenario("claude", "trust");
+  await launcherFor(trustCard, "Start conversation");
+  await prompt.fill("After trust");
+  await start.click();
+  const trust = banner.getByRole("button", { name: "Trust", exact: true });
+  await trust.waitFor();
+  check("it names the runtime and folder", (await banner.textContent()).includes(`Claude Code needs your permission to open ${repo}`));
+  check("nothing is sent while waiting", !turns().includes("After trust"));
+  await banner.getByRole("button", { name: "Cancel launch" }).click();
+  await launcher.waitFor();
+  await until(() => prompt.isEditable());
+  check("cancelling returns to the kept prompt", (await value("#launch-prompt")) === "After trust");
+  check("and sends nothing", !turns().includes("After trust"));
+  await start.click();
+  await trust.click();
+  check("trusting delivers the prompt", await until(() => turns().includes("After trust")));
+  check("the banner clears", await until(() => banner.isHidden()));
+  check("the card has not moved", (await column(trustCard)) === "in_progress");
+
+  step("Unavailable storage");
+  const bare = await context.newPage();
+  bare.on("pageerror", (e) => errors.push(String(e)));
+  await bare.addInitScript(() => Object.defineProperty(window, "localStorage", { get() { throw new Error("denied"); } }));
+  await bare.goto(server.url);
+  const reopen = async () => {
+    await bare.locator(`.card-open[data-id="${doneCard}"]`).click();
+    await bare.locator("dialog").getByRole("button", { name: "Start conversation" }).click();
+    await until(() => bare.locator("#launch-prompt").isEditable());
+  };
+  await reopen();
+  await bare.locator("#launch-prompt").fill("Held in the page");
+  await bare.keyboard.press("Escape");
+  await reopen();
+  check("the draft lasts as long as the page", (await bare.locator("#launch-prompt").inputValue()) === "Held in the page");
+
+  check("no page errors", errors.length === 0, errors.join("; "));
+} finally {
+  if (api) {
+    for (const run of (await api("/api/runs").catch(() => ({}))).runs ?? []) await api(`/api/runs/${run.id}/end`, {}).catch(() => {});
+  }
+  await browser?.close();
+  await server?.stop();
+  rmSync(work, { recursive: true, force: true });
+  finish();
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -135,8 +136,11 @@ func TestCancelLoginSendsLoginID(t *testing.T) {
 
 func TestModelsArePagedAndHiddenOmitted(t *testing.T) {
 	ms, err := ready(t, "x").Models(ctx(t))
-	if err != nil || len(ms) != 2 || ms[0] != (Model{"a", "Model A"}) || ms[1] != (Model{"b", "b"}) {
+	if err != nil || len(ms) != 2 || ms[0].ID != "a" || ms[0].Name != "Model A" || ms[1].ID != "b" || ms[1].Name != "b" {
 		t.Fatalf("%+v %v", ms, err)
+	}
+	if !slices.Equal(ms[0].Efforts, []string{"low", "high"}) || ms[0].DefaultEffort != "high" || ms[1].Efforts != nil || ms[1].DefaultEffort != "" {
+		t.Fatalf("efforts %+v", ms)
 	}
 	if _, err := ready(t, "cursorloop").Models(ctx(t)); err != ErrProtocol {
 		t.Fatalf("cursor loop: %v", err)
@@ -160,7 +164,7 @@ func TestCloseReapsServerAndFailsCalls(t *testing.T) {
 
 func TestDecodeCatalog(t *testing.T) {
 	ms, err := DecodeCatalog([]byte(`{"models":[{"slug":"a","display_name":"A","visibility":"list"},{"slug":"h","display_name":"H","visibility":"hide"},{"slug":"b","display_name":"","visibility":"list"},{"slug":"a","visibility":"list"},{"slug":"","visibility":"list"}]}`))
-	if err != nil || len(ms) != 2 || ms[0] != (Model{"a", "A"}) || ms[1] != (Model{"b", "b"}) {
+	if err != nil || len(ms) != 2 || ms[0].Name != "A" || ms[1].Name != "b" {
 		t.Fatalf("%+v %v", ms, err)
 	}
 	for _, bad := range []string{``, `[]`, `{}`, `{"models":"x"}`} {

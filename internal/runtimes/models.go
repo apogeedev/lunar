@@ -17,11 +17,14 @@ import (
 // setting sources, which may differ from the worker profile.
 const ProfileIsolated = "isolated"
 
-// Model is one selectable model; only display fields are retained.
+// Model is one selectable model; only display fields and the effort levels it
+// accepts are retained.
 type Model struct {
 	Value         string `json:"value"`
 	DisplayName   string `json:"displayName"`
 	ResolvedModel string `json:"resolvedModel,omitempty"`
+	// SupportedEffortLevels is empty for a model without an effort choice.
+	SupportedEffortLevels []string `json:"supportedEffortLevels,omitempty"`
 }
 
 const modelsRequestID = "models"
@@ -97,17 +100,22 @@ func parseModelsResponse(out string) ([]Model, error) {
 		if len(raw) == 0 || raw[0] != '[' {
 			return nil, errNoCatalog
 		}
-		var models []Model
-		if json.Unmarshal(raw, &models) != nil {
+		var entries []struct {
+			Model
+			SupportsEffort *bool `json:"supportsEffort"`
+		}
+		if json.Unmarshal(raw, &entries) != nil {
 			return nil, errNoCatalog
 		}
-		if models == nil {
-			models = []Model{}
-		}
-		for _, m := range models {
+		models := []Model{}
+		for _, m := range entries {
 			if m.Value == "" || m.DisplayName == "" {
 				return nil, errNoCatalog // malformed entry
 			}
+			if m.SupportsEffort != nil && !*m.SupportsEffort {
+				m.SupportedEffortLevels = nil
+			}
+			models = append(models, m.Model)
 		}
 		return models, nil
 	}
