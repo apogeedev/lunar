@@ -277,6 +277,21 @@ default_mode_request_user_input = true
 		s.idle(text)
 	}
 
+	// Codex trims a message: all inside it arrives exactly, and what the first
+	// line lost is noted with the message as written.
+	written := "  first\n    second"
+	s.send(written)
+	s.idle("indented")
+	for _, want := range []struct{ kind, key, text string }{
+		{"message", "text", "first\n    second"},
+		{"notice", "text", runs.TrimmedNotice + written},
+	} {
+		raw, _ := json.Marshal(want.text)
+		if got := s.events(); !strings.Contains(got, `"`+want.key+`":`+string(raw)) {
+			t.Fatal("no ", want.kind, " reading ", string(raw), " in\n", got)
+		}
+	}
+
 	s.send("ASK")
 	asked := s.until("question", func(v launch.View) bool { return v.Request != nil }).Request
 	// Another server instance carries the question on.
@@ -354,6 +369,12 @@ default_mode_request_user_input = true
 	}
 	tmux("copy-mode", "-t", s.run.Pane.PaneID)
 	s.until("unreadable pane", func(v launch.View) bool { return v.Request == nil })
+	// Nor does a restarted Lunar offer it, before or after looking.
+	s.c = launch.New(m, store, options)
+	if v, err := s.c.View(ctx, s.run.ID); err != nil || v.Request != nil {
+		t.Fatal("offered unseen after a restart: ", v.Request, err)
+	}
+	s.until("still unreadable", func(v launch.View) bool { return v.Request == nil })
 	tmux("send-keys", "-X", "-t", s.run.Pane.PaneID, "cancel")
 	offered(held)
 	if err := s.c.Respond(ctx, s.run.ID, held, launch.Answer{Outcome: "deny"}); err != nil {

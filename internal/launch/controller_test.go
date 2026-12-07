@@ -881,6 +881,7 @@ func TestRenamedRequestIsAnsweredOnce(t *testing.T) {
 			if failure != nil {
 				want, answer, responses = nil, runs.Failed, 2
 			}
+			f.until(run.ID, "seen after the restart", func(v View) bool { return v.Request != nil })
 			if v := f.view(run.ID); v.Request.Answer != answer {
 				t.Errorf("shown as %+v", v.Request)
 			}
@@ -1557,6 +1558,30 @@ func TestTrimmedReceipts(t *testing.T) {
 		f.until(run.ID, "delivered "+id, func(v View) bool { return v.Queue.State == runs.Delivered })
 		previous = id
 	}
+	// Only the message that lost its indentation is noted, once, as written.
+	indented := "  one\n    two\n"
+	if err := f.c.Send(context.Background(), run.ID, Input{ID: "indented", Replaces: previous, Text: indented}); err != nil {
+		t.Fatal(err)
+	}
+	f.until(run.ID, "sending indented", func(v View) bool { return v.Queue.ID == "indented" && v.Queue.State == runs.Sending })
+	acknowledge("indented", strings.TrimSpace(indented))
+	f.settle()
+	f.settle()
+	events, err := f.m.Events(context.Background(), run.ID, runs.Page{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notes []string
+	for _, e := range events {
+		var p struct{ Text string }
+		if e.Kind == "notice" && json.Unmarshal(e.Payload, &p) == nil {
+			notes = append(notes, p.Text)
+		}
+	}
+	// " repeat " lost its indentation too.
+	if want := []string{runs.TrimmedNotice + " repeat ", runs.TrimmedNotice + indented}; !slices.Equal(notes, want) {
+		t.Fatalf("notices %q", notes)
+	}
 }
 
 // A request whose form has left the screen is neither shown nor answerable, yet
@@ -1584,6 +1609,23 @@ func TestRequestOffScreenIsNotOffered(t *testing.T) {
 	if pending, err := f.m.Pending(ctx, run.ID); err != nil || pending == nil {
 		t.Fatal("no longer outstanding", err)
 	}
+	// A restarted Lunar offers nothing before it has seen the screen for itself.
+	f.restart()
+	if v := f.view(run.ID); v.Request != nil {
+		t.Fatal("offered unseen after a restart:", v.Request)
+	}
+	f.settle()
+	if v := f.view(run.ID); v.Request != nil {
+		t.Fatal("offered off screen after a restart:", v.Request)
+	}
+	f.write("screen", "selector:q")
+	f.shows(run.ID, "SELECTOR")
+	f.until(run.ID, "asking again", func(v View) bool { return v.Request != nil && v.Request.ID == "q" })
+	f.restart()
+	if v := f.view(run.ID); v.Request != nil {
+		t.Fatal("offered unseen after a restart:", v.Request)
+	}
+	f.until(run.ID, "seen again", func(v View) bool { return v.Request != nil && v.Request.ID == "q" })
 	record(f.adapter.dir, runs.EventResolved, map[string]string{"id": "q", "outcome": "answered"}, "")
 	f.settle()
 	if pending, err := f.m.Pending(ctx, run.ID); err != nil || pending != nil {

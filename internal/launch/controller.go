@@ -52,7 +52,9 @@ type Controller struct {
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
 	prompt map[string]shownDialog
-	// offScreen is the request each run's latest observation could not answer.
+	// offScreen is the request each run's latest observation could not answer,
+	// empty if it could answer any. A run without an entry has not been observed
+	// since Lunar started, or could not be lately: nothing of it is offered.
 	offScreen map[string]string
 }
 
@@ -262,6 +264,7 @@ func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 	}
 	readable := err == nil
 	if err != nil && !errors.Is(err, runs.ErrNotSent) {
+		c.unobserved(runID)
 		return err
 	}
 	seen, err := c.observe(ctx, adapter, run, frame, state.Cursor)
@@ -292,6 +295,7 @@ func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 func (c *Controller) observe(ctx context.Context, adapter Adapter, run runs.Run, frame, cursor string) (Observation, error) {
 	seen, err := adapter.Observe(ctx, run, frame, cursor)
 	if err != nil {
+		c.unobserved(run.ID)
 		return seen, fmt.Errorf("observe run %s: %w", run.ID, err)
 	}
 	if seen.RuntimeSession != "" && seen.RuntimeSession != run.RuntimeSession {
@@ -317,6 +321,13 @@ func (c *Controller) observe(ctx context.Context, adapter Adapter, run runs.Run,
 		err = c.runs.SetCursor(ctx, run.ID, seen.Cursor)
 	}
 	return seen, err
+}
+
+// unobserved forgets what the run's last observation allowed.
+func (c *Controller) unobserved(runID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.offScreen, runID)
 }
 
 // expire gives up waiting for acknowledgments that are overdue.
@@ -658,7 +669,7 @@ func (c *Controller) actionable(ctx context.Context, runID string) (*runs.Event,
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if id := c.offScreen[runID]; id != "" && id == requestIDs(pending.Payload).ID {
+	if id, seen := c.offScreen[runID]; !seen || id != "" && id == requestIDs(pending.Payload).ID {
 		return nil, nil
 	}
 	return pending, nil

@@ -3,10 +3,12 @@ package runs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // What Lunar sends to a run is recorded before it is written to the pane, so
@@ -318,13 +320,15 @@ func (m *Manager) SettleInput(ctx context.Context, runID, id string, state Deliv
 // even if since given up on or dismissed. Text cannot tell equal sends apart, so
 // a later one stays unconfirmed rather than take an earlier one's proof. The
 // input still in a slot becomes delivered. All of it is stored or none, so the
-// queue never sees part, and reading the event again changes nothing.
+// queue never sees part, and reading the event again changes nothing. If trimming
+// cost the message its indentation, a notice keeps it as it was written.
 func (m *Manager) Accept(ctx context.Context, runID, wire string, seq int64, trimmed bool) error {
 	tx, err := m.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("accept input: %w", err)
 	}
 	defer tx.Rollback()
+	received := wire
 	if trimmed {
 		if wire, err = outstanding(ctx, tx, runID, wire, seq); err != nil {
 			return fmt.Errorf("accept input: %w", err)
@@ -350,8 +354,29 @@ func (m *Manager) Accept(ctx context.Context, runID, wire string, seq int64, tri
 		seq, runID); err != nil {
 		return fmt.Errorf("accept input: %w", err)
 	}
+	// White space lost at the end alone changes nothing a reader would miss.
+	if trimmed && strings.TrimRightFunc(wire, unicode.IsSpace) != strings.TrimRightFunc(received, unicode.IsSpace) {
+		if err := noteTrimmed(ctx, tx, runID, wire, seq); err != nil {
+			return fmt.Errorf("accept input: %w", err)
+		}
+	}
 	return tx.Commit()
 }
+
+// noteTrimmed records, for the message of event seq, what was really sent.
+func noteTrimmed(ctx context.Context, tx *sql.Tx, runID, wire string, seq int64) error {
+	payload, err := json.Marshal(map[string]string{"text": TrimmedNotice + wire})
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO events (run_id, seq, source_key, kind, payload, created_at)
+		SELECT ?1, MAX(seq) + 1, ?2, 'notice', ?3, ?4 FROM events WHERE run_id = ?1`,
+		runID, fmt.Sprintf("lunar:trimmed:%d", seq), string(payload), time.Now().UnixMilli())
+	return err
+}
+
+// TrimmedNotice precedes, in a notice, a message as it was written.
+const TrimmedNotice = "The agent received this message without its leading white space. As you wrote it:\n"
 
 // outstanding returns the wire of the oldest unacknowledged send, from before
 // seq, that is text once trimmed; text itself if there is none.
