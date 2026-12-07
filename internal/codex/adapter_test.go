@@ -770,6 +770,30 @@ func TestQuestionLeavesWithItsForm(t *testing.T) {
 	}
 }
 
+// Notes stand alone only where the form showed the row that takes them, and the
+// row is not recorded as a choice.
+func TestQuestionSaysWhereNotesStandAlone(t *testing.T) {
+	args, _ := json.Marshal(`{"questions":[{"id":"q1","question":"Which color?","other":true,"options":[{"label":"Red","description":"first"},{"label":"Blue","description":"second"}]},{"id":"q2","question":"Which size?","other":true,"options":[{"label":"Small","description":"first"},{"label":"Large","description":"second"}]}]}`)
+	without := strings.Replace(formFrame(1, 0), "    3. None of the above  Optionally, add details in notes (tab)\n", "", 1)
+	for frame, want := range map[string]int{formFrame(1, 0): 1, without: 0} {
+		home := t.TempDir()
+		run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+		path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second),
+			`{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":`+string(args)+`}}`)
+		a := New(Options{Home: home})
+		shown := observe(t, a, run, frame, "")
+		asked := string(shown.Records[len(shown.Records)-1].Payload)
+		if got := strings.Count(asked, `"other":true`); got != want {
+			t.Fatalf("%d questions take notes alone, want %d: %s", got, want, asked)
+		}
+		appendTo(t, path, `{"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"{\"answers\":{\"q1\":{\"answers\":[\"None of the above\",\"user_note: x\"]}}}"}}`)
+		done := observe(t, a, run, composerFrame(placeholder), shown.Cursor)
+		if got := string(done.Records[0].Payload); !strings.Contains(got, `{"selected":[],"text":"x"}`) {
+			t.Fatal(got)
+		}
+	}
+}
+
 // A form is offered only where Lunar can start filling it in.
 func TestQuestionTakenUpInTmux(t *testing.T) {
 	home := t.TempDir()

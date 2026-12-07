@@ -7,7 +7,12 @@
 export function questionSpec(runtime, question) {
   const options = question.options ?? [];
   const spec = { options, multiple: Boolean(question.multiple ?? question.multiSelect), multiline: true, custom: "none", limit: "" };
-  if (runtime === "codex") spec.custom = options.length ? "notes" : "none";
+  if (runtime === "codex") {
+    spec.custom = options.length ? "notes" : "none";
+    // Notes stand alone only where the form was seen to take them so.
+    spec.alone = Boolean(question.other);
+    if (options.length && !spec.alone) spec.limit = "Notes are sent along with a choice. Lunar can’t send them alone here.";
+  }
   else if (runtime === "claude") {
     spec.multiline = false;
     if (!spec.multiple && options.some((option) => option.preview)) {
@@ -36,7 +41,7 @@ export function reply(spec, entry) {
 
 export function answered(spec, entry) {
   const { selected, text } = reply(spec, entry);
-  return selected.length > 0 || text !== "";
+  return selected.length > 0 || (text !== "" && spec.alone !== false);
 }
 
 // The choices a permission, selection or plan request offers, in order, each with

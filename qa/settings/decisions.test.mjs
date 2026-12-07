@@ -58,3 +58,11 @@ test("only one valid answer to every question confirms a question", () => {
   ];
   for (const resolved of bad) assert.equal(resolvedHeading("opencode", request, resolved), "Question · not confirmed", JSON.stringify(resolved));
 });
+
+test("codex notes stand alone only where the form was seen to take them", () => {
+  const note = entry({ text: "keep" });
+  assert.equal(answered(questionSpec("codex", { options, other: true }), note), true);
+  const without = questionSpec("codex", { options });
+  assert.deepEqual([answered(without, note), Boolean(without.limit)], [false, true]);
+  assert.equal(answered(without, entry({ selected: ["A"], text: "keep" })), true);
+});

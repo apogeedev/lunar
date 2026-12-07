@@ -655,11 +655,11 @@ func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor
 		switch {
 		case status == "completed":
 			result = answered(*o, wire)
-		case status == "error" && result.Outcome == "answered":
+		case status == "error" && result.Outcome != "rejected":
 			result = resolvedPayload{ID: o.ID, Error: "OpenCode reported an error for this question."}
 		case !known:
-			// A permission has nothing more to say, nor does a failed call.
-			if len(o.Questions) > 0 && status != "error" {
+			// A permission has nothing more to say.
+			if len(o.Questions) > 0 {
 				return false
 			}
 			result = resolvedPayload{ID: o.ID, Outcome: "closed"}

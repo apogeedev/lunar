@@ -1,6 +1,8 @@
 // Question, permission, selection and plan controls on the real conversation
 // route: bin/lunar, real tmux, a real browser. OpenCode runs are launched through
-// Lunar against a fake server; the other runtimes' requests are seeded events.
+// Lunar against a fake server, and Claude Code and Codex runs against fake TUIs
+// that their native adapters read and press keys on. Edge cases of the controls
+// alone are seeded events.
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,11 +24,19 @@ const bin = join(data, "bin");
 mkdirSync(bin);
 writeFileSync(join(bin, "opencode"), `#!/bin/sh\nexec '${process.execPath}' '${join(here, "fake-opencode.mjs")}' "$@"\n`);
 chmodSync(join(bin, "opencode"), 0o755);
+const tui = join(data, "tui");
+mkdirSync(tui);
+for (const name of ["claude", "codex"]) {
+  writeFileSync(join(bin, name), `#!/bin/sh\nexec '${process.execPath}' '${join(here, "fake-tui.mjs")}' ${name} '${tui}' "$@"\n`);
+  chmodSync(join(bin, name), 0o755);
+}
 
 let server, browser;
 const started = [];
 try {
-  server = await startLunar(data, { PATH: `${bin}:${process.env.PATH}`, HOME: data });
+  server = await startLunar(data, {
+    PATH: `${bin}:${process.env.PATH}`, HOME: data, CLAUDE_CONFIG_DIR: join(tui, ".claude"), CODEX_HOME: join(tui, ".codex"),
+  });
   const post = async (path, body) => (await fetch(server.url + path, { method: "POST", body: JSON.stringify(body) })).json();
   const project = (await post("/api/projects", { name: "Atlas" })).slug;
   const card = async (prompt) => (await post("/api/cards", { project, prompt })).id;
@@ -192,6 +202,15 @@ try {
   await page.reload();
   check("and its matching result keeps both", await shows(last.getByText("Answered question")) && await shows(last.getByText("✓ Alpha")) && await shows(last.getByText("Answer: Alpha")));
 
+  step("A question tool that fails with no answer acknowledged");
+  await one.ask(asked("que_fail"));
+  await shows(form.getByText("Store que_fail?"));
+  await one.ask({ parts: [{ id: "prt_fail", type: "tool", callID: "que_fail", tool: "question", state: { status: "error", error: "boom" } }] });
+  const failedTool = async () => await shows(last.getByText("Question · not confirmed")) && await shows(last.getByText("OpenCode reported an error for this question."));
+  check("is recorded as unconfirmed", await shows(last.getByText("Store que_fail?")) && await failedTool());
+  await page.reload();
+  check("and still is after reload", await failedTool());
+
   step("Two tabs, and an older response still on its way");
   const store1 = (id) => ({ question: [{ id, sessionID: "ses_1", questions: [{ question: `Store ${id}?`, options: [option("Alpha", "")] }] }] });
   const deliveries = async (id) => (await one.log()).filter((entry) => entry.path === `/question/${id}/reply`).length;
@@ -249,6 +268,116 @@ try {
   await api(`/api/runs/${two.id}/end`, {});
   check("controls leave", await shows(view.getByText("Transcript is read-only")) && await until(async () => (await panel.count()) === 0));
   check("the record says no decision was confirmed", await shows(view.getByText("No decision was confirmed")) && (await view.locator("button.submit, input, textarea").count()) === 0);
+
+  // A run of a native adapter, asking what `scen` names.
+  const native = async (runtime, scen) => {
+    const prompt = `Ask scen:${scen}`;
+    const id = await card(prompt);
+    const run = await api(`/api/cards/${id}/run`, { key: scen, folderId: folder, runtime, model: "", effort: "", prompt });
+    started.push(run.id);
+    await open(id);
+    const log = () => {
+      try {
+        return readFileSync(join(tui, `${scen}.log`), "utf8").trim().split("\n").map(JSON.parse);
+      } catch {
+        return [];
+      }
+    };
+    return {
+      id: run.id, view: () => api(`/api/runs/${run.id}/interaction`),
+      results: () => log().filter((entry) => "result" in entry),
+      keys: () => log().filter((entry) => entry.key || entry.paste).length,
+    };
+  };
+  // Clicks `control` and returns the one POST it makes and its response.
+  const decide = async (control) => {
+    const response = page.waitForResponse((r) => r.request().method() === "POST" && r.url().includes("/requests/"), { timeout: 30000 });
+    await control.click();
+    const got = await response;
+    return { path: new URL(got.url()).pathname, status: got.status(), body: got.request().postDataJSON() };
+  };
+  const addressed = (sentPost, run, id) => sentPost.status === 200 && sentPost.path === `/api/runs/${run.id}/requests/${id}`;
+  const pending = async (run) => (await run.view()).request?.id;
+
+  step("Claude Code question through its adapter");
+  const asks = await native("claude", "question");
+  check("the form shows", await shows(form.getByText("Which store?"), 20000));
+  const askId = await pending(asks);
+  await form.getByRole("radio", { name: "Beta" }).check();
+  let sentPost = await decide(submit);
+  check("the adapter takes the answer for this run and request", addressed(sentPost, asks, askId), JSON.stringify(sentPost));
+  check("the TUI records Beta once", asks.results().length === 1 && asks.results()[0].result.answers["Which store?"] === "Beta", JSON.stringify(asks.results()));
+  check("which is acknowledged", await shows(view.getByText("Answered question")));
+  await page.reload();
+  check("and recapped after reload", await shows(view.getByText("Answered question")) && await shows(view.getByText("✓ Beta")) && (await submit.count()) === 0);
+  seed("end", asks.id);
+
+  for (const [button, heading, rejected] of [["Approve plan", "Plan approved", false], ["Decline plan", "Plan declined", true]]) {
+    step(`Claude Code: ${button.toLowerCase()} through its adapter`);
+    rmSync(join(tui, "plan.log"), { force: true });
+    const planning = await native("claude", "plan");
+    check("the plan shows", await shows(form.getByRole("heading", { name: "Steps" }), 20000));
+    const planId = await pending(planning);
+    sentPost = await decide(form.getByRole("button", { name: button }));
+    check("the adapter takes the decision for this run and request", addressed(sentPost, planning, planId), JSON.stringify(sentPost));
+    const [result] = planning.results();
+    check("the TUI records it", planning.results().length === 1 && result.failed === rejected &&
+      (rejected || result.result.approved === "Yes, and manually approve edits"), JSON.stringify(planning.results()));
+    check("it is acknowledged", await shows(view.getByText(heading)));
+    await page.reload();
+    check("and recapped after reload", await shows(view.getByText(heading)) && await gone(panel));
+    seed("end", planning.id);
+  }
+
+  step("Codex questions that take notes alone on the first page");
+  const noted = await native("codex", "other");
+  check("the form shows", await shows(form.getByText("Which color?"), 20000));
+  const notedId = await pending(noted);
+  const note = (i) => form.locator(".question").nth(i).locator(".custom-text");
+  await note(0).fill("keep this note");
+  await note(1).fill("a later note");
+  check("a note alone answers only the page seen to take one", (await form.locator(".progress").textContent()) === "1 of 2 answered" &&
+    await submit.isDisabled() && await shows(form.getByText("Lunar can’t send them alone")) && (await note(1).inputValue()) === "a later note");
+  await form.getByRole("radio", { name: "Large" }).check();
+  sentPost = await decide(submit);
+  check("the adapter takes the answers for this run and request", addressed(sentPost, noted, notedId), JSON.stringify(sentPost));
+  check("the TUI records both notes", JSON.stringify(noted.results().map((r) => r.result)) === JSON.stringify([{
+    q1: { answers: ["None of the above", "user_note: keep this note"] }, q2: { answers: ["Large", "user_note: a later note"] },
+  }]), JSON.stringify(noted.results()));
+  check("which is acknowledged", await shows(view.getByText("Answered question")));
+  await page.reload();
+  check("and recapped after reload", await shows(view.getByText("Answer: keep this note")) && await shows(view.getByText("✓ Large")) && await shows(view.getByText("Answered question")));
+  seed("end", noted.id);
+
+  step("Codex questions without that row");
+  const plain = await native("codex", "plain");
+  check("the form shows", await shows(form.getByText("Which color?"), 20000));
+  const plainId = await pending(plain);
+  const before = plain.keys();
+  await note(0).fill("keep this note");
+  await note(1).fill("a later note");
+  check("notes alone answer neither page", (await form.locator(".progress").textContent()) === "0 of 2 answered" && await submit.isDisabled());
+  await page.reload();
+  check("the notes are kept, and nothing was pressed", await until(async () => (await note(0).inputValue()) === "keep this note") &&
+    (await note(1).inputValue()) === "a later note" && plain.keys() === before);
+  await form.getByRole("radio", { name: "Blue" }).check();
+  await form.getByRole("radio", { name: "Small" }).check();
+  sentPost = await decide(submit);
+  check("with choices the adapter takes them", addressed(sentPost, plain, plainId), JSON.stringify(sentPost));
+  check("which are acknowledged with their notes", await shows(view.getByText("Answered question")) && await shows(view.getByText("✓ Blue")) && await shows(view.getByText("Answer: a later note")));
+  seed("end", plain.id);
+
+  step("Codex selection through its adapter");
+  const picking = await native("codex", "selection");
+  check("input is required", await shows(form.getByRole("heading", { name: "Input required" }), 20000));
+  const pickId = await pending(picking);
+  sentPost = await decide(form.getByRole("button", { name: "Careful" }));
+  check("the adapter takes it for this run and request", addressed(sentPost, picking, pickId), JSON.stringify(sentPost));
+  check("the TUI records Careful once", JSON.stringify(picking.results()) === JSON.stringify([{ result: "Careful" }]), JSON.stringify(picking.results()));
+  check("the dialog leaving is recorded", await shows(view.getByText("Input required · closed")) && await gone(form));
+  await page.reload();
+  check("and still reads so after reload", await shows(view.getByText("Input required · closed")) && await gone(panel));
+  seed("end", picking.id);
 
   step("Selection and plan");
   const seeded = async (prompt, events) => {

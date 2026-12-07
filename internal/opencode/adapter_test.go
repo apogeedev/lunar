@@ -374,6 +374,21 @@ func TestRecapArrivingAfterTheQuestionIsGone(t *testing.T) {
 	}
 }
 
+// A failed question tool confirms nothing, whether or not an answer was sent.
+func TestFailedQuestionToolWithoutAnAnswer(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "auto")
+	api.set(func() { api.question = oneQuestion })
+	seen := observe(t, a, run, frame, "")
+	api.set(func() {
+		api.question = ""
+		api.messages = `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question","state":{"status":"error","error":"boom"}}]}]`
+	})
+	got := payloads(observe(t, a, run, frame, seen.Cursor))
+	if !strings.Contains(got, `"error":"OpenCode reported an error for this question."`) || strings.Contains(got, `"closed"`) {
+		t.Fatal(got)
+	}
+}
+
 // An acknowledged decision is recorded by an adapter started after it, whether
 // its server is then polled or the run has already ended.
 func TestAcknowledgedDecisionsSurviveRestartAndExit(t *testing.T) {

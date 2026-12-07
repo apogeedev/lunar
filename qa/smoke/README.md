@@ -106,8 +106,9 @@ real tmux runs with scripted events through `qa/smoke/seed`, as nothing here
 launches a runtime.
 
 `decisions.mjs` checks the question, permission, selection and plan controls. It
-launches OpenCode runs through Lunar against `fake-opencode.mjs`; Claude and
-Codex requests, and their acceptance, are scripted.
+launches OpenCode runs through Lunar against `fake-opencode.mjs`, and Claude Code
+and Codex runs against `fake-tui.mjs`, whose screens and records their adapters
+read. Some edge cases of the controls alone use seeded events.
 
 Left to a person: giving consent on a provider's page and returning from it with
 a real account.

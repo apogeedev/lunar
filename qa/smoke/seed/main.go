@@ -50,7 +50,19 @@ func run(ctx context.Context, args []string) error {
 	switch args[1] {
 	case "start":
 		spec := runs.Spec{CardID: args[2], Cwd: args[0], Runtime: "claude", Model: "fixture-model", Effort: "high", Mode: "auto"}
-		started, err := m.Start(ctx, spec, "", func(runs.Run) (runs.Command, error) {
+		// Lunar offers a request only once the run's adapter has observed it,
+		// which takes an interaction record. The kickoff is never delivered.
+		store, err := board.Open(ctx, args[0])
+		if err != nil {
+			return err
+		}
+		folder, err := store.AddFolder(ctx, args[0])
+		store.Close()
+		if err != nil {
+			return err
+		}
+		first := runs.Kickstart{FolderID: folder.ID, Input: runs.Input{Text: "seeded", Wire: "seeded"}}
+		started, err := m.StartWithKickoff(ctx, spec, "", first, func(runs.Run) (runs.Command, error) {
 			return runs.Command{Argv: []string{"/bin/sleep", "600"}}, nil
 		})
 		if err != nil {

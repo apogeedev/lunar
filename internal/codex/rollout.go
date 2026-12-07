@@ -84,6 +84,9 @@ type question struct {
 	Header   string   `json:"header,omitempty"`
 	Question string   `json:"question"`
 	Options  []choice `json:"options,omitempty"`
+	// Other is set only once the form showed a row that takes notes without
+	// one of the options.
+	Other bool `json:"other,omitempty"`
 }
 
 type choice struct {
@@ -228,6 +231,9 @@ func (r *recorder) response(p payload) {
 				Questions []question `json:"questions"`
 			}
 			if json.Unmarshal([]byte(p.Arguments), &args) == nil && len(args.Questions) > 0 {
+				for i := range args.Questions {
+					args.Questions[i].Other = false // only the screen says so
+				}
 				// The form is published when the screen shows it.
 				s.Asking, s.Asked = &request{ID: p.CallID, Type: "question", Questions: args.Questions}, false
 				return
@@ -339,6 +345,11 @@ func (r *recorder) answered(output any) {
 			} else {
 				reply.Selected = append(reply.Selected, a)
 			}
+		}
+		// The row that carries notes alone is not an option of the question.
+		if reply.Text != "" && slices.Equal(reply.Selected, []string{noneOfTheAbove}) &&
+			!slices.ContainsFunc(q.Options, func(o choice) bool { return o.Label == noneOfTheAbove }) {
+			reply.Selected = []string{}
 		}
 		answers = append(answers, reply)
 	}
