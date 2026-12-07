@@ -1,0 +1,320 @@
+package codex
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"lunar/internal/launch"
+	"lunar/internal/runs"
+)
+
+var rule = strings.Repeat("─", 60)
+
+// The screens below are those of Codex 0.174.0, with paths shortened.
+const trustFrame = `
+  Folder access
+  /work/repo
+
+  Trust this folder? Codex can read, edit, and run files here, subject to your permission
+  settings. Your trust decision will be saved.
+
+› 1. Trust and continue
+  2. Back to Agent Command Center
+
+  enter continue · esc back · ⌃c quit
+
+
+`
+
+func composerFrame(input string) string {
+	return "• Mock reply.\n\n  1. one\n  2. two\n\n" + rule + "\n› " + input + "\n" + rule +
+		"\n  GPT-6-Sol default · /work/repo\n  ← for agents · ? for shortcuts\n"
+}
+
+func approvalFrame(cursor int) string {
+	options := []string{"Yes, proceed (y)",
+		"Yes, and don't ask again for commands that start with `touch /x` (p)",
+		"No, and tell Codex what to do differently (esc)"}
+	out := "  1. prose above\n\n  Would you like to run the following command?\n\n  Reason: Entering plan mode needs permissions\n\n  $ touch /x\n\n"
+	for i, o := range options {
+		mark := "  "
+		if i == cursor {
+			mark = "› "
+		}
+		out += mark + string(rune('1'+i)) + ". " + o + "\n"
+	}
+	return out + "\n  Press enter to confirm or esc to cancel\n"
+}
+
+func formFrame(number, cursor int) string {
+	questions := []string{"Which color?", "Which size?"}
+	options := [][]string{{"Red     first", "Blue    second"}, {"Small   first", "Large   second"}}
+	last := "answer"
+	if number == 2 {
+		last = "all"
+	}
+	out := "  1. prose above\n\n  Question " + string(rune('0'+number)) + "/2 (2 unanswered)\n  " + questions[number-1] + "\n\n"
+	for i, o := range append(options[number-1], "None of the above  Optionally, add details in notes (tab)") {
+		mark := "    "
+		if i == cursor {
+			mark = "  › "
+		}
+		out += mark + string(rune('1'+i)) + ". " + o + "\n"
+	}
+	return out + "\n  tab to add notes | enter to submit " + last + " | esc to interrupt\n"
+}
+
+func TestScreens(t *testing.T) {
+	for name, c := range map[string]struct {
+		frame string
+		want  kind
+	}{
+		"trust":            {trustFrame, trustScreen},
+		"composer":         {composerFrame(placeholder), composerScreen},
+		"folded paste":     {composerFrame("[Pasted Content 2509 chars]"), composerScreen},
+		"approval":         {approvalFrame(0), approvalScreen},
+		"question":         {formFrame(1, 0), questionScreen},
+		"selection":        {"  Select a model\n\n› 1. one\n  2. two\n\n  Press enter to confirm or esc to go back\n", selectionScreen},
+		"markdown list":    {"  Pick:\n  1. one\n  2. two\n", unknown},
+		"no cursor":        {"  Select\n\n  1. one\n  2. two\n\n  Press enter to confirm or esc to go back\n", unknown},
+		"no footer":        {"  Select\n\n› 1. one\n  2. two\n", unknown},
+		"sign in":          {"  Sign in with ChatGPT\n\n› 1. Sign in\n  2. Provide an API key\n\n  enter to continue\n", selectionScreen},
+		"stale scrollback": {approvalFrame(0) + "\nsome later output\n", unknown},
+		"stale trust":      {trustFrame + "\n" + composerFrame(placeholder), composerScreen},
+		"shell":            {"$ ls\n› \n", unknown},
+	} {
+		if got := parse(c.frame).kind; got != c.want {
+			t.Errorf("%s: kind %d, want %d", name, got, c.want)
+		}
+	}
+}
+
+func observe(t *testing.T, a *Adapter, run runs.Run, frame, cursor string) launch.Observation {
+	t.Helper()
+	seen, err := a.Observe(context.Background(), run, frame, cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return seen
+}
+
+func TestTrustPrompt(t *testing.T) {
+	a := New(Options{Home: t.TempDir()})
+	p := observe(t, a, runs.Run{}, trustFrame, "").Trust
+	if p == nil || p.Dir != "/work/repo" || !p.Selected || p.Highlighted != "› 1. Trust and continue" ||
+		strings.Contains(p.Text, cursorMark) {
+		t.Fatalf("prompt %+v", p)
+	}
+	moved := strings.Replace(strings.Replace(trustFrame, "› 1.", "  1.", 1), "  2.", "› 2.", 1)
+	q := observe(t, a, runs.Run{}, moved, "").Trust
+	if q == nil || q.Selected || q.Text != p.Text || !slices.Equal(q.Move, []string{"Up"}) {
+		t.Fatalf("moved prompt %+v", q)
+	}
+}
+
+func rollout(t *testing.T, home, name, cwd, card string, at time.Time, more ...string) string {
+	t.Helper()
+	dir := filepath.Join(home, "sessions", time.Now().Format("2006/01/02"))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	user, _ := json.Marshal(opening + card + ", in the Draft column." + separator + "hello")
+	lines := append([]string{
+		`{"type":"session_meta","payload":{"id":"` + name + `","cwd":"` + cwd + `","thread_source":"user","timestamp":"` + at.UTC().Format(time.RFC3339Nano) + `"}}`,
+		`{"type":"event_msg","payload":{"type":"task_started"}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u","content":[{"type":"text","text":` + string(user) + `}]}}}`,
+	}, more...)
+	path := filepath.Join(dir, "rollout-"+name+".jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+const escalate = `{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c1","arguments":"{\"cmd\":\"touch /x\"}"}}`
+
+func TestBindsOnlyThisRunsSession(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: now}
+	rollout(t, home, "earlier", "/work/repo", "x-1", now.Add(-time.Minute))
+	rollout(t, home, "elsewhere", "/work/other", "x-1", now.Add(time.Second))
+	rollout(t, home, "othercard", "/work/repo", "x-10", now.Add(time.Second))
+	a := New(Options{Home: home})
+	if seen := observe(t, a, run, "", ""); seen.RuntimeSession != "" || len(seen.Records) != 0 {
+		t.Fatalf("bound to %q", seen.RuntimeSession)
+	}
+	path := rollout(t, home, "mine", "/work/repo", "x-1", now.Add(time.Second))
+	seen := observe(t, a, run, "", "")
+	var kinds []string
+	for _, r := range seen.Records {
+		kinds = append(kinds, r.Kind)
+	}
+	if seen.RuntimeSession != "mine" || !slices.Equal(kinds, []string{"status", "notice", "message"}) ||
+		!strings.HasSuffix(seen.Records[2].Accepts, separator+"hello") {
+		t.Fatalf("session %q, records %v", seen.RuntimeSession, kinds)
+	}
+	// A line still being written waits for its end.
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	f.WriteString(escalate[:20])
+	half := observe(t, a, run, "", seen.Cursor)
+	f.WriteString(escalate[20:] + "\n")
+	if whole := observe(t, a, run, "", half.Cursor); len(half.Records) != 0 || len(whole.Records) != 1 {
+		t.Fatal("partial line handled wrongly", half.Records, whole.Records)
+	}
+}
+
+func TestPermissionIdentity(t *testing.T) {
+	home := t.TempDir()
+	run := runs.Run{Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second), escalate)
+	a := New(Options{Home: home})
+	first := observe(t, a, run, approvalFrame(0), "")
+	id := first.SelectorRequestID
+	if id == "" || first.Phase != launch.Selector {
+		t.Fatalf("no request: %+v", first)
+	}
+	moved := observe(t, a, run, approvalFrame(2), first.Cursor)
+	if moved.SelectorRequestID != id || len(moved.Records) != 0 {
+		t.Fatal("moving the cursor changed the request", moved.Records)
+	}
+	gone := observe(t, a, run, composerFrame(placeholder), moved.Cursor)
+	if len(gone.Records) != 1 || gone.Records[0].Kind != runs.EventResolved {
+		t.Fatal("dismissal not resolved", gone.Records)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	f.WriteString(strings.Replace(escalate, "c1", "c2", 1) + "\n")
+	if next := observe(t, a, run, approvalFrame(0), gone.Cursor); next.SelectorRequestID == id {
+		t.Fatal("a new tool call kept the old ID")
+	}
+	// Without a session of its own a selector is not a request.
+	other := observe(t, New(Options{Home: t.TempDir()}), run, approvalFrame(0), "")
+	if other.Phase != launch.Booting || len(other.Records) != 0 {
+		t.Fatal("startup selector became a request", other)
+	}
+}
+
+// pane is a scripted terminal: each write moves to the next frame.
+type pane struct {
+	frames []string
+	writes []string
+}
+
+func (p *pane) Frame(context.Context) (string, error) { return p.frames[0], nil }
+
+func (p *pane) wrote(what string) error {
+	p.writes = append(p.writes, what)
+	if len(p.frames) > 1 {
+		p.frames = p.frames[1:]
+	}
+	return nil
+}
+
+func (p *pane) Keys(_ context.Context, keys ...string) error { return p.wrote(strings.Join(keys, " ")) }
+func (p *pane) Paste(_ context.Context, text string) error   { return p.wrote("paste:" + text) }
+
+func TestRespondChecksTheDialog(t *testing.T) {
+	a := New(Options{Timeout: 50 * time.Millisecond})
+	form := request{ID: "c", Type: "question", Questions: []question{
+		{Question: "Which color?", Options: []choice{{Label: "Red"}, {Label: "Blue"}}},
+		{Question: "Which size?", Options: []choice{{Label: "Small"}, {Label: "Large"}}},
+	}}
+	raw, _ := json.Marshal(form)
+	answer := launch.Answer{Answers: []launch.Reply{{Selected: []string{"Blue"}}, {Selected: []string{"Small"}}}}
+	p := &pane{frames: []string{formFrame(1, 0), formFrame(1, 1), formFrame(2, 0), composerFrame(placeholder)}}
+	if err := a.Respond(context.Background(), runs.Run{}, p, raw, answer); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"Down", "Enter", "Enter"}; !slices.Equal(p.writes, want) {
+		t.Fatalf("wrote %v", p.writes)
+	}
+	unsupported := launch.Answer{Answers: []launch.Reply{{Selected: []string{"Green"}}, {Selected: []string{"Small"}}}}
+	permission, _ := json.Marshal(request{Type: "permission", Title: "Would you like to run the following command?",
+		Command: "rm -rf /y", Options: []choice{{Label: "Yes, proceed"}}})
+	for name, c := range map[string]struct {
+		frame   string
+		request []byte
+		answer  launch.Answer
+	}{
+		"unsupported choice": {formFrame(1, 0), raw, unsupported},
+		"half answered":      {formFrame(2, 0), raw, answer},
+		"another command":    {approvalFrame(0), permission, launch.Answer{Outcome: "allow"}},
+		"dismissed":          {composerFrame(placeholder), permission, launch.Answer{Outcome: "allow"}},
+		"trust":              {trustFrame, permission, launch.Answer{Outcome: "allow"}},
+	} {
+		p := &pane{frames: []string{c.frame}}
+		err := a.Respond(context.Background(), runs.Run{}, p, c.request, c.answer)
+		if !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+			t.Errorf("%s: err %v, wrote %v", name, err, p.writes)
+		}
+	}
+}
+
+func TestSubmit(t *testing.T) {
+	a := New(Options{Timeout: 50 * time.Millisecond})
+	ctx := context.Background()
+	send := func(text string, frames ...string) (*pane, error) {
+		p := &pane{frames: frames}
+		return p, a.Submit(ctx, runs.Run{ID: "r"}, p, text)
+	}
+	empty := composerFrame(placeholder)
+	p, err := send("!rm x", empty, composerFrame("!rm x"), empty)
+	if err != nil || !slices.Equal(p.writes, []string{"paste: !rm x", "Enter"}) {
+		t.Fatal(err, p.writes)
+	}
+	long := strings.Repeat("é", 2000)
+	if _, err := send(long, empty, composerFrame("[Pasted Content 2000 chars]"), empty); err != nil {
+		t.Fatal(err)
+	}
+	// An unconfirmed paste is never submitted, and is not "not sent".
+	p, err = send("hello", empty, composerFrame("[Pasted Content 9 chars]"))
+	if err == nil || errors.Is(err, runs.ErrNotSent) || len(p.writes) != 1 {
+		t.Fatal(err, p.writes)
+	}
+	for _, frame := range []string{composerFrame("a draft"), trustFrame, approvalFrame(0)} {
+		if p, err = send("hello", frame); !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+			t.Fatal(err, p.writes)
+		}
+	}
+}
+
+func TestCommand(t *testing.T) {
+	a := New(Options{Binary: "sh", Home: "/home/codex"})
+	command := func(mode, model, effort string) string {
+		c, err := a.Command(context.Background(), launch.Start{Run: runs.Run{Spec: runs.Spec{Mode: mode, Model: model, Effort: effort}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !filepath.IsAbs(c.Argv[0]) || !slices.Contains(c.Env, "CODEX_HOME=/home/codex") {
+			t.Fatal(c)
+		}
+		return strings.Join(c.Argv[1:], " ")
+	}
+	auto := command("auto", "gpt-6-sol", "high")
+	for _, want := range []string{"--no-daemon", "--sandbox workspace-write --ask-for-approval on-request",
+		"--model=gpt-6-sol", `model_reasoning_effort="high"`} {
+		if !strings.Contains(auto, want) {
+			t.Error("missing", want, "in", auto)
+		}
+	}
+	yolo := command("yolo", "", "")
+	if !strings.Contains(yolo, "--dangerously-bypass-approvals-and-sandbox") || strings.Contains(yolo, "--model") ||
+		strings.Contains(yolo, "effort") || strings.Contains(yolo, "--sandbox") {
+		t.Error(yolo)
+	}
+}
