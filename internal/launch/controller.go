@@ -601,28 +601,28 @@ func (c *Controller) refresh(ctx context.Context, runID string) error {
 // bound returns the pane of a run, whose lock is held, bound to a frame that may
 // take a decision or an interrupt: a composer or a selector, never a trust
 // dialog or anything unrecognized. Writes to it fail once the screen changes.
-func (c *Controller) bound(ctx context.Context, adapter Adapter, run runs.Run) (Terminal, Phase, error) {
+func (c *Controller) bound(ctx context.Context, adapter Adapter, run runs.Run) (Terminal, Observation, error) {
 	term, err := c.runs.Terminal(ctx, run.ID)
 	if err != nil {
-		return nil, "", err
+		return nil, Observation{}, err
 	}
 	frame, err := term.Frame(ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, Observation{}, err
 	}
 	state, err := c.runs.Interaction(ctx, run.ID)
 	if err != nil {
-		return nil, "", err
+		return nil, Observation{}, err
 	}
 	seen, err := c.observe(ctx, adapter, run, frame, state.Cursor)
 	if err != nil {
-		return nil, "", err
+		return nil, Observation{}, err
 	}
 	c.setTrust(run, seen.Trust)
 	if seen.Phase != Composer && seen.Phase != Selector {
-		return nil, "", ErrStale
+		return nil, Observation{}, ErrStale
 	}
-	return term, seen.Phase, nil
+	return term, seen, nil
 }
 
 // current checks that requestID names the run's outstanding request, or that
@@ -706,16 +706,16 @@ func (c *Controller) Cancel(ctx context.Context, runID, inputID string) (runs.In
 
 // Interrupt stops the turn in progress. requestID is the outstanding request the
 // caller saw, if any. A composer that changes before the interrupt is written, as
-// a working one may, is read and checked again, but only for the turn and request
-// first found. A selector is interrupted only for its recorded request, and once.
+// a working one may, is read and checked again for the turn recorded before
+// refresh. A selector is interrupted only for its verified request, and once.
 func (c *Controller) Interrupt(ctx context.Context, runID, requestID string) error {
 	defer c.lock(runID)()
 	ctx = context.WithoutCancel(ctx)
-	if err := c.refresh(ctx, runID); err != nil {
-		return err
-	}
 	turn, err := c.runs.Turn(ctx, runID)
 	if err != nil {
+		return err
+	}
+	if err := c.refresh(ctx, runID); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(c.opts.TrustTimeout)
@@ -743,17 +743,18 @@ func (c *Controller) interrupt(ctx context.Context, runID, requestID string, tur
 	if adapter == nil || run.State != runs.Ready {
 		return "", ErrStale
 	}
-	term, phase, err := c.bound(ctx, adapter, run)
+	term, seen, err := c.bound(ctx, adapter, run)
 	if err != nil {
 		return "", err
 	}
-	pending, err := c.current(ctx, runID, requestID)
-	if err != nil {
+	if _, err := c.current(ctx, runID, requestID); err != nil {
 		return "", err
 	}
-	// A selector nothing is recorded about, or one that has appeared since the
-	// first attempt, cannot be told to be what the caller meant.
-	if phase == Selector && (retry || pending == nil || requestID == "") {
+	if seen.Phase == Selector {
+		if retry || requestID == "" || requestID != seen.SelectorRequestID {
+			return "", ErrStale
+		}
+	} else if requestID != "" {
 		return "", ErrStale
 	}
 	if now, err := c.runs.Turn(ctx, runID); err != nil {
@@ -769,7 +770,7 @@ func (c *Controller) interrupt(ctx context.Context, runID, requestID string, tur
 	if !slices.Contains([]string{runs.ActivityWorking, runs.ActivityAttention}, activity.State) {
 		return "", ErrStale
 	}
-	return phase, adapter.Interrupt(ctx, run, term)
+	return seen.Phase, adapter.Interrupt(ctx, run, term)
 }
 
 // Respond delivers one decision on the outstanding request requestID. A second

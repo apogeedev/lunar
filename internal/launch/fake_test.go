@@ -112,6 +112,8 @@ func fakeAgent(dir string) {
 			frame = "TRUST " + asked + "\r\n" + mark[0] + "No\r\n" + mark[1] + "Yes"
 		case strings.HasPrefix(screen, "raw:"):
 			frame = strings.TrimPrefix(screen, "raw:")
+		case strings.HasPrefix(screen, "selector:"):
+			frame = "SELECTOR\r\n" + strings.TrimPrefix(screen, "selector:")
 		default:
 			frame = strings.ToUpper(screen)
 		}
@@ -216,6 +218,8 @@ func (a *fakeAdapter) Observe(_ context.Context, _ runs.Run, frame, cursor strin
 		seen.Phase = Composer
 	case first == "SELECTOR":
 		seen.Phase = Selector
+		_, body, _ := strings.Cut(frame, "\n")
+		seen.SelectorRequestID, _, _ = strings.Cut(body, "\n")
 	case strings.HasPrefix(first, "TRUST "):
 		seen.Phase = Trust
 		var marked string

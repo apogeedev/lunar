@@ -75,8 +75,13 @@ type Record struct {
 type Observation struct {
 	Phase Phase
 	// Trust is set in the Trust phase.
-	Trust   *TrustPrompt
-	Records []Record
+	Trust *TrustPrompt
+	// SelectorRequestID names the recorded request verified to own the
+	// captured Selector frame. Leave it empty when the mapping cannot be
+	// verified. The latest request record alone does not identify the frame:
+	// the runtime may still be showing the previous selector.
+	SelectorRequestID string
+	Records           []Record
 	// Cursor is where to read the runtime's record from next time.
 	Cursor string
 	// RuntimeSession is the runtime's own session ID, once known.
@@ -127,9 +132,10 @@ type Adapter interface {
 	Submit(ctx context.Context, run runs.Run, term Terminal, text string) error
 	// Interrupt stops the turn in progress, keeping the process. Like Respond,
 	// it is called only on a Composer or Selector frame, and term writes only
-	// while that frame shows. A Selector frame is passed only to stop a turn
-	// waiting at its recorded request. After ErrNotSent on a Composer it is tried
-	// again on a new frame of the same turn.
+	// while that frame shows. Write against that binding without reading a new
+	// frame. A Selector is passed only when its SelectorRequestID matches the
+	// current request. After ErrNotSent on a Composer, the controller may retry
+	// on a new frame of the same turn.
 	Interrupt(ctx context.Context, run runs.Run, term Terminal) error
 	// Respond delivers a decision on request, the payload of its event. It must
 	// verify that the dialog it writes to is that request's. Success shows as a

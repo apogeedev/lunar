@@ -1396,13 +1396,15 @@ func TestCancelKeepsARunWhoseDialogChanged(t *testing.T) {
 
 // A retried interrupt stays with the turn first found, and never moves on to a
 // selector.
-func TestInterruptRetryKeepsItsTarget(t *testing.T) {
+func TestInterruptKeepsItsTarget(t *testing.T) {
 	for name, next := range map[string]struct {
 		screen, shows string
 		reports       []string
+		skip          int
 	}{
-		"unrecorded selector": {screen: "selector", shows: "SELECTOR"},
-		"later turn":          {"raw:COMPOSER\r\nanother turn", "COMPOSER\nanother", []string{"idle", "working"}},
+		"unrecorded selector":   {screen: "selector", shows: "SELECTOR", skip: 1},
+		"later turn at refresh": {"raw:COMPOSER\r\nanother turn", "COMPOSER\nanother", []string{"idle", "working"}, 0},
+		"later turn before key": {"raw:COMPOSER\r\nanother turn", "COMPOSER\nanother", []string{"idle", "working"}, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, "composer")
@@ -1410,7 +1412,7 @@ func TestInterruptRetryKeepsItsTarget(t *testing.T) {
 			f.until(run.ID, "delivered", delivered)
 			f.settle()
 			before := len(f.inputs())
-			f.adapter.gateAt, f.adapter.gateSkip = "observe", 1
+			f.adapter.gateAt, f.adapter.gateSkip = "observe", next.skip
 			f.adapter.gate = func() {
 				f.write("screen", next.screen)
 				f.shows(run.ID, next.shows)
@@ -1444,9 +1446,14 @@ func TestInterruptOfASelectorNeedsItsRequest(t *testing.T) {
 	if err := f.c.Interrupt(ctx, run.ID, ""); !errors.Is(err, ErrStale) {
 		t.Fatalf("unnamed: %v", err)
 	}
+	if err := f.c.Interrupt(ctx, run.ID, "r1"); !errors.Is(err, ErrStale) {
+		t.Fatalf("unidentified frame: %v", err)
+	}
+	f.write("screen", "selector:r1")
+	f.shows(run.ID, "SELECTOR\nr1")
 	// A selector that changes under the write is not tried again.
 	f.adapter.gateSkip = 1
-	f.replaceDuringObserve(run.ID, "raw:SELECTOR\r\nanother", "SELECTOR\nanother")
+	f.replaceDuringObserve(run.ID, "raw:SELECTOR\r\nr1\r\nanother", "SELECTOR\nr1\nanother")
 	if err := f.c.Interrupt(ctx, run.ID, "r1"); !errors.Is(err, ErrStale) {
 		t.Fatalf("changed: %v", err)
 	}
@@ -1456,6 +1463,44 @@ func TestInterruptOfASelectorNeedsItsRequest(t *testing.T) {
 	}
 	if err := f.c.Interrupt(ctx, run.ID, "r1"); err != nil {
 		t.Fatal(err)
+	}
+	f.settle()
+	if got := f.inputs()[before:]; !slices.Equal(got, []string{"Escape"}) {
+		t.Fatalf("inputs %q", got)
+	}
+}
+
+func TestInterruptRejectsRequestBeforeItsSelectorRedraw(t *testing.T) {
+	f := newFixture(t, "composer")
+	ctx := context.Background()
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	f.write("screen", "selector:r1")
+	f.shows(run.ID, "SELECTOR\nr1")
+	record(f.adapter.dir, runs.EventRequest, map[string]string{"id": "r1"}, "")
+	f.until(run.ID, "first request", func(v View) bool { return v.Request != nil && v.Request.ID == "r1" })
+
+	record(f.adapter.dir, runs.EventResolved, map[string]string{"id": "r1"}, "")
+	record(f.adapter.dir, runs.EventRequest, map[string]string{"id": "r2"}, "")
+	shown := f.until(run.ID, "second request", func(v View) bool { return v.Request != nil && v.Request.ID == "r2" })
+	before := len(f.inputs())
+	if err := f.c.Interrupt(ctx, run.ID, shown.Request.ID); !errors.Is(err, ErrStale) {
+		t.Fatalf("interrupt before redraw: %v", err)
+	}
+	f.settle()
+	if got := f.inputs()[before:]; len(got) != 0 {
+		t.Fatalf("previous selector received %q", got)
+	}
+
+	f.write("screen", "composer")
+	f.shows(run.ID, "COMPOSER")
+	if err := f.c.Interrupt(ctx, run.ID, shown.Request.ID); !errors.Is(err, ErrStale) {
+		t.Fatalf("interrupt without a selector: %v", err)
+	}
+	f.write("screen", "selector:r2")
+	f.shows(run.ID, "SELECTOR\nr2")
+	if err := f.c.Interrupt(ctx, run.ID, shown.Request.ID); err != nil {
+		t.Fatalf("interrupt after redraw: %v", err)
 	}
 	f.settle()
 	if got := f.inputs()[before:]; !slices.Equal(got, []string{"Escape"}) {
