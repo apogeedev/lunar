@@ -43,19 +43,23 @@ const change = (run, edit) => saveDraft(run, edit(loadDraft(run)));
 
 // A tab opened from this one, or duplicated, starts with a copy of its storage.
 // The pending withdrawals stay with the original, so their text comes back once.
-// A document marks the storage only as it goes away, for its successor in the
-// same tab; a copy taken while it is open has no mark.
+// The original is recognised by two things: its window.name matches the id in
+// storage, which a tab it opens does not get at any moment; and a document marks
+// the storage only as it goes away, so a copy taken while it is open has no mark.
 const HANDOVER = "lunar.handover";
+const TAB = "lunar.tab";
 
 function claimDrafts() {
   try {
-    // A discarded tab leaves no mark, but is still itself.
-    const own = sessionStorage.getItem(HANDOVER) || document.wasDiscarded;
+    const marked = sessionStorage.getItem(HANDOVER);
     sessionStorage.removeItem(HANDOVER);
-    if (own) return;
+    // A discarded tab leaves no mark, but is still itself.
+    if (document.wasDiscarded || (marked && window.name && window.name === sessionStorage.getItem(TAB))) return;
     for (const name of Object.keys(sessionStorage).filter((name) => name.startsWith(key("")))) {
       change(name.slice(key("").length), (draft) => ({ ...draft, cancels: [] }));
     }
+    window.name = crypto.randomUUID();
+    sessionStorage.setItem(TAB, window.name);
   } catch (error) {
     console.warn(error);
   }

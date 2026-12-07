@@ -289,27 +289,56 @@ try {
     await child.locator(".composer textarea").waitFor();
     return child;
   };
-  // The copy is up first, either way; the second time the original is also
-  // reloading while the copy could take over.
-  for (const reloads of [false, true]) {
-    if (reloads) {
-      await box.press("Enter");
-      await queuedText("withdraw me once");
-      await context.route("**/inputs/*", offline);
-      await queued.getByRole("button", { name: "Cancel and edit" }).click();
-      await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
-    }
-    const child = await copy();
-    const childBox = child.locator(".composer textarea");
-    if (reloads) await page.reload();
+  const pendingCancel = async () => {
+    await box.press("Enter");
+    await queuedText("withdraw me once");
+    await context.route("**/inputs/*", offline);
+    await queued.getByRole("button", { name: "Cancel and edit" }).click();
+    await until(async () => (await page.locator(".composer").textContent()).includes("Couldn’t confirm the cancel"));
+  };
+  const onlyOriginal = async (child, when) => {
     await child.waitForTimeout(2000);
     await context.unroute("**/inputs/*", offline);
     await value("withdraw me once");
     await child.waitForTimeout(2500);
-    check(`only the original takes the text back${reloads ? " after reloading beside its copy" : ""}`,
-      (await box.inputValue()) === "withdraw me once" && (await childBox.inputValue()) === "");
+    check(`only the original takes the text back ${when}`,
+      (await box.inputValue()) === "withdraw me once" && (await child.locator(".composer textarea").inputValue()) === "");
     await child.close();
-  }
+  };
+  await onlyOriginal(await copy(), "from a copy made while it is open");
+
+  await context.unroute("**/inputs/*", offline);
+  await pendingCancel();
+  const early = await copy();
+  await page.reload();
+  await onlyOriginal(early, "after reloading beside its copy");
+
+  // The copy is made after the old document has gone and before the new one has
+  // run the composer.
+  await pendingCancel();
+  let release;
+  const unblocked = new Promise((resolve) => { release = resolve; });
+  const slow = async (route) => { await unblocked; await route.continue(); };
+  await page.route("**/composer.js", slow);
+  const requested = page.waitForRequest("**/composer.js");
+  await page.reload({ waitUntil: "commit" });
+  await requested;
+  const between = await copy();
+  release();
+  await box.waitFor();
+  await page.unroute("**/composer.js", slow);
+  await onlyOriginal(between, "from a copy made during its reload");
+
+  // Likewise from another page of this origin, which never claims the storage.
+  await pendingCancel();
+  const conversation = page.url();
+  await page.goto(`${server.url}/style.css`);
+  const [away] = await Promise.all([context.waitForEvent("page"), page.evaluate((url) => { window.open(url); }, conversation)]);
+  away.on("pageerror", (e) => errors.push(String(e)));
+  await away.locator(".composer textarea").waitFor();
+  await page.goto(conversation);
+  await onlyOriginal(away, "from a copy made on another page");
+
   await box.press("Enter");
   await queuedText("withdraw me once");
   await context.route("**/inputs/*", offline);
