@@ -224,14 +224,15 @@ func (m *Manager) lister(ctx context.Context) func(string) ([]paneRow, error) {
 }
 
 // find returns run's recorded pane among rows: the ownership marker and every
-// part of the identity must match.
+// part of the identity must match, except a PID tmux no longer reports for a
+// dead pane.
 func find(run Run, rows []paneRow) (paneRow, bool) {
 	for _, row := range rows {
 		if row.owner != run.ID {
 			continue
 		}
 		if p := run.Pane; row.ServerPID == p.ServerPID && row.SessionID == p.SessionID &&
-			row.PaneID == p.PaneID && row.PanePID == p.PanePID {
+			row.PaneID == p.PaneID && (row.PanePID == p.PanePID || row.dead && row.PanePID == 0) {
 			return row, true
 		}
 	}
@@ -264,7 +265,7 @@ func (m *Manager) observe(ctx context.Context, run Run, list func(string) ([]pan
 	case found && !row.dead:
 		return present, row.Pane
 	case found:
-		if err := m.tmux.kill(ctx, run.Socket, run.ID, row.PaneID); err != nil {
+		if err := m.tmux.kill(ctx, run.Socket, run.ID, row.Pane); err != nil {
 			return unclear, Pane{}
 		}
 	case run.Pane.ServerPID != 0 && !slices.ContainsFunc(rows, func(r paneRow) bool { return r.ServerPID == run.Pane.ServerPID }):
@@ -294,7 +295,7 @@ func (m *Manager) observeReserved(ctx context.Context, run Run, rows []paneRow) 
 		}
 	}
 	if len(live) == 0 {
-		if len(dead) > 0 && m.tmux.kill(ctx, run.Socket, run.ID, dead[0].PaneID) != nil {
+		if len(dead) > 0 && m.tmux.kill(ctx, run.Socket, run.ID, dead[0].Pane) != nil {
 			return unclear, Pane{}
 		}
 		return gone, Pane{}
@@ -376,14 +377,16 @@ func (m *Manager) End(ctx context.Context, id string) (Run, error) {
 		case unclear:
 			return ErrUncertain
 		case present:
-			if err := m.tmux.kill(ctx, run.Socket, run.ID, pane.PaneID); err != nil {
+			if err := m.tmux.kill(ctx, run.Socket, run.ID, pane); err != nil {
 				return err
 			}
 			rows, err := m.tmux.panes(ctx, run.Socket)
 			if err != nil {
 				return err
 			}
-			if slices.ContainsFunc(rows, func(r paneRow) bool { return r.owner == run.ID && r.PaneID == pane.PaneID }) {
+			// A pane respawned since it was observed is no longer this run's:
+			// it stays, and the claim below decides whether the run can end.
+			if _, survived := find(Run{ID: run.ID, Pane: pane}, rows); survived {
 				return fmt.Errorf("session survived: %w", ErrUncertain)
 			}
 		}

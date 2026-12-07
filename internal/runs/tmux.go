@@ -79,7 +79,12 @@ func parsePane(line string) (paneRow, error) {
 	f := strings.SplitN(line, "|", 6)
 	if len(f) == 6 {
 		server, err1 := strconv.Atoi(f[0])
-		pid, err2 := strconv.Atoi(f[3])
+		var pid int
+		var err2 error
+		// tmux may report no PID for a dead pane; it is then 0 here.
+		if f[3] != "" || f[4] != "1" {
+			pid, err2 = strconv.Atoi(f[3])
+		}
 		if errors.Join(err1, err2) == nil {
 			return paneRow{
 				Pane:  Pane{ServerPID: server, SessionID: f[1], PaneID: f[2], PanePID: pid},
@@ -124,16 +129,35 @@ func argument(v string) string {
 	return v
 }
 
-// kill ends the session holding paneID if it still belongs to runID. The check
-// runs inside the server, so a reused pane ID is never killed.
-func (t tmux) kill(ctx context.Context, socket, runID, paneID string) error {
-	_, stderr, err := t.command(ctx, socket, "if-shell", "-F", "-t", paneID,
-		"#{==:#{"+marker+"},"+runID+"}", "kill-session -t "+paneID)
+// kill ends the session holding p if the pane is still runID's and still the
+// process that was observed. The server checks and kills in one step, so a pane
+// respawned or an ID reused since the observation is left alone. That is not an
+// error: the caller looks again to learn what happened.
+func (t tmux) kill(ctx context.Context, socket, runID string, p Pane) error {
+	// A dead pane without a PID has no process to compare: require it to still
+	// be dead, which a respawned one is not.
+	process := equals("pane_pid", strconv.Itoa(p.PanePID))
+	if p.PanePID == 0 {
+		process = equals("pane_dead", "1")
+	}
+	owned := equals(marker, runID)
+	for _, c := range []string{
+		equals("pid", strconv.Itoa(p.ServerPID)),
+		equals("session_id", p.SessionID),
+		equals("pane_id", p.PaneID),
+		process,
+	} {
+		owned = "#{&&:" + owned + "," + c + "}"
+	}
+	_, stderr, err := t.command(ctx, socket, "if-shell", "-F", "-t", p.PaneID, owned, "kill-session -t "+p.PaneID)
 	if err != nil && !noServer(stderr) {
 		return fmt.Errorf("end tmux session: %v: %s: %w", err, stderr, ErrUncertain)
 	}
 	return nil
 }
+
+// equals is a tmux format that is true when the variable name has value.
+func equals(name, value string) string { return "#{==:#{" + name + "}," + value + "}" }
 
 // processStarted identifies the process holding pid, or returns "" if there is
 // none. An error means that could not be established.

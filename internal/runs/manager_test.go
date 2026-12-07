@@ -489,6 +489,92 @@ func TestRespawnedUnrecordedPaneLeavesWorkerHoldingCard(t *testing.T) {
 	}
 }
 
+// respawnBeforeKill makes the manager's next destructive tmux command find the
+// pane respawned since it was observed. It returns a reader of the new PID.
+func (f *fixture) respawnBeforeKill(paneID string) func() int {
+	f.t.Helper()
+	dir := f.t.TempDir()
+	wrapper, pid := filepath.Join(dir, "tmux"), filepath.Join(dir, "pid")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$6" = if-shell ] && [ ! -e '%[2]s' ]; then
+	'%[1]s' -S "$5" respawn-pane -k -t '%[3]s' '/bin/sleep 61'
+	'%[1]s' -S "$5" display-message -p -t '%[3]s' '#{pane_pid}' >'%[2]s'
+fi
+exec '%[1]s' "$@"
+`, f.opts.Tmux, pid, paneID)
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		f.t.Fatal(err)
+	}
+	f.m.tmux.bin = wrapper
+	return func() int {
+		f.t.Helper()
+		out, err := os.ReadFile(pid)
+		if err != nil {
+			f.t.Fatal("pane was not respawned: ", err)
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		return n
+	}
+}
+
+func TestEndSparesPaneRespawnedBeforeKill(t *testing.T) {
+	for name, start := range map[string]func(*fixture) Run{
+		"worker gone":     func(f *fixture) Run { return f.start("card") },
+		"worker survives": func(f *fixture) Run { return f.stubborn("card") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			run := start(f)
+			f.eventually("claim", func() bool { _, ok, _ := f.m.claim(run.ID); return ok })
+			replacement := f.respawnBeforeKill(run.Pane.PaneID)
+			ended, err := f.m.End(context.Background(), run.ID)
+			if err != nil || ended.State != Ended {
+				t.Fatalf("end = %+v, %v", ended, err)
+			}
+			if !running(replacement()) {
+				t.Fatal("replacement was killed")
+			}
+			if running(run.Pane.PanePID) {
+				t.Fatal("original worker is still running")
+			}
+		})
+	}
+}
+
+func TestCleanupSparesDeadPaneRespawnedBeforeKill(t *testing.T) {
+	for _, recorded := range []bool{true, false} {
+		t.Run(fmt.Sprint("recorded=", recorded), func(t *testing.T) {
+			f := newFixture(t)
+			// Keeps the server up, so that remain-on-exit can be set first.
+			f.start("other")
+			f.tmux("set-option", "-g", "remain-on-exit", "on")
+			var run Run
+			var pane Pane
+			if recorded {
+				run = f.start("card")
+				pane = run.Pane
+			} else {
+				run, pane = f.launchUnrecorded("card", command(sleeper))
+			}
+			f.eventually("claim", func() bool { _, ok, _ := f.m.claim(run.ID); return ok })
+			if err := syscall.Kill(pane.PanePID, syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+			f.eventually("dead pane", func() bool {
+				return f.tmux("display-message", "-p", "-t", pane.PaneID, "#{pane_dead}") == "1"
+			})
+			replacement := f.respawnBeforeKill(pane.PaneID)
+			f.settle(run.ID, Ended)
+			if !running(replacement()) {
+				t.Fatal("replacement was killed")
+			}
+		})
+	}
+}
+
 // A marked pane is not adopted before a process claims the run. It keeps the
 // card until then, and ending the run fences it without touching the pane.
 func TestUnclaimedPaneWaits(t *testing.T) {
@@ -514,6 +600,26 @@ func TestUnclaimedPaneWaits(t *testing.T) {
 	}
 	if w, claimed, err := f.m.claim(run.ID); !claimed || w.pid != 0 || err != nil {
 		t.Fatal("not fenced", w, claimed, err)
+	}
+}
+
+// A pane left dead by remain-on-exit ends its run and is removed, without
+// making the server's other panes unreadable.
+func TestDeadPaneIsRemoved(t *testing.T) {
+	f := newFixture(t)
+	other := f.start("other")
+	f.tmux("set-option", "-g", "remain-on-exit", "on")
+	run := f.start("card")
+	f.eventually("claim", func() bool { _, ok, _ := f.m.claim(run.ID); return ok })
+	if err := syscall.Kill(run.Pane.PanePID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.settle(run.ID, Ended); got.EndReason != Exited {
+		t.Fatalf("got %+v", got)
+	}
+	f.settle(other.ID, Starting)
+	if n := f.sessions(); n != 1 {
+		t.Fatalf("%d sessions remain, want 1", n)
 	}
 }
 
