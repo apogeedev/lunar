@@ -20,6 +20,10 @@ keep desktop and narrow screenshots for the Soft Parchment visual comparison.
 root with the `bdd` CLI (needed on PATH) while the page is open, and checks that
 the board follows within its 5 second interval and keeps what the user is doing.
 
+`make smoke` also runs `collapse.mjs`, which collapses a project lane with the
+keyboard and checks focus order, layout, counts, and that redraws keep the lane
+closed. Collapsed lanes are remembered by the open page only.
+
 `make smoke` also runs `settings.mjs`, which opens the packaged page with
 `?runtimes=<fixture>` (fixtures live in `cmd/lunar/web/fixtures.js`) to check
 Settings > Runtimes: auto-open, banners, focus, login panel and model pills.

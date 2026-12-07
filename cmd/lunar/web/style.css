@@ -153,16 +153,24 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
   display: flex;
   align-items: baseline;
   gap: 12px;
-  padding: 8px 12px;
+  padding: 11px 12px;
   background: var(--band);
   border-bottom: 1px solid var(--line);
 }
 
 /* The name sits in the gutter and the count starts with the Draft column. */
 .band h2 { flex: 0 0 138px; min-width: 0; font-size: 13px; }
-.band span { color: var(--muted); }
+.band > span { color: var(--muted); }
+
+.disclosure { display: flex; align-items: baseline; gap: 10px; width: 100%; padding: 0 0 0 14px; background: none; border: 0; text-align: left; font-weight: inherit; }
+.disclosure > span { min-width: 0; }
+.disclosure .chevron { flex: none; width: 8px; color: var(--muted); }
+.chevron::before { content: "▸"; }
+[aria-expanded="true"] > .chevron::before { content: "▾"; }
 
 .cells { border-bottom: 1px solid var(--line); }
+/* .row sets display, which would otherwise override the hidden attribute. */
+.cells[hidden] { display: none; }
 .gutter { background: color-mix(in srgb, var(--band) 55%, var(--board)); }
 .cell { min-height: 112px; padding: 8px; }
 .cell ul { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }

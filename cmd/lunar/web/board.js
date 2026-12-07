@@ -69,6 +69,16 @@ function columnHeaders(columns) {
 
 const cardButton = (id) => document.querySelector(`.card-open[data-id="${CSS.escape(id)}"]`);
 
+// Slugs of the collapsed lanes. Kept by the page, so redraws leave them closed.
+const collapsed = new Set();
+
+// A control inside a collapsed lane cannot take focus; its lane header can.
+const reachable = (node) => node?.closest(".cells[hidden]")
+  ? node.closest(".lane").querySelector(".disclosure")
+  : node;
+
+const focusCard = (id, options) => reachable(cardButton(id))?.focus(options);
+
 // A modal dialog that removes itself once closed.
 function openDialog(attrs, ...children) {
   // A modal hides the rest of the page from assistive technology, so it carries
@@ -143,7 +153,7 @@ async function showCard(id) {
   }
   // After a move the board is rendered again and the moved card takes focus.
   // The close event is late, and must not take focus from it.
-  dialog.addEventListener("close", () => { if (!moved) cardButton(id)?.focus(); });
+  dialog.addEventListener("close", () => { if (!moved) focusCard(id); });
 }
 
 let moving = false;
@@ -156,7 +166,7 @@ async function showMoved(id, project, column) {
     console.error(error);
     return showLoadError();
   }
-  cardButton(id)?.focus();
+  focusCard(id);
   const lane = current.lanes.find((l) => l.slug === project);
   const stage = current.columns.find((c) => c.key === column);
   if (lane) announce(`Moved to ${lane.name} / ${stage.name}.`);
@@ -260,7 +270,7 @@ async function dropCard({ id, project, column }, to) {
       console.error(reload);
     }
     showNotice(project, MOVE_FAILED);
-    cardButton(id)?.focus();
+    focusCard(id);
     return;
   } finally {
     moving = false;
@@ -350,7 +360,7 @@ function newCard(lane) {
       console.error(failure);
       return showLoadError();
     }
-    cardButton(card.id)?.focus();
+    focusCard(card.id);
   });
   const dialog = openDialog({ class: "new-card", "aria-labelledby": "new-card-title" }, form);
   // Escape must not discard a draft that is still being saved.
@@ -471,9 +481,31 @@ function cellGroup(lane, cell, column) {
   return cellNode;
 }
 
+// The project name, as a button that shows and hides the lane's cells.
+function disclosure(lane, cells) {
+  const toggle = button(el("span", { class: "chevron", "aria-hidden": "true" }), {
+    class: "disclosure",
+    "aria-controls": cells.id,
+  }, () => {
+    if (!collapsed.delete(lane.slug)) collapsed.add(lane.slug);
+    show();
+  });
+  toggle.append(el("span", {}, lane.name));
+  const show = () => {
+    cells.hidden = collapsed.has(lane.slug);
+    toggle.setAttribute("aria-expanded", String(!cells.hidden));
+  };
+  show();
+  return toggle;
+}
+
 function laneSection(lane, columns) {
+  const cells = el("div", { class: "row cells", id: `cells-${lane.slug}` },
+    el("div", { class: "gutter" }),
+    ...lane.cells.map((cell, i) => cellGroup(lane, cell, columns[i])),
+  );
   const band = el("div", { class: "band" },
-    el("h2", {}, lane.name),
+    el("h2", {}, disclosure(lane, cells)),
     el("span", { class: "mono" }, plural(cardCount(lane), "card")),
   );
   const notice = el("p", { class: "notice", role: "alert" });
@@ -490,10 +522,7 @@ function laneSection(lane, columns) {
   }
   return el("section", { class: "lane", "aria-label": lane.name, "data-slug": lane.slug },
     band,
-    el("div", { class: "row cells" },
-      el("div", { class: "gutter" }),
-      ...lane.cells.map((cell, i) => cellGroup(lane, cell, columns[i])),
-    ),
+    cells,
   );
 }
 
@@ -618,6 +647,10 @@ function render(data) {
   current = data;
   renderTotals();
   const { columns, lanes } = data;
+  // A deleted project's slug can be used again, by a lane that starts expanded.
+  for (const slug of collapsed) {
+    if (!lanes.some((lane) => lane.slug === slug)) collapsed.delete(slug);
+  }
 
   const rows = lanes.length ? [...lanes.map((lane) => laneSection(lane, columns)), addProject()] : [
     el("div", { class: "empty-state" },
@@ -657,7 +690,7 @@ function boardFocus() {
   if (!document.getElementById("board").contains(node)) return null;
   const slug = node.closest(".lane")?.dataset.slug;
   const id = node.closest(".card")?.querySelector(".card-open").dataset.id;
-  return () => {
+  const find = () => {
     if (id !== undefined) {
       // A card that left Done has no archive button, and an archived one is gone.
       const card = cardButton(id);
@@ -665,9 +698,11 @@ function boardFocus() {
     }
     const lane = slug === undefined ? null : laneElement(slug);
     // A lane that was deleted, or gained cards, no longer has the same control.
-    return (node.matches(".delete-project") && lane?.querySelector(".delete-project")) ||
+    return (node.matches(".disclosure") && lane?.querySelector(".disclosure")) ||
+      (node.matches(".delete-project") && lane?.querySelector(".delete-project")) ||
       lane?.querySelector(".new-card-button") || document.querySelector(".add-project button");
   };
+  return () => reachable(find());
 }
 
 // Redraws for an outside change, keeping focus, scrolling and lane notices.
