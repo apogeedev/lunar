@@ -57,6 +57,18 @@ func TestActivity(t *testing.T) {
 	add("resolved", `{"id":"tmp2"}`)
 	add("request", `{"id":"q2","replaces":"tmp2","type":"question"}`)
 	want(ActivityWorking, true, false)
+	// However many times the id was replaced, and whichever of them was answered.
+	add("request", `{"id":"final","replaces":"q2","type":"question"}`)
+	want(ActivityWorking, true, false)
+	for i, answered := range []string{"a", "b", "c"} {
+		prefix := fmt.Sprint("chain", i)
+		add("request", fmt.Sprintf(`{"id":"%sa","type":"question"}`, prefix))
+		add("request", fmt.Sprintf(`{"id":"%sb","replaces":"%[1]sa","type":"question"}`, prefix))
+		add("request", fmt.Sprintf(`{"id":"%sc","replaces":"%[1]sb","type":"question"}`, prefix))
+		want(ActivityAttention, false, false)
+		add("resolved", fmt.Sprintf(`{"id":"%s%s"}`, prefix, answered))
+		want(ActivityWorking, true, false)
+	}
 	add("status", `{"state":"working","stalled":true}`)
 	want(ActivityWorking, true, true)
 	add("status", `{"state":"idle","error":"model error"}`)

@@ -255,6 +255,10 @@ try {
   seed("append", e, [["tool_call", { id: "tc", replaces: "ta" }], say("after", "Tools merged")]);
   await shows("Tools merged");
   check("a merged tool row stays expanded and focused", await view.locator(".tool").evaluateAll((n) => n.length === 1 && n[0].open && n[0].contains(document.activeElement) && n[0].closest(".cluster").open));
+  await view.locator(".cluster > summary").click();
+  seed("append", e, [say("later", "Still collapsed")]);
+  await shows("Still collapsed");
+  check("a collapsed merged cluster stays closed", await view.locator(".cluster").evaluate((n) => !n.open));
 
   step("Lunar's runs cannot be read");
   seed("append", e, [["status", { state: "working" }]]);

@@ -390,10 +390,12 @@ function conversation(card, run) {
       summary.addEventListener("click", () => {
         // The click toggles after this handler.
         const opening = !node.open;
-        for (const tool of node.lastChild.children) openClusters[opening ? "add" : "delete"](tool.dataset.tool);
+        for (const key of node.toolKeys) openClusters[opening ? "add" : "delete"](key);
       });
     }
     taken.add(node);
+    // Every id its calls have gone by, so that collapsing forgets them all.
+    node.toolKeys = block.tools.flatMap((tool) => tool.keys);
     const failed = block.tools.filter((tool) => tool.error).length;
     const running = block.tools.filter((tool) => !tool.done).length;
     setText(node.firstChild, [

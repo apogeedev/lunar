@@ -21,9 +21,9 @@ import (
 //	resolved    {id, outcome?, answers?: [{selected: [label], text}], error?}
 //	status      {state: "working"|"idle", stalled?, error?}
 //
-// A request is outstanding until a resolved event names it, by its id or by the
-// temporary one it replaced. "stalled" is only
-// ever what the runtime itself reported.
+// A request is outstanding until a resolved event names it, by its id or any
+// other linked to it through "replaces". "stalled" is only ever what the runtime
+// itself reported.
 const (
 	EventStatus   = "status"
 	EventRequest  = "request"
@@ -55,12 +55,18 @@ func (m *Manager) Activity(ctx context.Context, run Run) (Activity, error) {
 		return Activity{State: ActivityDisconnected}, nil
 	}
 	var pending bool
-	err := m.store.db.QueryRowContext(ctx, `SELECT EXISTS(
-		SELECT 1 FROM events q WHERE q.run_id = ?1 AND q.kind = ?2 AND NOT EXISTS(
-			SELECT 1 FROM events r WHERE r.run_id = ?1 AND (
-				(r.kind = ?3 AND json_extract(r.payload, '$.id') IN
-					(json_extract(q.payload, '$.id'), json_extract(q.payload, '$.replaces'))) OR
-				(r.kind = ?2 AND json_extract(r.payload, '$.replaces') = json_extract(q.payload, '$.id')))))`,
+	// "settled" is every id answered, spread along replacements in both
+	// directions, however long the chain.
+	err := m.store.db.QueryRowContext(ctx, `WITH RECURSIVE
+		pair(a, b) AS MATERIALIZED (
+			SELECT json_extract(payload, '$.id'), json_extract(payload, '$.replaces') FROM events
+			WHERE run_id = ?1 AND kind = ?2 AND json_extract(payload, '$.replaces') IS NOT NULL),
+		link(a, b) AS MATERIALIZED (SELECT a, b FROM pair UNION ALL SELECT b, a FROM pair),
+		settled(id) AS (
+			SELECT json_extract(payload, '$.id') FROM events WHERE run_id = ?1 AND kind = ?3
+			UNION SELECT link.b FROM settled JOIN link ON link.a = settled.id)
+		SELECT EXISTS(SELECT 1 FROM events q WHERE q.run_id = ?1 AND q.kind = ?2
+			AND NOT EXISTS(SELECT 1 FROM settled WHERE settled.id = json_extract(q.payload, '$.id')))`,
 		run.ID, EventRequest, EventResolved).Scan(&pending)
 	if err != nil {
 		return Activity{}, fmt.Errorf("read activity: %w", err)
