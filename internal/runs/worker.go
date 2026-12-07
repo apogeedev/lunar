@@ -57,19 +57,29 @@ func (m *Manager) fence(id string) (worker, error) {
 	} else if !errors.Is(err, fs.ErrExist) {
 		return worker{}, fmt.Errorf("fence run: %w", err)
 	}
-	claim, err := os.ReadFile(path)
+	w, _, err := m.claim(id)
+	return w, err
+}
+
+// claim reads the run's claim without settling it: claimed is false while the
+// run's worker may still start. A fenced run has no worker.
+func (m *Manager) claim(id string) (w worker, claimed bool, err error) {
+	claim, err := os.ReadFile(filepath.Join(m.claims, id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return worker{}, false, nil
+	}
 	if err != nil {
-		return worker{}, fmt.Errorf("read run claim: %w", err)
+		return worker{}, false, fmt.Errorf("read run claim: %w", err)
 	}
 	if string(claim) == fenced {
-		return worker{}, nil
+		return worker{}, true, nil
 	}
 	pid, started, _ := strings.Cut(string(claim), "\n")
 	n, err := strconv.Atoi(pid)
 	if started = strings.TrimSpace(started); err != nil || n <= 1 || started == "" {
-		return worker{}, fmt.Errorf("unrecognized run claim %q", claim)
+		return worker{}, false, fmt.Errorf("unrecognized run claim %q", claim)
 	}
-	return worker{n, started}, nil
+	return worker{n, started}, true, nil
 }
 
 // alive reports whether the worker, or anything left in its process group, may

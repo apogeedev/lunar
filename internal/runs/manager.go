@@ -183,7 +183,8 @@ func privateDir(dir string) error {
 	return nil
 }
 
-// Reconcile compares every live run with tmux: a matching session is adopted, a
+// Reconcile compares every live run with tmux: a matching session is adopted (a
+// reserved run's only if its pane is the process that claimed the run), a
 // missing pane ends its run once its worker is gone too, and an unclear answer
 // only marks the run disconnected.
 func (m *Manager) Reconcile(ctx context.Context) error {
@@ -222,14 +223,14 @@ func (m *Manager) lister(ctx context.Context) func(string) ([]paneRow, error) {
 	}
 }
 
-// find returns run's pane among rows. With a recorded identity every part of it
-// must match; without one, the ownership marker does.
+// find returns run's recorded pane among rows: the ownership marker and every
+// part of the identity must match.
 func find(run Run, rows []paneRow) (paneRow, bool) {
 	for _, row := range rows {
 		if row.owner != run.ID {
 			continue
 		}
-		if p := run.Pane; p.PaneID == "" || row.ServerPID == p.ServerPID && row.SessionID == p.SessionID &&
+		if p := run.Pane; row.ServerPID == p.ServerPID && row.SessionID == p.SessionID &&
 			row.PaneID == p.PaneID && row.PanePID == p.PanePID {
 			return row, true
 		}
@@ -244,6 +245,9 @@ const (
 	unclear sight = iota
 	present
 	gone
+	// unclaimed is a reservation's marked pane that cannot be identified yet,
+	// because no process has claimed the run.
+	unclaimed
 )
 
 // observe looks for run's pane. A dead one is removed and counts as gone.
@@ -251,6 +255,9 @@ func (m *Manager) observe(ctx context.Context, run Run, list func(string) ([]pan
 	rows, err := list(run.Socket)
 	if err != nil {
 		return unclear, Pane{}
+	}
+	if run.Pane.PaneID == "" {
+		return m.observeReserved(ctx, run, rows)
 	}
 	row, found := find(run, rows)
 	switch {
@@ -272,6 +279,48 @@ func (m *Manager) observe(ctx context.Context, run Run, list func(string) ([]pan
 	return gone, Pane{}
 }
 
+// observeReserved looks for the pane of a run without a recorded identity. The
+// marker is not enough: it stays when a pane is respawned with another process.
+// Only the process that claimed the run is adopted; any other is left alone.
+func (m *Manager) observeReserved(ctx context.Context, run Run, rows []paneRow) (sight, Pane) {
+	var live, dead []paneRow
+	for _, row := range rows {
+		switch {
+		case row.owner != run.ID:
+		case row.dead:
+			dead = append(dead, row)
+		default:
+			live = append(live, row)
+		}
+	}
+	if len(live) == 0 {
+		if len(dead) > 0 && m.tmux.kill(ctx, run.Socket, run.ID, dead[0].PaneID) != nil {
+			return unclear, Pane{}
+		}
+		return gone, Pane{}
+	}
+	w, claimed, err := m.claim(run.ID)
+	if err != nil {
+		return unclear, Pane{}
+	}
+	if !claimed {
+		return unclaimed, Pane{}
+	}
+	for _, row := range live {
+		if row.PanePID != w.pid {
+			continue
+		}
+		started, err := processStarted(ctx, row.PanePID)
+		if err != nil {
+			return unclear, Pane{}
+		}
+		if started == w.started {
+			return present, row.Pane
+		}
+	}
+	return gone, Pane{}
+}
+
 // check brings one live run up to date. Only a store failure is an error.
 func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneRow, error)) error {
 	seen, pane := m.observe(ctx, run, list)
@@ -283,7 +332,7 @@ func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneR
 			return m.store.setDisconnected(ctx, run.ID, true)
 		}
 		return m.store.attach(ctx, run.ID, pane)
-	case seen == present:
+	case seen == present || seen == unclaimed:
 		return m.store.setDisconnected(ctx, run.ID, false)
 	case seen == unclear && run.State != Reserved:
 		return m.store.setDisconnected(ctx, run.ID, true)
@@ -321,18 +370,20 @@ func (m *Manager) End(ctx context.Context, id string) (Run, error) {
 		if run, err = m.store.run(ctx, id); err != nil || !run.Live() {
 			return err
 		}
-		switch seen, _ := m.observe(ctx, run, m.lister(ctx)); seen {
+		// An unclaimed pane is left alone: fencing below keeps it from becoming
+		// this run's worker.
+		switch seen, pane := m.observe(ctx, run, m.lister(ctx)); seen {
 		case unclear:
 			return ErrUncertain
 		case present:
-			if err := m.tmux.kill(ctx, run.Socket, run.ID, run.Pane.PaneID); err != nil {
+			if err := m.tmux.kill(ctx, run.Socket, run.ID, pane.PaneID); err != nil {
 				return err
 			}
 			rows, err := m.tmux.panes(ctx, run.Socket)
 			if err != nil {
 				return err
 			}
-			if _, found := find(run, rows); found {
+			if slices.ContainsFunc(rows, func(r paneRow) bool { return r.owner == run.ID && r.PaneID == pane.PaneID }) {
 				return fmt.Errorf("session survived: %w", ErrUncertain)
 			}
 		}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -412,6 +413,107 @@ func TestRespawnedPaneIsNotAdopted(t *testing.T) {
 	f.settle(run.ID, Ended)
 	if f.sessions() != 1 {
 		t.Fatal("another process was killed")
+	}
+}
+
+// launchUnrecorded leaves a run as a crash after the create does: its worker
+// has claimed it, but no pane identity is saved.
+func (f *fixture) launchUnrecorded(card string, c Command) (Run, Pane) {
+	f.t.Helper()
+	if err := privateDir(f.opts.SocketDir); err != nil {
+		f.t.Fatal(err)
+	}
+	run, _, err := f.m.store.reserve(context.Background(), f.spec(card), "", f.m.socket)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	pane, err := f.m.launch(context.Background(), run, c)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.eventually("the worker to claim", func() bool {
+		_, claimed, err := f.m.claim(run.ID)
+		return claimed && err == nil
+	})
+	return run, pane
+}
+
+// respawn replaces a pane's process, keeping its marker and IDs.
+func (f *fixture) respawn(paneID string) int {
+	f.t.Helper()
+	f.tmux("respawn-pane", "-k", "-t", paneID, "/bin/sleep 61")
+	pid, err := strconv.Atoi(f.tmux("display-message", "-p", "-t", paneID, "#{pane_pid}"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return pid
+}
+
+func TestRespawnedUnrecordedPaneIsNotAdopted(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run, pane := f.launchUnrecorded("card", command(sleeper))
+	other := f.respawn(pane.PaneID)
+	f.open()
+	if got := f.settle(run.ID, Ended); got.EndReason != SpawnFailed || got.Pane.PanePID != 0 {
+		t.Fatalf("got %+v", got)
+	}
+	if _, err := f.m.End(ctx, run.ID); err != nil || !running(other) {
+		t.Fatal("the replacement was touched", err)
+	}
+}
+
+// While the original worker survives the respawn it holds the card, and ending
+// the run terminates it and not the replacement.
+func TestRespawnedUnrecordedPaneLeavesWorkerHoldingCard(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run, pane := f.launchUnrecorded("card",
+		Command{Argv: []string{"/bin/sh", "-c", `trap '' HUP TERM; exec /bin/sleep 60`}})
+	f.eventually("the worker to ignore signals", func() bool {
+		out, _ := exec.Command("ps", "-o", "command=", "-p", strconv.Itoa(pane.PanePID)).Output()
+		return strings.TrimSpace(string(out)) == "/bin/sleep 60"
+	})
+	other := f.respawn(pane.PaneID)
+	f.open()
+	got, err := f.m.Start(ctx, f.spec("card"), "", sleeper)
+	if !errors.Is(err, ErrCardBusy) || got.ID != run.ID || got.State != Reserved || !got.Disconnected {
+		t.Fatalf("second start = %+v, %v", got, err)
+	}
+	if got, err = f.m.End(ctx, run.ID); err != nil || got.State != Ended {
+		t.Fatalf("end = %+v, %v", got, err)
+	}
+	f.eventually("the worker to be reaped", func() bool { return !running(pane.PanePID) })
+	if !running(other) {
+		t.Fatal("the replacement was killed")
+	}
+}
+
+// A marked pane is not adopted before a process claims the run. It keeps the
+// card until then, and ending the run fences it without touching the pane.
+func TestUnclaimedPaneWaits(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	if err := privateDir(f.opts.SocketDir); err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := f.m.store.reserve(ctx, f.spec("card"), "", f.m.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane, err := f.m.tmux.spawn(ctx, f.m.socket, run.ID, f.cwd, nil, []string{"/bin/sleep", "60"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.m.Start(ctx, f.spec("card"), "", sleeper)
+	if !errors.Is(err, ErrCardBusy) || got.ID != run.ID || got.State != Reserved || got.Disconnected {
+		t.Fatalf("second start = %+v, %v", got, err)
+	}
+	if got, err = f.m.End(ctx, run.ID); err != nil || got.State != Ended || !running(pane.PanePID) {
+		t.Fatalf("end = %+v, %v", got, err)
+	}
+	if w, claimed, err := f.m.claim(run.ID); !claimed || w.pid != 0 || err != nil {
+		t.Fatal("not fenced", w, claimed, err)
 	}
 }
 
