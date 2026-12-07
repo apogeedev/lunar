@@ -23,6 +23,80 @@ func TestSolidBlanksFaintText(t *testing.T) {
 	}
 }
 
+func TestPairedGeneration(t *testing.T) {
+	if _, legacy, err := pairedGeneration("", ""); err != nil || !legacy {
+		t.Fatalf("older tmux: legacy=%v err=%v", legacy, err)
+	}
+	if _, _, err := pairedGeneration("", "12"); !errors.Is(err, ErrGenerationUnavailable) {
+		t.Fatalf("partial format read: %v", err)
+	}
+	if _, _, err := pairedGeneration("12", "13"); !errors.Is(err, ErrNotSent) {
+		t.Fatalf("redraw: %v", err)
+	}
+}
+
+func TestSolidWithoutPaneOutputGeneration(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	script := "stty -echo; printf '\\033[1;1H\\033[2mhint\\033[0m'; read x; " +
+		"printf '\\033[1;1H\\033[0mhint'; read y; sleep 60"
+	run, err := f.m.Start(ctx, f.spec("c"), "", func(Run) (Command, error) {
+		return Command{Argv: []string{"/bin/sh", "-c", script}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	term, err := f.m.Terminal(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.m.Terminal(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		frame, err := term.Frame(ctx)
+		if err == nil && strings.Contains(frame, "hint") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no initial frame: ", frame, err)
+		}
+	}
+	// Simulate tmux 3.2-3.7, where unknown formats expand to empty strings.
+	wrapper := filepath.Join(t.TempDir(), "tmux")
+	body := "#!/bin/sh\nif [ \"$6\" = source-file ]; then\n" +
+		"  sed 's/pane_output_generation/lunar_unknown_generation/g' | " + quoted(f.opts.Tmux) + " \"$@\"\n" +
+		"else\n  exec " + quoted(f.opts.Tmux) + " \"$@\"\nfi\n"
+	if err := os.WriteFile(wrapper, []byte(body), 0700); err != nil {
+		t.Fatal(err)
+	}
+	term.tmux.bin = wrapper
+	got, err := term.Solid(ctx)
+	if err != nil || strings.Contains(got, "hint") || term.generation != "" || term.styled == "" {
+		t.Fatalf("legacy solid: %q, generation=%q, err=%v", got, term.generation, err)
+	}
+	if err := term.Paste(ctx, "safe input"); err != nil {
+		t.Fatalf("legacy paste on unchanged pane: %v", err)
+	}
+	if err := other.Keys(ctx, "Enter"); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if frame, err := other.Frame(ctx); err == nil && strings.Contains(frame, "hint") {
+			if styled, err := other.Solid(ctx); err == nil && strings.Contains(styled, "hint") {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no style replacement")
+		}
+	}
+	if err := term.Paste(ctx, "DO-NOT-APPEND"); !errors.Is(err, ErrNotSent) {
+		t.Fatalf("paste reached replaced style: %v", err)
+	}
+}
+
 func TestSolidDescribesOnlyTheLastFrame(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

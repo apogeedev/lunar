@@ -15,14 +15,19 @@ import (
 // ErrNotSent means nothing was written: the run has no live pane of its own.
 var ErrNotSent = errors.New("nothing was written to the pane")
 
+// ErrGenerationUnavailable identifies a partial pane-output-generation read.
+// A pair of empty values instead means an older tmux, which uses the fallback.
+var ErrGenerationUnavailable = errors.New("pane output generation unavailable")
+
 // Terminal reads and writes the pane of one run. Every operation is checked by
 // the tmux server, in one step with doing it, against the recorded identity of
 // the pane and its process, so nothing reaches a reused pane or whatever follows
 // the worker once it has exited.
 //
 // Once Frame has been called, Keys and Paste check the last visible rows before
-// writing. After Solid, they also require the same pane output generation, so
-// a redraw with the same text but different styling cannot pass the guard.
+// writing. After Solid, tmux 3.8+ also requires the same pane output generation.
+// Older tmux versions recheck styling before the row guard; a redraw between
+// those two checks can still change styling without changing the rows.
 // The final checks and write run in tmux without an asynchronous shell command.
 // A Terminal is not safe for concurrent use.
 type Terminal struct {
@@ -37,6 +42,8 @@ type Terminal struct {
 	// generation is the pane output generation at the styled capture inspected
 	// by Solid. A subsequent redraw invalidates the observation.
 	generation string
+	// styled is the captured pane on tmux versions without output generation.
+	styled string
 }
 
 // Terminal returns the pane of a live run.
@@ -151,7 +158,7 @@ func (t *Terminal) Frame(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("unrecognized capture: %w", ErrUncertain)
 	}
 	t.screen, t.height = strings.TrimSuffix(screen, "\n"), height
-	t.generation = ""
+	t.generation, t.styled = "", ""
 	return frame, nil
 }
 
@@ -163,6 +170,17 @@ func (t *Terminal) write(ctx context.Context, command string) error {
 		_, err := t.run(ctx, "", "if-shell", "-F", "-t", t.pane.PaneID, t.owned(),
 			command+" ; display-message -p "+done)
 		return err
+	}
+	if t.styled != "" {
+		// Older tmux cannot compare style in the final server-side format. This
+		// catches changes before this read, but cannot close the following gap.
+		current, err := t.unchanged(ctx, "capture-pane -p -e -J -t "+t.pane.PaneID)
+		if err != nil {
+			return err
+		}
+		if current != t.styled {
+			return ErrNotSent
+		}
 	}
 	_, err := t.unchanged(ctx, command)
 	return err
@@ -222,11 +240,35 @@ func (t *Terminal) Solid(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("pane output generation unavailable: %w", ErrUncertain)
 	}
 	styled, after, ok := strings.Cut(rest, name+"\n")
-	if !ok || strings.TrimSpace(before) == "" || strings.TrimSpace(before) != strings.TrimSpace(after) {
-		return "", fmt.Errorf("pane changed during styled capture: %w", ErrNotSent)
+	if !ok {
+		return "", fmt.Errorf("unrecognized styled capture: %w", ErrUncertain)
 	}
-	t.generation = strings.TrimSpace(after)
+	generation, legacy, err := pairedGeneration(before, after)
+	if err != nil {
+		return "", err
+	}
+	if legacy {
+		// pane_output_generation was introduced in tmux 3.8. Retain the
+		// styled frame so older versions can make a best-effort prewrite check.
+		t.generation, t.styled = "", styled
+		return solid(styled), nil
+	}
+	t.generation, t.styled = generation, ""
 	return solid(styled), nil
+}
+
+func pairedGeneration(before, after string) (string, bool, error) {
+	before, after = strings.TrimSpace(before), strings.TrimSpace(after)
+	if before == "" && after == "" {
+		return "", true, nil
+	}
+	if before == "" || after == "" {
+		return "", false, ErrGenerationUnavailable
+	}
+	if before != after {
+		return "", false, fmt.Errorf("pane changed during styled capture: %w", ErrNotSent)
+	}
+	return after, false, nil
 }
 
 // sequence is an escape sequence of capture-pane -e; its first group holds the
