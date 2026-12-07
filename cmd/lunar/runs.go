@@ -39,9 +39,16 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, cont
 		writeJSON(w, http.StatusOK, map[string]any{"runs": out})
 	}))
 	// The card's latest run, for reading its record after it has ended; null if
-	// it never had one.
+	// it never had one. With ?key=, the run that launch key made instead, so a
+	// page that lost a launch's response can learn what became of it.
 	mux.HandleFunc("GET /api/cards/{id}/run", app.guarded(func(w http.ResponseWriter, r *http.Request) {
-		run, err := agents.Latest(r.Context(), r.PathValue("id"))
+		var run runs.Run
+		var err error
+		if key := r.URL.Query().Get("key"); key != "" {
+			run, err = agents.ByKey(r.Context(), r.PathValue("id"), key)
+		} else {
+			run, err = agents.Latest(r.Context(), r.PathValue("id"))
+		}
 		if errors.Is(err, runs.ErrNotFound) {
 			writeJSON(w, http.StatusOK, nil)
 			return

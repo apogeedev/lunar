@@ -71,6 +71,12 @@ export async function loadLatestRun(card) {
   return (await session(`/api/cards/${encodeURIComponent(card)}/run`, { signal: AbortSignal.timeout(10000) })).json();
 }
 
+// The run a launch key made on a card, or null if Lunar has none.
+export async function loadRunByKey(card, key) {
+  const path = `/api/cards/${encodeURIComponent(card)}/run?${new URLSearchParams({ key })}`;
+  return (await session(path, { signal: AbortSignal.timeout(10000) })).json();
+}
+
 // Starts a run on a card. `body` is { key, folderId, runtime, model, effort,
 // prompt }; repeating a key returns the run it first made.
 export async function launchRun(card, body) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createMemory, isBlank, modelGroups, select, settle } from "../../cmd/lunar/web/launch-model.js";
+import { createMemory, edit, follow, isBlank, modelGroups, select, settle, submit } from "../../cmd/lunar/web/launch-model.js";
 
 const row = (id, models, extra = {}) => ({
   id, name: id, install: { state: "installed" }, version: { state: "supported" }, auth: { state: "signed_in" },
@@ -72,7 +72,7 @@ test("drafts are kept apart by card and instance, and bad JSON is ignored", () =
 
 test("unavailable storage keeps values for the page", () => {
   const memory = createMemory(() => { throw new Error("denied"); }, "i");
-  memory.saveDraft("x", { text: "kept", sent: { run: "r", text: "kept" } });
+  memory.saveDraft("x", { text: "kept", pending: [{ key: "k", run: "r" }] });
   memory.savePrefs({ folderId: 1, runtime: "codex", models: {} });
   assert.equal(memory.draft("x").text, "kept");
   assert.equal(memory.prefs().runtime, "codex");
@@ -81,16 +81,31 @@ test("unavailable storage keeps values for the page", () => {
   assert.equal(memory.draft("x").text, "");
 });
 
-test("only the delivered prompt is cleared", () => {
-  const draft = { text: "go", sent: { run: "r", text: "go" } };
-  const view = (kickoff, state = "ready", id = "r") => ({ run: { id, state }, kickoff: { state: kickoff } });
-  assert.equal(settle(draft, view("delivered")), null);
-  assert.deepEqual(settle({ ...draft, text: "go on" }, view("delivered")), { text: "go on" });
-  for (const waiting of ["queued", "sending", "unknown"]) assert.equal(settle(draft, view(waiting)), draft);
-  assert.equal(settle(draft, view("sending", "ended")), draft);
-  assert.deepEqual(settle(draft, view("unknown", "ended")), { text: "go" });
-  assert.deepEqual(settle(draft, view("cancelled")), { text: "go" });
-  assert.equal(settle(draft, view("delivered", "ready", "other")), draft);
+const view = (kickoff, state = "ready") => ({ run: { id: "r", state }, kickoff: { state: kickoff } });
+const submitted = (text = "go") => submit(edit({ text: "" }, text, "1"), { key: "k", signature: "s", prompt: text });
+
+test("only the delivered revision is cleared", () => {
+  const draft = follow(submitted(), "k", "r");
+  assert.deepEqual(settle(draft, "k", view("delivered")), { text: "", rev: "1", pending: [] });
+  assert.equal(settle(edit(draft, "go on", "2"), "k", view("delivered")).text, "go on");
+  // Typed again, even alike, it is a new unsent prompt.
+  assert.equal(settle(edit(draft, "go", "3"), "k", view("delivered")).text, "go");
+  assert.equal(settle(draft, "other", view("delivered")), draft);
+});
+
+test("a submission keeps another tab's newer text", () => {
+  const draft = submit(edit({ text: "" }, "newer", "2"), { key: "k", signature: "s", prompt: "older" });
+  assert.equal(draft.text, "newer");
+  assert.equal(settle(draft, "k", view("delivered")).text, "newer");
+});
+
+test("a submission is followed until its delivery is known", () => {
+  const draft = submitted();
+  for (const waiting of ["queued", "sending", "unknown"]) assert.equal(settle(draft, "k", view(waiting)), draft);
+  assert.equal(settle(draft, "k", view("sending", "ended")), draft);
+  for (const failed of [view("unknown", "ended"), view("cancelled")]) {
+    assert.deepEqual(settle(draft, "k", failed), { text: "go", rev: "1", pending: [] });
+  }
 });
 
 test("blankness matches the server", () => {

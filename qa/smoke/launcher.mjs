@@ -52,6 +52,9 @@ try {
   const doneCard = await card("Done card", "done");
   const failCard = await card("Failing card", "in_review");
   const trustCard = await card("Trust card", "in_progress");
+  const tabsCard = await card("Two tabs card");
+  const lostCard = await card("Lost response card");
+  const retryCard = await card("Retried card");
 
   browser = await chromium.launch({ executablePath: findChrome() });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -161,6 +164,82 @@ try {
   await start.click();
   await conversation.waitFor();
   check("a second try starts a new run", await until(() => turns().includes("Keep me")));
+
+  const sent = (text) => turns().filter((t) => t === text).length;
+  const delivered = (id) => until(async () => {
+    const run = await runOf(id);
+    return run && (await api(`/api/runs/${run.id}/interaction`)).kickoff?.state === "delivered";
+  });
+  const endRun = async (id) => {
+    await api(`/api/runs/${(await runOf(id)).id}/end`, {});
+    await page.getByRole("link", { name: "Overview" }).click();
+    await until(async () => (await page.locator(`.rail-item[data-run="${(await runOf(id)).id}"]`).count()) === 0);
+  };
+  const settled = (id) => until(() => page.evaluate((id) => !Object.entries(localStorage)
+    .some(([k, v]) => k.startsWith("lunar.draft.") && k.endsWith(id) && JSON.parse(v).pending?.length), id));
+
+  step("A newer draft in another tab");
+  await launcherFor(tabsCard, "Refine");
+  const other = await context.newPage();
+  other.on("pageerror", (e) => errors.push(String(e)));
+  await other.goto(server.url);
+  await other.locator(`.card-open[data-id="${tabsCard}"]`).click();
+  await other.locator("dialog").getByRole("button", { name: "Refine" }).click();
+  await until(() => other.locator("#launch-prompt").isEditable());
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const launches = `**/api/cards/${tabsCard}/run`;
+  await page.route(launches, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  await prompt.fill("Submitted words");
+  await start.click();
+  check("the held launch is delivered", await delivered(tabsCard));
+  await other.locator("#launch-prompt").fill("New unsent words");
+  release();
+  await conversation.waitFor();
+  await page.unroute(launches);
+  await other.keyboard.press("Escape");
+  await other.close();
+  check("the submission is settled", await settled(tabsCard));
+  await endRun(tabsCard);
+  await launcherFor(tabsCard, "Refine");
+  check("the newer text survives", (await value("#launch-prompt")) === "New unsent words");
+  await page.keyboard.press("Escape");
+
+  // The launch reaches Lunar, but the page never hears back.
+  const lose = async (id, text) => {
+    const url = `**/api/cards/${id}/run`;
+    await page.route(url, async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      await route.fetch();
+      await route.abort();
+    });
+    await launcherFor(id, "Refine");
+    await prompt.fill(text);
+    await start.click();
+    await until(async () => (await launcher.locator(".notice").textContent()).includes("Couldn’t confirm"));
+    await page.unroute(url);
+    check("the launch is delivered all the same", await delivered(id));
+  };
+
+  step("A lost response");
+  await lose(lostCard, "Lost once");
+  await page.keyboard.press("Escape");
+  await endRun(lostCard);
+  await launcherFor(lostCard, "Refine");
+  check("a fresh launcher is blank", (await value("#launch-prompt")) === "");
+  check("with one kickoff", sent("Lost once") === 1);
+  await page.keyboard.press("Escape");
+  await lose(retryCard, "Retried once");
+  await api(`/api/runs/${(await runOf(retryCard)).id}/end`, {});
+  check("the open launcher's attempt is settled", await settled(retryCard));
+  await start.click();
+  await conversation.waitFor();
+  check("a retry opens the run that got the prompt", sent("Retried once") === 1);
 
   step("Folder trust");
   scenario("claude", "trust");

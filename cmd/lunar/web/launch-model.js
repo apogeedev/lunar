@@ -46,17 +46,24 @@ export function createMemory(storage, instance) {
     };
   }
 
-  // { text, attempt?: { key, signature }, sent?: { run, text } }
+  // { text, rev?, pending?: [{ key, signature, rev, run? }] }
+  // `rev` names one edit of the text. `pending` are the submissions whose
+  // delivery is not yet known, from this tab or another.
   function draft(card) {
     const saved = read(draftPrefix + card);
     return saved && typeof saved.text === "string" ? saved : { text: "" };
   }
 
   function saveDraft(card, value) {
-    write(draftPrefix + card, value && (value.text || value.sent || value.attempt) ? value : null);
+    write(draftPrefix + card, value && (value.text || value.pending?.length) ? value : null);
   }
 
-  // The cards whose submitted prompt is not yet known to be delivered.
+  // Applies a change to the draft as it is now, not as it was before a wait.
+  function update(card, change) {
+    saveDraft(card, change(draft(card)));
+  }
+
+  // The cards with a submission not yet known to be delivered.
   function pending() {
     const keys = new Set(unsaved.keys());
     try {
@@ -67,23 +74,52 @@ export function createMemory(storage, instance) {
     }
     return [...keys].filter((key) => key?.startsWith(draftPrefix))
       .map((key) => key.slice(draftPrefix.length))
-      .filter((card) => draft(card).sent?.run);
+      .filter((card) => draft(card).pending?.length);
   }
 
-  return { prefs, savePrefs: (value) => write(prefsKey, value), draft, saveDraft, pending };
+  return { prefs, savePrefs: (value) => write(prefsKey, value), draft, saveDraft, update, pending };
 }
 
-// What a draft becomes given its run's interaction. Only the submitted text is
-// ever cleared, and only once it is known to be delivered. Null means no draft.
-export function settle(draft, view) {
-  const sent = draft.sent;
-  if (!sent || view.run.id !== sent.run) return draft;
+// A draft's text and what was submitted from it are changed separately, so that
+// a submission or its outcome never writes over newer text.
+export const edit = (draft, text, rev) => ({ ...draft, text, rev });
+
+const without = (draft, key) => (draft.pending ?? []).filter((entry) => entry.key !== key);
+
+// Records a submission before it is sent. It stands for the draft's current
+// revision only if that is what was sent: another tab may hold newer text.
+export function submit(draft, { key, signature, prompt }) {
+  const rev = draft.text === prompt ? draft.rev ?? "" : null;
+  return { ...draft, pending: [...without(draft, key), { key, signature, rev }] };
+}
+
+// Notes the run a submission made.
+export const follow = (draft, key, run) => ({
+  ...draft, pending: (draft.pending ?? []).map((entry) => entry.key === key ? { ...entry, run } : entry),
+});
+
+// Forgets a submission that is known not to need following; the text stays.
+export const drop = (draft, key) => ({ ...draft, pending: without(draft, key) });
+
+// Whether a run's first prompt arrived: "delivered", "failed", or "waiting"
+// while that may still change.
+export function outcome(view) {
   const state = view.kickoff?.state;
-  const { sent: _, ...rest } = draft;
-  if (state === "delivered") return draft.text === sent.text ? null : rest;
+  if (state === "delivered") return "delivered";
   // A run that has ended may still be reading its last records while sending.
-  if (state === "cancelled" || (view.run.state === "ended" && state !== "sending")) return rest;
-  return draft;
+  if (state === "cancelled" || (view.run.state === "ended" && state !== "sending")) return "failed";
+  return "waiting";
+}
+
+// What a draft becomes given the interaction of a submission's run. Only the
+// revision the worker received is ever cleared.
+export function settle(draft, key, view) {
+  const entry = draft.pending?.find((e) => e.key === key);
+  const result = outcome(view);
+  if (!entry || result === "waiting") return draft;
+  const next = drop(draft, key);
+  if (result === "delivered" && entry.rev === (draft.rev ?? "")) next.text = "";
+  return next;
 }
 
 // The models a runtime row offers, in its order and grouped by provider. All of

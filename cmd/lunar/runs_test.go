@@ -53,7 +53,7 @@ func TestRunAPI(t *testing.T) {
 	do("GET", "/api/runs", "token", http.StatusOK, `{"runs":[]}`)
 	do("GET", "/api/cards/c/run", "token", http.StatusOK, "null")
 
-	run, err := agents.Start(ctx, runs.Spec{CardID: "c", Cwd: t.TempDir(), Runtime: "fixture"}, "",
+	run, err := agents.Start(ctx, runs.Spec{CardID: "c", Cwd: t.TempDir(), Runtime: "fixture"}, "launch-key",
 		func(runs.Run) (runs.Command, error) { return runs.Command{Argv: []string{"/bin/sleep", "60"}}, nil })
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +67,9 @@ func TestRunAPI(t *testing.T) {
 	}
 	do("POST", "/api/runs/"+run.ID+"/end", "", http.StatusForbidden, "no_session")
 	do("GET", "/api/runs", "token", http.StatusOK, `"id":"`+run.ID+`"`)
+	do("GET", "/api/cards/c/run?key=launch-key", "token", http.StatusOK, `"id":"`+run.ID+`"`)
+	do("GET", "/api/cards/c/run?key=other", "token", http.StatusOK, "null")
+	do("GET", "/api/cards/other/run?key=launch-key", "token", http.StatusOK, "null")
 	do("GET", "/api/runs", "token", http.StatusOK, `"activity":"starting"`)
 	do("GET", "/api/runs/"+run.ID+"/events?after=0", "token", http.StatusOK, `"payload":{"t":1}`)
 	do("GET", "/api/runs/"+run.ID+"/events?after=1", "token", http.StatusOK, `{"events":[]}`)

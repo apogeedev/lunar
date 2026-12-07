@@ -1,8 +1,8 @@
 // The prompt-first launcher of a card, and the care of its unsent prompt.
-import { launchRun, loadInteraction } from "./adapter.js";
+import { launchRun, loadInteraction, loadRunByKey } from "./adapter.js";
 import { button, el } from "./dom.js";
 import { PICK_ERRORS } from "./folders.js";
-import { createMemory, isBlank, select, settle } from "./launch-model.js";
+import { createMemory, drop, edit, follow, isBlank, outcome, select, settle, submit } from "./launch-model.js";
 
 const SETTLE_MS = 2000;
 const MODES = {
@@ -26,22 +26,30 @@ function memoryOf(instance) {
   return memories.get(instance);
 }
 
-// Brings a card's draft up to date with the delivery of what it submitted.
-async function settleDraft(memory, card) {
-  const sent = memory.draft(card).sent;
-  if (!sent) return;
-  let view;
+// A run's interaction. One that Lunar does not know will never report.
+async function readOutcome(run) {
   try {
-    view = await loadInteraction(sent.run);
+    return await loadInteraction(run);
   } catch (error) {
-    // A run that Lunar does not know will never report; the prompt stays.
-    if (error.code !== "run_not_found") return console.warn(error);
-    view = { run: { id: sent.run, state: "ended" } };
+    if (error.code !== "run_not_found") throw error;
+    return { run: { id: run, state: "ended" } };
   }
-  // Read again: the prompt may have been edited while waiting.
-  const draft = memory.draft(card);
-  const next = settle(draft, view);
-  if (next !== draft) memory.saveDraft(card, next);
+}
+
+// Brings a card's draft up to date with the delivery of what was submitted from
+// it. A submission whose response was lost is found again by its key; until
+// Lunar has a run for it, it is kept so that a retry repeats the key.
+async function settleDraft(memory, card) {
+  for (const { key, run } of memory.draft(card).pending ?? []) {
+    try {
+      const id = run ?? (await loadRunByKey(card, key))?.id;
+      if (!id) continue;
+      const view = await readOutcome(id);
+      memory.update(card, (draft) => settle(draft, key, view));
+    } catch (error) {
+      console.warn(error);
+    }
+  }
 }
 
 // Clears delivered prompts even when no launcher or conversation shows them.
@@ -77,6 +85,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   let picking = false;
   let started = false;
   let busyRun = null;
+  let uncertain = null; // { key, signature } of a launch this dialog lost track of
 
   const label = (id, text) => el("label", { for: id }, text);
   const folder = el("select", { id: "launch-folder" });
@@ -246,8 +255,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     chooseModel({ model: chosen.model, effort: effort.value });
   });
   prompt.addEventListener("input", () => {
-    const { text: _, ...rest } = memory.draft(card.id);
-    memory.saveDraft(card.id, { ...rest, text: prompt.value });
+    memory.update(card.id, (draft) => edit(draft, prompt.value, crypto.randomUUID()));
     start.disabled = !ready();
   });
 
@@ -280,11 +288,13 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       effort: chosen.effort, prompt: prompt.value,
     };
     choose({ runtime: chosen.runtime });
-    // The key is repeated only while the outcome of the same request is unknown.
+    // The key is repeated while the outcome of the same request is unknown. The
+    // dialog keeps its own, as the draft forgets it once delivery is seen.
     const signature = JSON.stringify(request);
-    const { attempt } = memory.draft(card.id);
-    const key = attempt?.signature === signature ? attempt.key : crypto.randomUUID();
-    memory.saveDraft(card.id, { text: request.prompt, attempt: { key, signature } });
+    const known = uncertain?.signature === signature ? uncertain
+      : memory.draft(card.id).pending?.find((entry) => entry.signature === signature);
+    const key = known?.key ?? crypto.randomUUID();
+    memory.update(card.id, (draft) => submit(draft, { key, signature, prompt: request.prompt }));
     error.textContent = "";
     open.hidden = true;
     // Disabling the button would drop focus outside the dialog.
@@ -301,18 +311,34 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       // A reserved run that may yet start is followed like a started one.
       if (thrown.code === "launch_failed" && thrown.run?.state !== "ended") run = thrown.run;
     }
+    // A retried key can answer with a run that has already ended, whether or
+    // not it received the prompt.
+    if (failure?.code === "launch_failed") run ??= failure.run;
+    let result = "waiting";
+    let view;
+    if (run?.state === "ended") {
+      try {
+        view = await readOutcome(run.id);
+        result = outcome(view);
+      } catch (thrown) {
+        console.warn(thrown);
+      }
+    }
     saving = false;
 
-    if (run && run.state !== "ended") {
-      memory.saveDraft(card.id, { text: request.prompt, sent: { run: run.id, text: request.prompt } });
+    if (run && (run.state !== "ended" || result === "delivered")) {
+      memory.update(card.id, (draft) => view ? settle(draft, key, view) : follow(draft, key, run.id));
       started = true;
       dialog.close();
       onStarted(run);
       return;
     }
-    // No status, or an unexplained server error: the run may exist.
-    const unknown = failure && failure.code !== "launch_failed" && !(failure.status < 500) && !LAUNCH_ERRORS[failure.code];
-    memory.saveDraft(card.id, { text: request.prompt, ...(unknown ? { attempt: { key, signature } } : {}) });
+    // No status, or an unexplained server error: the run may exist. So may the
+    // delivery of an ended run that cannot be read yet.
+    const unknown = run ? result === "waiting"
+      : failure.code !== "launch_failed" && !(failure.status < 500) && !LAUNCH_ERRORS[failure.code];
+    uncertain = unknown ? { key, signature } : null;
+    memory.update(card.id, (draft) => !unknown ? drop(draft, key) : run ? follow(draft, key, run.id) : draft);
     if (unknown) error.textContent = "Couldn’t confirm the launch. Start again to retry; it won’t start twice.";
     else error.textContent = LAUNCH_ERRORS[failure?.code] ?? "The agent couldn’t start. Your prompt is saved; check the runtime and try again.";
     if (failure?.code === "card_busy") {
