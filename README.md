@@ -55,6 +55,8 @@ Lunar keeps product data under `~/.lunar`, creating it on startup:
 Each live run is a tmux session on a server of its own for the data root, with
 its socket under `/tmp/lunar-<uid>/`. Stopping Lunar leaves these sessions
 running, and the next start picks them up.
+A card stays held while its agent process is still running, even without its
+tmux pane. Ending the run stops the process, forcibly if it must.
 
 For an isolated run, name another data root:
 

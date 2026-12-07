@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -214,7 +215,7 @@ func TestCrashAroundSpawn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pane, err := f.m.tmux.spawn(ctx, f.m.socket, made.ID, f.cwd, nil, []string{"/bin/sleep", "60"})
+	pane, err := f.m.launch(ctx, made, command(sleeper))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,16 +228,129 @@ func TestCrashAroundSpawn(t *testing.T) {
 		t.Fatalf("adopted %+v, spawned %+v", got.Pane, pane)
 	}
 
-	// The lost run's tmux client finishing late leaves no second worker.
-	if _, err := f.m.tmux.spawn(ctx, f.m.socket, lost.ID, f.cwd, nil, []string{"/bin/sleep", "60"}); err != nil {
+}
+
+func command(build func(Run) (Command, error)) Command {
+	c, _ := build(Run{})
+	return c
+}
+
+// eventually waits for something a pane's process does on its own.
+func (f *fixture) eventually(what string, ok func() bool) {
+	f.t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			f.t.Fatal("timed out waiting for " + what)
+		}
+	}
+}
+
+// A create that completes after its run was given up must start no worker, even
+// before anything reconciles.
+func TestLateSpawnCannotOverlapReplacement(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	if err := privateDir(f.opts.SocketDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.m.Reconcile(ctx); err != nil {
+	old, _, err := f.m.store.reserve(ctx, f.spec("card"), "", f.m.socket)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if n := f.sessions(); n != 1 {
-		t.Fatalf("%d sessions", n)
+	f.open()
+	f.start("card")
+	ran := filepath.Join(t.TempDir(), "ran")
+	if _, err := f.m.launch(ctx, old, Command{Argv: []string{"/bin/sh", "-c", `: >"$0"; sleep 60`, ran}}); err != nil {
+		t.Fatal(err)
 	}
+	f.eventually("the late session to exit", func() bool { return f.sessions() == 1 })
+	if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the late worker ran", err)
+	}
+}
+
+// A worker that started before its pane was recorded holds the card while its
+// server cannot be reached.
+func TestUnreachableUnrecordedWorkerKeepsReservation(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	if err := privateDir(f.opts.SocketDir); err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := f.m.store.reserve(ctx, f.spec("card"), "", f.m.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.launch(ctx, run, command(sleeper)); err != nil {
+		t.Fatal(err)
+	}
+	f.eventually("the worker to claim", func() bool {
+		_, err := os.Stat(filepath.Join(f.m.claims, run.ID))
+		return err == nil
+	})
+	moved := f.m.socket + ".moved"
+	if err := os.Rename(f.m.socket, moved); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	got, err := f.m.Start(ctx, f.spec("card"), "", sleeper)
+	if !errors.Is(err, ErrCardBusy) || got.ID != run.ID || got.State != Reserved || !got.Disconnected {
+		t.Fatalf("second start = %+v, %v", got, err)
+	}
+	if err := os.Rename(moved, f.m.socket); err != nil {
+		t.Fatal(err)
+	}
+	f.settle(run.ID, Starting)
+}
+
+// stubborn starts a worker that ignores hangup and termination.
+func (f *fixture) stubborn(card string) Run {
+	f.t.Helper()
+	run, err := f.m.Start(context.Background(), f.spec(card), "", func(Run) (Command, error) {
+		return Command{Argv: []string{"/bin/sh", "-c", `trap '' HUP TERM; exec /bin/sleep 60`}}, nil
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.eventually("the worker to ignore signals", func() bool {
+		out, _ := exec.Command("ps", "-o", "command=", "-p", fmt.Sprint(run.Pane.PanePID)).Output()
+		return strings.TrimSpace(string(out)) == "/bin/sleep 60"
+	})
+	return run
+}
+
+func running(pid int) bool { return syscall.Kill(pid, 0) == nil }
+
+func TestEndWaitsForStubbornWorker(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	a, b := f.stubborn("a"), f.start("b")
+	got, err := f.m.End(ctx, a.ID)
+	if err != nil || got.EndReason != Stopped {
+		t.Fatalf("end = %+v, %v", got, err)
+	}
+	f.eventually("the worker to be reaped", func() bool { return !running(a.Pane.PanePID) })
+	f.settle(b.ID, Starting)
+	if !running(b.Pane.PanePID) {
+		t.Fatal("the other card's worker was killed")
+	}
+}
+
+func TestWorkerOutlivingItsPaneHoldsCard(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	a, b := f.stubborn("a"), f.start("b")
+	f.tmux("kill-session", "-t", a.Pane.PaneID)
+	got, err := f.m.Start(ctx, f.spec("a"), "", sleeper)
+	if !errors.Is(err, ErrCardBusy) || !got.Disconnected || !running(a.Pane.PanePID) {
+		t.Fatalf("second start = %+v, %v", got, err)
+	}
+	if got, err = f.m.End(ctx, a.ID); err != nil || got.State != Ended {
+		t.Fatalf("end = %+v, %v", got, err)
+	}
+	f.eventually("the worker to be reaped", func() bool { return !running(a.Pane.PanePID) })
+	f.start("a")
+	f.settle(b.ID, Starting)
 }
 
 func TestMissingPaneEndsOnlyItsRun(t *testing.T) {

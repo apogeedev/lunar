@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 )
 
 // Options configures a Manager. The zero value is the app's.
@@ -35,6 +34,7 @@ type Manager struct {
 	tmux   tmux
 	socket string
 	lock   string
+	claims string
 }
 
 // Open opens the runs under the absolute data root.
@@ -49,7 +49,8 @@ func Open(ctx context.Context, root string, opts Options) (*Manager, error) {
 		opts.SocketDir = "/tmp/lunar-" + strconv.Itoa(os.Getuid())
 	}
 	dir := filepath.Join(root, "runs")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	claims := filepath.Join(dir, "claims")
+	if err := os.MkdirAll(claims, 0o700); err != nil {
 		return nil, fmt.Errorf("create run directory: %w", err)
 	}
 	st, err := openStore(ctx, filepath.Join(dir, "db.sqlite"))
@@ -62,6 +63,7 @@ func Open(ctx context.Context, root string, opts Options) (*Manager, error) {
 		tmux:   tmux{opts.Tmux},
 		socket: filepath.Join(opts.SocketDir, fmt.Sprintf("%x", sum[:8])),
 		lock:   filepath.Join(dir, "lock"),
+		claims: claims,
 	}, nil
 }
 
@@ -97,8 +99,8 @@ type Command struct {
 // A retry with the same non-empty requestKey returns the run of the first
 // attempt, whatever became of it, and spawns nothing. A card that already has a
 // live run returns that run with ErrCardBusy. If spawning fails the run is
-// ended; if its outcome is unknown the run stays reserved, holding the card,
-// until Reconcile can tell. In both cases the error comes with the run.
+// ended; if its worker may be running unseen the run stays reserved, holding the
+// card, until Reconcile can tell. In both cases the error comes with the run.
 func (m *Manager) Start(ctx context.Context, spec Spec, requestKey string, build func(Run) (Command, error)) (Run, error) {
 	if spec.CardID == "" || spec.Runtime == "" || !filepath.IsAbs(spec.Cwd) {
 		return Run{}, fmt.Errorf("run needs a card, a runtime and an absolute directory: %w", ErrInvalid)
@@ -144,7 +146,7 @@ func (m *Manager) spawn(ctx context.Context, run Run, build func(Run) (Command, 
 	if err != nil {
 		return errors.Join(err, m.store.finish(ctx, run.ID, SpawnFailed))
 	}
-	pane, err := m.tmux.spawn(ctx, run.Socket, run.ID, run.Cwd, command.Env, command.Argv)
+	pane, err := m.launch(ctx, run, command)
 	if err == nil {
 		pane.ServerStarted, err = processStarted(ctx, pane.ServerPID)
 		if err == nil && pane.ServerStarted != "" {
@@ -182,15 +184,11 @@ func privateDir(dir string) error {
 }
 
 // Reconcile compares every live run with tmux: a matching session is adopted, a
-// missing pane ends its run, and an unclear answer only marks the run
-// disconnected.
+// missing pane ends its run once its worker is gone too, and an unclear answer
+// only marks the run disconnected.
 func (m *Manager) Reconcile(ctx context.Context) error {
 	return m.exclusive(func() error { return m.reconcile(ctx, "") })
 }
-
-// orphanWindow is how long a failed spawn is watched for a session that its
-// tmux client created late, after Lunar had stopped waiting.
-const orphanWindow = time.Hour
 
 // reconcile checks the live runs of cardID, or all of them when it is empty.
 // The caller holds the supervision lock.
@@ -203,22 +201,6 @@ func (m *Manager) reconcile(ctx context.Context, cardID string) error {
 	var errs []error
 	for _, run := range live {
 		errs = append(errs, m.check(ctx, run, list))
-	}
-	failed, err := m.store.runs(ctx, `end_reason = ? AND ended_at > ? AND (? = '' OR card_id = ?)`,
-		SpawnFailed, time.Now().Add(-orphanWindow).UnixMilli(), cardID, cardID)
-	if err != nil {
-		return err
-	}
-	for _, run := range failed {
-		rows, err := list(run.Socket)
-		if err != nil {
-			continue // looked at again next time
-		}
-		for _, row := range rows {
-			if row.owner == run.ID {
-				errs = append(errs, m.tmux.kill(ctx, run.Socket, run.ID, row.PaneID))
-			}
-		}
 	}
 	return errors.Join(errs...)
 }
@@ -255,27 +237,28 @@ func find(run Run, rows []paneRow) (paneRow, bool) {
 	return paneRow{}, false
 }
 
-// check brings one live run up to date. Only a store failure is an error.
-func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneRow, error)) error {
+// sight is what tmux says about a run's pane.
+type sight int
+
+const (
+	unclear sight = iota
+	present
+	gone
+)
+
+// observe looks for run's pane. A dead one is removed and counts as gone.
+func (m *Manager) observe(ctx context.Context, run Run, list func(string) ([]paneRow, error)) (sight, Pane) {
 	rows, err := list(run.Socket)
 	if err != nil {
-		return m.store.setDisconnected(ctx, run.ID, true)
+		return unclear, Pane{}
 	}
 	row, found := find(run, rows)
 	switch {
 	case found && !row.dead:
-		if run.State == Reserved {
-			pane := row.Pane
-			pane.ServerStarted, err = processStarted(ctx, pane.ServerPID)
-			if err != nil || pane.ServerStarted == "" {
-				return m.store.setDisconnected(ctx, run.ID, true)
-			}
-			return m.store.attach(ctx, run.ID, pane)
-		}
-		return m.store.setDisconnected(ctx, run.ID, false)
+		return present, row.Pane
 	case found:
 		if err := m.tmux.kill(ctx, run.Socket, run.ID, row.PaneID); err != nil {
-			return m.store.setDisconnected(ctx, run.ID, true)
+			return unclear, Pane{}
 		}
 	case run.Pane.ServerPID != 0 && !slices.ContainsFunc(rows, func(r paneRow) bool { return r.ServerPID == run.Pane.ServerPID }):
 		// The run's server did not answer at the socket. If it is still running
@@ -283,8 +266,37 @@ func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneR
 		// even if a newer server now listens there.
 		started, err := processStarted(ctx, run.Pane.ServerPID)
 		if err != nil || started == run.Pane.ServerStarted {
+			return unclear, Pane{}
+		}
+	}
+	return gone, Pane{}
+}
+
+// check brings one live run up to date. Only a store failure is an error.
+func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneRow, error)) error {
+	seen, pane := m.observe(ctx, run, list)
+	switch {
+	case seen == present && run.State == Reserved:
+		var err error
+		pane.ServerStarted, err = processStarted(ctx, pane.ServerPID)
+		if err != nil || pane.ServerStarted == "" {
 			return m.store.setDisconnected(ctx, run.ID, true)
 		}
+		return m.store.attach(ctx, run.ID, pane)
+	case seen == present:
+		return m.store.setDisconnected(ctx, run.ID, false)
+	case seen == unclear && run.State != Reserved:
+		return m.store.setDisconnected(ctx, run.ID, true)
+	}
+	// The pane is gone, or tmux cannot say whether a reservation ever got one.
+	// Either way the card is freed only once no worker of this run is running
+	// or can still start.
+	w, err := m.fence(run.ID)
+	if err != nil {
+		return err
+	}
+	if w.alive(ctx) {
+		return m.store.setDisconnected(ctx, run.ID, true)
 	}
 	if run.State == Reserved {
 		return m.store.finish(ctx, run.ID, SpawnFailed)
@@ -292,9 +304,9 @@ func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneR
 	return m.store.finish(ctx, run.ID, Exited)
 }
 
-// End terminates one run's session and no other. Ending an ended run changes
-// nothing. If tmux cannot confirm the session is gone the run stays live and
-// the error is ErrUncertain.
+// End terminates one run's session and worker and no other. Ending an ended run
+// changes nothing. If either cannot be confirmed gone the run stays live and the
+// error is ErrUncertain.
 func (m *Manager) End(ctx context.Context, id string) (Run, error) {
 	ctx = context.WithoutCancel(ctx)
 	var run Run
@@ -309,18 +321,28 @@ func (m *Manager) End(ctx context.Context, id string) (Run, error) {
 		if run, err = m.store.run(ctx, id); err != nil || !run.Live() {
 			return err
 		}
-		if run.Disconnected {
+		switch seen, _ := m.observe(ctx, run, m.lister(ctx)); seen {
+		case unclear:
 			return ErrUncertain
+		case present:
+			if err := m.tmux.kill(ctx, run.Socket, run.ID, run.Pane.PaneID); err != nil {
+				return err
+			}
+			rows, err := m.tmux.panes(ctx, run.Socket)
+			if err != nil {
+				return err
+			}
+			if _, found := find(run, rows); found {
+				return fmt.Errorf("session survived: %w", ErrUncertain)
+			}
 		}
-		if err := m.tmux.kill(ctx, run.Socket, run.ID, run.Pane.PaneID); err != nil {
-			return err
-		}
-		rows, err := m.tmux.panes(ctx, run.Socket)
+		// Closing the pane only hangs the worker up, which it may ignore.
+		w, err := m.fence(id)
 		if err != nil {
 			return err
 		}
-		if _, found := find(run, rows); found {
-			return fmt.Errorf("session survived: %w", ErrUncertain)
+		if err := w.terminate(ctx); err != nil {
+			return errors.Join(err, m.store.setDisconnected(ctx, id, true))
 		}
 		if err := m.store.finish(ctx, id, Stopped); err != nil {
 			return err

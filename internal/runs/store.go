@@ -35,7 +35,7 @@ const (
 	Exited EndReason = "exited"
 	// Stopped means Lunar ended the run.
 	Stopped EndReason = "stopped"
-	// SpawnFailed means no tmux session was ever found for the run.
+	// SpawnFailed means the run ended before a tmux session was recorded for it.
 	SpawnFailed EndReason = "spawn_failed"
 )
 
@@ -75,8 +75,8 @@ type Run struct {
 	Spec
 	State     State     `json:"state"`
 	EndReason EndReason `json:"endReason,omitempty"`
-	// Disconnected means the last look at tmux could not tell whether the run
-	// is alive.
+	// Disconnected means the last look could not tell whether the run is alive,
+	// or found its worker running without its pane.
 	Disconnected   bool       `json:"disconnected"`
 	CreatedAt      time.Time  `json:"createdAt"`
 	EndedAt        *time.Time `json:"endedAt,omitempty"`
