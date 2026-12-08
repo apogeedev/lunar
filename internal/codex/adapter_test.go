@@ -762,11 +762,52 @@ func TestQuestionLeavesWithItsForm(t *testing.T) {
 			t.Fatalf("%q: %+v", frame, gone)
 		}
 	}
-	appendTo(t, path, `{"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"{\"answers\":{\"q1\":{\"answers\":[\"Red\"]}}}"}}`)
+	appendTo(t, path, `{"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"{\"answers\":{\"q1\":{\"answers\":[\"Red\"]},\"q2\":{\"answers\":[]}}}"}}`)
 	done := observe(t, a, run, composerFrame(placeholder), cursor)
 	if done.OffScreen != "" || len(done.Records) != 1 || done.Records[0].Kind != runs.EventResolved ||
 		!strings.Contains(string(done.Records[0].Payload), `"selected":["Red"]`) {
 		t.Fatalf("%+v", done)
+	}
+}
+
+// Notes stand alone only where the form showed the row that takes them, and the
+// row is not recorded as a choice.
+func TestQuestionSaysWhereNotesStandAlone(t *testing.T) {
+	args, _ := json.Marshal(`{"questions":[{"id":"q1","question":"Which color?","other":true,"options":[{"label":"Red","description":"first"},{"label":"Blue","description":"second"}]},{"id":"q2","question":"Which size?","other":true,"options":[{"label":"Small","description":"first"},{"label":"Large","description":"second"}]}]}`)
+	without := strings.Replace(formFrame(1, 0), "    3. None of the above  Optionally, add details in notes (tab)\n", "", 1)
+	for frame, want := range map[string]int{formFrame(1, 0): 1, without: 0} {
+		home := t.TempDir()
+		run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+		path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second),
+			`{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":`+string(args)+`}}`)
+		a := New(Options{Home: home})
+		shown := observe(t, a, run, frame, "")
+		asked := string(shown.Records[len(shown.Records)-1].Payload)
+		if got := strings.Count(asked, `"other":true`); got != want {
+			t.Fatalf("%d questions take notes alone, want %d: %s", got, want, asked)
+		}
+		appendTo(t, path, `{"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"{\"answers\":{\"q1\":{\"answers\":[\"None of the above\",\"user_note: x\"]},\"q2\":{\"answers\":[\"Small\"]}}}"}}`)
+		done := observe(t, a, run, composerFrame(placeholder), shown.Cursor)
+		if got := string(done.Records[0].Payload); !strings.Contains(got, `{"selected":[],"text":"x"}`) {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestResultIsCheckedAgainstWhatWasSent(t *testing.T) {
+	a := New(Options{})
+	sent := launch.Answer{Answers: []launch.Reply{{Selected: []string{"Blue"}}, {Text: " a note\n"}}}
+	for answers, same := range map[string]bool{
+		`[{"selected":["Blue"]},{"selected":[],"text":"a note"}]`: true,
+		`[{"selected":["Red"]},{"selected":[],"text":"a note"}]`:  false,
+		`[{"selected":["Blue"]},{"selected":[],"text":"other"}]`:  false,
+		`[{"selected":["Blue"]}]`:                                 false,
+	} {
+		in := `{"id":"q","outcome":"answered","answers":` + answers + `}`
+		got := string(a.Check(sent, json.RawMessage(in)))
+		if same != (got == in) || !same && (!strings.Contains(got, `"error"`) || strings.Contains(got, "answers\":")) {
+			t.Errorf("%s: %s", answers, got)
+		}
 	}
 }
 
@@ -837,5 +878,32 @@ func TestModelAnnouncement(t *testing.T) {
 	other := strings.Replace(frame, "Use existing model", "Sign in", 1)
 	if seen := observe(t, New(Options{Home: t.TempDir()}), run, other, ""); seen.Blocked != "" {
 		t.Fatal("another screen taken for the announcement")
+	}
+}
+
+// An answer map that is not for exactly the questions asked confirms none.
+func TestAnswersForOtherQuestions(t *testing.T) {
+	args, _ := json.Marshal(`{"questions":[{"id":"q1","question":"Which color?","options":[{"label":"Red","description":"first"}]}]}`)
+	for _, output := range []string{
+		`{"answers":{"q1":{"answers":["Red"]},"unasked":{"answers":["x"]}}}`,
+		`{"answers":{"unasked":{"answers":["Red"]}}}`,
+		`{"answers":{}}`,
+	} {
+		home := t.TempDir()
+		run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+		quoted, _ := json.Marshal(output)
+		rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second),
+			`{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":`+string(args)+`}}`,
+			`{"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":`+string(quoted)+`}}`)
+		seen := observe(t, New(Options{Home: home}), run, composerFrame(placeholder), "")
+		var resolved []string
+		for _, r := range seen.Records {
+			if r.Kind == runs.EventResolved {
+				resolved = append(resolved, string(r.Payload))
+			}
+		}
+		if len(resolved) != 1 || !strings.Contains(resolved[0], `"error"`) || strings.Contains(resolved[0], `"answers":`) {
+			t.Errorf("%s: %q", output, resolved)
+		}
 	}
 }

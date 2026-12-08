@@ -459,6 +459,14 @@ func questionAnswers(questions []question, given []launch.Reply) ([][]string, []
 	return out, accepted, ""
 }
 
+// sameAnswers reports whether two wire replies choose the same set for every
+// question, in whatever order.
+func sameAnswers(a, b [][]string) bool {
+	return slices.EqualFunc(a, b, func(x, y []string) bool {
+		return slices.Equal(slices.Sorted(slices.Values(x)), slices.Sorted(slices.Values(y)))
+	})
+}
+
 // replies splits OpenCode's answers into listed choices and custom text, for a
 // reply that Lunar did not send.
 func replies(questions []question, answers [][]string) []launch.Reply {

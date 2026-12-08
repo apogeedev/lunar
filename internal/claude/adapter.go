@@ -47,7 +47,10 @@ type Options struct {
 // Adapter implements launch.Adapter for Claude Code.
 type Adapter struct{ opts Options }
 
-var _ launch.Adapter = (*Adapter)(nil)
+var (
+	_ launch.Adapter = (*Adapter)(nil)
+	_ launch.Checker = (*Adapter)(nil)
+)
 
 // New makes an Adapter.
 func New(opts Options) *Adapter {

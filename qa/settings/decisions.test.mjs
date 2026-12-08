@@ -1,0 +1,72 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { answered, confirmedAnswers, decisions, deliveryState, emptyEntry, questionSpec, reply, resolvedHeading } from "../../cmd/lunar/web/decision-model.js";
+
+const options = [{ label: "A" }, { label: "B" }, { label: "C" }];
+const entry = (more) => ({ ...emptyEntry(), ...more });
+
+test("single choice: custom text replaces the choice, blank text does not", () => {
+  const spec = questionSpec("opencode", { options, custom: true });
+  assert.deepEqual(reply(spec, entry({ selected: ["B"], other: true, text: "mine, A" })), { selected: [], text: "mine, A" });
+  assert.deepEqual(reply(spec, entry({ selected: ["B"], other: true, text: " \n " })), { selected: ["B"], text: "" });
+  assert.equal(answered(spec, entry({ other: true, text: "  " })), false);
+});
+
+test("multiple choices keep the offered order and any custom text", () => {
+  const spec = questionSpec("claude", { options, multiSelect: true });
+  assert.deepEqual(reply(spec, entry({ selected: ["C", "A"], other: true, text: "x, B" })), { selected: ["A", "C"], text: "x, B" });
+  assert.deepEqual(reply(spec, entry({ selected: ["A"], other: false, text: "kept, unused" })), { selected: ["A"], text: "" });
+  assert.deepEqual(reply(spec, entry({ other: true, text: "only" })), { selected: [], text: "only" });
+});
+
+test("only what a runtime takes is offered", () => {
+  assert.equal(questionSpec("opencode", { options, custom: false }).custom, "none");
+  const preview = questionSpec("claude", { options: [{ label: "A", preview: "p" }] });
+  assert.deepEqual([preview.custom, preview.multiline, Boolean(preview.limit)], ["none", false, true]);
+  const codex = questionSpec("codex", { options });
+  assert.deepEqual(reply(codex, entry({ selected: ["A"], text: "note" })), { selected: ["A"], text: "note" });
+});
+
+test("each kind of request has its own choices and answer", () => {
+  const list = [{ id: "once", label: "Allow once" }, { id: "reject", label: "Reject" }];
+  assert.deepEqual(decisions("opencode", { type: "permission", options: list }).map((d) => d.answer), [{ outcome: "once" }, { outcome: "reject" }]);
+  assert.deepEqual(decisions("claude", { type: "permission", options: [{ label: "Yes" }] })[0].answer, { outcome: "Yes" });
+  assert.deepEqual(decisions("codex", { type: "selection", options: [{ label: "Fast" }] })[0].answer, { answers: [{ selected: ["Fast"] }] });
+  const offered = (actions) => decisions("claude", { type: "plan", actions }).map((d) => d.answer.outcome);
+  assert.deepEqual(offered(["approved", "declined"]), ["approved", "declined"]);
+  assert.deepEqual(offered(["declined"]), ["declined"]);
+  assert.deepEqual(offered(undefined), []);
+  assert.deepEqual(decisions("claude", { type: "permission" }), []);
+});
+
+test("delivery and resolution never claim more than was confirmed", () => {
+  assert.deepEqual(["", "failed", "sending", "unknown"].map((a) => deliveryState(a).locked), [false, false, true, true]);
+  const heading = (type, resolved) => resolvedHeading("claude", { type, questions: type === "question" ? [{ options }] : undefined }, resolved);
+  assert.equal(heading("question", { error: "x" }), "Question · not confirmed");
+  assert.equal(heading("question", { outcome: "rejected" }), "Question · rejected");
+  assert.equal(heading("question", { answers: [{ selected: ["B"] }] }), "Answered question");
+  assert.equal(heading("plan", { outcome: "declined" }), "Plan declined");
+  assert.equal(heading("plan", { outcome: "declined", differs: true, error: "x" }), "Plan declined");
+});
+
+test("only one valid answer to every question confirms a question", () => {
+  const request = { type: "question", questions: [{ options }, { options, multiple: true, custom: true }] };
+  const good = [{ selected: ["A"] }, { selected: ["B"], text: "mine" }];
+  assert.equal(confirmedAnswers("opencode", request, { outcome: "answered", answers: good }), good);
+  const bad = [
+    {}, { outcome: "answered" }, { answers: [] }, { answers: {} }, { answers: "A" }, { answers: [good[0]] },
+    { answers: [good[0], { selected: [] }] }, { answers: [good[0], { selected: [], text: " " }] },
+    { answers: [good[0], null] }, { answers: [{ selected: ["Z"] }, good[1]] },
+    { answers: [{ selected: ["A", "B"] }, good[1]] }, { answers: [{ selected: [], text: "free" }, good[1]] },
+    { answers: good, outcome: "rejected" }, { answers: good, error: "differs" },
+  ];
+  for (const resolved of bad) assert.equal(resolvedHeading("opencode", request, resolved), "Question · not confirmed", JSON.stringify(resolved));
+});
+
+test("codex notes stand alone only where the form was seen to take them", () => {
+  const note = entry({ text: "keep" });
+  assert.equal(answered(questionSpec("codex", { options, other: true }), note), true);
+  const without = questionSpec("codex", { options });
+  assert.deepEqual([answered(without, note), Boolean(without.limit)], [false, true]);
+  assert.equal(answered(without, entry({ selected: ["A"], text: "keep" })), true);
+});

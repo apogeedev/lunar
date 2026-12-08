@@ -3,6 +3,7 @@ package claude
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -152,4 +153,34 @@ func (a *Adapter) answered(run runs.Run, c *call, payload map[string]any, result
 	default:
 		payload["answers"] = answers
 	}
+}
+
+// Check implements launch.Checker: a call closed without a result says nothing
+// of the answer sent to it, and a plan may be recorded as decided otherwise than
+// Lunar was told to.
+func (a *Adapter) Check(sent launch.Answer, resolved json.RawMessage) json.RawMessage {
+	var got struct {
+		ID      string `json:"id"`
+		Outcome string `json:"outcome"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal(resolved, &got) != nil {
+		return resolved
+	}
+	plan := func(outcome string) bool { return outcome == "approved" || outcome == "declined" }
+	var payload map[string]any
+	switch {
+	case got.Outcome == "closed" || got.Outcome == "interrupted":
+		payload = map[string]any{"id": got.ID, "error": "Claude Code recorded no result for the answer sent."}
+	case got.Error == "" && plan(sent.Outcome) && plan(got.Outcome) && sent.Outcome != got.Outcome:
+		// What Claude Code did stands; what was sent does not.
+		decision := map[string]string{"approved": "approval", "declined": "refusal"}[sent.Outcome]
+		payload = map[string]any{"id": got.ID, "outcome": got.Outcome, "differs": true,
+			"error": fmt.Sprintf("Your %s was not confirmed: Claude Code recorded the plan as %s.", decision, got.Outcome)}
+	default:
+		return resolved
+	}
+	// Every value here is a string or a bool.
+	raw, _ := json.Marshal(payload)
+	return raw
 }

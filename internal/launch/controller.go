@@ -315,6 +315,9 @@ func (c *Controller) observe(ctx context.Context, adapter Adapter, run runs.Run,
 		}
 	}
 	for _, r := range seen.Records {
+		if err := c.check(ctx, adapter, run.ID, &r); err != nil {
+			return seen, err
+		}
 		ev, _, err := c.runs.Append(ctx, run.ID, r.SourceKey, r.Kind, r.Payload)
 		if err != nil {
 			return seen, err
@@ -335,6 +338,25 @@ func (c *Controller) observe(ctx context.Context, adapter Adapter, run runs.Run,
 	return seen, err
 }
 
+// check lets an adapter compare the resolution of a request with the answer
+// Lunar sent to it.
+func (c *Controller) check(ctx context.Context, adapter Adapter, runID string, r *Record) error {
+	checker, ok := adapter.(Checker)
+	if !ok || r.Kind != runs.EventResolved {
+		return nil
+	}
+	raw, err := c.runs.SentAnswer(ctx, runID, requestIDs(r.Payload).ID)
+	if err != nil || raw == nil {
+		return err
+	}
+	var sent Answer
+	if err := json.Unmarshal(raw, &sent); err != nil {
+		return err
+	}
+	r.Payload = checker.Check(sent, r.Payload)
+	return nil
+}
+
 // unobserved forgets what the run's last observation allowed.
 func (c *Controller) unobserved(runID string) {
 	c.mu.Lock()
@@ -345,6 +367,9 @@ func (c *Controller) unobserved(runID string) {
 
 // expire gives up waiting for acknowledgments that are overdue.
 func (c *Controller) expire(ctx context.Context, runID string) error {
+	if err := c.runs.ExpireAnswers(ctx, runID, time.Now().Add(-c.opts.AckTimeout)); err != nil {
+		return err
+	}
 	for _, slot := range []runs.Slot{runs.Kickoff, runs.Queue} {
 		in, err := c.runs.Input(ctx, runID, slot)
 		if err != nil {
@@ -867,6 +892,13 @@ func (c *Controller) Respond(ctx context.Context, runID, requestID string, a Ans
 	if !ok {
 		return ErrUnconfirmed
 	}
+	sent, err := json.Marshal(a)
+	if err == nil {
+		err = c.runs.NoteAnswer(ctx, runID, requestID, sent)
+	}
+	if err != nil {
+		return errors.Join(err, c.runs.SettleAnswer(ctx, runID, requestID, runs.Failed, "not_sent"))
+	}
 	err = adapter.Respond(ctx, run, term, pending.Payload, a)
 	if err == nil {
 		return nil
@@ -885,6 +917,9 @@ type View struct {
 	Kickoff *runs.Input   `json:"kickoff"`
 	Queue   *runs.Input   `json:"queue"`
 	Request *RequestState `json:"request"`
+	// Awaiting is an outstanding request that was answered and can no longer be
+	// decided on, so that how its delivery went stays in view.
+	Awaiting *RequestState `json:"awaiting,omitempty"`
 	// Blocked says why a starting run cannot go on by itself, if it is known.
 	Blocked string `json:"blocked,omitempty"`
 }
@@ -894,6 +929,9 @@ type RequestState struct {
 	ID     string        `json:"id"`
 	Answer runs.Delivery `json:"answer,omitempty"`
 	Error  string        `json:"error,omitempty"`
+	// Payload is the request event, which may be older than the events a page
+	// has loaded.
+	Payload json.RawMessage `json:"payload"`
 }
 
 // View reads a run's interaction state.
@@ -915,11 +953,30 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 	if v.Queue, err = c.runs.Input(ctx, runID, runs.Queue); err != nil {
 		return v, err
 	}
+	if !v.Run.Live() {
+		return v, nil
+	}
 	pending, err := c.actionable(ctx, runID)
-	if err != nil || pending == nil || !v.Run.Live() {
+	if err != nil {
 		return v, err
 	}
-	v.Request = &RequestState{ID: requestIDs(pending.Payload).ID}
-	v.Request.Answer, v.Request.Error, err = c.runs.Answer(ctx, runID, v.Request.ID)
+	if pending != nil {
+		v.Request, err = c.requestState(ctx, runID, pending)
+		return v, err
+	}
+	if pending, err = c.runs.Pending(ctx, runID); err != nil || pending == nil {
+		return v, err
+	}
+	state, err := c.requestState(ctx, runID, pending)
+	if err == nil && state.Answer != "" && state.Answer != runs.Failed {
+		v.Awaiting = state
+	}
 	return v, err
+}
+
+func (c *Controller) requestState(ctx context.Context, runID string, pending *runs.Event) (*RequestState, error) {
+	s := &RequestState{ID: requestIDs(pending.Payload).ID, Payload: pending.Payload}
+	var err error
+	s.Answer, s.Error, err = c.runs.Answer(ctx, runID, s.ID)
+	return s, err
 }

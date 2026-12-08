@@ -84,6 +84,9 @@ type question struct {
 	Header   string   `json:"header,omitempty"`
 	Question string   `json:"question"`
 	Options  []choice `json:"options,omitempty"`
+	// Other is set only once the form showed a row that takes notes without
+	// one of the options.
+	Other bool `json:"other,omitempty"`
 }
 
 type choice struct {
@@ -228,6 +231,9 @@ func (r *recorder) response(p payload) {
 				Questions []question `json:"questions"`
 			}
 			if json.Unmarshal([]byte(p.Arguments), &args) == nil && len(args.Questions) > 0 {
+				for i := range args.Questions {
+					args.Questions[i].Other = false // only the screen says so
+				}
 				// The form is published when the screen shows it.
 				s.Asking, s.Asked = &request{ID: p.CallID, Type: "question", Questions: args.Questions}, false
 				return
@@ -330,6 +336,14 @@ func (r *recorder) answered(output any) {
 		r.add(runs.EventResolved, object{"id": asked.ID, "error": "The question was closed without an answer."})
 		return
 	}
+	// An answer map for other questions than those asked confirms none of them.
+	if len(got.Answers) != len(asked.Questions) || slices.ContainsFunc(asked.Questions, func(q question) bool {
+		_, ok := got.Answers[q.ID]
+		return !ok
+	}) {
+		r.add(runs.EventResolved, object{"id": asked.ID, "error": "The recorded answers are not for the questions asked."})
+		return
+	}
 	var answers []launch.Reply
 	for _, q := range asked.Questions {
 		reply := launch.Reply{Selected: []string{}}
@@ -340,9 +354,35 @@ func (r *recorder) answered(output any) {
 				reply.Selected = append(reply.Selected, a)
 			}
 		}
+		// The row that carries notes alone is not an option of the question.
+		if reply.Text != "" && slices.Equal(reply.Selected, []string{noneOfTheAbove}) &&
+			!slices.ContainsFunc(q.Options, func(o choice) bool { return o.Label == noneOfTheAbove }) {
+			reply.Selected = []string{}
+		}
 		answers = append(answers, reply)
 	}
 	r.add(runs.EventResolved, object{"id": asked.ID, "outcome": "answered", "answers": answers})
+}
+
+// Check implements launch.Checker: answers other than those sent confirm
+// nothing, however valid they are.
+func (a *Adapter) Check(sent launch.Answer, resolved json.RawMessage) json.RawMessage {
+	var got struct {
+		ID      string         `json:"id"`
+		Answers []launch.Reply `json:"answers"`
+	}
+	if json.Unmarshal(resolved, &got) != nil || got.Answers == nil {
+		return resolved
+	}
+	same := func(want, got launch.Reply) bool {
+		return slices.Equal(want.Selected, got.Selected) && strings.TrimSpace(want.Text) == strings.TrimSpace(got.Text)
+	}
+	if slices.EqualFunc(sent.Answers, got.Answers, same) {
+		return resolved
+	}
+	// Every value here is a string.
+	raw, _ := json.Marshal(object{"id": got.ID, "error": "The recorded answers differ from those sent."})
+	return raw
 }
 
 func (r *recorder) event(p payload) {

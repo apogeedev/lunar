@@ -65,6 +65,8 @@ const (
 	editsTitle  = "Would you like to make the following edits?"
 	placeholder = "Ask Codex to do anything"
 	notesHint   = "Add notes"
+	// noneOfTheAbove labels the row a form adds to take notes alone.
+	noneOfTheAbove = "None of the above"
 )
 
 var (

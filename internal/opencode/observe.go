@@ -51,6 +51,8 @@ type resolvedPayload struct {
 	ID      string         `json:"id"`
 	Outcome string         `json:"outcome,omitempty"`
 	Answers []launch.Reply `json:"answers,omitempty"`
+	// Error says why what the runtime was told cannot be confirmed.
+	Error string `json:"error,omitempty"`
 }
 
 type pendingRequest struct {
@@ -354,8 +356,8 @@ type cursor struct {
 	N int `json:"n"`
 	// Open are the requests recorded and not yet resolved, oldest first.
 	Open []openRequest `json:"open,omitempty"`
-	// Closing are the questions recorded as closed whose tool call has yet to
-	// say how they were answered.
+	// Closing are the questions no longer pending whose tool call has yet to
+	// finish.
 	Closing []openRequest `json:"closing,omitempty"`
 }
 
@@ -364,6 +366,9 @@ type openRequest struct {
 	Session   string     `json:"session,omitempty"`
 	Call      string     `json:"call,omitempty"`
 	Questions []question `json:"questions,omitempty"`
+	// Told means the server's acknowledged answer is recorded, and only a
+	// result contradicting it is still to be.
+	Told bool `json:"told,omitempty"`
 }
 
 // batch collects the records not yet in a run's record.
@@ -621,35 +626,59 @@ func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor
 		return "", nil
 	}
 	answered := func(o openRequest, wire [][]string) resolvedPayload {
-		sent, ok := st.Sent[o.ID]
-		if !ok || !slices.EqualFunc(sent.Wire, wire, slices.Equal[[]string]) {
-			sent.Answers = replies(o.Questions, wire)
+		unconfirmed := func(why string) resolvedPayload { return resolvedPayload{ID: o.ID, Error: why} }
+		sent, ours := st.Sent[o.ID]
+		// What was sent was validated then, and alone tells custom text from a
+		// choice of the same name.
+		if ours && sameAnswers(sent.Wire, wire) {
+			return resolvedPayload{ID: o.ID, Outcome: "answered", Answers: sent.Answers}
 		}
-		return resolvedPayload{ID: o.ID, Outcome: "answered", Answers: sent.Answers}
+		given := replies(o.Questions, wire)
+		// A reply that could not have been sent confirms nothing.
+		if valid, _, why := questionAnswers(o.Questions, given); why != "" || !sameAnswers(valid, wire) {
+			return unconfirmed("OpenCode recorded no usable answer to every question.")
+		}
+		if ours {
+			return unconfirmed("OpenCode recorded answers that differ from those sent.")
+		}
+		return resolvedPayload{ID: o.ID, Outcome: "answered", Answers: given}
 	}
-	// settle records how a request that is gone ended, if that can be told yet.
-	settle := func(o openRequest) bool {
+	// settle records how a request that is gone ended, as far as can be told, and
+	// reports whether there is nothing more to learn of it.
+	settle := func(o *openRequest) bool {
 		var status string
 		var wire [][]string
 		if len(o.Questions) > 0 {
-			status, wire = callOf(o)
+			status, wire = callOf(*o)
 		}
 		result, known := b.l.decided(st, o.ID)
 		switch {
 		case status == "completed":
-			result = answered(o, wire)
+			result = answered(*o, wire)
+		case status == "error" && result.Outcome != "rejected":
+			result = resolvedPayload{ID: o.ID, Error: "OpenCode reported an error for this question."}
 		case !known:
-			// A permission has nothing more to say, nor does a failed call.
-			if len(o.Questions) > 0 && status != "error" {
+			// A permission has nothing more to say, unless the acknowledgment
+			// of one sent from Lunar may yet come.
+			if _, sent := st.Sent[o.ID]; sent || len(o.Questions) > 0 {
 				return false
 			}
 			result = resolvedPayload{ID: o.ID, Outcome: "closed"}
 		}
+		finished := status == "completed" || status == "error"
+		if o.Told {
+			if finished && result.Error != "" {
+				b.add("contradicted:"+o.ID, runs.EventResolved, result, "")
+			}
+			return finished
+		}
 		b.add("resolved:"+o.ID, runs.EventResolved, result, "")
-		return true
+		// An acknowledged answer can still be contradicted by its tool call.
+		o.Told = o.Call != "" && len(o.Questions) > 0 && result.Outcome == "answered" && !finished
+		return !o.Told
 	}
 	for _, o := range at.Closing {
-		if !settle(o) {
+		if !settle(&o) {
 			closing = append(closing, o)
 		}
 	}
@@ -658,9 +687,16 @@ func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor
 			open = append(open, o)
 			continue
 		}
-		if !settle(o) {
+		if !settle(&o) {
 			// Taken from the user at once; a later event completes it.
-			b.add("closed:"+o.ID, runs.EventResolved, resolvedPayload{ID: o.ID, Outcome: "closed"}, "")
+			if !o.Told {
+				gone := resolvedPayload{ID: o.ID, Outcome: "closed"}
+				// A reply whose acknowledgment was lost may have arrived.
+				if _, sent := st.Sent[o.ID]; sent {
+					gone = resolvedPayload{ID: o.ID, Error: "Lunar sent a reply, but OpenCode has not confirmed it."}
+				}
+				b.add("closed:"+o.ID, runs.EventResolved, gone, "")
+			}
 			closing = append(closing, o)
 		}
 	}
