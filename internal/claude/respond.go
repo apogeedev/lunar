@@ -363,7 +363,54 @@ func (a *Adapter) choose(ctx context.Context, run runs.Run, term launch.Terminal
 	if err := term.Keys(ctx, "Enter"); err != nil {
 		return err
 	}
+	// An allowed tool has no result until it has run, however long that takes.
+	if req.Type == "permission" && strings.HasPrefix(label, "Yes") {
+		return a.allowed(ctx, run, term, s, req, label)
+	}
 	return a.confirm(run, req, decision)
+}
+
+// allowed waits for Claude Code to show that it took a permission: the call's
+// result, or the dialog s giving way to a running turn or another dialog. A
+// call taken without a result yet is noted, for Observe to close its request.
+// A refusal is recorded at once, so it is confirmed by its result alone.
+func (a *Adapter) allowed(ctx context.Context, run runs.Run, term launch.Terminal, s screen, req asked, label string) error {
+	for deadline := time.Now().Add(a.opts.Wait); ; time.Sleep(50 * time.Millisecond) {
+		// The screen is read first, so that a result already there when it
+		// changed is seen.
+		frame, err := term.Frame(ctx)
+		taken := err == nil && movedOn(s, parseScreen(frame))
+		if real, _ := a.canonical(run, req.ID); real != "" {
+			if end := a.ended(run, real); end != nil {
+				return permitted(label, end)
+			}
+		}
+		if taken {
+			if err := a.note(run, "allowed", req.ID); err != nil {
+				return errors.Join(err, launch.ErrUnconfirmed)
+			}
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the permission dialog did not give way: %w", launch.ErrUnconfirmed)
+		}
+	}
+}
+
+// movedOn reports whether now shows that the permission dialog was answered: a
+// turn running with no dialog, or a dialog about something else. One that reads
+// the same above its options may be the same one, redrawn.
+func movedOn(dialog, now screen) bool {
+	about := func(s screen) string { return strings.ReplaceAll(squash(s.head), "╌", "") }
+	switch now.kind {
+	case composerScreen:
+		return now.working
+	case questionScreen, reviewScreen:
+		return true
+	case choiceScreen:
+		return about(now) != about(dialog)
+	}
+	return false
 }
 
 func (a *Adapter) decide(ctx context.Context, run runs.Run, term launch.Terminal, req asked, outcome string) error {

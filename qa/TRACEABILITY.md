@@ -44,7 +44,7 @@ number of model turns, and the recap after a reload.
 
 | Case | Tests |
 | --- | --- |
-| D1 | `TestScreens` (two to four choices, later cursor, footer), `TestPermissionRequests`, `TestDialogShowsTheWholeInput`; `runtimes` "launch", "deny", "a broader grant" (all three); `decisions` "Permission" |
+| D1 | `TestAllowedToolResultComesLater`, `TestRefusalNeedsItsResult`, `TestScreens` (two to four choices, later cursor, footer), `TestPermissionRequests`, `TestDialogShowsTheWholeInput`; `runtimes` "launch", "deny", "a broader grant" (all three); `decisions` "Permission" |
 | D2 | `TestPermissionRequests`, `TestPermissionIdentity`, `TestReplacedPermissionIsNeverConfirmed`, `TestStalePermissionBeforeFirstWrite`, `TestApprovalChangedUnderTheAnswer`; `decisions` "A late click on a replaced request" |
 | D3 | `TestScreens` (both), `TestDecisionNeverReachesATrustDialog`, `TestApprovalNeedsAMatchingCall`; `decisions` "Codex selection through its adapter" |
 | D4 | `TestOnlyOwnRequestsAndOfferedActions`, `TestIntegrationOpenCodeAdapter`; `decisions` "Permission", "another run cannot approve it" |
@@ -62,7 +62,7 @@ number of model turns, and the recap after a reload.
 | L5 | `TestTrust`, `TestReplacedTrustDialog`, `TestTrustNeverConfirmsAScreenThatChanged`, `TestTrustPrompt` (Claude Code and Codex), `TestCancelKeepsARunWhoseDialogChanged`; `launcher` "Folder trust", "A trust answer that is held"; `runtimes` "launch", "YOLO in a new folder" |
 | L6 | `TestE2ETransport`, `TestMessagesArriveAsTyped`, `TestOnlyTheSameTextAcknowledges`, `TestUnacknowledgedInputIsNeverResent`, `TestNothingReachesAReplacedPane`; `runtimes` "messages to the letter" (all three); `composer` "A refused or unconfirmed send" |
 | L7 | `composer`; `TestQueue`, `TestLateReplacementIsNotSent`, `TestDismissedSendNeedsAFreshIdle`; `followup.test.mjs`; `runtimes` "queue and interrupt", including delivery with no page open (all three) |
-| L8 | `TestActivity`, `TestActivityDuringStatusChanges`, `TestUncertainConnectionKeepsRun`; `conversation` "Lunar's runs cannot be read"; `runtimes` "model errors", "a tool that takes a while" (all three). Only OpenCode reports a stall of its own |
+| L8 | `TestActivity`, `TestAllowedToolResultComesLater`, `TestActivityDuringStatusChanges`, `TestUncertainConnectionKeepsRun`; `conversation` "Lunar's runs cannot be read"; `runtimes` "model errors", "a tool that takes a while" (all three). Only OpenCode reports a stall of its own |
 | L9 | `TestRestartAdoptsLiveSession`, `TestLaunchToEndAcrossRestarts`, `TestEndLeavesOtherPaneLive`, `TestMissingPaneEndsOnlyItsRun`, `TestEndedRunIsReadFromStorage`; `runtimes` "a session killed outside Lunar, beside another", "a restart keeps the queued message" (all three) |
 
 ## Conversation view

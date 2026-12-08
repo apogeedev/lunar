@@ -156,6 +156,10 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 		}
 		o.st.Read = append(o.st.Read, h.file)
 	}
+	// After the results, which say more.
+	if err := o.allowed(); err != nil {
+		return launch.Observation{}, err
+	}
 
 	s := parseScreen(frame)
 	seen := launch.Observation{Phase: launch.Booting, RuntimeSession: sessionID(run)}
@@ -1051,15 +1055,45 @@ func planResult(result json.RawMessage, failed bool, output string) (outcome, pr
 	return "declined", cmp.Or(reason, output, "The plan decision failed.")
 }
 
+// allowed resolves the requests Respond saw Claude Code take while their tools
+// have no result. Such a call waits for nothing, so no dialog is its own.
+func (o *observation) allowed() error {
+	all, err := o.a.notes(o.run, "allowed")
+	if err != nil {
+		return err
+	}
+	for _, raw := range all {
+		var id string
+		if json.Unmarshal(raw, &id) != nil {
+			continue
+		}
+		c := o.st.find(id)
+		if real, _ := o.a.canonical(o.run, id); c == nil && real != "" {
+			c = o.st.find(real)
+		}
+		if c == nil {
+			continue
+		}
+		o.done(c)
+		o.emit("resolved:"+c.ID, runs.EventResolved, map[string]any{"id": c.ID, "outcome": "allowed"})
+	}
+	return nil
+}
+
+// done forgets a call that waits for nothing more.
+func (o *observation) done(c *call) {
+	o.st.Done = append(o.st.Done, c.ID)
+	o.st.Done = o.st.Done[max(0, len(o.st.Done)-200):]
+	o.st.Calls = slices.DeleteFunc(o.st.Calls, func(x *call) bool { return x == c })
+}
+
 // finished resolves the request of a call that now has a result.
 func (o *observation) finished(id string, result json.RawMessage, failed bool, output string) {
 	c := o.st.find(id)
 	if c == nil {
 		return
 	}
-	o.st.Done = append(o.st.Done, id)
-	o.st.Done = o.st.Done[max(0, len(o.st.Done)-200):]
-	o.st.Calls = slices.DeleteFunc(o.st.Calls, func(x *call) bool { return x == c })
+	o.done(c)
 	var reason string
 	_ = json.Unmarshal(result, &reason)
 	rejected := reason == rejection
