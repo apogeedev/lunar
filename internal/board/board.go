@@ -3,9 +3,11 @@ package board
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/viq111/bdd"
 )
@@ -89,11 +91,22 @@ type Card struct {
 	Archived    bool   `json:"archived"`
 }
 
-// CardDetail is a card with the display names of its lane and column.
+// CardDetail is a card with the display names of its lane and column, its dates
+// and its notes, oldest first.
 type CardDetail struct {
 	Card
-	ProjectName string `json:"projectName"`
-	ColumnName  string `json:"columnName"`
+	ProjectName string    `json:"projectName"`
+	ColumnName  string    `json:"columnName"`
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+	Notes       []Note    `json:"notes"`
+}
+
+// Note is a comment on a card.
+type Note struct {
+	Body      string    `json:"body"`
+	Author    string    `json:"author"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 // Card returns the unarchived card with id, and ErrCardNotFound otherwise. Cards
@@ -113,7 +126,31 @@ func (s *Store) Card(ctx context.Context, id string) (CardDetail, error) {
 			detail.ProjectName = p.Label
 		}
 	}
+	if err := s.addRecord(ctx, &detail); err != nil {
+		if errors.Is(err, bdd.ErrNotFound) {
+			err = ErrCardNotFound
+		}
+		return CardDetail{}, fmt.Errorf("card %q: %w", id, err)
+	}
 	return detail, nil
+}
+
+// addRecord fills in what the board does not load for every card.
+func (s *Store) addRecord(ctx context.Context, detail *CardDetail) error {
+	record, err := s.cards.GetCard(ctx, detail.ID)
+	if err != nil {
+		return err
+	}
+	notes, err := s.cards.Notes(ctx, detail.ID)
+	if err != nil {
+		return err
+	}
+	detail.CreatedAt, detail.UpdatedAt = record.CreatedAt, record.UpdatedAt
+	detail.Notes = make([]Note, len(notes))
+	for i, note := range notes {
+		detail.Notes[i] = Note{Body: note.Body, Author: note.Author, CreatedAt: note.CreatedAt}
+	}
+	return nil
 }
 
 // Read returns the current board. Archived cards and cards of hidden projects

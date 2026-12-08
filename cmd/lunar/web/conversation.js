@@ -312,7 +312,7 @@ function blockNodes(nodes) {
   });
 }
 
-const rich = (text) => el("div", { class: "markdown" }, ...blockNodes(markdown(text)));
+export const rich = (text) => el("div", { class: "markdown" }, ...blockNodes(markdown(text)));
 const code = (text) => el("pre", { tabindex: "0" }, el("code", {}, text));
 const diff = (lines) => el("pre", { class: "diff", tabindex: "0" },
   ...lines.map((line) => el("span", { class: line.kind }, `${line.text}\n`)));

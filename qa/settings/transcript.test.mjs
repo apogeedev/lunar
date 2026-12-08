@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { blocks, elapsed, markdown, safeHref, toolInput, transcript } from "../../cmd/lunar/web/transcript.js";
+import { blocks, elapsed, markdown, safeHref, shortDate, toolInput, transcript } from "../../cmd/lunar/web/transcript.js";
 
 const events = (...list) => list.map(([kind, payload], i) => ({ seq: i + 1, kind, payload }));
 
@@ -132,4 +132,11 @@ test("an answer finds its request under any id, in any order", () => {
     assert.equal(items.length, 1);
     assert.deepEqual(items[0].resolved?.answers[0].selected, ["B"]);
   }
+});
+
+test("card dates are local, 24-hour, and name only another year", () => {
+  const now = new Date(2026, 11, 8);
+  assert.equal(shortDate(new Date(2026, 11, 6, 16, 4), now), "Dec 6 · 16:04");
+  assert.equal(shortDate(new Date(2026, 0, 1, 0, 5).toISOString(), now), "Jan 1 · 00:05");
+  assert.equal(shortDate(new Date(2025, 11, 31, 9, 30), now), "Dec 31, 2025 · 09:30");
 });

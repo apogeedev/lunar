@@ -67,7 +67,11 @@ try {
 
   step("Open, reload mid-stream");
   await page.locator(`.card-open[data-id="${first}"]`).click();
-  check("a live card opens its conversation", await shows("Stream"));
+  const dialog = page.locator("dialog.card-detail");
+  await dialog.waitFor();
+  check("a live card opens its details", !(await view.isVisible()) && (await dialog.locator(".primary").allTextContents()).join() === "Jump to conversation");
+  await dialog.getByRole("button", { name: "Jump to conversation" }).click();
+  check("which jump to its conversation", await shows("Stream") && (await dialog.count()) === 0);
   check("header names folder, model and effort", (await view.locator(".meta").textContent()).includes("fixture-model  ·  high"));
   await page.reload();
   seed("append", one, [["message", { id: "s", delta: "ing done", partial: true }]]);
@@ -154,11 +158,13 @@ try {
   await page.getByRole("link", { name: "Overview" }).click();
   check("its board state is gone", (await boardState(first).count()) === 0 && (await boardState(second).count()) === 1);
   await page.locator(`.card-open[data-id="${first}"]`).click();
-  await page.getByRole("button", { name: "Read transcript" }).click();
-  check("the transcript reads back from the card", await shows("Followed turn"));
+  check("its card offers a new conversation", await dialog.getByRole("button", { name: "Refine" }).waitFor().then(() => true));
+  await page.keyboard.press("Escape");
+  await page.evaluate((id) => { location.hash = `conversation=${id}`; }, first);
+  check("the transcript reads back at its address", await shows("Followed turn"));
   check("with no composer or actions", (await view.locator("textarea, input").count()) === 0);
   await view.getByRole("button", { name: "Card details" }).click();
-  check("details open over the conversation", await page.locator("dialog.card-detail").getByText("Latest conversation · Ended").waitFor().then(() => true));
+  check("details open over the conversation", await dialog.getByRole("heading", { name: "First card" }).waitFor().then(() => true));
   await page.keyboard.press("Escape");
   check("focus returns", await until(() => focused(view.getByRole("button", { name: "Card details" }))));
   step("A later run of the same card");
@@ -320,6 +326,9 @@ try {
   check("its conversation opens", await until(async () => (await view.locator("h1").textContent()) === "Fifth card"));
   await view.getByRole("button", { name: "Card details" }).click();
   check("and its card details", await page.locator("dialog.card-detail").getByRole("heading", { name: "Fifth card" }).waitFor({ timeout: 3000 }).then(() => true, () => false));
+  await dialog.getByRole("button", { name: "Jump to conversation" }).click();
+  await dialog.waitFor({ state: "detached" });
+  check("which jump back to it", await view.isVisible() && await until(() => focused(view.getByRole("button", { name: "Card details" }))));
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await browser?.close();

@@ -325,6 +325,32 @@ func laneSlugs(b Board) []string {
 	return slugs
 }
 
+func TestCardDatesAndNotes(t *testing.T) {
+	s := open(t, t.TempDir())
+	c := card(t, s, "", "card", "text")
+	plain, err := s.Card(ctx, c.ID)
+	must(t, err)
+	if plain.Notes == nil || len(plain.Notes) != 0 || plain.CreatedAt.IsZero() || plain.UpdatedAt.IsZero() {
+		t.Fatalf("without notes = %+v", plain)
+	}
+
+	for _, body := range []string{"first", "second\n**line**"} {
+		_, err := s.cards.AddNote(ctx, bdd.AddNote{CardID: c.ID, Body: body, Author: "qa"})
+		must(t, err)
+	}
+	record, err := s.cards.GetCard(ctx, c.ID)
+	must(t, err)
+	noted, err := s.Card(ctx, c.ID)
+	must(t, err)
+	if len(noted.Notes) != 2 || noted.Notes[0].Body != "first" || noted.Notes[1].Body != "second\n**line**" ||
+		noted.Notes[1].Author != "qa" || noted.Notes[1].CreatedAt.IsZero() {
+		t.Fatalf("notes = %+v", noted.Notes)
+	}
+	if !noted.CreatedAt.Equal(record.CreatedAt) || !noted.UpdatedAt.Equal(record.UpdatedAt) {
+		t.Fatalf("dates = %v, %v; want %v, %v", noted.CreatedAt, noted.UpdatedAt, record.CreatedAt, record.UpdatedAt)
+	}
+}
+
 // Removing a project takes its cards off the board without writing them, and
 // adding its name again, here after a restart, brings back the same board.
 func TestRemoveAndRestoreProject(t *testing.T) {

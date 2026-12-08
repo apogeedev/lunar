@@ -274,3 +274,11 @@ export function elapsed(ms) {
   if (m >= 60) return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
   return m ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
 }
+
+// A local date such as "Dec 6 · 11:14", with the year unless it is the current one.
+export function shortDate(value, now = new Date()) {
+  const date = new Date(value);
+  const year = date.getFullYear() === now.getFullYear() ? undefined : "numeric";
+  const day = date.toLocaleDateString("en-US", { month: "short", day: "numeric", year });
+  return `${day} · ${date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}`;
+}

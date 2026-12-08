@@ -156,34 +156,28 @@ try {
   await card.locator(".card-open").press("Enter");
   const detail = page.locator("dialog.card-detail");
   await detail.waitFor();
-  check("breadcrumb is project / column / id", (await detail.locator(".dialog-strip .mono").first().textContent()) === `Alpha / Draft / ${cardId}`);
-  check("description keeps its line breaks", (await detail.locator(".description").evaluate((n) => n.textContent)) === description);
-  check("description renders multiple lines", await detail.locator(".description").evaluate((n) => getComputedStyle(n).whiteSpace.startsWith("pre")));
+  check("breadcrumb is project / column / id", (await detail.locator(".breadcrumb").textContent()) === `Alpha / Draft / ${cardId}`);
+  check("description keeps its line breaks", (await detail.locator(".markdown p").allTextContents()).join("\n\n") === description);
+  check("description renders multiple lines", await detail.locator(".markdown p").first().evaluate((n) => getComputedStyle(n).whiteSpace.startsWith("pre")));
   if (shots) await page.screenshot({ path: join(shots, "details-desktop.png") });
 
-  step("Move across lanes to Done using only the keyboard");
-  const focused = () => page.evaluate(() => { const n = document.activeElement; return n ? (n.id || n.textContent.trim() || n.tagName) : ""; });
-  const order = [];
-  for (let i = 0; i < 4 && (await focused()) !== "Move card"; i++) { await page.keyboard.press("Tab"); order.push(await focused()); }
-  check("Tab from the dialog reaches “Move card”", (await focused()) === "Move card", order.join(" > "));
-  await page.keyboard.press("Enter");
-  check("project select focused", (await focused()) === "move-project");
-  check("project select starts at Alpha", (await page.locator("#move-project option:checked").textContent()) === "Alpha");
-  await page.keyboard.type("B"); // type-ahead: arrow keys open the popup on macOS
-  check("typing B selects Beta", (await page.locator("#move-project option:checked").textContent()) === "Beta");
-  await page.keyboard.press("Tab");
-  check("Tab reaches the column select", (await focused()) === "move-column");
-  check("column select starts at Draft", (await page.locator("#move-column option:checked").textContent()) === "Draft");
-  await page.keyboard.type("Done");
-  check("typing Done selects Done", (await page.locator("#move-column option:checked").textContent()) === "Done");
-  await page.keyboard.press("Tab");
-  check("Tab reaches Cancel", (await focused()) === "Cancel");
-  await page.keyboard.press("Tab");
-  check("Tab reaches Move", (await focused()) === "Move");
-  await page.keyboard.press("Enter");
+  const toggle = detail.getByRole("button", { name: "Description" });
+  check("description starts open", (await toggle.getAttribute("aria-expanded")) === "true");
+  await toggle.press("Enter");
+  check("Enter collapses it", (await toggle.getAttribute("aria-expanded")) === "false" && !(await detail.locator(".markdown").isVisible()));
+  await toggle.click();
+  check("a click expands it", (await toggle.getAttribute("aria-expanded")) === "true" && await detail.locator(".markdown").isVisible());
+  check("no Notes section without notes", (await detail.getByRole("button", { name: "Notes" }).count()) === 0);
+  check("a draft has no conversations", await detail.getByText("No conversations yet").isVisible());
+  check("Refine is the only action", (await detail.locator(".primary").allTextContents()).join() === "Refine");
+  await page.keyboard.press("Escape");
   await detail.waitFor({ state: "detached" });
+  check("Escape returns focus to the card", await card.locator(".card-open").evaluate((n) => n === document.activeElement));
+
+  step("Drag across lanes to Done");
   const betaDone = await cell(page, "Beta", "Done");
-  // The board reloads after the dialog closes: wait for the card to arrive before checking where it is not.
+  await card.dragTo(betaDone);
+  // The board reloads after the drop: wait for the card to arrive before checking where it is not.
   await betaDone.locator(".card-id", { hasText: cardId }).waitFor();
   check("card now in Beta / Done", (await count(betaDone.locator(".card"))) === 1);
   check("Alpha lane is vacated", (await count((await lane(page, "Alpha")).locator(".card"))) === 0);
@@ -233,7 +227,7 @@ try {
   check("kept card is in Keep me / Draft", (await count((await cell(page, "Keep me", "Draft")).locator(".card"))) === 1);
   check("archived card is still absent", !keptCards.some((t) => t.trim() === cardId));
   await page.locator(".card-open").click();
-  check("description survives restart", (await page.locator("dialog .description").textContent()) === "Persisted card\nwith a second line");
+  check("description survives restart", (await page.locator("dialog .markdown").textContent()) === "Persisted card\nwith a second line");
   await page.keyboard.press("Escape");
 
   step("Visual: narrow viewport and long title");

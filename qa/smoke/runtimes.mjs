@@ -628,8 +628,7 @@ try {
     check("the session ends", await end(run));
     check("its pane and rail entry go", await until(async () => pane(run) === "(no pane)" && (await railItem(run).count()) === 0));
     await overview();
-    await page.locator(`.card-open[data-id="${work}"]`).click();
-    await page.locator("dialog.card-detail .latest-run button").click();
+    await page.evaluate((card) => { location.hash = `conversation=${card}`; }, work);
     check("the transcript reads back", await shows(reading.getByText("The tool has answered.")) && await shows(reading.getByText("Queued after all")) && await shows(reading.getByText("Answered question")));
     check("read-only", (await box.count()) === 0 && await decision.count() === 0 && (await state.getAttribute("data-state")) === "ended");
     check("the card has not moved", (await column(work)) === columns[id]);

@@ -106,12 +106,12 @@ try {
 
   step("An open dialog and an open editor are left alone");
   await card(second).click();
-  await page.locator("dialog.card-detail").getByRole("button", { name: "Move card" }).click();
-  await page.locator("#move-column").selectOption("done");
+  const description = page.locator("dialog.card-detail").getByRole("button", { name: "Description" });
+  await description.click();
   bdd("update", first, "--status", "in_progress");
   await sleep(WITHIN);
   check("board waits behind the dialog", (await inColumn(first, "In review").count()) === 1);
-  check("dialog keeps its choice", (await page.locator("#move-column").inputValue()) === "done");
+  check("a collapsed section stays collapsed", (await description.getAttribute("aria-expanded")) === "false");
   await page.keyboard.press("Escape");
   check("board catches up after the dialog", await arrives(first, "In progress"));
   await page.getByRole("button", { name: "Add project" }).click();
@@ -124,11 +124,15 @@ try {
   check("board catches up after the editor", await arrives(first, "In review"));
 
   step("An active drag is left alone");
-  const from = await card(second).boundingBox();
-  const to = await cell("In progress").boundingBox();
-  await page.mouse.move(from.x + 5, from.y + 5);
-  await page.mouse.down();
-  await page.mouse.move(to.x + 20, to.y + 20, { steps: 5 });
+  const drag = async (id, column) => {
+    const from = await card(id).boundingBox();
+    const to = await cell(column).boundingBox();
+    await page.mouse.move(from.x + 5, from.y + 5);
+    await page.mouse.down();
+    await page.mouse.move(to.x + 20, to.y + 20, { steps: 5 });
+    return to;
+  };
+  const to = await drag(second, "In progress");
   bdd("update", first, "--status", "in_progress");
   await sleep(WITHIN);
   check("board waits during the drag", (await inColumn(first, "In review").count()) === 1);
@@ -139,10 +143,9 @@ try {
 
   step("A delayed older response cannot undo a move");
   let release = await holdRead();
-  await card(second).click();
-  await page.locator("dialog.card-detail").getByRole("button", { name: "Move card" }).click();
-  await page.locator("#move-column").selectOption("done");
-  await page.getByRole("button", { name: "Move", exact: true }).click();
+  await cell("Done").scrollIntoViewIfNeeded();
+  await drag(second, "Done");
+  await page.mouse.up();
   await inColumn(second, "Done").waitFor();
   await release();
   await sleep(500);
@@ -156,6 +159,37 @@ try {
   await sleep(500);
   check("archived card stays gone", (await card(second).count()) === 0);
   check("counts stay current", (await counts()) === "0|1|0|0", await counts());
+
+  step("Markdown details and notes");
+  const text = "## Scope\n\n- one `code`\n- two\n\n```\nblock\n```\n\n[safe](https://example.com) [bad](javascript:alert(1)) <img src=x onerror=\"window.pwned=1\">";
+  bdd("update", first, "--description", text);
+  bdd("note", first, "Older note");
+  bdd("note", first, `\nNewest **note**\n\n${text}`);
+  const opened = page.locator("dialog.card-detail");
+  const notes = opened.getByRole("button", { name: "Notes" });
+  const rendered = async (body) => (await body.locator("h4").textContent()) === "Scope" && (await body.locator("li").count()) === 2
+    && (await body.locator("li code").textContent()) === "code" && (await body.locator("pre").textContent()) === "block"
+    && (await body.locator("a").allTextContents()).join() === "safe" && (await body.locator("img").count()) === 0
+    && (await body.textContent()).includes("<img src=x");
+  await card(first).click();
+  check("the description renders as Markdown, HTML as text", await rendered(opened.locator("#card-description")));
+  check("Notes start closed", (await notes.getAttribute("aria-expanded")) === "false" && !(await opened.getByText("Older note").isVisible()));
+  check("with a count and the newest first line", (await opened.locator(".badge").textContent()) === "2" && (await opened.locator(".preview").textContent()) === "Newest **note**");
+  await notes.press("Space");
+  check("Space opens them", (await notes.getAttribute("aria-expanded")) === "true");
+  const articles = opened.locator("#card-notes article");
+  check("newest first, with author and date", (await articles.count()) === 2 && (await articles.last().textContent()).includes("Older note")
+    && /^smoke · \w{3} \d+ · \d\d:\d\d$/.test(await articles.first().locator(".note-meta").textContent()));
+  check("as Markdown, HTML as text", await rendered(articles.first()) && await page.evaluate(() => !window.pwned));
+  check("two sample conversations, nothing focusable", (await opened.locator(".history li").count()) === 2 && (await opened.locator(".history :is(a, button, [tabindex])").count()) === 0);
+  await page.setViewportSize({ width: 375, height: 500 });
+  const wide = await opened.evaluate((n) => [n, ...n.querySelectorAll(".dialog-strip, .dialog-body, .card-section, .card-action, .history")].filter((m) => m.scrollWidth > m.clientWidth).map((m) => m.className));
+  check("nothing overflows sideways at 375px", wide.length === 0, wide.join());
+  await notes.click();
+  check("the collapsed Notes label stays on one line", (await notes.locator(".eyebrow").boundingBox()).height < 16);
+  await page.setViewportSize({ width: 900, height: 500 });
+  await opened.getByRole("button", { name: "Close" }).click();
+  check("× returns focus to the card", await until(() => focused(card(first)), 2000));
 
   step("An outside archive");
   await card(first).focus();

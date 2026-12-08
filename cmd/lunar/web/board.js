@@ -3,14 +3,15 @@ import { initLauncher, openLauncher } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
 import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadLatestRun } from "./adapter.js";
-import { conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, refreshRuns } from "./conversation.js";
+import { conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, refreshRuns, rich } from "./conversation.js";
+import { shortDate } from "./transcript.js";
 
 const MOVE_FAILED = "Couldn’t move card. Try again.";
 const DRAG_TYPE = "application/x-lunar-card";
 // How long a visible board waits between reads that pick up outside changes.
 const REVALIDATE_MS = 5000;
 
-// The board as last drawn; its lanes and columns are the move destinations.
+// The board as last drawn.
 let current;
 
 // Reloads run one at a time, so an earlier response cannot overwrite a later
@@ -125,10 +126,107 @@ async function freshBoard() {
 
 let openingCard = false;
 
-// A card with a live agent opens its conversation; `details` asks for the card.
-async function showCard(id, { details = false } = {}) {
+// Placeholders, shown on every card past Draft until real conversation history
+// exists.
+const SAMPLE_CONVERSATIONS = [
+  {
+    title: "Build the archive control",
+    agent: "Claude Code · opus · high",
+    when: "Dec 7 · 16:05 · 38m",
+    color: "work",
+    summary: [
+      "Added the archive button to Done cards, hidden until hover or focus.",
+      "Focus moves to the next card in the cell, or to “New card” when the cell empties.",
+      "Left a note about touch devices for review.",
+    ],
+  },
+  {
+    title: "Refine",
+    agent: "Claude Code · sonnet · medium",
+    when: "Dec 6 · 11:20 · 12m",
+    color: "review",
+    summary: [
+      "Turned the prompt into acceptance criteria.",
+      "Moved bulk archiving to its own card.",
+    ],
+  },
+];
+
+function cardConversations(card) {
+  const samples = card.column === "draft" ? [] : SAMPLE_CONVERSATIONS;
+  const hidden = { "aria-hidden": "true" };
+  return el("section", { class: "history", "aria-labelledby": "history-title" },
+    el("div", { class: "history-head" },
+      el("h3", { id: "history-title", class: "eyebrow" }, "Conversations"),
+      el("span", { class: "mono" }, String(samples.length))),
+    samples.length
+      ? el("ul", {}, ...samples.map(({ title, agent, when, color, summary }) => el("li", { class: color },
+          el("div", { class: "entry-head" },
+            el("strong", {}, title), el("span", {}, agent), el("span", { class: "when" }, when), el("span", { class: "ended" }, "ended")),
+          ...summary.map((line) => el("p", {}, el("span", hidden, "↳"), el("span", {}, line))),
+          // Not a link yet: there is nothing to open.
+          el("span", { class: "read" }, "Read transcript →"))))
+      : el("p", { class: "no-history mono" }, "No conversations yet"),
+  );
+}
+
+// A section of the card details under a button that shows and hides it. `extra`
+// is shown in the header, and what it marks .preview only while collapsed.
+function cardSection(name, open, content, ...extra) {
+  const body = el("div", { class: "section-body", id: `card-${name.toLowerCase()}` }, ...content);
+  const action = el("span", { class: "section-action" });
+  const head = button(icon(ARROW, 10, 1.8), { class: "section-head", "aria-controls": body.id }, () => show(body.hidden));
+  head.append(el("span", { class: "eyebrow" }, name), ...extra, action);
+  const show = (shown) => {
+    body.hidden = !shown;
+    head.setAttribute("aria-expanded", String(shown));
+    action.textContent = shown ? "collapse" : "expand";
+  };
+  show(open);
+  return el("section", { class: "card-section", "aria-label": name }, head, body);
+}
+
+function cardNotes(notes) {
+  const newest = notes.toReversed();
+  const preview = newest[0].body.split(/\r\n?|\n/).find((line) => line.trim()) ?? "";
+  return cardSection("Notes", false,
+    newest.map((note) => el("article", {},
+      el("p", { class: "note-meta mono" }, [note.author, shortDate(note.createdAt)].filter(Boolean).join(" · ")),
+      rich(note.body))),
+    el("span", { class: "badge" }, String(notes.length)),
+    el("span", { class: "preview" }, preview.trim()),
+  );
+}
+
+function cardDates(card) {
+  const created = shortDate(card.createdAt);
+  const updated = shortDate(card.updatedAt);
+  const line = el("p", { class: "dates mono" }, `created ${created}`);
+  if (updated !== created) line.append(el("span", { class: "faint" }, " · "), `updated ${updated}`);
+  return line;
+}
+
+const BUBBLE = "M3 3.5h10v7H7l-3 2.5v-2.5H3z";
+const FORWARD = "M3 8h10M9 4l4 4-4 4";
+
+// The one thing to do next with a card.
+function cardAction(card, live, onClick) {
+  const [heading, text, label] = live
+    ? ["Live conversation", "An agent is open on this card.", "Jump to conversation"]
+    : card.column === "draft"
+      ? ["Still a draft", "Refine it with an agent before work starts.", "Refine"]
+      : ["No live conversation", "Pick this card up again with a new conversation.", "Start conversation"];
+  const go = button(label, { class: "primary" }, onClick);
+  go.append(icon(FORWARD, 12, 1.8, { "stroke-linecap": "round" }));
+  return el("div", { class: "card-action" },
+    el("span", { class: "action-icon" }, icon(BUBBLE, 14, 1.4, { "stroke-linejoin": "round" })),
+    el("div", { class: "action-text" }, el("p", { class: "eyebrow" }, heading), el("p", {}, text)),
+    go,
+  );
+}
+
+async function showCard(id) {
   if (openingCard || document.querySelector("dialog")) return;
-  if (!details && liveRun(id)) return openConversation(id);
   openingCard = true;
   let card, failure, run;
   try {
@@ -143,60 +241,45 @@ async function showCard(id, { details = false } = {}) {
   openingCard = false;
   // Another dialog may have been opened while the card was loading.
   if (document.querySelector("dialog")) return;
-  const liveNow = liveRun(id) ?? (run && run.state !== "ended" ? run : undefined);
-  // An agent started since the live runs were last read.
-  if (!details && card && liveNow) {
-    openConversation(id, liveNow);
-    return refreshRuns();
-  }
+  // The live list can lag: it may miss a run just started, or still hold the one
+  // that was just read as ended.
+  const listed = liveRun(id);
+  const live = run && run.state !== "ended" ? run : listed?.id === run?.id ? undefined : listed;
+  if (live?.id !== listed?.id) refreshRuns();
 
   let dialog;
-  const close = closeButton(() => dialog.close());
+  let leaving = false;
+  const close = iconButton(icon(CROSS, 12, 1.6, { "stroke-linecap": "round" }), { class: "card-close", "aria-label": "Close" }, () => dialog.close());
   close.autofocus = true;
-  const strip = el("div", { class: "dialog-strip" },
-    el("span", { class: "mono" }, card ? `${card.projectName} / ${card.columnName} / ${card.id}` : id),
-    el("span", { class: "mono", "aria-hidden": "true" }, "esc"),
+  const slash = () => el("span", { class: "faint" }, " / ");
+  const strip = el("div", { class: "dialog-strip mono" },
+    el("span", { class: "breadcrumb" }, ...(card
+      ? [el("span", { class: "crumb-project", title: card.projectName }, card.projectName), slash(), el("span", {}, card.columnName), slash()]
+      : []), el("span", { class: "crumb-id" }, id)),
+    el("span", { "aria-hidden": "true" }, "esc"),
     close,
   );
+  const title = el("h2", { id: "card-title" }, card ? card.title : failure);
   const body = card
     ? [
-        el("h2", { id: "card-title" }, card.title),
-        el("h3", { class: "mono" }, "description"),
-        el("p", { class: "description" }, card.description),
+        el("div", { class: "card-head" }, el("span", { class: `stage mono ${card.column}` }, card.columnName), title, cardDates(card)),
+        cardSection("Description", true, [card.description.trim() ? rich(card.description) : el("p", { class: "empty" }, "No description")]),
+        ...(card.notes.length ? [cardNotes(card.notes)] : []),
+        cardAction(card, live, () => {
+          leaving = true;
+          dialog.close();
+          if (live) openConversation(id, liveRun(id) ?? live);
+          else launch(card);
+        }),
+        cardConversations(card),
       ]
-    : [el("h2", { id: "card-title" }, failure)];
+    : [title];
   dialog = openDialog({ class: "card-detail", "aria-labelledby": "card-title" },
     strip,
     el("div", { class: "dialog-body", tabindex: "0" }, ...body),
   );
-  let moved = false;
-  let leaving = false;
-  if (card && !liveNow) {
-    dialog.append(el("div", { class: "start-run" },
-      button(card.column === "draft" ? "Refine" : "Start conversation", { class: "primary" }, () => {
-        leaving = true;
-        dialog.close();
-        launch(card);
-      })));
-  }
-  if (card && run) {
-    const ended = run.state === "ended";
-    dialog.append(el("div", { class: "latest-run" },
-      el("span", {}, ended ? "Latest conversation · Ended" : "Live conversation"),
-      button(ended ? "Read transcript" : "Open conversation", { class: "primary" }, () => {
-        leaving = true;
-        dialog.close();
-        openConversation(id, liveRun(id) ?? run);
-      }),
-    ));
-  }
-  if (card) {
-    dialog.append(moveControls(card, dialog, close, () => { moved = true; }));
-  }
-  // After a move the board is rendered again and the moved card takes focus.
-  // The close event is late, and must not take focus from it.
   dialog.addEventListener("close", () => {
-    if (moved || leaving) return;
+    if (leaving) return;
     if (conversationOpen()) focusConversation();
     else focusCard(id);
   });
@@ -247,82 +330,6 @@ async function showMoved(id, project, column) {
   const stage = current.columns.find((c) => c.key === column);
   // The board shows the move, so only a screen reader needs to be told.
   if (lane) announce(`Moved to ${lane.name} / ${stage.name}.`, false, true);
-}
-
-// Unassigned has an empty slug, which a required select treats as no choice,
-// so project option values carry a prefix.
-const projectValue = (slug) => `p:${slug}`;
-const projectSlug = (value) => value.slice(projectValue("").length);
-const projectOptions = () => current.lanes.map((lane) => [projectValue(lane.slug), lane.name]);
-
-// The "Move card" button of the card details, which expands into the form.
-function moveControls(card, dialog, close, onMoved) {
-  const row = el("div", { class: "move" });
-  const open = button("Move card", {}, () => {
-    fill(project, projectOptions(), projectValue(card.project));
-    fill(column, current.columns.map((stage) => [stage.key, stage.name]), card.column);
-    error.textContent = "";
-    row.replaceChildren(form);
-    project.focus();
-  });
-  const fill = (select, options, selected) => {
-    select.replaceChildren(...options.map(([value, name]) => new Option(name, value)));
-    select.value = selected;
-  };
-  const project = el("select", { id: "move-project", required: "" });
-  const column = el("select", { id: "move-column", required: "" });
-  const collapse = () => {
-    row.replaceChildren(open);
-    open.focus();
-  };
-  const cancel = button("Cancel", {}, collapse);
-  const submit = el("button", { type: "submit", class: "primary" }, "Move");
-  const error = el("p", { class: "notice", role: "alert" });
-  const form = el("form", {},
-    el("label", { for: "move-project" }, "Project", project),
-    el("label", { for: "move-column" }, "Column", column),
-    el("div", { class: "actions" }, cancel, submit),
-    error,
-  );
-  let saving = false;
-  const setSaving = (value) => {
-    saving = moving = cancel.disabled = submit.disabled = close.disabled = value;
-  };
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (moving) return;
-    const to = { project: projectSlug(project.value), column: column.value };
-    if (to.project === card.project && to.column === card.column) return collapse();
-    error.textContent = "";
-    // Disabling the button would drop focus outside the dialog, where the
-    // Escape guard below cannot see the key.
-    project.focus();
-    setSaving(true);
-    try {
-      await local(() => moveCard(card.id, to.project, to.column));
-    } catch (failure) {
-      console.error(failure);
-      // A refused move can mean the board is stale, so offer fresh choices.
-      try {
-        await refreshBoard();
-        fill(project, projectOptions(), projectValue(to.project));
-      } catch (reload) {
-        console.error(reload);
-      }
-      setSaving(false);
-      error.textContent = MOVE_FAILED;
-      return;
-    }
-    setSaving(false);
-    onMoved();
-    dialog.close();
-    await showMoved(card.id, to.project, to.column);
-  });
-  // Escape must not hide a move that is still being saved.
-  dialog.addEventListener("keydown", (event) => { if (saving && event.key === "Escape") event.preventDefault(); });
-  dialog.addEventListener("cancel", (event) => { if (saving) event.preventDefault(); });
-  row.append(open);
-  return row;
 }
 
 // The card being dragged from this page, with its saved location.
@@ -929,7 +936,7 @@ async function startSettings() {
 
 startSettings().catch(console.error);
 initLauncher({ folders: liveFolders });
-initConversations({ details: (id) => showCard(id, { details: true }), launch: launchCard });
+initConversations({ details: showCard, launch: launchCard });
 
 try {
   await refreshBoard();

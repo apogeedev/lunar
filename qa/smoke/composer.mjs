@@ -694,7 +694,8 @@ try {
   await page.route("**/api/runs", (route) => route.fulfill({ json: { runs: [] } }));
   await page.reload();
   await page.locator(`.card-open[data-id="${first}"]`).click();
-  // The card goes straight to its live run, which the empty list does not end.
+  // The card still finds its live run, which the empty list does not end.
+  await page.getByRole("button", { name: "Jump to conversation" }).click();
   const composes = async () => (await box.count()) === 1 && (await end.count()) === 1;
   check("gets its composer", await until(composes));
   await page.waitForResponse("**/api/runs");

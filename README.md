@@ -15,10 +15,11 @@ Click a lane's header to collapse or expand it. The header shows how many cards
 the lane has, and how many of its agents are working or need input.
 
 Add a card with "New card" in a Draft cell. The prompt is stored as written
-and its first 72 characters make the title. Select a card to read it in full.
+and its first 72 characters make the title. Select a card to open its details,
+with its description and notes shown as Markdown.
 The archive icon on a Done card takes it off the board and keeps its stored
 record.
-Drag a card to any column of any lane, or use "Move card" in its details.
+Drag a card to any column of any lane.
 
 Changes made outside the page, for example with `bdd`, appear without a reload:
 a visible board reads again every 5 seconds, and at once when you return to its
@@ -26,9 +27,10 @@ tab or window. It waits while you drag a card, have a dialog open or are adding
 a project, and catches up within 5 seconds afterwards.
 
 A card without a live agent offers "Refine" (Draft) or "Start conversation" in
-its details. Both open the "New conversation" modal. Choose a repository there, or
-add one with "Add folder…", the last item of that menu. Below the prompt are the
-runtime, its model and its effort; a runtime that isn't ready is listed with the
+its details, and one with a live agent offers "Jump to conversation". The first
+two open the "New conversation" modal. Choose a repository there, or add one with
+"Add folder…", the last item of that menu. Below the prompt are the runtime, its
+model and its effort; a runtime that isn't ready is listed with the
 reason. Enter sends and Shift+Enter adds a line. Esc or × closes the modal.
 
 The browser remembers each selection as you make it, with a model and effort for
@@ -104,10 +106,11 @@ Change to another directory or pass `-data`. Naming a data root with `-data` or
 Each live run is a tmux session on a server of its own for the data root, with
 its socket under `/tmp/lunar-<uid>/`. Stopping Lunar leaves these sessions
 running, and the next start picks them up.
-The left bar lists the live runs under Agents, newest first, and a live card opens
+The left bar lists the live runs under Agents, newest first; selecting one opens
 its conversation. Pointing at or focusing an agent rings its card, and a card
-highlights its agent. After a run ends, its transcript stays readable from the
-card's details.
+highlights its agent. After a run ends, its transcript stays readable at
+`#conversation=<card id>`. The conversations listed in a card's details are
+samples for now.
 In a live conversation you can send a follow-up, or queue one while the agent is
 busy; Lunar delivers it once the agent is idle, even with the browser closed.
 Escape takes a queued message back, then stops the turn. End session stops that

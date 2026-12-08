@@ -54,7 +54,7 @@ export async function moveCard(id, project, column) {
   });
 }
 
-// Resolves to a card with its projectName and columnName.
+// Resolves to a card with its projectName, columnName, dates and notes.
 export async function loadCard(id) {
   return (await request(`/api/cards/${encodeURIComponent(id)}`)).json();
 }

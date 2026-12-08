@@ -86,15 +86,9 @@ try {
   await api(`/api/cards/${ids.Atlas}/move`, { project: slugs.Estuary, column: "draft" });
   check("focus goes to that lane's header", await until(() => focused(toggle("Estuary")), WITHIN));
 
-  step("Moving a card into a collapsed lane");
-  await card(ids.Solstice).click();
-  const dialog = page.locator("dialog.card-detail");
-  await dialog.getByRole("button", { name: "Move card" }).click();
-  await page.locator("#move-project").selectOption({ label: "Estuary" });
-  await dialog.getByRole("button", { name: "Move", exact: true }).click();
-  await dialog.waitFor({ state: "detached" });
-  check("focus goes to the destination header", await until(() => focused(toggle("Estuary")), 2000));
-  check("the lane stays collapsed", !(await card(ids.Solstice).isVisible()));
+  // A collapsed lane has no cells to drop on.
+  await api(`/api/cards/${ids.Solstice}/move`, { project: slugs.Estuary, column: "draft" });
+  check("a card that moves in stays hidden", await until(async () => (await lane("Estuary").locator(`.card-open[data-id="${ids.Solstice}"]`).count()) === 1, WITHIN) && !(await card(ids.Solstice).isVisible()));
 
   step("Expand");
   await page.keyboard.press("Space");

@@ -274,10 +274,8 @@ try {
   check("with the chosen selections", first.model === "opus" && first.effort === "high" && first.mode === "auto" && first.cwd === repo);
   check("the delivered draft is cleared", await until(() => page.evaluate((id) => !Object.keys(localStorage).some((k) => k.startsWith("lunar.draft.") && k.endsWith(id)), draftCard)));
   await open(draftCard);
-  check("a live card opens its conversation", await conversation.isVisible() && (await page.locator("dialog").count()) === 0);
-  await conversation.getByRole("button", { name: "Card details" }).click();
   await page.locator("dialog.card-detail").waitFor();
-  check("its details offer no second start", (await page.locator("dialog .start-run").count()) === 0);
+  check("a live card offers no second start", (await page.locator("dialog .primary").allTextContents()).join() === "Jump to conversation");
   await page.keyboard.press("Escape");
   check("the card has not moved", (await column(draftCard)) === "draft");
   await api(`/api/runs/${first.id}/end`, {});
