@@ -15,9 +15,12 @@ import (
 // Terminal is the owned pane of one run; see runs.Terminal. After a Frame, Keys
 // and Paste write only while the screen is still that frame, and otherwise return
 // runs.ErrNotSent. A frame is text only, without colors or other attributes, and
-// so is that comparison: never take a selection from anything else.
+// so is that comparison: never take a selection from anything else. Solid is the
+// last frame with faint text blanked, to tell a hint in an empty input box from
+// the same words typed there.
 type Terminal interface {
 	Frame(ctx context.Context) (string, error)
+	Solid(ctx context.Context) (string, error)
 	Keys(ctx context.Context, keys ...string) error
 	Paste(ctx context.Context, text string) error
 }
@@ -69,6 +72,10 @@ type Record struct {
 	// runtime's own structured history shows that text as received. A display
 	// echo is not such proof.
 	Accepts string
+	// Trimmed says the runtime records a message without its leading and
+	// trailing white space. Accepts is then the text as recorded, and
+	// acknowledges the oldest outstanding send that reads so when trimmed.
+	Trimmed bool
 }
 
 // Observation is what an adapter sees of a run.
@@ -81,7 +88,15 @@ type Observation struct {
 	// verified. The latest request record alone does not identify the frame:
 	// the runtime may still be showing the previous selector.
 	SelectorRequestID string
-	Records           []Record
+	// OffScreen names a recorded request that takes an answer only on its form,
+	// which this frame, if there is one, does not show ready for it. It stays
+	// outstanding, for its result still to resolve, but is not offered for a
+	// decision until a later frame does.
+	OffScreen string
+	// Blocked says, in the Booting phase, that the runtime waits on a screen
+	// Lunar offers no control for, and what the user can do about it.
+	Blocked string
+	Records []Record
 	// Cursor is where to read the runtime's record from next time.
 	Cursor string
 	// RuntimeSession is the runtime's own session ID, once known.
@@ -91,7 +106,8 @@ type Observation struct {
 // Start is what an adapter builds a run's process from.
 type Start struct {
 	Run runs.Run
-	// System is Lunar's card context, kept apart from the user's message.
+	// System is Lunar's card context, kept apart from the user's message. It
+	// ends with RunMark, which no other run's does.
 	System string
 }
 

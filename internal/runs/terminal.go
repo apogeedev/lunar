@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -14,15 +15,21 @@ import (
 // ErrNotSent means nothing was written: the run has no live pane of its own.
 var ErrNotSent = errors.New("nothing was written to the pane")
 
+// ErrGenerationUnavailable identifies a partial pane-output-generation read.
+// A pair of empty values instead means an older tmux, which uses the fallback.
+var ErrGenerationUnavailable = errors.New("pane output generation unavailable")
+
 // Terminal reads and writes the pane of one run. Every operation is checked by
 // the tmux server, in one step with doing it, against the recorded identity of
 // the pane and its process, so nothing reaches a reused pane or whatever follows
 // the worker once it has exited.
 //
-// Once Frame has been called, Keys and Paste are checked in the same step against
-// the screen it last returned, row by row, and write nothing if any row has
-// changed or the pane is scrolled back in a mode: what was recognized in a frame
-// is still what receives the input. A Terminal is not safe for concurrent use.
+// Once Frame has been called, Keys and Paste check the last visible rows before
+// writing. After Solid, tmux 3.8+ also requires the same pane output generation.
+// Older tmux versions recheck styling before the row guard; a redraw between
+// those two checks can still change styling without changing the rows.
+// The final checks and write run in tmux without an asynchronous shell command.
+// A Terminal is not safe for concurrent use.
 type Terminal struct {
 	tmux   tmux
 	socket string
@@ -32,6 +39,11 @@ type Terminal struct {
 	// the first one.
 	screen string
 	height int
+	// generation is the pane output generation at the styled capture inspected
+	// by Solid. A subsequent redraw invalidates the observation.
+	generation string
+	// styled is the captured pane on tmux versions without output generation.
+	styled string
 }
 
 // Terminal returns the pane of a live run.
@@ -146,6 +158,7 @@ func (t *Terminal) Frame(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("unrecognized capture: %w", ErrUncertain)
 	}
 	t.screen, t.height = strings.TrimSuffix(screen, "\n"), height
+	t.generation, t.styled = "", ""
 	return frame, nil
 }
 
@@ -158,21 +171,148 @@ func (t *Terminal) write(ctx context.Context, command string) error {
 			command+" ; display-message -p "+done)
 		return err
 	}
+	if t.styled != "" {
+		// Older tmux cannot compare style in the final server-side format. This
+		// catches changes before this read, but cannot close the following gap.
+		current, err := t.unchanged(ctx, "capture-pane -p -e -J -t "+t.pane.PaneID)
+		if err != nil {
+			return err
+		}
+		if current != t.styled {
+			return ErrNotSent
+		}
+	}
+	_, err := t.unchanged(ctx, command)
+	return err
+}
+
+// unchanged runs a command only while the pane still shows the last frame read,
+// and returns what it printed.
+func (t *Terminal) unchanged(ctx context.Context, command string) (string, error) {
 	name, err := token()
 	if err != nil {
-		return err
+		return "", err
 	}
 	target := " -t " + t.pane.PaneID
 	seen, now := "@"+name+"_seen", "@"+name+"_now"
 	script := "set-option -p" + target + " " + seen + " " + quoted(t.screen) + "\n" +
 		"if-shell -F" + target + " '" + t.readable(t.height) + "' {\n" +
 		t.readRows(now, t.height) +
-		"if-shell -F" + target + " '" + equals(now, "#{"+seen+"}") + "' {\n" +
+		"if-shell -F" + target + " '" + t.writeGuard(now, seen) + "' {\n" +
 		command + "\ndisplay-message -p " + done + "\n}\n}\n" +
 		"set-option -p -u" + target + " " + seen + "\n" +
 		"set-option -p -u" + target + " " + now + "\n"
-	_, err = t.run(ctx, script, "source-file", "-")
-	return err
+	return t.run(ctx, script, "source-file", "-")
+}
+
+// writeGuard is evaluated by the tmux server directly before the pane write.
+// Comparing the generation catches both text and style redraws, including a
+// redraw that happens while the row-reading commands execute.
+func (t *Terminal) writeGuard(now, seen string) string {
+	checks := []string{equals(now, "#{"+seen+"}")}
+	if t.generation != "" {
+		checks = append(checks, equals("pane_output_generation", t.generation))
+	}
+	return all(checks)
+}
+
+// Solid returns the last frame with its faint characters blanked, which is how a
+// program draws a hint in an empty input box and never what was typed there. It
+// returns ErrNotSent before a first Frame or once the screen has changed.
+func (t *Terminal) Solid(ctx context.Context) (string, error) {
+	if t.height == 0 {
+		return "", ErrNotSent
+	}
+	name, err := token()
+	if err != nil {
+		return "", err
+	}
+	out, err := t.unchanged(ctx, "display-message -p -t "+t.pane.PaneID+" '#{pane_output_generation}'"+
+		"\ndisplay-message -p "+name+
+		"\ncapture-pane -p -e -J -t "+t.pane.PaneID+
+		"\ndisplay-message -p "+name+
+		"\ndisplay-message -p -t "+t.pane.PaneID+" '#{pane_output_generation}'")
+	if err != nil {
+		return "", err
+	}
+	before, rest, ok := strings.Cut(out, "\n"+name+"\n")
+	if !ok {
+		return "", fmt.Errorf("pane output generation unavailable: %w", ErrUncertain)
+	}
+	styled, after, ok := strings.Cut(rest, name+"\n")
+	if !ok {
+		return "", fmt.Errorf("unrecognized styled capture: %w", ErrUncertain)
+	}
+	generation, legacy, err := pairedGeneration(before, after)
+	if err != nil {
+		return "", err
+	}
+	if legacy {
+		// pane_output_generation was introduced in tmux 3.8. Retain the
+		// styled frame so older versions can make a best-effort prewrite check.
+		t.generation, t.styled = "", styled
+		return solid(styled), nil
+	}
+	t.generation, t.styled = generation, ""
+	return solid(styled), nil
+}
+
+func pairedGeneration(before, after string) (string, bool, error) {
+	before, after = strings.TrimSpace(before), strings.TrimSpace(after)
+	if before == "" && after == "" {
+		return "", true, nil
+	}
+	if before == "" || after == "" {
+		return "", false, ErrGenerationUnavailable
+	}
+	if before != after {
+		return "", false, fmt.Errorf("pane changed during styled capture: %w", ErrNotSent)
+	}
+	return after, false, nil
+}
+
+// sequence is an escape sequence of capture-pane -e; its first group holds the
+// parameters of one that sets attributes.
+var sequence = regexp.MustCompile("\x1b(?:\\[([0-9;:]*)m|\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)|[()].|.)|[\x0e\x0f]")
+
+// solid drops the escape sequences of a styled capture and blanks what is faint.
+func solid(styled string) string {
+	var b strings.Builder
+	faint := false
+	text := func(s string) {
+		for _, r := range s {
+			if faint && r != '\n' {
+				r = ' '
+			}
+			b.WriteRune(r)
+		}
+	}
+	last := 0
+	for _, m := range sequence.FindAllStringSubmatchIndex(styled, -1) {
+		text(styled[last:m[0]])
+		last = m[1]
+		if m[2] < 0 {
+			continue
+		}
+		params := strings.Split(styled[m[2]:m[3]], ";")
+		for i := 0; i < len(params); i++ {
+			switch params[i] {
+			case "", "0", "22":
+				faint = false
+			case "2":
+				faint = true
+			case "38", "48", "58":
+				// A color's own numbers are not attributes.
+				if i+1 < len(params) && params[i+1] == "5" {
+					i += 2
+				} else if i+1 < len(params) && params[i+1] == "2" {
+					i += 4
+				}
+			}
+		}
+	}
+	text(styled[last:])
+	return b.String()
 }
 
 // close ends the pane, only while it still shows the last frame read.
