@@ -1620,10 +1620,9 @@ func TestTrimmedReceipts(t *testing.T) {
 	acknowledge("kickoff", strings.TrimSpace(kickoff))
 	f.idle(run.ID)
 	f.until(run.ID, "delivered", delivered)
-	previous := ""
 	for i, text := range []string{" repeat ", "repeat\n", "repeat"} {
 		id := strconv.Itoa(i)
-		if err := f.c.Send(context.Background(), run.ID, Input{ID: id, Replaces: previous, Text: text}); err != nil {
+		if err := f.c.Send(context.Background(), run.ID, Input{ID: id, Text: text}); err != nil {
 			t.Fatal(err)
 		}
 		f.until(run.ID, "sending "+id, func(v View) bool { return v.Queue.ID == id && v.Queue.State == runs.Sending })
@@ -1631,11 +1630,10 @@ func TestTrimmedReceipts(t *testing.T) {
 		acknowledge(id, "repeat")
 		f.idle(run.ID)
 		f.until(run.ID, "delivered "+id, func(v View) bool { return v.Queue.State == runs.Delivered })
-		previous = id
 	}
 	// Whatever lost white space at either end is noted, once, as written.
 	indented := "  one\n    two\n"
-	if err := f.c.Send(context.Background(), run.ID, Input{ID: "indented", Replaces: previous, Text: indented}); err != nil {
+	if err := f.c.Send(context.Background(), run.ID, Input{ID: "indented", Text: indented}); err != nil {
 		t.Fatal(err)
 	}
 	f.until(run.ID, "sending indented", func(v View) bool { return v.Queue.ID == "indented" && v.Queue.State == runs.Sending })

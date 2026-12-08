@@ -1,7 +1,9 @@
 // The live composer, queue, interrupt and End session: bin/lunar, a temporary
-// data root, real tmux sessions and a real browser. The seeded runs have no
-// adapter, so a queued message stays queued; delivery is covered by the
-// internal/launch tests. Interrupts and unresolved deliveries are scripted.
+// data root, real tmux sessions and a real browser. The seeded runs show no
+// runtime screen, so a queued message stays queued and no request is offered;
+// delivery and requests changing under a send or interrupt are covered by the
+// internal/launch tests. Interrupts, requests, stale refusals and unresolved
+// deliveries are scripted.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -60,6 +62,12 @@ try {
     const { loadInteraction } = await import("/adapter.js");
     return loadInteraction(id);
   }, run);
+  // Adds an outstanding request to what the page reads, until `request` is null.
+  let request = null;
+  const asking = async (route) => {
+    const json = await (await route.fetch()).json();
+    await route.fulfill({ json: { ...json, request } });
+  };
   const type = async (text) => { await box.fill(text); await until(() => send.isEnabled()); };
 
   step("Composing");
@@ -116,13 +124,15 @@ try {
   await box.press("Escape");
   await page.waitForTimeout(500);
   check("an idle agent is not interrupted", interrupts.length === 2);
-  seed("append", one, [working, ["request", { id: "q1", type: "permission", title: "Run it?" }]]);
-  await until(async () => (await view(one)).request?.id === "q1");
+  request = { id: "q1" };
+  await page.route("**/interaction", asking);
+  seed("append", one, [working]);
+  await until(() => page.locator(".stop-turn").isVisible());
   await page.waitForTimeout(1500);
   await box.press("Escape");
   check("a pending request is named", await until(() => interrupts.length === 3) && interrupts[2].request === "q1");
   await until(() => page.locator(".stop-turn").isEnabled()); // answered, before unrouting
-  seed("append", one, [["resolved", { id: "q1" }]]);
+  request = null;
   await page.unroute("**/interrupt");
   await page.waitForTimeout(1500);
 
@@ -174,17 +184,24 @@ try {
     await box.press("Enter");
     await until(() => doubt.isVisible());
     await box.fill(draft);
-    seed("append", one, [["request", { id: `r${i}`, type: "permission", title: "Run it?" }]]);
-    await until(async () => (await view(one)).request?.id === `r${i}`);
+    request = { id: `r${i}` };
     await page.unroute("**/queue");
+    // As Lunar answers a send that names no request while one is outstanding.
+    const named = [];
+    await page.route("**/queue", (route) => {
+      named.push(route.request().postDataJSON().request);
+      return route.fulfill({ status: 409, json: { error: "stale" } });
+    });
     await page.locator(".retry-send").click();
     check(`keeps its text beside ${draft ? "an edited" : "a cleared"} draft`,
-      await value(draft ? `do not lose me\n\n${draft}` : "do not lose me") && await until(() => doubt.isHidden()) && await noQueue());
-    seed("append", one, [["resolved", { id: `r${i}` }]]);
-    await until(async () => !(await view(one)).request);
+      await value(draft ? `do not lose me\n\n${draft}` : "do not lose me") && await until(() => doubt.isHidden()) && await noQueue()
+        && named.join("|") === "" && named.length === 1);
+    await page.unroute("**/queue");
+    request = null;
     await page.waitForTimeout(1500); // for the page to read that too
     await box.fill("");
   }
+  await page.unroute("**/interaction", asking);
 
   step("An unconfirmed send that was delivered is not queued again");
   const ids = [];
