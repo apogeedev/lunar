@@ -30,8 +30,10 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, cont
 				writeError(w, err)
 				return
 			}
-			// A launch waiting at folder trust needs the user.
-			if control.PendingTrust(run.ID) != nil {
+			// A launch waiting at folder trust, or at a screen Lunar has no
+			// control for, needs the user.
+			blocked, _ := control.Blocked(run)
+			if control.PendingTrust(run.ID) != nil || blocked != "" && activity.State == runs.ActivityStarting {
 				activity.State = runs.ActivityAttention
 			}
 			out[i] = liveRun{run, activity}

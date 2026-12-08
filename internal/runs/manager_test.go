@@ -820,3 +820,51 @@ func TestEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// What a worker says as it fails to start is kept with the run.
+func TestFailedWorkerLeavesItsLastWords(t *testing.T) {
+	f := newFixture(t)
+	for _, ready := range []bool{false, true} {
+		proceed := filepath.Join(t.TempDir(), "go")
+		run, err := f.m.Start(context.Background(), f.spec("card"), "", func(Run) (Command, error) {
+			return Command{Argv: []string{"/bin/sh", "-c", `while [ ! -e "$1" ]; do sleep 0.02; done; echo "bad config: line 3"; exit 2`, "sh", proceed}}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ready {
+			if err := f.m.MarkReady(context.Background(), run.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(proceed, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.settle(run.ID, Ended)
+		events, err := f.m.Events(context.Background(), run.ID, Page{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ready && len(events) != 0 {
+			t.Fatalf("a run that was ready got %s", events[0].Payload)
+		}
+		if !ready && (len(events) != 1 || events[0].Kind != "notice" || !strings.HasSuffix(string(events[0].Payload), `bad config: line 3"}`)) {
+			t.Fatalf("events = %+v", events)
+		}
+	}
+}
+
+func TestMissingTmuxReservesNothing(t *testing.T) {
+	m, err := Open(context.Background(), t.TempDir(), Options{Tmux: "no-such-tmux", SocketDir: filepath.Join(t.TempDir(), "sockets")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	run, err := m.Start(context.Background(), Spec{CardID: "card", Cwd: t.TempDir(), Runtime: "fixture"}, "k", sleeper)
+	if !errors.Is(err, ErrNoTmux) || run.ID != "" {
+		t.Fatalf("got %+v, %v", run, err)
+	}
+	if _, err := m.ByKey(context.Background(), "card", "k"); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+}

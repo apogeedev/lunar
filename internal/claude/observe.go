@@ -177,10 +177,10 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 		}
 	case bypassScreen:
 		// Accepting this is the user's own decision, made in Claude Code.
+		seen.Blocked = bypassWarning
 		if !o.st.Bypass {
 			o.st.Bypass = true
-			o.emit("bypass", "notice", map[string]string{"text": "Claude Code is waiting for you to accept its Bypass Permissions warning. " +
-				"Lunar does not accept it: end this run, run \"claude --dangerously-skip-permissions\" once in a terminal, accept, and start again."})
+			o.emit("bypass", "notice", map[string]string{"text": bypassWarning})
 		}
 	case questionScreen, reviewScreen, choiceScreen:
 		seen.Phase = launch.Selector
@@ -201,6 +201,9 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	seen.Records, seen.Cursor = o.out, string(next)
 	return seen, nil
 }
+
+const bypassWarning = "Claude Code is waiting for you to accept its Bypass Permissions warning. " +
+	"Lunar does not accept it: end this run, run \"claude --dangerously-skip-permissions\" once in a terminal, accept, and start again."
 
 // settled reports whether the run's trust dialog has been up long enough.
 func (a *Adapter) settled(run runs.Run) (bool, error) {

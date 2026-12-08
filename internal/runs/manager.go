@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -126,6 +127,17 @@ func (m *Manager) start(ctx context.Context, spec Spec, requestKey string, kicko
 		}
 		if err := privateDir(filepath.Dir(m.socket)); err != nil {
 			return err
+		}
+		// Nothing new is reserved that could not be spawned. A run that holds the
+		// card or the key is still the answer.
+		if _, missing := exec.LookPath(m.tmux.bin); missing != nil {
+			held, err := m.store.runs(ctx, `card_id = ? AND (state <> ? OR request_key = NULLIF(?, ''))`, spec.CardID, Ended, requestKey)
+			if err != nil {
+				return err
+			}
+			if len(held) == 0 {
+				return errors.Join(ErrNoTmux, missing)
+			}
 		}
 		var created bool
 		var err error
@@ -276,6 +288,7 @@ func (m *Manager) observe(ctx context.Context, run Run, list func(string) ([]pan
 	case found && !row.dead:
 		return present, row.Pane
 	case found:
+		m.lastWords(ctx, run, row.Pane)
 		if err := m.tmux.kill(ctx, run.Socket, run.ID, row.Pane); err != nil {
 			return unclear, Pane{}
 		}
@@ -289,6 +302,20 @@ func (m *Manager) observe(ctx context.Context, run Run, list func(string) ([]pan
 		}
 	}
 	return gone, Pane{}
+}
+
+// lastWords records what a worker printed before it failed to start, which is
+// where a runtime says why. It is best effort.
+func (m *Manager) lastWords(ctx context.Context, run Run, pane Pane) {
+	if run.State == Ready {
+		return
+	}
+	if said := m.tmux.lastLines(ctx, run.Socket, pane); said != "" {
+		payload, err := json.Marshal(map[string]string{"text": "The runtime stopped before it was ready. It last printed:\n\n" + said})
+		if err == nil {
+			_, _, _ = m.store.appendEvent(ctx, run.ID, "lunar:last-words", "notice", payload)
+		}
+	}
 }
 
 // observeReserved looks for the pane of a run without a recorded identity. The
@@ -306,8 +333,11 @@ func (m *Manager) observeReserved(ctx context.Context, run Run, rows []paneRow) 
 		}
 	}
 	if len(live) == 0 {
-		if len(dead) > 0 && m.tmux.kill(ctx, run.Socket, run.ID, dead[0].Pane) != nil {
-			return unclear, Pane{}
+		if len(dead) > 0 {
+			m.lastWords(ctx, run, dead[0].Pane)
+			if m.tmux.kill(ctx, run.Socket, run.ID, dead[0].Pane) != nil {
+				return unclear, Pane{}
+			}
 		}
 		return gone, Pane{}
 	}

@@ -166,8 +166,8 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 // to them: Codex remembers the choice in their own configuration.
 func announced(run runs.Run) string {
 	return fmt.Sprintf("Codex is offering a new model and waits for your choice, so your message has not been sent. "+
-		"In a terminal, run: tmux -S '%s' attach -t '%s' and choose “Use existing model” to keep the model you "+
-		"selected. Or end the run.", strings.ReplaceAll(run.Socket, "'", `'\''`), run.Pane.PaneID)
+		"In a terminal, run: %s and choose “Use existing model” to keep the model you "+
+		"selected. Or end the run.", run.Attach())
 }
 
 // view says what the screen waits for, and records the dialogs that only the

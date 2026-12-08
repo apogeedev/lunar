@@ -119,7 +119,9 @@ func (t tmux) spawn(ctx context.Context, socket, runID, cwd string, env, argv []
 	for _, v := range argv {
 		args = append(args, argument(v))
 	}
-	args = append(args, ";", "set-option", "-t", "="+name+":", marker, runID)
+	args = append(args, ";", "set-option", "-t", "="+name+":", marker, runID,
+		// What a failed worker printed stays to be read; see lastWords.
+		";", "set-option", "-p", "-t", "="+name+":", "remain-on-exit", "failed")
 	stdout, stderr, err := t.command(ctx, socket, args...)
 	if err != nil {
 		return Pane{}, fmt.Errorf("start tmux session: %v: %s", err, stderr)
@@ -162,6 +164,24 @@ func (t tmux) kill(ctx context.Context, socket, runID string, p Pane) error {
 		return fmt.Errorf("end tmux pane: %v: %s: %w", err, stderr, ErrUncertain)
 	}
 	return nil
+}
+
+// lastLines returns the end of what a dead pane printed.
+func (t tmux) lastLines(ctx context.Context, socket string, p Pane) string {
+	out, _, err := t.command(ctx, socket, "capture-pane", "-p", "-J", "-S", "-200", "-t", p.PaneID)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	// tmux adds a line of its own, at the bottom of the screen.
+	if strings.HasPrefix(lines[len(lines)-1], "Pane is dead") {
+		lines = lines[:len(lines)-1]
+	}
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " \r")
+	}
+	lines = strings.Split(strings.TrimSpace(strings.Join(lines, "\n")), "\n")
+	return strings.Join(lines[max(0, len(lines)-20):], "\n")
 }
 
 // equals is a tmux format that is true when the variable name has value.

@@ -499,7 +499,7 @@ func TestBypassWarningIsLeftToTheUser(t *testing.T) {
 	r := newRig(t)
 	frame := rule + "\n WARNING: Claude Code running in Bypass Permissions mode\n\n ❯ No, exit\n   Yes, I accept\n\n Enter to confirm · Esc to cancel"
 	for range 2 {
-		if seen := r.observe(frame); seen.Phase != launch.Booting || seen.Trust != nil {
+		if seen := r.observe(frame); seen.Phase != launch.Booting || seen.Trust != nil || seen.Blocked == "" {
 			t.Fatalf("%+v", seen)
 		}
 	}

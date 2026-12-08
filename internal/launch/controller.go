@@ -46,6 +46,9 @@ type Options struct {
 	AckTimeout time.Duration
 	// TrustTimeout bounds each wait for a trust dialog to react; 3s by default.
 	TrustTimeout time.Duration
+	// StartTimeout is how long a run may show nothing Lunar recognizes before
+	// the user is told; 30s by default. The run goes on.
+	StartTimeout time.Duration
 }
 
 // Controller drives the runs of one data root. It is safe for concurrent use.
@@ -63,6 +66,8 @@ type Controller struct {
 	offScreen map[string]string
 	// blocked is the Blocked of each run's latest observation.
 	blocked map[string]string
+	// booting is since when each starting run has shown nothing recognized.
+	booting map[string]time.Time
 }
 
 // New makes a Controller. Its state is read back from the run store, so a new
@@ -74,9 +79,12 @@ func New(agents *runs.Manager, store *board.Store, opts Options) *Controller {
 	if opts.TrustTimeout == 0 {
 		opts.TrustTimeout = 3 * time.Second
 	}
+	if opts.StartTimeout == 0 {
+		opts.StartTimeout = 30 * time.Second
+	}
 	return &Controller{runs: agents, board: store, opts: opts,
 		locks: map[string]*sync.Mutex{}, prompt: map[string]shownDialog{},
-		offScreen: map[string]string{}, blocked: map[string]string{}}
+		offScreen: map[string]string{}, blocked: map[string]string{}, booting: map[string]time.Time{}}
 }
 
 func (c *Controller) lock(runID string) func() {
@@ -255,6 +263,7 @@ func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 	}
 	if !run.Live() {
 		c.setTrust(run, nil)
+		c.setBooting(runID, false)
 		if _, err := c.observe(ctx, adapter, run, "", state.Cursor); err != nil {
 			return err
 		}
@@ -294,6 +303,7 @@ func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 		}
 		run.State = runs.Ready
 	}
+	c.setBooting(runID, run.State == runs.Starting && seen.Phase == Booting)
 	if err := c.expire(ctx, runID); err != nil {
 		return err
 	}
@@ -365,6 +375,34 @@ func (c *Controller) unobserved(runID string) {
 	defer c.mu.Unlock()
 	delete(c.offScreen, runID)
 	delete(c.blocked, runID)
+}
+
+func (c *Controller) setBooting(runID string, booting bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !booting {
+		delete(c.booting, runID)
+	} else if c.booting[runID].IsZero() {
+		c.booting[runID] = time.Now()
+	}
+}
+
+// Blocked says why a starting run needs the user outside Lunar, or is empty.
+// slow means only that nothing recognized has shown for long.
+func (c *Controller) Blocked(run runs.Run) (reason string, slow bool) {
+	if run.State != runs.Starting {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.blocked[run.ID] != "" {
+		return c.blocked[run.ID], false
+	}
+	if since, ok := c.booting[run.ID]; !ok || time.Since(since) < c.opts.StartTimeout {
+		return "", false
+	}
+	return "Your prompt has not been sent. The runtime may be showing a sign-in, an update or an error that Lunar doesn’t recognize. " +
+		"To see it, run in a terminal: " + run.Attach() + " — or end the session.", true
 }
 
 // expire gives up waiting for acknowledgments that are overdue.
@@ -945,6 +983,8 @@ type View struct {
 	Awaiting *RequestState `json:"awaiting,omitempty"`
 	// Blocked says why a starting run cannot go on by itself, if it is known.
 	Blocked string `json:"blocked,omitempty"`
+	// Slow means Blocked is a guess: the run has only taken long to start.
+	Slow bool `json:"slow,omitempty"`
 }
 
 // RequestState is the outstanding request and how answering it has gone.
@@ -965,11 +1005,7 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 		return v, err
 	}
 	v.Trust = c.PendingTrust(runID)
-	if v.Run.State == runs.Starting {
-		c.mu.Lock()
-		v.Blocked = c.blocked[runID]
-		c.mu.Unlock()
-	}
+	v.Blocked, v.Slow = c.Blocked(v.Run)
 	if v.Kickoff, err = c.runs.Input(ctx, runID, runs.Kickoff); err != nil {
 		return v, err
 	}

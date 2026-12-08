@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // database/sql driver "sqlite"
@@ -44,6 +45,7 @@ var (
 	ErrNotFound    = errors.New("run not found")
 	ErrCardBusy    = errors.New("card already has a live run")
 	ErrUncertain   = errors.New("tmux state is unknown")
+	ErrNoTmux      = errors.New("tmux is not installed")
 	ErrConflict    = errors.New("run is not in a state that allows this")
 	errKeyMismatch = fmt.Errorf("request key reused with other selections: %w", ErrConflict)
 )
@@ -87,6 +89,11 @@ type Run struct {
 
 // Live reports whether the run still holds its card.
 func (r Run) Live() bool { return r.State != Ended }
+
+// Attach is the shell command that opens the run's pane in a terminal.
+func (r Run) Attach() string {
+	return fmt.Sprintf("tmux -S '%s' attach -t '%s'", strings.ReplaceAll(r.Socket, "'", `'\''`), r.Pane.PaneID)
+}
 
 // Event is one entry of a run's record, numbered from 1 within the run.
 type Event struct {

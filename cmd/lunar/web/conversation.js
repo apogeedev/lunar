@@ -399,7 +399,7 @@ function launchBanner(card, shownRun, changed) {
       retry.addEventListener("click", () => startAgain(card));
       return [...text("failed",
         run.endReason === "spawn_failed" ? `${runtime} couldn’t start` : "The session ended before your prompt was confirmed",
-        "Your prompt is saved in the launcher."), retry];
+        "Your prompt is saved in the launcher. Anything the runtime reported is below."), retry];
     }
     // The runtime would have changed the text, so none of it was written.
     if (kickoff.state === "failed") {
@@ -411,7 +411,7 @@ function launchBanner(card, shownRun, changed) {
         "It was not sent again. Your prompt is saved in this card’s launcher.");
     }
     // A screen only the user can get past, outside Lunar.
-    if (view.blocked) return text(`blocked ${view.blocked}`, `${runtime} is waiting for you`, view.blocked);
+    if (view.blocked) return text(`blocked ${view.blocked}`, view.slow ? `${runtime} is taking long to start` : `${runtime} is waiting for you`, view.blocked);
     return text("pending", `Starting ${runtime}…`, "Your prompt will be sent when it is ready.");
   }
 

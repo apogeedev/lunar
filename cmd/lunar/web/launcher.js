@@ -15,6 +15,7 @@ const LAUNCH_ERRORS = {
   folder_unavailable: "That folder can’t be opened. Choose another one.",
   folder_not_found: "That folder is no longer registered. Choose another one.",
   runtime_unsupported: "Lunar can’t start this runtime yet.",
+  tmux_missing: "Lunar runs agents in tmux, which isn’t installed or isn’t on its PATH. Install tmux 3.2 or newer, restart Lunar if needed, and try again.",
   card_not_found: "This card is no longer on the board.",
   card_busy: "This card already has a live conversation.",
   mode_changed: "The permission mode has changed. Review it before starting.",

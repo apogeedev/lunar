@@ -21,14 +21,16 @@ import (
 // gate is the shell script a pane runs, with the claim path, the run's
 // directory and then the worker's command as its arguments. exec keeps the
 // recorded PID. It enters the directory itself, before claiming, because tmux
-// starts a pane elsewhere without complaint when it cannot.
-const gate = `cd -P -- "$2" || exit 1
+// starts a pane elsewhere without complaint when it cannot. Giving up exits with
+// 0: the pane of a failed command is kept, and nobody would remove that of a run
+// already given up.
+const gate = `cd -P -- "$2" || exit 0
 lunar_started=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$) &&
 printf '%s\n%s\n' $$ "$lunar_started" >"$1.$$" &&
 /bin/ln "$1.$$" "$1" 2>/dev/null
 lunar_status=$?
 /bin/rm -f "$1.$$"
-[ $lunar_status -eq 0 ] || exit 1
+[ $lunar_status -eq 0 ] || exit 0
 shift 2
 exec "$@"`
 

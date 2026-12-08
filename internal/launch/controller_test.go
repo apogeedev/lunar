@@ -1788,3 +1788,24 @@ func TestUnconfirmedAnswerStaysInView(t *testing.T) {
 		return v.Request != nil && v.Request.Answer == runs.Unknown && v.Request.Error == "no_acknowledgment"
 	})
 }
+
+// A runtime stuck at a screen Lunar does not know is reported, not ended, and
+// gets its prompt once it is ready after all.
+func TestUnrecognizedStartIsReported(t *testing.T) {
+	f := newFixture(t, "none")
+	f.c.opts.StartTimeout = 200 * time.Millisecond
+	f.write("screen", "sign in first")
+	run := f.launch()
+	v := f.until(run.ID, "reported", func(v View) bool { return v.Blocked != "" })
+	if !v.Slow || v.Run.State != runs.Starting || v.Kickoff.State != runs.Queued || !strings.Contains(v.Blocked, v.Run.Attach()) {
+		t.Fatalf("view = %+v", v)
+	}
+	if got := f.inputs(); len(got) != 0 {
+		t.Fatalf("typed %q", got)
+	}
+	f.write("screen", "composer")
+	if v := f.until(run.ID, "delivered", delivered); v.Blocked != "" || v.Slow {
+		t.Fatalf("still reported: %+v", v)
+	}
+	f.unchanged()
+}
