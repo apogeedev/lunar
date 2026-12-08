@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -410,6 +411,23 @@ const (
 	exportTries = 3
 )
 
+// storage is the environment by which OpenCode finds the sessions of a run's
+// server, as servePass noted it. A run from before that was noted has none, and
+// is looked for where Lunar's own environment says.
+func (a *Adapter) storage(runID string) []string {
+	noted, err := os.ReadFile(filepath.Join(a.runDir(runID), "storage"))
+	values := strings.Split(string(noted), "\x00")
+	if err != nil || len(values) != 4 {
+		return nil
+	}
+	// To OpenCode an empty value is an unset one.
+	env := []string{"OPENCODE_DB=" + values[1], "OPENCODE_DISABLE_CHANNEL_DB=" + values[2]}
+	if values[0] != "" {
+		env = append(env, "XDG_DATA_HOME="+values[0])
+	}
+	return env
+}
+
 // export reads a session's messages from OpenCode's own storage, which needs no
 // server. It runs outside the project and without the user's plugins.
 func (a *Adapter) export(ctx context.Context, runID, session string) ([]message, error) {
@@ -427,7 +445,7 @@ func (a *Adapter) export(ctx context.Context, runID, session string) ([]message,
 	ctx, cancel := context.WithTimeout(ctx, exportBound)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "export", session)
-	cmd.Env = append(Env{}.base(), "OPENCODE_PURE=1")
+	cmd.Env = append(append(Env{}.base(), "OPENCODE_PURE=1"), a.storage(runID)...)
 	cmd.Dir = os.TempDir()
 	cmd.Stdout = out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

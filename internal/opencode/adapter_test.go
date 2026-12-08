@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -569,6 +570,54 @@ func TestEndedRunIsReadFromStorage(t *testing.T) {
 	}
 	if seen.Records[0].SourceKey != polled.Records[0].SourceKey || seen.Records[0].Accepts != "Go on" {
 		t.Fatalf("%+v\n%+v", polled.Records[0], seen.Records[0])
+	}
+}
+
+// An ended run is read from where its own server kept it, whatever the
+// environment of the Lunar that reads it.
+func TestEndedRunIsReadFromItsOwnStorage(t *testing.T) {
+	for _, v := range []struct {
+		name   string
+		worker []string
+		want   string
+	}{
+		{"its data directory", []string{"HOME=/h", "XDG_DATA_HOME=/its data"}, "/its data||"},
+		{"a relative one", []string{"HOME=/h", "XDG_DATA_HOME=its"}, "CWD/its||"},
+		{"the default", []string{"HOME=/h"}, "/h/.local/share||"},
+		{"a database of its own", []string{"HOME=/h", "OPENCODE_DB=its.db", "OPENCODE_DISABLE_CHANNEL_DB=1"}, "/h/.local/share|its.db|1"},
+		{"a run that noted nothing", nil, "/lunar|lunar.db|true"},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			a, _, run, frame := fakeRun(t, "auto")
+			observe(t, a, run, frame, "")
+			cwd, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v.worker != nil {
+				argv := []string{"-c", servePass, "lunar", filepath.Join(a.runDir(run.ID), "password"), "/usr/bin/true"}
+				worker := exec.Command("/bin/sh", argv...)
+				worker.Dir, worker.Env = cwd, v.worker
+				if out, err := worker.CombinedOutput(); err != nil || len(out) > 0 {
+					t.Fatalf("%v: %s", err, out)
+				}
+			}
+			t.Setenv("XDG_DATA_HOME", "/lunar")
+			t.Setenv("OPENCODE_DB", "lunar.db")
+			t.Setenv("OPENCODE_DISABLE_CHANNEL_DB", "true")
+			script := `#!/bin/sh
+printf '{"messages":[{"info":{"id":"m","role":"assistant","time":{"completed":2}},"parts":[{"id":"p","type":"text","text":"%s"}]}]}' \
+	"$XDG_DATA_HOME|$OPENCODE_DB|$OPENCODE_DISABLE_CHANNEL_DB"
+`
+			if err := os.WriteFile(a.Path, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			run.State = runs.Ended
+			want := `"` + strings.Replace(v.want, "CWD", cwd, 1) + `"`
+			if got := payloads(observe(t, restarted(a), run, "", "")); !strings.Contains(got, want) {
+				t.Fatalf("want %s in\n%s", want, got)
+			}
+		})
 	}
 }
 

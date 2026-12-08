@@ -29,8 +29,16 @@ const (
 	// pollBound keeps a hung server from holding up a run's controller.
 	pollBound = 5 * time.Second
 	// servePass reads the password from a private file, which keeps it out of
-	// every command line.
-	servePass = `OPENCODE_SERVER_PASSWORD=$(/bin/cat "$1") || exit 1
+	// every command line. Beside it, it notes where this server keeps its
+	// sessions: the pane's environment is the tmux server's, which need not be
+	// that of the Lunar that started the run, or of the one that reads its end.
+	servePass = `lunar_data=${XDG_DATA_HOME:-${HOME:+$HOME/.local/share}}
+case $lunar_data in
+'' | /*) ;;
+*) lunar_data=$PWD/$lunar_data ;;
+esac
+(umask 077 && printf '%s\0' "$lunar_data" "$OPENCODE_DB" "$OPENCODE_DISABLE_CHANNEL_DB" >"${1%/*}/storage")
+OPENCODE_SERVER_PASSWORD=$(/bin/cat "$1") || exit 1
 export OPENCODE_SERVER_PASSWORD
 shift
 exec "$@"`

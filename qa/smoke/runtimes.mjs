@@ -211,10 +211,10 @@ let focus; // the run a failure is about
 try {
   lunar = await startLunar(data, env);
   const base = lunar.url;
-  const restart = async (meanwhile) => {
+  const restart = async (meanwhile, changed) => {
     await lunar.stop();
     await meanwhile?.();
-    lunar = await startLunar(data, env, new URL(base).host);
+    lunar = await startLunar(data, { ...env, ...changed }, new URL(base).host);
   };
   const api = async (path, body, method = body ? "POST" : "GET") => {
     const { token } = await (await fetch(`${base}/api/session`)).json();
@@ -480,8 +480,11 @@ try {
     check("the card has not moved", (await column(work)) === columns[id]);
   }
 
-  for (const id of ids) {
-    step(`${NAMES[id]}: a session killed outside Lunar, beside another`);
+  // Where the runtimes would keep their sessions had they been started anew. The
+  // sessions already there stay where they were.
+  const moved = { XDG_DATA_HOME: join(home, "moved/share"), OPENCODE_DB: "moved.db", CODEX_HOME: join(home, "moved/codex"), CLAUDE_CONFIG_DIR: join(home, "moved/claude") };
+  for (const [id, changed] of ids.flatMap((id) => [[id], [id, moved]])) {
+    step(`${NAMES[id]}: a session killed outside Lunar, beside another${changed ? ", and Lunar restarted with other data directories" : ""}`);
     const [gone, kept] = [await card("Killed card", "done"), await card("Kept card", "done")];
     const other = await launch(kept, id, main, "Stay");
     await until(async () => (await viewOf(other.run)).kickoff.state === "delivered", 45000);
@@ -496,7 +499,7 @@ try {
       release();
       finished = await until(() => hasFinished(id, run, unseen), 20000);
       tmux("kill-session", "-t", `=lunar-${run}`);
-    });
+    }, changed);
     check("its reply is complete, with Lunar stopped, before the kill", finished);
     await page.reload();
     check("the conversation becomes read-only", await until(async () => (await state.getAttribute("data-state")) === "ended", 15000) && await until(async () => (await box.count()) === 0));
@@ -505,6 +508,7 @@ try {
       && (await reading.getByText(unseen).count()) === 1, await reading.textContent());
     check("only its rail entry goes", (await railItem(run).count()) === 0 && (await railItem(other.run).count()) === 1);
     check("the other session is live", pane(other.run) !== "(no pane)" && (await viewOf(other.run)).run.state === "ready");
+    if (changed) await restart();
     const again = await launch(gone, id, main, "A fresh start");
     check("a fresh start is blank and new", again.blank && again.run !== run && await shows(reading.getByText("A fresh start"))
       && (await reading.getByText("Last words here").count()) === 0);
