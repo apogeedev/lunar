@@ -1306,3 +1306,42 @@ func TestPlanActionsFollowTheDialog(t *testing.T) {
 		}
 	}
 }
+
+// A failed turn writes no turn_duration, so an idle report has to follow the
+// message in whichever order the hooks and the transcript are read.
+func TestFailedTurnIsReportedOverAfterItsMessage(t *testing.T) {
+	for name, hooksFirst := range map[string]bool{"hooks first": true, "transcript first": false} {
+		r := newRig(t)
+		lines := func() {
+			r.said("m1", "user", "go")
+			r.append(map[string]any{"type": "assistant", "uuid": "e1", "isApiErrorMessage": true,
+				"message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "API Error"}}}})
+		}
+		hooks := func() {
+			r.hook("UserPromptSubmit", map[string]any{})
+			r.hook("StopFailure", map[string]any{"error": "refused"})
+		}
+		first, second := lines, hooks
+		if hooksFirst {
+			first, second = hooks, lines
+		}
+		first()
+		r.observe("")
+		second()
+		// The cursor carries what is still awaited across a restart.
+		r.a = New(r.a.opts)
+		r.observe("")
+		message, idle := -1, -1
+		for i, e := range r.events {
+			switch {
+			case e.SourceKey == "message:m1":
+				message = i
+			case e.Kind == runs.EventStatus && strings.Contains(string(e.Payload), `"idle"`):
+				idle = i
+			}
+		}
+		if message < 0 || idle < message {
+			t.Errorf("%s: message at %d, idle at %d: %+v", name, message, idle, r.events)
+		}
+	}
+}

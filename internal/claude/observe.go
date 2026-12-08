@@ -65,6 +65,9 @@ type state struct {
 	Bypass     bool `json:"bypass,omitempty"`
 	// Stopped means a turn ended and no composer has been seen since.
 	Stopped bool `json:"stopped,omitempty"`
+	// Failed means a hook reported that the turn failed, and the transcript's
+	// line for the error may still be to come.
+	Failed bool `json:"failed,omitempty"`
 }
 
 // is reports whether the call is that agent's, of that tool with that input.
@@ -678,6 +681,7 @@ func (a *Adapter) readHooks(run runs.Run) (out []hookFile, err error) {
 func (o *observation) hook(h hookFile) error {
 	switch h.Event {
 	case "UserPromptSubmit":
+		o.st.Failed = false
 		o.status("hook:"+h.file, "working", "")
 	case "PermissionRequest":
 		if h.Tool == askTool || h.Tool == planTool {
@@ -707,9 +711,10 @@ func (o *observation) hook(h hookFile) error {
 			o.finished(h.ToolUseID, h.Response, h.Error != "", h.Error)
 		}
 	case "Stop":
-		o.st.Stopped = true
+		o.st.Stopped, o.st.Failed = true, false
 		o.status("hook:"+h.file, "idle", "")
 	case "StopFailure":
+		o.st.Failed = true
 		o.status("hook:"+h.file, "idle", cmp.Or(h.Message, h.Error, "The turn failed."))
 	}
 	return nil
@@ -953,6 +958,13 @@ func (o *observation) entry(e entry, sent []json.RawMessage) {
 	if e.Type == "assistant" {
 		if e.APIError {
 			o.emit("message:"+e.UUID, "notice", map[string]string{"text": all})
+			// The hooks can be read before the lines of their turn. A failed turn
+			// writes no turn_duration, so report it over again here, after the
+			// message it was given: the next one waits for that.
+			if o.st.Failed {
+				o.st.Failed = false
+				o.status("failed:"+e.UUID, "idle", "")
+			}
 			return
 		}
 		if strings.TrimSpace(all) != "" {
