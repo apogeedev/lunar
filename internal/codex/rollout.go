@@ -123,6 +123,8 @@ type call struct {
 
 // state is the adapter's cursor.
 type state struct {
+	// Home is the Codex directory the rollout is looked for in.
+	Home string `json:"home,omitempty"`
 	// Path and Offset are where the run's rollout is read from, once found.
 	Path    string `json:"path,omitempty"`
 	Offset  int64  `json:"offset,omitempty"`

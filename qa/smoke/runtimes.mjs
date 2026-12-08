@@ -347,6 +347,10 @@ try {
   check("a folder is added in Settings", await addFolder(main));
   check("the mode is chosen there", await chooseMode("YOLO") && await chooseMode("Auto"));
 
+  // Where the runtimes would keep their sessions had they been started anew. The
+  // sessions already there stay where they were.
+  const moved = { XDG_DATA_HOME: join(home, "moved/share"), OPENCODE_DB: "moved.db", CODEX_HOME: join(home, "moved/codex"), CLAUDE_CONFIG_DIR: join(home, "moved/claude") };
+
   const columns = { claude: "draft", codex: "in_progress", opencode: "in_review" };
   for (const id of ids) {
     const name = NAMES[id];
@@ -372,9 +376,9 @@ try {
       const trust = banner.getByRole("button", { name: "Trust", exact: true });
       check("folder trust is asked, naming the folder", await shows(trust) && (await banner.textContent()).includes(`${name} needs your permission to open ${main}`));
       check("nothing has been sent", turns(id, "Look at") === 0 && (await viewOf(run)).kickoff.state === "queued");
-      await restart();
+      await restart(null, moved);
       await page.reload();
-      check("a restart keeps the launch waiting", await shows(trust) && (await runOf(work)).id === run && turns(id, "Look at") === 0);
+      check("a restart with other data directories keeps the launch waiting", await shows(trust) && (await runOf(work)).id === run && turns(id, "Look at") === 0);
       await trust.click();
     }
     check("a tool permission is asked", await shows(decision.getByText(`bdd show ${work}`)), await banner.textContent());
@@ -398,14 +402,17 @@ try {
     check("the question shows", await shows(decision.getByText("Which color?")));
     await decision.getByRole("radio", { name: "Blue" }).check();
     const asked = (await viewOf(run)).request.id;
-    await restart();
+    const answered = async () => (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "resolved" && e.payload.answers);
+    const answeredBefore = (await answered()).length;
+    await restart(null, moved);
     await page.reload();
-    check("a restart keeps the run, its question and the draft answer", await shows(decision.getByText("Which color?"))
+    check("a restart with other data directories keeps the run, its question and the draft answer", await shows(decision.getByText("Which color?"))
       && (await runOf(work)).id === run && (await viewOf(run)).request?.id === asked && await decision.getByRole("radio", { name: "Blue" }).isChecked());
     await decision.getByRole("radio", { name: "Large" }).check();
     await decision.locator(".submit").click();
     check("the answers are confirmed", await shows(reading.getByText("Answered question")) && await idle());
-    const resolved = (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "resolved").at(-1).payload;
+    const resolved = (await answered()).at(-1)?.payload ?? {};
+    check("once, in the same run", (await answered()).length === answeredBefore + 1 && (await runOf(work)).id === run && (await viewOf(run)).run.state === "ready");
     check("as chosen", JSON.stringify(resolved.answers?.map((a) => a.selected)) === '[["Blue"],["Large"]]', JSON.stringify(resolved));
 
     step(`${name}: messages to the letter`);
@@ -480,9 +487,6 @@ try {
     check("the card has not moved", (await column(work)) === columns[id]);
   }
 
-  // Where the runtimes would keep their sessions had they been started anew. The
-  // sessions already there stay where they were.
-  const moved = { XDG_DATA_HOME: join(home, "moved/share"), OPENCODE_DB: "moved.db", CODEX_HOME: join(home, "moved/codex"), CLAUDE_CONFIG_DIR: join(home, "moved/claude") };
   for (const [id, changed] of ids.flatMap((id) => [[id], [id, moved]])) {
     step(`${NAMES[id]}: a session killed outside Lunar, beside another${changed ? ", and Lunar restarted with other data directories" : ""}`);
     const [gone, kept] = [await card("Killed card", "done"), await card("Kept card", "done")];

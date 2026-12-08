@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -41,6 +42,11 @@ type Options struct {
 // Adapter is the launch.Adapter of Codex.
 type Adapter struct {
 	opts Options
+
+	mu sync.Mutex
+	// places are the Home and Path of each run's cursor as last observed, for
+	// Respond, which is given no cursor.
+	places map[string]state
 }
 
 var _ launch.Adapter = (*Adapter)(nil)
@@ -53,7 +59,7 @@ func New(opts Options) *Adapter {
 	if opts.Timeout == 0 {
 		opts.Timeout = 3 * time.Second
 	}
-	return &Adapter{opts: opts}
+	return &Adapter{opts: opts, places: map[string]state{}}
 }
 
 func (a *Adapter) home() (string, error) {
@@ -124,14 +130,13 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	}
 	r := &recorder{state: &s}
 	if s.Path == "" {
-		home, err := a.home()
-		if err != nil {
-			return launch.Observation{}, err
-		}
-		if s.Path, s.Session, err = find(home, run); err != nil {
+		if err := a.locate(&s, run); err != nil {
 			return launch.Observation{}, err
 		}
 	}
+	a.mu.Lock()
+	a.places[run.ID] = state{Home: s.Home, Path: s.Path}
+	a.mu.Unlock()
 	if s.Path != "" {
 		if err := r.read(); err != nil {
 			return launch.Observation{}, err
@@ -160,6 +165,18 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	}
 	seen.Records, seen.Cursor = r.records, string(raw)
 	return seen, nil
+}
+
+// locate looks for the run's rollout in the home the run was first observed
+// with. Lunar may since have been restarted with another.
+func (a *Adapter) locate(s *state, run runs.Run) (err error) {
+	if s.Home == "" {
+		if s.Home, err = a.home(); err != nil {
+			return err
+		}
+	}
+	s.Path, s.Session, err = find(s.Home, run)
+	return err
 }
 
 // announced is what to tell the user at a model announcement. Choosing is left
@@ -647,12 +664,15 @@ func after(wrote bool, err error) error {
 // about: its question open, its call the one the dialog binds to, or for a
 // selection no result since. It must be asked after sc was read.
 func (a *Adapter) live(run runs.Run, req request, sc screen) bool {
-	home, err := a.home()
-	if err != nil {
+	a.mu.Lock()
+	s := a.places[run.ID]
+	a.mu.Unlock()
+	if s.Path != "" {
+		s.Session = started(s.Path, run)
+	} else if a.locate(&s, run) != nil {
 		return false
 	}
-	var s state
-	if s.Path, s.Session, err = find(home, run); err != nil || s.Path == "" {
+	if s.Session == "" {
 		return false
 	}
 	if (&recorder{state: &s}).read() != nil {
@@ -776,5 +796,10 @@ func (a *Adapter) answer(ctx context.Context, run runs.Run, term launch.Terminal
 	return nil
 }
 
-// End implements launch.Adapter. Nothing is held for a run.
-func (a *Adapter) End(context.Context, runs.Run) error { return nil }
+// End implements launch.Adapter.
+func (a *Adapter) End(_ context.Context, run runs.Run) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.places, run.ID)
+	return nil
+}

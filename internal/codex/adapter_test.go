@@ -553,6 +553,56 @@ func TestIdenticalDialogOfAnotherCall(t *testing.T) {
 	}
 }
 
+// A run started before Lunar was restarted with another CODEX_HOME is still
+// found, followed and answered where it was.
+func TestRunKeepsItsHome(t *testing.T) {
+	home := t.TempDir()
+	restarted := func() *Adapter { return New(Options{Home: t.TempDir(), Timeout: 50 * time.Millisecond}) }
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	// Nothing is recorded yet while the folder waits to be trusted.
+	waiting := observe(t, New(Options{Home: home}), run, trustFrame, "")
+	path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second), escalate)
+	found := observe(t, restarted(), run, approvalFrame(0), waiting.Cursor)
+	if found.RuntimeSession != "s" || found.SelectorRequestID == "" {
+		t.Fatalf("not found after a restart: %+v", found)
+	}
+	// A cursor from before the home was kept has the path alone.
+	var old state
+	if err := json.Unmarshal([]byte(found.Cursor), &old); err != nil || old.Path != path {
+		t.Fatal(old.Path, err)
+	}
+	old.Home = ""
+	before, _ := json.Marshal(old)
+	raw, _ := json.Marshal(dialogRequest(&state{}, parse(approvalFrame(0)), "c1"))
+	for _, cursor := range []string{found.Cursor, string(before)} {
+		a := restarted()
+		observe(t, a, run, approvalFrame(0), cursor)
+		p := &pane{frames: []string{approvalFrame(0)}}
+		if err := a.Respond(context.Background(), run, p, raw, launch.Answer{Outcome: "allow"}); err != nil ||
+			!slices.Equal(p.writes, []string{"Enter"}) {
+			t.Fatal(err, p.writes)
+		}
+	}
+	// The rollout there is still read anew: once the call has ended, or the
+	// file is another run's, nothing is written.
+	for _, change := range []func(){
+		func() {
+			appendTo(t, path, `{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"\"\""}}`)
+		},
+		func() {
+			rolloutOf(t, home, "s", "/work/repo", "x-1", "other-run", time.Now().Add(time.Second), escalate)
+		},
+	} {
+		a := restarted()
+		observe(t, a, run, approvalFrame(0), found.Cursor)
+		change()
+		p := &pane{frames: []string{approvalFrame(0)}}
+		if err := a.Respond(context.Background(), run, p, raw, launch.Answer{Outcome: "allow"}); !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+			t.Fatal(err, p.writes)
+		}
+	}
+}
+
 func TestCommandMustBeProved(t *testing.T) {
 	frame := func(rows ...string) screen {
 		return parse("  Would you like to run the following command?\n\n  $ " + strings.Join(rows, "\n") +
