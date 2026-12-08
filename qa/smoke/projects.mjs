@@ -60,7 +60,7 @@ try {
   check("Unassigned is the only lane", (await lanes()) === "Unassigned", await lanes());
   check("totals read 0 projects", (await totals()) === "0 projects · 0 cards");
   check("Unassigned has no ×", (await page.locator(".remove-project").count()) === 0);
-  await lane("Unassigned").getByRole("button", { name: "+ new card" }).click();
+  await lane("Unassigned").getByRole("button", { name: "New card" }).click();
   await page.locator("#card-prompt").fill("Loose card");
   await page.getByRole("button", { name: "create" }).click();
   check("a card can be added to it", await lane("Unassigned").locator(".card").waitFor({ timeout: 3000 }).then(() => true, () => false));
@@ -118,10 +118,10 @@ try {
   check("× is not shown at rest", (await opacity(remove("Atlas"))) === "0");
   await lane("Atlas").getByRole("button", { name: "Atlas", exact: true }).focus();
   await page.keyboard.press("Tab");
-  check("× is shown on keyboard focus", await focused(remove("Atlas")) && (await opacity(remove("Atlas"))) === "1");
+  check("× is shown on keyboard focus", await focused(remove("Atlas")) && await until(async () => (await opacity(remove("Atlas"))) === "1", 1000));
   await add.focus();
-  await lane("Atlas").hover();
-  check("× is shown on lane hover", (await opacity(remove("Atlas"))) === "1");
+  await lane("Atlas").locator(".band").hover();
+  check("× is shown on lane header hover", await until(async () => (await opacity(remove("Atlas"))) === "1", 1000));
   if (shots) await page.screenshot({ path: join(shots, "remove-project.png") });
 
   await page.route("**/api/projects/atlas", (route) => route.fulfill({ status: 500, json: { error: "internal" } }), { times: 1 });
@@ -135,7 +135,7 @@ try {
   check("one click removes the lane", (await lanes()) === "Unassigned|Beacon|Cove", await lanes());
   check("no dialog opened", (await page.locator("dialog").count()) === 0);
   check("focus goes to +", await until(() => focused(add), 2000));
-  check("its cards leave the counts", (await totals()) === "2 projects · 1 card" && (await page.locator("#stage-counts").textContent()).includes("Done 0"), await totals());
+  check("its cards leave the counts", (await totals()) === "2 projects · 1 card" && (await page.locator(".columns .count").last().textContent()) === "0", await totals());
   check("its stored cards are unchanged", records() === stored);
 
   step("Restore it after a restart");
@@ -204,7 +204,7 @@ try {
   await remove("Atlas").click();
   await lane("Atlas").waitFor({ state: "detached", timeout: 3000 });
   check("only the removed lane leaves", (await lanes()) === full.replace("|Atlas", ""), await lanes());
-  check("with its cards", (await totals()) === "4 projects · 1 card" && (await page.locator("#stage-counts").textContent()).includes("Done 0"), await totals());
+  check("with its cards", (await totals()) === "4 projects · 1 card" && (await page.locator(".columns .count").last().textContent()) === "0", await totals());
   check("the failed refresh is shown", (await page.locator("#toast").textContent()).startsWith("Project archived, but the board couldn’t be refreshed."));
   check("focus goes to +", await until(() => focused(add), 2000));
   await api("/api/projects", { name: "Grove" });

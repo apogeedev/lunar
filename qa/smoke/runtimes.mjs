@@ -417,7 +417,7 @@ try {
     check("a tool permission is asked", await shows(decision.getByText(`bdd show ${work}`)), await banner.textContent());
     check("the prompt arrived once, as typed", exactly(id, first, true) === 1, JSON.stringify(received.filter((t) => t.runtime === id).map((t) => t.text)));
     check("with Lunar's context for the card", received.some((t) => t.runtime === id && t.body.includes(`You were started from Lunar on card ${work}`)));
-    check("the rail asks for attention", await until(async () => (await railItem(run).textContent()).includes("Needs attention")));
+    check("the rail asks for input", await until(async () => (await railItem(run).textContent()).includes("Needs input")));
     const choices = decision.locator(".decision-choices button");
     console.log(`       offered: ${(await choices.allTextContents()).join(" | ")}`);
     await choices.first().click();
@@ -625,7 +625,7 @@ try {
       await trust.click();
     }
     check("the bypass warning is left to the user", await shows(warning), pane(run));
-    check("and shows as needing attention", await until(async () => (await railItem(run).textContent()).includes("Needs attention")));
+    check("and shows as needing attention", await until(async () => (await railItem(run).textContent()).includes("Needs input")));
     check("nothing is sent", turns("claude", "Only after consent") === 0 && (await viewOf(run)).kickoff.state === "queued");
     check("the session can be ended", await end(run));
     await banner.getByRole("button", { name: "Try again" }).click();

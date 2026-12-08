@@ -5,6 +5,7 @@ import { decideTrust, loadCard, loadEvents, loadInteraction, loadLatestRun, load
 import { composer } from "./composer.js";
 import { HEADINGS, confirmedAnswers, resolvedHeading, unconfirmed } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
+import { ARROW, icon } from "./dom.js";
 import { UNSUPPORTED } from "./followup.js";
 import { blocks, diffLines, elapsed, looksLikeDiff, markdown, toolInput, transcript } from "./transcript.js";
 
@@ -17,7 +18,7 @@ const STATES = {
   starting: "Starting",
   idle: "Idle",
   working: "Working",
-  attention: "Needs attention",
+  attention: "Needs input",
   disconnected: "Disconnected",
   ended: "Ended",
 };
@@ -40,8 +41,8 @@ function chip(state) {
 function paintChip(node, state) {
   if (node.dataset.state === state) return;
   node.dataset.state = state;
-  const icon = state === "attention" ? "!" : "";
-  node.replaceChildren(el("span", { class: "state-icon", "aria-hidden": "true" }, icon), STATES[state] ?? state);
+  const sign = state === "attention" ? "!" : "";
+  node.replaceChildren(el("span", { class: "state-icon", "aria-hidden": "true" }, sign), STATES[state] ?? state);
 }
 
 // Brings parent's children to `wanted` without moving those already in place, so
@@ -61,7 +62,7 @@ let liveKnown = false;
 let observing = true; // false while the live runs cannot be read
 const titles = new Map(); // card id -> title
 const railItems = new Map(); // run id -> node
-let rail, railList, showDetails, startAgain;
+let rail, railList, railCount, showDetails, startAgain;
 
 export const liveRun = (card) => live.find((run) => run.cardId === card);
 
@@ -77,33 +78,112 @@ async function readTitle(card) {
   }
 }
 
-// Marks the board cards that have a live run. Also called after each redraw.
+const dot = () => el("span", { class: "dot", "aria-hidden": "true" });
+
+// Marks the board cards that have a live run, and counts them in their lane's
+// header. Also called after each redraw.
 export function decorate() {
   for (const open of document.querySelectorAll(".card-open")) {
     const card = open.closest(".card");
     const run = liveRun(open.dataset.id);
     let mark = card.querySelector(".state");
-    if (!run) mark?.remove();
-    else if (mark) paintChip(mark, activity(run));
-    else card.append(chip(activity(run)));
+    if (!run) {
+      mark?.remove();
+      delete card.dataset.state;
+      continue;
+    }
+    card.dataset.state = activity(run);
+    if (mark) paintChip(mark, activity(run));
+    else card.querySelector(".card-id").after(chip(activity(run)));
   }
+  for (const lane of document.querySelectorAll(".lane")) {
+    let after = lane.querySelector(".lane-count");
+    for (const [state, words] of [["working", "working"], ["attention", "needs input"]]) {
+      const count = lane.querySelectorAll(`.card[data-state="${state}"]`).length;
+      let tally = lane.querySelector(`.tally[data-state="${state}"]`);
+      if (!count) {
+        tally?.remove();
+        continue;
+      }
+      if (!tally) {
+        tally = el("span", { class: "tally mono", "data-state": state }, dot(), el("span"));
+        after.after(tally);
+      }
+      setText(tally.lastChild, `${count} ${words}`);
+      after = tally;
+    }
+  }
+  showLink();
+}
+
+// --- The link between an agent and its card ---
+
+// What the pointer is on and what last took focus: { from: "agent" or "card",
+// card } or null. The one that changed last decides while both name a live run.
+const links = { hover: null, focus: null };
+let latest = "hover";
+
+function linkOf(node) {
+  const agent = node?.closest?.(".rail-item");
+  if (agent) return { from: "agent", card: agent.dataset.card };
+  const open = node?.closest?.(".card")?.querySelector(".card-open");
+  return open ? { from: "card", card: open.dataset.id } : null;
+}
+
+// A redraw replaces the node under the pointer and focuses its successor. Both
+// are reported again, but nothing changed, so `latest` stays.
+function noteLink(source, link) {
+  const old = links[source];
+  links[source] = link;
+  if (link && (old?.from !== link.from || old.card !== link.card)) latest = source;
+  showLink();
+}
+
+// Rings the card of the linked agent, or marks the agent of the linked card.
+function showLink() {
+  // A focused node may have been removed, which need not be reported.
+  const now = { hover: links.hover, focus: linkOf(document.activeElement) };
+  const link = [now[latest], now.hover, now.focus].find((l) => l && liveRun(l.card));
+  for (const open of document.querySelectorAll(".card-open")) {
+    open.closest(".card").classList.toggle("ring", link?.from === "agent" && link.card === open.dataset.id);
+  }
+  for (const agent of document.querySelectorAll(".rail-item")) {
+    agent.classList.toggle("linked", link?.card === agent.dataset.card);
+  }
+}
+
+function watchLinks() {
+  document.addEventListener("pointerover", (event) => noteLink("hover", linkOf(event.target)));
+  // Without a related target the pointer has left the page.
+  document.addEventListener("pointerout", (event) => { if (!event.relatedTarget) noteLink("hover", null); });
+  document.addEventListener("focusin", (event) => noteLink("focus", linkOf(event.target)));
+  document.addEventListener("focusout", showLink);
 }
 
 function drawRail() {
   rail.hidden = live.length === 0;
   for (const id of railItems.keys()) if (!live.some((run) => run.id === id)) railItems.delete(id);
-  arrange(railList, live.map((run) => {
+  setText(railCount, String(live.length));
+  // Newest first; the server lists the oldest first.
+  arrange(railList, live.toReversed().map((run) => {
     let item = railItems.get(run.id);
     if (!item) {
-      const button = el("button", { type: "button", class: "rail-item", "data-run": run.id },
-        el("strong"), el("span", { class: "mono" }, RUNTIMES[run.runtime] ?? run.runtime), chip(activity(run)));
+      const button = el("button", { type: "button", class: "rail-item", "data-run": run.id, "data-card": run.cardId },
+        dot(), el("span", { class: "agent-title" }),
+        el("span", { class: "visually-hidden" }, ", ", el("span", { class: "agent-state" })),
+        icon(ARROW, 12, 1.6));
       button.addEventListener("click", () => openConversation(run.cardId, run));
       item = el("li", {}, button);
       railItems.set(run.id, item);
     }
     const button = item.firstChild;
-    setText(button.querySelector("strong"), titles.get(run.cardId) ?? run.cardId);
-    paintChip(button.querySelector(".state"), activity(run));
+    const title = titles.get(run.cardId) ?? run.cardId;
+    const state = STATES[activity(run)] ?? activity(run);
+    const tip = `${title} · ${state} · ${RUNTIMES[run.runtime] ?? run.runtime}`;
+    setText(button.querySelector(".agent-title"), title);
+    setText(button.querySelector(".agent-state"), state);
+    if (button.title !== tip) button.title = tip;
+    button.dataset.state = activity(run);
     if (view?.run?.id === run.id) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
     return item;
@@ -181,9 +261,11 @@ export function initConversations({ details, launch }) {
   showDetails = details;
   startAgain = launch;
   railList = el("ul");
-  rail = el("section", { class: "live-agents", "aria-label": "Live agents", hidden: "" },
-    el("h2", { class: "section" }, "Live agents"), railList);
+  railCount = el("span", { class: "count mono" });
+  rail = el("section", { class: "live-agents", "aria-labelledby": "agents-title", hidden: "" },
+    el("div", { class: "agents-head" }, el("h2", { id: "agents-title" }, "Agents"), railCount), railList);
   document.querySelector("nav").append(rail);
+  watchLinks();
   // Overview is the page without a hash; following it must not reload.
   document.querySelector("nav a").addEventListener("click", (event) => {
     event.preventDefault();

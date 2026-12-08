@@ -33,6 +33,11 @@ the board follows within its 5 second interval and keeps what the user is doing.
 keyboard and checks focus order, layout, counts, and that redraws keep the lane
 closed. Collapsed lanes are remembered by the open page only.
 
+`make smoke` also runs `overview.mjs`, which seeds real tmux runs through
+`qa/smoke/seed` (needs `go` and `tmux`) and checks the order of the agents, the
+working and needs-input counts of each lane, and the highlighting between an
+agent and its card, also across background refreshes.
+
 `make smoke` also runs `settings.mjs`, which opens the packaged page with
 `?runtimes=<fixture>` (fixtures live in `cmd/lunar/web/fixtures.js`) to check
 Settings > Runtimes: auto-open, banners, focus, login panel and model pills.

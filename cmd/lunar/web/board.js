@@ -1,3 +1,4 @@
+import { ARROW, icon } from "./dom.js";
 import { initLauncher, openLauncher } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
@@ -54,18 +55,11 @@ function button(text, attrs, onClick) {
   return node;
 }
 
-// Stroked 16-unit icons, as path data.
 const PLUS = "M8 3v10M3 8h10";
 const CROSS = "M4.5 4.5l7 7M11.5 4.5l-7 7";
+const BOX = "M2.8 3h10.4a.8.8 0 0 1 .8.8v1.4a.8.8 0 0 1-.8.8H2.8a.8.8 0 0 1-.8-.8V3.8a.8.8 0 0 1 .8-.8ZM3 6v6.5c0 .3.2.5.5.5h9c.3 0 .5-.2.5-.5V6M6.5 9h3";
 
-function iconButton(path, size, attrs, onClick) {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  for (const [name, value] of Object.entries({ viewBox: "0 0 16 16", width: size, height: size, "aria-hidden": "true" })) svg.setAttribute(name, value);
-  const line = document.createElementNS(svg.namespaceURI, "path");
-  line.setAttribute("d", path);
-  svg.append(line);
-  return button(svg, { ...attrs, class: `icon-button ${attrs.class}` }, onClick);
-}
+const iconButton = (svg, attrs, onClick) => button(svg, { ...attrs, class: `icon-button ${attrs.class}` }, onClick);
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const marker = (key) => el("span", { class: `marker ${key}`, "aria-hidden": "true" });
@@ -107,7 +101,7 @@ function openDialog(attrs, ...children) {
   dialog.addEventListener("close", () => {
     dialog.remove();
     // A notice still showing moves to the page, so closing does not cut it off.
-    if (toast.textContent) announce(toast.textContent, toast.classList.contains("failed"));
+    if (toast.textContent) announce(toast.textContent, toast.classList.contains("failed"), toast.classList.contains("quiet"));
   });
   document.body.append(dialog);
   dialog.showModal();
@@ -251,7 +245,8 @@ async function showMoved(id, project, column) {
   focusCard(id);
   const lane = current.lanes.find((l) => l.slug === project);
   const stage = current.columns.find((c) => c.key === column);
-  if (lane) announce(`Moved to ${lane.name} / ${stage.name}.`);
+  // The board shows the move, so only a screen reader needs to be told.
+  if (lane) announce(`Moved to ${lane.name} / ${stage.name}.`, false, true);
 }
 
 // Unassigned has an empty slug, which a required select treats as no choice,
@@ -455,13 +450,15 @@ function newCard(lane) {
 let noticeTimer;
 
 // Notices go to a live region that exists before its text changes, so that they
-// are announced: the open dialog's if there is one, else the page's.
-function announce(text, failed = false) {
+// are announced: the open dialog's if there is one, else the page's. A quiet one
+// is announced without being shown.
+function announce(text, failed = false, quiet = false) {
   const toast = document.querySelector("dialog[open] .toast") ?? document.getElementById("toast");
   clearTimeout(noticeTimer);
   // A region left behind would keep its old message.
   for (const other of document.querySelectorAll(".toast")) other.textContent = "";
   toast.classList.toggle("failed", failed);
+  toast.classList.toggle("quiet", quiet);
   toast.textContent = text;
   noticeTimer = setTimeout(() => { toast.textContent = ""; }, 5000);
 }
@@ -507,10 +504,11 @@ function removeCard(id) {
   const next = (item.nextElementSibling ?? item.previousElementSibling)?.querySelector(".card-open");
   const section = item.closest(".lane");
   if (cell.cards.length) item.remove();
-  else item.parentElement.replaceWith(emptyCell());
-  section.querySelector(".band > span").textContent = plural(cardCount(lane), "card");
+  else item.parentElement.replaceWith(emptyCell(current.columns[column]));
+  section.querySelector(".lane-count").textContent = plural(cardCount(lane), "card");
   if (!cardCount(lane)) section.querySelector(".notice")?.replaceChildren();
   renderCounts();
+  decorate();
   if (hadFocus) (next ?? section.querySelector(".new-card-button")).focus({ preventScroll: true });
 }
 
@@ -519,12 +517,16 @@ function cardItem(card, column) {
   const open = button(card.title, { class: "card-open", "data-id": card.id }, () => showCard(card.id));
   const top = el("div", { class: "card-top" },
     el("span", { class: "card-id mono" }, card.id),
-    marker(column.key),
   );
-  if (column.key === "done") {
-    top.lastChild.before(button("archive", { class: "archive mono", "aria-label": `archive ${card.id}` }, () => archive(card.id)));
+  const done = column.key === "done";
+  if (done) {
+    top.append(iconButton(icon(BOX, 12, 1.4, { "stroke-linejoin": "round" }), {
+      class: "archive",
+      "aria-label": `Archive ${card.id}`,
+      title: "Archive",
+    }, () => archive(card.id)));
   }
-  const item = el("li", { class: "card", draggable: "true" },
+  const item = el("li", { class: done ? "card done" : "card", draggable: "true" },
     top,
     el("h3", {}, open),
   );
@@ -540,39 +542,43 @@ function cardItem(card, column) {
   return item;
 }
 
-const emptyCell = () => el("p", { class: "empty-cell" },
-  el("span", { "aria-hidden": "true" }, "—"),
-  el("span", { class: "visually-hidden" }, "No cards"),
-);
+// The new-card button already fills an empty Draft cell.
+const emptyCell = (column) => column.key === "draft"
+  ? el("p", { class: "visually-hidden" }, "No cards")
+  : el("p", { class: "empty-cell" },
+      el("span", { "aria-hidden": "true" }, "—"),
+      el("span", { class: "visually-hidden" }, "No cards"),
+    );
 
 function cellGroup(lane, cell, column) {
   const body = cell.cards.length
     ? el("ul", {}, ...cell.cards.map((card) => cardItem(card, column)))
-    : emptyCell();
+    : emptyCell(column);
   const cellNode = el("div", { class: "cell", role: "group", "aria-label": `${lane.name}, ${column.name}` }, body);
   if (column.key === "draft") {
-    cellNode.prepend(button("+ new card", { class: "new-card-button" }, () => newCard(lane)));
+    const add = button(icon(PLUS, 11, 1.7, { "stroke-linecap": "round" }), { class: "new-card-button" }, () => newCard(lane));
+    add.append("New card");
+    cellNode.prepend(add);
   }
   dropTarget(cellNode, { project: lane.slug, column: column.key });
   return cellNode;
 }
 
-// The project name, as a button that shows and hides the lane's cells.
+// The project name, as a button that shows and hides the lane's cells. The rest
+// of the lane header does the same for a pointer, so the header takes the click.
 function disclosure(lane, cells) {
-  const toggle = button(el("span", { class: "chevron", "aria-hidden": "true" }), {
-    class: "disclosure",
-    "aria-controls": cells.id,
-  }, () => {
-    if (!collapsed.delete(lane.slug)) collapsed.add(lane.slug);
-    show();
-  });
-  toggle.append(el("span", {}, lane.name));
+  const name = button(icon(ARROW, 11, 1.8), { class: "disclosure", "aria-controls": cells.id, title: lane.name });
+  name.append(el("span", {}, lane.name));
   const show = () => {
     cells.hidden = collapsed.has(lane.slug);
-    toggle.setAttribute("aria-expanded", String(!cells.hidden));
+    name.setAttribute("aria-expanded", String(!cells.hidden));
+  };
+  const toggle = () => {
+    if (!collapsed.delete(lane.slug)) collapsed.add(lane.slug);
+    show();
   };
   show();
-  return toggle;
+  return { name, toggle };
 }
 
 function laneSection(lane, columns) {
@@ -580,15 +586,19 @@ function laneSection(lane, columns) {
     el("div", { class: "gutter" }),
     ...lane.cells.map((cell, i) => cellGroup(lane, cell, columns[i])),
   );
-  const band = el("div", { class: "band" },
-    el("h2", {}, disclosure(lane, cells)),
-    el("span", { class: "mono" }, plural(cardCount(lane), "card")),
+  const { name, toggle } = disclosure(lane, cells);
+  // decorate() adds how many of the lane's agents are working or need input.
+  const meta = el("div", { class: "lane-meta" },
+    el("span", { class: "lane-count mono" }, plural(cardCount(lane), "card")),
+    el("p", { class: "notice", role: "alert" }),
   );
-  const notice = el("p", { class: "notice", role: "alert" });
-  band.append(notice);
+  const band = el("div", { class: "band" }, el("h2", {}, name), meta);
+  band.addEventListener("click", (event) => {
+    if (!event.target.closest(".remove-project")) toggle();
+  });
   // Unassigned is not a project, so it cannot be removed.
   if (lane.slug) {
-    band.append(iconButton(CROSS, 12, {
+    meta.append(iconButton(icon(CROSS, 12, 1.6, { "stroke-linecap": "round" }), {
       class: "remove-project",
       "aria-label": `Archive project ${lane.name}`,
       title: "Archive project",
@@ -682,7 +692,7 @@ function addProject() {
   // open, and only the read is repeated: by Enter or by the background refresh.
   let added = null;
   const row = el("div");
-  const open = iconButton(PLUS, 13, {
+  const open = iconButton(icon(PLUS, 13, 1.6, { "stroke-linecap": "round" }), {
     class: "add-project",
     "aria-label": "Add project",
     title: "Add project",
@@ -764,13 +774,11 @@ function addProject() {
 }
 
 function renderTotals() {
-  const { columns, lanes, cardCount: total } = current;
+  const { lanes, cardCount: total } = current;
   const projects = lanes.filter((lane) => lane.slug).length;
   document.getElementById("totals").textContent =
     `${plural(projects, "project")} · ${plural(total, "card")}`;
-  document.getElementById("stage-counts").replaceChildren(
-    ...columns.map((column) => el("li", {}, `${column.name} ${column.count}`)),
-  );
+  document.getElementById("card-total").textContent = String(total);
 }
 
 // Shows the counts of `current` without redrawing the lanes.

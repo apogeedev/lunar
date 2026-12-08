@@ -11,9 +11,13 @@ changing any card. Adding the same name again, in any letter case, brings them
 back. A card whose project label matches no project is in Unassigned until a
 project with that slug is added.
 
-Add a card with "+ new card" in a Draft cell. The prompt is stored as written
+Click a lane's header to collapse or expand it. The header shows how many cards
+the lane has, and how many of its agents are working or need input.
+
+Add a card with "New card" in a Draft cell. The prompt is stored as written
 and its first 72 characters make the title. Select a card to read it in full.
-"archive" on a Done card takes it off the board and keeps its stored record.
+The archive icon on a Done card takes it off the board and keeps its stored
+record.
 Drag a card to any column of any lane, or use "Move card" in its details.
 
 Changes made outside the page, for example with `bdd`, appear without a reload:
@@ -94,8 +98,10 @@ Change to another directory or pass `-data`. Naming a data root with `-data` or
 Each live run is a tmux session on a server of its own for the data root, with
 its socket under `/tmp/lunar-<uid>/`. Stopping Lunar leaves these sessions
 running, and the next start picks them up.
-The left rail lists the live runs, and a live card opens its conversation. After
-a run ends, its transcript stays readable from the card's details.
+The left bar lists the live runs under Agents, newest first, and a live card opens
+its conversation. Pointing at or focusing an agent rings its card, and a card
+highlights its agent. After a run ends, its transcript stays readable from the
+card's details.
 In a live conversation you can send a follow-up, or queue one while the agent is
 busy; Lunar delivers it once the agent is idle, even with the browser closed.
 Escape takes a queued message back, then stops the turn. End session stops that

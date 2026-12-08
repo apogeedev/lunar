@@ -45,8 +45,7 @@ try {
   const card = (id) => page.locator(`.card-open[data-id="${id}"]`);
   const inColumn = (id, column) => cell(column).locator(`.card-open[data-id="${id}"]`);
   const arrives = (id, column, ms = WITHIN) => inColumn(id, column).waitFor({ timeout: ms }).then(() => true, () => false);
-  const counts = async () => (await page.locator("#stage-counts li").allTextContents()).join("|");
-  const headers = async () => (await page.locator(".columns .count").allTextContents()).join("|");
+  const counts = async () => (await page.locator(".columns .count").allTextContents()).join("|");
   const focused = (locator) => locator.evaluate((n) => n === document.activeElement);
   const scroll = () => page.locator("#board").evaluate((n) => `${n.scrollLeft},${n.scrollTop}`);
   await card(first).waitFor();
@@ -69,8 +68,7 @@ try {
   bdd("update", first, "--status", "in_progress");
   check("card arrives in In progress", await arrives(first, "In progress"));
   check("card appears once", (await card(first).count()) === 1);
-  check("stage counts update", (await counts()) === "Draft 1|In progress 1|In review 0|Done 0", await counts());
-  check("column header counts update", (await headers()) === "1|1|0|0", await headers());
+  check("column counts update", (await counts()) === "1|1|0|0", await counts());
   check("focus follows the card", await focused(card(first)));
   check("scroll position is kept", before !== "0,0" && (await scroll()) === before, `${before} -> ${await scroll()}`);
   check("page was not reloaded", await page.evaluate(() => window.notReloaded === true));
@@ -152,20 +150,20 @@ try {
 
   step("A delayed older response cannot undo an archive");
   release = await holdRead();
-  await page.getByRole("button", { name: `archive ${second}` }).click();
+  await page.getByRole("button", { name: `Archive ${second}` }).click();
   await card(second).waitFor({ state: "detached" });
   await release();
   await sleep(500);
   check("archived card stays gone", (await card(second).count()) === 0);
-  check("counts stay current", (await counts()) === "Draft 0|In progress 1|In review 0|Done 0", await counts());
+  check("counts stay current", (await counts()) === "0|1|0|0", await counts());
 
   step("An outside archive");
   await card(first).focus();
   bdd("label", "add", first, "archived");
   check("card leaves the board", await until(async () => (await card(first).count()) === 0, WITHIN));
-  check("focus stays in its lane", await focused(cell("Draft").getByRole("button", { name: "+ new card" })));
+  check("focus stays in its lane", await focused(cell("Draft").getByRole("button", { name: "New card" })));
   step("A held Space still activates its button");
-  const newCard = cell("Draft").getByRole("button", { name: "+ new card" });
+  const newCard = cell("Draft").getByRole("button", { name: "New card" });
   await newCard.focus();
   await api("/api/projects", { name: "Beacon" });
   deliver = await holdRead();

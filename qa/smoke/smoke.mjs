@@ -103,7 +103,7 @@ try {
   await page.locator("section.lane").first().waitFor();
   check("only Unassigned is shown", (await laneNames(page)) === "Unassigned");
   check("totals read 0 projects · 0 cards", (await page.locator("#totals").textContent()) === "0 projects · 0 cards");
-  check("four stage counts", (await page.locator("#stage-counts li").allTextContents()).join("|") === "Draft 0|In progress 0|In review 0|Done 0");
+  check("four column counts", (await page.locator(".columns .count").allTextContents()).join("|") === "0|0|0|0");
   check("sidebar shows Lunar and Overview", (await page.locator("nav").textContent()).includes("Overview"));
   if (shots) await page.screenshot({ path: join(shots, "empty-desktop.png") });
 
@@ -119,7 +119,7 @@ try {
 
   step("Create a multiline card (keyboard)");
   const alphaDraft = await cell(page, "Alpha", "Draft");
-  await alphaDraft.getByRole("button", { name: "+ new card" }).click();
+  await alphaDraft.getByRole("button", { name: "New card" }).click();
   const dlg = page.locator("dialog.new-card");
   await dlg.waitFor();
   check("modal names the lane", (await dlg.locator(".dialog-strip").textContent()).includes("Alpha"));
@@ -137,9 +137,9 @@ try {
   await page.keyboard.press("Escape");
   await dlg.waitFor({ state: "detached" });
   check("Escape closes the modal", true);
-  check("focus returns to “+ new card”", await alphaDraft.getByRole("button", { name: "+ new card" }).evaluate((n) => n === document.activeElement));
+  check("focus returns to “New card”", await alphaDraft.getByRole("button", { name: "New card" }).evaluate((n) => n === document.activeElement));
   check("nothing stored by a cancelled draft", (await count(page.locator(".card"))) === 0);
-  await alphaDraft.getByRole("button", { name: "+ new card" }).click();
+  await alphaDraft.getByRole("button", { name: "New card" }).click();
   await page.locator("#card-prompt").fill(description);
   await page.getByRole("button", { name: "create" }).click();
   await page.locator("dialog.new-card").waitFor({ state: "detached" });
@@ -187,17 +187,20 @@ try {
   await betaDone.locator(".card-id", { hasText: cardId }).waitFor();
   check("card now in Beta / Done", (await count(betaDone.locator(".card"))) === 1);
   check("Alpha lane is vacated", (await count((await lane(page, "Alpha")).locator(".card"))) === 0);
-  await page.locator("#toast", { hasText: "Moved to Beta / Done" }).waitFor();
-  check("move is announced", true);
+  const toast = page.locator("#toast");
+  await toast.filter({ hasText: "Moved to Beta / Done" }).waitFor({ state: "attached" });
+  check("move is announced", (await toast.getAttribute("role")) === "status" && await toast.evaluate((n) => getComputedStyle(n).display !== "none" && getComputedStyle(n).visibility === "visible"));
+  const hidden = () => toast.evaluate((n) => n.offsetWidth <= 1 && n.offsetHeight <= 1 && getComputedStyle(n).clipPath === "inset(50%)");
+  check("but shows no toast", await hidden());
   await page.waitForFunction(() => document.activeElement?.classList.contains("card-open"));
   check("moved card takes focus", await betaDone.locator(".card-open").evaluate((n) => n === document.activeElement));
-  check("Done count is 1", (await page.locator("#stage-counts").textContent()).includes("Done 1"));
+  check("Done count is 1", (await page.locator(".columns .count").last().textContent()) === "1");
 
   step("Archive");
   if (shots) await page.screenshot({ path: join(shots, "done-desktop.png") });
-  await betaDone.getByRole("button", { name: `archive ${cardId}` }).click();
+  await betaDone.getByRole("button", { name: `Archive ${cardId}` }).click();
   await page.locator("#toast", { hasText: "Archived" }).waitFor();
-  check("“Archived” notice shown", true);
+  check("“Archived” notice shown", !(await hidden()));
   check("card gone from board", (await count(page.locator(".card"))) === 0);
   check("totals read 0 cards", (await page.locator("#totals").textContent()).endsWith("0 cards"));
   check("archived card is no longer listed after reload", await (async () => {
@@ -214,7 +217,7 @@ try {
 
   step("Persistence across restart");
   await addProject(page, "Keep me");
-  await (await cell(page, "Keep me", "Draft")).getByRole("button", { name: "+ new card" }).click();
+  await (await cell(page, "Keep me", "Draft")).getByRole("button", { name: "New card" }).click();
   await page.locator("#card-prompt").fill("Persisted card\nwith a second line");
   await page.getByRole("button", { name: "create" }).click();
   await page.locator(".card").waitFor();
@@ -234,7 +237,7 @@ try {
   await page.keyboard.press("Escape");
 
   step("Visual: narrow viewport and long title");
-  await (await cell(page, "Keep me", "Draft")).getByRole("button", { name: "+ new card" }).click();
+  await (await cell(page, "Keep me", "Draft")).getByRole("button", { name: "New card" }).click();
   const longPrompt = "A very long unbroken title " + "supercalifragilistic".repeat(8) + " and then ordinary words that continue past any sensible card width";
   await page.locator("#card-prompt").fill(longPrompt);
   await page.getByRole("button", { name: "create" }).click();

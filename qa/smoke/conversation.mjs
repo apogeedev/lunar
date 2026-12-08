@@ -63,7 +63,7 @@ try {
 
   step("Sidebar and board");
   check("both agents are listed", await until(async () => (await rail.count()) === 2));
-  check("board states are worded", await until(async () => (await boardState(first).textContent()) === "Working" && (await boardState(second).textContent()).includes("Needs attention")));
+  check("board states are worded", await until(async () => (await boardState(first).textContent()) === "Working" && (await boardState(second).textContent()).includes("Needs input")));
 
   step("Open, reload mid-stream");
   await page.locator(`.card-open[data-id="${first}"]`).click();
@@ -122,7 +122,7 @@ try {
   await rail.filter({ hasText: "Second card" }).click();
   check("the other transcript shows", await shows("Second agent here") && (await view.getByText("Followed turn").count()) === 0);
   check("a short transcript offers no earlier page", await view.locator(".earlier").isHidden());
-  check("its status follows", await until(async () => (await header.textContent()).includes("Needs attention")));
+  check("its status follows", await until(async () => (await header.textContent()).includes("Needs input")));
   seed("append", two, [["resolved", { id: "q", answers: [{ selected: ["B"] }] }], ["message", { id: "i", role: "user", content: [{ type: "image" }] }]]);
   check("the answered question is recapped", await shows("✓ B") && await shows("[Image"));
   await rail.filter({ hasText: "First card" }).click();
@@ -299,7 +299,7 @@ try {
   seed("append", e, [["status", { state: "working" }]]);
   await page.getByRole("link", { name: "Overview" }).click();
   await rail.filter({ hasText: "Fifth card" }).click();
-  const railState = rail.filter({ hasText: "Fifth card" }).locator(".state");
+  const railState = rail.filter({ hasText: "Fifth card" }).locator(".agent-state");
   const states = async () => [await header.textContent(), await railState.textContent(), await boardState(fifth).textContent()].join();
   const all = (word) => until(async () => (await states()) === [word, word, word].join());
   check("all three start alike", await all("Working"));

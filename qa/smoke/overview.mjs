@@ -1,0 +1,205 @@
+// Agents and their cards on the Overview: bin/lunar, a temporary data root, real
+// tmux sessions seeded with scripted events, and a real browser.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { findChrome, reporter, startLunar, until } from "./harness.mjs";
+
+// The documented 5 second refresh interval, with slack for the request itself.
+const WITHIN = 7000;
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const shots = process.env.SMOKE_SHOTS && resolve(process.env.SMOKE_SHOTS);
+if (shots) mkdirSync(shots, { recursive: true });
+const { check, finish } = reporter();
+const step = (name) => console.log(`\n${name}`);
+
+const work = mkdtempSync(join(tmpdir(), "lunar-overview-"));
+const data = realpathSync(work);
+const seedBin = join(data, "seed");
+execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: root });
+const seed = (command, id, events) => execFileSync(seedBin, [data, command, id], { input: events && JSON.stringify(events), encoding: "utf8" }).trim();
+const status = (run, state) => seed("append", run, [["status", { state }]]);
+
+let server, browser;
+const started = [];
+try {
+  server = await startLunar(data, { PATH: process.env.PATH, HOME: data });
+  const api = async (path, body) => {
+    const response = await fetch(server.url + path, body && { method: "POST", body: JSON.stringify(body) });
+    if (!response.ok) throw new Error(`${path}: ${response.status}`);
+    return response.status === 204 ? null : response.json();
+  };
+  const make = async (project, prompt, column) => {
+    const { id } = await api("/api/cards", { project, prompt });
+    if (column) await api(`/api/cards/${id}/move`, { project, column });
+    return id;
+  };
+  const start = (card, state) => {
+    const run = seed("start", card);
+    started.push(run);
+    if (state) status(run, state);
+    return run;
+  };
+  for (const name of ["lunar-web", "runtime-adapters", "docs"]) await api("/api/projects", { name });
+  await make("", "Write a section on folders");
+  await make("lunar-web", "Keyboard shortcuts for moving cards");
+  const compact = await make("lunar-web", "Compact Overview layout", "in_progress");
+  const idle = await make("lunar-web", "Transcript: collapse long tool clusters", "in_progress");
+  await make("lunar-web", "Archive button on Done cards", "in_review");
+  const done = await make("lunar-web", "Stretch card hit area over the whole card", "done");
+  const resume = await make("runtime-adapters", "Codex adapter: resume after tmux restart", "in_progress");
+  const signIn = await make("runtime-adapters", "Settings: show sign-in state for each runtime", "in_review");
+  await make("runtime-adapters", "Claude Code version floor check", "done");
+  await make("docs", "Describe the board");
+  const idleRun = start(idle, "idle");
+  const resumeRun = start(resume, "working");
+  const compactRun = start(compact, "working");
+  const signInRun = start(signIn);
+  seed("append", signInRun, [["request", { id: "q", type: "question", questions: [{ question: "Which?", options: [{ label: "A" }, { label: "B" }] }] }]]);
+
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 820 } });
+  // A healthy runtime snapshot keeps Settings from opening over the board.
+  const ready = { install: { state: "installed" }, version: { state: "supported", floor: "0" }, auth: { state: "signed_in" }, models: { state: "not_probed" } };
+  await context.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [{ id: "claude", name: "Claude Code", ...ready }] } }));
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(server.url);
+
+  const agent = (run) => page.locator(`.rail-item[data-run="${run}"]`);
+  const open = (id) => page.locator(`.card-open[data-id="${id}"]`);
+  const card = (id) => page.locator(`.card:has(.card-open[data-id="${id}"])`);
+  const lane = (name) => page.locator(`section.lane[aria-label="${name}"]`);
+  const order = () => page.locator(".rail-item").evaluateAll((all) => all.map((n) => n.dataset.run).join());
+  const tallies = async (name) => (await lane(name).locator(".tally").allTextContents()).join("|");
+  const ringed = () => page.locator(".card.ring .card-open").evaluateAll((all) => all.map((n) => n.dataset.id).join());
+  const marked = () => page.locator(".rail-item.linked").evaluateAll((all) => all.map((n) => n.dataset.run).join());
+  // Which card is ringed and which agent has the hover style.
+  const linked = async (id, run) => (await ringed()) === id && (await marked()) === run;
+  const now = async () => `ring ${await ringed()}, agent ${await marked()}`;
+  const away = () => page.mouse.move(700, 800);
+  // An outside change that redraws the board.
+  const redraw = async () => {
+    const id = await make("docs", "Added outside");
+    await open(id).waitFor({ state: "attached", timeout: WITHIN });
+  };
+
+  step("Agents, newest first");
+  const first = [signInRun, compactRun, resumeRun, idleRun].join();
+  check("the newest is on top", await until(async () => (await order()) === first), await order());
+  check("the heading counts them", (await page.locator(".agents-head").textContent()) === "Agents4");
+  check("a row reads its title and state", await page.getByRole("button", { name: /^Compact Overview layout\s*, Working$/ }).count() === 1);
+  check("its tooltip adds the runtime", (await agent(compactRun).getAttribute("title")) === "Compact Overview layout · Working · Claude Code");
+  if (shots) await page.screenshot({ path: join(shots, "overview.png") });
+
+  step("Lane counts");
+  check("working and needs input are counted", (await tallies("lunar-web")) === "1 working" && (await tallies("runtime-adapters")) === "1 working|1 needs input", await tallies("runtime-adapters"));
+  check("a lane without agents shows neither", (await tallies("docs")) === "");
+  status(idleRun, "working");
+  check("a state change shows without a reload", await until(async () => (await tallies("lunar-web")) === "2 working"));
+  check("and keeps the order", (await order()) === first);
+  await lane("runtime-adapters").locator(".disclosure").click();
+  seed("append", signInRun, [["resolved", { id: "q", answers: [{ selected: ["B"] }] }], ["status", { state: "working" }]]);
+  check("a collapsed lane follows too", await until(async () => (await tallies("runtime-adapters")) === "2 working"), await tallies("runtime-adapters"));
+  check("still in order", (await order()) === first);
+
+  step("A card in a collapsed lane");
+  await agent(resumeRun).hover();
+  check("gets no visible ring", !(await card(resume).isVisible()) && (await page.locator(".card.ring:visible").count()) === 0);
+  check("and its lane stays collapsed", (await lane("runtime-adapters").locator(".disclosure").getAttribute("aria-expanded")) === "false");
+  await lane("runtime-adapters").locator(".disclosure").click();
+  await page.locator("h1").click();
+  await away();
+  check("nothing is linked at rest", await linked("", ""), await now());
+
+  step("From an agent to its card");
+  await agent(compactRun).hover();
+  check("hover rings exactly its card", await linked(compact, compactRun), await now());
+  if (shots) await page.screenshot({ path: join(shots, "overview-linked.png") });
+  await redraw();
+  check("a refresh keeps the ring", await linked(compact, compactRun), await now());
+  await agent(resumeRun).hover();
+  check("the next agent takes over", await linked(resume, resumeRun), await now());
+  await away();
+  check("leaving clears it", await linked("", ""), await now());
+  await agent(compactRun).focus();
+  check("focus rings exactly its card", await linked(compact, compactRun), await now());
+  await redraw();
+  check("also after a refresh", await linked(compact, compactRun), await now());
+  await page.locator("#settings-open").focus();
+  check("losing focus clears it", await linked("", ""), await now());
+
+  step("From a card to its agent");
+  await open(compact).hover();
+  check("hover marks exactly its agent", await linked("", compactRun), await now());
+  await redraw();
+  check("a refresh keeps the mark", await until(() => linked("", compactRun), 1000), await now());
+  await open(done).hover();
+  check("a card without an agent marks none", await linked("", ""), await now());
+  await away();
+  await open(resume).focus();
+  check("focus marks exactly its agent", await linked("", resumeRun), await now());
+  await redraw();
+  check("also after a refresh", await linked("", resumeRun), await now());
+  await agent(compactRun).hover();
+  check("hovering an agent wins over the focused card", await linked(compact, compactRun), await now());
+  await redraw();
+  check("also after a refresh", await linked(compact, compactRun), await now());
+  await away();
+  await page.locator("#settings-open").focus();
+  check("leaving both clears it", await linked("", ""), await now());
+
+  step("A new agent on a Done card");
+  const doneRun = start(done, "working");
+  check("appears on top", await until(async () => (await order()) === [doneRun, first].join()), await order());
+  check("and in its lane's count", await until(async () => (await tallies("lunar-web")) === "3 working"), await tallies("lunar-web"));
+  check("the card shows its state and archive", (await card(done).locator(".card-top .state").textContent()) === "Working" && (await card(done).getByRole("button", { name: `Archive ${done}` }).count()) === 1);
+  await card(done).hover();
+  if (shots) await page.screenshot({ path: join(shots, "overview-done-agent.png") });
+  await card(done).getByRole("button", { name: `Archive ${done}` }).click();
+  await card(done).waitFor({ state: "detached" });
+  check("archiving opens nothing", (await page.locator("dialog, .conversation").count()) === 0);
+  check("and leaves the lane's count at once", (await tallies("lunar-web")) === "2 working", await tallies("lunar-web"));
+  seed("end", doneRun);
+  check("an ended agent leaves the list", await until(async () => (await order()) === first), await order());
+
+  step("The needs-input dot");
+  seed("append", signInRun, [["request", { id: "q2", type: "question", questions: [{ question: "Again?", options: [{ label: "A" }, { label: "B" }] }] }]]);
+  const animation = () => agent(signInRun).locator(".dot").evaluate((n) => getComputedStyle(n).animationName);
+  check("pulses", await until(async () => (await animation()) === "pulse"));
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  check("except with reduced motion", (await animation()) === "none");
+  await page.emulateMedia({ reducedMotion: null });
+
+  step("A narrow window");
+  await page.setViewportSize({ width: 390, height: 700 });
+  const fits = await page.evaluate(() => {
+    const overlap = (nodes) => nodes.some((n, i) => i && n.getBoundingClientRect().left < nodes[i - 1].getBoundingClientRect().right - 0.5);
+    return {
+      page: document.documentElement.scrollWidth <= innerWidth,
+      bar: !overlap([...document.querySelector(".content > header").children]),
+      rail: [...document.querySelectorAll("nav a, .rail-item")].every((row) => !overlap([...row.querySelectorAll(":scope > :not(.visually-hidden)")]) && row.scrollWidth <= row.clientWidth && row.scrollHeight <= row.clientHeight),
+      board: document.getElementById("board").scrollWidth > document.getElementById("board").clientWidth,
+    };
+  });
+  check("nothing overlaps and the board scrolls sideways", Object.values(fits).every(Boolean), JSON.stringify(fits));
+  if (shots) await page.screenshot({ path: join(shots, "overview-narrow.png") });
+  await page.setViewportSize({ width: 1440, height: 820 });
+
+  step("The open conversation");
+  await agent(compactRun).click();
+  check("its row is current", await until(async () => (await agent(compactRun).getAttribute("aria-current")) === "page"));
+  if (shots) await page.screenshot({ path: join(shots, "overview-conversation.png") });
+  check("no page errors", errors.length === 0, errors.join("; "));
+} finally {
+  await browser?.close();
+  await server?.stop();
+  for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); }
+  rmSync(work, { recursive: true, force: true });
+}
+finish();

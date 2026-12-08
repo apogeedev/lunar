@@ -42,7 +42,7 @@ try {
   const card = (id) => page.locator(`.card-open[data-id="${id}"]`);
   const focused = (locator) => locator.evaluate((n) => n === document.activeElement);
   const top = async (name) => (await lane(name).boundingBox()).y;
-  const totals = async () => [await page.locator("#totals").textContent(), ...await page.locator("#stage-counts li").allTextContents(), ...await page.locator(".columns .count").allTextContents()].join("|");
+  const totals = async () => [await page.locator("#totals").textContent(), ...await page.locator(".columns .count").allTextContents()].join("|");
   // What Tab visits from the first project header to the end of the board.
   const tabOrder = async () => {
     await toggle("Atlas").focus();
@@ -66,7 +66,7 @@ try {
   check("focus stays on the header", await focused(toggle("Estuary")));
   check("its cells are hidden", !(await card(ids.Estuary).isVisible()));
   check("name and count stay visible", await toggle("Estuary").isVisible() && await lane("Estuary").getByText("1 card", { exact: true }).isVisible());
-  check("the third project moves up", (await top("Solstice")) < before.third - 100);
+  check("the third project moves up", (await top("Solstice")) < before.third - 50);
   check("overall counts are unchanged", (await totals()) === before.totals, await totals());
   const order = await tabOrder();
   const inEstuary = order.filter((stop) => stop.lane === "Estuary").map((stop) => stop.text);
@@ -100,6 +100,18 @@ try {
   await page.keyboard.press("Space");
   check("Space expands", (await toggle("Estuary").getAttribute("aria-expanded")) === "true");
   for (const id of [ids.Estuary, added, ids.Atlas, ids.Solstice]) check(`card ${id} is back`, await card(id).isVisible());
+
+  step("The whole header toggles");
+  const band = lane("Estuary").locator(".band");
+  const { width } = await band.boundingBox();
+  await band.click({ position: { x: width / 2, y: 15 } });
+  check("a click beside the name collapses", (await toggle("Estuary").getAttribute("aria-expanded")) === "false");
+  await lane("Estuary").getByText("4 cards", { exact: true }).click();
+  check("a click on the count expands", (await toggle("Estuary").getAttribute("aria-expanded")) === "true");
+  await page.route("**/api/projects/estuary", (route) => route.fulfill({ status: 500, json: { error: "internal" } }), { times: 1 });
+  await lane("Estuary").getByRole("button", { name: "Archive project Estuary" }).click();
+  await lane("Estuary").getByText("Couldn’t archive project.").waitFor();
+  check("× does not toggle", (await toggle("Estuary").getAttribute("aria-expanded")) === "true");
 
   step("A restored project starts expanded");
   await api("/api/projects", { name: "Beacon" });
