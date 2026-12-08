@@ -22,7 +22,8 @@ keep desktop and narrow screenshots for the Soft Parchment visual comparison.
 
 `make smoke` also runs `projects.mjs`, which adds, removes and restores projects
 with the + and × controls, and checks with the `bdd` CLI (needed on PATH) that
-removing one leaves its stored cards unchanged.
+removing one leaves its stored cards unchanged. It also fails the board read that
+follows a change, and checks that the board stays and only the read is repeated.
 
 `make smoke` also runs `refresh.mjs`, which changes cards in the temporary data
 root with the `bdd` CLI (needed on PATH) while the page is open, and checks that

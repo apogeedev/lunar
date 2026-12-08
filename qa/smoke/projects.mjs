@@ -164,6 +164,55 @@ try {
   await lane("Cove").waitFor({ state: "detached", timeout: 3000 });
   check("× still succeeds", await until(() => focused(add), 2000) && (await page.locator(".band .notice:not(:empty)").count()) === 0);
 
+  step("A board that cannot be read after a change");
+  // Writes sent by the page, to show that only the read is repeated.
+  const writes = [];
+  page.on("request", (r) => { if (r.method() !== "GET" && r.url().includes("/api/projects")) writes.push(r.method()); });
+  const breakReads = () => page.route("**/api/board", (route) => route.fulfill({ status: 500, json: { error: "internal" } }));
+  const fixReads = () => page.unroute("**/api/board");
+  const before = await lanes();
+  const addUnread = async (name) => {
+    await breakReads();
+    await add.click();
+    await input.fill(name);
+    await input.press("Enter");
+    return says(`“${name}” was added, but the board couldn’t be refreshed.`);
+  };
+  check("an added project is reported in the row", await addUnread("Dune"));
+  check("with its name", (await input.inputValue()) === "Dune" && await focused(input));
+  check("and the lanes stay", (await lanes()) === before, await lanes());
+  await input.press("Enter");
+  check("a retry that fails says so again", await says("“Dune” was added") && (await lanes()) === before);
+  await fixReads();
+  await input.press("Enter");
+  check("Enter reads the board again", await lane("Dune").waitFor({ timeout: 3000 }).then(() => true, () => false));
+  check("the row closes and focus goes to +", (await input.count()) === 0 && await until(() => focused(add), 2000));
+  check("the project was sent once", writes.join() === "POST", writes.join());
+  await addUnread("Ember");
+  await fixReads();
+  check("the background refresh recovers too", await lane("Ember").waitFor({ timeout: WITHIN }).then(() => true, () => false));
+  check("and closes the row", (await input.count()) === 0 && await focused(add));
+  await addUnread("Flint");
+  await input.press("Escape");
+  check("Esc closes the row", (await input.count()) === 0 && await focused(add));
+  await fixReads();
+  check("and the project still appears", await lane("Flint").waitFor({ timeout: WITHIN }).then(() => true, () => false));
+
+  writes.length = 0;
+  const full = await lanes();
+  await breakReads();
+  await remove("Atlas").click();
+  await lane("Atlas").waitFor({ state: "detached", timeout: 3000 });
+  check("only the removed lane leaves", (await lanes()) === full.replace("|Atlas", ""), await lanes());
+  check("with its cards", (await totals()) === "4 projects · 1 card" && (await page.locator("#stage-counts").textContent()).includes("Done 0"), await totals());
+  check("the failed refresh is shown", (await page.locator("#toast").textContent()).startsWith("Project archived, but the board couldn’t be refreshed."));
+  check("focus goes to +", await until(() => focused(add), 2000));
+  await api("/api/projects", { name: "Grove" });
+  await fixReads();
+  check("the board catches up", await lane("Grove").waitFor({ timeout: WITHIN }).then(() => true, () => false) && (await lane("Atlas").count()) === 0);
+  check("the removal was sent once", writes.join() === "DELETE", writes.join());
+  await create("Atlas");
+
   step("A scrolled board");
   const inView = (locator) => locator.evaluate((n) => {
     const box = n.getBoundingClientRect();
@@ -187,6 +236,19 @@ try {
   await page.keyboard.press("Enter");
   check("the row fits a narrow page", await inView(input) && await inView(page.locator("#project-hint")));
   if (shots) await page.screenshot({ path: join(shots, "add-project-narrow.png") });
+  const scrollRight = () => page.locator("#board").evaluate((n) => { n.scrollTo(n.scrollWidth, 100); return n.scrollLeft > 150 && n.scrollTop === 100; });
+  // Where the lanes are on screen; closing the row changes scrollTop instead.
+  const laneTop = () => lane("Beacon").evaluate((n) => Math.round(n.getBoundingClientRect().top));
+  check("the narrow board is scrolled right", await scrollRight() && !(await inView(add)));
+  let top = await laneTop();
+  await input.press("Escape");
+  check("Esc brings + into view", await focused(add) && await inView(add) && (await laneTop()) === top, `${top} to ${await laneTop()}`);
+  await scrollRight();
+  top = await laneTop();
+  await remove("Grove").evaluate((n) => n.focus({ preventScroll: true }));
+  await page.keyboard.press("Enter");
+  await lane("Grove").waitFor({ state: "detached" });
+  check("so does a removal", await until(async () => await focused(add) && await inView(add), 2000) && (await laneTop()) === top, `${top} to ${await laneTop()}`);
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await browser?.close();

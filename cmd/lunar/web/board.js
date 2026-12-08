@@ -510,10 +510,7 @@ function removeCard(id) {
   else item.parentElement.replaceWith(emptyCell());
   section.querySelector(".band > span").textContent = plural(cardCount(lane), "card");
   if (!cardCount(lane)) section.querySelector(".notice")?.replaceChildren();
-  document.querySelectorAll(".columns .count").forEach((node, i) => {
-    node.textContent = String(current.columns[i].count);
-  });
-  renderTotals();
+  renderCounts();
   if (hadFocus) (next ?? section.querySelector(".new-card-button")).focus({ preventScroll: true });
 }
 
@@ -614,6 +611,28 @@ function showNotice(slug, text) {
   if (notice) notice.textContent = text;
 }
 
+// Hands focus to +. It sits in the first column, which may be scrolled out of
+// view; the sticky header keeps it in view vertically.
+function focusAdd() {
+  const add = document.querySelector(".add-project");
+  if (!add) return;
+  add.focus({ preventScroll: true });
+  const board = document.getElementById("board");
+  if (add.getBoundingClientRect().left < board.getBoundingClientRect().left) board.scrollLeft = 0;
+}
+
+// Takes a removed project's lane off the board without reading it again.
+function dropLane(slug) {
+  const lane = current.lanes.find((l) => l.slug === slug);
+  if (!lane) return;
+  current.lanes = current.lanes.filter((l) => l !== lane);
+  lane.cells.forEach((cell, i) => { current.columns[i].count -= cell.count; });
+  current.cardCount -= cardCount(lane);
+  collapsed.delete(slug);
+  laneElement(slug)?.remove();
+  renderCounts();
+}
+
 const removing = new Set();
 
 // Takes a project off the board. Adding its name again restores it, so there is
@@ -641,16 +660,27 @@ async function removeProject({ slug }) {
     await refreshBoard();
   } catch (error) {
     console.error(error);
-    if (!failed) return showLoadError();
+    if (!failed) {
+      // The project is gone, so its lane goes too. The background read retries.
+      dropLane(slug);
+      announce("Project archived, but the board couldn’t be refreshed. Trying again.", true);
+    }
   }
   if (failed) showNotice(slug, "Couldn’t archive project. Try again.");
   // The lane is also gone if only the answer to its removal was lost.
-  (laneElement(slug)?.querySelector(".remove-project") ?? document.querySelector(".add-project"))?.focus({ preventScroll: true });
+  const remove = laneElement(slug)?.querySelector(".remove-project");
+  if (remove) remove.focus({ preventScroll: true });
+  else focusAdd();
 }
 
 // The + button of the Project column, and the row under the column headers that
 // holds the creation form while it is open.
 function addProject() {
+  // A save in progress cannot be cancelled.
+  let saving = false;
+  // The project once it is stored. If the board then fails to load, the row stays
+  // open, and only the read is repeated: by Enter or by the background refresh.
+  let added = null;
   const row = el("div");
   const open = iconButton(PLUS, 13, {
     class: "add-project",
@@ -665,20 +695,28 @@ function addProject() {
   });
   const input = el("input", { id: "project-name", maxlength: "80", autocomplete: "off", "aria-describedby": "project-hint" });
   const error = el("p", { class: "notice", role: "alert" });
+  const hint = el("span", { class: "mono", id: "project-hint" });
+  const showAdded = (project) => {
+    added = project;
+    input.readOnly = added !== null;
+    form.classList.toggle("added", added !== null);
+    hint.textContent = added ? "↵ retry · esc close" : "↵ create · esc cancel";
+  };
   const form = el("form", { class: "new-project" },
     el("label", { for: "project-name" }, "New project"),
     input,
     error,
-    el("span", { class: "mono", id: "project-hint" }, "↵ create · esc cancel"),
+    hint,
   );
-  // Read-only while a project is being saved, which cannot be cancelled.
+  showAdded(null);
   const close = () => {
-    if (input.readOnly) return;
+    if (saving) return;
+    showAdded(null);
     form.reset();
     error.textContent = "";
     form.remove();
     open.setAttribute("aria-expanded", "false");
-    open.focus({ preventScroll: true });
+    focusAdd();
   };
   for (const node of [open, form]) {
     node.addEventListener("keydown", (event) => {
@@ -687,19 +725,19 @@ function addProject() {
   }
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (input.readOnly) return;
+    if (saving) return;
     error.textContent = "";
     const name = input.value.trim();
     if (!name) {
       error.textContent = "Enter a project name.";
       return;
     }
-    input.readOnly = true;
-    let project;
+    saving = input.readOnly = true;
+    let project = added;
     try {
-      project = await local(() => createProject(name));
+      project ??= await local(() => createProject(name));
     } catch (failure) {
-      input.readOnly = false;
+      saving = input.readOnly = false;
       if (failure.code === "project_exists") {
         error.textContent = `“${name}” is already on the board.`;
       } else {
@@ -713,9 +751,13 @@ function addProject() {
       await refreshBoard();
     } catch (failure) {
       console.error(failure);
-      return showLoadError();
+      saving = false;
+      showAdded(project);
+      error.textContent = `“${name}” was added, but the board couldn’t be refreshed. Trying again.`;
+      input.focus({ preventScroll: true });
+      return;
     }
-    document.querySelector(".add-project")?.focus({ preventScroll: true });
+    focusAdd();
     laneElement(project.slug)?.scrollIntoView({ block: "nearest", inline: "nearest" });
   });
   return { open, row };
@@ -729,6 +771,14 @@ function renderTotals() {
   document.getElementById("stage-counts").replaceChildren(
     ...columns.map((column) => el("li", {}, `${column.name} ${column.count}`)),
   );
+}
+
+// Shows the counts of `current` without redrawing the lanes.
+function renderCounts() {
+  document.querySelectorAll(".columns .count").forEach((node, i) => {
+    node.textContent = String(current.columns[i].count);
+  });
+  renderTotals();
 }
 
 // Set while the load error stands in for the board.
@@ -768,8 +818,9 @@ let pointerHeld = false;
 let spaceHeld = false;
 
 // Whether redrawing now would disturb something the user is in the middle of.
+// An add-project row whose project is stored is only waiting for a redraw.
 const engaged = () => pending > 0 || openingCard || pointerHeld || spaceHeld || dragged !== null ||
-  document.querySelector("dialog[open], .new-project") !== null;
+  document.querySelector("dialog[open], .new-project:not(.added)") !== null;
 
 // The control of the board that has focus, as a way to find it again.
 function boardFocus() {
@@ -794,15 +845,18 @@ function boardFocus() {
 
 // Redraws for an outside change, keeping focus, scrolling and lane notices.
 function applyOutsideChange(data) {
-  // An unchanged board is left alone.
-  if (!loadFailed && JSON.stringify(data) === JSON.stringify(current)) return;
+  // An unchanged board is left alone, unless an add-project row waits for a redraw.
+  const added = document.querySelector(".new-project.added");
+  if (!loadFailed && !added && JSON.stringify(data) === JSON.stringify(current)) return;
   const focus = boardFocus();
+  const inRow = added?.contains(document.activeElement);
   const notices = [...document.querySelectorAll(".lane")]
     .map((lane) => [lane.dataset.slug, lane.querySelector(".notice").textContent])
     .filter(([, text]) => text);
   render(data);
   for (const [slug, text] of notices) showNotice(slug, text);
-  focus?.()?.focus({ preventScroll: true });
+  if (inRow) focusAdd();
+  else focus?.()?.focus({ preventScroll: true });
 }
 
 let revalidating = false;
