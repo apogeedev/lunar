@@ -24,6 +24,8 @@ type fakeAPI struct {
 	permissions, question string
 	messages              string
 	posts                 []string
+	// drop loses the response to a reply the server has taken.
+	drop bool
 }
 
 func (f *fakeAPI) set(fn func()) {
@@ -47,6 +49,9 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var body json.RawMessage
 		json.NewDecoder(r.Body).Decode(&body)
 		f.posts = append(f.posts, strings.TrimSpace(r.URL.Path+" "+string(body)))
+	}
+	if f.drop && r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/reply") {
+		panic(http.ErrAbortHandler)
 	}
 	switch r.URL.Path {
 	case "/session":
@@ -312,6 +317,46 @@ func TestRecapKeepsTheSentReply(t *testing.T) {
 	}
 }
 
+// A result that is empty, incomplete, different from what was sent or failed
+// is not recorded as an answer.
+func TestUnusableResultsAreNotAnswers(t *testing.T) {
+	completed := func(answers string) string {
+		return `{"status":"completed","metadata":{"answers":` + answers + `}}`
+	}
+	for _, c := range []struct {
+		name  string
+		send  bool
+		state string
+	}{
+		{"no map", false, `{"status":"completed"}`},
+		{"empty", false, completed(`[]`)},
+		{"short", false, completed(`[["A"]]`)},
+		{"blank", false, completed(`[["A"],[]]`)},
+		{"unoffered", false, completed(`[["A"],["free"]]`)},
+		{"differs", true, completed(`[["A"],["x"]]`)},
+		{"empty after sending", true, completed(`[]`)},
+		{"tool error", true, `{"status":"error","error":"boom"}`},
+	} {
+		a, api, run, frame := fakeRun(t, "auto")
+		api.set(func() { api.question = oneQuestion })
+		seen := observe(t, a, run, frame, "")
+		if c.send {
+			ans := launch.Answer{Answers: []launch.Reply{{Selected: []string{"B"}}, {Selected: []string{"x"}}}}
+			if err := a.Respond(context.Background(), run, nil, seen.Records[0].Payload, ans); err != nil {
+				t.Fatal(err)
+			}
+		}
+		api.set(func() {
+			api.question = ""
+			api.messages = `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question","state":` + c.state + `}]}]`
+		})
+		got := payloads(observe(t, a, run, frame, seen.Cursor))
+		if !strings.Contains(got, `resolved {"id":"que_1","error":`) || strings.Contains(got, `"answered"`) {
+			t.Fatal(c.name, got)
+		}
+	}
+}
+
 // A question gone before its tool call says how it was answered is retired at
 // once and completed later, even across restarts.
 func TestRecapArrivingAfterTheQuestionIsGone(t *testing.T) {
@@ -331,6 +376,21 @@ func TestRecapArrivingAfterTheQuestionIsGone(t *testing.T) {
 	if !strings.Contains(payloads(done), `"outcome":"answered","answers":[{"selected":["A"]},{"selected":["x"]}]`) ||
 		strings.Contains(payloads(done), `"closed"`) || strings.Contains(done.Cursor, "closing") {
 		t.Fatal(payloads(done), done.Cursor)
+	}
+}
+
+// A failed question tool confirms nothing, whether or not an answer was sent.
+func TestFailedQuestionToolWithoutAnAnswer(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "auto")
+	api.set(func() { api.question = oneQuestion })
+	seen := observe(t, a, run, frame, "")
+	api.set(func() {
+		api.question = ""
+		api.messages = `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question","state":{"status":"error","error":"boom"}}]}]`
+	})
+	got := payloads(observe(t, a, run, frame, seen.Cursor))
+	if !strings.Contains(got, `"error":"OpenCode reported an error for this question."`) || strings.Contains(got, `"closed"`) {
+		t.Fatal(got)
 	}
 }
 
@@ -381,5 +441,86 @@ func TestInterruptRejectionSurvivesExit(t *testing.T) {
 	got := payloads(observe(t, NewAdapter(a.dir), run, "", seen.Cursor))
 	if !strings.Contains(got, `resolved {"id":"que_1","outcome":"rejected"}`) {
 		t.Fatal(got)
+	}
+}
+
+// An answer recorded on acknowledgment stands unless its tool call, finishing
+// later and perhaps after a restart, contradicts it.
+func TestResultAfterAcknowledgmentIsReconciled(t *testing.T) {
+	part := func(state string) string {
+		return `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question","state":` + state + `}]}]`
+	}
+	completed := func(first string) string {
+		return `{"status":"completed","metadata":{"answers":[` + first + `,["x"]]}}`
+	}
+	chose := launch.Reply{Selected: []string{"B"}}
+	for _, c := range []struct {
+		name  string
+		first launch.Reply
+		state string
+		want  string
+	}{
+		{"reordered", launch.Reply{Selected: []string{"B"}, Text: "free"}, completed(`["free","B"]`), ""},
+		{"text naming the choice", launch.Reply{Selected: []string{"B"}, Text: "B"}, completed(`["B","B"]`), ""},
+		{"differs", chose, completed(`["A"]`), "differ from those sent"},
+		{"tool error", chose, `{"status":"error","error":"boom"}`, "reported an error"},
+	} {
+		a, api, run, frame := fakeRun(t, "auto")
+		api.set(func() { api.question = oneQuestion })
+		seen := observe(t, a, run, frame, "")
+		ans := launch.Answer{Answers: []launch.Reply{c.first, {Selected: []string{"x"}}}}
+		if err := a.Respond(context.Background(), run, nil, seen.Records[0].Payload, ans); err != nil {
+			t.Fatal(c.name, err)
+		}
+		api.set(func() { api.question, api.messages = "", part(`{"status":"running"}`) })
+		told := observe(t, a, run, frame, seen.Cursor)
+		if got := payloads(told); !strings.Contains(got, `"outcome":"answered"`) || strings.Contains(got, `"closed"`) {
+			t.Fatal(c.name, got)
+		}
+		api.set(func() { api.messages = part(c.state) })
+		a = NewAdapter(a.dir)
+		done := observe(t, a, run, frame, told.Cursor)
+		got := payloads(done)
+		if c.want == "" && strings.Contains(got, "resolved") || c.want != "" && !strings.Contains(got, c.want) ||
+			strings.Contains(done.Cursor, "closing") {
+			t.Fatal(c.name, got, done.Cursor)
+		}
+	}
+}
+
+// A reply whose acknowledgment was lost leaves its request unconfirmed rather
+// than merely closed, until a result says what arrived.
+func TestLostAcknowledgmentIsUnconfirmed(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		ask  func(*fakeAPI)
+		ans  launch.Answer
+	}{
+		{"question", func(f *fakeAPI) { f.question = oneQuestion },
+			launch.Answer{Answers: []launch.Reply{{Selected: []string{"B"}}, {Selected: []string{"x"}}}}},
+		{"permission", func(f *fakeAPI) { f.permissions = twoPermissions }, launch.Answer{Outcome: "once"}},
+	} {
+		a, api, run, frame := fakeRun(t, "auto")
+		api.set(func() { c.ask(api) })
+		seen := observe(t, a, run, frame, "")
+		api.set(func() { api.drop = true })
+		err := a.Respond(context.Background(), run, nil, seen.Records[0].Payload, c.ans)
+		if err == nil || errors.Is(err, runs.ErrNotSent) {
+			t.Fatal(c.name, err)
+		}
+		api.set(func() { api.permissions, api.question = "", "" })
+		gone := observe(t, NewAdapter(a.dir), run, frame, seen.Cursor)
+		if got := payloads(gone); !strings.Contains(got, "has not confirmed it") || strings.Contains(got, `"closed"`) {
+			t.Fatal(c.name, got)
+		}
+		if c.name != "question" {
+			continue
+		}
+		api.set(func() {
+			api.messages = `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question","state":{"status":"completed","metadata":{"answers":[["B"],["x"]]}}}]}]`
+		})
+		if got := payloads(observe(t, a, run, frame, gone.Cursor)); !strings.Contains(got, `"outcome":"answered"`) {
+			t.Fatal(c.name, got)
+		}
 	}
 }

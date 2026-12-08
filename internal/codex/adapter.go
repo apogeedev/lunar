@@ -188,7 +188,14 @@ func view(r *recorder, sc screen, seen *launch.Observation) {
 	case questionScreen:
 		seen.Phase = launch.Selector
 		r.dismiss()
-		if s.Asking != nil && shows(sc, *s.Asking) >= 0 {
+		if s.Asking == nil {
+			break
+		}
+		if i := shows(sc, *s.Asking); i >= 0 {
+			if !s.Asked {
+				q := &s.Asking.Questions[i]
+				q.Other = len(sc.options) > len(q.Options)
+			}
 			r.ask()
 			if answerable(sc, *s.Asking) {
 				seen.SelectorRequestID = s.Asking.ID
@@ -329,7 +336,7 @@ func shows(sc screen, req request) int {
 			return -1
 		}
 	}
-	if extra == 1 && !reads(sc.options[len(q.Options)], choice{"None of the above", "Optionally, add details in notes (tab)"}, &column) {
+	if extra == 1 && !reads(sc.options[len(q.Options)], choice{noneOfTheAbove, "Optionally, add details in notes (tab)"}, &column) {
 		return -1
 	}
 	return i
@@ -717,7 +724,7 @@ func (a *Adapter) answer(ctx context.Context, run runs.Run, term launch.Terminal
 		}
 		target := targets[i]
 		if target >= len(sc.options) || target == len(req.Questions[i].Options) &&
-			!strings.HasPrefix(sc.options[target].text, "None of the above") {
+			!strings.HasPrefix(sc.options[target].text, noneOfTheAbove) {
 			return after(wrote, fmt.Errorf("question %d takes no free text: %w", i+1, runs.ErrNotSent))
 		}
 		var err error

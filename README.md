@@ -73,6 +73,10 @@ In a live conversation you can send a follow-up, or queue one while the agent is
 busy; Lunar delivers it once the agent is idle, even with the browser closed.
 Escape takes a queued message back, then stops the turn. End session stops that
 run's process only. An unsent draft stays with its browser tab.
+A conversation shows controls for what a live run is waiting on: a question
+form, a tool permission, a selection or a plan decision, with only the choices
+that runtime offers. An answer counts once the runtime records it; until then it
+reads as sent or unconfirmed, and Lunar does not send it twice.
 A card stays held while its agent process is still running, even without its
 tmux pane. Ending the run stops the process, forcibly if it must.
 

@@ -245,6 +245,10 @@ func TestLaunchToEndAcrossRestarts(t *testing.T) {
 	v = f.until(run.ID, "pending", func(v View) bool { return v.Request != nil })
 	f.restart() // pending
 	f.settle()
+	// The view carries the request itself, for a page that has not loaded it.
+	if got := string(f.view(run.ID).Request.Payload); !strings.Contains(got, `"type":"permission"`) {
+		t.Fatalf("payload = %s", got)
+	}
 	if got := f.activity(run.ID); got != runs.ActivityAttention || len(f.pastes()) != 1 {
 		t.Fatalf("activity = %s, pastes %q", got, f.pastes())
 	}
@@ -1733,4 +1737,28 @@ func TestRequestOffScreenIsNotOffered(t *testing.T) {
 	if pending, err := f.m.Pending(ctx, run.ID); err != nil || pending != nil {
 		t.Fatal(pending, err)
 	}
+}
+
+// An answered request that can no longer be decided on keeps its delivery in
+// view, and one never confirmed is given up on.
+func TestUnconfirmedAnswerStaysInView(t *testing.T) {
+	f := newFixture(t, "none")
+	f.ack = 200 * time.Millisecond
+	f.restart()
+	ctx := context.Background()
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	record(f.adapter.dir, runs.EventRequest, map[string]string{"id": "a", "type": "permission"}, "")
+	f.until(run.ID, "pending", func(v View) bool { return v.Request != nil })
+	if err := f.c.Respond(ctx, run.ID, "a", Answer{}); err != nil {
+		t.Fatal(err)
+	}
+	f.restart()
+	// Not yet observed since the restart, so there is nothing to decide on.
+	if v := f.view(run.ID); v.Request != nil || v.Awaiting == nil || v.Awaiting.Answer != runs.Sending {
+		t.Fatalf("after a restart: %+v %+v", v.Request, v.Awaiting)
+	}
+	f.until(run.ID, "given up on", func(v View) bool {
+		return v.Request != nil && v.Request.Answer == runs.Unknown && v.Request.Error == "no_acknowledgment"
+	})
 }

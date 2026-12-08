@@ -492,3 +492,22 @@ button.pill { padding: 1px 8px; color: var(--work); }
 .composer-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .composer .hint { margin-top: 4px; color: var(--muted); font-size: 11px; }
 .composer :is(textarea, button):focus-visible, .end-session:focus-visible { outline: 2px solid var(--work); outline-offset: 1px; }
+
+/* Decisions on a pending request */
+.decision > * + * { margin-top: 8px; }
+.decision { margin-bottom: 14px; overflow-wrap: anywhere; }
+.decision-failure { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.decision fieldset { min-width: 0; border: 0; }
+.decision legend { margin-bottom: 4px; font-weight: 600; white-space: pre-wrap; }
+.question-header { display: block; color: var(--muted); font-size: 11px; }
+.decision .hint, .progress, .choice .about, .decision-choices .about { color: var(--muted); }
+.choice { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; column-gap: 8px; padding: 4px 0; }
+.choice label { white-space: pre-wrap; }
+.choice .about { grid-column: 2; }
+.custom-text { display: block; width: 100%; padding: 6px 8px; background: var(--card); border: 1px solid var(--muted); border-radius: 6px; }
+.notes { display: block; margin-top: 4px; }
+.decision .actions { justify-content: flex-start; flex-wrap: wrap; }
+.decision-choices li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-top: 6px; }
+.decision-status:empty { display: none; }
+.decision :is(input, textarea, button, h3, pre):focus-visible { outline: 2px solid var(--work); outline-offset: 2px; }
+.decision[hidden], .decision-failure[hidden], .turns > [hidden] { display: none; }

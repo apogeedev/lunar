@@ -81,7 +81,7 @@ const runPath = (run) => `/api/runs/${encodeURIComponent(run)}`;
 const bounded = (options = {}) => ({ ...options, signal: AbortSignal.timeout(15000) });
 const jsonAs = (method, body) => bounded({ method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-// A run's { run, trust, kickoff, queue, request }.
+// A run's { run, trust, kickoff, queue, request, awaiting? }.
 export async function loadInteraction(run) {
   return (await session(`${runPath(run)}/interaction`, bounded())).json();
 }
@@ -107,6 +107,16 @@ export async function interruptRun(run, request, unlessQueued = false) {
 
 export async function endRun(run) {
   await session(`${runPath(run)}/end`, bounded({ method: "POST" }));
+}
+
+// Answers the outstanding request of a run; resolving means it was written to
+// the runtime, not that the runtime accepted it. A runtime form can take a while.
+export async function respondRequest(run, request, answer) {
+  const path = `${runPath(run)}/requests/${encodeURIComponent(request)}`;
+  return (await session(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(answer),
+    signal: AbortSignal.timeout(60000),
+  })).json();
 }
 
 // Runtime status for Settings. Resolves to the /api/runtimes contract with each

@@ -111,5 +111,10 @@ and no request is offered; interrupts, requests, stale refusals and unconfirmed
 deliveries are scripted in the browser. Delivery to a runtime, and requests that
 change under a send or interrupt, are covered by the `internal/launch` tests.
 
+`decisions.mjs` checks the question, permission, selection and plan controls. It
+launches OpenCode runs through Lunar against `fake-opencode.mjs`, and Claude Code
+and Codex runs against `fake-tui.mjs`, whose screens and records their adapters
+read. Some edge cases of the controls alone use seeded events.
+
 Left to a person: giving consent on a provider's page and returning from it with
 a real account.
