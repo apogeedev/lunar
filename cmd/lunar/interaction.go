@@ -45,11 +45,16 @@ func registerInteraction(mux *http.ServeMux, app appSession, control *launch.Con
 		// A run was reserved but did not start; the card and prompt are intact.
 		if err != nil && run.ID != "" && !errors.Is(err, runs.ErrConflict) {
 			log.Print("lunar: launch: ", err)
-			if errors.Is(err, runs.ErrNoDirectory) {
-				writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "folder_unavailable", "run": run})
-				return
+			status, code := http.StatusBadGateway, "launch_failed"
+			switch {
+			case errors.Is(err, runs.ErrNoDirectory):
+				status, code = http.StatusUnprocessableEntity, "folder_unavailable"
+			case errors.Is(err, runs.ErrNoRuntime):
+				status, code = http.StatusUnprocessableEntity, "runtime_missing"
+			case errors.Is(err, runs.ErrNoTmux):
+				status, code = http.StatusServiceUnavailable, "tmux_missing"
 			}
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "launch_failed", "run": run})
+			writeJSON(w, status, map[string]any{"error": code, "run": run})
 			return
 		}
 		if err != nil {

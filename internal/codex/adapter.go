@@ -76,11 +76,11 @@ var effort = regexp.MustCompile(`^[a-z]+$`)
 // the session and the environment of its tools are this process's own.
 func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, error) {
 	binary, err := exec.LookPath(a.opts.Binary)
-	if err == nil {
-		binary, err = filepath.Abs(binary)
-	}
 	if err != nil {
-		return runs.Command{}, fmt.Errorf("find Codex: %w", err)
+		return runs.Command{}, fmt.Errorf("%w: %w", runs.ErrNoRuntime, err)
+	}
+	if binary, err = filepath.Abs(binary); err != nil {
+		return runs.Command{}, err
 	}
 	home, err := a.home()
 	if err != nil {

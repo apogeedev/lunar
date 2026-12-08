@@ -17,6 +17,7 @@ const LAUNCH_ERRORS = {
   folder_unavailable: "That folder can’t be opened. Choose another one.",
   folder_not_found: "That folder is no longer registered. Choose another one.",
   runtime_unsupported: "Lunar can’t start this runtime yet.",
+  runtime_missing: "Lunar can’t find this runtime on its PATH. Your prompt is saved. Install the runtime, restart Lunar if needed, and try again.",
   tmux_missing: "Lunar runs agents in tmux, which isn’t installed or isn’t on its PATH. Install tmux 3.2 or newer, restart Lunar if needed, and try again.",
   card_not_found: "This card is no longer on the board.",
   card_busy: "This card already has a live conversation.",
@@ -380,7 +381,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   }
 
   const unconfirmed = "Couldn’t confirm the launch. Start again to retry; it won’t start twice.";
-  const failed = "The agent couldn’t start. Your prompt is saved; check the runtime and try again.";
+  const failed = "The agent couldn’t start. Your prompt is saved. The card’s latest conversation may say why.";
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -427,7 +428,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     } catch (thrown) {
       console.error(thrown);
       failure = thrown;
-      if (thrown.code === "launch_failed") run = thrown.run;
+      if (thrown.run && thrown.code !== "card_busy") run = thrown.run;
       // An unanswered launch may be waiting on a decision in its conversation.
       // And another tab may have used the key first, with other selections.
       else if (thrown.code === "timeout" || thrown.status < 500) run = await loadRunByKey(card.id, key).catch(() => null) ?? undefined;

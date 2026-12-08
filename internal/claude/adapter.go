@@ -109,7 +109,7 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 	if bin == "" {
 		found, err := exec.LookPath("claude")
 		if err != nil {
-			return runs.Command{}, fmt.Errorf("find claude: %w", err)
+			return runs.Command{}, fmt.Errorf("%w: %w", runs.ErrNoRuntime, err)
 		}
 		if bin, err = filepath.Abs(found); err != nil {
 			return runs.Command{}, err

@@ -706,6 +706,27 @@ func TestFailedSpawnFreesCard(t *testing.T) {
 	if err == nil || run.State != Ended || run.EndReason != SpawnFailed {
 		t.Fatalf("got %+v, %v", run, err)
 	}
+	if events := f.events(run.ID); len(events) != 1 || !strings.Contains(string(events[0].Payload), "could not start the runtime: no adapter") {
+		t.Fatalf("events = %+v", events)
+	}
+	run, err = f.m.Start(ctx, f.spec("card"), "", func(Run) (Command, error) { return Command{}, fmt.Errorf("%w: gone", ErrNoRuntime) })
+	if events := f.events(run.ID); !errors.Is(err, ErrNoRuntime) || run.EndReason != SpawnFailed || len(events) != 1 ||
+		!strings.Contains(string(events[0].Payload), "could not find a working “"+run.Runtime+"” command") {
+		t.Fatalf("got %+v, %v, events %+v", run, err, events)
+	}
+	// tmux itself refuses.
+	real := f.m.tmux.bin
+	f.m.tmux.bin = filepath.Join(t.TempDir(), "tmux")
+	script := fmt.Sprintf("#!/bin/sh\n[ \"$6\" != new-session ] || { echo refused >&2; exit 1; }\nexec '%s' \"$@\"\n", real)
+	if err := os.WriteFile(f.m.tmux.bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run, err = f.m.Start(ctx, f.spec("card"), "", sleeper)
+	f.m.tmux.bin = real
+	if events := f.events(run.ID); err == nil || run.EndReason != SpawnFailed || len(events) != 1 ||
+		!strings.Contains(string(events[0].Payload), "refused") {
+		t.Fatalf("got %+v, %v, events %+v", run, err, events)
+	}
 	gone := f.spec("card")
 	gone.Cwd = filepath.Join(f.cwd, "gone")
 	if _, err := f.m.Start(ctx, gone, "", sleeper); !errors.Is(err, ErrInvalid) {

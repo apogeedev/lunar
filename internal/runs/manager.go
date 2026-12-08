@@ -165,13 +165,11 @@ func (m *Manager) spawn(ctx context.Context, run Run, build func(Run) (Command, 
 			err = errors.Join(gone, err)
 		}
 	}
-	if errors.Is(err, ErrNoDirectory) {
-		m.notice(ctx, run.ID, "lunar:no-directory", "Lunar could not open the folder "+run.Cwd+", so the runtime was not started.")
-	}
 	if err == nil && (len(command.Argv) == 0 || !filepath.IsAbs(command.Argv[0]) || strings.Contains(command.Argv[0], "=")) {
 		err = fmt.Errorf("command must start with an absolute path without '=': %w", ErrInvalid)
 	}
 	if err != nil {
+		m.notStarted(ctx, run, err)
 		return errors.Join(err, m.store.finish(ctx, run.ID, SpawnFailed))
 	}
 	pane, err := m.launch(ctx, run, command)
@@ -190,9 +188,27 @@ func (m *Manager) spawn(ctx context.Context, run Run, build func(Run) (Command, 
 		return readErr
 	}
 	if err == nil {
-		err = errors.New("tmux session ended as it started")
+		return errors.New("tmux session ended as it started")
+	}
+	// A run still reserved may yet turn out to have started.
+	if after.State == Ended {
+		m.notStarted(ctx, run, err)
 	}
 	return err
+}
+
+// notStarted records why a run got no session: nothing else of it will say.
+func (m *Manager) notStarted(ctx context.Context, run Run, err error) {
+	text := "Lunar could not start the runtime: " + err.Error()
+	switch {
+	case errors.Is(err, ErrNoDirectory):
+		text = "Lunar could not open the folder " + run.Cwd + ", so the runtime was not started."
+	case errors.Is(err, ErrNoRuntime):
+		text = "Lunar could not find a working “" + run.Runtime + "” command on its PATH, so the runtime was not started. Install it, restart Lunar if needed, and try again."
+	case errors.Is(err, ErrNoTmux):
+		text = "Lunar could not find tmux on its PATH, so the runtime was not started. Install it, restart Lunar if needed, and try again."
+	}
+	m.notice(ctx, run.ID, "lunar:not-started", text)
 }
 
 // directory checks that path is a directory.

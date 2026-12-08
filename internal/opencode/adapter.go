@@ -130,7 +130,7 @@ func (a *Adapter) executable() (string, error) {
 	if path == "" {
 		found, err := exec.LookPath("opencode")
 		if err != nil {
-			return "", fmt.Errorf("opencode is not installed: %w", err)
+			return "", fmt.Errorf("%w: %w", runs.ErrNoRuntime, err)
 		}
 		path = found
 	}

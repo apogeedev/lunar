@@ -6,7 +6,7 @@
 // onboarding.mjs, real.mjs and folders.mjs cover those.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir, userInfo } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
@@ -284,9 +284,9 @@ try {
     await page.keyboard.press("Escape");
     return chosen;
   };
-  // Starts a conversation from the board and returns its run. `first` is done
-  // in the launcher before that.
-  const launch = async (id, runtime, folder, text, first) => {
+  // Fills in the launcher from the board, and returns whether it was blank.
+  // `first` is done before the prompt.
+  const openLauncher = async (id, runtime, folder, text, first) => {
     await overview();
     await page.locator(`.card-open[data-id="${id}"]`).click();
     await page.locator("dialog.card-detail").getByRole("button", { name: (await column(id)) === "draft" ? "Refine" : "Start conversation", exact: true }).click();
@@ -298,9 +298,14 @@ try {
     if (first) await first();
     await prompt.fill(text);
     await until(() => launcher.getByRole("button", { name: "Start", exact: true }).isEnabled());
+    return blank;
+  };
+  // Starts a conversation that way and returns its run.
+  const launch = async (...args) => {
+    const blank = await openLauncher(...args);
     await launcher.getByRole("button", { name: "Start", exact: true }).click();
     await conversation.waitFor();
-    const run = (await runOf(id)).id;
+    const run = (await runOf(args[0])).id;
     focus = run;
     return { run, blank };
   };
@@ -505,6 +510,39 @@ try {
       && (await reading.getByText("Last words here").count()) === 0);
     check("neither card has moved", (await column(gone)) === "done" && (await column(kept)) === "done");
     for (const r of [again.run, other.run]) await api(`/api/runs/${r}/end`, {});
+  }
+
+  for (const id of ids) {
+    step(`${NAMES[id]}: its command goes missing as it is started`);
+    const lost = await card("Missing runtime card", "draft");
+    const text = `Keep me for ${id}`;
+    const [command, away] = [join(bin, id), join(work, `${id}-away`)];
+    // After the launcher has checked the runtime, as the request goes out.
+    const path = `**/api/cards/${lost}/run`;
+    const remove = async (route) => {
+      if (route.request().method() === "POST") renameSync(command, away);
+      await route.fallback();
+    };
+    await page.route(path, remove);
+    await openLauncher(lost, id, main, text);
+    await launcher.getByRole("button", { name: "Start", exact: true }).click();
+    const notice = launcher.locator(".notice");
+    check("the launcher says the command is missing", await until(async () => (await notice.textContent()).includes("can’t find this runtime on its PATH"), 45000), await notice.textContent());
+    await page.unroute(path, remove);
+    const failed = await runOf(lost);
+    const { events } = await api(`/api/runs/${failed.id}/events`);
+    check("so does the failed run's transcript", failed.endReason === "spawn_failed" && events.length === 1
+      && events[0].payload.text.includes(`could not find a working “${id}” command`), JSON.stringify(events));
+    check("the prompt is kept, unsent", (await prompt.inputValue()) === text && turns(id, text) === 0);
+    renameSync(away, command);
+    await launcher.getByRole("button", { name: "Start", exact: true }).click();
+    await conversation.waitFor();
+    const next = await runOf(lost);
+    focus = next.id;
+    const sent = await until(() => turns(id, text) > 0, 45000) && await shows(reading.getByText("Stand-in reply")) && await idle();
+    check("with the command back, Start delivers it once, in a new run", sent && turns(id, text) === 1 && next.id !== failed.id, pane(next.id));
+    await api(`/api/runs/${next.id}/end`, {});
+    check("the card has not moved", (await column(lost)) === "draft");
   }
 
   if (ids.includes("codex")) {
