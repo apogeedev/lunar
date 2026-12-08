@@ -91,7 +91,8 @@ card's launcher until the runtime has received it.
 Lunar refuses a message that Claude Code would change on the way to the model,
 keeping the text and saying why: one with tabs, a leading `!`, a final line break
 or backslash, `pasted_content` tags or most invisible characters, and a short one
-with a final space or decomposed accents.
+with a final space or decomposed accents. It also refuses what
+would make Claude Code quit, such as `exit`, `:q` or `/quit`; use End session.
 A card stays held while its agent process is still running, even without its
 tmux pane. Ending the run stops the process, forcibly if it must.
 

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
@@ -197,6 +198,40 @@ func hidden(text string) bool {
 	return false
 }
 
+// quits reports whether Claude Code would end the session on text instead of
+// sending it: on a few bare words, and on its /exit and /quit commands, which
+// Enter also completes from their first letters. A folded paste is never either.
+func quits(text string) bool {
+	if folds(text) {
+		return false
+	}
+	switch strings.TrimSpace(text) {
+	case "exit", "quit", ":q", ":q!", ":wq", ":wq!":
+		return true
+	}
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return false
+	}
+	name, ok := strings.CutPrefix(strings.ToLower(fields[0]), "/")
+	return ok && name != "" && (name == "exit" || name == "quit" ||
+		len(fields) == 1 && (strings.HasPrefix("exit", name) || strings.HasPrefix("quit", name)))
+}
+
+// shortcode is a final word that may open the emoji picker.
+var shortcode = regexp.MustCompile(`(?:^|[\s\p{Z}]):[a-z0-9_+-]+$`)
+
+// typed is what to paste for text. The emoji picker would take the Enter; a space
+// closes it, and is dropped again from the end of a paste that is not folded.
+// Over 800 characters fold; at exactly 800 the space would too, and stay, so such
+// a text is left to end as unconfirmed.
+func typed(text string) string {
+	if shortcode.MatchString(text) && strings.Count(text, "\n") < 3 && len(utf16.Encode([]rune(text))) < 800 {
+		return text + " "
+	}
+	return text
+}
+
 // CheckText implements launch.TextChecker: it refuses what Claude
 // Code 2.1.339 was seen to change between its composer and the model.
 func (a *Adapter) CheckText(text string) error {
@@ -211,6 +246,8 @@ func (a *Adapter) CheckText(text string) error {
 	// This would make the composer a shell prompt.
 	case strings.HasPrefix(text, "!"):
 		err = launch.ErrUnsupportedStart
+	case quits(text):
+		err = launch.ErrUnsupportedExit
 	// Space is dropped from the end, and a line break even from a folded paste.
 	// After a backslash, Enter starts a new line.
 	case last == '\n', last == '\\', unicode.IsSpace(last) && !folds(text):
@@ -266,7 +303,7 @@ func (a *Adapter) Submit(ctx context.Context, run runs.Run, term launch.Terminal
 	if err := a.note(run, "sent", text); err != nil {
 		return errors.Join(err, runs.ErrNotSent)
 	}
-	if err := term.Paste(ctx, text); err != nil {
+	if err := term.Paste(ctx, typed(text)); err != nil {
 		return err
 	}
 	// Enter is refused, having written nothing, if the screen redraws after it

@@ -38,6 +38,8 @@ var (
 	ErrUnsupportedStart error = unsupported{"unsupported_start", "it runs text after a leading ! as a command"}
 	// ErrUnsupportedEnd is for space, a line break or a backslash ending it.
 	ErrUnsupportedEnd error = unsupported{"unsupported_end", "it changes how the text ends"}
+	// ErrUnsupportedExit is for text the runtime takes as its command to quit.
+	ErrUnsupportedExit error = unsupported{"unsupported_exit", "it quits on this text"}
 	// ErrUnsupportedCharacters is for invisible or decomposed characters.
 	ErrUnsupportedCharacters error = unsupported{"unsupported_characters", "it replaces some characters"}
 )

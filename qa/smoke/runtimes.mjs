@@ -284,8 +284,9 @@ try {
     await page.keyboard.press("Escape");
     return chosen;
   };
-  // Starts a conversation from the board and returns its run.
-  const launch = async (id, runtime, folder, text) => {
+  // Starts a conversation from the board and returns its run. `first` is done
+  // in the launcher before that.
+  const launch = async (id, runtime, folder, text, first) => {
     await overview();
     await page.locator(`.card-open[data-id="${id}"]`).click();
     await page.locator("dialog.card-detail").getByRole("button", { name: (await column(id)) === "draft" ? "Refine" : "Start conversation", exact: true }).click();
@@ -294,6 +295,7 @@ try {
     await until(async () => (await launcher.locator("#launch-runtime").inputValue()) !== "");
     await launcher.locator("#launch-runtime").selectOption(runtime);
     await launcher.locator("#launch-folder").selectOption({ label: await launcher.locator("#launch-folder option").filter({ hasText: folder }).textContent() });
+    if (first) await first();
     await prompt.fill(text);
     await until(() => launcher.getByRole("button", { name: "Start", exact: true }).isEnabled());
     await launcher.getByRole("button", { name: "Start", exact: true }).click();
@@ -349,7 +351,14 @@ try {
 
     step(`${name}: launch`);
     const first = `Look at ${id} -- "$HOME" \`x\`\n${id === "claude" ? "    " : "\t"}indented é漢\nTOOL`;
-    const { run, blank } = await launch(work, id, main, first);
+    const { run, blank } = await launch(work, id, main, first, id === "claude" && (async () => {
+      const before = (await api("/api/runs")).runs.length;
+      await prompt.fill("exit");
+      await until(() => launcher.getByRole("button", { name: "Start", exact: true }).isEnabled());
+      await launcher.getByRole("button", { name: "Start", exact: true }).click();
+      check("a first message of exit is refused, saying why", await shows(launcher.getByText("command to quit"), 10000));
+      check("  with no run started and the text kept", !(await runOf(work))?.id && (await api("/api/runs")).runs.length === before && (await prompt.inputValue()) === "exit");
+    }));
     check("the launcher starts blank", blank);
     if (id !== "opencode") {
       const trust = banner.getByRole("button", { name: "Trust", exact: true });
@@ -393,6 +402,10 @@ try {
 
     step(`${name}: messages to the letter`);
     const samples = {
+      // First, so that what follows shows the session still takes messages.
+      exit: ["exit", { claude: "command to quit" }],
+      "a quit command": [" /quit", { claude: "command to quit" }],
+      "a final :word": ["see :smile", {}],
       "a leading !": ["! literal bang probe", { claude: "shell command" }],
       "trailing spaces": ["trailing spaces probe   ", { claude: "how it ends" }],
       "leading spaces": ["  leading spaces probe\n    indented", {}],
@@ -418,6 +431,7 @@ try {
       await say(text);
       check(`${what}: refused, saying why`, await shows(conversation.locator(".composer").getByText(refusals[id]), 10000));
       check("  with nothing sent and the text kept", received.length === before && (await viewOf(run)).queue?.id === queue && (await box.inputValue()) === text);
+      check("  and the same session live and idle", (await runOf(work)).id === run && (await viewOf(run)).run.state === "ready" && (await state.getAttribute("data-state")) === "idle");
       await box.fill("");
     }
 

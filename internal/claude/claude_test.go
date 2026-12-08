@@ -596,16 +596,22 @@ var (
 	unchanged = []string{
 		" ! after a space", "   leading spaces", "\n\nleading breaks", "a  \n    b\n  c", "a\\\nb", "/usr/bin is a path",
 		"1\n2\n3", "1\n2\n3\n4", long + "end", long, "\n\n  " + long, long + "e\u0301",
+		"exit now", "Exit", "exit\nnow", "/exit.", "\n\n\n\n\n/exit", "listen on :8080", "see :qa", ":smile", "vote :+1", "x\n:smi", emoji(799), emoji(801), "look :smile:", "fix a:b", "a :sm b", "x :smi.", "1\n2\n3\n4\n5 :smi",
 		"\u00e9 漢 a\u00a0b", "👩\u200d👩\u200d👧 ❤\ufe0f ok", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
 	}
 	changed = map[error][]string{
 		launch.ErrUnsupportedTabs:  {"all:\n\tgo build", long + "\t"},
 		launch.ErrUnsupportedStart: {"! literal bang probe", "!" + long},
-		launch.ErrUnsupportedEnd:   {"trailing spaces probe   ", "a\n", "a\u00a0", "path\\", long + "\n", long + "\\"},
+		launch.ErrUnsupportedExit: {"exit", "quit", ":q", ":q!", ":wq", ":wq!", " exit", "\nexit", "\u3000quit", "exit ",
+			"/exit", "/quit", "/EXIT", " /exit", "/exit now", "/quit\nnow", "/e", "/ex", "/q", "/qui"},
+		launch.ErrUnsupportedEnd: {"trailing spaces probe   ", "a\n", "a\u00a0", "path\\", long + "\n", long + "\\"},
 		launch.ErrUnsupportedCharacters: {"e\u0301", "\u212b", "a\u200bb", "a\u200db", "a\u200cb", "a\u00adb", "a\u2060b", "a\u200fb",
 			"a\u202eb", "a\u2028b", "a\u3164b", "a\u034fb", "a\U000e0041b", "a\U000e0100b", "a\ufeffb", long + "a\u200bb"},
 	}
 )
+
+// emoji is a text of n characters that ends in an emoji's name.
+func emoji(n int) string { return strings.Repeat("a", n-7) + " :smile" }
 
 func TestChangedTextFailsBeforeWriting(t *testing.T) {
 	for want, texts := range changed {

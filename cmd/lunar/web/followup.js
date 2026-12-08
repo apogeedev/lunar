@@ -20,6 +20,7 @@ export const attemptFor = (draft, request, newID) => draft.attempt ?? { id: newI
 export const UNSUPPORTED = {
   unsupported_tabs: "The runtime would turn its tabs into spaces. Replace them to send it.",
   unsupported_start: "The runtime would run it as a shell command, as it starts with “!”. Start it with a space or a word to send it.",
+  unsupported_exit: "The runtime would take it as a command to quit. Use End session to end a conversation, or reword it to send it.",
   unsupported_end: "The runtime would change how it ends. Remove any space, line break or backslash at its end to send it.",
   unsupported_characters: "The runtime would drop or replace invisible or decomposed characters in it. Retype accented or pasted parts to send it.",
   unsupported_input: "The runtime can’t receive it unchanged. Edit it to send it.",
