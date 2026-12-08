@@ -434,6 +434,7 @@ func TestIntegrationOpenCodeUnpolledDecisions(t *testing.T) {
 	if err := w.control.Tick(w.ctx); err != nil {
 		t.Fatal(err)
 	}
+	w.control.Wait()
 	want := `"outcome":"answered","answers":[{"selected":["B","A"]},{"selected":[],"text":"x, né"}]`
 	if events := w.events(answered.ID); !strings.Contains(events, want) {
 		t.Fatal(events)
@@ -474,8 +475,59 @@ func TestIntegrationOpenCodeUnpolledReply(t *testing.T) {
 	if err := w.control.Tick(w.ctx); err != nil {
 		t.Fatal(err)
 	}
+	w.control.Wait()
 	events := w.events(run.ID)
 	if strings.Count(events, "end of it") != 1 || strings.Count(events, `"partial":false,"role":"assistant","text":"Hello world"`) != 1 {
 		t.Fatalf("%.3000s", events)
+	}
+}
+
+// An export that hangs holds up no other run.
+func TestIntegrationOpenCodeSlowExport(t *testing.T) {
+	w := newWorld(t)
+	ended, other := w.launch("Hi"), w.launch("Hi")
+	w.until(ended.ID, "first reply", has("Hello world", idle))
+	w.until(other.ID, "first reply", has("Hello world", idle))
+
+	dir := t.TempDir()
+	started := filepath.Join(dir, "started")
+	w.adapter.Path = filepath.Join(dir, "opencode")
+	if err := os.WriteFile(w.adapter.Path, []byte("#!/bin/sh\n: >\"${0%/*}/started\"\nexec /bin/sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.agents.End(w.ctx, ended.ID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(w.ctx)
+	defer func() { cancel(); w.control.Wait() }()
+	if err := w.control.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(started); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatal("no export")
+		}
+	}
+	if err := w.agents.PutQueued(w.ctx, other.ID, "q1", "", "meanwhile"); err != nil {
+		t.Fatal(err)
+	}
+	begun := time.Now()
+	for {
+		if err := w.control.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		view, err := w.control.View(w.ctx, other.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if view.Queue.State == runs.Delivered {
+			break
+		}
+		if time.Since(begun) > exportBound/2 {
+			t.Fatalf("queue = %+v", view.Queue)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

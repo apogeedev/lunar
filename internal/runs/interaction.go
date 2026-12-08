@@ -113,6 +113,8 @@ type Interaction struct {
 	Cursor string
 	// AcceptedSeq is the event that acknowledged the latest input.
 	AcceptedSeq int64
+	// Closed means CloseInteraction has settled the run.
+	Closed bool
 }
 
 // Kickstart is what a run is started to do, stored along with its reservation.
@@ -141,8 +143,8 @@ func (k Kickstart) record(ctx context.Context, tx *sql.Tx, runID string) error {
 // was started without a kickoff.
 func (m *Manager) Interaction(ctx context.Context, runID string) (Interaction, error) {
 	var i Interaction
-	err := m.store.db.QueryRowContext(ctx, `SELECT folder_id, cursor, accepted_seq FROM interactions WHERE run_id = ?`, runID).
-		Scan(&i.FolderID, &i.Cursor, &i.AcceptedSeq)
+	err := m.store.db.QueryRowContext(ctx, `SELECT folder_id, cursor, accepted_seq, closed FROM interactions WHERE run_id = ?`, runID).
+		Scan(&i.FolderID, &i.Cursor, &i.AcceptedSeq, &i.Closed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return i, ErrNotFound
 	}

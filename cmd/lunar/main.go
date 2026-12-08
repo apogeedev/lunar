@@ -101,7 +101,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		// Often enough that a queued message follows an idle report closely.
 		every(superviseCtx, 500*time.Millisecond, "drive runs", control.Tick, stderr)
 	}()
-	defer func() { stopSupervising(); <-supervised; <-controlled }()
+	defer func() { stopSupervising(); <-supervised; <-controlled; control.Wait() }()
 
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()

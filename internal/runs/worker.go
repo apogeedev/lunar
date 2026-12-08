@@ -20,22 +20,25 @@ import (
 // Lunar, fencing the run so that a session tmux creates late runs nothing.
 
 // gate is the shell script a pane runs, with the claim path, the run's
-// directory, the tmux executable and then the worker's command as its arguments. exec keeps the
-// recorded PID. It enters the directory itself, before claiming, because tmux
-// starts a pane elsewhere without complaint when it cannot. Dead panes are kept,
-// and nobody would remove that of a run already given up, so giving up first lets
-// tmux close the pane.
-const gate = `lunar_quit() {
-	"$1" set-option -p -t "$TMUX_PANE" remain-on-exit off
-	exit 0
-}
-cd -P -- "$2" || lunar_quit "$3"
-lunar_started=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$) &&
+// directory, the tmux executable and then the worker's command as its arguments.
+// exec keeps the recorded PID. Dead panes are kept, and nobody would remove that
+// of a run already given up, so a gate that cannot claim the run first lets tmux
+// close the pane. It enters the directory itself, because tmux starts a pane
+// elsewhere without complaint when it cannot. That comes after claiming, so that
+// failing is the end of the run's one worker, and what it says is kept.
+const gate = `lunar_started=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$) &&
 printf '%s\n%s\n' $$ "$lunar_started" >"$1.$$" &&
 /bin/ln "$1.$$" "$1" 2>/dev/null
 lunar_status=$?
 /bin/rm -f "$1.$$"
-[ $lunar_status -eq 0 ] || lunar_quit "$3"
+if [ $lunar_status -ne 0 ]; then
+	"$3" set-option -p -t "$TMUX_PANE" remain-on-exit off
+	exit 0
+fi
+cd -P -- "$2" || {
+	printf 'Lunar could not open the folder %s, so the runtime was not started.\n' "$2"
+	exit 1
+}
 shift 3
 exec "$@"`
 

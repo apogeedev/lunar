@@ -41,7 +41,9 @@ const (
 )
 
 var (
-	ErrInvalid     = errors.New("invalid run input")
+	ErrInvalid = errors.New("invalid run input")
+	// ErrNoDirectory means the run's directory is missing or is not one.
+	ErrNoDirectory = fmt.Errorf("directory is not available: %w", ErrInvalid)
 	ErrNotFound    = errors.New("run not found")
 	ErrCardBusy    = errors.New("card already has a live run")
 	ErrUncertain   = errors.New("tmux state is unknown")

@@ -399,7 +399,7 @@ function launchBanner(card, shownRun, changed) {
       retry.addEventListener("click", () => startAgain(card));
       return [...text("failed",
         run.endReason === "spawn_failed" ? `${runtime} couldn’t start` : "The session ended before your prompt was confirmed",
-        "Your prompt is saved in the launcher. Anything the runtime reported is below."), retry];
+        "Your prompt is saved in the launcher. Anything reported about it is below."), retry];
     }
     // The runtime would have changed the text, so none of it was written.
     if (kickoff.state === "failed") {

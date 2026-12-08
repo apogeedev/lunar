@@ -141,6 +141,7 @@ func (f *fixture) until(id, what string, ok func(View) bool) View {
 		if err := errors.Join(f.m.Reconcile(ctx), f.c.Tick(ctx)); err != nil {
 			f.t.Fatal(err)
 		}
+		f.c.Wait()
 		v := f.view(id)
 		if ok(v) {
 			return v
@@ -177,6 +178,7 @@ func (f *fixture) settle() {
 		if err := f.c.Tick(context.Background()); err != nil {
 			f.t.Fatal(err)
 		}
+		f.c.Wait()
 		time.Sleep(20 * time.Millisecond)
 	}
 }
@@ -396,6 +398,86 @@ func TestTrust(t *testing.T) {
 		}
 		f.unchanged()
 	})
+}
+
+// Reading the end of one run, however long it takes, holds up no other run,
+// whether Tick found the run ended or a user is ending it.
+func TestSlowEndHoldsUpNoOtherRun(t *testing.T) {
+	for _, byUser := range []bool{false, true} {
+		t.Run(fmt.Sprint("byUser=", byUser), func(t *testing.T) {
+			f := newFixture(t, "none")
+			ctx := context.Background()
+			slow := &fakeAdapter{dir: t.TempDir()}
+			f.c.opts.Adapters["slow"] = slow
+			card, err := f.store.CreateCard(ctx, "", "Slow", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := f.request("slow")
+			req.CardID, req.Runtime = card.ID, "slow"
+			ending, err := f.c.Launch(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := f.launch()
+			f.until(ending.ID, "delivered", delivered)
+			f.until(run.ID, "delivered", delivered)
+			f.idle(run.ID)
+			f.settle()
+
+			reading, release := make(chan struct{}), make(chan struct{})
+			slow.gateAt, slow.gate = "observe", func() { close(reading); <-release }
+			done := make(chan error, 1)
+			if byUser {
+				// The first reading comes before the pane is closed.
+				slow.gateSkip = 1
+				go func() { _, err := f.c.End(ctx, ending.ID); done <- err }()
+			} else {
+				if _, err := f.m.End(ctx, ending.ID); err != nil {
+					t.Fatal(err)
+				}
+				done <- f.c.Tick(ctx)
+			}
+			select {
+			case <-reading:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the ended run was not read")
+			}
+
+			if err := f.m.PutQueued(ctx, run.ID, "q1", "", "meanwhile"); err != nil {
+				t.Fatal(err)
+			}
+			ticked := make(chan error, 1)
+			go func() {
+				for range 20 {
+					if err := f.c.Tick(ctx); err != nil {
+						ticked <- err
+						return
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				ticked <- nil
+			}()
+			select {
+			case err = <-ticked:
+			case <-time.After(10 * time.Second):
+				err = errors.New("Tick waited for the ended run")
+			}
+			v := f.view(run.ID)
+			early := slow.ended
+			close(release)
+			if err := errors.Join(err, <-done); err != nil {
+				t.Fatal(err)
+			}
+			if v.Queue == nil || v.Queue.State != runs.Delivered || early != 0 {
+				t.Fatalf("queue = %+v, ended %d", v.Queue, early)
+			}
+			f.settle()
+			if got := f.pastes(); len(got) != 2 || got[1] != "meanwhile" || slow.ended != 1 {
+				t.Fatalf("pastes = %q, ended %d", got, slow.ended)
+			}
+		})
+	}
 }
 
 func TestFailedStartKeepsCardAndPrompt(t *testing.T) {

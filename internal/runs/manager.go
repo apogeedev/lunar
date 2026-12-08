@@ -156,12 +156,17 @@ func (m *Manager) start(ctx context.Context, spec Spec, requestKey string, kicko
 
 func (m *Manager) spawn(ctx context.Context, run Run, build func(Run) (Command, error)) error {
 	var command Command
-	var err error
-	// Fail early on a missing directory; the gate holds should it vanish later.
-	if info, statErr := os.Stat(run.Cwd); statErr != nil || !info.IsDir() {
-		err = fmt.Errorf("directory %q is not available: %w", run.Cwd, ErrInvalid)
-	} else {
+	err := directory(run.Cwd)
+	if err == nil {
 		command, err = build(run)
+		// Building can take a while, and fail for want of the directory. The
+		// gate holds should it vanish later still.
+		if gone := directory(run.Cwd); gone != nil {
+			err = errors.Join(gone, err)
+		}
+	}
+	if errors.Is(err, ErrNoDirectory) {
+		m.notice(ctx, run.ID, "lunar:no-directory", "Lunar could not open the folder "+run.Cwd+", so the runtime was not started.")
 	}
 	if err == nil && (len(command.Argv) == 0 || !filepath.IsAbs(command.Argv[0]) || strings.Contains(command.Argv[0], "=")) {
 		err = fmt.Errorf("command must start with an absolute path without '=': %w", ErrInvalid)
@@ -188,6 +193,18 @@ func (m *Manager) spawn(ctx context.Context, run Run, build func(Run) (Command, 
 		err = errors.New("tmux session ended as it started")
 	}
 	return err
+}
+
+// directory checks that path is a directory.
+func directory(path string) error {
+	info, err := os.Stat(path)
+	if err == nil && !info.IsDir() {
+		err = syscall.ENOTDIR
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrNoDirectory, err)
+	}
+	return nil
 }
 
 // privateDir creates dir, refusing one that another user could write to.
@@ -311,10 +328,15 @@ func (m *Manager) lastWords(ctx context.Context, run Run, pane Pane) {
 		return
 	}
 	if said := m.tmux.lastLines(ctx, run.Socket, run.ID, pane); said != "" {
-		payload, err := json.Marshal(map[string]string{"text": "The runtime stopped before it was ready. It last printed:\n\n" + said})
-		if err == nil {
-			_, _, _ = m.store.appendEvent(ctx, run.ID, "lunar:last-words", "notice", payload)
-		}
+		m.notice(ctx, run.ID, "lunar:last-words", "The session stopped before it was ready. It last printed:\n\n"+said)
+	}
+}
+
+// notice adds a remark of Lunar's to the run's record. It is best effort.
+func (m *Manager) notice(ctx context.Context, runID, key, text string) {
+	payload, err := json.Marshal(map[string]string{"text": text})
+	if err == nil {
+		_, _, _ = m.store.appendEvent(ctx, runID, key, "notice", payload)
 	}
 }
 

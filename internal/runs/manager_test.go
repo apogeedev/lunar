@@ -714,27 +714,54 @@ func TestFailedSpawnFreesCard(t *testing.T) {
 	f.start("card")
 }
 
-// A directory lost after Start checked it must not run the worker elsewhere.
+// A directory lost after Start checked it must not run the worker elsewhere, and
+// the run says what happened.
 func TestDirectoryRemovedBeforeSpawnRunsNothing(t *testing.T) {
-	f := newFixture(t)
-	spec := f.spec("card")
-	spec.Cwd = filepath.Join(f.cwd, "selected")
-	if err := os.Mkdir(spec.Cwd, 0o700); err != nil {
-		t.Fatal(err)
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprint("late=", late), func(t *testing.T) {
+			f := newFixture(t)
+			f.start("other") // keeps the server up
+			spec := f.spec("card")
+			spec.Cwd = filepath.Join(f.cwd, "selected")
+			if err := os.Mkdir(spec.Cwd, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			real := f.m.tmux.bin
+			if late {
+				// Only the gate can notice.
+				wrapper := filepath.Join(t.TempDir(), "tmux")
+				script := fmt.Sprintf("#!/bin/sh\n[ \"$6\" != new-session ] || /bin/rmdir '%s'\nexec '%s' \"$@\"\n", spec.Cwd, real)
+				if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				f.m.tmux.bin = wrapper
+			}
+			marker := filepath.Join(t.TempDir(), "ran")
+			run, err := f.m.Start(context.Background(), spec, "", func(Run) (Command, error) {
+				c := Command{Argv: []string{"/bin/sh", "-c", `pwd -P >"$0"; exec sleep 60`, marker}}
+				if late {
+					return c, nil
+				}
+				return c, os.Remove(spec.Cwd)
+			})
+			f.m.tmux.bin = real
+			if late && err != nil || !late && (!errors.Is(err, ErrNoDirectory) || run.EndReason != SpawnFailed) {
+				t.Fatalf("start = %+v, %v", run, err)
+			}
+			f.settle(run.ID, Ended)
+			if got, err := os.ReadFile(marker); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("worker ran in %q, %v", got, err)
+			}
+			events := f.events(run.ID)
+			if len(events) != 1 || !strings.Contains(string(events[0].Payload), "could not open the folder "+spec.Cwd+", so") {
+				t.Fatalf("events = %+v", events)
+			}
+			if n := f.sessions(); n != 1 {
+				t.Fatalf("%d sessions left", n)
+			}
+			f.start("card")
+		})
 	}
-	marker := filepath.Join(t.TempDir(), "ran")
-	// The pane may be gone before or after tmux answers, so Start may fail.
-	run, startErr := f.m.Start(context.Background(), spec, "", func(Run) (Command, error) {
-		return Command{Argv: []string{"/bin/sh", "-c", `pwd -P >"$0"; exec sleep 60`, marker}}, os.Remove(spec.Cwd)
-	})
-	if run.ID == "" {
-		t.Fatal(startErr)
-	}
-	f.settle(run.ID, Ended)
-	if got, err := os.ReadFile(marker); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("worker ran in %q, %v", got, err)
-	}
-	f.start("card")
 }
 
 // The command gets its directory, environment and arguments verbatim, with no

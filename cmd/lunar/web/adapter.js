@@ -12,7 +12,7 @@ async function request(path, options) {
   error.status = response.status;
   const body = await response.json().catch(() => ({}));
   error.code = body.error;
-  error.run = body.run; // set on card_busy and launch_failed
+  error.run = body.run; // set when the server made or found one
   throw error;
 }
 

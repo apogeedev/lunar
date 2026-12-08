@@ -70,7 +70,16 @@ type Controller struct {
 	blocked map[string]string
 	// booting is since when each starting run has shown nothing recognized.
 	booting map[string]time.Time
+	// settling are the ended runs Tick is settling in the background, and
+	// failures what went wrong there since the last Tick.
+	settling map[string]bool
+	failures []error
+	settlers sync.WaitGroup
+	slots    chan struct{}
 }
+
+// maxSettling is how many ended runs Tick settles at a time.
+const maxSettling = 4
 
 // New makes a Controller. Its state is read back from the run store, so a new
 // one carries on where an earlier process stopped.
@@ -86,19 +95,25 @@ func New(agents *runs.Manager, store *board.Store, opts Options) *Controller {
 	}
 	return &Controller{runs: agents, board: store, opts: opts,
 		locks: map[string]*sync.Mutex{}, prompt: map[string]shownDialog{},
-		offScreen: map[string]string{}, blocked: map[string]string{}, booting: map[string]time.Time{}}
+		offScreen: map[string]string{}, blocked: map[string]string{}, booting: map[string]time.Time{},
+		settling: map[string]bool{}, slots: make(chan struct{}, maxSettling)}
 }
 
 func (c *Controller) lock(runID string) func() {
+	l := c.runLock(runID)
+	l.Lock()
+	return l.Unlock
+}
+
+func (c *Controller) runLock(runID string) *sync.Mutex {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	l := c.locks[runID]
 	if l == nil {
 		l = &sync.Mutex{}
 		c.locks[runID] = l
 	}
-	c.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	return l
 }
 
 // Request asks for a run on a card.
@@ -221,8 +236,10 @@ func (c *Controller) sameLaunch(ctx context.Context, run runs.Run, req Request, 
 	return nil
 }
 
-// Tick brings every run forward: it records what the runtimes report, delivers
-// what is due, and settles runs that have ended. It needs no browser.
+// Tick brings every live run forward: it records what the runtimes report and
+// delivers what is due. It needs no browser. Runs that have ended are settled in
+// the background, under ctx, because reading their last records can take long;
+// a failure there is returned by a later Tick, which tries again.
 func (c *Controller) Tick(ctx context.Context) error {
 	live, err := c.runs.Live(ctx)
 	if err != nil {
@@ -232,11 +249,57 @@ func (c *Controller) Tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var errs []error
-	for _, run := range append(live, ended...) {
-		errs = append(errs, c.Step(ctx, run.ID))
+	c.mu.Lock()
+	errs := c.failures
+	c.failures = nil
+	c.mu.Unlock()
+	for _, run := range ended {
+		c.settle(ctx, run.ID)
+	}
+	for _, run := range live {
+		errs = append(errs, c.drive(ctx, run.ID))
 	}
 	return errors.Join(errs...)
+}
+
+// Wait returns once nothing Tick started is still running. It must not overlap
+// with Tick.
+func (c *Controller) Wait() { c.settlers.Wait() }
+
+// settle starts settling an ended run, unless that is already under way.
+func (c *Controller) settle(ctx context.Context, runID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.settling[runID] {
+		return
+	}
+	c.settling[runID] = true
+	c.settlers.Go(func() {
+		c.slots <- struct{}{}
+		err := c.Step(ctx, runID)
+		<-c.slots
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.settling, runID)
+		if err != nil {
+			c.failures = append(c.failures, err)
+		}
+	})
+}
+
+// drive is Step for a live run, without holding up the others: a run that
+// another call is busy with, or that has ended since, is left to the next Tick.
+func (c *Controller) drive(ctx context.Context, runID string) error {
+	l := c.runLock(runID)
+	if !l.TryLock() {
+		return nil
+	}
+	defer l.Unlock()
+	run, err := c.runs.Run(ctx, runID)
+	if err != nil || !run.Live() {
+		return err
+	}
+	return c.advance(ctx, run, true)
 }
 
 // Step is Tick for one run.
@@ -252,6 +315,12 @@ func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 	if err != nil {
 		return err
 	}
+	return c.advance(ctx, run, send)
+}
+
+// advance is step for a run just read, taking it as live or ended as it was then.
+func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error {
+	runID := run.ID
 	adapter := c.opts.Adapters[run.Runtime]
 	if adapter == nil {
 		return nil
@@ -266,6 +335,10 @@ func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 	if !run.Live() {
 		c.setTrust(run, nil)
 		c.setBooting(runID, false)
+		// Another call may have settled it while this one waited for the lock.
+		if state.Closed {
+			return nil
+		}
 		if _, err := c.observe(ctx, adapter, run, "", state.Cursor); err != nil {
 			return err
 		}
