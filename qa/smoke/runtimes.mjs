@@ -29,7 +29,8 @@ const [bin, home, data, tmp, codexHome, claudeHome] = ["bin", "home", "data", "t
 // ---- The stand-in model
 
 // What a turn asks for is the last of these words in the user's message.
-const WORDS = /\b(TOOL|ASK|SLOW)\b/g;
+const WORDS = /\b(TOOL|ASK|SLOW|HOLD)\b/g;
+let release; // lets the reply to HOLD go
 const received = []; // { runtime, text, body } of each turn
 let toolCommand = "";
 let calls = 0;
@@ -49,6 +50,10 @@ async function turn(runtime, text, afterTool, body, res, wire) {
     wire.open();
     await new Promise((resolve) => { res.on("close", resolve); setTimeout(resolve, 90000).unref(); });
     return undefined;
+  }
+  if (word === "HOLD") {
+    await new Promise((resolve) => { release = resolve; res.on("close", resolve); });
+    return wire.say(`Unseen reply from ${runtime}.`);
   }
   return wire.say(afterTool ? "The tool has answered." : `Stand-in reply ${++calls}.`);
 }
@@ -205,8 +210,9 @@ let focus; // the run a failure is about
 try {
   lunar = await startLunar(data, env);
   const base = lunar.url;
-  const restart = async () => {
+  const restart = async (meanwhile) => {
     await lunar.stop();
+    await meanwhile?.();
     lunar = await startLunar(data, env, new URL(base).host);
   };
   const api = async (path, body, method = body ? "POST" : "GET") => {
@@ -301,6 +307,20 @@ try {
     await box.press("Enter");
   };
   const turns = (runtime, text) => received.filter((t) => t.runtime === runtime && !t.afterTool && t.text.includes(text)).length;
+  // Asks the runtime, not Lunar, whether a reply is complete.
+  const hasFinished = async (id, run, text) => {
+    if (id !== "opencode") {
+      // The TUI shows a reply a moment before its session file has it.
+      if (!pane(run).includes(text)) return false;
+      await page.waitForTimeout(1500);
+      return true;
+    }
+    const dir = join(data, "runs/opencode", run);
+    const { port, session } = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
+    const auth = Buffer.from(`lunar:${readFileSync(join(dir, "password"), "utf8")}`).toString("base64");
+    const messages = await (await fetch(`http://127.0.0.1:${port}/session/${session}/message`, { headers: { Authorization: `Basic ${auth}` } })).json();
+    return messages.some((m) => m.info.time.completed && m.parts.some((p) => p.text === text));
+  };
   const end = async (run) => {
     await conversation.getByRole("button", { name: "End session" }).click();
     await page.locator("dialog.end-confirm").getByRole("button", { name: "End session" }).click();
@@ -414,9 +434,22 @@ try {
     await until(async () => (await viewOf(other.run)).kickoff.state === "delivered", 45000);
     const { run } = await launch(gone, id, main, "Last words here");
     check("both are live", await shows(reading.getByText("Stand-in reply")) && (await api("/api/runs")).runs.length === 2);
-    tmux("kill-session", "-t", `=lunar-${run}`);
+    const unseen = `Unseen reply from ${id}.`;
+    release = null;
+    await say("Finish on your own HOLD");
+    check("a turn is under way", await until(() => release, 45000) && await shows(stop));
+    let finished = false;
+    await restart(async () => {
+      release();
+      finished = await until(() => hasFinished(id, run, unseen), 20000);
+      tmux("kill-session", "-t", `=lunar-${run}`);
+    });
+    check("its reply is complete, with Lunar stopped, before the kill", finished);
+    await page.reload();
     check("the conversation becomes read-only", await until(async () => (await state.getAttribute("data-state")) === "ended", 15000) && await until(async () => (await box.count()) === 0));
-    check("with its transcript", await reading.getByText("Last words here").first().isVisible());
+    check("with its transcript", await shows(reading.getByText("Last words here")));
+    check("and the reply Lunar had not read, once", await shows(reading.getByText(unseen), 20000)
+      && (await reading.getByText(unseen).count()) === 1, await reading.textContent());
     check("only its rail entry goes", (await railItem(run).count()) === 0 && (await railItem(other.run).count()) === 1);
     check("the other session is live", pane(other.run) !== "(no pane)" && (await viewOf(other.run)).run.state === "ready");
     const again = await launch(gone, id, main, "A fresh start");

@@ -97,6 +97,8 @@ OpenCode runs as a private `opencode serve` on a loopback port in that session,
 with your own configuration; Lunar changes none of it. In Auto mode its
 permission rules ask as usual. In YOLO mode Lunar approves, once each, whatever
 those rules ask about while Lunar is running; what they deny stays denied.
+When a session ends, Lunar reads its last messages with `opencode export`; if that
+keeps failing, the transcript says so.
 
 ### Claude Code runs
 

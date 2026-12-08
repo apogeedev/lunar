@@ -92,6 +92,10 @@ func (s *stubModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"question": "Why?", "header": "Why", "options": []any{
 				map[string]string{"label": "x", "description": "x"}}},
 		}})
+	case strings.Contains(user, "LONG"):
+		// More than a pipe holds.
+		send(map[string]any{"role": "assistant", "content": strings.Repeat("long ", 60000) + "end of it"}, nil)
+		send(map[string]any{}, "stop")
 	default:
 		for i, word := range []string{"Hel", "lo ", "wor", "ld"} {
 			send(map[string]any{"role": "assistant", "content": word}, nil)
@@ -433,5 +437,45 @@ func TestIntegrationOpenCodeUnpolledDecisions(t *testing.T) {
 	want := `"outcome":"answered","answers":[{"selected":["B","A"]},{"selected":[],"text":"x, né"}]`
 	if events := w.events(answered.ID); !strings.Contains(events, want) {
 		t.Fatal(events)
+	}
+}
+
+// A reply finished while Lunar was away is recorded, once, though its server is
+// gone when Lunar returns.
+func TestIntegrationOpenCodeUnpolledReply(t *testing.T) {
+	w := newWorld(t)
+	run := w.launch("Hi")
+	w.until(run.ID, "first reply", has("Hello world", idle))
+	run, err := w.agents.Run(w.ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.adapter.Submit(w.ctx, run, nil, "LONG"); err != nil {
+		t.Fatal(err)
+	}
+	st, srv, err := w.adapter.open(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for done := false; !done; time.Sleep(100 * time.Millisecond) {
+		var messages []message
+		if err := srv.call(w.ctx, "GET", "/session/"+st.Session+"/message", nil, &messages); err != nil {
+			t.Fatal(err)
+		}
+		done = len(messages) == 4 && messages[3].Info.Time.Completed != 0
+	}
+	if _, err := w.agents.End(w.ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(w.events(run.ID), "end of it") {
+		t.Fatal("the reply was polled")
+	}
+	w.restart()
+	if err := w.control.Tick(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	events := w.events(run.ID)
+	if strings.Count(events, "end of it") != 1 || strings.Count(events, `"partial":false,"role":"assistant","text":"Hello world"`) != 1 {
+		t.Fatalf("%.3000s", events)
 	}
 }

@@ -10,10 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"lunar/internal/launch"
@@ -136,6 +140,8 @@ type liveRun struct {
 	// retries counts the provider retries, so that work resuming after one is
 	// recorded again.
 	retries int
+	// exports counts the failed readings of the ended run's session.
+	exports int
 }
 
 func newLiveRun() *liveRun {
@@ -399,21 +405,84 @@ func (l *liveRun) decided(st runState, id string) (resolvedPayload, bool) {
 	return result, result.Outcome != ""
 }
 
-// final records, for an ended run, the decisions its server was not polled for.
-func (a *Adapter) final(seen launch.Observation, runID string, st runState, mark string) (launch.Observation, error) {
+const (
+	exportBound = 10 * time.Second
+	exportTries = 3
+)
+
+// export reads a session's messages from OpenCode's own storage, which needs no
+// server. It runs outside the project and without the user's plugins.
+func (a *Adapter) export(ctx context.Context, runID, session string) ([]message, error) {
+	path, err := a.executable()
+	if err != nil {
+		return nil, err
+	}
+	// A file, since OpenCode can exit before a pipe has taken all of it.
+	out, err := os.CreateTemp(a.runDir(runID), "export-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(out.Name())
+	defer out.Close()
+	ctx, cancel := context.WithTimeout(ctx, exportBound)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "export", session)
+	cmd.Env = append(Env{}.base(), "OPENCODE_PURE=1")
+	cmd.Dir = os.TempDir()
+	cmd.Stdout = out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 500 * time.Millisecond
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("opencode export: %w", err)
+	}
+	if _, err := out.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	var stored struct {
+		Messages []message `json:"messages"`
+	}
+	if err := json.NewDecoder(out).Decode(&stored); err != nil {
+		return nil, fmt.Errorf("opencode export: %w", err)
+	}
+	return stored.Messages, nil
+}
+
+// final records what an ended run's server was not polled for: the rest of its
+// session, and how its requests were decided. Failing to read the session is an
+// error, to be tried again, until the transcript has to say so instead.
+func (a *Adapter) final(ctx context.Context, seen launch.Observation, runID string, st runState, mark string) (launch.Observation, error) {
 	var at cursor
 	if mark != "" {
 		if err := json.Unmarshal([]byte(mark), &at); err != nil {
 			return seen, fmt.Errorf("opencode cursor: %w", err)
 		}
 	}
+	if st.Session == "" {
+		return seen, nil
+	}
 	l := a.run(runID)
 	b := &batch{l: l}
-	for _, o := range slices.Concat(at.Closing, at.Open) {
-		if result, ok := l.decided(st, o.ID); ok {
-			b.add("resolved:"+o.ID, runs.EventResolved, result, "")
+	messages, err := a.export(ctx, runID, st.Session)
+	if err != nil {
+		// Lunar stopping says nothing about the session.
+		if ctx.Err() != nil {
+			return seen, err
 		}
+		if l.exports++; l.exports < exportTries {
+			return seen, err
+		}
+		b.add("unread", "notice", map[string]string{"text": "Lunar could not read the end of this session from OpenCode, " +
+			"so its last messages may be missing here. OpenCode may still have them, as session " + st.Session + "."}, "")
 	}
+	l.mu.Lock()
+	for _, m := range messages {
+		b.message(m)
+	}
+	l.mu.Unlock()
+	requests(b, st, at, nil, messages, true, func(session string) ([]message, error) {
+		return a.export(ctx, runID, session)
+	})
 	seen.Records = b.records
 	return seen, b.err
 }
@@ -428,7 +497,7 @@ func (a *Adapter) Observe(ctx context.Context, run runs.Run, frame, mark string)
 		return seen, nil
 	}
 	if !run.Live() {
-		return a.final(seen, run.ID, st, mark)
+		return a.final(ctx, seen, run.ID, st, mark)
 	}
 	l := a.run(run.ID)
 	if st.Session == "" {
@@ -486,7 +555,10 @@ func (a *Adapter) Observe(ctx context.Context, run runs.Run, frame, mark string)
 	failure := l.failure
 	l.mu.Unlock()
 
-	open, closing := requests(ctx, b, srv, st, at, pending, messages)
+	open, closing := requests(b, st, at, pending, messages, false, func(session string) (list []message, err error) {
+		err = srv.callFor(ctx, pollBound, "GET", "/session/"+session+"/message", nil, &list)
+		return list, err
+	})
 
 	status := statuses[st.Session]
 	var user string
@@ -598,9 +670,10 @@ func (b *batch) message(m message) {
 
 // requests records new requests and the resolution of those that are gone. It
 // returns the ones still open, and the questions whose outcome is still to come.
-// It only reads: YOLO's approvals are Drive's.
-func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor,
-	pending []pendingRequest, messages []message) (open, closing []openRequest) {
+// It only reads: YOLO's approvals are Drive's. fetch reads another session. Of an
+// ended run only the outcomes that are known are recorded.
+func requests(b *batch, st runState, at cursor, pending []pendingRequest, messages []message, ended bool,
+	fetch func(session string) ([]message, error)) (open, closing []openRequest) {
 	// A subagent's tool calls are in its own session.
 	read := map[string][]message{st.Session: messages}
 	callOf := func(o openRequest) (status string, answers [][]string) {
@@ -611,7 +684,8 @@ func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor
 		list, ok := read[session]
 		if !ok {
 			// Unread, the call counts as unsettled and is read again.
-			if srv.callFor(ctx, pollBound, "GET", "/session/"+session+"/message", nil, &list) != nil {
+			var err error
+			if list, err = fetch(session); err != nil {
 				return "", nil
 			}
 			read[session] = list
@@ -651,12 +725,18 @@ func requests(ctx context.Context, b *batch, srv *Server, st runState, at cursor
 		if len(o.Questions) > 0 {
 			status, wire = callOf(*o)
 		}
+		// The end of the process fails a call too, which says nothing of the answer.
+		if ended && status == "error" {
+			status = ""
+		}
 		result, known := b.l.decided(st, o.ID)
 		switch {
 		case status == "completed":
 			result = answered(*o, wire)
 		case status == "error" && result.Outcome != "rejected":
 			result = resolvedPayload{ID: o.ID, Error: "OpenCode reported an error for this question."}
+		case !known && ended:
+			return true
 		case !known:
 			// A permission has nothing more to say, unless the acknowledgment
 			// of one sent from Lunar may yet come.

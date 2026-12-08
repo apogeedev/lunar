@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -90,7 +91,12 @@ func fakeRun(t *testing.T, mode string) (*Adapter, *fakeAPI, runs.Run, string) {
 	server := httptest.NewServer(api)
 	t.Cleanup(server.Close)
 	a := NewAdapter(t.TempDir())
-	a.Path = "/bin/true"
+	// `opencode export` prints the file "export" beside it.
+	a.Path = filepath.Join(t.TempDir(), "opencode")
+	if err := os.WriteFile(a.Path, []byte("#!/bin/sh\n[ \"$1\" != export ] || exec /bin/cat \"${0%/*}/export\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stored(t, a, "[]")
 	a.port = func() (int, error) { return server.Listener.Addr().(*net.TCPAddr).Port, nil }
 	run := runs.Run{ID: "r1", State: runs.Starting,
 		Spec: runs.Spec{Runtime: "opencode", Model: "p/m/x", Effort: "high", Mode: mode}}
@@ -103,6 +109,21 @@ func fakeRun(t *testing.T, mode string) (*Adapter, *fakeAPI, runs.Run, string) {
 		t.Fatalf("password must live only in its file: %v %v", command, err)
 	}
 	return a, api, run, "opencode server listening on " + server.URL
+}
+
+// stored sets the messages `opencode export` finds.
+func stored(t *testing.T, a *Adapter, messages string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(filepath.Dir(a.Path), "export"), []byte(`{"info":{},"messages":`+messages+`}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// restarted is the adapter of a Lunar started again.
+func restarted(a *Adapter) *Adapter {
+	b := NewAdapter(a.dir)
+	b.Path = a.Path
+	return b
 }
 
 func observe(t *testing.T, a *Adapter, run runs.Run, frame, mark string) launch.Observation {
@@ -367,12 +388,12 @@ func TestRecapArrivingAfterTheQuestionIsGone(t *testing.T) {
 		return `[{"info":{"id":"m","role":"assistant","time":{"created":1}},"parts":[{"id":"p","type":"tool","callID":"c1","tool":"question","state":` + state + `}]}]`
 	}
 	api.set(func() { api.question, api.messages = "", part(`{"status":"running"}`) })
-	gone := observe(t, NewAdapter(a.dir), run, frame, seen.Cursor)
+	gone := observe(t, restarted(a), run, frame, seen.Cursor)
 	if gone.Phase != launch.Composer || !strings.Contains(payloads(gone), `resolved {"id":"que_1","outcome":"closed"}`) {
 		t.Fatal(payloads(gone))
 	}
 	api.set(func() { api.messages = part(`{"status":"completed","metadata":{"answers":[["A"],["x"]]}}`) })
-	done := observe(t, NewAdapter(a.dir), run, frame, gone.Cursor)
+	done := observe(t, restarted(a), run, frame, gone.Cursor)
 	if !strings.Contains(payloads(done), `"outcome":"answered","answers":[{"selected":["A"]},{"selected":["x"]}]`) ||
 		strings.Contains(payloads(done), `"closed"`) || strings.Contains(done.Cursor, "closing") {
 		t.Fatal(payloads(done), done.Cursor)
@@ -421,7 +442,7 @@ func TestAcknowledgedDecisionsSurviveRestartAndExit(t *testing.T) {
 			if ended {
 				run.State, frame = runs.Ended, ""
 			}
-			got := payloads(observe(t, NewAdapter(a.dir), run, frame, seen.Cursor))
+			got := payloads(observe(t, restarted(a), run, frame, seen.Cursor))
 			if !strings.Contains(got, c.want) || strings.Contains(got, `"closed"`) {
 				t.Fatal(c.name, ended, got)
 			}
@@ -438,7 +459,7 @@ func TestInterruptRejectionSurvivesExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	run.State = runs.Ended
-	got := payloads(observe(t, NewAdapter(a.dir), run, "", seen.Cursor))
+	got := payloads(observe(t, restarted(a), run, "", seen.Cursor))
 	if !strings.Contains(got, `resolved {"id":"que_1","outcome":"rejected"}`) {
 		t.Fatal(got)
 	}
@@ -509,7 +530,7 @@ func TestLostAcknowledgmentIsUnconfirmed(t *testing.T) {
 			t.Fatal(c.name, err)
 		}
 		api.set(func() { api.permissions, api.question = "", "" })
-		gone := observe(t, NewAdapter(a.dir), run, frame, seen.Cursor)
+		gone := observe(t, restarted(a), run, frame, seen.Cursor)
 		if got := payloads(gone); !strings.Contains(got, "has not confirmed it") || strings.Contains(got, `"closed"`) {
 			t.Fatal(c.name, got)
 		}
@@ -522,5 +543,47 @@ func TestLostAcknowledgmentIsUnconfirmed(t *testing.T) {
 		if got := payloads(observe(t, a, run, frame, gone.Cursor)); !strings.Contains(got, `"outcome":"answered"`) {
 			t.Fatal(c.name, got)
 		}
+	}
+}
+
+// What OpenCode stored after the last poll is recorded once the run has ended,
+// under the same keys as a poll would have used.
+func TestEndedRunIsReadFromStorage(t *testing.T) {
+	const (
+		user  = `{"info":{"id":"m1","role":"user"},"parts":[{"id":"p1","type":"text","text":"Go on"}]}`
+		reply = `{"info":{"id":"m2","role":"assistant","time":{"created":1,"completed":2}},"parts":[
+			{"id":"p2","type":"tool","callID":"c1","tool":"question","state":{"status":"completed","output":"ok","metadata":{"answers":[["A"],["x"]]}}},
+			{"id":"p3","type":"text","text":"The final reply"}]}`
+	)
+	a, api, run, frame := fakeRun(t, "auto")
+	api.set(func() { api.question, api.messages = oneQuestion, "["+user+"]" })
+	polled := observe(t, a, run, frame, "")
+	stored(t, a, "["+user+","+reply+"]")
+	run.State = runs.Ended
+	seen := observe(t, restarted(a), run, "", polled.Cursor)
+	got := payloads(seen)
+	for _, want := range []string{"The final reply", `tool_result {"id":"p2","output":"ok"}`, `"outcome":"answered"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in\n%s", want, got)
+		}
+	}
+	if seen.Records[0].SourceKey != polled.Records[0].SourceKey || seen.Records[0].Accepts != "Go on" {
+		t.Fatalf("%+v\n%+v", polled.Records[0], seen.Records[0])
+	}
+}
+
+// An unreadable session is tried again, and in the end the transcript says so.
+func TestUnreadableStorageIsReported(t *testing.T) {
+	a, _, run, frame := fakeRun(t, "auto")
+	polled := observe(t, a, run, frame, "")
+	stored(t, a, "truncated")
+	run.State = runs.Ended
+	for range exportTries - 1 {
+		if _, err := a.Observe(context.Background(), run, "", polled.Cursor); err == nil {
+			t.Fatal("a failed reading passed for the end")
+		}
+	}
+	if got := payloads(observe(t, a, run, "", polled.Cursor)); !strings.Contains(got, "session ses_run") {
+		t.Fatal(got)
 	}
 }

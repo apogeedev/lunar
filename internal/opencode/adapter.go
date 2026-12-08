@@ -125,18 +125,22 @@ func (a *Adapter) open(id string) (runState, *Server, error) {
 		pass: string(pass), client: &http.Client{}}, nil
 }
 
-// Command starts a server for the run in the run's directory, with the user's
-// own configuration. Nothing of it is changed.
-func (a *Adapter) Command(ctx context.Context, s launch.Start) (runs.Command, error) {
+func (a *Adapter) executable() (string, error) {
 	path := a.Path
 	if path == "" {
 		found, err := exec.LookPath("opencode")
 		if err != nil {
-			return runs.Command{}, fmt.Errorf("opencode is not installed: %w", err)
+			return "", fmt.Errorf("opencode is not installed: %w", err)
 		}
 		path = found
 	}
-	path, err := filepath.Abs(path)
+	return filepath.Abs(path)
+}
+
+// Command starts a server for the run in the run's directory, with the user's
+// own configuration. Nothing of it is changed.
+func (a *Adapter) Command(ctx context.Context, s launch.Start) (runs.Command, error) {
+	path, err := a.executable()
 	if err != nil {
 		return runs.Command{}, err
 	}
