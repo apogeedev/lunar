@@ -35,6 +35,8 @@ type Options struct {
 	Binary string
 	// Home is Codex's directory, $CODEX_HOME or ~/.codex by default.
 	Home string
+	// Dir holds each run's effective Codex home across a Lunar restart.
+	Dir string
 	// Timeout bounds each wait for the screen to follow a key; 3s by default.
 	Timeout time.Duration
 }
@@ -64,7 +66,7 @@ func New(opts Options) *Adapter {
 
 func (a *Adapter) home() (string, error) {
 	if a.opts.Home != "" {
-		return a.opts.Home, nil
+		return filepath.Abs(a.opts.Home)
 	}
 	if dir := os.Getenv("CODEX_HOME"); dir != "" {
 		return filepath.Abs(dir)
@@ -91,6 +93,21 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 	home, err := a.home()
 	if err != nil {
 		return runs.Command{}, err
+	}
+	// Record the effective home before the worker can start. The first Observe
+	// may never complete if Lunar crashes while the pane is booting.
+	if a.opts.Dir != "" {
+		dir := filepath.Join(a.opts.Dir, s.Run.ID)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return runs.Command{}, fmt.Errorf("record Codex home: %w", err)
+		}
+		path := filepath.Join(dir, "home")
+		if err := os.WriteFile(path+".new", []byte(home), 0o600); err != nil {
+			return runs.Command{}, fmt.Errorf("record Codex home: %w", err)
+		}
+		if err := os.Rename(path+".new", path); err != nil {
+			return runs.Command{}, fmt.Errorf("record Codex home: %w", err)
+		}
 	}
 	// With NO_COLOR set, even empty, the composer has no rules to be recognized
 	// by.
@@ -171,8 +188,22 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 // with. Lunar may since have been restarted with another.
 func (a *Adapter) locate(s *state, run runs.Run) (err error) {
 	if s.Home == "" {
-		if s.Home, err = a.home(); err != nil {
-			return err
+		if a.opts.Dir != "" {
+			b, readErr := os.ReadFile(filepath.Join(a.opts.Dir, run.ID, "home"))
+			switch {
+			case readErr == nil:
+				s.Home = string(b)
+				if !filepath.IsAbs(s.Home) {
+					return fmt.Errorf("recorded Codex home is not absolute")
+				}
+			case !errors.Is(readErr, os.ErrNotExist):
+				return fmt.Errorf("read Codex home: %w", readErr)
+			}
+		}
+		if s.Home == "" {
+			if s.Home, err = a.home(); err != nil {
+				return err
+			}
 		}
 	}
 	s.Path, s.Session, err = find(s.Home, run)

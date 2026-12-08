@@ -61,7 +61,8 @@ export async function startLunar(data, env, addr = "127.0.0.1:0", executable = b
     await gone;
     clearTimeout(force);
   };
-  return { url, stop, output: () => out + log };
+  const crash = async () => { child.kill("SIGKILL"); await gone; };
+  return { url, stop, crash, output: () => out + log };
 }
 
 // Processes still running whose command line or environment names `marker`.

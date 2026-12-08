@@ -10,6 +10,7 @@ import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync,
 import { createServer } from "node:http";
 import { tmpdir, userInfo } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
 import { findChrome, processesNaming, reporter, startLunar, until } from "./harness.mjs";
 
@@ -350,6 +351,38 @@ try {
   // Where the runtimes would keep their sessions had they been started anew. The
   // sessions already there stay where they were.
   const moved = { XDG_DATA_HOME: join(home, "moved/share"), OPENCODE_DB: "moved.db", CODEX_HOME: join(home, "moved/codex"), CLAUDE_CONFIG_DIR: join(home, "moved/claude") };
+
+  if (ids.includes("codex")) {
+    step("Codex: crash before its first observation");
+    const earlyFolder = repo("early repo");
+    check("the crash probe has its own folder", await addFolder(earlyFolder));
+    const originalTmux = realpathSync(join(bin, "tmux"));
+    rmSync(join(bin, "tmux"));
+    writeFileSync(join(bin, "tmux"), `#!/bin/sh\nfor arg do\n  if [ "$arg" = source-file ]; then exit 1; fi\ndone\nexec '${originalTmux}' "$@"\n`);
+    chmodSync(join(bin, "tmux"), 0o755);
+    const earlyCard = await card("Codex early crash", "draft");
+    toolCommand = `bdd prime >/dev/null && bdd show ${earlyCard}`;
+    const first = "Crash before observation TOOL";
+    const early = await launch(earlyCard, "codex", earlyFolder, first);
+    const waitingInPane = await until(() => pane(early.run).includes("Trust this folder"), 15000);
+    const db = new DatabaseSync(join(data, "runs/db.sqlite"), { readOnly: true });
+    const cursor = db.prepare("SELECT cursor FROM interactions WHERE run_id = ?").get(early.run)?.cursor;
+    db.close();
+    check("the worker pane reaches trust without a saved observation", waitingInPane && cursor === "", JSON.stringify({ cursor }));
+    await lunar.crash();
+    rmSync(join(bin, "tmux"));
+    symlinkSync(originalTmux, join(bin, "tmux"));
+    lunar = await startLunar(data, { ...env, ...moved }, new URL(base).host);
+    await page.reload();
+    check("the same run asks for trust after restart", await shows(banner.getByRole("button", { name: "Trust", exact: true })) && (await runOf(earlyCard)).id === early.run);
+    await banner.getByRole("button", { name: "Trust", exact: true }).click();
+    check("its original kickoff reaches the model once", await until(() => exactly("codex", first, true) === 1, 45000) && exactly("codex", first, true) === 1);
+    check("the worker's permission is recovered", await shows(decision.getByText(`bdd show ${earlyCard}`)) && await decision.locator(".decision-choices button").count() > 0);
+    await decision.locator(".decision-choices button").first().click();
+    check("the recovered permission is answered and the run returns idle", await shows(reading.getByText("The tool has answered.")) && await idle() && (await runOf(earlyCard)).id === early.run);
+    await api(`/api/runs/${early.run}/end`, {});
+    await restart();
+  }
 
   const columns = { claude: "draft", codex: "in_progress", opencode: "in_review" };
   for (const id of ids) {

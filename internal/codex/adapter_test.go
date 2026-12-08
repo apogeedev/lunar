@@ -603,6 +603,36 @@ func TestRunKeepsItsHome(t *testing.T) {
 	}
 }
 
+// A crash can happen after spawn and before the first Observe writes a cursor.
+// The restarted adapter must find the worker's rollout from the saved home.
+func TestRunKeepsHomeBeforeFirstObservation(t *testing.T) {
+	dir := t.TempDir()
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo", Mode: "auto"}, CreatedAt: time.Now()}
+	started := New(Options{Binary: "/usr/bin/true", Home: home, Dir: dir})
+	command, err := started.Command(context.Background(), launch.Start{Run: run})
+	if err != nil || !slices.Contains(command.Env, "CODEX_HOME="+home) {
+		t.Fatal(command, err)
+	}
+	rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second), escalate)
+	restarted := New(Options{Home: t.TempDir(), Dir: dir, Timeout: 50 * time.Millisecond})
+	found := observe(t, restarted, run, approvalFrame(0), "")
+	if found.RuntimeSession != "s" || found.SelectorRequestID == "" {
+		t.Fatalf("not found before a cursor: %+v", found)
+	}
+	raw, _ := json.Marshal(dialogRequest(&state{}, parse(approvalFrame(0)), "c1"))
+	p := &pane{frames: []string{approvalFrame(0)}}
+	if err := restarted.Respond(context.Background(), run, p, raw, launch.Answer{Outcome: "allow"}); err != nil ||
+		!slices.Equal(p.writes, []string{"Enter"}) {
+		t.Fatal(err, p.writes)
+	}
+	// Runs predating the saved home still use the current adapter home.
+	legacy := New(Options{Home: home, Dir: t.TempDir()})
+	if got := observe(t, legacy, run, approvalFrame(0), ""); got.RuntimeSession != "s" {
+		t.Fatal(got)
+	}
+}
+
 func TestCommandMustBeProved(t *testing.T) {
 	frame := func(rows ...string) screen {
 		return parse("  Would you like to run the following command?\n\n  $ " + strings.Join(rows, "\n") +
