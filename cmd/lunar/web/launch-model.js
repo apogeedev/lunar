@@ -174,3 +174,11 @@ export function select(rows, wanted) {
   const effort = [last.effort, model?.defaultEffort, "medium", efforts[0]].find((e) => efforts.includes(e)) ?? "";
   return { runtimes, runtime, groups, model: model?.key ?? "", efforts, effort };
 }
+
+// The remembered `models` with the selection on screen, `chosen` by select(), and
+// then a `change` to its model or effort. The effort shown is kept for the next
+// model even if it was a default, and a model without efforts keeps the last one.
+export function keepShown(models, chosen, change = {}) {
+  const shown = { model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) };
+  return { ...models, [chosen.runtime]: { ...models[chosen.runtime], ...shown, ...change } };
+}

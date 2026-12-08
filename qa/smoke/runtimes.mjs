@@ -13,7 +13,7 @@ import { delimiter, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
 import { fill, formsOf, isBlank, recorded, wanted, wrongIn } from "./forms.mjs";
-import { findChrome, processesNaming, reporter, startLunar, until } from "./harness.mjs";
+import { chooseOption, findChrome, processesNaming, reporter, startLunar, until } from "./harness.mjs";
 
 const { check, finish } = reporter();
 const step = (name) => console.log(`\n${name}`);
@@ -318,18 +318,19 @@ try {
     await page.locator("dialog.card-detail").getByRole("button", { name: (await column(id)) === "draft" ? "Refine" : "Start conversation", exact: true }).click();
     await until(() => prompt.isEditable());
     const blank = (await prompt.inputValue()) === "";
-    await until(async () => (await launcher.locator("#launch-runtime").inputValue()) !== "");
-    await launcher.locator("#launch-runtime").selectOption(runtime);
-    await launcher.locator("#launch-folder").selectOption({ label: await launcher.locator("#launch-folder option").filter({ hasText: folder }).textContent() });
+    await until(async () => Boolean(await launcher.locator("#launch-runtime").getAttribute("data-value")));
+    await chooseOption(launcher, "#launch-runtime", runtime);
+    await launcher.locator("#launch-folder").click();
+    await launcher.locator("#launch-folder-menu [role=option]").filter({ hasText: folder }).click();
     if (first) await first();
     await prompt.fill(text);
-    await until(() => launcher.getByRole("button", { name: "Start", exact: true }).isEnabled());
+    await until(() => launcher.getByRole("button", { name: "Start conversation", exact: true }).isEnabled());
     return blank;
   };
   // Starts a conversation that way and returns its run.
   const launch = async (...args) => {
     const blank = await openLauncher(...args);
-    await launcher.getByRole("button", { name: "Start", exact: true }).click();
+    await launcher.getByRole("button", { name: "Start conversation", exact: true }).click();
     await conversation.waitFor();
     const run = (await runOf(args[0])).id;
     focus = run;
@@ -428,8 +429,8 @@ try {
       for (const [text, why] of [["exit", "command to quit"], ["/foo", "its own commands"], [`${"x".repeat(1001)} \u05d0\u200c\u05d1`, "invisible"]]) {
         const what = text.length > 9 ? "long Hebrew with a joiner" : text;
         await prompt.fill(text);
-        await until(() => launcher.getByRole("button", { name: "Start", exact: true }).isEnabled());
-        await launcher.getByRole("button", { name: "Start", exact: true }).click();
+        await until(() => launcher.getByRole("button", { name: "Start conversation", exact: true }).isEnabled());
+        await launcher.getByRole("button", { name: "Start conversation", exact: true }).click();
         check(`a first message of ${what} is refused, saying why`, await shows(launcher.getByText(why), 10000));
         check("  with no run started and the text kept", !(await runOf(work))?.id && (await api("/api/runs")).runs.length === before && (await prompt.inputValue()) === text);
       }
@@ -707,7 +708,7 @@ try {
     };
     await page.route(path, remove);
     await openLauncher(lost, id, main, text);
-    await launcher.getByRole("button", { name: "Start", exact: true }).click();
+    await launcher.getByRole("button", { name: "Start conversation", exact: true }).click();
     const notice = launcher.locator(".notice");
     check("the launcher says the command is missing", await until(async () => (await notice.textContent()).includes("can’t find this runtime on its PATH"), 45000), await notice.textContent());
     await page.unroute(path, remove);
@@ -717,7 +718,7 @@ try {
       && events[0].payload.text.includes(`could not find a working “${id}” command`), JSON.stringify(events));
     check("the prompt is kept, unsent", (await prompt.inputValue()) === text && turns(id, text) === 0);
     renameSync(away, command);
-    await launcher.getByRole("button", { name: "Start", exact: true }).click();
+    await launcher.getByRole("button", { name: "Start conversation", exact: true }).click();
     await conversation.waitFor();
     const next = await runOf(lost);
     focus = next.id;
@@ -741,7 +742,7 @@ try {
     await retry.click();
     await until(() => prompt.isEditable());
     check("the prompt is kept, unsent", (await prompt.inputValue()) === "Do not lose me" && turns("codex", "Do not lose me") === 0);
-    await launcher.getByRole("button", { name: "Start", exact: true }).click();
+    await launcher.getByRole("button", { name: "Start conversation", exact: true }).click();
     const sent = await until(() => turns("codex", "Do not lose me") === 1, 45000);
     const next = await runOf(id);
     focus = next.id;

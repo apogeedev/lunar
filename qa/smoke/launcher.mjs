@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chromium } from "playwright-core";
-import { binary, findChrome, reporter, startLunar, until } from "./harness.mjs";
+import { binary, chooseOption, findChrome, reporter, startLunar, until } from "./harness.mjs";
 
 const { check, finish } = reporter();
 const step = (name) => console.log(`\n${name}`);
@@ -74,7 +74,8 @@ try {
     row("codex", "Codex"),
     { ...row("opencode", "OpenCode"), auth: { state: "signed_out" } },
   ] } }));
-  await context.route("**/api/onboarding/runtimes/codex/models", (route) => route.fulfill({ json: { models: [{ id: "gpt", name: "GPT", efforts: ["minimal", "xhigh"], defaultEffort: "xhigh" }] } }));
+  await context.route("**/api/onboarding/runtimes/codex/models", (route) => route.fulfill({ json: { models: [{ id: "gpt", name: "GPT", efforts: ["minimal", "xhigh"], defaultEffort: "xhigh" },
+    { id: "mini", name: "Mini", efforts: ["minimal", "xhigh"], defaultEffort: "minimal" }] } }));
   await context.route("**/api/runtimes/opencode/signin", (route) => route.fulfill({ json: { signedIn: false } }));
   const page = await context.newPage();
   page.on("pageerror", (e) => errors.push(String(e)));
@@ -82,8 +83,11 @@ try {
 
   const launcher = page.locator("dialog.launcher");
   const prompt = launcher.locator("#launch-prompt");
-  const start = launcher.getByRole("button", { name: "Start", exact: true });
-  const value = (id) => launcher.locator(id).inputValue();
+  const start = launcher.getByRole("button", { name: "Start conversation", exact: true });
+  const value = (id) => id === "#launch-prompt" ? prompt.inputValue() : launcher.locator(id).getAttribute("data-value");
+  const options = (id) => launcher.locator(`${id}-menu [role=option]`);
+  const focused = (id) => launcher.locator(id).evaluate((node) => node === document.activeElement);
+  const mode = launcher.locator(".launch-mode");
   const conversation = page.locator(".conversation");
   const banner = conversation.locator(".launch-banner");
   const open = async (id) => {
@@ -94,7 +98,7 @@ try {
     await open(id);
     await page.locator("dialog.card-detail").getByRole("button", { name: action, exact: true }).click();
     await until(() => prompt.isEditable());
-    await until(async () => (await value("#launch-runtime")) !== "");
+    await until(async () => Boolean(await value("#launch-runtime")));
   };
   const column = async (id) => (await api(`/api/cards/${id}`)).column;
   const runOf = (id) => api(`/api/cards/${id}/run`);
@@ -102,44 +106,149 @@ try {
   step("Blank launcher and folders");
   await launcherFor(draftCard, "Refine");
   check("the prompt starts blank", (await value("#launch-prompt")) === "");
-  check("the mode is summarized", (await launcher.locator(".launch-mode").textContent()).includes("Auto"));
+  check("the header names the conversation and card", (await launcher.locator(".launch-strip").innerText()).replace(/\s+/g, " ").toLowerCase() === `new conversation ${draftCard} draft card esc`);
+  check("the mode is an icon, named with what it means", (await mode.textContent()) === ""
+    && await launcher.getByRole("img", { name: "Permission mode: Auto. The runtime asks when an action needs your approval. Change it in Settings.", exact: true }).isVisible()
+    && (await mode.getAttribute("title")) === (await mode.getAttribute("aria-label")));
   await prompt.fill("Look at this");
   check("Start needs a folder", await start.isDisabled());
-  await launcher.getByRole("button", { name: "Add repo…" }).click();
-  await until(() => launcher.getByRole("button", { name: "Add repo…" }).isEnabled());
+  await prompt.press("Enter");
+  check("nor does Enter send or add a line without one", (await value("#launch-prompt")) === "Look at this" && await launcher.isVisible());
+  check("the selector says there is none", await launcher.getByRole("button", { name: "Repository: No folders yet" }).isVisible());
+  const addFolder = async () => {
+    const answered = page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/api/folders/pick"));
+    await chooseOption(launcher, "#launch-folder", "add");
+    await answered;
+    await until(async () => (await options("#launch-folder").last().getAttribute("aria-disabled")) === null);
+  };
+  check("Add folder… is offered without folders", (await options("#launch-folder").allTextContents()).join().startsWith("Add folder…"));
+  await addFolder();
   check("a cancelled chooser changes nothing", (await value("#launch-folder")) === "" && (await launcher.locator(".notice").textContent()) === "");
+  writeFileSync(answer, join(work, "nowhere"));
+  await addFolder();
+  check("a chooser error is shown", await until(async () => (await launcher.locator(".notice").textContent()) !== "") && (await value("#launch-folder")) === "");
   writeFileSync(answer, repo);
-  await launcher.getByRole("button", { name: "Add repo…" }).click();
-  check("the added folder is selected", await until(async () => (await launcher.locator("#launch-folder option:checked").textContent()).includes("my repo")));
+  await addFolder();
+  check("the added folder is selected", await until(async () => (await launcher.locator("#launch-folder").getAttribute("aria-label")) === `Repository: my repo, ${repo}`));
+  check("and checked, with its path", (await options("#launch-folder").first().getAttribute("aria-selected")) === "true" && (await options("#launch-folder").first().textContent()) === `my repo${repo}`);
+  check("Add folder… stays last, after a separator", (await options("#launch-folder").last().textContent()).startsWith("Add folder…")
+    && (await launcher.locator("#launch-folder-menu > :nth-last-child(2)").getAttribute("class")) === "menu-separator");
   check("Start is enabled", await start.isEnabled());
   await prompt.fill(" \n ");
   check("a blank prompt cannot start", await start.isDisabled());
 
   step("Selections");
-  check("signed-out runtimes cannot be chosen", await launcher.locator('#launch-runtime option[value="opencode"]').isDisabled());
-  check("all models are offered", (await launcher.locator("#launch-model option").count()) === 12);
-  await launcher.locator("#launch-effort").selectOption("high");
-  await launcher.locator("#launch-runtime").selectOption("codex");
+  check("signed-out runtimes cannot be chosen", (await launcher.locator('#launch-runtime-menu [data-value="opencode"][aria-disabled=true]').textContent()) === "OpenCodeSigned out");
+  check("all models are offered", (await options("#launch-model").count()) === 12);
+  await chooseOption(launcher, "#launch-effort", "high");
+  await chooseOption(launcher, "#launch-runtime", "codex");
   await until(async () => (await value("#launch-model")) === "gpt");
   check("another runtime has its own efforts", (await value("#launch-effort")) === "xhigh");
-  await launcher.locator("#launch-effort").selectOption("minimal");
-  await launcher.locator("#launch-runtime").selectOption("claude");
+  await chooseOption(launcher, "#launch-model", "mini");
+  check("a defaulted effort survives a model change", (await value("#launch-model")) === "mini" && (await value("#launch-effort")) === "xhigh");
+  check("with a dot for each level up to it", (await launcher.locator(".launch-meter i").count()) === 2);
+  await chooseOption(launcher, "#launch-model", "gpt");
+  await chooseOption(launcher, "#launch-effort", "minimal");
+  await chooseOption(launcher, "#launch-runtime", "claude");
   check("switching back restores them", (await value("#launch-model")) === "opus" && (await value("#launch-effort")) === "high");
-  await launcher.locator("#launch-model").selectOption("plain");
+  await chooseOption(launcher, "#launch-model", "plain");
   check("a model without efforts has no effort control", await launcher.locator("#launch-effort").isHidden());
-  await launcher.locator("#launch-model").selectOption("opus");
+  await chooseOption(launcher, "#launch-model", "opus");
   check("and the effort comes back", (await value("#launch-effort")) === "high");
+
+  step("Menus by keyboard");
+  {
+    const trigger = launcher.locator("#launch-model");
+    const menu = launcher.locator("#launch-model-menu");
+    const active = () => menu.evaluate((node) => document.getElementById(node.getAttribute("aria-activedescendant"))?.dataset.value);
+    const press = async (...keys) => { for (const key of keys) await page.keyboard.press(key); };
+    check("a button is named with its value", await launcher.getByRole("button", { name: "Model: Opus", exact: true }).isVisible());
+    await trigger.focus();
+    await press("Enter");
+    check("it opens on the current option", await menu.isVisible() && (await active()) === "opus");
+    await press("ArrowDown");
+    check("arrows move", (await active()) === "plain");
+    await press("End");
+    check("End goes last", (await active()) === "extra-9");
+    claudeModels.items.push({ value: "late", displayName: "Late" });
+    const before = await menu.evaluate((node) => node.scrollTop);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    check("a background repaint adds an option", await until(async () => (await options("#launch-model").count()) === 13));
+    check("and keeps the menu, highlight, scroll and focus", await menu.isVisible() && (await active()) === "extra-9"
+      && await focused("#launch-model-menu") && (await menu.evaluate((node) => node.scrollTop)) === before);
+    claudeModels.items.pop();
+    await press("Home");
+    check("Home goes first", (await active()) === "opus");
+    await press("e", "x", "t", "r", "a", "Space", "3");
+    check("typing finds an option", (await active()) === "extra-3");
+    await press("Escape");
+    check("Escape closes only the menu", await menu.isHidden() && await launcher.isVisible() && await focused("#launch-model") && (await value("#launch-model")) === "opus");
+    await press("ArrowDown", "ArrowDown", "Enter");
+    check("Enter chooses and returns focus", (await value("#launch-model")) === "plain" && await menu.isHidden() && await focused("#launch-model"));
+    await press("Enter", "Home", "Enter");
+    await launcher.locator("#launch-runtime").click();
+    await press("End");
+    check("a disabled option is passed over", (await launcher.locator("#launch-runtime-menu .active").getAttribute("data-value")) === "codex");
+    await options("#launch-runtime").last().click({ force: true });
+    check("and cannot be clicked", (await value("#launch-runtime")) === "claude" && await launcher.locator("#launch-runtime-menu").isVisible());
+    await launcher.locator("#launch-card").click();
+    check("a click outside closes the menu", await launcher.locator("#launch-runtime-menu").isHidden() && await focused("#launch-runtime"));
+    await trigger.click();
+    await start.click({ force: true }); // disabled, as the prompt is blank
+    check("as does one on the disabled send button", await menu.isHidden() && await focused("#launch-model"));
+    await trigger.click();
+    await prompt.click();
+    check("and one into the prompt, which takes focus", await menu.isHidden() && await focused("#launch-prompt"));
+    await mode.click();
+    check("the mode icon does nothing", await launcher.isVisible() && (await page.locator("dialog").count()) === 1);
+    const shot = (name) => process.env.SMOKE_SHOTS && page.screenshot({ path: join(process.env.SMOKE_SHOTS, `launcher-${name}.png`) });
+    await shot("closed");
+    for (const name of ["folder", "model"]) {
+      await launcher.locator(`#launch-${name}`).click();
+      await shot(`${name}-menu`);
+      await press("Escape");
+    }
+    await page.setViewportSize({ width: 400, height: 700 });
+    const fits = () => launcher.evaluate((dialog) => dialog.querySelector(".launch-body").scrollWidth <= dialog.clientWidth
+      && [dialog, ...dialog.querySelectorAll("button, .launch-mode, .launch-key, :popover-open")].every((node) => {
+        const box = node.getBoundingClientRect();
+        return box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
+      }));
+    const fit = [await fits()];
+    for (const id of ["#launch-folder", "#launch-runtime", "#launch-model", "#launch-effort"]) {
+      await launcher.locator(id).click();
+      fit.push(await fits());
+      await shot(`narrow${id.slice("#launch".length)}`);
+      await press("Escape");
+    }
+    check("all of it fits a 400px window", fit.every(Boolean), fit.join());
+    await page.setViewportSize({ width: 1280, height: 800 });
+  }
+
+  step("Enter in the prompt");
+  await prompt.fill("one");
+  await prompt.press("Shift+Enter");
+  await page.keyboard.type("two");
+  check("Shift+Enter adds a line", (await value("#launch-prompt")) === "one\ntwo");
+  const enter = (init) => prompt.evaluate((node, init) => node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init })), init);
+  check("Enter while composing is left to the input method", await enter({ isComposing: true }) && await enter({ keyCode: 229 }) && await prompt.isEditable());
+  check("a held Enter does not send", !(await enter({ repeat: true })) && await prompt.isEditable());
 
   step("Drafts");
   await prompt.fill("Draft words\n  indented");
   await page.keyboard.press("Escape");
   await launcherFor(doneCard, "Start conversation");
   check("another card has its own prompt", (await value("#launch-prompt")) === "");
-  await page.keyboard.press("Escape");
+  check("which opens on the same selections", (await value("#launch-model")) === "opus" && (await value("#launch-effort")) === "high");
+  await launcher.locator(".launch-strip").getByRole("button", { name: "Close" }).click();
   await page.reload();
   await launcherFor(draftCard, "Refine");
   check("the unsent prompt survives dismissal and reload", (await value("#launch-prompt")) === "Draft words\n  indented");
-  check("as do the selections", (await value("#launch-runtime")) === "claude" && (await value("#launch-effort")) === "high" && (await value("#launch-folder")) !== "");
+  check("as do the selections", (await value("#launch-runtime")) === "claude" && (await value("#launch-model")) === "opus" && (await value("#launch-effort")) === "high" && (await value("#launch-folder")) !== "");
+
+  await chooseOption(launcher, "#launch-runtime", "codex");
+  check("and those of the other runtime", (await value("#launch-model")) === "gpt" && (await value("#launch-effort")) === "minimal");
+  await chooseOption(launcher, "#launch-runtime", "claude");
 
   step("Launch, then a fresh run");
   await start.dblclick();
@@ -172,9 +281,10 @@ try {
   check("the prompt stays", (await value("#launch-prompt")) === "Keep me");
   check("the card has not moved", (await column(failCard)) === "in_review");
   scenario("claude", "");
-  await start.click();
+  await until(() => start.isEnabled());
+  await prompt.press("Enter");
   await conversation.waitFor();
-  check("a second try starts a new run", await until(() => turns().includes("Keep me")));
+  check("a second try, by Enter, starts a new run", await until(() => turns().includes("Keep me")));
 
   const sent = (text) => turns().filter((t) => t === text).length;
   const delivered = (id) => until(async () => {
@@ -246,7 +356,7 @@ try {
       await route.abort();
     });
     await launcherFor(id, "Refine");
-    await launcher.locator("#launch-runtime").selectOption("claude");
+    await chooseOption(launcher, "#launch-runtime", "claude");
     await prompt.fill(text);
     await start.click();
     await until(async () => (await launcher.locator(".notice").textContent()).includes("Couldn’t confirm"));
@@ -282,7 +392,7 @@ try {
     await second.locator(`.card-open[data-id="${bothCard}"]`).click();
     await second.locator("dialog").getByRole("button", { name: "Refine" }).click();
     const copy = second.locator("#launch-prompt");
-    const again = second.locator("dialog.launcher").getByRole("button", { name: "Start", exact: true });
+    const again = second.locator("dialog.launcher").getByRole("button", { name: "Start conversation", exact: true });
     check("both show the draft", await until(async () => (await copy.inputValue()) === text) && await until(() => again.isEnabled()));
     await start.click();
     await conversation.waitFor();
@@ -297,7 +407,7 @@ try {
   for (const [name, focus] of [["on return", true], ["at Start", false]]) {
     step(`A runtime signed out while the launcher is open, seen ${name}`);
     await launcherFor(staleCard, "Refine");
-    await launcher.locator("#launch-runtime").selectOption("claude");
+    await chooseOption(launcher, "#launch-runtime", "claude");
     await prompt.fill("Not for a signed-out runtime");
     claudeAuth = "signed_out";
     if (focus) await page.evaluate(() => window.dispatchEvent(new Event("focus")));
@@ -317,17 +427,17 @@ try {
     const text = `Raced draft ${name}`;
     scenario("claude", "trust");
     await launcherFor(raceCard, "Refine");
-    await launcher.locator("#launch-runtime").selectOption("claude");
-    await launcher.locator("#launch-effort").selectOption("high");
+    await chooseOption(launcher, "#launch-runtime", "claude");
+    await chooseOption(launcher, "#launch-effort", "high");
     await prompt.fill(text);
     const second = await context.newPage();
     second.on("pageerror", (e) => errors.push(String(e)));
     await second.goto(server.url);
     await second.locator(`.card-open[data-id="${raceCard}"]`).click();
     await second.locator("dialog").getByRole("button", { name: "Refine" }).click();
-    const again = second.locator("dialog.launcher").getByRole("button", { name: "Start", exact: true });
+    const again = second.locator("dialog.launcher").getByRole("button", { name: "Start conversation", exact: true });
     await until(() => again.isEnabled());
-    await second.locator("#launch-effort").selectOption(effort);
+    await chooseOption(second.locator("dialog.launcher"), "#launch-effort", effort);
     let passCheck, post, checking = false, posting = false;
     const checked = new Promise((resolve) => { passCheck = resolve; });
     const posted = new Promise((resolve) => { post = resolve; });
@@ -375,7 +485,7 @@ try {
     const text = "Typed twice";
     scenario("claude", "");
     await launcherFor(replacedCard, "Refine");
-    await launcher.locator("#launch-runtime").selectOption("claude");
+    await chooseOption(launcher, "#launch-runtime", "claude");
     await prompt.fill(text);
     const second = await context.newPage();
     second.on("pageerror", (e) => errors.push(String(e)));
@@ -383,7 +493,7 @@ try {
     await second.locator(`.card-open[data-id="${replacedCard}"]`).click();
     await second.locator("dialog").getByRole("button", { name: "Refine" }).click();
     const delayed = second.locator("dialog.launcher");
-    const again = delayed.getByRole("button", { name: "Start", exact: true });
+    const again = delayed.getByRole("button", { name: "Start conversation", exact: true });
     await until(() => again.isEnabled());
     let passCheck, checking = false;
     const checked = new Promise((resolve) => { passCheck = resolve; });
@@ -412,27 +522,33 @@ try {
     const setMode = (mode) => fetch(`${server.url}/api/settings/permission-mode`, {
       method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode }),
     });
-    const summary = () => launcher.locator(".launch-mode").textContent();
+    const summary = () => mode.getAttribute("aria-label");
+    const shape = () => mode.locator("path").getAttribute("d");
+    const shapes = {}; // the icon of each mode
     const notice = () => launcher.locator(".notice").textContent();
     const text = "Only in the mode shown";
     await launcherFor(modeCard, "Refine");
-    await launcher.locator("#launch-runtime").selectOption("claude");
+    await chooseOption(launcher, "#launch-runtime", "claude");
     await prompt.fill(text);
-    for (const [mode, label, when] of [["yolo", "YOLO", "during the checks"], ["auto", "Auto", "before the click"]]) {
+    for (const [next, label, when] of [["yolo", "YOLO", "during the checks"], ["auto", "Auto", "before the click"]]) {
       let passCheck, checking = false;
       const checked = new Promise((resolve) => { passCheck = resolve; });
       await page.route("**/api/runtimes", async (route) => { checking = true; await checked; await route.fallback(); });
-      if (when === "before the click") await setMode(mode);
+      if (when === "before the click") await setMode(next);
       await start.click();
       await until(() => checking);
-      if (when === "during the checks") await setMode(mode);
+      await page.keyboard.press("Escape");
+      check("Escape does not close a start in progress", await launcher.isVisible() && await launcher.getByRole("button", { name: "Close" }).isDisabled());
+      if (when === "during the checks") await setMode(next);
       passCheck();
       check(`a change ${when} asks for review`, await until(async () => (await notice()).includes("permission mode has changed")));
-      check("the new mode is shown", (await summary()).includes(label));
+      check("the new mode is shown", (await summary()).startsWith(`Permission mode: ${label}. `) && (await summary()).endsWith("Change it in Settings."));
+      shapes[next] = await shape();
       check("the prompt is kept", (await value("#launch-prompt")) === text);
       check("nothing is launched", !(await runOf(modeCard))?.id && sent(text) === 0);
       await page.unroute("**/api/runtimes");
     }
+    check("with an icon of its own shape", shapes.yolo !== shapes.auto);
     await setMode("yolo");
     await start.click();
     await until(async () => (await summary()).includes("YOLO") && await start.isEnabled());
@@ -481,7 +597,7 @@ try {
     });
     const launch = async (text) => {
       await launcherFor(heldCard, "Refine");
-      await launcher.locator("#launch-runtime").selectOption("claude");
+      await chooseOption(launcher, "#launch-runtime", "claude");
       await prompt.fill(text);
       await start.click();
       await trust.waitFor();
@@ -571,7 +687,7 @@ try {
       await route.fetch(); // Lunar answers; the page is never told
     });
     await launcherFor(silentCard, "Refine");
-    await launcher.locator("#launch-runtime").selectOption("claude");
+    await chooseOption(launcher, "#launch-runtime", "claude");
     await prompt.fill(text);
     await start.click();
     check("the pending conversation opens", await until(() => trust.isVisible(), 20000));
@@ -616,7 +732,7 @@ try {
     await slow.locator(`.card-open[data-id="${slowCard}"]`).click();
     await slow.locator("dialog").getByRole("button", { name: "Refine" }).click();
     const dialog = slow.locator("dialog.launcher");
-    const go = dialog.getByRole("button", { name: "Start", exact: true });
+    const go = dialog.getByRole("button", { name: "Start conversation", exact: true });
     await until(() => dialog.locator("#launch-prompt").isEditable());
     await dialog.locator("#launch-prompt").fill("Unchecked");
     await until(() => go.isEnabled());
@@ -626,7 +742,7 @@ try {
     await until(() => checking);
     await slow.clock.fastForward(31000);
     check("the launcher becomes usable", await until(async () => (await dialog.locator(".notice").textContent()).includes("Couldn’t check"))
-      && await dialog.getByRole("button", { name: "Cancel" }).isEnabled());
+      && await dialog.getByRole("button", { name: "Close" }).isEnabled());
     check("nothing is launched", !(await runOf(slowCard))?.id && sent("Unchecked") === 0);
     await slow.close();
   }

@@ -1,15 +1,23 @@
 // The prompt-first launcher of a card, and the care of its unsent prompt.
 import { launchRun, loadInteraction, loadRunByKey } from "./adapter.js";
-import { button, el } from "./dom.js";
+import { button, el, icon } from "./dom.js";
 import { PICK_ERRORS } from "./folders.js";
 import { UNSUPPORTED } from "./followup.js";
-import { claim, createMemory, drop, edit, follow, isBlank, outcome, select, settle } from "./launch-model.js";
+import { claim, createMemory, drop, edit, follow, isBlank, keepShown, outcome, select, settle } from "./launch-model.js";
+import { createMenu, pathText } from "./menu.js";
 
 const SETTLE_MS = 2000;
 const CHECK_MS = 30000; // how long Start waits for the runtime check
+const ADD = "add"; // the value of "Add folder…", which no folder ID equals
+const CHEVRON = "M4 6l4 4 4-4";
+const CROSS = "M4.5 4.5l7 7M11.5 4.5l-7 7";
+const FOLDER = "M2 4.5c0-.6.4-1 1-1h3.2l1.4 1.5H13c.6 0 1 .4 1 1V12c0 .6-.4 1-1 1H3c-.6 0-1-.4-1-1z";
+const SEND = "M8 13V3M3.5 7.5L8 3l4.5 4.5";
+const SHIELD = "M8 1.8l5 2v4c0 3.2-2.2 5.3-5 6.4C5.2 13.1 3 11 3 7.8v-4z";
+const ROUND = { "stroke-linecap": "round", "stroke-linejoin": "round" };
 const MODES = {
-  auto: "Auto — the runtime asks when an action needs your approval.",
-  yolo: "YOLO — runtime actions run without the usual approval prompts.",
+  auto: { icon: SHIELD, text: "Auto. The runtime asks when an action needs your approval." },
+  yolo: { icon: `${SHIELD}M8 4.8v3.6M8 10.7v.1`, text: "YOLO. Runtime actions run without the usual approval prompts." },
 };
 const LAUNCH_ERRORS = {
   ...UNSUPPORTED,
@@ -81,9 +89,6 @@ export function initLauncher({ folders }) {
   sweep();
 }
 
-const option = (value, text, attrs = {}) => el("option", { value, ...attrs }, text);
-const field = (label, ...controls) => el("div", { class: "launch-field" }, label, ...controls);
-
 // Opens the launcher in a dialog made by `openDialog`. `runtimes` is the source
 // Settings reads. `onStarted(run)` shows the run that now holds the card, and
 // `onDismissed` follows a close without one.
@@ -100,91 +105,140 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   let shownRev = ""; // the draft revision in the textarea
   let uncertain = null; // { key, rev } of a launch this dialog lost track of
 
-  const label = (id, text) => el("label", { for: id }, text);
-  const folder = el("select", { id: "launch-folder" });
-  const add = button("Add repo…", {}, pick);
-  const runtime = el("select", { id: "launch-runtime" });
-  const model = el("select", { id: "launch-model" });
-  const effort = el("select", { id: "launch-effort" });
-  const effortField = field(label("launch-effort", "Effort"), effort);
-  const mode = el("p", { class: "launch-mode" });
+  const repository = createMenu({ id: "launch-folder", label: "Repository", onChoose: chooseFolder }, { class: "launch-repository" });
+  const pill = (id, label, onChoose) => createMenu({ id, label, above: true, onChoose }, { class: "launch-pill" });
+  const runtime = pill("launch-runtime", "Runtime", chooseRuntime);
+  const model = pill("launch-model", "Model", (value) => chooseModel({ model: value }));
+  const effort = pill("launch-effort", "Effort", (value) => chooseModel({ effort: value }));
+  const mode = el("span", { class: "launch-mode", role: "img", hidden: "" });
   const hint = el("p", { class: "launch-hint", role: "status" });
   const retry = button("Retry", { class: "launch-retry", hidden: "" }, () => load(true));
-  const prompt = el("textarea", { id: "launch-prompt", rows: "9", readonly: "" });
+  const prompt = el("textarea", { id: "launch-prompt", readonly: "", autofocus: "", placeholder: "What should the agent do?" });
   const error = el("p", { class: "notice", role: "alert" });
   const open = button("Open conversation", { hidden: "" }, () => {
     started = true;
     dialog.close();
     onStarted(busyRun);
   });
-  const close = button("×", { class: "close", "aria-label": "Close" }, () => dialog.close());
-  const cancel = button("Cancel", {}, () => dialog.close());
-  const start = el("button", { type: "submit", class: "primary", disabled: "" }, "Start");
+  const close = button("", { class: "icon-button", "aria-label": "Close" }, () => dialog.close());
+  close.append(icon(CROSS, 12, 1.6, ROUND));
+  const start = el("button", { type: "submit", class: "launch-send", "aria-label": "Start conversation", title: "Start conversation", disabled: "" }, icon(SEND, 14, 1.9, ROUND));
 
   const form = el("form", {},
-    el("div", { class: "dialog-strip" },
-      el("h2", { id: "launch-title" }, card.column === "draft" ? "Refine" : "Start conversation"),
-      el("span", { class: "mono" }, `${card.projectName} / ${card.columnName}`),
+    el("div", { class: "launch-strip" },
+      el("h2", { id: "launch-title" }, "New conversation"),
+      el("span", { class: "launch-id mono" }, card.id),
+      el("span", { id: "launch-card", title: card.title }, card.title),
+      el("span", { class: "launch-key mono", "aria-hidden": "true" }, "esc"),
       close),
-    el("div", { class: "dialog-body" },
-      el("p", { class: "launch-card" }, card.title),
-      el("div", { class: "launch-fields" },
-        field(label("launch-folder", "Folder"), el("div", { class: "launch-folder" }, folder, add)),
-        field(label("launch-runtime", "Runtime"), runtime),
-        field(label("launch-model", "Model"), model),
-        effortField),
-      mode,
-      el("div", { class: "launch-status" }, hint, retry),
-      label("launch-prompt", "Your prompt"),
-      prompt,
-      error,
-      el("div", { class: "actions" }, open, cancel, start)),
+    el("div", { class: "launch-body" },
+      el("div", { class: "launch-folder" }, el("span", {}, "Repository"), repository.trigger, repository.list),
+      el("div", { class: "launch-composer" },
+        el("label", { for: "launch-prompt", class: "visually-hidden" }, "Prompt"),
+        prompt,
+        el("div", { class: "launch-controls" },
+          ...[runtime, model, effort].flatMap((menu) => [menu.trigger, menu.list]),
+          mode,
+          el("div", { class: "launch-submit" }, el("span", { class: "launch-key mono" }, "↵ send · ⇧↵ new line"), start))),
+      el("div", { class: "launch-status" }, hint, retry, error, open)),
   );
 
   const currentFolder = () => settings?.folders.find((f) => f.id === wanted?.folderId);
   const ready = () => Boolean(!saving && memory && currentFolder()?.available && chosen?.model && !isBlank(prompt.value));
 
+  // Shows a menu's current choice in its button.
+  function showChoice({ trigger }, label, value, text, ...content) {
+    trigger.dataset.value = value;
+    trigger.setAttribute("aria-label", `${label}: ${text}`);
+    const next = [...content, icon(CHEVRON, 10, 1.8, { class: "chevron" })];
+    // Left as it is if unchanged: a repaint during a click would lose the click.
+    if (next.length === trigger.childNodes.length && next.every((node, i) => node.isEqualNode(trigger.childNodes[i]))) return;
+    trigger.replaceChildren(...next);
+  }
+  const name = (text) => el("span", { class: "launch-value", title: text }, text);
+
+  function paintFolders() {
+    const current = currentFolder();
+    const none = !settings ? "Loading…" : settings.folders.length ? "Choose a folder" : "No folders yet";
+    showChoice(repository, "Repository", current ? String(current.id) : "",
+      current ? `${current.name}, ${current.path}${current.available ? "" : ", missing"}` : none,
+      icon(FOLDER, 14, 1.4, ROUND), name(current?.name ?? none), ...(current ? [pathText(current.path)] : []));
+    repository.update([
+      { items: (settings?.folders ?? []).map((f) => ({
+        value: String(f.id), label: f.name, path: f.path, note: f.available ? "" : "missing", disabled: !f.available, selected: f === current,
+      })) },
+      { separator: true, items: [{ value: ADD, label: "Add folder…", note: "opens the folder chooser", add: true, disabled: picking }] },
+    ]);
+  }
+
+  function paintMode() {
+    const shown = MODES[settings?.permissionMode];
+    mode.hidden = !shown;
+    if (!shown || mode.dataset.mode === settings.permissionMode) return;
+    const text = `Permission mode: ${shown.text} Change it in Settings.`;
+    mode.dataset.mode = settings.permissionMode;
+    mode.title = text;
+    mode.setAttribute("aria-label", text);
+    mode.replaceChildren(icon(shown.icon, 15, 1.4, ROUND));
+  }
+
+  function paintRuntime() {
+    const current = chosen?.runtimes.find((r) => r.id === chosen.runtime);
+    const text = current?.name ?? (rows ? "None ready" : "Checking…");
+    showChoice(runtime, "Runtime", current?.id ?? "", text, ...(current ? [el("span", { class: "launch-dot" })] : []), name(text));
+    runtime.trigger.classList.toggle("ready", Boolean(current));
+    runtime.update([{ items: (chosen?.runtimes ?? []).map((r) => ({
+      value: r.id, label: r.name, note: r.ready ? "" : r.status, disabled: !r.ready, selected: r === current,
+    })) }]);
+
+    const groups = chosen?.groups ?? [];
+    const shown = groups.flatMap((group) => group.models).find((m) => m.key === chosen.model)?.name ?? "";
+    showChoice(model, "Model", chosen?.model ?? "", shown, name(shown));
+    model.update(groups.map((group) => ({
+      label: group.provider || current?.name,
+      items: group.models.map((m) => ({ value: m.key, label: m.name, selected: m.key === chosen.model })),
+    })));
+
+    const efforts = chosen?.efforts ?? [];
+    const level = efforts.indexOf(chosen?.effort) + 1;
+    showChoice(effort, "Effort", chosen?.effort ?? "", chosen?.effort ?? "",
+      el("span", { class: "launch-meter" }, ...Array.from({ length: level }, () => el("i"))), name(chosen?.effort ?? ""));
+    effort.update([{ items: efforts.map((e) => ({ value: e, label: e, selected: e === chosen.effort })) }]);
+  }
+
   function paint() {
-    if (settings) {
-      folder.replaceChildren(
-        ...(currentFolder() ? [] : [option("", settings.folders.length ? "Choose a folder" : "No folders yet")]),
-        ...settings.folders.map((f) => option(String(f.id), `${f.name}${f.available ? "" : " (unavailable)"} — ${f.path}`)));
-      folder.value = currentFolder() ? String(wanted.folderId) : "";
-      mode.textContent = `Permission mode: ${MODES[settings.permissionMode]}`;
-    }
     let text = "";
     if (rows && wanted) {
       chosen = select(rows, wanted);
-      runtime.replaceChildren(
-        ...(chosen.runtime ? [] : [option("", "None ready")]),
-        ...chosen.runtimes.map((r) => option(r.id, r.ready ? r.name : `${r.name} — ${r.status}`, r.ready ? {} : { disabled: "" })));
-      runtime.value = chosen.runtime;
-      model.replaceChildren(...chosen.groups.flatMap((group) => {
-        const options = group.models.map((m) => option(m.key, m.name));
-        return group.provider ? [el("optgroup", { label: group.provider }, ...options)] : options;
-      }));
-      model.value = chosen.model;
-      effort.replaceChildren(...chosen.efforts.map((e) => option(e, e)));
-      effort.value = chosen.effort;
       if (!chosen.runtime) text = "No runtime is ready. Open Settings to install, update or log in to one.";
       else if (!chosen.model) text = "Couldn’t list this runtime’s models.";
     } else if (!rows) {
       text = "Checking runtimes…";
     }
     if (currentFolder() && !currentFolder().available) text = "This folder is missing or can’t be read. Choose another one.";
+    paintFolders();
+    paintMode();
+    paintRuntime();
     hint.textContent = text;
-    retry.hidden = !((chosen && !chosen.model) || (!settings && error.textContent));
-    effortField.hidden = !chosen?.efforts.length;
-    runtime.disabled = model.disabled = saving || !rows;
-    folder.disabled = saving || !settings;
-    effort.disabled = saving;
-    cancel.disabled = close.disabled = saving;
-    add.disabled = saving || picking || !settings;
+    const retryable = (chosen && !chosen.model) || (!settings && error.textContent);
+    if (!retryable && document.activeElement === retry) prompt.focus();
+    retry.hidden = !retryable;
+    effort.hide(!chosen?.efforts.length, chosen?.model ? model.trigger : prompt);
+    model.hide(!chosen?.model, prompt);
+    runtime.trigger.disabled = saving || !rows || !chosen?.runtimes.length;
+    model.trigger.disabled = saving || !rows;
+    effort.trigger.disabled = saving;
+    repository.trigger.disabled = saving || !settings;
+    close.disabled = saving;
     prompt.readOnly = saving || !memory;
     start.disabled = !ready();
   }
 
+  let settingsReads = 0;
+  let settingsShown = 0; // the latest read on screen, which an older one must not replace
+
   async function loadSettings() {
+    const read = ++settingsReads;
     try {
       const next = await folderSource.load();
       if (!memory) {
@@ -197,6 +251,8 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
         error.textContent = "";
         memory = held;
       }
+      if (read < settingsShown) return;
+      settingsShown = read;
       settings = next;
     } catch (failure) {
       console.error(failure);
@@ -224,20 +280,13 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   function show(next) {
     const before = chosen;
     // What is on screen is what has to remain valid, chosen or defaulted.
-    if (before?.model) wanted = { ...wanted, runtime: before.runtime, models: shownModels() };
+    if (before?.model) wanted = { ...wanted, runtime: before.runtime, models: keepShown(wanted.models, before) };
     rows = next;
     paint();
     if (before?.model && ["runtime", "model", "effort"].some((k) => before[k] !== chosen[k])) {
       error.textContent = CHANGED.selection;
     }
   }
-
-  // The remembered models, with the selection on screen. A model without
-  // efforts keeps the effort last chosen for the runtime.
-  const shownModels = () => ({
-    ...wanted.models,
-    [chosen.runtime]: { ...wanted.models[chosen.runtime], model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) },
-  });
 
   function display({ text, rev = "" }) {
     prompt.value = text;
@@ -266,7 +315,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   }
 
   function remember() {
-    if (!memory || !chosen) return;
+    if (!memory) return;
     const prefs = memory.prefs();
     prefs.folderId = wanted.folderId;
     if (wanted.runtime) prefs.runtime = wanted.runtime;
@@ -276,31 +325,31 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
 
   // Records a choice the person made.
   function choose(change) {
-    wanted = { ...wanted, runtime: chosen.runtime, models: shownModels(), ...change };
+    wanted = { ...wanted, ...change };
     paint();
     remember();
   }
 
-  folder.addEventListener("change", () => {
-    wanted = { ...wanted, folderId: Number(folder.value) || null };
-    paint();
-    remember();
-  });
-  runtime.addEventListener("change", () => {
-    wanted = { ...wanted, runtime: runtime.value };
-    paint();
-    remember();
-  });
-  const chooseModel = (value) => choose({
-    models: { ...wanted.models, [chosen.runtime]: { ...wanted.models[chosen.runtime], ...value } },
-  });
-  model.addEventListener("change", () => {
-    wanted = { ...wanted, runtime: chosen.runtime };
-    chooseModel({ model: model.value });
-  });
-  effort.addEventListener("change", () => {
-    wanted = { ...wanted, runtime: chosen.runtime };
-    chooseModel({ model: chosen.model, effort: effort.value });
+  function chooseFolder(value) {
+    if (value === ADD) pick();
+    else choose({ folderId: Number(value) });
+  }
+  // The runtime's own last model and effort come with it.
+  function chooseRuntime(value) {
+    choose({ runtime: value });
+  }
+  // Also without a change, to record what is on screen.
+  function chooseModel(change) {
+    choose({ runtime: chosen.runtime, models: keepShown(wanted.models, chosen, change) });
+  }
+
+  prompt.addEventListener("keydown", (event) => {
+    // Safari ends a composition before its Enter, which then has key code 229.
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    // A held Enter must not send again after a refusal, nor send a draft as the
+    // launcher opens.
+    if (!event.repeat) form.requestSubmit();
   });
   prompt.addEventListener("input", () => {
     uncertain = null;
@@ -392,7 +441,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     };
     // What was clicked: the draft may be replaced while the checks below wait.
     const shown = shownRev;
-    choose({ runtime: chosen.runtime });
+    chooseModel();
     const known = earlier(shown);
     error.textContent = "";
     open.hidden = true;
@@ -454,7 +503,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     if (failure?.code?.startsWith("folder_")) loadSettings().then(paint);
   });
 
-  const dialog = openDialog({ class: "launcher", "aria-labelledby": "launch-title" }, form);
+  const dialog = openDialog({ class: "launcher", "aria-labelledby": "launch-title launch-card" }, form);
   const guard = (event) => { if (saving) event.preventDefault(); };
   dialog.addEventListener("keydown", (event) => { if (event.key === "Escape") guard(event); });
   dialog.addEventListener("cancel", guard);
@@ -472,5 +521,5 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     window.removeEventListener("storage", reconcile);
     if (!started) onDismissed();
   });
-  load().then(() => { if (dialog.open && memory) prompt.focus(); });
+  load();
 }

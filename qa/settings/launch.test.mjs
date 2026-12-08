@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claim, createMemory, edit, follow, isBlank, modelGroups, select, settle } from "../../cmd/lunar/web/launch-model.js";
+import { claim, createMemory, edit, follow, isBlank, keepShown, modelGroups, select, settle } from "../../cmd/lunar/web/launch-model.js";
 
 const row = (id, models, extra = {}) => ({
   id, name: id, install: { state: "installed" }, version: { state: "supported" }, auth: { state: "signed_in" },
@@ -40,6 +40,28 @@ test("each runtime keeps its own model, and each model validates the effort", ()
   assert.deepEqual([codex.model, codex.effort], ["d", "low"]);
   const plain = select(rows, { runtime: "claude", models: { claude: { model: "b", effort: "high" } } });
   assert.deepEqual([plain.efforts, plain.effort], [[], ""]);
+});
+
+test("a model change keeps the effort on screen, chosen or defaulted", () => {
+  const offered = [row("claude", [
+    { key: "a", efforts: ["low", "medium", "high"] },
+    { key: "b", efforts: ["low", "medium", "max"], defaultEffort: "max" },
+    { key: "none", efforts: [] },
+    { key: "c", efforts: ["tiny", "low"], defaultEffort: "low" },
+  ])];
+  let models = { codex: { model: "d", effort: "low" } };
+  const change = (value) => {
+    models = keepShown(models, select(offered, { runtime: "claude", models }), value);
+    const { model, effort } = select(offered, { runtime: "claude", models });
+    return [model, effort];
+  };
+  assert.deepEqual(change({ model: "b" }), ["b", "medium"]);
+  assert.deepEqual(change({ model: "none" }), ["none", ""]);
+  assert.deepEqual(change({ model: "a" }), ["a", "medium"]);
+  assert.deepEqual(change({ effort: "high" }), ["a", "high"]);
+  // Not supported, so the model's default.
+  assert.deepEqual(change({ model: "c" }), ["c", "low"]);
+  assert.deepEqual(models.codex, { model: "d", effort: "low" });
 });
 
 test("only a ready runtime can be chosen", () => {

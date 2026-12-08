@@ -90,3 +90,9 @@ export async function until(test, ms = 10000) {
   }
   return true;
 }
+
+// Chooses the option of `value` in one of the launcher's menus, by its button.
+export async function chooseOption(launcher, button, value) {
+  await launcher.locator(button).click();
+  await launcher.locator(`${button}-menu [role=option][data-value="${value}"]`).click();
+}
