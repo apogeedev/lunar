@@ -46,8 +46,8 @@ that stays open and a sign-in completed outside Lunar.
 make integration
 ```
 
-Runs the Go `integration` tests, `onboarding.mjs` and `real.mjs` (the packaged
-binary against the installed CLIs). It needs `claude`, `codex` and `opencode` on
+Runs the Go `integration` tests, `onboarding.mjs`, and `real.mjs` and
+`runtimes.mjs` (the packaged binary against the installed CLIs). It needs `claude`, `codex` and `opencode` on
 PATH at supported versions; a missing or old one fails the target.
 
 The OpenCode adapter test also needs `tmux`. It launches runs on the installed
@@ -58,7 +58,17 @@ The Codex session test also needs `tmux` and `git`. It runs the installed `codex
 in a real pane against a model server inside the test, so trust, follow-ups,
 questions, approvals and interrupt are exercised without an account or quota.
 
-Both installed-CLI stages (the Go tests and `real.mjs`) run under `offline.sh`,
+`runtimes.mjs` drives the packaged app in a browser with each installed CLI, and
+also needs `tmux`, `git` and `bdd`. It adds a folder that has a tracker of its
+own, launches, answers trust, a tool permission and a question, queues and takes
+back a follow-up, interrupts, ends and reads the transcript back, restarting
+Lunar on the way. It also kills a session from outside, breaks a runtime's
+startup, and checks that no card moved. Profiles are disposable and a loopback
+server stands in for every model. Runtime detection and the folder chooser are
+stubbed. After `make build`, `./offline.sh node runtimes.mjs --only codex` in
+this directory runs one runtime.
+
+The installed-CLI stages (the Go tests, `real.mjs` and `runtimes.mjs`) run under `offline.sh`,
 which allows loopback only and refuses to run if outbound connections are not
 blocked. The CLIs answer from their bundled catalogs. macOS uses
 `sandbox-exec`. Linux needs `ip`, and either loopback as the only interface up or

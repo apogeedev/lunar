@@ -18,8 +18,9 @@ webtest:
 
 # Unattended checks against the installed claude, codex and opencode, then the
 # packaged binary: against fixture CLIs in a browser, and against the installed
-# ones. Disposable profiles; no credentials, browser consent, model requests or
-# quota. Both installed-CLI stages run with the network limited to loopback.
+# ones, including whole conversations with a loopback stand-in for the models.
+# Disposable profiles; no credentials, browser consent, provider requests or
+# quota. The installed-CLI stages run with the network limited to loopback.
 # Every part runs, and any failure fails the target. See qa/smoke/README.md.
 INTEGRATION_PKGS = ./internal/runtimes ./internal/codexrpc ./internal/opencode ./internal/codex
 
@@ -30,6 +31,7 @@ integration: build
 	(cd qa/smoke && npm install --no-audit --no-fund --silent) || exit 1; \
 	(cd qa/smoke && node onboarding.mjs) || status=1; \
 	(cd qa/smoke && ./offline.sh node real.mjs) || status=1; \
+	(cd qa/smoke && ./offline.sh node runtimes.mjs) || status=1; \
 	exit $$status
 
 # Browser smoke test of the packaged binary with a temporary data root.

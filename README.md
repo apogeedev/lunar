@@ -84,6 +84,10 @@ A conversation shows controls for what a live run is waiting on: a question
 form, a tool permission, a selection or a plan decision, with only the choices
 that runtime offers. An answer counts once the runtime records it; until then it
 reads as sent or unconfirmed, and Lunar does not send it twice.
+If a runtime stops at a screen Lunar has no control for, or takes long to start,
+the conversation says so and how to open its terminal. One that fails to start
+leaves what it printed in the transcript. Either way your prompt stays in the
+card's launcher until the runtime has received it.
 A card stays held while its agent process is still running, even without its
 tmux pane. Ending the run stops the process, forcibly if it must.
 

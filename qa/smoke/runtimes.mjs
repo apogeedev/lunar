@@ -1,0 +1,475 @@
+// The packaged app in a browser, driving the installed claude, codex and
+// opencode through whole conversations. A loopback server stands in for every
+// model, and the CLIs get disposable profiles and an environment built from
+// nothing, so no account, quota or provider is involved. `make integration` runs
+// it under offline.sh. Runtime detection and the folder chooser are stubbed:
+// onboarding.mjs, real.mjs and folders.mjs cover those.
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir, userInfo } from "node:os";
+import { delimiter, isAbsolute, join } from "node:path";
+import { chromium } from "playwright-core";
+import { findChrome, processesNaming, reporter, startLunar, until } from "./harness.mjs";
+
+const { check, finish } = reporter();
+const step = (name) => console.log(`\n${name}`);
+const NAMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
+// `--only codex` runs one of them.
+const only = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1] : null;
+const ids = Object.keys(NAMES).filter((id) => !only || id === only);
+
+const work = realpathSync(mkdtempSync(join(tmpdir(), "lunar-runtimes-")));
+const [bin, home, data, tmp, codexHome, claudeHome] = ["bin", "home", "data", "tmp", "codex", "claude"].map((d) => {
+  mkdirSync(join(work, d));
+  return join(work, d);
+});
+
+// ---- The stand-in model
+
+// What a turn asks for is the last of these words in the user's message.
+const WORDS = /\b(TOOL|ASK|SLOW)\b/g;
+const received = []; // { runtime, text, body } of each turn
+let toolCommand = "";
+let calls = 0;
+const questions = [
+  { id: "q1", header: "Color", question: "Which color?", options: [{ label: "Red", description: "warm" }, { label: "Blue", description: "cool" }] },
+  { id: "q2", header: "Size", question: "Which size?", options: [{ label: "Small", description: "less" }, { label: "Large", description: "more" }] },
+];
+const textOf = (content) => typeof content === "string" ? content : (content ?? []).filter((c) => c.text).map((c) => c.text).join("\n");
+
+// Answers with what `say(piece)`, `call(name, input)` and `end()` send.
+async function turn(runtime, text, afterTool, body, res, wire) {
+  const word = afterTool ? "" : [...text.matchAll(WORDS)].at(-1)?.[1];
+  received.push({ runtime, text, afterTool, body });
+  if (word === "TOOL") return wire.tool(toolCommand);
+  if (word === "ASK") return wire.ask(questions);
+  if (word === "SLOW") {
+    wire.open();
+    await new Promise((resolve) => { res.on("close", resolve); setTimeout(resolve, 90000).unref(); });
+    return undefined;
+  }
+  return wire.say(afterTool ? "The tool has answered." : `Stand-in reply ${++calls}.`);
+}
+
+function claudeWire(send, model) {
+  const events = (block, delta, stop) => {
+    open();
+    send("content_block_start", { index: 0, content_block: block });
+    send("content_block_delta", { index: 0, delta });
+    send("content_block_stop", { index: 0 });
+    send("message_delta", { delta: { stop_reason: stop }, usage: { output_tokens: 1 } });
+    send("message_stop", {});
+  };
+  const open = () => send("message_start", { message: { id: `msg_${++calls}`, type: "message", role: "assistant", model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
+  const use = (name, input) => events({ type: "tool_use", id: `toolu_${++calls}`, name, input: {} }, { type: "input_json_delta", partial_json: JSON.stringify(input) }, "tool_use");
+  return {
+    open,
+    say: (text) => events({ type: "text", text: "" }, { type: "text_delta", text }, "end_turn"),
+    tool: (command) => use("Bash", { command, description: "Read the card" }),
+    ask: (list) => use("AskUserQuestion", { questions: list.map(({ id, ...q }) => ({ ...q, multiSelect: false })) }),
+  };
+}
+
+function codexWire(send) {
+  const id = `call_${++calls}`;
+  const open = () => send("response.created", { response: { id } });
+  const item = (value) => {
+    open();
+    send("response.output_item.done", { item: value });
+    send("response.completed", { response: { id, usage: { input_tokens: 1, input_tokens_details: null, output_tokens: 1, output_tokens_details: null, total_tokens: 2 } } });
+  };
+  const use = (name, input) => item({ type: "function_call", call_id: id, name, arguments: JSON.stringify(input) });
+  return {
+    open,
+    say: (text) => item({ type: "message", role: "assistant", id: `msg_${id}`, content: [{ type: "output_text", text }] }),
+    tool: (cmd) => use("exec_command", { cmd, sandbox_permissions: "require_escalated", justification: "May I read the card?" }),
+    ask: (list) => use("request_user_input", { questions: list }),
+  };
+}
+
+function openaiWire(res) {
+  const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+  const use = (name, input) => {
+    send({ role: "assistant", tool_calls: [{ index: 0, id: `call_${++calls}`, type: "function", function: { name, arguments: JSON.stringify(input) } }] });
+    send({}, "tool_calls");
+  };
+  return {
+    open: () => send({ role: "assistant", content: "Streaming so far" }),
+    say: (text) => {
+      for (const piece of text.match(/.{1,6}/gs)) send({ role: "assistant", content: piece });
+      send({}, "stop");
+    },
+    tool: (command) => use("bash", { command, description: "Read the card" }),
+    ask: (list) => use("question", { questions: list.map(({ id, ...q }) => q) }),
+  };
+}
+
+const model = createServer(async (req, res) => {
+  let raw = "";
+  for await (const chunk of req) raw += chunk;
+  if (req.method !== "POST" || req.url.includes("count_tokens")) {
+    return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ input_tokens: 1, models: [], data: [] }));
+  }
+  const body = JSON.parse(raw);
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  const send = (type, value) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...value })}\n\n`);
+  if (req.url.startsWith("/codex/")) {
+    const last = body.input.findLast((i) => i.role === "user" || i.type?.endsWith("_output"));
+    const text = textOf(last?.content);
+    const wire = codexWire(send);
+    // Codex asks for a session title with the message quoted.
+    if (text.startsWith("Generate a concise")) wire.say("Title");
+    else await turn("codex", text, last?.type?.endsWith("_output") ?? false, raw, res, wire);
+  } else if (req.url.startsWith("/openai/")) {
+    const last = body.messages.at(-1);
+    const wire = openaiWire(res);
+    if (!body.tools?.length) wire.say("Title");
+    else await turn("opencode", textOf(body.messages.findLast((m) => m.role === "user")?.content), last.role === "tool", raw, res, wire);
+    res.write("data: [DONE]\n\n");
+  } else {
+    const content = body.messages.findLast((m) => m.role === "user")?.content;
+    const wire = claudeWire(send, body.model);
+    if (!body.tools?.length) wire.say("Title");
+    else {
+      // A refused call's result and the next message can share an entry.
+      const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
+      const at = blocks.findLastIndex((b) => b.type === "tool_result");
+      const text = textOf(blocks.slice(at + 1)).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "");
+      await turn("claude", text, at >= 0 && !text.trim(), raw, res, wire);
+    }
+  }
+  res.end();
+});
+await new Promise((ok) => model.listen(0, "127.0.0.1", ok));
+const modelURL = `http://127.0.0.1:${model.address().port}`;
+
+// ---- Profiles and environment
+
+const which = (name) => (process.env.PATH ?? "").split(delimiter).filter(isAbsolute).map((d) => join(d, name))
+  .find((p) => { try { accessSync(p, constants.X_OK); return true; } catch { return false; } });
+for (const name of [...ids, "node", "tmux", "bdd", "git"]) {
+  const found = which(name);
+  if (!found) throw new Error(`${name} is not on PATH`);
+  symlinkSync(found, join(bin, name));
+}
+const answer = join(work, "answer"); // what the folder chooser returns
+writeFileSync(join(bin, "osascript"), `#!/bin/sh\nprintf '%s/\\n' "$(/bin/cat '${answer}')"\n`);
+chmodSync(join(bin, "osascript"), 0o755);
+
+const key = "sk-ant-fake-000000000000000000000000";
+writeFileSync(join(claudeHome, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, theme: "dark", customApiKeyResponses: { approved: [key.slice(-20)] } }));
+writeFileSync(join(codexHome, "config.toml"), `model_provider = "mock"
+cli_auth_credentials_store = "file"
+[model_providers.mock]
+name = "mock"
+base_url = "${modelURL}/codex/v1"
+wire_api = "responses"
+[analytics]
+enabled = false
+[features]
+default_mode_request_user_input = true
+`);
+mkdirSync(join(home, ".config/opencode"), { recursive: true });
+writeFileSync(join(home, ".config/opencode/opencode.json"), JSON.stringify({
+  model: "stub/m", small_model: "stub/m", permission: { bash: "ask" },
+  provider: { stub: { npm: "@ai-sdk/openai-compatible", options: { baseURL: `${modelURL}/openai/v1`, apiKey: "k" }, models: { m: {} } } },
+}));
+const dead = "http://127.0.0.1:9";
+const env = {
+  PATH: [bin, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter), HOME: home, TMPDIR: tmp, SHELL: "/bin/sh", TERM: "xterm-256color", LANG: "en_US.UTF-8",
+  CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: claudeHome,
+  ANTHROPIC_BASE_URL: modelURL, ANTHROPIC_API_KEY: key,
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1",
+  XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"),
+  XDG_CACHE_HOME: join(home, ".cache"), XDG_STATE_HOME: join(home, ".local/state"),
+  HTTP_PROXY: dead, HTTPS_PROXY: dead, http_proxy: dead, https_proxy: dead,
+  NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost",
+};
+
+// The folders agents work in are repositories with trackers of their own.
+const repo = (name) => {
+  const dir = join(work, name);
+  mkdirSync(dir);
+  execFileSync("git", ["init", "-q", dir], { env });
+  execFileSync(join(bin, "bdd"), ["init", "--prefix", "other", dir], { env });
+  return dir;
+};
+const socket = `/tmp/lunar-${userInfo().uid}/${createHash("sha256").update(data).digest("hex").slice(0, 16)}`;
+const tmux = (...args) => execFileSync(join(bin, "tmux"), ["-S", socket, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+const pane = (run) => { try { return tmux("capture-pane", "-p", "-t", `=lunar-${run}:`).trimEnd(); } catch { return "(no pane)"; } };
+
+let lunar, browser, page;
+let focus; // the run a failure is about
+try {
+  lunar = await startLunar(data, env);
+  const base = lunar.url;
+  const restart = async () => {
+    await lunar.stop();
+    lunar = await startLunar(data, env, new URL(base).host);
+  };
+  const api = async (path, body, method = body ? "POST" : "GET") => {
+    const { token } = await (await fetch(`${base}/api/session`)).json();
+    const response = await fetch(base + path, { method, headers: { "X-Lunar-Session": token, "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+    return response.status === 204 ? null : response.json();
+  };
+  const { slug: project } = await api("/api/projects", { name: "Atlas" });
+  const card = async (prompt, column) => {
+    const { id } = await api("/api/cards", { project, prompt });
+    if (column !== "draft") await fetch(`${base}/api/cards/${id}/move`, { method: "POST", body: JSON.stringify({ project, column }) });
+    return id;
+  };
+  const column = async (id) => (await api(`/api/cards/${id}`)).column;
+  const runOf = (id) => api(`/api/cards/${id}/run`);
+  const viewOf = (run) => api(`/api/runs/${run}/interaction`);
+
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const row = (id, models) => ({ id, name: NAMES[id], install: { state: "installed" }, version: { state: "supported", floor: "0" }, auth: { state: "signed_in" }, models });
+  await context.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [
+    row("claude", { state: "listed", items: [{ value: "sonnet", displayName: "Sonnet", supportedEffortLevels: ["low", "high"] }] }),
+    row("codex"), row("opencode"),
+  ] } }));
+  await context.route("**/api/onboarding/runtimes/codex/models", (route) => route.fulfill({ json: { models: [{ id: "stand-in", name: "Stand-in", efforts: ["low"], defaultEffort: "low" }] } }));
+  await context.route("**/api/runtimes/opencode/signin", (route) => route.fulfill({ json: { signedIn: true, free: false, providers: [{ id: "stub", name: "Stub" }],
+    models: { groups: [{ provider: "stub", name: "Stub", models: [{ key: "stub/m", name: "M" }] }], more: [] } } }));
+  page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(base);
+
+  const settings = page.locator("dialog.settings[open]");
+  const launcher = page.locator("dialog.launcher");
+  const prompt = launcher.locator("#launch-prompt");
+  const conversation = page.locator(".conversation");
+  const banner = conversation.locator(".launch-banner");
+  const reading = conversation.locator(".reading");
+  const decision = conversation.locator(".decision");
+  const box = conversation.locator(".composer textarea");
+  const stop = conversation.locator(".stop-turn");
+  const state = conversation.locator(".state").first();
+  const railItem = (run) => page.locator(`.rail-item[data-run="${run}"]`);
+  const shows = (locator, ms = 45000) => locator.first().waitFor({ timeout: ms }).then(() => true, () => false);
+  // Also gives the composer time to read that nothing is pending any more: it
+  // names the request it last saw, and Lunar refuses one that has gone.
+  const idle = async () => {
+    const reached = await until(async () => (await state.getAttribute("data-state")) === "idle", 45000);
+    await page.waitForTimeout(1500);
+    return reached;
+  };
+  const overview = () => page.getByRole("link", { name: "Overview" }).click();
+
+  const addFolder = async (path) => {
+    writeFileSync(answer, path);
+    await page.getByRole("button", { name: "Settings" }).click();
+    await settings.getByRole("link", { name: "Folders" }).click();
+    await settings.getByRole("button", { name: "Add repo…" }).click();
+    const added = await shows(settings.getByText(path, { exact: true }));
+    await page.keyboard.press("Escape");
+    return added;
+  };
+  const chooseMode = async (name) => {
+    await page.getByRole("button", { name: "Settings" }).click();
+    await settings.getByRole("link", { name: "Folders" }).click();
+    await settings.getByRole("button", { name, exact: true }).click();
+    const chosen = await shows(settings.locator(`[data-focus='mode:${name.toLowerCase()}'][aria-pressed='true']`));
+    await page.keyboard.press("Escape");
+    return chosen;
+  };
+  // Starts a conversation from the board and returns its run.
+  const launch = async (id, runtime, folder, text) => {
+    await overview();
+    await page.locator(`.card-open[data-id="${id}"]`).click();
+    await page.locator("dialog.card-detail").getByRole("button", { name: (await column(id)) === "draft" ? "Refine" : "Start conversation", exact: true }).click();
+    await until(() => prompt.isEditable());
+    const blank = (await prompt.inputValue()) === "";
+    await until(async () => (await launcher.locator("#launch-runtime").inputValue()) !== "");
+    await launcher.locator("#launch-runtime").selectOption(runtime);
+    await launcher.locator("#launch-folder").selectOption({ label: await launcher.locator("#launch-folder option").filter({ hasText: folder }).textContent() });
+    await prompt.fill(text);
+    await until(() => launcher.getByRole("button", { name: "Start", exact: true }).isEnabled());
+    await launcher.getByRole("button", { name: "Start", exact: true }).click();
+    await conversation.waitFor();
+    const run = (await runOf(id)).id;
+    focus = run;
+    return { run, blank };
+  };
+  const say = async (text) => {
+    await box.fill(text);
+    await until(() => conversation.locator(".composer .send").isEnabled());
+    await box.press("Enter");
+  };
+  const turns = (runtime, text) => received.filter((t) => t.runtime === runtime && !t.afterTool && t.text.includes(text)).length;
+  const end = async (run) => {
+    await conversation.getByRole("button", { name: "End session" }).click();
+    await page.locator("dialog.end-confirm").getByRole("button", { name: "End session" }).click();
+    return until(async () => (await viewOf(run)).run.state === "ended", 15000);
+  };
+
+  step("Folder and mode");
+  const main = repo("my repo");
+  check("a folder is added in Settings", await addFolder(main));
+  check("the mode is chosen there", await chooseMode("YOLO") && await chooseMode("Auto"));
+
+  const columns = { claude: "draft", codex: "in_progress", opencode: "in_review" };
+  for (const id of ids) {
+    const name = NAMES[id];
+    const title = `Card for ${name}`;
+    const work = await card(title, columns[id]);
+    toolCommand = `bdd prime >/dev/null && bdd show ${work}`;
+
+    step(`${name}: launch`);
+    const first = `Look at ${id} -- "$HOME" \`x\`\n\tindented é漢\nTOOL`;
+    const { run, blank } = await launch(work, id, main, first);
+    check("the launcher starts blank", blank);
+    if (id !== "opencode") {
+      const trust = banner.getByRole("button", { name: "Trust", exact: true });
+      check("folder trust is asked, naming the folder", await shows(trust) && (await banner.textContent()).includes(`${name} needs your permission to open ${main}`));
+      check("nothing has been sent", turns(id, "Look at") === 0 && (await viewOf(run)).kickoff.state === "queued");
+      await restart();
+      await page.reload();
+      check("a restart keeps the launch waiting", await shows(trust) && (await runOf(work)).id === run && turns(id, "Look at") === 0);
+      await trust.click();
+    }
+    check("a tool permission is asked", await shows(decision.getByText(`bdd show ${work}`)), await banner.textContent());
+    // Claude Code's composer turns a pasted tab into four spaces.
+    check("the prompt arrived once, as typed", turns(id, id === "claude" ? first.replace("\t", "    ") : first) === 1, JSON.stringify(received.filter((t) => t.runtime === id).map((t) => t.text)));
+    check("with Lunar's context for the card", received.some((t) => t.runtime === id && t.body.includes(`You were started from Lunar on card ${work}`)));
+    check("the rail asks for attention", await until(async () => (await railItem(run).textContent()).includes("Needs attention")));
+    const choices = decision.locator(".decision-choices button");
+    console.log(`       offered: ${(await choices.allTextContents()).join(" | ")}`);
+    await choices.first().click();
+    check("allowing it runs the tool and the turn goes on", await shows(reading.getByText("The tool has answered.")) && await idle());
+    const result = (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "tool_result").map((e) => JSON.stringify(e.payload)).join("\n");
+    check("bdd in the worker finds the product card", result.includes(title), result);
+
+    step(`${name}: deny, then a question across a restart`);
+    await say("Once more TOOL");
+    check("a second permission is asked", await shows(choices));
+    await choices.last().click();
+    check("denying it is recorded", await until(async () => !(await viewOf(run)).request, 20000) && (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "tool_result" && JSON.stringify(e.payload).includes(title)).length === 1);
+    await idle();
+    await say("Now ASK");
+    check("the question shows", await shows(decision.getByText("Which color?")));
+    await decision.getByRole("radio", { name: "Blue" }).check();
+    const asked = (await viewOf(run)).request.id;
+    await restart();
+    await page.reload();
+    check("a restart keeps the run, its question and the draft answer", await shows(decision.getByText("Which color?"))
+      && (await runOf(work)).id === run && (await viewOf(run)).request?.id === asked && await decision.getByRole("radio", { name: "Blue" }).isChecked());
+    await decision.getByRole("radio", { name: "Large" }).check();
+    await decision.locator(".submit").click();
+    check("the answers are confirmed", await shows(reading.getByText("Answered question")) && await idle());
+    const resolved = (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "resolved").at(-1).payload;
+    check("as chosen", JSON.stringify(resolved.answers?.map((a) => a.selected)) === '[["Blue"],["Large"]]', JSON.stringify(resolved));
+
+    step(`${name}: queue and interrupt`);
+    await say("Go SLOW");
+    check("it works", await shows(stop) && await until(() => turns(id, "Go SLOW") === 1));
+    await say("Queued first");
+    await conversation.locator(".queued").getByText("Queued first").waitFor();
+    await box.press("Escape");
+    check("Escape takes the queued message back", await until(async () => (await box.inputValue()) === "Queued first") && (await viewOf(run)).queue.state === "cancelled" && await stop.isVisible());
+    await say("Queued after all");
+    await conversation.locator(".queued").getByText("Queued after all").waitFor();
+    await restart();
+    check("a restart keeps the queued message", (await viewOf(run)).queue.text === "Queued after all" && turns(id, "Queued after all") === 0);
+    await until(() => stop.isEnabled(), 15000);
+    await stop.click();
+    check("stopping the turn delivers it, once", await until(() => turns(id, "Queued after all") === 1, 45000) && await idle() && turns(id, "Queued after all") === 1, (await conversation.locator(".composer").textContent()));
+    check("in the same session", (await runOf(work)).id === run && (await viewOf(run)).run.state === "ready");
+
+    step(`${name}: end`);
+    check("the session ends", await end(run));
+    check("its pane and rail entry go", await until(async () => pane(run) === "(no pane)" && (await railItem(run).count()) === 0));
+    await overview();
+    await page.locator(`.card-open[data-id="${work}"]`).click();
+    await page.locator("dialog.card-detail .latest-run button").click();
+    check("the transcript reads back", await shows(reading.getByText("The tool has answered.")) && await shows(reading.getByText("Queued after all")) && await shows(reading.getByText("Answered question")));
+    check("read-only", (await box.count()) === 0 && await decision.count() === 0 && (await state.getAttribute("data-state")) === "ended");
+    check("the card has not moved", (await column(work)) === columns[id]);
+  }
+
+  for (const id of ids) {
+    step(`${NAMES[id]}: a session killed outside Lunar, beside another`);
+    const [gone, kept] = [await card("Killed card", "done"), await card("Kept card", "done")];
+    const other = await launch(kept, id, main, "Stay");
+    await until(async () => (await viewOf(other.run)).kickoff.state === "delivered", 45000);
+    const { run } = await launch(gone, id, main, "Last words here");
+    check("both are live", await shows(reading.getByText("Stand-in reply")) && (await api("/api/runs")).runs.length === 2);
+    tmux("kill-session", "-t", `=lunar-${run}`);
+    check("the conversation becomes read-only", await until(async () => (await state.getAttribute("data-state")) === "ended", 15000) && await until(async () => (await box.count()) === 0));
+    check("with its transcript", await reading.getByText("Last words here").first().isVisible());
+    check("only its rail entry goes", (await railItem(run).count()) === 0 && (await railItem(other.run).count()) === 1);
+    check("the other session is live", pane(other.run) !== "(no pane)" && (await viewOf(other.run)).run.state === "ready");
+    const again = await launch(gone, id, main, "A fresh start");
+    check("a fresh start is blank and new", again.blank && again.run !== run && await shows(reading.getByText("A fresh start"))
+      && (await reading.getByText("Last words here").count()) === 0);
+    check("neither card has moved", (await column(gone)) === "done" && (await column(kept)) === "done");
+    for (const r of [again.run, other.run]) await api(`/api/runs/${r}/end`, {});
+  }
+
+  if (ids.includes("codex")) {
+    step("A runtime that fails to start");
+    const id = await card("Failing card", "in_progress");
+    // With the folder trust Codex has saved there by now.
+    const config = readFileSync(join(codexHome, "config.toml"));
+    writeFileSync(join(codexHome, "config.toml"), "this is not toml\n");
+    const { run } = await launch(id, "codex", main, "Do not lose me");
+    const retry = banner.getByRole("button", { name: "Try again" });
+    check("the failure shows", await shows(retry));
+    check("with what Codex said", await shows(reading.getByText("It last printed:")) && /config\.toml/.test(await reading.textContent()), await reading.textContent());
+    writeFileSync(join(codexHome, "config.toml"), config);
+    await retry.click();
+    await until(() => prompt.isEditable());
+    check("the prompt is kept, unsent", (await prompt.inputValue()) === "Do not lose me" && turns("codex", "Do not lose me") === 0);
+    await launcher.getByRole("button", { name: "Start", exact: true }).click();
+    const sent = await until(() => turns("codex", "Do not lose me") === 1, 45000);
+    const next = await runOf(id);
+    focus = next.id;
+    check("trying again delivers it once, in a new run", sent && next.id !== run);
+    await api(`/api/runs/${next.id}/end`, {});
+    check("the card has not moved", (await column(id)) === "in_progress");
+  }
+
+  if (ids.includes("claude")) {
+    step("YOLO in a new folder");
+    const fresh = repo("fresh repo");
+    await overview();
+    await addFolder(fresh);
+    await chooseMode("YOLO");
+    const id = await card("YOLO card", "in_progress");
+    const { run } = await launch(id, "claude", fresh, "Only after consent");
+    const trust = banner.getByRole("button", { name: "Trust", exact: true });
+    const warning = banner.getByText("Bypass Permissions warning");
+    check("Lunar waits for the user", await shows(trust.or(warning)), pane(run));
+    if (await trust.isVisible()) {
+      check("folder trust still needs consent", (await banner.textContent()).includes(fresh));
+      await trust.click();
+    }
+    check("the bypass warning is left to the user", await shows(warning), pane(run));
+    check("and shows as needing attention", await until(async () => (await railItem(run).textContent()).includes("Needs attention")));
+    check("nothing is sent", turns("claude", "Only after consent") === 0 && (await viewOf(run)).kickoff.state === "queued");
+    check("the session can be ended", await end(run));
+    await banner.getByRole("button", { name: "Try again" }).click();
+    await until(() => prompt.isEditable());
+    check("the prompt is kept", (await prompt.inputValue()) === "Only after consent");
+  }
+
+  check("no page errors", errors.length === 0, errors.join("; "));
+} catch (error) {
+  check("harness", false, error.stack ?? String(error));
+  if (focus) console.log(pane(focus));
+  if (page && process.env.SMOKE_SHOTS) await page.screenshot({ path: join(process.env.SMOKE_SHOTS, "runtimes-failure.png") }).catch(() => {});
+} finally {
+  await browser?.close();
+  await lunar?.stop();
+  try { tmux("kill-server"); } catch { /* none left */ }
+  model.closeAllConnections();
+  model.close();
+  await until(() => processesNaming(work).length === 0, 5000);
+  for (const pid of processesNaming(work)) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
+  rmSync(work, { recursive: true, force: true, maxRetries: 5 });
+}
+finish();
