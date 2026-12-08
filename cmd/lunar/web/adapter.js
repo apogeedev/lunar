@@ -102,15 +102,43 @@ export async function loadEvents(run, query) {
   return (await (await session(path, { signal: AbortSignal.timeout(10000) })).json()).events;
 }
 
+const runPath = (run) => `/api/runs/${encodeURIComponent(run)}`;
+// Bounded, so that a lost answer is reported rather than waited for.
+const bounded = (options = {}) => ({ ...options, signal: AbortSignal.timeout(15000) });
+const jsonAs = (method, body) => bounded({ method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
 // A run's { run, trust, kickoff, queue, request, awaiting? }.
 export async function loadInteraction(run) {
-  return (await session(`/api/runs/${encodeURIComponent(run)}/interaction`, { signal: AbortSignal.timeout(10000) })).json();
+  return (await session(`${runPath(run)}/interaction`, bounded())).json();
+}
+
+// Fills the run's queue with { id, replaces, request, text }. Repeating an id
+// that was accepted changes nothing.
+export async function sendFollowUp(run, input) {
+  return (await session(`${runPath(run)}/queue`, jsonAs("PUT", input))).json();
+}
+
+// Withdraws a queued or unresolved input and resolves to it. Repeating the same
+// `op` resolves to it again; another one is refused.
+export async function cancelInput(run, input, op) {
+  const path = `${runPath(run)}/inputs/${encodeURIComponent(input)}?op=${encodeURIComponent(op)}`;
+  return (await session(path, bounded({ method: "DELETE" }))).json();
+}
+
+// Stops the turn in progress; `request` is the outstanding request seen, or "".
+// With `unlessQueued`, a waiting follow-up refuses it with the code "queued".
+export async function interruptRun(run, request, unlessQueued = false) {
+  return (await session(`${runPath(run)}/interrupt`, jsonAs("POST", { request, unlessQueued }))).json();
+}
+
+export async function endRun(run) {
+  await session(`${runPath(run)}/end`, bounded({ method: "POST" }));
 }
 
 // Answers the outstanding request of a run; resolving means it was written to
 // the runtime, not that the runtime accepted it. A runtime form can take a while.
 export async function respondRequest(run, request, answer) {
-  const path = `/api/runs/${encodeURIComponent(run)}/requests/${encodeURIComponent(request)}`;
+  const path = `${runPath(run)}/requests/${encodeURIComponent(request)}`;
   return (await session(path, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(answer),
     signal: AbortSignal.timeout(60000),

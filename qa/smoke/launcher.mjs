@@ -558,6 +558,8 @@ try {
   await conversation.waitFor();
   check("the refusal is explained", await until(async () => (await banner.textContent()).includes("can’t receive this prompt unchanged")));
   check("nothing is sent", sent(refused) === 0);
+  await conversation.locator('[data-slot="kickoff"] .dismiss').click();
+  check("dismissing it clears the banner", await until(async () => !(await banner.isVisible())));
   await endRun(modeCard);
   await launcherFor(modeCard, "Refine");
   check("the refused prompt is still there", (await value("#launch-prompt")) === refused);

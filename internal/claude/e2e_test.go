@@ -274,7 +274,7 @@ func (e *e2e) send(text string) {
 	e.sent++
 	id := fmt.Sprintf("m%d", e.sent)
 	var replaces string
-	if v, _ := e.c.View(context.Background(), e.run.ID); v.Queue != nil {
+	if v, _ := e.c.View(context.Background(), e.run.ID); v.Queue != nil && v.Queue.State == runs.Queued {
 		replaces = v.Queue.ID
 	}
 	if err := e.c.Send(context.Background(), e.run.ID, launch.Input{ID: id, Replaces: replaces, Text: text}); err != nil {

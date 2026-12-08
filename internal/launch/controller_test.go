@@ -508,15 +508,13 @@ func TestMessagesArriveAsTyped(t *testing.T) {
 		strings.Repeat("a long folded paste line\n", 4000) + "end;",
 		"--help",
 	}
-	last := ""
 	for i, text := range want {
 		f.idle(run.ID)
 		id := fmt.Sprint("m", i)
-		if err := f.c.Send(ctx, run.ID, Input{ID: id, Replaces: last, Text: text}); err != nil {
+		if err := f.c.Send(ctx, run.ID, Input{ID: id, Text: text}); err != nil {
 			t.Fatal(err)
 		}
 		f.until(run.ID, "delivered "+id, func(v View) bool { return v.Queue.ID == id && v.Queue.State == runs.Delivered })
-		last = id
 	}
 	if got := f.pastes()[1:]; !slices.Equal(got, want) {
 		t.Fatalf("pastes differ: %d of %d", len(got), len(want))
@@ -546,13 +544,34 @@ func TestQueue(t *testing.T) {
 	if err := send("b", "a"); err != nil {
 		t.Fatal(err)
 	}
-	if in, err := f.c.Cancel(ctx, run.ID, "b"); err != nil || in.Text != "text b" {
+	if in, err := f.c.Cancel(ctx, run.ID, "b", "op"); err != nil || in.Text != "text b" {
 		t.Fatalf("cancel = %+v, %v", in, err)
 	}
-	if _, err := f.c.Cancel(ctx, run.ID, "a"); !errors.Is(err, runs.ErrConflict) {
+	if _, err := f.c.Cancel(ctx, run.ID, "a", "op"); !errors.Is(err, runs.ErrConflict) {
 		t.Fatalf("cancel of a replaced item: %v", err)
 	}
-	if err := f.c.Interrupt(ctx, run.ID, ""); err != nil {
+	// A second withdrawal cannot take the same text, while the first can ask
+	// again, even once the slot holds something else.
+	if _, err := f.c.Cancel(ctx, run.ID, "b", "other"); !errors.Is(err, runs.ErrConflict) {
+		t.Fatalf("second withdrawal: %v", err)
+	}
+	if err := send("x", ""); err != nil {
+		t.Fatal(err)
+	}
+	if in, err := f.c.Cancel(ctx, run.ID, "b", "op"); err != nil || in.Text != "text b" {
+		t.Fatalf("repeated cancel = %+v, %v", in, err)
+	}
+	// Queued after the caller last looked: the turn goes on, and the item stays.
+	if err := f.c.InterruptUnlessQueued(ctx, run.ID, ""); !errors.Is(err, ErrQueued) {
+		t.Fatalf("interrupt over a queued item: %v", err)
+	}
+	if got := f.view(run.ID).Queue.State; got != runs.Queued || f.activity(run.ID) == runs.ActivityIdle {
+		t.Fatalf("after a refused interrupt: %s, %s", got, f.activity(run.ID))
+	}
+	if _, err := f.c.Cancel(ctx, run.ID, "x", "op"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.InterruptUnlessQueued(ctx, run.ID, ""); err != nil {
 		t.Fatal(err)
 	}
 	f.until(run.ID, "idle", func(View) bool { return f.activity(run.ID) == runs.ActivityIdle })
@@ -569,7 +588,7 @@ func TestQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.until(run.ID, "delivered c", func(v View) bool { return v.Queue.State == runs.Delivered })
-	if err := send("d", "c"); err != nil {
+	if err := send("d", ""); err != nil {
 		t.Fatal(err)
 	}
 	f.settle()
@@ -585,7 +604,7 @@ func TestQueue(t *testing.T) {
 	}
 
 	// A queued item stays with its run.
-	if err := send("e", "d"); err != nil {
+	if err := send("e", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.c.End(ctx, run.ID); err != nil {
@@ -990,13 +1009,13 @@ func TestLateAcknowledgmentDoesNotDeliverAnotherSend(t *testing.T) {
 	}
 	send("a", "")
 	f.until(run.ID, "gave up on a", queued(runs.Unknown))
-	if _, err := f.c.Cancel(ctx, run.ID, "a"); err != nil {
+	if _, err := f.c.Cancel(ctx, run.ID, "a", "op"); err != nil {
 		t.Fatal(err)
 	}
 	f.ack = time.Minute
 	f.restart()
 	f.idle(run.ID)
-	send("b", "a")
+	send("b", "")
 	f.until(run.ID, "sent b", queued(runs.Sending))
 	acknowledge("late", "again")
 	f.settle()
@@ -1007,6 +1026,62 @@ func TestLateAcknowledgmentDoesNotDeliverAnotherSend(t *testing.T) {
 	}
 	acknowledge("own", "again")
 	f.until(run.ID, "delivered b", queued(runs.Delivered))
+}
+
+// A replacement that arrives after its original has left the queue is refused,
+// so that an edit never sends the same follow-up a second time.
+func TestLateReplacementIsNotSent(t *testing.T) {
+	for _, outcome := range []runs.Delivery{runs.Unknown, runs.Delivered} {
+		t.Run(string(outcome), func(t *testing.T) {
+			f := newFixture(t, "noack")
+			ctx := context.Background()
+			f.ack = 300 * time.Millisecond
+			if outcome == runs.Delivered {
+				f.ack = time.Minute
+			}
+			f.restart()
+			run := f.launch()
+			acknowledge := func(key, text string) {
+				appendLine(filepath.Join(f.adapter.dir, "record"), fakeRecord{Key: key, Kind: "message",
+					Payload: json.RawMessage(`{"id":"` + key + `","role":"user"}`), Accepts: text})
+			}
+			f.until(run.ID, "sent", func(v View) bool { return v.Kickoff.State != runs.Queued })
+			acknowledge("kickoff", f.view(run.ID).Kickoff.Wire)
+			f.until(run.ID, "delivered", delivered)
+
+			original := Input{ID: "a", Text: "again"}
+			if err := f.c.Send(ctx, run.ID, original); err != nil {
+				t.Fatal(err)
+			}
+			f.idle(run.ID)
+			queued := func(state runs.Delivery) func(View) bool {
+				return func(v View) bool { return v.Queue != nil && v.Queue.State == state }
+			}
+			if outcome == runs.Delivered {
+				f.until(run.ID, "sent a", queued(runs.Sending))
+				acknowledge("a", "again")
+			}
+			f.until(run.ID, string(outcome), queued(outcome))
+			sent := len(f.pastes())
+
+			err := f.c.Send(ctx, run.ID, Input{ID: "b", Replaces: "a", Text: "again"})
+			if !errors.Is(err, runs.ErrConflict) {
+				t.Fatalf("late replacement = %v, want conflict", err)
+			}
+			// The original's own request is still safe to repeat.
+			if err := f.c.Send(ctx, run.ID, original); err != nil {
+				t.Fatal(err)
+			}
+			f.idle(run.ID)
+			f.settle()
+			if v := f.view(run.ID); v.Queue.ID != "a" || v.Queue.State != outcome {
+				t.Fatalf("queue = %+v", v.Queue)
+			}
+			if got := f.pastes(); len(got) != sent {
+				t.Fatalf("sent again: %q", got)
+			}
+		})
+	}
 }
 
 // Requests that race past the first look for their key are still compared with
@@ -1120,11 +1195,11 @@ func TestDismissedSendNeedsAFreshIdle(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.until(run.ID, "gave up on a", func(v View) bool { return v.Queue.State == runs.Unknown })
-	if _, err := f.c.Cancel(ctx, run.ID, "a"); err != nil {
+	if _, err := f.c.Cancel(ctx, run.ID, "a", "op"); err != nil {
 		t.Fatal(err)
 	}
 	f.restart()
-	if err := f.c.Send(ctx, run.ID, Input{ID: "b", Replaces: "a", Text: "second"}); err != nil {
+	if err := f.c.Send(ctx, run.ID, Input{ID: "b", Text: "second"}); err != nil {
 		t.Fatal(err)
 	}
 	f.settle()
@@ -1575,10 +1650,9 @@ func TestTrimmedReceipts(t *testing.T) {
 	acknowledge("kickoff", strings.TrimSpace(kickoff))
 	f.idle(run.ID)
 	f.until(run.ID, "delivered", delivered)
-	previous := ""
 	for i, text := range []string{" repeat ", "repeat\n", "repeat"} {
 		id := strconv.Itoa(i)
-		if err := f.c.Send(context.Background(), run.ID, Input{ID: id, Replaces: previous, Text: text}); err != nil {
+		if err := f.c.Send(context.Background(), run.ID, Input{ID: id, Text: text}); err != nil {
 			t.Fatal(err)
 		}
 		f.until(run.ID, "sending "+id, func(v View) bool { return v.Queue.ID == id && v.Queue.State == runs.Sending })
@@ -1586,11 +1660,10 @@ func TestTrimmedReceipts(t *testing.T) {
 		acknowledge(id, "repeat")
 		f.idle(run.ID)
 		f.until(run.ID, "delivered "+id, func(v View) bool { return v.Queue.State == runs.Delivered })
-		previous = id
 	}
 	// Whatever lost white space at either end is noted, once, as written.
 	indented := "  one\n    two\n"
-	if err := f.c.Send(context.Background(), run.ID, Input{ID: "indented", Replaces: previous, Text: indented}); err != nil {
+	if err := f.c.Send(context.Background(), run.ID, Input{ID: "indented", Text: indented}); err != nil {
 		t.Fatal(err)
 	}
 	f.until(run.ID, "sending indented", func(v View) bool { return v.Queue.ID == "indented" && v.Queue.State == runs.Sending })

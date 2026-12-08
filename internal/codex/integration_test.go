@@ -179,12 +179,13 @@ func (s *session) send(text string) {
 	}
 }
 
+// queued is the ID of the message still waiting, which a send replaces.
 func (s *session) queued() string {
 	v, err := s.c.View(s.ctx, s.run.ID)
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	if v.Queue == nil {
+	if v.Queue == nil || v.Queue.State != runs.Queued {
 		return ""
 	}
 	return v.Queue.ID

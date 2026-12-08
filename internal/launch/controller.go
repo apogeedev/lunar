@@ -23,6 +23,8 @@ var (
 	// ErrStale means the caller acted on a request or dialog that is no longer
 	// the current one.
 	ErrStale = errors.New("request is no longer current")
+	// ErrQueued means a follow-up is waiting, so the turn was not interrupted.
+	ErrQueued = errors.New("a follow-up is queued")
 	// ErrUnconfirmed means something may have been written without effect.
 	ErrUnconfirmed = errors.New("delivery is unconfirmed")
 	// ErrModeChanged means the permission mode is no longer the one the caller
@@ -786,10 +788,11 @@ func (c *Controller) Send(ctx context.Context, runID string, in Input) error {
 	return nil
 }
 
-// Cancel withdraws a queued or unresolved input and returns it.
-func (c *Controller) Cancel(ctx context.Context, runID, inputID string) (runs.Input, error) {
+// Cancel withdraws a queued or unresolved input and returns it. op identifies
+// the withdrawal across retries.
+func (c *Controller) Cancel(ctx context.Context, runID, inputID, op string) (runs.Input, error) {
 	defer c.lock(runID)()
-	return c.runs.CancelInput(ctx, runID, inputID)
+	return c.runs.CancelInput(ctx, runID, inputID, op)
 }
 
 // Interrupt stops the turn in progress. requestID is the outstanding request the
@@ -798,6 +801,26 @@ func (c *Controller) Cancel(ctx context.Context, runID, inputID string) (runs.In
 // refresh. A selector is interrupted only for its verified request, and once.
 func (c *Controller) Interrupt(ctx context.Context, runID, requestID string) error {
 	defer c.lock(runID)()
+	return c.stopTurn(ctx, runID, requestID)
+}
+
+// InterruptUnlessQueued is Interrupt for a caller that means to take back a
+// queued follow-up first: if one is waiting it is ErrQueued and the turn goes
+// on. No follow-up can be queued between that check and the interrupt.
+func (c *Controller) InterruptUnlessQueued(ctx context.Context, runID, requestID string) error {
+	defer c.lock(runID)()
+	in, err := c.runs.Input(ctx, runID, runs.Queue)
+	if err != nil {
+		return err
+	}
+	if in != nil && in.State == runs.Queued {
+		return ErrQueued
+	}
+	return c.stopTurn(ctx, runID, requestID)
+}
+
+// stopTurn is Interrupt on a run whose lock is held.
+func (c *Controller) stopTurn(ctx context.Context, runID, requestID string) error {
 	ctx = context.WithoutCancel(ctx)
 	turn, err := c.runs.Turn(ctx, runID)
 	if err != nil {

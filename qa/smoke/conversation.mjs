@@ -132,7 +132,8 @@ try {
   seed("append", one, [["message", { id: "f", delta: "See [the docs](https://example.com/docs).", partial: true }]]);
   const link = view.getByRole("link", { name: "the docs" });
   await link.waitFor();
-  await reading.evaluate((n) => { n.scrollTop -= 100; });
+  // Far enough to stop following, near enough that focusing does not scroll.
+  await reading.evaluate((n) => { n.scrollTop -= 40; });
   await link.focus();
   const held = await reading.evaluate((n) => n.scrollTop);
   seed("append", one, [["message", { id: "f", delta: " More text.", partial: true }]]);

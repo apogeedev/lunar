@@ -2,6 +2,7 @@
 // that replaces the board. The same reader shows a live run and an ended one.
 // All recorded text goes through textContent.
 import { decideTrust, loadCard, loadEvents, loadInteraction, loadLatestRun, loadRuns } from "./adapter.js";
+import { composer } from "./composer.js";
 import { HEADINGS, confirmedAnswers, resolvedHeading, unconfirmed } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
 import { blocks, diffLines, elapsed, looksLikeDiff, markdown, toolInput, transcript } from "./transcript.js";
@@ -381,7 +382,8 @@ function launchBanner(card, shownRun, changed) {
         ...buttons,
       ];
     }
-    if (!kickoff || delivered) return null;
+    // A withdrawn prompt was dismissed or moved to the composer.
+    if (!kickoff || delivered || kickoff.state === "cancelled") return null;
     const text = (key, title, detail) => [key, el("div", { class: "launch-text" }, el("strong", {}, title), el("p", {}, detail))];
     if (run.state === "ended") {
       // Its last records may still be on their way.
@@ -477,22 +479,59 @@ function conversation(card, run) {
   );
   document.body.insertBefore(root, document.getElementById("toast"));
 
+  let composing = null; // the composer, once the run is known
+
+  // A live run gets a composer; an ended one only shows what was not delivered.
+  function compose() {
+    const { run, ended } = current;
+    if (!run) return;
+    // A run newer than the live list can look ended until the next read of it.
+    if (!ended && composing?.over) {
+      composing.close();
+      composing.root.remove();
+      composing = null;
+    }
+    if (!composing) {
+      composing = composer(run, {
+        activity: () => activity(current.run),
+        ended: () => pollRuns(),
+      });
+      root.append(composing.root);
+      if (!ended) root.querySelector("header").append(composing.end);
+    }
+    if (ended) composing.finish();
+    else composing.update(run);
+  }
+
   details.addEventListener("click", () => showDetails(card));
   hide.addEventListener("click", () => keepingPlace(() => {
     const on = root.classList.toggle("tools-hidden");
     hide.setAttribute("aria-pressed", String(on));
   }));
   const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
+  let lastTop = 0;
+  const toEnd = () => {
+    scroller.scrollTop = scroller.scrollHeight;
+    lastTop = scroller.scrollTop;
+  };
+  // The banner or composer can resize the transcript before the event of an
+  // earlier scroll arrives, so only moving up stops following.
   scroller.addEventListener("scroll", () => {
-    follow = atBottom();
+    if (atBottom()) follow = true;
+    else if (scroller.scrollTop < lastTop) follow = false;
+    lastTop = scroller.scrollTop;
     jump.hidden = follow;
   });
   jump.addEventListener("click", () => {
     follow = true;
-    scroller.scrollTop = scroller.scrollHeight;
+    toEnd();
     jump.hidden = true;
     scroller.focus({ preventScroll: true });
   });
+
+  // The composer below grows and shrinks; a reader at the end stays there.
+  const resized = new ResizeObserver(() => { if (follow) toEnd(); });
+  resized.observe(scroller);
 
   // Runs a change, then follows the end or keeps put the first visible row that
   // is still shown afterwards: a merge or Hide tool calls can take the first away.
@@ -503,7 +542,7 @@ function conversation(card, run) {
       .map((node) => ({ node, box: node.getBoundingClientRect() }))
       .filter(({ box }) => box.bottom > top);
     change();
-    if (follow) scroller.scrollTop = scroller.scrollHeight;
+    if (follow) toEnd();
     else {
       const anchor = held.find(({ node }) => node.isConnected && node.checkVisibility());
       if (anchor) scroller.scrollTop += anchor.node.getBoundingClientRect().top - anchor.box.top;
@@ -701,6 +740,7 @@ function conversation(card, run) {
     paintChip(state, ended ? "ended" : activity(run));
     const wasEnded = root.classList.contains("ended");
     root.classList.toggle("ended", ended);
+    compose();
     decide();
     if (ended !== wasEnded && loaded) draw();
     tick();
@@ -768,6 +808,8 @@ function conversation(card, run) {
     clearTimeout(timer);
     clearInterval(clock);
     banner.close();
+    composing?.close();
+    resized.disconnect();
     deciding?.close();
     root.remove();
     document.title = "Overview · Lunar";
