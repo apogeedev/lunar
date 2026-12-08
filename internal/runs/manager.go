@@ -304,13 +304,13 @@ func (m *Manager) observe(ctx context.Context, run Run, list func(string) ([]pan
 	return gone, Pane{}
 }
 
-// lastWords records what a worker printed before it failed to start, which is
+// lastWords records what a worker printed if it exited before it was ready, which is
 // where a runtime says why. It is best effort.
 func (m *Manager) lastWords(ctx context.Context, run Run, pane Pane) {
 	if run.State == Ready {
 		return
 	}
-	if said := m.tmux.lastLines(ctx, run.Socket, pane); said != "" {
+	if said := m.tmux.lastLines(ctx, run.Socket, run.ID, pane); said != "" {
 		payload, err := json.Marshal(map[string]string{"text": "The runtime stopped before it was ready. It last printed:\n\n" + said})
 		if err == nil {
 			_, _, _ = m.store.appendEvent(ctx, run.ID, "lunar:last-words", "notice", payload)

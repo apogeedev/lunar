@@ -301,7 +301,7 @@ func compact(v any) string {
 }
 
 func TestE2EConversation(t *testing.T) {
-	prompt := "-first \"line\" $HOME `x`\n\tindented é漢\n\n/not a command"
+	prompt := "-first \"line\" $HOME `x`\n    indented é漢\n\n/not a command"
 	e := startE2E(t, prompt)
 	e.trust()
 	e.until("kicked off", func(v launch.View) bool { return v.Kickoff.State == runs.Delivered })
@@ -409,7 +409,7 @@ func TestE2EConversation(t *testing.T) {
 			said = append(said, p["text"].(string))
 		}
 	}
-	if len(said) != 12 || said[0] != strings.ReplaceAll(prompt, "\t", "    ") {
+	if len(said) != 12 || said[0] != prompt {
 		t.Fatalf("user messages: %d %q", len(said), said)
 	}
 	if n := len(e.events(runs.EventRequest)); n < 6 {
@@ -449,27 +449,34 @@ func TestE2ETypedMarkup(t *testing.T) {
 
 func TestE2ELiteralPasteMarkupIsRetained(t *testing.T) {
 	for _, tag := range []string{"pasted_content", "PASTED_CONTENT", "Pasted_Content"} {
-		t.Run(tag, func(t *testing.T) { testE2ELiteralPasteMarkupIsRetained(t, tag) })
+		t.Run(tag, func(t *testing.T) {
+			testE2EInputIsRetained(t, "Context:\n<"+tag+" id=\"literal\">\nscen:one\n</"+tag+" id=\"literal\">\nEnd.", "unsupported_input")
+		})
 	}
 }
 
-func testE2ELiteralPasteMarkupIsRetained(t *testing.T, tag string) {
-	prompt := "Context:\n<" + tag + " id=\"literal\">\nscen:one\n</" + tag + " id=\"literal\">\nEnd."
+func TestE2ETabsAreRetained(t *testing.T) {
+	testE2EInputIsRetained(t, "all:\n\tgo build", "unsupported_tabs")
+}
+
+func testE2EInputIsRetained(t *testing.T, prompt, code string) {
 	e := startE2E(t, prompt)
 	e.trust()
 	ctx := context.Background()
 	var sendErr error
+	var v launch.View
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
 		if err := e.m.Reconcile(ctx); err != nil {
 			t.Fatal(err)
 		}
 		sendErr = e.c.Tick(ctx)
-		v, err := e.c.View(ctx, e.run.ID)
+		var err error
+		v, err = e.c.View(ctx, e.run.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if v.Kickoff.State == runs.Failed {
-			if !errors.Is(sendErr, launch.ErrUnsupportedInput) || v.Kickoff.Text != prompt || v.Kickoff.Error != "unsupported_input" {
+			if !errors.Is(sendErr, launch.ErrUnsupportedInput) || v.Kickoff.Text != prompt || v.Kickoff.Error != code {
 				t.Fatalf("error %v, kickoff %+v", sendErr, v.Kickoff)
 			}
 			break
@@ -494,6 +501,11 @@ func testE2ELiteralPasteMarkupIsRetained(t *testing.T, tag string) {
 	if err != nil || parseScreen(frame).kind != composerScreen || strings.TrimSpace(parseScreen(frame).text) != "" {
 		t.Fatalf("composer after failed input: %v\n%s", err, frame)
 	}
+	// Once dismissed it holds up nothing.
+	if _, err := e.c.Cancel(ctx, e.run.ID, v.Kickoff.ID, "dismiss"); err != nil {
+		t.Fatal(err)
+	}
+	e.send("sent instead")
 }
 
 func TestE2EPlan(t *testing.T) {

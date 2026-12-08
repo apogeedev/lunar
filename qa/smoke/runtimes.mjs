@@ -320,7 +320,7 @@ try {
     toolCommand = `bdd prime >/dev/null && bdd show ${work}`;
 
     step(`${name}: launch`);
-    const first = `Look at ${id} -- "$HOME" \`x\`\n\tindented é漢\nTOOL`;
+    const first = `Look at ${id} -- "$HOME" \`x\`\n${id === "claude" ? "    " : "\t"}indented é漢\nTOOL`;
     const { run, blank } = await launch(work, id, main, first);
     check("the launcher starts blank", blank);
     if (id !== "opencode") {
@@ -333,8 +333,7 @@ try {
       await trust.click();
     }
     check("a tool permission is asked", await shows(decision.getByText(`bdd show ${work}`)), await banner.textContent());
-    // Claude Code's composer turns a pasted tab into four spaces.
-    check("the prompt arrived once, as typed", turns(id, id === "claude" ? first.replace("\t", "    ") : first) === 1, JSON.stringify(received.filter((t) => t.runtime === id).map((t) => t.text)));
+    check("the prompt arrived once, as typed", turns(id, first) === 1, JSON.stringify(received.filter((t) => t.runtime === id).map((t) => t.text)));
     check("with Lunar's context for the card", received.some((t) => t.runtime === id && t.body.includes(`You were started from Lunar on card ${work}`)));
     check("the rail asks for attention", await until(async () => (await railItem(run).textContent()).includes("Needs attention")));
     const choices = decision.locator(".decision-choices button");
@@ -363,6 +362,23 @@ try {
     check("the answers are confirmed", await shows(reading.getByText("Answered question")) && await idle());
     const resolved = (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "resolved").at(-1).payload;
     check("as chosen", JSON.stringify(resolved.answers?.map((a) => a.selected)) === '[["Blue"],["Large"]]', JSON.stringify(resolved));
+
+    step(`${name}: a message with tabs`);
+    const tabbed = "all:\n\tgo build\tnow";
+    if (id === "claude") {
+      // Its composer would turn them into spaces.
+      const before = received.length;
+      await say(tabbed);
+      const refused = conversation.locator('[data-slot="queue"]');
+      check("is refused, saying why", await shows(refused.getByText("would turn its tabs into spaces")));
+      check("with nothing sent", received.length === before && (await viewOf(run)).queue.state === "failed");
+      await refused.getByRole("button", { name: "Move to composer" }).click();
+      check("and its text kept as typed", await until(async () => (await box.inputValue()) === tabbed));
+      await box.fill("");
+    } else {
+      await say(tabbed);
+      check("reaches the model unchanged, once", await until(() => turns(id, tabbed) === 1, 45000) && await idle() && turns(id, tabbed) === 1);
+    }
 
     step(`${name}: queue and interrupt`);
     await say("Go SLOW");

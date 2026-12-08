@@ -205,6 +205,10 @@ func (a *Adapter) Submit(ctx context.Context, run runs.Run, term launch.Terminal
 	if hasLiteralPasteTag(text) {
 		return fmt.Errorf("Claude Code escapes literal pasted_content markup: %w", launch.ErrUnsupportedInput)
 	}
+	// Its composer turns every pasted tab into four spaces, folded or not.
+	if strings.Contains(text, "\t") {
+		return fmt.Errorf("Claude Code: %w", launch.ErrUnsupportedTabs)
+	}
 	paste := typed(text)
 	// A folded paste, or this very text, would pass for the new one.
 	if strings.Contains(before.text, "[Pasted text #") || holds(before.text, paste) {

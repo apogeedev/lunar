@@ -120,8 +120,9 @@ func (t tmux) spawn(ctx context.Context, socket, runID, cwd string, env, argv []
 		args = append(args, argument(v))
 	}
 	args = append(args, ";", "set-option", "-t", "="+name+":", marker, runID,
-		// What a failed worker printed stays to be read; see lastWords.
-		";", "set-option", "-p", "-t", "="+name+":", "remain-on-exit", "failed")
+		// What a worker printed stays to be read, however it exits; see
+		// lastWords. The gate undoes this for a pane that runs no worker.
+		";", "set-option", "-p", "-t", "="+name+":", "remain-on-exit", "on")
 	stdout, stderr, err := t.command(ctx, socket, args...)
 	if err != nil {
 		return Pane{}, fmt.Errorf("start tmux session: %v: %s", err, stderr)
@@ -166,9 +167,20 @@ func (t tmux) kill(ctx context.Context, socket, runID string, p Pane) error {
 	return nil
 }
 
-// lastLines returns the end of what a dead pane printed.
-func (t tmux) lastLines(ctx context.Context, socket string, p Pane) string {
-	out, _, err := t.command(ctx, socket, "capture-pane", "-p", "-J", "-S", "-200", "-t", p.PaneID)
+// lastLines returns the end of what runID's dead pane printed. The server checks
+// and captures in one step, so the output of a process respawned there is not
+// read. tmux forgets the PID of a dead pane, so a replacement that has died too
+// is told by its command: only the run's own names the run, in its claim path.
+func (t tmux) lastLines(ctx context.Context, socket, runID string, p Pane) string {
+	own := all([]string{
+		equals(marker, runID),
+		equals("pid", strconv.Itoa(p.ServerPID)),
+		equals("session_id", p.SessionID),
+		equals("pane_id", p.PaneID),
+		equals("pane_dead", "1"),
+		"#{m:*/" + runID + "*,#{pane_start_command}}",
+	})
+	out, _, err := t.command(ctx, socket, "if-shell", "-F", "-t", p.PaneID, own, "capture-pane -p -J -S -200 -t "+p.PaneID)
 	if err != nil {
 		return ""
 	}

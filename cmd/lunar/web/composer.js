@@ -246,17 +246,18 @@ export function composer(first, { activity, ended }) {
   function slot(kind, item) {
     if (!item || item.state === "delivered" || item.state === "cancelled") return null;
     const name = kind === "kickoff" ? "Your first message" : "Queued message";
+    const refused = item.error === "unsupported_tabs" ? "Not delivered · the runtime would turn its tabs into spaces; replace them to send it" : "Not delivered";
     let status;
     const actions = [];
     if (over) {
-      status = item.state === "queued" || item.state === "failed" ? "Not delivered" : "Delivery unconfirmed";
+      status = item.state === "failed" ? refused : item.state === "queued" ? "Not delivered" : "Delivery unconfirmed";
     } else if (item.state === "queued") {
       status = kind === "kickoff" ? "Sends when the agent is ready" : "Sends when the agent is idle";
       if (kind === "queue") actions.push(button("Cancel and edit", { class: "withdraw" }, () => withdraw(item.id, true)));
     } else if (item.state === "sending") {
       status = "Sending · waiting for the agent to confirm";
     } else {
-      status = item.state === "failed" ? "Not delivered"
+      status = item.state === "failed" ? refused
         : "Delivery unconfirmed · it may have reached the agent, and Lunar won’t send it again";
       actions.push(
         button("Move to composer", { class: "withdraw" }, () => withdraw(item.id, true)),

@@ -404,7 +404,7 @@ function launchBanner(card, shownRun, changed) {
     // The runtime would have changed the text, so none of it was written.
     if (kickoff.state === "failed") {
       return text("rejected", `${runtime} can’t receive this prompt unchanged`,
-        "It was not sent. Your prompt is saved; edit it and start again after this session ends.");
+        `${kickoff.error === "unsupported_tabs" ? "It would turn the tabs in it into spaces. " : ""}It was not sent. Your prompt is saved; edit it and start again after this session ends.`);
     }
     if (kickoff.state === "unknown") {
       return text("unknown", `Couldn’t confirm that ${runtime} received your prompt`,

@@ -88,6 +88,8 @@ If a runtime stops at a screen Lunar has no control for, or takes long to start,
 the conversation says so and how to open its terminal. One that fails to start
 leaves what it printed in the transcript. Either way your prompt stays in the
 card's launcher until the runtime has received it.
+Claude Code turns tabs in a message into spaces, so Lunar does not send it one
+that has any: the text is kept, with the reason, for you to edit.
 A card stays held while its agent process is still running, even without its
 tmux pane. Ending the run stops the process, forcibly if it must.
 

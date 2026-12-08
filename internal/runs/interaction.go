@@ -340,8 +340,9 @@ func (m *Manager) ClaimInput(ctx context.Context, runID, id string) (bool, error
 	return true, nil
 }
 
-// SettleInput records the outcome of a claimed input. Queued returns one that
-// was certainly not written, whose send is then forgotten.
+// SettleInput records the outcome of a claimed input. Queued and
+// Failed are for one that was certainly not written, whose send is then
+// forgotten: no turn will come of it for the next input to wait for.
 func (m *Manager) SettleInput(ctx context.Context, runID, id string, state Delivery, reason string) error {
 	tx, err := m.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -356,7 +357,7 @@ func (m *Manager) SettleInput(ctx context.Context, runID, id string, state Deliv
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return err
 	}
-	if state == Queued {
+	if state == Queued || state == Failed {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM sends WHERE run_id = ? AND input_id = ?`, runID, id); err != nil {
 			return fmt.Errorf("settle input: %w", err)
 		}

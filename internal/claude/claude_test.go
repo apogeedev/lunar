@@ -589,6 +589,20 @@ func TestLiteralPasteMarkupFailsBeforeWriting(t *testing.T) {
 	}
 }
 
+func TestTabsFailBeforeWriting(t *testing.T) {
+	for _, text := range []string{"all:\n\tgo build", strings.Repeat("a long folded paste ", 100) + "\t"} {
+		r := newRig(t)
+		p := &pane{frame: composer("", "x")}
+		err := r.a.Submit(context.Background(), r.run, p, text)
+		if !errors.Is(err, launch.ErrUnsupportedTabs) || !errors.Is(err, launch.ErrUnsupportedInput) || len(p.got) != 0 {
+			t.Fatalf("err %v, writes %q", err, p.got)
+		}
+		if sent := r.a.lastNote(r.run, "sent"); sent != "" {
+			t.Fatalf("unexpected send note %q", sent)
+		}
+	}
+}
+
 func review(answer string) string {
 	return rule + "\n←  ☒ Fruit  ✔ Submit  →\n\nReview your answers\n\n ● Which?\n   → " + answer +
 		"\n\n❯ 1. Submit answers\n  2. Cancel\n"

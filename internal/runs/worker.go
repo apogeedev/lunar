@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,26 +20,38 @@ import (
 // Lunar, fencing the run so that a session tmux creates late runs nothing.
 
 // gate is the shell script a pane runs, with the claim path, the run's
-// directory and then the worker's command as its arguments. exec keeps the
+// directory, the tmux executable and then the worker's command as its arguments. exec keeps the
 // recorded PID. It enters the directory itself, before claiming, because tmux
-// starts a pane elsewhere without complaint when it cannot. Giving up exits with
-// 0: the pane of a failed command is kept, and nobody would remove that of a run
-// already given up.
-const gate = `cd -P -- "$2" || exit 0
+// starts a pane elsewhere without complaint when it cannot. Dead panes are kept,
+// and nobody would remove that of a run already given up, so giving up first lets
+// tmux close the pane.
+const gate = `lunar_quit() {
+	"$1" set-option -p -t "$TMUX_PANE" remain-on-exit off
+	exit 0
+}
+cd -P -- "$2" || lunar_quit "$3"
 lunar_started=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$) &&
 printf '%s\n%s\n' $$ "$lunar_started" >"$1.$$" &&
 /bin/ln "$1.$$" "$1" 2>/dev/null
 lunar_status=$?
 /bin/rm -f "$1.$$"
-[ $lunar_status -eq 0 ] || exit 0
-shift 2
+[ $lunar_status -eq 0 ] || lunar_quit "$3"
+shift 3
 exec "$@"`
 
 const fenced = "fenced\n"
 
 // launch starts run's command in its session, behind the gate.
 func (m *Manager) launch(ctx context.Context, run Run, command Command) (Pane, error) {
-	argv := append([]string{"/bin/sh", "-c", gate, "lunar", filepath.Join(m.claims, run.ID), run.Cwd}, command.Argv...)
+	bin, err := exec.LookPath(m.tmux.bin)
+	if err == nil {
+		// The pane has another directory and may have another PATH.
+		bin, err = filepath.Abs(bin)
+	}
+	if err != nil {
+		return Pane{}, errors.Join(ErrNoTmux, err)
+	}
+	argv := append([]string{"/bin/sh", "-c", gate, "lunar", filepath.Join(m.claims, run.ID), run.Cwd, bin}, command.Argv...)
 	return m.tmux.spawn(ctx, run.Socket, run.ID, run.Cwd, command.Env, argv)
 }
 

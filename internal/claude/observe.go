@@ -1009,8 +1009,8 @@ func userText(s string, typedIn bool) (string, bool) {
 	return s, strings.TrimSpace(s) != ""
 }
 
-// comparable undoes what Claude Code changes in a paste: tabs become spaces and
-// space around the text may be dropped.
+// comparable undoes what Claude Code changes in a paste: space around the text
+// may be dropped, and tabs, which Submit now refuses, became spaces.
 func comparable(s string) string {
 	return strings.TrimSpace(strings.ReplaceAll(s, "\t", "    "))
 }

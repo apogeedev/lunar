@@ -822,36 +822,122 @@ func TestEvents(t *testing.T) {
 }
 
 // What a worker says as it fails to start is kept with the run.
-func TestFailedWorkerLeavesItsLastWords(t *testing.T) {
-	f := newFixture(t)
-	for _, ready := range []bool{false, true} {
-		proceed := filepath.Join(t.TempDir(), "go")
-		run, err := f.m.Start(context.Background(), f.spec("card"), "", func(Run) (Command, error) {
-			return Command{Argv: []string{"/bin/sh", "-c", `while [ ! -e "$1" ]; do sleep 0.02; done; echo "bad config: line 3"; exit 2`, "sh", proceed}}, nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ready {
-			if err := f.m.MarkReady(context.Background(), run.ID); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := os.WriteFile(proceed, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		f.settle(run.ID, Ended)
-		events, err := f.m.Events(context.Background(), run.ID, Page{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ready && len(events) != 0 {
-			t.Fatalf("a run that was ready got %s", events[0].Payload)
-		}
-		if !ready && (len(events) != 1 || events[0].Kind != "notice" || !strings.HasSuffix(string(events[0].Payload), `bad config: line 3"}`)) {
-			t.Fatalf("events = %+v", events)
+func TestWorkerLeavesItsLastWords(t *testing.T) {
+	for _, status := range []string{"0", "2"} {
+		for _, ready := range []bool{false, true} {
+			t.Run(fmt.Sprint("status=", status, " ready=", ready), func(t *testing.T) {
+				f := newFixture(t)
+				proceed := filepath.Join(t.TempDir(), "go")
+				run, err := f.m.Start(context.Background(), f.spec("card"), "", func(Run) (Command, error) {
+					return Command{Argv: []string{"/bin/sh", "-c", `while [ ! -e "$1" ]; do sleep 0.02; done; echo "bad config: line 3"; exit "$2"`, "sh", proceed, status}}, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ready {
+					if err := f.m.MarkReady(context.Background(), run.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(proceed, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				f.settle(run.ID, Ended)
+				events := f.events(run.ID)
+				if ready && len(events) != 0 {
+					t.Fatalf("a run that was ready got %s", events[0].Payload)
+				}
+				if !ready && (len(events) != 1 || events[0].Kind != "notice" || !strings.HasSuffix(string(events[0].Payload), `bad config: line 3"}`)) {
+					t.Fatalf("events = %+v", events)
+				}
+				if n := f.sessions(); n != 0 {
+					t.Fatalf("%d sessions left", n)
+				}
+			})
 		}
 	}
+}
+
+func (f *fixture) events(id string) []Event {
+	f.t.Helper()
+	events, err := f.m.Events(context.Background(), id, Page{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return events
+}
+
+// A process respawned in a dead worker's pane after that was observed is not
+// quoted as the worker, whether it is still running or has exited as well.
+func TestLastWordsAreNotAReplacements(t *testing.T) {
+	for name, then := range map[string]string{"running": "exec /bin/sleep 61", "dead": "exit 3"} {
+		for _, recorded := range []bool{true, false} {
+			t.Run(fmt.Sprint(name, " recorded=", recorded), func(t *testing.T) {
+				f := newFixture(t)
+				f.start("other") // keeps the server up
+				c := Command{Argv: []string{"/bin/sh", "-c", "sleep 0.5; echo original; exit 2"}}
+				var run Run
+				var pane Pane
+				if recorded {
+					var err error
+					if run, err = f.m.Start(context.Background(), f.spec("card"), "", func(Run) (Command, error) { return c, nil }); err != nil {
+						t.Fatal(err)
+					}
+					pane = run.Pane
+				} else {
+					run, pane = f.launchUnrecorded("card", c)
+				}
+				dead := func() bool { return f.tmux("display-message", "-p", "-t", pane.PaneID, "#{pane_dead}") == "1" }
+				f.eventually("dead pane", dead)
+				real, dir := f.opts.Tmux, t.TempDir()
+				wrapper, did := filepath.Join(dir, "tmux"), filepath.Join(dir, "did")
+				// The first command after the listing is the capture.
+				script := fmt.Sprintf(`#!/bin/sh
+if [ "$6" != list-panes ] && [ ! -e '%[2]s' ]; then
+	: >'%[2]s'
+	'%[1]s' -S "$5" respawn-pane -k -t '%[3]s' 'echo replacement; %[4]s'
+	sleep 0.5
+fi
+exec '%[1]s' "$@"
+`, real, did, pane.PaneID, then)
+				if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				f.m.tmux.bin = wrapper
+				f.settle(run.ID, Ended)
+				if _, err := os.Stat(did); err != nil {
+					t.Fatal("pane was not respawned: ", err)
+				}
+				for _, e := range f.events(run.ID) {
+					if strings.Contains(string(e.Payload), "replacement") {
+						t.Fatalf("got %s", e.Payload)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The pane of a fenced run's late worker, or of a second one, is not kept.
+func TestGateThatGivesUpLeavesNoPane(t *testing.T) {
+	f := newFixture(t)
+	f.start("other") // keeps the server up
+	run, _, err := f.m.store.reserve(context.Background(), f.spec("card"), "", f.m.socket, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.fence(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.launch(context.Background(), run, command(sleeper)); err != nil {
+		t.Fatal(err)
+	}
+	f.eventually("the fenced pane to close", func() bool { return f.sessions() == 1 })
+
+	second := f.start("second")
+	f.eventually("claim", func() bool { _, ok, _ := f.m.claim(second.ID); return ok })
+	f.tmux("respawn-pane", "-k", "-t", second.Pane.PaneID) // the gate again
+	f.eventually("the second worker's pane to close", func() bool { return f.sessions() == 1 })
 }
 
 func TestMissingTmuxReservesNothing(t *testing.T) {
@@ -866,5 +952,34 @@ func TestMissingTmuxReservesNothing(t *testing.T) {
 	}
 	if _, err := m.ByKey(context.Background(), "card", "k"); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
+	}
+}
+
+// An input that was refused before anything was written starts no turn, so the
+// next one does not wait for the end of it.
+func TestRefusedInputHoldsUpNothing(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	run, err := f.m.StartWithKickoff(ctx, f.spec("card"), "", Kickstart{Input: Input{Text: "a", Wire: "a"}}, sleeper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := f.m.Input(ctx, run.ID, Kickoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []Delivery{Queued, Failed} {
+		if ok, err := f.m.ClaimInput(ctx, run.ID, in.ID); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if over, err := f.m.TurnOver(ctx, run.ID); err != nil || over {
+			t.Fatal("while sending:", over, err)
+		}
+		if err := f.m.SettleInput(ctx, run.ID, in.ID, state, "x"); err != nil {
+			t.Fatal(err)
+		}
+		if over, err := f.m.TurnOver(ctx, run.ID); err != nil || !over {
+			t.Fatal(state, over, err)
+		}
 	}
 }
