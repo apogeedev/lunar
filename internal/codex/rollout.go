@@ -45,6 +45,18 @@ type payload struct {
 	TurnID  string `json:"turn_id"`
 	Message string `json:"message"`
 	Item    *item  `json:"item"`
+	// Error is why a turn failed. It is decoded apart, as a shape not known here
+	// must not hide that the turn is over.
+	Error json.RawMessage `json:"error"`
+}
+
+// failure returns what a completed turn says went wrong, if anything.
+func (p payload) failure() string {
+	var e struct {
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(p.Error, &e)
+	return e.Message
 }
 
 type item struct {
@@ -153,6 +165,8 @@ type state struct {
 	// Closed counts the dialogs that have left, so that one coming back is a
 	// new request.
 	Closed int `json:"closed,omitempty"`
+	// Noticed is the last error event of the turn, which its end can repeat.
+	Noticed string `json:"noticed,omitempty"`
 }
 
 func (s *state) open(id string) bool {
@@ -398,9 +412,15 @@ func (r *recorder) event(p payload) {
 		}
 		r.close("closed")
 		r.state.Calls, r.state.Shown, r.state.Answered, r.state.AnsweredCall = nil, nil, "", ""
-		r.add(runs.EventStatus, object{"state": "idle"})
+		status := object{"state": "idle"}
+		if failure := p.failure(); failure != "" && failure != r.state.Noticed {
+			status["error"] = failure
+		}
+		r.state.Noticed = ""
+		r.add(runs.EventStatus, status)
 	case "error", "stream_error":
 		if p.Message != "" {
+			r.state.Noticed = p.Message
 			r.add("notice", object{"text": p.Message})
 		}
 	case "item_completed":

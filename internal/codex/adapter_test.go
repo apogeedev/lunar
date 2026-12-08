@@ -991,3 +991,42 @@ func TestAnswersForOtherQuestions(t *testing.T) {
 		}
 	}
 }
+
+// Codex 0.174.0 says why a turn failed only where it says that the turn is over.
+func TestFailedTurn(t *testing.T) {
+	const (
+		failed   = `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":null,"error":{"message":"Out of quota.","codex_error_info":"usage_limit_exceeded"}}}`
+		reported = `{"type":"event_msg","payload":{"type":"error","message":"Out of quota."}}`
+		idle     = `status {"state":"idle"}`
+		failure  = `status {"error":"Out of quota.","state":"idle"}`
+		notice   = `notice {"text":"Out of quota."}`
+	)
+	for name, c := range map[string]struct{ lines, want []string }{
+		"failed":           {[]string{failed}, []string{failure}},
+		"each failure":     {[]string{failed, failed}, []string{failure, failure}},
+		"reported before":  {[]string{reported, failed}, []string{notice, idle}},
+		"then a new one":   {[]string{reported, failed, failed}, []string{notice, idle, failure}},
+		"succeeded":        {[]string{`{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done."}}`}, []string{idle}},
+		"null error":       {[]string{`{"type":"event_msg","payload":{"type":"task_complete","error":null}}`}, []string{idle}},
+		"unknown as error": {[]string{`{"type":"event_msg","payload":{"type":"task_complete","error":"text"}}`}, []string{idle}},
+	} {
+		home := t.TempDir()
+		run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+		path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second))
+		a := New(Options{Home: home})
+		cursor := observe(t, a, run, "", "").Cursor
+		var got []string
+		// Each line is read on its own, so what is remembered is in the cursor.
+		for _, line := range c.lines {
+			appendTo(t, path, line)
+			seen := observe(t, a, run, "", cursor)
+			cursor = seen.Cursor
+			for _, r := range seen.Records {
+				got = append(got, r.Kind+" "+string(r.Payload))
+			}
+		}
+		if again := observe(t, a, run, "", cursor); !slices.Equal(got, c.want) || len(again.Records) != 0 {
+			t.Errorf("%s: %q, want %q, then %v", name, got, c.want, again.Records)
+		}
+	}
+}
