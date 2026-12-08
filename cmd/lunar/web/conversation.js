@@ -333,28 +333,35 @@ const TRUST_ERRORS = {
 // `changed` follows a decision that may have changed it.
 function launchBanner(card, shownRun, changed) {
   const node = el("div", { class: "launch-banner", role: "status", hidden: "" });
+  const message = el("p", { class: "notice" });
   let shown = ""; // what the banner says, so that polling keeps its controls
-  let notice = "";
-  let deciding = false;
+  let notice = ""; // why the last answer failed
+  let deciding = null; // the answer on its way, as { request }
   let closed = false;
   let timer;
   let last = null;
 
+  // An answer holds back others to the same prompt until it settles or times
+  // out. It is never repeated here: each one sent is a click on the prompt shown.
   async function decide(run, request, decision) {
-    if (deciding) return;
-    deciding = true;
+    if (deciding?.request === request) return;
+    const mine = deciding = { request };
     notice = "";
+    paint(last);
     let view;
+    let failed = "";
     try {
       view = await decideTrust(run, request, decision);
     } catch (error) {
       console.warn(error);
-      notice = TRUST_ERRORS[error.code] ?? "Couldn’t send your answer. Try again.";
+      failed = error.lost ? TRUST_ERRORS.unconfirmed : TRUST_ERRORS[error.code] ?? "Couldn’t send your answer. Try again.";
     }
-    deciding = false;
-    if (closed) return;
+    // A replacement prompt may have been answered meanwhile.
+    if (closed || deciding !== mine) return;
+    deciding = null;
+    notice = failed;
     changed();
-    if (view) paint(view);
+    paint(view ?? last);
     // A cancelled launch goes back to the launcher, with the prompt kept.
     if (view && decision === "cancel") startAgain(card);
     else watch();
@@ -411,11 +418,19 @@ function launchBanner(card, shownRun, changed) {
   function paint(view) {
     last = view;
     const [key, ...children] = content(view) ?? [""];
-    const next = `${key} ${notice}`;
-    if (next === shown) return;
-    shown = next;
-    node.hidden = !key;
-    node.replaceChildren(...children, ...(key && notice ? [el("p", { class: "notice" }, notice)] : []));
+    if (key !== shown) {
+      shown = key;
+      node.hidden = !key;
+      node.replaceChildren(...children, message);
+    }
+    // Only a prompt still in view needs a word on its answer.
+    const asking = view.run.state !== "ended" && view.trust;
+    if (!asking && view.kickoff?.state === "delivered") notice = "";
+    const sending = asking && deciding?.request === view.trust.id;
+    const text = sending ? "Sending your answer…" : asking ? notice : "";
+    message.classList.toggle("sending", Boolean(sending));
+    if (message.textContent !== text) message.textContent = text;
+    message.hidden = !text;
   }
 
   async function watch() {

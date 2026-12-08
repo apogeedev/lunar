@@ -90,9 +90,16 @@ export async function launchRun(card, body) {
   }
 }
 
-// Answers the folder trust dialog `request`: "trust" or "cancel" the launch.
+// Answers the folder trust dialog `request`: "trust" or "cancel" the launch. An
+// error marked `lost` leaves open whether the answer took effect.
 export async function decideTrust(run, request, decision) {
-  return (await post(`/api/runs/${encodeURIComponent(run)}/trust`, { request, decision })).json();
+  try {
+    return await (await session(`${runPath(run)}/trust`, jsonAs("POST", { request, decision }))).json();
+  } catch (error) {
+    // Without a token nothing was sent, and a 4xx is Lunar's own answer.
+    error.lost = !error.noToken && !(error.status < 500);
+    throw error;
+  }
 }
 
 // A page of a run's events in ascending order: those after `after`, or else the

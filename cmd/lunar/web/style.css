@@ -500,6 +500,7 @@ dialog.launcher[open], .launcher form { display: flex; flex-direction: column; m
 .launch-banner[hidden] { display: none; }
 .launch-text { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
 .launch-banner .notice { flex-basis: 100%; }
+.launch-banner .notice.sending { color: inherit; }
 
 /* The live composer */
 .composer { flex: none; max-height: 50%; overflow: auto; padding: 0 max(20px, calc((100% - 850px) / 2)); background: var(--card); }

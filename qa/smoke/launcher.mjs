@@ -64,6 +64,7 @@ try {
   const silentCard = await card("Unanswered launch card");
   const unsentCard = await card("Unarrived launch card");
   const slowCard = await card("Slow check card");
+  const heldCard = await card("Held trust card");
 
   browser = await chromium.launch({ executablePath: findChrome() });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -461,6 +462,102 @@ try {
   check("trusting delivers the prompt", await until(() => turns().includes("After trust")));
   check("the banner clears", await until(() => banner.isHidden()));
   check("the card has not moved", (await column(trustCard)) === "in_progress");
+
+  step("A trust answer that is held");
+  {
+    scenario("claude", "trust");
+    const url = "**/api/runs/*/trust";
+    const cancel = banner.getByRole("button", { name: "Cancel launch" });
+    const notice = banner.locator(".notice");
+    const unconfirmed = () => until(async () => (await notice.textContent()).includes("Couldn’t confirm"), 20000);
+    const pending = async () => (await api(`/api/runs/${(await runOf(heldCard)).id}/interaction`)).trust;
+    const posts = [];
+    let hold = () => {}; // what happens to the next answer
+    await page.route(url, (route) => {
+      posts.push(route.request().postDataJSON());
+      const held = hold;
+      hold = null;
+      return held ? held(route) : route.fallback();
+    });
+    const launch = async (text) => {
+      await launcherFor(heldCard, "Refine");
+      await launcher.locator("#launch-runtime").selectOption("claude");
+      await prompt.fill(text);
+      await start.click();
+      await trust.waitFor();
+    };
+
+    await launch("Held, then trusted");
+    await trust.click();
+    check("the wait is shown", await until(async () => (await notice.textContent()).includes("Sending your answer")));
+    await cancel.click();
+    check("one answer is sent at a time", posts.length === 1);
+    check("an answer that never arrives is reported", await unconfirmed());
+    check("and not repeated", posts.length === 1 && (await pending())?.id === posts[0].request && sent("Held, then trusted") === 0);
+    check("the button keeps its focus", await cancel.evaluate((b) => b === document.activeElement));
+    await trust.click();
+    check("another click delivers the prompt once", await delivered(heldCard) && posts.length === 2 && sent("Held, then trusted") === 1);
+    await endRun(heldCard);
+
+    await launch("Held, then cancelled");
+    hold = () => {};
+    await trust.click();
+    await unconfirmed();
+    await cancel.click();
+    await launcher.waitFor();
+    await until(() => prompt.isEditable());
+    check("the launch can be cancelled instead", (await runOf(heldCard)).state === "ended" && sent("Held, then cancelled") === 0
+      && (await value("#launch-prompt")) === "Held, then cancelled");
+    await page.keyboard.press("Escape");
+
+    await launch("Trusted, reply lost");
+    hold = async (route) => { await route.fetch(); }; // Lunar answers; the page is never told
+    const before = posts.length;
+    await trust.click();
+    check("an accepted answer shows without its reply", await delivered(heldCard) && await until(() => banner.isHidden()));
+    check("and is sent once", posts.length === before + 1 && sent("Trusted, reply lost") === 1);
+    await endRun(heldCard);
+
+    await launch("Cancelled, reply lost");
+    hold = async (route) => { await route.fetch(); };
+    await cancel.click();
+    const again = banner.getByRole("button", { name: "Try again" });
+    check("a cancelled launch shows without its reply", await until(() => again.isVisible()) && await notice.isHidden());
+    await again.click();
+    await until(() => prompt.isEditable());
+    check("with its prompt kept and unsent", (await value("#launch-prompt")) === "Cancelled, reply lost" && sent("Cancelled, reply lost") === 0);
+    await page.keyboard.press("Escape");
+
+    // The prompt is replaced while an answer to it is on its way.
+    await launch("Replaced prompt");
+    const { id } = await runOf(heldCard);
+    let replaced = false;
+    await page.route(`**/api/runs/${id}/interaction`, async (route) => {
+      const response = await route.fetch();
+      const view = await response.json();
+      if (replaced && view.trust) view.trust = { ...view.trust, id: "trust-replacement" };
+      await route.fulfill({ response, json: view });
+    });
+    hold = () => {};
+    const first = posts.length;
+    await trust.click();
+    await until(async () => (await notice.textContent()).includes("Sending"));
+    replaced = true;
+    check("a replacement prompt is not shown as answered", await until(() => notice.isHidden()) && await trust.isVisible());
+    check("and gets no answer by itself", posts.length === first + 1);
+    await trust.click();
+    check("a click answers the replacement at once", await until(() => posts.length === first + 2) && posts.at(-1).request === "trust-replacement");
+    check("and Lunar refuses an answer to a prompt it does not show",
+      await until(async () => (await notice.textContent()).includes("prompt has changed")) && sent("Replaced prompt") === 0);
+    replaced = false;
+    await until(async () => (await pending())?.id === posts[first].request);
+    await page.waitForTimeout(1500); // the banner reads the current prompt again
+    await trust.click();
+    check("the current prompt still takes one", await delivered(heldCard) && sent("Replaced prompt") === 1);
+    await page.unroute(`**/api/runs/${id}/interaction`);
+    await page.unroute(url);
+    await endRun(heldCard);
+  }
 
   step("A launch that is never answered");
   {
