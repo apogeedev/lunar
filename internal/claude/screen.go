@@ -330,9 +330,20 @@ func (s screen) marked() int {
 
 var folded = regexp.MustCompile(`^\[Pasted text #\d+(?: \+(\d+) lines)?\]$`)
 
-// holds reports whether a composer shows exactly text, as typed or folded.
+// visible is s without white space and what tmux may leave out: invisible
+// characters, and a skin tone past the 32 bytes it keeps for one cell.
+func visible(s string) string {
+	return strings.Map(func(r rune) rune {
+		if ignorable(r) || r >= 0x1F3FB && r <= 0x1F3FF {
+			return -1
+		}
+		return r
+	}, squash(s))
+}
+
+// holds reports whether a composer shows text alone, as typed or folded.
 func holds(content, text string) bool {
-	if squash(content) == squash(text) {
+	if visible(content) == visible(text) {
 		return true
 	}
 	m := folded.FindStringSubmatch(strings.TrimSpace(content))

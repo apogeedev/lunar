@@ -185,20 +185,59 @@ func ignorable(r rune) bool {
 		r == '\u2028' || r == '\u2029'
 }
 
-// hidden reports whether text has ignorable characters other than where they
-// belong: in emoji, and joining letters of the scripts that use joiners. What it
-// lets through wrongly is never acknowledged, as only the same text is.
+// joining are the scripts whose letters keep a joiner after them.
+var joining = []*unicode.RangeTable{unicode.Arabic, unicode.Syriac, unicode.Devanagari, unicode.Bengali, unicode.Gurmukhi,
+	unicode.Gujarati, unicode.Oriya, unicode.Tamil, unicode.Telugu, unicode.Kannada, unicode.Malayalam, unicode.Sinhala,
+	unicode.Tibetan, unicode.Myanmar, unicode.Khmer}
+
+// joins reports whether r is a letter of those scripts, in their main blocks.
+func joins(r rune) bool { return r < 0x1D00 && unicode.IsLetter(r) && unicode.In(r, joining...) }
+
+// flags are the only emoji whose tag characters arrive: England, Scotland, Wales.
+var flags = regexp.MustCompile("\U0001F3F4\U000E0067\U000E0062(?:\U000E0065\U000E006E\U000E0067|" +
+	"\U000E0073\U000E0063\U000E0074|\U000E0077\U000E006C\U000E0073)\U000E007F")
+
+// hidden reports whether text has ignorable characters, folded or not, other
+// than where Claude Code was seen to keep them: in emoji, and as joiners by
+// letters of the scripts that use them.
 func hidden(text string) bool {
-	runes := []rune(text)
-	flag := false // in a flag spelled with tag characters
+	// The flag itself stands for the whole emoji, which nothing joins.
+	runes := []rune(flags.ReplaceAllString(text, "\U0001F1E6"))
+	at := func(i int) rune {
+		if i < 0 || i >= len(runes) {
+			return ' '
+		}
+		return runes[i]
+	}
+	pictograph := func(i int) bool { return unicode.Is(pictographs, at(i)) }
 	for i, r := range runes {
-		tag := r >= 0xE0020 && r <= 0xE007F
-		flag = r == 0x1F3F4 || flag && tag
-		joined := i > 0 && i+1 < len(runes) && runes[i-1] >= 0x590 && runes[i+1] >= 0x590
-		switch {
-		case !ignorable(r), tag && flag, r == 0xFE0E || r == 0xFE0F,
-			(r == 0x200C || r == 0x200D) && joined:
-		default:
+		if !ignorable(r) {
+			continue
+		}
+		before, after := at(i-1), at(i+1)
+		// The letter that any marks before the joiner are on.
+		base := i - 1
+		for unicode.IsMark(at(base)) && !ignorable(at(base)) {
+			base--
+		}
+		// What an emoji joined to the next ends in, past a skin tone.
+		end := i - 1
+		if before >= 0x1F3FB && before <= 0x1F3FF {
+			end--
+		}
+		if at(end) == 0xFE0F {
+			end--
+		}
+		kept := false
+		switch r {
+		case 0xFE0E, 0xFE0F:
+			kept = pictograph(i-1) || after == 0x20E3 && strings.ContainsRune("0123456789#*", before)
+		case 0x200C, 0x200D:
+			kept = !ignorable(after) && joins(at(base)) ||
+				r == 0x200C && joins(after) && !ignorable(before) && !unicode.IsSpace(before) ||
+				r == 0x200D && pictograph(end) && pictograph(i+1)
+		}
+		if !kept {
 			return true
 		}
 	}
@@ -224,6 +263,16 @@ func quits(text string) bool {
 	return ok && name != "" && (name == "exit" || name == "quit" ||
 		len(fields) == 1 && (strings.HasPrefix("exit", name) || strings.HasPrefix("quit", name)))
 }
+
+// command is what Claude Code may take as one of its commands, or a skill's, and
+// not as text. After a space it does so only for those it has, and the name of a
+// folder in / is text unless it is one too: which they are is not known here.
+var command = regexp.MustCompile(`^/(?:[A-Za-z0-9_][A-Za-z0-9_:-]*)?(?:[\s\p{Z}]|$)`)
+
+// commands reports whether Claude Code may run text as a command. Many start no
+// turn, open a screen of their own or, as /clear, another session, so Lunar could
+// not tell when to send the next message. A folded paste is never one.
+func commands(text string) bool { return !folds(text) && command.MatchString(strings.TrimSpace(text)) }
 
 // shortcode is a final word that may open the emoji picker.
 var shortcode = regexp.MustCompile(`(?:^|[\s\p{Z}]):[a-z0-9_+-]+$`)
@@ -258,6 +307,8 @@ func (a *Adapter) CheckText(text string) error {
 		err = launch.ErrUnsupportedStart
 	case quits(text):
 		err = launch.ErrUnsupportedExit
+	case commands(text):
+		err = launch.ErrUnsupportedCommand
 	// Space is dropped from the end, and a line break even from a folded paste.
 	// After a backslash, Enter starts a new line.
 	case last == '\n', last == '\\', unicode.IsSpace(last) && !folds(text):

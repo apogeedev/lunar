@@ -40,6 +40,8 @@ var (
 	ErrUnsupportedEnd error = unsupported{"unsupported_end", "it changes how the text ends"}
 	// ErrUnsupportedExit is for text the runtime takes as its command to quit.
 	ErrUnsupportedExit error = unsupported{"unsupported_exit", "it quits on this text"}
+	// ErrUnsupportedCommand is for text the runtime may take as another command.
+	ErrUnsupportedCommand error = unsupported{"unsupported_command", "it takes this text as a command"}
 	// ErrUnsupportedCharacters is for invisible or decomposed characters.
 	ErrUnsupportedCharacters error = unsupported{"unsupported_characters", "it replaces some characters"}
 )

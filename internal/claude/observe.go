@@ -976,10 +976,10 @@ func (o *observation) entry(e entry, sent []json.RawMessage) {
 		return
 	}
 	record := o.emit("message:"+e.UUID, "message", map[string]any{"id": e.UUID, "role": "user", "text": shown})
-	// The latest send of this text is the one the transcript shows.
+	// The latest send of exactly this text is the one the transcript shows.
 	for i := len(sent) - 1; i >= 0; i-- {
 		var wire string
-		if json.Unmarshal(sent[i], &wire) == nil && acknowledges(shown, wire) {
+		if json.Unmarshal(sent[i], &wire) == nil && wire == shown {
 			record.Accepts = wire
 			break
 		}
@@ -987,8 +987,8 @@ func (o *observation) entry(e entry, sent []json.RawMessage) {
 }
 
 var (
-	pasted  = regexp.MustCompile(`(?s)<pasted_content id="[^"]*">\n(.*?)\n?</pasted_content id="[^"]*">`)
-	command = regexp.MustCompile(`(?s)<command-name>(.*?)</command-name>.*?<command-args>(.*?)</command-args>`)
+	pasted = regexp.MustCompile(`(?s)<pasted_content id="[^"]*">\n(.*?)\n?</pasted_content id="[^"]*">`)
+	ran    = regexp.MustCompile(`(?s)<command-name>(.*?)</command-name>.*?<command-args>(.*?)</command-args>`)
 )
 
 // userText is what the user typed, from how the transcript stores it. It reports
@@ -996,7 +996,7 @@ var (
 // left as it is.
 func userText(s string, typedIn bool) (string, bool) {
 	if !typedIn {
-		if m := command.FindStringSubmatch(s); m != nil {
+		if m := ran.FindStringSubmatch(s); m != nil {
 			return strings.TrimSpace(m[1] + " " + m[2]), true
 		}
 		if strings.HasPrefix(s, "<local-command-") || strings.HasPrefix(s, "<task-notification>") {
@@ -1010,13 +1010,6 @@ func userText(s string, typedIn bool) (string, bool) {
 		s = strings.Trim(pasted.ReplaceAllString(s, "$1"), "\n")
 	}
 	return s, strings.TrimSpace(s) != ""
-}
-
-// acknowledges reports whether the transcript shows wire as it was sent. Only a
-// slash command, which is stored in parts, may differ in the space around them.
-func acknowledges(shown, wire string) bool {
-	return shown == wire ||
-		strings.HasPrefix(wire, "/") && slices.Equal(strings.Fields(shown), strings.Fields(wire))
 }
 
 // closeCalls resolves every request still waiting when a turn is stopped.

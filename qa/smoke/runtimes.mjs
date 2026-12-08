@@ -353,11 +353,14 @@ try {
     const first = `Look at ${id} -- "$HOME" \`x\`\n${id === "claude" ? "    " : "\t"}indented é漢\nTOOL`;
     const { run, blank } = await launch(work, id, main, first, id === "claude" && (async () => {
       const before = (await api("/api/runs")).runs.length;
-      await prompt.fill("exit");
-      await until(() => launcher.getByRole("button", { name: "Start", exact: true }).isEnabled());
-      await launcher.getByRole("button", { name: "Start", exact: true }).click();
-      check("a first message of exit is refused, saying why", await shows(launcher.getByText("command to quit"), 10000));
-      check("  with no run started and the text kept", !(await runOf(work))?.id && (await api("/api/runs")).runs.length === before && (await prompt.inputValue()) === "exit");
+      for (const [text, why] of [["exit", "command to quit"], ["/foo", "its own commands"], [`${"x".repeat(1001)} \u05d0\u200c\u05d1`, "invisible"]]) {
+        const what = text.length > 9 ? "long Hebrew with a joiner" : text;
+        await prompt.fill(text);
+        await until(() => launcher.getByRole("button", { name: "Start", exact: true }).isEnabled());
+        await launcher.getByRole("button", { name: "Start", exact: true }).click();
+        check(`a first message of ${what} is refused, saying why`, await shows(launcher.getByText(why), 10000));
+        check("  with no run started and the text kept", !(await runOf(work))?.id && (await api("/api/runs")).runs.length === before && (await prompt.inputValue()) === text);
+      }
     }));
     check("the launcher starts blank", blank);
     if (id !== "opencode") {
@@ -409,6 +412,11 @@ try {
       // As long as a paste can be before Claude Code folds it.
       "a final :word at 800 characters": [`${"x".repeat(793)} :smile`, {}],
       "an ordinary message after it": ["ordinary follow-up", {}],
+      "an unknown command": ["/foo", { claude: "its own commands" }],
+      "a command after a space": [" /clear", { claude: "its own commands" }],
+      "an ordinary message after those": ["ordinary after commands", {}],
+      "a joiner in long Hebrew": [`${"x".repeat(1001)} \u05d0\u200c\u05d1`, { claude: "invisible" }],
+      "a joiner in long Persian": [`${"x".repeat(1001)} \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645`, {}],
       "a leading !": ["! literal bang probe", { claude: "shell command" }],
       "trailing spaces": ["trailing spaces probe   ", { claude: "how it ends" }],
       // One more character than that: folded, which keeps the space.

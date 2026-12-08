@@ -485,8 +485,10 @@ func TestE2ETransport(t *testing.T) {
 	e.until("kicked off", func(v launch.View) bool { return v.Kickoff.State == runs.Delivered })
 	e.idle()
 	for _, texts := range changed {
-		if err := e.c.Send(context.Background(), e.run.ID, launch.Input{ID: "refused", Text: texts[0]}); !errors.Is(err, launch.ErrUnsupportedInput) {
-			t.Errorf("%+q: %v", texts[0], err)
+		for _, text := range texts {
+			if err := e.c.Send(context.Background(), e.run.ID, launch.Input{ID: "refused", Text: text}); !errors.Is(err, launch.ErrUnsupportedInput) {
+				t.Errorf("%+q: %v", text, err)
+			}
 		}
 	}
 	for _, text := range unchanged {

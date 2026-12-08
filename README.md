@@ -93,6 +93,8 @@ keeping the text and saying why: one with tabs, a leading `!`, a final line brea
 or backslash, `pasted_content` tags or most invisible characters, and a short one
 with a final space or decomposed accents. It also refuses what
 would make Claude Code quit, such as `exit`, `:q` or `/quit`; use End session.
+Short messages that start like a slash command, such as `/clear`, `/my-skill` or
+`/tmp is full`, are refused too: start with a word, as in "Use the my-skill skill".
 A card stays held while its agent process is still running, even without its
 tmux pane. Ending the run stops the process, forcibly if it must.
 
