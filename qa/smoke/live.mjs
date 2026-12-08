@@ -29,7 +29,7 @@ function findChrome() {
   if (!found) throw new Error("no Chromium found; set CHROME_PATH");
   return found;
 }
-if (!existsSync(binary)) throw new Error("bin/lunar missing; run make build");
+if (!existsSync(binary)) throw new Error("bin/lunar missing; run tools/build.sh");
 const data = mkdtempSync(join(tmpdir(), "lunar-live-"));
 const child = spawn(binary, ["-addr", "127.0.0.1:0", "-data", data], { stdio: ["ignore", "pipe", "pipe"] });
 const base = await new Promise((ok, fail) => {

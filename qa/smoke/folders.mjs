@@ -28,7 +28,7 @@ function findChrome() {
   if (!found) throw new Error("no Chromium found; set CHROME_PATH");
   return found;
 }
-if (!existsSync(binary)) throw new Error("bin/lunar missing; run make build");
+if (!existsSync(binary)) throw new Error("bin/lunar missing; run tools/build.sh");
 
 const work = realpathSync(mkdtempSync(join(tmpdir(), "lunar-folders-")));
 const bin = join(work, "bin");

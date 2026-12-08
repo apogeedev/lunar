@@ -32,23 +32,28 @@ default) or YOLO, for sessions started afterwards.
 
 ## Build and run
 
-Prerequisites: Go 1.26.5 or newer and `make`. The first build downloads Go modules.
+Prerequisite: Go 1.26.5 or newer. The first build downloads Go modules. `make` is
+needed only for the tests.
 Agent runs also need `tmux` 3.2 or newer.
 On tmux 3.2–3.7, Codex input uses a styled-screen recheck before writing.
 A redraw between that recheck and the final row guard can change styling
 without being detected. tmux 3.8 or newer closes that gap with its pane output
 generation check.
 
-From the repository root, build first and run second:
+Change to the directory that should hold your cards, then build and run Lunar
+with the script in this checkout:
 
 ```sh
-make build
-make run
+mkdir -p ~/my-board && cd ~/my-board
+/path/to/lunar/tools/build.sh --launch
 ```
+
+Everything after `--launch` goes to Lunar, for example `-addr 127.0.0.1:0`.
+Without `--launch` the script only builds `bin/lunar` in the checkout.
 
 When the server is ready it prints `Lunar Overview` followed by the URL, by
 default `http://127.0.0.1:7420/`. Open that URL in a browser. Press Ctrl-C to
-stop, and run `make run` again to restart.
+stop, and run the same command from the same directory to restart.
 
 The web page is embedded in `bin/lunar`, so the executable can be copied or
 started from any directory. It listens on loopback only,
@@ -58,11 +63,11 @@ writes.
 | Flag | Default | Purpose |
 | --- | --- | --- |
 | `-addr` | `127.0.0.1:7420` | Loopback IP and port; port `0` picks a free one |
-| `-data` | `$LUNAR_DATA`, else `~/.lunar` | Data root, as an absolute path without `?` |
+| `-data` | `$LUNAR_DATA`, else the current directory with `tools/build.sh --launch`, or `~/.lunar` when `bin/lunar` is run directly | Data root, as an absolute path without `?` |
 
 ### Local data
 
-Lunar keeps product data under `~/.lunar`, creating it on startup:
+Lunar creates its product data directly in the data root on startup:
 
 - `.bdd/bdd.sqlite` holds the cards, as a [bdd](https://github.com/viq111/bdd)
   workspace
@@ -70,6 +75,17 @@ Lunar keeps product data under `~/.lunar`, creating it on startup:
   mode
 - `runs/db.sqlite` holds agent runs, their events and the messages waiting to be
   delivered to them
+
+`tools/build.sh --launch` uses the current directory as the data root unless
+`-data` or a non-empty `LUNAR_DATA` names another. It refuses, before building
+or writing anything, when the current directory is:
+
+- this checkout or a folder inside it
+- a bdd workspace Lunar did not create (`.bdd/bdd.sqlite` without
+  `board/db.sqlite`), where an Orcha daemon could dispatch Lunar's cards
+
+Change to another directory or pass `-data`. Naming a data root with `-data` or
+`LUNAR_DATA` skips both checks.
 
 Each live run is a tmux session on a server of its own for the data root, with
 its socket under `/tmp/lunar-<uid>/`. Stopping Lunar leaves these sessions
@@ -127,9 +143,9 @@ space.
 For an isolated run, name another data root:
 
 ```sh
-make run ARGS="-data /tmp/lunar-demo -addr 127.0.0.1:0"
+tools/build.sh --launch -data /tmp/lunar-demo -addr 127.0.0.1:0
 # or
-LUNAR_DATA=/tmp/lunar-demo make run
+LUNAR_DATA=/tmp/lunar-demo tools/build.sh --launch -addr 127.0.0.1:0
 ```
 
 The product data root is separate from the `.bdd` workspace used to develop this

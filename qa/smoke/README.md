@@ -81,8 +81,8 @@ downloads and `onboarding.mjs` (fixture CLIs only) run outside it.
 packaged binary with a scripted `osascript` standing in for the macOS chooser.
 
 The real dialog is a manual check on macOS. Run
-`make run ARGS="-data /tmp/lunar-demo -addr 127.0.0.1:0"`, open Settings >
-Folders and confirm that:
+`tools/build.sh --launch -data /tmp/lunar-demo -addr 127.0.0.1:0`, open
+Settings > Folders and confirm that:
 
 1. "Add repo…" brings the chooser to the front.
 2. Choosing a folder whose name has spaces lists its full path.

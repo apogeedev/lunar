@@ -79,7 +79,7 @@ async function addProject(page, name) {
   await page.locator(`section.lane[aria-label="${name}"]`).waitFor();
 }
 
-if (!existsSync(binary)) throw new Error("bin/lunar missing; run make build");
+if (!existsSync(binary)) throw new Error("bin/lunar missing; run tools/build.sh");
 const data = mkdtempSync(join(tmpdir(), "lunar-smoke-"));
 let server = startServer(data);
 let browser;
