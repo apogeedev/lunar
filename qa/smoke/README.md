@@ -50,13 +50,17 @@ update needed, partial setup, cancel and retry, a stale provider return, restart
 during a sign-in, the OpenCode private terminal, restarts under a Settings tab
 that stays open and a sign-in completed outside Lunar.
 
+[TRACEABILITY.md](../TRACEABILITY.md) lists the milestone's appendix cases with
+the tests that run them, and what only a real provider can show.
+
 # Integration target
 
 ```sh
 make integration
 ```
 
-Runs the Go `integration` tests, `onboarding.mjs`, and `real.mjs` and
+Runs the Go `integration` tests, the Claude Code conversation tests
+(`LUNAR_CLAUDE_E2E=1`), `onboarding.mjs`, and `real.mjs` and
 `runtimes.mjs` (the packaged binary against the installed CLIs). It needs `claude`, `codex` and `opencode` on
 PATH at supported versions; a missing or old one fails the target.
 
@@ -71,9 +75,10 @@ questions, approvals and interrupt are exercised without an account or quota.
 `runtimes.mjs` drives the packaged app in a browser with each installed CLI, and
 also needs `tmux`, `git` and `bdd`. It adds a folder that has a tracker of its
 own, launches, answers trust, a tool permission and a question, queues and takes
-back a follow-up, interrupts, ends and reads the transcript back, restarting
+back a follow-up, sends one with no page open, interrupts, ends and reads the transcript back, restarting
 Lunar on the way. It also kills a session from outside, breaks a runtime's
-startup, and checks that no card moved. Profiles are disposable and a loopback
+startup, and checks that no card moved. `forms.mjs` holds the question forms it
+also has each CLI ask, with the answers that must reach the model. Profiles are disposable and a loopback
 server stands in for every model. Runtime detection and the folder chooser are
 stubbed. After `make build`, `./offline.sh node runtimes.mjs --only codex` in
 this directory runs one runtime.

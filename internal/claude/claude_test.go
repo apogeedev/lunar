@@ -739,6 +739,26 @@ func TestStuckReviewIsRetriedOnceAndStaysRetryable(t *testing.T) {
 	}
 }
 
+// The first Enter is dropped with the review left as it was: one more submits it,
+// and none follows into the composer.
+func TestDroppedConfirmationIsPressedAgain(t *testing.T) {
+	r := newRig(t)
+	r.use("q1", askTool, ab)
+	r.observe("")
+	presses := 0
+	p := &pane{frame: review("A"), react: func(p *pane, _ string) {
+		if presses++; presses == 2 {
+			p.frame = composer("", "x")
+			r.result("q1", map[string]any{"answers": map[string]string{"Which?": "A"}}, false)
+		}
+	}}
+	err := r.a.Respond(context.Background(), r.run, p, questionRequest(),
+		launch.Answer{Answers: []launch.Reply{{Selected: []string{"A"}}}})
+	if err != nil || !slices.Equal(p.got, []string{"Enter", "Enter"}) {
+		t.Fatal(err, p.got)
+	}
+}
+
 func TestRefusalsPressNothing(t *testing.T) {
 	r := newRig(t)
 	previews := json.RawMessage(`{"id":"q1","type":"question","questions":[{"question":"Which?","options":[{"label":"A","preview":"p"},{"label":"B"}]}]}`)

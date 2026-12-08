@@ -8,6 +8,12 @@ import { fileURLToPath } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const binary = join(root, "bin", "lunar");
 
+// Playwright's unroute lets a request go that a handler still holds. The handler
+// then finds it handled, which is no failure of the page or the check.
+process.on("unhandledRejection", (error) => {
+  if (!String(error?.message).includes("Route is already handled")) throw error;
+});
+
 export function reporter() {
   let passed = 0;
   const failures = [];

@@ -22,6 +22,7 @@ integration: build
 	@status=0; \
 	go test -tags integration -run '^$$' $(INTEGRATION_PKGS) || exit 1; \
 	qa/smoke/offline.sh go test -count=1 -tags integration -run Integration -v $(INTEGRATION_PKGS) || status=1; \
+	LUNAR_CLAUDE_E2E=1 qa/smoke/offline.sh go test -count=1 -run E2E -v ./internal/claude || status=1; \
 	(cd qa/smoke && npm install --no-audit --no-fund --silent) || exit 1; \
 	(cd qa/smoke && node onboarding.mjs) || status=1; \
 	(cd qa/smoke && ./offline.sh node real.mjs) || status=1; \

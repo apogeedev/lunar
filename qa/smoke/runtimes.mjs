@@ -12,6 +12,7 @@ import { tmpdir, userInfo } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
+import { fill, formsOf, isBlank, recorded, wanted, wrongIn } from "./forms.mjs";
 import { findChrome, processesNaming, reporter, startLunar, until } from "./harness.mjs";
 
 const { check, finish } = reporter();
@@ -30,9 +31,10 @@ const [bin, home, data, tmp, codexHome, claudeHome] = ["bin", "home", "data", "t
 // ---- The stand-in model
 
 // What a turn asks for is the last of these words in the user's message.
-const WORDS = /\b(TOOL|ASK|SLOW|HOLD)\b/g;
+const WORDS = /\b(TOOL|ASK|FORM|SLOW|HOLD|FAIL|FINE)\b/g;
 let release; // lets the reply to HOLD go
-const received = []; // { runtime, text, body } of each turn
+const received = []; // { runtime, text, output, body } of each turn
+let form; // the questions FORM asks
 let toolCommand = "";
 let calls = 0;
 const questions = [
@@ -42,11 +44,18 @@ const questions = [
 const textOf = (content) => typeof content === "string" ? content : (content ?? []).filter((c) => c.text).map((c) => c.text).join("\n");
 
 // Answers with what `say(piece)`, `call(name, input)` and `end()` send.
-async function turn(runtime, text, afterTool, body, res, wire) {
+// `output` is the tool result the turn follows, if any.
+async function turn(runtime, text, output, body, res, wire) {
+  const afterTool = output !== undefined;
   const word = afterTool ? "" : [...text.matchAll(WORDS)].at(-1)?.[1];
-  received.push({ runtime, text, afterTool, body });
+  received.push({ runtime, text, afterTool, output, body });
   if (word === "TOOL") return wire.tool(toolCommand);
   if (word === "ASK") return wire.ask(questions);
+  if (word === "FORM") return wire.ask(form);
+  if (word === "FAIL") {
+    return res.writeHead(400, { "content-type": "application/json" })
+      .end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "The stand-in refuses this turn." } }));
+  }
   if (word === "SLOW") {
     wire.open();
     await new Promise((resolve) => { res.on("close", resolve); setTimeout(resolve, 90000).unref(); });
@@ -74,7 +83,7 @@ function claudeWire(send, model) {
     open,
     say: (text) => events({ type: "text", text: "" }, { type: "text_delta", text }, "end_turn"),
     tool: (command) => use("Bash", { command, description: "Read the card" }),
-    ask: (list) => use("AskUserQuestion", { questions: list.map(({ id, ...q }) => ({ ...q, multiSelect: false })) }),
+    ask: (list) => use("AskUserQuestion", { questions: list.map(({ id, multi, ...q }) => ({ ...q, multiSelect: Boolean(multi) })) }),
   };
 }
 
@@ -91,7 +100,7 @@ function codexWire(send) {
     open,
     say: (text) => item({ type: "message", role: "assistant", id: `msg_${id}`, content: [{ type: "output_text", text }] }),
     tool: (cmd) => use("exec_command", { cmd, sandbox_permissions: "require_escalated", justification: "May I read the card?" }),
-    ask: (list) => use("request_user_input", { questions: list }),
+    ask: (list) => use("request_user_input", { questions: list.map(({ multi, ...q }) => q) }),
   };
 }
 
@@ -108,7 +117,7 @@ function openaiWire(res) {
       send({}, "stop");
     },
     tool: (command) => use("bash", { command, description: "Read the card" }),
-    ask: (list) => use("question", { questions: list.map(({ id, ...q }) => q) }),
+    ask: (list) => use("question", { questions: list.map(({ id, multi, ...q }) => ({ ...q, multiple: Boolean(multi) })) }),
   };
 }
 
@@ -119,7 +128,7 @@ const model = createServer(async (req, res) => {
     return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ input_tokens: 1, models: [], data: [] }));
   }
   const body = JSON.parse(raw);
-  res.writeHead(200, { "content-type": "text/event-stream" });
+  res.setHeader("content-type", "text/event-stream");
   const send = (type, value) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...value })}\n\n`);
   if (req.url.startsWith("/codex/")) {
     const last = body.input.findLast((i) => i.role === "user" || i.type?.endsWith("_output"));
@@ -127,13 +136,13 @@ const model = createServer(async (req, res) => {
     const wire = codexWire(send);
     // Codex asks for a session title with the message quoted.
     if (text.startsWith("Generate a concise")) wire.say("Title");
-    else await turn("codex", text, last?.type?.endsWith("_output") ?? false, raw, res, wire);
+    else await turn("codex", text, last?.type?.endsWith("_output") ? textOf(last.output) : undefined, raw, res, wire);
   } else if (req.url.startsWith("/openai/")) {
     const last = body.messages.at(-1);
     const wire = openaiWire(res);
     if (!body.tools?.length) wire.say("Title");
-    else await turn("opencode", textOf(body.messages.findLast((m) => m.role === "user")?.content), last.role === "tool", raw, res, wire);
-    res.write("data: [DONE]\n\n");
+    else await turn("opencode", textOf(body.messages.findLast((m) => m.role === "user")?.content), last.role === "tool" ? textOf(last.content) : undefined, raw, res, wire);
+    if (!res.writableEnded) res.write("data: [DONE]\n\n");
   } else {
     const content = body.messages.findLast((m) => m.role === "user")?.content;
     const wire = claudeWire(send, body.model);
@@ -144,7 +153,7 @@ const model = createServer(async (req, res) => {
       const at = blocks.findLastIndex((b) => b.type === "tool_result");
       const own = /^<system-reminder>[\s\S]*<\/system-reminder>\s*$/;
       const text = textOf(blocks.slice(at + 1).filter((b) => b.text && !own.test(b.text)));
-      await turn("claude", text, at >= 0 && !text.trim(), raw, res, wire);
+      await turn("claude", text, at >= 0 && !text.trim() ? textOf(blocks[at].content) : undefined, raw, res, wire);
     }
   }
   res.end();
@@ -231,6 +240,12 @@ try {
   const column = async (id) => (await api(`/api/cards/${id}`)).column;
   const runOf = (id) => api(`/api/cards/${id}/run`);
   const viewOf = (run) => api(`/api/runs/${run}/interaction`);
+  // All of them: a long conversation has more than one page.
+  const eventsOf = async (run) => {
+    const all = [];
+    for (let page = null; !page || page.length; all.push(...page)) page = (await api(`/api/runs/${run}/events?after=${all.at(-1)?.seq ?? 0}`)).events;
+    return all;
+  };
 
   browser = await chromium.launch({ executablePath: findChrome() });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -266,6 +281,8 @@ try {
     await page.waitForTimeout(1500);
     return reached;
   };
+  // Whether `test` holds for as long as Lunar takes to look at a run twice.
+  const stays = async (test) => !(await until(async () => !(await test()), 2500));
   const overview = () => page.getByRole("link", { name: "Overview" }).click();
 
   const addFolder = async (path) => {
@@ -284,6 +301,14 @@ try {
     const chosen = await shows(settings.locator(`[data-focus='mode:${name.toLowerCase()}'][aria-pressed='true']`));
     await page.keyboard.press("Escape");
     return chosen;
+  };
+  // Whether `test` goes on holding for a card's run while the mode is YOLO.
+  const heldUnderYOLO = async (id, test) => {
+    await overview();
+    const held = await chooseMode("YOLO") && await stays(test);
+    const back = await chooseMode("Auto");
+    await page.goto(`${base}/#conversation=${id}`);
+    return held && back;
   };
   // Fills in the launcher from the board, and returns whether it was blank.
   // `first` is done before the prompt.
@@ -412,6 +437,7 @@ try {
       await restart(null, moved);
       await page.reload();
       check("a restart with other data directories keeps the launch waiting", await shows(trust) && (await runOf(work)).id === run && turns(id, "Look at") === 0);
+      check("nor does choosing YOLO answer it", await heldUnderYOLO(work, async () => Boolean((await viewOf(run)).trust)) && turns(id, "Look at") === 0);
       await trust.click();
     }
     check("a tool permission is asked", await shows(decision.getByText(`bdd show ${work}`)), await banner.textContent());
@@ -422,20 +448,24 @@ try {
     console.log(`       offered: ${(await choices.allTextContents()).join(" | ")}`);
     await choices.first().click();
     check("allowing it runs the tool and the turn goes on", await shows(reading.getByText("The tool has answered.")) && await idle());
-    const result = (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "tool_result").map((e) => JSON.stringify(e.payload)).join("\n");
+    const result = (await eventsOf(run)).filter((e) => e.kind === "tool_result").map((e) => JSON.stringify(e.payload)).join("\n");
     check("bdd in the worker finds the product card", result.includes(title), result);
 
     step(`${name}: deny, then a question across a restart`);
     await say("Once more TOOL");
     check("a second permission is asked", await shows(choices));
+    const second = (await viewOf(run)).request.id;
+    const results = received.filter((t) => t.afterTool).length;
+    check("which choosing YOLO does not answer", await heldUnderYOLO(work, async () => (await viewOf(run)).request?.id === second)
+      && received.filter((t) => t.afterTool).length === results);
     await choices.last().click();
-    check("denying it is recorded", await until(async () => !(await viewOf(run)).request, 20000) && (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "tool_result" && JSON.stringify(e.payload).includes(title)).length === 1);
+    check("denying it is recorded", await until(async () => !(await viewOf(run)).request, 20000) && (await eventsOf(run)).filter((e) => e.kind === "tool_result" && JSON.stringify(e.payload).includes(title)).length === 1);
     await idle();
     await say("Now ASK");
     check("the question shows", await shows(decision.getByText("Which color?")));
     await decision.getByRole("radio", { name: "Blue" }).check();
     const asked = (await viewOf(run)).request.id;
-    const answered = async () => (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "resolved" && e.payload.answers);
+    const answered = async () => (await eventsOf(run)).filter((e) => e.kind === "resolved" && e.payload.answers);
     const answeredBefore = (await answered()).length;
     await restart(null, moved);
     await page.reload();
@@ -447,6 +477,67 @@ try {
     const resolved = (await answered()).at(-1)?.payload ?? {};
     check("once, in the same run", (await answered()).length === answeredBefore + 1 && (await runOf(work)).id === run && (await viewOf(run)).run.state === "ready");
     check("as chosen", JSON.stringify(resolved.answers?.map((a) => a.selected)) === '[["Blue"],["Large"]]', JSON.stringify(resolved));
+
+    for (const { name: what, questions: list, entries } of formsOf(id)) {
+      step(`${name}: ${what}`);
+      form = list;
+      const [earlier, before] = [(await answered()).length, received.length];
+      await say("Next FORM");
+      check("the form shows, with nothing filled in", await shows(decision.getByText(list[0].question)) && await isBlank(decision));
+      await fill(decision, list, entries);
+      await decision.locator(".submit").click();
+      const over = await until(async () => (await answered()).length > earlier, 45000) && await idle();
+      const all = (await answered()).slice(earlier);
+      check("the answers are confirmed once, as given", over && all.length === 1 && recorded(all[0].payload.answers) === wanted(entries),
+        `${JSON.stringify(all.map((e) => e.payload))}\n${await decision.allTextContents()}\n${pane(run)}`);
+      // One turn to ask and one with the result: no key went on to the composer.
+      const since = received.slice(before);
+      check("the model gets those answers and nothing else", since.length === 2 && since[1].afterTool && !wrongIn(since[1].output, list, entries),
+        since[1]?.output === undefined ? `${since.length} turns` : `${since.length} turns; ${wrongIn(since[1].output, list, entries)}: ${since[1].output}`);
+      const recap = reading.locator("article.request").last();
+      await page.reload();
+      check("the recap shows them after a reload", await shows(recap.getByText("Answered question"))
+        && (await recap.locator(".chosen").count()) === entries.flatMap((e) => e.want.selected).length
+        && (await Promise.all(entries.filter((e) => e.want.text).map((e) => recap.getByText(`Answer: ${e.want.text}`).count()))).every((n) => n === 1), await recap.textContent());
+    }
+
+    step(`${name}: a tool that takes a while`);
+    const shown = toolCommand;
+    // Each CLI asks about bdd. Claude Code lets sleep, echo and touch pass.
+    toolCommand = "sleep 8 && bdd --version && echo waited-for";
+    await say("Slow TOOL");
+    check("it is asked about", await shows(choices), pane(run));
+    await choices.first().click();
+    // Allowed, it is no longer waiting for the user, though it prints nothing yet.
+    const allowed = await until(async () => (await state.getAttribute("data-state")) === "working" && (await choices.count()) === 0, 4000);
+    const states = [];
+    for (const end = Date.now() + 2000; Date.now() < end; await page.waitForTimeout(200)) states.push(await state.getAttribute("data-state"));
+    check("a silent tool keeps it Working", allowed && states.every((s) => s === "working"), `${states} ${await decision.allTextContents()}`);
+    let doubted = false;
+    check("until its result", await until(async () => {
+      doubted ||= await decision.getByText("Couldn’t confirm this answer").isVisible();
+      return received.at(-1).output?.includes("waited-for");
+    }, 20000) && await idle());
+    check("and the answer is not called unconfirmed", !doubted);
+
+    step(`${name}: a broader grant`);
+    // One command: Codex grants the parts of a longer one separately.
+    toolCommand = "bdd --version";
+    const version = execFileSync(join(bin, "bdd"), ["--version"], { env, encoding: "utf8" }).trim();
+    await say("Grant TOOL");
+    check("it is offered between allowing once and denying", await shows(choices) && (await choices.count()) >= 3, `${await choices.allTextContents()}`);
+    console.log(`       offered: ${(await choices.allTextContents()).join(" | ")}`);
+    await choices.nth(1).click();
+    check("it runs the tool", await until(() => received.at(-1).output?.includes(version), 20000) && await idle(), pane(run));
+    const asks = (await eventsOf(run)).filter((e) => e.kind === "request").length;
+    const turnsBefore = received.length;
+    const resultsBefore = (await eventsOf(run)).filter((e) => e.kind === "tool_result").length;
+    await say("Again TOOL");
+    check("and the same command is not asked about again", await until(() => received.length === turnsBefore + 2 && received.at(-1).output?.includes(version), 20000)
+      // The page can still show the Idle from before so short a turn.
+      && await until(async () => (await eventsOf(run)).filter((e) => e.kind === "tool_result").length > resultsBefore, 20000) && await stays(() => true) && await idle()
+      && (await eventsOf(run)).filter((e) => e.kind === "request").length === asks, pane(run));
+    toolCommand = shown;
 
     step(`${name}: messages to the letter`);
     const samples = {
@@ -480,7 +571,7 @@ try {
         check(`${what}: ${want === text ? "unchanged" : "trimmed"} at the model, once`, arrived && exactly(id, want) === 1, JSON.stringify(received.at(-1).text));
         check("  and confirmed", (await viewOf(run)).queue.state === "delivered");
         if (want !== text) {
-          const notices = (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "notice");
+          const notices = (await eventsOf(run)).filter((e) => e.kind === "notice");
           check("  with a notice of the original", notices.some((e) => e.payload.text.endsWith(text)));
         }
         continue;
@@ -489,7 +580,7 @@ try {
       await say(text);
       check(`${what}: refused, saying why`, await shows(conversation.locator(".composer").getByText(refusals[id]), 10000));
       check("  with nothing sent and the text kept", received.length === before && (await viewOf(run)).queue?.id === queue && (await box.inputValue()) === text);
-      check("  and the same session live and idle", (await runOf(work)).id === run && (await viewOf(run)).run.state === "ready" && (await state.getAttribute("data-state")) === "idle");
+      check("  and the same session live and idle", (await runOf(work)).id === run && (await viewOf(run)).run.state === "ready" && (await state.getAttribute("data-state")) === "idle", await state.getAttribute("data-state"));
       await box.fill("");
     }
 
@@ -508,6 +599,18 @@ try {
     await stop.click();
     check("stopping the turn delivers it, once", await until(() => turns(id, "Queued after all") === 1, 45000) && await idle() && turns(id, "Queued after all") === 1, (await conversation.locator(".composer").textContent()));
     check("in the same session", (await runOf(work)).id === run && (await viewOf(run)).run.state === "ready");
+
+    release = null;
+    await say("Meanwhile HOLD");
+    await until(() => release, 45000);
+    await say("Sent with no page open");
+    await conversation.locator(".queued").getByText("Sent with no page open").waitFor();
+    await page.goto("about:blank");
+    release();
+    check("a queued message is delivered once with no page open", await until(() => turns(id, "Sent with no page open") === 1, 45000)
+      && await stays(() => turns(id, "Sent with no page open") === 1));
+    await page.goto(`${base}/#conversation=${work}`);
+    check("and shows when it is opened again", await shows(reading.getByText("Sent with no page open")) && await idle());
 
     step(`${name}: end`);
     check("the session ends", await end(run));
@@ -551,6 +654,33 @@ try {
       && (await reading.getByText("Last words here").count()) === 0);
     check("neither card has moved", (await column(gone)) === "done" && (await column(kept)) === "done");
     for (const r of [again.run, other.run]) await api(`/api/runs/${r}/end`, {});
+  }
+
+  for (const id of ids) {
+    step(`${NAMES[id]}: model errors`);
+    const failing = await card("Model error card", "in_progress");
+    const { run } = await launch(failing, id, main, "Begin");
+    await until(async () => (await viewOf(run)).kickoff.state === "delivered", 45000);
+    await idle();
+    // Several times, as what a failed turn leaves behind depends on its timing.
+    const rounds = 8;
+    let [shown, taken] = [0, 0];
+    while (taken < rounds) {
+      const [bad, good] = [`Round ${taken} FAIL`, `Round ${taken} FINE`];
+      await say(bad);
+      await until(() => turns(id, bad) === 1, 20000);
+      if (await until(async () => (await reading.getByText("The stand-in refuses this turn.").count()) > taken, 5000)) shown++;
+      await idle();
+      await say(good);
+      if (!(await until(() => turns(id, good) === 1, 20000))) break;
+      await idle();
+      taken++;
+    }
+    const left = await viewOf(run);
+    check("each error shows", shown >= Math.max(taken, 1), `${shown} shown`);
+    check("and the next message is delivered, once the session is idle", taken === rounds, `${taken} of ${rounds}, then ${JSON.stringify(left.queue)}`);
+    check("in a session that stays live", left.run.state === "ready");
+    await api(`/api/runs/${run}/end`, {});
   }
 
   for (const id of ids) {

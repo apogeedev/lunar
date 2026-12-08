@@ -176,7 +176,7 @@ func startE2E(t *testing.T, prompt string) *e2e {
 	}
 	ctx := context.Background()
 	root, _ := filepath.EvalSymlinks(t.TempDir())
-	sockets, err := os.MkdirTemp("/tmp", "lc")
+	sockets, err := os.MkdirTemp("/tmp", "lunar-it-") // a name offline.sh lets through
 	if err != nil {
 		t.Fatal(err)
 	}
