@@ -361,12 +361,12 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   async function pick() {
     if (picking) return;
     picking = true;
-    error.textContent = "";
     paint();
     try {
       const added = await folderSource.pick();
-      // Null means the chooser was cancelled, which changes nothing.
+      // Null means the chooser was cancelled, which leaves everything as it was, any notice included.
       if (added) {
+        error.textContent = "";
         await loadSettings();
         wanted = { ...wanted, folderId: added.id };
         remember();
@@ -505,7 +505,10 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
 
   const dialog = openDialog({ class: "launcher", "aria-labelledby": "launch-title launch-card" }, form);
   const guard = (event) => { if (saving) event.preventDefault(); };
-  dialog.addEventListener("keydown", (event) => { if (event.key === "Escape") guard(event); });
+  dialog.addEventListener("keydown", (event) => {
+    // A held Escape that closed a menu must not go on to close the launcher.
+    if (event.key === "Escape" && (saving || event.repeat)) event.preventDefault();
+  });
   dialog.addEventListener("cancel", guard);
   // Folders, the mode and sign-ins may have been changed elsewhere.
   const refresh = () => {

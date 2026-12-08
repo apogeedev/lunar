@@ -127,8 +127,14 @@ try {
   writeFileSync(answer, join(work, "nowhere"));
   await addFolder();
   check("a chooser error is shown", await until(async () => (await launcher.locator(".notice").textContent()) !== "") && (await value("#launch-folder")) === "");
+  const notice = await launcher.locator(".notice").textContent();
+  writeFileSync(answer, "");
+  await addFolder();
+  check("cancelling after it keeps the notice and the prompt", notice !== "" && (await launcher.locator(".notice").textContent()) === notice
+    && (await value("#launch-folder")) === "" && (await value("#launch-prompt")) === "Look at this");
   writeFileSync(answer, repo);
   await addFolder();
+  check("adding a folder clears it", await until(async () => (await launcher.locator(".notice").textContent()) === ""));
   check("the added folder is selected", await until(async () => (await launcher.locator("#launch-folder").getAttribute("aria-label")) === `Repository: my repo, ${repo}`));
   check("and checked, with its path", (await options("#launch-folder").first().getAttribute("aria-selected")) === "true" && (await options("#launch-folder").first().textContent()) === `my repo${repo}`);
   check("Add folder… stays last, after a separator", (await options("#launch-folder").last().textContent()).startsWith("Add folder…")
@@ -183,6 +189,15 @@ try {
     check("typing finds an option", (await active()) === "extra-3");
     await press("Escape");
     check("Escape closes only the menu", await menu.isHidden() && await launcher.isVisible() && await focused("#launch-model") && (await value("#launch-model")) === "opus");
+    await press("Enter");
+    const reopened = await menu.isVisible();
+    for (let i = 0; i < 3; i++) await page.keyboard.down("Escape"); // all but the first are repeats
+    check("as does a held one", reopened && await menu.isHidden() && await launcher.isVisible() && await focused("#launch-model"));
+    await page.keyboard.up("Escape");
+    await press("Escape");
+    check("a second press closes the launcher", await until(async () => (await launcher.count()) === 0));
+    await launcherFor(draftCard, "Refine");
+    await trigger.focus();
     await press("ArrowDown", "ArrowDown", "Enter");
     check("Enter chooses and returns focus", (await value("#launch-model")) === "plain" && await menu.isHidden() && await focused("#launch-model"));
     await press("Enter", "Home", "Enter");
