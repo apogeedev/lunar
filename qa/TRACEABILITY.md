@@ -79,7 +79,7 @@ number of model turns, and the recap after a reload.
 
 Nothing above needs one, and no target here contacts one. These need an account
 and spend quota, so they are done by hand, only when someone chooses to, with
-`make run ARGS="-data /tmp/lunar-demo -addr 127.0.0.1:0"`:
+`tools/build.sh --launch -data /tmp/lunar-demo -addr 127.0.0.1:0`:
 
 - Signing in, and returning from the provider's page.
 - A model and effort chosen in the launcher being accepted by the provider.
