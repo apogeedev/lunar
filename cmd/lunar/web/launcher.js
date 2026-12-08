@@ -2,6 +2,7 @@
 import { launchRun, loadInteraction, loadRunByKey } from "./adapter.js";
 import { button, el } from "./dom.js";
 import { PICK_ERRORS } from "./folders.js";
+import { UNSUPPORTED } from "./followup.js";
 import { claim, createMemory, drop, edit, follow, isBlank, outcome, select, settle } from "./launch-model.js";
 
 const SETTLE_MS = 2000;
@@ -11,6 +12,7 @@ const MODES = {
   yolo: "YOLO — runtime actions run without the usual approval prompts.",
 };
 const LAUNCH_ERRORS = {
+  ...UNSUPPORTED,
   invalid: "That prompt can’t be sent. Remove any control characters and try again.",
   folder_unavailable: "That folder can’t be opened. Choose another one.",
   folder_not_found: "That folder is no longer registered. Choose another one.",

@@ -5,7 +5,7 @@ import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from
 import { button, el } from "./dom.js";
 import {
   accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, isEmpty, maySend,
-  reconcile, refused, rejected, turnActive,
+  reconcile, refused, rejected, turnActive, UNSUPPORTED,
 } from "./followup.js";
 
 const LIVE_MS = 1000;
@@ -246,7 +246,7 @@ export function composer(first, { activity, ended }) {
   function slot(kind, item) {
     if (!item || item.state === "delivered" || item.state === "cancelled") return null;
     const name = kind === "kickoff" ? "Your first message" : "Queued message";
-    const refused = item.error === "unsupported_tabs" ? "Not delivered · the runtime would turn its tabs into spaces; replace them to send it" : "Not delivered";
+    const refused = UNSUPPORTED[item.error] ? `Not delivered · ${UNSUPPORTED[item.error]}` : "Not delivered";
     let status;
     const actions = [];
     if (over) {
@@ -366,7 +366,7 @@ export function composer(first, { activity, ended }) {
       console.warn(error);
       if (!refused(error)) return; // the draft keeps the attempt, and says so
       change(id, (draft) => rejected(draft, attempt.id));
-      say(SEND_REFUSED[error.code] ?? "Lunar refused that message. Your text is kept.");
+      say(UNSUPPORTED[error.code] ? `Not sent. ${UNSUPPORTED[error.code]}` : SEND_REFUSED[error.code] ?? "Lunar refused that message. Your text is kept.");
     }
   }
 

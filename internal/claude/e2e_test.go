@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,9 +60,25 @@ var scenarios = map[string]struct {
 	"lines":   {"Bash", map[string]string{"command": "python3 -c 1\nnode -e 2 && rm -rf ./no-such-directory\n\n  echo done"}},
 }
 
+var reminder = regexp.MustCompile(`(?s)^<system-reminder>.*</system-reminder>\s*$`)
+
+// lastText is the last text of a message that is not Claude Code's own.
+func lastText(content json.RawMessage) (out string) {
+	var blocks []struct{ Type, Text string }
+	if json.Unmarshal(content, &out) == nil || json.Unmarshal(content, &blocks) != nil {
+		return out
+	}
+	for _, b := range blocks {
+		if b.Type == "text" && !reminder.MatchString(b.Text) {
+			out = b.Text
+		}
+	}
+	return out
+}
+
 // model answers a turn by the "scen:name" word in it, and a tool result with a
 // short reply.
-func model(t *testing.T) *httptest.Server {
+func model(t *testing.T, got func(string)) *httptest.Server {
 	var n atomic.Int64
 	var writing atomic.Value
 	planFile := regexp.MustCompile("/[^ \"\\\\]*/plans/[A-Za-z0-9_.-]+[.]md")
@@ -87,6 +104,9 @@ func model(t *testing.T) *httptest.Server {
 			if m.Role == "user" {
 				last = m.Content
 			}
+		}
+		if len(body.Tools) > 0 {
+			got(lastText(last))
 		}
 		block := map[string]any{"type": "text", "text": ""}
 		delta := map[string]any{"type": "text_delta", "text": "Choose:\n\n1. Yes\n2. No\n\nDone."}
@@ -141,6 +161,9 @@ type e2e struct {
 	c    *launch.Controller
 	run  runs.Run
 	sent int
+
+	mu  sync.Mutex
+	got []string // what the model was sent, a text for each call
 }
 
 func startE2E(t *testing.T, prompt string) *e2e {
@@ -157,7 +180,12 @@ func startE2E(t *testing.T, prompt string) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := model(t)
+	e := &e2e{t: t}
+	server := model(t, func(text string) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.got = append(e.got, text)
+	})
 	home, config, folder := filepath.Join(root, "home"), filepath.Join(root, "config"), filepath.Join(root, "project")
 	for _, dir := range []string{home, config, folder} {
 		os.MkdirAll(dir, 0o700)
@@ -182,7 +210,7 @@ func startE2E(t *testing.T, prompt string) *e2e {
 		t.Fatal(err)
 	}
 	adapter := New(Options{Dir: filepath.Join(root, "adapter"), Bin: bin, Config: config})
-	e := &e2e{t: t, m: m, c: launch.New(m, store, launch.Options{Workspace: root, Adapters: map[string]launch.Adapter{"claude": adapter}})}
+	e.m, e.c = m, launch.New(m, store, launch.Options{Workspace: root, Adapters: map[string]launch.Adapter{"claude": adapter}})
 	t.Cleanup(func() {
 		if t.Failed() && e.run.ID != "" {
 			if term, err := m.Terminal(ctx, e.run.ID); err == nil {
@@ -307,7 +335,7 @@ func TestE2EConversation(t *testing.T) {
 	e.until("kicked off", func(v launch.View) bool { return v.Kickoff.State == runs.Delivered })
 	e.idle()
 
-	e.send("!echo not a shell command")
+	e.send(" !echo not a shell command")
 	e.idle()
 	e.send(strings.Repeat("a long folded paste, é ", 100))
 	e.idle()
@@ -447,65 +475,38 @@ func TestE2ETypedMarkup(t *testing.T) {
 	}
 }
 
-func TestE2ELiteralPasteMarkupIsRetained(t *testing.T) {
-	for _, tag := range []string{"pasted_content", "PASTED_CONTENT", "Pasted_Content"} {
-		t.Run(tag, func(t *testing.T) {
-			testE2EInputIsRetained(t, "Context:\n<"+tag+" id=\"literal\">\nscen:one\n</"+tag+" id=\"literal\">\nEnd.", "unsupported_input")
-		})
-	}
-}
+var envelope = regexp.MustCompile(`(?s)^\n\n<pasted_content id="(\w+)">\n(.*)\n</pasted_content id="(\w+)">\n$`)
 
-func TestE2ETabsAreRetained(t *testing.T) {
-	testE2EInputIsRetained(t, "all:\n\tgo build", "unsupported_tabs")
-}
-
-func testE2EInputIsRetained(t *testing.T, prompt, code string) {
-	e := startE2E(t, prompt)
+// What Lunar agrees to send reaches the model to the letter, inside the envelope
+// Claude Code gives a folded paste.
+func TestE2ETransport(t *testing.T) {
+	e := startE2E(t, "  "+unchanged[0])
 	e.trust()
-	ctx := context.Background()
-	var sendErr error
-	var v launch.View
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
-		if err := e.m.Reconcile(ctx); err != nil {
-			t.Fatal(err)
-		}
-		sendErr = e.c.Tick(ctx)
-		var err error
-		v, err = e.c.View(ctx, e.run.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if v.Kickoff.State == runs.Failed {
-			if !errors.Is(sendErr, launch.ErrUnsupportedInput) || v.Kickoff.Text != prompt || v.Kickoff.Error != code {
-				t.Fatalf("error %v, kickoff %+v", sendErr, v.Kickoff)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("input did not fail: %+v, error %v", v.Kickoff, sendErr)
+	e.until("kicked off", func(v launch.View) bool { return v.Kickoff.State == runs.Delivered })
+	e.idle()
+	for _, texts := range changed {
+		if err := e.c.Send(context.Background(), e.run.ID, launch.Input{ID: "refused", Text: texts[0]}); !errors.Is(err, launch.ErrUnsupportedInput) {
+			t.Errorf("%+q: %v", texts[0], err)
 		}
 	}
-	// A later poll must not retry the failed input, and Claude must still be at
-	// its empty composer: no escaped prompt reached the model or transcript.
-	if err := e.c.Tick(ctx); err != nil {
-		t.Fatal(err)
+	for _, text := range unchanged {
+		e.send(text)
+		e.idle()
 	}
-	if messages, requests := e.events("message"), e.events(runs.EventRequest); len(messages) != 0 || len(requests) != 0 {
-		t.Fatalf("messages %v, requests %v", messages, requests)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	want := append([]string{"  " + unchanged[0]}, unchanged...)
+	if len(e.got) != len(want) {
+		t.Fatalf("the model got %d texts, not %d: %+q", len(e.got), len(want), e.got)
 	}
-	term, err := e.m.Terminal(ctx, e.run.ID)
-	if err != nil {
-		t.Fatal(err)
+	for i, got := range e.got {
+		if m := envelope.FindStringSubmatch(got); m != nil {
+			got = m[2]
+		}
+		if got != want[i] {
+			t.Errorf("sent %+q\n got %+q", want[i], got)
+		}
 	}
-	frame, err := term.Frame(ctx)
-	if err != nil || parseScreen(frame).kind != composerScreen || strings.TrimSpace(parseScreen(frame).text) != "" {
-		t.Fatalf("composer after failed input: %v\n%s", err, frame)
-	}
-	// Once dismissed it holds up nothing.
-	if _, err := e.c.Cancel(ctx, e.run.ID, v.Kickoff.ID, "dismiss"); err != nil {
-		t.Fatal(err)
-	}
-	e.send("sent instead")
 }
 
 func TestE2EPlan(t *testing.T) {

@@ -171,6 +171,13 @@ type Adapter interface {
 	End(ctx context.Context, run runs.Run) error
 }
 
+// TextChecker is an Adapter whose runtime changes some texts on their way to the
+// model. CheckText reports one as ErrUnsupportedInput, so that it is refused before
+// it is accepted. text is what Submit would be given.
+type TextChecker interface {
+	CheckText(text string) error
+}
+
 // Driver is an Adapter that also acts on a run unprompted, as one that approves
 // requests under the run's permission mode does. Drive is called only on a live
 // run being driven forward, never while it is only being read or ended.

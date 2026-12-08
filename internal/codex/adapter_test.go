@@ -309,6 +309,10 @@ func TestSubmit(t *testing.T) {
 	if _, err := send(long, empty, composerFrame("[Pasted Content 2000 chars]"), empty); err != nil {
 		t.Fatal(err)
 	}
+	// A tall paste that is not folded scrolls.
+	if _, err := send(strings.Repeat("line\n", 60)+"end", empty, composerFrame("line      ↑\n  line\n  end"), empty); err != nil {
+		t.Fatal(err)
+	}
 	// An unconfirmed paste is never submitted, and is not "not sent".
 	p, err = send("hello", empty, composerFrame("[Pasted Content 9 chars]"))
 	if err == nil || errors.Is(err, runs.ErrNotSent) || len(p.writes) != 1 {

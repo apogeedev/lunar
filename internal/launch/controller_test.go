@@ -402,6 +402,24 @@ func TestTrust(t *testing.T) {
 
 // Reading the end of one run, however long it takes, holds up no other run,
 // whether Tick found the run ended or a user is ending it.
+func TestUnsupportedTextIsRefusedAtOnce(t *testing.T) {
+	f := newFixture(t, "none")
+	ctx := context.Background()
+	req := f.request("k1")
+	req.Prompt = "a TABS b"
+	if run, err := f.c.Launch(ctx, req); !errors.Is(err, ErrUnsupportedTabs) || run.ID != "" {
+		t.Fatalf("run %+v, err %v", run, err)
+	}
+	// Nothing was reserved: the same key and card can start.
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	f.idle(run.ID)
+	err := f.c.Send(ctx, run.ID, Input{ID: "i1", Text: "a TABS b"})
+	if !errors.Is(err, ErrUnsupportedInput) || UnsupportedCode(err) != "unsupported_tabs" || f.view(run.ID).Queue != nil {
+		t.Fatalf("err %v, queue %+v", err, f.view(run.ID).Queue)
+	}
+}
+
 func TestSlowEndHoldsUpNoOtherRun(t *testing.T) {
 	for _, byUser := range []bool{false, true} {
 		t.Run(fmt.Sprint("byUser=", byUser), func(t *testing.T) {

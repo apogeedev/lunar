@@ -5,6 +5,7 @@ import { decideTrust, loadCard, loadEvents, loadInteraction, loadLatestRun, load
 import { composer } from "./composer.js";
 import { HEADINGS, confirmedAnswers, resolvedHeading, unconfirmed } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
+import { UNSUPPORTED } from "./followup.js";
 import { blocks, diffLines, elapsed, looksLikeDiff, markdown, toolInput, transcript } from "./transcript.js";
 
 const RUNS_MS = 2000;
@@ -404,7 +405,7 @@ function launchBanner(card, shownRun, changed) {
     // The runtime would have changed the text, so none of it was written.
     if (kickoff.state === "failed") {
       return text("rejected", `${runtime} can’t receive this prompt unchanged`,
-        `${kickoff.error === "unsupported_tabs" ? "It would turn the tabs in it into spaces. " : ""}It was not sent. Your prompt is saved; edit it and start again after this session ends.`);
+        `${UNSUPPORTED[kickoff.error] ?? ""} It was not sent. Your prompt is saved; edit it and start again after this session ends.`);
     }
     if (kickoff.state === "unknown") {
       return text("unknown", `Couldn’t confirm that ${runtime} received your prompt`,

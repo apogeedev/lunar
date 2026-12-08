@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 
@@ -48,8 +49,9 @@ type Options struct {
 type Adapter struct{ opts Options }
 
 var (
-	_ launch.Adapter = (*Adapter)(nil)
-	_ launch.Checker = (*Adapter)(nil)
+	_ launch.Adapter     = (*Adapter)(nil)
+	_ launch.Checker     = (*Adapter)(nil)
+	_ launch.TextChecker = (*Adapter)(nil)
 )
 
 // New makes an Adapter.
@@ -144,15 +146,6 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 // FirstTurn implements launch.Adapter: the context goes in at startup.
 func (a *Adapter) FirstTurn(_, prompt string) string { return prompt }
 
-// typed is what is pasted for text. A leading "!" would turn the composer into
-// a shell prompt, which a leading space prevents.
-func typed(text string) string {
-	if strings.HasPrefix(text, "!") {
-		return " " + text
-	}
-	return text
-}
-
 // Claude Code escapes literal pasted_content tags inside its own folded-paste
 // envelope. The model receives extra backslashes, and the transcript cannot
 // acknowledge the original text. Refuse this input before touching the pane.
@@ -168,6 +161,66 @@ func hasLiteralPasteTag(text string) bool {
 		return r
 	}, norm.NFKC.String(text))
 	return literalPasteTag.MatchString(text)
+}
+
+// folds reports whether a paste is sure to be folded, which keeps more of it as
+// it is. Claude Code folds from three line breaks or some 800 characters.
+func folds(text string) bool {
+	return strings.Count(text, "\n") > 2 || utf8.RuneCountInString(text) > 1000
+}
+
+// ignorable are the invisible characters Claude Code drops, or stops at to have
+// Enter pressed again, and the separators it turns into line breaks.
+func ignorable(r rune) bool {
+	return unicode.Is(unicode.Cf, r) && !unicode.Is(unicode.Prepended_Concatenation_Mark, r) ||
+		unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) || unicode.Is(unicode.Variation_Selector, r) ||
+		r == '\u2028' || r == '\u2029'
+}
+
+// hidden reports whether text has ignorable characters other than where they
+// belong: in emoji, and joining letters of the scripts that use joiners. What it
+// lets through wrongly is never acknowledged, as only the same text is.
+func hidden(text string) bool {
+	runes := []rune(text)
+	flag := false // in a flag spelled with tag characters
+	for i, r := range runes {
+		tag := r >= 0xE0020 && r <= 0xE007F
+		flag = r == 0x1F3F4 || flag && tag
+		joined := i > 0 && i+1 < len(runes) && runes[i-1] >= 0x590 && runes[i+1] >= 0x590
+		switch {
+		case !ignorable(r), tag && flag, r == 0xFE0E || r == 0xFE0F,
+			r == 0x200D && joined, r == 0x200C && joined && !folds(text):
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// CheckText implements launch.TextChecker: it refuses what Claude
+// Code 2.1.339 was seen to change between its composer and the model.
+func (a *Adapter) CheckText(text string) error {
+	last, _ := utf8.DecodeLastRuneInString(text)
+	var err error
+	switch {
+	case hasLiteralPasteTag(text):
+		return fmt.Errorf("Claude Code escapes literal pasted_content markup: %w", launch.ErrUnsupportedInput)
+	// Each becomes four spaces, folded or not.
+	case strings.Contains(text, "\t"):
+		err = launch.ErrUnsupportedTabs
+	// This would make the composer a shell prompt.
+	case strings.HasPrefix(text, "!"):
+		err = launch.ErrUnsupportedStart
+	// Space is dropped from the end, and a line break even from a folded paste.
+	// After a backslash, Enter starts a new line.
+	case last == '\n', last == '\\', unicode.IsSpace(last) && !folds(text):
+		err = launch.ErrUnsupportedEnd
+	case hidden(text), !folds(text) && !norm.NFC.IsNormalString(text):
+		err = launch.ErrUnsupportedCharacters
+	default:
+		return nil
+	}
+	return fmt.Errorf("Claude Code: %w", err)
 }
 
 // await reads frames until ok, or fails after the adapter's wait.
@@ -202,29 +255,24 @@ func (a *Adapter) Submit(ctx context.Context, run runs.Run, term launch.Terminal
 	if before.kind != composerScreen {
 		return fmt.Errorf("no composer: %w", runs.ErrNotSent)
 	}
-	if hasLiteralPasteTag(text) {
-		return fmt.Errorf("Claude Code escapes literal pasted_content markup: %w", launch.ErrUnsupportedInput)
+	if err := a.CheckText(text); err != nil {
+		return err
 	}
-	// Its composer turns every pasted tab into four spaces, folded or not.
-	if strings.Contains(text, "\t") {
-		return fmt.Errorf("Claude Code: %w", launch.ErrUnsupportedTabs)
-	}
-	paste := typed(text)
 	// A folded paste, or this very text, would pass for the new one.
-	if strings.Contains(before.text, "[Pasted text #") || holds(before.text, paste) {
+	if strings.Contains(before.text, "[Pasted text #") || holds(before.text, text) {
 		return fmt.Errorf("the composer already holds a draft: %w", runs.ErrNotSent)
 	}
 	// Noted first, so that the transcript can be matched even after a crash.
 	if err := a.note(run, "sent", text); err != nil {
 		return errors.Join(err, runs.ErrNotSent)
 	}
-	if err := term.Paste(ctx, paste); err != nil {
+	if err := term.Paste(ctx, text); err != nil {
 		return err
 	}
 	// Enter is refused, having written nothing, if the screen redraws after it
 	// was read, as a starting CLI does: read it again.
 	for deadline := time.Now().Add(a.opts.Wait); ; time.Sleep(30 * time.Millisecond) {
-		_, err = a.await(ctx, term, func(s screen) bool { return s.kind == composerScreen && s.text != before.text && holds(s.text, paste) })
+		_, err = a.await(ctx, term, func(s screen) bool { return s.kind == composerScreen && s.text != before.text && holds(s.text, text) })
 		if err != nil {
 			return fmt.Errorf("the composer does not show the pasted text alone: %w", err)
 		}
@@ -251,7 +299,7 @@ func (a *Adapter) Interrupt(ctx context.Context, run runs.Run, term launch.Termi
 	}
 	last := a.lastNote(run, "sent")
 	restored := func(s screen) bool {
-		return last != "" && s.kind == composerScreen && !s.working && holds(s.text, typed(last))
+		return last != "" && s.kind == composerScreen && !s.working && holds(s.text, last)
 	}
 	deadline := time.Now().Add(min(a.opts.Wait, time.Second))
 	for time.Now().Before(deadline) {

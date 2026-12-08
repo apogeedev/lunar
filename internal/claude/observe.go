@@ -979,7 +979,7 @@ func (o *observation) entry(e entry, sent []json.RawMessage) {
 	// The latest send of this text is the one the transcript shows.
 	for i := len(sent) - 1; i >= 0; i-- {
 		var wire string
-		if json.Unmarshal(sent[i], &wire) == nil && comparable(typed(wire)) == comparable(shown) {
+		if json.Unmarshal(sent[i], &wire) == nil && acknowledges(shown, wire) {
 			record.Accepts = wire
 			break
 		}
@@ -1003,16 +1003,20 @@ func userText(s string, typedIn bool) (string, bool) {
 			return "", false
 		}
 	}
-	if pasted.MatchString(s) {
+	// A message that is one folded paste is kept to the letter.
+	if m := pasted.FindStringSubmatchIndex(s); m != nil && strings.Trim(s[:m[0]]+s[m[1]:], "\n") == "" {
+		s = s[m[2]:m[3]]
+	} else if m != nil {
 		s = strings.Trim(pasted.ReplaceAllString(s, "$1"), "\n")
 	}
 	return s, strings.TrimSpace(s) != ""
 }
 
-// comparable undoes what Claude Code changes in a paste: space around the text
-// may be dropped, and tabs, which Submit now refuses, became spaces.
-func comparable(s string) string {
-	return strings.TrimSpace(strings.ReplaceAll(s, "\t", "    "))
+// acknowledges reports whether the transcript shows wire as it was sent. Only a
+// slash command, which is stored in parts, may differ in the space around them.
+func acknowledges(shown, wire string) bool {
+	return shown == wire ||
+		strings.HasPrefix(wire, "/") && slices.Equal(strings.Fields(shown), strings.Fields(wire))
 }
 
 // closeCalls resolves every request still waiting when a turn is stopped.

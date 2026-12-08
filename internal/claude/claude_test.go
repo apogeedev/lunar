@@ -269,7 +269,7 @@ func TestCommand(t *testing.T) {
 
 func TestTranscriptCursorAndAcknowledgment(t *testing.T) {
 	r := newRig(t)
-	wire := "-a\n\tb"
+	wire := "-a\n    b"
 	r.a.note(r.run, "sent", wire)
 	r.said("m1", "user", "\n\n<pasted_content id=\"ab\">\n-a\n    b\n</pasted_content id=\"ab\">\n")
 	r.said("m2", "assistant", []any{map[string]any{"type": "text", "text": "hi"}})
@@ -589,16 +589,61 @@ func TestLiteralPasteMarkupFailsBeforeWriting(t *testing.T) {
 	}
 }
 
-func TestTabsFailBeforeWriting(t *testing.T) {
-	for _, text := range []string{"all:\n\tgo build", strings.Repeat("a long folded paste ", 100) + "\t"} {
-		r := newRig(t)
-		p := &pane{frame: composer("", "x")}
-		err := r.a.Submit(context.Background(), r.run, p, text)
-		if !errors.Is(err, launch.ErrUnsupportedTabs) || !errors.Is(err, launch.ErrUnsupportedInput) || len(p.got) != 0 {
-			t.Fatalf("err %v, writes %q", err, p.got)
+// Texts as the model was seen to receive them from Claude Code 2.1.339; e2e_test
+// sends the first list to the installed one.
+var (
+	long      = strings.Repeat("a long folded paste ", 100)
+	unchanged = []string{
+		" ! after a space", "   leading spaces", "\n\nleading breaks", "a  \n    b\n  c", "a\\\nb", "/usr/bin is a path",
+		"1\n2\n3", "1\n2\n3\n4", long + "end", long, "\n\n  " + long, long + "e\u0301",
+		"\u00e9 漢 a\u00a0b", "👩\u200d👩\u200d👧 ❤\ufe0f ok", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
+	}
+	changed = map[error][]string{
+		launch.ErrUnsupportedTabs:  {"all:\n\tgo build", long + "\t"},
+		launch.ErrUnsupportedStart: {"! literal bang probe", "!" + long},
+		launch.ErrUnsupportedEnd:   {"trailing spaces probe   ", "a\n", "a\u00a0", "path\\", long + "\n", long + "\\"},
+		launch.ErrUnsupportedCharacters: {"e\u0301", "\u212b", "a\u200bb", "a\u200db", "a\u200cb", "a\u00adb", "a\u2060b", "a\u200fb",
+			"a\u202eb", "a\u2028b", "a\u3164b", "a\u034fb", "a\U000e0041b", "a\U000e0100b", "a\ufeffb", long + "a\u200bb"},
+	}
+)
+
+func TestChangedTextFailsBeforeWriting(t *testing.T) {
+	for want, texts := range changed {
+		for _, text := range texts {
+			r := newRig(t)
+			p := &pane{frame: composer("", "x")}
+			err := r.a.Submit(context.Background(), r.run, p, text)
+			if !errors.Is(err, want) || !errors.Is(err, launch.ErrUnsupportedInput) || len(p.got) != 0 {
+				t.Errorf("%+q: err %v, writes %q", text, err, p.got)
+			}
+			if sent := r.a.lastNote(r.run, "sent"); sent != "" {
+				t.Errorf("unexpected send note %q", sent)
+			}
 		}
-		if sent := r.a.lastNote(r.run, "sent"); sent != "" {
-			t.Fatalf("unexpected send note %q", sent)
+	}
+	for _, text := range unchanged {
+		if err := newRig(t).a.CheckText(text); err != nil {
+			t.Errorf("%+q: %v", text, err)
+		}
+	}
+}
+
+func TestOnlyTheSameTextAcknowledges(t *testing.T) {
+	fold := func(s string) string {
+		return "\n\n<pasted_content id=\"ab\">\n" + s + "\n</pasted_content id=\"ab\">\n"
+	}
+	for _, c := range []struct {
+		wire, stored string
+		same         bool
+	}{
+		{"a", "a", true}, {"\n a", "\n a", true}, {"a  ", "a", false}, {"!a", " !a", false}, {"a\tb", "a    b", false},
+		{"\n\n a\nb ", fold("\n\n a\nb "), true}, {"a\nb ", fold("a\nb"), false},
+	} {
+		r := newRig(t)
+		r.a.note(r.run, "sent", c.wire)
+		r.said("m1", "user", c.stored)
+		if seen := r.observe(""); len(seen.Records) != 1 || (seen.Records[0].Accepts == c.wire) != c.same {
+			t.Errorf("%q stored as %q: %+v", c.wire, c.stored, seen.Records)
 		}
 	}
 }

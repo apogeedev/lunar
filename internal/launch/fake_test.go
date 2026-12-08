@@ -262,6 +262,14 @@ func (a *fakeAdapter) Observe(_ context.Context, _ runs.Run, frame, cursor strin
 	return seen, nil
 }
 
+// CheckText refuses what names the reason.
+func (a *fakeAdapter) CheckText(text string) error {
+	if strings.Contains(text, "TABS") {
+		return ErrUnsupportedTabs
+	}
+	return nil
+}
+
 func (a *fakeAdapter) Submit(ctx context.Context, _ runs.Run, term Terminal, text string) error {
 	if err := term.Paste(ctx, text); err != nil {
 		return err

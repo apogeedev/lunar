@@ -510,8 +510,15 @@ func holds(input, text string) bool {
 	if input == fmt.Sprintf("[Pasted Content %d chars]", utf8.RuneCountInString(text)) {
 		return true
 	}
-	shown, want := squash(input), squash(text)
-	return shown != "" && strings.HasSuffix(want, shown)
+	want := squash(text)
+	ends := func(input string) bool {
+		shown := squash(input)
+		return shown != "" && strings.HasSuffix(want, shown)
+	}
+	// A box that scrolls has an arrow at the end of its first row.
+	first, rest, tall := strings.Cut(input, "\n")
+	first, scrolls := strings.CutSuffix(first, "↑")
+	return ends(input) || tall && scrolls && ends(first+"\n"+rest)
 }
 
 // Submit implements launch.Adapter.

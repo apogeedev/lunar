@@ -16,6 +16,15 @@ export const maySend = (draft, text) => !draft.attempt || draft.attempt.text ===
 
 export const attemptFor = (draft, request, newID) => draft.attempt ?? { id: newID(), ...request };
 
+// Why a runtime cannot be given a text as it is, by Lunar's error code.
+export const UNSUPPORTED = {
+  unsupported_tabs: "The runtime would turn its tabs into spaces. Replace them to send it.",
+  unsupported_start: "The runtime would run it as a shell command, as it starts with “!”. Start it with a space or a word to send it.",
+  unsupported_end: "The runtime would change how it ends. Remove any space, line break or backslash at its end to send it.",
+  unsupported_characters: "The runtime would drop or replace invisible or decomposed characters in it. Retype accented or pasted parts to send it.",
+  unsupported_input: "The runtime can’t receive it unchanged. Edit it to send it.",
+};
+
 // A refusal that proves Lunar does not hold what was asked; other failures leave
 // its fate open.
 export const refused = (error) => [400, 404, 409].includes(error.status);

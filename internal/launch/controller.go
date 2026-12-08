@@ -33,9 +33,36 @@ var (
 	// ErrUnsupportedInput means the runtime would change this input before it
 	// reaches the agent. Nothing was written and the original text is retained.
 	ErrUnsupportedInput = errors.New("runtime cannot deliver this input unchanged")
-	// ErrUnsupportedTabs is ErrUnsupportedInput because of the tabs in it.
-	ErrUnsupportedTabs = fmt.Errorf("it replaces tabs: %w", ErrUnsupportedInput)
+	// Each of these is ErrUnsupportedInput for a reason the user can act on.
+	ErrUnsupportedTabs  error = unsupported{"unsupported_tabs", "it replaces tabs"}
+	ErrUnsupportedStart error = unsupported{"unsupported_start", "it runs text after a leading ! as a command"}
+	// ErrUnsupportedEnd is for space, a line break or a backslash ending it.
+	ErrUnsupportedEnd error = unsupported{"unsupported_end", "it changes how the text ends"}
+	// ErrUnsupportedCharacters is for invisible or decomposed characters.
+	ErrUnsupportedCharacters error = unsupported{"unsupported_characters", "it replaces some characters"}
 )
+
+type unsupported struct{ code, reason string }
+
+func (u unsupported) Error() string { return u.reason + ": " + ErrUnsupportedInput.Error() }
+func (u unsupported) Unwrap() error { return ErrUnsupportedInput }
+
+// UnsupportedCode names, for the page, why an input is ErrUnsupportedInput.
+func UnsupportedCode(err error) string {
+	var u unsupported
+	if errors.As(err, &u) {
+		return u.code
+	}
+	return "unsupported_input"
+}
+
+// check refuses a text the adapter says its runtime would change.
+func check(adapter Adapter, wire string) error {
+	if c, ok := adapter.(TextChecker); ok {
+		return c.CheckText(wire)
+	}
+	return nil
+}
 
 // Options configures a Controller.
 type Options struct {
@@ -199,8 +226,12 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 		return runs.Run{}, err
 	}
 	system += "\n" + RunMark(runID)
+	wire := adapter.FirstTurn(system, prompt)
+	if err := check(adapter, wire); err != nil {
+		return runs.Run{}, err
+	}
 	first := runs.Kickstart{FolderID: req.FolderID, RunID: runID,
-		Input: runs.Input{Text: prompt, Wire: adapter.FirstTurn(system, prompt)}}
+		Input: runs.Input{Text: prompt, Wire: wire}}
 	run, err := c.runs.StartWithKickoff(ctx, spec, req.Key, first, func(run runs.Run) (runs.Command, error) {
 		ctx := context.WithoutCancel(ctx)
 		command, err := adapter.Command(ctx, Start{Run: run, System: system})
@@ -532,10 +563,8 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, ErrUnsupportedTabs):
-		return errors.Join(err, c.runs.SettleInput(ctx, run.ID, next.ID, runs.Failed, "unsupported_tabs"))
 	case errors.Is(err, ErrUnsupportedInput):
-		return errors.Join(err, c.runs.SettleInput(ctx, run.ID, next.ID, runs.Failed, "unsupported_input"))
+		return errors.Join(err, c.runs.SettleInput(ctx, run.ID, next.ID, runs.Failed, UnsupportedCode(err)))
 	case errors.Is(err, runs.ErrNotSent):
 		return c.runs.SettleInput(ctx, run.ID, next.ID, runs.Queued, "not_sent")
 	default:
@@ -890,6 +919,13 @@ func (c *Controller) Send(ctx context.Context, runID string, in Input) error {
 				return err
 			}
 			if _, err := c.current(ctx, runID, in.Request); err != nil {
+				return err
+			}
+			run, err := c.runs.Run(ctx, runID)
+			if err != nil {
+				return err
+			}
+			if err := check(c.opts.Adapters[run.Runtime], text); err != nil {
 				return err
 			}
 		}

@@ -141,7 +141,8 @@ const model = createServer(async (req, res) => {
       // A refused call's result and the next message can share an entry.
       const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
       const at = blocks.findLastIndex((b) => b.type === "tool_result");
-      const text = textOf(blocks.slice(at + 1)).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "");
+      const own = /^<system-reminder>[\s\S]*<\/system-reminder>\s*$/;
+      const text = textOf(blocks.slice(at + 1).filter((b) => b.text && !own.test(b.text)));
       await turn("claude", text, at >= 0 && !text.trim(), raw, res, wire);
     }
   }
@@ -307,6 +308,13 @@ try {
     await box.press("Enter");
   };
   const turns = (runtime, text) => received.filter((t) => t.runtime === runtime && !t.afterTool && t.text.includes(text)).length;
+  // How often the model got exactly this text. Claude Code puts a folded paste
+  // in an envelope, and Codex gets Lunar's context ahead of the first message.
+  const exactly = (runtime, text, kickoff = false) => received.filter((t) => {
+    if (t.runtime !== runtime || t.afterTool) return false;
+    const got = t.text.match(/^\n\n<pasted_content id="\w+">\n([\s\S]*)\n<\/pasted_content id="\w+">\n$/)?.[1] ?? t.text;
+    return got === text || (kickoff && runtime === "codex" && got.endsWith(`\n${text}`));
+  }).length;
   // Asks the runtime, not Lunar, whether a reply is complete.
   const hasFinished = async (id, run, text) => {
     if (id !== "opencode") {
@@ -353,7 +361,7 @@ try {
       await trust.click();
     }
     check("a tool permission is asked", await shows(decision.getByText(`bdd show ${work}`)), await banner.textContent());
-    check("the prompt arrived once, as typed", turns(id, first) === 1, JSON.stringify(received.filter((t) => t.runtime === id).map((t) => t.text)));
+    check("the prompt arrived once, as typed", exactly(id, first, true) === 1, JSON.stringify(received.filter((t) => t.runtime === id).map((t) => t.text)));
     check("with Lunar's context for the card", received.some((t) => t.runtime === id && t.body.includes(`You were started from Lunar on card ${work}`)));
     check("the rail asks for attention", await until(async () => (await railItem(run).textContent()).includes("Needs attention")));
     const choices = decision.locator(".decision-choices button");
@@ -383,21 +391,34 @@ try {
     const resolved = (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "resolved").at(-1).payload;
     check("as chosen", JSON.stringify(resolved.answers?.map((a) => a.selected)) === '[["Blue"],["Large"]]', JSON.stringify(resolved));
 
-    step(`${name}: a message with tabs`);
-    const tabbed = "all:\n\tgo build\tnow";
-    if (id === "claude") {
-      // Its composer would turn them into spaces.
-      const before = received.length;
-      await say(tabbed);
-      const refused = conversation.locator('[data-slot="queue"]');
-      check("is refused, saying why", await shows(refused.getByText("would turn its tabs into spaces")));
-      check("with nothing sent", received.length === before && (await viewOf(run)).queue.state === "failed");
-      await refused.getByRole("button", { name: "Move to composer" }).click();
-      check("and its text kept as typed", await until(async () => (await box.inputValue()) === tabbed));
+    step(`${name}: messages to the letter`);
+    const samples = {
+      "a leading !": ["! literal bang probe", { claude: "shell command" }],
+      "trailing spaces": ["trailing spaces probe   ", { claude: "how it ends" }],
+      "leading spaces": ["  leading spaces probe\n    indented", {}],
+      tabs: ["all:\n\tgo build\tnow", { claude: "tabs into spaces" }],
+      "shell characters": ["-dash \"$HOME\" `x` $(y) \\ ; é漢\n\n  two  spaces", {}],
+      "a long paste": [`${"  long line é漢\n".repeat(60)}end`.trimStart(), {}],
+    };
+    for (const [what, [text, refusals]] of Object.entries(samples)) {
+      if (!refusals[id]) {
+        // Codex trims both ends, and the transcript then says so.
+        const want = id === "codex" ? text.trim() : text;
+        await say(text);
+        const arrived = await until(() => exactly(id, want) === 1, 45000) && await idle();
+        check(`${what}: ${want === text ? "unchanged" : "trimmed"} at the model, once`, arrived && exactly(id, want) === 1, JSON.stringify(received.at(-1).text));
+        check("  and confirmed", (await viewOf(run)).queue.state === "delivered");
+        if (want !== text) {
+          const notices = (await api(`/api/runs/${run}/events`)).events.filter((e) => e.kind === "notice");
+          check("  with a notice of the original", notices.some((e) => e.payload.text.endsWith(text)));
+        }
+        continue;
+      }
+      const [before, queue] = [received.length, (await viewOf(run)).queue?.id];
+      await say(text);
+      check(`${what}: refused, saying why`, await shows(conversation.locator(".composer").getByText(refusals[id]), 10000));
+      check("  with nothing sent and the text kept", received.length === before && (await viewOf(run)).queue?.id === queue && (await box.inputValue()) === text);
       await box.fill("");
-    } else {
-      await say(tabbed);
-      check("reaches the model unchanged, once", await until(() => turns(id, tabbed) === 1, 45000) && await idle() && turns(id, tabbed) === 1);
     }
 
     step(`${name}: queue and interrupt`);
