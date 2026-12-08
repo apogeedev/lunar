@@ -8,8 +8,12 @@ import { fileURLToPath } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const binary = join(root, "bin", "lunar");
 
-// Playwright's unroute lets a request go that a handler still holds. The handler
-// then finds it handled, which is no failure of the page or the check.
+// Playwright's page.unroute() and context.unroute() do not wait for a handler
+// that is still running: they let its request continue. When that handler then
+// calls route.continue(), fulfill() or abort(), Playwright throws "Route is
+// already handled!", which nothing awaits. That is no failure of the page or the
+// check. Playwright gives the error no class or code, so its text has to do; any
+// other rejection still ends the script.
 process.on("unhandledRejection", (error) => {
   if (!String(error?.message).includes("Route is already handled")) throw error;
 });

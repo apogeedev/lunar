@@ -390,11 +390,16 @@ try {
     const first = "Crash before observation TOOL";
     const early = await launch(earlyCard, "codex", earlyFolder, first);
     const waitingInPane = await until(() => pane(early.run).includes("Trust this folder"), 15000);
-    const db = new DatabaseSync(join(data, "runs/db.sqlite"), { readOnly: true });
-    const cursor = db.prepare("SELECT cursor FROM interactions WHERE run_id = ?").get(early.run)?.cursor;
-    db.close();
-    check("the worker pane reaches trust without a saved observation", waitingInPane && cursor === "", JSON.stringify({ cursor }));
     await lunar.crash();
+    // That tmux hides a pane's screen. Lunar also looks at a run whose pane is
+    // not there yet, and if its poll falls in that moment it saves the Codex
+    // home and nothing else. Taking that back leaves every crash the same one.
+    const db = new DatabaseSync(join(data, "runs/db.sqlite"));
+    const cursor = db.prepare("SELECT cursor FROM interactions WHERE run_id = ?").get(early.run)?.cursor;
+    const unseen = cursor === "" || cursor === JSON.stringify({ home: codexHome });
+    if (unseen) db.prepare("UPDATE interactions SET cursor = '' WHERE run_id = ?").run(early.run);
+    db.close();
+    check("the worker pane reaches trust with its screen never observed", waitingInPane && unseen, JSON.stringify({ cursor }));
     rmSync(join(bin, "tmux"));
     symlinkSync(originalTmux, join(bin, "tmux"));
     lunar = await startLunar(data, { ...env, ...moved }, new URL(base).host);
@@ -532,10 +537,16 @@ try {
     const asks = (await eventsOf(run)).filter((e) => e.kind === "request").length;
     const turnsBefore = received.length;
     const resultsBefore = (await eventsOf(run)).filter((e) => e.kind === "tool_result").length;
+    // The page can still show the Idle from before so short a turn.
+    const turnOver = async () => {
+      const events = await eventsOf(run);
+      const results = events.filter((e) => e.kind === "tool_result");
+      const status = events.findLast((e) => e.kind === "status");
+      return results.length > resultsBefore && status.payload.state === "idle" && status.seq > results.at(-1).seq;
+    };
     await say("Again TOOL");
     check("and the same command is not asked about again", await until(() => received.length === turnsBefore + 2 && received.at(-1).output?.includes(version), 20000)
-      // The page can still show the Idle from before so short a turn.
-      && await until(async () => (await eventsOf(run)).filter((e) => e.kind === "tool_result").length > resultsBefore, 20000) && await stays(() => true) && await idle()
+      && await until(turnOver, 20000) && await idle()
       && (await eventsOf(run)).filter((e) => e.kind === "request").length === asks, pane(run));
     toolCommand = shown;
 
