@@ -164,10 +164,17 @@ func hasLiteralPasteTag(text string) bool {
 	return literalPasteTag.MatchString(text)
 }
 
-// folds reports whether a paste is sure to be folded, which keeps more of it as
-// it is. Claude Code folds from three line breaks or some 800 characters.
+// unfolded is the most UTF-16 units Claude Code pastes without folding, counted
+// before it composes accents.
+const unfolded = 800
+
+// units is the length of text as Claude Code counts it.
+func units(text string) int { return len(utf16.Encode([]rune(text))) }
+
+// folds reports whether Claude Code folds a paste, which keeps more of it as it
+// is: one with at least three line breaks, or over unfolded units.
 func folds(text string) bool {
-	return strings.Count(text, "\n") > 2 || utf8.RuneCountInString(text) > 1000
+	return strings.Count(text, "\n") > 2 || units(text) > unfolded
 }
 
 // ignorable are the invisible characters Claude Code drops, or stops at to have
@@ -190,7 +197,7 @@ func hidden(text string) bool {
 		joined := i > 0 && i+1 < len(runes) && runes[i-1] >= 0x590 && runes[i+1] >= 0x590
 		switch {
 		case !ignorable(r), tag && flag, r == 0xFE0E || r == 0xFE0F,
-			r == 0x200D && joined, r == 0x200C && joined && !folds(text):
+			(r == 0x200C || r == 0x200D) && joined:
 		default:
 			return true
 		}
@@ -223,14 +230,13 @@ var shortcode = regexp.MustCompile(`(?:^|[\s\p{Z}]):[a-z0-9_+-]+$`)
 
 // typed is what to paste for text, in order. The emoji picker would take the
 // Enter; a space closes it, and is dropped again from the end of a paste that is
-// not folded. A paste folds over 800 characters, so at exactly 800 the space goes
-// in a second one, with the last character to show that it has arrived.
+// not folded. Where the space would make the paste fold, it goes in a second one,
+// with the last character to show that it has arrived.
 func typed(text string) []string {
-	n := len(utf16.Encode([]rune(text)))
 	switch {
-	case !shortcode.MatchString(text) || strings.Count(text, "\n") > 2 || n > 800:
+	case !shortcode.MatchString(text) || folds(text):
 		return []string{text}
-	case n == 800:
+	case folds(text + " "):
 		return []string{text[:len(text)-1], text[len(text)-1:] + " "}
 	}
 	return []string{text + " "}

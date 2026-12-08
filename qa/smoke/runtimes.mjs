@@ -411,6 +411,8 @@ try {
       "an ordinary message after it": ["ordinary follow-up", {}],
       "a leading !": ["! literal bang probe", { claude: "shell command" }],
       "trailing spaces": ["trailing spaces probe   ", { claude: "how it ends" }],
+      // One more character than that: folded, which keeps the space.
+      "a trailing space at 801 characters": [`${"y".repeat(800)} `, {}],
       "leading spaces": ["  leading spaces probe\n    indented", {}],
       tabs: ["all:\n\tgo build\tnow", { claude: "tabs into spaces" }],
       "shell characters": ["-dash \"$HOME\" `x` $(y) \\ ; é漢\n\n  two  spaces", {}],
