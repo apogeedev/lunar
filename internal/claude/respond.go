@@ -360,26 +360,32 @@ func (a *Adapter) choose(ctx context.Context, run runs.Run, term launch.Terminal
 	if err != nil {
 		return errors.Join(err, runs.ErrNotSent)
 	}
+	// What was known before the key, to tell what came after it.
+	self := a.waitingCall(run, req.ID)
+	before, err := a.readHooks(run)
+	if err != nil {
+		return errors.Join(err, runs.ErrNotSent)
+	}
 	if err := term.Keys(ctx, "Enter"); err != nil {
 		return err
 	}
 	// An allowed tool has no result until it has run, however long that takes.
 	if req.Type == "permission" && strings.HasPrefix(label, "Yes") {
-		return a.allowed(ctx, run, term, s, req, label)
+		return a.allowed(ctx, run, term, req, label, self, before)
 	}
 	return a.confirm(run, req, decision)
 }
 
 // allowed waits for Claude Code to show that it took a permission: the call's
-// result, or the dialog s giving way to a running turn or another dialog. A
-// call taken without a result yet is noted, for Observe to close its request.
-// A refusal is recorded at once, so it is confirmed by its result alone.
-func (a *Adapter) allowed(ctx context.Context, run runs.Run, term launch.Terminal, s screen, req asked, label string) error {
+// result, or its dialog giving way to a running turn or another request. A call
+// taken without a result yet is noted, for Observe to close its request. A
+// refusal is recorded at once, so it is confirmed by its result alone.
+func (a *Adapter) allowed(ctx context.Context, run runs.Run, term launch.Terminal, req asked, label string, self *call, before []hookFile) error {
 	for deadline := time.Now().Add(a.opts.Wait); ; time.Sleep(50 * time.Millisecond) {
-		// The screen is read first, so that a result already there when it
+		// The screen is read first, so that what was recorded by the time it
 		// changed is seen.
 		frame, err := term.Frame(ctx)
-		taken := err == nil && movedOn(s, parseScreen(frame))
+		taken := err == nil && a.movedOn(run, req.ID, self, before, parseScreen(frame))
 		if real, _ := a.canonical(run, req.ID); real != "" {
 			if end := a.ended(run, real); end != nil {
 				return permitted(label, end)
@@ -397,20 +403,77 @@ func (a *Adapter) allowed(ctx context.Context, run runs.Run, term launch.Termina
 	}
 }
 
-// movedOn reports whether now shows that the permission dialog was answered: a
-// turn running with no dialog, or a dialog about something else. One that reads
-// the same above its options may be the same one, redrawn.
-func movedOn(dialog, now screen) bool {
-	about := func(s screen) string { return strings.ReplaceAll(squash(s.head), "╌", "") }
+// waitingCall is the call of request id as last observed, or nil.
+func (a *Adapter) waitingCall(run runs.Run, id string) *call {
+	var now waiting
+	_ = json.Unmarshal([]byte(a.lastNote(run, "waiting")), &now)
+	real, _ := a.canonical(run, id)
+	for _, c := range now.Calls {
+		if c.ID == id || real != "" && c.ID == real {
+			return c
+		}
+	}
+	return nil
+}
+
+// recorded lists every tool call the last observation, the transcript and the
+// hooks tell of. A call may be listed more than once, and a permission hook
+// names no ID.
+func (a *Adapter) recorded(run runs.Run, hooks []hookFile) []*call {
+	var now waiting
+	_ = json.Unmarshal([]byte(a.lastNote(run, "waiting")), &now)
+	out := now.Calls
+	if path := a.transcriptPath(run, hooks); path != "" {
+		b, _ := os.ReadFile(path)
+		for _, u := range toolUses(b) {
+			out = append(out, &call{ID: u.ID, Name: u.Name, Input: u.Input})
+		}
+	}
+	for _, h := range hooks {
+		if h.Tool != "" {
+			out = append(out, &call{ID: h.ToolUseID, Agent: h.Agent, Name: h.Tool, Input: h.Input})
+		}
+	}
+	return out
+}
+
+// movedOn reports whether the screen now shows that the permission of self was
+// answered. A dialog that looks different may be the same one laid out anew, so
+// it counts only when it shows another recorded call and cannot show self. One
+// that can show self is another request only if, since the key, the same agent
+// asked about the same input again and a second call of it is recorded.
+func (a *Adapter) movedOn(run runs.Run, id string, self *call, before []hookFile, now screen) bool {
 	switch now.kind {
 	case composerScreen:
 		return now.working
 	case questionScreen, reviewScreen:
 		return true
 	case choiceScreen:
-		return about(now) != about(dialog)
+	default:
+		return false
 	}
-	return false
+	if isPlanDialog(now) {
+		return true
+	}
+	hooks, err := a.readHooks(run)
+	if err != nil || self == nil {
+		return false
+	}
+	cwd := run.Spec.Cwd
+	if !mayShow(now, self, cwd) {
+		return slices.ContainsFunc(a.recorded(run, hooks), func(c *call) bool {
+			return mayShow(now, c, cwd) && (c.ID == "" || !a.resulted(run, c.ID))
+		})
+	}
+	real, _ := a.canonical(run, id)
+	askedAgain := slices.ContainsFunc(hooks, func(h hookFile) bool {
+		return h.Event == "PermissionRequest" && self.is(h.Agent, h.Tool, h.Input) &&
+			!slices.ContainsFunc(before, func(old hookFile) bool { return old.file == h.file })
+	})
+	return real != "" && askedAgain && slices.ContainsFunc(a.recorded(run, hooks), func(c *call) bool {
+		return c.ID != "" && c.ID != id && c.ID != real && !strings.HasPrefix(c.ID, temporary) &&
+			self.is(c.Agent, c.Name, c.Input) && !a.resulted(run, c.ID)
+	})
 }
 
 func (a *Adapter) decide(ctx context.Context, run runs.Run, term launch.Terminal, req asked, outcome string) error {

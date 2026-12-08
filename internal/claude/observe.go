@@ -47,6 +47,8 @@ type call struct {
 	Listed bool `json:"listed,omitempty"`
 	// Temporary means ID stands in until the tool-use ID is known.
 	Temporary bool `json:"temporary,omitempty"`
+	// Was is the temporary ID this call replaced.
+	Was string `json:"was,omitempty"`
 }
 
 // state is the adapter's cursor.
@@ -257,7 +259,7 @@ func (o *observation) called(id, agent, name string, input json.RawMessage) {
 	i := slices.IndexFunc(o.st.Calls, func(t *call) bool { return t.Temporary && t.is(agent, name, input) })
 	if i >= 0 {
 		old := o.st.Calls[i]
-		c.Asked, c.Shown = old.Asked, old.Shown
+		c.Asked, c.Shown, c.Was = old.Asked, old.Shown, old.ID
 		o.st.Calls = slices.Delete(o.st.Calls, i, i+1)
 		if old.Shown != nil {
 			payload := permission(c, c.Shown)
@@ -627,7 +629,7 @@ func (o *observation) noteWaiting() error {
 	now := waiting{Hooks: o.hooks, Offset: o.st.Offset}
 	for _, c := range o.st.Calls {
 		if c.Name != askTool && c.Name != planTool {
-			now.Calls = append(now.Calls, &call{ID: c.ID, Name: c.Name, Input: c.Input, Asked: c.Asked, Listed: c.Listed})
+			now.Calls = append(now.Calls, &call{ID: c.ID, Name: c.Name, Input: c.Input, Agent: c.Agent, Asked: c.Asked, Listed: c.Listed})
 		}
 	}
 	b, err := json.Marshal(now)
@@ -1056,7 +1058,9 @@ func planResult(result json.RawMessage, failed bool, output string) (outcome, pr
 }
 
 // allowed resolves the requests Respond saw Claude Code take while their tools
-// have no result. Such a call waits for nothing, so no dialog is its own.
+// have no result. Such a call waits for nothing, so no dialog is its own. A note
+// is of one occurrence: the call it names, or the one that took over its
+// temporary ID. A later call with the same input is never it.
 func (o *observation) allowed() error {
 	all, err := o.a.notes(o.run, "allowed")
 	if err != nil {
@@ -1064,16 +1068,14 @@ func (o *observation) allowed() error {
 	}
 	for _, raw := range all {
 		var id string
-		if json.Unmarshal(raw, &id) != nil {
+		if json.Unmarshal(raw, &id) != nil || id == "" {
 			continue
 		}
-		c := o.st.find(id)
-		if real, _ := o.a.canonical(o.run, id); c == nil && real != "" {
-			c = o.st.find(real)
-		}
-		if c == nil {
+		i := slices.IndexFunc(o.st.Calls, func(c *call) bool { return c.ID == id || c.Was == id })
+		if i < 0 {
 			continue
 		}
+		c := o.st.Calls[i]
 		o.done(c)
 		o.emit("resolved:"+c.ID, runs.EventResolved, map[string]any{"id": c.ID, "outcome": "allowed"})
 	}

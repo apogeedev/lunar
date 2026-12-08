@@ -45,7 +45,7 @@ number of model turns, and the recap after a reload.
 | Case | Tests |
 | --- | --- |
 | D1 | `TestAllowedToolResultComesLater`, `TestRefusalNeedsItsResult`, `TestScreens` (two to four choices, later cursor, footer), `TestPermissionRequests`, `TestDialogShowsTheWholeInput`; `runtimes` "launch", "deny", "a broader grant" (all three); `decisions` "Permission" |
-| D2 | `TestPermissionRequests`, `TestPermissionIdentity`, `TestReplacedPermissionIsNeverConfirmed`, `TestStalePermissionBeforeFirstWrite`, `TestApprovalChangedUnderTheAnswer`; `decisions` "A late click on a replaced request" |
+| D2 | `TestIdenticalNextPermission`, `TestEarlyApprovalIsOfOneCall`, `TestPermissionRequests`, `TestPermissionIdentity`, `TestReplacedPermissionIsNeverConfirmed`, `TestStalePermissionBeforeFirstWrite`, `TestApprovalChangedUnderTheAnswer`; `decisions` "A late click on a replaced request" |
 | D3 | `TestScreens` (both), `TestDecisionNeverReachesATrustDialog`, `TestApprovalNeedsAMatchingCall`; `decisions` "Codex selection through its adapter" |
 | D4 | `TestOnlyOwnRequestsAndOfferedActions`, `TestIntegrationOpenCodeAdapter`; `decisions` "Permission", "another run cannot approve it" |
 | D5 | `TestE2EPlan` (installed Claude Code), `TestPlanAndInterrupt`, `TestPlanResultMustConfirmDecision`, `TestPlanDecidedOtherwiseThanSent`; `decisions` plan steps; `decisions.test.mjs` |
