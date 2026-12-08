@@ -41,11 +41,14 @@ if [ $# -gt 0 ]; then
   shift
 fi
 
-checkout=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && /bin/pwd -P)
+# The trailing x keeps $(...) from stripping newlines that end a directory name.
+checkout=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && /bin/pwd -P && echo x)
+checkout=${checkout%$'\nx'}
 
 if [ -n "$launch" ] && [ -z "${LUNAR_DATA:-}" ] && ! has_data_flag "$@"; then
   # Not the builtin, which keeps the letter case typed in cd on macOS.
-  cwd=$(/bin/pwd -P)
+  cwd=$(/bin/pwd -P && echo x)
+  cwd=${cwd%$'\nx'}
   case $cwd/ in
     "$checkout"/*) refuse "it is inside the Lunar checkout $checkout" ;;
   esac
