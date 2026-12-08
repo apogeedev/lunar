@@ -406,6 +406,9 @@ try {
       exit: ["exit", { claude: "command to quit" }],
       "a quit command": [" /quit", { claude: "command to quit" }],
       "a final :word": ["see :smile", {}],
+      // As long as a paste can be before Claude Code folds it.
+      "a final :word at 800 characters": [`${"x".repeat(793)} :smile`, {}],
+      "an ordinary message after it": ["ordinary follow-up", {}],
       "a leading !": ["! literal bang probe", { claude: "shell command" }],
       "trailing spaces": ["trailing spaces probe   ", { claude: "how it ends" }],
       "leading spaces": ["  leading spaces probe\n    indented", {}],

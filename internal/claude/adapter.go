@@ -221,15 +221,19 @@ func quits(text string) bool {
 // shortcode is a final word that may open the emoji picker.
 var shortcode = regexp.MustCompile(`(?:^|[\s\p{Z}]):[a-z0-9_+-]+$`)
 
-// typed is what to paste for text. The emoji picker would take the Enter; a space
-// closes it, and is dropped again from the end of a paste that is not folded.
-// Over 800 characters fold; at exactly 800 the space would too, and stay, so such
-// a text is left to end as unconfirmed.
-func typed(text string) string {
-	if shortcode.MatchString(text) && strings.Count(text, "\n") < 3 && len(utf16.Encode([]rune(text))) < 800 {
-		return text + " "
+// typed is what to paste for text, in order. The emoji picker would take the
+// Enter; a space closes it, and is dropped again from the end of a paste that is
+// not folded. A paste folds over 800 characters, so at exactly 800 the space goes
+// in a second one, with the last character to show that it has arrived.
+func typed(text string) []string {
+	n := len(utf16.Encode([]rune(text)))
+	switch {
+	case !shortcode.MatchString(text) || strings.Count(text, "\n") > 2 || n > 800:
+		return []string{text}
+	case n == 800:
+		return []string{text[:len(text)-1], text[len(text)-1:] + " "}
 	}
-	return text
+	return []string{text + " "}
 }
 
 // CheckText implements launch.TextChecker: it refuses what Claude
@@ -303,18 +307,30 @@ func (a *Adapter) Submit(ctx context.Context, run runs.Run, term launch.Terminal
 	if err := a.note(run, "sent", text); err != nil {
 		return errors.Join(err, runs.ErrNotSent)
 	}
-	if err := term.Paste(ctx, typed(text)); err != nil {
+	parts := typed(text)
+	if err := term.Paste(ctx, parts[0]); err != nil {
 		return err
 	}
-	// Enter is refused, having written nothing, if the screen redraws after it
-	// was read, as a starting CLI does: read it again.
+	shown := strings.TrimSuffix(parts[0], " ")
+	for _, part := range parts[1:] {
+		if err := a.then(ctx, term, before, shown, func() error { return term.Paste(ctx, part) }); err != nil {
+			return err
+		}
+		shown = text
+	}
+	return a.then(ctx, term, before, shown, func() error { return term.Keys(ctx, "Enter") })
+}
+
+// then writes once the composer, changed from before, shows exactly text. The
+// write is refused, having written nothing, if the screen redraws after it was
+// read, as a starting CLI does: read it again.
+func (a *Adapter) then(ctx context.Context, term launch.Terminal, before screen, text string, write func() error) error {
 	for deadline := time.Now().Add(a.opts.Wait); ; time.Sleep(30 * time.Millisecond) {
-		_, err = a.await(ctx, term, func(s screen) bool { return s.kind == composerScreen && s.text != before.text && holds(s.text, text) })
+		_, err := a.await(ctx, term, func(s screen) bool { return s.kind == composerScreen && s.text != before.text && holds(s.text, text) })
 		if err != nil {
 			return fmt.Errorf("the composer does not show the pasted text alone: %w", err)
 		}
-		err = term.Keys(ctx, "Enter")
-		if err == nil {
+		if err = write(); err == nil {
 			return nil
 		}
 		if !errors.Is(err, runs.ErrNotSent) || time.Now().After(deadline) {

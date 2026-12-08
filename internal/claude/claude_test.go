@@ -565,6 +565,33 @@ func TestSubmitNeverSendsADraftAlong(t *testing.T) {
 	}
 }
 
+// A space closes the emoji picker before Enter, without folding the paste.
+func TestFinalShortcodeIsClosed(t *testing.T) {
+	for n, want := range map[int][]string{
+		799: {"paste:" + emoji(799) + " ", "Enter"},
+		800: {"paste:" + strings.TrimSuffix(emoji(800), "e"), "paste:e ", "Enter"},
+		801: {"paste:" + emoji(801), "Enter"},
+	} {
+		r, shown := newRig(t), ""
+		p := &pane{frame: composer("", "x"), react: func(p *pane, in string) {
+			if text, ok := strings.CutPrefix(in, "paste:"); ok {
+				shown += text
+				p.frame = composer(shown, "x")
+			}
+		}}
+		if err := r.a.Submit(context.Background(), r.run, p, emoji(n)); err != nil || !slices.Equal(p.got, want) {
+			t.Errorf("%d: err %v, writes %q", n, err, p.got)
+		}
+	}
+	// Text that turns up between the two pastes is not sent along.
+	r := newRig(t)
+	p := &pane{frame: composer("", "x"), react: func(p *pane, in string) { p.frame = composer("half typed "+in, "x") }}
+	err := r.a.Submit(context.Background(), r.run, p, emoji(800))
+	if !errors.Is(err, launch.ErrUnconfirmed) || errors.Is(err, runs.ErrNotSent) || len(p.got) != 1 {
+		t.Fatal(err, p.got)
+	}
+}
+
 func TestLiteralPasteMarkupFailsBeforeWriting(t *testing.T) {
 	for _, tag := range []string{
 		"pasted_content id=\"literal\"",
@@ -596,7 +623,7 @@ var (
 	unchanged = []string{
 		" ! after a space", "   leading spaces", "\n\nleading breaks", "a  \n    b\n  c", "a\\\nb", "/usr/bin is a path",
 		"1\n2\n3", "1\n2\n3\n4", long + "end", long, "\n\n  " + long, long + "e\u0301",
-		"exit now", "Exit", "exit\nnow", "/exit.", "\n\n\n\n\n/exit", "listen on :8080", "see :qa", ":smile", "vote :+1", "x\n:smi", emoji(799), emoji(801), "look :smile:", "fix a:b", "a :sm b", "x :smi.", "1\n2\n3\n4\n5 :smi",
+		"exit now", "Exit", "exit\nnow", "/exit.", "\n\n\n\n\n/exit", "listen on :8080", "see :qa", ":smile", "vote :+1", "x\n:smi", emoji(799), emoji(800), ":" + strings.Repeat("a", 799), "a\n" + emoji(798), "😄" + emoji(798), emoji(801), "look :smile:", "fix a:b", "a :sm b", "x :smi.", "1\n2\n3\n4\n5 :smi",
 		"\u00e9 漢 a\u00a0b", "👩\u200d👩\u200d👧 ❤\ufe0f ok", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
 	}
 	changed = map[error][]string{
