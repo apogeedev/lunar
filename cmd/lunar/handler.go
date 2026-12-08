@@ -189,8 +189,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusNotFound, "card_not_found"
 	case errors.Is(err, board.ErrProjectNotFound):
 		status, code = http.StatusNotFound, "project_not_found"
-	case errors.Is(err, board.ErrProjectOccupied):
-		status, code = http.StatusConflict, "project_occupied"
+	case errors.Is(err, board.ErrProjectExists):
+		status, code = http.StatusConflict, "project_exists"
 	case errors.Is(err, onboarding.ErrUnknownAction), errors.Is(err, onboarding.ErrUnknownFlow):
 		status, code = http.StatusNotFound, "not_found"
 	case errors.Is(err, onboarding.ErrBadNonce):

@@ -1,7 +1,7 @@
 // Board API client. loadBoard() resolves to the board read contract:
 //   { columns: [{ key, name, count }], lanes: [{ slug, name, cells }], cardCount }
 // where cells has one { column, count, cards: [{ id, title }] } per column and
-// the lane with an empty slug is Unassigned.
+// the first lane, with an empty slug, is Unassigned.
 
 // Failed requests throw an Error with the HTTP status and, as its code, the
 // server's error code, if any.
@@ -21,6 +21,7 @@ export async function loadBoard() {
   return (await request("/api/board", { signal: AbortSignal.timeout(10000) })).json();
 }
 
+// Adds a project, or restores the removed one of that name.
 export async function createProject(name) {
   const response = await request("/api/projects", {
     method: "POST",
@@ -30,6 +31,7 @@ export async function createProject(name) {
   return response.json();
 }
 
+// Takes a project off the board. Its cards are kept and return with it.
 export async function deleteProject(slug) {
   await request(`/api/projects/${encodeURIComponent(slug)}`, { method: "DELETE" });
 }

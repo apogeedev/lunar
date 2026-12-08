@@ -4,7 +4,6 @@ import { initSettings } from "./settings.js";
 import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadLatestRun } from "./adapter.js";
 import { conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, refreshRuns } from "./conversation.js";
 
-const OCCUPIED = "Move or archive the remaining cards before deleting this project.";
 const MOVE_FAILED = "Couldn’t move card. Try again.";
 const DRAG_TYPE = "application/x-lunar-card";
 // How long a visible board waits between reads that pick up outside changes.
@@ -55,18 +54,35 @@ function button(text, attrs, onClick) {
   return node;
 }
 
+// Stroked 16-unit icons, as path data.
+const PLUS = "M8 3v10M3 8h10";
+const CROSS = "M4.5 4.5l7 7M11.5 4.5l-7 7";
+
+function iconButton(path, size, attrs, onClick) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  for (const [name, value] of Object.entries({ viewBox: "0 0 16 16", width: size, height: size, "aria-hidden": "true" })) svg.setAttribute(name, value);
+  const line = document.createElementNS(svg.namespaceURI, "path");
+  line.setAttribute("d", path);
+  svg.append(line);
+  return button(svg, { ...attrs, class: `icon-button ${attrs.class}` }, onClick);
+}
+
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const marker = (key) => el("span", { class: `marker ${key}`, "aria-hidden": "true" });
 const cardCount = (lane) => lane.cells.reduce((sum, cell) => sum + cell.count, 0);
 
 function columnHeaders(columns) {
-  return el("div", { class: "row columns" },
-    el("div", {}, "Project"),
-    ...columns.map((column) => el("div", {},
-      marker(column.key),
-      el("span", {}, column.name),
-      el("span", { class: "count mono" }, String(column.count)),
-    )),
+  const { open, row } = addProject();
+  return el("div", { class: "board-head" },
+    el("div", { class: "row columns" },
+      el("div", {}, el("span", {}, "Project"), open),
+      ...columns.map((column) => el("div", {},
+        marker(column.key),
+        el("span", {}, column.name),
+        el("span", { class: "count mono" }, String(column.count)),
+      )),
+    ),
+    row,
   );
 }
 
@@ -573,15 +589,17 @@ function laneSection(lane, columns) {
   );
   const notice = el("p", { class: "notice", role: "alert" });
   band.append(notice);
-  // Unassigned is not a project, so it has nothing to delete.
+  // Unassigned is not a project, so it cannot be removed.
   if (lane.slug) {
-    const remove = button("Delete project", { class: "delete-project", "data-slug": lane.slug }, () => {
-      notice.textContent = "";
-      // The server decides again on delete; the board may be out of date.
-      if (cardCount(lane)) setTimeout(() => { notice.textContent = OCCUPIED; });
-      else confirmDelete(lane);
-    });
-    band.append(remove);
+    band.append(iconButton(CROSS, 12, {
+      class: "remove-project",
+      "aria-label": `Archive project ${lane.name}`,
+      title: "Archive project",
+    }, (event) => {
+      // The next lane moves up under the pointer, where the second click of a
+      // double click would remove it too.
+      if (event.detail < 2) removeProject(lane);
+    }));
   }
   return el("section", { class: "lane", "aria-label": lane.name, "data-slug": lane.slug },
     band,
@@ -596,87 +614,99 @@ function showNotice(slug, text) {
   if (notice) notice.textContent = text;
 }
 
-function confirmDelete(lane) {
-  const title = el("h2", { id: "confirm-title" }, `Delete ${lane.name}?`);
-  const cancel = button("Cancel", { autofocus: "" }, () => dialog.close());
-  const confirm = button("Delete project", { class: "danger" }, async () => {
-    confirm.disabled = cancel.disabled = true;
-    let failure = "";
-    try {
-      await local(() => deleteProject(lane.slug));
-    } catch (error) {
-      // Already gone, for example deleted in another tab, is what was asked.
-      if (error.code !== "project_not_found") {
-        console.error(error);
-        failure = error.code === "project_occupied" ? OCCUPIED : "Couldn’t delete project. Try again.";
-      }
-    }
-    dialog.close();
-    // A refused delete usually means the board is stale, so reload either way.
-    // If that fails after a failed delete, the lane stays as it was.
-    try {
-      await refreshBoard();
-    } catch (error) {
+const removing = new Set();
+
+// Takes a project off the board. Adding its name again restores it, so there is
+// nothing to confirm.
+async function removeProject({ slug }) {
+  // The button stays enabled while saving, so that it keeps focus.
+  if (removing.has(slug)) return;
+  removing.add(slug);
+  showNotice(slug, "");
+  let failed = false;
+  try {
+    await local(() => deleteProject(slug));
+  } catch (error) {
+    // Already gone, for example removed in another tab, is what was asked.
+    if (error.code !== "project_not_found") {
       console.error(error);
-      if (!failure) return showLoadError();
+      failed = true;
     }
-    if (failure) {
-      showNotice(lane.slug, failure);
-      laneElement(lane.slug)?.querySelector(".delete-project").focus();
-    } else {
-      document.querySelector(".add-project button")?.focus();
-    }
-  });
-  const dialog = openDialog({ class: "confirm", "aria-labelledby": "confirm-title" },
-    title,
-    el("div", { class: "actions" }, cancel, confirm),
-  );
-  // Escape must not hide a delete that is still running.
-  dialog.addEventListener("cancel", (event) => { if (confirm.disabled) event.preventDefault(); });
+  } finally {
+    removing.delete(slug);
+  }
+  // A failed removal can mean the board is stale, so reload either way. If that
+  // fails too, the lane stays as it was.
+  try {
+    await refreshBoard();
+  } catch (error) {
+    console.error(error);
+    if (!failed) return showLoadError();
+  }
+  if (failed) showNotice(slug, "Couldn’t archive project. Try again.");
+  // The lane is also gone if only the answer to its removal was lost.
+  (laneElement(slug)?.querySelector(".remove-project") ?? document.querySelector(".add-project"))?.focus({ preventScroll: true });
 }
 
-// The "+ add project" row, which expands in place into the creation form.
+// The + button of the Project column, and the row under the column headers that
+// holds the creation form while it is open.
 function addProject() {
-  const row = el("div", { class: "add-project" });
-  const open = button("+ add project", { class: "add" }, () => {
-    row.replaceChildren(form);
-    input.focus();
+  const row = el("div");
+  const open = iconButton(PLUS, 13, {
+    class: "add-project",
+    "aria-label": "Add project",
+    title: "Add project",
+    "aria-expanded": "false",
+  }, () => {
+    if (form.isConnected) return close();
+    row.append(form);
+    open.setAttribute("aria-expanded", "true");
+    input.focus({ preventScroll: true });
   });
-  const input = el("input", { id: "project-name", maxlength: "80", autocomplete: "off", required: "" });
-  const create = el("button", { type: "submit" }, "Create");
-  const cancel = button("Cancel", {}, () => close());
+  const input = el("input", { id: "project-name", maxlength: "80", autocomplete: "off", "aria-describedby": "project-hint" });
   const error = el("p", { class: "notice", role: "alert" });
-  const form = el("form", { novalidate: "" },
-    el("label", { for: "project-name" }, "Project name"),
-    input, create, cancel, error,
+  const form = el("form", { class: "new-project" },
+    el("label", { for: "project-name" }, "New project"),
+    input,
+    error,
+    el("span", { class: "mono", id: "project-hint" }, "↵ create · esc cancel"),
   );
+  // Read-only while a project is being saved, which cannot be cancelled.
   const close = () => {
+    if (input.readOnly) return;
     form.reset();
     error.textContent = "";
-    row.replaceChildren(open);
-    open.focus();
+    form.remove();
+    open.setAttribute("aria-expanded", "false");
+    open.focus({ preventScroll: true });
   };
-  form.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !create.disabled) close();
-  });
+  for (const node of [open, form]) {
+    node.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !event.isComposing && form.isConnected) close();
+    });
+  }
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (create.disabled) return;
+    if (input.readOnly) return;
     error.textContent = "";
-    if (!input.value.trim()) {
+    const name = input.value.trim();
+    if (!name) {
       error.textContent = "Enter a project name.";
-      input.focus();
       return;
     }
-    create.disabled = cancel.disabled = input.readOnly = true;
+    input.readOnly = true;
     let project;
     try {
-      project = await local(() => createProject(input.value));
+      project = await local(() => createProject(name));
     } catch (failure) {
-      console.error(failure);
-      create.disabled = cancel.disabled = input.readOnly = false;
-      error.textContent = "Couldn’t create project. Try again.";
-      input.focus();
+      input.readOnly = false;
+      if (failure.code === "project_exists") {
+        error.textContent = `“${name}” is already on the board.`;
+      } else {
+        console.error(failure);
+        error.textContent = "Couldn’t create project. Try again.";
+      }
+      input.focus({ preventScroll: true });
       return;
     }
     try {
@@ -685,11 +715,10 @@ function addProject() {
       console.error(failure);
       return showLoadError();
     }
-    document.querySelector(".add-project button")?.focus({ preventScroll: true });
+    document.querySelector(".add-project")?.focus({ preventScroll: true });
     laneElement(project.slug)?.scrollIntoView({ block: "nearest", inline: "nearest" });
   });
-  row.append(open);
-  return row;
+  return { open, row };
 }
 
 function renderTotals() {
@@ -710,23 +739,17 @@ function render(data) {
   current = data;
   renderTotals();
   const { columns, lanes } = data;
-  // A deleted project's slug can be used again, by a lane that starts expanded.
+  // A removed project that is added again starts expanded.
   for (const slug of collapsed) {
     if (!lanes.some((lane) => lane.slug === slug)) collapsed.delete(slug);
   }
 
-  const rows = lanes.length ? [...lanes.map((lane) => laneSection(lane, columns)), addProject()] : [
-    el("div", { class: "empty-state" },
-      el("div", { class: "empty-board" },
-        el("h2", {}, "No projects yet"),
-        el("p", {}, "Your first project will appear here as a lane with four columns."),
-      ),
-      addProject(),
-    ),
-  ];
   const board = document.getElementById("board");
   const { scrollTop, scrollLeft } = board;
-  board.replaceChildren(el("div", { class: "matrix" }, columnHeaders(columns), ...rows));
+  board.replaceChildren(el("div", { class: "matrix" },
+    columnHeaders(columns),
+    ...lanes.map((lane) => laneSection(lane, columns)),
+  ));
   board.scrollTo(scrollLeft, scrollTop);
   decorate();
 }
@@ -746,7 +769,7 @@ let spaceHeld = false;
 
 // Whether redrawing now would disturb something the user is in the middle of.
 const engaged = () => pending > 0 || openingCard || pointerHeld || spaceHeld || dragged !== null ||
-  document.querySelector("dialog[open], .add-project form") !== null;
+  document.querySelector("dialog[open], .new-project") !== null;
 
 // The control of the board that has focus, as a way to find it again.
 function boardFocus() {
@@ -761,10 +784,10 @@ function boardFocus() {
       if (card) return (node.matches(".archive") && card.closest(".card").querySelector(".archive")) || card;
     }
     const lane = slug === undefined ? null : laneElement(slug);
-    // A lane that was deleted, or gained cards, no longer has the same control.
+    // A lane that was removed no longer has the same control.
     return (node.matches(".disclosure") && lane?.querySelector(".disclosure")) ||
-      (node.matches(".delete-project") && lane?.querySelector(".delete-project")) ||
-      lane?.querySelector(".new-card-button") || document.querySelector(".add-project button");
+      (node.matches(".remove-project") && lane?.querySelector(".remove-project")) ||
+      lane?.querySelector(".new-card-button") || document.querySelector(".add-project");
   };
   return () => reachable(find());
 }
@@ -778,10 +801,7 @@ function applyOutsideChange(data) {
     .map((lane) => [lane.dataset.slug, lane.querySelector(".notice").textContent])
     .filter(([, text]) => text);
   render(data);
-  for (const [slug, text] of notices) {
-    const lane = data.lanes.find((l) => l.slug === slug);
-    if (lane && cardCount(lane)) showNotice(slug, text);
-  }
+  for (const [slug, text] of notices) showNotice(slug, text);
   focus?.()?.focus({ preventScroll: true });
 }
 

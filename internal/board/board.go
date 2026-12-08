@@ -48,8 +48,8 @@ const (
 type Board struct {
 	// Columns holds the four stages with their totals across all lanes.
 	Columns []Stage `json:"columns"`
-	// Lanes holds the visible catalog projects in order, including empty
-	// ones, followed by the Unassigned lane when it has cards.
+	// Lanes holds the Unassigned lane, followed by the visible catalog
+	// projects in order. Empty lanes are included.
 	Lanes     []Lane `json:"lanes"`
 	CardCount int    `json:"cardCount"`
 }
@@ -89,83 +89,111 @@ type Card struct {
 	Archived    bool   `json:"archived"`
 }
 
-// CardDetail is a visible card with the display names of its lane and column.
+// CardDetail is a card with the display names of its lane and column.
 type CardDetail struct {
 	Card
 	ProjectName string `json:"projectName"`
 	ColumnName  string `json:"columnName"`
 }
 
-// Card returns the card with id if the board shows it, and ErrCardNotFound
-// otherwise.
+// Card returns the unarchived card with id, and ErrCardNotFound otherwise. Cards
+// of hidden projects are found too: their agents may still be live.
 func (s *Store) Card(ctx context.Context, id string) (CardDetail, error) {
-	b, err := s.Read(ctx)
+	projects, cards, err := s.load(ctx)
 	if err != nil {
 		return CardDetail{}, err
 	}
-	for _, lane := range b.Lanes {
-		for _, cell := range lane.Cells {
-			for _, card := range cell.Cards {
-				if card.ID == id {
-					return CardDetail{Card: card, ProjectName: lane.Name, ColumnName: columnNames[cell.Column]}, nil
-				}
-			}
+	i := slices.IndexFunc(cards, func(card Card) bool { return card.ID == id })
+	if i < 0 {
+		return CardDetail{}, fmt.Errorf("card %q: %w", id, ErrCardNotFound)
+	}
+	detail := CardDetail{Card: cards[i], ProjectName: Unassigned, ColumnName: columnNames[cards[i].Column]}
+	for _, p := range projects {
+		if p.Slug == detail.Project {
+			detail.ProjectName = p.Label
 		}
 	}
-	return CardDetail{}, fmt.Errorf("card %q: %w", id, ErrCardNotFound)
+	return detail, nil
 }
 
 // Read returns the current board. Archived cards and cards of hidden projects
 // are left out of cells and counts.
 func (s *Store) Read(ctx context.Context) (Board, error) {
-	var b Board
-	err := s.locked(ctx, func(c catalog) error {
-		projects, err := c.projects(ctx)
-		if err != nil {
-			return err
-		}
-		stored, err := s.cards.ListCards(ctx, bdd.ListOptions{All: true})
-		if err != nil {
-			return err
-		}
-		b = assemble(projects, stored)
-		return nil
-	})
-	return b, err
+	projects, cards, err := s.load(ctx)
+	if err != nil {
+		return Board{}, err
+	}
+	return assemble(projects, cards), nil
 }
 
-func assemble(projects []Project, stored []bdd.Card) Board {
+// load returns every project and unarchived card, hidden ones included, from
+// one logical board state. Cards are oldest first.
+func (s *Store) load(ctx context.Context) ([]Project, []Card, error) {
+	var projects []Project
+	var stored []bdd.Card
+	err := s.locked(ctx, func(c catalog) (err error) {
+		if projects, err = c.projects(ctx); err != nil {
+			return err
+		}
+		stored, err = s.cards.ListCards(ctx, bdd.ListOptions{All: true})
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
 	slices.SortFunc(stored, func(a, b bdd.Card) int {
 		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
 	})
-
-	known := map[string]bool{}
+	hidden := map[string]bool{}
 	for _, p := range projects {
-		known[p.Slug] = true
+		hidden[p.Slug] = p.Hidden
 	}
-
-	bySlug := map[string][]Card{}
+	var cards []Card
 	for _, record := range stored {
 		if slices.Contains(record.Labels, archivedLabel) {
 			continue
 		}
-		card := Card{
+		cards = append(cards, Card{
 			ID:          record.ID,
+			Project:     projectOf(record, hidden),
 			Column:      columnOf(record),
 			Title:       record.Title,
 			Description: record.Description,
+		})
+	}
+	return projects, cards, nil
+}
+
+// projectOf returns the slug of the project a stored card is labelled with,
+// preferring a visible one. A label naming no catalog project leaves the card
+// unassigned, so that a mistyped label cannot lose it.
+//
+// hidden has an entry for every catalog slug.
+func projectOf(card bdd.Card, hidden map[string]bool) string {
+	found := ""
+	for _, label := range card.Labels {
+		slug, ok := strings.CutPrefix(label, projectPrefix)
+		if !ok {
+			continue
 		}
-		// A label naming no catalog project leaves the card unassigned.
-		for _, label := range record.Labels {
-			if slug, ok := strings.CutPrefix(label, projectPrefix); ok && known[slug] {
-				card.Project = slug
-				break
-			}
+		isHidden, known := hidden[slug]
+		if known && !isHidden {
+			return slug
 		}
+		if known && found == "" {
+			found = slug
+		}
+	}
+	return found
+}
+
+func assemble(projects []Project, cards []Card) Board {
+	bySlug := map[string][]Card{}
+	for _, card := range cards {
 		bySlug[card.Project] = append(bySlug[card.Project], card)
 	}
 
-	b := Board{Lanes: []Lane{}}
+	b := Board{}
 	for _, key := range Columns {
 		b.Columns = append(b.Columns, Stage{Key: key, Name: columnNames[key]})
 	}
@@ -184,13 +212,11 @@ func assemble(projects []Project, stored []bdd.Card) Board {
 		}
 		b.Lanes = append(b.Lanes, lane)
 	}
+	addLane(Lane{Name: Unassigned})
 	for _, p := range projects {
 		if !p.Hidden {
 			addLane(Lane{Slug: p.Slug, Name: p.Label, Hint: p.Hint, Color: p.Color})
 		}
-	}
-	if len(bySlug[""]) > 0 {
-		addLane(Lane{Name: Unassigned})
 	}
 	return b
 }

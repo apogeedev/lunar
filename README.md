@@ -3,9 +3,13 @@
 Lunar is a local board served by a single executable. The current milestone is
 the local Overview entry page.
 
-The Overview shows the stored board. Create a project (a swimlane) with
-"+ add project" and delete an empty one with "Delete project". A project with
-cards on the board cannot be deleted; archived cards stay stored when it is.
+The Overview shows the stored board, with the Unassigned lane first. A project is
+a swimlane of the cards labelled `project:<slug>`. The + in the Project column
+header adds one: type a name and press Enter, or Esc to cancel. The × on a
+project's lane takes the project and its cards off the board at once, without
+changing any card. Adding the same name again, in any letter case, brings them
+back. A card whose project label matches no project is in Unassigned until a
+project with that slug is added.
 
 Add a card with "+ new card" in a Draft cell. The prompt is stored as written
 and its first 72 characters make the title. Select a card to read it in full.

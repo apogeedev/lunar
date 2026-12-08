@@ -116,13 +116,13 @@ try {
   check("dialog keeps its choice", (await page.locator("#move-column").inputValue()) === "done");
   await page.keyboard.press("Escape");
   check("board catches up after the dialog", await arrives(first, "In progress"));
-  await page.getByRole("button", { name: "+ add project" }).click();
-  await page.getByLabel("Project name").fill("Half typed");
+  await page.getByRole("button", { name: "Add project" }).click();
+  await page.getByLabel("New project").fill("Half typed");
   bdd("update", first, "--status", "awaiting_review");
   await sleep(WITHIN);
-  check("project name being typed is kept", (await page.getByLabel("Project name").inputValue()) === "Half typed");
-  check("and keeps focus", await focused(page.getByLabel("Project name")));
-  await page.getByLabel("Project name").press("Escape");
+  check("project name being typed is kept", (await page.getByLabel("New project").inputValue()) === "Half typed");
+  check("and keeps focus", await focused(page.getByLabel("New project")));
+  await page.getByLabel("New project").press("Escape");
   check("board catches up after the editor", await arrives(first, "In review"));
 
   step("An active drag is left alone");
@@ -178,11 +178,11 @@ try {
   const beacon = page.locator('.lane[data-slug="beacon"]');
   check("the outside project then arrives", await beacon.waitFor({ timeout: WITHIN }).then(() => true, () => false));
 
-  step("Focus survives an outside project deletion");
-  await beacon.locator(".delete-project").focus();
+  step("Focus survives an outside project removal");
+  await beacon.locator(".remove-project").focus();
   await api("/api/projects/beacon", undefined, "DELETE");
   await beacon.waitFor({ state: "detached", timeout: WITHIN });
-  check("focus moves to add project", await focused(page.getByRole("button", { name: "+ add project" })));
+  check("focus moves to +", await focused(page.getByRole("button", { name: "Add project" })));
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await browser?.close();

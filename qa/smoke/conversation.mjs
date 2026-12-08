@@ -310,6 +310,16 @@ try {
   check("all three recover", await all("Working"), await states());
 
   if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "conversation.png") });
+
+  step("A live agent of a removed project");
+  await fetch(`${server.url}/api/projects/${project}`, { method: "DELETE" });
+  await page.goto(server.url);
+  await rail.filter({ hasText: "Fifth card" }).waitFor();
+  check("its card is off the board", (await page.locator(`.card-open[data-id="${fifth}"]`).count()) === 0);
+  await rail.filter({ hasText: "Fifth card" }).click();
+  check("its conversation opens", await until(async () => (await view.locator("h1").textContent()) === "Fifth card"));
+  await view.getByRole("button", { name: "Card details" }).click();
+  check("and its card details", await page.locator("dialog.card-detail").getByRole("heading", { name: "Fifth card" }).waitFor({ timeout: 3000 }).then(() => true, () => false));
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await browser?.close();

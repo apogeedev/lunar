@@ -70,12 +70,13 @@ function startServer(data) {
 
 const count = (loc) => loc.count();
 async function lane(page, name) { return page.locator(`section.lane[aria-label="${name}"]`); }
+const laneNames = async (page) => (await page.locator("section.lane").evaluateAll((nodes) => nodes.map((n) => n.getAttribute("aria-label")))).join("|");
 async function cell(page, laneName, column) { return page.getByRole("group", { name: `${laneName}, ${column}`, exact: true }); }
 
 async function addProject(page, name) {
-  await page.getByRole("button", { name: "+ add project" }).click();
-  await page.getByLabel("Project name").fill(name);
-  await page.getByLabel("Project name").press("Enter");
+  await page.getByRole("button", { name: "Add project" }).click();
+  await page.getByLabel("New project").fill(name);
+  await page.getByLabel("New project").press("Enter");
   await page.locator(`section.lane[aria-label="${name}"]`).waitFor();
 }
 
@@ -99,8 +100,8 @@ try {
 
   step("Empty start");
   await page.goto(base);
-  await page.getByText("No projects yet").waitFor();
-  check("empty board message", true);
+  await page.locator("section.lane").first().waitFor();
+  check("only Unassigned is shown", (await laneNames(page)) === "Unassigned");
   check("totals read 0 projects · 0 cards", (await page.locator("#totals").textContent()) === "0 projects · 0 cards");
   check("four stage counts", (await page.locator("#stage-counts li").allTextContents()).join("|") === "Draft 0|In progress 0|In review 0|Done 0");
   check("sidebar shows Lunar and Overview", (await page.locator("nav").textContent()).includes("Overview"));
@@ -109,12 +110,12 @@ try {
   step("Create two lanes");
   await addProject(page, "Alpha");
   await addProject(page, "Beta");
-  check("both lanes visible", (await count(page.locator("section.lane"))) === 2);
+  check("both lanes follow Unassigned", (await laneNames(page)) === "Unassigned|Alpha|Beta", await laneNames(page));
   check("totals read 2 projects", (await page.locator("#totals").textContent()).startsWith("2 projects"));
-  await page.getByRole("button", { name: "+ add project" }).click();
-  await page.getByLabel("Project name").press("Enter");
+  await page.getByRole("button", { name: "Add project" }).click();
+  await page.getByLabel("New project").press("Enter");
   check("blank project name refused", await page.getByText("Enter a project name.").isVisible());
-  await page.getByLabel("Project name").press("Escape");
+  await page.getByLabel("New project").press("Escape");
 
   step("Create a multiline card (keyboard)");
   const alphaDraft = await cell(page, "Alpha", "Draft");
@@ -192,12 +193,6 @@ try {
   check("moved card takes focus", await betaDone.locator(".card-open").evaluate((n) => n === document.activeElement));
   check("Done count is 1", (await page.locator("#stage-counts").textContent()).includes("Done 1"));
 
-  step("Occupied-lane deletion is refused");
-  await (await lane(page, "Beta")).getByRole("button", { name: "Delete project" }).click();
-  check("occupied message shown", await page.getByText("Move or archive the remaining cards before deleting this project.").waitFor({ timeout: 3000 }).then(() => true, () => false));
-  check("no confirmation dialog opened", (await count(page.locator("dialog"))) === 0);
-  check("Beta lane still present", (await count(await lane(page, "Beta"))) === 1);
-
   step("Archive");
   if (shots) await page.screenshot({ path: join(shots, "done-desktop.png") });
   await betaDone.getByRole("button", { name: `archive ${cardId}` }).click();
@@ -210,24 +205,12 @@ try {
     return (await count(page.locator(".card"))) === 0;
   })());
 
-  step("Delete the vacated lanes (keyboard confirm)");
+  step("Remove the vacated lanes");
   for (const name of ["Alpha", "Beta"]) {
-    await (await lane(page, name)).getByRole("button", { name: "Delete project" }).click();
-    const confirm = page.locator("dialog.confirm");
-    await confirm.waitFor();
-    check(`${name}: confirm dialog focuses Cancel`, await confirm.getByRole("button", { name: "Cancel" }).evaluate((n) => n === document.activeElement));
-    await page.keyboard.press("Escape");
-    await confirm.waitFor({ state: "detached" });
-    check(`${name}: Escape keeps the lane`, (await count(await lane(page, name))) === 1);
-    await (await lane(page, name)).getByRole("button", { name: "Delete project" }).click();
-    await confirm.waitFor();
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("Enter");
-    await page.locator(`section.lane[aria-label="${name}"]`).waitFor({ state: "detached" });
-    check(`${name}: deleted`, true);
+    await page.getByRole("button", { name: `Archive project ${name}` }).press("Enter");
+    await (await lane(page, name)).waitFor({ state: "detached" });
   }
-  await page.getByText("No projects yet").waitFor();
-  check("board is empty again", true);
+  check("only Unassigned is left", (await laneNames(page)) === "Unassigned", await laneNames(page));
 
   step("Persistence across restart");
   await addProject(page, "Keep me");
@@ -241,8 +224,7 @@ try {
   base = await server.url;
   await page.goto(base);
   await page.locator("section.lane").first().waitFor();
-  const laneNames = await page.locator("section.lane").evaluateAll((nodes) => nodes.map((n) => n.getAttribute("aria-label")));
-  check("exactly the one kept project survives restart", laneNames.join("|") === "Keep me", laneNames.join("|"));
+  check("exactly the one kept project survives restart", (await laneNames(page)) === "Unassigned|Keep me", await laneNames(page));
   const keptCards = await page.locator(".card-id").allTextContents();
   check("exactly the kept card survives restart", keptCards.map((t) => t.trim()).join("|") === keptId, keptCards.join("|"));
   check("kept card is in Keep me / Draft", (await count((await cell(page, "Keep me", "Draft")).locator(".card"))) === 1);
@@ -252,7 +234,7 @@ try {
   await page.keyboard.press("Escape");
 
   step("Visual: narrow viewport and long title");
-  await page.getByRole("button", { name: "+ new card" }).click();
+  await (await cell(page, "Keep me", "Draft")).getByRole("button", { name: "+ new card" }).click();
   const longPrompt = "A very long unbroken title " + "supercalifragilistic".repeat(8) + " and then ordinary words that continue past any sensible card width";
   await page.locator("#card-prompt").fill(longPrompt);
   await page.getByRole("button", { name: "create" }).click();

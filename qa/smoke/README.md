@@ -20,6 +20,10 @@ otherwise a Playwright cache browser (`~/Library/Caches/ms-playwright`,
 `~/.cache/ms-playwright`) or system Chrome is used. Set `SMOKE_SHOTS=<dir>` to
 keep desktop and narrow screenshots for the Soft Parchment visual comparison.
 
+`make smoke` also runs `projects.mjs`, which adds, removes and restores projects
+with the + and × controls, and checks with the `bdd` CLI (needed on PATH) that
+removing one leaves its stored cards unchanged.
+
 `make smoke` also runs `refresh.mjs`, which changes cards in the temporary data
 root with the `bdd` CLI (needed on PATH) while the page is open, and checks that
 the board follows within its 5 second interval and keeps what the user is doing.

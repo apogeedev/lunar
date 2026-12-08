@@ -119,11 +119,9 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 .row > * { min-width: 0; border-right: 1px solid var(--line); }
 .row > :last-child { border-right: 0; }
 
+.board-head { position: sticky; top: 0; z-index: 2; background: var(--board); }
+
 .columns {
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  background: var(--board);
   border-bottom: 1px solid var(--line);
   font-weight: 600;
 }
@@ -135,6 +133,9 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
   min-height: 42px;
   padding: 0 12px;
 }
+
+/* Scrolled into view below the sticky column headers. */
+.lane { scroll-margin-top: 43px; }
 
 .count { color: var(--muted); font-weight: 400; }
 
@@ -213,16 +214,6 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 .card-open:focus-visible { outline: none; }
 .card-open:focus-visible::after { outline: 2px solid var(--work); outline-offset: 1px; }
 
-/* The matrix can be wider than the screen, so the empty state takes the visible
-   width of the board and stays there while the column headers scroll. */
-.empty-state { position: sticky; left: 0; width: 100cqw; }
-.empty-board { padding: 40px 20px 24px; text-align: center; }
-.empty-board h2 { font-size: 15px; }
-.empty-board p { color: var(--muted); }
-
-.add-project { padding: 10px 12px; }
-.empty-state .add-project { text-align: center; }
-
 button, input, textarea, select {
   padding: 6px 14px;
   background: var(--card);
@@ -235,16 +226,43 @@ button, input, textarea, select {
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: 0.6; }
 
-.add-project button.add, .new-card-button { border: 1px dashed var(--muted); color: var(--muted); }
-.new-card-button { display: block; width: 100%; margin-bottom: 6px; }
+.new-card-button { display: block; width: 100%; margin-bottom: 6px; border: 1px dashed var(--muted); color: var(--muted); }
 
-.add-project form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.add-project input { width: 260px; max-width: 100%; padding: 6px 10px; border-color: var(--muted); }
-.empty-state .add-project form { justify-content: center; }
+.icon-button { display: inline-grid; flex: none; place-items: center; width: 22px; height: 22px; padding: 0; background: none; border: 0; border-radius: 4px; color: var(--muted); }
+.icon-button:hover { background: var(--line); color: var(--text); }
+.icon-button svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
+.columns .add-project { margin: 0 -6px 0 auto; }
+
+/* The matrix can be wider than the screen, so the row takes the visible width of
+   the board and stays there while the columns scroll sideways. */
+.new-project {
+  position: sticky;
+  left: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  width: 100cqw;
+  min-height: 36px;
+  padding: 4px 12px;
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+}
+
+/* The input starts with the Draft column. */
+.new-project label { flex: 0 0 138px; color: var(--muted); }
+.new-project input { flex: 1 1 160px; min-width: 0; padding: 3px 0; background: none; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; outline: none; }
+.new-project input:focus { border-color: var(--work); }
+.new-project span { color: var(--muted); }
 
 .notice { color: var(--danger); }
 .band .notice { margin-left: auto; }
-.band .delete-project { align-self: center; padding: 2px 10px; color: var(--muted); }
+/* Transparent rather than hidden, so it stays reachable by keyboard. The margin
+   keeps it from making the band taller. */
+.band .remove-project { align-self: center; margin: -2px 0; opacity: 0; }
+.band .remove-project:hover { color: var(--danger); }
+.lane:hover .remove-project, .lane:has(:focus-visible) .remove-project { opacity: 1; }
+@media (hover: none) { .band .remove-project { opacity: 1; } }
 
 dialog {
   margin: auto;

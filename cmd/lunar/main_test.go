@@ -28,7 +28,7 @@ func TestHandlerServesEmbeddedAssets(t *testing.T) {
 		{"GET", "/style.css", http.StatusOK, "body"},
 		{"GET", "/board.js", http.StatusOK, `from "./adapter.js"`},
 		{"GET", "/adapter.js", http.StatusOK, "export async function loadBoard"},
-		{"GET", "/api/board", http.StatusOK, `"lanes":[]`},
+		{"GET", "/api/board", http.StatusOK, `"lanes":[{"slug":"","name":"Unassigned"`},
 		{"GET", "/missing", http.StatusNotFound, ""},
 		{"POST", "/", http.StatusMethodNotAllowed, ""},
 	} {
@@ -72,18 +72,19 @@ func TestProjectAPI(t *testing.T) {
 	do("POST", "/api/projects", `nonsense`, http.StatusBadRequest, "invalid")
 	do("POST", "/api/projects", `{"name":"`+strings.Repeat("x", maxRequestBytes)+`"}`, http.StatusBadRequest, "invalid")
 
-	// A card added after the page was loaded still blocks removal.
+	do("POST", "/api/projects", `{"name":"ATLAS"}`, http.StatusConflict, "project_exists")
+
+	// A project with cards can be removed, and returns with them.
 	if _, err := store.CreateCard(context.Background(), "atlas", "late", ""); err != nil {
 		t.Fatal(err)
 	}
-	do("DELETE", "/api/projects/atlas", "", http.StatusConflict, "project_occupied")
+	do("DELETE", "/api/projects/atlas", "", http.StatusNoContent, "")
+	do("GET", "/api/board", "", http.StatusOK, `"cardCount":0`)
+	do("POST", "/api/cards", `{"project":"atlas","prompt":"stale tab"}`, http.StatusNotFound, "project_not_found")
+	do("POST", "/api/projects", `{"name":"atlas"}`, http.StatusCreated, `{"name":"Atlas","slug":"atlas"}`)
+	do("GET", "/api/board", "", http.StatusOK, `"cardCount":1`)
 	do("DELETE", "/api/projects/estuary", "", http.StatusNoContent, "")
 	do("DELETE", "/api/projects/estuary", "", http.StatusNotFound, "project_not_found")
-	// A confirmation opened before the removal cannot delete a replacement.
-	do("POST", "/api/projects", `{"name":"Estuary"}`, http.StatusCreated, `"slug":"estuary-2"`)
-	do("DELETE", "/api/projects/estuary", "", http.StatusNotFound, "project_not_found")
-	do("GET", "/api/board", "", http.StatusOK, `"slug":"estuary-2"`)
-	do("GET", "/api/board", "", http.StatusOK, `"name":"Atlas"`)
 }
 
 func TestCardAPI(t *testing.T) {
@@ -135,12 +136,15 @@ func TestCardAPI(t *testing.T) {
 	do("POST", "/api/cards", "nonsense", http.StatusBadRequest)
 	do("GET", "/api/cards/lunar-missing", "", http.StatusNotFound)
 
-	// A card the board does not show has no details.
-	if err := store.AddProject(context.Background(), board.Project{Slug: "secret", Label: "Hidden", Color: "red", Hidden: true}); err != nil {
+	// A card of a removed project keeps its details, off the board.
+	do("POST", "/api/projects", `{"name":"Secret"}`, http.StatusCreated)
+	unseen := create("secret", "Unseen", http.StatusCreated)
+	if err := store.RemoveProject(context.Background(), "secret"); err != nil {
 		t.Fatal(err)
 	}
-	unseen := create("secret", "Unseen", http.StatusCreated)
-	do("GET", "/api/cards/"+unseen.ID, "", http.StatusNotFound)
+	if got := do("GET", "/api/cards/"+unseen.ID, "", http.StatusOK); !strings.Contains(got, `"projectName":"Secret"`) {
+		t.Errorf("detail %s", got)
+	}
 
 	if got := do("GET", "/api/board", "", http.StatusOK); !strings.Contains(got, `"cardCount":2`) {
 		t.Errorf("board %s", got)

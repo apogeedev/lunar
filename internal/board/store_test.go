@@ -79,7 +79,7 @@ func find(t *testing.T, b Board, id string) Card {
 func TestEmptyStore(t *testing.T) {
 	data, err := json.Marshal(read(t, open(t, t.TempDir())))
 	must(t, err)
-	want := `{"columns":[{"key":"draft","name":"Draft","count":0},{"key":"in_progress","name":"In progress","count":0},{"key":"in_review","name":"In review","count":0},{"key":"done","name":"Done","count":0}],"lanes":[],"cardCount":0}`
+	want := `{"columns":[{"key":"draft","name":"Draft","count":0},{"key":"in_progress","name":"In progress","count":0},{"key":"in_review","name":"In review","count":0},{"key":"done","name":"Done","count":0}],"lanes":[{"slug":"","name":"Unassigned","hint":"","color":"","cells":[{"column":"draft","count":0,"cards":[]},{"column":"in_progress","count":0,"cards":[]},{"column":"in_review","count":0,"cards":[]},{"column":"done","count":0,"cards":[]}]}],"cardCount":0}`
 	if string(data) != want {
 		t.Fatalf("board = %s", data)
 	}
@@ -104,11 +104,12 @@ func TestFixtureSurvivesReopen(t *testing.T) {
 	project(t, s, "later", 2)
 	project(t, s, "first", 1)
 	project(t, s, "empty", 3)
-	must(t, s.AddProject(ctx, Project{Slug: "secret", Label: "Hidden", Color: "red", Hidden: true}))
+	project(t, s, "secret", 0)
 	text := "  Line one\n\n\tline two é 🌙\r\ntrailing  \n"
 	a := card(t, s, "first", " Title ", text)
 	loose := card(t, s, "", "Loose", "")
 	card(t, s, "secret", "Unseen", "")
+	must(t, s.RemoveProject(ctx, "secret"))
 	before := read(t, s)
 	must(t, s.Close())
 
@@ -124,7 +125,7 @@ func TestFixtureSurvivesReopen(t *testing.T) {
 			t.Fatalf("lane %q has %d cells", lane.Name, len(lane.Cells))
 		}
 	}
-	if want := []string{"Label first", "Label later", "Label empty", Unassigned}; !slices.Equal(names, want) {
+	if want := []string{Unassigned, "Label first", "Label later", "Label empty"}; !slices.Equal(names, want) {
 		t.Fatalf("lanes = %v", names)
 	}
 	if got := find(t, after, a.ID); got != a || got.Title != " Title " || got.Description != text {
@@ -165,7 +166,7 @@ func TestStatusMappingAndArchive(t *testing.T) {
 	c := card(t, s, "", "Gone", "kept")
 	_, err := s.cards.AddLabel(ctx, c.ID, archivedLabel, actor)
 	must(t, err)
-	if b := read(t, s); b.CardCount != 0 || len(b.Lanes) != 0 || b.Columns[0].Count != 0 {
+	if b := read(t, s); b.CardCount != 0 || b.Lanes[0].Cells[0].Count != 0 || b.Columns[0].Count != 0 {
 		t.Fatalf("archived card visible: %+v", b)
 	}
 	if err := s.Move(ctx, c.ID, "", Done); !errors.Is(err, ErrCardNotFound) {
@@ -301,21 +302,156 @@ func TestProjects(t *testing.T) {
 	if _, err := s.CreateCard(ctx, "nowhere", "t", ""); !errors.Is(err, ErrProjectNotFound) {
 		t.Fatalf("create = %v", err)
 	}
-	c := card(t, s, "a", "t", "")
-	if err := s.RemoveProject(ctx, "a"); !errors.Is(err, ErrProjectOccupied) {
-		t.Fatalf("remove occupied = %v", err)
-	}
-	_, err := s.cards.AddLabel(ctx, c.ID, archivedLabel, actor)
-	must(t, err)
 	must(t, s.RemoveProject(ctx, "a"))
-	if b := read(t, s); len(b.Lanes) != 0 {
-		t.Fatalf("board = %+v", b)
-	}
-	if kept, err := s.cards.GetCard(ctx, c.ID); err != nil || !slices.Contains(kept.Labels, "project:a") {
-		t.Fatalf("archived record = %+v, %v", kept, err)
+	if got := laneSlugs(read(t, s)); !slices.Equal(got, []string{""}) {
+		t.Fatalf("lanes = %q", got)
 	}
 	if err := s.RemoveProject(ctx, "a"); !errors.Is(err, ErrProjectNotFound) {
 		t.Fatalf("remove again = %v", err)
+	}
+	if err := s.RemoveProject(ctx, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("remove Unassigned = %v", err)
+	}
+	if err := s.AddProject(ctx, Project{Slug: "a", Label: "again", Color: "red"}); !errors.Is(err, ErrProjectExists) {
+		t.Fatalf("add hidden slug = %v", err)
+	}
+}
+
+func laneSlugs(b Board) []string {
+	var slugs []string
+	for _, lane := range b.Lanes {
+		slugs = append(slugs, lane.Slug)
+	}
+	return slugs
+}
+
+// Removing a project takes its cards off the board without writing them, and
+// adding its name again, here after a restart, brings back the same board.
+func TestRemoveAndRestoreProject(t *testing.T) {
+	root := t.TempDir()
+	s := open(t, root)
+	for _, name := range []string{"Field Notes", "Other"} {
+		_, err := s.CreateProject(ctx, name)
+		must(t, err)
+	}
+	draft := card(t, s, "field-notes", "draft", "text")
+	done := card(t, s, "field-notes", "done", "")
+	must(t, s.Move(ctx, done.ID, "field-notes", Done))
+	gone := card(t, s, "field-notes", "archived", "")
+	must(t, s.Move(ctx, gone.ID, "field-notes", Done))
+	must(t, s.Archive(ctx, gone.ID))
+	records := func() []bdd.Card {
+		t.Helper()
+		cards, err := s.cards.ListCards(ctx, bdd.ListOptions{All: true})
+		must(t, err)
+		return cards
+	}
+	stored, before := records(), read(t, s)
+
+	must(t, s.RemoveProject(ctx, "field-notes"))
+	b := read(t, s)
+	if got := laneSlugs(b); !slices.Equal(got, []string{"", "other"}) || b.CardCount != 0 || b.Columns[0].Count != 0 || b.Columns[3].Count != 0 {
+		t.Fatalf("board = %+v", b)
+	}
+
+	// A live agent's card is still found; an archived one is not.
+	detail, err := s.Card(ctx, draft.ID)
+	if err != nil || detail.Card != draft || detail.ProjectName != "Field Notes" || detail.ColumnName != "Draft" {
+		t.Fatalf("hidden card = %+v, %v", detail, err)
+	}
+	if _, err := s.Card(ctx, gone.ID); !errors.Is(err, ErrCardNotFound) {
+		t.Fatalf("archived card = %v", err)
+	}
+
+	// A stale tab cannot put a card where it would vanish.
+	if _, err := s.CreateCard(ctx, "field-notes", "lost", ""); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("create = %v", err)
+	}
+	if err := s.Move(ctx, done.ID, "field-notes", Draft); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("move = %v", err)
+	}
+	if after := records(); !reflect.DeepEqual(stored, after) {
+		t.Fatalf("cards changed:\n%+v\n%+v", stored, after)
+	}
+
+	must(t, s.Close())
+	s = open(t, root)
+	p, err := s.CreateProject(ctx, " fIELD notes ")
+	if err != nil || p.Slug != "field-notes" || p.Label != "Field Notes" || p.Hidden {
+		t.Fatalf("restored = %+v, %v", p, err)
+	}
+	if after := read(t, s); !reflect.DeepEqual(before, after) {
+		t.Fatalf("board changed:\n%+v\n%+v", before, after)
+	}
+	if after := records(); !reflect.DeepEqual(stored, after) {
+		t.Fatalf("cards changed:\n%+v\n%+v", stored, after)
+	}
+
+	must(t, s.RemoveProject(ctx, "field-notes"))
+	must(t, s.Move(ctx, draft.ID, "other", InReview))
+	if got := find(t, read(t, s), draft.ID); got.Project != "other" || got.Column != InReview {
+		t.Fatalf("moved out = %+v", got)
+	}
+}
+
+func TestProjectLabels(t *testing.T) {
+	s := open(t, t.TempDir())
+	project(t, s, "hidden", 0)
+	project(t, s, "shown", 0)
+	must(t, s.RemoveProject(ctx, "hidden"))
+	label := func(labels ...string) string {
+		t.Helper()
+		c := card(t, s, "", "t", "")
+		for _, l := range labels {
+			_, err := s.cards.AddLabel(ctx, c.ID, l, actor)
+			must(t, err)
+		}
+		return c.ID
+	}
+	foo := label("project:foo")
+	both := label("project:hidden", "project:shown")
+	off := label("project:foo", "project:hidden")
+
+	b := read(t, s)
+	if got := find(t, b, foo); got.Project != "" {
+		t.Fatalf("unknown label: %+v", got)
+	}
+	if got := find(t, b, both); got.Project != "shown" {
+		t.Fatalf("hidden and visible labels: %+v", got)
+	}
+	if got, err := s.Card(ctx, off); err != nil || got.Project != "hidden" || b.CardCount != 2 {
+		t.Fatalf("unknown and hidden labels: %+v, %v, %d cards", got, err, b.CardCount)
+	}
+
+	_, err := s.CreateProject(ctx, "foo")
+	must(t, err)
+	b = read(t, s)
+	for _, id := range []string{foo, off} {
+		if got := find(t, b, id); got.Project != "foo" {
+			t.Fatalf("after adding foo: %+v", got)
+		}
+	}
+}
+
+// Older boards can have two lanes of one name. Both can be removed and restored.
+func TestRestoreSameNames(t *testing.T) {
+	s := open(t, t.TempDir())
+	for i, slug := range []string{"twin", "twin-2"} {
+		must(t, s.AddProject(ctx, Project{Slug: slug, Label: "Twin", Color: "red", Ordering: i}))
+	}
+	must(t, s.RemoveProject(ctx, "twin-2"))
+	if p, err := s.CreateProject(ctx, "twin"); err != nil || p.Slug != "twin-2" {
+		t.Fatalf("with one visible = %+v, %v", p, err)
+	}
+	must(t, s.RemoveProject(ctx, "twin"))
+	must(t, s.RemoveProject(ctx, "twin-2"))
+	for _, want := range []string{"twin", "twin-2"} {
+		if p, err := s.CreateProject(ctx, "twin"); err != nil || p.Slug != want {
+			t.Fatalf("restored %+v, %v, want %s", p, err, want)
+		}
+	}
+	if _, err := s.CreateProject(ctx, "twin"); !errors.Is(err, ErrProjectExists) {
+		t.Fatalf("third = %v", err)
 	}
 }
 
@@ -328,18 +464,16 @@ func TestRemovalSerializedWithCreation(t *testing.T) {
 		project(t, first, slug, 0)
 		var wg sync.WaitGroup
 		var createErr, removeErr error
-		var made Card
 		wg.Add(2)
-		go func() { defer wg.Done(); made, createErr = first.CreateCard(ctx, slug, "t", "") }()
+		go func() { defer wg.Done(); _, createErr = first.CreateCard(ctx, slug, "t", "") }()
 		go func() { defer wg.Done(); removeErr = second.RemoveProject(ctx, slug) }()
 		wg.Wait()
-		switch {
-		case createErr == nil && errors.Is(removeErr, ErrProjectOccupied):
-			must(t, first.Move(ctx, made.ID, "", Draft))
-			must(t, first.RemoveProject(ctx, slug))
-		case removeErr == nil && errors.Is(createErr, ErrProjectNotFound):
-		default:
+		// Whichever came first, the card is not on the board.
+		if removeErr != nil || createErr != nil && !errors.Is(createErr, ErrProjectNotFound) {
 			t.Fatalf("create = %v, remove = %v", createErr, removeErr)
+		}
+		if b := read(t, first); b.CardCount != 0 || len(b.Lanes) != 1 {
+			t.Fatalf("board = %+v", b)
 		}
 	}
 }
@@ -384,15 +518,17 @@ func TestCreateProject(t *testing.T) {
 	}
 	create(" Zeta Lane! ", "zeta-lane")
 	create("Zeta lane", "zeta-lane-2")
+	create("C", "c")
+	create("C++", "c-2")
 	create("月", "project")
 	create(strings.Repeat("é", MaxProjectName), "project-2")
 	create(strings.Repeat("a", 47)+" bc", strings.Repeat("a", 47))
 
 	var names []string
-	for _, lane := range read(t, s).Lanes[:3] {
+	for _, lane := range read(t, s).Lanes[:4] {
 		names = append(names, lane.Name)
 	}
-	if want := []string{"Label seeded", "Zeta Lane!", "Zeta lane"}; !slices.Equal(names, want) {
+	if want := []string{Unassigned, "Label seeded", "Zeta Lane!", "Zeta lane"}; !slices.Equal(names, want) {
 		t.Fatalf("lanes = %v", names)
 	}
 	for _, name := range []string{"", " \t", strings.Repeat("a", MaxProjectName+1), "\xff"} {
@@ -401,39 +537,12 @@ func TestCreateProject(t *testing.T) {
 		}
 	}
 
-	// A slug still carried by an archived record is not reused.
-	c := card(t, s, "zeta-lane", "old", "")
-	_, err := s.cards.AddLabel(ctx, c.ID, archivedLabel, actor)
-	must(t, err)
-	must(t, s.RemoveProject(ctx, "zeta-lane"))
-	create("Zeta lane", "zeta-lane-3")
-}
-
-// A removed project's slug stays taken, even with no record carrying it, so a
-// delete confirmed against a stale board cannot remove a replacement.
-func TestRemovedSlugNotReused(t *testing.T) {
-	root := t.TempDir()
-	s := open(t, root)
-	old, err := s.CreateProject(ctx, "Field-Notes")
-	must(t, err)
-	must(t, s.RemoveProject(ctx, old.Slug))
-	must(t, s.Close())
-
-	s = open(t, root)
-	replacement, err := s.CreateProject(ctx, "Field Notes")
-	must(t, err)
-	if replacement.Slug == old.Slug {
-		t.Fatalf("slug %q reused", old.Slug)
+	if _, err := s.CreateProject(ctx, " zeta LANE! "); !errors.Is(err, ErrProjectExists) {
+		t.Fatalf("visible name = %v", err)
 	}
-	if err := s.RemoveProject(ctx, old.Slug); !errors.Is(err, ErrProjectNotFound) {
-		t.Fatalf("stale remove = %v", err)
-	}
-	if err := s.AddProject(ctx, Project{Slug: old.Slug, Label: "x", Color: "red"}); !errors.Is(err, ErrProjectExists) {
-		t.Fatalf("add removed slug = %v", err)
-	}
-	if lanes := read(t, s).Lanes; len(lanes) != 1 || lanes[0].Slug != replacement.Slug {
-		t.Fatalf("lanes = %+v", lanes)
-	}
+	// A hidden project keeps its slug from a different name.
+	must(t, s.RemoveProject(ctx, "c"))
+	create("C#", "c-3")
 }
 
 func TestArchive(t *testing.T) {
@@ -459,7 +568,7 @@ func TestArchive(t *testing.T) {
 	must(t, s.Close())
 
 	s = open(t, root)
-	if b := read(t, s); b.CardCount != 0 || b.Columns[3].Count != 0 || b.Lanes[0].Cells[3].Count != 0 {
+	if b := read(t, s); b.CardCount != 0 || b.Columns[3].Count != 0 || b.Lanes[1].Cells[3].Count != 0 {
 		t.Fatalf("archived card still shown: %+v", b)
 	}
 	kept, err := s.cards.GetCard(ctx, c.ID)

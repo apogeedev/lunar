@@ -43,14 +43,14 @@ try {
   const focused = (locator) => locator.evaluate((n) => n === document.activeElement);
   const top = async (name) => (await lane(name).boundingBox()).y;
   const totals = async () => [await page.locator("#totals").textContent(), ...await page.locator("#stage-counts li").allTextContents(), ...await page.locator(".columns .count").allTextContents()].join("|");
-  // What Tab visits from the first lane header to "+ add project".
+  // What Tab visits from the first project header to the end of the board.
   const tabOrder = async () => {
     await toggle("Atlas").focus();
     const seen = [];
     for (let i = 0; i < 40; i++) {
       await page.keyboard.press("Tab");
-      const here = await page.evaluate(() => ({ id: document.activeElement.dataset.id, lane: document.activeElement.closest(".lane")?.getAttribute("aria-label"), text: document.activeElement.textContent }));
-      if (here.text === "+ add project") break;
+      const here = await page.evaluate(() => ({ id: document.activeElement.dataset.id, lane: document.activeElement.closest(".lane")?.getAttribute("aria-label"), text: document.activeElement.getAttribute("aria-label") ?? document.activeElement.textContent }));
+      if (!here.lane) break;
       seen.push(here);
     }
     return seen;
@@ -70,14 +70,9 @@ try {
   check("overall counts are unchanged", (await totals()) === before.totals, await totals());
   const order = await tabOrder();
   const inEstuary = order.filter((stop) => stop.lane === "Estuary").map((stop) => stop.text);
-  check("only the header and Delete project remain in focus order", inEstuary.join("|") === "Estuary|Delete project", inEstuary.join("|"));
+  check("only the header and × remain in focus order", inEstuary.join("|") === "Estuary|Archive project Estuary", inEstuary.join("|"));
   check("other cards stay in focus order", order.some((stop) => stop.id === ids.Solstice));
   if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "collapsed.png") });
-
-  step("Delete project stays separate");
-  await lane("Estuary").getByRole("button", { name: "Delete project" }).click();
-  check("its notice shows on a collapsed lane", await lane("Estuary").getByRole("alert").filter({ hasText: "Move or archive" }).waitFor({ timeout: 2000 }).then(() => true, () => false));
-  check("and the lane stays collapsed", (await toggle("Estuary").getAttribute("aria-expanded")) === "false");
 
   step("A board refresh keeps the lane collapsed");
   await toggle("Estuary").focus();
@@ -106,7 +101,7 @@ try {
   check("Space expands", (await toggle("Estuary").getAttribute("aria-expanded")) === "true");
   for (const id of [ids.Estuary, added, ids.Atlas, ids.Solstice]) check(`card ${id} is back`, await card(id).isVisible());
 
-  step("A reused project name starts expanded");
+  step("A restored project starts expanded");
   await api("/api/projects", { name: "Beacon" });
   await lane("Beacon").waitFor({ timeout: WITHIN });
   await toggle("Beacon").click();
@@ -114,7 +109,7 @@ try {
   await lane("Beacon").waitFor({ state: "detached", timeout: WITHIN });
   await api("/api/projects", { name: "Beacon" });
   await lane("Beacon").waitFor({ timeout: WITHIN });
-  check("new lane is expanded", (await toggle("Beacon").getAttribute("aria-expanded")) === "true");
+  check("restored lane is expanded", (await toggle("Beacon").getAttribute("aria-expanded")) === "true");
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await browser?.close();

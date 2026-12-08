@@ -37,7 +37,6 @@ const catalogSchema = `CREATE TABLE IF NOT EXISTS projects(
 	hidden INTEGER NOT NULL DEFAULT 0,
 	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE TABLE IF NOT EXISTS removed_projects(slug TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS folders(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO settings(key, value) VALUES ('instance', lower(hex(randomblob(16))))`
@@ -47,13 +46,13 @@ var (
 	ErrCardNotFound    = errors.New("card not found")
 	ErrProjectNotFound = errors.New("project not found")
 	ErrProjectExists   = errors.New("project already exists")
-	ErrProjectOccupied = errors.New("project still has cards")
 	ErrCardNotDone     = errors.New("card is not done")
 )
 
 var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 
-// Project is a catalog row.
+// Project is a catalog row. Cards belong to it by their project:<slug> label. A
+// hidden project is off the board, and so are its cards.
 type Project struct {
 	Slug     string
 	Label    string
@@ -198,40 +197,21 @@ func (c catalog) projects(ctx context.Context) ([]Project, error) {
 	return projects, rows.Err()
 }
 
-// require checks that slug names a project; empty means Unassigned.
+// require checks that slug names a visible project; empty means Unassigned.
 func (c catalog) require(ctx context.Context, slug string) error {
 	if slug == "" {
 		return nil
 	}
 	var found int
-	err := c.tx.QueryRowContext(ctx, `SELECT 1 FROM projects WHERE slug = ?`, slug).Scan(&found)
+	err := c.tx.QueryRowContext(ctx, `SELECT 1 FROM projects WHERE slug = ? AND NOT hidden`, slug).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("project %q: %w", slug, ErrProjectNotFound)
 	}
 	return err
 }
 
-// removed returns the slugs of removed projects. A slug identifies one project
-// for good, so that a request made against a stale board never reaches another.
-func (c catalog) removed(ctx context.Context) (map[string]bool, error) {
-	rows, err := c.tx.QueryContext(ctx, `SELECT slug FROM removed_projects`)
-	if err != nil {
-		return nil, fmt.Errorf("read removed projects: %w", err)
-	}
-	defer rows.Close()
-	slugs := map[string]bool{}
-	for rows.Next() {
-		var slug string
-		if err := rows.Scan(&slug); err != nil {
-			return nil, fmt.Errorf("read removed projects: %w", err)
-		}
-		slugs[slug] = true
-	}
-	return slugs, rows.Err()
-}
-
-// AddProject adds a catalog row. The slug of a removed project is refused with
-// ErrProjectExists.
+// AddProject adds a catalog row. The slug of another project, hidden or visible,
+// is refused with ErrProjectExists.
 func (s *Store) AddProject(ctx context.Context, p Project) error {
 	if !slugPattern.MatchString(p.Slug) {
 		return fmt.Errorf("project slug %q: %w", p.Slug, ErrInvalid)
@@ -240,19 +220,12 @@ func (s *Store) AddProject(ctx context.Context, p Project) error {
 		return fmt.Errorf("project needs a label and a color: %w", ErrInvalid)
 	}
 	return s.locked(ctx, func(c catalog) error {
-		err := c.require(ctx, p.Slug)
-		if err == nil {
-			return fmt.Errorf("project %q: %w", p.Slug, ErrProjectExists)
-		}
-		if !errors.Is(err, ErrProjectNotFound) {
-			return err
-		}
-		removed, err := c.removed(ctx)
+		projects, err := c.projects(ctx)
 		if err != nil {
 			return err
 		}
-		if removed[p.Slug] {
-			return fmt.Errorf("project slug %q was used by a removed project: %w", p.Slug, ErrProjectExists)
+		if slices.ContainsFunc(projects, func(other Project) bool { return other.Slug == p.Slug }) {
+			return fmt.Errorf("project %q: %w", p.Slug, ErrProjectExists)
 		}
 		_, err = c.tx.ExecContext(ctx,
 			`INSERT INTO projects (slug, label, hint, color, ordering, hidden) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -267,9 +240,10 @@ const MaxProjectName = 80
 // newProjectColor is the catalog color of projects created by name.
 const newProjectColor = "#52745C"
 
-// CreateProject adds a project called name, trimmed, after the existing ones.
-// Its slug is derived from the name and is one that no project, past or present,
-// or stored card has used.
+// CreateProject puts a project called name, trimmed, on the board. Names match
+// regardless of case. A hidden project of that name returns as it was; failing
+// that, a visible one is refused with ErrProjectExists. A new project goes last,
+// and shows the cards that already carry its label.
 func (s *Store) CreateProject(ctx context.Context, name string) (Project, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > MaxProjectName {
@@ -281,24 +255,25 @@ func (s *Store) CreateProject(ctx context.Context, name string) (Project, error)
 		if err != nil {
 			return err
 		}
-		used, err := c.removed(ctx)
-		if err != nil {
-			return err
-		}
+		used := map[string]bool{}
+		exists := false
 		for _, other := range projects {
+			if strings.EqualFold(strings.TrimSpace(other.Label), name) {
+				// Older boards can have several projects of one name, so a
+				// visible one does not keep a hidden one from returning.
+				if other.Hidden {
+					p = other
+					p.Hidden = false
+					_, err := c.tx.ExecContext(ctx, `UPDATE projects SET hidden = 0 WHERE slug = ?`, p.Slug)
+					return err
+				}
+				exists = true
+			}
 			used[other.Slug] = true
 			p.Ordering = max(p.Ordering, other.Ordering+1)
 		}
-		cards, err := s.cards.ListCards(ctx, bdd.ListOptions{All: true})
-		if err != nil {
-			return err
-		}
-		for _, card := range cards {
-			for _, label := range card.Labels {
-				if slug, ok := strings.CutPrefix(label, projectPrefix); ok {
-					used[slug] = true
-				}
-			}
+		if exists {
+			return fmt.Errorf("project %q: %w", name, ErrProjectExists)
 		}
 		base := slugify(name)
 		p.Slug = base
@@ -329,8 +304,8 @@ func slugify(name string) string {
 	return slug
 }
 
-// RemoveProject removes a project that has no unarchived cards. Archived cards
-// keep their records and labels.
+// RemoveProject hides a project and with it its cards, which are not written.
+// CreateProject with the same name brings both back.
 func (s *Store) RemoveProject(ctx context.Context, slug string) error {
 	if slug == "" {
 		return fmt.Errorf("the %s lane cannot be removed: %w", Unassigned, ErrInvalid)
@@ -339,24 +314,12 @@ func (s *Store) RemoveProject(ctx context.Context, slug string) error {
 		if err := c.require(ctx, slug); err != nil {
 			return err
 		}
-		cards, err := s.cards.ListCards(ctx, bdd.ListOptions{All: true, Labels: []string{projectPrefix + slug}})
-		if err != nil {
-			return err
-		}
-		for _, card := range cards {
-			if !slices.Contains(card.Labels, archivedLabel) {
-				return fmt.Errorf("project %q: %w", slug, ErrProjectOccupied)
-			}
-		}
-		if _, err := c.tx.ExecContext(ctx, `INSERT INTO removed_projects (slug) VALUES (?)`, slug); err != nil {
-			return err
-		}
-		_, err = c.tx.ExecContext(ctx, `DELETE FROM projects WHERE slug = ?`, slug)
+		_, err := c.tx.ExecContext(ctx, `UPDATE projects SET hidden = 1 WHERE slug = ?`, slug)
 		return err
 	})
 }
 
-// CreateCard adds a Draft card to a project, or to Unassigned when project is
+// CreateCard adds a Draft card to a visible project, or to Unassigned when project is
 // empty. The title and description are stored exactly as given.
 func (s *Store) CreateCard(ctx context.Context, project, title, description string) (Card, error) {
 	if strings.TrimSpace(title) == "" {
@@ -381,7 +344,7 @@ func (s *Store) CreateCard(ctx context.Context, project, title, description stri
 	return card, err
 }
 
-// Move puts a card in a project (empty for Unassigned) and column. Both change
+// Move puts a card in a visible project (empty for Unassigned) and column. Both change
 // in one write, and a failed move leaves the card unchanged.
 //
 // A move out of Done is the accepted exception. bdd has no atomic
