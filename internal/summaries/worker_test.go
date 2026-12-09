@@ -615,7 +615,8 @@ func TestMalformedFinalKeepsTheLastSummary(t *testing.T) {
 		"Fixed the build. npm tests passed. git status is clean. pytest passed.",
 		"The cutoff is 9 a.m. Tests passed.\nDocs are current.\nThe release is ready.",
 		"修复了构建。测试已通过。文档已更新。版本已发布。", "ビルドを直した！テストも通った。",
-		"Fixed the build.测试已通过。"} {
+		"Fixed the build.测试已通过。", "Build fixed!Tests pass!Docs updated!Release shipped.",
+		"Build fixed?tests pass", "Build fixed!)Tests pass.", "Waiting…then tests passed."} {
 		t.Run(bad, func(t *testing.T) {
 			b := newBench(t)
 			b.start("r", "c")
@@ -875,6 +876,11 @@ func TestClean(t *testing.T) {
 		"Said no. Then stopped.":                                                 "",
 		"Wrote main.go.\nRan go test ./... and it passed.":                       "Wrote main.go.\nRan go test ./... and it passed.",
 		"Handled issue no. 5 first.":                                             "Handled issue no. 5 first.",
+		"Build fixed!Tests pass!Docs updated!Release shipped.":                   "",
+		"Build fixed?tests pass.":                                                "",
+		"Build fixed!2 tests left.":                                              "",
+		"Called GET /runs?id=3&page=2 and it passed.":                            "Called GET /runs?id=3&page=2 and it passed.",
+		"Checked x!=y in main.go and v1.2.3.":                                    "Checked x!=y in main.go and v1.2.3.",
 		"修复了构建。测试已通过。文档已更新。版本已发布。":                                               "",
 		"修复了构建。测试已通过。":                                                           "",
 		"修复了构建。\n测试已通过。\n文档已更新。":                                                 "修复了构建。\n测试已通过。\n文档已更新。",

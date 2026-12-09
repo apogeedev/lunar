@@ -453,7 +453,8 @@ var numbered = map[string]bool{"no": true, "nos": true}
 // sentences counts the sentences in a line. Every run of . ! ? … (and any
 // closing quotes or brackets) followed by a space and more text ends one,
 // whatever case the next word starts in, since summaries name commands such as
-// "npm" or "git" at the start of a sentence. A stop inside a word, as in
+// "npm" or "git" at the start of a sentence. A ! ? or … directly followed by
+// a letter or digit ends one too (see exclaims). A full stop inside a word, as in
 // "v1.2.3" or "config.go", or at the end of a path such as "./...", ends
 // nothing, nor does a full stop after one of the abbreviations above.
 //
@@ -484,7 +485,7 @@ func sentences(line string) int {
 		if next >= len(rs) {
 			continue
 		}
-		if !wide && next == end+1 && !unspaced(rs[next]) {
+		if !wide && next == end+1 && !unspaced(rs[next]) && !exclaims(rs, stop, next) {
 			continue // a stop inside a word
 		}
 		if stop > 0 && rs[stop-1] == '/' {
@@ -509,6 +510,26 @@ const (
 	// closers may follow a stop within the same sentence end.
 	closers = ")]\"'’”」』）】》〉〕］｝＂＇"
 )
+
+// exclaims tells whether a ! ? or … at rs[stop], directly followed by
+// rs[next], ends a sentence, as in "Build fixed!Tests pass". Unlike a full
+// stop, these do not appear inside version numbers or filenames, so a letter or
+// digit straight after one starts the next sentence. A query string such as
+// "page?id=3", whose word goes on to carry = or &, is not a boundary.
+func exclaims(rs []rune, stop, next int) bool {
+	if rs[stop] == '.' || !unicode.IsLetter(rs[next]) && !unicode.IsDigit(rs[next]) {
+		return false
+	}
+	for _, r := range rs[next:] {
+		if unicode.IsSpace(r) {
+			break
+		}
+		if r == '=' || r == '&' {
+			return false
+		}
+	}
+	return true
+}
 
 // unspaced tells whether r belongs to a script that does not separate
 // sentences with spaces, so a stop directly before it ends a sentence.
