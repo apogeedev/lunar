@@ -405,7 +405,11 @@ func (c *Controller) forkable(ctx context.Context, adapter Adapter, source runs.
 	if opening != nil && opening.ContextPending {
 		return ErrNativeUnavailable
 	}
-	return forker.CheckFork(ctx, source)
+	from, err := c.runs.Interaction(ctx, source.ID)
+	if err != nil {
+		return err
+	}
+	return forker.CheckFork(ctx, source, from.Cursor)
 }
 
 func (c *Controller) sameContinuation(ctx context.Context, run runs.Run, req Continuation) error {

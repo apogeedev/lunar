@@ -51,7 +51,10 @@ type Adapter struct {
 	places map[string]state
 }
 
-var _ launch.Adapter = (*Adapter)(nil)
+var (
+	_ launch.Adapter = (*Adapter)(nil)
+	_ launch.Forker  = (*Adapter)(nil)
+)
 
 // New makes an Adapter.
 func New(opts Options) *Adapter {
@@ -111,9 +114,20 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 	}
 	// With NO_COLOR set, even empty, the composer has no rules to be recognized
 	// by.
-	argv := []string{"/usr/bin/env", "-u", "NO_COLOR", binary, "--no-daemon",
+	argv := []string{"/usr/bin/env", "-u", "NO_COLOR", binary}
+	fork := ""
+	if s.Mode == runs.StartNative {
+		// The session is the one recorded for the source run, never the latest
+		// of the directory. No prompt is passed: Lunar's own send is the first turn.
+		if s.Source == nil || a.opts.Dir == "" || !sessionID.MatchString(s.Source.RuntimeSession) {
+			return runs.Command{}, fmt.Errorf("no session to fork: %w", launch.ErrNativeUnavailable)
+		}
+		fork = s.Source.RuntimeSession
+		argv = append(argv, "fork")
+	}
+	argv = append(argv, "--no-daemon",
 		// An animated screen would never hold still long enough to be written to.
-		"-c", "tui.animations=false", "-c", "check_for_update_on_startup=false"}
+		"-c", "tui.animations=false", "-c", "check_for_update_on_startup=false")
 	switch s.Run.Mode {
 	case "auto":
 		argv = append(argv, "--sandbox", "workspace-write", "--ask-for-approval", "on-request")
@@ -131,7 +145,65 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 		}
 		argv = append(argv, "-c", `model_reasoning_effort="`+s.Run.Effort+`"`)
 	}
+	if fork != "" {
+		if err := a.write(s.Run, "fork", fork); err != nil {
+			return runs.Command{}, fmt.Errorf("record the forked session: %w", err)
+		}
+		// After "--", so that nothing in it can pass for an option.
+		argv = append(argv, "--", fork)
+	}
 	return runs.Command{Argv: argv, Env: []string{"CODEX_HOME=" + home}}, nil
+}
+
+// sessionID is the shape of a Codex session ID.
+var sessionID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// write replaces one of the files kept for a run across a restart.
+func (a *Adapter) write(run runs.Run, name, value string) error {
+	dir := filepath.Join(a.opts.Dir, run.ID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path+".new", []byte(value), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".new", path)
+}
+
+// forkedFrom is the source session of a native continuation, "" for any other
+// run. A native one whose source cannot be read is an error.
+func (a *Adapter) forkedFrom(run runs.Run) (string, error) {
+	if run.Lineage == nil || run.Lineage.Kind != runs.Native {
+		return "", nil
+	}
+	b, err := os.ReadFile(filepath.Join(a.opts.Dir, run.ID, "fork"))
+	if err != nil || !sessionID.Match(b) {
+		return "", fmt.Errorf("the session this run forked is not recorded: %w", launch.ErrNativeUnavailable)
+	}
+	return string(b), nil
+}
+
+// CheckFork implements launch.Forker. The source's rollout must be where Lunar
+// read it, in the Codex home that a fork would use, and unchanged since: one
+// that has grown, as by a resume in a terminal, no longer ends where the
+// archive does.
+func (a *Adapter) CheckFork(_ context.Context, source runs.Run, cursor string) error {
+	var st state
+	home, err := a.home()
+	if err != nil || cursor == "" || json.Unmarshal([]byte(cursor), &st) != nil ||
+		!sessionID.MatchString(source.RuntimeSession) || st.Session != source.RuntimeSession ||
+		st.Path == "" || filepath.Dir(st.Path) == st.Path || !strings.HasPrefix(st.Path, filepath.Join(home, "sessions")+string(filepath.Separator)) {
+		return launch.ErrNativeUnavailable
+	}
+	info, err := os.Stat(st.Path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != st.Offset {
+		return launch.ErrNativeUnavailable
+	}
+	if meta, ok := firstMeta(st.Path); !ok || meta.ID != source.RuntimeSession {
+		return launch.ErrNativeUnavailable
+	}
+	return nil
 }
 
 // FirstTurn puts Lunar's context ahead of the user's message, marked apart.
@@ -205,6 +277,13 @@ func (a *Adapter) locate(s *state, run runs.Run) (err error) {
 				return err
 			}
 		}
+	}
+	from, err := a.forkedFrom(run)
+	if err != nil {
+		return err
+	}
+	if from != "" {
+		return forked(s, run, from)
 	}
 	s.Path, s.Session, err = find(s.Home, run)
 	return err

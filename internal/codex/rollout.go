@@ -33,6 +33,7 @@ type payload struct {
 	Cwd          string    `json:"cwd"`
 	Timestamp    time.Time `json:"timestamp"`
 	ThreadSource string    `json:"thread_source"`
+	ForkedFrom   string    `json:"forked_from_id"`
 
 	// response_item
 	CallID    string          `json:"call_id"`
@@ -636,4 +637,152 @@ func sameDir(a, b string) bool {
 		a = resolved
 	}
 	return a == b
+}
+
+// firstMeta reads a rollout's session_meta, its first line.
+func firstMeta(path string) (payload, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return payload{}, false
+	}
+	defer f.Close()
+	raw, err := bufio.NewReader(f).ReadBytes('\n')
+	var l line
+	var p payload
+	if err != nil || json.Unmarshal(raw, &l) != nil || l.Type != "session_meta" || json.Unmarshal(l.Payload, &p) != nil {
+		return payload{}, false
+	}
+	return p, true
+}
+
+// forked binds a native continuation to the rollout of its own session: one
+// begun after the run, in the run's directory, that names the source session as
+// the one it forked. It leaves the cursor unset until that rollout holds its
+// copy of the source's history whole, and starts reading after it. A rollout
+// that does not copy the source line for line is not bound.
+func forked(s *state, run runs.Run, source string) error {
+	since := run.CreatedAt.Truncate(time.Millisecond)
+	var best string
+	var meta payload
+	for _, dir := range dayDirs(s.Home, run.CreatedAt) {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("list rollouts: %w", err)
+		}
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".jsonl") {
+				continue
+			}
+			file := filepath.Join(dir, e.Name())
+			m, ok := firstMeta(file)
+			if !ok || m.ID == source || m.ForkedFrom != source || m.Timestamp.Before(since) || !sameDir(m.Cwd, run.Cwd) ||
+				run.RuntimeSession != "" && m.ID != run.RuntimeSession {
+				continue
+			}
+			if best == "" || m.Timestamp.Before(meta.Timestamp) {
+				best, meta = file, m
+			}
+		}
+	}
+	if best == "" {
+		return nil
+	}
+	origin, err := sourceRollout(s.Home, source)
+	if err != nil {
+		return err
+	}
+	end, done, err := copied(best, origin)
+	if err != nil || !done {
+		return err
+	}
+	s.Path, s.Session, s.Offset, s.Cwd = best, meta.ID, end, meta.Cwd
+	return nil
+}
+
+// dayDirs are the directories of the days that a session begun after since may
+// be filed under; Codex files them by local date.
+func dayDirs(home string, since time.Time) (out []string) {
+	seen := map[string]bool{}
+	for day := since.Add(-24 * time.Hour); day.Before(time.Now().Add(48 * time.Hour)); day = day.Add(24 * time.Hour) {
+		dir := filepath.Join(home, "sessions", day.Local().Format("2006/01/02"))
+		if !seen[dir] {
+			seen[dir] = true
+			out = append(out, dir)
+		}
+	}
+	return out
+}
+
+// sourceRollout finds the one rollout of a session.
+func sourceRollout(home, session string) (string, error) {
+	found, err := filepath.Glob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*"+session+".jsonl"))
+	if err != nil {
+		return "", err
+	}
+	if len(found) != 1 {
+		return "", fmt.Errorf("the rollout of the forked session is not unique or gone: %w", launch.ErrNativeUnavailable)
+	}
+	return found[0], nil
+}
+
+// lineKey is a rollout line without its timestamp, which a copy may renew.
+func lineKey(raw []byte) string {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return string(raw)
+	}
+	delete(m, "timestamp")
+	out, _ := json.Marshal(m)
+	return string(out)
+}
+
+// copied reports where the copy of origin's history ends in child, and whether
+// the child holds all of it: after session_meta, the child's lines are the
+// origin's, one for one. A child that has not yet caught up is not done; one that
+// departs from the origin is an error.
+func copied(child, origin string) (end int64, done bool, err error) {
+	cf, err := os.Open(child)
+	if err != nil {
+		return 0, false, err
+	}
+	defer cf.Close()
+	of, err := os.Open(origin)
+	if err != nil {
+		return 0, false, err
+	}
+	defer of.Close()
+	in, src := bufio.NewReader(cf), bufio.NewReader(of)
+	// Each begins with its own session_meta.
+	raw, err := in.ReadBytes('\n')
+	if err != nil {
+		return 0, false, nil
+	}
+	end = int64(len(raw))
+	if _, err := src.ReadBytes('\n'); err != nil {
+		return 0, false, fmt.Errorf("the forked rollout has no session_meta: %w", launch.ErrNativeUnavailable)
+	}
+	for {
+		want, err := src.ReadBytes('\n')
+		if errors.Is(err, io.EOF) {
+			// A partial last line of the origin is not part of its record.
+			return end, true, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		got, err := in.ReadBytes('\n')
+		if errors.Is(err, io.EOF) {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		if lineKey(got) != lineKey(want) {
+			return 0, false, fmt.Errorf("the forked rollout does not copy the history it forked: %w", launch.ErrNativeUnavailable)
+		}
+		end += int64(len(got))
+	}
 }

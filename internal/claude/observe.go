@@ -839,7 +839,9 @@ type entry struct {
 	Origin struct {
 		Kind string `json:"kind"`
 	} `json:"origin"`
-	Source  string `json:"promptSource"`
+	Source string `json:"promptSource"`
+	// Forked is set on an entry a fork copied from its source session.
+	Forked  json.RawMessage `json:"forkedFrom"`
 	Message struct {
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
@@ -901,9 +903,17 @@ func (o *observation) transcript(hooks []hookFile) error {
 	if err != nil {
 		return err
 	}
+	// A fork's transcript starts with its source's. That is already archived
+	// under the source, and never to be read as this run's own.
+	var inherited map[string]bool
+	if from := o.a.forkedFrom(o.run); from != "" {
+		if inherited, err = o.a.historic(from); err != nil {
+			return err
+		}
+	}
 	for line := range bytes.Lines(b[:end+1]) {
 		var e entry
-		if json.Unmarshal(line, &e) == nil {
+		if json.Unmarshal(line, &e) == nil && !inherited[e.UUID] && (len(e.Forked) == 0 || string(e.Forked) == "null") {
 			o.entry(e, sent)
 		}
 		o.st.Offset += int64(len(line))

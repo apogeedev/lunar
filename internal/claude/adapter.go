@@ -5,6 +5,7 @@
 package claude
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf16"
@@ -47,10 +49,17 @@ type Options struct {
 }
 
 // Adapter implements launch.Adapter for Claude Code.
-type Adapter struct{ opts Options }
+type Adapter struct {
+	opts Options
+
+	mu sync.Mutex
+	// inherited are the entry IDs of a forked session's source, by session.
+	inherited map[string]map[string]bool
+}
 
 var (
 	_ launch.Adapter     = (*Adapter)(nil)
+	_ launch.Forker      = (*Adapter)(nil)
 	_ launch.Checker     = (*Adapter)(nil)
 	_ launch.TextChecker = (*Adapter)(nil)
 )
@@ -69,7 +78,7 @@ func New(opts Options) *Adapter {
 	if opts.Settle == 0 {
 		opts.Settle = time.Second
 	}
-	return &Adapter{opts}
+	return &Adapter{opts: opts, inherited: map[string]map[string]bool{}}
 }
 
 var efforts = []string{"low", "medium", "high", "xhigh", "max"}
@@ -123,7 +132,21 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 	if err != nil {
 		return runs.Command{}, err
 	}
-	argv := []string{bin, "--session-id", sessionID(run), "--settings", hooks, "--append-system-prompt", s.System}
+	// A fork names its own session in advance, so that hooks, the transcript and
+	// later resumes attach to the child and never to the source. No mode passes
+	// a prompt: only Lunar's own send ever gives a session a turn.
+	argv := []string{bin}
+	switch s.Mode {
+	case runs.StartNative:
+		if s.Source == nil || !uuid.MatchString(s.Source.RuntimeSession) || s.Source.RuntimeSession == sessionID(run) {
+			return runs.Command{}, fmt.Errorf("no session to fork: %w", launch.ErrNativeUnavailable)
+		}
+		if err := a.note(run, "fork", s.Source.RuntimeSession); err != nil {
+			return runs.Command{}, err
+		}
+		argv = append(argv, "--resume", s.Source.RuntimeSession, "--fork-session")
+	}
+	argv = append(argv, "--session-id", sessionID(run), "--settings", hooks, "--append-system-prompt", s.System)
 	if run.Model != "" {
 		argv = append(argv, "--model", run.Model)
 	}
@@ -142,6 +165,78 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 		return runs.Command{}, fmt.Errorf("permission mode %q: %w", run.Mode, runs.ErrInvalid)
 	}
 	return runs.Command{Argv: argv, Env: slices.Clone(a.opts.Env)}, nil
+}
+
+// uuid is the shape of a Claude Code session ID.
+var uuid = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// sessionFile returns the one transcript of a session, or "" if there is none
+// or it is ambiguous.
+func (a *Adapter) sessionFile(session string) string {
+	if !uuid.MatchString(session) {
+		return ""
+	}
+	found, _ := filepath.Glob(filepath.Join(a.opts.Config, "projects", "*", session+".jsonl"))
+	if len(found) != 1 {
+		return ""
+	}
+	return found[0]
+}
+
+// CheckFork implements launch.Forker. The source's transcript must be there and
+// be exactly what Lunar read of it: one that has grown, as by a resume in a
+// terminal, no longer ends where the archive does.
+func (a *Adapter) CheckFork(_ context.Context, source runs.Run, cursor string) error {
+	path := a.sessionFile(source.RuntimeSession)
+	if path == "" || cursor == "" {
+		return launch.ErrNativeUnavailable
+	}
+	var st state
+	if json.Unmarshal([]byte(cursor), &st) != nil {
+		return launch.ErrNativeUnavailable
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != st.Offset {
+		return launch.ErrNativeUnavailable
+	}
+	return nil
+}
+
+// forkedFrom is the source session of a forked run, or "".
+func (a *Adapter) forkedFrom(run runs.Run) string {
+	if run.Lineage == nil || run.Lineage.Kind != runs.Native {
+		return ""
+	}
+	return a.lastNote(run, "fork")
+}
+
+// historic reports the entry IDs the fork copied from its source session. The
+// source is no longer written to, so they are read once.
+func (a *Adapter) historic(session string) (map[string]bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ids, ok := a.inherited[session]; ok {
+		return ids, nil
+	}
+	path := a.sessionFile(session)
+	if path == "" {
+		return nil, fmt.Errorf("the transcript of the forked session is gone: %w", launch.ErrNativeUnavailable)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	ids := map[string]bool{}
+	for line := range bytes.Lines(b) {
+		var e struct {
+			UUID string `json:"uuid"`
+		}
+		if json.Unmarshal(line, &e) == nil && e.UUID != "" {
+			ids[e.UUID] = true
+		}
+	}
+	a.inherited[session] = ids
+	return ids, nil
 }
 
 // FirstTurn implements launch.Adapter: the context goes in at startup.

@@ -20,7 +20,7 @@ type forkingAdapter struct {
 	gone *bool
 }
 
-func (a forkingAdapter) CheckFork(context.Context, runs.Run) error {
+func (a forkingAdapter) CheckFork(context.Context, runs.Run, string) error {
 	if *a.gone {
 		return ErrNativeUnavailable
 	}

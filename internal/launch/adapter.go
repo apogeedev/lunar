@@ -143,8 +143,9 @@ type Reply struct {
 // turn being sent: the run does not become ready before it does.
 type Forker interface {
 	// CheckFork reports as ErrNativeUnavailable a source whose session is gone,
-	// or no longer ends where Lunar's record of it does. It starts nothing.
-	CheckFork(ctx context.Context, source runs.Run) error
+	// or no longer ends where Lunar's record of it does. cursor is the one the
+	// source's record was last read to. It starts nothing.
+	CheckFork(ctx context.Context, source runs.Run, cursor string) error
 }
 
 // Briefer is an Adapter that sends context beside each turn rather than at
