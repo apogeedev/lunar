@@ -270,3 +270,29 @@ func TestForkWithoutItsRecordedSourceFails(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestForkAnswersItsOwnApproval(t *testing.T) {
+	a, home := forkAdapter(t)
+	now := time.Now()
+	write(t, home, parent, append([]string{meta(parent, "", now.Add(-time.Hour))}, history...)...)
+	run := forkRun("b", now)
+	start(t, a, run, parent)
+	child := write(t, home, childB, append([]string{meta(childB, parent, now.Add(time.Second))}, history...)...)
+	seen := observe(t, a, run, composerFrame(placeholder), "")
+	if seen.RuntimeSession != childB {
+		t.Fatalf("not bound: %q", seen.RuntimeSession)
+	}
+	permission, _ := json.Marshal(dialogRequest(&state{}, parse(approvalFrame(0)), "c1"))
+	respond := func() (*pane, error) {
+		p := &pane{frames: []string{approvalFrame(0), approvalFrame(0), composerFrame(placeholder)}}
+		return p, a.Respond(context.Background(), run, p, permission, launch.Answer{Outcome: "allow"})
+	}
+	// The call the copy left open is not the fork's, nor is a call not yet made.
+	if p, err := respond(); !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+		t.Fatalf("answered before the fork asked: %v %v", err, p.writes)
+	}
+	extend(t, child, escalate)
+	if p, err := respond(); err != nil || len(p.writes) == 0 {
+		t.Fatalf("fork's own approval not answered: %v %v", err, p.writes)
+	}
+}

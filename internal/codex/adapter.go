@@ -777,7 +777,15 @@ func (a *Adapter) live(run runs.Run, req request, sc screen) bool {
 	a.mu.Lock()
 	s := a.places[run.ID]
 	a.mu.Unlock()
-	if s.Path != "" {
+	if run.Lineage != nil && run.Lineage.Kind == runs.Native {
+		// A fork's rollout opens with a copy of the source's, so it is not
+		// recognized by its own kickoff: it is located again, as a fork, which
+		// also starts the read after the copy.
+		s = state{Home: s.Home}
+		if a.locate(&s, run) != nil {
+			return false
+		}
+	} else if s.Path != "" {
 		s.Session = started(s.Path, run)
 	} else if a.locate(&s, run) != nil {
 		return false
