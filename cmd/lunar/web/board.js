@@ -126,6 +126,7 @@ async function freshBoard() {
 }
 
 let openingCard = false;
+let moves = 0; // through the browser's history, each of which drops a pending open
 
 // A section of the card details under a button that shows and hides it. `extra`
 // is shown in the header, and what it marks .preview only while collapsed.
@@ -193,6 +194,8 @@ let leaveCard = () => {};
 async function showCard(id, { focusRun } = {}) {
   if (openingCard || document.querySelector("dialog")) return;
   openingCard = true;
+  const move = moves;
+  const from = location.href;
   let card, failure, run, runs;
   try {
     // The card stays readable if its runs cannot be read.
@@ -204,9 +207,12 @@ async function showCard(id, { focusRun } = {}) {
       ? "This card is no longer on the board."
       : "Couldn’t open card. Try again.";
   }
+  // The history has moved on, and a later open may be on its way.
+  if (move !== moves) return;
   openingCard = false;
-  // Another dialog may have been opened while the card was loading.
-  if (document.querySelector("dialog")) return;
+  // While the card was loading, another dialog may have opened, or the page
+  // under it may have changed.
+  if (location.href !== from || document.querySelector("dialog")) return;
   // The live list can lag: it may miss a run just started, or still hold one that
   // has ended.
   const listed = liveRun(id);
@@ -930,6 +936,8 @@ initLauncher({ folders: liveFolders });
 initConversations({ details: showCard, launch: launchCard });
 // After the conversations' own listener, so the view under the details is right.
 window.addEventListener("popstate", () => {
+  moves++;
+  openingCard = false;
   leaveCard();
   reopen();
 });

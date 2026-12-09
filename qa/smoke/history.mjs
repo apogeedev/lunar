@@ -112,6 +112,70 @@ try {
   await page.waitForTimeout(500);
   check("a closed card stays closed over a reload", (await dialog.count()) === 0);
 
+  step("A card still loading when the history moves on");
+  const runsURL = `**/api/cards/${card}/runs`;
+  // Holds the first response to `url` until released; later ones pass.
+  const hold = async (url) => {
+    let release, arrived;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const held = new Promise((resolve) => { arrived = resolve; });
+    let first = true;
+    await page.route(url, async (route) => {
+      if (!first) return route.continue();
+      first = false;
+      const response = await route.fetch();
+      arrived();
+      await gate;
+      await route.fulfill({ response });
+    });
+    return {
+      held,
+      release: async () => {
+        const done = page.waitForResponse(url);
+        release();
+        await (await done).finished();
+        await page.unroute(url);
+      },
+    };
+  };
+  await page.goto(server.url);
+  await page.locator(`.card-open[data-id="${card}"]`).click();
+  await link(ended[21]).click();
+  await shows("Turn of run 22");
+  const slow = await hold(runsURL);
+  await page.goBack();
+  await slow.held;
+  await page.goForward();
+  await shows("Turn of run 22");
+  await slow.release();
+  await page.waitForTimeout(500);
+  check("it does not open over the transcript", (await dialog.count()) === 0 && page.url().endsWith(`&run=${ended[21]}`));
+  await page.goBack();
+  check("and Back still brings the card", await dialog.waitFor({ timeout: 6000 }).then(() => true, () => false));
+  await page.keyboard.press("Escape");
+
+  step("A live list older than the run's end");
+  const third = (await api("/api/cards", { project, prompt: "Third card" })).id;
+  const stale = start(third);
+  append(stale, [say("s", "Turn of the stale run")]);
+  const list = await hold("**/api/runs");
+  await page.goto(`${server.url}/?stale`);
+  await list.held; // read while the run was live
+  seed("end", stale);
+  await page.evaluate((hash) => { location.hash = hash; }, `conversation=${third}&run=${stale}`);
+  check("the archive renders", await shows("Turn of the stale run") && await shows("Transcript is read-only"));
+  // Controls that a later read takes away again count too.
+  await page.evaluate(() => {
+    window.offered = false;
+    new MutationObserver(() => {
+      if (document.querySelector(".conversation :is(textarea, .end-session, section.decision)")) window.offered = true;
+    }).observe(document.body, { childList: true, subtree: true });
+  });
+  await list.release();
+  await page.locator(`.rail-item[data-run="${stale}"]`).waitFor({ state: "attached" }).catch(() => {});
+  await page.waitForTimeout(2500); // past the next read of the list
+  check("it gains no controls", !(await page.evaluate(() => window.offered)) && (await controls()) === 0);
+
   step("A continuation");
   await page.goto(`${server.url}/#conversation=${card}&run=${live}`);
   check("shows what it inherited", await shows("Turn of run 1") && await shows("Turn of the continuation"));

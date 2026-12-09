@@ -686,12 +686,6 @@ function conversation(card, pinned, run) {
   function compose() {
     const { run, ended } = current;
     if (!run) return;
-    // A run newer than the live list can look ended until the next read of it.
-    if (!ended && composing?.over) {
-      composing.close();
-      composing.root.remove();
-      composing = null;
-    }
     if (!composing) {
       composing = composer(run, {
         activity: () => activity(current.run),
@@ -1031,7 +1025,8 @@ function conversation(card, pinned, run) {
     if (closed) return;
     if (pinned !== null && !current.run) return findPinned();
     const now = current.run ? live.find((run) => run.id === current.run.id) : liveRun(card);
-    if (now) {
+    // An ended run never comes back, so a list that still holds it is out of date.
+    if (now && !current.ended) {
       const first = !current.run;
       current.run = now;
       current.ended = false;
