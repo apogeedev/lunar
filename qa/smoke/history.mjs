@@ -113,6 +113,21 @@ try {
   check("nothing overflows sideways", await dialog.evaluate((n) => [n, ...n.querySelectorAll(".dialog-body, .history")].every((m) => m.scrollWidth <= m.clientWidth)));
   await page.setViewportSize({ width: 1000, height: 700 });
 
+  step("Summaries made while the card is open");
+  await link(ended[20]).focus();
+  seed("summary", ended[20], "Made just now");
+  check("one appears by itself", await until(async () => (await entries.nth(2).textContent()).includes("↳Made just now")));
+  check("focus stays on its entry", await focused(link(ended[20])));
+  await page.route(`**/api/cards/${card}/runs`, async (route) => {
+    const response = await route.fetch();
+    const page = await response.json();
+    for (const run of page.runs) if (run.id === ended[19]) run.summaryStatus = "generating";
+    await route.fulfill({ response, json: page });
+  });
+  check("one being made says so", await until(async () => (await entries.nth(3).textContent()).includes("Summarizing…")));
+  await page.unroute(`**/api/cards/${card}/runs`);
+  check("the list keeps its order", (await ids()).join() === newest.slice(0, 21).join());
+
   step("Older pages");
   const more = dialog.getByRole("button", { name: "Show older conversations" });
   const last = await hold(new RegExp(`/api/cards/${card}/runs\\?before=`));

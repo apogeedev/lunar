@@ -6,6 +6,8 @@ import { RUNTIMES, chip, conversationHash, liveState } from "./conversation.js";
 import { button, el } from "./dom.js";
 import { runTimes } from "./transcript.js";
 
+const REFRESH = 3000;
+
 const runtimeName = (runtime) => RUNTIMES[runtime] ?? runtime;
 
 function summary(run) {
@@ -14,6 +16,7 @@ function summary(run) {
     return el("div", { class: "summary" }, ...lines.map((line) =>
       el("p", {}, el("span", { "aria-hidden": "true" }, "↳"), line)));
   }
+  if (run.summaryStatus === "generating") return el("p", { class: "no-summary" }, "Summarizing…");
   // A live run is still being written.
   return run.state === "ended" ? el("p", { class: "no-summary" }, "No summary") : "";
 }
@@ -59,15 +62,19 @@ export function cardConversations(card, first, open) {
       el("h3", { id: "history-title", class: "eyebrow" }, "Conversations"), count),
     empty, list, failed, more);
   const listed = new Map(); // run id -> its entry
+  const shown = new Map(); // run id -> the run as that entry shows it
+  const pages = []; // what each page read so far was asked for with
   let next = "";
   let reading = null;
 
   function add(page) {
     const added = [];
+    pages.push(next);
     for (const run of page.runs) {
       if (listed.has(run.id)) continue;
       const item = entry(card, run, open);
       listed.set(run.id, item);
+      shown.set(run.id, JSON.stringify(run));
       added.push(item);
     }
     list.append(...added);
@@ -114,6 +121,35 @@ export function cardConversations(card, first, open) {
     failed.replaceChildren("Couldn’t load conversations.", retry);
     more.hidden = true;
   }
+
+  // Brings an entry up to date, as when its run ends or is summarized.
+  function update(run) {
+    const before = listed.get(run.id);
+    const now = JSON.stringify(run);
+    if (!before || shown.get(run.id) === now) return;
+    const item = entry(card, run, open);
+    const focused = before.contains(document.activeElement);
+    before.replaceWith(item);
+    listed.set(run.id, item);
+    shown.set(run.id, now);
+    if (focused) item.querySelector("a").focus({ preventScroll: true });
+  }
+
+  // Follows the listed runs for as long as the details are open.
+  async function follow() {
+    if (!node.isConnected) return;
+    try {
+      if (!document.hidden) {
+        for (const before of [...pages]) {
+          for (const run of (await loadHistory(card, before)).runs) update(run);
+        }
+      }
+    } catch (error) {
+      console.warn(error); // what is shown stays, and the next round tries again
+    }
+    setTimeout(follow, REFRESH);
+  }
+  setTimeout(follow, REFRESH);
 
   if (first) add(first);
   else {
