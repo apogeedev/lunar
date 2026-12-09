@@ -36,9 +36,9 @@ const errors = [];
 try {
   server = await startLunar(data, { PATH: `${bin}:${process.env.PATH}`, HOME: work }, "127.0.0.1:0", join(dirname(binary), "lunar-fixture"));
   const token = (await (await fetch(`${server.url}/api/session`)).json()).token;
-  api = async (path, body) => {
+  api = async (path, body, signal) => {
     const response = await fetch(server.url + path, {
-      method: body ? "POST" : "GET", headers: { "X-Lunar-Session": token }, body: body && JSON.stringify(body),
+      method: body ? "POST" : "GET", headers: { "X-Lunar-Session": token }, body: body && JSON.stringify(body), signal,
     });
     return response.json();
   };
@@ -827,11 +827,14 @@ try {
   await settle(check, [
     ["its runs end", async () => {
       if (!api) return;
-      for (const run of (await api("/api/runs").catch(() => ({}))).runs ?? []) await api(`/api/runs/${run.id}/end`, {}).catch(() => {});
+      // One deadline for all of these requests, and their bodies: a stalled
+      // response is aborted, not left holding the teardown.
+      const signal = AbortSignal.timeout(10000);
+      for (const run of (await api("/api/runs", undefined, signal).catch(() => ({}))).runs ?? []) await api(`/api/runs/${run.id}/end`, {}, signal).catch(() => {});
     }],
     ["the browser closes", () => browser?.close()],
     ["Lunar stops", () => server?.stop()],
-    ["the data root's tmux server stops", () => stopTmux(data)],
+    ["the data root's tmux server stops", () => stopTmux(data), null],
   ]);
   rmSync(work, { recursive: true, force: true });
   finish();

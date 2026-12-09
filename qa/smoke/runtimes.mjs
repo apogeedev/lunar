@@ -791,7 +791,7 @@ try {
   await settle(check, [
     ["the browser closes", () => browser?.close()],
     ["Lunar stops", () => lunar?.stop()],
-    ["the data root's tmux server stops", () => stopTmux(data, join(bin, "tmux"))],
+    ["the data root's tmux server stops", () => stopTmux(data, join(bin, "tmux")), null],
   ]);
   model.closeAllConnections();
   model.close();

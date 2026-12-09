@@ -21,7 +21,7 @@ const work = mkdtempSync(join(tmpdir(), "lunar-composer-"));
 const data = realpathSync(work);
 const seedBin = join(data, "seed");
 execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: root });
-const seed = (command, id, events) => execFileSync(seedBin, [data, command, id], { input: events && JSON.stringify(events), encoding: "utf8" }).trim();
+const seed = (command, id, events) => execFileSync(seedBin, [data, command, id], { input: events && JSON.stringify(events), encoding: "utf8", timeout: 30000, killSignal: "SIGKILL" }).trim(); // bounded, as teardown calls it too
 const working = ["status", { state: "working" }];
 
 let server, browser;
@@ -717,7 +717,7 @@ try {
     ["the browser closes", () => browser?.close()],
     ["Lunar stops", () => server?.stop()],
     ["its runs end", () => { for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); } }],
-    ["the data root's tmux server stops", () => stopTmux(data)],
+    ["the data root's tmux server stops", () => stopTmux(data), null],
   ]);
   rmSync(work, { recursive: true, force: true });
 }

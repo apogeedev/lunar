@@ -52,7 +52,7 @@ func Dir(t testing.TB, prefix string) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ended, err := stop(dir)
+		ended, err := stop(inDir(dir), "")
 		if err != nil {
 			t.Errorf("tmuxtest: %v", err)
 		}
@@ -74,25 +74,74 @@ func Dir(t testing.TB, prefix string) string {
 // test's, which is canceled by the time cleanups run. It returns an error,
 // naming them, if any server was not seen to end.
 func Stop(dir string) error {
-	_, err := stop(dir)
+	_, err := stop(inDir(dir), "")
 	return err
+}
+
+// StopSocket is Stop for the one socket socket, in a directory others share:
+// it ends only the servers started at exactly that socket. tmuxBin is the tmux
+// to run kill-server with; empty means the one on PATH.
+func StopSocket(socket, tmuxBin string) error {
+	_, err := stop(atSocket(socket), tmuxBin)
+	return err
+}
+
+// owner says which tmux processes a teardown owns: those whose socket is one it
+// owns. needle is text that the command line of each of them contains, by which
+// the process table is first narrowed.
+type owner struct {
+	name    string
+	needle  string
+	owns    func(socket string) bool
+	sockets func() ([]string, error)
+}
+
+// inDir owns the sockets of the directory dir.
+func inDir(dir string) owner {
+	dir = filepath.Clean(dir)
+	prefix := dir + string(filepath.Separator)
+	return owner{
+		name:    dir,
+		needle:  prefix,
+		owns:    func(s string) bool { return strings.HasPrefix(s, prefix) },
+		sockets: func() ([]string, error) { return socketsIn(dir) },
+	}
+}
+
+// atSocket owns exactly the socket socket.
+func atSocket(socket string) owner {
+	socket = filepath.Clean(socket)
+	return owner{
+		name:   socket,
+		needle: socket,
+		owns:   func(s string) bool { return s == socket },
+		sockets: func() ([]string, error) {
+			info, err := os.Lstat(socket)
+			if err != nil || info.Mode()&os.ModeSocket == 0 {
+				return nil, nil
+			}
+			return []string{socket}, nil
+		},
+	}
 }
 
 // stop is Stop, and tells whether every server was seen to end. Each step has
 // its own bound, within Timeout: kill-server at each socket, then SIGTERM, then
 // SIGKILL, which ends even a suspended server, and a last look at the process
 // table that has time of its own.
-func stop(dir string) (ended bool, err error) {
+func stop(o owner, bin string) (ended bool, err error) {
 	begin := time.Now()
 	deadline := begin.Add(timeout)
 	phase := timeout / 5
-	dir = filepath.Clean(dir)
 	var errs, notes []error
-	sockets, err := socketsIn(dir)
+	sockets, err := o.sockets()
 	if err != nil {
 		errs = append(errs, err)
 	}
-	if bin, _ := exec.LookPath("tmux"); bin != "" {
+	if bin == "" {
+		bin, _ = exec.LookPath("tmux")
+	}
+	if bin != "" {
 		for _, socket := range sockets {
 			left := time.Until(begin.Add(phase))
 			if left <= 0 {
@@ -114,7 +163,7 @@ func stop(dir string) (ended bool, err error) {
 	sig, signaled := syscall.SIGTERM, time.Time{}
 	var left []Process
 	for {
-		left, err = servers(dir)
+		left, err = servers(o)
 		if err != nil {
 			// Nothing can be said of the servers: keep their directory.
 			return false, errors.Join(append(append(errs, err), notes...)...)
@@ -143,15 +192,15 @@ func stop(dir string) (ended bool, err error) {
 		lines = append(lines, fmt.Sprintf("pid %d: %s", p.PID, p.Command))
 	}
 	errs = append(errs, fmt.Errorf("tmux servers of %s still running after %v, even after SIGKILL; end them with kill -9, then remove %s:\n%s",
-		dir, timeout, dir, strings.Join(lines, "\n")))
+		o.name, timeout, o.name, strings.Join(lines, "\n")))
 	return false, errors.Join(append(errs, notes...)...)
 }
 
-// servers is Servers with a bound of its own, which holds after Stop's.
-func servers(dir string) ([]Process, error) {
+// servers is processes with a bound of its own, which holds after Stop's.
+func servers(o owner) ([]Process, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
 	defer cancel()
-	return Servers(ctx, dir)
+	return processes(ctx, o)
 }
 
 // Process is a running tmux process.
@@ -161,56 +210,72 @@ type Process struct {
 }
 
 // Servers lists the running tmux processes whose socket is in the socket
-// directory dir: its servers, and clients talking to them. A process is
-// matched by the socket it was started with (-S), or, on Linux, by the server
-// title naming that socket, never by a path elsewhere on its command line,
-// such as in the command of a pane. Their presence does not depend on the
-// socket files.
+// directory dir: its servers, and clients talking to them. Their presence does
+// not depend on the socket files.
 func Servers(ctx context.Context, dir string) ([]Process, error) {
-	prefix := filepath.Clean(dir) + string(filepath.Separator)
-	cmd := exec.CommandContext(ctx, "ps", "-axww", "-o", "pid=,args=")
+	return processes(ctx, inDir(dir))
+}
+
+// processes lists the running tmux processes that o owns. ps only narrows the
+// search, as its text joins arguments with spaces and so cannot tell where one
+// ends: each candidate's own executable and arguments, read from the kernel
+// with their bounds, decide. A process is matched by the socket it was started
+// with (-S), or, on Linux, by the server title naming that socket, never by a
+// path elsewhere on its command line, such as in the command of a pane or the
+// value of another option. A candidate of this user whose arguments cannot be
+// read is an error, as it may be a server that would be left running.
+func processes(ctx context.Context, o owner) ([]Process, error) {
+	cmd := exec.CommandContext(ctx, "ps", "-axww", "-o", "pid=,uid=,args=")
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("list processes to find tmux servers of %s: %w", dir, err)
+		return nil, fmt.Errorf("list processes to find tmux servers of %s: %w", o.name, err)
 	}
+	uid := os.Getuid()
 	var found []Process
 	for line := range strings.Lines(string(out)) {
 		f := strings.Fields(line)
-		if len(f) < 2 {
+		if len(f) < 3 {
 			continue
 		}
 		pid, err := strconv.Atoi(f[0])
 		if err != nil || pid == os.Getpid() {
 			continue
 		}
-		socket, ok := socketOf(f[1:])
-		if ok && filepath.IsAbs(socket) && strings.HasPrefix(filepath.Clean(socket), prefix) {
-			found = append(found, Process{PID: pid, Command: strings.Join(f[1:], " ")})
+		text := strings.Join(f[2:], " ")
+		if !strings.Contains(text, "tmux") || !strings.Contains(text, o.needle) {
+			continue
+		}
+		exe, argv, err := procArgs(pid)
+		if err != nil {
+			if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) || f[1] != strconv.Itoa(uid) {
+				continue // gone, or not this user's, so none of a test's
+			}
+			return nil, fmt.Errorf("read the arguments of process %d (%s) to tell whether it is a tmux server of %s: %w", pid, text, o.name, err)
+		}
+		socket, ok := socketOf(exe, argv)
+		if ok && filepath.IsAbs(socket) && o.owns(filepath.Clean(socket)) {
+			found = append(found, Process{PID: pid, Command: text})
 		}
 	}
 	return found, nil
 }
 
-// socketOf gives the socket of a tmux process from its command line, split at
-// spaces: the last -S among tmux's own options, before its command, or the
+// socketOf gives the socket of a tmux process from its executable and its
+// arguments: the last -S among tmux's own options, before its command, or the
 // socket a Linux server names in its title, "tmux: server (<socket>)". It
 // tells false for any other process, or for tmux without -S.
-func socketOf(args []string) (string, bool) {
-	if len(args) == 0 {
+func socketOf(exe string, argv []string) (string, bool) {
+	if len(argv) == 0 || !strings.HasPrefix(filepath.Base(exe), "tmux") {
 		return "", false
 	}
-	if s, ok := strings.CutPrefix(strings.Join(args, " "), "tmux: server ("); ok {
+	if s, ok := strings.CutPrefix(argv[0], "tmux: server ("); ok {
 		return strings.CutSuffix(s, ")")
 	}
-	// The command name ps gives may be cut short, so argv[0] tells tmux.
-	if !strings.HasPrefix(filepath.Base(args[0]), "tmux") {
-		return "", false
-	}
 	socket, found := "", false
-	for i := 1; i < len(args); i++ {
-		a := args[i]
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
 		if a == "--" || len(a) < 2 || a[0] != '-' {
 			break // tmux's options end here; what follows is its command
 		}
@@ -220,10 +285,10 @@ func socketOf(args []string) (string, bool) {
 			}
 			value := a[j+1:]
 			if value == "" {
-				if i++; i >= len(args) {
+				if i++; i >= len(argv) {
 					return socket, found
 				}
-				value = args[i]
+				value = argv[i]
 			}
 			if a[j] == 'S' {
 				socket, found = value, true

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -60,15 +61,31 @@ func exited(pid int) bool {
 // ending them.
 func unrelated(t *testing.T, mention ...string) {
 	t.Helper()
-	bin := needTmux(t)
 	dir, err := os.MkdirTemp("/tmp", "lu")
 	if err != nil {
 		t.Fatal(err)
 	}
-	socket := filepath.Join(dir, "other")
-	pid := start(t, socket, append([]string{"/bin/sh", "-c", "exec /bin/sleep 60"}, mention...)...)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	unrelatedAt(t, filepath.Join(dir, "other"), nil, mention...)
+}
+
+// unrelatedAt is unrelated with the server at socket, started with the tmux
+// options opts as well, and its pane's command naming mention.
+func unrelatedAt(t *testing.T, socket string, opts []string, mention ...string) {
+	t.Helper()
+	bin := needTmux(t)
+	args := append(append([]string{"-f", "/dev/null", "-S", socket}, opts...), "new-session", "-d", "-P", "-F", "#{pid}", "--", "/bin/sh", "-c", "exec /bin/sleep 60")
+	cmd := exec.Command(bin, append(args, mention...)...)
+	cmd.Env = os.Environ()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("start unrelated tmux server: %v: %s", err, out)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("server pid %q: %v", out, err)
+	}
 	t.Cleanup(func() {
-		defer os.RemoveAll(dir)
 		defer tmux(context.Background(), bin, socket, "kill-server")
 		if !alive(pid) {
 			t.Errorf("unrelated server %d was ended", pid)
@@ -335,29 +352,102 @@ func TestDirKeepsDirectoryOfSurvivor(t *testing.T) {
 }
 
 // Only tmux's own -S option names a process's socket, not a path in the
-// command it runs.
+// command it runs or in the value of another option, and only for tmux.
 func TestSocketOf(t *testing.T) {
 	for _, c := range []struct {
-		args   string
+		exe    string
+		argv   []string
 		socket string
 		ok     bool
 	}{
-		{"tmux -u -f /dev/null -S /tmp/a/s new-session -d", "/tmp/a/s", true},
-		{"/opt/bin/tmux -S/tmp/a/s kill-server", "/tmp/a/s", true},
-		{"tmux -uS /tmp/a/s attach", "/tmp/a/s", true},
-		{"tmux -S /tmp/a/s -S /tmp/b/s ls", "/tmp/b/s", true},
-		{"tmux -f /tmp/a/conf -L x ls", "", false},
-		{"tmux -S /tmp/b/s new-session -d -- sh -c true -S /tmp/a/s", "/tmp/b/s", true},
-		{"tmux new-session -d sh -S /tmp/a/s", "", false},
-		{"tmux -- -S /tmp/a/s", "", false},
-		{"tmux: server (/tmp/a/s)", "/tmp/a/s", true},
-		{"sh -c tmux -S /tmp/a/s", "", false},
-		{"sleep 60 /tmp/a/s", "", false},
-		{"tmux -S", "", false},
+		{"/usr/bin/tmux", []string{"tmux", "-u", "-f", "/dev/null", "-S", "/tmp/a/s", "new-session", "-d"}, "/tmp/a/s", true},
+		{"/opt/bin/tmux", []string{"/opt/bin/tmux", "-S/tmp/a/s", "kill-server"}, "/tmp/a/s", true},
+		{"/usr/bin/tmux", []string{"tmux", "-uS", "/tmp/a/s", "attach"}, "/tmp/a/s", true},
+		{"/usr/bin/tmux", []string{"tmux", "-S", "/tmp/a/s", "-S", "/tmp/b/s", "ls"}, "/tmp/b/s", true},
+		{"/usr/bin/tmux", []string{"tmux", "-f", "/tmp/a/conf", "-L", "x", "ls"}, "", false},
+		{"/usr/bin/tmux", []string{"tmux", "-S", "/tmp/b/s", "new-session", "-d", "--", "sh", "-c", "true", "-S", "/tmp/a/s"}, "/tmp/b/s", true},
+		{"/usr/bin/tmux", []string{"tmux", "-S", "/tmp/b/s", "-T", "RGB -S /tmp/a/s", "new-session"}, "/tmp/b/s", true},
+		{"/usr/bin/tmux", []string{"tmux", "-S", "/tmp/a/s other", "new-session"}, "/tmp/a/s other", true},
+		{"/usr/bin/tmux", []string{"tmux", "new-session", "-d", "sh", "-S", "/tmp/a/s"}, "", false},
+		{"/usr/bin/tmux", []string{"tmux", "--", "-S", "/tmp/a/s"}, "", false},
+		{"/usr/bin/tmux", []string{"tmux: server (/tmp/a/s)"}, "/tmp/a/s", true},
+		{"/bin/sh", []string{"tmux: server (/tmp/a/s)"}, "", false},
+		{"/bin/sh", []string{"tmux", "-S", "/tmp/a/s"}, "", false},
+		{"/bin/sh", []string{"sh", "-c", "tmux -S /tmp/a/s"}, "", false},
+		{"/bin/sleep", []string{"sleep", "60", "/tmp/a/s"}, "", false},
+		{"/usr/bin/tmux", []string{"tmux", "-S"}, "", false},
 	} {
-		socket, ok := socketOf(strings.Fields(c.args))
+		socket, ok := socketOf(c.exe, c.argv)
 		if socket != c.socket || ok != c.ok {
-			t.Errorf("socketOf(%q) = %q, %v; want %q, %v", c.args, socket, ok, c.socket, c.ok)
+			t.Errorf("socketOf(%q, %q) = %q, %v; want %q, %v", c.exe, c.argv, socket, ok, c.socket, c.ok)
 		}
+	}
+}
+
+// The executable and arguments of a process are read whole, spaces and all.
+func TestProcArgs(t *testing.T) {
+	cmd := exec.Command("/bin/sleep", "60", "a b", "", "-S /tmp/x")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Wait()
+	defer cmd.Process.Kill()
+	exe, argv, err := procArgs(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(exe) != "sleep" {
+		t.Errorf("executable %q, want sleep", exe)
+	}
+	if want := []string{"/bin/sleep", "60", "a b", "", "-S /tmp/x"}; !slices.Equal(argv, want) {
+		t.Errorf("arguments %q, want %q", argv, want)
+	}
+}
+
+// A server outside the directory is not the directory's when ps, joining its
+// arguments with spaces, would show it so: here the value of -T reads as a
+// second -S at the directory's socket.
+func TestStopIgnoresOptionValueNamingDir(t *testing.T) {
+	needTmux(t)
+	dir := Dir(t, "lt")
+	other, err := os.MkdirTemp("/tmp", "lu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(other) })
+	unrelatedAt(t, filepath.Join(other, "o"), []string{"-T", "RGB -S " + filepath.Join(dir, "s")}, filepath.Join(dir, "s"))
+	if got, err := Servers(context.Background(), dir); err != nil || len(got) != 0 {
+		t.Errorf("servers of %s = %+v, %v; want none", dir, got, err)
+	}
+	pid := start(t, filepath.Join(dir, "s"), "/bin/sleep", "60")
+	if err := Stop(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !exited(pid) {
+		t.Errorf("fixture server %d survived", pid)
+	}
+}
+
+// StopSocket ends the server at exactly its socket in a shared directory: not
+// one at a socket whose name begins with it and goes on after a space, which
+// ps would show as the same.
+func TestStopSocketScoped(t *testing.T) {
+	needTmux(t)
+	shared, err := os.MkdirTemp("/tmp", "lu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(shared) })
+	socket := filepath.Join(shared, "h")
+	unrelatedAt(t, socket+" other", nil, socket)
+	if err := StopSocket(socket, ""); err != nil {
+		t.Fatalf("no server at the socket: %v", err)
+	}
+	pid := start(t, socket, "/bin/sh", "-c", "trap '' HUP TERM; exec /bin/sleep 60")
+	if err := StopSocket(socket, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !exited(pid) {
+		t.Errorf("server %d survived", pid)
 	}
 }

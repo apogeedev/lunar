@@ -52,9 +52,13 @@ closed. Collapsed lanes are remembered by the open page only.
 
 `make smoke` also runs `teardown.mjs`, which needs no browser or Lunar. It
 checks the tmux teardown the scripts share: `stopTmux` ends only the server
-started with `-S` at the data root's socket, even when another server's pane
-names that socket or the server is suspended, within its bound, and `settle`
-still runs it when an earlier teardown step fails.
+started with `-S` at the data root's socket, even when the server is suspended,
+within its bound, and leaves alone servers that `ps` would show with that
+socket: one whose pane names it, one with it in another tmux option's value,
+and one at a socket whose name goes on after a space. To tell them apart,
+`stopTmux` runs `qa/smoke/tmuxstop` (built with `go` on first use), which reads
+each candidate's arguments whole from the kernel. `settle` still runs it when
+an earlier teardown step fails or stalls: each step has a deadline.
 
 `make smoke` also runs `overview.mjs`, which seeds real tmux runs through
 `qa/smoke/seed` (needs `go` and `tmux`) and checks the order of the agents, the
