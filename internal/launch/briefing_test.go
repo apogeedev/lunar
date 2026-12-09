@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unicode"
 	"unicode/utf8"
 
 	"lunar/internal/runs"
@@ -482,5 +483,73 @@ func TestFrozenContextNeedsItsCutoff(t *testing.T) {
 	}
 	if _, err := c.frozen(5, build)(runs.Run{Lineage: &runs.Lineage{SourceSeq: 5}}); err != nil || built != 1 {
 		t.Fatalf("%v, built %d", err, built)
+	}
+}
+
+// A native hop's record repeats everything before it. Through two native hops,
+// the document still holds each earlier message once.
+func TestBriefingDedupesReplayAcrossNativeHops(t *testing.T) {
+	f := newFixture(t, "")
+	ctx := context.Background()
+	a := f.ended()
+	f.forking()
+	f.say(a.ID, msg("u1", "user", "ALPHA-ASK"), msg("a1", "assistant", "ALPHA-ANSWER"))
+	native := func(key, session string, source runs.Run) runs.Run {
+		t.Helper()
+		run, err := f.c.Continue(ctx, f.continuation(key, source, runs.StartNative))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.write("session", session)
+		f.ready(run.ID)
+		if _, err := f.c.End(ctx, run.ID); err != nil {
+			t.Fatal(err)
+		}
+		f.c.Wait()
+		return mustRun(t, f, run.ID)
+	}
+	b := native("nb", "b-session", a)
+	f.say(b.ID, msg("u1", "user", "ALPHA-ASK"), msg("a1", "assistant", "ALPHA-ANSWER"),
+		msg("u2", "user", "BRAVO-ASK"), msg("a2", "assistant", "BRAVO-ANSWER"))
+	c := native("nc", "c-session", b)
+	f.say(c.ID, msg("u1", "user", "ALPHA-ASK"), msg("a1", "assistant", "ALPHA-ANSWER"),
+		msg("u2", "user", "BRAVO-ASK"), msg("a2", "assistant", "BRAVO-ANSWER"),
+		msg("u3", "user", "CHARLIE-ASK"), msg("a3", "assistant", "CHARLIE-ANSWER"))
+	got := f.brief(c, "codex")
+	for _, s := range []string{"ALPHA-ASK", "ALPHA-ANSWER", "BRAVO-ASK", "BRAVO-ANSWER", "CHARLIE-ASK", "CHARLIE-ANSWER"} {
+		if n := strings.Count(got.Text, s); n != 1 {
+			t.Errorf("%q appears %d times:\n%s", s, n, got.Text)
+		}
+	}
+	if len(got.Segments) != 3 {
+		t.Fatalf("%+v", got.Segments)
+	}
+	if last := got.Segments[2]; last.Items != 2 {
+		t.Errorf("the last native segment holds %d items of its own, want 2", last.Items)
+	}
+}
+
+// Control characters in old records never reach the document that is pasted
+// into a session.
+func TestBriefingStripsControlCharacters(t *testing.T) {
+	f := newFixture(t, "")
+	a := f.ran("claude",
+		msg("u1", "user", "line one\r\nline two\rCARRIAGE\x00NUL\x07BELL"),
+		ev("tool_call", `{"id":"t1","name":"shell","input":{"command":"ls"}}`),
+		ev("tool_result", `{"id":"t1","output":"out\r\u001b[31mred\u001b[0m"}`),
+		msg("a1", "assistant", "done"))
+	for _, runtime := range []string{"claude", "codex", "opencode"} {
+		b := f.brief(a, runtime)
+		for _, r := range b.Text {
+			if r != '\n' && r != '\t' && unicode.IsControl(r) {
+				t.Fatalf("%s: control character %U in:\n%q", runtime, r, b.Text)
+			}
+		}
+		if !strings.Contains(b.Text, "CARRIAGE") || !strings.Contains(b.Text, "red") {
+			t.Fatalf("%s: content was lost:\n%s", runtime, b.Text)
+		}
+		if _, err := clean(b.Text); err != nil {
+			t.Fatalf("%s: the built document fails the check a provided one meets: %v", runtime, err)
+		}
 	}
 }
