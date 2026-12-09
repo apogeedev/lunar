@@ -225,6 +225,10 @@ function cardAction(card, live, onClick) {
   );
 }
 
+// The later of two runs of a card, either of which may be missing; `a` if they
+// are the same run.
+const laterRun = (a, b) => (!a || (b && Date.parse(b.createdAt) > Date.parse(a.createdAt)) ? b : a);
+
 async function showCard(id) {
   if (openingCard || document.querySelector("dialog")) return;
   openingCard = true;
@@ -241,10 +245,11 @@ async function showCard(id) {
   openingCard = false;
   // Another dialog may have been opened while the card was loading.
   if (document.querySelector("dialog")) return;
-  // The live list can lag: it may miss a run just started, or still hold the one
-  // that was just read as ended.
+  // The live list can lag: it may miss a run just started, or still hold one that
+  // has ended.
   const listed = liveRun(id);
-  const live = run && run.state !== "ended" ? run : listed?.id === run?.id ? undefined : listed;
+  const latest = laterRun(run, listed);
+  const live = latest?.state === "ended" ? undefined : latest;
   if (live?.id !== listed?.id) refreshRuns();
 
   let dialog;
@@ -268,7 +273,7 @@ async function showCard(id) {
         cardAction(card, live, () => {
           leaving = true;
           dialog.close();
-          if (live) openConversation(id, liveRun(id) ?? live);
+          if (live) openConversation(id, laterRun(live, liveRun(id)));
           else launch(card);
         }),
         cardConversations(card),

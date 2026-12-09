@@ -216,6 +216,21 @@ try {
   await page.waitForTimeout(1500);
   check("a late answer changes nothing", (await header.textContent()) !== "Ended" && (await view.getByText("Opening words.").count()) === 0 && await shows("Turn of run C"));
 
+  // The rail still lists the run before the one the card has now.
+  await page.getByRole("link", { name: "Overview" }).click();
+  await entry.waitFor();
+  const stale = await (await page.waitForResponse("**/api/runs")).json();
+  check("the held list has the old run", stale.runs?.some((run) => run.id === c), JSON.stringify(stale));
+  await page.route("**/api/runs", (route) => route.fulfill({ json: stale }));
+  seed("end", c);
+  const newer = seed("start", third);
+  started.push(newer);
+  seed("append", newer, [say("o", "Turn of run D")]);
+  await page.locator(`.card-open[data-id="${third}"]`).click();
+  await dialog.getByRole("button", { name: "Jump to conversation" }).click();
+  check("a stale rail does not redirect the jump", await shows("Turn of run D") && (await view.getByText("Turn of run C").count()) === 0);
+  await page.unroute("**/api/runs");
+
   step("Items split across pages");
   const fourth = (await api("/api/cards", { project, prompt: "Fourth card" })).id;
   const d = seed("start", fourth);
