@@ -69,6 +69,32 @@ try {
   const ids = () => entries.evaluateAll((n) => n.map((li) => li.dataset.run));
   const controls = () => view.locator("textarea, input, section.decision, .launch-banner button, .end-session").count();
 
+  // Holds the first response to `url` until released; later ones pass.
+  const hold = async (url) => {
+    let release, arrived = false;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let first = true;
+    await page.route(url, async (route) => {
+      if (!first) return route.continue();
+      first = false;
+      const response = await route.fetch();
+      arrived = true;
+      await gate;
+      await route.fulfill({ response });
+    });
+    return {
+      // Fails, rather than hangs, if the request is never made.
+      held: async () => {
+        if (!await until(async () => arrived)) throw new Error(`no request for ${url}`);
+      },
+      release: async () => {
+        const done = page.waitForResponse(url);
+        release();
+        await (await done).finished();
+        await page.unroute(url);
+      },
+    };
+  };
   step("The list");
   await page.locator(`.card-open[data-id="${card}"]`).click();
   await dialog.waitFor();
@@ -89,6 +115,17 @@ try {
 
   step("Older pages");
   const more = dialog.getByRole("button", { name: "Show older conversations" });
+  const last = await hold(new RegExp(`/api/cards/${card}/runs\\?before=`));
+  await more.press("Enter");
+  await last.held();
+  await page.keyboard.press("Shift+Tab");
+  check("the keyboard can move on while a page loads", await focused(link(ended[2])));
+  await last.release();
+  await until(async () => (await ids()).join() === newest.join());
+  check("and stays where it went", !(await more.isVisible()) && await focused(link(ended[2])));
+  await page.keyboard.press("Escape");
+  await page.locator(`.card-open[data-id="${card}"]`).click();
+  await dialog.waitFor();
   await more.press("Enter");
   check("the rest follow in order", await until(async () => (await ids()).join() === newest.join()));
   check("the control goes and focus moves to what it brought", !(await more.isVisible()) && await focused(link(ended[1])));
@@ -114,37 +151,13 @@ try {
 
   step("A card still loading when the history moves on");
   const runsURL = `**/api/cards/${card}/runs`;
-  // Holds the first response to `url` until released; later ones pass.
-  const hold = async (url) => {
-    let release, arrived;
-    const gate = new Promise((resolve) => { release = resolve; });
-    const held = new Promise((resolve) => { arrived = resolve; });
-    let first = true;
-    await page.route(url, async (route) => {
-      if (!first) return route.continue();
-      first = false;
-      const response = await route.fetch();
-      arrived();
-      await gate;
-      await route.fulfill({ response });
-    });
-    return {
-      held,
-      release: async () => {
-        const done = page.waitForResponse(url);
-        release();
-        await (await done).finished();
-        await page.unroute(url);
-      },
-    };
-  };
   await page.goto(server.url);
   await page.locator(`.card-open[data-id="${card}"]`).click();
   await link(ended[21]).click();
   await shows("Turn of run 22");
   const slow = await hold(runsURL);
   await page.goBack();
-  await slow.held;
+  await slow.held();
   await page.goForward();
   await shows("Turn of run 22");
   await slow.release();
@@ -160,7 +173,7 @@ try {
   append(stale, [say("s", "Turn of the stale run")]);
   const list = await hold("**/api/runs");
   await page.goto(`${server.url}/?stale`);
-  await list.held; // read while the run was live
+  await list.held(); // read while the run was live
   seed("end", stale);
   await page.evaluate((hash) => { location.hash = hash; }, `conversation=${third}&run=${stale}`);
   check("the archive renders", await shows("Turn of the stale run") && await shows("Transcript is read-only"));
@@ -188,7 +201,7 @@ try {
   check("the live run keeps its composer", (await view.locator("textarea").count()) === 1);
 
   step("Links that name no run of the card");
-  for (const [what, run] of [["another card's run", foreign], ["an unknown run", "nope"], ["an empty run", ""]]) {
+  for (const [what, run] of [["another card's run", foreign], ["an unknown run", "nope"], ["an empty run", ""], ["a dot run", "."], ["a dot-dot run", ".."]]) {
     await page.goto(`${server.url}/#conversation=${card}&run=${run}`);
     await page.reload();
     check(`${what} is refused`, await shows("This conversation wasn’t found on this card."));

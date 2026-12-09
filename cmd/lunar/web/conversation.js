@@ -1000,8 +1000,9 @@ function conversation(card, pinned, run) {
     if (finding || missing) return;
     finding = true;
     try {
-      // The server has no address for an empty ID.
-      if (!pinned) throw Object.assign(new Error("no run named"), { code: "run_not_found" });
+      // The server has no address for an empty ID, and the browser resolves a
+      // dot segment away before the request is sent.
+      if ([card, pinned].some((id) => ["", ".", ".."].includes(id))) throw Object.assign(new Error("no run named"), { code: "run_not_found" });
       const found = await loadCardRun(card, pinned);
       if (closed) return;
       segments = null;

@@ -84,21 +84,29 @@ export function cardConversations(card, first, open) {
   // the entries added, or to nothing if it could not be read.
   function older() {
     reading ??= (async () => {
-      const focused = node.contains(document.activeElement) ? document.activeElement : null;
       try {
-        const added = add(await loadHistory(card, next));
+        const page = await loadHistory(card, next);
+        let added;
         // A control that has gone hands focus to the first entry it brought.
-        if (focused && (!focused.isConnected || focused.hidden)) added[0]?.querySelector("a").focus();
+        keepFocus(() => { added = add(page); }, () => added[0]?.querySelector("a"));
         return added;
       } catch (error) {
         console.warn(error);
-        fail();
+        keepFocus(fail, () => failed.querySelector("button"));
         return null;
       } finally {
         reading = null;
       }
     })();
     return reading;
+  }
+
+  // Applies a change to the list. Focus moves only if the change takes away the
+  // control that has it now, which need not be the one that asked for the read.
+  function keepFocus(change, instead) {
+    const active = node.contains(document.activeElement) ? document.activeElement : null;
+    change();
+    if (active && (!active.isConnected || active.hidden)) instead()?.focus();
   }
 
   function fail() {
