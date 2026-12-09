@@ -1,6 +1,7 @@
 package tmuxtest
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -440,11 +441,11 @@ func TestStopSocketScoped(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(shared) })
 	socket := filepath.Join(shared, "h")
 	unrelatedAt(t, socket+" other", nil, socket)
-	if err := StopSocket(socket, ""); err != nil {
+	if err := StopSocket(socket); err != nil {
 		t.Fatalf("no server at the socket: %v", err)
 	}
 	pid := start(t, socket, "/bin/sh", "-c", "trap '' HUP TERM; exec /bin/sleep 60")
-	if err := StopSocket(socket, ""); err != nil {
+	if err := StopSocket(socket); err != nil {
 		t.Fatal(err)
 	}
 	if !exited(pid) {
@@ -507,11 +508,11 @@ func TestStopSocketIgnoresSocketThroughSymlink(t *testing.T) {
 	socket := filepath.Join(shared, "h")
 	symlinkOut(t, shared)
 	unrelatedAt(t, filepath.Join(shared, "alias")+"/../h", []string{"-T", "RGB -S " + socket}, socket)
-	if err := StopSocket(socket, ""); err != nil {
+	if err := StopSocket(socket); err != nil {
 		t.Fatalf("no server at the socket: %v", err)
 	}
 	pid := start(t, socket, "/bin/sleep", "60")
-	if err := StopSocket(socket, ""); err != nil {
+	if err := StopSocket(socket); err != nil {
 		t.Fatal(err)
 	}
 	if !exited(pid) {
@@ -548,5 +549,102 @@ func TestInDirOwns(t *testing.T) {
 	a := atSocket(dir + "/s")
 	if !a.owns(dir+"/s") || a.owns(dir+"/link/../s") || a.owns(dir+"/./s") {
 		t.Error("atSocket owns other than its socket as spelled")
+	}
+}
+
+// tmux runs tmux against the server at socket, without the user's
+// configuration or any tmux the test itself runs in.
+func tmux(ctx context.Context, bin, socket string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, bin, append([]string{"-f", "/dev/null", "-S", socket}, args...)...)
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool {
+		return strings.HasPrefix(v, "TMUX=") || strings.HasPrefix(v, "TMUX_PANE=")
+	})
+	cmd.WaitDelay = time.Second
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
+	return strings.TrimSpace(out.String()), err
+}
+
+// hardLink starts an unrelated server at <foreign>/sock, in a new directory
+// outside dir, with the tmux options opts, and gives dir a hard link to its
+// socket at name: a path in dir that leads to a server that is not dir's.
+func hardLink(t *testing.T, dir, name string, opts ...string) {
+	t.Helper()
+	foreign, err := os.MkdirTemp("/tmp", "lu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(foreign) })
+	unrelatedAt(t, filepath.Join(foreign, "sock"), opts, filepath.Join(dir, name))
+	if err := os.Link(filepath.Join(foreign, "sock"), filepath.Join(dir, name)); err != nil {
+		t.Skipf("cannot hard-link a socket here: %v", err)
+	}
+}
+
+// A hard link in the directory to the socket of a server outside it does not
+// make that server the directory's: teardown never reaches a server through a
+// path in the directory.
+func TestStopIgnoresHardLinkToForeignSocket(t *testing.T) {
+	needTmux(t)
+	dir := Dir(t, "lt")
+	hardLink(t, dir, "alias")
+	pid := start(t, filepath.Join(dir, "s"), "/bin/sleep", "60")
+	if err := Stop(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !exited(pid) {
+		t.Errorf("fixture server %d survived", pid)
+	}
+}
+
+// StopSocket does not reach a server through its socket path either: here the
+// path is a hard link to the socket of an unrelated server, whose -T value puts
+// the socket on its command line, so that ps offers it as a candidate.
+func TestStopSocketIgnoresHardLinkToForeignSocket(t *testing.T) {
+	needTmux(t)
+	shared, err := os.MkdirTemp("/tmp", "lu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(shared) })
+	socket := filepath.Join(shared, "h")
+	hardLink(t, shared, "h", "-T", "RGB -S "+socket)
+	if err := StopSocket(socket); err != nil {
+		t.Fatalf("no server of the socket: %v", err)
+	}
+	os.Remove(socket)
+	pid := start(t, socket, "/bin/sleep", "60")
+	if err := StopSocket(socket); err != nil {
+		t.Fatal(err)
+	}
+	if !exited(pid) {
+		t.Errorf("server %d survived", pid)
+	}
+}
+
+// On a case-insensitive volume, a server at another spelling of the socket's
+// name in the same directory is reached by the socket's path, but is not the
+// socket's: StopSocket leaves it alone.
+func TestStopSocketIgnoresOtherSpelling(t *testing.T) {
+	needTmux(t)
+	shared, err := os.MkdirTemp("/tmp", "lu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(shared) })
+	if err := os.WriteFile(filepath.Join(shared, "probe"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(shared, "PROBE")); err != nil {
+		t.Skip("the volume of /tmp is case-sensitive")
+	}
+	socket := filepath.Join(shared, "h")
+	unrelatedAt(t, filepath.Join(shared, "H"), []string{"-T", "RGB -S " + socket}, socket)
+	if info, err := os.Lstat(socket); err != nil || info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("the socket's path does not lead to the other server's socket: %v", err)
+	}
+	if err := StopSocket(socket); err != nil {
+		t.Fatalf("no server of the socket: %v", err)
 	}
 }

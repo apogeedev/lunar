@@ -55,9 +55,12 @@ checks the tmux teardown the scripts share: `stopTmux` ends only the server
 started with `-S` at the data root's socket, even when the server is suspended,
 within its bound, and leaves alone servers that `ps` would show with that
 socket: one whose pane names it, one with it in another tmux option's value,
-and one at a socket whose name goes on after a space. To tell them apart,
-`stopTmux` runs `qa/smoke/tmuxstop` (built with `go` on first use), which reads
-each candidate's arguments whole from the kernel. `settle` still runs it when
+one at a socket whose name goes on after a space, one whose socket has a hard
+link at the data root's socket, and, on a case-insensitive volume, one at
+another spelling of its name. To tell them apart, `stopTmux` runs
+`qa/smoke/tmuxstop` (built with `go` on first use), which reads each
+candidate's arguments whole from the kernel and signals only servers started
+at exactly that socket; it never connects to the socket path. `settle` still runs it when
 an earlier teardown step fails or stalls: each step has a deadline.
 
 `make smoke` also runs `overview.mjs`, which seeds real tmux runs through

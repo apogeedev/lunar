@@ -5,17 +5,21 @@
 // its socket file is still there. Removing a socket directory therefore does
 // not end its servers: each one keeps its panes and their pseudo-terminals
 // until the machine runs out of them. Stop ends them first.
+//
+// Stop never reaches a server through a socket path, as kill-server would: a
+// path can lead to a server that is not the test's, through a hard link or,
+// on a case-insensitive volume, another spelling of the same name. It signals
+// only the processes whose own arguments, read from the kernel, name a socket
+// it owns. A tmux server ends on SIGTERM as on kill-server, with its panes.
 package tmuxtest
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,8 +30,8 @@ import (
 // Timeout bounds Stop as a whole.
 const Timeout = 15 * time.Second
 
-// commandTimeout bounds each tmux or ps command Stop runs, so that one that
-// hangs, as a client of a suspended server does, leaves time for the rest.
+// commandTimeout bounds each look at the process table, so that one that hangs
+// leaves time for the rest.
 const commandTimeout = 2 * time.Second
 
 // Replaced by tests: the bound of Stop, how a process is signaled, and the
@@ -52,7 +56,7 @@ func Dir(t testing.TB, prefix string) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ended, err := stop(inDir(dir), "")
+		ended, err := stop(inDir(dir))
 		if err != nil {
 			t.Errorf("tmuxtest: %v", err)
 		}
@@ -74,15 +78,14 @@ func Dir(t testing.TB, prefix string) string {
 // test's, which is canceled by the time cleanups run. It returns an error,
 // naming them, if any server was not seen to end.
 func Stop(dir string) error {
-	_, err := stop(inDir(dir), "")
+	_, err := stop(inDir(dir))
 	return err
 }
 
 // StopSocket is Stop for the one socket socket, in a directory others share:
-// it ends only the servers started at exactly that socket. tmuxBin is the tmux
-// to run kill-server with; empty means the one on PATH.
-func StopSocket(socket, tmuxBin string) error {
-	_, err := stop(atSocket(socket), tmuxBin)
+// it ends only the servers started at exactly that socket, as spelled.
+func StopSocket(socket string) error {
+	_, err := stop(atSocket(socket))
 	return err
 }
 
@@ -90,10 +93,9 @@ func StopSocket(socket, tmuxBin string) error {
 // owns. needle is text that the command line of each of them contains, by which
 // the process table is first narrowed.
 type owner struct {
-	name    string
-	needle  string
-	owns    func(socket string) bool
-	sockets func() ([]string, error)
+	name   string
+	needle string
+	owns   func(socket string) bool
 }
 
 // inDir owns the sockets of the directory dir: those a server names, as it was
@@ -115,7 +117,6 @@ func inDir(dir string) owner {
 			info, err := os.Lstat(s)
 			return err != nil || info.Mode()&os.ModeSymlink == 0 // a removed socket is still the directory's
 		},
-		sockets: func() ([]string, error) { return socketsIn(dir) },
 	}
 }
 
@@ -127,51 +128,18 @@ func atSocket(socket string) owner {
 		name:   socket,
 		needle: socket,
 		owns:   func(s string) bool { return s == socket },
-		sockets: func() ([]string, error) {
-			info, err := os.Lstat(socket)
-			if err != nil || info.Mode()&os.ModeSocket == 0 {
-				return nil, nil
-			}
-			return []string{socket}, nil
-		},
 	}
 }
 
-// stop is Stop, and tells whether every server was seen to end. Each step has
-// its own bound, within Timeout: kill-server at each socket, then SIGTERM, then
-// SIGKILL, which ends even a suspended server, and a last look at the process
-// table that has time of its own.
-func stop(o owner, bin string) (ended bool, err error) {
-	begin := time.Now()
-	deadline := begin.Add(timeout)
+// stop is Stop, and tells whether every server was seen to end. It signals
+// the processes o owns, SIGTERM first, on which a tmux server ends its panes
+// and exits, then SIGKILL, which ends even a suspended server, and looks at
+// the process table until none is left or Timeout passes; the last look has a
+// bound of its own. It never connects to a socket: see the package comment.
+func stop(o owner) (ended bool, err error) {
+	deadline := time.Now().Add(timeout)
 	phase := timeout / 5
 	var errs, notes []error
-	sockets, err := o.sockets()
-	if err != nil {
-		errs = append(errs, err)
-	}
-	if bin == "" {
-		bin, _ = exec.LookPath("tmux")
-	}
-	if bin != "" {
-		for _, socket := range sockets {
-			left := time.Until(begin.Add(phase))
-			if left <= 0 {
-				notes = append(notes, fmt.Errorf("no time left to run kill-server at %s", socket))
-				continue
-			}
-			// kill-server ends the server and, with it, its panes. It hangs
-			// against a server that does not answer; a signal ends that one.
-			ctx, cancel := context.WithTimeout(context.Background(), min(commandTimeout, left))
-			out, err := tmux(ctx, bin, socket, "kill-server")
-			cancel()
-			if err != nil && !noServer(out) {
-				notes = append(notes, fmt.Errorf("kill tmux server at %s: %v: %s", socket, err, out))
-			}
-		}
-	}
-	// What kill-server did not end, a signal does: a server it could not reach,
-	// or one whose socket is gone.
 	sig, signaled := syscall.SIGTERM, time.Time{}
 	var left []Process
 	for {
@@ -310,43 +278,4 @@ func socketOf(exe string, argv []string) (string, bool) {
 		}
 	}
 	return socket, found
-}
-
-// socketsIn lists the sockets in dir. A missing directory has none.
-func socketsIn(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read socket directory: %w", err)
-	}
-	var sockets []string
-	for _, e := range entries {
-		if e.Type()&os.ModeSocket != 0 {
-			sockets = append(sockets, filepath.Join(dir, e.Name()))
-		}
-	}
-	return sockets, nil
-}
-
-// tmux runs tmux against the server at socket, without the user's
-// configuration or any tmux the test itself runs in.
-func tmux(ctx context.Context, bin, socket string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, bin, append([]string{"-f", "/dev/null", "-S", socket}, args...)...)
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool {
-		return strings.HasPrefix(v, "TMUX=") || strings.HasPrefix(v, "TMUX_PANE=")
-	})
-	cmd.WaitDelay = time.Second
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	err := cmd.Run()
-	return strings.TrimSpace(out.String()), err
-}
-
-// noServer tells that nothing answered at the socket.
-func noServer(out string) bool {
-	return strings.HasPrefix(out, "no server running on ") ||
-		strings.HasPrefix(out, "error connecting to ") &&
-			(strings.HasSuffix(out, "(No such file or directory)") || strings.HasSuffix(out, "(Connection refused)"))
 }

@@ -1,9 +1,9 @@
 // Shared by the onboarding and installed-CLI checks.
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -109,20 +109,26 @@ function tmuxStopper() {
 // its panes run or its other options say: tmuxstop reads each candidate's
 // arguments whole from the kernel, as ps, joining them with spaces, cannot
 // tell them apart. Nothing outside that one socket is touched: the directory
-// is shared. kill-server, then SIGTERM, then SIGKILL, which ends even a
-// suspended server, all within tmuxstop's bound of 15 s; tmuxstop itself is
-// killed if it outlasts that. Throws, saying why, if a server was not seen to
-// end, and then keeps the socket. `tmux` is the tmux to run kill-server with.
-export async function stopTmux(data, tmux = "tmux") {
+// is shared. tmuxstop never connects to the socket, as kill-server would, since
+// its path can lead to another server: through a hard link, or another
+// spelling of its name on a case-insensitive volume. SIGTERM, then SIGKILL,
+// which ends even a suspended server, all within tmuxstop's bound of 15 s;
+// tmuxstop itself is killed if it outlasts that. Throws, saying why, if a
+// server was not seen to end, and then keeps the socket. A socket file left by
+// a killed server is removed only if the directory holds it under exactly its
+// name, so that another spelling, which names another server's socket, is not.
+export async function stopTmux(data) {
   const socket = tmuxSocket(data);
-  const args = tmux === "tmux" ? [socket] : ["-tmux", tmux, socket];
   await new Promise((ok, fail) => {
-    execFile(tmuxStopper(), args, { encoding: "utf8", timeout: 20000, killSignal: "SIGKILL" }, (error, stdout, stderr) => {
+    execFile(tmuxStopper(), [socket], { encoding: "utf8", timeout: 20000, killSignal: "SIGKILL" }, (error, stdout, stderr) => {
       if (error) fail(new Error(`stop tmux server of ${socket}: ${stderr.trim() || error.message}`));
       else ok();
     });
   });
-  try { if (lstatSync(socket).isSocket()) rmSync(socket, { force: true }); } catch { /* gone */ }
+  try {
+    const entry = readdirSync(dirname(socket), { withFileTypes: true }).find((e) => e.name === basename(socket));
+    if (entry?.isSocket()) rmSync(socket, { force: true });
+  } catch { /* gone */ }
 }
 
 // The bound of one teardown step that gives none.

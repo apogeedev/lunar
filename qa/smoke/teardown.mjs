@@ -5,7 +5,7 @@
 // is under a temporary root.
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { reporter, settle, stopTmux, tmuxSocket } from "./harness.mjs";
@@ -53,11 +53,43 @@ const unrelated = [
 ];
 const pids = [];
 let stall;
+// Servers reached by the data root's socket path that are not the data
+// root's: one whose socket has a hard link at that path, and, on a
+// case-insensitive volume, one at another spelling of its name.
+const linked = join(other, "linked");
+const upper = join(dirname(socket), basename(socket).toUpperCase());
+writeFileSync(join(other, "probe"), "");
+const caseless = existsSync(join(other, "PROBE")) && upper !== socket;
 try {
+  console.log("\nA server reached by the socket's path is not stopped");
+  const viaLink = startWith(linked, ["-T", `RGB -S ${socket}`], "/bin/sleep", "60");
+  pids.push(viaLink);
+  linkSync(linked, socket);
+  let error = null;
+  try { await stopTmux(data); } catch (e) { error = e; }
+  check("a hard link at the socket to another server's socket: no error", error === null, String(error));
+  check("that server keeps its pane and accepts a new one", alive(viaLink) && usable(linked));
+  check("and keeps its own socket", existsSync(linked));
+  tmux(linked, "kill-server");
+  rmSync(socket, { force: true });
+  if (caseless) {
+    const viaCase = startWith(upper, ["-T", `RGB -S ${socket}`], "/bin/sleep", "60");
+    pids.push(viaCase);
+    error = null;
+    try { await stopTmux(data); } catch (e) { error = e; }
+    check("another spelling of the socket's name: no error", error === null, String(error));
+    check("that server keeps its pane and accepts a new one", alive(viaCase) && usable(upper));
+    check("and keeps its socket", readdirSync(dirname(socket)).includes(basename(upper)));
+    tmux(upper, "kill-server");
+    rmSync(upper, { force: true });
+  } else {
+    console.log("  (skipped the other-spelling case: the volume is case-sensitive)");
+  }
+
   console.log("\nOnly the data root's server is stopped");
   const others = unrelated.map(([at, opts]) => startWith(at, opts, "/bin/sh", "-c", "exec /bin/sleep 60", socket));
   pids.push(...others);
-  let error = null;
+  error = null;
   try { await stopTmux(data); } catch (e) { error = e; }
   check("no server at the socket is a clean stop", error === null, String(error));
   const owned = start(socket, "/bin/sh", "-c", "trap '' HUP TERM; exec /bin/sleep 60");
@@ -107,9 +139,9 @@ try {
 } finally {
   stall?.closeAllConnections();
   stall?.close();
-  for (const [at] of unrelated) { try { tmux(at, "kill-server"); } catch { /* gone */ } }
+  for (const at of [...unrelated.map(([at]) => at), linked, ...(caseless ? [upper] : [])]) { try { tmux(at, "kill-server"); } catch { /* gone */ } }
   for (const pid of pids) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
-  for (const at of [socket, `${socket} other`, alias]) rmSync(at, { force: true });
+  for (const at of [socket, `${socket} other`, alias, ...(caseless ? [upper] : [])]) rmSync(at, { force: true });
   rmSync(other, { recursive: true, force: true });
   rmSync(work, { recursive: true, force: true });
 }
