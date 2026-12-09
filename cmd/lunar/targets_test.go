@@ -28,3 +28,12 @@ func TestValidateTargetClaudeCatalog(t *testing.T) {
 		t.Error("opencode has no server catalog and checks only the runtime")
 	}
 }
+
+func TestValidateTargetUnreadableCatalogAllows(t *testing.T) {
+	row := runtimes.Row{ID: "claude"}
+	row.Models.State = runtimes.ModelsNotProbed
+	check := validateTarget(func(context.Context) runtimes.Snapshot { return runtimes.Snapshot{Runtimes: []runtimes.Row{row}} }, nil)
+	if err := check(context.Background(), "claude", "sonnet", "high"); err != nil {
+		t.Errorf("unverifiable catalog must not refuse the handoff: %v", err)
+	}
+}

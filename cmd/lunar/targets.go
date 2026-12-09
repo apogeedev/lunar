@@ -13,7 +13,9 @@ import (
 
 // validateTarget checks a handoff's model and effort against the destination
 // runtime's own catalog, so a source's model name never reaches a target. An
-// empty model means the runtime's default. OpenCode has no server-side
+// empty model means the runtime's default. When a catalog cannot be read
+// (not signed in, not probed) the choice cannot be verified, so only a model
+// or effort the catalog positively lacks is refused. OpenCode has no server-side
 // catalog (its providers are read by the browser flow), so only the runtime
 // is checked there.
 func validateTarget(detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller) func(context.Context, string, string, string) error {
@@ -26,7 +28,7 @@ func validateTarget(detect func(context.Context) runtimes.Snapshot, flows *onboa
 					continue
 				}
 				if row.Models.State != runtimes.ModelsReady {
-					return errors.New("model catalog unavailable")
+					return nil // catalog cannot be read here: only known-bad choices are refused
 				}
 				for _, m := range row.Models.Items {
 					known = append(known, efforts{ids: []string{m.Value, m.ResolvedModel}, levels: m.SupportedEffortLevels})
@@ -35,7 +37,7 @@ func validateTarget(detect func(context.Context) runtimes.Snapshot, flows *onboa
 		case "codex":
 			models, err := flows.Models(ctx, runtime)
 			if err != nil {
-				return errors.New("model catalog unavailable")
+				return nil // no signed-in catalog to check against; the browser validated
 			}
 			known = fromCodex(models)
 		default:
