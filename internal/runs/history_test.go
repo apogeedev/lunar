@@ -232,6 +232,7 @@ func TestBrokenAncestry(t *testing.T) {
 	a := r.ended(spec("c", "claude"), 2, nil)
 	b := r.ended(spec("c", "claude"), 1, &Continuation{a.ID, Native})
 	foreign := r.ended(spec("other", "claude"), 2, nil)
+	later := r.ended(spec("c", "claude"), 2, &Continuation{a.ID, Native})
 	for name, damage := range map[string][2]any{
 		"missing parent": {"parent_run_id", "gone"},
 		"other card":     {"parent_run_id", foreign.ID},
@@ -240,6 +241,7 @@ func TestBrokenAncestry(t *testing.T) {
 		"no cutoff":      {"source_seq", nil},
 		"long cutoff":    {"source_seq", 3},
 		"unknown kind":   {"resume_kind", "x"},
+		"later sibling":  {"parent_run_id", later.ID},
 	} {
 		r.exec(`UPDATE runs SET parent_run_id = ?, source_seq = 2, resume_kind = 'native' WHERE id = ?`, a.ID, b.ID)
 		r.exec(`UPDATE runs SET `+damage[0].(string)+` = ? WHERE id = ?`, damage[1], b.ID)
@@ -252,6 +254,69 @@ func TestBrokenAncestry(t *testing.T) {
 	r.exec(`UPDATE runs SET parent_run_id = ?, source_seq = 1, resume_kind = 'native' WHERE id = ?`, b.ID, a.ID)
 	if _, err := r.m.Ancestry(context.Background(), "c", b.ID); !errors.Is(err, ErrLineage) {
 		t.Errorf("cycle: %v", err)
+	}
+}
+
+func TestHistoryNeverRepeatsTheRunThatWasLive(t *testing.T) {
+	ctx := context.Background()
+	r := newRecords(t)
+	older := r.ended(spec("c", "claude"), 0, nil)
+	newer := r.ended(spec("c", "claude"), 0, nil)
+	oldest := r.ended(spec("c", "claude"), 0, nil)
+	live, err := r.reserve(spec("c", "claude"), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The wall clock moved back before the live run started.
+	for i, id := range []string{oldest.ID, live.ID, older.ID, newer.ID} {
+		r.exec(`UPDATE runs SET created_at = ? WHERE id = ?`, i, id)
+	}
+	var got []string
+	before := ""
+	for page := 0; ; page++ {
+		h, err := r.m.History(ctx, "c", before, 1)
+		if err != nil || page > 3 {
+			t.Fatalf("page %d = %+v, %v", page, h, err)
+		}
+		got = append(got, ids(h)...)
+		if before = h.Next; before == "" {
+			break
+		}
+		if page == 0 {
+			r.end(live.ID)
+		}
+	}
+	if want := []string{live.ID, newer.ID, older.ID, oldest.ID}; !slices.Equal(got, want) {
+		t.Errorf("history = %v, want %v", got, want)
+	}
+}
+
+func TestBrokenSourceIsNotContinued(t *testing.T) {
+	ctx := context.Background()
+	m, err := Open(ctx, t.TempDir(), Options{Tmux: "true", SocketDir: filepath.Join(t.TempDir(), "s")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	r := records{t, m}
+	a := r.ended(spec("c", "claude"), 1, nil)
+	b := r.ended(spec("c", "claude"), 0, &Continuation{a.ID, Native}) // empty
+	child := r.ended(spec("c", "claude"), 1, &Continuation{b.ID, Native})
+	r.exec(`UPDATE runs SET parent_run_id = 'gone' WHERE id = ?`, b.ID)
+
+	// The damage is found in the source itself and further up its chain.
+	for _, source := range []string{b.ID, child.ID} {
+		_, err := m.StartContinuation(ctx, spec("c", "claude"), "key", Continuation{source, Handoff},
+			func(Run) (Command, error) {
+				t.Error("the provider command was built")
+				return Command{}, nil
+			})
+		if !errors.Is(err, ErrLineage) {
+			t.Errorf("continuing %s: %v", source, err)
+		}
+	}
+	if h, err := m.History(ctx, "c", "", 0); err != nil || h.Total != 3 {
+		t.Errorf("history = %+v, %v", h, err)
 	}
 }
 

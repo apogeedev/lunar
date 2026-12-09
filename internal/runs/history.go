@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 )
 
 // ResumeKind says how a run continues its parent.
@@ -46,7 +47,8 @@ var ErrLineage = errors.New("run ancestry is broken")
 
 // StartContinuation is Start for a run that continues another. It has no first
 // turn. The parent must be an ended run of the same card, and a Native
-// continuation keeps its runtime. A retry with the same requestKey must name the
+// continuation keeps its runtime. A parent whose own ancestry is broken is
+// ErrLineage, and nothing is reserved. A retry with the same requestKey must name the
 // same parent and kind.
 func (m *Manager) StartContinuation(ctx context.Context, spec Spec, requestKey string, from Continuation,
 	build func(Run) (Command, error)) (Run, error) {
@@ -69,6 +71,9 @@ func lineageOf(ctx context.Context, tx *sql.Tx, spec Spec, from Continuation) (*
 	}
 	if from.Kind == Native && parent.Runtime != spec.Runtime {
 		return nil, fmt.Errorf("a native resume keeps its runtime: %w", ErrInvalid)
+	}
+	if _, err := ancestry(ctx, tx, parent); err != nil {
+		return nil, err
 	}
 	l := &Lineage{ParentID: parent.ID, Kind: from.Kind}
 	err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = ?`, parent.ID).Scan(&l.SourceSeq)
@@ -106,20 +111,31 @@ type Segment struct {
 
 // Ancestry returns the segments a run of the card descends from, root first,
 // and none for a run started afresh. A parent that is missing, of another card,
-// still live, part of a cycle or cut off past its record is ErrLineage.
+// not reserved before its child, still live or cut off past its record is
+// ErrLineage.
 func (m *Manager) Ancestry(ctx context.Context, cardID, id string) ([]Segment, error) {
 	run, err := m.CardRun(ctx, cardID, id)
 	if err != nil {
 		return nil, err
 	}
+	return ancestry(ctx, m.store.db, run)
+}
+
+type querier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// ancestry walks up from run. Every step goes to an earlier insertion, which
+// also rules out cycles.
+func ancestry(ctx context.Context, q querier, run Run) ([]Segment, error) {
 	out := []Segment{}
-	seen := map[string]bool{run.ID: true}
 	for l := run.Lineage; l != nil; l = run.Lineage {
-		if seen[l.ParentID] || l.Kind != Native && l.Kind != Handoff {
+		if l.Kind != Native && l.Kind != Handoff {
 			return nil, ErrLineage
 		}
-		seen[l.ParentID] = true
-		run, err = m.CardRun(ctx, cardID, l.ParentID)
+		parent, err := scanRun(q.QueryRowContext(ctx, `SELECT `+columns+` FROM runs
+			WHERE id = ? AND card_id = ? AND rowid < (SELECT rowid FROM runs WHERE id = ?)`,
+			l.ParentID, run.CardID, run.ID))
 		if errors.Is(err, ErrNotFound) {
 			return nil, ErrLineage
 		}
@@ -127,14 +143,15 @@ func (m *Manager) Ancestry(ctx context.Context, cardID, id string) ([]Segment, e
 			return nil, err
 		}
 		var last int64
-		err = m.store.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = ?`, run.ID).Scan(&last)
+		err = q.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = ?`, parent.ID).Scan(&last)
 		if err != nil {
 			return nil, fmt.Errorf("read ancestry: %w", err)
 		}
-		if run.Live() || l.SourceSeq < 0 || l.SourceSeq > last {
+		if parent.Live() || l.SourceSeq < 0 || l.SourceSeq > last {
 			return nil, ErrLineage
 		}
-		out = append(out, Segment{run, l.SourceSeq})
+		out = append(out, Segment{parent, l.SourceSeq})
+		run = parent
 	}
 	slices.Reverse(out)
 	return out, nil
@@ -165,7 +182,8 @@ const (
 
 // History lists a card's runs: the live one first, then up to limit ended ones,
 // newest first by start and then by insertion. before is the Next of an earlier
-// page, which brings the ended runs that follow it.
+// page, which brings the ended runs that follow it. It also names the run that
+// led the first page as live, so that no later page repeats it once ended.
 func (m *Manager) History(ctx context.Context, cardID, before string, limit int) (History, error) {
 	if limit <= 0 {
 		limit = DefaultHistory
@@ -190,14 +208,19 @@ func (m *Manager) History(ctx context.Context, cardID, before string, limit int)
 	}
 	older := `card_id = ? AND state = 'ended'`
 	args := []any{cardID}
+	// A cursor is the last run listed, then "." and the run that was live.
+	last, shown, _ := strings.Cut(before, ".")
 	if before == "" {
 		if err := add(`card_id = ? AND state <> 'ended'`, cardID); err != nil {
 			return History{}, err
 		}
+		if len(h.Runs) > 0 {
+			shown = h.Runs[0].ID
+		}
 	} else {
 		var created, row int64
 		err := tx.QueryRowContext(ctx, `SELECT created_at, rowid FROM runs WHERE id = ? AND card_id = ?`,
-			before, cardID).Scan(&created, &row)
+			last, cardID).Scan(&created, &row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return History{}, ErrNotFound
 		}
@@ -207,6 +230,10 @@ func (m *Manager) History(ctx context.Context, cardID, before string, limit int)
 		older += ` AND (created_at, rowid) < (?, ?)`
 		args = append(args, created, row)
 	}
+	if shown != "" {
+		older += ` AND id <> ?`
+		args = append(args, shown)
+	}
 	live := len(h.Runs)
 	// One more than asked tells whether another page follows.
 	if err := add(older+` ORDER BY created_at DESC, rowid DESC LIMIT ?`, append(args, limit+1)...); err != nil {
@@ -215,6 +242,9 @@ func (m *Manager) History(ctx context.Context, cardID, before string, limit int)
 	if len(h.Runs) > live+limit {
 		h.Runs = h.Runs[:live+limit]
 		h.Next = h.Runs[len(h.Runs)-1].ID
+		if shown != "" {
+			h.Next += "." + shown
+		}
 	}
 	for i := range h.Runs {
 		l := h.Runs[i].Lineage
