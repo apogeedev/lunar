@@ -1,7 +1,8 @@
 // Shared by the onboarding and installed-CLI checks.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -80,6 +81,43 @@ export function processesNaming(marker) {
   return execFileSync("ps", ["-axeww", "-o", "pid=,command="], { encoding: "utf8", maxBuffer: 64 << 20 })
     .split("\n").filter((line) => line.includes(marker) && !line.includes("ps -axeww"))
     .map((line) => Number.parseInt(line, 10)).filter((pid) => pid !== process.pid);
+}
+
+// The tmux socket of the Lunar whose data root is `data`, in the default socket
+// directory, as internal/runs names it. Only that data root's runs use it.
+export function tmuxSocket(data) {
+  return `/tmp/lunar-${userInfo().uid}/${createHash("sha256").update(resolve(data)).digest("hex").slice(0, 16)}`;
+}
+
+// Stops the tmux server of the data root `data`, which outlives Lunar and keeps
+// any pane its runs left, and waits until no process of it is running. Its
+// exit is seen in the process table, not in the socket file, which then goes.
+// Nothing outside that one socket is touched: the directory is shared. Throws,
+// naming the survivors, if any outlives SIGKILL.
+export async function stopTmux(data, tmux = "tmux") {
+  const socket = tmuxSocket(data);
+  const isSocket = () => { try { return lstatSync(socket).isSocket(); } catch { return false; } };
+  // ps -ww keeps a server's command line whole; on Linux the server renames
+  // itself "tmux: server (<socket>)".
+  const servers = () => execFileSync("ps", ["-axww", "-o", "pid=,args="], { encoding: "utf8", maxBuffer: 64 << 20 })
+    .split("\n").map((line) => line.trim().split(/\s+/))
+    .filter(([pid, argv0, ...rest]) => argv0 && /^tmux/.test(argv0.split("/").pop())
+      && [argv0, ...rest].join(" ").includes(socket) && Number(pid) !== process.pid)
+    .map(([pid, ...args]) => ({ pid: Number(pid), command: args.join(" ") }));
+  if (isSocket()) {
+    try { execFileSync(tmux, ["-f", "/dev/null", "-S", socket, "kill-server"], { stdio: "ignore" }); } catch { /* no server */ }
+  }
+  const signal = (sig) => { for (const { pid } of servers()) { try { process.kill(pid, sig); } catch { /* gone */ } } };
+  if (!(await until(() => servers().length === 0, 3000))) {
+    signal("SIGTERM");
+    if (!(await until(() => servers().length === 0, 2000))) {
+      signal("SIGKILL");
+      await until(() => servers().length === 0, 2000);
+    }
+  }
+  const left = servers();
+  if (left.length) throw new Error(`tmux server of ${socket} still running: ${left.map((p) => `${p.pid} ${p.command}`).join("; ")}`);
+  if (isSocket()) rmSync(socket, { force: true });
 }
 
 export async function until(test, ms = 10000) {

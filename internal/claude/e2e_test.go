@@ -27,6 +27,7 @@ import (
 	"lunar/internal/board"
 	"lunar/internal/launch"
 	"lunar/internal/runs"
+	"lunar/internal/tmuxtest"
 )
 
 func ask(text, header string, multi, previews bool, choices ...string) map[string]any {
@@ -176,10 +177,7 @@ func startE2E(t *testing.T, prompt string) *e2e {
 	}
 	ctx := context.Background()
 	root, _ := filepath.EvalSymlinks(t.TempDir())
-	sockets, err := os.MkdirTemp("/tmp", "lunar-it-") // a name offline.sh lets through
-	if err != nil {
-		t.Fatal(err)
-	}
+	sockets := tmuxtest.Dir(t, "lunar-it-") // a name offline.sh lets through
 	e := &e2e{t: t}
 	server := model(t, func(text string) {
 		e.mu.Lock()
@@ -228,7 +226,6 @@ func startE2E(t *testing.T, prompt string) *e2e {
 		server.Close()
 		m.Close()
 		store.Close()
-		os.RemoveAll(sockets)
 	})
 	added, err := store.AddFolder(ctx, folder)
 	if err != nil {

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -14,6 +13,7 @@ import (
 
 	"lunar/internal/launch"
 	"lunar/internal/runs"
+	"lunar/internal/tmuxtest"
 )
 
 func testRuns(t *testing.T) *runs.Manager {
@@ -24,12 +24,8 @@ func testRuns(t *testing.T) *runs.Manager {
 // testRunsIn is testRuns with its store in dir.
 func testRunsIn(t *testing.T, dir string) *runs.Manager {
 	t.Helper()
-	// Short, because of the socket path limit.
-	sockets, err := os.MkdirTemp("/tmp", "lr")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(sockets) })
+	// Its teardown stops the tmux server once the runs' cleanups have run.
+	sockets := tmuxtest.Dir(t, "lr")
 	m, err := runs.Open(context.Background(), dir, runs.Options{SocketDir: sockets})
 	if err != nil {
 		t.Fatal(err)

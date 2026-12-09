@@ -20,6 +20,7 @@ import (
 	"lunar/internal/board"
 	"lunar/internal/launch"
 	"lunar/internal/runs"
+	"lunar/internal/tmuxtest"
 )
 
 // stubModel stands in for a provider on loopback. The words of the latest user
@@ -158,10 +159,8 @@ func newWorld(t *testing.T) *world {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	socket, err := os.MkdirTemp("/tmp", "lunar-oc-")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Its teardown stops the tmux server after the runs are ended below.
+	socket := tmuxtest.Dir(t, "lunar-oc-")
 	agents, err := runs.Open(ctx, root, runs.Options{SocketDir: socket})
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +171,6 @@ func newWorld(t *testing.T) *world {
 			agents.End(context.Background(), r.ID)
 		}
 		agents.Close()
-		os.RemoveAll(socket)
 	})
 	folder, err := store.AddFolder(ctx, t.TempDir())
 	if err != nil {

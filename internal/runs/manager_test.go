@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"lunar/internal/tmuxtest"
 )
 
 // fixture is a data root with its own tmux server.
@@ -32,18 +34,16 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Skip("tmux is not installed")
 	}
-	// Short, because of the socket path limit.
-	sockets, err := os.MkdirTemp("/tmp", "lr")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Its teardown stops the fixture's tmux server once the cleanups below
+	// have run, whatever the test left in it.
+	sockets := tmuxtest.Dir(t, "lr")
 	f := &fixture{t: t, root: t.TempDir(), cwd: t.TempDir(), opts: Options{Tmux: bin, SocketDir: sockets}}
-	f.open()
 	t.Cleanup(func() {
-		f.tmux("kill-server")
-		f.m.Close()
-		os.RemoveAll(sockets)
+		if f.m != nil {
+			f.m.Close()
+		}
 	})
+	f.open()
 	return f
 }
 
@@ -404,6 +404,61 @@ func TestRespawnedPaneIsNotAdopted(t *testing.T) {
 	f.settle(run.ID, Ended)
 	if f.sessions() != 1 {
 		t.Fatal("another process was killed")
+	}
+}
+
+// A pane that no run owns any more, being a replacement, outlives ending the
+// run; the fixture's teardown still stops its server, and leaves alone another.
+func TestFixtureTeardownStopsReplacedPane(t *testing.T) {
+	bin, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux is not installed")
+	}
+	ctx := context.Background()
+	elsewhere, err := os.MkdirTemp("/tmp", "lu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := tmux{bin}
+	otherSocket := filepath.Join(elsewhere, "s")
+	defer os.RemoveAll(elsewhere)
+	defer other.command(ctx, otherSocket, "kill-server")
+	otherPane, err := other.spawn(ctx, otherSocket, "unrelated", t.TempDir(), nil, []string{"/bin/sleep", "60"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var server, replacement int
+	var sockets string
+	t.Run("fixture", func(t *testing.T) {
+		f := newFixture(t)
+		sockets = f.opts.SocketDir
+		run := f.start("card")
+		replacement = f.respawn(run.Pane.PaneID)
+		if got := f.settle(run.ID, Ended); got.Pane.ServerPID == 0 {
+			t.Fatalf("got %+v", got)
+		} else {
+			server = got.Pane.ServerPID
+		}
+		if _, err := f.m.End(ctx, run.ID); err != nil || f.sessions() != 1 || !running(replacement) {
+			t.Fatal("the replacement should outlive the run", err)
+		}
+	})
+	// The server's exit is seen in the process table, not in the socket file.
+	for deadline := time.Now().Add(5 * time.Second); running(server) || running(replacement); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("server %d or pane %d survived the fixture", server, replacement)
+		}
+	}
+	if _, err := os.Stat(sockets); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("socket directory left: %v", err)
+	}
+	rows, err := other.panes(ctx, otherSocket)
+	if err != nil || len(rows) != 1 || rows[0].Pane != otherPane || rows[0].dead {
+		t.Fatalf("unrelated server: %+v, %v", rows, err)
+	}
+	if _, err := other.spawn(ctx, otherSocket, "unrelated2", t.TempDir(), nil, []string{"/bin/sleep", "60"}); err != nil {
+		t.Fatal("unrelated server refused a pane:", err)
 	}
 }
 

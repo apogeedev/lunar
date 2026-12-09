@@ -5,15 +5,14 @@
 // it under offline.sh. Runtime detection and the folder chooser are stubbed:
 // onboarding.mjs, real.mjs and folders.mjs cover those.
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir, userInfo } from "node:os";
+import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
 import { fill, formsOf, isBlank, recorded, wanted, wrongIn } from "./forms.mjs";
-import { chooseOption, findChrome, processesNaming, reporter, startLunar, until } from "./harness.mjs";
+import { chooseOption, findChrome, processesNaming, reporter, startLunar, stopTmux, tmuxSocket, until } from "./harness.mjs";
 
 const { check, finish } = reporter();
 const step = (name) => console.log(`\n${name}`);
@@ -212,7 +211,7 @@ const repo = (name) => {
   execFileSync(join(bin, "bdd"), ["init", "--prefix", "other", dir], { env });
   return dir;
 };
-const socket = `/tmp/lunar-${userInfo().uid}/${createHash("sha256").update(data).digest("hex").slice(0, 16)}`;
+const socket = tmuxSocket(data);
 const tmux = (...args) => execFileSync(join(bin, "tmux"), ["-S", socket, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
 const pane = (run) => { try { return tmux("capture-pane", "-p", "-t", `=lunar-${run}:`).trimEnd(); } catch { return "(no pane)"; } };
 
@@ -791,7 +790,7 @@ try {
 } finally {
   await browser?.close();
   await lunar?.stop();
-  try { tmux("kill-server"); } catch { /* none left */ }
+  try { await stopTmux(data, join(bin, "tmux")); } catch (error) { check("the data root's tmux server stops", false, String(error)); }
   model.closeAllConnections();
   model.close();
   await until(() => processesNaming(work).length === 0, 5000);

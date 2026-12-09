@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chromium } from "playwright-core";
-import { binary, chooseOption, findChrome, reporter, startLunar, until } from "./harness.mjs";
+import { binary, chooseOption, findChrome, reporter, startLunar, until, stopTmux } from "./harness.mjs";
 
 const { check, finish } = reporter();
 const step = (name) => console.log(`\n${name}`);
@@ -829,6 +829,7 @@ try {
   }
   await browser?.close();
   await server?.stop();
+  try { await stopTmux(data); } catch (error) { check("the data root's tmux server stops", false, String(error)); }
   rmSync(work, { recursive: true, force: true });
   finish();
 }

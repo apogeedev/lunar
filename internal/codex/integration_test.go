@@ -20,6 +20,7 @@ import (
 	"lunar/internal/board"
 	"lunar/internal/launch"
 	"lunar/internal/runs"
+	"lunar/internal/tmuxtest"
 )
 
 // asked is the model Codex named on the turn ending REPEAT-MODEL.
@@ -239,11 +240,8 @@ default_mode_request_user_input = true
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sockets, err := os.MkdirTemp("/tmp", "lunar-it-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockets)
+	// Its teardown stops the tmux server after the deferred calls below.
+	sockets := tmuxtest.Dir(t, "lunar-it-")
 	store, err := board.Open(ctx, root)
 	if err != nil {
 		t.Fatal(err)

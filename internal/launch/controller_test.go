@@ -19,6 +19,7 @@ import (
 
 	"lunar/internal/board"
 	"lunar/internal/runs"
+	"lunar/internal/tmuxtest"
 )
 
 type fixture struct {
@@ -39,23 +40,28 @@ func newFixture(t *testing.T, scenario string) *fixture {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux is not installed")
 	}
-	sockets, err := os.MkdirTemp("/tmp", "ll")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Its teardown stops the fixture's tmux server after the runs have been
+	// ended below, whatever they left in it.
+	sockets := tmuxtest.Dir(t, "ll")
 	f := &fixture{t: t, root: t.TempDir(), sockets: sockets, adapter: &fakeAdapter{dir: t.TempDir()}, ack: time.Minute}
+	t.Cleanup(func() {
+		if f.m != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			live, _ := f.m.Live(ctx)
+			for _, run := range live {
+				f.m.End(ctx, run.ID)
+			}
+			f.m.Close()
+		}
+		if f.store != nil {
+			f.store.Close()
+		}
+	})
 	f.write("scenario", scenario)
 	f.restart()
-	t.Cleanup(func() {
-		live, _ := f.m.Live(context.Background())
-		for _, run := range live {
-			f.m.End(context.Background(), run.ID)
-		}
-		f.m.Close()
-		f.store.Close()
-		os.RemoveAll(sockets)
-	})
 	ctx := context.Background()
+	var err error
 	if f.folder, err = f.store.AddFolder(ctx, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}

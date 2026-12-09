@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { findChrome, reporter, startLunar, until } from "./harness.mjs";
+import { findChrome, reporter, startLunar, until, stopTmux } from "./harness.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const { check, finish } = reporter();
@@ -349,6 +349,7 @@ try {
   await browser?.close();
   await server?.stop();
   for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); }
+  try { await stopTmux(data); } catch (error) { check("the data root's tmux server stops", false, String(error)); }
   rmSync(work, { recursive: true, force: true });
 }
 finish();
