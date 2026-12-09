@@ -273,6 +273,15 @@ func shorten(s string, limit int) string {
 	return fmt.Sprintf("%s\n[%d characters omitted]\n%s", string(r[:half]), len(r)-2*half, string(r[len(r)-half:]))
 }
 
+// tail keeps the end of a text longer than limit characters.
+func tail(s string, limit int) string {
+	r := []rune(s)
+	if len(r) <= limit {
+		return s
+	}
+	return fmt.Sprintf("[%d characters omitted]\n%s", len(r)-limit, string(r[len(r)-limit:]))
+}
+
 // transcript renders the conversation as bounded JSON lines. JSON keeps recorded
 // text from passing for anything around it: "<" and line breaks are escaped.
 func (c conversation) transcript() string {
@@ -301,6 +310,7 @@ func (c conversation) transcript() string {
 		raw, _ := json.Marshal(l) // strings always marshal
 		return string(raw) + "\n"
 	}
+	size := func(s string) int { return utf8.RuneCountInString(s) }
 	encoded := make([]string, len(lines))
 	for n, l := range lines {
 		encoded[n] = encode(l)
@@ -308,14 +318,46 @@ func (c conversation) transcript() string {
 	marker := func(omitted int) string {
 		return encode(line{"lunar", fmt.Sprintf("[%d earlier entries omitted]", omitted)})
 	}
-	room := maxTranscript - utf8.RuneCountInString(marker(len(lines)))
-	if first >= 0 {
-		room -= utf8.RuneCountInString(encoded[first])
+	room := maxTranscript - size(marker(len(lines)))
+	last := len(lines) - 1
+	if last < 0 {
+		return ""
 	}
-	from := len(lines)
+	// The objective and the latest entry are always sent. When escaping makes
+	// them too long together, each is shortened to its share of the room: the
+	// objective keeps its start and end, the latest entry its end.
+	fit := func(n, budget int, cut func(string, int) string) {
+		if size(encoded[n]) <= budget {
+			return
+		}
+		text := lines[n].Text
+		lo, hi := 0, size(text) // the longest kept text that fits is in [lo, hi)
+		for lo+1 < hi {
+			mid := (lo + hi) / 2
+			if size(encode(line{lines[n].From, cut(text, mid)})) <= budget {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		lines[n].Text = cut(text, lo)
+		encoded[n] = encode(lines[n])
+	}
+	if first >= 0 && first != last {
+		share := room / 2
+		latest := min(size(encoded[last]), share)
+		// What one of them leaves unused goes to the other.
+		fit(first, room-latest, shorten)
+		fit(last, room-size(encoded[first]), tail)
+		room -= size(encoded[first])
+	} else {
+		fit(last, room, tail)
+	}
+	room -= size(encoded[last])
+	from := last
 	for from > 0 {
 		if from-1 != first {
-			if room -= utf8.RuneCountInString(encoded[from-1]); room < 0 {
+			if room -= size(encoded[from-1]); room < 0 {
 				break
 			}
 		}

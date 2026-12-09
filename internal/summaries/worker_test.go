@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 
@@ -27,6 +28,7 @@ type bench struct {
 	db     *sql.DB
 	w      *Worker
 	ctx    context.Context
+	stop   context.CancelFunc // cancels every job the bench started
 	events int
 
 	mu       sync.Mutex
@@ -40,8 +42,9 @@ type bench struct {
 
 func newBench(t *testing.T) *bench {
 	t.Helper()
-	b := &bench{t: t, root: t.TempDir(), ctx: context.Background(), model: "gpt-6-luna",
+	b := &bench{t: t, root: t.TempDir(), model: "gpt-6-luna",
 		now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+	b.ctx, b.stop = context.WithCancel(context.Background())
 	var err error
 	if b.m, err = runs.Open(b.ctx, b.root, runs.Options{}); err != nil {
 		t.Fatal(err)
@@ -49,7 +52,14 @@ func newBench(t *testing.T) *bench {
 	if b.db, err = sql.Open("sqlite", "file:"+filepath.Join(b.root, "runs", "db.sqlite")+"?_pragma=busy_timeout(5000)"); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { b.w.Wait(); b.w.Close(); b.db.Close(); b.m.Close() })
+	t.Cleanup(func() {
+		b.stop() // a held job lets go before anything waits for it
+		if b.settled() {
+			b.w.Close()
+		}
+		b.db.Close()
+		b.m.Close()
+	})
 	b.w = b.worker()
 	b.tick()
 	return b
@@ -124,6 +134,41 @@ func (b *bench) pass(d time.Duration) {
 	b.now = b.now.Add(d)
 }
 
+// deadline bounds a wait for something that should already be under way. The
+// fake clock schedules the jobs; this real one only detects a hang.
+const deadline = 10 * time.Second
+
+// await fails the test if ready is not closed in time.
+func (b *bench) await(ready <-chan struct{}) {
+	b.t.Helper()
+	select {
+	case <-ready:
+	case <-time.After(deadline):
+		b.t.Fatal("the job did not start")
+	}
+}
+
+// settled reports whether the started jobs finished in time.
+func (b *bench) settled() bool {
+	done := make(chan struct{})
+	go func() { b.w.Wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(deadline):
+		b.t.Error("the jobs did not finish")
+		return false
+	}
+}
+
+// wait fails the test if the started jobs do not finish in time.
+func (b *bench) wait() {
+	b.t.Helper()
+	if !b.settled() {
+		b.t.FailNow()
+	}
+}
+
 // begin ticks without waiting for the jobs it starts.
 func (b *bench) begin() {
 	b.t.Helper()
@@ -135,7 +180,7 @@ func (b *bench) begin() {
 func (b *bench) tick() {
 	b.t.Helper()
 	b.begin()
-	b.w.Wait()
+	b.wait()
 }
 
 // fail ticks, and expects the job it starts to fail.
@@ -345,14 +390,14 @@ func TestContentAddedDuringGeneration(t *testing.T) {
 	b.pass(interval)
 	started, release := b.held("Periodic.")
 	b.begin()
-	<-started
+	b.await(started)
 	b.say("r", 300)
 	if got := b.run("r").SummaryStatus; got != runs.SummaryGenerating {
 		t.Errorf("status %q", got)
 	}
 	b.begin() // one job per run
 	close(release)
-	b.w.Wait()
+	b.wait()
 	b.has("r", "Periodic.", 1, "") // only what it has read
 	b.tick()
 	b.calls(1)
@@ -370,7 +415,7 @@ func TestEndDuringPeriodicSummary(t *testing.T) {
 		b.pass(interval)
 		started, _ := b.held("Stale.")
 		b.begin()
-		<-started
+		b.await(started)
 		b.say("r", 1)
 		b.end("r")
 		b.tick() // cancels it: nothing else would let it go
@@ -386,11 +431,11 @@ func TestEndDuringPeriodicSummary(t *testing.T) {
 		b.pass(interval)
 		started, release := b.held("Periodic.")
 		b.begin()
-		<-started
+		b.await(started)
 		b.end("r")
 		b.begin()
 		close(release)
-		b.w.Wait()
+		b.wait()
 		b.tick()
 		b.calls(1)
 		b.has("r", "Periodic.", 1, runs.SummaryFinal)
@@ -402,13 +447,13 @@ func TestEndDuringPeriodicSummary(t *testing.T) {
 		b.pass(interval)
 		started, release := b.held("")
 		b.begin()
-		<-started
+		b.await(started)
 		b.end("r")
 		close(release)
-		b.w.Wait()
+		b.wait()
 		// The final one does not wait for the periodic one's retry.
 		_ = b.w.Tick(b.ctx) // reports the failure
-		b.w.Wait()
+		b.wait()
 		b.calls(2)
 		b.has("r", "Final.", 1, runs.SummaryFinal)
 	})
@@ -421,13 +466,13 @@ func TestStaleResultIsDropped(t *testing.T) {
 	b.pass(interval)
 	started, release := b.held("Stale.")
 	b.begin()
-	<-started
+	b.await(started)
 	b.say("r", 1)
 	if err := b.m.SetSummary(b.ctx, "r", runs.Summary{Text: "Newer.", Model: "m", Seq: 2}); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
-	b.w.Wait()
+	b.wait()
 	b.tick()
 	b.has("r", "Newer.", 2, "")
 }
@@ -442,9 +487,9 @@ func TestInterruptedWorker(t *testing.T) {
 	if err := b.w.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	<-started
+	b.await(started)
 	stop()
-	b.w.Wait()
+	b.wait()
 	if run := b.run("r"); run.Summary != nil || run.SummaryStatus != "" || run.SummaryWork.Tries != 0 {
 		t.Errorf("after a shutdown: %+v", run)
 	}
@@ -734,6 +779,48 @@ func TestTranscriptIsInertAndBounded(t *testing.T) {
 				t.Fatalf("%s: line %.100q", c.name, line)
 			}
 		}
+	}
+}
+
+// When escaping makes the objective and the latest entry too long to send
+// together, both are shortened and the latest keeps its outcome.
+func TestTranscriptKeepsTheLatestOutcome(t *testing.T) {
+	markup := strings.Repeat("<&>", 1_990)
+	for _, c := range []struct {
+		name      string
+		objective string
+		latest    string
+	}{
+		{"both long", "Review this markup." + markup, markup + "Durable result: the duplicate records were removed."},
+		{"short objective", "Review this markup.", markup + "Durable result: the duplicate records were removed."},
+		{"short latest", "Review this markup." + markup, "Durable result: the duplicate records were removed."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conv := conversation{items: []*item{
+				{from: "user", text: c.objective, committed: true},
+				{from: "assistant", text: strings.Repeat("Earlier. ", 200), committed: true},
+				{from: "assistant", text: c.latest, committed: true},
+			}}
+			got := conv.transcript()
+			if n := utf8.RuneCountInString(got); n > maxTranscript {
+				t.Errorf("%d characters", n)
+			}
+			var sent []struct{ From, Text string }
+			for line := range strings.Lines(got) {
+				var l struct{ From, Text string }
+				if err := json.Unmarshal([]byte(line), &l); err != nil {
+					t.Fatalf("line %.100q: %v", line, err)
+				}
+				sent = append(sent, l)
+			}
+			if len(sent) < 2 || sent[0].From != "user" || !strings.HasPrefix(sent[0].Text, "Review this markup.") {
+				t.Errorf("objective missing: %.200s", got)
+			}
+			if l := sent[len(sent)-1]; l.From != "assistant" ||
+				!strings.HasSuffix(l.Text, "Durable result: the duplicate records were removed.") {
+				t.Errorf("outcome missing: %.200s", got)
+			}
+		})
 	}
 }
 
