@@ -7,7 +7,24 @@ root, so nothing under `~/.lunar` is touched. From the repository root:
 make smoke
 ```
 
-It builds the binary, installs `playwright-core` (first run only), starts
+The target builds both binaries, installs `playwright-core` (first run only),
+and runs all thirteen browser scripts with at most two child processes at a
+time. Each script uses its own temporary data root and browser/server lifecycle.
+For a serial diagnostic run, use:
+
+```sh
+SMOKE_JOBS=1 make smoke
+```
+
+`SMOKE_JOBS` accepts only `1` or `2`; an invalid value fails the runner. After
+the scripts finish, the runner prints a `PASS` or `FAIL` line with elapsed
+seconds for each script that ran in list order, followed by the total elapsed
+time and the count that ran. Captured script output appears beneath its result
+line, so parallel logs stay attributable. If a script fails, the runner stops starting
+new scripts, waits for any active script to finish cleanup, names the failing
+script, and exits nonzero. The same summary is printed for serial runs.
+
+The original `smoke.mjs` journey starts
 `bin/lunar -addr 127.0.0.1:0 -data <tmp>`, runs the journey, restarts on the
 same store to verify persistence, and removes the temporary directory.
 
