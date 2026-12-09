@@ -175,7 +175,9 @@ func (s *state) open(id string) bool {
 
 type recorder struct {
 	// run is the ID of the run being read, which marks its first turn.
-	run     string
+	run string
+	// handoff means the first turn's context holds an earlier conversation.
+	handoff bool
 	state   *state
 	records []launch.Record
 	key     string
@@ -503,12 +505,20 @@ func cutTurn(text, run string) (context, prompt string, ok bool) {
 	return context + mark, prompt, true
 }
 
+// handoffReceipt records that a handoff's context went with a message.
+const handoffReceipt = "The earlier conversation was sent along with this message."
+
 // user records a message Codex received, which is what acknowledges a send.
 func (r *recorder) user(i *item) {
 	text := i.text()
 	shown := text
 	// The first turn also carries Lunar's context, which is not the user's.
 	if context, prompt, ok := cutTurn(text, r.run); ok {
+		// A handoff's context repeats the earlier conversation, which the
+		// transcript already shows as inherited. Only its receipt is recorded.
+		if r.handoff {
+			context = handoffReceipt
+		}
 		r.add("notice", object{"text": context})
 		shown = prompt
 	}

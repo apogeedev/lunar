@@ -1049,9 +1049,22 @@ func TestSeparatorInsideTheContext(t *testing.T) {
 	if err := os.WriteFile(path, []byte(strings.Replace(string(lines), string(old), string(user), 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	run.Lineage = &runs.Lineage{ParentID: "older", Kind: runs.Handoff}
 	seen := observe(t, a, run, "", "")
 	if seen.RuntimeSession != "mine" {
 		t.Fatalf("session %q", seen.RuntimeSession)
+	}
+	receipts := 0
+	for _, r := range seen.Records {
+		if strings.Contains(string(r.Payload), "an old request") {
+			t.Fatalf("inherited briefing recorded: %s", r.Payload)
+		}
+		if strings.Contains(string(r.Payload), handoffReceipt) {
+			receipts++
+		}
+	}
+	if receipts != 1 {
+		t.Fatalf("%d receipts", receipts)
 	}
 	last := seen.Records[len(seen.Records)-1]
 	var shown struct{ Text string }
