@@ -23,6 +23,9 @@ import (
 type line struct {
 	Type    string          `json:"type"`
 	Payload json.RawMessage `json:"payload"`
+	// Ordinal numbers the lines of a session's whole history, the history it
+	// forked included, where the CLI records it.
+	Ordinal *int64 `json:"ordinal"`
 }
 
 type payload struct {
@@ -34,6 +37,9 @@ type payload struct {
 	Timestamp    time.Time `json:"timestamp"`
 	ThreadSource string    `json:"thread_source"`
 	ForkedFrom   string    `json:"forked_from_id"`
+	// ForkedBefore is how many of the source's lines a fork that refers to the
+	// source, instead of copying it, carries on from.
+	ForkedBefore *int64 `json:"forked_from_ordinal_exclusive"`
 
 	// response_item
 	CallID    string          `json:"call_id"`
@@ -659,7 +665,8 @@ func firstMeta(path string) (payload, bool) {
 // begun after the run, in the run's directory, that names the source session as
 // the one it forked. It leaves the cursor unset until that rollout holds its
 // copy of the source's history whole, and starts reading after it. A rollout
-// that does not copy the source line for line is not bound.
+// that does not copy the source line for line is not bound. A rollout that
+// refers to the source up to a boundary instead holds no copy to wait for.
 func forked(s *state, run runs.Run, source string) error {
 	since := run.CreatedAt.Truncate(time.Millisecond)
 	var best string
@@ -694,7 +701,13 @@ func forked(s *state, run runs.Run, source string) error {
 	if err != nil {
 		return err
 	}
-	end, done, err := copied(best, origin)
+	var end int64
+	var done bool
+	if meta.ForkedBefore != nil {
+		end, done, err = referenced(best, origin, *meta.ForkedBefore)
+	} else {
+		end, done, err = copied(best, origin)
+	}
 	if err != nil || !done {
 		return err
 	}
@@ -784,5 +797,57 @@ func copied(child, origin string) (end int64, done bool, err error) {
 			return 0, false, fmt.Errorf("the forked rollout does not copy the history it forked: %w", launch.ErrNativeUnavailable)
 		}
 		end += int64(len(got))
+	}
+}
+
+// referenced reports where the history that child inherits from origin ends in
+// child, for a child that refers to the first n lines of origin rather than
+// copying them: right after its session_meta, past any lines it numbers as
+// origin's. The origin must still hold those n lines. Copies of them are not
+// compared, only passed over, and the child is not done while some are missing.
+func referenced(child, origin string, n int64) (end int64, done bool, err error) {
+	if n < 1 {
+		return 0, false, fmt.Errorf("the forked rollout names no history it forked: %w", launch.ErrNativeUnavailable)
+	}
+	of, err := os.Open(origin)
+	if err != nil {
+		return 0, false, err
+	}
+	defer of.Close()
+	src := bufio.NewReader(of)
+	for held := int64(0); held < n; held++ {
+		if _, err := src.ReadBytes('\n'); errors.Is(err, io.EOF) {
+			return 0, false, fmt.Errorf("the forked rollout refers to history its source does not hold: %w", launch.ErrNativeUnavailable)
+		} else if err != nil {
+			return 0, false, err
+		}
+	}
+	cf, err := os.Open(child)
+	if err != nil {
+		return 0, false, err
+	}
+	defer cf.Close()
+	in := bufio.NewReader(cf)
+	raw, err := in.ReadBytes('\n')
+	if err != nil {
+		return 0, false, nil
+	}
+	end = int64(len(raw))
+	last := int64(-1)
+	for {
+		raw, err := in.ReadBytes('\n')
+		if errors.Is(err, io.EOF) {
+			// Only the end of a copy, or none at all, leaves the rest to the child.
+			return end, last < 0 || last == n-1, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		var l line
+		if json.Unmarshal(raw, &l) != nil || l.Ordinal == nil || *l.Ordinal >= n {
+			return end, true, nil
+		}
+		last = *l.Ordinal
+		end += int64(len(raw))
 	}
 }

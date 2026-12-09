@@ -296,3 +296,95 @@ func TestForkAnswersItsOwnApproval(t *testing.T) {
 		t.Fatalf("fork's own approval not answered: %v %v", err, p.writes)
 	}
 }
+
+// referring is the session_meta of a fork that refers to the first n lines of
+// its source instead of copying them, as codex-cli 0.174 writes it.
+func referring(id, from string, at time.Time, n int) string {
+	m := map[string]any{"id": id, "cwd": workdir, "thread_source": "user", "timestamp": at.UTC().Format(time.RFC3339Nano),
+		"forked_from_id": from, "forked_from_ordinal_exclusive": n}
+	b, _ := json.Marshal(map[string]any{"type": "session_meta", "ordinal": n, "payload": m})
+	return string(b)
+}
+
+func numbered(ordinal int, raw string) string {
+	var m map[string]any
+	_ = json.Unmarshal([]byte(raw), &m)
+	m["ordinal"] = ordinal
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+const settings = `{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"x"}}`
+
+func TestForkThatRefersToItsSourceBindsWithoutACopy(t *testing.T) {
+	a, home := forkAdapter(t)
+	now := time.Now()
+	n := len(history) + 1
+	write(t, home, parent, append([]string{meta(parent, "", now.Add(-time.Hour))}, history...)...)
+	first := forkRun("b", now)
+	start(t, a, first, parent)
+	// A reference made by another fork, or to another source, is not this one's.
+	write(t, home, "dddddddd-dddd-4ddd-8ddd-dddddddddddd", referring("dddddddd-dddd-4ddd-8ddd-dddddddddddd", "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", now.Add(time.Second), n))
+	write(t, home, "ffffffff-ffff-4fff-8fff-ffffffffffff", referring("ffffffff-ffff-4fff-8fff-ffffffffffff", parent, now.Add(-time.Minute), n))
+	b := write(t, home, childB, referring(childB, parent, now.Add(time.Second), n), numbered(n+1, settings))
+	seen := observe(t, a, first, composerFrame(placeholder), "")
+	if seen.RuntimeSession != childB || len(seen.Records) != 0 || seen.Phase != launch.Composer {
+		t.Fatalf("session %q records %v phase %q", seen.RuntimeSession, kinds(seen), seen.Phase)
+	}
+	if seen.SelectorRequestID != "" || seen.OffScreen != "" {
+		t.Errorf("request %q %q", seen.SelectorRequestID, seen.OffScreen)
+	}
+	extend(t, b,
+		numbered(n+2, `{"type":"event_msg","payload":{"type":"task_started"}}`),
+		numbered(n+3, `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u","content":[{"type":"text","text":"only in b"}]}}}`))
+	next := observe(t, a, first, composerFrame(placeholder), seen.Cursor)
+	if next.RuntimeSession != childB || !slices.Equal(kinds(next), []string{"status", "message"}) || next.Records[1].Accepts != "only in b" {
+		t.Fatalf("records %v", kinds(next))
+	}
+	// A sibling started later from the same source binds its own rollout and
+	// none of the first one's lines.
+	second := forkRun("c", now.Add(time.Minute))
+	start(t, a, second, parent)
+	if seen := observe(t, a, second, "", ""); seen.RuntimeSession != "" {
+		t.Fatalf("c took b's session %q", seen.RuntimeSession)
+	}
+	write(t, home, childC, referring(childC, parent, now.Add(time.Minute+time.Second), n), numbered(n+1, settings),
+		numbered(n+2, `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"c1","content":[{"type":"text","text":"only in c"}]}}}`))
+	seenC := observe(t, a, second, "", "")
+	if seenC.RuntimeSession != childC || len(seenC.Records) != 1 || !strings.Contains(string(seenC.Records[0].Payload), "only in c") {
+		t.Fatalf("c %q %v", seenC.RuntimeSession, seenC.Records)
+	}
+}
+
+func TestForkThatRefersToItsSourcePassesOverNumberedCopies(t *testing.T) {
+	a, home := forkAdapter(t)
+	now := time.Now()
+	n := len(history) + 1
+	write(t, home, parent, append([]string{meta(parent, "", now.Add(-time.Hour))}, history...)...)
+	run := forkRun("b", now)
+	start(t, a, run, parent)
+	// Half a copy is waited for.
+	child := write(t, home, childB, referring(childB, parent, now.Add(time.Second), n), numbered(1, history[0]))
+	if seen := observe(t, a, run, composerFrame(placeholder), ""); seen.RuntimeSession != "" || len(seen.Records) != 0 {
+		t.Fatalf("bound to half a copy: %q %v", seen.RuntimeSession, kinds(seen))
+	}
+	extend(t, child, numbered(2, history[1]), numbered(3, history[2]), numbered(n+1, settings))
+	seen := observe(t, a, run, composerFrame(placeholder), "")
+	if seen.RuntimeSession != childB || len(seen.Records) != 0 {
+		t.Fatalf("session %q records %v", seen.RuntimeSession, kinds(seen))
+	}
+}
+
+func TestForkThatRefersToHistoryItsSourceLacksFails(t *testing.T) {
+	a, home := forkAdapter(t)
+	now := time.Now()
+	write(t, home, parent, append([]string{meta(parent, "", now.Add(-time.Hour))}, history...)...)
+	run := forkRun("b", now)
+	start(t, a, run, parent)
+	for _, n := range []int{len(history) + 2, 0} {
+		write(t, home, childB, referring(childB, parent, now.Add(time.Second), n), numbered(n+1, settings))
+		if _, err := a.Observe(context.Background(), run, composerFrame(placeholder), ""); !errors.Is(err, launch.ErrNativeUnavailable) {
+			t.Errorf("boundary %d: %v", n, err)
+		}
+	}
+}
