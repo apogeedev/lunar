@@ -33,6 +33,9 @@ func TestIntegrationOpenCodeSiblingForks(t *testing.T) {
 
 	child := func(key, said string) (runs.Run, string) {
 		t.Helper()
+		// The baseline comes before Continue, so a request the child makes
+		// while it starts counts against it.
+		before := len(w.model.seen())
 		run, err := w.control.Continue(w.ctx, launch.Continuation{Key: key, CardID: parent.CardID, SourceID: parent.ID, Mode: runs.StartNative})
 		if err != nil {
 			t.Fatal(err)
@@ -40,7 +43,6 @@ func TestIntegrationOpenCodeSiblingForks(t *testing.T) {
 		if run.Model != parent.Model || run.Effort != parent.Effort || run.Cwd != parent.Cwd {
 			t.Fatalf("child %+v of %+v", run, parent)
 		}
-		before := len(w.model.seen())
 		v := w.until(run.ID, "ready", func(v launch.View, _ string) bool { return v.Run.State == runs.Ready })
 		if len(w.model.seen()) != before || v.Queue != nil {
 			t.Fatalf("a model turn before the user spoke, queue %+v", v.Queue)

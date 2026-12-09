@@ -149,8 +149,14 @@ enabled = false
 	}
 	archive := s.events()
 
-	child := func(key, said string) (runs.Run, string) {
+	// child forks the parent, sends said and ends the child. It returns the
+	// child, the first request the model got after said was sent, and the
+	// child's finalized record.
+	child := func(key, said string) (runs.Run, string, string) {
 		t.Helper()
+		// The baseline comes before Continue, so a request the child makes
+		// while it starts counts against it.
+		before, _ := calls()
 		run, err := s.c.Continue(ctx, launch.Continuation{Key: key, CardID: card.ID, SourceID: parent.ID, Mode: runs.StartNative})
 		if err != nil {
 			t.Fatal(err)
@@ -159,35 +165,49 @@ enabled = false
 			t.Fatalf("child %+v of %+v", run, parent)
 		}
 		s.run, s.sent = run, 0
-		before, _ := calls()
 		settle()
-		if n, _ := calls(); n != before {
-			t.Fatalf("%d model turns before the user spoke", n-before)
+		ready, _ := calls()
+		if ready != before {
+			t.Fatalf("%d model turns before the user spoke", ready-before)
 		}
 		s.send(said)
 		s.until(said+" delivered and over", func(v launch.View) bool {
 			activity, err := m.Activity(ctx, v.Run)
 			return err == nil && v.Queue != nil && v.Queue.State == runs.Delivered && activity.State == runs.ActivityIdle
 		})
-		_, request := calls()
-		events := s.events()
-		run = end()
-		if !strings.Contains(events, said) {
-			t.Fatalf("%s not recorded:\n%s", said, events)
+		mu.Lock()
+		var request string
+		if len(requests) > ready {
+			request = requests[ready]
 		}
-		return run, request + "\n" + events
+		mu.Unlock()
+		if request == "" {
+			t.Fatalf("the model got no request after %s", said)
+		}
+		run = end()
+		return run, request, s.events()
 	}
-	one, first := child("fork-1", "CHILD-ONE")
-	two, second := child("fork-2", "CHILD-TWO")
+	one, first, firstRecord := child("fork-1", "CHILD-ONE")
+	two, second, secondRecord := child("fork-2", "CHILD-TWO")
 	sessions := map[string]bool{parent.RuntimeSession: true, one.RuntimeSession: true, two.RuntimeSession: true}
 	if len(sessions) != 3 || one.RuntimeSession == "" || two.RuntimeSession == "" {
 		t.Fatalf("sessions: parent %q, children %q %q", parent.RuntimeSession, one.RuntimeSession, two.RuntimeSession)
 	}
-	if !strings.Contains(first, "PARENT-TURN") || strings.Contains(first, "CHILD-TWO") {
-		t.Fatalf("first child:\n%s", first)
+	// What the model was given for each child's first turn: the parent's
+	// turn and the child's own message, never its sibling's.
+	if !strings.Contains(first, "PARENT-TURN") || !strings.Contains(first, "CHILD-ONE") || strings.Contains(first, "CHILD-TWO") {
+		t.Fatalf("first child's request:\n%s", first)
 	}
-	if !strings.Contains(second, "PARENT-TURN") || strings.Contains(second, "CHILD-ONE") {
-		t.Fatalf("second child:\n%s", second)
+	if !strings.Contains(second, "PARENT-TURN") || !strings.Contains(second, "CHILD-TWO") || strings.Contains(second, "CHILD-ONE") {
+		t.Fatalf("second child's request:\n%s", second)
+	}
+	// What each child recorded: its own message only, neither the inherited
+	// history nor its sibling's turn.
+	if !strings.Contains(firstRecord, "CHILD-ONE") || strings.Contains(firstRecord, "PARENT-TURN") || strings.Contains(firstRecord, "CHILD-TWO") {
+		t.Fatalf("first child's record:\n%s", firstRecord)
+	}
+	if !strings.Contains(secondRecord, "CHILD-TWO") || strings.Contains(secondRecord, "PARENT-TURN") || strings.Contains(secondRecord, "CHILD-ONE") {
+		t.Fatalf("second child's record:\n%s", secondRecord)
 	}
 	s.run = parent
 	if s.events() != archive {
