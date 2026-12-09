@@ -149,11 +149,11 @@ func TestHandoffAcrossRuntimes(t *testing.T) {
 				}
 				return nil
 			}
-			cards := f.runsOfCard()
+			cards, starts := f.runsOfCard(), len(f.adapter.starts)
 			if _, err := f.handoff("bad", source, dst, "model-of-"+src); !errors.Is(err, runs.ErrInvalid) {
 				t.Fatalf("a source model name was taken for the target's: %v", err)
 			}
-			if len(f.adapter.starts) != 0 && f.runsOfCard() != cards {
+			if len(f.adapter.starts) != starts || f.runsOfCard() != cards {
 				t.Fatalf("a refused choice reserved a run")
 			}
 			run, err := f.handoff("good", source, dst, "model-of-"+dst)

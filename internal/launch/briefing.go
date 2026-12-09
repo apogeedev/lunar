@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"lunar/internal/runs"
@@ -149,7 +150,11 @@ func (c *Controller) Briefing(ctx context.Context, cardID, sourceID, runtime str
 			return Briefing{}, err
 		}
 		if i > 0 && chain[i].Run.Lineage != nil && chain[i].Run.Lineage.Kind == runs.Native {
-			pieces = withoutReplay(pieces, segs[i-1].pieces)
+			var before []piece
+			for _, earlier := range segs {
+				before = append(before, earlier.pieces...)
+			}
+			pieces = withoutReplay(pieces, before)
 		}
 		segs = append(segs, segment{run: link.Run, through: link.Through, pieces: pieces})
 	}
@@ -520,7 +525,14 @@ func redact(s string) string {
 // that could pass for Lunar's own marker of which run a record belongs to.
 func plain(s string) string {
 	s = strings.ReplaceAll(redact(s), "Lunar run:", "Lunar run (quoted):")
-	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "�")
+	s = strings.ToValidUTF8(strings.ReplaceAll(s, "\r\n", "\n"), "�")
+	// Control characters other than line breaks and tabs would reach a pane.
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // quote renders history as quoted material, every line behind a bar, so that

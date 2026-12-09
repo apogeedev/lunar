@@ -86,8 +86,9 @@ type Options struct {
 	// StartTimeout is how long a run may show nothing Lunar recognizes before
 	// the user is told; 30s by default. The run goes on.
 	StartTimeout time.Duration
-	// ContextBudget is the size in bytes of the context document a handoff to
-	// a runtime may carry, before room is kept for the user's first message.
+	// ContextBudget is the total size in bytes a handoff to a runtime may
+	// spend; room for the user's first message is kept out of it, so the
+	// context document itself is smaller.
 	// A runtime without an entry has a default.
 	ContextBudget map[string]int
 	// ValidateTarget, if set, is asked whether a handoff's destination runtime
