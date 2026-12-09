@@ -613,7 +613,9 @@ func TestMalformedFinalKeepsTheLastSummary(t *testing.T) {
 		"Fixed the bug. Ran the tests. Updated the docs. Shipped the release.",
 		"Fixed the bug. Ran the tests.", "Fixed the bug.\nRan the tests! Updated the docs.",
 		"Fixed the build. npm tests passed. git status is clean. pytest passed.",
-		"The cutoff is 9 a.m. Tests passed.\nDocs are current.\nThe release is ready."} {
+		"The cutoff is 9 a.m. Tests passed.\nDocs are current.\nThe release is ready.",
+		"修复了构建。测试已通过。文档已更新。版本已发布。", "ビルドを直した！テストも通った。",
+		"Fixed the build.测试已通过。"} {
 		t.Run(bad, func(t *testing.T) {
 			b := newBench(t)
 			b.start("r", "c")
@@ -873,12 +875,24 @@ func TestClean(t *testing.T) {
 		"Said no. Then stopped.":                                                 "",
 		"Wrote main.go.\nRan go test ./... and it passed.":                       "Wrote main.go.\nRan go test ./... and it passed.",
 		"Handled issue no. 5 first.":                                             "Handled issue no. 5 first.",
-		"> Done.":                                                                "",
-		"| Done. |":                                                              "",
-		"Done.\n```":                                                             "",
-		strings.Repeat("word ", 23) + "word.":                                    strings.Repeat("word ", 23) + "word.",
-		strings.Repeat("word ", 24) + "word.":                                    "",
-		strings.Repeat("word ", 30):                                              "",
+		"修复了构建。测试已通过。文档已更新。版本已发布。":                                               "",
+		"修复了构建。测试已通过。":                                                           "",
+		"修复了构建。\n测试已通过。\n文档已更新。":                                                 "修复了构建。\n测试已通过。\n文档已更新。",
+		"修复了构建，测试已通过！":                                                           "修复了构建，测试已通过！",
+		"修复了构建！ 测试已通过？":                                                          "",
+		"修复了构建.测试已通过.":                                                           "",
+		"「完了。」と言った。":                                                             "",
+		"ビルドを直した！テストも通った。":                                                       "",
+		"Fixed the build（v1.2）。":                                                 "Fixed the build（v1.2）。",
+		"Updated 配置.go and main.go.":                                             "Updated 配置.go and main.go.",
+		"परीक्षण पास हुए। दस्तावेज़ अपडेट हुए।": "",
+		"هل نجح؟ نعم نجح.":                    "",
+		"> Done.":                             "",
+		"| Done. |":                           "",
+		"Done.\n```":                          "",
+		strings.Repeat("word ", 23) + "word.": strings.Repeat("word ", 23) + "word.",
+		strings.Repeat("word ", 24) + "word.": "",
+		strings.Repeat("word ", 30):           "",
 	} {
 		got, err := clean(in)
 		if got != want || (err != nil) != (want == "") {

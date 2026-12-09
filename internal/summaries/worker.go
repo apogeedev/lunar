@@ -456,30 +456,41 @@ var numbered = map[string]bool{"no": true, "nos": true}
 // "npm" or "git" at the start of a sentence. A stop inside a word, as in
 // "v1.2.3" or "config.go", or at the end of a path such as "./...", ends
 // nothing, nor does a full stop after one of the abbreviations above.
+//
+// Scripts written without spaces between sentences, such as Chinese or
+// Japanese, end one at an ideographic or fullwidth stop like 。！？ whether or
+// not a space follows, and at any stop directly followed by such a script's
+// text, as in "完成了.测试通过". Other scripts' own terminators, such as । ؟ ။,
+// count the same way.
 func sentences(line string) int {
 	rs := []rune(line)
 	n := 1
 	for i := 0; i < len(rs); i++ {
-		if !strings.ContainsRune(".!?…", rs[i]) {
+		wide := strings.ContainsRune(wideStops, rs[i])
+		if !wide && !strings.ContainsRune(stops, rs[i]) {
 			continue
 		}
 		stop := i
 		end := i
-		for end+1 < len(rs) && strings.ContainsRune(".!?…)]\"'’”", rs[end+1]) {
+		for end+1 < len(rs) && strings.ContainsRune(stops+wideStops+closers, rs[end+1]) {
 			end++
+			wide = wide || strings.ContainsRune(wideStops, rs[end])
 		}
 		i = end
-		if end+1 >= len(rs) || !unicode.IsSpace(rs[end+1]) {
-			continue
-		}
 		next := end + 1
 		for next < len(rs) && unicode.IsSpace(rs[next]) {
 			next++
 		}
-		if next >= len(rs) || stop > 0 && rs[stop-1] == '/' {
+		if next >= len(rs) {
 			continue
 		}
-		if rs[stop] == '.' && stop == end {
+		if !wide && next == end+1 && !unspaced(rs[next]) {
+			continue // a stop inside a word
+		}
+		if stop > 0 && rs[stop-1] == '/' {
+			continue
+		}
+		if rs[stop] == '.' && stop == end && next > end+1 {
 			word := strings.ToLower(string(rs[wordStart(rs, stop):stop]))
 			if abbreviations[word] || numbered[word] && unicode.IsDigit(rs[next]) {
 				continue
@@ -488,6 +499,21 @@ func sentences(line string) int {
 		n++
 	}
 	return n
+}
+
+const (
+	// stops end a sentence when a space follows.
+	stops = ".!?…"
+	// wideStops end a sentence even with no space after them.
+	wideStops = "。．！？｡︒﹒﹗﹖।॥؟۔።፧፨။།"
+	// closers may follow a stop within the same sentence end.
+	closers = ")]\"'’”」』）】》〉〕］｝＂＇"
+)
+
+// unspaced tells whether r belongs to a script that does not separate
+// sentences with spaces, so a stop directly before it ends a sentence.
+func unspaced(r rune) bool {
+	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana)
 }
 
 // wordStart finds where the word ending before rs[stop] begins, counting inner
