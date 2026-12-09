@@ -181,7 +181,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       { items: (settings?.folders ?? []).map((f) => ({
         value: String(f.id), label: f.name, path: f.path, note: f.available ? "" : "missing", disabled: !f.available, selected: f === current,
       })) },
-      { separator: true, items: [{ value: ADD, label: "Add folder…", note: "opens the folder chooser", add: true, disabled: picking }] },
+      { separator: true, items: [{ value: ADD, label: "Add folder…", add: true, disabled: picking }] },
     ]);
   }
 
