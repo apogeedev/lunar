@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { findChrome, reporter, startLunar, until, stopTmux } from "./harness.mjs";
+import { findChrome, reporter, startLunar, until, settle, stopTmux } from "./harness.mjs";
 
 // The documented 5 second refresh interval, with slack for the request itself.
 const WITHIN = 7000;
@@ -197,10 +197,12 @@ try {
   if (shots) await page.screenshot({ path: join(shots, "overview-conversation.png") });
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
-  await browser?.close();
-  await server?.stop();
-  for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); }
-  try { await stopTmux(data); } catch (error) { check("the data root's tmux server stops", false, String(error)); }
+  await settle(check, [
+    ["the browser closes", () => browser?.close()],
+    ["Lunar stops", () => server?.stop()],
+    ["its runs end", () => { for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); } }],
+    ["the data root's tmux server stops", () => stopTmux(data)],
+  ]);
   rmSync(work, { recursive: true, force: true });
 }
 finish();

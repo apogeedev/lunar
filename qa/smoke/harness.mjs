@@ -89,35 +89,80 @@ export function tmuxSocket(data) {
   return `/tmp/lunar-${userInfo().uid}/${createHash("sha256").update(resolve(data)).digest("hex").slice(0, 16)}`;
 }
 
+// The socket of a tmux process, from its command line split at spaces: the
+// last -S among tmux's own options, before its command, or the socket a Linux
+// server names in its title, "tmux: server (<socket>)". Null for any other
+// process, so that a path in the command of a pane never counts.
+export function tmuxSocketOf(args) {
+  const title = args.join(" ").match(/^tmux: server \((.*)\)$/);
+  if (title) return title[1];
+  if (!args.length || !/^tmux/.test(args[0].split("/").pop())) return null;
+  let socket = null;
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--" || a.length < 2 || a[0] !== "-") break; // tmux's command follows
+    for (let j = 1; j < a.length; j++) {
+      if (!"cfLST".includes(a[j])) continue; // a flag without a value
+      let value = a.slice(j + 1);
+      if (!value) { if (++i >= args.length) return socket; value = args[i]; }
+      if (a[j] === "S") socket = value;
+      break;
+    }
+  }
+  return socket;
+}
+
+// Each command stopTmux runs has this bound, so that one that hangs, as a
+// client of a suspended server does, leaves time for the rest.
+const commandTimeout = 2000;
+
 // Stops the tmux server of the data root `data`, which outlives Lunar and keeps
-// any pane its runs left, and waits until no process of it is running. Its
-// exit is seen in the process table, not in the socket file, which then goes.
-// Nothing outside that one socket is touched: the directory is shared. Throws,
-// naming the survivors, if any outlives SIGKILL.
+// any pane its runs left, and waits until no process of it is running. A
+// process is its if it was started with -S at that socket, whatever its panes
+// run. Its exit is seen in the process table, not in the socket file, which
+// then goes. Nothing outside that one socket is touched: the directory is
+// shared. kill-server, then SIGTERM, then SIGKILL, which ends even a suspended
+// server; every command is bounded. Throws, naming the survivors, if any
+// outlives SIGKILL or the process table cannot be read, and keeps the socket.
 export async function stopTmux(data, tmux = "tmux") {
   const socket = tmuxSocket(data);
   const isSocket = () => { try { return lstatSync(socket).isSocket(); } catch { return false; } };
-  // ps -ww keeps a server's command line whole; on Linux the server renames
-  // itself "tmux: server (<socket>)".
-  const servers = () => execFileSync("ps", ["-axww", "-o", "pid=,args="], { encoding: "utf8", maxBuffer: 64 << 20 })
+  const run = (file, args) => execFileSync(file, args, {
+    encoding: "utf8", maxBuffer: 64 << 20, timeout: commandTimeout, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"],
+  });
+  // ps -ww keeps a server's command line whole.
+  const servers = () => run("ps", ["-axww", "-o", "pid=,args="])
     .split("\n").map((line) => line.trim().split(/\s+/))
-    .filter(([pid, argv0, ...rest]) => argv0 && /^tmux/.test(argv0.split("/").pop())
-      && [argv0, ...rest].join(" ").includes(socket) && Number(pid) !== process.pid)
+    .filter(([pid, ...args]) => Number(pid) !== process.pid && tmuxSocketOf(args) === socket)
     .map(([pid, ...args]) => ({ pid: Number(pid), command: args.join(" ") }));
+  // Unknown while the process table cannot be read.
+  const none = () => { try { return servers().length === 0; } catch { return false; } };
   if (isSocket()) {
-    try { execFileSync(tmux, ["-f", "/dev/null", "-S", socket, "kill-server"], { stdio: "ignore" }); } catch { /* no server */ }
+    try { run(tmux, ["-f", "/dev/null", "-S", socket, "kill-server"]); } catch { /* no server, or it does not answer */ }
   }
-  const signal = (sig) => { for (const { pid } of servers()) { try { process.kill(pid, sig); } catch { /* gone */ } } };
-  if (!(await until(() => servers().length === 0, 3000))) {
+  const signal = (sig) => {
+    let found = [];
+    try { found = servers(); } catch { /* tried again below */ }
+    for (const { pid } of found) { try { process.kill(pid, sig); } catch { /* gone */ } }
+  };
+  if (!(await until(none, 2000))) {
     signal("SIGTERM");
-    if (!(await until(() => servers().length === 0, 2000))) {
+    if (!(await until(none, 2000))) {
       signal("SIGKILL");
-      await until(() => servers().length === 0, 2000);
+      await until(none, 2000);
     }
   }
-  const left = servers();
-  if (left.length) throw new Error(`tmux server of ${socket} still running: ${left.map((p) => `${p.pid} ${p.command}`).join("; ")}`);
+  const left = servers(); // throws if the process table cannot be read
+  if (left.length) throw new Error(`tmux server of ${socket} still running after SIGKILL; end it with kill -9 and remove ${socket}: ${left.map((p) => `${p.pid} ${p.command}`).join("; ")}`);
   if (isSocket()) rmSync(socket, { force: true });
+}
+
+// Runs each teardown step in turn, [name, fn], however the ones before it end:
+// a step that throws or rejects is a failed check, and the next still runs.
+export async function settle(check, steps) {
+  for (const [name, step] of steps) {
+    try { await step(); } catch (error) { check(name, false, error?.stack ?? String(error)); }
+  }
 }
 
 export async function until(test, ms = 10000) {

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { findChrome, reporter, startLunar, until, stopTmux } from "./harness.mjs";
+import { findChrome, reporter, startLunar, until, settle, stopTmux } from "./harness.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const { check, finish } = reporter();
@@ -346,10 +346,12 @@ try {
   check("which jump back to it", await view.isVisible() && await until(() => focused(view.getByRole("button", { name: "Card details" }))));
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
-  await browser?.close();
-  await server?.stop();
-  for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); }
-  try { await stopTmux(data); } catch (error) { check("the data root's tmux server stops", false, String(error)); }
+  await settle(check, [
+    ["the browser closes", () => browser?.close()],
+    ["Lunar stops", () => server?.stop()],
+    ["its runs end", () => { for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); } }],
+    ["the data root's tmux server stops", () => stopTmux(data)],
+  ]);
   rmSync(work, { recursive: true, force: true });
 }
 finish();

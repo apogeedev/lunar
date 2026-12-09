@@ -34,10 +34,14 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Skip("tmux is not installed")
 	}
+	// The temporary directories go after the tmux server stops, as their
+	// panes may still write to them: testing removes them in a cleanup
+	// registered when the first is made.
+	root, cwd := t.TempDir(), t.TempDir()
 	// Its teardown stops the fixture's tmux server once the cleanups below
 	// have run, whatever the test left in it.
 	sockets := tmuxtest.Dir(t, "lr")
-	f := &fixture{t: t, root: t.TempDir(), cwd: t.TempDir(), opts: Options{Tmux: bin, SocketDir: sockets}}
+	f := &fixture{t: t, root: root, cwd: cwd, opts: Options{Tmux: bin, SocketDir: sockets}}
 	t.Cleanup(func() {
 		if f.m != nil {
 			f.m.Close()

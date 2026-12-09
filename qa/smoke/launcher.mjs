@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chromium } from "playwright-core";
-import { binary, chooseOption, findChrome, reporter, startLunar, until, stopTmux } from "./harness.mjs";
+import { binary, chooseOption, findChrome, reporter, startLunar, until, settle, stopTmux } from "./harness.mjs";
 
 const { check, finish } = reporter();
 const step = (name) => console.log(`\n${name}`);
@@ -824,12 +824,15 @@ try {
 
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
-  if (api) {
-    for (const run of (await api("/api/runs").catch(() => ({}))).runs ?? []) await api(`/api/runs/${run.id}/end`, {}).catch(() => {});
-  }
-  await browser?.close();
-  await server?.stop();
-  try { await stopTmux(data); } catch (error) { check("the data root's tmux server stops", false, String(error)); }
+  await settle(check, [
+    ["its runs end", async () => {
+      if (!api) return;
+      for (const run of (await api("/api/runs").catch(() => ({}))).runs ?? []) await api(`/api/runs/${run.id}/end`, {}).catch(() => {});
+    }],
+    ["the browser closes", () => browser?.close()],
+    ["Lunar stops", () => server?.stop()],
+    ["the data root's tmux server stops", () => stopTmux(data)],
+  ]);
   rmSync(work, { recursive: true, force: true });
   finish();
 }

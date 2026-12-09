@@ -8,7 +8,7 @@ make smoke
 ```
 
 The target builds both binaries, installs `playwright-core` (first run only),
-and runs all thirteen browser scripts with at most two child processes at a
+and runs all fourteen scripts (thirteen in a browser) with at most two child processes at a
 time. Each script uses its own temporary data root and browser/server lifecycle.
 For a serial diagnostic run, use:
 
@@ -49,6 +49,12 @@ the board follows within its 5 second interval and keeps what the user is doing.
 `make smoke` also runs `collapse.mjs`, which collapses a project lane with the
 keyboard and checks focus order, layout, counts, and that redraws keep the lane
 closed. Collapsed lanes are remembered by the open page only.
+
+`make smoke` also runs `teardown.mjs`, which needs no browser or Lunar. It
+checks the tmux teardown the scripts share: `stopTmux` ends only the server
+started with `-S` at the data root's socket, even when another server's pane
+names that socket or the server is suspended, within its bound, and `settle`
+still runs it when an earlier teardown step fails.
 
 `make smoke` also runs `overview.mjs`, which seeds real tmux runs through
 `qa/smoke/seed` (needs `go` and `tmux`) and checks the order of the agents, the

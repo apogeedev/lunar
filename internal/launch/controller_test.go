@@ -40,10 +40,14 @@ func newFixture(t *testing.T, scenario string) *fixture {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux is not installed")
 	}
+	// The temporary directories go after the tmux server stops, as their
+	// panes may still write to them: testing removes them in a cleanup
+	// registered when the first is made.
+	root, adapter := t.TempDir(), t.TempDir()
 	// Its teardown stops the fixture's tmux server after the runs have been
 	// ended below, whatever they left in it.
 	sockets := tmuxtest.Dir(t, "ll")
-	f := &fixture{t: t, root: t.TempDir(), sockets: sockets, adapter: &fakeAdapter{dir: t.TempDir()}, ack: time.Minute}
+	f := &fixture{t: t, root: root, sockets: sockets, adapter: &fakeAdapter{dir: adapter}, ack: time.Minute}
 	t.Cleanup(func() {
 		if f.m != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

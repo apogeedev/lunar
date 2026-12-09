@@ -12,7 +12,7 @@ import { delimiter, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
 import { fill, formsOf, isBlank, recorded, wanted, wrongIn } from "./forms.mjs";
-import { chooseOption, findChrome, processesNaming, reporter, startLunar, stopTmux, tmuxSocket, until } from "./harness.mjs";
+import { chooseOption, findChrome, processesNaming, reporter, startLunar, settle, stopTmux, tmuxSocket, until } from "./harness.mjs";
 
 const { check, finish } = reporter();
 const step = (name) => console.log(`\n${name}`);
@@ -788,9 +788,11 @@ try {
   if (focus) console.log(pane(focus));
   if (page && process.env.SMOKE_SHOTS) await page.screenshot({ path: join(process.env.SMOKE_SHOTS, "runtimes-failure.png") }).catch(() => {});
 } finally {
-  await browser?.close();
-  await lunar?.stop();
-  try { await stopTmux(data, join(bin, "tmux")); } catch (error) { check("the data root's tmux server stops", false, String(error)); }
+  await settle(check, [
+    ["the browser closes", () => browser?.close()],
+    ["Lunar stops", () => lunar?.stop()],
+    ["the data root's tmux server stops", () => stopTmux(data, join(bin, "tmux"))],
+  ]);
   model.closeAllConnections();
   model.close();
   await until(() => processesNaming(work).length === 0, 5000);
