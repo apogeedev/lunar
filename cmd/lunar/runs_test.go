@@ -118,7 +118,11 @@ func TestCardHistoryAPI(t *testing.T) {
 		}
 	}
 	sleep := func(runs.Run) (runs.Command, error) { return runs.Command{Argv: []string{"/bin/sleep", "60"}}, nil }
-	spec := runs.Spec{CardID: "c", Cwd: t.TempDir(), Runtime: "fixture"}
+	cwd, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := runs.Spec{CardID: "c", Cwd: cwd, Runtime: "fixture"}
 	parent, err := agents.Start(ctx, spec, "", sleep)
 	if err != nil {
 		t.Fatal(err)

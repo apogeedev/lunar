@@ -2,6 +2,7 @@ package launch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -301,6 +302,45 @@ func TestNativeForkNeverTakesTheSourceSession(t *testing.T) {
 	}
 	if err := f.c.Step(ctx, run.ID); err == nil || len(f.inputs()) != 0 {
 		t.Fatalf("step: %v, written %q", err, f.inputs())
+	}
+}
+
+func TestContinuationRecordsLineage(t *testing.T) {
+	for _, mode := range []runs.StartMode{runs.StartNative, runs.StartHandoff} {
+		t.Run(string(mode), func(t *testing.T) {
+			f := newFixture(t, "")
+			f.forking()
+			source := f.ended()
+			ctx := context.Background()
+			add := func(key string) int64 {
+				t.Helper()
+				e, _, err := f.m.Append(ctx, source.ID, key, "notice", json.RawMessage(`{"text":"late"}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return e.Seq
+			}
+			cutoff := add("final")
+			run, err := f.c.Continue(ctx, f.continuation("k2", source, mode))
+			if err != nil {
+				t.Fatal(err)
+			}
+			add("after")
+
+			want := runs.Lineage{ParentID: source.ID, Kind: runs.ResumeKind(mode), SourceSeq: cutoff}
+			if run.Lineage == nil || *run.Lineage != want {
+				t.Fatalf("lineage %+v, want %+v", run.Lineage, want)
+			}
+			segments, err := f.m.Ancestry(ctx, f.card.ID, run.ID)
+			if err != nil || len(segments) != 1 || segments[0].Run.ID != source.ID || segments[0].Through != cutoff {
+				t.Fatalf("ancestry %+v: %v", segments, err)
+			}
+			history, err := f.m.History(ctx, f.card.ID, "", 0)
+			if err != nil || len(history.Runs) != 2 || history.Runs[0].ID != run.ID ||
+				history.Runs[0].Lineage == nil || *history.Runs[0].Lineage != want || history.Runs[0].ParentRuntime != "fake" {
+				t.Fatalf("history %+v: %v", history, err)
+			}
+		})
 	}
 }
 

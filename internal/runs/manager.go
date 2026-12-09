@@ -108,10 +108,15 @@ func (m *Manager) Start(ctx context.Context, spec Spec, requestKey string, build
 	return m.start(ctx, spec, requestKey, nil, nil, build)
 }
 
-// StartWithKickoff is Start for a run that has a first turn to deliver.
+// StartWithKickoff is Start for a run that has a first turn to deliver, or an
+// Opening. A run with an Opening is reserved as StartContinuation reserves one.
 func (m *Manager) StartWithKickoff(ctx context.Context, spec Spec, requestKey string, kickoff Kickstart,
 	build func(Run) (Command, error)) (Run, error) {
-	return m.start(ctx, spec, requestKey, &kickoff, nil, build)
+	var from *Continuation
+	if o := kickoff.Opening; o != nil {
+		from = &Continuation{ParentID: o.SourceID, Kind: ResumeKind(o.Mode)}
+	}
+	return m.start(ctx, spec, requestKey, &kickoff, from, build)
 }
 
 func (m *Manager) start(ctx context.Context, spec Spec, requestKey string, kickoff *Kickstart,
