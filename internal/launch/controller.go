@@ -86,6 +86,15 @@ type Options struct {
 	// StartTimeout is how long a run may show nothing Lunar recognizes before
 	// the user is told; 30s by default. The run goes on.
 	StartTimeout time.Duration
+	// ContextBudget is the size in bytes of the context document a handoff to
+	// a runtime may carry, before room is kept for the user's first message.
+	// A runtime without an entry has a default.
+	ContextBudget map[string]int
+	// ValidateTarget, if set, is asked whether a handoff's destination runtime
+	// offers the model and effort, from its own catalog, when the handoff is
+	// reserved. An error refuses it as runs.ErrInvalid before anything is
+	// reserved, so that a source's model name is never taken for a target's.
+	ValidateTarget func(ctx context.Context, runtime, model, effort string) error
 }
 
 // Controller drives the runs of one data root. It is safe for concurrent use.
@@ -111,6 +120,8 @@ type Controller struct {
 	failures []error
 	settlers sync.WaitGroup
 	slots    chan struct{}
+	// cache holds normalized ancestors, which never change once ended.
+	cache segCache
 }
 
 // maxSettling is how many ended runs Tick settles at a time.
@@ -293,8 +304,10 @@ type Continuation struct {
 	// Runtime, Model and Effort are the destination of a handoff. A native
 	// continuation takes the source's, and these are ignored.
 	Runtime, Model, Effort string
-	// Context is the earlier conversation a handoff gives the new session. A
-	// handoff without it is refused, rather than start empty.
+	// Context, if set, is the earlier conversation a handoff gives the new
+	// session. Left empty, it is built from the source's branch, as Briefing
+	// shows it; a branch with nothing readable is refused, rather than start
+	// an empty conversation.
 	Context string
 	// Permission, if set, is the permission mode the user was shown.
 	Permission board.PermissionMode
@@ -331,13 +344,19 @@ func (c *Controller) Continue(ctx context.Context, req Continuation) (runs.Run, 
 	if adapter == nil {
 		return runs.Run{}, ErrUnsupported
 	}
+	if req.Mode == runs.StartHandoff && c.opts.ValidateTarget != nil {
+		if err := c.opts.ValidateTarget(ctx, runtime, model, effort); err != nil {
+			return runs.Run{}, fmt.Errorf("%w: %w", err, runs.ErrInvalid)
+		}
+	}
 	opening := runs.Opening{Mode: req.Mode, SourceID: source.ID, SourceSession: source.RuntimeSession}
 	var history string
+	cutoff := int64(-1)
 	if req.Mode == runs.StartNative {
 		if err := c.forkable(ctx, adapter, source); err != nil {
 			return runs.Run{}, err
 		}
-	} else if history, err = clean(req.Context); err != nil {
+	} else if history, cutoff, err = c.handoffContext(ctx, req, source); err != nil {
 		return runs.Run{}, fmt.Errorf("handoff context: %w", err)
 	} else {
 		opening.ContextDigest = contextDigest(history)
@@ -378,7 +397,7 @@ func (c *Controller) Continue(ctx context.Context, req Continuation) (runs.Run, 
 	spec := runs.Spec{CardID: card.ID, Cwd: prepared.Dir, Runtime: runtime, Model: model,
 		Effort: effort, Mode: string(prepared.PermissionMode)}
 	run, err := c.runs.StartWithKickoff(ctx, spec, req.Key,
-		runs.Kickstart{FolderID: from.FolderID, RunID: runID, Opening: &opening}, c.command(ctx, adapter, start))
+		runs.Kickstart{FolderID: from.FolderID, RunID: runID, Opening: &opening}, c.frozen(cutoff, c.command(ctx, adapter, start)))
 	if run.ID == "" && errors.Is(err, runs.ErrConflict) {
 		if first, findErr := c.runs.ByKey(ctx, req.CardID, req.Key); findErr == nil {
 			return first, c.sameContinuation(ctx, first, req)
@@ -388,6 +407,29 @@ func (c *Controller) Continue(ctx context.Context, req Continuation) (runs.Run, 
 		err = c.sameContinuation(ctx, run, req)
 	}
 	return run, err
+}
+
+// handoffContext is the context of a handoff, with the last event of the source
+// it covers, or -1 for context the caller wrote.
+func (c *Controller) handoffContext(ctx context.Context, req Continuation, source runs.Run) (string, int64, error) {
+	if req.Context != "" {
+		text, err := clean(req.Context)
+		return text, -1, err
+	}
+	b, err := c.Briefing(ctx, req.CardID, source.ID, req.Runtime)
+	return b.Text, b.SourceSeq, err
+}
+
+// frozen refuses to start a session whose context was built from a source that
+// has gained events since, so that the context and the lineage the run is
+// reserved with always cover the same record. Nothing is spawned then.
+func (c *Controller) frozen(cutoff int64, build func(runs.Run) (runs.Command, error)) func(runs.Run) (runs.Command, error) {
+	return func(run runs.Run) (runs.Command, error) {
+		if cutoff >= 0 && run.Lineage != nil && run.Lineage.SourceSeq != cutoff {
+			return runs.Command{}, fmt.Errorf("the source conversation changed while the context was built: %w", runs.ErrConflict)
+		}
+		return build(run)
+	}
 }
 
 // forkable checks that the source's own session can be forked. The session is
@@ -419,7 +461,7 @@ func (c *Controller) sameContinuation(ctx context.Context, run runs.Run, req Con
 	}
 	if opening == nil || opening.Mode != req.Mode || opening.SourceID != req.SourceID ||
 		req.Mode == runs.StartHandoff && (run.Runtime != req.Runtime || run.Model != req.Model || run.Effort != req.Effort ||
-			opening.ContextDigest != contextDigest(req.Context)) {
+			req.Context != "" && opening.ContextDigest != contextDigest(req.Context)) {
 		return fmt.Errorf("request key reused with other selections: %w", runs.ErrConflict)
 	}
 	return nil
