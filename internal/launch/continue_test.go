@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -442,5 +443,54 @@ func TestContinuationFolderReplacedWhileBuilding(t *testing.T) {
 	}
 	if _, err := f.m.Terminal(context.Background(), run.ID); err == nil {
 		t.Fatal("a runtime was started")
+	}
+}
+
+// The provider exits while the continuation's folder-trust dialog is up: the
+// run ends without a model turn, its context stays undelivered, the source is
+// unchanged, and the card is free for another continuation.
+func TestContinuationProviderExitsDuringTrust(t *testing.T) {
+	f := newFixture(t, "")
+	source := f.ended()
+	before := f.eventCount(source.ID)
+	ctx := context.Background()
+	f.write("scenario", "trust")
+	run, err := f.c.Continue(ctx, f.continuation("k2", source, runs.StartHandoff))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := f.until(run.ID, "trust", func(v View) bool { return v.Trust != nil })
+	if v.Run.Pane.PanePID == 0 {
+		t.Fatalf("no pane process: %+v", v.Run.Pane)
+	}
+	if err := syscall.Kill(v.Run.Pane.PanePID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	v = f.until(run.ID, "the end", func(v View) bool { return v.Run.State == runs.Ended })
+	if got := f.inputs(); len(got) != 0 {
+		t.Fatalf("written to the pane: %q", got)
+	}
+	if v.Queue != nil || v.Opening == nil || !v.Opening.ContextPending {
+		t.Fatalf("queue %+v, opening %+v", v.Queue, v.Opening)
+	}
+	events, err := f.m.Events(ctx, run.ID, runs.Page{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only a notice that says why it stopped: no message from either side.
+	if len(events) != 1 || events[0].Kind != "notice" || !strings.Contains(string(events[0].Payload), "stopped before it was ready") {
+		t.Fatalf("events of the ended continuation: %+v", events)
+	}
+	if f.eventCount(source.ID) != before {
+		t.Fatal("the source transcript changed")
+	}
+	f.write("scenario", "")
+	again, err := f.c.Continue(ctx, f.continuation("k3", source, runs.StartHandoff))
+	if err != nil || again.ID == run.ID {
+		t.Fatalf("the card was not freed: %q, %v", again.ID, err)
+	}
+	f.ready(again.ID)
+	if live, err := f.m.Live(ctx); err != nil || len(live) != 1 || live[0].ID != again.ID {
+		t.Fatalf("live runs %+v, %v", live, err)
 	}
 }

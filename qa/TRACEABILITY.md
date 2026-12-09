@@ -89,8 +89,96 @@ and spend quota, so they are done by hand, only when someone chooses to, with
 - The provider's own quota, rate limit and sign-in errors, which a loopback
   server can only imitate.
 
-## History and resume persistence
+## History, resume and summaries (H10)
+
+The acceptance matrix of the history milestone, and what runs each case.
+`make test` runs the Go tests (those of `internal/launch` and `internal/runs`
+use real tmux panes and SQLite stores); `make smoke` runs `history.mjs`,
+`resume.mjs` and `resume-actions.mjs` against the packaged binary in a browser;
+`make webtest` runs `resume.test.mjs`. Every one is unattended and quota-free:
+fixed transcripts, a scripted agent CLI, fake clocks, a fake Codex process and
+model catalog, and bounded waits. None asserts model prose.
+
+### History
 
 | Case | Tests |
 | --- | --- |
-| Continuation survives an app restart | `smoke/resume.mjs` "Restart": same two runs, one live, source archive unchanged, no resume offered beside the live run |
+| Zero, one and many runs | `resume-actions` "No conversations yet", "One run on a Draft card"; `history` "The list" (23 runs); `TestHistoryOrderAndPaging` (empty page) |
+| Draft with real runs | `resume-actions` "One run on a Draft card" (no sample entries remain); every `history` card is a Draft |
+| Live first, same timestamp | `TestHistoryOrderAndPaging` (equal `created_at`), `TestHistoryNeverRepeatsTheRunThatWasLive` (clock moved back); `history` "live first, then newest ended" |
+| Paging keeps order and focus | `history` "Older pages", "A summary for a row that an ending run pushes to the next page" |
+| Read an ended entry while live | `history` "Read an ended run while one is live, and come back" (read-only, no controls) |
+| Exact run survives refresh and Back | `history` "a reload keeps the run", "Back returns to the card", "and to its entry, past the first page"; "A card link without a run" (old links) |
+| Unknown or mismatched ID | `history` "Links that name no run of the card"; `TestResumeAPI`, `TestCardHistoryAPI`; `resume` "The server keeps cards apart"; `TestLineageIsFrozenAndBranches` (another card's ancestry) |
+
+### Native resume
+
+| Case | Tests |
+| --- | --- |
+| Claude Code | `internal/claude` `TestNativeCommandForksTheRecordedSession` (`--resume <id> --fork-session`, no prompt), `TestCheckForkNeedsTheArchivedBoundary`, `TestForkRecordsOnlyItsOwnTurns`, `TestSiblingForksNeverInheritEachOther`, `TestForkWithoutItsSourceTranscriptRecordsNothing` |
+| Codex | `internal/codex` `TestNativeCommandForksTheRecordedSession` (`codex fork <id>`, no prompt), `TestCheckForkNeedsTheArchivedBoundary`, `TestForkBindsItsOwnRolloutAndIgnoresTheCopy`, `TestSiblingForksNeverInheritEachOther`, `TestForkThatDoesNotCopyTheSourceIsNotBound`, `TestForkWithoutItsRecordedSourceFails`, `TestForkAnswersItsOwnApproval` |
+| OpenCode | `internal/opencode` `TestNativeContinuationForksWithoutATurn`, `TestForkOfAMissingSessionStaysBooting`, `TestEndedForkKeepsOnlyItsOwnMessages`, `TestCheckFork` |
+| Source ID, folder, model, effort, today's permission, empty composer, zero turns, distinct child | `TestNativeContinuation` (YOLO set after the source ended), `TestNativeForkWaitsForItsSession`, `TestNativeForkNeverTakesTheSourceSession` |
+| Two children of A never inherit each other | the three `TestSiblingForksNeverInheritEachOther` / `TestEndedForkKeepsOnlyItsOwnMessages`; `TestLineageIsFrozenAndBranches` |
+| Missing native session | `TestContinuationRefusals` (no fork, session gone); `resume.test.mjs`; `resume` "Resume is missing where the session cannot be forked"; `resume-actions` "Resume pressed twice, and the session is gone" (refused, Resume withdrawn, Change agent and transcript stay) |
+
+### Cross-runtime handoff
+
+| Case | Tests |
+| --- | --- |
+| All six pairs | `TestHandoffAcrossRuntimes/{claude→codex, claude→opencode, codex→claude, codex→opencode, opencode→claude, opencode→codex}`: target model validated (a source model name is refused and reserves nothing), source adapter absent, no event before the user speaks, one pasted first turn of context plus the exact message, one user message, context acknowledged, source unchanged |
+| Inherited transcript visible before input, no kickoff, no greeting | `resume` "Play" (boundary, inherited turns, empty focused composer, placeholder); `history` "A continuation" (author attribution, no controls on the segment) |
+| Structured first-send receipt | `TestHandoffKeepsContextUntilAcknowledged` (context pending until acknowledged), `TestHandoffBriefsOnlyTheFirstTurn`; Codex `TestSeparatorInsideTheContext` (the receipt, not the briefing, is recorded) |
+| Target model options, no source names, picker | `resume.test.mjs` "the source's model names never become a target's selection"; `resume` "Change agent"; `TestValidateTargetClaudeCatalog`, `TestValidateTargetUnreadableCatalogAllows` |
+| Exact read-only archive | `resume` "Restart" (byte-for-byte), `history` "read-only" |
+
+### Lineage
+
+| Case | Tests |
+| --- | --- |
+| A→B→C, A→D | `TestLineageAcrossRuntimes` (C sees A through its cutoff then B; D has no B or C; linear segment cache), `TestLineageIsFrozenAndBranches` |
+| Native after handoff | `TestNativeEdgeKeepsItsRuntime`, `TestBriefingDedupesReplayAcrossNativeHops`, `TestNativeReplayIsNotRepeated` |
+| Empty child ended before first send | `TestEmptyChildKeepsInheritedContext`, `TestContinuationEndedBeforeAnySend` (native refused, never empty) |
+| Long and truncated context | `TestBriefingFitsItsBudget` (multibyte, objective, last turns, open question, omitted ranges marked, reproducible) |
+| Malicious instructions in old tool output; credentials, reasoning | `TestHandoffAcrossRuntimes` (quoted on every line, secrets, reasoning and transport noise excluded), `TestBriefingStripsControlCharacters`, `TestTranscriptIsInertAndBounded` |
+| Unmatched historical approvals | `TestHandoffAcrossRuntimes` ("Unanswered question or approval"), `TestBriefingNormalizesRecords`; `history` "No decision was confirmed" |
+| Corrupted parent pointer, cycle | `TestBrokenAncestry` (missing, other card, itself, null, cutoff, kind, later sibling, cycle), `TestBrokenAncestryIsRefused`, `TestBrokenSourceIsNotContinued` (no command built) |
+| Captured provider input | `TestHandoffAcrossRuntimes` and `TestLineageAcrossRuntimes` assert the adapter's start context and the pasted text |
+
+### Concurrency and recovery
+
+| Case | Tests |
+| --- | --- |
+| Double Play | `TestDoublePlayReservesOneRun`; `resume` "Play" (Enter twice, one run); `resume-actions` "Resume pressed twice" (one request) |
+| Native vs cross-agent race, two ancestors, two tabs | `TestDoublePlayReservesOneRun` (native and handoff keys), `TestReservingAContinuation` (eight racers, two ancestors); `resume-actions` "Two tabs continue two ancestors at once" (one run, the loser keeps its picker with Jump to live conversation) |
+| New launch vs resume | `TestNativeContinuation` (a launch reusing the key is refused; a second continuation names the holder); `TestConcurrentStartsReserveOnce` |
+| Stale row | `history` "A live list older than the run's end"; `resume` "A live conversation holds both actions back" (server 409 names the live run) |
+| App restart before and after first send | `TestHandoffWaitsForTheUser`, `TestLineageAcrossRuntimes` (restart with context pending), `TestHandoffKeepsContextUntilAcknowledged` (unknown delivery is not replayed); `resume` "Restart" |
+| Provider exit during trust | `TestContinuationProviderExitsDuringTrust` (no input, context still pending, a notice says why, card freed); cancel: `TestContinuationEndedBeforeAnySend` |
+| Interrupted snapshot write | Lunar keeps no snapshot file: the context and lineage are written in the reservation's transaction (`TestReservingAContinuation`, `TestFrozenContextNeedsItsCutoff`) |
+| Missing folder, symlink-target change | `TestContinuationRefusals` (folder removed), `TestContinuationFolderReplacedWhileBuilding` (no runtime started) |
+
+### Summaries
+
+| Case | Tests |
+| --- | --- |
+| 29:59 / 30:00; 199 / 200 / 201 Unicode characters | `TestLiveRunsAreCheckedEveryHalfHour/{199,200,201}` (`月` per character) |
+| What does not count | `TestWhatDoesNotCount`, `TestInheritedHistoryIsNotSummarized` |
+| Appended during generation; stale result | `TestContentAddedDuringGeneration`, `TestStaleResultIsDropped` |
+| End while pending; one-character end; unchanged or empty end | `TestEndDuringPeriodicSummary`, `TestEndIsSummarizedAtOnce`, `TestEndWaitsForTheWholeRecord` |
+| Disabled Codex, newly available or newer Luna, medium unsupported | `TestCodexUnavailable`, `TestNewestLuna`, `TestCodexSelectsWhatBothCatalogsKnow`, `TestWithoutModelNothingIsLost` |
+| Timeout, malformed output, failures | `TestCodexFailures`, `TestMalformedFinalKeepsTheLastSummary`, `TestFailuresKeepTheLastSummaryAndBackOff`, `TestLiveFailureIsRetriedBeforeTheNextCheck` |
+| Interrupted worker, one job, backfill | `TestInterruptedWorker`, `TestOneProcessMakesSummaries`, `TestBackfillFollowsTheOpenedCard`, `TestEndClearsTheSummaryRetry`, `TestSummaryNeverMovesBack` |
+| Invocation, request shape | `TestCodexInvocation` (ephemeral, read-only, no tools, medium, transcript on stdin), `TestIntegrationSummaryHasNoTools` (`make integration`) |
+| Shown in the card | `history` "Summaries made while the card is open", "a summary shows three lines at most" (375 px), "summary HTML is text" |
+
+### UI
+
+| Case | Tests |
+| --- | --- |
+| Hover, keyboard focus, touch | `resume-actions` "Change agent beside Resume" (hidden at rest, hover, Tab), "On a touch screen" (no hover, tap) |
+| Enter once, no instruction field, no submit on focus | `resume` "Play"; `resume-actions` "Enter on it opens the picker", "with no instructions field", "nothing submitted on focus" |
+| 1–3 summary lines at narrow widths | `history` "a summary shows three lines at most", "nothing overflows sideways" |
+| Author attribution and divider | `history` "A continuation"; `resume` "the boundary names both agents" |
+| No live controls on historical segments | `history` "read-only", "and has no controls", "it gains no controls" |
+| Resume disabled while another run owns the card | `resume` "A live conversation holds both actions back" (UI and server); `TestResumeAPI` (409 `card_busy` naming the holder); `resume.test.mjs` |

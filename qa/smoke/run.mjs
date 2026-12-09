@@ -9,6 +9,7 @@ export const scripts = [
   "overview.mjs", "settings.mjs", "folders.mjs", "live.mjs",
   "conversation.mjs", "composer.mjs", "decisions.mjs", "onboarding.mjs",
   "launcher.mjs", "teardown.mjs", "history.mjs", "resume.mjs",
+  "resume-actions.mjs",
 ];
 
 export function smokeJobs(value = process.env.SMOKE_JOBS ?? "2") {

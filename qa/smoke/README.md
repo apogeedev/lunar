@@ -8,7 +8,7 @@ make smoke
 ```
 
 The target builds both binaries, installs `playwright-core` (first run only),
-and runs all fifteen scripts (fourteen in a browser) with at most two child processes at a
+and runs all seventeen scripts (sixteen in a browser) with at most two child processes at a
 time. Each script uses its own temporary data root and browser/server lifecycle.
 For a serial diagnostic run, use:
 
@@ -159,6 +159,15 @@ because a temporary HOME does not move the login keychain. Run there with
 `LUNAR_ISOLATED_CREDENTIAL_STORE=1`. Without it those checks fail instead of
 being skipped. Never set it in an account that holds real credentials. Linux
 needs no setting.
+
+`make smoke` also runs `history.mjs` (a card's conversation list, run links,
+Back, refusal of another card's run), `resume.mjs` (Change agent, the
+continuation picker, Play, restart) and `resume-actions.mjs` (empty and one-run
+Draft cards, Change agent revealed beside Resume by hover, keyboard focus and
+touch, Resume pressed twice for a session that is gone, and two tabs playing
+continuations of different ancestors at once). They use `bin/lunar-fixture`
+and seeded runs; none can fork a provider session, so a Resume that succeeds is
+covered by the Go tests of `internal/launch` and the adapters.
 
 `make smoke` includes `conversation.mjs`, which needs `go` and `tmux`: it seeds
 real tmux runs with scripted events through `qa/smoke/seed`, as nothing here
