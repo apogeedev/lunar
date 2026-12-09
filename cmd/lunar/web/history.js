@@ -63,13 +63,11 @@ export function cardConversations(card, first, open) {
     empty, list, failed, more);
   const listed = new Map(); // run id -> its entry
   const shown = new Map(); // run id -> the run as that entry shows it
-  const pages = []; // what each page read so far was asked for with
   let next = "";
   let reading = null;
 
   function add(page) {
     const added = [];
-    pages.push(next);
     for (const run of page.runs) {
       if (listed.has(run.id)) continue;
       const item = entry(card, run, open);
@@ -135,13 +133,25 @@ export function cardConversations(card, first, open) {
     if (focused) item.querySelector("a").focus({ preventScroll: true });
   }
 
-  // Follows the listed runs for as long as the details are open.
+  // Follows the listed runs for as long as the details are open. Pages move as
+  // runs start and end, so each round reads from the first page and follows the
+  // cursors it is given now until every listed run has been seen again.
   async function follow() {
     if (!node.isConnected) return;
     try {
       if (!document.hidden) {
-        for (const before of [...pages]) {
-          for (const run of (await loadHistory(card, before)).runs) update(run);
+        const unseen = new Set(listed.keys());
+        const asked = new Set();
+        let before = "";
+        while (unseen.size && !asked.has(before)) {
+          asked.add(before);
+          const page = await loadHistory(card, before);
+          for (const run of page.runs) {
+            unseen.delete(run.id);
+            update(run);
+          }
+          before = page.next ?? "";
+          if (!before) break;
         }
       }
     } catch (error) {

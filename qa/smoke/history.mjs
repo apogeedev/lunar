@@ -230,6 +230,22 @@ try {
   seed("end", live);
   await page.goto(`${server.url}/#conversation=${other}`);
   check("or else the latest", await shows("Another card's secret"));
+
+  step("A summary for a row that an ending run pushes to the next page");
+  const later = start(card);
+  append(later, [say("l", "Turn of a later run")]);
+  await page.goto(server.url);
+  await page.locator(`.card-open[data-id="${card}"]`).click();
+  await dialog.waitFor();
+  const boundary = (await ids()).at(-1);
+  await more.press("Enter");
+  await until(async () => !(await more.isVisible()));
+  await link(boundary).focus();
+  seed("end", later);
+  seed("summary", boundary, "Summarized past the page boundary");
+  const row = dialog.locator(`li[data-run="${boundary}"]`);
+  check("it still appears", await until(async () => (await row.textContent()).includes("↳Summarized past the page boundary")));
+  check("and the same link keeps focus", await focused(link(boundary)));
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await browser?.close();

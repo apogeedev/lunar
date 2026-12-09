@@ -442,13 +442,15 @@ func clean(text string) (string, error) {
 // a code fence or emphasis. Such an answer did not follow the prompt, so what it
 // says is not trusted either.
 func wrapped(line string) bool {
-	for _, start := range []string{"#", ">", "|", "`", "[", "{", "<", `"`, "**", "__"} {
+	// A bullet "* " is already gone, so a leading * or _ opens emphasis.
+	for _, start := range []string{"#", ">", "|", "`", "[", "{", "<", `"`, "*", "_"} {
 		if strings.HasPrefix(line, start) {
 			return true
 		}
 	}
-	for _, end := range []string{"`", "]", "}", ">", "|", "**", "__"} {
-		if strings.HasSuffix(line, end) {
+	// Emphasis may close before or after the sentence's last stop.
+	for _, end := range []string{"`", "]", "}", ">", "|", "*", "_"} {
+		if strings.HasSuffix(line, end) || strings.HasSuffix(strings.TrimRight(line, ".!?"), end) {
 			return true
 		}
 	}

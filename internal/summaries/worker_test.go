@@ -563,6 +563,7 @@ func TestFailuresKeepTheLastSummaryAndBackOff(t *testing.T) {
 // A malformed final answer neither replaces a good summary nor finishes it.
 func TestMalformedFinalKeepsTheLastSummary(t *testing.T) {
 	for _, bad := range []string{`["Work completed."]`, `{"summary":"Work completed."}`, "**Work completed.**",
+		"*Work completed.*", "_Work completed._", "*Work completed*.", "_Work completed_.", "- *Work completed.*",
 		strings.TrimSpace(strings.Repeat("Work completed ", 15)) + "."} {
 		t.Run(bad, func(t *testing.T) {
 			b := newBench(t)
@@ -753,6 +754,12 @@ func TestClean(t *testing.T) {
 		`"Work completed."`:                   "",
 		"<summary>Done.</summary>":            "",
 		"**Done.**":                           "",
+		"*Done.*":                             "",
+		"_Done._":                             "",
+		"*Done*.":                             "",
+		"- _Done_!":                           "",
+		"Renamed my_var in config_test.go.":   "Renamed my_var in config_test.go.",
+		"* Done.":                             "Done.",
 		"> Done.":                             "",
 		"| Done. |":                           "",
 		"Done.\n```":                          "",
