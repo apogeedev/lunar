@@ -1,5 +1,5 @@
 // Package launch is the controller every runtime shares: it starts a card's
-// run, waits at folder trust, delivers the kickoff and follow-ups, and carries
+// run, fresh or continuing another, waits at folder trust, delivers the kickoff and follow-ups, and carries
 // interrupts, decisions and the end of a run to a runtime Adapter.
 //
 // It never changes a card.
@@ -106,9 +106,16 @@ type Observation struct {
 // Start is what an adapter builds a run's process from.
 type Start struct {
 	Run runs.Run
+	// Mode says what the session begins from. Only a fresh run is ever given a
+	// turn by Lunar; in the other modes the command must pass no prompt.
+	Mode runs.StartMode
 	// System is Lunar's card context, kept apart from the user's message. It
-	// ends with RunMark, which no other run's does.
+	// ends with RunMark, which no other run's does. A handoff's also holds the
+	// earlier conversation.
 	System string
+	// Source is, in the native mode only, the ended run whose RuntimeSession is
+	// to be forked.
+	Source *runs.Run
 }
 
 // Answer is a decision on an outstanding request. Which fields apply depends on
@@ -122,6 +129,18 @@ type Answer struct {
 type Reply struct {
 	Selected []string `json:"selected"`
 	Text     string   `json:"text,omitempty"`
+}
+
+// Forker is an Adapter that can start a run on a fork of an ended run's native
+// session. Without it a runtime has no native continuation.
+//
+// Its Command, given the native mode, forks Source's RuntimeSession, never
+// resuming it in place, and Observe reports the fork's own ID as RuntimeSession,
+// without the records copied from the source.
+type Forker interface {
+	// CheckFork reports as ErrNativeUnavailable a source whose session is gone,
+	// or no longer ends where Lunar's record of it does. It starts nothing.
+	CheckFork(ctx context.Context, source runs.Run) error
 }
 
 // Checker is implemented by an adapter whose record of a result does not by
@@ -142,8 +161,9 @@ type Adapter interface {
 	// Command builds the process to run; it resolves the installed binary and
 	// applies the run's model, effort and permission mode.
 	Command(ctx context.Context, s Start) (runs.Command, error)
-	// FirstTurn is the text to submit first. A runtime that takes System at
-	// startup returns prompt; another puts both in the turn.
+	// FirstTurn is the text to submit first, in the fresh and handoff modes. A
+	// runtime that takes System at startup returns prompt; another puts both in
+	// the turn.
 	FirstTurn(system, prompt string) string
 	// Observe reads the frame and whatever the runtime recorded since cursor.
 	// It never decides anything for the user: it is also how a run is read

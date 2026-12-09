@@ -65,7 +65,42 @@ CREATE TABLE IF NOT EXISTS sent_answers(
 	answer TEXT NOT NULL,
 	sent_at INTEGER NOT NULL,
 	PRIMARY KEY(run_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS openings(
+	run_id TEXT PRIMARY KEY REFERENCES runs(id),
+	mode TEXT NOT NULL,
+	source_run_id TEXT NOT NULL,
+	source_session TEXT NOT NULL,
+	system TEXT NOT NULL
 )`
+
+// StartMode says what a run's session begins from.
+type StartMode string
+
+const (
+	// StartFresh is a new session whose first turn is the kickoff.
+	StartFresh StartMode = "fresh"
+	// StartNative is a fork of an ended run's own runtime session.
+	StartNative StartMode = "native"
+	// StartHandoff is a new session that is given an ended run's context.
+	StartHandoff StartMode = "handoff"
+)
+
+// Opening is how a run that continues another was started. Such a run has no
+// kickoff: its composer stays empty until the user sends something.
+type Opening struct {
+	Mode     StartMode `json:"mode"`
+	SourceID string    `json:"sourceRunId"`
+	// SourceSession is the runtime session of the source, which a native fork
+	// must not take for its own.
+	SourceSession string `json:"-"`
+	// System is the context the run was started with, kept because a runtime may
+	// only be given it along with the first message.
+	System string `json:"-"`
+	// ContextPending means a handoff's context has not yet been acknowledged
+	// along with any message.
+	ContextPending bool `json:"contextPending"`
+}
 
 // Slot names the one input of its kind a run can hold.
 type Slot string
@@ -124,13 +159,23 @@ type Kickstart struct {
 	// RunID, from NewRunID, is the ID the run is to have, so that Input.Wire can
 	// name it. Empty leaves the choice to the store.
 	RunID string
+	// Opening, if set, starts the run with an empty composer instead: Input is
+	// not used.
+	Opening *Opening
 }
 
-// record stores a run's kickoff. Its id is the slot's name, which no follow-up
+// record stores a run's kickoff, or its opening. The kickoff's id is the slot's name, which no follow-up
 // can take, so an id names one input of a run.
 func (k Kickstart) record(ctx context.Context, tx *sql.Tx, runID string) error {
 	if _, err := tx.ExecContext(ctx, `INSERT INTO interactions (run_id, folder_id) VALUES (?, ?)`, runID, k.FolderID); err != nil {
 		return fmt.Errorf("record kickoff: %w", err)
+	}
+	if o := k.Opening; o != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO openings (run_id, mode, source_run_id, source_session, system)
+			VALUES (?, ?, ?, ?, ?)`, runID, o.Mode, o.SourceID, o.SourceSession, o.System); err != nil {
+			return fmt.Errorf("record opening: %w", err)
+		}
+		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO inputs (run_id, slot, id, text, wire, state) VALUES (?, ?, ?, ?, ?, ?)`,
 		runID, Kickoff, Kickoff, k.Input.Text, k.Input.Wire, Queued); err != nil {
@@ -140,7 +185,7 @@ func (k Kickstart) record(ctx context.Context, tx *sql.Tx, runID string) error {
 }
 
 // Interaction returns a run's controller state, or ErrNotFound for a run that
-// was started without a kickoff.
+// was started with neither a kickoff nor an opening.
 func (m *Manager) Interaction(ctx context.Context, runID string) (Interaction, error) {
 	var i Interaction
 	err := m.store.db.QueryRowContext(ctx, `SELECT folder_id, cursor, accepted_seq, closed FROM interactions WHERE run_id = ?`, runID).
@@ -149,6 +194,29 @@ func (m *Manager) Interaction(ctx context.Context, runID string) (Interaction, e
 		return i, ErrNotFound
 	}
 	return i, err
+}
+
+// Opening returns how a continuation was started, or nil for any other run.
+func (m *Manager) Opening(ctx context.Context, runID string) (*Opening, error) {
+	var o Opening
+	err := m.store.db.QueryRowContext(ctx, `SELECT mode, source_run_id, source_session, system,
+		mode = ?2 AND NOT EXISTS(SELECT 1 FROM sends WHERE run_id = ?1 AND ack_seq IS NOT NULL)
+		FROM openings WHERE run_id = ?1`, runID, StartHandoff).
+		Scan(&o.Mode, &o.SourceID, &o.SourceSession, &o.System, &o.ContextPending)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read opening: %w", err)
+	}
+	return &o, nil
+}
+
+// SetWire sets what is to be written for a queued input, before it is claimed.
+func (m *Manager) SetWire(ctx context.Context, runID, id, wire string) error {
+	_, err := m.store.change(ctx, `UPDATE inputs SET wire = ? WHERE run_id = ? AND id = ? AND state = ?`,
+		wire, runID, id, Queued)
+	return err
 }
 
 // SetCursor records how far the runtime's record has been read.
@@ -407,14 +475,14 @@ func (m *Manager) Accept(ctx context.Context, runID, wire string, seq int64, tri
 		return fmt.Errorf("accept input: %w", err)
 	}
 	if trimmed && wire != received {
-		written := wire
-		// A kickoff's wire also carries Lunar's context, which the user did not
-		// write.
-		if id == string(Kickoff) {
-			if err := tx.QueryRowContext(ctx, `SELECT text FROM inputs WHERE run_id = ? AND slot = ?`,
-				runID, Kickoff).Scan(&written); err != nil {
-				return fmt.Errorf("accept input: %w", err)
-			}
+		// The wire of a first message may also carry Lunar's context, which the
+		// user did not write. Their own text is the kickoff's, or what was
+		// queued under this id, even if the slot has since been reused.
+		var written string
+		if err := tx.QueryRowContext(ctx, `SELECT text FROM queued_ids WHERE run_id = ?1 AND id = ?2
+			UNION ALL SELECT text FROM inputs WHERE run_id = ?1 AND id = ?2 AND slot = ?3 LIMIT 1`,
+			runID, id, Kickoff).Scan(&written); err != nil {
+			return fmt.Errorf("accept input: %w", err)
 		}
 		if err := noteTrimmed(ctx, tx, runID, written, seq); err != nil {
 			return fmt.Errorf("accept input: %w", err)

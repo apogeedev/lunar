@@ -183,10 +183,12 @@ type fakeAdapter struct {
 	ended     int
 	responses int
 	driven    int
+	starts    []Start
 }
 
 func (a *fakeAdapter) Command(_ context.Context, s Start) (runs.Command, error) {
 	a.pause("command")
+	a.starts = append(a.starts, s)
 	self, err := os.Executable()
 	if a.fail != nil {
 		err = a.fail
@@ -217,7 +219,7 @@ func (a *fakeAdapter) FirstTurn(system, prompt string) string {
 
 func (a *fakeAdapter) Observe(_ context.Context, _ runs.Run, frame, cursor string) (Observation, error) {
 	a.pause("observe")
-	seen := Observation{Phase: Booting, Cursor: cursor}
+	seen := Observation{Phase: Booting, Cursor: cursor, RuntimeSession: read(filepath.Join(a.dir, "session"))}
 	switch first, _, _ := strings.Cut(frame, "\n"); {
 	case strings.Contains(frame, "Trust this folder?"):
 		seen.Phase = Selector

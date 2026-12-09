@@ -1,0 +1,287 @@
+package launch
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"lunar/internal/board"
+	"lunar/internal/runs"
+)
+
+// forkingAdapter is a fakeAdapter with native continuation.
+type forkingAdapter struct {
+	*fakeAdapter
+	gone *bool
+}
+
+func (a forkingAdapter) CheckFork(context.Context, runs.Run) error {
+	if *a.gone {
+		return ErrNativeUnavailable
+	}
+	return nil
+}
+
+// forking gives the fixture's runtime native continuation, until its next
+// restart. The returned flag takes the source session away.
+func (f *fixture) forking() *bool {
+	gone := new(bool)
+	f.c.opts.Adapters["fake"] = forkingAdapter{f.adapter, gone}
+	return gone
+}
+
+// ended is a run that had its kickoff delivered in session "parent" and ended.
+func (f *fixture) ended() runs.Run {
+	f.t.Helper()
+	f.write("session", "parent")
+	run := f.launch()
+	f.until(run.ID, "the kickoff", func(v View) bool { return v.Kickoff.State == runs.Delivered })
+	if _, err := f.c.End(context.Background(), run.ID); err != nil {
+		f.t.Fatal(err)
+	}
+	run, err := f.m.Run(context.Background(), run.ID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	// The next run starts with a record and an input log of its own.
+	for _, name := range []string{"record", "input", "session"} {
+		os.Remove(filepath.Join(f.adapter.dir, name))
+	}
+	return run
+}
+
+func (f *fixture) continuation(key string, source runs.Run, mode runs.StartMode) Continuation {
+	c := Continuation{Key: key, CardID: f.card.ID, SourceID: source.ID, Mode: mode}
+	if mode == runs.StartHandoff {
+		c.Runtime, c.Model, c.Effort, c.Context = "fake", "other", "high", "Earlier: the user asked to look."
+	}
+	return c
+}
+
+func (f *fixture) ready(id string) View {
+	f.t.Helper()
+	v := f.until(id, "readiness", func(v View) bool { return v.Run.State == runs.Ready })
+	// A ready composer is left alone.
+	for range 3 {
+		if err := f.c.Step(context.Background(), id); err != nil {
+			f.t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := f.inputs(); len(got) != 0 && !strings.HasPrefix(f.read("scenario"), "trust") {
+		f.t.Fatalf("something was written before the user spoke: %q", got)
+	}
+	return v
+}
+
+func (f *fixture) read(name string) string { return read(filepath.Join(f.adapter.dir, name)) }
+
+func (f *fixture) send(id, input, text string) {
+	f.t.Helper()
+	if err := f.c.Send(context.Background(), id, Input{ID: input, Text: text}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fixture) delivered(id string) {
+	f.t.Helper()
+	f.until(id, "delivery", func(v View) bool { return v.Queue != nil && v.Queue.State == runs.Delivered })
+}
+
+func TestHandoffWaitsForTheUser(t *testing.T) {
+	f := newFixture(t, "")
+	source := f.ended()
+	ctx := context.Background()
+	run, err := f.c.Continue(ctx, f.continuation("k2", source, runs.StartHandoff))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.ID == source.ID || run.Cwd != source.Cwd || run.Model != "other" || run.Effort != "high" {
+		t.Fatalf("run %+v", run)
+	}
+	start := f.adapter.starts[len(f.adapter.starts)-1]
+	if start.Mode != runs.StartHandoff || start.Source != nil || !strings.Contains(start.System, "Earlier: the user asked") ||
+		!strings.HasSuffix(start.System, "\n"+RunMark(run.ID)) {
+		t.Fatalf("start %+v", start)
+	}
+	f.ready(run.ID)
+
+	// The empty composer and the context still to be sent survive a restart.
+	f.restart()
+	v := f.ready(run.ID)
+	if v.Kickoff != nil || v.Queue != nil || v.Opening == nil || !v.Opening.ContextPending ||
+		v.Opening.Mode != runs.StartHandoff || v.Opening.SourceID != source.ID {
+		t.Fatalf("view %+v opening %+v", v, v.Opening)
+	}
+
+	f.send(run.ID, "m1", "where were we?")
+	f.delivered(run.ID)
+	want := start.System + "\n\nwhere were we?"
+	if got := f.pastes(); len(got) != 1 || got[0] != want {
+		t.Fatalf("pasted %q", got)
+	}
+	if v := f.view(run.ID); v.Queue.Text != "where were we?" || v.Opening.ContextPending {
+		t.Fatalf("after the first send: %+v %+v", v.Queue, v.Opening)
+	}
+	f.restart()
+	f.write("record", f.read("record")+`{"key":"idle","kind":"status","payload":{"state":"idle"}}`+"\n")
+	f.send(run.ID, "m2", "go on")
+	f.delivered(run.ID)
+	if got := f.pastes(); len(got) != 2 || got[1] != "go on" {
+		t.Fatalf("pasted %q", got)
+	}
+}
+
+func TestHandoffKeepsContextUntilAcknowledged(t *testing.T) {
+	f := newFixture(t, "")
+	source := f.ended()
+	f.write("scenario", "noack")
+	f.ack = time.Millisecond
+	f.restart()
+	ctx := context.Background()
+	run, err := f.c.Continue(ctx, f.continuation("k2", source, runs.StartHandoff))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ready(run.ID)
+	f.send(run.ID, "m1", "hello")
+	f.until(run.ID, "an unknown delivery", func(v View) bool { return v.Queue.State == runs.Unknown })
+	f.restart()
+	if err := f.c.Step(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if v := f.view(run.ID); !v.Opening.ContextPending || v.Queue.State != runs.Unknown || len(f.pastes()) != 1 {
+		t.Fatalf("view %+v, pasted %q", v, f.pastes())
+	}
+}
+
+func TestContinuationEndedBeforeAnySend(t *testing.T) {
+	f := newFixture(t, "")
+	source := f.ended()
+	ctx := context.Background()
+	f.write("scenario", "trust")
+	run, err := f.c.Continue(ctx, f.continuation("k2", source, runs.StartHandoff))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := f.until(run.ID, "trust", func(v View) bool { return v.Trust != nil })
+	if _, err := f.c.CancelLaunch(ctx, run.ID, v.Trust.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.c.Wait()
+	if got := f.inputs(); len(got) != 0 {
+		t.Fatalf("written to the pane: %q", got)
+	}
+	// Its session never had the context, so forking it would start empty.
+	f.forking()
+	child, err := f.m.Run(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.RuntimeSession = "empty"
+	if err := f.c.forkable(ctx, f.c.opts.Adapters["fake"], child); !errors.Is(err, ErrNativeUnavailable) {
+		t.Fatalf("forkable: %v", err)
+	}
+}
+
+func TestNativeContinuation(t *testing.T) {
+	f := newFixture(t, "")
+	source := f.ended()
+	f.forking()
+	ctx := context.Background()
+	if err := f.store.SetPermissionMode(ctx, board.ModeYOLO); err != nil {
+		t.Fatal(err)
+	}
+	req := f.continuation("k2", source, runs.StartNative)
+	run, err := f.c.Continue(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.ID == source.ID || run.Cwd != source.Cwd || run.Runtime != source.Runtime || run.Model != source.Model ||
+		run.Effort != source.Effort || run.Mode != string(board.ModeYOLO) {
+		t.Fatalf("run %+v, source %+v", run, source)
+	}
+	start := f.adapter.starts[len(f.adapter.starts)-1]
+	if start.Mode != runs.StartNative || start.Source == nil || start.Source.RuntimeSession != "parent" {
+		t.Fatalf("start %+v", start)
+	}
+	f.write("session", "child")
+	f.ready(run.ID)
+	if again, err := f.c.Continue(ctx, req); err != nil || again.ID != run.ID {
+		t.Fatalf("retry: %v %v", again.ID, err)
+	}
+	other := req
+	other.Mode, other.Runtime, other.Context = runs.StartHandoff, "fake", "x"
+	if _, err := f.c.Continue(ctx, other); !errors.Is(err, runs.ErrConflict) {
+		t.Fatalf("reused key: %v", err)
+	}
+	if _, err := f.c.Launch(ctx, f.request("k2")); !errors.Is(err, runs.ErrConflict) {
+		t.Fatalf("a launch reusing the key: %v", err)
+	}
+	if held, err := f.c.Continue(ctx, f.continuation("k3", source, runs.StartNative)); !errors.Is(err, runs.ErrCardBusy) || held.ID != run.ID {
+		t.Fatalf("second live run: %v %v", held.ID, err)
+	}
+	f.send(run.ID, "m1", "go on")
+	f.delivered(run.ID)
+	if got := f.pastes(); len(got) != 1 || got[0] != "go on" {
+		t.Fatalf("pasted %q", got)
+	}
+	if got, err := f.m.Run(ctx, run.ID); err != nil || got.RuntimeSession != "child" {
+		t.Fatalf("session %q %v", got.RuntimeSession, err)
+	}
+}
+
+func TestNativeForkNeverTakesTheSourceSession(t *testing.T) {
+	f := newFixture(t, "")
+	source := f.ended()
+	f.forking()
+	ctx := context.Background()
+	run, err := f.c.Continue(ctx, f.continuation("k2", source, runs.StartNative))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write("session", "parent")
+	if err := f.c.Send(ctx, run.ID, Input{ID: "m1", Text: "go on"}); err == nil {
+		t.Fatal("sent to the source's session")
+	}
+	if err := f.c.Step(ctx, run.ID); err == nil || len(f.inputs()) != 0 {
+		t.Fatalf("step: %v, written %q", err, f.inputs())
+	}
+}
+
+func TestContinuationRefusals(t *testing.T) {
+	f := newFixture(t, "")
+	source := f.ended()
+	ctx := context.Background()
+	refused := func(what string, req Continuation, want error) {
+		t.Helper()
+		before := len(f.adapter.starts)
+		run, err := f.c.Continue(ctx, req)
+		if !errors.Is(err, want) || run.ID != "" || len(f.adapter.starts) != before {
+			t.Fatalf("%s: run %q, %v", what, run.ID, err)
+		}
+	}
+	native := f.continuation("k2", source, runs.StartNative)
+	refused("a runtime without forks", native, ErrNativeUnavailable)
+	*f.forking() = true
+	refused("a session that is gone", native, ErrNativeUnavailable)
+	empty := f.continuation("k2", source, runs.StartHandoff)
+	empty.Context = " "
+	refused("a handoff without context", empty, runs.ErrInvalid)
+	elsewhere := f.continuation("k2", source, runs.StartHandoff)
+	elsewhere.CardID = "other"
+	refused("another card's run", elsewhere, runs.ErrNotFound)
+	shown := f.continuation("k2", source, runs.StartHandoff)
+	shown.Permission = board.ModeYOLO
+	refused("a mode that was not shown", shown, ErrModeChanged)
+	if err := os.RemoveAll(source.Cwd); err != nil {
+		t.Fatal(err)
+	}
+	if run, err := f.c.Continue(ctx, f.continuation("k2", source, runs.StartHandoff)); err == nil || run.ID != "" {
+		t.Fatalf("missing folder: %q %v", run.ID, err)
+	}
+}

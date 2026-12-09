@@ -33,6 +33,9 @@ var (
 	// ErrUnsupportedInput means the runtime would change this input before it
 	// reaches the agent. Nothing was written and the original text is retained.
 	ErrUnsupportedInput = errors.New("runtime cannot deliver this input unchanged")
+	// ErrNativeUnavailable means a run's own session cannot be forked. Its
+	// record stays readable, and a handoff may still work.
+	ErrNativeUnavailable = errors.New("native resume is unavailable")
 	// Each of these is ErrUnsupportedInput for a reason the user can act on.
 	ErrUnsupportedTabs  error = unsupported{"unsupported_tabs", "it replaces tabs"}
 	ErrUnsupportedStart error = unsupported{"unsupported_start", "it runs text after a leading ! as a command"}
@@ -236,12 +239,8 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 	}
 	first := runs.Kickstart{FolderID: req.FolderID, RunID: runID,
 		Input: runs.Input{Text: prompt, Wire: wire}}
-	run, err := c.runs.StartWithKickoff(ctx, spec, req.Key, first, func(run runs.Run) (runs.Command, error) {
-		ctx := context.WithoutCancel(ctx)
-		command, err := adapter.Command(ctx, Start{Run: run, System: system})
-		command.Env = append(command.Env, "BDD_WORKSPACE="+c.opts.Workspace)
-		return command, err
-	})
+	run, err := c.runs.StartWithKickoff(ctx, spec, req.Key, first,
+		c.command(ctx, adapter, Start{Mode: runs.StartFresh, System: system}))
 	// The same key may have won while this request waited to reserve, which the
 	// run store judges by the spec alone: compare what the winner was asked.
 	if run.ID == "" && errors.Is(err, runs.ErrConflict) {
@@ -266,6 +265,152 @@ func (c *Controller) sameLaunch(ctx context.Context, run runs.Run, req Request, 
 	}
 	if run.Runtime != req.Runtime || run.Model != req.Model || run.Effort != req.Effort ||
 		state.FolderID != req.FolderID || first == nil || first.Text != prompt {
+		return fmt.Errorf("request key reused with other selections: %w", runs.ErrConflict)
+	}
+	return nil
+}
+
+// command builds the process of a run once it is reserved.
+func (c *Controller) command(ctx context.Context, adapter Adapter, s Start) func(runs.Run) (runs.Command, error) {
+	return func(run runs.Run) (runs.Command, error) {
+		s.Run = run
+		command, err := adapter.Command(context.WithoutCancel(ctx), s)
+		command.Env = append(command.Env, "BDD_WORKSPACE="+c.opts.Workspace)
+		return command, err
+	}
+}
+
+// Continuation asks for a run that continues an ended one of the same card, in
+// that run's folder.
+type Continuation struct {
+	// Key makes retries of one continuation return its run.
+	Key      string
+	CardID   string
+	SourceID string
+	// Mode is runs.StartNative or runs.StartHandoff.
+	Mode runs.StartMode
+	// Runtime, Model and Effort are the destination of a handoff. A native
+	// continuation takes the source's, and these are ignored.
+	Runtime, Model, Effort string
+	// Context is the earlier conversation a handoff gives the new session. A
+	// handoff without it is refused, rather than start empty.
+	Context string
+	// Permission, if set, is the permission mode the user was shown.
+	Permission board.PermissionMode
+}
+
+// Continue starts a run that continues another and sends it nothing: it becomes
+// ready with an empty composer, and Send gives it its first turn. The new run
+// takes the current permission mode. As with Launch, it returns the run along
+// with an error when one was reserved.
+func (c *Controller) Continue(ctx context.Context, req Continuation) (runs.Run, error) {
+	if req.Key == "" || req.Mode != runs.StartNative && req.Mode != runs.StartHandoff {
+		return runs.Run{}, fmt.Errorf("continuation needs a request key and a mode: %w", runs.ErrInvalid)
+	}
+	if run, err := c.runs.ByKey(ctx, req.CardID, req.Key); err == nil {
+		return run, c.sameContinuation(ctx, run, req)
+	} else if !errors.Is(err, runs.ErrNotFound) {
+		return runs.Run{}, err
+	}
+	source, err := c.runs.Run(ctx, req.SourceID)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	if source.CardID != req.CardID {
+		return runs.Run{}, runs.ErrNotFound
+	}
+	if source.Live() {
+		return source, runs.ErrCardBusy
+	}
+	runtime, model, effort := req.Runtime, req.Model, req.Effort
+	if req.Mode == runs.StartNative {
+		runtime, model, effort = source.Runtime, source.Model, source.Effort
+	}
+	adapter := c.opts.Adapters[runtime]
+	if adapter == nil {
+		return runs.Run{}, ErrUnsupported
+	}
+	opening := runs.Opening{Mode: req.Mode, SourceID: source.ID, SourceSession: source.RuntimeSession}
+	var history string
+	if req.Mode == runs.StartNative {
+		if err := c.forkable(ctx, adapter, source); err != nil {
+			return runs.Run{}, err
+		}
+	} else if history, err = clean(req.Context); err != nil {
+		return runs.Run{}, fmt.Errorf("handoff context: %w", err)
+	}
+	card, err := c.board.Card(ctx, req.CardID)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	from, err := c.runs.Interaction(ctx, source.ID)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	prepared, err := c.board.PrepareLaunch(ctx, from.FolderID)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	// The folder may since have come to mean another directory.
+	if prepared.Dir != source.Cwd {
+		return runs.Run{}, fmt.Errorf("the folder no longer leads to %s: %w", source.Cwd, runs.ErrNoDirectory)
+	}
+	if req.Permission != "" && req.Permission != prepared.PermissionMode {
+		return runs.Run{}, ErrModeChanged
+	}
+	runID, err := runs.NewRunID()
+	if err != nil {
+		return runs.Run{}, err
+	}
+	system := kickoff(card)
+	if history != "" {
+		system += "\n\n" + history
+	}
+	opening.System = system + "\n" + RunMark(runID)
+	start := Start{Mode: req.Mode, System: opening.System}
+	if req.Mode == runs.StartNative {
+		start.Source = &source
+	}
+	spec := runs.Spec{CardID: card.ID, Cwd: prepared.Dir, Runtime: runtime, Model: model,
+		Effort: effort, Mode: string(prepared.PermissionMode)}
+	run, err := c.runs.StartWithKickoff(ctx, spec, req.Key,
+		runs.Kickstart{FolderID: from.FolderID, RunID: runID, Opening: &opening}, c.command(ctx, adapter, start))
+	if run.ID == "" && errors.Is(err, runs.ErrConflict) {
+		if first, findErr := c.runs.ByKey(ctx, req.CardID, req.Key); findErr == nil {
+			return first, c.sameContinuation(ctx, first, req)
+		}
+	}
+	if err == nil {
+		err = c.sameContinuation(ctx, run, req)
+	}
+	return run, err
+}
+
+// forkable checks that the source's own session can be forked. The session is
+// only ever the one recorded for that run, never one guessed.
+func (c *Controller) forkable(ctx context.Context, adapter Adapter, source runs.Run) error {
+	forker, ok := adapter.(Forker)
+	if !ok || source.RuntimeSession == "" {
+		return ErrNativeUnavailable
+	}
+	// A handoff that never delivered its context has a session without it.
+	opening, err := c.runs.Opening(ctx, source.ID)
+	if err != nil {
+		return err
+	}
+	if opening != nil && opening.ContextPending {
+		return ErrNativeUnavailable
+	}
+	return forker.CheckFork(ctx, source)
+}
+
+func (c *Controller) sameContinuation(ctx context.Context, run runs.Run, req Continuation) error {
+	opening, err := c.runs.Opening(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	if opening == nil || opening.Mode != req.Mode || opening.SourceID != req.SourceID ||
+		req.Mode == runs.StartHandoff && (run.Runtime != req.Runtime || run.Model != req.Model || run.Effort != req.Effort) {
 		return fmt.Errorf("request key reused with other selections: %w", runs.ErrConflict)
 	}
 	return nil
@@ -432,6 +577,15 @@ func (c *Controller) observe(ctx context.Context, adapter Adapter, run runs.Run,
 		return seen, fmt.Errorf("observe run %s: %w", run.ID, err)
 	}
 	if seen.RuntimeSession != "" && seen.RuntimeSession != run.RuntimeSession {
+		opening, err := c.runs.Opening(ctx, run.ID)
+		if err != nil {
+			return seen, err
+		}
+		// Writing to the source's session would change it for every other fork.
+		if opening != nil && opening.Mode == runs.StartNative && seen.RuntimeSession == opening.SourceSession {
+			c.unobserved(run.ID)
+			return seen, fmt.Errorf("observe run %s: it is in the session of the run it forked", run.ID)
+		}
 		if err := c.runs.SetRuntimeSession(ctx, run.ID, seen.RuntimeSession); err != nil {
 			return seen, err
 		}
@@ -511,7 +665,7 @@ func (c *Controller) Blocked(run runs.Run) (reason string, slow bool) {
 	if since, ok := c.booting[run.ID]; !ok || time.Since(since) < c.opts.StartTimeout {
 		return "", false
 	}
-	return "Your prompt has not been sent. The runtime may be showing a sign-in, an update or an error that Lunar doesn’t recognize. " +
+	return "Nothing has been sent to the agent. The runtime may be showing a sign-in, an update or an error that Lunar doesn’t recognize. " +
 		"To see it, run in a terminal: " + run.Attach() + " — or end the session.", true
 }
 
@@ -535,14 +689,15 @@ func (c *Controller) expire(ctx context.Context, runID string) error {
 }
 
 // deliver sends the input that is due on a ready composer, if any. The kickoff
-// comes first, and holds the queue until it is delivered or dismissed.
+// comes first, and holds the queue until it is delivered or dismissed. A run
+// without one is sent only what the user queues.
 func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run, term Terminal) error {
 	first, err := c.runs.Input(ctx, run.ID, runs.Kickoff)
-	if err != nil || first == nil {
+	if err != nil {
 		return err
 	}
 	next := first
-	if first.State == runs.Delivered || first.State == runs.Cancelled {
+	if first == nil || first.State == runs.Delivered || first.State == runs.Cancelled {
 		if next, err = c.runs.Input(ctx, run.ID, runs.Queue); err != nil || next == nil {
 			return err
 		}
@@ -560,6 +715,18 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 			return err
 		}
 	}
+	if next != first {
+		wire, err := c.wire(ctx, adapter, run.ID, next.Text)
+		if err != nil {
+			return err
+		}
+		if wire != next.Wire {
+			if err := c.runs.SetWire(ctx, run.ID, next.ID, wire); err != nil {
+				return err
+			}
+			next.Wire = wire
+		}
+	}
 	if ok, err := c.runs.ClaimInput(ctx, run.ID, next.ID); err != nil || !ok {
 		return err
 	}
@@ -574,6 +741,16 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 	default:
 		return errors.Join(err, c.runs.SettleInput(ctx, run.ID, next.ID, runs.Unknown, "send_failed"))
 	}
+}
+
+// wire is what to write for a follow-up of text: the text itself, except that a
+// handoff's context goes with it until one such message is acknowledged.
+func (c *Controller) wire(ctx context.Context, adapter Adapter, runID, text string) (string, error) {
+	opening, err := c.runs.Opening(ctx, runID)
+	if err != nil || opening == nil || !opening.ContextPending {
+		return text, err
+	}
+	return adapter.FirstTurn(opening.System, text), nil
 }
 
 // TrustRequest is a folder trust dialog waiting for the user.
@@ -929,7 +1106,14 @@ func (c *Controller) Send(ctx context.Context, runID string, in Input) error {
 			if err != nil {
 				return err
 			}
-			if err := check(c.opts.Adapters[run.Runtime], text); err != nil {
+			adapter := c.opts.Adapters[run.Runtime]
+			wire := text
+			if adapter != nil {
+				if wire, err = c.wire(ctx, adapter, runID, text); err != nil {
+					return err
+				}
+			}
+			if err := check(adapter, wire); err != nil {
 				return err
 			}
 		}
@@ -1095,6 +1279,8 @@ type View struct {
 	Kickoff *runs.Input   `json:"kickoff"`
 	Queue   *runs.Input   `json:"queue"`
 	Request *RequestState `json:"request"`
+	// Opening is set for a continuation, which has no kickoff.
+	Opening *runs.Opening `json:"opening,omitempty"`
 	// Awaiting is an outstanding request that was answered and can no longer be
 	// decided on, so that how its delivery went stays in view.
 	Awaiting *RequestState `json:"awaiting,omitempty"`
@@ -1119,6 +1305,9 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 	var v View
 	var err error
 	if v.Run, err = c.runs.Run(ctx, runID); err != nil {
+		return v, err
+	}
+	if v.Opening, err = c.runs.Opening(ctx, runID); err != nil {
 		return v, err
 	}
 	v.Trust = c.PendingTrust(runID)
