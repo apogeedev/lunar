@@ -111,8 +111,8 @@ type Segment struct {
 
 // Ancestry returns the segments a run of the card descends from, root first,
 // and none for a run started afresh. A parent that is missing, of another card,
-// not reserved before its child, still live or cut off past its record is
-// ErrLineage.
+// not reserved before its child, still live, cut off past its record or of
+// another runtime than its native child is ErrLineage.
 func (m *Manager) Ancestry(ctx context.Context, cardID, id string) ([]Segment, error) {
 	run, err := m.CardRun(ctx, cardID, id)
 	if err != nil {
@@ -147,7 +147,8 @@ func ancestry(ctx context.Context, q querier, run Run) ([]Segment, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read ancestry: %w", err)
 		}
-		if parent.Live() || l.SourceSeq < 0 || l.SourceSeq > last {
+		if parent.Live() || l.SourceSeq < 0 || l.SourceSeq > last ||
+			l.Kind == Native && parent.Runtime != run.Runtime {
 			return nil, ErrLineage
 		}
 		out = append(out, Segment{parent, l.SourceSeq})

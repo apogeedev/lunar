@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,13 +18,19 @@ import (
 
 func testRuns(t *testing.T) *runs.Manager {
 	t.Helper()
+	return testRunsIn(t, t.TempDir())
+}
+
+// testRunsIn is testRuns with its store in dir.
+func testRunsIn(t *testing.T, dir string) *runs.Manager {
+	t.Helper()
 	// Short, because of the socket path limit.
 	sockets, err := os.MkdirTemp("/tmp", "lr")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(sockets) })
-	m, err := runs.Open(context.Background(), t.TempDir(), runs.Options{SocketDir: sockets})
+	m, err := runs.Open(context.Background(), dir, runs.Options{SocketDir: sockets})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +101,8 @@ func TestCardHistoryAPI(t *testing.T) {
 		t.Skip("tmux is not installed")
 	}
 	ctx := context.Background()
-	agents := testRuns(t)
+	dir := t.TempDir()
+	agents := testRunsIn(t, dir)
 	mux := http.NewServeMux()
 	registerRuns(mux, "token", agents, launch.New(agents, nil, launch.Options{}))
 	get := func(path, token string, status int, contains ...string) {
@@ -145,4 +154,38 @@ func TestCardHistoryAPI(t *testing.T) {
 		"/api/cards/c/runs/missing", "/api/cards/c/runs/missing/events"} {
 		get(path, "token", http.StatusNotFound, `{"error":"run_not_found"}`)
 	}
+
+	// A stored native edge to another runtime is not followed, and the child's
+	// own record stays readable.
+	other := spec
+	other.Runtime = "other"
+	if _, err := agents.End(ctx, child.ID); err != nil {
+		t.Fatal(err)
+	}
+	wrong, err := agents.Start(ctx, other, "", sleep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agents.End(ctx, wrong.ID); err != nil {
+		t.Fatal(err)
+	}
+	last, err := agents.StartContinuation(ctx, spec, "", runs.Continuation{ParentID: child.ID, Kind: runs.Native}, sleep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { agents.End(ctx, last.ID) })
+	if _, _, err := agents.Append(ctx, last.ID, "own", "notice", json.RawMessage(`{"text":"own"}`)); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "runs", "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE runs SET parent_run_id = ?, source_seq = 0 WHERE id = ?`, wrong.ID, last.ID); err != nil {
+		t.Fatal(err)
+	}
+	exact = "/api/cards/c/runs/" + last.ID
+	get(exact, "token", http.StatusOK, `"ancestry":[]`, `"ancestryBroken":true`, `"id":"`+last.ID+`"`)
+	get(exact+"/events", "token", http.StatusOK, `"text":"own"`)
 }

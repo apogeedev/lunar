@@ -320,6 +320,35 @@ func TestBrokenSourceIsNotContinued(t *testing.T) {
 	}
 }
 
+func TestNativeEdgeKeepsItsRuntime(t *testing.T) {
+	ctx := context.Background()
+	m, err := Open(ctx, t.TempDir(), Options{Tmux: "true", SocketDir: filepath.Join(t.TempDir(), "s")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	r := records{t, m}
+	a := r.ended(spec("c", "codex"), 2, nil)
+	b := r.ended(spec("c", "claude"), 2, nil)
+	child := r.ended(spec("c", "claude"), 0, &Continuation{b.ID, Native})
+	r.exec(`UPDATE runs SET parent_run_id = ? WHERE id = ?`, a.ID, child.ID)
+
+	if got, err := m.Ancestry(ctx, "c", child.ID); !errors.Is(err, ErrLineage) {
+		t.Errorf("ancestry = %+v, %v", got, err)
+	}
+	_, err = m.StartContinuation(ctx, spec("c", "claude"), "key", Continuation{child.ID, Handoff},
+		func(Run) (Command, error) {
+			t.Error("the provider command was built")
+			return Command{}, nil
+		})
+	if !errors.Is(err, ErrLineage) {
+		t.Errorf("continuing: %v", err)
+	}
+	if h, err := m.History(ctx, "c", "", 0); err != nil || h.Total != 3 {
+		t.Errorf("history = %+v, %v", h, err)
+	}
+}
+
 func TestSummaryNeverMovesBack(t *testing.T) {
 	ctx := context.Background()
 	r := newRecords(t)
