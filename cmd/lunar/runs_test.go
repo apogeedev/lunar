@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 
 	"lunar/internal/launch"
 	"lunar/internal/runs"
+	"lunar/internal/runtimes"
 	"lunar/internal/tmuxtest"
 )
 
@@ -42,7 +44,7 @@ func TestRunAPI(t *testing.T) {
 	agents := testRuns(t)
 	mux := http.NewServeMux()
 	control := launch.New(agents, nil, launch.Options{})
-	registerRuns(mux, "token", agents, control)
+	registerRuns(mux, "token", agents, control, func(string) {})
 	registerInteraction(mux, "token", control)
 	do := func(method, path, token string, status int, contains string) {
 		t.Helper()
@@ -104,7 +106,7 @@ func TestCardHistoryAPI(t *testing.T) {
 	dir := t.TempDir()
 	agents := testRunsIn(t, dir)
 	mux := http.NewServeMux()
-	registerRuns(mux, "token", agents, launch.New(agents, nil, launch.Options{}))
+	registerRuns(mux, "token", agents, launch.New(agents, nil, launch.Options{}), func(string) {})
 	get := func(path, token string, status int, contains ...string) {
 		t.Helper()
 		req := httptest.NewRequest("GET", "http://127.0.0.1"+path, nil)
@@ -192,4 +194,48 @@ func TestCardHistoryAPI(t *testing.T) {
 	exact = "/api/cards/c/runs/" + last.ID
 	get(exact, "token", http.StatusOK, `"ancestry":[]`, `"ancestryBroken":true`, `"id":"`+last.ID+`"`)
 	get(exact+"/events", "token", http.StatusOK, `"text":"own"`)
+}
+
+func TestReadingHistoryReportsTheCard(t *testing.T) {
+	agents := testRuns(t)
+	// A run that cannot start needs no session.
+	_, err := agents.Start(context.Background(), runs.Spec{CardID: "c", Cwd: t.TempDir(), Runtime: "claude"}, "",
+		func(runs.Run) (runs.Command, error) { return runs.Command{}, runs.ErrNoRuntime })
+	if !errors.Is(err, runs.ErrNoRuntime) {
+		t.Skipf("no run to read: %v", err)
+	}
+	var opened []string
+	mux := http.NewServeMux()
+	registerRuns(mux, "token", agents, nil, func(id string) { opened = append(opened, id) })
+	for _, card := range []string{"c", "none"} {
+		req := httptest.NewRequest("GET", "http://127.0.0.1/api/cards/"+card+"/runs", nil)
+		req.Header.Set(sessionHeader, "token")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body)
+		}
+	}
+	if len(opened) != 1 || opened[0] != "c" {
+		t.Errorf("opened %v", opened)
+	}
+}
+
+func TestNoticeCodex(t *testing.T) {
+	var auth runtimes.AuthState
+	changes := 0
+	detect := noticeCodex(func(context.Context) runtimes.Snapshot {
+		claude, codex := runtimes.Row{ID: "claude"}, runtimes.Row{ID: "codex"}
+		codex.Auth.State = auth
+		return runtimes.Snapshot{Runtimes: []runtimes.Row{claude, codex}}
+	}, func() { changes++ })
+	for i, step := range []struct {
+		auth runtimes.AuthState
+		want int
+	}{{runtimes.AuthSignedOut, 1}, {runtimes.AuthSignedOut, 1}, {runtimes.AuthSignedIn, 2}, {runtimes.AuthSignedIn, 2}, {runtimes.AuthSignedOut, 3}} {
+		auth = step.auth
+		if detect(context.Background()); changes != step.want {
+			t.Errorf("step %d: %d changes, want %d", i, changes, step.want)
+		}
+	}
 }

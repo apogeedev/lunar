@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 )
 
 // records makes runs in a store without tmux.
@@ -421,4 +422,63 @@ func TestOlderStoreIsUpgraded(t *testing.T) {
 	if child.Lineage == nil || child.Lineage.SourceSeq != 2 {
 		t.Errorf("child = %+v", child.Lineage)
 	}
+}
+
+func TestSummariesOfAnOlderStore(t *testing.T) {
+	ctx := context.Background()
+	r := newRecords(t)
+	old := r.ended(spec("c", "claude"), 1, nil)
+	live, err := r.reserve(spec("c", "claude"), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, column := range []string{"summary_stage", "summary_status", "summary_tries", "summary_retry_at"} {
+		r.exec(`ALTER TABLE runs DROP COLUMN ` + column)
+	}
+	for range 2 { // the second changes nothing
+		if err := migrate(ctx, r.m.store.db); err != nil {
+			t.Fatal(err)
+		}
+		r.end(live.ID)
+	}
+	for id, want := range map[string]SummaryStage{old.ID: SummaryBackfill, live.ID: ""} {
+		run, err := r.m.Run(ctx, id)
+		if err != nil || run.SummaryWork.Stage != want {
+			t.Errorf("stage %q, %v; want %q", run.SummaryWork.Stage, err, want)
+		}
+	}
+}
+
+func TestEndClearsTheSummaryRetry(t *testing.T) {
+	ctx := context.Background()
+	r := newRecords(t)
+	run, err := r.reserve(spec("c", "claude"), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(time.Hour)
+	check := func(tries int, status SummaryStatus) {
+		t.Helper()
+		got, err := r.m.Run(ctx, run.ID)
+		if err != nil || got.SummaryWork.Tries != tries || got.SummaryStatus != status || (tries > 0) != got.SummaryWork.RetryAt.After(time.Now()) {
+			t.Fatalf("run %+v, %v", got, err)
+		}
+	}
+	fail := func(live bool) {
+		t.Helper()
+		if err := r.m.FailSummary(ctx, run.ID, live, later); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fail(true)
+	check(1, SummaryFailed)
+	if err := r.m.FinishSummary(ctx, run.ID); !errors.Is(err, ErrConflict) {
+		t.Errorf("finishing a live run's summary: %v", err)
+	}
+	r.end(run.ID)
+	check(0, SummaryFailed)
+	fail(true) // from before the end
+	check(0, "")
+	fail(false)
+	check(1, SummaryFailed)
 }

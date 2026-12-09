@@ -1,7 +1,7 @@
 // Package codexrpc speaks the Codex app-server JSON-RPC protocol over a private
-// stdio child. It exposes only what onboarding needs: initialization, a
+// stdio child. It exposes only what onboarding and summaries need: initialization, a
 // read-only account state, login start/cancel with completion matched by login
-// ID, and paged model listing. Server messages are decoded into whitelisted
+// ID, paged model listing and a few settings. Server messages are decoded into whitelisted
 // fields; raw output, server error text and secrets are never surfaced.
 package codexrpc
 
@@ -343,4 +343,27 @@ func (c *Client) Account(ctx context.Context) (Account, error) {
 		return Account{SignedIn: true, Method: "apikey"}, nil
 	}
 	return Account{SignedIn: true}, nil // another managed account type
+}
+
+// Config is the part of the effective configuration that says which account and
+// endpoint Codex uses. A setting left at its default is empty.
+type Config struct {
+	Provider       string `json:"model_provider"`
+	AuthStore      string `json:"cli_auth_credentials_store"`
+	OpenAIBaseURL  string `json:"openai_base_url"`
+	ChatGPTBaseURL string `json:"chatgpt_base_url"`
+}
+
+// Config reads the effective configuration outside any project (read-only).
+func (c *Client) Config(ctx context.Context) (Config, error) {
+	var res struct {
+		Config *Config `json:"config"`
+	}
+	if err := c.Call(ctx, "config/read", map[string]any{}, &res); err != nil {
+		return Config{}, err
+	}
+	if res.Config == nil {
+		return Config{}, ErrProtocol
+	}
+	return *res.Config, nil
 }

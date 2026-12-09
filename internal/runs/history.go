@@ -35,13 +35,6 @@ type Lineage struct {
 	SourceSeq int64 `json:"sourceSeq"`
 }
 
-// Summary is the latest outcome summary of a run's record up to event Seq.
-type Summary struct {
-	Text  string `json:"text"`
-	Model string `json:"model"`
-	Seq   int64  `json:"seq"`
-}
-
 // ErrLineage means a run's recorded ancestry cannot be trusted.
 var ErrLineage = errors.New("run ancestry is broken")
 
@@ -81,18 +74,6 @@ func lineageOf(ctx context.Context, tx *sql.Tx, spec Spec, from Continuation) (*
 		return nil, fmt.Errorf("reserve run: %w", err)
 	}
 	return l, nil
-}
-
-// SetSummary records a run's summary. One covering less of the record than the
-// summary already held is refused with ErrConflict.
-func (m *Manager) SetSummary(ctx context.Context, id string, s Summary) error {
-	if s.Text == "" || s.Model == "" || s.Seq <= 0 {
-		return fmt.Errorf("summary needs a text, a model and a position: %w", ErrInvalid)
-	}
-	ok, err := m.store.change(ctx, `UPDATE runs SET summary_text = ?1, summary_model = ?2, summary_seq = ?3
-		WHERE id = ?4 AND COALESCE(summary_seq, 0) <= ?3
-		AND EXISTS (SELECT 1 FROM events WHERE run_id = ?4 AND seq = ?3)`, s.Text, s.Model, s.Seq, id)
-	return m.allowed(ctx, id, ok, err)
 }
 
 // CardRun returns a run only if it belongs to the card. Another card's run is

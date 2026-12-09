@@ -11,8 +11,9 @@ import (
 
 // registerRuns serves the runs to the app page only. Every call about one run
 // names it, so a stale page never reaches a later run of the same card.
-// Starting a run and acting on one are in registerInteraction.
-func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, control *launch.Controller) {
+// Starting a run and acting on one are in registerInteraction. opened is called
+// with the card whose history is read.
+func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, control *launch.Controller, opened func(cardID string)) {
 	mux.HandleFunc("GET /api/runs", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		live, err := agents.Live(r.Context())
 		if err != nil {
@@ -91,6 +92,9 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, cont
 		if err != nil {
 			writeError(w, err)
 			return
+		}
+		if history.Total > 0 {
+			opened(r.PathValue("id"))
 		}
 		writeJSON(w, http.StatusOK, history)
 	}))

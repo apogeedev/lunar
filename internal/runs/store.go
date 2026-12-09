@@ -83,14 +83,18 @@ type Run struct {
 	EndReason EndReason `json:"endReason,omitempty"`
 	// Disconnected means the last look could not tell whether the run is alive,
 	// or found its worker running without its pane.
-	Disconnected   bool       `json:"disconnected"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	EndedAt        *time.Time `json:"endedAt,omitempty"`
-	Lineage        *Lineage   `json:"lineage,omitempty"`
-	Summary        *Summary   `json:"summary,omitempty"`
-	RuntimeSession string     `json:"-"`
-	Socket         string     `json:"-"`
-	Pane           Pane       `json:"-"`
+	Disconnected bool       `json:"disconnected"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	EndedAt      *time.Time `json:"endedAt,omitempty"`
+	Lineage      *Lineage   `json:"lineage,omitempty"`
+	Summary      *Summary   `json:"summary,omitempty"`
+	// SummaryStatus is what is happening to the summary, whether or not there
+	// already is one.
+	SummaryStatus  SummaryStatus `json:"summaryStatus,omitempty"`
+	SummaryWork    SummaryWork   `json:"-"`
+	RuntimeSession string        `json:"-"`
+	Socket         string        `json:"-"`
+	Pane           Pane          `json:"-"`
 }
 
 // Live reports whether the run still holds its card.
@@ -136,7 +140,11 @@ const schema = `CREATE TABLE IF NOT EXISTS runs(
 	resume_kind TEXT,
 	summary_text TEXT,
 	summary_model TEXT,
-	summary_seq INTEGER
+	summary_seq INTEGER,
+	summary_stage TEXT,
+	summary_status TEXT,
+	summary_tries INTEGER,
+	summary_retry_at INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS runs_one_live ON runs(card_id) WHERE state <> 'ended';
 CREATE UNIQUE INDEX IF NOT EXISTS runs_request ON runs(card_id, request_key);
@@ -154,7 +162,8 @@ CREATE TABLE IF NOT EXISTS events(
 
 const columns = `id, card_id, cwd, runtime, model, effort, mode, state, end_reason, disconnected,
 	socket, server_pid, server_started, session_id, pane_id, pane_pid, runtime_session, created_at, ended_at,
-	parent_run_id, source_seq, resume_kind, summary_text, summary_model, summary_seq`
+	parent_run_id, source_seq, resume_kind, summary_text, summary_model, summary_seq,
+	COALESCE(summary_stage, ''), COALESCE(summary_status, ''), COALESCE(summary_tries, 0), COALESCE(summary_retry_at, 0)`
 
 // store is the run database. It is safe for concurrent use.
 type store struct{ db *sql.DB }
@@ -182,6 +191,7 @@ func openStore(ctx context.Context, path string) (*store, error) {
 var added = []struct{ name, kind string }{
 	{"parent_run_id", "TEXT"}, {"source_seq", "INTEGER"}, {"resume_kind", "TEXT"},
 	{"summary_text", "TEXT"}, {"summary_model", "TEXT"}, {"summary_seq", "INTEGER"},
+	{"summary_stage", "TEXT"}, {"summary_status", "TEXT"}, {"summary_tries", "INTEGER"}, {"summary_retry_at", "INTEGER"},
 }
 
 // migrate brings an older store up to the schema. Its transaction takes the
@@ -204,6 +214,12 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE runs ADD COLUMN `+c.name+` `+c.kind); err != nil {
 			return err
 		}
+		if c.name == "summary_stage" {
+			// What ended before there were summaries waits behind what ends from now on.
+			if _, err := tx.ExecContext(ctx, `UPDATE runs SET summary_stage = ? WHERE state = ?`, SummaryBackfill, Ended); err != nil {
+				return err
+			}
+		}
 	}
 	// A card's history in order; the rowid that breaks ties is part of any index.
 	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS runs_history ON runs(card_id, created_at)`); err != nil {
@@ -216,14 +232,15 @@ type row interface{ Scan(...any) error }
 
 func scanRun(r row) (Run, error) {
 	var run Run
-	var created int64
+	var created, retryAt int64
 	var ended, sourceSeq, summarySeq sql.NullInt64
 	var parent, kind, summary, model sql.NullString
 	err := r.Scan(&run.ID, &run.CardID, &run.Cwd, &run.Runtime, &run.Model, &run.Effort, &run.Mode,
 		&run.State, &run.EndReason, &run.Disconnected, &run.Socket,
 		&run.Pane.ServerPID, &run.Pane.ServerStarted, &run.Pane.SessionID, &run.Pane.PaneID, &run.Pane.PanePID,
 		&run.RuntimeSession, &created, &ended,
-		&parent, &sourceSeq, &kind, &summary, &model, &summarySeq)
+		&parent, &sourceSeq, &kind, &summary, &model, &summarySeq,
+		&run.SummaryWork.Stage, &run.SummaryStatus, &run.SummaryWork.Tries, &retryAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, ErrNotFound
 	}
@@ -231,6 +248,7 @@ func scanRun(r row) (Run, error) {
 		return Run{}, fmt.Errorf("read run: %w", err)
 	}
 	run.CreatedAt = time.UnixMilli(created).UTC()
+	run.SummaryWork.RetryAt = time.UnixMilli(retryAt).UTC()
 	if ended.Valid {
 		t := time.UnixMilli(ended.Int64).UTC()
 		run.EndedAt = &t
@@ -375,8 +393,10 @@ func (s *store) attach(ctx context.Context, id string, p Pane) error {
 	return err
 }
 
+// finish ends a run. Its final summary does not wait for the retry of an earlier one.
 func (s *store) finish(ctx context.Context, id string, reason EndReason) error {
-	_, err := s.change(ctx, `UPDATE runs SET state = ?, end_reason = ?, disconnected = 0, ended_at = ?
+	_, err := s.change(ctx, `UPDATE runs SET state = ?, end_reason = ?, disconnected = 0, ended_at = ?,
+		summary_tries = NULL, summary_retry_at = NULL
 		WHERE id = ? AND state <> ?`, Ended, reason, time.Now().UnixMilli(), id, Ended)
 	return err
 }

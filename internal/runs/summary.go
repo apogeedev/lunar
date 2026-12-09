@@ -1,0 +1,94 @@
+package runs
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// Summary is the latest outcome summary of a run's record up to event Seq.
+type Summary struct {
+	Text  string `json:"text"`
+	Model string `json:"model"`
+	Seq   int64  `json:"seq"`
+}
+
+// SummaryStatus says how the making of a run's next summary is going.
+type SummaryStatus string
+
+const (
+	SummaryGenerating SummaryStatus = "generating"
+	// SummaryFailed means the last attempt failed. An earlier summary stays.
+	SummaryFailed SummaryStatus = "failed"
+)
+
+// SummaryStage says how far a run is from its last summary. It is empty for a
+// run whose end has not been summarized.
+type SummaryStage string
+
+const (
+	// SummaryBackfill is a run that ended before Lunar made summaries.
+	SummaryBackfill SummaryStage = "backfill"
+	// SummaryFinal needs no further summary, and has none if it was empty.
+	SummaryFinal SummaryStage = "final"
+)
+
+// SummaryWork is what the summary worker keeps about a run across restarts.
+type SummaryWork struct {
+	Stage SummaryStage
+	// Tries counts the failures since the last success, or since the run ended.
+	Tries int
+	// RetryAt is when the next attempt may be made.
+	RetryAt time.Time
+}
+
+// Unsummarized returns the ended runs whose summary is not final, once their
+// record is complete, oldest first.
+func (m *Manager) Unsummarized(ctx context.Context) ([]Run, error) {
+	return m.store.runs(ctx, `state = ? AND COALESCE(summary_stage, '') <> ?
+		AND id NOT IN (SELECT run_id FROM interactions WHERE closed = 0)`, Ended, SummaryFinal)
+}
+
+// SetSummary records a run's summary. One covering less of the record than the
+// summary already held is refused with ErrConflict.
+func (m *Manager) SetSummary(ctx context.Context, id string, s Summary) error {
+	if s.Text == "" || s.Model == "" || s.Seq <= 0 {
+		return fmt.Errorf("summary needs a text, a model and a position: %w", ErrInvalid)
+	}
+	ok, err := m.store.change(ctx, `UPDATE runs SET summary_text = ?1, summary_model = ?2, summary_seq = ?3,
+		summary_status = NULL, summary_tries = NULL, summary_retry_at = NULL
+		WHERE id = ?4 AND COALESCE(summary_seq, 0) <= ?3
+		AND EXISTS (SELECT 1 FROM events WHERE run_id = ?4 AND seq = ?3)`, s.Text, s.Model, s.Seq, id)
+	return m.allowed(ctx, id, ok, err)
+}
+
+// SetSummaryStatus records what is happening to a run's summary; empty for nothing.
+func (m *Manager) SetSummaryStatus(ctx context.Context, id string, status SummaryStatus) error {
+	_, err := m.store.change(ctx, `UPDATE runs SET summary_status = NULLIF(?, '') WHERE id = ?`, status, id)
+	return err
+}
+
+// FailSummary records a failed attempt, made while the run was live or ended. An
+// attempt from before the end does not delay the final summary.
+func (m *Manager) FailSummary(ctx context.Context, id string, live bool, retryAt time.Time) error {
+	ok, err := m.store.change(ctx, `UPDATE runs SET summary_status = ?, summary_retry_at = ?,
+		summary_tries = COALESCE(summary_tries, 0) + 1 WHERE id = ? AND (state <> ?) = ?`,
+		SummaryFailed, retryAt.UnixMilli(), id, Ended, live)
+	if err != nil || ok {
+		return err
+	}
+	return m.SetSummaryStatus(ctx, id, "")
+}
+
+// FinishSummary records that an ended run needs no further summary.
+func (m *Manager) FinishSummary(ctx context.Context, id string) error {
+	ok, err := m.store.change(ctx, `UPDATE runs SET summary_stage = ?, summary_status = NULL,
+		summary_tries = NULL, summary_retry_at = NULL WHERE id = ? AND state = ?`, SummaryFinal, id, Ended)
+	return m.allowed(ctx, id, ok, err)
+}
+
+// ResetSummaries forgets the attempts that an earlier worker left unfinished.
+func (m *Manager) ResetSummaries(ctx context.Context) error {
+	_, err := m.store.change(ctx, `UPDATE runs SET summary_status = NULL WHERE summary_status = ?`, SummaryGenerating)
+	return err
+}

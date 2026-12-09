@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"lunar/internal/launch"
 	"lunar/internal/runs"
 	"lunar/internal/runtimes"
+	"lunar/internal/summaries"
 )
 
 const defaultAddr = "127.0.0.1:7420"
@@ -72,6 +74,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 
 	control := launch.New(agents, store, launch.Options{Workspace: root, Adapters: runtimeAdapters(root)})
 
+	summarizer := summaries.New(agents, summaries.Options{
+		Select: summaries.Codex{}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
+
 	listener, err := listenLoopback(*addr)
 	if err != nil {
 		return err
@@ -81,7 +86,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	defer flows.Close()
 	picker := folderpick.New()
 	defer picker.Close()
-	handler, err := newHandler(store, appDetect(runtimes.Options{}), flows, runtimes.Options{}, agents, picker, control)
+	handler, err := newHandler(store, noticeCodex(appDetect(runtimes.Options{}), summarizer.Recheck), flows, runtimes.Options{},
+		agents, picker, control, summarizer.Opened)
 	if err != nil {
 		listener.Close()
 		return err
@@ -101,7 +107,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		// Often enough that a queued message follows an idle report closely.
 		every(superviseCtx, 500*time.Millisecond, "drive runs", control.Tick, stderr)
 	}()
-	defer func() { stopSupervising(); <-supervised; <-controlled; control.Wait() }()
+	summarized := make(chan struct{})
+	go func() {
+		defer close(summarized)
+		every(superviseCtx, time.Second, "summarize runs", summarizer.Tick, stderr)
+	}()
+	defer func() {
+		stopSupervising()
+		<-supervised
+		<-controlled
+		<-summarized
+		control.Wait()
+		summarizer.Wait()
+		summarizer.Close()
+	}()
 
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
@@ -184,4 +203,32 @@ func listenLoopback(addr string) (net.Listener, error) {
 func appDetect(opts runtimes.Options) func(context.Context) runtimes.Snapshot {
 	opts.ProbeModels = true
 	return func(ctx context.Context) runtimes.Snapshot { return runtimes.Detect(ctx, opts) }
+}
+
+// noticeCodex wraps detect to call changed whenever Codex is found in another
+// state than the last time, as after signing in or an update.
+func noticeCodex(detect func(context.Context) runtimes.Snapshot, changed func()) func(context.Context) runtimes.Snapshot {
+	type state struct {
+		path    string
+		version string
+		auth    runtimes.AuthState
+	}
+	var mu sync.Mutex
+	var last state
+	return func(ctx context.Context) runtimes.Snapshot {
+		snap := detect(ctx)
+		for _, row := range snap.Runtimes {
+			if row.ID != "codex" {
+				continue
+			}
+			now := state{row.Install.Path, row.Version.Value, row.Auth.State}
+			mu.Lock()
+			if now != last {
+				last = now
+				changed()
+			}
+			mu.Unlock()
+		}
+		return snap
+	}
 }

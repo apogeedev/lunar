@@ -16,7 +16,7 @@ webtest:
 # Disposable profiles; no credentials, browser consent, provider requests or
 # quota. The installed-CLI stages run with the network limited to loopback.
 # Every part runs, and any failure fails the target. See qa/smoke/README.md.
-INTEGRATION_PKGS = ./internal/runtimes ./internal/codexrpc ./internal/opencode ./internal/codex
+INTEGRATION_PKGS = ./internal/runtimes ./internal/codexrpc ./internal/opencode ./internal/codex ./internal/summaries
 
 integration: build
 	@status=0; \

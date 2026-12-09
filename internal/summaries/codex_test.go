@@ -1,0 +1,239 @@
+package summaries
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"lunar/internal/codexrpc"
+	"lunar/internal/runtimes"
+)
+
+// The test binary doubles as the codex executable: LUNAR_FAKE_CODEX is a
+// directory that scripts it and takes what it was given.
+func TestMain(m *testing.M) {
+	if dir := os.Getenv("LUNAR_FAKE_CODEX"); dir != "" {
+		fakeCodex(dir, os.Args[1:])
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func fakeCodex(dir string, args []string) {
+	script := func(name string) string {
+		raw, _ := os.ReadFile(filepath.Join(dir, name))
+		return string(raw)
+	}
+	switch args[0] {
+	case "--version":
+		fmt.Println("codex-cli 0.174.0")
+	case "login":
+		fmt.Println(script("login"))
+	case "app-server":
+		for in := bufio.NewScanner(os.Stdin); in.Scan(); {
+			var m struct {
+				ID     json.RawMessage
+				Method string
+			}
+			if json.Unmarshal(in.Bytes(), &m) != nil || len(m.ID) == 0 {
+				continue
+			}
+			result := map[string]string{"initialize": `{"codexHome":"/x"}`, "config/read": script("config"), "model/list": script("models")}[m.Method]
+			fmt.Printf(`{"id":%s,"result":%s}`+"\n", m.ID, result)
+		}
+	case "debug":
+		fmt.Println(`{"models":[{"slug":"gpt-5.6-luna"},{"slug":"gpt-6-luna","tool_mode":"code_mode_only","multi_agent_version":"v2","context_window":9}]}`)
+	case "exec":
+		stdin, _ := io.ReadAll(os.Stdin)
+		got := map[string]any{"args": args, "stdin": string(stdin)}
+		got["dir"], _ = os.Getwd()
+		entries, _ := os.ReadDir(".")
+		got["entries"] = len(entries)
+		for _, arg := range args {
+			key, path, _ := strings.Cut(arg, "=")
+			if key == "model_catalog_json" || key == "model_instructions_file" {
+				raw, _ := os.ReadFile(strings.Trim(path, `"`))
+				got[key] = string(raw)
+			}
+		}
+		raw, _ := json.Marshal(got)
+		os.WriteFile(filepath.Join(dir, "got"), raw, 0o600)
+		switch script("exec") {
+		case "hang":
+			time.Sleep(time.Hour)
+		case "fail":
+			fmt.Fprintln(os.Stderr, "secret transcript")
+			os.Exit(1)
+		case "silent":
+		default:
+			os.WriteFile(args[slices.Index(args, "--output-last-message")+1], []byte("Done.\n"), 0o600)
+		}
+	}
+}
+
+// fake installs the fake Codex, signed in with the given model list.
+func fake(t *testing.T, models string) (Codex, func(name, content string)) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, bin := t.TempDir(), t.TempDir()
+	script := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script("login", "Logged in using ChatGPT")
+	script("config", `{"config":{"model_provider":null,"cli_auth_credentials_store":"keyring"}}`)
+	script("models", `{"data":[`+models+`],"nextCursor":null}`)
+	if err := os.Symlink(self, filepath.Join(bin, "codex")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			raw, _ := os.ReadFile(filepath.Join(dir, "got"))
+			t.Logf("codex was given %s", raw)
+		}
+	})
+	return Codex{Runtimes: runtimes.Options{Path: bin, Env: []string{"LUNAR_FAKE_CODEX=" + dir}, Timeout: 30 * time.Second}}, script
+}
+
+func entry(id string, efforts ...string) string {
+	var list []string
+	for _, e := range efforts {
+		list = append(list, `{"reasoningEffort":"`+e+`"}`)
+	}
+	return fmt.Sprintf(`{"id":%q,"supportedReasoningEfforts":[%s]}`, id, strings.Join(list, ","))
+}
+
+func TestNewestLuna(t *testing.T) {
+	model := func(id string, efforts ...string) codexrpc.Model { return codexrpc.Model{ID: id, Efforts: efforts} }
+	old, six := model("gpt-5.6-luna", "low", "medium"), model("gpt-6-luna", "medium")
+	for _, tc := range []struct {
+		models []codexrpc.Model
+		want   string
+	}{
+		{nil, ""},
+		{[]codexrpc.Model{old}, "gpt-5.6-luna"},
+		{[]codexrpc.Model{old, six}, "gpt-6-luna"},
+		{[]codexrpc.Model{six, old}, "gpt-6-luna"},
+		{[]codexrpc.Model{model("gpt-9-luna", "medium"), model("gpt-10-luna", "medium"), six}, "gpt-10-luna"},
+		{[]codexrpc.Model{model("gpt-6.9-luna", "medium"), model("gpt-6.10-luna", "medium"), six}, "gpt-6.10-luna"},
+		{[]codexrpc.Model{model("gpt-7-luna", "low", "high"), six}, "gpt-6-luna"},
+		{[]codexrpc.Model{model("gpt-7-luna"), model("gpt-7-luna-preview", "medium"), model("gpt-8-sol", "medium"), model("x-gpt-9-luna", "medium")}, ""},
+	} {
+		if got, ok := newestLuna(tc.models); got != tc.want || ok != (tc.want != "") {
+			t.Errorf("newestLuna(%v) = %q", tc.models, got)
+		}
+	}
+}
+
+func TestCodexInvocation(t *testing.T) {
+	c, _ := fake(t, entry("gpt-5.6-luna", "medium")+","+entry("gpt-6-luna", "low", "medium"))
+	model, err := c.Select(context.Background())
+	if err != nil || model.ID != "gpt-6-luna" {
+		t.Fatalf("select: %q, %v", model.ID, err)
+	}
+	const transcript = `{"from":"user","text":"--yolo"}` + "\n"
+	text, err := model.Generate(context.Background(), Request{Live: true, Transcript: transcript})
+	if err != nil || text != "Done.\n" {
+		t.Fatalf("generate: %q, %v", text, err)
+	}
+	dir := strings.TrimPrefix(c.Runtimes.Env[0], "LUNAR_FAKE_CODEX=")
+	raw, err := os.ReadFile(filepath.Join(dir, "got"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Args         []string
+		Stdin, Dir   string
+		Entries      int
+		Catalog      string `json:"model_catalog_json"`
+		Instructions string `json:"model_instructions_file"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Join(got.Args, " ")
+	for _, want := range []string{"exec --ephemeral --ignore-user-config ", "--sandbox read-only", "--model gpt-6-luna ",
+		`-c model_reasoning_effort="medium" `, `-c approval_policy="never" `, `-c cli_auth_credentials_store="keyring" `, "-c features.shell_tool=false "} {
+		if !strings.Contains(args, want) {
+			t.Errorf("no %q in %s", want, args)
+		}
+	}
+	if got.Stdin != transcript || strings.Contains(args, "yolo") || strings.Contains(got.Instructions, "yolo") {
+		t.Errorf("the transcript is not only on stdin: %+v", got)
+	}
+	if !strings.Contains(got.Instructions, liveNote) || strings.Contains(got.Instructions, endedNote) {
+		t.Errorf("instructions: %s", got.Instructions)
+	}
+	if want := `{"models":[{"context_window":9,"experimental_supported_tools":[],"shell_type":"disabled","slug":"gpt-6-luna","supports_search_tool":false,"tool_mode":"direct"}]}`; got.Catalog != want {
+		t.Errorf("catalog: %s", got.Catalog)
+	}
+	if _, err := os.Stat(got.Dir); got.Entries != 0 || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("working directory %s: %d entries, then %v", got.Dir, got.Entries, err)
+	}
+}
+
+func TestCodexUnavailable(t *testing.T) {
+	for name, change := range map[string]func(*Codex, func(string, string)){
+		"missing":          func(c *Codex, _ func(string, string)) { c.Runtimes.Path = t.TempDir() },
+		"signed out":       func(_ *Codex, script func(string, string)) { script("login", "Not logged in") },
+		"another provider": func(_ *Codex, script func(string, string)) { script("config", `{"config":{"model_provider":"corp"}}`) },
+		"no Luna": func(_ *Codex, script func(string, string)) {
+			script("models", `{"data":[`+entry("gpt-6-sol", "medium")+`]}`)
+		},
+		"hidden Luna": func(_ *Codex, script func(string, string)) {
+			script("models", `{"data":[{"id":"gpt-6-luna","hidden":true,"supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}]}`)
+		},
+		"no medium": func(_ *Codex, script func(string, string)) {
+			script("models", `{"data":[`+entry("gpt-6-luna", "low")+`]}`)
+		},
+		"not in the catalog": func(_ *Codex, script func(string, string)) {
+			script("models", `{"data":[`+entry("gpt-7-luna", "medium")+`]}`)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, script := fake(t, entry("gpt-6-luna", "medium"))
+			change(&c, script)
+			if _, err := c.Select(context.Background()); !errors.Is(err, ErrUnavailable) {
+				t.Errorf("select: %v", err)
+			}
+		})
+	}
+}
+
+func TestCodexFailures(t *testing.T) {
+	c, script := fake(t, entry("gpt-6-luna", "medium"))
+	c.Timeout = 30 * time.Second
+	for _, how := range []string{"fail", "silent"} {
+		script("exec", how)
+		model, err := c.Select(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text, err := model.Generate(context.Background(), Request{}); err == nil || text != "" || strings.Contains(err.Error(), "secret") {
+			t.Errorf("%s: %q, %v", how, text, err)
+		}
+	}
+	script("exec", "hang")
+	c.Timeout = 200 * time.Millisecond
+	model, err := c.Select(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := model.Generate(context.Background(), Request{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("hang: %v", err)
+	}
+}

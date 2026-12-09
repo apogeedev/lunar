@@ -26,8 +26,8 @@ const (
 
 // newHandler serves the embedded web assets, with the Overview at "/", and the
 // board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
-// writes are refused.
-func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker *folderpick.Picker, control *launch.Controller) (http.Handler, error) {
+// writes are refused. opened is told which card's history is being read.
+func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker *folderpick.Picker, control *launch.Controller, opened func(cardID string)) (http.Handler, error) {
 	assets, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		return nil, err
@@ -50,7 +50,7 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	})
 	app := newAppSession()
 	registerOnboarding(mux, app, flows, opts)
-	registerRuns(mux, app, agents, control)
+	registerRuns(mux, app, agents, control, opened)
 	registerInteraction(mux, app, control)
 	registerSettings(mux, store, picker)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {

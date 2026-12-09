@@ -114,6 +114,15 @@ A card's details list all of its conversations, the live one first and then the
 ended ones, newest first. Each has a link to exactly that run,
 `#conversation=<card id>&run=<run id>`; browser Back returns to the card and the
 entry. A continued run shows the history it inherited above its own, read-only.
+Lunar keeps a summary of one to three lines for each run, made in the background
+by the newest Codex Luna model your account offers, at medium effort. These are
+real model calls on your Codex account, and they send the run's transcript,
+shortened if long, to OpenAI whichever agent it was. A live run is summarized
+every 30 minutes if more than 200 characters were added, and every run once more
+when it ends. Runs from before this feature follow once you open a card: that
+card's first, then one every 30 minutes. Without a signed-in Codex, or with one
+set to another model provider, there are no new summaries and everything else
+works as usual.
 In a live conversation you can send a follow-up, or queue one while the agent is
 busy; Lunar delivers it once the agent is idle, even with the browser closed.
 Escape takes a queued message back, then stops the turn. End session stops that
