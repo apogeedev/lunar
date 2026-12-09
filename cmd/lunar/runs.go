@@ -61,7 +61,7 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, cont
 		}
 		writeJSON(w, http.StatusOK, run)
 	}))
-	mux.HandleFunc("GET /api/runs/{run}/events", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+	events := func(w http.ResponseWriter, r *http.Request) {
 		page, err := eventPage(r)
 		if err != nil {
 			writeError(w, runs.ErrInvalid)
@@ -73,6 +73,53 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, cont
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	}
+	mux.HandleFunc("GET /api/runs/{run}/events", app.guarded(events))
+	// A card's history, a page at a time: ?limit= ended runs, those following
+	// ?before=, which is the next of an earlier page.
+	mux.HandleFunc("GET /api/cards/{id}/runs", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		query, limit := r.URL.Query(), 0
+		if query.Has("limit") {
+			n, err := strconv.Atoi(query.Get("limit"))
+			if err != nil || n <= 0 {
+				writeError(w, runs.ErrInvalid)
+				return
+			}
+			limit = n
+		}
+		history, err := agents.History(r.Context(), r.PathValue("id"), query.Get("before"), limit)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, history)
+	}))
+	// One exact run of a card with the segments it descends from. An unknown run
+	// and another card's are both not found. A broken ancestry leaves the run
+	// itself readable. An ancestor's inherited events are those before through+1.
+	mux.HandleFunc("GET /api/cards/{id}/runs/{run}", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		run, err := agents.CardRun(r.Context(), r.PathValue("id"), r.PathValue("run"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		ancestry, err := agents.Ancestry(r.Context(), run.CardID, run.ID)
+		broken := errors.Is(err, runs.ErrLineage)
+		if err != nil && !broken {
+			writeError(w, err)
+			return
+		}
+		if broken {
+			ancestry = []runs.Segment{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"run": run, "ancestry": ancestry, "ancestryBroken": broken})
+	}))
+	mux.HandleFunc("GET /api/cards/{id}/runs/{run}/events", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := agents.CardRun(r.Context(), r.PathValue("id"), r.PathValue("run")); err != nil {
+			writeError(w, err)
+			return
+		}
+		events(w, r)
 	}))
 	mux.HandleFunc("POST /api/runs/{run}/end", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		run, err := control.End(r.Context(), r.PathValue("run"))

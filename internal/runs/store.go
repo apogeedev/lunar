@@ -86,6 +86,8 @@ type Run struct {
 	Disconnected   bool       `json:"disconnected"`
 	CreatedAt      time.Time  `json:"createdAt"`
 	EndedAt        *time.Time `json:"endedAt,omitempty"`
+	Lineage        *Lineage   `json:"lineage,omitempty"`
+	Summary        *Summary   `json:"summary,omitempty"`
 	RuntimeSession string     `json:"-"`
 	Socket         string     `json:"-"`
 	Pane           Pane       `json:"-"`
@@ -128,7 +130,13 @@ const schema = `CREATE TABLE IF NOT EXISTS runs(
 	pane_pid INTEGER NOT NULL DEFAULT 0,
 	runtime_session TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
-	ended_at INTEGER
+	ended_at INTEGER,
+	parent_run_id TEXT,
+	source_seq INTEGER,
+	resume_kind TEXT,
+	summary_text TEXT,
+	summary_model TEXT,
+	summary_seq INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS runs_one_live ON runs(card_id) WHERE state <> 'ended';
 CREATE UNIQUE INDEX IF NOT EXISTS runs_request ON runs(card_id, request_key);
@@ -145,7 +153,8 @@ CREATE TABLE IF NOT EXISTS events(
 ` + interactionSchema
 
 const columns = `id, card_id, cwd, runtime, model, effort, mode, state, end_reason, disconnected,
-	socket, server_pid, server_started, session_id, pane_id, pane_pid, runtime_session, created_at, ended_at`
+	socket, server_pid, server_started, session_id, pane_id, pane_pid, runtime_session, created_at, ended_at,
+	parent_run_id, source_seq, resume_kind, summary_text, summary_model, summary_seq`
 
 // store is the run database. It is safe for concurrent use.
 type store struct{ db *sql.DB }
@@ -161,7 +170,46 @@ func openStore(ctx context.Context, path string) (*store, error) {
 		db.Close()
 		return nil, fmt.Errorf("create run store: %w", err)
 	}
+	if err := migrate(ctx, db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("upgrade run store: %w", err)
+	}
 	return &store{db}, nil
+}
+
+// added are the columns of runs that a store made before them lacks. All are
+// nullable, so the runs already there stay valid.
+var added = []struct{ name, kind string }{
+	{"parent_run_id", "TEXT"}, {"source_seq", "INTEGER"}, {"resume_kind", "TEXT"},
+	{"summary_text", "TEXT"}, {"summary_model", "TEXT"}, {"summary_seq", "INTEGER"},
+}
+
+// migrate brings an older store up to the schema. Its transaction takes the
+// write lock at once, so processes opening together do not add a column twice.
+func migrate(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, c := range added {
+		var have bool
+		err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name = ?`, c.name).Scan(&have)
+		if err != nil {
+			return err
+		}
+		if have {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE runs ADD COLUMN `+c.name+` `+c.kind); err != nil {
+			return err
+		}
+	}
+	// A card's history in order; the rowid that breaks ties is part of any index.
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS runs_history ON runs(card_id, created_at)`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type row interface{ Scan(...any) error }
@@ -169,11 +217,13 @@ type row interface{ Scan(...any) error }
 func scanRun(r row) (Run, error) {
 	var run Run
 	var created int64
-	var ended sql.NullInt64
+	var ended, sourceSeq, summarySeq sql.NullInt64
+	var parent, kind, summary, model sql.NullString
 	err := r.Scan(&run.ID, &run.CardID, &run.Cwd, &run.Runtime, &run.Model, &run.Effort, &run.Mode,
 		&run.State, &run.EndReason, &run.Disconnected, &run.Socket,
 		&run.Pane.ServerPID, &run.Pane.ServerStarted, &run.Pane.SessionID, &run.Pane.PaneID, &run.Pane.PanePID,
-		&run.RuntimeSession, &created, &ended)
+		&run.RuntimeSession, &created, &ended,
+		&parent, &sourceSeq, &kind, &summary, &model, &summarySeq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, ErrNotFound
 	}
@@ -185,6 +235,16 @@ func scanRun(r row) (Run, error) {
 		t := time.UnixMilli(ended.Int64).UTC()
 		run.EndedAt = &t
 	}
+	if parent.Valid || sourceSeq.Valid || kind.Valid {
+		run.Lineage = &Lineage{ParentID: parent.String, Kind: ResumeKind(kind.String), SourceSeq: sourceSeq.Int64}
+		// A missing cutoff is damage, not an empty parent.
+		if !sourceSeq.Valid {
+			run.Lineage.SourceSeq = -1
+		}
+	}
+	if summary.Valid {
+		run.Summary = &Summary{Text: summary.String, Model: model.String, Seq: summarySeq.Int64}
+	}
 	return run, nil
 }
 
@@ -193,7 +253,10 @@ func (s *store) run(ctx context.Context, id string) (Run, error) {
 }
 
 func (s *store) runs(ctx context.Context, where string, args ...any) ([]Run, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+columns+` FROM runs WHERE `+where+` ORDER BY created_at, rowid`, args...)
+	return scanRuns(s.db.QueryContext(ctx, `SELECT `+columns+` FROM runs WHERE `+where+` ORDER BY created_at, rowid`, args...))
+}
+
+func scanRuns(rows *sql.Rows, err error) ([]Run, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read runs: %w", err)
 	}
@@ -212,8 +275,9 @@ func (s *store) runs(ctx context.Context, where string, args ...any) ([]Run, err
 // reserve inserts a Reserved run. A repeated request key returns the run it
 // first made, with created false; a card with a live run returns that run and
 // ErrCardBusy. A kickoff is stored with a new run or not at all, so whoever finds
-// the run also finds what it was asked.
-func (s *store) reserve(ctx context.Context, spec Spec, key, socket string, kickoff *Kickstart) (run Run, created bool, err error) {
+// the run also finds what it was asked. A continuation's lineage is fixed in the
+// same step, and its key is not reused for another parent or kind.
+func (s *store) reserve(ctx context.Context, spec Spec, key, socket string, kickoff *Kickstart, from *Continuation) (run Run, created bool, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Run{}, false, fmt.Errorf("reserve run: %w", err)
@@ -223,7 +287,11 @@ func (s *store) reserve(ctx context.Context, spec Spec, key, socket string, kick
 		run, err = scanRun(tx.QueryRowContext(ctx,
 			`SELECT `+columns+` FROM runs WHERE card_id = ? AND request_key = ?`, spec.CardID, key))
 		if err == nil {
-			if run.Spec != spec {
+			var made Continuation
+			if run.Lineage != nil {
+				made = Continuation{run.Lineage.ParentID, run.Lineage.Kind}
+			}
+			if run.Spec != spec || (from == nil) != (run.Lineage == nil) || from != nil && *from != made {
 				return Run{}, false, errKeyMismatch
 			}
 			return run, false, nil
@@ -240,6 +308,14 @@ func (s *store) reserve(ctx context.Context, spec Spec, key, socket string, kick
 	if !errors.Is(err, ErrNotFound) {
 		return Run{}, false, err
 	}
+	var lineage *Lineage
+	var parent, kind, sourceSeq any // NULL for a fresh run
+	if from != nil {
+		if lineage, err = lineageOf(ctx, tx, spec, *from); err != nil {
+			return Run{}, false, err
+		}
+		parent, kind, sourceSeq = lineage.ParentID, lineage.Kind, lineage.SourceSeq
+	}
 	id := ""
 	if kickoff != nil {
 		id = kickoff.RunID
@@ -249,13 +325,14 @@ func (s *store) reserve(ctx context.Context, spec Spec, key, socket string, kick
 			return Run{}, false, err
 		}
 	}
-	run = Run{ID: id, Spec: spec, State: Reserved, Socket: socket,
+	run = Run{ID: id, Spec: spec, State: Reserved, Socket: socket, Lineage: lineage,
 		CreatedAt: time.UnixMilli(time.Now().UnixMilli()).UTC()}
 	_, err = tx.ExecContext(ctx, `INSERT INTO runs
-		(id, card_id, request_key, cwd, runtime, model, effort, mode, state, socket, created_at)
-		VALUES (?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(id, card_id, request_key, cwd, runtime, model, effort, mode, state, socket, created_at,
+			parent_run_id, resume_kind, source_seq)
+		VALUES (?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.ID, spec.CardID, key, spec.Cwd, spec.Runtime, spec.Model, spec.Effort, spec.Mode,
-		run.State, socket, run.CreatedAt.UnixMilli())
+		run.State, socket, run.CreatedAt.UnixMilli(), parent, kind, sourceSeq)
 	if err != nil {
 		return Run{}, false, fmt.Errorf("reserve run: %w", err)
 	}

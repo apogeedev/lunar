@@ -87,3 +87,62 @@ func TestRunAPI(t *testing.T) {
 	do("GET", "/api/runs", "token", http.StatusOK, `{"runs":[]}`)
 	do("GET", "/api/cards/c/run", "token", http.StatusOK, `"state":"ended"`)
 }
+
+func TestCardHistoryAPI(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux is not installed")
+	}
+	ctx := context.Background()
+	agents := testRuns(t)
+	mux := http.NewServeMux()
+	registerRuns(mux, "token", agents, launch.New(agents, nil, launch.Options{}))
+	get := func(path, token string, status int, contains ...string) {
+		t.Helper()
+		req := httptest.NewRequest("GET", "http://127.0.0.1"+path, nil)
+		req.Header.Set(sessionHeader, token)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		for _, want := range contains {
+			if rec.Code != status || !strings.Contains(rec.Body.String(), want) {
+				t.Errorf("GET %s: status %d, body %q, want %q", path, rec.Code, rec.Body.String(), want)
+			}
+		}
+	}
+	sleep := func(runs.Run) (runs.Command, error) { return runs.Command{Argv: []string{"/bin/sleep", "60"}}, nil }
+	spec := runs.Spec{CardID: "c", Cwd: t.TempDir(), Runtime: "fixture"}
+	parent, err := agents.Start(ctx, spec, "", sleep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { agents.End(ctx, parent.ID) })
+	for _, key := range []string{"one", "two"} {
+		if _, _, err := agents.Append(ctx, parent.ID, key, "notice", json.RawMessage(`{"text":"`+key+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := agents.End(ctx, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	child, err := agents.StartContinuation(ctx, spec, "", runs.Continuation{ParentID: parent.ID, Kind: runs.Native}, sleep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { agents.End(ctx, child.ID) })
+
+	list, exact := "/api/cards/c/runs", "/api/cards/c/runs/"+parent.ID
+	for _, path := range []string{list, exact, exact + "/events"} {
+		get(path, "wrong", http.StatusForbidden, "no_session")
+	}
+	get("/api/cards/none/runs", "token", http.StatusOK, `{"runs":[],"total":0}`)
+	get(list+"?limit=1", "token", http.StatusOK, `"total":2`, `"id":"`+child.ID+`"`, `"id":"`+parent.ID+`"`,
+		`"parentRuntime":"fixture"`)
+	get(list+"?limit=0", "token", http.StatusBadRequest, "invalid")
+	get(list+"?before=missing", "token", http.StatusNotFound, "run_not_found")
+	get(exact, "token", http.StatusOK, `"ancestry":[]`, `"ancestryBroken":false`, `"id":"`+parent.ID+`"`)
+	get("/api/cards/c/runs/"+child.ID, "token", http.StatusOK, `"through":2`, `"sourceSeq":2`)
+	get(exact+"/events?before=2", "token", http.StatusOK, `"text":"one"`)
+	for _, path := range []string{"/api/cards/other/runs/" + parent.ID, "/api/cards/other/runs/" + parent.ID + "/events",
+		"/api/cards/c/runs/missing", "/api/cards/c/runs/missing/events"} {
+		get(path, "token", http.StatusNotFound, `{"error":"run_not_found"}`)
+	}
+}
