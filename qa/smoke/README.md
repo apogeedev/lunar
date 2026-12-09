@@ -129,7 +129,7 @@ The real dialog is a manual check on macOS. Run
 `tools/build.sh --launch -data /tmp/lunar-demo -addr 127.0.0.1:0`, open
 Settings > Folders and confirm that:
 
-1. "Add repo…" brings the chooser to the front.
+1. The chooser appears within about a second of clicking "Add repo…".
 2. Choosing a folder whose name has spaces lists its full path.
 3. "Cancel" in a second chooser changes nothing and shows no message.
 4. Ctrl-C with a chooser open closes it.

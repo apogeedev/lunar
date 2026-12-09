@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -23,9 +25,21 @@ func TestPick(t *testing.T) {
 	p := New()
 	defer p.Close()
 
-	fake(t, `printf '/Users/x/my project /\n'`)
+	argsFile := filepath.Join(t.TempDir(), "args")
+	fake(t, `printf '%s\n' "$@" > '`+argsFile+`'; printf '/Users/x/my project /\n'`)
 	if got, err := p.Pick(context.Background()); err != nil || got != "/Users/x/my project /" {
 		t.Errorf("choice: %q, %v", got, err)
+	}
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if slices.Contains(got, "activate") {
+		t.Errorf("osascript args include activate: %q", got)
+	}
+	if !slices.Contains(got, `POSIX path of (choose folder with prompt "Choose a folder for Lunar")`) {
+		t.Errorf("osascript args lack the choose-folder script: %q", got)
 	}
 	fake(t, `echo 'execution error: User canceled. (-128)' >&2; exit 1`)
 	if _, err := p.Pick(context.Background()); !errors.Is(err, ErrCancelled) {

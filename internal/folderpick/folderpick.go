@@ -20,7 +20,6 @@ var (
 
 // The script is fixed: nothing from a request reaches it.
 var args = []string{
-	"-e", "activate",
 	"-e", `POSIX path of (choose folder with prompt "Choose a folder for Lunar")`,
 }
 
