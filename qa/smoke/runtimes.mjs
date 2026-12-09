@@ -578,8 +578,17 @@ try {
       if (!refusals[id]) {
         // Codex trims both ends, and the transcript then says so.
         const want = id === "codex" ? text.trim() : text;
+        const sent = (await eventsOf(run)).at(-1).seq;
+        // The model having the message does not end its turn, and until the page
+        // shows that turn it still shows the Idle from before it.
+        const over = async () => {
+          const events = (await eventsOf(run)).filter((e) => e.seq > sent);
+          const asked = events.find((e) => e.kind === "message" && e.payload.role === "user");
+          const status = events.findLast((e) => e.kind === "status");
+          return asked !== undefined && status?.payload.state === "idle" && status.seq > asked.seq;
+        };
         await say(text);
-        const arrived = await until(() => exactly(id, want) === 1, 45000) && await idle();
+        const arrived = await until(() => exactly(id, want) === 1, 45000) && await until(over, 45000) && await idle();
         check(`${what}: ${want === text ? "unchanged" : "trimmed"} at the model, once`, arrived && exactly(id, want) === 1, JSON.stringify(received.at(-1).text));
         check("  and confirmed", (await viewOf(run)).queue.state === "delivered");
         if (want !== text) {
