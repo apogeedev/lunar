@@ -521,7 +521,8 @@ func TestStopSocketIgnoresSocketThroughSymlink(t *testing.T) {
 }
 
 // A socket is the directory's only as a direct entry of it, spelled as such,
-// that is not a symbolic link; a removed one still is.
+// whatever is at that name now: a removed one, or one replaced by a symbolic
+// link, still is.
 func TestInDirOwns(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Symlink("/tmp", filepath.Join(dir, "link")); err != nil {
@@ -531,7 +532,7 @@ func TestInDirOwns(t *testing.T) {
 	for s, want := range map[string]bool{
 		dir + "/s":         true,
 		dir + "/gone":      true,
-		dir + "/link":      false,
+		dir + "/link":      true,
 		dir + "/link/../s": false,
 		dir + "/./s":       false,
 		dir + "//s":        false,
@@ -549,6 +550,53 @@ func TestInDirOwns(t *testing.T) {
 	a := atSocket(dir + "/s")
 	if !a.owns(dir+"/s") || a.owns(dir+"/link/../s") || a.owns(dir+"/./s") {
 		t.Error("atSocket owns other than its socket as spelled")
+	}
+}
+
+// A server whose socket was replaced by a symbolic link, here to an unrelated
+// server's socket, is still the directory's and ends before the directory goes;
+// the unrelated server, whose arguments name its own socket, is left alone.
+func TestDirEndsServerWhoseSocketIsNowSymlink(t *testing.T) {
+	needTmux(t)
+	var pid int
+	var dir string
+	removedAlive := true
+	defer func(was func(string) error) { removeAll = was }(removeAll)
+	removeAll = func(path string) error {
+		if path == dir {
+			removedAlive = alive(pid)
+		}
+		return os.RemoveAll(path)
+	}
+	foreign, err := os.MkdirTemp("/tmp", "lu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(foreign) })
+	ft := &fakeT{TB: t}
+	dir = Dir(ft, "lt")
+	socket := filepath.Join(dir, "s")
+	unrelatedAt(t, filepath.Join(foreign, "sock"), nil, socket)
+	pid = start(t, socket, "/bin/sh", "-c", "trap '' HUP TERM; exec /bin/sleep 60")
+	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+	if err := os.Remove(socket); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(foreign, "sock"), socket); err != nil {
+		t.Fatal(err)
+	}
+	ft.fail()
+	if len(ft.errors) > 0 {
+		t.Errorf("teardown reported %q", ft.errors)
+	}
+	if !exited(pid) {
+		t.Errorf("fixture server %d survived teardown", pid)
+	}
+	if removedAlive {
+		t.Error("socket directory removed while its server was running")
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("socket directory left: %v", err)
 	}
 }
 

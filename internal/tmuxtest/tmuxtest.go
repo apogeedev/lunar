@@ -99,10 +99,14 @@ type owner struct {
 }
 
 // inDir owns the sockets of the directory dir: those a server names, as it was
-// started with them, as a direct entry of dir that is not a symbolic link. The
-// name is taken literally, never cleaned: in dir/link/../s the filesystem
-// resolves .. from wherever link points, so cleaning it to dir/s would claim a
-// socket that may be outside dir.
+// started with them, as a direct entry of dir. The name is taken literally,
+// never cleaned: in dir/link/../s the filesystem resolves .. from wherever link
+// points, so cleaning it to dir/s would claim a socket that may be outside dir.
+// What is at that name now does not matter: a server started there is dir's
+// even if its socket was removed or replaced, say by a symbolic link to another
+// server's socket, since teardown signals the server it finds in the process
+// table and never connects through the name; the other server's own arguments
+// name its own socket.
 func inDir(dir string) owner {
 	dir = filepath.Clean(dir)
 	prefix := dir + string(filepath.Separator)
@@ -111,11 +115,7 @@ func inDir(dir string) owner {
 		needle: prefix,
 		owns: func(s string) bool {
 			name, ok := strings.CutPrefix(s, prefix)
-			if !ok || name == "" || name == "." || name == ".." || strings.ContainsRune(name, filepath.Separator) {
-				return false
-			}
-			info, err := os.Lstat(s)
-			return err != nil || info.Mode()&os.ModeSymlink == 0 // a removed socket is still the directory's
+			return ok && name != "" && name != "." && name != ".." && !strings.ContainsRune(name, filepath.Separator)
 		},
 	}
 }
