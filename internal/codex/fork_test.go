@@ -388,3 +388,71 @@ func TestForkThatRefersToHistoryItsSourceLacksFails(t *testing.T) {
 		}
 	}
 }
+
+// chain writes a root rollout numbered as codex-cli 0.174 writes it, and a
+// continuation of it that refers to it, and returns the root's lines and the
+// boundary a continuation of the continuation refers to.
+func chain(t *testing.T, home string, now time.Time) (root []string, m int) {
+	t.Helper()
+	n := len(history) + 1
+	root = []string{numbered(0, meta(parent, "", now.Add(-time.Hour)))}
+	for i, h := range history {
+		root = append(root, numbered(i+1, h))
+	}
+	write(t, home, parent, root...)
+	write(t, home, childB, referring(childB, parent, now.Add(-time.Minute), n), numbered(n+1, settings),
+		numbered(n+2, `{"type":"event_msg","payload":{"type":"task_started"}}`),
+		numbered(n+3, `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"b1","content":[{"type":"text","text":"only in b"}]}}}`))
+	return root, n + 4
+}
+
+// A native continuation of a continuation refers to its whole history by
+// ordinal, though its source holds only the part after its own boundary and
+// leaves the rest to the root.
+func TestForkOfAForkThatRefersToItsSourceBindsByOrdinal(t *testing.T) {
+	a, home := forkAdapter(t)
+	now := time.Now()
+	_, m := chain(t, home, now)
+	run := forkRun("c", now)
+	start(t, a, run, childB)
+	c := write(t, home, childC, referring(childC, childB, now.Add(time.Second), m), numbered(m+1, settings))
+	seen := observe(t, a, run, composerFrame(placeholder), "")
+	if seen.RuntimeSession != childC || len(seen.Records) != 0 {
+		t.Fatalf("session %q records %v", seen.RuntimeSession, kinds(seen))
+	}
+	extend(t, c, numbered(m+2, `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"c1","content":[{"type":"text","text":"only in c"}]}}}`))
+	next := observe(t, a, run, composerFrame(placeholder), seen.Cursor)
+	if len(next.Records) != 1 || !strings.Contains(string(next.Records[0].Payload), "only in c") {
+		t.Fatalf("records %v", next.Records)
+	}
+}
+
+func TestForkOfAForkFailsWhenTheChainLacksItsHistory(t *testing.T) {
+	for name, damage := range map[string]func(home string, root []string, m int) int{
+		// The boundary lies past the end of the source's own record.
+		"past the source": func(_ string, _ []string, m int) int { return m + 1 },
+		// The root lost what the source leaves to it.
+		"root truncated": func(home string, root []string, m int) int { write(t, home, parent, root[:2]...); return m },
+		// The root is gone.
+		"root removed": func(home string, _ []string, m int) int {
+			found, _ := filepath.Glob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*"+parent+".jsonl"))
+			for _, f := range found {
+				os.Remove(f)
+			}
+			return m
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, home := forkAdapter(t)
+			now := time.Now()
+			root, m := chain(t, home, now)
+			k := damage(home, root, m)
+			run := forkRun("c", now)
+			start(t, a, run, childB)
+			write(t, home, childC, referring(childC, childB, now.Add(time.Second), k), numbered(k+1, settings))
+			if _, err := a.Observe(context.Background(), run, composerFrame(placeholder), ""); !errors.Is(err, launch.ErrNativeUnavailable) {
+				t.Errorf("%v", err)
+			}
+		})
+	}
+}
