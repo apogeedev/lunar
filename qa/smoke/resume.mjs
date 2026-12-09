@@ -113,6 +113,23 @@ try {
   const history = await (await api(`/api/cards/${card}/runs`)).json();
   check("one run was made, however often Play was pressed", history.total === 2, JSON.stringify(history.total));
   check("and the source is unchanged", history.runs.some((run) => run.id === source && run.state === "ended"));
+
+  step("Restart");
+  const newRun = history.runs.find((run) => run.id !== source && run.state !== "ended")?.id;
+  check("the continuation is the live run", Boolean(newRun));
+  await server.stop();
+  server = await startLunar(data, { PATH: process.env.PATH, HOME: work }, "127.0.0.1:0", join(dirname(binary), "lunar-fixture"));
+  const token2 = (await (await fetch(`${server.url}/api/session`)).json()).token;
+  const api2 = (path) => fetch(server.url + path, { headers: { "X-Lunar-Session": token2 } });
+  const after = await (await api2(`/api/cards/${card}/runs`)).json();
+  check("the same two runs survive", after.total === 2, JSON.stringify(after.total));
+  check("the source is still ended and the continuation is not a second live run", after.runs.filter((run) => run.state !== "ended").length === 1 && after.runs.some((run) => run.id === source && run.state === "ended"));
+  check("the read-only archive is unchanged", (await (await api2(`/api/cards/${card}/runs/${source}/events`)).text()).includes("It is in the parser."));
+  await page.goto(server.url);
+  await page.locator(`.card-open[data-id="${card}"]`).click();
+  await dialog.waitFor();
+  check("the card still lists both conversations", await until(async () => (await dialog.locator("li[data-run]").count()) === 2));
+  check("no resume is offered beside the live one", (await dialog.getByRole("button", { name: /^(Resume|Change agent)/ }).count()) === 0);
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await browser?.close();

@@ -88,3 +88,9 @@ and spend quota, so they are done by hand, only when someone chooses to, with
 - A model choosing by itself to ask a question or offer a plan.
 - The provider's own quota, rate limit and sign-in errors, which a loopback
   server can only imitate.
+
+## History and resume persistence
+
+| Case | Tests |
+| --- | --- |
+| Continuation survives an app restart | `smoke/resume.mjs` "Restart": same two runs, one live, source archive unchanged, no resume offered beside the live run |
