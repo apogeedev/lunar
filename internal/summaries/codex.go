@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,13 +28,13 @@ const effort = "medium"
 var luna = regexp.MustCompile(`^gpt-(\d{1,6}(?:\.\d{1,6})*)-luna$`)
 
 // newestLuna picks the Luna with the highest version among the account's visible
-// models that take the effort.
-func newestLuna(models []codexrpc.Model) (string, bool) {
+// models that take the effort and that the installed CLI can prepare.
+func newestLuna(models []codexrpc.Model, local func(id string) bool) (string, bool) {
 	var id string
 	var newest []int
 	for _, m := range models {
 		match := luna.FindStringSubmatch(m.ID)
-		if match == nil || !slices.Contains(m.Efforts, effort) {
+		if match == nil || !slices.Contains(m.Efforts, effort) || !local(m.ID) {
 			continue
 		}
 		var version []int
@@ -89,11 +90,15 @@ func (c Codex) Select(ctx context.Context) (Model, error) {
 	if err != nil {
 		return Model{}, fmt.Errorf("find a summary model: %w", err)
 	}
-	id, ok := newestLuna(models)
+	local, err := c.catalog(ctx, path)
+	if err != nil {
+		return Model{}, err
+	}
+	id, ok := newestLuna(models, func(id string) bool { return local[id] != nil })
 	if !ok {
 		return Model{}, ErrUnavailable
 	}
-	catalog, err := c.toolless(ctx, path, id)
+	catalog, err := toolless(local[id])
 	if err != nil {
 		return Model{}, err
 	}
@@ -109,9 +114,8 @@ func (c Codex) env() []string {
 	return os.Environ()
 }
 
-// toolless is Codex's own catalog entry of a model, without the tools and the
-// agent instructions that the entry brings whatever the configuration says.
-func (c Codex) toolless(ctx context.Context, path, id string) ([]byte, error) {
+// catalog is the installed CLI's own model catalog, by slug.
+func (c Codex) catalog(ctx context.Context, path string) (map[string]map[string]any, error) {
 	var out bytes.Buffer
 	if err := c.run(ctx, path, os.TempDir(), []string{"debug", "models"}, "", &out); err != nil {
 		return nil, fmt.Errorf("read the model catalog: %w", err)
@@ -122,19 +126,29 @@ func (c Codex) toolless(ctx context.Context, path, id string) ([]byte, error) {
 	if json.Unmarshal(out.Bytes(), &catalog) != nil {
 		return nil, errors.New("read the model catalog: not JSON")
 	}
+	bySlug := map[string]map[string]any{}
 	for _, m := range catalog.Models {
-		if m["slug"] != id {
-			continue
+		if slug, ok := m["slug"].(string); ok && m != nil {
+			bySlug[slug] = m
 		}
-		for _, key := range []string{"multi_agent_version", "apply_patch_tool_type", "default_service_tier",
-			"model_messages", "upgrade", "availability_nux"} {
-			delete(m, key)
-		}
-		m["tool_mode"], m["shell_type"] = "direct", "disabled"
-		m["experimental_supported_tools"], m["supports_search_tool"] = []string{}, false
-		return json.Marshal(map[string]any{"models": []any{m}})
 	}
-	return nil, ErrUnavailable
+	return bySlug, nil
+}
+
+// toolless is a catalog entry of a model without the tools and the agent
+// instructions that the entry brings whatever the configuration says.
+func toolless(entry map[string]any) ([]byte, error) {
+	if entry == nil {
+		return nil, ErrUnavailable
+	}
+	m := maps.Clone(entry)
+	for _, key := range []string{"multi_agent_version", "apply_patch_tool_type", "default_service_tier",
+		"model_messages", "upgrade", "availability_nux"} {
+		delete(m, key)
+	}
+	m["tool_mode"], m["shell_type"] = "direct", "disabled"
+	m["experimental_supported_tools"], m["supports_search_tool"] = []string{}, false
+	return json.Marshal(map[string]any{"models": []any{m}})
 }
 
 const instructions = `You summarize the record of a conversation between a user and a coding agent for a history list.

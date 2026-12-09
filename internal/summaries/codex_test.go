@@ -51,7 +51,11 @@ func fakeCodex(dir string, args []string) {
 			fmt.Printf(`{"id":%s,"result":%s}`+"\n", m.ID, result)
 		}
 	case "debug":
-		fmt.Println(`{"models":[{"slug":"gpt-5.6-luna"},{"slug":"gpt-6-luna","tool_mode":"code_mode_only","multi_agent_version":"v2","context_window":9}]}`)
+		if local := script("local"); local != "" {
+			fmt.Println(local)
+		} else {
+			fmt.Println(`{"models":[{"slug":"gpt-5.6-luna"},{"slug":"gpt-6-luna","tool_mode":"code_mode_only","multi_agent_version":"v2","context_window":9}]}`)
+		}
 	case "exec":
 		stdin, _ := io.ReadAll(os.Stdin)
 		got := map[string]any{"args": args, "stdin": string(stdin)}
@@ -118,6 +122,7 @@ func entry(id string, efforts ...string) string {
 }
 
 func TestNewestLuna(t *testing.T) {
+	all := func(string) bool { return true }
 	model := func(id string, efforts ...string) codexrpc.Model { return codexrpc.Model{ID: id, Efforts: efforts} }
 	old, six := model("gpt-5.6-luna", "low", "medium"), model("gpt-6-luna", "medium")
 	for _, tc := range []struct {
@@ -133,9 +138,43 @@ func TestNewestLuna(t *testing.T) {
 		{[]codexrpc.Model{model("gpt-7-luna", "low", "high"), six}, "gpt-6-luna"},
 		{[]codexrpc.Model{model("gpt-7-luna"), model("gpt-7-luna-preview", "medium"), model("gpt-8-sol", "medium"), model("x-gpt-9-luna", "medium")}, ""},
 	} {
-		if got, ok := newestLuna(tc.models); got != tc.want || ok != (tc.want != "") {
+		if got, ok := newestLuna(tc.models, all); got != tc.want || ok != (tc.want != "") {
 			t.Errorf("newestLuna(%v) = %q", tc.models, got)
 		}
+	}
+	notSeven := func(id string) bool { return id != "gpt-7-luna" }
+	if got, _ := newestLuna([]codexrpc.Model{model("gpt-7-luna", "medium"), six, old}, notSeven); got != "gpt-6-luna" {
+		t.Errorf("newestLuna without a local gpt-7-luna = %q", got)
+	}
+	if got, ok := newestLuna([]codexrpc.Model{six}, func(string) bool { return false }); ok {
+		t.Errorf("newestLuna with no local model = %q", got)
+	}
+}
+
+// A Luna the account sees but the installed CLI does not know yet is skipped
+// for the newest one both know, until the CLI knows it too.
+func TestCodexSelectsWhatBothCatalogsKnow(t *testing.T) {
+	c, script := fake(t, entry("gpt-7-luna", "medium")+","+entry("gpt-6-luna", "medium"))
+	model, err := c.Select(context.Background())
+	if err != nil || model.ID != "gpt-6-luna" {
+		t.Fatalf("select: %q, %v", model.ID, err)
+	}
+	if _, err := model.Generate(context.Background(), Request{}); err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	dir := strings.TrimPrefix(c.Runtimes.Env[0], "LUNAR_FAKE_CODEX=")
+	raw, err := os.ReadFile(filepath.Join(dir, "got"))
+	if err != nil || !strings.Contains(string(raw), "--model\",\"gpt-6-luna") ||
+		!strings.Contains(string(raw), `model_reasoning_effort=\"medium\"`) {
+		t.Fatalf("generated with %s, %v", raw, err)
+	}
+	script("local", `{"models":[{"slug":"gpt-6-luna"},{"slug":"gpt-7-luna"}]}`)
+	if model, err = c.Select(context.Background()); err != nil || model.ID != "gpt-7-luna" {
+		t.Fatalf("select once both know gpt-7-luna: %q, %v", model.ID, err)
+	}
+	script("local", `{"models":[{"slug":"gpt-5-luna"}]}`)
+	if _, err = c.Select(context.Background()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("select with no common Luna: %v", err)
 	}
 }
 

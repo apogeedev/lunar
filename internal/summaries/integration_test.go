@@ -55,7 +55,11 @@ func TestIntegrationSummaryHasNoTools(t *testing.T) {
 			`model_providers.mock={name="mock",base_url="` + server.URL + `/v1",wire_api="responses"}`},
 	}
 	const id = "gpt-6-luna"
-	catalog, err := c.toolless(context.Background(), path, id)
+	local, err := c.catalog(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := toolless(local[id])
 	if err != nil {
 		t.Fatal(err)
 	}
