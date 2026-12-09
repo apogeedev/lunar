@@ -681,6 +681,7 @@ function conversation(card, pinned, run) {
   document.body.insertBefore(root, document.getElementById("toast"));
 
   let composing = null; // the composer, once the run is known
+  let greeted = false; // a continuation's composer has had the keyboard
 
   // A live run gets a composer; an ended one only shows what was not delivered.
   function compose() {
@@ -696,6 +697,14 @@ function conversation(card, pinned, run) {
     }
     if (ended) composing.finish();
     else composing.update(run);
+    // A continuation opens ready for the user's first words, which only they
+    // write. Once, and only if the keyboard has not been taken elsewhere.
+    if (!ended && run.lineage && !greeted) {
+      greeted = true;
+      // Focus the board left behind when a dialog closed does not count as taken.
+      const held = document.activeElement;
+      if (!held || held === document.body || root.contains(held) || !held.closest("dialog, input, textarea, select, [contenteditable]")) composing.focus();
+    }
   }
 
   details.addEventListener("click", () => showDetails(card, { focusRun: pinned ?? current.run?.id }));
@@ -1080,7 +1089,8 @@ function conversation(card, pinned, run) {
       banner.watch();
     }
     current.update();
-    scroller.focus({ preventScroll: true });
+    // A continuation waits for the user's first words, so the composer keeps the keyboard.
+    if (!(composing && current.run?.lineage && !current.ended)) scroller.focus({ preventScroll: true });
   });
   return current;
 }

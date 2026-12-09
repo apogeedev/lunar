@@ -485,6 +485,30 @@ dialog.card-detail {
 @media (pointer: coarse) {
   .card-detail .read { padding: 8px 0; }
 }
+.card-detail .resume, .card-detail .change { padding: 0; background: none; border: 0; color: var(--work-text); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; text-decoration: underline; cursor: pointer; }
+.card-detail .resume { font-weight: 600; }
+.card-detail .resume:focus-visible, .card-detail .change:focus-visible, .card-detail .jump:focus-visible { outline: 2px solid var(--work); outline-offset: 2px; }
+/* Beside Resume on hover and keyboard focus; always where there is no hover, or no Resume. */
+.card-detail .change:not(.always) { opacity: 0; }
+.card-detail .history li:hover .change, .card-detail .history li:focus-within .change, .card-detail .change:focus-visible { opacity: 1; }
+@media (hover: none) {
+  .card-detail .change:not(.always) { opacity: 1; }
+}
+@media (pointer: coarse) {
+  .card-detail .resume, .card-detail .change { padding: 8px 0; }
+}
+.card-detail .resume-note { margin-top: 4px; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
+.card-detail .live-note { margin: -4px 0 10px; }
+.card-detail .resume-error { margin-top: 4px; color: var(--review-text); font-size: 11.5px; }
+.card-detail .resume-error:empty { display: none; }
+.card-detail .resume-error .jump { padding: 0; background: none; border: 0; color: var(--work-text); font: inherit; text-decoration: underline; cursor: pointer; }
+.continue-source { margin-bottom: 12px; color: var(--muted); font-size: 12px; }
+.continue-source p { margin-top: 4px; overflow-wrap: anywhere; }
+.continue-source strong { color: var(--text); }
+.continue-folder { font-size: 11px; }
+.continue-history { margin-top: 12px; color: var(--muted); font-size: 12px; }
+.continue-history ul { margin: 4px 0; padding-left: 16px; list-style: disc; }
+.continue-history .launch-hint { margin-top: 4px; }
 
 .inherited:empty { display: none; }
 .divider { margin: 12px 0; padding-top: 8px; border-top: 1px solid var(--line); color: var(--muted); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center; }

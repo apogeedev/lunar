@@ -125,6 +125,35 @@ export async function loadCardRun(card, run) {
   return (await session(path, { signal: AbortSignal.timeout(10000) })).json();
 }
 
+const cardRunPath = (card, run) => `/api/cards/${encodeURIComponent(card)}/runs/${encodeURIComponent(run)}`;
+
+// What an ended run of the card can be continued with now: { run, live?, native,
+// nativeReason? }. A run that is not this card's fails with run_not_found.
+export async function loadResume(card, run) {
+  return (await session(`${cardRunPath(card, run)}/resume`, { signal: AbortSignal.timeout(10000) })).json();
+}
+
+// What a handoff of the run to `runtime` would make available, without its
+// text: { segments: [{ runId, runtime, model, items, omitted }], bytes, omitted }.
+export async function loadBriefing(card, run, runtime) {
+  const path = `${cardRunPath(card, run)}/briefing?${new URLSearchParams({ runtime })}`;
+  return (await session(path, { signal: AbortSignal.timeout(15000) })).json();
+}
+
+// Continues the ended run on a new run of the card, with no first turn.
+// `body` is { key, mode: "native" } or { key, mode: "handoff", runtime, model,
+// effort, permission }. Repeating a key returns the run it made. A failure that
+// names a run, such as card_busy, carries it as `run`. An unanswered request
+// throws with the code "timeout": Lunar may have made the run.
+export async function resumeRun(card, run, body) {
+  try {
+    return await (await session(`${cardRunPath(card, run)}/resume`, { ...json(body), signal: AbortSignal.timeout(15000) })).json();
+  } catch (error) {
+    if (error.name !== "TimeoutError") throw error;
+    throw failure("timeout");
+  }
+}
+
 const runPath = (run) => `/api/runs/${encodeURIComponent(run)}`;
 // Bounded, so that a lost answer is reported rather than waited for.
 const bounded = (options = {}) => ({ ...options, signal: AbortSignal.timeout(15000) });

@@ -1,9 +1,10 @@
 // The conversations of a card in its details: the live run first, then the ended
 // ones, newest first, each with a link to exactly that run. All recorded text goes
 // through textContent.
-import { loadHistory } from "./adapter.js";
+import { loadHistory, loadResume, resumeRun } from "./adapter.js";
 import { RUNTIMES, chip, conversationHash, liveState } from "./conversation.js";
 import { button, el } from "./dom.js";
+import { RESUME_ERRORS, entryActions, LIVE_NOTE } from "./resume-model.js";
 import { runTimes } from "./transcript.js";
 
 const REFRESH = 3000;
@@ -21,7 +22,9 @@ function summary(run) {
   return run.state === "ended" ? el("p", { class: "no-summary" }, "No summary") : "";
 }
 
-function entry(card, run, open) {
+// The actions of an entry: its transcript, and for an ended one Resume and Change
+// agent. `act` is what to do with them; `info` is { live, options } for the run.
+function actions(card, run, info, act) {
   const ended = run.state === "ended";
   const when = runTimes(run.createdAt, run.endedAt);
   const link = el("a", {
@@ -33,10 +36,27 @@ function entry(card, run, open) {
     // A modified click opens the address in another tab or window.
     if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    open(run.id);
+    act.open(run.id);
   });
+  const shown = entryActions(run, info.live ? { live: true } : info.options);
+  const label = `${runtimeName(run.runtime)}, ${when}`;
+  const resume = shown.resume
+    ? [button("Resume", { class: "resume", "aria-label": `Resume ${label}` }, () => act.resume(run))]
+    : [];
+  // Revealed by hover and keyboard focus within the entry, and always on touch
+  // screens and where Resume is missing: it is never reachable only by hover.
+  const change = shown.change
+    ? [button("Change agent", { class: `change${shown.always ? " always" : ""}`, "aria-label": `Change agent for ${label}` }, () => act.change(run))]
+    : [];
+  return el("div", { class: "entry-actions" }, link, ...resume, ...change);
+}
+
+function entry(card, run, info, act) {
+  const ended = run.state === "ended";
+  const when = runTimes(run.createdAt, run.endedAt);
   const state = ended ? el("span", { class: "ended" }, "ended") : chip(liveState(run));
   const from = run.parentRuntime ? [el("span", {}, `Continued from ${runtimeName(run.parentRuntime)}`)] : [];
+  const shown = entryActions(run, info.live ? { live: true } : info.options);
   return el("li", { class: ended ? "" : "live", "data-run": run.id },
     el("div", { class: "entry-head" },
       el("strong", {}, runtimeName(run.runtime)),
@@ -45,32 +65,129 @@ function entry(card, run, open) {
       el("span", { class: "when" }, when),
       state),
     summary(run),
-    el("div", { class: "entry-actions" }, link));
+    actions(card, run, info, act),
+    ...(!info.live && shown.note ? [el("p", { class: "resume-note" }, shown.note)] : []),
+    el("p", { class: "resume-error", role: "alert" }));
 }
 
 // The Conversations section of a card, from its first page of history, which is
 // missing if it could not be read. `open(run)` shows a run. `focus(run)` brings
-// the keyboard to its entry, reading further pages as needed.
-export function cardConversations(card, first, open) {
+// the keyboard to its entry, reading further pages as needed. `resumed(run)` shows
+// the run a resume made, `change(run)` opens the picker for an ended run, and
+// `jump(run)` shows the run that holds the card.
+export function cardConversations(card, first, open, { resumed = () => {}, change = () => {}, jump = () => {} } = {}) {
   const count = el("span", { class: "mono" });
   const list = el("ul");
   const empty = el("p", { class: "no-history mono", hidden: "" }, "No conversations yet");
   const failed = el("p", { class: "history-failed", role: "alert" });
+  const liveNote = el("p", { class: "resume-note live-note", hidden: "" }, LIVE_NOTE);
   const more = button("Show older conversations", { class: "more-history" }, () => older());
   const node = el("section", { class: "history", "aria-labelledby": "history-title" },
     el("div", { class: "history-head" },
       el("h3", { id: "history-title", class: "eyebrow" }, "Conversations"), count),
-    empty, list, failed, more);
+    liveNote, empty, list, failed, more);
   const listed = new Map(); // run id -> its entry
   const shown = new Map(); // run id -> the run as that entry shows it
+  const runs = new Map(); // run id -> the run
+  const options = new Map(); // run id -> what the server says it can be continued with
+  const keys = new Map(); // run id -> the key of a resume not known to have failed
+  const resuming = new Set();
+  let asking = false;
+  let wasLive = false;
   let next = "";
   let reading = null;
+
+  const live = () => [...runs.values()].some((run) => run.state !== "ended");
+  const draw = (run) => entry(card, run, { live: live(), options: options.get(run.id) }, act);
+
+  // Draws an entry again, keeping the keyboard on the control it was on.
+  function redraw(id) {
+    const before = listed.get(id);
+    if (!before) return;
+    const kept = before.contains(document.activeElement) ? document.activeElement.className : null;
+    const message = before.querySelector(".resume-error")?.textContent ?? "";
+    const item = draw(runs.get(id));
+    item.querySelector(".resume-error").textContent = message;
+    before.replaceWith(item);
+    listed.set(id, item);
+    if (kept !== null) (item.querySelector(`.${kept.split(" ")[0]}`) ?? item.querySelector("a"))?.focus({ preventScroll: true });
+  }
+
+  // A live run holds the card: no entry offers a resume, and one note says why.
+  function refreshAll(fresh = []) {
+    const now = live();
+    liveNote.hidden = !now || ![...runs.values()].some((run) => run.state === "ended");
+    if (now !== wasLive) {
+      wasLive = now;
+      for (const id of listed.keys()) if (!fresh.includes(id)) redraw(id);
+    }
+    if (!now) ask();
+  }
+
+  // Reads what each ended entry can be continued with, one at a time.
+  async function ask() {
+    if (asking) return;
+    asking = true;
+    try {
+      for (const [id, run] of runs) {
+        if (live() || run.state !== "ended" || options.has(id)) continue;
+        try {
+          options.set(id, await loadResume(card, id));
+        } catch (error) {
+          console.warn(error); // Change agent stays; Resume reports its own failure
+          options.set(id, { native: false, nativeReason: "no_session" });
+        }
+        redraw(id);
+      }
+    } finally {
+      asking = false;
+    }
+  }
+
+  function say(id, message) {
+    const note = listed.get(id)?.querySelector(".resume-error");
+    if (note) note.textContent = message;
+  }
+
+  const act = {
+    open,
+    change: (run) => change(run),
+    async resume(run) {
+      if (resuming.has(run.id)) return;
+      resuming.add(run.id);
+      say(run.id, "");
+      const key = keys.get(run.id) ?? crypto.randomUUID();
+      keys.set(run.id, key);
+      try {
+        const made = await resumeRun(card, run.id, { key, mode: "native" });
+        keys.delete(run.id);
+        resumed(made);
+      } catch (failure) {
+        console.error(failure);
+        if (failure.code !== "timeout" && failure.status < 500) keys.delete(run.id);
+        if (failure.code === "card_busy" && failure.run) {
+          say(run.id, RESUME_ERRORS.card_busy);
+          const go = button("Jump to live conversation", { class: "jump" }, () => jump(failure.run));
+          listed.get(run.id)?.querySelector(".resume-error")?.append(" ", go);
+          options.set(run.id, { live: failure.run });
+        } else {
+          say(run.id, RESUME_ERRORS[failure.code] ?? RESUME_ERRORS.launch_failed);
+          // The session could not be forked: only a change of agent can go on.
+          if (failure.code === "native_unavailable") options.set(run.id, { native: false, nativeReason: "no_session" });
+        }
+        redraw(run.id);
+      } finally {
+        resuming.delete(run.id);
+      }
+    },
+  };
 
   function add(page) {
     const added = [];
     for (const run of page.runs) {
       if (listed.has(run.id)) continue;
-      const item = entry(card, run, open);
+      runs.set(run.id, run);
+      const item = draw(run);
       listed.set(run.id, item);
       shown.set(run.id, JSON.stringify(run));
       added.push(item);
@@ -82,6 +199,8 @@ export function cardConversations(card, first, open) {
     list.hidden = listed.size === 0;
     more.hidden = !next;
     failed.replaceChildren();
+    // The entries just drawn already know whether a run is live.
+    refreshAll(added.map((item) => item.dataset.run));
     return added;
   }
 
@@ -125,12 +244,10 @@ export function cardConversations(card, first, open) {
     const before = listed.get(run.id);
     const now = JSON.stringify(run);
     if (!before || shown.get(run.id) === now) return;
-    const item = entry(card, run, open);
-    const focused = before.contains(document.activeElement);
-    before.replaceWith(item);
-    listed.set(run.id, item);
+    runs.set(run.id, run);
+    redraw(run.id);
     shown.set(run.id, now);
-    if (focused) item.querySelector("a").focus({ preventScroll: true });
+    refreshAll();
   }
 
   // Follows the listed runs for as long as the details are open. Pages move as

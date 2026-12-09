@@ -1,0 +1,71 @@
+// The rules of resuming an ended conversation and of choosing its new agent. No
+// DOM, so it is unit tested in node.
+import { select } from "./launch-model.js";
+
+export const LIVE_NOTE = "End the live session to resume an earlier conversation.";
+
+// What the actions of one ended entry are, from what the server says it can be
+// continued with (see /api/cards/{id}/runs/{run}/resume). Without that answer
+// yet, nothing is promised except Change agent, which every ended entry has.
+//   resume: Resume (native) is offered
+//   change: Change agent is offered, and whether it shows without hover or focus
+//   note: why Resume is missing, if it is
+export function entryActions(entry, options) {
+  if (entry.state !== "ended") return { resume: false, change: false, always: false, note: "" };
+  if (options?.live) return { resume: false, change: false, always: false, note: LIVE_NOTE };
+  const native = Boolean(options?.native);
+  const known = Boolean(options);
+  return {
+    resume: native,
+    change: true,
+    // Where Resume is missing, Change agent is the way on, so it stays in view.
+    always: known && !native,
+    note: known && !native ? NATIVE_NOTES[options.nativeReason] ?? NATIVE_NOTES.no_session : "",
+  };
+}
+
+const NATIVE_NOTES = {
+  no_fork: "This runtime can’t resume a session. Change agent continues from the transcript.",
+  no_session: "The original session is gone or has changed. Change agent continues from the transcript.",
+  pending_context: "This conversation never received its earlier history. Change agent continues from the transcript.",
+};
+
+// The destinations of a continuation: the other ready runtimes, each with its
+// own last model and effort from `wanted` ({ runtime, models }) and never the
+// source's. Valid for the rows now offered, or empty if none is.
+export function targets(rows, source, wanted) {
+  const others = rows.filter((row) => row.id !== source.runtime);
+  const chosen = select(others, { runtime: wanted?.runtime ?? "", models: wanted?.models ?? {} });
+  return { ...chosen, runtimes: chosen.runtimes.filter((r) => r.id !== source.runtime) };
+}
+
+// Whether Play may be pressed with this selection.
+export const canPlay = (chosen, busy) => Boolean(!busy && chosen?.runtime && chosen.model);
+
+// Whether the selection is still what the person was shown.
+export const sameChoice = (a, b) => ["runtime", "model", "effort"].every((k) => a?.[k] === b?.[k]);
+
+// What the history made available is, in words: from a briefing the server built.
+export function describeBriefing(briefing, names) {
+  const parts = briefing.segments ?? [];
+  const lines = parts.map((s) => `${names[s.runtime] ?? s.runtime}${s.model ? ` · ${s.model}` : ""}: ${s.items} item${s.items === 1 ? "" : "s"}${s.omitted ? `, ${s.omitted} left out to fit` : ""}`);
+  return { lines, omitted: briefing.omitted ?? 0, bytes: briefing.bytes ?? 0 };
+}
+
+export const RESUME_ERRORS = {
+  card_busy: "Another conversation is live on this card.",
+  native_unavailable: "The original session can’t be resumed. Use Change agent to continue from the transcript.",
+  no_context: "This conversation has no readable history to continue from.",
+  lineage_broken: "This conversation’s earlier history can’t be read, so it can’t be continued.",
+  folder_unavailable: "The folder this conversation ran in is missing or has changed.",
+  folder_not_found: "The folder this conversation ran in is no longer registered.",
+  runtime_unsupported: "Lunar can’t start this runtime yet.",
+  runtime_missing: "Lunar can’t find this runtime on its PATH. Install it, restart Lunar if needed, and try again.",
+  tmux_missing: "Lunar runs agents in tmux, which isn’t installed or isn’t on its PATH.",
+  mode_changed: "The permission mode has changed. Review it before continuing.",
+  run_not_found: "This conversation no longer exists on this card.",
+  conflict: "The conversation changed while this was prepared. Try again.",
+  invalid: "That choice can’t be used. Review the agent, model and effort.",
+  launch_failed: "The agent couldn’t start. The earlier conversation is unchanged.",
+  timeout: "Couldn’t confirm the start. Try again; it won’t start twice.",
+};

@@ -4,6 +4,7 @@ import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
 import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun } from "./adapter.js";
 import { conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich } from "./conversation.js";
+import { openContinuation } from "./continuation.js";
 import { cardConversations } from "./history.js";
 import { shortDate } from "./transcript.js";
 
@@ -240,6 +241,24 @@ async function showCard(id, { focusRun } = {}) {
     // Back returns to this card and this entry.
     history.replaceState({ reopen: { card: id, run: entry } }, "");
     openRun(id, entry);
+  }, {
+    // A resumed run opens with its composer empty and focused.
+    resumed: (run) => {
+      leaving = true;
+      dialog.close();
+      openConversation(id, run);
+      refreshRuns();
+    },
+    jump: (run) => {
+      leaving = true;
+      dialog.close();
+      openConversation(id, run);
+    },
+    change: (run) => {
+      leaving = true;
+      dialog.close();
+      continueWithAnother(card, run, { card: id, run: run.id });
+    },
   });
   const body = card
     ? [
@@ -299,6 +318,24 @@ function launch(card) {
       if (conversationOpen()) focusConversation();
       else focusCard(card.id);
     },
+  });
+}
+
+// The picker that continues an ended run with another agent. Closing it returns
+// to the card and the entry it came from.
+function continueWithAnother(card, source, from) {
+  openContinuation({
+    card,
+    source,
+    runtimes: runtimeSource,
+    permission: "",
+    openDialog,
+    onStarted: (run) => {
+      openConversation(card.id, run);
+      refreshRuns();
+    },
+    onLive: (run) => openConversation(card.id, run),
+    onDismissed: () => showCard(from.card, { focusRun: from.run }),
   });
 }
 

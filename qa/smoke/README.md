@@ -8,7 +8,7 @@ make smoke
 ```
 
 The target builds both binaries, installs `playwright-core` (first run only),
-and runs all fourteen scripts (thirteen in a browser) with at most two child processes at a
+and runs all fifteen scripts (fourteen in a browser) with at most two child processes at a
 time. Each script uses its own temporary data root and browser/server lifecycle.
 For a serial diagnostic run, use:
 

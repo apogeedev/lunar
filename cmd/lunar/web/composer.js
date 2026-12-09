@@ -231,7 +231,11 @@ export function composer(first, { activity, ended }) {
     attempted.textContent = draft.attempt?.text ?? "";
   }
 
+  // A continued run that has not been spoken to yet asks what comes next.
+  const fresh = () => Boolean(run.lineage) && !view?.kickoff && !view?.queue && !loadDraft(id).attempt;
+
   function controls() {
+    input.placeholder = fresh() ? "What would you like to do next?" : "Send a follow-up…";
     input.readOnly = busy;
     const queued = view?.queue?.state === "queued";
     const waits = queued || activity() !== "idle";
@@ -596,6 +600,10 @@ export function composer(first, { activity, ended }) {
     root,
     end,
     get over() { return over; },
+    // Puts the keyboard in the empty message box.
+    focus() {
+      if (!over) input.focus({ preventScroll: true });
+    },
     // The run and its activity as last observed.
     update(next) {
       run = next;

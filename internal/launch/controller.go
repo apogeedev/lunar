@@ -337,6 +337,13 @@ func (c *Controller) Continue(ctx context.Context, req Continuation) (runs.Run, 
 	if source.Live() {
 		return source, runs.ErrCardBusy
 	}
+	// Whoever holds the card is named before anything is built; the reservation
+	// below stays the judge of a race.
+	if holder, err := c.runs.Latest(ctx, req.CardID); err == nil && holder.Live() {
+		return holder, runs.ErrCardBusy
+	} else if err != nil && !errors.Is(err, runs.ErrNotFound) {
+		return runs.Run{}, err
+	}
 	runtime, model, effort := req.Runtime, req.Model, req.Effort
 	if req.Mode == runs.StartNative {
 		runtime, model, effort = source.Runtime, source.Model, source.Effort

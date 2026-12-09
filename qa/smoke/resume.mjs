@@ -1,0 +1,124 @@
+// Resuming an ended conversation: the entry actions, the continuation picker and
+// the conversation it opens, against bin/lunar-fixture (scripted adapters in real
+// tmux panes, none of which can fork a session) with stubbed runtime checks. No
+// provider is contacted.
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { binary, findChrome, reporter, startLunar, stopTmux, until } from "./harness.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const { check, finish } = reporter();
+const step = (name) => console.log(`\n${name}`);
+
+const work = realpathSync(mkdtempSync(join(tmpdir(), "lunar-resume-")));
+const data = join(work, "data");
+execFileSync("mkdir", [data]);
+const seedBin = join(work, "seed");
+execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: root });
+const seed = (command, id, input) => execFileSync(seedBin, [data, command, id], { input, encoding: "utf8" }).trim();
+const say = (id, text, role = "assistant") => ["message", { id, role, text }];
+
+const row = (id, name, auth = "signed_in") => ({ id, name, install: { state: "installed" }, version: { state: "supported", floor: "0" }, auth: { state: auth } });
+let server, browser;
+const started = [];
+const errors = [];
+try {
+  server = await startLunar(data, { PATH: process.env.PATH, HOME: work }, "127.0.0.1:0", join(dirname(binary), "lunar-fixture"));
+  const token = (await (await fetch(`${server.url}/api/session`)).json()).token;
+  const api = async (path, body) => (await fetch(server.url + path, { method: body ? "POST" : "GET", headers: { "X-Lunar-Session": token }, body: body && JSON.stringify(body) }));
+  const project = (await (await api("/api/projects", { name: "Atlas" })).json()).slug;
+  const newCard = async (prompt) => (await (await api("/api/cards", { project, prompt })).json()).id;
+  const begin = (card) => { const run = seed("start", card); started.push(run); return run; };
+
+  const card = await newCard("Resume card");
+  const busy = await newCard("Busy card");
+  const other = await newCard("Other card");
+  const source = begin(card);
+  execFileSync(seedBin, [data, "append", source], { input: JSON.stringify([say("u", "Please look at the bug", "user"), say("a", "It is in the parser.")]) });
+  seed("end", source);
+  const ended = begin(busy);
+  seed("end", ended);
+  const live = begin(busy);
+  const foreign = begin(other);
+  seed("end", foreign);
+
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  await context.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [
+    { ...row("claude", "Claude Code"), models: { state: "listed", items: [{ value: "opus", displayName: "Opus", supportedEffortLevels: ["low", "high"] }] } },
+    row("codex", "Codex"),
+    row("opencode", "OpenCode", "signed_out"),
+  ] } }));
+  await context.route("**/api/onboarding/runtimes/codex/models", (route) => route.fulfill({ json: { models: [{ id: "gpt", name: "GPT", efforts: ["low", "xhigh"], defaultEffort: "xhigh" }] } }));
+  const page = await context.newPage();
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(server.url);
+
+  const dialog = page.locator("dialog.card-detail");
+  const picker = page.locator("dialog.launcher");
+  const entry = (run) => dialog.locator(`li[data-run="${run}"]`);
+  const conversation = page.locator(".conversation");
+
+  step("The server keeps cards apart");
+  check("another card's run is unknown", (await api(`/api/cards/${card}/runs/${foreign}/resume`)).status === 404);
+  check("and its briefing too", (await api(`/api/cards/${card}/runs/${foreign}/briefing?runtime=codex`)).status === 404);
+  check("an unknown run is unknown", (await api(`/api/cards/${card}/runs/nope/resume`)).status === 404);
+
+  step("A live conversation holds both actions back");
+  await page.locator(`.card-open[data-id="${busy}"]`).click();
+  await dialog.waitFor();
+  check("no Resume", (await dialog.getByRole("button", { name: /^Resume/ }).count()) === 0);
+  check("no Change agent", (await dialog.getByRole("button", { name: /^Change agent/ }).count()) === 0);
+  check("the reason is given once", (await dialog.getByText("End the live session to resume an earlier conversation.").count()) === 1);
+  check("the transcript of the ended entry is still linked", await entry(ended).getByRole("link", { name: /Read transcript/ }).isVisible());
+  const refused = await api(`/api/cards/${busy}/runs/${ended}/resume`, { key: "k", mode: "handoff", runtime: "codex", model: "gpt", effort: "low" });
+  check("the server refuses too, naming the live run", refused.status === 409 && (await refused.json()).run?.id === live);
+  await page.keyboard.press("Escape");
+
+  step("Change agent");
+  await page.locator(`.card-open[data-id="${card}"]`).click();
+  await dialog.waitFor();
+  check("Resume is missing where the session cannot be forked", (await dialog.getByRole("button", { name: /^Resume/ }).count()) === 0);
+  const change = entry(source).locator("button.change");
+  await change.waitFor();
+  check("so Change agent stays in view", (await change.evaluate((n) => getComputedStyle(n).opacity)) === "1");
+  check("and says why", (await entry(source).locator(".resume-note").textContent()).includes("Change agent"));
+  await change.click();
+  await picker.waitFor();
+  check("the card and source are shown", (await picker.textContent()).includes("Resume card") && (await picker.textContent()).includes("Claude Code"));
+  check("the original folder is shown", (await picker.locator(".continue-folder").textContent()) === data);
+  check("there is no prompt field", (await picker.locator("textarea").count()) === 0);
+  check("the source's own runtime is not offered", !(await picker.locator("#launch-runtime-menu").textContent()).includes("Claude Code"));
+  check("Codex is chosen with its own model", await until(async () => (await picker.locator("#launch-model").getAttribute("data-value")) === "gpt"));
+  check("the history it would receive is named", await until(async () => (await picker.locator(".continue-history").textContent()).includes("Claude Code")));
+  check("Play is ready", await until(async () => !(await picker.getByRole("button", { name: /^Play/ }).isDisabled())));
+
+  step("Play");
+  await picker.getByRole("button", { name: /^Play/ }).focus();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  await conversation.waitFor();
+  check("the boundary names both agents", await until(async () => (await conversation.textContent()).includes("Continued with Codex · from Claude Code")));
+  check("the earlier turns are shown", (await conversation.textContent()).includes("It is in the parser."));
+  const input = conversation.locator("textarea");
+  check("the composer asks what is next", await until(async () => (await input.getAttribute("placeholder")) === "What would you like to do next?"));
+  check("and has the keyboard", await until(async () => input.evaluate((n) => n === document.activeElement)),
+    await page.evaluate(() => `${document.activeElement?.tagName}.${document.activeElement?.className}`));
+  check("and is empty", (await input.inputValue()) === "");
+  check("nothing was sent for the user", (await conversation.locator(".message.user, [data-role=user]").count()) <= 1);
+  const history = await (await api(`/api/cards/${card}/runs`)).json();
+  check("one run was made, however often Play was pressed", history.total === 2, JSON.stringify(history.total));
+  check("and the source is unchanged", history.runs.some((run) => run.id === source && run.state === "ended"));
+  check("no page errors", errors.length === 0, errors.join("; "));
+} finally {
+  await browser?.close();
+  await server?.stop();
+  for (const id of started) try { seed("end", id); } catch { /* already ended */ }
+  await stopTmux(data).catch(() => {});
+  rmSync(work, { recursive: true, force: true });
+}
+finish();

@@ -55,3 +55,24 @@ func TestResumable(t *testing.T) {
 		t.Fatalf("the live run itself: %+v, %v", got, err)
 	}
 }
+
+func TestContinueNamesTheRunThatHoldsTheCard(t *testing.T) {
+	f := newFixture(t, "")
+	ctx := context.Background()
+	source := f.ended()
+	live, err := f.c.Launch(ctx, f.request("k-live"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	starts := len(f.adapter.starts)
+	got, err := f.c.Continue(ctx, f.continuation("k-resume", source, runs.StartHandoff))
+	if !errors.Is(err, runs.ErrCardBusy) || got.ID != live.ID {
+		t.Fatalf("run %q, %v", got.ID, err)
+	}
+	if len(f.adapter.starts) != starts {
+		t.Fatal("a refused continuation started a session")
+	}
+	if _, err := f.c.runs.ByKey(ctx, f.card.ID, "k-resume"); !errors.Is(err, runs.ErrNotFound) {
+		t.Fatalf("a refused continuation reserved a run: %v", err)
+	}
+}

@@ -89,6 +89,20 @@ export function initLauncher({ folders }) {
   sweep();
 }
 
+// The last model and effort chosen for each runtime, and a way to keep one.
+// Only these are held in the browser; no conversation content ever is.
+export async function modelMemory() {
+  const memory = memoryOf((await folderSource.load()).instance);
+  return {
+    models: () => memory.prefs().models,
+    keep(models) {
+      const prefs = memory.prefs();
+      prefs.models = { ...prefs.models, ...models };
+      memory.savePrefs(prefs);
+    },
+  };
+}
+
 // Opens the launcher in a dialog made by `openDialog`. `runtimes` is the source
 // Settings reads. `onStarted(run)` shows the run that now holds the card, and
 // `onDismissed` follows a close without one.
