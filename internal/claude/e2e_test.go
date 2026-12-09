@@ -79,7 +79,7 @@ func lastText(content json.RawMessage) (out string) {
 
 // model answers a turn by the "scen:name" word in it, and a tool result with a
 // short reply.
-func model(t *testing.T, got func(string)) *httptest.Server {
+func model(t *testing.T, got func(text, raw string)) *httptest.Server {
 	var n atomic.Int64
 	var writing atomic.Value
 	planFile := regexp.MustCompile("/[^ \"\\\\]*/plans/[A-Za-z0-9_.-]+[.]md")
@@ -107,7 +107,7 @@ func model(t *testing.T, got func(string)) *httptest.Server {
 			}
 		}
 		if len(body.Tools) > 0 {
-			got(lastText(last))
+			got(lastText(last), string(raw))
 		}
 		block := map[string]any{"type": "text", "text": ""}
 		delta := map[string]any{"type": "text_delta", "text": "Choose:\n\n1. Yes\n2. No\n\nDone."}
@@ -163,8 +163,9 @@ type e2e struct {
 	run  runs.Run
 	sent int
 
-	mu  sync.Mutex
-	got []string // what the model was sent, a text for each call
+	mu   sync.Mutex
+	got  []string // what the model was sent, a text for each call
+	raws []string // and each call's whole request
 }
 
 func startE2E(t *testing.T, prompt string) *e2e {
@@ -179,10 +180,11 @@ func startE2E(t *testing.T, prompt string) *e2e {
 	root, _ := filepath.EvalSymlinks(t.TempDir())
 	sockets := tmuxtest.Dir(t, "lunar-it-") // a name offline.sh lets through
 	e := &e2e{t: t}
-	server := model(t, func(text string) {
+	server := model(t, func(text, raw string) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		e.got = append(e.got, text)
+		e.raws = append(e.raws, raw)
 	})
 	home, config, folder := filepath.Join(root, "home"), filepath.Join(root, "config"), filepath.Join(root, "project")
 	for _, dir := range []string{home, config, folder} {

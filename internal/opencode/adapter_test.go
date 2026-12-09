@@ -739,6 +739,29 @@ func TestEndedForkKeepsOnlyItsOwnMessages(t *testing.T) {
 	}
 }
 
+// Two forks of one archived session record only their own turns, never the
+// inherited ones or each other's.
+func TestSiblingForksKeepOnlyTheirOwnMessages(t *testing.T) {
+	var got [2]string
+	for i, ask := range []string{"Sibling one", "Sibling two"} {
+		a, api, run, frame := forkRun(t)
+		api.set(func() { api.messages = "[" + inheritedMessages + "]" })
+		seen := observe(t, a, run, frame, "")
+		if len(api.posts) != 1 || !strings.HasPrefix(api.posts[0], "/session/ses_old/fork") {
+			t.Fatalf("fork %d posted %v", i, api.posts)
+		}
+		own := `{"info":{"id":"m3","role":"user"},"parts":[{"id":"p3","type":"text","text":"` + ask + `"}]}`
+		stored(t, a, "["+inheritedMessages+","+own+"]")
+		run.State = runs.Ended
+		got[i] = payloads(observe(t, restarted(a), run, "", seen.Cursor))
+	}
+	for i, other := range []string{"Sibling two", "Sibling one"} {
+		if !strings.Contains(got[i], []string{"Sibling one", "Sibling two"}[i]) || strings.Contains(got[i], other) || strings.Contains(got[i], "Old") {
+			t.Fatalf("fork %d recorded:\n%s", i, got[i])
+		}
+	}
+}
+
 func TestCheckFork(t *testing.T) {
 	a, _, _, _ := fakeRun(t, "auto")
 	ended := time.UnixMilli(100_000)

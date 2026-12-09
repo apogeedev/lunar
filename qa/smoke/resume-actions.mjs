@@ -184,13 +184,20 @@ try {
     check(`tab ${i + 1} is ready to play`, await until(async () => !(await play.isDisabled())));
     plays.push(play);
   }
+  // Both POSTs answered is the signal that the race is over.
+  const answers = tabs.map((tab) => tab.waitForResponse((response) => response.request().method() === "POST"
+    && /\/runs\/[^/]+\/resume$/.test(response.url()), { timeout: 20000 }));
   await Promise.all(plays.map((play) => play.click()));
+  const replies = await Promise.all(answers.map(async (answer) => { const response = await answer; return { status: response.status(), body: await response.json() }; }));
+  const won = replies.filter((reply) => reply.status === 200);
+  const busy = replies.filter((reply) => reply.status === 409 && reply.body.error === "card_busy");
+  check("one request won and the other was refused as card_busy", won.length === 1 && busy.length === 1, JSON.stringify(replies.map((reply) => [reply.status, reply.body.error])));
+  check("the refusal names the winning run", Boolean(won[0]?.body.id) && busy[0]?.body.run?.id === won[0]?.body.id, JSON.stringify([won[0]?.body.id, busy[0]?.body.run?.id]));
   const after = async () => (await history(raced));
-  check("exactly one continuation was made", await until(async () => (await after()).total === 3), JSON.stringify((await after()).total));
-  await tabs[0].waitForTimeout(1500);
   const final = await after();
+  check("exactly one continuation was made", final.total === 3, JSON.stringify(final.total));
   const live = final.runs.filter((run) => run.state !== "ended");
-  check("still one, and it is the one live run", final.total === 3 && live.length === 1, JSON.stringify(final.runs.map((run) => [run.id, run.state])));
+  check("and it is the one live run", live.length === 1 && live[0].id === won[0]?.body.id, JSON.stringify(final.runs.map((run) => [run.id, run.state])));
   const winner = live[0]?.lineage?.parentId ?? live[0]?.parentId;
   const loser = [alpha, bravo].indexOf(winner) === 0 ? 1 : 0;
   const lost = tabs[loser].locator("dialog.launcher");
