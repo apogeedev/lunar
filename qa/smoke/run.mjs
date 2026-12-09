@@ -8,7 +8,7 @@ export const scripts = [
   "smoke.mjs", "projects.mjs", "refresh.mjs", "collapse.mjs",
   "overview.mjs", "settings.mjs", "folders.mjs", "live.mjs",
   "conversation.mjs", "composer.mjs", "decisions.mjs", "onboarding.mjs",
-  "launcher.mjs", "teardown.mjs",
+  "launcher.mjs", "teardown.mjs", "history.mjs",
 ];
 
 export function smokeJobs(value = process.env.SMOKE_JOBS ?? "2") {

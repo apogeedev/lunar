@@ -1,20 +1,20 @@
 // The live agents of the rail, their state on board cards, and the conversation
 // that replaces the board. The same reader shows a live run and an ended one.
 // All recorded text goes through textContent.
-import { decideTrust, loadCard, loadEvents, loadInteraction, loadLatestRun, loadRuns } from "./adapter.js";
+import { decideTrust, loadCard, loadCardRun, loadEvents, loadInteraction, loadLatestRun, loadRuns } from "./adapter.js";
 import { composer } from "./composer.js";
 import { HEADINGS, confirmedAnswers, resolvedHeading, unconfirmed } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
 import { ARROW, icon } from "./dom.js";
 import { UNSUPPORTED } from "./followup.js";
-import { blocks, diffLines, elapsed, looksLikeDiff, markdown, toolInput, transcript } from "./transcript.js";
+import { blocks, diffLines, elapsed, looksLikeDiff, markdown, shortDate, toolInput, transcript } from "./transcript.js";
 
 const RUNS_MS = 2000;
 const EVENTS_MS = 1000;
 const ENDED_MS = 5000;
 const PAGE = 200;
-const RUNTIMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
-const STATES = {
+export const RUNTIMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
+export const STATES = {
   starting: "Starting",
   idle: "Idle",
   working: "Working",
@@ -32,7 +32,7 @@ function el(tag, attrs = {}, ...children) {
 
 const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
 
-function chip(state) {
+export function chip(state) {
   const node = el("span", { class: "state" });
   paintChip(node, state);
   return node;
@@ -68,6 +68,12 @@ export const liveRun = (card) => live.find((run) => run.cardId === card);
 
 // The state of a live run, worded alike in the rail, the board and the header.
 const activity = (run) => observing ? run.activity ?? "starting" : "disconnected";
+
+// The state of a run that has not ended, as far as the live list tells it.
+export function liveState(run) {
+  const listed = live.find((other) => other.id === run.id);
+  return listed ? activity(listed) : run.state === "ready" ? "idle" : "starting";
+}
 
 async function readTitle(card) {
   try {
@@ -226,16 +232,36 @@ async function pollRuns() {
   runsTimer = setTimeout(pollRuns, readRunsAgain ? 0 : RUNS_MS);
 }
 
-// --- Routing: #conversation=<card id> ---
+// --- Routing: #conversation=<card id>[&run=<run id>] ---
 
 const ROUTE = "#conversation=";
 let view = null;
 
+// The address of a card's conversation, or of one exact run of it.
+export const conversationHash = (card, run) =>
+  ROUTE + encodeURIComponent(card) + (run ? `&run=${encodeURIComponent(run)}` : "");
+
+function address() {
+  if (!location.hash.startsWith(ROUTE)) return { card: null, pinned: null };
+  const [card, ...rest] = location.hash.slice(ROUTE.length).split("&");
+  const decode = (text) => { try { return decodeURIComponent(text); } catch { return text; } };
+  // An empty run ID still names a run, one that does not exist.
+  const run = rest.find((part) => part.startsWith("run="));
+  return { card: decode(card), pinned: run === undefined ? null : decode(run.slice(4)) };
+}
+
 // Shows `run` of the card; without one, its live run or else its latest.
 export function openConversation(card, run = liveRun(card)) {
-  const hash = ROUTE + encodeURIComponent(card);
+  const hash = conversationHash(card);
   if (location.hash !== hash) history.pushState(null, "", hash);
   if (!route(run)) view.focus();
+}
+
+// Shows exactly the run of that ID, under its own address.
+export function openRun(card, id) {
+  const hash = conversationHash(card, id);
+  if (location.hash !== hash) history.pushState(null, "", hash);
+  if (!route()) view.focus();
 }
 
 export const conversationOpen = () => view !== null;
@@ -245,10 +271,10 @@ export const focusConversation = () => view?.focus();
 // view only ever shows one run: another one gets a new view, so nothing read for
 // the former can reach it.
 function route(run) {
-  const card = location.hash.startsWith(ROUTE) ? decodeURIComponent(location.hash.slice(ROUTE.length)) : null;
-  if ((view?.card ?? null) === card && (!run || view.run?.id === run.id)) return false;
+  const { card, pinned } = address();
+  if ((view?.card ?? null) === card && (view?.pinned ?? null) === pinned && (!run || view.run?.id === run.id)) return false;
   view?.close();
-  view = card ? conversation(card, run) : null;
+  view = card ? conversation(card, pinned, run) : null;
   document.querySelector(".content").hidden = view !== null;
   const overview = document.querySelector("nav a");
   if (view) overview.removeAttribute("aria-current");
@@ -395,6 +421,77 @@ const itemClass = (item) => item.type === "message" ? `message ${item.role}`
     : item.type === "notice" ? "task-notice"
       : item.type === "request" && !item.resolved ? "request pending" : item.type;
 
+// --- Inherited history ---
+
+const toolSubject = (tool) => `${tool.name ?? "Tool"}  ${toolInput(tool.input ?? "").subject}`;
+
+// What a continued run inherited from one ancestor: its record up to `through`,
+// read once and shown without any control over it. `place` keeps the reader's
+// position while the segment changes.
+function segment({ run, through }, label, place) {
+  let events = [];
+  let closed = false;
+  const earlier = el("button", { type: "button", class: "earlier", hidden: "" }, "Show earlier messages");
+  const note = el("p", { class: "empty" }, "Loading earlier conversation…");
+  const list = el("div", { class: "turns" });
+  const node = el("section", { class: "segment", "aria-label": label },
+    el("p", { class: "divider", "data-anchor": "" }, label), earlier, note, list);
+  const open = new Set(); // keys of expanded tools and clusters
+
+  const keeping = (details, key) => {
+    details.open = open.has(key);
+    details.addEventListener("toggle", () => open[details.open ? "add" : "delete"](key));
+    return details;
+  };
+  const toolRow = (tool) => keeping(el("details", { class: "tool", "data-anchor": "", "data-status": !tool.done ? "unfinished" : tool.error ? "error" : "done" },
+    el("summary", {}, `${toolSubject(tool)}  · ${!tool.done ? "no result recorded" : tool.error ? "error" : "done"}`),
+    el("div", { class: "tool-body" }, ...toolBody(tool))), tool.key);
+
+  function draw() {
+    const shown = blocks(transcript(events));
+    list.replaceChildren(...shown.map((block) => {
+      if (block.type === "cluster") {
+        const count = `${block.tools.length} tool call${block.tools.length === 1 ? "" : "s"}`;
+        return keeping(el("details", { class: "cluster" }, el("summary", { "data-anchor": "" }, count),
+          el("div", { class: "rows" }, ...block.tools.map(toolRow))), `cluster:${block.tools.at(-1).key}`);
+      }
+      // Nothing here is waiting for anyone.
+      return el("article", { class: itemClass(block).replace(" pending", ""), "data-anchor": "" }, ...itemBody(block, run.runtime, true));
+    }));
+    note.hidden = shown.length > 0;
+    note.textContent = "No messages were recorded.";
+    const more = events.length > 0 && events[0].seq > 1;
+    if (!more && document.activeElement === earlier) node.closest(".reading")?.focus({ preventScroll: true });
+    earlier.hidden = !more;
+  }
+
+  async function read() {
+    const before = events[0]?.seq ?? through + 1;
+    try {
+      const page = through ? await loadEvents(run.id, { before, limit: PAGE }) : [];
+      if (closed) return;
+      events = page.filter((event) => event.seq < before).concat(events);
+      place(draw);
+    } catch (error) {
+      console.warn(error);
+      if (!closed && !events.length) {
+        note.textContent = "Couldn’t read this part of the history. Retrying…";
+        setTimeout(() => { if (!closed) read(); }, ENDED_MS);
+      }
+    }
+  }
+
+  earlier.addEventListener("click", async () => {
+    if (earlier.hasAttribute("aria-busy")) return;
+    earlier.setAttribute("aria-busy", "true");
+    await read();
+    earlier.removeAttribute("aria-busy");
+  });
+
+  read();
+  return { node, close: () => { closed = true; } };
+}
+
 // --- Pending launch: folder trust and delivery of the first prompt ---
 
 async function hasEnded(run) {
@@ -414,7 +511,7 @@ const TRUST_ERRORS = {
 
 // The banner over a run's transcript. `shownRun` is the run of the view, and
 // `changed` follows a decision that may have changed it.
-function launchBanner(card, shownRun, changed) {
+function launchBanner(card, shownRun, changed, pinned) {
   const node = el("div", { class: "launch-banner", role: "status", hidden: "" });
   const message = el("p", { class: "notice" });
   let shown = ""; // what the banner says, so that polling keeps its controls
@@ -474,6 +571,8 @@ function launchBanner(card, shownRun, changed) {
     }
     // A withdrawn prompt was dismissed or moved to the composer.
     if (!kickoff || delivered || kickoff.state === "cancelled") return null;
+    // A run read out of history offers nothing to act on once it has ended.
+    if (pinned && run.state === "ended") return null;
     const text = (key, title, detail) => [key, el("div", { class: "launch-text" }, el("strong", {}, title), el("p", {}, detail))];
     if (run.state === "ended") {
       // Its last records may still be on their way.
@@ -545,8 +644,9 @@ function launchBanner(card, shownRun, changed) {
 
 // --- The conversation view ---
 
-function conversation(card, run) {
+function conversation(card, pinned, run) {
   let closed = false;
+  let segments = null; // the inherited history, once asked for
   let events = [];
   let timer;
   let reading = false;
@@ -563,12 +663,15 @@ function conversation(card, run) {
   const earlier = el("button", { type: "button", class: "earlier", hidden: "" }, "Show earlier messages");
   const list = el("div", { class: "turns" });
   const empty = el("p", { class: "empty" }, "Loading conversation…");
-  const scroller = el("div", { class: "reading", tabindex: "0", role: "region", "aria-label": "Transcript" }, earlier, empty, list);
+  const inherited = el("div", { class: "inherited" });
+  const boundary = el("p", { class: "divider boundary", "data-anchor": "", hidden: "" });
+  const scroller = el("div", { class: "reading", tabindex: "0", role: "region", "aria-label": "Transcript" },
+    inherited, boundary, earlier, empty, list);
   let deciding = null; // the controls of a pending request, while the run is live
   let decidingId = null; // the request they show
   const jump = el("button", { type: "button", class: "jump", hidden: "" }, "Jump to latest");
   const working = el("p", { class: "working-for" });
-  const banner = launchBanner(card, () => current.run, () => { current.update(); refreshRuns(); });
+  const banner = launchBanner(card, () => current.run, () => { current.update(); refreshRuns(); }, pinned !== null);
   const root = el("section", { class: "conversation", "aria-label": "Conversation" },
     el("header", {}, el("div", { class: "heading" }, title, meta), state, hide, details),
     banner.node,
@@ -601,7 +704,7 @@ function conversation(card, run) {
     else composing.update(run);
   }
 
-  details.addEventListener("click", () => showDetails(card));
+  details.addEventListener("click", () => showDetails(card, { focusRun: pinned ?? current.run?.id }));
   hide.addEventListener("click", () => keepingPlace(() => {
     const on = root.classList.toggle("tools-hidden");
     hide.setAttribute("aria-pressed", String(on));
@@ -635,7 +738,7 @@ function conversation(card, run) {
   // is still shown afterwards: a merge or Hide tool calls can take the first away.
   function keepingPlace(change) {
     const top = scroller.getBoundingClientRect().top;
-    const held = follow ? [] : [...list.querySelectorAll("[data-anchor]")]
+    const held = follow ? [] : [...scroller.querySelectorAll("[data-anchor]")]
       .filter((node) => node.checkVisibility())
       .map((node) => ({ node, box: node.getBoundingClientRect() }))
       .filter(({ box }) => box.bottom > top);
@@ -667,7 +770,7 @@ function conversation(card, run) {
       const [summary, body] = entry.node.children;
       const status = !tool.done ? "running" : tool.error ? "error" : "done";
       entry.node.dataset.status = status;
-      setText(summary, `${tool.name ?? "Tool"}  ${toolInput(tool.input ?? "").subject}  · ${status}`);
+      setText(summary, `${toolSubject(tool)}  · ${status}`);
       body.replaceChildren(...toolBody(tool));
     }
     return entry.node;
@@ -829,6 +932,35 @@ function conversation(card, run) {
     earlier.removeAttribute("aria-busy");
   });
 
+  // Puts what a continued run inherited above its own record, oldest first.
+  function showAncestry({ run, ancestry, ancestryBroken }) {
+    if (closed || !run.lineage) return;
+    const name = (runtime) => RUNTIMES[runtime] ?? runtime;
+    const continued = (to, from) => `Continued with ${name(to)} · from ${name(from)}`;
+    keepingPlace(() => {
+      segments = ancestry.map((part, i) => segment(part,
+        i ? continued(part.run.runtime, ancestry[i - 1].run.runtime)
+          : `Earlier conversation · ${name(part.run.runtime)} · ${shortDate(part.run.createdAt)}`,
+        keepingPlace));
+      inherited.replaceChildren(...segments.map((part) => part.node));
+      boundary.textContent = ancestryBroken ? "The earlier history of this conversation can’t be shown."
+        : ancestry.length ? continued(run.runtime, ancestry.at(-1).run.runtime) : "";
+      boundary.hidden = !boundary.textContent;
+    });
+  }
+
+  let askingAncestry = false;
+  async function readAncestry() {
+    if (segments || askingAncestry || !current.run?.lineage) return;
+    askingAncestry = true;
+    try {
+      showAncestry(await loadCardRun(card, current.run.id));
+    } catch (error) {
+      console.warn(error); // asked again at the next look at the run
+    }
+    askingAncestry = false;
+  }
+
   function header() {
     const { run, ended } = current;
     setText(title, titles.get(card) ?? card);
@@ -840,6 +972,7 @@ function conversation(card, run) {
     root.classList.toggle("ended", ended);
     compose();
     decide();
+    readAncestry();
     if (ended !== wasEnded && loaded) draw();
     tick();
   }
@@ -855,12 +988,48 @@ function conversation(card, run) {
   }
   const clock = setInterval(tick, 1000);
 
-  // The run shown. It stays this one, even if the card gets a later run.
-  const current = { card, run: run ?? null, ended: run?.state === "ended" };
+  // The run shown. It stays this one, even if the card gets a later run. One
+  // named by the address is shown only once the server says it is this card's.
+  const current = { card, pinned, run: pinned === null ? run ?? null : null, ended: pinned === null && run?.state === "ended" };
   let finding = false;
+  let missing = false;
+
+  function begin(found) {
+    current.run = found;
+    current.ended = found.state === "ended";
+    header();
+    read();
+    banner.watch();
+  }
+
+  async function findPinned() {
+    if (finding || missing) return;
+    finding = true;
+    try {
+      // The server has no address for an empty ID.
+      if (!pinned) throw Object.assign(new Error("no run named"), { code: "run_not_found" });
+      const found = await loadCardRun(card, pinned);
+      if (closed) return;
+      segments = null;
+      showAncestry(found);
+      begin(found.run);
+      drawRail();
+      if (!current.ended) current.update();
+    } catch (error) {
+      console.warn(error);
+      if (closed) return;
+      missing = error.code === "run_not_found";
+      empty.textContent = missing ? "This conversation wasn’t found on this card."
+        : "Couldn’t read the conversation. Retrying…";
+      if (!missing) setTimeout(() => { if (!closed && !current.run) findPinned(); }, ENDED_MS);
+    } finally {
+      finding = false;
+    }
+  }
 
   current.update = async () => {
     if (closed) return;
+    if (pinned !== null && !current.run) return findPinned();
     const now = current.run ? live.find((run) => run.id === current.run.id) : liveRun(card);
     if (now) {
       const first = !current.run;
@@ -885,13 +1054,7 @@ function conversation(card, run) {
         // The live poll may have chosen a run while this was on its way.
         if (closed || current.run) return;
         if (!latest) empty.textContent = "This card has no conversation.";
-        else {
-          current.run = latest;
-          current.ended = latest.state === "ended";
-          header();
-          read();
-          banner.watch();
-        }
+        else begin(latest);
       } catch (error) {
         console.warn(error);
       } finally {
@@ -906,6 +1069,7 @@ function conversation(card, run) {
     clearTimeout(timer);
     clearInterval(clock);
     banner.close();
+    for (const part of segments ?? []) part.close();
     composing?.close();
     resized.disconnect();
     deciding?.close();

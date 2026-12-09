@@ -282,3 +282,17 @@ export function shortDate(value, now = new Date()) {
   const day = date.toLocaleDateString("en-US", { month: "short", day: "numeric", year });
   return `${day} · ${date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}`;
 }
+
+// When a run happened: its start, and once ended its end and duration, such as
+// "Dec 7 · 16:05–16:43 · 38m".
+export function runTimes(start, end, now = new Date()) {
+  const from = shortDate(start, now);
+  if (!end) return from;
+  const to = shortDate(end, now);
+  const [day, time] = [to.slice(0, to.lastIndexOf(" · ")), to.slice(to.lastIndexOf(" · ") + 3)];
+  const span = from.startsWith(`${day} · `) ? `${from}–${time}` : `${from} – ${to}`;
+  const minutes = Math.floor((Date.parse(end) - Date.parse(start)) / 60000);
+  const took = minutes < 1 ? "<1m" : minutes < 60 ? `${minutes}m`
+    : `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+  return `${span} · ${took}`;
+}

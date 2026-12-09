@@ -181,7 +181,7 @@ try {
   check("newest first, with author and date", (await articles.count()) === 2 && (await articles.last().textContent()).includes("Older note")
     && /^smoke · \w{3} \d+ · \d\d:\d\d$/.test(await articles.first().locator(".note-meta").textContent()));
   check("as Markdown, HTML as text", await rendered(articles.first()) && await page.evaluate(() => !window.pwned));
-  check("two sample conversations, nothing focusable", (await opened.locator(".history li").count()) === 2 && (await opened.locator(".history :is(a, button, [tabindex])").count()) === 0);
+  check("a card without runs has no conversations", (await opened.locator(".history li").count()) === 0 && await opened.getByText("No conversations yet").isVisible());
   await page.setViewportSize({ width: 375, height: 500 });
   const wide = await opened.evaluate((n) => [n, ...n.querySelectorAll(".dialog-strip, .dialog-body, .card-section, .card-action, .history")].filter((m) => m.scrollWidth > m.clientWidth).map((m) => m.className));
   check("nothing overflows sideways at 375px", wide.length === 0, wide.join());

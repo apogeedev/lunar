@@ -5,6 +5,8 @@
 //	seed <data> start <card> [model]  prints the new, ready run's ID
 //	seed <data> append <run>          appends events read from stdin as [[kind, payload], …]
 //	seed <data> end <run>
+//	seed <data> continue <run>        prints a new run handing off from that ended one
+//	seed <data> summary <run>         sets its summary to the text read from stdin
 //	seed <data> folder <path>         registers a folder and prints its ID
 package main
 
@@ -13,6 +15,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 
 	"lunar/internal/board"
@@ -88,6 +91,35 @@ func run(ctx context.Context, args []string) error {
 	case "end":
 		_, err := m.End(ctx, args[2])
 		return err
+	case "continue":
+		parent, err := m.Run(ctx, args[2])
+		if err != nil {
+			return err
+		}
+		spec := parent.Spec
+		spec.Runtime, spec.Model = "codex", "fixture-codex"
+		started, err := m.StartContinuation(ctx, spec, "", runs.Continuation{ParentID: parent.ID, Kind: runs.Handoff},
+			func(runs.Run) (runs.Command, error) {
+				return runs.Command{Argv: []string{"/bin/sleep", "600"}}, nil
+			})
+		if err != nil {
+			return err
+		}
+		fmt.Println(started.ID)
+		return m.MarkReady(ctx, started.ID)
+	case "summary":
+		text, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		events, err := m.Events(ctx, args[2], runs.Page{Limit: 1})
+		if err != nil {
+			return err
+		}
+		if len(events) == 0 {
+			return fmt.Errorf("the run has no events to summarize")
+		}
+		return m.SetSummary(ctx, args[2], runs.Summary{Text: string(text), Model: "fixture", Seq: events[len(events)-1].Seq})
 	}
 	return fmt.Errorf("unknown command %q", args[1])
 }

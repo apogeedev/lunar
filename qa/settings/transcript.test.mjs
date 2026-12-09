@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { blocks, elapsed, markdown, safeHref, shortDate, toolInput, transcript } from "../../cmd/lunar/web/transcript.js";
+import { blocks, elapsed, markdown, runTimes, safeHref, shortDate, toolInput, transcript } from "../../cmd/lunar/web/transcript.js";
 
 const events = (...list) => list.map(([kind, payload], i) => ({ seq: i + 1, kind, payload }));
 
@@ -139,4 +139,13 @@ test("card dates are local, 24-hour, and name only another year", () => {
   assert.equal(shortDate(new Date(2026, 11, 6, 16, 4), now), "Dec 6 · 16:04");
   assert.equal(shortDate(new Date(2026, 0, 1, 0, 5).toISOString(), now), "Jan 1 · 00:05");
   assert.equal(shortDate(new Date(2025, 11, 31, 9, 30), now), "Dec 31, 2025 · 09:30");
+});
+
+test("a run's times give its start, end and duration", () => {
+  const now = new Date(2026, 11, 8);
+  const at = (day, hour, minute) => new Date(2026, 11, day, hour, minute).toISOString();
+  assert.equal(runTimes(at(7, 16, 5), undefined, now), "Dec 7 · 16:05");
+  assert.equal(runTimes(at(7, 16, 5), at(7, 16, 43), now), "Dec 7 · 16:05–16:43 · 38m");
+  assert.equal(runTimes(at(7, 23, 50), at(8, 1, 55), now), "Dec 7 · 23:50 – Dec 8 · 01:55 · 2h 05m");
+  assert.equal(runTimes(at(7, 9, 0), at(7, 9, 0), now), "Dec 7 · 09:00–09:00 · <1m");
 });

@@ -111,6 +111,20 @@ export async function loadEvents(run, query) {
   return (await (await session(path, { signal: AbortSignal.timeout(10000) })).json()).events;
 }
 
+// A page of the card's runs: the live one first, then ended ones, newest first.
+// `before` is the `next` of an earlier page.
+export async function loadHistory(card, before) {
+  const query = before ? `?${new URLSearchParams({ before })}` : "";
+  return (await session(`/api/cards/${encodeURIComponent(card)}/runs${query}`, { signal: AbortSignal.timeout(10000) })).json();
+}
+
+// One run of the card as { run, ancestry: [{ run, through }], ancestryBroken }.
+// A run that is not this card's fails with run_not_found.
+export async function loadCardRun(card, run) {
+  const path = `/api/cards/${encodeURIComponent(card)}/runs/${encodeURIComponent(run)}`;
+  return (await session(path, { signal: AbortSignal.timeout(10000) })).json();
+}
+
 const runPath = (run) => `/api/runs/${encodeURIComponent(run)}`;
 // Bounded, so that a lost answer is reported rather than waited for.
 const bounded = (options = {}) => ({ ...options, signal: AbortSignal.timeout(15000) });

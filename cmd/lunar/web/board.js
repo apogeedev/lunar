@@ -2,8 +2,9 @@ import { ARROW, icon } from "./dom.js";
 import { initLauncher, openLauncher } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
-import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadLatestRun } from "./adapter.js";
-import { conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, refreshRuns, rich } from "./conversation.js";
+import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun } from "./adapter.js";
+import { conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich } from "./conversation.js";
+import { cardConversations } from "./history.js";
 import { shortDate } from "./transcript.js";
 
 const MOVE_FAILED = "Couldn’t move card. Try again.";
@@ -126,50 +127,6 @@ async function freshBoard() {
 
 let openingCard = false;
 
-// Placeholders, shown on every card past Draft until real conversation history
-// exists.
-const SAMPLE_CONVERSATIONS = [
-  {
-    title: "Build the archive control",
-    agent: "Claude Code · opus · high",
-    when: "Dec 7 · 16:05 · 38m",
-    color: "work",
-    summary: [
-      "Added the archive button to Done cards, hidden until hover or focus.",
-      "Focus moves to the next card in the cell, or to “New card” when the cell empties.",
-      "Left a note about touch devices for review.",
-    ],
-  },
-  {
-    title: "Refine",
-    agent: "Claude Code · sonnet · medium",
-    when: "Dec 6 · 11:20 · 12m",
-    color: "review",
-    summary: [
-      "Turned the prompt into acceptance criteria.",
-      "Moved bulk archiving to its own card.",
-    ],
-  },
-];
-
-function cardConversations(card) {
-  const samples = card.column === "draft" ? [] : SAMPLE_CONVERSATIONS;
-  const hidden = { "aria-hidden": "true" };
-  return el("section", { class: "history", "aria-labelledby": "history-title" },
-    el("div", { class: "history-head" },
-      el("h3", { id: "history-title", class: "eyebrow" }, "Conversations"),
-      el("span", { class: "mono" }, String(samples.length))),
-    samples.length
-      ? el("ul", {}, ...samples.map(({ title, agent, when, color, summary }) => el("li", { class: color },
-          el("div", { class: "entry-head" },
-            el("strong", {}, title), el("span", {}, agent), el("span", { class: "when" }, when), el("span", { class: "ended" }, "ended")),
-          ...summary.map((line) => el("p", {}, el("span", hidden, "↳"), el("span", {}, line))),
-          // Not a link yet: there is nothing to open.
-          el("span", { class: "read" }, "Read transcript →"))))
-      : el("p", { class: "no-history mono" }, "No conversations yet"),
-  );
-}
-
 // A section of the card details under a button that shows and hides it. `extra`
 // is shown in the header, and what it marks .preview only while collapsed.
 function cardSection(name, open, content, ...extra) {
@@ -229,13 +186,18 @@ function cardAction(card, live, onClick) {
 // are the same run.
 const laterRun = (a, b) => (!a || (b && Date.parse(b.createdAt) > Date.parse(a.createdAt)) ? b : a);
 
-async function showCard(id) {
+// Closes the open card details, if any, for a move through the browser's history.
+let leaveCard = () => {};
+
+// Opens the card details, with `focusRun` on that entry of its conversations.
+async function showCard(id, { focusRun } = {}) {
   if (openingCard || document.querySelector("dialog")) return;
   openingCard = true;
-  let card, failure, run;
+  let card, failure, run, runs;
   try {
     // The card stays readable if its runs cannot be read.
-    [card, run] = await Promise.all([loadCard(id), loadLatestRun(id).catch((error) => { console.warn(error); })]);
+    const unread = (error) => { console.warn(error); };
+    [card, run, runs] = await Promise.all([loadCard(id), loadLatestRun(id).catch(unread), loadHistory(id).catch(unread)]);
   } catch (error) {
     console.error(error);
     failure = error.code === "card_not_found"
@@ -265,6 +227,14 @@ async function showCard(id) {
     close,
   );
   const title = el("h2", { id: "card-title" }, card ? card.title : failure);
+  const conversations = card && cardConversations(id, runs, (entry) => {
+    leaving = true;
+    dialog.close();
+    if (location.hash === conversationHash(id, entry)) return focusConversation();
+    // Back returns to this card and this entry.
+    history.replaceState({ reopen: { card: id, run: entry } }, "");
+    openRun(id, entry);
+  });
   const body = card
     ? [
         el("div", { class: "card-head" }, el("span", { class: `stage mono ${card.column}` }, card.columnName), title, cardDates(card)),
@@ -276,18 +246,34 @@ async function showCard(id) {
           if (live) openConversation(id, laterRun(live, liveRun(id)));
           else launch(card);
         }),
-        cardConversations(card),
+        conversations.node,
       ]
     : [title];
   dialog = openDialog({ class: "card-detail", "aria-labelledby": "card-title" },
     strip,
     el("div", { class: "dialog-body", tabindex: "0" }, ...body),
   );
+  leaveCard = () => {
+    if (!dialog.isConnected) return;
+    leaving = true;
+    dialog.close();
+    // At once, so that another card's details can open.
+    dialog.remove();
+  };
   dialog.addEventListener("close", () => {
     if (leaving) return;
+    // Closed by the user, so a reload does not bring it back.
+    if (history.state?.reopen) history.replaceState(null, "");
     if (conversationOpen()) focusConversation();
     else focusCard(id);
   });
+  if (focusRun) conversations?.focus(focusRun);
+}
+
+// Brings back the card details an entry's conversation was opened from.
+function reopen() {
+  const from = history.state?.reopen;
+  if (from) showCard(from.card, { focusRun: from.run });
 }
 
 let moving = false;
@@ -942,6 +928,12 @@ async function startSettings() {
 startSettings().catch(console.error);
 initLauncher({ folders: liveFolders });
 initConversations({ details: showCard, launch: launchCard });
+// After the conversations' own listener, so the view under the details is right.
+window.addEventListener("popstate", () => {
+  leaveCard();
+  reopen();
+});
+reopen();
 
 try {
   await refreshBoard();

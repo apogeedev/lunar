@@ -1,0 +1,148 @@
+// A card's conversation history and run links: bin/lunar, a temporary data root,
+// runs seeded in real tmux sessions, and a real browser.
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { findChrome, reporter, startLunar, until } from "./harness.mjs";
+
+const shot = async (page, name) => { if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), `${name}.png`) }); };
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const { check, finish } = reporter();
+const step = (name) => console.log(`\n${name}`);
+
+const work = mkdtempSync(join(tmpdir(), "lunar-history-"));
+const data = realpathSync(work);
+const seedBin = join(data, "seed");
+execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: root });
+const seed = (command, id, input) => execFileSync(seedBin, [data, command, id], { input, encoding: "utf8" }).trim();
+const append = (id, events) => seed("append", id, JSON.stringify(events));
+const say = (id, text, role = "assistant") => ["message", { id, role, text }];
+
+let server, browser;
+const started = [];
+try {
+  server = await startLunar(data, { PATH: process.env.PATH, HOME: data });
+  const api = async (path, body) => (await fetch(server.url + path, body && { method: "POST", body: JSON.stringify(body) })).json();
+  const project = (await api("/api/projects", { name: "Atlas" })).slug;
+  const card = (await api("/api/cards", { project, prompt: "History card" })).id;
+  const other = (await api("/api/cards", { project, prompt: "Other card" })).id;
+  const start = (id) => { const run = seed("start", id); started.push(run); return run; };
+
+  const foreign = start(other);
+  append(foreign, [say("x", "Another card's secret")]);
+  seed("end", foreign);
+
+  // 22 ended runs, then a live one that continues the last of them.
+  const ended = [];
+  for (let i = 1; i <= 22; i++) {
+    const run = start(card);
+    append(run, [say("m", `Turn of run ${i}`)]);
+    if (i === 1) {
+      append(run, [["request", { id: "q", type: "question", questions: [{ question: "Which?", options: [{ label: "A" }] }] }],
+        ["tool_call", { id: "t", name: "Bash", input: { command: "ls" } }]]);
+    }
+    seed("end", run);
+    ended.push(run);
+  }
+  const long = "A long point that wraps over several lines on a narrow screen. ".repeat(4);
+  seed("summary", ended[21], `${long}\nSecond point <img src=x onerror="window.pwned=1">\nThird point\nFourth point`);
+  const live = seed("continue", ended[0]);
+  started.push(live);
+  append(live, [say("c", "Turn of the continuation")]);
+
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(server.url);
+
+  const dialog = page.locator("dialog.card-detail");
+  const entries = dialog.locator(".history li");
+  const view = page.locator(".conversation");
+  const shows = (text) => view.getByText(text).first().waitFor({ timeout: 6000 }).then(() => true, () => false);
+  const link = (run) => dialog.locator(`li[data-run="${run}"] a`);
+  const focused = (locator) => locator.evaluate((n) => n === document.activeElement).catch(() => false);
+  const ids = () => entries.evaluateAll((n) => n.map((li) => li.dataset.run));
+  const controls = () => view.locator("textarea, input, section.decision, .launch-banner button, .end-session").count();
+
+  step("The list");
+  await page.locator(`.card-open[data-id="${card}"]`).click();
+  await dialog.waitFor();
+  const newest = [live, ...ended.toReversed()];
+  check("all runs are counted", (await dialog.locator(".history-head span").textContent()) === "23");
+  check("live first, then newest ended", (await ids()).join() === newest.slice(0, 21).join());
+  check("the live entry says where it came from", (await entries.first().textContent()).includes("Continued from Claude Code"));
+  check("an ended entry gives times and duration", /\d\d:\d\d–\d\d:\d\d · /.test(await entries.nth(1).locator(".when").textContent()));
+  check("a run without a summary says so", (await entries.nth(2).textContent()).includes("No summary"));
+  check("summary HTML is text", (await dialog.locator(".history img").count()) === 0);
+  await shot(page, "history");
+  await page.setViewportSize({ width: 375, height: 600 });
+  const height = (await entries.nth(1).locator(".summary").boundingBox()).height;
+  check("a summary shows three lines at most", height > 40 && height < 60, String(height));
+  await shot(page, "history-narrow");
+  check("nothing overflows sideways", await dialog.evaluate((n) => [n, ...n.querySelectorAll(".dialog-body, .history")].every((m) => m.scrollWidth <= m.clientWidth)));
+  await page.setViewportSize({ width: 1000, height: 700 });
+
+  step("Older pages");
+  const more = dialog.getByRole("button", { name: "Show older conversations" });
+  await more.press("Enter");
+  check("the rest follow in order", await until(async () => (await ids()).join() === newest.join()));
+  check("the control goes and focus moves to what it brought", !(await more.isVisible()) && await focused(link(ended[1])));
+
+  step("Read an ended run while one is live, and come back");
+  await link(ended[0]).press("Enter");
+  check("that run opens", await shows("Turn of run 1") && (await view.getByText("Turn of the continuation").count()) === 0);
+  check("at its own address", page.url().endsWith(`#conversation=${card}&run=${ended[0]}`));
+  check("read-only", await shows("Transcript is read-only") && (await controls()) === 0);
+  await page.reload();
+  check("a reload keeps the run", await shows("Turn of run 1") && (await view.getByText("Turn of run 2", { exact: true }).count()) === 0);
+  await page.goBack();
+  check("Back returns to the card", await dialog.waitFor({ timeout: 6000 }).then(() => true, () => false));
+  check("and to its entry, past the first page", await until(() => focused(link(ended[0]))));
+  await page.goForward();
+  check("Forward shows the run again", await shows("Turn of run 1") && await until(async () => (await dialog.count()) === 0));
+  await page.goBack();
+  await dialog.waitFor();
+  await page.keyboard.press("Escape");
+  await page.reload();
+  await page.waitForTimeout(500);
+  check("a closed card stays closed over a reload", (await dialog.count()) === 0);
+
+  step("A continuation");
+  await page.goto(`${server.url}/#conversation=${card}&run=${live}`);
+  check("shows what it inherited", await shows("Turn of run 1") && await shows("Turn of the continuation"));
+  check("with a divider naming both agents", await shows("Continued with Codex · from Claude Code"));
+  await shot(page, "continuation");
+  const segment = view.locator(".segment");
+  check("the inherited part is attributed to its author", (await segment.locator(".who").allTextContents()).includes("Claude Code"));
+  check("and has no controls", (await segment.locator("button:visible, input, textarea").count()) === 0
+    && (await segment.textContent()).includes("No decision was confirmed"));
+  check("the live run keeps its composer", (await view.locator("textarea").count()) === 1);
+
+  step("Links that name no run of the card");
+  for (const [what, run] of [["another card's run", foreign], ["an unknown run", "nope"], ["an empty run", ""]]) {
+    await page.goto(`${server.url}/#conversation=${card}&run=${run}`);
+    await page.reload();
+    check(`${what} is refused`, await shows("This conversation wasn’t found on this card."));
+    await page.waitForTimeout(2500);
+    check(`${what} shows nothing else`, (await view.locator(".turns > *").count()) === 0 && (await controls()) === 0);
+  }
+
+  step("A card link without a run");
+  await page.goto(`${server.url}/#conversation=${card}`);
+  check("still shows the live run", await shows("Turn of the continuation"));
+  seed("end", live);
+  await page.goto(`${server.url}/#conversation=${other}`);
+  check("or else the latest", await shows("Another card's secret"));
+  check("no page errors", errors.length === 0, errors.join("; "));
+} finally {
+  await browser?.close();
+  await server?.stop();
+  for (const id of started) try { seed("end", id); } catch { /* already ended */ }
+  rmSync(work, { recursive: true, force: true });
+}
+finish();

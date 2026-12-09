@@ -465,15 +465,29 @@ dialog.card-detail {
 .card-detail .history li { position: relative; padding-bottom: 18px; }
 .card-detail .history li:last-child { padding-bottom: 2px; }
 .card-detail .history li::before { content: ""; position: absolute; top: 3px; left: -22px; box-sizing: border-box; width: 11px; height: 11px; background: var(--card); border: 2px solid var(--work); border-radius: 50%; }
-.card-detail .history li.review::before { border-color: var(--review); }
+.card-detail .history li:not(.live)::before { border-color: var(--review); }
 .card-detail .entry-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; margin-bottom: 5px; color: var(--muted); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .card-detail .entry-head strong { color: var(--text); font: 500 12.5px system-ui, sans-serif; }
 .card-detail .entry-head .when { margin-left: auto; }
 .card-detail .ended { padding: 0 6px; border: 1px dashed #A9A69B; border-radius: 999px; font-size: 10px; line-height: 15px; }
-.card-detail .history li p { display: flex; gap: 8px; color: #4A524B; font-size: 12.5px; line-height: 1.5; }
-.card-detail .history li p + p { margin-top: 2px; }
-.card-detail .history li p span:first-child { flex: none; margin-top: 1px; color: #A9A69B; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
-.card-detail .read { display: block; margin-top: 6px; color: var(--work-text); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; text-decoration: underline; }
+.card-detail .history li.live::before { background: var(--work); }
+/* Three lines in all, whatever the number of points and the width. */
+.card-detail .summary { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; color: #4A524B; font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.card-detail .summary p { padding-left: 18px; text-indent: -18px; }
+.card-detail .summary p span:first-child { display: inline-block; width: 18px; color: #A9A69B; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; text-indent: 0; }
+.card-detail .no-summary { color: var(--muted); font-size: 12px; }
+.card-detail .entry-head .state { font-size: 10.5px; }
+/* The row of what can be done with an entry. */
+.card-detail .entry-actions { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 6px; }
+.card-detail .read { color: var(--work-text); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; text-decoration: underline; }
+.card-detail .more-history { margin: 10px 0 0 22px; }
+.card-detail .history-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; color: var(--muted); }
+@media (pointer: coarse) {
+  .card-detail .read { padding: 8px 0; }
+}
+
+.inherited:empty { display: none; }
+.divider { margin: 12px 0; padding-top: 8px; border-top: 1px solid var(--line); color: var(--muted); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center; }
 
 @media (max-width: 640px) {
   .card-detail .dialog-body { padding-inline: 16px; }
