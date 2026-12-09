@@ -10,8 +10,8 @@ import (
 	"lunar/internal/runs"
 )
 
-// What is sent of a record, in characters. The objective and the latest items
-// are kept; what is left out is marked.
+// What is sent of a record, in characters of the encoded JSON lines. The
+// objective and the latest items are kept; what is left out is marked.
 const (
 	maxTranscript = 48_000
 	maxMessage    = 6_000
@@ -295,34 +295,43 @@ func (c conversation) transcript() string {
 		}
 		lines = append(lines, line{i.from, shorten(text, limit)})
 	}
-	room := maxTranscript
+	// The budget is charged on what is sent: the encoded lines with their
+	// quoting, escaping and line breaks, and the omission marker.
+	encode := func(l line) string {
+		raw, _ := json.Marshal(l) // strings always marshal
+		return string(raw) + "\n"
+	}
+	encoded := make([]string, len(lines))
+	for n, l := range lines {
+		encoded[n] = encode(l)
+	}
+	marker := func(omitted int) string {
+		return encode(line{"lunar", fmt.Sprintf("[%d earlier entries omitted]", omitted)})
+	}
+	room := maxTranscript - utf8.RuneCountInString(marker(len(lines)))
 	if first >= 0 {
-		room -= utf8.RuneCountInString(lines[first].Text)
+		room -= utf8.RuneCountInString(encoded[first])
 	}
 	from := len(lines)
 	for from > 0 {
 		if from-1 != first {
-			if room -= utf8.RuneCountInString(lines[from-1].Text); room < 0 {
+			if room -= utf8.RuneCountInString(encoded[from-1]); room < 0 {
 				break
 			}
 		}
 		from--
 	}
 	var out strings.Builder
-	write := func(l line) {
-		raw, _ := json.Marshal(l) // strings always marshal
-		out.Write(append(raw, '\n'))
-	}
 	omitted := from
 	if first >= 0 && first < from {
-		write(lines[first])
+		out.WriteString(encoded[first])
 		omitted--
 	}
 	if omitted > 0 {
-		write(line{"lunar", fmt.Sprintf("[%d earlier entries omitted]", omitted)})
+		out.WriteString(marker(omitted))
 	}
-	for _, l := range lines[from:] {
-		write(l)
+	for _, l := range encoded[from:] {
+		out.WriteString(l)
 	}
 	return out.String()
 }

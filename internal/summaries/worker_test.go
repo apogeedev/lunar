@@ -560,6 +560,38 @@ func TestFailuresKeepTheLastSummaryAndBackOff(t *testing.T) {
 	b.has("r", "Done.", 2, runs.SummaryFinal)
 }
 
+// A malformed final answer neither replaces a good summary nor finishes it.
+func TestMalformedFinalKeepsTheLastSummary(t *testing.T) {
+	for _, bad := range []string{`["Work completed."]`, `{"summary":"Work completed."}`, "**Work completed.**",
+		strings.TrimSpace(strings.Repeat("Work completed ", 15)) + "."} {
+		t.Run(bad, func(t *testing.T) {
+			b := newBench(t)
+			b.start("r", "c")
+			b.say("r", 201)
+			b.pass(interval)
+			b.tick()
+			b.has("r", "Done.", 1, "")
+			b.say("r", 1)
+			b.end("r")
+			b.reply = func(context.Context, Request) (string, error) { return bad, nil }
+			b.fail()
+			b.calls(2)
+			b.has("r", "Done.", 1, "")
+			run := b.run("r")
+			if run.SummaryStatus != runs.SummaryFailed || run.SummaryWork.Tries != 1 ||
+				!run.SummaryWork.RetryAt.Equal(b.now.Add(backoff(1))) {
+				t.Fatalf("status %q, work %+v", run.SummaryStatus, run.SummaryWork)
+			}
+			// The retry makes the final summary.
+			b.reply = nil
+			b.pass(backoff(1))
+			b.tick()
+			b.calls(3)
+			b.has("r", "Done.", 2, runs.SummaryFinal)
+		})
+	}
+}
+
 func TestLiveFailureIsRetriedBeforeTheNextCheck(t *testing.T) {
 	b := newBench(t)
 	b.start("r", "c")
@@ -671,21 +703,62 @@ func TestTranscriptIsInertAndBounded(t *testing.T) {
 		t.Errorf("transcript: %.200s", got)
 	}
 	b.has("long", "Done.", 602, runs.SummaryFinal)
+
+	// The budget holds for what is sent, not only for the recorded text: many
+	// short entries, and text that JSON escaping makes longer.
+	for _, c := range []struct {
+		name string
+		text string
+		n    int
+	}{{"short", "a", 48_000}, {"escaped", strings.Repeat("<\"\n", 100), 2_000}} {
+		id := b.start(c.name, "c")
+		b.event(id, "message", `{"id":"u","role":"user","text":"The objective"}`)
+		text, _ := json.Marshal(c.text)
+		for n := range c.n {
+			b.event(id, "message", fmt.Sprintf(`{"id":"m%d","role":"assistant","text":%s}`, n, text))
+		}
+		b.event(id, "message", `{"id":"z","role":"assistant","text":"The outcome"}`)
+		b.end(id)
+		b.tick()
+		got := b.requests[len(b.requests)-1].Transcript
+		if n := len([]rune(got)); n > maxTranscript || n < maxTranscript*9/10 {
+			t.Errorf("%s: %d characters", c.name, n)
+		}
+		if !strings.HasPrefix(got, `{"from":"user","text":"The objective"}`+"\n"+`{"from":"lunar","text":"[`) ||
+			!strings.HasSuffix(got, `{"from":"assistant","text":"The outcome"}`+"\n") {
+			t.Errorf("%s: transcript %.200s", c.name, got)
+		}
+		for line := range strings.Lines(got) {
+			if !json.Valid([]byte(line)) {
+				t.Fatalf("%s: line %.100q", c.name, line)
+			}
+		}
+	}
 }
 
 func TestClean(t *testing.T) {
 	for in, want := range map[string]string{
-		"Fixed it.\n":                      "Fixed it.",
-		"\nFixed it.\r\n\r\n- Tests pass.": "Fixed it.\nTests pass.",
-		"One.\nTwo.\nThree.":               "One.\nTwo.\nThree.",
-		"One.\nTwo.\nThree.\nFour.":        "",
-		" \n":                              "",
-		"# Summary\nDone.":                 "",
-		"Summary:\nDone.":                  "",
-		`{"summary":"Done."}`:              "",
-		"Bad \x1b[31m colour.":             "",
-		"Bad \xff bytes.":                  "",
-		"...":                              "",
+		"Fixed it.\n":                         "Fixed it.",
+		"\nFixed it.\r\n\r\n- Tests pass.":    "Fixed it.\nTests pass.",
+		"One.\nTwo.\nThree.":                  "One.\nTwo.\nThree.",
+		"One.\nTwo.\nThree.\nFour.":           "",
+		" \n":                                 "",
+		"# Summary\nDone.":                    "",
+		"Summary:\nDone.":                     "",
+		`{"summary":"Done."}`:                 "",
+		"Bad \x1b[31m colour.":                "",
+		"Bad \xff bytes.":                     "",
+		"...":                                 "",
+		`["Work completed."]`:                 "",
+		`"Work completed."`:                   "",
+		"<summary>Done.</summary>":            "",
+		"**Done.**":                           "",
+		"> Done.":                             "",
+		"| Done. |":                           "",
+		"Done.\n```":                          "",
+		strings.Repeat("word ", 23) + "word.": strings.Repeat("word ", 23) + "word.",
+		strings.Repeat("word ", 24) + "word.": "",
+		strings.Repeat("word ", 30):           "",
 	} {
 		got, err := clean(in)
 		if got != want || (err != nil) != (want == "") {

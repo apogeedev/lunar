@@ -401,9 +401,11 @@ func (w *Worker) generate(ctx context.Context, run runs.Run, j *job, model Model
 	return w.runs.FinishSummary(store, run.ID)
 }
 
+// The shape the prompt asks for: up to three lines, each under 25 words.
 const (
 	maxLines = 3
 	maxLine  = 240
+	maxWords = 24
 )
 
 var errMalformed = errors.New("the summary is not one to three short lines of plain text")
@@ -422,9 +424,9 @@ func clean(text string) (string, error) {
 		if line == "" {
 			continue
 		}
-		if utf8.RuneCountInString(line) > maxLine || strings.ContainsFunc(line, unicode.IsControl) ||
-			strings.HasPrefix(line, "#") || strings.HasPrefix(line, "```") || strings.HasPrefix(line, "{") ||
-			strings.HasSuffix(line, ":") || !strings.ContainsFunc(line, unicode.IsLetter) {
+		if utf8.RuneCountInString(line) > maxLine || len(strings.Fields(line)) > maxWords ||
+			strings.ContainsFunc(line, unicode.IsControl) || strings.HasSuffix(line, ":") ||
+			!strings.ContainsFunc(line, unicode.IsLetter) || wrapped(line) {
 			return "", errMalformed
 		}
 		lines = append(lines, line)
@@ -433,4 +435,22 @@ func clean(text string) (string, error) {
 		return "", errMalformed
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// wrapped tells whether a line carries structure or Markdown around its text,
+// such as a JSON array, a quoted string, a tag, a heading, a quote, a table row,
+// a code fence or emphasis. Such an answer did not follow the prompt, so what it
+// says is not trusted either.
+func wrapped(line string) bool {
+	for _, start := range []string{"#", ">", "|", "`", "[", "{", "<", `"`, "**", "__"} {
+		if strings.HasPrefix(line, start) {
+			return true
+		}
+	}
+	for _, end := range []string{"`", "]", "}", ">", "|", "**", "__"} {
+		if strings.HasSuffix(line, end) {
+			return true
+		}
+	}
+	return strings.Contains(line, "```") || strings.Contains(line, "**")
 }
