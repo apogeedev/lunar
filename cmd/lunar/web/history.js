@@ -105,9 +105,10 @@ export function cardConversations(card, first, open, { resumed = () => {}, chang
     const before = listed.get(id);
     if (!before) return;
     const kept = before.contains(document.activeElement) ? document.activeElement.className : null;
-    const message = before.querySelector(".resume-error")?.textContent ?? "";
+    const note = before.querySelector(".resume-error");
     const item = draw(runs.get(id));
-    item.querySelector(".resume-error").textContent = message;
+    // Move the note's own nodes, so a Jump to live conversation button survives.
+    if (note) item.querySelector(".resume-error").replaceChildren(...note.childNodes);
     before.replaceWith(item);
     listed.set(id, item);
     if (kept !== null) (item.querySelector(`.${kept.split(" ")[0]}`) ?? item.querySelector("a"))?.focus({ preventScroll: true });

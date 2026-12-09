@@ -1,0 +1,74 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+
+	"lunar/internal/codexrpc"
+	"lunar/internal/onboarding"
+	"lunar/internal/runtimes"
+)
+
+// validateTarget checks a handoff's model and effort against the destination
+// runtime's own catalog, so a source's model name never reaches a target. An
+// empty model means the runtime's default. OpenCode has no server-side
+// catalog (its providers are read by the browser flow), so only the runtime
+// is checked there.
+func validateTarget(detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller) func(context.Context, string, string, string) error {
+	return func(ctx context.Context, runtime, model, effort string) error {
+		var known []efforts
+		switch runtime {
+		case "claude":
+			for _, row := range detect(ctx).Runtimes {
+				if row.ID != runtime {
+					continue
+				}
+				if row.Models.State != runtimes.ModelsReady {
+					return errors.New("model catalog unavailable")
+				}
+				for _, m := range row.Models.Items {
+					known = append(known, efforts{ids: []string{m.Value, m.ResolvedModel}, levels: m.SupportedEffortLevels})
+				}
+			}
+		case "codex":
+			models, err := flows.Models(ctx, runtime)
+			if err != nil {
+				return errors.New("model catalog unavailable")
+			}
+			known = fromCodex(models)
+		default:
+			return nil
+		}
+		if model == "" {
+			if effort != "" {
+				return errors.New("effort needs a model")
+			}
+			return nil
+		}
+		for _, k := range known {
+			if !slices.Contains(k.ids, model) {
+				continue
+			}
+			if effort != "" && !slices.Contains(k.levels, effort) {
+				return fmt.Errorf("effort %q is not offered for %s", effort, model)
+			}
+			return nil
+		}
+		return fmt.Errorf("model %q is not offered by %s", model, runtime)
+	}
+}
+
+type efforts struct {
+	ids    []string
+	levels []string
+}
+
+func fromCodex(models []codexrpc.Model) []efforts {
+	out := make([]efforts, 0, len(models))
+	for _, m := range models {
+		out = append(out, efforts{ids: []string{m.ID}, levels: m.Efforts})
+	}
+	return out
+}

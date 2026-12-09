@@ -72,16 +72,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	defer agents.Close()
 
-	control := launch.New(agents, store, launch.Options{Workspace: root, Adapters: runtimeAdapters(root)})
+	flows := newOnboarding(runtimes.Options{})
+	control := launch.New(agents, store, launch.Options{Workspace: root, Adapters: runtimeAdapters(root),
+		ValidateTarget: validateTarget(appDetect(runtimes.Options{}), flows)})
 
 	summarizer := summaries.New(agents, summaries.Options{
 		Select: summaries.Codex{}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
 
 	listener, err := listenLoopback(*addr)
 	if err != nil {
+		flows.Close()
 		return err
 	}
-	flows := newOnboarding(runtimes.Options{})
 	// Shutdown releases every child, after the server stops taking requests.
 	defer flows.Close()
 	picker := folderpick.New()
