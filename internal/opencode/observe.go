@@ -431,12 +431,17 @@ func (a *Adapter) storage(runID string) []string {
 // export reads a session's messages from OpenCode's own storage, which needs no
 // server. It runs outside the project and without the user's plugins.
 func (a *Adapter) export(ctx context.Context, runID, session string) ([]message, error) {
+	return exportTo(ctx, a, a.runDir(runID), a.storage(runID), session)
+}
+
+// exportTo is export with the scratch directory and storage given.
+func exportTo(ctx context.Context, a *Adapter, dir string, storage []string, session string) ([]message, error) {
 	path, err := a.executable()
 	if err != nil {
 		return nil, err
 	}
 	// A file, since OpenCode can exit before a pipe has taken all of it.
-	out, err := os.CreateTemp(a.runDir(runID), "export-")
+	out, err := os.CreateTemp(dir, "export-")
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +450,7 @@ func (a *Adapter) export(ctx context.Context, runID, session string) ([]message,
 	ctx, cancel := context.WithTimeout(ctx, exportBound)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "export", session)
-	cmd.Env = append(append(Env{}.base(), "OPENCODE_PURE=1"), a.storage(runID)...)
+	cmd.Env = append(append(Env{}.base(), "OPENCODE_PURE=1"), storage...)
 	cmd.Dir = os.TempDir()
 	cmd.Stdout = out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -493,6 +498,7 @@ func (a *Adapter) final(ctx context.Context, seen launch.Observation, runID stri
 		b.add("unread", "notice", map[string]string{"text": "Lunar could not read the end of this session from OpenCode, " +
 			"so its last messages may be missing here. OpenCode may still have them, as session " + st.Session + "."}, "")
 	}
+	messages = st.own(messages)
 	l.mu.Lock()
 	for _, m := range messages {
 		b.message(m)
@@ -518,6 +524,23 @@ func (a *Adapter) Observe(ctx context.Context, run runs.Run, frame, mark string)
 		return a.final(ctx, seen, run.ID, st, mark)
 	}
 	l := a.run(run.ID)
+	if st.Session == "" && st.Fork != "" {
+		if !strings.Contains(frame, "listening on "+srv.base) {
+			return seen, nil
+		}
+		if st, err = a.fork(ctx, run, st, srv); err != nil || st.Session == "" {
+			return seen, err
+		}
+	}
+	if st.Session != "" && st.Fork != "" && !st.Snapped {
+		// Not ready until what was copied is known, so that none of it is
+		// taken for the run's own.
+		seen.RuntimeSession = st.Session
+		var ok bool
+		if st, ok, err = a.snapshot(ctx, run, st, srv); err != nil || !ok {
+			return seen, err
+		}
+	}
 	if st.Session == "" {
 		if !strings.Contains(frame, "listening on "+srv.base) {
 			return seen, nil
@@ -547,6 +570,7 @@ func (a *Adapter) Observe(ctx context.Context, run runs.Run, frame, mark string)
 		srv.callFor(ctx, pollBound, "GET", "/session/"+st.Session+"/message", nil, &messages) != nil {
 		return seen, nil
 	}
+	messages = st.own(messages)
 	pending, err := srv.pending(ctx, st.Session, l)
 	if err != nil {
 		return seen, nil

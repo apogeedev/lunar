@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"lunar/internal/launch"
 	"lunar/internal/runs"
@@ -26,6 +27,8 @@ type fakeAPI struct {
 	permissions, question string
 	messages              string
 	posts                 []string
+	// noFork makes the archived session unknown to the server.
+	noFork bool
 	// drop loses the response to a reply the server has taken.
 	drop bool
 }
@@ -59,6 +62,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/session":
 		fmt.Fprint(w, `{"id":"ses_run"}`)
 	case "/session/ses_run":
+		fmt.Fprint(w, `{"id":"ses_run"}`)
+	case "/session/ses_old/fork":
+		if f.noFork {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		fmt.Fprint(w, `{"id":"ses_run"}`)
 	case "/session/ses_child":
 		fmt.Fprint(w, `{"id":"ses_child","parentID":"ses_run"}`)
@@ -655,5 +664,99 @@ func TestBriefingIsNotKept(t *testing.T) {
 	if len(api.posts) != 2 || !strings.Contains(api.posts[0], `"system":"card and archive"`) ||
 		!strings.Contains(api.posts[1], `"system":"card context"`) || strings.Contains(api.posts[1], "archive") {
 		t.Fatal(api.posts)
+	}
+}
+
+const (
+	inheritedMessages = `{"info":{"id":"m1","role":"user"},"parts":[{"id":"p1","type":"text","text":"Old ask"}]},
+		{"info":{"id":"m2","role":"assistant","time":{"created":1,"completed":2}},"parts":[{"id":"p2","type":"text","text":"Old reply"}]}`
+	newTurn = `{"info":{"id":"m3","role":"user"},"parts":[{"id":"p3","type":"text","text":"New ask"}]}`
+)
+
+func forkRun(t *testing.T) (*Adapter, *fakeAPI, runs.Run, string) {
+	t.Helper()
+	a, api, run, frame := fakeRun(t, "auto")
+	source := runs.Run{ID: "r0", Spec: runs.Spec{Runtime: "opencode"}, RuntimeSession: "ses_old"}
+	if _, err := a.Command(context.Background(), launch.Start{Run: run, Mode: runs.StartNative, Source: &source}); err != nil {
+		t.Fatal(err)
+	}
+	return a, api, run, frame
+}
+
+func TestNativeContinuationForksWithoutATurn(t *testing.T) {
+	a, api, run, frame := forkRun(t)
+	api.set(func() { api.messages = "[" + inheritedMessages + "]" })
+	// Not before this run's server listens.
+	if seen := observe(t, a, run, "", ""); seen.Phase != launch.Booting || seen.RuntimeSession != "" || len(api.posts) != 0 {
+		t.Fatalf("%+v %v", seen, api.posts)
+	}
+	seen := observe(t, a, run, frame, "")
+	if seen.Phase != launch.Composer || seen.RuntimeSession != "ses_run" || len(seen.Records) != 0 {
+		t.Fatalf("%+v\n%s", seen, payloads(seen))
+	}
+	if len(api.posts) != 1 || !strings.HasPrefix(api.posts[0], "/session/ses_old/fork") {
+		t.Fatalf("only the fork may be posted: %v", api.posts)
+	}
+	// Nothing is forked twice, also after a restart, and the copy stays unrecorded.
+	again := observe(t, restarted(a), run, frame, seen.Cursor)
+	if again.Phase != launch.Composer || len(again.Records) != 0 || len(api.posts) != 1 {
+		t.Fatalf("%+v %v", again, api.posts)
+	}
+	// Only the run's own turn is recorded.
+	api.set(func() { api.messages = "[" + inheritedMessages + "," + newTurn + "]" })
+	got := payloads(observe(t, a, run, frame, again.Cursor))
+	if !strings.Contains(got, "New ask") || strings.Contains(got, "Old") {
+		t.Fatal(got)
+	}
+	// The first message still carries the saved model and variant.
+	if err := a.Submit(context.Background(), run, nil, "New ask"); err != nil {
+		t.Fatal(err)
+	}
+	last := api.posts[len(api.posts)-1]
+	if !strings.Contains(last, `"modelID":"m/x"`) || !strings.Contains(last, `"variant":"high"`) {
+		t.Fatal(last)
+	}
+}
+
+func TestForkOfAMissingSessionStaysBooting(t *testing.T) {
+	a, api, run, frame := forkRun(t)
+	api.set(func() { api.noFork = true })
+	seen := observe(t, a, run, frame, "")
+	if seen.Phase != launch.Booting || seen.RuntimeSession != "" {
+		t.Fatalf("%+v", seen)
+	}
+}
+
+func TestEndedForkKeepsOnlyItsOwnMessages(t *testing.T) {
+	a, api, run, frame := forkRun(t)
+	api.set(func() { api.messages = "[" + inheritedMessages + "]" })
+	seen := observe(t, a, run, frame, "")
+	stored(t, a, "["+inheritedMessages+","+newTurn+"]")
+	run.State = runs.Ended
+	got := payloads(observe(t, restarted(a), run, "", seen.Cursor))
+	if !strings.Contains(got, "New ask") || strings.Contains(got, "Old") {
+		t.Fatal(got)
+	}
+}
+
+func TestCheckFork(t *testing.T) {
+	a, _, _, _ := fakeRun(t, "auto")
+	ended := time.UnixMilli(100_000)
+	source := runs.Run{ID: "gone", Spec: runs.Spec{Runtime: "opencode"}, RuntimeSession: "ses_old", EndedAt: &ended}
+	stored(t, a, `[{"info":{"id":"m1","role":"user","time":{"created":99000}},"parts":[]}]`)
+	if err := a.CheckFork(context.Background(), source); err != nil {
+		t.Fatal(err)
+	}
+	stored(t, a, `[{"info":{"id":"m1","role":"user","time":{"created":200000}},"parts":[]}]`)
+	if err := a.CheckFork(context.Background(), source); !errors.Is(err, launch.ErrNativeUnavailable) {
+		t.Fatalf("a session used since is not the archive: %v", err)
+	}
+	os.Remove(filepath.Join(filepath.Dir(a.Path), "export"))
+	if err := a.CheckFork(context.Background(), source); !errors.Is(err, launch.ErrNativeUnavailable) {
+		t.Fatalf("an unreadable session is unavailable: %v", err)
+	}
+	source.RuntimeSession = ""
+	if err := a.CheckFork(context.Background(), source); !errors.Is(err, launch.ErrNativeUnavailable) {
+		t.Fatal(err)
 	}
 }

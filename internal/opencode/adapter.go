@@ -63,6 +63,7 @@ var (
 	_ launch.Adapter = (*Adapter)(nil)
 	_ launch.Driver  = (*Adapter)(nil)
 	_ launch.Briefer = (*Adapter)(nil)
+	_ launch.Forker  = (*Adapter)(nil)
 )
 
 // NewAdapter keeps what it must remember of each run in a private directory
@@ -83,6 +84,14 @@ type runState struct {
 	// Sent are the decisions posted from Lunar, by request ID. They outlive a
 	// restart and the server, which keeps no trace of some of them.
 	Sent map[string]sentDecision `json:"sent,omitempty"`
+	// Fork is the archived session this run's own session is a fork of. The
+	// fork is made by the run's server once it listens, and never by guessing.
+	Fork string `json:"fork,omitempty"`
+	// Inherited are the IDs of the messages the fork copied from Fork. They are
+	// not this run's: they are never recorded again, nor taken for its turns.
+	// Snapped says Inherited is complete; until then the run is not ready.
+	Inherited []string `json:"inherited,omitempty"`
+	Snapped   bool     `json:"snapped,omitempty"`
 }
 
 type sentDecision struct {
@@ -172,6 +181,12 @@ func (a *Adapter) Command(ctx context.Context, s launch.Start) (runs.Command, er
 		return runs.Command{}, err
 	}
 	st := runState{Port: port, System: s.Standing, Auto: s.Run.Mode == string(board.ModeYOLO)}
+	if s.Mode == runs.StartNative {
+		if s.Source == nil || s.Source.RuntimeSession == "" {
+			return runs.Command{}, fmt.Errorf("opencode fork needs its source session: %w", runs.ErrInvalid)
+		}
+		st.Fork = s.Source.RuntimeSession
+	}
 	if err := a.save(s.Run.ID, st); err != nil {
 		return runs.Command{}, err
 	}
@@ -180,6 +195,85 @@ func (a *Adapter) Command(ctx context.Context, s launch.Start) (runs.Command, er
 			path, "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprint(port)},
 		Env: []string{"OPENCODE_SERVER_USERNAME=" + serverUser},
 	}, nil
+}
+
+// forkSlack is how long after a run ended a message of its session may still
+// be dated, before the session counts as used since.
+const forkSlack = 5 * time.Second
+
+// CheckFork reads the source's session from OpenCode's storage, which needs no
+// server. A session that cannot be read, or has messages from after the source
+// ended, is not the one Lunar archived. Nothing is started or changed.
+func (a *Adapter) CheckFork(ctx context.Context, source runs.Run) error {
+	if source.RuntimeSession == "" {
+		return launch.ErrNativeUnavailable
+	}
+	dir, err := os.MkdirTemp(a.dir, "check-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	messages, err := exportTo(ctx, a, dir, a.storage(source.ID), source.RuntimeSession)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.Join(launch.ErrNativeUnavailable, err)
+	}
+	if source.EndedAt != nil {
+		limit := source.EndedAt.Add(forkSlack).UnixMilli()
+		for _, m := range messages {
+			if m.Info.Time.Created > limit {
+				return fmt.Errorf("the session changed after the run ended: %w", launch.ErrNativeUnavailable)
+			}
+		}
+	}
+	return nil
+}
+
+// fork makes the run's session as a copy of the archived one, once its own
+// server listens. The server's reply is the only source of the child's ID.
+func (a *Adapter) fork(ctx context.Context, run runs.Run, st runState, srv *Server) (runState, error) {
+	var child struct {
+		ID string `json:"id"`
+	}
+	if err := srv.callFor(ctx, pollBound, "POST", "/session/"+st.Fork+"/fork", struct{}{}, &child); err != nil || child.ID == "" || child.ID == st.Fork {
+		return st, nil
+	}
+	st.Session = child.ID
+	return st, a.save(run.ID, st)
+}
+
+// snapshot notes the messages a fork came with.
+func (a *Adapter) snapshot(ctx context.Context, run runs.Run, st runState, srv *Server) (runState, bool, error) {
+	var messages []message
+	if err := srv.callFor(ctx, pollBound, "GET", "/session/"+st.Session+"/message", nil, &messages); err != nil {
+		return st, false, nil
+	}
+	st.Inherited = st.Inherited[:0]
+	for _, m := range messages {
+		st.Inherited = append(st.Inherited, m.Info.ID)
+	}
+	st.Snapped = true
+	if err := a.save(run.ID, st); err != nil {
+		return st, false, err
+	}
+	return st, true, nil
+}
+
+// own drops the messages a fork inherited. A fork whose copy was never noted
+// reports none, since it was never ready to be sent a turn.
+func (st runState) own(messages []message) []message {
+	if st.Fork == "" {
+		return messages
+	}
+	var mine []message
+	for _, m := range messages {
+		if st.Snapped && !slices.Contains(st.Inherited, m.Info.ID) {
+			mine = append(mine, m)
+		}
+	}
+	return mine
 }
 
 // migrate has OpenCode bring its database up to date before a server starts.
