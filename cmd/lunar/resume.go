@@ -1,0 +1,116 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+
+	"lunar/internal/board"
+	"lunar/internal/launch"
+	"lunar/internal/runs"
+)
+
+// registerResume serves continuing an ended run of a card, to the app page
+// only. Every call names the card and the run, and the server checks that the
+// run is that card's: another card's run is as unknown as one that does not
+// exist, and none of these reads or starts anything for it.
+func registerResume(mux *http.ServeMux, app appSession, agents *runs.Manager, control *launch.Controller) {
+	// What the run can be continued with now.
+	mux.HandleFunc("GET /api/cards/{id}/runs/{run}/resume", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		options, err := control.Resumable(r.Context(), r.PathValue("id"), r.PathValue("run"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, options)
+	}))
+	// Which earlier conversation a handoff to ?runtime= would make available,
+	// without its text: the segments, their size and what the budget leaves out.
+	mux.HandleFunc("GET /api/cards/{id}/runs/{run}/briefing", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		runtime := r.URL.Query().Get("runtime")
+		if runtime == "" {
+			writeError(w, runs.ErrInvalid)
+			return
+		}
+		b, err := control.Briefing(r.Context(), r.PathValue("id"), r.PathValue("run"), runtime)
+		if err != nil {
+			writeResumeError(w, r, agents, r.PathValue("id"), runs.Run{}, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, b)
+	}))
+	mux.HandleFunc("POST /api/cards/{id}/runs/{run}/resume", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Key     string `json:"key"`
+			Mode    string `json:"mode"`
+			Runtime string `json:"runtime"`
+			Model   string `json:"model"`
+			Effort  string `json:"effort"`
+			// Permission is the permission mode the page showed.
+			Permission board.PermissionMode `json:"permission"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(&in); err != nil {
+			writeError(w, runs.ErrInvalid)
+			return
+		}
+		req := launch.Continuation{Key: in.Key, CardID: r.PathValue("id"), SourceID: r.PathValue("run"),
+			Runtime: in.Runtime, Model: in.Model, Effort: in.Effort, Permission: in.Permission}
+		switch in.Mode {
+		case "native":
+			req.Mode = runs.StartNative
+		case "handoff":
+			req.Mode = runs.StartHandoff
+			if in.Runtime == "" || in.Model == "" {
+				writeError(w, runs.ErrInvalid)
+				return
+			}
+		default:
+			writeError(w, runs.ErrInvalid)
+			return
+		}
+		run, err := control.Continue(r.Context(), req)
+		if err != nil {
+			writeResumeError(w, r, agents, req.CardID, run, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, run)
+	}))
+}
+
+// writeResumeError answers a failed continuation with a code the page can act
+// on. run is the one Continue returned with the error, if any.
+func writeResumeError(w http.ResponseWriter, r *http.Request, agents *runs.Manager, cardID string, run runs.Run, err error) {
+	switch {
+	case errors.Is(err, runs.ErrCardBusy):
+		// The run that holds the card, so that the page can jump to it. A
+		// reservation lost to another tab names none, so it is looked up.
+		if run.ID == "" || !run.Live() {
+			if latest, lerr := agents.Latest(r.Context(), cardID); lerr == nil && latest.Live() {
+				run = latest
+			}
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "card_busy", "run": run})
+	case errors.Is(err, launch.ErrNativeUnavailable):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "native_unavailable"})
+	case errors.Is(err, launch.ErrNoContext):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "no_context"})
+	case errors.Is(err, runs.ErrLineage):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "lineage_broken"})
+	case errors.Is(err, runs.ErrNoDirectory):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "folder_unavailable"})
+	case err != nil && run.ID != "" && !errors.Is(err, runs.ErrConflict):
+		// A run was reserved but did not start; the source is intact.
+		log.Print("lunar: resume: ", err)
+		status, code := http.StatusBadGateway, "launch_failed"
+		switch {
+		case errors.Is(err, runs.ErrNoRuntime):
+			status, code = http.StatusUnprocessableEntity, "runtime_missing"
+		case errors.Is(err, runs.ErrNoTmux):
+			status, code = http.StatusServiceUnavailable, "tmux_missing"
+		}
+		writeJSON(w, status, map[string]any{"error": code, "run": run})
+	default:
+		writeError(w, err)
+	}
+}

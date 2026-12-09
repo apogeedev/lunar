@@ -52,6 +52,7 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	registerOnboarding(mux, app, flows, opts)
 	registerRuns(mux, app, agents, control, opened)
 	registerInteraction(mux, app, control)
+	registerResume(mux, app, agents, control)
 	registerSettings(mux, store, picker)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
