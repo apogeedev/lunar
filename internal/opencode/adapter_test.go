@@ -744,19 +744,19 @@ func TestCheckFork(t *testing.T) {
 	ended := time.UnixMilli(100_000)
 	source := runs.Run{ID: "gone", Spec: runs.Spec{Runtime: "opencode"}, RuntimeSession: "ses_old", EndedAt: &ended}
 	stored(t, a, `[{"info":{"id":"m1","role":"user","time":{"created":99000}},"parts":[]}]`)
-	if err := a.CheckFork(context.Background(), source); err != nil {
+	if err := a.CheckFork(context.Background(), source, ""); err != nil {
 		t.Fatal(err)
 	}
 	stored(t, a, `[{"info":{"id":"m1","role":"user","time":{"created":200000}},"parts":[]}]`)
-	if err := a.CheckFork(context.Background(), source); !errors.Is(err, launch.ErrNativeUnavailable) {
+	if err := a.CheckFork(context.Background(), source, ""); !errors.Is(err, launch.ErrNativeUnavailable) {
 		t.Fatalf("a session used since is not the archive: %v", err)
 	}
 	os.Remove(filepath.Join(filepath.Dir(a.Path), "export"))
-	if err := a.CheckFork(context.Background(), source); !errors.Is(err, launch.ErrNativeUnavailable) {
+	if err := a.CheckFork(context.Background(), source, ""); !errors.Is(err, launch.ErrNativeUnavailable) {
 		t.Fatalf("an unreadable session is unavailable: %v", err)
 	}
 	source.RuntimeSession = ""
-	if err := a.CheckFork(context.Background(), source); !errors.Is(err, launch.ErrNativeUnavailable) {
+	if err := a.CheckFork(context.Background(), source, ""); !errors.Is(err, launch.ErrNativeUnavailable) {
 		t.Fatal(err)
 	}
 }

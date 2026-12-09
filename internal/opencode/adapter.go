@@ -204,7 +204,7 @@ const forkSlack = 5 * time.Second
 // CheckFork reads the source's session from OpenCode's storage, which needs no
 // server. A session that cannot be read, or has messages from after the source
 // ended, is not the one Lunar archived. Nothing is started or changed.
-func (a *Adapter) CheckFork(ctx context.Context, source runs.Run) error {
+func (a *Adapter) CheckFork(ctx context.Context, source runs.Run, _ string) error {
 	if source.RuntimeSession == "" {
 		return launch.ErrNativeUnavailable
 	}
