@@ -437,19 +437,25 @@ func clean(text string) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-// abbreviations end in a full stop without ending the sentence. Words such as
-// "etc." are left out because they usually end one.
+// abbreviations end in a full stop without ending the sentence, because they
+// introduce or join what follows. Words that can also close a sentence, such as
+// "etc.", "a.m.", "U.S." or an initial, are left out: a stop after them is
+// treated as a sentence boundary, so a valid answer may be rejected and retried
+// rather than an answer with too many sentences accepted.
 var abbreviations = map[string]bool{
-	"al": true, "approx": true, "cf": true, "dr": true, "e.g": true, "eg": true, "i.e": true,
-	"ie": true, "inc": true, "jr": true, "ltd": true, "mr": true, "mrs": true, "ms": true,
-	"no": true, "nos": true, "sr": true, "st": true, "vs": true, "viz": true,
+	"approx": true, "cf": true, "dr": true, "e.g": true, "eg": true, "i.e": true, "ie": true,
+	"mr": true, "mrs": true, "ms": true, "vs": true, "viz": true,
 }
 
-// sentences counts the sentences in a line. A sentence ends at a run of . ! ?
-// (and any closing quotes or brackets) followed by a space and a word that does
-// not start in lower case. A full stop inside a word, as in "v1.2.3" or
-// "config.go", ends nothing, nor does one after an abbreviation such as "e.g."
-// or "vs." or an initial such as "J.".
+// numbered abbreviations join only a number that follows, as in "no. 5".
+var numbered = map[string]bool{"no": true, "nos": true}
+
+// sentences counts the sentences in a line. Every run of . ! ? … (and any
+// closing quotes or brackets) followed by a space and more text ends one,
+// whatever case the next word starts in, since summaries name commands such as
+// "npm" or "git" at the start of a sentence. A stop inside a word, as in
+// "v1.2.3" or "config.go", or at the end of a path such as "./...", ends
+// nothing, nor does a full stop after one of the abbreviations above.
 func sentences(line string) int {
 	rs := []rune(line)
 	n := 1
@@ -470,35 +476,28 @@ func sentences(line string) int {
 		for next < len(rs) && unicode.IsSpace(rs[next]) {
 			next++
 		}
-		if next >= len(rs) || unicode.IsLower(rs[next]) {
+		if next >= len(rs) || stop > 0 && rs[stop-1] == '/' {
 			continue
 		}
-		if rs[stop] == '.' && stop == end && abbreviated(rs[:stop]) {
-			continue
+		if rs[stop] == '.' && stop == end {
+			word := strings.ToLower(string(rs[wordStart(rs, stop):stop]))
+			if abbreviations[word] || numbered[word] && unicode.IsDigit(rs[next]) {
+				continue
+			}
 		}
 		n++
 	}
 	return n
 }
 
-// abbreviated tells whether the word before a full stop is an abbreviation or
-// an initial rather than the end of a sentence.
-func abbreviated(before []rune) bool {
-	start := len(before)
-	for start > 0 && (unicode.IsLetter(before[start-1]) || before[start-1] == '.') {
+// wordStart finds where the word ending before rs[stop] begins, counting inner
+// full stops as part of it, as in "e.g".
+func wordStart(rs []rune, stop int) int {
+	start := stop
+	for start > 0 && (unicode.IsLetter(rs[start-1]) || rs[start-1] == '.') {
 		start--
 	}
-	word := strings.ToLower(string(before[start:]))
-	if word == "" || abbreviations[word] {
-		return word != ""
-	}
-	// An initial ("J.") or letters with stops between them ("U.S.", "a.m.").
-	for part := range strings.SplitSeq(word, ".") {
-		if utf8.RuneCountInString(part) != 1 {
-			return false
-		}
-	}
-	return true
+	return start
 }
 
 // wrapped tells whether a line carries structure or Markdown around its text,
