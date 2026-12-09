@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"sync/atomic"
 	"testing"
 )
 
@@ -91,15 +93,10 @@ func TestActivityDuringStatusChanges(t *testing.T) {
 	}
 	run.State = Ready
 	stop, done := make(chan struct{}), make(chan error, 1)
+	var reads atomic.Int64
 	go func() {
 		// Only working reports are stalled, so a mix of two states shows.
 		for i := 0; i < 1000; i++ {
-			select {
-			case <-stop:
-				done <- nil
-				return
-			default:
-			}
 			payload := `{"state":"working","stalled":true}`
 			if i%2 == 1 {
 				payload = `{"state":"idle"}`
@@ -107,6 +104,17 @@ func TestActivityDuringStatusChanges(t *testing.T) {
 			if _, _, err := m.Append(ctx, run.ID, fmt.Sprint(i), EventStatus, json.RawMessage(payload)); err != nil {
 				done <- err
 				return
+			}
+			// Reads still overlap writes, but before the next write one read
+			// starts and ends after this one, so both states are read whatever
+			// the order the single connection is handed out in.
+			for after := reads.Load() + 2; reads.Load() < after; runtime.Gosched() {
+				select {
+				case <-stop:
+					done <- nil
+					return
+				default:
+				}
 			}
 		}
 		done <- nil
@@ -128,6 +136,7 @@ func TestActivityDuringStatusChanges(t *testing.T) {
 			t.Fatalf("incoherent activity: %+v", got)
 		}
 		seen[got.State]++
+		reads.Add(1)
 	}
 	if seen[ActivityWorking] == 0 || seen[ActivityIdle] == 0 {
 		t.Errorf("did not read through a transition: %v", seen)
