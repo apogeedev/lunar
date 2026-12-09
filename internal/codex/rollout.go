@@ -174,6 +174,8 @@ func (s *state) open(id string) bool {
 }
 
 type recorder struct {
+	// run is the ID of the run being read, which marks its first turn.
+	run     string
 	state   *state
 	records []launch.Record
 	key     string
@@ -489,12 +491,24 @@ func (r *recorder) close(outcome string) {
 	s.Closed++
 }
 
+// cutTurn splits the first turn of the run into Lunar's context and the user's
+// message. The context may quote anything of earlier conversations, the
+// separator included, but not the mark of a run that did not exist yet.
+func cutTurn(text, run string) (context, prompt string, ok bool) {
+	mark := "\n" + launch.RunMark(run)
+	context, prompt, ok = strings.Cut(text, mark+separator)
+	if !ok || !strings.HasPrefix(context, opening) {
+		return "", "", false
+	}
+	return context + mark, prompt, true
+}
+
 // user records a message Codex received, which is what acknowledges a send.
 func (r *recorder) user(i *item) {
 	text := i.text()
 	shown := text
 	// The first turn also carries Lunar's context, which is not the user's.
-	if context, prompt, ok := strings.Cut(text, separator); ok && strings.HasPrefix(context, opening) {
+	if context, prompt, ok := cutTurn(text, r.run); ok {
 		r.add("notice", object{"text": context})
 		shown = prompt
 	}
@@ -598,9 +612,8 @@ func started(path string, run runs.Run) string {
 			session = p.ID
 		case p.Item != nil && p.Item.Type == "UserMessage":
 			// The user's message comes after the separator and is not looked at.
-			context, _, ok := strings.Cut(p.Item.text(), separator)
-			if ok && strings.HasPrefix(context, opening+run.CardID+",") &&
-				strings.HasSuffix(context, "\n"+launch.RunMark(run.ID)) {
+			context, _, ok := cutTurn(p.Item.text(), run.ID)
+			if ok && strings.HasPrefix(context, opening+run.CardID+",") {
 				return session
 			}
 			return ""

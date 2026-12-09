@@ -96,6 +96,8 @@ type Command struct {
 
 // Start reserves the card and spawns its session. build is called once, after
 // the reservation, with the new run; it must not call Start, End or Reconcile.
+// spec.Cwd must be free of symbolic links, so that one put there since it was
+// chosen is refused.
 //
 // A retry with the same non-empty requestKey returns the run of the first
 // attempt, whatever became of it, and spawns nothing. A card that already has a
@@ -156,12 +158,16 @@ func (m *Manager) start(ctx context.Context, spec Spec, requestKey string, kicko
 
 func (m *Manager) spawn(ctx context.Context, run Run, build func(Run) (Command, error)) error {
 	var command Command
-	err := directory(run.Cwd)
+	checked, err := directory(run.Cwd)
 	if err == nil {
 		command, err = build(run)
 		// Building can take a while, and fail for want of the directory. The
-		// gate holds should it vanish later still.
-		if gone := directory(run.Cwd); gone != nil {
+		// gate holds should it vanish or be replaced later still.
+		now, gone := directory(run.Cwd)
+		if gone == nil && !os.SameFile(checked, now) {
+			gone = fmt.Errorf("%w: it was replaced", ErrNoDirectory)
+		}
+		if gone != nil {
 			err = errors.Join(gone, err)
 		}
 	}
@@ -172,7 +178,7 @@ func (m *Manager) spawn(ctx context.Context, run Run, build func(Run) (Command, 
 		m.notStarted(ctx, run, err)
 		return errors.Join(err, m.store.finish(ctx, run.ID, SpawnFailed))
 	}
-	pane, err := m.launch(ctx, run, command)
+	pane, err := m.launch(ctx, run, command, uint64(checked.Sys().(*syscall.Stat_t).Ino))
 	if err == nil {
 		pane.ServerStarted, err = processStarted(ctx, pane.ServerPID)
 		if err == nil && pane.ServerStarted != "" {
@@ -211,16 +217,25 @@ func (m *Manager) notStarted(ctx context.Context, run Run, err error) {
 	m.notice(ctx, run.ID, "lunar:not-started", text)
 }
 
-// directory checks that path is a directory.
-func directory(path string) error {
-	info, err := os.Stat(path)
+// directory checks that path is a directory and is not reached through a
+// symbolic link: a run's directory is resolved when it is chosen, so a link
+// there now leads somewhere else.
+func directory(path string) (os.FileInfo, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil && resolved != filepath.Clean(path) {
+		err = fmt.Errorf("%s now leads to %s", path, resolved)
+	}
+	var info os.FileInfo
+	if err == nil {
+		info, err = os.Stat(path)
+	}
 	if err == nil && !info.IsDir() {
 		err = syscall.ENOTDIR
 	}
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrNoDirectory, err)
+		return nil, fmt.Errorf("%w: %w", ErrNoDirectory, err)
 	}
-	return nil
+	return info, nil
 }
 
 // privateDir creates dir, refusing one that another user could write to.

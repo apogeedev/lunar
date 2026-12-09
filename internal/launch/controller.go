@@ -241,7 +241,7 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 	first := runs.Kickstart{FolderID: req.FolderID, RunID: runID,
 		Input: runs.Input{Text: prompt, Wire: wire}}
 	run, err := c.runs.StartWithKickoff(ctx, spec, req.Key, first,
-		c.command(ctx, adapter, Start{Mode: runs.StartFresh, System: system}))
+		c.command(ctx, adapter, Start{Mode: runs.StartFresh, System: system, Standing: system}))
 	// The same key may have won while this request waited to reserve, which the
 	// run store judges by the spec alone: compare what the winner was asked.
 	if run.ID == "" && errors.Is(err, runs.ErrConflict) {
@@ -365,12 +365,13 @@ func (c *Controller) Continue(ctx context.Context, req Continuation) (runs.Run, 
 	if err != nil {
 		return runs.Run{}, err
 	}
-	system := kickoff(card)
+	system, mark := kickoff(card), "\n"+RunMark(runID)
+	start := Start{Mode: req.Mode, Standing: system + mark}
 	if history != "" {
 		system += "\n\n" + history
 	}
-	opening.System = system + "\n" + RunMark(runID)
-	start := Start{Mode: req.Mode, System: opening.System}
+	opening.System = system + mark
+	start.System = opening.System
 	if req.Mode == runs.StartNative {
 		start.Source = &source
 	}
@@ -739,8 +740,14 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 			return err
 		}
 	}
+	submit := adapter.Submit
 	if next != first {
-		wire, err := c.wire(ctx, adapter, run.ID, next.Text)
+		wire, briefing, err := c.wire(ctx, adapter, run.ID, next.Text)
+		if briefer, ok := adapter.(Briefer); ok && briefing != "" {
+			submit = func(ctx context.Context, run runs.Run, term Terminal, text string) error {
+				return briefer.SubmitBriefing(ctx, run, term, briefing, text)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -754,7 +761,7 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 	if ok, err := c.runs.ClaimInput(ctx, run.ID, next.ID); err != nil || !ok {
 		return err
 	}
-	err = adapter.Submit(ctx, run, term, next.Wire)
+	err = submit(ctx, run, term, next.Wire)
 	switch {
 	case err == nil:
 		return nil
@@ -768,13 +775,14 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 }
 
 // wire is what to write for a follow-up of text: the text itself, except that a
-// handoff's context goes with it until one such message is acknowledged.
-func (c *Controller) wire(ctx context.Context, adapter Adapter, runID, text string) (string, error) {
+// handoff's context goes with it until one such message is acknowledged. While
+// it does, briefing is that context.
+func (c *Controller) wire(ctx context.Context, adapter Adapter, runID, text string) (wire, briefing string, err error) {
 	opening, err := c.runs.Opening(ctx, runID)
 	if err != nil || opening == nil || !opening.ContextPending {
-		return text, err
+		return text, "", err
 	}
-	return adapter.FirstTurn(opening.System, text), nil
+	return adapter.FirstTurn(opening.System, text), opening.System, nil
 }
 
 // TrustRequest is a folder trust dialog waiting for the user.
@@ -1133,7 +1141,7 @@ func (c *Controller) Send(ctx context.Context, runID string, in Input) error {
 			adapter := c.opts.Adapters[run.Runtime]
 			wire := text
 			if adapter != nil {
-				if wire, err = c.wire(ctx, adapter, runID, text); err != nil {
+				if wire, _, err = c.wire(ctx, adapter, runID, text); err != nil {
 					return err
 				}
 			}

@@ -101,7 +101,7 @@ func fakeRun(t *testing.T, mode string) (*Adapter, *fakeAPI, runs.Run, string) {
 	a.port = func() (int, error) { return server.Listener.Addr().(*net.TCPAddr).Port, nil }
 	run := runs.Run{ID: "r1", State: runs.Starting,
 		Spec: runs.Spec{Runtime: "opencode", Model: "p/m/x", Effort: "high", Mode: mode}}
-	command, err := a.Command(context.Background(), launch.Start{Run: run, System: "card context"})
+	command, err := a.Command(context.Background(), launch.Start{Run: run, System: "card context", Standing: "card context"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -634,5 +634,26 @@ func TestUnreadableStorageIsReported(t *testing.T) {
 	}
 	if got := payloads(observe(t, a, run, "", polled.Cursor)); !strings.Contains(got, "session ses_run") {
 		t.Fatal(got)
+	}
+}
+
+// A handoff's earlier conversation goes with the briefed turn and no other.
+func TestBriefingIsNotKept(t *testing.T) {
+	a, api, run, frame := fakeRun(t, "auto")
+	ctx := context.Background()
+	if _, err := a.Command(ctx, launch.Start{Run: run, System: "card and archive", Standing: "card context"}); err != nil {
+		t.Fatal(err)
+	}
+	observe(t, a, run, frame, "")
+	api.set(func() { api.posts = nil })
+	if err := restarted(a).SubmitBriefing(ctx, run, nil, "card and archive", "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted(a).Submit(ctx, run, nil, "second"); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.posts) != 2 || !strings.Contains(api.posts[0], `"system":"card and archive"`) ||
+		!strings.Contains(api.posts[1], `"system":"card context"`) || strings.Contains(api.posts[1], "archive") {
+		t.Fatal(api.posts)
 	}
 }

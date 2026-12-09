@@ -20,32 +20,39 @@ import (
 // Lunar, fencing the run so that a session tmux creates late runs nothing.
 
 // gate is the shell script a pane runs, with the claim path, the run's
-// directory, the tmux executable and then the worker's command as its arguments.
+// directory, that directory's inode, the tmux executable and then the worker's
+// command as its arguments.
 // exec keeps the recorded PID. Dead panes are kept, and nobody would remove that
 // of a run already given up, so a gate that cannot claim the run first lets tmux
 // close the pane. It enters the directory itself, because tmux starts a pane
 // elsewhere without complaint when it cannot. That comes after claiming, so that
-// failing is the end of the run's one worker, and what it says is kept.
+// failing is the end of the run's one worker, and what it says is kept. The
+// inode tells that it is still the directory Lunar checked.
 const gate = `lunar_started=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$) &&
 printf '%s\n%s\n' $$ "$lunar_started" >"$1.$$" &&
 /bin/ln "$1.$$" "$1" 2>/dev/null
 lunar_status=$?
 /bin/rm -f "$1.$$"
 if [ $lunar_status -ne 0 ]; then
-	"$3" set-option -p -t "$TMUX_PANE" remain-on-exit off
+	"$4" set-option -p -t "$TMUX_PANE" remain-on-exit off
 	exit 0
 fi
 cd -P -- "$2" || {
 	printf 'Lunar could not open the folder %s, so the runtime was not started.\n' "$2"
 	exit 1
 }
-shift 3
+lunar_here=$(/bin/ls -di .)
+if [ $((${lunar_here% .})) != "$3" ]; then
+	printf 'The folder %s was replaced, so the runtime was not started.\n' "$2"
+	exit 1
+fi
+shift 4
 exec "$@"`
 
 const fenced = "fenced\n"
 
 // launch starts run's command in its session, behind the gate.
-func (m *Manager) launch(ctx context.Context, run Run, command Command) (Pane, error) {
+func (m *Manager) launch(ctx context.Context, run Run, command Command, inode uint64) (Pane, error) {
 	bin, err := exec.LookPath(m.tmux.bin)
 	if err == nil {
 		// The pane has another directory and may have another PATH.
@@ -54,7 +61,7 @@ func (m *Manager) launch(ctx context.Context, run Run, command Command) (Pane, e
 	if err != nil {
 		return Pane{}, errors.Join(ErrNoTmux, err)
 	}
-	argv := append([]string{"/bin/sh", "-c", gate, "lunar", filepath.Join(m.claims, run.ID), run.Cwd, bin}, command.Argv...)
+	argv := append([]string{"/bin/sh", "-c", gate, "lunar", filepath.Join(m.claims, run.ID), run.Cwd, strconv.FormatUint(inode, 10), bin}, command.Argv...)
 	return m.tmux.spawn(ctx, run.Socket, run.ID, run.Cwd, command.Env, argv)
 }
 

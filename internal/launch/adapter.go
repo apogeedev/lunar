@@ -113,6 +113,9 @@ type Start struct {
 	// ends with RunMark, which no other run's does. A handoff's also holds the
 	// earlier conversation.
 	System string
+	// Standing is System without the earlier conversation of a handoff, for a
+	// runtime that sends it along with every turn.
+	Standing string
 	// Source is, in the native mode only, the ended run whose RuntimeSession is
 	// to be forked.
 	Source *runs.Run
@@ -142,6 +145,14 @@ type Forker interface {
 	// CheckFork reports as ErrNativeUnavailable a source whose session is gone,
 	// or no longer ends where Lunar's record of it does. It starts nothing.
 	CheckFork(ctx context.Context, source runs.Run) error
+}
+
+// Briefer is an Adapter that sends context beside each turn rather than at
+// startup or inside the turn. While a handoff's context is unacknowledged,
+// SubmitBriefing is called in place of Submit, with the run's System; Submit
+// then keeps to Standing.
+type Briefer interface {
+	SubmitBriefing(ctx context.Context, run runs.Run, term Terminal, system, text string) error
 }
 
 // Checker is implemented by an adapter whose record of a result does not by

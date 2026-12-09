@@ -1030,3 +1030,32 @@ func TestFailedTurn(t *testing.T) {
 		}
 	}
 }
+
+// A handoff's context can quote an earlier first turn, separator and all.
+func TestSeparatorInsideTheContext(t *testing.T) {
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	a := New(Options{Home: home})
+	history := opening + "x-1, in the Draft column.\n" + launch.RunMark("older") + separator + "an old request"
+	prompt := "where were we?" + separator + "and after"
+	wire := a.FirstTurn(opening+"x-1, in the Draft column.\n\n"+history+"\n"+launch.RunMark("r"), prompt)
+	user, _ := json.Marshal(wire)
+	path := rollout(t, home, "mine", "/work/repo", "x-1", time.Now().Add(time.Second))
+	lines, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, _ := json.Marshal(opening + "x-1, in the Draft column.\n" + launch.RunMark("r") + separator + "hello")
+	if err := os.WriteFile(path, []byte(strings.Replace(string(lines), string(old), string(user), 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seen := observe(t, a, run, "", "")
+	if seen.RuntimeSession != "mine" {
+		t.Fatalf("session %q", seen.RuntimeSession)
+	}
+	last := seen.Records[len(seen.Records)-1]
+	var shown struct{ Text string }
+	if err := json.Unmarshal(last.Payload, &shown); err != nil || shown.Text != prompt || last.Accepts != wire {
+		t.Fatalf("shown %q, accepts %q, %v", shown.Text, last.Accepts, err)
+	}
+}

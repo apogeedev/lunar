@@ -62,6 +62,7 @@ type Adapter struct {
 var (
 	_ launch.Adapter = (*Adapter)(nil)
 	_ launch.Driver  = (*Adapter)(nil)
+	_ launch.Briefer = (*Adapter)(nil)
 )
 
 // NewAdapter keeps what it must remember of each run in a private directory
@@ -170,7 +171,7 @@ func (a *Adapter) Command(ctx context.Context, s launch.Start) (runs.Command, er
 	if err := os.WriteFile(pass, []byte(token()), 0o600); err != nil {
 		return runs.Command{}, err
 	}
-	st := runState{Port: port, System: s.System, Auto: s.Run.Mode == string(board.ModeYOLO)}
+	st := runState{Port: port, System: s.Standing, Auto: s.Run.Mode == string(board.ModeYOLO)}
 	if err := a.save(s.Run.ID, st); err != nil {
 		return runs.Command{}, err
 	}
@@ -257,16 +258,28 @@ type textInput struct {
 
 // Submit posts one turn to the run's session. The term is not used.
 func (a *Adapter) Submit(ctx context.Context, run runs.Run, _ launch.Terminal, text string) error {
+	return a.submit(ctx, run, "", text)
+}
+
+// SubmitBriefing is Submit with system in place of the run's own.
+func (a *Adapter) SubmitBriefing(ctx context.Context, run runs.Run, _ launch.Terminal, system, text string) error {
+	return a.submit(ctx, run, system, text)
+}
+
+func (a *Adapter) submit(ctx context.Context, run runs.Run, system, text string) error {
 	st, srv, err := a.reachable(ctx, run)
 	if err != nil {
 		return err
+	}
+	if system == "" {
+		system = st.System
 	}
 	in := struct {
 		Model   *promptModel `json:"model,omitempty"`
 		Variant string       `json:"variant,omitempty"`
 		System  string       `json:"system,omitempty"`
 		Parts   []textInput  `json:"parts"`
-	}{System: st.System, Parts: []textInput{{"text", text}}}
+	}{System: system, Parts: []textInput{{"text", text}}}
 	if provider, model, ok := strings.Cut(run.Model, "/"); ok {
 		in.Model = &promptModel{provider, model}
 		if run.Effort != "" {

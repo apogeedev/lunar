@@ -336,3 +336,66 @@ func TestContinuationRefusals(t *testing.T) {
 		t.Fatalf("missing folder: %q %v", run.ID, err)
 	}
 }
+
+// briefedAdapter is a fakeAdapter that takes context beside the turn.
+type briefedAdapter struct {
+	*fakeAdapter
+	briefings *[]string
+}
+
+func (a briefedAdapter) FirstTurn(_, prompt string) string { return prompt }
+
+func (a briefedAdapter) SubmitBriefing(ctx context.Context, run runs.Run, term Terminal, system, text string) error {
+	*a.briefings = append(*a.briefings, system)
+	return a.Submit(ctx, run, term, text)
+}
+
+func TestHandoffBriefsOnlyTheFirstTurn(t *testing.T) {
+	f := newFixture(t, "")
+	source := f.ended()
+	var briefings []string
+	brief := func() { f.c.opts.Adapters["fake"] = briefedAdapter{f.adapter, &briefings} }
+	brief()
+	run, err := f.c.Continue(context.Background(), f.continuation("k2", source, runs.StartHandoff))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := f.adapter.starts[len(f.adapter.starts)-1]
+	if strings.Contains(start.Standing, "Earlier:") || !strings.HasSuffix(start.Standing, "\n"+RunMark(run.ID)) {
+		t.Fatalf("standing %q", start.Standing)
+	}
+	f.ready(run.ID)
+	f.restart()
+	brief()
+	f.send(run.ID, "m1", "first")
+	f.delivered(run.ID)
+	f.restart()
+	brief()
+	f.write("record", f.read("record")+`{"key":"idle","kind":"status","payload":{"state":"idle"}}`+"\n")
+	f.send(run.ID, "m2", "second")
+	f.delivered(run.ID)
+	if len(briefings) != 1 || briefings[0] != start.System || len(f.pastes()) != 2 {
+		t.Fatalf("briefed %q, pasted %q", briefings, f.pastes())
+	}
+}
+
+func TestContinuationFolderReplacedWhileBuilding(t *testing.T) {
+	f := newFixture(t, "")
+	source := f.ended()
+	replacement := t.TempDir()
+	f.adapter.gateAt, f.adapter.gate = "command", func() {
+		if err := os.Rename(source.Cwd, source.Cwd+".moved"); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(replacement, source.Cwd); err != nil {
+			t.Error(err)
+		}
+	}
+	run, err := f.c.Continue(context.Background(), f.continuation("k2", source, runs.StartHandoff))
+	if !errors.Is(err, runs.ErrNoDirectory) || run.State != runs.Ended {
+		t.Fatalf("run %+v, %v", run, err)
+	}
+	if _, err := f.m.Terminal(context.Background(), run.ID); err == nil {
+		t.Fatal("a runtime was started")
+	}
+}

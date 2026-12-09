@@ -145,7 +145,7 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 			return launch.Observation{}, fmt.Errorf("read cursor: %w", err)
 		}
 	}
-	r := &recorder{state: &s}
+	r := &recorder{run: run.ID, state: &s}
 	if s.Path == "" {
 		if err := a.locate(&s, run); err != nil {
 			return launch.Observation{}, err

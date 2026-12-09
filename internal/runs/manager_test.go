@@ -38,6 +38,11 @@ func newFixture(t *testing.T) *fixture {
 	// panes may still write to them: testing removes them in a cleanup
 	// registered when the first is made.
 	root, cwd := t.TempDir(), t.TempDir()
+	// A run's directory is a resolved one.
+	cwd, err = filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Its teardown stops the fixture's tmux server once the cleanups below
 	// have run, whatever the test left in it.
 	sockets := tmuxtest.Dir(t, "lr")
@@ -49,6 +54,16 @@ func newFixture(t *testing.T) *fixture {
 	})
 	f.open()
 	return f
+}
+
+// inode is that of the fixture's directory, for launching without Start.
+func (f *fixture) inode() uint64 {
+	f.t.Helper()
+	info, err := directory(f.cwd)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return uint64(info.Sys().(*syscall.Stat_t).Ino)
 }
 
 // open starts a Manager as a restarted Lunar would.
@@ -211,7 +226,7 @@ func TestCrashAroundSpawn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pane, err := f.m.launch(ctx, made, command(sleeper))
+	pane, err := f.m.launch(ctx, made, command(sleeper), f.inode())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +271,7 @@ func TestLateSpawnCannotOverlapReplacement(t *testing.T) {
 	f.open()
 	f.start("card")
 	ran := filepath.Join(t.TempDir(), "ran")
-	if _, err := f.m.launch(ctx, old, Command{Argv: []string{"/bin/sh", "-c", `: >"$0"; sleep 60`, ran}}); err != nil {
+	if _, err := f.m.launch(ctx, old, Command{Argv: []string{"/bin/sh", "-c", `: >"$0"; sleep 60`, ran}}, f.inode()); err != nil {
 		t.Fatal(err)
 	}
 	f.eventually("the late session to exit", func() bool { return f.sessions() == 1 })
@@ -277,7 +292,7 @@ func TestUnreachableUnrecordedWorkerKeepsReservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.m.launch(ctx, run, command(sleeper)); err != nil {
+	if _, err := f.m.launch(ctx, run, command(sleeper), f.inode()); err != nil {
 		t.Fatal(err)
 	}
 	f.eventually("the worker to claim", func() bool {
@@ -479,7 +494,7 @@ func (f *fixture) launchUnrecorded(card string, c Command) (Run, Pane) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	pane, err := f.m.launch(context.Background(), run, c)
+	pane, err := f.m.launch(context.Background(), run, c, f.inode())
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -1040,7 +1055,7 @@ func TestGateThatGivesUpLeavesNoPane(t *testing.T) {
 	if _, err := f.m.fence(run.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.m.launch(context.Background(), run, command(sleeper)); err != nil {
+	if _, err := f.m.launch(context.Background(), run, command(sleeper), f.inode()); err != nil {
 		t.Fatal(err)
 	}
 	f.eventually("the fenced pane to close", func() bool { return f.sessions() == 1 })
@@ -1092,5 +1107,39 @@ func TestRefusedInputHoldsUpNothing(t *testing.T) {
 		if over, err := f.m.TurnOver(ctx, run.ID); err != nil || !over {
 			t.Fatal(state, over, err)
 		}
+	}
+}
+
+// The folder can be swapped after the last check, up to the moment the pane
+// enters it: here, as tmux is about to be run.
+func TestGateRefusesAReplacedDirectory(t *testing.T) {
+	for name, replace := range map[string]string{"link": `/bin/ln -s "$other" "$dir"`, "directory": `/bin/mkdir "$dir"`} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			spec := f.spec("x-1")
+			real, err := exec.LookPath(f.m.tmux.bin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(t.TempDir(), "started")
+			wrapper := filepath.Join(t.TempDir(), "tmux")
+			script := "#!/bin/sh\ndir='" + spec.Cwd + "' other='" + t.TempDir() + "'\n" +
+				`case " $* " in *" new-session "*) /bin/mv "$dir" "$dir.moved" && ` + replace + ` ;; esac` +
+				"\nexec '" + real + "' \"$@\"\n"
+			if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			f.m.tmux.bin = wrapper
+			run, _ := f.m.Start(context.Background(), spec, "", func(Run) (Command, error) {
+				return Command{Argv: []string{"/usr/bin/touch", marker}}, nil
+			})
+			f.settle(run.ID, Ended)
+			if _, err := os.Stat(spec.Cwd + ".moved"); err != nil {
+				t.Fatal("the folder was not swapped:", err)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatal("the runtime was started", err)
+			}
+		})
 	}
 }

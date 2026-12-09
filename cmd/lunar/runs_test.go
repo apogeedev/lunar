@@ -57,7 +57,11 @@ func TestRunAPI(t *testing.T) {
 	do("GET", "/api/runs", "token", http.StatusOK, `{"runs":[]}`)
 	do("GET", "/api/cards/c/run", "token", http.StatusOK, "null")
 
-	run, err := agents.Start(ctx, runs.Spec{CardID: "c", Cwd: t.TempDir(), Runtime: "fixture"}, "launch-key",
+	cwd, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := agents.Start(ctx, runs.Spec{CardID: "c", Cwd: cwd, Runtime: "fixture"}, "launch-key",
 		func(runs.Run) (runs.Command, error) { return runs.Command{Argv: []string{"/bin/sleep", "60"}}, nil })
 	if err != nil {
 		t.Fatal(err)
