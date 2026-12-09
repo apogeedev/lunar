@@ -71,7 +71,8 @@ CREATE TABLE IF NOT EXISTS openings(
 	mode TEXT NOT NULL,
 	source_run_id TEXT NOT NULL,
 	source_session TEXT NOT NULL,
-	system TEXT NOT NULL
+	system TEXT NOT NULL,
+	context_digest TEXT NOT NULL
 )`
 
 // StartMode says what a run's session begins from.
@@ -97,6 +98,9 @@ type Opening struct {
 	// System is the context the run was started with, kept because a runtime may
 	// only be given it along with the first message.
 	System string `json:"-"`
+	// ContextDigest identifies the context a handoff was asked with, apart from
+	// the rest of System, which a later request would build differently.
+	ContextDigest string `json:"-"`
 	// ContextPending means a handoff's context has not yet been acknowledged
 	// along with any message.
 	ContextPending bool `json:"contextPending"`
@@ -171,8 +175,8 @@ func (k Kickstart) record(ctx context.Context, tx *sql.Tx, runID string) error {
 		return fmt.Errorf("record kickoff: %w", err)
 	}
 	if o := k.Opening; o != nil {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO openings (run_id, mode, source_run_id, source_session, system)
-			VALUES (?, ?, ?, ?, ?)`, runID, o.Mode, o.SourceID, o.SourceSession, o.System); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO openings (run_id, mode, source_run_id, source_session, system, context_digest)
+			VALUES (?, ?, ?, ?, ?, ?)`, runID, o.Mode, o.SourceID, o.SourceSession, o.System, o.ContextDigest); err != nil {
 			return fmt.Errorf("record opening: %w", err)
 		}
 		return nil
@@ -199,10 +203,10 @@ func (m *Manager) Interaction(ctx context.Context, runID string) (Interaction, e
 // Opening returns how a continuation was started, or nil for any other run.
 func (m *Manager) Opening(ctx context.Context, runID string) (*Opening, error) {
 	var o Opening
-	err := m.store.db.QueryRowContext(ctx, `SELECT mode, source_run_id, source_session, system,
+	err := m.store.db.QueryRowContext(ctx, `SELECT mode, source_run_id, source_session, system, context_digest,
 		mode = ?2 AND NOT EXISTS(SELECT 1 FROM sends WHERE run_id = ?1 AND ack_seq IS NOT NULL)
 		FROM openings WHERE run_id = ?1`, runID, StartHandoff).
-		Scan(&o.Mode, &o.SourceID, &o.SourceSession, &o.System, &o.ContextPending)
+		Scan(&o.Mode, &o.SourceID, &o.SourceSession, &o.System, &o.ContextDigest, &o.ContextPending)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

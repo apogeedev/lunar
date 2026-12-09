@@ -3,6 +3,7 @@ package launch
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -338,6 +339,8 @@ func (c *Controller) Continue(ctx context.Context, req Continuation) (runs.Run, 
 		}
 	} else if history, err = clean(req.Context); err != nil {
 		return runs.Run{}, fmt.Errorf("handoff context: %w", err)
+	} else {
+		opening.ContextDigest = contextDigest(history)
 	}
 	card, err := c.board.Card(ctx, req.CardID)
 	if err != nil {
@@ -410,10 +413,21 @@ func (c *Controller) sameContinuation(ctx context.Context, run runs.Run, req Con
 		return err
 	}
 	if opening == nil || opening.Mode != req.Mode || opening.SourceID != req.SourceID ||
-		req.Mode == runs.StartHandoff && (run.Runtime != req.Runtime || run.Model != req.Model || run.Effort != req.Effort) {
+		req.Mode == runs.StartHandoff && (run.Runtime != req.Runtime || run.Model != req.Model || run.Effort != req.Effort ||
+			opening.ContextDigest != contextDigest(req.Context)) {
 		return fmt.Errorf("request key reused with other selections: %w", runs.ErrConflict)
 	}
 	return nil
+}
+
+// contextDigest identifies a handoff's context as it would be stored, or is
+// empty for one that would be refused.
+func contextDigest(text string) string {
+	history, err := clean(text)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(history)))
 }
 
 // Tick brings every live run forward: it records what the runtimes report and
@@ -552,13 +566,23 @@ func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error
 		seen.Phase, seen.Trust = Booting, nil
 	}
 	c.setTrust(run, seen.Trust)
-	if seen.Phase == Composer && run.State == runs.Starting {
+	ready := seen.Phase == Composer && run.State == runs.Starting
+	// A fork is not ready, and so is sent nothing, until its own session is
+	// recorded: until then its composer could be anyone's.
+	if ready && run.RuntimeSession == "" && seen.RuntimeSession == "" {
+		opening, err := c.runs.Opening(ctx, runID)
+		if err != nil {
+			return err
+		}
+		ready = opening == nil || opening.Mode != runs.StartNative
+	}
+	if ready {
 		if err := c.runs.MarkReady(ctx, runID); err != nil {
 			return err
 		}
 		run.State = runs.Ready
 	}
-	c.setBooting(runID, run.State == runs.Starting && seen.Phase == Booting)
+	c.setBooting(runID, run.State == runs.Starting && (seen.Phase == Booting || seen.Phase == Composer))
 	if err := c.expire(ctx, runID); err != nil {
 		return err
 	}

@@ -118,6 +118,18 @@ func TestHandoffWaitsForTheUser(t *testing.T) {
 		t.Fatalf("view %+v opening %+v", v, v.Opening)
 	}
 
+	// A retry is the same context, however its lines end; other context is not.
+	req := f.continuation("k2", source, runs.StartHandoff)
+	if again, err := f.c.Continue(ctx, req); err != nil || again.ID != run.ID {
+		t.Fatalf("retry: %v %v", again.ID, err)
+	}
+	for _, other := range []string{"Earlier: something else.", " "} {
+		req.Context = other
+		if _, err := f.c.Continue(ctx, req); !errors.Is(err, runs.ErrConflict) {
+			t.Fatalf("reused key with context %q: %v", other, err)
+		}
+	}
+
 	f.send(run.ID, "m1", "where were we?")
 	f.delivered(run.ID)
 	want := start.System + "\n\nwhere were we?"
@@ -232,6 +244,45 @@ func TestNativeContinuation(t *testing.T) {
 	}
 	if got, err := f.m.Run(ctx, run.ID); err != nil || got.RuntimeSession != "child" {
 		t.Fatalf("session %q %v", got.RuntimeSession, err)
+	}
+}
+
+func TestNativeForkWaitsForItsSession(t *testing.T) {
+	f := newFixture(t, "")
+	source := f.ended()
+	f.forking()
+	ctx := context.Background()
+	run, err := f.c.Continue(ctx, f.continuation("k2", source, runs.StartNative))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.send(run.ID, "m1", "go on")
+	held := func() {
+		t.Helper()
+		// The composer is up, but nothing says whose it is.
+		f.until(run.ID, "the composer", func(View) bool {
+			term, err := f.m.Terminal(ctx, run.ID)
+			if err != nil {
+				return false
+			}
+			frame, err := term.Frame(ctx)
+			return err == nil && strings.HasPrefix(frame, "COMPOSER")
+		})
+		if err := f.c.Step(ctx, run.ID); err != nil {
+			t.Fatal(err)
+		}
+		if v := f.view(run.ID); v.Run.State != runs.Starting || v.Queue.State != runs.Queued || len(f.inputs()) != 0 {
+			t.Fatalf("unbound: %+v %+v, written %q", v.Run, v.Queue, f.inputs())
+		}
+	}
+	held()
+	f.restart()
+	f.forking()
+	held()
+	f.write("session", "child")
+	f.delivered(run.ID)
+	if got, err := f.m.Run(ctx, run.ID); err != nil || got.RuntimeSession != "child" || len(f.pastes()) != 1 {
+		t.Fatalf("session %q %v, pasted %q", got.RuntimeSession, err, f.pastes())
 	}
 }
 

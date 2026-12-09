@@ -136,7 +136,8 @@ type Reply struct {
 //
 // Its Command, given the native mode, forks Source's RuntimeSession, never
 // resuming it in place, and Observe reports the fork's own ID as RuntimeSession,
-// without the records copied from the source.
+// without the records copied from the source. It must learn that ID without a
+// turn being sent: the run does not become ready before it does.
 type Forker interface {
 	// CheckFork reports as ErrNativeUnavailable a source whose session is gone,
 	// or no longer ends where Lunar's record of it does. It starts nothing.
