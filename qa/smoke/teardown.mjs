@@ -21,6 +21,16 @@ const tmux = (socket, ...args) => tmuxWith(socket, [], ...args);
 const startWith = (socket, opts, ...argv) => Number(tmuxWith(socket, opts, "new-session", "-d", "-P", "-F", "#{pid}", "--", ...argv));
 const start = (socket, ...argv) => startWith(socket, [], ...argv);
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } };
+// Gives the PIDs of the pane workers of the server at socket.
+const panePids = (socket) => tmux(socket, "list-panes", "-a", "-F", "#{pane_pid}").split(/\s+/).filter(Boolean).map(Number);
+// Waits a little for every pid to end, as pane workers do some moments after
+// their server.
+const gone = async (pids) => {
+  for (const until = Date.now() + 5000; Date.now() < until; await new Promise((ok) => setTimeout(ok, 20))) {
+    if (!pids.some(alive)) return true;
+  }
+  return false;
+};
 const usable = (socket) => {
   try {
     if (tmux(socket, "list-panes", "-a", "-F", "#{pane_dead}") !== "0") return false;
@@ -92,10 +102,12 @@ try {
   error = null;
   try { await stopTmux(data); } catch (e) { error = e; }
   check("no server at the socket is a clean stop", error === null, String(error));
-  const owned = start(socket, "/bin/sh", "-c", "trap '' HUP TERM; exec /bin/sleep 60");
-  pids.push(owned);
+  const owned = start(socket, "/bin/sleep", "60");
+  const workers = panePids(socket);
+  pids.push(owned, ...workers);
   await stopTmux(data);
-  check("the data root's server and pane end", !alive(owned));
+  check("the data root's server ends", !alive(owned));
+  check("and so does its pane's worker", workers.length > 0 && await gone(workers), workers.join(","));
   unrelated.forEach(([at, opts], i) => {
     const what = at.startsWith(alias) ? "a server whose socket path cleans to the socket through a symbolic link" : opts.length ? `a server started with ${opts.join(" ")}` : at.startsWith(socket) ? `a server at "${at}"` : "a server whose pane names the socket";
     check(`${what} keeps its pane and accepts a new one`, alive(others[i]) && usable(at));

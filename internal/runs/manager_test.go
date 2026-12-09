@@ -308,6 +308,8 @@ func (f *fixture) stubborn(card string) Run {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	// It outlives its server, keeping a PTY, unless something kills it.
+	f.t.Cleanup(func() { syscall.Kill(run.Pane.PanePID, syscall.SIGKILL) })
 	f.eventually("the worker to ignore signals", func() bool {
 		out, _ := exec.Command("ps", "-o", "command=", "-p", fmt.Sprint(run.Pane.PanePID)).Output()
 		return strings.TrimSpace(string(out)) == "/bin/sleep 60"
@@ -520,6 +522,8 @@ func TestRespawnedUnrecordedPaneLeavesWorkerHoldingCard(t *testing.T) {
 	ctx := context.Background()
 	run, pane := f.launchUnrecorded("card",
 		Command{Argv: []string{"/bin/sh", "-c", `trap '' HUP TERM; exec /bin/sleep 60`}})
+	// It outlives its server, keeping a PTY, unless something kills it.
+	t.Cleanup(func() { syscall.Kill(pane.PanePID, syscall.SIGKILL) })
 	f.eventually("the worker to ignore signals", func() bool {
 		out, _ := exec.Command("ps", "-o", "command=", "-p", strconv.Itoa(pane.PanePID)).Output()
 		return strings.TrimSpace(string(out)) == "/bin/sleep 60"

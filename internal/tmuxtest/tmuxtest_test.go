@@ -42,6 +42,45 @@ func start(t *testing.T, socket string, argv ...string) int {
 	return pid
 }
 
+// panes gives the PIDs of the workers in the panes of the server at socket,
+// and makes sure they are gone when the test of t ends, whatever the teardown
+// under test did.
+func panes(t *testing.T, socket string) []int {
+	t.Helper()
+	out, err := tmux(context.Background(), needTmux(t), socket, "list-panes", "-a", "-F", "#{pane_pid}")
+	if err != nil {
+		t.Fatalf("list panes: %v: %s", err, out)
+	}
+	var pids []int
+	for _, f := range strings.Fields(out) {
+		pid, err := strconv.Atoi(f)
+		if err != nil {
+			t.Fatalf("pane pid %q: %v", f, err)
+		}
+		pids = append(pids, pid)
+	}
+	if len(pids) == 0 {
+		t.Fatal("the server has no panes")
+	}
+	t.Cleanup(func() {
+		for _, pid := range pids {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	return pids
+}
+
+// panesExited reports, as errors of t, any of the pane workers pids that
+// outlive their server's teardown and would keep its PTY.
+func panesExited(t *testing.T, pids []int) {
+	t.Helper()
+	for _, pid := range pids {
+		if !exited(pid) {
+			t.Errorf("pane worker %d survived teardown", pid)
+		}
+	}
+}
+
 // alive tells whether pid is running, without regard to any socket file.
 func alive(pid int) bool { return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }
 
@@ -132,7 +171,8 @@ func TestDirStopsServerBeforeRemovingSocket(t *testing.T) {
 	ft := &fakeT{TB: t}
 	dir = Dir(ft, "lt")
 	unrelated(t, filepath.Join(dir, "s"), dir+"/")
-	pid = start(t, filepath.Join(dir, "s"), "/bin/sh", "-c", "trap '' HUP TERM; exec /bin/sleep 60")
+	pid = start(t, filepath.Join(dir, "s"), "/bin/sleep", "60")
+	workers := panes(t, filepath.Join(dir, "s"))
 	if !alive(pid) {
 		t.Fatal("server is not running")
 	}
@@ -143,6 +183,7 @@ func TestDirStopsServerBeforeRemovingSocket(t *testing.T) {
 	if !exited(pid) {
 		t.Errorf("fixture server %d survived teardown", pid)
 	}
+	panesExited(t, workers)
 	if removedAlive {
 		t.Error("socket directory removed while its server was running")
 	}
@@ -444,13 +485,15 @@ func TestStopSocketScoped(t *testing.T) {
 	if err := StopSocket(socket); err != nil {
 		t.Fatalf("no server at the socket: %v", err)
 	}
-	pid := start(t, socket, "/bin/sh", "-c", "trap '' HUP TERM; exec /bin/sleep 60")
+	pid := start(t, socket, "/bin/sleep", "60")
+	workers := panes(t, socket)
 	if err := StopSocket(socket); err != nil {
 		t.Fatal(err)
 	}
 	if !exited(pid) {
 		t.Errorf("server %d survived", pid)
 	}
+	panesExited(t, workers)
 }
 
 // symlinkOut makes in dir a symbolic link, alias, to a new directory nested in
@@ -577,8 +620,9 @@ func TestDirEndsServerWhoseSocketIsNowSymlink(t *testing.T) {
 	dir = Dir(ft, "lt")
 	socket := filepath.Join(dir, "s")
 	unrelatedAt(t, filepath.Join(foreign, "sock"), nil, socket)
-	pid = start(t, socket, "/bin/sh", "-c", "trap '' HUP TERM; exec /bin/sleep 60")
+	pid = start(t, socket, "/bin/sleep", "60")
 	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+	workers := panes(t, socket)
 	if err := os.Remove(socket); err != nil {
 		t.Fatal(err)
 	}
@@ -592,6 +636,7 @@ func TestDirEndsServerWhoseSocketIsNowSymlink(t *testing.T) {
 	if !exited(pid) {
 		t.Errorf("fixture server %d survived teardown", pid)
 	}
+	panesExited(t, workers)
 	if removedAlive {
 		t.Error("socket directory removed while its server was running")
 	}
