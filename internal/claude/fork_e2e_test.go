@@ -121,10 +121,12 @@ func TestE2ESiblingForks(t *testing.T) {
 	if !strings.Contains(second, "PARENT-ASK") || !strings.Contains(second, "CHILD-TWO") || strings.Contains(second, "CHILD-ONE") {
 		t.Fatalf("second child's request:\n%s", second)
 	}
-	if got := e.said(one.ID); !strings.Contains(got, "CHILD-ONE") || strings.Contains(got, "CHILD-TWO") {
+	// Each finalized child records only its own turn: neither the inherited
+	// parent turn nor its sibling's.
+	if got := e.said(one.ID); !strings.Contains(got, "CHILD-ONE") || strings.Contains(got, "CHILD-TWO") || strings.Contains(got, "PARENT-ASK") {
 		t.Fatalf("first child's record:\n%s", got)
 	}
-	if got := e.said(two.ID); !strings.Contains(got, "CHILD-TWO") || strings.Contains(got, "CHILD-ONE") {
+	if got := e.said(two.ID); !strings.Contains(got, "CHILD-TWO") || strings.Contains(got, "CHILD-ONE") || strings.Contains(got, "PARENT-ASK") {
 		t.Fatalf("second child's record:\n%s", got)
 	}
 	if e.said(parent.ID) != archive {

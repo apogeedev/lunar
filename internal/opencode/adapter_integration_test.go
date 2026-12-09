@@ -36,6 +36,23 @@ func (s *stubModel) seen() string {
 	return strings.Join(s.bodies, "\n")
 }
 
+// count is the number of agent requests the model has served.
+func (s *stubModel) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.bodies)
+}
+
+// request is the body of the i-th agent request, or "" if there is none yet.
+func (s *stubModel) request(i int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i < 0 || i >= len(s.bodies) {
+		return ""
+	}
+	return s.bodies[i]
+}
+
 func (s *stubModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Messages []struct {
