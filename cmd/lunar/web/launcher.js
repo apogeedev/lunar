@@ -40,10 +40,26 @@ const CHANGED = {
 
 const memories = new Map(); // instance -> its memory, so unsaved values last
 let folderSource;
+let instance; // the one the sweep read at app start, known long before a dialog opens
+let instanceRead; // its read, shared so that opening a dialog needs none of its own
 
-function memoryOf(instance) {
-  if (!memories.has(instance)) memories.set(instance, createMemory(() => window.localStorage, instance));
-  return memories.get(instance);
+// The instance, from the first read of the folder source. A failed first read
+// is made again by whoever needs it next.
+async function instanceOf() {
+  instanceRead ??= folderSource.load();
+  const read = instanceRead;
+  try {
+    instance ??= (await read).instance;
+    return instance;
+  } catch (error) {
+    if (instanceRead === read) instanceRead = null;
+    throw error;
+  }
+}
+
+function memoryOf(shared) {
+  if (!memories.has(shared)) memories.set(shared, createMemory(() => window.localStorage, shared));
+  return memories.get(shared);
 }
 
 // A run's interaction. One that Lunar does not know will never report.
@@ -75,11 +91,9 @@ async function settleDraft(memory, card) {
 // Clears delivered prompts even when no launcher or conversation shows them.
 export function initLauncher({ folders }) {
   folderSource = folders;
-  let instance;
   const sweep = async () => {
     try {
-      instance ??= (await folderSource.load()).instance;
-      const memory = memoryOf(instance);
+      const memory = memoryOf(await instanceOf());
       await Promise.all(memory.pending().map((card) => settleDraft(memory, card)));
     } catch (error) {
       console.warn(error);
@@ -91,17 +105,22 @@ export function initLauncher({ folders }) {
 
 // The last model and effort chosen for each runtime, and a way to keep one.
 // Only these are held in the browser; no conversation content ever is.
+const keepModels = (memory) => ({
+  models: () => memory.prefs().models,
+  keep(models) {
+    const prefs = memory.prefs();
+    prefs.models = { ...prefs.models, ...models };
+    memory.savePrefs(prefs);
+  },
+});
+
 export async function modelMemory() {
-  const memory = memoryOf((await folderSource.load()).instance);
-  return {
-    models: () => memory.prefs().models,
-    keep(models) {
-      const prefs = memory.prefs();
-      prefs.models = { ...prefs.models, ...models };
-      memory.savePrefs(prefs);
-    },
-  };
+  return keepModels(memoryOf(await instanceOf()));
 }
+
+// The saved model memory, or null before the sweep has read the instance. A
+// dialog that has it paints its saved selection without waiting for a read.
+export const savedModels = () => instance ? keepModels(memoryOf(instance)) : null;
 
 // Opens the launcher in a dialog made by `openDialog`. `runtimes` is the source
 // Settings reads. `onStarted(run)` shows the run that now holds the card, and
@@ -255,6 +274,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     const read = ++settingsReads;
     try {
       const next = await folderSource.load();
+      instance ??= next.instance;
       if (!memory) {
         const held = memoryOf(next.instance);
         // A delivered prompt is cleared before it could be shown again.
@@ -264,6 +284,10 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
         display(held.draft(card.id));
         error.textContent = "";
         memory = held;
+      } else if (wanted.folderId == null) {
+        // The memory was shown before the folders were read, so the saved
+        // folder could not have been checked against them yet.
+        wanted = { ...wanted, folderId: next.folders.find((f) => f.available)?.id ?? null };
       }
       if (read < settingsShown) return;
       settingsShown = read;
@@ -307,6 +331,20 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     shownRev = rev;
   }
 
+  // With the instance the sweep read at app start, the saved folder, runtime,
+  // model and effort are on screen at the first paint, before any read
+  // answers. A draft with a launch whose delivery is not known waits for the
+  // settled prompt, as a read would show it.
+  function wake() {
+    const draft = memoryOf(instance).draft(card.id);
+    if (draft.pending?.length) return;
+    memory = memoryOf(instance);
+    const prefs = memory.prefs();
+    wanted = { ...prefs, folderId: prefs.folderId ?? null };
+    display(draft);
+    error.textContent = "";
+  }
+
   // Shows the draft as it is now: another tab may have edited or sent it.
   function reconcile() {
     if (!memory || saving) return;
@@ -319,7 +357,11 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   }
 
   async function load(refresh = false) {
+    if (!memory && instance) wake();
     if (refresh) rows = null;
+    // A warm runtime source paints its last good check at once; the fresh one
+    // below reconciles with what is on screen.
+    rows ??= runtimes.peek?.() ?? null;
     paint();
     await Promise.all([
       loadSettings().then(paint),

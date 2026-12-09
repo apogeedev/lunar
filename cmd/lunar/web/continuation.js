@@ -4,7 +4,7 @@
 // in the conversation it opens.
 import { loadBriefing, resumeRun } from "./adapter.js";
 import { button, el, icon } from "./dom.js";
-import { modelMemory } from "./launcher.js";
+import { modelMemory, savedModels } from "./launcher.js";
 import { keepShown } from "./launch-model.js";
 import { createMenu } from "./menu.js";
 import { canPlay, describeBriefing, RESUME_ERRORS, sameChoice, targets } from "./resume-model.js";
@@ -176,6 +176,11 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
 
   async function load(refresh = false) {
     if (refresh) rows = null;
+    // With the memory the sweep read at app start and a warm runtime source,
+    // the first paint shows a selection; the reads below reconcile with it.
+    remembered ??= savedModels();
+    if (remembered) wanted = { runtime: "", models: remembered.models() };
+    rows ??= runtimes.peek?.() ?? null;
     paint();
     try {
       remembered ??= await modelMemory();
@@ -183,7 +188,7 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
       wanted = { runtime: "", models: remembered.models() };
     } catch (failure) {
       console.error(failure);
-      remembered = { models: () => ({}), keep() {} };
+      remembered ??= { models: () => ({}), keep() {} };
     }
     await loadRows(refresh);
     paint();

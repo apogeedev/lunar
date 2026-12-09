@@ -760,6 +760,47 @@ try {
     await slow.close();
   }
 
+  step("A warm first paint");
+  {
+    const warmCard = await card("Warm first paint card");
+    const settings = await api("/api/settings");
+    await page.evaluate(([key, prefs]) => localStorage.setItem(key, JSON.stringify(prefs)),
+      [`lunar.launch.${settings.instance}`, {
+        folderId: settings.folders.find((f) => f.available)?.id ?? null,
+        runtime: "claude", models: { claude: { model: "opus", effort: "high" } },
+      }]);
+    // The landing check warms the snapshot the dialog paints from; both reads
+    // the open makes are then held, so what is checked is the first paint
+    // alone, built from the warm snapshot and the saved memory.
+    await until(async () => await page.evaluate(async () =>
+      ((await import("/adapter.js")).liveRuntimes.peek()?.length ?? 0) > 0));
+    let release;
+    const read = new Promise((resolve) => { release = resolve; });
+    const hold = async (route) => { await read; await route.fallback(); };
+    await page.route("**/api/runtimes", hold);
+    await page.route("**/api/settings", async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      await hold(route);
+    });
+    await open(warmCard);
+    await page.locator("dialog.card-detail").getByRole("button", { name: "Refine", exact: true }).click();
+    check("the saved selection is on screen at once", await until(async () =>
+      (await value("#launch-runtime")) === "claude" && (await value("#launch-model")) === "opus"
+      && (await value("#launch-effort")) === "high"));
+    check("without saying the runtimes are still being checked", (await launcher.locator(".launch-hint").textContent()) === "");
+    check("with the menus enabled and the prompt ready", await launcher.locator("#launch-runtime").isEnabled()
+      && await launcher.locator("#launch-model").isEnabled() && await launcher.locator("#launch-effort").isEnabled()
+      && await prompt.isEditable());
+    release();
+    await prompt.fill("Warm start");
+    check("Start is ready once the reads behind the paint answer", await until(() => start.isEnabled()));
+    await page.waitForResponse((response) => response.url().endsWith("/api/runtimes"));
+    await page.unroute("**/api/settings");
+    await page.unroute("**/api/runtimes");
+    check("the revalidation behind it changes nothing", (await launcher.locator(".notice").textContent()) === "");
+    await page.keyboard.press("Escape");
+  }
+
   step("Malformed saved draft");
   scenario("claude", "");
   const { instance } = await api("/api/settings");

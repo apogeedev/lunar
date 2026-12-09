@@ -214,6 +214,11 @@ export async function respondRequest(run, request, answer) {
 // the free fallback, so its sign-in state comes from the provider-aware check.
 // `refresh` reads every catalog again: it is set for explicit checks and for
 // returns from the provider, and left off for background polling.
+// Every successful read leaves the result as the warm snapshot `peek` returns:
+// Settings' landing check preloads it at app start, and its focus and
+// post-action checks keep it current. A failed read never replaces one.
+let warm = null;
+
 export async function loadRuntimes({ refresh = false } = {}) {
   const snapshot = await (await request("/api/runtimes")).json();
   await Promise.all(snapshot.runtimes.map(async (row) => {
@@ -221,6 +226,7 @@ export async function loadRuntimes({ refresh = false } = {}) {
     if (auth) row.auth = auth;
     row.models = models;
   }));
+  warm = snapshot;
   return snapshot;
 }
 
@@ -580,7 +586,14 @@ export const runtimeActions = {
   retryModels: (id) => { invalidateModels(id); return Promise.resolve(); },
 };
 
-export const liveRuntimes = { load: loadRuntimes, actions: runtimeActions };
+export const liveRuntimes = {
+  load: loadRuntimes,
+  // The runtimes of the last good read, or null before one. A dialog paints
+  // them at once and revalidates behind it; a source without it (a fixture)
+  // starts cold.
+  peek: () => warm?.runtimes ?? null,
+  actions: runtimeActions,
+};
 
 // Folders and the global permission mode.
 //   load() -> { instance, permissionMode: "auto" | "yolo", folders: [{ id, name, path, available }] }

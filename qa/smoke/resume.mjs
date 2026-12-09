@@ -83,6 +83,33 @@ try {
   check("the server refuses too, naming the live run", refused.status === 409 && (await refused.json()).run?.id === live);
   await page.keyboard.press("Escape");
 
+  step("A warm first paint of the picker");
+  {
+    // The landing check warms the snapshot the picker paints from; the next
+    // runtime read is then held, so what is checked is the first paint alone.
+    await until(async () => await page.evaluate(async () =>
+      ((await import("/adapter.js")).liveRuntimes.peek()?.length ?? 0) > 0));
+    let release;
+    const read = new Promise((resolve) => { release = resolve; });
+    await page.route("**/api/runtimes", async (route) => { await read; await route.fallback(); });
+    await page.locator(`.card-open[data-id="${card}"]`).click();
+    await dialog.waitFor();
+    await entry(source).locator("button.change").click();
+    await picker.waitFor();
+    check("the default target is on screen at once", await until(async () =>
+      (await picker.locator("#launch-runtime").getAttribute("data-value")) === "codex"
+      && (await picker.locator("#launch-model").getAttribute("data-value")) === "gpt"));
+    check("without saying the runtimes are still being checked", !(await picker.locator(".launch-hint[role=status]").textContent()).includes("Checking runtimes…"));
+    release();
+    await page.waitForResponse((response) => response.url().endsWith("/api/runtimes"));
+    await page.unroute("**/api/runtimes");
+    await page.keyboard.press("Escape");
+    // Closing the picker returns to the card it came from.
+    await until(async () => await dialog.isVisible());
+    await page.keyboard.press("Escape");
+    await until(async () => !(await dialog.isVisible()));
+  }
+
   step("Change agent");
   await page.locator(`.card-open[data-id="${card}"]`).click();
   await dialog.waitFor();

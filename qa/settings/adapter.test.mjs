@@ -1,6 +1,35 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+// The dialogs' first paint reads the warm snapshot instead of waiting for a
+// read, and a failed read never takes the last good one away. First in this
+// file, so no other test has read anything yet.
+test("peek serves the last good read and keeps it through a failed one", async () => {
+  let ok = true;
+  globalThis.fetch = async (path) => {
+    const body = (value, status = 200) => ({ ok: status < 400, status, json: async () => value });
+    if (!ok) return body({ error: "internal" }, 500);
+    if (path === "/api/session") return body({ token: "t" });
+    if (path === "/api/runtimes") {
+      return body({ runtimes: [{
+        id: "codex", name: "Codex",
+        install: { state: "installed", path: "/bin/warm" },
+        version: { state: "supported", value: "9.9.9" },
+        auth: { state: "signed_in", method: "chatgpt" }, models: { state: "not_probed" },
+      }] });
+    }
+    if (path === "/api/onboarding/runtimes/codex/models") return body({ models: [{ id: "m", name: "M" }] });
+    throw new Error(`unexpected ${path}`);
+  };
+  const { loadRuntimes, liveRuntimes } = await import("../../cmd/lunar/web/adapter.js");
+  assert.equal(liveRuntimes.peek(), null); // cold start: nothing read yet
+  await loadRuntimes();
+  assert.deepEqual(liveRuntimes.peek()?.map((r) => r.id), ["codex"]); // synchronous
+  ok = false;
+  await assert.rejects(loadRuntimes({ refresh: true }));
+  assert.deepEqual(liveRuntimes.peek()?.map((r) => r.id), ["codex"]); // the last good one stands
+});
+
 // The adapter talks to the API with fetch; stub it with a scripted server.
 function server({ signinOk }) {
   const calls = [];
