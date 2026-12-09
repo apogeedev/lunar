@@ -563,6 +563,10 @@ func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error
 	if err != nil {
 		return err
 	}
+	// observe stored it; a send on this same tick has to see it too.
+	if seen.RuntimeSession != "" {
+		run.RuntimeSession = seen.RuntimeSession
+	}
 	if !readable {
 		seen.Phase, seen.Trust = Booting, nil
 	}
@@ -570,7 +574,7 @@ func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error
 	ready := seen.Phase == Composer && run.State == runs.Starting
 	// A fork is not ready, and so is sent nothing, until its own session is
 	// recorded: until then its composer could be anyone's.
-	if ready && run.RuntimeSession == "" && seen.RuntimeSession == "" {
+	if ready && run.RuntimeSession == "" {
 		opening, err := c.runs.Opening(ctx, runID)
 		if err != nil {
 			return err

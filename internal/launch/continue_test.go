@@ -285,6 +285,11 @@ func TestNativeForkWaitsForItsSession(t *testing.T) {
 	if got, err := f.m.Run(ctx, run.ID); err != nil || got.RuntimeSession != "child" || len(f.pastes()) != 1 {
 		t.Fatalf("session %q %v, pasted %q", got.RuntimeSession, err, f.pastes())
 	}
+	// After the source run's own send, the fork's first, made on the very tick
+	// that learned its ID, already has it.
+	if got := f.adapter.submitted; len(got) != 2 || got[1] != "child" {
+		t.Fatalf("submitted to sessions %q", got)
+	}
 }
 
 func TestNativeForkNeverTakesTheSourceSession(t *testing.T) {

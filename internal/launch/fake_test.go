@@ -184,6 +184,8 @@ type fakeAdapter struct {
 	responses int
 	driven    int
 	starts    []Start
+	// submitted is the runtime session each Submit was given.
+	submitted []string
 }
 
 func (a *fakeAdapter) Command(_ context.Context, s Start) (runs.Command, error) {
@@ -272,7 +274,8 @@ func (a *fakeAdapter) CheckText(text string) error {
 	return nil
 }
 
-func (a *fakeAdapter) Submit(ctx context.Context, _ runs.Run, term Terminal, text string) error {
+func (a *fakeAdapter) Submit(ctx context.Context, run runs.Run, term Terminal, text string) error {
+	a.submitted = append(a.submitted, run.RuntimeSession)
 	if err := term.Paste(ctx, text); err != nil {
 		return err
 	}
