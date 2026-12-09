@@ -25,6 +25,7 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
   let rows = null;
   let remembered = null;
   let wanted = { runtime: "", models: {} };
+  let selectionEdited = false;
   let chosen = null;
   let saving = false;
   let busyRun = null;
@@ -84,7 +85,7 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
 
   function paint() {
     let text = "";
-    if (rows && remembered) {
+    if (rows) {
       chosen = targets(rows, source, wanted);
       if (!chosen.runtime) text = `No other runtime is ready. Open Settings to install, update or log in to one besides ${NAMES[source.runtime] ?? source.runtime}.`;
       else if (!chosen.model) text = "Couldn’t list this runtime’s models.";
@@ -150,6 +151,7 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
   }
 
   function choose(change) {
+    selectionEdited = true;
     wanted = { ...wanted, ...change };
     paint();
     remember();
@@ -165,7 +167,7 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
     const read = ++reads;
     try {
       const next = (await runtimes.load({ refresh })).runtimes;
-      if (read === reads) rows = next;
+      if (read === reads) show(next);
       return true;
     } catch (failure) {
       console.error(failure);
@@ -174,22 +176,34 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
     }
   }
 
+  function show(next) {
+    const before = chosen;
+    if (before?.model) wanted = { ...wanted, runtime: before.runtime, models: keepShown(wanted.models, before) };
+    rows = next;
+    paint();
+    if (before?.model && !sameChoice(before, chosen)) {
+      error.textContent = "What this runtime offers has changed. Review the selection before continuing.";
+    }
+  }
+
   async function load(refresh = false) {
     if (refresh) rows = null;
-    // With the memory the sweep read at app start and a warm runtime source,
-    // the first paint shows a selection; the reads below reconcile with it.
+    // A warm runtime source paints a default or remembered selection at once;
+    // the settings and runtime reads below reconcile with it.
     remembered ??= savedModels();
-    if (remembered) wanted = { runtime: "", models: remembered.models() };
+    if (remembered && !selectionEdited) wanted = { runtime: "", models: remembered.models() };
     rows ??= runtimes.peek?.() ?? null;
     paint();
     try {
       remembered ??= await modelMemory();
       // The target's own last choices, never the source's.
-      wanted = { runtime: "", models: remembered.models() };
+      if (!selectionEdited) wanted = { runtime: "", models: remembered.models() };
+      else wanted = { ...wanted, models: { ...remembered.models(), ...wanted.models } };
     } catch (failure) {
       console.error(failure);
       remembered ??= { models: () => ({}), keep() {} };
     }
+    if (selectionEdited) remember();
     await loadRows(refresh);
     paint();
   }

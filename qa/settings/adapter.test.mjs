@@ -30,6 +30,59 @@ test("peek serves the last good read and keeps it through a failed one", async (
   assert.deepEqual(liveRuntimes.peek()?.map((r) => r.id), ["codex"]); // the last good one stands
 });
 
+test("peek keeps its catalog through a failed catalog refresh", async () => {
+  let catalogFails = false;
+  const body = (value, status = 200) => ({ ok: status < 400, status, json: async () => value });
+  globalThis.fetch = async (path) => {
+    if (path === "/api/session") return body({ token: "t" });
+    if (path === "/api/runtimes") return body({ runtimes: [{
+      id: "codex", name: "Codex", install: { state: "installed", path: "/bin/warm" },
+      version: { state: "supported", value: "9.9.9" }, auth: { state: "signed_in", method: "chatgpt" },
+    }] });
+    if (path === "/api/onboarding/runtimes/codex/models") return catalogFails
+      ? body({ error: "internal" }, 500) : body({ models: [{ id: "m", name: "M" }] });
+    throw new Error(`unexpected ${path}`);
+  };
+  const { loadRuntimes, liveRuntimes } = await import("../../cmd/lunar/web/adapter.js");
+  await loadRuntimes({ refresh: true });
+  const good = liveRuntimes.peek();
+  catalogFails = true;
+  const failed = await loadRuntimes({ refresh: true });
+  assert.equal(failed.runtimes[0].models.state, "timeout");
+  assert.equal(liveRuntimes.peek(), good);
+});
+
+test("an older read cannot publish over a newer snapshot", async () => {
+  let release;
+  let catalogStarted;
+  let firstCatalog = true;
+  let signedIn = true;
+  const held = new Promise((resolve) => { release = resolve; });
+  const started = new Promise((resolve) => { catalogStarted = resolve; });
+  const body = (value) => ({ ok: true, status: 200, json: async () => value });
+  globalThis.fetch = async (path) => {
+    if (path === "/api/runtimes") return body({ runtimes: [{
+      id: "codex", name: "Codex", install: { state: "installed", path: "/bin/warm" },
+      version: { state: "supported", value: "9.9.9" },
+      auth: { state: signedIn ? "signed_in" : "signed_out", method: "chatgpt" },
+    }] });
+    if (path === "/api/onboarding/runtimes/codex/models") {
+      if (firstCatalog) { firstCatalog = false; catalogStarted(); await held; }
+      return body({ models: [{ id: "old", name: "Old" }] });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { loadRuntimes, liveRuntimes } = await import("../../cmd/lunar/web/adapter.js");
+  const older = loadRuntimes({ refresh: true });
+  await started;
+  signedIn = false;
+  await loadRuntimes({ refresh: true });
+  assert.equal(liveRuntimes.peek()[0].auth.state, "signed_out");
+  release();
+  await older;
+  assert.equal(liveRuntimes.peek()[0].auth.state, "signed_out");
+});
+
 // The adapter talks to the API with fetch; stub it with a scripted server.
 function server({ signinOk }) {
   const calls = [];

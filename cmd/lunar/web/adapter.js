@@ -214,19 +214,23 @@ export async function respondRequest(run, request, answer) {
 // the free fallback, so its sign-in state comes from the provider-aware check.
 // `refresh` reads every catalog again: it is set for explicit checks and for
 // returns from the provider, and left off for background polling.
-// Every successful read leaves the result as the warm snapshot `peek` returns:
+// Every fully successful read leaves the result as the warm snapshot `peek` returns:
 // Settings' landing check preloads it at app start, and its focus and
 // post-action checks keep it current. A failed read never replaces one.
 let warm = null;
+let runtimeReads = 0;
 
 export async function loadRuntimes({ refresh = false } = {}) {
+  const read = ++runtimeReads;
   const snapshot = await (await request("/api/runtimes")).json();
+  let failed = false;
   await Promise.all(snapshot.runtimes.map(async (row) => {
-    const { auth, models } = await cachedDetails(row, refresh);
+    const { auth, models, failed: inspectionFailed } = await cachedDetails(row, refresh);
     if (auth) row.auth = auth;
     row.models = models;
+    if (inspectionFailed || models.state === "timeout") failed = true;
   }));
-  warm = snapshot;
+  if (!failed && read === runtimeReads) warm = snapshot;
   return snapshot;
 }
 

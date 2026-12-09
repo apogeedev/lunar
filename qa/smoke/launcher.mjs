@@ -769,29 +769,29 @@ try {
         folderId: settings.folders.find((f) => f.available)?.id ?? null,
         runtime: "claude", models: { claude: { model: "opus", effort: "high" } },
       }]);
-    // The landing check warms the snapshot the dialog paints from; both reads
-    // the open makes are then held, so what is checked is the first paint
-    // alone, built from the warm snapshot and the saved memory.
-    await until(async () => await page.evaluate(async () =>
-      ((await import("/adapter.js")).liveRuntimes.peek()?.length ?? 0) > 0));
+    // Hold the startup settings request as well as the dialog's own read.
     let release;
     const read = new Promise((resolve) => { release = resolve; });
     const hold = async (route) => { await read; await route.fallback(); };
-    await page.route("**/api/runtimes", hold);
     await page.route("**/api/settings", async (route) => {
       if (route.request().method() !== "GET") return route.fallback();
       await hold(route);
     });
+    await page.reload();
+    await until(async () => await page.evaluate(async () =>
+      ((await import("/adapter.js")).liveRuntimes.peek()?.length ?? 0) > 0));
+    await page.route("**/api/runtimes", hold);
     await open(warmCard);
     await page.locator("dialog.card-detail").getByRole("button", { name: "Refine", exact: true }).click();
-    check("the saved selection is on screen at once", await until(async () =>
+    check("a warm selection is on screen at once", await until(async () =>
       (await value("#launch-runtime")) === "claude" && (await value("#launch-model")) === "opus"
-      && (await value("#launch-effort")) === "high"));
+      && (await value("#launch-effort")) === "medium"));
     check("without saying the runtimes are still being checked", (await launcher.locator(".launch-hint").textContent()) === "");
-    check("with the menus enabled and the prompt ready", await launcher.locator("#launch-runtime").isEnabled()
-      && await launcher.locator("#launch-model").isEnabled() && await launcher.locator("#launch-effort").isEnabled()
-      && await prompt.isEditable());
+    check("with all menus enabled before settings answers", await launcher.locator("#launch-runtime").isEnabled()
+      && await launcher.locator("#launch-model").isEnabled() && await launcher.locator("#launch-effort").isEnabled());
     release();
+    await until(() => prompt.isEditable());
+    check("saved effort arrives with settings", await until(async () => (await value("#launch-effort")) === "high"));
     await prompt.fill("Warm start");
     check("Start is ready once the reads behind the paint answer", await until(() => start.isEnabled()));
     await page.waitForResponse((response) => response.url().endsWith("/api/runtimes"));

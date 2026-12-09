@@ -53,7 +53,8 @@ try {
     row("codex", "Codex"),
     row("opencode", "OpenCode", "signed_out"),
   ] } }));
-  await context.route("**/api/onboarding/runtimes/codex/models", (route) => route.fulfill({ json: { models: [{ id: "gpt", name: "GPT", efforts: ["low", "xhigh"], defaultEffort: "xhigh" }] } }));
+  let catalog = [{ id: "gpt", name: "GPT", efforts: ["low", "xhigh"], defaultEffort: "xhigh" }];
+  await context.route("**/api/onboarding/runtimes/codex/models", (route) => route.fulfill({ json: { models: catalog } }));
   const page = await context.newPage();
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.goto(server.url);
@@ -85,12 +86,20 @@ try {
 
   step("A warm first paint of the picker");
   {
-    // The landing check warms the snapshot the picker paints from; the next
-    // runtime read is then held, so what is checked is the first paint alone.
-    await until(async () => await page.evaluate(async () =>
-      ((await import("/adapter.js")).liveRuntimes.peek()?.length ?? 0) > 0));
+    // Keep the startup settings request unanswered while runtimes warm.
     let release;
     const read = new Promise((resolve) => { release = resolve; });
+    await page.route("**/api/runtimes", async (route) => { await read; await route.fallback(); });
+    await page.route("**/api/settings", async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      await read;
+      await route.fallback();
+    });
+    // Let the startup runtime read finish before holding the dialog refresh.
+    await page.unroute("**/api/runtimes");
+    await page.reload();
+    await until(async () => await page.evaluate(async () =>
+      ((await import("/adapter.js")).liveRuntimes.peek()?.length ?? 0) > 0));
     await page.route("**/api/runtimes", async (route) => { await read; await route.fallback(); });
     await page.locator(`.card-open[data-id="${card}"]`).click();
     await dialog.waitFor();
@@ -98,17 +107,53 @@ try {
     await picker.waitFor();
     check("the default target is on screen at once", await until(async () =>
       (await picker.locator("#launch-runtime").getAttribute("data-value")) === "codex"
-      && (await picker.locator("#launch-model").getAttribute("data-value")) === "gpt"));
+      && (await picker.locator("#launch-model").getAttribute("data-value")) === "gpt"
+      && (await picker.locator("#launch-effort").getAttribute("data-value")) === "xhigh"));
     check("without saying the runtimes are still being checked", !(await picker.locator(".launch-hint[role=status]").textContent()).includes("Checking runtimes…"));
+    check("all three menus are enabled", await picker.locator("#launch-runtime").isEnabled()
+      && await picker.locator("#launch-model").isEnabled() && await picker.locator("#launch-effort").isEnabled());
+    await picker.locator("#launch-effort").click();
+    await picker.locator("#launch-effort-menu [data-value=low]").click();
+    const settingsRead = page.waitForResponse((response) => response.url().endsWith("/api/settings") && response.request().method() === "GET");
     release();
-    await page.waitForResponse((response) => response.url().endsWith("/api/runtimes"));
+    await settingsRead;
+    check("an edit made before settings answers survives", await until(async () =>
+      (await picker.locator("#launch-effort").getAttribute("data-value")) === "low"));
     await page.unroute("**/api/runtimes");
+    await page.unroute("**/api/settings");
     await page.keyboard.press("Escape");
     // Closing the picker returns to the card it came from.
     await until(async () => await dialog.isVisible());
     await page.keyboard.press("Escape");
     await until(async () => !(await dialog.isVisible()));
   }
+
+  step("The picker reconciles runtime refreshes");
+  await page.locator(`.card-open[data-id="${card}"]`).click();
+  await dialog.waitFor();
+  await entry(source).locator("button.change").click();
+  await picker.waitFor();
+  await until(async () => (await picker.locator("#launch-model").getAttribute("data-value")) === "gpt");
+  check("the early effort choice is remembered", (await picker.locator("#launch-effort").getAttribute("data-value")) === "low");
+  const sameCatalogRead = page.waitForResponse((response) => response.url().endsWith("/api/onboarding/runtimes/codex/models"));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await sameCatalogRead;
+  check("an unchanged catalog preserves the choice without a notice", await until(async () =>
+    (await picker.locator("#launch-model").getAttribute("data-value")) === "gpt"
+    && (await picker.locator(".launch-status .notice").textContent()) === ""));
+  catalog = [{ id: "new-gpt", name: "New GPT", efforts: ["low", "xhigh"], defaultEffort: "low" }];
+  const changedCatalogRead = page.waitForResponse((response) => response.url().endsWith("/api/onboarding/runtimes/codex/models"));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await changedCatalogRead;
+  check("a removed model is replaced and explained", await until(async () =>
+    (await picker.locator("#launch-model").getAttribute("data-value")) === "new-gpt"
+    && (await picker.locator(".launch-status .notice").textContent()).includes("has changed")));
+  await page.keyboard.press("Escape");
+  await until(async () => await dialog.isVisible());
+  await page.keyboard.press("Escape");
+  await until(async () => !(await dialog.isVisible()));
+  catalog = [{ id: "gpt", name: "GPT", efforts: ["low", "xhigh"], defaultEffort: "xhigh" }];
+  await page.evaluate(async () => (await import("/adapter.js")).liveRuntimes.load({ refresh: true }));
 
   step("Change agent");
   await page.locator(`.card-open[data-id="${card}"]`).click();

@@ -129,7 +129,8 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   let memory = null;
   let settings = null;
   let rows = null;
-  let wanted = null; // the selections asked for, valid or not
+  let wanted = { runtime: "", models: {} }; // the selections asked for, valid or not
+  let selectionEdited = false;
   let chosen = null; // the valid selection made from them
   let saving = false;
   let picking = false;
@@ -241,7 +242,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
 
   function paint() {
     let text = "";
-    if (rows && wanted) {
+    if (rows) {
       chosen = select(rows, wanted);
       if (!chosen.runtime) text = "No runtime is ready. Open Settings to install, update or log in to one.";
       else if (!chosen.model) text = "Couldn’t list this runtime’s models.";
@@ -280,10 +281,13 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
         // A delivered prompt is cleared before it could be shown again.
         await settleDraft(held, card.id);
         const prefs = held.prefs();
-        wanted = { ...prefs, folderId: prefs.folderId ?? next.folders.find((f) => f.available)?.id ?? null };
+        wanted = selectionEdited
+          ? { ...prefs, ...wanted, models: { ...prefs.models, ...wanted.models }, folderId: wanted.folderId ?? prefs.folderId ?? next.folders.find((f) => f.available)?.id ?? null }
+          : { ...prefs, folderId: prefs.folderId ?? next.folders.find((f) => f.available)?.id ?? null };
         display(held.draft(card.id));
         error.textContent = "";
         memory = held;
+        if (selectionEdited) remember();
       } else if (wanted.folderId == null) {
         // The memory was shown before the folders were read, so the saved
         // folder could not have been checked against them yet.
@@ -381,6 +385,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
 
   // Records a choice the person made.
   function choose(change) {
+    selectionEdited = true;
     wanted = { ...wanted, ...change };
     paint();
     remember();
