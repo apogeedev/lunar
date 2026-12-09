@@ -426,7 +426,7 @@ func clean(text string) (string, error) {
 		}
 		if utf8.RuneCountInString(line) > maxLine || len(strings.Fields(line)) > maxWords ||
 			strings.ContainsFunc(line, unicode.IsControl) || strings.HasSuffix(line, ":") ||
-			!strings.ContainsFunc(line, unicode.IsLetter) || wrapped(line) {
+			!strings.ContainsFunc(line, unicode.IsLetter) || wrapped(line) || sentences(line) > 1 {
 			return "", errMalformed
 		}
 		lines = append(lines, line)
@@ -435,6 +435,70 @@ func clean(text string) (string, error) {
 		return "", errMalformed
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// abbreviations end in a full stop without ending the sentence. Words such as
+// "etc." are left out because they usually end one.
+var abbreviations = map[string]bool{
+	"al": true, "approx": true, "cf": true, "dr": true, "e.g": true, "eg": true, "i.e": true,
+	"ie": true, "inc": true, "jr": true, "ltd": true, "mr": true, "mrs": true, "ms": true,
+	"no": true, "nos": true, "sr": true, "st": true, "vs": true, "viz": true,
+}
+
+// sentences counts the sentences in a line. A sentence ends at a run of . ! ?
+// (and any closing quotes or brackets) followed by a space and a word that does
+// not start in lower case. A full stop inside a word, as in "v1.2.3" or
+// "config.go", ends nothing, nor does one after an abbreviation such as "e.g."
+// or "vs." or an initial such as "J.".
+func sentences(line string) int {
+	rs := []rune(line)
+	n := 1
+	for i := 0; i < len(rs); i++ {
+		if !strings.ContainsRune(".!?…", rs[i]) {
+			continue
+		}
+		stop := i
+		end := i
+		for end+1 < len(rs) && strings.ContainsRune(".!?…)]\"'’”", rs[end+1]) {
+			end++
+		}
+		i = end
+		if end+1 >= len(rs) || !unicode.IsSpace(rs[end+1]) {
+			continue
+		}
+		next := end + 1
+		for next < len(rs) && unicode.IsSpace(rs[next]) {
+			next++
+		}
+		if next >= len(rs) || unicode.IsLower(rs[next]) {
+			continue
+		}
+		if rs[stop] == '.' && stop == end && abbreviated(rs[:stop]) {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// abbreviated tells whether the word before a full stop is an abbreviation or
+// an initial rather than the end of a sentence.
+func abbreviated(before []rune) bool {
+	start := len(before)
+	for start > 0 && (unicode.IsLetter(before[start-1]) || before[start-1] == '.') {
+		start--
+	}
+	word := strings.ToLower(string(before[start:]))
+	if word == "" || abbreviations[word] {
+		return word != ""
+	}
+	// An initial ("J.") or letters with stops between them ("U.S.", "a.m.").
+	for part := range strings.SplitSeq(word, ".") {
+		if utf8.RuneCountInString(part) != 1 {
+			return false
+		}
+	}
+	return true
 }
 
 // wrapped tells whether a line carries structure or Markdown around its text,

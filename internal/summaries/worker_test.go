@@ -609,7 +609,9 @@ func TestFailuresKeepTheLastSummaryAndBackOff(t *testing.T) {
 func TestMalformedFinalKeepsTheLastSummary(t *testing.T) {
 	for _, bad := range []string{`["Work completed."]`, `{"summary":"Work completed."}`, "**Work completed.**",
 		"*Work completed.*", "_Work completed._", "*Work completed*.", "_Work completed_.", "- *Work completed.*",
-		strings.TrimSpace(strings.Repeat("Work completed ", 15)) + "."} {
+		strings.TrimSpace(strings.Repeat("Work completed ", 15)) + ".",
+		"Fixed the bug. Ran the tests. Updated the docs. Shipped the release.",
+		"Fixed the bug. Ran the tests.", "Fixed the bug.\nRan the tests! Updated the docs."} {
 		t.Run(bad, func(t *testing.T) {
 			b := newBench(t)
 			b.start("r", "c")
@@ -751,12 +753,13 @@ func TestTranscriptIsInertAndBounded(t *testing.T) {
 	b.has("long", "Done.", 602, runs.SummaryFinal)
 
 	// The budget holds for what is sent, not only for the recorded text: many
-	// short entries, and text that JSON escaping makes longer.
+	// short entries, and text that JSON escaping makes longer. In both the
+	// recorded text alone (3,000 and 30,000 characters) fits the budget.
 	for _, c := range []struct {
 		name string
 		text string
 		n    int
-	}{{"short", "a", 48_000}, {"escaped", strings.Repeat("<\"\n", 100), 2_000}} {
+	}{{"short", "a", 3_000}, {"escaped", strings.Repeat("<\"\n", 100), 100}} {
 		id := b.start(c.name, "c")
 		b.event(id, "message", `{"id":"u","role":"user","text":"The objective"}`)
 		text, _ := json.Marshal(c.text)
@@ -826,33 +829,48 @@ func TestTranscriptKeepsTheLatestOutcome(t *testing.T) {
 
 func TestClean(t *testing.T) {
 	for in, want := range map[string]string{
-		"Fixed it.\n":                         "Fixed it.",
-		"\nFixed it.\r\n\r\n- Tests pass.":    "Fixed it.\nTests pass.",
-		"One.\nTwo.\nThree.":                  "One.\nTwo.\nThree.",
-		"One.\nTwo.\nThree.\nFour.":           "",
-		" \n":                                 "",
-		"# Summary\nDone.":                    "",
-		"Summary:\nDone.":                     "",
-		`{"summary":"Done."}`:                 "",
-		"Bad \x1b[31m colour.":                "",
-		"Bad \xff bytes.":                     "",
-		"...":                                 "",
-		`["Work completed."]`:                 "",
-		`"Work completed."`:                   "",
-		"<summary>Done.</summary>":            "",
-		"**Done.**":                           "",
-		"*Done.*":                             "",
-		"_Done._":                             "",
-		"*Done*.":                             "",
-		"- _Done_!":                           "",
-		"Renamed my_var in config_test.go.":   "Renamed my_var in config_test.go.",
-		"* Done.":                             "Done.",
-		"> Done.":                             "",
-		"| Done. |":                           "",
-		"Done.\n```":                          "",
-		strings.Repeat("word ", 23) + "word.": strings.Repeat("word ", 23) + "word.",
-		strings.Repeat("word ", 24) + "word.": "",
-		strings.Repeat("word ", 30):           "",
+		"Fixed it.\n":                       "Fixed it.",
+		"\nFixed it.\r\n\r\n- Tests pass.":  "Fixed it.\nTests pass.",
+		"One.\nTwo.\nThree.":                "One.\nTwo.\nThree.",
+		"One.\nTwo.\nThree.\nFour.":         "",
+		" \n":                               "",
+		"# Summary\nDone.":                  "",
+		"Summary:\nDone.":                   "",
+		`{"summary":"Done."}`:               "",
+		"Bad \x1b[31m colour.":              "",
+		"Bad \xff bytes.":                   "",
+		"...":                               "",
+		`["Work completed."]`:               "",
+		`"Work completed."`:                 "",
+		"<summary>Done.</summary>":          "",
+		"**Done.**":                         "",
+		"*Done.*":                           "",
+		"_Done._":                           "",
+		"*Done*.":                           "",
+		"- _Done_!":                         "",
+		"Renamed my_var in config_test.go.": "Renamed my_var in config_test.go.",
+		"* Done.":                           "Done.",
+		"Fixed the bug. Ran the tests. Updated the docs. Shipped the release.": "",
+		"Fixed the bug. Ran the tests.":                                        "",
+		"Fixed it! Tests pass.":                                                "",
+		"Why did it fail? The cache was stale.":                                "",
+		"Updated config.go. Tests pass.":                                       "",
+		"Shipped 2.0. Tests pass.":                                             "",
+		`Said "done." Then stopped.`:                                           "",
+		"Waiting... Then done.":                                                "",
+		"Bumped gpt-5.6-luna to v1.2.3 and Go to 1.24.":                        "Bumped gpt-5.6-luna to v1.2.3 and Go to 1.24.",
+		"Fixed tests, e.g. TestClean and TestRuns.":                            "Fixed tests, e.g. TestClean and TestRuns.",
+		"Compared gpt-6 vs. Gpt-5.6 on U.S. English text.":                     "Compared gpt-6 vs. Gpt-5.6 on U.S. English text.",
+		"Reviewed by J. Smith at 9 a.m. Monday.":                               "Reviewed by J. Smith at 9 a.m. Monday.",
+		"Cleaned logs, temp files, etc. and pushed.":                           "Cleaned logs, temp files, etc. and pushed.",
+		"Wrote main.go.\nRan go test ./... and it passed.":                     "Wrote main.go.\nRan go test ./... and it passed.",
+		"Handled issue no. 5 first.":                                           "Handled issue no. 5 first.",
+		"> Done.":                                                              "",
+		"| Done. |":                                                            "",
+		"Done.\n```":                                                           "",
+		strings.Repeat("word ", 23) + "word.":                                  strings.Repeat("word ", 23) + "word.",
+		strings.Repeat("word ", 24) + "word.":                                  "",
+		strings.Repeat("word ", 30):                                            "",
 	} {
 		got, err := clean(in)
 		if got != want || (err != nil) != (want == "") {
