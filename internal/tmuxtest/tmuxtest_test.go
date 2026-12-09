@@ -451,3 +451,102 @@ func TestStopSocketScoped(t *testing.T) {
 		t.Errorf("server %d survived", pid)
 	}
 }
+
+// symlinkOut makes in dir a symbolic link, alias, to a new directory nested in
+// a directory outside it, and gives that outside directory: there dir/alias/..
+// leads, though it reads, cleaned, as dir.
+func symlinkOut(t *testing.T, dir string) string {
+	t.Helper()
+	foreign, err := os.MkdirTemp("/tmp", "lu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(foreign) })
+	if err := os.Mkdir(filepath.Join(foreign, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(foreign, "nested"), filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	return foreign
+}
+
+// A server whose -S, cleaned, would be in the directory, but which the
+// filesystem resolves through a symbolic link to a socket outside it, is not
+// the directory's.
+func TestStopIgnoresSocketThroughSymlink(t *testing.T) {
+	needTmux(t)
+	dir := Dir(t, "lt")
+	foreign := symlinkOut(t, dir)
+	unrelatedAt(t, filepath.Join(dir, "alias")+"/../s", nil)
+	if _, err := os.Lstat(filepath.Join(foreign, "s")); err != nil {
+		t.Fatalf("the unrelated server's socket is not outside the directory: %v", err)
+	}
+	if got, err := Servers(context.Background(), dir); err != nil || len(got) != 0 {
+		t.Errorf("servers of %s = %+v, %v; want none", dir, got, err)
+	}
+	pid := start(t, filepath.Join(dir, "s"), "/bin/sleep", "60")
+	if err := Stop(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !exited(pid) {
+		t.Errorf("fixture server %d survived", pid)
+	}
+}
+
+// StopSocket owns its socket as spelled, not a path that cleans to it through
+// a symbolic link; the -T value puts the socket on the unrelated server's
+// command line, so that ps offers it as a candidate.
+func TestStopSocketIgnoresSocketThroughSymlink(t *testing.T) {
+	needTmux(t)
+	shared, err := os.MkdirTemp("/tmp", "lu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(shared) })
+	socket := filepath.Join(shared, "h")
+	symlinkOut(t, shared)
+	unrelatedAt(t, filepath.Join(shared, "alias")+"/../h", []string{"-T", "RGB -S " + socket}, socket)
+	if err := StopSocket(socket, ""); err != nil {
+		t.Fatalf("no server at the socket: %v", err)
+	}
+	pid := start(t, socket, "/bin/sleep", "60")
+	if err := StopSocket(socket, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !exited(pid) {
+		t.Errorf("server %d survived", pid)
+	}
+}
+
+// A socket is the directory's only as a direct entry of it, spelled as such,
+// that is not a symbolic link; a removed one still is.
+func TestInDirOwns(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink("/tmp", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	o := inDir(dir)
+	for s, want := range map[string]bool{
+		dir + "/s":         true,
+		dir + "/gone":      true,
+		dir + "/link":      false,
+		dir + "/link/../s": false,
+		dir + "/./s":       false,
+		dir + "//s":        false,
+		dir + "/x/s":       false,
+		dir + "/..":        false,
+		dir + "/":          false,
+		dir:                false,
+		dir + "x/s":        false,
+		"/elsewhere/s":     false,
+	} {
+		if got := o.owns(s); got != want {
+			t.Errorf("owns(%q) = %v, want %v", s, got, want)
+		}
+	}
+	a := atSocket(dir + "/s")
+	if !a.owns(dir+"/s") || a.owns(dir+"/link/../s") || a.owns(dir+"/./s") {
+		t.Error("atSocket owns other than its socket as spelled")
+	}
+}

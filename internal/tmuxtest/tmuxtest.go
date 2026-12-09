@@ -96,21 +96,33 @@ type owner struct {
 	sockets func() ([]string, error)
 }
 
-// inDir owns the sockets of the directory dir.
+// inDir owns the sockets of the directory dir: those a server names, as it was
+// started with them, as a direct entry of dir that is not a symbolic link. The
+// name is taken literally, never cleaned: in dir/link/../s the filesystem
+// resolves .. from wherever link points, so cleaning it to dir/s would claim a
+// socket that may be outside dir.
 func inDir(dir string) owner {
 	dir = filepath.Clean(dir)
 	prefix := dir + string(filepath.Separator)
 	return owner{
-		name:    dir,
-		needle:  prefix,
-		owns:    func(s string) bool { return strings.HasPrefix(s, prefix) },
+		name:   dir,
+		needle: prefix,
+		owns: func(s string) bool {
+			name, ok := strings.CutPrefix(s, prefix)
+			if !ok || name == "" || name == "." || name == ".." || strings.ContainsRune(name, filepath.Separator) {
+				return false
+			}
+			info, err := os.Lstat(s)
+			return err != nil || info.Mode()&os.ModeSymlink == 0 // a removed socket is still the directory's
+		},
 		sockets: func() ([]string, error) { return socketsIn(dir) },
 	}
 }
 
-// atSocket owns exactly the socket socket.
+// atSocket owns exactly the socket socket, as it is spelled: a server is its
+// only if started with that very path, as the caller starts its own, not one
+// that cleans to it, which could lead elsewhere through a symbolic link.
 func atSocket(socket string) owner {
-	socket = filepath.Clean(socket)
 	return owner{
 		name:   socket,
 		needle: socket,
@@ -222,7 +234,8 @@ func Servers(ctx context.Context, dir string) ([]Process, error) {
 // with their bounds, decide. A process is matched by the socket it was started
 // with (-S), or, on Linux, by the server title naming that socket, never by a
 // path elsewhere on its command line, such as in the command of a pane or the
-// value of another option. A candidate of this user whose arguments cannot be
+// value of another option. The socket is compared as the process spelled it,
+// without cleaning (see inDir). A candidate of this user whose arguments cannot be
 // read is an error, as it may be a server that would be left running.
 func processes(ctx context.Context, o owner) ([]Process, error) {
 	cmd := exec.CommandContext(ctx, "ps", "-axww", "-o", "pid=,uid=,args=")
@@ -255,7 +268,7 @@ func processes(ctx context.Context, o owner) ([]Process, error) {
 			return nil, fmt.Errorf("read the arguments of process %d (%s) to tell whether it is a tmux server of %s: %w", pid, text, o.name, err)
 		}
 		socket, ok := socketOf(exe, argv)
-		if ok && filepath.IsAbs(socket) && o.owns(filepath.Clean(socket)) {
+		if ok && filepath.IsAbs(socket) && o.owns(socket) {
 			found = append(found, Process{PID: pid, Command: text})
 		}
 	}

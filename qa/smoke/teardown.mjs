@@ -5,9 +5,9 @@
 // is under a temporary root.
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { reporter, settle, stopTmux, tmuxSocket } from "./harness.mjs";
 
 const { check, finish } = reporter();
@@ -38,11 +38,18 @@ const other = mkdtempSync("/tmp/lu");
 // spaces, shows each with the data root's socket: one names it in its pane's
 // command, one in the value of another tmux option, and one, in the shared
 // directory, has a socket whose name is the data root's and goes on after a
-// space.
+// space. The last is started at <shared>/<alias>/../<socket name>, which
+// cleans to the data root's socket, but alias is a symbolic link to a
+// directory nested in other, so the filesystem puts its socket there; its -T
+// value makes ps offer it as a candidate.
+mkdirSync(join(other, "nested"));
+const alias = join(dirname(socket), `teardown-alias-${process.pid}`);
+symlinkSync(join(other, "nested"), alias);
 const unrelated = [
   [join(other, "pane"), []],
   [join(other, "option"), ["-T", `RGB -S ${socket}`]],
   [`${socket} other`, []],
+  [`${alias}/../${basename(socket)}`, ["-T", `RGB -S ${socket}`]],
 ];
 const pids = [];
 let stall;
@@ -58,7 +65,7 @@ try {
   await stopTmux(data);
   check("the data root's server and pane end", !alive(owned));
   unrelated.forEach(([at, opts], i) => {
-    const what = opts.length ? `a server started with ${opts.join(" ")}` : at.startsWith(socket) ? `a server at "${at}"` : "a server whose pane names the socket";
+    const what = at.startsWith(alias) ? "a server whose socket path cleans to the socket through a symbolic link" : opts.length ? `a server started with ${opts.join(" ")}` : at.startsWith(socket) ? `a server at "${at}"` : "a server whose pane names the socket";
     check(`${what} keeps its pane and accepts a new one`, alive(others[i]) && usable(at));
   });
 
@@ -102,7 +109,7 @@ try {
   stall?.close();
   for (const [at] of unrelated) { try { tmux(at, "kill-server"); } catch { /* gone */ } }
   for (const pid of pids) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
-  for (const at of [socket, `${socket} other`]) rmSync(at, { force: true });
+  for (const at of [socket, `${socket} other`, alias]) rmSync(at, { force: true });
   rmSync(other, { recursive: true, force: true });
   rmSync(work, { recursive: true, force: true });
 }
