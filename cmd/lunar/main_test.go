@@ -25,6 +25,8 @@ func TestHandlerServesEmbeddedAssets(t *testing.T) {
 		contains     string
 	}{
 		{"GET", "/", http.StatusOK, "<title>Overview · Lunar</title>"},
+		{"GET", "/", http.StatusOK, `rel="icon"`},
+		{"GET", "/favicon.ico", http.StatusOK, ""},
 		{"GET", "/style.css", http.StatusOK, "body"},
 		{"GET", "/board.js", http.StatusOK, `from "./adapter.js"`},
 		{"GET", "/adapter.js", http.StatusOK, "export async function loadBoard"},

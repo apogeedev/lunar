@@ -66,7 +66,7 @@ nav {
   letter-spacing: -0.01em;
 }
 
-.brand svg { width: 18px; height: 18px; fill: var(--work); }
+.brand img { width: 18px; height: 18px; }
 
 nav a {
   display: flex;
