@@ -171,6 +171,31 @@ test("an edit counts only the lines it changed", () => {
   assert.deepEqual(edit("a", "a\n\nb"), [[" a", "+", "+b"], { added: 2, removed: 0 }]);
   const long = (c) => Array.from({ length: 600 }, (_, i) => `${c}${i}`).join("\n");
   assert.deepEqual(edit(long("a"), long("b"))[1], { added: 600, removed: 600 });
+  // However long the edit, what its sides share is not a change.
+  const inner = long("line ");
+  const [text, count] = edit(`a\n${inner}\nb`, `A\n${inner}\nB`);
+  assert.deepEqual([text.length, text.slice(0, 3), text.slice(-2), count], [604, ["-a", "+A", " line 0"], ["-b", "+B"], { added: 2, removed: 2 }]);
+});
+
+test("a final line break is not a line of its own", () => {
+  const edit = (old_string, new_string) => toolInput({ file_path: "f", old_string, new_string }).diff.map((l) => l.text);
+  assert.deepEqual(edit("one\n", "one\nextra"), [" one", "+extra"]);
+  assert.deepEqual(edit("one\nextra", "one\n"), [" one", "-extra"]);
+  assert.deepEqual(edit("one\n", "one\n\n"), [" one", "+"]); // a blank line is
+  assert.deepEqual(edit("\n", ""), ["-"]);
+  // A break that is all that changed changes the line it ends.
+  assert.deepEqual(edit("a\none\n", "a\none"), [" a", "-one", "+one", "\\ No line break at the end"]);
+  assert.deepEqual(edit("one", "one\n"), ["-one", "\\ No line break at the end", "+one"]);
+  assert.deepEqual(edit("one", "one"), [" one"]);
+});
+
+test("a patch is named by the files it changes, deleted ones included", () => {
+  const subject = (patch) => toolInput({ patch }).subject;
+  const gone = "--- a/deleted.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x";
+  assert.equal(subject(gone), "deleted.txt");
+  assert.equal(subject(`diff --git a/deleted.txt b/deleted.txt\n${gone}\n--- a/kept.txt\n+++ b/kept.txt\n@@ -1 +1 @@\n-x\n+y`), "deleted.txt, kept.txt");
+  assert.equal(subject("--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+x"), "new.txt");
+  assert.equal(subject("*** Begin Patch\n*** Delete File: old.txt\n*** End Patch"), "old.txt");
 });
 
 test("a changed line that looks like a file header is still counted", () => {

@@ -186,40 +186,65 @@ export const countChanges = (diff) => ({
   removed: diff.filter((line) => line.kind === "del").length,
 });
 
-const MAX_COMPARED = 250000; // pairs of lines
+// The longest run of lines two texts share in order, as pairs of their indexes.
+// Only equal lines are ever compared, so a large edit costs little.
+function sharedLines(a, b) {
+  const places = new Map(); // line -> where b has it, last first
+  for (let j = b.length - 1; j >= 0; j--) {
+    if (places.has(b[j])) places.get(b[j]).push(j);
+    else places.set(b[j], [j]);
+  }
+  const chains = []; // by length: the chain of pairs that ends earliest in b
+  a.forEach((line, i) => {
+    for (const j of places.get(line) ?? []) {
+      let [low, high] = [0, chains.length];
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (chains[middle].j < j) low = middle + 1;
+        else high = middle;
+      }
+      if (chains[low]?.j !== j) chains[low] = { i, j, before: chains[low - 1] };
+    }
+  });
+  const pairs = [];
+  for (let pair = chains.at(-1); pair; pair = pair.before) pairs.push([pair.i, pair.j]);
+  return pairs.reverse();
+}
 
 // The diff lines of a replacement. Edits quote lines around the change to place
 // it, so what both sides share is context, not a change.
 function replacement(before, after) {
   // A final line break ends the last line; it does not start another.
-  const whole = [before, after].every((text) => !text || text.endsWith("\n"));
-  const split = (text) => text ? (whole ? text.slice(0, -1) : text).split("\n") : [];
+  const split = (text) => text ? text.replace(/\n$/, "").split("\n") : [];
   const [a, b] = [split(before), split(after)];
+  // With nothing else changed, the break itself is the change to the last line.
+  const breakOnly = before !== after && a.length === b.length && a.every((line, i) => line === b[i]);
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
   let end = 0;
   while (end < Math.min(a.length, b.length) - start && a.at(-1 - end) === b.at(-1 - end)) end++;
+  if (breakOnly) start--;
   const [x, y] = [a.slice(start, a.length - end), b.slice(start, b.length - end)];
-  // common[i][j] is how many lines x from i and y from j have in common, in order.
-  const common = Array.from({ length: x.length + 1 }, () => []);
-  const compared = x.length * y.length <= MAX_COMPARED;
-  if (compared) {
-    for (let i = x.length - 1; i >= 0; i--) {
-      for (let j = y.length - 1; j >= 0; j--) {
-        common[i][j] = x[i] === y[j] ? 1 + (common[i + 1][j + 1] ?? 0) : Math.max(common[i + 1][j] ?? 0, common[i][j + 1] ?? 0);
-      }
-    }
-  }
   const same = (line) => ({ text: ` ${line}`, kind: "" });
   const out = a.slice(0, start).map(same);
-  for (let i = 0, j = 0; i < x.length || j < y.length;) {
-    if (compared && i < x.length && j < y.length && x[i] === y[j]) {
-      out.push(same(x[i++]));
-      j++;
-    } else if (i < x.length && (common[i + 1][j] ?? 0) >= (common[i][j + 1] ?? 0)) out.push({ text: `-${x[i++]}`, kind: "del" });
-    else out.push({ text: `+${y[j++]}`, kind: "add" });
+  const unended = (text) => breakOnly && !text.endsWith("\n") ? [{ text: "\\ No line break at the end", kind: "hunk" }] : [];
+  let [i, j] = [0, 0];
+  for (const [nextI, nextJ] of [...(breakOnly ? [] : sharedLines(x, y)), [x.length, y.length]]) {
+    out.push(...x.slice(i, nextI).map((line) => ({ text: `-${line}`, kind: "del" })), ...unended(before));
+    out.push(...y.slice(j, nextJ).map((line) => ({ text: `+${line}`, kind: "add" })), ...unended(after));
+    if (nextI < x.length) out.push(same(x[nextI]));
+    [i, j] = [nextI + 1, nextJ + 1];
   }
   return out.concat(a.slice(a.length - end).map(same));
+}
+
+// The files a patch names. One it deletes has only its old path.
+function patchFiles(diff) {
+  return diff.filter((line) => line.kind === "file").map(({ text }, i, headers) => {
+    const named = /^\+\+\+ \/dev\/null(\t|$)/.test(text) ? headers[i - 1]?.text.match(/^--- (?:a\/)?([^\t]+)/)
+      : text.match(/^(?:\*\*\* (?:Add|Update|Delete) File: |\+\+\+ (?:b\/)?)([^\t]+)/);
+    return named?.[1];
+  }).filter(Boolean);
 }
 
 // The fields of an input, with line breaks as such rather than escaped.
@@ -240,9 +265,7 @@ export function toolInput(input) {
   const patch = typeof input === "string" && PATCH_LINE.test(input) ? input : o.patch ?? o.patchText ?? o.diff;
   if (typeof patch === "string") {
     const diff = diffLines(patch);
-    const files = diff.filter((line) => line.kind === "file")
-      .map((line) => line.text.match(/^(?:\*\*\* (?:Add|Update|Delete) File: |\+\+\+ (?:b\/)?)(.+)$/)?.[1]).filter(Boolean);
-    return { subject: asText(path ?? files.join(", ")), diff };
+    return { subject: asText(path ?? patchFiles(diff).join(", ")), diff };
   }
   const before = o.old_string ?? o.oldString;
   const after = o.new_string ?? o.newString;

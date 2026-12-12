@@ -484,6 +484,36 @@ const itemClass = (item) => item.type === "message" ? `message ${item.role}`
     : item.type === "notice" ? "task-notice"
       : item.type === "request" && !item.resolved ? "request pending" : item.type;
 
+// --- Keeping focus and opened calls through a redraw ---
+
+// Finds the way back to a focused link or code block whose message or tool is
+// about to be rendered anew, or to the transcript if it is gone. `nodes` gives the
+// entry of every key, before and after.
+function holdFocus(list, nodes) {
+  const focused = document.activeElement;
+  if (!list.contains(focused)) return () => {};
+  const owner = focused.closest("article, .tool");
+  const group = owner ? null : focused.closest(".cluster");
+  const key = owner?.dataset.key ?? owner?.dataset.tool ?? group?.toolKeys[0];
+  const alike = (within) => [...within.querySelectorAll(focused.tagName)]
+    .filter((node) => node.getAttribute("href") === focused.getAttribute("href"));
+  const nth = owner ? alike(owner).indexOf(focused) : -1;
+  return () => {
+    if (focused === document.activeElement) return;
+    // A row that enters, leaves or changes group loses focus on the way.
+    const survivor = nodes.get(key)?.node;
+    // A group left with one call gives way to its row, or to another group.
+    const target = focused.isConnected ? focused
+      : group ? (survivor?.closest(".cluster") ?? survivor)?.firstChild : survivor && alike(survivor)[nth];
+    (target?.isConnected ? target : list.closest(".reading")).focus({ preventScroll: true });
+  };
+}
+
+// Whether one of these rows was open or focused on its own, outside any group in
+// `list`: the group it joins then has to keep it in view.
+const heldAlone = (rows, list) =>
+  rows.some((row) => row.parentElement === list && (row.open || row.contains(document.activeElement)));
+
 // --- Inherited history ---
 
 // What a continued run inherited from one ancestor: its record up to `through`,
@@ -496,39 +526,52 @@ function segment({ run, through }, label, place) {
   const note = el("p", { class: "empty" }, "Loading earlier conversation…");
   const list = el("div", { class: "turns" });
   const node = el("section", { class: "segment", "aria-label": label },
-    el("p", { class: "divider", "data-anchor": "" }, label), earlier, note, list);
-  const open = new Set(); // keys of expanded calls and groups
-  const alone = new Set(); // keys of calls shown outside any group
-
-  const keeping = (details, key) => {
-    details.open = open.has(key);
-    details.addEventListener("toggle", () => open[details.open ? "add" : "delete"](key));
-    return details;
-  };
-  const toolRow = (tool) => {
-    const node = newRow();
-    paintRow(node, tool, true);
-    return keeping(node, tool.key);
-  };
-  const group = (tools) => {
-    const node = newGroup();
-    const key = `cluster:${tools.at(-1).key}`;
-    paintGroup(node, tools, true);
-    node.lastChild.append(...tools.map(toolRow));
-    // A call opened on its own stays in view once earlier ones join it.
-    if (tools.some((tool) => alone.has(tool.key) && open.has(tool.key))) open.add(key);
-    return keeping(node, key);
-  };
+    // No anchor: an earlier page goes in below it, above what is being read.
+    el("p", { class: "divider" }, label), earlier, note, list);
+  const nodes = new Map(); // every key of an item -> { node }, as last drawn
 
   function draw() {
     const shown = blocks(transcript(events));
-    list.replaceChildren(...shown.map((block) => {
+    const restoreFocus = holdFocus(list, nodes);
+    const former = new Map(nodes);
+    const formerNodes = (item) => item.keys.map((key) => former.get(key)?.node).filter(Boolean);
+    // An item that is still the same keeps its node, and so the reader's place.
+    const keep = (item, create) => {
+      const signature = JSON.stringify(item);
+      const node = formerNodes(item).find((was) => was.signature === signature) ?? create();
+      node.signature = signature;
+      for (const key of item.keys) nodes.set(key, { node });
+      return node;
+    };
+    const toolRow = (tool) => {
+      const open = formerNodes(tool).some((was) => was.open);
+      const row = keep(tool, () => {
+        const node = newRow();
+        node.dataset.tool = tool.key;
+        paintRow(node, tool, true);
+        return node;
+      });
+      row.open = open;
+      return row;
+    };
+    const group = (tools) => {
+      const rows = tools.flatMap(formerNodes);
+      const node = newGroup();
+      node.toolKeys = tools.flatMap((tool) => tool.keys);
+      node.open = heldAlone(rows, list) || rows.some((was) => was.closest(".cluster")?.open);
+      paintGroup(node, tools, true);
+      node.lastChild.append(...tools.map(toolRow));
+      return node;
+    };
+    nodes.clear();
+    arrange(list, shown.map((block) => {
       if (block.type === "cluster") return block.tools.length > 1 ? group(block.tools) : toolRow(block.tools[0]);
       // Nothing here is waiting for anyone.
-      return el("article", { class: itemClass(block).replace(" pending", ""), "data-anchor": "" }, ...itemBody(block, run.runtime, true));
+      const node = keep(block, () => el("article", { class: itemClass(block).replace(" pending", ""), "data-anchor": "" }, ...itemBody(block, run.runtime, true)));
+      node.dataset.key = block.key;
+      return node;
     }));
-    alone.clear();
-    for (const block of shown) if (block.tools?.length === 1) alone.add(block.tools[0].key);
+    restoreFocus();
     note.hidden = shown.length > 0;
     note.textContent = "No messages were recorded.";
     const more = events.length > 0 && events[0].seq > 1;
@@ -848,8 +891,7 @@ function conversation(card, pinned, run) {
 
   function cluster(block, taken) {
     const rows = block.tools.flatMap((tool) => tool.keys).map((key) => nodes.get(key)?.node).filter(Boolean);
-    // A call that was open or focused on its own has to stay in view.
-    const held = rows.some((found) => found.parentElement === list && (found.open || found.contains(document.activeElement)));
+    const held = heldAlone(rows, list);
     // Found by any member, so earlier pages may add calls in front.
     let node = rows.map((found) => found.closest(".cluster")).find((found) => found && !taken.has(found));
     if (!node) {
@@ -870,28 +912,6 @@ function conversation(card, pinned, run) {
       for (const tool of block.tools) openClusters.add(tool.key);
     }
     return node;
-  }
-
-  // Finds the way back to a focused link or code block whose message or tool is
-  // about to be rendered anew, or to the transcript if it is gone.
-  function holdFocus() {
-    const focused = document.activeElement;
-    if (!list.contains(focused)) return () => {};
-    const owner = focused.closest("article, .tool");
-    const group = owner ? null : focused.closest(".cluster");
-    const key = owner?.dataset.key ?? owner?.dataset.tool ?? group?.toolKeys[0];
-    const alike = (within) => [...within.querySelectorAll(focused.tagName)]
-      .filter((node) => node.getAttribute("href") === focused.getAttribute("href"));
-    const nth = owner ? alike(owner).indexOf(focused) : -1;
-    return () => {
-      if (focused === document.activeElement) return;
-      // A row that enters, leaves or changes group loses focus on the way.
-      const survivor = nodes.get(key)?.node;
-      // A group left with one call gives way to its row, or to another group.
-      const target = focused.isConnected ? focused
-        : group ? (survivor?.closest(".cluster") ?? survivor)?.firstChild : survivor && alike(survivor)[nth];
-      (target?.isConnected ? target : scroller).focus({ preventScroll: true });
-    };
   }
 
   // The request with controls is not shown a second time in the transcript.
@@ -928,7 +948,7 @@ function conversation(card, pinned, run) {
     const shown = blocks(transcript(events));
     const taken = new Set();
     keepingPlace(() => {
-      const restoreFocus = holdFocus();
+      const restoreFocus = holdFocus(list, nodes);
       arrange(list, shown.map((block) => {
         if (block.type === "cluster") return block.tools.length > 1 ? cluster(block, taken) : toolRow(block.tools[0]);
         const entry = row(block, () => el("article", { "data-anchor": "" }));

@@ -218,6 +218,33 @@ try {
   check("only the dividers of a continuation show", await view.locator(".opening").isHidden());
   check("the live run keeps its composer", (await view.locator("textarea").count()) === 1);
 
+  step("An older inherited page that brings the call before a lone one");
+  const paged = (await api("/api/cards", { project, prompt: "Paged card" })).id;
+  const source = start(paged);
+  // The latest page of 200 begins with the second of two consecutive calls.
+  append(source, [...Array.from({ length: 30 }, (_, i) => say(`o${i}`, `Older turn ${i}`)), ["tool_call", { id: "t1", name: "Bash", input: { command: "before" } }], ["tool_call", { id: "t2", name: "Bash", input: { command: "after" } }],
+    ...Array.from({ length: 199 }, (_, i) => say(`p${i}`, `Inherited turn ${i}`))]);
+  seed("end", source);
+  const heir = seed("continue", source);
+  started.push(heir);
+  await page.goto(`${server.url}/#conversation=${paged}&run=${heir}`);
+  await shows("Inherited turn 0");
+  check("the call is alone at first", (await call.count()) === 1 && (await segment.locator(".cluster").count()) === 0);
+  const older = await hold(new RegExp(`/api/runs/${source}/events\\?.*before=32(&|$)`));
+  await segment.getByRole("button", { name: "Show earlier messages" }).press("Enter");
+  await older.held();
+  const after = call.filter({ hasText: "after" }).locator("summary");
+  await after.focus();
+  const was = (await after.boundingBox()).y;
+  await older.release();
+  check("both form a group", await until(async () => (await call.count()) === 2 && (await segment.locator(".cluster").count()) === 1));
+  check("which is open, with the focus kept on the call", await after.isVisible() && await focused(after));
+  check("itself still closed", await call.evaluateAll((n) => n.every((m) => !m.open)));
+  const moved = (await after.boundingBox()).y - was;
+  check("and the reader's place kept", Math.abs(moved) < 2, String(moved));
+  await segment.locator(".cluster > summary").click();
+  check("the group still closes", await after.isHidden());
+
   step("Links that name no run of the card");
   for (const [what, run] of [["another card's run", foreign], ["an unknown run", "nope"], ["an empty run", ""], ["a dot run", "."], ["a dot-dot run", ".."]]) {
     await page.goto(`${server.url}/#conversation=${card}&run=${run}`);
