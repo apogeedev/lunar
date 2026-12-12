@@ -7,11 +7,13 @@ import { HEADINGS, confirmedAnswers, resolvedHeading, unconfirmed } from "./deci
 import { decisionPanel } from "./decisions.js";
 import { ARROW, clickSequence, icon } from "./dom.js";
 import { UNSUPPORTED } from "./followup.js";
-import { blocks, diffLines, elapsed, looksLikeDiff, markdown, shortDate, toolInput, transcript } from "./transcript.js";
+import { FOLDER, MODES, ROUND } from "./launcher.js";
+import { blocks, countChanges, diffLines, elapsed, looksLikeDiff, markdown, previewCall, shortDate, toolInput, transcript } from "./transcript.js";
 
 const RUNS_MS = 2000;
 const EVENTS_MS = 1000;
 const ENDED_MS = 5000;
+const DOWN = "M8 3v10M3.5 8.5L8 13l4.5-4.5";
 const PAGE = 200;
 export const RUNTIMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
 export const STATES = {
@@ -342,22 +344,83 @@ export const rich = (text) => el("div", { class: "markdown" }, ...blockNodes(mar
 const code = (text) => el("pre", { tabindex: "0" }, el("code", {}, text));
 const diff = (lines) => el("pre", { class: "diff", tabindex: "0" },
   ...lines.map((line) => el("span", { class: line.kind }, `${line.text}\n`)));
+const box = (label, text, kind = "") => el("pre", { class: `out ${kind}`.trim(), role: "group", "aria-label": label, tabindex: "0" }, el("code", {}, text));
 const placeholder = () => el("p", { class: "image-placeholder" }, "[Image — not shown in Lunar]");
 
-function toolBody(tool) {
+// --- Tool calls: one is a row, several in a row are a group of them ---
+
+const statusOf = (tool, ended) => tool.done ? tool.error ? "error" : "done" : ended ? "unfinished" : "running";
+const STATUSES = {
+  done: ["✓", "done"],
+  error: ["✗", "failed"],
+  running: ["", "running"],
+  unfinished: ["–", "no result recorded"],
+};
+
+// The line of a call: how it went, its name and its subject. Inside a flex line
+// the spaces do not show; they keep the words apart when read as text.
+function toolLine(tool, ended, subject = toolInput(tool.input).subject) {
+  const status = statusOf(tool, ended);
+  const [sign, words] = STATUSES[status];
+  return [
+    el("span", { class: "mark", "data-status": status, title: words, "aria-hidden": "true" }, status === "running" ? dot() : sign),
+    el("span", { class: "visually-hidden" }, `${words}:`), " ",
+    el("span", { class: "tool-name" }, tool.name ?? "Tool"), " ",
+    el("span", { class: "subject" }, subject),
+  ];
+}
+
+const newRow = () => el("details", { class: "tool", "data-anchor": "" }, el("summary"), el("div", { class: "tool-body" }));
+
+function paintRow(node, tool, ended) {
+  const input = toolInput(tool.input);
+  node.dataset.status = statusOf(tool, ended);
+  node.firstChild.replaceChildren(...toolLine(tool, ended, input.subject), el("span", { class: "caret", "aria-hidden": "true" }, "▾"));
+  node.lastChild.replaceChildren(...toolBody(tool, input, ended));
+}
+
+const newGroup = () => el("details", { class: "cluster" }, el("summary", { "data-anchor": "" }), el("div", { class: "rows" }));
+
+// The head of a group, over the one call that stands for all while it is closed.
+function paintGroup(node, tools, ended) {
+  const count = (status) => tools.filter((tool) => statusOf(tool, ended) === status).length;
+  const shown = previewCall(tools, ended);
+  const signature = JSON.stringify([tools.length, count("running"), count("done"), count("error"), ended, shown]);
+  if (node.signature === signature) return;
+  node.signature = signature;
+  const tally = (status) => count(status) ? [" ", el("span", { class: "mark", "data-status": status },
+    el("span", { "aria-hidden": "true" }, `${STATUSES[status][0]} ${count(status)}`),
+    el("span", { class: "visually-hidden" }, `${count(status)} ${STATUSES[status][1]}`))] : [];
+  node.firstChild.replaceChildren(
+    el("span", { class: "group-head" }, el("span", { class: "group-count" }, `${count("running") ? "Running" : "Ran"} ${tools.length} tools`),
+      ...tally("done"), ...tally("error"), icon(ARROW, 10, 1.8)), " ",
+    el("span", { class: "preview" }, ...toolLine(shown, ended), " ", el("span", { class: "more" }, `+${tools.length - 1} more`)),
+  );
+}
+
+// What an opened call shows: the change it made, or its input, unless the row
+// already says all of it, and its output.
+function toolBody(tool, input, ended) {
   const out = [];
-  if (tool.input !== undefined) {
-    const input = toolInput(tool.input);
-    out.push(el("h4", {}, "Input"), input.diff ? diff(input.diff) : code(input.text));
+  if (input.diff) {
+    const { added, removed } = countChanges(input.diff);
+    out.push(el("div", { class: "change" },
+      el("div", { class: "change-bar" }, el("span", { class: "subject" }, input.subject), " ",
+        el("span", { class: "added" }, `+${added}`), " ", el("span", { class: "removed" }, `−${removed}`)),
+      diff(input.diff)));
+    // The output of an edit that worked only repeats the change.
+    if (tool.done && !tool.error) return out;
+  } else if (input.text) out.push(box("Input", input.text, "input"));
+  if (!tool.done) {
+    out.push(el("p", { class: "no-output" }, ended ? "No result was recorded." : "No result yet."));
+    return out;
   }
-  if (tool.done) {
-    out.push(el("h4", {}, tool.error ? "Error" : "Result"));
-    for (const part of tool.output) {
-      if (part.type === "image") out.push(placeholder());
-      else out.push(looksLikeDiff(part.text) ? diff(diffLines(part.text)) : code(part.text));
-    }
-    if (!tool.output.length) out.push(el("p", {}, "No output."));
+  for (const part of tool.output) {
+    if (part.type === "image") out.push(placeholder());
+    else if (tool.error) out.push(box("Error", part.text, "failed"));
+    else out.push(looksLikeDiff(part.text) ? diff(diffLines(part.text)) : box("Output", part.text));
   }
+  if (!tool.output.length) out.push(el("p", { class: "no-output" }, "No output."));
   return out;
 }
 
@@ -405,7 +468,7 @@ function requestBody({ request, resolved }, runtime, ended) {
 function itemBody(item, runtime, ended) {
   switch (item.type) {
     case "message": return [
-      el("p", { class: "who" }, item.role === "user" ? "You" : RUNTIMES[runtime] ?? runtime),
+      el("p", { class: "who visually-hidden" }, item.role === "user" ? "You" : RUNTIMES[runtime] ?? runtime),
       // What the user typed is shown as typed; the agent writes Markdown.
       ...item.parts.map((part) => part.type === "image" ? placeholder()
         : item.role === "user" ? el("p", { class: "typed" }, part.text) : rich(part.text)),
@@ -423,8 +486,6 @@ const itemClass = (item) => item.type === "message" ? `message ${item.role}`
 
 // --- Inherited history ---
 
-const toolSubject = (tool) => `${tool.name ?? "Tool"}  ${toolInput(tool.input ?? "").subject}`;
-
 // What a continued run inherited from one ancestor: its record up to `through`,
 // read once and shown without any control over it. `place` keeps the reader's
 // position while the segment changes.
@@ -436,28 +497,38 @@ function segment({ run, through }, label, place) {
   const list = el("div", { class: "turns" });
   const node = el("section", { class: "segment", "aria-label": label },
     el("p", { class: "divider", "data-anchor": "" }, label), earlier, note, list);
-  const open = new Set(); // keys of expanded tools and clusters
+  const open = new Set(); // keys of expanded calls and groups
+  const alone = new Set(); // keys of calls shown outside any group
 
   const keeping = (details, key) => {
     details.open = open.has(key);
     details.addEventListener("toggle", () => open[details.open ? "add" : "delete"](key));
     return details;
   };
-  const toolRow = (tool) => keeping(el("details", { class: "tool", "data-anchor": "", "data-status": !tool.done ? "unfinished" : tool.error ? "error" : "done" },
-    el("summary", {}, `${toolSubject(tool)}  · ${!tool.done ? "no result recorded" : tool.error ? "error" : "done"}`),
-    el("div", { class: "tool-body" }, ...toolBody(tool))), tool.key);
+  const toolRow = (tool) => {
+    const node = newRow();
+    paintRow(node, tool, true);
+    return keeping(node, tool.key);
+  };
+  const group = (tools) => {
+    const node = newGroup();
+    const key = `cluster:${tools.at(-1).key}`;
+    paintGroup(node, tools, true);
+    node.lastChild.append(...tools.map(toolRow));
+    // A call opened on its own stays in view once earlier ones join it.
+    if (tools.some((tool) => alone.has(tool.key) && open.has(tool.key))) open.add(key);
+    return keeping(node, key);
+  };
 
   function draw() {
     const shown = blocks(transcript(events));
     list.replaceChildren(...shown.map((block) => {
-      if (block.type === "cluster") {
-        const count = `${block.tools.length} tool call${block.tools.length === 1 ? "" : "s"}`;
-        return keeping(el("details", { class: "cluster" }, el("summary", { "data-anchor": "" }, count),
-          el("div", { class: "rows" }, ...block.tools.map(toolRow))), `cluster:${block.tools.at(-1).key}`);
-      }
+      if (block.type === "cluster") return block.tools.length > 1 ? group(block.tools) : toolRow(block.tools[0]);
       // Nothing here is waiting for anyone.
       return el("article", { class: itemClass(block).replace(" pending", ""), "data-anchor": "" }, ...itemBody(block, run.runtime, true));
     }));
+    alone.clear();
+    for (const block of shown) if (block.tools?.length === 1) alone.add(block.tools[0].key);
     note.hidden = shown.length > 0;
     note.textContent = "No messages were recorded.";
     const more = events.length > 0 && events[0].seq > 1;
@@ -654,30 +725,34 @@ function conversation(card, pinned, run) {
   let loaded = false;
   let follow = true;
   const nodes = new Map(); // every key of an item -> { node, signature }
-  const openClusters = new Set(); // keys of tools whose cluster is expanded
+  const openClusters = new Set(); // keys of calls whose group is expanded
 
   const title = el("h1", {}, titles.get(card) ?? card);
-  const meta = el("p", { class: "mono meta" });
+  const details = el("button", { type: "button", class: "card-link", title: "Open card details" }, card);
+  const facts = el("div", { class: "facts" });
+  const mode = el("span", { class: "run-mode", role: "img", hidden: "" });
+  // Announced when it changes, so the time, which always does, stays outside.
   const state = el("span", { class: "state", role: "status" });
-  const details = el("button", { type: "button", class: "details" }, "Card details");
-  const hide = el("button", { type: "button", class: "hide-tools", "aria-pressed": "false" }, "Hide tool calls");
+  const took = el("span", { class: "took" });
   const earlier = el("button", { type: "button", class: "earlier", hidden: "" }, "Show earlier messages");
   const list = el("div", { class: "turns" });
   const empty = el("p", { class: "empty" }, "Loading conversation…");
   const inherited = el("div", { class: "inherited" });
+  const opening = el("p", { class: "divider opening", "data-anchor": "", hidden: "" });
   const boundary = el("p", { class: "divider boundary", "data-anchor": "", hidden: "" });
+  // The last line. It keeps its height while empty, so nothing moves as turns
+  // start and stop.
+  const working = el("p", { class: "working" }, dot(), el("span"));
   const scroller = el("div", { class: "reading", tabindex: "0", role: "region", "aria-label": "Transcript" },
-    inherited, boundary, earlier, empty, list);
+    inherited, boundary, opening, earlier, empty, list, working);
   let deciding = null; // the controls of a pending request, while the run is live
   let decidingId = null; // the request they show
-  const jump = el("button", { type: "button", class: "jump", hidden: "" }, "Jump to latest");
-  const working = el("p", { class: "working-for" });
+  const jump = el("button", { type: "button", class: "jump", hidden: "" }, icon(DOWN, 11, 2, ROUND), "Jump to latest");
   const banner = launchBanner(card, () => current.run, () => { current.update(); refreshRuns(); }, pinned !== null);
   const root = el("section", { class: "conversation", "aria-label": "Conversation" },
-    el("header", {}, el("div", { class: "heading" }, title, meta), state, hide, details),
+    el("header", {}, title, details, facts, mode, el("span", { class: "run-state" }, state, took)),
     banner.node,
-    scroller,
-    el("div", { class: "foot" }, working, jump),
+    el("div", { class: "transcript" }, scroller, jump),
   );
   document.body.insertBefore(root, document.getElementById("toast"));
 
@@ -709,10 +784,6 @@ function conversation(card, pinned, run) {
   }
 
   details.addEventListener("click", () => showDetails(card, { focusRun: pinned ?? current.run?.id }));
-  hide.addEventListener("click", () => keepingPlace(() => {
-    const on = root.classList.toggle("tools-hidden");
-    hide.setAttribute("aria-pressed", String(on));
-  }));
   const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
   let lastTop = 0;
   const toEnd = () => {
@@ -739,7 +810,7 @@ function conversation(card, pinned, run) {
   resized.observe(scroller);
 
   // Runs a change, then follows the end or keeps put the first visible row that
-  // is still shown afterwards: a merge or Hide tool calls can take the first away.
+  // is still shown afterwards: a merge or a closed group can take the first away.
   function keepingPlace(change) {
     const top = scroller.getBoundingClientRect().top;
     const held = follow ? [] : [...scroller.querySelectorAll("[data-anchor]")]
@@ -765,30 +836,25 @@ function conversation(card, pinned, run) {
   }
 
   function toolRow(tool) {
-    const entry = row(tool, () => el("details", { class: "tool", "data-anchor": "" },
-      el("summary"), el("div", { class: "tool-body" })));
+    const entry = row(tool, newRow);
     entry.node.dataset.tool = tool.key;
-    const signature = JSON.stringify(tool);
+    const signature = JSON.stringify([tool, current.ended]);
     if (entry.signature !== signature) {
       entry.signature = signature;
-      const [summary, body] = entry.node.children;
-      const status = !tool.done ? "running" : tool.error ? "error" : "done";
-      entry.node.dataset.status = status;
-      setText(summary, `${toolSubject(tool)}  · ${status}`);
-      body.replaceChildren(...toolBody(tool));
+      paintRow(entry.node, tool, current.ended);
     }
     return entry.node;
   }
 
   function cluster(block, taken) {
+    const rows = block.tools.flatMap((tool) => tool.keys).map((key) => nodes.get(key)?.node).filter(Boolean);
+    // A call that was open or focused on its own has to stay in view.
+    const held = rows.some((found) => found.parentElement === list && (found.open || found.contains(document.activeElement)));
     // Found by any member, so earlier pages may add calls in front.
-    let node = block.tools.flatMap((tool) => tool.keys)
-      .map((key) => nodes.get(key)?.node.parentElement?.parentElement)
-      .find((found) => found && !taken.has(found));
+    let node = rows.map((found) => found.closest(".cluster")).find((found) => found && !taken.has(found));
     if (!node) {
-      const summary = el("summary", { "data-anchor": "" });
-      node = el("details", { class: "cluster" }, summary, el("div", { class: "rows" }));
-      summary.addEventListener("click", () => {
+      node = newGroup();
+      node.firstChild.addEventListener("click", () => {
         // The click toggles after this handler.
         const opening = !node.open;
         for (const key of node.toolKeys) openClusters[opening ? "add" : "delete"](key);
@@ -797,16 +863,9 @@ function conversation(card, pinned, run) {
     taken.add(node);
     // Every id its calls have gone by, so that collapsing forgets them all.
     node.toolKeys = block.tools.flatMap((tool) => tool.keys);
-    const failed = block.tools.filter((tool) => tool.error).length;
-    const running = block.tools.filter((tool) => !tool.done).length;
-    setText(node.firstChild, [
-      `${block.tools.length} tool call${block.tools.length === 1 ? "" : "s"}`,
-      [...new Set(block.tools.map((tool) => tool.name ?? "Tool"))].join(", "),
-      ...(running ? [`${running} running`] : []),
-      ...(failed ? [`${failed} failed`] : []),
-    ].join(" · "));
+    paintGroup(node, block.tools, current.ended);
     arrange(node.lastChild, block.tools.map(toolRow));
-    if (block.tools.some((tool) => tool.keys.some((key) => openClusters.has(key)))) {
+    if (held || block.tools.some((tool) => tool.keys.some((key) => openClusters.has(key)))) {
       node.open = true;
       for (const tool of block.tools) openClusters.add(tool.key);
     }
@@ -819,15 +878,18 @@ function conversation(card, pinned, run) {
     const focused = document.activeElement;
     if (!list.contains(focused)) return () => {};
     const owner = focused.closest("article, .tool");
-    const key = owner?.dataset.key ?? owner?.dataset.tool;
+    const group = owner ? null : focused.closest(".cluster");
+    const key = owner?.dataset.key ?? owner?.dataset.tool ?? group?.toolKeys[0];
     const alike = (within) => [...within.querySelectorAll(focused.tagName)]
       .filter((node) => node.getAttribute("href") === focused.getAttribute("href"));
     const nth = owner ? alike(owner).indexOf(focused) : -1;
     return () => {
       if (focused === document.activeElement) return;
-      // A row moved between clusters loses focus on the way.
+      // A row that enters, leaves or changes group loses focus on the way.
       const survivor = nodes.get(key)?.node;
-      const target = focused.isConnected ? focused : survivor && alike(survivor)[nth];
+      // A group left with one call gives way to its row, or to another group.
+      const target = focused.isConnected ? focused
+        : group ? (survivor?.closest(".cluster") ?? survivor)?.firstChild : survivor && alike(survivor)[nth];
       (target?.isConnected ? target : scroller).focus({ preventScroll: true });
     };
   }
@@ -858,7 +920,7 @@ function conversation(card, pinned, run) {
           if (id) empty.hidden = true;
         },
       });
-      scroller.append(deciding.root);
+      working.before(deciding.root);
     }
   }
 
@@ -868,7 +930,7 @@ function conversation(card, pinned, run) {
     keepingPlace(() => {
       const restoreFocus = holdFocus();
       arrange(list, shown.map((block) => {
-        if (block.type === "cluster") return cluster(block, taken);
+        if (block.type === "cluster") return block.tools.length > 1 ? cluster(block, taken) : toolRow(block.tools[0]);
         const entry = row(block, () => el("article", { "data-anchor": "" }));
         entry.node.dataset.key = block.key;
         if (block.type === "request") entry.node.requestKeys = block.keys;
@@ -889,6 +951,9 @@ function conversation(card, pinned, run) {
       const more = events.length > 0 && events[0].seq > 1;
       if (!more && document.activeElement === earlier) scroller.focus({ preventScroll: true });
       earlier.hidden = !more;
+      // A continued run has a divider of its own.
+      opening.hidden = events[0]?.seq !== 1 || Boolean(current.run.lineage);
+      setText(opening, `${shortDate(current.run.createdAt)} · session started`);
     });
   }
 
@@ -965,12 +1030,33 @@ function conversation(card, pinned, run) {
     askingAncestry = false;
   }
 
+  // What the run was started with. None of it changes.
+  function showFacts(run) {
+    if (facts.hasChildNodes()) return;
+    const folder = run.cwd?.split("/").findLast(Boolean) ?? run.cwd;
+    const fact = (text, tip, ...before) => text ? [el("span", { class: "fact", title: tip }, ...before, el("span", {}, text))] : [];
+    const runtime = RUNTIMES[run.runtime] ?? run.runtime;
+    facts.append(
+      ...fact(runtime, `Runtime: ${runtime}`, dot()),
+      ...fact(run.model, `Model: ${run.model}`),
+      ...fact(run.effort, `Effort: ${run.effort}`),
+      ...fact(folder, run.cwd, icon(FOLDER, 11, 1.4, ROUND)),
+    );
+    if (run.mode !== "yolo") return;
+    const text = `Permission mode: ${MODES.yolo.text}`;
+    mode.title = text;
+    mode.setAttribute("aria-label", text);
+    mode.append(icon(MODES.yolo.icon, 15, 1.4, ROUND));
+    mode.hidden = false;
+  }
+
   function header() {
     const { run, ended } = current;
     setText(title, titles.get(card) ?? card);
+    title.title = title.textContent;
     document.title = `${title.textContent} · Lunar`;
     if (!run) return;
-    setText(meta, [card, run.cwd, RUNTIMES[run.runtime] ?? run.runtime, run.model, run.effort, run.mode].filter(Boolean).join("  ·  "));
+    showFacts(run);
     paintChip(state, ended ? "ended" : activity(run));
     const wasEnded = root.classList.contains("ended");
     root.classList.toggle("ended", ended);
@@ -983,12 +1069,15 @@ function conversation(card, pinned, run) {
 
   function tick() {
     const { run, ended } = current;
-    let text = "";
-    if (ended) text = "Session ended · Transcript is read-only";
-    else if (run && activity(run) === "working" && run.since) {
-      text = `Working for ${elapsed(Date.now() - Date.parse(run.since))}${run.stalled ? " · the runtime reports no progress" : ""}`;
-    }
-    setText(working, text);
+    const busy = Boolean(run) && !ended && activity(run) === "working";
+    const time = busy && run.since ? ` · ${elapsed(Date.now() - Date.parse(run.since))}` : "";
+    setText(took, time);
+    const { height } = working.getBoundingClientRect();
+    working.classList.toggle("busy", busy);
+    setText(working.lastChild, ended ? "Session ended · Transcript is read-only"
+      : busy ? `Working${time}${run.stalled ? " · the runtime reports no progress" : ""}` : "");
+    // Only if it wrapped: every second would fight a reader who opened a call.
+    if (follow && working.getBoundingClientRect().height !== height) toEnd();
   }
   const clock = setInterval(tick, 1000);
 

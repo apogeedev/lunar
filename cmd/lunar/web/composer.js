@@ -2,12 +2,14 @@
 // message, interrupting a turn and ending the session. Every call names the run,
 // so nothing here can reach a later run of the same card.
 import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from "./adapter.js";
-import { button, clickSequence, dismissOutside, el } from "./dom.js";
+import { button, clickSequence, dismissOutside, el, icon } from "./dom.js";
 import {
   accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, isEmpty, maySend,
   reconcile, refused, rejected, turnActive, UNSUPPORTED,
 } from "./followup.js";
+import { ROUND, SEND } from "./launcher.js";
 
+const SQUARE = "M4.5 3h7A1.5 1.5 0 0 1 13 4.5v7a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3z";
 const LIVE_MS = 1000;
 const ENDED_MS = 5000;
 
@@ -200,8 +202,10 @@ export function composer(first, { activity, ended }) {
   let dialog = null;
 
   const input = el("textarea", { rows: "2", "aria-label": "Message", placeholder: "Send a follow-up…" });
-  const send = button("Send", { class: "primary send" }, () => submit());
-  const stop = button("Stop turn", { class: "stop-turn", hidden: "" }, () => interrupt());
+  const send = button("", { class: "send" }, () => submit());
+  send.append(icon(SEND, 13, 1.9, ROUND));
+  const stop = button("", { class: "stop-turn", "aria-label": "Stop turn", title: "Stop turn (Esc)", hidden: "" }, () => interrupt());
+  stop.append(icon(SQUARE, 10, 0, { fill: "currentColor" }));
   const end = button("End session", { class: "end-session" }, () => confirmEnd());
   const slots = el("div", { class: "inputs" });
   const notice = el("p", { class: "notice", role: "status" });
@@ -210,15 +214,14 @@ export function composer(first, { activity, ended }) {
   const unconfirmed = el("div", { class: "input-slot unknown unconfirmed", hidden: "" },
     el("p", {}, "Lunar didn’t confirm this send. Retry it before sending anything else; it won’t be delivered twice."),
     el("p", {}, attempted), retry);
-  const form = el("div", { class: "composer-row" }, input, el("div", { class: "composer-actions" }, send, stop));
-  const hint = el("p", { class: "hint" }, "Enter sends · Shift+Enter adds a line · Esc takes back a queued message, then stops the turn");
-  const root = el("div", { class: "composer" }, slots, unconfirmed, notice, form, hint);
+  const form = el("div", { class: "composer-row" }, input, el("div", { class: "composer-actions" }, stop, send));
+  const root = el("div", { class: "composer" }, slots, unconfirmed, notice, form);
 
   const say = (text) => { notice.textContent = text; };
 
   function resize() {
     input.style.height = "";
-    if (input.value) input.style.height = `${Math.min(input.scrollHeight + 2, 200)}px`;
+    if (input.value) input.style.height = `${Math.min(input.scrollHeight, 200)}px`;
   }
 
   function showDraft() {
@@ -235,11 +238,14 @@ export function composer(first, { activity, ended }) {
   const fresh = () => Boolean(run.lineage) && !view?.kickoff && !view?.queue && !loadDraft(id).attempt;
 
   function controls() {
-    input.placeholder = fresh() ? "What would you like to do next?" : "Send a follow-up…";
     input.readOnly = busy;
     const queued = view?.queue?.state === "queued";
     const waits = queued || activity() !== "idle";
-    send.textContent = queued ? "Replace queued" : waits ? "Queue" : "Send";
+    input.placeholder = fresh() ? "What would you like to do next?"
+      : queued ? "Replace the queued message…" : waits ? "Queue a follow-up…" : "Send a follow-up…";
+    const label = queued ? "Replace queued" : waits ? "Queue" : "Send";
+    send.setAttribute("aria-label", label);
+    send.title = `${label} (↵) · ⇧↵ new line`;
     send.disabled = busy || !canQueue(view) || !input.value.trim() || !maySend(loadDraft(id), input.value);
     retry.disabled = busy || !canQueue(view);
     stop.hidden = !turnActive(run, activity());
@@ -619,7 +625,6 @@ export function composer(first, { activity, ended }) {
       dialog?.close();
       end.remove();
       form.remove();
-      hint.remove();
       unconfirmed.remove();
       say("");
       draw();

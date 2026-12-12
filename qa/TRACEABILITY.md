@@ -70,7 +70,7 @@ number of model turns, and the recap after a reload.
 | Case | Tests |
 | --- | --- |
 | V1 | `transcript.test.mjs`; `conversation` "Open, reload mid-stream", "Items split across pages" |
-| V2 | `conversation` "Scrolled up while output arrives", "Hide tool calls", "Switch between cards"; `transcript.test.mjs` |
+| V2 | `conversation` "Scrolled up while output arrives", "Groups of tool calls", "A call merged out of its group", "Switch between cards"; `history` "A continuation" (inherited calls); `transcript.test.mjs` |
 | V3 | `conversation` "Page older events", "Scrolled up while output arrives", "Focus inside a streaming message" |
 | V4 | `composer` "Composing", "A refused or unconfirmed send", "Drafts stay with their run"; `conversation` "End a session" |
 | V5 | `runtimes`, from "Folder and mode" to "end", for each installed CLI |

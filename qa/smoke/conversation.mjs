@@ -3,7 +3,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { findChrome, reporter, startLunar, until, settle, stopTmux } from "./harness.mjs";
@@ -61,6 +61,9 @@ try {
   const shows = (text, ms = 6000) => view.getByText(text).first().waitFor({ timeout: ms }).then(() => true, () => false);
   const focused = (locator) => locator.evaluate((n) => n === document.activeElement);
 
+  // How many visible elements within a node are animated.
+  const pulsing = (n) => n.getAnimations({ subtree: true }).filter((a) => a.effect.target.checkVisibility()).length;
+
   step("Sidebar and board");
   check("both agents are listed", await until(async () => (await rail.count()) === 2));
   check("board states are worded", await until(async () => (await boardState(first).textContent()) === "Working" && (await boardState(second).textContent()).includes("Needs input")));
@@ -72,13 +75,17 @@ try {
   check("a live card opens its details", !(await view.isVisible()) && (await dialog.locator(".primary").allTextContents()).join() === "Jump to conversation");
   await dialog.getByRole("button", { name: "Jump to conversation" }).click();
   check("which jump to its conversation", await shows("Stream") && (await dialog.count()) === 0);
-  check("header names folder, model and effort", (await view.locator(".meta").textContent()).includes("fixture-model  ·  high"));
+  check("header names folder, model and effort", (await view.locator(".fact").allTextContents()).join() === `Claude Code,fixture-model,high,${basename(data)}`
+    && (await view.locator(".fact").last().getAttribute("title")) === data);
+  check("an auto run shows no permission warning", (await view.locator(".run-mode").isHidden()));
   await page.reload();
   seed("append", one, [["message", { id: "s", delta: "ing done", partial: true }]]);
   check("the stream continues after reload", await shows("Streaming done"));
   check("as one bubble", (await view.getByText("Stream").count()) === 1);
   check("starts at the end", await until(async () => (await gap()) < 2));
-  check("elapsed work is shown", await until(async () => /Working for \d/.test(await view.locator(".working-for").textContent())));
+  check("elapsed work is shown", await until(async () => /^Working · \d/.test(await view.locator(".working").textContent()) && /^Working · \d/.test(await view.locator(".run-state").textContent())));
+  check("but not announced every second", (await view.locator("[role=status]:visible").allTextContents()).every((text) => !/\d/.test(text)));
+  check("no start is claimed while older events are missing", await view.locator(".opening").isHidden());
   check("HTML is inert", (await view.locator("img").count()) === 0 && await page.evaluate(() => !window.pwned));
   check("only the safe link is a link", (await view.locator(".markdown a").allTextContents()).join() === "good");
 
@@ -94,12 +101,11 @@ try {
   check("older turns arrive", await until(async () => (await view.getByText("Earlier turn number 0", { exact: true }).count()) === 1));
   check("none dropped", (await oldest.count()) === 1 && (await view.locator(".message").count()) === 233);
   check("the first visible row stays", Math.abs((await anchor.boundingBox()).y - y) < 2, `${(await anchor.boundingBox()).y} vs ${y}`);
+  check("the start is dated once it is loaded", /^[A-Z][a-z]{2} \d+ · \d\d:\d\d · session started$/.test(await view.locator(".opening").textContent()) && await view.locator(".opening").isVisible());
   check("no control is left after the final page", await pager.isHidden());
   check("and its focus moves to the transcript", await focused(reading));
 
   step("Scrolled up while output arrives");
-  const toggle = view.locator(".cluster > summary");
-  await toggle.click();
   const tool = view.locator(".tool summary").first();
   await tool.click();
   check("the tool result expands", await shows("total 0"));
@@ -114,13 +120,6 @@ try {
   await view.getByRole("button", { name: "Jump to latest" }).click();
   seed("append", one, [say("next", "Followed turn")]);
   check("Jump to latest follows again", await shows("Followed turn") && await until(async () => (await gap()) < 2));
-
-  step("Hide tool calls");
-  const hide = view.getByRole("button", { name: "Hide tool calls" });
-  await hide.click();
-  check("tools are hidden", !(await view.locator(".cluster").first().isVisible()));
-  await hide.click();
-  check("expanded rows come back expanded", await view.locator(".tool").first().evaluate((n) => n.open && n.closest(".cluster").open));
 
   step("Switch between cards");
   await rail.filter({ hasText: "Second card" }).click();
@@ -163,10 +162,13 @@ try {
   await page.evaluate((id) => { location.hash = `conversation=${id}`; }, first);
   check("the transcript reads back at its address", await shows("Followed turn"));
   check("with no composer or actions", (await view.locator("textarea, input").count()) === 0);
-  await view.getByRole("button", { name: "Card details" }).click();
+  check("nothing pulses or runs", (await view.locator(".reading").evaluate(pulsing)) === 0 && (await view.locator(".mark[data-status=running]").count()) === 0);
+  check("Card details and Hide tool calls are gone", (await view.getByRole("button", { name: /Card details|tool calls/ }).count()) === 0);
+  await view.getByRole("button", { name: first, exact: true }).click();
   check("details open over the conversation", await dialog.getByRole("heading", { name: "First card" }).waitFor().then(() => true));
   await page.keyboard.press("Escape");
-  check("focus returns", await until(() => focused(view.getByRole("button", { name: "Card details" }))));
+  check("focus returns", await until(() => focused(view.getByRole("button", { name: first, exact: true }))));
+
   step("A later run of the same card");
   const third = (await api("/api/cards", { project, prompt: "Third card" })).id;
   const a = seed("start", third);
@@ -270,7 +272,6 @@ try {
   await page.reload();
   const guide = view.getByRole("link", { name: "the guide" });
   await guide.waitFor();
-  await view.locator(".cluster > summary").last().click();
   const row = view.locator(".tool summary").last();
   await row.click();
   await reading.evaluate((n) => { n.scrollTop -= 100; });
@@ -281,11 +282,96 @@ try {
   await row.focus();
   seed("append", e, [["tool_call", { id: "tc", replaces: "ta" }], say("after", "Tools merged")]);
   await shows("Tools merged");
-  check("a merged tool row stays expanded and focused", await view.locator(".tool").evaluateAll((n) => n.length === 1 && n[0].open && n[0].contains(document.activeElement) && n[0].closest(".cluster").open));
-  await view.locator(".cluster > summary").click();
+  check("a merged tool row stays expanded and focused", await view.locator(".tool").evaluateAll((n) => n.length === 1 && n[0].open && n[0].contains(document.activeElement) && !n[0].closest(".cluster")));
+  await row.click();
   seed("append", e, [say("later", "Still collapsed")]);
   await shows("Still collapsed");
-  check("a collapsed merged cluster stays closed", await view.locator(".cluster").evaluate((n) => !n.open));
+  check("a merged row closed again stays closed", await view.locator(".tool").evaluate((n) => !n.open));
+
+  step("Groups of tool calls");
+  const grouped = (await api("/api/cards", { project, prompt: "Grouped card with a title far too long for the header of a narrow window" })).id;
+  const g = seed("start", grouped);
+  started.push(g);
+  const call = (id, name, input) => ["tool_call", { id, name, input }];
+  const result = (id, output, error) => ["tool_result", { id, output, error }];
+  seed("append", g, [["status", { state: "working" }], ...Array.from({ length: 30 }, (_, i) => say(`g${i}`, `Message ${i}`)),
+    call("a", "Bash", { command: "first" })]);
+  await rail.filter({ hasText: "Grouped card" }).click();
+  const group = view.locator(".cluster");
+  const rows = view.locator(".tool");
+  const opened = () => view.locator("details[open]").count();
+  const preview = () => group.last().locator(".preview").innerText().then((text) => text.replace(/\s+/g, " ").trim());
+  const head = () => group.last().locator(".group-head").evaluate((n) => [...n.querySelectorAll(".group-count, [aria-hidden]:not(svg)")].map((m) => m.textContent).join(" "));
+  await rows.first().waitFor();
+  check("a lone call is a plain row", (await group.count()) === 0 && (await rows.count()) === 1 && (await opened()) === 0);
+  check("which pulses while it runs", (await rows.first().evaluate(pulsing)) === 1);
+  await rows.first().locator("summary").focus();
+  seed("append", g, [call("b", "Bash", { command: "second" })]);
+  check("a second call makes a group", await until(async () => (await group.count()) === 1) && (await rows.count()) === 2);
+  check("the focused first keeps focus, in view", await focused(rows.first().locator("summary")) && await rows.first().isVisible());
+  check("an open group shows no preview", await group.locator(".preview").isHidden());
+  await group.locator(":scope > summary").click();
+  check("collapsed, it shows the call started last", (await preview()).endsWith("Bash second +1 more") && !(await rows.first().isVisible()), await preview());
+  await reading.evaluate((n) => { n.scrollTop -= 60; });
+  await until(() => view.getByRole("button", { name: "Jump to latest" }).isVisible());
+  const place = await reading.evaluate((n) => n.scrollTop);
+  seed("append", g, [call("c", "Read", { file_path: "third" }), result("c", "ok")]);
+  check("a call that ended does not replace one running", await until(async () => (await preview()).endsWith("Bash second +2 more")) && (await head()) === "Running 3 tools ✓ 1", await head());
+  seed("append", g, [result("b", "boom", true)]);
+  check("the one still running takes over", await until(async () => (await preview()).endsWith("Bash first +2 more")) && (await head()) === "Running 3 tools ✓ 1 ✗ 1", await head());
+  seed("append", g, [result("a", "done")]);
+  check("with none running, the last call", await until(async () => (await preview()).endsWith("Read third +2 more")) && (await head()) === "Ran 3 tools ✓ 2 ✗ 1", await head());
+  check("none of it opens the group or moves the reader", (await opened()) === 0 && Math.abs((await reading.evaluate((n) => n.scrollTop)) - place) < 1);
+
+  const script = "cat <<'EOF'\nline two\nEOF";
+  seed("append", g, [say("between", "On its own"), call("d", "Bash", { command: script, description: "Print" }), result("d", "shown output")]);
+  await until(async () => (await rows.count()) === 4);
+  const lone = rows.last();
+  await lone.locator("summary").click();
+  check("a multi-line command is shown whole, with its output", (await lone.locator(".input").textContent()).includes(script) && (await lone.locator(".out").last().textContent()) === "shown output" && (await lone.locator("h4").count()) === 0);
+  seed("append", g, [
+    call("e", "Edit", { file_path: "a.js", old_string: "keep\none\ntwo\nend", new_string: "keep\n1\nend" }), result("e", "The file was updated"),
+    call("f", "Edit", { file_path: "b.js", old_string: "x", new_string: "y" }), result("f", "No match", true),
+    call("h", "Bash", { command: "single" }), result("h", "only output"),
+  ]);
+  check("an open lone call stays open in its group", await until(async () => (await group.count()) === 2 && (await rows.count()) === 7) && await rows.nth(3).evaluate((n) => n.open && n.checkVisibility() && n.closest(".cluster").open));
+  const [good, bad, plain] = [rows.nth(4), rows.nth(5), rows.nth(6)];
+  for (const each of [good, bad, plain]) await each.locator("summary").click();
+  check("an edit shows its diff and counts", (await good.locator(".change-bar").textContent()) === "a.js +1 −2" && (await good.locator(".diff span").allTextContents()).join("") === " keep\n-one\n-two\n+1\n end\n");
+  check("but no output, unless it failed", !(await good.textContent()).includes("was updated") && (await bad.locator(".failed").textContent()) === "No match");
+  check("a command the row shows whole is not repeated", (await plain.locator(".input").count()) === 0 && (await plain.locator(".out").textContent()) === "only output");
+  if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "tools.png") });
+
+  step("A call merged out of its group");
+  seed("append", g, [say("apart", "Two more"), call("m1", "Bash", { command: "twin" }), call("m2", "Bash", { command: "twin" })]);
+  await until(async () => (await group.count()) === 3);
+  await group.last().locator(":scope > summary").focus();
+  seed("append", g, [["tool_call", { id: "m2", replaces: "m1" }]]);
+  check("a group of one becomes a row, which takes the focus", await until(async () => (await group.count()) === 2) && await focused(rows.last().locator("summary")) && await rows.last().evaluate((n) => !n.open));
+
+  step("A narrow window, reduced motion and a YOLO run");
+  await page.setViewportSize({ width: 640, height: 720 });
+  const inHeader = await view.locator("header > *:visible").evaluateAll((n) => n.map((m) => m.getBoundingClientRect()).map(({ left, right }) => [left, right]));
+  check("the header does not overlap", inHeader.every(([left, right], i) => right <= 640 && (!i || left >= inHeader[i - 1][1])), JSON.stringify(inHeader));
+  check("state and End session stay, and the title is cut", await view.locator(".run-state").isVisible() && await view.getByRole("button", { name: "End session" }).isVisible() && await view.locator("h1").evaluate((n) => n.scrollWidth > n.clientWidth));
+  check("nothing scrolls sideways", await page.evaluate(() => [document.scrollingElement, ...document.querySelectorAll(".reading, .composer")].every((n) => n.scrollWidth <= n.clientWidth)));
+  if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "conversation-narrow.png") });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  check("something pulses", (await view.evaluate(pulsing)) > 0);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  check("but not under reduced motion", (await view.evaluate(pulsing)) === 0);
+  await page.emulateMedia({ reducedMotion: null });
+  // The setting stays Auto; what counts is the mode the run was started with.
+  await page.route("**/api/runs", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    for (const run of json.runs) if (run.id === g) run.mode = "yolo";
+    await route.fulfill({ response, json });
+  });
+  await page.reload();
+  const warning = view.getByRole("img", { name: /^Permission mode: YOLO\./ });
+  check("a YOLO run says so", await warning.waitFor({ timeout: 6000 }).then(() => true, () => false) && (await warning.getAttribute("title")) === (await warning.getAttribute("aria-label")) && !(await warning.getAttribute("title")).includes("Settings"));
+  await page.unroute("**/api/runs");
 
   step("The row being read is merged away");
   const sixth = (await api("/api/cards", { project, prompt: "Sixth card" })).id;
@@ -326,7 +412,7 @@ try {
   check("all three start alike", await all("Working"));
   await page.route("**/api/runs", (route) => route.abort());
   check("all three say Disconnected", await all("Disconnected"), await states());
-  check("no elapsed work meanwhile", (await view.locator(".working-for").textContent()) === "");
+  check("no elapsed work meanwhile", (await view.locator(".working").textContent()) === "" && (await view.locator(".took").textContent()) === "");
   await page.unroute("**/api/runs");
   check("all three recover", await all("Working"), await states());
 
@@ -339,11 +425,11 @@ try {
   check("its card is off the board", (await page.locator(`.card-open[data-id="${fifth}"]`).count()) === 0);
   await rail.filter({ hasText: "Fifth card" }).click();
   check("its conversation opens", await until(async () => (await view.locator("h1").textContent()) === "Fifth card"));
-  await view.getByRole("button", { name: "Card details" }).click();
+  await view.getByRole("button", { name: fifth, exact: true }).click();
   check("and its card details", await page.locator("dialog.card-detail").getByRole("heading", { name: "Fifth card" }).waitFor({ timeout: 3000 }).then(() => true, () => false));
   await dialog.getByRole("button", { name: "Jump to conversation" }).click();
   await dialog.waitFor({ state: "detached" });
-  check("which jump back to it", await view.isVisible() && await until(() => focused(view.getByRole("button", { name: "Card details" }))));
+  check("which jump back to it", await view.isVisible() && await until(() => focused(view.getByRole("button", { name: fifth, exact: true }))));
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await settle(check, [

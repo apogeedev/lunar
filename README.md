@@ -128,6 +128,11 @@ when it ends. Runs from before this feature follow once you open a card: that
 card's first, then one every 30 minutes. Without a signed-in Codex, or with one
 set to another model provider, there are no new summaries and everything else
 works as usual.
+A conversation's header names the card, runtime, model, effort and folder, with a
+warning shield if the run skips approval prompts (YOLO); the card ID opens the
+card's details. A tool call is one row. Several in a row form a closed group that
+counts those that succeeded and failed, and shows the one running, or else the
+last. Open a call for its diff or output.
 In a live conversation you can send a follow-up, or queue one while the agent is
 busy; Lunar delivers it once the agent is idle, even with the browser closed.
 Escape takes a queued message back, then stops the turn. End session stops that

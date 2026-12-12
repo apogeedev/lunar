@@ -213,6 +213,9 @@ try {
   check("the inherited part is attributed to its author", (await segment.locator(".who").allTextContents()).includes("Claude Code"));
   check("and has no controls", (await segment.locator("button:visible, input, textarea").count()) === 0
     && (await segment.textContent()).includes("No decision was confirmed"));
+  const call = segment.locator(".tool");
+  check("its unfinished call says so and does not pulse", (await call.locator(".mark").getAttribute("title")) === "no result recorded" && (await call.evaluate((n) => n.getAnimations({ subtree: true }).length)) === 0 && (await segment.locator(".cluster").count()) === 0);
+  check("only the dividers of a continuation show", await view.locator(".opening").isHidden());
   check("the live run keeps its composer", (await view.locator("textarea").count()) === 1);
 
   step("Links that name no run of the card");

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { blocks, elapsed, markdown, runTimes, safeHref, shortDate, toolInput, transcript } from "../../cmd/lunar/web/transcript.js";
+import { blocks, countChanges, diffLines, elapsed, markdown, previewCall, runTimes, safeHref, shortDate, toolInput, transcript } from "../../cmd/lunar/web/transcript.js";
 
 const events = (...list) => list.map(([kind, payload], i) => ({ seq: i + 1, kind, payload }));
 
@@ -52,6 +52,7 @@ test("patches and edits keep their paths and diff lines", () => {
   const patch = toolInput({ patch: "*** Begin Patch\n*** Update File: src/a.js\n@@\n-old\n+new\n*** End Patch" });
   assert.equal(patch.subject, "src/a.js");
   assert.deepEqual(patch.diff.map((l) => l.kind), ["file", "file", "hunk", "del", "add", "file"]);
+  assert.equal(toolInput({ patchText: "*** Begin Patch\n*** Add File: c.js\n+x\n*** End Patch" }).subject, "c.js"); // OpenCode
   const edit = toolInput({ file_path: "b.txt", old_string: "x", new_string: "y" });
   assert.deepEqual([edit.subject, ...edit.diff.map((l) => l.text)], ["b.txt", "-x", "+y"]);
 });
@@ -148,4 +149,42 @@ test("a run's times give its start, end and duration", () => {
   assert.equal(runTimes(at(7, 16, 5), at(7, 16, 43), now), "Dec 7 · 16:05–16:43 · 38m");
   assert.equal(runTimes(at(7, 23, 50), at(8, 1, 55), now), "Dec 7 · 23:50 – Dec 8 · 01:55 · 2h 05m");
   assert.equal(runTimes(at(7, 9, 0), at(7, 9, 0), now), "Dec 7 · 09:00–09:00 · <1m");
+});
+
+test("a closed group shows the call started last that still runs, or else its last", () => {
+  const calls = (...done) => done.map((d, i) => ({ key: i, done: d }));
+  const shown = (tools, ended = false) => previewCall(tools, ended).key;
+  assert.equal(shown(calls(true, false, true)), 1);
+  assert.equal(shown(calls(false, false, true)), 1);
+  assert.equal(shown(calls(true, true, true)), 2);
+  assert.equal(shown(calls(false, true, true), true), 2); // nothing runs any more
+});
+
+test("an edit counts only the lines it changed", () => {
+  const edit = (old_string, new_string) => {
+    const { diff } = toolInput({ file_path: "f", old_string, new_string });
+    return [diff.map((l) => l.text), countChanges(diff)];
+  };
+  assert.deepEqual(edit("a\nb\nc\nd", "a\nB\nc\nD"), [[" a", "-b", "+B", " c", "-d", "+D"], { added: 2, removed: 2 }]);
+  assert.deepEqual(edit("", "a\nb\n"), [["+a", "+b"], { added: 2, removed: 0 }]);
+  assert.deepEqual(edit("a\nb\n", "b\n"), [["-a", " b"], { added: 0, removed: 1 }]);
+  assert.deepEqual(edit("a", "a\n\nb"), [[" a", "+", "+b"], { added: 2, removed: 0 }]);
+  const long = (c) => Array.from({ length: 600 }, (_, i) => `${c}${i}`).join("\n");
+  assert.deepEqual(edit(long("a"), long("b"))[1], { added: 600, removed: 600 });
+});
+
+test("a changed line that looks like a file header is still counted", () => {
+  const kinds = (text) => diffLines(text).map((l) => l.kind);
+  assert.deepEqual(kinds("--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- old\n+++ new\n same\n--- a/r\n+++ b/r\n@@ -1 +1 @@\n-x\n+y"),
+    ["file", "file", "hunk", "del", "add", "", "file", "file", "hunk", "del", "add"]);
+  assert.deepEqual(kinds("*** Update File: q.sql\n@@\n--- old\n+new\n*** End Patch"), ["file", "hunk", "del", "add", "file"]);
+});
+
+test("an input is given in full unless the subject already says it all", () => {
+  assert.deepEqual(toolInput({ command: "make test" }), { subject: "make test", text: "" });
+  assert.deepEqual(toolInput({ command: "a\nb" }), { subject: "a", text: "a\nb" });
+  assert.deepEqual(toolInput({ command: "a\nb", timeout: 5 }), { subject: "a", text: "command:\na\nb\ntimeout: 5" });
+  assert.deepEqual(toolInput(undefined), { subject: "", text: "" });
+  assert.deepEqual(toolInput({}), { subject: "", text: "" });
+  assert.equal(toolInput("raw text").text, "raw text");
 });

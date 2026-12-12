@@ -77,7 +77,7 @@ try {
   const focused = (locator) => locator.evaluate((n) => n === document.activeElement);
   const open = async (id) => {
     await page.evaluate((card) => { location.hash = `conversation=${card}`; }, id);
-    await until(async () => (await view.locator(".meta").textContent()).startsWith(id));
+    await until(async () => (await view.locator(".card-link").textContent()) === id && (await view.locator(".fact").count()) > 0);
   };
 
   const option = (label, description) => ({ label, description });

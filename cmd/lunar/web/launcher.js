@@ -11,11 +11,11 @@ const CHECK_MS = 30000; // how long Start waits for the runtime check
 const ADD = "add"; // the value of "Add folder…", which no folder ID equals
 const CHEVRON = "M4 6l4 4 4-4";
 const CROSS = "M4.5 4.5l7 7M11.5 4.5l-7 7";
-const FOLDER = "M2 4.5c0-.6.4-1 1-1h3.2l1.4 1.5H13c.6 0 1 .4 1 1V12c0 .6-.4 1-1 1H3c-.6 0-1-.4-1-1z";
-const SEND = "M8 13V3M3.5 7.5L8 3l4.5 4.5";
+export const FOLDER = "M2 4.5c0-.6.4-1 1-1h3.2l1.4 1.5H13c.6 0 1 .4 1 1V12c0 .6-.4 1-1 1H3c-.6 0-1-.4-1-1z";
+export const SEND = "M8 13V3M3.5 7.5L8 3l4.5 4.5";
 const SHIELD = "M8 1.8l5 2v4c0 3.2-2.2 5.3-5 6.4C5.2 13.1 3 11 3 7.8v-4z";
-const ROUND = { "stroke-linecap": "round", "stroke-linejoin": "round" };
-const MODES = {
+export const ROUND = { "stroke-linecap": "round", "stroke-linejoin": "round" };
+export const MODES = {
   auto: { icon: SHIELD, text: "Auto. The runtime asks when an action needs your approval." },
   yolo: { icon: `${SHIELD}M8 4.8v3.6M8 10.7v.1`, text: "YOLO. Runtime actions run without the usual approval prompts." },
 };

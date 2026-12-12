@@ -145,37 +145,114 @@ export function blocks(items) {
   return out;
 }
 
+// The one call a collapsed group shows: the most recently started one still
+// running, or else the last. Nothing runs once the run has ended.
+export const previewCall = (tools, ended) => (ended ? undefined : tools.findLast((tool) => !tool.done)) ?? tools.at(-1);
+
 const PATCH_LINE = /^(\*\*\* (Begin|Add|Update|Delete|End)|diff --git |@@|--- |\+\+\+ )/m;
 
-// Each line of a patch with how to mark it.
+// Each line of a patch with how to mark it. A removed "-- x" reads "--- x", like
+// the header of a file, so a hunk that gives its length is taken at its word, and
+// elsewhere a header is a pair of lines.
 export function diffLines(text) {
-  return text.replace(/\n$/, "").split("\n").map((line) => ({
-    text: line,
-    kind: /^(\*\*\*|diff --git |index |--- |\+\+\+ )/.test(line) ? "file"
-      : line.startsWith("@@") ? "hunk"
-        : line.startsWith("+") ? "add"
-          : line.startsWith("-") ? "del" : "",
-  }));
+  const lines = text.replace(/\n$/, "").split("\n");
+  let [before, after] = [0, 0]; // lines the hunk still holds of either side
+  let header = false; // whether the last line was the first of such a pair
+  const sign = (line) => line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "";
+  return lines.map((line, i) => {
+    const second = header && line.startsWith("+++ ");
+    header = false;
+    if ((before > 0 || after > 0) && /^([-+ \\]|$)/.test(line)) {
+      const kind = sign(line);
+      if (!line.startsWith("\\")) {
+        if (kind !== "add") before--;
+        if (kind !== "del") after--;
+      }
+      return { text: line, kind };
+    }
+    before = after = 0;
+    if (line.startsWith("@@")) {
+      const size = line.match(/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/);
+      if (size) [before, after] = [Number(size[1] ?? 1), Number(size[2] ?? 1)];
+      return { text: line, kind: "hunk" };
+    }
+    header = line.startsWith("--- ") && Boolean(lines[i + 1]?.startsWith("+++ "));
+    return { text: line, kind: header || second || /^(\*\*\*|diff --git |index )/.test(line) ? "file" : sign(line) };
+  });
 }
 
-// What a tool was asked to do: a short subject, and the full input as text or,
-// for patches and edits, as diff lines.
+export const countChanges = (diff) => ({
+  added: diff.filter((line) => line.kind === "add").length,
+  removed: diff.filter((line) => line.kind === "del").length,
+});
+
+const MAX_COMPARED = 250000; // pairs of lines
+
+// The diff lines of a replacement. Edits quote lines around the change to place
+// it, so what both sides share is context, not a change.
+function replacement(before, after) {
+  // A final line break ends the last line; it does not start another.
+  const whole = [before, after].every((text) => !text || text.endsWith("\n"));
+  const split = (text) => text ? (whole ? text.slice(0, -1) : text).split("\n") : [];
+  const [a, b] = [split(before), split(after)];
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let end = 0;
+  while (end < Math.min(a.length, b.length) - start && a.at(-1 - end) === b.at(-1 - end)) end++;
+  const [x, y] = [a.slice(start, a.length - end), b.slice(start, b.length - end)];
+  // common[i][j] is how many lines x from i and y from j have in common, in order.
+  const common = Array.from({ length: x.length + 1 }, () => []);
+  const compared = x.length * y.length <= MAX_COMPARED;
+  if (compared) {
+    for (let i = x.length - 1; i >= 0; i--) {
+      for (let j = y.length - 1; j >= 0; j--) {
+        common[i][j] = x[i] === y[j] ? 1 + (common[i + 1][j + 1] ?? 0) : Math.max(common[i + 1][j] ?? 0, common[i][j + 1] ?? 0);
+      }
+    }
+  }
+  const same = (line) => ({ text: ` ${line}`, kind: "" });
+  const out = a.slice(0, start).map(same);
+  for (let i = 0, j = 0; i < x.length || j < y.length;) {
+    if (compared && i < x.length && j < y.length && x[i] === y[j]) {
+      out.push(same(x[i++]));
+      j++;
+    } else if (i < x.length && (common[i + 1][j] ?? 0) >= (common[i][j + 1] ?? 0)) out.push({ text: `-${x[i++]}`, kind: "del" });
+    else out.push({ text: `+${y[j++]}`, kind: "add" });
+  }
+  return out.concat(a.slice(a.length - end).map(same));
+}
+
+// The fields of an input, with line breaks as such rather than escaped.
+function fields(input) {
+  const entries = Object.entries(input);
+  if (entries.length === 1 && typeof entries[0][1] === "string") return entries[0][1];
+  return entries.map(([name, value]) => {
+    const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+    return `${name}:${text.includes("\n") ? "\n" : " "}${text}`;
+  }).join("\n");
+}
+
+// What a tool was asked to do: a short subject, and the full input as diff lines
+// for patches and edits, or else as text, which is empty if the subject says it all.
 export function toolInput(input) {
   const o = input && typeof input === "object" ? input : {};
   const path = o.file_path ?? o.path ?? o.filePath;
-  const patch = typeof input === "string" && PATCH_LINE.test(input) ? input : o.patch ?? o.diff;
+  const patch = typeof input === "string" && PATCH_LINE.test(input) ? input : o.patch ?? o.patchText ?? o.diff;
   if (typeof patch === "string") {
-    const files = [...patch.matchAll(/^(?:\*\*\* (?:Add|Update|Delete) File: |\+\+\+ (?:b\/)?)(.+)$/gm)].map((m) => m[1]);
-    return { subject: asText(path ?? files.join(", ")), diff: diffLines(patch) };
+    const diff = diffLines(patch);
+    const files = diff.filter((line) => line.kind === "file")
+      .map((line) => line.text.match(/^(?:\*\*\* (?:Add|Update|Delete) File: |\+\+\+ (?:b\/)?)(.+)$/)?.[1]).filter(Boolean);
+    return { subject: asText(path ?? files.join(", ")), diff };
   }
   const before = o.old_string ?? o.oldString;
   const after = o.new_string ?? o.newString;
   if (typeof before === "string" && typeof after === "string") {
-    const side = (text, sign, kind) => text.split("\n").map((line) => ({ text: sign + line, kind }));
-    return { subject: asText(path), diff: [...side(before, "-", "del"), ...side(after, "+", "add")] };
+    return { subject: asText(path), diff: replacement(before, after) };
   }
-  const subject = o.command ?? o.cmd ?? path ?? o.pattern ?? o.query ?? o.url ?? o.description ?? "";
-  return { subject: asText(Array.isArray(subject) ? subject.join(" ") : subject).split("\n")[0], text: asText(input) };
+  const main = o.command ?? o.cmd ?? path ?? o.pattern ?? o.query ?? o.url ?? o.description ?? "";
+  const subject = asText(Array.isArray(main) ? main.join(" ") : main).split("\n")[0];
+  const text = input === o && !Array.isArray(input) ? fields(input) : asText(input);
+  return { subject, text: text === subject ? "" : text };
 }
 
 export const looksLikeDiff = (text) => /^(diff --git |\*\*\* Begin Patch|@@ )|^--- .*\n\+\+\+ /m.test(text);

@@ -54,7 +54,7 @@ try {
   const box = page.locator(".composer textarea");
   const send = page.locator(".composer .send");
   const queued = page.locator('.input-slot[data-slot="queue"]');
-  const label = (text) => until(async () => (await send.textContent()) === text);
+  const label = (text) => until(async () => (await send.getAttribute("aria-label")) === text && (await send.getAttribute("title")) === `${text} (↵) · ⇧↵ new line`);
   const value = (text) => until(async () => (await box.inputValue()) === text);
   const queuedText = (text) => until(async () => (await queued.count()) === 1 && (await queued.locator(".typed").textContent()) === text);
   const noQueue = () => until(async () => (await queued.count()) === 0);
@@ -71,7 +71,9 @@ try {
   const type = async (text) => { await box.fill(text); await until(() => send.isEnabled()); };
 
   step("Composing");
-  check("an idle agent offers Send", await label("Send"));
+  const asks = async (text) => (await box.getAttribute("placeholder")) === text;
+  check("an idle agent offers Send", await label("Send") && await asks("Send a follow-up…"));
+  check("Stop turn names its key", (await page.locator(".stop-turn").getAttribute("title")) === "Stop turn (Esc)" && (await page.locator(".stop-turn").getAttribute("aria-label")) === "Stop turn");
   const height = () => box.evaluate((n) => n.getBoundingClientRect().height);
   const resting = await height();
   await box.pressSequentially("one");
@@ -83,7 +85,7 @@ try {
   const typed = "one\n  two\n\n-- $(three) ✓";
   check("Shift+Enter inserts a newline", (await box.inputValue()) === typed && (await height()) > resting);
   seed("append", one, [working]);
-  check("a working agent offers Queue", await label("Queue"));
+  check("a working agent offers Queue", await label("Queue") && await asks("Queue a follow-up…"));
   await box.press("Enter");
   check("the message is queued as typed", await queuedText(typed) && (await view(one)).queue.text === typed);
   check("the composer returns to rest", await value("") && (await height()) === resting);
@@ -98,7 +100,7 @@ try {
 
   step("Replace, cancel and edit");
   await type("second thought");
-  check("the button says it replaces", await label("Replace queued"));
+  check("the button says it replaces", await label("Replace queued") && await asks("Replace the queued message…"));
   await send.click();
   check("the second message replaces the first", await queuedText("second thought"));
   await queued.getByRole("button", { name: "Cancel and edit" }).click();
@@ -651,7 +653,7 @@ try {
     started.push(run);
     seed("append", run, [working]);
     const tab = await open(card);
-    await until(async () => (await tab.locator(".composer .send").textContent()) === "Queue");
+    await until(async () => (await tab.locator(".composer .send").getAttribute("aria-label")) === "Queue");
     await lose(tab, run);
     seed("end", run);
     await until(async () => (await tab.locator(".composer textarea").count()) === 0);
@@ -716,7 +718,7 @@ try {
   const composes = async () => (await box.count()) === 1 && (await end.count()) === 1;
   check("gets its composer", await until(composes));
   await page.waitForResponse("**/api/runs");
-  check("keeps it while unlisted", await composes() && !(await page.locator(".conversation .working-for").textContent()).includes("read-only"));
+  check("keeps it while unlisted", await composes() && !(await page.locator(".conversation .working").textContent()).includes("read-only"));
   await page.unroute("**/api/runs");
   check("and once listed", await until(async () => (await page.locator(".rail-item").count()) > 0) && await composes());
 
