@@ -425,12 +425,29 @@ function dropTarget(node, to) {
   });
 }
 
+// Unsent New card text by project slug. Until the browser's store is known, the
+// page holds each edit and each clear, so that a reopened form starts from them.
+let texts = null;
+const unstored = new Map();
+const cardText = (slug) => unstored.get(slug) ?? texts?.cardText(slug) ?? "";
+
+function keepCardText(slug, text) {
+  if (texts) texts.saveCardText(slug, text);
+  else unstored.set(slug, text);
+}
+
+const textsKnown = cardTexts().then((memory) => {
+  texts = memory;
+  for (const [slug, text] of unstored) texts.saveCardText(slug, text);
+  unstored.clear();
+});
+
 function newCard(lane) {
   const input = el("textarea", { id: "card-prompt", rows: "6", placeholder: "Describe the task…", autofocus: "" });
   const error = el("p", { class: "notice", role: "alert" });
   // Any other way out keeps the text.
   const cancel = button("cancel", {}, () => {
-    keep("");
+    keepCardText(lane.slug, "");
     dialog.close();
   });
   const close = closeButton(() => dialog.close());
@@ -441,14 +458,13 @@ function newCard(lane) {
     saving = input.readOnly = cancel.disabled = close.disabled = value;
     create.disabled = value || isBlank(input.value);
   };
-  let texts = null; // where the text is kept, once known
-  let kept = null; // the text to keep, or null while it is as it was found
-  const keep = (text) => {
-    kept = text;
-    texts?.saveCardText(lane.slug, text);
+  const fill = () => {
+    input.value = cardText(lane.slug);
+    setSaving(saving);
   };
+  fill();
   input.addEventListener("input", () => {
-    keep(input.value);
+    keepCardText(lane.slug, input.value);
     setSaving(false);
   });
   const form = el("form", {},
@@ -483,7 +499,7 @@ function newCard(lane) {
       return;
     }
     created = true;
-    keep("");
+    keepCardText(lane.slug, "");
     dialog.close();
     try {
       await refreshBoard();
@@ -493,16 +509,12 @@ function newCard(lane) {
     }
     focusCard(card.id);
   });
-  // Text that cannot be kept yet is not left to a stray click.
+  // Text that cannot be stored yet is not left to a stray click.
   const heldOpen = () => !texts && input.value !== "";
   const dialog = openDialog({ class: "new-card", "aria-labelledby": "new-card-title", heldOpen }, form);
-  cardTexts().then((memory) => {
-    texts = memory;
-    // What was done meanwhile counts, even if the dialog has closed since.
-    if (kept !== null) return keep(kept);
-    input.value = memory.cardText(lane.slug);
-    setSaving(saving);
-  });
+  // Stored text that arrives late fills a field nothing was typed in. One that
+  // was edited already shows what is kept, and is left alone with its caret.
+  if (!texts) textsKnown.then(() => { if (input.value !== cardText(lane.slug)) fill(); });
   // Escape must not discard a draft that is still being saved.
   dialog.addEventListener("keydown", (event) => { if (saving && event.key === "Escape") event.preventDefault(); });
   dialog.addEventListener("cancel", (event) => { if (saving) event.preventDefault(); });
