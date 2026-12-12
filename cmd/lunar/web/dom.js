@@ -24,11 +24,18 @@ export function button(text, attrs, onClick) {
   return node;
 }
 
+// The click count of the last pointer click, or 0 once a key was used since. A
+// click made with the keyboard counts 0 too.
+let clicks = 0;
+addEventListener("click", (event) => { clicks = event.detail; }, true);
+addEventListener("keydown", () => { clicks = 0; }, true);
+
 // Lets a click outside a modal dismiss it as Escape does, through a `cancel`
 // event that its guards can prevent. Both the press and the release have to be
 // outside, so selecting text past the edge keeps it open. `heldOpen` says, at
 // the press, whether such a click is to be ignored.
 export function dismissOutside(dialog, heldOpen = () => false) {
+  const clicked = clicks > 0; // opened by a pointer click, not a key
   let pressed = false;
   let presses = 0; // seen by this dialog
   // The dialog is also the target of clicks on its own padding.
@@ -47,8 +54,9 @@ export function dismissOutside(dialog, heldOpen = () => false) {
   dialog.addEventListener("click", (event) => {
     const dismissed = pressed && outside(event);
     pressed = false;
-    // The rest of a double click that opened the dialog does not close it.
-    if (!dismissed || event.detail > presses) return;
+    // The rest of a double click that opened the dialog does not close it. After
+    // a key opened it, the count may go on from a click that closed another one.
+    if (!dismissed || (clicked && event.detail > presses)) return;
     if (dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
   });
 }

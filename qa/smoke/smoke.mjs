@@ -186,6 +186,30 @@ try {
   check("a double click on “New card” leaves its modal open", await dlg.isVisible());
   await page.mouse.click(5, 5);
   await dlg.waitFor({ state: "detached" });
+  {
+    // Two quick taps on one spot count as a double click, even with a modal
+    // closed and another opened by key between them.
+    const touch = await browser.newContext({ viewport: { width: 1440, height: 900 }, hasTouch: true });
+    const tab = await touch.newPage();
+    tab.on("pageerror", (e) => pageErrors.push(String(e)));
+    await tab.goto(base);
+    const add = (await cell(tab, "Alpha", "Draft")).getByRole("button", { name: "New card" });
+    const modal = tab.locator("dialog.new-card");
+    await tab.waitForLoadState("networkidle");
+    await tab.evaluate(() => {
+      window.taps = [];
+      addEventListener("click", (e) => { if (e.target.matches("dialog")) window.taps.push(e.detail); }, true);
+    });
+    await add.click();
+    await modal.waitFor();
+    await tab.touchscreen.tap(5, 5);
+    await tab.keyboard.press("Enter");
+    await tab.touchscreen.tap(5, 5);
+    await tab.waitForTimeout(100);
+    const taps = await tab.evaluate(() => window.taps.join());
+    check("the second of two quick taps closes a modal reopened by key between them", taps === "1,2" && await modal.count() === 0, `click counts ${taps}`);
+    await touch.close();
+  }
   await card.locator(".card-open").click();
   await detail.waitFor();
   // The details have no padding of their own, so this gives them some.
