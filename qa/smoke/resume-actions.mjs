@@ -131,7 +131,9 @@ try {
   check("Enter on it opens the picker", await picker.waitFor({ timeout: 6000 }).then(() => true, () => false));
   check("with no instructions field", (await picker.locator("textarea").count()) === 0);
   check("and nothing submitted on focus", (await history(single)).total === 1);
-  await page.keyboard.press("Escape");
+  await page.mouse.click(5, 5);
+  check("a click outside closes the picker and returns to its card", await until(async () => (await picker.count()) === 0 && await dialog.isVisible()));
+  check("with focus on the entry it came from", await until(() => entry(only).evaluate((node) => node.contains(document.activeElement))));
   await page.close();
 
   step("On a touch screen");

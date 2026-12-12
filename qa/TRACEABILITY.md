@@ -7,7 +7,7 @@ tests contacts a provider or uses quota.
 | --- | --- |
 | `make test` | Go tests, named `Test…` below. Those of `internal/runs` and `internal/launch` use real tmux panes |
 | `make webtest` | `qa/settings/*.test.mjs` |
-| `make smoke` | the packaged app in a browser: `smoke`, `refresh`, `folders`, `conversation`, `composer`, `decisions`, `launcher` (`.mjs`) |
+| `make smoke` | the packaged app in a browser: `smoke`, `refresh`, `settings`, `folders`, `conversation`, `composer`, `decisions`, `launcher`, `resume-actions` (`.mjs`) |
 | `make integration` | the installed CLIs: `TestE2E…`, `TestIntegration…`, `real.mjs`, and `runtimes.mjs`, which drives them through the packaged app |
 
 `make integration` needs `claude`, `codex` and `opencode` on PATH and fails if
@@ -56,7 +56,7 @@ number of model turns, and the recap after a reload.
 | Case | Tests |
 | --- | --- |
 | L1 | `folders`; `TestPick`, `TestFoldersAndPermissionMode`, `TestLaunchRevalidatesFolder`, `TestDirectoryRemovedBeforeSpawnRunsNothing`. The real macOS dialog is a manual check in smoke/README.md |
-| L2 | `launcher` "Blank launcher and folders", "Selections", "Drafts", "Malformed saved draft", "Unavailable storage"; `launch.test.mjs`, `model.test.mjs` |
+| L2 | `launcher` "Blank launcher and folders", "Selections" (a click outside closes a menu, then the launcher), "Drafts", "Malformed saved draft", "Unavailable storage"; `launch.test.mjs`, `model.test.mjs` |
 | L3 | `TestConcurrentStartsReserveOnce`, `TestCrashAroundSpawn`, `TestLateSpawnCannotOverlapReplacement`, `TestRetryWithSameKeySpawnsNothing`, `TestReusedNamesAndIDsAreNotAdopted`, `TestRespawnedPaneIsNotAdopted`, `TestOneWorkerOneKickoff`; `launcher` "Two Starts of one draft"; `runtimes` "crash before its first observation" |
 | L4 | `TestWorkerAddressesTheProductTracker`; `runtimes` "bdd in the worker finds the product card", "the card has not moved" (Draft, In progress, In review, Done); `smoke` (drag and drop), `refresh` (bdd) |
 | L5 | `TestTrust`, `TestReplacedTrustDialog`, `TestTrustNeverConfirmsAScreenThatChanged`, `TestTrustPrompt` (Claude Code and Codex), `TestCancelKeepsARunWhoseDialogChanged`; `launcher` "Folder trust", "A trust answer that is held"; `runtimes` "launch", "YOLO in a new folder" |
@@ -74,6 +74,14 @@ number of model turns, and the recap after a reload.
 | V3 | `conversation` "Page older events", "Scrolled up while output arrives", "Focus inside a streaming message" |
 | V4 | `composer` "Composing", "A refused or unconfirmed send", "Drafts stay with their run"; `conversation` "End a session" |
 | V5 | `runtimes`, from "Folder and mode" to "end", for each installed CLI |
+
+## Modals
+
+| Case | Tests |
+| --- | --- |
+| A click outside closes a modal as Escape does | `smoke` "Click outside a modal" (card details, padding, drags), "Unsent New card text"; `launcher` "Selections"; `settings` "Click outside"; `composer` "End session", "a click outside the question takes nothing"; `resume-actions` "a click outside closes the picker and returns to its card" |
+| It is ignored while work is under way | `smoke` "no outside click closes it while a card is created"; `launcher` "nor does a click outside"; `settings` "it is ignored while the sign-in panel shows"; `composer` "a click outside does nothing while the session is being ended" |
+| Unsent New card text is kept | `launch.test.mjs` "New card texts …", "unavailable storage keeps New card texts for the page"; `smoke` "Unsent New card text" |
 
 ## With a real provider
 

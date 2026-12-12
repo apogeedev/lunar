@@ -1,5 +1,5 @@
-import { ARROW, icon } from "./dom.js";
-import { initLauncher, openLauncher } from "./launcher.js";
+import { ARROW, dismissOutside, icon } from "./dom.js";
+import { cardTexts, initLauncher, openLauncher } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
 import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun } from "./adapter.js";
@@ -95,8 +95,9 @@ const reachable = (node) => node?.closest(".cells[hidden]")
 
 const focusCard = (id, options) => reachable(cardButton(id))?.focus(options);
 
-// A modal dialog that removes itself once closed.
-function openDialog(attrs, ...children) {
+// A modal dialog that removes itself once closed. A click outside it is ignored
+// while `heldOpen()`.
+function openDialog({ heldOpen, ...attrs }, ...children) {
   // A modal hides the rest of the page from assistive technology, so it carries
   // its own live region for notices that arrive while it is open.
   const toast = el("p", { class: "toast", role: "status" });
@@ -106,6 +107,7 @@ function openDialog(attrs, ...children) {
     // A notice still showing moves to the page, so closing does not cut it off.
     if (toast.textContent) announce(toast.textContent, toast.classList.contains("failed"), toast.classList.contains("quiet"));
   });
+  dismissOutside(dialog, heldOpen);
   document.body.append(dialog);
   dialog.showModal();
   return dialog;
@@ -426,7 +428,11 @@ function dropTarget(node, to) {
 function newCard(lane) {
   const input = el("textarea", { id: "card-prompt", rows: "6", placeholder: "Describe the task…", autofocus: "" });
   const error = el("p", { class: "notice", role: "alert" });
-  const cancel = button("cancel", {}, () => dialog.close());
+  // Any other way out keeps the text.
+  const cancel = button("cancel", {}, () => {
+    keep("");
+    dialog.close();
+  });
   const close = closeButton(() => dialog.close());
   const create = el("button", { type: "submit", class: "primary", disabled: "" }, "create");
   let saving = false;
@@ -435,7 +441,16 @@ function newCard(lane) {
     saving = input.readOnly = cancel.disabled = close.disabled = value;
     create.disabled = value || isBlank(input.value);
   };
-  input.addEventListener("input", () => setSaving(false));
+  let texts = null; // where the text is kept, once known
+  let kept = null; // the text to keep, or null while it is as it was found
+  const keep = (text) => {
+    kept = text;
+    texts?.saveCardText(lane.slug, text);
+  };
+  input.addEventListener("input", () => {
+    keep(input.value);
+    setSaving(false);
+  });
   const form = el("form", {},
     el("div", { class: "dialog-strip" },
       el("h2", { id: "new-card-title" }, "new card"),
@@ -468,6 +483,7 @@ function newCard(lane) {
       return;
     }
     created = true;
+    keep("");
     dialog.close();
     try {
       await refreshBoard();
@@ -477,7 +493,16 @@ function newCard(lane) {
     }
     focusCard(card.id);
   });
-  const dialog = openDialog({ class: "new-card", "aria-labelledby": "new-card-title" }, form);
+  // Text that cannot be kept yet is not left to a stray click.
+  const heldOpen = () => !texts && input.value !== "";
+  const dialog = openDialog({ class: "new-card", "aria-labelledby": "new-card-title", heldOpen }, form);
+  cardTexts().then((memory) => {
+    texts = memory;
+    // What was done meanwhile counts, even if the dialog has closed since.
+    if (kept !== null) return keep(kept);
+    input.value = memory.cardText(lane.slug);
+    setSaving(saving);
+  });
   // Escape must not discard a draft that is still being saved.
   dialog.addEventListener("keydown", (event) => { if (saving && event.key === "Escape") event.preventDefault(); });
   dialog.addEventListener("cancel", (event) => { if (saving) event.preventDefault(); });

@@ -120,6 +120,50 @@ test("unavailable storage keeps values for the page", () => {
   assert.equal(memory.draft("x").text, "");
 });
 
+test("New card texts are kept per project and instance until cleared", () => {
+  const storage = fakeStorage();
+  const memory = createMemory(() => storage, "i");
+  memory.saveCardText("alpha", "for alpha\n  indented");
+  memory.saveCardText("", "for Unassigned");
+  const later = createMemory(() => storage, "i"); // as after a reload
+  assert.equal(later.cardText("alpha"), "for alpha\n  indented");
+  assert.equal(later.cardText(""), "for Unassigned");
+  assert.equal(later.cardText("beta"), "");
+  assert.equal(createMemory(() => storage, "j").cardText("alpha"), "");
+  memory.saveCardText("alpha", "");
+  assert.equal(later.cardText("alpha"), "");
+  assert.equal(later.cardText(""), "for Unassigned");
+  assert.equal(storage.values.size, 1);
+  storage.values.set("lunar.card.i.alpha", '{"text":3}');
+  assert.equal(later.cardText("alpha"), "");
+});
+
+test("New card texts never mix with the prompts of cards", () => {
+  for (const storage of [fakeStorage(), null]) {
+    const memory = createMemory(() => storage, "i");
+    const draft = { text: "prompt", rev: "1", pending: [{ key: "k", rev: "1" }] };
+    memory.saveDraft("same", draft);
+    memory.saveCardText("same", "card text");
+    memory.saveCardText("other", "card text");
+    assert.deepEqual(memory.draft("same"), draft);
+    assert.equal(memory.draft("other").text, "");
+    assert.deepEqual(memory.pending(), ["same"]);
+    memory.saveCardText("same", "");
+    assert.deepEqual(memory.draft("same"), draft);
+    memory.saveDraft("other", null);
+    assert.equal(memory.cardText("other"), "card text");
+  }
+});
+
+test("unavailable storage keeps New card texts for the page", () => {
+  const memory = createMemory(() => { throw new Error("denied"); }, "i");
+  memory.saveCardText("alpha", "kept");
+  assert.equal(memory.cardText("alpha"), "kept");
+  assert.equal(memory.cardText(""), "");
+  memory.saveCardText("alpha", "");
+  assert.equal(memory.cardText("alpha"), "");
+});
+
 const view = (kickoff, state = "ready") => ({ run: { id: "r", state }, kickoff: { state: kickoff } });
 const submitted = (text = "go") => claim(edit({ text: "" }, text, "1"), text, "1", () => "k").draft;
 

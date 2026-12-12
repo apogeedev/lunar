@@ -459,7 +459,11 @@ try {
     await impatient.waitForTimeout(3000);
     check(`${control} in a copy asks before taking it from a tab that is reloading`, questioned
       && (await impatient.locator(".composer textarea").inputValue()) === "" && (await view(one)).queue?.state === "queued");
-    if (questioned) await question.getByRole("button", { name: "Keep waiting" }).click();
+    if (questioned && control === "Escape") {
+      await impatient.mouse.click(5, 5);
+      check("a click outside the question takes nothing", await until(async () => (await question.count()) === 0)
+        && await impatient.locator(".composer textarea").evaluate((node) => node === document.activeElement && node.value === "") && (await view(one)).queue?.state === "queued");
+    } else if (questioned) await question.getByRole("button", { name: "Keep waiting" }).click();
     resume();
     await box.waitFor();
     await page.unroute("**/composer.js", hang);
@@ -615,7 +619,20 @@ try {
   await page.keyboard.press("Escape");
   check("it asks first, and Escape only closes the question", await until(async () => (await dialog.count()) === 0) && (await page.locator(".rail-item").count()) === 2 && (await queued.count()) === 1);
   await end.click();
+  await page.mouse.click(5, 5);
+  check("so does a click outside, which leaves the session running", await until(async () => (await dialog.count()) === 0)
+    && (await view(one)).run.state !== "ended" && (await page.locator(".rail-item").count()) === 2 && (await queued.count()) === 1);
+  check("and returns focus to the button", await end.evaluate((node) => node === document.activeElement));
+  await end.click();
+  const stopping = "**/api/runs/*/end";
+  let letEnd;
+  const ending = new Promise((resolve) => { letEnd = resolve; });
+  await page.route(stopping, async (route) => { await ending; await route.continue(); });
   await dialog.getByRole("button", { name: "End session" }).click();
+  await page.mouse.click(5, 5);
+  await page.waitForTimeout(100);
+  check("a click outside does nothing while the session is being ended", await dialog.isVisible());
+  letEnd();
   check("only this run ends", await until(async () => (await page.locator(".rail-item").count()) === 1 && (await page.locator(".rail-item").textContent()).includes("Second card")));
   check("the view loses its controls", await until(async () => (await page.locator(".conversation :is(textarea, .send, .stop-turn, .end-session, .composer button)").count()) === 0));
   const left = page.locator(".conversation .composer");

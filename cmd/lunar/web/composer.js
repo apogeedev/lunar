@@ -2,7 +2,7 @@
 // message, interrupting a turn and ending the session. Every call names the run,
 // so nothing here can reach a later run of the same card.
 import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from "./adapter.js";
-import { button, el } from "./dom.js";
+import { button, dismissOutside, el } from "./dom.js";
 import {
   accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, isEmpty, maySend,
   reconcile, refused, rejected, turnActive, UNSUPPORTED,
@@ -544,6 +544,7 @@ export function composer(first, { activity, ended }) {
       dialog = null;
       if (!closed && !over) (name === "end-confirm" ? end : input).focus();
     });
+    dismissOutside(dialog);
     document.body.append(dialog);
     dialog.showModal();
   }

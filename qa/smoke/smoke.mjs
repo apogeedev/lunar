@@ -174,6 +174,41 @@ try {
   await detail.waitFor({ state: "detached" });
   check("Escape returns focus to the card", await card.locator(".card-open").evaluate((n) => n === document.activeElement));
 
+  step("Click outside a modal");
+  await card.locator(".card-open").click();
+  await detail.waitFor();
+  await page.mouse.click(5, 5);
+  await detail.waitFor({ state: "detached" });
+  check("an outside click closes the details", true);
+  check("and returns focus to the card", await card.locator(".card-open").evaluate((n) => n === document.activeElement));
+  await alphaDraft.getByRole("button", { name: "New card" }).dblclick();
+  await page.waitForTimeout(100);
+  check("a double click on “New card” leaves its modal open", await dlg.isVisible());
+  await page.mouse.click(5, 5);
+  await dlg.waitFor({ state: "detached" });
+  await card.locator(".card-open").click();
+  await detail.waitFor();
+  // The details have no padding of their own, so this gives them some.
+  await detail.evaluate((n) => { n.style.padding = "20px"; });
+  const box = await detail.boundingBox();
+  await page.mouse.click(box.x + 8, box.y + 8);
+  await page.waitForTimeout(100);
+  check("a click on the padding does not close it", await detail.isVisible());
+  const drag = async (from, to) => {
+    await page.mouse.move(...from);
+    await page.mouse.down();
+    await page.mouse.move(...to, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+  };
+  const within = [box.x + box.width / 2, box.y + box.height / 2];
+  await drag(within, [5, 5]);
+  check("nor does a drag from inside to outside", await detail.isVisible());
+  await drag([5, 5], within);
+  check("nor one from outside to inside", await detail.isVisible());
+  await page.mouse.click(5, 5);
+  await detail.waitFor({ state: "detached" });
+
   step("Drag across lanes to Done");
   const betaDone = await cell(page, "Beta", "Done");
   await card.dragTo(betaDone);
@@ -247,6 +282,141 @@ try {
   if (shots) await page.screenshot({ path: join(shots, "narrow.png"), fullPage: true });
   await page.setViewportSize({ width: 1440, height: 900 });
   if (shots) await page.screenshot({ path: join(shots, "long-title-desktop.png") });
+
+  step("Unsent New card text");
+  {
+    // A page of its own, as the failures below are logged to its console.
+    const tab = await context.newPage();
+    tab.on("pageerror", (e) => pageErrors.push(String(e)));
+    const modal = tab.locator("dialog.new-card");
+    const field = tab.locator("#card-prompt");
+    const create = modal.getByRole("button", { name: "create" });
+    const cancel = modal.getByRole("button", { name: "cancel" });
+    const outside = () => tab.mouse.click(5, 5);
+    const ready = async () => {
+      await tab.locator("section.lane").first().waitFor();
+      await tab.waitForLoadState("networkidle");
+    };
+    const compose = async (name) => {
+      await (await cell(tab, name, "Draft")).getByRole("button", { name: "New card" }).click();
+      await modal.waitFor();
+    };
+    const closed = () => modal.waitFor({ state: "detached" });
+    const shown = () => field.inputValue();
+    const leave = {
+      "an outside click": outside,
+      Escape: () => tab.keyboard.press("Escape"),
+      "×": () => modal.getByRole("button", { name: "Close" }).click(),
+    };
+    await tab.goto(base);
+    await ready();
+    for (const [name, close] of Object.entries(leave)) {
+      await compose("Keep me");
+      await field.fill(`Left by ${name}\n  indented`);
+      await close();
+      await closed();
+      check(`focus returns to “New card” after ${name}`, await (await cell(tab, "Keep me", "Draft")).getByRole("button", { name: "New card" }).evaluate((n) => n === document.activeElement));
+      await compose("Keep me");
+      check(`text left by ${name} is back`, (await shown()) === `Left by ${name}\n  indented` && await create.isEnabled(), await shown());
+      await outside();
+      await closed();
+    }
+    await compose("Unassigned");
+    check("Unassigned has its own text", (await shown()) === "" && await create.isDisabled());
+    await field.fill("For no project");
+    await outside();
+    await closed();
+    await tab.reload();
+    await ready();
+    await compose("Keep me");
+    check("the text survives a reload", (await shown()) === "Left by ×\n  indented" && await create.isEnabled(), await shown());
+
+    let answer;
+    const answered = new Promise((done) => { answer = done; });
+    const refuse = async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      await answered;
+      await route.fulfill({ status: 500, json: { error: "internal" } });
+    };
+    await tab.route("**/api/cards", refuse);
+    await create.click();
+    await outside();
+    await outside();
+    check("an ignored outside click leaves focus in the field", await field.evaluate((n) => n === document.activeElement));
+    await tab.keyboard.press("Escape");
+    await tab.waitForTimeout(100);
+    check("no outside click closes it while a card is created, nor Escape after one", await modal.isVisible() && await create.isDisabled());
+    answer();
+    await modal.getByText("Couldn’t create card. Try again.").waitFor();
+    await outside();
+    await closed();
+    await tab.unroute("**/api/cards", refuse);
+    await compose("Keep me");
+    check("a failed create keeps the text", (await shown()) === "Left by ×\n  indented");
+    await create.click();
+    await closed();
+    await tab.locator(".card", { hasText: "Left by ×" }).waitFor();
+    await compose("Keep me");
+    check("a successful create clears it", (await shown()) === "" && await create.isDisabled());
+    await outside();
+    await closed();
+    await compose("Unassigned");
+    check("and leaves the other project's text", (await shown()) === "For no project");
+    await cancel.click();
+    await closed();
+    await compose("Unassigned");
+    check("cancel discards it", (await shown()) === "");
+    await field.fill("Saved earlier");
+    await outside();
+    await closed();
+
+    // The instance, and with it the saved text, is not known until the settings are read.
+    let release;
+    const hold = async () => {
+      const held = new Promise((done) => { release = done; });
+      await tab.unroute("**/api/settings");
+      await tab.route("**/api/settings", async (route) => { await held; await route.continue(); });
+      await tab.reload();
+      await tab.locator("section.lane").first().waitFor();
+      await compose("Unassigned");
+    };
+    await hold();
+    check("the modal opens before the saved text is known", (await shown()) === "" && await field.isEditable());
+    release();
+    check("which then fills the untouched field", await tab.waitForFunction(() => document.querySelector("#card-prompt").value === "Saved earlier", null, { timeout: 5000 }).then(() => true, () => false) && await create.isEnabled());
+    await hold();
+    await field.fill("Typed first");
+    await outside();
+    await tab.waitForTimeout(100);
+    check("an outside click is ignored while the text cannot be kept", await modal.isVisible());
+    release();
+    await tab.waitForFunction(() => Object.values(localStorage).some((v) => v.includes("Typed first")), null, { timeout: 5000 }).catch(() => {});
+    check("late text does not replace what was typed", (await shown()) === "Typed first");
+    await outside();
+    await closed();
+    await hold();
+    await field.fill("Typed and left");
+    await tab.keyboard.press("Escape");
+    await closed();
+    release();
+    await tab.waitForFunction(() => Object.values(localStorage).some((v) => v.includes("Typed and left")), null, { timeout: 5000 }).catch(() => {});
+    await compose("Unassigned");
+    check("text left by Escape before then is kept too", (await shown()) === "Typed and left");
+    await cancel.click();
+    await closed();
+
+    await tab.unroute("**/api/settings");
+    await tab.addInitScript(() => Object.defineProperty(window, "localStorage", { get() { throw new Error("denied"); } }));
+    await tab.reload();
+    await ready();
+    await compose("Keep me");
+    await field.fill("Held in the page");
+    await outside();
+    await closed();
+    await compose("Keep me");
+    check("without storage the text lasts as long as the page", (await shown()) === "Held in the page" && await create.isEnabled());
+    await tab.close();
+  }
 
   step("Console and page errors");
   check("no uncaught errors or console errors", pageErrors.length === 0, pageErrors.join("; "));

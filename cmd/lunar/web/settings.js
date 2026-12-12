@@ -1,4 +1,4 @@
-import { button, el } from "./dom.js";
+import { button, dismissOutside, el } from "./dom.js";
 import { createFolders } from "./folders.js";
 import { autoOpens, bannerText, classify, introText, needsAttention } from "./runtimes-model.js";
 
@@ -473,6 +473,9 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
       // The board underneath was never touched, so only focus needs restoring.
       (returnTo.isConnected && !returnTo.closest("[hidden]") ? returnTo : opener).focus({ preventScroll: true });
     });
+    // People return from the provider's page with a click, which must not cancel
+    // the sign-in.
+    dismissOutside(dialog, () => loginFor !== null);
     document.body.append(dialog);
     paintBanner();
     dialog.showModal();

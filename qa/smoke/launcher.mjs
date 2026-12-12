@@ -214,6 +214,13 @@ try {
     await trigger.click();
     await prompt.click();
     check("and one into the prompt, which takes focus", await menu.isHidden() && await focused("#launch-prompt"));
+    await trigger.click();
+    await page.mouse.click(5, 5);
+    check("a click outside the launcher closes only an open menu", await menu.isHidden() && await launcher.isVisible() && await focused("#launch-model"));
+    await page.mouse.click(5, 5);
+    check("and the next one the launcher", await until(async () => (await launcher.count()) === 0));
+    check("returning focus to the card", await page.locator(`.card-open[data-id="${draftCard}"]`).evaluate((node) => node === document.activeElement));
+    await launcherFor(draftCard, "Refine");
     await mode.click();
     check("the mode icon does nothing", await launcher.isVisible() && (await page.locator("dialog").count()) === 1);
     const shot = (name) => process.env.SMOKE_SHOTS && page.screenshot({ path: join(process.env.SMOKE_SHOTS, `launcher-${name}.png`) });
@@ -552,6 +559,9 @@ try {
       await until(() => checking);
       await page.keyboard.press("Escape");
       check("Escape does not close a start in progress", await launcher.isVisible() && await launcher.getByRole("button", { name: "Close" }).isDisabled());
+      await page.mouse.click(5, 5);
+      await page.waitForTimeout(100);
+      check("nor does a click outside", await launcher.isVisible());
       if (when === "during the checks") await setMode(next);
       passCheck();
       check(`a change ${when} asks for review`, await until(async () => (await notice()).includes("permission mode has changed")));

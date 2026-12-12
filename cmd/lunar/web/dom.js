@@ -23,3 +23,32 @@ export function button(text, attrs, onClick) {
   node.addEventListener("click", onClick);
   return node;
 }
+
+// Lets a click outside a modal dismiss it as Escape does, through a `cancel`
+// event that its guards can prevent. Both the press and the release have to be
+// outside, so selecting text past the edge keeps it open. `heldOpen` says, at
+// the press, whether such a click is to be ignored.
+export function dismissOutside(dialog, heldOpen = () => false) {
+  let pressed = false;
+  let presses = 0; // seen by this dialog
+  // The dialog is also the target of clicks on its own padding.
+  const outside = (event) => {
+    if (event.target !== dialog) return false;
+    const box = dialog.getBoundingClientRect();
+    return event.clientX < box.left || event.clientX >= box.right || event.clientY < box.top || event.clientY >= box.bottom;
+  };
+  dialog.addEventListener("pointerdown", (event) => {
+    presses++;
+    // An open menu takes the click. It will have closed by the release.
+    pressed = outside(event) && !dialog.querySelector(":popover-open") && !heldOpen();
+  });
+  // Focus stays in the dialog, where its Escape guards see the key.
+  dialog.addEventListener("mousedown", (event) => { if (outside(event)) event.preventDefault(); });
+  dialog.addEventListener("click", (event) => {
+    const dismissed = pressed && outside(event);
+    pressed = false;
+    // The rest of a double click that opened the dialog does not close it.
+    if (!dismissed || event.detail > presses) return;
+    if (dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
+  });
+}

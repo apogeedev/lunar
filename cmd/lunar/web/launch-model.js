@@ -20,12 +20,13 @@ function normalize(saved) {
   return draft;
 }
 
-// Selections and unsent prompts of one Lunar instance. `storage` returns
-// localStorage; it may throw, as may each of its calls. What cannot be stored is
-// kept for as long as the page lives.
+// Selections, unsent prompts and unsent New card texts of one Lunar instance.
+// `storage` returns localStorage; it may throw, as may each of its calls. What
+// cannot be stored is kept for as long as the page lives.
 export function createMemory(storage, instance) {
   const prefsKey = `lunar.launch.${instance}`;
   const draftPrefix = `lunar.draft.${instance}.`;
+  const cardTextPrefix = `lunar.card.${instance}.`;
   const unsaved = new Map(); // key -> value that storage does not hold
 
   function read(key) {
@@ -88,7 +89,11 @@ export function createMemory(storage, instance) {
       .filter((card) => draft(card).pending?.length);
   }
 
-  return { prefs, savePrefs: (value) => write(prefsKey, value), draft, saveDraft, update, pending };
+  // The unsent New card text of a project, by slug. Unassigned has the empty one.
+  const cardText = (project) => string(read(cardTextPrefix + project)?.text);
+  const saveCardText = (project, text) => write(cardTextPrefix + project, text ? { text } : null);
+
+  return { prefs, savePrefs: (value) => write(prefsKey, value), draft, saveDraft, update, pending, cardText, saveCardText };
 }
 
 // A draft's text and what was submitted from it are changed separately, so that

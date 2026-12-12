@@ -15,11 +15,16 @@ Click a lane's header to collapse or expand it. The header shows how many cards
 the lane has, and how many of its agents are working or need input.
 
 Add a card with "New card" in a Draft cell. The prompt is stored as written
-and its first 72 characters make the title. Select a card to open its details,
-with its description and notes shown as Markdown.
+and its first 72 characters make the title. The browser keeps unsent text for
+each project until you create the card or choose "cancel". Select a card to open
+its details, with its description and notes shown as Markdown.
 The archive icon on a Done card takes it off the board and keeps its stored
 record.
 Drag a card to any column of any lane.
+
+Esc, × or a click outside closes any modal. An outside click is ignored while
+something is being created, started or ended, and while Settings shows its
+sign-in panel.
 
 Changes made outside the page, for example with `bdd`, appear without a reload:
 a visible board reads again every 5 seconds, and at once when you return to its
@@ -31,7 +36,7 @@ its details, and one with a live agent offers "Jump to conversation". The first
 two open the "New conversation" modal. Choose a repository there, or add one with
 "Add folder…", the last item of that menu. Below the prompt are the runtime, its
 model and its effort; a runtime that isn't ready is listed with the
-reason. Enter sends and Shift+Enter adds a line. Esc or × closes the modal.
+reason. Enter sends and Shift+Enter adds a line.
 
 The browser remembers each selection as you make it, with a model and effort for
 every runtime, and keeps an unsent prompt for each card until it is delivered.

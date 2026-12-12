@@ -92,6 +92,34 @@ try {
   check("Back returns to the list, focusing Log in", await page.evaluate(() => document.activeElement.textContent) === "Log in");
   await page.close();
 
+  console.log("\nClick outside");
+  page = await open("zeroLoggedIn");
+  await dialog(page).waitFor();
+  await page.mouse.click(5, 5);
+  await settle(page);
+  check("an outside click closes Settings", await dialog(page).count() === 0);
+  check("and focus returns to the opener", (await focused(page)) === "settings-open");
+  for (const [how, leave] of [["Escape", () => page.keyboard.press("Escape")], ["×", () => dialog(page).getByRole("button", { name: "Close" }).click()]]) {
+    await page.getByRole("button", { name: "Settings" }).click();
+    await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+    await page.mouse.click(5, 5);
+    await settle(page);
+    check("it is ignored while the sign-in panel shows", await dialog(page).getByRole("heading", { name: "Log in to Claude Code" }).count() === 1);
+    await page.evaluate(() => window.__runtimes.holdActions());
+    const before = await page.evaluate(() => window.__runtimeCalls?.length ?? 0);
+    await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+    await page.mouse.click(5, 5);
+    await settle(page);
+    const calls = () => page.evaluate((from) => window.__runtimeCalls.slice(from).map((c) => c.kind).join(), before);
+    check("and while a sign-in runs, which goes on", await dialog(page).getByRole("heading", { name: "Log in to Claude Code" }).count() === 1 && (await calls()) === "login", await calls());
+    await leave();
+    await settle(page);
+    check(`${how} still closes it and cancels the sign-in`, await dialog(page).count() === 0 && (await calls()) === "login,cancelLogin", await calls());
+    await page.evaluate(() => window.__runtimes.failActions());
+    await settle(page);
+  }
+  await page.close();
+
   console.log("\nOutdated and failures");
   page = await open("allOutdated");
   await dialog(page).waitFor();

@@ -88,12 +88,19 @@ async function settleDraft(memory, card) {
   }
 }
 
+let remembers;
+const remembered = new Promise((resolve) => { remembers = resolve; });
+
+// Where unsent New card texts are kept, once the sweep has read the instance.
+export const cardTexts = () => remembered;
+
 // Clears delivered prompts even when no launcher or conversation shows them.
 export function initLauncher({ folders }) {
   folderSource = folders;
   const sweep = async () => {
     try {
       const memory = memoryOf(await instanceOf());
+      remembers(memory);
       await Promise.all(memory.pending().map((card) => settleDraft(memory, card)));
     } catch (error) {
       console.warn(error);
