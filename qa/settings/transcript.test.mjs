@@ -197,12 +197,42 @@ test("a long repetitive edit takes little time", () => {
   const repeated = "    pass\n".repeat(10000);
   const start = performance.now();
   assert.deepEqual(count(`a\n${repeated}a\n`, `b\n${repeated}b\n`), { added: 2, removed: 2 });
-  // Past the search limit the counts may not be minimal, but they add up.
   const mixed = (seed) => Array.from({ length: 10000 }, (_, i) => `${(i * i * seed + (i >> 3)) % 7}\n`).join("");
   const { added, removed } = count(mixed(3), mixed(5));
   assert.ok(added === removed && added < 10000);
   // Generous for a slow machine; comparing every equal pair takes far longer.
   assert.ok(performance.now() - start < 2000);
+});
+
+test("an edit that moves many lines keeps the longer part, in either direction", () => {
+  const lines = (name, n) => Array.from({ length: n }, (_, i) => `${name} ${i}\n`).join("");
+  const [moved, kept] = [lines("moved", 1001), lines("kept", 2000)];
+  for (const [old_string, new_string] of [[moved + kept, kept + moved], [kept + moved, moved + kept]]) {
+    const { diff } = toolInput({ file_path: "f", old_string, new_string });
+    assert.deepEqual(countChanges(diff), { added: 1001, removed: 1001 });
+    assert.equal(diff.filter((l) => !l.kind).map((l) => `${l.text.slice(1)}\n`).join(""), kept);
+  }
+});
+
+test("an edit shows as few changes as there can be", () => {
+  let seed = 1;
+  const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  const lines = (kinds) => Array.from({ length: random(80) }, () => String(random(kinds)));
+  for (let round = 0; round < 300; round++) {
+    const kinds = 1 + random(12);
+    const [a, b] = [lines(kinds), lines(kinds)];
+    let shared = Array(b.length + 1).fill(0);
+    for (const line of a) {
+      const next = [0];
+      b.forEach((other, j) => next.push(line === other ? shared[j] + 1 : Math.max(shared[j + 1], next[j])));
+      shared = next;
+    }
+    const text = (side) => side.map((line) => `${line}\n`).join("");
+    const { diff } = toolInput({ file_path: "f", old_string: text(a), new_string: text(b) });
+    const side = (without) => diff.filter((l) => l.kind !== without).map((l) => l.text.slice(1));
+    assert.deepEqual([side("add"), side("del")], [a, b]);
+    assert.deepEqual(countChanges(diff), { added: b.length - shared.at(-1), removed: a.length - shared.at(-1) });
+  }
 });
 
 test("the subject of an edit does not need its diff", () => {

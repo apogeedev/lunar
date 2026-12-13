@@ -186,61 +186,80 @@ export const countChanges = (diff) => ({
   removed: diff.filter((line) => line.kind === "del").length,
 });
 
-// How many changes one search for shared lines goes through before it settles for
-// the furthest it got and goes on from there, so that no edit takes long.
-const SEARCH = 1000;
+// The length of the longest run of lines that a shares, in order, with the first
+// j of b, for every j. One bit per line of b holds whether the length stays the
+// same there, so that a step handles 32 lines at once (Hyyrö's bit-parallel
+// method) and the cost does not depend on what the lines are.
+function sharedLengths(a, b) {
+  const words = Math.ceil(b.length / 32);
+  const places = new Map(); // where each line is in b
+  b.forEach((line, j) => places.has(line) ? places.get(line).push(j) : places.set(line, [j]));
+  const mark = (mask, at) => { for (const j of at) mask[j >> 5] |= 1 << (j & 31); };
+  const masks = new Map(); // of the lines that b repeats so often that it pays to keep them
+  const scratch = new Uint32Array(words);
+  const same = new Uint32Array(words).fill(0xffffffff);
+  for (const line of a) {
+    const at = places.get(line);
+    if (!at) continue;
+    let mask = masks.get(line);
+    if (!mask) {
+      mask = at.length > words ? new Uint32Array(words) : scratch;
+      mark(mask, at);
+      if (mask !== scratch) masks.set(line, mask);
+    }
+    let carry = 0;
+    for (let w = at[0] >> 5; w < words; w++) {
+      const matched = (same[w] & mask[w]) >>> 0;
+      const sum = same[w] + matched + carry;
+      carry = sum > 0xffffffff ? 1 : 0;
+      same[w] = sum | (same[w] & ~mask[w]);
+    }
+    if (mask === scratch) for (const j of at) scratch[j >> 5] = 0;
+  }
+  const lengths = new Int32Array(b.length + 1);
+  for (let j = 0; j < b.length; j++) lengths[j + 1] = lengths[j] + (same[j >> 5] >>> (j & 31) & 1 ? 0 : 1);
+  return lengths;
+}
 
-// The lines two texts share in order, as pairs of their indexes: the longest such
-// run, unless a stretch of them differs in more than SEARCH lines. This is Myers'
-// greedy diff, whose cost follows the number of changes, not of equal lines.
+// The lines two texts share in order, as pairs of their indexes: always the
+// longest such run, found by halving a and splitting b where the halves share
+// the most (Hirschberg's method).
 function sharedLines(a, b) {
-  // A line only one side has is a change wherever it is, so it is left out.
+  // Numbers compare faster than lines. A line only one side has is a change
+  // wherever it is, so it is left out.
+  const ids = new Map();
+  const number = (line) => ids.get(line) ?? (ids.set(line, ids.size), ids.size - 1);
+  const [an, bn] = [a.map(number), b.map(number)];
   const common = (lines, other) => {
     const known = new Set(other);
     return lines.map((_, i) => i).filter((i) => known.has(lines[i]));
   };
-  const [as, bs] = [common(a, b), common(b, a)];
+  const [as, bs] = [common(an, bn), common(bn, an)];
+  const [from, to] = [Int32Array.from(as, (i) => an[i]), Int32Array.from(bs, (j) => bn[j])];
   const pairs = [];
-  let [i, j] = [0, 0];
-  while (i < as.length && j < bs.length) {
-    const [width, height] = [as.length - i, bs.length - j];
-    // trace[d][k + d] is how far into a the best path of d changes gets that is k
-    // further into a than into b, or -1 if there is none.
-    const trace = [];
-    const step = (d, k) => {
-      if (!d) return 0;
-      const before = trace[d - 1];
-      const skipA = before[k + d - 2] ?? -1; // from k - 1
-      const skipB = before[k + d] ?? -1; // from k + 1
-      return Math.max(skipA >= 0 && skipA < width ? skipA + 1 : -1, skipB >= 0 && skipB - k <= height ? skipB : -1);
-    };
-    let end = null; // the furthest point of the last round, as { d, k, x }
-    for (let d = 0; d <= SEARCH && !(end?.x === width && end.x - end.k === height); d++) {
-      const reach = new Int32Array(2 * d + 1).fill(-1);
-      end = null;
-      for (let k = -d; k <= d; k += 2) {
-        let x = step(d, k);
-        if (x < 0) continue;
-        while (x < width && x - k < height && a[as[i + x]] === b[bs[j + x - k]]) x++;
-        reach[k + d] = x;
-        if (!end || 2 * x - k > 2 * end.x - end.k) end = { d, k, x };
+  const find = (i, iEnd, j, jEnd) => {
+    while (i < iEnd && j < jEnd && from[i] === to[j]) pairs.push([as[i++], bs[j++]]);
+    let tail = 0;
+    while (i < iEnd - tail && j < jEnd - tail && from[iEnd - tail - 1] === to[jEnd - tail - 1]) tail++;
+    [iEnd, jEnd] = [iEnd - tail, jEnd - tail];
+    if (iEnd - i === 1) {
+      const at = to.subarray(j, jEnd).indexOf(from[i]);
+      if (at >= 0) pairs.push([as[i], bs[j + at]]);
+    } else if (i < iEnd && j < jEnd) {
+      const middle = (i + iEnd) >> 1;
+      const right = to.subarray(j, jEnd);
+      const head = sharedLengths(from.subarray(i, middle), right);
+      const rest = sharedLengths(from.slice(middle, iEnd).reverse(), right.slice().reverse());
+      let split = 0;
+      for (let k = 1; k < head.length; k++) {
+        if (head[k] + rest[right.length - k] > head[split] + rest[right.length - split]) split = k;
       }
-      trace.push(reach);
+      find(i, middle, j, j + split);
+      find(middle, iEnd, j + split, jEnd);
     }
-    const found = [];
-    for (let { d, k, x } = end; d >= 0; d--) {
-      const start = step(d, k);
-      while (x > start) found.push([as[i + --x], bs[j + x - k]]);
-      // Back along the change that led here.
-      if (d) {
-        const skippedA = trace[d - 1][k + d - 2] === start - 1 && start > 0;
-        x = skippedA ? start - 1 : start;
-        k += skippedA ? -1 : 1;
-      }
-    }
-    for (const pair of found.reverse()) pairs.push(pair);
-    [i, j] = [i + end.x, j + end.x - end.k];
-  }
+    for (let k = 0; k < tail; k++) pairs.push([as[iEnd + k], bs[jEnd + k]]);
+  };
+  find(0, from.length, 0, to.length);
   return pairs;
 }
 

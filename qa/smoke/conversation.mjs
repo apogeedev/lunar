@@ -356,6 +356,12 @@ try {
   await rows.last().locator("summary").click();
   check("opened, it counts only what changed", (await rows.last().locator(".change-bar").textContent()) === "long.py +2 −2");
   await rows.last().locator("summary").click();
+  const lines = (name, n) => Array.from({ length: n }, (_, i) => `${name} ${i}\n`).join("");
+  seed("append", g, [call("moved", "Edit", { file_path: "moved.py", old_string: lines("moved", 1001) + lines("kept", 2000), new_string: lines("kept", 2000) + lines("moved", 1001) }), result("moved", "ok")]);
+  await until(async () => (await rows.count()) === 9);
+  await rows.last().locator("summary").click();
+  check("one that moves many lines keeps the rest as context", (await rows.last().locator(".change-bar").textContent()) === "moved.py +1001 −1001");
+  await rows.last().locator("summary").click();
 
   step("A call merged out of its group");
   seed("append", g, [say("apart", "Two more"), call("m1", "Bash", { command: "twin" }), call("m2", "Bash", { command: "twin" })]);
