@@ -91,7 +91,8 @@ try {
   // The Overview journey is about the board; a healthy runtime snapshot keeps
   // Settings from opening over it. Settings has its own checks (settings.mjs).
   const ready = { install: { state: "installed" }, version: { state: "supported", floor: "0" }, auth: { state: "signed_in" }, models: { state: "not_probed" } };
-  await context.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [{ id: "claude", name: "Claude Code", ...ready }] } }));
+  const healthy = (target) => target.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [{ id: "claude", name: "Claude Code", ...ready }] } }));
+  await healthy(context);
   const page = await context.newPage();
   const pageErrors = [];
   page.on("pageerror", (e) => pageErrors.push(String(e)));
@@ -187,9 +188,31 @@ try {
   await page.mouse.click(5, 5);
   await dlg.waitFor({ state: "detached" });
   {
+    // Card details open after a read, so the rest of the double click can land
+    // outside them.
+    await page.evaluate(() => {
+      window.clicks = [];
+      addEventListener("click", (e) => window.clicks.push(`${e.target.matches("dialog") ? "dialog" : "page"} ${e.detail}`), true);
+    });
+    const at = await card.boundingBox();
+    // The modal is narrowed so that it does not cover the card.
+    const narrow = await page.addStyleTag({ content: "dialog.card-detail { width: 300px; }" });
+    await page.mouse.click(at.x + 4, at.y + at.height / 2);
+    await detail.waitFor();
+    await page.mouse.down({ clickCount: 2 });
+    await page.mouse.up({ clickCount: 2 });
+    await page.waitForTimeout(100);
+    const clicks = await page.evaluate(() => window.clicks.join());
+    check("nor does a double click on a card close its details", clicks === "page 1,dialog 2" && await detail.isVisible(), clicks);
+    await page.mouse.click(5, 5);
+    await detail.waitFor({ state: "detached" });
+    await narrow.evaluate((n) => n.remove());
+  }
+  {
     // Two quick taps on one spot count as a double click, even with a modal
     // closed and another opened by key between them.
     const touch = await browser.newContext({ viewport: { width: 1440, height: 900 }, hasTouch: true });
+    await healthy(touch);
     const tab = await touch.newPage();
     tab.on("pageerror", (e) => pageErrors.push(String(e)));
     await tab.goto(base);

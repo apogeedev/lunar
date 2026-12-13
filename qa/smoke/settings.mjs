@@ -120,6 +120,28 @@ try {
   }
   await page.close();
 
+  {
+    // Two quick taps on one spot count as a double click, but the first did not
+    // open Settings.
+    const touch = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: true });
+    const tab = await touch.newPage();
+    tab.on("pageerror", (e) => errors.push(String(e)));
+    await tab.goto(`${base}/?runtimes=noneInstalled&hold`);
+    await tab.locator("#board .matrix").waitFor();
+    await tab.evaluate(() => {
+      window.taps = [];
+      addEventListener("click", (e) => window.taps.push(`${e.target.matches("dialog") ? "dialog" : "page"} ${e.detail}`), true);
+    });
+    await tab.touchscreen.tap(5, 5);
+    await tab.evaluate(() => window.__runtimes.release());
+    await dialog(tab).waitFor();
+    await tab.touchscreen.tap(5, 5);
+    await settle(tab);
+    const taps = await tab.evaluate(() => window.taps.join());
+    check("a quick second tap closes Settings that opened by itself", taps === "page 1,dialog 2" && await dialog(tab).count() === 0, taps);
+    await touch.close();
+  }
+
   console.log("\nOutdated and failures");
   page = await open("allOutdated");
   await dialog(page).waitFor();

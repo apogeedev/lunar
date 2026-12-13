@@ -5,7 +5,7 @@ import { decideTrust, loadCard, loadCardRun, loadEvents, loadInteraction, loadLa
 import { composer } from "./composer.js";
 import { HEADINGS, confirmedAnswers, resolvedHeading, unconfirmed } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
-import { ARROW, icon } from "./dom.js";
+import { ARROW, clickSequence, icon } from "./dom.js";
 import { UNSUPPORTED } from "./followup.js";
 import { blocks, diffLines, elapsed, looksLikeDiff, markdown, shortDate, toolInput, transcript } from "./transcript.js";
 
@@ -525,6 +525,7 @@ function launchBanner(card, shownRun, changed, pinned) {
   // out. It is never repeated here: each one sent is a click on the prompt shown.
   async function decide(run, request, decision) {
     if (deciding?.request === request) return;
+    const opener = clickSequence();
     const mine = deciding = { request };
     notice = "";
     paint(last);
@@ -543,7 +544,7 @@ function launchBanner(card, shownRun, changed, pinned) {
     changed();
     paint(view ?? last);
     // A cancelled launch goes back to the launcher, with the prompt kept.
-    if (view && decision === "cancel") startAgain(card);
+    if (view && decision === "cancel") startAgain(card, opener);
     else watch();
   }
 

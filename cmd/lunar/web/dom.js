@@ -24,20 +24,29 @@ export function button(text, attrs, onClick) {
   return node;
 }
 
-// The click count of the last pointer click, or 0 once a key was used since. A
-// click made with the keyboard counts 0 too.
-let clicks = 0;
-addEventListener("click", (event) => { clicks = event.detail; }, true);
-addEventListener("keydown", () => { clicks = 0; }, true);
+// Pointer clicks the browser counts as one double click share a sequence. A click
+// made with the keyboard has none.
+let sequence = null;
+let current = null; // the last click or dialog close, and the sequence behind it
+const closers = new WeakMap(); // by dialog, the sequence that closed it
+addEventListener("click", (event) => {
+  if (event.detail === 0) sequence = null;
+  else if (event.detail === 1 || !sequence) sequence = {};
+  current = { event, sequence };
+}, true);
+addEventListener("close", (event) => { current = { event, sequence: closers.get(event.target) ?? null }; }, true);
+
+// The pointer clicks being handled right now, directly or through the close of a
+// dialog, or null. What opens a dialog after waiting has to ask before it waits.
+export const clickSequence = () => current && current.event.eventPhase !== Event.NONE ? current.sequence : null;
 
 // Lets a click outside a modal dismiss it as Escape does, through a `cancel`
 // event that its guards can prevent. Both the press and the release have to be
 // outside, so selecting text past the edge keeps it open. `heldOpen` says, at
-// the press, whether such a click is to be ignored.
-export function dismissOutside(dialog, heldOpen = () => false) {
-  const clicked = clicks > 0; // opened by a pointer click, not a key
+// the press, whether such a click is to be ignored. `opener` is the
+// clickSequence() that opened the dialog: the rest of it does not close it.
+export function dismissOutside(dialog, { heldOpen = () => false, opener = clickSequence() } = {}) {
   let pressed = false;
-  let presses = 0; // seen by this dialog
   // The dialog is also the target of clicks on its own padding.
   const outside = (event) => {
     if (event.target !== dialog) return false;
@@ -45,7 +54,6 @@ export function dismissOutside(dialog, heldOpen = () => false) {
     return event.clientX < box.left || event.clientX >= box.right || event.clientY < box.top || event.clientY >= box.bottom;
   };
   dialog.addEventListener("pointerdown", (event) => {
-    presses++;
     // An open menu takes the click. It will have closed by the release.
     pressed = outside(event) && !dialog.querySelector(":popover-open") && !heldOpen();
   });
@@ -54,9 +62,9 @@ export function dismissOutside(dialog, heldOpen = () => false) {
   dialog.addEventListener("click", (event) => {
     const dismissed = pressed && outside(event);
     pressed = false;
-    // The rest of a double click that opened the dialog does not close it. After
-    // a key opened it, the count may go on from a click that closed another one.
-    if (!dismissed || (clicked && event.detail > presses)) return;
-    if (dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
+    if (dismissed && !(opener && opener === sequence)
+      && dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
+    // Closed by this click, here or by a button. The close event comes later.
+    if (!dialog.open) closers.set(dialog, sequence);
   });
 }

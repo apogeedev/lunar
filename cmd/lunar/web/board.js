@@ -1,4 +1,4 @@
-import { ARROW, dismissOutside, icon } from "./dom.js";
+import { ARROW, clickSequence, dismissOutside, icon } from "./dom.js";
 import { cardTexts, initLauncher, openLauncher } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
@@ -96,8 +96,8 @@ const reachable = (node) => node?.closest(".cells[hidden]")
 const focusCard = (id, options) => reachable(cardButton(id))?.focus(options);
 
 // A modal dialog that removes itself once closed. A click outside it is ignored
-// while `heldOpen()`.
-function openDialog({ heldOpen, ...attrs }, ...children) {
+// while `heldOpen()`. `opener` is the click that opened it, if that was earlier.
+function openDialog({ heldOpen, opener, ...attrs }, ...children) {
   // A modal hides the rest of the page from assistive technology, so it carries
   // its own live region for notices that arrive while it is open.
   const toast = el("p", { class: "toast", role: "status" });
@@ -107,7 +107,7 @@ function openDialog({ heldOpen, ...attrs }, ...children) {
     // A notice still showing moves to the page, so closing does not cut it off.
     if (toast.textContent) announce(toast.textContent, toast.classList.contains("failed"), toast.classList.contains("quiet"));
   });
-  dismissOutside(dialog, heldOpen);
+  dismissOutside(dialog, { heldOpen, opener });
   document.body.append(dialog);
   dialog.showModal();
   return dialog;
@@ -197,6 +197,7 @@ let leaveCard = () => {};
 async function showCard(id, { focusRun } = {}) {
   if (openingCard || document.querySelector("dialog")) return;
   openingCard = true;
+  const opener = clickSequence();
   const move = moves;
   const from = location.href;
   let card, failure, run, runs;
@@ -276,7 +277,7 @@ async function showCard(id, { focusRun } = {}) {
         conversations.node,
       ]
     : [title];
-  dialog = openDialog({ class: "card-detail", "aria-labelledby": "card-title" },
+  dialog = openDialog({ class: "card-detail", "aria-labelledby": "card-title", opener },
     strip,
     el("div", { class: "dialog-body", tabindex: "0" }, ...body),
   );
@@ -307,11 +308,11 @@ let moving = false;
 // The runtime source Settings reads, which the launcher shares.
 let runtimeSource = liveRuntimes;
 
-function launch(card) {
+function launch(card, opener = clickSequence()) {
   openLauncher({
     card,
     runtimes: runtimeSource,
-    openDialog,
+    openDialog: (attrs, ...children) => openDialog({ opener, ...attrs }, ...children),
     onStarted: (run) => {
       openConversation(card.id, run);
       refreshRuns();
@@ -342,7 +343,7 @@ function continueWithAnother(card, source, from) {
 }
 
 // The launcher for a card named only by its ID.
-async function launchCard(id) {
+async function launchCard(id, opener = clickSequence()) {
   let card;
   try {
     card = await loadCard(id);
@@ -350,7 +351,7 @@ async function launchCard(id) {
     console.error(error);
     return announce("Couldn’t open card. Try again.", true);
   }
-  if (!document.querySelector("dialog")) launch(card);
+  if (!document.querySelector("dialog")) launch(card, opener);
 }
 
 // Renders the board after a successful move, focusing and announcing the card.

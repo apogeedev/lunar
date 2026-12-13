@@ -134,6 +134,10 @@ try {
   await page.mouse.click(5, 5);
   check("a click outside closes the picker and returns to its card", await until(async () => (await picker.count()) === 0 && await dialog.isVisible()));
   check("with focus on the entry it came from", await until(() => entry(only).evaluate((node) => node.contains(document.activeElement))));
+  await page.mouse.down({ clickCount: 2 });
+  await page.mouse.up({ clickCount: 2 });
+  await page.waitForTimeout(100);
+  check("where the rest of a double click leaves the card open", await dialog.isVisible());
   await page.close();
 
   step("On a touch screen");

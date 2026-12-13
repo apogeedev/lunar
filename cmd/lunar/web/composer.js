@@ -2,7 +2,7 @@
 // message, interrupting a turn and ending the session. Every call names the run,
 // so nothing here can reach a later run of the same card.
 import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from "./adapter.js";
-import { button, dismissOutside, el } from "./dom.js";
+import { button, clickSequence, dismissOutside, el } from "./dom.js";
 import {
   accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, isEmpty, maySend,
   reconcile, refused, rejected, turnActive, UNSUPPORTED,
@@ -467,6 +467,7 @@ export function composer(first, { activity, ended }) {
   // Asks again for a held withdrawal. A tab that is reloading looks the same as
   // one that has gone, so no wait can tell them apart: only the user can.
   async function recover(cancel) {
+    const opener = clickSequence();
     say("");
     if (await ownedElsewhere(cancel.op)) {
       say(OWNED);
@@ -480,7 +481,7 @@ export function composer(first, { activity, ended }) {
     });
     ask("take-confirm", "Take the text back here?",
       [el("p", {}, "Do this only if the tab where you cancelled is closed, or is this one. If that tab is still open or reloading, keep waiting: the text returns there.")],
-      [keep, take]);
+      [keep, take], opener);
   }
 
   // An ended run still answers for a withdrawal made while it was live, and
@@ -535,7 +536,7 @@ export function composer(first, { activity, ended }) {
   }
 
   // Asks before something that cannot be undone.
-  function ask(name, title, body, actions) {
+  function ask(name, title, body, actions, opener = clickSequence()) {
     dialog = el("dialog", { class: `confirm ${name}`, "aria-labelledby": `${name}-title` },
       el("h2", { id: `${name}-title` }, title), ...body,
       el("div", { class: "actions" }, ...actions));
@@ -544,7 +545,7 @@ export function composer(first, { activity, ended }) {
       dialog = null;
       if (!closed && !over) (name === "end-confirm" ? end : input).focus();
     });
-    dismissOutside(dialog);
+    dismissOutside(dialog, { opener });
     document.body.append(dialog);
     dialog.showModal();
   }

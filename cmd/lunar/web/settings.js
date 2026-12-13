@@ -475,7 +475,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     });
     // People return from the provider's page with a click, which must not cancel
     // the sign-in.
-    dismissOutside(dialog, () => loginFor !== null);
+    dismissOutside(dialog, { heldOpen: () => loginFor !== null });
     document.body.append(dialog);
     paintBanner();
     dialog.showModal();
