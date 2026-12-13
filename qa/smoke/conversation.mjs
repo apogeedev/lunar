@@ -446,6 +446,83 @@ try {
   const moved = (await offset()) - before;
   check("the row below it stays put", Math.abs(moved) < 2, `moved ${moved}px`);
 
+  step("The space above the composer");
+  const seventh = (await api("/api/cards", { project, prompt: "Seventh card" })).id;
+  const h = seed("start", seventh);
+  started.push(h);
+  seed("append", h, Array.from({ length: 30 }, (_, i) => say(`h${i}`, `Spaced ${i}`)));
+  // A seeded run's first message is never sent, and would sit above the box.
+  await page.route("**/interaction", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    if (json.kickoff) json.kickoff.state = "delivered";
+    await route.fulfill({ response, json });
+  });
+  await rail.filter({ hasText: "Seventh card" }).click();
+  await shows("Spaced 29");
+  await until(async () => (await view.locator(".input-slot:visible").count()) === 0);
+  const line = view.locator(".working");
+  const bottom = (locator) => locator.evaluate((n) => n.getBoundingClientRect().bottom);
+  const toBox = async (locator) => (await view.locator(".composer-row").evaluate((n) => n.getBoundingClientRect().top)) - (await bottom(locator));
+  const within = (n, low, high) => n >= low && n <= high;
+  const shot = async (name) => { if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), `${name}.png`) }); };
+  // Runs a measurement at both widths, at the end of the transcript.
+  const atWidths = async (name, measure) => {
+    const found = [];
+    for (const width of [640, 1280]) {
+      await page.setViewportSize({ width, height: 720 });
+      await until(async () => (await gap()) < 2);
+      found.push(await measure());
+      await shot(`spacing-${name}-${width}`);
+    }
+    return found;
+  };
+  const lastMessage = view.locator(".turns > article").last();
+  const idle = await atWidths("idle", () => toBox(lastMessage));
+  check("idle, the last message is just above the composer", idle.every((n) => within(n, 20, 36)), idle.join());
+
+  // The furthest from the end any painted frame leaves the reader.
+  await reading.evaluate((n) => {
+    window.furthest = 0;
+    const look = () => { window.furthest = Math.max(window.furthest, n.scrollHeight - n.scrollTop - n.clientHeight); requestAnimationFrame(look); };
+    requestAnimationFrame(look);
+  });
+  seed("append", h, [["status", { state: "working" }]]);
+  check("a turn that starts shows its line", await until(() => line.isVisible()));
+  await page.waitForTimeout(100);
+  check("and a reader at the end stays there", (await gap()) < 2 && (await page.evaluate(() => window.furthest)) < 2, `${await page.evaluate(() => window.furthest)}px away`);
+  const busy = await atWidths("working", () => toBox(line));
+  check("the line is close to the composer", busy.every((n) => within(n, 8, 20)), busy.join());
+  await page.evaluate(() => { window.furthest = 0; });
+  seed("append", h, [["status", { state: "idle" }]]);
+  check("a turn that stops takes its line away", await until(() => line.isHidden()));
+  await page.waitForTimeout(100);
+  check("and the reader is still at the end", (await gap()) < 2 && (await page.evaluate(() => window.furthest)) < 2, `${await page.evaluate(() => window.furthest)}px away`);
+
+  await reading.evaluate((n) => { n.scrollTop -= 200; });
+  await until(() => view.getByRole("button", { name: "Jump to latest" }).isVisible());
+  const read = view.getByText("Spaced 20", { exact: true });
+  const readAt = await bottom(read);
+  seed("append", h, [["status", { state: "working" }]]);
+  await until(() => line.evaluate((n) => n.checkVisibility()));
+  const startedAt = await bottom(read);
+  seed("append", h, [["status", { state: "idle" }]]);
+  await until(() => line.evaluate((n) => !n.checkVisibility()));
+  check("neither moves a reader further up", startedAt === readAt && (await bottom(read)) === readAt, `${readAt}, ${startedAt}, ${await bottom(read)}`);
+
+  await view.getByRole("button", { name: "Jump to latest" }).click();
+  seed("append", h, [["request", { id: "hq", type: "question", questions: [{ question: "Which way?", options: [{ label: "Left" }, { label: "Right" }] }] }]]);
+  const decision = view.locator(".decision");
+  await decision.getByText("Which way?").waitFor();
+  const pending = await atWidths("pending", async () => [await toBox(decision), await decision.evaluate((n) => n.getBoundingClientRect().top - n.closest(".reading").getBoundingClientRect().top)]);
+  check("a pending request is in full view, clear of the composer", pending.every(([space, top]) => space >= 8 && top >= 0), pending.join(" "));
+
+  seed("end", h);
+  await shows("Transcript is read-only");
+  const over = await atWidths("ended", async () => (await bottom(reading)) - (await bottom(line)));
+  check("an ended run keeps some space below its last line", over.every((n) => within(n, 16, 24)), over.join());
+  await page.unroute("**/interaction");
+
   step("Lunar's runs cannot be read");
   seed("append", e, [["status", { state: "working" }]]);
   await page.getByRole("link", { name: "Overview" }).click();

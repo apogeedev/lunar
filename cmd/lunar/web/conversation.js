@@ -802,8 +802,8 @@ function conversation(card, pinned, run) {
   const inherited = el("div", { class: "inherited" });
   const opening = el("p", { class: "divider opening", "data-anchor": "", hidden: "" });
   const boundary = el("p", { class: "divider boundary", "data-anchor": "", hidden: "" });
-  // The last line. It keeps its height while empty, so nothing moves as turns
-  // start and stop.
+  // The last line. It takes no space while empty, so tick() keeps a reader at
+  // the end there as turns start and stop.
   const working = el("p", { class: "working" }, dot(), el("span"));
   const scroller = el("div", { class: "reading", tabindex: "0", role: "region", "aria-label": "Transcript" },
     inherited, boundary, opening, earlier, empty, list, working);
@@ -1115,7 +1115,8 @@ function conversation(card, pinned, run) {
     working.classList.toggle("busy", busy);
     setText(working.lastChild, ended ? "Session ended · Transcript is read-only"
       : busy ? `Working${time}${run.stalled ? " · the runtime reports no progress" : ""}` : "");
-    // Only if it wrapped: every second would fight a reader who opened a call.
+    // Only if it came, went or wrapped: every second would fight a reader who
+    // opened a call.
     if (follow && working.getBoundingClientRect().height !== height) toEnd();
   }
   const clock = setInterval(tick, 1000);

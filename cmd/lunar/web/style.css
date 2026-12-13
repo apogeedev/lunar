@@ -676,7 +676,9 @@ button.pill { padding: 1px 8px; color: var(--work); }
 
 .conversation .transcript { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
 /* Positioned, so that its visually hidden text scrolls with it. */
-.conversation .reading { position: relative; flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; padding: 22px max(24px, calc((100% - 732px) / 2)) 60px; }
+.conversation .reading { position: relative; flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; padding: 22px max(24px, calc((100% - 732px) / 2)) 8px; }
+/* No composer box follows an ended run. */
+.conversation.ended .reading { padding-bottom: 20px; }
 .conversation .reading :is(summary, pre, a, button):focus-visible, .conversation .reading:focus-visible { outline: 2px solid var(--work); outline-offset: -2px; }
 .conversation .earlier:not([hidden]) { display: block; margin: 0 auto 12px; }
 .empty { color: var(--muted); }
@@ -758,6 +760,8 @@ button.pill { padding: 1px 8px; color: var(--work); }
 .waiting { color: var(--review); }
 
 .conversation .working { display: flex; align-items: center; gap: 8px; min-height: 17px; color: var(--muted); font: 11.5px/17px ui-monospace, SFMono-Regular, Menlo, monospace; }
+/* The text, not the dot before it, which is always empty. */
+.conversation .working:has(> span:last-child:empty) { display: none; }
 .conversation .working:not(.busy) .dot { display: none; }
 .conversation .working .dot, .conversation .mark .dot { background: var(--work); box-shadow: 0 0 0 2px rgb(82 116 92 / 0.2); }
 @media (prefers-reduced-motion: no-preference) {
