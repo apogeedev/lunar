@@ -370,6 +370,29 @@ try {
   seed("append", g, [["tool_call", { id: "m2", replaces: "m1" }]]);
   check("a group of one becomes a row, which takes the focus", await until(async () => (await group.count()) === 2) && await focused(rows.last().locator("summary")) && await rows.last().evaluate((n) => !n.open));
 
+  step("Scripts given as text");
+  const line = `text(await tools.exec_command({cmd:"${"echo a long command; ".repeat(20)}"}))`;
+  const source = `// @exec: {"yield_time_ms": 1000}\n${line}\ntext("done");\n`;
+  const cut = (subject) => subject.evaluate((n) => n.scrollWidth > n.clientWidth && getComputedStyle(n).textOverflow === "ellipsis" && n.getClientRects().length === 1 && n.clientHeight < 24);
+  const sideways = () => page.evaluate(() => [document.scrollingElement, document.querySelector(".reading")].some((n) => n.scrollWidth > n.clientWidth));
+  seed("append", g, [say("scripts", "Now scripts"), call("x1", "exec", source), result("x1", "ran")]);
+  const exec = rows.filter({ hasText: "exec_command" });
+  await exec.first().waitFor();
+  check("a collapsed exec row shows the first line of its script", (await exec.locator(".tool-name").textContent()) === "exec" && (await exec.locator("summary .subject").textContent()) === line);
+  check("cut to one line", await cut(exec.locator("summary .subject")) && !(await sideways()));
+  await exec.locator("summary").click();
+  check("opened, it shows the script whole", (await exec.locator(".input").textContent()).includes(source.trim()));
+  await exec.locator("summary").click();
+  seed("append", g, [call("x2", "exec", `${line}\n`), result("x2", "ran too")]);
+  await until(async () => (await exec.count()) === 2);
+  if (await group.last().evaluate((n) => n.open)) await group.last().locator(":scope > summary").click();
+  const shown = group.last().locator(".preview .subject");
+  check("so does a collapsed group", await shown.isVisible() && (await shown.textContent()) === line && await cut(shown) && !(await sideways()));
+  if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "exec.png") });
+  await group.last().locator(":scope > summary").click();
+  await exec.last().locator("summary").click();
+  check("a one-line script is not repeated", (await exec.last().locator(".input").count()) === 0 && (await exec.last().locator(".out").textContent()) === "ran too");
+
   step("A narrow window, reduced motion and a YOLO run");
   await page.setViewportSize({ width: 640, height: 720 });
   const inHeader = await view.locator("header > *:visible").evaluateAll((n) => n.map((m) => m.getBoundingClientRect()).map(({ left, right }) => [left, right]));

@@ -305,6 +305,11 @@ function fields(input) {
   }).join("\n");
 }
 
+// The first line of a text input that tells what it does: neither blank nor the
+// settings Codex puts ahead of a script.
+const SETTINGS_LINE = /^\s*\/\/\s*@exec:\s*\{.*\}\s*$/;
+const firstLine = (text) => text.split(/\r?\n/).find((line) => line.trim() && !SETTINGS_LINE.test(line)) ?? "";
+
 // What a tool was asked to do: a short subject, and the full input as diff lines
 // for patches and edits, or else as text, which is empty if the subject says it all.
 // The diff of an edit is only worked out when it is read.
@@ -314,12 +319,17 @@ export function toolInput(input) {
   const patch = typeof input === "string" && PATCH_LINE.test(input) ? input : o.patch ?? o.patchText ?? o.diff;
   if (typeof patch === "string") {
     const diff = diffLines(patch);
-    return { subject: asText(path ?? patchFiles(diff).join(", ")), diff };
+    const subject = asText(path ?? patchFiles(diff).join(", "));
+    return { subject: subject || (patch === input ? firstLine(input) : ""), diff };
   }
   const before = o.old_string ?? o.oldString;
   const after = o.new_string ?? o.newString;
   if (typeof before === "string" && typeof after === "string") {
     return { subject: asText(path), get diff() { return replacement(before, after); } };
+  }
+  if (typeof input === "string") {
+    const subject = firstLine(input);
+    return { subject, text: input.trim() === subject.trim() ? "" : input };
   }
   const main = o.command ?? o.cmd ?? path ?? o.pattern ?? o.query ?? o.url ?? o.description ?? "";
   const subject = asText(Array.isArray(main) ? main.join(" ") : main).split("\n")[0];

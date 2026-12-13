@@ -263,5 +263,26 @@ test("an input is given in full unless the subject already says it all", () => {
   assert.deepEqual(toolInput({ command: "a\nb", timeout: 5 }), { subject: "a", text: "command:\na\nb\ntimeout: 5" });
   assert.deepEqual(toolInput(undefined), { subject: "", text: "" });
   assert.deepEqual(toolInput({}), { subject: "", text: "" });
-  assert.equal(toolInput("raw text").text, "raw text");
+});
+
+test("a text input is named by its first line that says something", () => {
+  const line = 'text(await tools.exec_command({cmd:"git status --short"}))';
+  for (const input of [line, `${line}\n`, `${line}\r\n`, `\n\n${line}\n`]) assert.deepEqual(toolInput(input), { subject: line, text: "" });
+  const full = (input, subject) => assert.deepEqual(toolInput(input), { subject, text: input });
+  full("const a = 1;\ntext(a);\n", "const a = 1;");
+  full("\n  \nconst a = 1;\r\ntext(a);\n", "const a = 1;");
+  const settings = '// @exec: {"yield_time_ms": 1000}';
+  full(`${settings}\nconst a = 1;\ntext(a);\n`, "const a = 1;");
+  full(`\n${settings}\n\n${line}\n`, line); // the subject leaves the settings out
+  full("// List the files\ntext(1);", "// List the files");
+  full(`${settings}\n`, "");
+  for (const blank of ["", "\n", " \n\t\n"]) assert.deepEqual(toolInput(blank), { subject: "", text: "" });
+});
+
+test("a text patch is named by its files, or else by its first line", () => {
+  const named = toolInput("*** Begin Patch\n*** Update File: a.js\n+x\n*** End Patch\n");
+  assert.deepEqual([named.subject, named.diff.map((l) => l.kind)], ["a.js", ["file", "file", "add", "file"]]);
+  const unnamed = toolInput("\n@@ -1 +1 @@\n-x\n+y\n");
+  assert.deepEqual([unnamed.subject, unnamed.diff.map((l) => l.kind)], ["@@ -1 +1 @@", ["", "hunk", "del", "add"]]);
+  assert.equal(toolInput({ patch: "@@ -1 +1 @@\n-x\n+y" }).subject, "");
 });
