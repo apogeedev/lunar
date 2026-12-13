@@ -42,9 +42,10 @@ export const clickSequence = () => current && current.event.eventPhase !== Event
 
 // Lets a click outside a modal dismiss it as Escape does, through a `cancel`
 // event that its guards can prevent. Both the press and the release have to be
-// outside, so selecting text past the edge keeps it open. `heldOpen` says, at
-// the press, whether such a click is to be ignored. `opener` is the
-// clickSequence() that opened the dialog: the rest of it does not close it.
+// outside, so selecting text past the edge keeps it open. `heldOpen` says whether
+// such a click is to be ignored, and is asked at both, as a key can change the
+// answer in between. `opener` is the clickSequence() that opened the dialog: the
+// rest of it does not close it.
 export function dismissOutside(dialog, { heldOpen = () => false, opener = clickSequence() } = {}) {
   let pressed = false;
   // The dialog is also the target of clicks on its own padding.
@@ -53,14 +54,14 @@ export function dismissOutside(dialog, { heldOpen = () => false, opener = clickS
     const box = dialog.getBoundingClientRect();
     return event.clientX < box.left || event.clientX >= box.right || event.clientY < box.top || event.clientY >= box.bottom;
   };
-  dialog.addEventListener("pointerdown", (event) => {
-    // An open menu takes the click. It will have closed by the release.
-    pressed = outside(event) && !dialog.querySelector(":popover-open") && !heldOpen();
-  });
+  // An open menu takes the click. The press closes it, so the release alone
+  // would not tell.
+  const ignored = () => dialog.querySelector(":popover-open") !== null || heldOpen();
+  dialog.addEventListener("pointerdown", (event) => { pressed = outside(event) && !ignored(); });
   // Focus stays in the dialog, where its Escape guards see the key.
   dialog.addEventListener("mousedown", (event) => { if (outside(event)) event.preventDefault(); });
   dialog.addEventListener("click", (event) => {
-    const dismissed = pressed && outside(event);
+    const dismissed = pressed && outside(event) && !ignored();
     pressed = false;
     if (dismissed && !(opener && opener === sequence)
       && dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();

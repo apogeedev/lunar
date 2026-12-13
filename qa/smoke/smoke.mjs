@@ -432,7 +432,13 @@ try {
     release();
     check("which then fills the untouched field", await tab.waitForFunction(() => document.querySelector("#card-prompt").value === "Saved earlier", null, { timeout: 5000 }).then(() => true, () => false) && await create.isEnabled());
     await hold();
-    await field.fill("Typed first");
+    // Typed with the mouse already down outside, so the press found an empty field.
+    await tab.mouse.move(5, 5);
+    await tab.mouse.down();
+    await tab.keyboard.type("Typed first");
+    await tab.mouse.up();
+    await tab.waitForTimeout(100);
+    check("text typed between the press and release of an outside click keeps the modal open", await modal.isVisible() && (await shown()) === "Typed first");
     await outside();
     await tab.waitForTimeout(100);
     check("an outside click is ignored while the text cannot be kept", await modal.isVisible());
