@@ -308,7 +308,8 @@ function fields(input) {
 // The first line of a text input that tells what it does: neither blank nor the
 // settings Codex puts ahead of a script.
 const SETTINGS_LINE = /^\s*\/\/\s*@exec:\s*\{.*\}\s*$/;
-const firstLine = (text) => text.split(/\r?\n/).find((line) => line.trim() && !SETTINGS_LINE.test(line)) ?? "";
+const LINE_BREAK = /\r\n|[\n\r\u2028\u2029]/; // all that end a line in JavaScript
+const firstLine = (text) => text.split(LINE_BREAK).find((line) => line.trim() && !SETTINGS_LINE.test(line)) ?? "";
 
 // What a tool was asked to do: a short subject, and the full input as diff lines
 // for patches and edits, or else as text, which is empty if the subject says it all.

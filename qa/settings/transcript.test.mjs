@@ -276,6 +276,11 @@ test("a text input is named by its first line that says something", () => {
   full(`\n${settings}\n\n${line}\n`, line); // the subject leaves the settings out
   full("// List the files\ntext(1);", "// List the files");
   full(`${settings}\n`, "");
+  for (const end of ["\n", "\r\n", "\r", "\u2028", "\u2029"]) {
+    full(`text(1);${end}text(2);`, "text(1);");
+    full(`${settings}${end}${line}${end}`, line);
+    assert.deepEqual(toolInput(`${line}${end}`), { subject: line, text: "" });
+  }
   for (const blank of ["", "\n", " \n\t\n"]) assert.deepEqual(toolInput(blank), { subject: "", text: "" });
 });
 
