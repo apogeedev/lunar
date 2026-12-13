@@ -186,56 +186,85 @@ export const countChanges = (diff) => ({
   removed: diff.filter((line) => line.kind === "del").length,
 });
 
-// The longest run of lines two texts share in order, as pairs of their indexes.
-// Only equal lines are ever compared, so a large edit costs little.
+// How many changes one search for shared lines goes through before it settles for
+// the furthest it got and goes on from there, so that no edit takes long.
+const SEARCH = 1000;
+
+// The lines two texts share in order, as pairs of their indexes: the longest such
+// run, unless a stretch of them differs in more than SEARCH lines. This is Myers'
+// greedy diff, whose cost follows the number of changes, not of equal lines.
 function sharedLines(a, b) {
-  const places = new Map(); // line -> where b has it, last first
-  for (let j = b.length - 1; j >= 0; j--) {
-    if (places.has(b[j])) places.get(b[j]).push(j);
-    else places.set(b[j], [j]);
-  }
-  const chains = []; // by length: the chain of pairs that ends earliest in b
-  a.forEach((line, i) => {
-    for (const j of places.get(line) ?? []) {
-      let [low, high] = [0, chains.length];
-      while (low < high) {
-        const middle = (low + high) >> 1;
-        if (chains[middle].j < j) low = middle + 1;
-        else high = middle;
-      }
-      if (chains[low]?.j !== j) chains[low] = { i, j, before: chains[low - 1] };
-    }
-  });
+  // A line only one side has is a change wherever it is, so it is left out.
+  const common = (lines, other) => {
+    const known = new Set(other);
+    return lines.map((_, i) => i).filter((i) => known.has(lines[i]));
+  };
+  const [as, bs] = [common(a, b), common(b, a)];
   const pairs = [];
-  for (let pair = chains.at(-1); pair; pair = pair.before) pairs.push([pair.i, pair.j]);
-  return pairs.reverse();
+  let [i, j] = [0, 0];
+  while (i < as.length && j < bs.length) {
+    const [width, height] = [as.length - i, bs.length - j];
+    // trace[d][k + d] is how far into a the best path of d changes gets that is k
+    // further into a than into b, or -1 if there is none.
+    const trace = [];
+    const step = (d, k) => {
+      if (!d) return 0;
+      const before = trace[d - 1];
+      const skipA = before[k + d - 2] ?? -1; // from k - 1
+      const skipB = before[k + d] ?? -1; // from k + 1
+      return Math.max(skipA >= 0 && skipA < width ? skipA + 1 : -1, skipB >= 0 && skipB - k <= height ? skipB : -1);
+    };
+    let end = null; // the furthest point of the last round, as { d, k, x }
+    for (let d = 0; d <= SEARCH && !(end?.x === width && end.x - end.k === height); d++) {
+      const reach = new Int32Array(2 * d + 1).fill(-1);
+      end = null;
+      for (let k = -d; k <= d; k += 2) {
+        let x = step(d, k);
+        if (x < 0) continue;
+        while (x < width && x - k < height && a[as[i + x]] === b[bs[j + x - k]]) x++;
+        reach[k + d] = x;
+        if (!end || 2 * x - k > 2 * end.x - end.k) end = { d, k, x };
+      }
+      trace.push(reach);
+    }
+    const found = [];
+    for (let { d, k, x } = end; d >= 0; d--) {
+      const start = step(d, k);
+      while (x > start) found.push([as[i + --x], bs[j + x - k]]);
+      // Back along the change that led here.
+      if (d) {
+        const skippedA = trace[d - 1][k + d - 2] === start - 1 && start > 0;
+        x = skippedA ? start - 1 : start;
+        k += skippedA ? -1 : 1;
+      }
+    }
+    for (const pair of found.reverse()) pairs.push(pair);
+    [i, j] = [i + end.x, j + end.x - end.k];
+  }
+  return pairs;
 }
 
 // The diff lines of a replacement. Edits quote lines around the change to place
 // it, so what both sides share is context, not a change.
 function replacement(before, after) {
-  // A final line break ends the last line; it does not start another.
-  const split = (text) => text ? text.replace(/\n$/, "").split("\n") : [];
+  // A line includes the break that ends it. Where neither side ends in one, the
+  // same text follows both in the file, so their last lines end alike.
+  const alike = !before.endsWith("\n") && !after.endsWith("\n");
+  const split = (text) => (alike && text ? `${text}\n` : text).match(/[^\n]*\n|[^\n]+/g) ?? [];
   const [a, b] = [split(before), split(after)];
-  // With nothing else changed, the break itself is the change to the last line.
-  const breakOnly = before !== after && a.length === b.length && a.every((line, i) => line === b[i]);
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start++;
-  let end = 0;
-  while (end < Math.min(a.length, b.length) - start && a.at(-1 - end) === b.at(-1 - end)) end++;
-  if (breakOnly) start--;
-  const [x, y] = [a.slice(start, a.length - end), b.slice(start, b.length - end)];
-  const same = (line) => ({ text: ` ${line}`, kind: "" });
-  const out = a.slice(0, start).map(same);
-  const unended = (text) => breakOnly && !text.endsWith("\n") ? [{ text: "\\ No line break at the end", kind: "hunk" }] : [];
+  const out = [];
+  const add = (sign, line, kind) => {
+    out.push({ text: sign + line.replace(/\n$/, ""), kind });
+    if (!line.endsWith("\n")) out.push({ text: "\\ No line break at the end", kind: "hunk" });
+  };
   let [i, j] = [0, 0];
-  for (const [nextI, nextJ] of [...(breakOnly ? [] : sharedLines(x, y)), [x.length, y.length]]) {
-    out.push(...x.slice(i, nextI).map((line) => ({ text: `-${line}`, kind: "del" })), ...unended(before));
-    out.push(...y.slice(j, nextJ).map((line) => ({ text: `+${line}`, kind: "add" })), ...unended(after));
-    if (nextI < x.length) out.push(same(x[nextI]));
+  for (const [nextI, nextJ] of [...sharedLines(a, b), [a.length, b.length]]) {
+    while (i < nextI) add("-", a[i++], "del");
+    while (j < nextJ) add("+", b[j++], "add");
+    if (i < a.length) add(" ", a[i], "");
     [i, j] = [nextI + 1, nextJ + 1];
   }
-  return out.concat(a.slice(a.length - end).map(same));
+  return out;
 }
 
 // The files a patch names. One it deletes has only its old path.
@@ -259,6 +288,7 @@ function fields(input) {
 
 // What a tool was asked to do: a short subject, and the full input as diff lines
 // for patches and edits, or else as text, which is empty if the subject says it all.
+// The diff of an edit is only worked out when it is read.
 export function toolInput(input) {
   const o = input && typeof input === "object" ? input : {};
   const path = o.file_path ?? o.path ?? o.filePath;
@@ -270,7 +300,7 @@ export function toolInput(input) {
   const before = o.old_string ?? o.oldString;
   const after = o.new_string ?? o.newString;
   if (typeof before === "string" && typeof after === "string") {
-    return { subject: asText(path), diff: replacement(before, after) };
+    return { subject: asText(path), get diff() { return replacement(before, after); } };
   }
   const main = o.command ?? o.cmd ?? path ?? o.pattern ?? o.query ?? o.url ?? o.description ?? "";
   const subject = asText(Array.isArray(main) ? main.join(" ") : main).split("\n")[0];

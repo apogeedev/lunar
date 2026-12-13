@@ -179,14 +179,36 @@ test("an edit counts only the lines it changed", () => {
 
 test("a final line break is not a line of its own", () => {
   const edit = (old_string, new_string) => toolInput({ file_path: "f", old_string, new_string }).diff.map((l) => l.text);
-  assert.deepEqual(edit("one\n", "one\nextra"), [" one", "+extra"]);
-  assert.deepEqual(edit("one\nextra", "one\n"), [" one", "-extra"]);
+  assert.deepEqual(edit("one\n", "one\nextra"), [" one", "+extra", "\\ No line break at the end"]);
+  assert.deepEqual(edit("one\nextra", "one\n"), [" one", "-extra", "\\ No line break at the end"]);
   assert.deepEqual(edit("one\n", "one\n\n"), [" one", "+"]); // a blank line is
   assert.deepEqual(edit("\n", ""), ["-"]);
   // A break that is all that changed changes the line it ends.
   assert.deepEqual(edit("a\none\n", "a\none"), [" a", "-one", "+one", "\\ No line break at the end"]);
   assert.deepEqual(edit("one", "one\n"), ["-one", "\\ No line break at the end", "+one"]);
+  assert.deepEqual(edit("old\ntail\n", "new\ntail"), ["-old", "-tail", "+new", "+tail", "\\ No line break at the end"]);
+  // Without one on either side, the last lines end alike.
   assert.deepEqual(edit("one", "one"), [" one"]);
+  assert.deepEqual(edit("old\ntail", "new\ntail\nmore"), ["-old", "+new", " tail", "+more"]);
+});
+
+test("a long repetitive edit takes little time", () => {
+  const count = (old_string, new_string) => countChanges(toolInput({ file_path: "f", old_string, new_string }).diff);
+  const repeated = "    pass\n".repeat(10000);
+  const start = performance.now();
+  assert.deepEqual(count(`a\n${repeated}a\n`, `b\n${repeated}b\n`), { added: 2, removed: 2 });
+  // Past the search limit the counts may not be minimal, but they add up.
+  const mixed = (seed) => Array.from({ length: 10000 }, (_, i) => `${(i * i * seed + (i >> 3)) % 7}\n`).join("");
+  const { added, removed } = count(mixed(3), mixed(5));
+  assert.ok(added === removed && added < 10000);
+  // Generous for a slow machine; comparing every equal pair takes far longer.
+  assert.ok(performance.now() - start < 2000);
+});
+
+test("the subject of an edit does not need its diff", () => {
+  const input = toolInput({ file_path: "f", old_string: "a", new_string: "b" });
+  assert.equal(typeof Object.getOwnPropertyDescriptor(input, "diff").get, "function");
+  assert.equal(input.subject, "f");
 });
 
 test("a patch is named by the files it changes, deleted ones included", () => {

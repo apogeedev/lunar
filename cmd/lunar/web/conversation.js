@@ -370,13 +370,30 @@ function toolLine(tool, ended, subject = toolInput(tool.input).subject) {
   ];
 }
 
-const newRow = () => el("details", { class: "tool", "data-anchor": "" }, el("summary"), el("div", { class: "tool-body" }));
+function newRow() {
+  const node = el("details", { class: "tool", "data-anchor": "" }, el("summary"), el("div", { class: "tool-body" }));
+  // The click opens the row after this handler.
+  node.firstChild.addEventListener("click", () => node.fill?.());
+  return node;
+}
+
+// Opens a row other than by a click on it.
+function openRow(node) {
+  node.open = true;
+  node.fill?.();
+}
 
 function paintRow(node, tool, ended) {
   const input = toolInput(tool.input);
   node.dataset.status = statusOf(tool, ended);
   node.firstChild.replaceChildren(...toolLine(tool, ended, input.subject), el("span", { class: "caret", "aria-hidden": "true" }, "▾"));
-  node.lastChild.replaceChildren(...toolBody(tool, input, ended));
+  // A change can be long, so a closed row leaves it out until it is opened.
+  node.fill = () => {
+    node.fill = null;
+    node.lastChild.replaceChildren(...toolBody(tool, input, ended));
+  };
+  if (node.open || !("diff" in input)) node.fill();
+  else node.lastChild.replaceChildren();
 }
 
 const newGroup = () => el("details", { class: "cluster" }, el("summary", { "data-anchor": "" }), el("div", { class: "rows" }));
@@ -402,12 +419,13 @@ function paintGroup(node, tools, ended) {
 // already says all of it, and its output.
 function toolBody(tool, input, ended) {
   const out = [];
-  if (input.diff) {
-    const { added, removed } = countChanges(input.diff);
+  if ("diff" in input) {
+    const lines = input.diff;
+    const { added, removed } = countChanges(lines);
     out.push(el("div", { class: "change" },
       el("div", { class: "change-bar" }, el("span", { class: "subject" }, input.subject), " ",
         el("span", { class: "added" }, `+${added}`), " ", el("span", { class: "removed" }, `−${removed}`)),
-      diff(input.diff)));
+      diff(lines)));
     // The output of an edit that worked only repeats the change.
     if (tool.done && !tool.error) return out;
   } else if (input.text) out.push(box("Input", input.text, "input"));
@@ -551,7 +569,8 @@ function segment({ run, through }, label, place) {
         paintRow(node, tool, true);
         return node;
       });
-      row.open = open;
+      if (open) openRow(row);
+      else row.open = false;
       return row;
     };
     const group = (tools) => {
@@ -873,7 +892,7 @@ function conversation(card, pinned, run) {
   function row(item, create) {
     const known = item.keys.map((key) => nodes.get(key)).filter(Boolean);
     const entry = known[0] ?? { node: create() };
-    if (known.some((other) => other.node.open)) entry.node.open = true;
+    if (known.some((other) => other.node.open)) openRow(entry.node);
     for (const key of item.keys) nodes.set(key, entry);
     return entry;
   }

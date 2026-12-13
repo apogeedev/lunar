@@ -342,6 +342,21 @@ try {
   check("a command the row shows whole is not repeated", (await plain.locator(".input").count()) === 0 && (await plain.locator(".out").textContent()) === "only output");
   if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "tools.png") });
 
+  step("A long repetitive edit");
+  const repetitive = (end) => `${end}\n${"    pass\n".repeat(10000)}${end}\n`;
+  await page.evaluate(() => {
+    window.longest = 0;
+    new PerformanceObserver((seen) => { for (const { duration } of seen.getEntries()) window.longest = Math.max(window.longest, duration); }).observe({ type: "longtask" });
+  });
+  seed("append", g, [call("long", "Edit", { file_path: "long.py", old_string: repetitive("a"), new_string: repetitive("b") }), result("long", "ok")]);
+  check("it arrives without its diff", await until(async () => (await rows.count()) === 8) && (await rows.last().locator(".tool-body > *").count()) === 0);
+  await page.waitForTimeout(200);
+  const longest = await page.evaluate(() => window.longest);
+  check("and does not hold up the page", longest < 1000, `${longest} ms`);
+  await rows.last().locator("summary").click();
+  check("opened, it counts only what changed", (await rows.last().locator(".change-bar").textContent()) === "long.py +2 −2");
+  await rows.last().locator("summary").click();
+
   step("A call merged out of its group");
   seed("append", g, [say("apart", "Two more"), call("m1", "Bash", { command: "twin" }), call("m2", "Bash", { command: "twin" })]);
   await until(async () => (await group.count()) === 3);
