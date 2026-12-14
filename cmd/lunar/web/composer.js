@@ -51,8 +51,7 @@ function saveDraft(run, draft) {
   return store(run, { ...draft, text: "" });
 }
 
-// The sends whose first request is under way, or whose outcome is being looked up.
-// They outlive a view too.
+// The sends whose first request is under way. They outlive a view too.
 const flying = new Set();
 
 const change = (run, edit) => saveDraft(run, edit(loadDraft(run)));
@@ -186,6 +185,8 @@ const CANCEL_UNSTORED = "Browser storage is full, so the message wasn’t cancel
 const SEND_UNSTORED = "Browser storage is full, so this wasn’t sent: an unconfirmed send could be lost. Free some space, then try again.";
 const OWNED = "Another open tab is still handling that cancel, so its text will return there.";
 
+const LOST = "lost"; // a send whose request was not answered
+
 const SEND_REFUSED = {
   stale: "The agent’s request changed before this arrived. Check it, then send again.",
   conflict: "The queued message changed elsewhere or was already sent. Check before sending again.",
@@ -200,7 +201,6 @@ export function composer(first, { activity, ended, record, show, sent }) {
   const id = first.id;
   let run = first;
   let view = null; // the interaction view last read
-  let seen; // the last event held when it was asked for
   let asked = false; // whether a first read of it has been answered, or failed
   let placed = nothingPlaced; // where each message shows
   let holding; // the timer of a message held for an idle agent
@@ -297,7 +297,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
   function arrange() {
     const { attempt: open } = loadDraft(id);
     const attempt = !over && open?.emptied && flying.has(open.id) ? open : null;
-    placed = place(placed, { view, seen, ended: gone(), attempt, lost: attempt ? undefined : open?.id, record: record(), now: Date.now() });
+    placed = place(placed, { view, seen: view?.lastSeq, ended: gone(), attempt, lost: attempt ? undefined : open?.id, record: record(), now: Date.now() });
     clearTimeout(holding);
     if (placed.wait !== null) holding = setTimeout(refresh, placed.wait);
     const { cancels, ...current } = loadDraft(id);
@@ -344,20 +344,13 @@ export function composer(first, { activity, ended, record, show, sent }) {
     if (!over) controls();
   }
 
-  // The last event held, which is asked for before a view is.
-  const latest = () => record().loaded ? record().last : undefined;
+  // The last event known of. The view names one even before the transcript has
+  // loaded, so the round of a message sent by then can be told from older ones.
+  const latest = () => Math.max(record().last, view.lastSeq);
 
-  function take(next, at) {
-    view = next;
-    seen = at;
-  }
-
-  function apply(next, at) {
+  function apply(next) {
     asked = true;
-    // Right after a reload no event may be loaded yet, but a send whose answer
-    // never came remembers the last one from before it.
-    const { attempt } = loadDraft(id);
-    take(next, attempt && attempt.id === next.queue?.id ? at ?? attempt.after : at);
+    view = next;
     change(id, (draft) => reconcile(draft, next));
     draw();
   }
@@ -365,10 +358,9 @@ export function composer(first, { activity, ended, record, show, sent }) {
   // Reads the interaction view, dropping an answer older than a change made here.
   async function read() {
     const before = writes;
-    const at = latest();
     const next = await loadInteraction(id);
     if (closed || before !== writes) return null;
-    apply(next, at);
+    apply(next);
     return next;
   }
 
@@ -393,43 +385,45 @@ export function composer(first, { activity, ended, record, show, sent }) {
     if (!closed) timer = setTimeout(poll, over ? ENDED_MS : LIVE_MS);
   }
 
-  // Runs one change at a time, then reads what became of it, after which
-  // `settled` is called.
-  async function act(task, settled = () => {}) {
+  // Runs one change at a time, then reads what became of it. A task that returns
+  // LOST is shown as unconfirmed before that, as the read can take long too.
+  async function act(task) {
     if (busy || over || closed) return;
     busy = true;
     writes++;
     say("");
     draw();
+    let outcome;
     try {
-      await task();
+      outcome = await task();
     } catch (error) {
       console.warn(error);
       say("Couldn’t reach Lunar. Nothing was changed from here.");
     }
     busy = typable = false;
     writes++;
+    if (outcome === LOST) draw();
     await poll();
-    settled();
     draw();
   }
 
   // Sends `attempt`, which stays in the draft until Lunar says what became of it.
   async function deliver(attempt) {
-    const at = latest();
     try {
       const { text, replaces, request } = attempt;
       const next = await sendFollowUp(id, { id: attempt.id, text, replaces, request });
       change(id, (draft) => accepted(draft, attempt.id));
-      take(next, at);
+      view = next;
       draw();
     } catch (error) {
       console.warn(error);
-      if (!refused(error)) return; // the draft keeps the attempt, and says so
+      if (!refused(error)) return LOST; // the draft keeps the attempt
       change(id, (draft) => rejected(draft, attempt.id));
       placed.marks.delete(attempt.id);
       draw();
       say(UNSUPPORTED[error.code] ? `Not sent. ${UNSUPPORTED[error.code]}` : SEND_REFUSED[error.code] ?? "Lunar refused that message. Your text is kept.");
+    } finally {
+      flying.delete(attempt.id);
     }
   }
 
@@ -455,8 +449,8 @@ export function composer(first, { activity, ended, record, show, sent }) {
         sent();
         draw();
       }
-      await deliver(attempt);
-    }, () => flying.delete(attempt.id));
+      return deliver(attempt);
+    });
   }
 
   function resend() {
@@ -572,9 +566,8 @@ export function composer(first, { activity, ended, record, show, sent }) {
   }
 
   async function stopTurn(request, unlessQueued) {
-    const at = latest();
     try {
-      take(await interruptRun(id, request, unlessQueued), at);
+      view = await interruptRun(id, request, unlessQueued);
     } catch (error) {
       console.warn(error);
       if (error.code === "queued") return error.code;
@@ -597,9 +590,8 @@ export function composer(first, { activity, ended, record, show, sent }) {
     act(async () => {
       // Another tab may have queued something: that comes back first.
       if (await stopTurn(request, true) !== "queued") return;
-      const at = latest();
       const now = await loadInteraction(id);
-      apply(now, at);
+      apply(now);
       if (now.queue?.state === "queued") await cancel(now.queue.id, true);
       else say("Nothing was interrupted: the queued message changed.");
     });

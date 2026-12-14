@@ -3,9 +3,9 @@
 // A draft belongs to one run in one tab: { text, attempt, cancels }. `attempt`
 // is a send that was not confirmed, { id, text, replaces, request, after,
 // emptied }: until its fate is known only that request may be repeated, which
-// Lunar accepts once. `after` is the last event the page held when it was made,
-// and `emptied` means that its text has left the composer, so that whatever is
-// there was typed since.
+// Lunar accepts once. `after` is the last event the page knew of when it was
+// made, and `emptied` means that its text has left the composer, so that
+// whatever is there was typed since.
 // `cancels` are the withdrawals, { input, op }, whose text has not come back yet;
 // repeating one returns the same answer. One marked `held` is not repeated until
 // asked for and confirmed, because this tab may only hold a copy of it.
@@ -122,8 +122,8 @@ function roundOf({ text, after, ack }, record, floor = 0) {
 // "kickoff" and "queue", wait }, along with what to keep for the next time. `wait`
 // is when time alone will change that, in ms, or null.
 //
-//   view     the interaction view last read, and `seen` the last event the page
-//            held as it was asked for, undefined if it had read none
+//   view     the interaction view last read, and `seen` the last event from before
+//            it was
 //   ended    whether the run has
 //   attempt  a send drawn as a bubble whose request is under way
 //   lost     the id of a send whose request was not answered

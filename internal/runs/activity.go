@@ -86,6 +86,16 @@ func (m *Manager) Activity(ctx context.Context, run Run) (Activity, error) {
 	return Activity{State: ActivityWorking, Since: &t, Stalled: stalled}, nil
 }
 
+// LastSeq returns the seq of a run's last event, or 0 if it has none.
+func (m *Manager) LastSeq(ctx context.Context, runID string) (int64, error) {
+	var seq int64
+	err := m.store.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = ?`, runID).Scan(&seq)
+	if err != nil {
+		return 0, fmt.Errorf("read last event: %w", err)
+	}
+	return seq, nil
+}
+
 // Turn identifies the turn a run is in: it changes with every report that one
 // is over.
 func (m *Manager) Turn(ctx context.Context, runID string) (int64, error) {

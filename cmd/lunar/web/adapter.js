@@ -159,7 +159,7 @@ const runPath = (run) => `/api/runs/${encodeURIComponent(run)}`;
 const bounded = (options = {}) => ({ ...options, signal: AbortSignal.timeout(15000) });
 const jsonAs = (method, body) => bounded({ method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-// A run's { run, trust, kickoff, queue, request, awaiting? }.
+// A run's { run, activity?, lastSeq, trust, kickoff, queue, request, awaiting? }.
 export async function loadInteraction(run) {
   return (await session(`${runPath(run)}/interaction`, bounded())).json();
 }

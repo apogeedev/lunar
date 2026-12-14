@@ -716,10 +716,14 @@ try {
   // What the interaction view is made to say of the queue, if anything.
   let slotted = null;
   const scripted = async (changes = slotted) => ({ ...(await view(three)), ...changes });
-  await tab.route("**/interaction", async (route) => route.fulfill({ json: await scripted() }));
+  let reads = null; // while set, the reads of the interaction view that are held
+  await tab.route("**/interaction", async (route) => {
+    if (reads) reads.push(route);
+    else await route.fulfill({ json: await scripted() });
+  });
   const enter = async (text) => { await field.fill(text); await until(() => act.isEnabled()); await field.press("Enter"); };
   // How a text shows now: as a message not recorded yet, as a round, in a box.
-  await tab.evaluate(() => {
+  const watch = () => tab.evaluate(() => {
     window.look = (text) => {
       const named = (selector) => [...document.querySelectorAll(selector)]
         .filter((node) => node.checkVisibility() && node.querySelector(".typed")?.textContent === text).length;
@@ -736,6 +740,7 @@ try {
       window.watcher.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
     };
   });
+  await watch();
   const look = (text) => tab.evaluate((wanted) => window.look(wanted), text);
   const shows = (text, sent, round, box) => until(async () => JSON.stringify(await look(text)) === JSON.stringify({ sent, round, box }));
   const history = async () => (await tab.evaluate(() => window.seen)).map((entry) => Object.values(JSON.parse(entry)).join("")).join(" ");
@@ -793,6 +798,43 @@ try {
   await tab.waitForTimeout(1500);
   check("a reload shows neither again", (await tab.locator(".turns .message.user").filter({ hasText: "hello there" }).count()) === 2);
 
+  // Sent before the transcript has loaded, which then comes without its round or
+  // with it: either way the two older rounds of the same text are not taken for it.
+  for (const [i, recorded] of [false, true].entries()) {
+    slotted = { ...slotted, activity: "idle" };
+    let events = null;
+    const holdEvents = (route) => { events ??= route; };
+    await tab.route("**/events?*", holdEvents);
+    await tab.reload();
+    await field.waitFor();
+    await watch();
+    await until(() => events);
+    await enter("hello there");
+    await tab.evaluate(() => window.follow("hello there"));
+    await until(() => put);
+    check("a message shows before the transcript has loaded", await shows("hello there", 1, 0, 0));
+    if (recorded) append(round("hello there"));
+    const older = 2 + i;
+    const firstRead = events;
+    await tab.unroute("**/events?*", holdEvents);
+    await firstRead.continue();
+    if (!recorded) {
+      check("beside older rounds of its text once they load", await shows("hello there", 1, older, 0));
+      append(round("hello there"));
+    }
+    check(`and its round takes its place, ${recorded ? "loaded with them" : "read later"}, before Lunar answers`,
+      await shows("hello there", 0, older + 1, 0));
+    const wanted = recorded ? ["100", `0${older + 1}0`] : ["100", `1${older}0`, `0${older + 1}0`];
+    check("with no gap or overlap", (await history()).split(" ").every((entry) => wanted.includes(entry)), await history());
+    await answerPut({ afterSeq: seq - 1 });
+    acknowledge(seq);
+    append(["status", { state: "idle" }]);
+    await readOnce("/interaction");
+    await tab.waitForTimeout(1200);
+    check("nor once it has", await shows("hello there", 0, older + 1, 0)
+      && (await history()).split(" ").every((entry) => wanted.includes(entry)), await history());
+  }
+
   step("A message to an idle agent that goes wrong");
   const bubble = (text) => tab.locator(".turns .message.user[data-sent]").filter({ hasText: text });
   const boxed = async (text) => (await slot.count()) === 1 && (await slot.locator(".typed").textContent()) === text;
@@ -808,8 +850,15 @@ try {
   await enter("lost answer");
   await until(() => put);
   const lostID = put.request().postDataJSON().id;
+  reads = [];
   await put.abort();
   put = null;
+  await until(() => reads.length);
+  check("a lost answer shows at once, while Lunar is still being asked", await until(() => unsure.isVisible(), 1000)
+    && (await bubble("lost answer").count()) === 0 && await tab.locator(".retry-send").isEnabled());
+  const waiting = reads;
+  reads = null;
+  for (const route of waiting) await route.fulfill({ json: await scripted() });
   check("a lost answer leaves it unconfirmed", await until(() => unsure.isVisible()) && (await bubble("lost answer").count()) === 0
     && (await unsure.locator(".typed").textContent()) === "lost answer" && (await field.inputValue()) === "");
   await tab.reload();

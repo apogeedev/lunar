@@ -740,8 +740,8 @@ func TestViewReportsActivityAndSends(t *testing.T) {
 	f := newFixture(t, "none")
 	ctx := context.Background()
 	run := f.launch()
-	if v := f.view(run.ID); v.Activity != runs.ActivityStarting {
-		t.Fatalf("activity = %q", v.Activity)
+	if v := f.view(run.ID); v.Activity != runs.ActivityStarting || v.LastSeq != 0 {
+		t.Fatalf("activity = %q, last event %d", v.Activity, v.LastSeq)
 	}
 	f.until(run.ID, "delivered", delivered)
 	f.settle()
@@ -749,6 +749,9 @@ func TestViewReportsActivityAndSends(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := f.view(run.ID)
+	if v.LastSeq < *v.Kickoff.AckSeq {
+		t.Fatalf("last event %d, before the kickoff's %d", v.LastSeq, *v.Kickoff.AckSeq)
+	}
 	if v.Activity != runs.ActivityWorking || v.Queue.State != runs.Queued || v.Queue.AfterSeq != nil || v.Queue.AckSeq != nil {
 		t.Fatalf("while working: %q, %+v", v.Activity, v.Queue)
 	}

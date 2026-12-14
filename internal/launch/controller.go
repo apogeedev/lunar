@@ -1366,11 +1366,14 @@ func (c *Controller) Respond(ctx context.Context, runID, requestID string, a Ans
 type View struct {
 	Run runs.Run `json:"run"`
 	// Activity is what a live run is doing, as in runs.Activity.
-	Activity string        `json:"activity,omitempty"`
-	Trust    *TrustRequest `json:"trust"`
-	Kickoff  *runs.Input   `json:"kickoff"`
-	Queue    *runs.Input   `json:"queue"`
-	Request  *RequestState `json:"request"`
+	Activity string `json:"activity,omitempty"`
+	// LastSeq is an event from before the rest was read, 0 if there was none: no
+	// input shown as queued is recorded at or before it.
+	LastSeq int64         `json:"lastSeq"`
+	Trust   *TrustRequest `json:"trust"`
+	Kickoff *runs.Input   `json:"kickoff"`
+	Queue   *runs.Input   `json:"queue"`
+	Request *RequestState `json:"request"`
 	// Opening is set for a continuation, which has no kickoff.
 	Opening *runs.Opening `json:"opening,omitempty"`
 	// Awaiting is an outstanding request that was answered and can no longer be
@@ -1400,6 +1403,9 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 		return v, err
 	}
 	if v.Opening, err = c.runs.Opening(ctx, runID); err != nil {
+		return v, err
+	}
+	if v.LastSeq, err = c.runs.LastSeq(ctx, runID); err != nil {
 		return v, err
 	}
 	// Read before the inputs: one that is sent meanwhile then shows as sent, not
