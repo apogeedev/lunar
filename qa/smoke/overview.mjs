@@ -218,9 +218,9 @@ try {
   const other = await context.newPage();
   other.on("pageerror", (e) => errors.push(String(e)));
   let answer;
-  const asked = new Promise((resolve) => other.route("**/api/version", (route) => { answer = route; resolve(); }));
+  await other.route("**/api/version", (route) => { answer = route; });
   await other.goto(server.url);
-  await asked;
+  if (!(await until(() => answer, WITHIN))) throw new Error("the page did not ask for /api/version");
   await other.locator(".rail-item").first().waitFor();
   check("a placeholder shows until it is known", (await other.locator("#build-version").textContent()) === "v…");
   const warned = other.waitForEvent("console", (message) => message.text().includes("/api/version: 500"));
