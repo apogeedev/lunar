@@ -218,7 +218,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
   send.append(icon(SEND, 13, 1.9, ROUND));
   const stop = button("", { class: "stop-turn", "aria-label": "Stop turn", title: "Stop turn (Esc)", hidden: "" }, () => interrupt());
   stop.append(icon(SQUARE, 10, 0, { fill: "currentColor" }));
-  const end = button("End session", { class: "end-session" }, () => confirmEnd());
+  const end = button("End session", { class: "end-session" }, () => endSession());
   const slots = el("div", { class: "inputs" });
   const notice = el("p", { class: "notice", role: "status" });
   const retry = button("Retry send", { class: "retry-send" }, () => resend());
@@ -625,34 +625,27 @@ export function composer(first, { activity, ended, record, show, sent }) {
     dialog.addEventListener("close", () => {
       dialog.remove();
       dialog = null;
-      if (!closed && !over) (name === "end-confirm" ? end : input).focus();
+      if (!closed && !over) input.focus();
     });
     dismissOutside(dialog, { opener });
     document.body.append(dialog);
     dialog.showModal();
   }
 
-  function confirmEnd() {
-    if (dialog || over) return;
-    const keep = button("Keep running", { autofocus: "" }, () => dialog.close());
-    const failed = el("p", { class: "notice", role: "alert" });
-    const confirm = button("End session", { class: "danger" }, async () => {
-      confirm.disabled = keep.disabled = true;
-      failed.textContent = "";
-      try {
-        await endRun(id);
-        dialog?.close();
-        ended();
-      } catch (error) {
-        console.warn(error);
-        failed.textContent = "Couldn’t confirm the session ended. Try again.";
-        confirm.disabled = keep.disabled = false;
-      }
-    });
-    ask("end-confirm", "End this session?",
-      [el("p", {}, "This stops the agent’s process for this run only. A queued message will not be sent. The transcript stays readable from the card."), failed],
-      [keep, confirm]);
-    dialog.addEventListener("cancel", (event) => { if (confirm.disabled) event.preventDefault(); });
+  // Not a change for `act`, which would drop the click while another is under way.
+  async function endSession() {
+    end.disabled = true;
+    say("");
+    try {
+      await endRun(id);
+    } catch (error) {
+      console.warn(error);
+      if (closed || over) return;
+      say("Couldn’t confirm the session ended. Try again.");
+      end.disabled = false;
+      return;
+    }
+    ended();
   }
 
   input.addEventListener("input", () => {

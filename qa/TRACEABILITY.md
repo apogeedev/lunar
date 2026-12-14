@@ -79,8 +79,8 @@ number of model turns, and the recap after a reload.
 
 | Case | Tests |
 | --- | --- |
-| A click outside closes a modal as Escape does | `smoke` "Click outside a modal" (card details, padding, drags, double clicks, quick taps), "Unsent New card text"; `launcher` "Selections"; `settings` "Click outside" (also when it opened by itself); `composer` "End session", "a click outside the question takes nothing"; `resume-actions` "a click outside closes the picker and returns to its card" |
-| It is ignored while work is under way | `smoke` "no outside click closes it while a card is created", "an outside click is ignored while the text cannot be kept" (also when typed during the click); `launcher` "nor does a click outside"; `settings` "it is ignored while the sign-in panel shows"; `composer` "a click outside does nothing while the session is being ended" |
+| A click outside closes a modal as Escape does | `smoke` "Click outside a modal" (card details, padding, drags, double clicks, quick taps), "Unsent New card text"; `launcher` "Selections"; `settings` "Click outside" (also when it opened by itself); `composer` "a click outside the question takes nothing"; `resume-actions` "a click outside closes the picker and returns to its card" |
+| It is ignored while work is under way | `smoke` "no outside click closes it while a card is created", "an outside click is ignored while the text cannot be kept" (also when typed during the click); `launcher` "nor does a click outside"; `settings` "it is ignored while the sign-in panel shows" |
 | Unsent New card text is kept | `launch.test.mjs` "New card texts …", "unavailable storage keeps New card texts for the page"; `smoke` "Unsent New card text" |
 
 ## With a real provider

@@ -364,7 +364,6 @@ try {
   };
   const end = async (run) => {
     await conversation.getByRole("button", { name: "End session" }).click();
-    await page.locator("dialog.end-confirm").getByRole("button", { name: "End session" }).click();
     return until(async () => (await viewOf(run)).run.state === "ended", 15000);
   };
 

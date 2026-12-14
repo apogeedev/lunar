@@ -669,29 +669,62 @@ try {
   await queuedText("tab one again");
   await box.fill("never sent");
   const end = page.getByRole("button", { name: "End session" });
-  await end.click();
-  const dialog = page.locator("dialog.end-confirm");
-  await page.keyboard.press("Escape");
-  check("it asks first, and Escape only closes the question", await until(async () => (await dialog.count()) === 0) && (await page.locator(".rail-item").count()) === 2 && (await queued.count()) === 1);
-  await end.click();
-  await page.mouse.click(5, 5);
-  check("so does a click outside, which leaves the session running", await until(async () => (await dialog.count()) === 0)
-    && (await view(one)).run.state !== "ended" && (await page.locator(".rail-item").count()) === 2 && (await queued.count()) === 1);
-  check("and returns focus to the button", await end.evaluate((node) => node === document.activeElement));
-  await end.click();
+  const running = async () => (await view(one)).run.state !== "ended" && (await page.locator(".rail-item").count()) === 2;
+  // Escape has a queued message to take back here, and never ends the session.
+  await box.press("Escape");
+  check("Escape takes the queued message back and ends nothing", await value("tab one again\n\nnever sent") && await noQueue() && await running());
+  await box.fill("tab one again");
+  await box.press("Enter");
+  await queuedText("tab one again");
+  await box.fill("never sent");
+  // The first request fails, the second is held until let go.
   const stopping = "**/api/runs/*/end";
-  let letEnd;
+  const endings = [];
+  let letFail, letEnd;
+  const failing = new Promise((resolve) => { letFail = resolve; });
   const ending = new Promise((resolve) => { letEnd = resolve; });
-  await page.route(stopping, async (route) => { await ending; await route.continue(); });
-  await dialog.getByRole("button", { name: "End session" }).click();
-  await page.mouse.click(5, 5);
-  await page.waitForTimeout(100);
-  check("a click outside does nothing while the session is being ended", await dialog.isVisible());
+  await page.route(stopping, async (route) => {
+    endings.push(`${route.request().method()} ${new URL(route.request().url()).pathname}`);
+    if (endings.length === 1) {
+      await failing;
+      await route.abort();
+    } else {
+      await ending;
+      await route.continue();
+    }
+  });
+  // A send that stays pending does not hold up the end of the session.
+  let letSend;
+  const sending = new Promise((resolve) => { letSend = resolve; });
+  const holdSend = async (route) => { await sending; await route.continue(); };
+  await page.route("**/queue", holdSend);
+  await box.fill("sent meanwhile");
+  await box.press("Enter");
+  await until(() => send.isDisabled());
+  await end.dblclick();
+  check("one click asks Lunar to end this run, without a dialog, while a send is pending", await until(() => endings.length === 1)
+    && endings[0] === `POST /api/runs/${one}/end` && (await page.locator("dialog[open]").count()) === 0);
+  check("the button is disabled meanwhile", await end.isDisabled());
+  letSend();
+  await queuedText("sent meanwhile");
+  await page.unroute("**/queue", holdSend);
+  await box.fill("never sent");
+  await page.waitForTimeout(300);
+  check("so a double click asks once", endings.length === 1);
+  letFail();
+  const failure = page.locator(".composer .notice");
+  check("a failure says so in the composer", await until(async () => (await failure.textContent()) === "Couldn’t confirm the session ended. Try again."));
+  check("and keeps the session, its queued message and the draft", await running() && (await box.inputValue()) === "never sent" && await queuedText("sent meanwhile"));
+  check("the button can be used again", await until(() => end.isEnabled()));
+  await end.click();
+  check("another click tries again", await until(() => endings.length === 2) && endings[1] === endings[0]
+    && (await end.isDisabled()) && (await failure.textContent()) === "" && (await page.locator("dialog[open]").count()) === 0);
   letEnd();
   check("only this run ends", await until(async () => (await page.locator(".rail-item").count()) === 1 && (await page.locator(".rail-item").textContent()).includes("Second card")));
   check("the view loses its controls", await until(async () => (await page.locator(".conversation :is(textarea, .send, .stop-turn, .end-session, .composer button)").count()) === 0));
   const left = page.locator(".conversation .composer");
-  check("what was not delivered stays readable", await until(async () => (await left.textContent()).includes("never sent") && (await left.textContent()).includes("tab one again") && (await left.textContent()).includes("Not delivered")));
+  const undelivered = async (text) => (await left.locator(".input-slot").filter({ hasText: text }).allTextContents()).map((t) => t.includes("Not delivered")).join() === "true";
+  check("what was not delivered stays readable", await until(async () => await undelivered("never sent") && await undelivered("sent meanwhile")), (await left.locator(".input-slot").allTextContents()).join(" | "));
   const refused = await page.evaluate(async (id) => {
     const { sendFollowUp } = await import("/adapter.js");
     return sendFollowUp(id, { id: "late", replaces: "", request: "", text: "late" }).then(() => "", (e) => e.code);
