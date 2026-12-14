@@ -51,6 +51,16 @@ shows the permission mode, plain for Auto and amber with an exclamation mark for
 YOLO; it is changed in Settings. Starting, ending or trusting a folder never moves
 the card.
 
+The bug icon at the bottom of the left bar, "Report bug", reports a problem with
+Lunar itself, from the board or a conversation. Describe it and choose a runtime,
+model and effort: Lunar makes a Draft card in Unassigned and starts an agent on
+it in Lunar's data folder. The agent is told to investigate only, without changing
+anything, and to write a report for Lunar's maintainers both in the conversation
+and on the card, under "## Bug report". Lunar sends that report nowhere. To title
+the card, your description is sent to OpenAI through your Codex account, whichever
+agent you choose; without a signed-in Codex the card keeps its first words as the
+title.
+
 Settings > Folders registers the directories agents may work in. "Add repo…"
 opens the macOS folder chooser; any existing, readable directory is accepted,
 Git or not, and "Remove" only forgets it. Lunar never creates, clones, changes

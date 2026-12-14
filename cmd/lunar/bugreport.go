@@ -1,0 +1,109 @@
+package main
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"text/template"
+
+	"lunar/internal/board"
+	"lunar/internal/launch"
+	"lunar/internal/summaries"
+)
+
+//go:embed bug_report.md
+var bugReportText string
+
+var bugReportPrompt = template.Must(template.New("bug_report").Parse(bugReportText))
+
+// registerBugReports serves, to the app page only, the making of a card from a
+// bug report. The page then starts an agent on the card with the returned prompt,
+// as it starts any other run.
+func registerBugReports(mux *http.ServeMux, app appSession, store *board.Store, control *launch.Controller, titles *titler) {
+	mux.HandleFunc("POST /api/bug-reports", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Report  string `json:"report"`
+			URL     string `json:"url"`
+			Runtime string `json:"runtime"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCardBytes)).Decode(&in); err != nil ||
+			strings.TrimSpace(in.Report) == "" {
+			writeError(w, board.ErrInvalid)
+			return
+		}
+		if in.URL == "" {
+			in.URL = "<unknown>"
+		}
+		commit := buildCommit()
+		var text strings.Builder
+		if err := bugReportPrompt.Execute(&text, struct{ PageURL, Version, Commit, Description string }{
+			in.URL, Version, commit, in.Report}); err != nil {
+			writeError(w, err)
+			return
+		}
+		// Whatever the launch would refuse is refused before there is a card.
+		prompt, err := control.Prompt(in.Runtime, text.String())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		card, err := store.CreateCard(r.Context(), "", board.Title(in.Report),
+			fmt.Sprintf("%s\n\nReported from %s on lunar %s (commit %s).", in.Report, in.URL, Version, commit))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		titles.start(card, in.Report)
+		writeJSON(w, http.StatusCreated, map[string]any{"card": card, "prompt": prompt})
+	}))
+}
+
+// titler replaces the first titles of bug report cards with generated ones, in
+// the background. One that cannot be made is not tried again.
+type titler struct {
+	store *board.Store
+	make  func(ctx context.Context, report string) (string, error)
+
+	ctx  context.Context
+	stop context.CancelFunc
+	mu   sync.Mutex // orders start and Close
+	jobs sync.WaitGroup
+}
+
+func newTitler(store *board.Store, make func(context.Context, string) (string, error)) *titler {
+	ctx, stop := context.WithCancel(context.Background())
+	return &titler{store: store, make: make, ctx: ctx, stop: stop}
+}
+
+// start makes a title from the report for its card, unless the card has been
+// given another one by then.
+func (t *titler) start(card board.Card, report string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ctx.Err() != nil {
+		return
+	}
+	t.jobs.Go(func() {
+		title, err := t.make(t.ctx, report)
+		if err == nil {
+			err = t.store.Retitle(t.ctx, card.ID, card.Title, title)
+		}
+		if err != nil && t.ctx.Err() == nil && !errors.Is(err, summaries.ErrUnavailable) {
+			log.Print("lunar: title of a bug report: ", err)
+		}
+	})
+}
+
+// Close stops the titles being made and waits until nothing of them runs.
+func (t *titler) Close() {
+	t.mu.Lock()
+	t.stop()
+	t.mu.Unlock()
+	t.jobs.Wait()
+}

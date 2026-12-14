@@ -59,6 +59,13 @@ export async function createCard(project, prompt) {
   return response.json();
 }
 
+// Makes an Unassigned Draft card of a bug report. Resolves to { card, prompt },
+// the prompt being what to start an agent on the card with. It is checked for
+// `runtime`, which makes no card if it could not be sent.
+export async function createBugReport(report, url, runtime) {
+  return (await session("/api/bug-reports", { ...json({ report, url, runtime }), signal: AbortSignal.timeout(10000) })).json();
+}
+
 // Sets the card's project (empty for Unassigned) and column together.
 export async function moveCard(id, project, column) {
   await request(`/api/cards/${encodeURIComponent(id)}/move`, {

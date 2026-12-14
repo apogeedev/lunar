@@ -27,6 +27,7 @@ export const registry = [
   { name: "history", seconds: 34 },
   { name: "resume", routine: "full", seconds: 25 },
   { name: "resume-actions", seconds: 15 },
+  { name: "bug-report", seconds: 20 },
 ];
 
 const here = fileURLToPath(new URL(".", import.meta.url));

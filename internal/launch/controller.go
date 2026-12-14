@@ -206,6 +206,21 @@ func clean(text string) (string, error) {
 	return text, nil
 }
 
+// Prompt returns text as a launch on the runtime would send it, without white
+// space at its end, or the error with which that launch would refuse it.
+func (c *Controller) Prompt(runtime, text string) (string, error) {
+	adapter := c.opts.Adapters[runtime]
+	if adapter == nil {
+		return "", ErrUnsupported
+	}
+	text, err := clean(text)
+	if err != nil {
+		return "", err
+	}
+	text = strings.TrimRightFunc(text, unicode.IsSpace)
+	return text, check(adapter, adapter.FirstTurn("", text))
+}
+
 // Launch starts a run on a card. It returns the run along with an error when one
 // was reserved. The card is left as it is.
 func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) {

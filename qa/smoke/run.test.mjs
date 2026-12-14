@@ -13,7 +13,7 @@ import { parseExtra, plan, registry, runScripts, smokeJobs } from "./run.mjs";
 const here = fileURLToPath(new URL(".", import.meta.url));
 const everything = [
   "smoke", "projects", "refresh", "collapse", "overview", "settings", "folders", "live", "conversation", "composer",
-  "decisions", "onboarding", "launcher", "teardown", "history", "resume", "resume-actions",
+  "decisions", "onboarding", "launcher", "teardown", "history", "resume", "resume-actions", "bug-report",
 ];
 const routine = [
   "smoke", "overview", "folders", "live", "composer --quick", "decisions --quick", "launcher --quick", "teardown", "resume",

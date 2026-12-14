@@ -63,7 +63,7 @@ func TestIntegrationSummaryHasNoTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	text, err := c.generate(context.Background(), path, id, catalog, codexrpc.Config{AuthStore: "file"},
+	text, err := c.generate(context.Background(), target{path, id, catalog, codexrpc.Config{AuthStore: "file"}},
 		Request{Transcript: `{"from":"user","text":"MARKED"}` + "\n"})
 	if err != nil {
 		t.Fatal(err)

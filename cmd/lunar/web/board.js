@@ -3,7 +3,8 @@ import { cardTexts, initLauncher, openLauncher } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
 import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadVersion } from "./adapter.js";
-import { conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich } from "./conversation.js";
+import { conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich, showTitles } from "./conversation.js";
+import { openBugReport } from "./bug-report.js";
 import { openContinuation } from "./continuation.js";
 import { cardConversations } from "./history.js";
 import { shortDate } from "./transcript.js";
@@ -341,6 +342,25 @@ function continueWithAnother(card, source, from) {
     },
     onLive: (run) => openConversation(card.id, run),
     onDismissed: () => showCard(from.card, { focusRun: from.run }),
+  });
+}
+
+// The bug report dialog, over the board or a conversation.
+function reportBug() {
+  if (document.querySelector("dialog")) return;
+  openBugReport({
+    runtimes: runtimeSource,
+    settings: liveFolders,
+    openDialog,
+    onStarted: (card, run) => {
+      openConversation(card.id, run);
+      refreshRuns();
+    },
+    onClosed: (started) => {
+      if (!started) document.getElementById("report-bug").focus();
+      // The report may have made a card, whether or not its agent started.
+      revalidate();
+    },
   });
 }
 
@@ -1028,6 +1048,7 @@ function render(data) {
   ));
   board.scrollTo(scrollLeft, scrollTop);
   decorate();
+  showTitles(data);
 }
 
 function showLoadError() {
@@ -1073,6 +1094,8 @@ function boardFocus() {
 
 // Redraws for an outside change, keeping focus, scrolling and lane notices.
 function applyOutsideChange(data) {
+  // Also of an unchanged board: a title read elsewhere may be older than it.
+  showTitles(data);
   // An unchanged board is left alone, unless an add-project row waits for a redraw.
   const added = document.querySelector(".new-project.added");
   if (!loadFailed && !added && JSON.stringify(data) === JSON.stringify(current)) return;
@@ -1155,6 +1178,7 @@ async function showVersion() {
 }
 
 showVersion().catch(console.warn);
+document.getElementById("report-bug").addEventListener("click", reportBug);
 startSettings().catch(console.error);
 initLauncher({ folders: liveFolders });
 initConversations({ details: showCard, launch: launchCard });

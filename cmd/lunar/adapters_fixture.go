@@ -7,6 +7,7 @@
 // Files under the data root: "fixture.<runtime>" chooses how that runtime
 // starts: "trust", "fail", "noack", "blocked", or anything else for a ready composer. A prompt
 // containing "<pasted_content" is refused as one that cannot be sent unchanged.
+// "fixture.title" holds the title made for the next bug reports, once it exists.
 // "fixture-runs/<run>.jsonl" logs each turn the run received.
 package main
 
@@ -38,6 +39,22 @@ func init() {
 func runtimeAdapters(root string) map[string]launch.Adapter {
 	a := fixtureAdapter{root}
 	return map[string]launch.Adapter{"claude": a, "codex": a, "opencode": a}
+}
+
+// titleMaker waits for the scripted title.
+func titleMaker(root string) func(context.Context, string) (string, error) {
+	return func(ctx context.Context, _ string) (string, error) {
+		for {
+			if title, err := os.ReadFile(filepath.Join(root, "fixture.title")); err == nil {
+				return string(title), nil
+			}
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
 }
 
 type fixtureAdapter struct{ root string }

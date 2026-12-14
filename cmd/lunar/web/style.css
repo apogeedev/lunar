@@ -130,6 +130,7 @@ nav a .count { flex: none; margin-left: auto; }
 
 .build { display: flex; flex: none; align-items: center; gap: 6px; height: 34px; margin-top: auto; padding: 0 14px; border-top: 1px solid var(--line); color: var(--muted); }
 .build .mono { min-width: 0; overflow: hidden; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.build .icon-button { margin-left: auto; }
 
 /* The state of an agent. Wording carries it; the dot only repeats it. */
 .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dot); }
@@ -821,6 +822,9 @@ dialog.launcher[open], .launcher form { display: flex; flex-direction: column; m
 .launch-strip .launch-id { min-width: 0; overflow: hidden; color: var(--work-text); font-size: 10.5px; text-overflow: ellipsis; }
 #launch-card { flex: 1 1 0; min-width: 60px; overflow: hidden; font-size: 12px; text-overflow: ellipsis; }
 .launch-key { flex: none; color: var(--muted); font-size: 10.5px; white-space: nowrap; }
+
+/* Without a card between them. */
+.launch-strip h2 + .launch-key { margin-left: auto; }
 
 .launch-body { min-height: 0; overflow: auto; padding: 14px 16px 16px; }
 .launch-folder { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: var(--muted); font-size: 12px; }

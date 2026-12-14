@@ -86,6 +86,20 @@ async function readTitle(card) {
   }
 }
 
+// Takes the titles of a board just read, so that the rail and the open
+// conversation follow a title that changed.
+export function showTitles({ lanes }) {
+  let changed = false;
+  for (const { id, title } of lanes.flatMap((lane) => lane.cells.flatMap((cell) => cell.cards))) {
+    if (titles.get(id) === title) continue;
+    titles.set(id, title);
+    changed = true;
+  }
+  if (!changed) return;
+  drawRail();
+  view?.header();
+}
+
 const dot = () => el("span", { class: "dot", "aria-hidden": "true" });
 
 // Marks the board cards that have a live run, and counts them in their lane's

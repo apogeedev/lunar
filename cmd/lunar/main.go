@@ -79,6 +79,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	summarizer := summaries.New(agents, summaries.Options{
 		Select: summaries.Codex{}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
 
+	// Closed before the store, after the server stops taking requests.
+	titles := newTitler(store, titleMaker(root))
+	defer titles.Close()
+
 	listener, err := listenLoopback(*addr)
 	if err != nil {
 		flows.Close()
@@ -89,7 +93,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	picker := folderpick.New()
 	defer picker.Close()
 	handler, err := newHandler(store, noticeCodex(appDetect(runtimes.Options{}), summarizer.Recheck), flows, runtimes.Options{},
-		agents, picker, control, summarizer.Opened)
+		agents, picker, control, summarizer.Opened, titles)
 	if err != nil {
 		listener.Close()
 		return err

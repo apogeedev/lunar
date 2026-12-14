@@ -669,3 +669,33 @@ func TestMoveProject(t *testing.T) {
 		t.Fatalf("reopened lanes = %q", got)
 	}
 }
+
+func TestRetitle(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	card, err := s.CreateCard(ctx, "", "First", "words")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct{ from, to, want string }{
+		{"First", "Second", "Second"},
+		{"First", "Third", "Second"}, // changed since
+	} {
+		if err := s.Retitle(ctx, card.ID, step.from, step.to); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Card(ctx, card.ID); err != nil || got.Title != step.want || got.Description != "words" {
+			t.Errorf("%q to %q: %+v, %v", step.from, step.to, got, err)
+		}
+	}
+	if err := s.Retitle(ctx, card.ID, "Second", " "); !errors.Is(err, ErrInvalid) {
+		t.Errorf("blank title: %v", err)
+	}
+	if err := s.Retitle(ctx, "lunar-none", "a", "b"); !errors.Is(err, ErrCardNotFound) {
+		t.Errorf("no such card: %v", err)
+	}
+}

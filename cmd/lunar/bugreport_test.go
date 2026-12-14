@@ -1,0 +1,221 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"lunar/internal/board"
+	"lunar/internal/launch"
+)
+
+// plainAdapter takes any text but one with tabs. It cannot start anything.
+type plainAdapter struct{ launch.Adapter }
+
+func (plainAdapter) FirstTurn(system, prompt string) string { return system + prompt }
+func (plainAdapter) CheckText(text string) error {
+	if strings.Contains(text, "\t") {
+		return launch.ErrUnsupportedTabs
+	}
+	return nil
+}
+
+type bugReports struct {
+	t      *testing.T
+	store  *board.Store
+	titles *titler
+	mux    *http.ServeMux
+}
+
+func newBugReports(t *testing.T, title func(context.Context, string) (string, error)) *bugReports {
+	t.Helper()
+	root := t.TempDir()
+	store, err := board.Open(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	b := &bugReports{t: t, store: store, titles: newTitler(store, title), mux: http.NewServeMux()}
+	t.Cleanup(b.titles.Close)
+	control := launch.New(testRuns(t), store, launch.Options{Workspace: root, Adapters: map[string]launch.Adapter{"plain": plainAdapter{}}})
+	registerInteraction(b.mux, "token", control)
+	registerBugReports(b.mux, "token", store, control, b.titles)
+	return b
+}
+
+func (b *bugReports) post(path, token string, body any) *httptest.ResponseRecorder {
+	b.t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "http://127.0.0.1"+path, strings.NewReader(string(raw)))
+	req.Header.Set(sessionHeader, token)
+	rec := httptest.NewRecorder()
+	b.mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func (b *bugReports) send(report, url string) (card board.Card, prompt string) {
+	b.t.Helper()
+	rec := b.post("/api/bug-reports", "token", map[string]string{"report": report, "url": url, "runtime": "plain"})
+	var out struct {
+		Card   board.Card
+		Prompt string
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusCreated {
+		b.t.Fatalf("status %d, body %q", rec.Code, rec.Body)
+	}
+	return out.Card, out.Prompt
+}
+
+func (b *bugReports) title(id string) string {
+	b.t.Helper()
+	card, err := b.store.Card(context.Background(), id)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	return card.Title
+}
+
+func noTitle(context.Context, string) (string, error) { return "", errors.New("no title") }
+
+func TestBugReportAPI(t *testing.T) {
+	b := newBugReports(t, noTitle)
+	const report = "  The {{.board}} is <blank>\n\nafter a reload \n"
+	const url = "http://127.0.0.1:7420/#conversation=lunar-a1"
+	card, prompt := b.send(report, url)
+	by := fmt.Sprintf("lunar %s (commit %s)", Version, buildCommit())
+	if want := report + "\n\nReported from " + url + " on " + by + "."; card.Description != want {
+		t.Errorf("description %q, want %q", card.Description, want)
+	}
+	if card.Title != board.Title(report) || card.Project != "" || card.Column != board.Draft {
+		t.Errorf("card %+v", card)
+	}
+	if !strings.Contains(prompt, "I was on "+url+" when") || !strings.Contains(prompt, by) ||
+		!strings.HasSuffix(prompt, "\n\n"+strings.TrimRight(report, " \n")) {
+		t.Errorf("prompt %q", prompt)
+	}
+	card, prompt = b.send("No address", "")
+	if !strings.Contains(prompt, "I was on <unknown> when") || !strings.Contains(card.Description, "Reported from <unknown> on") {
+		t.Errorf("without a URL: %q, %q", prompt, card.Description)
+	}
+}
+
+func TestBugReportRefusedBeforeACard(t *testing.T) {
+	b := newBugReports(t, noTitle)
+	for _, tc := range []struct {
+		token, report, runtime string
+		status                 int
+		code                   string
+	}{
+		{"wrong", "It broke", "plain", http.StatusForbidden, "no_session"},
+		{"token", "", "plain", http.StatusBadRequest, "invalid"},
+		{"token", " \n\t ", "plain", http.StatusBadRequest, "invalid"},
+		{"token", "It \x1b[31mbroke", "plain", http.StatusBadRequest, "invalid"},
+		{"token", "It broke\v", "plain", http.StatusBadRequest, "invalid"},
+		{"token", "It\tbroke", "plain", http.StatusBadRequest, "unsupported_tabs"},
+		{"token", "It broke", "other", http.StatusUnprocessableEntity, "runtime_unsupported"},
+		{"token", strings.Repeat("x", maxCardBytes), "plain", http.StatusBadRequest, "invalid"},
+	} {
+		rec := b.post("/api/bug-reports", tc.token, map[string]string{"report": tc.report, "runtime": tc.runtime})
+		if rec.Code != tc.status || !strings.Contains(rec.Body.String(), `"`+tc.code+`"`) {
+			t.Errorf("%.20q on %s: status %d, body %q", tc.report, tc.runtime, rec.Code, rec.Body)
+		}
+	}
+	if got, err := b.store.Read(context.Background()); err != nil || got.CardCount != 0 {
+		t.Errorf("%d cards were made, %v", got.CardCount, err)
+	}
+}
+
+// A missing folder is not taken for the data folder.
+func TestRunNeedsAFolder(t *testing.T) {
+	b := newBugReports(t, noTitle)
+	card, prompt := b.send("It broke", "")
+	for _, body := range []map[string]any{
+		{"key": "a", "runtime": "plain", "prompt": prompt},
+		{"key": "b", "runtime": "plain", "prompt": prompt, "folderId": 0},
+	} {
+		rec := b.post("/api/cards/"+card.ID+"/run", "token", body)
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "folder_not_found") {
+			t.Errorf("%v: status %d, body %q", body, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestBugReportTitle(t *testing.T) {
+	type answer struct {
+		title string
+		err   error
+	}
+	answers, asked := make(chan answer), make(chan string, 1)
+	b := newBugReports(t, func(_ context.Context, report string) (string, error) {
+		asked <- report
+		a := <-answers
+		return a.title, a.err
+	})
+	ctx := context.Background()
+
+	// The response does not wait for the title.
+	card, _ := b.send(" The board is blank\n", "")
+	if got := <-asked; got != " The board is blank\n" {
+		t.Errorf("asked for a title of %q", got)
+	}
+	if got := b.title(card.ID); got != "The board is blank" {
+		t.Errorf("first title %q", got)
+	}
+	answers <- answer{title: "Board stays blank after a reload"}
+	b.titles.jobs.Wait()
+	if got := b.title(card.ID); got != "Board stays blank after a reload" {
+		t.Errorf("generated title %q", got)
+	}
+
+	card, _ = b.send("It broke", "")
+	<-asked
+	if err := b.store.Retitle(ctx, card.ID, "It broke", "Mine"); err != nil {
+		t.Fatal(err)
+	}
+	answers <- answer{title: "Generated"}
+	b.titles.jobs.Wait()
+	if got := b.title(card.ID); got != "Mine" {
+		t.Errorf("an edited title became %q", got)
+	}
+
+	card, _ = b.send("It failed", "")
+	<-asked
+	answers <- answer{err: errors.New("no answer")}
+	b.titles.jobs.Wait()
+	if got := b.title(card.ID); got != "It failed" {
+		t.Errorf("after a failure the title is %q", got)
+	}
+}
+
+func TestClosedTitlerStopsItsWork(t *testing.T) {
+	ended := false
+	b := newBugReports(t, func(ctx context.Context, _ string) (string, error) {
+		<-ctx.Done()
+		time.Sleep(20 * time.Millisecond) // as a process takes to end
+		ended = true
+		return "Late", nil
+	})
+	card, _ := b.send("It broke", "")
+	b.titles.Close()
+	if !ended {
+		t.Error("Close returned while a title was being made")
+	}
+	if got := b.title(card.ID); got != "It broke" {
+		t.Errorf("title %q", got)
+	}
+	ended = false
+	b.send("Another", "")
+	b.titles.Close()
+	if ended {
+		t.Error("a title was begun after Close")
+	}
+}

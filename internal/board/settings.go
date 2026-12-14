@@ -19,6 +19,10 @@ const (
 	ModeYOLO PermissionMode = "yolo"
 )
 
+// DataFolder is the folder ID by which PrepareLaunch knows the data root. It is
+// not registered, so Settings does not list it.
+const DataFolder int64 = -1
+
 const permissionModeKey = "permission_mode"
 
 var (
@@ -201,12 +205,20 @@ func (s *Store) RemoveFolder(ctx context.Context, id int64) error {
 	})
 }
 
-// PrepareLaunch revalidates a registered folder and snapshots the permission
+// PrepareLaunch revalidates a registered folder, or DataFolder, and snapshots the permission
 // mode. Every launch must take its working directory and mode from here.
 func (s *Store) PrepareLaunch(ctx context.Context, folderID int64) (Launch, error) {
 	var launch Launch
 	err := s.locked(ctx, func(c catalog) error {
-		err := c.tx.QueryRowContext(ctx, `SELECT path FROM folders WHERE id = ?`, folderID).Scan(&launch.Dir)
+		var err error
+		if folderID == DataFolder {
+			if launch.Dir, _, err = canonicalDir(s.root); err != nil {
+				return err
+			}
+			launch.PermissionMode, err = c.permissionMode(ctx)
+			return err
+		}
+		err = c.tx.QueryRowContext(ctx, `SELECT path FROM folders WHERE id = ?`, folderID).Scan(&launch.Dir)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("folder %d: %w", folderID, ErrFolderNotFound)
 		}

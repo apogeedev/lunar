@@ -64,6 +64,7 @@ type Project struct {
 
 // Store is the product data under one data root. It is safe for concurrent use.
 type Store struct {
+	root    string
 	catalog *sql.DB
 	cards   *bdd.DB
 }
@@ -96,7 +97,7 @@ func Open(ctx context.Context, root string) (*Store, error) {
 	}
 	// One connection also serializes operations within this process.
 	db.SetMaxOpenConns(1)
-	s := &Store{catalog: db}
+	s := &Store{root: root, catalog: db}
 
 	err = s.locked(ctx, func(c catalog) error {
 		if _, err := c.tx.ExecContext(ctx, catalogSchema); err != nil {
@@ -450,6 +451,25 @@ func (s *Store) Move(ctx context.Context, id, project string, column Column) err
 			update.Status = &status
 		}
 		_, err = s.cards.UpdateCard(ctx, id, update)
+		return err
+	})
+}
+
+// Retitle changes a card's title to `to` if it is still `from`. A card titled
+// otherwise since is left alone, without an error.
+func (s *Store) Retitle(ctx context.Context, id, from, to string) error {
+	if strings.TrimSpace(to) == "" {
+		return fmt.Errorf("card needs a title: %w", ErrInvalid)
+	}
+	return s.locked(ctx, func(catalog) error {
+		card, err := s.cards.GetCard(ctx, id)
+		if errors.Is(err, bdd.ErrNotFound) {
+			return fmt.Errorf("card %q: %w", id, ErrCardNotFound)
+		}
+		if err != nil || card.Title != from {
+			return err
+		}
+		_, err = s.cards.UpdateCard(ctx, id, bdd.UpdateCard{Title: &to, Actor: actor})
 		return err
 	})
 }

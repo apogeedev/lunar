@@ -193,3 +193,32 @@ func TestLaunchRevalidatesFolder(t *testing.T) {
 		t.Errorf("add the link target: %+v, %v", other, err)
 	}
 }
+
+func TestDataFolder(t *testing.T) {
+	ctx := context.Background()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, link := filepath.Join(base, "root"), filepath.Join(base, "link")
+	if err := errors.Join(os.Mkdir(root, 0o755), os.Symlink(root, link)); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(ctx, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetPermissionMode(ctx, ModeYOLO); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.PrepareLaunch(ctx, DataFolder); err != nil || got != (Launch{Dir: root, PermissionMode: ModeYOLO}) {
+		t.Errorf("launch in the data folder: %+v, %v", got, err)
+	}
+	if _, err := s.PrepareLaunch(ctx, 0); !errors.Is(err, ErrFolderNotFound) {
+		t.Errorf("launch without a folder: %v", err)
+	}
+	if got, err := s.Settings(ctx); err != nil || len(got.Folders) != 0 {
+		t.Errorf("settings list %+v, %v", got.Folders, err)
+	}
+}

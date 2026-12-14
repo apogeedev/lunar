@@ -16,7 +16,7 @@ first run only) and starts `run.mjs`, whose `registry` lists every script.
 | --- | --- | --- |
 | `smoke`, `overview`, `folders`, `live`, `teardown`, `resume` | full | full |
 | `launcher`, `composer`, `decisions` | opening journey (`--quick`, see [below](#quick-journeys)) | full |
-| `projects`, `refresh`, `collapse`, `settings`, `conversation`, `onboarding`, `history`, `resume-actions` | only if named in `SMOKE_EXTRA` | full |
+| `projects`, `refresh`, `collapse`, `settings`, `conversation`, `onboarding`, `history`, `resume-actions`, `bug-report` | only if named in `SMOKE_EXTRA` | full |
 
 `SMOKE_EXTRA` takes names from this table, without `.mjs`, separated by commas
 only. A named script always runs in full, so `SMOKE_EXTRA=composer` replaces its
@@ -49,6 +49,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | Questions, permissions and approvals, plans | `SMOKE_EXTRA=decisions` |
 | A card's history, summaries, navigation | `SMOKE_EXTRA=history` |
 | Continuing a conversation, its picker | `SMOKE_EXTRA=resume-actions` (`resume` is full) |
+| Reporting a bug from the left bar | `SMOKE_EXTRA=bug-report` |
 | A smoke script, changed or new | that script, in full |
 | The shared harness or seed, browser code used everywhere, broad or unrelated workflows | `make smoke-full` |
 
@@ -237,6 +238,11 @@ touch, Resume pressed twice for a session that is gone, and two tabs playing
 continuations of different ancestors at once). They use `bin/lunar-fixture`
 and seeded runs; none can fork a provider session, so a Resume that succeeds is
 covered by the Go tests of `internal/launch` and the adapters.
+
+`bug-report.mjs` drives the Report bug dialog on
+`bin/lunar-fixture` with no folder registered: its keys and focus, the card and
+run it makes, a scripted title that replaces the first one without a reload, and
+failed, lost and refused launches, each ending in one card and one live run.
 
 `conversation.mjs` needs `go` and `tmux`: it seeds
 real tmux runs with scripted events through `qa/smoke/seed`, as nothing here

@@ -494,3 +494,32 @@ func TestContinuationProviderExitsDuringTrust(t *testing.T) {
 		t.Fatalf("live runs %+v, %v", live, err)
 	}
 }
+
+// A run in the data folder is continued there, though no folder is registered
+// for it.
+func TestRunInDataFolderContinuesThere(t *testing.T) {
+	f := newFixture(t, "")
+	ctx := context.Background()
+	root, err := filepath.EvalSymlinks(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := f.request("k1")
+	req.FolderID = board.DataFolder
+	first, err := f.c.Launch(ctx, req)
+	if err != nil || first.Cwd != root {
+		t.Fatalf("launch: %+v, %v", first, err)
+	}
+	if again, err := f.c.Launch(ctx, req); err != nil || again.ID != first.ID {
+		t.Fatalf("retry: %+v, %v", again, err)
+	}
+	f.until(first.ID, "delivery", delivered)
+	if _, err := f.m.End(ctx, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	next, err := f.c.Continue(ctx, Continuation{Key: "k2", CardID: f.card.ID, SourceID: first.ID,
+		Mode: runs.StartHandoff, Runtime: "fake", Model: "m", Context: "earlier"})
+	if err != nil || next.ID == first.ID || next.Cwd != root {
+		t.Fatalf("continue: %+v, %v", next, err)
+	}
+}
