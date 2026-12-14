@@ -2,10 +2,10 @@
 //
 // A draft belongs to one run in one tab: { text, attempt, cancels }. `attempt`
 // is a send that was not confirmed, { id, text, replaces, request, after,
-// emptied }: until its fate is known only that request may be repeated, which
-// Lunar accepts once. `after` is the last event the page knew of when it was
-// made, and `emptied` means that its text has left the composer, so that
-// whatever is there was typed since.
+// sentAt, emptied }: until its fate is known only that request may be repeated,
+// which Lunar accepts once. `after` is the last event the page knew of when it was
+// made, `sentAt` the time then, and `emptied` means that its text has left the
+// composer, so that whatever is there was typed since.
 // `cancels` are the withdrawals, { input, op }, whose text has not come back yet;
 // repeating one returns the same answer. One marked `held` is not repeated until
 // asked for and confirmed, because this tab may only hold a copy of it.
@@ -98,8 +98,8 @@ export function escapeAction(view, run, activity) {
 // that waits, or whose delivery failed or is in doubt, shows in a box above the
 // composer. `place` decides this anew at every change, from what it kept before:
 // { marks, floor }, where `marks` holds by input id { text, after, ack, at,
-// since, boxed, shown, gone }, and no later message has its round at or before
-// event `floor`.
+// since, boxed, shown, gone }, `since` being when its hold began, and no later
+// message has its round at or before event `floor`.
 
 // How long a message may be held for an idle agent before it counts as waiting.
 export const HOLD_MS = 2000;
@@ -119,8 +119,15 @@ function roundOf({ text, after, ack }, record, floor = 0) {
 }
 
 // Decides where each message shows, as { bubbles: [{ id, text }], boxes: Set of
-// "kickoff" and "queue", wait }, along with what to keep for the next time. `wait`
-// is when time alone will change that, in ms, or null.
+// "kickoff" and "queue", hidden, wait }, along with what to keep for the next time.
+// `wait` is when time alone will change that, in ms, or null.
+//
+// A runtime may record a message with its text altered, and only Lunar's
+// acknowledgment tells then that the round is that message's. Until it does, the
+// first user message that could be it is not shown beside it: the transcript is to
+// leave out everything from event `hidden` on, which is Infinity for nothing. That
+// lasts until the next view at most while the message is queued, and until Lunar
+// settles the delivery once it is being sent.
 //
 //   view     the interaction view last read, and `seen` the last event from before
 //            it was
@@ -136,6 +143,20 @@ export function place(before, { view = null, seen, ended = false, attempt = null
   const boxes = new Set();
   let wait = null;
   let floor = Math.max(before.floor, kickoff?.ackSeq ?? 0);
+  let hidden = Infinity;
+  // The round of a message, if the transcript shows it.
+  const find = (mark, above) => {
+    const at = roundOf(mark, record, above);
+    return at < hidden ? at : undefined;
+  };
+  // A round with the very text of another message on its way is that one's.
+  const pending = [kickoff, queue].filter((item) => item && item.ackSeq === undefined && !["cancelled", "delivered"].includes(item.state));
+  const texts = new Set([...pending, attempt].filter(Boolean).map(({ text }) => text.trim()));
+  const conceal = ({ after, ack }, above) => {
+    if (ack !== undefined || after === undefined) return;
+    const round = record.users.find((user) => user.seq > Math.max(after, above) && !texts.has(user.text.trim()));
+    if (round) hidden = Math.min(hidden, round.seq);
+  };
   const bubble = (id, mark) => {
     marks.set(id, { ...mark, shown: true });
     bubbles.push({ id, text: mark.text });
@@ -144,14 +165,23 @@ export function place(before, { view = null, seen, ended = false, attempt = null
   // One that has left its slot was delivered, so its round is on its way: the
   // acknowledged event, or else one that any later read brings.
   for (const [id, was] of before.marks) {
-    if ([kickoff?.id, queue?.id, attempt?.id, lost].includes(id)) continue;
-    const at = was.shown ? roundOf(was, record, floor) : was.at;
+    if ([kickoff?.id, queue?.id, attempt?.id].includes(id)) continue;
+    if (id === lost) {
+      // Lunar may turn out to hold it, and has then held it since it was sent.
+      marks.set(id, { ...was, shown: false });
+      continue;
+    }
+    const at = was.shown ? find(was, floor) : was.at;
     floor = Math.max(floor, was.ack ?? at ?? 0);
     if (!was.shown || at !== undefined) continue;
     const gone = was.gone ?? record.begun;
-    if (was.ack !== undefined || record.done <= gone) bubble(id, { ...was, gone });
+    if (was.ack !== undefined || record.done <= gone) {
+      conceal(was, floor);
+      bubble(id, { ...was, gone });
+    }
   }
 
+  let above = floor; // the last event that belongs to an earlier message
   for (const [slot, item] of [["kickoff", kickoff], ["queue", queue]]) {
     if (!item) continue;
     const { shown = false, ...was } = before.marks.get(item.id) ?? {};
@@ -159,11 +189,13 @@ export function place(before, { view = null, seen, ended = false, attempt = null
     const waits = item.state === "queued";
     // While it was still waiting, nothing the page held could be its round.
     const known = [was.after, waits ? seen : undefined].filter((seq) => seq !== undefined);
-    const after = item.afterSeq ?? (first ? 0 : known.length ? Math.max(...known) : undefined);
+    const after = item.afterSeq ?? (known.length ? Math.max(...known) : first ? 0 : undefined);
     const mark = { ...was, text: item.text, after, ack: item.ackSeq };
-    mark.at = roundOf(mark, record, first ? 0 : floor);
+    const from = first ? 0 : above;
+    mark.at = find(mark, from);
     marks.set(item.id, mark);
     if (item.state === "cancelled") continue;
+    above = Math.max(above, mark.ack ?? mark.at ?? 0);
     if (item.state === "delivered") {
       // Before any event was read, the round is simply not loaded yet.
       if (mark.ack !== undefined && mark.at === undefined && (record.loaded || shown)) bubble(item.id, mark);
@@ -174,6 +206,7 @@ export function place(before, { view = null, seen, ended = false, attempt = null
       continue;
     }
     if (mark.at !== undefined) continue;
+    conceal(mark, from);
     // Nothing can come before the first prompt, so it never counts as waiting.
     if (waits && !first) {
       if (view.activity === "idle") mark.since ??= now;
@@ -189,13 +222,13 @@ export function place(before, { view = null, seen, ended = false, attempt = null
   }
 
   if (attempt && attempt.id !== queue?.id) {
-    const last = marks.get(queue?.id);
-    const above = Math.max(floor, last?.ack ?? last?.at ?? 0);
     const after = attempt.after === undefined ? undefined : Math.max(attempt.after, above);
-    const mark = before.marks.get(attempt.id) ?? { text: attempt.text, after };
-    const at = roundOf(mark, record);
-    if (at === undefined) bubble(attempt.id, mark);
-    else marks.set(attempt.id, { ...mark, at, shown: false });
+    const mark = before.marks.get(attempt.id) ?? { text: attempt.text, after, since: attempt.sentAt ?? now };
+    const at = find(mark, 0);
+    if (at === undefined) {
+      conceal(mark, 0);
+      bubble(attempt.id, mark);
+    } else marks.set(attempt.id, { ...mark, at, shown: false });
   }
-  return { marks, floor, bubbles, boxes, wait };
+  return { marks, floor, bubbles, boxes, hidden, wait };
 }

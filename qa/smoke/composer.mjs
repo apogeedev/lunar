@@ -835,6 +835,39 @@ try {
       && (await history()).split(" ").every((entry) => wanted.includes(entry)), await history());
   }
 
+  // The runtime alters the text, and its round is read before Lunar says which
+  // event that is: with the send unanswered, then answered but unacknowledged.
+  slotted = { ...slotted, activity: "idle" };
+  await enter("hello from QA");
+  await tab.evaluate(() => {
+    window.follow("hello from QA");
+    const count = (text) => [...document.querySelectorAll(".turns .message.user")]
+      .filter((node) => node.checkVisibility() && node.querySelector(".typed")?.textContent === text).length;
+    window.pairs = [];
+    const note = () => {
+      const now = `${count("hello from QA")}${count("Hello from QA")}`;
+      if (window.pairs.at(-1) !== now) window.pairs.push(now);
+    };
+    note();
+    new MutationObserver(note).observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+  });
+  await until(() => put);
+  const pairs = async () => (await tab.evaluate(() => window.pairs)).join(" ");
+  append(round("Hello from QA"), ["message", { id: "reply", role: "assistant", text: "Good day, QA" }]);
+  await readOnce("/events");
+  await tab.waitForTimeout(1500);
+  check("a round with altered text does not show beside the message, before the answer", (await pairs()) === "10", await pairs());
+  await answerPut({ afterSeq: seq - 2 });
+  await readOnce("/interaction");
+  await tab.waitForTimeout(1500);
+  check("nor before the acknowledgment", (await pairs()) === "10" && (await tab.getByText("Good day, QA").count()) === 0, await pairs());
+  acknowledge(seq - 1);
+  check("which puts it in the message's place, with what follows", await until(async () => (await pairs()) === "10 01")
+    && await tab.getByText("Good day, QA").isVisible(), await pairs());
+  append(["status", { state: "idle" }]);
+  await tab.waitForTimeout(1500);
+  check("for good", (await pairs()) === "10 01", await pairs());
+
   step("A message to an idle agent that goes wrong");
   const bubble = (text) => tab.locator(".turns .message.user[data-sent]").filter({ hasText: text });
   const boxed = async (text) => (await slot.count()) === 1 && (await slot.locator(".typed").textContent()) === text;
@@ -884,6 +917,26 @@ try {
     && (await slot.count()) === 0 && await until(() => boxed("held for you"), 5000) && (await bubble("held for you").count()) === 0);
   await slot.getByRole("button", { name: "Cancel and edit" }).click();
   check("and can be taken back", await until(async () => (await field.inputValue()) === "held for you") && (await slot.count()) === 0);
+
+  // Lunar holds it from the start, but its answer takes longer than the hold.
+  let stored = null;
+  const tardy = async (route) => { stored = { route, response: await route.fetch() }; };
+  await tab.route("**/queue", tardy);
+  await until(() => act.isEnabled());
+  await field.press("Enter");
+  await until(() => stored);
+  await tab.waitForTimeout(2600);
+  const answered = await stored.response.json();
+  check("a slow answer leaves it shown as sent", answered.queue.state === "queued" && answered.activity === "idle"
+    && (await bubble("held for you").count()) === 1 && (await slot.count()) === 0);
+  await stored.route.fulfill({ response: stored.response });
+  await tab.waitForTimeout(350);
+  check("and then puts it in the queued box at once", await boxed("held for you") && (await bubble("held for you").count()) === 0
+    && await slot.getByRole("button", { name: "Cancel and edit" }).isVisible());
+  await tab.unroute("**/queue", tardy);
+  await until(() => slot.getByRole("button", { name: "Cancel and edit" }).isEnabled());
+  await slot.getByRole("button", { name: "Cancel and edit" }).click();
+  await until(async () => (await field.inputValue()) === "held for you" && (await slot.count()) === 0);
 
   // The page has yet to hear that the agent is working.
   const before = await (await tab.waitForResponse("**/api/runs")).json();

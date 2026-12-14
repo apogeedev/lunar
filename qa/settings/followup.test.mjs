@@ -107,6 +107,37 @@ test("white space at the ends does not matter, and an altered text goes by its a
   assert.deepEqual(through({ view: view(), record: altered }, { view: view({ state: "delivered", ackSeq: 6 }), record: altered }), ["a", ""]);
 });
 
+test("a round that may be an altered message is left out until that is known", () => {
+  const hiddenAfter = (...steps) => {
+    let placed = nothingPlaced;
+    return steps.map((step) => {
+      placed = place(placed, { now: 0, record: events(5), seen: 5, ...step });
+      return placed.hidden;
+    });
+  };
+  const altered = events(7, [said(3, "older"), said(7, "HELLO")]);
+  const view = (state, more) => ({ activity: "working", queue: queue(state, { afterSeq: 5, ...more }) });
+  // Events first, before the answer to the send and before the acknowledgment.
+  assert.deepEqual(hiddenAfter({ attempt: sending }, { attempt: sending, record: altered }, { view: view("sending"), record: altered },
+    { view: view("delivered", { ackSeq: 7 }), record: altered }), [Infinity, 7, 7, Infinity]);
+  // Not this message's after all: both show.
+  const other = { view: view("delivered", { ackSeq: 9 }), record: altered };
+  assert.deepEqual([hiddenAfter(other), through(other)], [[Infinity], ["a"]]);
+  // Never acknowledged: the box and the round both show.
+  assert.deepEqual(hiddenAfter({ view: view("unknown"), record: altered }), [Infinity]);
+  // While it is queued, what came before the last view cannot be its round.
+  const queued = { activity: "working", queue: queue("queued") };
+  assert.deepEqual(hiddenAfter({ view: queued, record: altered }, { view: queued, seen: 7, record: altered }), [7, Infinity]);
+  // A first prompt still waiting does not hold back the round of another message.
+  const kickoff = { id: "kickoff", text: "go", state: "queued" };
+  const exact = { attempt: sending, view: { activity: "idle", kickoff }, record: events(6, [said(6, "hello")]) };
+  assert.deepEqual([hiddenAfter(exact), through(exact)], [[Infinity], ["kickoff"]]);
+  // A round behind one that is left out is not shown yet, so its message stays.
+  const both = { view: { activity: "idle", kickoff: { ...kickoff, state: "sending", afterSeq: 0 } }, attempt: sending,
+    record: events(8, [said(6, "GO"), said(8, "hello")]) };
+  assert.deepEqual([hiddenAfter(both), through(both)], [[6], ["kickoff a"]]);
+});
+
 test("an older round of the same text does not stand in for a newer message", () => {
   const old = events(5, [said(3, "hello")]);
   const again = { ...sending, id: "b" };
@@ -143,6 +174,15 @@ test("a message held for an idle agent moves to a box after a while", () => {
   assert.equal(place(nothingPlaced, { view, now: 100 }).wait, HOLD_MS);
   assert.deepEqual(through({ view, now: 100 }, { view, now: 99 + HOLD_MS }, { view, now: 100 + HOLD_MS }, { view, now: 101 + HOLD_MS }),
     ["a", "a", "[queue]", "[queue]"]);
+});
+
+test("the hold of a message counts from when it was sent, not from Lunar's answer", () => {
+  const view = { activity: "idle", queue: queue("queued") };
+  const attempt = { ...sending, sentAt: 100 };
+  assert.deepEqual(through({ attempt, now: 100 }, { view, now: 99 + HOLD_MS }, { view, now: 100 + HOLD_MS }), ["a", "a", "[queue]"]);
+  assert.deepEqual(through({ attempt, now: 100 }, { attempt, now: 600 + HOLD_MS }, { view, now: 600 + HOLD_MS }), ["a", "a", "[queue]"]);
+  // Nor from when a send without an answer is found to be held.
+  assert.deepEqual(through({ attempt, now: 100 }, { lost: "a", now: 200 }, { view, now: 600 + HOLD_MS }), ["a", "", "[queue]"]);
 });
 
 test("a first prompt is a bubble from the start, however long it waits", () => {

@@ -196,7 +196,8 @@ const SEND_REFUSED = {
 // The composer of one run. `activity()` is the run's state as the header shows
 // it, and `ended()` is called after the session was ended from here. `record()` is
 // what the transcript holds (see `place`), which draws the messages given to
-// `show`; `sent()` is called just before it is given one sent from here.
+// `show` and leaves out the events from the one given with them on; `sent()` is
+// called just before it is given one sent from here.
 export function composer(first, { activity, ended, record, show, sent }) {
   const id = first.id;
   let run = first;
@@ -327,7 +328,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
       slots.replaceChildren(...nodes);
       if (focused && !over) input.focus();
     }
-    show(placed.bubbles);
+    show(placed.bubbles, placed.hidden);
   }
 
   // For a change of the transcript or the time, which leaves the draft alone.
@@ -436,7 +437,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
     const again = Boolean(before.attempt);
     // An idle agent takes it at once, so it shows as sent before Lunar answers.
     const emptied = !again && !replaces && activity() === "idle";
-    const attempt = { ...attemptFor(before, { text, replaces, request, after: latest() }, () => crypto.randomUUID()), emptied };
+    const attempt = { ...attemptFor(before, { text, replaces, request, after: latest(), sentAt: Date.now() }, () => crypto.randomUUID()), emptied };
     act(async () => {
       if (!change(id, (draft) => ({ ...draft, text: emptied ? "" : text, attempt }))) {
         saveDraft(id, { ...before, text });

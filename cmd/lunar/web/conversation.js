@@ -787,7 +787,10 @@ function conversation(card, pinned, run) {
   let loaded = false;
   let follow = true;
   const nodes = new Map(); // every key of an item -> { node, signature }
-  let rounds = []; // the nodes of the recorded items, in order
+  // The recorded items in order, as [{ node, user }], `user` being the event of a
+  // user message.
+  let rounds = [];
+  let hidden = Infinity; // the user message from which on they are left out (see `place`)
   let sent = []; // messages that are not recorded yet, as [{ id, text, node }]
   // What the composer needs to know of the events held (see `place`).
   const record = { loaded: false, last: 0, begun: 0, done: 0, users: [] };
@@ -973,20 +976,27 @@ function conversation(card, pinned, run) {
 
   // Puts what is sent but not recorded yet after the last recorded item.
   function lay() {
-    arrange(list, [...rounds, ...sent.map(({ node }) => node)]);
-    empty.hidden = rounds.length > 0 || decidingId !== null || (record.loaded && sent.length > 0);
+    const cut = rounds.findIndex(({ user }) => user >= hidden);
+    const visible = (cut < 0 ? rounds : rounds.slice(0, cut)).map(({ node }) => node);
+    arrange(list, [...visible, ...sent.map(({ node }) => node)]);
+    empty.hidden = visible.length > 0 || decidingId !== null || (record.loaded && sent.length > 0);
   }
 
-  // Draws the messages `wanted`, [{ id, text }], just as their rounds will be.
-  function showSent(wanted) {
-    if (wanted.length === sent.length && wanted.every(({ id, text }, i) => id === sent[i].id && text === sent[i].text)) return;
+  // Draws the messages `wanted`, [{ id, text }], just as their rounds will be, and
+  // leaves out what is recorded from event `from` on.
+  function showSent(wanted, from) {
+    if (from === hidden && wanted.length === sent.length && wanted.every(({ id, text }, i) => id === sent[i].id && text === sent[i].text)) return;
+    hidden = from;
     sent = wanted.map(({ id, text }) => sent.find((was) => was.id === id && was.text === text) ?? {
       id,
       text,
       node: el("article", { class: "message user", "data-anchor": "", "data-sent": id },
         ...itemBody({ type: "message", role: "user", parts: [{ type: "text", text }] })),
     });
-    keepingPlace(lay);
+    keepingPlace(() => {
+      lay();
+      hideDecided();
+    });
   }
 
   function draw() {
@@ -996,7 +1006,7 @@ function conversation(card, pinned, run) {
       .map(({ seq, parts }) => ({ seq, text: parts.map((part) => part.text ?? "").join("\n") }));
     keepingPlace(() => {
       const restoreFocus = holdFocus(list, nodes);
-      rounds = shown.map((block) => {
+      const nodeOf = (block) => {
         if (block.type === "cluster") return block.tools.length > 1 ? cluster(block, taken) : toolRow(block.tools[0]);
         const entry = row(block, () => el("article", { "data-anchor": "" }));
         entry.node.dataset.key = block.key;
@@ -1008,7 +1018,11 @@ function conversation(card, pinned, run) {
           entry.node.replaceChildren(...itemBody(block, current.run.runtime, current.ended));
         }
         return entry.node;
-      });
+      };
+      rounds = shown.map((block) => ({
+        node: nodeOf(block),
+        user: block.type === "message" && block.role === "user" ? block.seq : undefined,
+      }));
       lay();
       // In the same go, so that a round and its message never show together.
       composing?.refresh();
