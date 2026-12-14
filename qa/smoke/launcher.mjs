@@ -591,15 +591,33 @@ try {
   await trust.waitFor();
   check("it names the runtime and folder", (await banner.textContent()).includes(`Claude Code needs your permission to open ${repo}`));
   check("nothing is sent while waiting", !turns().includes("After trust"));
+  // The prompt is a message of the conversation from the start, not in a box.
+  const said = conversation.locator(".turns .message.user").filter({ hasText: "After trust" });
+  const boxes = conversation.locator('[data-slot="kickoff"]');
+  check("the prompt shows as a message, which the banner says is waiting", await until(async () => (await said.count()) === 1)
+    && (await boxes.count()) === 0 && (await banner.textContent()).includes("Your prompt will be sent after folder access is confirmed"));
+  check("with nothing said about an empty conversation", await until(() => conversation.locator(".empty").isHidden()));
   await banner.getByRole("button", { name: "Cancel launch" }).click();
   await launcher.waitFor();
   await until(() => prompt.isEditable());
   check("cancelling returns to the kept prompt", (await value("#launch-prompt")) === "After trust");
   check("and sends nothing", !turns().includes("After trust"));
   await start.click();
+  await trust.waitFor();
+  await until(async () => (await said.count()) === 1);
+  await conversation.evaluate((root) => {
+    window.shown = new Set();
+    new MutationObserver(() => {
+      const typed = [...root.querySelectorAll(".turns .message.user")].filter((node) => node.textContent.includes("After trust"));
+      window.shown.add(`${typed.length} ${root.querySelectorAll('[data-slot="kickoff"]').length}`);
+    }).observe(root, { subtree: true, childList: true });
+  });
   await trust.click();
   check("trusting delivers the prompt", await until(() => turns().includes("After trust")));
   check("the banner clears", await until(() => banner.isHidden()));
+  check("its round takes the message's place, without a gap or a second one",
+    await until(async () => (await said.count()) === 1 && (await said.getAttribute("data-sent")) === null)
+      && (await page.evaluate(() => [...window.shown].join())) === "1 0", await page.evaluate(() => [...window.shown].join()));
   check("the card has not moved", (await column(trustCard)) === "in_progress");
 
   step("A trust answer that is held");
@@ -835,6 +853,8 @@ try {
   await conversation.waitFor();
   check("the refusal is explained", await until(async () => (await banner.textContent()).includes("can’t receive this prompt unchanged")));
   check("nothing is sent", sent(refused) === 0);
+  check("the prompt is in a box, not among the messages", await until(async () => (await conversation.locator('[data-slot="kickoff"]').count()) === 1)
+    && (await conversation.locator(".turns .message.user").count()) === 0);
   await conversation.locator('[data-slot="kickoff"] .dismiss').click();
   check("dismissing it clears the banner", await until(async () => !(await banner.isVisible())));
   await endRun(modeCard);

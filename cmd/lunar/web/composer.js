@@ -1,11 +1,11 @@
-// The live end of a conversation: the follow-up composer, its one queued
-// message, interrupting a turn and ending the session. Every call names the run,
+// The live end of a conversation: the follow-up composer, a message that waits or
+// is in doubt, interrupting a turn and ending the session. Every call names the run,
 // so nothing here can reach a later run of the same card.
 import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from "./adapter.js";
 import { button, clickSequence, dismissOutside, el, icon } from "./dom.js";
 import {
   accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, isEmpty, maySend,
-  reconcile, refused, rejected, turnActive, UNSUPPORTED,
+  nothingPlaced, place, reconcile, refused, rejected, turnActive, UNSUPPORTED,
 } from "./followup.js";
 import { ROUND, SEND } from "./launcher.js";
 
@@ -50,6 +50,10 @@ function saveDraft(run, draft) {
   // and does not bring older text back.
   return store(run, { ...draft, text: "" });
 }
+
+// The sends whose first request is under way, or whose outcome is being looked up.
+// They outlive a view too.
+const flying = new Set();
 
 const change = (run, edit) => saveDraft(run, edit(loadDraft(run)));
 
@@ -189,11 +193,18 @@ const SEND_REFUSED = {
 };
 
 // The composer of one run. `activity()` is the run's state as the header shows
-// it, and `ended()` is called after the session was ended from here.
-export function composer(first, { activity, ended }) {
+// it, and `ended()` is called after the session was ended from here. `record()` is
+// what the transcript holds (see `place`), which draws the messages given to
+// `show`; `sent()` is called just before it is given one sent from here.
+export function composer(first, { activity, ended, record, show, sent }) {
   const id = first.id;
   let run = first;
   let view = null; // the interaction view last read
+  let seen; // the last event held when it was asked for
+  let asked = false; // whether a first read of it has been answered, or failed
+  let placed = nothingPlaced; // where each message shows
+  let holding; // the timer of a message held for an idle agent
+  let typable = false; // whether the change under way leaves the input open
   let over = false;
   let closed = false;
   let busy = false;
@@ -230,42 +241,45 @@ export function composer(first, { activity, ended }) {
       input.value = draft.text;
       resize();
     }
-    unconfirmed.hidden = over || !draft.attempt;
+    unconfirmed.hidden = over || !asked || !draft.attempt || flying.has(draft.attempt.id);
     attempted.textContent = draft.attempt?.text ?? "";
   }
 
   // A continued run that has not been spoken to yet asks what comes next.
   const fresh = () => Boolean(run.lineage) && !view?.kickoff && !view?.queue && !loadDraft(id).attempt;
 
+  // A message shown as sent is not to be replaced, though Lunar may still hold it.
+  const settling = () => view?.queue?.state === "queued" && !placed.boxes.has("queue");
+
   function controls() {
-    input.readOnly = busy;
-    const queued = view?.queue?.state === "queued";
+    input.readOnly = busy && !typable;
+    const queued = placed.boxes.has("queue") && view.queue.state === "queued";
     const waits = queued || activity() !== "idle";
     input.placeholder = fresh() ? "What would you like to do next?"
       : queued ? "Replace the queued message…" : waits ? "Queue a follow-up…" : "Send a follow-up…";
     const label = queued ? "Replace queued" : waits ? "Queue" : "Send";
     send.setAttribute("aria-label", label);
     send.title = `${label} (↵) · ⇧↵ new line`;
-    send.disabled = busy || !canQueue(view) || !input.value.trim() || !maySend(loadDraft(id), input.value);
+    send.disabled = busy || settling() || !canQueue(view) || !input.value.trim() || !maySend(loadDraft(id), input.value);
     retry.disabled = busy || !canQueue(view);
     stop.hidden = !turnActive(run, activity());
     stop.disabled = busy || !view;
     for (const node of slots.querySelectorAll("button")) node.disabled = busy;
   }
 
+  const gone = () => over || view?.run?.state === "ended";
+
   function slot(kind, item) {
-    if (!item || item.state === "delivered" || item.state === "cancelled") return null;
+    if (!placed.boxes.has(kind)) return null;
     const name = kind === "kickoff" ? "Your first message" : "Queued message";
     const refused = UNSUPPORTED[item.error] ? `Not delivered · ${UNSUPPORTED[item.error]}` : "Not delivered";
     let status;
     const actions = [];
-    if (over) {
+    if (gone()) {
       status = item.state === "failed" ? refused : item.state === "queued" ? "Not delivered" : "Delivery unconfirmed";
     } else if (item.state === "queued") {
-      status = kind === "kickoff" ? "Sends when the agent is ready" : "Sends when the agent is idle";
-      if (kind === "queue") actions.push(button("Cancel and edit", { class: "withdraw" }, () => withdraw(item.id, true)));
-    } else if (item.state === "sending") {
-      status = "Sending · waiting for the agent to confirm";
+      status = "Sends when the agent is idle";
+      actions.push(button("Cancel and edit", { class: "withdraw" }, () => withdraw(item.id, true)));
     } else {
       status = item.state === "failed" ? refused
         : "Delivery unconfirmed · it may have reached the agent, and Lunar won’t send it again";
@@ -279,12 +293,17 @@ export function composer(first, { activity, ended }) {
   }
 
   let drawn = "";
-  function draw() {
-    if (closed) return;
+  // Draws every message where it belongs, box and transcript in one go.
+  function arrange() {
+    const { attempt: open } = loadDraft(id);
+    const attempt = !over && open?.emptied && flying.has(open.id) ? open : null;
+    placed = place(placed, { view, seen, ended: gone(), attempt, lost: attempt ? undefined : open?.id, record: record(), now: Date.now() });
+    clearTimeout(holding);
+    if (placed.wait !== null) holding = setTimeout(refresh, placed.wait);
     const { cancels, ...current } = loadDraft(id);
     const draft = over ? current : null;
     const held = cancels.filter((cancel) => cancel.held);
-    const signature = JSON.stringify([over, view?.kickoff, view?.queue, draft?.text, draft?.attempt, held]);
+    const signature = JSON.stringify([over, gone(), [...placed.boxes], view?.kickoff, view?.queue, draft?.text, draft?.attempt, held]);
     if (signature !== drawn) {
       drawn = signature;
       const focused = slots.contains(document.activeElement);
@@ -308,12 +327,37 @@ export function composer(first, { activity, ended }) {
       slots.replaceChildren(...nodes);
       if (focused && !over) input.focus();
     }
+    show(placed.bubbles);
+  }
+
+  // For a change of the transcript or the time, which leaves the draft alone.
+  function refresh() {
+    if (closed) return;
+    arrange();
+    if (!over) controls();
+  }
+
+  function draw() {
+    if (closed) return;
+    arrange();
     showDraft();
     if (!over) controls();
   }
 
-  function apply(next) {
+  // The last event held, which is asked for before a view is.
+  const latest = () => record().loaded ? record().last : undefined;
+
+  function take(next, at) {
     view = next;
+    seen = at;
+  }
+
+  function apply(next, at) {
+    asked = true;
+    // Right after a reload no event may be loaded yet, but a send whose answer
+    // never came remembers the last one from before it.
+    const { attempt } = loadDraft(id);
+    take(next, attempt && attempt.id === next.queue?.id ? at ?? attempt.after : at);
     change(id, (draft) => reconcile(draft, next));
     draw();
   }
@@ -321,9 +365,10 @@ export function composer(first, { activity, ended }) {
   // Reads the interaction view, dropping an answer older than a change made here.
   async function read() {
     const before = writes;
+    const at = latest();
     const next = await loadInteraction(id);
     if (closed || before !== writes) return null;
-    apply(next);
+    apply(next, at);
     return next;
   }
 
@@ -340,6 +385,7 @@ export function composer(first, { activity, ended }) {
         await read();
       } catch (error) {
         console.warn(error);
+        asked = true;
         draw();
       }
     }
@@ -347,8 +393,9 @@ export function composer(first, { activity, ended }) {
     if (!closed) timer = setTimeout(poll, over ? ENDED_MS : LIVE_MS);
   }
 
-  // Runs one change at a time, then reads what became of it.
-  async function act(task) {
+  // Runs one change at a time, then reads what became of it, after which
+  // `settled` is called.
+  async function act(task, settled = () => {}) {
     if (busy || over || closed) return;
     busy = true;
     writes++;
@@ -360,41 +407,56 @@ export function composer(first, { activity, ended }) {
       console.warn(error);
       say("Couldn’t reach Lunar. Nothing was changed from here.");
     }
-    busy = false;
+    busy = typable = false;
     writes++;
     await poll();
+    settled();
     draw();
   }
 
   // Sends `attempt`, which stays in the draft until Lunar says what became of it.
   async function deliver(attempt) {
+    const at = latest();
     try {
-      const next = await sendFollowUp(id, attempt);
+      const { text, replaces, request } = attempt;
+      const next = await sendFollowUp(id, { id: attempt.id, text, replaces, request });
       change(id, (draft) => accepted(draft, attempt.id));
-      view = next;
+      take(next, at);
+      draw();
     } catch (error) {
       console.warn(error);
       if (!refused(error)) return; // the draft keeps the attempt, and says so
       change(id, (draft) => rejected(draft, attempt.id));
+      placed.marks.delete(attempt.id);
+      draw();
       say(UNSUPPORTED[error.code] ? `Not sent. ${UNSUPPORTED[error.code]}` : SEND_REFUSED[error.code] ?? "Lunar refused that message. Your text is kept.");
     }
   }
 
   function submit() {
     const text = input.value;
-    if (!text.trim() || !canQueue(view) || !maySend(loadDraft(id), text)) return;
+    if (!text.trim() || settling() || !canQueue(view) || !maySend(loadDraft(id), text)) return;
     const replaces = view.queue?.state === "queued" ? view.queue.id : "";
     const request = view.request?.id ?? "";
+    const before = loadDraft(id);
+    const again = Boolean(before.attempt);
+    // An idle agent takes it at once, so it shows as sent before Lunar answers.
+    const emptied = !again && !replaces && activity() === "idle";
+    const attempt = { ...attemptFor(before, { text, replaces, request, after: latest() }, () => crypto.randomUUID()), emptied };
     act(async () => {
-      const attempt = attemptFor(loadDraft(id), { text, replaces, request }, () => crypto.randomUUID());
-      const before = loadDraft(id);
-      if (!change(id, (draft) => ({ ...draft, text, attempt }))) {
+      if (!change(id, (draft) => ({ ...draft, text: emptied ? "" : text, attempt }))) {
         saveDraft(id, { ...before, text });
         say(SEND_UNSTORED);
         return;
       }
+      if (!again) flying.add(attempt.id);
+      if (emptied) {
+        typable = true;
+        sent();
+        draw();
+      }
       await deliver(attempt);
-    });
+    }, () => flying.delete(attempt.id));
   }
 
   function resend() {
@@ -510,8 +572,9 @@ export function composer(first, { activity, ended }) {
   }
 
   async function stopTurn(request, unlessQueued) {
+    const at = latest();
     try {
-      view = await interruptRun(id, request, unlessQueued);
+      take(await interruptRun(id, request, unlessQueued), at);
     } catch (error) {
       console.warn(error);
       if (error.code === "queued") return error.code;
@@ -534,8 +597,9 @@ export function composer(first, { activity, ended }) {
     act(async () => {
       // Another tab may have queued something: that comes back first.
       if (await stopTurn(request, true) !== "queued") return;
+      const at = latest();
       const now = await loadInteraction(id);
-      apply(now);
+      apply(now, at);
       if (now.queue?.state === "queued") await cancel(now.queue.id, true);
       else say("Nothing was interrupted: the queued message changed.");
     });
@@ -608,6 +672,8 @@ export function composer(first, { activity, ended }) {
     root,
     end,
     get over() { return over; },
+    // The transcript has read events.
+    refresh,
     // Puts the keyboard in the empty message box.
     focus() {
       if (!over) input.focus({ preventScroll: true });
@@ -633,6 +699,7 @@ export function composer(first, { activity, ended }) {
     close() {
       closed = true;
       clearTimeout(timer);
+      clearTimeout(holding);
       document.removeEventListener("keydown", onKey);
       dialog?.close();
     },

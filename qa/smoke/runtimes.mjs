@@ -605,11 +605,33 @@ try {
       await box.fill("");
     }
 
+    step(`${name}: a message to an idle agent`);
+    // Each way it shows, as messages in the transcript and boxes over the composer.
+    const direct = "Straight to an idle agent";
+    await conversation.evaluate((root, text) => {
+      window.shown = [];
+      window.watching = new MutationObserver(() => {
+        const count = (selector) => [...root.querySelectorAll(selector)].filter((node) => node.checkVisibility() && node.textContent.includes(text)).length;
+        const now = `${count(".turns .message.user")} ${count(".composer .input-slot")}`;
+        if (window.shown.at(-1) !== now) window.shown.push(now);
+      });
+      window.watching.observe(root, { subtree: true, childList: true, attributes: true });
+    }, direct);
+    await say(direct);
+    const directRound = conversation.locator(".turns .message.user:not([data-sent])").filter({ hasText: direct });
+    const took = await until(async () => (await directRound.count()) === 1, 45000);
+    const ways = await page.evaluate(() => { window.watching.disconnect(); return window.shown; });
+    check("it is in the conversation once from start to record, and never in a box", took && ways.filter((way) => way !== "0 0").join() === "1 0" && ways.at(-1) === "1 0", ways.join(", "));
+    await until(() => turns(id, direct) === 1, 45000);
+    await until(async () => (await eventsOf(run)).findLast((e) => e.kind === "status")?.payload.state === "idle", 45000);
+    await idle();
+
     step(`${name}: queue and interrupt`);
     await say("Go SLOW");
     check("it works", await shows(stop) && await until(() => turns(id, "Go SLOW") === 1));
     await say("Queued first");
     await conversation.locator(".queued").getByText("Queued first").waitFor();
+    check("a message to a busy agent is only in the queued box", (await conversation.locator(".turns .message.user").filter({ hasText: "Queued first" }).count()) === 0);
     await box.press("Escape");
     check("Escape takes the queued message back", await until(async () => (await box.inputValue()) === "Queued first") && (await viewOf(run)).queue.state === "cancelled" && await stop.isVisible());
     await say("Queued after all");

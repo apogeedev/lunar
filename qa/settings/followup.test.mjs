@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, maySend, reconcile, refused, rejected, restore } from "../../cmd/lunar/web/followup.js";
+import { accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, HOLD_MS, maySend, nothingPlaced, place, reconcile, refused, rejected, restore } from "../../cmd/lunar/web/followup.js";
 
 const draft = (more) => ({ ...emptyDraft, ...more });
 const attempt = { id: "a", text: "hello" };
@@ -19,6 +19,8 @@ test("a send that Lunar holds is cleared, keeping what was typed since", () => {
   assert.deepEqual(accepted(draft({ text: "hello", attempt }), "a"), emptyDraft);
   assert.deepEqual(accepted(draft({ text: "more", attempt }), "a"), draft({ text: "more" }));
   assert.deepEqual(reconcile(draft({ text: "hello", attempt }), { queue: { id: "a", state: "delivered" } }), emptyDraft);
+  // Text that already left the composer is not there to be cleared again.
+  assert.deepEqual(accepted(draft({ text: "hello", attempt: { ...attempt, emptied: true } }), "a"), draft({ text: "hello" }));
   const other = draft({ text: "hello", attempt });
   assert.equal(reconcile(other, { queue: { id: "z", state: "queued" } }), other);
 });
@@ -69,4 +71,102 @@ test("a held withdrawal is released by asking for it again", () => {
   const held = hold(cancelling(emptyDraft, { input: "q", op: "op1" }));
   assert.deepEqual(held.cancels, [{ input: "q", op: "op1", held: true }]);
   assert.deepEqual(cancelling(held, held.cancels[0]).cancels, [{ input: "q", op: "op1" }]);
+});
+
+// --- Where a message shows ---
+
+const events = (last, users = [], more) => ({ loaded: true, last, begun: 1, done: 1, users, ...more });
+const said = (seq, text) => ({ seq, text });
+const queue = (state, more) => ({ id: "a", text: "hello", state, ...more });
+const sending = { id: "a", text: "hello", after: 5, emptied: true };
+// Places messages through the given steps, keeping what `place` keeps, and gives
+// where they showed after each: "a" for a bubble, "[queue]" for a box.
+const through = (...steps) => {
+  let placed = nothingPlaced;
+  return steps.map((step) => {
+    placed = place(placed, { now: 0, record: events(5), seen: 5, ...step });
+    return [...placed.bubbles.map(({ id }) => id), ...[...placed.boxes].map((slot) => `[${slot}]`)].join(" ");
+  });
+};
+
+test("a message to an idle agent is a bubble until its round is there", () => {
+  const acked = { activity: "working", queue: queue("delivered", { afterSeq: 5, ackSeq: 6 }) };
+  const round = events(6, [said(6, "hello")]);
+  // The interaction view first: an acknowledgment alone leaves no gap.
+  assert.deepEqual(through({ attempt: sending }, { view: { activity: "idle", queue: queue("sending", { afterSeq: 5 }) } },
+    { view: acked }, { view: acked, record: round }), ["a", "a", "a", ""]);
+  // The events first, before the view or even the answer to the send.
+  assert.deepEqual(through({ attempt: sending }, { attempt: sending, record: round }, { view: acked, record: round }), ["a", "", ""]);
+  assert.deepEqual(through({ view: { activity: "idle", queue: queue("sending", { afterSeq: 5 }) }, record: round }), [""]);
+});
+
+test("white space at the ends does not matter, and an altered text goes by its acknowledgment", () => {
+  const view = (more) => ({ activity: "working", queue: { ...queue("sending", { afterSeq: 5 }), text: " hello\n", ...more } });
+  assert.deepEqual(through({ view: view(), record: events(6, [said(6, "hello")]) }), [""]);
+  const altered = events(6, [said(6, "HELLO")]);
+  assert.deepEqual(through({ view: view(), record: altered }, { view: view({ state: "delivered", ackSeq: 6 }), record: altered }), ["a", ""]);
+});
+
+test("an older round of the same text does not stand in for a newer message", () => {
+  const old = events(5, [said(3, "hello")]);
+  const again = { ...sending, id: "b" };
+  assert.deepEqual(through({ attempt: sending, record: old }), ["a"]);
+  // The first is acknowledged but not loaded as the second is sent.
+  const first = { activity: "idle", queue: queue("delivered", { afterSeq: 5, ackSeq: 7 }) };
+  const second = { activity: "idle", queue: { ...queue("queued"), id: "b" } };
+  const one = events(7, [said(7, "hello")]);
+  assert.deepEqual(through({ attempt: sending }, { view: first }, { view: first, attempt: again },
+    { view: first, attempt: again, record: one }, { view: second, record: one },
+    { view: second, record: events(9, [said(7, "hello"), said(9, "hello")]) }), ["a", "a", "a b", "b", "b", ""]);
+  // The slot passes on before the page hears of the acknowledgment.
+  assert.deepEqual(through({ attempt: sending }, { view: second }, { view: second, record: one }, { view: second, record: one }),
+    ["a", "a b", "b", "b"]);
+});
+
+test("a message that left its slot unseen goes after the next whole read", () => {
+  const other = { activity: "working", queue: { ...queue("cancelled"), id: "b" } };
+  assert.deepEqual(through({ attempt: sending }, { view: other }, { view: other, record: events(6, [], { begun: 2 }) },
+    { view: other, record: events(6, [], { begun: 2, done: 2 }) }), ["a", "a", "a", ""]);
+});
+
+test("a busy agent's message waits in a box, until it is sent", () => {
+  for (const activity of ["working", "attention", "starting", "disconnected"]) {
+    assert.deepEqual(through({ attempt: sending }, { view: { activity, queue: queue("queued") } }), ["a", "[queue]"]);
+  }
+  const at = (activity, state, more) => ({ view: { activity, queue: queue(state, more) } });
+  assert.deepEqual(through(at("working", "queued"), at("idle", "queued"), at("idle", "sending", { afterSeq: 5 })), ["[queue]", "[queue]", "a"]);
+  assert.deepEqual(through({ ...at("working", "queued"), record: events(6, [said(6, "hello")]) }), [""]);
+});
+
+test("a message held for an idle agent moves to a box after a while", () => {
+  const view = { activity: "idle", queue: queue("queued") };
+  assert.equal(place(nothingPlaced, { view, now: 100 }).wait, HOLD_MS);
+  assert.deepEqual(through({ view, now: 100 }, { view, now: 99 + HOLD_MS }, { view, now: 100 + HOLD_MS }, { view, now: 101 + HOLD_MS }),
+    ["a", "a", "[queue]", "[queue]"]);
+});
+
+test("a first prompt is a bubble from the start, however long it waits", () => {
+  const view = (state, more) => ({ activity: "starting", kickoff: { id: "kickoff", text: "go", state, ...more } });
+  assert.deepEqual(through({ view: view("queued"), record: undefined }, { view: view("queued"), now: 10 * HOLD_MS },
+    { view: view("sending", { afterSeq: 0 }) }, { view: view("failed") }, { view: view("unknown", { afterSeq: 0 }) }),
+  ["kickoff", "kickoff", "kickoff", "[kickoff]", "[kickoff]"]);
+  assert.deepEqual(through({ view: view("sending", { afterSeq: 1 }), record: events(2, [said(2, "go")]) }), [""]);
+});
+
+test("a message that failed, is in doubt or was never delivered is in a box only", () => {
+  for (const state of ["failed", "unknown"]) {
+    assert.deepEqual(through({ attempt: sending }, { view: { activity: "idle", queue: queue(state) } }), ["a", "[queue]"]);
+  }
+  for (const state of ["queued", "sending"]) {
+    assert.deepEqual(through({ attempt: sending }, { ended: true, view: { queue: queue(state) } }), ["a", "[queue]"]);
+  }
+  assert.deepEqual(through({ attempt: sending }, { lost: "a" }), ["a", ""]);
+  assert.deepEqual(through({ attempt: sending }, { view: { activity: "idle", queue: queue("cancelled") } }), ["a", ""]);
+});
+
+test("after a reload an acknowledged message shows only until its event is read", () => {
+  const view = { activity: "working", queue: queue("delivered", { afterSeq: 5, ackSeq: 6 }) };
+  assert.deepEqual(through({ view, record: undefined }, { view, record: events(5) }, { view, record: events(6) }), ["", "a", ""]);
+  // The round may be on an older page.
+  assert.deepEqual(through({ view, record: events(400) }), [""]);
 });

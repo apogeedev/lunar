@@ -99,7 +99,7 @@ try {
   await pager.focus({ preventScroll: true });
   await page.keyboard.press("Enter");
   check("older turns arrive", await until(async () => (await view.getByText("Earlier turn number 0", { exact: true }).count()) === 1));
-  check("none dropped", (await oldest.count()) === 1 && (await view.locator(".message").count()) === 233);
+  check("none dropped", (await oldest.count()) === 1 && (await view.locator(".message:not([data-sent])").count()) === 233);
   check("the first visible row stays", Math.abs((await anchor.boundingBox()).y - y) < 2, `${(await anchor.boundingBox()).y} vs ${y}`);
   check("the start is dated once it is loaded", /^[A-Z][a-z]{2} \d+ · \d\d:\d\d · session started$/.test(await view.locator(".opening").textContent()) && await view.locator(".opening").isVisible());
   check("no control is left after the final page", await pager.isHidden());

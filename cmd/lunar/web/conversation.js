@@ -787,6 +787,10 @@ function conversation(card, pinned, run) {
   let loaded = false;
   let follow = true;
   const nodes = new Map(); // every key of an item -> { node, signature }
+  let rounds = []; // the nodes of the recorded items, in order
+  let sent = []; // messages that are not recorded yet, as [{ id, text, node }]
+  // What the composer needs to know of the events held (see `place`).
+  const record = { loaded: false, last: 0, begun: 0, done: 0, users: [] };
   const openClusters = new Set(); // keys of calls whose group is expanded
 
   const title = el("h1", {}, titles.get(card) ?? card);
@@ -829,6 +833,10 @@ function conversation(card, pinned, run) {
       composing = composer(run, {
         activity: () => activity(current.run),
         ended: () => pollRuns(),
+        record: () => record,
+        show: showSent,
+        // Whoever sends a message wants to see it, wherever they were reading.
+        sent: () => { follow = true; },
       });
       root.append(composing.root);
       if (!ended) root.querySelector("header").append(composing.end);
@@ -963,12 +971,32 @@ function conversation(card, pinned, run) {
     }
   }
 
+  // Puts what is sent but not recorded yet after the last recorded item.
+  function lay() {
+    arrange(list, [...rounds, ...sent.map(({ node }) => node)]);
+    empty.hidden = rounds.length > 0 || decidingId !== null || (record.loaded && sent.length > 0);
+  }
+
+  // Draws the messages `wanted`, [{ id, text }], just as their rounds will be.
+  function showSent(wanted) {
+    if (wanted.length === sent.length && wanted.every(({ id, text }, i) => id === sent[i].id && text === sent[i].text)) return;
+    sent = wanted.map(({ id, text }) => sent.find((was) => was.id === id && was.text === text) ?? {
+      id,
+      text,
+      node: el("article", { class: "message user", "data-anchor": "", "data-sent": id },
+        ...itemBody({ type: "message", role: "user", parts: [{ type: "text", text }] })),
+    });
+    keepingPlace(lay);
+  }
+
   function draw() {
     const shown = blocks(transcript(events));
     const taken = new Set();
+    record.users = shown.filter((block) => block.type === "message" && block.role === "user")
+      .map(({ seq, parts }) => ({ seq, text: parts.map((part) => part.text ?? "").join("\n") }));
     keepingPlace(() => {
       const restoreFocus = holdFocus(list, nodes);
-      arrange(list, shown.map((block) => {
+      rounds = shown.map((block) => {
         if (block.type === "cluster") return block.tools.length > 1 ? cluster(block, taken) : toolRow(block.tools[0]);
         const entry = row(block, () => el("article", { "data-anchor": "" }));
         entry.node.dataset.key = block.key;
@@ -980,12 +1008,14 @@ function conversation(card, pinned, run) {
           entry.node.replaceChildren(...itemBody(block, current.run.runtime, current.ended));
         }
         return entry.node;
-      }));
+      });
+      lay();
+      // In the same go, so that a round and its message never show together.
+      composing?.refresh();
       hideDecided();
       restoreFocus();
       deciding?.confirmed(shown.filter((block) => block.resolved && !unconfirmed(current.run.runtime, block.request, block.resolved))
         .flatMap((block) => block.keys.map((key) => key.slice("request:".length))));
-      empty.hidden = shown.length > 0 || decidingId !== null;
       empty.textContent = "No messages recorded yet.";
       const more = events.length > 0 && events[0].seq > 1;
       if (!more && document.activeElement === earlier) scroller.focus({ preventScroll: true });
@@ -1003,6 +1033,7 @@ function conversation(card, pinned, run) {
     if (closed || reading || !current.run) return;
     reading = true;
     let more = false;
+    const turn = ++record.begun;
     try {
       const last = events.at(-1)?.seq;
       const page = await loadEvents(current.run.id, last ? { after: last, from: events[0].seq } : { limit: PAGE });
@@ -1013,7 +1044,11 @@ function conversation(card, pinned, run) {
       const fresh = page.filter((event) => event.seq > (events.at(-1)?.seq ?? 0));
       events = lacking.concat(events, fresh);
       more = Boolean(last) && fresh.length === 500;
+      record.loaded = true;
+      record.last = events.at(-1)?.seq ?? 0;
+      if (!more) record.done = turn;
       if (lacking.length || fresh.length || !loaded) draw();
+      else composing?.refresh();
       loaded = true;
     } catch (error) {
       console.warn(error);

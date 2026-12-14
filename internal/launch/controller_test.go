@@ -735,6 +735,45 @@ func TestQueue(t *testing.T) {
 	}
 }
 
+// The page decides from these whether a message waits, and which event is its round.
+func TestViewReportsActivityAndSends(t *testing.T) {
+	f := newFixture(t, "none")
+	ctx := context.Background()
+	run := f.launch()
+	if v := f.view(run.ID); v.Activity != runs.ActivityStarting {
+		t.Fatalf("activity = %q", v.Activity)
+	}
+	f.until(run.ID, "delivered", delivered)
+	f.settle()
+	if err := f.c.Send(ctx, run.ID, Input{ID: "a", Text: "text a"}); err != nil {
+		t.Fatal(err)
+	}
+	v := f.view(run.ID)
+	if v.Activity != runs.ActivityWorking || v.Queue.State != runs.Queued || v.Queue.AfterSeq != nil || v.Queue.AckSeq != nil {
+		t.Fatalf("while working: %q, %+v", v.Activity, v.Queue)
+	}
+	f.idle(run.ID)
+	v = f.until(run.ID, "delivered a", func(v View) bool { return v.Queue.State == runs.Delivered })
+	for _, in := range []*runs.Input{v.Kickoff, v.Queue} {
+		if in.AfterSeq == nil || in.AckSeq == nil || *in.AckSeq <= *in.AfterSeq {
+			t.Fatalf("%s: after %v, acknowledged %v", in.ID, in.AfterSeq, in.AckSeq)
+		}
+	}
+	if *v.Queue.AfterSeq < *v.Kickoff.AckSeq {
+		t.Fatalf("the follow-up was sent after %d, before the kickoff's %d", *v.Queue.AfterSeq, *v.Kickoff.AckSeq)
+	}
+	f.idle(run.ID)
+	if v = f.until(run.ID, "idle", func(v View) bool { return v.Activity == runs.ActivityIdle }); v.Queue.AckSeq == nil {
+		t.Fatalf("queue = %+v", v.Queue)
+	}
+	if _, err := f.c.End(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if v := f.view(run.ID); v.Activity != "" {
+		t.Fatalf("activity of an ended run = %q", v.Activity)
+	}
+}
+
 // An adapter decides for the user only while a run is driven, not while it is
 // read for ending.
 func TestEndDoesNotDrive(t *testing.T) {

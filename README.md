@@ -133,8 +133,9 @@ warning shield if the run skips approval prompts (YOLO); the card ID opens the
 card's details. A tool call is one row. Several in a row form a closed group that
 counts those that succeeded and failed, and shows the one running, or else the
 last. Open a call for its diff or output.
-In a live conversation you can send a follow-up, or queue one while the agent is
-busy; Lunar delivers it once the agent is idle, even with the browser closed.
+In a live conversation you can send a follow-up, which joins the conversation at
+once, or queue one while the agent is busy: it waits above the message box, and
+Lunar delivers it once the agent is idle, even with the browser closed.
 Escape takes a queued message back, then stops the turn. End session stops that
 run's process only. An unsent draft stays with its browser tab.
 A conversation shows controls for what a live run is waiting on: a question

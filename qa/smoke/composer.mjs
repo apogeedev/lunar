@@ -2,8 +2,9 @@
 // data root, real tmux sessions and a real browser. The seeded runs show no
 // runtime screen, so a queued message stays queued and no request is offered;
 // delivery and requests changing under a send or interrupt are covered by the
-// internal/launch tests. Interrupts, requests, stale refusals and unresolved
-// deliveries are scripted.
+// internal/launch tests. Interrupts, requests, stale refusals, acknowledgments
+// and unresolved deliveries are scripted. The seeded first prompt is never sent
+// either, so it stays at the end of each transcript as a message.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -699,6 +700,169 @@ try {
     }
     await tab.close();
   }
+
+  step("A message to an idle agent");
+  const third = (await api("/api/cards", { project, prompt: "Third card" })).id;
+  const three = seed("start", third);
+  started.push(three);
+  let seq = 0; // of the last event
+  const append = (...events) => { seed("append", three, events); seq += events.length; };
+  append(["status", { state: "idle" }]);
+  const tab = await open(third);
+  const field = tab.locator(".composer textarea");
+  const act = tab.locator(".composer .send");
+  const slot = tab.locator('.input-slot[data-slot="queue"]');
+  const unsure = tab.locator(".unconfirmed");
+  // What the interaction view is made to say of the queue, if anything.
+  let slotted = null;
+  const scripted = async (changes = slotted) => ({ ...(await view(three)), ...changes });
+  await tab.route("**/interaction", async (route) => route.fulfill({ json: await scripted() }));
+  const enter = async (text) => { await field.fill(text); await until(() => act.isEnabled()); await field.press("Enter"); };
+  // How a text shows now: as a message not recorded yet, as a round, in a box.
+  await tab.evaluate(() => {
+    window.look = (text) => {
+      const named = (selector) => [...document.querySelectorAll(selector)]
+        .filter((node) => node.checkVisibility() && node.querySelector(".typed")?.textContent === text).length;
+      return { sent: named(".turns .message.user[data-sent]"), round: named(".turns .message.user:not([data-sent])"), box: named(".composer .input-slot") };
+    };
+    // Keeps every way it showed, at each change of the page.
+    window.follow = (text) => {
+      window.seen = [];
+      window.watcher?.disconnect();
+      window.watcher = new MutationObserver(() => {
+        const now = JSON.stringify(window.look(text));
+        if (window.seen.at(-1) !== now) window.seen.push(now);
+      });
+      window.watcher.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+    };
+  });
+  const look = (text) => tab.evaluate((wanted) => window.look(wanted), text);
+  const shows = (text, sent, round, box) => until(async () => JSON.stringify(await look(text)) === JSON.stringify({ sent, round, box }));
+  const history = async () => (await tab.evaluate(() => window.seen)).map((entry) => Object.values(JSON.parse(entry)).join("")).join(" ");
+  let put = null; // a send on its way, held
+  const holdPut = (route) => { put = route; };
+  const answerPut = async (more) => {
+    slotted = { activity: "idle", queue: { id: put.request().postDataJSON().id, text: put.request().postDataJSON().text, state: "sending", afterSeq: seq, ...more } };
+    await put.fulfill({ json: await scripted() });
+    put = null;
+  };
+  const acknowledge = (ackSeq) => { slotted = { activity: "working", queue: { ...slotted.queue, state: "delivered", ackSeq } }; };
+  const round = (text) => ["message", { id: `u${seq + 1}`, role: "user", text }];
+  const readOnce = (path) => tab.waitForResponse((response) => response.url().includes(path));
+
+  await until(async () => (await act.getAttribute("aria-label")) === "Send");
+  await tab.route("**/queue", holdPut);
+  await field.fill("hello there");
+  await until(() => act.isEnabled());
+  const atOnce = await field.evaluate((node) => {
+    window.follow("hello there");
+    node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    return { ...window.look("hello there"), text: node.value, readOnly: node.readOnly, last: document.querySelector(".turns").lastChild.querySelector(".typed").textContent };
+  });
+  check("shows at the end of the transcript as Enter is pressed", JSON.stringify(atOnce)
+    === JSON.stringify({ sent: 1, round: 0, box: 0, text: "", readOnly: false, last: "hello there" }), JSON.stringify(atOnce));
+  await until(() => put);
+  await field.pressSequentially("typed meanwhile");
+  await tab.waitForTimeout(2500);
+  check("and stays so for as long as Lunar takes", await shows("hello there", 1, 0, 0) && await unsure.isHidden() && await act.isDisabled());
+  await answerPut();
+  await readOnce("/interaction");
+  append(round("hello there"));
+  check("its round takes its place, events first", await shows("hello there", 0, 1, 0));
+  acknowledge(seq);
+  await readOnce("/interaction");
+  append(["status", { state: "idle" }]);
+  await tab.waitForTimeout(1500);
+  check("showing once at every change", (await history()) === "100 010", await history());
+  check("what was typed meanwhile is kept", (await field.inputValue()) === "typed meanwhile");
+
+  slotted = { ...slotted, activity: "idle" };
+  await enter("hello there");
+  await tab.evaluate(() => window.follow("hello there"));
+  await until(() => put);
+  await answerPut();
+  acknowledge(seq + 1);
+  await readOnce("/interaction");
+  await tab.waitForTimeout(1200);
+  check("the same text again is another message, beside the older round", await shows("hello there", 1, 1, 0));
+  append(round("hello there"));
+  check("which its own round replaces, acknowledgment first", await shows("hello there", 0, 2, 0));
+  check("again with no gap or overlap", (await history()).split(" ").every((entry) => ["110", "020"].includes(entry)), await history());
+  await tab.reload();
+  await field.waitFor();
+  await tab.waitForTimeout(1500);
+  check("a reload shows neither again", (await tab.locator(".turns .message.user").filter({ hasText: "hello there" }).count()) === 2);
+
+  step("A message to an idle agent that goes wrong");
+  const bubble = (text) => tab.locator(".turns .message.user[data-sent]").filter({ hasText: text });
+  const boxed = async (text) => (await slot.count()) === 1 && (await slot.locator(".typed").textContent()) === text;
+  slotted = { ...slotted, activity: "idle" };
+  await enter("refuse me");
+  await until(() => put);
+  await field.pressSequentially("typed since");
+  await put.fulfill({ status: 409, json: { error: "conflict" } });
+  put = null;
+  check("a refusal gives the text back, with the reason", await until(async () => (await field.inputValue()) === "refuse me\n\ntyped since")
+    && (await bubble("refuse me").count()) === 0 && (await tab.locator(".composer .notice").first().textContent()).includes("changed elsewhere"));
+
+  await enter("lost answer");
+  await until(() => put);
+  const lostID = put.request().postDataJSON().id;
+  await put.abort();
+  put = null;
+  check("a lost answer leaves it unconfirmed", await until(() => unsure.isVisible()) && (await bubble("lost answer").count()) === 0
+    && (await unsure.locator(".typed").textContent()) === "lost answer" && (await field.inputValue()) === "");
+  await tab.reload();
+  check("across a reload", await until(() => unsure.isVisible()));
+  await tab.locator(".retry-send").click();
+  await until(() => put);
+  check("the retry is the same send", put.request().postDataJSON().id === lostID);
+  await answerPut();
+  check("and then shows as sent", await until(async () => (await bubble("lost answer").count()) === 1 && await unsure.isHidden()));
+  await tab.reload();
+  check("also across a reload", await until(async () => (await bubble("lost answer").count()) === 1));
+  append(round("lost answer"), ["status", { state: "idle" }]);
+  acknowledge(seq - 1);
+  check("until its round is there, once", await until(async () => (await bubble("lost answer").count()) === 0
+    && (await tab.locator(".turns .message.user").filter({ hasText: "lost answer" }).count()) === 1));
+  await tab.unroute("**/queue");
+
+  // From here on Lunar answers. It holds what it is sent, as no composer shows.
+  slotted = null;
+  await readOnce("/interaction");
+  await enter("held for you");
+  check("one that Lunar still holds after 2 s moves to the queued box", await until(async () => (await bubble("held for you").count()) === 1)
+    && (await slot.count()) === 0 && await until(() => boxed("held for you"), 5000) && (await bubble("held for you").count()) === 0);
+  await slot.getByRole("button", { name: "Cancel and edit" }).click();
+  check("and can be taken back", await until(async () => (await field.inputValue()) === "held for you") && (await slot.count()) === 0);
+
+  // The page has yet to hear that the agent is working.
+  const before = await (await tab.waitForResponse("**/api/runs")).json();
+  await tab.route("**/api/runs", (route) => route.fulfill({ json: before }));
+  append(working);
+  check("the page still offers Send", (await act.getAttribute("aria-label")) === "Send");
+  const asOf = Date.now();
+  await field.press("Enter");
+  check("one sent to an agent that is busy after all is queued", await until(() => boxed("held for you"), 1500)
+    && (await bubble("held for you").count()) === 0, `${Date.now() - asOf} ms`);
+  await tab.unroute("**/api/runs");
+  await slot.getByRole("button", { name: "Cancel and edit" }).click();
+  await until(async () => (await act.getAttribute("aria-label")) === "Queue" && await act.isEnabled());
+  await field.press("Enter");
+  check("and one sent to a busy agent is only ever in the box", await until(() => boxed("held for you")) && (await bubble("held for you").count()) === 0);
+  await slot.getByRole("button", { name: "Cancel and edit" }).click();
+  await until(async () => (await slot.count()) === 0);
+
+  append(...Array.from({ length: 60 }, (_, i) => ["notice", { text: `Line ${i}` }]), ["status", { state: "idle" }]);
+  await tab.getByText("Line 59").waitFor();
+  await until(async () => (await act.getAttribute("aria-label")) === "Send" && await act.isEnabled());
+  const below = () => tab.locator(".reading").evaluate((n) => n.scrollHeight - n.scrollTop - n.clientHeight);
+  check("a reader at the end stays there", await until(async () => (await below()) < 2));
+  await tab.locator(".reading").evaluate((n) => { n.scrollTop = 0; });
+  await tab.locator(".jump").waitFor();
+  await field.press("Enter");
+  check("sending while scrolled up goes to the end", await until(async () => (await below()) < 2) && await tab.locator(".jump").isHidden());
+  await tab.close();
 
   step("A new run of the same card");
   const next = seed("start", first);

@@ -174,10 +174,13 @@ real tmux runs with scripted events through `qa/smoke/seed`, as nothing here
 launches a runtime.
 
 `composer.mjs` drives the live composer, queue, Escape and End session on the
-same kind of runs. They show no runtime screen, so a queued message stays queued
-and no request is offered; interrupts, requests, stale refusals and unconfirmed
-deliveries are scripted in the browser. Delivery to a runtime, and requests that
-change under a send or interrupt, are covered by the `internal/launch` tests.
+same kind of runs. It checks that a message to an idle agent shows in the
+transcript at once, and exactly once until its round is there. The runs show
+no runtime screen, so a queued message stays queued and no request is offered;
+interrupts, requests, stale refusals, acknowledgments and unconfirmed deliveries
+are scripted in the browser.
+Delivery to a runtime, and requests that change under a send or interrupt, are
+covered by the `internal/launch` tests.
 
 `decisions.mjs` checks the question, permission, selection and plan controls. It
 launches OpenCode runs through Lunar against `fake-opencode.mjs`, and Claude Code

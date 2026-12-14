@@ -61,7 +61,7 @@ number of model turns, and the recap after a reload.
 | L4 | `TestWorkerAddressesTheProductTracker`; `runtimes` "bdd in the worker finds the product card", "the card has not moved" (Draft, In progress, In review, Done); `smoke` (drag and drop), `refresh` (bdd) |
 | L5 | `TestTrust`, `TestReplacedTrustDialog`, `TestTrustNeverConfirmsAScreenThatChanged`, `TestTrustPrompt` (Claude Code and Codex), `TestCancelKeepsARunWhoseDialogChanged`; `launcher` "Folder trust", "A trust answer that is held"; `runtimes` "launch", "YOLO in a new folder" |
 | L6 | `TestE2ETransport`, `TestMessagesArriveAsTyped`, `TestOnlyTheSameTextAcknowledges`, `TestUnacknowledgedInputIsNeverResent`, `TestNothingReachesAReplacedPane`; `runtimes` "messages to the letter" (all three); `composer` "A refused or unconfirmed send" |
-| L7 | `composer`; `TestQueue`, `TestLateReplacementIsNotSent`, `TestDismissedSendNeedsAFreshIdle`; `followup.test.mjs`; `runtimes` "queue and interrupt", including delivery with no page open (all three) |
+| L7 | `composer`, with "A message to an idle agent" for one that does not wait; `TestQueue`, `TestViewReportsActivityAndSends`, `TestInputReportsItsSend`, `TestLateReplacementIsNotSent`, `TestDismissedSendNeedsAFreshIdle`; `followup.test.mjs`; `runtimes` "a message to an idle agent", "queue and interrupt", including delivery with no page open (all three) |
 | L8 | `TestActivity`, `TestAllowedToolResultComesLater`, `TestActivityDuringStatusChanges`, `TestUncertainConnectionKeepsRun`; `conversation` "Lunar's runs cannot be read"; `runtimes` "model errors", "a tool that takes a while" (all three). Only OpenCode reports a stall of its own |
 | L9 | `TestRestartAdoptsLiveSession`, `TestLaunchToEndAcrossRestarts`, `TestEndLeavesOtherPaneLive`, `TestMissingPaneEndsOnlyItsRun`, `TestEndedRunIsReadFromStorage`; `runtimes` "a session killed outside Lunar, beside another", "a restart keeps the queued message" (all three) |
 
@@ -72,7 +72,7 @@ number of model turns, and the recap after a reload.
 | V1 | `transcript.test.mjs`; `conversation` "Open, reload mid-stream", "Items split across pages" |
 | V2 | `conversation` "Scrolled up while output arrives", "Groups of tool calls", "A long repetitive edit", "A call merged out of its group", "Switch between cards"; `history` "A continuation", "An older inherited page that brings the call before a lone one" (inherited calls); `transcript.test.mjs` |
 | V3 | `conversation` "Page older events", "Scrolled up while output arrives", "Focus inside a streaming message" |
-| V4 | `composer` "Composing", "A refused or unconfirmed send", "Drafts stay with their run"; `conversation` "End a session" |
+| V4 | `composer` "Composing", "A refused or unconfirmed send", "A message to an idle agent", "A message to an idle agent that goes wrong", "Drafts stay with their run"; `launcher` "Folder trust" (the first prompt as a message); `conversation` "End a session" |
 | V5 | `runtimes`, from "Folder and mode" to "end", for each installed CLI |
 
 ## Modals

@@ -143,6 +143,10 @@ type Input struct {
 	State  Delivery  `json:"state"`
 	Error  string    `json:"error,omitempty"`
 	SentAt time.Time `json:"-"`
+	// AfterSeq is the last event from before the input was claimed, and AckSeq
+	// the one that acknowledged it. Each is nil until there is one.
+	AfterSeq *int64 `json:"afterSeq,omitempty"`
+	AckSeq   *int64 `json:"ackSeq,omitempty"`
 }
 
 // Interaction is what a run's controller keeps across restarts.
@@ -254,9 +258,10 @@ func (m *Manager) CloseInteraction(ctx context.Context, runID string) error {
 func (m *Manager) Input(ctx context.Context, runID string, slot Slot) (*Input, error) {
 	var in Input
 	var sent int64
-	err := m.store.db.QueryRowContext(ctx, `SELECT id, text, wire, state, error, sent_at
-		FROM inputs WHERE run_id = ? AND slot = ?`, runID, slot).
-		Scan(&in.ID, &in.Text, &in.Wire, &in.State, &in.Error, &sent)
+	err := m.store.db.QueryRowContext(ctx, `SELECT i.id, i.text, i.wire, i.state, i.error, i.sent_at, s.after_seq, s.ack_seq
+		FROM inputs i LEFT JOIN sends s ON s.run_id = i.run_id AND s.input_id = i.id
+		WHERE i.run_id = ? AND i.slot = ?`, runID, slot).
+		Scan(&in.ID, &in.Text, &in.Wire, &in.State, &in.Error, &sent, &in.AfterSeq, &in.AckSeq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

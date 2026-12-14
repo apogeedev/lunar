@@ -1364,11 +1364,13 @@ func (c *Controller) Respond(ctx context.Context, runID, requestID string, a Ans
 
 // View is what the app shows of a run beside its transcript.
 type View struct {
-	Run     runs.Run      `json:"run"`
-	Trust   *TrustRequest `json:"trust"`
-	Kickoff *runs.Input   `json:"kickoff"`
-	Queue   *runs.Input   `json:"queue"`
-	Request *RequestState `json:"request"`
+	Run runs.Run `json:"run"`
+	// Activity is what a live run is doing, as in runs.Activity.
+	Activity string        `json:"activity,omitempty"`
+	Trust    *TrustRequest `json:"trust"`
+	Kickoff  *runs.Input   `json:"kickoff"`
+	Queue    *runs.Input   `json:"queue"`
+	Request  *RequestState `json:"request"`
 	// Opening is set for a continuation, which has no kickoff.
 	Opening *runs.Opening `json:"opening,omitempty"`
 	// Awaiting is an outstanding request that was answered and can no longer be
@@ -1399,6 +1401,15 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 	}
 	if v.Opening, err = c.runs.Opening(ctx, runID); err != nil {
 		return v, err
+	}
+	// Read before the inputs: one that is sent meanwhile then shows as sent, not
+	// as waiting for the very turn it started.
+	if v.Run.Live() {
+		activity, err := c.runs.Activity(ctx, v.Run)
+		if err != nil {
+			return v, err
+		}
+		v.Activity = activity.State
 	}
 	v.Trust = c.PendingTrust(runID)
 	v.Blocked, v.Slow = c.Blocked(v.Run)
