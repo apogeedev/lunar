@@ -88,6 +88,8 @@ type change struct {
 	Type    string `json:"type"`
 	Content string `json:"content"`
 	Diff    string `json:"unified_diff"`
+	// Moved is where an updated file went, if it was moved.
+	Moved string `json:"move_path"`
 }
 
 func (i *item) text() string {
@@ -142,6 +144,45 @@ type call struct {
 	Files   []string `json:"files,omitempty"`
 }
 
+// scriptTool is the tool that runs a script, whose input is not arguments. The
+// commands and patches the script asks for are not calls of their own.
+const scriptTool = "exec"
+
+// shown is the dialog of an approval asked for by the script Call, with what it
+// showed: the rows of a command, or the files of an edit. An edit that names no
+// file has neither, and nothing proves how it went.
+type shown struct {
+	ID    string   `json:"id"`
+	Call  string   `json:"call"`
+	Rows  []string `json:"rows,omitempty"`
+	Files []string `json:"files,omitempty"`
+}
+
+// ran reports whether a finished item is surely what the dialog showed.
+func (d shown) ran(i *item, cwd string) bool {
+	switch i.Type {
+	case "CommandExecution":
+		return proves(d.Rows, strings.Join(shellless(i.Command), " "))
+	case "FileChange":
+		c := call{}
+		for file, change := range i.Changes {
+			for _, f := range []string{file, change.Moved} {
+				if f == "" {
+					continue
+				}
+				if !filepath.IsAbs(f) {
+					f = filepath.Join(cwd, f)
+				}
+				c.Files = append(c.Files, filepath.Clean(f))
+			}
+		}
+		slices.Sort(c.Files)
+		c.Files = slices.Compact(c.Files)
+		return len(d.Files) > 0 && edits(c, d.Files)
+	}
+	return false
+}
+
 // state is the adapter's cursor.
 type state struct {
 	// Home is the Codex directory the rollout is looked for in.
@@ -171,6 +212,11 @@ type state struct {
 	Fingerprint  string `json:"fingerprint,omitempty"`
 	Answered     string `json:"answered,omitempty"`
 	AnsweredCall string `json:"answeredCall,omitempty"`
+	// Script means that the dialog on screen was asked for by a script, and
+	// Scripted are such dialogs, oldest first and the one on screen included,
+	// until their result says how they went or their script ends.
+	Script   bool    `json:"script,omitempty"`
+	Scripted []shown `json:"scripted,omitempty"`
 	// Closed counts the dialogs that have left, so that one coming back is a
 	// new request.
 	Closed int `json:"closed,omitempty"`
@@ -277,6 +323,8 @@ func (r *recorder) response(p payload) {
 		r.add("tool_call", object{"id": p.CallID, "name": p.Name, "input": input})
 	case "function_call_output", "custom_tool_call_output":
 		s.Calls = slices.DeleteFunc(s.Calls, func(c call) bool { return c.ID == p.CallID })
+		// The same command run later, by another call, says nothing of these.
+		s.Scripted = slices.DeleteFunc(s.Scripted, func(d shown) bool { return d.Call == p.CallID })
 		var output any
 		_ = json.Unmarshal(p.Output, &output)
 		if s.Asking != nil && s.Asking.ID == p.CallID {
@@ -425,6 +473,7 @@ func (r *recorder) event(p payload) {
 		}
 		r.close("closed")
 		r.state.Calls, r.state.Shown, r.state.Answered, r.state.AnsweredCall = nil, nil, "", ""
+		r.state.Scripted = nil
 		status := object{"state": "idle"}
 		if failure := p.failure(); failure != "" && failure != r.state.Noticed {
 			status["error"] = failure
@@ -481,11 +530,14 @@ func (r *recorder) result(i *item, output string, failed bool) {
 	if i.Status == "declined" {
 		outcome = "denied"
 	}
+	if !open && r.settle(i, outcome) {
+		return
+	}
 	// The result of another call says nothing about a dialog. An item that is
 	// no open call of its own was run from within the bound one.
 	about := func(bound string) bool { return bound == "" || bound == i.ID || !open }
 	if s.Dialog != "" {
-		if about(s.Bound) {
+		if !s.Script && about(s.Bound) {
 			r.close(outcome)
 			s.Answered, s.AnsweredCall = "", ""
 		}
@@ -493,6 +545,32 @@ func (r *recorder) result(i *item, output string, failed bool) {
 		r.add(runs.EventResolved, object{"id": s.Answered, "outcome": outcome})
 		s.Answered, s.AnsweredCall = "", ""
 	}
+}
+
+// settle resolves the script's dialog that a finished item is the result of, and
+// reports whether there is one.
+func (r *recorder) settle(i *item, outcome string) bool {
+	s := r.state
+	ran := func(d shown) bool { return d.ran(i, s.Cwd) }
+	at := slices.IndexFunc(s.Scripted, ran)
+	if at < 0 {
+		return false
+	}
+	// Of dialogs that read the same, what ran is the oldest's: a refusal is
+	// recorded before anything else is asked. Which one was refused while
+	// another may still run cannot be told, nor then what later results are of.
+	if outcome == "denied" && slices.ContainsFunc(s.Scripted[at+1:], ran) {
+		s.Scripted = slices.DeleteFunc(s.Scripted, ran)
+		return true
+	}
+	id := s.Scripted[at].ID
+	s.Scripted = slices.Delete(s.Scripted, at, at+1)
+	if id == s.Dialog {
+		r.close(outcome)
+	} else {
+		r.add(runs.EventResolved, object{"id": id, "outcome": outcome})
+	}
+	return true
 }
 
 // close resolves the request of the dialog that was on screen.
@@ -503,7 +581,11 @@ func (r *recorder) close(outcome string) {
 	}
 	r.add(runs.EventResolved, object{"id": s.Dialog, "outcome": outcome})
 	s.Answered, s.AnsweredCall = s.Dialog, s.Bound
-	s.Dialog, s.Bound, s.Fingerprint = "", "", ""
+	if s.Script {
+		// Scripted has it, if its result is still to come.
+		s.Answered, s.AnsweredCall = "", ""
+	}
+	s.Dialog, s.Bound, s.Fingerprint, s.Script = "", "", "", false
 	s.Closed++
 }
 

@@ -46,9 +46,11 @@ type Adapter struct {
 	opts Options
 
 	mu sync.Mutex
-	// places are the Home and Path of each run's cursor as last observed, for
-	// Respond, which is given no cursor.
+	// places are the Home, Path and Dialog of each run's cursor as last
+	// observed, for Respond, which is given no cursor.
 	places map[string]state
+	// left are the dialogs of each run that were seen to leave.
+	left map[string]map[string]bool
 }
 
 var (
@@ -64,7 +66,7 @@ func New(opts Options) *Adapter {
 	if opts.Timeout == 0 {
 		opts.Timeout = 3 * time.Second
 	}
-	return &Adapter{opts: opts, places: map[string]state{}}
+	return &Adapter{opts: opts, places: map[string]state{}, left: map[string]map[string]bool{}}
 }
 
 func (a *Adapter) home() (string, error) {
@@ -223,9 +225,7 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 			return launch.Observation{}, err
 		}
 	}
-	a.mu.Lock()
-	a.places[run.ID] = state{Home: s.Home, Path: s.Path}
-	a.mu.Unlock()
+	a.place(run, s)
 	if s.Path != "" {
 		if err := r.read(); err != nil {
 			return launch.Observation{}, err
@@ -239,6 +239,7 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 			seen.Blocked = announced(run)
 		}
 	}
+	a.place(run, s)
 	// A request can stay open while this frame, or the lack of one, gives no way
 	// to answer it. A dialog is always the later of the two.
 	open := s.Dialog
@@ -254,6 +255,21 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	}
 	seen.Records, seen.Cursor = r.records, string(raw)
 	return seen, nil
+}
+
+// place keeps what Respond needs of the cursor.
+func (a *Adapter) place(run runs.Run, s state) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if was := a.places[run.ID].Dialog; was != "" && was != s.Dialog {
+		if a.left[run.ID] == nil {
+			a.left[run.ID] = map[string]bool{}
+		}
+		a.left[run.ID][was] = true
+	}
+	// An older cursor, where the last one was not kept, can bring one back.
+	delete(a.left[run.ID], s.Dialog)
+	a.places[run.ID] = state{Home: s.Home, Path: s.Path, Dialog: s.Dialog}
 }
 
 // locate looks for the run's rollout in the home the run was first observed
@@ -354,6 +370,9 @@ func view(r *recorder, sc screen, seen *launch.Observation) {
 			r.dismiss()
 			req = dialogRequest(s, sc, bound)
 			s.Dialog, s.Bound, s.Fingerprint = req.ID, bound, req.Dialog
+			if s.Script = sc.kind == approvalScreen && s.script() == bound; s.Script {
+				s.Scripted = append(s.Scripted, shown{ID: req.ID, Call: bound, Rows: whole(sc), Files: sc.destinations})
+			}
 			r.addAs("codex:"+s.Session+":"+req.ID, runs.EventRequest, req)
 		}
 		seen.SelectorRequestID = req.ID
@@ -363,7 +382,9 @@ func view(r *recorder, sc screen, seen *launch.Observation) {
 // bind returns the one open call an approval is about, or "" if that cannot be
 // told. Only what the dialog shows ties it to a call: its command, the file it
 // edits (all of them), or for edits that name no file, there being one patch. A call that
-// already has its result is past being approved.
+// already has its result is past being approved. What no call asks for itself is
+// put down to the script that is running, if there is just one: it can ask for
+// anything, and what it asks for is not told from its text.
 func bind(s *state, sc screen) string {
 	var found []call
 	for _, c := range s.Calls {
@@ -385,6 +406,9 @@ func bind(s *state, sc screen) string {
 			found = append(found, c)
 		}
 	}
+	if len(found) == 0 && !sc.cut {
+		return s.script()
+	}
 	// Two calls alike but for their reason are told apart by it.
 	if len(found) > 1 {
 		found = slices.DeleteFunc(found, func(c call) bool {
@@ -395,6 +419,30 @@ func bind(s *state, sc screen) string {
 		return ""
 	}
 	return found[0].ID
+}
+
+// script returns the one open call that runs a script, or "" if there is none or
+// more than one. A call that says what it runs is no script.
+func (s *state) script() string {
+	var found []call
+	for _, c := range s.Calls {
+		if c.Name == scriptTool && !slices.Contains(s.Shown, c.ID) {
+			found = append(found, c)
+		}
+	}
+	if len(found) != 1 || found[0].Command != "" {
+		return ""
+	}
+	return found[0].ID
+}
+
+// whole returns the rows of the command that a dialog shows, indentation kept,
+// or nil if it shows none or the indentation of some could not be told.
+func whole(sc screen) []string {
+	if len(sc.commandRows) != 1+strings.Count(sc.command, "\n") {
+		return nil
+	}
+	return sc.commandRows
 }
 
 // edits reports whether the files shown are, one for one, those the patch c
@@ -428,6 +476,9 @@ func dialogRequest(s *state, sc screen, bound string) request {
 	sum := sha256.Sum256(fmt.Appendf(nil, "%q\n%d\n%s", about, s.Closed, sc.dialog))
 	req := request{ID: fmt.Sprintf("dialog-%x", sum[:12]), Type: "selection", Title: sc.title, Command: sc.command,
 		Dialog: fingerprint(sc), Call: bound, Items: s.Items}
+	if rows := whole(sc); rows != nil {
+		req.Command = strings.Join(rows, "\n")
+	}
 	// The user decides on the command as asked, not as it was wrapped.
 	if i := slices.IndexFunc(s.Calls, func(c call) bool { return c.ID == bound }); i >= 0 && s.Calls[i].Command != "" {
 		req.Command = s.Calls[i].Command
@@ -741,6 +792,13 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 	// A later call can show the very same dialog, so the rollout is asked again
 	// with every screen what it is about.
 	same := func(sc screen) bool { return sameDialog(sc, req) && a.live(run, req, sc) }
+	// One script can show the very same dialog again, as another request.
+	a.mu.Lock()
+	left := a.left[run.ID][req.ID]
+	a.mu.Unlock()
+	if left {
+		return fmt.Errorf("the dialog has left: %w", runs.ErrNotSent)
+	}
 	if sc.kind != approvalScreen && sc.kind != selectionScreen || !same(sc) {
 		return fmt.Errorf("another dialog is showing: %w", runs.ErrNotSent)
 	}
@@ -919,5 +977,6 @@ func (a *Adapter) End(_ context.Context, run runs.Run) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.places, run.ID)
+	delete(a.left, run.ID)
 	return nil
 }

@@ -79,6 +79,10 @@ func model(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(last, "ESCALATE"):
 		item = function("exec_command", map[string]any{"cmd": "echo escalated\n\necho  twice", "sandbox_permissions": "require_escalated",
 			"justification": "May I run this outside the sandbox?"})
+	case strings.HasSuffix(last, "SCRIPT"):
+		item = map[string]any{"type": "custom_tool_call", "call_id": call, "name": "exec", "input": `const echo = (word) => tools.exec_command({cmd: "echo " + word + "\n  echo  twice",
+  sandbox_permissions: "require_escalated", justification: "May the script run this?"});
+text(await echo("scripted")); text(await echo("scripted"));`}
 	}
 	w.Header().Set("content-type", "text/event-stream")
 	send := func(kind string, v map[string]any) {
@@ -236,6 +240,7 @@ wire_api = "responses"
 enabled = false
 [features]
 default_mode_request_user_input = true
+code_mode = true
 `, server.URL+"/v1")
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
@@ -394,6 +399,27 @@ default_mode_request_user_input = true
 			t.Fatal("missing ", want, " in\n", got)
 		}
 	}
+
+	// A script asks twice for the very same, under one call: the first is
+	// allowed and runs, the second is another request and is denied.
+	s.send("SCRIPT")
+	for _, outcome := range []string{"allow", "deny"} {
+		pending := s.until("approval of a script", func(v launch.View) bool { return v.Request != nil && v.Request.ID != asked.ID }).Request
+		if !strings.Contains(string(pending.Payload), `"command":"echo scripted\n  echo  twice"`) ||
+			!strings.Contains(string(pending.Payload), "May the script run this?") {
+			t.Fatalf("not what the script asked for: %s", pending.Payload)
+		}
+		if activity, err := m.Activity(ctx, s.run); err != nil || activity.State != runs.ActivityAttention {
+			t.Fatal("activity ", activity.State, err)
+		}
+		if err := s.c.Respond(ctx, s.run.ID, pending.ID, launch.Answer{Outcome: outcome}); err != nil {
+			t.Fatal(outcome, " to a script: ", err)
+		}
+		resolved := fmt.Sprintf(`{"id":%q,"outcome":"%s"}`, pending.ID, map[string]string{"allow": "allowed", "deny": "denied"}[outcome])
+		s.until(outcome+" to a script", func(launch.View) bool { return strings.Contains(s.events(), resolved) })
+		asked = pending
+	}
+	s.idle("script")
 
 	// A form that was taken up in tmux is offered only while Lunar could fill it
 	// in from the start, and an approval only while its pane can be read.
