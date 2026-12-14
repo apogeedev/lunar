@@ -643,8 +643,14 @@ try {
     await stop.click();
     check("stopping the turn delivers it, once", await until(() => turns(id, "Queued after all") === 1, 45000) && await idle() && turns(id, "Queued after all") === 1, (await conversation.locator(".composer").textContent()));
     if (id === "codex") {
-      const interrupted = conversation.locator(".turns .task-notice").getByText("Interrupted", { exact: true });
-      check("and the conversation says Interrupted, once", await shows(interrupted) && await stays(async () => (await interrupted.count()) === 1));
+      // Declining a tool also interrupts a turn, so look only after the stopped message.
+      const after = () => conversation.locator(".turns").evaluate((root) => {
+        const all = [...root.querySelectorAll(".message.user, .task-notice")].map((node) => node.textContent.trim());
+        const at = all.findLastIndex((text) => text.includes("Go SLOW"));
+        return at < 0 ? [] : all.slice(at + 1);
+      });
+      const once = async () => (await after()).filter((text) => text === "Interrupted").length === 1;
+      check("and the conversation says Interrupted after it, once", await until(once, 45000) && (await after())[0] === "Interrupted" && await stays(once), JSON.stringify(await after()));
     }
     check("in the same session", (await runOf(work)).id === run && (await viewOf(run)).run.state === "ready");
 
