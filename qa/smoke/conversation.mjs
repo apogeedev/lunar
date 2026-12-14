@@ -461,7 +461,7 @@ try {
   await rail.filter({ hasText: "Seventh card" }).click();
   await shows("Spaced 29");
   await until(async () => (await view.locator(".input-slot:visible").count()) === 0);
-  const line = view.locator(".working");
+  const statusLine = view.locator(".working");
   const bottom = (locator) => locator.evaluate((n) => n.getBoundingClientRect().bottom);
   const toBox = async (locator) => (await view.locator(".composer-row").evaluate((n) => n.getBoundingClientRect().top)) - (await bottom(locator));
   const within = (n, low, high) => n >= low && n <= high;
@@ -488,14 +488,14 @@ try {
     requestAnimationFrame(look);
   });
   seed("append", h, [["status", { state: "working" }]]);
-  check("a turn that starts shows its line", await until(() => line.isVisible()));
+  check("a turn that starts shows its line", await until(() => statusLine.isVisible()));
   await page.waitForTimeout(100);
   check("and a reader at the end stays there", (await gap()) < 2 && (await page.evaluate(() => window.furthest)) < 2, `${await page.evaluate(() => window.furthest)}px away`);
-  const busy = await atWidths("working", () => toBox(line));
+  const busy = await atWidths("working", () => toBox(statusLine));
   check("the line is close to the composer", busy.every((n) => within(n, 8, 20)), busy.join());
   await page.evaluate(() => { window.furthest = 0; });
   seed("append", h, [["status", { state: "idle" }]]);
-  check("a turn that stops takes its line away", await until(() => line.isHidden()));
+  check("a turn that stops takes its line away", await until(() => statusLine.isHidden()));
   await page.waitForTimeout(100);
   check("and the reader is still at the end", (await gap()) < 2 && (await page.evaluate(() => window.furthest)) < 2, `${await page.evaluate(() => window.furthest)}px away`);
 
@@ -504,10 +504,10 @@ try {
   const read = view.getByText("Spaced 20", { exact: true });
   const readAt = await bottom(read);
   seed("append", h, [["status", { state: "working" }]]);
-  await until(() => line.evaluate((n) => n.checkVisibility()));
+  await until(() => statusLine.evaluate((n) => n.checkVisibility()));
   const startedAt = await bottom(read);
   seed("append", h, [["status", { state: "idle" }]]);
-  await until(() => line.evaluate((n) => !n.checkVisibility()));
+  await until(() => statusLine.evaluate((n) => !n.checkVisibility()));
   check("neither moves a reader further up", startedAt === readAt && (await bottom(read)) === readAt, `${readAt}, ${startedAt}, ${await bottom(read)}`);
 
   await view.getByRole("button", { name: "Jump to latest" }).click();
@@ -519,7 +519,7 @@ try {
 
   seed("end", h);
   await shows("Transcript is read-only");
-  const over = await atWidths("ended", async () => (await bottom(reading)) - (await bottom(line)));
+  const over = await atWidths("ended", async () => (await bottom(reading)) - (await bottom(statusLine)));
   check("an ended run keeps some space below its last line", over.every((n) => within(n, 16, 24)), over.join());
   await page.unroute("**/interaction");
 
