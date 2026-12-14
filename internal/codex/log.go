@@ -1,0 +1,85 @@
+package codex
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+
+	"lunar/internal/runs"
+)
+
+// Codex's own log says when an approval was answered, at once and whatever the
+// screen has room for: a dialog as tall as the pane covers all else, and one just
+// like it that takes its place changes nothing on screen. The session database
+// has the same lines, but seconds later.
+
+const logName = "codex-tui.log"
+
+// logDir is where the Codex of a run keeps its log, "" if Lunar has no place for
+// it.
+func (a *Adapter) logDir(run runs.Run) string {
+	if a.opts.Dir == "" {
+		return ""
+	}
+	return filepath.Join(a.opts.Dir, run.ID, "log")
+}
+
+// answers is how far a run's log was read.
+type answers struct {
+	Offset int64 `json:"offset,omitempty"`
+	// Works means that the log names what the user does. It may not, as under
+	// another RUST_LOG, and then its silence means nothing.
+	Works bool `json:"works,omitempty"`
+	// Last is the last answer to an approval. While it stays, so does the dialog.
+	Last string `json:"last,omitempty"`
+}
+
+// submission is a row about something the user did. Only its start is read, as
+// the rest can quote anything.
+var submission = regexp.MustCompile(`^\S+ +[A-Z]+ session_loop\{thread_id=[0-9a-f-]+\}:submission_dispatch\{` +
+	`otel\.name="[a-z_.]+" submission\.id="([0-9a-f-]+)" codex\.op="([a-z_]+)"\}`)
+
+// read carries on to the end of the log at path. One that cannot be read says
+// nothing from then on.
+func (l *answers) read(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		l.Works = false
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		l.Works = false
+		return
+	}
+	if info.Size() < l.Offset {
+		l.Offset = 0
+	}
+	raw, err := io.ReadAll(io.NewSectionReader(f, l.Offset, info.Size()-l.Offset))
+	if err != nil {
+		l.Works = false
+		return
+	}
+	for {
+		row, rest, whole := bytes.Cut(raw, []byte("\n"))
+		if !whole {
+			return
+		}
+		l.Offset += int64(len(row)) + 1
+		raw = rest
+		m := submission.FindSubmatch(row)
+		if m == nil {
+			continue
+		}
+		l.Works = true
+		switch string(m[2]) {
+		case "exec_approval", "patch_approval", "resolve_elicitation", "request_permissions_response":
+			// Each has several rows, which can come after those of a later one. The
+			// IDs are in the order they were made.
+			l.Last = max(l.Last, string(m[1]))
+		}
+	}
+}

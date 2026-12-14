@@ -46,7 +46,7 @@ type Adapter struct {
 	opts Options
 
 	mu sync.Mutex
-	// places are the Home, Path, Dialog and Scripted of each run's cursor as
+	// places are the Home, Path, Dialog, Scripted and Log of each run's cursor as
 	// last observed, for Respond, which is given no cursor.
 	places map[string]state
 	// left are the dialogs of each run that were seen to leave.
@@ -127,6 +127,12 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 			return runs.Command{}, fmt.Errorf("record Codex home: %w", err)
 		}
 	}
+	log := a.logDir(s.Run)
+	if log != "" {
+		if err := os.MkdirAll(log, 0o700); err != nil {
+			return runs.Command{}, fmt.Errorf("make room for the Codex log: %w", err)
+		}
+	}
 	// With NO_COLOR set, even empty, the composer has no rules to be recognized
 	// by.
 	argv := []string{"/usr/bin/env", "-u", "NO_COLOR", binary}
@@ -143,6 +149,13 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 	argv = append(argv, "--no-daemon",
 		// An animated screen would never hold still long enough to be written to.
 		"-c", "tui.animations=false", "-c", "check_for_update_on_startup=false")
+	if log != "" {
+		quoted, err := json.Marshal(log)
+		if err != nil {
+			return runs.Command{}, err
+		}
+		argv = append(argv, "-c", "log_dir="+string(quoted))
+	}
 	switch s.Run.Mode {
 	case "auto":
 		argv = append(argv, "--sandbox", "workspace-write", "--ask-for-approval", "on-request")
@@ -245,6 +258,10 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	s.pressed(a.presses[run.ID])
 	a.mu.Unlock()
 	sc := parse(frame)
+	r.known = s.Log.Last
+	if dir := a.logDir(run); dir != "" {
+		s.Log.read(filepath.Join(dir, logName))
+	}
 	if r.waiting = true; frame != "" {
 		r.look(sc)
 	}
@@ -290,7 +307,7 @@ func (a *Adapter) place(run runs.Run, s state) {
 	}
 	// An older cursor, where the last one was not kept, can bring one back.
 	delete(a.left[run.ID], s.Dialog)
-	a.places[run.ID] = state{Home: s.Home, Path: s.Path, Dialog: s.Dialog, Scripted: slices.Clone(s.Scripted)}
+	a.places[run.ID] = state{Home: s.Home, Path: s.Path, Dialog: s.Dialog, Scripted: slices.Clone(s.Scripted), Log: s.Log}
 }
 
 // locate looks for the run's rollout in the home the run was first observed
@@ -395,7 +412,8 @@ func view(r *recorder, sc screen, now int64, seen *launch.Observation) {
 			req = dialogRequest(s, sc, bound)
 			s.Dialog, s.Bound, s.Fingerprint = req.ID, bound, req.Dialog
 			if s.Script = sc.kind == approvalScreen && s.script() == bound; s.Script {
-				d := shown{ID: req.ID, Call: bound, Rows: whole(sc), Files: sc.destinations, First: now}
+				d := shown{ID: req.ID, Call: bound, Rows: whole(sc), Files: sc.destinations, First: now,
+					Logged: s.Log.Works, After: s.Log.Last}
 				if sc.shell {
 					d.Heads, d.Height = heads(sc), len(sc.rows)
 				}
@@ -404,7 +422,11 @@ func view(r *recorder, sc screen, now int64, seen *launch.Observation) {
 			r.addAs("codex:"+s.Session+":"+req.ID, runs.EventRequest, req)
 		}
 		s.seen(now)
-		seen.SelectorRequestID = req.ID
+		// A script can ask for the same again. A request that could not be told
+		// from the next one takes no answer here.
+		if d := s.asked(req.ID); !s.Script || d != nil && d.traceable() {
+			seen.SelectorRequestID = req.ID
+		}
 	}
 }
 
@@ -819,14 +841,12 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 		return a.answer(ctx, run, term, sc, req, answer)
 	}
 	// A later call can show the very same dialog, so the rollout is asked again
-	// with every screen what it is about.
-	// One script can show the very same dialog again, as another request.
+	// with every screen what it is about. One script can too, as another request.
 	a.mu.Lock()
-	left, asked := a.left[run.ID][req.ID], a.places[run.ID].Scripted
+	left, place := a.left[run.ID][req.ID], a.places[run.ID]
 	a.mu.Unlock()
 	same := func(sc screen) bool {
-		return sameDialog(sc, req) && a.live(run, req, sc) &&
-			!slices.ContainsFunc(asked, func(d shown) bool { return d.ID == req.ID && d.receipts(sc) != "" })
+		return sameDialog(sc, req) && a.live(run, req, sc) && a.still(run, place, req, sc)
 	}
 	if left {
 		return fmt.Errorf("the dialog has left: %w", runs.ErrNotSent)
@@ -863,6 +883,34 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 	return nil
 }
 
+// logged is ample time for Codex to log an answer once the screen that follows it
+// shows.
+const logged = 250 * time.Millisecond
+
+// still reports whether sc, which reads like the dialog of req, surely shows that
+// one and not a later one just like it. Only a script asks for the same again
+// under one call. place is where the run was last observed, with req on screen.
+func (a *Adapter) still(run runs.Run, place state, req request, sc screen) bool {
+	d := place.asked(req.ID)
+	if d == nil {
+		return true
+	}
+	decided, sure := d.receipts(sc)
+	if decided != "" {
+		return false
+	}
+	if !d.Logged {
+		return sure
+	}
+	// The log can be a moment behind the screen, which then is to show it.
+	if !sure || d.Decided != "" {
+		time.Sleep(logged)
+	}
+	log := place.Log
+	log.read(filepath.Join(a.logDir(run), logName))
+	return log.Works && log.Last == d.After
+}
+
 func after(wrote bool, err error) error {
 	if wrote {
 		return written(err)
@@ -877,6 +925,7 @@ func (a *Adapter) live(run runs.Run, req request, sc screen) bool {
 	a.mu.Lock()
 	s := a.places[run.ID]
 	a.mu.Unlock()
+	seen := s.asked(req.ID) != nil
 	s.Scripted = nil
 	if run.Lineage != nil && run.Lineage.Kind == runs.Native {
 		// A fork's rollout opens with a copy of the source's, so it is not
@@ -901,7 +950,8 @@ func (a *Adapter) live(run runs.Run, req request, sc screen) bool {
 	case "question":
 		return s.Asking != nil && s.Asking.ID == req.ID
 	case "permission":
-		return req.Call != "" && bind(&s, sc) == req.Call
+		// What a script asked for is only told from the next by when it was seen.
+		return req.Call != "" && bind(&s, sc) == req.Call && (seen || s.script() != req.Call)
 	}
 	return s.Items == req.Items
 }
@@ -924,7 +974,7 @@ func (a *Adapter) highlight(ctx context.Context, term launch.Terminal, sc screen
 		}
 		*wrote = true
 		var err error
-		if sc, err = a.await(ctx, term, func(sc screen) bool { return same(sc) && sc.cursor == next }); err != nil {
+		if sc, err = a.await(ctx, term, func(sc screen) bool { return sc.cursor == next && same(sc) }); err != nil {
 			return sc, written(err)
 		}
 	}
@@ -1022,5 +1072,9 @@ func (a *Adapter) End(_ context.Context, run runs.Run) error {
 	delete(a.places, run.ID)
 	delete(a.left, run.ID)
 	delete(a.presses, run.ID)
+	// It is large, and of no use but to tell dialogs apart.
+	if dir := a.logDir(run); dir != "" {
+		return os.RemoveAll(dir)
+	}
 	return nil
 }

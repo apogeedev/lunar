@@ -1201,6 +1201,58 @@ type following struct {
 	cursor string
 	// clock is the adapter's, in Unix milliseconds. Each look takes 5s.
 	clock int64
+	// answers counts the rows of the log that say an approval was answered.
+	answers int
+}
+
+// logRow is a row of Codex's log, as 0.177.4 writes it, about the nth thing the
+// user did.
+func logRow(n int, op, rest string) string {
+	return fmt.Sprintf(`2026-12-14T21:43:13.186488Z  INFO session_loop{thread_id=01a27682-65f2-7cc2-9b7c-405d17637e52}:submission_dispatch{`+
+		`otel.name="op.dispatch.%s" submission.id="01a27682-7e22-7e33-a696-%012x" codex.op="%s"}: codex_core::session::handlers: %s`, op, n, op, rest)
+}
+
+// logs gives the run a Codex that keeps a log, with the turn in it.
+func (f *following) logs() *following {
+	f.t.Helper()
+	f.a.opts.Dir = f.t.TempDir()
+	if err := os.MkdirAll(f.a.logDir(f.run), 0o700); err != nil {
+		f.t.Fatal(err)
+	}
+	f.log(logRow(0, "turn_input", "new"))
+	return f
+}
+
+func (f *following) log(row string) {
+	f.t.Helper()
+	w, err := os.OpenFile(filepath.Join(f.a.logDir(f.run), logName), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err == nil {
+		_, err = w.WriteString(row + "\n")
+		err = errors.Join(err, w.Close())
+	}
+	if err != nil {
+		f.t.Error(err)
+	}
+}
+
+// took logs that Codex took an answer to the approval on screen.
+func (f *following) took() {
+	f.t.Helper()
+	f.answers++
+	f.log(logRow(f.answers, "exec_approval", "new"))
+	f.log(logRow(f.answers, "exec_approval", "close time.busy=13.2µs time.idle=19.0µs"))
+}
+
+// refuses fails unless Lunar presses nothing for req on these screens.
+func (f *following) refuses(req request, frame string) {
+	f.t.Helper()
+	raw, _ := json.Marshal(req)
+	for _, outcome := range []string{"allow", "deny"} {
+		p := &pane{frames: []string{frame}}
+		if err := f.a.Respond(context.Background(), f.run, p, raw, launch.Answer{Outcome: outcome}); !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+			f.t.Fatalf("%s: err %v, wrote %v", outcome, err, p.writes)
+		}
+	}
 }
 
 // scriptStart is when the clock starts, and a script asks for all it runs at once.
@@ -1445,6 +1497,170 @@ func TestScriptAsksAgainWhileTheFirstRuns(t *testing.T) {
 	}
 }
 
+// A dialog as tall as the pane hides what Codex says of the one before it, and
+// its log tells the two apart.
+func TestScriptDialogFillsThePane(t *testing.T) {
+	tall := strings.TrimPrefix(scriptFrame(0), turn)
+	if got := heads(parse(tall)); len(got) != 0 {
+		t.Fatal(got)
+	}
+	for name, byLunar := range map[string]bool{"answered by Lunar": true, "answered in tmux": false} {
+		f := follow(t, scriptCall).logs()
+		first := f.asked(tall)
+		// Lunar has not looked since it was answered, nor does the log say so yet.
+		ran := f.waited(ranCommand("completed", "touch /x"))
+		if byLunar {
+			f.answer(first, tall, "allow")
+			ran = at(scriptStart, f.clock-4400, ranCommand("completed", "touch /x"))
+			f.took()
+		} else {
+			late := make(chan struct{})
+			go func() {
+				defer close(late)
+				time.Sleep(logged / 3)
+				f.took()
+			}()
+			f.refuses(first, tall)
+			<-late
+		}
+		f.refuses(first, tall)
+		// This screen may have been read before the answer. The next was not.
+		if id, published, resolved := f.see(tall); id != first.ID || len(published)+len(resolved) != 0 {
+			t.Fatal(name, id, published, resolved)
+		}
+		f.refuses(first, tall)
+		id, published, resolved := f.see(tall)
+		if id == first.ID || len(published) != 1 || published[0].ID != id || !slices.Equal(resolved, []string{first.ID + " closed"}) {
+			t.Fatal(name, id, published, resolved)
+		}
+		f.refuses(first, tall)
+		if again, published, resolved := f.see(tall); again != id || len(published)+len(resolved) != 0 {
+			t.Fatal(name, again, published, resolved)
+		}
+		// The second is answered while the command of the first still runs.
+		f.answer(published[0], tall, "allow")
+		f.took()
+		ranToo := at(scriptStart, f.clock-4400, ranCommand("completed", "touch /x"))
+		f.see(composerFrame(placeholder))
+		if _, _, resolved := f.see(composerFrame(placeholder), ran, ranToo); !slices.Equal(resolved, []string{first.ID + " allowed", id + " allowed"}) {
+			t.Fatal(name, resolved)
+		}
+	}
+}
+
+// Where neither the screen nor the log would show that another dialog took its
+// place, a script's dialog is published but takes no answer.
+func TestScriptDialogThatCannotBeTraced(t *testing.T) {
+	tall := strings.TrimPrefix(scriptFrame(0), turn)
+	for name, f := range map[string]*following{
+		"no log":     follow(t, scriptCall),
+		"silent log": follow(t, scriptCall).logs(),
+	} {
+		if name == "silent log" {
+			if err := os.Truncate(filepath.Join(f.a.logDir(f.run), logName), 0); err != nil {
+				t.Fatal(err)
+			}
+			f.log("2026-12-14T21:43:08.034890Z  WARN codex_core: something else")
+		}
+		for _, frame := range []string{tall, editFrame("/work/repo/a")} {
+			seen := observe(t, f.a, f.run, frame, "")
+			if len(seen.Records) == 0 {
+				t.Fatal(name, ": not published")
+			}
+			var req request
+			last := seen.Records[len(seen.Records)-1]
+			if err := json.Unmarshal(last.Payload, &req); err != nil || last.Kind != runs.EventRequest ||
+				seen.SelectorRequestID != "" || seen.OffScreen != req.ID {
+				t.Fatalf("%s: %+v, %v", name, seen, err)
+			}
+			f.refuses(req, frame)
+		}
+		// Below a message that is still there, nothing can have been said unseen.
+		id := f.asked(scriptFrame(0))
+		f.answer(id, scriptFrame(0), "allow")
+	}
+	// The log that told of it has gone.
+	f := follow(t, scriptCall).logs()
+	req := f.asked(tall)
+	if err := os.RemoveAll(f.a.logDir(f.run)); err != nil {
+		t.Fatal(err)
+	}
+	f.refuses(req, tall)
+}
+
+func TestLogTellsOfAnswers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), logName)
+	write := func(rows string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(rows), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := func(n int) string { return submission.FindStringSubmatch(logRow(n, "exec_approval", "new"))[1] }
+	turn := logRow(1, "turn_input", "new") + "\n"
+	for name, c := range map[string]struct {
+		rows string
+		want answers
+	}{
+		"empty":                {"", answers{}},
+		"another filter":       {"2026-12-14T21:43:08Z  WARN codex_core: x\n", answers{}},
+		"a turn":               {turn, answers{Works: true}},
+		"a command":            {turn + logRow(2, "exec_approval", "new") + "\n", answers{Works: true, Last: id(2)}},
+		"a patch":              {turn + logRow(2, "patch_approval", "new") + "\n", answers{Works: true, Last: id(2)}},
+		"rows of two in a mix": {logRow(2, "exec_approval", "new") + "\n" + logRow(3, "exec_approval", "new") + "\n" + logRow(2, "exec_approval", "close") + "\n", answers{Works: true, Last: id(3)}},
+		"quoted":               {turn + "2026-12-14T21:43:08Z  INFO x: " + logRow(2, "exec_approval", "new") + "\n", answers{Works: true}},
+		"a row half written":   {turn + logRow(2, "exec_approval", "new"), answers{Works: true}},
+	} {
+		write(c.rows)
+		var got answers
+		got.read(path)
+		if got.Offset != int64(strings.LastIndex(c.rows, "\n")+1) {
+			t.Errorf("%s: read to %d", name, got.Offset)
+		}
+		if got.Offset = 0; got != c.want {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	// It is read on from where it was, and anew once replaced.
+	var got answers
+	write(turn + logRow(2, "exec_approval", "new"))
+	got.read(path)
+	write(turn + logRow(2, "exec_approval", "new") + "\n")
+	if got.read(path); got.Last != id(2) {
+		t.Fatalf("%+v", got)
+	}
+	write(logRow(3, "exec_approval", "new") + "\n")
+	if got.read(path); got.Last != id(3) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// A run's Codex logs to a directory of the run, which goes with it.
+func TestRunKeepsItsLogApart(t *testing.T) {
+	a := New(Options{Binary: "sh", Home: "/home/codex", Dir: t.TempDir()})
+	run := runs.Run{ID: "r", Spec: runs.Spec{Mode: "auto"}}
+	c, err := a.Command(context.Background(), launch.Start{Run: run})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(a.opts.Dir, "r", "log")
+	if !slices.Contains(c.Argv, fmt.Sprintf("log_dir=%q", dir)) {
+		t.Fatal(c.Argv)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatal(info, err)
+	}
+	if err := a.End(context.Background(), run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(a.opts.Dir, "r", "home")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReceipts(t *testing.T) {
 	const prompt, other = "› Run it", "✔ You approved codex to run ls this time"
 	for name, c := range map[string]struct {
@@ -1467,8 +1683,8 @@ func TestReceipts(t *testing.T) {
 		if c.taller {
 			d.Height--
 		}
-		if got := d.receipts(screen{rows: c.after}); got != c.want {
-			t.Errorf("%s: %q", name, got)
+		if got, sure := d.receipts(screen{rows: c.after}); got != c.want || got == "" && sure != (name == "nothing new" || name == "only a message was added") {
+			t.Errorf("%s: %q, sure %v", name, got, sure)
 		}
 	}
 }
@@ -1493,8 +1709,9 @@ func TestScriptDenialIsNotAnothers(t *testing.T) {
 		// The first receipt may have scrolled away.
 		"not all in view": {strings.TrimPrefix(said(scriptFrame(0), approved), turn), tail, false, ""},
 	} {
-		f := follow(t, scriptCall)
+		f := follow(t, scriptCall).logs()
 		req := f.asked(c.first)
+		f.took()
 		lines := append([]string{at(scriptStart, scriptStart+900, ranCommand("declined", "touch /x"))}, end...)
 		var resolved []string
 		if c.late {
@@ -1522,7 +1739,7 @@ func TestScriptPatchOfTheSameFiles(t *testing.T) {
 	patched := func(began int64) string {
 		return at(scriptStart, began, ranInScript("completed", `{"/work/repo/a":{"type":"add"}}`))
 	}
-	f := follow(t, scriptCall)
+	f := follow(t, scriptCall).logs()
 	req := f.asked(frame)
 	for range 2 {
 		if id, published, resolved := f.see(frame, patched(scriptStart+1500)); id != req.ID || len(published)+len(resolved) != 0 {
@@ -1530,13 +1747,15 @@ func TestScriptPatchOfTheSameFiles(t *testing.T) {
 		}
 	}
 	// Nor is it a sign once the dialog was answered in tmux.
-	g := follow(t, scriptCall)
+	g := follow(t, scriptCall).logs()
 	was := g.asked(frame)
+	g.took()
 	if _, _, resolved := g.see(composerFrame(placeholder), patched(scriptStart+1500)); !slices.Equal(resolved, []string{was.ID + " closed"}) {
 		t.Fatal(resolved)
 	}
 	// What Lunar let through is its own, and the next one just like it another.
 	f.answer(req, frame, "allow")
+	f.took()
 	id, published, resolved := f.see(frame, patched(f.clock-4400))
 	if !slices.Equal(resolved, []string{req.ID + " allowed"}) || len(published) != 1 || id == req.ID {
 		t.Fatal(id, published, resolved)
@@ -1578,7 +1797,7 @@ func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
 	} {
 		var want []string
 		// Answered by Lunar, while it is on screen.
-		f := follow(t, scriptCall)
+		f := follow(t, scriptCall).logs()
 		req := f.asked(c.frame)
 		f.answer(req, c.frame, c.answer)
 		id, _, resolved := f.see(c.frame, f.waited(c.line))
@@ -1589,7 +1808,7 @@ func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
 			t.Errorf("%s: on screen %q, resolved %v", name, id, resolved)
 		}
 		// After it has left.
-		f = follow(t, scriptCall)
+		f = follow(t, scriptCall).logs()
 		req = f.asked(c.frame)
 		f.answer(req, c.frame, c.answer)
 		line := f.waited(c.line)
@@ -1600,7 +1819,7 @@ func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
 			t.Errorf("%s: after it left, resolved %v", name, resolved)
 		}
 		// After its script ended, the same is another call's.
-		f = follow(t, scriptCall)
+		f = follow(t, scriptCall).logs()
 		req = f.asked(c.frame)
 		f.answer(req, c.frame, c.answer)
 		if _, _, resolved := f.see(composerFrame(placeholder), scriptOutput, f.waited(c.line)); !slices.Equal(resolved, []string{req.ID + " closed"}) {

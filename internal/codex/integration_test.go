@@ -89,14 +89,18 @@ text(await echo("scripted")); text(await echo("scripted"));`}
 		item = map[string]any{"type": "custom_tool_call", "call_id": call, "name": "exec", "input": `const run = (why) => tools.exec_command({cmd: "sleep 4; echo overlapped",
   sandbox_permissions: "require_escalated", justification: why, yield_time_ms: 20000});
 text(JSON.stringify(await Promise.all([run("reason A"), run("reason B")])));`}
-	case strings.HasSuffix(last, "TWINS"), strings.HasSuffix(last, "TWINS-QUICK"):
-		command := "sleep 8; echo twin"
-		if strings.HasSuffix(last, "QUICK") {
+	case strings.HasSuffix(last, "TWINS"), strings.HasSuffix(last, "TWINS-QUICK"), strings.HasSuffix(last, "TWINS-TALL"):
+		command, reason := "sleep 8; echo twin", "Either twin?"
+		switch {
+		case strings.HasSuffix(last, "QUICK"):
 			command = "echo twin"
+		case strings.HasSuffix(last, "TALL"):
+			// The dialog fills the pane.
+			command, reason = "echo >> started; sleep 12; echo twin", strings.Repeat("Long reason ", 620)
 		}
 		time.Sleep(2 * time.Second)
 		item = map[string]any{"type": "custom_tool_call", "call_id": call, "name": "exec", "input": `const run = () => tools.exec_command({cmd: "` + command + `",
-  sandbox_permissions: "require_escalated", justification: "Either twin?", yield_time_ms: 20000});
+  sandbox_permissions: "require_escalated", justification: "` + reason + `", yield_time_ms: 20000});
 text(JSON.stringify(await Promise.all([run(), run()])));`}
 	}
 	w.Header().Set("content-type", "text/event-stream")
@@ -280,7 +284,7 @@ code_mode = true
 	if err != nil {
 		t.Fatal(err)
 	}
-	options := launch.Options{Workspace: root, Adapters: map[string]launch.Adapter{"codex": New(Options{Home: home})}}
+	options := launch.Options{Workspace: root, Adapters: map[string]launch.Adapter{"codex": New(Options{Home: home, Dir: filepath.Join(root, "codex")})}}
 	s := &session{t: t, ctx: ctx, m: m, c: launch.New(m, store, options)}
 	prompt := "  look at this\n\tindented $HOME `x` — ünï\n" + strings.Repeat("a long line to fold\n", 80)
 	s.run, err = s.c.Launch(ctx, launch.Request{Key: "k", CardID: card.ID, FolderID: folder.ID, Runtime: "codex",
@@ -502,6 +506,55 @@ code_mode = true
 	s.idle("twins")
 	if a, b := resolved(first.ID), resolved(second.ID); ran() != 2 || a != "closed,allowed" || !strings.HasSuffix(b, "allowed") {
 		t.Fatalf("%d ran, resolved %q and %q", ran(), a, b)
+	}
+
+	// Dialogs that fill the pane hide what Codex says of the first, and leave the
+	// screen as it was when the second takes its place.
+	started := func(n int) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if raw, _ := os.ReadFile(filepath.Join(dir, "started")); len(raw) == n {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("not ", n, " started in\n", s.frame())
+			}
+		}
+	}
+	for i, inTmux := range []bool{true, false} {
+		before := ran()
+		s.send("TWINS-TALL")
+		first := s.until("approval of a tall twin", func(v launch.View) bool { return v.Request != nil }).Request
+		frame := s.frame()
+		if got := heads(parse(frame)); len(got) != 0 {
+			t.Fatal("the dialog leaves room for ", got)
+		}
+		if inTmux {
+			// What begins sooner after a dialog shows may be another's.
+			time.Sleep(startup * time.Millisecond)
+			s.press("Enter")
+		} else if err := s.c.Respond(ctx, s.run.ID, first.ID, launch.Answer{Outcome: "allow"}); err != nil {
+			t.Fatal("allow a tall twin: ", err)
+		}
+		started(2*i + 1)
+		if s.frame() != frame {
+			t.Fatal("the second dialog can be told by its screen:\n", s.frame())
+		}
+		if err := s.c.Respond(ctx, s.run.ID, first.ID, launch.Answer{Outcome: "deny"}); err == nil {
+			t.Fatal("the first request answered the second dialog")
+		}
+		second := s.until("approval of the other tall twin", func(v launch.View) bool { return v.Request != nil && v.Request.ID != first.ID }).Request
+		if err := s.c.Respond(ctx, s.run.ID, second.ID, launch.Answer{Outcome: "allow"}); err != nil {
+			t.Fatal("allow the other tall twin: ", err)
+		}
+		if ran() != before {
+			t.Fatal("the first was over")
+		}
+		started(2*i + 2)
+		s.idle("tall twins")
+		if a, b := resolved(first.ID), resolved(second.ID); ran() != before+2 || a != "closed,allowed" || !strings.HasSuffix(b, "allowed") {
+			t.Fatalf("%d ran, resolved %q and %q", ran()-before, a, b)
+		}
 	}
 
 	// The first is approved and the second denied in tmux between two looks.

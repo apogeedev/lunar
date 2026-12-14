@@ -199,6 +199,10 @@ type shown struct {
 	// last showed it. They go once it is known to have left.
 	Heads  []string `json:"heads,omitempty"`
 	Height int      `json:"height,omitempty"`
+	// After is the last answer to an approval in Codex's log when the dialog was
+	// first seen, if Logged. After the next answer it is another that shows.
+	Logged bool   `json:"logged,omitempty"`
+	After  string `json:"after,omitempty"`
 	// Decided is how it was answered, "allowed" or "denied", as Codex said on
 	// screen or Lunar pressed, or undecidable.
 	Decided string `json:"decided,omitempty"`
@@ -223,12 +227,13 @@ func (d shown) awaited(i *item) bool {
 
 // receipts compares the screen sc with the one that last showed the dialog. It
 // reports whether Codex has since said that an approval was answered, which the
-// first time is this one, and how, or "" if nothing new is said.
+// first time is this one, and how, or "" if nothing new is said. Only if sure
+// does that mean that nothing was: otherwise it may have been said out of view.
 //
 // Rows that scrolled away can hide the first of several receipts. Denying ends
 // the turn, so whatever was answered ahead of another was allowed, but a denial
 // is this dialog's only if nothing was hidden.
-func (d shown) receipts(sc screen) (decided string) {
+func (d shown) receipts(sc screen) (decided string, sure bool) {
 	now := heads(sc)
 	for gone := range d.Heads {
 		kept := d.Heads[gone:]
@@ -237,23 +242,33 @@ func (d shown) receipts(sc screen) (decided string) {
 		}
 		// Receipts can read alike, so they alone do not show what scrolled. A
 		// pane of another height can also bring back older ones.
-		whole := slices.ContainsFunc(kept, func(h string) bool { return receipt(h) == "" })
+		whole := anchored(kept)
 		if !whole && len(sc.rows) != d.Height {
-			return ""
+			return "", false
 		}
 		for _, h := range now[len(kept):] {
 			switch decided := receipt(h); {
 			case decided == "":
 			case decided == "denied" && !whole:
-				return undecidable
+				return undecidable, true
 			default:
-				return decided
+				return decided, true
 			}
 		}
-		return ""
+		return "", whole
 	}
-	return ""
+	return "", false
 }
+
+// anchored reports whether something other than a receipt is among the heads,
+// which tells where the others belong.
+func anchored(heads []string) bool {
+	return slices.ContainsFunc(heads, func(h string) bool { return receipt(h) == "" })
+}
+
+// traceable reports whether it can be told that the dialog on screen is still
+// this one, and not another just like it.
+func (d shown) traceable() bool { return d.Logged || anchored(d.Heads) }
 
 // ran reports whether a finished item surely reads as what the dialog showed.
 func (d shown) ran(i *item, cwd string) bool {
@@ -314,6 +329,8 @@ type state struct {
 	// until their result says how they went or their script ends.
 	Script   bool    `json:"script,omitempty"`
 	Scripted []shown `json:"scripted,omitempty"`
+	// Log is what Codex's log says of answers.
+	Log answers `json:"log,omitzero"`
 	// Closed counts the dialogs that have left, so that one coming back is a
 	// new request.
 	Closed int `json:"closed,omitempty"`
@@ -335,8 +352,11 @@ type recorder struct {
 	// waiting means that the dialog on screen still was when the frame was read,
 	// for all that is known, and replaced that one just like it took its place.
 	waiting, replaced bool
-	key               string
-	n                 int
+	// known is the last answer that was logged by the look before, and so
+	// before the frame was read.
+	known string
+	key   string
+	n     int
 }
 
 func (r *recorder) add(kind string, v any) {
@@ -704,11 +724,17 @@ func (r *recorder) look(sc screen) {
 	for at := 0; at < len(s.Scripted); at++ {
 		d := &s.Scripted[at]
 		here := r.waiting && d.ID == s.Dialog
+		decided, _ := d.receipts(sc)
+		// The log is the surer of the two. It can be a moment behind the screen,
+		// and was read after it, so the look after the next answer tells.
+		another := decided != ""
+		if d.Logged && s.Log.Works {
+			another = d.After < r.known
+		}
+		if another && here {
+			here, r.waiting, r.replaced = false, false, true
+		}
 		if d.Heads != nil {
-			decided := d.receipts(sc)
-			if decided != "" && here {
-				here, r.waiting, r.replaced = false, false, true
-			}
 			if decided != "" && (decided != undecidable || d.Decided == "") {
 				d.Decided = decided
 			}
@@ -733,10 +759,18 @@ func (r *recorder) look(sc screen) {
 	}
 }
 
+// asked returns the script's dialog with this ID, or nil.
+func (s *state) asked(id string) *shown {
+	if i := slices.IndexFunc(s.Scripted, func(d shown) bool { return d.ID == id }); i >= 0 {
+		return &s.Scripted[i]
+	}
+	return nil
+}
+
 // seen notes that the script's dialog on screen still waits at now.
 func (s *state) seen(now int64) {
 	for i := range s.Scripted {
-		if d := &s.Scripted[i]; d.ID == s.Dialog && !d.Pressed {
+		if d := &s.Scripted[i]; d.ID == s.Dialog && !d.Pressed && (!d.Logged || d.After == s.Log.Last) {
 			d.Last = now
 		}
 	}
