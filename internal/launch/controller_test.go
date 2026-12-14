@@ -1785,6 +1785,20 @@ func TestInterruptRejectsRequestBeforeItsSelectorRedraw(t *testing.T) {
 	}
 }
 
+// unnoticed fails the test if the run's transcript has a notice.
+func (f *fixture) unnoticed(run string) {
+	f.t.Helper()
+	events, err := f.m.Events(context.Background(), run, runs.Page{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, e := range events {
+		if e.Kind == "notice" {
+			f.t.Fatalf("unexpected notice %s", e.Payload)
+		}
+	}
+}
+
 // A runtime that trims what it records acknowledges the outstanding sends in
 // order, whatever their spelling, also after a restart.
 func TestTrimmedReceipts(t *testing.T) {
@@ -1813,32 +1827,20 @@ func TestTrimmedReceipts(t *testing.T) {
 		f.idle(run.ID)
 		f.until(run.ID, "delivered "+id, func(v View) bool { return v.Queue.State == runs.Delivered })
 	}
-	// Whatever lost white space at either end is noted, once, as written.
+	// Lines inside a message keep their indentation in what is compared.
 	indented := "  one\n    two\n"
 	if err := f.c.Send(context.Background(), run.ID, Input{ID: "indented", Text: indented}); err != nil {
 		t.Fatal(err)
 	}
 	f.until(run.ID, "sending indented", func(v View) bool { return v.Queue.ID == "indented" && v.Queue.State == runs.Sending })
 	acknowledge("indented", strings.TrimSpace(indented))
+	f.until(run.ID, "delivered indented", func(v View) bool { return v.Queue.ID == "indented" && v.Queue.State == runs.Delivered })
 	f.settle()
 	f.settle()
-	events, err := f.m.Events(context.Background(), run.ID, runs.Page{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var notes []string
-	for _, e := range events {
-		var p struct{ Text string }
-		if e.Kind == "notice" && json.Unmarshal(e.Payload, &p) == nil {
-			notes = append(notes, p.Text)
-		}
-	}
-	if want := []string{runs.TrimmedNotice + " repeat ", runs.TrimmedNotice + "repeat\n", runs.TrimmedNotice + indented}; !slices.Equal(notes, want) {
-		t.Fatalf("notices %q", notes)
-	}
+	f.unnoticed(run.ID)
 }
 
-// A kickoff's notice holds the user's own text, without Lunar's context.
+// A kickoff that lost white space is delivered like any other message.
 func TestTrimmedKickoff(t *testing.T) {
 	f := newFixture(t, "noack")
 	request := f.request("k1")
@@ -1852,20 +1854,8 @@ func TestTrimmedKickoff(t *testing.T) {
 	appendLine(filepath.Join(f.adapter.dir, "record"), fakeRecord{Key: "k", Kind: "message",
 		Payload: json.RawMessage(`{"id":"k","role":"user"}`), Accepts: strings.TrimSpace(wire), Trimmed: true})
 	f.until(run.ID, "delivered", delivered)
-	events, err := f.m.Events(context.Background(), run.ID, runs.Page{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var notes []string
-	for _, e := range events {
-		var p struct{ Text string }
-		if e.Kind == "notice" && json.Unmarshal(e.Payload, &p) == nil {
-			notes = append(notes, p.Text)
-		}
-	}
-	if want := []string{runs.TrimmedNotice + "finish  \n\n"}; !slices.Equal(notes, want) {
-		t.Fatalf("notices %q", notes)
-	}
+	f.settle()
+	f.unnoticed(run.ID)
 }
 
 // A request whose form has left the screen is neither shown nor answerable, yet

@@ -288,11 +288,10 @@ default_mode_request_user_input = true
 	if v, err := s.c.View(ctx, s.run.ID); err != nil || v.Blocked != "" {
 		t.Fatal("still blocked: ", v.Blocked, err)
 	}
-	// The kickoff ends in a newline, which Codex trims: the notice has what the
-	// user wrote, without Lunar's context.
-	raw, _ := json.Marshal(runs.TrimmedNotice + prompt)
-	if got := s.events(); !strings.Contains(got, `notice {"text":`+string(raw)) {
-		t.Fatal("no notice of the trimmed kickoff:\n", got)
+	// The kickoff ends in a newline, which Codex trims. It is there once, as
+	// Codex recorded it, and no notice repeats it.
+	if got := s.events(); strings.Count(got, strings.Repeat(`a long line to fold\n`, 79)+"a long line to fold") != 1 {
+		t.Fatal("trimmed kickoff not recorded once:\n", got)
 	}
 	s.send("REPEAT-MODEL")
 	s.idle("model check")
@@ -316,8 +315,8 @@ default_mode_request_user_input = true
 		t.Fatal("multiline glyph arrived ", got, " times:\n", s.events())
 	}
 
-	// Codex trims a message: all inside it arrives exactly, and what either end
-	// lost is noted with the message as written.
+	// Codex trims a message: all inside it arrives exactly, once, and no notice
+	// repeats it as written.
 	for _, m := range []struct{ written, received string }{
 		{"  first\n    second", "first\n    second"},
 		{"finish  \n\n", "finish"},
@@ -325,12 +324,13 @@ default_mode_request_user_input = true
 		s.send(m.written)
 		s.idle(m.received)
 		message, _ := json.Marshal(m.received)
-		notice, _ := json.Marshal(runs.TrimmedNotice + m.written)
+		written, _ := json.Marshal(m.written)
 		got := s.events()
-		for _, want := range []string{`"text":` + string(message), `notice {"text":` + string(notice)} {
-			if !strings.Contains(got, want) {
-				t.Fatal("no ", want, " in\n", got)
-			}
+		if n := strings.Count(got, `"text":`+string(message)); n != 1 {
+			t.Fatal(string(message), " recorded ", n, " times in\n", got)
+		}
+		if inner := strings.Trim(string(written), `"`); strings.Contains(got, inner) {
+			t.Fatal("repeated as written in\n", got)
 		}
 	}
 
@@ -462,6 +462,14 @@ default_mode_request_user_input = true
 		t.Fatal("interrupt: ", err)
 	}
 	s.idle("interrupted turn")
+	// Another server instance does not say so again.
+	s.c = launch.New(m, store, options)
+	s.send("after the interrupt")
+	s.idle("turn after the interrupt")
+	const interrupted = `notice {"text":"Interrupted"}`
+	if got := s.events(); strings.Count(got, interrupted) != 1 || strings.Index(got, interrupted) < strings.Index(got, `"text":"SLOW"`) {
+		t.Fatal("interrupt not shown once, after its message:\n", got)
+	}
 
 	if _, err := s.c.End(ctx, s.run.ID); err != nil {
 		t.Fatal(err)

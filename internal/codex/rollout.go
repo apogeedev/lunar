@@ -52,6 +52,8 @@ type payload struct {
 	TurnID  string `json:"turn_id"`
 	Message string `json:"message"`
 	Item    *item  `json:"item"`
+	// Reason is why a turn was aborted.
+	Reason string `json:"reason"`
 	// Error is why a turn failed. It is decoded apart, as a shape not known here
 	// must not hide that the turn is over.
 	Error json.RawMessage `json:"error"`
@@ -428,6 +430,9 @@ func (r *recorder) event(p payload) {
 			status["error"] = failure
 		}
 		r.state.Noticed = ""
+		if p.Type == "turn_aborted" && p.Reason == "interrupted" {
+			r.add("notice", object{"text": "Interrupted"})
+		}
 		r.add(runs.EventStatus, status)
 	case "error", "stream_error":
 		if p.Message != "" {

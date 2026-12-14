@@ -576,7 +576,7 @@ try {
     };
     for (const [what, [text, refusals]] of Object.entries(samples)) {
       if (!refusals[id]) {
-        // Codex trims both ends, and the transcript then says so.
+        // Codex trims both ends, and the transcript has only what it recorded.
         const want = id === "codex" ? text.trim() : text;
         const sent = (await eventsOf(run)).at(-1).seq;
         // The model having the message does not end its turn, and until the page
@@ -592,8 +592,9 @@ try {
         check(`${what}: ${want === text ? "unchanged" : "trimmed"} at the model, once`, arrived && exactly(id, want) === 1, JSON.stringify(received.at(-1).text));
         check("  and confirmed", (await viewOf(run)).queue.state === "delivered");
         if (want !== text) {
-          const notices = (await eventsOf(run)).filter((e) => e.kind === "notice");
-          check("  with a notice of the original", notices.some((e) => e.payload.text.endsWith(text)));
+          const added = (await eventsOf(run)).filter((e) => e.seq > sent);
+          check("  in the conversation once, with no notice", added.filter((e) => e.kind === "message" && e.payload.role === "user").length === 1
+            && !added.some((e) => e.kind === "notice"), JSON.stringify(added));
         }
         continue;
       }
@@ -641,6 +642,10 @@ try {
     await until(() => stop.isEnabled(), 15000);
     await stop.click();
     check("stopping the turn delivers it, once", await until(() => turns(id, "Queued after all") === 1, 45000) && await idle() && turns(id, "Queued after all") === 1, (await conversation.locator(".composer").textContent()));
+    if (id === "codex") {
+      const interrupted = conversation.locator(".turns .task-notice").getByText("Interrupted", { exact: true });
+      check("and the conversation says Interrupted, once", await shows(interrupted) && await stays(async () => (await interrupted.count()) === 1));
+    }
     check("in the same session", (await runOf(work)).id === run && (await viewOf(run)).run.state === "ready");
 
     release = null;

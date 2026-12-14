@@ -992,6 +992,48 @@ func TestAnswersForOtherQuestions(t *testing.T) {
 	}
 }
 
+// A turn the user stopped says so once, before the agent is idle. One that ended
+// otherwise does not.
+func TestAbortedTurn(t *testing.T) {
+	const (
+		interrupted = `{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t","reason":"interrupted","started_at":0,"completed_at":0,"duration_ms":84}}`
+		idle        = `status {"state":"idle"}`
+		notice      = `notice {"text":"Interrupted"}`
+	)
+	for name, c := range map[string]struct {
+		line string
+		want []string
+	}{
+		"interrupted":  {interrupted, []string{notice, idle}},
+		"other reason": {`{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t","reason":"replaced"}}`, []string{idle}},
+		"no reason":    {`{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t"}}`, []string{idle}},
+		"completed":    {`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","reason":"interrupted"}}`, []string{idle}},
+	} {
+		home := t.TempDir()
+		run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+		path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second))
+		before := observe(t, New(Options{Home: home}), run, "", "").Cursor
+		appendTo(t, path, c.line)
+		seen := observe(t, New(Options{Home: home}), run, "", before)
+		var got []string
+		for _, r := range seen.Records {
+			got = append(got, r.Kind+" "+string(r.Payload))
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+		// A restarted Lunar carries on after it, and one that had not stored the
+		// cursor reads the same entries under the same keys.
+		if again := observe(t, New(Options{Home: home}), run, "", seen.Cursor); len(again.Records) != 0 {
+			t.Errorf("%s: then %v", name, again.Records)
+		}
+		again := observe(t, New(Options{Home: home}), run, "", before).Records
+		if !slices.EqualFunc(again, seen.Records, func(a, b launch.Record) bool { return a.SourceKey == b.SourceKey }) {
+			t.Errorf("%s: read again as %v, want %v", name, again, seen.Records)
+		}
+	}
+}
+
 // Codex 0.174.0 says why a turn failed only where it says that the turn is over.
 func TestFailedTurn(t *testing.T) {
 	const (
