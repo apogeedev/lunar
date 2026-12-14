@@ -431,7 +431,9 @@ func (r *recorder) event(p payload) {
 		}
 		r.state.Noticed = ""
 		if p.Type == "turn_aborted" && p.Reason == "interrupted" {
-			r.add("notice", object{"text": "Interrupted"})
+			// Its own key leaves the status the one it had before there was a
+			// notice, so that reading the line again does not repeat the status.
+			r.addAs(fmt.Sprintf("codex:%s:%s:interrupted", r.state.Session, r.key), "notice", object{"text": "Interrupted"})
 		}
 		r.add(runs.EventStatus, status)
 	case "error", "stream_error":

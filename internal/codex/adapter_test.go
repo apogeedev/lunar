@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1031,6 +1032,38 @@ func TestAbortedTurn(t *testing.T) {
 		if !slices.EqualFunc(again, seen.Records, func(a, b launch.Record) bool { return a.SourceKey == b.SourceKey }) {
 			t.Errorf("%s: read again as %v, want %v", name, again, seen.Records)
 		}
+	}
+}
+
+// A Lunar from before the notice may have stored that a stopped turn left the
+// agent idle, but not the cursor after it. Reading the line again adds the
+// notice alone.
+func TestAbortedTurnStoredBeforeTheNotice(t *testing.T) {
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second))
+	before := observe(t, New(Options{Home: home}), run, "", "").Cursor
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTo(t, path, `{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t","reason":"interrupted"}}`)
+
+	// As the run store does, the first event with a key is kept.
+	const idle = `status {"state":"idle"}`
+	stored := map[string]string{fmt.Sprintf("codex:s:%d:0", info.Size()): idle}
+	got := []string{idle}
+	for range 3 {
+		for _, r := range observe(t, New(Options{Home: home}), run, "", before).Records {
+			if _, ok := stored[r.SourceKey]; !ok {
+				event := r.Kind + " " + string(r.Payload)
+				stored[r.SourceKey] = event
+				got = append(got, event)
+			}
+		}
+	}
+	if want := []string{idle, `notice {"text":"Interrupted"}`}; !slices.Equal(got, want) {
+		t.Errorf("stored %q, want %q", got, want)
 	}
 }
 
