@@ -467,8 +467,10 @@ default_mode_request_user_input = true
 	s.send("after the interrupt")
 	s.idle("turn after the interrupt")
 	const interrupted = `notice {"text":"Interrupted"}`
-	if got := s.events(); strings.Count(got, interrupted) != 1 || strings.Index(got, interrupted) < strings.Index(got, `"text":"SLOW"`) {
-		t.Fatal("interrupt not shown once, after its message:\n", got)
+	// Declining a command above interrupted its turn too, so look only after the
+	// stopped message.
+	if _, after, found := strings.Cut(s.events(), `"text":"SLOW"`); !found || strings.Count(after, interrupted) != 1 {
+		t.Fatal("interrupt not shown once, after its message:\n", s.events())
 	}
 
 	if _, err := s.c.End(ctx, s.run.ID); err != nil {
