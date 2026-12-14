@@ -32,6 +32,25 @@ test("parallel and out-of-order tool results pair by id and cluster", () => {
   assert.equal(cluster.tools[1].output[0].type, "image");
 });
 
+test("a recorded briefing is left out, and only that", () => {
+  const briefing = "You were started from Lunar on card x-1, in the Draft column.";
+  const items = transcript(events(
+    ["notice", { text: `${briefing}\n\nLunar run: r` }],
+    ["message", { id: "u", role: "user", text: `${briefing} Why?` }],
+    ["notice", { text: "The earlier conversation was sent along with this message." }],
+    ["notice", { text: "Interrupted" }],
+    ["notice", { text: `Quoted: ${briefing}` }],
+    ["status", { state: "idle", error: "model overloaded" }],
+  ));
+  assert.deepEqual(items.map((i) => [i.type, i.text ?? i.parts[0].text]), [
+    ["message", `${briefing} Why?`],
+    ["notice", "The earlier conversation was sent along with this message."],
+    ["notice", "Interrupted"],
+    ["notice", `Quoted: ${briefing}`],
+    ["notice", "model overloaded"],
+  ]);
+});
+
 test("answers, plans, notices and model errors are recorded", () => {
   const items = transcript(events(
     ["request", { id: "tmp", type: "question", questions: [{ question: "Q" }] }],

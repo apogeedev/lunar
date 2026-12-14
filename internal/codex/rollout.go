@@ -527,13 +527,11 @@ func (r *recorder) user(i *item) {
 	text := i.text()
 	shown := text
 	// The first turn also carries Lunar's context, which is not the user's.
-	if context, prompt, ok := cutTurn(text, r.run); ok {
-		// A handoff's context repeats the earlier conversation, which the
-		// transcript already shows as inherited. Only its receipt is recorded.
+	// It is left out of the record; a handoff leaves a receipt in its place.
+	if _, prompt, ok := cutTurn(text, r.run); ok {
 		if r.handoff {
-			context = handoffReceipt
+			r.add("notice", object{"text": handoffReceipt})
 		}
-		r.add("notice", object{"text": context})
 		shown = prompt
 	}
 	raw, _ := json.Marshal(object{"id": i.ID, "role": "user", "text": shown})

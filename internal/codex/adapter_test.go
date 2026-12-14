@@ -168,8 +168,8 @@ func TestBindsOnlyThisRunsSession(t *testing.T) {
 	for _, r := range seen.Records {
 		kinds = append(kinds, r.Kind)
 	}
-	if seen.RuntimeSession != "mine" || !slices.Equal(kinds, []string{"status", "notice", "message"}) ||
-		!strings.HasSuffix(seen.Records[2].Accepts, separator+"hello") {
+	if seen.RuntimeSession != "mine" || !slices.Equal(kinds, []string{"status", "message"}) ||
+		!strings.HasSuffix(seen.Records[1].Accepts, separator+"hello") {
 		t.Fatalf("session %q, records %v", seen.RuntimeSession, kinds)
 	}
 	// A line still being written waits for its end.

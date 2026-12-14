@@ -43,6 +43,10 @@ function merge(canonical, temporary) {
   return [Object.assign(first, merged), second];
 }
 
+// How Lunar's own briefing to an agent begins. Codex runs used to record it as a
+// notice, and saved events are never rewritten.
+const BRIEFING = "You were started from Lunar on card ";
+
 // Folds events, in sequence order, into items placed where each first appeared.
 // Events sharing an id update one item, whichever of them came first. An item's
 // keys are those of every id it has gone by.
@@ -119,6 +123,7 @@ export function transcript(events) {
         answers.set(`request:${p.id}`, { seq: event.seq, payload: p });
         break;
       case "notice":
+        if (asText(p.text).startsWith(BRIEFING)) break;
         item("notice", event).text = asText(p.text);
         break;
       case "status":

@@ -298,8 +298,8 @@ default_mode_request_user_input = true
 	if got := asked.Load(); got != "gpt-5.5" {
 		t.Fatal("selected model not kept: ", got)
 	}
-	if got := s.events(); !strings.Contains(got, "a long line to fold") || !strings.Contains(got, `notice {"text":"You were started`) {
-		t.Fatal("kickoff not recorded:\n", got)
+	if got := s.events(); !strings.Contains(got, "a long line to fold") || strings.Contains(got, opening) {
+		t.Fatal("kickoff not recorded, or recorded with Lunar's briefing:\n", got)
 	}
 
 	for _, text := range []string{"!echo not a shell command", "/status", "  padded @file\n\n", " repeat ", "repeat\n", "repeat"} {
