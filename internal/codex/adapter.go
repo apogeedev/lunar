@@ -51,6 +51,16 @@ type Adapter struct {
 	places map[string]state
 	// left are the dialogs of each run that were seen to leave.
 	left map[string]map[string]bool
+	// presses are the last approval that Respond confirmed for each run.
+	presses map[string]press
+
+	now func() time.Time
+}
+
+// press is when the dialog of a request was answered, in Unix milliseconds.
+type press struct {
+	id string
+	at int64
 }
 
 var (
@@ -66,7 +76,8 @@ func New(opts Options) *Adapter {
 	if opts.Timeout == 0 {
 		opts.Timeout = 3 * time.Second
 	}
-	return &Adapter{opts: opts, places: map[string]state{}, left: map[string]map[string]bool{}}
+	return &Adapter{opts: opts, places: map[string]state{}, left: map[string]map[string]bool{},
+		presses: map[string]press{}, now: time.Now}
 }
 
 func (a *Adapter) home() (string, error) {
@@ -213,6 +224,8 @@ func (a *Adapter) FirstTurn(system, prompt string) string { return system + sepa
 
 // Observe implements launch.Adapter.
 func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string) (launch.Observation, error) {
+	// The frame was read before this, and the rollout is read after.
+	now := a.now().UnixMilli()
 	var s state
 	if cursor != "" {
 		if err := json.Unmarshal([]byte(cursor), &s); err != nil {
@@ -226,6 +239,9 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 		}
 	}
 	a.place(run, s)
+	a.mu.Lock()
+	s.pressed(a.presses[run.ID])
+	a.mu.Unlock()
 	if s.Path != "" {
 		if err := r.read(); err != nil {
 			return launch.Observation{}, err
@@ -234,7 +250,7 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	seen := launch.Observation{Phase: launch.Booting, RuntimeSession: s.Session}
 	if frame != "" {
 		sc := parse(frame)
-		view(r, sc, &seen)
+		view(r, sc, now, &seen)
 		if sc.kind == announcementScreen {
 			seen.Blocked = announced(run)
 		}
@@ -315,7 +331,7 @@ func announced(run runs.Run) string {
 
 // view says what the screen waits for, and records the dialogs that only the
 // screen shows.
-func view(r *recorder, sc screen, seen *launch.Observation) {
+func view(r *recorder, sc screen, now int64, seen *launch.Observation) {
 	s := r.state
 	switch sc.kind {
 	case trustScreen:
@@ -371,10 +387,11 @@ func view(r *recorder, sc screen, seen *launch.Observation) {
 			req = dialogRequest(s, sc, bound)
 			s.Dialog, s.Bound, s.Fingerprint = req.ID, bound, req.Dialog
 			if s.Script = sc.kind == approvalScreen && s.script() == bound; s.Script {
-				s.Scripted = append(s.Scripted, shown{ID: req.ID, Call: bound, Rows: whole(sc), Files: sc.destinations})
+				s.Scripted = append(s.Scripted, shown{ID: req.ID, Call: bound, Rows: whole(sc), Files: sc.destinations, First: now})
 			}
 			r.addAs("codex:"+s.Session+":"+req.ID, runs.EventRequest, req)
 		}
+		s.seen(now)
 		seen.SelectorRequestID = req.ID
 	}
 }
@@ -818,7 +835,14 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 	if _, err := a.highlight(ctx, term, sc, target, &wrote, same); err != nil {
 		return err
 	}
-	return after(wrote, term.Keys(ctx, "Enter"))
+	at := a.now().UnixMilli()
+	if err := term.Keys(ctx, "Enter"); err != nil {
+		return after(wrote, err)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.presses[run.ID] = press{req.ID, at}
+	return nil
 }
 
 func after(wrote bool, err error) error {
@@ -978,5 +1002,6 @@ func (a *Adapter) End(_ context.Context, run runs.Run) error {
 	defer a.mu.Unlock()
 	delete(a.places, run.ID)
 	delete(a.left, run.ID)
+	delete(a.presses, run.ID)
 	return nil
 }

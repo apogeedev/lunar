@@ -57,6 +57,9 @@ type payload struct {
 	// Error is why a turn failed. It is decoded apart, as a shape not known here
 	// must not hide that the turn is over.
 	Error json.RawMessage `json:"error"`
+
+	// raw is the payload as recorded.
+	raw json.RawMessage
 }
 
 // failure returns what a completed turn says went wrong, if anything.
@@ -82,6 +85,37 @@ type item struct {
 	Changes  map[string]change `json:"changes"`
 	Stdout   string            `json:"stdout"`
 	Stderr   string            `json:"stderr"`
+	// asked is when a command or patch was asked for, before any approval, and
+	// began when it was let through or refused, in Unix milliseconds. Both are 0
+	// where the rollout does not tell.
+	asked, began int64
+}
+
+// timed sets when the item was asked for and began, from its event. That is
+// decoded apart, as a shape not known here must not hide the item.
+func (i *item) timed(event json.RawMessage) {
+	var e struct {
+		Started   int64 `json:"started_at_ms"`
+		Completed int64 `json:"completed_at_ms"`
+		Item      struct {
+			// Duration is how long a command ran, the wait for approval not
+			// included.
+			Duration *struct {
+				Secs  int64 `json:"secs"`
+				Nanos int64 `json:"nanos"`
+			} `json:"duration"`
+		} `json:"item"`
+	}
+	if json.Unmarshal(event, &e) != nil || e.Started <= 0 || e.Completed < e.Started {
+		return
+	}
+	began := e.Completed
+	if d := e.Item.Duration; d != nil {
+		began -= d.Secs*1000 + d.Nanos/1e6
+	} else if i.Type == "CommandExecution" && i.Status != "declined" {
+		return
+	}
+	i.asked, i.began = e.Started, began
 }
 
 type change struct {
@@ -156,9 +190,30 @@ type shown struct {
 	Call  string   `json:"call"`
 	Rows  []string `json:"rows,omitempty"`
 	Files []string `json:"files,omitempty"`
+	// First and Last are when it was first and last seen waiting on screen, in
+	// Unix milliseconds. Pressed means that Lunar answered it, at Last.
+	First   int64 `json:"first,omitempty"`
+	Last    int64 `json:"last,omitempty"`
+	Pressed bool  `json:"pressed,omitempty"`
 }
 
-// ran reports whether a finished item is surely what the dialog showed.
+// startup is ample time, in milliseconds, for a command to begin once its dialog
+// was answered, which is when the next dialog can already show.
+const startup = 1000
+
+// awaited reports whether a finished item was surely held up by this dialog, and
+// not only reads like it: it was asked for before the dialog was first seen, and
+// began after it was last seen. A command that needs no approval begins when it
+// is asked for, and one whose own dialog Lunar missed begins soon after this one
+// appeared, if not before.
+func (d shown) awaited(i *item) bool {
+	if i.asked == 0 || d.First == 0 || i.asked > d.First || i.began < d.Last {
+		return false
+	}
+	return d.Pressed || i.Status == "declined" || i.began >= d.First+startup
+}
+
+// ran reports whether a finished item surely reads as what the dialog showed.
 func (d shown) ran(i *item, cwd string) bool {
 	switch i.Type {
 	case "CommandExecution":
@@ -283,6 +338,7 @@ func (r *recorder) read() error {
 		if json.Unmarshal(raw, &l) != nil || json.Unmarshal(l.Payload, &p) != nil {
 			continue
 		}
+		p.raw = l.Payload
 		switch l.Type {
 		case "session_meta", "turn_context":
 			if p.Cwd != "" {
@@ -492,6 +548,7 @@ func (r *recorder) event(p payload) {
 		}
 	case "item_completed":
 		if p.Item != nil {
+			p.Item.timed(p.raw)
 			r.item(p.Item)
 		}
 	}
@@ -548,29 +605,44 @@ func (r *recorder) result(i *item, output string, failed bool) {
 }
 
 // settle resolves the script's dialog that a finished item is the result of, and
-// reports whether there is one.
+// reports whether there is one. That the item reads like the dialog is not
+// enough: a script can run the same command more than once, and Lunar can have
+// missed the dialog of one. Nothing is said of a dialog without proof.
 func (r *recorder) settle(i *item, outcome string) bool {
 	s := r.state
-	ran := func(d shown) bool { return d.ran(i, s.Cwd) }
-	at := slices.IndexFunc(s.Scripted, ran)
-	if at < 0 {
-		return false
-	}
-	// Of dialogs that read the same, what ran is the oldest's: a refusal is
-	// recorded before anything else is asked. Which one was refused while
-	// another may still run cannot be told, nor then what later results are of.
-	if outcome == "denied" && slices.ContainsFunc(s.Scripted[at+1:], ran) {
-		s.Scripted = slices.DeleteFunc(s.Scripted, ran)
+	// What began after a later dialog was answered is not an earlier one's.
+	for at, d := range slices.Backward(s.Scripted) {
+		if !d.ran(i, s.Cwd) || !d.awaited(i) {
+			continue
+		}
+		s.Scripted = slices.Delete(s.Scripted, at, at+1)
+		if d.ID == s.Dialog {
+			r.close(outcome)
+		} else {
+			r.add(runs.EventResolved, object{"id": d.ID, "outcome": outcome})
+		}
 		return true
 	}
-	id := s.Scripted[at].ID
-	s.Scripted = slices.Delete(s.Scripted, at, at+1)
-	if id == s.Dialog {
-		r.close(outcome)
-	} else {
-		r.add(runs.EventResolved, object{"id": id, "outcome": outcome})
+	return false
+}
+
+// seen notes that the script's dialog on screen still waits at now.
+func (s *state) seen(now int64) {
+	for i := range s.Scripted {
+		if d := &s.Scripted[i]; d.ID == s.Dialog && !d.Pressed {
+			d.Last = now
+		}
 	}
-	return true
+}
+
+// pressed notes that Lunar answered a script's dialog at the given time. One
+// that still reads the same after that is another, so it is seen no more.
+func (s *state) pressed(p press) {
+	for i := range s.Scripted {
+		if d := &s.Scripted[i]; d.ID == p.id && !d.Pressed {
+			d.Last, d.Pressed = p.at, true
+		}
+	}
 }
 
 // close resolves the request of the dialog that was on screen.

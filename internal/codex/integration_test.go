@@ -83,6 +83,12 @@ func model(w http.ResponseWriter, r *http.Request) {
 		item = map[string]any{"type": "custom_tool_call", "call_id": call, "name": "exec", "input": `const echo = (word) => tools.exec_command({cmd: "echo " + word + "\n  echo  twice",
   sandbox_permissions: "require_escalated", justification: "May the script run this?"});
 text(await echo("scripted")); text(await echo("scripted"));`}
+	case strings.HasSuffix(last, "OVERLAP"):
+		// Time for the message to be seen delivered before any dialog shows.
+		time.Sleep(2 * time.Second)
+		item = map[string]any{"type": "custom_tool_call", "call_id": call, "name": "exec", "input": `const run = (why) => tools.exec_command({cmd: "sleep 4; echo overlapped",
+  sandbox_permissions: "require_escalated", justification: why, yield_time_ms: 20000});
+text(JSON.stringify(await Promise.all([run("reason A"), run("reason B")])));`}
 	}
 	w.Header().Set("content-type", "text/event-stream")
 	send := func(kind string, v map[string]any) {
@@ -420,6 +426,45 @@ code_mode = true
 		asked = pending
 	}
 	s.idle("script")
+
+	// A script asks for the same twice at once. The first is approved in tmux
+	// before Lunar looks, and is over while the second still waits.
+	s.send("OVERLAP")
+	s.until("overlap delivered", func(v launch.View) bool { return v.Queue != nil && v.Queue.State == runs.Delivered })
+	shows := func(reasons ...string) string {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			for _, reason := range reasons {
+				if strings.Contains(s.frame(), "Reason: "+reason) {
+					return reason
+				}
+			}
+		}
+		t.Fatal("no dialog for ", reasons, " in\n", s.frame())
+		return ""
+	}
+	other := map[string]string{"reason A": "reason B", "reason B": "reason A"}[shows("reason A", "reason B")]
+	before := strings.Count(s.events(), `"outcome":"allowed"`)
+	s.press("Enter")
+	shows(other)
+	waiting := s.until("approval of the second", func(v launch.View) bool { return v.Request != nil }).Request
+	if !strings.Contains(string(waiting.Payload), other) {
+		t.Fatalf("not the second: %s", waiting.Payload)
+	}
+	s.until("first over", func(launch.View) bool { return strings.Contains(s.events(), `"output":"overlapped\n"`) })
+	for range 5 {
+		v := s.until("a look", func(launch.View) bool { return true })
+		if v.Request == nil || v.Request.ID != waiting.ID || strings.Count(s.events(), `"outcome":"allowed"`) != before {
+			t.Fatalf("the first settled the second: %+v\n%s", v.Request, s.events())
+		}
+	}
+	if err := s.c.Respond(ctx, s.run.ID, waiting.ID, launch.Answer{Outcome: "allow"}); err != nil {
+		t.Fatal("allow the second: ", err)
+	}
+	s.until("second allowed", func(launch.View) bool {
+		return strings.Contains(s.events(), fmt.Sprintf(`{"id":%q,"outcome":"allowed"}`, waiting.ID))
+	})
+	s.idle("overlap")
 
 	// A form that was taken up in tmux is offered only while Lunar could fill it
 	// in from the start, and an approval only while its pane can be read.
