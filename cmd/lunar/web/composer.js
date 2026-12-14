@@ -226,14 +226,26 @@ export function composer(first, { activity, ended, record, show, sent }) {
   const unconfirmed = el("div", { class: "input-slot unknown unconfirmed", hidden: "" },
     el("p", {}, "Lunar didn’t confirm this send. Retry it before sending anything else; it won’t be delivered twice."),
     el("p", {}, attempted), retry);
-  const form = el("div", { class: "composer-row" }, input, el("div", { class: "composer-actions" }, stop, send));
+  const mirror = el("div", { class: "composer-mirror", "aria-hidden": "true" });
+  const form = el("div", { class: "composer-row" }, input, mirror, el("div", { class: "composer-actions" }, stop, send));
   const root = el("div", { class: "composer" }, slots, unconfirmed, notice, form);
 
   const say = (text) => { notice.textContent = text; };
 
+  // Measures the text in the mirror: shrinking the input to measure it would let
+  // the transcript above grow for a moment and lose its place.
   function resize() {
-    input.style.height = "";
-    if (input.value) input.style.height = `${Math.min(input.scrollHeight, 200)}px`;
+    let height = "";
+    if (input.value) {
+      // Ten lines already pass the cap, so a long draft costs no more than that.
+      // The newline added at the end takes no line of its own.
+      mirror.textContent = `${input.value.split("\n", 10).join("\n")}\n`;
+      const needed = mirror.offsetHeight;
+      mirror.textContent = "";
+      if (!needed) return; // not on the page yet
+      height = `${Math.min(needed, 200)}px`;
+    }
+    if (input.style.height !== height) input.style.height = height;
   }
 
   function showDraft() {
@@ -674,7 +686,10 @@ export function composer(first, { activity, ended, record, show, sent }) {
     // The run and its activity as last observed.
     update(next) {
       run = next;
-      if (!over) controls();
+      if (over) return;
+      // A draft restored before the composer was on the page has no height yet.
+      if (!input.style.height) resize();
+      controls();
     },
     // Leaves only what was not delivered, to be read.
     finish() {

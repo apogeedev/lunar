@@ -97,6 +97,32 @@ try {
   await until(async () => (await gap()) < 2);
   await box.fill("a\nb\nc\nd\ne\nf");
   check("a growing composer keeps the end in view", await until(async () => (await gap()) < 2), `${await gap()}px`);
+  await box.fill("one\ntwo\nsix");
+  await until(async () => (await gap()) < 2);
+  await page.waitForTimeout(200);
+  // The furthest any painted frame moves the last row, or leaves the end.
+  await page.locator(".reading").evaluate((n) => {
+    const last = () => [...n.querySelectorAll(".turns > *")].filter((row) => row.checkVisibility()).at(-1).getBoundingClientRect().bottom;
+    const from = last();
+    window.strayed = 0;
+    const look = () => {
+      window.strayed = Math.max(window.strayed, Math.abs(last() - from), n.scrollHeight - n.scrollTop - n.clientHeight);
+      window.looking = requestAnimationFrame(look);
+    };
+    look();
+  });
+  for (let i = 0; i < 5; i++) {
+    await box.press("x");
+    await page.waitForTimeout(40);
+    await box.press("Backspace");
+    await page.waitForTimeout(40);
+  }
+  const strayed = await page.evaluate(() => { cancelAnimationFrame(window.looking); return window.strayed; });
+  check("editing within a line leaves the transcript still", strayed < 2, `${strayed}px`);
+  const sized = await height();
+  await page.reload();
+  check("a restored draft has the height it had", await value("one\ntwo\nsix") && await until(async () => (await height()) === sized), `${await height()}px, not ${sized}px`);
+  await until(async () => (await gap()) < 2);
   await box.fill("");
 
   step("Replace, cancel and edit");
