@@ -22,6 +22,10 @@ agents:
     model: gpt-6.2-sol
     effort: medium
     reviewer: opencode-deepseek
+  - name: codex-astra
+    model: gpt-6.2-astra
+    effort: medium
+    reviewer: opencode-deepseek
   - name: codex-director
     reviewer: opencode-deepseek
   - name: codex-reviewer
