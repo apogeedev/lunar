@@ -526,7 +526,8 @@ try {
   const edit = view.locator(".tool").filter({ hasText: "wide.js" });
   await edit.locator("summary").click();
   await edit.locator(".diff").waitFor();
-  for (const width of [640, 1280, 1920]) {
+  // The margins are a third of what a centred 732px column would leave, at least 16px.
+  for (const [width, side] of [[640, 16], [1280, 58], [1920, 165]]) {
     await page.setViewportSize({ width, height: 720 });
     await until(async () => (await gap()) < 2);
     const sides = await view.evaluate((pane) => {
@@ -551,8 +552,8 @@ try {
       };
     });
     const all = (list, n) => list.every((m) => Math.abs(m - n) <= 1);
-    check(`at ${width}px, the transcript and the composer are 16px from the sides`, all(sides.pane, 0) && all([...sides.turns, ...sides.composer], 16) && !sides.sideways, JSON.stringify(sides));
-    check("and what they hold fills the width, but for the user's bubble", all([...sides.prose, ...sides.tool, sides.diff, sides.user], 0) && all(sides.request, 16) && within(sides.share, 0.8, 0.825), JSON.stringify(sides));
+    check(`at ${width}px, the transcript and the composer are ${side}px from the sides`, all(sides.pane, 0) && all([...sides.turns, ...sides.composer], side) && !sides.sideways, JSON.stringify(sides));
+    check("and what they hold fills the width, but for the user's bubble", all([...sides.prose, ...sides.tool, sides.diff, sides.user], 0) && all(sides.request, side) && within(sides.share, 0.8, 0.825), JSON.stringify(sides));
     await shot(`sides-${width}`);
   }
 
