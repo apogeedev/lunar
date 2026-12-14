@@ -240,12 +240,19 @@ export function composer(first, { activity, ended, record, show, sent }) {
       // Ten lines already pass the cap, so a long draft costs no more than that.
       // The newline added at the end takes no line of its own.
       mirror.textContent = `${input.value.split("\n", 10).join("\n")}\n`;
-      const needed = mirror.offsetHeight;
+      const needed = mirror.scrollHeight;
       mirror.textContent = "";
       if (!needed) return; // not on the page yet
-      height = `${Math.min(needed, 200)}px`;
+      height = `${Math.min(Math.max(needed, 56), 200)}px`; // two rows at least
     }
     if (input.style.height !== height) input.style.height = height;
+    // A scrollbar from before the input grew can stay, as the text wraps to make
+    // room for it and then overflows. Laying out once without it lets it go.
+    if (input.clientWidth < input.offsetWidth && parseFloat(height) < 200) {
+      input.style.overflow = "hidden";
+      input.getBoundingClientRect();
+      input.style.overflow = "";
+    }
   }
 
   function showDraft() {

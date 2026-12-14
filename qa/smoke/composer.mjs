@@ -25,7 +25,7 @@ execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: root });
 const seed = (command, id, events) => execFileSync(seedBin, [data, command, id], { input: events && JSON.stringify(events), encoding: "utf8", timeout: 30000, killSignal: "SIGKILL" }).trim(); // bounded, as teardown calls it too
 const working = ["status", { state: "working" }];
 
-let server, browser;
+let server, browser, scrolling;
 const started = [];
 try {
   server = await startLunar(data, { PATH: process.env.PATH, HOME: data });
@@ -123,7 +123,33 @@ try {
   await page.reload();
   check("a restored draft has the height it had", await value("one\ntwo\nsix") && await until(async () => (await height()) === sized), `${await height()}px, not ${sized}px`);
   await until(async () => (await gap()) < 2);
+
   await box.fill("");
+
+  // Scrollbars that take up room, in a window so short that the composer scrolls
+  // too: seven lines that only just fit, so a scrollbar in the input wraps each.
+  // Playwright hides scrollbars unless told not to, hence a browser of its own.
+  scrolling = await chromium.launch({ executablePath: findChrome(), ignoreDefaultArgs: ["--hide-scrollbars"] });
+  const short = await scrolling.newPage({ viewport: { width: 605, height: 450 } });
+  short.on("pageerror", (e) => errors.push(String(e)));
+  await short.addInitScript(() => document.addEventListener("DOMContentLoaded", () => {
+    document.head.append(Object.assign(document.createElement("style"), { textContent: "::-webkit-scrollbar { width: 15px; }" }));
+  }));
+  await short.goto(`${server.url}/#conversation=${first}`);
+  const draft = short.locator(".composer textarea");
+  await draft.waitFor();
+  const wide = `${"W".repeat(30)}\n`.repeat(7) + "z";
+  const fits = () => until(() => draft.evaluate((n) => n.offsetHeight === 176 && n.scrollHeight === 176 && n.clientWidth === n.offsetWidth));
+  const size = () => draft.evaluate((n) => `${n.offsetHeight}px for ${n.scrollHeight}px, ${n.clientWidth}px of ${n.offsetWidth}px wide`);
+  await draft.fill(wide);
+  check("the composer scrolls in a short window", await short.locator(".composer").evaluate((n) => n.scrollHeight > n.clientHeight && n.clientWidth < n.offsetWidth));
+  check("a pasted draft fits without a scrollbar", await fits(), await size());
+  await draft.press("x");
+  await draft.press("Backspace");
+  check("and once edited", await fits(), await size());
+  await short.reload();
+  check("and once restored", await until(async () => (await draft.inputValue()) === wide) && await fits(), await size());
+  await scrolling.close();
 
   step("Replace, cancel and edit");
   await type("second thought");
@@ -1081,6 +1107,7 @@ try {
 } finally {
   await settle(check, [
     ["the browser closes", () => browser?.close()],
+    ["the browser with scrollbars closes", () => scrolling?.close()],
     ["Lunar stops", () => server?.stop()],
     ["its runs end", () => { for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); } }],
     ["the data root's tmux server stops", () => stopTmux(data), null],

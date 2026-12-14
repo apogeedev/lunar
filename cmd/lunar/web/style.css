@@ -854,7 +854,8 @@ dialog.launcher[open], .launcher form { display: flex; flex-direction: column; m
 .launch-banner .notice.sending { color: inherit; }
 
 /* The live composer */
-.composer { flex: none; max-height: 50%; overflow: auto; padding: 0 max(16px, calc((100% - 732px) / 6)); }
+/* The gutter keeps a draft's wrapping the same when the composer itself scrolls. */
+.composer { flex: none; max-height: 50%; overflow: auto; scrollbar-gutter: stable; padding: 0 max(16px, calc((100% - 732px) / 6)); }
 .composer:has(.composer-row) { padding-block: 4px 16px; }
 .input-slot { margin-bottom: 8px; padding: 8px 12px; background: var(--band); border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
 .input-slot.unknown, .input-slot.failed { border-color: var(--review); }
@@ -865,8 +866,9 @@ dialog.launcher[open], .launcher form { display: flex; flex-direction: column; m
 .composer-row:has(textarea:focus) { border-color: var(--work); }
 .composer textarea, .composer-mirror { display: block; width: 100%; padding: 12px 14px 4px; border: 0; font-size: 13.5px; line-height: 20px; }
 .composer textarea { resize: none; background: none; outline: none; }
-/* Lays out a draft as the textarea does, to measure it; two rows at least. */
-.composer-mirror { position: absolute; top: 0; left: 0; min-height: 56px; letter-spacing: normal; overflow-wrap: break-word; white-space: pre-wrap; visibility: hidden; pointer-events: none; }
+/* Lays out a draft as the textarea does, to measure it by its scroll height. It
+   has no height of its own, which could make the composer scroll. */
+.composer-mirror { position: absolute; top: 0; left: 0; height: 0; overflow: hidden; letter-spacing: normal; overflow-wrap: break-word; white-space: pre-wrap; visibility: hidden; pointer-events: none; }
 .composer-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 6px 8px 8px 14px; }
 .composer-actions button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border-radius: 50%; }
 .composer .send { background: var(--work); border: 0; color: var(--card); }
