@@ -5,14 +5,16 @@
 // sentAt, emptied }: until its fate is known only that request may be repeated,
 // which Lunar accepts once. `after` is the last event the page knew of when it was
 // made, `sentAt` the time then, and `emptied` means that its text has left the
-// composer, so that whatever is there was typed since.
+// composer, so that whatever is there was typed since. A `sent`, { id, at }, is the
+// last such send Lunar holds and when it was made, for as long as it may only be
+// waiting for the next moment Lunar delivers: it lets a reload go on showing it.
 // `cancels` are the withdrawals, { input, op }, whose text has not come back yet;
 // repeating one returns the same answer. One marked `held` is not repeated until
 // asked for and confirmed, because this tab may only hold a copy of it.
 
 export const emptyDraft = { text: "", attempt: null, cancels: [] };
 
-export const isEmpty = (draft) => !draft.text && !draft.attempt && !draft.cancels.length;
+export const isEmpty = (draft) => !draft.text && !draft.attempt && !draft.sent && !draft.cancels.length;
 
 // Whether `text` may be sent: not while another message's fate is open.
 export const maySend = (draft, text) => !draft.attempt || draft.attempt.text === text;
@@ -60,19 +62,32 @@ export const restore = (typed, withdrawn) =>
 // Lunar holds, or has held, the input `id`: its send needs no further proof.
 export function accepted(draft, id) {
   if (draft.attempt?.id !== id) return draft;
-  return { ...draft, attempt: null, text: !draft.attempt.emptied && draft.text === draft.attempt.text ? "" : draft.text };
+  const { sent, ...rest } = draft;
+  const { text, emptied, sentAt } = draft.attempt;
+  if (emptied) return { ...rest, attempt: null, ...(sentAt !== undefined && { sent: { id, at: sentAt } }) };
+  return { ...rest, attempt: null, text: draft.text === text ? "" : draft.text };
 }
 
 // Lunar refused the input `id`: its text goes back to the composer, ahead of
 // anything typed since it was first sent.
 export function rejected(draft, id) {
   if (draft.attempt?.id !== id) return draft;
-  return { ...draft, attempt: null, text: restore(draft.text, draft.attempt.text) };
+  const { text, emptied } = draft.attempt;
+  // The same text typed again after the first left the composer is a second message.
+  const again = emptied && draft.text === text;
+  return { ...draft, attempt: null, text: again ? `${text}\n\n${text}` : restore(draft.text, text) };
 }
 
 // Brings a draft up to what the run's interaction view shows, which may settle
-// a send whose answer was lost.
-export const reconcile = (draft, view) => view.queue ? accepted(draft, view.queue.id) : draft;
+// a send whose answer was lost. One that has to wait for a busy agent, or that is
+// no longer queued, is not `sent` any more.
+export function reconcile(draft, view) {
+  const { queue } = view;
+  const next = queue ? accepted(draft, queue.id) : draft;
+  if (!next.sent || (queue?.id === next.sent.id && queue.state === "queued" && view.activity === "idle")) return next;
+  const { sent, ...rest } = next;
+  return rest;
+}
 
 const unresolved = (input) => input?.state === "unknown" || input?.state === "failed";
 
@@ -97,14 +112,15 @@ export function escapeAction(view, run, activity) {
 // message at the end of the transcript until its recorded round is there. One
 // that waits, or whose delivery failed or is in doubt, shows in a box above the
 // composer. `place` decides this anew at every change, from what it kept before:
-// { marks, floor }, where `marks` holds by input id { text, after, ack, at,
+// { marks, floor, viewed }, where `marks` holds by input id { text, after, ack, at,
 // since, boxed, shown, gone }, `since` being when its hold began, and no later
-// message has its round at or before event `floor`.
+// message has its round at or before event `floor`. `viewed` is whether it was
+// given an interaction view yet.
 
 // How long a message may be held for an idle agent before it counts as waiting.
 export const HOLD_MS = 2000;
 
-export const nothingPlaced = { marks: new Map(), floor: 0 };
+export const nothingPlaced = { marks: new Map(), floor: 0, viewed: false };
 
 const NONE = { loaded: false, last: 0, begun: 0, done: 0, users: [] };
 
@@ -133,10 +149,11 @@ function roundOf({ text, after, ack }, record, floor = 0) {
 //            it was
 //   ended    whether the run has
 //   attempt  a send drawn as a bubble whose request is under way
+//   sent     the draft's record of the last one Lunar took, { id, at }
 //   lost     the id of a send whose request was not answered
 //   record   the events the page holds: { loaded, last, users: [{ seq, text }] },
 //            with how many reads for new ones have `begun`, and the latest `done`
-export function place(before, { view = null, seen, ended = false, attempt = null, lost, record = NONE, now }) {
+export function place(before, { view = null, seen, ended = false, attempt = null, sent, lost, record = NONE, now }) {
   const { kickoff, queue } = view ?? {};
   const marks = new Map();
   const bubbles = [];
@@ -209,7 +226,9 @@ export function place(before, { view = null, seen, ended = false, attempt = null
     conceal(mark, from);
     // Nothing can come before the first prompt, so it never counts as waiting.
     if (waits && !first) {
-      if (view.activity === "idle") mark.since ??= now;
+      // One already queued as the page opens has waited for an unknown time, and
+      // may have been in its box: only a send known to be recent is held.
+      if (view.activity === "idle") mark.since ??= sent?.id === item.id ? sent.at : before.viewed ? now : -Infinity;
       const left = mark.since + HOLD_MS - now;
       if (mark.boxed || view.activity !== "idle" || left <= 0) {
         mark.boxed = true;
@@ -230,5 +249,5 @@ export function place(before, { view = null, seen, ended = false, attempt = null
       bubble(attempt.id, mark);
     } else marks.set(attempt.id, { ...mark, at, shown: false });
   }
-  return { marks, floor, bubbles, boxes, hidden, wait };
+  return { marks, floor, viewed: before.viewed || Boolean(view), bubbles, boxes, hidden, wait };
 }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, HOLD_MS, maySend, nothingPlaced, place, reconcile, refused, rejected, restore } from "../../cmd/lunar/web/followup.js";
+import { accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, HOLD_MS, isEmpty, maySend, nothingPlaced, place, reconcile, refused, rejected, restore } from "../../cmd/lunar/web/followup.js";
 
 const draft = (more) => ({ ...emptyDraft, ...more });
 const attempt = { id: "a", text: "hello" };
@@ -21,6 +21,16 @@ test("a send that Lunar holds is cleared, keeping what was typed since", () => {
   assert.deepEqual(reconcile(draft({ text: "hello", attempt }), { queue: { id: "a", state: "delivered" } }), emptyDraft);
   // Text that already left the composer is not there to be cleared again.
   assert.deepEqual(accepted(draft({ text: "hello", attempt: { ...attempt, emptied: true } }), "a"), draft({ text: "hello" }));
+  // When it was sent is kept only while it may be about to be delivered.
+  const sent = draft({ attempt: { ...attempt, emptied: true, sentAt: 100 } });
+  const view = (state, activity, id = "a") => ({ activity, queue: { id, state } });
+  const recent = reconcile(sent, view("queued", "idle"));
+  assert.deepEqual(recent, draft({ sent: { id: "a", at: 100 } }));
+  assert.equal(isEmpty(recent), false);
+  assert.equal(reconcile(recent, view("queued", "idle")), recent);
+  for (const next of [view("queued", "working"), view("sending", "idle"), view("queued", "idle", "b"), { queue: null }]) {
+    assert.deepEqual(reconcile(recent, next), emptyDraft);
+  }
   const other = draft({ text: "hello", attempt });
   assert.equal(reconcile(other, { queue: { id: "z", state: "queued" } }), other);
 });
@@ -29,6 +39,7 @@ test("a refused send gives its text back beside what was typed since", () => {
   assert.deepEqual(rejected(draft({ text: "hello", attempt }), "a"), draft({ text: "hello" }));
   assert.deepEqual(rejected(draft({ attempt }), "a"), draft({ text: "hello" }));
   assert.deepEqual(rejected(draft({ text: "more", attempt }), "a"), draft({ text: "hello\n\nmore" }));
+  assert.deepEqual(rejected(draft({ text: "hello", attempt: { ...attempt, emptied: true } }), "a"), draft({ text: "hello\n\nhello" }));
   const other = draft({ text: "more", attempt });
   assert.equal(rejected(other, "z"), other);
 });
@@ -150,7 +161,7 @@ test("an older round of the same text does not stand in for a newer message", ()
     { view: first, attempt: again, record: one }, { view: second, record: one },
     { view: second, record: events(9, [said(7, "hello"), said(9, "hello")]) }), ["a", "a", "a b", "b", "b", ""]);
   // The slot passes on before the page hears of the acknowledgment.
-  assert.deepEqual(through({ attempt: sending }, { view: second }, { view: second, record: one }, { view: second, record: one }),
+  assert.deepEqual(through({ attempt: sending, view: { activity: "idle", queue: null } }, { view: second }, { view: second, record: one }, { view: second, record: one }),
     ["a", "a b", "b", "b"]);
 });
 
@@ -171,9 +182,21 @@ test("a busy agent's message waits in a box, until it is sent", () => {
 
 test("a message held for an idle agent moves to a box after a while", () => {
   const view = { activity: "idle", queue: queue("queued") };
-  assert.equal(place(nothingPlaced, { view, now: 100 }).wait, HOLD_MS);
-  assert.deepEqual(through({ view, now: 100 }, { view, now: 99 + HOLD_MS }, { view, now: 100 + HOLD_MS }, { view, now: 101 + HOLD_MS }),
-    ["a", "a", "[queue]", "[queue]"]);
+  const empty = { view: { activity: "idle", queue: null }, now: 0 };
+  assert.equal(place(place(nothingPlaced, empty), { view, now: 100 }).wait, HOLD_MS);
+  assert.deepEqual(through(empty, { view, now: 100 }, { view, now: 99 + HOLD_MS }, { view, now: 100 + HOLD_MS }, { view, now: 101 + HOLD_MS }),
+    ["", "a", "a", "[queue]", "[queue]"]);
+});
+
+test("a reload does not hold a queued message afresh", () => {
+  const view = { activity: "idle", queue: queue("queued") };
+  assert.deepEqual(through({ now: 100 }, { view, now: 100 }, { view, now: 200 }), ["", "[queue]", "[queue]"]);
+  // One sent a moment before goes on until its own two seconds are over.
+  const sent = { id: "a", at: 100 };
+  assert.deepEqual(through({ view, sent, now: 600 }, { view, sent, now: 100 + HOLD_MS }), ["a", "[queue]"]);
+  assert.equal(place(nothingPlaced, { view, sent, now: 600 }).wait, HOLD_MS - 500);
+  assert.deepEqual(through({ view, sent, now: 100 + HOLD_MS }), ["[queue]"]);
+  assert.deepEqual(through({ view, sent: { id: "b", at: 100 }, now: 200 }), ["[queue]"]);
 });
 
 test("the hold of a message counts from when it was sent, not from Lunar's answer", () => {

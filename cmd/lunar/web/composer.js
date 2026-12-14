@@ -296,9 +296,9 @@ export function composer(first, { activity, ended, record, show, sent }) {
   let drawn = "";
   // Draws every message where it belongs, box and transcript in one go.
   function arrange() {
-    const { attempt: open } = loadDraft(id);
+    const { attempt: open, sent: recent } = loadDraft(id);
     const attempt = !over && open?.emptied && flying.has(open.id) ? open : null;
-    placed = place(placed, { view, seen: view?.lastSeq, ended: gone(), attempt, lost: attempt ? undefined : open?.id, record: record(), now: Date.now() });
+    placed = place(placed, { view, seen: view?.lastSeq, ended: gone(), attempt, sent: recent, lost: attempt ? undefined : open?.id, record: record(), now: Date.now() });
     clearTimeout(holding);
     if (placed.wait !== null) holding = setTimeout(refresh, placed.wait);
     const { cancels, ...current } = loadDraft(id);
@@ -413,7 +413,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
     try {
       const { text, replaces, request } = attempt;
       const next = await sendFollowUp(id, { id: attempt.id, text, replaces, request });
-      change(id, (draft) => accepted(draft, attempt.id));
+      change(id, (draft) => reconcile(accepted(draft, attempt.id), next));
       view = next;
       draw();
     } catch (error) {
@@ -434,10 +434,10 @@ export function composer(first, { activity, ended, record, show, sent }) {
     const replaces = view.queue?.state === "queued" ? view.queue.id : "";
     const request = view.request?.id ?? "";
     const before = loadDraft(id);
-    const again = Boolean(before.attempt);
+    const again = Boolean(before.attempt); // then that very attempt is repeated, as Retry does
     // An idle agent takes it at once, so it shows as sent before Lunar answers.
     const emptied = !again && !replaces && activity() === "idle";
-    const attempt = { ...attemptFor(before, { text, replaces, request, after: latest(), sentAt: Date.now() }, () => crypto.randomUUID()), emptied };
+    const attempt = attemptFor(before, { text, replaces, request, after: latest(), sentAt: Date.now(), emptied }, () => crypto.randomUUID());
     act(async () => {
       if (!change(id, (draft) => ({ ...draft, text: emptied ? "" : text, attempt }))) {
         saveDraft(id, { ...before, text });

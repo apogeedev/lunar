@@ -915,8 +915,63 @@ try {
   await enter("held for you");
   check("one that Lunar still holds after 2 s moves to the queued box", await until(async () => (await bubble("held for you").count()) === 1)
     && (await slot.count()) === 0 && await until(() => boxed("held for you"), 5000) && (await bubble("held for you").count()) === 0);
+  // Every way it shows from the first view after a reload on.
+  await tab.addInitScript(() => {
+    window.ways = [];
+    new MutationObserver(() => {
+      const named = (selector) => [...document.querySelectorAll(selector)].filter((node) => node.querySelector(".typed")?.textContent === "held for you").length;
+      const now = `${named(".turns .message.user")}${named(".composer [data-slot=queue]")}`;
+      if (window.ways.at(-1) !== now) window.ways.push(now);
+    }).observe(document, { subtree: true, childList: true });
+  });
+  const ways = async () => (await tab.evaluate(() => window.ways)).filter((way) => way !== "00").join(" ");
+  await tab.reload();
+  check("where a reload leaves it, from the first view", await until(() => boxed("held for you"))
+    && await slot.getByRole("button", { name: "Cancel and edit" }).isVisible(), await ways());
+  await tab.waitForTimeout(2500);
+  check("and from then on", (await ways()) === "01", await ways());
+  await until(() => slot.getByRole("button", { name: "Cancel and edit" }).isEnabled());
   await slot.getByRole("button", { name: "Cancel and edit" }).click();
   check("and can be taken back", await until(async () => (await field.inputValue()) === "held for you") && (await slot.count()) === 0);
+
+  // Reloaded within the hold, it goes on showing as sent until that is over.
+  await until(() => act.isEnabled());
+  await field.press("Enter");
+  await until(async () => (await view(three)).queue?.state === "queued");
+  await tab.reload();
+  check("a reload just after sending does not call it queued early", await until(() => boxed("held for you"), 5000)
+    && (await ways()) === "10 01", await ways());
+  await until(() => slot.getByRole("button", { name: "Cancel and edit" }).isEnabled());
+  await slot.getByRole("button", { name: "Cancel and edit" }).click();
+  await until(async () => (await field.inputValue()) === "held for you" && (await slot.count()) === 0);
+
+  // The same text typed again while the first is on its way is a second message,
+  // whichever way the first is retried.
+  const repeated = "keep both occurrences";
+  for (const how of ["Enter", "Retry send"]) {
+    await tab.route("**/queue", holdPut);
+    await enter(repeated);
+    await until(() => put);
+    const firstID = put.request().postDataJSON().id;
+    await field.pressSequentially(repeated);
+    await put.abort();
+    put = null;
+    await until(async () => await unsure.isVisible() && await tab.locator(".retry-send").isEnabled());
+    if (how === "Enter") await field.press("Enter");
+    else await tab.locator(".retry-send").click();
+    await until(() => put);
+    const sameID = put.request().postDataJSON().id === firstID;
+    await put.continue();
+    put = null;
+    check(`${how} repeats a lost send and keeps the same text typed since`, sameID && await until(() => boxed(repeated), 5000)
+      && await unsure.isHidden() && (await field.inputValue()) === repeated && (await view(three)).queue.id === firstID);
+    await tab.unroute("**/queue", holdPut);
+    await field.fill("");
+    await until(() => slot.getByRole("button", { name: "Cancel and edit" }).isEnabled());
+    await slot.getByRole("button", { name: "Cancel and edit" }).click();
+    await until(async () => (await field.inputValue()) === repeated && (await slot.count()) === 0);
+  }
+  await field.fill("held for you");
 
   // Lunar holds it from the start, but its answer takes longer than the hold.
   let stored = null;
