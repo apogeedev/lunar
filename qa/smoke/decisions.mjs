@@ -383,9 +383,9 @@ try {
   await form.getByRole("radio", { name: "Large" }).check();
   sentPost = await decide(submit);
   check("the adapter takes the answers for this run and request", addressed(sentPost, noted, notedId), JSON.stringify(sentPost));
-  check("the TUI records both notes", JSON.stringify(noted.results().map((r) => r.result)) === JSON.stringify([{
+  check("the TUI records both notes", await until(() => JSON.stringify(noted.results().map((r) => r.result)) === JSON.stringify([{
     q1: { answers: ["None of the above", "user_note: keep this note"] }, q2: { answers: ["Large", "user_note: a later note"] },
-  }]), JSON.stringify(noted.results()));
+  }])), JSON.stringify(noted.results()));
   check("which is acknowledged", await shows(view.getByText("Answered question")));
   await page.reload();
   check("and recapped after reload", await shows(view.getByText("Answer: keep this note")) && await shows(view.getByText("✓ Large")) && await shows(view.getByText("Answered question")));
@@ -518,9 +518,7 @@ try {
   const codexCard = await card("Pinned card");
   const pin = seed("start", codexCard, undefined, "codex");
   started.push(pin);
-  seed("append", pin, filler);
   await open(codexCard);
-  await shows(view.getByText("Notice 219", { exact: true }));
   const jump = view.locator(".jump");
   const ask = (id, command) => ["request", { id, type: "permission", title: "Would you like to run the following command?\nIt marks the spot", command,
     options: [labels.yes, labels.always, labels.no].map((label) => ({ label })) }];
@@ -539,6 +537,29 @@ try {
   });
   const pinned = ({ gap, top, reachable, sideways }) => gap >= 0 && gap <= 32 && top >= 0 && reachable && !sideways;
   const ended = () => reading.evaluate((n) => n.scrollHeight - n.scrollTop - n.clientHeight < 2);
+
+  // First in a transcript that does not fill the view.
+  const unfilled = () => reading.evaluate((n) => n.scrollHeight <= n.clientHeight);
+  const first = view.getByText("First row", { exact: true });
+  const firstTop = async () => (await first.boundingBox()).y;
+  seed("append", pin, [["notice", { text: "First row" }]]);
+  await shows(first);
+  const rowTop = await firstTop();
+  seed("append", pin, [ask("short", "touch /x")]);
+  await shows(allow);
+  for (const size of [{ width: 390, height: 720 }, { width: 1280, height: 720 }]) {
+    await page.setViewportSize(size);
+    await page.waitForTimeout(200);
+    const at = await placed();
+    check(`at ${size.width}x${size.height} in a short transcript, it is just above the prompt box`, pinned(at) && await unfilled(), JSON.stringify(at));
+    if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), `approval-short-${size.width}x${size.height}.png`) });
+  }
+  check("its coming moves no row", Math.abs(await firstTop() - rowTop) < 1, `${rowTop} ${await firstTop()}`);
+  seed("append", pin, [["resolved", { id: "short", outcome: "closed" }]]);
+  check("nor does its leaving", await gone(panel) && Math.abs(await firstTop() - rowTop) < 1, `${rowTop} ${await firstTop()}`);
+
+  seed("append", pin, filler);
+  await shows(view.getByText("Notice 219", { exact: true }));
   seed("append", pin, [ask("end", "touch /x")]);
   await shows(allow);
   check("a reader at the end stays there as it comes", await until(ended) && pinned(await placed()), JSON.stringify(await placed()));
@@ -577,6 +598,8 @@ try {
   check("the keyboard goes from the command to Yes", await focused(allow));
   await page.keyboard.press("Tab");
   check("then to No, moving nothing", await focused(deny) && Math.abs(await markerTop() - placeNow) < 1);
+  const closed = view.getByText("Tool permission · closed");
+  const recaps = await closed.count();
   posts.length = 0;
   await page.keyboard.press("Escape");
   check("Escape steps out and answers nothing", await focused(reading) && posts.length === 0 && await allow.isVisible());
@@ -595,11 +618,11 @@ try {
   await page.route("**/interaction", (route) => route.fulfill(reply));
   await allow.click();
   check("and can be tried again", await until(() => posts.length === 2) && posts.every((post) => JSON.stringify(post) === JSON.stringify({ answers: [{ selected: [labels.yes] }] })), JSON.stringify(posts));
-  check("sent is not yet confirmed", await shows(form.getByText("Waiting for the runtime to confirm")) && await allow.isDisabled() && (await view.getByText("Tool permission · closed").count()) === 1);
+  check("sent is not yet confirmed", await shows(form.getByText("Waiting for the runtime to confirm")) && await allow.isDisabled() && (await closed.count()) === recaps);
   await page.unroute("**/interaction");
   const sentAt = await markerTop();
   seed("append", pin, [["resolved", { id: "up", outcome: "closed" }]]);
-  check("the resolution confirms it", await until(async () => (await view.getByText("Tool permission · closed").count()) === 2) && await gone(panel));
+  check("the resolution confirms it", await until(async () => (await closed.count()) === recaps + 1) && await gone(panel));
   check("and its leaving moves nothing", Math.abs(await markerTop() - sentAt) < 1);
   seed("append", pin, [["request", { id: "pick", type: "selection", title: "Pick a model", options: [{ label: "Fast" }] }]]);
   check("a selection is not pinned", await until(async () => (await panel.evaluate((n) => getComputedStyle(n).position)) === "static" && (await panel.isVisible())));

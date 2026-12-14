@@ -907,6 +907,11 @@ dialog.launcher[open], .launcher form { display: flex; flex-direction: column; m
    command gives way, so that the buttons are in view; only a window too short
    for them scrolls the whole. The shadow covers the space below. */
 .decision:not([hidden]):has(> .request[data-type="permission"]) { position: sticky; bottom: 0; display: flex; flex-direction: column; max-height: max(60%, min(100%, 320px)); margin-bottom: 8px; background: var(--board); box-shadow: 0 8px var(--board); }
+/* Sticking only holds it up, so a transcript that does not fill the view pushes
+   it down. */
+.conversation .reading:has(> .decision:not([hidden]) > .request[data-type="permission"]) { display: flex; flex-direction: column; }
+.reading:has(> .decision:not([hidden]) > .request[data-type="permission"]) > * { flex: none; }
+.reading > .decision:not([hidden]):has(> .request[data-type="permission"]) { margin-top: auto; }
 .decision > .request[data-type="permission"]:not([hidden]), .request[data-type="permission"] > .decision-body { display: flex; flex-direction: column; min-height: 0; }
 .decision > .request[data-type="permission"] { overflow: auto; }
 .request[data-type="permission"] > :not(.decision-body), .request[data-type="permission"] .decision-body > :not(pre) { flex: none; }
