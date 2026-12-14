@@ -517,6 +517,45 @@ try {
   const pending = await atWidths("pending", async () => [await toBox(decision), await decision.evaluate((n) => n.getBoundingClientRect().top - n.closest(".reading").getBoundingClientRect().top)]);
   check("a pending request is in full view, clear of the composer", pending.every(([space, top]) => space >= 8 && top >= 0), pending.join(" "));
 
+  // Wide content, for the side margins: none of it may sit in a capped column.
+  const prose = "A long line of prose that has to wrap. ".repeat(30);
+  seed("append", h, [
+    say("wide", prose), say("asked", prose, "user"),
+    call("w1", "Edit", { file_path: "wide.js", old_string: "one", new_string: "two" }), result("w1", "ok"),
+  ]);
+  const edit = view.locator(".tool").filter({ hasText: "wide.js" });
+  await edit.locator("summary").click();
+  await edit.locator(".diff").waitFor();
+  for (const width of [640, 1280, 1920]) {
+    await page.setViewportSize({ width, height: 720 });
+    await until(async () => (await gap()) < 2);
+    const sides = await view.evaluate((pane) => {
+      // Left and right distance to an ancestor's edges, without its scrollbar.
+      const inset = (n, outer) => {
+        const [a, b] = [n, outer].map((m) => m.getBoundingClientRect());
+        return [a.left - b.left, b.left + outer.clientWidth - a.right].map(Math.round);
+      };
+      const [scroller, box, turns] = [".reading", ".composer", ".turns"].map((s) => pane.querySelector(s));
+      const last = (s) => [...turns.querySelectorAll(s)].at(-1);
+      return {
+        pane: [scroller, box].map((n) => [n.getBoundingClientRect().left - pane.getBoundingClientRect().left, pane.getBoundingClientRect().right - n.getBoundingClientRect().right]).flat(),
+        turns: inset(turns, scroller),
+        composer: inset(box.querySelector(".composer-row"), box),
+        prose: inset(last(".message.assistant p:not(.who)"), turns),
+        tool: inset(last(".tool"), turns),
+        diff: inset(last(".change"), turns)[1],
+        request: inset(pane.querySelector(".decision"), scroller),
+        user: inset(last(".message.user"), turns)[1],
+        share: last(".message.user").getBoundingClientRect().width / turns.getBoundingClientRect().width,
+        sideways: [document.scrollingElement, scroller, box].some((n) => n.scrollWidth > n.clientWidth),
+      };
+    });
+    const all = (list, n) => list.every((m) => Math.abs(m - n) <= 1);
+    check(`at ${width}px, the transcript and the composer are 16px from the sides`, all(sides.pane, 0) && all([...sides.turns, ...sides.composer], 16) && !sides.sideways, JSON.stringify(sides));
+    check("and what they hold fills the width, but for the user's bubble", all([...sides.prose, ...sides.tool, sides.diff, sides.user], 0) && all(sides.request, 16) && within(sides.share, 0.8, 0.825), JSON.stringify(sides));
+    await shot(`sides-${width}`);
+  }
+
   seed("end", h);
   await shows("Transcript is read-only");
   const over = await atWidths("ended", async () => (await bottom(reading)) - (await bottom(statusLine)));
