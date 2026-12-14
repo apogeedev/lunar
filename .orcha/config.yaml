@@ -23,7 +23,7 @@ agents:
     effort: medium
     reviewer: opencode-deepseek
   - name: codex-astra
-    model: gpt-6.2-astra
+    model: gpt-6.3-astra
     effort: medium
     reviewer: opencode-deepseek
   - name: codex-director
