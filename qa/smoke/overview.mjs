@@ -176,6 +176,59 @@ try {
   check("except with reduced motion", (await animation()) === "none");
   await page.emulateMedia({ reducedMotion: null });
 
+  step("The running build");
+  const build = page.locator("#build-version");
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).slice(0, 7);
+  check("the left bar shows its version and commit", await until(async () => (await build.textContent()) === `v0.1.0 (${head})`), await build.textContent());
+  // Where the footer is, and whether the agents scroll above it.
+  const footer = () => page.evaluate(() => {
+    const nav = document.querySelector("nav");
+    const agents = document.querySelector(".live-agents");
+    const box = document.querySelector(".build").getBoundingClientRect();
+    return {
+      bottom: box.bottom === innerHeight,
+      below: agents.getBoundingClientRect().bottom <= box.top,
+      scrolls: agents.scrollHeight > agents.clientHeight,
+      still: nav.scrollHeight <= nav.clientHeight && nav.scrollWidth <= nav.clientWidth && document.documentElement.scrollWidth <= innerWidth,
+    };
+  });
+  const placed = async (name, scrolls) => {
+    const at = await footer();
+    check(name, at.bottom && at.below && at.still && at.scrolls === scrolls, JSON.stringify(at));
+  };
+  await placed("at the bottom of the window", false);
+  await page.setViewportSize({ width: 1440, height: 200 });
+  await placed("and stays there while more agents than fit scroll", true);
+  await page.locator(".rail-item").last().scrollIntoViewIfNeeded();
+  await placed("also scrolled to the last agent", true);
+  await page.setViewportSize({ width: 640, height: 700 });
+  await placed("and in a narrow window", false);
+  const line = await build.evaluate((n) => {
+    const text = n.textContent;
+    const height = n.offsetHeight;
+    n.textContent = "v10.20.30-beta.1 (6126afa)";
+    const cut = { width: document.querySelector("nav").offsetWidth, oneLine: n.offsetHeight === height && height < 20, cut: n.scrollWidth > n.clientWidth, ellipsis: getComputedStyle(n).textOverflow === "ellipsis" };
+    const { scrollWidth, clientWidth } = document.querySelector("nav");
+    n.textContent = text;
+    return { ...cut, fits: scrollWidth <= clientWidth };
+  });
+  check("where a long version is cut on one line", line.width === 128 && line.oneLine && line.cut && line.ellipsis && line.fits, JSON.stringify(line));
+  await page.setViewportSize({ width: 1440, height: 820 });
+
+  const other = await context.newPage();
+  other.on("pageerror", (e) => errors.push(String(e)));
+  let answer;
+  const asked = new Promise((resolve) => other.route("**/api/version", (route) => { answer = route; resolve(); }));
+  await other.goto(server.url);
+  await asked;
+  await other.locator(".rail-item").first().waitFor();
+  check("a placeholder shows until it is known", (await other.locator("#build-version").textContent()) === "v…");
+  const warned = other.waitForEvent("console", (message) => message.text().includes("/api/version: 500"));
+  await answer.fulfill({ status: 500, json: { error: "internal" } });
+  await warned;
+  check("and after a failure, with the board and agents in place", (await other.locator("#build-version").textContent()) === "v…" && (await other.locator(".card").count()) > 0 && (await other.locator(".rail-item").count()) === 4);
+  await other.close();
+
   step("A narrow window");
   await page.setViewportSize({ width: 390, height: 700 });
   const fits = await page.evaluate(() => {
@@ -195,6 +248,9 @@ try {
   await agent(compactRun).click();
   check("its row is current", await until(async () => (await agent(compactRun).getAttribute("aria-current")) === "page"));
   if (shots) await page.screenshot({ path: join(shots, "overview-conversation.png") });
+  await placed("the build stays at the bottom", false);
+  await page.setViewportSize({ width: 1440, height: 200 });
+  await placed("also under agents that scroll", true);
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await settle(check, [

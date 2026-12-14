@@ -46,16 +46,20 @@ h1, h2, h3, p, span, li { overflow-wrap: anywhere; }
 nav, .content { -webkit-font-smoothing: antialiased; }
 :is(nav, .content) :is(a, button):focus-visible { outline: 2px solid var(--work); outline-offset: 1px; }
 
+/* Only the agents scroll, so the footer stays in view. */
 nav {
+  display: flex;
   flex: 0 0 200px;
+  flex-direction: column;
   min-width: 0;
-  overflow: hidden auto;
+  overflow: hidden;
   background: var(--band);
   border-right: 1px solid var(--line);
 }
 
 .brand {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   height: 42px;
@@ -70,6 +74,7 @@ nav {
 
 nav a {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   height: 28px;
@@ -86,7 +91,7 @@ nav a svg { flex: none; color: var(--work); }
 nav a span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 nav a .count { flex: none; margin-left: auto; }
 
-.live-agents { padding: 10px 8px 8px; }
+.live-agents { min-height: 0; overflow: hidden auto; padding: 10px 8px 8px; }
 .live-agents[hidden] { display: none; }
 .agents-head { display: flex; align-items: baseline; gap: 6px; padding: 0 9px 6px; }
 .agents-head h2 { color: var(--muted); font: 500 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.1em; text-transform: uppercase; }
@@ -122,6 +127,9 @@ nav a .count { flex: none; margin-left: auto; }
 .rail-item[data-state="attention"].linked { background: rgb(148 112 60 / 0.22); }
 .rail-item.rail-item[aria-current="page"] { background: #E6E1D4; font-weight: 600; }
 .rail-item[aria-current="page"] svg { color: var(--work); opacity: 1; }
+
+.build { display: flex; flex: none; align-items: center; gap: 6px; height: 34px; margin-top: auto; padding: 0 14px; border-top: 1px solid var(--line); color: var(--muted); }
+.build .mono { min-width: 0; overflow: hidden; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 
 /* The state of an agent. Wording carries it; the dot only repeats it. */
 .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dot); }

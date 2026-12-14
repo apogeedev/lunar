@@ -113,7 +113,8 @@ its socket under `/tmp/lunar-<uid>/`. Stopping Lunar leaves these sessions
 running, and the next start picks them up.
 The left bar lists the live runs under Agents, newest first; selecting one opens
 its conversation. Pointing at or focusing an agent rings its card, and a card
-highlights its agent. After a run ends, its transcript stays readable at
+highlights its agent. The bottom of the bar shows the running build as
+`v<version> (<commit>)`. After a run ends, its transcript stays readable at
 `#conversation=<card id>`, which shows the card's live run or else its latest.
 A card's details list all of its conversations, the live one first and then the
 ended ones, newest first. Each has a link to exactly that run,

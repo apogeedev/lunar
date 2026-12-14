@@ -66,7 +66,8 @@ an earlier teardown step fails or stalls: each step has a deadline.
 `make smoke` also runs `overview.mjs`, which seeds real tmux runs through
 `qa/smoke/seed` (needs `go` and `tmux`) and checks the order of the agents, the
 working and needs-input counts of each lane, and the highlighting between an
-agent and its card, also across background refreshes.
+agent and its card, also across background refreshes. It also checks the
+version and commit at the bottom of the left bar, against the checkout's HEAD.
 
 `make smoke` also runs `settings.mjs`, which opens the packaged page with
 `?runtimes=<fixture>` (fixtures live in `cmd/lunar/web/fixtures.js`) to check

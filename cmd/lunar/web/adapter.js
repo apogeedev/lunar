@@ -21,6 +21,11 @@ export async function loadBoard() {
   return (await request("/api/board", { signal: AbortSignal.timeout(10000) })).json();
 }
 
+// Resolves to the running build's { version, commit }.
+export async function loadVersion() {
+  return (await request("/api/version", { signal: AbortSignal.timeout(10000) })).json();
+}
+
 // Adds a project, or restores the removed one of that name.
 export async function createProject(name) {
   const response = await request("/api/projects", {

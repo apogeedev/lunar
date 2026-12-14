@@ -2,7 +2,7 @@ import { ARROW, clickSequence, dismissOutside, icon } from "./dom.js";
 import { cardTexts, initLauncher, openLauncher } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
-import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun } from "./adapter.js";
+import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadVersion } from "./adapter.js";
 import { conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich } from "./conversation.js";
 import { openContinuation } from "./continuation.js";
 import { cardConversations } from "./history.js";
@@ -1006,6 +1006,13 @@ async function startSettings() {
   });
 }
 
+// Until this succeeds, the footer keeps the placeholder in index.html.
+async function showVersion() {
+  const { version, commit } = await loadVersion();
+  document.getElementById("build-version").textContent = `v${version} (${commit})`;
+}
+
+showVersion().catch(console.warn);
 startSettings().catch(console.error);
 initLauncher({ folders: liveFolders });
 initConversations({ details: showCard, launch: launchCard });

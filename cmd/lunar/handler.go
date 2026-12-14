@@ -43,6 +43,9 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 		}
 		writeJSON(w, http.StatusOK, b)
 	})
+	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"version": Version, "commit": buildCommit()})
+	})
 	// Runtime probes run per request and are bounded by their timeout, so a
 	// slow CLI never delays the board, which is a separate endpoint.
 	mux.HandleFunc("GET /api/runtimes", func(w http.ResponseWriter, r *http.Request) {
