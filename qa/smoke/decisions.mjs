@@ -19,7 +19,7 @@ const step = (name) => console.log(`\n${name}`);
 const data = realpathSync(mkdtempSync(join(tmpdir(), "lunar-decisions-")));
 const seedBin = join(data, "seed");
 execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: root });
-const seed = (command, id, events) => execFileSync(seedBin, [data, command, id], { input: events && JSON.stringify(events), encoding: "utf8", timeout: 30000, killSignal: "SIGKILL" }).trim(); // bounded, as teardown calls it too
+const seed = (command, id, events, ...more) => execFileSync(seedBin, [data, command, id, ...more], { input: events && JSON.stringify(events), encoding: "utf8", timeout: 30000, killSignal: "SIGKILL" }).trim(); // bounded, as teardown calls it too
 const bin = join(data, "bin");
 mkdirSync(bin);
 writeFileSync(join(bin, "opencode"), `#!/bin/sh\nexec '${process.execPath}' '${join(here, "fake-opencode.mjs")}' "$@"\n`);
@@ -145,6 +145,7 @@ try {
   const permission = (id, command, always) => ({ permission: [{ id, sessionID: "ses_1", permission: "bash", patterns: [command], metadata: { command }, always }] });
   await one.ask(permission("per_1", "rm -rf build", ["rm *"]));
   check("tool permission shows its command", await shows(form.getByRole("heading", { name: "Tool permission" })) && await shows(form.getByText("rm -rf build")));
+  check("pinned above the prompt box", (await panel.evaluate((n) => getComputedStyle(n).position)) === "sticky");
   check("with exactly the offered choices", (await form.locator("button").allTextContents()).join() === "Allow once,Always allow,Reject");
   await form.getByRole("button", { name: "Allow once" }).focus();
   await page.keyboard.press("Enter");
@@ -454,11 +455,36 @@ try {
   const pickId = await pending(picking);
   sentPost = await decide(form.getByRole("button", { name: "Careful" }));
   check("the adapter takes it for this run and request", addressed(sentPost, picking, pickId), JSON.stringify(sentPost));
-  check("the TUI records Careful once", JSON.stringify(picking.results()) === JSON.stringify([{ result: "Careful" }]), JSON.stringify(picking.results()));
+  check("the TUI records Careful once", await until(() => JSON.stringify(picking.results()) === JSON.stringify([{ result: "Careful" }])), JSON.stringify(picking.results()));
   check("the dialog leaving is recorded", await shows(view.getByText("Input required · closed")) && await gone(form));
   await page.reload();
   check("and still reads so after reload", await shows(view.getByText("Input required · closed")) && await gone(panel));
   seed("end", picking.id);
+
+  const allow = form.getByRole("button", { name: "Yes", exact: true });
+  const deny = form.getByRole("button", { name: "No", exact: true });
+  const labels = { yes: "Yes, proceed", always: "Yes, and don't ask again for commands that start with `touch /x`", no: "No, and tell Codex what to do differently" };
+  const described = (control) => control.evaluate((n) => n.title);
+  for (const [scen, key, control] of [["approval", "yes", allow], ["denial", "no", deny], ["approval", "always", form.getByRole("button", { name: labels.always })]]) {
+    step(`Codex command approval through its adapter: ${key}`);
+    rmSync(join(tui, `${scen}.log`), { force: true });
+    const approving = await native("codex", scen);
+    check("the banner says what is asked", await shows(form.getByRole("heading", { name: "Codex wants to run a command" }), 20000) &&
+      await form.getByText("It marks the spot", { exact: true }).isVisible() && (await form.locator("pre").textContent()) === "touch /x" &&
+      (await form.getByText("Would you like").count()) === 0);
+    check("Yes and No come first, then any broader grant", JSON.stringify(await form.locator("button").allTextContents()) ===
+      JSON.stringify(["Yes", "No", ...(scen === "approval" ? [labels.always] : [])]));
+    const [yesBox, noBox] = [await allow.boundingBox(), await deny.boundingBox()];
+    check("Yes and No are side by side", yesBox.y === noBox.y && noBox.x > yesBox.x + yesBox.width);
+    check("described by Codex's own labels", await described(allow) === labels.yes && await described(deny) === labels.no);
+    const approvalId = await pending(approving);
+    sentPost = await decide(control);
+    check("the adapter takes the original label for this run and request", addressed(sentPost, approving, approvalId) &&
+      JSON.stringify(sentPost.body) === JSON.stringify({ answers: [{ selected: [labels[key]] }] }), JSON.stringify(sentPost));
+    check("the TUI records it once", await until(() => JSON.stringify(approving.results()) === JSON.stringify([{ result: labels[key] }])), JSON.stringify(approving.results()));
+    check("the recap keeps its wording", await shows(view.getByText("Tool permission · closed")) && await gone(form));
+    seed("end", approving.id);
+  }
 
   step("Selection and plan");
   const seeded = async (prompt, events) => {
@@ -487,6 +513,101 @@ try {
     await hold;
     await route.fulfill(reply);
   });
+
+  step("A Codex approval pinned above the prompt box");
+  const codexCard = await card("Pinned card");
+  const pin = seed("start", codexCard, undefined, "codex");
+  started.push(pin);
+  seed("append", pin, filler);
+  await open(codexCard);
+  await shows(view.getByText("Notice 219", { exact: true }));
+  const jump = view.locator(".jump");
+  const ask = (id, command) => ["request", { id, type: "permission", title: "Would you like to run the following command?\nIt marks the spot", command,
+    options: [labels.yes, labels.always, labels.no].map((label) => ({ label })) }];
+  // Where the banner is: between it and the prompt box, and whether all its controls show.
+  const placed = () => panel.evaluate((n) => {
+    const scroller = n.closest(".reading");
+    const [box, outer] = [n, scroller].map((m) => m.getBoundingClientRect());
+    const prompt = n.closest(".conversation").querySelector(".composer-row").getBoundingClientRect();
+    const reachable = [...n.querySelectorAll("button")].filter((control) => control.checkVisibility()).every((control) => {
+      const at = control.getBoundingClientRect();
+      return [[at.left + 3, at.top + 3], [at.right - 3, at.bottom - 3]].every(([x, y]) => control.contains(document.elementFromPoint(x, y)));
+    });
+    const pre = n.querySelector("pre");
+    return { gap: prompt.top - box.bottom, top: box.top - outer.top, share: box.height / outer.height, reachable,
+      scrolls: pre.scrollHeight > pre.clientHeight, sideways: scroller.scrollWidth > scroller.clientWidth };
+  });
+  const pinned = ({ gap, top, reachable, sideways }) => gap >= 0 && gap <= 32 && top >= 0 && reachable && !sideways;
+  const ended = () => reading.evaluate((n) => n.scrollHeight - n.scrollTop - n.clientHeight < 2);
+  seed("append", pin, [ask("end", "touch /x")]);
+  await shows(allow);
+  check("a reader at the end stays there as it comes", await until(ended) && pinned(await placed()), JSON.stringify(await placed()));
+  seed("append", pin, [["resolved", { id: "end", outcome: "closed" }]]);
+  check("and as it leaves", await gone(panel) && await until(ended));
+
+  // A row in the middle of the view, to see whether anything moves.
+  await reading.evaluate((n) => { n.scrollTop = n.scrollHeight / 2; });
+  await jump.waitFor();
+  const marker = await view.evaluateHandle((n) => {
+    const top = n.querySelector(".reading").getBoundingClientRect().top;
+    return [...n.querySelectorAll(".turns > *")].find((row) => row.getBoundingClientRect().top > top + 20);
+  });
+  const markerTop = () => marker.evaluate((n) => n.getBoundingClientRect().top);
+  const still = await markerTop();
+  const unmoved = async () => Math.abs(await markerTop() - still) < 1;
+  const hundred = Array.from({ length: 100 }, (_, i) => `echo line ${i}`).join("\n");
+  seed("append", pin, [ask("up", hundred)]);
+  await shows(allow);
+  check("a reader further up is not moved as it comes", await unmoved(), `${still} ${await markerTop()}`);
+  for (const size of [{ width: 1280, height: 720 }, { width: 390, height: 720 }]) {
+    await page.setViewportSize(size);
+    await page.waitForTimeout(200);
+    const at = await placed();
+    check(`at ${size.width}x${size.height}, a long command scrolls in view of every button`, pinned(at) && at.scrolls, JSON.stringify(at));
+    const overlap = await jump.evaluate((n) => n.getBoundingClientRect().bottom - n.closest(".transcript").querySelector(".decision").getBoundingClientRect().top);
+    check("with Jump to latest clear of it", await jump.isVisible() && overlap <= 0, String(overlap));
+    if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), `approval-${size.width}x${size.height}.png`) });
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.waitForTimeout(200);
+
+  const placeNow = await markerTop();
+  await form.locator("pre").focus();
+  await page.keyboard.press("Tab");
+  check("the keyboard goes from the command to Yes", await focused(allow));
+  await page.keyboard.press("Tab");
+  check("then to No, moving nothing", await focused(deny) && Math.abs(await markerTop() - placeNow) < 1);
+  posts.length = 0;
+  await page.keyboard.press("Escape");
+  check("Escape steps out and answers nothing", await focused(reading) && posts.length === 0 && await allow.isVisible());
+
+  let letGo;
+  hold = new Promise((done) => { letGo = done; });
+  reply = { status: 502, json: { error: "not_sent" } };
+  await allow.focus();
+  await page.keyboard.press("Enter");
+  check("every button locks while it is sent", await shows(form.getByText("Sending your answer…")) &&
+    (await form.locator("button").evaluateAll((all) => all.length === 3 && all.every((n) => n.disabled))));
+  letGo();
+  check("a failed send says so, still pinned", await shows(failure.getByText("Nothing was sent. You can try again.")) && pinned(await placed()), JSON.stringify(await placed()));
+  reply = { json: { run: { state: "ready" }, request: { id: "up", answer: "sending", payload: { id: "up", ...ask("up", hundred)[1] } } } };
+  hold = Promise.resolve();
+  await page.route("**/interaction", (route) => route.fulfill(reply));
+  await allow.click();
+  check("and can be tried again", await until(() => posts.length === 2) && posts.every((post) => JSON.stringify(post) === JSON.stringify({ answers: [{ selected: [labels.yes] }] })), JSON.stringify(posts));
+  check("sent is not yet confirmed", await shows(form.getByText("Waiting for the runtime to confirm")) && await allow.isDisabled() && (await view.getByText("Tool permission · closed").count()) === 1);
+  await page.unroute("**/interaction");
+  const sentAt = await markerTop();
+  seed("append", pin, [["resolved", { id: "up", outcome: "closed" }]]);
+  check("the resolution confirms it", await until(async () => (await view.getByText("Tool permission · closed").count()) === 2) && await gone(panel));
+  check("and its leaving moves nothing", Math.abs(await markerTop() - sentAt) < 1);
+  seed("append", pin, [["request", { id: "pick", type: "selection", title: "Pick a model", options: [{ label: "Fast" }] }]]);
+  check("a selection is not pinned", await until(async () => (await panel.evaluate((n) => getComputedStyle(n).position)) === "static" && (await panel.isVisible())));
+  seed("end", pin);
+
+  step("Controls of seeded requests");
+  reply = { status: 409, json: { error: "invalid" } };
+  posts.length = 0;
   const claude = await seeded("Claude card", [["request", { id: "cq", type: "question", questions: [
     { question: "Layout?", options: [{ label: "Grid", preview: "[][]" }, { label: "List", preview: "--" }] },
     { question: "Extras?", multiSelect: true, options: [{ label: "Search" }] },

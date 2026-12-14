@@ -902,5 +902,21 @@ dialog.launcher[open], .launcher form { display: flex; flex-direction: column; m
 .decision .actions { justify-content: flex-start; flex-wrap: wrap; }
 .decision-choices li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-top: 6px; }
 .decision-status:empty { display: none; }
+/* A tool approval stays above the prompt box while the transcript scrolls behind
+   it, and so does what became of an answer to it once the form is gone. Only its
+   command gives way, so that the buttons are in view; only a window too short
+   for them scrolls the whole. The shadow covers the space below. */
+.decision:not([hidden]):has(> .request[data-type="permission"]) { position: sticky; bottom: 0; display: flex; flex-direction: column; max-height: max(60%, min(100%, 320px)); margin-bottom: 8px; background: var(--board); box-shadow: 0 8px var(--board); }
+.decision > .request[data-type="permission"]:not([hidden]), .request[data-type="permission"] > .decision-body { display: flex; flex-direction: column; min-height: 0; }
+.decision > .request[data-type="permission"] { overflow: auto; }
+.request[data-type="permission"] > :not(.decision-body), .request[data-type="permission"] .decision-body > :not(pre) { flex: none; }
+.request[data-type="permission"] .decision-body { gap: 8px; }
+.request[data-type="permission"] .decision-body > pre { min-height: 36px; }
+.request[data-type="permission"] .decision-text { max-height: 4lh; overflow: auto; white-space: pre-line; }
+.request[data-type="permission"] .decision-choices:has(.primary) { display: flex; flex-wrap: wrap; gap: 8px; }
+.request[data-type="permission"] .decision-choices:has(.primary) li { margin-top: 0; }
+.request[data-type="permission"] .decision-choices button { max-width: 100%; text-align: left; }
+.decision-choices .quiet { background: none; color: var(--muted); }
+.transcript:has(.decision:not([hidden]) > .request[data-type="permission"]) .jump { bottom: calc(16px + var(--decision-height, 0px)); }
 .decision :is(input, textarea, button, h3, pre):focus-visible { outline: 2px solid var(--work); outline-offset: 2px; }
 .decision[hidden], .decision-failure[hidden], .turns > [hidden] { display: none; }

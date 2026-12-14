@@ -2,12 +2,12 @@
 // standing in for the runtime adapters: real tmux sessions running sleep, with
 // scripted events.
 //
-//	seed <data> start <card> [model]  prints the new, ready run's ID
-//	seed <data> append <run>          appends events read from stdin as [[kind, payload], …]
+//	seed <data> start <card> [runtime]  prints the new, ready run's ID
+//	seed <data> append <run>            appends events read from stdin as [[kind, payload], …]
 //	seed <data> end <run>
-//	seed <data> continue <run>        prints a new run handing off from that ended one
-//	seed <data> summary <run>         sets its summary to the text read from stdin
-//	seed <data> folder <path>         registers a folder and prints its ID
+//	seed <data> continue <run>          prints a new run handing off from that ended one
+//	seed <data> summary <run>           sets its summary to the text read from stdin
+//	seed <data> folder <path>           registers a folder and prints its ID
 package main
 
 import (
@@ -53,6 +53,9 @@ func run(ctx context.Context, args []string) error {
 	switch args[1] {
 	case "start":
 		spec := runs.Spec{CardID: args[2], Cwd: args[0], Runtime: "claude", Model: "fixture-model", Effort: "high", Mode: "auto"}
+		if len(args) > 3 {
+			spec.Runtime = args[3]
+		}
 		// Lunar offers a request only once the run's adapter has observed it,
 		// which takes an interaction record. The kickoff is never delivered.
 		store, err := board.Open(ctx, args[0])

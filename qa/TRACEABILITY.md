@@ -46,10 +46,10 @@ number of model turns, and the recap after a reload.
 | --- | --- |
 | D1 | `TestAllowedToolResultComesLater`, `TestRefusalNeedsItsResult`, `TestScreens` (two to four choices, later cursor, footer), `TestPermissionRequests`, `TestDialogShowsTheWholeInput`; `runtimes` "launch", "deny", "a broader grant" (all three); `decisions` "Permission" |
 | D2 | `TestIdenticalNextPermission`, `TestEarlyApprovalIsOfOneCall`, `TestPermissionRequests`, `TestPermissionIdentity`, `TestReplacedPermissionIsNeverConfirmed`, `TestStalePermissionBeforeFirstWrite`, `TestApprovalChangedUnderTheAnswer`; `decisions` "A late click on a replaced request" |
-| D3 | `TestScreens` (both), `TestDecisionNeverReachesATrustDialog`, `TestApprovalNeedsAMatchingCall`; `decisions` "Codex selection through its adapter" |
+| D3 | `TestScreens` (both), `TestDecisionNeverReachesATrustDialog`, `TestApprovalNeedsAMatchingCall`; `decisions` "Codex selection through its adapter", "Codex command approval through its adapter" |
 | D4 | `TestOnlyOwnRequestsAndOfferedActions`, `TestIntegrationOpenCodeAdapter`; `decisions` "Permission", "another run cannot approve it" |
 | D5 | `TestE2EPlan` (installed Claude Code), `TestPlanAndInterrupt`, `TestPlanResultMustConfirmDecision`, `TestPlanDecidedOtherwiseThanSent`; `decisions` plan steps; `decisions.test.mjs` |
-| D6 | `decisions` (keyboard answers, Escape, repeated click, failures kept in view); `runtimes` "nor does choosing YOLO answer it", "which choosing YOLO does not answer"; `launcher` "The permission mode changes under a Start" |
+| D6 | `decisions` (keyboard answers, Escape, repeated click, failures kept in view, "A Codex approval pinned above the prompt box"); `runtimes` "nor does choosing YOLO answer it", "which choosing YOLO does not answer"; `launcher` "The permission mode changes under a Start" |
 
 ## Launch and lifecycle
 

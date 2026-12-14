@@ -463,7 +463,7 @@ try {
     const results = received.filter((t) => t.afterTool).length;
     check("which choosing YOLO does not answer", await heldUnderYOLO(work, async () => (await viewOf(run)).request?.id === second)
       && received.filter((t) => t.afterTool).length === results);
-    await choices.last().click();
+    await choices.filter({ hasText: /^(No|Reject)\b/ }).click();
     check("denying it is recorded", await until(async () => !(await viewOf(run)).request, 20000) && (await eventsOf(run)).filter((e) => e.kind === "tool_result" && JSON.stringify(e.payload).includes(title)).length === 1);
     await idle();
     await say("Now ASK");
@@ -530,9 +530,10 @@ try {
     toolCommand = "bdd --version";
     const version = execFileSync(join(bin, "bdd"), ["--version"], { env, encoding: "utf8" }).trim();
     await say("Grant TOOL");
-    check("it is offered between allowing once and denying", await shows(choices) && (await choices.count()) >= 3, `${await choices.allTextContents()}`);
+    check("it is offered besides allowing once and denying", await shows(choices) && (await choices.count()) >= 3, `${await choices.allTextContents()}`);
     console.log(`       offered: ${(await choices.allTextContents()).join(" | ")}`);
-    await choices.nth(1).click();
+    // Lunar puts Codex's own after Yes and No.
+    await choices.nth(id === "codex" ? 2 : 1).click();
     check("it runs the tool", await until(() => received.at(-1).output?.includes(version), 20000) && await idle(), pane(run));
     const asks = (await eventsOf(run)).filter((e) => e.kind === "request").length;
     const turnsBefore = received.length;

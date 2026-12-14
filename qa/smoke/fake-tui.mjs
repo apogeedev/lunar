@@ -158,6 +158,28 @@ function codexSelection() {
   show();
 }
 
+// Asks to run `touch /x`. `broader` adds the row that grants more than that.
+function codexApproval(broader) {
+  const command = "touch /x";
+  const options = ["Yes, proceed", ...(broader ? [`Yes, and don't ask again for commands that start with \`${command}\``] : []),
+    "No, and tell Codex what to do differently"];
+  const keys = ["y", ...(broader ? ["p"] : []), "esc"];
+  item({ type: "function_call", name: "exec_command", call_id: "call_a", arguments: JSON.stringify({ cmd: command, justification: "It marks the spot" }) });
+  let cursor = 0;
+  const show = () => draw(["  Would you like to run the following command?", "", "  Reason: It marks the spot", "", `  $ ${command}`, "",
+    ...numbered(options.map((label, i) => `${label} (${keys[i]})`), cursor, "›", ""), "", "  Press enter to confirm or esc to cancel"]);
+  onKey = (key) => {
+    if (key === "Enter") {
+      log({ result: options[cursor] });
+      item({ type: "function_call_output", call_id: "call_a", output: cursor === options.length - 1 ? "rejected by user" : "ok" });
+      return done();
+    }
+    cursor = move(cursor, key, options.length);
+    show();
+  };
+  show();
+}
+
 // ----
 
 const scenarios = {
@@ -165,6 +187,7 @@ const scenarios = {
   narrow: () => claudePlan(["Yes, and auto-accept edits", "Tell Claude what to change"]),
   refused: () => claudePlan(undefined, "User rejected tool use"),
   other: () => codexQuestions(true), plain: () => codexQuestions(false), selection: codexSelection,
+  approval: () => codexApproval(true), denial: () => codexApproval(false),
   conflict: () => codexQuestions(false, (answers) => ({ ...answers, q1: { answers: ["Red"] } })),
   extra: () => codexQuestions(false, (answers) => ({ ...answers, unasked: { answers: ["Unknown"] } })),
   silent: () => codexQuestions(false, () => null),

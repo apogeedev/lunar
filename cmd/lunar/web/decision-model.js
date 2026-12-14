@@ -45,7 +45,8 @@ export function answered(spec, entry) {
 }
 
 // The choices a permission, selection or plan request offers, in order, each with
-// the answer it sends. None is made up for a request that lists none.
+// the answer it sends. None is made up for a request that lists none. One shown
+// under a shorter label than the runtime's own has that one as `original`.
 export function decisions(runtime, request) {
   if (request.type === "plan") {
     // Claude Code says which of these its dialog takes, once it has been seen.
@@ -55,16 +56,45 @@ export function decisions(runtime, request) {
       { label: "Decline plan", answer: { outcome: "declined" } },
     ].filter((decision) => actions.includes(decision.answer.outcome));
   }
-  return (request.options ?? []).map((option) => ({
+  const offered = (request.options ?? []).map((option) => ({
     label: String(option.label ?? option),
     description: option.description ?? "",
     // Codex picks a row of its dialog; the others name an outcome.
     answer: runtime === "codex" ? { answers: [{ selected: [option.label ?? String(option)] }] }
       : { outcome: option.id ?? option.label ?? String(option) },
   }));
+  return runtime === "codex" && request.type === "permission" ? yesNo(offered) : offered;
+}
+
+// Codex's approval rows as Yes and No, then those that grant more than was asked
+// for, in its own words. Without both of the first two, all stay as offered.
+function yesNo(offered) {
+  const yes = offered.find(({ label }) => label === "Yes, proceed");
+  const no = offered.find(({ label }) => /^No\b/.test(label));
+  if (!yes || !no) return offered;
+  return [
+    { ...yes, label: "Yes", original: yes.label, weight: "primary" },
+    { ...no, label: "No", original: no.label },
+    ...offered.filter((choice) => choice !== yes && choice !== no).map((choice) => ({ ...choice, weight: "quiet" })),
+  ];
 }
 
 export const HEADINGS = { question: "Question", permission: "Tool permission", selection: "Input required", plan: "Plan decision" };
+
+const CODEX_APPROVALS = {
+  "Would you like to run the following command?": "Codex wants to run a command",
+  "Would you like to make the following edits?": "Codex wants to edit files",
+};
+
+// The heading of a pending request and the text below it. Codex titles an
+// approval with its question, then the reason on a line of its own.
+export function pendingHeading(runtime, request) {
+  const title = request.title ?? "";
+  if (runtime !== "codex" || request.type !== "permission") return { heading: HEADINGS[request.type] ?? HEADINGS.selection, text: title };
+  const [question, ...reason] = title.split("\n");
+  const heading = CODEX_APPROVALS[question.trim()];
+  return heading ? { heading, text: reason.join("\n").trim() } : { heading: "Codex needs your approval", text: title };
+}
 
 const FAILURES = {
   stale: "That request has changed or is gone. Your click did not answer anything else.",

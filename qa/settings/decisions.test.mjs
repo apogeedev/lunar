@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { answered, confirmedAnswers, decisions, deliveryState, emptyEntry, questionSpec, reply, resolvedHeading } from "../../cmd/lunar/web/decision-model.js";
+import { answered, confirmedAnswers, decisions, deliveryState, emptyEntry, pendingHeading, questionSpec, reply, resolvedHeading } from "../../cmd/lunar/web/decision-model.js";
 
 const options = [{ label: "A" }, { label: "B" }, { label: "C" }];
 const entry = (more) => ({ ...emptyEntry(), ...more });
@@ -37,6 +37,36 @@ test("each kind of request has its own choices and answer", () => {
   assert.deepEqual(offered(["declined"]), ["declined"]);
   assert.deepEqual(offered(undefined), []);
   assert.deepEqual(decisions("claude", { type: "permission" }), []);
+});
+
+test("a Codex approval offers Yes, No, then what grants more, each sending Codex's own label", () => {
+  const [yes, always, no] = ["Yes, proceed", "Yes, and don't ask again for commands that start with `touch /x`", "No, and tell Codex what to do differently"];
+  const offered = (labels, type = "permission", runtime = "codex") => decisions(runtime, { type, options: labels.map((label) => ({ label })) });
+  const brief = (choices) => choices.map(({ label, original, weight }) => [label, original, weight]);
+  const sent = (choices) => choices.map(({ answer }) => answer.answers[0].selected[0]);
+  const all = offered([yes, always, no]);
+  assert.deepEqual(brief(all), [["Yes", yes, "primary"], ["No", no, undefined], [always, undefined, "quiet"]]);
+  assert.deepEqual(sent(all), [yes, no, always]);
+  assert.deepEqual(sent(offered([yes, no])), [yes, no]);
+  // Anything else keeps its labels and order.
+  for (const labels of [[yes, always], [always, no], ["Yes", no], [yes, "None of these"], []]) {
+    assert.deepEqual(brief(offered(labels)), labels.map((label) => [label, undefined, undefined]));
+    assert.deepEqual(sent(offered(labels)), labels);
+  }
+  assert.deepEqual(brief(offered([yes, always, no], "selection")).map(([label]) => label), [yes, always, no]);
+  assert.deepEqual(brief(offered([yes, no], "permission", "claude")).map(([label]) => label), [yes, no]);
+});
+
+test("a pending Codex approval says what it is for, and its recap reads as before", () => {
+  const heading = (title, type = "permission", runtime = "codex") => Object.values(pendingHeading(runtime, { type, title }));
+  assert.deepEqual(heading("Would you like to run the following command?\nIt marks\nthe spot"), ["Codex wants to run a command", "It marks\nthe spot"]);
+  assert.deepEqual(heading("Would you like to run the following command?"), ["Codex wants to run a command", ""]);
+  assert.deepEqual(heading("Would you like to make the following edits?\nTo fix it"), ["Codex wants to edit files", "To fix it"]);
+  assert.deepEqual(heading("Would you like to grant these permissions?\nNetwork"), ["Codex needs your approval", "Would you like to grant these permissions?\nNetwork"]);
+  assert.deepEqual(heading(undefined), ["Codex needs your approval", ""]);
+  assert.deepEqual(heading("Pick a speed", "selection"), ["Input required", "Pick a speed"]);
+  assert.deepEqual(heading("Bash", "permission", "claude"), ["Tool permission", "Bash"]);
+  assert.equal(resolvedHeading("codex", { type: "permission" }, { outcome: "closed" }), "Tool permission · closed");
 });
 
 test("delivery and resolution never claim more than was confirmed", () => {

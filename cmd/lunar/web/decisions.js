@@ -2,7 +2,7 @@
 // claimed here: it is the runtime's resolved event, which the transcript recaps.
 import { loadInteraction, respondRequest } from "./adapter.js";
 import {
-  HEADINGS, answered, decisions, deliveryState, emptyEntry, failureText, otherActive, questionSpec, reply,
+  answered, decisions, deliveryState, emptyEntry, failureText, otherActive, pendingHeading, questionSpec, reply,
 } from "./decision-model.js";
 import { button, el } from "./dom.js";
 
@@ -84,6 +84,10 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
   let closed = false;
   let timer;
   let generation = 0; // of what was last applied, so an older read cannot undo it
+
+  // What floats over the transcript has to stay clear of a pinned approval.
+  const sized = new ResizeObserver(() => root.closest(".transcript")?.style.setProperty("--decision-height", `${root.offsetHeight}px`));
+  sized.observe(root);
 
   // Escape here only steps out, answering nothing.
   root.addEventListener("keydown", (event) => {
@@ -233,10 +237,10 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
     };
   }
 
-  function choiceForm(payload) {
+  function choiceForm(payload, text) {
     const controls = [];
-    const rows = decisions(run.runtime, payload).map(({ label, description, answer }, i) => {
-      const control = button(label, {}, () => send(answer));
+    const rows = decisions(run.runtime, payload).map(({ label, original, weight, description, answer }, i) => {
+      const control = button(label, { ...(weight && { class: weight }), ...(original && { title: original }) }, () => send(answer));
       controls.push(control);
       if (!description) return el("li", {}, control);
       const about = el("span", { class: "about", id: `decision-${i}` }, description);
@@ -244,7 +248,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
       return el("li", {}, control, about);
     });
     body.replaceChildren(
-      ...(payload.title ? [el("p", {}, payload.title)] : []),
+      ...(text ? [el("p", { class: "decision-text" }, text)] : []),
       ...(payload.command ? [code(String(payload.command))] : []),
       ...(payload.type !== "plan" ? []
         : [payload.plan ? rich(payload.plan) : el("p", {}, "The plan text is unavailable.")]),
@@ -269,9 +273,10 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
         shown = { id: state.id, key, signature, payload };
         form.dataset.request = state.id;
         form.dataset.type = payload.type;
-        heading.textContent = HEADINGS[payload.type] ?? HEADINGS.selection;
+        const { heading: title, text } = pendingHeading(run.runtime, payload);
+        heading.textContent = title;
         Object.assign(shown, payload.type === "question" && payload.questions?.length
-          ? questionForm(payload, key) : choiceForm(payload));
+          ? questionForm(payload, key) : choiceForm(payload, text));
         if (another && focused) heading.focus({ preventScroll: true });
       }
       const delivery = deliveryState(state.answer);
@@ -324,6 +329,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
     },
     close() {
       closed = true;
+      sized.disconnect();
       clearTimeout(timer);
     },
   };
