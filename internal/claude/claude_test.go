@@ -105,6 +105,44 @@ func TestScreens(t *testing.T) {
 	}
 }
 
+// lowerKeys is a frame as Claude Code 2.1.346 draws it.
+var lowerKeys = strings.NewReplacer("Enter to", "enter to", "Esc to", "esc to", "Tab to", "tab to", "Space to", "space to").Replace
+
+func TestFootersInEitherCase(t *testing.T) {
+	question := rule + "\n  Ask · Letter\n\n  Which letter?\n  ❯ 1. Alpha\n    2. Beta\n\n  ↑/↓ to navigate · Enter to select · Esc to cancel\n"
+	review := rule + "\n  Ask  Letter ✔   Submit\n\n  Letter: Alpha\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  ↑/↓ to navigate · Enter to select · Esc to cancel\n"
+	bypass := rule + "\n WARNING: Claude Code running in Bypass Permissions mode\n\n ❯ No, exit\n   Yes, I accept\n\n Enter to confirm · Esc to cancel"
+	permission := permissionScreen("rm x", 0, "Yes", "No")
+	for name, tc := range map[string]struct {
+		frame string
+		kind  screenKind
+	}{
+		"trust":                 {trust("/tmp/x", false), trustScreen},
+		"bypass":                {bypass, bypassScreen},
+		"question":              {question, questionScreen},
+		"review":                {review, reviewScreen},
+		"permission":            {permission, choiceScreen},
+		"permission, tab first": {strings.Replace(permission, "Esc to cancel · Tab to amend", "Tab to amend · Esc to cancel", 1), choiceScreen},
+		"plan":                  {planDialog + " · Esc to cancel", choiceScreen},
+		"enter first":           {strings.Replace(permission, "Esc to cancel · Tab to amend", "Enter to confirm · Esc to cancel", 1), choiceScreen},
+		// Nothing may be typed where a key would answer a dialog.
+		"input in a dialog":    {composer("", "Esc to cancel"), otherScreen},
+		"selector in a dialog": {composer("", "Enter to select"), otherScreen},
+	} {
+		lower := lowerKeys(tc.frame)
+		if lower == tc.frame {
+			t.Errorf("%s: no footer to change", name)
+		}
+		was, now := parseScreen(tc.frame), parseScreen(lower)
+		if was.kind != tc.kind || now.kind != tc.kind || len(was.rows) != len(now.rows) {
+			t.Errorf("%s: kind %d with %d rows, in lower case %d with %d", name, was.kind, len(was.rows), now.kind, len(now.rows))
+		}
+		if form := tc.kind == questionScreen || tc.kind == reviewScreen; looksLikeQuestionForm(lines(tc.frame)) != form || looksLikeQuestionForm(lines(lower)) != form {
+			t.Errorf("%s: question form is not %v", name, form)
+		}
+	}
+}
+
 func TestClaude339QuestionScreens(t *testing.T) {
 	footer := "\n  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel\n"
 	single := rule + "\n  Ask · Letter\n\n  Which letter?\n  ❯ 1. Alpha\n       About Alpha\n    2. Beta\n       About Beta\n    3. Gamma\n       About Gamma\n    4. Type something else\n" + footer

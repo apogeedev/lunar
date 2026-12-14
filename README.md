@@ -170,7 +170,7 @@ Auto (`--permission-mode acceptEdits`) or YOLO
 and never writes your Claude Code settings; it keeps what they report under
 `runs/claude/` until the run ends.
 
-Lunar reads and answers the dialogs of Claude Code 2.1.337 and 2.1.339: folder trust,
+Lunar reads and answers the dialogs of Claude Code 2.1.337, 2.1.339, 2.1.340 and 2.1.346: folder trust,
 questions, tool permissions and plan review. It types nothing into a screen it
 does not recognize. Before using YOLO the first time, run
 `claude --dangerously-skip-permissions` once in a terminal and accept its

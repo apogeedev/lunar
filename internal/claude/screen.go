@@ -73,6 +73,12 @@ func isRule(line string, of rune) bool {
 	return len([]rune(line)) >= 20 && strings.Trim(line, string(of)) == ""
 }
 
+// hints reports whether a line offers a key, such as "esc to cancel", which must
+// be given in lower case: Claude Code 2.1.346 stopped capitalizing key names.
+func hints(line, key string) bool {
+	return strings.Contains(strings.ToLower(line), key)
+}
+
 func lines(frame string) []string {
 	out := strings.Split(frame, "\n")
 	for i := range out {
@@ -104,12 +110,12 @@ func parseScreen(frame string) screen {
 	return screen{}
 }
 
-const confirmFooter = "Enter to confirm · Esc to cancel"
+const confirmFooter = "enter to confirm · esc to cancel" // in any case
 
 // parseTrust reads the folder trust dialog and the bypass permissions warning,
 // which must be the bottom of the screen.
 func parseTrust(all []string) (screen, bool) {
-	if strings.TrimSpace(all[len(all)-1]) != confirmFooter {
+	if !strings.EqualFold(strings.TrimSpace(all[len(all)-1]), confirmFooter) {
 		return screen{}, false
 	}
 	start := -1
@@ -187,8 +193,8 @@ func parseComposer(all []string) (screen, bool) {
 	// Anything selectable below means this is not where typing goes.
 	footer := all[end+1:]
 	for _, line := range footer {
-		if strings.HasPrefix(strings.TrimSpace(line), cursorMark) || strings.Contains(line, "Esc to cancel") ||
-			strings.Contains(line, "Enter to select") {
+		if strings.HasPrefix(strings.TrimSpace(line), cursorMark) || hints(line, "esc to cancel") ||
+			hints(line, "enter to select") {
 			return screen{}, false
 		}
 	}
@@ -200,7 +206,7 @@ func parseComposer(all []string) (screen, bool) {
 	}
 	content := append([]string{first}, all[start+2:end]...)
 	return screen{kind: composerScreen, text: strings.TrimSpace(strings.Join(content, "\n")),
-		working: strings.Contains(strings.Join(footer, "\n"), "esc to interrupt")}, true
+		working: hints(strings.Join(footer, "\n"), "esc to interrupt")}, true
 }
 
 // parseQuestion reads a page of an AskUserQuestion form or its review.
@@ -231,9 +237,9 @@ func parseQuestion(all []string) (screen, bool) {
 		}
 		return s, len(s.rows) == 2 && s.marked() >= 0 &&
 			(last == "2. Cancel" || last == cursorMark+" 2. Cancel" ||
-				strings.Contains(last, "Esc to cancel"))
+				hints(last, "esc to cancel"))
 	}
-	if !strings.Contains(last, "Esc to cancel") || !strings.Contains(last, "to navigate") {
+	if !hints(last, "esc to cancel") || !hints(last, "to navigate") {
 		return screen{}, false
 	}
 	var head []string
@@ -265,7 +271,7 @@ func parseQuestion(all []string) (screen, bool) {
 }
 
 func looksLikeQuestionForm(all []string) bool {
-	if len(all) == 0 || !strings.Contains(all[len(all)-1], "Esc to cancel") {
+	if len(all) == 0 || !hints(all[len(all)-1], "esc to cancel") {
 		return false
 	}
 	for i := len(all) - 1; i > 0; i-- {
@@ -313,8 +319,9 @@ func parseChoice(all []string) (screen, bool) {
 			}
 			continue
 		}
-		if trimmed == "" || strings.HasPrefix(trimmed, "Esc to ") || strings.HasPrefix(trimmed, "Tab to amend") || strings.HasPrefix(trimmed, "ctrl+") ||
-			strings.HasPrefix(trimmed, "Enter to ") || len(line)-len(strings.TrimLeft(line, " ")) > indent {
+		key := strings.ToLower(trimmed)
+		if trimmed == "" || strings.HasPrefix(key, "esc to ") || strings.HasPrefix(key, "tab to amend") || strings.HasPrefix(key, "ctrl+") ||
+			strings.HasPrefix(key, "enter to ") || len(line)-len(strings.TrimLeft(line, " ")) > indent {
 			continue
 		}
 		return screen{}, false
