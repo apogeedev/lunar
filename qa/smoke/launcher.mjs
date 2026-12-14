@@ -5,8 +5,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chromium } from "playwright-core";
-import { binary, chooseOption, findChrome, reporter, startLunar, until, settle, stopTmux } from "./harness.mjs";
+import { binary, chooseOption, findChrome, quickMode, reporter, startLunar, until, settle, stopTmux } from "./harness.mjs";
 
+const quick = quickMode();
 const { check, finish } = reporter();
 const step = (name) => console.log(`\n${name}`);
 const work = realpathSync(mkdtempSync(join(tmpdir(), "lunar-launcher-")));
@@ -33,7 +34,7 @@ const claudeModels = { state: "listed", items: [
 
 let server, browser, api;
 const errors = [];
-try {
+journey: try {
   server = await startLunar(data, { PATH: `${bin}:${process.env.PATH}`, HOME: work }, "127.0.0.1:0", join(dirname(binary), "lunar-fixture"));
   const token = (await (await fetch(`${server.url}/api/session`)).json()).token;
   api = async (path, body, signal) => {
@@ -102,6 +103,8 @@ try {
   };
   const column = async (id) => (await api(`/api/cards/${id}`)).column;
   const runOf = (id) => api(`/api/cards/${id}/run`);
+
+  const noPageErrors = () => check("no page errors", errors.length === 0, errors.join("; "));
 
   step("Blank launcher and folders");
   await launcherFor(draftCard, "Refine");
@@ -291,6 +294,12 @@ try {
   await launcherFor(draftCard, "Refine");
   check("a fresh run begins blank", (await value("#launch-prompt")) === "");
   await page.keyboard.press("Escape");
+
+  // --quick ends here; the teardown below still runs.
+  if (quick) {
+    noPageErrors();
+    break journey;
+  }
 
   step("Launch failure");
   scenario("claude", "fail");
@@ -893,7 +902,7 @@ try {
   await reopen();
   check("the draft lasts as long as the page", (await bare.locator("#launch-prompt").inputValue()) === "Held in the page");
 
-  check("no page errors", errors.length === 0, errors.join("; "));
+  noPageErrors();
 } finally {
   await settle(check, [
     ["its runs end", async () => {

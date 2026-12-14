@@ -12,9 +12,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { findChrome, reporter, startLunar, until, settle, stopTmux } from "./harness.mjs";
+import { findChrome, quickMode, reporter, startLunar, until, settle, stopTmux } from "./harness.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const quick = quickMode();
 const { check, finish } = reporter();
 const step = (name) => console.log(`\n${name}`);
 
@@ -27,7 +28,7 @@ const working = ["status", { state: "working" }];
 
 let server, browser, scrolling;
 const started = [];
-try {
+journey: try {
   server = await startLunar(data, { PATH: process.env.PATH, HOME: data });
   const api = async (path, body) => (await fetch(server.url + path, body && { method: "POST", body: JSON.stringify(body) })).json();
   const project = (await api("/api/projects", { name: "Atlas" })).slug;
@@ -70,6 +71,8 @@ try {
     await route.fulfill({ json: { ...json, request } });
   };
   const type = async (text) => { await box.fill(text); await until(() => send.isEnabled()); };
+
+  const noPageErrors = () => check("no page errors", errors.length === 0, errors.join("; "));
 
   step("Composing");
   const asks = async (text) => (await box.getAttribute("placeholder")) === text;
@@ -158,6 +161,12 @@ try {
   check("the second message replaces the first", await queuedText("second thought"));
   await queued.getByRole("button", { name: "Cancel and edit" }).click();
   check("cancelling restores the text", await value("second thought") && await noQueue() && (await view(one)).queue.state === "cancelled");
+
+  // --quick ends here; the teardown below still runs.
+  if (quick) {
+    noPageErrors();
+    break journey;
+  }
 
   step("Escape");
   const interrupts = [];
@@ -1136,7 +1145,7 @@ try {
     await queuedText("A queued follow-up");
     await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "composer.png") });
   }
-  check("no page errors", errors.length === 0, errors.join("; "));
+  noPageErrors();
 } finally {
   await settle(check, [
     ["the browser closes", () => browser?.close()],

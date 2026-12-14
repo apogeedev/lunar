@@ -34,6 +34,14 @@ export function reporter() {
   };
 }
 
+// Whether a script was given --quick, to run only its opening journey. Anything
+// else is refused, so that a misspelled flag is not taken for a full run.
+export function quickMode(args = process.argv.slice(2)) {
+  const unknown = args.filter((arg) => arg !== "--quick");
+  if (unknown.length) throw new Error(`unknown argument ${unknown.join(" ")}; only --quick is accepted`);
+  return args.length > 0;
+}
+
 export function findChrome() {
   const candidates = [process.env.CHROME_PATH];
   for (const base of [join(homedir(), "Library/Caches/ms-playwright"), join(homedir(), ".cache/ms-playwright")]) {

@@ -9,10 +9,11 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { findChrome, reporter, startLunar, until, settle, stopTmux } from "./harness.mjs";
+import { findChrome, quickMode, reporter, startLunar, until, settle, stopTmux } from "./harness.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
+const quick = quickMode();
 const { check, finish } = reporter();
 const step = (name) => console.log(`\n${name}`);
 
@@ -33,7 +34,7 @@ for (const name of ["claude", "codex"]) {
 
 let server, browser;
 const started = [];
-try {
+journey: try {
   server = await startLunar(data, {
     PATH: `${bin}:${process.env.PATH}`, HOME: data, CLAUDE_CONFIG_DIR: join(tui, ".claude"), CODEX_HOME: join(tui, ".codex"),
   });
@@ -86,6 +87,8 @@ try {
     { header: "Parts", question: "Which parts?", multiple: true, options: [option("One", ""), option("Two, too", ""), option("Three", "")] },
     { header: "Name", question: "What name?", options: [option("Short", "")] },
   ] }] });
+
+  const noPageErrors = () => check("no page errors", errors.length === 0, errors.join("; "));
 
   step("Question form on a launched run");
   const one = await launch("First card");
@@ -152,6 +155,12 @@ try {
   check("the keyboard answers it", await shows(view.getByText("Tool permission · allowed once")) && (await one.log()).at(-1).body.reply === "once");
   await one.ask(permission("per_2", "git push", []));
   check("no broader grant unless offered", await shows(form.getByText("git push")) && (await form.locator("button").allTextContents()).join() === "Allow once,Reject");
+
+  // --quick ends here; the teardown below still runs.
+  if (quick) {
+    noPageErrors();
+    break journey;
+  }
 
   step("A late click on a replaced request");
   await page.route("**/interaction", async () => {}); // the tab stops hearing of changes
@@ -713,7 +722,7 @@ try {
     await shows(form.getByText("Which store?"));
     await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "decisions.png") });
   }
-  check("no page errors", errors.length === 0, errors.join("; "));
+  noPageErrors();
 } finally {
   await settle(check, [
     ["the browser closes", () => browser?.close()],

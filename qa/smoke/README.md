@@ -190,3 +190,27 @@ read. Some edge cases of the controls alone use seeded events.
 
 Left to a person: giving consent on a provider's page and returning from it with
 a real account.
+
+## Quick journeys
+
+`launcher.mjs`, `composer.mjs` and `decisions.mjs` take `--quick`, which runs only
+the opening journey of each, with the same setup, checks and teardown as the full
+script. With the binaries and dependencies in place, from the repository root:
+
+```sh
+make build
+go build -tags fixture -o bin/lunar-fixture ./cmd/lunar
+(cd qa/smoke && npm install --no-audit --no-fund --silent)
+node qa/smoke/launcher.mjs --quick
+node qa/smoke/composer.mjs --quick
+node qa/smoke/decisions.mjs --quick
+```
+
+| Script | Last step with `--quick` | Left to the full script |
+| --- | --- | --- |
+| `launcher.mjs` | Launch, then a fresh run | launch failures and retries, races between tabs, folder trust, unanswered requests, storage faults |
+| `composer.mjs` | Replace, cancel and edit | interrupts, failed or unconfirmed deliveries, several tabs, End session, messages to an idle agent |
+| `decisions.mjs` | Permission | replaced and late requests, the 32 second wait for an acknowledgment, Claude Code and Codex controls, plans |
+
+Without an argument each script runs in full, as in `make smoke`. Any other
+argument is refused.
