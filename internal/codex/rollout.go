@@ -195,22 +195,64 @@ type shown struct {
 	First   int64 `json:"first,omitempty"`
 	Last    int64 `json:"last,omitempty"`
 	Pressed bool  `json:"pressed,omitempty"`
+	// Heads and Height are the heads and the number of rows of the screen that
+	// last showed it. They go once it is known to have left.
+	Heads  []string `json:"heads,omitempty"`
+	Height int      `json:"height,omitempty"`
+	// Decided is how it was answered, "allowed" or "denied", as Codex said on
+	// screen or Lunar pressed, or undecidable.
+	Decided string `json:"decided,omitempty"`
+	// Found is how an item went that may be its result. The next screen tells:
+	// the one at hand was read before the item.
+	Found string `json:"found,omitempty"`
 }
+
+// undecidable is the decision on a dialog that was answered, nobody knows how.
+const undecidable = "unknown"
 
 // startup is ample time, in milliseconds, for a command to begin once its dialog
 // was answered, which is when the next dialog can already show.
 const startup = 1000
 
-// awaited reports whether a finished item was surely held up by this dialog, and
-// not only reads like it: it was asked for before the dialog was first seen, and
-// began after it was last seen. A command that needs no approval begins when it
-// is asked for, and one whose own dialog Lunar missed begins soon after this one
-// appeared, if not before.
+// awaited reports whether a finished item can have been held up by this dialog,
+// and not only reads like it: it was asked for before the dialog was first seen,
+// and began after it was last seen.
 func (d shown) awaited(i *item) bool {
-	if i.asked == 0 || d.First == 0 || i.asked > d.First || i.began < d.Last {
-		return false
+	return i.asked != 0 && d.First != 0 && i.asked <= d.First && i.began >= d.Last
+}
+
+// receipts compares the screen sc with the one that last showed the dialog. It
+// reports whether Codex has since said that an approval was answered, which the
+// first time is this one, and how, or "" if nothing new is said.
+//
+// Rows that scrolled away can hide the first of several receipts. Denying ends
+// the turn, so whatever was answered ahead of another was allowed, but a denial
+// is this dialog's only if nothing was hidden.
+func (d shown) receipts(sc screen) (decided string) {
+	now := heads(sc)
+	for gone := range d.Heads {
+		kept := d.Heads[gone:]
+		if len(kept) > len(now) || !slices.Equal(kept, now[:len(kept)]) {
+			continue
+		}
+		// Receipts can read alike, so they alone do not show what scrolled. A
+		// pane of another height can also bring back older ones.
+		whole := slices.ContainsFunc(kept, func(h string) bool { return receipt(h) == "" })
+		if !whole && len(sc.rows) != d.Height {
+			return ""
+		}
+		for _, h := range now[len(kept):] {
+			switch decided := receipt(h); {
+			case decided == "":
+			case decided == "denied" && !whole:
+				return undecidable
+			default:
+				return decided
+			}
+		}
+		return ""
 	}
-	return d.Pressed || i.Status == "declined" || i.began >= d.First+startup
+	return ""
 }
 
 // ran reports whether a finished item surely reads as what the dialog showed.
@@ -290,8 +332,11 @@ type recorder struct {
 	handoff bool
 	state   *state
 	records []launch.Record
-	key     string
-	n       int
+	// waiting means that the dialog on screen still was when the frame was read,
+	// for all that is known, and replaced that one just like it took its place.
+	waiting, replaced bool
+	key               string
+	n                 int
 }
 
 func (r *recorder) add(kind string, v any) {
@@ -380,7 +425,7 @@ func (r *recorder) response(p payload) {
 	case "function_call_output", "custom_tool_call_output":
 		s.Calls = slices.DeleteFunc(s.Calls, func(c call) bool { return c.ID == p.CallID })
 		// The same command run later, by another call, says nothing of these.
-		s.Scripted = slices.DeleteFunc(s.Scripted, func(d shown) bool { return d.Call == p.CallID })
+		s.Scripted = slices.DeleteFunc(s.Scripted, func(d shown) bool { return d.Call == p.CallID && d.Found == "" })
 		var output any
 		_ = json.Unmarshal(p.Output, &output)
 		if s.Asking != nil && s.Asking.ID == p.CallID {
@@ -529,7 +574,7 @@ func (r *recorder) event(p payload) {
 		}
 		r.close("closed")
 		r.state.Calls, r.state.Shown, r.state.Answered, r.state.AnsweredCall = nil, nil, "", ""
-		r.state.Scripted = nil
+		r.state.Scripted = slices.DeleteFunc(r.state.Scripted, func(d shown) bool { return d.Found == "" })
 		status := object{"state": "idle"}
 		if failure := p.failure(); failure != "" && failure != r.state.Noticed {
 			status["error"] = failure
@@ -611,19 +656,81 @@ func (r *recorder) result(i *item, output string, failed bool) {
 func (r *recorder) settle(i *item, outcome string) bool {
 	s := r.state
 	// What began after a later dialog was answered is not an earlier one's.
-	for at, d := range slices.Backward(s.Scripted) {
-		if !d.ran(i, s.Cwd) || !d.awaited(i) {
+	for at := len(s.Scripted) - 1; at >= 0; at-- {
+		d := &s.Scripted[at]
+		if d.Found != "" || !d.ran(i, s.Cwd) || !d.awaited(i) {
 			continue
 		}
-		s.Scripted = slices.Delete(s.Scripted, at, at+1)
-		if d.ID == s.Dialog {
-			r.close(outcome)
-		} else {
-			r.add(runs.EventResolved, object{"id": d.ID, "outcome": outcome})
+		if d.Decided == outcome {
+			r.resolve(at, outcome)
+			return true
 		}
-		return true
+		// A patch does not tell when it began, so it may be an earlier one. A
+		// command may be one whose own dialog Lunar missed: that begins soon
+		// after this one appeared, if not before.
+		if d.Decided != "" || i.Type != "CommandExecution" || outcome == "allowed" && i.began < d.First+startup {
+			continue
+		}
+		if r.waiting && d.ID == s.Dialog {
+			d.Found = outcome
+			return true
+		}
+		// A dialog that left without a word was let through, or its turn would
+		// be over. Which one was denied is not told by that.
+		if outcome == "allowed" {
+			r.resolve(at, outcome)
+			return true
+		}
 	}
 	return false
+}
+
+// resolve says how the script's dialog at this index went.
+func (r *recorder) resolve(at int, outcome string) {
+	id := r.state.Scripted[at].ID
+	r.state.Scripted = slices.Delete(r.state.Scripted, at, at+1)
+	if id == r.state.Dialog {
+		r.close(outcome)
+	} else {
+		r.add(runs.EventResolved, object{"id": id, "outcome": outcome})
+	}
+}
+
+// look notes what the screen says of the script's dialogs seen before. It comes
+// before the rollout is read, which was written to since.
+func (r *recorder) look(sc screen) {
+	s := r.state
+	r.waiting = s.Dialog != "" && sc.kind == approvalScreen && fingerprint(sc) == s.Fingerprint
+	for at := 0; at < len(s.Scripted); at++ {
+		d := &s.Scripted[at]
+		here := r.waiting && d.ID == s.Dialog
+		if d.Heads != nil {
+			decided := d.receipts(sc)
+			if decided != "" && here {
+				here, r.waiting, r.replaced = false, false, true
+			}
+			if decided != "" && (decided != undecidable || d.Decided == "") {
+				d.Decided = decided
+			}
+			if d.Heads = nil; here {
+				d.Heads, d.Height = heads(sc), len(sc.rows)
+			}
+		}
+		if d.Found == "" {
+			continue
+		}
+		found := d.Found
+		d.Found = ""
+		switch {
+		case d.Decided == found, d.Decided == "" && found == "allowed" && !here:
+			r.key, r.n = "settled:"+d.ID, 0
+			r.resolve(at, found)
+			at--
+		case !s.open(d.Call):
+			s.Scripted = slices.Delete(s.Scripted, at, at+1)
+			at--
+		}
+	}
 }
 
 // seen notes that the script's dialog on screen still waits at now.
@@ -635,12 +742,12 @@ func (s *state) seen(now int64) {
 	}
 }
 
-// pressed notes that Lunar answered a script's dialog at the given time. One
-// that still reads the same after that is another, so it is seen no more.
+// pressed notes that Lunar answered a script's dialog, and how. One that still
+// reads the same after that may be another, so it is seen no more.
 func (s *state) pressed(p press) {
 	for i := range s.Scripted {
 		if d := &s.Scripted[i]; d.ID == p.id && !d.Pressed {
-			d.Last, d.Pressed = p.at, true
+			d.Last, d.Pressed, d.Decided = p.at, true, p.outcome
 		}
 	}
 }

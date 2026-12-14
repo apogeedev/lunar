@@ -89,6 +89,15 @@ text(await echo("scripted")); text(await echo("scripted"));`}
 		item = map[string]any{"type": "custom_tool_call", "call_id": call, "name": "exec", "input": `const run = (why) => tools.exec_command({cmd: "sleep 4; echo overlapped",
   sandbox_permissions: "require_escalated", justification: why, yield_time_ms: 20000});
 text(JSON.stringify(await Promise.all([run("reason A"), run("reason B")])));`}
+	case strings.HasSuffix(last, "TWINS"), strings.HasSuffix(last, "TWINS-QUICK"):
+		command := "sleep 8; echo twin"
+		if strings.HasSuffix(last, "QUICK") {
+			command = "echo twin"
+		}
+		time.Sleep(2 * time.Second)
+		item = map[string]any{"type": "custom_tool_call", "call_id": call, "name": "exec", "input": `const run = () => tools.exec_command({cmd: "` + command + `",
+  sandbox_permissions: "require_escalated", justification: "Either twin?", yield_time_ms: 20000});
+text(JSON.stringify(await Promise.all([run(), run()])));`}
 	}
 	w.Header().Set("content-type", "text/event-stream")
 	send := func(kind string, v map[string]any) {
@@ -465,6 +474,56 @@ code_mode = true
 		return strings.Contains(s.events(), fmt.Sprintf(`{"id":%q,"outcome":"allowed"}`, waiting.ID))
 	})
 	s.idle("overlap")
+
+	// Nothing but what Codex says of the first tells the second from it. The
+	// second is answered while the command of the first still runs.
+	resolved := func(id string) string {
+		var got []string
+		for _, l := range strings.Split(s.events(), "\n") {
+			if _, after, ok := strings.Cut(l, fmt.Sprintf(`{"id":%q,"outcome":"`, id)); ok {
+				got = append(got, strings.TrimSuffix(after, `"}`))
+			}
+		}
+		return strings.Join(got, ",")
+	}
+	ran := func() int { return strings.Count(s.events(), `"output":"twin\n"`) }
+	s.send("TWINS")
+	first := s.until("approval of a twin", func(v launch.View) bool { return v.Request != nil }).Request
+	if err := s.c.Respond(ctx, s.run.ID, first.ID, launch.Answer{Outcome: "allow"}); err != nil {
+		t.Fatal("allow a twin: ", err)
+	}
+	second := s.until("approval of the other twin", func(v launch.View) bool { return v.Request != nil && v.Request.ID != first.ID }).Request
+	if err := s.c.Respond(ctx, s.run.ID, second.ID, launch.Answer{Outcome: "allow"}); err != nil {
+		t.Fatal("allow the other twin: ", err)
+	}
+	if got := resolved(first.ID); ran() != 0 || got != "closed" {
+		t.Fatalf("the first was over, %d ran, resolved %q", ran(), got)
+	}
+	s.idle("twins")
+	if a, b := resolved(first.ID), resolved(second.ID); ran() != 2 || a != "closed,allowed" || !strings.HasSuffix(b, "allowed") {
+		t.Fatalf("%d ran, resolved %q and %q", ran(), a, b)
+	}
+
+	// The first is approved and the second denied in tmux between two looks.
+	s.send("TWINS-QUICK")
+	first = s.until("approval of a quick twin", func(v launch.View) bool { return v.Request != nil }).Request
+	receipts := func(what string) {
+		t.Helper()
+		count := func() int { return strings.Count(s.frame(), what) }
+		was := count()
+		s.press(map[string]string{"✔ You approved": "Enter", "✗ You": "Escape"}[what])
+		for deadline := time.Now().Add(10 * time.Second); count() <= was; time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("no ", what, " in\n", s.frame())
+			}
+		}
+	}
+	receipts("✔ You approved")
+	receipts("✗ You")
+	s.idle("quick twins")
+	if got := resolved(first.ID); got == "" || strings.Contains(got, "denied") {
+		t.Fatalf("the denial of the second was put down to the first: %q\n%s", got, s.events())
+	}
 
 	// A form that was taken up in tmux is offered only while Lunar could fill it
 	// in from the start, and an approval only while its pane can be read.

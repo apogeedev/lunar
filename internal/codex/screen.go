@@ -357,5 +357,34 @@ func typed(rows []string) string {
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
+// heads are the rows above the dialog, or on all of a screen without one, that
+// open a message or a notice. Codex only adds to these, while the rows of tools
+// change as they run.
+func heads(s screen) []string {
+	rows := s.rows
+	if s.dialog != "" {
+		rows = rows[:len(rows)-1-strings.Count(s.dialog, "\n")]
+	}
+	out := []string{}
+	for _, r := range rows {
+		if strings.HasPrefix(r, cursorMark+" ") || strings.HasPrefix(r, "• ") || receipt(r) != "" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// receipt is how the user answered the approval of a command, if the row is
+// where Codex says so: "allowed", "denied", or "". Patches get no such row.
+func receipt(row string) string {
+	switch {
+	case strings.HasPrefix(row, "✔ You approved "):
+		return "allowed"
+	case strings.HasPrefix(row, "✗ You "):
+		return "denied"
+	}
+	return ""
+}
+
 // label is an option without its keyboard shortcut.
 func label(o option) string { return shortcut.ReplaceAllString(o.text, "") }

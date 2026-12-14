@@ -46,8 +46,8 @@ type Adapter struct {
 	opts Options
 
 	mu sync.Mutex
-	// places are the Home, Path and Dialog of each run's cursor as last
-	// observed, for Respond, which is given no cursor.
+	// places are the Home, Path, Dialog and Scripted of each run's cursor as
+	// last observed, for Respond, which is given no cursor.
 	places map[string]state
 	// left are the dialogs of each run that were seen to leave.
 	left map[string]map[string]bool
@@ -57,10 +57,12 @@ type Adapter struct {
 	now func() time.Time
 }
 
-// press is when the dialog of a request was answered, in Unix milliseconds.
+// press is when the dialog of a request was answered, in Unix milliseconds, and
+// how: "allowed" or "denied".
 type press struct {
-	id string
-	at int64
+	id      string
+	at      int64
+	outcome string
 }
 
 var (
@@ -242,6 +244,10 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	a.mu.Lock()
 	s.pressed(a.presses[run.ID])
 	a.mu.Unlock()
+	sc := parse(frame)
+	if r.waiting = true; frame != "" {
+		r.look(sc)
+	}
 	if s.Path != "" {
 		if err := r.read(); err != nil {
 			return launch.Observation{}, err
@@ -249,7 +255,6 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	}
 	seen := launch.Observation{Phase: launch.Booting, RuntimeSession: s.Session}
 	if frame != "" {
-		sc := parse(frame)
 		view(r, sc, now, &seen)
 		if sc.kind == announcementScreen {
 			seen.Blocked = announced(run)
@@ -285,7 +290,7 @@ func (a *Adapter) place(run runs.Run, s state) {
 	}
 	// An older cursor, where the last one was not kept, can bring one back.
 	delete(a.left[run.ID], s.Dialog)
-	a.places[run.ID] = state{Home: s.Home, Path: s.Path, Dialog: s.Dialog}
+	a.places[run.ID] = state{Home: s.Home, Path: s.Path, Dialog: s.Dialog, Scripted: slices.Clone(s.Scripted)}
 }
 
 // locate looks for the run's rollout in the home the run was first observed
@@ -333,6 +338,9 @@ func announced(run runs.Run) string {
 // screen shows.
 func view(r *recorder, sc screen, now int64, seen *launch.Observation) {
 	s := r.state
+	if r.replaced {
+		r.dismiss()
+	}
 	switch sc.kind {
 	case trustScreen:
 		seen.Phase = launch.Trust
@@ -387,7 +395,11 @@ func view(r *recorder, sc screen, now int64, seen *launch.Observation) {
 			req = dialogRequest(s, sc, bound)
 			s.Dialog, s.Bound, s.Fingerprint = req.ID, bound, req.Dialog
 			if s.Script = sc.kind == approvalScreen && s.script() == bound; s.Script {
-				s.Scripted = append(s.Scripted, shown{ID: req.ID, Call: bound, Rows: whole(sc), Files: sc.destinations, First: now})
+				d := shown{ID: req.ID, Call: bound, Rows: whole(sc), Files: sc.destinations, First: now}
+				if sc.shell {
+					d.Heads, d.Height = heads(sc), len(sc.rows)
+				}
+				s.Scripted = append(s.Scripted, d)
 			}
 			r.addAs("codex:"+s.Session+":"+req.ID, runs.EventRequest, req)
 		}
@@ -808,11 +820,14 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 	}
 	// A later call can show the very same dialog, so the rollout is asked again
 	// with every screen what it is about.
-	same := func(sc screen) bool { return sameDialog(sc, req) && a.live(run, req, sc) }
 	// One script can show the very same dialog again, as another request.
 	a.mu.Lock()
-	left := a.left[run.ID][req.ID]
+	left, asked := a.left[run.ID][req.ID], a.places[run.ID].Scripted
 	a.mu.Unlock()
+	same := func(sc screen) bool {
+		return sameDialog(sc, req) && a.live(run, req, sc) &&
+			!slices.ContainsFunc(asked, func(d shown) bool { return d.ID == req.ID && d.receipts(sc) != "" })
+	}
 	if left {
 		return fmt.Errorf("the dialog has left: %w", runs.ErrNotSent)
 	}
@@ -835,13 +850,16 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 	if _, err := a.highlight(ctx, term, sc, target, &wrote, same); err != nil {
 		return err
 	}
-	at := a.now().UnixMilli()
+	at, outcome := a.now().UnixMilli(), "allowed"
+	if strings.HasPrefix(req.Options[target].Label, "No") {
+		outcome = "denied"
+	}
 	if err := term.Keys(ctx, "Enter"); err != nil {
 		return after(wrote, err)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.presses[run.ID] = press{req.ID, at}
+	a.presses[run.ID] = press{req.ID, at, outcome}
 	return nil
 }
 
@@ -859,6 +877,7 @@ func (a *Adapter) live(run runs.Run, req request, sc screen) bool {
 	a.mu.Lock()
 	s := a.places[run.ID]
 	a.mu.Unlock()
+	s.Scripted = nil
 	if run.Lineage != nil && run.Lineage.Kind == runs.Native {
 		// A fork's rollout opens with a copy of the source's, so it is not
 		// recognized by its own kickoff: it is located again, as a fork, which

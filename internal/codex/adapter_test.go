@@ -1160,8 +1160,21 @@ func scriptFrame(cursor int, command ...string) string {
 	if len(command) == 0 {
 		command = []string{"touch /x"}
 	}
-	return strings.NewReplacer("  Reason:", "  Environment: local\n\n  Reason:",
+	return turn + strings.NewReplacer("  Reason:", "  Environment: local\n\n  Reason:",
 		"$ touch /x", "$ "+strings.Join(command, "\n  ")).Replace(approvalFrame(cursor))
+}
+
+// turn opens the screen of a turn, above the receipts of its approvals.
+const turn = "› Run it\n\n"
+
+const (
+	approved = "✔ You approved codex to run touch /x this time"
+	canceled = "✗ You canceled the request to run touch /x"
+)
+
+// said is a frame of the turn below the receipts, as Codex 0.177.4 draws them.
+func said(frame string, receipts ...string) string {
+	return turn + strings.Join(receipts, "\n\n") + "\n\n" + strings.TrimPrefix(frame, turn)
 }
 
 // ranInScript is the record of a command or, with no argv, of a patch that a
@@ -1256,6 +1269,27 @@ func (f *following) see(frame string, lines ...string) (id string, published []r
 	return seen.SelectorRequestID, published, resolved
 }
 
+// answer has Lunar answer req, the dialog of frame, whose first row is
+// highlighted, half a second before the next look.
+func (f *following) answer(req request, frame, outcome string) {
+	f.t.Helper()
+	raw, _ := json.Marshal(req)
+	p := &pane{frames: []string{frame}}
+	if outcome == "deny" {
+		for i := 1; i < len(req.Options); i++ {
+			was, now := fmt.Sprintf("› %d. ", i), fmt.Sprintf("  %d. ", i+1)
+			frame = strings.Replace(strings.Replace(frame, was, " "+strings.TrimPrefix(was, "›"), 1), now, "› "+now[2:], 1)
+			p.frames = append(p.frames, frame)
+		}
+	}
+	at := f.clock
+	f.clock -= 4500
+	if err := f.a.Respond(context.Background(), f.run, p, raw, launch.Answer{Outcome: outcome}); err != nil {
+		f.t.Fatal(err)
+	}
+	f.clock = at
+}
+
 // asked is see for a frame that must publish one request and resolve nothing.
 func (f *following) asked(frame string, lines ...string) request {
 	f.t.Helper()
@@ -1346,13 +1380,13 @@ func TestScriptAsksTwice(t *testing.T) {
 		second := ""
 		ran := f.waited(ranCommand("completed", "touch /x"))
 		if seenToLeave {
-			if _, _, resolved := f.see(composerFrame(placeholder)); !slices.Equal(resolved, []string{first.ID + " closed"}) {
+			if _, _, resolved := f.see(said(composerFrame(placeholder), approved)); !slices.Equal(resolved, []string{first.ID + " closed"}) {
 				t.Fatal(name, resolved)
 			}
-			second = f.asked(scriptFrame(0)).ID
+			second = f.asked(said(scriptFrame(0), approved)).ID
 		}
 		// What ran is the first; the second waits.
-		id, published, resolved := f.see(scriptFrame(0), ran)
+		id, published, resolved := f.see(said(scriptFrame(0), approved), ran)
 		if !slices.Equal(resolved, []string{first.ID + " allowed"}) || seenToLeave && (id != second || len(published) != 0) ||
 			!seenToLeave && len(published) != 1 {
 			t.Fatal(name, id, published, resolved)
@@ -1362,63 +1396,205 @@ func TestScriptAsksTwice(t *testing.T) {
 			t.Fatal(name, ": one ID for both")
 		}
 		raw, _ := json.Marshal(first)
-		p := &pane{frames: []string{scriptFrame(0)}}
+		p := &pane{frames: []string{said(scriptFrame(0), approved)}}
 		if err := f.a.Respond(context.Background(), f.run, p, raw, launch.Answer{Outcome: "allow"}); !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
 			t.Fatal(name, ": the first answered the second", err, p.writes)
 		}
-		if _, _, resolved := f.see(composerFrame(placeholder), f.waited(ranCommand("declined", "touch /x"))); !slices.Equal(resolved, []string{second + " denied"}) {
+		if _, _, resolved := f.see(said(composerFrame(placeholder), approved, canceled), f.waited(ranCommand("declined", "touch /x"))); !slices.Equal(resolved, []string{second + " denied"}) {
 			t.Fatal(name, resolved)
 		}
 	}
 }
 
-// Only what a dialog showed says how it went, on screen or after it has left.
-func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
-	edit := func(files ...string) string {
-		about := ""
-		for _, file := range files {
-			about += "  Destination: " + file + "\n"
+// Once Codex says that the first was answered, the same dialog is the second's,
+// though what the first let through still runs.
+func TestScriptAsksAgainWhileTheFirstRuns(t *testing.T) {
+	for name, answered := range map[string]bool{"answered by Lunar": true, "answered in tmux": false} {
+		f := follow(t, scriptCall)
+		first := f.asked(scriptFrame(0))
+		ran := f.waited(ranCommand("completed", "touch /x"))
+		next := said(scriptFrame(0), approved)
+		if answered {
+			f.answer(first, scriptFrame(0), "allow")
+			ran = at(scriptStart, f.clock-4400, ranCommand("completed", "touch /x"))
+		} else {
+			// Lunar has not looked since: what it shows is not the dialog asked about.
+			raw, _ := json.Marshal(first)
+			p := &pane{frames: []string{next}}
+			if err := f.a.Respond(context.Background(), f.run, p, raw, launch.Answer{Outcome: "deny"}); !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+				t.Fatal(name, err, p.writes)
+			}
 		}
-		return "  " + editsTitle + "\n\n" + about + "\n› 1. Yes, proceed (y)\n  2. No (esc)\n\n  Press enter to confirm or esc to cancel\n"
+		// Until it says so, the request stays.
+		if id, published, resolved := f.see(scriptFrame(0)); id != first.ID || len(published)+len(resolved) != 0 {
+			t.Fatal(name, id, published, resolved)
+		}
+		if !answered {
+			ran = f.waited(ranCommand("completed", "touch /x"))
+		}
+		id, published, resolved := f.see(next)
+		if id == first.ID || len(published) != 1 || published[0].ID != id || !slices.Equal(resolved, []string{first.ID + " closed"}) {
+			t.Fatal(name, id, published, resolved)
+		}
+		f.answer(published[0], next, "allow")
+		ranToo := at(scriptStart, f.clock-4400, ranCommand("completed", "touch /x"))
+		f.see(said(composerFrame(placeholder), approved, approved))
+		if _, _, resolved := f.see(said(composerFrame(placeholder), approved, approved), ran, ranToo); !slices.Equal(resolved, []string{first.ID + " allowed", id + " allowed"}) {
+			t.Fatal(name, resolved)
+		}
 	}
-	const moved = `{"/work/repo/a":{"type":"update","unified_diff":"","move_path":"/work/repo/b"}}`
+}
+
+func TestReceipts(t *testing.T) {
+	const prompt, other = "› Run it", "✔ You approved codex to run ls this time"
 	for name, c := range map[string]struct {
-		frame string
-		line  string
+		before, after []string
+		taller        bool
+		want          string
+	}{
+		"nothing new":              {[]string{prompt, approved}, []string{prompt, approved}, false, ""},
+		"approved":                 {[]string{prompt}, []string{prompt, approved, canceled}, false, "allowed"},
+		"denied":                   {[]string{prompt, approved}, []string{prompt, approved, canceled}, false, "denied"},
+		"scrolled":                 {[]string{prompt, other, "• Hello"}, []string{"• Hello", canceled}, false, "denied"},
+		"approved, scrolled":       {[]string{prompt, other}, []string{other, approved}, false, "allowed"},
+		"maybe another's denial":   {[]string{prompt, approved}, []string{approved, canceled}, false, undecidable},
+		"older ones back in view":  {[]string{approved}, []string{approved, approved}, true, ""},
+		"nothing in common":        {[]string{prompt}, []string{approved}, false, ""},
+		"nothing to compare":       {nil, []string{approved}, false, ""},
+		"only a message was added": {[]string{prompt}, []string{prompt, "• Hello"}, false, ""},
+	} {
+		d := shown{Heads: c.before, Height: len(c.after)}
+		if c.taller {
+			d.Height--
+		}
+		if got := d.receipts(screen{rows: c.after}); got != c.want {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
+
+// A denial is put down to the dialog that Codex shows was denied.
+func TestScriptDenialIsNotAnothers(t *testing.T) {
+	end := []string{scriptOutput, `{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}`}
+	idle := composerFrame(placeholder)
+	tail := strings.TrimPrefix(said(idle, approved, canceled), turn)
+	for name, c := range map[string]struct {
+		first string // the dialog as first seen
+		next  string
+		late  bool // the next screen was read before the denial was recorded
 		want  string
 	}{
-		"its command":           {scriptFrame(0), ranCommand("completed", "touch /x"), "allowed"},
-		"failed":                {scriptFrame(0), ranCommand("failed", "touch /x"), "allowed"},
-		"declined":              {scriptFrame(0), ranCommand("declined", "touch /x"), "denied"},
-		"another command":       {scriptFrame(0), ranCommand("completed", "ls"), ""},
-		"another, declined":     {scriptFrame(0), ranCommand("declined", "ls"), ""},
-		"a longer command":      {scriptFrame(0), ranCommand("completed", "touch /x /y"), ""},
-		"a patch":               {scriptFrame(0), ranInScript("completed", `{"/x":{"type":"add"}}`), ""},
-		"its files":             {edit("/work/repo/a", "/work/repo/b"), ranInScript("completed", moved), "allowed"},
-		"its files, denied":     {edit("/work/repo/a", "/work/repo/b"), ranInScript("declined", moved), "denied"},
-		"other files":           {edit("/work/repo/a"), ranInScript("completed", moved), ""},
-		"unnamed files":         {edit(), ranInScript("completed", moved), ""},
-		"no files":              {edit(), ranInScript("completed", `{}`), ""},
-		"a command for an edit": {edit("/work/repo/a"), ranCommand("completed", "touch /work/repo/a"), ""},
+		"its own":                       {scriptFrame(0), said(idle, canceled), false, "denied"},
+		"its own, screen read before":   {scriptFrame(0), said(idle, canceled), true, "denied"},
+		"another's":                     {scriptFrame(0), said(idle, approved, canceled), false, ""},
+		"another's, screen read before": {scriptFrame(0), said(idle, approved, canceled), true, ""},
+		"nobody's":                      {scriptFrame(0), idle, false, ""},
+		"nobody's, screen read before":  {scriptFrame(0), idle, true, ""},
+		// The first receipt may have scrolled away.
+		"not all in view": {strings.TrimPrefix(said(scriptFrame(0), approved), turn), tail, false, ""},
 	} {
-		// While it is on screen.
+		f := follow(t, scriptCall)
+		req := f.asked(c.first)
+		lines := append([]string{at(scriptStart, scriptStart+900, ranCommand("declined", "touch /x"))}, end...)
+		var resolved []string
+		if c.late {
+			_, _, resolved = f.see(c.first, lines...)
+			_, _, more := f.see(c.next)
+			resolved = append(resolved, more...)
+		} else {
+			_, _, resolved = f.see(c.next, lines...)
+		}
+		if !slices.Contains(resolved, req.ID+" denied") == (c.want == "denied") || slices.Contains(resolved, req.ID+" allowed") ||
+			c.want == "" && !slices.Equal(resolved, []string{req.ID + " closed"}) {
+			t.Errorf("%s: resolved %v", name, resolved)
+		}
+		var s state
+		if err := json.Unmarshal([]byte(f.cursor), &s); err != nil || len(s.Scripted) != 0 {
+			t.Errorf("%s: kept %+v, %v", name, s.Scripted, err)
+		}
+	}
+}
+
+// A patch does not tell when it began, so one that ends while the dialog of
+// another with the same files waits leaves that as it is.
+func TestScriptPatchOfTheSameFiles(t *testing.T) {
+	frame := editFrame("/work/repo/a")
+	patched := func(began int64) string {
+		return at(scriptStart, began, ranInScript("completed", `{"/work/repo/a":{"type":"add"}}`))
+	}
+	f := follow(t, scriptCall)
+	req := f.asked(frame)
+	for range 2 {
+		if id, published, resolved := f.see(frame, patched(scriptStart+1500)); id != req.ID || len(published)+len(resolved) != 0 {
+			t.Fatal(id, published, resolved)
+		}
+	}
+	// Nor is it a sign once the dialog was answered in tmux.
+	g := follow(t, scriptCall)
+	was := g.asked(frame)
+	if _, _, resolved := g.see(composerFrame(placeholder), patched(scriptStart+1500)); !slices.Equal(resolved, []string{was.ID + " closed"}) {
+		t.Fatal(resolved)
+	}
+	// What Lunar let through is its own, and the next one just like it another.
+	f.answer(req, frame, "allow")
+	id, published, resolved := f.see(frame, patched(f.clock-4400))
+	if !slices.Equal(resolved, []string{req.ID + " allowed"}) || len(published) != 1 || id == req.ID {
+		t.Fatal(id, published, resolved)
+	}
+}
+
+// editFrame is the dialog of an edit.
+func editFrame(files ...string) string {
+	about := ""
+	for _, file := range files {
+		about += "  Destination: " + file + "\n"
+	}
+	return "  " + editsTitle + "\n\n" + about + "\n› 1. Yes, proceed (y)\n  2. No (esc)\n\n  Press enter to confirm or esc to cancel\n"
+}
+
+// Only what a dialog showed says how it went, on screen or after it has left.
+func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
+	const moved = `{"/work/repo/a":{"type":"update","unified_diff":"","move_path":"/work/repo/b"}}`
+	for name, c := range map[string]struct {
+		frame  string
+		answer string
+		line   string
+		want   string
+	}{
+		"its command":           {scriptFrame(0), "allow", ranCommand("completed", "touch /x"), "allowed"},
+		"failed":                {scriptFrame(0), "allow", ranCommand("failed", "touch /x"), "allowed"},
+		"declined":              {scriptFrame(0), "deny", ranCommand("declined", "touch /x"), "denied"},
+		"not what was pressed":  {scriptFrame(0), "allow", ranCommand("declined", "touch /x"), ""},
+		"another command":       {scriptFrame(0), "allow", ranCommand("completed", "ls"), ""},
+		"another, declined":     {scriptFrame(0), "deny", ranCommand("declined", "ls"), ""},
+		"a longer command":      {scriptFrame(0), "allow", ranCommand("completed", "touch /x /y"), ""},
+		"a patch":               {scriptFrame(0), "allow", ranInScript("completed", `{"/x":{"type":"add"}}`), ""},
+		"its files":             {editFrame("/work/repo/a", "/work/repo/b"), "allow", ranInScript("completed", moved), "allowed"},
+		"its files, denied":     {editFrame("/work/repo/a", "/work/repo/b"), "deny", ranInScript("declined", moved), "denied"},
+		"other files":           {editFrame("/work/repo/a"), "allow", ranInScript("completed", moved), ""},
+		"unnamed files":         {editFrame(), "allow", ranInScript("completed", moved), ""},
+		"no files":              {editFrame(), "allow", ranInScript("completed", `{}`), ""},
+		"a command for an edit": {editFrame("/work/repo/a"), "allow", ranCommand("completed", "touch /work/repo/a"), ""},
+	} {
+		var want []string
+		// Answered by Lunar, while it is on screen.
 		f := follow(t, scriptCall)
 		req := f.asked(c.frame)
+		f.answer(req, c.frame, c.answer)
 		id, _, resolved := f.see(c.frame, f.waited(c.line))
-		if c.want == "" && (id != req.ID || len(resolved) != 0) ||
-			c.want != "" && !slices.Equal(resolved, []string{req.ID + " " + c.want}) {
+		if c.want != "" {
+			want = []string{req.ID + " " + c.want}
+		}
+		if !slices.Equal(resolved, want) || c.want == "" && id != req.ID {
 			t.Errorf("%s: on screen %q, resolved %v", name, id, resolved)
 		}
 		// After it has left.
 		f = follow(t, scriptCall)
 		req = f.asked(c.frame)
+		f.answer(req, c.frame, c.answer)
 		line := f.waited(c.line)
 		if _, _, resolved := f.see(composerFrame(placeholder)); !slices.Equal(resolved, []string{req.ID + " closed"}) {
 			t.Errorf("%s: left as %v", name, resolved)
-		}
-		var want []string
-		if c.want != "" {
-			want = []string{req.ID + " " + c.want}
 		}
 		if _, _, resolved := f.see(composerFrame(placeholder), line); !slices.Equal(resolved, want) {
 			t.Errorf("%s: after it left, resolved %v", name, resolved)
@@ -1426,8 +1602,32 @@ func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
 		// After its script ended, the same is another call's.
 		f = follow(t, scriptCall)
 		req = f.asked(c.frame)
+		f.answer(req, c.frame, c.answer)
 		if _, _, resolved := f.see(composerFrame(placeholder), scriptOutput, f.waited(c.line)); !slices.Equal(resolved, []string{req.ID + " closed"}) {
 			t.Errorf("%s: after its script, resolved %v", name, resolved)
+		}
+	}
+}
+
+// A command answered in tmux can be over before the screen that still shows its
+// dialog was read. The next screen tells whose it was.
+func TestScriptApprovedInTmux(t *testing.T) {
+	for name, c := range map[string]struct {
+		frame string
+		want  string
+	}{
+		"said so":              {said(composerFrame(placeholder), approved), "allowed"},
+		"left without a word":  {composerFrame(placeholder), "allowed"},
+		"denied":               {said(composerFrame(placeholder), canceled), "closed"},
+		"another just like it": {said(scriptFrame(0), approved), "allowed"},
+	} {
+		f := follow(t, scriptCall)
+		req := f.asked(scriptFrame(0))
+		if id, published, resolved := f.see(scriptFrame(0), f.waited(ranCommand("completed", "touch /x"))); id != req.ID || len(published)+len(resolved) != 0 {
+			t.Fatal(name, id, published, resolved)
+		}
+		if id, _, resolved := f.see(c.frame); !slices.Equal(resolved, []string{req.ID + " " + c.want}) || id == req.ID {
+			t.Errorf("%s: on screen %q, resolved %v", name, id, resolved)
 		}
 	}
 }
@@ -1455,12 +1655,12 @@ func TestScriptCommandsInParallel(t *testing.T) {
 	f = follow(t, scriptCall)
 	first := f.asked(scriptFrame(0)).ID
 	ran := f.waited(ranCommand("completed", "touch /x"))
-	f.see(composerFrame(placeholder))
-	second := f.asked(scriptFrame(0)).ID
-	if _, _, resolved := f.see(composerFrame(placeholder), f.waited(ranCommand("declined", "touch /x"))); !slices.Equal(resolved, []string{second + " denied"}) {
+	f.see(said(composerFrame(placeholder), approved))
+	second := f.asked(said(scriptFrame(0), approved)).ID
+	if _, _, resolved := f.see(said(composerFrame(placeholder), approved, canceled), f.waited(ranCommand("declined", "touch /x"))); !slices.Equal(resolved, []string{second + " denied"}) {
 		t.Fatal(resolved)
 	}
-	if _, _, resolved := f.see(composerFrame(placeholder), ran); !slices.Equal(resolved, []string{first + " allowed"}) {
+	if _, _, resolved := f.see(said(composerFrame(placeholder), approved, canceled), ran); !slices.Equal(resolved, []string{first + " allowed"}) {
 		t.Fatal(resolved)
 	}
 }
