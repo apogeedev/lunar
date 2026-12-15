@@ -307,7 +307,8 @@ func TestCodexTitle(t *testing.T) {
 		t.Errorf("instructions %q, catalog %s", got.Instructions, got.Catalog)
 	}
 
-	for _, answer := range []string{"\n", "Two\nlines", "A\ttab", "# Heading", "**Bold**", strings.Repeat("x", board.MaxTitle+1)} {
+	for _, answer := range []string{"\n", "Two\nlines", "A\ttab", "# Heading", "**Bold**", strings.Repeat("x", board.MaxTitle+1),
+		"- Board stays blank\n", "1. Board stays blank\n", "Board [stays blank](https://example.com)"} {
 		script("answer", answer)
 		if title, err := c.Title(context.Background(), report); err == nil {
 			t.Errorf("%q was taken as %q", answer, title)
@@ -325,6 +326,35 @@ func TestCodexTitle(t *testing.T) {
 	script("login", "Not logged in")
 	if _, err := c.Title(context.Background(), report); !errors.Is(err, ErrUnavailable) {
 		t.Errorf("signed out: %v", err)
+	}
+}
+
+func TestCleanTitle(t *testing.T) {
+	for _, text := range []string{
+		"- Board stays blank", "-   Board stays blank", "* Board stays blank", "+ Board stays blank", "• Board stays blank",
+		"1. Board stays blank", "12) Board stays blank", "-", "---", "- - -",
+		"# Board stays blank", "> Board stays blank", "| Board | blank |",
+		"Board [stays](https://example.com) blank", "Board [stays](/a_(b)) blank", "Board ![shot](a.png) blank",
+		"Board at <https://example.com> stays blank", "Write to <a@example.com> about it",
+		"Board <b>stays</b> blank", "Board `stays` blank", "Board ~~stays~~ blank",
+		"Board *stays* blank", "Board (*stays blank*) again", "Board **stays** blank",
+		"Board _stays_ blank", "Board __stays blank__ again", "Board _stays_, then fails",
+	} {
+		if title, err := cleanTitle(text); err == nil {
+			t.Errorf("%q was taken as %q", text, title)
+		}
+	}
+	for _, text := range []string{
+		"Board stays blank", "Board - and Agents list - stay blank", "Left-bar count shows -1", "-1 shown as the count",
+		"2.5 s delay before the board opens", "3 cards vanish (after a reload)", "404 on /api/cards/{id}/run: no reason given",
+		"Can't open a card; it's \"not found\"", "Agent's count is 2*3*4, not 24", "Globs *.go and *.js match nothing",
+		"snake_case_name and _id lose their underscores", "$_GET and $_POST are dropped", "grid[0][1] is never drawn",
+		"Array a[0] (the first) is skipped", "Width < 400 px and height > 900 px overlap", "Reports from <unknown> have no link",
+		"Paths ~/a and ~/b are mixed up", "C# & C++ cards fail, 100% of the time", "The ` key does nothing", "Why is it blank?",
+	} {
+		if title, err := cleanTitle(text + "\n"); err != nil || title != text {
+			t.Errorf("%q became %q, %v", text, title, err)
+		}
 	}
 }
 

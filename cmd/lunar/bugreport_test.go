@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"lunar/internal/board"
 	"lunar/internal/launch"
+	"lunar/internal/runtimes"
+	"lunar/internal/summaries"
 )
 
 // plainAdapter takes any text but one with tabs. It cannot start anything.
@@ -250,6 +254,56 @@ func TestBugReportTitle(t *testing.T) {
 	b.titles.jobs.Wait()
 	if got := b.title(card.ID); got != "It failed" {
 		t.Errorf("after a failure the title is %q", got)
+	}
+}
+
+// Codex's answers go through the real check of a title: one with Markdown is not
+// used, and the card keeps its first title.
+func TestBugReportKeepsItsTitleOverMarkdown(t *testing.T) {
+	bin := t.TempDir()
+	answer := filepath.Join(bin, "answer")
+	script := `#!/bin/sh
+case "$1" in
+--version) echo 'codex-cli 0.174.0';;
+login) echo 'Logged in using ChatGPT';;
+debug) echo '{"models":[{"slug":"gpt-6-luna"}]}';;
+app-server)
+while IFS= read -r l; do
+  id=$(printf %s "$l" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$l" in
+  *'"initialize"'*) echo "{\"id\":$id,\"result\":{}}";;
+  *'"config/read"'*) echo "{\"id\":$id,\"result\":{\"config\":{}}}";;
+  *'"model/list"'*) echo "{\"id\":$id,\"result\":{\"data\":[{\"id\":\"gpt-6-luna\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"medium\"}]}]}}";;
+  esac
+done;;
+exec)
+while [ "$1" != --output-last-message ]; do shift; done
+cat '` + answer + `' > "$2";;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codex := summaries.Codex{Runtimes: runtimes.Options{Path: bin, Env: []string{}, Timeout: 30 * time.Second}}
+	var made error
+	b := newBugReports(t, func(ctx context.Context, report string) (title string, err error) {
+		title, made = codex.Title(ctx, report)
+		return title, made
+	})
+	for _, tc := range []struct{ answer, want string }{
+		{"Board stays blank\n", "Board stays blank"},
+		{"- Board stays blank\n", "It broke"},
+		{"1. Board stays blank\n", "It broke"},
+		{"Board [stays blank](https://example.com)\n", "It broke"},
+	} {
+		if err := os.WriteFile(answer, []byte(tc.answer), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		card, _ := b.send("It broke", "")
+		b.titles.jobs.Wait()
+		if got := b.title(card.ID); got != tc.want || errors.Is(made, summaries.ErrUnavailable) {
+			t.Errorf("after the answer %q the title is %q, %v", tc.answer, got, made)
+		}
 	}
 }
 

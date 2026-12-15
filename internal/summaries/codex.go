@@ -232,11 +232,27 @@ func cleanTitle(text string) (string, error) {
 	title := strings.Join(strings.Fields(text), " ")
 	// board.Title shortens one that is too long.
 	if title == "" || !utf8.ValidString(text) || strings.ContainsFunc(text, unicode.IsControl) ||
-		strings.ContainsAny(text, "\u2028\u2029") || wrapped(title) || board.Title(title) != title {
+		strings.ContainsAny(text, "\u2028\u2029") || wrapped(title) || markdown.MatchString(title) ||
+		board.Title(title) != title {
 		return "", errMalformed
 	}
 	return title, nil
 }
+
+// markdown finds the Markdown in a line that wrapped does not look for. It asks
+// for whole constructs, so that punctuation alone, as in "2*3", "snake_case",
+// "*.go", "a - b", "-1" or "grid[0][1]", stays plain text.
+var markdown = regexp.MustCompile(strings.Join([]string{
+	`^(?:[-+*•]|\d{1,9}[.)])(?: |$)`,                                  // a list item
+	`^(?:- ?){3,}$`,                                                   // a rule
+	`\[[^\[\]]*\]\([^()]*(?:\([^()]*\)[^()]*)*\)`,                     // a link or an image
+	`(?i)<(?:[a-z][a-z0-9+.-]*:[^\s<>]+|[^\s<>@]+@[^\s<>@]+)>`,        // a link in angle brackets
+	`(?i)<[a-z][^<>]*>.*</[a-z][^<>]*>`,                               // HTML around text
+	"`[^`]+`",                                                         // code
+	`~~[^~]+~~`,                                                       // struck out
+	`(?:^|[^\pL\pN*])\*[^\s*](?:[^*]*[^\s*])?\*(?:[^\pL\pN*]|$)`,      // emphasis
+	`(?:^|[^\pL\pN_])_{1,3}[^\s_](?:.*[^\s_])?_{1,3}(?:[^\pL\pN_]|$)`, // emphasis
+}, "|"))
 
 // ask takes one model turn on input, in an empty directory, without the user's
 // configuration (so without MCP servers, hooks and plugins), without any tool
