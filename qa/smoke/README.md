@@ -63,28 +63,62 @@ reviews the change chooses, and notes the command on the card.
 
 ## Jobs, output and failures
 
-At most two scripts run at a time, each with its own temporary data root and
-browser/server lifecycle, the longest first. For a serial diagnostic run, use:
+By default two scripts run at a time, each with its own temporary data root and
+browser/server lifecycle. The full run starts them in the order of `fullOrder` in
+`run.mjs`, the longest first, and the routine run by their `seconds` there; the
+next one starts as soon as a worker is free.
+
+`SMOKE_JOBS` sets how many run at once. Anything not in this table fails the
+runner before any script starts:
+
+| Target | `SMOKE_JOBS` | Default |
+| --- | --- | --- |
+| `make smoke`, with or without `SMOKE_EXTRA` | `1` or `2` | `2` |
+| `make smoke-full` | `1`, `2`, `3` or `4` | `2` |
+
+To tell a defect from contention, run the failing script alone, or serially:
 
 ```sh
 SMOKE_JOBS=1 make smoke
+SMOKE_JOBS=1 make smoke-full
 ```
 
-`SMOKE_JOBS` accepts only `1` or `2`; an invalid value fails the runner. After
-the scripts finish, the runner prints for each script that ran, in registry
-order, a `PASS` or `FAIL` line with `full` or `quick` and its elapsed seconds,
-and beneath it that script's output, so parallel logs stay attributable. The last
-line has the total time (without the build), the mode, and how many scripts ran
-of how many selected. If a script fails, the runner stops starting new scripts,
-waits for any active script to finish cleanup, names the failing script, and
-exits nonzero.
+`3` and `4` are for measurements, not for verifying a change: see
+[below](#why-the-full-run-keeps-two-jobs).
+
+After the scripts finish, the runner prints for each script that ran, in registry
+order whatever order they started or ended in, a `PASS` or `FAIL` line with
+`full` or `quick` and its elapsed seconds, and beneath it that script's output,
+so parallel logs stay attributable. The last line has the total time (without the
+build), the mode, and how many scripts ran of how many selected. If a script
+fails, the runner stops starting new scripts, waits for any active script to
+finish cleanup, names the failing script, and exits nonzero.
 
 The runner has tests of its own, with stub scripts and no browser. Run them after
-changing `run.mjs`; a new script is registered there and in the test's list:
+changing `run.mjs`. A new script goes in its `registry` and `fullOrder` and in the
+test's two lists:
 
 ```sh
 node --test qa/smoke/run.test.mjs
 ```
+
+### Why the full run keeps two jobs
+
+Measured in December 2026 with 17 scripts on a 10-core Mac that other work was
+using too, with three complete-mode runs of each setting, interleaved:
+
+| `SMOKE_JOBS` | Runs passed | Median of `make smoke-full` |
+| --- | --- | --- |
+| `2` | 3 of 3 | 472 s |
+| `3` | 1 of 3 | 324 s (the two failed runs included; each left one script out) |
+| `4` | 2 of 3 | 240 s (the two passing runs; the other stopped after 7 scripts) |
+
+A higher default had to pass three times in a row. The checks that failed, in
+`resume`, `resume-actions` and `launcher`, passed in every run with two jobs. No
+run left a process or data directory behind. Several checkouts may run the suite
+at once, so a faster run that fails now and then is no gain. Measure again after
+those checks have been looked into. The order alone does not shorten the run at
+two jobs: the previous one, nearly the same, had a median of 464 s.
 
 ## Browser and screenshots
 
