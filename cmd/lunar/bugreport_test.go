@@ -99,7 +99,7 @@ func TestBugReportAPI(t *testing.T) {
 	if want := report + "\n\nReported from " + url + " on " + by + "."; card.Description != want {
 		t.Errorf("description %q, want %q", card.Description, want)
 	}
-	if card.Title != board.Title(report) || card.Project != "" || card.Column != board.Draft {
+	if card.Title != "[debug] The {{.board}} is <blank> after a reload" || card.Project != "" || card.Column != board.Draft {
 		t.Errorf("card %+v", card)
 	}
 	if !strings.Contains(prompt, "I was on "+url+" when") || !strings.Contains(prompt, by) ||
@@ -228,18 +228,18 @@ func TestBugReportTitle(t *testing.T) {
 	if got := <-asked; got != " The board is blank\n" {
 		t.Errorf("asked for a title of %q", got)
 	}
-	if got := b.title(card.ID); got != "The board is blank" {
+	if got := b.title(card.ID); got != "[debug] The board is blank" {
 		t.Errorf("first title %q", got)
 	}
 	answers <- answer{title: "Board stays blank after a reload"}
 	b.titles.jobs.Wait()
-	if got := b.title(card.ID); got != "Board stays blank after a reload" {
+	if got := b.title(card.ID); got != "[debug] Board stays blank after a reload" {
 		t.Errorf("generated title %q", got)
 	}
 
 	card, _ = b.send("It broke", "")
 	<-asked
-	if err := b.store.Retitle(ctx, card.ID, "It broke", "Mine"); err != nil {
+	if err := b.store.Retitle(ctx, card.ID, "[debug] It broke", "Mine"); err != nil {
 		t.Fatal(err)
 	}
 	answers <- answer{title: "Generated"}
@@ -252,8 +252,29 @@ func TestBugReportTitle(t *testing.T) {
 	<-asked
 	answers <- answer{err: errors.New("no answer")}
 	b.titles.jobs.Wait()
-	if got := b.title(card.ID); got != "It failed" {
+	if got := b.title(card.ID); got != "[debug] It failed" {
 		t.Errorf("after a failure the title is %q", got)
+	}
+}
+
+// The prefix is added once, beyond the length of a title, and does not make a
+// blank generated title pass for one.
+func TestBugReportTitlePrefix(t *testing.T) {
+	var generated string
+	b := newBugReports(t, func(context.Context, string) (string, error) { return generated, nil })
+	long := strings.Repeat("x", board.MaxTitle)
+	for _, tc := range []struct{ report, generated, first, last string }{
+		{"It broke", "[debug] Board is blank", "[debug] It broke", "[debug] Board is blank"},
+		{"[debug] It broke", "Board is blank", "[debug] It broke", "[debug] Board is blank"},
+		{long, long, "[debug] " + long, "[debug] " + long},
+		{long + "x", " ", "[debug] " + long[1:] + "…", "[debug] " + long[1:] + "…"},
+	} {
+		generated = tc.generated
+		card, _ := b.send(tc.report, "")
+		b.titles.jobs.Wait()
+		if got := b.title(card.ID); card.Title != tc.first || got != tc.last {
+			t.Errorf("%q titled %q: first %q, then %q", tc.report, tc.generated, card.Title, got)
+		}
 	}
 }
 
@@ -291,12 +312,12 @@ esac
 		return title, made
 	})
 	for _, tc := range []struct{ answer, want string }{
-		{"Board stays blank\n", "Board stays blank"},
-		{"- Board stays blank\n", "It broke"},
-		{"1. Board stays blank\n", "It broke"},
-		{"Board [stays blank](https://example.com)\n", "It broke"},
-		{"Board [Lunar [beta]](https://example.com) stays blank\n", "It broke"},
-		{"Board hides column[0]\n", "Board hides column[0]"},
+		{"Board stays blank\n", "[debug] Board stays blank"},
+		{"- Board stays blank\n", "[debug] It broke"},
+		{"1. Board stays blank\n", "[debug] It broke"},
+		{"Board [stays blank](https://example.com)\n", "[debug] It broke"},
+		{"Board [Lunar [beta]](https://example.com) stays blank\n", "[debug] It broke"},
+		{"Board hides column[0]\n", "[debug] Board hides column[0]"},
 	} {
 		if err := os.WriteFile(answer, []byte(tc.answer), 0o600); err != nil {
 			t.Fatal(err)
@@ -322,7 +343,7 @@ func TestClosedTitlerStopsItsWork(t *testing.T) {
 	if !ended {
 		t.Error("Close returned while a title was being made")
 	}
-	if got := b.title(card.ID); got != "It broke" {
+	if got := b.title(card.ID); got != "[debug] It broke" {
 		t.Errorf("title %q", got)
 	}
 	ended = false

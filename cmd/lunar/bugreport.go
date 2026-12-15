@@ -22,6 +22,19 @@ var bugReportText string
 
 var bugReportPrompt = template.Must(template.New("bug_report").Parse(bugReportText))
 
+// debugPrefix marks the cards of bug reports on the board. It comes on top of
+// board.MaxTitle.
+const debugPrefix = "[debug] "
+
+// debugTitle puts debugPrefix before a title that does not start with it. A
+// blank title stays as it is, for the store to refuse.
+func debugTitle(title string) string {
+	if strings.TrimSpace(title) == "" || strings.HasPrefix(title, debugPrefix) {
+		return title
+	}
+	return debugPrefix + title
+}
+
 // registerBugReports serves, to the app page only, the making of a card from a
 // bug report. The page then starts an agent on the card with the returned prompt,
 // as it starts any other run.
@@ -62,7 +75,7 @@ func registerBugReports(mux *http.ServeMux, app appSession, store *board.Store, 
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "too_large"})
 			return
 		}
-		card, err := store.CreateCard(r.Context(), "", board.Title(in.Report),
+		card, err := store.CreateCard(r.Context(), "", debugTitle(board.Title(in.Report)),
 			fmt.Sprintf("%s\n\nReported from %s on lunar %s (commit %s).", in.Report, in.URL, Version, commit))
 		if err != nil {
 			writeError(w, err)
@@ -111,7 +124,7 @@ func (t *titler) start(card board.Card, report string) {
 	t.jobs.Go(func() {
 		title, err := t.make(t.ctx, report)
 		if err == nil {
-			err = t.store.Retitle(t.ctx, card.ID, card.Title, title)
+			err = t.store.Retitle(t.ctx, card.ID, card.Title, debugTitle(title))
 		}
 		if err != nil && t.ctx.Err() == nil && !errors.Is(err, summaries.ErrUnavailable) {
 			log.Print("lunar: title of a bug report: ", err)

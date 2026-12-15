@@ -56,10 +56,10 @@ Lunar itself, from the board or a conversation. Describe it and choose a runtime
 model and effort: Lunar makes a Draft card in Unassigned and starts an agent on
 it in Lunar's data folder. The agent is told to investigate only, without changing
 anything, and to write a report for Lunar's maintainers both in the conversation
-and on the card, under "## Bug report". Lunar sends that report nowhere. To title
-the card, your description is sent to OpenAI through your Codex account, whichever
-agent you choose; without a signed-in Codex the card keeps its first words as the
-title.
+and on the card, under "## Bug report". Lunar sends that report nowhere. The
+card's title starts with "[debug]". To generate the rest of it, your description
+is sent to OpenAI through your Codex account, whichever agent you choose; without
+a signed-in Codex the card keeps its first words there.
 
 Settings > Folders registers the directories agents may work in. "Add folder…"
 opens the macOS folder chooser; any existing, readable directory is accepted,

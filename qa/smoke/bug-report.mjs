@@ -153,12 +153,12 @@ try {
   step("The generated title");
   const heading = conversation.locator("header h1");
   const agent = page.locator(`.rail-item[data-card="${first.id}"] .agent-title`);
-  check("the report titles the card first", await until(async () => (await heading.textContent()) === "The board is blank after a reload")
-    && await until(async () => (await agent.textContent()) === "The board is blank after a reload"));
+  check("the report titles the card first", await until(async () => (await heading.textContent()) === "[debug] The board is blank after a reload")
+    && await until(async () => (await agent.textContent()) === "[debug] The board is blank after a reload"));
   writeFileSync(join(data, "fixture.title"), "Blank board after a reload");
-  check("the open conversation follows the new one", await until(async () => (await heading.textContent()) === "Blank board after a reload", 15000));
-  check("as does the Agents list", (await agent.textContent()) === "Blank board after a reload");
-  check("and the board", (await page.locator(`.card-open[data-id="${first.id}"]`).textContent()) === "Blank board after a reload");
+  check("the open conversation follows the new one", await until(async () => (await heading.textContent()) === "[debug] Blank board after a reload", 15000));
+  check("as does the Agents list", (await agent.textContent()) === "[debug] Blank board after a reload");
+  check("and the board", (await page.locator(`.card-open[data-id="${first.id}"]`).textContent()) === "[debug] Blank board after a reload");
   check("the data folder is not among the folders", (await api("/api/settings")).folders.length === 0);
 
   step("Over a conversation");
