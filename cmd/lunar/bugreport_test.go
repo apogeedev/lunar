@@ -122,7 +122,7 @@ func TestBugReportRefusedBeforeACard(t *testing.T) {
 		{"token", "It broke\v", "plain", http.StatusBadRequest, "invalid"},
 		{"token", "It\tbroke", "plain", http.StatusBadRequest, "unsupported_tabs"},
 		{"token", "It broke", "other", http.StatusUnprocessableEntity, "runtime_unsupported"},
-		{"token", strings.Repeat("x", maxCardBytes), "plain", http.StatusBadRequest, "invalid"},
+		{"token", strings.Repeat("x", maxCardBytes), "plain", http.StatusRequestEntityTooLarge, "too_large"},
 	} {
 		rec := b.post("/api/bug-reports", tc.token, map[string]string{"report": tc.report, "runtime": tc.runtime})
 		if rec.Code != tc.status || !strings.Contains(rec.Body.String(), `"`+tc.code+`"`) {
@@ -131,6 +131,49 @@ func TestBugReportRefusedBeforeACard(t *testing.T) {
 	}
 	if got, err := b.store.Read(context.Background()); err != nil || got.CardCount != 0 {
 		t.Errorf("%d cards were made, %v", got.CardCount, err)
+	}
+}
+
+// A report is accepted only if the run request that carries its prompt fits the
+// run endpoint's limit; one that would not leaves the board unchanged.
+func TestBugReportFitsTheLaunch(t *testing.T) {
+	b := newBugReports(t, noTitle)
+	_, small := b.send("x", "")
+	encoded, err := json.Marshal(small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The longest report of plain letters whose prompt fits.
+	longest := maxCardBytes - maxRequestBytes - (len(encoded) - 1)
+	cards := func() int {
+		got, err := b.store.Read(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.CardCount
+	}
+	for _, size := range []int{longest + 1, maxCardBytes - 512} {
+		rec := b.post("/api/bug-reports", "token", map[string]string{"report": strings.Repeat("x", size), "runtime": "plain"})
+		if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), `"too_large"`) {
+			t.Errorf("%d bytes: status %d, body %.200q", size, rec.Code, rec.Body)
+		}
+	}
+	if n := cards(); n != 1 {
+		t.Fatalf("%d cards after refused reports", n)
+	}
+	card, prompt := b.send(strings.Repeat("x", longest), "")
+	// The run request the page sends, with a long key and selection. The test
+	// cannot start a runtime, so a permission mode it was not shown stops the
+	// launch just before.
+	rec := b.post("/api/cards/"+card.ID+"/run", "token", map[string]any{
+		"key": strings.Repeat("k", 36), "folderId": board.DataFolder, "runtime": "plain",
+		"model": strings.Repeat("m", 200), "effort": "xhigh", "mode": "shown-elsewhere", "prompt": prompt,
+	})
+	if !strings.Contains(rec.Body.String(), `"mode_changed"`) {
+		t.Errorf("the accepted report's launch: status %d, body %.200q", rec.Code, rec.Body)
+	}
+	if n := cards(); n != 2 {
+		t.Errorf("%d cards", n)
 	}
 }
 

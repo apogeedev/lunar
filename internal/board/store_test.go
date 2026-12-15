@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/apogeedev/bdd"
 )
@@ -697,5 +698,102 @@ func TestRetitle(t *testing.T) {
 	}
 	if err := s.Retitle(ctx, "lunar-none", "a", "b"); !errors.Is(err, ErrCardNotFound) {
 		t.Errorf("no such card: %v", err)
+	}
+}
+
+// A title change is recorded as bdd records its own: a new revision, and an
+// update event carrying the title.
+func TestRetitleRecordsAnUpdate(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	card, err := s.CreateCard(ctx, "", "First", "words")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.cards.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Retitle(ctx, card.ID, "First", "Second"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.cards.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Title != "Second" || after.Revision != before.Revision+1 || !after.UpdatedAt.After(before.UpdatedAt) {
+		t.Errorf("before %+v, after %+v", before, after)
+	}
+	events, err := s.cards.Events(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := events[len(events)-1]
+	if last.Action != "update" || last.Revision != after.Revision || last.Actor != actor ||
+		string(last.Payload) != `{"title":"Second"}` {
+		t.Errorf("last event %+v (payload %s)", last, last.Payload)
+	}
+	// What bdd's own update records, for comparison.
+	title := "Third"
+	if _, err := s.cards.UpdateCard(ctx, card.ID, bdd.UpdateCard{Title: &title, Actor: actor}); err != nil {
+		t.Fatal(err)
+	}
+	if events, err = s.cards.Events(ctx, card.ID); err != nil {
+		t.Fatal(err)
+	}
+	theirs := events[len(events)-1]
+	if theirs.Action != last.Action || string(theirs.Payload) != `{"title":"Third"}` || theirs.Revision != last.Revision+1 {
+		t.Errorf("bdd records %+v (payload %s), Retitle %+v", theirs, theirs.Payload, last)
+	}
+}
+
+// An edit committed by another bdd client while Retitle waits for the write
+// lock is kept.
+func TestRetitleKeepsAConcurrentEdit(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	card, err := s.CreateCard(ctx, "", "First", "words")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open("sqlite", "file:"+s.cards.Path()+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	conn, err := other.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "UPDATE cards SET title = 'Edited', revision = revision + 1 WHERE id = ?", card.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Retitle(ctx, card.ID, "First", "Generated") }()
+	select {
+	case err := <-done:
+		t.Fatalf("Retitle did not wait for the other writer: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Card(ctx, card.ID); err != nil || got.Title != "Edited" {
+		t.Errorf("after a concurrent edit: %+v, %v", got, err)
 	}
 }

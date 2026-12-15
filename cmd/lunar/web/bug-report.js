@@ -10,6 +10,7 @@ const DATA_FOLDER = -1; // board.DataFolder
 const ERRORS = {
   ...LAUNCH_ERRORS,
   invalid: "That report can’t be sent. Remove any control characters and try again.",
+  too_large: "That report is too long to send. Shorten it and try again.",
   folder_unavailable: "Lunar’s data folder can’t be opened.",
   runtime_missing: "Lunar can’t find this runtime on its PATH. Install it, restart Lunar if needed, and try again.",
 };

@@ -8,6 +8,7 @@ package board
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -17,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/apogeedev/bdd"
@@ -26,6 +28,8 @@ import (
 const (
 	cardPrefix = "lunar"
 	actor      = "lunar"
+	// cardsSchema is the bdd schema version Retitle writes to directly.
+	cardsSchema = 8
 )
 
 const catalogSchema = `CREATE TABLE IF NOT EXISTS projects(
@@ -457,20 +461,58 @@ func (s *Store) Move(ctx context.Context, id, project string, column Column) err
 
 // Retitle changes a card's title to `to` if it is still `from`. A card titled
 // otherwise since is left alone, without an error.
+//
+// bdd has no conditional update, and a GetCard then UpdateCard would let a bdd
+// client's edit committed in between be overwritten. So the comparison and the
+// write are one immediate transaction on the bdd database, which makes the same
+// change as bdd's own title update: the title, updated_at, the revision, and an
+// "update" event. It is written for bdd schema version cardsSchema only.
 func (s *Store) Retitle(ctx context.Context, id, from, to string) error {
-	if strings.TrimSpace(to) == "" {
+	if strings.TrimSpace(to) == "" || !utf8.ValidString(to) {
 		return fmt.Errorf("card needs a title: %w", ErrInvalid)
 	}
 	return s.locked(ctx, func(catalog) error {
-		card, err := s.cards.GetCard(ctx, id)
-		if errors.Is(err, bdd.ErrNotFound) {
-			return fmt.Errorf("card %q: %w", id, ErrCardNotFound)
+		if _, version, err := s.cards.SchemaVersions(ctx); err != nil {
+			return err
+		} else if version != cardsSchema {
+			return fmt.Errorf("retitle: card store schema %d, written for %d", version, cardsSchema)
 		}
-		if err != nil || card.Title != from {
+		dsn := url.URL{Scheme: "file", Path: s.cards.Path(), RawQuery: "_txlock=immediate&_pragma=busy_timeout(5000)"}
+		db, err := sql.Open("sqlite", dsn.String())
+		if err != nil {
 			return err
 		}
-		_, err = s.cards.UpdateCard(ctx, id, bdd.UpdateCard{Title: &to, Actor: actor})
-		return err
+		defer db.Close()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var title string
+		err = tx.QueryRowContext(ctx, `SELECT title FROM cards WHERE id = ?`, id).Scan(&title)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("card %q: %w", id, ErrCardNotFound)
+		}
+		if err != nil || title != from {
+			return err
+		}
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		var revision int64
+		if err := tx.QueryRowContext(ctx,
+			`UPDATE cards SET updated_at = ?, revision = revision + 1, title = ? WHERE id = ? RETURNING revision`,
+			now, to, id).Scan(&revision); err != nil {
+			return err
+		}
+		payload, err := json.Marshal(map[string]string{"title": to})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO events (subject_kind, subject_key, revision, action, actor, payload_json, created_at) VALUES ('card', ?, ?, 'update', ?, ?, ?)`,
+			id, revision, actor, string(payload), now); err != nil {
+			return err
+		}
+		return tx.Commit()
 	})
 }
 

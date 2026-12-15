@@ -32,8 +32,12 @@ func registerBugReports(mux *http.ServeMux, app appSession, store *board.Store, 
 			URL     string `json:"url"`
 			Runtime string `json:"runtime"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCardBytes)).Decode(&in); err != nil ||
-			strings.TrimSpace(in.Report) == "" {
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCardBytes)).Decode(&in)
+		if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "too_large"})
+			return
+		}
+		if err != nil || strings.TrimSpace(in.Report) == "" {
 			writeError(w, board.ErrInvalid)
 			return
 		}
@@ -53,6 +57,11 @@ func registerBugReports(mux *http.ServeMux, app appSession, store *board.Store, 
 			writeError(w, err)
 			return
 		}
+		// The page sends the prompt back to start the run, under the same limit.
+		if !launchFits(prompt) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "too_large"})
+			return
+		}
 		card, err := store.CreateCard(r.Context(), "", board.Title(in.Report),
 			fmt.Sprintf("%s\n\nReported from %s on lunar %s (commit %s).", in.Report, in.URL, Version, commit))
 		if err != nil {
@@ -62,6 +71,15 @@ func registerBugReports(mux *http.ServeMux, app appSession, store *board.Store, 
 		titles.start(card, in.Report)
 		writeJSON(w, http.StatusCreated, map[string]any{"card": card, "prompt": prompt})
 	}))
+}
+
+// launchFits reports whether a run request carrying prompt fits in the body
+// limit of POST /api/cards/{id}/run. The prompt is counted as JSON encodes it,
+// which escapes at least as much as the page's JSON.stringify, and the other
+// fields, a key and a selection, are given maxRequestBytes.
+func launchFits(prompt string) bool {
+	encoded, err := json.Marshal(prompt)
+	return err == nil && len(encoded)+maxRequestBytes <= maxCardBytes
 }
 
 // titler replaces the first titles of bug report cards with generated ones, in
