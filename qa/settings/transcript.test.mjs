@@ -103,27 +103,34 @@ test("only http, https and mailto become links, and HTML stays text", () => {
   assert.equal(markdown("see https://example.com/a.")[0].children[1].href, "https://example.com/a");
 });
 
-test("links to absolute local paths become files", () => {
+test("links to local paths become files", () => {
   const only = (text) => {
     const [{ children }, ...rest] = markdown(text);
     assert.deepEqual([children.length, rest.length], [1, 0], text);
     return children[0];
   };
-  for (const target of ["/a/README.md", "/a/b.go:12", "/a/b.go:12:3", "/a/b.go#L12", "/a/b.go#L12C3", "/a/my%20repo/a.md", "/a/b(1).md", "/api/session"]) {
+  for (const target of ["/a/README.md", "/a/b.go:12", "/a/b.go:12:3", "/a/b.go#L12", "/a/b.go#L12C3", "/a/my%20repo/a.md", "/a/b(1).md", "/api/session",
+    "a.md", "./a.md", "../a.md", "docs/a.md", "main.go:12", "main.go:12:3", "a.md#L12", "a.md#L12C3", "my%20file.md", "docs/"]) {
     const file = { type: "file", target, children: ["b"] };
     assert.deepEqual(only(`[b](${target})`), file);
     assert.deepEqual(only(`[b](<${target}>)`), file);
     assert.deepEqual(only(`[b](${target} "title")`), file);
   }
   assert.deepEqual(only("[b](</a/my repo/a (1.md:12>)"), { type: "file", target: "/a/my repo/a (1.md:12", children: ["b"] });
+  for (const target of ["./my file.md", "a b.md", "a b.go:12"]) {
+    assert.deepEqual(only(`[b](<${target}>)`), { type: "file", target, children: ["b"] });
+  }
+  const [file, ...prose] = markdown("[View board](./Board.md), including details.")[0].children;
+  assert.deepEqual(file, { type: "file", target: "./Board.md", children: ["View board"] });
+  assert.deepEqual(prose, [", including details."]);
   assert.deepEqual(only("[`a.md` **x**](/a.md)").children, [{ type: "code", text: "a.md" }, " ", { type: "strong", children: ["x"] }]);
   // A button holds no link.
   assert.deepEqual(only("[see **https://example.com**](/a.md)").children, ["see ", { type: "strong", children: ["https://example.com"] }]);
   assert.deepEqual(only("[b](https://example.com/README.md)"), { type: "link", href: "https://example.com/README.md", children: ["b"] });
   assert.deepEqual(only("[b](<https://example.com>)"), { type: "link", href: "https://example.com", children: ["b"] });
   // Everything else stays as written.
-  for (const text of ["[b](//host/a.md)", "[b](<//host/a b.md>)", "[b](file:///a.md)", "[b](a.md)", "[b](./a.md)", "[b](../a.md)", "[b](<a b.md>)",
-    "[b](/a b.md)", "[b](javascript:/a)", "[b](data:/a)", "[b]()", "[](/a.md)", "/a/README.md", "`[b](/a.md)`"]) {
+  for (const text of ["[b](//host/a.md)", "[b](<//host/a b.md>)", "[b](file:///a.md)", "[b](<file:///a b.md>)", "[b](#a)", "[b](#L12)", "[b](?a)", "[b](<>)", "[b](< >)",
+    "[b](/a b.md)", "[b](javascript:/a)", "[b](data:/a)", "[b]()", "[](/a.md)", "[](a.md)", "[b](vscode://file/a.md:12)", "[b](<javascript:alert(1)>)", "[b](a b.md)", "a.md", "/a/README.md", "`[b](/a.md)`"]) {
     assert.ok(!/"(file|link)"/.test(JSON.stringify(markdown(text))), text);
   }
   assert.deepEqual(markdown("![b](/a.png)")[0].children, ["[image: b]"]);

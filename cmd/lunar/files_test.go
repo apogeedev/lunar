@@ -50,6 +50,9 @@ func TestOpenFileAPI(t *testing.T) {
 	if err := os.Symlink(filepath.Dir(file["elsewhere"]), filepath.Dir(file["gone"])); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(file["elsewhere"], filepath.Join(filepath.Dir(file["run"]), "out.md")); err != nil {
+		t.Fatal(err)
+	}
 	// A run that cannot start needs no session.
 	if _, err := agents.Start(ctx, runs.Spec{CardID: "c", Cwd: filepath.Dir(file["run"]), Runtime: "claude"}, "",
 		func(runs.Run) (runs.Command, error) { return runs.Command{}, runs.ErrNoRuntime }); !errors.Is(err, runs.ErrNoRuntime) {
@@ -103,7 +106,13 @@ func TestOpenFileAPI(t *testing.T) {
 	check("unavailable folder", "token", body(file["gone"], run.ID), http.StatusForbidden, "file_not_allowed")
 	check("unknown run", "token", body(file["registered"], "none"), http.StatusNotFound, "run_not_found")
 	check("missing file", "token", body(file["registered"]+"x", ""), http.StatusNotFound, "file_not_found")
-	check("relative path", "token", body("a.md", run.ID), http.StatusBadRequest, "invalid")
+	check("relative path", "token", body("./a.md:12", run.ID), http.StatusNoContent, "", file["run"])
+	check("relative path that leads outside", "token", body("../"+filepath.Base(filepath.Dir(file["elsewhere"]))+"/a.md", run.ID), http.StatusForbidden, "file_not_allowed")
+	check("relative symlink that leads outside", "token", body("out.md", run.ID), http.StatusForbidden, "file_not_allowed")
+	check("relative path from an unknown run", "token", body("a.md", "none"), http.StatusNotFound, "run_not_found")
+	// Neither the process's directory nor a registered folder stands in for the run's.
+	t.Chdir(filepath.Dir(file["registered"]))
+	check("relative path without a run", "token", body("a.md", ""), http.StatusBadRequest, "invalid")
 	check("malformed", "token", "nonsense", http.StatusBadRequest, "invalid")
 	failure = errors.New("no app")
 	check("failing open", "token", body(file["registered"], ""), http.StatusInternalServerError, "internal", file["registered"])

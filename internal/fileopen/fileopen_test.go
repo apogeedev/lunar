@@ -36,8 +36,13 @@ func tree(t *testing.T, files map[string]string) string {
 	return dir
 }
 
-// open returns the arguments that opening target would give `open`.
+// open returns the arguments that opening target, with no base, would give `open`.
 func open(t *testing.T, target string, roots ...string) ([]string, error) {
+	t.Helper()
+	return openFrom(t, "", target, roots...)
+}
+
+func openFrom(t *testing.T, base, target string, roots ...string) ([]string, error) {
 	t.Helper()
 	var got []string
 	o := Opener{OS: "darwin", Run: func(ctx context.Context, args ...string) error {
@@ -50,7 +55,7 @@ func open(t *testing.T, target string, roots ...string) ([]string, error) {
 		got = args
 		return nil
 	}}
-	err := o.Open(context.Background(), target, roots)
+	err := o.Open(context.Background(), target, base, roots)
 	return got, err
 }
 
@@ -127,6 +132,53 @@ func TestReadingsOfATarget(t *testing.T) {
 	}
 }
 
+func TestRelativeTargets(t *testing.T) {
+	dir := tree(t, map[string]string{
+		"my%20run:1/a.md": "", "my%20run:1/docs/b c.md": "", "my%20run:1/main.go": "", "my run/a.md": "",
+		"shared/d.md": "", "shared/sub/": "", "outside.md": "", "my%20run:1/outside.md": "",
+	})
+	base := filepath.Join(dir, "my%20run:1") // which is never decoded, nor loses a line
+	for link, to := range map[string]string{"out.md": "outside.md", "sub": "shared/sub", "up": "."} {
+		if err := os.Symlink(filepath.Join(dir, to), filepath.Join(base, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shared := filepath.Join(dir, "shared")
+	for target, want := range map[string]string{
+		"a.md": "my%20run:1/a.md", "./a.md": "my%20run:1/a.md", "a.md:12": "my%20run:1/a.md", "a.md#L12C3": "my%20run:1/a.md",
+		"docs/../a.md": "my%20run:1/a.md", "docs/b c.md": "my%20run:1/docs/b c.md", "./docs/b%20c.md:3": "my%20run:1/docs/b c.md",
+		"main.go:12:3": "my%20run:1/main.go", "../my%20run:1/a.md": "my%20run:1/a.md",
+		"../shared/d.md": "shared/d.md", "sub/../d.md": "shared/d.md", // ".." is taken from where a symlink leads
+	} {
+		got, err := openFrom(t, base, target, base, shared)
+		if err != nil || len(got) == 0 || got[len(got)-1] != filepath.Join(dir, want) {
+			t.Errorf("%s: ran %q, %v", target, got, err)
+		}
+	}
+	for target, want := range map[string]error{
+		"../outside.md": ErrNotAllowed, "docs/../../outside.md:3": ErrNotAllowed, "..": ErrNotAllowed,
+		"%2e%2e/outside.md": ErrNotAllowed, "..%2Foutside.md": ErrNotAllowed,
+		"out.md": ErrNotAllowed, "up/outside.md": ErrNotAllowed, "sub/../../outside.md": ErrNotAllowed,
+		"missing.md": ErrNotFound, "%2Fetc": ErrNotFound, "": ErrInvalid, "a.md\x00": ErrInvalid, "//a.md": ErrInvalid,
+	} {
+		if got, err := openFrom(t, base, target, base, shared); !errors.Is(err, want) || got != nil {
+			t.Errorf("%q: ran %q, %v; want %v", target, got, err, want)
+		}
+	}
+	// The process's own directory never stands in for a base.
+	t.Chdir(base)
+	for _, from := range []string{"", ".", "docs"} {
+		for _, target := range []string{"a.md", "./a.md", "../my%20run:1/a.md"} {
+			if got, err := openFrom(t, from, target, base); !errors.Is(err, ErrInvalid) || got != nil {
+				t.Errorf("%q from %q: ran %q, %v", target, from, got, err)
+			}
+		}
+	}
+	if got, err := openFrom(t, shared, filepath.Join(base, "a.md"), base); err != nil || !slices.Equal(got, []string{filepath.Join(base, "a.md")}) {
+		t.Errorf("absolute target with a base: ran %q, %v", got, err)
+	}
+}
+
 func TestHowFilesOpen(t *testing.T) {
 	late := strings.Repeat("x", sniffSize)
 	dir := tree(t, map[string]string{
@@ -168,7 +220,7 @@ func TestOtherSystemsRunNothing(t *testing.T) {
 		t.Error("ran open")
 		return nil
 	}}
-	if err := o.Open(context.Background(), filepath.Join(dir, "a.md"), []string{dir}); !errors.Is(err, ErrUnsupported) {
+	if err := o.Open(context.Background(), filepath.Join(dir, "a.md"), "", []string{dir}); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("linux: %v", err)
 	}
 }

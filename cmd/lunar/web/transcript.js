@@ -360,19 +360,27 @@ export function toolInput(input) {
 
 export const looksLikeDiff = (text) => /^(diff --git |\*\*\* Begin Patch|@@ )|^--- .*\n\+\+\+ /m.test(text);
 
-// Only these may become links. Anything else, relative targets included, stays text.
+// Only these may become links. Anything else is a file or stays text.
 export function safeHref(url) {
   return /^(https?:\/\/|mailto:)[^\s]+$/i.test(url) ? url : null;
 }
 
-const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|(!?)\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*(?:<(\/(?!\/)[^<>\n]*)>|<?([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)>?)(?:\s+"[^"]*")?\s*\)|\*\*([\s\S]+?)\*\*|(?<![\w*])\*([^\s*](?:[^*]*[^\s*])?)\*(?![\w*])|\bhttps?:\/\/[^\s<>()\[\]"'`]*[^\s<>()\[\]"'`.,;:!?*]/g;
+const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|(!?)\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*(?:<([^<>\n]*)>|<?([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)>?)(?:\s+"[^"]*")?\s*\)|\*\*([\s\S]+?)\*\*|(?<![\w*])\*([^\s*](?:[^*]*[^\s*])?)\*(?![\w*])|\bhttps?:\/\/[^\s<>()\[\]"'`]*[^\s<>()\[\]"'`.,;:!?*]/g;
 
 // The label of a button, which can hold no link of its own.
 const unlinked = (nodes) => nodes.flatMap((node) => !node.children ? node
   : node.href || node.target ? unlinked(node.children) : { ...node, children: unlinked(node.children) });
 
-// Inline nodes: plain strings and { type, ... }. A link to an absolute local path
-// is a file, with its target as written; the server decides what it opens.
+// Whether a link's target is a local path, absolute or relative: neither empty, nor
+// another host, an anchor, a query or a URL with a scheme. The line it may end in
+// goes first, as main.go:12 would otherwise have the scheme "main.go:".
+function isPath(target) {
+  const path = target.trim().replace(/(?::\d+(?::\d+)?|#L\d+(?:C\d+)?)$/, "");
+  return path !== "" && !/^(\/\/|[#?]|[a-z][a-z\d+.-]*:)/i.test(path);
+}
+
+// Inline nodes: plain strings and { type, ... }. A link to a local path is a file,
+// with its target as written; the server decides what it opens.
 export function inline(text) {
   const out = [];
   let end = 0;
@@ -384,7 +392,7 @@ export function inline(text) {
       const target = m[5] ?? m[6]; // in angle brackets, where a path may have spaces, or not
       if (m[3]) out.push(`[image: ${m[4] || "no description"}]`);
       else if (safeHref(target)) out.push({ type: "link", href: target, children: inline(m[4]) });
-      else if (/^\/(?!\/)/.test(target) && m[4].trim()) out.push({ type: "file", target, children: unlinked(inline(m[4])) });
+      else if (isPath(target) && m[4].trim()) out.push({ type: "file", target, children: unlinked(inline(m[4])) });
       else out.push(m[0]);
     } else if (m[7] !== undefined) out.push({ type: "strong", children: inline(m[7]) });
     else if (m[8] !== undefined) out.push({ type: "em", children: inline(m[8]) });

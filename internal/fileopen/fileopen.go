@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	ErrInvalid     = errors.New("not an absolute file path")
+	ErrInvalid     = errors.New("not a file path, or a relative one with no folder to start from")
 	ErrNotAllowed  = errors.New("file is outside the allowed folders")
 	ErrNotFound    = errors.New("file does not exist")
 	ErrUnsupported = errors.New("opening files is not supported on this system")
@@ -68,13 +68,14 @@ func run(ctx context.Context, args ...string) error {
 }
 
 // Open opens the file that target, the path of a link, names within one of
-// roots. A line number in target is ignored.
-func (o *Opener) Open(ctx context.Context, target string, roots []string) error {
+// roots. A relative target starts from base, an absolute path, and is invalid
+// without one. A line number in target is ignored.
+func (o *Opener) Open(ctx context.Context, target, base string, roots []string) error {
 	// Elsewhere `open` can be another program.
 	if o.OS != "darwin" {
 		return ErrUnsupported
 	}
-	path, err := resolve(target)
+	path, err := resolve(target, base)
 	if err != nil {
 		return err
 	}
@@ -91,12 +92,17 @@ func (o *Opener) Open(ctx context.Context, target string, roots []string) error 
 }
 
 // resolve returns the path, free of symlinks, of the first reading of target
-// that exists.
-func resolve(target string) (string, error) {
-	if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") || !valid(target) {
+// that exists. A relative target never starts from the process's own directory.
+func resolve(target, base string) (string, error) {
+	relative := !strings.HasPrefix(target, "/")
+	if target == "" || strings.HasPrefix(target, "//") || !valid(target) || relative && !filepath.IsAbs(base) {
 		return "", ErrInvalid
 	}
 	for _, candidate := range candidates(target) {
+		if relative {
+			// Not filepath.Join, which drops "x/.." even where x is a symlink.
+			candidate = base + "/" + candidate
+		}
 		path, err := filepath.EvalSymlinks(candidate)
 		if err == nil {
 			return path, nil

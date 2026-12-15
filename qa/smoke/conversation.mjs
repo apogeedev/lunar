@@ -1,7 +1,7 @@
 // Live sidebar, transcript and read-only view: bin/lunar, a temporary data root,
 // real tmux sessions seeded with scripted events, and a real browser.
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -158,16 +158,18 @@ try {
   writeFileSync(join(data, "my repo", "README.md"), "# Read me\n");
   writeFileSync(join(data, "run.command"), "#!/bin/sh\n");
   writeFileSync(join(outside, "secret.md"), "secret\n");
+  writeFileSync(join(data, "Board.md"), "# Board\n"); // the run's folder is the data root
+  symlinkSync(join(outside, "secret.md"), join(data, "out.md"));
   const readme = join(data, "my repo", "README.md");
   const mac = process.platform === "darwin";
   const toast = page.locator("#toast");
   const sentOpens = [];
   page.on("request", (r) => { if (r.url().endsWith("/api/files/open")) sentOpens.push(r.postDataJSON()); });
   seed("append", one, [["message", { id: "files", partial: true, delta:
-    `Files: [the readme](<${readme}:12>), [the script](${data}/run.command), [the secret](${outside}/secret.md), [nothing](${data}/none.md) and [relative](a.md).` }]]);
+    `Files: [the readme](<${readme}:12>), [the script](${data}/run.command), [the secret](${outside}/secret.md), [nothing](${data}/none.md), [View board](./Board.md), [the way out](out.md) and [an anchor](#a).` }]]);
   const file = (name, within = view) => within.getByRole("button", { name, exact: true });
   await file("the readme").waitFor();
-  check("a file link shows only its label", (await view.locator(".message").filter({ hasText: "Files:" }).textContent()).includes("Files: the readme, the script, the secret, nothing and [relative](a.md)."));
+  check("a file link shows only its label", (await view.locator(".message").filter({ hasText: "Files:" }).textContent()).includes("Files: the readme, the script, the secret, nothing, View board, the way out and [an anchor](#a)."));
   check("and its whole target on hover", (await file("the readme").getAttribute("title")) === `${readme}:12`);
   await file("the readme").focus();
   seed("append", one, [["message", { id: "files", delta: " Still [writing](/x).", partial: true }]]);
@@ -183,6 +185,15 @@ try {
     await file("nothing").click();
     check("a missing file has a message of its own", await until(async () => (await toast.textContent()).includes("doesn’t exist")));
     check("neither opens anything", openArgs().length === 3, openArgs().join("|"));
+    const address = page.url();
+    await file("View board").click();
+    check("a relative link opens from the run's folder", await until(() => openArgs().length > 3) && openArgs().slice(3).join("|") === join(data, "Board.md"), openArgs().join("|"));
+    check("the page sends it as written", JSON.stringify(sentOpens.at(-1)) === JSON.stringify({ target: "./Board.md", run: one }), JSON.stringify(sentOpens.at(-1)));
+    check("and stays at its address", page.url() === address, page.url());
+    const refused = page.waitForResponse((r) => r.url().endsWith("/api/files/open"));
+    await file("the way out").click();
+    check("a relative link that leads outside is refused", (await refused).status() === 403 && await until(async () => (await toast.textContent()).includes("only opens files in")));
+    check("and opens nothing", openArgs().length === 4, openArgs().join("|"));
   } else {
     console.log("  skip opening files: macOS only");
     await page.keyboard.press("Enter");
@@ -190,10 +201,12 @@ try {
     check("and runs nothing", openArgs().length === 0, openArgs().join("|"));
   }
   // A card's text comes from no run; the folder is registered.
-  const linked = (await api("/api/cards", { project, prompt: `Linked card\n\nSee [the readme](<${readme}>).` })).id;
+  const linked = (await api("/api/cards", { project, prompt: `Linked card\n\nSee [the readme](<${readme}>) and [the board](./Board.md).` })).id;
   const openedBefore = openArgs().length;
   await page.evaluate(() => { location.hash = ""; });
   await page.locator(`.card-open[data-id="${linked}"]`).click({ timeout: 15000 });
+  await file("the readme", dialog).waitFor();
+  check("a relative link in a card's description stays text", (await dialog.locator(".markdown").first().textContent()).includes("See the readme and [the board](./Board.md).") && (await file("the board", dialog).count()) === 0);
   await file("the readme", dialog).click();
   if (mac) check("a link in a card's description opens too", await until(() => openArgs().length > openedBefore) && openArgs().at(-1) === readme && !("run" in sentOpens.at(-1)), openArgs().join("|"));
   else check("a link in a card's description says so too", await until(async () => (await dialog.locator(".toast").textContent()).includes("not supported")));

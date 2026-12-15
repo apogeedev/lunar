@@ -354,13 +354,15 @@ async function openLinked(target, run) {
 }
 
 function inlineNodes(nodes, run) {
-  return nodes.map((node) => {
+  return nodes.flatMap((node) => {
     if (typeof node === "string") return node;
     if (node.type === "code") return el("code", {}, node.text);
     if (node.type === "link") {
       return el("a", { href: node.href, target: "_blank", rel: "noopener noreferrer" }, ...inlineNodes(node.children, run));
     }
     if (node.type === "file") {
+      // Without a run, a relative path has no folder to start from.
+      if (!run && !node.target.startsWith("/")) return ["[", ...inlineNodes(node.children, run), `](${node.target})`];
       const button = el("button", { type: "button", class: "file-link", title: node.target }, ...inlineNodes(node.children, run));
       button.addEventListener("click", () => openLinked(node.target, run));
       return button;
@@ -388,7 +390,8 @@ function blockNodes(nodes, run) {
   });
 }
 
-// `run` is the ID of the run the text is from, if any: its files may be opened.
+// `run` is the ID of the run the text is from, if any: its files may be opened, and
+// relative links start from its folder.
 export const rich = (text, run) => el("div", { class: "markdown" }, ...blockNodes(markdown(text), run));
 const code = (text) => el("pre", { tabindex: "0" }, el("code", {}, text));
 const diff = (lines) => el("pre", { class: "diff", tabindex: "0" },

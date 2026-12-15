@@ -11,7 +11,8 @@ import (
 
 // registerFiles opens the local files that Markdown links to, for the app page
 // only. The page names the link's target and the run it is from, if any, never a
-// folder: the run's own and the registered ones are allowed.
+// folder: the run's own and the registered ones are allowed, and a relative target
+// starts from the run's own.
 func registerFiles(mux *http.ServeMux, app appSession, store *board.Store, agents *runs.Manager, opener *fileopen.Opener) {
 	mux.HandleFunc("POST /api/files/open", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -22,6 +23,7 @@ func registerFiles(mux *http.ServeMux, app appSession, store *board.Store, agent
 			writeError(w, board.ErrInvalid)
 			return
 		}
+		var base string
 		var roots []string
 		if in.Run != "" {
 			run, err := agents.Run(r.Context(), in.Run)
@@ -29,7 +31,8 @@ func registerFiles(mux *http.ServeMux, app appSession, store *board.Store, agent
 				writeError(w, err)
 				return
 			}
-			roots = append(roots, run.Cwd)
+			base = run.Cwd
+			roots = append(roots, base)
 		}
 		settings, err := store.Settings(r.Context())
 		if err != nil {
@@ -41,7 +44,7 @@ func registerFiles(mux *http.ServeMux, app appSession, store *board.Store, agent
 				roots = append(roots, folder.Path)
 			}
 		}
-		if err := opener.Open(r.Context(), in.Target, roots); err != nil {
+		if err := opener.Open(r.Context(), in.Target, base, roots); err != nil {
 			writeError(w, err)
 			return
 		}
