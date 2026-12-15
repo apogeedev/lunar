@@ -153,6 +153,19 @@ export function unconfirmed(runtime, request, resolved) {
   return Boolean(resolved.answers) || (resolved.outcome ?? "answered") === "answered";
 }
 
+const isApproval = (runtime, request) => runtime === "codex" && request.type === "permission";
+
+const APPROVAL_OUTCOMES = { allowed: "accepted", denied: "rejected" };
+
+// What to list as the choices of a permission, selection or plan request: those
+// offered or, as `given`, the one that was taken. Once a Codex approval is
+// resolved only Lunar's own choice is known, in Codex's words, if even that.
+export function recapChoices(runtime, request, resolved) {
+  if (!resolved || !isApproval(runtime, request)) return { offered: request.options ?? null, given: null };
+  const label = !resolved.error && Object.hasOwn(APPROVAL_OUTCOMES, resolved.outcome) ? resolved.answers?.[0]?.selected?.[0] : null;
+  return { offered: null, given: label || null };
+}
+
 // The heading of a request that has been resolved.
 export function resolvedHeading(runtime, request, resolved) {
   const heading = HEADINGS[request.type] ?? HEADINGS.selection;
@@ -161,5 +174,6 @@ export function resolvedHeading(runtime, request, resolved) {
   if (confirmedAnswers(runtime, request, resolved)) return "Answered question";
   if (request.type === "plan" && resolved.outcome === "approved") return "Plan approved";
   if (request.type === "plan" && resolved.outcome === "declined") return "Plan declined";
+  if (isApproval(runtime, request) && Object.hasOwn(APPROVAL_OUTCOMES, resolved.outcome)) return `${heading} · ${APPROVAL_OUTCOMES[resolved.outcome]}`;
   return `${heading} · ${OUTCOMES[resolved.outcome] ?? resolved.outcome ?? "closed"}`;
 }

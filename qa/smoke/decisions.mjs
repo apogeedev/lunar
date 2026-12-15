@@ -491,7 +491,13 @@ journey: try {
     check("the adapter takes the original label for this run and request", addressed(sentPost, approving, approvalId) &&
       JSON.stringify(sentPost.body) === JSON.stringify({ answers: [{ selected: [labels[key]] }] }), JSON.stringify(sentPost));
     check("the TUI records it once", await until(() => JSON.stringify(approving.results()) === JSON.stringify([{ result: labels[key] }])), JSON.stringify(approving.results()));
-    check("the recap keeps its wording", await shows(view.getByText("Tool permission · closed")) && await gone(form));
+    const recap = view.locator(".request:not(.pending)").filter({ hasText: `Tool permission · ${key === "no" ? "rejected" : "accepted"}` });
+    const recorded = async () => await shows(recap) && await gone(form) && (await recap.locator("li").count()) === 0 &&
+      JSON.stringify(await recap.locator("button").evaluateAll((all) => all.map((n) => [n.textContent, n.type, n.disabled]))) === JSON.stringify([[labels[key], "button", true]]);
+    check("the recap says how it went, with only the choice made", await recorded(), await view.locator(".request").allInnerTexts().then(String));
+    if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), `approval-recap-${key}.png`) });
+    await page.reload();
+    check("and still does after reload", await recorded());
     seed("end", approving.id);
   }
 

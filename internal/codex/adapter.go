@@ -51,18 +51,10 @@ type Adapter struct {
 	places map[string]state
 	// left are the dialogs of each run that were seen to leave.
 	left map[string]map[string]bool
-	// presses are the last approval that Respond confirmed for each run.
+	// presses are the last answer to an approval that Respond sent for each run.
 	presses map[string]press
 
 	now func() time.Time
-}
-
-// press is when the dialog of a request was answered, in Unix milliseconds, and
-// how: "allowed" or "denied".
-type press struct {
-	id      string
-	at      int64
-	outcome string
 }
 
 var (
@@ -489,7 +481,8 @@ func fingerprint(sc screen) string {
 	return fmt.Sprintf("%x", sum[:12])
 }
 
-// dismiss resolves a dialog that is no longer on screen.
+// dismiss resolves a dialog that is no longer on screen, of which nothing more
+// is known yet.
 func (r *recorder) dismiss() {
 	if r.state.Dialog == "" {
 		return
@@ -849,7 +842,7 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 		return fmt.Errorf("no such choice: %w", runs.ErrNotSent)
 	}
 	wrote := false
-	if _, err := a.highlight(ctx, term, sc, target, &wrote, same); err != nil {
+	if sc, err = a.highlight(ctx, term, sc, target, &wrote, same); err != nil {
 		return err
 	}
 	at, outcome := a.now().UnixMilli(), "allowed"
@@ -859,9 +852,13 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 	if err := term.Keys(ctx, "Enter"); err != nil {
 		return after(wrote, err)
 	}
+	if req.Type != "permission" {
+		return nil
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.presses[run.ID] = press{req.ID, at, outcome}
+	a.presses[run.ID] = press{ID: req.ID, At: at, Outcome: outcome, Label: req.Options[target].Label,
+		Dialog: req.Dialog, Heads: heads(sc), Height: len(sc.rows)}
 	return nil
 }
 

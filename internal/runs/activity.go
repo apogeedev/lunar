@@ -21,6 +21,10 @@ import (
 //	resolved    {id, outcome?, answers?: [{selected: [label], text}], error?}
 //	status      {state: "working"|"idle", stalled?, error?}
 //
+// The answers are those to the questions of a request, in order, or the one choice
+// that Lunar is known to have made in a permission. A permission that was answered,
+// with no proof yet of how, has the outcome "answered" and no answers.
+//
 // A request is outstanding until a resolved event names it, by its id or any
 // other linked to it through "replaces". "stalled" is only ever what the runtime
 // itself reported.

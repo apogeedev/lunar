@@ -890,6 +890,10 @@ func TestResultIsCheckedAgainstWhatWasSent(t *testing.T) {
 	} {
 		in := `{"id":"q","outcome":"answered","answers":` + answers + `}`
 		got := string(a.Check(sent, json.RawMessage(in)))
+		// One sent as an outcome alone names no choice to compare.
+		if got := string(a.Check(launch.Answer{Outcome: "allow"}, json.RawMessage(in))); got != in {
+			t.Errorf("%s, sent as an outcome: %s", answers, got)
+		}
 		if same != (got == in) || !same && (!strings.Contains(got, `"error"`) || strings.Contains(got, "answers\":")) {
 			t.Errorf("%s: %s", answers, got)
 		}
@@ -1201,6 +1205,8 @@ type following struct {
 	cursor string
 	// clock is the adapter's, in Unix milliseconds. Each look takes 5s.
 	clock int64
+	// named is the choice that the last resolution of each request gives.
+	named map[string]string
 }
 
 // refuses fails unless Lunar presses nothing for req on these screens.
@@ -1247,7 +1253,7 @@ func follow(t *testing.T, more ...string) *following {
 	home := t.TempDir()
 	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
 	path := rollout(t, home, "s", "/work/repo", "x-1", time.Now().Add(time.Second), more...)
-	f := &following{t: t, a: New(Options{Home: home, Timeout: 50 * time.Millisecond}), run: run, path: path, clock: scriptStart + 100}
+	f := &following{t: t, a: New(Options{Home: home, Timeout: 50 * time.Millisecond}), run: run, path: path, clock: scriptStart + 100, named: map[string]string{}}
 	f.a.now = func() time.Time { return time.UnixMilli(f.clock) }
 	return f
 }
@@ -1271,9 +1277,18 @@ func (f *following) see(frame string, lines ...string) (id string, published []r
 			}
 			published = append(published, req)
 		case runs.EventResolved:
-			var got struct{ ID, Outcome string }
+			var got struct {
+				ID, Outcome string
+				Answers     []launch.Reply
+			}
 			if err := json.Unmarshal(r.Payload, &got); err != nil {
 				f.t.Fatal(err)
+			}
+			f.named[got.ID] = ""
+			if len(got.Answers) == 1 && len(got.Answers[0].Selected) == 1 && got.Answers[0].Text == "" {
+				f.named[got.ID] = got.Answers[0].Selected[0]
+			} else if got.Answers != nil {
+				f.t.Fatalf("resolved with %s", r.Payload)
 			}
 			resolved = append(resolved, got.ID+" "+got.Outcome)
 		}
@@ -1463,8 +1478,10 @@ func TestScriptAsksAgainWhileTheFirstRuns(t *testing.T) {
 		f.see(next)
 		f.answer(published[0], next, "allow")
 		ranToo := at(scriptStart, f.clock-4400, ranCommand("completed", "touch /x"))
-		f.see(said(composerFrame(placeholder), approved, approved))
-		if _, _, resolved := f.see(said(composerFrame(placeholder), approved, approved), ran, ranToo); !slices.Equal(resolved, []string{first.ID + " allowed", id + " allowed"}) {
+		if _, _, resolved := f.see(said(composerFrame(placeholder), approved, approved)); !slices.Equal(resolved, []string{id + " allowed"}) {
+			t.Fatal(name, resolved)
+		}
+		if _, _, resolved := f.see(said(composerFrame(placeholder), approved, approved), ran, ranToo); !slices.Equal(resolved, []string{first.ID + " allowed"}) {
 			t.Fatal(name, resolved)
 		}
 	}
@@ -1522,10 +1539,10 @@ func TestScriptScreenThatTellsNothing(t *testing.T) {
 		want string
 	}{
 		"the next one tells": {said(idle, approved), "allowed"},
-		"two were answered":  {said(idle, approved, approved), ""},
+		"two were answered":  {said(idle, approved, approved), "allowed"},
 		// Older rows came back, and stay.
 		"below older rows":       {"› Older\n\n• Done\n\n" + said(idle, approved), "allowed"},
-		"two answers below them": {"› Older\n\n• Done\n\n" + said(idle, approved, approved), ""},
+		"two answers below them": {"› Older\n\n• Done\n\n" + said(idle, approved, approved), "allowed"},
 		"none tells":             {idle, ""},
 	} {
 		f := follow(t, scriptCall)
@@ -1540,7 +1557,7 @@ func TestScriptScreenThatTellsNothing(t *testing.T) {
 			_, _, resolved := f.see(frame, lines...)
 			got = append(got, resolved...)
 		}
-		want := []string{req.ID + " closed"}
+		want := []string{req.ID + " answered"}
 		if c.want != "" {
 			want = append(want, req.ID+" "+c.want)
 		}
@@ -1677,10 +1694,8 @@ func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
 		"a longer command":     {"allow", ranCommand("completed", "touch /x /y"), ""},
 		"a patch":              {"allow", ranInScript("completed", `{"/x":{"type":"add"}}`), ""},
 	} {
-		frame, left := scriptFrame(0), said(composerFrame(placeholder), approved)
-		if c.answer == "deny" {
-			left = said(composerFrame(placeholder), canceled)
-		}
+		// Codex does not say how the dialog was answered, only that nothing else was.
+		frame, left := scriptFrame(0), turn+composerFrame(placeholder)
 		// Answered by Lunar, while it is on screen. The next look tells that no
 		// other was answered by then.
 		f := follow(t, scriptCall)
@@ -1701,7 +1716,7 @@ func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
 		req = f.asked(frame)
 		f.answer(req, frame, c.answer)
 		line := f.waited(c.line)
-		if _, _, resolved := f.see(left); !slices.Equal(resolved, []string{req.ID + " closed"}) {
+		if _, _, resolved := f.see(left); !slices.Equal(resolved, []string{req.ID + " answered"}) {
 			t.Errorf("%s: left as %v", name, resolved)
 		}
 		if _, _, resolved := f.see(left, line); !slices.Equal(resolved, want) {
@@ -1713,7 +1728,7 @@ func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
 		f.answer(req, frame, c.answer)
 		_, _, resolved = f.see(left, scriptOutput, f.waited(c.line))
 		_, _, more = f.see(left)
-		if resolved = append(resolved, more...); !slices.Equal(resolved, []string{req.ID + " closed"}) {
+		if resolved = append(resolved, more...); !slices.Equal(resolved, []string{req.ID + " answered"}) {
 			t.Errorf("%s: after its script, resolved %v", name, resolved)
 		}
 	}
@@ -1808,8 +1823,8 @@ func TestScriptRunsTheSameElsewhere(t *testing.T) {
 		if err := f.a.Respond(context.Background(), f.run, p, raw, launch.Answer{Outcome: "allow"}); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
-		idle := said(composerFrame(placeholder), approved)
-		if _, _, resolved := f.see(idle, line); !slices.Equal(resolved, []string{req.ID + " closed"}) {
+		idle := turn + composerFrame(placeholder)
+		if _, _, resolved := f.see(idle, line); !slices.Equal(resolved, []string{req.ID + " answered"}) {
 			t.Errorf("%s: left as %v", name, resolved)
 		}
 		if _, _, resolved := f.see(idle, at(scriptStart, f.clock-5000, ran)); !slices.Equal(resolved, []string{req.ID + " allowed"}) {
@@ -1921,7 +1936,12 @@ func TestScriptUnseenTwinIsOverFirst(t *testing.T) {
 			}
 			see(after, slow)
 			see(after)
-			if !slices.Equal(got, []string{req.ID + " closed"}) {
+			// What Codex says first is of Lunar's answer; the commands add nothing.
+			want := " closed"
+			if byLunar {
+				want = " allowed"
+			}
+			if !slices.Equal(got, []string{req.ID + want}) {
 				t.Errorf("%s, early %v: resolved %v", name, early, got)
 			}
 		}
@@ -1955,10 +1975,10 @@ func TestScriptEarlierTwinBeginsAfterTheKey(t *testing.T) {
 		f.clock = scriptStart + 1500
 		var got []string
 		for _, lines := range append(c.looks, nil, []string{scriptOutput}, nil) {
-			_, _, resolved := f.see(said(composerFrame(placeholder), approved), lines...)
+			_, _, resolved := f.see(turn+composerFrame(placeholder), lines...)
 			got = append(got, resolved...)
 		}
-		want := []string{req.ID + " closed"}
+		want := []string{req.ID + " answered"}
 		if c.want != "" {
 			want = append(want, req.ID+" "+c.want)
 		}
@@ -1969,5 +1989,299 @@ func TestScriptEarlierTwinBeginsAfterTheKey(t *testing.T) {
 		if err := json.Unmarshal([]byte(f.cursor), &s); err != nil || len(s.Scripted) != 0 {
 			t.Errorf("%s: kept %+v, %v", name, s.Scripted, err)
 		}
+	}
+}
+
+const (
+	yesLabel   = "Yes, proceed"
+	againLabel = "Yes, and don't ask again for commands that start with `touch /x`"
+	noLabel    = "No, and tell Codex what to do differently"
+
+	directOutput = `{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"done"}}`
+	replied      = `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"m","content":[{"type":"Text","text":"Done"}]}}}`
+	nextCall     = `{"type":"response_item","payload":{"type":"function_call","name":"update_plan","call_id":"c9","arguments":"{}"}}`
+	complete     = `{"type":"event_msg","payload":{"type":"task_complete"}}`
+	aborted      = `{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}`
+	started2     = `{"type":"event_msg","payload":{"type":"task_started"}}`
+)
+
+// press has Lunar choose label in the dialog of req, which frame draws with the
+// cursor on a row, so long before the next look.
+func (f *following) press(req request, frame func(cursor int) string, label string, before int64) {
+	f.t.Helper()
+	target := slices.IndexFunc(req.Options, func(o choice) bool { return o.Label == label })
+	p := &pane{}
+	for i := range target + 1 {
+		p.frames = append(p.frames, frame(i))
+	}
+	raw, _ := json.Marshal(req)
+	at := f.clock
+	f.clock -= before
+	if err := f.a.Respond(context.Background(), f.run, p, raw, launch.Answer{Answers: []launch.Reply{{Selected: []string{label}}}}); err != nil {
+		f.t.Fatal(err)
+	}
+	f.clock = at
+}
+
+// restart replaces the adapter, which then knows only the cursor.
+func (f *following) restart() {
+	f.a = New(Options{Home: f.a.opts.Home, Timeout: 50 * time.Millisecond})
+	f.a.now = func() time.Time { return time.UnixMilli(f.clock) }
+}
+
+// asking are the two ways to the same dialog: a call of its own, and a script.
+var asking = map[string]struct {
+	call, output string
+	frame        func(cursor int) string
+}{
+	"direct": {escalate, directOutput, func(cursor int) string { return turn + approvalFrame(cursor) }},
+	"script": {scriptCall, scriptOutput, func(cursor int) string { return scriptFrame(cursor) }},
+}
+
+// How a dialog that Lunar answered went, by what each look after it finds.
+func TestAnswerIsTold(t *testing.T) {
+	type look struct {
+		frame string
+		lines []string
+	}
+	// The screen of neither says how the dialog was answered.
+	idle, elsewhere := turn+composerFrame(placeholder), composerFrame(placeholder)
+	const output = "output" // stands for that of the call
+	for name, c := range map[string]struct {
+		press string
+		looks []look
+		want  string // the outcomes, in order
+		named bool
+	}{
+		// The report: all is read in the look that first finds the dialog gone.
+		"output, then a message":    {yesLabel, []look{{idle, []string{output, replied}}}, "allowed", true},
+		"output, then a call":       {yesLabel, []look{{idle, []string{output, nextCall}}}, "allowed", true},
+		"output, then the end":      {yesLabel, []look{{idle, []string{output, complete}}}, "allowed", true},
+		"don't ask again":           {againLabel, []look{{idle, []string{output, complete}}}, "allowed", true},
+		"nothing above to compare":  {yesLabel, []look{{elsewhere, []string{output, replied}}}, "allowed", true},
+		"output alone":              {yesLabel, []look{{idle, []string{output}}, {idle, nil}}, "answered", false},
+		"the proof in a later look": {yesLabel, []look{{idle, nil}, {idle, []string{output}}, {idle, []string{replied}}}, "answered allowed", true},
+		"a message, no output":      {yesLabel, []look{{idle, []string{replied}}}, "answered", false},
+		"output, then stopped":      {yesLabel, []look{{idle, []string{output, aborted}}, {idle, []string{started2, replied, complete}}}, "answered", false},
+		"receipt":                   {yesLabel, []look{{said(idle, approved), nil}, {idle, []string{output, complete}}}, "allowed", true},
+		"receipt after the end":     {yesLabel, []look{{elsewhere, []string{output, aborted}}, {said(idle, approved), nil}}, "answered allowed", true},
+		"receipt of a later turn":   {yesLabel, []look{{idle, []string{aborted}}, {said(idle + "\n› More\n\n" + approved + "\n\n" + idle), nil}}, "answered", false},
+		"receipt of a denial":       {yesLabel, []look{{said(idle, canceled), []string{aborted}}}, "denied", false},
+		"denied":                    {noLabel, []look{{idle, []string{output, aborted}}}, "denied", true},
+		"denied, no output":         {noLabel, []look{{idle, nil}, {idle, []string{aborted}}}, "answered denied", true},
+		"denied, by receipt":        {noLabel, []look{{said(idle, canceled), nil}, {said(idle, canceled), []string{aborted}}}, "denied", true},
+		"denied, but approved":      {noLabel, []look{{said(idle, approved), []string{output, complete}}}, "allowed", false},
+		"denied, but it went on":    {noLabel, []look{{idle, []string{output, replied}}, {idle, []string{aborted}}}, "answered", false},
+		"denied, and completed":     {noLabel, []look{{idle, []string{complete}}}, "answered", false},
+	} {
+		for kind, d := range asking {
+			for _, restarts := range []bool{false, true} {
+				f := follow(t, d.call)
+				req := f.asked(d.frame(0))
+				// This look stores the press, the dialog still on its way out.
+				f.press(req, d.frame, c.press, 500)
+				id, published, resolved := f.see(d.frame(0))
+				if id != req.ID || len(published)+len(resolved) != 0 {
+					t.Fatal(name, kind, id, published, resolved)
+				}
+				var got []string
+				for _, l := range c.looks {
+					if restarts {
+						f.restart()
+					}
+					var lines []string
+					for _, line := range l.lines {
+						if line == output {
+							line = d.output
+						}
+						lines = append(lines, line)
+					}
+					_, _, resolved := f.see(l.frame, lines...)
+					got = append(got, resolved...)
+				}
+				for i := range got {
+					got[i] = strings.TrimPrefix(got[i], req.ID+" ")
+				}
+				want := ""
+				if c.named {
+					want = c.press
+				}
+				if strings.Join(got, " ") != c.want || f.named[req.ID] != want {
+					t.Errorf("%s, %s, restarts %v: %q naming %q, want %q naming %q", name, kind, restarts, got, f.named[req.ID], c.want, want)
+				}
+			}
+		}
+	}
+}
+
+// The order of the report, with no look between the key and the dialog's leaving.
+func TestAnswerAndOutputInOneLook(t *testing.T) {
+	for kind, d := range asking {
+		f := follow(t, d.call)
+		req := f.asked(d.frame(0))
+		f.press(req, d.frame, yesLabel, 4500)
+		if _, _, resolved := f.see(composerFrame(placeholder), d.output, replied, complete); !slices.Equal(resolved, []string{req.ID + " allowed"}) || f.named[req.ID] != yesLabel {
+			t.Errorf("%s: resolved %v, naming %q", kind, resolved, f.named[req.ID])
+		}
+	}
+}
+
+// A stopped turn can be read with a screen that still shows the dialog. The next
+// one tells whether it has left.
+func TestDenialReadBeforeItsScreen(t *testing.T) {
+	for kind, d := range asking {
+		for next, want := range map[string]string{turn + composerFrame(placeholder): " denied", d.frame(0): ""} {
+			f := follow(t, d.call)
+			req := f.asked(d.frame(0))
+			f.press(req, d.frame, noLabel, 500)
+			if _, _, resolved := f.see(d.frame(0), aborted); !slices.Equal(resolved, []string{req.ID + " answered"}) {
+				t.Fatal(kind, resolved)
+			}
+			_, _, resolved := f.see(next)
+			if strings.Join(resolved, " ") != strings.TrimSuffix(req.ID+want, req.ID) || want != "" && f.named[req.ID] != noLabel {
+				t.Errorf("%s: then resolved %v, naming %q", kind, resolved, f.named[req.ID])
+			}
+		}
+	}
+}
+
+// A direct call's own result settles its dialog, whoever answered it.
+func TestDirectResultSettlesItsDialog(t *testing.T) {
+	ran := func(status string) string {
+		return strings.Replace(ranCommand(status, "touch /x"), `"exec-1"`, `"c1"`, 1)
+	}
+	frame := asking["direct"].frame
+	for name, c := range map[string]struct{ press, line, want, named string }{
+		"in tmux":              {"", ran("completed"), "allowed", ""},
+		"in tmux, denied":      {"", ran("declined"), "denied", ""},
+		"in tmux, no result":   {"", aborted, "closed", ""},
+		"in tmux, output only": {"", directOutput, "closed", ""},
+		"yes":                  {yesLabel, ran("completed"), "allowed", yesLabel},
+		"yes, and it failed":   {yesLabel, ran("failed"), "allowed", yesLabel},
+		"no":                   {noLabel, ran("declined"), "denied", noLabel},
+		"yes, yet declined":    {yesLabel, ran("declined"), "denied", ""},
+		"no, yet it ran":       {noLabel, ran("completed"), "allowed", ""},
+	} {
+		f := follow(t, escalate)
+		req := f.asked(frame(0))
+		if c.press != "" {
+			f.press(req, frame, c.press, 4500)
+		}
+		_, _, resolved := f.see(composerFrame(placeholder), c.line)
+		_, _, more := f.see(composerFrame(placeholder), directOutput, complete)
+		if resolved = append(resolved, more...); !slices.Equal(resolved, []string{req.ID + " " + c.want}) || f.named[req.ID] != c.named {
+			t.Errorf("%s: resolved %v, naming %q", name, resolved, f.named[req.ID])
+		}
+	}
+}
+
+// A dialog that stays after the key did not take it. How it is answered then, in
+// tmux, is not Lunar's choice.
+func TestAnswerNotTaken(t *testing.T) {
+	idle := turn + composerFrame(placeholder)
+	for kind, d := range asking {
+		for name, c := range map[string]struct {
+			press, frame string
+			lines        []string
+			want         string
+		}{
+			"approved":      {yesLabel, said(idle, approved), []string{d.output, replied}, "closed"},
+			"went on":       {yesLabel, idle, []string{d.output, replied}, "closed"},
+			"stopped":       {noLabel, idle, []string{aborted}, "closed"},
+			"then approved": {noLabel, said(idle, approved), []string{d.output, complete}, "closed"},
+		} {
+			for _, restarts := range []bool{false, true} {
+				f := follow(t, d.call)
+				req := f.asked(d.frame(0))
+				f.press(req, d.frame, c.press, grace+1)
+				if id, _, resolved := f.see(d.frame(0)); id != req.ID || len(resolved) != 0 {
+					t.Fatal(kind, name, id, resolved)
+				}
+				if restarts {
+					f.restart()
+				}
+				_, _, resolved := f.see(c.frame, c.lines...)
+				if !slices.Equal(resolved, []string{req.ID + " " + c.want}) || f.named[req.ID] != "" {
+					t.Errorf("%s, %s: resolved %v, naming %q", kind, name, resolved, f.named[req.ID])
+				}
+			}
+		}
+	}
+	// What ran still shows that it was approved.
+	f := follow(t, scriptCall)
+	req := f.asked(scriptFrame(0))
+	f.press(req, asking["script"].frame, yesLabel, grace+1)
+	f.see(scriptFrame(0))
+	ran := f.waited(ranCommand("completed", "touch /x"))
+	f.see(said(idle, approved), ran)
+	if _, _, resolved := f.see(said(idle, approved)); !slices.Equal(resolved, []string{req.ID + " allowed"}) || f.named[req.ID] != "" {
+		t.Errorf("resolved %v, naming %q", resolved, f.named[req.ID])
+	}
+}
+
+// A press on one of two identical prompts of a script is never the other's.
+func TestAnswerIsNotItsTwins(t *testing.T) {
+	frame := asking["script"].frame
+	idle := composerFrame(placeholder)
+	f := follow(t, scriptCall)
+	first := f.asked(frame(0))
+	f.press(first, frame, againLabel, 500)
+	second, published, resolved := f.see(said(frame(0), approved))
+	if len(published) != 1 || second == first.ID || !slices.Equal(resolved, []string{first.ID + " allowed"}) || f.named[first.ID] != againLabel {
+		t.Fatal(second, published, resolved, f.named)
+	}
+	// The second is answered in tmux.
+	_, _, resolved = f.see(said(idle, approved, approved), scriptOutput, complete)
+	if !slices.Equal(resolved, []string{second + " closed"}) || f.named[second] != "" {
+		t.Fatal(resolved, f.named)
+	}
+	// Or by Lunar with No, which says nothing more of the first.
+	f = follow(t, scriptCall)
+	first = f.asked(frame(0))
+	f.press(first, frame, yesLabel, 500)
+	_, published, _ = f.see(said(frame(0), approved))
+	f.press(published[0], func(cursor int) string { return said(frame(cursor), approved) }, noLabel, 500)
+	_, _, resolved = f.see(said(idle, approved, canceled), scriptOutput, aborted)
+	if !slices.Equal(resolved, []string{published[0].ID + " denied"}) || f.named[published[0].ID] != noLabel || f.named[first.ID] != yesLabel {
+		t.Fatal(resolved, f.named)
+	}
+}
+
+// A cursor of before Lunar's answers were kept still loads, and what it has of one
+// to a script counts as it did.
+func TestAnswerInAnOlderCursor(t *testing.T) {
+	f := follow(t, scriptCall)
+	req := f.asked(scriptFrame(0))
+	f.press(req, asking["script"].frame, yesLabel, 500)
+	f.see(scriptFrame(0))
+	var old map[string]any
+	if err := json.Unmarshal([]byte(f.cursor), &old); err != nil || old["presses"] == nil {
+		t.Fatal(f.cursor, err)
+	}
+	delete(old, "presses")
+	raw, _ := json.Marshal(old)
+	f.cursor = string(raw)
+	f.restart()
+	idle := turn + composerFrame(placeholder)
+	if _, _, resolved := f.see(idle, f.waited(ranCommand("completed", "touch /x"))); !slices.Equal(resolved, []string{req.ID + " closed"}) {
+		t.Fatal(resolved)
+	}
+	if _, _, resolved := f.see(idle); !slices.Equal(resolved, []string{req.ID + " allowed"}) || f.named[req.ID] != "" {
+		t.Fatal(resolved, f.named)
+	}
+}
+
+// A selection is no approval: which row was chosen is not recorded.
+func TestSelectionIsStillClosed(t *testing.T) {
+	frame := func(cursor int) string {
+		rows := []string{"  1. Yes", "  2. No"}
+		rows[cursor] = "›" + rows[cursor][1:]
+		return "  Go on?\n\n" + strings.Join(rows, "\n") + "\n\n  Press enter to confirm or esc to go back\n"
+	}
+	f := follow(t)
+	req := f.asked(frame(0))
+	f.press(req, frame, "No", 500)
+	if _, _, resolved := f.see(composerFrame(placeholder), aborted); !slices.Equal(resolved, []string{req.ID + " closed"}) || f.named[req.ID] != "" {
+		t.Fatal(resolved, f.named)
 	}
 }

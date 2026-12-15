@@ -406,6 +406,44 @@ code_mode = true
 		t.Fatal("a late answer was accepted")
 	}
 
+	// resolved lists the outcomes recorded for a request.
+	resolved := func(id string) string {
+		var got []string
+		for _, l := range strings.Split(s.events(), "\n") {
+			if _, after, ok := strings.Cut(l, fmt.Sprintf(`"id":%q,"outcome":"`, id)); ok {
+				got = append(got, strings.TrimSuffix(after, `"}`))
+			}
+		}
+		return strings.Join(got, ",")
+	}
+	// named is a resolution that gives the choice Lunar made.
+	named := func(outcome, id string) string {
+		label := map[string]string{"allowed": "Yes, proceed", "denied": "No, and tell Codex what to do differently"}[outcome]
+		return fmt.Sprintf(`{"answers":[{"selected":[%q]}],"id":%q,"outcome":%q}`, label, id, outcome)
+	}
+	// lastEnd is how the rollout says the last turn ended.
+	lastEnd := func() (last string) {
+		t.Helper()
+		files, err := filepath.Glob(filepath.Join(home, "sessions", "*", "*", "*", "*.jsonl"))
+		if err != nil || len(files) != 1 {
+			t.Fatal("rollouts ", files, err)
+		}
+		raw, err := os.ReadFile(files[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range strings.Split(string(raw), "\n") {
+			var e struct {
+				Payload struct {
+					Type string `json:"type"`
+				} `json:"payload"`
+			}
+			if json.Unmarshal([]byte(l), &e) == nil && (e.Payload.Type == "task_complete" || e.Payload.Type == "turn_aborted") {
+				last = e.Payload.Type
+			}
+		}
+		return last
+	}
 	for _, outcome := range []string{"allow", "deny"} {
 		s.send("ESCALATE")
 		pending := s.until("approval", func(v launch.View) bool { return v.Request != nil && v.Request.ID != asked.ID }).Request
@@ -416,6 +454,14 @@ code_mode = true
 			activity, _ := m.Activity(ctx, v.Run)
 			return v.Request == nil && activity.State == runs.ActivityIdle
 		})
+		if got, want := resolved(pending.ID), map[string]string{"allow": "allowed", "deny": "denied"}[outcome]; !strings.HasSuffix(got, want) ||
+			!strings.Contains(s.events(), named(want, pending.ID)) {
+			t.Fatalf("%s resolved %q in\n%s", outcome, got, s.events())
+		}
+		// The proof by a call's output rests on a denial ending the turn.
+		if last, want := lastEnd(), map[string]string{"allow": "task_complete", "deny": "turn_aborted"}[outcome]; last != want {
+			t.Fatalf("after %s the turn ended with %q", outcome, last)
+		}
 		asked = pending
 	}
 	got := s.events()
@@ -443,8 +489,8 @@ code_mode = true
 		if err := s.c.Respond(ctx, s.run.ID, pending.ID, launch.Answer{Outcome: outcome}); err != nil {
 			t.Fatal(outcome, " to a script: ", err)
 		}
-		resolved := fmt.Sprintf(`{"id":%q,"outcome":"%s"}`, pending.ID, map[string]string{"allow": "allowed", "deny": "denied"}[outcome])
-		s.until(outcome+" to a script", func(launch.View) bool { return strings.Contains(s.events(), resolved) })
+		want := named(map[string]string{"allow": "allowed", "deny": "denied"}[outcome], pending.ID)
+		s.until(outcome+" to a script", func(launch.View) bool { return strings.Contains(s.events(), want) })
 		asked = pending
 	}
 	s.idle("script")
@@ -484,21 +530,12 @@ code_mode = true
 		t.Fatal("allow the second: ", err)
 	}
 	s.until("second allowed", func(launch.View) bool {
-		return strings.Contains(s.events(), fmt.Sprintf(`{"id":%q,"outcome":"allowed"}`, waiting.ID))
+		return strings.Contains(s.events(), named("allowed", waiting.ID))
 	})
 	s.idle("overlap")
 
 	// Nothing but what Codex says of the first tells the second from it. The
 	// second is answered while the command of the first still runs.
-	resolved := func(id string) string {
-		var got []string
-		for _, l := range strings.Split(s.events(), "\n") {
-			if _, after, ok := strings.Cut(l, fmt.Sprintf(`{"id":%q,"outcome":"`, id)); ok {
-				got = append(got, strings.TrimSuffix(after, `"}`))
-			}
-		}
-		return strings.Join(got, ",")
-	}
 	ran := func() int { return strings.Count(s.events(), `"output":"twin\n"`) }
 	s.send("TWINS")
 	first := s.until("approval of a twin", func(v launch.View) bool { return v.Request != nil }).Request
@@ -516,17 +553,19 @@ code_mode = true
 	if err := s.c.Respond(ctx, s.run.ID, second.ID, launch.Answer{Outcome: "allow"}); err != nil {
 		t.Fatal("allow the other twin: ", err)
 	}
-	if got := resolved(first.ID); ran() != 0 || got != "closed" {
+	// Codex says that the first was approved before its command is over.
+	if got := resolved(first.ID); ran() != 0 || !strings.HasSuffix(got, "allowed") || !strings.Contains(s.events(), named("allowed", first.ID)) {
 		t.Fatalf("the first was over, %d ran, resolved %q", ran(), got)
 	}
 	s.idle("twins")
-	if a, b := resolved(first.ID), resolved(second.ID); ran() != 2 || a != "closed,allowed" || !strings.HasSuffix(b, "allowed") {
+	if a, b := resolved(first.ID), resolved(second.ID); ran() != 2 || !strings.HasSuffix(a, "allowed") || !strings.HasSuffix(b, "allowed") ||
+		strings.Count(a, "allowed") != 1 || strings.Count(b, "allowed") != 1 {
 		t.Fatalf("%d ran, resolved %q and %q", ran(), a, b)
 	}
 
 	// The second of two is approved in tmux without Lunar seeing it, and is over
-	// first. That says nothing of the first, whose command still runs. The screen
-	// does not tell when the second was answered, so neither is put down to it.
+	// first. What Codex says on screen settles the first, which Lunar answered, and
+	// neither command adds to that.
 	s.send("CROSSED")
 	first = s.until("approval of the slow one", func(v launch.View) bool { return v.Request != nil }).Request
 	unseen := "crossed A"
@@ -549,13 +588,13 @@ code_mode = true
 	s.until("the fast one over", func(launch.View) bool { return strings.Contains(s.events(), `"output":"fast-crossed\n"`) })
 	for range 5 {
 		s.until("a look", func(launch.View) bool { return true })
-		if got := resolved(first.ID); strings.Contains(got, "allowed") || strings.Contains(s.events(), `"output":"slow-crossed\n"`) {
-			t.Fatalf("the second settled the first, or both were over: %q\n%s", got, s.events())
+		if got := resolved(first.ID); strings.Count(got, "allowed") != 1 || strings.Contains(s.events(), `"output":"slow-crossed\n"`) {
+			t.Fatalf("the first not settled once, or both were over: %q\n%s", got, s.events())
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
 	s.idle("crossed")
-	if got := resolved(first.ID); got != "closed" {
+	if got := resolved(first.ID); strings.Count(got, "allowed") != 1 || !strings.Contains(s.events(), named("allowed", first.ID)) {
 		t.Fatalf("the slow one resolved %q\n%s", got, s.events())
 	}
 

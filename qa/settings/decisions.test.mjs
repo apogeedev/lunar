@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { answered, confirmedAnswers, decisions, deliveryState, emptyEntry, pendingHeading, questionSpec, reply, resolvedHeading } from "../../cmd/lunar/web/decision-model.js";
+import { answered, confirmedAnswers, decisions, deliveryState, emptyEntry, pendingHeading, questionSpec, recapChoices, reply, resolvedHeading } from "../../cmd/lunar/web/decision-model.js";
 
 const options = [{ label: "A" }, { label: "B" }, { label: "C" }];
 const entry = (more) => ({ ...emptyEntry(), ...more });
@@ -67,6 +67,26 @@ test("a pending Codex approval says what it is for, and its recap reads as befor
   assert.deepEqual(heading("Pick a speed", "selection"), ["Input required", "Pick a speed"]);
   assert.deepEqual(heading("Bash", "permission", "claude"), ["Tool permission", "Bash"]);
   assert.equal(resolvedHeading("codex", { type: "permission" }, { outcome: "closed" }), "Tool permission · closed");
+});
+
+test("a resolved Codex approval says how it went and shows only the choice made", () => {
+  const request = { type: "permission", options: [{ label: "Yes, proceed" }, { label: "Always" }, { label: "No" }] };
+  const answers = [{ selected: ["Yes, proceed"] }];
+  const recap = (resolved, runtime = "codex", asked = request) => [resolvedHeading(runtime, asked, resolved), recapChoices(runtime, asked, resolved)];
+  const none = { offered: null, given: null };
+  assert.deepEqual(recap({ outcome: "allowed", answers }), ["Tool permission · accepted", { offered: null, given: "Yes, proceed" }]);
+  assert.deepEqual(recap({ outcome: "denied", answers: [{ selected: ["No"] }] }), ["Tool permission · rejected", { offered: null, given: "No" }]);
+  assert.deepEqual(recap({ outcome: "allowed" }), ["Tool permission · accepted", none]);
+  assert.deepEqual(recap({ outcome: "denied" }), ["Tool permission · rejected", none]);
+  assert.deepEqual(recap({ outcome: "answered" }), ["Tool permission · answered", none]);
+  assert.deepEqual(recap({ outcome: "closed" }), ["Tool permission · closed", none]);
+  assert.deepEqual(recap({ error: "x", answers }), ["Tool permission · not confirmed", none]);
+  // All else keeps its wording and its list.
+  const all = { offered: request.options, given: null };
+  assert.deepEqual(recapChoices("codex", request, undefined), all);
+  assert.deepEqual(recap({ outcome: "allowed" }, "claude"), ["Tool permission · allowed", all]);
+  assert.deepEqual(recap({ outcome: "once" }, "opencode"), ["Tool permission · allowed once", all]);
+  assert.deepEqual(recap({ outcome: "closed" }, "codex", { ...request, type: "selection" }), ["Input required · closed", all]);
 });
 
 test("delivery and resolution never claim more than was confirmed", () => {

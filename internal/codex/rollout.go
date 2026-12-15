@@ -42,6 +42,7 @@ type payload struct {
 	ForkedBefore *int64 `json:"forked_from_ordinal_exclusive"`
 
 	// response_item
+	Role      string          `json:"role"`
 	CallID    string          `json:"call_id"`
 	Name      string          `json:"name"`
 	Arguments string          `json:"arguments"`
@@ -210,6 +211,9 @@ type shown struct {
 	// began. A later look tells: the screen was read before it.
 	Found string `json:"found,omitempty"`
 	Began int64  `json:"began,omitempty"`
+	// Told means that how it went is recorded already, so that its result only
+	// has to be kept from passing for another's.
+	Told bool `json:"told,omitempty"`
 }
 
 // undecidable is the decision on a dialog that was answered, nobody knows how.
@@ -302,6 +306,52 @@ func anchored(heads []string) bool {
 	return slices.ContainsFunc(heads, func(h string) bool { return receipt(h) == "" })
 }
 
+// press is an answer that Lunar gave to the dialog of an approval, kept until it
+// is known how that went.
+type press struct {
+	// ID is the request, and Call the tool call it is about, until its turn ends.
+	ID   string `json:"id"`
+	Call string `json:"call,omitempty"`
+	// At is when Enter was pressed, in Unix milliseconds, and Label the choice it
+	// was pressed on. Outcome is what that choice means, "allowed" or "denied", or
+	// "" once it turned out not to be what happened.
+	At      int64  `json:"at"`
+	Label   string `json:"label"`
+	Outcome string `json:"outcome,omitempty"`
+	// Dialog fingerprints the dialog, and Heads and Height are the heads and the
+	// number of rows of the screen it was answered on.
+	Dialog string   `json:"dialog"`
+	Heads  []string `json:"heads,omitempty"`
+	Height int      `json:"height,omitempty"`
+	// Void means that the dialog was still there too long after: the press was not
+	// taken, and says nothing of how the dialog went.
+	Void bool `json:"void,omitempty"`
+	// Left means that a later screen no longer showed the dialog, Over that the
+	// call has its output, and Aborted that its turn was stopped.
+	Left    bool `json:"left,omitempty"`
+	Over    bool `json:"over,omitempty"`
+	Aborted bool `json:"aborted,omitempty"`
+}
+
+// grace is how long after a press, in milliseconds, its dialog can still show.
+const grace = 1000
+
+// receipt is how Codex says on the screen sc that the dialog was answered, or ""
+// if it does not say. What it says below a later prompt is of another turn.
+func (p press) receipt(sc screen) string {
+	d := shown{Heads: p.Heads, Height: p.Height}
+	added, whole, _ := d.added(sc)
+	prompt := slices.IndexFunc(added, func(h string) bool { return strings.HasPrefix(h, cursorMark+" ") })
+	first := slices.IndexFunc(added, func(h string) bool { return receipt(h) != "" })
+	if prompt >= 0 && (!whole || prompt < first) {
+		return ""
+	}
+	if decided, _ := d.receipts(sc); decided != undecidable {
+		return decided
+	}
+	return ""
+}
+
 // traceable reports whether it can be told that the dialog on screen is still
 // this one, and not another just like it.
 func (d shown) traceable() bool { return anchored(d.Heads) }
@@ -345,6 +395,9 @@ type state struct {
 	// until their result says how they went or their script ends.
 	Script   bool    `json:"script,omitempty"`
 	Scripted []shown `json:"scripted,omitempty"`
+	// Presses are Lunar's answers to approvals, direct or a script's, oldest first,
+	// until it is known how they went or another turn starts.
+	Presses []press `json:"presses,omitempty"`
 	// Looked is when the last screen was observed, in Unix milliseconds.
 	Looked int64 `json:"looked,omitempty"`
 	// Closed counts the dialogs that have left, so that one coming back is a
@@ -433,7 +486,12 @@ func (r *recorder) read() error {
 func (r *recorder) response(p payload) {
 	s := r.state
 	switch p.Type {
+	case "message":
+		if p.Role == "assistant" {
+			r.goesOn()
+		}
 	case "function_call", "custom_tool_call":
+		r.goesOn()
 		s.Calls = append(s.Calls, opened(p, s.Cwd))
 		if p.Name == "request_user_input" {
 			var args struct {
@@ -457,6 +515,11 @@ func (r *recorder) response(p payload) {
 		r.add("tool_call", object{"id": p.CallID, "name": p.Name, "input": input})
 	case "function_call_output", "custom_tool_call_output":
 		s.Calls = slices.DeleteFunc(s.Calls, func(c call) bool { return c.ID == p.CallID })
+		for i := range s.Presses {
+			if s.Presses[i].Call == p.CallID {
+				s.Presses[i].Over = true
+			}
+		}
 		// The same command run later, by another call, says nothing of these.
 		s.Scripted = slices.DeleteFunc(s.Scripted, func(d shown) bool { return d.Call == p.CallID && d.Found == "" })
 		var output any
@@ -582,7 +645,8 @@ func (a *Adapter) Check(sent launch.Answer, resolved json.RawMessage) json.RawMe
 		ID      string         `json:"id"`
 		Answers []launch.Reply `json:"answers"`
 	}
-	if json.Unmarshal(resolved, &got) != nil || got.Answers == nil {
+	// An answer that names no choice leaves open which one was pressed for it.
+	if json.Unmarshal(resolved, &got) != nil || got.Answers == nil || sent.Answers == nil && sent.Outcome != "" {
 		return resolved
 	}
 	same := func(want, got launch.Reply) bool {
@@ -599,12 +663,20 @@ func (a *Adapter) Check(sent launch.Answer, resolved json.RawMessage) json.RawMe
 func (r *recorder) event(p payload) {
 	switch p.Type {
 	case "task_started":
+		// The dialogs of the turn before are gone, whatever the last screen showed.
+		for _, p := range slices.Clone(r.state.Presses) {
+			if p.Aborted {
+				r.prove(p.ID, p.Outcome)
+			}
+		}
+		r.state.Presses = nil
 		r.add(runs.EventStatus, object{"state": "working"})
 	case "task_complete", "turn_aborted":
 		// No call or dialog outlives its turn.
 		if r.state.Asking != nil {
 			r.answered(nil)
 		}
+		r.over(p.Type == "turn_aborted")
 		r.close("closed")
 		r.state.Calls, r.state.Shown, r.state.Answered, r.state.AnsweredCall = nil, nil, "", ""
 		r.state.Scripted = slices.DeleteFunc(r.state.Scripted, func(d shown) bool { return d.Found == "" })
@@ -637,6 +709,7 @@ func (r *recorder) item(i *item) {
 	case "UserMessage":
 		r.user(i)
 	case "AgentMessage":
+		r.goesOn()
 		r.add("message", object{"id": i.ID, "role": "assistant", "text": i.text()})
 	case "CommandExecution":
 		command := shellless(i.Command)
@@ -677,7 +750,7 @@ func (r *recorder) result(i *item, output string, failed bool) {
 			s.Answered, s.AnsweredCall = "", ""
 		}
 	} else if s.Answered != "" && about(s.AnsweredCall) {
-		r.add(runs.EventResolved, object{"id": s.Answered, "outcome": outcome})
+		r.add(runs.EventResolved, r.resolution(s.Answered, outcome))
 		s.Answered, s.AnsweredCall = "", ""
 	}
 }
@@ -723,13 +796,130 @@ func (r *recorder) settle(i *item, outcome string) bool {
 
 // resolve says how the script's dialog at this index went.
 func (r *recorder) resolve(at int, outcome string) {
-	id := r.state.Scripted[at].ID
+	id, told := r.state.Scripted[at].ID, r.state.Scripted[at].Told
 	r.state.Scripted = slices.Delete(r.state.Scripted, at, at+1)
-	if id == r.state.Dialog {
+	switch {
+	case told:
+	case id == r.state.Dialog:
 		r.close(outcome)
-	} else {
-		r.add(runs.EventResolved, object{"id": id, "outcome": outcome})
+	default:
+		r.add(runs.EventResolved, r.resolution(id, outcome))
 	}
+}
+
+// resolution is the payload that says how a dialog went. "closed" is for one of
+// which only that it left is known: if Lunar answered it, it says so, and proof
+// can still follow. The choice is named only where it is the one Lunar pressed
+// and what happened is what that choice means.
+func (r *recorder) resolution(id, outcome string) object {
+	s := r.state
+	at := slices.IndexFunc(s.Presses, func(p press) bool { return p.ID == id })
+	if at < 0 {
+		return object{"id": id, "outcome": outcome}
+	}
+	p := s.Presses[at]
+	if outcome == "closed" {
+		if !p.Void {
+			return object{"id": id, "outcome": "answered"}
+		}
+		return object{"id": id, "outcome": outcome}
+	}
+	s.Presses = slices.Delete(s.Presses, at, at+1)
+	if p.Void || p.Outcome != outcome {
+		return object{"id": id, "outcome": outcome}
+	}
+	return object{"id": id, "outcome": outcome, "answers": []launch.Reply{{Selected: []string{p.Label}}}}
+}
+
+// prove records how a dialog that Lunar answered went, once something other than
+// its result shows it. The event has a key of its own, which leaves those of the
+// line being read as they were.
+func (r *recorder) prove(id, outcome string) {
+	s := r.state
+	r.addAs("codex:"+s.Session+":proved:"+id, runs.EventResolved, r.resolution(id, outcome))
+	if id == s.Dialog {
+		r.leave()
+	}
+	if id == s.Answered {
+		s.Answered, s.AnsweredCall = "", ""
+	}
+	if d := s.asked(id); d != nil {
+		d.Told, d.Decided = true, outcome
+	}
+}
+
+// goesOn notes that the agent carried on with its turn. Denying an approval ends
+// the turn, so any whose call had its output by then was allowed.
+func (r *recorder) goesOn() {
+	for _, p := range slices.Clone(r.state.Presses) {
+		switch {
+		case !p.Over || p.Void:
+		case p.Outcome == "allowed":
+			r.prove(p.ID, p.Outcome)
+		default:
+			// A later end of the turn is not this denial's.
+			at := slices.IndexFunc(r.state.Presses, func(q press) bool { return q.ID == p.ID })
+			r.state.Presses[at].Outcome = ""
+		}
+	}
+}
+
+// over notes that the turn ended, and whether it was stopped, as by a denial. The
+// next screens can still tell how an answer went, but no later call or message.
+func (r *recorder) over(aborted bool) {
+	if !aborted {
+		r.goesOn()
+	}
+	for _, p := range slices.Clone(r.state.Presses) {
+		if aborted && p.Left && !p.Void && p.Outcome == "denied" {
+			r.prove(p.ID, p.Outcome)
+		}
+	}
+	for i := range r.state.Presses {
+		p := &r.state.Presses[i]
+		p.Call, p.Over = "", false
+		p.Aborted = aborted && !p.Void && p.Outcome == "denied"
+	}
+}
+
+// check notes what the screen says of the dialogs that Lunar answered. It comes
+// after the script's dialogs were told apart.
+func (r *recorder) check(sc screen, now int64) {
+	s := r.state
+	for _, id := range ids(s.Presses) {
+		p := &s.Presses[slices.IndexFunc(s.Presses, func(p press) bool { return p.ID == id })]
+		if p.Void {
+			continue
+		}
+		if decided := p.receipt(sc); decided != "" {
+			r.prove(id, decided)
+			continue
+		}
+		here := sc.kind == approvalScreen && fingerprint(sc) == p.Dialog
+		if id == s.Dialog {
+			here = here && !r.replaced
+		} else {
+			// Once it was seen to leave, this is another just like it.
+			here = here && !p.Left
+		}
+		switch {
+		case here:
+			p.Void = now > p.At+grace
+			p.Aborted = p.Aborted && !p.Void
+		case sc.kind != unknown:
+			p.Left = true
+			if p.Aborted {
+				r.prove(id, p.Outcome)
+			}
+		}
+	}
+}
+
+func ids(presses []press) (out []string) {
+	for _, p := range presses {
+		out = append(out, p.ID)
+	}
+	return out
 }
 
 // look notes what the screen says of the script's dialogs seen before. It comes
@@ -793,6 +983,7 @@ func (r *recorder) look(sc screen, now int64) {
 			at--
 		}
 	}
+	r.check(sc, now)
 }
 
 // asked returns the script's dialog with this ID, or nil.
@@ -812,14 +1003,20 @@ func (s *state) seen(now int64) {
 	}
 }
 
-// pressed notes that Lunar answered a script's dialog, and how. One that still
-// reads the same after that may be another, so it is seen no more.
+// pressed notes that Lunar answered the dialog last seen on screen, and how. A
+// script's that still reads the same after that may be another, so it is seen no
+// more.
 func (s *state) pressed(p press) {
 	for i := range s.Scripted {
-		if d := &s.Scripted[i]; d.ID == p.id && !d.Pressed {
-			d.Last, d.Pressed, d.Decided = p.at, true, p.outcome
+		if d := &s.Scripted[i]; d.ID == p.ID && !d.Pressed {
+			d.Last, d.Pressed, d.Decided = p.At, true, p.Outcome
 		}
 	}
+	if p.ID == "" || p.ID != s.Dialog || slices.ContainsFunc(s.Presses, func(q press) bool { return q.ID == p.ID && q.At == p.At }) {
+		return
+	}
+	p.Call = s.Bound
+	s.Presses = append(slices.DeleteFunc(s.Presses, func(q press) bool { return q.ID == p.ID }), p)
 }
 
 // close resolves the request of the dialog that was on screen.
@@ -828,7 +1025,13 @@ func (r *recorder) close(outcome string) {
 	if s.Dialog == "" {
 		return
 	}
-	r.add(runs.EventResolved, object{"id": s.Dialog, "outcome": outcome})
+	r.add(runs.EventResolved, r.resolution(s.Dialog, outcome))
+	r.leave()
+}
+
+// leave forgets the dialog that was on screen, its request being resolved.
+func (r *recorder) leave() {
+	s := r.state
 	s.Answered, s.AnsweredCall = s.Dialog, s.Bound
 	if s.Script {
 		// Scripted has it, if its result is still to come.

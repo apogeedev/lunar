@@ -3,7 +3,7 @@
 // All recorded text goes through textContent.
 import { decideTrust, loadCard, loadCardRun, loadEvents, loadInteraction, loadLatestRun, loadRuns } from "./adapter.js";
 import { composer } from "./composer.js";
-import { HEADINGS, confirmedAnswers, resolvedHeading, unconfirmed } from "./decision-model.js";
+import { HEADINGS, confirmedAnswers, recapChoices, resolvedHeading, unconfirmed } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
 import { ARROW, clickSequence, icon } from "./dom.js";
 import { UNSUPPORTED } from "./followup.js";
@@ -485,13 +485,15 @@ const planStatus = { approved: "Plan approved", declined: "Plan declined" };
 // The read-only record of a request: what was asked and what was confirmed.
 function requestBody({ request, resolved }, runtime, ended) {
   const out = [el("h3", {}, resolved ? resolvedHeading(runtime, request, resolved) : HEADINGS[request.type] ?? HEADINGS.selection)];
+  const { offered, given } = recapChoices(runtime, request, resolved);
   if (request.title) out.push(el("p", {}, request.title));
   if (request.command) out.push(code(String(request.command)));
   if (request.plan) out.push(rich(request.plan));
   else if (request.type === "plan") out.push(el("p", {}, "The plan text is unavailable."));
   if (request.questions) out.push(...answerRecap(request.questions, resolved && confirmedAnswers(runtime, request, resolved)));
-  else if (request.options) {
-    out.push(el("ul", {}, ...request.options.map((o) => {
+  else if (given) out.push(el("button", { type: "button", class: "given", disabled: "" }, given));
+  else if (offered) {
+    out.push(el("ul", {}, ...offered.map((o) => {
       const chosen = resolved && !resolved.error && [o.id, o.label].includes(resolved.outcome);
       return el("li", chosen ? { class: "chosen" } : {}, `${chosen ? "✓ " : ""}${o.label ?? o}`);
     })));

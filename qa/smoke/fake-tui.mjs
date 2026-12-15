@@ -171,8 +171,12 @@ function codexApproval(broader) {
   onKey = (key) => {
     if (key === "Enter") {
       log({ result: options[cursor] });
-      item({ type: "function_call_output", call_id: "call_a", output: cursor === options.length - 1 ? "rejected by user" : "ok" });
-      return done();
+      const denied = cursor === options.length - 1;
+      item({ type: "function_call_output", call_id: "call_a", output: denied ? "rejected by user" : "ok" });
+      if (!denied) return done();
+      // A denial ends the turn.
+      event({ type: "turn_aborted", reason: "interrupted" });
+      return composer();
     }
     cursor = move(cursor, key, options.length);
     show();
