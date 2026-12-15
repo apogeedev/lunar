@@ -816,10 +816,15 @@ async function placeProject(slug, before) {
     }
   }
   movingProject = false;
-  if (failed) showNotice(slug, PROJECT_MOVE_FAILED);
   const handle = laneElement(slug)?.querySelector(".reorder");
-  handle?.focus({ preventScroll: true });
-  if (!failed && handle) {
+  if (!handle) {
+    // The project was archived elsewhere, so there is no lane left to say so.
+    if (failed) announce(PROJECT_MOVE_FAILED, true);
+    return focusAdd();
+  }
+  handle.focus({ preventScroll: true });
+  if (failed) showNotice(slug, PROJECT_MOVE_FAILED);
+  else {
     const now = projectSlugs();
     const lane = current.lanes.find((l) => l.slug === slug);
     // The board shows the move, so only a screen reader needs to be told.

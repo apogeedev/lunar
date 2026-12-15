@@ -328,6 +328,25 @@ try {
   await page.keyboard.press("ArrowUp");
   check("trying again works", await until(async () => (await lanes()) === "Unassigned|Grove|Atlas|Dune|Beacon|Ember|Flint", 3000), await lanes());
 
+  step("Reorder a project archived in another tab");
+  await create("Hazel");
+  // Keeps the background refresh from removing the lane before the key is pressed.
+  const held = [];
+  await page.route("**/api/board", (route) => { held.push(route); });
+  await handle("Hazel").focus();
+  await api("/api/projects/hazel", undefined, "DELETE");
+  projectMoves.length = 0;
+  const refused = page.waitForResponse((r) => r.url().endsWith("/api/projects/hazel/move"));
+  await page.keyboard.press("ArrowUp");
+  check("the move is refused", (await refused).status() === 404 && projectMoves.join() === "hazel>flint", projectMoves.join());
+  await page.unroute("**/api/board");
+  for (const route of held) await route.continue();
+  check("the lane leaves and the order stays", await until(async () => (await lanes()) === "Unassigned|Grove|Atlas|Dune|Beacon|Ember|Flint", 3000), await lanes());
+  const toast = page.locator("#toast");
+  check("the page says the move failed", await until(async () => (await toast.textContent()) === "Couldn’t move project. Try again.", 3000) && await toast.evaluate((n) => n.classList.contains("failed") && !n.classList.contains("quiet")), await toast.textContent());
+  check("focus goes to +", await until(() => focused(add), 2000));
+  check("no lane shows a notice", (await page.locator(".band .notice:not(:empty)").count()) === 0);
+
   step("The order is kept");
   await page.reload();
   await lane("Atlas").waitFor();
