@@ -213,6 +213,146 @@ try {
   check("the removal was sent once", writes.join() === "DELETE", writes.join());
   await create("Atlas");
 
+  step("Reorder projects");
+  const handle = (name) => page.getByRole("button", { name: `Reorder project ${name}`, exact: true });
+  const disclosure = (name) => lane(name).locator(".disclosure");
+  const lines = () => page.locator(".insert-above, .insert-below").count();
+  const projectMoves = [];
+  page.on("request", (r) => { if (/\/api\/projects\/[^/]+\/move$/.test(r.url())) projectMoves.push(`${r.url().split("/").at(-2)}>${JSON.parse(r.postData()).before}`); });
+  // Starts dragging the handle and stops over the top or bottom edge of a node.
+  const dragOver = async (name, target, edge) => {
+    const from = await handle(name).boundingBox();
+    const box = await target.boundingBox();
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 300, edge === "top" ? box.y + 3 : box.y + box.height - 3, { steps: 8 });
+  };
+  // The lane a line is drawn on, and on which side.
+  const line = () => page.locator(".insert-above, .insert-below").evaluateAll((nodes) => nodes.map((n) => `${n.classList.contains("insert-above") ? "above" : "below"} ${n.getAttribute("aria-label")}`).join());
+  const settled = () => page.waitForTimeout(400);
+  for (const name of ["Dune", "Ember", "Flint", "Grove"]) await disclosure(name).click();
+  check("the lanes to reorder", (await lanes()) === "Unassigned|Atlas|Beacon|Dune|Ember|Flint|Grove", await lanes());
+  check("every project has a handle", (await page.locator(".reorder").count()) === 6 && await handle("Atlas").isVisible());
+  check("Unassigned has none", (await lane("Unassigned").locator(".reorder").count()) === 0 && (await lane("Unassigned").locator(".reorder-space").count()) === 1);
+  const nameLeft = (name) => disclosure(name).evaluate((n) => Math.round(n.getBoundingClientRect().left));
+  check("names stay aligned", (await nameLeft("Unassigned")) === (await nameLeft("Beacon")), `${await nameLeft("Unassigned")} vs ${await nameLeft("Beacon")}`);
+  check("the handle sits left of the name", (await handle("Beacon").boundingBox()).x < (await nameLeft("Beacon")));
+  check("with a grab cursor", (await handle("Beacon").evaluate((n) => getComputedStyle(n).cursor)) === "grab");
+  await create("A project name long enough to be cut short");
+  const longName = lane("A project name long enough to be cut short");
+  check("a long name is cut inside the column", await longName.locator(".disclosure span").evaluate((n) => n.scrollWidth > n.clientWidth && getComputedStyle(n).textOverflow === "ellipsis")
+    && (await longName.locator(".band h2").evaluate((n) => Math.round(n.getBoundingClientRect().width))) === 160);
+  await remove("A project name long enough to be cut short").click();
+  await longName.waitFor({ state: "detached" });
+  if (shots) await page.screenshot({ path: join(shots, "reorder-handles.png") });
+
+  await handle("Beacon").click();
+  await handle("Dune").click();
+  check("clicking a handle neither collapses nor expands", (await disclosure("Beacon").getAttribute("aria-expanded")) === "true" && (await disclosure("Dune").getAttribute("aria-expanded")) === "false");
+
+  const atlasCards = await lane("Atlas").locator(".card").count();
+  await dragOver("Atlas", lane("Grove"), "bottom");
+  check("dragging to the end shows one line below the last lane", (await line()) === "below Grove", await line());
+  await page.mouse.up();
+  check("the drop moves the project last", await until(async () => (await lanes()) === "Unassigned|Beacon|Dune|Ember|Flint|Grove|Atlas", 3000), await lanes());
+  check("with its cards", atlasCards > 0 && (await lane("Atlas").locator(".card").count()) === atlasCards, String(atlasCards));
+  check("no line is left", (await lines()) === 0);
+  check("focus is on its handle", await until(() => focused(handle("Atlas")), 2000));
+
+  await dragOver("Atlas", lane("Beacon"), "top");
+  check("dragging up shows a line above the lane", (await line()) === "above Beacon", await line());
+  if (shots) await page.screenshot({ path: join(shots, "reorder-drag.png") });
+  await page.mouse.up();
+  check("the drop moves it up", await until(async () => (await lanes()) === "Unassigned|Atlas|Beacon|Dune|Ember|Flint|Grove", 3000), await lanes());
+
+  await dragOver("Beacon", lane("Ember"), "bottom");
+  check("over a collapsed lane, the line marks the next one", (await line()) === "above Flint", await line());
+  await page.mouse.up();
+  check("the drop moves the project down", await until(async () => (await lanes()) === "Unassigned|Atlas|Dune|Ember|Beacon|Flint|Grove", 3000), await lanes());
+
+  await dragOver("Grove", lane("Unassigned"), "bottom");
+  check("anywhere on Unassigned means first", (await line()) === "above Atlas", await line());
+  await page.mouse.up();
+  check("the drop moves it first", await until(async () => (await lanes()) === "Unassigned|Grove|Atlas|Dune|Ember|Beacon|Flint", 3000), await lanes());
+  check("collapsed lanes stay collapsed", (await disclosure("Grove").getAttribute("aria-expanded")) === "false" && (await disclosure("Dune").getAttribute("aria-expanded")) === "false");
+  check("expanded ones stay expanded", (await disclosure("Beacon").getAttribute("aria-expanded")) === "true");
+  check("four moves were sent", projectMoves.join() === "atlas>,atlas>beacon,beacon>flint,grove>atlas", projectMoves.join());
+
+  projectMoves.length = 0;
+  const order = await lanes();
+  await dragOver("Beacon", lane("Beacon"), "bottom");
+  await page.mouse.up();
+  await dragOver("Beacon", lane("Flint"), "top");
+  await page.mouse.up();
+  await settled();
+  check("a drop at its own place sends nothing", projectMoves.length === 0 && (await lanes()) === order, projectMoves.join());
+  check("and leaves no line", (await lines()) === 0);
+  await dragOver("Beacon", page.locator(".board-head"), "top");
+  check("over the column headers there is no line", (await lines()) === 0);
+  await page.mouse.up();
+  await settled();
+  check("a release outside the lanes sends nothing", projectMoves.length === 0 && (await lanes()) === order && (await lines()) === 0);
+  await dragOver("Beacon", lane("Dune"), "top");
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await settled();
+  check("Esc sends nothing", projectMoves.length === 0 && (await lanes()) === order && (await lines()) === 0, projectMoves.join());
+
+  step("Reorder projects with the keyboard");
+  const scrollTop = () => page.locator("#board").evaluate((n) => n.scrollTop);
+  await page.locator("#board").evaluate((n) => n.scrollTo(0, 40));
+  const top0 = await scrollTop();
+  await handle("Beacon").focus();
+  await page.keyboard.press("ArrowUp");
+  check("↑ moves the project up one place", await until(async () => (await lanes()) === "Unassigned|Grove|Atlas|Dune|Beacon|Ember|Flint", 3000), await lanes());
+  check("focus stays on its handle", await until(() => focused(handle("Beacon")), 2000));
+  check("the board does not scroll", (await scrollTop()) === top0, `${top0} to ${await scrollTop()}`);
+  check("the new place is announced", await until(async () => (await page.locator("#toast").textContent()) === "Moved Beacon to position 4 of 6.", 2000), await page.locator("#toast").textContent());
+  await page.keyboard.press("ArrowDown");
+  check("↓ moves it down one place", await until(async () => (await lanes()) === "Unassigned|Grove|Atlas|Dune|Ember|Beacon|Flint", 3000) && await until(() => focused(handle("Beacon")), 2000), await lanes());
+  projectMoves.length = 0;
+  await handle("Grove").focus();
+  await page.keyboard.press("ArrowUp");
+  await handle("Flint").focus();
+  await page.keyboard.press("ArrowDown");
+  await settled();
+  check("at either end nothing happens", projectMoves.length === 0 && (await lanes()) === "Unassigned|Grove|Atlas|Dune|Ember|Beacon|Flint" && (await scrollTop()) === top0, projectMoves.join());
+
+  step("A failed reorder");
+  await page.route("**/api/projects/*/move", (route) => route.fulfill({ status: 500, json: { error: "internal" } }), { times: 1 });
+  await handle("Beacon").focus();
+  await page.keyboard.press("ArrowUp");
+  check("the lane says so", await until(async () => (await lane("Beacon").getByRole("alert").textContent()) === "Couldn’t move project. Try again.", 3000));
+  check("the board shows the stored order", (await lanes()) === "Unassigned|Grove|Atlas|Dune|Ember|Beacon|Flint", await lanes());
+  check("focus stays on its handle", await until(() => focused(handle("Beacon")), 2000));
+  await page.keyboard.press("ArrowUp");
+  check("trying again works", await until(async () => (await lanes()) === "Unassigned|Grove|Atlas|Dune|Beacon|Ember|Flint", 3000), await lanes());
+
+  step("The order is kept");
+  await page.reload();
+  await lane("Atlas").waitFor();
+  check("after a reload", (await lanes()) === "Unassigned|Grove|Atlas|Dune|Beacon|Ember|Flint", await lanes());
+
+  step("Cards still move between lanes");
+  const loose = lane("Unassigned").locator(".card").first();
+  const looseId = await loose.locator(".card-open").getAttribute("data-id");
+  const target = page.getByRole("group", { name: "Grove, In progress", exact: true });
+  const from = await loose.boundingBox();
+  const to = await target.boundingBox();
+  projectMoves.length = 0;
+  await page.mouse.move(from.x + 5, from.y + 5);
+  await page.mouse.down();
+  await page.mouse.move(to.x + 20, to.y + 20, { steps: 8 });
+  check("a dragged card draws no lane line", (await lines()) === 0);
+  await page.mouse.up();
+  check("the card moves", await target.locator(`.card-open[data-id="${looseId}"]`).waitFor({ timeout: 3000 }).then(() => true, () => false));
+  check("and no project moves", projectMoves.length === 0 && (await lanes()) === "Unassigned|Grove|Atlas|Dune|Beacon|Ember|Flint", await lanes());
+  // Back to the order the steps below expect.
+  await api("/api/projects/grove/move", { before: "" });
+  await page.reload();
+  await lane("Grove").waitFor();
+  check("a move sent elsewhere shows after a reload", (await lanes()) === "Unassigned|Atlas|Dune|Beacon|Ember|Flint|Grove", await lanes());
+
   step("A scrolled board");
   const inView = (locator) => locator.evaluate((n) => {
     const box = n.getBoundingClientRect();

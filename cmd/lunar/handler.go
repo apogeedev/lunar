@@ -79,6 +79,21 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("POST /api/projects/{slug}/move", func(w http.ResponseWriter, r *http.Request) {
+		// An empty before means last, so a missing one is refused.
+		var in struct {
+			Before *string `json:"before"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(&in); err != nil || in.Before == nil {
+			writeError(w, board.ErrInvalid)
+			return
+		}
+		if err := store.MoveProject(r.Context(), r.PathValue("slug"), *in.Before); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	mux.HandleFunc("POST /api/cards", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {

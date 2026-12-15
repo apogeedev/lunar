@@ -319,6 +319,49 @@ func (s *Store) RemoveProject(ctx context.Context, slug string) error {
 	})
 }
 
+// MoveProject puts a visible project directly before the visible project
+// before, or last when before is empty. Every project, hidden ones included, is
+// renumbered from 0, so hidden projects keep their place in the list and older
+// rows that share an ordering value end up distinct. Moving a project before
+// itself changes nothing.
+func (s *Store) MoveProject(ctx context.Context, slug, before string) error {
+	if slug == "" {
+		return fmt.Errorf("the %s lane cannot be moved: %w", Unassigned, ErrInvalid)
+	}
+	return s.locked(ctx, func(c catalog) error {
+		if err := c.require(ctx, slug); err != nil {
+			return err
+		}
+		if err := c.require(ctx, before); err != nil {
+			return err
+		}
+		if slug == before {
+			return nil
+		}
+		projects, err := c.projects(ctx)
+		if err != nil {
+			return err
+		}
+		from := slices.IndexFunc(projects, func(p Project) bool { return p.Slug == slug })
+		moved := projects[from]
+		projects = slices.Delete(projects, from, from+1)
+		to := len(projects)
+		if before != "" {
+			to = slices.IndexFunc(projects, func(p Project) bool { return p.Slug == before })
+		}
+		projects = slices.Insert(projects, to, moved)
+		for i, p := range projects {
+			if p.Ordering == i {
+				continue
+			}
+			if _, err := c.tx.ExecContext(ctx, `UPDATE projects SET ordering = ? WHERE slug = ?`, i, p.Slug); err != nil {
+				return fmt.Errorf("reorder projects: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
 // CreateCard adds a Draft card to a visible project, or to Unassigned when project is
 // empty. The title and description are stored exactly as given.
 func (s *Store) CreateCard(ctx context.Context, project, title, description string) (Card, error) {

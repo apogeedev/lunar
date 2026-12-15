@@ -232,6 +232,27 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 .lane-meta > .tally[data-state="working"] { color: var(--work-text); }
 .lane-meta > .tally[data-state="attention"] { color: var(--review-text); font-weight: 600; }
 
+/* The ≡ handle that reorders projects; Unassigned keeps its width empty. */
+.reorder, .reorder-space { flex: none; width: 14px; margin-right: 3px; }
+.reorder { display: grid; place-items: center; height: 20px; border-radius: 3px; color: var(--muted); font-size: 14px; font-weight: 400; line-height: 1; cursor: grab; user-select: none; }
+.reorder:hover { color: var(--text); }
+.reorder:active { cursor: grabbing; }
+.reorder:focus-visible { outline: 2px solid var(--work); outline-offset: 1px; }
+/* The line where a dragged project would land takes no space, so lanes stay put. */
+.lane { position: relative; }
+.lane.insert-above::before, .lane.insert-below::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 1;
+  height: 2px;
+  background: var(--work);
+  pointer-events: none;
+}
+.lane.insert-above::before { top: -1px; }
+.lane.insert-below::after { bottom: -1px; }
+
 .disclosure { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; padding: 0; background: none; border: 0; border-radius: 4px; text-align: left; font-weight: inherit; }
 .disclosure span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .disclosure svg { flex: none; color: var(--muted); }

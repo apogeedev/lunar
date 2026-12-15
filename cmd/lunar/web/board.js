@@ -2,7 +2,7 @@ import { ARROW, clickSequence, dismissOutside, icon } from "./dom.js";
 import { cardTexts, initLauncher, openLauncher } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
-import { archiveCard, createCard, createProject, deleteProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadVersion } from "./adapter.js";
+import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadVersion } from "./adapter.js";
 import { conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich } from "./conversation.js";
 import { openContinuation } from "./continuation.js";
 import { cardConversations } from "./history.js";
@@ -10,6 +10,8 @@ import { shortDate } from "./transcript.js";
 
 const MOVE_FAILED = "Couldn’t move card. Try again.";
 const DRAG_TYPE = "application/x-lunar-card";
+const PROJECT_MOVE_FAILED = "Couldn’t move project. Try again.";
+const PROJECT_DRAG_TYPE = "application/x-lunar-project";
 // How long a visible board waits between reads that pick up outside changes.
 const REVALIDATE_MS = 5000;
 
@@ -671,9 +673,11 @@ function laneSection(lane, columns) {
     el("span", { class: "lane-count mono" }, plural(cardCount(lane), "card")),
     el("p", { class: "notice", role: "alert" }),
   );
-  const band = el("div", { class: "band" }, el("h2", {}, name), meta);
+  // Unassigned is not a project, so it cannot be moved; its name keeps in line.
+  const grip = lane.slug ? reorderHandle(lane) : el("span", { class: "reorder-space", "aria-hidden": "true" });
+  const band = el("div", { class: "band" }, el("h2", {}, grip, name), meta);
   band.addEventListener("click", (event) => {
-    if (!event.target.closest(".remove-project")) toggle();
+    if (!event.target.closest(".remove-project, .reorder")) toggle();
   });
   // Unassigned is not a project, so it cannot be removed.
   if (lane.slug) {
@@ -687,10 +691,140 @@ function laneSection(lane, columns) {
       if (event.detail < 2) removeProject(lane);
     }));
   }
-  return el("section", { class: "lane", "aria-label": lane.name, "data-slug": lane.slug },
+  const section = el("section", { class: "lane", "aria-label": lane.name, "data-slug": lane.slug },
     band,
     cells,
   );
+  projectDropTarget(section);
+  return section;
+}
+
+// The slug of the project being dragged from this page.
+let draggedProject = null;
+// Set while a project's new place is being saved and the board read again.
+let movingProject = false;
+
+// The project lanes in board order.
+const projectSlugs = () => current.lanes.map((l) => l.slug).filter(Boolean);
+
+const clearInsertion = () => {
+  for (const node of document.querySelectorAll(".insert-above, .insert-below")) node.classList.remove("insert-above", "insert-below");
+};
+
+// The ≡ handle that drags a project, or moves it with ↑ and ↓. A span, because
+// Firefox does not start a drag from a button.
+function reorderHandle(lane) {
+  const handle = el("span", {
+    class: "reorder",
+    role: "button",
+    tabindex: "0",
+    draggable: "true",
+    "aria-label": `Reorder project ${lane.name}`,
+    title: "Drag to reorder",
+  }, "≡");
+  handle.addEventListener("dragstart", (event) => {
+    draggedProject = lane.slug;
+    event.dataTransfer.setData(PROJECT_DRAG_TYPE, lane.slug);
+    event.dataTransfer.effectAllowed = "move";
+    const band = handle.closest(".band");
+    const box = band.getBoundingClientRect();
+    event.dataTransfer.setDragImage(band, event.clientX - box.left, event.clientY - box.top);
+  });
+  handle.addEventListener("dragend", () => {
+    draggedProject = null;
+    clearInsertion();
+  });
+  handle.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === " ") event.preventDefault(); // would scroll the board
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    const order = projectSlugs();
+    const from = order.indexOf(lane.slug);
+    if (event.key === "ArrowUp" && from > 0) placeProject(lane.slug, order[from - 1]);
+    if (event.key === "ArrowDown" && from >= 0 && from < order.length - 1) placeProject(lane.slug, order[from + 2] ?? "");
+  });
+  return handle;
+}
+
+// Where a project dropped at this point of a lane would go: the index of the lane
+// it would come before, counting Unassigned as 0. The upper half of a lane means
+// before it, the lower half after it, and Unassigned means first.
+function insertionIndex(section, event) {
+  const lanes = [...document.querySelectorAll(".lane")];
+  const index = lanes.indexOf(section);
+  if (!section.dataset.slug) return { lanes, at: 1 };
+  const box = section.getBoundingClientRect();
+  return { lanes, at: event.clientY < box.top + box.height / 2 ? index : index + 1 };
+}
+
+// Makes a lane accept projects dragged from this page. Cards are left to its cells.
+function projectDropTarget(section) {
+  const accepts = (event) => draggedProject !== null && event.dataTransfer.types.includes(PROJECT_DRAG_TYPE);
+  const over = (event) => {
+    if (!accepts(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    const { lanes, at } = insertionIndex(section, event);
+    // One line: above the lane it would precede, or below the last one.
+    const [node, side] = at < lanes.length ? [lanes[at], "insert-above"] : [lanes.at(-1), "insert-below"];
+    if (node.classList.contains(side)) return;
+    clearInsertion();
+    node.classList.add(side);
+  };
+  section.addEventListener("dragenter", over);
+  section.addEventListener("dragover", over);
+  section.addEventListener("dragleave", (event) => {
+    if (accepts(event) && !event.relatedTarget?.closest?.(".lane")) clearInsertion();
+  });
+  section.addEventListener("drop", (event) => {
+    if (!accepts(event)) return;
+    event.preventDefault();
+    clearInsertion();
+    const { lanes, at } = insertionIndex(section, event);
+    const slug = draggedProject;
+    draggedProject = null;
+    placeProject(slug, lanes[at]?.dataset.slug ?? "");
+  });
+}
+
+// Moves a project directly before the project `before`, or last when it is empty.
+// A move that would leave it where it is sends nothing.
+async function placeProject(slug, before) {
+  if (movingProject) return;
+  const order = projectSlugs();
+  const from = order.indexOf(slug);
+  if (from < 0 || before === slug || (order[from + 1] ?? "") === before) return;
+  movingProject = true;
+  showNotice(slug, "");
+  let failed = false;
+  try {
+    await local(() => moveProject(slug, before));
+  } catch (error) {
+    console.error(error);
+    failed = true;
+  }
+  try {
+    // A failed move can mean the board is stale, so it is read either way.
+    await refreshBoard();
+  } catch (error) {
+    console.error(error);
+    // After a failed move, the board on screen still shows the stored order.
+    if (!failed) {
+      movingProject = false;
+      return showLoadError();
+    }
+  }
+  movingProject = false;
+  if (failed) showNotice(slug, PROJECT_MOVE_FAILED);
+  const handle = laneElement(slug)?.querySelector(".reorder");
+  handle?.focus({ preventScroll: true });
+  if (!failed && handle) {
+    const now = projectSlugs();
+    const lane = current.lanes.find((l) => l.slug === slug);
+    // The board shows the move, so only a screen reader needs to be told.
+    announce(`Moved ${lane.name} to position ${now.indexOf(slug) + 1} of ${now.length}.`, false, true);
+  }
 }
 
 const laneElement = (slug) => document.querySelector(`.lane[data-slug="${CSS.escape(slug)}"]`);
@@ -906,7 +1040,8 @@ let spaceHeld = false;
 
 // Whether redrawing now would disturb something the user is in the middle of.
 // An add-project row whose project is stored is only waiting for a redraw.
-const engaged = () => pending > 0 || openingCard || pointerHeld || spaceHeld || dragged !== null ||
+// A native drag cancels the pointer, so a dragged project is checked on its own.
+const engaged = () => pending > 0 || openingCard || pointerHeld || spaceHeld || dragged !== null || draggedProject !== null ||
   document.querySelector("dialog[open], .new-project:not(.added)") !== null;
 
 // The control of the board that has focus, as a way to find it again.
@@ -925,6 +1060,7 @@ function boardFocus() {
     // A lane that was removed no longer has the same control.
     return (node.matches(".disclosure") && lane?.querySelector(".disclosure")) ||
       (node.matches(".remove-project") && lane?.querySelector(".remove-project")) ||
+      (node.matches(".reorder") && lane?.querySelector(".reorder")) ||
       lane?.querySelector(".new-card-button") || document.querySelector(".add-project");
   };
   return () => reachable(find());
@@ -979,7 +1115,8 @@ async function revalidate() {
 
 document.addEventListener("pointerdown", () => {
   // No drag survives a new press; a redraw can swallow its dragend.
-  dragged = null;
+  dragged = draggedProject = null;
+  clearInsertion();
   pointerHeld = true;
 }, true);
 for (const type of ["pointerup", "pointercancel", "contextmenu"]) {

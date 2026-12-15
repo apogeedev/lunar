@@ -607,3 +607,65 @@ func TestArchive(t *testing.T) {
 		t.Errorf("record = %+v", kept)
 	}
 }
+
+func TestMoveProject(t *testing.T) {
+	root := t.TempDir()
+	s := open(t, root)
+	// Equal ordering values: the catalog falls back to created_at, then slug.
+	for _, slug := range []string{"a", "b", "c", "d"} {
+		project(t, s, slug, 0)
+	}
+	order := func(want ...string) {
+		t.Helper()
+		if got := laneSlugs(read(t, s))[1:]; !slices.Equal(got, want) {
+			t.Fatalf("lanes = %q, want %q", got, want)
+		}
+	}
+	order("a", "b", "c", "d")
+	must(t, s.MoveProject(ctx, "c", "a"))
+	order("c", "a", "b", "d")
+	must(t, s.MoveProject(ctx, "c", ""))
+	order("a", "b", "d", "c")
+	must(t, s.MoveProject(ctx, "a", "c"))
+	order("b", "d", "a", "c")
+	must(t, s.MoveProject(ctx, "d", "d"))
+	order("b", "d", "a", "c")
+	must(t, s.MoveProject(ctx, "d", "a"))
+	order("b", "d", "a", "c")
+
+	// A hidden project keeps its place among the others.
+	must(t, s.RemoveProject(ctx, "d"))
+	must(t, s.MoveProject(ctx, "c", "b"))
+	order("c", "b", "a")
+	if _, err := s.CreateProject(ctx, "Label d"); err != nil {
+		t.Fatal(err)
+	}
+	order("c", "b", "d", "a")
+
+	// A project created after a move goes last.
+	if _, err := s.CreateProject(ctx, "E"); err != nil {
+		t.Fatal(err)
+	}
+	order("c", "b", "d", "a", "e")
+
+	must(t, s.RemoveProject(ctx, "d"))
+	for _, tc := range []struct{ slug, before string }{{"nowhere", ""}, {"a", "nowhere"}, {"d", ""}, {"a", "d"}} {
+		if err := s.MoveProject(ctx, tc.slug, tc.before); !errors.Is(err, ErrProjectNotFound) {
+			t.Fatalf("MoveProject(%q, %q) = %v", tc.slug, tc.before, err)
+		}
+	}
+	if err := s.MoveProject(ctx, "", "a"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("move Unassigned = %v", err)
+	}
+	order("c", "b", "a", "e")
+
+	// Cards follow their project, and the order survives reopening.
+	c := card(t, s, "a", "follows", "")
+	must(t, s.MoveProject(ctx, "a", "c"))
+	if got := find(t, read(t, s), c.ID); got.Project != "a" {
+		t.Fatalf("card project = %q", got.Project)
+	}
+	if got := laneSlugs(read(t, open(t, root))); !slices.Equal(got, []string{"", "a", "c", "b", "e"}) {
+		t.Fatalf("reopened lanes = %q", got)
+	}
+}

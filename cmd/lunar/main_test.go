@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -87,6 +88,47 @@ func TestProjectAPI(t *testing.T) {
 	do("GET", "/api/board", "", http.StatusOK, `"cardCount":1`)
 	do("DELETE", "/api/projects/estuary", "", http.StatusNoContent, "")
 	do("DELETE", "/api/projects/estuary", "", http.StatusNotFound, "project_not_found")
+}
+
+func TestMoveProjectAPI(t *testing.T) {
+	handler, _ := testHandler(t)
+	do := func(method, path, body string, status int, contains string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, "http://127.0.0.1:7420"+path, strings.NewReader(body)))
+		if rec.Code != status || !strings.Contains(rec.Body.String(), contains) {
+			t.Errorf("%s %s %q: status %d, body %q", method, path, body, rec.Code, rec.Body.String())
+		}
+	}
+	for _, name := range []string{"Atlas", "Borealis", "Cirrus", "Hidden"} {
+		do("POST", "/api/projects", `{"name":"`+name+`"}`, http.StatusCreated, "")
+	}
+	do("DELETE", "/api/projects/hidden", "", http.StatusNoContent, "")
+	order := `"slug":"atlas".*"slug":"borealis".*"slug":"cirrus"`
+	check := func(pattern string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/board", nil))
+		if !regexp.MustCompile(pattern).MatchString(rec.Body.String()) {
+			t.Errorf("board %s does not match %s", rec.Body.String(), pattern)
+		}
+	}
+	check(order)
+	do("POST", "/api/projects/cirrus/move", `{"before":"atlas"}`, http.StatusNoContent, "")
+	order = `"slug":"cirrus".*"slug":"atlas".*"slug":"borealis"`
+	check(order)
+	do("POST", "/api/projects/cirrus/move", `{"before":""}`, http.StatusNoContent, "")
+	order = `"slug":"atlas".*"slug":"borealis".*"slug":"cirrus"`
+	check(order)
+
+	do("POST", "/api/projects/nowhere/move", `{"before":""}`, http.StatusNotFound, "project_not_found")
+	do("POST", "/api/projects/atlas/move", `{"before":"nowhere"}`, http.StatusNotFound, "project_not_found")
+	do("POST", "/api/projects/hidden/move", `{"before":""}`, http.StatusNotFound, "project_not_found")
+	do("POST", "/api/projects/atlas/move", `{"before":"hidden"}`, http.StatusNotFound, "project_not_found")
+	do("POST", "/api/projects/atlas/move", `{}`, http.StatusBadRequest, "invalid")
+	do("POST", "/api/projects/atlas/move", `{"before":null}`, http.StatusBadRequest, "invalid")
+	do("POST", "/api/projects/atlas/move", `nonsense`, http.StatusBadRequest, "invalid")
+	check(order)
 }
 
 func TestCardAPI(t *testing.T) {

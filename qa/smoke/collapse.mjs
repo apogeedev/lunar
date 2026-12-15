@@ -70,7 +70,7 @@ try {
   check("overall counts are unchanged", (await totals()) === before.totals, await totals());
   const order = await tabOrder();
   const inEstuary = order.filter((stop) => stop.lane === "Estuary").map((stop) => stop.text);
-  check("only the header and × remain in focus order", inEstuary.join("|") === "Estuary|Archive project Estuary", inEstuary.join("|"));
+  check("only the handle, header and × remain in focus order", inEstuary.join("|") === "Reorder project Estuary|Estuary|Archive project Estuary", inEstuary.join("|"));
   check("other cards stay in focus order", order.some((stop) => stop.id === ids.Solstice));
   if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "collapsed.png") });
 

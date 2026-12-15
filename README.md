@@ -11,6 +11,12 @@ changing any card. Adding the same name again, in any letter case, brings them
 back. A card whose project label matches no project is in Unassigned until a
 project with that slug is added.
 
+To reorder projects, drag the ≡ handle left of a project's name up or down and
+release it where the line shows; Esc or a release elsewhere changes nothing.
+With the handle focused, ↑ and ↓ move the project one place. Unassigned stays
+first, and a new project goes last. The order is stored, so it is the same after
+a reload or a restart.
+
 Click a lane's header to collapse or expand it. The header shows how many cards
 the lane has, and how many of its agents are working or need input.
 
@@ -28,8 +34,8 @@ sign-in panel.
 
 Changes made outside the page, for example with `bdd`, appear without a reload:
 a visible board reads again every 5 seconds, and at once when you return to its
-tab or window. It waits while you drag a card, have a dialog open or are adding
-a project, and catches up within 5 seconds afterwards.
+tab or window. It waits while you drag a card or a project, have a dialog open
+or are adding a project, and catches up within 5 seconds afterwards.
 
 A card without a live agent offers "Refine" (Draft) or "Start conversation" in
 its details, and one with a live agent offers "Jump to conversation". The first

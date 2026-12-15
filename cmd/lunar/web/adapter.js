@@ -41,6 +41,15 @@ export async function deleteProject(slug) {
   await request(`/api/projects/${encodeURIComponent(slug)}`, { method: "DELETE" });
 }
 
+// Puts the project directly before the project before, or last when before is empty.
+export async function moveProject(slug, before) {
+  await request(`/api/projects/${encodeURIComponent(slug)}/move`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ before }),
+  });
+}
+
 export async function createCard(project, prompt) {
   const response = await request("/api/cards", {
     method: "POST",

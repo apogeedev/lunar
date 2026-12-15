@@ -141,6 +141,35 @@ try {
   check("the drop still moves the card", await arrives(second, "In progress"));
   check("and the outside change arrives", await arrives(first, "In progress"));
 
+  step("An active project drag is left alone");
+  await api("/api/projects", { name: "Beacon" });
+  const order = async () => (await page.locator("section.lane").evaluateAll((nodes) => nodes.map((n) => n.getAttribute("aria-label")))).join("|");
+  check("a project added elsewhere arrives", await until(async () => (await order()) === "Unassigned|Atlas|Beacon", WITHIN), await order());
+  // Scrolled back and collapsed, so that both handles are on the page.
+  await page.locator("#board").evaluate((n) => n.scrollTo(0, 0));
+  await page.locator('section.lane[aria-label="Atlas"] .disclosure').click();
+  const grip = await page.getByRole("button", { name: "Reorder project Beacon", exact: true }).boundingBox();
+  const atlasBand = await page.locator('section.lane[aria-label="Atlas"] .band').boundingBox();
+  await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(atlasBand.x + 300, atlasBand.y + 3, { steps: 8 });
+  check("the drag shows its line", (await page.locator(".insert-above").count()) === 1);
+  bdd("update", first, "--status", "awaiting_review");
+  await sleep(WITHIN);
+  // The lane is collapsed, which hides its cells from roles.
+  check("board waits during the drag", (await page.locator(`[aria-label="Atlas, In progress"] .card-open[data-id="${first}"]`).count()) === 1);
+  check("and keeps its line", (await page.locator(".insert-above").count()) === 1);
+  await page.mouse.up();
+  check("the drop still moves the project", await until(async () => (await order()) === "Unassigned|Beacon|Atlas", 3000), await order());
+  await page.locator('section.lane[aria-label="Atlas"] .disclosure').click();
+  check("and the outside change arrives", await arrives(first, "In review"));
+  await api("/api/projects/atlas/move", { before: "beacon" });
+  check("a move sent elsewhere arrives", await until(async () => (await order()) === "Unassigned|Atlas|Beacon", WITHIN), await order());
+  await api("/api/projects/beacon", undefined, "DELETE");
+  await page.locator('section.lane[aria-label="Beacon"]').waitFor({ state: "detached", timeout: WITHIN });
+  bdd("update", first, "--status", "in_progress");
+  await arrives(first, "In progress");
+
   step("A delayed older response cannot undo a move");
   let release = await holdRead();
   await cell("Done").scrollIntoViewIfNeeded();
