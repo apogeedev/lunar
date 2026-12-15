@@ -7,8 +7,16 @@ tests contacts a provider or uses quota.
 | --- | --- |
 | `make test` | Go tests, named `Test…` below. Those of `internal/runs` and `internal/launch` use real tmux panes |
 | `make webtest` | `qa/settings/*.test.mjs` |
-| `make smoke` | the packaged app in a browser: `smoke`, `refresh`, `settings`, `folders`, `conversation`, `composer`, `decisions`, `launcher`, `resume-actions` (`.mjs`) |
+| `make smoke-full` | the packaged app in a browser: `smoke`, `refresh`, `settings`, `folders`, `conversation`, `composer`, `decisions`, `launcher`, `history`, `resume`, `resume-actions` (`.mjs`) |
 | `make integration` | the installed CLIs: `TestE2E…`, `TestIntegration…`, `real.mjs`, and `runtimes.mjs`, which drives them through the packaged app |
+
+The routine `make smoke` runs only part of these browser checks: `smoke`,
+`folders` and `resume` in full, and the opening journeys of `launcher` (through
+"Launch", then a fresh run), `composer` (through "Replace, cancel and edit") and
+`decisions` (through "Permission"). Every other browser step named below runs in
+`make smoke-full`, or in `make smoke SMOKE_EXTRA=<names>`, which runs the named
+scripts in full. A change to a case needs its scripts in full;
+[smoke/README.md](smoke/README.md#which-run-a-change-needs) says which.
 
 `make integration` needs `claude`, `codex` and `opencode` on PATH and fails if
 one is missing or too old (`TestIntegrationRealPATH`, `real.mjs`,
@@ -101,8 +109,10 @@ and spend quota, so they are done by hand, only when someone chooses to, with
 
 The acceptance matrix of the history milestone, and what runs each case.
 `make test` runs the Go tests (those of `internal/launch` and `internal/runs`
-use real tmux panes and SQLite stores); `make smoke` runs `history.mjs`,
-`resume.mjs` and `resume-actions.mjs` against the packaged binary in a browser;
+use real tmux panes and SQLite stores); `make smoke-full` runs `history.mjs`,
+`resume.mjs` and `resume-actions.mjs` against the packaged binary in a browser.
+The routine `make smoke` has only `resume.mjs` of these; for the others use
+`make smoke SMOKE_EXTRA=history,resume-actions`.
 `make webtest` runs `resume.test.mjs`. Every one is unattended and quota-free:
 fixed transcripts, a scripted agent CLI, fake clocks, a fake Codex process and
 model catalog, and bounded waits. None asserts model prose.

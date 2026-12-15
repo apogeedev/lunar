@@ -1,4 +1,4 @@
-.PHONY: build test webtest integration smoke
+.PHONY: build test webtest integration smoke smoke-full smoke-setup
 
 build:
 	tools/build.sh
@@ -29,7 +29,21 @@ integration: build
 	(cd qa/smoke && ./offline.sh node runtimes.mjs) || status=1; \
 	exit $$status
 
-# Browser smoke test of the packaged binary with a temporary data root.
-smoke: build
+# Browser smoke tests of the packaged binary with temporary data roots. `smoke`
+# is the routine run, under two minutes; SMOKE_EXTRA=<name>,<name> adds scripts
+# in full. `smoke-full` runs every script in full. See qa/smoke/README.md.
+smoke: smoke-setup
+	cd qa/smoke && node run.mjs --routine
+
+smoke-full: smoke-setup
+	cd qa/smoke && node run.mjs
+
+# Always rebuilds, so that no run tests a stale binary.
+smoke-setup: build
 	go build -tags fixture -o bin/lunar-fixture ./cmd/lunar
-	cd qa/smoke && npm install --no-audit --no-fund --silent && node run.mjs
+	cd qa/smoke && npm install --no-audit --no-fund --silent
+
+# Scripts read the list from the environment, as typed: make expands nothing in
+# it, and no shell sees it.
+export SMOKE_EXTRA
+override SMOKE_EXTRA := $(value SMOKE_EXTRA)

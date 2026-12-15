@@ -1,16 +1,35 @@
 import { spawn } from "node:child_process";
+import { mkdirSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
-// Preserve the script membership and order from the original Makefile target.
-export const scripts = [
-  "smoke.mjs", "projects.mjs", "refresh.mjs", "collapse.mjs",
-  "overview.mjs", "settings.mjs", "folders.mjs", "live.mjs",
-  "conversation.mjs", "composer.mjs", "decisions.mjs", "onboarding.mjs",
-  "launcher.mjs", "teardown.mjs", "history.mjs", "resume.mjs",
-  "resume-actions.mjs",
+// Every smoke script, in the order results are printed. A new script is added
+// here by hand. `routine` says how `make smoke` runs it: "full", or "quick" for
+// its opening journey only; without it, the script runs in `make smoke-full` or
+// when SMOKE_EXTRA names it. `seconds` (and `quick`, with --quick) is about how
+// long it takes beside another script. It only orders the start, longest first.
+export const registry = [
+  { name: "smoke", routine: "full", seconds: 8 },
+  { name: "projects", seconds: 28 },
+  { name: "refresh", seconds: 80 },
+  { name: "collapse", seconds: 31 },
+  { name: "overview", routine: "full", seconds: 34 },
+  { name: "settings", seconds: 29 },
+  { name: "folders", routine: "full", seconds: 3 },
+  { name: "live", routine: "full", seconds: 21 },
+  { name: "conversation", seconds: 68 },
+  { name: "composer", routine: "quick", seconds: 151, quick: 8 },
+  { name: "decisions", routine: "quick", seconds: 175, quick: 13 },
+  { name: "onboarding", seconds: 33 },
+  { name: "launcher", routine: "quick", seconds: 161, quick: 6 },
+  { name: "teardown", routine: "full", seconds: 6 },
+  { name: "history", seconds: 34 },
+  { name: "resume", routine: "full", seconds: 25 },
+  { name: "resume-actions", seconds: 15 },
 ];
+
+const here = fileURLToPath(new URL(".", import.meta.url));
 
 export function smokeJobs(value = process.env.SMOKE_JOBS ?? "2") {
   if (value !== "1" && value !== "2") {
@@ -19,17 +38,48 @@ export function smokeJobs(value = process.env.SMOKE_JOBS ?? "2") {
   return Number(value);
 }
 
-function runScript(script, cwd) {
+// The names in a SMOKE_EXTRA list such as "projects,refresh", each once.
+export function parseExtra(value = "") {
+  if (value === "") return [];
+  const names = value.split(",");
+  if (!names.every((name) => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(name))) {
+    throw new Error(`SMOKE_EXTRA must be script names without .mjs, separated by commas only (got ${JSON.stringify(value)})`);
+  }
+  const unknown = names.filter((name) => !registry.some((entry) => entry.name === name));
+  if (unknown.length) {
+    throw new Error(`SMOKE_EXTRA names no smoke script: ${unknown.join(", ")}. Known: ${registry.map((entry) => entry.name).join(", ")}`);
+  }
+  return [...new Set(names)];
+}
+
+// What to run, in registry order. Mode "full" is every script in full; "routine"
+// is the routine ones, plus those in `extra`, which always run in full.
+export function plan(mode, extra = "") {
+  if (mode !== "routine" && mode !== "full") throw new Error(`unknown smoke mode ${JSON.stringify(mode)}`);
+  if (mode === "full" && extra !== "") {
+    throw new Error("SMOKE_EXTRA only adds to the routine run (make smoke); the full run already has every script");
+  }
+  const named = parseExtra(extra);
+  return registry.flatMap(({ name, routine, seconds, quick }) => {
+    if (mode === "full" || named.includes(name) || routine === "full") {
+      return [{ script: `${name}.mjs`, args: [], variant: "full", seconds }];
+    }
+    if (routine === "quick") return [{ script: `${name}.mjs`, args: ["--quick"], variant: "quick", seconds: quick }];
+    return [];
+  });
+}
+
+function runScript({ script, args }, cwd) {
   const started = performance.now();
   return new Promise((resolve) => {
     const output = [];
-    const child = spawn(process.execPath, [script], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [script, ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.on("data", (chunk) => output.push(chunk));
     child.stderr.on("data", (chunk) => output.push(chunk));
     let error;
     child.on("error", (cause) => { error = cause; });
     child.on("close", (code, signal) => resolve({
-      script, duration: performance.now() - started,
+      duration: performance.now() - started,
       ok: !error && code === 0 && !signal,
       detail: error?.message ?? (signal ? `signal ${signal}` : `exit ${code}`),
       output: Buffer.concat(output).toString(),
@@ -37,32 +87,51 @@ function runScript(script, cwd) {
   });
 }
 
-export async function runScripts(names = scripts, jobs = smokeJobs(), cwd = fileURLToPath(new URL(".", import.meta.url))) {
+// Runs the selected scripts, each in its own process, at most `jobs` at once.
+// After a failure no other script starts, and those running finish their cleanup.
+export async function runScripts(selected, { mode = "full", jobs = smokeJobs(), cwd = here } = {}) {
+  if (!selected.length) throw new Error("no smoke scripts selected");
   const started = performance.now();
-  const results = Array(names.length);
-  let next = 0;
+  const queue = [...selected].sort((a, b) => b.seconds - a.seconds);
+  const results = new Map();
   let failed = false;
   async function worker() {
-    while (!failed && next < names.length) {
-      const index = next++;
-      const result = await runScript(names[index], cwd);
-      results[index] = result;
+    while (!failed && queue.length) {
+      const entry = queue.shift();
+      const result = await runScript(entry, cwd);
+      results.set(entry, result);
       if (!result.ok) failed = true;
     }
   }
-  await Promise.all(Array.from({ length: Math.min(jobs, names.length) }, worker));
-  for (const result of results) {
+  await Promise.all(Array.from({ length: Math.min(jobs, selected.length) }, worker));
+  for (const entry of selected) {
+    const result = results.get(entry);
     if (!result) continue;
-    console.log(`[${result.ok ? "PASS" : "FAIL"}] ${result.script} ${(result.duration / 1000).toFixed(2)}s${result.ok ? "" : ` (${result.detail})`}`);
+    console.log(`[${result.ok ? "PASS" : "FAIL"}] ${entry.script} (${entry.variant}) ${(result.duration / 1000).toFixed(2)}s${result.ok ? "" : ` (${result.detail})`}`);
     if (result.output) process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
   }
-  console.log(`[${failed ? "FAIL" : "PASS"}] smoke total ${((performance.now() - started) / 1000).toFixed(2)}s (${results.filter(Boolean).length}/${names.length} scripts ran)`);
+  const quick = selected.filter((entry) => entry.variant === "quick").length;
+  console.log(`[${failed ? "FAIL" : "PASS"}] smoke total ${((performance.now() - started) / 1000).toFixed(2)}s (${mode} mode, ${results.size}/${selected.length} scripts ran; selected ${selected.length - quick} full, ${quick} quick)`);
   return !failed;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+// node run.mjs runs every script in full; --routine runs what make smoke does.
+async function main(args) {
+  const unknown = args.filter((arg) => arg !== "--routine");
+  if (unknown.length) throw new Error(`unknown argument ${unknown.join(" ")}; only --routine is accepted`);
+  const mode = args.length ? "routine" : "full";
+  const selected = plan(mode, process.env.SMOKE_EXTRA);
+  const jobs = smokeJobs();
+  // Some scripts write screenshots without creating the directory. They take a
+  // relative one from this directory, where they run.
+  if (process.env.SMOKE_SHOTS) mkdirSync(resolve(here, process.env.SMOKE_SHOTS), { recursive: true });
+  return runScripts(selected, { mode, jobs });
+}
+
+// Real paths, so that reaching this file through a symlink still runs it.
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   try {
-    if (!(await runScripts())) process.exitCode = 1;
+    if (!(await main(process.argv.slice(2)))) process.exitCode = 1;
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

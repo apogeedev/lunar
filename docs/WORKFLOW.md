@@ -26,6 +26,14 @@ by the daemon; do not add round labels or legacy lifecycle labels. Self-test
 cards labeled `orcha-selftest` use the same submission command and are approved
 automatically without a review card.
 
+For browser checks, `make smoke` is the routine run and leaves out or shortens
+several scripts. Add the scripts for the affected behavior with
+`make smoke SMOKE_EXTRA=<names>`, or run `make smoke-full`, as
+[qa/smoke/README.md](../qa/smoke/README.md#which-run-a-change-needs) sets out. Run
+any changed or new smoke script in full. This replaces neither checks the card
+asks for nor the Go, JavaScript and installed-runtime checks the change calls for.
+Note on the card which command ran.
+
 Keep communication and handoff context in bdd. Use `bdd human` only after
 exhausting recovery and recording the blocker. Publishing and remote setup
 require a separate operator decision.

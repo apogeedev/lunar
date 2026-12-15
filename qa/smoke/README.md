@@ -1,56 +1,121 @@
-# Overview smoke test
+# Browser smoke tests
 
-Drives the packaged `bin/lunar` in a real browser against a temporary data
-root, so nothing under `~/.lunar` is touched. From the repository root:
+Drive the packaged `bin/lunar` in a real browser against temporary data roots,
+so nothing under `~/.lunar` is touched. From the repository root:
 
 ```sh
-make smoke
+make smoke                              # routine run, under two minutes
+make smoke SMOKE_EXTRA=projects,refresh # routine run plus these scripts in full
+make smoke-full                         # every script in full, several minutes
 ```
 
-The target builds both binaries, installs `playwright-core` (first run only),
-and runs all seventeen scripts (sixteen in a browser) with at most two child processes at a
-time. Each script uses its own temporary data root and browser/server lifecycle.
-For a serial diagnostic run, use:
+Each target rebuilds both binaries, installs `playwright-core` (downloaded on the
+first run only) and starts `run.mjs`, whose `registry` lists every script.
+
+| Script (`.mjs`) | `make smoke` | `make smoke-full` |
+| --- | --- | --- |
+| `smoke`, `overview`, `folders`, `live`, `teardown`, `resume` | full | full |
+| `launcher`, `composer`, `decisions` | opening journey (`--quick`, see [below](#quick-journeys)) | full |
+| `projects`, `refresh`, `collapse`, `settings`, `conversation`, `onboarding`, `history`, `resume-actions` | only if named in `SMOKE_EXTRA` | full |
+
+`SMOKE_EXTRA` takes names from this table, without `.mjs`, separated by commas
+only. A named script always runs in full, so `SMOKE_EXTRA=composer` replaces its
+opening journey with the whole script; repeats and scripts that already run in
+full change nothing. An unknown name or a malformed list is refused before any
+script starts, and so is any `SMOKE_EXTRA` with `make smoke-full`.
+
+With the binaries and `playwright-core` in place, `node run.mjs` in this directory
+is the full run and `node run.mjs --routine` the routine one.
+
+## Which run a change needs
+
+`make smoke` is enough when it fully covers the behavior a change affects.
+Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
+
+| Change | Run |
+| --- | --- |
+| Projects: create, remove, restore, order | `SMOKE_EXTRA=projects,refresh` |
+| Drag and drop, following changes made outside the page | `SMOKE_EXTRA=refresh,collapse` |
+| Left bar, counts, highlighting | `make smoke` (`overview` is full) |
+| Runtime settings, models, banners | `SMOKE_EXTRA=settings` (`live` is full) |
+| Runtime installation, sign-in, onboarding | `SMOKE_EXTRA=onboarding` (`live` is full) |
+| Folders | `make smoke` (`folders` is full) |
+| Starting runs, drafts, folder trust, recovery | `SMOKE_EXTRA=launcher` |
+| Transcript, its layout and paging | `SMOKE_EXTRA=conversation` |
+| Sending, queue, interrupt, End session | `SMOKE_EXTRA=composer` |
+| Questions, permissions and approvals, plans | `SMOKE_EXTRA=decisions` |
+| A card's history, summaries, navigation | `SMOKE_EXTRA=history` |
+| Continuing a conversation, its picker | `SMOKE_EXTRA=resume-actions` (`resume` is full) |
+| A smoke script, changed or new | that script, in full |
+| The shared harness or seed, browser code used everywhere, broad or unrelated workflows | `make smoke-full` |
+
+End session and everything about approvals past the first permission are outside
+the opening journeys: a change there needs `composer` or `decisions` by name.
+
+This comes on top of what the card asks for by name and of the Go (`make test`),
+JavaScript (`make webtest`) and installed-runtime (`make integration`) checks the
+change calls for. Nothing selects scripts from the Git diff; whoever makes or
+reviews the change chooses, and notes the command on the card.
+
+## Jobs, output and failures
+
+At most two scripts run at a time, each with its own temporary data root and
+browser/server lifecycle, the longest first. For a serial diagnostic run, use:
 
 ```sh
 SMOKE_JOBS=1 make smoke
 ```
 
 `SMOKE_JOBS` accepts only `1` or `2`; an invalid value fails the runner. After
-the scripts finish, the runner prints a `PASS` or `FAIL` line with elapsed
-seconds for each script that ran in list order, followed by the total elapsed
-time and the count that ran. Captured script output appears beneath its result
-line, so parallel logs stay attributable. If a script fails, the runner stops starting
-new scripts, waits for any active script to finish cleanup, names the failing
-script, and exits nonzero. The same summary is printed for serial runs.
+the scripts finish, the runner prints for each script that ran, in registry
+order, a `PASS` or `FAIL` line with `full` or `quick` and its elapsed seconds,
+and beneath it that script's output, so parallel logs stay attributable. The last
+line has the total time (without the build), the mode, and how many scripts ran
+of how many selected. If a script fails, the runner stops starting new scripts,
+waits for any active script to finish cleanup, names the failing script, and
+exits nonzero.
+
+The runner has tests of its own, with stub scripts and no browser. Run them after
+changing `run.mjs`; a new script is registered there and in the test's list:
+
+```sh
+node --test qa/smoke/run.test.mjs
+```
+
+## Browser and screenshots
+
+Needs Node 20+ and a Chromium/Chrome. Set `CHROME_PATH` to choose one;
+otherwise a Playwright cache browser (`~/Library/Caches/ms-playwright`,
+`~/.cache/ms-playwright`) or system Chrome is used.
+
+Set `SMOKE_SHOTS=<absolute dir>` to keep desktop and narrow screenshots for the
+Soft Parchment visual comparison; the directory is created if missing. Only the
+steps that run take theirs, so the complete set needs `make smoke-full`.
+
+## Scripts
 
 The original `smoke.mjs` journey starts
 `bin/lunar -addr 127.0.0.1:0 -data <tmp>`, runs the journey, restarts on the
 same store to verify persistence, and removes the temporary directory.
 
-`launcher.mjs` (part of `make smoke`) runs the card launcher against
+`launcher.mjs` runs the card launcher against
 `bin/lunar-fixture`, a build with `-tags fixture` whose scripted runtime adapters
 run in real tmux panes. It never contacts a provider.
 
-Needs Node 20+ and a Chromium/Chrome. Set `CHROME_PATH` to choose one;
-otherwise a Playwright cache browser (`~/Library/Caches/ms-playwright`,
-`~/.cache/ms-playwright`) or system Chrome is used. Set `SMOKE_SHOTS=<dir>` to
-keep desktop and narrow screenshots for the Soft Parchment visual comparison.
-
-`make smoke` also runs `projects.mjs`, which adds, removes and restores projects
+`projects.mjs` adds, removes and restores projects
 with the + and × controls, and checks with the `bdd` CLI (needed on PATH) that
 removing one leaves its stored cards unchanged. It also fails the board read that
 follows a change, and checks that the board stays and only the read is repeated.
 
-`make smoke` also runs `refresh.mjs`, which changes cards in the temporary data
+`refresh.mjs` changes cards in the temporary data
 root with the `bdd` CLI (needed on PATH) while the page is open, and checks that
 the board follows within its 5 second interval and keeps what the user is doing.
 
-`make smoke` also runs `collapse.mjs`, which collapses a project lane with the
+`collapse.mjs` collapses a project lane with the
 keyboard and checks focus order, layout, counts, and that redraws keep the lane
 closed. Collapsed lanes are remembered by the open page only.
 
-`make smoke` also runs `teardown.mjs`, which needs no browser or Lunar. It
+`teardown.mjs` needs no browser or Lunar. It
 checks the tmux teardown the scripts share: `stopTmux` ends only the server
 started with `-S` at the data root's socket, even when the server is suspended,
 within its bound, and leaves alone servers that `ps` would show with that
@@ -63,19 +128,19 @@ candidate's arguments whole from the kernel and signals only servers started
 at exactly that socket; it never connects to the socket path. `settle` still runs it when
 an earlier teardown step fails or stalls: each step has a deadline.
 
-`make smoke` also runs `overview.mjs`, which seeds real tmux runs through
+`overview.mjs` seeds real tmux runs through
 `qa/smoke/seed` (needs `go` and `tmux`) and checks the order of the agents, the
 working and needs-input counts of each lane, and the highlighting between an
 agent and its card, also across background refreshes. It also checks the
 version and commit at the bottom of the left bar, against the checkout's HEAD.
 
-`make smoke` also runs `settings.mjs`, which opens the packaged page with
+`settings.mjs` opens the packaged page with
 `?runtimes=<fixture>` (fixtures live in `cmd/lunar/web/fixtures.js`) to check
 Settings > Runtimes: auto-open, banners, focus, login panel and model pills.
 `make webtest` runs the node unit tests of the Settings view model.
 
-`make smoke` finishes with `onboarding.mjs`: the packaged binary with no stubbed
-API, driven in the browser from install guidance to ready. The three CLIs are
+`onboarding.mjs` drives the packaged binary with no stubbed
+API in the browser, from install guidance to ready. The three CLIs are
 fixtures (`fixture-cli.mjs`) on a PATH that holds nothing else. It covers
 update needed, partial setup, cancel and retry, a stale provider return, restart
 during a sign-in, the OpenCode private terminal, restarts under a Settings tab
@@ -123,7 +188,7 @@ downloads and `onboarding.mjs` (fixture CLIs only) run outside it.
 
 ## Folders
 
-`make smoke` also runs `folders.mjs`, which drives Settings > Folders in the
+`folders.mjs` drives Settings > Folders in the
 packaged binary with a scripted `osascript` standing in for the macOS chooser.
 
 The real dialog is a manual check on macOS. Run
@@ -161,7 +226,7 @@ because a temporary HOME does not move the login keychain. Run there with
 being skipped. Never set it in an account that holds real credentials. Linux
 needs no setting.
 
-`make smoke` also runs `history.mjs` (a card's conversation list, run links,
+The smoke scripts for past conversations are `history.mjs` (a card's conversation list, run links,
 Back, refusal of another card's run), `resume.mjs` (Change agent, the
 continuation picker, Play, restart) and `resume-actions.mjs` (empty and one-run
 Draft cards, Change agent revealed beside Resume by hover, keyboard focus and
@@ -170,7 +235,7 @@ continuations of different ancestors at once). They use `bin/lunar-fixture`
 and seeded runs; none can fork a provider session, so a Resume that succeeds is
 covered by the Go tests of `internal/launch` and the adapters.
 
-`make smoke` includes `conversation.mjs`, which needs `go` and `tmux`: it seeds
+`conversation.mjs` needs `go` and `tmux`: it seeds
 real tmux runs with scripted events through `qa/smoke/seed`, as nothing here
 launches a runtime.
 
@@ -212,5 +277,6 @@ node qa/smoke/decisions.mjs --quick
 | `composer.mjs` | Replace, cancel and edit | interrupts, failed or unconfirmed deliveries, several tabs, End session, messages to an idle agent |
 | `decisions.mjs` | Permission | replaced and late requests, the 32 second wait for an acknowledgment, Claude Code and Codex controls, plans |
 
-Without an argument each script runs in full, as in `make smoke`. Any other
-argument is refused.
+`make smoke` runs them this way unless `SMOKE_EXTRA` names them. Without an
+argument each script runs in full, as in `make smoke-full`. Any other argument is
+refused.
