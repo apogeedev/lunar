@@ -1548,6 +1548,135 @@ func TestScriptDialogFillsThePane(t *testing.T) {
 	}
 }
 
+// reel is a terminal whose screen moves on with each read, as one that changes
+// by itself: the last frame stays. read, if set, runs before the nth read.
+type reel struct {
+	frames []string
+	reads  int
+	read   func(n int)
+	writes []string
+}
+
+func (r *reel) Frame(context.Context) (string, error) {
+	r.reads++
+	if r.read != nil {
+		r.read(r.reads)
+	}
+	frame := r.frames[min(r.reads, len(r.frames))-1]
+	return frame, nil
+}
+
+func (r *reel) Solid(ctx context.Context) (string, error) { return r.Frame(ctx) }
+
+func (r *reel) Keys(_ context.Context, keys ...string) error {
+	r.writes = append(r.writes, strings.Join(keys, " "))
+	return nil
+}
+
+func (r *reel) Paste(_ context.Context, text string) error {
+	r.writes = append(r.writes, "paste:"+text)
+	return nil
+}
+
+// While Respond waits for the log, the dialog can leave: it then acts on no
+// screen read before the wait.
+func TestRespondReadsAgainAfterWaitingForTheLog(t *testing.T) {
+	tall := strings.TrimPrefix(scriptFrame(0), turn)
+	moved := strings.Replace(strings.Replace(tall, "› 1. ", "  1. ", 1), "  2. ", "› 2. ", 1)
+	if parse(moved).cursor != 1 {
+		t.Fatal("the second row is not highlighted")
+	}
+	for name, c := range map[string]struct {
+		outcome string
+		frames  []string
+		// output is the read before which the script's output is recorded.
+		output int
+		want   error
+		wrote  []string
+	}{
+		"gone before the first key":       {"allow", []string{tall, composerFrame(placeholder)}, 2, runs.ErrNotSent, nil},
+		"ended before the first key":      {"allow", []string{tall, tall}, 2, runs.ErrNotSent, nil},
+		"gone after the cursor moved":     {"always", []string{tall, tall, moved, composerFrame(placeholder)}, 4, launch.ErrUnconfirmed, []string{"Down"}},
+		"ended after the cursor moved":    {"always", []string{tall, tall, moved, moved}, 4, launch.ErrUnconfirmed, []string{"Down"}},
+		"still there after both waits":    {"always", []string{tall, tall, moved, moved}, 0, nil, []string{"Down", "Enter"}},
+		"still there after the first one": {"allow", []string{tall, tall}, 0, nil, []string{"Enter"}},
+	} {
+		f := follow(t, scriptCall).logs()
+		req := f.asked(tall)
+		raw, _ := json.Marshal(req)
+		r := &reel{frames: c.frames, read: func(n int) {
+			if n == c.output {
+				appendTo(t, f.path, scriptOutput)
+			}
+		}}
+		answer := launch.Answer{Outcome: c.outcome}
+		if c.outcome == "always" {
+			answer = launch.Answer{Answers: []launch.Reply{{Selected: []string{req.Options[1].Label}}}}
+		}
+		err := f.a.Respond(context.Background(), f.run, r, raw, answer)
+		if c.want == nil && err != nil || c.want != nil && !errors.Is(err, c.want) || !slices.Equal(r.writes, c.wrote) {
+			t.Errorf("%s: %v, wrote %v", name, err, r.writes)
+		}
+		if c.want == launch.ErrUnconfirmed && errors.Is(err, runs.ErrNotSent) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// An answer logged after the screen was read, and before the log, may be to
+// the dialog on that screen: its request takes no answer, and the next look
+// gives the dialog then on screen a request of its own.
+func TestScriptAnsweredBeforeItsScreenWasObserved(t *testing.T) {
+	tall := strings.TrimPrefix(scriptFrame(0), turn)
+	f := follow(t, scriptCall).logs()
+	first := f.asked(tall)
+	f.took()
+	if id, published, resolved := f.see(tall); id != first.ID || len(published)+len(resolved) != 0 {
+		t.Fatal(id, published, resolved)
+	}
+	// The screen of the second is read, which is then answered in tmux.
+	f.took()
+	id, published, resolved := f.see(tall)
+	if id != "" || len(published) != 1 || !slices.Equal(resolved, []string{first.ID + " closed"}) {
+		t.Fatal(id, published, resolved)
+	}
+	second := published[0]
+	f.refuses(second, tall)
+	// A third just like it now shows.
+	id, published, resolved = f.see(tall)
+	if id == "" || id == second.ID || id == first.ID || len(published) != 1 || published[0].ID != id ||
+		!slices.Equal(resolved, []string{second.ID + " closed"}) {
+		t.Fatal(id, published, resolved)
+	}
+	f.refuses(first, tall)
+	f.refuses(second, tall)
+	f.answer(published[0], tall, "allow")
+	f.took()
+}
+
+// Lunar's own answer to the dialog before is the one answer that can come
+// between reading the next screen and the log.
+func TestScriptAnswerOfTheDialogBefore(t *testing.T) {
+	tall := strings.TrimPrefix(scriptFrame(0), turn)
+	other := strings.Replace(tall, "touch /x", "touch /y", 1)
+	f := follow(t, scriptCall).logs()
+	first := f.asked(tall)
+	f.answer(first, tall, "allow")
+	f.took()
+	id, published, resolved := f.see(other)
+	if id == "" || len(published) != 1 || published[0].ID != id || !slices.Equal(resolved, []string{first.ID + " closed"}) {
+		t.Fatal(id, published, resolved)
+	}
+	// Two answers since are one too many.
+	f.took()
+	f.took()
+	id, published, _ = f.see(tall)
+	if id != "" || len(published) != 1 {
+		t.Fatal(id, published)
+	}
+	f.refuses(published[0], tall)
+}
+
 // Where neither the screen nor the log would show that another dialog took its
 // place, a script's dialog is published but takes no answer.
 func TestScriptDialogThatCannotBeTraced(t *testing.T) {
@@ -1605,9 +1734,9 @@ func TestLogTellsOfAnswers(t *testing.T) {
 		"empty":                {"", answers{}},
 		"another filter":       {"2026-12-14T21:43:08Z  WARN codex_core: x\n", answers{}},
 		"a turn":               {turn, answers{Works: true}},
-		"a command":            {turn + logRow(2, "exec_approval", "new") + "\n", answers{Works: true, Last: id(2)}},
-		"a patch":              {turn + logRow(2, "patch_approval", "new") + "\n", answers{Works: true, Last: id(2)}},
-		"rows of two in a mix": {logRow(2, "exec_approval", "new") + "\n" + logRow(3, "exec_approval", "new") + "\n" + logRow(2, "exec_approval", "close") + "\n", answers{Works: true, Last: id(3)}},
+		"a command":            {turn + logRow(2, "exec_approval", "new") + "\n", answers{Works: true, Last: id(2), Count: 1}},
+		"a patch":              {turn + logRow(2, "patch_approval", "new") + "\n", answers{Works: true, Last: id(2), Count: 1}},
+		"rows of two in a mix": {logRow(2, "exec_approval", "new") + "\n" + logRow(3, "exec_approval", "new") + "\n" + logRow(2, "exec_approval", "close") + "\n", answers{Works: true, Last: id(3), Count: 2}},
 		"quoted":               {turn + "2026-12-14T21:43:08Z  INFO x: " + logRow(2, "exec_approval", "new") + "\n", answers{Works: true}},
 		"a row half written":   {turn + logRow(2, "exec_approval", "new"), answers{Works: true}},
 	} {

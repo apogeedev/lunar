@@ -258,7 +258,10 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	s.pressed(a.presses[run.ID])
 	a.mu.Unlock()
 	sc := parse(frame)
-	r.known = s.Log.Last
+	r.known, r.counted = s.Log.Last, s.Log.Count
+	if d := s.asked(s.Dialog); d != nil && d.Logged && !d.Unsure && d.After == s.Log.Last {
+		r.prior = true
+	}
 	if dir := a.logDir(run); dir != "" {
 		s.Log.read(filepath.Join(dir, logName))
 	}
@@ -414,6 +417,12 @@ func view(r *recorder, sc screen, now int64, seen *launch.Observation) {
 			if s.Script = sc.kind == approvalScreen && s.script() == bound; s.Script {
 				d := shown{ID: req.ID, Call: bound, Rows: whole(sc), Files: sc.destinations, First: now,
 					Logged: s.Log.Works, After: s.Log.Last}
+				// The log was read after the screen. Of what it gained since the
+				// look before, only the answer to the dialog then on screen
+				// surely came before this one.
+				if d.Logged && s.Log.Count > r.counted && !(r.prior && s.Log.Count == r.counted+1) {
+					d.Unsure = true
+				}
 				if sc.shell {
 					d.Heads, d.Height = heads(sc), len(sc.rows)
 				}
@@ -848,10 +857,33 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 	same := func(sc screen) bool {
 		return sameDialog(sc, req) && a.live(run, req, sc) && a.still(run, place, req, sc)
 	}
+	// Where the log can be a moment behind the screen, the screen is read
+	// again after waiting for it, and only that one is acted on.
+	settle := func(sc screen, ok func(screen) bool) (screen, bool, error) {
+		if !lags(place, req, sc) {
+			return sc, true, nil
+		}
+		time.Sleep(logged)
+		frame, err := term.Frame(ctx)
+		if err != nil {
+			return sc, false, err
+		}
+		sc = parse(frame)
+		return sc, ok(sc), nil
+	}
 	if left {
 		return fmt.Errorf("the dialog has left: %w", runs.ErrNotSent)
 	}
-	if sc.kind != approvalScreen && sc.kind != selectionScreen || !same(sc) {
+	showing := func(sc screen) bool { return (sc.kind == approvalScreen || sc.kind == selectionScreen) && same(sc) }
+	if !showing(sc) {
+		return fmt.Errorf("another dialog is showing: %w", runs.ErrNotSent)
+	}
+	from := sc.cursor
+	sc, ok, err := settle(sc, func(sc screen) bool { return sc.cursor == from && showing(sc) })
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return fmt.Errorf("another dialog is showing: %w", runs.ErrNotSent)
 	}
 	target := -1
@@ -867,7 +899,7 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 		return fmt.Errorf("no such choice: %w", runs.ErrNotSent)
 	}
 	wrote := false
-	if _, err := a.highlight(ctx, term, sc, target, &wrote, same); err != nil {
+	if _, err := a.highlight(ctx, term, sc, target, &wrote, same, settle); err != nil {
 		return err
 	}
 	at, outcome := a.now().UnixMilli(), "allowed"
@@ -896,19 +928,27 @@ func (a *Adapter) still(run runs.Run, place state, req request, sc screen) bool 
 		return true
 	}
 	decided, sure := d.receipts(sc)
-	if decided != "" {
+	if decided != "" || d.Unsure {
 		return false
 	}
 	if !d.Logged {
 		return sure
 	}
-	// The log can be a moment behind the screen, which then is to show it.
-	if !sure || d.Decided != "" {
-		time.Sleep(logged)
-	}
 	log := place.Log
 	log.read(filepath.Join(a.logDir(run), logName))
 	return log.Works && log.Last == d.After
+}
+
+// lags reports whether Codex's log can still be behind the screen sc in telling
+// that the dialog of req was answered, so that still is to be asked again of a
+// screen read a moment later: the screen alone would not show it.
+func lags(place state, req request, sc screen) bool {
+	d := place.asked(req.ID)
+	if d == nil || !d.Logged {
+		return false
+	}
+	_, sure := d.receipts(sc)
+	return !sure || d.Decided != ""
 }
 
 func after(wrote bool, err error) error {
@@ -961,9 +1001,11 @@ func sameDialog(sc screen, req request) bool {
 }
 
 // highlight moves the cursor to the option target one key at a time, checking
-// each screen, and leaves term bound to the one that shows it there.
+// each screen, and leaves term bound to the one that shows it there. settle, if
+// not nil, can read a screen that passed same once more before the next key,
+// and says whether that one passes ok.
 func (a *Adapter) highlight(ctx context.Context, term launch.Terminal, sc screen, target int, wrote *bool,
-	same func(screen) bool) (screen, error) {
+	same func(screen) bool, settle func(screen, func(screen) bool) (screen, bool, error)) (screen, error) {
 	for sc.cursor != target {
 		key, next := "Down", sc.cursor+1
 		if target < sc.cursor {
@@ -973,9 +1015,19 @@ func (a *Adapter) highlight(ctx context.Context, term launch.Terminal, sc screen
 			return sc, after(*wrote, err)
 		}
 		*wrote = true
+		on := func(sc screen) bool { return sc.cursor == next && same(sc) }
 		var err error
-		if sc, err = a.await(ctx, term, func(sc screen) bool { return sc.cursor == next && same(sc) }); err != nil {
+		if sc, err = a.await(ctx, term, on); err != nil {
 			return sc, written(err)
+		}
+		if settle == nil {
+			continue
+		}
+		ok := false
+		if sc, ok, err = settle(sc, on); err != nil {
+			return sc, written(err)
+		} else if !ok {
+			return sc, written(fmt.Errorf("the dialog has changed: %w", runs.ErrNotSent))
 		}
 	}
 	return sc, nil
@@ -1024,7 +1076,7 @@ func (a *Adapter) answer(ctx context.Context, run runs.Run, term launch.Terminal
 			return after(wrote, fmt.Errorf("question %d takes no free text: %w", i+1, runs.ErrNotSent))
 		}
 		var err error
-		if sc, err = a.highlight(ctx, term, sc, target, &wrote, on); err != nil {
+		if sc, err = a.highlight(ctx, term, sc, target, &wrote, on, nil); err != nil {
 			return err
 		}
 		if note := strings.TrimSpace(reply.Text); note != "" {

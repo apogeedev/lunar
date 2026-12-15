@@ -203,6 +203,10 @@ type shown struct {
 	// first seen, if Logged. After the next answer it is another that shows.
 	Logged bool   `json:"logged,omitempty"`
 	After  string `json:"after,omitempty"`
+	// Unsure means that an answer was logged between reading the screen that
+	// first showed it and reading the log, which may have been its own: After
+	// may then be past it, and the next look takes it for another.
+	Unsure bool `json:"unsure,omitempty"`
 	// Decided is how it was answered, "allowed" or "denied", as Codex said on
 	// screen or Lunar pressed, or undecidable.
 	Decided string `json:"decided,omitempty"`
@@ -268,7 +272,7 @@ func anchored(heads []string) bool {
 
 // traceable reports whether it can be told that the dialog on screen is still
 // this one, and not another just like it.
-func (d shown) traceable() bool { return d.Logged || anchored(d.Heads) }
+func (d shown) traceable() bool { return !d.Unsure && (d.Logged || anchored(d.Heads)) }
 
 // ran reports whether a finished item surely reads as what the dialog showed.
 func (d shown) ran(i *item, cwd string) bool {
@@ -353,10 +357,14 @@ type recorder struct {
 	// for all that is known, and replaced that one just like it took its place.
 	waiting, replaced bool
 	// known is the last answer that was logged by the look before, and so
-	// before the frame was read.
-	known string
-	key   string
-	n     int
+	// before the frame was read, and counted how many there were then. prior
+	// means that the dialog on screen at that look was a script's, not
+	// answered by then: its answer may come before the frame.
+	known   string
+	counted int
+	prior   bool
+	key     string
+	n       int
 }
 
 func (r *recorder) add(kind string, v any) {
@@ -729,10 +737,16 @@ func (r *recorder) look(sc screen) {
 		// and was read after it, so the look after the next answer tells.
 		another := decided != ""
 		if d.Logged && s.Log.Works {
-			another = d.After < r.known
+			another = d.After < r.known || d.Unsure
 		}
 		if another && here {
 			here, r.waiting, r.replaced = false, false, true
+			if d.Unsure {
+				// Nothing tells its command from that of the one now on screen.
+				s.Scripted = slices.Delete(s.Scripted, at, at+1)
+				at--
+				continue
+			}
 		}
 		if d.Heads != nil {
 			if decided != "" && (decided != undecidable || d.Decided == "") {

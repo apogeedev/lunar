@@ -33,7 +33,9 @@ type answers struct {
 	// another RUST_LOG, and then its silence means nothing.
 	Works bool `json:"works,omitempty"`
 	// Last is the last answer to an approval. While it stays, so does the dialog.
-	Last string `json:"last,omitempty"`
+	// Count is how many answers there were.
+	Last  string `json:"last,omitempty"`
+	Count int    `json:"count,omitempty"`
 }
 
 // submission is a row about something the user did. Only its start is read, as
@@ -79,7 +81,10 @@ func (l *answers) read(path string) {
 		case "exec_approval", "patch_approval", "resolve_elicitation", "request_permissions_response":
 			// Each has several rows, which can come after those of a later one. The
 			// IDs are in the order they were made.
-			l.Last = max(l.Last, string(m[1]))
+			if id := string(m[1]); id > l.Last {
+				l.Last = id
+				l.Count++
+			}
 		}
 	}
 }
