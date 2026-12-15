@@ -152,8 +152,9 @@ export function paintAgent({ runtime, model, effort }, chosen, checked) {
 let remembers;
 const remembered = new Promise((resolve) => { remembers = resolve; });
 
-// Where unsent New card texts are kept, once the sweep has read the instance.
-export const cardTexts = () => remembered;
+// Where unsent New card and bug report texts are kept, once the sweep has read
+// the instance.
+export const unsentTexts = () => remembered;
 
 // Clears delivered prompts even when no launcher or conversation shows them.
 export function initLauncher({ folders }) {

@@ -289,7 +289,8 @@ run it makes, the first message showing only the report while the recorded turn
 has Lunar's instructions too, a scripted title that replaces the first one
 without a reload, and failed, lost and refused launches, each ending in one card
 and one live run. A model ID too long for the launch request is refused before a
-card is made.
+card is made. Unsent text is checked to outlast closing the dialog, a reload and a
+refused report, and to be gone once the report has a card.
 
 `conversation.mjs` needs `go` and `tmux`: it seeds
 real tmux runs with scripted events through `qa/smoke/seed`, as nothing here

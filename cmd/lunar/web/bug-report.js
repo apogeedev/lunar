@@ -2,7 +2,7 @@
 // starts an agent on it in Lunar's data folder.
 import { createBugReport, launchRun, loadRunByKey } from "./adapter.js";
 import { button, el, icon } from "./dom.js";
-import { CHANGED, CHECK_MS, CROSS, inspect, LAUNCH_ERRORS, modelMemory, paintAgent, paintMode, ROUND, savedModels, SEND } from "./launcher.js";
+import { CHANGED, CHECK_MS, CROSS, inspect, LAUNCH_ERRORS, modelMemory, paintAgent, paintMode, ROUND, savedModels, SEND, unsentTexts } from "./launcher.js";
 import { isBlank, keepShown, select } from "./launch-model.js";
 import { createMenu } from "./menu.js";
 
@@ -25,6 +25,23 @@ const UNCONFIRMED = "Couldnâ€™t confirm the launch. Send again to retry; it wonâ
 const same = (a, b) => ["runtime", "model", "effort"].every((k) => a[k] === b[k]);
 const launchBody = (key, selection, prompt) => ({ key, folderId: DATA_FOLDER, ...selection, prompt });
 const fits = (body) => new TextEncoder().encode(JSON.stringify(body)).length <= LAUNCH_FIELDS;
+
+// The unsent report. Until the browser's store is known, the page holds the last
+// edit or clear, so that a reopened dialog starts from it.
+let texts = null;
+let unstored = null;
+const savedText = () => unstored ?? texts?.bugReportText() ?? "";
+
+function keepText(text) {
+  if (texts) texts.saveBugReportText(text);
+  else unstored = text;
+}
+
+const textsKnown = unsentTexts().then((memory) => {
+  texts = memory;
+  if (unstored !== null) texts.saveBugReportText(unstored);
+  unstored = null;
+});
 
 // Opens the dialog, made by `openDialog`. `runtimes` is the source Settings reads
 // and `settings` that of the permission mode. `onStarted(card, run)` shows the
@@ -56,6 +73,7 @@ export function openBugReport({ runtimes, settings, openDialog, onStarted, onClo
   const hint = el("p", { class: "launch-hint", role: "status" });
   const retry = button("Retry", { class: "launch-retry", hidden: "" }, () => load(true));
   const text = el("textarea", { id: "bug-report", autofocus: "", placeholder: "Describe the bug" });
+  text.value = savedText();
   const error = el("p", { class: "notice", role: "alert" });
   const close = button("", { class: "icon-button", "aria-label": "Close" }, () => dialog.close());
   close.append(icon(CROSS, 12, 1.6, ROUND));
@@ -160,7 +178,17 @@ export function openBugReport({ runtimes, settings, openDialog, onStarted, onClo
     // A held Enter must not send again after a refusal.
     if (!event.repeat) form.requestSubmit();
   });
-  text.addEventListener("input", () => { send.disabled = !ready(); });
+  text.addEventListener("input", () => {
+    keepText(text.value);
+    send.disabled = !ready();
+  });
+  // Stored text that arrives late fills a field nothing was typed in. One that was
+  // edited already shows what is kept, and one whose report has a card shows that.
+  if (!texts) textsKnown.then(() => {
+    if (report || text.value === savedText()) return;
+    text.value = savedText();
+    send.disabled = !ready();
+  });
 
   // Whether the runtimes still offer the selection. Returns the reason if not.
   async function stale(selection) {
@@ -197,7 +225,12 @@ export function openBugReport({ runtimes, settings, openDialog, onStarted, onClo
     const changed = await stale(selection);
     if (changed) return { message: changed };
     try {
-      report ??= await createBugReport(text.value, url, selection.runtime);
+      if (!report) {
+        const sent = text.value;
+        report = await createBugReport(sent, url, selection.runtime);
+        // The card holds the text now. Newer text, from another tab, stays.
+        if (savedText() === sent) keepText("");
+      }
     } catch (failure) {
       console.error(failure);
       return { message: ERRORS[failure.code] ?? NOT_CREATED };

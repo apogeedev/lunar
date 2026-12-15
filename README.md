@@ -59,7 +59,9 @@ anything, and to write a report for Lunar's maintainers both in the conversation
 and on the card, under "## Bug report". Lunar sends that report nowhere. The
 card's title starts with "[debug]". To generate the rest of it, your description
 is sent to OpenAI through your Codex account, whichever agent you choose; without
-a signed-in Codex the card keeps its first words there.
+a signed-in Codex the card keeps its first words there. The browser keeps an
+unsent report, also when you close the dialog or reload the page, until it has a
+card.
 
 Settings > Folders registers the directories agents may work in. "Add folder…"
 opens the macOS folder chooser; any existing, readable directory is accepted,

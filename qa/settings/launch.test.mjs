@@ -164,6 +164,48 @@ test("unavailable storage keeps New card texts for the page", () => {
   assert.equal(memory.cardText("alpha"), "");
 });
 
+test("the bug report text is kept per instance until cleared", () => {
+  const storage = fakeStorage();
+  const memory = createMemory(() => storage, "i");
+  assert.equal(memory.bugReportText(), "");
+  memory.saveBugReportText("It broke\n  twice\n");
+  const later = createMemory(() => storage, "i"); // as after a reload
+  assert.equal(later.bugReportText(), "It broke\n  twice\n");
+  assert.equal(createMemory(() => storage, "j").bugReportText(), "");
+  memory.saveBugReportText("");
+  assert.equal(later.bugReportText(), "");
+  assert.equal(storage.values.size, 0);
+  storage.values.set("lunar.bug-report.i", '{"text":3}');
+  assert.equal(later.bugReportText(), "");
+});
+
+test("the bug report text never mixes with prompts or New card texts", () => {
+  for (const storage of [fakeStorage(), null]) {
+    const memory = createMemory(() => storage, "i");
+    const draft = { text: "prompt", rev: "1", pending: [{ key: "k", rev: "1" }] };
+    memory.saveDraft("", draft);
+    memory.saveCardText("", "card text");
+    memory.saveBugReportText("report");
+    assert.deepEqual(memory.draft(""), draft);
+    assert.equal(memory.cardText(""), "card text");
+    assert.deepEqual(memory.pending(), [""]);
+    memory.saveDraft("", null);
+    memory.saveCardText("", "");
+    assert.equal(memory.bugReportText(), "report");
+    memory.saveCardText("", "card text");
+    memory.saveBugReportText("");
+    assert.equal(memory.cardText(""), "card text");
+  }
+});
+
+test("unavailable storage keeps the bug report text for the page", () => {
+  const memory = createMemory(() => { throw new Error("denied"); }, "i");
+  memory.saveBugReportText("kept");
+  assert.equal(memory.bugReportText(), "kept");
+  memory.saveBugReportText("");
+  assert.equal(memory.bugReportText(), "");
+});
+
 const view = (kickoff, state = "ready") => ({ run: { id: "r", state }, kickoff: { state: kickoff } });
 const submitted = (text = "go") => claim(edit({ text: "" }, text, "1"), text, "1", () => "k").draft;
 

@@ -1,5 +1,5 @@
 import { ARROW, clickSequence, dismissOutside, icon } from "./dom.js";
-import { cardTexts, initLauncher, openLauncher } from "./launcher.js";
+import { initLauncher, openLauncher, unsentTexts } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
 import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadRuns, loadVersion } from "./adapter.js";
@@ -471,7 +471,7 @@ function keepCardText(slug, text) {
   else unstored.set(slug, text);
 }
 
-const textsKnown = cardTexts().then((memory) => {
+const textsKnown = unsentTexts().then((memory) => {
   texts = memory;
   for (const [slug, text] of unstored) texts.saveCardText(slug, text);
   unstored.clear();
