@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -1202,55 +1201,6 @@ type following struct {
 	cursor string
 	// clock is the adapter's, in Unix milliseconds. Each look takes 5s.
 	clock int64
-	// answers counts the rows of the log that say an approval was answered.
-	answers int
-}
-
-// logRow is a row of Codex's log, as 0.177.4 writes it, about the nth thing the
-// user did.
-func logRow(n int, op, rest string) string { return logRowAt(scriptStart, n, op, rest) }
-
-// logRowAt is logRow at a time in Unix milliseconds.
-func logRowAt(at int64, n int, op, rest string) string {
-	return time.UnixMilli(at).UTC().Format("2006-01-02T15:04:05.000000Z") + fmt.Sprintf(`  INFO session_loop{thread_id=01a27682-65f2-7cc2-9b7c-405d17637e52}:submission_dispatch{`+
-		`otel.name="op.dispatch.%s" submission.id="01a27682-7e22-7e33-a696-%012x" codex.op="%s"}: codex_core::session::handlers: %s`, op, n, op, rest)
-}
-
-// logs gives the run a Codex that keeps a log, with the turn in it.
-func (f *following) logs() *following {
-	f.t.Helper()
-	f.a.opts.Dir = f.t.TempDir()
-	if err := os.MkdirAll(f.a.logDir(f.run), 0o700); err != nil {
-		f.t.Fatal(err)
-	}
-	f.log(logRow(0, "turn_input", "new"))
-	return f
-}
-
-func (f *following) log(row string) {
-	f.t.Helper()
-	w, err := os.OpenFile(filepath.Join(f.a.logDir(f.run), logName), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err == nil {
-		_, err = w.WriteString(row + "\n")
-		err = errors.Join(err, w.Close())
-	}
-	if err != nil {
-		f.t.Error(err)
-	}
-}
-
-// took logs that Codex took an answer to the approval on screen, when answer
-// gives one.
-func (f *following) took() {
-	f.t.Helper()
-	f.tookAt(f.clock - 4500)
-}
-
-func (f *following) tookAt(at int64) {
-	f.t.Helper()
-	f.answers++
-	f.log(logRowAt(at, f.answers, "exec_approval", "new"))
-	f.log(logRowAt(at, f.answers, "exec_approval", "close time.busy=13.2µs time.idle=19.0µs"))
 }
 
 // refuses fails unless Lunar presses nothing for req on these screens.
@@ -1488,7 +1438,7 @@ func TestScriptAsksAgainWhileTheFirstRuns(t *testing.T) {
 		next := said(scriptFrame(0), approved)
 		if answered {
 			f.answer(first, scriptFrame(0), "allow")
-			// Without a log, what begins sooner may be an earlier dialog's.
+			// What begins sooner may be an earlier dialog's.
 			ran = at(scriptStart, f.clock-3900, ranCommand("completed", "touch /x"))
 		} else {
 			// Lunar has not looked since: what it shows is not the dialog asked about.
@@ -1520,303 +1470,106 @@ func TestScriptAsksAgainWhileTheFirstRuns(t *testing.T) {
 	}
 }
 
-// A dialog as tall as the pane hides what Codex says of the one before it, and
-// its log tells the two apart.
-func TestScriptDialogFillsThePane(t *testing.T) {
+// Where the screen would not show that another dialog took its place, a script's
+// dialog is published but takes no answer, and nothing is told of how it went.
+func TestScriptDialogThatCannotBeTraced(t *testing.T) {
 	tall := strings.TrimPrefix(scriptFrame(0), turn)
 	if got := heads(parse(tall)); len(got) != 0 {
 		t.Fatal(got)
 	}
-	for name, byLunar := range map[string]bool{"answered by Lunar": true, "answered in tmux": false} {
-		f := follow(t, scriptCall).logs()
-		first := f.asked(tall)
-		// Lunar has not looked since it was answered, nor does the log say so yet.
-		ran := f.waited(ranCommand("completed", "touch /x"))
-		if byLunar {
-			f.answer(first, tall, "allow")
-			ran = at(scriptStart, f.clock-4400, ranCommand("completed", "touch /x"))
-			f.took()
-		} else {
-			late := make(chan struct{})
-			go func() {
-				defer close(late)
-				time.Sleep(logged / 3)
-				f.took()
-			}()
-			f.refuses(first, tall)
-			<-late
-		}
-		f.refuses(first, tall)
-		// This screen may have been read before the answer. The next was not.
-		if id, published, resolved := f.see(tall); id != first.ID || len(published)+len(resolved) != 0 {
-			t.Fatal(name, id, published, resolved)
-		}
-		f.refuses(first, tall)
-		id, published, resolved := f.see(tall)
-		if id == first.ID || len(published) != 1 || published[0].ID != id || !slices.Equal(resolved, []string{first.ID + " closed"}) {
-			t.Fatal(name, id, published, resolved)
-		}
-		f.refuses(first, tall)
-		if again, published, resolved := f.see(tall); again != id || len(published)+len(resolved) != 0 {
-			t.Fatal(name, again, published, resolved)
-		}
-		// The second is answered while the command of the first still runs.
-		f.answer(published[0], tall, "allow")
-		f.took()
-		ranToo := at(scriptStart, f.clock-4400, ranCommand("completed", "touch /x"))
-		f.see(composerFrame(placeholder))
-		if _, _, resolved := f.see(composerFrame(placeholder), ran, ranToo); !slices.Equal(resolved, []string{first.ID + " allowed", id + " allowed"}) {
-			t.Fatal(name, resolved)
-		}
-	}
-}
-
-// reel is a terminal whose screen moves on with each read, as one that changes
-// by itself: the last frame stays. read, if set, runs before the nth read.
-type reel struct {
-	frames []string
-	reads  int
-	read   func(n int)
-	writes []string
-}
-
-func (r *reel) Frame(context.Context) (string, error) {
-	r.reads++
-	if r.read != nil {
-		r.read(r.reads)
-	}
-	frame := r.frames[min(r.reads, len(r.frames))-1]
-	return frame, nil
-}
-
-func (r *reel) Solid(ctx context.Context) (string, error) { return r.Frame(ctx) }
-
-func (r *reel) Keys(_ context.Context, keys ...string) error {
-	r.writes = append(r.writes, strings.Join(keys, " "))
-	return nil
-}
-
-func (r *reel) Paste(_ context.Context, text string) error {
-	r.writes = append(r.writes, "paste:"+text)
-	return nil
-}
-
-// While Respond waits for the log, the dialog can leave: it then acts on no
-// screen read before the wait.
-func TestRespondReadsAgainAfterWaitingForTheLog(t *testing.T) {
-	tall := strings.TrimPrefix(scriptFrame(0), turn)
-	moved := strings.Replace(strings.Replace(tall, "› 1. ", "  1. ", 1), "  2. ", "› 2. ", 1)
-	if parse(moved).cursor != 1 {
-		t.Fatal("the second row is not highlighted")
-	}
-	for name, c := range map[string]struct {
-		outcome string
-		frames  []string
-		// output is the read before which the script's output is recorded.
-		output int
-		want   error
-		wrote  []string
-	}{
-		"gone before the first key":       {"allow", []string{tall, composerFrame(placeholder)}, 2, runs.ErrNotSent, nil},
-		"ended before the first key":      {"allow", []string{tall, tall}, 2, runs.ErrNotSent, nil},
-		"gone after the cursor moved":     {"always", []string{tall, tall, moved, composerFrame(placeholder)}, 4, launch.ErrUnconfirmed, []string{"Down"}},
-		"ended after the cursor moved":    {"always", []string{tall, tall, moved, moved}, 4, launch.ErrUnconfirmed, []string{"Down"}},
-		"still there after both waits":    {"always", []string{tall, tall, moved, moved}, 0, nil, []string{"Down", "Enter"}},
-		"still there after the first one": {"allow", []string{tall, tall}, 0, nil, []string{"Enter"}},
+	edit := turn + editFrame("/work/repo/a")
+	patched := ranInScript("completed", `{"/work/repo/a":{"type":"add"}}`)
+	for name, c := range map[string]struct{ frame, line string }{
+		"fills the pane": {tall, ranCommand("completed", "touch /x")},
+		"a patch":        {edit, patched},
 	} {
-		f := follow(t, scriptCall).logs()
-		req := f.asked(tall)
-		raw, _ := json.Marshal(req)
-		r := &reel{frames: c.frames, read: func(n int) {
-			if n == c.output {
-				appendTo(t, f.path, scriptOutput)
+		f := follow(t, scriptCall)
+		seen := observe(t, f.a, f.run, c.frame, "")
+		f.cursor = seen.Cursor
+		f.clock += 5000
+		var req request
+		last := seen.Records[len(seen.Records)-1]
+		if err := json.Unmarshal(last.Payload, &req); err != nil || last.Kind != runs.EventRequest ||
+			seen.SelectorRequestID != "" || seen.OffScreen != req.ID {
+			t.Fatalf("%s: %+v, %v", name, seen, err)
+		}
+		f.refuses(req, c.frame)
+		// Another just like it may be what shows now.
+		if _, published, resolved := f.see(c.frame, f.waited(c.line)); len(published)+len(resolved) != 0 {
+			t.Fatal(name, published, resolved)
+		}
+		f.refuses(req, c.frame)
+		var got []string
+		for _, line := range []string{f.waited(c.line), scriptOutput} {
+			_, _, resolved := f.see(said(composerFrame(placeholder), approved), line)
+			got = append(got, resolved...)
+		}
+		if !slices.Equal(got, []string{req.ID + " closed"}) {
+			t.Errorf("%s: resolved %v", name, got)
+		}
+	}
+	// Below a message that is still there, nothing can have been said unseen.
+	f := follow(t, scriptCall)
+	f.answer(f.asked(scriptFrame(0)), scriptFrame(0), "allow")
+}
+
+// A screen that cannot be compared with the one before says nothing, but the next
+// can still tell how it went.
+func TestScriptScreenThatTellsNothing(t *testing.T) {
+	idle := composerFrame(placeholder)
+	for name, c := range map[string]struct {
+		next string
+		want string
+	}{
+		"the next one tells": {said(idle, approved), "allowed"},
+		"two were answered":  {said(idle, approved, approved), ""},
+		// Older rows came back, and stay.
+		"below older rows":       {"› Older\n\n• Done\n\n" + said(idle, approved), "allowed"},
+		"two answers below them": {"› Older\n\n• Done\n\n" + said(idle, approved, approved), ""},
+		"none tells":             {idle, ""},
+	} {
+		f := follow(t, scriptCall)
+		req := f.asked(scriptFrame(0))
+		f.answer(req, scriptFrame(0), "allow")
+		var got []string
+		for i, frame := range []string{idle, c.next, c.next, c.next, c.next} {
+			var lines []string
+			if i == 0 {
+				lines = []string{f.waited(ranCommand("completed", "touch /x")), scriptOutput}
 			}
-		}}
-		answer := launch.Answer{Outcome: c.outcome}
-		if c.outcome == "always" {
-			answer = launch.Answer{Answers: []launch.Reply{{Selected: []string{req.Options[1].Label}}}}
+			_, _, resolved := f.see(frame, lines...)
+			got = append(got, resolved...)
 		}
-		err := f.a.Respond(context.Background(), f.run, r, raw, answer)
-		if c.want == nil && err != nil || c.want != nil && !errors.Is(err, c.want) || !slices.Equal(r.writes, c.wrote) {
-			t.Errorf("%s: %v, wrote %v", name, err, r.writes)
+		want := []string{req.ID + " closed"}
+		if c.want != "" {
+			want = append(want, req.ID+" "+c.want)
 		}
-		if c.want == launch.ErrUnconfirmed && errors.Is(err, runs.ErrNotSent) {
-			t.Errorf("%s: %v", name, err)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: resolved %v, want %v", name, got, want)
+		}
+		var s state
+		if err := json.Unmarshal([]byte(f.cursor), &s); err != nil || len(s.Scripted) != 0 {
+			t.Errorf("%s: kept %+v, %v", name, s.Scripted, err)
 		}
 	}
 }
 
-// An answer logged after the screen was read, and before the log, may be to
-// the dialog on that screen: its request takes no answer, and the next look
-// gives the dialog then on screen a request of its own.
-func TestScriptAnsweredBeforeItsScreenWasObserved(t *testing.T) {
-	tall := strings.TrimPrefix(scriptFrame(0), turn)
-	f := follow(t, scriptCall).logs()
-	first := f.asked(tall)
-	f.took()
-	if id, published, resolved := f.see(tall); id != first.ID || len(published)+len(resolved) != 0 {
-		t.Fatal(id, published, resolved)
-	}
-	// The screen of the second is read, which is then answered in tmux.
-	f.took()
-	id, published, resolved := f.see(tall)
-	if id != "" || len(published) != 1 || !slices.Equal(resolved, []string{first.ID + " closed"}) {
-		t.Fatal(id, published, resolved)
-	}
-	second := published[0]
-	f.refuses(second, tall)
-	// A third just like it now shows.
-	id, published, resolved = f.see(tall)
-	if id == "" || id == second.ID || id == first.ID || len(published) != 1 || published[0].ID != id ||
-		!slices.Equal(resolved, []string{second.ID + " closed"}) {
-		t.Fatal(id, published, resolved)
-	}
-	f.refuses(first, tall)
-	f.refuses(second, tall)
-	f.answer(published[0], tall, "allow")
-	f.took()
-}
-
-// Lunar's own answer to the dialog before is the one answer that can come
-// between reading the next screen and the log.
-func TestScriptAnswerOfTheDialogBefore(t *testing.T) {
-	tall := strings.TrimPrefix(scriptFrame(0), turn)
-	other := strings.Replace(tall, "touch /x", "touch /y", 1)
-	f := follow(t, scriptCall).logs()
-	first := f.asked(tall)
-	f.answer(first, tall, "allow")
-	f.took()
+// Where nothing above the dialog is as it was, it may be the next one just like
+// it, so it gets a request of its own, and the old one answers nothing.
+func TestScriptDialogUnderOtherRows(t *testing.T) {
+	f := follow(t, scriptCall)
+	first := f.asked(scriptFrame(0))
+	other := "• Hello\n\n" + strings.TrimPrefix(scriptFrame(0), turn)
+	f.refuses(first, other)
 	id, published, resolved := f.see(other)
-	if id == "" || len(published) != 1 || published[0].ID != id || !slices.Equal(resolved, []string{first.ID + " closed"}) {
+	if len(published) != 1 || id != published[0].ID || id == first.ID || !slices.Equal(resolved, []string{first.ID + " closed"}) {
 		t.Fatal(id, published, resolved)
 	}
-	// Two answers since are one too many.
-	f.took()
-	f.took()
-	id, published, _ = f.see(tall)
-	if id != "" || len(published) != 1 {
-		t.Fatal(id, published)
+	f.refuses(first, other)
+	if again, published, resolved := f.see(other); again != id || len(published)+len(resolved) != 0 {
+		t.Fatal(again, published, resolved)
 	}
-	f.refuses(published[0], tall)
-}
-
-// Where neither the screen nor the log would show that another dialog took its
-// place, a script's dialog is published but takes no answer.
-func TestScriptDialogThatCannotBeTraced(t *testing.T) {
-	tall := strings.TrimPrefix(scriptFrame(0), turn)
-	for name, f := range map[string]*following{
-		"no log":     follow(t, scriptCall),
-		"silent log": follow(t, scriptCall).logs(),
-	} {
-		if name == "silent log" {
-			if err := os.Truncate(filepath.Join(f.a.logDir(f.run), logName), 0); err != nil {
-				t.Fatal(err)
-			}
-			f.log("2026-12-14T21:43:08.034890Z  WARN codex_core: something else")
-		}
-		for _, frame := range []string{tall, editFrame("/work/repo/a")} {
-			seen := observe(t, f.a, f.run, frame, "")
-			if len(seen.Records) == 0 {
-				t.Fatal(name, ": not published")
-			}
-			var req request
-			last := seen.Records[len(seen.Records)-1]
-			if err := json.Unmarshal(last.Payload, &req); err != nil || last.Kind != runs.EventRequest ||
-				seen.SelectorRequestID != "" || seen.OffScreen != req.ID {
-				t.Fatalf("%s: %+v, %v", name, seen, err)
-			}
-			f.refuses(req, frame)
-		}
-		// Below a message that is still there, nothing can have been said unseen.
-		id := f.asked(scriptFrame(0))
-		f.answer(id, scriptFrame(0), "allow")
-	}
-	// The log that told of it has gone.
-	f := follow(t, scriptCall).logs()
-	req := f.asked(tall)
-	if err := os.RemoveAll(f.a.logDir(f.run)); err != nil {
-		t.Fatal(err)
-	}
-	f.refuses(req, tall)
-}
-
-func TestLogTellsOfAnswers(t *testing.T) {
-	path := filepath.Join(t.TempDir(), logName)
-	write := func(rows string) {
-		t.Helper()
-		if err := os.WriteFile(path, []byte(rows), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	id := func(n int) string { return submission.FindStringSubmatch(logRow(n, "exec_approval", "new"))[2] }
-	turn := logRow(1, "turn_input", "new") + "\n"
-	for name, c := range map[string]struct {
-		rows string
-		want answers
-	}{
-		"empty":                {"", answers{}},
-		"another filter":       {"2026-12-14T21:43:08Z  WARN codex_core: x\n", answers{}},
-		"a turn":               {turn, answers{Works: true}},
-		"a command":            {turn + logRow(2, "exec_approval", "new") + "\n", answers{Works: true, Last: id(2), Count: 1}},
-		"a patch":              {turn + logRow(2, "patch_approval", "new") + "\n", answers{Works: true, Last: id(2), Count: 1}},
-		"rows of two in a mix": {logRow(2, "exec_approval", "new") + "\n" + logRow(3, "exec_approval", "new") + "\n" + logRow(2, "exec_approval", "close") + "\n", answers{Works: true, Last: id(3), Count: 2}},
-		"quoted":               {turn + "2026-12-14T21:43:08Z  INFO x: " + logRow(2, "exec_approval", "new") + "\n", answers{Works: true}},
-		"a row half written":   {turn + logRow(2, "exec_approval", "new"), answers{Works: true}},
-	} {
-		write(c.rows)
-		var got answers
-		got.read(path)
-		if got.Offset != int64(strings.LastIndex(c.rows, "\n")+1) {
-			t.Errorf("%s: read to %d", name, got.Offset)
-		}
-		if len(got.times) != c.want.Count || slices.ContainsFunc(got.times, func(at int64) bool { return at != scriptStart }) {
-			t.Errorf("%s: answered at %v", name, got.times)
-		}
-		if len(got.Recent) != c.want.Count {
-			t.Errorf("%s: recent answers %v", name, got.Recent)
-		}
-		if got.Offset, got.times, got.Recent = 0, nil, nil; !reflect.DeepEqual(got, c.want) {
-			t.Errorf("%s: %+v", name, got)
-		}
-	}
-	// It is read on from where it was, and anew once replaced.
-	var got answers
-	write(turn + logRow(2, "exec_approval", "new"))
-	got.read(path)
-	write(turn + logRow(2, "exec_approval", "new") + "\n")
-	if got.read(path); got.Last != id(2) {
-		t.Fatalf("%+v", got)
-	}
-	write(logRow(3, "exec_approval", "new") + "\n")
-	if got.read(path); got.Last != id(3) {
-		t.Fatalf("%+v", got)
-	}
-}
-
-// A run's Codex logs to a directory of the run, which goes with it.
-func TestRunKeepsItsLogApart(t *testing.T) {
-	a := New(Options{Binary: "sh", Home: "/home/codex", Dir: t.TempDir()})
-	run := runs.Run{ID: "r", Spec: runs.Spec{Mode: "auto"}}
-	c, err := a.Command(context.Background(), launch.Start{Run: run})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Join(a.opts.Dir, "r", "log")
-	if !slices.Contains(c.Argv, fmt.Sprintf("log_dir=%q", dir)) {
-		t.Fatal(c.Argv)
-	}
-	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatal(info, err)
-	}
-	if err := a.End(context.Background(), run); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(a.opts.Dir, "r", "home")); err != nil {
-		t.Fatal(err)
-	}
+	f.answer(published[0], other, "allow")
 }
 
 func TestReceipts(t *testing.T) {
@@ -1836,12 +1589,17 @@ func TestReceipts(t *testing.T) {
 		"nothing in common":        {[]string{prompt}, []string{approved}, false, ""},
 		"nothing to compare":       {nil, []string{approved}, false, ""},
 		"only a message was added": {[]string{prompt}, []string{prompt, "• Hello"}, false, ""},
+		"older rows above":         {[]string{prompt, other}, []string{"› Go", approved, prompt, other, canceled}, false, "denied"},
+		"older below the top one":  {[]string{"› Go", prompt, other}, []string{"› Go", "• Hello", prompt, other, approved}, false, "allowed"},
+		"older, nothing new":       {[]string{"› Go", prompt}, []string{"› Go", "• Hello", prompt}, false, ""},
+		"not below all it had":     {[]string{"› Go", other, prompt}, []string{"• Hello", prompt, approved}, false, ""},
+		"no prompt to go by":       {[]string{"• Hello"}, []string{other, "• Hello", approved}, false, ""},
 	} {
 		d := shown{Heads: c.before, Height: len(c.after)}
 		if c.taller {
 			d.Height--
 		}
-		if got, sure := d.receipts(screen{rows: c.after}); got != c.want || got == "" && sure != (name == "nothing new" || name == "only a message was added") {
+		if got, sure := d.receipts(screen{rows: c.after}); got != c.want || got == "" && sure != slices.Contains([]string{"nothing new", "only a message was added", "older, nothing new"}, name) {
 			t.Errorf("%s: %q, sure %v", name, got, sure)
 		}
 	}
@@ -1867,9 +1625,13 @@ func TestScriptDenialIsNotAnothers(t *testing.T) {
 		// The first receipt may have scrolled away.
 		"not all in view": {strings.TrimPrefix(said(scriptFrame(0), approved), turn), tail, false, ""},
 	} {
-		f := follow(t, scriptCall).logs()
-		req := f.asked(c.first)
-		f.took()
+		f := follow(t, scriptCall)
+		// One that cannot be told from the next takes no answer, but is published.
+		_, published, _ := f.see(c.first)
+		if len(published) != 1 {
+			t.Fatal(name, published)
+		}
+		req := published[0]
 		lines := append([]string{at(scriptStart, scriptStart+900, ranCommand("declined", "touch /x"))}, end...)
 		var resolved []string
 		if c.late {
@@ -1890,36 +1652,6 @@ func TestScriptDenialIsNotAnothers(t *testing.T) {
 	}
 }
 
-// A patch does not tell when it began, so one that ends while the dialog of
-// another with the same files waits leaves that as it is.
-func TestScriptPatchOfTheSameFiles(t *testing.T) {
-	frame := editFrame("/work/repo/a")
-	patched := func(began int64) string {
-		return at(scriptStart, began, ranInScript("completed", `{"/work/repo/a":{"type":"add"}}`))
-	}
-	f := follow(t, scriptCall).logs()
-	req := f.asked(frame)
-	for range 2 {
-		if id, published, resolved := f.see(frame, patched(scriptStart+1500)); id != req.ID || len(published)+len(resolved) != 0 {
-			t.Fatal(id, published, resolved)
-		}
-	}
-	// Nor is it a sign once the dialog was answered in tmux.
-	g := follow(t, scriptCall).logs()
-	was := g.asked(frame)
-	g.took()
-	if _, _, resolved := g.see(composerFrame(placeholder), patched(scriptStart+1500)); !slices.Equal(resolved, []string{was.ID + " closed"}) {
-		t.Fatal(resolved)
-	}
-	// What Lunar let through is its own, and the next one just like it another.
-	f.answer(req, frame, "allow")
-	f.took()
-	id, published, resolved := f.see(frame, patched(f.clock-4400))
-	if !slices.Equal(resolved, []string{req.ID + " allowed"}) || len(published) != 1 || id == req.ID {
-		t.Fatal(id, published, resolved)
-	}
-}
-
 // editFrame is the dialog of an edit.
 func editFrame(files ...string) string {
 	about := ""
@@ -1931,35 +1663,33 @@ func editFrame(files ...string) string {
 
 // Only what a dialog showed says how it went, on screen or after it has left.
 func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
-	const moved = `{"/work/repo/a":{"type":"update","unified_diff":"","move_path":"/work/repo/b"}}`
 	for name, c := range map[string]struct {
-		frame  string
 		answer string
 		line   string
 		want   string
 	}{
-		"its command":           {scriptFrame(0), "allow", ranCommand("completed", "touch /x"), "allowed"},
-		"failed":                {scriptFrame(0), "allow", ranCommand("failed", "touch /x"), "allowed"},
-		"declined":              {scriptFrame(0), "deny", ranCommand("declined", "touch /x"), "denied"},
-		"not what was pressed":  {scriptFrame(0), "allow", ranCommand("declined", "touch /x"), ""},
-		"another command":       {scriptFrame(0), "allow", ranCommand("completed", "ls"), ""},
-		"another, declined":     {scriptFrame(0), "deny", ranCommand("declined", "ls"), ""},
-		"a longer command":      {scriptFrame(0), "allow", ranCommand("completed", "touch /x /y"), ""},
-		"a patch":               {scriptFrame(0), "allow", ranInScript("completed", `{"/x":{"type":"add"}}`), ""},
-		"its files":             {editFrame("/work/repo/a", "/work/repo/b"), "allow", ranInScript("completed", moved), "allowed"},
-		"its files, denied":     {editFrame("/work/repo/a", "/work/repo/b"), "deny", ranInScript("declined", moved), "denied"},
-		"other files":           {editFrame("/work/repo/a"), "allow", ranInScript("completed", moved), ""},
-		"unnamed files":         {editFrame(), "allow", ranInScript("completed", moved), ""},
-		"no files":              {editFrame(), "allow", ranInScript("completed", `{}`), ""},
-		"a command for an edit": {editFrame("/work/repo/a"), "allow", ranCommand("completed", "touch /work/repo/a"), ""},
+		"its command":          {"allow", ranCommand("completed", "touch /x"), "allowed"},
+		"failed":               {"allow", ranCommand("failed", "touch /x"), "allowed"},
+		"declined":             {"deny", ranCommand("declined", "touch /x"), "denied"},
+		"not what was pressed": {"allow", ranCommand("declined", "touch /x"), ""},
+		"another command":      {"allow", ranCommand("completed", "ls"), ""},
+		"another, declined":    {"deny", ranCommand("declined", "ls"), ""},
+		"a longer command":     {"allow", ranCommand("completed", "touch /x /y"), ""},
+		"a patch":              {"allow", ranInScript("completed", `{"/x":{"type":"add"}}`), ""},
 	} {
+		frame, left := scriptFrame(0), said(composerFrame(placeholder), approved)
+		if c.answer == "deny" {
+			left = said(composerFrame(placeholder), canceled)
+		}
+		// Answered by Lunar, while it is on screen. The next look tells that no
+		// other was answered by then.
+		f := follow(t, scriptCall)
+		req := f.asked(frame)
+		f.answer(req, frame, c.answer)
+		_, _, resolved := f.see(frame, f.waited(c.line))
+		id, _, more := f.see(frame)
+		resolved = append(resolved, more...)
 		var want []string
-		// Answered by Lunar, while it is on screen.
-		f := follow(t, scriptCall).logs()
-		req := f.asked(c.frame)
-		f.answer(req, c.frame, c.answer)
-		f.took()
-		id, _, resolved := f.see(c.frame, f.waited(c.line))
 		if c.want != "" {
 			want = []string{req.ID + " " + c.want}
 		}
@@ -1967,23 +1697,23 @@ func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
 			t.Errorf("%s: on screen %q, resolved %v", name, id, resolved)
 		}
 		// After it has left.
-		f = follow(t, scriptCall).logs()
-		req = f.asked(c.frame)
-		f.answer(req, c.frame, c.answer)
-		f.took()
+		f = follow(t, scriptCall)
+		req = f.asked(frame)
+		f.answer(req, frame, c.answer)
 		line := f.waited(c.line)
-		if _, _, resolved := f.see(composerFrame(placeholder)); !slices.Equal(resolved, []string{req.ID + " closed"}) {
+		if _, _, resolved := f.see(left); !slices.Equal(resolved, []string{req.ID + " closed"}) {
 			t.Errorf("%s: left as %v", name, resolved)
 		}
-		if _, _, resolved := f.see(composerFrame(placeholder), line); !slices.Equal(resolved, want) {
+		if _, _, resolved := f.see(left, line); !slices.Equal(resolved, want) {
 			t.Errorf("%s: after it left, resolved %v", name, resolved)
 		}
 		// After its script ended, the same is another call's.
-		f = follow(t, scriptCall).logs()
-		req = f.asked(c.frame)
-		f.answer(req, c.frame, c.answer)
-		f.took()
-		if _, _, resolved := f.see(composerFrame(placeholder), scriptOutput, f.waited(c.line)); !slices.Equal(resolved, []string{req.ID + " closed"}) {
+		f = follow(t, scriptCall)
+		req = f.asked(frame)
+		f.answer(req, frame, c.answer)
+		_, _, resolved = f.see(left, scriptOutput, f.waited(c.line))
+		_, _, more = f.see(left)
+		if resolved = append(resolved, more...); !slices.Equal(resolved, []string{req.ID + " closed"}) {
 			t.Errorf("%s: after its script, resolved %v", name, resolved)
 		}
 	}
@@ -2015,22 +1745,21 @@ func TestScriptApprovedInTmux(t *testing.T) {
 
 // Commands run in parallel can outlast the dialogs of others.
 func TestScriptCommandsInParallel(t *testing.T) {
-	f := follow(t, scriptCall).logs()
+	f := follow(t, scriptCall)
 	slow := f.asked(scriptFrame(0, "sleep 9")).ID
 	slept := f.waited(ranCommand("completed", "sleep 9"))
-	f.took()
-	quick, published, resolved := f.see(scriptFrame(0, "echo B"))
+	next, idle := said(scriptFrame(0, "echo B"), approved), said(composerFrame(placeholder), approved, approved)
+	quick, published, resolved := f.see(next)
 	if quick == "" || quick == slow || len(published) != 1 || !slices.Equal(resolved, []string{slow + " closed"}) {
 		t.Fatal(quick, published, resolved)
 	}
 	for _, c := range []struct{ frame, line, want string }{
-		{scriptFrame(0, "echo B"), f.waited(ranCommand("completed", "echo free")), ""},
-		{composerFrame(placeholder), at(scriptStart, f.clock+3000, ranCommand("completed", "echo B")), quick + " allowed"},
-		{composerFrame(placeholder), slept, slow + " allowed"},
+		{next, f.waited(ranCommand("completed", "echo free")), ""},
+		{idle, at(scriptStart, f.clock+3000, ranCommand("completed", "echo B")), quick + " closed"},
+		// Only now is it known that no other was answered by then.
+		{idle, ranCommand("completed", "echo free"), quick + " allowed"},
+		{idle, slept, slow + " allowed"},
 	} {
-		if strings.HasPrefix(c.want, quick) {
-			f.took()
-		}
 		if _, _, resolved := f.see(c.frame, c.line); strings.Join(resolved, ",") != c.want {
 			t.Fatalf("%s: resolved %v", c.line, resolved)
 		}
@@ -2066,7 +1795,7 @@ func TestScriptRunsTheSameElsewhere(t *testing.T) {
 		"without a duration":          untimed,
 		"of an unknown duration":      unknown,
 	} {
-		f := follow(t, scriptCall).logs()
+		f := follow(t, scriptCall)
 		req := f.asked(scriptFrame(0))
 		for range 2 {
 			if id, published, resolved := f.see(scriptFrame(0), line); id != req.ID || len(published)+len(resolved) != 0 {
@@ -2079,11 +1808,11 @@ func TestScriptRunsTheSameElsewhere(t *testing.T) {
 		if err := f.a.Respond(context.Background(), f.run, p, raw, launch.Answer{Outcome: "allow"}); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
-		f.tookAt(f.clock)
-		if _, _, resolved := f.see(composerFrame(placeholder), line); !slices.Equal(resolved, []string{req.ID + " closed"}) {
+		idle := said(composerFrame(placeholder), approved)
+		if _, _, resolved := f.see(idle, line); !slices.Equal(resolved, []string{req.ID + " closed"}) {
 			t.Errorf("%s: left as %v", name, resolved)
 		}
-		if _, _, resolved := f.see(composerFrame(placeholder), at(scriptStart, f.clock-5000, ran)); !slices.Equal(resolved, []string{req.ID + " allowed"}) {
+		if _, _, resolved := f.see(idle, at(scriptStart, f.clock-5000, ran)); !slices.Equal(resolved, []string{req.ID + " allowed"}) {
 			t.Errorf("%s: its own command resolved %v", name, resolved)
 		}
 	}
@@ -2094,25 +1823,6 @@ func TestScriptRunsTheSameElsewhere(t *testing.T) {
 	f.see(scriptFrame(0))
 	if id, _, resolved := f.see(scriptFrame(0), at(scriptStart, began, ran)); id != req.ID || len(resolved) != 0 {
 		t.Fatal(id, resolved)
-	}
-}
-
-// What Lunar approved is known to have been answered once Codex logs it, however
-// soon, and an identical dialog that follows is not it still waiting.
-func TestScriptApprovedByLunar(t *testing.T) {
-	f := follow(t, scriptCall).logs()
-	req := f.asked(scriptFrame(0))
-	f.clock = scriptStart + 150
-	raw, _ := json.Marshal(req)
-	if err := f.a.Respond(context.Background(), f.run, &pane{frames: []string{scriptFrame(0)}}, raw, launch.Answer{Outcome: "allow"}); err != nil {
-		t.Fatal(err)
-	}
-	f.tookAt(scriptStart + 160)
-	f.clock += 500
-	f.see(scriptFrame(0))
-	id, published, resolved := f.see(scriptFrame(0), at(scriptStart, scriptStart+200, ranCommand("completed", "touch /x")))
-	if !slices.Equal(resolved, []string{req.ID + " allowed"}) || len(published) != 1 || id == req.ID {
-		t.Fatal(id, published, resolved)
 	}
 }
 
@@ -2158,14 +1868,15 @@ func TestScriptInAnOlderCursor(t *testing.T) {
 }
 
 func TestScriptCommandKeepsItsLines(t *testing.T) {
-	f := follow(t, scriptCall).logs()
+	f := follow(t, scriptCall)
 	const command = "if true; then\n  echo  one\n\n  echo two\nfi"
 	req := f.asked(scriptFrame(0, strings.Split(command, "\n")...))
 	if req.Command != command {
 		t.Fatalf("%q", req.Command)
 	}
-	f.took()
-	if _, _, resolved := f.see(composerFrame(placeholder), f.waited(ranCommand("completed", command))); !slices.Equal(resolved, []string{req.ID + " allowed"}) {
+	idle := said(composerFrame(placeholder), approved)
+	f.see(idle, f.waited(ranCommand("completed", command)))
+	if _, _, resolved := f.see(idle); !slices.Equal(resolved, []string{req.ID + " allowed"}) {
 		t.Fatal(resolved)
 	}
 	// Where the indentation cannot be told, all of the command is still there.
@@ -2175,80 +1886,24 @@ func TestScriptCommandKeepsItsLines(t *testing.T) {
 	}
 }
 
-// A request that may have been published for a dialog already answered is
-// never settled by a command: whatever shows next, it closes.
-func TestScriptUnsureDialogIsSettledByNothing(t *testing.T) {
-	tall := strings.TrimPrefix(scriptFrame(0), turn)
-	other := strings.Replace(tall, "touch /x", "touch /y", 1)
-	for name, next := range map[string]string{
-		"composer":       composerFrame(placeholder),
-		"another dialog": strings.Replace(tall, "touch /x", "touch /z", 1),
-		"the same":       tall,
-	} {
-		f := follow(t, scriptCall).logs()
-		first := f.asked(other)
-		f.took()
-		if id, published, resolved := f.see(other); id != first.ID || len(published)+len(resolved) != 0 {
-			t.Fatal(name, id, published, resolved)
-		}
-		// The screen of the second is read, which is then answered in tmux.
-		f.took()
-		id, published, resolved := f.see(tall)
-		if id != "" || len(published) != 1 || !slices.Equal(resolved, []string{first.ID + " closed"}) {
-			t.Fatal(name, id, published, resolved)
-		}
-		second := published[0]
-		// A third, never seen, is answered too, and its command ends after the
-		// second was seen.
-		f.took()
-		_, _, resolved = f.see(next, f.waited(ranCommand("completed", "touch /x")))
-		if !slices.Equal(resolved, []string{second.ID + " closed"}) {
-			t.Fatal(name, resolved)
-		}
-		_, _, resolved = f.see(composerFrame(placeholder), scriptOutput)
-		if slices.ContainsFunc(resolved, func(r string) bool { return strings.HasPrefix(r, second.ID) }) {
-			t.Fatal(name, resolved)
-		}
-	}
-}
-
 // Two commands that read the same, the second approved without Lunar seeing
-// its dialog: whichever is over first, only the one that began before the
-// second answer is put down to the request that Lunar saw.
+// its dialog: the screen does not tell when that was, so whichever is over
+// first, neither is put down to the request that Lunar saw.
 func TestScriptUnseenTwinIsOverFirst(t *testing.T) {
 	idle := composerFrame(placeholder)
-	tall := strings.TrimPrefix(scriptFrame(0), turn)
-	for name, c := range map[string]struct {
-		logs, byLunar bool
-		frame         string
-	}{
-		"log, answered by Lunar":      {true, true, scriptFrame(0)},
-		"log, answered in tmux":       {true, false, scriptFrame(0)},
-		"log, fills the pane":         {true, true, tall},
-		"receipts, answered by Lunar": {false, true, scriptFrame(0)},
-		"receipts, answered in tmux":  {false, false, scriptFrame(0)},
-	} {
+	after := said(idle, approved, approved)
+	for name, byLunar := range map[string]bool{"answered by Lunar": true, "answered in tmux": false} {
 		for _, early := range []bool{false, true} {
 			f := follow(t, scriptCall)
-			if c.logs {
-				f.logs()
-			}
-			req := f.asked(c.frame)
-			if c.byLunar {
-				f.answer(req, c.frame, "allow")
+			req := f.asked(scriptFrame(0))
+			if byLunar {
+				f.answer(req, scriptFrame(0), "allow")
 			} else {
-				f.see(c.frame)
+				f.see(scriptFrame(0))
 			}
-			// The second is answered just before a look, or well before it.
-			first, between := f.clock-4500, int64(3000)
-			if early {
-				between = 4400
-			}
+			first := f.clock - 4500
 			slow := at(scriptStart, first+20, ranCommand("completed", "touch /x"))
-			fast := at(scriptStart, first+between+20, ranCommand("completed", "touch /x"))
-			if c.logs {
-				f.tookAt(first)
-			}
+			fast := at(scriptStart, first+3020, ranCommand("completed", "touch /x"))
 			var got []string
 			see := func(frame string, lines ...string) {
 				_, published, resolved := f.see(frame, lines...)
@@ -2257,212 +1912,62 @@ func TestScriptUnseenTwinIsOverFirst(t *testing.T) {
 				}
 				got = append(got, resolved...)
 			}
-			after := said(idle, approved, approved)
 			if early {
-				// The answer is not told yet when its command is over.
+				// The second answer does not show yet when its command is over.
 				see(said(idle, approved), fast)
-			}
-			if c.logs {
-				f.tookAt(first + between)
-			}
-			if early {
 				see(after)
 			} else {
 				see(after, fast)
 			}
-			see(after)
-			if !slices.Equal(got, []string{req.ID + " closed"}) {
-				t.Errorf("%s, early %v: the second settled the first: %v", name, early, got)
-			}
-			got = nil
 			see(after, slow)
 			see(after)
-			// Receipts do not tell when the second was answered.
-			var want []string
-			if c.logs {
-				want = []string{req.ID + " allowed"}
-			}
-			if !slices.Equal(got, want) {
-				t.Errorf("%s, early %v: its own command resolved %v", name, early, got)
+			if !slices.Equal(got, []string{req.ID + " closed"}) {
+				t.Errorf("%s, early %v: resolved %v", name, early, got)
 			}
 		}
-	}
-}
-
-// Of two results at hand before the log tells of the second answer, the one
-// that began first is kept.
-func TestScriptResultsHeldForTheLog(t *testing.T) {
-	f := follow(t, scriptCall).logs()
-	req := f.asked(scriptFrame(0))
-	f.answer(req, scriptFrame(0), "allow")
-	f.took()
-	now := f.clock
-	ran := func(began int64) string { return at(scriptStart, began, ranCommand("completed", "touch /x")) }
-	idle := composerFrame(placeholder)
-	if _, _, resolved := f.see(idle, ran(now+120), ran(now-100), scriptOutput); !slices.Equal(resolved, []string{req.ID + " closed"}) {
-		t.Fatal(resolved)
-	}
-	f.tookAt(now - 105)
-	// Both began after the second answer, so neither is surely the first's.
-	if _, _, resolved := f.see(idle); len(resolved) != 0 {
-		t.Fatal(resolved)
-	}
-	var s state
-	if err := json.Unmarshal([]byte(f.cursor), &s); err != nil || len(s.Scripted) != 0 {
-		t.Fatalf("kept %+v, %v", s.Scripted, err)
-	}
-
-	f = follow(t, scriptCall).logs()
-	req = f.asked(scriptFrame(0))
-	f.answer(req, scriptFrame(0), "allow")
-	f.took()
-	now = f.clock
-	f.see(idle, ran(now+1000), ran(now-100), scriptOutput)
-	f.tookAt(now + 990)
-	if _, _, resolved := f.see(idle); !slices.Equal(resolved, []string{req.ID + " allowed"}) {
-		t.Fatal(resolved)
 	}
 }
 
 // Pressing a key is not yet an answer: until Codex takes it, and for a moment
 // after, the command of an earlier dialog that Lunar missed can begin.
 func TestScriptEarlierTwinBeginsAfterTheKey(t *testing.T) {
-	const took = scriptStart + 200
-	idle := composerFrame(placeholder)
+	const first = scriptStart + 130
 	command := func(began int64) string { return at(scriptStart, began, ranCommand("completed", "touch /x")) }
-	patched := func(began int64) string {
-		return at(scriptStart, began, ranInScript("completed", `{"/work/repo/a":{"type":"add"}}`))
-	}
-	edit := editFrame("/work/repo/a")
 	// looks are the results that each look after the answer finds.
 	for name, c := range map[string]struct {
-		frame string
-		noLog bool
 		looks [][]string
 		want  string
 	}{
-		"before Codex took the key":   {frame: scriptFrame(0), looks: [][]string{{command(took - 30)}}},
-		"its own follows":             {frame: scriptFrame(0), looks: [][]string{{command(took - 30)}, {command(took + 30)}}, want: "allowed"},
-		"its own is over in the look": {frame: scriptFrame(0), looks: [][]string{{command(took - 30), command(took + 30)}}, want: "allowed"},
-		"its own is over first":       {frame: scriptFrame(0), looks: [][]string{{command(took + 30)}, {command(took - 30)}}, want: "allowed"},
-		"its own was over first":      {frame: scriptFrame(0), looks: [][]string{{command(took + 30), command(took - 30)}}, want: "allowed"},
-		"after Codex took the key":    {frame: scriptFrame(0), looks: [][]string{{command(took + 10)}}},
-		"both after":                  {frame: scriptFrame(0), looks: [][]string{{command(took + 10)}, {command(took + 30)}}},
-		"too late for the earlier":    {frame: scriptFrame(0), looks: [][]string{{command(took + startup)}}, want: "allowed"},
-		"asked for after the earlier": {frame: scriptFrame(0), looks: [][]string{{at(scriptStart+120, took+30, ranCommand("completed", "touch /x"))}}, want: "allowed"},
-		"a patch before":              {frame: edit, looks: [][]string{{patched(took - 30)}}},
-		// A patch tells only when it was over, so either may be the earlier one's.
-		"a patch before, then its own":  {frame: edit, looks: [][]string{{patched(took - 30)}, {patched(took + 30)}}},
-		"a patch asked for after it":    {frame: edit, looks: [][]string{{at(scriptStart+120, took+30, ranInScript("completed", `{"/work/repo/a":{"type":"add"}}`))}}, want: "allowed"},
-		"no log":                        {frame: scriptFrame(0), noLog: true, looks: [][]string{{command(took - 30)}}},
-		"no log, its own soon after it": {frame: scriptFrame(0), noLog: true, looks: [][]string{{command(took + 30)}}},
+		"soon after the key":          {looks: [][]string{{command(first + 40)}}},
+		"two soon after it":           {looks: [][]string{{command(first + 40)}, {command(first + 100)}}},
+		"just too soon":               {looks: [][]string{{command(first + startup - 1)}}},
+		"too late for the earlier":    {looks: [][]string{{command(first + startup)}}, want: "allowed"},
+		"its own follows":             {looks: [][]string{{command(first + 40)}, {command(first + startup)}}, want: "allowed"},
+		"its own is over in the look": {looks: [][]string{{command(first + 40), command(first + startup)}}, want: "allowed"},
+		"its own is over first":       {looks: [][]string{{command(first + startup)}, {command(first + 40)}}, want: "allowed"},
 	} {
 		f := follow(t, scriptCall)
-		tookAt := func(int64) {}
-		if !c.noLog {
-			f.logs()
-			tookAt = f.tookAt
-		}
-		f.clock = scriptStart + 105
-		f.see(idle)
-		tookAt(scriptStart + 110)
-		f.clock = scriptStart + 120
-		f.see(idle)
-		f.clock = scriptStart + 130
-		req := f.asked(c.frame)
-		f.clock = scriptStart + 160 + 4500
-		f.answer(req, c.frame, "allow")
-		tookAt(took)
+		f.see(composerFrame(placeholder))
+		f.clock = first
+		req := f.asked(scriptFrame(0))
+		f.clock = first + 30 + 4500
+		f.answer(req, scriptFrame(0), "allow")
 		f.clock = scriptStart + 1500
-		after := idle
-		if c.noLog {
-			after = said(idle, approved)
-		}
 		var got []string
 		for _, lines := range append(c.looks, nil, []string{scriptOutput}, nil) {
-			_, _, resolved := f.see(after, lines...)
+			_, _, resolved := f.see(said(composerFrame(placeholder), approved), lines...)
 			got = append(got, resolved...)
 		}
 		want := []string{req.ID + " closed"}
 		if c.want != "" {
 			want = append(want, req.ID+" "+c.want)
 		}
-		// One that is settled at once never closes undecided.
-		if !slices.Equal(got, want) && !(c.want != "" && slices.Equal(got, want[1:])) {
+		if !slices.Equal(got, want) {
 			t.Errorf("%s: resolved %v, want %v", name, got, want)
 		}
 		var s state
 		if err := json.Unmarshal([]byte(f.cursor), &s); err != nil || len(s.Scripted) != 0 {
 			t.Errorf("%s: kept %+v, %v", name, s.Scripted, err)
-		}
-	}
-}
-
-// A patch does not say when it began, so one that was let through long before
-// the dialog showed can be over after that dialog's answer was taken.
-func TestScriptEarlierPatchIsOverLast(t *testing.T) {
-	idle, edit := composerFrame(placeholder), editFrame("/work/repo/a")
-	patched := func(asked, over int64) string {
-		return at(asked, over, ranInScript("completed", `{"/work/repo/a":{"type":"add"}}`))
-	}
-	for name, c := range map[string]struct {
-		looks [][]string
-		want  string
-	}{
-		"the earlier":               {looks: [][]string{{patched(scriptStart, scriptStart+2100)}}},
-		"the earlier, after a look": {looks: [][]string{nil, {patched(scriptStart, scriptStart+2100)}}},
-		"both":                      {looks: [][]string{{patched(scriptStart, scriptStart+2100)}, {patched(scriptStart, scriptStart+2200)}}},
-		"asked for with the answer": {looks: [][]string{{patched(scriptStart+110, scriptStart+2100)}}},
-		"asked for after it":        {looks: [][]string{{patched(scriptStart+1700, scriptStart+2100)}}, want: "allowed"},
-		"the earlier, then one asked for after it": {looks: [][]string{
-			{patched(scriptStart, scriptStart+2100)}, {patched(scriptStart+1700, scriptStart+2200)}}, want: "allowed"},
-	} {
-		f := follow(t, scriptCall).logs()
-		f.clock = scriptStart + 105
-		f.see(idle)
-		f.tookAt(scriptStart + 110)
-		f.clock = scriptStart + 120
-		f.see(idle)
-		f.clock = scriptStart + 1800
-		req := f.asked(edit)
-		f.clock = scriptStart + 1850 + 4500
-		f.answer(req, edit, "allow")
-		f.tookAt(scriptStart + 1900)
-		f.clock = scriptStart + 3500
-		var got []string
-		for _, lines := range append(c.looks, nil, []string{scriptOutput}, nil) {
-			_, _, resolved := f.see(idle, lines...)
-			got = append(got, resolved...)
-		}
-		want := []string{req.ID + " closed"}
-		if c.want != "" {
-			want = append(want, req.ID+" "+c.want)
-		}
-		// One that is settled at once never closes undecided.
-		if !slices.Equal(got, want) && !(c.want != "" && slices.Equal(got, want[1:])) {
-			t.Errorf("%s: resolved %v, want %v", name, got, want)
-		}
-	}
-}
-
-// An answer logged only after the next dialog was seen is not that one's, and
-// neither is one that someone gave just before Lunar's key.
-func TestScriptAnswerFromBeforeTheKey(t *testing.T) {
-	for name, early := range map[string]int64{"logged late": scriptStart + 90, "ahead of Lunar": scriptStart + 155} {
-		f := follow(t, scriptCall).logs()
-		req := f.asked(scriptFrame(0))
-		f.clock = scriptStart + 160 + 4500
-		f.answer(req, scriptFrame(0), "allow")
-		f.tookAt(early)
-		f.clock = scriptStart + 1500
-		line := at(scriptStart, scriptStart+170, ranCommand("completed", "touch /x"))
-		var got []string
-		for _, lines := range [][]string{{line}, nil} {
-			_, _, resolved := f.see(composerFrame(placeholder), lines...)
-			got = append(got, resolved...)
-		}
-		if !slices.Equal(got, []string{req.ID + " closed"}) {
-			t.Errorf("%s: resolved %v", name, got)
 		}
 	}
 }

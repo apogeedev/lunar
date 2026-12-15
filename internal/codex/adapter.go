@@ -46,8 +46,8 @@ type Adapter struct {
 	opts Options
 
 	mu sync.Mutex
-	// places are the Home, Path, Dialog, Scripted and Log of each run's cursor as
-	// last observed, for Respond, which is given no cursor.
+	// places are the Home, Path, Dialog and Scripted of each run's cursor as last
+	// observed, for Respond, which is given no cursor.
 	places map[string]state
 	// left are the dialogs of each run that were seen to leave.
 	left map[string]map[string]bool
@@ -127,12 +127,6 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 			return runs.Command{}, fmt.Errorf("record Codex home: %w", err)
 		}
 	}
-	log := a.logDir(s.Run)
-	if log != "" {
-		if err := os.MkdirAll(log, 0o700); err != nil {
-			return runs.Command{}, fmt.Errorf("make room for the Codex log: %w", err)
-		}
-	}
 	// With NO_COLOR set, even empty, the composer has no rules to be recognized
 	// by.
 	argv := []string{"/usr/bin/env", "-u", "NO_COLOR", binary}
@@ -149,13 +143,6 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 	argv = append(argv, "--no-daemon",
 		// An animated screen would never hold still long enough to be written to.
 		"-c", "tui.animations=false", "-c", "check_for_update_on_startup=false")
-	if log != "" {
-		quoted, err := json.Marshal(log)
-		if err != nil {
-			return runs.Command{}, err
-		}
-		argv = append(argv, "-c", "log_dir="+string(quoted))
-	}
 	switch s.Run.Mode {
 	case "auto":
 		argv = append(argv, "--sandbox", "workspace-write", "--ask-for-approval", "on-request")
@@ -258,14 +245,6 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	s.pressed(a.presses[run.ID])
 	a.mu.Unlock()
 	sc := parse(frame)
-	r.known, r.counted = s.Log.Last, s.Log.Count
-	if d := s.asked(s.Dialog); d != nil && d.Logged && !d.Unsure && d.After == s.Log.Last {
-		r.prior = true
-	}
-	if dir := a.logDir(run); dir != "" {
-		s.Log.read(filepath.Join(dir, logName))
-	}
-	s.trace(now)
 	if r.waiting = true; frame != "" {
 		r.look(sc, now)
 	}
@@ -311,7 +290,7 @@ func (a *Adapter) place(run runs.Run, s state) {
 	}
 	// An older cursor, where the last one was not kept, can bring one back.
 	delete(a.left[run.ID], s.Dialog)
-	a.places[run.ID] = state{Home: s.Home, Path: s.Path, Dialog: s.Dialog, Scripted: slices.Clone(s.Scripted), Log: s.Log}
+	a.places[run.ID] = state{Home: s.Home, Path: s.Path, Dialog: s.Dialog, Scripted: slices.Clone(s.Scripted)}
 }
 
 // locate looks for the run's rollout in the home the run was first observed
@@ -416,25 +395,7 @@ func view(r *recorder, sc screen, now int64, seen *launch.Observation) {
 			req = dialogRequest(s, sc, bound)
 			s.Dialog, s.Bound, s.Fingerprint = req.ID, bound, req.Dialog
 			if s.Script = sc.kind == approvalScreen && s.script() == bound; s.Script {
-				d := shown{ID: req.ID, Call: bound, Rows: whole(sc), Files: sc.destinations, First: now,
-					Logged: s.Log.Works, After: s.Log.Last, Nth: s.Log.Count}
-				// The log was read after the screen. Of what it gained since the
-				// look before, only the answer to the dialog then on screen
-				// surely came before this one.
-				if d.Logged && s.Log.Count > r.counted && !(r.prior && s.Log.Count == r.counted+1) {
-					d.Unsure = true
-				}
-				if n := len(s.Log.Recent); n > 0 {
-					d.Before = s.Log.Recent[n-1]
-				}
-				for _, at := range s.Log.Recent {
-					if at == 0 {
-						at = now // not told, so as late as can be
-					}
-					if at > now-startup {
-						d.Earlier = append(d.Earlier, at)
-					}
-				}
+				d := shown{ID: req.ID, Call: bound, Rows: whole(sc), First: now}
 				if sc.shell {
 					d.Heads, d.Height = heads(sc), len(sc.rows)
 				}
@@ -867,35 +828,12 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 	left, place := a.left[run.ID][req.ID], a.places[run.ID]
 	a.mu.Unlock()
 	same := func(sc screen) bool {
-		return sameDialog(sc, req) && a.live(run, req, sc) && a.still(run, place, req, sc)
-	}
-	// Where the log can be a moment behind the screen, the screen is read
-	// again after waiting for it, and only that one is acted on.
-	settle := func(sc screen, ok func(screen) bool) (screen, bool, error) {
-		if !lags(place, req, sc) {
-			return sc, true, nil
-		}
-		time.Sleep(logged)
-		frame, err := term.Frame(ctx)
-		if err != nil {
-			return sc, false, err
-		}
-		sc = parse(frame)
-		return sc, ok(sc), nil
+		return sameDialog(sc, req) && a.live(run, req, sc) && still(place, req, sc)
 	}
 	if left {
 		return fmt.Errorf("the dialog has left: %w", runs.ErrNotSent)
 	}
-	showing := func(sc screen) bool { return (sc.kind == approvalScreen || sc.kind == selectionScreen) && same(sc) }
-	if !showing(sc) {
-		return fmt.Errorf("another dialog is showing: %w", runs.ErrNotSent)
-	}
-	from := sc.cursor
-	sc, ok, err := settle(sc, func(sc screen) bool { return sc.cursor == from && showing(sc) })
-	if err != nil {
-		return err
-	}
-	if !ok {
+	if sc.kind != approvalScreen && sc.kind != selectionScreen || !same(sc) {
 		return fmt.Errorf("another dialog is showing: %w", runs.ErrNotSent)
 	}
 	target := -1
@@ -911,7 +849,7 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 		return fmt.Errorf("no such choice: %w", runs.ErrNotSent)
 	}
 	wrote := false
-	if _, err := a.highlight(ctx, term, sc, target, &wrote, same, settle); err != nil {
+	if _, err := a.highlight(ctx, term, sc, target, &wrote, same); err != nil {
 		return err
 	}
 	at, outcome := a.now().UnixMilli(), "allowed"
@@ -927,40 +865,16 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 	return nil
 }
 
-// logged is ample time for Codex to log an answer once the screen that follows it
-// shows.
-const logged = 250 * time.Millisecond
-
 // still reports whether sc, which reads like the dialog of req, surely shows that
 // one and not a later one just like it. Only a script asks for the same again
 // under one call. place is where the run was last observed, with req on screen.
-func (a *Adapter) still(run runs.Run, place state, req request, sc screen) bool {
+func still(place state, req request, sc screen) bool {
 	d := place.asked(req.ID)
 	if d == nil {
 		return true
 	}
 	decided, sure := d.receipts(sc)
-	if decided != "" || d.Unsure {
-		return false
-	}
-	if !d.Logged {
-		return sure
-	}
-	log := place.Log
-	log.read(filepath.Join(a.logDir(run), logName))
-	return log.Works && log.Last == d.After
-}
-
-// lags reports whether Codex's log can still be behind the screen sc in telling
-// that the dialog of req was answered, so that still is to be asked again of a
-// screen read a moment later: the screen alone would not show it.
-func lags(place state, req request, sc screen) bool {
-	d := place.asked(req.ID)
-	if d == nil || !d.Logged {
-		return false
-	}
-	_, sure := d.receipts(sc)
-	return !sure || d.Decided != ""
+	return decided == "" && sure
 }
 
 func after(wrote bool, err error) error {
@@ -1013,11 +927,9 @@ func sameDialog(sc screen, req request) bool {
 }
 
 // highlight moves the cursor to the option target one key at a time, checking
-// each screen, and leaves term bound to the one that shows it there. settle, if
-// not nil, can read a screen that passed same once more before the next key,
-// and says whether that one passes ok.
+// each screen, and leaves term bound to the one that shows it there.
 func (a *Adapter) highlight(ctx context.Context, term launch.Terminal, sc screen, target int, wrote *bool,
-	same func(screen) bool, settle func(screen, func(screen) bool) (screen, bool, error)) (screen, error) {
+	same func(screen) bool) (screen, error) {
 	for sc.cursor != target {
 		key, next := "Down", sc.cursor+1
 		if target < sc.cursor {
@@ -1027,19 +939,9 @@ func (a *Adapter) highlight(ctx context.Context, term launch.Terminal, sc screen
 			return sc, after(*wrote, err)
 		}
 		*wrote = true
-		on := func(sc screen) bool { return sc.cursor == next && same(sc) }
 		var err error
-		if sc, err = a.await(ctx, term, on); err != nil {
+		if sc, err = a.await(ctx, term, func(sc screen) bool { return same(sc) && sc.cursor == next }); err != nil {
 			return sc, written(err)
-		}
-		if settle == nil {
-			continue
-		}
-		ok := false
-		if sc, ok, err = settle(sc, on); err != nil {
-			return sc, written(err)
-		} else if !ok {
-			return sc, written(fmt.Errorf("the dialog has changed: %w", runs.ErrNotSent))
 		}
 	}
 	return sc, nil
@@ -1088,7 +990,7 @@ func (a *Adapter) answer(ctx context.Context, run runs.Run, term launch.Terminal
 			return after(wrote, fmt.Errorf("question %d takes no free text: %w", i+1, runs.ErrNotSent))
 		}
 		var err error
-		if sc, err = a.highlight(ctx, term, sc, target, &wrote, on, nil); err != nil {
+		if sc, err = a.highlight(ctx, term, sc, target, &wrote, on); err != nil {
 			return err
 		}
 		if note := strings.TrimSpace(reply.Text); note != "" {
@@ -1136,9 +1038,5 @@ func (a *Adapter) End(_ context.Context, run runs.Run) error {
 	delete(a.places, run.ID)
 	delete(a.left, run.ID)
 	delete(a.presses, run.ID)
-	// It is large, and of no use but to tell dialogs apart.
-	if dir := a.logDir(run); dir != "" {
-		return os.RemoveAll(dir)
-	}
 	return nil
 }

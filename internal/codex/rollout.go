@@ -85,10 +85,9 @@ type item struct {
 	Changes  map[string]change `json:"changes"`
 	Stdout   string            `json:"stdout"`
 	Stderr   string            `json:"stderr"`
-	// asked is when a command or patch was asked for, before any approval, and
-	// began when it was let through or refused, in Unix milliseconds. Both are 0
-	// where the rollout does not tell. Of a patch it tells only when that was
-	// over, so began is no more than the latest it can have been.
+	// asked is when a command was asked for, before any approval, and began when
+	// it was let through or refused, in Unix milliseconds. Both are 0 where the
+	// rollout does not tell, as for a patch that was made.
 	asked, began int64
 }
 
@@ -113,7 +112,7 @@ func (i *item) timed(event json.RawMessage) {
 	began := e.Completed
 	if d := e.Item.Duration; d != nil {
 		began -= d.Secs*1000 + d.Nanos/1e6
-	} else if i.Type == "CommandExecution" && i.Status != "declined" {
+	} else if i.Status != "declined" {
 		return
 	}
 	i.asked, i.began = e.Started, began
@@ -123,8 +122,6 @@ type change struct {
 	Type    string `json:"type"`
 	Content string `json:"content"`
 	Diff    string `json:"unified_diff"`
-	// Moved is where an updated file went, if it was moved.
-	Moved string `json:"move_path"`
 }
 
 func (i *item) text() string {
@@ -183,14 +180,14 @@ type call struct {
 // commands and patches the script asks for are not calls of their own.
 const scriptTool = "exec"
 
-// shown is the dialog of an approval asked for by the script Call, with what it
-// showed: the rows of a command, or the files of an edit. An edit that names no
-// file has neither, and nothing proves how it went.
+// shown is the dialog of an approval asked for by the script Call, with the
+// rows of the command it showed. The dialog of an edit has none, and nothing
+// proves how it went: Codex does not say on screen that one was answered, nor in
+// the rollout when a patch began.
 type shown struct {
-	ID    string   `json:"id"`
-	Call  string   `json:"call"`
-	Rows  []string `json:"rows,omitempty"`
-	Files []string `json:"files,omitempty"`
+	ID   string   `json:"id"`
+	Call string   `json:"call"`
+	Rows []string `json:"rows,omitempty"`
 	// First and Last are when it was first and last seen waiting on screen, in
 	// Unix milliseconds. Pressed means that Lunar answered it, at Last.
 	First   int64 `json:"first,omitempty"`
@@ -201,39 +198,17 @@ type shown struct {
 	Heads  []string `json:"heads,omitempty"`
 	Height int      `json:"height,omitempty"`
 	Left   bool     `json:"left,omitempty"`
-	// After is the last answer to an approval in Codex's log when the dialog was
-	// first seen, if Logged, and Nth how many there were. After the next answer
-	// it is another that shows.
-	Logged bool   `json:"logged,omitempty"`
-	After  string `json:"after,omitempty"`
-	Nth    int    `json:"nth,omitempty"`
 	// Alone is until when, in Unix milliseconds, surely no approval but this one
 	// was answered since it was first seen. Crowded means that this grows no
-	// more: another was answered, or nothing tells any longer.
+	// more: another was answered, or no screen can tell.
 	Alone   int64 `json:"alone,omitempty"`
 	Crowded bool  `json:"crowded,omitempty"`
-	// Own is when Codex took the answer to this dialog, in Unix milliseconds,
-	// once its log tells. Nothing that began sooner is its result, even if Lunar
-	// had pressed the key by then.
-	Own int64 `json:"own,omitempty"`
-	// Earlier are the answers before this dialog that may have let through a
-	// command which had not begun when it was first seen.
-	Earlier []int64 `json:"earlier,omitempty"`
-	// Before is when the last answer before this dialog was given, or 0 if the
-	// log does not tell. Nth says whether there was one.
-	Before int64 `json:"before,omitempty"`
-	// Unsure means that an answer was logged between reading the screen that
-	// first showed it and reading the log, which may have been its own: After
-	// may then be past it, and the next look takes it for another.
-	Unsure bool `json:"unsure,omitempty"`
 	// Decided is how it was answered, "allowed" or "denied", as Codex said on
 	// screen or Lunar pressed, or undecidable.
 	Decided string `json:"decided,omitempty"`
-	// Found is how an item went that may be its result, and Asked and Began when
-	// that was asked for and began. A later look tells: the screen and the log
-	// were read before it.
+	// Found is how an item went that may be its result, and Began when that
+	// began. A later look tells: the screen was read before it.
 	Found string `json:"found,omitempty"`
-	Asked int64  `json:"asked,omitempty"`
 	Began int64  `json:"began,omitempty"`
 }
 
@@ -244,10 +219,9 @@ const undecidable = "unknown"
 // was answered, which is when the next dialog can already show.
 const startup = 1000
 
-// rounding is more, in milliseconds, than the times of the log and the rollout
-// lose to it. Codex logs an answer before it acts on it, so no command begins
-// before the answer that let it through.
-const rounding = 10
+// patience is how long after a command began, in milliseconds, its result is kept
+// for a screen that tells whose it is, once its script is over.
+const patience = 15_000
 
 // awaited reports whether a finished item can have been held up by this dialog,
 // and not only reads like it: it was asked for before the dialog was first seen,
@@ -256,57 +230,15 @@ func (d shown) awaited(i *item) bool {
 	return i.asked != 0 && d.First != 0 && i.asked <= d.First && i.began >= d.Last
 }
 
-// owns reports whether what was asked for and began at these times, and reads like
-// the dialog, surely is what its answer let through, and if not, whether a later
-// look may still tell.
-func (d shown) owns(asked, began int64) (sure, later bool) {
-	if len(d.Files) > 0 && !d.only(asked) {
+// owns reports whether what began at this time, and reads like the dialog, surely
+// is what its answer let through, and if not, whether a later look may still tell.
+func (d shown) owns(began int64) (sure, later bool) {
+	if began < d.First+startup {
+		// It may be what an earlier answer let through, whose dialog Lunar missed.
 		return false, false
 	}
-	switch {
-	case d.Own != 0 && began < d.Own:
-		return false, false
-	case began > d.Alone:
-		// It may be what a later answer let through.
-		return false, !d.Crowded
-	case d.Logged && d.Own == 0:
-		// It began while no answer to this dialog was logged.
-		return false, false
-	case !d.Logged:
-		// All earlier answers came before the dialog showed.
-		return began >= d.First+startup, false
-	}
-	// The command of an earlier answer can begin after this one's was taken. It
-	// is ruled out once it is known to have begun before.
-	late := slices.ContainsFunc(d.Earlier, func(at int64) bool { return lets(at, asked, began) })
-	return !late, late
-}
-
-// only reports whether no answer before the dialog can have let through a patch
-// asked for at this time. A patch does not tell when it began, and can be over
-// any time after the answer that let it through, also after this dialog's.
-func (d shown) only(asked int64) bool {
-	return d.Logged && (d.Nth == 0 || d.Before != 0 && d.Before < asked)
-}
-
-// lets reports whether an answer taken at this time can have let through what was
-// asked for and began at these.
-func lets(at, asked, began int64) bool { return asked <= at && at <= began && began < at+startup }
-
-// rule notes something that reads like the dialog. If it began before the dialog
-// was answered, an earlier answer let it through, which then let through no other.
-func (d *shown) rule(asked, began int64) {
-	if began >= d.Last && (d.Own == 0 || began >= d.Own) {
-		return
-	}
-	if i := slices.IndexFunc(d.Earlier, func(at int64) bool { return lets(at, asked, began) }); i >= 0 {
-		d.Earlier = slices.Delete(d.Earlier, i, i+1)
-	}
-}
-
-// find keeps an item that may be the dialog's result until a later look.
-func (d *shown) find(outcome string, asked, began int64) {
-	d.Found, d.Asked, d.Began = outcome, asked, began
+	// After that it may be what a later answer let through.
+	return began <= d.Alone, !d.Crowded
 }
 
 // receipts compares the screen sc with the one that last showed the dialog. It
@@ -348,11 +280,21 @@ func (d shown) added(sc screen) (added []string, whole, ok bool) {
 		whole := anchored(kept)
 		return now[len(kept):], whole, whole || len(sc.rows) == d.Height
 	}
+	// Older rows come back where a dialog leaves room for them, below the prompt
+	// that Codex can keep at the top. All of the rest is then still there, with a
+	// prompt of the user. The first place it fits hides no answer.
+	for _, kept := range [][]string{d.Heads, d.Heads[min(1, len(d.Heads)):]} {
+		if !slices.ContainsFunc(kept, func(h string) bool { return strings.HasPrefix(h, cursorMark+" ") }) {
+			continue
+		}
+		for from := 1; from+len(kept) <= len(now); from++ {
+			if slices.Equal(kept, now[from:from+len(kept)]) {
+				return now[from+len(kept):], true, true
+			}
+		}
+	}
 	return nil, false, false
 }
-
-// alone notes that until this moment no other approval was answered.
-func (d *shown) alone(until int64) { d.Alone = max(d.Alone, until) }
 
 // anchored reports whether something other than a receipt is among the heads,
 // which tells where the others belong.
@@ -362,31 +304,11 @@ func anchored(heads []string) bool {
 
 // traceable reports whether it can be told that the dialog on screen is still
 // this one, and not another just like it.
-func (d shown) traceable() bool { return !d.Unsure && (d.Logged || anchored(d.Heads)) }
+func (d shown) traceable() bool { return anchored(d.Heads) }
 
 // ran reports whether a finished item surely reads as what the dialog showed.
-func (d shown) ran(i *item, cwd string) bool {
-	switch i.Type {
-	case "CommandExecution":
-		return proves(d.Rows, strings.Join(shellless(i.Command), " "))
-	case "FileChange":
-		c := call{}
-		for file, change := range i.Changes {
-			for _, f := range []string{file, change.Moved} {
-				if f == "" {
-					continue
-				}
-				if !filepath.IsAbs(f) {
-					f = filepath.Join(cwd, f)
-				}
-				c.Files = append(c.Files, filepath.Clean(f))
-			}
-		}
-		slices.Sort(c.Files)
-		c.Files = slices.Compact(c.Files)
-		return len(d.Files) > 0 && edits(c, d.Files)
-	}
-	return false
+func (d shown) ran(i *item) bool {
+	return i.Type == "CommandExecution" && proves(d.Rows, strings.Join(shellless(i.Command), " "))
 }
 
 // state is the adapter's cursor.
@@ -423,8 +345,6 @@ type state struct {
 	// until their result says how they went or their script ends.
 	Script   bool    `json:"script,omitempty"`
 	Scripted []shown `json:"scripted,omitempty"`
-	// Log is what Codex's log says of answers.
-	Log answers `json:"log,omitzero"`
 	// Looked is when the last screen was observed, in Unix milliseconds.
 	Looked int64 `json:"looked,omitempty"`
 	// Closed counts the dialogs that have left, so that one coming back is a
@@ -448,15 +368,8 @@ type recorder struct {
 	// waiting means that the dialog on screen still was when the frame was read,
 	// for all that is known, and replaced that one just like it took its place.
 	waiting, replaced bool
-	// known is the last answer that was logged by the look before, and so
-	// before the frame was read, and counted how many there were then. prior
-	// means that the dialog on screen at that look was a script's, not
-	// answered by then: its answer may come before the frame.
-	known   string
-	counted int
-	prior   bool
-	key     string
-	n       int
+	key               string
+	n                 int
 }
 
 func (r *recorder) add(kind string, v any) {
@@ -775,19 +688,10 @@ func (r *recorder) result(i *item, output string, failed bool) {
 // missed the dialog of one. Nothing is said of a dialog without proof.
 func (r *recorder) settle(i *item, outcome string) bool {
 	s := r.state
-	// What began after a later dialog was answered is not an earlier one's.
 	for at := len(s.Scripted) - 1; at >= 0; at-- {
 		d := &s.Scripted[at]
-		if outcome == "allowed" && !d.Unsure && i.asked != 0 && d.ran(i, s.Cwd) {
-			d.rule(i.asked, i.began)
-		}
 		// Of two that may be its result, only the one that began first can be.
-		if d.Unsure || d.Found != "" && d.Began <= i.began || !d.ran(i, s.Cwd) || !d.awaited(i) {
-			continue
-		}
-		// Only a decision is put down to a patch, as it does not tell when it
-		// began and may be an earlier one.
-		if d.Decided != outcome && (d.Decided != "" || i.Type != "CommandExecution") {
+		if d.Found != "" && d.Began <= i.began || !d.ran(i) || !d.awaited(i) || d.Decided != "" && d.Decided != outcome {
 			continue
 		}
 		if outcome == "denied" {
@@ -797,21 +701,16 @@ func (r *recorder) settle(i *item, outcome string) bool {
 			}
 			// Which one was denied is not told by its leaving.
 			if r.waiting && d.ID == s.Dialog {
-				d.find(outcome, i.asked, i.began)
+				d.Found, d.Began = outcome, i.began
 				return true
 			}
 			continue
 		}
-		// A command may be one whose own dialog Lunar missed: that begins soon
-		// after this one appeared, if not before.
-		if !d.Pressed && i.began < d.First+startup {
-			continue
-		}
-		switch sure, later := d.owns(i.asked, i.began); {
+		switch sure, later := d.owns(i.began); {
 		case !sure && !later:
 			continue
 		case !sure, d.Decided == "" && r.waiting && d.ID == s.Dialog:
-			d.find(outcome, i.asked, i.began)
+			d.Found, d.Began = outcome, i.began
 		default:
 			// A dialog that left without a word was let through, or its turn
 			// would be over.
@@ -833,46 +732,6 @@ func (r *recorder) resolve(at int, outcome string) {
 	}
 }
 
-// trace notes, at now, what the log says of the answers since the script's dialogs
-// were first seen: the first is to the dialog itself, and any other lets through
-// what may read just like it. The log was read after now.
-func (s *state) trace(now int64) {
-	for at := range s.Scripted {
-		d := &s.Scripted[at]
-		if !d.Logged || d.Crowded {
-			continue
-		}
-		// taken is when the nth answer was, if the last read found it.
-		taken := func(nth int) int64 {
-			if i := nth - 1 - (s.Log.Count - len(s.Log.times)); i >= 0 && i < len(s.Log.times) {
-				return s.Log.times[i]
-			}
-			return 0
-		}
-		if own := taken(d.Nth + 1); own != 0 && s.Log.Works {
-			if own < d.Last {
-				// The dialog still waited then, so this was the answer to the one
-				// before, logged late, or someone was ahead of Lunar's key.
-				d.Crowded = true
-				continue
-			}
-			d.Own = own
-		}
-		switch second := d.Nth + 2; {
-		case !s.Log.Works:
-			d.Crowded = true
-		case s.Log.Count >= second:
-			if at := taken(second); at != 0 {
-				d.alone(at - rounding)
-			}
-			d.Crowded = true
-		default:
-			// What was answered just now may not be logged yet.
-			d.alone(now - logged.Milliseconds())
-		}
-	}
-}
-
 // look notes what the screen says of the script's dialogs seen before. It comes
 // before the rollout is read, which was written to since.
 func (r *recorder) look(sc screen, now int64) {
@@ -884,22 +743,11 @@ func (r *recorder) look(sc screen, now int64) {
 	for at := 0; at < len(s.Scripted); at++ {
 		d := &s.Scripted[at]
 		here := r.waiting && d.ID == s.Dialog
-		decided, _ := d.receipts(sc)
-		// The log is the surer of the two. It can be a moment behind the screen,
-		// and was read after it, so the look after the next answer tells.
-		another := decided != ""
-		if d.Logged && s.Log.Works {
-			another = d.After < r.known || d.Unsure
-		}
-		if another && here {
+		decided, sure := d.receipts(sc)
+		// If what was above the dialog cannot be found again, as in a pane of
+		// another size, this may be the next one just like it.
+		if here && (decided != "" || !sure && d.traceable()) {
 			here, r.waiting, r.replaced = false, false, true
-		}
-		if d.Unsure && !here {
-			// Nothing tells its command from that of another, whatever shows
-			// now: its request closes, and no result is put down to it.
-			s.Scripted = slices.Delete(s.Scripted, at, at+1)
-			at--
-			continue
 		}
 		if !d.Left {
 			if decided != "" && (decided != undecidable || d.Decided == "") {
@@ -909,8 +757,9 @@ func (r *recorder) look(sc screen, now int64) {
 				d.Heads, d.Height = heads(sc), len(sc.rows)
 			}
 		}
-		if !d.Logged && !d.Crowded {
-			// Without the log, the receipts in view tell of other answers.
+		if !d.Crowded {
+			// The receipts in view tell of other answers. A screen that cannot
+			// be compared says nothing, but the next one may.
 			added, whole, _ := d.added(sc)
 			answers := 0
 			for _, h := range added {
@@ -918,26 +767,22 @@ func (r *recorder) look(sc screen, now int64) {
 					answers++
 				}
 			}
-			if d.Crowded = !whole || answers > 1; !d.Crowded {
-				d.alone(before)
+			if d.Crowded = answers > 1 || !d.traceable(); !d.Crowded && whole {
+				d.Alone = max(d.Alone, before)
 			}
 		}
 		if d.Found == "" {
 			continue
 		}
 		found, possible := d.Found, d.Decided == d.Found || d.Decided == "" && d.Found == "allowed" && !here
-		if found == "allowed" {
-			d.rule(d.Asked, d.Began)
-		}
 		if possible && found == "allowed" {
-			sure, later := d.owns(d.Asked, d.Began)
-			// Nothing more comes of a script that is over, but the log may.
-			if !sure && later && (s.open(d.Call) || d.Began > d.Alone) {
+			sure, later := d.owns(d.Began)
+			if !sure && later && (s.open(d.Call) || now < d.Began+patience) {
 				continue // not told yet
 			}
 			possible = sure
 		}
-		d.find("", 0, 0)
+		d.Found, d.Began = "", 0
 		switch {
 		case possible:
 			r.key, r.n = "settled:"+d.ID, 0
@@ -961,7 +806,7 @@ func (s *state) asked(id string) *shown {
 // seen notes that the script's dialog on screen still waits at now.
 func (s *state) seen(now int64) {
 	for i := range s.Scripted {
-		if d := &s.Scripted[i]; d.ID == s.Dialog && !d.Pressed && (!d.Logged || d.After == s.Log.Last) {
+		if d := &s.Scripted[i]; d.ID == s.Dialog && !d.Pressed {
 			d.Last = now
 		}
 	}
