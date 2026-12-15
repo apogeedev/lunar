@@ -295,6 +295,8 @@ esac
 		{"- Board stays blank\n", "It broke"},
 		{"1. Board stays blank\n", "It broke"},
 		{"Board [stays blank](https://example.com)\n", "It broke"},
+		{"Board [Lunar [beta]](https://example.com) stays blank\n", "It broke"},
+		{"Board hides column[0]\n", "Board hides column[0]"},
 	} {
 		if err := os.WriteFile(answer, []byte(tc.answer), 0o600); err != nil {
 			t.Fatal(err)

@@ -339,6 +339,12 @@ func TestCleanTitle(t *testing.T) {
 		"Board <b>stays</b> blank", "Board `stays` blank", "Board ~~stays~~ blank",
 		"Board *stays* blank", "Board (*stays blank*) again", "Board **stays** blank",
 		"Board _stays_ blank", "Board __stays blank__ again", "Board _stays_, then fails",
+		"Board [Lunar [beta]](https://example.com) stays blank", "Board [a [b [c]]](https://example.com/x_(y_(z)))",
+		`Board [stays](<a b.html> "A (title)") blank`, "Board [![shot](a.png)](b.html) blank", "[Board](a) stays blank",
+		"***Board*** stays blank", "Board is **blank**.", "Board is *blank.*", "```Board stays blank```", "`Board` stays blank",
+		`"Board stays blank"`, "“Board stays blank”", `"Board stays blank".`, "[Board stays blank]", "[Board [beta] stays blank]",
+		`["Board stays blank"]`, `{"title": "Board stays blank"}`, `{"a": {"title": "Blank"}}`, "{Board stays blank}",
+		"<title>Board stays blank", "<title>Board stays blank</title>", "<Board stays blank>", "...", "]",
 	} {
 		if title, err := cleanTitle(text); err == nil {
 			t.Errorf("%q was taken as %q", text, title)
@@ -351,6 +357,10 @@ func TestCleanTitle(t *testing.T) {
 		"snake_case_name and _id lose their underscores", "$_GET and $_POST are dropped", "grid[0][1] is never drawn",
 		"Array a[0] (the first) is skipped", "Width < 400 px and height > 900 px overlap", "Reports from <unknown> have no link",
 		"Paths ~/a and ~/b are mixed up", "C# & C++ cards fail, 100% of the time", "The ` key does nothing", "Why is it blank?",
+		"Board hides column[0]", "Board hides column[0].", "Board hides grid[0][1]", "Is it column[0]?", "Board drops [beta]",
+		"[beta] is dropped from column[0]", "a[0](the first) is skipped", "404 on /api/cards/{id}", "{id} is not filled in",
+		"Board ignores <Enter>", "<Enter> does nothing", "<Enter>: nothing happens", "Nothing matches src/**/*.go", "Nothing matches src/*", "Names lose a final _",
+		"_id is lost", "#12 is not a link", `"Save" does nothing`, `"Save" acts as "Cancel"`, "Board stops at |", "'n' key can't open 'New card'",
 	} {
 		if title, err := cleanTitle(text + "\n"); err != nil || title != text {
 			t.Errorf("%q became %q, %v", text, title, err)
