@@ -81,15 +81,93 @@ try {
   check("recheck does not reopen a dismissed dialog", await dialog(page).count() === 0);
   await page.close();
 
+  console.log("\nOne scrolling page");
+  for (const reducedMotion of ["no-preference", "reduce"]) {
+    page = await open("oneHealthyOneUnhealthy");
+    await page.emulateMedia({ reducedMotion });
+    await settle(page);
+    await page.getByRole("button", { name: "Settings" }).click();
+    const rail = dialog(page).getByRole("navigation", { name: "Jump to section" });
+    const jump = (name) => rail.getByRole("link", { name }).click();
+    const current = async () => (await rail.locator("[aria-current=true]").evaluateAll((links) => links.map((l) => l.dataset.section))).join();
+    // Distance from the top of the scroller to a section's heading, once it rests.
+    const top = async (id) => {
+      let was, now;
+      do {
+        was = now;
+        await page.waitForTimeout(100);
+        now = await page.evaluate((name) => document.querySelector(`#${name}-anchor`).getBoundingClientRect().top - document.querySelector(".settings-content").getBoundingClientRect().top, id);
+      } while (now !== was);
+      return now;
+    };
+    const order = () => dialog(page).locator(".settings-content > section").evaluateAll((all) => all.map((s) => s.id).join());
+    check(`${reducedMotion}: both sections are on the page, Runtimes current`, await order() === "runtimes,folders" && await current() === "runtimes", await order());
+    await page.evaluate(() => { for (const s of document.querySelectorAll(".settings-content > section")) s.__same = true; });
+    await jump("Folders");
+    const folders = await top("folders");
+    check(`${reducedMotion}: the rail brings Folders to the top and marks it`, folders >= 0 && folders < 40 && await current() === "folders", `${folders} ${await current()}`);
+    await jump("Runtimes");
+    const runtimes = await top("runtimes");
+    check(`${reducedMotion}: and Runtimes again`, runtimes >= 0 && runtimes < 40 && await current() === "runtimes", `${runtimes} ${await current()}`);
+    await dialog(page).locator(".settings-content").hover();
+    await page.mouse.wheel(0, 2000);
+    await top("folders");
+    check(`${reducedMotion}: scrolling by hand moves the mark`, await current() === "folders");
+    check(`${reducedMotion}: no jump replaced a section or touched the address`, await order() === "runtimes,folders"
+      && await page.evaluate(() => [...document.querySelectorAll(".settings-content > section")].every((s) => s.__same) && location.hash === ""));
+    const badge = (id) => rail.locator(`[data-section=${id}] .badge`);
+    check(`${reducedMotion}: the rail counts what needs attention and the folders`, /^1\b/.test(await badge("runtimes").textContent()) && await badge("runtimes").locator(".dot").isVisible() && await badge("folders").textContent() === "0");
+    await page.evaluate(() => { window.__runtimes.set("allReady"); window.dispatchEvent(new Event("focus")); });
+    await settle(page);
+    check(`${reducedMotion}: the attention count goes once all are ready`, await badge("runtimes").count() === 0);
+    await page.close();
+  }
+
+  // A jump while the sign-in panel shows leaves it alone, and Folders stays below it.
+  page = await open("zeroLoggedIn");
+  await dialog(page).waitFor();
+  await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
+  check("the sign-in panel replaces only the runtime list", await dialog(page).locator("#runtimes #login-title").count() === 1 && await dialog(page).locator(".runtime-rows").count() === 0
+    && await dialog(page).locator("#runtimes").getByRole("button", { name: "YOLO" }).count() === 1 && await dialog(page).locator("#folders").getByRole("button", { name: "Add folder…" }).isVisible());
+  await page.evaluate(() => window.__runtimes.holdActions());
+  await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+  await dialog(page).getByRole("link", { name: "Folders" }).click();
+  await settle(page);
+  check("a rail jump keeps a running sign-in", await dialog(page).locator("#login-title").count() === 1 && await page.evaluate(() => window.__runtimeCalls.map((c) => c.kind).join()) === "login");
+  await page.close();
+
+  // Many runtimes' worth of height: the banner brings the affected row into view.
+  page = await open("oneHealthyOneUnhealthy");
+  await page.setViewportSize({ width: 1280, height: 260 });
+  await page.locator("#attention").getByRole("link", { name: "Review runtimes" }).click();
+  check("the banner scrolls to the affected row", await page.evaluate(() => {
+    const row = document.activeElement.getBoundingClientRect(), view = document.querySelector(".settings-content").getBoundingClientRect();
+    return document.activeElement.dataset.id === "codex" && row.top >= view.top && row.bottom <= view.bottom;
+  }));
+  await page.close();
+
+  // An unchanged poll and folders reload replace nothing in either section.
+  page = await open("twoUnhealthy");
+  await page.getByRole("button", { name: "Settings" }).click();
+  await dialog(page).getByText("No folders yet.").waitFor();
+  await page.evaluate(() => {
+    window.__changes = 0;
+    new MutationObserver((all) => { window.__changes += all.length; }).observe(document.querySelector("dialog.settings"), { childList: true, subtree: true, attributes: true, characterData: true });
+    window.dispatchEvent(new Event("focus"));
+  });
+  await settle(page);
+  check("an unchanged recheck changes no node", await page.evaluate(() => window.__changes) === 0);
+  await page.close();
+
   console.log("\nZero logged in, login panel");
   page = await open("zeroLoggedIn");
   await dialog(page).waitFor();
   check("asks to log in", await dialog(page).getByText("Log in to a runtime to continue.").count() > 0);
-  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
-  check("login is the next panel", await dialog(page).getByRole("heading", { name: "Log in to Claude Code" }).count() === 1);
+  await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
+  check("login is the next panel", await dialog(page).getByRole("heading", { name: "Sign in to Claude Code" }).count() === 1);
   check("Back and Cancel present", await dialog(page).getByRole("button", { name: "Back" }).count() === 1 && await dialog(page).getByRole("button", { name: "Cancel" }).count() === 1);
   await dialog(page).getByRole("button", { name: "Back" }).click();
-  check("Back returns to the list, focusing Log in", await page.evaluate(() => document.activeElement.textContent) === "Log in");
+  check("Back returns to the list, focusing Sign in", await page.evaluate(() => document.activeElement.textContent) === "Sign in");
   await page.close();
 
   console.log("\nClick outside");
@@ -101,17 +179,17 @@ try {
   check("and focus returns to the opener", (await focused(page)) === "settings-open");
   for (const [how, leave] of [["Escape", () => page.keyboard.press("Escape")], ["×", () => dialog(page).getByRole("button", { name: "Close" }).click()]]) {
     await page.getByRole("button", { name: "Settings" }).click();
-    await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+    await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
     await page.mouse.click(5, 5);
     await settle(page);
-    check("it is ignored while the sign-in panel shows", await dialog(page).getByRole("heading", { name: "Log in to Claude Code" }).count() === 1);
+    check("it is ignored while the sign-in panel shows", await dialog(page).getByRole("heading", { name: "Sign in to Claude Code" }).count() === 1);
     await page.evaluate(() => window.__runtimes.holdActions());
     const before = await page.evaluate(() => window.__runtimeCalls?.length ?? 0);
     await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
     await page.mouse.click(5, 5);
     await settle(page);
     const calls = () => page.evaluate((from) => window.__runtimeCalls.slice(from).map((c) => c.kind).join(), before);
-    check("and while a sign-in runs, which goes on", await dialog(page).getByRole("heading", { name: "Log in to Claude Code" }).count() === 1 && (await calls()) === "login", await calls());
+    check("and while a sign-in runs, which goes on", await dialog(page).getByRole("heading", { name: "Sign in to Claude Code" }).count() === 1 && (await calls()) === "login", await calls());
     await leave();
     await settle(page);
     check(`${how} still closes it and cancels the sign-in`, await dialog(page).count() === 0 && (await calls()) === "login,cancelLogin", await calls());
@@ -145,7 +223,7 @@ try {
   console.log("\nOutdated and failures");
   page = await open("allOutdated");
   await dialog(page).waitFor();
-  check("Update required shown, no login offered", await dialog(page).getByText("Update required").count() > 0 && await dialog(page).getByRole("button", { name: /^Log in/ }).count() === 0);
+  check("Update required shown, no login offered", await dialog(page).getByText("Update required").count() > 0 && await dialog(page).getByRole("button", { name: /^Sign in/ }).count() === 0);
   await page.close();
   page = await open("checkFailed");
   await dialog(page).waitFor();
@@ -249,10 +327,10 @@ try {
   // 4. Login panel closes when a return snapshot reports Ready.
   page = await open("zeroLoggedIn");
   await dialog(page).waitFor();
-  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
   await page.evaluate(() => { window.__runtimes.set("allReady"); window.dispatchEvent(new Event("focus")); });
   await settle(page);
-  check("login panel gives way to the Ready row", await dialog(page).getByText("Log in to Claude Code").count() === 0 && await page.evaluate(() => document.activeElement?.dataset.id) === "claude");
+  check("login panel gives way to the Ready row", await dialog(page).getByText("Sign in to Claude Code").count() === 0 && await page.evaluate(() => document.activeElement?.dataset.id) === "claude");
   await page.close();
 
   // Round 3: banner removal, failed refresh during login, out-of-order failure.
@@ -280,10 +358,10 @@ try {
 
   page = await open("zeroLoggedIn");
   await dialog(page).waitFor();
-  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
   await page.evaluate(() => { window.__runtimes.set("nonexistent"); window.dispatchEvent(new Event("focus")); });
   await settle(page);
-  check("failed refresh keeps the login panel identity", await dialog(page).getByRole("heading", { name: "Log in to Claude Code" }).count() === 1);
+  check("failed refresh keeps the login panel identity", await dialog(page).getByRole("heading", { name: "Sign in to Claude Code" }).count() === 1);
   await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
   await settle(page);
   check("Open sign-in still calls the action after a failed refresh", JSON.stringify(await page.evaluate(() => window.__runtimeCalls)) === JSON.stringify([{ kind: "login", id: "claude" }]) && await dialog(page).getByRole("button", { name: "Back" }).count() === 1);
@@ -336,7 +414,7 @@ try {
 
   page = await open("zeroLoggedIn");
   await dialog(page).waitFor();
-  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
   await page.evaluate(() => window.__runtimes.set("allReady"));
   await dialog(page).getByRole("button", { name: "Cancel" }).click();
   await settle(page);
@@ -346,19 +424,19 @@ try {
   console.log("\nRound 5 regressions");
   page = await open("zeroLoggedIn");
   await dialog(page).waitFor();
-  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
   await page.evaluate(() => window.__runtimes.holdActions());
   await dialog(page).getByRole("button", { name: "Cancel" }).click();
-  await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
+  await dialog(page).getByRole("button", { name: "Sign in Codex" }).click();
   await page.evaluate(() => window.__runtimes.releaseActions());
   await settle(page);
-  check("older cancellation leaves the newer login panel alone", await dialog(page).getByRole("heading", { name: "Log in to Codex" }).count() === 1);
+  check("older cancellation leaves the newer login panel alone", await dialog(page).getByRole("heading", { name: "Sign in to Codex" }).count() === 1);
   check("older cancellation leaves focus on the newer panel", (await page.evaluate(() => document.activeElement?.id)) === "login-title");
   await page.close();
 
   page = await open("zeroLoggedIn");
   await dialog(page).waitFor();
-  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
   await page.evaluate(() => window.__runtimes.holdActions());
   await dialog(page).getByRole("button", { name: "Cancel" }).click();
   await page.keyboard.press("Escape");
@@ -419,11 +497,11 @@ try {
     await page.getByRole("button", { name: "Settings" }).click();
     const row = dialog(page).locator('.runtime-row[data-id="claude"]');
     const pills = row.locator("li.pill");
-    const more = row.getByRole("button", { name: /more\.\.\./ });
+    const more = row.getByRole("button", { name: /^\+\d+ more$/ });
     if (total === 9) {
       check("9 models: 9 pills, no disclosure", await pills.count() === 9 && await more.count() === 0);
     } else {
-      check(`${total} models: 9 pills plus more...`, await pills.count() === 9 && await more.count() === 1 && (await more.textContent()) === "more...");
+      check(`${total} models: 9 pills plus the rest`, await pills.count() === 9 && await more.count() === 1 && (await more.textContent()) === `+${total - 9} more`);
       await more.focus();
       await page.keyboard.press("Enter");
       check(`${total} models: all visible after keyboard activation`, await row.locator("li.pill").count() === total && await more.count() === 0);
@@ -436,7 +514,7 @@ try {
   await page.clock.install();
   await page.goto(`${base}/?runtimes=models10`);
   await page.getByRole("button", { name: "Settings" }).click();
-  const polled = dialog(page).locator('.runtime-row [data-focus]', { hasText: "more..." }).first();
+  const polled = dialog(page).locator('.runtime-row [data-focus]', { hasText: "+1 more" }).first();
   await polled.focus();
   await page.evaluate(() => { document.activeElement.__same = true; });
   await page.keyboard.down("Space");
@@ -454,7 +532,7 @@ try {
     await page.clock.install();
     await page.goto(`${base}/?runtimes=models10`);
     await page.getByRole("button", { name: "Settings" }).click();
-    const target = dialog(page).locator('.runtime-row[data-id="claude"]').getByRole("button", { name: /more\.\.\./ });
+    const target = dialog(page).locator('.runtime-row[data-id="claude"]').getByRole("button", { name: /^\+\d+ more$/ });
     await page.evaluate(() => { window.__runtimes.set("models10CodexSignedOut"); });
     if (mode === "keyboard") { await target.focus(); await page.evaluate(() => { document.activeElement.__same = true; }); await page.keyboard.down("Space"); }
     else { await page.evaluate(() => { document.querySelector('[data-focus="more:claude"]').__same = true; }); const box = await target.boundingBox(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); }
@@ -476,7 +554,7 @@ try {
     await page.getByRole("button", { name: "Settings" }).click();
     const claude = dialog(page).locator('.runtime-row[data-id="claude"]');
     const before = await claude.locator(".runtime-version").textContent();
-    const target = claude.getByRole("button", { name: /more\.\.\./ });
+    const target = claude.getByRole("button", { name: /^\+\d+ more$/ });
     await page.evaluate(() => { window.__runtimes.set("models10NewerClaude"); });
     if (mode === "keyboard") { await target.focus(); await page.evaluate(() => { document.activeElement.__same = true; }); await page.keyboard.down("Space"); }
     else { await page.evaluate(() => { document.querySelector('[data-focus="more:claude"]').__same = true; }); const box = await target.boundingBox(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); }
@@ -494,7 +572,7 @@ try {
   page = await context.newPage();
   await page.clock.install();
   await page.goto(`${base}/?runtimes=zeroLoggedIn`);
-  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
   await page.evaluate(() => { window.__runtimes.set("allOutdated"); });
   await page.clock.fastForward(31000);
   await page.waitForTimeout(100);
@@ -510,7 +588,7 @@ try {
     await page.goto(`${base}/?runtimes=models10`);
     await page.getByRole("button", { name: "Settings" }).click();
     const claude = dialog(page).locator('.runtime-row[data-id="claude"]');
-    const target = claude.getByRole("button", { name: /more\.\.\./ });
+    const target = claude.getByRole("button", { name: /^\+\d+ more$/ });
     await page.evaluate(() => { window.__runtimes.set("models12"); });
     if (mode === "keyboard") { await target.focus(); await page.evaluate(() => { document.activeElement.__same = true; }); await page.keyboard.down("Space"); }
     else { await page.evaluate(() => { document.querySelector('[data-focus="more:claude"]').__same = true; }); const box = await target.boundingBox(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); }
@@ -541,22 +619,22 @@ try {
   // A delayed login rejection belongs to the panel that launched it.
   page = await open("zeroLoggedIn");
   await dialog(page).waitFor();
-  await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+  await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
   await page.evaluate(() => window.__runtimes.holdActions());
   await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
   await dialog(page).getByRole("button", { name: "Back" }).click();
-  await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
+  await dialog(page).getByRole("button", { name: "Sign in Codex" }).click();
   await page.evaluate(() => window.__runtimes.failActions());
   await page.waitForTimeout(150);
   check("stale rejection leaves the Codex panel's notice alone", !(await dialog(page).textContent()).includes("Couldn’t finish"));
-  check("Codex panel still open", await dialog(page).getByRole("heading", { name: "Log in to Codex" }).count() === 1);
+  check("Codex panel still open", await dialog(page).getByRole("heading", { name: "Sign in to Codex" }).count() === 1);
   await page.close();
 
   page = await open("multiProvider");
   await page.getByRole("button", { name: "Settings" }).click();
   const multi = dialog(page).locator('.runtime-row[data-id="opencode"]');
-  check("multi-provider 6+5: nine pills + more...", await multi.locator("li.pill").count() === 9 && await multi.getByRole("button", { name: /more\.\.\./ }).count() === 1);
-  await multi.getByRole("button", { name: /more\.\.\./ }).click();
+  check("multi-provider 6+5: nine pills and +2 more", await multi.locator("li.pill").count() === 9 && await multi.getByRole("button", { name: /^\+\d+ more$/ }).count() === 1);
+  await multi.getByRole("button", { name: /^\+\d+ more$/ }).click();
   check("reveals all 11, grouping preserved", await multi.locator("li.pill").count() === 11 && (await multi.locator("p.provider").allTextContents()).join() === "OpenRouter,Anthropic");
   await page.close();
 

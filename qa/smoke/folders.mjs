@@ -1,4 +1,4 @@
-// Browser checks of Settings > Folders against the packaged binary. A scripted
+// Browser checks of Settings > Folders and the permission mode against the packaged binary. A scripted
 // `osascript` alone on PATH stands in for the macOS chooser; the dialog itself
 // is a manual check (see README.md).
 import { spawn } from "node:child_process";
@@ -79,7 +79,9 @@ try {
   const rows = dialog.locator(".folder-row");
   const mode = (name) => dialog.getByRole("button", { name, exact: true });
   const pressed = async (name) => await mode(name).getAttribute("aria-pressed") === "true";
-  const add = dialog.getByRole("button", { name: "Add repo…" });
+  const add = dialog.getByRole("button", { name: "Add folder…" });
+  const notice = dialog.locator("#folders .settings-notice");
+  const modeNotice = dialog.locator(".mode .settings-notice");
   async function openFolders() {
     await page.goto(`${base}/?runtimes=allReady`);
     if (!await dialog.count()) await page.getByRole("button", { name: "Settings" }).click();
@@ -97,19 +99,34 @@ try {
   }
 
   await openFolders();
-  check("Folders is the current rail section", await dialog.getByRole("link", { name: "Folders" }).getAttribute("aria-current") === "page");
+  check("the rail jumps to Folders", await page.waitForFunction(() => document.querySelector(".settings-rail [data-section=folders][aria-current=true]"), null, { timeout: 3000 }).then(() => true, () => false));
   check("starts empty", await dialog.getByText("No folders yet.").count() === 1);
   check("Auto is the default", await pressed("Auto") && !await pressed("YOLO"));
-  check("YOLO is explained before it is enabled", await dialog.getByText("without the usual approval prompts").isVisible());
+  check("the mode comes first in Runtimes, and says what it covers", await dialog.locator("#runtimes > :nth-child(2)").getByRole("group", { name: "Permission mode" }).count() === 1
+    && await dialog.locator("#runtimes").getByText("For agents started from now on", { exact: true }).isVisible());
+  const copy = await dialog.textContent();
+  check("the long explanations are gone", !["Agents work in these folders", "Applies to agents started from now on", "Auto: The runtime asks", "YOLO: Permits runtime actions"].some((text) => copy.includes(text)));
 
   await pick(repo);
-  check("a path with spaces is listed by name and canonical path", await rows.count() === 1 && await rows.locator("h4").textContent() === "my repo" && await rows.locator(".folder-path").textContent() === repo);
+  check("a path with spaces is listed by name and canonical path", await rows.count() === 1 && await rows.locator("h3").textContent() === "my repo" && await rows.locator(".folder-path").textContent() === repo);
+  const badge = dialog.locator(".settings-rail [data-section=folders] .badge");
+  check("the rail counts it", await badge.textContent() === "1");
+  const removal = dialog.getByRole("button", { name: "Remove my repo" });
+  const opacity = () => removal.evaluate((n) => getComputedStyle(n).opacity);
+  await page.mouse.move(0, 0);
+  const hidden = await opacity();
+  await rows.hover();
+  const hovered = await opacity();
+  await page.mouse.move(0, 0);
+  await add.focus();
+  await page.keyboard.press("Tab");
+  check("Remove shows on hover and on keyboard focus only", hidden === "0" && hovered === "1" && await opacity() === "1" && await removal.evaluate((n) => n === document.activeElement), `${hidden} ${hovered} ${await opacity()}`);
   await pick(alias);
   check("a symlink to it adds nothing", await rows.count() === 1);
   await pick("");
-  check("cancelling is silent", await rows.count() === 1 && await dialog.locator(".settings-notice").textContent() === "");
+  check("cancelling is silent", await rows.count() === 1 && await notice.textContent() === "");
   await pick(join(work, "absent"));
-  check("a missing choice is reported", await rows.count() === 1 && /can’t be opened/.test(await dialog.locator(".settings-notice").textContent()));
+  check("a missing choice is reported", await rows.count() === 1 && /can’t be opened/.test(await notice.textContent()));
 
   await mode("YOLO").click();
   await dialog.locator("[data-focus='mode:yolo'][aria-pressed='true']").waitFor();
@@ -133,7 +150,9 @@ try {
   await pick(repo);
   rmSync(repo, { recursive: true });
   await openFolders();
-  check("a removed directory is marked unavailable", await dialog.getByText("Unavailable", { exact: false }).count() === 1);
+  check("a removed directory is marked unavailable", await rows.locator(".folder-path").textContent() === `missing · ${repo}`);
+  await page.mouse.move(0, 0);
+  check("and its Remove always shows", await opacity() === "1");
   check("and is not recreated", !existsSync(repo));
 
   // The reread after a write fails: the acknowledged mode must still show, and
@@ -165,15 +184,20 @@ try {
   await fetch(`${base}/api/settings/permission-mode`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "yolo" }) });
   await page.goto(`${base}/?runtimes=allReady`);
   if (!await dialog.count()) await page.getByRole("button", { name: "Settings" }).click();
-  await dialog.getByRole("link", { name: "Folders" }).click();
-  await dialog.getByText("Couldn’t load", { exact: false }).waitFor();
-  check("an unknown mode shows neither choice", !await pressed("Auto") && !await pressed("YOLO"));
+  await notice.getByText("Couldn’t load your folders", { exact: false }).waitFor();
+  check("an unknown mode shows neither choice", !await pressed("Auto") && !await pressed("YOLO") && /Couldn’t load the permission mode/.test(await modeNotice.textContent()));
   await choose("Auto");
   check("and Auto can be restored", await pressed("Auto") && await stored() === "auto");
+
+  // A write that fails, with no reread to settle it, leaves the mode unknown.
+  const failWrites = (route) => route.fulfill({ status: 500, body: "{}" });
+  await page.route("**/api/settings/permission-mode", failWrites);
+  await choose("YOLO");
+  check("a failed write shows neither choice and says so", !await pressed("Auto") && !await pressed("YOLO") && /Couldn’t change the permission mode/.test(await modeNotice.textContent()));
+  await page.unroute("**/api/settings/permission-mode", failWrites);
   await page.unroute("**/api/settings", failReads);
 
-  await dialog.getByRole("link", { name: "Runtimes" }).click();
-  check("Runtimes is still reachable", await dialog.getByRole("heading", { name: "Detected runtimes" }).count() === 1);
+  check("Runtimes is on the same page", await dialog.getByRole("heading", { name: "Runtimes", exact: true }).count() === 1 && await dialog.getByRole("list", { name: "Detected runtimes" }).count() === 1);
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await browser?.close();

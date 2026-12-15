@@ -585,55 +585,104 @@ dialog.card-detail {
 .attention a { color: var(--review); font-weight: 600; }
 
 dialog.settings {
-  width: min(760px, calc(100vw - 32px));
-  height: min(560px, calc(100dvh - 32px));
+  width: min(820px, calc(100vw - 32px));
+  height: min(640px, calc(100dvh - 32px));
   padding: 0;
+  overflow: hidden;
+  border-color: #CBC6B8;
+  box-shadow: 0 10px 28px rgb(48 57 49 / 0.18);
+  -webkit-font-smoothing: antialiased;
 }
 
 dialog.settings[open] { display: flex; flex-direction: column; }
-dialog.settings .dialog-strip { padding: 8px 12px 8px 20px; }
-dialog.settings .dialog-strip h2 { margin-right: auto; }
+dialog.settings .dialog-strip { gap: 8px; height: 34px; padding: 0 8px 0 14px; }
+dialog.settings .dialog-strip h1 { margin-right: auto; font-size: 12.5px; font-weight: 600; }
+dialog.settings .dialog-strip .mono { color: var(--muted); font-size: 10.5px; }
+dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset: 1px; }
 
 .settings-layout { display: flex; flex: 1; min-height: 0; }
-.settings-rail { flex: 0 0 150px; padding: 14px 10px; background: var(--band); border-right: 1px solid var(--line); }
+.settings-rail { flex: 0 0 170px; gap: 2px; padding: 12px 8px; background: var(--board); border-color: var(--line-soft); }
+.settings-rail a { height: 30px; margin: 0; border-radius: 6px; color: #4A524B; }
+.settings-rail a:hover { background: #E9E4D8; }
+.settings-rail a[aria-current="true"] { background: #E0DACB; color: var(--text); font-weight: 600; }
+.settings-rail .badge { display: inline-flex; flex: none; align-items: center; gap: 4px; margin-left: auto; color: var(--muted); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.attention-badge .dot { background: var(--review); }
 
-.settings-rail a {
-  display: block;
-  padding: 6px 10px;
-  border-radius: 6px;
-  color: var(--text);
-  text-decoration: none;
+/* The one scroller of Settings. The last section is at least as tall as what
+   shows below the jump offset, so a jump can bring any section to the top. */
+.settings-content {
+  --jump-offset: 18px;
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 28px;
+  min-width: 0;
+  min-height: 0;
+  padding: var(--jump-offset) 24px 0;
+  overflow: hidden auto;
+  container-type: size;
+  scroll-behavior: smooth;
 }
 
-.settings-rail a[aria-current] { background: var(--line); color: var(--work); font-weight: 600; }
+@media (prefers-reduced-motion: reduce) { .settings-content { scroll-behavior: auto; } }
+.settings-content > section { display: flex; flex: none; flex-direction: column; gap: 10px; }
+.settings-content > section:last-child { min-height: calc(100cqh - var(--jump-offset)); padding-bottom: 24px; }
 
-.settings-content { flex: 1; min-width: 0; overflow: auto; padding: 16px 20px 20px; }
-.settings-content :focus-visible, .settings-rail a:focus-visible { outline: 2px solid var(--work); outline-offset: 2px; }
-.runtimes-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.runtimes-head h3 { font-size: 15px; }
-.runtimes-intro { margin: 8px 0 4px; color: var(--muted); }
-.settings-notice { min-height: 1.4em; color: var(--danger); }
+.section-head { display: flex; align-items: center; gap: 10px; height: 26px; }
+.section-head h2 { font-size: 14px; font-weight: 600; }
+.section-head::before { content: ""; order: 1; flex: 1; height: 1px; background: var(--line-soft); }
+.section-head .section-button { order: 2; }
+.settings-content button, .settings-content .button-link { display: inline-flex; flex: none; align-items: center; gap: 6px; height: 26px; padding: 0 10px; font-size: 12px; }
+.settings-content button:not(.primary):hover, .settings-content .button-link:hover { border-color: #C9C4B6; background: var(--board); }
+.settings-content button.primary { font-weight: 600; }
+.settings-content button[aria-disabled="true"] { cursor: default; opacity: 0.6; }
+.settings-content .section-button { padding: 0 9px; color: #4A524B; }
 
-.runtime-rows { display: grid; gap: 10px; margin-top: 6px; }
-.runtime-row { padding: 10px 12px; background: var(--card); border: 1px solid var(--line); border-radius: 7px; }
-.runtime-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
-.runtime-line h4 { font-size: 14px; }
-.runtime-version { color: var(--muted); }
-.runtime-status { margin-right: auto; }
-.runtime-row.ready .runtime-status { color: var(--work); font-weight: 600; }
+.settings-intro { color: var(--muted); }
+.settings-notice { color: var(--danger); }
+/* Status lines stay in the page while they say nothing, without the gap. */
+.settings-content > section > p:empty { margin-top: -10px; }
+
+.mode-row { display: flex; align-items: center; gap: 12px; padding: 4px 0 10px; }
+.mode-row > :first-child { flex: 1; min-width: 0; }
+.mode-row h3 { font-size: 13px; font-weight: 500; }
+.mode-row p { margin-top: 2px; color: var(--muted); font-size: 10.5px; }
+.segments { display: inline-flex; flex: none; padding: 2px; background: #F3F0E7; border: 1px solid var(--line); border-radius: 8px; }
+.settings-content .segments button { padding: 0 12px; background: none; border: 0; color: #4A524B; }
+.settings-content .segments button[aria-pressed="true"] { background: var(--card); box-shadow: 0 1px 2px rgb(48 57 49 / 0.12); color: var(--text); font-weight: 600; }
+.settings-content .segments button.yolo[aria-pressed="true"] { background: var(--review); color: var(--card); }
+
+.runtime-rows, .folder-rows, .login { padding: 0 14px; background: var(--card); border: 1px solid var(--line-soft); border-radius: 10px; }
+.runtime-row { display: flex; flex-direction: column; gap: 8px; padding: 12px 0; scroll-margin: var(--jump-offset); }
+.runtime-row + .runtime-row, .folder-row + .folder-row { border-top: 1px solid #EFEBE1; }
+.runtime-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 26px; }
+.runtime-line h3 { font-size: 13px; font-weight: 600; }
+.runtime-version { color: var(--muted); font-size: 10.5px; }
+.runtime-version:empty { display: none; }
+.runtime-status { display: inline-flex; align-items: center; gap: 5px; margin-right: auto; color: var(--review-text); font-size: 12px; }
+.runtime-status::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--review); }
+.runtime-row.ready .runtime-status { color: var(--work-text); }
+.runtime-row.ready .runtime-status::before { background: var(--work); }
 .runtime-row.missing .runtime-status { color: var(--muted); }
-.runtime-row:not(.ready):not(.missing) .runtime-status { color: var(--review); font-weight: 600; }
-.runtime-note { margin-top: 6px; color: var(--review); }
+.runtime-row.missing .runtime-status::before { background: var(--dot); }
+.runtime-note { color: var(--review-text); }
 
-.folder-rows { display: grid; gap: 10px; margin-top: 6px; }
-.folder-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; background: var(--card); border: 1px solid var(--line); border-radius: 7px; }
+.folder-row { position: relative; display: flex; align-items: center; gap: 12px; padding: 9px 6px 9px 0; }
+.folder-row > * { position: relative; }
+.folder-row:hover::before { content: ""; position: absolute; inset: 0 -8px; background: var(--board); border-radius: 6px; }
+.folder-row > svg { flex: none; color: var(--muted); }
 .folder-text { flex: 1; min-width: 0; }
-.folder-text h4 { font-size: 14px; }
-.folder-text h4, .folder-path { overflow-wrap: anywhere; white-space: pre-wrap; }
-.folder-path { color: var(--muted); }
-.mode-title { margin-top: 22px; font-size: 15px; }
-.mode-options { display: flex; gap: 6px; margin: 8px 0; }
-.mode-options button[aria-pressed="true"] { background: var(--work); border-color: var(--work); color: var(--card); font-weight: 600; }
+.folder-text h3 { font-size: 13px; font-weight: 500; }
+.folder-text h3, .folder-path { overflow-wrap: anywhere; white-space: pre-wrap; }
+.folder-path { color: var(--muted); font-size: 10.5px; }
+.folder-row.missing h3 { color: var(--muted); }
+.folder-missing { color: var(--danger); }
+/* Transparent rather than hidden, so it stays reachable by keyboard. */
+.settings-content .folder-remove { justify-content: center; width: 24px; height: 24px; padding: 0; background: none; border: 0; border-radius: 5px; color: var(--muted); opacity: 0; }
+.settings-content .folder-remove:hover { background: #F8E9E5; color: var(--danger); }
+.folder-row:hover .folder-remove, .folder-row.missing .folder-remove, .settings-content .folder-remove:focus-visible { opacity: 1; }
+@media (hover: none) { .settings-content .folder-remove { opacity: 1; } }
 
 .button-link {
   padding: 6px 14px;
@@ -644,20 +693,22 @@ dialog.settings .dialog-strip h2 { margin-right: auto; }
   text-decoration: none;
 }
 
+.login { padding: 14px; }
+.login h3 { margin-bottom: 6px; font-size: 13px; font-weight: 600; }
 .login-step { display: grid; justify-items: start; gap: 8px; margin-top: 10px; }
 .login-step .actions { justify-content: flex-start; margin-top: 0; flex-wrap: wrap; }
 .login-input { width: 100%; max-width: 420px; padding: 6px 8px; background: var(--card); border: 1px solid var(--line); border-radius: 6px; color: var(--text); font: inherit; }
 .login-other { margin-top: 14px; color: var(--muted); }
 
-.models { margin-top: 8px; }
-.provider { margin: 6px 0 2px; color: var(--muted); }
+.provider { margin: 0 0 4px; color: var(--muted); font-size: 10.5px; }
+.pills + .provider { margin-top: 8px; }
 .pills { display: flex; flex-wrap: wrap; gap: 4px; }
-.pill { padding: 1px 8px; background: var(--band); border: 1px solid var(--line); border-radius: 999px; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
-button.pill { padding: 1px 8px; color: var(--work); }
+.pill { display: inline-flex; align-items: center; min-height: 20px; padding: 0 8px; background: var(--board); border: 1px solid var(--line-soft); border-radius: 999px; color: #4A524B; font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.settings-content button.pill { height: 20px; padding: 0 8px; background: var(--board); border-style: dashed; color: var(--work-text); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
 
 @media (max-width: 640px) {
   .settings-layout { flex-direction: column; }
-  .settings-rail { flex-basis: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  .settings-rail { flex: none; flex-flow: row wrap; padding: 8px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
 }
 
 /* Agent states and the conversation */

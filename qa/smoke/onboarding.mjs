@@ -67,22 +67,22 @@ try {
   writeFileSync(join(state, "claude.version"), "2.0.0");
   await click("Check again");
   check("old Claude Code reads Update required", await status("claude", "Update required"));
-  check("login is not offered before the update", await row("claude").getByRole("button", { name: "Log in Claude Code" }).count() === 0);
+  check("login is not offered before the update", await row("claude").getByRole("button", { name: "Sign in Claude Code" }).count() === 0);
   await click("Update Claude Code");
   check("after updating it is signed out", await status("claude", "Signed out"));
   check("the update ran the CLI's own updater", /claude \d+ update\n/.test(log()));
 
   step("Log in, models, ready");
-  await click("Log in Claude Code");
+  await click("Sign in Claude Code");
   await click("Open sign-in");
   const secret = dialog().locator("input.login-input");
   check("the authorization code is asked for, masked", await shows(secret) && await secret.getAttribute("type") === "password");
   await secret.fill("fixture-code");
   await click("Submit");
   check("Claude Code becomes Ready", await status("claude", "Ready"));
-  check("nine model pills and more...", await row("claude").locator("li.pill").count() === 9 && await row("claude").getByRole("button", { name: "more..." }).count() === 1);
-  await row("claude").getByRole("button", { name: "more..." }).press("Enter");
-  check("more... reveals all twelve", await row("claude").locator("li.pill").count() === 12);
+  check("nine model pills and the rest", await row("claude").locator("li.pill").count() === 9 && await row("claude").getByRole("button", { name: /^\+\d+ more$/ }).count() === 1);
+  await row("claude").getByRole("button", { name: /^\+\d+ more$/ }).press("Enter");
+  check("+N more reveals all twelve", await row("claude").locator("li.pill").count() === 12);
 
   step("Partial setup");
   install("codex");
@@ -96,26 +96,26 @@ try {
 
   step("Cancel, retry and a stale provider return");
   const link = () => dialog().getByRole("link", { name: "Open provider page" });
-  await click("Log in Codex");
+  await click("Sign in Codex");
   await click("Open sign-in");
   check("the first attempt shows its link", await shows(link()) && (await link().getAttribute("href")).endsWith("login=L1"));
   await click("Cancel");
   check("Cancel reaches the pending login", await logged("login-cancel L1"));
   check("Codex is still signed out", await status("codex", "Signed out"));
-  await click("Log in Codex");
+  await click("Sign in Codex");
   await click("Open sign-in");
   check("the retry gets a new link", await until(async () => await link().count() === 1 && (await link().getAttribute("href")).endsWith("login=L2")));
   writeFileSync(join(state, "callback-L1"), "");
   check("the old return reaches the new attempt", await logged("callback L1 to L2"));
   await page.waitForTimeout(1500);
-  check("the old return does not finish it", await link().count() === 1 && await dialog().getByRole("heading", { name: "Log in to Codex" }).count() === 1);
+  check("the old return does not finish it", await link().count() === 1 && await dialog().getByRole("heading", { name: "Sign in to Codex" }).count() === 1);
   writeFileSync(join(state, "callback-L2"), "");
   await returnFromProvider();
   check("its own return makes Codex Ready", await status("codex", "Ready"));
   check("both pages of Codex models are shown", await shows(row("codex").getByText("GPT B", { exact: true })));
 
   step("Interrupted sign-in and restart");
-  await click("Log in OpenCode");
+  await click("Sign in OpenCode");
   await click("Open sign-in");
   check("OpenCode asks for a provider", await shows(dialog().getByRole("button", { name: "Acme", exact: true })));
   const helper = Number([...log().matchAll(/^opencode (\d+) serve /gm)].at(-1)?.[1]);
@@ -132,7 +132,7 @@ try {
   check("the interrupted one is still signed out", await status("opencode", "Signed out"));
 
   step("OpenCode through the private terminal");
-  await click("Log in OpenCode");
+  await click("Sign in OpenCode");
   await click("Open sign-in");
   await click("Acme");
   const answer = dialog().locator("input.login-input");
@@ -168,7 +168,7 @@ try {
   await click("Check again");
   check("Codex is signed out", await status("codex", "Signed out"));
   await restart();
-  await click("Log in Codex");
+  await click("Sign in Codex");
   await click("Open sign-in");
   check("a new action works with no check in between", await shows(link()));
   const first = await link().getAttribute("href");

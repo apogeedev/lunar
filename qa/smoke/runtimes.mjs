@@ -287,15 +287,13 @@ try {
   const addFolder = async (path) => {
     writeFileSync(answer, path);
     await page.getByRole("button", { name: "Settings" }).click();
-    await settings.getByRole("link", { name: "Folders" }).click();
-    await settings.getByRole("button", { name: "Add repo…" }).click();
+    await settings.getByRole("button", { name: "Add folder…" }).click();
     const added = await shows(settings.getByText(path, { exact: true }));
     await page.keyboard.press("Escape");
     return added;
   };
   const chooseMode = async (name) => {
     await page.getByRole("button", { name: "Settings" }).click();
-    await settings.getByRole("link", { name: "Folders" }).click();
     await settings.getByRole("button", { name, exact: true }).click();
     const chosen = await shows(settings.locator(`[data-focus='mode:${name.toLowerCase()}'][aria-pressed='true']`));
     await page.keyboard.press("Escape");

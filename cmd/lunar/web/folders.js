@@ -1,9 +1,10 @@
-import { button, el } from "./dom.js";
+import { button, el, icon } from "./dom.js";
 
-const MODES = [
-  { value: "auto", label: "Auto", help: "The runtime asks when an action needs your approval." },
-  { value: "yolo", label: "YOLO", help: "Permits runtime actions without the usual approval prompts." },
-];
+const MODES = [{ value: "auto", label: "Auto" }, { value: "yolo", label: "YOLO" }];
+
+const FOLDER = "M2 4.5c0-.6.4-1 1-1h3.2l1.4 1.5H13c.6 0 1 .4 1 1V12c0 .6-.4 1-1 1H3c-.6 0-1-.4-1-1z";
+const PLUS = "M8 3v10M3 8h10";
+export const CROSS = "M4.5 4.5l7 7M11.5 4.5l-7 7";
 
 export const PICK_ERRORS = {
   folder_unavailable: "That folder can’t be opened. Check that it exists and that you can read it.",
@@ -11,13 +12,15 @@ export const PICK_ERRORS = {
   picker_unsupported: "Choosing a folder needs macOS.",
 };
 
-// Settings > Folders. `source` is liveFolders from adapter.js; `repaint` redraws
-// the dialog with panel() when this section is showing.
+// What /api/settings holds: the folders, shown by panel() in Settings > Folders,
+// and the permission mode, shown by modeRow() in Settings > Runtimes. One read
+// covers both. `source` is liveFolders from adapter.js; `repaint` redraws the
+// dialog.
 export function createFolders({ source, repaint }) {
   let settings = null; // the last settings read
   let permissionMode = null; // as last read or acknowledged; null is unknown
   let loadFailed = false;
-  let notice = "";
+  const notices = { folders: "", mode: "" }; // by the section part that shows it
   let picking = false;
   let saving = false;
   let loads = 0;
@@ -41,14 +44,14 @@ export function createFolders({ source, repaint }) {
   }
 
   // Runs one change, then rereads what the server holds.
-  async function change(work, message) {
-    notice = "";
+  async function change(part, work, message) {
+    notices[part] = "";
     repaint();
     try {
       await work();
     } catch (error) {
       console.error(error);
-      notice = message(error);
+      notices[part] = message(error);
     }
     await load();
   }
@@ -56,7 +59,7 @@ export function createFolders({ source, repaint }) {
   async function add() {
     if (picking) return;
     picking = true;
-    await change(() => source.pick(), (error) => PICK_ERRORS[error.code] ?? "Couldn’t add that folder. Try again.");
+    await change("folders", () => source.pick(), (error) => PICK_ERRORS[error.code] ?? "Couldn’t add that folder. Try again.");
     picking = false;
     repaint();
   }
@@ -67,7 +70,7 @@ export function createFolders({ source, repaint }) {
   async function setMode(mode) {
     if (saving) return;
     saving = true;
-    await change(async () => {
+    await change("mode", async () => {
       let written = false;
       try {
         await source.setPermissionMode(mode);
@@ -82,47 +85,54 @@ export function createFolders({ source, repaint }) {
   }
 
   function row(folder) {
-    const text = el("div", { class: "folder-text" },
-      el("h4", {}, folder.name),
-      el("p", { class: "folder-path mono" }, folder.path));
-    if (!folder.available) text.append(el("p", { class: "runtime-note" }, "Unavailable: missing or can’t be read."));
-    return el("li", { class: "folder-row", "data-id": String(folder.id) }, text,
-      button("Remove", { "aria-label": `Remove ${folder.name}`, "data-focus": `remove:${folder.id}` },
-        () => change(() => source.remove(folder.id), () => "Couldn’t remove that folder. Try again.")));
+    const path = el("p", { class: "folder-path mono" }, folder.path);
+    if (!folder.available) path.prepend(el("span", { class: "folder-missing" }, "missing"), " · ");
+    const remove = button(icon(CROSS, 12, 1.6, { "stroke-linecap": "round" }),
+      { class: "folder-remove", "aria-label": `Remove ${folder.name}`, title: "Remove", "data-focus": `remove:${folder.id}` },
+      () => change("folders", () => source.remove(folder.id), () => "Couldn’t remove that folder. Try again."));
+    return el("li", { class: `folder-row${folder.available ? "" : " missing"}`, "data-id": String(folder.id) },
+      icon(FOLDER, 15, 1.4, { "stroke-linejoin": "round" }),
+      el("div", { class: "folder-text" }, el("h3", {}, folder.name), path),
+      remove);
   }
 
   function panel() {
-    const section = el("section", { id: "folders", "aria-labelledby": "folders-anchor" });
-    const add_ = button("Add repo…", { "data-focus": "add-folder" }, add);
+    const add_ = button("Add folder…", { class: "section-button", "data-focus": "add-folder" }, add);
+    add_.prepend(icon(PLUS, 11, 1.7, { "stroke-linecap": "round" }));
     if (picking) add_.setAttribute("aria-disabled", "true");
-    section.append(
-      el("div", { class: "runtimes-head" },
-        el("h3", { id: "folders-anchor", tabindex: "-1", "data-anchor": "", "data-focus": "anchor" }, "Folders"), add_),
-      el("p", { class: "runtimes-intro" }, "Agents work in these folders. Removing one only forgets it here; its files stay."),
+    let body;
+    if (settings?.folders.length) body = el("ul", { class: "folder-rows", "aria-label": "Registered folders" }, ...settings.folders.map(row));
+    else body = el("p", { class: "settings-intro" }, settings ? "No folders yet." : loadFailed ? "" : "Loading…");
+    return el("section", { id: "folders", "aria-labelledby": "folders-anchor" },
+      el("div", { class: "section-head" },
+        el("h2", { id: "folders-anchor", tabindex: "-1", "data-anchor": "", "data-focus": "folders-anchor" }, "Folders"), add_),
       el("p", { class: "settings-notice", role: "status" },
-        notice || (loadFailed ? "Couldn’t load your folders and permission mode. Reopen this section to try again." : "")),
-    );
-    if (!settings) {
-      if (!loadFailed) section.append(el("p", {}, "Loading…"));
-    } else {
-      section.append(settings.folders.length
-        ? el("ul", { class: "folder-rows" }, ...settings.folders.map(row))
-        : el("p", {}, "No folders yet."));
-    }
-    // Shown even when the settings can't be read, so Auto can always be restored.
+        notices.folders || (loadFailed ? "Couldn’t load your folders. Reopen Settings to try again." : "")),
+      body);
+  }
+
+  // Shown even when the settings can't be read, so Auto can always be restored.
+  function modeRow() {
     const options = MODES.map((m) => {
-      const node = button(m.label, { "aria-pressed": String(permissionMode === m.value), "aria-describedby": `mode-help-${m.value}`, "data-focus": `mode:${m.value}` }, () => setMode(m.value));
+      const node = button(m.label, { class: m.value, "aria-pressed": String(permissionMode === m.value), "data-focus": `mode:${m.value}` }, () => setMode(m.value));
       if (saving) node.setAttribute("aria-disabled", "true");
       return node;
     });
-    section.append(
-      el("h3", { id: "mode-title", class: "mode-title" }, "Permission mode"),
-      el("div", { class: "mode-options", role: "group", "aria-labelledby": "mode-title" }, ...options),
-      ...MODES.map((m) => el("p", { id: `mode-help-${m.value}` }, `${m.label}: ${m.help}`)),
-      el("p", { class: "runtimes-intro" }, "Applies to agents started from now on, in every runtime. A runtime’s folder trust prompt always waits for your decision."),
-    );
-    return section;
+    return el("div", { class: "mode" },
+      el("div", { class: "mode-row" },
+        el("div", {},
+          el("h3", { id: "mode-title" }, "Permission mode"),
+          el("p", { class: "mono" }, "For agents started from now on")),
+        el("div", { class: "segments", role: "group", "aria-labelledby": "mode-title" }, ...options)),
+      el("p", { class: "settings-notice", role: "status" },
+        notices.mode || (loadFailed && !permissionMode ? "Couldn’t load the permission mode. Choose one to set it." : "")));
   }
 
-  return { load, panel, reset: () => { notice = ""; } };
+  return {
+    load,
+    panel,
+    modeRow,
+    count: () => settings?.folders.length ?? null, // null until the first read
+    reset: () => { notices.folders = notices.mode = ""; },
+  };
 }

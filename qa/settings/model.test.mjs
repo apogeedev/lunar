@@ -16,7 +16,7 @@ test("none installed offers install links for all three and auto-opens", () => {
 
 test("zero signed in asks for login; outdated shows Update required first", () => {
   assert.equal(summary("zeroLoggedIn").state, "none_ready");
-  assert.equal(summary("zeroLoggedIn").rows[0].action.label, "Log in");
+  assert.equal(summary("zeroLoggedIn").rows[0].action.label, "Sign in");
   const old = summary("allOutdated");
   assert.equal(old.rows[0].status, "Update required");
   assert.equal(old.rows[0].action.kind, "update");

@@ -1,8 +1,12 @@
-import { button, dismissOutside, el } from "./dom.js";
-import { createFolders } from "./folders.js";
+import { button, dismissOutside, el, icon } from "./dom.js";
+import { createFolders, CROSS } from "./folders.js";
 import { autoOpens, bannerText, classify, introText, needsAttention } from "./runtimes-model.js";
 
-// The Settings dialog: Runtimes here, Folders in folders.js. `source` is { load(): Promise<snapshot>, actions } as in
+const REFRESH = "M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3";
+const JUMP_OFFSET = 18; // space kept above a section that was jumped to; --jump-offset in style.css
+
+// The Settings dialog, one scrolling page of sections: Runtimes here, Folders in
+// folders.js. `source` is { load(): Promise<snapshot>, actions } as in
 // adapter.js. Checks run on landing, on return from the provider, when an
 // action completes and on "Check again". Only the landing check and explicit
 // ones (action completion, "Check again") may open the dialog, once per
@@ -10,8 +14,13 @@ import { autoOpens, bannerText, classify, introText, needsAttention } from "./ru
 // while the check was pending. Polling and focus/visibility returns only
 // refresh what is on screen.
 export function initSettings({ source, folderSource, opener, banner, pollMs = 30000 }) {
-  let section = "runtimes"; // the rail section showing
-  const folders = createFolders({ source: folderSource, repaint: () => { if (section === "folders") paint(); } });
+  const folders = createFolders({ source: folderSource, repaint: () => paint() });
+  // The page, in order. Each entry gets a rail link; `badge` returns what the link
+  // shows after its label, or null, and `render` a <section> with the entry's id.
+  const sections = [
+    { id: "runtimes", label: "Runtimes", badge: attentionBadge, render: runtimesPanel },
+    { id: "folders", label: "Folders", badge: () => folders.count() === null ? null : el("span", { class: "badge" }, String(folders.count())), render: folders.panel },
+  ];
   let summary = classify(null);
   let loadFailed = false;
   let haveSnapshot = false; // a snapshot was accepted; kept when a later refresh fails
@@ -145,27 +154,43 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     }
   }
 
-  // Replaces the content, keeping the focused control focused. A poll must not
-  // move focus, so nothing is focused unless focus would otherwise be lost.
+  // Redraws every section, keeping the focused control focused. A poll must not
+  // move focus, so nothing is focused unless focus would otherwise be lost. An
+  // unchanged section keeps its nodes, so a poll cannot interrupt a native
+  // activation (key or pointer held down) on the focused control.
   function paint() {
     if (!dialog) return;
-    const active = document.activeElement;
-    const key = content.contains(active) ? active.dataset.focus : null;
-    const next = section === "folders" ? folders.panel() : loginFor ? loginPanel() : runtimesPanel();
-    // An unchanged view keeps its nodes, so a poll cannot interrupt a native
-    // activation (key or pointer held down) on the focused control.
-    if (content.childElementCount === 1 && content.firstElementChild.outerHTML === next.outerHTML) return;
-    const { scrollTop } = content;
-    if (!patch(content.firstElementChild, next)) content.replaceChildren(next);
-    content.scrollTop = scrollTop;
-    if (key && !content.contains(document.activeElement)) {
-      (content.querySelector(`[data-focus="${CSS.escape(key)}"]`) ?? content.querySelector("[data-anchor]"))?.focus({ preventScroll: true });
+    for (const { id, badge, render } of sections) {
+      const old = content.querySelector(`:scope > #${id}`);
+      const next = render();
+      const active = document.activeElement;
+      const key = old?.contains(active) ? active.dataset.focus : null;
+      if (!old) content.append(next);
+      else if (!patch(old, next)) old.replaceWith(next);
+      if (key && !content.contains(document.activeElement)) {
+        const now = content.querySelector(`:scope > #${id}`);
+        // The last anchor is the sign-in panel's title while that shows.
+        (now.querySelector(`[data-focus="${CSS.escape(key)}"]`) ?? [...now.querySelectorAll("[data-anchor]")].at(-1))?.focus({ preventScroll: true });
+      }
+      const link = dialog.querySelector(`.settings-rail [data-section="${id}"]`);
+      const shown = badge();
+      const was = link.querySelector(".badge");
+      if (was?.outerHTML !== shown?.outerHTML) {
+        was?.remove();
+        if (shown) link.append(shown);
+      }
     }
+    markRail(); // a section may have moved without a scroll
+  }
+
+  function attentionBadge() {
+    const count = summary.affected.length;
+    return count ? el("span", { class: "badge attention-badge" }, el("span", { class: "dot" }), String(count), el("span", { class: "visually-hidden" }, " needing attention")) : null;
   }
 
   // Updates `old` in place from `next`, keeping every unchanged descendant (and
   // so any control mid-activation) while replacing only what differs. Rows are
-  // matched by runtime id; inside a row only the differing children change, so
+  // matched by id; inside a row only the differing children change, so
   // a metadata update (such as a version) leaves its controls untouched.
   function patch(old, next) {
     if (!old || old.tagName !== next.tagName || old.id !== next.id) return false;
@@ -187,8 +212,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
       return true;
     }
     if (old.childElementCount !== next.childElementCount || hasText(old) || hasText(next)) return false;
-    if (old.classList.contains("runtime-rows") &&
-        ![...old.children].every((li, j) => li.dataset.id === next.children[j].dataset.id)) return false;
+    if (![...old.children].every((li, j) => li.dataset.id === next.children[j].dataset.id)) return false;
     syncAttributes(old, next);
     // Snapshot both lists: replaceWith moves nodes out of `next` mid-loop.
     const olds = [...old.children], news = [...next.children];
@@ -201,23 +225,30 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     for (const { name, value } of next.attributes) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
   }
 
+  // Its children keep their number and order in every state, so that patch()
+  // only ever replaces what differs.
   function runtimesPanel() {
-    const section = el("section", { id: "runtimes", "aria-labelledby": "runtimes-anchor" });
-    const anchor = el("h3", { id: "runtimes-anchor", tabindex: "-1", "data-anchor": "", "data-focus": "anchor" }, "Detected runtimes");
-    const head = el("div", { class: "runtimes-head" }, anchor,
-      button("Check again", { "data-focus": "check-again" }, () => recheck()));
-    const intro = el("p", { class: "runtimes-intro" },
-      loadFailed ? "Couldn’t check your runtimes. Check again to continue." : introText(summary));
-    section.append(head, intro, el("p", { class: "settings-notice", role: "status" }, notice));
-    if (summary.state === "checking") return section;
-    section.append(el("ul", { class: "runtime-rows" }, ...summary.rows.map(rowItem)));
-    return section;
+    const again = button("Check again", { class: "section-button", title: "Check runtimes again", "data-focus": "check-again" }, () => recheck());
+    again.prepend(icon(REFRESH, 12, 1.6, { "stroke-linecap": "round", "stroke-linejoin": "round" }));
+    let body;
+    if (loginFor) body = loginPanel();
+    else if (summary.rows.length) body = el("ul", { class: "runtime-rows", "aria-label": "Detected runtimes" }, ...summary.rows.map(rowItem));
+    else body = el("p", { class: "settings-intro" });
+    // The sign-in panel reports in its own words.
+    const intro = loginFor ? "" : loadFailed ? "Couldn’t check your runtimes. Check again to continue." : introText(summary);
+    return el("section", { id: "runtimes", "aria-labelledby": "runtimes-anchor" },
+      el("div", { class: "section-head" },
+        el("h2", { id: "runtimes-anchor", tabindex: "-1", "data-anchor": "", "data-focus": "runtimes-anchor" }, "Runtimes"), again),
+      folders.modeRow(),
+      el("p", { class: "settings-intro" }, intro),
+      el("p", { class: "settings-notice", role: "status" }, loginFor ? "" : notice),
+      body);
   }
 
   function rowItem(row) {
     const li = el("li", { class: `runtime-row ${row.state}`, "data-id": row.id, tabindex: "-1", "data-focus": `row:${row.id}` });
     const head = el("div", { class: "runtime-line" },
-      el("h4", {}, row.name),
+      el("h3", {}, row.name),
       el("span", { class: "mono runtime-version" }, row.version),
       el("span", { class: "runtime-status" }, row.status),
     );
@@ -226,6 +257,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
       head.append(el("a", { class: "button-link", href: a.href, target: "_blank", rel: "noopener noreferrer", "data-focus": `${row.id}:install` }, `${a.label} ${row.name}`));
     } else if (a) {
       const node = button(a.label, { "aria-label": `${a.label} ${row.name}`, "data-focus": `${row.id}:${a.kind}` }, () => { if (!busy.has(row.id)) runAction(row, a.kind); });
+      if (a.kind === "login") node.className = "primary";
       if (busy.has(row.id)) { node.setAttribute("aria-disabled", "true"); node.setAttribute("aria-busy", "true"); }
       head.append(node);
     }
@@ -254,7 +286,8 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     }
     if (!open) {
       const last = [...wrap.querySelectorAll("ul.pills")].at(-1);
-      const more = button("more...", { class: "pill more", "aria-expanded": "false", title: `Show ${hidden.reduce((n, g) => n + g.models.length, 0)} more models`, "data-focus": `more:${row.id}` }, () => {
+      const count = hidden.reduce((n, g) => n + g.models.length, 0);
+      const more = button(`+${count} more`, { class: "pill more", "aria-expanded": "false", title: `Show ${count} more models`, "data-focus": `more:${row.id}` }, () => {
         // Use the catalog rendered now, not the one this button was built from.
         const current = summary.rows.find((r) => r.id === row.id)?.pills?.hidden ?? [];
         expanded.add(row.id);
@@ -269,16 +302,16 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
 
   function loginPanel() {
     const row = summary.rows.find((r) => r.id === loginFor);
-    const section = el("section", { "aria-labelledby": "login-title" });
+    const panel = el("div", { class: "login", role: "group", "aria-labelledby": "login-title" });
     const name = row?.name ?? loginName;
     const running = busy.has(loginFor);
-    section.append(
-      el("h3", { id: "login-title", tabindex: "-1", "data-anchor": "", "data-focus": "anchor" }, `Log in to ${name}`),
+    panel.append(
+      el("h3", { id: "login-title", tabindex: "-1", "data-anchor": "", "data-focus": "login-title" }, `Sign in to ${name}`),
       el("p", {}, `Sign in with ${name} in your browser, then come back here. Lunar checks again when you return.`),
       el("p", { class: "settings-notice", role: "status" }, notice || (loadFailed ? "Couldn’t check your runtimes. Go back to check again, or open sign-in to continue." : "")),
     );
     const step = running ? flowStep(name) : null;
-    if (step) section.append(step);
+    if (step) panel.append(step);
     const start = (action) => () => {
       const current = summary.rows.find((r) => r.id === loginFor);
       // An inconclusive sign-in check cannot show the runtime is signed in, so
@@ -298,14 +331,14 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
       button("Cancel", { "data-focus": "login-cancel" }, () => leaveLogin(true)),
       open,
     );
-    section.append(actions);
+    panel.append(actions);
     // Other methods the runtime declares, or the ones its failure suggested.
     const others = loginAlternates ?? methods.slice(1);
     if (!running && others.length) {
-      section.append(el("p", { class: "login-other" }, "Other ways to sign in"),
+      panel.append(el("p", { class: "login-other" }, "Other ways to sign in"),
         el("div", { class: "actions" }, ...others.map((m) => button(m.label, { "data-focus": `login:${m.action}` }, start(m.action)))));
     }
-    return section;
+    return panel;
   }
 
   // The question or link the running sign-in is showing, as controls.
@@ -392,7 +425,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
       loginEvent = loginAlternates = null;
       notice = "";
       paint();
-      content.querySelector("[data-anchor]")?.focus({ preventScroll: true });
+      content.querySelector("#login-title")?.focus({ preventScroll: true });
       return;
     }
     const id = row.id;
@@ -444,22 +477,23 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     return check({ mode: "explicit" });
   }
 
-  // target: "anchor" focuses "Detected runtimes"; "row" the first affected row.
+  // target: "anchor" focuses the Runtimes heading; "row" the first affected row.
   function open({ target, from }) {
     if (dialog) return focusTarget(target);
     dialogEvents++;
     const returnTo = from ?? (document.activeElement && document.activeElement !== document.body ? document.activeElement : opener);
-    const close = button("×", { class: "close", "aria-label": "Close" }, () => dialog.close());
-    const rail = el("div", { class: "settings-rail", role: "navigation", "aria-label": "Settings sections" });
-    const links = [["runtimes", "Runtimes"], ["folders", "Folders"]].map(([id, label]) => {
+    const close = button(icon(CROSS, 12, 1.6, { "stroke-linecap": "round" }), { class: "icon-button", "aria-label": "Close" }, () => dialog.close());
+    const rail = el("nav", { class: "settings-rail", "aria-label": "Jump to section" });
+    const links = sections.map(({ id, label }) => {
       const link = el("a", { href: `#${id}`, "data-section": id }, label);
-      link.addEventListener("click", (event) => { event.preventDefault(); show(id); });
+      link.addEventListener("click", (event) => { event.preventDefault(); jump(id); });
       return link;
     });
     rail.append(...links);
     content = el("div", { class: "settings-content", tabindex: "-1" });
+    content.addEventListener("scroll", markRail);
     dialog = el("dialog", { class: "settings", "aria-labelledby": "settings-title" },
-      el("div", { class: "dialog-strip" }, el("h2", { id: "settings-title" }, "Settings"), close),
+      el("div", { class: "dialog-strip" }, el("h1", { id: "settings-title" }, "Settings"), el("span", { class: "mono", "aria-hidden": "true" }, "esc"), close),
       el("div", { class: "settings-layout" }, rail, content),
     );
     dialog.addEventListener("close", () => {
@@ -479,37 +513,44 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     document.body.append(dialog);
     paintBanner();
     dialog.showModal();
-    section = "runtimes"; // every opening starts here
-    markRail();
+    folders.reset();
     paint();
+    folders.load();
     focusTarget(target);
   }
 
+  // Marks the link of the section in view: the last one whose top has come near
+  // the top of the page.
   function markRail() {
+    if (!dialog) return;
+    let current = sections[0].id;
+    for (const { id } of sections) {
+      if (content.querySelector(`:scope > #${id}`).offsetTop - 2 * JUMP_OFFSET <= content.scrollTop) current = id;
+    }
     for (const link of dialog.querySelectorAll(".settings-rail a")) {
-      if (link.dataset.section === section) link.setAttribute("aria-current", "page");
-      else link.removeAttribute("aria-current");
+      if (link.dataset.section === current) {
+        if (!link.hasAttribute("aria-current")) link.setAttribute("aria-current", "true");
+      } else link.removeAttribute("aria-current");
     }
   }
 
-  function show(id) {
-    // Leaving through the rail abandons a running sign-in.
-    const leaving = loginFor;
-    section = id;
-    markRail();
-    if (id === "folders") { folders.reset(); folders.load(); }
-    if (leaving) leaveLogin(false); else paint();
-    focusTarget("anchor");
+  // Scrolls to a section, whose heading takes focus so that Tab goes on from there.
+  // markRail follows the scroll.
+  function jump(id) {
+    const target = content.querySelector(`:scope > #${id}`);
+    content.scrollTop = target.offsetTop - JUMP_OFFSET;
+    target.querySelector("[data-anchor]").focus({ preventScroll: true });
   }
 
   function focusTarget(target) {
     if (loginFor) return;
-    let node;
-    if (target === "row") {
-      const first = summary.affected[0];
-      node = first && content.querySelector(`.runtime-row[data-id="${CSS.escape(first.id)}"]`);
-    }
-    (node ?? content.querySelector("[data-anchor]"))?.focus({ preventScroll: false });
+    const first = target === "row" && summary.affected[0];
+    const row = first && content.querySelector(`.runtime-row[data-id="${CSS.escape(first.id)}"]`);
+    const node = row || content.querySelector("[data-anchor]");
+    node.focus({ preventScroll: true });
+    // At once: there is nothing on screen yet to scroll smoothly from.
+    if (row) row.scrollIntoView({ block: "nearest", behavior: "instant" });
+    else content.scrollTo({ top: 0, behavior: "instant" });
   }
 
   opener.addEventListener("click", () => open({ target: "anchor", from: opener }));
@@ -519,7 +560,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
   // background poll reuses recent ones.
   window.addEventListener("focus", () => check({ mode: "passive", refresh: true }));
   // A folder may have moved while the person was away.
-  window.addEventListener("focus", () => { if (dialog && section === "folders") folders.load(); });
+  window.addEventListener("focus", () => { if (dialog) folders.load(); });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) check({ mode: "passive", refresh: true }); });
   setInterval(() => { if (!document.hidden) check({ mode: "passive" }); }, pollMs);
 

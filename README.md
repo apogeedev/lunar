@@ -61,10 +61,10 @@ the card, your description is sent to OpenAI through your Codex account, whichev
 agent you choose; without a signed-in Codex the card keeps its first words as the
 title.
 
-Settings > Folders registers the directories agents may work in. "Add repo…"
+Settings > Folders registers the directories agents may work in. "Add folder…"
 opens the macOS folder chooser; any existing, readable directory is accepted,
-Git or not, and "Remove" only forgets it. Lunar never creates, clones, changes
-or deletes one. The same section sets the global permission mode, Auto (the
+Git or not, and its × only forgets it. Lunar never creates, clones, changes
+or deletes one. Settings > Runtimes sets the global permission mode, Auto (the
 default) or YOLO, for sessions started afterwards.
 
 ## Build and run

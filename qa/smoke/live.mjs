@@ -99,7 +99,7 @@ try {
     };
     const page = await open(state);
     await dialog(page).waitFor();
-    await dialog(page).getByRole("button", { name: "Log in Claude Code" }).click();
+    await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
     await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
     const input = dialog(page).locator("input.login-input");
     await input.waitFor();
@@ -125,7 +125,7 @@ try {
     };
     const page = await open(state);
     await dialog(page).waitFor();
-    await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
+    await dialog(page).getByRole("button", { name: "Sign in Codex" }).click();
     for (const label of ["Device code", "API key"]) {
       check(`Codex offers ${label}`, await dialog(page).getByRole("button", { name: label }).count() === 1);
     }
@@ -141,7 +141,7 @@ try {
     check("a cancel POST with the nonce follows the late Start reply", state.log.includes('cancel:{"nonce":"n1"}'), state.log.join(" | "));
     check("no flow poll after cancellation", !state.log.includes("poll"), state.log.join(" | "));
     check("no provider popup after cancellation", popups === before);
-    check("Settings left the login panel", await dialog(page).getByRole("heading", { name: "Log in to Codex" }).count() === 0);
+    check("Settings left the login panel", await dialog(page).getByRole("heading", { name: "Sign in to Codex" }).count() === 0);
     await page.close();
   }
 
@@ -158,7 +158,7 @@ try {
     const gate = new Promise((r) => { releasePoll = r; });
     await page.route("**/api/onboarding/flows/f1", async (route) => { state.log.push("poll"); await gate; json(route, state.status()); });
     await dialog(page).waitFor();
-    await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
+    await dialog(page).getByRole("button", { name: "Sign in Codex" }).click();
     await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
     await page.waitForFunction(() => document.querySelector("dialog.settings a[href^='https://auth.openai.com']"));
     await page.waitForTimeout(1300);
@@ -188,7 +188,7 @@ try {
     const page = await open(state);
     await dialog(page).waitFor();
     const opencode = dialog(page).locator('.runtime-row[data-id="opencode"]');
-    await opencode.getByRole("button", { name: "Log in OpenCode" }).click();
+    await opencode.getByRole("button", { name: "Sign in OpenCode" }).click();
     await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
     const code = dialog(page).locator("input.login-input");
     await code.waitFor();
@@ -225,7 +225,7 @@ try {
     const opencode = dialog(page).locator('.runtime-row[data-id="opencode"]');
     check("free-only OpenCode is not Ready", await opencode.getByText("Signed out").count() === 1 && await opencode.getByText("Ready", { exact: true }).count() === 0);
     check("blocked board auto-opens Settings", await dialog(page).getByText("Log in to a runtime to continue.").count() === 1);
-    await opencode.getByRole("button", { name: "Log in OpenCode" }).click();
+    await opencode.getByRole("button", { name: "Sign in OpenCode" }).click();
     await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
     await dialog(page).getByRole("button", { name: "Acme", exact: true }).click();
     check("choice carries the nonce and question ID", state.log.includes('input:{"nonce":"n1","question":"q1","value":"acme"}'), state.log.join(" | "));
@@ -247,7 +247,7 @@ try {
     await opencode.getByText("Ready", { exact: true }).waitFor({ timeout: 5000 });
     const sizes = () => opencode.locator("ul.pills").evaluateAll((lists) => lists.map((l) => l.querySelectorAll("li.pill").length));
     check("two groups before disclosure", String(await sizes()) === "6,3" && await opencode.locator("p.provider").count() === 2, String(await sizes()));
-    await opencode.getByRole("button", { name: "more..." }).press("Enter");
+    await opencode.getByRole("button", { name: /^\+\d+ more$/ }).press("Enter");
     check("two groups after disclosure", String(await sizes()) === "6,6" && await opencode.locator("p.provider").count() === 2, String(await sizes()));
     await page.close();
   }
@@ -298,8 +298,8 @@ try {
     await page.close();
   }
 
-  console.log("\nCodex: leaving sign-in through the rail or Escape cancels the flow");
-  for (const how of ["rail", "escape"]) {
+  console.log("\nCodex: leaving sign-in through Back or Escape cancels the flow, after a rail jump that does not");
+  for (const how of ["back", "escape"]) {
     let release;
     const state = {
       rows: () => [missing("claude"), row("codex", "signed_out"), missing("opencode")],
@@ -309,10 +309,12 @@ try {
     };
     const page = await open(state);
     await dialog(page).waitFor();
-    await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
+    await dialog(page).getByRole("button", { name: "Sign in Codex" }).click();
     await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
     await sleep(page, 150);
-    if (how === "rail") await dialog(page).getByRole("link", { name: "Runtimes" }).click();
+    await dialog(page).getByRole("link", { name: "Runtimes" }).click();
+    check(`${how}: a rail jump keeps the sign-in panel`, await dialog(page).getByRole("heading", { name: "Sign in to Codex" }).count() === 1);
+    if (how === "back") await dialog(page).getByRole("button", { name: "Back", exact: true }).click();
     else await page.keyboard.press("Escape");
     release();
     await sleep(page, 1500);
@@ -395,12 +397,12 @@ try {
     const page = await open(state);
     await dialog(page).waitFor();
     const opencode = dialog(page).locator('.runtime-row[data-id="opencode"]');
-    await opencode.getByRole("button", { name: "Log in OpenCode" }).click();
+    await opencode.getByRole("button", { name: "Sign in OpenCode" }).click();
     await page.unroute("**/api/runtimes/opencode/signin");
     await page.route("**/api/runtimes/opencode/signin", (route) => json(route, { error: "internal" }, 500));
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await sleep(page, 800);
-    check("the panel stays open", await dialog(page).getByRole("heading", { name: "Log in to OpenCode" }).count() === 1);
+    check("the panel stays open", await dialog(page).getByRole("heading", { name: "Sign in to OpenCode" }).count() === 1);
     await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
     await sleep(page, 400);
     check("Open sign-in sends a Start", state.log.some((l) => l.startsWith("start:")), state.log.join(" | "));
@@ -435,8 +437,8 @@ try {
     };
     const page = await open(state);
     await dialog(page).waitFor();
-    await dialog(page).getByRole("button", { name: "Log in Codex" }).click();
-    const control = dialog(page).getByRole(target === "Runtimes" ? "link" : "button", { name: target, exact: true });
+    await dialog(page).getByRole("button", { name: "Sign in Codex" }).click();
+    const control = dialog(page).getByRole(target === "Runtimes" ? "link" : "button", { name: target === "Runtimes" ? /^Runtimes/ : target, exact: true });
     await control.focus();
     auth = "signed_in";
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));

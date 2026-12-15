@@ -42,7 +42,7 @@ export function describeRow(row) {
   let action = null;
   if (state === "missing") action = { kind: "install", label: "Install", href: INSTALL_LINKS[row.id] };
   else if (state === "outdated") action = { kind: "update", label: "Update" };
-  else if (state === "signed_out") action = { kind: "login", label: "Log in" };
+  else if (state === "signed_out") action = { kind: "login", label: "Sign in" };
   else if (state === "ready") action = modelsTimedOut ? { kind: "retryModels", label: "Retry" } : null;
   else action = { kind: "check", label: "Check again" };
 
@@ -64,7 +64,7 @@ export function describeRow(row) {
 
 // Distinct models of the whole row, in stable display order, grouped by
 // provider. Returns { total, visible: groups, hidden: groups } where the first
-// nine models are visible and the rest are hidden behind "more...".
+// nine models are visible and the rest are hidden behind "+N more".
 export function modelPills(models) {
   const seen = new Set();
   const groups = [];
