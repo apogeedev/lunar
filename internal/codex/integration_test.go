@@ -89,6 +89,12 @@ text(await echo("scripted")); text(await echo("scripted"));`}
 		item = map[string]any{"type": "custom_tool_call", "call_id": call, "name": "exec", "input": `const run = (why) => tools.exec_command({cmd: "sleep 4; echo overlapped",
   sandbox_permissions: "require_escalated", justification: why, yield_time_ms: 20000});
 text(JSON.stringify(await Promise.all([run("reason A"), run("reason B")])));`}
+	case strings.HasSuffix(last, "CROSSED"):
+		// Whichever is approved first is over last.
+		time.Sleep(2 * time.Second)
+		item = map[string]any{"type": "custom_tool_call", "call_id": call, "name": "exec", "input": `const run = (why) => tools.exec_command({cmd: "if mkdir first-crossed 2>/dev/null; then sleep 10; echo slow-crossed; else echo fast-crossed; fi",
+  sandbox_permissions: "require_escalated", justification: why, yield_time_ms: 20000});
+text(JSON.stringify(await Promise.all([run("crossed A"), run("crossed B")])));`}
 	case strings.HasSuffix(last, "TWINS"), strings.HasSuffix(last, "TWINS-QUICK"), strings.HasSuffix(last, "TWINS-TALL"):
 		command, reason := "sleep 8; echo twin", "Either twin?"
 		switch {
@@ -506,6 +512,43 @@ code_mode = true
 	s.idle("twins")
 	if a, b := resolved(first.ID), resolved(second.ID); ran() != 2 || a != "closed,allowed" || !strings.HasSuffix(b, "allowed") {
 		t.Fatalf("%d ran, resolved %q and %q", ran(), a, b)
+	}
+
+	// The second of two is approved in tmux without Lunar seeing it, and is over
+	// first. That says nothing of the first, whose command still runs.
+	s.send("CROSSED")
+	first = s.until("approval of the slow one", func(v launch.View) bool { return v.Request != nil }).Request
+	unseen := "crossed A"
+	if strings.Contains(string(first.Payload), unseen) {
+		unseen = "crossed B"
+	}
+	if err := s.c.Respond(ctx, s.run.ID, first.ID, launch.Answer{Outcome: "allow"}); err != nil {
+		t.Fatal("allow the slow one: ", err)
+	}
+	shows(unseen)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(dir, "first-crossed")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the slow one did not start in\n", s.frame())
+		}
+	}
+	// The times Codex records put the start of a command some 0.1 s late, and
+	// one after the next answer is put down to nobody.
+	time.Sleep(2 * logged)
+	s.press("Enter")
+	s.until("the fast one over", func(launch.View) bool { return strings.Contains(s.events(), `"output":"fast-crossed\n"`) })
+	for range 5 {
+		s.until("a look", func(launch.View) bool { return true })
+		if got := resolved(first.ID); strings.Contains(got, "allowed") || strings.Contains(s.events(), `"output":"slow-crossed\n"`) {
+			t.Fatalf("the second settled the first, or both were over: %q\n%s", got, s.events())
+		}
+		time.Sleep(logged)
+	}
+	s.idle("crossed")
+	if got := resolved(first.ID); got != "closed,allowed" {
+		t.Fatalf("the slow one resolved %q\n%s", got, s.events())
 	}
 
 	// Dialogs that fill the pane hide what Codex says of the first, and leave the

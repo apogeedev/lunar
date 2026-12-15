@@ -196,13 +196,21 @@ type shown struct {
 	Last    int64 `json:"last,omitempty"`
 	Pressed bool  `json:"pressed,omitempty"`
 	// Heads and Height are the heads and the number of rows of the screen that
-	// last showed it. They go once it is known to have left.
+	// last showed it, and Left that a later one no longer did.
 	Heads  []string `json:"heads,omitempty"`
 	Height int      `json:"height,omitempty"`
+	Left   bool     `json:"left,omitempty"`
 	// After is the last answer to an approval in Codex's log when the dialog was
-	// first seen, if Logged. After the next answer it is another that shows.
+	// first seen, if Logged, and Nth how many there were. After the next answer
+	// it is another that shows.
 	Logged bool   `json:"logged,omitempty"`
 	After  string `json:"after,omitempty"`
+	Nth    int    `json:"nth,omitempty"`
+	// Alone is until when, in Unix milliseconds, surely no approval but this one
+	// was answered since it was first seen. Crowded means that this grows no
+	// more: another was answered, or nothing tells any longer.
+	Alone   int64 `json:"alone,omitempty"`
+	Crowded bool  `json:"crowded,omitempty"`
 	// Unsure means that an answer was logged between reading the screen that
 	// first showed it and reading the log, which may have been its own: After
 	// may then be past it, and the next look takes it for another.
@@ -210,9 +218,10 @@ type shown struct {
 	// Decided is how it was answered, "allowed" or "denied", as Codex said on
 	// screen or Lunar pressed, or undecidable.
 	Decided string `json:"decided,omitempty"`
-	// Found is how an item went that may be its result. The next screen tells:
-	// the one at hand was read before the item.
+	// Found is how an item went that may be its result, and Began when that
+	// began. A later look tells: the screen and the log were read before it.
 	Found string `json:"found,omitempty"`
+	Began int64  `json:"began,omitempty"`
 }
 
 // undecidable is the decision on a dialog that was answered, nobody knows how.
@@ -221,6 +230,11 @@ const undecidable = "unknown"
 // startup is ample time, in milliseconds, for a command to begin once its dialog
 // was answered, which is when the next dialog can already show.
 const startup = 1000
+
+// rounding is more, in milliseconds, than the times of the log and the rollout
+// lose to it. Codex logs an answer before it acts on it, so no command begins
+// before the answer that let it through.
+const rounding = 10
 
 // awaited reports whether a finished item can have been held up by this dialog,
 // and not only reads like it: it was asked for before the dialog was first seen,
@@ -238,6 +252,25 @@ func (d shown) awaited(i *item) bool {
 // the turn, so whatever was answered ahead of another was allowed, but a denial
 // is this dialog's only if nothing was hidden.
 func (d shown) receipts(sc screen) (decided string, sure bool) {
+	added, whole, ok := d.added(sc)
+	if !ok {
+		return "", false
+	}
+	for _, h := range added {
+		switch decided := receipt(h); {
+		case decided == "":
+		case decided == "denied" && !whole:
+			return undecidable, true
+		default:
+			return decided, true
+		}
+	}
+	return "", whole
+}
+
+// added returns the heads that the screen sc has gained since the one that last
+// showed the dialog, if that can be told, and whether none can be missing.
+func (d shown) added(sc screen) (added []string, whole, ok bool) {
 	now := heads(sc)
 	for gone := range d.Heads {
 		kept := d.Heads[gone:]
@@ -247,22 +280,13 @@ func (d shown) receipts(sc screen) (decided string, sure bool) {
 		// Receipts can read alike, so they alone do not show what scrolled. A
 		// pane of another height can also bring back older ones.
 		whole := anchored(kept)
-		if !whole && len(sc.rows) != d.Height {
-			return "", false
-		}
-		for _, h := range now[len(kept):] {
-			switch decided := receipt(h); {
-			case decided == "":
-			case decided == "denied" && !whole:
-				return undecidable, true
-			default:
-				return decided, true
-			}
-		}
-		return "", whole
+		return now[len(kept):], whole, whole || len(sc.rows) == d.Height
 	}
-	return "", false
+	return nil, false, false
 }
+
+// alone notes that until this moment no other approval was answered.
+func (d *shown) alone(until int64) { d.Alone = max(d.Alone, until) }
 
 // anchored reports whether something other than a receipt is among the heads,
 // which tells where the others belong.
@@ -335,6 +359,8 @@ type state struct {
 	Scripted []shown `json:"scripted,omitempty"`
 	// Log is what Codex's log says of answers.
 	Log answers `json:"log,omitzero"`
+	// Looked is when the last screen was observed, in Unix milliseconds.
+	Looked int64 `json:"looked,omitempty"`
 	// Closed counts the dialogs that have left, so that one coming back is a
 	// new request.
 	Closed int `json:"closed,omitempty"`
@@ -686,29 +712,44 @@ func (r *recorder) settle(i *item, outcome string) bool {
 	// What began after a later dialog was answered is not an earlier one's.
 	for at := len(s.Scripted) - 1; at >= 0; at-- {
 		d := &s.Scripted[at]
-		if d.Unsure || d.Found != "" || !d.ran(i, s.Cwd) || !d.awaited(i) {
+		// Of two that may be its result, only the one that began first can be.
+		if d.Unsure || d.Found != "" && d.Began <= i.began || !d.ran(i, s.Cwd) || !d.awaited(i) {
 			continue
 		}
-		if d.Decided == outcome {
-			r.resolve(at, outcome)
-			return true
+		// Only a decision is put down to a patch, as it does not tell when it
+		// began and may be an earlier one.
+		if d.Decided != outcome && (d.Decided != "" || i.Type != "CommandExecution") {
+			continue
 		}
-		// A patch does not tell when it began, so it may be an earlier one. A
-		// command may be one whose own dialog Lunar missed: that begins soon
+		if outcome == "denied" {
+			if d.Decided == outcome {
+				r.resolve(at, outcome)
+				return true
+			}
+			// Which one was denied is not told by its leaving.
+			if r.waiting && d.ID == s.Dialog {
+				d.Found, d.Began = outcome, i.began
+				return true
+			}
+			continue
+		}
+		// A command may be one whose own dialog Lunar missed: that begins soon
 		// after this one appeared, if not before.
-		if d.Decided != "" || i.Type != "CommandExecution" || outcome == "allowed" && i.began < d.First+startup {
+		if !d.Pressed && i.began < d.First+startup {
 			continue
 		}
-		if r.waiting && d.ID == s.Dialog {
-			d.Found = outcome
-			return true
-		}
-		// A dialog that left without a word was let through, or its turn would
-		// be over. Which one was denied is not told by that.
-		if outcome == "allowed" {
+		switch {
+		case i.began > d.Alone && d.Crowded:
+			// It may be what a later answer let through.
+			continue
+		case i.began > d.Alone, d.Decided == "" && r.waiting && d.ID == s.Dialog:
+			d.Found, d.Began = outcome, i.began
+		default:
+			// A dialog that left without a word was let through, or its turn
+			// would be over.
 			r.resolve(at, outcome)
-			return true
 		}
+		return true
 	}
 	return false
 }
@@ -724,10 +765,37 @@ func (r *recorder) resolve(at int, outcome string) {
 	}
 }
 
+// trace notes, at now, what the log says of the answers since the script's dialogs
+// were first seen: the first is to the dialog itself, and any other lets through
+// what may read just like it. The log was read after now.
+func (s *state) trace(now int64) {
+	for at := range s.Scripted {
+		d := &s.Scripted[at]
+		if !d.Logged || d.Crowded {
+			continue
+		}
+		switch second := d.Nth + 2; {
+		case !s.Log.Works:
+			d.Crowded = true
+		case s.Log.Count >= second:
+			if i := second - 1 - (s.Log.Count - len(s.Log.times)); i >= 0 {
+				d.alone(s.Log.times[i] - rounding)
+			}
+			d.Crowded = true
+		default:
+			// What was answered just now may not be logged yet.
+			d.alone(now - logged.Milliseconds())
+		}
+	}
+}
+
 // look notes what the screen says of the script's dialogs seen before. It comes
 // before the rollout is read, which was written to since.
-func (r *recorder) look(sc screen) {
+func (r *recorder) look(sc screen, now int64) {
 	s := r.state
+	// The screen was read some time after the look before.
+	before := s.Looked
+	s.Looked = now
 	r.waiting = s.Dialog != "" && sc.kind == approvalScreen && fingerprint(sc) == s.Fingerprint
 	for at := 0; at < len(s.Scripted); at++ {
 		d := &s.Scripted[at]
@@ -749,21 +817,40 @@ func (r *recorder) look(sc screen) {
 			at--
 			continue
 		}
-		if d.Heads != nil {
+		if !d.Left {
 			if decided != "" && (decided != undecidable || d.Decided == "") {
 				d.Decided = decided
 			}
-			if d.Heads = nil; here {
+			if d.Left = !here; here && d.Heads != nil {
 				d.Heads, d.Height = heads(sc), len(sc.rows)
+			}
+		}
+		if !d.Logged && !d.Crowded {
+			// Without the log, the receipts in view tell of other answers.
+			added, whole, _ := d.added(sc)
+			answers := 0
+			for _, h := range added {
+				if receipt(h) != "" {
+					answers++
+				}
+			}
+			if d.Crowded = !whole || answers > 1; !d.Crowded {
+				d.alone(before)
 			}
 		}
 		if d.Found == "" {
 			continue
 		}
-		found := d.Found
-		d.Found = ""
+		found, possible := d.Found, d.Decided == d.Found || d.Decided == "" && d.Found == "allowed" && !here
+		if possible && found == "allowed" && d.Began > d.Alone {
+			if !d.Crowded {
+				continue // not told yet
+			}
+			possible = false
+		}
+		d.Found, d.Began = "", 0
 		switch {
-		case d.Decided == found, d.Decided == "" && found == "allowed" && !here:
+		case possible:
 			r.key, r.n = "settled:"+d.ID, 0
 			r.resolve(at, found)
 			at--

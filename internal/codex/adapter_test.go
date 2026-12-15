@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -1207,8 +1208,11 @@ type following struct {
 
 // logRow is a row of Codex's log, as 0.177.4 writes it, about the nth thing the
 // user did.
-func logRow(n int, op, rest string) string {
-	return fmt.Sprintf(`2026-12-14T21:43:13.186488Z  INFO session_loop{thread_id=01a27682-65f2-7cc2-9b7c-405d17637e52}:submission_dispatch{`+
+func logRow(n int, op, rest string) string { return logRowAt(scriptStart, n, op, rest) }
+
+// logRowAt is logRow at a time in Unix milliseconds.
+func logRowAt(at int64, n int, op, rest string) string {
+	return time.UnixMilli(at).UTC().Format("2006-01-02T15:04:05.000000Z") + fmt.Sprintf(`  INFO session_loop{thread_id=01a27682-65f2-7cc2-9b7c-405d17637e52}:submission_dispatch{`+
 		`otel.name="op.dispatch.%s" submission.id="01a27682-7e22-7e33-a696-%012x" codex.op="%s"}: codex_core::session::handlers: %s`, op, n, op, rest)
 }
 
@@ -1235,12 +1239,18 @@ func (f *following) log(row string) {
 	}
 }
 
-// took logs that Codex took an answer to the approval on screen.
+// took logs that Codex took an answer to the approval on screen, when answer
+// gives one.
 func (f *following) took() {
 	f.t.Helper()
+	f.tookAt(f.clock - 4500)
+}
+
+func (f *following) tookAt(at int64) {
+	f.t.Helper()
 	f.answers++
-	f.log(logRow(f.answers, "exec_approval", "new"))
-	f.log(logRow(f.answers, "exec_approval", "close time.busy=13.2µs time.idle=19.0µs"))
+	f.log(logRowAt(at, f.answers, "exec_approval", "new"))
+	f.log(logRowAt(at, f.answers, "exec_approval", "close time.busy=13.2µs time.idle=19.0µs"))
 }
 
 // refuses fails unless Lunar presses nothing for req on these screens.
@@ -1439,6 +1449,16 @@ func TestScriptAsksTwice(t *testing.T) {
 		}
 		// What ran is the first; the second waits.
 		id, published, resolved := f.see(said(scriptFrame(0), approved), ran)
+		if !seenToLeave {
+			// Only the next screen tells that the second was not answered by then.
+			if !slices.Equal(resolved, []string{first.ID + " closed"}) {
+				t.Fatal(name, resolved)
+			}
+			var more []request
+			if id, more, resolved = f.see(said(scriptFrame(0), approved)); len(more) != 0 {
+				t.Fatal(name, more)
+			}
+		}
 		if !slices.Equal(resolved, []string{first.ID + " allowed"}) || seenToLeave && (id != second || len(published) != 0) ||
 			!seenToLeave && len(published) != 1 {
 			t.Fatal(name, id, published, resolved)
@@ -1488,6 +1508,8 @@ func TestScriptAsksAgainWhileTheFirstRuns(t *testing.T) {
 		if id == first.ID || len(published) != 1 || published[0].ID != id || !slices.Equal(resolved, []string{first.ID + " closed"}) {
 			t.Fatal(name, id, published, resolved)
 		}
+		// The second still waits, so nothing else was answered by then.
+		f.see(next)
 		f.answer(published[0], next, "allow")
 		ranToo := at(scriptStart, f.clock-4400, ranCommand("completed", "touch /x"))
 		f.see(said(composerFrame(placeholder), approved, approved))
@@ -1725,7 +1747,7 @@ func TestLogTellsOfAnswers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	id := func(n int) string { return submission.FindStringSubmatch(logRow(n, "exec_approval", "new"))[1] }
+	id := func(n int) string { return submission.FindStringSubmatch(logRow(n, "exec_approval", "new"))[2] }
 	turn := logRow(1, "turn_input", "new") + "\n"
 	for name, c := range map[string]struct {
 		rows string
@@ -1746,7 +1768,10 @@ func TestLogTellsOfAnswers(t *testing.T) {
 		if got.Offset != int64(strings.LastIndex(c.rows, "\n")+1) {
 			t.Errorf("%s: read to %d", name, got.Offset)
 		}
-		if got.Offset = 0; got != c.want {
+		if len(got.times) != c.want.Count || slices.ContainsFunc(got.times, func(at int64) bool { return at != scriptStart }) {
+			t.Errorf("%s: answered at %v", name, got.times)
+		}
+		if got.Offset, got.times = 0, nil; !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: %+v", name, got)
 		}
 	}
@@ -1965,7 +1990,8 @@ func TestScriptApprovedInTmux(t *testing.T) {
 		want  string
 	}{
 		"said so":              {said(composerFrame(placeholder), approved), "allowed"},
-		"left without a word":  {composerFrame(placeholder), "allowed"},
+		"left without a word":  {turn + composerFrame(placeholder), "allowed"},
+		"nothing left to tell": {composerFrame(placeholder), "closed"},
 		"denied":               {said(composerFrame(placeholder), canceled), "closed"},
 		"another just like it": {said(scriptFrame(0), approved), "allowed"},
 	} {
@@ -1982,9 +2008,10 @@ func TestScriptApprovedInTmux(t *testing.T) {
 
 // Commands run in parallel can outlast the dialogs of others.
 func TestScriptCommandsInParallel(t *testing.T) {
-	f := follow(t, scriptCall)
+	f := follow(t, scriptCall).logs()
 	slow := f.asked(scriptFrame(0, "sleep 9")).ID
 	slept := f.waited(ranCommand("completed", "sleep 9"))
+	f.took()
 	quick, published, resolved := f.see(scriptFrame(0, "echo B"))
 	if quick == "" || quick == slow || len(published) != 1 || !slices.Equal(resolved, []string{slow + " closed"}) {
 		t.Fatal(quick, published, resolved)
@@ -1994,6 +2021,9 @@ func TestScriptCommandsInParallel(t *testing.T) {
 		{composerFrame(placeholder), at(scriptStart, f.clock+3000, ranCommand("completed", "echo B")), quick + " allowed"},
 		{composerFrame(placeholder), slept, slow + " allowed"},
 	} {
+		if strings.HasPrefix(c.want, quick) {
+			f.took()
+		}
 		if _, _, resolved := f.see(c.frame, c.line); strings.Join(resolved, ",") != c.want {
 			t.Fatalf("%s: resolved %v", c.line, resolved)
 		}
@@ -2029,7 +2059,7 @@ func TestScriptRunsTheSameElsewhere(t *testing.T) {
 		"without a duration":          untimed,
 		"of an unknown duration":      unknown,
 	} {
-		f := follow(t, scriptCall)
+		f := follow(t, scriptCall).logs()
 		req := f.asked(scriptFrame(0))
 		for range 2 {
 			if id, published, resolved := f.see(scriptFrame(0), line); id != req.ID || len(published)+len(resolved) != 0 {
@@ -2042,6 +2072,7 @@ func TestScriptRunsTheSameElsewhere(t *testing.T) {
 		if err := f.a.Respond(context.Background(), f.run, p, raw, launch.Answer{Outcome: "allow"}); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
+		f.tookAt(f.clock)
 		if _, _, resolved := f.see(composerFrame(placeholder), line); !slices.Equal(resolved, []string{req.ID + " closed"}) {
 			t.Errorf("%s: left as %v", name, resolved)
 		}
@@ -2119,12 +2150,13 @@ func TestScriptInAnOlderCursor(t *testing.T) {
 }
 
 func TestScriptCommandKeepsItsLines(t *testing.T) {
-	f := follow(t, scriptCall)
+	f := follow(t, scriptCall).logs()
 	const command = "if true; then\n  echo  one\n\n  echo two\nfi"
 	req := f.asked(scriptFrame(0, strings.Split(command, "\n")...))
 	if req.Command != command {
 		t.Fatalf("%q", req.Command)
 	}
+	f.took()
 	if _, _, resolved := f.see(composerFrame(placeholder), f.waited(ranCommand("completed", command))); !slices.Equal(resolved, []string{req.ID + " allowed"}) {
 		t.Fatal(resolved)
 	}
@@ -2169,5 +2201,117 @@ func TestScriptUnsureDialogIsSettledByNothing(t *testing.T) {
 		if slices.ContainsFunc(resolved, func(r string) bool { return strings.HasPrefix(r, second.ID) }) {
 			t.Fatal(name, resolved)
 		}
+	}
+}
+
+// Two commands that read the same, the second approved without Lunar seeing
+// its dialog: whichever is over first, only the one that began before the
+// second answer is put down to the request that Lunar saw.
+func TestScriptUnseenTwinIsOverFirst(t *testing.T) {
+	idle := composerFrame(placeholder)
+	tall := strings.TrimPrefix(scriptFrame(0), turn)
+	for name, c := range map[string]struct {
+		logs, byLunar bool
+		frame         string
+	}{
+		"log, answered by Lunar":      {true, true, scriptFrame(0)},
+		"log, answered in tmux":       {true, false, scriptFrame(0)},
+		"log, fills the pane":         {true, true, tall},
+		"receipts, answered by Lunar": {false, true, scriptFrame(0)},
+		"receipts, answered in tmux":  {false, false, scriptFrame(0)},
+	} {
+		for _, early := range []bool{false, true} {
+			f := follow(t, scriptCall)
+			if c.logs {
+				f.logs()
+			}
+			req := f.asked(c.frame)
+			if c.byLunar {
+				f.answer(req, c.frame, "allow")
+			} else {
+				f.see(c.frame)
+			}
+			// The second is answered just before a look, or well before it.
+			first, between := f.clock-4500, int64(3000)
+			if early {
+				between = 4400
+			}
+			slow := at(scriptStart, first+20, ranCommand("completed", "touch /x"))
+			fast := at(scriptStart, first+between+20, ranCommand("completed", "touch /x"))
+			if c.logs {
+				f.tookAt(first)
+			}
+			var got []string
+			see := func(frame string, lines ...string) {
+				_, published, resolved := f.see(frame, lines...)
+				if len(published) != 0 {
+					t.Fatal(name, published)
+				}
+				got = append(got, resolved...)
+			}
+			after := said(idle, approved, approved)
+			if early {
+				// The answer is not told yet when its command is over.
+				see(said(idle, approved), fast)
+			}
+			if c.logs {
+				f.tookAt(first + between)
+			}
+			if early {
+				see(after)
+			} else {
+				see(after, fast)
+			}
+			see(after)
+			if !slices.Equal(got, []string{req.ID + " closed"}) {
+				t.Errorf("%s, early %v: the second settled the first: %v", name, early, got)
+			}
+			got = nil
+			see(after, slow)
+			see(after)
+			// Receipts do not tell when the second was answered.
+			var want []string
+			if c.logs {
+				want = []string{req.ID + " allowed"}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%s, early %v: its own command resolved %v", name, early, got)
+			}
+		}
+	}
+}
+
+// Of two results at hand before the log tells of the second answer, the one
+// that began first is kept.
+func TestScriptResultsHeldForTheLog(t *testing.T) {
+	f := follow(t, scriptCall).logs()
+	req := f.asked(scriptFrame(0))
+	f.answer(req, scriptFrame(0), "allow")
+	f.took()
+	now := f.clock
+	ran := func(began int64) string { return at(scriptStart, began, ranCommand("completed", "touch /x")) }
+	idle := composerFrame(placeholder)
+	if _, _, resolved := f.see(idle, ran(now+120), ran(now-100), scriptOutput); !slices.Equal(resolved, []string{req.ID + " closed"}) {
+		t.Fatal(resolved)
+	}
+	f.tookAt(now - 105)
+	// Both began after the second answer, so neither is surely the first's.
+	if _, _, resolved := f.see(idle); len(resolved) != 0 {
+		t.Fatal(resolved)
+	}
+	var s state
+	if err := json.Unmarshal([]byte(f.cursor), &s); err != nil || len(s.Scripted) != 0 {
+		t.Fatalf("kept %+v, %v", s.Scripted, err)
+	}
+
+	f = follow(t, scriptCall).logs()
+	req = f.asked(scriptFrame(0))
+	f.answer(req, scriptFrame(0), "allow")
+	f.took()
+	now = f.clock
+	f.see(idle, ran(now+1000), ran(now-100), scriptOutput)
+	f.tookAt(now + 990)
+	if _, _, resolved := f.see(idle); !slices.Equal(resolved, []string{req.ID + " allowed"}) {
+		t.Fatal(resolved)
 	}
 }

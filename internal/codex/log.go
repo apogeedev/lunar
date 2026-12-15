@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"time"
 
 	"lunar/internal/runs"
 )
@@ -36,16 +37,20 @@ type answers struct {
 	// Count is how many answers there were.
 	Last  string `json:"last,omitempty"`
 	Count int    `json:"count,omitempty"`
+	// times are when the answers that the last read found were given, in Unix
+	// milliseconds, or 0 for one that does not tell.
+	times []int64
 }
 
 // submission is a row about something the user did. Only its start is read, as
 // the rest can quote anything.
-var submission = regexp.MustCompile(`^\S+ +[A-Z]+ session_loop\{thread_id=[0-9a-f-]+\}:submission_dispatch\{` +
+var submission = regexp.MustCompile(`^(\S+) +[A-Z]+ session_loop\{thread_id=[0-9a-f-]+\}:submission_dispatch\{` +
 	`otel\.name="[a-z_.]+" submission\.id="([0-9a-f-]+)" codex\.op="([a-z_]+)"\}`)
 
 // read carries on to the end of the log at path. One that cannot be read says
 // nothing from then on.
 func (l *answers) read(path string) {
+	l.times = nil
 	f, err := os.Open(path)
 	if err != nil {
 		l.Works = false
@@ -77,13 +82,18 @@ func (l *answers) read(path string) {
 			continue
 		}
 		l.Works = true
-		switch string(m[2]) {
+		switch string(m[3]) {
 		case "exec_approval", "patch_approval", "resolve_elicitation", "request_permissions_response":
 			// Each has several rows, which can come after those of a later one. The
 			// IDs are in the order they were made.
-			if id := string(m[1]); id > l.Last {
+			if id := string(m[2]); id > l.Last {
 				l.Last = id
 				l.Count++
+				var ms int64
+				if at, err := time.Parse(time.RFC3339, string(m[1])); err == nil {
+					ms = at.UnixMilli()
+				}
+				l.times = append(l.times, ms)
 			}
 		}
 	}

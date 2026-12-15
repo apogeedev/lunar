@@ -265,8 +265,9 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	if dir := a.logDir(run); dir != "" {
 		s.Log.read(filepath.Join(dir, logName))
 	}
+	s.trace(now)
 	if r.waiting = true; frame != "" {
-		r.look(sc)
+		r.look(sc, now)
 	}
 	if s.Path != "" {
 		if err := r.read(); err != nil {
@@ -416,7 +417,7 @@ func view(r *recorder, sc screen, now int64, seen *launch.Observation) {
 			s.Dialog, s.Bound, s.Fingerprint = req.ID, bound, req.Dialog
 			if s.Script = sc.kind == approvalScreen && s.script() == bound; s.Script {
 				d := shown{ID: req.ID, Call: bound, Rows: whole(sc), Files: sc.destinations, First: now,
-					Logged: s.Log.Works, After: s.Log.Last}
+					Logged: s.Log.Works, After: s.Log.Last, Nth: s.Log.Count}
 				// The log was read after the screen. Of what it gained since the
 				// look before, only the answer to the dialog then on screen
 				// surely came before this one.
