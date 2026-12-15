@@ -125,19 +125,22 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
       abandonLogin(); // the snapshot ended the panel; cancel its flow if one runs
       notice = "";
       const active = document.activeElement;
+      const elsewhere = leftRuntimes();
       paint();
       // Focus moves only when retiring the panel removed the focused control;
       // Close, the rail and anything else still mounted keep it.
       if (!active?.isConnected) {
         const row = content?.querySelector(`[data-id="${CSS.escape(id)}"]`);
-        (loginRow.configured ? row : row?.querySelector("[data-focus]") ?? row)?.focus({ preventScroll: true });
+        const target = loginRow.configured ? row : row?.querySelector("[data-focus]") ?? row;
+        if (elsewhere) target?.focus({ preventScroll: true });
+        else if (target) reveal(row, target);
       }
     } else {
       paint();
     }
     if (mayOpen && events === dialogEvents && autoOpens(summary) && !autoOpened.has(summary.key) && !document.querySelector("dialog[open]")) {
       autoOpened.add(summary.key);
-      open({ target: "anchor" });
+      open({ target: "row" });
     }
   }
 
@@ -409,7 +412,8 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     notice = "";
     const since = dialogEvents; // a dismissal while cancellation runs must hold
     paint();
-    content?.querySelector(`[data-focus="${CSS.escape(`${id}:login`)}"]`)?.focus({ preventScroll: true });
+    const back = content?.querySelector(`[data-focus="${CSS.escape(`${id}:login`)}"]`);
+    if (back) reveal(back.closest(".runtime-row"), back);
     if (!cancelled) return;
     await source.actions.cancelLogin(id).catch(console.error);
     // The account may have changed while the provider page was open, even if
@@ -425,7 +429,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
       loginEvent = loginAlternates = null;
       notice = "";
       paint();
-      content.querySelector("#login-title")?.focus({ preventScroll: true });
+      reveal(content.querySelector(".login"), content.querySelector("#login-title"));
       return;
     }
     const id = row.id;
@@ -445,9 +449,12 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
           onEvent: (event) => {
             if (!mine()) return; // a late event of an abandoned attempt
             const next = event.kind === "input" || event.kind === "choice";
+            const elsewhere = leftRuntimes();
             loginEvent = event;
             paint();
-            if (next) content.querySelector("[data-focus='login-input'], [data-focus^='choice:']")?.focus({ preventScroll: true });
+            // A question takes focus, unless the person went on to another section.
+            const prompt = next && !elsewhere && content.querySelector("[data-focus='login-input'], [data-focus^='choice:']");
+            if (prompt) reveal(prompt.closest(".login-step"), prompt);
           },
         });
       } else {
@@ -477,7 +484,8 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     return check({ mode: "explicit" });
   }
 
-  // target: "anchor" focuses the Runtimes heading; "row" the first affected row.
+  // target: "anchor" focuses the Runtimes heading; "row" the first affected row,
+  // or the heading when there is none.
   function open({ target, from }) {
     if (dialog) return focusTarget(target);
     dialogEvents++;
@@ -519,14 +527,34 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     focusTarget(target);
   }
 
-  // Marks the link of the section in view: the last one whose top has come near
-  // the top of the page.
-  function markRail() {
-    if (!dialog) return;
+  // The section in view: the last one whose top has come near the top of the page.
+  function sectionInView() {
     let current = sections[0].id;
     for (const { id } of sections) {
       if (content.querySelector(`:scope > #${id}`).offsetTop - 2 * JUMP_OFFSET <= content.scrollTop) current = id;
     }
+    return current;
+  }
+
+  // Whether the person went on to another section, by focus or by scrolling. A
+  // jump moves focus at once, ahead of its smooth scroll.
+  function leftRuntimes() {
+    if (!content) return false;
+    const focused = document.activeElement?.closest(".settings-content > section");
+    return (focused && focused.id !== "runtimes") || sectionInView() !== "runtimes";
+  }
+
+  // Focuses `node` and brings it into view, with all of `box` around it if that
+  // fits. At once: a smooth scroll would leave the focus offscreen meanwhile.
+  function reveal(box, node) {
+    node.focus({ preventScroll: true });
+    for (const each of [box, node]) each.scrollIntoView({ block: "nearest", behavior: "instant" });
+  }
+
+  // Marks the link of the section in view.
+  function markRail() {
+    if (!dialog) return;
+    const current = sectionInView();
     for (const link of dialog.querySelectorAll(".settings-rail a")) {
       if (link.dataset.section === current) {
         if (!link.hasAttribute("aria-current")) link.setAttribute("aria-current", "true");
@@ -546,11 +574,9 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     if (loginFor) return;
     const first = target === "row" && summary.affected[0];
     const row = first && content.querySelector(`.runtime-row[data-id="${CSS.escape(first.id)}"]`);
-    const node = row || content.querySelector("[data-anchor]");
-    node.focus({ preventScroll: true });
-    // At once: there is nothing on screen yet to scroll smoothly from.
-    if (row) row.scrollIntoView({ block: "nearest", behavior: "instant" });
-    else content.scrollTo({ top: 0, behavior: "instant" });
+    if (row) return reveal(row, row);
+    content.querySelector("[data-anchor]").focus({ preventScroll: true });
+    content.scrollTo({ top: 0, behavior: "instant" });
   }
 
   opener.addEventListener("click", () => open({ target: "anchor", from: opener }));

@@ -693,7 +693,7 @@ dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset:
   text-decoration: none;
 }
 
-.login { padding: 14px; }
+.login { padding: 14px; scroll-margin: var(--jump-offset); }
 .login h3 { margin-bottom: 6px; font-size: 13px; font-weight: 600; }
 .login-step { display: grid; justify-items: start; gap: 8px; margin-top: 10px; }
 .login-step .actions { justify-content: flex-start; margin-top: 0; flex-wrap: wrap; }

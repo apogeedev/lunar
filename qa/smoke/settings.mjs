@@ -69,7 +69,7 @@ try {
   check("auto-opens with install prompt", await dialog(page).getByText("Install an agent runtime to get started.").count() > 0);
   check("three install links", await dialog(page).locator("a.button-link").count() === 3);
   check("Check again offered", await dialog(page).getByRole("button", { name: "Check again" }).count() === 1);
-  check("anchor takes focus", (await focused(page)) === "runtimes-anchor");
+  check("with no affected row, the heading takes focus", (await focused(page)) === "runtimes-anchor");
   check("dialog has Settings heading and Runtimes rail", await dialog(page).getByRole("heading", { name: "Settings" }).count() === 1 && await dialog(page).getByRole("link", { name: "Runtimes" }).count() === 1);
   await page.keyboard.press("Escape");
   check("dismissing leaves a Review runtimes banner", await page.locator("#attention").getByRole("link", { name: "Review runtimes" }).isVisible());
@@ -134,6 +134,51 @@ try {
   await dialog(page).getByRole("link", { name: "Folders" }).click();
   await settle(page);
   check("a rail jump keeps a running sign-in", await dialog(page).locator("#login-title").count() === 1 && await page.evaluate(() => window.__runtimeCalls.map((c) => c.kind).join()) === "login");
+  await page.close();
+
+  // Whether the focused control, and what matches `box` around it, is wholly in
+  // the scroller's view.
+  const inView = (box) => page.evaluate((selector) => {
+    const view = document.querySelector(".settings-content").getBoundingClientRect();
+    return [document.activeElement, document.activeElement.closest(selector)].every((node) => {
+      const r = node?.getBoundingClientRect();
+      return r && r.top >= view.top && r.bottom <= view.bottom;
+    });
+  }, box);
+  const focusKey = () => page.evaluate(() => document.activeElement.dataset.focus);
+
+  // Opening by itself goes to the first affected row, scrolling if it must.
+  page = await context.newPage();
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.setViewportSize({ width: 1280, height: 260 });
+  await page.goto(`${base}/?runtimes=zeroLoggedIn`);
+  await dialog(page).waitFor();
+  await settle(page);
+  check("opening by itself focuses the first affected row", await focusKey() === "row:claude", await focusKey());
+  check("and scrolls to it in a short window", await inView(".runtime-row") && await page.evaluate(() => document.querySelector(".settings-content").scrollTop) > 0);
+  await page.close();
+
+  // A sign-in started far down a long list shows its panel, and leaving it the row.
+  page = await open("models150CodexSignedOut");
+  await page.setViewportSize({ width: 1040, height: 740 });
+  await page.getByRole("button", { name: "Settings" }).click();
+  await dialog(page).getByRole("button", { name: "+141 more" }).click();
+  for (const leave of ["Back", "Cancel"]) {
+    await dialog(page).getByRole("button", { name: "Sign in Codex" }).click();
+    await settle(page);
+    check(`the sign-in panel is in view (${leave})`, await focusKey() === "login-title" && await inView(".login"), await focusKey());
+    await dialog(page).getByRole("button", { name: leave }).click();
+    await settle(page);
+    check(`${leave} shows the row it came from`, await focusKey() === "codex:login" && await inView(".runtime-row"), await focusKey());
+  }
+  // So does a snapshot that ends the panel.
+  await dialog(page).getByRole("button", { name: "Sign in Codex" }).click();
+  await page.evaluate(() => { window.__runtimes.set("twoUnhealthy"); window.dispatchEvent(new Event("focus")); });
+  await settle(page);
+  check("an unchanged sign-in state keeps the panel in view", await focusKey() === "login-title" && await inView(".login"));
+  await page.evaluate(() => { window.__runtimes.set("allReady"); window.dispatchEvent(new Event("focus")); });
+  await settle(page);
+  check("the Ready row that replaces the panel is in view", await focusKey() === "row:codex" && await inView(".runtime-row"), await focusKey());
   await page.close();
 
   // Many runtimes' worth of height: the banner brings the affected row into view.

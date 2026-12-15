@@ -114,6 +114,42 @@ try {
     await page.close();
   }
 
+  console.log("\nClaude sign-in: a late question and where the person is");
+  for (const where of ["sign-in", "Folders by the rail", "Folders by the wheel"]) {
+    let release;
+    const state = {
+      rows: () => [row("claude", "signed_out"), missing("codex"), missing("opencode")],
+      first: { kind: "input", label: "Authorization code", masked: true, url: "https://claude.ai/oauth/authorize?x=1" },
+      status: () => ({ flow: "f1", done: false, event: state.first }),
+      holdStart: new Promise((r) => { release = r; }),
+    };
+    const page = await open(state);
+    await page.setViewportSize({ width: 1040, height: 300 });
+    await dialog(page).waitFor();
+    await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
+    await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
+    if (where === "Folders by the rail") await dialog(page).getByRole("link", { name: "Folders" }).click();
+    if (where === "Folders by the wheel") {
+      await dialog(page).locator(".settings-content").hover();
+      await page.mouse.wheel(0, 2000);
+    }
+    await sleep(page, 800);
+    const at = () => page.evaluate(() => {
+      const view = document.querySelector(".settings-content").getBoundingClientRect();
+      const seen = (node) => { const r = node.getBoundingClientRect(); return r.top >= view.top && r.bottom <= view.bottom; };
+      return { focus: document.activeElement.dataset.focus ?? document.activeElement.id, focusSeen: seen(document.activeElement), foldersSeen: seen(document.querySelector("#folders-anchor")) };
+    });
+    const before = await at();
+    release();
+    await dialog(page).locator("input.login-input").waitFor({ state: "attached" });
+    await sleep(page, 800);
+    const after = await at();
+    const detail = JSON.stringify({ before, after });
+    if (where === "sign-in") check("the question takes focus in view", after.focus === "login-input" && after.focusSeen, detail);
+    else check(`${where}: the question moves neither focus nor the page`, after.focus === before.focus && before.foldersSeen && after.foldersSeen, detail);
+    await page.close();
+  }
+
   console.log("\nCodex: other methods and cancel racing Start");
   {
     let release;
