@@ -15,7 +15,7 @@ USER runner
 WORKDIR /home/runner/lunar
 COPY --chown=runner . .
 # The version go.mod names.
-RUN go install github.com/viq111/bdd/cmd/bdd@$(go list -m -f '{{.Version}}' github.com/viq111/bdd)
+RUN go install github.com/apogeedev/bdd/cmd/bdd@$(go list -m -f '{{.Version}}' github.com/apogeedev/bdd)
 RUN go mod download && cd qa/smoke && npm install --no-audit --no-fund
 # A reaping init: the tests kill process groups and expect the orphans to be gone.
 ENTRYPOINT ["tini", "--"]

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/viq111/bdd"
+	"github.com/apogeedev/bdd"
 )
 
 // Column is a stage key. The board always has all four, in the order of Columns.

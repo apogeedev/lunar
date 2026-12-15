@@ -96,7 +96,7 @@ writes.
 
 Lunar creates its product data directly in the data root on startup:
 
-- `.bdd/bdd.sqlite` holds the cards, as a [bdd](https://github.com/viq111/bdd)
+- `.bdd/bdd.sqlite` holds the cards, as a [bdd](https://github.com/apogeedev/bdd)
   workspace
 - `board/db.sqlite` holds the project catalog, registered folders and permission
   mode
@@ -234,3 +234,7 @@ openrouter`. `orcha doctor` checks the model and credential prerequisites;
 the default runtime is `codex-luna`.
 
 See `AGENTS.md`, `ROLES.md`, and `docs/WORKFLOW.md` for team agreements.
+
+## License
+
+Lunar is available under the [MIT License](LICENSE).

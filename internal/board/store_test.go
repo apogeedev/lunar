@@ -14,7 +14,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/viq111/bdd"
+	"github.com/apogeedev/bdd"
 )
 
 var ctx = context.Background()
