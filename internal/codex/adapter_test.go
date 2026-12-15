@@ -2134,3 +2134,40 @@ func TestScriptCommandKeepsItsLines(t *testing.T) {
 		t.Fatalf("%q", req.Command)
 	}
 }
+
+// A request that may have been published for a dialog already answered is
+// never settled by a command: whatever shows next, it closes.
+func TestScriptUnsureDialogIsSettledByNothing(t *testing.T) {
+	tall := strings.TrimPrefix(scriptFrame(0), turn)
+	other := strings.Replace(tall, "touch /x", "touch /y", 1)
+	for name, next := range map[string]string{
+		"composer":       composerFrame(placeholder),
+		"another dialog": strings.Replace(tall, "touch /x", "touch /z", 1),
+		"the same":       tall,
+	} {
+		f := follow(t, scriptCall).logs()
+		first := f.asked(other)
+		f.took()
+		if id, published, resolved := f.see(other); id != first.ID || len(published)+len(resolved) != 0 {
+			t.Fatal(name, id, published, resolved)
+		}
+		// The screen of the second is read, which is then answered in tmux.
+		f.took()
+		id, published, resolved := f.see(tall)
+		if id != "" || len(published) != 1 || !slices.Equal(resolved, []string{first.ID + " closed"}) {
+			t.Fatal(name, id, published, resolved)
+		}
+		second := published[0]
+		// A third, never seen, is answered too, and its command ends after the
+		// second was seen.
+		f.took()
+		_, _, resolved = f.see(next, f.waited(ranCommand("completed", "touch /x")))
+		if !slices.Equal(resolved, []string{second.ID + " closed"}) {
+			t.Fatal(name, resolved)
+		}
+		_, _, resolved = f.see(composerFrame(placeholder), scriptOutput)
+		if slices.ContainsFunc(resolved, func(r string) bool { return strings.HasPrefix(r, second.ID) }) {
+			t.Fatal(name, resolved)
+		}
+	}
+}

@@ -686,7 +686,7 @@ func (r *recorder) settle(i *item, outcome string) bool {
 	// What began after a later dialog was answered is not an earlier one's.
 	for at := len(s.Scripted) - 1; at >= 0; at-- {
 		d := &s.Scripted[at]
-		if d.Found != "" || !d.ran(i, s.Cwd) || !d.awaited(i) {
+		if d.Unsure || d.Found != "" || !d.ran(i, s.Cwd) || !d.awaited(i) {
 			continue
 		}
 		if d.Decided == outcome {
@@ -741,12 +741,13 @@ func (r *recorder) look(sc screen) {
 		}
 		if another && here {
 			here, r.waiting, r.replaced = false, false, true
-			if d.Unsure {
-				// Nothing tells its command from that of the one now on screen.
-				s.Scripted = slices.Delete(s.Scripted, at, at+1)
-				at--
-				continue
-			}
+		}
+		if d.Unsure && !here {
+			// Nothing tells its command from that of another, whatever shows
+			// now: its request closes, and no result is put down to it.
+			s.Scripted = slices.Delete(s.Scripted, at, at+1)
+			at--
+			continue
 		}
 		if d.Heads != nil {
 			if decided != "" && (decided != undecidable || d.Decided == "") {
