@@ -55,6 +55,9 @@ try {
   ] } }));
   let catalog = [{ id: "gpt", name: "GPT", efforts: ["low", "xhigh"], defaultEffort: "xhigh" }];
   await context.route("**/api/onboarding/runtimes/codex/models", (route) => route.fulfill({ json: { models: catalog } }));
+  // A refresh shows once every runtime has answered. Unstubbed, this one would run
+  // the installed opencode, which can take longer than a check waits under load.
+  await context.route("**/api/runtimes/opencode/signin", (route) => route.fulfill({ json: { signedIn: false } }));
   const page = await context.newPage();
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.goto(server.url);
