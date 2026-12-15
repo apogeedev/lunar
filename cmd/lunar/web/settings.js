@@ -6,20 +6,22 @@ const REFRESH = "M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3";
 const JUMP_OFFSET = 18; // space kept above a section that was jumped to; --jump-offset in style.css
 
 // The Settings dialog, one scrolling page of sections: Runtimes here, Folders in
-// folders.js. `source` is { load(): Promise<snapshot>, actions } as in
-// adapter.js. Checks run on landing, on return from the provider, when an
-// action completes and on "Check again". Only the landing check and explicit
+// folders.js, Notifications in notify.js. `source` is { load(): Promise<snapshot>,
+// actions } as in adapter.js. Checks run on landing, on return from the provider,
+// when an action completes and on "Check again". Only the landing check and explicit
 // ones (action completion, "Check again") may open the dialog, once per
 // attention state and never after the person opened or dismissed Settings
 // while the check was pending. Polling and focus/visibility returns only
 // refresh what is on screen.
-export function initSettings({ source, folderSource, opener, banner, pollMs = 30000 }) {
+export function initSettings({ source, folderSource, notifications, opener, banner, pollMs = 30000 }) {
   const folders = createFolders({ source: folderSource, repaint: () => paint() });
+  notifications.onChange(() => paint());
   // The page, in order. Each entry gets a rail link; `badge` returns what the link
   // shows after its label, or null, and `render` a <section> with the entry's id.
   const sections = [
     { id: "runtimes", label: "Runtimes", badge: attentionBadge, render: runtimesPanel },
     { id: "folders", label: "Folders", badge: () => folders.count() === null ? null : el("span", { class: "badge" }, String(folders.count())), render: folders.panel },
+    { id: "notifications", label: "Notifications", badge: () => null, render: notifications.panel },
   ];
   let summary = classify(null);
   let loadFailed = false;
@@ -27,6 +29,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
   let dialog = null;
   let content = null;
   let jumpingTo = null; // the section a jump is still scrolling to
+  let landing = false; // that jump was finished at once, not by its smooth scroll
   let held = null; // the control the pointer is pressed on, until it is released
   let heldPad = 0; // px added above the page to keep `held` under the pointer
   let loginFor = null;
@@ -198,7 +201,10 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     } else if (at !== sections[0].id) {
       const moved = top() - was;
       // A jump under way has the old position as its end, so finish it here.
-      if (moved && jumpingTo) content.scrollTo({ top: jumpTop(at), behavior: "instant" });
+      if (moved && jumpingTo) {
+        landing = true;
+        content.scrollTo({ top: jumpTop(at), behavior: "instant" });
+      }
       else if (moved) content.scrollBy({ top: moved, behavior: "instant" });
     }
     markRail(); // a section may have moved without a scroll
@@ -552,6 +558,8 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     content.addEventListener("pointerdown", (event) => { held = event.target.closest("button, a"); });
     content.addEventListener("scroll", () => {
       if (jumpingTo && Math.abs(content.scrollTop - jumpTop(jumpingTo)) < 2) jumpingTo = null;
+      // The browser can still add the last step of the smooth scroll cut short.
+      else if (jumpingTo && landing) content.scrollTo({ top: jumpTop(jumpingTo), behavior: "instant" });
       markRail();
     });
     // Scrolling by hand takes over from a jump.
@@ -578,6 +586,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     paintBanner();
     dialog.showModal();
     folders.reset();
+    notifications.reset();
     paint();
     folders.load();
     focusTarget(target);
@@ -638,6 +647,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
   function jump(id) {
     const top = jumpTop(id);
     jumpingTo = Math.abs(content.scrollTop - top) < 2 ? null : id;
+    landing = false;
     content.scrollTop = top;
     content.querySelector(`:scope > #${id} [data-anchor]`).focus({ preventScroll: true });
   }

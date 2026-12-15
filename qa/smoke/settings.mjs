@@ -101,7 +101,7 @@ try {
       return now;
     };
     const order = () => dialog(page).locator(".settings-content > section").evaluateAll((all) => all.map((s) => s.id).join());
-    check(`${reducedMotion}: both sections are on the page, Runtimes current`, await order() === "runtimes,folders" && await current() === "runtimes", await order());
+    check(`${reducedMotion}: all sections are on the page, Runtimes current`, await order() === "runtimes,folders,notifications" && await current() === "runtimes", await order());
     await page.evaluate(() => { for (const s of document.querySelectorAll(".settings-content > section")) s.__same = true; });
     await jump("Folders");
     const folders = await top("folders");
@@ -110,10 +110,13 @@ try {
     const runtimes = await top("runtimes");
     check(`${reducedMotion}: and Runtimes again`, runtimes >= 0 && runtimes < 40 && await current() === "runtimes", `${runtimes} ${await current()}`);
     await dialog(page).locator(".settings-content").hover();
-    await page.mouse.wheel(0, 2000);
+    await page.mouse.wheel(0, await top("folders") - 18);
     await top("folders");
     check(`${reducedMotion}: scrolling by hand moves the mark`, await current() === "folders");
-    check(`${reducedMotion}: no jump replaced a section or touched the address`, await order() === "runtimes,folders"
+    await page.mouse.wheel(0, 2000);
+    await top("notifications");
+    check(`${reducedMotion}: and on to the last section`, await current() === "notifications");
+    check(`${reducedMotion}: no jump replaced a section or touched the address`, await order() === "runtimes,folders,notifications"
       && await page.evaluate(() => [...document.querySelectorAll(".settings-content > section")].every((s) => s.__same) && location.hash === ""));
     const badge = (id) => rail.locator(`[data-section=${id}] .badge`);
     check(`${reducedMotion}: the rail counts what needs attention and the folders`, /^1\b/.test(await badge("runtimes").textContent()) && await badge("runtimes").locator(".dot").isVisible() && await badge("folders").textContent() === "0");
@@ -224,7 +227,7 @@ try {
   }));
   await page.close();
 
-  // An unchanged poll and folders reload replace nothing in either section.
+  // An unchanged poll and folders reload replace nothing in any section.
   page = await open("twoUnhealthy");
   await page.getByRole("button", { name: "Settings" }).click();
   await dialog(page).getByText("No folders yet.").waitFor();

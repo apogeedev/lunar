@@ -119,7 +119,7 @@ try {
     { where: "sign-in", height: 300 },
     { where: "Folders by the rail", height: 240, go: "rail" },
     { where: "Folders by the rail, still scrolling", height: 240, go: "rail", settle: 0 },
-    { where: "Folders by the wheel", height: 240, go: 2000 },
+    { where: "Folders by the wheel", height: 240, go: "wheel" },
     // Folders' top stops 50px below the scroller's: in sight, but not yet the
     // section the rail marks.
     { where: "partly into Folders by the wheel", height: 740, go: "partly" },
@@ -157,7 +157,7 @@ try {
     if (go === "back") await sleep(page, 800);
     if (go && go !== "rail") {
       await dialog(page).locator(".settings-content").hover();
-      await page.mouse.wheel(0, go === "partly" ? (await at()).folders - 50 : go === "back" ? -2000 : go);
+      await page.mouse.wheel(0, go === "back" ? -2000 : (await at()).folders - (go === "partly" ? 50 : 18));
     }
     await sleep(page, settle);
     const before = await at();

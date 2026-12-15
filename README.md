@@ -67,6 +67,11 @@ Git or not, and its × only forgets it. Lunar never creates, clones, changes
 or deletes one. Settings > Runtimes sets the global permission mode, Auto (the
 default) or YOLO, for sessions started afterwards.
 
+Settings > Notifications turns on browser notifications, for when an agent needs
+your input and for when one finishes its turn. They show only while Lunar is open
+in the background, and clicking one opens the conversation. Both are off until
+you turn them on, in each browser.
+
 ## Build and run
 
 Prerequisite: Go 1.26.5 or newer. The first build downloads Go modules. `make` is

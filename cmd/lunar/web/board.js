@@ -2,11 +2,12 @@ import { ARROW, clickSequence, dismissOutside, icon } from "./dom.js";
 import { cardTexts, initLauncher, openLauncher } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
-import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadVersion } from "./adapter.js";
-import { conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich, showTitles } from "./conversation.js";
+import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadRuns, loadVersion } from "./adapter.js";
+import { cardTitle, conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich, showTitles } from "./conversation.js";
 import { openBugReport } from "./bug-report.js";
 import { openContinuation } from "./continuation.js";
 import { cardConversations } from "./history.js";
+import { createNotifications } from "./notify.js";
 import { shortDate } from "./transcript.js";
 
 const MOVE_FAILED = "Couldn’t move card. Try again.";
@@ -305,6 +306,17 @@ async function showCard(id, { focusRun } = {}) {
 function reopen() {
   const from = history.state?.reopen;
   if (from) showCard(from.card, { focusRun: from.run });
+}
+
+// Shows a run's conversation from wherever the page is, closing an open dialog
+// as Escape would; one that is saving stays in front of it.
+function showRun(card, run) {
+  moves++;
+  openingCard = false;
+  leaveCard();
+  const dialog = document.querySelector("dialog[open]");
+  if (dialog?.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
+  openRun(card, run);
 }
 
 let moving = false;
@@ -1158,6 +1170,8 @@ window.addEventListener("blur", () => { pointerHeld = spaceHeld = false; });
 document.addEventListener("visibilitychange", revalidate);
 window.addEventListener("focus", revalidate);
 
+const notifications = createNotifications({ loadSettings: liveFolders.load, loadRuns, cardTitle, open: showRun });
+
 // Runtime checks never block the board; ?runtimes=<name> selects a fixture.
 async function startSettings() {
   const fixture = new URLSearchParams(location.search).get("runtimes");
@@ -1166,6 +1180,7 @@ async function startSettings() {
   await initSettings({
     source,
     folderSource: liveFolders,
+    notifications,
     opener: document.getElementById("settings-open"),
     banner: document.getElementById("attention"),
   });
@@ -1181,7 +1196,7 @@ showVersion().catch(console.warn);
 document.getElementById("report-bug").addEventListener("click", reportBug);
 startSettings().catch(console.error);
 initLauncher({ folders: liveFolders });
-initConversations({ details: showCard, launch: launchCard });
+initConversations({ details: showCard, launch: launchCard, onRuns: notifications.observe });
 // After the conversations' own listener, so the view under the details is right.
 window.addEventListener("popstate", () => {
   moves++;

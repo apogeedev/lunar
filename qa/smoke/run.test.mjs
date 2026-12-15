@@ -12,11 +12,11 @@ import { dispatchOrder, fullOrder, parseExtra, plan, registry, runScripts, smoke
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const everything = [
-  "smoke", "projects", "refresh", "collapse", "overview", "settings", "folders", "live", "conversation", "composer",
+  "smoke", "projects", "refresh", "collapse", "overview", "settings", "folders", "notifications", "live", "conversation", "composer",
   "decisions", "onboarding", "launcher", "teardown", "history", "resume", "resume-actions", "bug-report",
 ];
 const routine = [
-  "smoke", "overview", "folders", "live", "composer --quick", "decisions --quick", "launcher --quick", "teardown", "resume",
+  "smoke", "overview", "folders", "notifications", "live", "composer --quick", "decisions --quick", "launcher --quick", "teardown", "resume",
 ];
 
 // What a full run starts, first to last. bug-report is not in fullOrder: its
@@ -90,7 +90,7 @@ test("the registry names every script once, and each file exists", () => {
   }
 });
 
-test("routine selection: nine scripts, three of them quick", () => {
+test("routine selection: ten scripts, three of them quick", () => {
   const selected = plan("routine");
   assert.deepEqual(commands(selected), routine);
   assert.deepEqual(selected.filter((entry) => entry.variant === "quick").map((entry) => entry.script), ["composer.mjs", "decisions.mjs", "launcher.mjs"]);
@@ -183,7 +183,7 @@ test("--routine runs the routine commands two at a time and reports in order", a
     return [`[PASS] ${name}.mjs (${quick ? "quick" : "full"}) Ns`, `${name} out`, `${name} err`];
   });
   const lines = out.trim().split("\n").map((line) => line.replace(/\d+\.\d\ds/, "Ns"));
-  assert.deepEqual(lines, [...expected, "[PASS] smoke total Ns (routine mode, 9/9 scripts ran; selected 6 full, 3 quick)"]);
+  assert.deepEqual(lines, [...expected, "[PASS] smoke total Ns (routine mode, 10/10 scripts ran; selected 7 full, 3 quick)"]);
 });
 
 const starts = (f) => f.events().filter((event) => event.startsWith("start")).map((event) => event.slice(6));
@@ -250,7 +250,7 @@ test("run through a symlink, the runner still runs", async (t) => {
   const link = join(f.dir, "link.mjs");
   symlinkSync(join(f.dir, "run.mjs"), link);
   assert.equal((await f.run(["--routine"], {}, link)).code, 0);
-  assert.equal(f.ran().length, 9);
+  assert.equal(f.ran().length, 10);
 });
 
 test("imported by a program read from stdin, the runner runs nothing", (t) => {
@@ -261,7 +261,7 @@ test("imported by a program read from stdin, the runner runs nothing", (t) => {
     encoding: "utf8",
   });
   assert.equal(status, 0, stderr);
-  assert.equal(stdout, "9\n");
+  assert.equal(stdout, "10\n");
   assert.deepEqual(f.ran(), []);
 });
 
@@ -280,7 +280,7 @@ for (const [how, end, detail] of [
     assert.deepEqual(f.leftovers(), []);
     assert.match(out, new RegExp(`\\[FAIL\\] ${bad}\\.mjs \\(\\w+\\) [\\d.]+s \\(${detail}\\)`));
     assert.match(out, new RegExp(`\\[PASS\\] ${slow}\\.mjs`));
-    assert.match(out, /\[FAIL\] smoke total .*2\/9 scripts ran/);
+    assert.match(out, /\[FAIL\] smoke total .*2\/10 scripts ran/);
   });
 }
 
@@ -301,7 +301,7 @@ test("a failed script whose output is still held open stops the queue at once", 
   assert.deepEqual(f.leftovers(), []);
   assert.match(out, new RegExp(`\\[FAIL\\] ${bad}\\.mjs .*\\(exit 7\\)\\n${bad} out\\n${bad} err\\nlate output\\n`));
   assert.match(out, new RegExp(`\\[PASS\\] ${other}\\.mjs`));
-  assert.match(out, /\[FAIL\] smoke total .*2\/9 scripts ran/);
+  assert.match(out, /\[FAIL\] smoke total .*2\/10 scripts ran/);
 });
 
 test("a script that cannot be spawned fails the run", async (t) => {

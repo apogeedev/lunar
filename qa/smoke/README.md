@@ -14,7 +14,7 @@ first run only) and starts `run.mjs`, whose `registry` lists every script.
 
 | Script (`.mjs`) | `make smoke` | `make smoke-full` |
 | --- | --- | --- |
-| `smoke`, `overview`, `folders`, `live`, `teardown`, `resume` | full | full |
+| `smoke`, `overview`, `folders`, `notifications`, `live`, `teardown`, `resume` | full | full |
 | `launcher`, `composer`, `decisions` | opening journey (`--quick`, see [below](#quick-journeys)) | full |
 | `projects`, `refresh`, `collapse`, `settings`, `conversation`, `onboarding`, `history`, `resume-actions`, `bug-report` | only if named in `SMOKE_EXTRA` | full |
 
@@ -43,6 +43,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | Runtime settings, models, banners | `SMOKE_EXTRA=settings` (`live` is full) |
 | Runtime installation, sign-in, onboarding | `SMOKE_EXTRA=onboarding` (`live` is full) |
 | Folders | `make smoke` (`folders` is full) |
+| Notifications | `make smoke` (`notifications` is full) |
 | Starting runs, drafts, folder trust, recovery | `SMOKE_EXTRA=launcher` |
 | Transcript, its layout and paging | `SMOKE_EXTRA=conversation` |
 | Sending, queue, interrupt, End session | `SMOKE_EXTRA=composer` |
@@ -225,6 +226,13 @@ blocked. The CLIs answer from their bundled catalogs. macOS uses
 `sandbox-exec`. Linux needs `ip`, and either loopback as the only interface up or
 permission to create a user and network namespace (`unshare`). `npm install`, Go module
 downloads and `onboarding.mjs` (fixture CLIs only) run outside it.
+
+## Notifications
+
+`notifications.mjs` drives Settings > Notifications and
+what it notifies about in the packaged binary, with a stubbed `Notification`, live
+runs answered by the script and a page that only claims to be hidden. A real
+notification is a manual check.
 
 ## Folders
 

@@ -64,7 +64,7 @@ let liveKnown = false;
 let observing = true; // false while the live runs cannot be read
 const titles = new Map(); // card id -> title
 const railItems = new Map(); // run id -> node
-let rail, railList, railCount, showDetails, startAgain;
+let rail, railList, railCount, showDetails, startAgain, observed;
 
 export const liveRun = (card) => live.find((run) => run.cardId === card);
 
@@ -84,6 +84,12 @@ async function readTitle(card) {
     // An archived card keeps the title it was last seen with.
     if (!titles.has(card)) console.warn(error);
   }
+}
+
+// Resolves to the title of a card, or its ID if that cannot be read.
+export async function cardTitle(card) {
+  if (!titles.has(card)) await readTitle(card);
+  return titles.get(card) ?? card;
 }
 
 // Takes the titles of a board just read, so that the rail and the open
@@ -229,6 +235,7 @@ async function pollRuns() {
   readingRuns = true;
   try {
     const next = await loadRuns();
+    observed(next);
     await Promise.all(next.filter((run) => !titles.has(run.cardId) || !liveRun(run.cardId)).map((run) => readTitle(run.cardId)));
     live = next;
     liveKnown = true;
@@ -299,7 +306,9 @@ function route(run) {
   return true;
 }
 
-export function initConversations({ details, launch }) {
+// `onRuns` is given the live runs after each read of them.
+export function initConversations({ details, launch, onRuns }) {
+  observed = onRuns;
   showDetails = details;
   startAgain = launch;
   railList = el("ul");
