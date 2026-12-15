@@ -120,9 +120,9 @@ interleaved. Times are of the whole `make smoke-full`, build included:
 A higher default had to pass three times in a row, and neither did; that decided
 it. With so few complete runs, the times at three and four are no measure of the
 speedup. The checks that failed, in `resume`, `resume-actions` and `launcher`,
-passed in all of these runs with two jobs. Two is not immune, though: the one in
-`resume`, "a removed model is replaced and explained", has since failed once in a
-routine run on a busy machine. No run left a process or data directory behind.
+passed in all of these runs with two jobs. Two is not immune, though:
+checks in `resume` and `launcher` have since failed in routine runs while other
+work loaded the machine heavily. No run left a process or data directory behind.
 Several checkouts may run the suite at once, so a faster run that fails now and
 then is no gain. Measure again after those checks have been looked into. The order
 alone does not shorten the run at two jobs: the previous one, nearly the same, had
