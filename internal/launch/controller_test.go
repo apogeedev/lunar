@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"lunar/internal/board"
-	"lunar/internal/runs"
-	"lunar/internal/tmuxtest"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/tmuxtest"
 )
 
 type fixture struct {

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // ResumeOptions is what an ended run of a card can be continued with, from the

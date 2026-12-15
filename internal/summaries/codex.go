@@ -19,9 +19,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"lunar/internal/board"
-	"lunar/internal/codexrpc"
-	"lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/codexrpc"
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 // effort is the reasoning effort of every summary.

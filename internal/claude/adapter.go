@@ -26,8 +26,8 @@ import (
 
 	"golang.org/x/text/unicode/norm"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // Options configures an Adapter.

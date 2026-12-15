@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 func TestResumeAPI(t *testing.T) {

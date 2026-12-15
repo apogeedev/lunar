@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strconv"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // registerRuns serves the runs to the app page only. Every call about one run

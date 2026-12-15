@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strconv"
 
-	"lunar/internal/board"
-	"lunar/internal/folderpick"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/folderpick"
 )
 
 // registerSettings serves the registered folders and the global permission

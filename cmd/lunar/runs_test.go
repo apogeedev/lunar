@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
-	"lunar/internal/runtimes"
-	"lunar/internal/tmuxtest"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/tmuxtest"
 )
 
 func testRuns(t *testing.T) *runs.Manager {

@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"slices"
 
-	"lunar/internal/codexrpc"
-	"lunar/internal/onboarding"
-	"lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/codexrpc"
+	"github.com/apogeedev/lunar/internal/onboarding"
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 // validateTarget checks a handoff's model and effort against the destination

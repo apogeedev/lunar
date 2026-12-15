@@ -14,8 +14,8 @@ import (
 	"strings"
 	"testing"
 
-	"lunar/internal/codexrpc"
-	"lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/codexrpc"
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 // The installed Codex accepts the invocation and offers the model no tool at

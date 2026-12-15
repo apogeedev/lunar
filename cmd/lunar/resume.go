@@ -6,9 +6,9 @@ import (
 	"log"
 	"net/http"
 
-	"lunar/internal/board"
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // registerResume serves continuing an ended run of a card, to the app page

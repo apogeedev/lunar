@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"lunar/internal/tmuxtest"
+	"github.com/apogeedev/lunar/internal/tmuxtest"
 )
 
 // fixture is a data root with its own tmux server.

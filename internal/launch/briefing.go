@@ -13,7 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // BriefingVersion is the layout version of a continuation's context document.

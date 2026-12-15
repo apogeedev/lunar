@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // fakeAPI is a run's server holding two sessions of one folder, ses_run (with

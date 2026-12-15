@@ -19,9 +19,9 @@ import (
 	"sync"
 	"time"
 
-	"lunar/internal/board"
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 const (

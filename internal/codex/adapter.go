@@ -19,8 +19,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // opening is how Lunar's kickoff starts, before the card ID.

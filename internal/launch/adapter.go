@@ -9,7 +9,7 @@ import (
 	"context"
 	"encoding/json"
 
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // Terminal is the owned pane of one run; see runs.Terminal. After a Frame, Keys

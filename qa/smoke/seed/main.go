@@ -18,8 +18,8 @@ import (
 	"io"
 	"os"
 
-	"lunar/internal/board"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 func main() {

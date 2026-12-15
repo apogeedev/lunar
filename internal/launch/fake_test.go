@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // The test binary doubles as a scripted agent CLI: a real program in a real

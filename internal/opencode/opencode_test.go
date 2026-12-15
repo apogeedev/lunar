@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"lunar/internal/onboarding"
+	"github.com/apogeedev/lunar/internal/onboarding"
 )
 
 const synthetic = "sk-SYNTHETIC-key-424242"

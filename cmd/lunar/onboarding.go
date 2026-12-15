@@ -9,11 +9,11 @@ import (
 	"errors"
 	"net/http"
 
-	"lunar/internal/board"
-	"lunar/internal/codexrpc"
-	"lunar/internal/onboarding"
-	"lunar/internal/opencode"
-	"lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/codexrpc"
+	"github.com/apogeedev/lunar/internal/onboarding"
+	"github.com/apogeedev/lunar/internal/opencode"
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 const sessionHeader = "X-Lunar-Session"

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 func TestResumable(t *testing.T) {

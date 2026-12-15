@@ -17,12 +17,12 @@ import (
 	"syscall"
 	"time"
 
-	"lunar/internal/board"
-	"lunar/internal/folderpick"
-	"lunar/internal/launch"
-	"lunar/internal/runs"
-	"lunar/internal/runtimes"
-	"lunar/internal/summaries"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/folderpick"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/summaries"
 )
 
 const defaultAddr = "127.0.0.1:7420"

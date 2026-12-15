@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"lunar/internal/board"
-	"lunar/internal/launch"
-	"lunar/internal/runs"
-	"lunar/internal/tmuxtest"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/tmuxtest"
 )
 
 // stubModel stands in for a provider on loopback. The words of the latest user

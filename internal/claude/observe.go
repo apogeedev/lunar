@@ -18,8 +18,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // The session's transcript holds what was said and how each tool call ended.

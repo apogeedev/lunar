@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 var rule = strings.Repeat("─", 80)

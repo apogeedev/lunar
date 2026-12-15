@@ -23,7 +23,7 @@ import (
 	"syscall"
 	"time"
 
-	"lunar/internal/codexrpc"
+	"github.com/apogeedev/lunar/internal/codexrpc"
 )
 
 // EventKind is the type of an Event.

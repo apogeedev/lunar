@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // TestIntegrationOpenCodeSiblingForks forks one ended run of the installed

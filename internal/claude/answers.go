@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // Claude Code records each answer as one string per question. A multiple choice

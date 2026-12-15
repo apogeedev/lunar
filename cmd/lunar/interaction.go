@@ -7,8 +7,8 @@ import (
 	"log"
 	"net/http"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // registerInteraction serves launching a run and acting on one, to the app page

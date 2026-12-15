@@ -21,8 +21,8 @@ import (
 	"syscall"
 	"time"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 type option struct {

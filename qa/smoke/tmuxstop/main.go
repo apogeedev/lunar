@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"os"
 
-	"lunar/internal/tmuxtest"
+	"github.com/apogeedev/lunar/internal/tmuxtest"
 )
 
 func main() {

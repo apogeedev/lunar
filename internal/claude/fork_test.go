@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 const source = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

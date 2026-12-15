@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"lunar/internal/onboarding"
-	"lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/onboarding"
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 func step(reason, detail string) error { return &onboarding.StepError{Reason: reason, Detail: detail} }

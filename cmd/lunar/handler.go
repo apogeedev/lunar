@@ -9,12 +9,12 @@ import (
 	"net"
 	"net/http"
 
-	"lunar/internal/board"
-	"lunar/internal/folderpick"
-	"lunar/internal/launch"
-	"lunar/internal/onboarding"
-	"lunar/internal/runs"
-	"lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/folderpick"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/onboarding"
+	"github.com/apogeedev/lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 // maxRequestBytes bounds a request body, and maxCardBytes that of a new card,

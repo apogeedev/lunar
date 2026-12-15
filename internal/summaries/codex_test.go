@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"lunar/internal/board"
-	"lunar/internal/codexrpc"
-	"lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/codexrpc"
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 // The test binary doubles as the codex executable: LUNAR_FAKE_CODEX is a

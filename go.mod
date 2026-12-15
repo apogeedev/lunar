@@ -1,4 +1,4 @@
-module lunar
+module github.com/apogeedev/lunar
 
 go 1.26.5
 

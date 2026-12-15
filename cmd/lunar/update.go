@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
-	"lunar/internal/onboarding"
-	"lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/onboarding"
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 // updateRuntime updates exactly the runtime the caller named, then returns the

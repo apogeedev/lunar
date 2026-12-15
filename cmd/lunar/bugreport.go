@@ -12,9 +12,9 @@ import (
 	"sync"
 	"text/template"
 
-	"lunar/internal/board"
-	"lunar/internal/launch"
-	"lunar/internal/summaries"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/summaries"
 )
 
 //go:embed bug_report.md

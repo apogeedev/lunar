@@ -24,10 +24,10 @@ import (
 	"testing"
 	"time"
 
-	"lunar/internal/board"
-	"lunar/internal/launch"
-	"lunar/internal/runs"
-	"lunar/internal/tmuxtest"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/tmuxtest"
 )
 
 func ask(text, header string, multi, previews bool, choices ...string) map[string]any {

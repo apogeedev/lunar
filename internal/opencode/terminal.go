@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"lunar/internal/onboarding"
+	"github.com/apogeedev/lunar/internal/onboarding"
 )
 
 // The private terminal adapter drives `opencode auth login --provider ID

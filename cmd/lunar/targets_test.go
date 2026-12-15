@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 func TestValidateTargetClaudeCatalog(t *testing.T) {

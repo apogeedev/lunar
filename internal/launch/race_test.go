@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runs"
 
 	_ "modernc.org/sqlite"
 )

@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"lunar/internal/board"
-	"lunar/internal/launch"
-	"lunar/internal/runtimes"
-	"lunar/internal/summaries"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/summaries"
 )
 
 // plainAdapter takes any text but one with tabs. It cannot start anything.

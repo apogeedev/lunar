@@ -13,9 +13,9 @@ import (
 	"strings"
 	"testing"
 
-	"lunar/internal/board"
-	"lunar/internal/folderpick"
-	"lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/folderpick"
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 func TestHandlerServesEmbeddedAssets(t *testing.T) {

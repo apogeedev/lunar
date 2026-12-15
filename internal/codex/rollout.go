@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // A rollout is the record Codex keeps of one session, a JSON object per line.

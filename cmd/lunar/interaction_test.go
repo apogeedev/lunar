@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // A write refused for a changed screen matches both errors; the caller needs to

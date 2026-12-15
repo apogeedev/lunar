@@ -16,7 +16,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // bench drives a Worker with a fake clock and a scripted model, over runs that

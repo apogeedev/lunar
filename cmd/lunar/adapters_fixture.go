@@ -23,8 +23,8 @@ import (
 	"strings"
 	"time"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 const fixtureEnv = "LUNAR_FIXTURE_RECORD"

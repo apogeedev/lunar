@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"lunar/internal/launch"
-	"lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // Every key is pressed only on a frame that was just recognized, and the next

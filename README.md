@@ -72,11 +72,39 @@ your input and for when one finishes its turn. They show only while Lunar is ope
 in the background, and clicking one opens the conversation. Both are off until
 you turn them on, in each browser.
 
+## Install
+
+Requirements: Go 1.26.5 or newer, and `tmux` 3.2 or newer for agent runs. The
+first build downloads Go modules. `make` is needed only for the tests.
+
+Clone the repository and build `bin/lunar` in the checkout:
+
+```sh
+git clone https://github.com/apogeedev/lunar
+cd lunar
+tools/build.sh
+```
+
+Or install the `lunar` command into Go's bin directory (`go env GOBIN`, or `bin`
+under `go env GOPATH` if that is empty):
+
+```sh
+go install github.com/apogeedev/lunar/cmd/lunar@v0.2.0
+```
+
+While the repository is private, both ways need a Git login with access to it,
+and `go install` also needs `GOPRIVATE`, so that Go fetches it directly from
+GitHub:
+
+```sh
+GOPRIVATE=github.com/apogeedev/lunar go install github.com/apogeedev/lunar/cmd/lunar@v0.2.0
+```
+
+A `lunar` installed this way shows its commit as `unknown`, and uses `~/.lunar`
+unless `-data` or `LUNAR_DATA` names another data root.
+
 ## Build and run
 
-Prerequisite: Go 1.26.5 or newer. The first build downloads Go modules. `make` is
-needed only for the tests.
-Agent runs also need `tmux` 3.2 or newer.
 On tmux 3.2–3.7, Codex input uses a styled-screen recheck before writing.
 A redraw between that recheck and the final row guard can change styling
 without being detected. tmux 3.8 or newer closes that gap with its pane output
