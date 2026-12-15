@@ -16,7 +16,7 @@ first run only) and starts `run.mjs`, whose `registry` lists every script.
 | --- | --- | --- |
 | `smoke`, `overview`, `folders`, `notifications`, `live`, `teardown`, `resume` | full | full |
 | `launcher`, `composer`, `decisions` | opening journey (`--quick`, see [below](#quick-journeys)) | full |
-| `projects`, `refresh`, `collapse`, `settings`, `conversation`, `onboarding`, `history`, `resume-actions`, `bug-report` | only if named in `SMOKE_EXTRA` | full |
+| `projects`, `refresh`, `collapse`, `settings`, `conversation`, `onboarding`, `history`, `resume-actions`, `bug-report`, `columns` | only if named in `SMOKE_EXTRA` | full |
 
 `SMOKE_EXTRA` takes names from this table, without `.mjs`, separated by commas
 only. A named script always runs in full, so `SMOKE_EXTRA=composer` replaces its
@@ -39,6 +39,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | --- | --- |
 | Projects: create, remove, restore, order | `SMOKE_EXTRA=projects,refresh` |
 | Drag and drop, following changes made outside the page | `SMOKE_EXTRA=refresh,collapse` |
+| Height and scrolling of columns, order and loading of Done cards | `SMOKE_EXTRA=columns,refresh` |
 | Left bar, counts, highlighting | `make smoke` (`overview` is full) |
 | Runtime settings, models, banners | `SMOKE_EXTRA=settings` (`live` is full) |
 | Runtime installation, sign-in, onboarding | `SMOKE_EXTRA=onboarding` (`live` is full) |
@@ -67,7 +68,7 @@ reviews the change chooses, and notes the command on the card.
 By default two scripts run at a time, each with its own temporary data root and
 browser/server lifecycle; the next one starts as soon as a worker is free. The
 full run starts them in the order of `fullOrder` in `run.mjs`, about longest
-first. A script in the `registry` but not in `fullOrder`, such as `bug-report`,
+first. A script in the `registry` but not in `fullOrder`, such as `columns`,
 starts before the first one with a smaller `seconds`, or last if it has no
 `seconds`. The routine run goes by `seconds` alone, longest first.
 
@@ -157,6 +158,14 @@ the card without scrolling the board.
 `collapse.mjs` collapses a project lane with the
 keyboard and checks focus order, layout, counts, and that redraws keep the lane
 closed. Collapsed lanes are remembered by the open page only.
+
+`columns.mjs` needs `go`, `tmux` and the `bdd` CLI on PATH. It checks that a
+column shows 5 cards and scrolls to the rest, also with wrapped titles, after a
+resize, in a collapsed lane and behind a conversation, with room for the outline
+of a card. It loads 25 Done cards 10 at a time with full counts throughout, and
+checks that an outside change keeps scroll positions, loaded cards and focus. It
+also archives, drops, creates and returns to cards in scrolled or partly loaded
+columns, and counts an agent whose Done card is not loaded.
 
 `teardown.mjs` needs no browser or Lunar. It
 checks the tmux teardown the scripts share: `stopTmux` ends only the server

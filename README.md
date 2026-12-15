@@ -20,6 +20,12 @@ a reload or a restart.
 Click a lane's header to collapse or expand it. The header shows how many cards
 the lane has, and how many of its agents are working or need input.
 
+A project shows up to 5 cards of each column; a column with more scrolls on its
+own. Done lists the most recently updated card first, and the other columns the
+oldest first. Done starts with the latest 10 cards of a project and adds 10 more
+each time you scroll near the end, while every count covers all of its cards. A
+reload starts again with 10.
+
 Add a card with "New card" in a Draft cell. The prompt is stored as written
 and its first 72 characters make the title. The browser keeps unsent text for
 each project until you create the card or choose "cancel". Select a card to open

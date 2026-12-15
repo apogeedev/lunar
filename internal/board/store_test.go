@@ -175,6 +175,37 @@ func TestStatusMappingAndArchive(t *testing.T) {
 	}
 }
 
+func TestCellOrder(t *testing.T) {
+	s := open(t, t.TempDir())
+	project(t, s, "first", 1)
+	order := func(column Column, want ...Card) {
+		t.Helper()
+		var got, ids []string
+		for _, c := range read(t, s).Lanes[1].Cells[slices.Index(Columns, column)].Cards {
+			got = append(got, c.ID)
+		}
+		for _, c := range want {
+			ids = append(ids, c.ID)
+		}
+		if !slices.Equal(got, ids) {
+			t.Fatalf("%s = %v, want %v", column, got, ids)
+		}
+	}
+	a, b, c := card(t, s, "first", "A", ""), card(t, s, "first", "B", ""), card(t, s, "first", "C", "")
+	order(Draft, a, b, c)
+	// Updated in another order than created, which only Done follows.
+	for _, moved := range []Card{b, c, a} {
+		must(t, s.Move(ctx, moved.ID, "first", InProgress))
+	}
+	order(InProgress, a, b, c)
+	for _, moved := range []Card{b, c, a} {
+		must(t, s.Move(ctx, moved.ID, "first", Done))
+	}
+	order(Done, a, c, b)
+	must(t, s.Retitle(ctx, b.ID, "B", "B again"))
+	order(Done, b, a, c)
+}
+
 func TestMove(t *testing.T) {
 	root := t.TempDir()
 	s := open(t, root)

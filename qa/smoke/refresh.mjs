@@ -247,14 +247,23 @@ try {
   step("A move leaves the board where it is scrolled");
   const board = page.locator("#board");
   for (let i = 1; i <= 12; i++) bdd("update", await make(`Filler ${i}`), "--status", "in_progress");
-  // Cells list the oldest card first, so a moved one lands below the fillers.
+  // In progress lists the oldest card first, so a moved one lands below the
+  // fillers, past the 5 cards its list shows. Below Atlas, further lanes give the
+  // board height to scroll.
+  for (const name of ["Cove", "Delta", "Ember"]) {
+    const { slug } = await api("/api/projects", { name });
+    for (let i = 1; i <= 5; i++) await api("/api/cards", { project: slug, prompt: `${name} ${i}` });
+  }
   const moved = await make("Moved out of view");
   const refused = await make("Refused out of view");
   await page.reload();
   await card(refused).waitFor();
   const offScreen = (id) => card(id).evaluate((n) => {
-    const box = n.getBoundingClientRect(), view = document.getElementById("board").getBoundingClientRect();
-    return box.bottom <= view.top || box.top >= view.bottom;
+    const box = n.getBoundingClientRect();
+    return [document.getElementById("board"), n.closest("ul")].some((scroller) => {
+      const view = scroller.getBoundingClientRect();
+      return box.bottom <= view.top || box.top >= view.bottom;
+    });
   });
   // Drops a card on the visible part of In progress, with the board scrolled to
   // `top` while the card is held. Returns the scroll position at the drop.
@@ -263,7 +272,7 @@ try {
     await board.evaluate((n, y) => n.scrollTo(40, y), top);
     const target = await cell("In progress").boundingBox();
     const view = await board.boundingBox();
-    const x = target.x + 20, y = view.y + view.height / 2;
+    const x = target.x + 20, y = (Math.max(target.y, view.y) + Math.min(target.y + target.height, view.y + view.height)) / 2;
     await page.mouse.move(x, y, { steps: 3 });
     await page.mouse.move(x + 5, y + 5, { steps: 2 });
     const position = await scroll();
@@ -280,13 +289,13 @@ try {
 
   await board.evaluate((n) => n.scrollTo(40, 0));
   await page.route(`**/api/cards/${refused}/move`, (route) => route.fulfill({ status: 500, json: { error: "refused" } }), { times: 1 });
-  held = await dropAt(refused, 400);
+  held = await dropAt(refused, 260);
   const notice = page.locator('section.lane[aria-label="Atlas"] .notice');
   check("a failed move is reported", await until(async () => (await notice.textContent()) === "Couldn’t move card. Try again.", 3000));
   check("the card is back in Draft", (await inColumn(refused, "Draft").count()) === 1);
   check("it has focus", await until(() => focused(card(refused)), 2000));
   check("it is out of view", await offScreen(refused));
-  check("the board has not scrolled", held === "40,400" && (await scroll()) === held, `${held} -> ${await scroll()}`);
+  check("the board has not scrolled", held === "40,260" && (await scroll()) === held, `${held} -> ${await scroll()}`);
 
   step("A new card is still scrolled into view");
   await board.evaluate((n) => n.scrollTo(0, 0));

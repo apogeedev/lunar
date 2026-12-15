@@ -16,6 +16,12 @@ const PROJECT_MOVE_FAILED = "Couldn’t move project. Try again.";
 const PROJECT_DRAG_TYPE = "application/x-lunar-project";
 // How long a visible board waits between reads that pick up outside changes.
 const REVALIDATE_MS = 5000;
+// A cell shows this many cards and scrolls to the rest.
+const CARDS_HIGH = 5;
+// How many Done cards a cell starts with, and how many more each load adds.
+const DONE_STEP = 10;
+// How close to its end, in pixels, a list is scrolled when it loads more.
+const NEAR_END = 100;
 
 // The board as last drawn.
 let current;
@@ -97,7 +103,79 @@ const reachable = (node) => node?.closest(".cells[hidden]")
   ? node.closest(".lane").querySelector(".disclosure")
   : node;
 
-const focusCard = (id, options) => reachable(cardButton(id))?.focus(options);
+function focusCard(id, options) {
+  loadThrough(id);
+  reachable(cardButton(id))?.focus(options);
+}
+
+// The card lists of the board by listKey(), one for each cell with cards:
+// { node, cell, column, top, loaded, placed }. `top` is how far the list is
+// scrolled and `loaded` how many of its cards the page may show. Both are kept by
+// the page across redraws. `placed` is false until a list that can be seen has
+// been scrolled to `top`; a hidden one cannot scroll.
+const lists = new Map();
+const listKey = (slug, column) => `${slug}/${column}`;
+
+// Limits each list to the height of its first cards, which differs with how
+// their titles wrap. Hidden lists measure zero and wait until they are shown.
+function fitLists() {
+  const shown = [];
+  for (const list of lists.values()) {
+    if (list.node.clientHeight) shown.push(list);
+    else list.placed = false;
+  }
+  // Reads and writes are kept apart, so that the layout is computed only once for
+  // each round.
+  for (const { node } of shown) node.classList.toggle("capped", node.childElementCount > CARDS_HIGH);
+  const heights = shown.map(({ node }) => {
+    const last = node.children[CARDS_HIGH - 1];
+    return last ? last.getBoundingClientRect().bottom - node.firstElementChild.getBoundingClientRect().top : 0;
+  });
+  shown.forEach(({ node }, i) => node.style.setProperty("--cards-height", `${heights[i]}px`));
+  for (const list of shown) {
+    if (!list.placed) list.node.scrollTop = list.top;
+    list.placed = true;
+    list.top = list.node.scrollTop;
+  }
+}
+
+// Cards change size when the window does, and when a collapsed lane or the board
+// behind a conversation is shown again. Their size does not depend on the height
+// of their list, so fitting it does not report them again.
+const cardSizes = new ResizeObserver(fitLists);
+
+// Adds cards to a list until it shows `count`, or all it has.
+function loadCards(list, count) {
+  const more = list.cell.cards.slice(list.node.childElementCount, count);
+  if (!more.length) return;
+  list.loaded = Math.max(list.loaded, count);
+  list.node.append(...more.map((card) => cardItem(card, list.column)));
+  decorate(current);
+}
+
+// Loads a card that is on the board but not yet on the page, with those before it.
+function loadThrough(id) {
+  for (const list of lists.values()) {
+    const index = list.cell.cards.findIndex((card) => card.id === id);
+    if (index >= 0) return loadCards(list, Math.ceil((index + 1) / DONE_STEP) * DONE_STEP);
+  }
+}
+
+function cardList(lane, cell, column) {
+  const key = listKey(lane.slug, column.key);
+  const { top = 0, loaded = column.key === "done" ? DONE_STEP : Infinity } = lists.get(key) ?? {};
+  const node = el("ul", {}, ...cell.cards.slice(0, loaded).map((card) => cardItem(card, column)));
+  const list = { node, cell, column, top, loaded, placed: false };
+  lists.set(key, list);
+  node.addEventListener("scroll", () => {
+    if (!list.placed || !node.clientHeight) return;
+    list.top = node.scrollTop;
+    if (node.scrollHeight - node.scrollTop - node.clientHeight < NEAR_END) {
+      loadCards(list, node.childElementCount + DONE_STEP);
+    }
+  });
+  return node;
+}
 
 // A modal dialog that removes itself once closed. A click outside it is ignored
 // while `heldOpen()`. `opener` is the click that opened it, if that was earlier.
@@ -602,10 +680,12 @@ async function archive(id) {
 // Takes an archived card off the board without reading or redrawing the rest,
 // which keeps open forms and their input.
 function removeCard(id) {
-  // Absent if the board was read again after the card was archived.
-  const item = cardButton(id)?.closest(".card");
-  if (!item) return;
   const lane = current.lanes.find((l) => l.cells.some((c) => c.cards.some((card) => card.id === id)));
+  // Absent if the board was read again after the card was archived.
+  if (!lane) return;
+  const section = laneElement(lane.slug);
+  // The load error stands in for the board, and the next read brings it back.
+  if (!section) return;
   const column = lane.cells.findIndex((c) => c.cards.some((card) => card.id === id));
   const cell = lane.cells[column];
   cell.cards = cell.cards.filter((card) => card.id !== id);
@@ -613,16 +693,28 @@ function removeCard(id) {
   current.columns[column].count--;
   current.cardCount--;
 
+  const key = listKey(lane.slug, cell.column);
+  const list = lists.get(key);
+  // Absent if a redraw during the save left the card among those not loaded.
+  const item = cardButton(id)?.closest(".card");
   // Focus moves on only if it was on the card that is going away.
-  const hadFocus = item.contains(document.activeElement) || document.activeElement === document.body;
-  const next = (item.nextElementSibling ?? item.previousElementSibling)?.querySelector(".card-open");
-  const section = item.closest(".lane");
-  if (cell.cards.length) item.remove();
-  else item.parentElement.replaceWith(emptyCell(current.columns[column]));
+  const hadFocus = item?.contains(document.activeElement) || document.activeElement === document.body;
+  let next;
+  if (cell.cards.length) {
+    const index = [...list.node.children].indexOf(item);
+    item?.remove();
+    // The next card that was not loaded takes the free place.
+    loadCards(list, list.loaded);
+    next = (list.node.children[index] ?? list.node.lastElementChild).querySelector(".card-open");
+    fitLists();
+  } else {
+    list.node.replaceWith(emptyCell(current.columns[column]));
+    lists.delete(key);
+  }
   section.querySelector(".lane-count").textContent = plural(cardCount(lane), "card");
   if (!cardCount(lane)) section.querySelector(".notice")?.replaceChildren();
   renderCounts();
-  decorate();
+  decorate(current);
   if (hadFocus) (next ?? section.querySelector(".new-card-button")).focus({ preventScroll: true });
 }
 
@@ -653,6 +745,7 @@ function cardItem(card, column) {
     dragged = null;
     clearDropTargets();
   });
+  cardSizes.observe(item);
   return item;
 }
 
@@ -666,7 +759,7 @@ const emptyCell = (column) => column.key === "draft"
 
 function cellGroup(lane, cell, column) {
   const body = cell.cards.length
-    ? el("ul", {}, ...cell.cards.map((card) => cardItem(card, column)))
+    ? cardList(lane, cell, column)
     : emptyCell(column);
   const cellNode = el("div", { class: "cell", role: "group", "aria-label": `${lane.name}, ${column.name}` }, body);
   if (column.key === "draft") {
@@ -890,6 +983,7 @@ function dropLane(slug) {
   lane.cells.forEach((cell, i) => { current.columns[i].count -= cell.count; });
   current.cardCount -= cardCount(lane);
   collapsed.delete(slug);
+  for (const cell of lane.cells) lists.delete(listKey(slug, cell.column));
   laneElement(slug)?.remove();
   renderCounts();
 }
@@ -1052,6 +1146,13 @@ function render(data) {
   for (const slug of collapsed) {
     if (!lanes.some((lane) => lane.slug === slug)) collapsed.delete(slug);
   }
+  // What is left in `lists` is the state the new lists start from.
+  const filled = new Set(lanes.flatMap((lane) => lane.cells.filter((cell) => cell.cards.length).map((cell) => listKey(lane.slug, cell.column))));
+  for (const [key, list] of lists) {
+    // The scroll event of the last move may not have come yet.
+    if (list.placed && list.node.clientHeight) list.top = list.node.scrollTop;
+    if (!filled.has(key)) lists.delete(key);
+  }
 
   const board = document.getElementById("board");
   const { scrollTop, scrollLeft } = board;
@@ -1059,8 +1160,10 @@ function render(data) {
     columnHeaders(columns),
     ...lanes.map((lane) => laneSection(lane, columns)),
   ));
+  // First, as the height of the board depends on it.
+  fitLists();
   board.scrollTo(scrollLeft, scrollTop);
-  decorate();
+  decorate(current);
   showTitles(data);
 }
 
@@ -1091,6 +1194,7 @@ function boardFocus() {
   const id = node.closest(".card")?.querySelector(".card-open").dataset.id;
   const find = () => {
     if (id !== undefined) {
+      loadThrough(id);
       // A card that left Done has no archive button, and an archived one is gone.
       const card = cardButton(id);
       if (card) return (node.matches(".archive") && card.closest(".card").querySelector(".archive")) || card;

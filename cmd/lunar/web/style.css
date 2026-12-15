@@ -264,7 +264,12 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 .cells[hidden] { display: none; }
 .cells > .gutter { background: #F3F0E7; border-color: var(--line); }
 .cell { position: relative; display: flex; flex-direction: column; gap: 6px; min-height: 58px; padding: 6px; }
-.cell ul { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+/* The padding is room for the focus outline and the ring of a card, which a
+   scrolling list would clip; the margin takes it back, so the cards stay put. */
+.cell ul { display: grid; flex: none; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: -4px; padding: 4px; }
+/* A list of more than 5 cards; board.js measures the height of the first 5. The
+   scrollbar always has its space, so showing it cannot wrap a title again. */
+.cell ul.capped { max-height: calc(var(--cards-height) + 8px); overflow: hidden scroll; scrollbar-width: thin; }
 .empty-cell { position: relative; padding: 12px 0; color: #B5B2A7; font-size: 11px; text-align: center; }
 /* Outline and background take no space, so the grid stays put during a drag. */
 .cell.drop-target {
@@ -311,6 +316,8 @@ main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
 @media (hover: none) { .card-top .archive { opacity: 1; } }
 
 .card-open { display: block; width: 100%; padding: 0; background: none; border: 0; text-align: left; font-weight: inherit; overflow-wrap: anywhere; }
+/* Scrolled into view with the whole card and its outline. */
+.card-open { scroll-margin: 30px 0 14px; }
 .card-open::after { content: ""; position: absolute; inset: 0; border-radius: 6px; }
 .content .card-open:focus-visible { outline: none; }
 .card-open:focus-visible::after { outline: 2px solid var(--work); outline-offset: 1px; }

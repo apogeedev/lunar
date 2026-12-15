@@ -73,7 +73,8 @@ type Lane struct {
 	Cells []Cell `json:"cells"`
 }
 
-// Cell is the cards of one lane in one column, oldest first.
+// Cell is the cards of one lane in one column: in Done the most recently updated
+// first, elsewhere the oldest first.
 type Cell struct {
 	Column Column `json:"column"`
 	Count  int    `json:"count"`
@@ -164,7 +165,7 @@ func (s *Store) Read(ctx context.Context) (Board, error) {
 }
 
 // load returns every project and unarchived card, hidden ones included, from
-// one logical board state. Cards are oldest first.
+// one logical board state. The cards of each column are in the order of Cell.
 func (s *Store) load(ctx context.Context) ([]Project, []Card, error) {
 	var projects []Project
 	var stored []bdd.Card
@@ -178,15 +179,27 @@ func (s *Store) load(ctx context.Context) ([]Project, []Card, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	slices.SortFunc(stored, func(a, b bdd.Card) int {
+	var open, done []bdd.Card
+	for _, record := range stored {
+		if columnOf(record) == Done {
+			done = append(done, record)
+		} else {
+			open = append(open, record)
+		}
+	}
+	slices.SortFunc(open, func(a, b bdd.Card) int {
 		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
+	})
+	// Not by ClosedAt, which Move does not set.
+	slices.SortFunc(done, func(a, b bdd.Card) int {
+		return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmp.Compare(a.ID, b.ID))
 	})
 	hidden := map[string]bool{}
 	for _, p := range projects {
 		hidden[p.Slug] = p.Hidden
 	}
 	var cards []Card
-	for _, record := range stored {
+	for _, record := range append(open, done...) {
 		if slices.Contains(record.Labels, archivedLabel) {
 			continue
 		}

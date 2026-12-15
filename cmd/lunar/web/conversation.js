@@ -108,9 +108,14 @@ export function showTitles({ lanes }) {
 
 const dot = () => el("span", { class: "dot", "aria-hidden": "true" });
 
+// The board as last given to decorate(), which its page also changes in place.
+let board = { lanes: [] };
+
 // Marks the board cards that have a live run, and counts them in their lane's
-// header. Also called after each redraw.
-export function decorate() {
+// header, including cards the page has not loaded. Also called after each redraw
+// and for cards added to the page.
+export function decorate(shown = board) {
+  board = shown;
   for (const open of document.querySelectorAll(".card-open")) {
     const card = open.closest(".card");
     const run = liveRun(open.dataset.id);
@@ -125,9 +130,11 @@ export function decorate() {
     else card.querySelector(".card-id").after(chip(activity(run)));
   }
   for (const lane of document.querySelectorAll(".lane")) {
+    const cells = board.lanes.find(({ slug }) => slug === lane.dataset.slug)?.cells ?? [];
+    const states = cells.flatMap(({ cards }) => cards).map(({ id }) => liveRun(id)).filter(Boolean).map(activity);
     let after = lane.querySelector(".lane-count");
     for (const [state, words] of [["working", "working"], ["attention", "needs input"]]) {
-      const count = lane.querySelectorAll(`.card[data-state="${state}"]`).length;
+      const count = states.filter((other) => other === state).length;
       let tally = lane.querySelector(`.tally[data-state="${state}"]`);
       if (!count) {
         tally?.remove();
