@@ -1151,7 +1151,13 @@ journey: try {
     ["the browser closes", () => browser?.close()],
     ["the browser with scrollbars closes", () => scrolling?.close()],
     ["Lunar stops", () => server?.stop()],
-    ["its runs end", () => { for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); } }],
+    ["its runs end", () => {
+      // Every run is asked to end, even after one fails; then any failure fails
+      // this step. Ending a run that already ended succeeds.
+      const failed = [];
+      for (const id of started) try { seed("end", id); } catch (error) { failed.push(`${id}: ${String(error.stderr || error.message).trim()}`); }
+      if (failed.length) throw new Error(`could not end ${failed.join("; ")}`);
+    }],
     ["the data root's tmux server stops", () => stopTmux(data), null],
   ]);
   rmSync(work, { recursive: true, force: true });

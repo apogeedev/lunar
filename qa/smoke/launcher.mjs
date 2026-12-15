@@ -32,17 +32,15 @@ const claudeModels = { state: "listed", items: [
   ...Array.from({ length: 10 }, (_, i) => ({ value: `extra-${i}`, displayName: `Extra ${i}` })),
 ] };
 
-let server, browser, api;
+let server, browser, request, api;
 const errors = [];
 journey: try {
   server = await startLunar(data, { PATH: `${bin}:${process.env.PATH}`, HOME: work }, "127.0.0.1:0", join(dirname(binary), "lunar-fixture"));
   const token = (await (await fetch(`${server.url}/api/session`)).json()).token;
-  api = async (path, body, signal) => {
-    const response = await fetch(server.url + path, {
-      method: body ? "POST" : "GET", headers: { "X-Lunar-Session": token }, body: body && JSON.stringify(body), signal,
-    });
-    return response.json();
-  };
+  request = (path, body, signal) => fetch(server.url + path, {
+    method: body ? "POST" : "GET", headers: { "X-Lunar-Session": token }, body: body && JSON.stringify(body), signal,
+  });
+  api = async (path, body, signal) => (await request(path, body, signal)).json();
   const project = (await api("/api/projects", { name: "Atlas" })).slug;
   const card = async (prompt, column) => {
     const { id } = await api("/api/cards", { project, prompt });
@@ -906,11 +904,21 @@ journey: try {
 } finally {
   await settle(check, [
     ["its runs end", async () => {
-      if (!api) return;
+      if (!request) return;
       // One deadline for all of these requests, and their bodies: a stalled
-      // response is aborted, not left holding the teardown.
+      // response is aborted, not left holding the teardown. A rejected request
+      // or a reply other than 2xx fails this step, though only after every
+      // listed run has been asked to end; the steps below still run.
       const signal = AbortSignal.timeout(10000);
-      for (const run of (await api("/api/runs", undefined, signal).catch(() => ({}))).runs ?? []) await api(`/api/runs/${run.id}/end`, {}, signal).catch(() => {});
+      const reply = async (path, body) => {
+        const response = await request(path, body, signal);
+        const text = await response.text();
+        if (!response.ok) throw new Error(`${body ? "POST" : "GET"} ${path}: ${response.status} ${text.trim()}`);
+        return text;
+      };
+      const failed = [];
+      for (const run of JSON.parse(await reply("/api/runs")).runs ?? []) await reply(`/api/runs/${run.id}/end`, {}).catch((error) => failed.push(String(error?.message ?? error)));
+      if (failed.length) throw new Error(`could not end ${failed.join("; ")}`);
     }],
     ["the browser closes", () => browser?.close()],
     ["Lunar stops", () => server?.stop()],
