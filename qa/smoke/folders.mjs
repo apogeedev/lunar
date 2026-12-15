@@ -128,6 +128,59 @@ try {
   await pick(join(work, "absent"));
   check("a missing choice is reported", await rows.count() === 1 && /can’t be opened/.test(await notice.textContent()));
 
+  // A poll that changes the height of Runtimes while the pointer is down on a
+  // Folders control must leave it under the pointer, or the release misses it.
+  writeFileSync(answer, "");
+  for (const { how, from, to, partly, name, request } of [
+    { how: "Runtimes growing, Folders partly in view", from: "noneInstalled", to: "allReady", partly: true, name: "Add folder…", request: "POST /api/folders/pick" },
+    { how: "Runtimes growing, page at the top", from: "noneInstalled", to: "allReady", name: "Add folder…", request: "POST /api/folders/pick" },
+    { how: "Runtimes shrinking, page at the top", from: "allReady", to: "noneInstalled", name: "Add folder…", request: "POST /api/folders/pick" },
+    { how: "Runtimes growing, Folders partly in view", from: "noneInstalled", to: "allReady", partly: true, name: "Remove my repo", request: "DELETE /api/folders/" },
+    { how: "Runtimes unchanged", from: "noneInstalled", to: "noneInstalled", partly: true, name: "Add folder…", request: "POST /api/folders/pick" },
+  ]) {
+    const tab = await browser.newPage({ viewport: { width: 1040, height: 740 } });
+    tab.on("pageerror", (e) => errors.push(String(e)));
+    const sent = [];
+    tab.on("request", (r) => { if (r.method() !== "GET") sent.push(`${r.method()} ${new URL(r.url()).pathname}`); });
+    await tab.route("**/api/folders/*", (route) => route.request().method() === "DELETE" ? route.fulfill({ status: 204 }) : route.continue()); // keeps the folder
+    await tab.clock.install();
+    await tab.goto(`${base}/?runtimes=${from}`);
+    const settings = tab.locator("dialog.settings[open]");
+    await tab.locator("#board .matrix").waitFor();
+    await tab.waitForTimeout(200);
+    if (!await settings.count()) await tab.getByRole("button", { name: "Settings" }).click();
+    await settings.locator(".folder-row").waitFor();
+    const scroller = settings.locator(".settings-content");
+    const at = () => scroller.evaluate((n) => ({
+      folders: Math.round(n.querySelector("#folders").getBoundingClientRect().top - n.getBoundingClientRect().top),
+      runtimes: n.querySelector("#runtimes").offsetHeight, scrollTop: n.scrollTop, padding: n.style.paddingTop,
+    }));
+    if (partly) {
+      await scroller.hover();
+      await tab.mouse.wheel(0, (await at()).folders - 50);
+      for (let i = 0; i < 20 && (await at()).folders !== 50; i++) await tab.waitForTimeout(50);
+    }
+    const control = settings.getByRole("button", { name });
+    const box = await control.boundingBox();
+    const start = await at();
+    await tab.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await tab.mouse.down();
+    await tab.evaluate((next) => window.__runtimes.set(next), to);
+    await tab.clock.fastForward(31000);
+    await tab.waitForTimeout(150);
+    const polled = await at();
+    const moved = (await control.boundingBox()).y - box.y;
+    const detail = JSON.stringify({ start, polled, moved, sent });
+    check(`${how}: the poll leaves the pressed ${name} in place`, Math.abs(moved) <= 1 && Math.sign(polled.runtimes - start.runtimes) === (from === to ? 0 : to === "allReady" ? 1 : -1)
+      && (partly ? start.folders === 50 : start.scrollTop === 0), detail);
+    await tab.mouse.up();
+    await tab.clock.runFor(100);
+    await tab.waitForTimeout(150);
+    check(`${how}: releasing ${name} activates it once`, sent.length === 1 && sent[0].startsWith(request), JSON.stringify(sent));
+    check(`${how}: no added space is left after ${name}`, (await at()).padding === "", JSON.stringify(await at()));
+    await tab.close();
+  }
+
   await mode("YOLO").click();
   await dialog.locator("[data-focus='mode:yolo'][aria-pressed='true']").waitFor();
 

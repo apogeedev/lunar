@@ -27,6 +27,8 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
   let dialog = null;
   let content = null;
   let jumpingTo = null; // the section a jump is still scrolling to
+  let held = null; // the control the pointer is pressed on, until it is released
+  let heldPad = 0; // px added above the page to keep `held` under the pointer
   let loginFor = null;
   let loginName = "";
   let loginPanelSeq = 0; // identifies the login panel an action was launched from
@@ -162,12 +164,15 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
   // move focus, so nothing is focused unless focus would otherwise be lost. An
   // unchanged section keeps its nodes, so a poll cannot interrupt a native
   // activation (key or pointer held down) on the focused control. A change of
-  // height above the section the person is looking at does not move that section.
+  // height above the control being pressed, or else above the section the person
+  // is looking at, does not move it.
   function paint() {
     if (!dialog) return;
     const at = content.childElementCount ? place() : sections[0].id;
     const top = () => content.querySelector(`:scope > #${at}`).getBoundingClientRect().top;
     const was = content.childElementCount ? top() : null;
+    const pressed = held?.isConnected ? held : null;
+    const pressedWas = pressed?.getBoundingClientRect().top;
     for (const { id, badge, render } of sections) {
       const old = content.querySelector(`:scope > #${id}`);
       const next = render();
@@ -188,13 +193,44 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
         if (shown) link.append(shown);
       }
     }
-    if (at !== sections[0].id) {
+    if (pressed?.isConnected) {
+      keepUnderPointer(pressed, pressedWas);
+    } else if (at !== sections[0].id) {
       const moved = top() - was;
       // A jump under way has the old position as its end, so finish it here.
       if (moved && jumpingTo) content.scrollTo({ top: jumpTop(at), behavior: "instant" });
       else if (moved) content.scrollBy({ top: moved, behavior: "instant" });
     }
     markRail(); // a section may have moved without a scroll
+  }
+
+  // Scrolls `node` back to `was`, its top before a repaint: released anywhere
+  // else, the pointer would not activate it. Near the top of the page there may
+  // be too little to scroll back; space above makes up the rest until release.
+  function keepUnderPointer(node, was) {
+    const moved = () => node.getBoundingClientRect().top - was;
+    if (Math.abs(moved()) >= 1) content.scrollBy({ top: moved(), behavior: "instant" });
+    const short = -moved();
+    if (short < 1) return;
+    heldPad += short;
+    content.style.paddingTop = `${JUMP_OFFSET + heldPad}px`;
+  }
+
+  // The click follows the release, so the added space goes after it.
+  function releaseHeld() {
+    if (!held && !heldPad) return;
+    held = null;
+    setTimeout(() => {
+      if (held || !heldPad) return; // a new press needs the page to stay put
+      const pad = heldPad;
+      heldPad = 0;
+      if (!content) return;
+      const top = content.scrollTop - pad;
+      content.style.paddingTop = "";
+      // A jump the click began ends at its section's new position.
+      if (jumpingTo) jump(jumpingTo);
+      else content.scrollTo({ top, behavior: "instant" });
+    });
   }
 
   function attentionBadge() {
@@ -463,8 +499,9 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
             const elsewhere = leftRuntimes();
             loginEvent = event;
             paint();
-            // A question takes focus, unless the person went on to another section.
-            const prompt = next && !elsewhere && content.querySelector("[data-focus='login-input'], [data-focus^='choice:']");
+            // A question takes focus, unless the person went on to another section
+            // or is pressing a control, which scrolling to it would move away.
+            const prompt = next && !elsewhere && !held && content.querySelector("[data-focus='login-input'], [data-focus^='choice:']");
             if (prompt) reveal(prompt.closest(".login-step"), prompt);
           },
         });
@@ -510,7 +547,9 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     });
     rail.append(...links);
     content = el("div", { class: "settings-content", tabindex: "-1" });
-    jumpingTo = null;
+    jumpingTo = held = null;
+    heldPad = 0;
+    content.addEventListener("pointerdown", (event) => { held = event.target.closest("button, a"); });
     content.addEventListener("scroll", () => {
       if (jumpingTo && Math.abs(content.scrollTop - jumpTop(jumpingTo)) < 2) jumpingTo = null;
       markRail();
@@ -561,11 +600,13 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     return (focused && focused.id !== "runtimes") || place() !== "runtimes";
   }
 
-  // The section the person is looking at: where a jump is taking them, else the
-  // one in view. Once the sign-in buttons have left over the top they
+  // The section the person is looking at: where a jump is taking them, else that
+  // of the control they are pressing, else the one in view. Once the sign-in buttons have left over the top they
   // are past Runtimes too, though the rail does not mark the next section yet.
   function place() {
     if (jumpingTo) return jumpingTo;
+    const pressed = held?.closest(".settings-content > section");
+    if (pressed) return pressed.id;
     const inView = sectionInView();
     if (inView !== "runtimes") return inView;
     const last = [...content.querySelectorAll(".login button")].at(-1);
@@ -616,6 +657,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
   }
 
   opener.addEventListener("click", () => open({ target: "anchor", from: opener }));
+  for (const type of ["pointerup", "pointercancel"]) document.addEventListener(type, releaseHeld, true);
 
   // Return from the provider's sign-in page.
   // A return rereads model catalogs, since the account may have changed; the
