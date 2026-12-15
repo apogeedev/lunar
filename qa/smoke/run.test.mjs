@@ -19,10 +19,11 @@ const routine = [
   "smoke", "overview", "folders", "live", "composer --quick", "decisions --quick", "launcher --quick", "teardown", "resume",
 ];
 
-// What a full run starts, first to last.
+// What a full run starts, first to last. bug-report is not in fullOrder: its
+// duration places it.
 const started = [
   "launcher", "decisions", "composer", "refresh", "conversation", "onboarding", "history", "overview", "collapse",
-  "settings", "projects", "resume", "live", "resume-actions", "smoke", "teardown", "folders",
+  "settings", "projects", "resume", "live", "bug-report", "resume-actions", "smoke", "teardown", "folders",
 ];
 
 const commands = (entries) => entries.map(({ script, args }) => [script.replace(/\.mjs$/, ""), ...args].join(" "));
@@ -84,7 +85,7 @@ test("the registry names every script once, and each file exists", () => {
   assert.deepEqual(registry.map((entry) => entry.name), everything);
   for (const { name, routine: how, seconds, quick } of registry) {
     assert.ok(existsSync(join(here, `${name}.mjs`)), name);
-    assert.ok(seconds > 0, `${name} has no duration`);
+    assert.ok(seconds === undefined || seconds > 0, `${name} duration`);
     assert.equal(quick > 0, how === "quick", `${name} quick duration`);
   }
 });
@@ -132,7 +133,9 @@ test("dispatch order: the full run's own, longest first otherwise, and the plan 
   const full = plan("full");
   assert.deepEqual(commands(dispatchOrder(full, "full")), started);
   assert.deepEqual(commands(full), everything);
-  assert.deepEqual(sorted(fullOrder), sorted(everything));
+  // Entries may be missing from fullOrder, but it names no other script, and none twice.
+  assert.deepEqual(fullOrder.filter((name) => !everything.includes(name)), []);
+  assert.equal(new Set(fullOrder).size, fullOrder.length);
   const selected = plan("routine", "composer,refresh");
   const order = dispatchOrder(selected, "routine");
   assert.deepEqual(sorted(commands(order)), sorted(commands(selected)));
