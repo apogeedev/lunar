@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { blocks, countChanges, diffLines, elapsed, markdown, previewCall, runTimes, safeHref, shortDate, toolInput, transcript } from "../../cmd/lunar/web/transcript.js";
+import { readFileSync } from "node:fs";
+import { blocks, countChanges, diffLines, elapsed, markdown, previewCall, runTimes, safeHref, shortDate, toolInput, transcript, withoutInstructions } from "../../cmd/lunar/web/transcript.js";
 
 const events = (...list) => list.map(([kind, payload], i) => ({ seq: i + 1, kind, payload }));
 
@@ -49,6 +50,23 @@ test("a recorded briefing is left out, and only that", () => {
     ["notice", `Quoted: ${briefing}`],
     ["notice", "model overloaded"],
   ]);
+});
+
+test("the instructions before a bug report are left out, and only those", () => {
+  const template = readFileSync(new URL("../../cmd/lunar/bug_report.md", import.meta.url), "utf8");
+  const sent = (report) => template.replace("{{.Description}}", () => report).trimEnd();
+  const report = "The board is blank\n\n  after a reload\nEvery time";
+  assert.equal(withoutInstructions(sent(report)), report);
+  // A report that quotes them stays whole.
+  assert.equal(withoutInstructions(sent(sent(report))), sent(report));
+  for (const text of [
+    "", "The board is blank\n\nafter a reload",
+    `Why was this sent?\n\n${sent(report)}`,
+    ` ${sent(report)}`,
+    "help me debug lunar. Investigate only.",
+    "help me debug lunar. Investigate only.\nThe board is blank\n\nafter a reload",
+    "That is the only change you may make.\n\nThe board is blank",
+  ]) assert.equal(withoutInstructions(text), text);
 });
 
 test("answers, plans, notices and model errors are recorded", () => {

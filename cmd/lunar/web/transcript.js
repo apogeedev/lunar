@@ -47,6 +47,21 @@ function merge(canonical, temporary) {
 // notice, and saved events are never rewritten.
 const BRIEFING = "You were started from Lunar on card ";
 
+// The first line of the instructions that a bug report is sent with, and the end
+// of their last line; a blank line and the report follow. bugreport_test.go holds
+// both to bug_report.md.
+const INSTRUCTIONS_START = "help me debug lunar. Investigate only.";
+const INSTRUCTIONS_END = "That is the only change you may make.";
+
+// A user's message without the instructions Lunar put before a bug report. Only
+// for display: a message being sent is matched to its round by the full text.
+export function withoutInstructions(text) {
+  if (!text.startsWith(`${INSTRUCTIONS_START}\n`)) return text;
+  const end = `${INSTRUCTIONS_END}\n\n`;
+  const at = text.indexOf(end);
+  return at < 0 ? text : text.slice(at + end.length);
+}
+
 // Folds events, in sequence order, into items placed where each first appeared.
 // Events sharing an id update one item, whichever of them came first. An item's
 // keys are those of every id it has gone by.

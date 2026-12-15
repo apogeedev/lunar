@@ -195,6 +195,33 @@ func TestBugReportFitsTheLaunch(t *testing.T) {
 	}
 }
 
+// The page leaves the instructions out of the message it shows, by how they begin
+// and end (withoutInstructions in transcript.js).
+func TestBugReportInstructionsCanBeHidden(t *testing.T) {
+	page, err := webFiles.ReadFile("web/transcript.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := func(name string) string {
+		_, rest, found := strings.Cut(string(page), "\nconst "+name+" = ")
+		literal, _, ended := strings.Cut(rest, ";\n")
+		var value string
+		if err := json.Unmarshal([]byte(literal), &value); !found || !ended || err != nil || value == "" {
+			t.Fatalf("transcript.js has no string %s: %v", name, err)
+		}
+		return value
+	}
+	start, end := marker("INSTRUCTIONS_START")+"\n", marker("INSTRUCTIONS_END")+"\n\n"
+	const report = "The board is blank\n\nafter a reload"
+	_, prompt := newBugReports(t, noTitle).send(report, "http://127.0.0.1:7420/")
+	if !strings.HasPrefix(prompt, start) {
+		t.Errorf("the prompt does not start with %q: %q", start, prompt)
+	}
+	if _, shown, _ := strings.Cut(prompt, end); shown != report {
+		t.Errorf("after the first %q comes %q, want %q", end, shown, report)
+	}
+}
+
 // A missing folder is not taken for the data folder.
 func TestRunNeedsAFolder(t *testing.T) {
 	b := newBugReports(t, noTitle)

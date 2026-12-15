@@ -8,7 +8,7 @@ import { decisionPanel } from "./decisions.js";
 import { ARROW, clickSequence, icon } from "./dom.js";
 import { UNSUPPORTED } from "./followup.js";
 import { FOLDER, MODES, ROUND } from "./launcher.js";
-import { blocks, countChanges, diffLines, elapsed, looksLikeDiff, markdown, previewCall, shortDate, toolInput, transcript } from "./transcript.js";
+import { blocks, countChanges, diffLines, elapsed, looksLikeDiff, markdown, previewCall, shortDate, toolInput, transcript, withoutInstructions } from "./transcript.js";
 
 const RUNS_MS = 2000;
 const EVENTS_MS = 1000;
@@ -512,9 +512,10 @@ function itemBody(item, runtime, ended) {
   switch (item.type) {
     case "message": return [
       el("p", { class: "who visually-hidden" }, item.role === "user" ? "You" : RUNTIMES[runtime] ?? runtime),
-      // What the user typed is shown as typed; the agent writes Markdown.
+      // What the user typed is shown as typed, without the instructions Lunar adds
+      // to a bug report; the agent writes Markdown.
       ...item.parts.map((part) => part.type === "image" ? placeholder()
-        : item.role === "user" ? el("p", { class: "typed" }, part.text) : rich(part.text)),
+        : item.role === "user" ? el("p", { class: "typed" }, withoutInstructions(part.text)) : rich(part.text)),
     ];
     case "plan": return [el("h3", {}, planStatus[item.status] ?? "Plan"), rich(item.text ?? "Plan text is unavailable.")];
     case "request": return requestBody(item, runtime, ended);

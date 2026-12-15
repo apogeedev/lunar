@@ -135,6 +135,7 @@ try {
   const report = "The board is blank\n  after a reload";
   await text.fill(report);
   const from = page.url();
+  scenario("claude", "trust"); // holds the message back until the folder is trusted
   await send.dblclick();
   await conversation.waitFor();
   check("sending closes the dialog", await gone());
@@ -147,7 +148,24 @@ try {
   const [run, ...more] = await runsOf(first.id);
   check("one run has the chosen runtime, model and effort", more.length === 0 && [run.runtime, run.model, run.effort].join() === "claude,opus,high");
   check("in the data folder", run.cwd === data, run.cwd);
+  // First the bubble of the message being sent, then its recorded round.
+  const messages = conversation.locator(".turns .message.user");
+  const shows = async () => (await messages.locator(".typed").allTextContents()).join("|");
+  check("while it is being sent, the first message shows only the report", await until(async () => (await messages.count()) === 1)
+    && (await messages.getAttribute("data-sent")) !== null && (await shows()) === report && turns().length === 0, await shows());
+  await conversation.evaluate((root) => {
+    window.shown = new Set();
+    new MutationObserver(() => window.shown.add([...root.querySelectorAll(".turns .message.user .typed")].map((node) => node.textContent).join("|")))
+      .observe(root, { subtree: true, childList: true });
+  });
+  scenario("claude", "");
+  await conversation.getByRole("button", { name: "Trust", exact: true }).click();
   check("the agent is given the report, last", await until(() => turns().length === 1) && turns()[0].endsWith(`\n\n${report}`) && turns()[0].includes(`I was on ${from} when`));
+  check("so does its recorded round, which takes its place", await until(async () => (await conversation.locator(".turns .message.user:not([data-sent])").count()) === 1)
+    && (await page.evaluate(() => [...window.shown])).every((was) => was === report) && (await shows()) === report, await shows());
+  const recorded = (await api(`/api/runs/${run.id}/events`)).events.filter((e) => e.kind === "message").map((e) => e.payload.text);
+  check("while the turn and its record still have the instructions", [turns()[0], ...recorded].length === 2
+    && [turns()[0], ...recorded].every((turn) => turn.startsWith("help me debug lunar. Investigate only.\n") && turn.endsWith(`\n\n${report}`)));
   check("the launcher's own selection is left alone", JSON.parse(await page.evaluate((key) => localStorage.getItem(key), `lunar.launch.${instance}`)).runtime === "codex");
 
   step("The generated title");
