@@ -797,3 +797,46 @@ func TestRetitleKeepsAConcurrentEdit(t *testing.T) {
 		t.Errorf("after a concurrent edit: %+v, %v", got, err)
 	}
 }
+
+// A database that another bdd has migrated since it was opened is not written to.
+func TestRetitleRefusesAnotherSchema(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	card, err := s.CreateCard(ctx, "", "First", "words")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.cards.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := s.cards.Events(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open("sqlite", "file:"+s.cards.Path()+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := other.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", cardsSchema+1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Retitle(ctx, card.ID, "First", "Generated"); err == nil || !strings.Contains(err.Error(), "schema") {
+		t.Errorf("on another schema: %v", err)
+	}
+	after, err := s.cards.GetCard(ctx, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Title != "First" || after.Revision != before.Revision || !after.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Errorf("before %+v, after %+v", before, after)
+	}
+	if got, err := s.cards.Events(ctx, card.ID); err != nil || len(got) != len(events) {
+		t.Errorf("%d events, %d before, %v", len(got), len(events), err)
+	}
+}

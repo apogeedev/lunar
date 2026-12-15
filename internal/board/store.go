@@ -466,17 +466,13 @@ func (s *Store) Move(ctx context.Context, id, project string, column Column) err
 // client's edit committed in between be overwritten. So the comparison and the
 // write are one immediate transaction on the bdd database, which makes the same
 // change as bdd's own title update: the title, updated_at, the revision, and an
-// "update" event. It is written for bdd schema version cardsSchema only.
+// "update" event. It is written for bdd schema version cardsSchema only, and
+// refuses a database that is on another one.
 func (s *Store) Retitle(ctx context.Context, id, from, to string) error {
 	if strings.TrimSpace(to) == "" || !utf8.ValidString(to) {
 		return fmt.Errorf("card needs a title: %w", ErrInvalid)
 	}
 	return s.locked(ctx, func(catalog) error {
-		if _, version, err := s.cards.SchemaVersions(ctx); err != nil {
-			return err
-		} else if version != cardsSchema {
-			return fmt.Errorf("retitle: card store schema %d, written for %d", version, cardsSchema)
-		}
 		dsn := url.URL{Scheme: "file", Path: s.cards.Path(), RawQuery: "_txlock=immediate&_pragma=busy_timeout(5000)"}
 		db, err := sql.Open("sqlite", dsn.String())
 		if err != nil {
@@ -488,6 +484,14 @@ func (s *Store) Retitle(ctx context.Context, id, from, to string) error {
 			return err
 		}
 		defer tx.Rollback()
+		// Read here, as a newer bdd may have migrated the file since it was opened.
+		var version int
+		if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+			return err
+		}
+		if version != cardsSchema {
+			return fmt.Errorf("retitle: card store schema %d, written for %d", version, cardsSchema)
+		}
 		var title string
 		err = tx.QueryRowContext(ctx, `SELECT title FROM cards WHERE id = ?`, id).Scan(&title)
 		if errors.Is(err, sql.ErrNoRows) {

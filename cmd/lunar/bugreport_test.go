@@ -162,18 +162,32 @@ func TestBugReportFitsTheLaunch(t *testing.T) {
 		t.Fatalf("%d cards after refused reports", n)
 	}
 	card, prompt := b.send(strings.Repeat("x", longest), "")
-	// The run request the page sends, with a long key and selection. The test
-	// cannot start a runtime, so a permission mode it was not shown stops the
-	// launch just before.
-	rec := b.post("/api/cards/"+card.ID+"/run", "token", map[string]any{
+	// The run request the page sends, with the longest model that the page lets
+	// through. The test cannot start a runtime, so a permission mode it was not
+	// shown stops the launch just before.
+	body := map[string]any{
 		"key": strings.Repeat("k", 36), "folderId": board.DataFolder, "runtime": "plain",
-		"model": strings.Repeat("m", 200), "effort": "xhigh", "mode": "shown-elsewhere", "prompt": prompt,
-	})
+		"model": "", "effort": "xhigh", "mode": "shown-elsewhere", "prompt": "",
+	}
+	fields, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body["model"], body["prompt"] = strings.Repeat("m", maxRequestBytes-len(fields)), prompt
+	rec := b.post("/api/cards/"+card.ID+"/run", "token", body)
 	if !strings.Contains(rec.Body.String(), `"mode_changed"`) {
 		t.Errorf("the accepted report's launch: status %d, body %.200q", rec.Code, rec.Body)
 	}
 	if n := cards(); n != 2 {
 		t.Errorf("%d cards", n)
+	}
+	// The page holds the other fields to the room that is left for them here.
+	page, err := webFiles.ReadFile("web/bug-report.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("const LAUNCH_FIELDS = %d;", maxRequestBytes); !strings.Contains(string(page), want) {
+		t.Errorf("bug-report.js has no %q", want)
 	}
 }
 

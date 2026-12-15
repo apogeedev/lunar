@@ -242,7 +242,8 @@ covered by the Go tests of `internal/launch` and the adapters.
 `bug-report.mjs` drives the Report bug dialog on
 `bin/lunar-fixture` with no folder registered: its keys and focus, the card and
 run it makes, a scripted title that replaces the first one without a reload, and
-failed, lost and refused launches, each ending in one card and one live run.
+failed, lost and refused launches, each ending in one card and one live run. A
+model ID too long for the launch request is refused before a card is made.
 
 `conversation.mjs` needs `go` and `tmux`: it seeds
 real tmux runs with scripted events through `qa/smoke/seed`, as nothing here

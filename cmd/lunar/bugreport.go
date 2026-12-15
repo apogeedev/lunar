@@ -76,7 +76,8 @@ func registerBugReports(mux *http.ServeMux, app appSession, store *board.Store, 
 // launchFits reports whether a run request carrying prompt fits in the body
 // limit of POST /api/cards/{id}/run. The prompt is counted as JSON encodes it,
 // which escapes at least as much as the page's JSON.stringify, and the other
-// fields, a key and a selection, are given maxRequestBytes.
+// fields, a key and a selection, are given maxRequestBytes: the page keeps them
+// within it (LAUNCH_FIELDS in bug-report.js), before this and on every retry.
 func launchFits(prompt string) bool {
 	encoded, err := json.Marshal(prompt)
 	return err == nil && len(encoded)+maxRequestBytes <= maxCardBytes

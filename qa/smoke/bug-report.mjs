@@ -18,6 +18,8 @@ const turns = () => {
   return existsSync(dir) ? readdirSync(dir).flatMap((f) => readFileSync(join(dir, f), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))) : [];
 };
 const row = (id, name, auth) => ({ id, name, install: { state: "installed" }, version: { state: "supported", floor: "0" }, auth: { state: auth } });
+// Longer than the room a launch request has beside its prompt.
+const longModel = "m".repeat(4608);
 const claudeModels = { state: "listed", items: [
   { value: "opus", displayName: "Opus", supportedEffortLevels: ["low", "medium", "high"] },
   { value: "plain", displayName: "Plain" },
@@ -45,7 +47,8 @@ try {
     { ...row("claude", "Claude Code", auth), models: claudeModels }, row("codex", "Codex", auth),
   ] } }));
   await context.route("**/api/onboarding/runtimes/codex/models", (route) => route.fulfill({ json: { models: [
-    { id: "gpt", name: "GPT", efforts: ["minimal", "xhigh"], defaultEffort: "minimal" }] } }));
+    { id: "gpt", name: "GPT", efforts: ["minimal", "xhigh"], defaultEffort: "minimal" },
+    { id: longModel, name: "Long", efforts: [], defaultEffort: "" }] } }));
   const page = await context.newPage();
   page.on("pageerror", (e) => errors.push(String(e)));
   // What the launcher remembers, as it stores it.
@@ -194,6 +197,39 @@ try {
   check("with one live run", tried.filter((r) => r.state !== "ended").length === 1 && tried.find((r) => r.state !== "ended").model === "plain");
   check("which is given the report", await until(() => turns().filter((turn) => turn.endsWith("\n\nKeep me")).length === 1));
 
+  step("A model whose ID is too long to launch with");
+  const sent = [];
+  const track = (request) => { if (request.method() === "POST" && /\/(bug-reports|run)$/.test(request.url())) sent.push(request.url()); };
+  page.on("request", track);
+  const had = (await cards()).length;
+  await open();
+  await chooseOption(dialog, "#launch-model", longModel);
+  // Just under the longest report Lunar takes: 1 MiB, less 4 KiB for the rest of
+  // the launch and the prompt around the report. It is too long for fill().
+  const around = JSON.stringify(turns()[0]).length - JSON.stringify(report).length;
+  await text.evaluate((node, size) => {
+    node.value = "x".repeat(size);
+    node.dispatchEvent(new Event("input", { bubbles: true }));
+  }, 1024 * 1024 - 4096 - around - 300);
+  await send.click();
+  check("is refused before there is a card", await until(async () => (await notice.textContent()).includes("Choose another model"))
+    && sent.length === 0 && (await cards()).length === had && await text.isEditable());
+  await text.fill("Long model");
+  scenario("codex", "fail");
+  await chooseOption(dialog, "#launch-model", "gpt");
+  await send.click();
+  await until(async () => (await notice.textContent()).includes("couldn’t start"));
+  check("another model gets as far as its launch", sent.length === 2 && (await cards()).length === had + 1);
+  scenario("codex", "");
+  await chooseOption(dialog, "#launch-model", longModel);
+  await send.click();
+  check("a retry with it is refused too", await until(async () => (await notice.textContent()).includes("Choose another model")) && sent.length === 2);
+  await chooseOption(dialog, "#launch-model", "gpt");
+  await send.click();
+  check("and one with another model starts, on the same card", await gone() && (await cards()).length === had + 1
+    && (await runsOf(cardOf())).filter((r) => r.state !== "ended").length === 1);
+  page.off("request", track);
+
   // Each launch reaches Lunar, but the page hears back from none, nor can it
   // look one up until told.
   step("A lost response");
@@ -218,7 +254,7 @@ try {
   await gone();
   const lost = cardOf();
   const found = await runsOf(lost);
-  check("a retry opens the run it made, not a second one", posts === 1 && found.length === 1 && found[0].runtime === "codex" && (await cards()).length === 4);
+  check("a retry opens the run it made, not a second one", posts === 1 && found.length === 1 && found[0].runtime === "codex" && (await cards()).length === had + 2);
   check("with the report delivered once", await until(() => turns().filter((turn) => turn.endsWith("\n\nLost once")).length === 1));
   await open();
   await text.fill("Lost at once");

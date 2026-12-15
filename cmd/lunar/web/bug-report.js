@@ -7,6 +7,9 @@ import { isBlank, keepShown, select } from "./launch-model.js";
 import { createMenu } from "./menu.js";
 
 const DATA_FOLDER = -1; // board.DataFolder
+// The bytes Lunar leaves for a launch request without its prompt: maxRequestBytes,
+// in launchFits of bugreport.go.
+const LAUNCH_FIELDS = 4096;
 const ERRORS = {
   ...LAUNCH_ERRORS,
   invalid: "That report can’t be sent. Remove any control characters and try again.",
@@ -16,9 +19,12 @@ const ERRORS = {
 };
 const NOT_CREATED = "Couldn’t create a card for the report. Try again.";
 const FAILED = "The agent couldn’t start. The report is saved on its card, in Unassigned. Try again, or with another model.";
+const LONG_MODEL = "This model’s ID is too long to start an agent with. Choose another model.";
 const UNCONFIRMED = "Couldn’t confirm the launch. Send again to retry; it won’t start twice.";
 
 const same = (a, b) => ["runtime", "model", "effort"].every((k) => a[k] === b[k]);
+const launchBody = (key, selection, prompt) => ({ key, folderId: DATA_FOLDER, ...selection, prompt });
+const fits = (body) => new TextEncoder().encode(JSON.stringify(body)).length <= LAUNCH_FIELDS;
 
 // Opens the dialog, made by `openDialog`. `runtimes` is the source Settings reads
 // and `settings` that of the permission mode. `onStarted(card, run)` shows the
@@ -185,6 +191,9 @@ export function openBugReport({ runtimes, settings, openDialog, onStarted, onClo
       // reach Lunar, for the selection it was sent with.
       if (earlier || !same(attempt, selection)) attempt = null;
     }
+    // Lunar would refuse the launch, by then with a card made for it.
+    const key = attempt?.key ?? crypto.randomUUID();
+    if (!fits(launchBody(key, selection, ""))) return { message: LONG_MODEL };
     const changed = await stale(selection);
     if (changed) return { message: changed };
     try {
@@ -194,11 +203,11 @@ export function openBugReport({ runtimes, settings, openDialog, onStarted, onClo
       return { message: ERRORS[failure.code] ?? NOT_CREATED };
     }
     const { card, prompt } = report;
-    attempt ??= { key: crypto.randomUUID(), ...selection };
+    attempt ??= { key, ...selection };
 
     let run, failure;
     try {
-      run = await launchRun(card.id, { key: attempt.key, folderId: DATA_FOLDER, ...selection, prompt });
+      run = await launchRun(card.id, launchBody(attempt.key, selection, prompt));
     } catch (thrown) {
       console.error(thrown);
       failure = thrown;
