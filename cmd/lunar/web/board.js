@@ -1196,7 +1196,7 @@ showVersion().catch(console.warn);
 document.getElementById("report-bug").addEventListener("click", reportBug);
 startSettings().catch(console.error);
 initLauncher({ folders: liveFolders });
-initConversations({ details: showCard, launch: launchCard, onRuns: notifications.observe });
+initConversations({ details: showCard, launch: launchCard, onRuns: notifications.observe, notice: announce });
 // After the conversations' own listener, so the view under the details is right.
 window.addEventListener("popstate", () => {
   moves++;

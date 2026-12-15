@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/runtimes"
 )
@@ -52,7 +53,7 @@ func testHandler(t *testing.T) (http.Handler, *board.Store) {
 	t.Cleanup(func() { store.Close() })
 	handler, err := newHandler(store, func(context.Context) runtimes.Snapshot {
 		return runtimes.Detect(context.Background(), runtimes.Options{Path: t.TempDir()})
-	}, newOnboarding(runtimes.Options{Path: t.TempDir()}), runtimes.Options{Path: t.TempDir()}, testRuns(t), folderpick.New(), nil, func(string) {}, nil)
+	}, newOnboarding(runtimes.Options{Path: t.TempDir()}), runtimes.Options{Path: t.TempDir()}, testRuns(t), folderpick.New(), fileopen.New(), nil, func(string) {}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

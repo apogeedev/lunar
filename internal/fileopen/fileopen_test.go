@@ -1,0 +1,196 @@
+package fileopen
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+// tree makes files under a new directory, whose path has no symlinks. A name
+// ending in a slash is a directory.
+func tree(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasSuffix(name, "/") {
+			err = os.MkdirAll(path, 0o755)
+		} else {
+			err = os.WriteFile(path, []byte(content), 0o755)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// open returns the arguments that opening target would give `open`.
+func open(t *testing.T, target string, roots ...string) ([]string, error) {
+	t.Helper()
+	var got []string
+	o := Opener{OS: "darwin", Run: func(ctx context.Context, args ...string) error {
+		if _, bounded := ctx.Deadline(); !bounded {
+			t.Error("open runs without a time limit")
+		}
+		if got != nil {
+			t.Error("open runs twice")
+		}
+		got = args
+		return nil
+	}}
+	err := o.Open(context.Background(), target, roots)
+	return got, err
+}
+
+func TestAllowedFolders(t *testing.T) {
+	dir := tree(t, map[string]string{
+		"project/a.md": "", "project/..notes.md": "", "project-old/a.md": "", "outside.md": "", "other/b.md": "",
+	})
+	project := filepath.Join(dir, "project")
+	for link, to := range map[string]string{
+		"project/out.md": "outside.md", "project/up": ".", "project/in.md": "project/a.md", "alias": "project",
+	} {
+		if err := os.Symlink(filepath.Join(dir, to), filepath.Join(dir, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		target, want string // want is empty for a refusal
+	}{
+		{"/project/a.md", "project/a.md"},
+		{"/project/..notes.md", "project/..notes.md"},
+		{"/project/in.md", "project/a.md"},
+		{"/alias/a.md", "project/a.md"},
+		{"/other/b.md", "other/b.md"},
+		{"/project/../outside.md", ""},
+		{"/project/%2e%2e/outside.md", ""},
+		{"/project/out.md", ""},
+		{"/project/out.md:3", ""},
+		{"/project/up/outside.md", ""},
+		{"/project-old/a.md", ""},
+		{"/outside.md", ""},
+		{"", ""},
+	} {
+		// The second root is given by a symlink, the others hold nothing.
+		got, err := open(t, dir+tc.target, filepath.Join(dir, "gone"), "", ".", filepath.Join(dir, "alias"), filepath.Join(dir, "other"))
+		if tc.want == "" {
+			if !errors.Is(err, ErrNotAllowed) || got != nil {
+				t.Errorf("%s: ran %q, %v", tc.target, got, err)
+			}
+		} else if err != nil || !slices.Equal(got, []string{filepath.Join(dir, tc.want)}) {
+			t.Errorf("%s: ran %q, %v", tc.target, got, err)
+		}
+	}
+	if got, err := open(t, filepath.Join(project, "a.md")); !errors.Is(err, ErrNotAllowed) || got != nil {
+		t.Errorf("no folders: ran %q, %v", got, err)
+	}
+}
+
+func TestReadingsOfATarget(t *testing.T) {
+	dir := tree(t, map[string]string{
+		"a.md": "", "b.md": "", "b.md:12": "", "my file.md": "", "c d.md": "", "c%20d.md": "", "100%.md": "", "e.md#L1": "",
+	})
+	for target, want := range map[string]string{
+		"a.md": "a.md", "a.md:12": "a.md", "a.md:12:3": "a.md", "a.md#L12": "a.md", "a.md#L12C3": "a.md",
+		"b.md:12": "b.md:12", "b.md:13": "b.md", "b.md%3A12": "b.md:12", // as written before without a line
+		"my file.md": "my file.md", "my%20file.md": "my file.md", "my%20file.md:12": "my file.md",
+		"c%20d.md": "c%20d.md", "c%20d.md:4": "c%20d.md", // as written before decoded
+		"100%.md": "100%.md", "100%.md:2": "100%.md",
+		"e.md%23L1": "e.md#L1",
+	} {
+		got, err := open(t, filepath.Join(dir, target), dir)
+		if err != nil || len(got) == 0 || got[len(got)-1] != filepath.Join(dir, want) {
+			t.Errorf("%s: ran %q, %v", target, got, err)
+		}
+	}
+	for _, target := range []string{"missing.md", "missing.md:12", "a.md:x", "a.md:1:2:3", "a.md#12", "a.md/b.md", "a.md%00"} {
+		if got, err := open(t, filepath.Join(dir, target), dir); !errors.Is(err, ErrNotFound) || got != nil {
+			t.Errorf("%s: ran %q, %v", target, got, err)
+		}
+	}
+	for _, target := range []string{"", "a.md", "./a.md", "/" + dir + "/a.md", "file://" + dir + "/a.md", dir + "/a.md\x00", dir + "/\xff"} {
+		if got, err := open(t, target, dir); !errors.Is(err, ErrInvalid) || got != nil {
+			t.Errorf("%q: ran %q, %v", target, got, err)
+		}
+	}
+}
+
+func TestHowFilesOpen(t *testing.T) {
+	late := strings.Repeat("x", sniffSize)
+	dir := tree(t, map[string]string{
+		"a.md": "", "a.PDF": "%PDF\x00", "a.jpeg": "\x00", "folder.md/": "",
+		"a.go": "package a", "run.sh": "#!/bin/sh", "run.command": "#!/bin/sh", "a.html": "<p>", "a.svg": "<svg>", "Makefile": "", "late.bin": late + "\x00",
+		"tool": "\xcf\xfa\x00", "early.txt.bin": late[1:] + "\x00", "App.app/Contents/Info.plist": "",
+	})
+	if err := os.Symlink(filepath.Join(dir, "run.command"), filepath.Join(dir, "notes.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for how, names := range map[string][]string{
+		"":   {"a.md", "a.PDF", "a.jpeg"},
+		"-t": {"a.go", "run.sh", "run.command", "a.html", "a.svg", "Makefile", "late.bin"},
+		"-R": {"tool", "early.txt.bin", "App.app", "folder.md", "pipe", ""},
+	} {
+		for _, name := range names {
+			path := filepath.Join(dir, name)
+			want := []string{how, path}
+			if how == "" {
+				want = want[1:]
+			}
+			if got, err := open(t, path, dir); err != nil || !slices.Equal(got, want) {
+				t.Errorf("%q: ran %q, %v; want %q", name, got, err, want)
+			}
+		}
+	}
+	// The file itself decides, not the name of a link to it.
+	if got, err := open(t, filepath.Join(dir, "notes.md"), dir); err != nil || !slices.Equal(got, []string{"-t", filepath.Join(dir, "run.command")}) {
+		t.Errorf("link to a script: ran %q, %v", got, err)
+	}
+}
+
+func TestOtherSystemsRunNothing(t *testing.T) {
+	dir := tree(t, map[string]string{"a.md": ""})
+	o := Opener{OS: "linux", Run: func(context.Context, ...string) error {
+		t.Error("ran open")
+		return nil
+	}}
+	if err := o.Open(context.Background(), filepath.Join(dir, "a.md"), []string{dir}); !errors.Is(err, ErrUnsupported) {
+		t.Errorf("linux: %v", err)
+	}
+}
+
+func TestRun(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	if err := run(context.Background(), "/a"); !errors.Is(err, ErrUnsupported) {
+		t.Errorf("no open: %v", err)
+	}
+	record := filepath.Join(t.TempDir(), "args")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + record + "'\n[ \"$1\" = -t ] || { echo 'no app' >&2; exit 1; }\n"
+	if err := os.WriteFile(filepath.Join(bin, "open"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(context.Background(), "-t", "/a b;$(c)"); err != nil {
+		t.Error(err)
+	}
+	if got, err := os.ReadFile(record); err != nil || string(got) != "-t\n/a b;$(c)\n" {
+		t.Errorf("arguments %q, %v", got, err)
+	}
+	if err := run(context.Background(), "/a"); err == nil || !strings.Contains(err.Error(), "no app") {
+		t.Errorf("failure: %v", err)
+	}
+}

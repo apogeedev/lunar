@@ -365,9 +365,14 @@ export function safeHref(url) {
   return /^(https?:\/\/|mailto:)[^\s]+$/i.test(url) ? url : null;
 }
 
-const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|(!?)\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*<?([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)>?(?:\s+"[^"]*")?\s*\)|\*\*([\s\S]+?)\*\*|(?<![\w*])\*([^\s*](?:[^*]*[^\s*])?)\*(?![\w*])|\bhttps?:\/\/[^\s<>()\[\]"'`]*[^\s<>()\[\]"'`.,;:!?*]/g;
+const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|(!?)\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*(?:<(\/(?!\/)[^<>\n]*)>|<?([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)>?)(?:\s+"[^"]*")?\s*\)|\*\*([\s\S]+?)\*\*|(?<![\w*])\*([^\s*](?:[^*]*[^\s*])?)\*(?![\w*])|\bhttps?:\/\/[^\s<>()\[\]"'`]*[^\s<>()\[\]"'`.,;:!?*]/g;
 
-// Inline nodes: plain strings and { type, ... }.
+// The label of a button, which can hold no link of its own.
+const unlinked = (nodes) => nodes.flatMap((node) => !node.children ? node
+  : node.href || node.target ? unlinked(node.children) : { ...node, children: unlinked(node.children) });
+
+// Inline nodes: plain strings and { type, ... }. A link to an absolute local path
+// is a file, with its target as written; the server decides what it opens.
 export function inline(text) {
   const out = [];
   let end = 0;
@@ -375,12 +380,14 @@ export function inline(text) {
     if (m.index > end) out.push(text.slice(end, m.index));
     end = m.index + m[0].length;
     if (m[1]) out.push({ type: "code", text: m[2] });
-    else if (m[5] !== undefined) {
+    else if (m[4] !== undefined) {
+      const target = m[5] ?? m[6]; // in angle brackets, where a path may have spaces, or not
       if (m[3]) out.push(`[image: ${m[4] || "no description"}]`);
-      else if (safeHref(m[5])) out.push({ type: "link", href: m[5], children: inline(m[4]) });
+      else if (safeHref(target)) out.push({ type: "link", href: target, children: inline(m[4]) });
+      else if (/^\/(?!\/)/.test(target) && m[4].trim()) out.push({ type: "file", target, children: unlinked(inline(m[4])) });
       else out.push(m[0]);
-    } else if (m[6] !== undefined) out.push({ type: "strong", children: inline(m[6]) });
-    else if (m[7] !== undefined) out.push({ type: "em", children: inline(m[7]) });
+    } else if (m[7] !== undefined) out.push({ type: "strong", children: inline(m[7]) });
+    else if (m[8] !== undefined) out.push({ type: "em", children: inline(m[8]) });
     else out.push({ type: "link", href: m[0], children: [m[0]] });
   }
   if (end < text.length) out.push(text.slice(end));

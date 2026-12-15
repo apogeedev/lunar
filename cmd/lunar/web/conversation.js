@@ -1,7 +1,7 @@
 // The live agents of the rail, their state on board cards, and the conversation
 // that replaces the board. The same reader shows a live run and an ended one.
 // All recorded text goes through textContent.
-import { decideTrust, loadCard, loadCardRun, loadEvents, loadInteraction, loadLatestRun, loadRuns } from "./adapter.js";
+import { decideTrust, loadCard, loadCardRun, loadEvents, loadInteraction, loadLatestRun, loadRuns, openFile } from "./adapter.js";
 import { composer } from "./composer.js";
 import { HEADINGS, confirmedAnswers, recapChoices, resolvedHeading, unconfirmed } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
@@ -64,7 +64,7 @@ let liveKnown = false;
 let observing = true; // false while the live runs cannot be read
 const titles = new Map(); // card id -> title
 const railItems = new Map(); // run id -> node
-let rail, railList, railCount, showDetails, startAgain, observed;
+let rail, railList, railCount, showDetails, startAgain, observed, announce;
 
 export const liveRun = (card) => live.find((run) => run.cardId === card);
 
@@ -306,8 +306,10 @@ function route(run) {
   return true;
 }
 
-// `onRuns` is given the live runs after each read of them.
-export function initConversations({ details, launch, onRuns }) {
+// `onRuns` is given the live runs after each read of them, and `notice` shows a
+// message, as a failure if its second argument is true.
+export function initConversations({ details, launch, onRuns, notice }) {
+  announce = notice;
   observed = onRuns;
   showDetails = details;
   startAgain = launch;
@@ -333,37 +335,61 @@ export function initConversations({ details, launch, onRuns }) {
 
 // --- Rendering content ---
 
-function inlineNodes(nodes) {
+const OPEN_ERRORS = {
+  invalid: "That link isn’t a valid file path.",
+  file_not_allowed: "Lunar only opens files in the conversation’s own folder and in folders added to Lunar.",
+  file_not_found: "That file doesn’t exist.",
+  open_unsupported: "Opening files is not supported on this system.",
+};
+
+async function openLinked(target, run) {
+  // Cleared so that a repeated message is announced again.
+  announce("");
+  try {
+    await openFile(target, run);
+  } catch (error) {
+    console.warn(error);
+    announce(OPEN_ERRORS[error.code] ?? "Couldn’t open that file. Try again.", true);
+  }
+}
+
+function inlineNodes(nodes, run) {
   return nodes.map((node) => {
     if (typeof node === "string") return node;
     if (node.type === "code") return el("code", {}, node.text);
     if (node.type === "link") {
-      return el("a", { href: node.href, target: "_blank", rel: "noopener noreferrer" }, ...inlineNodes(node.children));
+      return el("a", { href: node.href, target: "_blank", rel: "noopener noreferrer" }, ...inlineNodes(node.children, run));
     }
-    return el(node.type, {}, ...inlineNodes(node.children));
+    if (node.type === "file") {
+      const button = el("button", { type: "button", class: "file-link", title: node.target }, ...inlineNodes(node.children, run));
+      button.addEventListener("click", () => openLinked(node.target, run));
+      return button;
+    }
+    return el(node.type, {}, ...inlineNodes(node.children, run));
   });
 }
 
-function blockNodes(nodes) {
+function blockNodes(nodes, run) {
   return nodes.map((node) => {
     switch (node.type) {
       case "pre": return code(node.text);
-      case "heading": return el(`h${Math.min(node.level + 2, 6)}`, {}, ...inlineNodes(node.children));
-      case "quote": return el("blockquote", {}, ...blockNodes(node.blocks));
+      case "heading": return el(`h${Math.min(node.level + 2, 6)}`, {}, ...inlineNodes(node.children, run));
+      case "quote": return el("blockquote", {}, ...blockNodes(node.blocks, run));
       case "list": {
-        const list = el(node.ordered ? "ol" : "ul", {}, ...node.items.map((item) => el("li", {}, ...blockNodes(item))));
+        const list = el(node.ordered ? "ol" : "ul", {}, ...node.items.map((item) => el("li", {}, ...blockNodes(item, run))));
         if (node.start !== 1) list.start = node.start;
         return list;
       }
       case "table": return el("div", { class: "table" }, el("table", {},
-        el("thead", {}, el("tr", {}, ...node.head.map((cell) => el("th", {}, ...inlineNodes(cell))))),
-        el("tbody", {}, ...node.rows.map((row) => el("tr", {}, ...row.map((cell) => el("td", {}, ...inlineNodes(cell))))))));
-      default: return el("p", {}, ...inlineNodes(node.children));
+        el("thead", {}, el("tr", {}, ...node.head.map((cell) => el("th", {}, ...inlineNodes(cell, run))))),
+        el("tbody", {}, ...node.rows.map((row) => el("tr", {}, ...row.map((cell) => el("td", {}, ...inlineNodes(cell, run))))))));
+      default: return el("p", {}, ...inlineNodes(node.children, run));
     }
   });
 }
 
-export const rich = (text) => el("div", { class: "markdown" }, ...blockNodes(markdown(text)));
+// `run` is the ID of the run the text is from, if any: its files may be opened.
+export const rich = (text, run) => el("div", { class: "markdown" }, ...blockNodes(markdown(text), run));
 const code = (text) => el("pre", { tabindex: "0" }, el("code", {}, text));
 const diff = (lines) => el("pre", { class: "diff", tabindex: "0" },
   ...lines.map((line) => el("span", { class: line.kind }, `${line.text}\n`)));
@@ -483,12 +509,12 @@ function answerRecap(questions, answers) {
 const planStatus = { approved: "Plan approved", declined: "Plan declined" };
 
 // The read-only record of a request: what was asked and what was confirmed.
-function requestBody({ request, resolved }, runtime, ended) {
+function requestBody({ request, resolved }, { id, runtime }, ended) {
   const out = [el("h3", {}, resolved ? resolvedHeading(runtime, request, resolved) : HEADINGS[request.type] ?? HEADINGS.selection)];
   const { offered, given } = recapChoices(runtime, request, resolved);
   if (request.title) out.push(el("p", {}, request.title));
   if (request.command) out.push(code(String(request.command)));
-  if (request.plan) out.push(rich(request.plan));
+  if (request.plan) out.push(rich(request.plan, id));
   else if (request.type === "plan") out.push(el("p", {}, "The plan text is unavailable."));
   if (request.questions) out.push(...answerRecap(request.questions, resolved && confirmedAnswers(runtime, request, resolved)));
   else if (given) out.push(el("button", { type: "button", class: "given", disabled: "" }, given));
@@ -508,17 +534,17 @@ function requestBody({ request, resolved }, runtime, ended) {
   return out;
 }
 
-function itemBody(item, runtime, ended) {
+function itemBody(item, run, ended) {
   switch (item.type) {
     case "message": return [
-      el("p", { class: "who visually-hidden" }, item.role === "user" ? "You" : RUNTIMES[runtime] ?? runtime),
+      el("p", { class: "who visually-hidden" }, item.role === "user" ? "You" : RUNTIMES[run.runtime] ?? run.runtime),
       // What the user typed is shown as typed, without the instructions Lunar adds
       // to a bug report; the agent writes Markdown.
       ...item.parts.map((part) => part.type === "image" ? placeholder()
-        : item.role === "user" ? el("p", { class: "typed" }, withoutInstructions(part.text)) : rich(part.text)),
+        : item.role === "user" ? el("p", { class: "typed" }, withoutInstructions(part.text)) : rich(part.text, run.id)),
     ];
-    case "plan": return [el("h3", {}, planStatus[item.status] ?? "Plan"), rich(item.text ?? "Plan text is unavailable.")];
-    case "request": return requestBody(item, runtime, ended);
+    case "plan": return [el("h3", {}, planStatus[item.status] ?? "Plan"), rich(item.text ?? "Plan text is unavailable.", run.id)];
+    case "request": return requestBody(item, run, ended);
     default: return [el("p", {}, item.text)];
   }
 }
@@ -540,7 +566,7 @@ function holdFocus(list, nodes) {
   const group = owner ? null : focused.closest(".cluster");
   const key = owner?.dataset.key ?? owner?.dataset.tool ?? group?.toolKeys[0];
   const alike = (within) => [...within.querySelectorAll(focused.tagName)]
-    .filter((node) => node.getAttribute("href") === focused.getAttribute("href"));
+    .filter((node) => ["href", "title"].every((name) => node.getAttribute(name) === focused.getAttribute(name)));
   const nth = owner ? alike(owner).indexOf(focused) : -1;
   return () => {
     if (focused === document.activeElement) return;
@@ -612,7 +638,7 @@ function segment({ run, through }, label, place) {
     arrange(list, shown.map((block) => {
       if (block.type === "cluster") return block.tools.length > 1 ? group(block.tools) : toolRow(block.tools[0]);
       // Nothing here is waiting for anyone.
-      const node = keep(block, () => el("article", { class: itemClass(block).replace(" pending", ""), "data-anchor": "" }, ...itemBody(block, run.runtime, true)));
+      const node = keep(block, () => el("article", { class: itemClass(block).replace(" pending", ""), "data-anchor": "" }, ...itemBody(block, run, true)));
       node.dataset.key = block.key;
       return node;
     }));
@@ -1017,7 +1043,7 @@ function conversation(card, pinned, run) {
       id,
       text,
       node: el("article", { class: "message user", "data-anchor": "", "data-sent": id },
-        ...itemBody({ type: "message", role: "user", parts: [{ type: "text", text }] })),
+        ...itemBody({ type: "message", role: "user", parts: [{ type: "text", text }] }, current.run)),
     });
     keepingPlace(() => {
       lay();
@@ -1041,7 +1067,7 @@ function conversation(card, pinned, run) {
         if (entry.signature !== signature) {
           entry.signature = signature;
           entry.node.className = itemClass(block);
-          entry.node.replaceChildren(...itemBody(block, current.run.runtime, current.ended));
+          entry.node.replaceChildren(...itemBody(block, current.run, current.ended));
         }
         return entry.node;
       };

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/runs"
@@ -93,7 +94,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	picker := folderpick.New()
 	defer picker.Close()
 	handler, err := newHandler(store, noticeCodex(appDetect(runtimes.Options{}), summarizer.Recheck), flows, runtimes.Options{},
-		agents, picker, control, summarizer.Opened, titles)
+		agents, picker, fileopen.New(), control, summarizer.Opened, titles)
 	if err != nil {
 		listener.Close()
 		return err

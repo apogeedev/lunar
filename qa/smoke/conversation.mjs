@@ -1,7 +1,7 @@
 // Live sidebar, transcript and read-only view: bin/lunar, a temporary data root,
 // real tmux sessions seeded with scripted events, and a real browser.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,10 +19,19 @@ execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: root });
 const seed = (command, id, events) => execFileSync(seedBin, [data, command, id], { input: events && JSON.stringify(events), encoding: "utf8", timeout: 30000, killSignal: "SIGKILL" }).trim(); // bounded, as teardown calls it too
 const say = (id, text, role = "assistant") => ["message", { id, role, text }];
 
+// Stands in for macOS `open`: records its arguments and opens nothing.
+const bin = join(data, "bin");
+const openedLog = join(data, "opened");
+mkdirSync(bin);
+writeFileSync(join(bin, "open"), `#!/bin/sh\nprintf '%s\\n' "$@" >> '${openedLog}'\n`);
+chmodSync(join(bin, "open"), 0o755);
+const openArgs = () => existsSync(openedLog) ? readFileSync(openedLog, "utf8").split("\n").slice(0, -1) : [];
+const outside = realpathSync(mkdtempSync(join(tmpdir(), "lunar-outside-")));
+
 let server, browser;
 const started = [];
 try {
-  const env = { PATH: process.env.PATH, HOME: data };
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: data };
   server = await startLunar(data, env);
   const api = async (path, body) => (await fetch(server.url + path, body && { method: "POST", body: JSON.stringify(body) })).json();
   const project = (await api("/api/projects", { name: "Atlas" })).slug;
@@ -143,6 +152,54 @@ try {
   seed("append", one, [["message", { id: "f", delta: " More text.", partial: true }]]);
   check("the link keeps focus", await shows("More text.") && await focused(link));
   check("and the viewport stays", Math.abs((await reading.evaluate((n) => n.scrollTop)) - held) < 2);
+
+  step("Links to local files");
+  mkdirSync(join(data, "my repo"));
+  writeFileSync(join(data, "my repo", "README.md"), "# Read me\n");
+  writeFileSync(join(data, "run.command"), "#!/bin/sh\n");
+  writeFileSync(join(outside, "secret.md"), "secret\n");
+  const readme = join(data, "my repo", "README.md");
+  const mac = process.platform === "darwin";
+  const toast = page.locator("#toast");
+  const sentOpens = [];
+  page.on("request", (r) => { if (r.url().endsWith("/api/files/open")) sentOpens.push(r.postDataJSON()); });
+  seed("append", one, [["message", { id: "files", partial: true, delta:
+    `Files: [the readme](<${readme}:12>), [the script](${data}/run.command), [the secret](${outside}/secret.md), [nothing](${data}/none.md) and [relative](a.md).` }]]);
+  const file = (name, within = view) => within.getByRole("button", { name, exact: true });
+  await file("the readme").waitFor();
+  check("a file link shows only its label", (await view.locator(".message").filter({ hasText: "Files:" }).textContent()).includes("Files: the readme, the script, the secret, nothing and [relative](a.md)."));
+  check("and its whole target on hover", (await file("the readme").getAttribute("title")) === `${readme}:12`);
+  await file("the readme").focus();
+  seed("append", one, [["message", { id: "files", delta: " Still [writing](/x).", partial: true }]]);
+  check("a focused file link keeps focus while its message streams", await file("writing").waitFor().then(() => focused(file("the readme"))));
+  if (mac) {
+    await page.keyboard.press("Enter");
+    check("Enter opens the file in its default app", await until(() => openArgs().length > 0) && openArgs().join("|") === readme, openArgs().join("|"));
+    await file("the script").click();
+    check("a script opens as text", await until(() => openArgs().length > 1) && openArgs().slice(1).join("|") === `-t|${data}/run.command`, openArgs().join("|"));
+    check("the page names the run, and no folder", JSON.stringify(sentOpens[0]) === JSON.stringify({ target: `${readme}:12`, run: one }), JSON.stringify(sentOpens[0]));
+    await file("the secret").click();
+    check("a file outside the folders is refused", await until(async () => (await toast.textContent()).includes("only opens files in")));
+    await file("nothing").click();
+    check("a missing file has a message of its own", await until(async () => (await toast.textContent()).includes("doesn’t exist")));
+    check("neither opens anything", openArgs().length === 3, openArgs().join("|"));
+  } else {
+    console.log("  skip opening files: macOS only");
+    await page.keyboard.press("Enter");
+    check("a click says that opening is not supported", await until(async () => (await toast.textContent()).includes("not supported")));
+    check("and runs nothing", openArgs().length === 0, openArgs().join("|"));
+  }
+  // A card's text comes from no run; the folder is registered.
+  const linked = (await api("/api/cards", { project, prompt: `Linked card\n\nSee [the readme](<${readme}>).` })).id;
+  const openedBefore = openArgs().length;
+  await page.evaluate(() => { location.hash = ""; });
+  await page.locator(`.card-open[data-id="${linked}"]`).click({ timeout: 15000 });
+  await file("the readme", dialog).click();
+  if (mac) check("a link in a card's description opens too", await until(() => openArgs().length > openedBefore) && openArgs().at(-1) === readme && !("run" in sentOpens.at(-1)), openArgs().join("|"));
+  else check("a link in a card's description says so too", await until(async () => (await dialog.locator(".toast").textContent()).includes("not supported")));
+  await page.keyboard.press("Escape");
+  await rail.filter({ hasText: "First card" }).click();
+  await shows("Files: ");
 
   step("Restart Lunar with tmux alive");
   const addr = new URL(server.url).host;
@@ -600,6 +657,6 @@ try {
     ["its runs end", () => { for (const id of started) try { seed("end", id); } catch (error) { console.log(String(error)); } }],
     ["the data root's tmux server stops", () => stopTmux(data), null],
   ]);
-  rmSync(work, { recursive: true, force: true });
+  for (const dir of [work, outside]) rmSync(dir, { recursive: true, force: true });
 }
 finish();

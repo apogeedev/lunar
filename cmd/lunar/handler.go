@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/onboarding"
@@ -28,7 +29,7 @@ const (
 // board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
 // writes are refused. opened is told which card's history is being read, and titles
 // names the cards of bug reports.
-func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker *folderpick.Picker, control *launch.Controller, opened func(cardID string), titles *titler) (http.Handler, error) {
+func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker *folderpick.Picker, opener *fileopen.Opener, control *launch.Controller, opened func(cardID string), titles *titler) (http.Handler, error) {
 	assets, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		return nil, err
@@ -59,6 +60,7 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	registerBugReports(mux, app, store, control, titles)
 	registerResume(mux, app, agents, control)
 	registerSettings(mux, store, picker)
+	registerFiles(mux, app, store, agents, opener)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Name string `json:"name"`
@@ -257,6 +259,14 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusConflict, "picker_busy"
 	case errors.Is(err, folderpick.ErrUnsupported):
 		status, code = http.StatusNotImplemented, "picker_unsupported"
+	case errors.Is(err, fileopen.ErrInvalid):
+		status, code = http.StatusBadRequest, "invalid"
+	case errors.Is(err, fileopen.ErrNotAllowed):
+		status, code = http.StatusForbidden, "file_not_allowed"
+	case errors.Is(err, fileopen.ErrNotFound):
+		status, code = http.StatusNotFound, "file_not_found"
+	case errors.Is(err, fileopen.ErrUnsupported):
+		status, code = http.StatusNotImplemented, "open_unsupported"
 	default:
 		log.Print("lunar: ", err)
 	}

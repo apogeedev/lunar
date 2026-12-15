@@ -204,6 +204,12 @@ export async function interruptRun(run, request, unlessQueued = false) {
   return (await session(`${runPath(run)}/interrupt`, jsonAs("POST", { request, unlessQueued }))).json();
 }
 
+// Opens the local file a link names, in Lunar's own choice of app. `run` is the
+// run the link is from, if any, whose folder then counts as allowed.
+export async function openFile(target, run) {
+  await session("/api/files/open", jsonAs("POST", { target, run }));
+}
+
 export async function endRun(run) {
   await session(`${runPath(run)}/end`, bounded({ method: "POST" }));
 }

@@ -1,0 +1,112 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/fileopen"
+	"github.com/apogeedev/lunar/internal/runs"
+)
+
+func TestOpenFileAPI(t *testing.T) {
+	ctx := context.Background()
+	store, err := board.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	agents := testRuns(t)
+
+	// A file in a run's folder, in a registered one, in one since removed, and elsewhere.
+	file := map[string]string{}
+	for _, name := range []string{"run", "registered", "gone", "elsewhere"} {
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		file[name] = filepath.Join(dir, "a.md")
+		if err := os.WriteFile(file[name], nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"registered", "gone"} {
+		if _, err := store.AddFolder(ctx, filepath.Dir(file[name])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Its path now leads elsewhere, so the folder is no longer available.
+	if err := os.RemoveAll(filepath.Dir(file["gone"])); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Dir(file["elsewhere"]), filepath.Dir(file["gone"])); err != nil {
+		t.Fatal(err)
+	}
+	// A run that cannot start needs no session.
+	if _, err := agents.Start(ctx, runs.Spec{CardID: "c", Cwd: filepath.Dir(file["run"]), Runtime: "claude"}, "",
+		func(runs.Run) (runs.Command, error) { return runs.Command{}, runs.ErrNoRuntime }); !errors.Is(err, runs.ErrNoRuntime) {
+		t.Skipf("no run to link from: %v", err)
+	}
+	run, err := agents.Latest(ctx, "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var ran [][]string
+	var failure error
+	opener := &fileopen.Opener{OS: "darwin", Run: func(_ context.Context, args ...string) error {
+		ran = append(ran, args)
+		return failure
+	}}
+	mux := http.NewServeMux()
+	registerFiles(mux, "token", store, agents, opener)
+	post := func(token, body string) (int, string) {
+		req := httptest.NewRequest("POST", "http://127.0.0.1/api/files/open", strings.NewReader(body))
+		req.Header.Set(sessionHeader, token)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		var out struct{ Error string }
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out.Error
+	}
+	body := func(target, run string) string {
+		raw, _ := json.Marshal(map[string]string{"target": target, "run": run})
+		return string(raw)
+	}
+	check := func(name, token, body string, status int, code string, opened ...string) {
+		t.Helper()
+		ran = nil
+		gotStatus, gotCode := post(token, body)
+		if gotStatus != status || gotCode != code {
+			t.Errorf("%s: %d %q, want %d %q", name, gotStatus, gotCode, status, code)
+		}
+		if len(opened) == 0 && ran != nil || len(opened) > 0 && (len(ran) != 1 || !slices.Equal(ran[0], opened)) {
+			t.Errorf("%s: ran %q, want %q", name, ran, opened)
+		}
+	}
+
+	check("no token", "", body(file["registered"], ""), http.StatusForbidden, "no_session")
+	check("wrong token", "other", body(file["registered"], ""), http.StatusForbidden, "no_session")
+	check("registered folder", "token", body(file["registered"], ""), http.StatusNoContent, "", file["registered"])
+	check("run folder", "token", body(file["run"]+":12", run.ID), http.StatusNoContent, "", file["run"])
+	check("registered folder from a run", "token", body(file["registered"], run.ID), http.StatusNoContent, "", file["registered"])
+	check("run folder without the run", "token", body(file["run"], ""), http.StatusForbidden, "file_not_allowed")
+	check("elsewhere", "token", body(file["elsewhere"], run.ID), http.StatusForbidden, "file_not_allowed")
+	check("unavailable folder", "token", body(file["gone"], run.ID), http.StatusForbidden, "file_not_allowed")
+	check("unknown run", "token", body(file["registered"], "none"), http.StatusNotFound, "run_not_found")
+	check("missing file", "token", body(file["registered"]+"x", ""), http.StatusNotFound, "file_not_found")
+	check("relative path", "token", body("a.md", run.ID), http.StatusBadRequest, "invalid")
+	check("malformed", "token", "nonsense", http.StatusBadRequest, "invalid")
+	failure = errors.New("no app")
+	check("failing open", "token", body(file["registered"], ""), http.StatusInternalServerError, "internal", file["registered"])
+	opener.OS = "linux"
+	check("other system", "token", body(file["registered"], ""), http.StatusNotImplemented, "open_unsupported")
+}

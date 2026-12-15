@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/runtimes"
 )
@@ -59,7 +60,7 @@ func onboardingHandler(t *testing.T) http.Handler {
 	opts := runtimes.Options{Path: bin, Env: []string{}, Timeout: 3 * time.Second}
 	flows := newOnboarding(opts)
 	t.Cleanup(flows.Close)
-	h, err := newHandler(store, func(ctx context.Context) runtimes.Snapshot { return runtimes.Detect(ctx, opts) }, flows, opts, testRuns(t), folderpick.New(), nil, func(string) {}, nil)
+	h, err := newHandler(store, func(ctx context.Context) runtimes.Snapshot { return runtimes.Detect(ctx, opts) }, flows, opts, testRuns(t), folderpick.New(), fileopen.New(), nil, func(string) {}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +298,7 @@ func TestRuntimesRowPublishesClaudeModels(t *testing.T) {
 	opts := runtimes.Options{Path: bin, Env: []string{}, Timeout: 3 * time.Second}
 	flows := newOnboarding(opts)
 	t.Cleanup(flows.Close)
-	h, err := newHandler(store, appDetect(opts), flows, opts, testRuns(t), folderpick.New(), nil, func(string) {}, nil)
+	h, err := newHandler(store, appDetect(opts), flows, opts, testRuns(t), folderpick.New(), fileopen.New(), nil, func(string) {}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

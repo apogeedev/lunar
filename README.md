@@ -183,6 +183,14 @@ warning shield if the run skips approval prompts (YOLO); the card ID opens the
 card's details. A tool call is one row. Several in a row form a closed group that
 counts those that succeeded and failed, and shows the one running, or else the
 last. Open a call for its diff or output.
+On macOS, clicking a link to a local file in an agent's message or plan, or in a
+card's description or notes, opens the file. The link must have an absolute path,
+as in `[README.md](/path/to/README.md:12)`. Lunar opens only files in the
+conversation's own folder and in the folders registered in Settings; in card
+details, only the latter count. Markdown, plain text, CSV, PDF and image files
+open in their default app, and other text files, scripts included, in your text
+editor. Anything else, such as an app or a folder, is only shown in Finder. A line
+number in the link is not used: the file opens at its start.
 In a live conversation you can send a follow-up, which joins the conversation at
 once, or queue one while the agent is busy: it waits above the message box, and
 Lunar delivers it once the agent is idle, even with the browser closed.

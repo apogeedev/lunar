@@ -1,0 +1,174 @@
+// Package fileopen opens local files that agents link to with macOS `open`.
+// Agents choose the targets, so a file opens only inside the folders the caller
+// allows, and in a way that never runs it.
+package fileopen
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+)
+
+var (
+	ErrInvalid     = errors.New("not an absolute file path")
+	ErrNotAllowed  = errors.New("file is outside the allowed folders")
+	ErrNotFound    = errors.New("file does not exist")
+	ErrUnsupported = errors.New("opening files is not supported on this system")
+)
+
+const (
+	timeout   = 10 * time.Second
+	sniffSize = 8 << 10
+)
+
+// documents are the types whose default app only displays or edits them.
+var documents = map[string]bool{
+	".md": true, ".markdown": true, ".txt": true, ".csv": true, ".pdf": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+}
+
+// lineSuffix is the place in a file that a link may end in.
+var lineSuffix = regexp.MustCompile(`(?::\d+(?::\d+)?|#L\d+(?:C\d+)?)$`)
+
+// Opener opens files on one kind of system.
+type Opener struct {
+	OS  string                                          // as in runtime.GOOS
+	Run func(ctx context.Context, args ...string) error // runs `open` with args
+}
+
+// New returns an Opener for this system that runs the `open` found on PATH.
+func New() *Opener { return &Opener{OS: runtime.GOOS, Run: run} }
+
+func run(ctx context.Context, args ...string) error {
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "open", args...)
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = time.Second
+	err := cmd.Run()
+	if errors.Is(err, exec.ErrNotFound) {
+		return ErrUnsupported
+	}
+	if err != nil {
+		return fmt.Errorf("open: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+// Open opens the file that target, the path of a link, names within one of
+// roots. A line number in target is ignored.
+func (o *Opener) Open(ctx context.Context, target string, roots []string) error {
+	// Elsewhere `open` can be another program.
+	if o.OS != "darwin" {
+		return ErrUnsupported
+	}
+	path, err := resolve(target)
+	if err != nil {
+		return err
+	}
+	if !within(path, roots) {
+		return ErrNotAllowed
+	}
+	how, err := flags(path)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return o.Run(ctx, append(how, path)...)
+}
+
+// resolve returns the path, free of symlinks, of the first reading of target
+// that exists.
+func resolve(target string) (string, error) {
+	if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") || !valid(target) {
+		return "", ErrInvalid
+	}
+	for _, candidate := range candidates(target) {
+		path, err := filepath.EvalSymlinks(candidate)
+		if err == nil {
+			return path, nil
+		}
+		// A file taken for a directory is ENOTDIR.
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return "", fmt.Errorf("resolve linked file: %w", err)
+		}
+	}
+	return "", ErrNotFound
+}
+
+func valid(path string) bool { return utf8.ValidString(path) && !strings.ContainsRune(path, 0) }
+
+// candidates lists the paths target may mean, in the order to try them: as
+// written, without its line, and then each of these percent-decoded.
+func candidates(target string) []string {
+	out := []string{target}
+	if bare := lineSuffix.ReplaceAllString(target, ""); bare != target {
+		out = append(out, bare)
+	}
+	for _, written := range out {
+		if decoded, err := url.PathUnescape(written); err == nil && decoded != written && valid(decoded) {
+			out = append(out, decoded)
+		}
+	}
+	return out
+}
+
+// within reports whether path, free of symlinks, is in one of roots. A root that
+// cannot be resolved holds nothing.
+func within(path string, roots []string) bool {
+	for _, root := range roots {
+		if !filepath.IsAbs(root) {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		if rel, err := filepath.Rel(resolved, path); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// flags returns the options with which `open` shows path without running it:
+// none for the default app, -t for the text editor, -R to select it in Finder.
+func flags(path string) ([]string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("check linked file: %w", err)
+	}
+	// Checked before reading, which would block on a named pipe.
+	if !info.Mode().IsRegular() {
+		return []string{"-R"}, nil
+	}
+	if documents[strings.ToLower(filepath.Ext(path))] {
+		return nil, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read linked file: %w", err)
+	}
+	defer file.Close()
+	head, err := io.ReadAll(io.LimitReader(file, sniffSize))
+	if err != nil {
+		return nil, fmt.Errorf("read linked file: %w", err)
+	}
+	if bytes.IndexByte(head, 0) >= 0 {
+		return []string{"-R"}, nil
+	}
+	return []string{"-t"}, nil
+}
