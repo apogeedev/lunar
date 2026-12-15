@@ -151,6 +151,8 @@ follows a change, and checks that the board stays and only the read is repeated.
 `refresh.mjs` changes cards in the temporary data
 root with the `bdd` CLI (needed on PATH) while the page is open, and checks that
 the board follows within its 5 second interval and keeps what the user is doing.
+It also checks that dropping a card, whether or not the move succeeds, focuses
+the card without scrolling the board.
 
 `collapse.mjs` collapses a project lane with the
 keyboard and checks focus order, layout, counts, and that redraws keep the lane

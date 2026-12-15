@@ -389,6 +389,7 @@ async function launchCard(id, opener = clickSequence()) {
 }
 
 // Renders the board after a successful move, focusing and announcing the card.
+// The board stays where it is scrolled, even if the card is now out of view.
 async function showMoved(id, project, column) {
   try {
     await refreshBoard();
@@ -396,7 +397,7 @@ async function showMoved(id, project, column) {
     console.error(error);
     return showLoadError();
   }
-  focusCard(id);
+  focusCard(id, { preventScroll: true });
   const lane = current.lanes.find((l) => l.slug === project);
   const stage = current.columns.find((c) => c.key === column);
   // The board shows the move, so only a screen reader needs to be told.
@@ -425,7 +426,7 @@ async function dropCard({ id, project, column }, to) {
       console.error(reload);
     }
     showNotice(project, MOVE_FAILED);
-    focusCard(id);
+    focusCard(id, { preventScroll: true });
     return;
   } finally {
     moving = false;

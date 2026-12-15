@@ -244,6 +244,61 @@ try {
   await api("/api/projects/beacon", undefined, "DELETE");
   await beacon.waitFor({ state: "detached", timeout: WITHIN });
   check("focus moves to +", await focused(page.getByRole("button", { name: "Add project" })));
+  step("A move leaves the board where it is scrolled");
+  const board = page.locator("#board");
+  for (let i = 1; i <= 12; i++) bdd("update", await make(`Filler ${i}`), "--status", "in_progress");
+  // Cells list the oldest card first, so a moved one lands below the fillers.
+  const moved = await make("Moved out of view");
+  const refused = await make("Refused out of view");
+  await page.reload();
+  await card(refused).waitFor();
+  const offScreen = (id) => card(id).evaluate((n) => {
+    const box = n.getBoundingClientRect(), view = document.getElementById("board").getBoundingClientRect();
+    return box.bottom <= view.top || box.top >= view.bottom;
+  });
+  // Drops a card on the visible part of In progress, with the board scrolled to
+  // `top` while the card is held. Returns the scroll position at the drop.
+  const dropAt = async (id, top) => {
+    await drag(id, "In progress");
+    await board.evaluate((n, y) => n.scrollTo(40, y), top);
+    const target = await cell("In progress").boundingBox();
+    const view = await board.boundingBox();
+    const x = target.x + 20, y = view.y + view.height / 2;
+    await page.mouse.move(x, y, { steps: 3 });
+    await page.mouse.move(x + 5, y + 5, { steps: 2 });
+    const position = await scroll();
+    await page.mouse.up();
+    return position;
+  };
+  await board.evaluate((n) => n.scrollTo(40, 0));
+  let held = await dropAt(moved, 30);
+  check("the card moves", await arrives(moved, "In progress", 3000));
+  check("it has focus", await until(() => focused(card(moved)), 2000));
+  check("it is out of view", await offScreen(moved));
+  check("the board has not scrolled", held === "40,30" && (await scroll()) === held, `${held} -> ${await scroll()}`);
+  check("the move is announced", await until(async () => (await page.locator("body").textContent()).includes("Moved to Atlas / In progress."), 2000));
+
+  await board.evaluate((n) => n.scrollTo(40, 0));
+  await page.route(`**/api/cards/${refused}/move`, (route) => route.fulfill({ status: 500, json: { error: "refused" } }), { times: 1 });
+  held = await dropAt(refused, 400);
+  const notice = page.locator('section.lane[aria-label="Atlas"] .notice');
+  check("a failed move is reported", await until(async () => (await notice.textContent()) === "Couldn’t move card. Try again.", 3000));
+  check("the card is back in Draft", (await inColumn(refused, "Draft").count()) === 1);
+  check("it has focus", await until(() => focused(card(refused)), 2000));
+  check("it is out of view", await offScreen(refused));
+  check("the board has not scrolled", held === "40,400" && (await scroll()) === held, `${held} -> ${await scroll()}`);
+
+  step("A new card is still scrolled into view");
+  await board.evaluate((n) => n.scrollTo(0, 0));
+  for (let i = 1; i <= 8; i++) await make(`Draft filler ${i}`);
+  await page.reload();
+  await card(refused).waitFor();
+  await cell("Draft").getByRole("button", { name: "New card" }).click();
+  await page.locator("dialog.new-card textarea").first().fill("Created below the fold");
+  await page.locator("dialog.new-card button[type=submit]").click();
+  const created = page.locator(".card-open:focus");
+  check("the new card has focus", await until(async () => (await created.count()) === 1 && (await created.textContent()).includes("Created below the fold"), 3000));
+  check("the board scrolled to it", !(await offScreen(await created.getAttribute("data-id"))) && (await scroll()) !== "0,0", await scroll());
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await browser?.close();
