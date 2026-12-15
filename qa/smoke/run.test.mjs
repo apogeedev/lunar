@@ -108,7 +108,7 @@ test("SMOKE_EXTRA promotes quick scripts, adds others and drops repeats", () => 
   assert.deepEqual(parseExtra(""), []);
 });
 
-test("bad lists, modes, jobs and empty plans are refused", async () => {
+test("bad lists, modes and empty plans are refused", async () => {
   for (const bad of [",", "composer,", ",composer", "composer,,history", "composer, history", " ", "composer history", "composer.mjs", "../composer", "$(id)", "--quick", "Composer"]) {
     assert.throws(() => plan("routine", bad), /SMOKE_EXTRA must be/, bad);
   }
@@ -118,15 +118,11 @@ test("bad lists, modes, jobs and empty plans are refused", async () => {
   await assert.rejects(runScripts([], { jobs: 1 }), /no smoke scripts selected/);
 });
 
-test("the routine run takes one or two jobs, the full run up to four", () => {
-  for (const bad of ["0", "-1", "", "two", "1.0", "1.5", " 1", "2 ", "+2", "02", "1e0", "Infinity"]) {
-    assert.throws(() => smokeJobs("routine", bad), /SMOKE_JOBS must be 1 or 2 for the routine run/, bad);
-    assert.throws(() => smokeJobs("full", bad), /SMOKE_JOBS must be 1, 2, 3 or 4 for the full run/, bad);
+test("one or two jobs are accepted, and nothing else", () => {
+  for (const bad of ["0", "3", "4", "5", "-1", "", "two", "1.0", "1.5", " 1", "2 ", "+2", "02", "1e0", "Infinity"]) {
+    assert.throws(() => smokeJobs(bad), /SMOKE_JOBS must be 1 or 2/, bad);
   }
-  for (const bad of ["3", "4"]) assert.throws(() => smokeJobs("routine", bad), /must be 1 or 2/, bad);
-  for (const bad of ["5", "17"]) assert.throws(() => smokeJobs("full", bad), /must be 1, 2, 3 or 4/, bad);
-  assert.deepEqual(["1", "2"].map((n) => smokeJobs("routine", n)), [1, 2]);
-  assert.deepEqual(["1", "2", "3", "4"].map((n) => smokeJobs("full", n)), [1, 2, 3, 4]);
+  assert.deepEqual([smokeJobs("1"), smokeJobs("2")], [1, 2]);
 });
 
 test("dispatch order: the full run's own, longest first otherwise, and the plan is left as it is", () => {
@@ -160,7 +156,8 @@ test("refused input starts nothing and exits nonzero", async (t) => {
     [["--routine"], { SMOKE_EXTRA: "composer,$(touch pwned)" }],
     [["--routine"], { SMOKE_JOBS: "3" }],
     [["--routine"], { SMOKE_JOBS: "4", SMOKE_EXTRA: "composer" }],
-    [[], { SMOKE_JOBS: "5" }],
+    [[], { SMOKE_JOBS: "3" }],
+    [[], { SMOKE_JOBS: "4" }],
     [[], { SMOKE_JOBS: "0" }],
     [[], { SMOKE_EXTRA: "composer" }],
     [["--quick"], {}],
@@ -202,7 +199,7 @@ test("with SMOKE_JOBS=1 the full run starts scripts in dispatch order, one at a 
   assert.ok(out.includes(`(full mode, ${everything.length}/${everything.length} scripts ran; selected ${everything.length} full, 0 quick)`), out);
 });
 
-for (const jobs of [undefined, 2, 3, 4]) {
+for (const jobs of [undefined, 2]) {
   test(`the full run with SMOKE_JOBS ${jobs ?? "unset"} runs everything once and reports in registry order`, async (t) => {
     // The first to start ends last, and the others end out of order.
     const f = fixture(t, { launcher: { ms: 1500 }, decisions: { ms: 400 }, composer: { ms: 300 }, refresh: { ms: 350 }, conversation: { ms: 200 } });
@@ -226,7 +223,7 @@ test("new registry entries join the full run once; other files in the directory 
   assert.ok(existsSync(join(f.dir, "helper.mjs")));
 });
 
-for (const jobs of [1, 2, 3, 4]) {
+for (const jobs of [1, 2]) {
   test(`with ${jobs} at once, a failure in the full run starts nothing else and the others finish`, async (t) => {
     const [bad, ...others] = started.slice(0, jobs);
     const f = fixture(t, { [bad]: { ms: 100, end: "process.exit(7);" }, ...Object.fromEntries(others.map((name) => [name, { ms: 1500 }])) });

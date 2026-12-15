@@ -38,17 +38,11 @@ export const fullOrder = [
   "settings", "projects", "resume", "live", "resume-actions", "smoke", "teardown", "folders",
 ];
 
-// How many scripts may run at once, and how many do unless SMOKE_JOBS says.
-const jobLimits = { routine: { most: 2, usual: 2 }, full: { most: 4, usual: 2 } };
-
 const here = fileURLToPath(new URL(".", import.meta.url));
 
-export function smokeJobs(mode, value = process.env.SMOKE_JOBS) {
-  const { most, usual } = jobLimits[mode];
-  if (value === undefined) return usual;
-  const allowed = Array.from({ length: most }, (_, i) => String(i + 1));
-  if (!allowed.includes(value)) {
-    throw new Error(`SMOKE_JOBS must be ${allowed.slice(0, -1).join(", ")} or ${most} for the ${mode} run (got ${JSON.stringify(value)})`);
+export function smokeJobs(value = process.env.SMOKE_JOBS ?? "2") {
+  if (value !== "1" && value !== "2") {
+    throw new Error(`SMOKE_JOBS must be 1 or 2 (got ${JSON.stringify(value)})`);
   }
   return Number(value);
 }
@@ -125,7 +119,7 @@ function runScript({ script, args }, cwd, onFailure) {
 
 // Runs the selected scripts, each in its own process, at most `jobs` at once.
 // After a failure no other script starts, and those running finish their cleanup.
-export async function runScripts(selected, { mode = "full", jobs = smokeJobs(mode), cwd = here } = {}) {
+export async function runScripts(selected, { mode = "full", jobs = smokeJobs(), cwd = here } = {}) {
   if (!selected.length) throw new Error("no smoke scripts selected");
   const started = performance.now();
   const queue = dispatchOrder(selected, mode);
@@ -155,7 +149,7 @@ async function main(args) {
   if (unknown.length) throw new Error(`unknown argument ${unknown.join(" ")}; only --routine is accepted`);
   const mode = args.length ? "routine" : "full";
   const selected = plan(mode, process.env.SMOKE_EXTRA);
-  const jobs = smokeJobs(mode);
+  const jobs = smokeJobs();
   // Some scripts write screenshots without creating the directory. They take a
   // relative one from this directory, where they run.
   if (process.env.SMOKE_SHOTS) mkdirSync(resolve(here, process.env.SMOKE_SHOTS), { recursive: true });

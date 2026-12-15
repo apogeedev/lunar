@@ -70,13 +70,9 @@ first. A script in the `registry` but not in `fullOrder`, such as `bug-report`,
 starts before the first one with a smaller `seconds`, or last if it has no
 `seconds`. The routine run goes by `seconds` alone, longest first.
 
-`SMOKE_JOBS` sets how many run at once. Anything not in this table fails the
-runner before any script starts:
-
-| Target | `SMOKE_JOBS` | Default |
-| --- | --- | --- |
-| `make smoke`, with or without `SMOKE_EXTRA` | `1` or `2` | `2` |
-| `make smoke-full` | `1`, `2`, `3` or `4` | `2` |
+`SMOKE_JOBS` sets how many run at once, in the routine and the full run alike:
+`1` or `2`, by default `2`. Any other value fails the runner before a script
+starts; [below](#why-the-full-run-keeps-two-jobs) is why it stops at two.
 
 To tell a defect from contention, run the failing script alone, or serially:
 
@@ -84,9 +80,6 @@ To tell a defect from contention, run the failing script alone, or serially:
 SMOKE_JOBS=1 make smoke
 SMOKE_JOBS=1 make smoke-full
 ```
-
-`3` and `4` are for measurements, not for verifying a change: see
-[below](#why-the-full-run-keeps-two-jobs).
 
 After the scripts finish, the runner prints for each script that ran, in registry
 order whatever order they started or ended in, a `PASS` or `FAIL` line with
@@ -120,13 +113,14 @@ interleaved. Times are of the whole `make smoke-full`, build included:
 A higher default had to pass three times in a row, and neither did; that decided
 it. With so few complete runs, the times at three and four are no measure of the
 speedup. The checks that failed, in `resume`, `resume-actions` and `launcher`,
-passed in all of these runs with two jobs. Two is not immune, though:
-checks in `resume` and `launcher` have since failed in routine runs while other
-work loaded the machine heavily. No run left a process or data directory behind.
-Several checkouts may run the suite at once, so a faster run that fails now and
-then is no gain. Measure again after those checks have been looked into. The order
-alone does not shorten the run at two jobs: the previous one, nearly the same, had
-a median of 464 s.
+passed in all of these runs with two jobs. Two is not immune, though: checks in
+`resume` and `launcher` have since failed in routine runs while other work loaded
+the machine heavily. No run left a process or data directory behind. Several
+checkouts may run the suite at once, so a faster run that fails now and then is no
+gain, and the runner refuses three and four. To measure them again, once those
+checks have been looked into, raise the limit in `smokeJobs` in a disposable
+checkout. The order alone does not shorten the run at two jobs: the previous one,
+nearly the same, had a median of 464 s.
 
 ## Browser and screenshots
 
