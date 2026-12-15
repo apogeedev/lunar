@@ -2341,17 +2341,19 @@ func TestScriptEarlierTwinBeginsAfterTheKey(t *testing.T) {
 		looks [][]string
 		want  string
 	}{
-		"before Codex took the key":     {frame: scriptFrame(0), looks: [][]string{{command(took - 30)}}},
-		"its own follows":               {frame: scriptFrame(0), looks: [][]string{{command(took - 30)}, {command(took + 30)}}, want: "allowed"},
-		"its own is over in the look":   {frame: scriptFrame(0), looks: [][]string{{command(took - 30), command(took + 30)}}, want: "allowed"},
-		"its own is over first":         {frame: scriptFrame(0), looks: [][]string{{command(took + 30)}, {command(took - 30)}}, want: "allowed"},
-		"its own was over first":        {frame: scriptFrame(0), looks: [][]string{{command(took + 30), command(took - 30)}}, want: "allowed"},
-		"after Codex took the key":      {frame: scriptFrame(0), looks: [][]string{{command(took + 10)}}},
-		"both after":                    {frame: scriptFrame(0), looks: [][]string{{command(took + 10)}, {command(took + 30)}}},
-		"too late for the earlier":      {frame: scriptFrame(0), looks: [][]string{{command(took + startup)}}, want: "allowed"},
-		"asked for after the earlier":   {frame: scriptFrame(0), looks: [][]string{{at(scriptStart+120, took+30, ranCommand("completed", "touch /x"))}}, want: "allowed"},
-		"a patch before":                {frame: edit, looks: [][]string{{patched(took - 30)}}},
-		"a patch before, then its own":  {frame: edit, looks: [][]string{{patched(took - 30)}, {patched(took + 30)}}, want: "allowed"},
+		"before Codex took the key":   {frame: scriptFrame(0), looks: [][]string{{command(took - 30)}}},
+		"its own follows":             {frame: scriptFrame(0), looks: [][]string{{command(took - 30)}, {command(took + 30)}}, want: "allowed"},
+		"its own is over in the look": {frame: scriptFrame(0), looks: [][]string{{command(took - 30), command(took + 30)}}, want: "allowed"},
+		"its own is over first":       {frame: scriptFrame(0), looks: [][]string{{command(took + 30)}, {command(took - 30)}}, want: "allowed"},
+		"its own was over first":      {frame: scriptFrame(0), looks: [][]string{{command(took + 30), command(took - 30)}}, want: "allowed"},
+		"after Codex took the key":    {frame: scriptFrame(0), looks: [][]string{{command(took + 10)}}},
+		"both after":                  {frame: scriptFrame(0), looks: [][]string{{command(took + 10)}, {command(took + 30)}}},
+		"too late for the earlier":    {frame: scriptFrame(0), looks: [][]string{{command(took + startup)}}, want: "allowed"},
+		"asked for after the earlier": {frame: scriptFrame(0), looks: [][]string{{at(scriptStart+120, took+30, ranCommand("completed", "touch /x"))}}, want: "allowed"},
+		"a patch before":              {frame: edit, looks: [][]string{{patched(took - 30)}}},
+		// A patch tells only when it was over, so either may be the earlier one's.
+		"a patch before, then its own":  {frame: edit, looks: [][]string{{patched(took - 30)}, {patched(took + 30)}}},
+		"a patch asked for after it":    {frame: edit, looks: [][]string{{at(scriptStart+120, took+30, ranInScript("completed", `{"/work/repo/a":{"type":"add"}}`))}}, want: "allowed"},
 		"no log":                        {frame: scriptFrame(0), noLog: true, looks: [][]string{{command(took - 30)}}},
 		"no log, its own soon after it": {frame: scriptFrame(0), noLog: true, looks: [][]string{{command(took + 30)}}},
 	} {
@@ -2392,6 +2394,53 @@ func TestScriptEarlierTwinBeginsAfterTheKey(t *testing.T) {
 		var s state
 		if err := json.Unmarshal([]byte(f.cursor), &s); err != nil || len(s.Scripted) != 0 {
 			t.Errorf("%s: kept %+v, %v", name, s.Scripted, err)
+		}
+	}
+}
+
+// A patch does not say when it began, so one that was let through long before
+// the dialog showed can be over after that dialog's answer was taken.
+func TestScriptEarlierPatchIsOverLast(t *testing.T) {
+	idle, edit := composerFrame(placeholder), editFrame("/work/repo/a")
+	patched := func(asked, over int64) string {
+		return at(asked, over, ranInScript("completed", `{"/work/repo/a":{"type":"add"}}`))
+	}
+	for name, c := range map[string]struct {
+		looks [][]string
+		want  string
+	}{
+		"the earlier":               {looks: [][]string{{patched(scriptStart, scriptStart+2100)}}},
+		"the earlier, after a look": {looks: [][]string{nil, {patched(scriptStart, scriptStart+2100)}}},
+		"both":                      {looks: [][]string{{patched(scriptStart, scriptStart+2100)}, {patched(scriptStart, scriptStart+2200)}}},
+		"asked for with the answer": {looks: [][]string{{patched(scriptStart+110, scriptStart+2100)}}},
+		"asked for after it":        {looks: [][]string{{patched(scriptStart+1700, scriptStart+2100)}}, want: "allowed"},
+		"the earlier, then one asked for after it": {looks: [][]string{
+			{patched(scriptStart, scriptStart+2100)}, {patched(scriptStart+1700, scriptStart+2200)}}, want: "allowed"},
+	} {
+		f := follow(t, scriptCall).logs()
+		f.clock = scriptStart + 105
+		f.see(idle)
+		f.tookAt(scriptStart + 110)
+		f.clock = scriptStart + 120
+		f.see(idle)
+		f.clock = scriptStart + 1800
+		req := f.asked(edit)
+		f.clock = scriptStart + 1850 + 4500
+		f.answer(req, edit, "allow")
+		f.tookAt(scriptStart + 1900)
+		f.clock = scriptStart + 3500
+		var got []string
+		for _, lines := range append(c.looks, nil, []string{scriptOutput}, nil) {
+			_, _, resolved := f.see(idle, lines...)
+			got = append(got, resolved...)
+		}
+		want := []string{req.ID + " closed"}
+		if c.want != "" {
+			want = append(want, req.ID+" "+c.want)
+		}
+		// One that is settled at once never closes undecided.
+		if !slices.Equal(got, want) && !(c.want != "" && slices.Equal(got, want[1:])) {
+			t.Errorf("%s: resolved %v, want %v", name, got, want)
 		}
 	}
 }

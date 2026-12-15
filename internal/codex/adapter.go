@@ -424,6 +424,9 @@ func view(r *recorder, sc screen, now int64, seen *launch.Observation) {
 				if d.Logged && s.Log.Count > r.counted && !(r.prior && s.Log.Count == r.counted+1) {
 					d.Unsure = true
 				}
+				if n := len(s.Log.Recent); n > 0 {
+					d.Before = s.Log.Recent[n-1]
+				}
 				for _, at := range s.Log.Recent {
 					if at == 0 {
 						at = now // not told, so as late as can be

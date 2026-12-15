@@ -87,7 +87,8 @@ type item struct {
 	Stderr   string            `json:"stderr"`
 	// asked is when a command or patch was asked for, before any approval, and
 	// began when it was let through or refused, in Unix milliseconds. Both are 0
-	// where the rollout does not tell.
+	// where the rollout does not tell. Of a patch it tells only when that was
+	// over, so began is no more than the latest it can have been.
 	asked, began int64
 }
 
@@ -218,6 +219,9 @@ type shown struct {
 	// Earlier are the answers before this dialog that may have let through a
 	// command which had not begun when it was first seen.
 	Earlier []int64 `json:"earlier,omitempty"`
+	// Before is when the last answer before this dialog was given, or 0 if the
+	// log does not tell. Nth says whether there was one.
+	Before int64 `json:"before,omitempty"`
 	// Unsure means that an answer was logged between reading the screen that
 	// first showed it and reading the log, which may have been its own: After
 	// may then be past it, and the next look takes it for another.
@@ -256,6 +260,9 @@ func (d shown) awaited(i *item) bool {
 // the dialog, surely is what its answer let through, and if not, whether a later
 // look may still tell.
 func (d shown) owns(asked, began int64) (sure, later bool) {
+	if len(d.Files) > 0 && !d.only(asked) {
+		return false, false
+	}
 	switch {
 	case d.Own != 0 && began < d.Own:
 		return false, false
@@ -273,6 +280,13 @@ func (d shown) owns(asked, began int64) (sure, later bool) {
 	// is ruled out once it is known to have begun before.
 	late := slices.ContainsFunc(d.Earlier, func(at int64) bool { return lets(at, asked, began) })
 	return !late, late
+}
+
+// only reports whether no answer before the dialog can have let through a patch
+// asked for at this time. A patch does not tell when it began, and can be over
+// any time after the answer that let it through, also after this dialog's.
+func (d shown) only(asked int64) bool {
+	return d.Logged && (d.Nth == 0 || d.Before != 0 && d.Before < asked)
 }
 
 // lets reports whether an answer taken at this time can have let through what was
