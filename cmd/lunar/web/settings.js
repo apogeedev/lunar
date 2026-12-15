@@ -26,6 +26,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
   let haveSnapshot = false; // a snapshot was accepted; kept when a later refresh fails
   let dialog = null;
   let content = null;
+  let jumpingTo = null; // the section a jump is still scrolling to
   let loginFor = null;
   let loginName = "";
   let loginPanelSeq = 0; // identifies the login panel an action was launched from
@@ -160,9 +161,13 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
   // Redraws every section, keeping the focused control focused. A poll must not
   // move focus, so nothing is focused unless focus would otherwise be lost. An
   // unchanged section keeps its nodes, so a poll cannot interrupt a native
-  // activation (key or pointer held down) on the focused control.
+  // activation (key or pointer held down) on the focused control. A change of
+  // height above the section the person is looking at does not move that section.
   function paint() {
     if (!dialog) return;
+    const at = content.childElementCount ? place() : sections[0].id;
+    const top = () => content.querySelector(`:scope > #${at}`).getBoundingClientRect().top;
+    const was = content.childElementCount ? top() : null;
     for (const { id, badge, render } of sections) {
       const old = content.querySelector(`:scope > #${id}`);
       const next = render();
@@ -177,11 +182,17 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
       }
       const link = dialog.querySelector(`.settings-rail [data-section="${id}"]`);
       const shown = badge();
-      const was = link.querySelector(".badge");
-      if (was?.outerHTML !== shown?.outerHTML) {
-        was?.remove();
+      const badged = link.querySelector(".badge");
+      if (badged?.outerHTML !== shown?.outerHTML) {
+        badged?.remove();
         if (shown) link.append(shown);
       }
+    }
+    if (at !== sections[0].id) {
+      const moved = top() - was;
+      // A jump under way has the old position as its end, so finish it here.
+      if (moved && jumpingTo) content.scrollTo({ top: jumpTop(at), behavior: "instant" });
+      else if (moved) content.scrollBy({ top: moved, behavior: "instant" });
     }
     markRail(); // a section may have moved without a scroll
   }
@@ -499,7 +510,13 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     });
     rail.append(...links);
     content = el("div", { class: "settings-content", tabindex: "-1" });
-    content.addEventListener("scroll", markRail);
+    jumpingTo = null;
+    content.addEventListener("scroll", () => {
+      if (jumpingTo && Math.abs(content.scrollTop - jumpTop(jumpingTo)) < 2) jumpingTo = null;
+      markRail();
+    });
+    // Scrolling by hand takes over from a jump.
+    for (const type of ["wheel", "pointerdown", "keydown"]) content.addEventListener(type, () => { jumpingTo = null; }, { passive: true });
     dialog = el("dialog", { class: "settings", "aria-labelledby": "settings-title" },
       el("div", { class: "dialog-strip" }, el("h1", { id: "settings-title" }, "Settings"), el("span", { class: "mono", "aria-hidden": "true" }, "esc"), close),
       el("div", { class: "settings-layout" }, rail, content),
@@ -541,12 +558,25 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
   function leftRuntimes() {
     if (!content) return false;
     const focused = document.activeElement?.closest(".settings-content > section");
-    return (focused && focused.id !== "runtimes") || sectionInView() !== "runtimes";
+    return (focused && focused.id !== "runtimes") || place() !== "runtimes";
+  }
+
+  // The section the person is looking at: where a jump is taking them, else the
+  // one in view. Once the sign-in buttons have left over the top they
+  // are past Runtimes too, though the rail does not mark the next section yet.
+  function place() {
+    if (jumpingTo) return jumpingTo;
+    const inView = sectionInView();
+    if (inView !== "runtimes") return inView;
+    const last = [...content.querySelectorAll(".login button")].at(-1);
+    const past = last && last.getBoundingClientRect().top < content.getBoundingClientRect().top;
+    return past ? sections[1].id : "runtimes";
   }
 
   // Focuses `node` and brings it into view, with all of `box` around it if that
   // fits. At once: a smooth scroll would leave the focus offscreen meanwhile.
   function reveal(box, node) {
+    jumpingTo = null;
     node.focus({ preventScroll: true });
     for (const each of [box, node]) each.scrollIntoView({ block: "nearest", behavior: "instant" });
   }
@@ -565,9 +595,14 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
   // Scrolls to a section, whose heading takes focus so that Tab goes on from there.
   // markRail follows the scroll.
   function jump(id) {
-    const target = content.querySelector(`:scope > #${id}`);
-    content.scrollTop = target.offsetTop - JUMP_OFFSET;
-    target.querySelector("[data-anchor]").focus({ preventScroll: true });
+    const top = jumpTop(id);
+    jumpingTo = Math.abs(content.scrollTop - top) < 2 ? null : id;
+    content.scrollTop = top;
+    content.querySelector(`:scope > #${id} [data-anchor]`).focus({ preventScroll: true });
+  }
+
+  function jumpTop(id) {
+    return content.querySelector(`:scope > #${id}`).offsetTop - JUMP_OFFSET;
   }
 
   function focusTarget(target) {
@@ -575,6 +610,7 @@ export function initSettings({ source, folderSource, opener, banner, pollMs = 30
     const first = target === "row" && summary.affected[0];
     const row = first && content.querySelector(`.runtime-row[data-id="${CSS.escape(first.id)}"]`);
     if (row) return reveal(row, row);
+    jumpingTo = null;
     content.querySelector("[data-anchor]").focus({ preventScroll: true });
     content.scrollTo({ top: 0, behavior: "instant" });
   }

@@ -609,7 +609,8 @@ dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset:
 .attention-badge .dot { background: var(--review); }
 
 /* The one scroller of Settings. The last section is at least as tall as what
-   shows below the jump offset, so a jump can bring any section to the top. */
+   shows below the jump offset (100cqh leaves out the padding), so a jump can
+   bring any section to the top. */
 .settings-content {
   --jump-offset: 18px;
   position: relative;
@@ -627,7 +628,7 @@ dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset:
 
 @media (prefers-reduced-motion: reduce) { .settings-content { scroll-behavior: auto; } }
 .settings-content > section { display: flex; flex: none; flex-direction: column; gap: 10px; }
-.settings-content > section:last-child { min-height: calc(100cqh - var(--jump-offset)); padding-bottom: 24px; }
+.settings-content > section:last-child { min-height: 100cqh; padding-bottom: 24px; }
 
 .section-head { display: flex; align-items: center; gap: 10px; height: 26px; }
 .section-head h2 { font-size: 14px; font-weight: 600; }
