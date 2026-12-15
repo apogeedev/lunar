@@ -104,6 +104,7 @@ try {
   check("the start is dated once it is loaded", /^[A-Z][a-z]{2} \d+ · \d\d:\d\d · session started$/.test(await view.locator(".opening").textContent()) && await view.locator(".opening").isVisible());
   check("no control is left after the final page", await pager.isHidden());
   check("and its focus moves to the transcript", await focused(reading));
+  check("which shows no outline", await reading.evaluate((n) => n.matches(":focus-visible") && getComputedStyle(n).outlineStyle === "none"));
 
   step("Scrolled up while output arrives");
   const tool = view.locator(".tool summary").first();

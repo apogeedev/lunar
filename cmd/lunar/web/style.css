@@ -768,11 +768,12 @@ dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset:
 }
 
 .conversation .transcript { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
-/* Positioned, so that its visually hidden text scrolls with it. */
-.conversation .reading { position: relative; flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; padding: 22px max(16px, calc((100% - 732px) / 6)) 8px; }
+/* Positioned, so that its visually hidden text scrolls with it. It has
+   focus on opening, for the keys that scroll it; a ring would look like a selection. */
+.conversation .reading { position: relative; flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; padding: 22px max(16px, calc((100% - 732px) / 6)) 8px; outline: none; }
 /* No composer box follows an ended run. */
 .conversation.ended .reading { padding-bottom: 20px; }
-.conversation .reading :is(summary, pre, a, button):focus-visible, .conversation .reading:focus-visible { outline: 2px solid var(--work); outline-offset: -2px; }
+.conversation .reading :is(summary, pre, a, button):focus-visible { outline: 2px solid var(--work); outline-offset: -2px; }
 .conversation .earlier:not([hidden]) { display: block; margin: 0 auto 12px; }
 .empty { color: var(--muted); }
 .conversation .divider { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; color: var(--muted); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center; }
