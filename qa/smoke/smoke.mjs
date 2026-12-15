@@ -164,6 +164,8 @@ try {
 
   const toggle = detail.getByRole("button", { name: "Description" });
   check("description starts open", (await toggle.getAttribute("aria-expanded")) === "true");
+  const inset = await toggle.evaluate((n) => n.getBoundingClientRect().right - n.querySelector(".section-action").getBoundingClientRect().right);
+  check("its collapse label sits at the right edge", inset >= 0 && inset <= 16, String(inset));
   await toggle.press("Enter");
   check("Enter collapses it", (await toggle.getAttribute("aria-expanded")) === "false" && !(await detail.locator(".markdown").isVisible()));
   await toggle.click();

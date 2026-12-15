@@ -123,6 +123,39 @@ try {
     await page.close();
   }
 
+  // A poll while the pointer is down on the attention count, which may remove it.
+  for (const next of ["allReady", "oneHealthyOneUnhealthy"]) {
+    page = await context.newPage();
+    page.on("pageerror", (e) => errors.push(String(e)));
+    await page.setViewportSize({ width: 1040, height: 740 });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.clock.install();
+    await page.goto(`${base}/?runtimes=oneHealthyOneUnhealthy`);
+    await page.locator("#attention:not([hidden])").waitFor();
+    await page.getByRole("button", { name: "Settings" }).click();
+    const link = (id) => dialog(page).locator(`.settings-rail [data-section=${id}]`);
+    const scrolled = () => dialog(page).locator(".settings-content").evaluate((n) => n.scrollTop);
+    await link("folders").click();
+    await dialog(page).locator(".settings-rail [data-section=folders][aria-current=true]").waitFor();
+    await page.clock.runFor(100);
+    await link("runtimes").evaluate((n) => { window.__clicks = 0; n.addEventListener("click", () => window.__clicks++); });
+    const before = await scrolled();
+    const box = await link("runtimes").locator(".badge").boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.evaluate((name) => window.__runtimes.set(name), next);
+    await page.clock.fastForward(31000);
+    await page.waitForTimeout(150);
+    const badges = await link("runtimes").locator(".badge").count();
+    await page.mouse.up();
+    await page.clock.runFor(100);
+    await page.waitForTimeout(150);
+    const after = { before, badges, clicks: await page.evaluate(() => window.__clicks), top: await scrolled(), current: await link("runtimes").getAttribute("aria-current") };
+    check(`${next}: a press on the attention count jumps once across a poll`, before > 0 && badges === (next === "allReady" ? 0 : 1)
+      && after.clicks === 1 && after.top === 0 && after.current === "true", JSON.stringify(after));
+    await page.close();
+  }
+
   // A jump while the sign-in panel shows leaves it alone, and Folders stays below it.
   page = await open("zeroLoggedIn");
   await dialog(page).waitFor();
@@ -286,7 +319,7 @@ try {
   await page.locator("#attention").getByRole("link", { name: "Review runtimes" }).click();
   check("banner focuses the first affected row", await page.evaluate(() => document.activeElement.dataset.id) === "codex");
   await page.keyboard.press("Escape");
-  await dialog(page).waitFor({ state: "detached" });
+  await page.locator("dialog.settings").waitFor({ state: "detached" }); // goes as focus returns, after [open] has
   check("closing restores board scroll", await page.locator("#board").evaluate((b) => b.scrollLeft) === 30);
   await page.getByRole("button", { name: "Settings" }).focus();
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));

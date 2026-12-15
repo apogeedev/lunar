@@ -605,7 +605,8 @@ dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset:
 .settings-rail a { height: 30px; margin: 0; border-radius: 6px; color: #4A524B; }
 .settings-rail a:hover { background: #E9E4D8; }
 .settings-rail a[aria-current="true"] { background: #E0DACB; color: var(--text); font-weight: 600; }
-.settings-rail .badge { display: inline-flex; flex: none; align-items: center; gap: 4px; margin-left: auto; color: var(--muted); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+/* A poll can remove a badge while it is pressed, so the press goes to its link. */
+.settings-rail .badge { display: inline-flex; flex: none; align-items: center; gap: 4px; margin-left: auto; color: var(--muted); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; pointer-events: none; }
 .attention-badge .dot { background: var(--review); }
 
 /* The one scroller of Settings. The last section is at least as tall as what
@@ -630,10 +631,10 @@ dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset:
 .settings-content > section { display: flex; flex: none; flex-direction: column; gap: 10px; }
 .settings-content > section:last-child { min-height: 100cqh; padding-bottom: 24px; }
 
-.section-head { display: flex; align-items: center; gap: 10px; height: 26px; }
-.section-head h2 { font-size: 14px; font-weight: 600; }
-.section-head::before { content: ""; order: 1; flex: 1; height: 1px; background: var(--line-soft); }
-.section-head .section-button { order: 2; }
+.settings-content .section-head { display: flex; align-items: center; gap: 10px; height: 26px; }
+.settings-content .section-head h2 { font-size: 14px; font-weight: 600; }
+.settings-content .section-head::before { content: ""; order: 1; flex: 1; height: 1px; background: var(--line-soft); }
+.settings-content .section-head .section-button { order: 2; }
 .settings-content button, .settings-content .button-link { display: inline-flex; flex: none; align-items: center; gap: 6px; height: 26px; padding: 0 10px; font-size: 12px; }
 .settings-content button:not(.primary):hover, .settings-content .button-link:hover { border-color: #C9C4B6; background: var(--board); }
 .settings-content button.primary { font-weight: 600; }
