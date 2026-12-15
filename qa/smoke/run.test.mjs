@@ -3,12 +3,12 @@
 // or build is involved.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parseExtra, plan, registry, runScripts, smokeJobs } from "./run.mjs";
+import { dispatchOrder, fullOrder, parseExtra, plan, registry, runScripts, smokeJobs } from "./run.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const everything = [
@@ -19,16 +19,26 @@ const routine = [
   "smoke", "overview", "folders", "live", "composer --quick", "decisions --quick", "launcher --quick", "teardown", "resume",
 ];
 
+// What a full run starts, first to last.
+const started = [
+  "launcher", "decisions", "composer", "refresh", "conversation", "onboarding", "history", "overview", "collapse",
+  "settings", "projects", "resume", "live", "resume-actions", "smoke", "teardown", "folders",
+];
+
 const commands = (entries) => entries.map(({ script, args }) => [script.replace(/\.mjs$/, ""), ...args].join(" "));
 const sorted = (list) => [...list].sort();
 
 // A stub records its start and end in `events`, prints in two parts with a
-// pause between, and then does what `stubs` says for its name.
-function fixture(t, stubs = {}) {
+// pause between, and then does what `stubs` says for its name. `added` entries
+// join the start of the copied registry.
+function fixture(t, stubs = {}, added = []) {
   const dir = mkdtempSync(join(tmpdir(), "lunar-run-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  copyFileSync(join(here, "run.mjs"), join(dir, "run.mjs"));
-  for (const { name } of registry) {
+  const head = "export const registry = [\n";
+  const source = readFileSync(join(here, "run.mjs"), "utf8");
+  assert.ok(source.includes(head));
+  writeFileSync(join(dir, "run.mjs"), source.replace(head, () => head + added.map((entry) => `${JSON.stringify(entry)},\n`).join("")));
+  for (const { name } of [...added, ...registry, { name: "helper" }]) {
     const { ms = 20, end = "" } = stubs[name] ?? {};
     writeFileSync(join(dir, `${name}.mjs`), `
       import { appendFileSync, rmSync, writeFileSync } from "node:fs";
@@ -104,9 +114,40 @@ test("bad lists, modes, jobs and empty plans are refused", async () => {
   assert.throws(() => plan("routine", "composer,nope,real"), /names no smoke script: nope, real\./);
   assert.throws(() => plan("full", "composer"), /only adds to the routine run/);
   assert.throws(() => plan("quick"), /unknown smoke mode/);
-  for (const bad of ["0", "3", "", "two", "1.0", " 1"]) assert.throws(() => smokeJobs(bad), /SMOKE_JOBS must be 1 or 2/, bad);
-  assert.deepEqual([smokeJobs("1"), smokeJobs("2")], [1, 2]);
   await assert.rejects(runScripts([], { jobs: 1 }), /no smoke scripts selected/);
+});
+
+test("the routine run takes one or two jobs, the full run up to four", () => {
+  for (const bad of ["0", "-1", "", "two", "1.0", "1.5", " 1", "2 ", "+2", "02", "1e0", "Infinity"]) {
+    assert.throws(() => smokeJobs("routine", bad), /SMOKE_JOBS must be 1 or 2 for the routine run/, bad);
+    assert.throws(() => smokeJobs("full", bad), /SMOKE_JOBS must be 1, 2, 3 or 4 for the full run/, bad);
+  }
+  for (const bad of ["3", "4"]) assert.throws(() => smokeJobs("routine", bad), /must be 1 or 2/, bad);
+  for (const bad of ["5", "17"]) assert.throws(() => smokeJobs("full", bad), /must be 1, 2, 3 or 4/, bad);
+  assert.deepEqual(["1", "2"].map((n) => smokeJobs("routine", n)), [1, 2]);
+  assert.deepEqual(["1", "2", "3", "4"].map((n) => smokeJobs("full", n)), [1, 2, 3, 4]);
+});
+
+test("dispatch order: the full run's own, longest first otherwise, and the plan is left as it is", () => {
+  const full = plan("full");
+  assert.deepEqual(commands(dispatchOrder(full, "full")), started);
+  assert.deepEqual(commands(full), everything);
+  assert.deepEqual(sorted(fullOrder), sorted(everything));
+  const selected = plan("routine", "composer,refresh");
+  const order = dispatchOrder(selected, "routine");
+  assert.deepEqual(sorted(commands(order)), sorted(commands(selected)));
+  assert.deepEqual(commands(order).slice(0, 3), ["composer", "refresh", "overview"]);
+  assert.ok(order.every((entry, i) => i === 0 || order[i - 1].seconds >= entry.seconds));
+});
+
+test("dispatch order places new entries by duration, and those without one last", () => {
+  const entry = (name, seconds) => ({ script: `${name}.mjs`, args: [], variant: "full", seconds });
+  const selected = [entry("unknown-b"), entry("longest", 900), entry("middling", 50), entry("unknown-a"), entry("same", 50), ...plan("full"), entry("brief", 1)];
+  const at = started.indexOf("onboarding");
+  assert.deepEqual(commands(dispatchOrder(selected, "full")), [
+    "longest", ...started.slice(0, at), "middling", "same", ...started.slice(at), "brief", "unknown-b", "unknown-a",
+  ]);
+  assert.deepEqual(commands(dispatchOrder([entry("unknown"), entry("brief", 1)], "routine")), ["brief", "unknown"]);
 });
 
 test("refused input starts nothing and exits nonzero", async (t) => {
@@ -115,6 +156,9 @@ test("refused input starts nothing and exits nonzero", async (t) => {
     [["--routine"], { SMOKE_EXTRA: "nope" }],
     [["--routine"], { SMOKE_EXTRA: "composer,$(touch pwned)" }],
     [["--routine"], { SMOKE_JOBS: "3" }],
+    [["--routine"], { SMOKE_JOBS: "4", SMOKE_EXTRA: "composer" }],
+    [[], { SMOKE_JOBS: "5" }],
+    [[], { SMOKE_JOBS: "0" }],
     [[], { SMOKE_EXTRA: "composer" }],
     [["--quick"], {}],
   ]) {
@@ -142,14 +186,57 @@ test("--routine runs the routine commands two at a time and reports in order", a
   assert.deepEqual(lines, [...expected, "[PASS] smoke total Ns (routine mode, 9/9 scripts ran; selected 6 full, 3 quick)"]);
 });
 
-test("without arguments every script runs once in full, serially with SMOKE_JOBS=1", async (t) => {
+const starts = (f) => f.events().filter((event) => event.startsWith("start")).map((event) => event.slice(6));
+const reported = (out) => [...out.matchAll(/^\[\w+\] ([\w-]+)\.mjs /gm)].map((match) => match[1]);
+
+test("with SMOKE_JOBS=1 the full run starts scripts in dispatch order, one at a time", async (t) => {
   const f = fixture(t);
   const { code, out } = await f.run([], { SMOKE_JOBS: "1" });
   assert.equal(code, 0, out);
-  assert.deepEqual(sorted(f.ran()), sorted(everything));
+  assert.deepEqual(f.ran(), started);
   assert.equal(most(f.events()), 1);
+  assert.deepEqual(reported(out), everything);
   assert.ok(out.includes(`(full mode, ${everything.length}/${everything.length} scripts ran; selected ${everything.length} full, 0 quick)`), out);
 });
+
+for (const jobs of [undefined, 2, 3, 4]) {
+  test(`the full run with SMOKE_JOBS ${jobs ?? "unset"} runs everything once and reports in registry order`, async (t) => {
+    // The first to start ends last, and the others end out of order.
+    const f = fixture(t, { launcher: { ms: 1500 }, decisions: { ms: 400 }, composer: { ms: 300 }, refresh: { ms: 350 }, conversation: { ms: 200 } });
+    const { code, out } = await f.run([], jobs ? { SMOKE_JOBS: String(jobs) } : {});
+    assert.equal(code, 0, out);
+    assert.deepEqual(sorted(f.ran()), sorted(everything));
+    assert.equal(most(f.events()), jobs ?? 2);
+    // Those started together log in any order.
+    assert.deepEqual(sorted(starts(f).slice(0, jobs ?? 2)), sorted(started.slice(0, jobs ?? 2)));
+    const lines = out.trim().split("\n").map((line) => line.replace(/\d+\.\d\ds/, "Ns"));
+    assert.deepEqual(lines.slice(0, -1), everything.flatMap((name) => [`[PASS] ${name}.mjs (full) Ns`, `${name} out`, `${name} err`]));
+  });
+}
+
+test("new registry entries join the full run once; other files in the directory do not", async (t) => {
+  const f = fixture(t, {}, [{ name: "new-untimed" }, { name: "new-long", seconds: 900 }]);
+  const { code, out } = await f.run([], { SMOKE_JOBS: "1" });
+  assert.equal(code, 0, out);
+  assert.deepEqual(f.ran(), ["new-long", ...started, "new-untimed"]);
+  assert.deepEqual(reported(out), ["new-untimed", "new-long", ...everything]);
+  assert.ok(existsSync(join(f.dir, "helper.mjs")));
+});
+
+for (const jobs of [1, 2, 3, 4]) {
+  test(`with ${jobs} at once, a failure in the full run starts nothing else and the others finish`, async (t) => {
+    const [bad, ...others] = started.slice(0, jobs);
+    const f = fixture(t, { [bad]: { ms: 100, end: "process.exit(7);" }, ...Object.fromEntries(others.map((name) => [name, { ms: 1500 }])) });
+    const { code, out } = await f.run([], { SMOKE_JOBS: String(jobs) });
+    assert.equal(code, 1, out);
+    assert.deepEqual(sorted(f.ran()), sorted([bad, ...others]));
+    assert.deepEqual(sorted(f.events().filter((event) => event.startsWith("end"))), sorted([bad, ...others].map((name) => `end ${name}`)));
+    assert.deepEqual(f.leftovers(), []);
+    assert.deepEqual(reported(out), everything.filter((name) => [bad, ...others].includes(name)));
+    assert.match(out, new RegExp(`\\[FAIL\\] ${bad}\\.mjs \\(full\\) [\\d.]+s \\(exit 7\\)`));
+    assert.match(out, new RegExp(`\\[FAIL\\] smoke total .*${jobs}/${everything.length} scripts ran`));
+  });
+}
 
 test("SMOKE_EXTRA reaches the children as complete scripts", async (t) => {
   const f = fixture(t);

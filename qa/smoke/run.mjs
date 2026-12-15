@@ -8,11 +8,12 @@ import { fileURLToPath } from "node:url";
 // here by hand. `routine` says how `make smoke` runs it: "full", or "quick" for
 // its opening journey only; without it, the script runs in `make smoke-full` or
 // when SMOKE_EXTRA names it. `seconds` (and `quick`, with --quick) is about how
-// long it takes beside another script. It only orders the start, longest first.
+// long it takes beside another script. It only orders the start, longest first;
+// a script without it starts last.
 export const registry = [
   { name: "smoke", routine: "full", seconds: 8 },
   { name: "projects", seconds: 28 },
-  { name: "refresh", seconds: 80 },
+  { name: "refresh", seconds: 105 },
   { name: "collapse", seconds: 31 },
   { name: "overview", routine: "full", seconds: 34 },
   { name: "settings", seconds: 29 },
@@ -30,11 +31,24 @@ export const registry = [
   { name: "bug-report", seconds: 20 },
 ];
 
+// The order in which the full run starts scripts. One missing here starts where
+// its `seconds` puts it.
+export const fullOrder = [
+  "launcher", "decisions", "composer", "refresh", "conversation", "onboarding", "history", "overview", "collapse",
+  "settings", "projects", "resume", "live", "resume-actions", "smoke", "teardown", "folders",
+];
+
+// How many scripts may run at once, and how many do unless SMOKE_JOBS says.
+const jobLimits = { routine: { most: 2, usual: 2 }, full: { most: 4, usual: 2 } };
+
 const here = fileURLToPath(new URL(".", import.meta.url));
 
-export function smokeJobs(value = process.env.SMOKE_JOBS ?? "2") {
-  if (value !== "1" && value !== "2") {
-    throw new Error(`SMOKE_JOBS must be 1 or 2 (got ${JSON.stringify(value)})`);
+export function smokeJobs(mode, value = process.env.SMOKE_JOBS) {
+  const { most, usual } = jobLimits[mode];
+  if (value === undefined) return usual;
+  const allowed = Array.from({ length: most }, (_, i) => String(i + 1));
+  if (!allowed.includes(value)) {
+    throw new Error(`SMOKE_JOBS must be ${allowed.slice(0, -1).join(", ")} or ${most} for the ${mode} run (got ${JSON.stringify(value)})`);
   }
   return Number(value);
 }
@@ -70,6 +84,20 @@ export function plan(mode, extra = "") {
   });
 }
 
+// The order to start `selected` in, each entry once. It has no bearing on the
+// order of the report, which is that of `selected`.
+export function dispatchOrder(selected, mode) {
+  const longestFirst = [...selected].sort((a, b) => (b.seconds ?? 0) - (a.seconds ?? 0));
+  if (mode !== "full") return longestFirst;
+  const rank = (entry) => fullOrder.indexOf(entry.script.replace(/\.mjs$/, ""));
+  const order = selected.filter((entry) => rank(entry) >= 0).sort((a, b) => rank(a) - rank(b));
+  for (const entry of longestFirst.filter((other) => rank(other) < 0)) {
+    const at = order.findIndex((other) => (other.seconds ?? 0) < (entry.seconds ?? 0));
+    order.splice(at < 0 ? order.length : at, 0, entry);
+  }
+  return order;
+}
+
 // Resolves once the script has ended and its output is complete. A process it
 // left behind can hold the output open, so onFailure is called before that, as
 // soon as the failure is seen.
@@ -97,10 +125,10 @@ function runScript({ script, args }, cwd, onFailure) {
 
 // Runs the selected scripts, each in its own process, at most `jobs` at once.
 // After a failure no other script starts, and those running finish their cleanup.
-export async function runScripts(selected, { mode = "full", jobs = smokeJobs(), cwd = here } = {}) {
+export async function runScripts(selected, { mode = "full", jobs = smokeJobs(mode), cwd = here } = {}) {
   if (!selected.length) throw new Error("no smoke scripts selected");
   const started = performance.now();
-  const queue = [...selected].sort((a, b) => b.seconds - a.seconds);
+  const queue = dispatchOrder(selected, mode);
   const results = new Map();
   let failed = false;
   async function worker() {
@@ -127,7 +155,7 @@ async function main(args) {
   if (unknown.length) throw new Error(`unknown argument ${unknown.join(" ")}; only --routine is accepted`);
   const mode = args.length ? "routine" : "full";
   const selected = plan(mode, process.env.SMOKE_EXTRA);
-  const jobs = smokeJobs();
+  const jobs = smokeJobs(mode);
   // Some scripts write screenshots without creating the directory. They take a
   // relative one from this directory, where they run.
   if (process.env.SMOKE_SHOTS) mkdirSync(resolve(here, process.env.SMOKE_SHOTS), { recursive: true });
