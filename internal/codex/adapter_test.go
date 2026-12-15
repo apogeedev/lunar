@@ -1488,7 +1488,8 @@ func TestScriptAsksAgainWhileTheFirstRuns(t *testing.T) {
 		next := said(scriptFrame(0), approved)
 		if answered {
 			f.answer(first, scriptFrame(0), "allow")
-			ran = at(scriptStart, f.clock-4400, ranCommand("completed", "touch /x"))
+			// Without a log, what begins sooner may be an earlier dialog's.
+			ran = at(scriptStart, f.clock-3900, ranCommand("completed", "touch /x"))
 		} else {
 			// Lunar has not looked since: what it shows is not the dialog asked about.
 			raw, _ := json.Marshal(first)
@@ -1771,7 +1772,10 @@ func TestLogTellsOfAnswers(t *testing.T) {
 		if len(got.times) != c.want.Count || slices.ContainsFunc(got.times, func(at int64) bool { return at != scriptStart }) {
 			t.Errorf("%s: answered at %v", name, got.times)
 		}
-		if got.Offset, got.times = 0, nil; !reflect.DeepEqual(got, c.want) {
+		if len(got.Recent) != c.want.Count {
+			t.Errorf("%s: recent answers %v", name, got.Recent)
+		}
+		if got.Offset, got.times, got.Recent = 0, nil, nil; !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: %+v", name, got)
 		}
 	}
@@ -1954,6 +1958,7 @@ func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
 		f := follow(t, scriptCall).logs()
 		req := f.asked(c.frame)
 		f.answer(req, c.frame, c.answer)
+		f.took()
 		id, _, resolved := f.see(c.frame, f.waited(c.line))
 		if c.want != "" {
 			want = []string{req.ID + " " + c.want}
@@ -1965,6 +1970,7 @@ func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
 		f = follow(t, scriptCall).logs()
 		req = f.asked(c.frame)
 		f.answer(req, c.frame, c.answer)
+		f.took()
 		line := f.waited(c.line)
 		if _, _, resolved := f.see(composerFrame(placeholder)); !slices.Equal(resolved, []string{req.ID + " closed"}) {
 			t.Errorf("%s: left as %v", name, resolved)
@@ -1976,6 +1982,7 @@ func TestScriptResultSettlesItsOwnDialog(t *testing.T) {
 		f = follow(t, scriptCall).logs()
 		req = f.asked(c.frame)
 		f.answer(req, c.frame, c.answer)
+		f.took()
 		if _, _, resolved := f.see(composerFrame(placeholder), scriptOutput, f.waited(c.line)); !slices.Equal(resolved, []string{req.ID + " closed"}) {
 			t.Errorf("%s: after its script, resolved %v", name, resolved)
 		}
@@ -2090,16 +2097,17 @@ func TestScriptRunsTheSameElsewhere(t *testing.T) {
 	}
 }
 
-// What Lunar approved is known to have been answered then, however soon, and an
-// identical dialog that follows is not it still waiting.
+// What Lunar approved is known to have been answered once Codex logs it, however
+// soon, and an identical dialog that follows is not it still waiting.
 func TestScriptApprovedByLunar(t *testing.T) {
-	f := follow(t, scriptCall)
+	f := follow(t, scriptCall).logs()
 	req := f.asked(scriptFrame(0))
 	f.clock = scriptStart + 150
 	raw, _ := json.Marshal(req)
 	if err := f.a.Respond(context.Background(), f.run, &pane{frames: []string{scriptFrame(0)}}, raw, launch.Answer{Outcome: "allow"}); err != nil {
 		t.Fatal(err)
 	}
+	f.tookAt(scriptStart + 160)
 	f.clock += 500
 	f.see(scriptFrame(0))
 	id, published, resolved := f.see(scriptFrame(0), at(scriptStart, scriptStart+200, ranCommand("completed", "touch /x")))
@@ -2313,5 +2321,99 @@ func TestScriptResultsHeldForTheLog(t *testing.T) {
 	f.tookAt(now + 990)
 	if _, _, resolved := f.see(idle); !slices.Equal(resolved, []string{req.ID + " allowed"}) {
 		t.Fatal(resolved)
+	}
+}
+
+// Pressing a key is not yet an answer: until Codex takes it, and for a moment
+// after, the command of an earlier dialog that Lunar missed can begin.
+func TestScriptEarlierTwinBeginsAfterTheKey(t *testing.T) {
+	const took = scriptStart + 200
+	idle := composerFrame(placeholder)
+	command := func(began int64) string { return at(scriptStart, began, ranCommand("completed", "touch /x")) }
+	patched := func(began int64) string {
+		return at(scriptStart, began, ranInScript("completed", `{"/work/repo/a":{"type":"add"}}`))
+	}
+	edit := editFrame("/work/repo/a")
+	// looks are the results that each look after the answer finds.
+	for name, c := range map[string]struct {
+		frame string
+		noLog bool
+		looks [][]string
+		want  string
+	}{
+		"before Codex took the key":     {frame: scriptFrame(0), looks: [][]string{{command(took - 30)}}},
+		"its own follows":               {frame: scriptFrame(0), looks: [][]string{{command(took - 30)}, {command(took + 30)}}, want: "allowed"},
+		"its own is over in the look":   {frame: scriptFrame(0), looks: [][]string{{command(took - 30), command(took + 30)}}, want: "allowed"},
+		"its own is over first":         {frame: scriptFrame(0), looks: [][]string{{command(took + 30)}, {command(took - 30)}}, want: "allowed"},
+		"its own was over first":        {frame: scriptFrame(0), looks: [][]string{{command(took + 30), command(took - 30)}}, want: "allowed"},
+		"after Codex took the key":      {frame: scriptFrame(0), looks: [][]string{{command(took + 10)}}},
+		"both after":                    {frame: scriptFrame(0), looks: [][]string{{command(took + 10)}, {command(took + 30)}}},
+		"too late for the earlier":      {frame: scriptFrame(0), looks: [][]string{{command(took + startup)}}, want: "allowed"},
+		"asked for after the earlier":   {frame: scriptFrame(0), looks: [][]string{{at(scriptStart+120, took+30, ranCommand("completed", "touch /x"))}}, want: "allowed"},
+		"a patch before":                {frame: edit, looks: [][]string{{patched(took - 30)}}},
+		"a patch before, then its own":  {frame: edit, looks: [][]string{{patched(took - 30)}, {patched(took + 30)}}, want: "allowed"},
+		"no log":                        {frame: scriptFrame(0), noLog: true, looks: [][]string{{command(took - 30)}}},
+		"no log, its own soon after it": {frame: scriptFrame(0), noLog: true, looks: [][]string{{command(took + 30)}}},
+	} {
+		f := follow(t, scriptCall)
+		tookAt := func(int64) {}
+		if !c.noLog {
+			f.logs()
+			tookAt = f.tookAt
+		}
+		f.clock = scriptStart + 105
+		f.see(idle)
+		tookAt(scriptStart + 110)
+		f.clock = scriptStart + 120
+		f.see(idle)
+		f.clock = scriptStart + 130
+		req := f.asked(c.frame)
+		f.clock = scriptStart + 160 + 4500
+		f.answer(req, c.frame, "allow")
+		tookAt(took)
+		f.clock = scriptStart + 1500
+		after := idle
+		if c.noLog {
+			after = said(idle, approved)
+		}
+		var got []string
+		for _, lines := range append(c.looks, nil, []string{scriptOutput}, nil) {
+			_, _, resolved := f.see(after, lines...)
+			got = append(got, resolved...)
+		}
+		want := []string{req.ID + " closed"}
+		if c.want != "" {
+			want = append(want, req.ID+" "+c.want)
+		}
+		// One that is settled at once never closes undecided.
+		if !slices.Equal(got, want) && !(c.want != "" && slices.Equal(got, want[1:])) {
+			t.Errorf("%s: resolved %v, want %v", name, got, want)
+		}
+		var s state
+		if err := json.Unmarshal([]byte(f.cursor), &s); err != nil || len(s.Scripted) != 0 {
+			t.Errorf("%s: kept %+v, %v", name, s.Scripted, err)
+		}
+	}
+}
+
+// An answer logged only after the next dialog was seen is not that one's, and
+// neither is one that someone gave just before Lunar's key.
+func TestScriptAnswerFromBeforeTheKey(t *testing.T) {
+	for name, early := range map[string]int64{"logged late": scriptStart + 90, "ahead of Lunar": scriptStart + 155} {
+		f := follow(t, scriptCall).logs()
+		req := f.asked(scriptFrame(0))
+		f.clock = scriptStart + 160 + 4500
+		f.answer(req, scriptFrame(0), "allow")
+		f.tookAt(early)
+		f.clock = scriptStart + 1500
+		line := at(scriptStart, scriptStart+170, ranCommand("completed", "touch /x"))
+		var got []string
+		for _, lines := range [][]string{{line}, nil} {
+			_, _, resolved := f.see(composerFrame(placeholder), lines...)
+			got = append(got, resolved...)
+		}
+		if !slices.Equal(got, []string{req.ID + " closed"}) {
+			t.Errorf("%s: resolved %v", name, got)
+		}
 	}
 }

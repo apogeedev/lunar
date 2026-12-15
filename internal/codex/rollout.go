@@ -211,6 +211,13 @@ type shown struct {
 	// more: another was answered, or nothing tells any longer.
 	Alone   int64 `json:"alone,omitempty"`
 	Crowded bool  `json:"crowded,omitempty"`
+	// Own is when Codex took the answer to this dialog, in Unix milliseconds,
+	// once its log tells. Nothing that began sooner is its result, even if Lunar
+	// had pressed the key by then.
+	Own int64 `json:"own,omitempty"`
+	// Earlier are the answers before this dialog that may have let through a
+	// command which had not begun when it was first seen.
+	Earlier []int64 `json:"earlier,omitempty"`
 	// Unsure means that an answer was logged between reading the screen that
 	// first showed it and reading the log, which may have been its own: After
 	// may then be past it, and the next look takes it for another.
@@ -218,9 +225,11 @@ type shown struct {
 	// Decided is how it was answered, "allowed" or "denied", as Codex said on
 	// screen or Lunar pressed, or undecidable.
 	Decided string `json:"decided,omitempty"`
-	// Found is how an item went that may be its result, and Began when that
-	// began. A later look tells: the screen and the log were read before it.
+	// Found is how an item went that may be its result, and Asked and Began when
+	// that was asked for and began. A later look tells: the screen and the log
+	// were read before it.
 	Found string `json:"found,omitempty"`
+	Asked int64  `json:"asked,omitempty"`
 	Began int64  `json:"began,omitempty"`
 }
 
@@ -241,6 +250,49 @@ const rounding = 10
 // and began after it was last seen.
 func (d shown) awaited(i *item) bool {
 	return i.asked != 0 && d.First != 0 && i.asked <= d.First && i.began >= d.Last
+}
+
+// owns reports whether what was asked for and began at these times, and reads like
+// the dialog, surely is what its answer let through, and if not, whether a later
+// look may still tell.
+func (d shown) owns(asked, began int64) (sure, later bool) {
+	switch {
+	case d.Own != 0 && began < d.Own:
+		return false, false
+	case began > d.Alone:
+		// It may be what a later answer let through.
+		return false, !d.Crowded
+	case d.Logged && d.Own == 0:
+		// It began while no answer to this dialog was logged.
+		return false, false
+	case !d.Logged:
+		// All earlier answers came before the dialog showed.
+		return began >= d.First+startup, false
+	}
+	// The command of an earlier answer can begin after this one's was taken. It
+	// is ruled out once it is known to have begun before.
+	late := slices.ContainsFunc(d.Earlier, func(at int64) bool { return lets(at, asked, began) })
+	return !late, late
+}
+
+// lets reports whether an answer taken at this time can have let through what was
+// asked for and began at these.
+func lets(at, asked, began int64) bool { return asked <= at && at <= began && began < at+startup }
+
+// rule notes something that reads like the dialog. If it began before the dialog
+// was answered, an earlier answer let it through, which then let through no other.
+func (d *shown) rule(asked, began int64) {
+	if began >= d.Last && (d.Own == 0 || began >= d.Own) {
+		return
+	}
+	if i := slices.IndexFunc(d.Earlier, func(at int64) bool { return lets(at, asked, began) }); i >= 0 {
+		d.Earlier = slices.Delete(d.Earlier, i, i+1)
+	}
+}
+
+// find keeps an item that may be the dialog's result until a later look.
+func (d *shown) find(outcome string, asked, began int64) {
+	d.Found, d.Asked, d.Began = outcome, asked, began
 }
 
 // receipts compares the screen sc with the one that last showed the dialog. It
@@ -712,6 +764,9 @@ func (r *recorder) settle(i *item, outcome string) bool {
 	// What began after a later dialog was answered is not an earlier one's.
 	for at := len(s.Scripted) - 1; at >= 0; at-- {
 		d := &s.Scripted[at]
+		if outcome == "allowed" && !d.Unsure && i.asked != 0 && d.ran(i, s.Cwd) {
+			d.rule(i.asked, i.began)
+		}
 		// Of two that may be its result, only the one that began first can be.
 		if d.Unsure || d.Found != "" && d.Began <= i.began || !d.ran(i, s.Cwd) || !d.awaited(i) {
 			continue
@@ -728,7 +783,7 @@ func (r *recorder) settle(i *item, outcome string) bool {
 			}
 			// Which one was denied is not told by its leaving.
 			if r.waiting && d.ID == s.Dialog {
-				d.Found, d.Began = outcome, i.began
+				d.find(outcome, i.asked, i.began)
 				return true
 			}
 			continue
@@ -738,12 +793,11 @@ func (r *recorder) settle(i *item, outcome string) bool {
 		if !d.Pressed && i.began < d.First+startup {
 			continue
 		}
-		switch {
-		case i.began > d.Alone && d.Crowded:
-			// It may be what a later answer let through.
+		switch sure, later := d.owns(i.asked, i.began); {
+		case !sure && !later:
 			continue
-		case i.began > d.Alone, d.Decided == "" && r.waiting && d.ID == s.Dialog:
-			d.Found, d.Began = outcome, i.began
+		case !sure, d.Decided == "" && r.waiting && d.ID == s.Dialog:
+			d.find(outcome, i.asked, i.began)
 		default:
 			// A dialog that left without a word was let through, or its turn
 			// would be over.
@@ -774,12 +828,28 @@ func (s *state) trace(now int64) {
 		if !d.Logged || d.Crowded {
 			continue
 		}
+		// taken is when the nth answer was, if the last read found it.
+		taken := func(nth int) int64 {
+			if i := nth - 1 - (s.Log.Count - len(s.Log.times)); i >= 0 && i < len(s.Log.times) {
+				return s.Log.times[i]
+			}
+			return 0
+		}
+		if own := taken(d.Nth + 1); own != 0 && s.Log.Works {
+			if own < d.Last {
+				// The dialog still waited then, so this was the answer to the one
+				// before, logged late, or someone was ahead of Lunar's key.
+				d.Crowded = true
+				continue
+			}
+			d.Own = own
+		}
 		switch second := d.Nth + 2; {
 		case !s.Log.Works:
 			d.Crowded = true
 		case s.Log.Count >= second:
-			if i := second - 1 - (s.Log.Count - len(s.Log.times)); i >= 0 {
-				d.alone(s.Log.times[i] - rounding)
+			if at := taken(second); at != 0 {
+				d.alone(at - rounding)
 			}
 			d.Crowded = true
 		default:
@@ -842,13 +912,18 @@ func (r *recorder) look(sc screen, now int64) {
 			continue
 		}
 		found, possible := d.Found, d.Decided == d.Found || d.Decided == "" && d.Found == "allowed" && !here
-		if possible && found == "allowed" && d.Began > d.Alone {
-			if !d.Crowded {
+		if found == "allowed" {
+			d.rule(d.Asked, d.Began)
+		}
+		if possible && found == "allowed" {
+			sure, later := d.owns(d.Asked, d.Began)
+			// Nothing more comes of a script that is over, but the log may.
+			if !sure && later && (s.open(d.Call) || d.Began > d.Alone) {
 				continue // not told yet
 			}
-			possible = false
+			possible = sure
 		}
-		d.Found, d.Began = "", 0
+		d.find("", 0, 0)
 		switch {
 		case possible:
 			r.key, r.n = "settled:"+d.ID, 0

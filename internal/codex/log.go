@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"time"
 
 	"lunar/internal/runs"
@@ -40,6 +41,9 @@ type answers struct {
 	// times are when the answers that the last read found were given, in Unix
 	// milliseconds, or 0 for one that does not tell.
 	times []int64
+	// Recent are the times of the last answer and of those up to startup before
+	// it: what they let through may not have begun yet.
+	Recent []int64 `json:"recent,omitempty"`
 }
 
 // submission is a row about something the user did. Only its start is read, as
@@ -94,6 +98,8 @@ func (l *answers) read(path string) {
 					ms = at.UnixMilli()
 				}
 				l.times = append(l.times, ms)
+				l.Recent = slices.DeleteFunc(l.Recent, func(at int64) bool { return at != 0 && ms != 0 && at < ms-startup })
+				l.Recent = append(l.Recent, ms)
 			}
 		}
 	}

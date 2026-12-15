@@ -424,6 +424,14 @@ func view(r *recorder, sc screen, now int64, seen *launch.Observation) {
 				if d.Logged && s.Log.Count > r.counted && !(r.prior && s.Log.Count == r.counted+1) {
 					d.Unsure = true
 				}
+				for _, at := range s.Log.Recent {
+					if at == 0 {
+						at = now // not told, so as late as can be
+					}
+					if at > now-startup {
+						d.Earlier = append(d.Earlier, at)
+					}
+				}
 				if sc.shell {
 					d.Heads, d.Height = heads(sc), len(sc.rows)
 				}
