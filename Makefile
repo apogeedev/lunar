@@ -43,7 +43,8 @@ smoke-setup: build
 	go build -tags fixture -o bin/lunar-fixture ./cmd/lunar
 	cd qa/smoke && npm install --no-audit --no-fund --silent
 
-# Scripts read the list from the environment, as typed: make expands nothing in
-# it, and no shell sees it.
+# The runner reads the list from the environment and checks the value make
+# forwards: make expands nothing in it, and no shell sees it, but make may drop
+# spaces at the start of a value given on its command line.
 export SMOKE_EXTRA
 override SMOKE_EXTRA := $(value SMOKE_EXTRA)

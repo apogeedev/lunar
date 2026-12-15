@@ -22,7 +22,10 @@ first run only) and starts `run.mjs`, whose `registry` lists every script.
 only. A named script always runs in full, so `SMOKE_EXTRA=composer` replaces its
 opening journey with the whole script; repeats and scripts that already run in
 full change nothing. An unknown name or a malformed list is refused before any
-script starts, and so is any `SMOKE_EXTRA` with `make smoke-full`.
+script starts, and so is any `SMOKE_EXTRA` with `make smoke-full`. The runner
+checks the value `make` forwards: GNU Make 3.81 drops spaces at the start of a
+value on its command line, so `make smoke 'SMOKE_EXTRA= composer'` runs as
+`composer`, while `SMOKE_EXTRA=' composer' make smoke` is refused.
 
 With the binaries and `playwright-core` in place, `node run.mjs` in this directory
 is the full run and `node run.mjs --routine` the routine one.

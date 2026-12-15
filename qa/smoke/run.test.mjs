@@ -2,7 +2,7 @@
 // run.mjs into a temporary directory beside stub scripts, so no browser, Lunar
 // or build is involved.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -166,6 +166,18 @@ test("run through a symlink, the runner still runs", async (t) => {
   assert.equal(f.ran().length, 9);
 });
 
+test("imported by a program read from stdin, the runner runs nothing", (t) => {
+  const f = fixture(t);
+  const { status, stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "-"], {
+    cwd: f.dir,
+    input: 'import { plan } from "./run.mjs"; console.log(plan("routine").length);',
+    encoding: "utf8",
+  });
+  assert.equal(status, 0, stderr);
+  assert.equal(stdout, "9\n");
+  assert.deepEqual(f.ran(), []);
+});
+
 for (const [how, end, detail] of [
   ["a nonzero exit", "process.exit(7);", "exit 7"],
   ["a signal", 'process.kill(process.pid, "SIGKILL"); await new Promise((r) => setTimeout(r, 10000));', "signal SIGKILL"],
@@ -184,6 +196,26 @@ for (const [how, end, detail] of [
     assert.match(out, /\[FAIL\] smoke total .*2\/9 scripts ran/);
   });
 }
+
+test("a failed script whose output is still held open stops the queue at once", async (t) => {
+  // The failed script leaves a process with its stdout, so its output ends only
+  // after the other script has, when the freed worker would start a third.
+  const [bad, other] = [...plan("routine")].sort((a, b) => b.seconds - a.seconds).map((entry) => entry.script.replace(/\.mjs$/, ""));
+  const holder = 'setTimeout(() => console.log("late output"), 2500)';
+  const end = `
+    const { spawn } = await import("node:child_process");
+    spawn(process.execPath, ["-e", ${JSON.stringify(holder)}], { stdio: ["ignore", "inherit", "ignore"] });
+    process.exit(7);`;
+  const f = fixture(t, { [bad]: { end }, [other]: { ms: 800 } });
+  const { code, out } = await f.run(["--routine"]);
+  assert.equal(code, 1, out);
+  assert.deepEqual(sorted(f.ran().map((c) => c.split(" ")[0])), sorted([bad, other]));
+  assert.equal(f.events().at(-1), `end ${other}`, "the other script finished");
+  assert.deepEqual(f.leftovers(), []);
+  assert.match(out, new RegExp(`\\[FAIL\\] ${bad}\\.mjs .*\\(exit 7\\)\\n${bad} out\\n${bad} err\\nlate output\\n`));
+  assert.match(out, new RegExp(`\\[PASS\\] ${other}\\.mjs`));
+  assert.match(out, /\[FAIL\] smoke total .*2\/9 scripts ran/);
+});
 
 test("a script that cannot be spawned fails the run", async (t) => {
   t.mock.method(console, "log", () => {});

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -69,7 +69,10 @@ export function plan(mode, extra = "") {
   });
 }
 
-function runScript({ script, args }, cwd) {
+// Resolves once the script has ended and its output is complete. A process it
+// left behind can hold the output open, so onFailure is called before that, as
+// soon as the failure is seen.
+function runScript({ script, args }, cwd, onFailure) {
   const started = performance.now();
   return new Promise((resolve) => {
     const output = [];
@@ -77,7 +80,11 @@ function runScript({ script, args }, cwd) {
     child.stdout.on("data", (chunk) => output.push(chunk));
     child.stderr.on("data", (chunk) => output.push(chunk));
     let error;
-    child.on("error", (cause) => { error = cause; });
+    child.on("error", (cause) => {
+      error = cause;
+      onFailure();
+    });
+    child.on("exit", (code) => { if (code !== 0) onFailure(); }); // null after a signal
     child.on("close", (code, signal) => resolve({
       duration: performance.now() - started,
       ok: !error && code === 0 && !signal,
@@ -98,9 +105,7 @@ export async function runScripts(selected, { mode = "full", jobs = smokeJobs(), 
   async function worker() {
     while (!failed && queue.length) {
       const entry = queue.shift();
-      const result = await runScript(entry, cwd);
-      results.set(entry, result);
-      if (!result.ok) failed = true;
+      results.set(entry, await runScript(entry, cwd, () => { failed = true; }));
     }
   }
   await Promise.all(Array.from({ length: Math.min(jobs, selected.length) }, worker));
@@ -128,8 +133,9 @@ async function main(args) {
   return runScripts(selected, { mode, jobs });
 }
 
-// Real paths, so that reaching this file through a symlink still runs it.
-if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
+// Real paths, so that reaching this file through a symlink still runs it. The
+// argument need not be a file: it is "-" for a program read from stdin.
+if (process.argv[1] && existsSync(process.argv[1]) && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   try {
     if (!(await main(process.argv.slice(2)))) process.exitCode = 1;
   } catch (error) {
