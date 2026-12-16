@@ -179,7 +179,7 @@ try {
   step("The running build");
   const build = page.locator("#build-version");
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).slice(0, 7);
-  check("the left bar shows its version and commit", await until(async () => (await build.textContent()) === `v0.2.0 (${head})`), await build.textContent());
+  check("the left bar shows its version and commit", await until(async () => (await build.textContent()) === `v1.0.0 (${head})`), await build.textContent());
   // Where the footer is, and whether the agents scroll above it.
   const footer = () => page.evaluate(() => {
     const nav = document.querySelector("nav");

@@ -98,7 +98,7 @@ Or install the `lunar` command into Go's bin directory (`go env GOBIN`, or `bin`
 under `go env GOPATH` if that is empty):
 
 ```sh
-go install github.com/apogeedev/lunar/cmd/lunar@v0.2.0
+go install github.com/apogeedev/lunar/cmd/lunar@v1.0.0
 ```
 
 While the repository is private, both ways need a Git login with access to it,
@@ -106,7 +106,7 @@ and `go install` also needs `GOPRIVATE`, so that Go fetches it directly from
 GitHub:
 
 ```sh
-GOPRIVATE=github.com/apogeedev/lunar go install github.com/apogeedev/lunar/cmd/lunar@v0.2.0
+GOPRIVATE=github.com/apogeedev/lunar go install github.com/apogeedev/lunar/cmd/lunar@v1.0.0
 ```
 
 A `lunar` installed this way shows its commit as `unknown`, and uses `~/.lunar`
