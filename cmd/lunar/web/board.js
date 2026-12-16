@@ -8,7 +8,10 @@ import { openBugReport } from "./bug-report.js";
 import { openContinuation } from "./continuation.js";
 import { cardConversations } from "./history.js";
 import { createNotifications } from "./notify.js";
+import { host } from "./platform.js";
 import { shortDate } from "./transcript.js";
+
+document.documentElement.dataset.host = host;
 
 const MOVE_FAILED = "Couldn’t move card. Try again.";
 const DRAG_TYPE = "application/x-lunar-card";

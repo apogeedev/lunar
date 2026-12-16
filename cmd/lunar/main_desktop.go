@@ -1,0 +1,79 @@
+//go:build darwin && desktop
+
+package main
+
+import (
+	"context"
+	"embed"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+
+	"github.com/apogeedev/lunar/internal/desktop"
+	"github.com/apogeedev/lunar/internal/desktopenv"
+	"github.com/apogeedev/lunar/internal/profile"
+)
+
+// The Mac app. It takes no arguments, and its data root comes from
+// desktopProfile, which each kind of build defines for itself:
+//
+//	-tags desktop,production   the app, on the user's profile
+//	-tags desktop              a development build, on a profile of its own
+//	-tags desktop,fixture      scripted agents, on a temporary root
+func main() {
+	if err := runDesktop(); err != nil {
+		fmt.Fprintln(os.Stderr, "lunar:", err)
+		desktop.ShowError("Lunar could not start", err.Error())
+		os.Exit(1)
+	}
+}
+
+// runDesktop returns only if the app could not start. Quit exits the process.
+func runDesktop() error {
+	ignored, err := desktopenv.Setup()
+	if err != nil {
+		return err
+	}
+	if ignored > 0 {
+		fmt.Fprintf(os.Stderr, "lunar: ignored %d entries of %s that are not absolute paths\n", ignored, desktopenv.OverrideVar)
+	}
+	name, root, err := desktopProfile()
+	if err != nil {
+		return err
+	}
+	host, err := desktop.New(desktop.Options{Name: name, Description: "Version " + Version + " (" + buildCommit() + ")"})
+	if err != nil {
+		return err
+	}
+	lock, err := profile.AcquireDesktop(root)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	web, err := embeddedWeb()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	app, err := openApplication(ctx, root, applicationOptions{Web: desktopWeb{web}})
+	if err != nil {
+		return err
+	}
+	app.Start(ctx)
+	return host.Run(app.Handler, func() error { return errors.Join(app.Stop(), lock.Close()) })
+}
+
+//go:embed desktop/platform.js
+var desktopFiles embed.FS
+
+// desktopWeb is the page with the app's own platform.js in place of the
+// browser's.
+type desktopWeb struct{ fs.FS }
+
+func (w desktopWeb) Open(name string) (fs.File, error) {
+	if name == "platform.js" {
+		return desktopFiles.Open("desktop/platform.js")
+	}
+	return w.FS.Open(name)
+}

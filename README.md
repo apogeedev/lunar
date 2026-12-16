@@ -263,6 +263,38 @@ tools/build.sh --launch -data /tmp/lunar-demo -addr 127.0.0.1:0
 LUNAR_DATA=/tmp/lunar-demo tools/build.sh --launch -addr 127.0.0.1:0
 ```
 
+One data root is used either by any number of `lunar` commands or by the Mac app
+below, never by both. Whichever starts second says so and exits. The file
+`profile.lock` in the data root is for this; Lunar 1.0.0 and older ignore it.
+
+### Mac app
+
+The same board can run in a window of its own, without a port or a browser. There
+is no `.app` yet, only an executable, which needs a Mac with the Xcode command
+line tools to build:
+
+```sh
+go build -tags desktop,production -o /tmp/lunar-app ./cmd/lunar
+```
+
+It takes no flags. The tags choose its data root, whatever `LUNAR_DATA` and the
+current directory are:
+
+| Tags | Data root |
+| --- | --- |
+| `desktop,production` | `~/Library/Application Support/Lunar/profiles/default` |
+| `desktop` | `~/Library/Application Support/Lunar Dev/profiles/default`, with the web inspector |
+| `desktop,fixture`, with or without `production` | `$LUNAR_DESKTOP_ROOT`, with scripted agents for checks |
+
+`LUNAR_DESKTOP_ROOT` must name an existing directory inside a temporary one that
+only you can access, such as one made by `mktemp -d`. Otherwise the app does not
+start. It holds what WebKit stores, too.
+
+Links to other sites do not open in the app yet, and neither does the sign-in page
+of a runtime. Closing the window quits the app; agents go on in tmux. Tools
+outside the usual install directories can be named in `LUNAR_TOOL_PATH`, as
+[internal/desktopenv](internal/desktopenv/desktopenv.go) describes.
+
 The product data root is separate from the `.bdd` workspace used to develop this
 repository.
 

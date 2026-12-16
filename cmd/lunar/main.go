@@ -3,33 +3,19 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"syscall"
 	"time"
+
+	"github.com/apogeedev/lunar/internal/profile"
 )
 
 const defaultAddr = "127.0.0.1:7420"
-
-func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
-	if errors.Is(err, flag.ErrHelp) {
-		return
-	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "lunar:", err)
-		os.Exit(1)
-	}
-}
 
 // run serves the Overview until ctx is cancelled.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -48,6 +34,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// Shared with other commands, but not with the Mac app.
+	lock, err := profile.AcquireCLI(root)
+	if err != nil {
+		return err
+	}
+	defer lock.Close() // last, after the stores
 	app, err := openApplication(ctx, root, applicationOptions{Log: stderr})
 	if err != nil {
 		return err

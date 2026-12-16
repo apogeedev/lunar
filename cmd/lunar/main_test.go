@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/folderpick"
+	"github.com/apogeedev/lunar/internal/profile"
 	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
@@ -419,6 +421,58 @@ func TestRunServesBoardWithoutTools(t *testing.T) {
 	do("GET", "api/runtimes", "", http.StatusOK, `"state":"missing"`)
 	cancel()
 	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The Mac app has its root alone, while commands share theirs.
+func TestRunAndTheAppExcludeEachOther(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "data")
+	args := []string{"-addr", "127.0.0.1:0", "-data", root}
+	lock, err := profile.AcquireDesktop(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run(t.Context(), args, io.Discard, io.Discard); !errors.Is(err, profile.ErrInUse) {
+		t.Errorf("with the app running: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "board")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the refused command opened the stores: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	out, in := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		err := run(ctx, args, in, io.Discard)
+		in.CloseWithError(err)
+		done <- err
+	}()
+	if _, err := bufio.NewReader(out).ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := profile.AcquireDesktop(root); !errors.Is(err, profile.ErrInUse) {
+		t.Errorf("the app with a command running: %v", err)
+	}
+	shared, err := profile.AcquireCLI(root)
+	if err != nil {
+		t.Fatalf("a second command: %v", err)
+	}
+	if err := shared.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if lock, err = profile.AcquireDesktop(root); err != nil {
+		t.Fatalf("after the command ended: %v", err)
+	}
+	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
 }
