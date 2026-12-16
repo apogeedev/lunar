@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The drawing of cmd/lunar/web/favicon.ico, in its 48 unit grid, on the plate
+       of a macOS icon. Lunar.icns is made from this file: tools/macos/icon.sh -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#F7F5EE"/>
+  <g transform="translate(188 137.4) scale(13.5)">
+    <path fill="#52745C" d="M21.77 8.29A14.26 14.26 0 1 0 37.14 25.81A11.66 11.66 0 0 1 21.77 8.29Z"/>
+    <circle cx="37.5" cy="9" r="2.25" fill="#94703C"/>
+    <rect x="4.5" y="39" width="39" height="3" rx="1.5" fill="#52745C" fill-opacity=".75"/>
+    <rect x="10.6" y="44.6" width="26.8" height="2.7" rx="1.35" fill="#52745C" fill-opacity=".4"/>
+  </g>
+</svg>

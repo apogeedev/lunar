@@ -1,7 +1,11 @@
-.PHONY: build test webtest integration smoke smoke-full smoke-setup
+.PHONY: build app test webtest integration smoke smoke-full smoke-setup
 
 build:
 	tools/build.sh
+
+# bin/Lunar.app, on macOS only. Nothing else here needs it. See docs/MACOS_APP.md.
+app:
+	tools/app.sh
 
 test:
 	go test ./...

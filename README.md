@@ -269,16 +269,19 @@ below, never by both. Whichever starts second says so and exits. The file
 
 ### Mac app
 
-The same board can run in a window of its own, without a port or a browser. There
-is no `.app` yet, only an executable, which needs a Mac with the Xcode command
-line tools to build:
+The same board can run in a window of its own, without a port or a browser. On a
+Mac with Apple silicon and the Xcode command line tools, build `bin/Lunar.app`:
 
 ```sh
-go build -tags desktop,production -o /tmp/lunar-app ./cmd/lunar
+make app
 ```
 
-It takes no flags. The tags choose its data root, whatever `LUNAR_DATA` and the
-current directory are:
+The app needs nothing from the checkout and can be moved anywhere on that Mac. It
+is not signed for other Macs. [docs/MACOS_APP.md](docs/MACOS_APP.md) has the
+requirements and the development and test variants.
+
+It takes no flags. The Go build tags choose its data root, whatever `LUNAR_DATA`
+and the current directory are:
 
 | Tags | Data root |
 | --- | --- |
