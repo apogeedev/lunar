@@ -793,7 +793,9 @@ dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset:
 /* No composer box follows an ended run. */
 .conversation.ended .reading { padding-bottom: 20px; }
 .conversation .reading :is(summary, pre, a, button):focus-visible { outline: 2px solid var(--work); outline-offset: -2px; }
-.conversation .earlier:not([hidden]) { display: block; margin: 0 auto 12px; }
+/* Over the gap above the messages it stands for, so that it moves nothing as it
+   comes and goes. */
+.conversation .earlier { position: absolute; right: 0; left: 0; margin: 0; overflow: hidden; color: var(--muted); font: 10.5px/15px ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center; text-overflow: ellipsis; white-space: nowrap; transform: translateY(-16px); pointer-events: none; }
 .empty { color: var(--muted); }
 .conversation .divider { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; color: var(--muted); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center; }
 .conversation .divider::before, .conversation .divider::after { content: ""; flex: 1; min-width: 16px; height: 1px; background: var(--line-soft); }

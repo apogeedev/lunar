@@ -73,6 +73,29 @@ try {
   // How many visible elements within a node are animated.
   const pulsing = (n) => n.getAnimations({ subtree: true }).filter((a) => a.effect.target.checkVisibility()).length;
 
+  // Holds the requests for earlier events of a run until released, one by one.
+  // While `failing`, they fail instead.
+  const holdPages = async (run) => {
+    const url = new RegExp(`/api/runs/${run}/events\\?.*before=`);
+    const waiting = [];
+    const pages = { count: 0, most: 0, failing: false };
+    await page.route(url, async (route) => {
+      pages.count++;
+      if (pages.failing) return route.abort();
+      const response = await route.fetch();
+      await new Promise((done) => {
+        waiting.push(done);
+        pages.most = Math.max(pages.most, waiting.length);
+      });
+      await route.fulfill({ response });
+    });
+    pages.asked = async (n) => { if (!await until(() => waiting.length > 0 && pages.count === n)) throw new Error(`${pages.count} requests for earlier events, not ${n}`); };
+    pages.release = () => waiting.shift()();
+    pages.stop = () => page.unroute(url);
+    return pages;
+  };
+  const atTop = () => reading.evaluate((n) => n.scrollTop === 0);
+
   step("Sidebar and board");
   check("both agents are listed", await until(async () => (await rail.count()) === 2));
   check("board states are worded", await until(async () => (await boardState(first).textContent()) === "Working" && (await boardState(second).textContent()).includes("Needs input")));
@@ -99,21 +122,27 @@ try {
   check("only the safe link is a link", (await view.locator(".markdown a").allTextContents()).join() === "good");
 
   step("Page older events");
-  await reading.evaluate((n) => { n.scrollTop = 0; });
+  const pager = view.locator(".earlier");
+  const olderPage = await holdPages(one);
+  await reading.hover();
+  await page.mouse.wheel(0, -20000);
+  await olderPage.asked(1);
+  check("at the top, a line says that more is on its way", await until(() => atTop()) && (await pager.textContent()) === "Loading earlier messages…" && await pager.isVisible());
+  check("and there is no button for it", (await view.getByRole("button", { name: /earlier/i }).count()) === 0);
   const oldest = view.getByText("Earlier turn number 36", { exact: true });
   const firstRow = (await view.locator(".turns > article").first().textContent());
   const anchor = view.locator(".turns > article").filter({ hasText: firstRow }).first();
   const y = (await anchor.boundingBox()).y;
-  const pager = view.locator(".earlier");
-  await pager.focus({ preventScroll: true });
-  await page.keyboard.press("Enter");
+  await olderPage.release();
   check("older turns arrive", await until(async () => (await view.getByText("Earlier turn number 0", { exact: true }).count()) === 1));
   check("none dropped", (await oldest.count()) === 1 && (await view.locator(".message:not([data-sent])").count()) === 233);
   check("the first visible row stays", Math.abs((await anchor.boundingBox()).y - y) < 2, `${(await anchor.boundingBox()).y} vs ${y}`);
   check("the start is dated once it is loaded", /^[A-Z][a-z]{2} \d+ · \d\d:\d\d · session started$/.test(await view.locator(".opening").textContent()) && await view.locator(".opening").isVisible());
-  check("no control is left after the final page", await pager.isHidden());
-  check("and its focus moves to the transcript", await focused(reading));
-  check("which shows no outline", await reading.evaluate((n) => n.matches(":focus-visible") && getComputedStyle(n).outlineStyle === "none"));
+  check("no loading line is left after the final page", await pager.isHidden());
+  await olderPage.stop();
+  await page.keyboard.press("Tab");
+  await reading.focus();
+  check("the focused transcript shows no outline", await reading.evaluate((n) => n.matches(":focus-visible") && getComputedStyle(n).outlineStyle === "none"));
 
   step("Scrolled up while output arrives");
   const tool = view.locator(".tool summary").first();
@@ -134,7 +163,7 @@ try {
   step("Switch between cards");
   await rail.filter({ hasText: "Second card" }).click();
   check("the other transcript shows", await shows("Second agent here") && (await view.getByText("Followed turn").count()) === 0);
-  check("a short transcript offers no earlier page", await view.locator(".earlier").isHidden());
+  check("a short transcript loads no earlier page", await view.locator(".earlier").isHidden());
   check("its status follows", await until(async () => (await header.textContent()).includes("Needs input")));
   seed("append", two, [["resolved", { id: "q", answers: [{ selected: ["B"] }] }], ["message", { id: "i", role: "user", content: [{ type: "image" }] }]]);
   check("the answered question is recapped", await shows("✓ B") && await shows("[Image"));
@@ -633,6 +662,124 @@ try {
   const over = await atWidths("ended", async () => (await bottom(reading)) - (await bottom(statusLine)));
   check("an ended run keeps some space below its last line", over.every((n) => within(n, 16, 24)), over.join());
   await page.unroute("**/interaction");
+
+  step("Earlier messages load while scrolling up");
+  const numbers = () => view.locator(".turns > .message").evaluateAll((n) => n.map((m) => /Numbered (\d+)$/.exec(m.textContent)?.[1]).filter(Boolean).map(Number));
+  const inOrder = (list, from, to) => list.length === to - from + 1 && list.every((n, i) => n === from + i);
+  const numbered = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => say(`n${from + i}`, `Numbered ${from + i}`));
+  // The first message in view, and where it is.
+  const firstSeen = () => reading.evaluate((n) => {
+    const { top } = n.getBoundingClientRect();
+    const seen = [...n.querySelectorAll(".turns > .message")].find((m) => m.getBoundingClientRect().bottom > top);
+    return { text: seen.textContent, y: seen.getBoundingClientRect().top };
+  });
+  const whereIs = (text) => view.locator(".turns > .message").evaluateAll((n, text) => n.find((m) => m.textContent === text).getBoundingClientRect().top, text);
+  const stays = async (seen) => { const y = await whereIs(seen.text); return [Math.abs(y - seen.y) < 2, `${seen.text}: ${seen.y} to ${y}`]; };
+  const eighth = (await api("/api/cards", { project, prompt: "Eighth card" })).id;
+  const k = seed("start", eighth);
+  started.push(k);
+  // Pages start at events 452, 252 and 52; the call is the first of the latest.
+  seed("append", k, [...numbered(1, 451), call("k", "Bash", { command: "kept" }), ...numbered(452, 650)]);
+  const pages = await holdPages(k);
+  await rail.filter({ hasText: "Eighth card" }).click();
+  await shows("Numbered 650");
+  await until(async () => (await gap()) < 2);
+  await page.waitForTimeout(500);
+  check("none load for a reader at the end", pages.count === 0, String(pages.count));
+  const kept = rows.first();
+  await kept.locator("summary").evaluate((n) => { n.click(); n.focus({ preventScroll: true }); });
+  // Three quarters of a viewport away from the top.
+  await reading.evaluate((n) => { n.scrollTop = n.clientHeight * 0.75; });
+  await pages.asked(1);
+  check("a page is asked for before the top is reached", !(await atTop()));
+  for (const top of [200, 400, 100, 0, 150, 60]) {
+    await reading.evaluate((n, top) => { n.scrollTop = top; }, top);
+    await page.waitForTimeout(40);
+  }
+  seed("append", k, numbered(651, 655));
+  check("live output arrives meanwhile", await shows("Numbered 655"));
+  let seen = await firstSeen();
+  await pages.release();
+  await until(async () => (await numbers())[0] === 252);
+  check("the first message in view stays in place", ...await stays(seen));
+  check("the open call stays open, with the focus", await kept.evaluate((n) => n.open && n.contains(document.activeElement)));
+  check("nothing is dropped or repeated", inOrder(await numbers(), 252, 655));
+  await page.waitForTimeout(500);
+  check("one page came, by one request", pages.count === 1 && pages.most === 1, `${pages.count} requests, ${pages.most} at once`);
+  check("and the reader does not follow the end", (await gap()) > 1000);
+
+  pages.failing = true;
+  await reading.evaluate((n) => { n.scrollTop = 0; });
+  check("a failed load says so", await until(async () => (await pager.textContent()) === "Couldn’t load earlier messages. Retrying…" && await pager.isVisible()));
+  if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "earlier-failed.png") });
+  for (const top of [80, 0, 40, 0]) {
+    await reading.evaluate((n, top) => { n.scrollTop = top; }, top);
+    await page.waitForTimeout(100);
+  }
+  await page.waitForTimeout(1500);
+  check("it is not tried again at once, however much the reader scrolls", pages.count === 2, String(pages.count));
+  check("what was shown stays", inOrder(await numbers(), 252, 655));
+  pages.failing = false;
+  seen = await firstSeen();
+  await pages.asked(3);
+  check("after a pause it is, without any action", await until(async () => (await pager.textContent()) === "Loading earlier messages…"));
+  await pages.release();
+  check("and the page arrives", await until(async () => inOrder(await numbers(), 52, 655)));
+  check("with the reader's place kept", ...await stays(seen));
+  check("and the line gone", await pager.isHidden());
+  await pages.stop();
+  await page.waitForTimeout(500);
+
+  const requested = [];
+  page.on("request", (r) => { if (/[?&]before=/.test(r.url())) requested.push(r.url()); });
+  await reading.focus();
+  check("the keyboard goes on to the first message", await until(async () => { await page.keyboard.press("PageUp"); return (await numbers())[0] === 1 && await atTop(); }, 20000));
+  check("with all of them there once", inOrder(await numbers(), 1, 655));
+  check("the start is dated and no line is left", await view.locator(".opening").isVisible() && await pager.isHidden());
+  await page.keyboard.press("End");
+  await until(async () => (await gap()) < 2);
+  await page.keyboard.press("Home");
+  await until(() => atTop());
+  await page.waitForTimeout(500);
+  check("and nothing more is asked for", requested.length === 1, requested.join(" "));
+  seed("end", k);
+  await shows("Transcript is read-only");
+  await page.reload();
+  await shows("Numbered 655");
+  await reading.focus();
+  check("an ended run pages back the same way", await until(async () => { await page.keyboard.press("Home"); return (await numbers())[0] === 1; }) && inOrder(await numbers(), 1, 655) && (await view.getByRole("button", { name: /earlier/i }).count()) === 0);
+
+  step("A latest page too short to scroll");
+  const ninth = (await api("/api/cards", { project, prompt: "Ninth card" })).id;
+  const q = seed("start", ninth);
+  started.push(q);
+  seed("append", q, [say("top", "Before the calls"), ...Array.from({ length: 500 }, (_, i) => call(`q${i}`, "Bash", { command: `call ${i}` }))]);
+  await rail.filter({ hasText: "Ninth card" }).click();
+  check("earlier pages load by themselves", await shows("Before the calls") && await until(async () => (await rows.count()) === 500) && (await group.count()) === 1);
+  check("to the start", await view.locator(".opening").isVisible() && await pager.isHidden());
+  seed("append", q, numbered(1, 40));
+  check("and the reader still follows the end", await shows("Numbered 40") && await until(async () => (await gap()) < 2));
+
+  step("An open group that an earlier page adds calls to");
+  const tenth = (await api("/api/cards", { project, prompt: "Tenth card" })).id;
+  const z = seed("start", tenth);
+  started.push(z);
+  seed("append", z, [...numbered(1, 300), ...Array.from({ length: 150 }, (_, i) => call(`z${i}`, "Bash", { command: `call ${i}` })), ...numbered(301, 400)]);
+  const joined = await holdPages(z);
+  await rail.filter({ hasText: "Tenth card" }).click();
+  await shows("Numbered 400");
+  await group.locator(":scope > summary").evaluate((n) => n.click());
+  await reading.evaluate((n) => { n.scrollTop = 0; });
+  await joined.asked(1);
+  const firstCall = rows.filter({ hasText: /call 50(?!\d)/ });
+  const callAt = (await firstCall.boundingBox()).y;
+  await joined.release();
+  await until(async () => (await rows.count()) === 150);
+  const callNow = (await firstCall.boundingBox()).y;
+  check("keeps the calls in view in place", Math.abs(callNow - callAt) < 2, `${callAt} to ${callNow}`);
+  await page.waitForTimeout(500);
+  check("and loads no further page", joined.count === 1, String(joined.count));
+  await joined.stop();
 
   step("Lunar's runs cannot be read");
   seed("append", e, [["status", { state: "working" }]]);

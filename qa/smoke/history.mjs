@@ -231,8 +231,10 @@ try {
   await shows("Inherited turn 0");
   check("the call is alone at first", (await call.count()) === 1 && (await segment.locator(".cluster").count()) === 0);
   const older = await hold(new RegExp(`/api/runs/${source}/events\\?.*before=32(&|$)`));
-  await segment.getByRole("button", { name: "Show earlier messages" }).press("Enter");
+  await view.locator(".reading").evaluate((n) => { n.scrollTop = 0; });
   await older.held();
+  check("a line says that more is on its way", (await segment.locator(".earlier").textContent()) === "Loading earlier messages…" && (await view.getByRole("button", { name: /earlier/i }).count()) === 0);
+  await shot(page, "earlier");
   const after = call.filter({ hasText: "after" }).locator("summary");
   await after.focus();
   const was = (await after.boundingBox()).y;
@@ -244,6 +246,54 @@ try {
   check("and the reader's place kept", Math.abs(moved) < 2, String(moved));
   await segment.locator(".cluster > summary").click();
   check("the group still closes", await after.isHidden());
+
+  step("Scrolling up through every inherited part");
+  const deep = (await api("/api/cards", { project, prompt: "Deep card" })).id;
+  const turns = (name) => Array.from({ length: 450 }, (_, i) => say(`${name}${i}`, `${name} ${i}`));
+  const eldest = start(deep);
+  append(eldest, turns("Eldest"));
+  seed("end", eldest);
+  const middle = seed("continue", eldest);
+  started.push(middle);
+  append(middle, turns("Middle"));
+  seed("end", middle);
+  const newestRun = seed("continue", middle);
+  started.push(newestRun);
+  append(newestRun, turns("Newest"));
+  const flight = {}; // for each run, the requests for earlier events now and at most
+  const isOlder = (r) => /\/api\/runs\/([^/]+)\/events\?.*before=/.exec(r.url())?.[1];
+  page.on("request", (r) => {
+    const id = isOlder(r);
+    if (!id) return;
+    const of = flight[id] ??= { now: 0, most: 0, all: 0 };
+    of.all++;
+    of.most = Math.max(of.most, ++of.now);
+  });
+  for (const over of ["requestfinished", "requestfailed"]) page.on(over, (r) => { if (isOlder(r)) flight[isOlder(r)].now--; });
+  await page.goto(`${server.url}/#conversation=${deep}&run=${newestRun}`);
+  await shows("Newest 449");
+  const texts = () => view.locator(".turns > .message").evaluateAll((n) => n.filter((m) => m.checkVisibility()).map((m) => /(Eldest|Middle|Newest) \d+$/.exec(m.textContent)?.[0]));
+  const order = ["Eldest", "Middle", "Newest"].flatMap((name) => Array.from({ length: 450 }, (_, i) => `${name} ${i}`));
+  // Whatever shows is the end of the whole, at every step.
+  let gapless = true, steps = 0, all = [];
+  await view.locator(".reading").hover();
+  await until(async () => {
+    await page.mouse.wheel(0, -5000);
+    await page.waitForTimeout(30);
+    all = await texts();
+    steps++;
+    gapless &&= all.join() === order.slice(-all.length).join();
+    return all.length === order.length;
+  }, 40000);
+  check("reaches the first message of the first", all.join() === order.join(), `${all.length} of ${order.length}`);
+  check("with no gap on the way", gapless && steps > 3, `${steps} steps`);
+  check("one request at a time for each", Object.keys(flight).length === 3 && Object.values(flight).every(({ most }) => most === 1), JSON.stringify(flight));
+  const total = () => Object.values(flight).reduce((sum, { all }) => sum + all, 0);
+  const enough = total();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Home");
+  await page.waitForTimeout(500);
+  check("and none once all is there", total() === enough && (await view.locator(".earlier:visible").count()) === 0);
 
   step("Links that name no run of the card");
   for (const [what, run] of [["another card's run", foreign], ["an unknown run", "nope"], ["an empty run", ""], ["a dot run", "."], ["a dot-dot run", ".."]]) {

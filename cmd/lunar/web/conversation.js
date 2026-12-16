@@ -594,20 +594,85 @@ function holdFocus(list, nodes) {
 const heldAlone = (rows, list) =>
   rows.some((row) => row.parentElement === list && (row.open || row.contains(document.activeElement)));
 
+// --- Earlier messages ---
+
+// Whether a part of the transcript, going by the events it holds, has earlier ones.
+const lacksStart = (events) => events.length > 0 && events[0].seq > 1;
+
+// Loads the events before those a part of the transcript holds, a page at a
+// time, whenever the top of its `list` is within a viewport's height of what
+// `scroller` shows. `held()` is the events, `add(page)` puts more in front and
+// draws them. `check` is to be called when either of the two nodes scrolled or
+// changed its size; `line` says what is going on, and goes right before the list.
+function earlierPages({ scroller, list, run, held, add }) {
+  const line = el("p", { class: "earlier", hidden: "" });
+  let closed = false;
+  let loading = false;
+  let pause = null; // the timer of the next try, after a failed one
+
+  const near = () => {
+    if (!list.checkVisibility()) return false;
+    const view = scroller.getBoundingClientRect();
+    const { top } = list.getBoundingClientRect();
+    return top > view.top - view.height && top < view.bottom + view.height;
+  };
+
+  async function check() {
+    if (closed || loading || pause !== null || !lacksStart(held()) || !near()) return;
+    loading = true;
+    line.textContent = "Loading earlier messages…";
+    line.hidden = false;
+    try {
+      const page = await loadEvents(run().id, { before: held()[0].seq, limit: PAGE });
+      if (closed) return;
+      // Asking again at once would bring the same.
+      if (!page.length) throw new Error("the record has no earlier events");
+      line.hidden = true;
+      // Others may have come in front since this was asked for.
+      const lacking = page.filter((event) => event.seq < held()[0].seq);
+      if (lacking.length) add(lacking);
+    } catch (error) {
+      console.warn(error);
+      if (closed) return;
+      line.textContent = "Couldn’t load earlier messages. Retrying…";
+      line.hidden = false;
+      pause = setTimeout(() => {
+        pause = null;
+        line.hidden = true;
+        check();
+      }, ENDED_MS);
+    }
+    loading = false;
+    check(); // a page can draw as little as one more call in a closed group
+  }
+
+  return { line, check, close: () => { closed = true; clearTimeout(pause); } };
+}
+
 // --- Inherited history ---
 
 // What a continued run inherited from one ancestor: its record up to `through`,
-// read once and shown without any control over it. `place` keeps the reader's
-// position while the segment changes.
-function segment({ run, through }, label, place) {
+// shown without any control over it. `place` keeps the reader's position in
+// `scroller` while the segment changes. It starts out hidden (see reveal()).
+function segment({ run, through }, label, scroller, place) {
   let events = [];
   let closed = false;
-  const earlier = el("button", { type: "button", class: "earlier", hidden: "" }, "Show earlier messages");
+  let loaded = false;
   const note = el("p", { class: "empty" }, "Loading earlier conversation…");
   const list = el("div", { class: "turns" });
-  const node = el("section", { class: "segment", "aria-label": label },
+  const earlier = earlierPages({
+    scroller,
+    list,
+    run: () => run,
+    held: () => events,
+    add: (page) => {
+      events = page.concat(events);
+      place(draw);
+    },
+  });
+  const node = el("section", { class: "segment", "aria-label": label, hidden: "" },
     // No anchor: an earlier page goes in below it, above what is being read.
-    el("p", { class: "divider" }, label), earlier, note, list);
+    el("p", { class: "divider" }, label), note, earlier.line, list);
   const nodes = new Map(); // every key of an item -> { node }, as last drawn
 
   function draw() {
@@ -653,38 +718,36 @@ function segment({ run, through }, label, place) {
       return node;
     }));
     restoreFocus();
-    note.hidden = shown.length > 0;
+    note.hidden = shown.length > 0 || lacksStart(events);
     note.textContent = "No messages were recorded.";
-    const more = events.length > 0 && events[0].seq > 1;
-    if (!more && document.activeElement === earlier) node.closest(".reading")?.focus({ preventScroll: true });
-    earlier.hidden = !more;
   }
 
+  // The latest page. Those before it follow as the reader comes near.
   async function read() {
-    const before = events[0]?.seq ?? through + 1;
     try {
-      const page = through ? await loadEvents(run.id, { before, limit: PAGE }) : [];
+      const page = through ? await loadEvents(run.id, { before: through + 1, limit: PAGE }) : [];
       if (closed) return;
-      events = page.filter((event) => event.seq < before).concat(events);
+      events = page;
+      loaded = true;
       place(draw);
     } catch (error) {
       console.warn(error);
-      if (!closed && !events.length) {
-        note.textContent = "Couldn’t read this part of the history. Retrying…";
-        setTimeout(() => { if (!closed) read(); }, ENDED_MS);
-      }
+      if (closed) return;
+      note.textContent = "Couldn’t read this part of the history. Retrying…";
+      setTimeout(() => { if (!closed) read(); }, ENDED_MS);
     }
   }
 
-  earlier.addEventListener("click", async () => {
-    if (earlier.hasAttribute("aria-busy")) return;
-    earlier.setAttribute("aria-busy", "true");
-    await read();
-    earlier.removeAttribute("aria-busy");
-  });
-
   read();
-  return { node, close: () => { closed = true; } };
+  return {
+    node,
+    whole: () => loaded && !lacksStart(events),
+    check: earlier.check,
+    close: () => {
+      closed = true;
+      earlier.close();
+    },
+  };
 }
 
 // --- Pending launch: folder trust and delivery of the first prompt ---
@@ -865,7 +928,6 @@ function conversation(card, pinned, run) {
   // Announced when it changes, so the time, which always does, stays outside.
   const state = el("span", { class: "state", role: "status" });
   const took = el("span", { class: "took" });
-  const earlier = el("button", { type: "button", class: "earlier", hidden: "" }, "Show earlier messages");
   const list = el("div", { class: "turns" });
   const empty = el("p", { class: "empty" }, "Loading conversation…");
   const inherited = el("div", { class: "inherited" });
@@ -874,8 +936,18 @@ function conversation(card, pinned, run) {
   // The last line. It takes no space while empty, so tick() keeps a reader at
   // the end there as turns start and stop.
   const working = el("p", { class: "working" }, dot(), el("span"));
-  const scroller = el("div", { class: "reading", tabindex: "0", role: "region", "aria-label": "Transcript" },
-    inherited, boundary, opening, earlier, empty, list, working);
+  const scroller = el("div", { class: "reading", tabindex: "0", role: "region", "aria-label": "Transcript" });
+  const earlier = earlierPages({
+    scroller,
+    list,
+    run: () => current.run,
+    held: () => events,
+    add: (page) => {
+      events = page.concat(events);
+      draw();
+    },
+  });
+  scroller.append(inherited, boundary, opening, empty, earlier.line, list, working);
   let deciding = null; // the controls of a pending request, while the run is live
   let decidingId = null; // the request they show
   const jump = el("button", { type: "button", class: "jump", hidden: "" }, icon(DOWN, 11, 2, ROUND), "Jump to latest");
@@ -932,6 +1004,7 @@ function conversation(card, pinned, run) {
     else if (scroller.scrollTop < lastTop) follow = false;
     lastTop = scroller.scrollTop;
     jump.hidden = follow;
+    loadEarlier();
   });
   jump.addEventListener("click", () => {
     follow = true;
@@ -944,9 +1017,31 @@ function conversation(card, pinned, run) {
   const resized = new ResizeObserver(() => { if (follow) toEnd(); });
   resized.observe(scroller);
 
+  // Besides a scroll, a larger window or a group that is closed can bring the
+  // top of a part near, with nothing left to scroll.
+  function loadEarlier() {
+    earlier.check();
+    for (const part of segments ?? []) part.check();
+  }
+  const refitted = new ResizeObserver(loadEarlier);
+  for (const node of [scroller, inherited, list]) refitted.observe(node);
+
+  // Shows an inherited part once all that comes after it is loaded, so that
+  // nobody scrolls up past messages that are still missing.
+  function reveal() {
+    let whole = loaded && !lacksStart(events);
+    for (const part of (segments ?? []).toReversed()) {
+      if (!whole) return;
+      part.node.hidden = false;
+      whole = part.whole();
+    }
+  }
+
   // Runs a change, then follows the end or keeps put the first visible row that
   // is still shown afterwards: a merge or a closed group can take the first away.
   function keepingPlace(change) {
+    // The event of a scroll up may still be on its way.
+    if (scroller.scrollTop < lastTop && !atBottom()) follow = false;
     const top = scroller.getBoundingClientRect().top;
     const held = follow ? [] : [...scroller.querySelectorAll("[data-anchor]")]
       .filter((node) => node.checkVisibility())
@@ -955,7 +1050,10 @@ function conversation(card, pinned, run) {
     change();
     if (follow) toEnd();
     else {
-      const anchor = held.find(({ node }) => node.isConnected && node.checkVisibility());
+      const left = held.filter(({ node }) => node.isConnected && node.checkVisibility());
+      // Earlier messages go in below a divider, and earlier calls below the head
+      // of an open group, so either would push down what is being read.
+      const anchor = left.find(({ node }) => !node.matches(".divider, .cluster[open] > summary")) ?? left[0];
       if (anchor) scroller.scrollTop += anchor.node.getBoundingClientRect().top - anchor.box.top;
     }
     jump.hidden = follow || atBottom();
@@ -1041,7 +1139,7 @@ function conversation(card, pinned, run) {
     const cut = rounds.findIndex(({ user }) => user >= hidden);
     const visible = (cut < 0 ? rounds : rounds.slice(0, cut)).map(({ node }) => node);
     arrange(list, [...visible, ...sent.map(({ node }) => node)]);
-    empty.hidden = visible.length > 0 || decidingId !== null || (record.loaded && sent.length > 0);
+    empty.hidden = visible.length > 0 || decidingId !== null || (record.loaded && sent.length > 0) || lacksStart(events);
   }
 
   // Draws the messages `wanted`, [{ id, text }], just as their rounds will be, and
@@ -1093,12 +1191,10 @@ function conversation(card, pinned, run) {
       deciding?.confirmed(shown.filter((block) => block.resolved && !unconfirmed(current.run.runtime, block.request, block.resolved))
         .flatMap((block) => block.keys.map((key) => key.slice("request:".length))));
       empty.textContent = "No messages recorded yet.";
-      const more = events.length > 0 && events[0].seq > 1;
-      if (!more && document.activeElement === earlier) scroller.focus({ preventScroll: true });
-      earlier.hidden = !more;
       // A continued run has a divider of its own.
       opening.hidden = events[0]?.seq !== 1 || Boolean(current.run.lineage);
       setText(opening, `${shortDate(current.run.createdAt)} · session started`);
+      reveal();
     });
   }
 
@@ -1123,9 +1219,10 @@ function conversation(card, pinned, run) {
       record.loaded = true;
       record.last = events.at(-1)?.seq ?? 0;
       if (!more) record.done = turn;
-      if (lacking.length || fresh.length || !loaded) draw();
-      else composing?.refresh();
+      const first = !loaded;
       loaded = true;
+      if (lacking.length || fresh.length || first) draw();
+      else composing?.refresh();
     } catch (error) {
       console.warn(error);
       if (!loaded) empty.textContent = "Couldn’t read the conversation. Retrying…";
@@ -1136,21 +1233,6 @@ function conversation(card, pinned, run) {
     if (!closed) timer = setTimeout(read, more ? 0 : current.ended ? ENDED_MS : EVENTS_MS);
   }
 
-  earlier.addEventListener("click", async () => {
-    if (earlier.hasAttribute("aria-busy") || !events.length) return;
-    earlier.setAttribute("aria-busy", "true");
-    try {
-      const page = await loadEvents(current.run.id, { before: events[0].seq, limit: PAGE });
-      if (closed) return;
-      follow = false;
-      events = page.filter((event) => event.seq < events[0].seq).concat(events);
-      draw();
-    } catch (error) {
-      console.warn(error);
-    }
-    earlier.removeAttribute("aria-busy");
-  });
-
   // Puts what a continued run inherited above its own record, oldest first.
   function showAncestry({ run, ancestry, ancestryBroken }) {
     if (closed || !run.lineage) return;
@@ -1160,11 +1242,16 @@ function conversation(card, pinned, run) {
       segments = ancestry.map((part, i) => segment(part,
         i ? continued(part.run.runtime, ancestry[i - 1].run.runtime)
           : `Earlier conversation · ${name(part.run.runtime)} · ${shortDate(part.run.createdAt)}`,
-        keepingPlace));
+        scroller,
+        (change) => keepingPlace(() => {
+          change();
+          reveal();
+        })));
       inherited.replaceChildren(...segments.map((part) => part.node));
       boundary.textContent = ancestryBroken ? "The earlier history of this conversation can’t be shown."
         : ancestry.length ? continued(run.runtime, ancestry.at(-1).run.runtime) : "";
       boundary.hidden = !boundary.textContent;
+      reveal();
     });
   }
 
@@ -1315,7 +1402,9 @@ function conversation(card, pinned, run) {
     clearTimeout(timer);
     clearInterval(clock);
     banner.close();
+    earlier.close();
     for (const part of segments ?? []) part.close();
+    refitted.disconnect();
     composing?.close();
     resized.disconnect();
     deciding?.close();

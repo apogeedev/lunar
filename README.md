@@ -178,6 +178,7 @@ A card's details list all of its conversations, the live one first and then the
 ended ones, newest first. Each has a link to exactly that run,
 `#conversation=<card id>&run=<run id>`; browser Back returns to the card and the
 entry. A continued run shows the history it inherited above its own, read-only.
+Earlier messages of a long conversation load as you scroll up.
 Lunar keeps a summary of one to three lines for each run, made in the background
 by the newest Codex Luna model your account offers, at medium effort. These are
 real model calls on your Codex account, and they send the run's transcript,

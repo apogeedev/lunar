@@ -79,7 +79,7 @@ number of model turns, and the recap after a reload.
 | --- | --- |
 | V1 | `transcript.test.mjs`; `conversation` "Open, reload mid-stream", "Items split across pages", "Links to local files"; `internal/fileopen` and `TestOpenFileAPI` (which files open, and how) |
 | V2 | `conversation` "Scrolled up while output arrives", "Groups of tool calls", "A long repetitive edit", "A call merged out of its group", "Switch between cards"; `history` "A continuation", "An older inherited page that brings the call before a lone one" (inherited calls); `transcript.test.mjs` |
-| V3 | `conversation` "Page older events", "Scrolled up while output arrives", "Focus inside a streaming message", "Links to local files" |
+| V3 | `conversation` "Page older events", "Earlier messages load while scrolling up", "A latest page too short to scroll", "An open group that an earlier page adds calls to", "Scrolled up while output arrives", "Focus inside a streaming message", "Links to local files"; `history` "Scrolling up through every inherited part" |
 | V4 | `composer` "Composing", "A refused or unconfirmed send", "A message to an idle agent", "A message to an idle agent that goes wrong", "Drafts stay with their run"; `launcher` "Folder trust" (the first prompt as a message); `conversation` "End a session" |
 | V5 | `runtimes`, from "Folder and mode" to "end", for each installed CLI |
 
