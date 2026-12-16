@@ -795,7 +795,7 @@ func TestFailedSpawnFreesCard(t *testing.T) {
 	// tmux itself refuses.
 	real := f.m.tmux.bin
 	f.m.tmux.bin = filepath.Join(t.TempDir(), "tmux")
-	script := fmt.Sprintf("#!/bin/sh\n[ \"$6\" != new-session ] || { echo refused >&2; exit 1; }\nexec '%s' \"$@\"\n", real)
+	script := fmt.Sprintf("#!/bin/sh\ncase \" $* \" in *\" new-session \"*) echo refused >&2; exit 1 ;; esac\nexec '%s' \"$@\"\n", real)
 	if err := os.WriteFile(f.m.tmux.bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -829,7 +829,7 @@ func TestDirectoryRemovedBeforeSpawnRunsNothing(t *testing.T) {
 			if late {
 				// Only the gate can notice.
 				wrapper := filepath.Join(t.TempDir(), "tmux")
-				script := fmt.Sprintf("#!/bin/sh\n[ \"$6\" != new-session ] || /bin/rmdir '%s'\nexec '%s' \"$@\"\n", spec.Cwd, real)
+				script := fmt.Sprintf("#!/bin/sh\ncase \" $* \" in *\" new-session \"*) /bin/rmdir '%s' ;; esac\nexec '%s' \"$@\"\n", spec.Cwd, real)
 				if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
 					t.Fatal(err)
 				}
@@ -1141,5 +1141,45 @@ func TestGateRefusesAReplacedDirectory(t *testing.T) {
 				t.Fatal("the runtime was started", err)
 			}
 		})
+	}
+}
+
+// The tmux server outlives Lunar, so a restarted Lunar may have other places for
+// tools and sessions than the server was started with.
+func TestRestartRefreshesWorkerEnvironment(t *testing.T) {
+	f := newFixture(t)
+	t.Setenv("PATH", "/usr/bin:/bin")
+	t.Setenv("CODEX_HOME", "/old codex")
+	t.Setenv("XDG_DATA_HOME", "/old data")
+	t.Setenv("CLAUDE_CONFIG_DIR", "/old claude")
+	t.Setenv("LUNAR_TEST_OTHER", "old")
+	first := f.start("first")
+
+	t.Setenv("PATH", "/new tools;:/usr/bin:/bin")
+	t.Setenv("CODEX_HOME", "/new codex")
+	t.Setenv("CLAUDE_CONFIG_DIR", "/new claude")
+	t.Setenv("LUNAR_TEST_OTHER", "new")
+	os.Unsetenv("XDG_DATA_HOME") // restored by the Setenv above
+	f.open()
+	out := filepath.Join(f.root, "environment")
+	run, err := f.m.Start(context.Background(), f.spec("second"), "", func(Run) (Command, error) {
+		return Command{
+			Argv: []string{"/bin/sh", "-c", `printf '%s\n' "$PATH" "$CODEX_HOME" "$CLAUDE_CONFIG_DIR" "${XDG_DATA_HOME-unset}" "$LUNAR_TEST_OTHER" >"$0.new" && mv "$0.new" "$0"; exec sleep 60`, out},
+			// What an adapter sets is still the last word.
+			Env: []string{"CLAUDE_CONFIG_DIR=/adapter"},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Pane.ServerPID != first.Pane.ServerPID {
+		t.Fatal("the tmux server was not reused")
+	}
+	var got []byte
+	for deadline := time.Now().Add(5 * time.Second); got == nil && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		got, _ = os.ReadFile(out)
+	}
+	if want := "/new tools;:/usr/bin:/bin\n/new codex\n/adapter\nunset\nold\n"; string(got) != want {
+		t.Errorf("worker environment:\n%swant:\n%s", got, want)
 	}
 }

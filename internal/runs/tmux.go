@@ -103,13 +103,25 @@ func parsePane(line string) (paneRow, error) {
 	return paneRow{}, fmt.Errorf("unrecognized tmux pane %q: %w", line, ErrUncertain)
 }
 
+// refreshed are the variables a new session takes from Lunar rather than from
+// the tmux server, which outlives Lunar and keeps the environment it was started
+// with. They are where tools are found and where the runtimes keep their
+// sessions and sign-ins: Lunar reads those places by its own environment, so a
+// worker must use the same. One that Lunar does not have is unset.
+var refreshed = []string{"PATH", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"}
+
 // spawn starts argv in a new detached session marked as runID's, in one tmux
 // command sequence so that no session of ours is ever left unmarked.
 func (t tmux) spawn(ctx context.Context, socket, runID, cwd string, env, argv []string) (Pane, error) {
 	name := "lunar-" + runID
-	args := []string{"new-session", "-d", "-P", "-F", paneFormat, "-s", name, "-x", "200", "-y", "50",
+	var args []string
+	for i, v := range refreshed {
+		// Indexes clear of tmux's own entries, the same each time.
+		args = append(args, "set-option", "-g", fmt.Sprintf("update-environment[%d]", 100+i), v, ";")
+	}
+	args = append(args, "new-session", "-d", "-P", "-F", paneFormat, "-s", name, "-x", "200", "-y", "50",
 		// tmux expands formats in the start directory.
-		"-c", argument(strings.ReplaceAll(cwd, "#", "##"))}
+		"-c", argument(strings.ReplaceAll(cwd, "#", "##")))
 	for _, v := range env {
 		args = append(args, "-e", argument(v))
 	}

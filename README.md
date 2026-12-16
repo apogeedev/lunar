@@ -169,6 +169,9 @@ Change to another directory or pass `-data`. Naming a data root with `-data` or
 Each live run is a tmux session on a server of its own for the data root, with
 its socket under `/tmp/lunar-<uid>/`. Stopping Lunar leaves these sessions
 running, and the next start picks them up.
+A new run takes `PATH`, `HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+`XDG_CONFIG_HOME` and `XDG_DATA_HOME` from the Lunar that starts it, even when
+that tmux server was started by an earlier one with other values.
 The left bar lists the live runs under Agents, newest first; selecting one opens
 its conversation. Pointing at or focusing an agent rings its card, and a card
 highlights its agent. The bottom of the bar shows the running build as

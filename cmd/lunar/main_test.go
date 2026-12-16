@@ -379,6 +379,50 @@ func TestRunServesStopsAndRestarts(t *testing.T) {
 	}
 }
 
+// Without tmux or any agent CLI the board still works.
+func TestRunServesBoardWithoutTools(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out, in := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		err := run(ctx, []string{"-addr", "127.0.0.1:0", "-data", filepath.Join(t.TempDir(), "data")}, in, io.Discard)
+		in.CloseWithError(err)
+		done <- err
+	}()
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := strings.TrimSpace(strings.TrimPrefix(line, "Lunar Overview "))
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	do := func(method, path, body string, status int, contains string) {
+		t.Helper()
+		req, err := http.NewRequest(method, url+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		got, _ := io.ReadAll(res.Body)
+		if res.StatusCode != status || !strings.Contains(string(got), contains) {
+			t.Errorf("%s %s: status %d, body %s", method, path, res.StatusCode, got)
+		}
+	}
+	do("POST", "api/cards", `{"prompt":"No tools yet"}`, http.StatusCreated, "")
+	do("GET", "api/board", "", http.StatusOK, "No tools yet")
+	do("GET", "api/runtimes", "", http.StatusOK, `"state":"missing"`)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDataRoot(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

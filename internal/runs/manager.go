@@ -90,7 +90,8 @@ func (m *Manager) exclusive(fn func() error) error {
 type Command struct {
 	// Argv starts with an absolute path.
 	Argv []string
-	// Env holds KEY=VALUE additions to the tmux server's environment.
+	// Env holds KEY=VALUE additions to the environment of the tmux server, in
+	// which a few variables are first brought up to date with Lunar's own.
 	Env []string
 }
 
