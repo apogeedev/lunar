@@ -160,9 +160,10 @@ keyboard and checks focus order, layout, counts, and that redraws keep the lane
 closed. Collapsed lanes are remembered by the open page only.
 
 `columns.mjs` needs `go`, `tmux` and the `bdd` CLI on PATH. It checks that a
-column shows 5 cards and scrolls to the rest, also with wrapped titles, after a
-resize, in a collapsed lane and behind a conversation, with room for the outline
-of a card. It loads 25 Done cards 10 at a time with full counts throughout, and
+column shows 5 cards and the top of a sixth and scrolls to the rest, also with
+wrapped titles, after a resize, in a collapsed lane and behind a conversation,
+with room for the outline of a card. The bottom edge must fade until the list is
+at its end, clear of a card that has focus. It loads 25 Done cards 10 at a time with full counts throughout, and
 checks that an outside change keeps scroll positions, loaded cards and focus. It
 also archives, drops, creates and returns to cards in scrolled or partly loaded
 columns, and counts an agent whose Done card is not loaded.

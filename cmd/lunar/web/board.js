@@ -16,7 +16,8 @@ const PROJECT_MOVE_FAILED = "Couldn’t move project. Try again.";
 const PROJECT_DRAG_TYPE = "application/x-lunar-project";
 // How long a visible board waits between reads that pick up outside changes.
 const REVALIDATE_MS = 5000;
-// A cell shows this many cards and scrolls to the rest.
+// A cell shows this many whole cards and the top of the next, and scrolls to the
+// rest.
 const CARDS_HIGH = 5;
 // How many Done cards a cell starts with, and how many more each load adds.
 const DONE_STEP = 10;
@@ -116,8 +117,24 @@ function focusCard(id, options) {
 const lists = new Map();
 const listKey = (slug, column) => `${slug}/${column}`;
 
-// Limits each list to the height of its first cards, which differs with how
-// their titles wrap. Hidden lists measure zero and wait until they are shown.
+// Fades the bottom edge of the lists that have cards further down: below what
+// they are scrolled to, or not loaded yet. A list scrolled to its end can be a
+// fraction of a pixel short of it.
+function markMore(shown) {
+  const states = shown.map(({ node, cell }) => {
+    const partial = cell.cards.length > node.childElementCount;
+    const below = node.scrollHeight - node.scrollTop - node.clientHeight > 1;
+    return { partial, more: node.classList.contains("capped") && (partial || below) };
+  });
+  shown.forEach(({ node }, i) => {
+    node.classList.toggle("partial", states[i].partial);
+    node.classList.toggle("more", states[i].more);
+  });
+}
+
+// Limits each list to the height of its first cards and a part of the next,
+// which differs with how their titles wrap. Hidden lists measure zero and wait
+// until they are shown.
 function fitLists() {
   const shown = [];
   for (const list of lists.values()) {
@@ -137,6 +154,7 @@ function fitLists() {
     list.placed = true;
     list.top = list.node.scrollTop;
   }
+  markMore(shown);
 }
 
 // Cards change size when the window does, and when a collapsed lane or the board
@@ -150,6 +168,7 @@ function loadCards(list, count) {
   if (!more.length) return;
   list.loaded = Math.max(list.loaded, count);
   list.node.append(...more.map((card) => cardItem(card, list.column)));
+  markMore([list]);
   decorate(current);
 }
 
@@ -173,6 +192,7 @@ function cardList(lane, cell, column) {
     if (node.scrollHeight - node.scrollTop - node.clientHeight < NEAR_END) {
       loadCards(list, node.childElementCount + DONE_STEP);
     }
+    markMore([list]);
   });
   return node;
 }

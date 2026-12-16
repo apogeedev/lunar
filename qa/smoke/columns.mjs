@@ -64,6 +64,23 @@ try {
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
+  // What the bottom edge of a list shows: the height of its fade, how many cards
+  // end above it with their outline, and whether the first card that crosses the
+  // edge shows its ID and at least 8px of its title.
+  await page.addInitScript(() => {
+    window.edge = (n) => {
+      const bottom = n.getBoundingClientRect().bottom;
+      const fade = getComputedStyle(n).maskImage === "none" ? 0 : parseFloat(getComputedStyle(n).getPropertyValue("--fade"));
+      const cards = [...n.children];
+      const cut = cards.find((c) => c.getBoundingClientRect().bottom > bottom + 0.5);
+      return {
+        fade,
+        clear: cards.filter((c) => c.getBoundingClientRect().bottom + 3 <= bottom - fade + 0.5).length,
+        id: !!cut && cut.querySelector(".card-id").getBoundingClientRect().bottom <= bottom,
+        title: !!cut && cut.querySelector("h3").getBoundingClientRect().top + 8 <= bottom,
+      };
+    };
+  });
   await page.goto(server.url);
 
   const board = page.locator("#board");
@@ -79,7 +96,7 @@ try {
     n.scrollTop = to;
     requestAnimationFrame(() => requestAnimationFrame(() => seen(n.scrollTop)));
   }), y);
-  // How many cards are wholly and partly inside their list, and whether it scrolls.
+  // How many cards are wholly and at least partly inside their list, and whether it scrolls.
   const view = (project, column) => list(project, column).evaluate((n) => {
     const box = n.getBoundingClientRect();
     const cards = [...n.children].map((c) => c.getBoundingClientRect());
@@ -87,12 +104,17 @@ try {
       whole: cards.filter((c) => c.top >= box.top - 0.5 && c.bottom <= box.bottom + 0.5).length,
       seen: cards.filter((c) => c.bottom > box.top + 0.5 && c.top < box.bottom - 0.5).length,
       scrolls: n.scrollHeight > n.clientHeight + 1 && getComputedStyle(n).overflowY === "scroll",
+      ...window.edge(n),
     };
   });
-  const fits = async (project, column, scrolls = true) => {
+  // At the top: 5 cards and no more, or 5 clear of the fade and, cropped, a sixth
+  // with its ID and the start of its title.
+  const fits = async (project, column, more = true) => {
     const at = await view(project, column);
-    return at.whole === 5 && at.seen === 5 && at.scrolls === scrolls;
+    return at.whole === 5 && at.seen === (more ? 6 : 5) && at.scrolls === more && at.fade > 0 === more &&
+      (!more || (at.clear >= 5 && at.id && at.title));
   };
+  const fade = async (project, column) => (await view(project, column)).fade;
   const says = async (project, column) => JSON.stringify(await view(project, column));
   const inView = (id) => card(id).evaluate((n) => {
     const at = n.closest(".card").getBoundingClientRect();
@@ -107,7 +129,7 @@ try {
 
   step("5 cards high");
   check("5 cards show without scrolling", await fits("Atlas", "Draft", false), await says("Atlas", "Draft"));
-  check("of 6, the first 5 show", await fits("Atlas", "In review"), await says("Atlas", "In review"));
+  check("of 6, the first 5 show, and the top of the last", await fits("Atlas", "In review"), await says("Atlas", "In review"));
   check("also with titles on several lines", await fits("Atlas", "In progress"), await says("Atlas", "In progress"));
   check("Unassigned does the same", await fits("Unassigned", "Draft"), await says("Unassigned", "Draft"));
   const tallest = await lane("Atlas").locator(".cells").evaluate((n) => {
@@ -118,6 +140,10 @@ try {
   check("the project is as tall as its tallest column", tallest.row - tallest.inner >= 0 && tallest.row - tallest.inner < 6, JSON.stringify(tallest));
   await scrollTo("Atlas", "In progress", 9999);
   check("the list scrolls to its last card", await inView(working[6]));
+  check("where the fade is gone", (await fade("Atlas", "In progress")) === 0);
+  await scrollTo("Atlas", "In progress", 60);
+  check("part way it is there", (await fade("Atlas", "In progress")) > 0);
+  await scrollTo("Atlas", "In progress", 9999);
   check("the other columns stay", (await top("Atlas", "In review")) === 0 && (await top("Atlas", "Done")) === 0);
   const add = cell("Beacon", "Draft").getByRole("button", { name: "New card" });
   await add.scrollIntoViewIfNeeded();
@@ -132,6 +158,77 @@ try {
   check("the last card has room for its outline and ring", (await room(working[6])) >= 2, `${await room(working[6])}px`);
   await scrollTo("Atlas", "In progress", 0);
   check("so do the first and the fifth", (await room(working[0])) >= 2 && (await room(working[4])) >= 2);
+
+  step("Focus and the fade");
+  // Whether a card is in view and its outline ends above the fade.
+  const clear = async (id) => await inView(id) && await card(id).evaluate((n) => {
+    const list = n.closest("ul");
+    return n.closest(".card").getBoundingClientRect().bottom + 3 <= list.getBoundingClientRect().bottom - window.edge(list).fade + 0.5;
+  });
+  // Tabs from one card to the next, and names those that are not clear.
+  const tabs = async (cards, key) => {
+    const hidden = [];
+    await card(cards[0]).focus();
+    for (const id of cards.slice(1)) {
+      await page.keyboard.press(key);
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      if (!(await focused(id)) || !(await clear(id))) hidden.push(id);
+    }
+    return hidden.join();
+  };
+  // Titles that are in view, but under the fade or with their card cut at the top.
+  const unclear = [];
+  for (let y = 0; y <= 90; y += 6) {
+    for (const id of working) {
+      await card(id).evaluate((n) => n.blur());
+      await scrollTo("Atlas", "In progress", y);
+      await card(id).focus();
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      if (!(await clear(id))) unclear.push(`${id} from ${y}`);
+    }
+  }
+  check("focus clears a card from any scroll position", unclear.length === 0, unclear.join());
+  await scrollTo("Atlas", "In progress", 0);
+  // In a window so low that the board has to scroll as well.
+  await page.setViewportSize({ width: 1300, height: 420 });
+  const low = [];
+  for (const id of working) {
+    await card(id).evaluate((n) => n.blur());
+    await scrollTo("Atlas", "In progress", 0);
+    await board.evaluate((n) => { n.scrollTop = 0; });
+    await card(id).focus();
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    if (!(await clear(id))) low.push(id);
+  }
+  check("also when the board scrolls too", low.length === 0, low.join());
+  await page.setViewportSize({ width: 1300, height: 900 });
+  await scrollTo("Atlas", "In progress", 0);
+  const down = await tabs(working, "Tab");
+  check("every card reached with Tab is clear of the fade", down === "", down);
+  const up = await tabs(working.toReversed(), "Shift+Tab");
+  check("and with Shift+Tab", up === "", up);
+  await scrollTo("Atlas", "In progress", 0);
+  const crop = async () => {
+    const box = await list("Atlas", "In progress").boundingBox();
+    return [box.x + 30, box.y + box.height - 8];
+  };
+  await page.mouse.click(...await crop());
+  const opened = page.locator("dialog.card-detail");
+  check("a click in the fade opens the cropped card", await opened.waitFor({ timeout: 3000 }).then(() => true, () => false) && (await opened.locator(".crumb-id").textContent()) === working[5]);
+  await page.keyboard.press("Escape");
+  await opened.waitFor({ state: "detached" });
+  await scrollTo("Atlas", "In progress", 0);
+  // Dragged by the faded part and dropped where it came from, which moves nothing.
+  await page.evaluate(() => addEventListener("dragstart", (event) => { window.draggedId = event.target.querySelector?.(".card-open")?.dataset.id; }, { once: true }));
+  const [x, y] = await crop();
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 20, y - 30, { steps: 5 });
+  await page.mouse.up();
+  const draggedId = await page.evaluate(() => window.draggedId);
+  check("and a drag from there takes it", draggedId === working[5], String(draggedId));
+  check("the column is as it was", (await ids("Atlas", "In progress")).join() === working.join());
+  await scrollTo("Atlas", "In progress", 0);
 
   step("The height follows the width");
   const listHeight = () => list("Atlas", "In progress").evaluate((n) => n.clientHeight);
@@ -164,8 +261,16 @@ try {
   check("5 of them show", await fits("Atlas", "Done"), await says("Atlas", "Done"));
   check("the counts cover all", (await counts()) === all, await counts());
   check("an agent on a card not loaded is counted", await until(async () => (await tally()) === "1 working", 5000) && (await card(done[22]).count()) === 0, await tally());
+  // Scrolled by focus, as Shift+Tab from below does.
+  await card(done[9]).focus();
+  check("focus on the last of them loads 10 more", await until(() => loaded(20), 2000));
+  check("and leaves it clear of the fade", (await fade("Atlas", "Done")) > 0 && await clear(done[9]));
+  await page.reload();
+  await card(done[0]).waitFor();
+  await until(async () => (await tally()) === "1 working", 5000);
   await scrollTo("Atlas", "Done", 9999);
   check("scrolling to the end loads 10 more", await until(() => loaded(20), 2000), String((await ids("Atlas", "Done")).length));
+  check("and the fade stays", (await fade("Atlas", "Done")) > 0);
   check("with the same counts", (await counts()) === all && (await tally()) === "1 working", await counts());
 
   step("An outside change");
@@ -180,6 +285,9 @@ try {
   check("and so does focus", await focused(done[14]));
   await scrollTo("Atlas", "Done", 9999);
   check("the end loads the last 5", await until(() => loaded(25), 2000), String((await ids("Atlas", "Done")).length));
+  check("where the fade stays until it is reached", (await fade("Atlas", "Done")) > 0);
+  await scrollTo("Atlas", "Done", 9999);
+  check("and then goes", (await fade("Atlas", "Done")) === 0 && await inView(done[24]));
   check("with the same counts still", (await counts()) === all, await counts());
   check("the agent's card shows its state", (await page.locator(".card", { has: card(done[22]) }).locator(".state").textContent()) === "Working" && (await tally()) === "1 working");
 
@@ -226,14 +334,16 @@ try {
   const to = await cell("Atlas", "Done").boundingBox();
   await page.mouse.move(from.x + 5, from.y + 5);
   await page.mouse.down();
-  await page.mouse.move(to.x + 40, to.y + to.height / 2, { steps: 5 });
-  await page.mouse.move(to.x + 45, to.y + to.height / 2 + 5, { steps: 2 });
+  // On the faded edge of the list.
+  const edge = await list("Atlas", "Done").boundingBox();
+  await page.mouse.move(to.x + 40, edge.y + edge.height - 12, { steps: 5 });
+  await page.mouse.move(to.x + 45, edge.y + edge.height - 8, { steps: 2 });
   await page.mouse.up();
   done.unshift(review);
   check("puts the card first in Done", await until(async () => (await ids("Atlas", "Done"))[0] === review, 3000), (await ids("Atlas", "Done"))[0]);
   check("with focus", await until(() => focused(review), 2000));
   check("neither the list nor the board scrolls", before === 300 && (await top("Atlas", "Done")) === before && (await board.evaluate((n) => n.scrollTop)) === boardTop, `${before} -> ${await top("Atlas", "Done")}`);
-  check("the column it left has 5 cards and no scrolling", reviewTop > 0 && await fits("Atlas", "In review", false), await says("Atlas", "In review"));
+  check("the column it left has 5 cards, no scrolling and no fade", reviewTop > 0 && await fits("Atlas", "In review", false), await says("Atlas", "In review"));
   // Between the last card and the bottom of a taller neighbour.
   const loose = cell("Beacon", "In progress");
   await loose.scrollIntoViewIfNeeded();
