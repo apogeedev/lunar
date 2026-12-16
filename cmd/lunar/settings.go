@@ -14,7 +14,7 @@ import (
 // registerSettings serves the registered folders and the global permission
 // mode. A folder enters only through the native chooser: no request names a
 // path.
-func registerSettings(mux *http.ServeMux, store *board.Store, picker *folderpick.Picker) {
+func registerSettings(mux *http.ServeMux, store *board.Store, picker folderPicker) {
 	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
 		settings, err := store.Settings(r.Context())
 		if err != nil {

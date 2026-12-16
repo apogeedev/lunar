@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
 	"net"
@@ -25,18 +26,30 @@ const (
 	maxCardBytes    = 1 << 20
 )
 
-// newHandler serves the embedded web assets, with the Overview at "/", and the
-// board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
-// writes are refused. opened is told which card's history is being read, and titles
-// names the cards of bug reports.
-func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker *folderpick.Picker, opener *fileopen.Opener, control *launch.Controller, opened func(cardID string), titles *titler) (http.Handler, error) {
-	assets, err := fs.Sub(webFiles, "web")
+// embeddedWeb is the page built into the executable.
+func embeddedWeb() (fs.FS, error) { return fs.Sub(webFiles, "web") }
+
+// newHandler is newWebHandler with the embedded page.
+func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker folderPicker, opener *fileopen.Opener, control *launch.Controller, opened func(cardID string), titles *titler) (http.Handler, error) {
+	web, err := embeddedWeb()
 	if err != nil {
 		return nil, err
 	}
+	return newWebHandler(web, store, detect, flows, opts, agents, picker, opener, control, opened, titles)
+}
+
+// newWebHandler serves the web assets, with the Overview at "/", and the
+// board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
+// writes are refused. opened is told which card's history is being read, and titles
+// names the cards of bug reports.
+func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker folderPicker, opener *fileopen.Opener, control *launch.Controller, opened func(cardID string), titles *titler) (http.Handler, error) {
+	// Without it, "/" would list the files.
+	if _, err := fs.Stat(web, "index.html"); err != nil {
+		return nil, fmt.Errorf("web page: %w", err)
+	}
 
 	mux := http.NewServeMux()
-	mux.Handle("GET /", http.FileServerFS(assets))
+	mux.Handle("GET /", http.FileServerFS(web))
 	mux.HandleFunc("GET /api/board", func(w http.ResponseWriter, r *http.Request) {
 		b, err := store.Read(r.Context())
 		if err != nil {

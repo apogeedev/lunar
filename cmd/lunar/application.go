@@ -1,0 +1,247 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/fileopen"
+	"github.com/apogeedev/lunar/internal/folderpick"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/summaries"
+)
+
+//go:embed web
+var webFiles embed.FS
+
+// folderPicker asks the person for a directory and returns its absolute path. It
+// waits for the answer, and dismisses the chooser when ctx is cancelled. It fails
+// with folderpick.ErrCancelled, ErrBusy or ErrUnsupported where they apply.
+type folderPicker interface {
+	Pick(ctx context.Context) (string, error)
+}
+
+// applicationOptions are what a host may replace. The zero value is the CLI's.
+type applicationOptions struct {
+	// Picker chooses folders, with the osascript chooser by default. A given one
+	// stays the host's to close.
+	Picker folderPicker
+	// Opener opens linked files, fileopen.New() by default. One with another Run
+	// keeps all of fileopen's checks.
+	Opener *fileopen.Opener
+	// Web holds the page, with index.html at its root; the embedded one by default.
+	Web fs.FS
+	// Runtimes and Runs configure runtime detection and the tmux sessions. Tests
+	// set them to stay clear of the installed CLIs and of real sessions.
+	Runtimes runtimes.Options
+	Runs     runs.Options
+	// Log receives the failures of background work, os.Stderr by default.
+	Log io.Writer
+}
+
+// application is the running board of one data root, whatever shows it: the
+// stores, the agents' control and the background work, behind one http.Handler.
+//
+// A host opens it, makes its own ingress ready, calls Start, and serves Handler.
+// To quit, it first stops its ingress and then calls Stop. The host owns flags,
+// listeners, windows, signals and what it prints; none of that belongs here. The
+// application owns everything it opens, including Board and Runs, which the host
+// may read and watch until Stop but never closes.
+//
+// Tests need no socket: see testApplication, which opens one on a temporary root
+// and whose Handler takes httptest requests.
+type application struct {
+	Handler http.Handler
+	Board   *board.Store
+	Runs    *runs.Manager
+
+	control    *launch.Controller
+	summarizer *summaries.Worker
+	log        io.Writer
+
+	mu         sync.Mutex // orders Start and Stop
+	cancel     context.CancelFunc
+	background sync.WaitGroup
+	closers    []func() error // in the order opened
+	stopped    bool
+	stopErr    error
+}
+
+// openApplication opens the services on root, an absolute path. Nothing runs in
+// the background until Start. If it fails, all it had opened is closed again.
+// ctx bounds only the opening.
+func openApplication(ctx context.Context, root string, opts applicationOptions) (_ *application, err error) {
+	if opts.Opener == nil {
+		opts.Opener = fileopen.New()
+	}
+	if opts.Web == nil {
+		if opts.Web, err = embeddedWeb(); err != nil {
+			return nil, err
+		}
+	}
+	if opts.Log == nil {
+		opts.Log = os.Stderr
+	}
+	a := &application{log: opts.Log}
+	defer func() {
+		if err != nil {
+			a.Stop()
+		}
+	}()
+
+	if a.Board, err = board.Open(ctx, root); err != nil {
+		return nil, err
+	}
+	a.closers = append(a.closers, a.Board.Close)
+	if a.Runs, err = runs.Open(ctx, root, opts.Runs); err != nil {
+		return nil, err
+	}
+	a.closers = append(a.closers, a.Runs.Close)
+
+	titles := newTitler(a.Board, titleMaker(root))
+	a.closers = append(a.closers, closer(titles.Close))
+	// Closing it releases every child.
+	flows := newOnboarding(opts.Runtimes)
+	a.closers = append(a.closers, closer(flows.Close))
+	if opts.Picker == nil {
+		picker := folderpick.New()
+		a.closers = append(a.closers, closer(picker.Close))
+		opts.Picker = picker
+	}
+
+	detect := appDetect(opts.Runtimes)
+	a.control = launch.New(a.Runs, a.Board, launch.Options{Workspace: root, Adapters: runtimeAdapters(root),
+		ValidateTarget: validateTarget(detect, flows)})
+	a.summarizer = summaries.New(a.Runs, summaries.Options{
+		Select: summaries.Codex{}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
+	a.Handler, err = newWebHandler(opts.Web, a.Board, noticeCodex(detect, a.summarizer.Recheck), flows, opts.Runtimes,
+		a.Runs, opts.Picker, opts.Opener, a.control, a.summarizer.Opened, titles)
+	if err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+func closer(fn func()) func() error {
+	return func() error { fn(); return nil }
+}
+
+// Start begins the background work: reconciling runs with tmux, driving them and
+// summarizing them. Call it once the host is sure to go on, so that a start that
+// fails leaves the runs alone. The work ends when ctx is cancelled or on Stop,
+// which is needed either way. Later calls, and any after Stop, do nothing.
+func (a *application) Start(ctx context.Context) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopped || a.cancel != nil {
+		return
+	}
+	ctx, a.cancel = context.WithCancel(ctx)
+	a.background.Go(func() { supervise(ctx, a.Runs, a.log) })
+	// Often enough that a queued message follows an idle report closely.
+	a.background.Go(func() { every(ctx, 500*time.Millisecond, "drive runs", a.control.Tick, a.log) })
+	a.background.Go(func() { every(ctx, time.Second, "summarize runs", a.summarizer.Tick, a.log) })
+}
+
+// Stop ends the background work and then closes the picker, onboarding, titles,
+// runs and board, in that order. Agents go on in tmux. Call it after the host
+// stops taking requests. Any later or concurrent call waits for the first and
+// returns its result.
+func (a *application) Stop() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopped {
+		return a.stopErr
+	}
+	a.stopped = true
+	if a.cancel != nil {
+		a.cancel()
+		a.background.Wait()
+		// What the last ticks started, which still uses the stores.
+		a.control.Wait()
+		a.summarizer.Wait()
+		a.summarizer.Close()
+	}
+	var errs []error
+	for i := len(a.closers) - 1; i >= 0; i-- {
+		errs = append(errs, a.closers[i]())
+	}
+	a.stopErr = errors.Join(errs...)
+	return a.stopErr
+}
+
+// supervise reconciles the runs with tmux until ctx is cancelled. It starts
+// with the runs left by an earlier process, and leaves tmux running when it
+// stops.
+func supervise(ctx context.Context, agents *runs.Manager, stderr io.Writer) {
+	every(ctx, 2*time.Second, "reconcile runs", agents.Reconcile, stderr)
+}
+
+// every runs fn now and then at each interval until ctx is cancelled.
+func every(ctx context.Context, interval time.Duration, name string, fn func(context.Context) error, stderr io.Writer) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	last := ""
+	for {
+		err := fn(ctx)
+		// A lasting failure is reported once.
+		if err != nil && ctx.Err() == nil && err.Error() != last {
+			fmt.Fprintf(stderr, "lunar: %s: %v\n", name, err)
+		}
+		last = ""
+		if err != nil {
+			last = err.Error()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// appDetect is the runtime detection the app serves: the common row, with the
+// no-turn model probe for signed-in runtimes that support it.
+func appDetect(opts runtimes.Options) func(context.Context) runtimes.Snapshot {
+	opts.ProbeModels = true
+	return func(ctx context.Context) runtimes.Snapshot { return runtimes.Detect(ctx, opts) }
+}
+
+// noticeCodex wraps detect to call changed whenever Codex is found in another
+// state than the last time, as after signing in or an update.
+func noticeCodex(detect func(context.Context) runtimes.Snapshot, changed func()) func(context.Context) runtimes.Snapshot {
+	type state struct {
+		path    string
+		version string
+		auth    runtimes.AuthState
+	}
+	var mu sync.Mutex
+	var last state
+	return func(ctx context.Context) runtimes.Snapshot {
+		snap := detect(ctx)
+		for _, row := range snap.Runtimes {
+			if row.ID != "codex" {
+				continue
+			}
+			now := state{row.Install.Path, row.Version.Value, row.Auth.State}
+			mu.Lock()
+			if now != last {
+				last = now
+				changed()
+			}
+			mu.Unlock()
+		}
+		return snap
+	}
+}
