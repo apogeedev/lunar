@@ -12,6 +12,7 @@ import (
 
 	"github.com/apogeedev/lunar/internal/desktop"
 	"github.com/apogeedev/lunar/internal/desktopenv"
+	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/profile"
 )
 
@@ -42,7 +43,8 @@ func runDesktop() error {
 	if err != nil {
 		return err
 	}
-	host, err := desktop.New(desktop.Options{Name: name, Description: "Version " + Version + " (" + buildCommit() + ")"})
+	host, err := desktop.New(desktop.Options{Name: name, Description: "Version " + Version + " (" + buildCommit() + ")",
+		OpenURL: func(ctx context.Context, address string) error { return fileopen.New().Run(ctx, address) }})
 	if err != nil {
 		return err
 	}
@@ -56,7 +58,7 @@ func runDesktop() error {
 		return err
 	}
 	ctx := context.Background()
-	app, err := openApplication(ctx, root, applicationOptions{Web: desktopWeb{web}})
+	app, err := openApplication(ctx, root, applicationOptions{Web: desktopWeb{web}, Mac: &macApp{Name: name, OpenURL: host.OpenURL}})
 	if err != nil {
 		return err
 	}

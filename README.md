@@ -293,8 +293,8 @@ and the current directory are:
 only you can access, such as one made by `mktemp -d`. Otherwise the app does not
 start. It holds what WebKit stores, too.
 
-Links to other sites do not open in the app yet, and neither does the sign-in page
-of a runtime. Closing the window quits the app; agents go on in tmux. Tools
+The window shows only Lunar's own page. Links to other sites, mail links and the
+sign-in page of a runtime open in your default browser or mail app. Closing the window quits the app; agents go on in tmux. Tools
 outside the usual install directories can be named in `LUNAR_TOOL_PATH`, as
 [internal/desktopenv](internal/desktopenv/desktopenv.go) describes.
 

@@ -13,6 +13,7 @@ import (
 	"text/template"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/desktop"
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/summaries"
 )
@@ -21,6 +22,10 @@ import (
 var bugReportText string
 
 var bugReportPrompt = template.Must(template.New("bug_report").Parse(bugReportText))
+
+// bugReport is what the prompt is made of. App is the name of the Mac app, whose
+// PageURL is a desktop.Route, and empty for a browser.
+type bugReport struct{ App, PageURL, Version, Commit, Description string }
 
 // debugPrefix marks the cards of bug reports on the board. It comes on top of
 // board.MaxTitle.
@@ -38,7 +43,7 @@ func debugTitle(title string) string {
 // registerBugReports serves, to the app page only, the making of a card from a
 // bug report. The page then starts an agent on the card with the returned prompt,
 // as it starts any other run.
-func registerBugReports(mux *http.ServeMux, app appSession, store *board.Store, control *launch.Controller, titles *titler) {
+func registerBugReports(mux *http.ServeMux, app appSession, store *board.Store, control *launch.Controller, titles *titler, mac *macApp) {
 	mux.HandleFunc("POST /api/bug-reports", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Report  string `json:"report"`
@@ -54,13 +59,19 @@ func registerBugReports(mux *http.ServeMux, app appSession, store *board.Store, 
 			writeError(w, board.ErrInvalid)
 			return
 		}
-		if in.URL == "" {
-			in.URL = "<unknown>"
+		about := bugReport{PageURL: in.URL, Version: Version, Commit: buildCommit(), Description: in.Report}
+		if mac != nil {
+			about.App, about.PageURL = mac.Name, desktop.Route(in.URL)
 		}
-		commit := buildCommit()
+		if about.PageURL == "" {
+			about.PageURL = "<unknown>"
+		}
+		from := about.PageURL
+		if mac != nil {
+			from += " in the Mac app " + mac.Name
+		}
 		var text strings.Builder
-		if err := bugReportPrompt.Execute(&text, struct{ PageURL, Version, Commit, Description string }{
-			in.URL, Version, commit, in.Report}); err != nil {
+		if err := bugReportPrompt.Execute(&text, about); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -76,7 +87,7 @@ func registerBugReports(mux *http.ServeMux, app appSession, store *board.Store, 
 			return
 		}
 		card, err := store.CreateCard(r.Context(), "", debugTitle(board.Title(in.Report)),
-			fmt.Sprintf("%s\n\nReported from %s on lunar %s (commit %s).", in.Report, in.URL, Version, commit))
+			fmt.Sprintf("%s\n\nReported from %s on lunar %s (commit %s).", in.Report, from, about.Version, about.Commit))
 		if err != nil {
 			writeError(w, err)
 			return

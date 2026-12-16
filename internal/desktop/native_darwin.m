@@ -7,13 +7,19 @@
 #include "_cgo_export.h"
 #include "native_darwin.h"
 
-// Only the main frame may load, so no frames and, as those have no target
-// frame, no new windows.
+// A new window has no target frame. Go decides on all of it; see links.decide.
 static void decidePolicy(id self, SEL cmd, WKWebView *view, WKNavigationAction *action,
                          void (^decide)(WKNavigationActionPolicy)) {
 	const char *url = action.request.URL.absoluteString.UTF8String;
-	BOOL allow = url != NULL && action.targetFrame != nil && action.targetFrame.isMainFrame &&
-		lunarAllowNavigation((char *)url);
+	WKFrameInfo *source = action.sourceFrame, *target = action.targetFrame;
+	WKSecurityOrigin *from = source.securityOrigin;
+	NSString *origin = [NSString stringWithFormat:@"%@://%@", from.protocol ?: @"", from.host ?: @""];
+	if (from.port != 0) {
+		origin = [origin stringByAppendingFormat:@":%ld", (long)from.port];
+	}
+	BOOL allow = url != NULL && lunarDecideNavigation((char *)url, (char *)origin.UTF8String,
+		source.isMainFrame, target.isMainFrame, target == nil,
+		action.navigationType == WKNavigationTypeLinkActivated);
 	decide(allow ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 

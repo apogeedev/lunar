@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -319,5 +320,120 @@ func TestRuntimesRowPublishesClaudeModels(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no claude row")
+	}
+}
+
+// The fixture codex signs in once the returned function stands in for the
+// provider's callback.
+func macSignIn(t *testing.T, mac *macApp) (app *application, callback func()) {
+	t.Helper()
+	dir := t.TempDir()
+	signed, returned := filepath.Join(dir, "signed"), filepath.Join(dir, "returned")
+	script := strings.Replace(fakeCodex(`(while [ ! -e '`+returned+`' ]; do sleep 0.05; done; : > '`+signed+`'
+echo '{"method":"account/login/completed","params":{"loginId":"L","success":true}}') &`),
+		"login) echo", "login) [ -e '"+signed+"' ] && echo 'Logged in using ChatGPT' && exit 0; echo", 1)
+	opts := testOptions(t)
+	opts.Mac = mac
+	opts.Runtimes = runtimes.Options{Path: dir, Env: []string{"PATH=/usr/bin:/bin"}, Timeout: 3 * time.Second}
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return testApplication(t, t.TempDir(), opts), func() {
+		if err := os.WriteFile(returned, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestMacAppOpensTheSignInPage(t *testing.T) {
+	const page = "https://auth.openai.com/oauth/authorize?x=1"
+	var opened []string
+	var denied error
+	app, callback := macSignIn(t, &macApp{Name: "Lunar", OpenURL: func(_ context.Context, address string) error {
+		opened = append(opened, address)
+		return denied
+	}})
+	token := sessionToken(t, app.Handler)
+	type flow struct {
+		Flow, Nonce string
+		Done        bool
+		Event       struct{ Kind, URL, Reason string }
+	}
+	status := func(id string) (f flow) {
+		json.Unmarshal(ask(app, "GET", "/api/onboarding/flows/"+id, token, "").Body.Bytes(), &f)
+		return f
+	}
+	wait := func(id string, what string, ok func(flow) bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !ok(status(id)); time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("no %s: %+v", what, status(id))
+			}
+		}
+	}
+	start := func() flow {
+		t.Helper()
+		var f flow
+		rec := ask(app, "POST", "/api/onboarding/codex/start", token, `{"action":"codex.browser"}`)
+		if err := json.Unmarshal(rec.Body.Bytes(), &f); err != nil || rec.Code != http.StatusCreated {
+			t.Fatalf("start: %d %s", rec.Code, rec.Body)
+		}
+		wait(f.Flow, "link", func(f flow) bool { return f.Event.URL == page })
+		return f
+	}
+	open := func(f flow, token, body string, want, opens int) {
+		t.Helper()
+		before := len(opened)
+		rec := ask(app, "POST", "/api/onboarding/flows/"+f.Flow+"/open", token, body)
+		if rec.Code != want || len(opened)-before != opens || strings.Contains(rec.Body.String(), "openai") {
+			t.Errorf("open: status %d, want %d; opened %q; body %s", rec.Code, want, opened[before:], rec.Body)
+		}
+	}
+	nonce := func(f flow) string { return `{"nonce":"` + f.Nonce + `","url":"https://evil.test/"}` }
+
+	first := start()
+	open(first, "", nonce(first), http.StatusForbidden, 0)
+	open(first, "wrong", nonce(first), http.StatusForbidden, 0)
+	open(first, token, `{"nonce":"other"}`, http.StatusForbidden, 0)
+	open(flow{Flow: "none"}, token, nonce(first), http.StatusNotFound, 0)
+	open(first, token, nonce(first), http.StatusNoContent, 1)
+	if rec := ask(app, "POST", "/api/onboarding/flows/"+first.Flow+"/cancel", token, nonce(first)); rec.Code != http.StatusNoContent {
+		t.Fatalf("cancel: %d", rec.Code)
+	}
+	open(first, token, nonce(first), http.StatusConflict, 0)
+
+	// A page that did not open leaves the sign-in, with its link, as it was.
+	var second flow
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		// The runtime is free once the cancelled process has gone.
+		if rec := ask(app, "POST", "/api/onboarding/codex/start", token, `{"action":"codex.browser"}`); rec.Code == http.StatusCreated {
+			json.Unmarshal(rec.Body.Bytes(), &second)
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("retry: %d %s", rec.Code, rec.Body)
+		}
+	}
+	wait(second.Flow, "second link", func(f flow) bool { return f.Event.URL == page })
+	denied = errors.New("denied")
+	open(second, token, nonce(second), http.StatusBadGateway, 1)
+	if f := status(second.Flow); f.Done || f.Event.URL != page {
+		t.Errorf("after a denied open: %+v", f)
+	}
+	denied = nil
+	open(second, token, nonce(second), http.StatusNoContent, 1)
+	callback()
+	wait(second.Flow, "success", func(f flow) bool { return f.Done && f.Event.Kind == "success" })
+	open(second, token, nonce(second), http.StatusConflict, 0)
+	for _, address := range opened {
+		if address != page {
+			t.Errorf("opened %q", address)
+		}
+	}
+}
+
+func TestBrowserCannotAskTheHostToOpenPages(t *testing.T) {
+	app, _ := macSignIn(t, nil)
+	if rec := ask(app, "POST", "/api/onboarding/flows/x/open", sessionToken(t, app.Handler), `{}`); rec.Code != http.StatusMethodNotAllowed && rec.Code != http.StatusNotFound {
+		t.Errorf("status %d", rec.Code)
 	}
 }

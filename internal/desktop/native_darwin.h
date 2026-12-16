@@ -1,6 +1,6 @@
 #include <stdbool.h>
 
-// Makes every window ask lunarAllowNavigation before it loads anything. Call it
+// Makes every window ask lunarDecideNavigation before it loads anything. Call it
 // before the first window exists. False means that the guard is not in place.
 bool lunarInstallNavigationGuard(void);
 

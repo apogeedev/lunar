@@ -403,6 +403,20 @@ func (c *Controller) Status(id string) (Status, error) {
 	return c.statusLocked(f), nil
 }
 
+// Page returns the provider page that a flow is asking the user to open.
+func (c *Controller) Page(id, nonce string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f, err := c.lookup(id, nonce)
+	if err != nil {
+		return "", err
+	}
+	if f.done || !safeLink(f.event.URL) {
+		return "", ErrNotExpecting
+	}
+	return f.event.URL, nil
+}
+
 func (c *Controller) lookup(id, nonce string) (*flow, error) {
 	f := c.flows[id]
 	if f == nil {

@@ -32,6 +32,14 @@ type folderPicker interface {
 	Pick(ctx context.Context) (string, error)
 }
 
+// macApp is the Mac app, where it differs from a browser showing the page.
+type macApp struct {
+	Name string
+	// OpenURL opens a web address in the system's browser. Its errors do not
+	// contain the address, which may be private.
+	OpenURL func(ctx context.Context, address string) error
+}
+
 // applicationOptions are what a host may replace. The zero value is the CLI's.
 type applicationOptions struct {
 	// Picker chooses folders, with the osascript chooser by default. A given one
@@ -42,6 +50,8 @@ type applicationOptions struct {
 	Opener *fileopen.Opener
 	// Web holds the page, with index.html at its root; the embedded one by default.
 	Web fs.FS
+	// Mac is set by the Mac app only.
+	Mac *macApp
 	// Runtimes and Runs configure runtime detection and the tmux sessions. Tests
 	// set them to stay clear of the installed CLIs and of real sessions.
 	Runtimes runtimes.Options
@@ -126,7 +136,7 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 	a.summarizer = summaries.New(a.Runs, summaries.Options{
 		Select: summaries.Codex{}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
 	a.Handler, err = newWebHandler(opts.Web, a.Board, noticeCodex(detect, a.summarizer.Recheck), flows, opts.Runtimes,
-		a.Runs, opts.Picker, opts.Opener, a.control, a.summarizer.Opened, titles)
+		a.Runs, opts.Picker, opts.Opener, a.control, a.summarizer.Opened, titles, opts.Mac)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@
 //   { columns: [{ key, name, count }], lanes: [{ slug, name, cells }], cardCount }
 // where cells has one { column, count, cards: [{ id, title }] } per column and
 // the first lane, with an empty slug, is Unassigned.
+import { host } from "./platform.js";
 
 // Failed requests throw an Error with the HTTP status and, as its code, the
 // server's error code, if any.
@@ -505,8 +506,10 @@ async function login(id, { action, onEvent } = {}) {
         attempt.event = event;
         if (/^https:\/\//.test(event.url ?? "") && event.url !== opened) {
           opened = event.url;
-          // A blocked popup is not an error: the panel also shows the link.
-          window.open(event.url, "_blank", "noopener,noreferrer");
+          // A blocked popup is not an error: the panel also shows the link. Nor is
+          // a failure of the Mac app to open the page in the browser.
+          if (host === "mac") flowRequest(attempt, "/open", json({ nonce: attempt.nonce })).catch(console.warn);
+          else window.open(event.url, "_blank", "noopener,noreferrer");
         }
         onEvent?.(event);
       }

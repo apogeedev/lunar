@@ -35,14 +35,14 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	if err != nil {
 		return nil, err
 	}
-	return newWebHandler(web, store, detect, flows, opts, agents, picker, opener, control, opened, titles)
+	return newWebHandler(web, store, detect, flows, opts, agents, picker, opener, control, opened, titles, nil)
 }
 
 // newWebHandler serves the web assets, with the Overview at "/", and the
 // board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
 // writes are refused. opened is told which card's history is being read, and titles
-// names the cards of bug reports.
-func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker folderPicker, opener *fileopen.Opener, control *launch.Controller, opened func(cardID string), titles *titler) (http.Handler, error) {
+// names the cards of bug reports. mac is nil in a browser.
+func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker folderPicker, opener *fileopen.Opener, control *launch.Controller, opened func(cardID string), titles *titler, mac *macApp) (http.Handler, error) {
 	// Without it, "/" would list the files.
 	if _, err := fs.Stat(web, "index.html"); err != nil {
 		return nil, fmt.Errorf("web page: %w", err)
@@ -67,10 +67,10 @@ func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) r
 		writeJSON(w, http.StatusOK, detect(r.Context()))
 	})
 	app := newAppSession()
-	registerOnboarding(mux, app, flows, opts)
+	registerOnboarding(mux, app, flows, opts, mac)
 	registerRuns(mux, app, agents, control, opened)
 	registerInteraction(mux, app, control)
-	registerBugReports(mux, app, store, control, titles)
+	registerBugReports(mux, app, store, control, titles, mac)
 	registerResume(mux, app, agents, control)
 	registerSettings(mux, store, picker)
 	registerFiles(mux, app, store, agents, opener)

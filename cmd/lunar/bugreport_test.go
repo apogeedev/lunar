@@ -39,6 +39,11 @@ type bugReports struct {
 
 func newBugReports(t *testing.T, title func(context.Context, string) (string, error)) *bugReports {
 	t.Helper()
+	return newBugReportsIn(t, title, nil)
+}
+
+func newBugReportsIn(t *testing.T, title func(context.Context, string) (string, error), mac *macApp) *bugReports {
+	t.Helper()
 	root := t.TempDir()
 	store, err := board.Open(context.Background(), root)
 	if err != nil {
@@ -49,7 +54,7 @@ func newBugReports(t *testing.T, title func(context.Context, string) (string, er
 	t.Cleanup(b.titles.Close)
 	control := launch.New(testRuns(t), store, launch.Options{Workspace: root, Adapters: map[string]launch.Adapter{"plain": plainAdapter{}}})
 	registerInteraction(b.mux, "token", control)
-	registerBugReports(b.mux, "token", store, control, b.titles)
+	registerBugReports(b.mux, "token", store, control, b.titles, mac)
 	return b
 }
 
@@ -109,6 +114,38 @@ func TestBugReportAPI(t *testing.T) {
 	card, prompt = b.send("No address", "")
 	if !strings.Contains(prompt, "I was on <unknown> when") || !strings.Contains(card.Description, "Reported from <unknown> on") {
 		t.Errorf("without a URL: %q, %q", prompt, card.Description)
+	}
+}
+
+func TestBugReportFromTheMacApp(t *testing.T) {
+	b := newBugReportsIn(t, noTitle, &macApp{Name: "Lunar Dev"})
+	by := fmt.Sprintf("lunar %s (commit %s)", Version, buildCommit())
+	for url, route := range map[string]string{
+		"wails://localhost/#conversation=lunar-a1&run=r": "/#conversation=lunar-a1&run=r",
+		"wails://localhost/":                             "/",
+		"file:///Users/someone/private":                  "<unknown>",
+		"":                                               "<unknown>",
+	} {
+		card, prompt := b.send("It broke", url)
+		if want := "It broke\n\nReported from " + route + " in the Mac app Lunar Dev on " + by + "."; card.Description != want {
+			t.Errorf("%s: description %q, want %q", url, card.Description, want)
+		}
+		if !strings.Contains(prompt, "I was on the page "+route+" of Lunar Dev, lunar's Mac app,") || !strings.Contains(prompt, by) ||
+			!strings.HasPrefix(prompt, "help me debug lunar. Investigate only.\n") || !strings.HasSuffix(prompt, "That is the only change you may make.\n\nIt broke") {
+			t.Errorf("%s: prompt %q", url, prompt)
+		}
+		for _, wrong := range []string{"wails:", "same address", "private", "{{"} {
+			if strings.Contains(prompt+card.Description, wrong) {
+				t.Errorf("%s: %q in the report", url, wrong)
+			}
+		}
+	}
+
+	// A browser's prompt is as it was.
+	_, prompt := newBugReports(t, noTitle).send("It broke", "http://127.0.0.1:7420/")
+	if !strings.Contains(prompt, "\nI was on http://127.0.0.1:7420/ when I hit this — that's lunar's web page. The running build is "+by+".\n") ||
+		!strings.Contains(prompt, " opened read-only. The page's own scripts can be read from the same address. The lunar source") || strings.Contains(prompt, "Mac") {
+		t.Errorf("browser prompt %q", prompt)
 	}
 }
 

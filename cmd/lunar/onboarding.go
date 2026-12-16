@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 
 	"github.com/apogeedev/lunar/internal/board"
@@ -85,7 +86,7 @@ func (s appSession) guarded(h http.HandlerFunc) http.HandlerFunc {
 // onboarding call must echo it in a header a foreign page cannot set without
 // a preflight this server never grants. Each flow additionally has its own
 // nonce, so a second tab cannot drive another tab's attempt.
-func registerOnboarding(mux *http.ServeMux, app appSession, flows *onboarding.Controller, opts runtimes.Options) {
+func registerOnboarding(mux *http.ServeMux, app appSession, flows *onboarding.Controller, opts runtimes.Options, mac *macApp) {
 	guarded := app.guarded
 	decode := func(w http.ResponseWriter, r *http.Request, v any) bool {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(v); err != nil {
@@ -185,6 +186,30 @@ func registerOnboarding(mux *http.ServeMux, app appSession, flows *onboarding.Co
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
+	if mac != nil {
+		// The app's window cannot open the provider's page as a browser does. The
+		// request names the flow only: what opens is the link that the flow has
+		// published.
+		mux.HandleFunc("POST /api/onboarding/flows/{flow}/open", guarded(func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				Nonce string `json:"nonce"`
+			}
+			if !decode(w, r, &in) {
+				return
+			}
+			page, err := flows.Page(r.PathValue("flow"), in.Nonce)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			if err := mac.OpenURL(r.Context(), page); err != nil {
+				log.Print("lunar: sign-in page: ", err)
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "open_failed"})
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+	}
 	mux.HandleFunc("POST /api/onboarding/flows/{flow}/cancel", guarded(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Nonce string `json:"nonce"`

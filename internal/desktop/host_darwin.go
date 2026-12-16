@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -33,6 +34,9 @@ const (
 type Options struct {
 	Name        string // in the menu bar and the window title
 	Description string // in the About panel
+	// OpenURL hands a web or mail address to the system's app for it. It gets
+	// only those that have passed the checks of links.go.
+	OpenURL func(ctx context.Context, address string) error
 }
 
 // Host is the app and its one window. Create it first, so that services can be
@@ -50,6 +54,7 @@ type Host struct {
 	Window *application.WebviewWindow
 
 	gate     *gate
+	links    *links
 	onQuit   []func(context.Context)
 	stop     func() error
 	quitOnce sync.Once
@@ -64,7 +69,8 @@ func New(opts Options) (*Host, error) {
 		return nil, errors.New("cannot restrict the window to Lunar's own page")
 	}
 	C.lunarInstallQuitGuard()
-	h := &Host{gate: newGate(), quit: make(chan struct{})}
+	h := &Host{gate: newGate(), quit: make(chan struct{}), links: &links{run: opts.OpenURL, warn: warn}}
+	windowLinks.Store(h.links)
 	h.App = application.New(application.Options{
 		Name:         opts.Name,
 		Description:  opts.Description,
@@ -159,6 +165,8 @@ func (h *Host) failed(err error) {
 	}
 }
 
+func warn(err error) { fmt.Fprintln(os.Stderr, "lunar:", err) }
+
 // ShowError shows an error in a dialog and waits until it is dismissed. It works
 // before and without New.
 func ShowError(title, message string) {
@@ -168,7 +176,18 @@ func ShowError(title, message string) {
 	C.lunarShowError(t, m)
 }
 
-//export lunarAllowNavigation
-func lunarAllowNavigation(address *C.char) C.bool {
-	return C.bool(allowedNavigation(C.GoString(address)))
+// OpenURL opens a web or mail address outside the app. Its errors do not contain
+// the address.
+func (h *Host) OpenURL(ctx context.Context, address string) error { return h.links.open(ctx, address) }
+
+// windowLinks is the Host's, for the window's delegate.
+var windowLinks atomic.Pointer[links]
+
+//export lunarDecideNavigation
+func lunarDecideNavigation(address, origin *C.char, fromMain, toMain, toNew, clicked C.bool) C.bool {
+	l := windowLinks.Load()
+	return C.bool(l != nil && l.decide(navigation{
+		url: C.GoString(address), origin: C.GoString(origin),
+		fromMain: bool(fromMain), toMain: bool(toMain), toNew: bool(toNew), clicked: bool(clicked),
+	}))
 }
