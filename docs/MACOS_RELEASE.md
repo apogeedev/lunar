@@ -160,9 +160,9 @@ Note the Mac, macOS version, account type and result of each step.
 ## Replace the app and keep the board
 
 The app holds no data. The board is in
-`~/Library/Application Support/Lunar/profiles/default`, and what the page keeps,
-such as unsent text, is filed by macOS under the bundle identifier. Replacing
-`Lunar.app` touches neither.
+`~/Library/Application Support/Lunar/profiles/default`, together with what the page
+keeps, such as unsent text. What WebKit stores and the permissions you gave are filed
+by macOS under the bundle identifier. Replacing `Lunar.app` touches neither.
 
 1. Quit Lunar with **Quit Lunar** and wait until it has gone from the Dock. Agents
    go on in tmux, and the new version finds them again.

@@ -1,7 +1,34 @@
 # lunar
 
-Lunar is a local board served by a single executable. The current milestone is
-the local Overview entry page.
+Lunar is a local board of cards, with coding agents that work on them in tmux. It
+runs on your machine in one of two ways:
+
+- **Lunar.app**, a Mac app with a window of its own and exactly one board
+- **the `lunar` command**, which serves a board to your browser, on macOS or Linux
+
+## Lunar.app
+
+On a Mac with Apple silicon, Go and the Xcode command line tools, build the app in a
+clone of this repository and open it:
+
+```sh
+make app
+open bin/Lunar.app
+```
+
+It opens its single default board, kept in
+`~/Library/Application Support/Lunar/profiles/default`. There is no board chooser,
+and "Add folder…" registers a folder for agents to work in, not a board. Boards you
+used with the `lunar` command stay where they are and keep working with it; the app
+does not import or show them. Agent tools and tmux are not included.
+
+[docs/MAC_GUIDE.md](docs/MAC_GUIDE.md) is the guide to the app: where the board is,
+the tools it needs and how it finds them, sign-in, notifications, closing versus
+quitting, and how to find, keep using and back up a board from the `lunar` command.
+The app here is one you build yourself;
+[docs/MACOS_RELEASE.md](docs/MACOS_RELEASE.md) describes how to make a signed one.
+
+## The board
 
 The Overview shows the stored board, with the Unassigned lane first. A project is
 a swimlane of the cards labelled `project:<slug>`. The + in the Project column
@@ -79,9 +106,15 @@ default) or YOLO, for sessions started afterwards.
 Settings > Notifications turns on browser notifications, for when an agent needs
 your input and for when one finishes its turn. They show only while Lunar is open
 in the background, and clicking one opens the conversation. Both are off until
-you turn them on, in each browser.
+you turn them on, in each browser. The Mac app uses macOS notifications instead, as
+[described below](#mac-app).
 
-## Install
+## The lunar command
+
+The `lunar` command serves the board to a browser. It works as before the Mac app,
+and its boards are separate from the app's.
+
+### Install
 
 Requirements: Go 1.26.5 or newer, and `tmux` 3.2 or newer for agent runs. The
 first build downloads Go modules. `make` is needed only for the tests.
@@ -94,25 +127,17 @@ cd lunar
 tools/build.sh
 ```
 
-Or install the `lunar` command into Go's bin directory (`go env GOBIN`, or `bin`
-under `go env GOPATH` if that is empty):
+Or, in the checkout, install the `lunar` command into Go's bin directory
+(`go env GOBIN`, or `bin` under `go env GOPATH` if that is empty):
 
 ```sh
-go install github.com/apogeedev/lunar/cmd/lunar@v1.0.0
+go install ./cmd/lunar
 ```
 
-While the repository is private, both ways need a Git login with access to it,
-and `go install` also needs `GOPRIVATE`, so that Go fetches it directly from
-GitHub:
+Run directly, without `-data` or `LUNAR_DATA`, `bin/lunar` and an installed `lunar`
+use `~/.lunar` as their data root.
 
-```sh
-GOPRIVATE=github.com/apogeedev/lunar go install github.com/apogeedev/lunar/cmd/lunar@v1.0.0
-```
-
-A `lunar` installed this way shows its commit as `unknown`, and uses `~/.lunar`
-unless `-data` or `LUNAR_DATA` names another data root.
-
-## Build and run
+### Build and run
 
 On tmux 3.2–3.7, Codex input uses a styled-screen recheck before writing.
 A redraw between that recheck and the final row guard can change styling
@@ -263,22 +288,19 @@ tools/build.sh --launch -data /tmp/lunar-demo -addr 127.0.0.1:0
 LUNAR_DATA=/tmp/lunar-demo tools/build.sh --launch -addr 127.0.0.1:0
 ```
 
-One data root is used either by any number of `lunar` commands or by the Mac app
-below, never by both. Whichever starts second says so and exits. The file
-`profile.lock` in the data root is for this; Lunar 1.0.0 and older ignore it.
+One data root is used either by any number of `lunar` commands or by the Mac app,
+never by both. Whichever starts second says so and exits. The file
+`profile.lock` in the data root is for this. `lunar` builds from before the Mac app
+ignore it, and also show version 1.0.0 or older, so do not point one at the app's
+board.
 
-### Mac app
+## Mac app
 
-The same board can run in a window of its own, without a port or a browser. On a
-Mac with Apple silicon and the Xcode command line tools, build `bin/Lunar.app`:
-
-```sh
-make app
-```
-
-The app needs nothing from the checkout and can be moved anywhere on that Mac. It
-is not signed for other Macs. [docs/MACOS_APP.md](docs/MACOS_APP.md) has the
-requirements and the development and test variants, and
+[Lunar.app](#lunarapp) runs a board in a window of its own, without a port or a
+browser; [docs/MAC_GUIDE.md](docs/MAC_GUIDE.md) is its user guide. `make app` builds
+`bin/Lunar.app`, which needs nothing from the checkout and can be moved anywhere on
+that Mac. It is not signed for other Macs. [docs/MACOS_APP.md](docs/MACOS_APP.md) has
+the requirements and the development and test variants, and
 [docs/MACOS_RELEASE.md](docs/MACOS_RELEASE.md) how to make a signed one.
 
 It takes no flags. The Go build tags choose its data root, whatever `LUNAR_DATA`
@@ -315,8 +337,10 @@ asks for permission when you first turn one on; if it is refused, the section sa
 so, and System Settings > Notifications can allow it later. Clicking a notification
 brings the window back with the conversation.
 
-Tools outside the usual install directories can be named in `LUNAR_TOOL_PATH`, as
-[internal/desktopenv](internal/desktopenv/desktopenv.go) describes.
+The app looks for tmux and agent tools in the usual install directories, as a
+Finder-opened app does not get your shell's `PATH`. Others can be named in
+`LUNAR_TOOL_PATH`, as [the guide](docs/MAC_GUIDE.md#when-a-tool-shows-as-not-installed)
+and [internal/desktopenv](internal/desktopenv/desktopenv.go) describe.
 
 For development: page code that must finish something before Quit registers it
 with `beforeQuit` of [platform.js](cmd/lunar/desktop/platform.js), and Go code
@@ -326,13 +350,18 @@ and the notification preferences for native code, are described in
 [internal/desktopstate](internal/desktopstate/desktopstate.go). The notifications are
 [internal/notify](internal/notify/notify.go), which `Host.Notifier` delivers.
 
+## Developing and testing
+
 The product data root is separate from the `.bdd` workspace used to develop this
 repository.
 
 To work on Lunar, `make dev-web` and `make dev-mac` run it on boards of their own and
 show edits to the page after a reload; see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-Run the tests with `make test`. `make integration` checks onboarding, and the
+Run the tests with `make test`, and the page's unit tests with `make webtest`.
+`make smoke` checks the page in a browser and `node qa/desktop/run.mjs` the packaged
+app in its own window; see [qa/smoke/README.md](qa/smoke/README.md) and
+[qa/desktop/README.md](qa/desktop/README.md). `make integration` checks onboarding, and the
 OpenCode adapter, against the installed CLIs; see [qa/smoke/README.md](qa/smoke/README.md).
 `LUNAR_CLAUDE_E2E=1 go test ./internal/claude` also drives the installed `claude`
 through a conversation, against a local stand-in for the model, in a disposable
