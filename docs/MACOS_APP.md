@@ -30,9 +30,9 @@ The first build downloads Go modules.
 | `dev` | Lunar Dev | `io.github.apogeedev.lunar.dev` | `desktop,liveweb` |
 | `fixture` | Lunar Fixture | `io.github.apogeedev.lunar.fixture` | `desktop,production,fixture` |
 
-`app` and `dev` each keep their own data, and `fixture` uses `LUNAR_DESKTOP_ROOT`. The `dev` app reads
-its page from the checkout that built it and does not start without it; `make dev-mac`
-builds and runs it, as [DEVELOPMENT.md](DEVELOPMENT.md) describes.
+The `dev` app reads its page from the checkout that built it and does not start
+without it; `make dev-mac` builds and runs it, as
+[DEVELOPMENT.md](DEVELOPMENT.md) describes.
 
 `-o <path>.app` puts the app elsewhere, in a directory that exists. An app that
 the script made is replaced there; anything else is left alone, and the build
