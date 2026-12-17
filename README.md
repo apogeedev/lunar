@@ -359,8 +359,8 @@ To work on Lunar, `make dev-web` and `make dev-mac` run it on boards of their ow
 show edits to the page after a reload; see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 Run the tests with `make test`, and the page's unit tests with `make webtest`.
-`make smoke` checks the page in a browser and `node qa/desktop/run.mjs` the packaged
-app in its own window; see [qa/smoke/README.md](qa/smoke/README.md) and
+`make smoke` checks the page in a browser and `make qa-mac` the packaged app in its
+own window, on macOS; see [qa/smoke/README.md](qa/smoke/README.md) and
 [qa/desktop/README.md](qa/desktop/README.md). `make integration` checks onboarding, and the
 OpenCode adapter, against the installed CLIs; see [qa/smoke/README.md](qa/smoke/README.md).
 `LUNAR_CLAUDE_E2E=1 go test ./internal/claude` also drives the installed `claude`
