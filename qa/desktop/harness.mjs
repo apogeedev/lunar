@@ -1,0 +1,351 @@
+// Builds, opens, drives and removes a disposable copy of the Mac app. See
+// README.md. Everything a run makes is in two private temporary directories and
+// carries the run's unique name, by which the cleanup knows what is its own.
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { homedir, tmpdir, userInfo } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { processesNaming, settle, stopTmux, until } from "../smoke/harness.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+export const checkout = resolve(here, "../..");
+const run = promisify(execFile);
+const quoted = (text) => `'${text.replaceAll("'", `'\\''`)}'`;
+const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+export const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } };
+
+// What keeps the checks from running here, or "".
+export function unsupported() {
+  const output = (file, ...args) => {
+    try { return execFileSync(file, args, { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return ""; }
+  };
+  if (process.platform !== "darwin") return `needs macOS, not ${process.platform}; make smoke checks Lunar in a browser`;
+  if (output("/usr/sbin/sysctl", "-n", "hw.optional.arm64") !== "1") return "needs a Mac with Apple silicon, as tools/app.sh does";
+  // A shell in tmux is in a session of another kind, but can open apps as well.
+  if (output("/usr/bin/stat", "-f", "%u", "/dev/console") !== String(userInfo().uid)) return "needs its user to be logged in at the Mac's screen";
+  for (const tool of ["go", "tmux", "git"]) if (!output("/usr/bin/which", tool)) return `needs ${tool} on PATH`;
+  if (!output("/usr/bin/xcrun", "--find", "clang")) return "needs the Xcode command line tools: xcode-select --install";
+  return "";
+}
+
+// The TCP sockets on which the processes `pids` listen.
+export function listeners(pids) {
+  try {
+    return execFileSync("/usr/sbin/lsof", ["-nP", "-a", "-p", pids.join(","), "-iTCP", "-sTCP:LISTEN", "-Fn"], { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "ignore"] })
+      .split("\n").filter((line) => line.startsWith("n")).map((line) => line.slice(1));
+  } catch (error) {
+    if (error.status === 1 && !error.stdout) return []; // lsof's answer for none
+    throw error;
+  }
+}
+
+// The files that process `pid` has open.
+export const openFiles = (pid) => execFileSync("/usr/sbin/lsof", ["-nP", "-p", String(pid), "-Fn"], { encoding: "utf8", timeout: 20000, maxBuffer: 16 << 20, stdio: ["ignore", "pipe", "ignore"] })
+  .split("\n").filter((line) => line.startsWith("n/")).map((line) => line.slice(1));
+
+// What macOS keeps for the bundle identifier `id`, which is the run's alone, in
+// the user's Library and, for WebKit's processes, in the user's cache and
+// temporary directories.
+export function traces(id) {
+  const library = join(userInfo().homedir, "Library");
+  const places = ["Application Support", "Caches", "Containers", "HTTPStorages", "Preferences", "Saved Application State", "WebKit"].map((name) => join(library, name));
+  for (const name of ["DARWIN_USER_CACHE_DIR", "DARWIN_USER_TEMP_DIR"]) places.push(execFileSync("/usr/bin/getconf", [name], { encoding: "utf8" }).trim());
+  return places.flatMap((place) => {
+    try { return readdirSync(place).filter((entry) => entry === id || entry.startsWith(`${id}.`) || entry.endsWith(`+${id}`)).map((entry) => join(place, entry)); } catch { return []; }
+  });
+}
+
+// Whether `path` is one of the directories that macOS makes for each WebKit
+// process of an app and lets nobody remove: System Integrity Protection guards
+// them until macOS clears its temporary files. They can only be emptied.
+const protectedByMacOS = (path) => /^com\.apple\.WebKit\.\w+\+/.test(basename(path))
+  && execFileSync("/usr/bin/stat", ["-f", "%Sf", path], { encoding: "utf8" }).includes("sunlnk");
+
+export class Desktop {
+  #closed = false;
+  #build = null;
+  #server = null;
+  #waiting = null; // takes the next app to connect
+  #app = null;
+
+  constructor() {
+    // The space is deliberate: users have them in paths.
+    this.work = realpathSync(mkdtempSync(join(tmpdir(), "lunar desktop-")));
+    this.name = basename(this.work);
+    // Short, as the path of a socket is limited, and without spaces.
+    this.link = realpathSync(mkdtempSync("/tmp/lunar-desktop-"));
+    this.data = join(this.work, "data");
+    this.home = join(this.work, "home");
+    this.folder = join(this.work, "my repo");
+    this.bundle = join(this.work, "Lunar QA.app");
+    this.binary = join(this.bundle, "Contents", "MacOS", "Lunar");
+    this.suffix = `qa-${basename(this.link).slice("lunar-desktop-".length).toLowerCase()}-${process.pid}`;
+    this.id = `io.github.apogeedev.lunar.fixture.${this.suffix}`;
+    for (const dir of [this.data, this.home, this.folder]) mkdirSync(dir, { mode: 0o700 });
+    this.#fakeTools();
+  }
+
+  // Stand-ins for the agent CLIs, all signed in, and for the folder chooser. The
+  // app searches this directory first, so it finds none that are installed.
+  #fakeTools() {
+    const bin = this.tools = join(this.work, "bin");
+    const state = join(this.work, "cli");
+    for (const dir of [bin, state]) mkdirSync(dir);
+    const script = (name, body) => {
+      writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+      chmodSync(join(bin, name), 0o755);
+    };
+    for (const runtime of ["claude", "codex", "opencode"]) {
+      writeFileSync(join(state, `${runtime}.signed`), "");
+      script(runtime, `exec ${[process.execPath, join(here, "../smoke/fixture-cli.mjs"), state, runtime].map(quoted).join(" ")} "$@"`);
+    }
+    script("osascript", `echo ${quoted(`${this.folder}/`)}`);
+    symlinkSync(execFileSync("/usr/bin/which", ["tmux"], { encoding: "utf8" }).trim(), join(bin, "tmux"));
+  }
+
+  #open() { if (this.#closed) throw new Error("the run is over"); }
+
+  // Builds the fixture app with the entry point of testdata/driver.go added.
+  async build(ms = 300000) {
+    this.#open();
+    const overlay = join(this.link, "overlay.json");
+    writeFileSync(overlay, JSON.stringify({ Replace: { [join(checkout, "cmd/lunar/qa_driver.go")]: join(here, "testdata/driver.go") } }));
+    const child = this.#build = spawn(join(checkout, "tools/app.sh"), ["--variant", "fixture", "--id-suffix", this.suffix, "-o", this.bundle], {
+      // Its own process group, so that the compilers it starts end with it.
+      detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GOFLAGS: `${process.env.GOFLAGS ?? ""} -overlay=${overlay}`.trim() },
+    });
+    let output = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (data) => { output += data; });
+    const timer = setTimeout(() => this.#stopBuild(), ms);
+    const code = await new Promise((ok, fail) => { child.once("error", fail); child.once("close", ok); });
+    clearTimeout(timer);
+    this.#build = null;
+    if (code !== 0) throw new Error(`tools/app.sh failed (${code ?? `stopped, limit ${ms} ms`}):\n${output.slice(-3000)}`);
+    this.#server = createServer((socket) => {
+      const take = this.#waiting;
+      this.#waiting = null;
+      if (take) take(socket); else socket.destroy();
+    });
+    await new Promise((ok, fail) => { this.#server.once("error", fail); this.#server.listen(join(this.link, "driver"), ok); });
+  }
+
+  #stopBuild() {
+    if (this.#build) try { process.kill(-this.#build.pid, "SIGKILL"); } catch { /* gone */ }
+  }
+
+  // Opens the app through LaunchServices, as Finder does but behind the other
+  // windows, and waits until its driver connects.
+  async launch(ms = 30000) {
+    this.#open();
+    this.log = join(this.work, `app-${Date.now()}.log`);
+    let timer;
+    const connected = new Promise((ok, fail) => {
+      this.#waiting = ok;
+      timer = setTimeout(() => fail(new Error(`the app did not connect within ${ms} ms`)), ms);
+    });
+    connected.catch(() => {}); // reported below, unless open fails first
+    const env = {
+      PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: this.home, TMPDIR: tmpdir(), LANG: "en_US.UTF-8",
+      LUNAR_TOOL_PATH: this.tools, LUNAR_DESKTOP_ROOT: this.data, LUNAR_QA_SOCKET: join(this.link, "driver"),
+    };
+    try {
+      await run("/usr/bin/open", ["-n", "-g", ...Object.entries(env).flatMap(([name, value]) => ["--env", `${name}=${value}`]),
+        "--stdout", this.log, "--stderr", this.log, this.bundle], { env, timeout: ms, killSignal: "SIGKILL" });
+      this.#app = new App(await connected);
+      await this.#app.hello(5000);
+    } finally {
+      clearTimeout(timer);
+      this.#waiting = null;
+    }
+    return this.#app;
+  }
+
+  // Text fit for a log: no home directory, user name or run directory.
+  sanitized(text) {
+    const user = userInfo();
+    for (const [private_, shown] of [[this.work, "<run>"], [this.link, "<link>"], [encodeURI(checkout), "<checkout>"], [checkout, "<checkout>"], [homedir(), "~"], [user.homedir, "~"]]) text = text.replaceAll(private_, shown);
+    return text.replace(new RegExp(`\\b${user.username.replace(/[^\w]/g, "\\$&")}\\b`, "g"), "<user>").replace(/\b[0-9a-f]{32,}\b/g, "<hex>");
+  }
+
+  // What the app and its page show, for a failed check.
+  async diagnose() {
+    const parts = [];
+    if (this.#app && alive(this.#app.pid)) {
+      try {
+        const page = await this.#app.evaluate(() => ({
+          url: location.href, visible: document.visibilityState, dialogs: [...document.querySelectorAll("dialog[open]")].map((node) => node.className),
+          errors: window.qaErrors ?? [], text: document.body.innerText.slice(0, 1500),
+        }), null, 3);
+        parts.push(`page: ${JSON.stringify(page, null, 2)}`);
+      } catch (error) { parts.push(`page: ${error.message}`); }
+    } else parts.push("the app is not running");
+    if (this.log && existsSync(this.log)) parts.push(`app output:\n${readFileSync(this.log, "utf8").slice(-2000) || "(none)"}`);
+    return this.sanitized(parts.join("\n"));
+  }
+
+  // The run's processes: each has its directory in its arguments or environment.
+  processes() { return processesNaming(this.name); }
+
+  // The files of the run that still exist, and how many empty directories macOS
+  // keeps in spite of it.
+  leftovers() {
+    const all = [this.work, this.link, ...traces(this.id)].filter((path) => existsSync(path));
+    const files = all.filter((path) => !protectedByMacOS(path) || readdirSync(path).length > 0);
+    return { files, kept: all.length - files.length };
+  }
+
+  // Ends and removes all that the run made, however far it got. Every step is
+  // bounded. `check` gets one failure for each thing that had to be forced.
+  async close(check) {
+    this.#closed = true;
+    await settle(check, [
+      ["the build stops", () => this.#stopBuild()],
+      ["the app quits", async () => {
+        const app = this.#app;
+        if (!app || !alive(app.pid)) return;
+        app.disconnect(); // it quits by itself then
+        if (!(await until(() => !alive(app.pid), 15000))) throw new Error("it had to be killed");
+      }, 20000],
+      // An app that never connected is stopped here, before its tmux server.
+      ["no app is left", async () => {
+        for (const pid of this.processes()) if (commandOf(pid) === this.binary && !inAgent(pid)) process.kill(pid, "SIGKILL");
+      }],
+      ["its tmux server stops", () => stopTmux(this.data), null],
+      ["no process of the run is left", async () => {
+        if (await until(() => this.processes().length === 0, 5000)) return;
+        const left = this.processes();
+        const named = left.map((pid) => `${pid} ${basename(commandOf(pid))}`).join(", ");
+        for (const pid of left) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+        throw new Error(`killed ${named}`);
+      }],
+      ["the socket closes", () => { this.#server?.close(); }],
+      ["LaunchServices forgets the app", async () => {
+        if (existsSync(this.bundle)) await run(lsregister, ["-u", this.bundle], { timeout: 10000 }).catch(() => {});
+      }],
+      ["its files are removed", async () => {
+        for (const path of [this.work, this.link, ...traces(this.id)]) {
+          const all = existsSync(path) && protectedByMacOS(path) ? readdirSync(path).map((entry) => join(path, entry)) : [path];
+          for (const one of all) rmSync(one, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+        }
+      }],
+    ]);
+  }
+}
+
+export function commandOf(pid) {
+  try { return execFileSync("/bin/ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8" }).trim(); } catch { return ""; }
+}
+
+// Whether process `pid` is the fixture executable in its other role, the agent.
+export function inAgent(pid) {
+  try { return execFileSync("/bin/ps", ["-wwE", "-o", "command=", "-p", String(pid)], { encoding: "utf8" }).includes("LUNAR_FIXTURE_RECORD="); } catch { return false; }
+}
+
+// One running app, over its driver's socket.
+class App {
+  #socket;
+  #answers = new Map();
+  #next = 1;
+  #greet;
+  #greeting = new Promise((ok) => { this.#greet = ok; });
+
+  constructor(socket) {
+    this.#socket = socket;
+    let buffer = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (data) => {
+      buffer += data;
+      for (let end; (end = buffer.indexOf("\n")) >= 0; buffer = buffer.slice(end + 1)) {
+        const message = JSON.parse(buffer.slice(0, end));
+        if (message.pid) this.#greet(message);
+        else this.#answers.get(message.id)?.(message);
+      }
+    });
+    socket.on("error", () => {});
+    socket.on("close", () => { for (const answer of this.#answers.values()) answer({ error: "the app closed the connection" }); });
+  }
+
+  async hello(ms) {
+    let timer;
+    const late = new Promise((_, fail) => { timer = setTimeout(() => fail(new Error("the app's driver did not greet")), ms); });
+    try { this.pid = (await Promise.race([this.#greeting, late])).pid; } finally { clearTimeout(timer); }
+  }
+
+  // Sends one request; fails if it is not answered within `seconds` and a little.
+  async #ask(request, seconds) {
+    const id = this.#next++;
+    if (this.#socket.destroyed) throw new Error("the app is not connected");
+    let timer;
+    const answer = await new Promise((ok) => {
+      this.#answers.set(id, ok);
+      timer = setTimeout(() => ok({ error: `the app did not answer within ${seconds + 3} s` }), (seconds + 3) * 1000);
+      this.#socket.write(`${JSON.stringify({ id, ...request })}\n`);
+    });
+    clearTimeout(timer);
+    this.#answers.delete(id);
+    if (answer.error) throw new Error(answer.error);
+    return answer.value;
+  }
+
+  // Runs fn(arg) in the page, like Playwright's evaluate. fn sees only the page.
+  evaluate(fn, arg = null, seconds = 10) {
+    const script = `const value = await (${fn})(${JSON.stringify(arg)}); return JSON.stringify(value ?? null);`;
+    return this.#ask({ op: "eval", script, seconds }, seconds);
+  }
+
+  environment() { return this.#ask({ op: "environment" }, 5); }
+
+  // Chooses Quit, and waits until the process has ended.
+  async quit(ms = 20000) {
+    await this.#ask({ op: "quit" }, 5);
+    if (!(await until(() => !alive(this.pid), ms))) throw new Error(`the app did not quit within ${ms} ms`);
+  }
+
+  disconnect() { this.#socket.destroy(); }
+
+  // Script-made events, not the system's: they do not test the mouse or keyboard.
+  async wait(what, fn, arg, ms = 10000) {
+    let last;
+    const seen = await until(async () => {
+      try { return await this.evaluate(fn, arg); } catch (error) { last = error; return false; }
+    }, ms);
+    if (!seen) throw new Error(`waited ${ms} ms for ${what}${last ? `; last error: ${last.message}` : ""}`);
+  }
+
+  async click(selector, ms) {
+    await this.wait(`${selector} to click`, (s) => {
+      const node = document.querySelector(s);
+      if (!node || node.disabled || node.getAttribute("aria-disabled") === "true" || !node.checkVisibility()) return false;
+      node.click();
+      return true;
+    }, selector, ms);
+  }
+
+  async fill(selector, text) {
+    await this.wait(`${selector} to fill`, ([s, value]) => {
+      const node = document.querySelector(s);
+      if (!node || node.readOnly || node.disabled) return false;
+      node.focus();
+      node.value = value;
+      node.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    }, [selector, text]);
+  }
+
+  text(selector) { return this.evaluate((s) => document.querySelector(s)?.textContent ?? null, selector); }
+
+  // A request from the page itself: { status, body }.
+  request(method, path, { body, headers } = {}) {
+    return this.evaluate(async (r) => {
+      const response = await fetch(r.path, { method: r.method, headers: r.headers ?? {}, body: r.body === undefined ? undefined : JSON.stringify(r.body) });
+      const text = await response.text();
+      let parsed = text;
+      try { parsed = JSON.parse(text); } catch { /* not JSON */ }
+      return { status: response.status, body: parsed };
+    }, { method, path, body, headers }, 30);
+  }
+}

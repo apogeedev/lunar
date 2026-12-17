@@ -1,7 +1,8 @@
 # Browser smoke tests
 
 Drive the packaged `bin/lunar` in a real browser against temporary data roots,
-so nothing under `~/.lunar` is touched. From the repository root:
+so nothing under `~/.lunar` is touched. The Mac app has checks of its own, in
+[`qa/desktop`](../desktop/README.md). From the repository root:
 
 ```sh
 make smoke                              # routine run, under two minutes
