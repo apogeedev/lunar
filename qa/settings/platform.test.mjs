@@ -37,3 +37,15 @@ test("saving waits for all, names every failure and can be repeated", async () =
   await lunarHost.save();
   assert.equal(saved, 2);
 });
+
+test("a notification click before the page can take it waits for it, the latest only", () => {
+  assert.equal(lunarHost.open("c1", "r1"), undefined);
+  lunarHost.open("c2", "");
+  const opened = [];
+  platform.onCommand("open", (card, run) => { opened.push([card, run]); });
+  assert.deepEqual(opened, [["c2", null]]);
+  lunarHost.open("c3", "r3");
+  assert.deepEqual(opened, [["c2", null], ["c3", "r3"]]);
+  platform.onCommand("open", () => { opened.push("again"); });
+  assert.equal(opened.length, 2, "a click is opened once");
+});

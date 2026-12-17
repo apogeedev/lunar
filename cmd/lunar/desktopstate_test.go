@@ -112,7 +112,7 @@ func TestDesktopStateSurvivesARestart(t *testing.T) {
 	if _, records := openState(t, again, token); records != `[{"kind":"card","id":"","value":{"text":"unsent"}}]` {
 		t.Errorf("after a restart: %s", records)
 	}
-	if rec := ask(again, "GET", "/api/desktop/notifications", token, ""); strings.TrimSpace(rec.Body.String()) != `{"input":true,"finish":false}` {
+	if rec := ask(again, "GET", "/api/desktop/notifications", token, ""); strings.TrimSpace(rec.Body.String()) != `{"input":true,"finish":false,"permission":"unsupported"}` {
 		t.Errorf("preferences after a restart: %s", rec.Body)
 	}
 }

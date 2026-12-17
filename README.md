@@ -308,6 +308,13 @@ cards, prompts and bug reports, and the choices in "New conversation". Unsent
 messages and answers in a conversation last until Quit, also while the window is
 hidden. Settings is ⌘, and Back and Forward are ⌘[ and ⌘].
 
+In the app, Settings > Notifications turns on macOS notifications instead of the
+browser's, kept in the data root. The app sends them itself, so they also come
+while its window is closed or hidden, but not while you are looking at it. macOS
+asks for permission when you first turn one on; if it is refused, the section says
+so, and System Settings > Notifications can allow it later. Clicking a notification
+brings the window back with the conversation.
+
 Tools outside the usual install directories can be named in `LUNAR_TOOL_PATH`, as
 [internal/desktopenv](internal/desktopenv/desktopenv.go) describes.
 
@@ -316,7 +323,8 @@ with `beforeQuit` of [platform.js](cmd/lunar/desktop/platform.js), and Go code
 with `Host.OnQuit`. `Host.Activate` shows the window. Both are described in
 [internal/desktop](internal/desktop/host_darwin.go). What the app keeps for its page,
 and the notification preferences for native code, are described in
-[internal/desktopstate](internal/desktopstate/desktopstate.go).
+[internal/desktopstate](internal/desktopstate/desktopstate.go). The notifications are
+[internal/notify](internal/notify/notify.go), which `Host.Notifier` delivers.
 
 The product data root is separate from the `.bdd` workspace used to develop this
 repository.

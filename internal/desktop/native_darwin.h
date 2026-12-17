@@ -33,3 +33,26 @@ void lunarStayAwake(void);
 // Calls lunarHost[name]() in the page and reports to lunarPageAnswered, once and
 // on the main thread, when its promise is settled. Any thread, once the app runs.
 void lunarCallPage(const char *name, uintptr_t handle);
+
+// Calls lunarHost[name](...args) in the page, args being a JSON array, and
+// reports as lunarCallPage does. Without lunarHost, if required, it reports the
+// failure "lunar:not-ready". Any thread, once the app runs.
+void lunarCallPageWith(const char *name, const char *args, bool required, uintptr_t handle);
+
+// Notifications. A process that is no app bundle has none.
+bool lunarNotificationsSupported(void);
+
+// Sends clicks on Lunar's notifications to lunarNotificationClicked. Call it
+// before the app has finished launching, so that a click that launched it counts.
+void lunarInstallNotificationDelegate(void);
+
+// Each reports once to lunarNotificationAnswered, on any thread, with the
+// permission (0 undecided, 1 granted, 2 denied) or a failure.
+void lunarNotificationPermission(uintptr_t handle);
+void lunarRequestNotifications(uintptr_t handle);
+void lunarDeliverNotification(const char *identifier, const char *title, const char *body,
+                              const char *card, const char *run, uintptr_t handle);
+
+// Reports to lunarForegroundAnswered, on the main thread, whether Lunar is the
+// active app with its window on screen. Any thread, once the app runs.
+void lunarAskForeground(uintptr_t handle);

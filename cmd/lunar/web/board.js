@@ -8,7 +8,7 @@ import { openBugReport } from "./bug-report.js";
 import { openContinuation } from "./continuation.js";
 import { cardConversations } from "./history.js";
 import { createNotifications } from "./notify.js";
-import { host } from "./platform.js";
+import { host, onCommand } from "./platform.js";
 import { shortDate } from "./transcript.js";
 
 document.documentElement.dataset.host = host;
@@ -1335,6 +1335,9 @@ window.addEventListener("popstate", () => {
   reopen();
 });
 reopen();
+// A click on one of the Mac app's notifications: the run, or with null the
+// card's conversation.
+onCommand("open", (card, run) => showRun(card, run));
 
 try {
   await refreshBoard();

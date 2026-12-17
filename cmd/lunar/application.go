@@ -18,6 +18,7 @@ import (
 	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/notify"
 	"github.com/apogeedev/lunar/internal/runs"
 	"github.com/apogeedev/lunar/internal/runtimes"
 	"github.com/apogeedev/lunar/internal/summaries"
@@ -39,6 +40,9 @@ type macApp struct {
 	// OpenURL opens a web address in the system's browser. Its errors do not
 	// contain the address, which may be private.
 	OpenURL func(ctx context.Context, address string) error
+	// Notifier shows the system's notifications about the live runs, in place of
+	// the page's. Nil leaves them unsupported.
+	Notifier notify.Notifier
 }
 
 // applicationOptions are what a host may replace. The zero value is the CLI's.
@@ -78,7 +82,8 @@ type application struct {
 	Runs    *runs.Manager
 	State   *desktopstate.Store // nil except in the Mac app
 
-	prompts    []func() // end what waits for the person; safe to repeat
+	prompts    []func()        // end what waits for the person; safe to repeat
+	notifier   *notify.Watcher // nil but in the Mac app
 	control    *launch.Controller
 	summarizer *summaries.Worker
 	log        io.Writer
@@ -147,6 +152,7 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 		ValidateTarget: validateTarget(detect, flows)})
 	a.summarizer = summaries.New(a.Runs, summaries.Options{
 		Select: summaries.Codex{}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
+	a.notifier = a.notifications(opts.Mac)
 	a.Handler, err = newWebHandler(opts.Web, a.Board, noticeCodex(detect, a.summarizer.Recheck), flows, opts.Runtimes,
 		a.Runs, opts.Picker, opts.Opener, a.control, a.summarizer.Opened, titles, opts.Mac, a.State)
 	if err != nil {
@@ -174,6 +180,9 @@ func (a *application) Start(ctx context.Context) {
 	// Often enough that a queued message follows an idle report closely.
 	a.background.Go(func() { every(ctx, 500*time.Millisecond, "drive runs", a.control.Tick, a.log) })
 	a.background.Go(func() { every(ctx, time.Second, "summarize runs", a.summarizer.Tick, a.log) })
+	if a.notifier != nil {
+		a.background.Go(func() { a.notifier.Run(ctx, notifyEvery) })
+	}
 }
 
 // Cancel dismisses the folder chooser and ends sign-ins, and refuses later ones,
@@ -185,7 +194,7 @@ func (a *application) Cancel() {
 	}
 }
 
-// Stop ends the background work and then closes the picker, onboarding, titles,
+// Stop ends the background work, notifications included, and then closes the picker, onboarding, titles,
 // desktop state, runs and board, in that order. Agents go on in tmux. Call it after the host
 // stops taking requests. Any later or concurrent call waits for the first and
 // returns its result.

@@ -4,7 +4,7 @@ package desktop
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework Cocoa -framework WebKit
+#cgo LDFLAGS: -framework Cocoa -framework WebKit -framework UserNotifications
 #include <stdlib.h>
 #include "native_darwin.h"
 */
@@ -60,6 +60,7 @@ type Host struct {
 	gate     *gate
 	links    *links
 	quit     *quit
+	clicks   *clicks     // on notifications
 	signaled atomic.Bool // asked to quit by a signal, so nobody may be there to answer
 
 	mu        sync.Mutex
@@ -89,6 +90,9 @@ func New(opts Options) (*Host, error) {
 	C.lunarInstallQuitGuard()
 	h := &Host{gate: newGate(), quit: newQuit(), links: &links{run: opts.OpenURL, warn: warn}}
 	windowLinks.Store(h.links)
+	h.clicks = newClicks(h.Activate, h.openTarget, warn)
+	hostClicks.Store(h.clicks)
+	C.lunarInstallNotificationDelegate()
 	h.quit.saves = []func(context.Context) error{func(ctx context.Context) error { return h.callPage(ctx, "save") }}
 	h.quit.drain = func() { h.gate.close(requestGrace) }
 	h.quit.report = func(err error) { fmt.Fprintln(os.Stderr, "lunar:", err) }
@@ -137,6 +141,7 @@ func New(opts Options) (*Host, error) {
 	})
 	h.App.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		h.quitOnSignals()
+		h.clicks.start()
 	})
 	return h, nil
 }
@@ -273,9 +278,12 @@ func (h *Host) dismissFolderPanel() {
 // exits the process without returning. If the app cannot start, it does the same
 // without saving but returns the error.
 func (h *Host) Run(s Services) error {
-	if s.Cancel != nil {
-		h.quit.cancel = s.Cancel
+	cancel := s.Cancel
+	if cancel == nil {
+		cancel = func() {}
 	}
+	// Clicks on notifications read the stores, which Stop closes.
+	h.quit.cancel = func() { h.clicks.close(); cancel() }
 	if s.Stop != nil {
 		h.quit.stop = s.Stop
 	}
@@ -347,11 +355,18 @@ func wait(done <-chan struct{}) {
 // waits until the promise it returns is settled. A page that has not loaded has
 // nothing to do, and that is no error.
 func (h *Host) callPage(ctx context.Context, name string) error {
+	return h.callPageWith(ctx, name, "[]", false)
+}
+
+// callPageWith is callPage with arguments, a JSON array. If required, a page
+// without lunarHost fails with "lunar:not-ready".
+func (h *Host) callPageWith(ctx context.Context, name, args string, required bool) error {
 	answer := make(chan error, 1) // buffered, as nobody may be waiting any more
 	handle := cgo.NewHandle(answer)
-	n := C.CString(name)
+	n, a := C.CString(name), C.CString(args)
 	defer C.free(unsafe.Pointer(n))
-	C.lunarCallPage(n, C.uintptr_t(handle))
+	defer C.free(unsafe.Pointer(a))
+	C.lunarCallPageWith(n, a, C.bool(required), C.uintptr_t(handle))
 	select {
 	case err := <-answer:
 		return err

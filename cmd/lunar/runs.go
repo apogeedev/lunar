@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -15,29 +16,10 @@ import (
 // with the card whose history is read.
 func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, control *launch.Controller, opened func(cardID string)) {
 	mux.HandleFunc("GET /api/runs", app.guarded(func(w http.ResponseWriter, r *http.Request) {
-		live, err := agents.Live(r.Context())
+		out, err := liveRuns(r.Context(), agents, control)
 		if err != nil {
 			writeError(w, err)
 			return
-		}
-		type liveRun struct {
-			runs.Run
-			runs.Activity
-		}
-		out := make([]liveRun, len(live))
-		for i, run := range live {
-			activity, err := agents.Activity(r.Context(), run)
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			// A launch waiting at folder trust, or at a screen Lunar has no
-			// control for, needs the user.
-			blocked, _ := control.Blocked(run)
-			if control.PendingTrust(run.ID) != nil || blocked != "" && activity.State == runs.ActivityStarting {
-				activity.State = runs.ActivityAttention
-			}
-			out[i] = liveRun{run, activity}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"runs": out})
 	}))
@@ -133,6 +115,36 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, cont
 		}
 		writeJSON(w, http.StatusOK, run)
 	}))
+}
+
+// liveRun is a live run as the page reads it.
+type liveRun struct {
+	runs.Run
+	runs.Activity
+}
+
+// liveRuns are the live runs with what each is doing, as /api/runs serves them
+// and the Mac app's notifications follow them.
+func liveRuns(ctx context.Context, agents *runs.Manager, control *launch.Controller) ([]liveRun, error) {
+	live, err := agents.Live(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]liveRun, len(live))
+	for i, run := range live {
+		activity, err := agents.Activity(ctx, run)
+		if err != nil {
+			return nil, err
+		}
+		// A launch waiting at folder trust, or at a screen Lunar has no
+		// control for, needs the user.
+		blocked, _ := control.Blocked(run)
+		if control.PendingTrust(run.ID) != nil || blocked != "" && activity.State == runs.ActivityStarting {
+			activity.State = runs.ActivityAttention
+		}
+		out[i] = liveRun{run, activity}
+	}
+	return out, nil
 }
 
 // eventPage reads the optional after, before and limit query parameters.

@@ -4,6 +4,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { findChrome, reporter, settle, startLunar, until } from "./harness.mjs";
 
@@ -238,6 +239,125 @@ try {
   await p.read([run("idle")], 2000);
   check("a visible page behind another window notifies from its usual reads", (await p.shown()).join() === "Agent finished|Water the plants|run-1", (await p.shown()).join());
   await p.context.close();
+
+  // The page as the Mac app serves it, with its platform.js. Its routes, which
+  // the browser binary has not, are answered here as internal/desktop would.
+  step("In the Mac app");
+  async function openMac({ permission, answer, failSave }) {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const mac = { input: false, finish: false, permission, asked: 0, saved: [], runReads: 0 };
+    await context.route("**/platform.js", (route) => route.fulfill({ path: macPlatform, contentType: "text/javascript" }));
+    await context.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [] } }));
+    await context.route("**/api/runs", (route) => { mac.runReads++; return route.fulfill({ json: { runs: mac.runs ?? [] } }); });
+    await context.route("**/api/desktop/state/open", (route) => route.fulfill({ json: { page: 1, records: [] } }));
+    await context.route("**/api/desktop/state", (route) => route.fulfill({ status: 204 }));
+    await context.route("**/api/desktop/notifications/permission", (route) => {
+      mac.asked++;
+      if (mac.permission === "default" && answer) mac.permission = answer;
+      return route.fulfill({ json: { permission: mac.permission } });
+    });
+    await context.route("**/api/desktop/notifications", async (route) => {
+      const request = route.request();
+      if (request.method() === "PUT") {
+        if (failSave) return route.fulfill({ status: 500, json: { error: "internal" } });
+        const body = request.postDataJSON();
+        mac.saved.push(`${body.input},${body.finish}`);
+        Object.assign(mac, { input: body.input, finish: body.finish });
+        return route.fulfill({ status: 204 });
+      }
+      return route.fulfill({ json: { input: mac.input, finish: mac.finish, permission: mac.permission } });
+    });
+    const page = await context.newPage();
+    page.on("pageerror", (e) => errors.push(String(e)));
+    await page.clock.install();
+    await page.addInitScript(stubPage, { permission: "granted" });
+    await page.addInitScript(() => { window.webkit = { messageHandlers: { external: { postMessage() {} } } }; });
+    await page.goto(server.url);
+    await page.locator("#board .matrix").waitFor();
+    const section = page.locator("dialog.settings #notifications");
+    const m = {
+      context, page, mac, section,
+      input: section.getByRole("switch", { name: "When an agent needs input" }),
+      finish: section.getByRole("switch", { name: "When an agent finishes" }),
+      notice: section.getByRole("status"),
+      settings: async () => {
+        if (!(await section.count())) await page.locator("#settings-open").click();
+        await page.locator(".settings-rail").getByRole("link", { name: "Notifications" }).click();
+        await section.locator("[role=switch]:not([aria-disabled])").first().waitFor();
+      },
+      on: async () => `${await m.input.getAttribute("aria-checked")},${await m.finish.getAttribute("aria-checked")}`,
+      browserUsed: () => page.evaluate(() => window.__shown.length + window.__asked.length),
+    };
+    return m;
+  }
+  const macPlatform = fileURLToPath(new URL("../../cmd/lunar/desktop/platform.js", import.meta.url));
+
+  let m = await openMac({ permission: "default", answer: "granted" });
+  await m.settings();
+  check("mac: both start off, and say what a click does", await m.on() === "false,false"
+    && await m.section.getByText("A notification; clicking it opens the conversation").isVisible() && m.mac.asked === 0);
+  await m.input.click();
+  check("mac: the first switch asks macOS once and is stored in the profile", await until(async () => await m.on() === "true,false", 3000)
+    && m.mac.asked === 1 && m.mac.saved.join() === "true,false", `${m.mac.asked} ${m.mac.saved}`);
+  await m.finish.click();
+  check("mac: the second asks nothing more", await until(async () => await m.on() === "true,true", 3000) && m.mac.asked === 1);
+  check("mac: nothing uses the browser's notifications, nor localStorage", await m.browserUsed() === 0
+    && await m.page.evaluate(() => Object.keys(localStorage).every((key) => !key.startsWith("lunar.notify."))));
+  await m.page.reload();
+  await m.settings();
+  check("mac: the switches come from the profile after a reload", await m.on() === "true,true" && m.mac.asked === 1);
+
+  m.mac.runs = [run("working")];
+  await m.page.clock.runFor(4000);
+  await m.page.evaluate(() => {
+    window.__page = { hidden: true, focused: false };
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  let macReads = m.mac.runReads;
+  m.mac.runs = [run("idle")];
+  await m.page.clock.runFor(60000);
+  await m.page.waitForTimeout(200);
+  check("mac: a hidden page reads no runs and shows nothing; the app notifies", m.mac.runReads === macReads && await m.browserUsed() === 0,
+    `${m.mac.runReads - macReads} reads`);
+  await m.page.evaluate(() => {
+    window.__page = { hidden: false, focused: false };
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  m.mac.runs = [run("working")];
+  await m.page.clock.runFor(4000);
+  m.mac.runs = [run("idle")];
+  await m.page.clock.runFor(4000);
+  await m.page.waitForTimeout(200);
+  check("mac: nor does a visible page behind another window", await m.browserUsed() === 0);
+
+  check("mac: Settings is open", await m.page.locator("dialog.settings[open]").count() === 1);
+  await m.page.evaluate(([c]) => globalThis.lunarHost.open(c, "run-1"), [card.id]);
+  check("mac: a click on a notification opens the run's conversation", await until(() => new URL(m.page.url()).hash === `#conversation=${card.id}&run=run-1`, 3000)
+    && await until(async () => await m.page.locator("dialog[open]").count() === 0, 3000), m.page.url());
+  await m.page.evaluate(([c]) => globalThis.lunarHost.open(c, null), [card.id]);
+  check("mac: one whose run is gone opens the card's conversation", await until(() => new URL(m.page.url()).hash === `#conversation=${card.id}`, 3000), m.page.url());
+  await m.context.close();
+
+  for (const [name, options, asked, words] of [
+    ["denied when asked", { permission: "default", answer: "denied" }, 1, /System Settings > Notifications/],
+    ["dismissed", { permission: "default" }, 1, /macOS hasn’t allowed/],
+    ["already denied", { permission: "denied" }, 1, /System Settings > Notifications/],
+    ["unsupported", { permission: "unsupported" }, 0, /can’t show notifications/],
+  ]) {
+    m = await openMac(options);
+    await m.settings();
+    await m.input.click();
+    const said = await until(async () => words.test(await m.notice.textContent()), 3000);
+    check(`mac: ${name}: the switch stays off and says why`, said && await m.on() === "false,false", await m.notice.textContent());
+    check(`mac: ${name}: ${asked ? "asked macOS" : "asked nothing"}, stored nothing`, m.mac.asked === asked && m.mac.saved.length === 0 && await m.browserUsed() === 0);
+    await m.context.close();
+  }
+  m = await openMac({ permission: "granted", failSave: true });
+  await m.settings();
+  await m.input.click();
+  check("mac: a switch that cannot be stored stays off and says so",
+    await until(async () => /Couldn’t save/.test(await m.notice.textContent()), 3000) && await m.on() === "false,false", await m.notice.textContent());
+  await m.context.close();
   check("no page errors", errors.length === 0, errors.join("; "));
 } catch (error) {
   check("the script ran to its end", false, error?.stack ?? String(error));

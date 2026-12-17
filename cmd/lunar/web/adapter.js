@@ -74,6 +74,24 @@ export async function openDesktopState() {
   return { records, save };
 }
 
+// The Mac app's notification switches and what the system allows:
+// { input, finish, permission }, permission being "granted", "denied", "default"
+// (not asked yet) or "unsupported".
+export async function loadDesktopNotifications() {
+  return (await session("/api/desktop/notifications", { signal: AbortSignal.timeout(10000) })).json();
+}
+
+export async function saveDesktopNotifications({ input, finish }) {
+  await session("/api/desktop/notifications", { ...json({ input, finish }), method: "PUT", signal: AbortSignal.timeout(10000) });
+}
+
+// Asks the system for permission, which may show its question; call it on a
+// click only. Resolves to the permission then. Not bounded in time: the person
+// may take a while to answer.
+export async function requestDesktopNotifications() {
+  return (await (await session("/api/desktop/notifications/permission", { method: "POST" })).json()).permission;
+}
+
 // Makes an Unassigned Draft card of a bug report. Resolves to { card, prompt },
 // the prompt being what to start an agent on the card with. It is checked for
 // `runtime`, which makes no card if it could not be sent.

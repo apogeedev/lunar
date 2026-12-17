@@ -245,7 +245,10 @@ downloads and `onboarding.mjs` (fixture CLIs only) run outside it.
 `notifications.mjs` drives Settings > Notifications and
 what it notifies about in the packaged binary, with a stubbed `Notification`, live
 runs answered by the script and a page that only claims to be hidden. A real
-notification is a manual check.
+notification is a manual check. It also loads the page with the Mac app's
+`platform.js` and stubbed `/api/desktop/notifications` routes, to check that the
+app's page asks macOS through the app, stores the switches in the profile, shows no
+browser notification and opens what a click on the app's notification names.
 
 ## Folders
 

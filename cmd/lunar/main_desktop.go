@@ -64,10 +64,11 @@ func runDesktop() error {
 	picker := folderpick.NewWith(host.ChooseFolder)
 	app, err := openApplication(ctx, root, applicationOptions{
 		Web: desktopWeb{web}, Picker: picker, Opener: fileopen.NewSystem(),
-		Mac: &macApp{Name: name, OpenURL: host.OpenURL}})
+		Mac: &macApp{Name: name, OpenURL: host.OpenURL, Notifier: host.Notifier()}})
 	if err != nil {
 		return err
 	}
+	host.OnNotificationClick(app.NotificationTarget)
 	app.Start(ctx)
 	return host.Run(desktop.Services{
 		Handler: app.Handler,

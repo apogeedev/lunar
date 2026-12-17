@@ -2,6 +2,7 @@
 
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
 
 #include "_cgo_export.h"
@@ -152,26 +153,144 @@ static WKWebView *pageView(void) {
 	return nil;
 }
 
-void lunarCallPage(const char *name, uintptr_t handle) {
-	NSDictionary *arguments = @{@"name" : [NSString stringWithUTF8String:name]};
+void lunarCallPage(const char *name, uintptr_t handle) { lunarCallPageWith(name, "[]", false, handle); }
+
+void lunarCallPageWith(const char *name, const char *args, bool required, uintptr_t handle) {
+	NSDictionary *arguments = @{
+		@"name" : [NSString stringWithUTF8String:name],
+		@"args" : [NSString stringWithUTF8String:args],
+		@"required" : @(required),
+	};
 	onMainLoop(^{
 		WKWebView *view = pageView();
 		if (view == nil) {
-			lunarPageAnswered(handle, NULL);
+			lunarPageAnswered(handle, required ? "lunar:not-ready" : NULL);
 			return;
 		}
-		[view callAsyncJavaScript:@"await globalThis.lunarHost?.[name]()"
+		[view callAsyncJavaScript:@"if (!globalThis.lunarHost) { if (required) throw new Error('lunar:not-ready'); return; }"
+		                           "await globalThis.lunarHost[name]?.(...JSON.parse(args))"
 			arguments:arguments
 			inFrame:nil
 			inContentWorld:WKContentWorld.pageWorld
 			completionHandler:^(id result, NSError *error) {
 				// With the page's process gone there is nothing left to save.
-				if (error == nil || error.code == WKErrorWebContentProcessTerminated) {
+				if (error == nil || error.code == WKErrorWebContentProcessTerminated && !required) {
 					lunarPageAnswered(handle, NULL);
 					return;
 				}
 				NSString *message = error.userInfo[@"WKJavaScriptExceptionMessage"] ?: error.localizedDescription;
+				if (error.code == WKErrorWebContentProcessTerminated) {
+					message = @"lunar:not-ready";
+				}
 				lunarPageAnswered(handle, (char *)message.UTF8String);
 			}];
+	});
+}
+
+// --- Notifications ---
+
+@interface LunarNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
+@end
+
+@implementation LunarNotificationDelegate
+// Lunar decides itself whether the person is looking; what it sends is shown,
+// also while it is the active app with its window closed.
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
+	done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+didReceiveNotificationResponse:(UNNotificationResponse *)response
+         withCompletionHandler:(void (^)(void))done {
+	if ([response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
+		NSDictionary *info = response.notification.request.content.userInfo;
+		id card = info[@"card"], run = info[@"run"];
+		if ([card isKindOfClass:[NSString class]] && [run isKindOfClass:[NSString class]]) {
+			lunarNotificationClicked((char *)[card UTF8String], (char *)[run UTF8String]);
+		}
+	}
+	done();
+}
+@end
+
+bool lunarNotificationsSupported(void) {
+	return NSBundle.mainBundle.bundleIdentifier != nil && NSClassFromString(@"UNUserNotificationCenter") != Nil;
+}
+
+void lunarInstallNotificationDelegate(void) {
+	static LunarNotificationDelegate *delegate;
+	if (delegate == nil && lunarNotificationsSupported()) {
+		delegate = [[LunarNotificationDelegate alloc] init];
+		UNUserNotificationCenter.currentNotificationCenter.delegate = delegate;
+	}
+}
+
+static int permissionOf(UNAuthorizationStatus status) {
+	switch (status) {
+	case UNAuthorizationStatusNotDetermined:
+		return 0;
+	case UNAuthorizationStatusDenied:
+		return 2;
+	default: // authorized, provisional
+		return 1;
+	}
+}
+
+void lunarNotificationPermission(uintptr_t handle) {
+	[UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+		lunarNotificationAnswered(handle, permissionOf(settings.authorizationStatus), NULL);
+	}];
+}
+
+void lunarRequestNotifications(uintptr_t handle) {
+	UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+	[center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+		completionHandler:^(BOOL granted, NSError *failure) {
+			NSString *message = [failure.localizedDescription copy];
+			[center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+				int permission = permissionOf(settings.authorizationStatus);
+				// A failure that decided nothing is reported.
+				lunarNotificationAnswered(handle, permission, permission == 0 && message != nil ? (char *)message.UTF8String : NULL);
+				[message release];
+			}];
+		}];
+}
+
+void lunarDeliverNotification(const char *identifier, const char *title, const char *body,
+                              const char *card, const char *run, uintptr_t handle) {
+	@autoreleasepool {
+		NSString *ident = [NSString stringWithUTF8String:identifier];
+		UNMutableNotificationContent *content = [[[UNMutableNotificationContent alloc] init] autorelease];
+		content.title = [NSString stringWithUTF8String:title] ?: @"";
+		content.body = [NSString stringWithUTF8String:body] ?: @"";
+		content.sound = UNNotificationSound.defaultSound;
+		content.userInfo = @{
+			@"card" : [NSString stringWithUTF8String:card] ?: @"",
+			@"run" : [NSString stringWithUTF8String:run] ?: @"",
+		};
+		UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+		// The earlier one of the run goes, so that this one alerts again.
+		[center removeDeliveredNotificationsWithIdentifiers:@[ ident ]];
+		UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:ident content:content trigger:nil];
+		[center addNotificationRequest:request withCompletionHandler:^(NSError *failure) {
+			lunarNotificationAnswered(handle, 1, failure != nil ? (char *)failure.localizedDescription.UTF8String : NULL);
+		}];
+	}
+}
+
+void lunarAskForeground(uintptr_t handle) {
+	onMainLoop(^{
+		BOOL front = NO;
+		if (NSApp.isActive) {
+			for (NSWindow *window in NSApp.windows) {
+				if ([window isKindOfClass:objc_getClass("WebviewWindow")] && window.isVisible && !window.isMiniaturized
+					&& (window.occlusionState & NSWindowOcclusionStateVisible)) {
+					front = YES;
+				}
+			}
+		}
+		lunarForegroundAnswered(handle, front);
 	});
 }

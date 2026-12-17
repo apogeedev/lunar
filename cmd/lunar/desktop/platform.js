@@ -3,10 +3,19 @@ export const host = "mac";
 
 const commands = {};
 const saves = new Set();
+// The last "open" that came before the page could take it.
+let waiting = null;
 
-// Registers what a menu command does: "settings" for Settings….
+// Registers what a command of the app does: "settings" for Settings…, and
+// "open" for a click on a notification, which is given the card and the run, or
+// null for the card's conversation. An "open" that came before is run now.
 export function onCommand(name, run) {
   commands[name] = run;
+  if (name === "open" && waiting) {
+    const args = waiting;
+    waiting = null;
+    run(...args);
+  }
 }
 
 // Registers `save`, which may return a promise, to run when the app is asked to
@@ -27,6 +36,11 @@ globalThis.lunarHost = {
     if (failed.length) throw new Error(failed.join("\n"));
   },
   settings: () => commands.settings?.(),
+  open(card, run) {
+    const args = [card, run || null];
+    if (commands.open) return commands.open(...args);
+    waiting = args;
+  },
   back: () => history.back(),
   forward: () => history.forward(),
 };
