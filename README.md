@@ -294,9 +294,22 @@ only you can access, such as one made by `mktemp -d`. Otherwise the app does not
 start. It holds what WebKit stores, too.
 
 The window shows only Lunar's own page. Links to other sites, mail links and the
-sign-in page of a runtime open in your default browser or mail app. Closing the window quits the app; agents go on in tmux. Tools
-outside the usual install directories can be named in `LUNAR_TOOL_PATH`, as
+sign-in page of a runtime open in your default browser or mail app.
+
+Closing the window (⌘W) only hides it. The page stays as it is, and Lunar goes on
+delivering queued messages. The Dock icon brings the window back, and so does
+starting the app again, which never opens a second one on the same data root.
+Quit (⌘Q) ends Lunar, not the agents, which go on in tmux until the next start
+picks them up. If something could not be saved, Lunar says so first and lets you
+cancel. Settings is ⌘, and Back and Forward are ⌘[ and ⌘].
+
+Tools outside the usual install directories can be named in `LUNAR_TOOL_PATH`, as
 [internal/desktopenv](internal/desktopenv/desktopenv.go) describes.
+
+For development: page code that must finish something before Quit registers it
+with `beforeQuit` of [platform.js](cmd/lunar/desktop/platform.js), and Go code
+with `Host.OnQuit`. `Host.Activate` shows the window. Both are described in
+[internal/desktop](internal/desktop/host_darwin.go).
 
 The product data root is separate from the `.bdd` workspace used to develop this
 repository.

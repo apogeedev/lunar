@@ -220,6 +220,43 @@ func TestApplicationCancellation(t *testing.T) {
 	}
 }
 
+// A host that drains its requests before Stop must not wait for the chooser.
+func TestApplicationCancelEndsAnOpenChooser(t *testing.T) {
+	bin := t.TempDir()
+	opened := filepath.Join(bin, "opened")
+	script := "#!/bin/sh\n: > '" + opened + "'\nexec /bin/sleep 60\n"
+	if err := os.WriteFile(filepath.Join(bin, "osascript"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	opts := testOptions(t)
+	opts.Picker = nil
+	app := testApplication(t, t.TempDir(), opts)
+	answered := make(chan struct{})
+	go func() { ask(app, "POST", "/api/folders/pick", "", ""); close(answered) }()
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(opened); err == nil {
+			break
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("the chooser never opened")
+		}
+	}
+	app.Cancel()
+	select {
+	case <-answered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request still waits for the chooser")
+	}
+	if rec := ask(app, "GET", "/api/board", "", ""); rec.Code != http.StatusOK {
+		t.Errorf("board before Stop: %d", rec.Code)
+	}
+	app.Cancel()
+	if err := app.Stop(); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestApplicationStopLeavesAgentsInTmux(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux is not installed")

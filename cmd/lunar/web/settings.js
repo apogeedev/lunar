@@ -1,5 +1,6 @@
 import { button, dismissOutside, el, icon } from "./dom.js";
 import { createFolders, CROSS } from "./folders.js";
+import { onCommand } from "./platform.js";
 import { autoOpens, bannerText, classify, introText, needsAttention } from "./runtimes-model.js";
 
 const REFRESH = "M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3";
@@ -667,6 +668,8 @@ export function initSettings({ source, folderSource, notifications, opener, bann
   }
 
   opener.addEventListener("click", () => open({ target: "anchor", from: opener }));
+  // Not over another dialog, which the button could not be clicked behind either.
+  onCommand("settings", () => { if (dialog || !document.querySelector("dialog[open]")) open({ target: "anchor" }); });
   for (const type of ["pointerup", "pointercancel"]) document.addEventListener(type, releaseHeld, true);
 
   // Return from the provider's sign-in page.

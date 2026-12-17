@@ -43,7 +43,8 @@ func runDesktop() error {
 	if err != nil {
 		return err
 	}
-	host, err := desktop.New(desktop.Options{Name: name, Description: "Version " + Version + " (" + buildCommit() + ")",
+	// Does not return if the app already runs on root, which then shows its window.
+	host, err := desktop.New(desktop.Options{Name: name, Description: "Version " + Version + " (" + buildCommit() + ")", Root: root,
 		OpenURL: func(ctx context.Context, address string) error { return fileopen.New().Run(ctx, address) }})
 	if err != nil {
 		return err
@@ -63,7 +64,11 @@ func runDesktop() error {
 		return err
 	}
 	app.Start(ctx)
-	return host.Run(app.Handler, func() error { return errors.Join(app.Stop(), lock.Close()) })
+	return host.Run(desktop.Services{
+		Handler: app.Handler,
+		Cancel:  app.Cancel,
+		Stop:    func() error { return errors.Join(app.Stop(), lock.Close()) },
+	})
 }
 
 //go:embed desktop/platform.js

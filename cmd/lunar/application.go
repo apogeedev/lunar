@@ -76,6 +76,7 @@ type application struct {
 	Board   *board.Store
 	Runs    *runs.Manager
 
+	prompts    []func() // end what waits for the person; safe to repeat
 	control    *launch.Controller
 	summarizer *summaries.Worker
 	log        io.Writer
@@ -124,9 +125,11 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 	// Closing it releases every child.
 	flows := newOnboarding(opts.Runtimes)
 	a.closers = append(a.closers, closer(flows.Close))
+	a.prompts = append(a.prompts, flows.Close)
 	if opts.Picker == nil {
 		picker := folderpick.New()
 		a.closers = append(a.closers, closer(picker.Close))
+		a.prompts = append(a.prompts, picker.Close)
 		opts.Picker = picker
 	}
 
@@ -162,6 +165,15 @@ func (a *application) Start(ctx context.Context) {
 	// Often enough that a queued message follows an idle report closely.
 	a.background.Go(func() { every(ctx, 500*time.Millisecond, "drive runs", a.control.Tick, a.log) })
 	a.background.Go(func() { every(ctx, time.Second, "summarize runs", a.summarizer.Tick, a.log) })
+}
+
+// Cancel dismisses the folder chooser and ends sign-ins, and refuses later ones,
+// so that the requests waiting for them end. A host that waits for its requests
+// before Stop calls it first. A given Picker is the host's to dismiss.
+func (a *application) Cancel() {
+	for _, end := range a.prompts {
+		end()
+	}
 }
 
 // Stop ends the background work and then closes the picker, onboarding, titles,

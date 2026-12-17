@@ -89,3 +89,81 @@ void lunarShowError(const char *title, const char *message) {
 		dispatch_sync(dispatch_get_main_queue(), show);
 	}
 }
+
+static NSAlert *quitAlert;
+
+bool lunarAskQuitAnyway(const char *failure) {
+	@autoreleasepool {
+		[NSApp activateIgnoringOtherApps:YES];
+		NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+		alert.alertStyle = NSAlertStyleWarning;
+		alert.messageText = @"Some changes could not be saved";
+		alert.informativeText = [NSString stringWithFormat:@"If you quit now, they may be lost. Agents go on either way.\n\n%@",
+			[NSString stringWithUTF8String:failure] ?: @""];
+		[alert addButtonWithTitle:@"Cancel"];
+		[alert addButtonWithTitle:@"Quit Anyway"];
+		quitAlert = alert;
+		NSModalResponse answer = [alert runModal];
+		quitAlert = nil;
+		return answer != NSAlertFirstButtonReturn;
+	}
+}
+
+// Not through the main dispatch queue: nothing else on it, such as scripts for
+// the page, would run until terminate: returns.
+static void onMainLoop(void (^block)(void)) {
+	CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, block);
+	CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
+void lunarQuit(void) {
+	onMainLoop(^{
+		if (quitAlert != nil) {
+			[NSApp abortModal];
+		} else {
+			[NSApp terminate:nil];
+		}
+	});
+}
+
+void lunarStayAwake(void) {
+	static id activity;
+	if (activity == nil) {
+		activity = [[[NSProcessInfo processInfo]
+			beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+			reason:@"Following agents and delivering messages to them"] retain];
+	}
+}
+
+static WKWebView *pageView(void) {
+	for (NSWindow *window in NSApp.windows) {
+		if ([window isKindOfClass:objc_getClass("WebviewWindow")]) {
+			return [window valueForKey:@"webView"];
+		}
+	}
+	return nil;
+}
+
+void lunarCallPage(const char *name, uintptr_t handle) {
+	NSDictionary *arguments = @{@"name" : [NSString stringWithUTF8String:name]};
+	onMainLoop(^{
+		WKWebView *view = pageView();
+		if (view == nil) {
+			lunarPageAnswered(handle, NULL);
+			return;
+		}
+		[view callAsyncJavaScript:@"await globalThis.lunarHost?.[name]()"
+			arguments:arguments
+			inFrame:nil
+			inContentWorld:WKContentWorld.pageWorld
+			completionHandler:^(id result, NSError *error) {
+				// With the page's process gone there is nothing left to save.
+				if (error == nil || error.code == WKErrorWebContentProcessTerminated) {
+					lunarPageAnswered(handle, NULL);
+					return;
+				}
+				NSString *message = error.userInfo[@"WKJavaScriptExceptionMessage"] ?: error.localizedDescription;
+				lunarPageAnswered(handle, (char *)message.UTF8String);
+			}];
+	});
+}

@@ -12,28 +12,29 @@ import "C"
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"runtime/cgo"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
+	"syscall"
 	"unsafe"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
-)
-
-const (
-	hookTimeout  = 5 * time.Second
-	requestGrace = 2 * time.Second // as the command line gives its connections
+	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 // Options describe the app.
 type Options struct {
 	Name        string // in the menu bar and the window title
 	Description string // in the About panel
+	Root        string // the data root, of which one app at a time shows the board
 	// OpenURL hands a web or mail address to the system's app for it. It gets
 	// only those that have passed the checks of links.go.
 	OpenURL func(ctx context.Context, address string) error
@@ -42,26 +43,43 @@ type Options struct {
 // Host is the app and its one window. Create it first, so that services can be
 // built on it, then open the services and pass them to Run:
 //
-//	host, err := desktop.New(desktop.Options{Name: "Lunar"})
+//	host, err := desktop.New(desktop.Options{Name: "Lunar", Root: root})
 //	// open the services, which may use host.App and host.Window
-//	err = host.Run(handler, stop)
+//	err = host.Run(desktop.Services{Handler: handler, Stop: stop})
 //
 // App and Window are for native features: dialogs, notifications, menus, window
 // events. Nothing native exists until Run. The page cannot call Wails; what it
 // may ask of the host is a route of the handler.
+//
+// Closing the window only hides it: the page keeps its route and its drafts, and
+// the services go on. Activate brings it back. Quitting is what stops them.
 type Host struct {
 	App    *application.App
 	Window *application.WebviewWindow
 
 	gate     *gate
 	links    *links
-	onQuit   []func(context.Context)
-	stop     func() error
-	quitOnce sync.Once
-	quit     chan struct{} // closed when shut down
+	quit     *quit
+	signaled atomic.Bool // asked to quit by a signal, so nobody may be there to answer
+
+	mu        sync.Mutex
+	hideLater bool // hide once out of full screen
 }
 
-// New prepares the app and its window without showing anything.
+// Services are what the window shows and what Quit ends.
+type Services struct {
+	Handler http.Handler
+	// Cancel ends what waits for the person, such as an open dialog or a sign-in,
+	// so that the requests waiting for it end too. Optional.
+	Cancel func()
+	// Stop closes everything, once no request is left, and releases the data root
+	// last.
+	Stop func() error
+}
+
+// New prepares the app and its window without showing anything. If an app
+// already runs on the same root, New makes that one show its window and exits
+// the process, so call it before opening or locking anything.
 func New(opts Options) (*Host, error) {
 	// Builds without the "production" tag would load the page from there.
 	os.Unsetenv("FRONTEND_DEVSERVER_URL")
@@ -69,85 +87,227 @@ func New(opts Options) (*Host, error) {
 		return nil, errors.New("cannot restrict the window to Lunar's own page")
 	}
 	C.lunarInstallQuitGuard()
-	h := &Host{gate: newGate(), quit: make(chan struct{}), links: &links{run: opts.OpenURL, warn: warn}}
+	h := &Host{gate: newGate(), quit: newQuit(), links: &links{run: opts.OpenURL, warn: warn}}
 	windowLinks.Store(h.links)
+	h.quit.saves = []func(context.Context) error{func(ctx context.Context) error { return h.callPage(ctx, "save") }}
+	h.quit.drain = func() { h.gate.close(requestGrace) }
+	h.quit.report = func(err error) { fmt.Fprintln(os.Stderr, "lunar:", err) }
 	h.App = application.New(application.Options{
 		Name:         opts.Name,
 		Description:  opts.Description,
 		Logger:       slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
 		ErrorHandler: h.failed,
-		ShouldQuit:   func() bool { h.shutDown(); return true },
+		ShouldQuit:   h.shouldQuit,
 		Assets: application.AssetOptions{
 			Handler: http.NotFoundHandler(),
 			// In place of what Wails serves, not only of its assets.
 			Middleware: func(http.Handler) http.Handler { return h.gate },
 		},
-		Mac: application.MacOptions{
-			// Closing destroys the window, and nothing would bring it back.
-			ApplicationShouldTerminateAfterLastWindowClosed: true,
+		// Named after the root, so every kind of build and every fixture has its own.
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID:               fmt.Sprintf("lunar-%x", sha256.Sum256([]byte(opts.Root)))[:30],
+			OnSecondInstanceLaunch: func(application.SecondInstanceData) { h.Activate() },
 		},
+		// Its handler quits from the main dispatch queue, which would then stand
+		// still during the shutdown.
+		DisableDefaultSignalHandler: true,
 	})
-	// The default menu has a Help item that loads the Wails site in the window.
-	menu := h.App.NewMenu()
-	menu.AddRole(application.AppMenu)
-	menu.AddRole(application.EditMenu)
-	menu.AddRole(application.WindowMenu)
-	h.App.Menu.SetApplicationMenu(menu)
+	h.App.Menu.SetApplicationMenu(h.menu(opts.Name))
 	h.Window = h.App.Window.NewWithOptions(application.WebviewWindowOptions{
 		Title: opts.Name, URL: "/", Width: 1280, Height: 820, MinWidth: 720, MinHeight: 480,
+	})
+	h.Window.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+		e.Cancel() // or Wails destroys the window and its page
+		h.hide()
+	})
+	h.Window.OnWindowEvent(events.Mac.WindowDidExitFullScreen, func(*application.WindowEvent) {
+		h.mu.Lock()
+		hide := h.hideLater
+		h.hideLater = false
+		h.mu.Unlock()
+		if hide {
+			h.Window.Hide()
+		}
+	})
+	// A click on the Dock icon, or opening the app again.
+	h.App.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(e *application.ApplicationEvent) {
+		if !e.Context().HasVisibleWindows() {
+			h.Activate()
+		}
+	})
+	h.App.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+		h.quitOnSignals()
 	})
 	return h, nil
 }
 
-// OnQuit adds fn to what runs on Quit, in the order added, while requests are
-// still answered. The page still runs scripts then, unless closing the window
-// was what quit the app. fn runs off the main thread and may wait for it. Its
-// context ends after a few seconds, and it must return then. Call OnQuit before
-// Run.
-func (h *Host) OnQuit(fn func(context.Context)) { h.onQuit = append(h.onQuit, fn) }
+// menu is the menu bar. The menus of Wails have items that do nothing on macOS,
+// a Help that loads its own site in the window, and a Delete on the bare
+// Backspace key.
+func (h *Host) menu(name string) *application.Menu {
+	bar := h.App.NewMenu()
 
-// Run shows the window on handler, and must be called from main on the main
+	app := bar.AddSubmenu(name)
+	app.AddRole(application.About)
+	app.AddSeparator()
+	app.Add("Settings…").SetAccelerator("CmdOrCtrl+,").OnClick(h.command("settings"))
+	app.AddSeparator()
+	app.AddRole(application.ServicesMenu)
+	app.AddSeparator()
+	app.AddRole(application.Hide)
+	app.AddRole(application.HideOthers)
+	app.AddRole(application.ShowAll)
+	app.AddSeparator()
+	app.AddRole(application.Quit)
+
+	bar.AddSubmenu("File").AddRole(application.CloseWindow)
+
+	edit := bar.AddSubmenu("Edit")
+	edit.AddRole(application.Undo)
+	edit.AddRole(application.Redo)
+	edit.AddSeparator()
+	edit.AddRole(application.Cut)
+	edit.AddRole(application.Copy)
+	edit.AddRole(application.Paste)
+	edit.AddRole(application.Delete)
+	edit.FindByRole(application.Delete).RemoveAccelerator()
+	edit.AddRole(application.SelectAll)
+	edit.AddSeparator()
+	edit.AddRole(application.SpeechMenu)
+
+	history := bar.AddSubmenu("History")
+	history.Add("Back").SetAccelerator("CmdOrCtrl+[").OnClick(h.command("back"))
+	history.Add("Forward").SetAccelerator("CmdOrCtrl+]").OnClick(h.command("forward"))
+
+	window := bar.AddSubmenu("Window")
+	window.AddRole(application.Minimise)
+	window.AddRole(application.Zoom)
+	window.AddRole(application.ToggleFullscreen)
+	window.AddSeparator()
+	window.AddRole(application.BringAllToFront)
+	return bar
+}
+
+// command is a menu action that the page carries out, in view.
+func (h *Host) command(name string) func(*application.Context) {
+	return func(*application.Context) {
+		h.Activate()
+		ctx, cancel := context.WithTimeout(context.Background(), saveTimeout)
+		defer cancel()
+		if err := h.callPage(ctx, name); err != nil {
+			fmt.Fprintf(os.Stderr, "lunar: %s: %v\n", name, err)
+		}
+	}
+}
+
+// Activate shows the window, where the person left it, and brings the app to the
+// front. It works on any goroutine and whether the window is hidden, minimized or
+// in view already, but only once Run has started the app.
+func (h *Host) Activate() {
+	h.mu.Lock()
+	h.hideLater = false
+	h.mu.Unlock()
+	// App.Show crashes on any other thread.
+	application.InvokeSync(func() {
+		h.App.Show()
+		h.Window.Show()
+		h.Window.UnMinimise()
+		h.Window.Focus()
+	})
+}
+
+// hide takes the window off the screen. A window hidden in full screen would
+// leave its empty space behind, so it leaves that first.
+func (h *Host) hide() {
+	if !h.Window.IsFullscreen() {
+		h.Window.Hide()
+		return
+	}
+	h.mu.Lock()
+	h.hideLater = true
+	h.mu.Unlock()
+	h.Window.UnFullscreen()
+}
+
+// OnQuit adds fn to what runs when the app is asked to quit, in the order added,
+// after the page has saved what it registered with beforeQuit in platform.js.
+// Everything still works then: requests are answered and the page runs. If fn
+// fails, the person is told and may go on using the app, so fn must not end
+// anything, and it runs again at the next Quit. fn runs off the main thread and
+// may wait for it. All of them, the page included, share a few seconds, after
+// which their context ends and they count as failed. Call OnQuit before Run.
+func (h *Host) OnQuit(fn func(context.Context) error) { h.quit.saves = append(h.quit.saves, fn) }
+
+// Run shows the window on the services, and must be called from main on the main
 // goroutine. On any Quit, be it from the menu, the Dock, a signal or logging
-// out, it runs the OnQuit functions, ends the requests, calls stop once and
+// out, it saves as OnQuit says, which may call the Quit off. Then it calls
+// Cancel, ends the requests, calls Stop, all once and for a limited time, and
 // exits the process without returning. If the app cannot start, it does the same
-// but returns the error.
-func (h *Host) Run(handler http.Handler, stop func() error) error {
-	h.stop = stop
-	h.gate.open(handler)
+// without saving but returns the error.
+func (h *Host) Run(s Services) error {
+	if s.Cancel != nil {
+		h.quit.cancel = s.Cancel
+	}
+	if s.Stop != nil {
+		h.quit.stop = s.Stop
+	}
+	// macOS slows down the timers of an app without a visible window, and with them
+	// the delivery of queued messages.
+	C.lunarStayAwake()
+	h.gate.open(s.Handler)
 	err := h.App.Run()
-	h.shutDown()
+	wait(h.quit.shutDown())
 	return err
 }
 
-// shutDown does all there is to do before the process exits, and waits for it.
-// Later and concurrent calls only wait.
-func (h *Host) shutDown() {
-	h.quitOnce.Do(func() {
-		go func() {
-			defer close(h.quit)
-			ctx, cancel := context.WithTimeout(context.Background(), hookTimeout)
-			defer cancel()
-			for _, fn := range h.onQuit {
-				fn(ctx)
-			}
-			h.gate.close(requestGrace)
-			if h.stop == nil {
-				return
-			}
-			if err := h.stop(); err != nil {
-				fmt.Fprintln(os.Stderr, "lunar: stop:", err)
-			}
-		}()
-	})
+// shouldQuit answers macOS, on the main thread, and has shut down if it agrees.
+// terminateOnce keeps it from being asked twice at a time.
+func (h *Host) shouldQuit() bool {
+	var err error
+	saved := make(chan struct{})
+	go func() { defer close(saved); err = h.quit.save() }()
+	wait(saved)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "lunar: save before quitting:", err)
+		if !h.signaled.Load() && !h.quitAnyway(err) {
+			h.Activate()
+			return false
+		}
+	}
+	wait(h.quit.shutDown())
+	return true
+}
+
+// quitAnyway asks whether to lose what could not be saved. A signal meanwhile
+// answers yes.
+func (h *Host) quitAnyway(err error) bool {
+	m := C.CString(err.Error())
+	defer C.free(unsafe.Pointer(m))
+	return bool(C.lunarAskQuitAnyway(m))
+}
+
+func (h *Host) quitOnSignals() {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		for range signals {
+			h.signaled.Store(true)
+			C.lunarQuit()
+		}
+	}()
+}
+
+// wait returns when done is closed. On the main thread it keeps the run loop
+// turning: WebKit takes responses and reports results there, so blocking it would
+// leave what is being waited for stuck.
+func wait(done <-chan struct{}) {
 	if !C.lunarIsMainThread() {
-		<-h.quit
+		<-done
 		return
 	}
-	// WebKit takes responses on this thread, so blocking it would leave the
-	// requests that are being answered stuck.
 	for {
 		select {
-		case <-h.quit:
+		case <-done:
 			return
 		default:
 			C.lunarTurnMainLoop(0.05)
@@ -155,12 +315,40 @@ func (h *Host) shutDown() {
 	}
 }
 
+// callPage runs a function of lunarHost, which desktop/platform.js defines, and
+// waits until the promise it returns is settled. A page that has not loaded has
+// nothing to do, and that is no error.
+func (h *Host) callPage(ctx context.Context, name string) error {
+	answer := make(chan error, 1) // buffered, as nobody may be waiting any more
+	handle := cgo.NewHandle(answer)
+	n := C.CString(name)
+	defer C.free(unsafe.Pointer(n))
+	C.lunarCallPage(n, C.uintptr_t(handle))
+	select {
+	case err := <-answer:
+		return err
+	case <-ctx.Done():
+		return errors.New("The window did not answer in time.")
+	}
+}
+
+//export lunarPageAnswered
+func lunarPageAnswered(handle C.uintptr_t, failure *C.char) {
+	answer := cgo.Handle(handle)
+	defer answer.Delete()
+	var err error
+	if failure != nil {
+		err = errors.New(strings.TrimPrefix(C.GoString(failure), "Error: "))
+	}
+	answer.Value().(chan error) <- err
+}
+
 // failed receives the errors of Wails, which exits right after a fatal one.
 func (h *Host) failed(err error) {
 	fmt.Fprintln(os.Stderr, "lunar:", err)
 	var fatal *application.FatalError
 	if errors.As(err, &fatal) {
-		h.shutDown()
+		wait(h.quit.shutDown())
 		ShowError("Lunar has to quit", fatal.Unwrap().Error())
 	}
 }

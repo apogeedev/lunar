@@ -2,3 +2,11 @@
 // version. The Mac app serves cmd/lunar/desktop/platform.js in its place, which
 // exports the same names.
 export const host = "browser";
+
+// Registers what a menu command of the app does. A browser has no such menu.
+export function onCommand(name, run) {}
+
+// Registers something to finish before the app quits. A browser tab cannot wait.
+export function beforeQuit(save) {
+  return () => {};
+}
