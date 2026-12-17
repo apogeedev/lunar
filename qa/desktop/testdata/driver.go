@@ -84,6 +84,35 @@ static char *qaEval(const char *script, double seconds, char **failure) {
 	}
 }
 
+static NSWindow *qaWindow(void) {
+	for (NSWindow *window in NSApp.windows) {
+		if (qaFind(window.contentView)) return window;
+	}
+	return nil;
+}
+
+// What AppKit says of the window, without asking the page. The caller frees it.
+static char *qaState(void) {
+	__block char *state = NULL;
+	dispatch_sync(dispatch_get_main_queue(), ^{
+		NSWindow *window = qaWindow();
+		state = strdup([NSString stringWithFormat:@"{\"window\":%d,\"visible\":%d,\"key\":%d,\"miniaturized\":%d,\"active\":%d}",
+			window != nil, window.visible, window.keyWindow, window.miniaturized, NSApp.active].UTF8String);
+	});
+	return state;
+}
+
+// Posts Command-W to this app's own event queue, so that it takes the way of a
+// key press from the menu's key equivalent on. No other app can receive it.
+static void qaCommandW(void) {
+	dispatch_sync(dispatch_get_main_queue(), ^{
+		[NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+			modifierFlags:NSEventModifierFlagCommand timestamp:NSProcessInfo.processInfo.systemUptime
+			windowNumber:qaWindow().windowNumber context:nil characters:@"w"
+			charactersIgnoringModifiers:@"w" isARepeat:NO keyCode:13] atStart:NO];
+	});
+}
+
 // What the Quit menu item does.
 static void qaQuit(void) {
 	@autoreleasepool {
@@ -154,6 +183,13 @@ func qaServe(conn net.Conn) {
 				names = append(names, name)
 			}
 			answer["value"] = map[string]any{"names": names, "home": os.Getenv("HOME"), "path": os.Getenv("PATH")}
+		case "window":
+			state := C.qaState()
+			answer["value"] = json.RawMessage(C.GoString(state))
+			C.free(unsafe.Pointer(state))
+		case "commandW":
+			C.qaCommandW()
+			answer["value"] = true
 		case "quit":
 			C.qaQuit()
 			answer["value"] = true

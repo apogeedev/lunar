@@ -38,6 +38,49 @@ only if all passed.
 Clicks and typing are events made by a script, not the system's. It does not test
 the mouse, the keyboard, menus, focus or what the window looks like.
 
+## The agent journey
+
+```sh
+node qa/desktop/agent.mjs
+```
+
+It takes a little over a minute, 35 seconds of it with the window hidden. It needs
+`/usr/bin/sandbox-exec` besides the requirements above. Unlike `run.mjs`, **it brings
+its window to the front** to close and restore it; do not type or switch apps while
+it runs. It covers, with the fixture agent in a real tmux pane:
+
+- Without runtimes and tmux, what Settings, the launcher and Start say, and that no
+  run is made
+- With only `~/.local/bin` to find them in: the runtimes detected, the tmux used, the
+  pane's `PATH`, `HOME` and folder (not in Git, with spaces in its path)
+- A trust question answered, a follow-up queued while the agent is busy, Command-W,
+  delivery once while hidden, and restoring by activation and by a second launch,
+  with the same route, unsent text and run
+- The command line refused on the app's data root, and it and a second app on roots
+  of their own
+- Quit with a message queued: the pane stays, nothing is delivered until the app is
+  opened again, then once; history, End session and cleanup
+
+What stands for what:
+
+- "Finder" is `open`, so LaunchServices, with a `PATH` and `HOME` given by the run.
+  It is not a double click in Finder, and the home is not yours.
+- `/opt/homebrew/bin` and `/usr/local/bin` are always searched. To have tools missing,
+  that one phase starts the executable directly under `sandbox-exec`, which hides
+  tmux and the agent CLIs there. LaunchServices is not involved in it.
+- Command-W is a key event the app posts to itself, not one from the keyboard.
+  Activation is `open` on the running app, not a Dock click.
+- Busy and idle are reports the script writes into the run, as the adapters would.
+- The pane runs the app's own executable as the agent. Which installed CLI a shipped
+  adapter would start is not covered.
+
+To check that failures fail and clean up, both of these must exit 1:
+
+```sh
+node qa/desktop/agent.mjs --fail=hidden     # never idle: the delivery wait times out
+node qa/desktop/agent.mjs --fail=interrupt  # SIGINT with the window hidden
+```
+
 ## How it works
 
 The app is the `fixture` variant of `tools/app.sh` with one file added by Go's

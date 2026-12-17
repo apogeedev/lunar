@@ -2,7 +2,7 @@
 // README.md. Everything a run makes is in two private temporary directories and
 // carries the run's unique name, by which the cleanup knows what is its own.
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -71,6 +71,7 @@ export class Desktop {
   #server = null;
   #waiting = null; // takes the next app to connect
   #app = null;
+  #apps = new Set();
 
   constructor() {
     // The space is deliberate: users have them in paths.
@@ -137,9 +138,26 @@ export class Desktop {
     if (this.#build) try { process.kill(-this.#build.pid, "SIGKILL"); } catch { /* gone */ }
   }
 
+  // The environment an app gets; `changes` adds to it, and takes away what it
+  // sets to undefined.
+  #environment(changes) {
+    const env = {
+      PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: this.home, TMPDIR: tmpdir(), LANG: "en_US.UTF-8",
+      LUNAR_TOOL_PATH: this.tools, LUNAR_DESKTOP_ROOT: this.data, LUNAR_QA_SOCKET: join(this.link, "driver"),
+      ...changes,
+    };
+    return Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined));
+  }
+
+  async #launchServices(args, env, ms) {
+    await run("/usr/bin/open", [...args, ...Object.entries(env).flatMap(([name, value]) => ["--env", `${name}=${value}`]),
+      "--stdout", this.log, "--stderr", this.log, this.bundle], { env, timeout: ms, killSignal: "SIGKILL" });
+  }
+
   // Opens the app through LaunchServices, as Finder does but behind the other
-  // windows, and waits until its driver connects.
-  async launch(ms = 30000) {
+  // windows, and waits until its driver connects. With a `sandbox` profile the
+  // executable is instead run under sandbox-exec, without LaunchServices.
+  async launch({ env: changes = {}, sandbox, ms = 30000 } = {}) {
     this.#open();
     this.log = join(this.work, `app-${Date.now()}.log`);
     let timer;
@@ -148,20 +166,35 @@ export class Desktop {
       timer = setTimeout(() => fail(new Error(`the app did not connect within ${ms} ms`)), ms);
     });
     connected.catch(() => {}); // reported below, unless open fails first
-    const env = {
-      PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: this.home, TMPDIR: tmpdir(), LANG: "en_US.UTF-8",
-      LUNAR_TOOL_PATH: this.tools, LUNAR_DESKTOP_ROOT: this.data, LUNAR_QA_SOCKET: join(this.link, "driver"),
-    };
+    const env = this.#environment(changes);
     try {
-      await run("/usr/bin/open", ["-n", "-g", ...Object.entries(env).flatMap(([name, value]) => ["--env", `${name}=${value}`]),
-        "--stdout", this.log, "--stderr", this.log, this.bundle], { env, timeout: ms, killSignal: "SIGKILL" });
+      if (sandbox) {
+        const out = openSync(this.log, "a");
+        spawn("/usr/bin/sandbox-exec", ["-p", sandbox, this.binary], { env, stdio: ["ignore", out, out] }).on("error", () => {});
+        closeSync(out);
+      } else await this.#launchServices(["-n", "-g"], env, ms);
       this.#app = new App(await connected);
+      this.#apps.add(this.#app);
       await this.#app.hello(5000);
     } finally {
       clearTimeout(timer);
       this.#waiting = null;
     }
     return this.#app;
+  }
+
+  // Opens the running app again, as a click on it in Finder or the Dock does:
+  // LaunchServices asks it to reopen.
+  async reopen() {
+    this.#open();
+    await run("/usr/bin/open", [this.bundle], { timeout: 15000, killSignal: "SIGKILL" });
+  }
+
+  // Starts a second process of the app on the same data root, which should make
+  // the first show its window and exit. Waits for it to end.
+  async secondLaunch() {
+    this.#open();
+    await this.#launchServices(["-n", "-W"], this.#environment({ LUNAR_QA_SOCKET: undefined }), 20000);
   }
 
   // Text fit for a log: no home directory, user name or run directory.
@@ -205,10 +238,9 @@ export class Desktop {
     await settle(check, [
       ["the build stops", () => this.#stopBuild()],
       ["the app quits", async () => {
-        const app = this.#app;
-        if (!app || !alive(app.pid)) return;
-        app.disconnect(); // it quits by itself then
-        if (!(await until(() => !alive(app.pid), 15000))) throw new Error("it had to be killed");
+        const running = [...this.#apps].filter((app) => app.pid && alive(app.pid));
+        for (const app of running) app.disconnect(); // it quits by itself then
+        if (!(await until(() => !running.some((app) => alive(app.pid)), 15000))) throw new Error("it had to be killed");
       }, 20000],
       // An app that never connected is stopped here, before its tmux server.
       ["no app is left", async () => {
@@ -298,6 +330,12 @@ class App {
   }
 
   environment() { return this.#ask({ op: "environment" }, 5); }
+
+  // What AppKit says of the window; the page is not asked.
+  window() { return this.#ask({ op: "window" }, 5); }
+
+  // Command-W, posted to the app's own events.
+  commandW() { return this.#ask({ op: "commandW" }, 5); }
 
   // Chooses Quit, and waits until the process has ended.
   async quit(ms = 20000) {
