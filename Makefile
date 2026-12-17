@@ -1,4 +1,4 @@
-.PHONY: build app test webtest integration smoke smoke-full smoke-setup
+.PHONY: build app release-check release-test test webtest integration smoke smoke-full smoke-setup
 
 build:
 	tools/build.sh
@@ -6,6 +6,15 @@ build:
 # bin/Lunar.app, on macOS only. Nothing else here needs it. See docs/MACOS_APP.md.
 app:
 	tools/app.sh
+
+# The release ZIP of the app as far as it goes without an Apple account, and the
+# tests of tools/release.sh with stand-ins for signing and Apple's services. On
+# macOS only; neither uses credentials. See docs/MACOS_RELEASE.md.
+release-check:
+	tools/release.sh --dry-run
+
+release-test:
+	tools/release_test.sh
 
 test:
 	go test ./...

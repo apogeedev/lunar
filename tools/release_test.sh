@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# Tests tools/release.sh on a temporary copy of this checkout, with stand-ins for
+# what needs a certificate or Apple: the identity list, Developer ID signing, the
+# notary service, stapling and Gatekeeper. Building, ad hoc signing, checking the
+# signature's integrity and archiving are real. Opens no app and no keychain.
+set -euo pipefail
+export LC_ALL=C
+
+[ "$(uname -s)" = Darwin ] || { echo "tools/release_test.sh: needs macOS" >&2; exit 1; }
+checkout=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && /bin/pwd -P)
+work=$(mktemp -d)
+work=$(CDPATH='' cd -- "$work" && /bin/pwd -P)
+trap 'rm -rf -- "$work"' EXIT
+src=$work/src doubles=$work/doubles
+mkdir "$src" "$doubles"
+
+# With what is not committed here, as a commit there: a release needs one.
+(cd -- "$checkout" && git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf -) | tar -xf - -C "$src"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+git_src() { git -C "$src" -c user.name=test -c user.email=test@example.invalid "$@"; }
+git_src init -q
+git_src add -A
+git_src commit -qm test
+
+readonly hash=0123456789ABCDEF0123456789ABCDEF01234567
+readonly other=89ABCDEF0123456789ABCDEF0123456789ABCDEF
+readonly title='Developer ID Application: Example (TEAM123456)'
+readonly uuid=11111111-2222-3333-4444-555555555555
+export HASH=$hash OTHER=$other TITLE=$title UUID=$uuid STATE=$work/state LOG=$work/calls
+
+cat >"$doubles/security" <<'DOUBLE'
+#!/bin/bash
+echo "security $*" >>"$LOG"
+[ "$*" = "find-identity -v -p codesigning" ] || exit 99
+case $CASE in
+  no-identity) ;;
+  ambiguous) printf '  1) %s "%s"\n  2) %s "%s"\n' "$HASH" "$TITLE" "$OTHER" "$TITLE" ;;
+  *) printf '  1) %s "%s"\n  2) %s "Apple Development: Example (TEAM123456)"\n' "$HASH" "$TITLE" "$OTHER" ;;
+esac
+echo "     n valid identities found"
+DOUBLE
+
+# Signs ad hoc in place of the certificate, and then shows what that would show.
+cat >"$doubles/codesign" <<'DOUBLE'
+#!/bin/bash
+echo "codesign $*" >>"$LOG"
+case " $* " in
+  *" --sign $HASH "*)
+    [[ " $* " == *" --timestamp "* && " $* " == *" --options runtime "* ]] || exit 99
+    case $CASE in
+      sign-fails) echo "errSecInternalComponent" >&2; exit 1 ;;
+      sign-does-nothing) exit 0 ;;
+    esac
+    args=()
+    for arg in "$@"; do
+      case $arg in
+        "$HASH") arg=- ;;
+        --timestamp) arg=--timestamp=none ;;
+        runtime) [ "$CASE" != no-runtime ] || arg=library ;;
+      esac
+      args+=("$arg")
+    done
+    if [ "$CASE" = debuggable ]; then
+      plutil -create xml1 "$STATE/entitlements"
+      plutil -insert 'com\.apple\.security\.get-task-allow' -bool true "$STATE/entitlements"
+      args=(--entitlements "$STATE/entitlements" "${args[@]}")
+    fi
+    touch "$STATE/signed"
+    exec /usr/bin/codesign "${args[@]}"
+    ;;
+  *" --verify -R="*)
+    [ -e "$STATE/signed" ] && [ "$CASE" != wrong-certificate ]
+    exit
+    ;;
+  *" --display --verbose=4 "*)
+    [ -e "$STATE/signed" ] || exec /usr/bin/codesign "$@"
+    team=TEAM123456 stamp='Timestamp=1 Jan 2026 at 00:00:00'
+    [ "$CASE" != wrong-team ] || team=OTHER12345
+    [ "$CASE" != no-timestamp ] || stamp='Signed Time=1 Jan 2026 at 00:00:00'
+    /usr/bin/codesign "$@" 2>&1 | sed -e "s/^Signature=adhoc$/$stamp/" -e "s/^TeamIdentifier=.*/TeamIdentifier=$team/" >&2
+    exit "${PIPESTATUS[0]}"
+    ;;
+esac
+exec /usr/bin/codesign "$@"
+DOUBLE
+
+cat >"$doubles/xcrun" <<'DOUBLE'
+#!/bin/bash
+case "$1 $2" in
+  "notarytool submit")
+    echo "xcrun $*" >>"$LOG"
+    case $CASE in
+      no-credentials) echo "Error: No Keychain password item found for profile: $5" >&2; exit 69 ;;
+      notary-timeout) echo '{"id":"'"$UUID"'","message":"Timeout"}'; exit 1 ;;
+      notary-garbage) echo 'internal error'; exit 0 ;;
+    esac
+    status=Accepted
+    [ "$CASE" != rejected ] || status=Invalid # and success, as the real one
+    sum=$(shasum -a 256 "$3" | cut -d' ' -f1)
+    [ "$CASE" != other-archive ] || sum=${sum//[0-9]/0}
+    echo '{"jobId":"'"$UUID"'","status":"'"$status"'","sha256":"'"$sum"'","issues":null}' >"$STATE/log"
+    echo '{"id":"'"$UUID"'","message":"Processing complete","status":"'"$status"'"}'
+    ;;
+  "notarytool log")
+    echo "xcrun $*" >>"$LOG"
+    [ "$CASE" != no-log ] || exit 1
+    cp "$STATE/log" "${!#}"
+    ;;
+  "stapler staple")
+    echo "xcrun $*" >>"$LOG"
+    [ "$CASE" != staple-fails ] || exit 65
+    if [ "$CASE" = staple-late ] && [ ! -e "$STATE/late" ]; then touch "$STATE/late"; exit 65; fi
+    echo ticket >"$3/Contents/CodeResources"
+    ;;
+  "stapler validate")
+    echo "xcrun $*" >>"$LOG"
+    [ -s "$3/Contents/CodeResources" ]
+    ;;
+  *) exec /usr/bin/xcrun "$@" ;;
+esac
+DOUBLE
+
+cat >"$doubles/spctl" <<'DOUBLE'
+#!/bin/bash
+echo "spctl $*" >>"$LOG"
+case $CASE in
+  gatekeeper-rejects) echo "${!#}: rejected" >&2; exit 3 ;;
+  gatekeeper-off) printf '%s: accepted\noverride=security disabled\n' "${!#}" >&2 ;;
+  *) printf '%s: accepted\nsource=Notarized Developer ID\n' "${!#}" >&2 ;;
+esac
+DOUBLE
+
+printf '#!/bin/bash\necho "sleep $*" >>"$LOG"\n' >"$doubles/sleep"
+chmod +x "$doubles"/*
+
+name=Lunar-1.2.3-macos-arm64
+sed -i '' 's/^var Version = .*/var Version = "1.2.3"/' "$src/cmd/lunar/version.go"
+git_src commit -qam "a version for the tests"
+release=$src/bin/release/$name
+failures=0 code=0
+
+run() { # case, arguments of release.sh
+  local case=$1
+  shift
+  rm -rf -- "$STATE"
+  mkdir "$STATE"
+  : >"$LOG"
+  code=0
+  CASE=$case PATH=$doubles:$PATH "$src/tools/release.sh" "$@" >"$work/out" 2>&1 || code=$?
+}
+release() { run "$1" --identity "$title" --keychain-profile test-profile; }
+
+check() { # what, command
+  local what=$1
+  shift
+  if "$@"; then
+    echo "ok    $what"
+  else
+    echo "FAIL  $what (exit code $code)"
+    sed 's/^/      | /' "$work/out"
+    failures=$((failures + 1))
+  fi
+}
+
+said() { grep -qF -- "$1" "$work/out"; }
+called() { grep -qE -- "$1" "$LOG"; }
+nothing_left() { [ -z "$(ls -A "$src/bin/release" 2>/dev/null)" ] && [ -z "$(find "$src/bin" -maxdepth 1 -name '.lunar-*' 2>/dev/null)" ]; }
+refused() { [ "$code" -ne 0 ] && said "$1" && nothing_left; }
+refused_early() { refused "$1" && ! called '^codesign|notarytool'; }
+refused_before_upload() { refused "$1" && ! called notarytool; }
+
+# Without credentials.
+run none --dry-run
+local_zip=$src/bin/release-check/$name-local-check.zip
+dry_run_passed() {
+  [ "$code" = 0 ] && [ -s "$local_zip" ] && said "Do not distribute" && nothing_left &&
+    said "sha256:     $(shasum -a 256 "$local_zip" | cut -d' ' -f1)" &&
+    ! called 'security|notarytool|stapler|spctl|--timestamp |--sign [^-]'
+}
+check "dry run makes an archive without credentials or Apple's services" dry_run_passed
+first=$(sed -n 's/^code hash: *//p' "$work/out")
+run none --dry-run
+same_hash() { [ "$code" = 0 ] && [ -n "$first" ] && [ "$first" = "$(sed -n 's/^code hash: *//p' "$work/out")" ]; }
+check "a second dry run gives the same code" same_hash
+run none --dry-run --identity "$title"
+check "dry run refuses an identity" refused_early "takes no identity"
+run none --keychain-profile test-profile
+check "a release without an identity" refused_early "needs --identity"
+run none --identity "$title"
+check "a release without a credential reference" refused_early "needs --keychain-profile"
+run none
+check "no arguments" refused_early "needs --identity"
+
+# The identity.
+release no-identity
+check "identity not in the keychain" refused_early "no valid signing identity"
+release ambiguous
+check "two identities of one name" refused_early "several identities"
+run none --identity "Developer ID Application" --keychain-profile test-profile
+check "part of an identity's name" refused_early "no valid signing identity"
+run none --identity "$other" --keychain-profile test-profile
+check "identity of another kind" refused_early "not a Developer ID Application identity"
+
+# The checkout.
+echo >>"$src/README.md"
+release none
+check "uncommitted change" refused_early "not committed"
+git_src checkout -q README.md
+touch "$src/cmd/lunar/new.go"
+release none
+check "untracked file" refused_early "not committed"
+rm "$src/cmd/lunar/new.go"
+
+committed() { # a change to a file by sed, for one dry run
+  sed -i '' "$2" "$src/$1"
+  git_src commit -qam change
+  run none --dry-run
+  git_src reset -q --hard HEAD~1
+}
+dry_run_refused() { refused "$1" && [ ! -e "$local_zip" ]; }
+run none --dry-run # for the next one to remove
+committed tools/app.sh '/CFBundleVersion</{n;s/\$version/9.9.9/;}'
+check "versions that differ, after a good run: no stale archive" dry_run_refused "CFBundleVersion is '9.9.9'"
+committed tools/app.sh 's/tags=desktop,production ;;/tags=desktop ;;/'
+check "a development build" dry_run_refused "build tags is 'desktop'"
+committed tools/app.sh 's|^cp LICENSE .*|&; cp "$binary" "$resources/helper"|'
+check "nested code" dry_run_refused "nested code"
+committed cmd/lunar/version.go 's/"1.2.3"/"1.2.3-rc1"/'
+check "malformed version" dry_run_refused "states no version"
+
+# Signing.
+release sign-fails
+check "signing fails" refused_before_upload "signing failed"
+release sign-does-nothing
+check "the app stays signed ad hoc" refused_before_upload "without the hardened runtime"
+release no-runtime
+check "no hardened runtime" refused_before_upload "without the hardened runtime"
+release no-timestamp
+check "no secure timestamp" refused_before_upload "no secure timestamp"
+release debuggable
+check "entitlements" refused_before_upload "with entitlements"
+release wrong-team
+check "another team's signature" refused_before_upload "the signing team is 'OTHER12345'"
+release wrong-certificate
+check "not a Developer ID certificate" refused_before_upload "not signed with a Developer ID"
+
+# Notarization, stapling and Gatekeeper.
+release no-credentials
+check "missing notarization credentials" refused "notarization did not finish"
+release notary-timeout
+check "notarization times out" refused "notarization did not finish"
+release notary-garbage
+check "no result from the notary service" refused "gave no result"
+release rejected
+check "notarization is refused" refused "is 'Invalid'"
+release no-log
+check "no notarization log" refused "cannot get the log"
+release other-archive
+check "notarization of another archive" refused "the archive that Apple notarized"
+release staple-fails
+check "stapling fails" refused "cannot staple"
+release gatekeeper-rejects
+check "Gatekeeper rejects the app" refused "Gatekeeper rejects"
+release gatekeeper-off
+check "Gatekeeper is turned off" refused "does not see a notarized app"
+
+# A release.
+release staple-late
+released() {
+  [ "$code" = 0 ] && [ "$(ls "$release" | tr '\n' ' ')" = "$name.zip $name.zip.sha256 build.txt notarization.json " ] &&
+    (cd "$release" && shasum -a 256 -c "$name.zip.sha256" >/dev/null) &&
+    grep -qx "commit:     $(git_src rev-parse HEAD)" "$release/build.txt" &&
+    [ "$(unzip -p "$release/$name.zip" Lunar.app/Contents/CodeResources)" = ticket ] &&
+    called '^sleep' && called 'submit .* --keychain-profile test-profile --wait'
+}
+check "a release, with a ticket that comes late" released
+before=$(shasum -a 256 "$release"/*)
+release none
+kept() { [ "$code" -ne 0 ] && said "already exists" && ! called '^codesign|notarytool' && [ "$before" = "$(shasum -a 256 "$release"/*)" ]; }
+check "a release that exists is kept" kept
+rm -r -- "$release"
+run none --identity "$hash" --keychain-profile test-profile
+check "an identity given by its SHA-1" test "$code" = 0
+
+[ "$failures" = 0 ] || { echo "$failures failed" >&2; exit 1; }
+echo "all passed"

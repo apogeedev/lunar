@@ -88,7 +88,8 @@ go version -m bin/Lunar.app/Contents/MacOS/Lunar        # tags, commit, modules
   that an object file "was built for newer 'macOS' version" is not, and means that
   the deployment target is no longer the same everywhere.
 - The app is signed ad hoc, for the Mac that built it. A copy downloaded on
-  another Mac is blocked by Gatekeeper. An ad hoc signature changes with the
+  another Mac is blocked by Gatekeeper; [MACOS_RELEASE.md](MACOS_RELEASE.md) is
+  how to make one that is not. An ad hoc signature changes with the
   executable, so macOS may ask again for permissions after a rebuild, even though
   the identifier stays the same.
 - The identifier is permanent. macOS files permissions, notification settings and

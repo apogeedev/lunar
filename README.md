@@ -278,7 +278,8 @@ make app
 
 The app needs nothing from the checkout and can be moved anywhere on that Mac. It
 is not signed for other Macs. [docs/MACOS_APP.md](docs/MACOS_APP.md) has the
-requirements and the development and test variants.
+requirements and the development and test variants, and
+[docs/MACOS_RELEASE.md](docs/MACOS_RELEASE.md) how to make a signed one.
 
 It takes no flags. The Go build tags choose its data root, whatever `LUNAR_DATA`
 and the current directory are:
