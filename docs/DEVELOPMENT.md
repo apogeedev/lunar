@@ -60,3 +60,49 @@ development builds, also run:
 go test -tags liveweb ./cmd/lunar
 go test -tags desktop,liveweb ./cmd/lunar ./internal/desktop     # on a Mac
 ```
+
+## Tests
+
+Run the tests with `make test`, and the page's unit tests with `make webtest`.
+`make smoke` checks the page in a browser (`make smoke-full` runs every script in
+full) and `make qa-mac` the packaged app in its own window, on macOS; see
+[qa/smoke/README.md](../qa/smoke/README.md) and
+[qa/desktop/README.md](../qa/desktop/README.md). `make integration` checks
+onboarding, and the OpenCode adapter, against the installed CLIs; see
+[qa/smoke/README.md](../qa/smoke/README.md).
+`LUNAR_CLAUDE_E2E=1 go test ./internal/claude` also drives the installed `claude`
+through a conversation, against a local stand-in for the model, in a disposable
+profile and without using any quota.
+
+## Development orchestration
+
+The product data root is separate from the `.bdd` workspace used to develop this
+repository.
+
+With `orcha`, `bdd`, `tmux`, the configured agent CLIs, and `llama-server` installed,
+run from the repository root:
+
+```sh
+orcha init --name lunar
+orcha setup --yes
+orcha doctor
+orcha daemon
+```
+
+Initialization creates the local bdd workspace with the `lunar` card prefix and
+installs machine-specific Claude hooks. Setup hydrates the roles from `ROLES.md`
+and creates the shared conventions. If the configured model is missing, run
+`orcha model pull` before starting the daemon.
+
+The committed `.orcha/config.yaml` defines the agent roster, reviewers, three
+concurrent dispatch slots, and local model settings. Local workspace data,
+hooks, logs, and agent sessions stay out of Git.
+
+The optional `opencode-glm` and `opencode-glm-flash` runtimes use
+`openrouter/z-ai/glm-5.3` and `openrouter/z-ai/glm-5.3-flash`, respectively.
+Configure OpenRouter credentials locally with `opencode auth login --provider
+openrouter`. `orcha doctor` checks the model and credential prerequisites;
+the default runtime is `codex-luna`.
+
+See [AGENTS.md](../AGENTS.md), [ROLES.md](../ROLES.md), and
+[docs/WORKFLOW.md](WORKFLOW.md) for team agreements.

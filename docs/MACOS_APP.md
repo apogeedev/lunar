@@ -15,7 +15,7 @@ development, build one of the other variants.
 ## Requirements
 
 - A Mac with Apple silicon
-- Go, as in the [README](../README.md#install)
+- Go, as in the [README](../README.md#requirements)
 - The Xcode command line tools (`xcode-select --install`). Neither Xcode nor the
   Wails CLI nor an Apple account is needed.
 - A Git checkout, so that Go can record the commit that the sidebar shows
@@ -30,7 +30,7 @@ The first build downloads Go modules.
 | `dev` | Lunar Dev | `io.github.apogeedev.lunar.dev` | `desktop,liveweb` |
 | `fixture` | Lunar Fixture | `io.github.apogeedev.lunar.fixture` | `desktop,production,fixture` |
 
-The [README](../README.md#mac-app) says which data each one uses. The `dev` app reads
+`app` and `dev` each keep their own data, and `fixture` uses `LUNAR_DESKTOP_ROOT`. The `dev` app reads
 its page from the checkout that built it and does not start without it; `make dev-mac`
 builds and runs it, as [DEVELOPMENT.md](DEVELOPMENT.md) describes.
 

@@ -144,7 +144,7 @@ with it. Opening the app a second time never starts a second Lunar on the board.
 ## Boards from the lunar command
 
 The `lunar` command serves the same board to a browser and keeps working as before;
-the [README](../README.md#the-lunar-command) describes it. A board it used stays
+the [README](../README.md#option-b-the-lunar-command-macos-and-linux) describes it. A board it used stays
 where it is. The app does not import, move or change it, and does not show it.
 
 ### Find your board
