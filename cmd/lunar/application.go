@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/desktopstate"
 	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/launch"
@@ -66,7 +67,7 @@ type applicationOptions struct {
 // A host opens it, makes its own ingress ready, calls Start, and serves Handler.
 // To quit, it first stops its ingress and then calls Stop. The host owns flags,
 // listeners, windows, signals and what it prints; none of that belongs here. The
-// application owns everything it opens, including Board and Runs, which the host
+// application owns everything it opens, including Board, Runs and State, which the host
 // may read and watch until Stop but never closes.
 //
 // Tests need no socket: see testApplication, which opens one on a temporary root
@@ -75,6 +76,7 @@ type application struct {
 	Handler http.Handler
 	Board   *board.Store
 	Runs    *runs.Manager
+	State   *desktopstate.Store // nil except in the Mac app
 
 	prompts    []func() // end what waits for the person; safe to repeat
 	control    *launch.Controller
@@ -120,6 +122,13 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 	}
 	a.closers = append(a.closers, a.Runs.Close)
 
+	if opts.Mac != nil {
+		if a.State, err = desktopstate.Open(ctx, root); err != nil {
+			return nil, err
+		}
+		a.closers = append(a.closers, a.State.Close)
+	}
+
 	titles := newTitler(a.Board, titleMaker(root))
 	a.closers = append(a.closers, closer(titles.Close))
 	// Closing it releases every child.
@@ -139,7 +148,7 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 	a.summarizer = summaries.New(a.Runs, summaries.Options{
 		Select: summaries.Codex{}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
 	a.Handler, err = newWebHandler(opts.Web, a.Board, noticeCodex(detect, a.summarizer.Recheck), flows, opts.Runtimes,
-		a.Runs, opts.Picker, opts.Opener, a.control, a.summarizer.Opened, titles, opts.Mac)
+		a.Runs, opts.Picker, opts.Opener, a.control, a.summarizer.Opened, titles, opts.Mac, a.State)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +186,7 @@ func (a *application) Cancel() {
 }
 
 // Stop ends the background work and then closes the picker, onboarding, titles,
-// runs and board, in that order. Agents go on in tmux. Call it after the host
+// desktop state, runs and board, in that order. Agents go on in tmux. Call it after the host
 // stops taking requests. Any later or concurrent call waits for the first and
 // returns its result.
 func (a *application) Stop() error {

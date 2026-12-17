@@ -60,6 +60,20 @@ export async function createCard(project, prompt) {
   return response.json();
 }
 
+// Opens what the Mac app keeps for the page: { records: [{ kind, id, value }],
+// save }. `save` stores one change of a record, null deleting it. Calls must not
+// overlap. One that is not answered in time throws, and cannot take effect after
+// a later one.
+export async function openDesktopState() {
+  const wait = () => ({ signal: AbortSignal.timeout(4000) }); // less than Quit waits for
+  const { page, records } = await (await session("/api/desktop/state/open", { method: "POST", ...wait() })).json();
+  let seq = 0;
+  const save = async ({ kind, id, value }) => {
+    await session("/api/desktop/state", { ...json({ page, seq: ++seq, kind, id, value }), method: "PUT", ...wait() });
+  };
+  return { records, save };
+}
+
 // Makes an Unassigned Draft card of a bug report. Resolves to { card, prompt },
 // the prompt being what to start an agent on the card with. It is checked for
 // `runtime`, which makes no card if it could not be sent.

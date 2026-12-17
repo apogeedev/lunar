@@ -2,7 +2,7 @@
 // starts an agent on it in Lunar's data folder.
 import { createBugReport, launchRun, loadRunByKey } from "./adapter.js";
 import { button, el, icon } from "./dom.js";
-import { CHANGED, CHECK_MS, CROSS, inspect, LAUNCH_ERRORS, modelMemory, paintAgent, paintMode, ROUND, savedModels, SEND, unsentTexts } from "./launcher.js";
+import { CHANGED, CHECK_MS, CROSS, finishSend, inspect, LAUNCH_ERRORS, modelMemory, paintAgent, paintMode, ROUND, savedModels, SEND, unsentTexts } from "./launcher.js";
 import { isBlank, keepShown, select } from "./launch-model.js";
 import { createMenu } from "./menu.js";
 
@@ -26,7 +26,7 @@ const same = (a, b) => ["runtime", "model", "effort"].every((k) => a[k] === b[k]
 const launchBody = (key, selection, prompt) => ({ key, folderId: DATA_FOLDER, ...selection, prompt });
 const fits = (body) => new TextEncoder().encode(JSON.stringify(body)).length <= LAUNCH_FIELDS;
 
-// The unsent report. Until the browser's store is known, the page holds the last
+// The unsent report. Until the store of it is known, the page holds the last
 // edit or clear, so that a reopened dialog starts from it.
 let texts = null;
 let unstored = null;
@@ -37,7 +37,7 @@ function keepText(text) {
   else unstored = text;
 }
 
-const textsKnown = unsentTexts().then((memory) => {
+const textsKnown = unsentTexts(() => unstored !== null).then((memory) => {
   texts = memory;
   if (unstored !== null) texts.saveBugReportText(unstored);
   unstored = null;
@@ -227,9 +227,11 @@ export function openBugReport({ runtimes, settings, openDialog, onStarted, onClo
     try {
       if (!report) {
         const sent = text.value;
-        report = await createBugReport(sent, url, selection.runtime);
-        // The card holds the text now. Newer text, from another tab, stays.
-        if (savedText() === sent) keepText("");
+        report = await finishSend(createBugReport(sent, url, selection.runtime).then((made) => {
+          // The card holds the text now. Newer text, from another tab, stays.
+          if (savedText() === sent) keepText("");
+          return made;
+        }));
       }
     } catch (failure) {
       console.error(failure);

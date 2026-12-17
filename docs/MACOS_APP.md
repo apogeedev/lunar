@@ -95,5 +95,5 @@ go version -m bin/Lunar.app/Contents/MacOS/Lunar        # tags, commit, modules
   executable, so macOS may ask again for permissions after a rebuild, even though
   the identifier stays the same.
 - The identifier is permanent. macOS files permissions, notification settings and
-  the page's own storage (unsent text, remembered choices) under it, so changing it
-  loses them. The board itself is not affected.
+  WebKit's storage under it, so changing it loses them. The board, unsent text and
+  remembered choices are in the data root and are not affected.

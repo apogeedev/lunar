@@ -20,40 +20,65 @@ function normalize(saved) {
   return draft;
 }
 
-// Selections, unsent prompts, unsent New card texts and the unsent bug report of
-// one Lunar instance.
-// `storage` returns localStorage; it may throw, as may each of its calls. What
-// cannot be stored is kept for as long as the page lives.
-export function createMemory(storage, instance) {
-  const prefsKey = `lunar.launch.${instance}`;
-  const draftPrefix = `lunar.draft.${instance}.`;
-  const cardTextPrefix = `lunar.card.${instance}.`;
-  const bugReportKey = `lunar.bug-report.${instance}`;
+// The records of one Lunar instance in the browser, by kind and ID. `storage`
+// returns localStorage; it may throw, as may each of its calls. What cannot be
+// stored is kept for as long as the page lives, which is no failure here: the
+// browser has no better place. desktopRecords() is the Mac app's counterpart.
+function browserRecords(storage, instance) {
+  const prefixes = { draft: `lunar.draft.${instance}.`, card: `lunar.card.${instance}.` };
+  const keyOf = (kind, id) => kind in prefixes ? prefixes[kind] + id : `lunar.${kind}.${instance}`;
   const unsaved = new Map(); // key -> value that storage does not hold
 
-  function read(key) {
-    if (unsaved.has(key)) return unsaved.get(key);
-    try {
-      const value = JSON.parse(storage().getItem(key));
-      return isObject(value) ? value : null;
-    } catch {
-      return null; // unavailable, or not what Lunar wrote
-    }
-  }
+  return {
+    read(kind, id) {
+      const key = keyOf(kind, id);
+      if (unsaved.has(key)) return unsaved.get(key);
+      try {
+        return JSON.parse(storage().getItem(key));
+      } catch {
+        return null; // unavailable, or not what Lunar wrote
+      }
+    },
+    write(kind, id, value) {
+      const key = keyOf(kind, id);
+      try {
+        if (value) storage().setItem(key, JSON.stringify(value));
+        else storage().removeItem(key);
+        unsaved.delete(key);
+      } catch {
+        unsaved.set(key, value);
+      }
+    },
+    // The IDs of "draft" or "card" records.
+    ids(kind) {
+      const keys = new Set(unsaved.keys());
+      try {
+        const held = storage();
+        for (let i = 0; i < held.length; i++) keys.add(held.key(i));
+      } catch {
+        // only what the page holds can be listed
+      }
+      return [...keys].filter((key) => key?.startsWith(prefixes[kind])).map((key) => key.slice(prefixes[kind].length));
+    },
+    saved: async () => {},
+  };
+}
 
-  function write(key, value) {
-    try {
-      if (value) storage().setItem(key, JSON.stringify(value));
-      else storage().removeItem(key);
-      unsaved.delete(key);
-    } catch {
-      unsaved.set(key, value);
-    }
+// The memory of one Lunar instance in the browser.
+export const createMemory = (storage, instance) => memoryOn(browserRecords(storage, instance));
+
+// Selections, unsent prompts, unsent New card texts and the unsent bug report,
+// kept in `records`.
+export function memoryOn(records) {
+  const { write } = records;
+  function read(kind, id) {
+    const value = records.read(kind, id);
+    return isObject(value) ? value : null;
   }
 
   // { folderId, runtime, models: { runtime: { model, effort } } }
   function prefs() {
-    const saved = read(prefsKey) ?? {};
+    const saved = read("launch", "") ?? {};
     return {
       folderId: Number.isInteger(saved.folderId) ? saved.folderId : null,
       runtime: string(saved.runtime),
@@ -65,11 +90,11 @@ export function createMemory(storage, instance) {
   // `rev` names one edit of the text. `pending` are the launch keys claimed for
   // revisions whose delivery is not yet known, by this tab or another.
   function draft(card) {
-    return normalize(read(draftPrefix + card));
+    return normalize(read("draft", card));
   }
 
   function saveDraft(card, value) {
-    write(draftPrefix + card, value && (value.text || value.pending?.length) ? value : null);
+    write("draft", card, value && (value.text || value.pending?.length) ? value : null);
   }
 
   // Applies a change to the draft as it is now, not as it was before a wait.
@@ -78,29 +103,22 @@ export function createMemory(storage, instance) {
   }
 
   // The cards with a submission not yet known to be delivered.
-  function pending() {
-    const keys = new Set(unsaved.keys());
-    try {
-      const held = storage();
-      for (let i = 0; i < held.length; i++) keys.add(held.key(i));
-    } catch {
-      // only what the page holds can be listed
-    }
-    return [...keys].filter((key) => key?.startsWith(draftPrefix))
-      .map((key) => key.slice(draftPrefix.length))
-      .filter((card) => draft(card).pending?.length);
-  }
+  const pending = () => records.ids("draft").filter((card) => draft(card).pending?.length);
 
   // The unsent New card text of a project, by slug. Unassigned has the empty one.
-  const cardText = (project) => string(read(cardTextPrefix + project)?.text);
-  const saveCardText = (project, text) => write(cardTextPrefix + project, text ? { text } : null);
+  const cardText = (project) => string(read("card", project)?.text);
+  const saveCardText = (project, text) => write("card", project, text ? { text } : null);
 
-  const bugReportText = () => string(read(bugReportKey)?.text);
-  const saveBugReportText = (text) => write(bugReportKey, text ? { text } : null);
+  const bugReportText = () => string(read("bug-report", "")?.text);
+  const saveBugReportText = (text) => write("bug-report", "", text ? { text } : null);
 
   return {
-    prefs, savePrefs: (value) => write(prefsKey, value), draft, saveDraft, update, pending,
+    prefs, savePrefs: (value) => write("launch", "", value), draft, saveDraft, update, pending,
     cardText, saveCardText, bugReportText, saveBugReportText,
+    // Resolve once the card's draft, or everything, will outlast the page, and
+    // reject if the Mac app could not store it.
+    draftSaved: (card) => records.saved("draft", card),
+    allSaved: () => records.saved(),
   };
 }
 

@@ -11,6 +11,7 @@ import (
 	"net/http"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/desktopstate"
 	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/launch"
@@ -35,14 +36,14 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	if err != nil {
 		return nil, err
 	}
-	return newWebHandler(web, store, detect, flows, opts, agents, picker, opener, control, opened, titles, nil)
+	return newWebHandler(web, store, detect, flows, opts, agents, picker, opener, control, opened, titles, nil, nil)
 }
 
 // newWebHandler serves the web assets, with the Overview at "/", and the
 // board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
 // writes are refused. opened is told which card's history is being read, and titles
-// names the cards of bug reports. mac is nil in a browser.
-func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker folderPicker, opener *fileopen.Opener, control *launch.Controller, opened func(cardID string), titles *titler, mac *macApp) (http.Handler, error) {
+// names the cards of bug reports. mac and state are nil in a browser.
+func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker folderPicker, opener *fileopen.Opener, control *launch.Controller, opened func(cardID string), titles *titler, mac *macApp, state *desktopstate.Store) (http.Handler, error) {
 	// Without it, "/" would list the files.
 	if _, err := fs.Stat(web, "index.html"); err != nil {
 		return nil, fmt.Errorf("web page: %w", err)
@@ -74,6 +75,7 @@ func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) r
 	registerResume(mux, app, agents, control)
 	registerSettings(mux, store, picker)
 	registerFiles(mux, app, store, agents, opener)
+	registerDesktopState(mux, app, state)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Name string `json:"name"`
@@ -221,6 +223,12 @@ func writeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, board.ErrInvalid):
 		status, code = http.StatusBadRequest, "invalid"
+	case errors.Is(err, desktopstate.ErrInvalid):
+		status, code = http.StatusBadRequest, "invalid"
+	case errors.Is(err, desktopstate.ErrTooLarge):
+		status, code = http.StatusRequestEntityTooLarge, "too_large"
+	case errors.Is(err, desktopstate.ErrStale):
+		status, code = http.StatusConflict, "stale"
 	case errors.Is(err, board.ErrCardNotFound):
 		status, code = http.StatusNotFound, "card_not_found"
 	case errors.Is(err, board.ErrProjectNotFound):

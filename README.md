@@ -302,7 +302,11 @@ delivering queued messages. The Dock icon brings the window back, and so does
 starting the app again, which never opens a second one on the same data root.
 Quit (⌘Q) ends Lunar, not the agents, which go on in tmux until the next start
 picks them up. If something could not be saved, Lunar says so first and lets you
-cancel. Settings is ⌘, and Back and Forward are ⌘[ and ⌘].
+cancel. What the sections above say the browser keeps, the app keeps in
+`desktop/db.sqlite` in its data root, and it is saved before the app quits: unsent
+cards, prompts and bug reports, and the choices in "New conversation". Unsent
+messages and answers in a conversation last until Quit, also while the window is
+hidden. Settings is ⌘, and Back and Forward are ⌘[ and ⌘].
 
 Tools outside the usual install directories can be named in `LUNAR_TOOL_PATH`, as
 [internal/desktopenv](internal/desktopenv/desktopenv.go) describes.
@@ -310,7 +314,9 @@ Tools outside the usual install directories can be named in `LUNAR_TOOL_PATH`, a
 For development: page code that must finish something before Quit registers it
 with `beforeQuit` of [platform.js](cmd/lunar/desktop/platform.js), and Go code
 with `Host.OnQuit`. `Host.Activate` shows the window. Both are described in
-[internal/desktop](internal/desktop/host_darwin.go).
+[internal/desktop](internal/desktop/host_darwin.go). What the app keeps for its page,
+and the notification preferences for native code, are described in
+[internal/desktopstate](internal/desktopstate/desktopstate.go).
 
 The product data root is separate from the `.bdd` workspace used to develop this
 repository.

@@ -1,5 +1,5 @@
 import { ARROW, clickSequence, dismissOutside, icon } from "./dom.js";
-import { initLauncher, openLauncher, unsentTexts } from "./launcher.js";
+import { finishSend, initLauncher, openLauncher, unsentTexts } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
 import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadRuns, loadVersion } from "./adapter.js";
@@ -562,7 +562,7 @@ function dropTarget(node, to) {
   });
 }
 
-// Unsent New card text by project slug. Until the browser's store is known, the
+// Unsent New card text by project slug. Until the store of them is known, the
 // page holds each edit and each clear, so that a reopened form starts from them.
 let texts = null;
 const unstored = new Map();
@@ -573,7 +573,7 @@ function keepCardText(slug, text) {
   else unstored.set(slug, text);
 }
 
-const textsKnown = unsentTexts().then((memory) => {
+const textsKnown = unsentTexts(() => unstored.size > 0).then((memory) => {
   texts = memory;
   for (const [slug, text] of unstored) texts.saveCardText(slug, text);
   unstored.clear();
@@ -627,7 +627,10 @@ function newCard(lane) {
     setSaving(true);
     let card;
     try {
-      card = await local(() => createCard(lane.slug, input.value));
+      card = await finishSend(local(() => createCard(lane.slug, input.value)).then((made) => {
+        keepCardText(lane.slug, "");
+        return made;
+      }));
     } catch (failure) {
       console.error(failure);
       setSaving(false);
@@ -636,7 +639,6 @@ function newCard(lane) {
       return;
     }
     created = true;
-    keepCardText(lane.slug, "");
     dialog.close();
     try {
       await refreshBoard();

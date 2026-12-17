@@ -1,10 +1,12 @@
 // The prompt-first launcher of a card, and the care of its unsent prompt.
-import { launchRun, loadInteraction, loadRunByKey } from "./adapter.js";
+import { launchRun, loadInteraction, loadRunByKey, openDesktopState } from "./adapter.js";
+import { desktopRecords, unsavedText } from "./desktop-state.js";
 import { button, el, icon } from "./dom.js";
 import { PICK_ERRORS } from "./folders.js";
 import { UNSUPPORTED } from "./followup.js";
-import { claim, createMemory, drop, edit, follow, isBlank, keepShown, outcome, select, settle } from "./launch-model.js";
+import { claim, createMemory, drop, edit, follow, isBlank, keepShown, memoryOn, outcome, select, settle } from "./launch-model.js";
 import { createMenu, pathText } from "./menu.js";
+import { beforeQuit, host } from "./platform.js";
 
 const SETTLE_MS = 2000;
 export const CHECK_MS = 30000; // how long Start waits for the runtime check
@@ -39,6 +41,8 @@ export const CHANGED = {
 };
 
 const memories = new Map(); // instance -> its memory, so unsaved values last
+let desktopMemory = null; // the Mac app's, for the one instance it shows; null until read
+let desktopRead = null; // its read, under way
 let folderSource;
 let instance; // the one the sweep read at app start, known long before a dialog opens
 let instanceRead; // its read, shared so that opening a dialog needs none of its own
@@ -49,7 +53,9 @@ async function instanceOf() {
   instanceRead ??= folderSource.load();
   const read = instanceRead;
   try {
-    instance ??= (await read).instance;
+    const { instance: shared } = await read;
+    await openMemory();
+    instance ??= shared;
     return instance;
   } catch (error) {
     if (instanceRead === read) instanceRead = null;
@@ -57,7 +63,18 @@ async function instanceOf() {
   }
 }
 
+// Reads what the Mac app keeps, before memoryOf() is first called. A browser's is
+// at hand. A failed read is made again by whoever needs it next.
+async function openMemory() {
+  if (host !== "mac" || desktopMemory) return;
+  desktopRead ??= openDesktopState().then(({ records, save }) => {
+    desktopMemory = memoryOn(desktopRecords(records, save));
+  }).finally(() => { desktopRead = null; });
+  await desktopRead;
+}
+
 function memoryOf(shared) {
+  if (desktopMemory) return desktopMemory;
   if (!memories.has(shared)) memories.set(shared, createMemory(() => window.localStorage, shared));
   return memories.get(shared);
 }
@@ -152,9 +169,41 @@ export function paintAgent({ runtime, model, effort }, chosen, checked) {
 let remembers;
 const remembered = new Promise((resolve) => { remembers = resolve; });
 
+const holders = []; // say whether the page has text that waits for the memory
+const sends = new Set(); // under way, each clearing its text at the end
+
 // Where unsent New card and bug report texts are kept, once the sweep has read
-// the instance.
-export const unsentTexts = () => remembered;
+// the instance. `holds()` says whether the caller has text waiting for it.
+export function unsentTexts(holds) {
+  holders.push(holds);
+  return remembered;
+}
+
+// Keeps the Mac app from quitting between a send that succeeds and the clearing
+// of its text, both part of `send`, as the text would come back. Returns `send`.
+export function finishSend(send) {
+  sends.add(send);
+  const done = () => sends.delete(send);
+  send.then(done, done);
+  return send;
+}
+
+// Before the Mac app quits, all that this file promises to keep has to be stored.
+beforeQuit(async () => {
+  await Promise.allSettled(sends);
+  try {
+    if (!desktopMemory) {
+      if (!holders.some((holds) => holds())) return;
+      await openMemory();
+      remembers(desktopMemory);
+      await remembered; // after those who wait for it, who then write to it
+    }
+    await desktopMemory.allSaved();
+  } catch (error) {
+    console.error(error);
+    throw new Error(unsavedText(error));
+  }
+});
 
 // Clears delivered prompts even when no launcher or conversation shows them.
 export function initLauncher({ folders }) {
@@ -173,7 +222,7 @@ export function initLauncher({ folders }) {
 }
 
 // The last runtime chosen, the last model and effort for each, and a way to keep
-// those. Only these are held in the browser; no conversation content ever is.
+// those. Only these are kept; no conversation content ever is.
 const keepModels = (memory) => ({
   runtime: () => memory.prefs().runtime,
   models: () => memory.prefs().models,
@@ -299,6 +348,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     const read = ++settingsReads;
     try {
       const next = await folderSource.load();
+      await openMemory();
       instance ??= next.instance;
       if (!memory) {
         const held = memoryOf(next.instance);
@@ -502,6 +552,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     prompt.focus();
   }
 
+  const UNSAVED = "Lunar couldn’t save this launch, so nothing was started. Try again.";
   const unconfirmed = "Couldn’t confirm the launch. Start again to retry; it won’t start twice.";
   const failed = "The agent couldn’t start. Your prompt is saved. The card’s latest conversation may say why.";
 
@@ -543,6 +594,13 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     });
     if (!claimed) return stay(CHANGED.draft);
     const { key, rev } = claimed;
+    // Only a stored key keeps a retry after Quit from starting a second run.
+    try {
+      await memory.draftSaved(card.id);
+    } catch (failure) {
+      console.error(failure);
+      return stay(UNSAVED);
+    }
 
     let run, failure;
     try {
