@@ -103,27 +103,39 @@ static char *qaState(void) {
 	return state;
 }
 
-// Posts Command-W to this app's own event queue, so that it takes the way of a
-// key press from the menu's key equivalent on. No other app can receive it.
-static void qaCommandW(void) {
+// Posts a key press, down and up, to this app's own event queue, so that it takes
+// the way of one from the keyboard on: the menu's key equivalents, then the key
+// window and WebKit. No other app can receive it. mods: 1 Command, 2 Shift, 4
+// Option.
+static void qaKey(const char *characters, unsigned short keyCode, int mods) {
+	NSString *chars = [NSString stringWithUTF8String:characters];
+	NSEventModifierFlags flags = (mods & 1 ? NSEventModifierFlagCommand : 0) | (mods & 2 ? NSEventModifierFlagShift : 0) | (mods & 4 ? NSEventModifierFlagOption : 0);
+	if (keyCode >= 123 && keyCode <= 126) flags |= NSEventModifierFlagFunction | NSEventModifierFlagNumericPad;
 	dispatch_sync(dispatch_get_main_queue(), ^{
-		[NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
-			modifierFlags:NSEventModifierFlagCommand timestamp:NSProcessInfo.processInfo.systemUptime
-			windowNumber:qaWindow().windowNumber context:nil characters:@"w"
-			charactersIgnoringModifiers:@"w" isARepeat:NO keyCode:13] atStart:NO];
+		NSInteger number = qaWindow().windowNumber;
+		NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+		[NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags timestamp:now
+			windowNumber:number context:nil characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:keyCode] atStart:NO];
+		[NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyUp location:NSZeroPoint modifierFlags:flags timestamp:now
+			windowNumber:number context:nil characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:keyCode] atStart:NO];
 	});
 }
 
-// Answers the folder panel on the window as choosing the folder at path would.
-// False while there is no panel. A panel cannot be made to choose from outside
-// its own UI, so its answer is replaced and its sheet ended with OK, which runs
-// the app's completion handler.
+// Answers the folder panel on the window as choosing the folder at path would,
+// or as Cancel would when path is NULL. False while there is no panel. A panel
+// cannot be made to choose from outside its own UI, so its answer is replaced and
+// its sheet ended with OK, which runs the app's completion handler.
 static int qaChooseFolder(const char *path) {
 	__block int chosen = 0;
 	dispatch_sync(dispatch_get_main_queue(), ^{
 		NSWindow *window = qaWindow();
 		for (NSWindow *sheet in window.sheets) {
 			if (![sheet isKindOfClass:[NSOpenPanel class]]) continue;
+			if (path == NULL) {
+				[window endSheet:sheet returnCode:NSModalResponseCancel];
+				chosen = 1;
+				break;
+			}
 			NSArray *urls = @[ [NSURL fileURLWithPath:[NSString stringWithUTF8String:path] isDirectory:YES] ];
 			class_replaceMethod(object_getClass(sheet), @selector(URLs),
 				imp_implementationWithBlock(^NSArray *(id panel) { return urls; }), "@@:");
@@ -134,6 +146,41 @@ static int qaChooseFolder(const char *path) {
 	});
 	return chosen;
 }
+
+// How many folder panels are attached to the window.
+static int qaPanels(void) {
+	__block int count = 0;
+	dispatch_sync(dispatch_get_main_queue(), ^{
+		for (NSWindow *sheet in qaWindow().sheets) {
+			if ([sheet isKindOfClass:[NSOpenPanel class]]) count++;
+		}
+	});
+	return count;
+}
+
+static void qaCollect(NSView *view, NSMutableArray *texts) {
+	if ([view isKindOfClass:[NSTextField class]] && ((NSTextField *)view).stringValue.length) [texts addObject:((NSTextField *)view).stringValue];
+	for (NSView *child in view.subviews) qaCollect(child, texts);
+}
+
+// The text of the app's modal alert, or NULL if none shows. With button > 0 the
+// alert is then answered as a click on that button, counted from 1, would.
+// The caller frees the text.
+static char *qaAlert(int button) {
+	__block char *text = NULL;
+	dispatch_sync(dispatch_get_main_queue(), ^{
+		NSWindow *modal = NSApp.modalWindow;
+		if (modal == nil) return;
+		NSMutableArray *texts = [NSMutableArray array];
+		qaCollect(modal.contentView, texts);
+		text = strdup([texts componentsJoinedByString:@"\n"].UTF8String);
+		if (button > 0) [NSApp stopModalWithCode:NSAlertFirstButtonReturn + button - 1];
+	});
+	return text;
+}
+
+// What a click on a delivered notification reports, from internal/desktop.
+extern void lunarNotificationClicked(char *card, char *run);
 
 // What the Quit menu item does.
 static void qaQuit(void) {
@@ -184,6 +231,12 @@ func qaServe(conn net.Conn) {
 			Script  string  `json:"script"`
 			Seconds float64 `json:"seconds"`
 			Path    string  `json:"path"`
+			Key     string  `json:"key"`
+			Code    int     `json:"code"`
+			Mods    int     `json:"mods"`
+			Button  int     `json:"button"`
+			Card    string  `json:"card"`
+			Run     string  `json:"run"`
 		}
 		answer := map[string]any{}
 		if err := json.Unmarshal(line, &request); err != nil {
@@ -210,13 +263,34 @@ func qaServe(conn net.Conn) {
 			state := C.qaState()
 			answer["value"] = json.RawMessage(C.GoString(state))
 			C.free(unsafe.Pointer(state))
-		case "commandW":
-			C.qaCommandW()
+		case "key":
+			chars := C.CString(request.Key)
+			C.qaKey(chars, C.ushort(request.Code), C.int(request.Mods))
+			C.free(unsafe.Pointer(chars))
 			answer["value"] = true
 		case "chooseFolder":
 			path := C.CString(request.Path)
 			answer["value"] = C.qaChooseFolder(path) != 0
 			C.free(unsafe.Pointer(path))
+		case "cancelFolder":
+			answer["value"] = C.qaChooseFolder(nil) != 0
+		case "panels":
+			answer["value"] = int(C.qaPanels())
+		case "alert":
+			text := C.qaAlert(C.int(request.Button))
+			if text == nil {
+				answer["value"] = nil
+			} else {
+				answer["value"] = C.GoString(text)
+				C.free(unsafe.Pointer(text))
+			}
+		case "notificationClick":
+			// What the notification delegate reports for a click on one.
+			card, run := C.CString(request.Card), C.CString(request.Run)
+			C.lunarNotificationClicked(card, run)
+			C.free(unsafe.Pointer(card))
+			C.free(unsafe.Pointer(run))
+			answer["value"] = true
 		case "quit":
 			C.qaQuit()
 			answer["value"] = true

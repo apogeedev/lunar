@@ -1,0 +1,73 @@
+# Manual checks of the Mac app
+
+What `make qa-mac` cannot show: a person's hands, Finder, macOS's own prompts and
+apps, and a signed release. Do them before a release, on a Mac with Apple silicon,
+in a standard user account that has no Lunar data of value: they use the real
+profile, `~/Library/Application Support/Lunar/profiles/default`. Make a
+[backup](../../docs/MACOS_RELEASE.md#back-up-the-data) first if there is one.
+About 30 minutes. No provider account is needed, except for item 7.
+
+Note for each item the Mac, macOS version, build (version and commit in the
+sidebar), who did it, when, and pass or fail with what was seen. A failure is a
+bug card with those notes and the steps. Do not record personal paths, account
+names or tokens.
+
+Build the app with `make app`, or for items 7 and 8 use the signed release.
+
+1. **Finder launch.** Quit any Lunar, then open `Lunar.app` from Applications by a
+   double click in Finder, and again from the Dock. Settings > Runtimes finds the
+   agent CLIs and tmux installed with Homebrew and in `~/.local/bin`, although
+   Finder gives the app no shell `PATH`. Start a conversation; the agent starts in
+   the chosen folder. Close the window (⌘W), click the Dock icon: the same window
+   comes back with its route and unsent text.
+2. **Real folder panel.** Settings > Folders > Add folder…. The panel is attached to
+   the window and has the keyboard: type ⌘⇧G and a path, press Return, then
+   Choose. Then open it again and press Escape: nothing is added. Pick a Finder
+   alias of a folder: the folder itself is added, once. Use the mouse for Choose
+   once.
+3. **Protected folders after relaunch.** Add `~/Documents` or a folder in it, and
+   one on the Desktop. macOS may ask whether Lunar may access it: allow. Start a
+   conversation there. Quit (⌘Q), open the app again: the folders are still
+   available, a new conversation starts there, and macOS does not ask again for
+   the same build. Then refuse access for another folder (System Settings > Privacy
+   & Security > Files and Folders), and check that Lunar says the folder cannot be
+   opened.
+4. **The system's apps for links.** In a card's description put links to an
+   absolute `.md` file, a `.sh` script and a folder in a registered folder, and a
+   web and a `mailto:` link. Click each in card details: the `.md` opens in its
+   default app, the script in the default text editor without running, the folder
+   is selected in Finder, the web link opens in the default browser, the mail link
+   in the default mail app. Repeat the file link from an agent's message in a
+   conversation.
+5. **Input methods and the keyboard.** With Japanese (Kana) or Chinese (Pinyin)
+   input, type in New card, the launcher prompt, the conversation's message box and
+   a project name. Return while a word is being composed chooses it and sends or
+   creates nothing; Escape while composing does not close the dialog. Type an
+   accent with a dead key (⌥E, E) and an emoji from the Character Viewer (fn E or
+   ⌃⌘Space). Undo and Redo (⌘Z, ⇧⌘Z), Cut, Copy and Paste from the Edit menu and
+   the keyboard. Drag a card and a project with the trackpad or mouse; click outside
+   a modal.
+6. **Notifications.** In Settings > Notifications turn on "When an agent needs
+   input": macOS asks once; allow. Turn on the other. Start an agent, close the
+   window, and let it finish its turn: a banner "Agent finished" names the card.
+   Click it: the window shows that conversation. Quit Lunar with a banner still in
+   Notification Center, then click the banner: Lunar opens on that conversation.
+   With the window in front, a finish shows no banner. Turn notifications off for
+   Lunar in System Settings: Lunar's section says macOS hasn't allowed them.
+7. **Sign-in.** For a runtime that is signed out, Settings > Runtimes > Sign in and
+   Open sign-in: the provider's page opens in the default browser, not in Lunar's
+   window, and returning from it, or entering the code, makes the runtime Ready.
+   Uses a real account: only when someone chooses to.
+8. **Signed upgrade.** With release N installed and used (a project, unsent New card
+   text, a registered protected folder, notifications on), quit, then install
+   release N+1 as [Replace the app and keep the
+   board](../../docs/MACOS_RELEASE.md#replace-the-app-and-keep-the-board) says. It
+   opens without Gatekeeper's question about the developer, shows the new version,
+   the board, the unsent text, the folders without a new access question, and
+   notifications still on without a new question. Do the checks on [another
+   Mac](../../docs/MACOS_RELEASE.md#check-it-on-another-mac) as well.
+
+## Results
+
+The latest results of `make qa-mac` and of these items are on the card of the
+round that ran them, in the project's tracker, not here.

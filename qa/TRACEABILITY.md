@@ -202,3 +202,46 @@ model catalog, and bounded waits. None asserts model prose.
 | Author attribution and divider | `history` "A continuation"; `resume` "the boundary names both agents" |
 | No live controls on historical segments | `history` "read-only", "and has no controls", "it gains no controls" |
 | Resume disabled while another run owns the card | `resume` "A live conversation holds both actions back" (UI and server); `TestResumeAPI` (409 `card_busy` naming the holder); `resume.test.mjs` |
+
+## Mac app
+
+The release matrix of the Mac app. `make qa-mac` runs the journeys of
+[desktop/](desktop/README.md) in the packaged fixture app, in its own window and
+WebKit, on temporary data roots: `run`, `agent` and `parity` (`.mjs`), then the
+runs that must fail. The [manual checklist](desktop/MANUAL.md) has what needs a
+person or a signed release; its items are M1 to M8 below. The browser suites stay
+as they are: `make smoke` and `make smoke-full` still check the same page in a
+browser, and the third column names their scripts.
+
+Three kinds of evidence are kept apart. **Automated**: a check of `make qa-mac` in
+the real app. **Stand-in**: automated, but something of macOS is replaced, as the
+column says, so it is no evidence of that part of macOS. **Manual**: only a person
+can see it; until someone records a result on a card, it is pending.
+
+| Behaviour | Automated in the app | Stand-in | Browser | Manual |
+| --- | --- | --- | --- | --- |
+| Board, projects, version shown | `run` "Overview", "Projects and cards"; `parity` "Board" | | `smoke` | |
+| Card drag to another lane and column; project drag | `parity` "Board" | DOM drag events, not the system's drag session | `smoke`, `projects` | M5 |
+| Project reorder by keyboard; collapse | `parity` "Board" (↑ ↓ as key presses) | key presses posted by the app to itself | `projects`, `collapse` | |
+| Markdown in card details | `parity` "Card details" | | `smoke`, `conversation` | |
+| Modals: Escape, ×, click outside | `parity` "Card details", "Menus" | click outside is a DOM event | `smoke`, `settings`, `launcher` | M5 |
+| Typing, Backspace, Select All, Shift-Return, Return to send | `parity` "Editing", "Launcher and conversation" | posted key presses; no input method | `composer`, `launcher` | M5 (IME, dead keys, undo, clipboard) |
+| Settings (⌘,), Back and Forward (⌘[ ⌘]), history link | `parity` "Menus", "End session, history" | posted key presses | `history`, `settings` | |
+| Launcher, conversation, follow-up, End session | `run` "Guarded operations"; `agent`; `parity` "Launcher and conversation" | fixture agent in a real tmux pane | `launcher`, `composer`, `conversation` | M1 |
+| Decisions | `parity` "A decision on a run" (rendering, a failure kept in view); `agent` (folder trust) | seeded request, no adapter takes it | `decisions` | |
+| Sign-in | `parity` "Sign-in" (page opened by `open`, code, Ready) | fixture CLI, fake `open` | `onboarding`, `settings` | M7 |
+| Web and mail links leave the window; other navigation refused; frames | `parity` "Links and frames" | fake `open` on the search path | | M4 |
+| Linked files: default app, editor, Finder; escapes; missing session | `parity` "Linked files"; `run` (session) | recorder for `/usr/bin/open` | `conversation` | M4 |
+| Folder panel: attached, chosen, Cancel, one at a time | `run`, `agent`, `parity` "The folder panel" | the panel's answer replaced, its sheet ended | `folders` | M2, M3 |
+| Unsent text kept over Quit, cleared text gone, launcher choices kept | `parity` "Unsent text", "After reopening"; `agent` (hidden window) | | `launcher`, `smoke` | |
+| Unsent text in a conversation lasts until Quit, also hidden | `parity` "After reopening"; `agent` "Restore by activation" | | `composer` | |
+| Quit when something cannot be saved: alert, Cancel, Quit again | `parity` "Quit when unsent text cannot be saved" | the alert's button pressed by the driver | | |
+| Hide (⌘W), restore by Dock or second launch, delivery while hidden | `agent` | `open` on the running app for the Dock | `runtimes` (delivery with no page) | M1 |
+| Two notifications while hidden, once each; click opens the run; none in front | `parity` "Notifications while hidden" | recorder for the notification center and the click; in front or not is AppKit's | `notifications` | M6 |
+| Finder launch finds tools; missing tools | `agent` | `open` with a given `PATH` and `HOME`; `sandbox-exec` | | M1 |
+| Unrelated data roots; the command line refused on the app's root | `agent`, `parity` "An unrelated data root" | | | |
+| App replaced, data kept | `parity` "Replacing the app" | an unsigned rebuild with another version | | M8 |
+| No TCP port; nothing in the user's home; session token | `run` | | | |
+| Protected folders after relaunch | | | | M3 |
+| Hardened runtime | `parity --hardened` (run by hand, not in `make qa-mac`) | ad hoc signature | | M8 |
+| Release ZIP | `make release-check` (dry run), `make release-test` | stand-ins for Apple's services | | M8 |

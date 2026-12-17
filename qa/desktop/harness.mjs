@@ -2,7 +2,7 @@
 // README.md. Everything a run makes is in two private temporary directories and
 // carries the run's unique name, by which the cleanup knows what is its own.
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -105,17 +105,32 @@ export class Desktop {
       script(runtime, `exec ${[process.execPath, join(here, "../smoke/fixture-cli.mjs"), state, runtime].map(quoted).join(" ")} "$@"`);
     }
     script("osascript", `echo ${quoted(`${this.folder}/`)}`);
+    // Web and mail addresses, sign-in pages included, go to `open` on the search
+    // path. This one only writes down its arguments, one JSON array a line.
+    this.opened = join(this.work, "opened.jsonl");
+    script("open", `exec ${[process.execPath, "-e", 'require("fs").appendFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)) + "\\n")', this.opened].map(quoted).join(" ")} "$@"`);
     symlinkSync(execFileSync("/usr/bin/which", ["tmux"], { encoding: "utf8" }).trim(), join(bin, "tmux"));
   }
 
   #open() { if (this.#closed) throw new Error("the run is over"); }
 
-  // Builds the fixture app with the entry point of testdata/driver.go added.
-  async build(ms = 300000) {
+  // Builds the fixture app with the entry point of testdata/driver.go added. With
+  // `doubles`, also with the stand-ins of doubles(), which LUNAR_QA_SYSTEM_OPEN
+  // and LUNAR_QA_NOTIFY switch on.
+  // With `version`, the executable reports that version instead of the
+  // checkout's. `to` is where the app goes, by default this.bundle.
+  async build({ doubles = false, version, to = this.bundle, ms = 300000 } = {}) {
     this.#open();
-    const overlay = join(this.link, "overlay.json");
-    writeFileSync(overlay, JSON.stringify({ Replace: { [join(checkout, "cmd/lunar/qa_driver.go")]: join(here, "testdata/driver.go") } }));
-    const child = this.#build = spawn(join(checkout, "tools/app.sh"), ["--variant", "fixture", "--id-suffix", this.suffix, "-o", this.bundle], {
+    const overlay = join(this.link, `overlay-${Date.now()}.json`);
+    const replace = { [join(checkout, "cmd/lunar/qa_driver.go")]: join(here, "testdata/driver.go"), ...(doubles ? this.#doubles() : {}) };
+    if (version) {
+      const file = join(checkout, "cmd/lunar/version.go");
+      const copy = join(this.link, "version.go");
+      writeFileSync(copy, readFileSync(file, "utf8").replace(/^var Version = ".*"$/m, `var Version = "${version}"`));
+      replace[file] = copy;
+    }
+    writeFileSync(overlay, JSON.stringify({ Replace: replace }));
+    const child = this.#build = spawn(join(checkout, "tools/app.sh"), ["--variant", "fixture", "--id-suffix", this.suffix, "-o", to], {
       // Its own process group, so that the compilers it starts end with it.
       detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GOFLAGS: `${process.env.GOFLAGS ?? ""} -overlay=${overlay}`.trim() },
     });
@@ -126,12 +141,52 @@ export class Desktop {
     clearTimeout(timer);
     this.#build = null;
     if (code !== 0) throw new Error(`tools/app.sh failed (${code ?? `stopped, limit ${ms} ms`}):\n${output.slice(-3000)}`);
+    // As docs/MACOS_RELEASE.md checks the hardened runtime: ad hoc, between
+    // building and opening.
+    if (this.hardened) await run("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", "--options", "runtime", to], { timeout: 60000 });
+    if (this.#server) return;
     this.#server = createServer((socket) => {
       const take = this.#waiting;
       this.#waiting = null;
       if (take) take(socket); else socket.destroy();
     });
     await new Promise((ok, fail) => { this.#server.once("error", fail); this.#server.listen(join(this.link, "driver"), ok); });
+  }
+
+  // Stand-ins for what the checks may not let the system do: the /usr/bin/open
+  // of linked files, which would open them in the user's apps, and the system's
+  // notification center, which would ask the user and show banners. Each is a
+  // file of testdata, added beside the package's own, and one call in a copy of
+  // a package file turned to it. Whether a window is in front stays the system's.
+  #doubles() {
+    const files = {};
+    const turn = (file, from, to) => {
+      const source = readFileSync(join(checkout, file), "utf8");
+      if (source.split(from).length !== 2) throw new Error(`${file} no longer has the line the doubles replace: ${from}`);
+      const copy = join(this.link, basename(file));
+      writeFileSync(copy, source.replace(from, to));
+      files[join(checkout, file)] = copy;
+    };
+    turn("internal/fileopen/fileopen.go", "Run: runner(systemOpen)}", "Run: runner(qaSystemOpen())}");
+    files[join(checkout, "internal/fileopen/qa_open.go")] = join(here, "testdata/qa_open.go");
+    turn("internal/desktop/notifications_darwin.go", "Notifier() notify.Notifier { return notifier{h} }", "Notifier() notify.Notifier { return qaNotifier(notifier{h}) }");
+    files[join(checkout, "internal/desktop/qa_notify.go")] = join(here, "testdata/qa_notify.go");
+    this.notices = join(this.work, "notices");
+    mkdirSync(this.notices, { recursive: true });
+    return files;
+  }
+
+  // Replaces the app, which must not be running, with a new build of it at the
+  // same place, as an update does: same identifier, same data root.
+  async replace(options = {}) {
+    const next = join(this.work, "next");
+    mkdirSync(next);
+    const built = join(next, basename(this.bundle));
+    await this.build({ ...options, to: built });
+    await run(lsregister, ["-u", this.bundle], { timeout: 10000 }).catch(() => {});
+    rmSync(this.bundle, { recursive: true });
+    renameSync(built, this.bundle);
+    rmSync(next, { recursive: true });
   }
 
   #stopBuild() {
@@ -144,6 +199,8 @@ export class Desktop {
     const env = {
       PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: this.home, TMPDIR: tmpdir(), LANG: "en_US.UTF-8",
       LUNAR_TOOL_PATH: this.tools, LUNAR_DESKTOP_ROOT: this.data, LUNAR_QA_SOCKET: join(this.link, "driver"),
+      // Only for a build with the doubles, which reads them.
+      ...(this.notices ? { LUNAR_QA_SYSTEM_OPEN: join(this.tools, "open"), LUNAR_QA_NOTIFY: this.notices } : {}),
       ...changes,
     };
     return Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined));
@@ -268,6 +325,12 @@ export class Desktop {
   }
 }
 
+// Characters and virtual key codes of the keys that are not text.
+const keys = {
+  Enter: ["\r", 36], Escape: ["\u001b", 53], Backspace: ["\u007f", 51], Tab: ["\t", 48],
+  ArrowUp: ["\uf700", 126], ArrowDown: ["\uf701", 125], w: ["w", 13], ",": [",", 43], "[": ["[", 33], "]": ["]", 30], a: ["a", 0],
+};
+
 export function commandOf(pid) {
   try { return execFileSync("/bin/ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8" }).trim(); } catch { return ""; }
 }
@@ -339,12 +402,41 @@ class App {
     if (!(await until(() => this.#ask({ op: "chooseFolder", path }, 5), ms))) throw new Error(`waited ${ms} ms for the folder panel`);
   }
 
-  // Command-W, posted to the app's own events.
-  commandW() { return this.#ask({ op: "commandW" }, 5); }
+  // The folder panel's Cancel, once it is open.
+  async cancelFolder(ms = 10000) {
+    if (!(await until(() => this.#ask({ op: "cancelFolder" }, 5), ms))) throw new Error(`waited ${ms} ms for the folder panel`);
+  }
+
+  // How many folder panels the window has.
+  panels() { return this.#ask({ op: "panels" }, 5); }
+
+  // A key press posted to the app's own events, which the menu and then the key
+  // window take as one from the keyboard: `key` is a name of keys below or the
+  // character, `mods` a list of "cmd", "shift" and "alt". Only a key window
+  // gets them, as from a keyboard.
+  key(key, mods = []) {
+    const [chars, code] = keys[key] ?? [key, 0];
+    const flags = mods.reduce((sum, mod) => sum | { cmd: 1, shift: 2, alt: 4 }[mod], 0);
+    return this.#ask({ op: "key", key: chars, code, mods: flags }, 5);
+  }
+  commandW() { return this.key("w", ["cmd"]); }
+
+  // Types text, a key press for each character.
+  async type(text) { for (const char of text) await this.key(char === "\n" ? "Enter" : char, char === "\n" ? ["shift"] : []); }
+
+  // The text of the app's modal alert, or null. With `button`, counted from 1,
+  // also answers it as that button would.
+  alert(button = 0) { return this.#ask({ op: "alert", button }, 5); }
+
+  // What a click on a delivered notification of the run reports to the app.
+  notificationClick(card, run) { return this.#ask({ op: "notificationClick", card, run }, 5); }
+
+  // Chooses Quit, as the menu item does, and returns at once.
+  askToQuit() { return this.#ask({ op: "quit" }, 5); }
 
   // Chooses Quit, and waits until the process has ended.
   async quit(ms = 20000) {
-    await this.#ask({ op: "quit" }, 5);
+    await this.askToQuit();
     if (!(await until(() => !alive(this.pid), ms))) throw new Error(`the app did not quit within ${ms} ms`);
   }
 

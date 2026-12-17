@@ -1,4 +1,4 @@
-.PHONY: build app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup
+.PHONY: build app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac
 
 build:
 	tools/build.sh
@@ -49,6 +49,12 @@ integration: build
 	(cd qa/smoke && ./offline.sh node real.mjs) || status=1; \
 	(cd qa/smoke && ./offline.sh node runtimes.mjs) || status=1; \
 	exit $$status
+
+# The packaged Mac app in its own window, on temporary data roots: every journey
+# of qa/desktop, then the runs that must fail and clean up. About 5 minutes; it
+# brings its windows to the front. On macOS only. See qa/desktop/README.md.
+qa-mac:
+	node qa/desktop/all.mjs --failures
 
 # Browser smoke tests of the packaged binary with temporary data roots. `smoke`
 # is the routine run, under two minutes; SMOKE_EXTRA=<name>,<name> adds scripts

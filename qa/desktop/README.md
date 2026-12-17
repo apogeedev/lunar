@@ -2,7 +2,22 @@
 
 Drives the packaged app, in its own window and WebKit, against a temporary data
 root. The browser checks in [`qa/smoke`](../smoke/README.md) stay the reference for
-how the board behaves; these check what only the bundle can show. From anywhere:
+how the board behaves; these check what only the bundle can show. All of them, from
+the checkout:
+
+```sh
+make qa-mac        # node qa/desktop/all.mjs --failures, about 5 minutes
+```
+
+It runs `run.mjs`, `agent.mjs` and `parity.mjs` below, then the four runs that must
+fail and clean up, and ends with a line for each: its exit status, checks and time.
+It exits 0 only if every one did as it must. `node qa/desktop/all.mjs` leaves out
+the failing runs. **It brings its windows to the front** several times: leave the
+Mac alone until it ends. What it cannot check is in the
+[manual checklist](MANUAL.md); [TRACEABILITY.md](../TRACEABILITY.md#mac-app) maps the
+app's behaviour to both.
+
+One journey alone, from anywhere:
 
 ```sh
 node qa/desktop/run.mjs
@@ -83,6 +98,73 @@ node qa/desktop/agent.mjs --fail=hidden     # never idle: the delivery wait time
 node qa/desktop/agent.mjs --fail=interrupt  # SIGINT with the window hidden
 ```
 
+## Parity with the browser
+
+```sh
+node qa/desktop/parity.mjs
+```
+
+About 75 seconds. It brings its window to the front and types into it: do not type
+or switch apps while it runs. With `--hardened` it signs its app ad hoc with the
+hardened runtime first, as [docs/MACOS_RELEASE.md](../../docs/MACOS_RELEASE.md#checking-the-hardened-runtime)
+asks after changes to native code. It goes through what `make smoke-full` checks in a
+browser, in the app's WebKit, and what the app adds:
+
+- Projects typed in and entered, Escape to cancel; a card dragged to another lane
+  and column; a project dragged by its handle, then moved with ↓ and ↑; a lane
+  collapsed and expanded
+- Card details: Markdown (heading, list, code, a web link, a file link), closed by
+  Escape, × and a click outside
+- Editing: typing, Backspace, Command-A, Shift-Return
+- The menus: Command-, for Settings, Command-[ and Command-] for Back and Forward,
+  also from a run's history entry back to its card
+- Links: web and mail links that open a window go to `open`; a link in the same
+  window, credentials, other mail fields, `file:`, other schemes, `window.open`,
+  `location.href`, a frame from elsewhere and a link in a frame open nothing, and
+  the page stays
+- The folder panel: one at a time (`picker_busy`), Cancel adds nothing, a chosen
+  folder is registered
+- Linked files: a document in its app, a script in the editor (`-t`), other files
+  and folders in Finder (`-R`); a symlink or `..` out of the folder, a missing file,
+  a relative path without a run and a missing or stale session are refused
+- Launcher and conversation: Return sends, Shift-Return adds a line, a follow-up
+  from the composer, End session, the run's history entry and its link
+- Unsent text: New card text typed right before Quit is there after it, cleared
+  text stays gone, a launcher prompt and folder are kept, a conversation's unsent
+  text lasts only until Quit
+- Quit with text too long to keep: the app's alert says so, Cancel keeps the app
+  and the text, and the next Quit saves the shortened text
+- A selection request on a run: its choices, and an answer that nobody takes kept
+  in view as a failure
+- Sign-in: a signed-out fixture CLI, Open sign-in handing its page to `open`, the
+  code, Ready
+- Notifications: both switches, asked once, kept; with the window hidden by
+  Command-W one "Needs your input" and one "Agent finished", each once and for its
+  card; a click shows the window on that conversation; nothing while in front
+- A second app on an unrelated data root shows none of it
+- The app replaced by a new build that reports another version, as an update does:
+  the board, unsent text and switches are still there
+
+What stands for what, beyond the list under [the agent journey](#the-agent-journey):
+
+- Key presses are events the app posts to itself: they take the way of real ones
+  through the menu, the window and WebKit, but no keyboard, input method or other
+  app is involved. A click outside a modal and the drags are DOM events made by
+  a script: WebKit's `DataTransfer`, not the system's drag session.
+- The app's build for this script has two stand-ins, added by `-overlay` like the
+  driver: `/usr/bin/open` for linked files is a recorder, so nothing opens in your
+  apps, and the system's notification center is a recorder that answers "allow"
+  without asking you and shows nothing. Whether Lunar is in front, which decides
+  whether to notify, is still asked of AppKit. A notification click is the call
+  that the system's click makes, not a click on a banner.
+- Web and mail addresses go to the fake `open` on the run's search path, in every
+  journey here. No page leaves the Mac.
+- The quit alert is answered as a click on its button would be.
+- Requests and status reports on runs are written by `qa/smoke/seed`, as the
+  adapters would; seeded runs take no answer.
+- The update is a rebuild of the fixture app from this checkout, unsigned, not a
+  signed release replacing another.
+
 ## How it works
 
 The app is the `fixture` variant of `tools/app.sh` with one file added by Go's
@@ -90,19 +172,25 @@ The app is the `fixture` variant of `tools/app.sh` with one file added by Go's
 in a private directory and runs scripts in the page for `run.mjs`. No other build
 contains it, and Lunar itself has no such entry. The page is the one that ships.
 
+`parity.mjs` builds its app with two more files and two changed lines, made the
+same way from [`testdata/qa_open.go`](testdata/qa_open.go) and
+[`testdata/qa_notify.go`](testdata/qa_notify.go); the harness refuses to build if
+the lines they change are gone. They act only when the run sets
+`LUNAR_QA_SYSTEM_OPEN` and `LUNAR_QA_NOTIFY`.
+
 `open` starts the app, so LaunchServices does, but with a `PATH`, `HOME` and tool
 path given by the run. Finder gives an app none of these.
 
 Each run has a bundle identifier, home, data root, WebKit storage and tmux socket
-of its own, so several can run at once. Fake `claude`, `codex`, `opencode` and
-`osascript` come first on the search path: no provider is contacted and no script
-reaches macOS. "Add folder…" opens the app's native panel, which the driver
+of its own, so several can run at once. Fake `claude`, `codex`, `opencode`,
+`osascript` and `open` come first on the search path: no provider is contacted, no
+script reaches macOS and no address leaves the app. "Add folder…" opens the app's native panel, which the driver
 answers with the run's folder. `harness.mjs` has all of this, for further scripts
 to use.
 
 ## Failures and cleanup
 
-Every wait has a limit, and the whole journey one of 8 minutes. A failure prints
+Every wait has a limit, and each journey one of 8 minutes, `parity.mjs` 10. A failure prints
 what the page showed, its errors and the app's output, without the run's paths, the
 home directory, the user name or tokens. Two failures can be asked for, to check
 this. Both must exit 1, with the cleanup passing:

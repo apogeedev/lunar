@@ -71,7 +71,9 @@ up none of this itself. Keep certificates, keys and passwords out of the checkou
    | `build.txt` | commit, Go and SDK versions, code hash, team, submission |
    | `notarization.json` | Apple's log of the notarization |
 
-4. Do the [checks on another Mac](#check-it-on-another-mac) before anyone gets it.
+4. Do the [checks on another Mac](#check-it-on-another-mac) before anyone gets it,
+   and the [manual checks](../qa/desktop/MANUAL.md) of the app. `make qa-mac` and
+   `node qa/desktop/parity.mjs --hardened` are the automated ones.
 5. Keep the whole directory somewhere safe, for as long as someone may have to
    [go back to this version](#go-back-to-an-older-version).
 
