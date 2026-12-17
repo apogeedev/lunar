@@ -81,6 +81,7 @@ async function openLauncher(app, folder) {
   await app.click("dialog.card-detail .card-action button.primary");
   await app.click("#launch-folder");
   await app.click('#launch-folder-menu [role=option][data-value="add"]');
+  await app.chooseFolder(folder);
   await app.wait("the chosen folder", (path) => document.querySelector("#launch-folder")?.getAttribute("aria-label") === `Repository: my repo, ${path}`, folder);
   await app.fill("#launch-prompt", prompt);
 }

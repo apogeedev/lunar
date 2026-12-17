@@ -90,7 +90,7 @@ export class Desktop {
     this.#fakeTools();
   }
 
-  // Stand-ins for the agent CLIs, all signed in, and for the folder chooser. The
+  // Stand-ins for the agent CLIs, all signed in, and for osascript. The
   // app searches this directory first, so it finds none that are installed.
   #fakeTools() {
     const bin = this.tools = join(this.work, "bin");
@@ -333,6 +333,11 @@ class App {
 
   // What AppKit says of the window; the page is not asked.
   window() { return this.#ask({ op: "window" }, 5); }
+
+  // Answers the app's own folder panel, once it is open, with the folder.
+  async chooseFolder(path, ms = 10000) {
+    if (!(await until(() => this.#ask({ op: "chooseFolder", path }, 5), ms))) throw new Error(`waited ${ms} ms for the folder panel`);
+  }
 
   // Command-W, posted to the app's own events.
   commandW() { return this.#ask({ op: "commandW" }, 5); }

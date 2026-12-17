@@ -36,7 +36,9 @@ only if all passed.
 - The app listens on no TCP port, before, during and after the agent's run
 
 Clicks and typing are events made by a script, not the system's. It does not test
-the mouse, the keyboard, menus, focus or what the window looks like.
+the mouse, the keyboard, menus, focus or what the window looks like. Nor do they
+test browsing in the folder panel or pressing its button: a panel cannot be driven
+from inside the app, so the driver replaces its answer.
 
 ## The agent journey
 
@@ -93,8 +95,10 @@ path given by the run. Finder gives an app none of these.
 
 Each run has a bundle identifier, home, data root, WebKit storage and tmux socket
 of its own, so several can run at once. Fake `claude`, `codex`, `opencode` and
-`osascript` come first on the search path: no provider is contacted and no dialog
-asks for anything. `harness.mjs` has all of this, for further scripts to use.
+`osascript` come first on the search path: no provider is contacted and no script
+reaches macOS. "Add folder…" opens the app's native panel, which the driver
+answers with the run's folder. `harness.mjs` has all of this, for further scripts
+to use.
 
 ## Failures and cleanup
 

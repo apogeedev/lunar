@@ -18,6 +18,7 @@ package main
 #include <string.h>
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <objc/runtime.h>
 
 static WKWebView *qaFind(NSView *view) {
 	if ([view isKindOfClass:[WKWebView class]]) return (WKWebView *)view;
@@ -113,6 +114,27 @@ static void qaCommandW(void) {
 	});
 }
 
+// Answers the folder panel on the window as choosing the folder at path would.
+// False while there is no panel. A panel cannot be made to choose from outside
+// its own UI, so its answer is replaced and its sheet ended with OK, which runs
+// the app's completion handler.
+static int qaChooseFolder(const char *path) {
+	__block int chosen = 0;
+	dispatch_sync(dispatch_get_main_queue(), ^{
+		NSWindow *window = qaWindow();
+		for (NSWindow *sheet in window.sheets) {
+			if (![sheet isKindOfClass:[NSOpenPanel class]]) continue;
+			NSArray *urls = @[ [NSURL fileURLWithPath:[NSString stringWithUTF8String:path] isDirectory:YES] ];
+			class_replaceMethod(object_getClass(sheet), @selector(URLs),
+				imp_implementationWithBlock(^NSArray *(id panel) { return urls; }), "@@:");
+			[window endSheet:sheet returnCode:NSModalResponseOK];
+			chosen = 1;
+			break;
+		}
+	});
+	return chosen;
+}
+
 // What the Quit menu item does.
 static void qaQuit(void) {
 	@autoreleasepool {
@@ -161,6 +183,7 @@ func qaServe(conn net.Conn) {
 			Op      string  `json:"op"`
 			Script  string  `json:"script"`
 			Seconds float64 `json:"seconds"`
+			Path    string  `json:"path"`
 		}
 		answer := map[string]any{}
 		if err := json.Unmarshal(line, &request); err != nil {
@@ -190,6 +213,10 @@ func qaServe(conn net.Conn) {
 		case "commandW":
 			C.qaCommandW()
 			answer["value"] = true
+		case "chooseFolder":
+			path := C.CString(request.Path)
+			answer["value"] = C.qaChooseFolder(path) != 0
+			C.free(unsafe.Pointer(path))
 		case "quit":
 			C.qaQuit()
 			answer["value"] = true

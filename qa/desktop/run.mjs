@@ -157,6 +157,7 @@ async function journey(desktop) {
   await app.click("dialog.card-detail .card-action button.primary");
   await app.click("#launch-folder");
   await app.click('#launch-folder-menu [role=option][data-value="add"]');
+  await app.chooseFolder(desktop.folder);
   await app.wait("the chosen folder", (path) => document.querySelector("#launch-folder")?.getAttribute("aria-label") === `Repository: my repo, ${path}`, desktop.folder);
   await app.fill("#launch-prompt", prompt);
   await app.wait("the runtime", () => document.querySelector("#launch-runtime")?.dataset.value === "claude");
