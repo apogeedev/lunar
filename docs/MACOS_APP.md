@@ -27,10 +27,12 @@ The first build downloads Go modules.
 | `--variant` | Name, and file in `bin/` | Bundle identifier | Go build tags |
 | --- | --- | --- | --- |
 | `app` (default) | Lunar | `io.github.apogeedev.lunar` | `desktop,production` |
-| `dev` | Lunar Dev | `io.github.apogeedev.lunar.dev` | `desktop` |
+| `dev` | Lunar Dev | `io.github.apogeedev.lunar.dev` | `desktop,liveweb` |
 | `fixture` | Lunar Fixture | `io.github.apogeedev.lunar.fixture` | `desktop,production,fixture` |
 
-The [README](../README.md#mac-app) says which data each one uses.
+The [README](../README.md#mac-app) says which data each one uses. The `dev` app reads
+its page from the checkout that built it and does not start without it; `make dev-mac`
+builds and runs it, as [DEVELOPMENT.md](DEVELOPMENT.md) describes.
 
 `-o <path>.app` puts the app elsewhere, in a directory that exists. An app that
 the script made is replaced there; anything else is left alone, and the build
@@ -56,7 +58,7 @@ before removing the root.
 
 ## What is in the app
 
-- `Contents/MacOS/Lunar`, with the web page embedded. It uses only libraries that
+- `Contents/MacOS/Lunar`, with the web page embedded, except in `dev`. It uses only libraries that
   macOS includes. `tmux` and the agent CLIs are not bundled.
 - `Contents/Info.plist`. The version comes from `cmd/lunar/version.go`.
 - `Contents/Resources`: the icon, Lunar's license, and `ThirdPartyNotices.txt`

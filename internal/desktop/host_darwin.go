@@ -179,6 +179,8 @@ func (h *Host) menu(name string) *application.Menu {
 	history.Add("Back").SetAccelerator("CmdOrCtrl+[").OnClick(h.command("back"))
 	history.Add("Forward").SetAccelerator("CmdOrCtrl+]").OnClick(h.command("forward"))
 
+	addDevelopMenu(h, bar)
+
 	window := bar.AddSubmenu("Window")
 	window.AddRole(application.Minimise)
 	window.AddRole(application.Zoom)

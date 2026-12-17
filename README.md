@@ -287,7 +287,7 @@ and the current directory are:
 | Tags | Data root |
 | --- | --- |
 | `desktop,production` | `~/Library/Application Support/Lunar/profiles/default` |
-| `desktop` | `~/Library/Application Support/Lunar Dev/profiles/default`, with the web inspector |
+| `desktop` | `~/Library/Application Support/Lunar Dev/profiles/default`, with the web inspector. With `liveweb` too, the page comes from the checkout |
 | `desktop,fixture`, with or without `production` | `$LUNAR_DESKTOP_ROOT`, with scripted agents for checks |
 
 `LUNAR_DESKTOP_ROOT` must name an existing directory inside a temporary one that
@@ -314,6 +314,9 @@ with `Host.OnQuit`. `Host.Activate` shows the window. Both are described in
 
 The product data root is separate from the `.bdd` workspace used to develop this
 repository.
+
+To work on Lunar, `make dev-web` and `make dev-mac` run it on boards of their own and
+show edits to the page after a reload; see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 Run the tests with `make test`. `make integration` checks onboarding, and the
 OpenCode adapter, against the installed CLIs; see [qa/smoke/README.md](qa/smoke/README.md).

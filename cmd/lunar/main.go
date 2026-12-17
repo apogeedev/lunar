@@ -15,14 +15,12 @@ import (
 	"github.com/apogeedev/lunar/internal/profile"
 )
 
-const defaultAddr = "127.0.0.1:7420"
-
 // run serves the Overview until ctx is cancelled.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("lunar", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	addr := flags.String("addr", defaultAddr, "loopback listen address (port 0 picks a free port)")
-	data := flags.String("data", os.Getenv("LUNAR_DATA"), "absolute path of the data root, without '?' (default $LUNAR_DATA, else ~/.lunar)")
+	data := flags.String("data", dataFromEnv(), "absolute path of the data root, without '?' (default "+dataDefault+")")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -80,7 +78,7 @@ func dataRoot(explicit string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("locate data root: %w", err)
 		}
-		explicit = filepath.Join(home, ".lunar")
+		explicit = filepath.Join(home, defaultData)
 	}
 	if !filepath.IsAbs(explicit) {
 		return "", fmt.Errorf("data root %q must be an absolute path", explicit)

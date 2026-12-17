@@ -22,6 +22,7 @@ import (
 //
 //	-tags desktop,production   the app, on the user's profile
 //	-tags desktop              a development build, on a profile of its own
+//	-tags desktop,liveweb      the same, with the page read from the checkout
 //	-tags desktop,fixture      scripted agents, on a temporary root
 func main() {
 	if err := runDesktop(); err != nil {
@@ -55,7 +56,7 @@ func runDesktop() error {
 		return err
 	}
 	defer lock.Close()
-	web, err := embeddedWeb()
+	web, err := pageFiles()
 	if err != nil {
 		return err
 	}

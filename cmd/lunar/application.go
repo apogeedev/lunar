@@ -48,7 +48,7 @@ type applicationOptions struct {
 	// Opener opens linked files, fileopen.New() by default. One with another Run
 	// keeps all of fileopen's checks.
 	Opener *fileopen.Opener
-	// Web holds the page, with index.html at its root; the embedded one by default.
+	// Web holds the page, with index.html at its root; pageFiles by default.
 	Web fs.FS
 	// Mac is set by the Mac app only.
 	Mac *macApp
@@ -97,7 +97,7 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 		opts.Opener = fileopen.New()
 	}
 	if opts.Web == nil {
-		if opts.Web, err = embeddedWeb(); err != nil {
+		if opts.Web, err = pageFiles(); err != nil {
 			return nil, err
 		}
 	}

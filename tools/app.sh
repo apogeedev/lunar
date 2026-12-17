@@ -10,7 +10,8 @@ usage() {
 usage: tools/app.sh [--variant app|dev|fixture] [--id-suffix <suffix>] [-o <path>.app]
 
   --variant    app      the user's board (default)         bin/Lunar.app
-               dev      a board of its own, web inspector  bin/Lunar Dev.app
+               dev      a board of its own, web inspector, bin/Lunar Dev.app
+                        and the page read from this checkout
                fixture  scripted agents, for checks        bin/Lunar Fixture.app
   --id-suffix  added to the bundle identifier of a dev or fixture app, to tell
                copies apart: lowercase letters, digits and hyphens
@@ -45,7 +46,7 @@ done
 # The names are those that cmd/lunar/profile_*.go gives the running app.
 case $variant in
   app) name='Lunar' id=$base_id tags=desktop,production ;;
-  dev) name='Lunar Dev' id=$base_id.dev tags=desktop ;;
+  dev) name='Lunar Dev' id=$base_id.dev tags=desktop,liveweb ;;
   fixture) name='Lunar Fixture' id=$base_id.fixture tags=desktop,production,fixture ;;
   *) usage ;;
 esac
@@ -83,6 +84,13 @@ if [ -e "$output" ] || [ -L "$output" ]; then
   esac
 fi
 
+ldflags=
+if [ "$variant" = dev ]; then # see cmd/lunar/web_live.go
+  web=$checkout/cmd/lunar/web
+  case $web in *\'*) fail "the checkout's path must not contain a single quote" ;; esac
+  ldflags="-X 'main.liveWebDir=$web' "
+fi
+
 cd -- "$checkout"
 version=$(sed -n 's/^var Version = "\(.*\)"$/\1/p' cmd/lunar/version.go)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "cmd/lunar/version.go states no version of the form 1.2.3: '$version'"
@@ -100,7 +108,7 @@ mkdir -p "$app/Contents/MacOS" "$resources"
 target=-mmacosx-version-min=$min_macos
 env GOOS=darwin GOARCH=$arch CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=$min_macos \
   CGO_CFLAGS="-O2 -g $target" CGO_LDFLAGS="-O2 -g $target" \
-  go build -buildvcs=true -trimpath -tags "$tags" -ldflags "-extldflags=$target" -o "$binary" ./cmd/lunar
+  go build -buildvcs=true -trimpath -tags "$tags" -ldflags "$ldflags-extldflags=$target" -o "$binary" ./cmd/lunar
 
 cp tools/macos/Lunar.icns "$resources/Lunar.icns"
 cp LICENSE "$resources/LICENSE"

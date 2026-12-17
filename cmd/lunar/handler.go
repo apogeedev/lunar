@@ -49,7 +49,7 @@ func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) r
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("GET /", http.FileServerFS(web))
+	mux.Handle("GET /", pageHandler(web))
 	mux.HandleFunc("GET /api/board", func(w http.ResponseWriter, r *http.Request) {
 		b, err := store.Read(r.Context())
 		if err != nil {

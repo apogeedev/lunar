@@ -480,7 +480,7 @@ func TestRunAndTheAppExcludeEachOther(t *testing.T) {
 func TestDataRoot(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	if got, err := dataRoot(""); err != nil || got != filepath.Join(home, ".lunar") {
+	if got, err := dataRoot(""); err != nil || got != filepath.Join(home, defaultData) {
 		t.Errorf("default = %q, %v", got, err)
 	}
 	if got, err := dataRoot(home + "/x/"); err != nil || got != filepath.Join(home, "x") {
