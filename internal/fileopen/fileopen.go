@@ -50,11 +50,21 @@ type Opener struct {
 }
 
 // New returns an Opener for this system that runs the `open` found on PATH.
-func New() *Opener { return &Opener{OS: runtime.GOOS, Run: run} }
+func New() *Opener { return &Opener{OS: runtime.GOOS, Run: runner("open")} }
 
-func run(ctx context.Context, args ...string) error {
+// systemOpen is the `open` of macOS, which only the system can replace.
+const systemOpen = "/usr/bin/open"
+
+// NewSystem is New with the `open` of macOS itself, whatever PATH holds.
+func NewSystem() *Opener { return &Opener{OS: runtime.GOOS, Run: runner(systemOpen)} }
+
+func runner(program string) func(ctx context.Context, args ...string) error {
+	return func(ctx context.Context, args ...string) error { return run(ctx, program, args...) }
+}
+
+func run(ctx context.Context, program string, args ...string) error {
 	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, "open", args...)
+	cmd := exec.CommandContext(ctx, program, args...)
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = time.Second
 	err := cmd.Run()

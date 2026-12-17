@@ -1,4 +1,5 @@
-// Package folderpick asks the person for a directory with the macOS chooser.
+// Package folderpick asks the person for a directory with the macOS chooser,
+// either one that osascript shows or one that the host brings.
 package folderpick
 
 import (
@@ -23,17 +24,26 @@ var args = []string{
 	"-e", `POSIX path of (choose folder with prompt "Choose a folder for Lunar")`,
 }
 
+// Choose shows a chooser and waits for an absolute path. Once ctx is cancelled it
+// dismisses the chooser and returns soon. It fails with ErrCancelled if the
+// person chose nothing.
+type Choose func(ctx context.Context) (string, error)
+
 // Picker shows one chooser at a time.
 type Picker struct {
+	choose Choose
 	open   sync.Mutex // held while a chooser is showing
 	ctx    context.Context
 	cancel context.CancelFunc
 }
 
 // New returns a Picker that runs the osascript found on PATH.
-func New() *Picker {
+func New() *Picker { return NewWith(osascript) }
+
+// NewWith returns a Picker that shows the chooser of choose.
+func NewWith(choose Choose) *Picker {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Picker{ctx: ctx, cancel: cancel}
+	return &Picker{choose: choose, ctx: ctx, cancel: cancel}
 }
 
 // Close dismisses an open chooser, waits for it to end and refuses later ones.
@@ -56,15 +66,25 @@ func (p *Picker) Pick(ctx context.Context) (string, error) {
 	if p.ctx.Err() != nil {
 		return "", context.Canceled
 	}
+	path, err := p.choose(ctx)
+	switch {
+	case ctx.Err() != nil:
+		return "", ctx.Err()
+	case err != nil:
+		return "", err
+	case path == "":
+		return "", errors.New("folder chooser returned no path")
+	}
+	return path, nil
+}
 
+func osascript(ctx context.Context) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, "osascript", args...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = time.Second
 	err := cmd.Run()
 	switch {
-	case ctx.Err() != nil:
-		return "", ctx.Err()
 	case errors.Is(err, exec.ErrNotFound):
 		return "", ErrUnsupported
 	// AppleScript's "user canceled" number, whatever the system language.
@@ -74,9 +94,5 @@ func (p *Picker) Pick(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("folder chooser: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	// Only the line ending is osascript's; a name may end in a space.
-	path := strings.TrimSuffix(stdout.String(), "\n")
-	if path == "" {
-		return "", errors.New("folder chooser returned no path")
-	}
-	return path, nil
+	return strings.TrimSuffix(stdout.String(), "\n"), nil
 }

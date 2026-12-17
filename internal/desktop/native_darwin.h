@@ -13,6 +13,10 @@ bool lunarIsMainThread(void);
 // Runs the main run loop for up to the given time. Main thread only.
 void lunarTurnMainLoop(double seconds);
 
+// Cancels the folder panel attached to an NSWindow, if there is one. Main
+// thread only.
+void lunarDismissFolderPanel(void *window);
+
 // Shows an error and waits until it is dismissed. Any thread.
 void lunarShowError(const char *title, const char *message);
 

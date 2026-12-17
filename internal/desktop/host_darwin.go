@@ -238,6 +238,32 @@ func (h *Host) hide() {
 // which their context ends and they count as failed. Call OnQuit before Run.
 func (h *Host) OnQuit(fn func(context.Context) error) { h.quit.saves = append(h.quit.saves, fn) }
 
+// ChooseFolder asks for one existing folder in a panel attached to the window. It
+// is a folderpick.Choose, for folderpick.NewWith, which lets no two panels open
+// at once. Call it off the main thread, after Run.
+func (h *Host) ChooseFolder(ctx context.Context) (string, error) {
+	return folderPanel{show: h.showFolderPanel, dismiss: h.dismissFolderPanel}.choose(ctx)
+}
+
+// showFolderPanel waits for the answer, which is empty if the person cancels.
+func (h *Host) showFolderPanel() (string, error) {
+	return h.App.Dialog.OpenFileWithOptions(&application.OpenFileDialogOptions{
+		CanChooseDirectories: true,
+		ResolvesAliases:      true,
+		Message:              "Choose a folder for Lunar",
+		ButtonText:           "Choose",
+		Window:               h.Window,
+	}).PromptForSingleSelection()
+}
+
+func (h *Host) dismissFolderPanel() {
+	application.InvokeAsync(func() {
+		if window := h.Window.NativeWindow(); window != nil {
+			C.lunarDismissFolderPanel(window)
+		}
+	})
+}
+
 // Run shows the window on the services, and must be called from main on the main
 // goroutine. On any Quit, be it from the menu, the Dock, a signal or logging
 // out, it saves as OnQuit says, which may call the Quit off. Then it calls

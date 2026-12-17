@@ -3,8 +3,10 @@ package fileopen
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -228,7 +230,7 @@ func TestOtherSystemsRunNothing(t *testing.T) {
 func TestRun(t *testing.T) {
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
-	if err := run(context.Background(), "/a"); !errors.Is(err, ErrUnsupported) {
+	if err := runner("open")(context.Background(), "/a"); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("no open: %v", err)
 	}
 	record := filepath.Join(t.TempDir(), "args")
@@ -236,13 +238,62 @@ func TestRun(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "open"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(context.Background(), "-t", "/a b;$(c)"); err != nil {
+	if err := runner("open")(context.Background(), "-t", "/a b;$(c)"); err != nil {
 		t.Error(err)
 	}
 	if got, err := os.ReadFile(record); err != nil || string(got) != "-t\n/a b;$(c)\n" {
 		t.Errorf("arguments %q, %v", got, err)
 	}
-	if err := run(context.Background(), "/a"); err == nil || !strings.Contains(err.Error(), "no app") {
+	if err := runner("open")(context.Background(), "/a"); err == nil || !strings.Contains(err.Error(), "no app") {
 		t.Errorf("failure: %v", err)
+	}
+}
+
+// Only its usage message is asked for, which opens nothing.
+func TestSystemOpenIgnoresPath(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("needs the open of macOS")
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "open"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	if err := New().Run(context.Background(), "-h"); err != nil {
+		t.Errorf("open on PATH: %v", err)
+	}
+	if err := NewSystem().Run(context.Background(), "-h"); err == nil || !strings.Contains(err.Error(), "Usage: open") {
+		t.Errorf("open of macOS: %v", err)
+	}
+}
+
+func TestUnicodeAndUnreadablePaths(t *testing.T) {
+	dir := tree(t, map[string]string{
+		"Über uns 日本 🌙/a b.md": "", "Über uns 日本 🌙/run é.sh": "#!/bin/sh", "shut/a.md": "", "secret.go": "package a",
+	})
+	base := filepath.Join(dir, "Über uns 日本 🌙")
+	for target, want := range map[string][]string{
+		"a%20b.md:3":                  {filepath.Join(base, "a b.md")},
+		"run é.sh#L2":                 {"-t", filepath.Join(base, "run é.sh")},
+		filepath.Join(base, "a b.md"): {filepath.Join(base, "a b.md")},
+	} {
+		if got, err := openFrom(t, base, target, base); err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: ran %q, %v; want %q", target, got, err, want)
+		}
+	}
+	if os.Geteuid() == 0 {
+		return // root reads everything
+	}
+	for _, name := range []string{"shut", "secret.go"} {
+		path := filepath.Join(dir, name)
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(path, 0o755) })
+	}
+	for _, target := range []string{"shut/a.md", "secret.go"} {
+		if got, err := open(t, filepath.Join(dir, target), dir); !errors.Is(err, fs.ErrPermission) || got != nil {
+			t.Errorf("%s: ran %q, %v", target, got, err)
+		}
 	}
 }

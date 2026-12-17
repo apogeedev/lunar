@@ -13,6 +13,7 @@ import (
 	"github.com/apogeedev/lunar/internal/desktop"
 	"github.com/apogeedev/lunar/internal/desktopenv"
 	"github.com/apogeedev/lunar/internal/fileopen"
+	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/profile"
 )
 
@@ -59,14 +60,17 @@ func runDesktop() error {
 		return err
 	}
 	ctx := context.Background()
-	app, err := openApplication(ctx, root, applicationOptions{Web: desktopWeb{web}, Mac: &macApp{Name: name, OpenURL: host.OpenURL}})
+	picker := folderpick.NewWith(host.ChooseFolder)
+	app, err := openApplication(ctx, root, applicationOptions{
+		Web: desktopWeb{web}, Picker: picker, Opener: fileopen.NewSystem(),
+		Mac: &macApp{Name: name, OpenURL: host.OpenURL}})
 	if err != nil {
 		return err
 	}
 	app.Start(ctx)
 	return host.Run(desktop.Services{
 		Handler: app.Handler,
-		Cancel:  app.Cancel,
+		Cancel:  func() { app.Cancel(); picker.Close() },
 		Stop:    func() error { return errors.Join(app.Stop(), lock.Close()) },
 	})
 }

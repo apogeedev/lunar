@@ -67,6 +67,14 @@ void lunarTurnMainLoop(double seconds) {
 	}
 }
 
+void lunarDismissFolderPanel(void *window) {
+	for (NSWindow *sheet in [[((NSWindow *)window).sheets copy] autorelease]) {
+		if ([sheet isKindOfClass:[NSOpenPanel class]]) {
+			[(NSOpenPanel *)sheet cancel:nil];
+		}
+	}
+}
+
 void lunarShowError(const char *title, const char *message) {
 	NSString *heading = [NSString stringWithUTF8String:title];
 	NSString *text = [NSString stringWithUTF8String:message];

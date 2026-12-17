@@ -83,3 +83,26 @@ func TestCloseDismissesOpenChooser(t *testing.T) {
 		t.Errorf("after close: %v", err)
 	}
 }
+
+func TestPickWithAHostsChooser(t *testing.T) {
+	var answer string
+	var failure error
+	p := NewWith(func(context.Context) (string, error) { return answer, failure })
+	answer = "/a b"
+	if got, err := p.Pick(context.Background()); got != "/a b" || err != nil {
+		t.Errorf("choice: %q, %v", got, err)
+	}
+	answer = ""
+	if _, err := p.Pick(context.Background()); err == nil {
+		t.Error("no path was accepted")
+	}
+	failure = ErrCancelled
+	if _, err := p.Pick(context.Background()); !errors.Is(err, ErrCancelled) {
+		t.Errorf("cancel: %v", err)
+	}
+	p.Close()
+	failure = errors.New("shown after close")
+	if _, err := p.Pick(context.Background()); !errors.Is(err, context.Canceled) {
+		t.Errorf("after close: %v", err)
+	}
+}

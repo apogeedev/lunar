@@ -152,6 +152,78 @@ func TestApplicationUsesTheHostsServices(t *testing.T) {
 	}
 }
 
+// The answers of a native chooser, through the route that Settings and New
+// conversation share.
+func TestFolderPickWithAHostsChooser(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(dir, "Über uns 日本")
+	shut := filepath.Join(dir, "shut")
+	for _, path := range []string{folder, shut} {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(folder, filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shut, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	var answer string
+	var failure error
+	var open chan struct{} // if set, receives once the chooser shows, which then waits
+	picker := folderpick.NewWith(func(ctx context.Context) (string, error) {
+		if open != nil {
+			open <- struct{}{}
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return answer, failure
+	})
+	opts := testOptions(t)
+	opts.Picker = picker
+	app := testApplication(t, t.TempDir(), opts)
+	pick := func(name string, status int, contains string) {
+		t.Helper()
+		rec := ask(app, "POST", "/api/folders/pick", "", "")
+		if rec.Code != status || !strings.Contains(rec.Body.String(), contains) {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+
+	answer = folder
+	pick("folder", http.StatusOK, `"id":1,"name":"Über uns 日本"`)
+	pick("the same again", http.StatusOK, `"id":1,`)
+	answer = filepath.Join(dir, "alias")
+	pick("a link to it", http.StatusOK, `"id":1,"name":"Über uns 日本"`)
+	if os.Geteuid() != 0 {
+		answer = shut
+		pick("unreadable folder", http.StatusUnprocessableEntity, "folder_unavailable")
+	}
+	failure = folderpick.ErrCancelled
+	pick("cancelled", http.StatusNoContent, "")
+	failure = errors.New("no panel")
+	pick("failed", http.StatusInternalServerError, "internal")
+
+	open = make(chan struct{})
+	first := make(chan int, 1)
+	go func() { first <- ask(app, "POST", "/api/folders/pick", "", "").Code }()
+	<-open
+	pick("second chooser", http.StatusConflict, "picker_busy")
+	picker.Close()
+	if code := <-first; code != http.StatusNoContent {
+		t.Errorf("chooser dismissed by quitting: %d", code)
+	}
+	pick("after quitting", http.StatusNoContent, "")
+	if rec := ask(app, "GET", "/api/settings", "", ""); strings.Count(rec.Body.String(), `"id":`) != 1 {
+		t.Errorf("folders: %s", rec.Body)
+	}
+}
+
 func TestApplicationStartupFailureClosesWhatItOpened(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
