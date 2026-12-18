@@ -231,6 +231,8 @@ type Catalog struct {
 	// dir and profiles are the directories validated by check. Every
 	// transaction confirms that the paths still lead to them.
 	dir, profiles os.FileInfo
+	// guard lists the working folders that cleanup must not enter.
+	guard func() ([]string, error)
 }
 
 type entry struct {
@@ -258,6 +260,21 @@ type manifest struct {
 	// DetachedDirs is the identity of each detached directory, which cleanup
 	// deletes only while it is still that one.
 	DetachedDirs map[string]FileID `json:"detached_dirs,omitempty"`
+	// Unresolved records removals that were asked for on a pinned directory and
+	// whose outcome is not known: the board is gone from the catalog, but what
+	// became of its directory could not be established, so nothing was deleted.
+	Unresolved map[string]Unresolved `json:"unresolved,omitempty"`
+}
+
+// Unresolved is a removal whose outcome could not be verified. Nothing of it was
+// deleted; the person is told, and the directory, which may be under the
+// profiles directory as the board's key or as a detached directory, is theirs
+// to look at.
+type Unresolved struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Key  string `json:"key"`
+	Pin  Pin    `json:"pin"`
 }
 
 // Open returns the catalog of layout, creating it on the first launch as
@@ -823,6 +840,35 @@ func (c *Catalog) Detached() ([]string, error) {
 	return out, err
 }
 
+// Unresolved lists the removals whose outcome could not be verified, oldest
+// first by ID. Their directories were not deleted.
+func (c *Catalog) Unresolved() ([]Unresolved, error) {
+	var out []Unresolved
+	err := c.tx(false, func(m *manifest) error {
+		for _, u := range m.Unresolved {
+			out = append(out, u)
+		}
+		slices.SortFunc(out, func(a, b Unresolved) int { return strings.Compare(a.ID, b.ID) })
+		return nil
+	})
+	return out, err
+}
+
+// ResolveRemoval forgets an unresolved removal, once the person has looked at
+// the directory. It deletes nothing.
+func (c *Catalog) ResolveRemoval(id string) error {
+	return c.tx(true, func(m *manifest) error {
+		if _, ok := m.Unresolved[id]; !ok {
+			return fmt.Errorf("removal of %q: %w", id, ErrNotFound)
+		}
+		delete(m.Unresolved, id)
+		if len(m.Unresolved) == 0 {
+			m.Unresolved = nil
+		}
+		return nil
+	})
+}
+
 // CleanupDetached deletes the directory of a removed board, and forgets it.
 func (c *Catalog) CleanupDetached(id string) error {
 	return c.tx(true, func(m *manifest) error {
@@ -1063,6 +1109,11 @@ func decode(data []byte) (*manifest, error) {
 			return nil, fmt.Errorf("identity of %q, which is not detached", id)
 		}
 	}
+	for id := range m.Unresolved {
+		if !idPattern.MatchString(id) || ids[id] || slices.Contains(m.Detached, id) {
+			return nil, fmt.Errorf("bad unresolved removal %q", id)
+		}
+	}
 	for _, e := range m.Boards {
 		if e.Pin != nil && e.State != stateRemoving {
 			return nil, fmt.Errorf("board %s is pinned but not being removed", e.ID)
@@ -1093,7 +1144,17 @@ func (c *Catalog) recover(m *manifest) error {
 			}
 			if err := c.detach(m, e); errors.Is(err, errPinMismatch) {
 				// What is there is not what the removal was asked for. Nothing is
-				// moved or deleted; the board is forgotten and the stranger left.
+				// deleted; the board leaves the catalog, and the removal stays on
+				// record as unresolved, with the identity that was pinned, to be
+				// reported until it is looked at.
+				if m.Unresolved == nil {
+					m.Unresolved = map[string]Unresolved{}
+				}
+				u := Unresolved{ID: e.ID, Name: e.Name, Key: e.Key}
+				if e.Pin != nil {
+					u.Pin = *e.Pin
+				}
+				m.Unresolved[e.ID] = u
 				drop(m, e.ID)
 			} else if err != nil {
 				return err

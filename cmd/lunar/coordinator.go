@@ -65,6 +65,9 @@ type boardService struct {
 	// whatever it is doing, including those whose state is unknown. A board that
 	// cannot say has no Live, and is never removed.
 	Live func(ctx context.Context) (int, error)
+	// Folders lists the working folders registered on the board. A board that
+	// cannot say has no Folders, and is never removed.
+	Folders func(ctx context.Context) ([]string, error)
 
 	app *application // of appFactory, for the tests of this package
 }
@@ -187,6 +190,9 @@ func newCoordinator(opts coordinatorOptions) *coordinator {
 		c.grace = 2 * time.Second
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
+	if c.cat != nil {
+		c.cat.SetCleanupGuard(c.registeredFolders)
+	}
 	if _, err := rand.Read(c.secret[:]); err != nil {
 		panic(err)
 	}

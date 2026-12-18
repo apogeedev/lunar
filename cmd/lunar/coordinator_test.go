@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -99,26 +100,29 @@ func eventually(t *testing.T, what string, ok func() bool) {
 
 // fake is a board that serves its name, and counts what happens to it.
 type fake struct {
-	mu      sync.Mutex
-	starts  map[string]int
-	stops   map[string]int
-	started atomic.Int32
-	enter   chan string   // if set, receives the board of a request that has started
-	hold    chan struct{} // if set, requests wait for it to be closed
-	fail    map[string]error
-	live    map[string]int   // agents each board reports live, 0 if absent
-	liveErr map[string]error // why a board cannot count its agents
-	noLive  bool             // boards have no Live at all
-	halts   map[string]int
-	onHalt  map[string]func() // run by a board's Halt, which comes before its removal is checked
-	onStop  map[string]func() // run by a board's Stop, which comes after
-	stopErr map[string]error  // what a board's Stop reports
+	mu         sync.Mutex
+	starts     map[string]int
+	stops      map[string]int
+	started    atomic.Int32
+	enter      chan string   // if set, receives the board of a request that has started
+	hold       chan struct{} // if set, requests wait for it to be closed
+	fail       map[string]error
+	live       map[string]int   // agents each board reports live, 0 if absent
+	liveErr    map[string]error // why a board cannot count its agents
+	noLive     bool             // boards have no Live at all
+	halts      map[string]int
+	onHalt     map[string]func()   // run by a board's Halt, which comes before its removal is checked
+	onStop     map[string]func()   // run by a board's Stop, which comes after
+	stopErr    map[string]error    // what a board's Stop reports
+	folders    map[string][]string // the working folders each board has registered
+	foldersErr map[string]error    // why a board cannot list them
 }
 
 func newFake() *fake {
 	return &fake{starts: map[string]int{}, stops: map[string]int{}, fail: map[string]error{},
 		live: map[string]int{}, liveErr: map[string]error{}, halts: map[string]int{},
-		onHalt: map[string]func(){}, onStop: map[string]func(){}, stopErr: map[string]error{}}
+		onHalt: map[string]func(){}, onStop: map[string]func(){}, stopErr: map[string]error{},
+		folders: map[string][]string{}, foldersErr: map[string]error{}}
 }
 
 func (f *fake) factory(t *testing.T) serviceFactory {
@@ -173,6 +177,11 @@ func (f *fake) factory(t *testing.T) serviceFactory {
 				if fn != nil {
 					fn()
 				}
+			},
+			Folders: func(context.Context) ([]string, error) {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return slices.Clone(f.folders[b.ID]), f.foldersErr[b.ID]
 			},
 			Live: func() func(context.Context) (int, error) {
 				if f.noLive {

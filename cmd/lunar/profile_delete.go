@@ -8,7 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
@@ -251,6 +255,11 @@ func (c *coordinator) deleteExclusive(ctx context.Context, page Binding, req Del
 		if err := checkIdle(ctx, svc); err != nil {
 			return err
 		}
+		// No registered working folder, of this board or another, may be inside
+		// what is about to move: it would go with the board.
+		if err := c.checkNoWorkspaceInside(ctx, req.ID, svc); err != nil {
+			return err
+		}
 		// The folder the board runs on is the one its lock is on, and the one
 		// the catalog lists. The catalog moves that directory and no other.
 		fresh, err := c.cat.Get(req.ID)
@@ -269,10 +278,14 @@ func (c *coordinator) deleteExclusive(ctx context.Context, page Binding, req Del
 	}, func(root string) error {
 		err := c.cat.RemovePinned(req.ID, pin, c.survivor)
 		if err != nil {
-			// A failure that left the catalog no longer listing the board has
-			// finished the removal, which is also what recovery does.
+			// A failure that left the catalog no longer listing the board, and
+			// recording where its files are, has finished the removal, which is
+			// also what recovery does. One that is not on record as detached is
+			// not known to have: it stays an error, and the board stays down.
 			if _, getErr := c.cat.Get(req.ID); errors.Is(getErr, profile.ErrNotFound) {
-				return nil
+				if left, lerr := c.cat.Detached(); lerr == nil && slices.Contains(left, req.ID) {
+					return nil
+				}
 			}
 			if errors.Is(err, profile.ErrUnsafe) {
 				err = fmt.Errorf("%w: %w", errKeepClosed, err)
@@ -282,7 +295,7 @@ func (c *coordinator) deleteExclusive(ctx context.Context, page Binding, req Del
 	})
 	if err != nil {
 		if errors.Is(err, ErrBoardBusy) || errors.Is(err, ErrBoardChanged) || errors.Is(err, ErrClosing) ||
-			errors.Is(err, profile.ErrLastBoard) || errors.Is(err, profile.ErrUnsafe) {
+			errors.Is(err, profile.ErrLastBoard) || errors.Is(err, profile.ErrUnsafe) || errors.Is(err, ErrNestedWorkspace) {
 			return profile.Board{}, DeleteResult{}, err
 		}
 		fmt.Fprintf(c.log, "lunar: delete board %q: %v\n", req.Name, err)
@@ -319,6 +332,117 @@ func (c *coordinator) survivor(others []profile.Board) error {
 	return fmt.Errorf("no other board is usable: %w", profile.ErrLastBoard)
 }
 
+// registeredFolders lists the working folders registered on every board, for
+// the cleanup of removed folders, which never enters one. A board that is not
+// running, or cannot list its folders, makes the list unknown, and the cleanup
+// is kept for later; a board that is being removed is not asked.
+func (c *coordinator) registeredFolders() ([]string, error) {
+	type ask struct {
+		id  string
+		svc *boardService
+	}
+	var asks []ask
+	c.mu.Lock()
+	for id, s := range c.slots {
+		switch {
+		case s.retire:
+		case s.state != stateRunning || s.svc == nil:
+			c.mu.Unlock()
+			return nil, fmt.Errorf("board %q is not running, so its working folders are not known: %w", s.board.Name, ErrNotRunning)
+		default:
+			asks = append(asks, ask{id, s.svc})
+		}
+	}
+	c.mu.Unlock()
+	var out []string
+	for _, a := range asks {
+		if a.svc.Folders == nil {
+			return nil, fmt.Errorf("board %s cannot list its working folders", a.id)
+		}
+		paths, err := a.svc.Folders(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, paths...)
+	}
+	return out, nil
+}
+
+// ErrNestedWorkspace means a working folder is registered inside the board's
+// folder, which would be moved with it.
+var ErrNestedWorkspace = errors.New("a working folder is inside the board's folder")
+
+// checkNoWorkspaceInside fails if a working folder registered on svc, or on any
+// other running board, is the folder of the board id or lies physically within
+// it, whatever path it is registered under. A board that cannot list its
+// folders is not removed.
+func (c *coordinator) checkNoWorkspaceInside(ctx context.Context, id string, svc *boardService) error {
+	root, err := c.cat.Get(id)
+	if err != nil {
+		return err
+	}
+	rootInfo, err := os.Stat(root.Root)
+	if err != nil {
+		return fmt.Errorf("the board's folder cannot be checked: %w", errors.Join(profile.ErrUnsafe, err))
+	}
+	services := []*boardService{svc}
+	c.mu.Lock()
+	for sid, s := range c.slots {
+		if sid != id && s.svc != nil {
+			services = append(services, s.svc)
+		}
+	}
+	c.mu.Unlock()
+	for _, s := range services {
+		if s.Folders == nil {
+			return fmt.Errorf("a board cannot say which working folders it has: %w", ErrBoardBusy)
+		}
+		paths, err := s.Folders(ctx)
+		if err != nil {
+			return fmt.Errorf("the working folders could not be listed: %w", ErrBoardBusy)
+		}
+		for _, p := range paths {
+			inside, err := within(p, rootInfo)
+			if err != nil {
+				return fmt.Errorf("the working folder %q cannot be checked: %w", p, errors.Join(ErrBoardBusy, err))
+			}
+			if inside {
+				return fmt.Errorf("%q: %w", p, ErrNestedWorkspace)
+			}
+		}
+	}
+	return nil
+}
+
+// within says whether path is the directory root, or below it, going by what
+// the files are and not how they are spelled. A path that is gone is not.
+func within(path string, root os.FileInfo) (bool, error) {
+	p, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for {
+		fi, err := os.Stat(p)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return false, nil
+			}
+			return false, err
+		}
+		if os.SameFile(fi, root) {
+			return true, nil
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return false, nil
+		}
+		p = parent
+	}
+}
+
 var errDeleteFailed = errors.New("the board could not be deleted")
 
 // checkIdle fails unless the board says that no agent is live on it.
@@ -345,6 +469,14 @@ func (c *coordinator) CleanupDetached() []string {
 		return nil
 	}
 	var left []string
+	if un, err := c.cat.Unresolved(); err != nil {
+		fmt.Fprintf(c.log, "lunar: list removals that were not verified: %v\n", err)
+	} else {
+		for _, u := range un {
+			fmt.Fprintf(c.log, "lunar: board %q was removed from the list, but what became of its folder was not verified; nothing was deleted (profile id %s)\n", u.Name, u.ID)
+			left = append(left, u.ID)
+		}
+	}
 	for _, id := range ids {
 		if err := c.cat.CleanupDetached(id); err != nil {
 			fmt.Fprintf(c.log, "lunar: the files of a deleted board remain: %v\n", err)

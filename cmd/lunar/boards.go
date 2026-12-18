@@ -30,6 +30,17 @@ func appFactory(options func(profile.Board) applicationOptions) serviceFactory {
 		}
 		return &boardService{Handler: app.Handler, Start: app.Start, Cancel: app.Cancel, Stop: app.Stop,
 			Target: app.NotificationTarget, Lock: lock, app: app, Halt: app.Halt,
+			Folders: func(ctx context.Context) ([]string, error) {
+				settings, err := app.Board.Settings(ctx)
+				if err != nil {
+					return nil, err
+				}
+				paths := make([]string, 0, len(settings.Folders))
+				for _, f := range settings.Folders {
+					paths = append(paths, f.Path)
+				}
+				return paths, nil
+			},
 			Live: func(ctx context.Context) (int, error) {
 				live, err := app.Runs.Live(ctx)
 				return len(live), err

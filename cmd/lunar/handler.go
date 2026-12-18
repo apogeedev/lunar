@@ -245,6 +245,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusConflict, "profile_busy"
 	case errors.Is(err, ErrBoardChanged):
 		status, code = http.StatusConflict, "profile_changed"
+	case errors.Is(err, ErrNestedWorkspace):
+		status, code = http.StatusConflict, "workspace_inside"
 	case errors.Is(err, errDeleteFailed):
 		status, code = http.StatusInternalServerError, "delete_failed"
 	case errors.Is(err, profile.ErrUnsafe):

@@ -1,6 +1,8 @@
 package profile
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -34,7 +36,8 @@ func removeTree(path string) error {
 		return err
 	}
 	defer unix.Close(parent)
-	return removeEntry(parent, filepath.Base(path), nil)
+	r := &remover{}
+	return r.removeEntry(parent, filepath.Base(path), nil, nil)
 }
 
 // removeDetachedDir deletes the detached directory of board id if it is still
@@ -66,39 +69,90 @@ func (c *Catalog) removeDetachedDir(id string, want FileID) error {
 	if err != nil {
 		return err
 	}
-	if held >= 0 {
-		defer unix.Close(held)
+	if held != nil {
+		defer unix.Close(held.fd)
 	}
-	return removeEntry(parent, name, &want)
+	protect, err := c.protected()
+	if err != nil {
+		return err
+	}
+	r := &remover{protect: protect}
+	return r.removeEntry(parent, name, &want, held)
+}
+
+// protected is the identity of every working folder that a board has registered
+// and that still exists: cleanup never enters one, whoever's folder it is, so
+// that an independent workspace that ended up in a removed tree survives it.
+func (c *Catalog) protected() (map[FileID]bool, error) {
+	if c.guard == nil {
+		return nil, nil
+	}
+	paths, err := c.guard()
+	if err != nil {
+		return nil, fmt.Errorf("the registered working folders are not known, so the removed folder is kept: %w", errors.Join(ErrUnsafe, err))
+	}
+	out := map[FileID]bool{}
+	for _, p := range paths {
+		fi, err := os.Stat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("the working folder %q cannot be checked, so the removed folder is kept: %w", p, errors.Join(ErrUnsafe, err))
+		}
+		if id, ok := idOf(fi); ok {
+			out[id] = true
+		}
+	}
+	return out, nil
+}
+
+// SetCleanupGuard sets the function that lists the working folders registered
+// anywhere, which cleanup never enters. If it fails, cleanup is kept pending.
+func (c *Catalog) SetCleanupGuard(guard func() ([]string, error)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.guard = guard
+}
+
+// heldLock is the profile lock file of a detached directory, held by cleanup.
+type heldLock struct {
+	fd int
+	id FileID
 }
 
 // lockDetached takes the profile lock inside the detached directory name of
-// parent, without following links, and returns its descriptor, or -1 if there
-// is no lock file. A lock held by another process is ErrInUse.
-func lockDetached(parent int, name string) (int, error) {
+// parent, without following links, or returns nil if there is no lock file. A
+// lock held by another process is ErrInUse.
+func lockDetached(parent int, name string) (*heldLock, error) {
 	dir, err := unix.Openat(parent, name, openDir, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return -1, nil
+			return nil, nil
 		}
-		return -1, &os.PathError{Op: "open", Path: name, Err: err}
+		return nil, &os.PathError{Op: "open", Path: name, Err: err}
 	}
 	defer unix.Close(dir)
 	fd, err := unix.Openat(dir, LockName, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return -1, nil
+			return nil, nil
 		}
-		return -1, &os.PathError{Op: "open", Path: filepath.Join(name, LockName), Err: err}
+		return nil, &os.PathError{Op: "open", Path: filepath.Join(name, LockName), Err: err}
 	}
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		unix.Close(fd)
 		if errors.Is(err, unix.EWOULDBLOCK) {
-			return -1, fmt.Errorf("the removed folder %q is in use, so it is kept: %w", name, ErrInUse)
+			return nil, fmt.Errorf("the removed folder %q is in use, so it is kept: %w", name, ErrInUse)
 		}
-		return -1, &os.PathError{Op: "lock", Path: name, Err: err}
+		return nil, &os.PathError{Op: "lock", Path: name, Err: err}
 	}
-	return fd, nil
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return nil, &os.PathError{Op: "stat", Path: name, Err: err}
+	}
+	return &heldLock{fd: fd, id: FileID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}}, nil
 }
 
 func openDirectory(path string) (int, error) {
@@ -113,9 +167,17 @@ func openDirectory(path string) (int, error) {
 	}
 }
 
+// remover deletes a tree. protect holds the folders that are never entered.
+type remover struct {
+	protect map[FileID]bool
+}
+
 // removeEntry deletes the directory name of the open directory parent. If want
-// is not nil the directory must be that one.
-func removeEntry(parent int, name string, want *FileID) error {
+// is not nil the directory must be that one. If held is not nil it is the lock
+// of the directory, and its file is the last thing deleted in it, so that the
+// directory is never without the lock that was taken on it while it is only
+// partly cleaned.
+func (r *remover) removeEntry(parent int, name string, want *FileID, held *heldLock) error {
 	var st unix.Stat_t
 	if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -126,10 +188,14 @@ func removeEntry(parent int, name string, want *FileID) error {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return fmt.Errorf("%q is not a directory: %w", name, ErrUnsafe)
 	}
-	if want != nil && *want != (FileID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}) {
+	id := FileID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}
+	if want != nil && *want != id {
 		return fmt.Errorf("%q is not the directory that was removed from the catalog: %w", name, ErrUnsafe)
 	}
-	if err := removeInside(parent, name, &st, uint64(st.Dev)); err != nil {
+	if r.protect[id] {
+		return fmt.Errorf("%q is a working folder that is registered: %w", name, ErrUnsafe)
+	}
+	if err := r.removeInside(parent, name, &st, uint64(st.Dev), held); err != nil {
 		return err
 	}
 	return unlinkDir(parent, name, &st)
@@ -139,30 +205,65 @@ func removeEntry(parent int, name string, want *FileID) error {
 var removeHook func(name string)
 
 // unlinkDir removes the emptied directory name of parent, if it is still the
-// one that was emptied (st): one that replaced it is left, and reported.
+// one that was emptied (st). The entry is first renamed, without replacing
+// anything, into a directory made for the purpose and held open, so that what
+// is removed is exactly what is checked there: one that replaced it is put back
+// where it was, and reported.
 func unlinkDir(parent int, name string, st *unix.Stat_t) error {
 	if removeHook != nil {
 		removeHook(name)
 	}
-	var now unix.Stat_t
-	if err := unix.Fstatat(parent, name, &now, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	q := ".lunar-rm-" + hex.EncodeToString(rnd[:])
+	if err := unix.Mkdirat(parent, q, 0o700); err != nil {
+		return &os.PathError{Op: "mkdir", Path: q, Err: err}
+	}
+	qfd, err := unix.Openat(parent, q, openDir, 0)
+	if err != nil {
+		unix.Unlinkat(parent, q, unix.AT_REMOVEDIR)
+		return &os.PathError{Op: "open", Path: q, Err: err}
+	}
+	defer func() {
+		unix.Close(qfd)
+		unix.Unlinkat(parent, q, unix.AT_REMOVEDIR) // not while a stranger is in it
+	}()
+	if err := renameNoReplace(parent, name, qfd, "d"); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil
 		}
+		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) {
+			return fmt.Errorf("%q cannot be removed without the chance of another directory taking its place, so it is kept: %w", name, ErrUnsafe)
+		}
+		return &os.PathError{Op: "rename", Path: name, Err: err}
+	}
+	var now unix.Stat_t
+	if err := unix.Fstatat(qfd, "d", &now, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return &os.PathError{Op: "stat", Path: name, Err: err}
 	}
 	if now.Dev != st.Dev || now.Ino != st.Ino || now.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return fmt.Errorf("%q was replaced while it was removed: %w", name, ErrUnsafe)
+		err := fmt.Errorf("%q was replaced while it was removed: %w", name, ErrUnsafe)
+		if rerr := renameNoReplace(qfd, "d", parent, name); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("it could not be put back: %w", rerr))
+		}
+		return err
 	}
-	if err := unix.Unlinkat(parent, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
-		return &os.PathError{Op: "remove", Path: name, Err: err}
+	if err := unix.Unlinkat(qfd, "d", unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
+		err = &os.PathError{Op: "remove", Path: name, Err: err}
+		if rerr := renameNoReplace(qfd, "d", parent, name); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("it could not be put back: %w", rerr))
+		}
+		return err
 	}
 	return nil
 }
 
 // removeInside deletes what is in the directory name of parent, which was seen
-// as st, and not the directory itself.
-func removeInside(parent int, name string, st *unix.Stat_t, dev uint64) error {
+// as st, and not the directory itself. If held is not nil its file is deleted
+// last, and only if all else went.
+func (r *remover) removeInside(parent int, name string, st *unix.Stat_t, dev uint64, held *heldLock) error {
 	if uint64(st.Dev) != dev {
 		return fmt.Errorf("%q is on another device: %w", name, ErrUnsafe)
 	}
@@ -195,6 +296,9 @@ func removeInside(parent int, name string, st *unix.Stat_t, dev uint64) error {
 	}
 	var errs []error
 	for _, n := range names {
+		if held != nil && n == LockName {
+			continue
+		}
 		var cs unix.Stat_t
 		if err := unix.Fstatat(fd, n, &cs, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			if !errors.Is(err, unix.ENOENT) {
@@ -209,12 +313,32 @@ func removeInside(parent int, name string, st *unix.Stat_t, dev uint64) error {
 			}
 			continue
 		}
-		if err := removeInside(fd, n, &cs, dev); err != nil {
+		if r.protect[FileID{Dev: uint64(cs.Dev), Ino: uint64(cs.Ino)}] {
+			errs = append(errs, fmt.Errorf("%q is a working folder that is registered, so it is kept: %w", n, ErrUnsafe))
+			continue
+		}
+		if err := r.removeInside(fd, n, &cs, dev, nil); err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		if err := unlinkDir(fd, n, &cs); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if len(errs) == 0 && held != nil {
+		// Last, and only as the file that was locked: until then the directory
+		// kept the lock that was taken on it.
+		var ls unix.Stat_t
+		switch err := unix.Fstatat(fd, LockName, &ls, unix.AT_SYMLINK_NOFOLLOW); {
+		case errors.Is(err, unix.ENOENT):
+		case err != nil:
+			errs = append(errs, &os.PathError{Op: "stat", Path: LockName, Err: err})
+		case ls.Mode&unix.S_IFMT != unix.S_IFREG || (FileID{Dev: uint64(ls.Dev), Ino: uint64(ls.Ino)}) != held.id:
+			errs = append(errs, fmt.Errorf("%q is not the lock that was taken, so it is kept: %w", LockName, ErrUnsafe))
+		default:
+			if err := unix.Unlinkat(fd, LockName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+				errs = append(errs, &os.PathError{Op: "remove", Path: LockName, Err: err})
+			}
 		}
 	}
 	return errors.Join(errs...)

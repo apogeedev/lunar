@@ -3,6 +3,7 @@ package profile
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -1699,14 +1700,158 @@ func TestRemovalWhoseDetachedDirectoryVanishedStaysRecoverable(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	lk.Close()
-	if _, err := c.Get(b.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("after recovery: %v", err)
+	check := func(c *Catalog, when string) {
+		t.Helper()
+		if _, err := c.Get(b.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s: %v", when, err)
+		}
+		if _, err := os.Stat(filepath.Join(det+".away", LockName)); err != nil {
+			t.Error(when, "the directory was touched:", err)
+		}
+		if left, _ := c.Detached(); len(left) != 0 {
+			t.Errorf("%s: detached %v", when, left)
+		}
+		// Not forgotten: on record, with what was pinned, and not as detached.
+		u, err := c.Unresolved()
+		if err != nil || len(u) != 1 || u[0].ID != b.ID || u[0].Name != "Alpha" || u[0].Pin != pin {
+			t.Errorf("%s: unresolved %+v, %v", when, u, err)
+		}
 	}
-	if _, err := os.Stat(filepath.Join(det+".away", LockName)); err != nil {
-		t.Error("the directory was touched:", err)
+	check(c, "after recovery")
+	check(open(t, l), "after a restart")
+	must(t, c.ResolveRemoval(b.ID))
+	if u, _ := c.Unresolved(); len(u) != 0 {
+		t.Errorf("resolved, still %v", u)
 	}
-	if left, _ := c.Detached(); len(left) != 0 {
+	if err := c.ResolveRemoval(b.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("twice: %v", err)
+	}
+}
+
+// A mismatch found by recovery of a pinned removal is on record too.
+func TestRecoveryOfAMismatchedRemovalIsRecorded(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	testHook = func(stage string) {
+		if stage == "moved" {
+			panic("crash")
+		}
+	}
+	func() {
+		defer func() { recover(); testHook = nil }()
+		c.RemovePinned(b.ID, pin, nil)
+	}()
+	lk.Close()
+	// While the app was gone, the moved folder was replaced.
+	det := filepath.Join(l.Profiles, ".detached-"+b.ID)
+	must(t, os.Rename(det, det+".away"))
+	must(t, os.Mkdir(det, 0o700))
+	write(t, filepath.Join(det, "stranger"), "x")
+	c2 := open(t, l)
+	u, err := c2.Unresolved()
+	if err != nil || len(u) != 1 || u[0].ID != b.ID {
+		t.Fatalf("unresolved %+v, %v", u, err)
+	}
+	if _, err := os.Stat(filepath.Join(det, "stranger")); err != nil {
+		t.Error("the stranger was touched:", err)
+	}
+}
+
+// What cleanup is not to enter stays, with the lock file of the directory and
+// whatever is above it, and the rest goes.
+func TestCleanupKeepsARegisteredFolderAndTheLockUntilTheEnd(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	write(t, filepath.Join(b.Root, "runs", "a"), "x")
+	write(t, filepath.Join(b.Root, "work", "project", "keep"), "x")
+	det := filepath.Join(l.Profiles, ".detached-"+b.ID)
+	must(t, c.RemovePinned(b.ID, pin, nil))
+	lk.Close()
+	registered := filepath.Join(det, "work", "project")
+	c.SetCleanupGuard(func() ([]string, error) { return []string{registered}, nil })
+	if err := c.CleanupDetached(b.ID); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(registered, "keep")); err != nil {
+		t.Error("the registered folder was entered:", err)
+	}
+	if _, err := os.Stat(filepath.Join(det, "runs")); err == nil {
+		t.Error("what was not protected stayed")
+	}
+	fi, err := os.Lstat(filepath.Join(det, LockName))
+	if err != nil {
+		t.Fatal("the lock file went before the rest:", err)
+	}
+	if id, _ := idOf(fi); id != pin.Lock {
+		t.Error("the lock file is not the one that was taken")
+	}
+	if left, _ := c.Detached(); len(left) != 1 {
 		t.Errorf("detached %v", left)
+	}
+	// A guard that cannot say keeps everything as it is.
+	c.SetCleanupGuard(func() ([]string, error) { return nil, errors.New("no") })
+	if err := c.CleanupDetached(b.ID); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("unknown guard: %v", err)
+	}
+	// Once nothing is registered there, it completes.
+	c.SetCleanupGuard(nil)
+	must(t, c.CleanupDetached(b.ID))
+	if _, err := os.Lstat(det); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("left: %v", err)
+	}
+}
+
+// A different file under the name of the lock is not the lock that was taken.
+func TestCleanupKeepsALockFileThatWasReplaced(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	det := filepath.Join(l.Profiles, ".detached-"+b.ID)
+	must(t, c.RemovePinned(b.ID, pin, nil))
+	lk.Close()
+	removeHook = func(name string) {
+		if name == filepath.Base(det) {
+			t.Error("the directory went before its lock was checked")
+		}
+	}
+	defer func() { removeHook = nil }()
+	write(t, filepath.Join(det, "x"), "x")
+	// Swapped while cleanup runs: right after the first removal.
+	n := 0
+	removeHook = func(name string) {
+		if name == "d1" && n == 0 {
+			n++
+			must(t, os.Remove(filepath.Join(det, LockName)))
+			write(t, filepath.Join(det, LockName), "other")
+		}
+	}
+	must(t, os.Mkdir(filepath.Join(det, "d1"), 0o700))
+	if err := c.CleanupDetached(b.ID); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("got %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(det, LockName)); err != nil || string(got) != "other" {
+		t.Errorf("the replacement lock file was removed: %q %v", got, err)
+	}
+}
+
+// The final removal moves the directory out of its place, so that what is
+// checked is what is deleted, and leaves no trace of how.
+func TestCleanupLeavesNothingBehindFromItsMethod(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	write(t, filepath.Join(b.Root, "a", "b", "c"), "x")
+	must(t, c.RemovePinned(b.ID, pin, nil))
+	lk.Close()
+	must(t, c.CleanupDetached(b.ID))
+	ents, err := os.ReadDir(l.Profiles)
+	must(t, err)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".lunar-rm-") || strings.HasPrefix(e.Name(), ".detached-") {
+			t.Errorf("left %s", e.Name())
+		}
 	}
 }
 
