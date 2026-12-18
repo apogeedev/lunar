@@ -726,7 +726,18 @@ func (m *Maintenance) RetireChecked(ctx context.Context, verify func(ctx context
 			return
 		}
 		if err != nil {
-			// Still ours, since the lock is held: open it again.
+			// Still ours only if the folder is the one the lock was taken in and
+			// holds the lock's file, whatever failed: a stop that failed may have
+			// let something else take the folder's place. If either is uncertain
+			// the board stays down.
+			if _, perr := svc.Lock.Pin(s.board.Root); perr != nil {
+				c.mu.Lock()
+				s.retire, s.quiesced = false, false
+				s.state, s.err, s.svc = stateFailed, errors.Join(err, errKeepClosed, perr), nil
+				c.mu.Unlock()
+				err = errors.Join(err, errKeepClosed, perr, svc.Lock.Close())
+				return
+			}
 			again, openErr := c.factory(ctx, s.board, svc.Lock)
 			c.mu.Lock()
 			s.retire = false

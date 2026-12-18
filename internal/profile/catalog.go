@@ -243,6 +243,9 @@ type entry struct {
 	// the board is being removed so that recovery moves that directory and no
 	// other.
 	Pin *Pin `json:"pin,omitempty"`
+	// WasActive is set while a removal is pending on the board that was the
+	// selected one, so that backing the removal out selects it again.
+	WasActive bool `json:"was_active,omitempty"`
 }
 
 type manifest struct {
@@ -769,12 +772,13 @@ func (c *Catalog) remove(id string, pin *Pin, survivors func([]Board) error) err
 		}
 		last := m.LastActive
 		e.State, e.Pin = stateRemoving, pin
+		e.WasActive = m.LastActive == id
 		if m.LastActive == id {
 			m.LastActive = ""
 		}
 		// Saved in this state first, so a crash before the rename completes it.
 		if err := c.save(m); err != nil {
-			e.State, e.Pin, m.LastActive = stateReady, nil, last
+			e.State, e.Pin, e.WasActive, m.LastActive = stateReady, nil, false, last
 			return err
 		}
 		hook("saved")
@@ -791,7 +795,7 @@ func (c *Catalog) remove(id string, pin *Pin, survivors func([]Board) error) err
 			if errors.Is(err, errPinMismatch) {
 				err = fmt.Errorf("the folder of board %q is not the one that was held: %w", id, errors.Join(ErrUnsafe, err))
 			}
-			e.State, e.Pin, m.LastActive = stateReady, nil, last
+			e.State, e.Pin, e.WasActive, m.LastActive = stateReady, nil, false, last
 			if saveErr := c.save(m); saveErr != nil {
 				// The file says "removing" while the board may run on.
 				uncertain = true
@@ -1084,6 +1088,9 @@ func (c *Catalog) recover(m *manifest) error {
 		e := &m.Boards[i]
 		switch e.State {
 		case stateRemoving:
+			if c.backOut(m, e) {
+				continue
+			}
 			if err := c.detach(m, e); errors.Is(err, errPinMismatch) {
 				// What is there is not what the removal was asked for. Nothing is
 				// moved or deleted; the board is forgotten and the stranger left.
@@ -1143,6 +1150,28 @@ func (c *Catalog) recover(m *manifest) error {
 	return nil
 }
 
+// backOut cancels a removal that was asked for on a held, pinned directory and
+// was interrupted before anything moved: the directory is still in its place,
+// and the process that held it is gone, so whoever owns it now may have changed
+// it since. The board stays, and the removal is asked for again. It reports
+// whether it did.
+func (c *Catalog) backOut(m *manifest, e *entry) bool {
+	if e.Pin == nil {
+		return false
+	}
+	if fi, err := os.Lstat(c.rootOf(e.Key)); err != nil || !fi.IsDir() {
+		return false
+	}
+	if _, err := os.Lstat(filepath.Join(c.layout.Profiles, detachedPrefix+e.ID)); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if e.WasActive && m.LastActive == "" {
+		m.LastActive = e.ID
+	}
+	e.State, e.Pin, e.WasActive = stateReady, nil, false
+	return true
+}
+
 // detach renames the root of e, which is being removed, and drops it. It saves
 // m, which must hold e as removing.
 func (c *Catalog) detach(m *manifest, e *entry) error {
@@ -1197,6 +1226,9 @@ func (c *Catalog) detach(m *manifest, e *entry) error {
 		if !moved {
 			switch fi, derr := os.Lstat(det); {
 			case errors.Is(derr, fs.ErrNotExist):
+				// Neither where it was nor where it would have gone: it was
+				// moved away by something else, and nothing here detached it.
+				return fmt.Errorf("the folder of board %s is gone: %w", e.ID, errPinMismatch)
 			case derr != nil:
 				return derr
 			case !fi.IsDir() || !e.Pin.matches(det):

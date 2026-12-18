@@ -248,3 +248,39 @@ func TestUnscopedNotificationOpensNothing(t *testing.T) {
 		t.Error("an unscoped notification opened a card")
 	}
 }
+
+// A stop that fails while the folder was replaced does not reopen the board on
+// the replacement: the failure path checks the folder and the lock too.
+func TestDeleteWithAStopErrorAndAReplacedFolderKeepsTheBoardDown(t *testing.T) {
+	x := threeBoards(t)
+	page := x.page(t)
+	token, _, err := x.c.ConfirmDelete(page, x.a.ID, x.a.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aside := x.a.Root + ".aside"
+	x.f.mu.Lock()
+	x.f.onStop[x.a.ID] = func() { aside, _ = replace(t, x.a) }
+	x.f.stopErr[x.a.ID] = errors.New("close stores")
+	x.f.mu.Unlock()
+	startsBefore := x.f.count(x.f.starts, x.a.ID)
+	_, err = x.c.DeleteProfile(context.Background(), page, DeleteRequest{ID: x.a.ID, Name: x.a.Name, Confirm: token})
+	if err == nil {
+		t.Fatal("deleted")
+	}
+	if !errors.Is(err, profile.ErrUnsafe) {
+		t.Errorf("error %v", err)
+	}
+	if x.f.count(x.f.starts, x.a.ID) != startsBefore {
+		t.Error("the board was opened again on a folder that is not its own")
+	}
+	if st := status(t, x.c, x.a.ID); st.State == "running" {
+		t.Errorf("a board with a stranger's folder runs: %+v", st)
+	}
+	if data, err := os.ReadFile(filepath.Join(x.a.Root, "stranger")); err != nil || string(data) != "not yours" {
+		t.Errorf("the replacement was touched: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(aside, "marker")); err != nil || string(data) != "Alpha" {
+		t.Errorf("the real folder was touched: %q %v", data, err)
+	}
+}

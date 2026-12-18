@@ -1550,7 +1550,7 @@ func TestRecoveryOfAPinnedRemovalLeavesAStrangerAlone(t *testing.T) {
 	write(t, filepath.Join(b.Root, "stranger"), "x")
 
 	c2 := open(t, l)
-	if _, err := c2.Get(b.ID); !errors.Is(err, ErrNotFound) {
+	if _, err := c2.Get(b.ID); err != nil {
 		t.Errorf("the board: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(b.Root, "stranger")); err != nil {
@@ -1569,14 +1569,14 @@ func TestRemoveFailuresAfterTheRenameAreUncertain(t *testing.T) {
 		t.Skip("root ignores permissions")
 	}
 	for name, tc := range map[string]struct {
-		stage   string
-		fail    func(l Layout) func()
-		removed bool // the board is gone once storage works again
+		stage string
+		fail  func(l Layout) func()
+		kept  bool // the removal was backed out: the board is still there
 	}{
 		"final save fails after the rename": {"detached", func(l Layout) func() {
 			os.Chmod(l.Dir, 0o500)
 			return func() { os.Chmod(l.Dir, 0o700) }
-		}, true},
+		}, false},
 		"rename and rollback fail": {"saved", func(l Layout) func() {
 			os.Chmod(l.Dir, 0o500)
 			os.Chmod(l.Profiles, 0o500)
@@ -1605,6 +1605,16 @@ func TestRemoveFailuresAfterTheRenameAreUncertain(t *testing.T) {
 			restore()
 			restore = nil
 			lk.Close()
+			if tc.kept {
+				// Nothing had moved: the removal is backed out, not completed.
+				if got, err := c.Get(b.ID); err != nil || got.Status != StatusReady {
+					t.Fatalf("after recovery: %v %v", got, err)
+				}
+				if _, err := os.Stat(b.Root); err != nil {
+					t.Errorf("root: %v", err)
+				}
+				return
+			}
 			// The next operation finishes what was begun: one answer, whichever it was.
 			if _, err := c.Get(b.ID); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("after recovery: %v", err)
@@ -1716,4 +1726,134 @@ func TestPinRefusesADirectoryHoldingALinkToTheLock(t *testing.T) {
 	if _, err := lk.Pin(b.Root); !errors.Is(err, ErrUnsafe) {
 		t.Fatalf("got %v", err)
 	}
+}
+
+// A removal interrupted before anything moved is backed out when the app next
+// starts: whoever owns the folder now, and whatever they wrote since, stays.
+func TestRecoveryOfAnInterruptedRemovalKeepsABoardAnotherProcessOwns(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	must(t, c.SetActive(b.ID))
+	testHook = func(stage string) {
+		if stage == "saved" {
+			panic("crash")
+		}
+	}
+	func() {
+		defer func() { recover(); testHook = nil }()
+		c.RemovePinned(b.ID, pin, nil)
+	}()
+	lk.Close()
+	cli, err := AcquireCLI(b.Root)
+	must(t, err)
+	defer cli.Close()
+	write(t, filepath.Join(b.Root, "written-after"), "x")
+
+	c2 := open(t, l)
+	got, err := c2.Get(b.ID)
+	if err != nil || got.Status != StatusReady {
+		t.Fatalf("the board: %v %v", got, err)
+	}
+	if a, err := c2.Active(); err != nil || a.ID != b.ID {
+		t.Errorf("active: %v %v", a, err)
+	}
+	if _, err := os.Stat(filepath.Join(b.Root, "written-after")); err != nil {
+		t.Error("the board was moved or removed:", err)
+	}
+	if left, _ := c2.Detached(); len(left) != 0 {
+		t.Errorf("detached %v", left)
+	}
+}
+
+// A root that is gone before the rename is not a removal that happened.
+func TestRemovePinnedWhoseRootVanishedBeforeTheRenameIsRefused(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	write(t, filepath.Join(b.Root, "marker"), "x")
+	testHook = func(stage string) {
+		if stage == "saved" {
+			must(t, os.Rename(b.Root, b.Root+".away"))
+		}
+	}
+	defer func() { testHook = nil }()
+	err := c.RemovePinned(b.ID, pin, nil)
+	testHook = nil
+	if !errors.Is(err, ErrUnsafe) || errors.Is(err, ErrRemoving) {
+		t.Fatalf("got %v", err)
+	}
+	lk.Close()
+	if left, _ := c.Detached(); len(left) != 0 {
+		t.Errorf("detached %v", left)
+	}
+	if _, err := os.Stat(filepath.Join(b.Root+".away", "marker")); err != nil {
+		t.Error("the directory was touched:", err)
+	}
+	if got, err := c.Get(b.ID); errors.Is(err, ErrNotFound) {
+		t.Errorf("the board was retired: %v %v", got, err)
+	}
+}
+
+// A directory put at the detached name just before it is unlinked is not
+// removed, at the root or below it.
+func TestCleanupKeepsAReplacementAtTheFinalUnlink(t *testing.T) {
+	for _, nested := range []bool{false, true} {
+		l := fixture(t)
+		c := open(t, l)
+		b, lk, pin := pinned(t, c, "Alpha")
+		write(t, filepath.Join(b.Root, "sub", "mine"), "x")
+		det := filepath.Join(l.Profiles, ".detached-"+b.ID)
+		must(t, c.RemovePinned(b.ID, pin, nil))
+		lk.Close()
+		target := filepath.Base(det)
+		if nested {
+			target = "sub"
+		}
+		done := false
+		removeHook = func(name string) {
+			if name != target || done {
+				return
+			}
+			done = true
+			dir := det
+			if nested {
+				dir = filepath.Join(det, "sub")
+			}
+			must(t, os.Rename(dir, dir+".aside"))
+			must(t, os.Mkdir(dir, 0o700))
+		}
+		err := c.CleanupDetached(b.ID)
+		removeHook = nil
+		if !errors.Is(err, ErrUnsafe) {
+			t.Fatalf("nested=%v: got %v", nested, err)
+		}
+		var dir string
+		if nested {
+			dir = filepath.Join(det, "sub")
+		} else {
+			dir = det
+		}
+		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+			t.Errorf("nested=%v: the replacement was removed: %v", nested, err)
+		}
+		if left, _ := c.Detached(); len(left) != 1 {
+			t.Errorf("nested=%v: detached %v", nested, left)
+		}
+	}
+}
+
+// A removed folder that is in use is kept and reported.
+func TestCleanupKeepsADetachedDirectoryThatIsInUse(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	write(t, filepath.Join(b.Root, "mine"), "x")
+	must(t, c.RemovePinned(b.ID, pin, nil))
+	// The desktop lock is still held: its folder is in use.
+	if err := c.CleanupDetached(b.ID); !errors.Is(err, ErrInUse) {
+		t.Fatalf("got %v", err)
+	}
+	lk.Close()
+	must(t, c.CleanupDetached(b.ID))
 }

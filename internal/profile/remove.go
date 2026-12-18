@@ -60,7 +60,45 @@ func (c *Catalog) removeDetachedDir(id string, want FileID) error {
 	if want == (FileID{}) {
 		return fmt.Errorf("the identity of detached directory %q was not recorded, so it is kept: %w", name, ErrUnsafe)
 	}
+	// Nobody may be using what is about to go: a lock on it that is held is
+	// kept, and reported.
+	held, err := lockDetached(parent, name)
+	if err != nil {
+		return err
+	}
+	if held >= 0 {
+		defer unix.Close(held)
+	}
 	return removeEntry(parent, name, &want)
+}
+
+// lockDetached takes the profile lock inside the detached directory name of
+// parent, without following links, and returns its descriptor, or -1 if there
+// is no lock file. A lock held by another process is ErrInUse.
+func lockDetached(parent int, name string) (int, error) {
+	dir, err := unix.Openat(parent, name, openDir, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return -1, nil
+		}
+		return -1, &os.PathError{Op: "open", Path: name, Err: err}
+	}
+	defer unix.Close(dir)
+	fd, err := unix.Openat(dir, LockName, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return -1, nil
+		}
+		return -1, &os.PathError{Op: "open", Path: filepath.Join(name, LockName), Err: err}
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		unix.Close(fd)
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return -1, fmt.Errorf("the removed folder %q is in use, so it is kept: %w", name, ErrInUse)
+		}
+		return -1, &os.PathError{Op: "lock", Path: name, Err: err}
+	}
+	return fd, nil
 }
 
 func openDirectory(path string) (int, error) {
@@ -93,6 +131,28 @@ func removeEntry(parent int, name string, want *FileID) error {
 	}
 	if err := removeInside(parent, name, &st, uint64(st.Dev)); err != nil {
 		return err
+	}
+	return unlinkDir(parent, name, &st)
+}
+
+// removeHook, if set by a test, is called just before a directory is unlinked.
+var removeHook func(name string)
+
+// unlinkDir removes the emptied directory name of parent, if it is still the
+// one that was emptied (st): one that replaced it is left, and reported.
+func unlinkDir(parent int, name string, st *unix.Stat_t) error {
+	if removeHook != nil {
+		removeHook(name)
+	}
+	var now unix.Stat_t
+	if err := unix.Fstatat(parent, name, &now, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return &os.PathError{Op: "stat", Path: name, Err: err}
+	}
+	if now.Dev != st.Dev || now.Ino != st.Ino || now.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("%q was replaced while it was removed: %w", name, ErrUnsafe)
 	}
 	if err := unix.Unlinkat(parent, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
 		return &os.PathError{Op: "remove", Path: name, Err: err}
@@ -153,8 +213,8 @@ func removeInside(parent int, name string, st *unix.Stat_t, dev uint64) error {
 			errs = append(errs, err)
 			continue
 		}
-		if err := unix.Unlinkat(fd, n, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
-			errs = append(errs, &os.PathError{Op: "remove", Path: n, Err: err})
+		if err := unlinkDir(fd, n, &cs); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
