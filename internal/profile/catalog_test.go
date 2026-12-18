@@ -650,15 +650,16 @@ func TestMissingRootIsReportedNotRecreated(t *testing.T) {
 
 func TestCorruptCatalogFailsSafely(t *testing.T) {
 	cases := map[string]string{
-		"garbage":       "not json",
-		"empty":         "",
-		"version":       `{"version":2,"next_seq":1,"boards":[]}`,
-		"unknown field": `{"version":1,"next_seq":1,"boards":[],"x":1}`,
-		"trailing":      `{"version":1,"next_seq":1,"boards":[]} {}`,
-		"bad key":       `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"../x","name":"A","seq":1,"state":"ready"}]}`,
-		"foreign key":   `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"` + strings.Repeat("b", 32) + `","name":"A","seq":1,"state":"ready"}]}`,
-		"no board left": `{"version":1,"next_seq":2,"boards":[]}`,
-		"bad name":      `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"default","name":" A","seq":1,"state":"ready"}]}`,
+		"garbage":             "not json",
+		"empty":               "",
+		"version":             `{"version":2,"next_seq":1,"boards":[]}`,
+		"unknown field":       `{"version":1,"next_seq":1,"boards":[],"x":1}`,
+		"trailing":            `{"version":1,"next_seq":1,"boards":[]} {}`,
+		"bad key":             `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"../x","name":"A","seq":1,"state":"ready"}]}`,
+		"foreign key":         `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"` + strings.Repeat("b", 32) + `","name":"A","seq":1,"state":"ready"}]}`,
+		"no board left":       `{"version":1,"next_seq":2,"boards":[]}`,
+		"staging last active": `{"version":1,"next_seq":3,"last_active":"` + strings.Repeat("c", 32) + `","boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"default","name":"Default","seq":1,"state":"ready"},{"id":"` + strings.Repeat("c", 32) + `","key":"` + strings.Repeat("c", 32) + `","name":"X","seq":2,"state":"staging"}]}`,
+		"bad name":            `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"default","name":" A","seq":1,"state":"ready"}]}`,
 	}
 	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1023,4 +1024,13 @@ func TestRecoveryDiscardsDeadReservationWithoutTouchingLiveOne(t *testing.T) {
 		t.Fatalf("locks = %v", locks)
 	}
 	must(t, r2.Abort())
+}
+
+func TestDropClearsLastActive(t *testing.T) {
+	id := strings.Repeat("c", 32)
+	m := &manifest{LastActive: id, Boards: []entry{{ID: id, Key: id, Name: "X", Seq: 1, State: stateStaging}}}
+	drop(m, id)
+	if m.LastActive != "" {
+		t.Fatalf("last active = %q", m.LastActive)
+	}
 }

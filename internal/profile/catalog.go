@@ -801,8 +801,8 @@ func decode(data []byte) (*manifest, error) {
 			return nil, fmt.Errorf("bad retired entry %q", r)
 		}
 	}
-	if m.LastActive != "" && !ids[m.LastActive] {
-		return nil, fmt.Errorf("last active board %q is not in the catalog", m.LastActive)
+	if m.LastActive != "" && find(&m, m.LastActive, stateReady) == nil {
+		return nil, fmt.Errorf("last active board %q is not a ready board in the catalog", m.LastActive)
 	}
 	return &m, nil
 }
@@ -893,6 +893,9 @@ func (c *Catalog) detach(m *manifest, e *entry) error {
 // ---- helpers ----
 
 func drop(m *manifest, id string) {
+	if m.LastActive == id {
+		m.LastActive = ""
+	}
 	for i, e := range m.Boards {
 		if e.ID == id {
 			m.Retired = appendNew(m.Retired, e.ID)
