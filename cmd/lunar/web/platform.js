@@ -3,6 +3,10 @@
 // exports the same names.
 export const host = "browser";
 
+// The capability this page was served with, for the X-Lunar-Binding header of
+// every request. A browser has none: its server serves one board.
+export const binding = null;
+
 // Registers what a menu command of the app does. A browser has no such menu.
 export function onCommand(name, run) {}
 

@@ -71,7 +71,7 @@ func runDesktop() error {
 	boards = newCoordinator(coordinatorOptions{Catalog: catalog, Factory: appFactory(func(b profile.Board) applicationOptions {
 		return applicationOptions{
 			Web: desktopWeb{web}, Picker: picker, Opener: system,
-			Mac: &macApp{Name: name, OpenURL: host.OpenURL,
+			Mac: &macApp{Name: name, OpenURL: host.OpenURL, Profiles: boards,
 				// Each board has its own adapter. Until notifications say which
 				// board they are about, only the one in view notifies, as before.
 				Notifier: inViewNotifier{host.Notifier(), boards, b.ID}}}

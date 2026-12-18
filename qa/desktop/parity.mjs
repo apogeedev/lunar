@@ -281,13 +281,13 @@ async function chooser(desktop, app) {
   step("The folder panel: cancel, and one panel at a time");
   const folders = async () => (await app.request("GET", "/api/settings")).body.folders?.length ?? 0;
   const before = await folders();
-  await app.evaluate(() => { window.qaPick = fetch("/api/folders/pick", { method: "POST" }).then((r) => r.status); });
+  await app.evaluate(() => { window.qaPick = fetch("/api/folders/pick", { method: "POST", headers: { "X-Lunar-Binding": document.querySelector('meta[name="lunar-binding"]').content } }).then((r) => r.status); });
   check("Add folder opens one panel on the window", await until(async () => (await app.panels()) === 1, 10000));
   const second = await app.request("POST", "/api/folders/pick");
   check("a second request is refused while it is open", second.status === 409 && second.body.error === "picker_busy" && (await app.panels()) === 1, JSON.stringify(second));
   await app.cancelFolder();
   check("Cancel closes it and adds nothing", (await app.evaluate(() => window.qaPick)) === 204 && (await app.panels()) === 0 && (await folders()) === before);
-  await app.evaluate(() => { window.qaPick = fetch("/api/folders/pick", { method: "POST" }).then((r) => r.json()); });
+  await app.evaluate(() => { window.qaPick = fetch("/api/folders/pick", { method: "POST", headers: { "X-Lunar-Binding": document.querySelector('meta[name="lunar-binding"]').content } }).then((r) => r.json()); });
   await app.chooseFolder(desktop.folder);
   const added = await app.evaluate(() => window.qaPick);
   check("a folder chosen in it is registered", added.path === desktop.folder && (await folders()) === before + 1, desktop.sanitized(JSON.stringify(added)));

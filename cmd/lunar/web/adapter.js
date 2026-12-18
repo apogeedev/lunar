@@ -2,18 +2,29 @@
 //   { columns: [{ key, name, count }], lanes: [{ slug, name, cells }], cardCount }
 // where cells has one { column, count, cards: [{ id, title }] } per column and
 // the first lane, with an empty slug, is Unassigned.
-import { host } from "./platform.js";
+import { host, binding } from "./platform.js";
 
 // Failed requests throw an Error with the HTTP status and, as its code, the
 // server's error code, if any.
-async function request(path, options) {
-  const response = await fetch(path, options);
+//
+// In the Mac app every request carries the page's binding (platform.js), which
+// is the one place it is added: the same call makes the session, settings,
+// polling, retries and saves. A request the app refuses as stale_profile belongs
+// to a board that is no longer shown, and so does the page: it is never
+// repeated, and nothing else is sent after it.
+let retired = null; // the stale_profile error of this page, once seen
+const bindingErrors = ["stale_profile", "binding_required", "binding_invalid"];
+
+async function request(path, options = {}) {
+  if (retired) throw Object.assign(new Error(`${path}: ${retired.status}`), { status: retired.status, code: retired.code });
+  const response = await fetch(path, binding ? { ...options, headers: { ...options.headers, "X-Lunar-Binding": binding } } : options);
   if (response.ok) return response;
   const error = new Error(`${path}: ${response.status}`);
   error.status = response.status;
   const body = await response.json().catch(() => ({}));
   error.code = body.error;
   error.run = body.run; // set when the server made or found one
+  if (binding && bindingErrors.includes(error.code)) retired = error;
   throw error;
 }
 

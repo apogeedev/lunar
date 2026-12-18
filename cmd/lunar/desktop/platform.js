@@ -1,6 +1,13 @@
 // The Mac app's version of cmd/lunar/web/platform.js.
 export const host = "mac";
 
+// What this page is bound to: the board and activation generation it was served
+// for, as a capability the app signed. It is read once, here, from the page's
+// own head, and sent as X-Lunar-Binding with every request (adapter.js), so a
+// switch of board cannot move a page's pending requests, timers or retries to
+// another board. It is not a path and holds nothing to choose a directory by.
+export const binding = globalThis.document?.querySelector('meta[name="lunar-binding"]')?.content || null;
+
 const commands = {};
 const saves = new Set();
 // The last "open" that came before the page could take it.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"html"
@@ -74,6 +75,10 @@ var (
 	ErrQuiesced = errors.New("the board is in maintenance")
 	// ErrClosing means the app is quitting.
 	ErrClosing = errors.New("the app is quitting")
+	// ErrStaleProfile means a page or a caller refers to a board that is not the
+	// one shown any more, or was shown in an earlier generation.
+	ErrStaleProfile  = errors.New("the page belongs to a board that is no longer shown")
+	errFolderMissing = errors.New("the folder of the board is missing")
 	// ErrUnknownBoard means no board of the catalog has this ID.
 	ErrUnknownBoard = errors.New("no such board")
 )
@@ -126,6 +131,10 @@ type coordinator struct {
 	slots   map[string]*slot
 	order   []string // by creation
 	active  string   // the selection, which may not run
+	shown   string   // the board the window showed at the last look, see viewLocked
+	gen     uint64   // activation generation: counts the changes of the board shown
+	secret  [32]byte // signs the bindings of pages
+	cmds    map[string]ProfileCommand
 	closing bool
 	ops     sync.WaitGroup // maintenance in progress
 
@@ -154,6 +163,9 @@ func newCoordinator(opts coordinatorOptions) *coordinator {
 		c.grace = 2 * time.Second
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
+	if _, err := rand.Read(c.secret[:]); err != nil {
+		panic(err)
+	}
 	return c
 }
 
@@ -249,7 +261,7 @@ func (c *coordinator) open(ctx context.Context, id string, b profile.Board) (*bo
 	switch b.Status {
 	case profile.StatusReady:
 	case profile.StatusMissing:
-		return nil, fmt.Errorf("the folder of the board is missing, and Lunar does not recreate it: %w", profile.ErrUnsafe)
+		return nil, fmt.Errorf("%w, and Lunar does not recreate it: %w", errFolderMissing, profile.ErrUnsafe)
 	default:
 		return nil, fmt.Errorf("the folder of the board is not safe to open: %w", profile.ErrUnsafe)
 	}
@@ -355,31 +367,67 @@ func (c *coordinator) Open(ctx context.Context, id string) error {
 func (c *coordinator) Retry(ctx context.Context, id string) error { return c.Open(ctx, id) }
 
 // Select shows the board in the window and records it as the last selection. The
-// board must be running. Nothing else changes.
+// board must be running. Nothing else changes, but the activation generation, if
+// the board shown is another one.
 func (c *coordinator) Select(id string) error {
+	_, err := c.activate(id, 0, false)
+	return err
+}
+
+// Activate is Select for a caller that decided on the board shown at generation
+// from, the one of the page it serves: it fails with ErrStaleProfile, and
+// changes nothing, if the board shown has changed since. It returns the
+// generation of the board shown afterwards, which is from + 1 if the board
+// changed, and from if id was shown already. Pages of the earlier generation are
+// refused from then on, even if their board is shown again.
+func (c *coordinator) Activate(id string, from uint64) (uint64, error) {
+	return c.activate(id, from, true)
+}
+
+func (c *coordinator) activate(id string, from uint64, check bool) (uint64, error) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	c.mu.Lock()
 	s := c.slots[id]
+	c.viewLocked()
 	switch {
 	case c.closing:
 		c.mu.Unlock()
-		return ErrClosing
+		return 0, ErrClosing
+	case check && from != c.gen:
+		c.mu.Unlock()
+		return 0, ErrStaleProfile
 	case s == nil:
 		c.mu.Unlock()
-		return fmt.Errorf("board %q: %w", id, ErrUnknownBoard)
+		return 0, fmt.Errorf("board %q: %w", id, ErrUnknownBoard)
 	case s.state != stateRunning:
 		c.mu.Unlock()
-		return fmt.Errorf("board %q: %w", s.board.Name, ErrNotRunning)
+		return 0, fmt.Errorf("board %q: %w", s.board.Name, ErrNotRunning)
 	}
 	c.mu.Unlock()
 	if err := c.cat.SetActive(id); err != nil {
-		return err
+		return 0, err
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.active = id
-	c.mu.Unlock()
-	return nil
+	c.viewLocked()
+	return c.gen, nil
+}
+
+// viewLocked is currentLocked, and counts a change of the board shown, which is
+// what starts a new generation. Every look at the board shown goes through it.
+func (c *coordinator) viewLocked() *slot {
+	s := c.currentLocked()
+	id := ""
+	if s != nil {
+		id = s.board.ID
+	}
+	if id != c.shown {
+		c.shown = id
+		c.gen++
+	}
+	return s
 }
 
 func (c *coordinator) isClosing() bool {
@@ -669,25 +717,6 @@ func (c *coordinator) NotificationTarget(ctx context.Context, card, run string) 
 	}
 	defer l.Release()
 	return l.Service.Target(ctx, card, run)
-}
-
-// ServeHTTP serves the request from the board the window shows, under a lease. If
-// no board runs, or it is in maintenance, it answers 503 with what is wrong.
-func (c *coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	c.mu.Lock()
-	s := c.currentLocked()
-	var l *Lease
-	var err error
-	if s != nil {
-		l, err = c.leaseLocked(s)
-	}
-	c.mu.Unlock()
-	if l == nil {
-		c.unavailable(w, err)
-		return
-	}
-	defer l.Release()
-	l.Service.Handler.ServeHTTP(w, r)
 }
 
 // unavailable shows why there is no board to show.

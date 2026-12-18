@@ -43,6 +43,8 @@ type macApp struct {
 	// Notifier shows the system's notifications about the live runs, in place of
 	// the page's. Nil leaves them unsupported.
 	Notifier notify.Notifier
+	// Profiles serves the profiles API of the page (profiles_api.go).
+	Profiles profilesService
 }
 
 // applicationOptions are what a host may replace. The zero value is the CLI's.

@@ -478,10 +478,13 @@ class App {
 
   text(selector) { return this.evaluate((s) => document.querySelector(s)?.textContent ?? null, selector); }
 
-  // A request from the page itself: { status, body }.
+  // A request from the page itself: { status, body }. It carries the page's
+  // binding (the meta lunar-binding of its head, see docs/MACOS_APP.md), unless
+  // `headers` sets X-Lunar-Binding, which a test of a missing or forged one does.
   request(method, path, { body, headers } = {}) {
     return this.evaluate(async (r) => {
-      const response = await fetch(r.path, { method: r.method, headers: r.headers ?? {}, body: r.body === undefined ? undefined : JSON.stringify(r.body) });
+      const binding = document.querySelector('meta[name="lunar-binding"]')?.content;
+      const response = await fetch(r.path, { method: r.method, headers: { ...(binding ? { "X-Lunar-Binding": binding } : {}), ...r.headers }, body: r.body === undefined ? undefined : JSON.stringify(r.body) });
       const text = await response.text();
       let parsed = text;
       try { parsed = JSON.parse(text); } catch { /* not JSON */ }

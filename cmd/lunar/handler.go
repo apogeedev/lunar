@@ -16,6 +16,7 @@ import (
 	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/onboarding"
+	"github.com/apogeedev/lunar/internal/profile"
 	"github.com/apogeedev/lunar/internal/runs"
 	"github.com/apogeedev/lunar/internal/runtimes"
 )
@@ -76,6 +77,7 @@ func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) r
 	registerSettings(mux, store, picker)
 	registerFiles(mux, app, store, agents, opener)
 	registerDesktopState(mux, app, state, mac)
+	registerProfiles(mux, app, mac)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Name string `json:"name"`
@@ -229,6 +231,22 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusRequestEntityTooLarge, "too_large"
 	case errors.Is(err, desktopstate.ErrStale):
 		status, code = http.StatusConflict, "stale"
+	case errors.Is(err, ErrStaleProfile):
+		status, code = http.StatusConflict, "stale_profile"
+	case errors.Is(err, profile.ErrInvalidName):
+		status, code = http.StatusBadRequest, "invalid_name"
+	case errors.Is(err, profile.ErrDuplicate):
+		status, code = http.StatusConflict, "name_exists"
+	case errors.Is(err, profile.ErrLastBoard):
+		status, code = http.StatusConflict, "last_board"
+	case errors.Is(err, ErrUnknownBoard), errors.Is(err, profile.ErrNotFound):
+		status, code = http.StatusNotFound, "profile_not_found"
+	case errors.Is(err, ErrNotRunning):
+		status, code = http.StatusConflict, "profile_unavailable"
+	case errors.Is(err, ErrQuiesced):
+		status, code = http.StatusServiceUnavailable, "maintenance"
+	case errors.Is(err, ErrClosing):
+		status, code = http.StatusServiceUnavailable, "shutting_down"
 	case errors.Is(err, board.ErrCardNotFound):
 		status, code = http.StatusNotFound, "card_not_found"
 	case errors.Is(err, board.ErrProjectNotFound):

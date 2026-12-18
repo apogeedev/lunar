@@ -105,6 +105,73 @@ The pieces, all in `cmd/lunar`:
   serialized per runtime process-wide. Sign-in flows belong to a board, but the
   CLIs' accounts are the person's, so a flow on one board is a flow on the account.
 
+## Page bindings and the profiles API
+
+The window shows one board, and the board shown can change while a page has
+requests, timers or a session renewal pending. So the app binds every page to
+the board it was served for (`cmd/lunar/binding.go`):
+
+- When the coordinator serves `index.html` it adds `<meta name="lunar-binding"
+  content="...">`. The content is a capability signed with a secret of the
+  process: the board ID and the **activation generation**, which counts the
+  changes of the board shown (A, B, A is three generations). It holds no path,
+  and no request can choose a directory. `desktop/platform.js` reads it once and
+  exports it; the browser's `platform.js` exports `null`, and a browser sends
+  nothing, so the command line is unchanged.
+- `request()` in `adapter.js` is the one place that sends it, as
+  `X-Lunar-Binding`, on every call: session, settings, polling, retries, state
+  saves, and every unguarded project and card write. Direct `fetch` calls, such
+  as the QA driver's, must send it too: read the meta of the page they work in.
+  `qa/desktop/harness.mjs` `request()` does, unless the test sets the header.
+- The coordinator checks it before any handler. It leases the bound board, not
+  "the board shown", so an accepted request ends on its own board, and its
+  answer goes to its own page, whatever is switched meanwhile.
+
+| Request | Answer |
+| --- | --- |
+| `/api/*` or any write, no header | 403 `binding_required` |
+| not signed by this process (forged, or from before a restart) | 403 `binding_invalid` |
+| board or generation is not the one shown now | 409 `stale_profile` |
+| board in maintenance / app quitting | 503 `maintenance` / `shutting_down` |
+
+`stale_profile` is not `no_session`: the page renews its session token only on
+`no_session`, so a mutation refused for a stale session is never replayed against
+another board, and a renewal that straddles a switch fails the same way. A page
+that gets any of the first three codes stops sending anything (it is dead; the
+switch flow reloads the window), so its timers cannot reach the new board. The
+page of the first A is refused after A, B, A, though A is shown again.
+
+Static files (`GET`/`HEAD` outside `/api/`) need no binding.
+
+**Profiles API** (Mac app only; a browser answers 404 for `GET` and 405 for
+`POST`). It needs `X-Lunar-Binding` and `X-Lunar-Session`, and lists no path.
+
+- `GET /api/desktop/profiles` → 200 `{active, generation, profiles:[{id, name,
+  active, available, reason}]}`. `reason` is empty when the board runs, else
+  `opening`, `busy`, `missing`, `damaged`, `unsafe`, `failed`, `maintenance` or
+  `quitting`.
+- `POST /api/desktop/profiles {"name"}` → 201 with the same fields for the new
+  board, empty and started, and not activated. 400 `invalid` (not JSON, no name)
+  or `invalid_name`; 409 `name_exists` (also the answer to a repeat, so no second
+  board); 503 `shutting_down`. If the board was created but did not start, it is
+  201 with `available:false` and the reason; the board is in the list.
+- `POST /api/desktop/profiles/commands/{switch|delete|import|export}` is the
+  extension point: 404 `not_found` until the host calls
+  `coordinator.Command(name, fn)`. `fn(ctx, ProfileCall)` gets the page's
+  `Binding`, the request's `Lease` (use `Lease.Quiesce` for maintenance on its
+  own board) and the body. A switch is `coordinator.Activate(id,
+  call.Binding.Generation)`: it fails with `ErrStaleProfile` (409
+  `stale_profile`), changing nothing, if the page is not of the generation
+  shown, and returns the new generation. `Select(id)` is the unchecked form.
+
+**QA implications.** A test that calls the API itself needs the page's binding
+(meta `lunar-binding`) and, for `/api/desktop/*`, a session token from
+`/api/session`. After a switch, read the binding again from the new page: the old
+one answers 409 for good. Forged and missing bindings are 403 before the handler
+runs, so nothing of the board changes. The Go tests with two boards and the same
+card IDs are in `cmd/lunar/binding_test.go`; the page side is
+`qa/settings/binding.test.mjs`.
+
 ## What is in the app
 
 - `Contents/MacOS/Lunar`, with the web page embedded, except in `dev`. It uses only libraries that

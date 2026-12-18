@@ -200,13 +200,14 @@ func TestCoordinatorRunsEveryBoardWithItsOwnLoops(t *testing.T) {
 		}
 		if rec := httptest.NewRecorder(); true {
 			req := httptest.NewRequest("POST", "http://127.0.0.1/api/projects", strings.NewReader(`{"name":"`+b.Name+` project"}`))
+			req.Header.Set(bindingHeader, shownToken(t, c))
 			c.ServeHTTP(rec, req)
 			if rec.Code != http.StatusCreated {
 				t.Fatalf("create in %s: %d %s", b.Name, rec.Code, rec.Body)
 			}
 		}
 	}
-	if rec := get(c, "/api/board"); !strings.Contains(rec.Body.String(), "second-project") || strings.Contains(rec.Body.String(), "default-project") {
+	if rec := call(c, "GET", "/api/board", shownToken(t, c), ""); !strings.Contains(rec.Body.String(), "second-project") || strings.Contains(rec.Body.String(), "default-project") {
 		t.Errorf("the window shows another board: %s", rec.Body)
 	}
 

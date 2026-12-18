@@ -11,4 +11,5 @@
 
 # Build output
 /bin/
+/lunar
 /qa/smoke/node_modules/
