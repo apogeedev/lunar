@@ -80,6 +80,9 @@ export class Desktop {
     // Short, as the path of a socket is limited, and without spaces.
     this.link = realpathSync(mkdtempSync("/tmp/lunar-desktop-"));
     this.data = join(this.work, "data");
+    // The app keeps its board catalog beside the root, never inside it; both are
+    // under this.work, which the cleanup removes whole.
+    this.catalog = `${this.data}.catalog`;
     this.home = join(this.work, "home");
     this.folder = join(this.work, "my repo");
     this.bundle = join(this.work, "Lunar QA.app");
@@ -478,17 +481,23 @@ class App {
 
   text(selector) { return this.evaluate((s) => document.querySelector(s)?.textContent ?? null, selector); }
 
+  // The binding of the page now shown (the meta lunar-binding of its head), or null.
+  binding() { return this.evaluate(() => document.querySelector('meta[name="lunar-binding"]')?.content ?? null); }
+
   // A request from the page itself: { status, body }. It carries the page's
-  // binding (the meta lunar-binding of its head, see docs/MACOS_APP.md), unless
-  // `headers` sets X-Lunar-Binding, which a test of a missing or forged one does.
-  request(method, path, { body, headers } = {}) {
+  // binding (see docs/MACOS_APP.md) unless `binding` says otherwise: null sends
+  // none, a string sends that one, as a test of a missing, forged or stale
+  // binding needs. It never renews or retries anything: a refusal is returned
+  // as it is, so a stale request cannot be replayed on another board.
+  request(method, path, { body, headers, binding } = {}) {
     return this.evaluate(async (r) => {
-      const binding = document.querySelector('meta[name="lunar-binding"]')?.content;
-      const response = await fetch(r.path, { method: r.method, headers: { ...(binding ? { "X-Lunar-Binding": binding } : {}), ...r.headers }, body: r.body === undefined ? undefined : JSON.stringify(r.body) });
+      const own = document.querySelector('meta[name="lunar-binding"]')?.content;
+      const sent = r.binding === undefined ? own : r.binding;
+      const response = await fetch(r.path, { method: r.method, headers: { ...(sent ? { "X-Lunar-Binding": sent } : {}), ...r.headers }, body: r.body === undefined ? undefined : JSON.stringify(r.body) });
       const text = await response.text();
       let parsed = text;
       try { parsed = JSON.parse(text); } catch { /* not JSON */ }
       return { status: response.status, body: parsed };
-    }, { method, path, body, headers }, 30);
+    }, { method, path, body, headers, binding }, 30);
   }
 }

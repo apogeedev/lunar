@@ -1,7 +1,7 @@
 // Checks the packaged Mac app in its own window. See README.md.
 //   node qa/desktop/run.mjs [--fail=agent|page]
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { userInfo } from "node:os";
 import { join } from "node:path";
@@ -77,6 +77,7 @@ async function journey(desktop) {
   const user = userInfo().homedir;
   const files = openFiles(app.pid);
   check("its board is open in the run's directory", files.some((path) => path.startsWith(`${desktop.data}/`)));
+  check("its board catalog is the run's, beside the root", existsSync(desktop.catalog) && !files.some((path) => path.startsWith(`${user}/Library/Application Support/Lunar`)), "the catalog is missing, or a file of the user's own Lunar is open");
   // Wherever a user's board is.
   const foreign = files.filter((path) => path.startsWith(`${user}/`));
   check("and nothing in the user's home", foreign.length === 0, desktop.sanitized(foreign.join()));
@@ -151,6 +152,24 @@ async function journey(desktop) {
   const wrong = await runs({ "X-Lunar-Session": "0".repeat(token.length) });
   check("runs need the page's session token", without.status === 403 && without.body.error === "no_session" && wrong.status === 403);
   check("and are given with it", (await runs({ "X-Lunar-Session": token })).status === 200);
+
+  step("Profile binding");
+  const binding = await app.binding();
+  check("the page carries a binding", typeof binding === "string" && binding.length > 20);
+  const code = (r) => `${r.status} ${r.body?.error}`;
+  const session = { "X-Lunar-Session": token };
+  const unbound = await app.request("GET", "/api/board", { binding: null });
+  check("a read without it is refused", code(unbound) === "403 binding_required", code(unbound));
+  const unboundWrite = await app.request("PUT", "/api/settings/permission-mode", { body: { mode: "default" }, binding: null });
+  check("so is a write, though unguarded", code(unboundWrite) === "403 binding_required", code(unboundWrite));
+  const unboundGuarded = await app.request("GET", "/api/runs", { headers: session, binding: null });
+  check("a valid session token does not stand in for it", code(unboundGuarded) === "403 binding_required", code(unboundGuarded));
+  const forged = await app.request("GET", "/api/board", { binding: `${binding.slice(0, -4)}AAAA` });
+  check("an altered one is refused", code(forged) === "403 binding_invalid", code(forged));
+  const made = await app.request("GET", "/api/board", { binding: "not-a-binding" });
+  check("and a made-up one", code(made) === "403 binding_invalid", code(made));
+  check("no refusal changed the setting", (await app.request("GET", "/api/settings")).body.permissionMode !== "default");
+  check("the page's own binding is given the board", (await app.request("GET", "/api/board")).status === 200);
   // Told to, the scripted agent never accepts the prompt.
   if (fail === "agent") writeFileSync(join(desktop.data, "fixture.claude"), "blocked");
   await app.click(".card-open");
@@ -187,6 +206,7 @@ async function journey(desktop) {
   step("Restart");
   await app.evaluate(() => localStorage.setItem("qa.kept", "yes"));
   const first = app.pid;
+  const earlier = await app.binding();
   await app.quit();
   check("Quit ends the app", !alive(first));
   app = await desktop.launch();
@@ -197,6 +217,12 @@ async function journey(desktop) {
   const ended = await readRun(app);
   check("and the ended run", ended.id === runID && ended.state === "ended", JSON.stringify(ended.state));
   check("and the page's own storage", (await app.evaluate(() => localStorage.getItem("qa.kept"))) === "yes");
+  // The binding of the page before Quit is not this app's: it is refused, with no
+  // renewal, and its write changes nothing.
+  const old = await app.request("PUT", "/api/settings/permission-mode", { body: { mode: "default" }, binding: earlier });
+  check("a binding from before the restart is refused", old.status === 403 && old.body.error === "binding_invalid", code(old));
+  check("and its write was not applied", (await mode(app)) === "yolo");
+  check("this page's binding is a new one", (await app.binding()) !== earlier);
   const renewed = (await app.request("GET", "/api/session")).body.token;
   check("the session token is new, and the old one refused", renewed !== token && (await app.request("GET", "/api/runs", { headers: { "X-Lunar-Session": token } })).status === 403);
   silent(app.pid, "after a restart");

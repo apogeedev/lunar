@@ -43,6 +43,10 @@ only if all passed.
 - Overview renders at `wails://localhost/`, with the version and commit built
 - A project and a card, made with the page's own controls, read back
 - PUT (the permission mode) and DELETE (archiving a project), and refusals of both
+- The profile binding: a request without it, with an altered or made-up one, or
+  with that of a page from before a restart is refused (403 `binding_required` or
+  `binding_invalid`) and changes nothing, a session token does not stand in for it,
+  and the page's own is accepted
 - The session token: refused without it, and a conversation started and ended
   through the page. The agent is the app's own executable in its other role, in a
   pane of the run's own tmux server, and gets the prompt unchanged.
@@ -188,6 +192,26 @@ script reaches macOS and no address leaves the app. "Add folder…" opens the ap
 answers with the run's folder. `harness.mjs` has all of this, for further scripts
 to use.
 
+## Requests from a script: the binding
+
+Every request the page makes carries `X-Lunar-Binding`, and the app refuses a
+`/api/*` call or write without it ([docs/MACOS_APP.md](../../docs/MACOS_APP.md#page-bindings-and-the-profiles-api)).
+So a check's request goes through the harness, never a bare `fetch`:
+
+- `app.request(method, path, { body, headers })` sends the binding of the page now
+  shown (the `lunar-binding` meta of its head, `app.binding()`). It never renews a
+  session or retries: a refusal comes back as it is, so nothing is replayed on
+  another board.
+- `{ binding: null }` sends none, `{ binding: "<text>" }` sends that one. Use them
+  for the refusal probes, next to a request with the page's own binding that
+  succeeds, so a probe cannot pass for another reason.
+- A script that must call `fetch` inside `app.evaluate` reads the meta itself, as
+  `parity.mjs` does for `/api/folders/pick`.
+- A genuinely stale binding (409 `stale_profile`, after a board switch or A, B, A)
+  needs the switch, which this harness does not do; the switching journey owns it.
+  Here "stale" is the binding of a page from before a restart (403
+  `binding_invalid`, the signing secret being the process's).
+
 ## Failures and cleanup
 
 Every wait has a limit, and each journey one of 8 minutes, `parity.mjs` 10. A failure prints
@@ -199,6 +223,15 @@ this. Both must exit 1, with the cleanup passing:
 node qa/desktop/run.mjs --fail=agent   # the scripted agent never takes the prompt
 node qa/desktop/run.mjs --fail=page    # a script in the page never ends
 ```
+
+Everything a run makes is under two directories of its own, `$TMPDIR/lunar desktop-*`
+(the app, home, fake tools, the data root `data`, the board catalog `data.catalog`
+beside it, the root of the second app and its `.catalog`, the CLI's second root,
+WebKit's storage in `data/webkit`) and `/tmp/lunar-desktop-*` (driver socket, build
+overlays), plus the run's tmux server. All are removed on success, on a limit and
+on a signal; "and no file" and "no process of the run is left" in each run's
+Cleanup prove it. The CLI lock and second-instance checks of `agent.mjs` are
+unchanged.
 
 The cleanup also runs after Ctrl-C, SIGTERM and SIGHUP. It touches only processes
 that carry the run's unique directory name, the tmux server at the run's own socket,
