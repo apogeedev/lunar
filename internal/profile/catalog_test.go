@@ -898,3 +898,106 @@ func TestSurvivingPreviousCatalogBlocksBootstrap(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestSwappedFinalRootIsNeitherPublishedNorDeleted(t *testing.T) {
+	for _, abort := range []bool{false, true} {
+		l := fixture(t)
+		c := open(t, l)
+		r, err := c.Reserve("Imported")
+		must(t, err)
+		write(t, filepath.Join(r.Dir(), "board.db"), "imported")
+		unblock := blockPrev(t, l)
+		if _, err := r.Publish(); err == nil {
+			t.Fatal("publish succeeded")
+		}
+		unblock()
+		final := filepath.Join(l.Profiles, r.ID())
+		moved := final + ".aside"
+		must(t, os.Rename(final, moved))
+		write(t, filepath.Join(final, "sentinel"), "other")
+		if abort {
+			err = r.Abort()
+		} else {
+			_, err = r.Publish()
+		}
+		if !errors.Is(err, ErrUnsafe) {
+			t.Fatalf("abort=%v err = %v", abort, err)
+		}
+		for _, p := range []string{filepath.Join(final, "sentinel"), filepath.Join(moved, "board.db")} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("abort=%v: %v", abort, err)
+			}
+		}
+		if got := names(t, c); len(got) != 1 {
+			t.Fatalf("replacement was listed: %v", got)
+		}
+	}
+}
+
+func TestOpenCatalogNeverBootstrapsAgain(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	kept, err := c.Create("Kept", nil)
+	must(t, err)
+	def, err := c.List()
+	must(t, err)
+	must(t, c.Remove(def[0].ID))
+	must(t, c.CleanupDetached(def[0].ID))
+	for _, f := range []string{catalogFile, prevFile, markerFile} {
+		os.Remove(filepath.Join(l.Dir, f))
+	}
+	if err := c.SetActive(kept.ID); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Lstat(l.Legacy); !os.IsNotExist(err) {
+		t.Fatalf("Default was recreated: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(l.Dir, catalogFile)); !os.IsNotExist(err) {
+		t.Fatalf("manifest was written: %v", err)
+	}
+}
+
+func TestFailedReserveLeavesNothingBehind(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	unblock := blockPrev(t, l)
+	if r, err := c.Reserve("Nope"); err == nil || r != nil {
+		t.Fatalf("reserve = %v, %v", r, err)
+	}
+	unblock()
+	for _, glob := range []string{filepath.Join(l.Profiles, ".staging-*"), filepath.Join(l.Dir, ".reserve-*")} {
+		if m, _ := filepath.Glob(glob); len(m) != 0 {
+			t.Fatalf("left behind: %v", m)
+		}
+	}
+	must(t, open(t, l).SetActive(mustList(t, c)[0].ID))
+}
+
+func mustList(t *testing.T, c *Catalog) []Board {
+	t.Helper()
+	b, err := c.List()
+	must(t, err)
+	return b
+}
+
+func TestConcurrentTerminalCallsOnOneReservation(t *testing.T) {
+	c := open(t, fixture(t))
+	r, err := c.Reserve("Once")
+	must(t, err)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if i%2 == 0 {
+				r.Abort()
+			} else {
+				r.Publish()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if n := len(mustList(t, c)); n != 1 && n != 2 {
+		t.Fatalf("boards = %d", n)
+	}
+}

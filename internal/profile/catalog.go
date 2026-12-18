@@ -221,7 +221,7 @@ func Open(layout Layout) (*Catalog, error) {
 	if err := c.check(); err != nil {
 		return nil, err
 	}
-	err := c.tx(true, func(*manifest) error { return nil })
+	err := c.run(true, true, func(*manifest) error { return nil })
 	if err != nil {
 		return nil, err
 	}
@@ -324,6 +324,11 @@ type Reservation struct {
 	id   string
 	dir  string
 	lock *os.File
+	// info identifies the staging directory, which keeps its identity when
+	// renamed. Publish and Abort only move or delete a directory that is it.
+	info os.FileInfo
+	// mu serializes Publish and Abort, and guards done and renamed.
+	mu   sync.Mutex
 	done bool
 	// renamed is set once Publish moved Dir to the final root. If recording it
 	// then failed, Publish may be retried and Abort discards the final root.
@@ -346,6 +351,7 @@ func (c *Catalog) Reserve(name string) (*Reservation, error) {
 	}
 	var r *Reservation
 	err = c.tx(true, func(m *manifest) error {
+		r = nil
 		if err := checkName(m, "", name); err != nil {
 			return err
 		}
@@ -363,12 +369,28 @@ func (c *Catalog) Reserve(name string) (*Reservation, error) {
 			os.Remove(lock.Name())
 			return fmt.Errorf("stage board: %w", err)
 		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			lock.Close()
+			os.Remove(lock.Name())
+			os.Remove(dir)
+			return fmt.Errorf("stage board: %w", err)
+		}
 		m.Boards = append(m.Boards, entry{ID: id, Key: id, Name: name, Seq: m.NextSeq, State: stateStaging})
 		m.NextSeq++
-		r = &Reservation{c: c, id: id, dir: dir, lock: lock}
+		r = &Reservation{c: c, id: id, dir: dir, lock: lock, info: info}
 		return nil
 	})
 	if err != nil {
+		if r != nil {
+			// The reservation could not be recorded: take back what was made.
+			// The directory is empty and ours, so a plain Remove suffices.
+			r.lock.Close()
+			os.Remove(r.lock.Name())
+			if r.owns(r.dir) {
+				os.Remove(r.dir)
+			}
+		}
 		return nil, err
 	}
 	return r, nil
@@ -377,6 +399,8 @@ func (c *Catalog) Reserve(name string) (*Reservation, error) {
 // Publish moves the staged directory to the final root of the board and adds
 // the board to the catalog.
 func (r *Reservation) Publish() (Board, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var b Board
 	if r.done {
 		return b, ErrNotReserved
@@ -387,15 +411,15 @@ func (r *Reservation) Publish() (Board, error) {
 			return fmt.Errorf("board %q: %w", r.id, ErrNotReserved)
 		}
 		final := filepath.Join(r.c.layout.Profiles, e.Key)
-		if _, serr := os.Lstat(r.dir); errors.Is(serr, fs.ErrNotExist) && r.renamed {
+		if r.renamed {
 			// A previous Publish moved the directory but could not record it:
 			// finish by recording it, once the final root is confirmed ours.
-			if err := requireDir(final); err != nil {
-				return err
+			if !r.owns(final) {
+				return fmt.Errorf("root %q is not the board that was staged: %w", final, ErrUnsafe)
 			}
 		} else {
-			if err := requireDir(r.dir); err != nil {
-				return err
+			if !r.owns(r.dir) {
+				return fmt.Errorf("staging directory %q was replaced: %w", r.dir, ErrUnsafe)
 			}
 			if _, err := os.Lstat(final); err == nil {
 				return fmt.Errorf("root %q already exists: %w", final, ErrCorrupt)
@@ -416,9 +440,30 @@ func (r *Reservation) Publish() (Board, error) {
 	return b, err
 }
 
+// owns reports whether path is the directory this reservation staged.
+func (r *Reservation) owns(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.IsDir() && os.SameFile(fi, r.info)
+}
+
+// discard deletes path if it is the staged directory, and leaves a different
+// directory there alone.
+func (r *Reservation) discard(path string) error {
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if !r.owns(path) {
+		return fmt.Errorf("%q is not the board that was staged, left in place: %w", path, ErrUnsafe)
+	}
+	return os.RemoveAll(path)
+}
+
 // Abort discards the reservation and its directory. It does nothing after
-// Publish or a previous Abort.
+// Publish or a previous Abort. If a directory other than the staged one is
+// found where the board was, it is left alone and Abort fails with ErrUnsafe.
 func (r *Reservation) Abort() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.done {
 		return nil
 	}
@@ -427,15 +472,14 @@ func (r *Reservation) Abort() error {
 		if e == nil {
 			return nil
 		}
-		if err := removeTree(r.dir); err != nil {
-			return err
-		}
 		if r.renamed {
 			// Publish moved the board but could not record it. It was never
 			// published, so the reservation owner discards it too.
-			if err := removeTree(filepath.Join(r.c.layout.Profiles, e.Key)); err != nil {
+			if err := r.discard(filepath.Join(r.c.layout.Profiles, e.Key)); err != nil {
 				return err
 			}
+		} else if err := r.discard(r.dir); err != nil {
+			return err
 		}
 		drop(m, e.ID)
 		return nil
@@ -576,6 +620,12 @@ func Recover(layout Layout) error {
 // it if recovery or fn changed it. A write transaction bootstraps a missing
 // catalog; a read one fails on it.
 func (c *Catalog) tx(write bool, fn func(*manifest) error) error {
+	return c.run(write, false, fn)
+}
+
+// run is tx; only Open passes boot, so an open catalog that loses its metadata
+// reports ErrCorrupt and never writes a new manifest or root.
+func (c *Catalog) run(write, boot bool, fn func(*manifest) error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.verify(); err != nil {
@@ -589,7 +639,7 @@ func (c *Catalog) tx(write bool, fn func(*manifest) error) error {
 	if err := c.verify(); err != nil {
 		return err
 	}
-	m, err := c.load(write)
+	m, err := c.load(boot)
 	if err != nil {
 		return err
 	}
@@ -640,7 +690,7 @@ func (c *Catalog) load(allowBootstrap bool) (*manifest, error) {
 		}
 	}
 	if !allowBootstrap {
-		return nil, fmt.Errorf("catalog is missing: %w", ErrNotFound)
+		return nil, fmt.Errorf("catalog metadata vanished while the catalog was open: %w", ErrCorrupt)
 	}
 	return c.bootstrap()
 }
