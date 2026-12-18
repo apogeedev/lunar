@@ -141,19 +141,27 @@ async function perform(id, { open, from } = {}) {
   // A chooser or sign-in that outlives the dialog it started from.
   if (busyReason()) throw new SwitchError("busy", `${busyReason()} is still open.`);
 
-  emit({ phase: "started", id });
+  // The fence goes up before anything is announced, so no listener, delayed read
+  // or ownership query can present a dialog once the switch has begun.
+  const flight = beginSwitch();
   const root = document.documentElement;
   const wasInert = root.inert;
   root.inert = true; // no edit while the saves run and the app decides
+  emit({ phase: "started", id });
   // The dialog the switch started from is in the top layer, which the inert root
   // does not reach.
   const fenced = from && !from.inert ? from : null;
   if (fenced) fenced.inert = true;
-  const flight = beginSwitch();
   let unhand = () => {};
   try {
+    try {
+      await saveAll();
+    } catch (error) {
+      throw new SwitchError("save_failed", error.message);
+    }
     // The notification's conversation is kept for the page the switch loads, as a
-    // precondition: if it cannot be kept, nothing changes.
+    // precondition: if it cannot be kept, nothing changes. It is kept after the
+    // saves, which may take long, so its expiry runs from the activation.
     if (open?.card) {
       try {
         unhand = openAfterSwitch(id, open.card, open.run);
@@ -161,11 +169,6 @@ async function perform(id, { open, from } = {}) {
         console.warn(error);
         throw new SwitchError("handoff_failed");
       }
-    }
-    try {
-      await saveAll();
-    } catch (error) {
-      throw new SwitchError("save_failed", error.message);
     }
     let answer;
     try {

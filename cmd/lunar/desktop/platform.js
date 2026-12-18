@@ -55,6 +55,8 @@ if (globalThis.history) {
 }
 
 const PENDING = "lunar.pending-open";
+// From the moment the switch commits to the page's first look at it: a load, not
+// a wait on the person.
 const PENDING_MS = 60000;
 
 const commands = {};
@@ -181,6 +183,20 @@ globalThis.lunarHost = {
   back: () => history.back(),
   forward: () => history.forward(),
 };
+
+// No dialog is presented once a switch has begun, whichever path asks: a delayed
+// read, an ownership query or a Settings landing that finishes meanwhile. The
+// dialog is taken out again, since its close handler would never run.
+if (globalThis.HTMLDialogElement) {
+  const showModal = HTMLDialogElement.prototype.showModal;
+  HTMLDialogElement.prototype.showModal = function (...args) {
+    if (transition) {
+      this.remove();
+      throw new DOMException("A switch of profile is under way.", "InvalidStateError");
+    }
+    return showModal.apply(this, args);
+  };
+}
 
 // Lets the app run scripts in this page, which Wails holds back until then.
 window.webkit.messageHandlers.external.postMessage("wails:runtime:ready");

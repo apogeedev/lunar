@@ -1,6 +1,6 @@
 import { button, dismissOutside, el, icon } from "./dom.js";
 import { createFolders, CROSS } from "./folders.js";
-import { onCommand } from "./platform.js";
+import { onCommand, switchActive } from "./platform.js";
 import { autoOpens, bannerText, classify, introText, needsAttention } from "./runtimes-model.js";
 
 const REFRESH = "M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3";
@@ -543,6 +543,8 @@ export function initSettings({ source, folderSource, notifications, opener, bann
   // or the heading when there is none.
   function open({ target, from }) {
     if (dialog) return focusTarget(target);
+    // A switch of profile has fenced the page, and the board shown is changing.
+    if (switchActive()) return;
     dialogEvents++;
     const returnTo = from ?? (document.activeElement && document.activeElement !== document.body ? document.activeElement : opener);
     const close = button(icon(CROSS, 12, 1.6, { "stroke-linecap": "round" }), { class: "icon-button", "aria-label": "Close" }, () => dialog.close());

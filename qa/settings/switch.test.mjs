@@ -311,3 +311,39 @@ test("a page whose board failed to load is not ready", async () => {
   assert.equal(root.dataset.profileReady, "failed");
   assert.ok(events.includes("lunar:profile-failed"));
 });
+
+test("the fence is up before the started listeners run and through the saves", async () => {
+  const p = await fresh();
+  reset();
+  reply = () => [200, { id: "board-b", changed: true, generation: 2 }];
+  let atStart = null;
+  let atSave = null;
+  const off = p.onSwitch((e) => { if (e.phase === "started") atStart = platform.switchActive(); });
+  const undo = platform.beforeQuit(() => { atSave = platform.switchActive(); });
+  await p.switchProfile("board-b");
+  assert.equal(atStart, true);
+  assert.equal(atSave, true);
+  assert.equal(platform.switchActive(), true, "and after the commit");
+  off(); undo();
+  root.inert = false;
+});
+
+test("a conversation to open survives a save that outlasts the handoff's expiry", async () => {
+  const p = await fresh();
+  reset();
+  reply = () => [200, { id: "board-b", changed: true, generation: 2 }];
+  const realNow = Date.now;
+  let skew = 0;
+  Date.now = () => realNow() + skew;
+  const undo = platform.beforeQuit(() => { skew += 61500; });
+  try {
+    await p.switchProfile("board-b", { open: { card: "c7", run: "r7" } });
+    const pending = JSON.parse(store.get("lunar.pending-open"));
+    assert.deepEqual([pending.profile, pending.card, pending.run], ["board-b", "c7", "r7"]);
+    assert.ok(Date.now() - pending.at < 60000, "it is fresh when the new page reads it");
+  } finally {
+    Date.now = realNow;
+    undo();
+    root.inert = false;
+  }
+});

@@ -3,7 +3,7 @@
 // so nothing here can reach a later run of the same card.
 import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from "./adapter.js";
 import { button, clickSequence, dismissOutside, el, icon } from "./dom.js";
-import { beforeQuit, scoped } from "./platform.js";
+import { beforeQuit, scoped, switchActive } from "./platform.js";
 import {
   accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, isEmpty, maySend,
   nothingPlaced, place, reconcile, refused, rejected, turnActive, UNSUPPORTED,
@@ -567,7 +567,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
       say(OWNED);
       return;
     }
-    if (closed || dialog) return;
+    if (closed || dialog || switchActive()) return;
     const keep = button("Keep waiting", { autofocus: "" }, () => dialog.close());
     const take = button("Take it here", { class: "danger" }, () => {
       dialog.close();
@@ -631,6 +631,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
 
   // Asks before something that cannot be undone.
   function ask(name, title, body, actions, opener = clickSequence()) {
+    if (switchActive()) return; // the board is changing
     dialog = el("dialog", { class: `confirm ${name}`, "aria-labelledby": `${name}-title` },
       el("h2", { id: `${name}-title` }, title), ...body,
       el("div", { class: "actions" }, ...actions));
