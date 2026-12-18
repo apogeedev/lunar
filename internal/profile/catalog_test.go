@@ -457,7 +457,7 @@ func TestInterruptedImportIsDiscardedOnRecovery(t *testing.T) {
 	}
 }
 
-func TestPublishRenamedButNotRecordedIsCompleted(t *testing.T) {
+func TestPublishRenamedButNotRecordedIsDiscarded(t *testing.T) {
 	l := fixture(t)
 	c := open(t, l)
 	r, err := c.Reserve("Moved")
@@ -465,25 +465,33 @@ func TestPublishRenamedButNotRecordedIsCompleted(t *testing.T) {
 	write(t, filepath.Join(r.Dir(), "board.db"), "x")
 	must(t, os.Rename(r.Dir(), filepath.Join(l.Profiles, r.ID())))
 	crash(r)
+	// Its owner never got a success, so a crash must not make it a board.
 	list, err := open(t, l).List()
 	must(t, err)
-	if len(list) != 2 || list[1].Name != "Moved" || list[1].Status != StatusReady {
+	if len(list) != 1 {
 		t.Fatalf("list %+v", list)
+	}
+	if _, err := os.Lstat(filepath.Join(l.Profiles, r.ID())); !os.IsNotExist(err) {
+		t.Fatalf("the moved copy remains: %v", err)
 	}
 }
 
-func TestStagedAndPublishedTogetherIsAmbiguous(t *testing.T) {
+func TestForeignDirectoryAtTheRootSurvivesRecovery(t *testing.T) {
 	l := fixture(t)
 	c := open(t, l)
 	r, err := c.Reserve("Both")
 	must(t, err)
 	must(t, os.Mkdir(filepath.Join(l.Profiles, r.ID()), 0o700))
+	write(t, filepath.Join(l.Profiles, r.ID(), "sentinel"), "mine")
 	crash(r)
-	if _, err := Open(l); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("err = %v", err)
+	if got := names(t, open(t, l)); len(got) != 1 {
+		t.Fatal(got)
 	}
-	if _, err := os.Stat(r.Dir()); err != nil {
-		t.Fatal("data removed on ambiguity")
+	if _, err := os.Stat(filepath.Join(l.Profiles, r.ID(), "sentinel")); err != nil {
+		t.Fatal("a directory the reservation never made was removed")
+	}
+	if _, err := os.Stat(r.Dir()); !os.IsNotExist(err) {
+		t.Fatal("the staging directory remains")
 	}
 }
 
@@ -837,7 +845,7 @@ func TestAbortAfterFailedPublishLeavesNothingUntracked(t *testing.T) {
 	if got := names(t, c); len(got) != 1 {
 		t.Fatal(got)
 	}
-	// A crash instead of an Abort completes the publish on recovery.
+	// A crash instead of an Abort discards the unrecorded board.
 	r2, err := c.Reserve("Crashed")
 	must(t, err)
 	unblock = blockPrev(t, l)
@@ -846,7 +854,7 @@ func TestAbortAfterFailedPublishLeavesNothingUntracked(t *testing.T) {
 	}
 	unblock()
 	crash(r2)
-	if got := fmt.Sprint(names(t, open(t, l))); got != "[Default Crashed]" {
+	if got := fmt.Sprint(names(t, open(t, l))); got != "[Default]" {
 		t.Fatal(got)
 	}
 }
@@ -1146,7 +1154,7 @@ func TestPlaceBuildsABoardAtItsFinalRoot(t *testing.T) {
 	}
 }
 
-func TestPlacedButNotRecordedBoardIsCompletedOnRecovery(t *testing.T) {
+func TestPlacedButUnrecordedBoardIsNeitherPromotedNorRemoved(t *testing.T) {
 	l := fixture(t)
 	c := open(t, l)
 	r, err := c.Reserve("Crashy")
@@ -1155,9 +1163,67 @@ func TestPlacedButNotRecordedBoardIsCompletedOnRecovery(t *testing.T) {
 	must(t, os.Remove(r.Dir()))
 	write(t, filepath.Join(r.Root(), "data"), "x")
 	crash(r)
+	// Its identity was never recorded, so it is not proven ours: not listed,
+	// and not deleted either.
 	got := names(t, open(t, l))
-	if len(got) != 2 || got[1] != "Crashy" {
+	if len(got) != 1 {
 		t.Fatalf("boards after recovery: %v", got)
+	}
+	if _, err := os.Stat(filepath.Join(r.Root(), "data")); err != nil {
+		t.Fatal("unproven directory removed")
+	}
+	_, err = open(t, l).Reserve("Crashy")
+	must(t, err)
+}
+
+func TestPlacedRecordFailureRejectsAndRestartKeepsItOut(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Rejected")
+	must(t, err)
+	// The lock file cannot be written: the placed copy has no durable identity.
+	ro, err := os.Open(r.lock.Name())
+	must(t, err)
+	held := r.lock
+	r.lock = ro
+	if _, err := r.Place(func(root string) error {
+		write(t, filepath.Join(root, "data"), "x")
+		return nil
+	}); err == nil {
+		t.Fatal("place succeeded without a durable record")
+	}
+	r.lock = held
+	must(t, os.Chmod(l.Dir, 0o500))
+	_ = r.Abort() // cannot save the catalog; may also fail to remove the root
+	must(t, os.Chmod(l.Dir, 0o700))
+	crash(r)
+	ro.Close()
+	if got := names(t, open(t, l)); len(got) != 1 {
+		t.Fatalf("rejected board listed: %v", got)
+	}
+	_, err = open(t, l).Reserve("Rejected")
+	must(t, err)
+}
+
+func TestRestartRemovesOnlyWhatTheReservationMade(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Owned")
+	must(t, err)
+	// The final root was created by someone else after the reservation.
+	write(t, filepath.Join(r.Root(), "sentinel"), "x")
+	if _, err := r.Place(func(string) error { return nil }); err == nil {
+		t.Fatal("place over an existing root")
+	}
+	must(t, os.Chmod(l.Dir, 0o500))
+	_ = r.Abort()
+	must(t, os.Chmod(l.Dir, 0o700))
+	crash(r)
+	if got := names(t, open(t, l)); len(got) != 1 {
+		t.Fatal(got)
+	}
+	if _, err := os.Stat(filepath.Join(r.Root(), "sentinel")); err != nil {
+		t.Fatal("a directory the reservation never made was removed")
 	}
 }
 

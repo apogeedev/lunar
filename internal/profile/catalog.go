@@ -362,8 +362,9 @@ type Reservation struct {
 	// aborting is set when Abort is first tried. From then on the reservation
 	// can no longer be published, even if Abort failed and is to be retried.
 	aborting bool
-	// marked is set when the lock file records the abort.
-	marked bool
+	// recorded is set when the lock file holds the identity of the directory
+	// that is now at the final root, which recovery needs to remove it.
+	recorded bool
 }
 
 // ID is the ID the board will have.
@@ -407,9 +408,15 @@ func (c *Catalog) Reserve(name string) (*Reservation, error) {
 			os.Remove(dir)
 			return fmt.Errorf("stage board: %w", err)
 		}
+		if err := recordOwned(lock, info); err != nil {
+			lock.Close()
+			os.Remove(lock.Name())
+			os.Remove(dir)
+			return fmt.Errorf("stage board: %w", err)
+		}
 		m.Boards = append(m.Boards, entry{ID: id, Key: id, Name: name, Seq: m.NextSeq, State: stateStaging})
 		m.NextSeq++
-		r = &Reservation{c: c, id: id, dir: dir, lock: lock, info: info}
+		r = &Reservation{c: c, id: id, dir: dir, lock: lock, info: info, recorded: true}
 		return nil
 	})
 	if err != nil {
@@ -483,6 +490,7 @@ func (r *Reservation) Place(place func(root string) error) (Board, error) {
 		}
 		r.info = info
 		r.renamed = true
+		r.recorded = false
 		syncDir(r.c.layout.Profiles)
 	}
 	return r.publishLocked()
@@ -500,6 +508,14 @@ func (r *Reservation) publishLocked() (Board, error) {
 	var b Board
 	if r.done || r.aborting {
 		return b, ErrNotReserved
+	}
+	if r.renamed && !r.recorded {
+		// A board placed at its root is a new directory. Until its identity is
+		// durably recorded, recovery cannot tell it from one that is not ours.
+		if err := recordOwned(r.lock, r.info); err != nil {
+			return b, fmt.Errorf("record placed board: %w", err)
+		}
+		r.recorded = true
 	}
 	err := r.c.tx(true, func(m *manifest) error {
 		e := find(m, r.id, stateStaging)
@@ -565,15 +581,6 @@ func (r *Reservation) Abort() error {
 		return nil
 	}
 	r.aborting = true
-	// Written to the held lock file first, which needs no directory write: if
-	// the discard below fails and the process ends, recovery finds that this
-	// reservation was rejected and must not be promoted to a board.
-	if !r.marked {
-		if _, err := r.lock.WriteString(abortedMark); err == nil {
-			r.lock.Sync()
-			r.marked = true
-		}
-	}
 	err := r.c.tx(true, func(m *manifest) error {
 		e := find(m, r.id, stateStaging)
 		if e == nil {
@@ -932,43 +939,47 @@ func (c *Catalog) recover(m *manifest) error {
 			i--
 		case stateStaging:
 			id, key := e.ID, e.Key
-			held, aborted, err := c.reservationHeld(id)
+			held, owned, released, err := c.reservationHeld(id)
 			if err != nil {
 				return err
 			}
 			if held {
 				continue
 			}
+			if released {
+				// The reservation ended normally, which happens only after the
+				// board was recorded: the manifest is the older one, as when it
+				// was restored from its previous copy. Complete the publish.
+				if _, err := os.Lstat(c.rootOf(key)); err == nil {
+					e.State = stateReady
+				} else {
+					drop(m, id)
+					i--
+				}
+				continue
+			}
+			// A reservation that ends without being recorded as ready was never
+			// published, whatever the state of its directories: its owner got no
+			// success. Only a directory proven to be the one the reservation made
+			// is removed; anything else at the path is left for the user.
 			staging := filepath.Join(c.layout.Profiles, stagingPrefix+id)
 			final := c.rootOf(key)
-			_, serr := os.Lstat(staging)
-			_, ferr := os.Lstat(final)
-			switch {
-			case aborted:
-				// Rejected, and its cleanup did not finish: finish it.
-				if err := removeTree(staging); err != nil {
+			for _, path := range []string{staging, final} {
+				fi, err := os.Lstat(path)
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				if err != nil {
 					return err
 				}
-				if ferr == nil {
-					if err := removeTree(final); err != nil {
+				if fi.IsDir() && owned != "" && ownedBy(fi) == owned {
+					if err := removeTree(path); err != nil {
 						return err
 					}
 				}
-				drop(m, id)
-				i--
-			case serr == nil && ferr == nil:
-				return fmt.Errorf("board %s exists both staged and published: %w", id, ErrCorrupt)
-			case ferr == nil: // renamed, but not recorded
-				e.State = stateReady
-			default:
-				if serr == nil {
-					if err := removeTree(staging); err != nil {
-						return err
-					}
-				}
-				drop(m, id)
-				i--
 			}
+			drop(m, id)
+			i--
 			os.Remove(filepath.Join(c.layout.Dir, ".reserve-"+id+".lock"))
 		}
 	}
@@ -1204,27 +1215,55 @@ func (c *Catalog) holdReservation(id string) (*os.File, error) {
 	return f, nil
 }
 
-// abortedMark is what Abort writes in the lock file of a reservation.
-const abortedMark = "aborted\n"
+// ownedBy names the identity of a directory: device and inode, which a rename
+// keeps.
+func ownedBy(fi os.FileInfo) string {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d\n", uint64(st.Dev), uint64(st.Ino))
+}
+
+// recordOwned writes the identity of the directory a reservation made to its
+// lock file, and flushes it. Recovery removes a leftover only if it has this
+// identity. A failure to record is an error: nothing may be placed unrecorded.
+func recordOwned(f *os.File, fi os.FileInfo) error {
+	id := ownedBy(fi)
+	if id == "" {
+		return errors.New("cannot identify directory")
+	}
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := f.WriteAt([]byte(id), 0); err != nil {
+		return err
+	}
+	return f.Sync()
+}
 
 // reservationHeld reports whether the owner of the reservation lives, and if
-// not, whether it had rejected the board before it ended.
-func (c *Catalog) reservationHeld(id string) (held, aborted bool, err error) {
-	f, err := openLock(filepath.Join(c.layout.Dir, ".reserve-"+id+".lock"))
+// not, the identity it recorded for the directory it made ("" if none).
+func (c *Catalog) reservationHeld(id string) (held bool, owned string, released bool, err error) {
+	path := filepath.Join(c.layout.Dir, ".reserve-"+id+".lock")
+	if _, serr := os.Lstat(path); errors.Is(serr, fs.ErrNotExist) {
+		return false, "", true, nil
+	}
+	f, err := openLock(path)
 	if err != nil {
-		return false, false, err
+		return false, "", false, err
 	}
 	defer f.Close()
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
-		return true, false, nil
+		return true, "", false, nil
 	}
 	if err != nil {
-		return false, false, err
+		return false, "", false, err
 	}
-	buf := make([]byte, len(abortedMark))
+	buf := make([]byte, 128)
 	n, _ := f.ReadAt(buf, 0)
-	return false, string(buf[:n]) == abortedMark, nil
+	return false, string(buf[:n]), false, nil
 }
 
 // writeAtomic replaces path with data: a private temporary file in the same
