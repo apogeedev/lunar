@@ -1,4 +1,5 @@
 import { button, el, icon } from "./dom.js";
+import { holdBusy } from "./platform.js";
 
 const MODES = [{ value: "auto", label: "Auto" }, { value: "yolo", label: "YOLO" }];
 
@@ -59,8 +60,13 @@ export function createFolders({ source, repaint }) {
   async function add() {
     if (picking) return;
     picking = true;
-    await change("folders", () => source.pick(), (error) => PICK_ERRORS[error.code] ?? "Couldn’t add that folder. Try again.");
-    picking = false;
+    const release = holdBusy("The folder chooser");
+    try {
+      await change("folders", () => source.pick(), (error) => PICK_ERRORS[error.code] ?? "Couldn’t add that folder. Try again.");
+    } finally {
+      release();
+      picking = false;
+    }
     repaint();
   }
 

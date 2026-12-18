@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sync"
 	"testing"
+	"time"
 )
 
 func switchTo(t *testing.T, c *coordinator, token, session, id string) *httptest.ResponseRecorder {
@@ -132,5 +133,41 @@ func TestOverlappingSelectionsCommitOnce(t *testing.T) {
 	}
 	if ok != 1 {
 		t.Errorf("both pages of one generation committed: %v", codes)
+	}
+}
+
+// A maintenance asked for during the storing of the selection waits for the
+// activation, and so cannot leave the board shown in maintenance.
+func TestMaintenanceDuringSelectionWaitsForTheCommit(t *testing.T) {
+	c, _, b := twoBoards(t)
+	token := shownToken(t, c)
+	sess := sessionOf(t, c, token)
+	asked := make(chan struct{})
+	quiesced := make(chan error, 1)
+	c.beforeSelect = func() {
+		go func() {
+			close(asked)
+			m, err := c.Quiesce(context.Background(), b.ID)
+			if err == nil {
+				defer m.Resume()
+			}
+			quiesced <- err
+		}()
+		<-asked
+		time.Sleep(50 * time.Millisecond) // the maintenance has reached its mark
+		select {
+		case <-quiesced:
+			t.Error("the maintenance marked the board while it was being activated")
+		default:
+		}
+	}
+	if rec := switchTo(t, c, token, sess, b.ID); rec.Code != 200 {
+		t.Fatalf("switch: %d %s", rec.Code, rec.Body)
+	}
+	if err := <-quiesced; err != nil {
+		t.Fatalf("the maintenance after the commit: %v", err)
+	}
+	if got, _ := c.cat.Active(); got.ID != b.ID {
+		t.Errorf("selection %q", got.ID)
 	}
 }

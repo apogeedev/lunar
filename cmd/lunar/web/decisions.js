@@ -5,7 +5,7 @@ import {
   answered, decisions, deliveryState, emptyEntry, failureText, otherActive, pendingHeading, questionSpec, reply,
 } from "./decision-model.js";
 import { button, el } from "./dom.js";
-import { scoped } from "./platform.js";
+import { beforeQuit, scoped } from "./platform.js";
 
 const POLL_MS = 1000;
 // A runtime that has not confirmed by now is worth looking at.
@@ -45,16 +45,31 @@ function readDraft(key, questions, former) {
   return draft.entries;
 }
 
+const unsaved = new Set(); // keys whose last write failed
+
 function saveDraft(key) {
   try {
     sessionStorage.setItem(storageKey(key), JSON.stringify(drafts.get(key)));
+    unsaved.delete(key);
   } catch (error) {
     console.warn(error);
+    unsaved.add(key);
   }
 }
 
+// A switch of board reloads the window, which would drop what storage would not
+// take. So it first tries again, and refuses, keeping the page, if it still fails.
+beforeQuit(() => {
+  for (const key of [...unsaved]) {
+    if (drafts.has(key)) saveDraft(key);
+    else unsaved.delete(key);
+  }
+  if (unsaved.size) throw new Error("Answers to a request that aren’t sent yet couldn’t be saved.");
+});
+
 function dropDraft(key) {
   drafts.delete(key);
+  unsaved.delete(key);
   try {
     sessionStorage.removeItem(storageKey(key));
   } catch (error) {

@@ -17,7 +17,7 @@
 // touch the new one, and the new page has no history entry, dialog, timer or
 // cached promise of the old.
 import { createProfile, loadProfiles, retirePage, switchProfileCommand } from "./adapter.js";
-import { host, openAfterSwitch, profile, registerSwitch, saveAll } from "./platform.js";
+import { beginSwitch, busyReason, host, openAfterSwitch, profile, registerSwitch, saveAll } from "./platform.js";
 
 // Why a switch did not happen, as error.code.
 //   unsupported       not the Mac app
@@ -85,6 +85,11 @@ function emit(event) {
 // pageReady() then. `ready` resolves with the profile the page is bound to.
 let markReady;
 export const ready = new Promise((resolve) => { markReady = resolve; });
+// Called when the board failed to load: the page is not ready, and says so.
+export function pageFailed() {
+  document.documentElement.dataset.profileReady = "failed";
+  document.dispatchEvent(new CustomEvent("lunar:profile-failed", { detail: { profile } }));
+}
 export function pageReady() {
   document.documentElement.dataset.profile = profile ?? "";
   document.documentElement.dataset.profileReady = "true";
@@ -113,18 +118,36 @@ async function switchedAnyway(id) {
   }
 }
 
-async function attempt(id, { open, from } = {}) {
+// Every refusal and failure, early or late, reaches the listeners as "failed",
+// with `native` set if the app's own command asked.
+async function attempt(id, options = {}) {
+  try {
+    return await perform(id, options);
+  } catch (error) {
+    if (error.code !== "switching") emit({ phase: "failed", id, error, native: Boolean(options.native) });
+    throw error;
+  }
+}
+
+async function perform(id, { open, from } = {}) {
   if (host !== "mac") throw new SwitchError("unsupported");
   if (committed) throw new SwitchError("switching");
   if (typeof id !== "string" || !id) throw new SwitchError("invalid_selection");
   // The board this page shows: nothing to do, and nothing saved or reloaded.
   if (id === profile) return { ok: true, changed: false, id };
   if ([...document.querySelectorAll("dialog[open]")].some((dialog) => dialog !== from)) throw new SwitchError("busy");
+  // A chooser or sign-in that outlives the dialog it started from.
+  if (busyReason()) throw new SwitchError("busy", `${busyReason()} is still open.`);
 
   emit({ phase: "started", id });
   const root = document.documentElement;
   const wasInert = root.inert;
   root.inert = true; // no edit while the saves run and the app decides
+  // The dialog the switch started from is in the top layer, which the inert root
+  // does not reach.
+  const fenced = from && !from.inert ? from : null;
+  if (fenced) fenced.inert = true;
+  const flight = beginSwitch();
   try {
     try {
       await saveAll();
@@ -142,24 +165,29 @@ async function attempt(id, { open, from } = {}) {
     }
     if (!answer.changed) {
       root.inert = wasInert;
+      if (fenced) fenced.inert = false;
       return { ok: true, changed: false, id };
     }
     committed = true;
+    flight.commit();
     // The notification's conversation opens in the page the switch loads.
     if (open?.card) openAfterSwitch(id, open.card, open.run);
     emit({ phase: "committed", id });
     reload();
     return { ok: true, changed: true, id };
   } catch (error) {
-    if (!committed) root.inert = wasInert;
+    if (!committed) {
+      root.inert = wasInert;
+      if (fenced) fenced.inert = false;
+    }
     if (error.reloading) {
       committed = true;
-      emit({ phase: "failed", id, error });
+      flight.commit();
       reload();
-    } else {
-      emit({ phase: "failed", id, error });
     }
     throw error;
+  } finally {
+    flight.end();
   }
 }
 
@@ -192,20 +220,25 @@ export function createAndSwitch(name, options) {
         made = await createProfile(name);
       } catch (error) {
         const code = classify(error);
-        throw Object.assign(new SwitchError(code === "failed" ? "failed" : code, error.code === "name_exists" ? "A profile with that name already exists." : ""), { stage: "create", cause: error });
+        const failure = Object.assign(new SwitchError(code, error.code === "name_exists" ? "A profile with that name already exists." : ""), { stage: "create", cause: error });
+        emit({ phase: "failed", id: null, error: failure, native: Boolean(options?.native) });
+        throw failure;
       }
       created.set(name, made.id);
     }
     if (made.available === false) {
-      throw new SwitchError("unavailable", `“${made.name}” was created; select it once it is available.`, { created: made });
+      const failure = new SwitchError("unavailable", `“${made.name}” was created; select it once it is available.`, { created: made });
+      emit({ phase: "failed", id: made.id, error: failure, native: Boolean(options?.native) });
+      throw failure;
     }
     try {
-      const result = await attempt(made.id, options);
+      const result = await perform(made.id, options);
       created.delete(name);
       return { ...result, created: made };
     } catch (error) {
       error.created = made;
       error.message = `“${made.name}” was created, but Lunar couldn’t open it. ${error.message} Select it to try again.`;
+      if (error.code !== "switching") emit({ phase: "failed", id: made.id, error, native: Boolean(options?.native) });
       throw error;
     }
   });
@@ -214,7 +247,7 @@ export function createAndSwitch(name, options) {
 }
 
 if (host === "mac") {
-  registerSwitch((id, open) => switchProfile(id, { open }));
+  registerSwitch((id, open) => switchProfile(id, { open, native: true }));
   // For downstream controls and the QA driver.
   globalThis.lunarProfiles = { switchProfile, createAndSwitch, listProfiles, onSwitch, ready };
 }

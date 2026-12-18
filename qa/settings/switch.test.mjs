@@ -42,7 +42,8 @@ globalThis.history = {
   get state() { return historyState; },
   replaceState: (s) => { historyState = s; }, pushState: (s) => { historyState = s; },
 };
-globalThis.addEventListener = () => {};
+const listeners = [];
+globalThis.addEventListener = (type, fn, capture) => listeners.push({ type, fn, capture });
 
 const sent = [];
 let reply = () => null; // (path, options) -> [status, body]
@@ -182,7 +183,9 @@ test("a click on a notification is kept for the page of the board it opens", asy
   assert.deepEqual([pending.profile, pending.card, pending.run], ["board-b", "c9", "r9"]);
 });
 
-test("create then switch: a failed switch reports the profile and a repeat creates no other", async () => {
+test("create then switch: a failed switch reports the profile and a repeat creates no other", async (t) => {
+  const baseFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = baseFetch; });
   globalThis.fetch = async (path, options = {}) => {
     sent.push({ path, method: options.method ?? "GET", body: options.body });
     const out = (status, value) => ({ ok: status < 400, status, json: async () => value });
@@ -200,4 +203,68 @@ test("create then switch: a failed switch reports the profile and a repeat creat
   assert.equal(result.changed, true);
   assert.equal(sent.filter((s) => s.method === "POST" && s.path === "/api/desktop/profiles").length, 1, "created once");
   assert.equal(navigations.length, 1);
+});
+
+test("traversal to an entry of another page is cleaned before any router reads it", () => {
+  const first = listeners.filter((l) => l.type === "popstate" && l.capture);
+  assert.ok(first.length, "a capturing popstate guard is registered");
+  const replaced = [];
+  const real = history.replaceState;
+  history.replaceState = (state, title, url) => { replaced.push(url ? String(url) : null); historyState = state; };
+  // An entry of the other board, with a card and run this board shares.
+  historyState = { lunar: "board-b.2", reopen: { card: "c1", run: "r1" } };
+  for (const l of first) l.fn();
+  assert.equal(historyState, null, "foreign state is dropped");
+  assert.equal(replaced.length, 1);
+  // An entry of this page is left alone.
+  historyState = { lunar: "board-a.1", reopen: { card: "c1" } };
+  for (const l of first) l.fn();
+  assert.deepEqual(historyState, { lunar: "board-a.1", reopen: { card: "c1" } });
+  history.replaceState = real;
+});
+
+test("saves run once at a time, and Quit during a switch joins it", async () => {
+  const p = await fresh();
+  reset();
+  let calls = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const undo = platform.beforeQuit(async () => { calls++; await gate; });
+  reply = () => [200, { id: "board-b", changed: true, generation: 2 }];
+  const dialog = { inert: false };
+  dialogs = [dialog];
+  const run = p.switchProfile("board-b", { from: dialog });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(dialog.inert, true, "the initiating dialog is fenced");
+  const quit = globalThis.lunarHost.save();
+  release();
+  await run;
+  await quit;
+  undo();
+  assert.equal(calls, 1, "the save callback ran once");
+  assert.equal(globalThis.lunarHost.settings(), undefined, "commands are dropped while switching");
+});
+
+test("a held chooser or sign-in refuses the switch, visibly for the app's own command", async () => {
+  const p = await fresh();
+  reset();
+  const release = platform.holdBusy("The folder chooser");
+  const seen = [];
+  p.onSwitch((e) => seen.push(e));
+  await assert.rejects(globalThis.lunarHost.switchProfile("board-b"), { code: "busy" });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].phase, "failed");
+  assert.equal(seen[0].native, true, "the failure of the native path is flagged for the board to show");
+  assert.equal(sent.length, 0);
+  release();
+  await assert.rejects(p.switchProfile(""), { code: "invalid_selection" });
+  assert.equal(seen.at(-1).phase, "failed", "an invalid selection reaches the hooks too");
+});
+
+test("a page whose board failed to load is not ready", async () => {
+  const p = await fresh();
+  reset();
+  p.pageFailed();
+  assert.equal(root.dataset.profileReady, "failed");
+  assert.ok(events.includes("lunar:profile-failed"));
 });

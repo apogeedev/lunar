@@ -321,3 +321,11 @@ withdrawal-taken record and the Web Locks. `window.name` and its tab key stay th
 window's own, as the window is one; the drafts they protect are per profile. In a
 browser `scoped` changes nothing. History entries carry the page's profile and
 generation, and a page loaded on an entry of another resets to the Overview.
+
+### Switch hardening
+
+- A page whose history traversal lands on an entry of another page of the window is reset to its Overview before any router reads the address or state (capturing `popstate`/`hashchange` in `desktop/platform.js`).
+- While a switch runs, the dialog it started from is fenced (`inert`), `lunarHost.save()` (Quit) waits for it and joins the one run of the saves, and `settings`/`open` commands wait or are dropped. A folder chooser or runtime sign-in (`holdBusy`) refuses the switch.
+- Every refusal or failure emits `failed`; for the app's own command (`lunarHost.switchProfile`) `event.native` is set and the board shows the message. `ready` and `data-profile-ready="true"` come only after the board loaded; a failed load sets `data-profile-ready="failed"` and fires `lunar:profile-failed`.
+- Composer and decision drafts that storage refused are retried by a `beforeQuit` save; the switch is refused while one still cannot be stored.
+- `Activate` and `Quiesce` share `commitMu`, so a maintenance cannot start between the availability check and the publishing of the selection.

@@ -2,7 +2,7 @@
 //   { columns: [{ key, name, count }], lanes: [{ slug, name, cells }], cardCount }
 // where cells has one { column, count, cards: [{ id, title }] } per column and
 // the first lane, with an empty slug, is Unassigned.
-import { host, binding } from "./platform.js";
+import { host, binding, holdBusy } from "./platform.js";
 
 // Failed requests throw an Error with the HTTP status and, as its code, the
 // server's error code, if any.
@@ -512,6 +512,7 @@ async function login(id, { action, onEvent } = {}) {
   const attempt = { id, flow: null, nonce: null, token: null, cancelled: false, event: null };
   attempt.finished = new Promise((resolve) => { attempt.finish = resolve; });
   logins.set(id, attempt); // registered before any await so a Cancel always finds it
+  const release = holdBusy("A runtime sign-in");
   const cancelled = () => failure("cancelled");
   try {
     // A flow whose cancellation never got through still holds the runtime.
@@ -586,6 +587,7 @@ async function login(id, { action, onEvent } = {}) {
     // acknowledged (or failed and left the attempt stranded for a retry).
     if (attempt.cancelling) await attempt.cancelling.catch(() => {});
     if (logins.get(id) === attempt) logins.delete(id);
+    release();
     attempt.finish();
   }
 }

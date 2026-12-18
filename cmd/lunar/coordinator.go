@@ -148,6 +148,14 @@ type coordinator struct {
 
 	// opMu serializes Add, Open, Retry, Select and the opening of Start.
 	opMu sync.Mutex
+	// commitMu is held by an activation from the check that its board is
+	// available until the board is published as shown, and by Quiesce while it
+	// marks a board, so a maintenance either comes first, and the activation
+	// fails, or after, and finds the board shown.
+	commitMu sync.Mutex
+	// beforeSelect, if set, runs in an activation just before the selection is
+	// stored. Tests use it to meet the moment a maintenance could come.
+	beforeSelect func()
 
 	mu      sync.Mutex
 	slots   map[string]*slot
@@ -418,6 +426,8 @@ func (c *coordinator) Activate(id string, from uint64) (uint64, error) {
 func (c *coordinator) activate(id string, from uint64, check bool) (uint64, error) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
+	c.commitMu.Lock()
+	defer c.commitMu.Unlock()
 	c.mu.Lock()
 	s := c.slots[id]
 	c.viewLocked()
@@ -440,6 +450,9 @@ func (c *coordinator) activate(id string, from uint64, check bool) (uint64, erro
 		return 0, fmt.Errorf("board %q: %w", s.board.Name, ErrQuiesced)
 	}
 	c.mu.Unlock()
+	if c.beforeSelect != nil {
+		c.beforeSelect()
+	}
 	if err := c.cat.SetActive(id); err != nil {
 		return 0, err
 	}
@@ -598,12 +611,14 @@ func (c *coordinator) Quiesce(ctx context.Context, id string) (*Maintenance, err
 }
 
 func (c *coordinator) quiesce(ctx context.Context, s *slot, held bool) (*Maintenance, error) {
+	c.commitMu.Lock()
 	c.mu.Lock()
 	fail := func(err error) (*Maintenance, error) {
 		if held {
 			c.dropLocked(s)
 		}
 		c.mu.Unlock()
+		c.commitMu.Unlock()
 		return nil, err
 	}
 	switch {
@@ -619,6 +634,7 @@ func (c *coordinator) quiesce(ctx context.Context, s *slot, held bool) (*Mainten
 		c.dropLocked(s)
 	}
 	c.mu.Unlock()
+	c.commitMu.Unlock()
 	if err := c.waitDrained(ctx, s); err != nil {
 		c.mu.Lock()
 		s.quiesced = false

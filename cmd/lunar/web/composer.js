@@ -3,7 +3,7 @@
 // so nothing here can reach a later run of the same card.
 import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from "./adapter.js";
 import { button, clickSequence, dismissOutside, el, icon } from "./dom.js";
-import { scoped } from "./platform.js";
+import { beforeQuit, scoped } from "./platform.js";
 import {
   accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, isEmpty, maySend,
   nothingPlaced, place, reconcile, refused, rejected, turnActive, UNSUPPORTED,
@@ -51,6 +51,17 @@ function saveDraft(run, draft) {
   // and does not bring older text back.
   return store(run, { ...draft, text: "" });
 }
+
+// A switch of board reloads the window, which would drop what storage would not
+// take. So it first tries again, and refuses, keeping the page, if it still fails.
+beforeQuit(() => {
+  let lost = 0;
+  for (const [run, draft] of [...memory]) {
+    if (store(run, draft)) memory.delete(run);
+    else lost++;
+  }
+  if (lost) throw new Error("Follow-up text that isn’t sent yet couldn’t be saved.");
+});
 
 // The sends whose first request is under way. They outlive a view too.
 const flying = new Set();

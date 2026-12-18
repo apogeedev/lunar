@@ -9,7 +9,7 @@ import { openContinuation } from "./continuation.js";
 import { cardConversations } from "./history.js";
 import { createNotifications } from "./notify.js";
 import { host, onCommand } from "./platform.js";
-import { pageReady } from "./profiles.js";
+import { onSwitch, pageFailed, pageReady } from "./profiles.js";
 import { shortDate } from "./transcript.js";
 
 document.documentElement.dataset.host = host;
@@ -1340,11 +1340,17 @@ reopen();
 // card's conversation.
 onCommand("open", (card, run) => showRun(card, run));
 
+let failed = false;
 try {
   await refreshBoard();
 } catch (error) {
   console.error(error);
   showLoadError();
+  failed = true;
 }
-pageReady();
+// A refused switch of the app's own command (menu, notification) has no control
+// of its own to show why; say it here.
+onSwitch((event) => { if (event.phase === "failed" && event.native) announce(event.error.message, true); });
+if (failed) pageFailed();
+else pageReady();
 revalidateTimer = setTimeout(revalidate, REVALIDATE_MS);

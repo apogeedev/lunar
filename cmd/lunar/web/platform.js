@@ -13,6 +13,12 @@ export const binding = null;
 export const profile = null;
 export const scoped = (name) => name;
 
+// Flows that go on after their dialog closed, held while the Mac app must not
+// switch boards. A browser never switches.
+export const holdBusy = () => () => {};
+export const busyReason = () => null;
+export const beginSwitch = () => ({ commit() {}, end() {} });
+
 // Runs the saves registered with beforeQuit, which a browser has none of.
 export const saveAll = async () => {};
 

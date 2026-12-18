@@ -37,6 +37,15 @@ if (globalThis.history) {
     history[method] = (state, title, url) => native(stamp(state), title, url);
   }
   history.replaceState(history.state, "");
+  // Traversal can land on an entry of an earlier page of this window while this
+  // page is live, and the page's routers read the address and state in their own
+  // listeners. This runs first (platform.js is the first module evaluated) and
+  // makes the entry an Overview of this page, so none of them acts on a foreign
+  // card or run, even one whose ID this board shares.
+  const foreign = () => history.state?.lunar && history.state.lunar !== epoch;
+  const clean = () => history.replaceState(null, "", new URL("/", location.href));
+  addEventListener("popstate", () => { if (foreign()) clean(); }, true);
+  addEventListener("hashchange", () => { if (foreign()) clean(); }, true);
   // A page restored from the page cache is of an earlier generation.
   addEventListener("pageshow", (event) => { if (event.persisted) location.reload(); });
 }
@@ -90,10 +99,43 @@ export function beforeQuit(save) {
 
 // Runs every registered save, all of them even if one fails, and fails with what
 // went wrong. It is what Quit and a switch of board both wait for.
-export async function saveAll() {
+export function saveAll() {
+  saving ??= runSaves().finally(() => { saving = null; });
+  return saving;
+}
+
+// One run of the saves at a time: Quit asking while a switch saves joins it,
+// and no save callback runs twice at once.
+let saving = null;
+
+async function runSaves() {
   const results = await Promise.allSettled([...saves].map(async (save) => save()));
   const failed = results.filter(({ status }) => status === "rejected").map(({ reason }) => reason?.message ?? String(reason));
   if (failed.length) throw new Error(failed.join("\n"));
+}
+
+// Flows that continue on their own after the dialog that started them closed: a
+// folder chooser, a runtime sign-in. A switch is refused while one is held, so
+// none of them finishes against another board.
+const busy = new Set();
+export function holdBusy(reason) {
+  const hold = { reason };
+  busy.add(hold);
+  return () => busy.delete(hold);
+}
+export const busyReason = () => [...busy][0]?.reason ?? null;
+
+// The switch in flight, if any: { committed, done }. A Quit or a menu command
+// that arrives meanwhile waits for it, so the two never interleave.
+let transition = null;
+export function beginSwitch() {
+  const t = { committed: false };
+  t.done = new Promise((resolve) => { t.end = resolve; });
+  transition = t;
+  return {
+    commit() { t.committed = true; },
+    end() { t.end(); if (!t.committed && transition === t) transition = null; },
+  };
 }
 
 // What the page does for a switch of board, set by profiles.js:
@@ -104,11 +146,28 @@ export function registerSwitch(fn) { switcher = fn; }
 
 // What internal/desktop calls, by name.
 globalThis.lunarHost = {
-  save: saveAll,
+  // Quit's saves. During a switch they wait for it: a committed switch saved
+  // everything and blocked edits since, and this page is going away.
+  async save() {
+    while (transition) {
+      const t = transition;
+      await t.done;
+      if (t.committed) return;
+    }
+    return saveAll();
+  },
   switchProfile: (id, open) => switcher ? switcher(id, open) : Promise.reject(new Error("The page is not ready.")),
-  settings: () => commands.settings?.(),
+  settings() {
+    if (transition) return; // the board it would show is changing
+    return commands.settings?.();
+  },
   open(card, run) {
     const args = [card, run || null];
+    const t = transition;
+    if (t) {
+      // After a failed switch, for this board; after a committed one, never.
+      return t.done.then(() => { if (!t.committed) this.open(card, run); });
+    }
     if (commands.open) return commands.open(...args);
     waiting = args;
   },
