@@ -189,7 +189,7 @@ async function navigation(desktop, app, card) {
 const opened = (desktop) => existsSync(desktop.opened) ? readFileSync(desktop.opened, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
 
 async function links(desktop, app) {
-  step("Links and frames (fake `open` on PATH; nothing leaves the Mac)");
+  step("Links and frames (fake system open; a decoy `open` on PATH; nothing leaves the Mac)");
   const before = opened(desktop).length;
   const follow = (href, target) => app.evaluate(([h, t]) => {
     const a = Object.assign(document.createElement("a"), { href: h, textContent: "qa" });
@@ -581,6 +581,8 @@ try {
 clearTimeout(timer);
 stopped.catch(() => {}); // a signal from here on does not stop the cleanup
 
+step("The open on PATH");
+check("the decoy `open` ahead on PATH was never run, by a link or a sign-in", !existsSync(desktop.decoyOpened) || readFileSync(desktop.decoyOpened, "utf8").trim() === "");
 step("Cleanup");
 const began = Date.now();
 await desktop.close((name, ok, detail) => check(name, ok, detail && desktop.sanitized(detail)));

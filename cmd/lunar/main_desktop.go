@@ -45,9 +45,12 @@ func runDesktop() error {
 	if err != nil {
 		return err
 	}
+	// Files and web addresses both go to the open of macOS, never to one on PATH,
+	// which could be any program and would be handed private sign-in links.
+	system := fileopen.NewSystem()
 	// Does not return if the app already runs on root, which then shows its window.
 	host, err := desktop.New(desktop.Options{Name: name, Description: "Version " + Version + " (" + buildCommit() + ")", Root: root,
-		OpenURL: func(ctx context.Context, address string) error { return fileopen.New().Run(ctx, address) }})
+		OpenURL: systemURLOpener(system)})
 	if err != nil {
 		return err
 	}
@@ -63,7 +66,7 @@ func runDesktop() error {
 	ctx := context.Background()
 	picker := folderpick.NewWith(host.ChooseFolder)
 	app, err := openApplication(ctx, root, applicationOptions{
-		Web: desktopWeb{web}, Picker: picker, Opener: fileopen.NewSystem(),
+		Web: desktopWeb{web}, Picker: picker, Opener: system,
 		Mac: &macApp{Name: name, OpenURL: host.OpenURL, Notifier: host.Notifier()}})
 	if err != nil {
 		return err
@@ -75,6 +78,12 @@ func runDesktop() error {
 		Cancel:  func() { app.Cancel(); picker.Close() },
 		Stop:    func() error { return errors.Join(app.Stop(), lock.Close()) },
 	})
+}
+
+// systemURLOpener hands a validated address, as the one argument, to the
+// opener's program. The address is checked by the desktop host before this.
+func systemURLOpener(o *fileopen.Opener) func(ctx context.Context, address string) error {
+	return func(ctx context.Context, address string) error { return o.Run(ctx, address) }
 }
 
 //go:embed desktop/platform.js

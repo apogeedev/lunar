@@ -105,10 +105,15 @@ export class Desktop {
       script(runtime, `exec ${[process.execPath, join(here, "../smoke/fixture-cli.mjs"), state, runtime].map(quoted).join(" ")} "$@"`);
     }
     script("osascript", `echo ${quoted(`${this.folder}/`)}`);
-    // Web and mail addresses, sign-in pages included, go to `open` on the search
-    // path. This one only writes down its arguments, one JSON array a line.
+    // Web and mail addresses, sign-in pages included, go to the system's open,
+    // whose double (system-open) only writes down its arguments, one JSON array a
+    // line. The `open` on the search path is a decoy with a record of its own,
+    // which must stay empty.
+    const recorder = (file) => `exec ${[process.execPath, "-e", 'require("fs").appendFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)) + "\\n")', file].map(quoted).join(" ")} "$@"`;
     this.opened = join(this.work, "opened.jsonl");
-    script("open", `exec ${[process.execPath, "-e", 'require("fs").appendFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)) + "\\n")', this.opened].map(quoted).join(" ")} "$@"`);
+    this.decoyOpened = join(this.work, "decoy-opened.jsonl");
+    script("system-open", recorder(this.opened));
+    script("open", recorder(this.decoyOpened));
     symlinkSync(execFileSync("/usr/bin/which", ["tmux"], { encoding: "utf8" }).trim(), join(bin, "tmux"));
   }
 
@@ -200,7 +205,7 @@ export class Desktop {
       PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: this.home, TMPDIR: tmpdir(), LANG: "en_US.UTF-8",
       LUNAR_TOOL_PATH: this.tools, LUNAR_DESKTOP_ROOT: this.data, LUNAR_QA_SOCKET: join(this.link, "driver"),
       // Only for a build with the doubles, which reads them.
-      ...(this.notices ? { LUNAR_QA_SYSTEM_OPEN: join(this.tools, "open"), LUNAR_QA_NOTIFY: this.notices } : {}),
+      ...(this.notices ? { LUNAR_QA_SYSTEM_OPEN: join(this.tools, "system-open"), LUNAR_QA_NOTIFY: this.notices } : {}),
       ...changes,
     };
     return Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined));
