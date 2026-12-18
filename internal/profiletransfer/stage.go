@@ -336,6 +336,15 @@ func finish(ctx context.Context, st *staging, snapshots map[string]string, deskt
 		if err := relocateFolders(ctx, db, move); err != nil {
 			return err
 		}
+		sum.PermissionMode = "auto"
+		var mode string
+		switch err := db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'permission_mode'`).Scan(&mode); {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return classify(ctx, boardDB.name, err)
+		case mode == "yolo":
+			sum.PermissionMode = "yolo"
+		}
 		for table, into := range map[string]*int{"projects": &sum.Projects, "folders": &sum.Folders} {
 			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM `+table).Scan(into); err != nil {
 				return classify(ctx, boardDB.name, err)

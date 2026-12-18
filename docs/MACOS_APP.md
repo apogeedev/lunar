@@ -172,6 +172,41 @@ runs, so nothing of the board changes. The Go tests with two boards and the same
 card IDs are in `cmd/lunar/binding_test.go`; the page side is
 `qa/settings/binding.test.mjs`.
 
+### Importing a stopped Lunar folder
+
+`POST /api/desktop/profiles/commands/import` copies a stopped command line folder
+(`tools/build.sh --launch` or `-data`) or an earlier export into a new, independent
+board. It has three actions, each with the page's binding and session; no request
+ever carries a path.
+
+- `{"action":"choose","name"}` checks the name, opens the app's one native folder
+  panel (the one Add folder uses, so a second panel is `409 picker_busy`) and
+  inspects the folder, without changing it. A cancelled panel is
+  `200 {"status":"cancelled"}`. Otherwise `200 {"status":"ready","selection",
+  "expiresIn":120,"name","source","settings":{permissionMode,yolo,folders,
+  projects,cards,runs,events,desktopData},"notes"}`. Settings shows the name, source
+  and settings, YOLO above all, and says transcripts may be summarized with the
+  local account. The selection is held by the app for two minutes, for one
+  confirm, and only for the board of the page that chose.
+- `{"action":"confirm","selection"}` revalidates the source (same folder, same
+  database files, nothing running), copies, validates and publishes the board, and
+  starts it: `201 {"id","name","active":false,"available","reason","settings"}`.
+  The board is not selected; the switch controller selects the id. A source with
+  no desktop state gets fresh desktop defaults.
+- `{"action":"cancel","selection"}` is `204`.
+
+Refusals are `{"error","message"}`: 409 `name_exists`, `picker_busy`,
+`import_busy` (one import at a time), `selection_expired`, `source_changed`,
+`source_in_use` (a command line or another app holds it), `source_live_runs`
+(any run not ended, disconnected or uncertain ones included); 422 `source_missing`,
+`source_not_lunar` (ordinary repos, bdd-only or Orcha folders), `source_incomplete`,
+`source_damaged`, `source_unsupported`, `source_unsafe`, `source_managed` (an
+app board, the profiles folder, or anything containing or inside them); 400
+`invalid`, `invalid_name`; 500 `import_failed` (such as a full disk); 503
+`shutting_down`. A refused, failed or cancelled request leaves the catalog, the
+current board and the source as they were and removes its staging; cancelling the
+request before the board is published stops the copy.
+
 ## What is in the app
 
 - `Contents/MacOS/Lunar`, with the web page embedded, except in `dev`. It uses only libraries that

@@ -422,11 +422,76 @@ func (c *Catalog) Reserve(name string) (*Reservation, error) {
 	return r, nil
 }
 
+// Root is the final root of the board: where Publish moves Dir, and where Place
+// has its callback create the board.
+func (r *Reservation) Root() string { return r.c.rootOf(r.id) }
+
+// CheckName reports whether name is valid and free now, as Reserve would find
+// it. It reserves nothing, so the answer can be out of date at once.
+func (c *Catalog) CheckName(name string) error {
+	name, err := NormalizeName(name)
+	if err != nil {
+		return err
+	}
+	return c.tx(false, func(m *manifest) error { return checkName(m, "", name) })
+}
+
+// Place publishes a board that is built at its final root rather than moved
+// from Dir, such as a copy that was staged beside it. place must create Root
+// in one atomic step that does not replace anything, and leave nothing there
+// if it fails: then the reservation is as before and Place may be repeated, or
+// the reservation aborted. If place succeeds the board is recorded. If that
+// fails, Publish may be retried and Abort discards the board.
+func (r *Reservation) Place(place func(root string) error) (Board, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var b Board
+	if r.done {
+		return b, ErrNotReserved
+	}
+	if !r.renamed {
+		if !r.owns(r.dir) {
+			return b, fmt.Errorf("staging directory %q was replaced: %w", r.dir, ErrUnsafe)
+		}
+		final := r.Root()
+		if _, err := os.Lstat(final); err == nil {
+			return b, fmt.Errorf("root %q already exists: %w", final, ErrCorrupt)
+		}
+		// Only the empty directory of this reservation is taken away. With it gone,
+		// a crash after the board is placed is the case that recovery finishes:
+		// published, not recorded.
+		if err := os.Remove(r.dir); err != nil {
+			return b, fmt.Errorf("place board: %w", err)
+		}
+		if err := place(final); err != nil {
+			if merr := os.Mkdir(r.dir, 0o700); merr != nil {
+				return b, errors.Join(err, merr)
+			}
+			if info, ierr := os.Lstat(r.dir); ierr == nil {
+				r.info = info
+			}
+			return b, err
+		}
+		info, err := os.Lstat(final)
+		if err != nil || !info.IsDir() {
+			return b, fmt.Errorf("placed board %q: %w", final, ErrUnsafe)
+		}
+		r.info = info
+		r.renamed = true
+		syncDir(r.c.layout.Profiles)
+	}
+	return r.publishLocked()
+}
+
 // Publish moves the staged directory to the final root of the board and adds
 // the board to the catalog.
 func (r *Reservation) Publish() (Board, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.publishLocked()
+}
+
+func (r *Reservation) publishLocked() (Board, error) {
 	var b Board
 	if r.done {
 		return b, ErrNotReserved

@@ -79,6 +79,9 @@ func runDesktop() error {
 	if err := boards.Start(ctx); err != nil {
 		return err
 	}
+	if err := registerImport(boards, catalog, layout, picker); err != nil {
+		return err
+	}
 	host.OnNotificationClick(boards.NotificationTarget)
 	return host.Run(desktop.Services{
 		Handler: boards,

@@ -108,7 +108,7 @@ func TestRoundTrip(t *testing.T) {
 			sameContent(t, source, dest, desktop)
 
 			sum := staged.Summary()
-			if sum.Cards != 3 || sum.Runs != 2 || sum.Events != 6 || sum.Projects != 2 || sum.Folders != 1 || sum.DesktopData != desktop {
+			if sum.Cards != 3 || sum.Runs != 2 || sum.Events != 6 || sum.Projects != 2 || sum.Folders != 1 || sum.DesktopData != desktop || sum.PermissionMode != "yolo" {
 				t.Errorf("summary is %+v", sum)
 			}
 

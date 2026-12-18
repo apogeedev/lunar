@@ -1104,3 +1104,59 @@ func TestFixtureLayoutKeepsTheBoardAtItsRootAndTheCatalogBeside(t *testing.T) {
 		t.Fatal("a root outside the temporary directory was accepted")
 	}
 }
+
+func TestPlaceBuildsABoardAtItsFinalRoot(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	must(t, c.CheckName("Placed"))
+	if err := c.CheckName(" "); !errors.Is(err, ErrInvalidName) {
+		t.Fatalf("blank name: %v", err)
+	}
+	r, err := c.Reserve("Placed")
+	must(t, err)
+	if err := c.CheckName("PLACED"); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("reserved name: %v", err)
+	}
+	// A placement that fails leaves the reservation as it was, to try again.
+	boom := errors.New("disk full")
+	if _, err := r.Place(func(string) error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("failing place: %v", err)
+	}
+	if _, err := os.Stat(r.Dir()); err != nil {
+		t.Fatalf("reservation directory lost: %v", err)
+	}
+	var seen string
+	b, err := r.Place(func(root string) error {
+		seen = root
+		write(t, filepath.Join(root, "data"), "x")
+		return nil
+	})
+	must(t, err)
+	if seen != r.Root() || b.Root != r.Root() || b.ID != r.ID() {
+		t.Fatalf("root %q, board %+v", seen, b)
+	}
+	if _, err := os.Stat(r.Dir()); !os.IsNotExist(err) {
+		t.Fatal("the reservation directory remains")
+	}
+	if got := names(t, c); len(got) != 2 {
+		t.Fatalf("boards: %v", got)
+	}
+	if _, err := r.Place(func(string) error { return nil }); !errors.Is(err, ErrNotReserved) {
+		t.Fatalf("second place: %v", err)
+	}
+}
+
+func TestPlacedButNotRecordedBoardIsCompletedOnRecovery(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Crashy")
+	must(t, err)
+	// The process dies after the board was placed and before it was recorded.
+	must(t, os.Remove(r.Dir()))
+	write(t, filepath.Join(r.Root(), "data"), "x")
+	crash(r)
+	got := names(t, open(t, l))
+	if len(got) != 2 || got[1] != "Crashy" {
+		t.Fatalf("boards after recovery: %v", got)
+	}
+}

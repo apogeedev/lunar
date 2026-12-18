@@ -812,3 +812,25 @@ func (c *coordinator) Stop() error {
 	<-c.stopped
 	return c.stopErr
 }
+
+// Adopt starts a board that was published to the catalog by someone else, such
+// as an import, and records it with the others. The board is in the catalog and
+// Status either way: if it cannot start, the error is returned and a Retry may
+// open it.
+func (c *coordinator) Adopt(ctx context.Context, b profile.Board) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if c.isClosing() {
+		return ErrClosing
+	}
+	c.mu.Lock()
+	if c.slots[b.ID] == nil {
+		c.slots[b.ID] = &slot{board: b, state: stateOpening}
+		c.order = append(c.order, b.ID)
+	}
+	c.mu.Unlock()
+	return c.openSlot(ctx, b.ID, false)
+}
+
+// ProfileInfo is the entry of the profiles list for a board.
+func (c *coordinator) ProfileInfo(id string) ProfileInfo { return infoOf(status1(c, id)) }

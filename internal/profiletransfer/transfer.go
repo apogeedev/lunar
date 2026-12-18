@@ -58,6 +58,8 @@ type Summary struct {
 	Runs        int
 	Events      int
 	DesktopData bool // whether the source had desktop state
+	// PermissionMode is the global approval mode the copy carries: "auto" or "yolo".
+	PermissionMode string
 }
 
 // Managed is a source of the running app. The coordinator has stopped every
