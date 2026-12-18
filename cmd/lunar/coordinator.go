@@ -798,12 +798,9 @@ func (m *Maintenance) RetireChecked(ctx context.Context, verify func(ctx context
 	return err
 }
 
-// scopeCard is the card of a notification that is about a board: the board's ID
-// and the card, so that a click can tell the board it came from.
-func scopeCard(board, card string) string { return board + ":" + card }
-
-// unscopeCard splits a scoped card. A card with no board comes from nowhere in
-// the app, and is the card of whatever board is shown.
+// unscopeCard splits the card of a notification sent by a build that put the
+// board's ID in front of the card, "<id>:<card>". A card with no board is of a
+// build with one board, and comes from no board of the app that can be named.
 func unscopeCard(card string) (board, rest string) {
 	if i := strings.IndexByte(card, ':'); i == 32 {
 		return card[:i], card[i+1:]
@@ -811,32 +808,44 @@ func unscopeCard(card string) (board, rest string) {
 	return "", card
 }
 
-// NotificationTarget is what a click on a notification opens, in the board the
-// window shows. A notification of another board, such as one that was deleted
-// and whose card IDs a board now shown also has, opens nothing.
-func (c *coordinator) NotificationTarget(ctx context.Context, card, run string) (string, string, bool) {
-	from, card := unscopeCard(card)
-	if from == "" {
-		// Sent by a build that did not name the board: there is no telling
-		// which board's card it is, so a click opens nothing.
-		return "", "", false
+// NotificationTarget is what a click on a notification of the board with the ID
+// profile opens: that board, and in it the run of the card, the card's
+// conversation if the run is no longer the card's, or nothing (ok false). It is
+// the board of the notification, shown or not; the page switches to it. A
+// board that is gone, does not run or is in maintenance opens nothing, and no
+// other board is ever asked for a card of the same ID. A notification without a
+// board, as an earlier build with one board sent, opens nothing either.
+func (c *coordinator) NotificationTarget(ctx context.Context, profile, card, run string) (string, string, string, bool) {
+	if profile == "" {
+		profile, card = unscopeCard(card)
 	}
-	c.mu.Lock()
-	s := c.currentLocked()
-	if s == nil || s.board.ID != from {
-		c.mu.Unlock()
-		return "", "", false
+	if profile == "" {
+		return "", "", "", false
 	}
-	var l *Lease
-	if s != nil {
-		l, _ = c.leaseLocked(s)
-	}
-	c.mu.Unlock()
-	if l == nil || l.Service.Target == nil {
-		return "", "", false
+	l, err := c.Acquire(profile)
+	if err != nil {
+		return "", "", "", false
 	}
 	defer l.Release()
-	return l.Service.Target(ctx, card, run)
+	if l.Service.Target == nil {
+		return "", "", "", false
+	}
+	card, run, ok := l.Service.Target(ctx, card, run)
+	if !ok {
+		return "", "", "", false
+	}
+	return profile, card, run, true
+}
+
+// BoardName is the name of the board with the ID, as the person sees it, and
+// whether the coordinator has that board.
+func (c *coordinator) BoardName(id string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s := c.slots[id]; s != nil {
+		return s.board.Name, true
+	}
+	return "", false
 }
 
 // unavailable shows why there is no board to show.

@@ -13,7 +13,6 @@ import (
 	"github.com/apogeedev/lunar/internal/desktopenv"
 	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/folderpick"
-	"github.com/apogeedev/lunar/internal/notify"
 	"github.com/apogeedev/lunar/internal/profile"
 )
 
@@ -72,13 +71,14 @@ func runDesktop() error {
 		return applicationOptions{
 			Web: desktopWeb{web}, Picker: picker, Opener: system,
 			Mac: &macApp{Name: name, OpenURL: host.OpenURL, Profiles: boards,
-				// Each board has its own adapter. Until notifications say which
-				// board they are about, only the one in view notifies, as before.
-				Notifier: inViewNotifier{host.Notifier(), boards, b.ID}}}
+				// Each board has its own adapter, and its own watcher with its
+				// own switches; see profileNotifier.
+				Notifier: profileNotifier{host.Notifier(), boards, b.ID}}}
 	}), OnRemoved: func(b profile.Board) {
 		// What the board told the system is no longer anything: withdraw it, and
-		// a click on one that is still shown finds no board to open it in.
-		host.WithdrawNotifications(scopeCard(b.ID, ""))
+		// only it, and a click on one that is still shown finds no board to open
+		// it in.
+		host.WithdrawNotifications(b.ID)
 	}})
 	if err := boards.Start(ctx); err != nil {
 		return err
@@ -96,25 +96,6 @@ func runDesktop() error {
 		Cancel:  func() { boards.Cancel(); picker.Close() },
 		Stop:    boards.Stop,
 	})
-}
-
-// inViewNotifier gives the notifications of one board to the system only while
-// the window shows that board, and is the place for what tells boards apart.
-type inViewNotifier struct {
-	notify.Notifier
-	boards *coordinator
-	id     string
-}
-
-func (n inViewNotifier) Deliver(ctx context.Context, notice notify.Notice) error {
-	if n.boards.Active() != n.id {
-		return nil
-	}
-	// The card carries the board, so that a click on this notification, even
-	// after a switch or the board's deletion, is not read in another board that
-	// has a card of the same ID.
-	notice.CardID = scopeCard(n.id, notice.CardID)
-	return n.Notifier.Deliver(ctx, notice)
 }
 
 // systemURLOpener hands a validated address, as the one argument, to the

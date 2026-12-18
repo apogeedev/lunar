@@ -333,3 +333,17 @@ func TestWatcherRunStopsWithItsContext(t *testing.T) {
 		t.Fatal("read after it returned")
 	}
 }
+
+func TestNoticeInAProfile(t *testing.T) {
+	n := Notice{ID: "r1", Title: Titles[Input], Body: "Card", CardID: "c1", RunID: "r1"}
+	a, b := n.In("pa", "Work"), n.In("pb", "Home")
+	if a.ID == b.ID || a.ID != "pa:r1" || b.ID != "pb:r1" {
+		t.Errorf("identifiers %q %q", a.ID, b.ID)
+	}
+	if a.Profile != "pa" || a.Subtitle != "Work" || a.CardID != "c1" || a.RunID != "r1" || a.Title != n.Title || a.Body != "Card" {
+		t.Errorf("%+v", a)
+	}
+	if n.ID != "r1" || n.Profile != "" {
+		t.Errorf("the original changed: %+v", n)
+	}
+}

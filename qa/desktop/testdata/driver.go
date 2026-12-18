@@ -179,7 +179,9 @@ static char *qaAlert(int button) {
 	return text;
 }
 
-// What a click on a delivered notification reports, from internal/desktop.
+// What a click on a delivered notification reports, from internal/desktop: one
+// that names its profile, and one of an earlier build that names none.
+extern void lunarProfileNotificationClicked(char *profile, char *card, char *run);
 extern void lunarNotificationClicked(char *card, char *run);
 
 // What the Quit menu item does.
@@ -237,6 +239,7 @@ func qaServe(conn net.Conn) {
 			Button  int     `json:"button"`
 			Card    string  `json:"card"`
 			Run     string  `json:"run"`
+			Profile string  `json:"profile"`
 		}
 		answer := map[string]any{}
 		if err := json.Unmarshal(line, &request); err != nil {
@@ -285,9 +288,16 @@ func qaServe(conn net.Conn) {
 				C.free(unsafe.Pointer(text))
 			}
 		case "notificationClick":
-			// What the notification delegate reports for a click on one.
+			// What the notification delegate reports for a click on one. Without
+			// a profile it is one of an earlier build.
 			card, run := C.CString(request.Card), C.CString(request.Run)
-			C.lunarNotificationClicked(card, run)
+			if request.Profile != "" {
+				profile := C.CString(request.Profile)
+				C.lunarProfileNotificationClicked(profile, card, run)
+				C.free(unsafe.Pointer(profile))
+			} else {
+				C.lunarNotificationClicked(card, run)
+			}
 			C.free(unsafe.Pointer(card))
 			C.free(unsafe.Pointer(run))
 			answer["value"] = true

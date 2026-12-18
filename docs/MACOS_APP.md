@@ -83,8 +83,8 @@ The pieces, all in `cmd/lunar`:
 - `serviceFactory` and `appFactory` (`boards.go`) open one board: its lock and an
   `application`. The options of the factory are per board, which is where the
   notification adapter goes (`applicationOptions.Mac.Notifier`; `main_desktop.go`
-  passes the system's, delivering for the board in view only until notifications
-  say which board they are about).
+  passes a `profileNotifier` around the system's, see
+  [Notifications of every profile](#notifications-of-every-profile)).
 - `Acquire` leases a board for one operation; every request holds one. `Quiesce`
   (or `Lease.Quiesce`, for an operation that holds a lease, so it never waits for
   itself) refuses new leases, waits for the held ones and returns a `Maintenance`
@@ -284,9 +284,8 @@ ID and the name the page shows, never a path (unknown fields are refused):
 
 Default is deleted like any board and is not recreated. A reused name gets a
 new ID. The host is told through `coordinatorOptions.OnRemoved`, after the
-operation lock is released; the Mac app withdraws the board's notifications.
-Notifications carry `<board id>:<card>` as their card, and a click on one whose
-board is not the one shown (deleted, or switched away from) opens nothing. QA:
+operation lock is released; the Mac app withdraws the board's notifications,
+and only its. A click on one still shown somewhere opens nothing. QA:
 drive it with the page's binding and session headers like the other profile
 commands.
 
@@ -329,3 +328,50 @@ generation, and a page loaded on an entry of another resets to the Overview.
 - Every refusal or failure emits `failed`; for the app's own command (`lunarHost.switchProfile`) `event.native` is set and the board shows the message. `ready` and `data-profile-ready="true"` come only after the board loaded; a failed load sets `data-profile-ready="failed"` and fires `lunar:profile-failed`.
 - Composer and decision drafts that storage refused are retried by a `beforeQuit` save; the switch is refused while one still cannot be stored.
 - `Activate` and `Quiesce` share `commitMu`, so a maintenance cannot start between the availability check and the publishing of the selection.
+
+## Notifications of every profile
+
+Every board keeps its own watcher (`notify.Watcher`, started by its
+`application`) with its own two switches, Needs input and Finished, in its
+desktop state, while the app runs, whichever board is shown. The system's
+permission is one for the app; nothing ever asks for it but the person's own
+action in Settings. The rules of transitions, the first read as a baseline, a
+failed read and duplicates are those of `internal/notify` and unchanged.
+
+`profileNotifier` (`cmd/lunar/profile_notify.go`) is each board's notifier:
+
+- In front means the window shows this board and Lunar is the active app with
+  its window on screen. Only the board shown is quiet then; the others notify
+  while the person uses Lunar. With the window hidden, every board with a switch
+  on notifies.
+- A notice carries the board: `Subtitle` is its name, shown in the banner under
+  the title; `Profile` its stable ID; and the identifier is `<profile id>:<run
+  id>`, so a notification replaces only the earlier one of the same run of the
+  same profile, never one of a copied board whose run has the same ID.
+- A board the coordinator no longer has delivers nothing.
+
+Payload (`userInfo`): `{"profile": "<id>", "card": "<card id>", "run": "<run id>"}`,
+IDs only, no names or paths. A click is followed by `internal/desktop/clicks.go`:
+it waits for the app, shows the window, asks `coordinator.NotificationTarget`,
+which looks in the notification's board only (leased, so not in maintenance), and
+calls the page's `lunarHost.notification(profile, card, run)`
+(`desktop/platform.js`). On the page's own board that opens the run or the
+card's conversation; on another it is `switchProfile(id, {open: {card, run}})`,
+the same switch as the menu's, which saves first and keeps the conversation for
+the new page, bound to the activation generation. A page that is loading, or
+going away after a committed switch, answers `lunar:not-ready` and the click is
+asked again of the next page, for up to 30 seconds, also on a cold launch. A
+refused switch (dialog open, failed save, profile unavailable or deleted) is
+shown by the board and not retried; nothing opens.
+
+Older payloads: one with no `profile` whose card is `<32-char id>:<card>` (the
+first build with profiles) opens in that board. One with neither (a build with
+one board) names no board and only shows the window: no board is guessed, since
+copies share card IDs. Deleting a profile withdraws, delivered or pending, the
+notifications whose `profile` is its ID or whose card starts with `<id>:`.
+
+QA seams (`qa/desktop`): the notification double `testdata/qa_notify.go` logs
+`deliver` entries with `id`, `title`, `subtitle`, `body`, `profile`, `card` and
+`run`. The driver's `notificationClick(card, run, profile)` calls
+`lunarProfileNotificationClicked`; without `profile` it calls
+`lunarNotificationClicked`, the path of a payload with no profile.

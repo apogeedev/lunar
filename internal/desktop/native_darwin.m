@@ -206,9 +206,13 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
          withCompletionHandler:(void (^)(void))done {
 	if ([response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
 		NSDictionary *info = response.notification.request.content.userInfo;
-		id card = info[@"card"], run = info[@"run"];
+		id profile = info[@"profile"], card = info[@"card"], run = info[@"run"];
+		// One of an earlier build has no profile: Go decides what that opens.
+		if (![profile isKindOfClass:[NSString class]]) {
+			profile = @"";
+		}
 		if ([card isKindOfClass:[NSString class]] && [run isKindOfClass:[NSString class]]) {
-			lunarNotificationClicked((char *)[card UTF8String], (char *)[run UTF8String]);
+			lunarProfileNotificationClicked((char *)[profile UTF8String], (char *)[card UTF8String], (char *)[run UTF8String]);
 		}
 	}
 	done();
@@ -258,15 +262,21 @@ void lunarRequestNotifications(uintptr_t handle) {
 		}];
 }
 
-void lunarDeliverNotification(const char *identifier, const char *title, const char *body,
-                              const char *card, const char *run, uintptr_t handle) {
+void lunarDeliverNotification(const char *identifier, const char *title, const char *subtitle, const char *body,
+                              const char *profile, const char *card, const char *run, uintptr_t handle) {
 	@autoreleasepool {
+		// The identifier names the profile and the run, so a notification replaces
+		// only the earlier one of the same run of the same profile.
 		NSString *ident = [NSString stringWithUTF8String:identifier];
 		UNMutableNotificationContent *content = [[[UNMutableNotificationContent alloc] init] autorelease];
 		content.title = [NSString stringWithUTF8String:title] ?: @"";
+		content.subtitle = [NSString stringWithUTF8String:subtitle] ?: @"";
 		content.body = [NSString stringWithUTF8String:body] ?: @"";
 		content.sound = UNNotificationSound.defaultSound;
+		// The profile's stable ID, never its name or a path: what a click opens is
+		// looked up in that profile only.
 		content.userInfo = @{
+			@"profile" : [NSString stringWithUTF8String:profile] ?: @"",
 			@"card" : [NSString stringWithUTF8String:card] ?: @"",
 			@"run" : [NSString stringWithUTF8String:run] ?: @"",
 		};
@@ -280,14 +290,25 @@ void lunarDeliverNotification(const char *identifier, const char *title, const c
 	}
 }
 
+// ofProfile says whether a notification's payload is of the profile: it names
+// the profile, or, as an earlier build sent it, its card starts with the
+// profile's ID and a colon.
+static BOOL ofProfile(NSDictionary *info, NSString *want) {
+	id profile = info[@"profile"], card = info[@"card"];
+	if ([profile isKindOfClass:[NSString class]] && [profile length] > 0) {
+		return [profile isEqualToString:want];
+	}
+	return [card isKindOfClass:[NSString class]] && [card hasPrefix:[want stringByAppendingString:@":"]];
+}
+
 // lunarWithdrawNotifications removes the notifications, delivered or still
-// pending, whose card begins with prefix: those of one board.
-void lunarWithdrawNotifications(const char *prefix) {
+// pending, of one profile, and of no other.
+void lunarWithdrawNotifications(const char *profile) {
 	@autoreleasepool {
 		if (!NSBundle.mainBundle.bundleIdentifier) {
 			return;
 		}
-		NSString *want = [NSString stringWithUTF8String:prefix];
+		NSString *want = [NSString stringWithUTF8String:profile];
 		if (want.length == 0) {
 			return;
 		}
@@ -295,8 +316,7 @@ void lunarWithdrawNotifications(const char *prefix) {
 		[center getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *list) {
 			NSMutableArray *ids = [NSMutableArray array];
 			for (UNNotification *n in list) {
-				NSString *card = n.request.content.userInfo[@"card"];
-				if ([card isKindOfClass:[NSString class]] && [card hasPrefix:want]) {
+				if (ofProfile(n.request.content.userInfo, want)) {
 					[ids addObject:n.request.identifier];
 				}
 			}
@@ -305,8 +325,7 @@ void lunarWithdrawNotifications(const char *prefix) {
 		[center getPendingNotificationRequestsWithCompletionHandler:^(NSArray<UNNotificationRequest *> *list) {
 			NSMutableArray *ids = [NSMutableArray array];
 			for (UNNotificationRequest *r in list) {
-				NSString *card = r.content.userInfo[@"card"];
-				if ([card isKindOfClass:[NSString class]] && [card hasPrefix:want]) {
+				if (ofProfile(r.content.userInfo, want)) {
 					[ids addObject:r.identifier];
 				}
 			}

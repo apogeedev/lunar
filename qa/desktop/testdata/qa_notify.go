@@ -9,7 +9,8 @@
 // nothing is shown: the file "permission" there holds what the system allows
 // (absent: not asked yet), "answer" what the person would answer when asked
 // (absent: allow), and "log.jsonl" gets a line for each question and each
-// notification. Whether Lunar is in front is still asked of AppKit.
+// notification: op "deliver" with id (the profile's ID, a colon and the run's),
+// title, subtitle (the profile's name), body, profile (its ID), card and run. Whether Lunar is in front is still asked of AppKit.
 
 package desktop
 
@@ -76,7 +77,8 @@ func (c *qaCenter) Request(context.Context) (notify.Permission, error) {
 }
 
 func (c *qaCenter) Deliver(_ context.Context, n notify.Notice) error {
-	return c.log(map[string]string{"op": "deliver", "id": n.ID, "title": n.Title, "body": n.Body, "card": n.CardID, "run": n.RunID})
+	return c.log(map[string]string{"op": "deliver", "id": n.ID, "title": n.Title, "subtitle": n.Subtitle, "body": n.Body,
+		"profile": n.Profile, "card": n.CardID, "run": n.RunID})
 }
 
 func (c *qaCenter) Foreground(ctx context.Context) bool { return c.system.Foreground(ctx) }

@@ -459,8 +459,8 @@ func TestNoBoardRunningSaysWhy(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "it &lt;b&gt;broke") || strings.Contains(rec.Body.String(), "<b>broke") {
 		t.Errorf("%d %s", rec.Code, rec.Body)
 	}
-	if _, _, ok := c.NotificationTarget(context.Background(), "c", ""); ok {
-		t.Error("a notification target without a board")
+	if _, _, _, ok := c.NotificationTarget(context.Background(), def.ID, "c", ""); ok {
+		t.Error("a notification target in a board that does not run")
 	}
 }
 

@@ -479,10 +479,12 @@ async function notifications(desktop, app, seed, cards) {
   await sleep(5000);
   const shown = delivered(desktop);
   const byRun = Object.fromEntries(shown.map((entry) => [entry.run, entry]));
-  check("once each, with the right title and card", shown.length === 2 && byRun[asking]?.title === "Needs your input" && byRun[asking]?.card === cards.ask
-    && byRun[working]?.title === "Agent finished" && byRun[working]?.card === cards.work && byRun[working]?.id === working, JSON.stringify(shown));
+  const profile = await app.evaluate(() => document.querySelector('meta[name="lunar-profile"]')?.content);
+  check("once each, with the right title, card and profile", shown.length === 2 && byRun[asking]?.title === "Needs your input" && byRun[asking]?.card === cards.ask
+    && byRun[working]?.title === "Agent finished" && byRun[working]?.card === cards.work && byRun[working]?.id === `${profile}:${working}`
+    && shown.every((entry) => entry.profile === profile && entry.subtitle), JSON.stringify(shown));
 
-  await app.notificationClick(cards.work, working);
+  await app.notificationClick(cards.work, working, byRun[working]?.profile);
   check("a click shows the window", await until(async () => (await app.window()).visible === 1, 10000));
   check("with that run's conversation", await until(async () => (await app.evaluate(() => location.hash)).startsWith(`#conversation=${cards.work}`), 10000), await app.evaluate(() => location.hash));
   await front(desktop, app);

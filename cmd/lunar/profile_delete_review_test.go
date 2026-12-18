@@ -189,12 +189,13 @@ func TestNotificationOfADeletedBoardOpensNothing(t *testing.T) {
 		x.gone = append(x.gone, b)
 		x.mu.Unlock()
 	}
-	// Default is shown; the card of Alpha has the same ID in both.
-	if card, _, ok := x.c.NotificationTarget(ctx, scopeCard(x.def.ID, "lunar-1"), "r"); !ok || card != "lunar-1@Default" {
-		t.Errorf("own board: %q %v", card, ok)
+	// Default is shown; the card of Alpha has the same ID in both. A click opens
+	// it in the board of the notification, which the page switches to.
+	if board, card, _, ok := x.c.NotificationTarget(ctx, x.def.ID, "lunar-1", "r"); !ok || board != x.def.ID || card != "lunar-1@Default" {
+		t.Errorf("own board: %q %q %v", board, card, ok)
 	}
-	if _, _, ok := x.c.NotificationTarget(ctx, scopeCard(x.a.ID, "lunar-1"), "r"); ok {
-		t.Error("a notification of another board opened a card here")
+	if board, card, _, ok := x.c.NotificationTarget(ctx, x.a.ID, "lunar-1", "r"); !ok || board != x.a.ID || card != "lunar-1@Alpha" {
+		t.Errorf("a notification of another board: %q %q %v", board, card, ok)
 	}
 	if _, err := x.remove(t, x.a); err != nil {
 		t.Fatal(err)
@@ -202,15 +203,15 @@ func TestNotificationOfADeletedBoardOpensNothing(t *testing.T) {
 	if len(x.gone) != 1 {
 		t.Fatalf("host told %v", x.gone)
 	}
-	if _, _, ok := x.c.NotificationTarget(ctx, scopeCard(x.a.ID, "lunar-1"), "r"); ok {
-		t.Error("a notification of the deleted board opened a card")
+	if board, card, _, ok := x.c.NotificationTarget(ctx, x.a.ID, "lunar-1", "r"); ok {
+		t.Errorf("a notification of the deleted board opened %q in %q", card, board)
 	}
 	// The name, reused, is another board.
 	again, err := x.c.Add(ctx, "Alpha")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := x.c.NotificationTarget(ctx, scopeCard(x.a.ID, "lunar-1"), "r"); ok {
+	if _, _, _, ok := x.c.NotificationTarget(ctx, x.a.ID, "lunar-1", "r"); ok {
 		t.Errorf("an old notification reached %s", again.Name)
 	}
 }
@@ -240,12 +241,18 @@ func TestDeleteFailsWhenTheBoardDoesNotStop(t *testing.T) {
 	}
 }
 
-// A notification sent by an earlier build names no board, so a click on it opens
-// nothing, even where a card has its ID.
+// A notification sent by an earlier build with one board names no board, so a
+// click on it opens nothing, even where a card has its ID. One whose card
+// carries the board in front, as the first build with profiles sent, opens in
+// that board.
 func TestUnscopedNotificationOpensNothing(t *testing.T) {
 	x := threeBoards(t)
-	if _, _, ok := x.c.NotificationTarget(context.Background(), "lunar-1", "r"); ok {
+	ctx := context.Background()
+	if _, _, _, ok := x.c.NotificationTarget(ctx, "", "lunar-1", "r"); ok {
 		t.Error("an unscoped notification opened a card")
+	}
+	if board, card, _, ok := x.c.NotificationTarget(ctx, "", x.a.ID+":lunar-1", "r"); !ok || board != x.a.ID || card != "lunar-1@Alpha" {
+		t.Errorf("a card scoped by an earlier build: %q %q %v", board, card, ok)
 	}
 }
 

@@ -69,9 +69,22 @@ var Titles = map[Kind]string{Input: "Needs your input", Finish: "Agent finished"
 // Notice is one notification. One with the ID of a shown one replaces it, and
 // alerts again.
 type Notice struct {
-	ID            string // the run's
+	ID            string // the run's; In makes it the profile's run's
 	Title, Body   string
 	CardID, RunID string // what a click opens
+	// Profile is the stable ID of the board the run is of, and Subtitle its name
+	// as the person sees it. Both are empty for a notice of no profile.
+	Profile, Subtitle string
+}
+
+// In is the notice as one of the profile with this ID and name. Its ID then
+// names the profile too, so that the notice of a run replaces only the earlier
+// one of the same run of the same profile, never one of a copied board whose
+// run has the same ID.
+func (n Notice) In(profile, name string) Notice {
+	n.Profile, n.Subtitle = profile, name
+	n.ID = profile + ":" + n.ID
+	return n
 }
 
 // Notifier is the system's side.
@@ -82,8 +95,10 @@ type Notifier interface {
 	// the answer. Call it only on the person's own action.
 	Request(ctx context.Context) (Permission, error)
 	Deliver(ctx context.Context, n Notice) error
-	// Foreground says whether the person is looking at Lunar. When unsure it says
-	// yes, which costs a notification rather than adding one.
+	// Foreground says whether the person is looking at what this notifier
+	// notifies about: Lunar, or in the Mac app the profile shown while Lunar is
+	// in front. When unsure it says yes, which costs a notification rather than
+	// adding one.
 	Foreground(ctx context.Context) bool
 }
 

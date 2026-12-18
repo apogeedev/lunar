@@ -160,7 +160,11 @@ What stands for what, beyond the list under [the agent journey](#the-agent-journ
   apps, and the system's notification center is a recorder that answers "allow"
   without asking you and shows nothing. Whether Lunar is in front, which decides
   whether to notify, is still asked of AppKit. A notification click is the call
-  that the system's click makes, not a click on a banner.
+  that the system's click makes, not a click on a banner. Delivered entries carry
+  the profile (`profile`, `subtitle`, and `id` as `<profile>:<run>`); pass the
+  entry's `profile` to `notificationClick` as the system would, or leave it out
+  for a payload of an earlier build. See docs/MACOS_APP.md, Notifications of
+  every profile.
 - Web and mail addresses go to the fake `open` on the run's search path, in every
   journey here. No page leaves the Mac.
 - The quit alert is answered as a click on its button would be.

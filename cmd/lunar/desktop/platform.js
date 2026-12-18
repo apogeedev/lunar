@@ -55,6 +55,8 @@ if (globalThis.history) {
 }
 
 const PENDING = "lunar.pending-open";
+// What internal/desktop takes for "call again once the page is ready".
+const NOT_READY = "lunar:not-ready";
 
 const commands = {};
 const saves = new Set();
@@ -172,7 +174,31 @@ globalThis.lunarHost = {
       throw error;
     }
   },
-  switchProfile: (id, open) => switcher ? switcher(id, open) : Promise.reject(new Error("The page is not ready.")),
+  switchProfile: (id, open) => switcher ? switcher(id, open) : Promise.reject(new Error(NOT_READY)),
+  // A click on a notification of the board `id`: its run, or the card's
+  // conversation with no run. On this page's board it opens here; on another it
+  // goes through the same switch as the menu and Settings, which saves first and
+  // keeps the conversation for the page that board gets. Nothing of the card is
+  // ever looked for in another board. NOT_READY tells the app to call again: the
+  // page is still loading, or is going away for a switch that has committed, and
+  // the next page takes the click.
+  async notification(id, card, run) {
+    if (typeof id !== "string" || !id || typeof card !== "string" || !card) throw new Error("lunar:invalid-notification");
+    while (transition) {
+      const t = transition;
+      await t.done;
+      if (t.committed) throw new Error(NOT_READY);
+    }
+    if (!switcher) throw new Error(NOT_READY);
+    if (id === profile) return this.open(card, run);
+    try {
+      await switcher(id, { card, run: run || null });
+    } catch (error) {
+      // This page is being replaced; the next one is asked again.
+      if (error?.code === "switching" || error?.reloading) throw new Error(NOT_READY);
+      throw error;
+    }
+  },
   settings() {
     if (transition) return; // the board it would show is changing
     return commands.settings?.();

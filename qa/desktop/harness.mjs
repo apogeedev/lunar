@@ -436,8 +436,10 @@ class App {
   // also answers it as that button would.
   alert(button = 0) { return this.#ask({ op: "alert", button }, 5); }
 
-  // What a click on a delivered notification of the run reports to the app.
-  notificationClick(card, run) { return this.#ask({ op: "notificationClick", card, run }, 5); }
+  // What a click on a delivered notification of the run reports to the app:
+  // `profile` is the "profile" of its log entry; without it, the click is one on
+  // a notification of an earlier build, which names no profile.
+  notificationClick(card, run, profile = "") { return this.#ask({ op: "notificationClick", card, run, profile }, 5); }
 
   // Chooses Quit, as the menu item does, and returns at once.
   askToQuit() { return this.#ask({ op: "quit" }, 5); }

@@ -42,7 +42,7 @@ void lunarCallPageWith(const char *name, const char *args, bool required, uintpt
 // Notifications. A process that is no app bundle has none.
 bool lunarNotificationsSupported(void);
 
-// Sends clicks on Lunar's notifications to lunarNotificationClicked. Call it
+// Sends clicks on Lunar's notifications to lunarProfileNotificationClicked. Call it
 // before the app has finished launching, so that a click that launched it counts.
 void lunarInstallNotificationDelegate(void);
 
@@ -50,9 +50,13 @@ void lunarInstallNotificationDelegate(void);
 // permission (0 undecided, 1 granted, 2 denied) or a failure.
 void lunarNotificationPermission(uintptr_t handle);
 void lunarRequestNotifications(uintptr_t handle);
-void lunarDeliverNotification(const char *identifier, const char *title, const char *body,
-                              const char *card, const char *run, uintptr_t handle);
-void lunarWithdrawNotifications(const char *prefix);
+// The banner shows title, subtitle (the profile's name; none if empty) and body.
+// A click reports profile, card and run to lunarProfileNotificationClicked.
+void lunarDeliverNotification(const char *identifier, const char *title, const char *subtitle, const char *body,
+                              const char *profile, const char *card, const char *run, uintptr_t handle);
+// Removes the notifications, delivered or pending, of the profile with the ID,
+// including those of a build that put the ID in front of the card.
+void lunarWithdrawNotifications(const char *profile);
 
 // Reports to lunarForegroundAnswered, on the main thread, whether Lunar is the
 // active app with its window on screen. Any thread, once the app runs.

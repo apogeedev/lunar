@@ -28,7 +28,9 @@ type notifier struct{ h *Host }
 func (h *Host) Notifier() notify.Notifier { return notifier{h} }
 
 // OnNotificationClick sets what a click on a notification opens. Until it is
-// set, and after Quit, a click only shows the window.
+// set, and after Quit, a click only shows the window. What it opens, the page
+// opens through lunarHost.notification of desktop/platform.js: in the board it
+// shows, or after switching to the target's as a manual switch does.
 func (h *Host) OnNotificationClick(target Target) { h.clicks.setTarget(target) }
 
 type answer struct {
@@ -66,20 +68,27 @@ func (n notifier) Deliver(ctx context.Context, notice notify.Notice) error {
 	if !C.lunarNotificationsSupported() {
 		return errors.New("notifications are unsupported")
 	}
-	strs := []*C.char{C.CString(notice.ID), C.CString(notice.Title), C.CString(notice.Body), C.CString(notice.CardID), C.CString(notice.RunID)}
+	strs := []*C.char{C.CString(notice.ID), C.CString(notice.Title), C.CString(notice.Subtitle), C.CString(notice.Body),
+		C.CString(notice.Profile), C.CString(notice.CardID), C.CString(notice.RunID)}
 	defer func() {
 		for _, s := range strs {
 			C.free(unsafe.Pointer(s))
 		}
 	}()
-	_, err := ask(ctx, func(h C.uintptr_t) { C.lunarDeliverNotification(strs[0], strs[1], strs[2], strs[3], strs[4], h) })
+	_, err := ask(ctx, func(h C.uintptr_t) {
+		C.lunarDeliverNotification(strs[0], strs[1], strs[2], strs[3], strs[4], strs[5], strs[6], h)
+	})
 	return err
 }
 
-// WithdrawNotifications removes from the system the notifications whose card
-// begins with prefix, and makes a later click on one that is gone do nothing.
-func (h *Host) WithdrawNotifications(prefix string) {
-	cs := C.CString(prefix)
+// WithdrawNotifications removes from the system the notifications, shown or
+// pending, of the profile with the ID, and those of no other profile. A click on
+// one still shown somewhere finds no profile to open it in.
+func (h *Host) WithdrawNotifications(profile string) {
+	if profile == "" {
+		return
+	}
+	cs := C.CString(profile)
 	defer C.free(unsafe.Pointer(cs))
 	C.lunarWithdrawNotifications(cs)
 }
@@ -126,21 +135,37 @@ func lunarForegroundAnswered(handle C.uintptr_t, front C.bool) {
 // hostClicks is the Host's, for the notification delegate.
 var hostClicks atomic.Pointer[clicks]
 
-//export lunarNotificationClicked
-func lunarNotificationClicked(card, run *C.char) {
+// lunarProfileNotificationClicked is a click on a notification that names its
+// profile, as the delegate reports it; profile is empty for one that does not.
+//
+//export lunarProfileNotificationClicked
+func lunarProfileNotificationClicked(profile, card, run *C.char) {
 	if c := hostClicks.Load(); c != nil {
-		c.click(C.GoString(card), C.GoString(run))
+		c.click(C.GoString(profile), C.GoString(card), C.GoString(run))
 	}
 }
 
-// openTarget has the page open run of card, or the card's conversation without
-// a run. errNotReady says to try again.
-func (h *Host) openTarget(ctx context.Context, card, run string) error {
-	args, err := json.Marshal([]any{card, run})
+// lunarNotificationClicked is a click on a notification without a profile of
+// its own: one of an earlier build, whose card may carry the profile's ID in
+// front ("<id>:<card>") or no profile at all. Kept for the QA driver too.
+//
+//export lunarNotificationClicked
+func lunarNotificationClicked(card, run *C.char) {
+	if c := hostClicks.Load(); c != nil {
+		c.click("", C.GoString(card), C.GoString(run))
+	}
+}
+
+// openTarget has the page open run of card of profile, or the card's
+// conversation without a run, switching to the profile first through the switch
+// of profiles.js if the page is of another. errNotReady says to try again: the
+// page has not loaded, or is being replaced by a switch.
+func (h *Host) openTarget(ctx context.Context, profile, card, run string) error {
+	args, err := json.Marshal([]any{profile, card, run})
 	if err != nil {
 		return err
 	}
-	err = h.callPageWith(ctx, "open", string(args), true)
+	err = h.callPageWith(ctx, "notification", string(args), true)
 	if err != nil && err.Error() == "lunar:not-ready" {
 		return errNotReady
 	}
