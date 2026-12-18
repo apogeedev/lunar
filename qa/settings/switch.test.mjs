@@ -74,6 +74,24 @@ test("selecting the shown profile does nothing", async () => {
   assert.equal(navigations.length, 0);
 });
 
+test("Quit that began saving first refuses a new switch, and a failed Quit allows it again", async () => {
+  reset();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let fail = true;
+  const undo = platform.beforeQuit(async () => { await gate; if (fail) throw new Error("disk full"); });
+  const quit = globalThis.lunarHost.save();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(platform.quitStarted(), true);
+  await assert.rejects(switchProfile("board-b"), { code: "quitting" });
+  assert.equal(switchCalls().length, 0, "no activation was asked of the app");
+  release();
+  await assert.rejects(quit, /disk full/);
+  assert.equal(platform.quitStarted(), false, "the person stayed in the app");
+  fail = false;
+  undo();
+});
+
 test("an open dialog refuses the switch before anything is saved or sent", async () => {
   reset();
   let saved = 0;
@@ -328,19 +346,24 @@ test("the fence is up before the started listeners run and through the saves", a
   root.inert = false;
 });
 
-test("a conversation to open survives a save that outlasts the handoff's expiry", async () => {
+test("a conversation to open is bound to the activation, not to a clock", async () => {
   const p = await fresh();
   reset();
-  reply = () => [200, { id: "board-b", changed: true, generation: 2 }];
+  // The save and the app's answer both outlast any former expiry.
   const realNow = Date.now;
   let skew = 0;
   Date.now = () => realNow() + skew;
   const undo = platform.beforeQuit(() => { skew += 61500; });
+  globalThis.fetch = async (path, options = {}) => {
+    sent.push({ path, method: options.method ?? "GET", body: options.body });
+    if (path.endsWith("/switch")) skew += 61500;
+    return { ok: true, status: 200, json: async () => (path === "/api/session" ? { token: "t" } : { id: "board-b", changed: true, generation: 2 }) };
+  };
   try {
     await p.switchProfile("board-b", { open: { card: "c7", run: "r7" } });
     const pending = JSON.parse(store.get("lunar.pending-open"));
-    assert.deepEqual([pending.profile, pending.card, pending.run], ["board-b", "c7", "r7"]);
-    assert.ok(Date.now() - pending.at < 60000, "it is fresh when the new page reads it");
+    assert.deepEqual([pending.profile, pending.card, pending.run, pending.after], ["board-b", "c7", "r7", 1]);
+    assert.equal("at" in pending, false, "no expiry; the page served for a later generation takes it");
   } finally {
     Date.now = realNow;
     undo();

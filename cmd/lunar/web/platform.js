@@ -18,6 +18,7 @@ export const scoped = (name) => name;
 export const holdBusy = () => () => {};
 export const busyReason = () => null;
 export const switchActive = () => false;
+export const quitStarted = () => false;
 export const beginSwitch = () => ({ commit() {}, end() {} });
 
 // Runs the saves registered with beforeQuit, which a browser has none of.

@@ -17,7 +17,7 @@
 // touch the new one, and the new page has no history entry, dialog, timer or
 // cached promise of the old.
 import { createProfile, loadProfiles, retirePage, switchProfileCommand } from "./adapter.js";
-import { beginSwitch, busyReason, host, openAfterSwitch, profile, registerSwitch, saveAll } from "./platform.js";
+import { beginSwitch, busyReason, host, openAfterSwitch, profile, quitStarted, registerSwitch, saveAll } from "./platform.js";
 
 // Why a switch did not happen, as error.code.
 //   unsupported       not the Mac app
@@ -134,6 +134,7 @@ async function attempt(id, options = {}) {
 async function perform(id, { open, from } = {}) {
   if (host !== "mac") throw new SwitchError("unsupported");
   if (committed) throw new SwitchError("switching");
+  if (quitStarted()) throw new SwitchError("quitting");
   if (typeof id !== "string" || !id) throw new SwitchError("invalid_selection");
   // The board this page shows: nothing to do, and nothing saved or reloaded.
   if (id === profile) return { ok: true, changed: false, id };
@@ -161,7 +162,8 @@ async function perform(id, { open, from } = {}) {
     }
     // The notification's conversation is kept for the page the switch loads, as a
     // precondition: if it cannot be kept, nothing changes. It is kept after the
-    // saves, which may take long, so its expiry runs from the activation.
+    // saves. It is bound to the activation generation, not to a clock, so a slow
+    // save or a slow answer cannot lose it.
     if (open?.card) {
       try {
         unhand = openAfterSwitch(id, open.card, open.run);

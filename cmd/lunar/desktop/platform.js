@@ -55,9 +55,6 @@ if (globalThis.history) {
 }
 
 const PENDING = "lunar.pending-open";
-// From the moment the switch commits to the page's first look at it: a load, not
-// a wait on the person.
-const PENDING_MS = 60000;
 
 const commands = {};
 const saves = new Set();
@@ -67,7 +64,7 @@ let waiting = null;
 try {
   const pending = JSON.parse(sessionStorage.getItem(PENDING));
   sessionStorage.removeItem(PENDING);
-  if (pending && pending.profile === profile && Date.now() - pending.at < PENDING_MS) waiting = [pending.card, pending.run || null];
+  if (pending && pending.profile === profile && Number(generation) > Number(pending.after)) waiting = [pending.card, pending.run || null];
 } catch (error) {
   console.warn(error);
 }
@@ -76,7 +73,7 @@ try {
 // Throws if it cannot be kept, so the switch is refused before it commits and
 // the conversation is never lost silently. Returns what takes it back.
 export function openAfterSwitch(target, card, run) {
-  sessionStorage.setItem(PENDING, JSON.stringify({ profile: target, card, run: run || null, at: Date.now() }));
+  sessionStorage.setItem(PENDING, JSON.stringify({ profile: target, card, run: run || null, after: Number(generation) }));
   return () => {
     try { sessionStorage.removeItem(PENDING); } catch (error) { console.warn(error); }
   };
@@ -132,6 +129,10 @@ export function holdBusy(reason) {
 }
 // Whether a switch is under way or has committed: nothing may open a dialog.
 export const switchActive = () => transition !== null;
+// Whether Quit has begun to save: no switch is admitted then, so the app never
+// exits with an activation pending. Cleared if Quit fails (the person stays).
+let quitting = false;
+export const quitStarted = () => quitting;
 export const busyReason = () => [...busy][0]?.reason ?? null;
 
 // The switch in flight, if any: { committed, done }. A Quit or a menu command
@@ -163,7 +164,13 @@ globalThis.lunarHost = {
       await t.done;
       if (t.committed) return;
     }
-    return saveAll();
+    quitting = true;
+    try {
+      await saveAll();
+    } catch (error) {
+      quitting = false;
+      throw error;
+    }
   },
   switchProfile: (id, open) => switcher ? switcher(id, open) : Promise.reject(new Error("The page is not ready.")),
   settings() {
