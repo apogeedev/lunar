@@ -659,6 +659,8 @@ func TestCorruptCatalogFailsSafely(t *testing.T) {
 		"foreign key":         `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"` + strings.Repeat("b", 32) + `","name":"A","seq":1,"state":"ready"}]}`,
 		"no board left":       `{"version":1,"next_seq":2,"boards":[]}`,
 		"staging last active": `{"version":1,"next_seq":3,"last_active":"` + strings.Repeat("c", 32) + `","boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"default","name":"Default","seq":1,"state":"ready"},{"id":"` + strings.Repeat("c", 32) + `","key":"` + strings.Repeat("c", 32) + `","name":"X","seq":2,"state":"staging"}]}`,
+		"staging legacy key":  `{"version":1,"next_seq":3,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"` + strings.Repeat("a", 32) + `","name":"Kept","seq":1,"state":"ready"},{"id":"` + strings.Repeat("c", 32) + `","key":"default","name":"Sneak","seq":2,"state":"staging"}]}`,
+		"renamed legacy":      `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"default","name":"Evil","seq":1,"state":"ready"}]}`,
 		"bad name":            `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"default","name":" A","seq":1,"state":"ready"}]}`,
 	}
 	for name, content := range cases {

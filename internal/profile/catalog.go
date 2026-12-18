@@ -768,7 +768,7 @@ func decode(data []byte) (*manifest, error) {
 		if !idPattern.MatchString(e.ID) || !keyPattern.MatchString(e.Key) {
 			return nil, fmt.Errorf("bad id or root key in %+v", e)
 		}
-		if e.Key != e.ID && e.Key != legacyKey {
+		if e.Key != e.ID && (e.Key != legacyKey || e.State == stateStaging || e.Name != "Default") {
 			return nil, fmt.Errorf("root key %q of board %s is not its own", e.Key, e.ID)
 		}
 		if e.State != stateStaging && e.State != stateReady && e.State != stateRemoving {
