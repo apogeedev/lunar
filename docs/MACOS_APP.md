@@ -210,6 +210,60 @@ app board, the profiles folder, or anything containing or inside them); 400
 current board and the source as they were and removes its staging; cancelling the
 request before the board is published stops the copy.
 
+### Exporting a profile as a fresh folder
+
+`POST /api/desktop/profiles/commands/export` copies any profile that runs, the
+one shown included, into a new folder that `lunar -data` serves and that Import
+takes. It has the same three actions, headers and native panel as import (a
+second panel is `409 picker_busy`, a second export `409 export_busy`); no request
+carries a path. Export is copy only: it registers no folder and no profile and
+changes no selection.
+
+- `{"action":"choose","profile","saved"}` opens the panel and waits for the
+  PARENT folder. The board is not held while the panel is open. A cancelled panel
+  is `200 {"status":"cancelled"}`; otherwise `200 {"status":"ready","selection",
+  "expiresIn":120,"profile":{id,name},"parent","destination","notes"}`. The
+  destination is `<parent>/Lunar export - <name>`, the name reduced to letters,
+  digits, spaces and `.-_()`, with ` 2`, ` 3`… added if the name is taken (a
+  dangling link counts as taken). Settings shows the destination, says the copy
+  can hold private prompts, conversations, drafts, settings and absolute folder
+  paths, that repositories, sign-ins and live sessions do not transfer, and that
+  the source stays as it is.
+- `{"action":"confirm","selection","saved"}` holds the board, checks that no run
+  has not ended, copies and publishes in one step, and answers `201 {"status":
+  "exported","path","profile","settings","notes"}`. `path` is the exact folder
+  made; show it. The folder holds `board/db.sqlite`, `runs/db.sqlite`,
+  `.bdd/bdd.sqlite` and `desktop/db.sqlite` directly in it (no archive, no extra
+  level), private to the person, and nothing is overwritten or merged.
+- `{"action":"cancel","selection"}` is `204`.
+
+`saved` is `true` only after the page's desktop records are stored (the `saved()`
+of `desktop-state.js` resolved: nothing pending, failed or too large), and it is
+required, on both steps, when the profile is the page's own: otherwise
+`409 unsaved_changes` (`retry` true). Browser storage is separate from the copy;
+the desktop drafts are kept for reimport.
+
+While the copy is made the board is in maintenance: its requests answer `503
+maintenance` (a page waits and retries), nothing is launched, and its loops
+(reconcile, drive, summarize) are paused until the copy ends, on every path, and
+then go on with the same session, services and agents. The request's own lease is
+given up first, so the export never waits for itself. The board's live state is
+rechecked under that hold; no supervisor is opened or stopped. Other boards, the
+selection and their agents are not touched.
+
+Refusals are `{"error","message","retry"}`, `retry` saying the same selection is
+still held and may be confirmed again: 409 `profile_unavailable` (does not run),
+`profile_busy` (requests or other maintenance did not end in time; retry),
+`profile_live_runs` (retry), `source_changed` (retry), `destination_exists`,
+`destination_changed` (the parent was replaced), `selection_expired`, `cancelled`;
+422 `destination_invalid` (missing, not a folder, relative), `destination_managed`
+(an app folder or profile, anything inside one, aliases included, or a parent that
+would hold the copy inside its own source), `destination_not_writable` (retry);
+404 `profile_not_found`; 400 `invalid`; 500 `export_failed` (such as a full disk;
+retry); 503 `shutting_down`. A refused, failed or cancelled request leaves no
+folder, staging or hold behind and the board usable; ending the request stops the
+copy.
+
 ## What is in the app
 
 - `Contents/MacOS/Lunar`, with the web page embedded, except in `dev`. It uses only libraries that

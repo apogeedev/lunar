@@ -58,6 +58,10 @@ type boardService struct {
 	Target func(ctx context.Context, card, run string) (string, string, bool)
 	// Lock is the board's profile lock. The coordinator closes it after Stop.
 	Lock *profile.Lock
+	// Pause holds back the board's background work and waits for what it
+	// started. The returned function lets it go on. It fails with ErrNotIdle if
+	// that does not end in time. Nil if the board cannot be paused.
+	Pause func(ctx context.Context) (resume func(), err error)
 	// Halt ends the background work that can start agents and waits for it,
 	// leaving the stores readable. Nil if there is none to end.
 	Halt func()
@@ -88,6 +92,9 @@ var (
 	errKeepClosed = errors.New("the folder of the board is not the one that was held")
 	// ErrClosing means the app is quitting.
 	ErrClosing = errors.New("the app is quitting")
+	// ErrNotIdle means the background work of a board did not end in time to
+	// pause it.
+	ErrNotIdle = errors.New("the board's background work has not ended")
 	// ErrStaleProfile means a page or a caller refers to a board that is not the
 	// one shown any more, or was shown in an earlier generation.
 	ErrStaleProfile  = errors.New("the page belongs to a board that is no longer shown")
@@ -791,6 +798,60 @@ func (m *Maintenance) RetireChecked(ctx context.Context, verify func(ctx context
 		}
 		c.mu.Unlock()
 		err = lockErr
+	})
+	if !ran {
+		return errors.New("the maintenance has ended")
+	}
+	return err
+}
+
+// Paused holds back, for at most wait, the board's background work, its loops that launch, drive,
+// reconcile and summarize, waits for what they started, calls fn with the folder
+// of the board and its exclusive profile lock, and lets the board go on, whatever
+// fn returns. The board stays open with the same services, sessions and agents:
+// it is for work that reads the folder of a board that stays. With the board
+// quiesced, no request writes either. If the loops do not end in time, or the
+// board cannot be paused, fn is not called and the error is ErrNotIdle; the board
+// is as before. fn's context ends if the app quits. The maintenance ends with
+// this call. It fails with ErrClosing if the app is quitting.
+func (m *Maintenance) Paused(ctx context.Context, wait time.Duration, fn func(ctx context.Context, root string, lock *profile.Lock) error) error {
+	c, s := m.c, m.s
+	var err error
+	ran := false
+	m.once.Do(func() {
+		ran = true
+		defer func() {
+			c.mu.Lock()
+			s.quiesced = false
+			c.mu.Unlock()
+		}()
+		c.mu.Lock()
+		if c.closing {
+			c.mu.Unlock()
+			err = ErrClosing
+			return
+		}
+		// Quit waits for what this does to the folder.
+		c.ops.Add(1)
+		defer c.ops.Done()
+		svc := s.svc
+		c.mu.Unlock()
+		if svc == nil || svc.Pause == nil || svc.Lock == nil {
+			err = fmt.Errorf("board %q: %w", s.board.Name, ErrNotIdle)
+			return
+		}
+		pctx, stop := context.WithTimeout(ctx, wait)
+		resume, perr := svc.Pause(pctx)
+		stop()
+		if perr != nil {
+			err = perr
+			return
+		}
+		defer resume()
+		run, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(c.ctx, cancel)()
+		err = fn(run, s.board.Root, svc.Lock)
 	})
 	if !ran {
 		return errors.New("the maintenance has ended")

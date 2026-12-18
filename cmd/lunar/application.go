@@ -90,6 +90,7 @@ type application struct {
 	summarizer *summaries.Worker
 	log        io.Writer
 
+	gate       gate       // holds the loops back, see Pause
 	mu         sync.Mutex // orders Start and Stop
 	cancel     context.CancelFunc
 	background sync.WaitGroup
@@ -178,13 +179,80 @@ func (a *application) Start(ctx context.Context) {
 		return
 	}
 	ctx, a.cancel = context.WithCancel(ctx)
-	a.background.Go(func() { supervise(ctx, a.Runs, a.log) })
+	a.background.Go(func() { supervise(ctx, a.Runs, a.gate.hold(a.Runs.Reconcile), a.log) })
 	// Often enough that a queued message follows an idle report closely.
-	a.background.Go(func() { every(ctx, 500*time.Millisecond, "drive runs", a.control.Tick, a.log) })
-	a.background.Go(func() { every(ctx, time.Second, "summarize runs", a.summarizer.Tick, a.log) })
+	a.background.Go(func() { every(ctx, 500*time.Millisecond, "drive runs", a.gate.hold(a.control.Tick), a.log) })
+	a.background.Go(func() { every(ctx, time.Second, "summarize runs", a.gate.hold(a.summarizer.Tick), a.log) })
 	if a.notifier != nil {
 		a.background.Go(func() { a.notifier.Run(ctx, notifyEvery) })
 	}
+}
+
+// Pause holds back the loops that launch, drive, reconcile and summarize, and
+// waits for the work they started, so that nothing of the board writes its
+// stores but a request, which the caller keeps out. It returns the function that
+// lets them go on. If the work does not end before ctx does, the loops stay held
+// until it has, then go on by themselves, and the error is ErrNotIdle. Only one
+// pause is held at a time. Stop ends a pause.
+func (a *application) Pause(ctx context.Context) (func(), error) {
+	if !a.gate.pause() {
+		return nil, fmt.Errorf("another pause is in progress: %w", ErrNotIdle)
+	}
+	drained := make(chan struct{})
+	go func() {
+		a.gate.running.Wait()
+		// Nothing starts them again, so these may wait.
+		a.control.Wait()
+		a.summarizer.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+		return a.gate.resume, nil
+	case <-ctx.Done():
+		go func() { <-drained; a.gate.resume() }()
+		return nil, fmt.Errorf("%w: %w", ErrNotIdle, ctx.Err())
+	}
+}
+
+// gate lets a loop's ticks run, or holds them back.
+type gate struct {
+	mu      sync.Mutex
+	held    bool
+	running sync.WaitGroup
+}
+
+// hold wraps tick so that it does nothing while the gate is held, and so that
+// pause can wait for the ticks that run.
+func (g *gate) hold(tick func(context.Context) error) func(context.Context) error {
+	return func(ctx context.Context) error {
+		g.mu.Lock()
+		if g.held {
+			g.mu.Unlock()
+			return nil
+		}
+		g.running.Add(1)
+		g.mu.Unlock()
+		defer g.running.Done()
+		return tick(ctx)
+	}
+}
+
+// pause holds the ticks back, which is false if they are held already.
+func (g *gate) pause() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.held {
+		return false
+	}
+	g.held = true
+	return true
+}
+
+func (g *gate) resume() {
+	g.mu.Lock()
+	g.held = false
+	g.mu.Unlock()
 }
 
 // Cancel dismisses the folder chooser and ends sign-ins, and refuses later ones,
@@ -241,8 +309,8 @@ func (a *application) Stop() error {
 // supervise reconciles the runs with tmux until ctx is cancelled. It starts
 // with the runs left by an earlier process, and leaves tmux running when it
 // stops.
-func supervise(ctx context.Context, agents *runs.Manager, stderr io.Writer) {
-	every(ctx, 2*time.Second, "reconcile runs", agents.Reconcile, stderr)
+func supervise(ctx context.Context, agents *runs.Manager, reconcile func(context.Context) error, stderr io.Writer) {
+	every(ctx, 2*time.Second, "reconcile runs", reconcile, stderr)
 }
 
 // every runs fn now and then at each interval until ctx is cancelled.

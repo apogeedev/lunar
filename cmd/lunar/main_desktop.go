@@ -86,6 +86,9 @@ func runDesktop() error {
 	if err := registerImport(boards, catalog, layout, picker); err != nil {
 		return err
 	}
+	if err := registerExport(boards, catalog, layout, picker); err != nil {
+		return err
+	}
 	if err := registerDelete(boards); err != nil {
 		return err
 	}
