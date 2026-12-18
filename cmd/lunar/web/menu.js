@@ -11,10 +11,11 @@ const TYPE_MS = 500; // a pause that begins a new type-ahead
 // A path that loses its start, not its end, where it does not fit.
 export const pathText = (path) => el("span", { class: "menu-path", title: path }, el("bdi", { dir: "ltr" }, path));
 
-// `trigger` is the button and `list` the menu; both go in the same dialog.
-// `above` opens it above the button where there is room. `onChoose` gets the value of
-// an enabled option.
-export function createMenu({ id, label, above = false, onChoose }, attrs = {}) {
+// `trigger` is the button and `list` the menu; both go in the same dialog, or both
+// in the page outside any dialog. `above` opens it above the button where there is
+// room. `onChoose` gets the value of an enabled option. `decorate(item)` may return
+// a node shown before the option's label.
+export function createMenu({ id, label, above = false, onChoose, decorate }, attrs = {}) {
   const list = el("div", { id: `${id}-menu`, class: "menu", role: "listbox", "aria-label": label, tabindex: "-1", popover: "manual" });
   const trigger = el("button", { type: "button", id, "aria-haspopup": "listbox", "aria-expanded": "false", "aria-controls": list.id, ...attrs });
   let items = []; // in the order shown
@@ -46,6 +47,7 @@ export function createMenu({ id, label, above = false, onChoose }, attrs = {}) {
       "aria-selected": String(Boolean(item.selected)), ...(item.disabled ? { "aria-disabled": "true" } : {}),
     },
       el("span", { class: "menu-mark" }, ...(mark ? [icon(mark, 14, 1.8, { "stroke-linecap": "round", "stroke-linejoin": "round" })] : [])),
+      ...[decorate?.(item)].filter(Boolean),
       el("span", { class: "menu-label", title: item.label }, item.label),
       ...(item.note || item.path ? [el("span", { class: "menu-note" },
         ...(item.note ? [el("span", {}, item.path ? `${item.note} ·\u00a0` : item.note)] : []),
@@ -93,15 +95,18 @@ export function createMenu({ id, label, above = false, onChoose }, attrs = {}) {
     listeners = new AbortController();
     const { signal } = listeners;
     const dialog = trigger.closest("dialog");
-    dialog.addEventListener("mousedown", (event) => {
+    const scope = dialog ?? document;
+    scope.addEventListener("mousedown", (event) => {
       if (list.contains(event.target) || trigger.contains(event.target)) return;
+      // On the page, the click goes where it was meant to, and takes focus there.
+      if (!dialog) return close({ focus: false });
       close();
       // Focus stays on the button unless the click is into a text field.
       if (!event.target.closest("textarea")) event.preventDefault();
     }, { capture: true, signal });
-    dialog.addEventListener("scroll", (event) => { if (event.target !== list) place(); }, { capture: true, signal });
+    scope.addEventListener("scroll", (event) => { if (event.target !== list) place(); }, { capture: true, signal });
     window.addEventListener("resize", () => { if (list.isConnected) place(); }, { signal });
-    dialog.addEventListener("close", () => listeners?.abort(), { signal });
+    dialog?.addEventListener("close", () => listeners?.abort(), { signal });
     list.showPopover();
     trigger.setAttribute("aria-expanded", "true");
     place();

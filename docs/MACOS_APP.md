@@ -375,6 +375,26 @@ window's own, as the window is one; the drafts they protect are per profile. In 
 browser `scoped` changes nothing. History entries carry the page's profile and
 generation, and a page loaded on an entry of another resets to the Overview.
 
+### The profile button
+
+`cmd/lunar/web/profile-menu.js` puts a round badge at the far right of the
+Overview's header and of every conversation's (after End session), in the Mac
+app only: a browser gets no button and never asks for profiles. Its tooltip and
+accessible name are exactly `<name> profile`. The badge shows the first grapheme
+of the name (`Intl.Segmenter`), upper-cased where that stays one grapheme, on a
+colour of a fixed eight-colour palette chosen by the FNV-1a 32-bit hash of the
+name's UTF-8 bytes after NFC and trimming (`cmd/lunar/web/profile-model.js`), so
+a name has the same colour everywhere and after a restart; nothing is random or
+stored. The menu (`menu.js`) lists every profile in catalog order with its badge,
+checks the current one, keeps unavailable ones disabled with the reason, and ends
+with `Create new profile...`, which opens the shared creation form; choosing a
+profile calls `switchProfile`, the form calls `createAndSwitch`.
+
+For Settings: `profileBadge(name)`, `refreshProfiles()` (rereads the list and
+redraws every button), `onProfiles(fn)`, `profileList()`, `profileForm({onCancel})`
+(the form alone, to show inside Settings' own dialog, which it then switches from)
+and `openCreateProfile({opener})` (the form in a dialog of its own).
+
 ### Switch hardening
 
 - A page whose history traversal lands on an entry of another page of the window is reset to its Overview before any router reads the address or state (capturing `popstate`/`hashchange` in `desktop/platform.js`).

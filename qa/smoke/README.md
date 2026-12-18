@@ -17,7 +17,7 @@ first run only) and starts `run.mjs`, whose `registry` lists every script.
 | --- | --- | --- |
 | `smoke`, `overview`, `folders`, `notifications`, `live`, `teardown`, `resume` | full | full |
 | `launcher`, `composer`, `decisions` | opening journey (`--quick`, see [below](#quick-journeys)) | full |
-| `projects`, `refresh`, `collapse`, `settings`, `conversation`, `onboarding`, `history`, `resume-actions`, `bug-report`, `columns` | only if named in `SMOKE_EXTRA` | full |
+| `projects`, `refresh`, `collapse`, `settings`, `conversation`, `onboarding`, `history`, `resume-actions`, `bug-report`, `columns`, `profiles` | only if named in `SMOKE_EXTRA` | full |
 
 `SMOKE_EXTRA` takes names from this table, without `.mjs`, separated by commas
 only. A named script always runs in full, so `SMOKE_EXTRA=composer` replaces its
@@ -53,6 +53,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | A card's history, summaries, navigation | `SMOKE_EXTRA=history` |
 | Continuing a conversation, its picker | `SMOKE_EXTRA=resume-actions` (`resume` is full) |
 | Reporting a bug from the left bar | `SMOKE_EXTRA=bug-report` |
+| The Mac app's profile button, its menu and the creation form | `SMOKE_EXTRA=profiles` |
 | A smoke script, changed or new | that script, in full |
 | The shared harness or seed, browser code used everywhere, broad or unrelated workflows | `make smoke-full` |
 
@@ -187,6 +188,18 @@ an earlier teardown step fails or stalls: each step has a deadline.
 working and needs-input counts of each lane, and the highlighting between an
 agent and its card, also across background refreshes. It also checks the
 version and commit at the bottom of the left bar, against the checkout's HEAD.
+
+`profiles.mjs` checks the Mac app's profile button, menu and creation form
+(`cmd/lunar/web/profile-menu.js`). It first checks that a browser shows none of
+them and never asks for profiles. It then serves the packaged page as the Mac app
+does: with `cmd/lunar/desktop/platform.js`, the profile and generation in its
+head, and a stand-in in the browser for the app's profiles API (list, create,
+switch), with nothing changed in the binary. At the app's 720px minimum width it
+checks the badge, its colour and exact tooltip, the menu's order, check mark,
+unavailable entries, long names, scrolling and keyboard, the form's inline
+errors, IME Enter, Escape, Cancel and outside clicks, one creation for repeated
+submissions, switching from the Overview and from a conversation, and a refused
+switch. The packaged app itself is checked in `qa/desktop`.
 
 `settings.mjs` opens the packaged page with
 `?runtimes=<fixture>` (fixtures live in `cmd/lunar/web/fixtures.js`) to check

@@ -6,6 +6,7 @@ import { composer } from "./composer.js";
 import { HEADINGS, confirmedAnswers, recapChoices, resolvedHeading, unconfirmed } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
 import { ARROW, clickSequence, icon } from "./dom.js";
+import { profileButton } from "./profile-menu.js";
 import { UNSUPPORTED } from "./followup.js";
 import { FOLDER, MODES, ROUND } from "./launcher.js";
 import { blocks, countChanges, diffLines, elapsed, looksLikeDiff, markdown, previewCall, shortDate, toolInput, transcript, withoutInstructions } from "./transcript.js";
@@ -953,7 +954,7 @@ function conversation(card, pinned, run) {
   const jump = el("button", { type: "button", class: "jump", hidden: "" }, icon(DOWN, 11, 2, ROUND), "Jump to latest");
   const banner = launchBanner(card, () => current.run, () => { current.update(); refreshRuns(); }, pinned !== null);
   const root = el("section", { class: "conversation", "aria-label": "Conversation" },
-    el("header", {}, title, details, facts, mode, el("span", { class: "run-state" }, state, took)),
+    el("header", {}, title, details, facts, mode, el("span", { class: "run-state" }, state, took), ...[profileButton()].filter(Boolean)),
     banner.node,
     el("div", { class: "transcript" }, scroller, jump),
   );

@@ -10,6 +10,7 @@ import { cardConversations } from "./history.js";
 import { createNotifications } from "./notify.js";
 import { host, onCommand, switchActive } from "./platform.js";
 import { onSwitch, pageFailed, pageReady } from "./profiles.js";
+import { initProfileMenu, profileButton } from "./profile-menu.js";
 import { shortDate } from "./transcript.js";
 
 document.documentElement.dataset.host = host;
@@ -1329,6 +1330,11 @@ async function showVersion() {
 showVersion().catch(console.warn);
 document.getElementById("report-bug").addEventListener("click", reportBug);
 startSettings().catch(console.error);
+// The Mac app's profile button, at the far right of the Overview's header; each
+// conversation's header gets its own (conversation.js).
+initProfileMenu({ notice: announce });
+const overviewProfile = profileButton();
+if (overviewProfile) document.querySelector(".content > header").append(overviewProfile);
 initLauncher({ folders: liveFolders });
 initConversations({ details: showCard, launch: launchCard, onRuns: notifications.observe, notice: announce });
 // After the conversations' own listener, so the view under the details is right.

@@ -13,17 +13,17 @@ import { dispatchOrder, fullOrder, parseExtra, plan, registry, runScripts, smoke
 const here = fileURLToPath(new URL(".", import.meta.url));
 const everything = [
   "smoke", "projects", "refresh", "collapse", "overview", "settings", "folders", "notifications", "live", "conversation", "composer",
-  "decisions", "onboarding", "launcher", "teardown", "history", "resume", "resume-actions", "bug-report", "columns",
+  "decisions", "onboarding", "launcher", "teardown", "history", "resume", "resume-actions", "bug-report", "columns", "profiles",
 ];
 const routine = [
   "smoke", "overview", "folders", "notifications", "live", "composer --quick", "decisions --quick", "launcher --quick", "teardown", "resume",
 ];
 
-// What a full run starts, first to last. columns, bug-report and
-// notifications are not in fullOrder: their durations place them.
+// What a full run starts, first to last. columns, bug-report, notifications and
+// profiles are not in fullOrder: their durations place them.
 const started = [
   "launcher", "decisions", "composer", "refresh", "conversation", "onboarding", "history", "overview", "collapse",
-  "settings", "projects", "resume", "columns", "live", "bug-report", "resume-actions", "notifications", "smoke", "teardown", "folders",
+  "settings", "projects", "resume", "columns", "live", "bug-report", "resume-actions", "notifications", "profiles", "smoke", "teardown", "folders",
 ];
 
 const commands = (entries) => entries.map(({ script, args }) => [script.replace(/\.mjs$/, ""), ...args].join(" "));

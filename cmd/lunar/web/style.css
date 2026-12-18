@@ -355,6 +355,30 @@ button:disabled { cursor: default; opacity: 0.6; }
 .settings-open { width: 26px; height: 26px; margin-left: auto; border-radius: 5px; }
 .settings-open:hover { background: #EDE9DE; }
 
+/* The Mac app's profile button: always the last thing in a header, after controls
+   that join it later, such as a conversation's End session. */
+.profile-control { display: contents; }
+.profile-button { display: inline-grid; flex: none; order: 1; place-items: center; width: 26px; height: 26px; padding: 0; background: none; border: 0; border-radius: 50%; }
+.profile-button[hidden] { display: none; }
+.profile-button:hover .profile-badge, .profile-button[aria-expanded="true"] .profile-badge { box-shadow: 0 0 0 2px var(--hover); }
+.profile-button:focus-visible { outline: 2px solid var(--work); outline-offset: 1px; }
+.profile-badge { display: inline-grid; flex: none; place-items: center; overflow: hidden; border-radius: 50%; color: #FFFFFF; font-weight: 600; line-height: 1; white-space: nowrap; user-select: none; }
+.profile-badge.large { width: 22px; height: 22px; font-size: 11.5px; }
+.profile-badge.small { width: 18px; height: 18px; font-size: 10px; }
+.profile-menu { min-width: 200px; max-width: min(320px, calc(100vw - 16px)); }
+.profile-menu .menu-item { gap: 7px; }
+.profile-menu .menu-note { min-width: 0; flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+dialog.profile-create { width: min(400px, calc(100vw - 32px)); padding: 0; }
+.profile-create .dialog-strip { padding: 6px 8px 6px 20px; }
+.profile-create .dialog-strip h2 { margin-right: auto; font-size: 13px; }
+.profile-form label { display: block; margin-bottom: 6px; font-weight: 600; }
+.profile-form input { display: block; width: 100%; height: 30px; padding: 0 10px; border-color: var(--muted); }
+.profile-form input:focus-visible { outline: 2px solid var(--work); outline-offset: 1px; }
+.profile-form input[aria-invalid="true"] { border-color: var(--danger); outline-color: var(--danger); }
+.profile-create :is(button, input):focus-visible { outline-offset: 1px; }
+.profile-hint { margin-top: 6px; color: var(--muted); font-size: 11.5px; }
+.profile-form .notice:not(:empty) { margin-top: 8px; font-size: 12px; }
+
 /* The matrix can be wider than the screen, so the row takes the visible width of
    the board and stays there while the columns scroll sideways. */
 .new-project {
