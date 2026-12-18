@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -655,6 +657,7 @@ func TestCorruptCatalogFailsSafely(t *testing.T) {
 		"trailing":      `{"version":1,"next_seq":1,"boards":[]} {}`,
 		"bad key":       `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"../x","name":"A","seq":1,"state":"ready"}]}`,
 		"foreign key":   `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"` + strings.Repeat("b", 32) + `","name":"A","seq":1,"state":"ready"}]}`,
+		"no board left": `{"version":1,"next_seq":2,"boards":[]}`,
 		"bad name":      `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"default","name":" A","seq":1,"state":"ready"}]}`,
 	}
 	for name, content := range cases {
@@ -744,5 +747,154 @@ func TestReadOnlyOperationsDoNotRewrite(t *testing.T) {
 	after, _ := os.Stat(path)
 	if !os.SameFile(before, after) {
 		t.Fatal("catalog rewritten by a read")
+	}
+}
+
+func TestFailedWriteKeepsTheOriginalManifest(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, catalogFile)
+	orig := []byte(strings.Repeat("o", 100))
+	must(t, os.WriteFile(path, orig, 0o600))
+	signal.Ignore(syscall.SIGXFSZ)
+	defer signal.Reset(syscall.SIGXFSZ)
+	var old syscall.Rlimit
+	must(t, syscall.Getrlimit(syscall.RLIMIT_FSIZE, &old))
+	lim := old
+	lim.Cur = 1024
+	must(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &lim))
+	err := writeAtomic(path, []byte(strings.Repeat("n", 8192)), true)
+	must(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &old))
+	if err == nil {
+		t.Fatal("short write reported as success")
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(orig) {
+		t.Fatalf("manifest replaced by %d bytes", len(got))
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".tmp-*")); len(left) != 0 {
+		t.Fatalf("temporary files left: %v", left)
+	}
+}
+
+// blockPrev makes the next manifest replacement fail after any rename done
+// before it, and returns the function that lifts the block.
+func blockPrev(t *testing.T, l Layout) func() {
+	t.Helper()
+	prev := filepath.Join(l.Dir, prevFile)
+	os.Remove(prev)
+	write(t, filepath.Join(prev, "x"), "x")
+	return func() { must(t, os.RemoveAll(prev)) }
+}
+
+func TestPublishCanBeRetriedAfterRecordingFails(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Imported")
+	must(t, err)
+	write(t, filepath.Join(r.Dir(), "board.db"), "imported")
+	unblock := blockPrev(t, l)
+	if _, err := r.Publish(); err == nil {
+		t.Fatal("publish succeeded")
+	}
+	// The bytes are accounted for in the final root, which is not listed.
+	final := filepath.Join(l.Profiles, r.ID())
+	if _, err := os.Stat(filepath.Join(final, "board.db")); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(t, c); len(got) != 1 {
+		t.Fatalf("unpublished board listed: %v", got)
+	}
+	unblock()
+	b, err := r.Publish()
+	must(t, err)
+	if b.Root != final || b.Status != StatusReady {
+		t.Fatalf("%+v", b)
+	}
+	if got, _ := os.ReadFile(filepath.Join(b.Root, "board.db")); string(got) != "imported" {
+		t.Fatal("imported data lost")
+	}
+}
+
+func TestAbortAfterFailedPublishLeavesNothingUntracked(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Imported")
+	must(t, err)
+	write(t, filepath.Join(r.Dir(), "board.db"), "imported")
+	unblock := blockPrev(t, l)
+	if _, err := r.Publish(); err == nil {
+		t.Fatal("publish succeeded")
+	}
+	unblock()
+	must(t, r.Abort())
+	for _, p := range []string{r.Dir(), filepath.Join(l.Profiles, r.ID())} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s remains: %v", p, err)
+		}
+	}
+	if got := names(t, c); len(got) != 1 {
+		t.Fatal(got)
+	}
+	// A crash instead of an Abort completes the publish on recovery.
+	r2, err := c.Reserve("Crashed")
+	must(t, err)
+	unblock = blockPrev(t, l)
+	if _, err := r2.Publish(); err == nil {
+		t.Fatal("publish succeeded")
+	}
+	unblock()
+	crash(r2)
+	if got := fmt.Sprint(names(t, open(t, l))); got != "[Default Crashed]" {
+		t.Fatal(got)
+	}
+}
+
+func TestReplacedDirectoriesAreRefusedAfterOpen(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	other := t.TempDir()
+	must(t, os.Rename(l.Profiles, l.Profiles+".moved"))
+	must(t, os.Symlink(other, l.Profiles))
+	if _, err := c.Create("Escaped", nil); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := c.List(); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("list err = %v", err)
+	}
+	if entries, _ := os.ReadDir(other); len(entries) != 0 {
+		t.Fatalf("wrote into the replacement: %v", entries)
+	}
+	// A real directory that is not the validated one is refused too.
+	must(t, os.Remove(l.Profiles))
+	must(t, os.Mkdir(l.Profiles, 0o700))
+	if _, err := c.Create("Swapped", nil); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("err = %v", err)
+	}
+	if err := Recover(l); err != nil && !errors.Is(err, ErrCorrupt) {
+		t.Fatal(err)
+	}
+}
+
+func TestSurvivingPreviousCatalogBlocksBootstrap(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	_, err := c.Create("Kept", nil)
+	must(t, err)
+	list, _ := c.List()
+	must(t, c.Remove(list[0].ID))
+	must(t, c.CleanupDetached(list[0].ID))
+	must(t, os.Remove(filepath.Join(l.Dir, catalogFile)))
+	must(t, os.Remove(filepath.Join(l.Dir, markerFile)))
+	if _, err := Open(l); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(l.Dir, catalogFile)); !os.IsNotExist(err) {
+		t.Fatal("catalog recreated")
+	}
+	if _, err := os.Stat(l.Legacy); !os.IsNotExist(err) {
+		t.Fatal("Default recreated")
+	}
+	must(t, Recover(l))
+	if got := fmt.Sprint(names(t, open(t, l))); got != "[Kept]" {
+		t.Fatal(got)
 	}
 }

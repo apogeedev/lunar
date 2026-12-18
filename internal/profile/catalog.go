@@ -55,12 +55,21 @@ package profile
 //   - A board being removed is detached (its root renamed to .detached-<id>) and
 //     dropped from the catalog. A removed board's directory is deleted only by
 //     CleanupDetached, never by recovery.
+//   - If Publish renamed the staging directory but could not record it, the
+//     reservation stays valid: Publish may be retried, and Abort discards the
+//     renamed directory as well. If the process dies instead, the rule above
+//     completes the publish.
+//   - The application and profiles directories are bound at Open. If either is
+//     renamed or replaced afterwards, every operation fails with ErrUnsafe
+//     before reading or changing anything.
 //   - A board whose root is gone is kept, with StatusMissing. It is never
 //     recreated; remove it to forget it.
 //   - A board whose root is a symbolic link or not a directory has StatusUnsafe.
 //   - Metadata that does not parse, fails validation, or is missing while the
-//     marker exists makes every operation fail with ErrCorrupt. Nothing is
-//     overwritten and Default is not recreated. Recover restores
+//     marker exists, or with catalog.json.prev or .corrupt still there,
+//     makes every operation fail with ErrCorrupt. Nothing is
+//     overwritten and Default is not recreated. A manifest with no published
+//     board is damaged. Recover restores
 //     catalog.json.prev if it is valid, setting the damaged file aside as
 //     catalog.json.corrupt. Boards published before that copy was written
 //     are listed by it; a board created after it keeps its directory but is
@@ -182,6 +191,9 @@ type Board struct {
 type Catalog struct {
 	layout Layout
 	mu     sync.Mutex
+	// dir and profiles are the directories validated by check. Every
+	// transaction confirms that the paths still lead to them.
+	dir, profiles os.FileInfo
 }
 
 type entry struct {
@@ -313,6 +325,9 @@ type Reservation struct {
 	dir  string
 	lock *os.File
 	done bool
+	// renamed is set once Publish moved Dir to the final root. If recording it
+	// then failed, Publish may be retried and Abort discards the final root.
+	renamed bool
 }
 
 // ID is the ID the board will have.
@@ -372,16 +387,25 @@ func (r *Reservation) Publish() (Board, error) {
 			return fmt.Errorf("board %q: %w", r.id, ErrNotReserved)
 		}
 		final := filepath.Join(r.c.layout.Profiles, e.Key)
-		if err := requireDir(r.dir); err != nil {
-			return err
+		if _, serr := os.Lstat(r.dir); errors.Is(serr, fs.ErrNotExist) && r.renamed {
+			// A previous Publish moved the directory but could not record it:
+			// finish by recording it, once the final root is confirmed ours.
+			if err := requireDir(final); err != nil {
+				return err
+			}
+		} else {
+			if err := requireDir(r.dir); err != nil {
+				return err
+			}
+			if _, err := os.Lstat(final); err == nil {
+				return fmt.Errorf("root %q already exists: %w", final, ErrCorrupt)
+			}
+			if err := os.Rename(r.dir, final); err != nil {
+				return fmt.Errorf("publish board: %w", err)
+			}
+			r.renamed = true
+			syncDir(r.c.layout.Profiles)
 		}
-		if _, err := os.Lstat(final); err == nil {
-			return fmt.Errorf("root %q already exists: %w", final, ErrCorrupt)
-		}
-		if err := os.Rename(r.dir, final); err != nil {
-			return fmt.Errorf("publish board: %w", err)
-		}
-		syncDir(r.c.layout.Profiles)
 		e.State = stateReady
 		b = r.c.board(*e)
 		return nil
@@ -405,6 +429,13 @@ func (r *Reservation) Abort() error {
 		}
 		if err := removeTree(r.dir); err != nil {
 			return err
+		}
+		if r.renamed {
+			// Publish moved the board but could not record it. It was never
+			// published, so the reservation owner discards it too.
+			if err := removeTree(filepath.Join(r.c.layout.Profiles, e.Key)); err != nil {
+				return err
+			}
 		}
 		drop(m, e.ID)
 		return nil
@@ -519,6 +550,9 @@ func Recover(layout Layout) error {
 		return err
 	}
 	defer unlock()
+	if err := c.verify(); err != nil {
+		return err
+	}
 	if _, err := c.read(catalogFile); err == nil {
 		return nil
 	}
@@ -544,11 +578,17 @@ func Recover(layout Layout) error {
 func (c *Catalog) tx(write bool, fn func(*manifest) error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.verify(); err != nil {
+		return err
+	}
 	unlock, err := c.flock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if err := c.verify(); err != nil {
+		return err
+	}
 	m, err := c.load(write)
 	if err != nil {
 		return err
@@ -591,6 +631,13 @@ func (c *Catalog) load(allowBootstrap bool) (*manifest, error) {
 		return nil, fmt.Errorf("catalog is missing but was created before (run Recover): %w", ErrCorrupt)
 	} else if !errors.Is(serr, fs.ErrNotExist) {
 		return nil, serr
+	}
+	for _, f := range []string{prevFile, corruptFile} {
+		if _, serr := os.Lstat(filepath.Join(c.layout.Dir, f)); serr == nil {
+			return nil, fmt.Errorf("catalog is missing but %s survives (run Recover): %w", f, ErrCorrupt)
+		} else if !errors.Is(serr, fs.ErrNotExist) {
+			return nil, serr
+		}
 	}
 	if !allowBootstrap {
 		return nil, fmt.Errorf("catalog is missing: %w", ErrNotFound)
@@ -690,6 +737,9 @@ func decode(data []byte) (*manifest, error) {
 		if e.State != stateRemoving {
 			names[nameKey(e.Name)] = true
 		}
+	}
+	if !slices.ContainsFunc(m.Boards, func(e entry) bool { return e.State == stateReady }) {
+		return nil, errors.New("no published board remains")
 	}
 	for _, id := range m.Detached {
 		if !idPattern.MatchString(id) || ids[id] {
@@ -882,6 +932,34 @@ func (c *Catalog) check() error {
 			return err
 		}
 	}
+	var err error
+	if c.dir, err = os.Lstat(l.Dir); err != nil {
+		return err
+	}
+	if c.profiles, err = os.Lstat(l.Profiles); err != nil {
+		return err
+	}
+	return nil
+}
+
+// verify confirms that the application and profiles directories are still the
+// ones validated by check, not renamed away or replaced by a link.
+func (c *Catalog) verify() error {
+	for _, d := range []struct {
+		path string
+		want os.FileInfo
+	}{{c.layout.Dir, c.dir}, {c.layout.Profiles, c.profiles}} {
+		if err := requireDir(d.path); err != nil {
+			return err
+		}
+		fi, err := os.Lstat(d.path)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(fi, d.want) {
+			return fmt.Errorf("%q was replaced since the catalog was opened: %w", d.path, ErrUnsafe)
+		}
+	}
 	return nil
 }
 
@@ -972,7 +1050,8 @@ func writeAtomic(path string, data []byte, keep bool) error {
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if _, err := f.Write(data); err == nil {
+	_, err = f.Write(data)
+	if err == nil {
 		err = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {
