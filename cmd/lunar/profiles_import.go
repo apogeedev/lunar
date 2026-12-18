@@ -253,12 +253,17 @@ func (im *importer) confirm(ctx context.Context, call ProfileCall, in importRequ
 	if err := ctx.Err(); err != nil {
 		return im.refusal(ctx, err)
 	}
+	// Quit before publication is a refusal that leaves nothing behind. Past this
+	// point the board is published, and it is registered even while quitting.
+	if im.boards.isClosing() {
+		return im.refusal(ctx, ErrClosing)
+	}
 	b, err := res.Place(func(string) error { return staged.Publish() })
 	if err != nil {
 		return im.refusal(ctx, err)
 	}
 	published = true
-	if err := im.boards.Adopt(context.WithoutCancel(ctx), b); err != nil {
+	if err := im.boards.Adopt(context.WithoutCancel(ctx), b); err != nil && !errors.Is(err, ErrClosing) {
 		fmt.Fprintf(im.boards.log, "lunar: imported board %q did not start: %v\n", b.Name, err)
 	}
 	info := im.boards.ProfileInfo(b.ID)

@@ -662,3 +662,58 @@ func TestImportStuckRollbackIsRetriedBeforeTheNextStep(t *testing.T) {
 		t.Errorf("name still taken after writes resumed: %v", err)
 	}
 }
+
+// A quit that comes between publication and registration must leave the catalog
+// and the coordinator agreeing, and the person with the board's identity.
+func TestImportQuitAfterPublicationStillRegistersTheBoard(t *testing.T) {
+	h := newImportHarness(t)
+	src := makeSource(t, sourceOpts{})
+	ready := h.choose("Late", src)
+	if ready.Code != 200 {
+		t.Fatalf("choose: %d %v", ready.Code, ready.Body)
+	}
+	h.c.opMu.Lock()
+	held := true
+	defer func() {
+		if held {
+			h.c.opMu.Unlock()
+		}
+	}()
+	done := make(chan reply, 1)
+	go func() { done <- h.send(`{"action":"confirm","selection":"` + ready.str("selection") + `"}`) }()
+	var id string
+	waitFor(t, func() bool {
+		boards, _ := h.cat.List()
+		for _, b := range boards {
+			if b.Name == "Late" {
+				id = b.ID
+			}
+		}
+		return id != ""
+	})
+	go h.c.Stop()
+	waitFor(t, h.c.isClosing)
+	h.c.opMu.Unlock()
+	held = false
+	got := <-done
+	if got.Code != 201 || got.str("id") != id || got.str("name") != "Late" || got.str("reason") != "quitting" {
+		t.Fatalf("confirm: %d %v", got.Code, got.Body)
+	}
+	found := false
+	for _, p := range h.c.Profiles().Profiles {
+		found = found || p.ID == id
+	}
+	if !found {
+		t.Error("published board missing from the profile list")
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatal("condition not reached")
+}

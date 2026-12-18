@@ -1200,3 +1200,42 @@ func TestFailedAbortCanBeRetriedAndNeverPublishes(t *testing.T) {
 	must(t, err)
 	must(t, again.Abort())
 }
+
+func TestRejectedImportIsNotPromotedAfterRestart(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Rejected")
+	must(t, err)
+	root := r.Root()
+	restore := func() {
+		os.Chmod(l.Dir, 0o700)
+		os.Chmod(l.Profiles, 0o700)
+	}
+	defer restore()
+	// The copy is placed, then neither the record nor the cleanup can be written.
+	if _, err := r.Place(func(p string) error {
+		must(t, os.Mkdir(p, 0o700))
+		write(t, filepath.Join(p, "data"), "x")
+		must(t, os.Chmod(l.Dir, 0o500))
+		must(t, os.Chmod(l.Profiles, 0o500))
+		return nil
+	}); err == nil {
+		t.Skip("directories are writable here")
+	}
+	if err := r.Abort(); err == nil {
+		t.Skip("cleanup succeeded without write access")
+	}
+	// The process ends, and writes work again.
+	crash(r)
+	restore()
+	c2 := open(t, l)
+	if got := names(t, c2); len(got) != 1 {
+		t.Fatalf("rejected board listed: %v", got)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("rejected copy remains: %v", err)
+	}
+	if _, err := c2.Create("Rejected", nil); err != nil {
+		t.Fatalf("name not reusable: %v", err)
+	}
+}

@@ -362,6 +362,8 @@ type Reservation struct {
 	// aborting is set when Abort is first tried. From then on the reservation
 	// can no longer be published, even if Abort failed and is to be retried.
 	aborting bool
+	// marked is set when the lock file records the abort.
+	marked bool
 }
 
 // ID is the ID the board will have.
@@ -563,6 +565,15 @@ func (r *Reservation) Abort() error {
 		return nil
 	}
 	r.aborting = true
+	// Written to the held lock file first, which needs no directory write: if
+	// the discard below fails and the process ends, recovery finds that this
+	// reservation was rejected and must not be promoted to a board.
+	if !r.marked {
+		if _, err := r.lock.WriteString(abortedMark); err == nil {
+			r.lock.Sync()
+			r.marked = true
+		}
+	}
 	err := r.c.tx(true, func(m *manifest) error {
 		e := find(m, r.id, stateStaging)
 		if e == nil {
@@ -921,7 +932,7 @@ func (c *Catalog) recover(m *manifest) error {
 			i--
 		case stateStaging:
 			id, key := e.ID, e.Key
-			held, err := c.reservationHeld(id)
+			held, aborted, err := c.reservationHeld(id)
 			if err != nil {
 				return err
 			}
@@ -933,6 +944,18 @@ func (c *Catalog) recover(m *manifest) error {
 			_, serr := os.Lstat(staging)
 			_, ferr := os.Lstat(final)
 			switch {
+			case aborted:
+				// Rejected, and its cleanup did not finish: finish it.
+				if err := removeTree(staging); err != nil {
+					return err
+				}
+				if ferr == nil {
+					if err := removeTree(final); err != nil {
+						return err
+					}
+				}
+				drop(m, id)
+				i--
 			case serr == nil && ferr == nil:
 				return fmt.Errorf("board %s exists both staged and published: %w", id, ErrCorrupt)
 			case ferr == nil: // renamed, but not recorded
@@ -1181,17 +1204,27 @@ func (c *Catalog) holdReservation(id string) (*os.File, error) {
 	return f, nil
 }
 
-func (c *Catalog) reservationHeld(id string) (bool, error) {
+// abortedMark is what Abort writes in the lock file of a reservation.
+const abortedMark = "aborted\n"
+
+// reservationHeld reports whether the owner of the reservation lives, and if
+// not, whether it had rejected the board before it ended.
+func (c *Catalog) reservationHeld(id string) (held, aborted bool, err error) {
 	f, err := openLock(filepath.Join(c.layout.Dir, ".reserve-"+id+".lock"))
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer f.Close()
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
-		return true, nil
+		return true, false, nil
 	}
-	return false, err
+	if err != nil {
+		return false, false, err
+	}
+	buf := make([]byte, len(abortedMark))
+	n, _ := f.ReadAt(buf, 0)
+	return false, string(buf[:n]) == abortedMark, nil
 }
 
 // writeAtomic replaces path with data: a private temporary file in the same

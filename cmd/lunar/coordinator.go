@@ -820,13 +820,20 @@ func (c *coordinator) Stop() error {
 func (c *coordinator) Adopt(ctx context.Context, b profile.Board) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	if c.isClosing() {
-		return ErrClosing
-	}
+	// The board is in the catalog already, so it is recorded even if the app is
+	// quitting: it is then a board that did not start, as the catalog and the
+	// list must agree.
 	c.mu.Lock()
 	if c.slots[b.ID] == nil {
 		c.slots[b.ID] = &slot{board: b, state: stateOpening}
 		c.order = append(c.order, b.ID)
+	}
+	if c.closing {
+		if s := c.slots[b.ID]; s.state != stateRunning {
+			s.state, s.err = stateFailed, ErrClosing
+		}
+		c.mu.Unlock()
+		return ErrClosing
 	}
 	c.mu.Unlock()
 	return c.openSlot(ctx, b.ID, false)
