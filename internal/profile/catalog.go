@@ -547,6 +547,9 @@ func (c *Catalog) Remove(id string) error {
 			return fmt.Errorf("root of board %q is not a directory: %w", id, ErrUnsafe)
 		}
 		e.State = stateRemoving
+		if m.LastActive == id {
+			m.LastActive = ""
+		}
 		// Saved in this state first, so a crash before the rename completes it.
 		if err := c.save(m); err != nil {
 			return err
@@ -801,7 +804,9 @@ func decode(data []byte) (*manifest, error) {
 			return nil, fmt.Errorf("bad retired entry %q", r)
 		}
 	}
-	if m.LastActive != "" && find(&m, m.LastActive, stateReady) == nil {
+	// A removing board may still be named: recovery detaches it and drop
+	// clears the selection.
+	if m.LastActive != "" && find(&m, m.LastActive, stateReady) == nil && find(&m, m.LastActive, stateRemoving) == nil {
 		return nil, fmt.Errorf("last active board %q is not a ready board in the catalog", m.LastActive)
 	}
 	return &m, nil

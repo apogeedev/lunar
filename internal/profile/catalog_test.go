@@ -1034,3 +1034,28 @@ func TestDropClearsLastActive(t *testing.T) {
 		t.Fatalf("last active = %q", m.LastActive)
 	}
 }
+
+func TestInterruptedRemovalOfActiveBoardRecovers(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	def, _ := c.Active()
+	if _, err := c.Create("Other", nil); err != nil {
+		t.Fatal(err)
+	}
+	must(t, c.SetActive(def.ID))
+	must(t, c.tx(true, func(m *manifest) error {
+		find(m, def.ID, stateReady).State = stateRemoving
+		return nil
+	}))
+	for i := 0; i < 2; i++ {
+		re, err := Open(l)
+		if err != nil {
+			t.Fatalf("open %d: %v", i, err)
+		}
+		bs, err := re.List()
+		must(t, err)
+		if len(bs) != 1 || bs[0].Name != "Other" {
+			t.Fatalf("open %d: boards = %+v", i, bs)
+		}
+	}
+}
