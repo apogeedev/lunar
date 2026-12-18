@@ -1001,3 +1001,26 @@ func TestConcurrentTerminalCallsOnOneReservation(t *testing.T) {
 		t.Fatalf("boards = %d", n)
 	}
 }
+
+func TestRecoveryDiscardsDeadReservationWithoutTouchingLiveOne(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r1, err := c.Reserve("Dead")
+	must(t, err)
+	r2, err := c.Reserve("Live")
+	must(t, err)
+	write(t, filepath.Join(r2.Dir(), "live.db"), "x")
+	crash(r1)
+	open(t, l) // runs recovery
+	if _, err := os.Stat(filepath.Join(r2.Dir(), "live.db")); err != nil {
+		t.Fatalf("live staging damaged: %v", err)
+	}
+	if _, err := os.Stat(r1.Dir()); !os.IsNotExist(err) {
+		t.Fatal("dead staging remains")
+	}
+	locks, _ := filepath.Glob(filepath.Join(l.Dir, ".reserve-*.lock"))
+	if len(locks) != 1 || !strings.HasSuffix(locks[0], r2.ID()+".lock") {
+		t.Fatalf("locks = %v", locks)
+	}
+	must(t, r2.Abort())
+}

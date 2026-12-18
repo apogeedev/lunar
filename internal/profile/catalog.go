@@ -819,20 +819,21 @@ func (c *Catalog) recover(m *manifest) error {
 			}
 			i--
 		case stateStaging:
-			held, err := c.reservationHeld(e.ID)
+			id, key := e.ID, e.Key
+			held, err := c.reservationHeld(id)
 			if err != nil {
 				return err
 			}
 			if held {
 				continue
 			}
-			staging := filepath.Join(c.layout.Profiles, stagingPrefix+e.ID)
-			final := filepath.Join(c.layout.Profiles, e.Key)
+			staging := filepath.Join(c.layout.Profiles, stagingPrefix+id)
+			final := filepath.Join(c.layout.Profiles, key)
 			_, serr := os.Lstat(staging)
 			_, ferr := os.Lstat(final)
 			switch {
 			case serr == nil && ferr == nil:
-				return fmt.Errorf("board %s exists both staged and published: %w", e.ID, ErrCorrupt)
+				return fmt.Errorf("board %s exists both staged and published: %w", id, ErrCorrupt)
 			case ferr == nil: // renamed, but not recorded
 				e.State = stateReady
 			default:
@@ -841,10 +842,10 @@ func (c *Catalog) recover(m *manifest) error {
 						return err
 					}
 				}
-				drop(m, e.ID)
+				drop(m, id)
 				i--
 			}
-			os.Remove(filepath.Join(c.layout.Dir, ".reserve-"+e.ID+".lock"))
+			os.Remove(filepath.Join(c.layout.Dir, ".reserve-"+id+".lock"))
 		}
 	}
 	return nil
