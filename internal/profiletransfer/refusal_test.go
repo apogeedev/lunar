@@ -315,6 +315,7 @@ func TestUnsafePaths(t *testing.T) {
 
 func TestOverlap(t *testing.T) {
 	source := fixture{}.build(t)
+	verify := unchanged(t, source) // directory times included
 	for _, dest := range []string{
 		filepath.Join(source, "inside"),
 		filepath.Join(source, "board", "inside"),
@@ -335,6 +336,7 @@ func TestOverlap(t *testing.T) {
 	if got := entries(t, filepath.Dir(source)); !slices.Equal(got, []string{"source"}) {
 		t.Errorf("left %q", got)
 	}
+	verify()
 }
 
 func TestLiveRuns(t *testing.T) {
@@ -410,6 +412,15 @@ func TestUnsupportedData(t *testing.T) {
 		{"unknown run column", "runs/db.sqlite", `ALTER TABLE runs ADD COLUMN from_the_future TEXT`},
 		{"trigger", "runs/db.sqlite", `CREATE TRIGGER t AFTER UPDATE ON runs BEGIN DELETE FROM events; END`},
 		{"unknown desktop table", "desktop/db.sqlite", `CREATE TABLE from_the_future(a)`},
+		// The same column names, without the constraints of the real table.
+		{"folders without its keys", "board/db.sqlite", `ALTER TABLE folders RENAME TO old_folders;
+			CREATE TABLE folders (id INTEGER, path TEXT);
+			INSERT INTO folders SELECT id, path FROM old_folders; DROP TABLE old_folders`},
+		{"settings that allow NULL", "board/db.sqlite", `ALTER TABLE settings RENAME TO old_settings;
+			CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+			INSERT INTO settings SELECT key, value FROM old_settings; DROP TABLE old_settings`},
+		{"events without their key", "runs/db.sqlite", `ALTER TABLE events RENAME TO old_events;
+			CREATE TABLE events AS SELECT * FROM old_events; DROP TABLE old_events`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := fixture{desktop: true}.build(t)
@@ -540,4 +551,208 @@ func TestPublishAndDiscard(t *testing.T) {
 		t.Error("the swapped target was touched")
 	}
 	os.Remove(s.stage)
+}
+
+// interfere runs fn once, as another process would, when staging reaches step.
+func interfere(t *testing.T, step string, fn func()) {
+	t.Helper()
+	done := false
+	testHook = func(name string) {
+		if name == step && !done {
+			done = true
+			fn()
+		}
+	}
+	t.Cleanup(func() { testHook = nil })
+}
+
+func TestSourceChangedDuringCopy(t *testing.T) {
+	for _, after := range []string{"snapshot card store", "snapshot board", "snapshot run store"} {
+		t.Run(after, func(t *testing.T) {
+			source := fixture{}.build(t)
+			// A legacy folder has no lock to hold, so the writer is not refused.
+			interfere(t, after, func() {
+				db, err := rawDB(filepath.Join(source, "board", "db.sqlite"))
+				must(t, err)
+				_, err = db.Exec(`UPDATE settings SET value = 'auto' WHERE key = 'permission_mode'`)
+				must(t, err)
+				must(t, db.Close())
+			})
+			rejectedAsChanged(t, source)
+		})
+	}
+	t.Run("a sidecar appears", func(t *testing.T) {
+		source := fixture{}.build(t)
+		interfere(t, "snapshot card store", func() {
+			must(t, os.WriteFile(filepath.Join(source, "runs", "db.sqlite-journal"), nil, 0o600))
+		})
+		rejectedAsChanged(t, source)
+	})
+}
+
+// rejectedAsChanged checks that staging fails with ErrChanged, and leaves
+// nothing beside the source. The interference is itself a change of the source.
+func rejectedAsChanged(t *testing.T, source string) {
+	t.Helper()
+	parent := filepath.Dir(source)
+	listing := entries(t, parent)
+	s, err := StageExternal(t.Context(), source, filepath.Join(parent, "copy"))
+	if err == nil {
+		s.Discard()
+		t.Fatal("staging succeeded with a mix of two states of the source")
+	}
+	if !errors.Is(err, ErrChanged) {
+		t.Errorf("staging failed with %v, want %v", err, ErrChanged)
+	}
+	if got := entries(t, parent); !slices.Equal(got, listing) {
+		t.Errorf("failure left %q, was %q", got, listing)
+	}
+}
+
+func TestManagedLockMustBeThatOfTheRoot(t *testing.T) {
+	root := fixture{}.build(t)
+	elsewhere := fixture{}.build(t)
+	held := startOther(t, "desktop", root)
+	_ = held
+	mine, err := profile.AcquireDesktop(elsewhere)
+	must(t, err)
+	defer mine.Close()
+	dest := filepath.Join(filepath.Dir(root), "copy")
+	// Somebody else holds the root; the lock offered is of another one.
+	if _, err := StageManaged(t.Context(), Managed{Root: root, Lock: mine}, dest); !errors.Is(err, ErrNotLocked) {
+		t.Errorf("a lock of another root: %v", err)
+	}
+	// A shared lock of the right root is not exclusive.
+	shared := fixture{}.build(t)
+	cli, err := profile.AcquireCLI(shared)
+	must(t, err)
+	defer cli.Close()
+	if _, err := StageManaged(t.Context(), Managed{Root: shared, Lock: cli}, dest); !errors.Is(err, ErrNotLocked) {
+		t.Errorf("a shared lock: %v", err)
+	}
+	if got := entries(t, filepath.Dir(root)); !slices.Equal(got, []string{"source"}) {
+		t.Errorf("left %q", got)
+	}
+}
+
+func TestManagedStagingLeavesTheSourceAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, root string) func()
+	}{
+		{"stores closed", func(t *testing.T, root string) func() { return func() {} }},
+		{"WAL committed, shared memory gone", func(t *testing.T, root string) func() {
+			startOther(t, "wal", root)
+			startOther(t, "cardwal", root)
+			for _, db := range []string{"board/db.sqlite-shm", ".bdd/bdd.sqlite-shm"} {
+				os.Remove(filepath.Join(root, filepath.FromSlash(db)))
+			}
+			for _, db := range []string{"board/db.sqlite-wal", ".bdd/bdd.sqlite-wal"} {
+				if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(db))); err != nil {
+					t.Fatal("no WAL to test with:", err)
+				}
+			}
+			return func() {}
+		}},
+		{"stores idle and open", func(t *testing.T, root string) func() {
+			store, err := board.Open(t.Context(), root)
+			must(t, err)
+			_, err = store.CreateCard(t.Context(), "", "in the WAL", "")
+			must(t, err)
+			return func() { store.Close() }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := fixture{desktop: true}.build(t)
+			closeStores := tc.setup(t, root)
+			defer closeStores()
+			lock, err := profile.AcquireDesktop(root)
+			must(t, err)
+			defer lock.Close()
+			verify := unchangedButShm(t, root)
+			staged, err := StageManaged(t.Context(), Managed{Root: root, Lock: lock}, filepath.Join(filepath.Dir(root), "copy"))
+			must(t, err)
+			defer staged.Discard()
+			verify() // every file, name, byte and time
+			if tc.name != "stores closed" {
+				dest := staged.Dest()
+				must(t, staged.Publish())
+				if got := content(t, filepath.Join(dest, "board", "db.sqlite")); tc.name != "stores idle and open" &&
+					!strings.Contains(strings.Join(got["projects"], "\n"), "walled") {
+					t.Errorf("the committed WAL did not reach the copy: %q", got["projects"])
+				}
+			}
+		})
+	}
+}
+
+func TestFoldersOfTheSourceAreNotLaunchedFromTheCopy(t *testing.T) {
+	ctx := t.Context()
+	source := fixture{}.build(t)
+	sub := filepath.Join(source, "worktree")
+	must(t, os.Mkdir(sub, 0o700))
+	store, err := board.Open(ctx, source)
+	must(t, err)
+	atRoot, err := store.AddFolder(ctx, source)
+	must(t, err)
+	atSub, err := store.AddFolder(ctx, sub)
+	must(t, err)
+	before, err := store.PrepareLaunch(ctx, atRoot.ID)
+	must(t, err)
+	must(t, store.Close())
+
+	staged, dest := stage(t, source)
+	must(t, staged.Publish())
+	copied, err := board.Open(ctx, dest)
+	must(t, err)
+	defer copied.Close()
+	got, err := copied.Settings(ctx)
+	must(t, err)
+	ids := map[int64]bool{}
+	for _, f := range got.Folders {
+		ids[f.ID] = true
+	}
+	if !ids[atRoot.ID] || !ids[atSub.ID] {
+		t.Errorf("folder IDs were not kept: %+v", got.Folders)
+	}
+	canonicalDest, err := filepath.EvalSymlinks(dest)
+	must(t, err)
+	launch, err := copied.PrepareLaunch(ctx, atRoot.ID)
+	must(t, err)
+	if launch.Dir == before.Dir || strings.HasPrefix(launch.Dir, before.Dir+string(filepath.Separator)) || launch.Dir != canonicalDest {
+		t.Errorf("a saved choice launches in %q, want the copy %q, not %q", launch.Dir, canonicalDest, before.Dir)
+	}
+	// What the copy does not hold is unavailable, not the source's directory.
+	if l, err := copied.PrepareLaunch(ctx, atSub.ID); !errors.Is(err, board.ErrFolderUnavailable) {
+		t.Errorf("a folder inside the source launches in %q (%v)", l.Dir, err)
+	}
+	// The history still says where runs were.
+	runs := content(t, filepath.Join(dest, "runs", "db.sqlite"))["runs"]
+	if !strings.Contains(strings.Join(runs, "\n"), "cwd="+source) {
+		t.Errorf("the working directories of runs were rewritten: %q", runs)
+	}
+}
+
+// unchangedButShm is unchanged, except that the bytes of a shared-memory file
+// may differ: it is the index that every reader of an open WAL database shares
+// and marks as it reads, the coordinator's own connections included.
+func unchangedButShm(t *testing.T, root string) func() {
+	t.Helper()
+	strip := func(lines []string) []string {
+		out := make([]string, len(lines))
+		for i, l := range lines {
+			if f := strings.Fields(l); strings.HasSuffix(f[0], "-shm") {
+				l = strings.Join(f[:3], " ")
+			}
+			out[i] = l
+		}
+		return out
+	}
+	before := strip(treeState(t, root))
+	return func() {
+		t.Helper()
+		if after := strip(treeState(t, root)); !slices.Equal(before, after) {
+			t.Errorf("the source changed:\nbefore %q\nafter  %q", before, after)
+		}
+	}
 }

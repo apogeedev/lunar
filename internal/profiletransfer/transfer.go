@@ -153,27 +153,11 @@ type staging struct {
 // newStaging makes the staging and scratch directories beside dest, which must
 // not exist and whose parent must be an existing directory.
 func newStaging(dest string) (*staging, string, error) {
-	if !filepath.IsAbs(dest) || !utf8.ValidString(dest) || strings.ContainsAny(dest, "?\x00") {
-		return nil, "", fmt.Errorf("destination %q must be an absolute path without '?': %w", dest, ErrInvalid)
-	}
-	dest = filepath.Clean(dest)
-	base := filepath.Base(dest)
-	if base == "." || base == ".." || base == string(filepath.Separator) {
-		return nil, "", fmt.Errorf("destination %q: %w", dest, ErrInvalid)
-	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(dest))
+	dest, err := resolveDest(dest)
 	if err != nil {
-		return nil, "", fmt.Errorf("destination parent: %w", err)
+		return nil, "", err
 	}
-	if info, err := os.Stat(parent); err != nil || !info.IsDir() {
-		return nil, "", fmt.Errorf("destination parent %q is not a directory: %w", parent, ErrInvalid)
-	}
-	dest = filepath.Join(parent, base)
-	if _, err := os.Lstat(dest); err == nil {
-		return nil, "", fmt.Errorf("%q: %w", dest, ErrDestinationExists)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, "", fmt.Errorf("destination: %w", err)
-	}
+	parent := filepath.Dir(dest)
 	raw := make([]byte, 8)
 	if _, err := rand.Read(raw); err != nil {
 		return nil, "", err
@@ -197,6 +181,33 @@ func newStaging(dest string) (*staging, string, error) {
 		}
 	}
 	return st, dest, nil
+}
+
+// resolveDest validates dest and returns its canonical form, without creating
+// anything.
+func resolveDest(dest string) (string, error) {
+	if !filepath.IsAbs(dest) || !utf8.ValidString(dest) || strings.ContainsAny(dest, "?\x00") {
+		return "", fmt.Errorf("destination %q must be an absolute path without '?': %w", dest, ErrInvalid)
+	}
+	dest = filepath.Clean(dest)
+	base := filepath.Base(dest)
+	if base == "." || base == ".." || base == string(filepath.Separator) {
+		return "", fmt.Errorf("destination %q: %w", dest, ErrInvalid)
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(dest))
+	if err != nil {
+		return "", fmt.Errorf("destination parent: %w", err)
+	}
+	if info, err := os.Stat(parent); err != nil || !info.IsDir() {
+		return "", fmt.Errorf("destination parent %q is not a directory: %w", parent, ErrInvalid)
+	}
+	dest = filepath.Join(parent, base)
+	if _, err := os.Lstat(dest); err == nil {
+		return "", fmt.Errorf("%q: %w", dest, ErrDestinationExists)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("destination: %w", err)
+	}
+	return dest, nil
 }
 
 // remove deletes the working files that this staging made.

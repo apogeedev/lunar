@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -23,8 +24,27 @@ var ErrInUse = errors.New("data root is in use")
 // dropped without Close stays held until then.
 type Lock struct {
 	// Not an os.File, which the garbage collector would close.
-	fd    int
-	close func() error
+	fd        int
+	exclusive bool
+	closed    atomic.Bool
+	close     func() error
+}
+
+// Identity reports which file the lock is on, and whether it is held
+// exclusively. It fails once the lock is closed, so that a caller can tell a
+// lock that is held from one that is not.
+func (l *Lock) Identity() (dev, ino uint64, exclusive bool, err error) {
+	if l == nil || l.closed.Load() {
+		return 0, 0, false, errors.New("the profile lock is closed")
+	}
+	var st syscall.Stat_t
+	if err := retry(func() error { return syscall.Fstat(l.fd, &st) }); err != nil {
+		return 0, 0, false, err
+	}
+	if l.closed.Load() { // closed meanwhile: the descriptor may be another file's
+		return 0, 0, false, errors.New("the profile lock is closed")
+	}
+	return uint64(st.Dev), uint64(st.Ino), l.exclusive, nil
 }
 
 // AcquireDesktop takes root for the app alone, or fails at once with ErrInUse
@@ -86,11 +106,14 @@ func acquire(root string, how int, check func(string) error) (*Lock, error) {
 		syscall.Close(fd)
 		return nil, fmt.Errorf("lock data root: %w", &os.PathError{Op: "lock", Path: path, Err: err})
 	}
-	return &Lock{fd: fd, close: sync.OnceValue(func() error {
+	l := &Lock{fd: fd, exclusive: how == syscall.LOCK_EX}
+	l.close = sync.OnceValue(func() error {
+		l.closed.Store(true)
 		// Unlocked explicitly, as closing would leave the lock to any copy of
 		// the descriptor, such as one in a child that has yet to exec.
 		return errors.Join(retry(func() error { return syscall.Flock(fd, syscall.LOCK_UN) }), syscall.Close(fd))
-	})}, nil
+	})
+	return l, nil
 }
 
 func retry(fn func() error) error {

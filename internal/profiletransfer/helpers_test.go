@@ -72,14 +72,18 @@ func helper(mode, root string) error {
 		}
 		defer rows.Close()
 		rows.Next()
-	case "wal":
+	case "wal", "cardwal":
 		// Commits that no checkpoint has moved to the database, and no clean close.
-		db, err := rawDB(filepath.Join(root, "board", "db.sqlite"), "journal_mode(WAL)", "wal_autocheckpoint(0)")
+		path, stmt := filepath.Join(root, "board", "db.sqlite"), `INSERT INTO projects(slug, label, color) VALUES ('walled', 'Only in the WAL', '#000000')`
+		if mode == "cardwal" {
+			path, stmt = filepath.Join(root, ".bdd", "bdd.sqlite"), `UPDATE cards SET title = title || ' (walled)'`
+		}
+		db, err := rawDB(path, "journal_mode(WAL)", "wal_autocheckpoint(0)")
 		if err != nil {
 			return err
 		}
 		db.SetMaxOpenConns(1)
-		if _, err := db.ExecContext(ctx, `INSERT INTO projects(slug, label, color) VALUES ('walled', 'Only in the WAL', '#000000')`); err != nil {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 		fmt.Println("held")
@@ -111,7 +115,7 @@ func startOther(t *testing.T, mode, root string) *other {
 	if strings.TrimSpace(line) != "held" {
 		t.Fatalf("%s helper said %q", mode, line)
 	}
-	if mode == "wal" {
+	if mode == "wal" || mode == "cardwal" {
 		cmd.Wait()
 	}
 	return o

@@ -181,19 +181,18 @@ func (s *source) checkShape() (desktop bool, err error) {
 	}
 	have := map[string]bool{}
 	for _, db := range databases {
-		ok, err := s.exists(db.rel...)
-		if err != nil {
-			return false, fmt.Errorf("%s: %w", db.name, err)
+		// Only metadata is read: a managed source's stores are open, and
+		// closing a file descriptor of ours would release their locks.
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			rel := withSuffix(db.rel, suffix)
+			_, ok, err := s.statBelow(rel)
+			if err != nil {
+				return false, fmt.Errorf("%s: %w", db.name, err)
+			}
+			if suffix == "" {
+				have[db.name] = ok
+			}
 		}
-		have[db.name] = ok
-		if !ok {
-			continue
-		}
-		f, err := s.openBelow(db.rel)
-		if err != nil {
-			return false, fmt.Errorf("%s: %w", db.name, err)
-		}
-		f.Close()
 	}
 	if !have[boardDB.name] && !have[runsDB.name] {
 		if have[cardsDB.name] {
@@ -236,16 +235,31 @@ func (s *source) lockExternal() error {
 	return s.probeWriters()
 }
 
-// verifyManaged checks that a coordinator holds the profile lock of the root.
+// verifyManaged checks that lock is the live, exclusive profile lock of this
+// very root: the same file, and held, so that no other Lunar can be using it.
 func (s *source) verifyManaged(lock *profile.Lock) error {
 	if lock == nil {
 		return fmt.Errorf("no profile lock was given: %w", ErrNotLocked)
+	}
+	dev, ino, exclusive, err := lock.Identity()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrNotLocked, err)
+	}
+	if !exclusive {
+		return fmt.Errorf("the profile lock given for %q is shared: %w", s.root, ErrNotLocked)
 	}
 	f, err := s.openBelow([]string{profile.LockName})
 	if err != nil {
 		return fmt.Errorf("%s: %w: %w", profile.LockName, ErrNotLocked, err)
 	}
 	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return err
+	}
+	if uint64(st.Dev) != dev || uint64(st.Ino) != ino {
+		return fmt.Errorf("the profile lock given is not that of %q: %w", s.root, ErrNotLocked)
+	}
 	// Another description of the file conflicts with the coordinator's, also in
 	// this process, if and only if the coordinator's is held.
 	switch err := flockNB(int(f.Fd()), unix.LOCK_SH); {
@@ -405,4 +419,129 @@ func (s *source) copyScratch(ctx context.Context, db database, dir string) (stri
 		}
 	}
 	return dst, nil
+}
+
+func withSuffix(rel []string, suffix string) []string {
+	out := append([]string(nil), rel...)
+	out[len(out)-1] += suffix
+	return out
+}
+
+// entryState is what a look at a file's metadata shows.
+type entryState struct {
+	exists              bool
+	dev, ino            uint64
+	size                int64
+	mtimeSec, mtimeNsec int64
+	ctimeSec, ctimeNsec int64
+	mode                uint32
+}
+
+func stateOf(st *unix.Stat_t) entryState {
+	return entryState{true, uint64(st.Dev), uint64(st.Ino), st.Size,
+		int64(st.Mtim.Sec), int64(st.Mtim.Nsec), int64(st.Ctim.Sec), int64(st.Ctim.Nsec), uint32(st.Mode)}
+}
+
+// statBelow looks at the entry rel below the root, from metadata only and
+// without opening or following anything but directories. A final entry must be
+// a plain file with one name; a missing one is not an error.
+func (s *source) statBelow(rel []string) (entryState, bool, error) {
+	dir := s.fd
+	defer func() {
+		if dir != s.fd {
+			unix.Close(dir)
+		}
+	}()
+	for i, name := range rel {
+		var st unix.Stat_t
+		err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if errors.Is(err, syscall.ENOENT) {
+			return entryState{}, false, nil
+		}
+		if err != nil {
+			return entryState{}, false, fmt.Errorf("%q: %w", filepath.Join(rel[:i+1]...), err)
+		}
+		if i == len(rel)-1 {
+			if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
+				return entryState{}, false, fmt.Errorf("%q is a link or not a plain file: %w", filepath.Join(rel...), ErrUnsafePath)
+			}
+			return stateOf(&st), true, nil
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			return entryState{}, false, fmt.Errorf("%q is a link or not a directory: %w", filepath.Join(rel[:i+1]...), ErrUnsafePath)
+		}
+		fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return entryState{}, false, fmt.Errorf("%q: %w: %w", filepath.Join(rel[:i+1]...), ErrUnsafePath, err)
+		}
+		if dir != s.fd {
+			unix.Close(dir)
+		}
+		dir = fd
+	}
+	return entryState{}, false, nil
+}
+
+// statDir looks at a directory of the root, without following a link.
+func (s *source) statDir(name string) (entryState, error) {
+	var st unix.Stat_t
+	err := unix.Fstatat(s.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, syscall.ENOENT) {
+		return entryState{}, nil
+	}
+	if err != nil {
+		return entryState{}, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return entryState{}, fmt.Errorf("%q is not a directory: %w", name, ErrUnsafePath)
+	}
+	s2 := stateOf(&st)
+	s2.size = 0
+	return s2, nil
+}
+
+// capture records the identity and times of every database, every file SQLite
+// keeps beside one, and the directories that hold them. Two captures that are
+// equal show that nothing was written, created or removed between them. The
+// shared-memory file is only looked at for a source that is not managed: a
+// running app's readers update it as they read.
+func (s *source) capture(managed bool) (map[string]entryState, error) {
+	out := map[string]entryState{}
+	suffixes := []string{"", "-wal", "-shm", "-journal"}
+	for _, db := range databases {
+		for _, suffix := range suffixes {
+			if managed && suffix == "-shm" {
+				continue
+			}
+			rel := withSuffix(db.rel, suffix)
+			st, _, err := s.statBelow(rel)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", db.name, err)
+			}
+			out[filepath.Join(rel...)] = st
+		}
+		dir, err := s.statDir(db.rel[0])
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", db.name, err)
+		}
+		out[db.rel[0]+"/"] = dir
+	}
+	return out, nil
+}
+
+// sameCapture fails with ErrChanged if two captures differ.
+func sameCapture(before, after map[string]entryState) error {
+	for name, b := range before {
+		if after[name] != b {
+			return fmt.Errorf("%q changed while the copy was made: %w", name, ErrChanged)
+		}
+	}
+	return nil
+}
+
+// hasShm reports whether SQLite keeps a shared-memory file for db, which it
+// does exactly while a connection is open on a WAL database.
+func (s *source) hasShm(db database) (bool, error) {
+	_, ok, err := s.statBelow(withSuffix(db.rel, "-shm"))
+	return ok, err
 }

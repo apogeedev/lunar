@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/apogeedev/bdd"
@@ -20,12 +19,34 @@ import (
 // cardPrefix is the ID prefix of the card store that Lunar creates.
 const cardPrefix = "lunar"
 
-// schema is the tables and columns of a store, as the current build creates it.
-type schema map[string][]string
+// column is the definition of one column, as SQLite reports it.
+type column struct {
+	typ     string
+	notNull bool
+	dflt    string
+	hasDflt bool
+	pk      int
+}
+
+// table is the structure of a table: what its constraints are, not only how
+// its columns are named.
+type table struct {
+	columns map[string]column
+	// indexes, uniqueness constraints and primary keys the table has, by what
+	// they cover; names are not compared, as SQLite makes up some.
+	indexes map[string]bool
+	// foreign keys, by what they reference.
+	keys    map[string]bool
+	autoinc bool
+	noRowID bool
+}
+
+// schema is the tables of a store, as the current build creates it.
+type schema map[string]*table
 
 // reference builds every store as this build creates it, in dir, and reads what
-// they hold. The tables and columns a source may have are then exactly these:
-// there is no second description that could drift from the stores.
+// they hold. The tables a source may have are then exactly these: there is no
+// second description that could drift from the stores.
 func reference(ctx context.Context, dir string) (board, runs, desktop schema, err error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, nil, nil, err
@@ -51,23 +72,92 @@ func reference(ctx context.Context, dir string) (board, runs, desktop schema, er
 	return
 }
 
-// readSchema lists the tables of db and their columns.
+// readSchema reads the structure of every table of db.
 func readSchema(ctx context.Context, db *sql.DB) (schema, error) {
-	rows, err := db.QueryContext(ctx, `SELECT m.name, p.name FROM sqlite_master m, pragma_table_info(m.name) p
-		WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY m.name, p.cid`)
+	rows, err := db.QueryContext(ctx, `SELECT name, coalesce(sql, '') FROM sqlite_master
+		WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := schema{}
 	for rows.Next() {
-		var table, column string
-		if err := rows.Scan(&table, &column); err != nil {
+		var name, ddl string
+		if err := rows.Scan(&name, &ddl); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		out[table] = append(out[table], column)
+		upper := strings.ToUpper(ddl)
+		out[name] = &table{columns: map[string]column{}, indexes: map[string]bool{}, keys: map[string]bool{},
+			autoinc: strings.Contains(upper, "AUTOINCREMENT"), noRowID: strings.Contains(upper, "WITHOUT ROWID")}
 	}
-	return out, rows.Err()
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	for name, t := range out {
+		if err := readTable(ctx, db, name, t); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func readTable(ctx context.Context, db *sql.DB, name string, t *table) error {
+	cols, err := db.QueryContext(ctx, `SELECT name, upper(type), "notnull", dflt_value, pk FROM pragma_table_info(?)`, name)
+	if err != nil {
+		return err
+	}
+	for cols.Next() {
+		var c column
+		var cname string
+		var dflt sql.NullString
+		if err := cols.Scan(&cname, &c.typ, &c.notNull, &dflt, &c.pk); err != nil {
+			cols.Close()
+			return err
+		}
+		c.dflt, c.hasDflt = dflt.String, dflt.Valid
+		t.columns[cname] = c
+	}
+	err = cols.Err()
+	cols.Close()
+	if err != nil {
+		return err
+	}
+	idx, err := db.QueryContext(ctx, `SELECT l.name, l."unique", l.origin, l.partial,
+		(SELECT group_concat(coalesce(i.name, 'expr'), ',') FROM (SELECT name FROM pragma_index_info(l.name) ORDER BY seqno) i)
+		FROM pragma_index_list(?) l`, name)
+	if err != nil {
+		return err
+	}
+	for idx.Next() {
+		var iname, origin string
+		var unique, partial int
+		var cols sql.NullString
+		if err := idx.Scan(&iname, &unique, &origin, &partial, &cols); err != nil {
+			idx.Close()
+			return err
+		}
+		t.indexes[fmt.Sprintf("%s unique=%d partial=%d (%s)", origin, unique, partial, cols.String)] = true
+	}
+	err = idx.Err()
+	idx.Close()
+	if err != nil {
+		return err
+	}
+	fks, err := db.QueryContext(ctx, `SELECT "table", "from", coalesce("to", ''), on_update, on_delete FROM pragma_foreign_key_list(?)`, name)
+	if err != nil {
+		return err
+	}
+	defer fks.Close()
+	for fks.Next() {
+		var ref, from, to, onUpdate, onDelete string
+		if err := fks.Scan(&ref, &from, &to, &onUpdate, &onDelete); err != nil {
+			return err
+		}
+		t.keys[fmt.Sprintf("%s -> %s.%s on update %s on delete %s", from, ref, to, onUpdate, onDelete)] = true
+	}
+	return fks.Err()
 }
 
 // optionalColumns are those that older run stores lack, which the run store
@@ -86,7 +176,10 @@ var requiredTables = map[string][]string{
 }
 
 // checkSchema verifies that db holds nothing but what a store of this build
-// creates, allowing the tables and columns that opening it would add.
+// creates, allowing the columns that opening it would add and the plain
+// indexes it would create. A table must match in structure, not just in the
+// names of its columns: types, NOT NULL, defaults, keys, uniqueness,
+// AUTOINCREMENT and foreign keys.
 func checkSchema(ctx context.Context, db *sql.DB, d database, ref schema) error {
 	var odd int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type IN ('trigger', 'view')`).Scan(&odd); err != nil {
@@ -106,24 +199,55 @@ func checkSchema(ctx context.Context, db *sql.DB, d database, ref schema) error 
 	if err != nil {
 		return classify(ctx, d.name, err)
 	}
-	for _, table := range requiredTables[d.name] {
-		if _, ok := have[table]; !ok {
-			return fmt.Errorf("%s has no %q table: %w", d.name, table, ErrNotLunar)
+	for _, name := range requiredTables[d.name] {
+		if _, ok := have[name]; !ok {
+			return fmt.Errorf("%s has no %q table: %w", d.name, name, ErrNotLunar)
 		}
 	}
-	for table, columns := range have {
-		allowed, ok := ref[table]
+	for name, t := range have {
+		want, ok := ref[name]
 		if !ok {
-			return fmt.Errorf("%s has an unknown table %q: %w", d.name, table, ErrUnsupported)
+			return fmt.Errorf("%s has an unknown table %q: %w", d.name, name, ErrUnsupported)
 		}
-		for _, c := range columns {
-			if !slices.Contains(allowed, c) {
-				return fmt.Errorf("%s: %q has an unknown column %q: %w", d.name, table, c, ErrUnsupported)
+		bad := func(format string, args ...any) error {
+			return fmt.Errorf("%s: table %q "+format+": %w", append(append([]any{d.name, name}, args...), ErrUnsupported)...)
+		}
+		for cname, c := range t.columns {
+			w, ok := want.columns[cname]
+			if !ok {
+				return bad("has an unknown column %q", cname)
+			}
+			if c != w {
+				return bad("defines column %q as %+v, not %+v", cname, c, w)
 			}
 		}
-		for _, c := range allowed {
-			if !slices.Contains(columns, c) && !(d.name == runsDB.name && table == "runs" && optionalColumns[c]) {
-				return fmt.Errorf("%s: %q lacks the column %q: %w", d.name, table, c, ErrUnsupported)
+		for cname := range want.columns {
+			if _, ok := t.columns[cname]; !ok && !(d.name == runsDB.name && name == "runs" && optionalColumns[cname]) {
+				return bad("lacks the column %q", cname)
+			}
+		}
+		if t.autoinc != want.autoinc || t.noRowID != want.noRowID {
+			return bad("differs in AUTOINCREMENT or WITHOUT ROWID")
+		}
+		for key := range t.keys {
+			if !want.keys[key] {
+				return bad("has the foreign key %s", key)
+			}
+		}
+		for key := range want.keys {
+			if !t.keys[key] {
+				return bad("lacks the foreign key %s", key)
+			}
+		}
+		for idx := range t.indexes {
+			if !want.indexes[idx] {
+				return bad("has the index %s", idx)
+			}
+		}
+		for idx := range want.indexes {
+			// Plain indexes are made when the store opens; constraints are not.
+			if !t.indexes[idx] && !strings.HasPrefix(idx, "c unique=0") {
+				return bad("lacks the constraint %s", idx)
 			}
 		}
 	}

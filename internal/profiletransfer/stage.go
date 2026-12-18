@@ -77,6 +77,15 @@ func stageFrom(ctx context.Context, src *source, dest string, exclude func() err
 	if err != nil {
 		return nil, err
 	}
+	// Every refusal that needs no staging comes first: a rejected request
+	// must leave the source, and the folders beside it, as they were.
+	dest, err = resolveDest(dest)
+	if err != nil {
+		return nil, err
+	}
+	if err := overlap(src.root, dest); err != nil {
+		return nil, err
+	}
 	st, dest, err := newStaging(dest)
 	if err != nil {
 		return nil, err
@@ -90,10 +99,13 @@ func stageFrom(ctx context.Context, src *source, dest string, exclude func() err
 			st.remove()
 		}
 	}()
-	if err := overlap(src.root, dest); err != nil {
+	if err := exclude(); err != nil {
 		return nil, err
 	}
-	if err := exclude(); err != nil {
+	// From here to the recheck, nothing of the source may change: every
+	// database and every file beside one is looked at before and after.
+	window, err := src.capture(!external)
+	if err != nil {
 		return nil, err
 	}
 	step("locked")
@@ -109,7 +121,19 @@ func stageFrom(ctx context.Context, src *source, dest string, exclude func() err
 			return nil, err
 		}
 		from, readOnly := filepath.Join(append([]string{src.root}, d.rel...)...), true
-		if external {
+		aside := external
+		if !external {
+			// A read-only connection can read through the shared memory and WAL
+			// of connections that are open. Without them there is nothing open
+			// to disturb, and recovering the files in place would create the
+			// shared memory and write the source: they are copied and read aside.
+			live, err := src.liveWAL(d)
+			if err != nil {
+				return nil, err
+			}
+			aside = !live
+		}
+		if aside {
 			aside := filepath.Join(st.scratch, "copy-"+d.rel[0])
 			if err := os.Mkdir(aside, 0o700); err != nil {
 				return nil, err
@@ -138,8 +162,15 @@ func stageFrom(ctx context.Context, src *source, dest string, exclude func() err
 	if err := src.recheck(external); err != nil {
 		return nil, err
 	}
+	after, err := src.capture(!external)
+	if err != nil {
+		return nil, err
+	}
+	if err := sameCapture(window, after); err != nil {
+		return nil, err
+	}
 
-	summary, err := finish(ctx, st, snapshots, desktop)
+	summary, err := finish(ctx, st, snapshots, desktop, relocation{from: src.root, to: dest})
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +267,7 @@ func overlap(source, dest string) error {
 
 // finish validates the snapshots, prepares them for their new root and checks
 // them against the real stores.
-func finish(ctx context.Context, st *staging, snapshots map[string]string, desktop bool) (Summary, error) {
+func finish(ctx context.Context, st *staging, snapshots map[string]string, desktop bool, move relocation) (Summary, error) {
 	var sum Summary
 	sum.DesktopData = desktop
 	boardRef, runsRef, desktopRef, err := reference(ctx, filepath.Join(st.scratch, "reference"))
@@ -302,6 +333,9 @@ func finish(ctx context.Context, st *staging, snapshots map[string]string, deskt
 		if fresh == old {
 			return fmt.Errorf("could not make a new instance identity: %w", ErrCorrupt)
 		}
+		if err := relocateFolders(ctx, db, move); err != nil {
+			return err
+		}
 		for table, into := range map[string]*int{"projects": &sum.Projects, "folders": &sum.Folders} {
 			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM `+table).Scan(into); err != nil {
 				return classify(ctx, boardDB.name, err)
@@ -340,4 +374,84 @@ func withDB(ctx context.Context, path, what string, fn func(*sql.DB) error) erro
 	}
 	err = fn(db)
 	return errors.Join(err, db.Close())
+}
+
+// liveWAL reports whether a read-only connection can read db in place: its WAL
+// and shared memory are there, as only open connections leave them, and no
+// rollback journal needs a recovery that would write.
+func (s *source) liveWAL(d database) (bool, error) {
+	for suffix, want := range map[string]bool{"-wal": true, "-shm": true, "-journal": false} {
+		_, ok, err := s.statBelow(withSuffix(d.rel, suffix))
+		if err != nil {
+			return false, fmt.Errorf("%s: %w", d.name, err)
+		}
+		if ok != want {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// relocation says where a copy will live, and where it comes from.
+type relocation struct{ from, to string }
+
+// relocateFolders moves every registered folder that is the source root, or
+// lies inside it, to the same place in the copy. Its ID and the working
+// directories that runs recorded are kept for display, but a new launch must
+// never be sent back into the source: PrepareLaunch takes the path stored here.
+// Such a folder is then the copy's root, or a directory the copy does not hold,
+// which it reports as unavailable.
+func relocateFolders(ctx context.Context, db *sql.DB, move relocation) error {
+	rootInfo, err := os.Stat(move.from)
+	if err != nil {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT id, path FROM folders`)
+	if err != nil {
+		return classify(ctx, boardDB.name, err)
+	}
+	type update struct {
+		id   int64
+		path string
+	}
+	var updates []update
+	for rows.Next() {
+		var id int64
+		var path string
+		if err := rows.Scan(&id, &path); err != nil {
+			rows.Close()
+			return classify(ctx, boardDB.name, err)
+		}
+		if rel, inside := below(rootInfo, path); inside {
+			updates = append(updates, update{id, filepath.Join(move.to, rel)})
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return classify(ctx, boardDB.name, err)
+	}
+	for _, u := range updates {
+		if _, err := db.ExecContext(ctx, `UPDATE folders SET path = ? WHERE id = ?`, u.path, u.id); err != nil {
+			return classify(ctx, boardDB.name, err)
+		}
+	}
+	return nil
+}
+
+// below reports whether path is the directory root or inside it, by what the
+// directories are and not by how they are spelled, and the part below it.
+func below(root os.FileInfo, path string) (string, bool) {
+	for dir := filepath.Clean(path); ; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err == nil && os.SameFile(info, root) {
+			rel, err := filepath.Rel(dir, path)
+			if err != nil {
+				return "", false
+			}
+			return rel, true
+		}
+		if dir == filepath.Dir(dir) {
+			return "", false
+		}
+	}
 }
