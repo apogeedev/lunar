@@ -6,7 +6,7 @@ import { PICK_ERRORS } from "./folders.js";
 import { UNSUPPORTED } from "./followup.js";
 import { claim, createMemory, drop, edit, follow, isBlank, keepShown, memoryOn, outcome, select, settle } from "./launch-model.js";
 import { createMenu, pathText } from "./menu.js";
-import { beforeQuit, host, scoped } from "./platform.js";
+import { beforeQuit, holdBusy, host, scoped } from "./platform.js";
 
 const SETTLE_MS = 2000;
 export const CHECK_MS = 30000; // how long Start waits for the runtime check
@@ -497,6 +497,8 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     if (picking) return;
     picking = true;
     paint();
+    // The chooser outlives the launcher if it is dismissed: no switch meanwhile.
+    const release = holdBusy("The folder chooser");
     try {
       const added = await folderSource.pick();
       // Null means the chooser was cancelled, which leaves everything as it was, any notice included.
@@ -510,6 +512,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       console.error(failure);
       error.textContent = PICK_ERRORS[failure.code] ?? "Couldn’t add that folder. Try again.";
     }
+    release();
     picking = false;
     paint();
   }

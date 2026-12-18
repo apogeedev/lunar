@@ -8,7 +8,7 @@ import { openBugReport } from "./bug-report.js";
 import { openContinuation } from "./continuation.js";
 import { cardConversations } from "./history.js";
 import { createNotifications } from "./notify.js";
-import { host, onCommand } from "./platform.js";
+import { host, onCommand, switchActive } from "./platform.js";
 import { onSwitch, pageFailed, pageReady } from "./profiles.js";
 import { shortDate } from "./transcript.js";
 
@@ -204,6 +204,9 @@ function cardList(lane, cell, column) {
 // A modal dialog that removes itself once closed. A click outside it is ignored
 // while `heldOpen()`. `opener` is the click that opened it, if that was earlier.
 function openDialog({ heldOpen, opener, ...attrs }, ...children) {
+  // The Mac app's switch of board has fenced the page; a late answer must not
+  // put a dialog in front of it.
+  if (switchActive()) throw new Error("A switch of profile is under way.");
   // A modal hides the rest of the page from assistive technology, so it carries
   // its own live region for notices that arrive while it is open.
   const toast = el("p", { class: "toast", role: "status" });
@@ -322,7 +325,7 @@ async function showCard(id, { focusRun } = {}) {
   openingCard = false;
   // While the card was loading, another dialog may have opened, or the page
   // under it may have changed.
-  if (location.href !== from || document.querySelector("dialog")) return;
+  if (location.href !== from || document.querySelector("dialog") || switchActive()) return;
   // The live list can lag: it may miss a run just started, or still hold one that
   // has ended.
   const listed = liveRun(id);

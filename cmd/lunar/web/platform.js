@@ -17,6 +17,7 @@ export const scoped = (name) => name;
 // switch boards. A browser never switches.
 export const holdBusy = () => () => {};
 export const busyReason = () => null;
+export const switchActive = () => false;
 export const beginSwitch = () => ({ commit() {}, end() {} });
 
 // Runs the saves registered with beforeQuit, which a browser has none of.
@@ -35,4 +36,4 @@ export function beforeQuit(save) {
 
 // Keeps a click on a notification for the page of the board a switch loads. A
 // browser has no switch.
-export function openAfterSwitch() {}
+export function openAfterSwitch() { return () => {}; }

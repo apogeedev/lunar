@@ -37,7 +37,7 @@ globalThis.document = {
 globalThis.sessionStorage = {
   getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k),
 };
-globalThis.location = { href: "http://app/#x", replace: (url) => navigations.push(String(url)), reload() {} };
+globalThis.location = { href: "http://app/#x", hash: "", replace: (url) => navigations.push(String(url)), reload() {} };
 globalThis.history = {
   get state() { return historyState; },
   replaceState: (s) => { historyState = s; }, pushState: (s) => { historyState = s; },
@@ -221,6 +221,49 @@ test("traversal to an entry of another page is cleaned before any router reads i
   for (const l of first) l.fn();
   assert.deepEqual(historyState, { lunar: "board-a.1", reopen: { card: "c1" } });
   history.replaceState = real;
+});
+
+test("an unstamped entry with a conversation address is cleaned, as is a foreign one", () => {
+  const first = listeners.filter((l) => l.type === "popstate" && l.capture);
+  const real = history.replaceState;
+  const realLocation = globalThis.location;
+  let replaced = 0;
+  history.replaceState = (state) => { replaced++; historyState = state; };
+  globalThis.location = { ...realLocation, hash: "#conversation=same&run=same" };
+  historyState = null; // what WebKit gave on Forward
+  for (const l of first) l.fn();
+  assert.equal(replaced, 1, "an unbound conversation route is dropped");
+  globalThis.location = { ...realLocation, hash: "" };
+  historyState = null;
+  for (const l of first) l.fn();
+  assert.equal(replaced, 1, "an unstamped Overview is left alone");
+  globalThis.location = realLocation;
+  history.replaceState = real;
+});
+
+test("a conversation to open that cannot be kept refuses the switch before it commits", async () => {
+  const p = await fresh();
+  reset();
+  const real = sessionStorage.setItem;
+  sessionStorage.setItem = () => { throw new Error("QuotaExceededError"); };
+  await assert.rejects(p.switchProfile("board-b", { open: { card: "c1", run: "r1" } }), (e) => e.code === "handoff_failed");
+  sessionStorage.setItem = real;
+  assert.equal(switchCalls().length, 0, "nothing was committed");
+  assert.equal(root.inert, false);
+  assert.equal(navigations.length, 0);
+});
+
+test("a kept conversation is taken back when the switch fails", async () => {
+  globalThis.fetch = async (path, options = {}) => {
+    sent.push({ path, method: options.method ?? "GET", body: options.body });
+    const [status, value] = reply(path, options) ?? (path === "/api/session" ? [200, { token: "t" }] : [200, {}]);
+    return { ok: status < 400, status, json: async () => value };
+  };
+  const p = await fresh();
+  reset();
+  reply = (path) => path.endsWith("/commands/switch") ? [409, { error: "profile_unavailable" }] : null;
+  await assert.rejects(p.switchProfile("board-b", { open: { card: "c1" } }), (e) => e.code === "unavailable");
+  assert.equal(store.has("lunar.pending-open"), false);
 });
 
 test("saves run once at a time, and Quit during a switch joins it", async () => {

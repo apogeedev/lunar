@@ -31,7 +31,11 @@ const epoch = `${profile}.${generation}`;
 // entry of another starts again at the Overview.
 if (globalThis.history) {
   const stamp = (state) => ({ ...(state && typeof state === "object" ? state : {}), lunar: epoch });
-  if (history.state?.lunar && history.state.lunar !== epoch) history.replaceState(null, "", new URL("/", location.href));
+  // An entry that is not of this page: one of another page carries its epoch,
+  // and one a browser restored without state carries none. Neither may bring
+  // its card or run: both have the Overview of this page instead.
+  const unbound = () => history.state?.lunar !== epoch && (Boolean(history.state?.lunar) || location.hash.startsWith("#conversation="));
+  if (unbound()) history.replaceState(null, "", new URL("/", location.href));
   for (const method of ["pushState", "replaceState"]) {
     const native = history[method].bind(history);
     history[method] = (state, title, url) => native(stamp(state), title, url);
@@ -42,7 +46,7 @@ if (globalThis.history) {
   // listeners. This runs first (platform.js is the first module evaluated) and
   // makes the entry an Overview of this page, so none of them acts on a foreign
   // card or run, even one whose ID this board shares.
-  const foreign = () => history.state?.lunar && history.state.lunar !== epoch;
+  const foreign = unbound;
   const clean = () => history.replaceState(null, "", new URL("/", location.href));
   addEventListener("popstate", () => { if (foreign()) clean(); }, true);
   addEventListener("hashchange", () => { if (foreign()) clean(); }, true);
@@ -67,12 +71,13 @@ try {
 }
 
 // Keeps an "open" for the page of `target`, which is about to be loaded.
+// Throws if it cannot be kept, so the switch is refused before it commits and
+// the conversation is never lost silently. Returns what takes it back.
 export function openAfterSwitch(target, card, run) {
-  try {
-    sessionStorage.setItem(PENDING, JSON.stringify({ profile: target, card, run: run || null, at: Date.now() }));
-  } catch (error) {
-    console.warn(error);
-  }
+  sessionStorage.setItem(PENDING, JSON.stringify({ profile: target, card, run: run || null, at: Date.now() }));
+  return () => {
+    try { sessionStorage.removeItem(PENDING); } catch (error) { console.warn(error); }
+  };
 }
 
 // Registers what a command of the app does: "settings" for Settings…, and
@@ -123,6 +128,8 @@ export function holdBusy(reason) {
   busy.add(hold);
   return () => busy.delete(hold);
 }
+// Whether a switch is under way or has committed: nothing may open a dialog.
+export const switchActive = () => transition !== null;
 export const busyReason = () => [...busy][0]?.reason ?? null;
 
 // The switch in flight, if any: { committed, done }. A Quit or a menu command

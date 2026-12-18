@@ -28,6 +28,7 @@ import { beginSwitch, busyReason, host, openAfterSwitch, profile, registerSwitch
 //   stale             the board shown changed meanwhile; this page reloads
 //   quitting          the app is quitting
 //   switching         an earlier switch has committed; this page is reloading
+//   handoff_failed    the conversation to open there could not be kept for it
 //   failed            anything else, including a request that failed
 const MESSAGES = {
   unsupported: "Switching profiles is only available in the Mac app.",
@@ -38,6 +39,7 @@ const MESSAGES = {
   stale: "The profile shown changed. Lunar is reloading.",
   quitting: "Lunar is quitting.",
   switching: "Lunar is already switching profiles.",
+  handoff_failed: "Lunar couldn’t carry the conversation over to that profile, so it stayed on this profile.",
   failed: "Couldn’t switch profiles. Lunar stayed on this profile.",
 };
 
@@ -148,7 +150,18 @@ async function perform(id, { open, from } = {}) {
   const fenced = from && !from.inert ? from : null;
   if (fenced) fenced.inert = true;
   const flight = beginSwitch();
+  let unhand = () => {};
   try {
+    // The notification's conversation is kept for the page the switch loads, as a
+    // precondition: if it cannot be kept, nothing changes.
+    if (open?.card) {
+      try {
+        unhand = openAfterSwitch(id, open.card, open.run);
+      } catch (error) {
+        console.warn(error);
+        throw new SwitchError("handoff_failed");
+      }
+    }
     try {
       await saveAll();
     } catch (error) {
@@ -164,18 +177,18 @@ async function perform(id, { open, from } = {}) {
       else throw new SwitchError(code);
     }
     if (!answer.changed) {
+      unhand();
       root.inert = wasInert;
       if (fenced) fenced.inert = false;
       return { ok: true, changed: false, id };
     }
     committed = true;
     flight.commit();
-    // The notification's conversation opens in the page the switch loads.
-    if (open?.card) openAfterSwitch(id, open.card, open.run);
     emit({ phase: "committed", id });
     reload();
     return { ok: true, changed: true, id };
   } catch (error) {
+    if (!committed && !error.reloading) unhand();
     if (!committed) {
       root.inert = wasInert;
       if (fenced) fenced.inert = false;
