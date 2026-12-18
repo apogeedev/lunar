@@ -1769,18 +1769,19 @@ func TestCleanupKeepsARegisteredFolderAndTheLockUntilTheEnd(t *testing.T) {
 	det := filepath.Join(l.Profiles, ".detached-"+b.ID)
 	must(t, c.RemovePinned(b.ID, pin, nil))
 	lk.Close()
+	q := filepath.Join(l.Profiles, quarantinePrefix+b.ID, "d")
 	registered := filepath.Join(det, "work", "project")
 	c.SetCleanupGuard(func() ([]string, error) { return []string{registered}, nil })
 	if err := c.CleanupDetached(b.ID); !errors.Is(err, ErrUnsafe) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(registered, "keep")); err != nil {
+	if _, err := os.Stat(filepath.Join(q, "work", "project", "keep")); err != nil {
 		t.Error("the registered folder was entered:", err)
 	}
-	if _, err := os.Stat(filepath.Join(det, "runs")); err == nil {
+	if _, err := os.Stat(filepath.Join(q, "runs")); err == nil {
 		t.Error("what was not protected stayed")
 	}
-	fi, err := os.Lstat(filepath.Join(det, LockName))
+	fi, err := os.Lstat(filepath.Join(q, LockName))
 	if err != nil {
 		t.Fatal("the lock file went before the rest:", err)
 	}
@@ -1798,8 +1799,10 @@ func TestCleanupKeepsARegisteredFolderAndTheLockUntilTheEnd(t *testing.T) {
 	// Once nothing is registered there, it completes.
 	c.SetCleanupGuard(nil)
 	must(t, c.CleanupDetached(b.ID))
-	if _, err := os.Lstat(det); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("left: %v", err)
+	for _, p := range []string{det, filepath.Dir(q)} {
+		if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("left: %v", err)
+		}
 	}
 }
 
@@ -1809,29 +1812,31 @@ func TestCleanupKeepsALockFileThatWasReplaced(t *testing.T) {
 	c := open(t, l)
 	b, lk, pin := pinned(t, c, "Alpha")
 	det := filepath.Join(l.Profiles, ".detached-"+b.ID)
+	q := filepath.Join(l.Profiles, quarantinePrefix+b.ID, "d")
 	must(t, c.RemovePinned(b.ID, pin, nil))
 	lk.Close()
 	removeHook = func(name string) {
-		if name == filepath.Base(det) {
+		if name == "d" {
 			t.Error("the directory went before its lock was checked")
 		}
 	}
 	defer func() { removeHook = nil }()
 	write(t, filepath.Join(det, "x"), "x")
+
 	// Swapped while cleanup runs: right after the first removal.
 	n := 0
 	removeHook = func(name string) {
 		if name == "d1" && n == 0 {
 			n++
-			must(t, os.Remove(filepath.Join(det, LockName)))
-			write(t, filepath.Join(det, LockName), "other")
+			must(t, os.Remove(filepath.Join(q, LockName)))
+			write(t, filepath.Join(q, LockName), "other")
 		}
 	}
 	must(t, os.Mkdir(filepath.Join(det, "d1"), 0o700))
 	if err := c.CleanupDetached(b.ID); !errors.Is(err, ErrUnsafe) {
 		t.Fatalf("got %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(det, LockName)); err != nil || string(got) != "other" {
+	if got, err := os.ReadFile(filepath.Join(q, LockName)); err != nil || string(got) != "other" {
 		t.Errorf("the replacement lock file was removed: %q %v", got, err)
 	}
 }
@@ -1948,10 +1953,10 @@ func TestCleanupKeepsAReplacementAtTheFinalUnlink(t *testing.T) {
 		c := open(t, l)
 		b, lk, pin := pinned(t, c, "Alpha")
 		write(t, filepath.Join(b.Root, "sub", "mine"), "x")
-		det := filepath.Join(l.Profiles, ".detached-"+b.ID)
 		must(t, c.RemovePinned(b.ID, pin, nil))
 		lk.Close()
-		target := filepath.Base(det)
+		q := filepath.Join(l.Profiles, quarantinePrefix+b.ID, "d")
+		target := "d"
 		if nested {
 			target = "sub"
 		}
@@ -1961,9 +1966,9 @@ func TestCleanupKeepsAReplacementAtTheFinalUnlink(t *testing.T) {
 				return
 			}
 			done = true
-			dir := det
+			dir := q
 			if nested {
-				dir = filepath.Join(det, "sub")
+				dir = filepath.Join(q, "sub")
 			}
 			must(t, os.Rename(dir, dir+".aside"))
 			must(t, os.Mkdir(dir, 0o700))
@@ -1975,9 +1980,9 @@ func TestCleanupKeepsAReplacementAtTheFinalUnlink(t *testing.T) {
 		}
 		var dir string
 		if nested {
-			dir = filepath.Join(det, "sub")
+			dir = filepath.Join(q, "sub")
 		} else {
-			dir = det
+			dir = q
 		}
 		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 			t.Errorf("nested=%v: the replacement was removed: %v", nested, err)
@@ -2001,4 +2006,141 @@ func TestCleanupKeepsADetachedDirectoryThatIsInUse(t *testing.T) {
 	}
 	lk.Close()
 	must(t, c.CleanupDetached(b.ID))
+}
+
+// A removal that would move a data root with an owner of its own is refused,
+// whether or not that owner holds it.
+func TestRemovePinnedRefusesANestedDataRoot(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	defer lk.Close()
+	nested := filepath.Join(b.Root, "nested-cli")
+	other, err := AcquireCLI(nested)
+	must(t, err)
+	defer other.Close()
+	write(t, filepath.Join(nested, "marker"), "x")
+	if err := c.RemovePinned(b.ID, pin, nil); !errors.Is(err, ErrUnsafe) || errors.Is(err, ErrRemoving) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(nested, "marker")); err != nil {
+		t.Error(err)
+	}
+	if got, err := c.Get(b.ID); err != nil || got.Status != StatusReady {
+		t.Errorf("the board changed: %+v %v", got, err)
+	}
+}
+
+// A data root that appears inside a removed folder after it moved is kept by
+// cleanup, with what is above it.
+func TestCleanupKeepsANestedDataRoot(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	write(t, filepath.Join(b.Root, "runs", "a"), "x")
+	must(t, c.RemovePinned(b.ID, pin, nil))
+	lk.Close()
+	det := filepath.Join(l.Profiles, ".detached-"+b.ID)
+	write(t, filepath.Join(det, "nested", LockName), "")
+	write(t, filepath.Join(det, "nested", "marker"), "x")
+	if err := c.CleanupDetached(b.ID); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("got %v", err)
+	}
+	q := filepath.Join(l.Profiles, quarantinePrefix+b.ID, "d")
+	if _, err := os.Stat(filepath.Join(q, "nested", "marker")); err != nil {
+		t.Error("the nested root was removed:", err)
+	}
+	if left, _ := c.Detached(); len(left) != 1 {
+		t.Errorf("detached %v", left)
+	}
+}
+
+// Nothing can take a removed folder over while it is cleaned up, at any
+// boundary, or between attempts.
+func TestRemovedFolderCannotBeAcquired(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	write(t, filepath.Join(b.Root, "mine"), "x")
+	must(t, c.RemovePinned(b.ID, pin, nil))
+	lk.Close()
+	det := filepath.Join(l.Profiles, ".detached-"+b.ID)
+	q := filepath.Join(l.Profiles, quarantinePrefix+b.ID)
+	removeHook = func(name string) {
+		for _, p := range []string{det, q, filepath.Join(q, "d")} {
+			if k, err := AcquireCLI(p); !errors.Is(err, ErrInUse) {
+				if err == nil {
+					k.Close()
+				}
+				t.Errorf("%s: got %v", p, err)
+			}
+		}
+	}
+	defer func() { removeHook = nil }()
+	must(t, c.CleanupDetached(b.ID))
+}
+
+// A crash just after the directory moved into the quarantine leaves the
+// removal pending, and a restart finishes it.
+func TestCleanupResumesFromTheQuarantine(t *testing.T) {
+	for _, swapped := range []bool{false, true} {
+		l := fixture(t)
+		c := open(t, l)
+		b, lk, pin := pinned(t, c, "Alpha")
+		write(t, filepath.Join(b.Root, "mine"), "x")
+		must(t, c.RemovePinned(b.ID, pin, nil))
+		lk.Close()
+		det := filepath.Join(l.Profiles, ".detached-"+b.ID)
+		q := filepath.Join(l.Profiles, quarantinePrefix+b.ID)
+		must(t, os.Mkdir(q, 0o700))
+		if swapped {
+			must(t, os.Rename(det, det+".aside"))
+			must(t, os.Mkdir(filepath.Join(q, "d"), 0o700))
+			write(t, filepath.Join(q, "d", "stranger"), "x")
+		} else {
+			must(t, os.Rename(det, filepath.Join(q, "d")))
+		}
+		c2 := open(t, l)
+		err := c2.CleanupDetached(b.ID)
+		if swapped {
+			if !errors.Is(err, ErrUnsafe) {
+				t.Fatalf("got %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(q, "d", "stranger")); err != nil {
+				t.Error("the stranger was removed:", err)
+			}
+			if left, _ := c2.Detached(); len(left) != 1 {
+				t.Errorf("no longer pending: %v", left)
+			}
+			continue
+		}
+		must(t, err)
+		if _, err := os.Lstat(q); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("left: %v", err)
+		}
+		if left, _ := c2.Detached(); len(left) != 0 {
+			t.Errorf("detached %v", left)
+		}
+	}
+}
+
+// A folder registered under the old path of a removed board is found in it
+// after the move, and kept.
+func TestCleanupKeepsAFolderRegisteredUnderTheOldPath(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	write(t, filepath.Join(b.Root, "work", "keep"), "x")
+	write(t, filepath.Join(b.Root, "runs", "a"), "x")
+	registered := filepath.Join(b.Root, "work")
+	must(t, c.RemovePinned(b.ID, pin, nil))
+	lk.Close()
+	c.SetCleanupGuard(func() ([]string, error) { return []string{registered}, nil })
+	if err := c.CleanupDetached(b.ID); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("got %v", err)
+	}
+	q := filepath.Join(l.Profiles, quarantinePrefix+b.ID, "d")
+	if _, err := os.Stat(filepath.Join(q, "work", "keep")); err != nil {
+		t.Error("the registered folder was removed:", err)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -168,6 +169,13 @@ func AcquireCLI(root string) (*Lock, error) {
 func (l *Lock) Close() error { return l.close() }
 
 func acquire(root string, how int, check func(string) error) (*Lock, error) {
+	// A removed board's folder, and the quarantine it is deleted from, stay
+	// owned by the cleanup until they are gone: they are never a data root.
+	for _, part := range strings.Split(filepath.Clean(root), string(filepath.Separator)) {
+		if strings.HasPrefix(part, detachedPrefix) || strings.HasPrefix(part, quarantinePrefix) {
+			return nil, fmt.Errorf("%q is a removed folder that is being deleted: %w", root, ErrInUse)
+		}
+	}
 	if err := validate(root); err != nil {
 		return nil, err
 	}

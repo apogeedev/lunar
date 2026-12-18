@@ -497,7 +497,7 @@ func TestDeleteReportsCleanupItCouldNotFinishAndNextStartFinishesIt(t *testing.T
 	if err := exec.Command("chflags", "uchg", locked).Run(); err != nil {
 		t.Skip("cannot protect a file:", err)
 	}
-	det := filepath.Join(x.layout.Profiles, ".detached-"+x.a.ID, "workspace", "locked")
+	det := filepath.Join(x.layout.Profiles, ".lunar-rm-"+x.a.ID, "d", "workspace", "locked")
 	t.Cleanup(func() { exec.Command("chflags", "nouchg", locked).Run(); exec.Command("chflags", "nouchg", det).Run() })
 
 	res, err := x.remove(t, x.a)

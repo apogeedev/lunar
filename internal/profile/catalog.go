@@ -260,6 +260,9 @@ type manifest struct {
 	// DetachedDirs is the identity of each detached directory, which cleanup
 	// deletes only while it is still that one.
 	DetachedDirs map[string]FileID `json:"detached_dirs,omitempty"`
+	// DetachedFrom is the path each detached directory was moved from, which
+	// cleanup uses to find the working folders registered inside it.
+	DetachedFrom map[string]string `json:"detached_from,omitempty"`
 	// Unresolved records removals that were asked for on a pinned directory and
 	// whose outcome is not known: the board is gone from the catalog, but what
 	// became of its directory could not be established, so nothing was deleted.
@@ -787,6 +790,11 @@ func (c *Catalog) remove(id string, pin *Pin, survivors func([]Board) error) err
 		if pin != nil && !pin.matches(root) {
 			return fmt.Errorf("the folder of board %q is not the one that was held: %w", id, ErrUnsafe)
 		}
+		if nested, err := FindNestedRoot(root); err != nil {
+			return fmt.Errorf("the folder of board %q cannot be checked for data roots inside it: %w", id, errors.Join(ErrUnsafe, err))
+		} else if nested != "" {
+			return fmt.Errorf("%q is a data root of its own inside the folder of board %q, which would be moved with it: %w", nested, id, ErrUnsafe)
+		}
 		last := m.LastActive
 		e.State, e.Pin = stateRemoving, pin
 		e.WasActive = m.LastActive == id
@@ -876,13 +884,17 @@ func (c *Catalog) CleanupDetached(id string) error {
 		if i < 0 {
 			return fmt.Errorf("detached board %q: %w", id, ErrNotFound)
 		}
-		if err := c.removeDetachedDir(id, m.DetachedDirs[id]); err != nil {
+		if err := c.removeDetachedDir(id, m.DetachedDirs[id], m.DetachedFrom[id]); err != nil {
 			return err
 		}
 		m.Detached = slices.Delete(m.Detached, i, i+1)
 		delete(m.DetachedDirs, id)
 		if len(m.DetachedDirs) == 0 {
 			m.DetachedDirs = nil
+		}
+		delete(m.DetachedFrom, id)
+		if len(m.DetachedFrom) == 0 {
+			m.DetachedFrom = nil
 		}
 		return nil
 	})
@@ -1331,6 +1343,10 @@ func (c *Catalog) detach(m *manifest, e *entry) error {
 				m.DetachedDirs = map[string]FileID{}
 			}
 			m.DetachedDirs[id] = dir
+			if m.DetachedFrom == nil {
+				m.DetachedFrom = map[string]string{}
+			}
+			m.DetachedFrom[id] = root
 		}
 	}
 	return nil

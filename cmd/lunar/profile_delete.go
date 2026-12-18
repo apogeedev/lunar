@@ -385,6 +385,11 @@ func (c *coordinator) checkNoWorkspaceInside(ctx context.Context, id string, svc
 	if err != nil {
 		return fmt.Errorf("the board's folder cannot be checked: %w", errors.Join(profile.ErrUnsafe, err))
 	}
+	if nested, err := profile.FindNestedRoot(root.Root); err != nil {
+		return fmt.Errorf("the board's folder cannot be checked for data roots inside it: %w", errors.Join(ErrBoardBusy, err))
+	} else if nested != "" {
+		return fmt.Errorf("%q is a data root of its own: %w", nested, ErrNestedWorkspace)
+	}
 	services := []*boardService{svc}
 	c.mu.Lock()
 	for sid, s := range c.slots {

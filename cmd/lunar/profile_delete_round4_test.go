@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/apogeedev/lunar/internal/profile"
 )
 
 // A working folder that lives inside the board's folder, registered by that
@@ -109,5 +111,66 @@ func TestRegisteredFoldersOfTheRunningBoards(t *testing.T) {
 	x.f.mu.Unlock()
 	if _, err := x.c.registeredFolders(); err == nil {
 		t.Error("a board that cannot say was skipped")
+	}
+}
+
+// A data root of its own inside the board, held by a command line process
+// throughout, is refused and keeps its files.
+func TestDeleteRefusesABoardHoldingANestedDataRoot(t *testing.T) {
+	x := threeBoards(t)
+	nested := filepath.Join(x.a.Root, "nested-cli")
+	held, err := profile.AcquireCLI(nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := os.WriteFile(filepath.Join(nested, "marker"), []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.remove(t, x.a); !errors.Is(err, ErrNestedWorkspace) {
+		t.Fatalf("got %v", err)
+	}
+	x.stays(t, x.a)
+	if _, err := os.Stat(filepath.Join(nested, "marker")); err != nil {
+		t.Error("the nested root was touched:", err)
+	}
+}
+
+// A working folder registered on a sibling after the checks, while the board
+// stops, and so inside what moves, survives the cleanup.
+func TestDeleteKeepsAFolderRegisteredWhileTheBoardStops(t *testing.T) {
+	x := threeBoards(t)
+	work := filepath.Join(x.a.Root, "workspace")
+	if err := os.MkdirAll(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "marker"), []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	x.f.onStop[x.a.ID] = func() {
+		x.f.mu.Lock()
+		x.f.folders[x.b.ID] = []string{work}
+		x.f.mu.Unlock()
+	}
+	res, err := x.remove(t, x.a)
+	if err != nil {
+		t.Fatalf("got %+v %v", res, err)
+	}
+	if res.Cleanup == "complete" {
+		t.Errorf("the cleanup went through: %+v", res)
+	}
+	left, _ := x.cat.Detached()
+	if len(left) != 1 {
+		t.Fatalf("detached %v", left)
+	}
+	found := false
+	filepath.WalkDir(filepath.Dir(x.a.Root), func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.Name() == "marker" {
+			found = true
+		}
+		return nil
+	})
+	if !found {
+		t.Error("the registered folder's file was erased")
 	}
 }

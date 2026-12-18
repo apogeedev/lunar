@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -40,10 +41,20 @@ func removeTree(path string) error {
 	return r.removeEntry(parent, filepath.Base(path), nil, nil)
 }
 
+// quarantinePrefix names the private directory a detached folder is moved into
+// before anything is deleted from it. The name is made from the board's ID, so
+// that a cleanup that is interrupted, or kept, finds it again.
+const quarantinePrefix = ".lunar-rm-"
+
 // removeDetachedDir deletes the detached directory of board id if it is still
-// the one recorded as want. A directory that is gone is done. The profiles
-// directory is the one the catalog has verified.
-func (c *Catalog) removeDetachedDir(id string, want FileID) error {
+// the one recorded as want, and nothing else. The directory is first moved, with
+// its lock still held and its files in it, into a quarantine that has no other
+// name than one made from the ID: from then on nothing can reach it through a
+// path, so a Lunar command cannot take it over, and nothing can take its place
+// between a check and a change. A directory that is gone is done. The profiles
+// directory is the one the catalog has verified. from is where the board's
+// directory was before it moved.
+func (c *Catalog) removeDetachedDir(id string, want FileID, from string) error {
 	parent, err := openDirectory(c.layout.Profiles)
 	if err != nil {
 		return err
@@ -56,34 +67,145 @@ func (c *Catalog) removeDetachedDir(id string, want FileID) error {
 	if got, ok := idOf(c.profiles); !ok || got != (FileID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}) {
 		return fmt.Errorf("%q was replaced since the catalog was opened: %w", c.layout.Profiles, ErrUnsafe)
 	}
-	name := detachedPrefix + id
-	if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, unix.ENOENT) {
-		return nil
+	name, qname := detachedPrefix+id, quarantinePrefix+id
+	var qfd int
+	switch err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case err == nil:
+		if want == (FileID{}) {
+			return fmt.Errorf("the identity of detached directory %q was not recorded, so it is kept: %w", name, ErrUnsafe)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR || (FileID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}) != want {
+			return fmt.Errorf("%q is not the directory that was removed from the catalog: %w", name, ErrUnsafe)
+		}
+		// Nobody may be using what is about to go: a lock on it that is held is
+		// kept, and reported.
+		held, err := lockDetached(parent, name)
+		if err != nil {
+			return err
+		}
+		if held != nil {
+			defer unix.Close(held.fd)
+		}
+		if qfd, err = openQuarantine(parent, qname, true); err != nil {
+			return err
+		}
+		defer unix.Close(qfd)
+		if err := renameNoReplace(parent, name, qfd, "d"); err != nil {
+			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) {
+				return fmt.Errorf("%q cannot be removed without the chance of another directory taking its place, so it is kept: %w", name, ErrUnsafe)
+			}
+			return &os.PathError{Op: "rename", Path: name, Err: err}
+		}
+		// What was moved is checked where it is now, out of reach: another
+		// directory that took the place is put back, and kept.
+		var now unix.Stat_t
+		if err := unix.Fstatat(qfd, "d", &now, unix.AT_SYMLINK_NOFOLLOW); err != nil || now.Mode&unix.S_IFMT != unix.S_IFDIR ||
+			(FileID{Dev: uint64(now.Dev), Ino: uint64(now.Ino)}) != want {
+			e := fmt.Errorf("%q is not the directory that was removed from the catalog: %w", name, ErrUnsafe)
+			if rerr := renameNoReplace(qfd, "d", parent, name); rerr != nil {
+				e = errors.Join(e, fmt.Errorf("it could not be put back: %w", rerr))
+			}
+			return e
+		}
+		return c.finishQuarantine(parent, qname, qfd, want, from, id, held)
+	case errors.Is(err, unix.ENOENT):
+		// Either done, or moved into the quarantine by an earlier attempt.
+		if qfd, err = openQuarantine(parent, qname, false); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return nil
+			}
+			return err
+		}
+		defer unix.Close(qfd)
+		if err := unix.Fstatat(qfd, "d", &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, unix.ENOENT) {
+			if err := unix.Unlinkat(parent, qname, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
+				return fmt.Errorf("%q holds something else, so it is kept: %w", qname, errors.Join(ErrUnsafe, err))
+			}
+			return nil
+		} else if err != nil {
+			return &os.PathError{Op: "stat", Path: qname, Err: err}
+		}
+		if want == (FileID{}) {
+			return fmt.Errorf("the identity of detached directory %q was not recorded, so it is kept: %w", name, ErrUnsafe)
+		}
+		held, err := lockDetached(qfd, "d")
+		if err != nil {
+			return err
+		}
+		if held != nil {
+			defer unix.Close(held.fd)
+		}
+		return c.finishQuarantine(parent, qname, qfd, want, from, id, held)
+	default:
+		return &os.PathError{Op: "stat", Path: name, Err: err}
 	}
-	if want == (FileID{}) {
-		return fmt.Errorf("the identity of detached directory %q was not recorded, so it is kept: %w", name, ErrUnsafe)
+}
+
+// openQuarantine opens the quarantine directory qname of parent, creating it if
+// create is set.
+func openQuarantine(parent int, qname string, create bool) (int, error) {
+	if create {
+		if err := unix.Mkdirat(parent, qname, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+			return -1, &os.PathError{Op: "mkdir", Path: qname, Err: err}
+		}
 	}
-	// Nobody may be using what is about to go: a lock on it that is held is
-	// kept, and reported.
-	held, err := lockDetached(parent, name)
+	fd, err := unix.Openat(parent, qname, openDir, 0)
 	if err != nil {
-		return err
+		return -1, &os.PathError{Op: "open", Path: qname, Err: err}
 	}
-	if held != nil {
-		defer unix.Close(held.fd)
-	}
-	protect, err := c.protected()
+	return fd, nil
+}
+
+// finishQuarantine deletes the directory "d" of the quarantine qfd, which must
+// be want, and then the quarantine.
+func (c *Catalog) finishQuarantine(parent int, qname string, qfd int, want FileID, from, id string, held *heldLock) error {
+	// The registered folders are read now that the directory is out of reach:
+	// one registered until this moment, under its old path or its detached one,
+	// is found in it by where it was.
+	protect, err := c.protected(from, id, qname)
 	if err != nil {
 		return err
 	}
 	r := &remover{protect: protect}
-	return r.removeEntry(parent, name, &want, held)
+	if err := r.removeEntry(qfd, "d", &want, held); err != nil {
+		return err
+	}
+	if err := unix.Unlinkat(parent, qname, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
+		return &os.PathError{Op: "remove", Path: qname, Err: err}
+	}
+	return nil
+}
+
+// FindNestedRoot returns the first directory below root that holds a profile
+// lock, which makes it a data root of its own, with an owner of its own: one the
+// removal of root must not take along. Links are not followed.
+func FindNestedRoot(root string) (string, error) {
+	var found string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !d.IsDir() || path == root {
+			return nil
+		}
+		if _, err := os.Lstat(filepath.Join(path, LockName)); err == nil {
+			found = path
+			return fs.SkipAll
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
+	return found, err
 }
 
 // protected is the identity of every working folder that a board has registered
 // and that still exists: cleanup never enters one, whoever's folder it is, so
 // that an independent workspace that ended up in a removed tree survives it.
-func (c *Catalog) protected() (map[FileID]bool, error) {
+func (c *Catalog) protected(from, id, qname string) (map[FileID]bool, error) {
 	if c.guard == nil {
 		return nil, nil
 	}
@@ -91,17 +213,51 @@ func (c *Catalog) protected() (map[FileID]bool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("the registered working folders are not known, so the removed folder is kept: %w", errors.Join(ErrUnsafe, err))
 	}
+	// Where the removed directory was, by every spelling it may be registered
+	// under, and where its contents are now.
+	var olds []string
+	for _, r := range []string{from, filepath.Join(c.layout.Profiles, detachedPrefix+id)} {
+		if r == "" {
+			continue
+		}
+		olds = append(olds, filepath.Clean(r))
+		if real, err := filepath.EvalSymlinks(filepath.Dir(r)); err == nil {
+			olds = append(olds, filepath.Join(real, filepath.Base(r)))
+		}
+	}
+	now := filepath.Join(c.layout.Profiles, qname, "d")
+	nowReal, _ := filepath.EvalSymlinks(now)
 	out := map[FileID]bool{}
 	for _, p := range paths {
-		fi, err := os.Stat(p)
+		look := p
+		for _, o := range olds {
+			if rel, err := filepath.Rel(o, p); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				look = filepath.Join(now, rel)
+				break
+			}
+		}
+		if look != p {
+			// Only what is still inside the removed directory, not through a link.
+			if real, err := filepath.EvalSymlinks(look); err != nil || nowReal == "" ||
+				(real != nowReal && !strings.HasPrefix(real, nowReal+string(filepath.Separator))) {
+				if err == nil || !errors.Is(err, fs.ErrNotExist) {
+					if err == nil {
+						continue
+					}
+					return nil, fmt.Errorf("the working folder %q cannot be checked, so the removed folder is kept: %w", p, errors.Join(ErrUnsafe, err))
+				}
+				continue
+			}
+		}
+		fi, err := os.Stat(look)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return nil, fmt.Errorf("the working folder %q cannot be checked, so the removed folder is kept: %w", p, errors.Join(ErrUnsafe, err))
 		}
-		if id, ok := idOf(fi); ok {
-			out[id] = true
+		if fid, ok := idOf(fi); ok {
+			out[fid] = true
 		}
 	}
 	return out, nil
@@ -317,6 +473,13 @@ func (r *remover) removeInside(parent int, name string, st *unix.Stat_t, dev uin
 			errs = append(errs, fmt.Errorf("%q is a working folder that is registered, so it is kept: %w", n, ErrUnsafe))
 			continue
 		}
+		if owned, err := ownsRoot(fd, n, &cs); err != nil {
+			errs = append(errs, err)
+			continue
+		} else if owned {
+			errs = append(errs, fmt.Errorf("%q is a data root of its own, so it is kept: %w", n, ErrUnsafe))
+			continue
+		}
 		if err := r.removeInside(fd, n, &cs, dev, nil); err != nil {
 			errs = append(errs, err)
 			continue
@@ -363,4 +526,23 @@ func openChild(parent int, name string, st *unix.Stat_t) (int, error) {
 		}
 	}
 	return -1, &os.PathError{Op: "open", Path: name, Err: syscall.EACCES}
+}
+
+// ownsRoot says whether the directory name of parent, seen as st, holds a
+// profile lock, which makes it a data root with an owner of its own.
+func ownsRoot(parent int, name string, st *unix.Stat_t) (bool, error) {
+	fd, err := openChild(parent, name, st)
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(fd)
+	var ls unix.Stat_t
+	switch err := unix.Fstatat(fd, LockName, &ls, unix.AT_SYMLINK_NOFOLLOW); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, unix.ENOENT):
+		return false, nil
+	default:
+		return false, &os.PathError{Op: "stat", Path: filepath.Join(name, LockName), Err: err}
+	}
 }
