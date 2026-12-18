@@ -742,7 +742,7 @@ func TestManifestLeavesNoTemporaryFiles(t *testing.T) {
 		must(t, err)
 	}
 	for _, n := range entries(t, l.Dir) {
-		if strings.HasPrefix(n, ".tmp-") || strings.HasPrefix(n, ".reserve-") {
+		if strings.HasPrefix(n, ".tmp-") || (strings.HasPrefix(n, ".reserve-") && !strings.HasSuffix(n, ".done")) {
 			t.Fatalf("leftover %s", n)
 		}
 	}
@@ -1303,5 +1303,62 @@ func TestRejectedImportIsNotPromotedAfterRestart(t *testing.T) {
 	}
 	if _, err := c2.Create("Rejected", nil); err != nil {
 		t.Fatalf("name not reusable: %v", err)
+	}
+}
+
+func TestRecoveryWriteFailureDoesNotPromoteRejectedCollision(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Rejected")
+	must(t, err)
+	write(t, filepath.Join(r.Root(), "sentinel"), "x")
+	if _, err := r.Place(func(string) error { return nil }); err == nil {
+		t.Fatal("place over an existing root")
+	}
+	// Catalog writes are blocked, so Abort fails; then the process ends.
+	block := filepath.Join(l.Dir, prevFile)
+	os.Remove(block)
+	write(t, filepath.Join(block, "x"), "x")
+	if err := r.Abort(); err == nil {
+		t.Fatal("abort succeeded with catalog writes blocked")
+	}
+	crash(r)
+	// The first open cannot save its recovery; the second runs after the fault.
+	_, _ = Open(l)
+	must(t, os.RemoveAll(block))
+	c2 := open(t, l)
+	if got := names(t, c2); len(got) != 1 {
+		t.Fatalf("rejected board listed: %v", got)
+	}
+	if _, err := os.Stat(filepath.Join(r.Root(), "sentinel")); err != nil {
+		t.Fatal("foreign directory removed")
+	}
+	_, err = c2.Create("Rejected", nil)
+	must(t, err)
+}
+
+func TestRestoredPreviousCatalogDoesNotPromoteRejectedPlacement(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Rejected")
+	must(t, err)
+	write(t, filepath.Join(r.Root(), "sentinel"), "x")
+	if _, err := r.Place(func(string) error { return nil }); err == nil {
+		t.Fatal("place over an existing root")
+	}
+	must(t, r.Abort())
+	// The newest manifest is damaged and the previous one still has the entry.
+	write(t, filepath.Join(l.Dir, catalogFile), "{broken")
+	prev := filepath.Join(l.Dir, prevFile)
+	if _, err := os.Stat(prev); err != nil {
+		t.Skip("no previous manifest")
+	}
+	must(t, Recover(l))
+	c2 := open(t, l)
+	if got := names(t, c2); len(got) != 1 {
+		t.Fatalf("rejected board listed: %v", got)
+	}
+	if _, err := os.Stat(filepath.Join(r.Root(), "sentinel")); err != nil {
+		t.Fatal("foreign directory removed")
 	}
 }

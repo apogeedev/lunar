@@ -48,10 +48,11 @@ package profile
 // finishes what an interrupted operation left:
 //
 //   - A board still being staged whose owner is gone (its .reserve lock is free)
-//     is discarded with its staging directory, unless the directory was already
-//     renamed to its final place, in which case the publish is completed. If
-//     both exist the catalog is ambiguous and the operation fails with
-//     ErrCorrupt.
+//     is discarded, removing only directories the reservation provably made.
+//     It is promoted only if a .reserve-<id>.done commit mark exists, which is
+//     written after the board was recorded as ready; no other evidence counts,
+//     in the current manifest or one restored from catalog.json.prev. An
+//     aborted or rejected reservation leaves no mark, so it is never promoted.
 //   - A board being removed is detached (its root renamed to .detached-<id>) and
 //     dropped from the catalog. A removed board's directory is deleted only by
 //     CleanupDetached, never by recovery.
@@ -547,7 +548,7 @@ func (r *Reservation) publishLocked() (Board, error) {
 		return nil
 	})
 	if err == nil {
-		r.release()
+		r.release(true)
 	}
 	return b, err
 }
@@ -599,15 +600,65 @@ func (r *Reservation) Abort() error {
 		return nil
 	})
 	if err == nil {
-		r.release()
+		r.release(false)
 	}
 	return err
 }
 
-func (r *Reservation) release() {
+// release ends the reservation. A committed one leaves a durable .done mark in
+// place of its lock file, which is the only evidence recovery accepts that a
+// staged entry in an older manifest (restored from catalog.json.prev) was
+// published. An aborted one leaves nothing, so it can never be promoted.
+func (r *Reservation) release(committed bool) {
 	r.done = true
+	if committed {
+		if err := r.c.markCommitted(r.id, r.lock); err != nil {
+			// The manifest already lists the board as ready. Without the mark a
+			// restored older manifest drops it, which leaves its directory alone.
+			r.lock.Close()
+			os.Remove(r.lock.Name())
+			return
+		}
+	}
 	r.lock.Close()
-	os.Remove(r.lock.Name())
+	if !committed {
+		os.Remove(r.lock.Name())
+	}
+}
+
+func (c *Catalog) donePath(id string) string {
+	return filepath.Join(c.layout.Dir, ".reserve-"+id+".done")
+}
+
+// markCommitted turns the held lock file into the durable commit mark.
+func (c *Catalog) markCommitted(id string, lock *os.File) error {
+	if err := lock.Sync(); err != nil {
+		return err
+	}
+	if err := os.Rename(lock.Name(), c.donePath(id)); err != nil {
+		return err
+	}
+	syncDir(c.layout.Dir)
+	return nil
+}
+
+// pruneCommitMarks removes commit marks that no older manifest can need: those
+// of boards that catalog.json.prev, if readable, no longer lists as staged.
+func (c *Catalog) pruneCommitMarks() {
+	marks, _ := filepath.Glob(filepath.Join(c.layout.Dir, ".reserve-*.done"))
+	if len(marks) == 0 {
+		return
+	}
+	prev, err := c.read(prevFile)
+	if err != nil {
+		return
+	}
+	for _, mark := range marks {
+		id := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(mark), ".reserve-"), ".done")
+		if find(prev, id, stateStaging) == nil {
+			os.Remove(mark)
+		}
+	}
 }
 
 // Create reserves name, runs initialize on the staging directory and publishes.
@@ -939,17 +990,18 @@ func (c *Catalog) recover(m *manifest) error {
 			i--
 		case stateStaging:
 			id, key := e.ID, e.Key
-			held, owned, released, err := c.reservationHeld(id)
+			held, owned, _, err := c.reservationHeld(id)
 			if err != nil {
 				return err
 			}
 			if held {
 				continue
 			}
-			if released {
-				// The reservation ended normally, which happens only after the
-				// board was recorded: the manifest is the older one, as when it
-				// was restored from its previous copy. Complete the publish.
+			if _, serr := os.Lstat(c.donePath(id)); serr == nil {
+				// The reservation committed: its commit mark is durable evidence
+				// that the board was recorded as ready, so this manifest is the
+				// older one, as when it was restored from its previous copy.
+				// Complete the publish.
 				if _, err := os.Lstat(c.rootOf(key)); err == nil {
 					e.State = stateReady
 				} else {
@@ -983,6 +1035,7 @@ func (c *Catalog) recover(m *manifest) error {
 			os.Remove(filepath.Join(c.layout.Dir, ".reserve-"+id+".lock"))
 		}
 	}
+	c.pruneCommitMarks()
 	return nil
 }
 
