@@ -1,0 +1,179 @@
+package profiletransfer
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/desktopstate"
+	"github.com/apogeedev/lunar/internal/runs"
+)
+
+// sameContent compares the databases of two roots, but for what a transfer is
+// meant to change.
+func sameContent(t *testing.T, from, to string, desktop bool) {
+	t.Helper()
+	for _, d := range databases {
+		if d.name == desktopDB.name && !desktop {
+			continue
+		}
+		a, b := content(t, filepath.Join(append([]string{from}, d.rel...)...)), content(t, filepath.Join(append([]string{to}, d.rel...)...))
+		if d.name == boardDB.name {
+			a["settings"], b["settings"] = withoutInstance(a["settings"]), withoutInstance(b["settings"])
+		}
+		if d.name == runsDB.name {
+			for _, m := range []map[string][]string{a, b} {
+				m["runs"] = scrubbed(m["runs"])
+			}
+		}
+		for table, rows := range a {
+			if !slices.Equal(rows, b[table]) {
+				t.Errorf("%s: table %s differs:\nsource %q\ncopy   %q", d.name, table, rows, b[table])
+			}
+		}
+		for table := range b {
+			if _, ok := a[table]; !ok {
+				t.Errorf("%s: the copy has a table %s that the source lacks", d.name, table)
+			}
+		}
+	}
+}
+
+func withoutInstance(rows []string) []string {
+	var out []string
+	for _, r := range rows {
+		if !strings.Contains(r, "key=instance|") {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func scrubbed(rows []string) []string {
+	var out []string
+	for _, r := range rows {
+		for _, field := range []string{"socket=", "server_pid=", "server_started=", "session_id=", "pane_id=", "pane_pid="} {
+			i := strings.Index(r, "|"+field)
+			if i < 0 {
+				continue
+			}
+			end := strings.Index(r[i+1:], "|")
+			if end < 0 {
+				r = r[:i]
+			} else {
+				r = r[:i] + r[i+1+end:]
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func TestRoundTrip(t *testing.T) {
+	for _, desktop := range []bool{true, false} {
+		name := "without desktop state"
+		if desktop {
+			name = "with desktop state"
+		}
+		t.Run(name, func(t *testing.T) {
+			source := fixture{desktop: desktop}.build(t)
+			strewn := strew(t, source)
+			verify := unchanged(t, source)
+			staged, dest := stage(t, source)
+			if _, err := os.Lstat(dest); err == nil {
+				t.Fatal("the destination is visible before Publish")
+			}
+			must(t, staged.Publish())
+			verify()
+
+			// Exactly the allowlist, private.
+			must(t, checkTree(dest))
+			info, err := os.Stat(dest)
+			must(t, err)
+			if info.Mode().Perm() != 0o700 {
+				t.Errorf("destination has mode %v", info.Mode())
+			}
+			filepath.WalkDir(dest, func(p string, d os.DirEntry, err error) error {
+				for _, n := range strewn {
+					if strings.HasSuffix(filepath.ToSlash(p), "/"+n) && !strings.HasPrefix(n, ".bdd/") || filepath.Base(p) == "profile.lock" {
+						t.Errorf("%s was copied", p)
+					}
+				}
+				return nil
+			})
+			sameContent(t, source, dest, desktop)
+
+			sum := staged.Summary()
+			if sum.Cards != 3 || sum.Runs != 2 || sum.Events != 6 || sum.Projects != 2 || sum.Folders != 1 || sum.DesktopData != desktop {
+				t.Errorf("summary is %+v", sum)
+			}
+
+			// The copy opens with the real stores and keeps what mattered.
+			ctx := t.Context()
+			store, err := board.Open(ctx, dest)
+			must(t, err)
+			settings, err := store.Settings(ctx)
+			must(t, err)
+			if settings.PermissionMode != board.ModeYOLO || len(settings.Folders) != 1 || !settings.Folders[0].Available {
+				t.Errorf("settings are %+v", settings)
+			}
+			original, err := board.Open(ctx, source)
+			must(t, err)
+			was, err := original.Settings(ctx)
+			must(t, err)
+			must(t, original.Close())
+			if settings.Instance == "" || settings.Instance == was.Instance {
+				t.Errorf("instance %q must differ from %q", settings.Instance, was.Instance)
+			}
+			if !strings.Contains(strings.Join(content(t, filepath.Join(dest, "board", "db.sqlite"))["projects"], "\n"), "hidden=1") {
+				t.Error("the hidden project is gone")
+			}
+			launch, err := store.PrepareLaunch(ctx, board.DataFolder)
+			must(t, err)
+			wantDir, _ := filepath.EvalSymlinks(dest)
+			if launch.Dir != wantDir {
+				t.Errorf("new launches go to %q, want %q", launch.Dir, wantDir)
+			}
+			must(t, store.Close())
+
+			m, err := runs.Open(ctx, dest, runs.Options{})
+			must(t, err)
+			run, err := m.Run(ctx, "run-ended-1")
+			must(t, err)
+			if run.Cwd != source || run.State != runs.Ended || run.Socket != "" || run.RuntimeSession != "session-run-ended-1" {
+				t.Errorf("run is %+v", run)
+			}
+			must(t, m.Close())
+
+			if desktop {
+				d, err := desktopstate.Open(ctx, dest)
+				must(t, err)
+				_, records, err := d.OpenPage(ctx)
+				must(t, err)
+				prefs, err := d.Notifications(ctx)
+				must(t, err)
+				if len(records) != 2 || !prefs.Input {
+					t.Errorf("desktop state is %v %+v", records, prefs)
+				}
+				must(t, d.Close())
+			}
+
+			// Independent: the source can go.
+			must(t, os.RemoveAll(source))
+			store, err = board.Open(ctx, dest)
+			must(t, err)
+			must(t, store.Close())
+			if err := staged.Publish(); !errors.Is(err, ErrClosed) {
+				t.Errorf("second Publish: %v", err)
+			}
+			must(t, staged.Discard())
+			if _, err := os.Stat(dest); err != nil {
+				t.Error("Discard after Publish removed the copy")
+			}
+		})
+	}
+}

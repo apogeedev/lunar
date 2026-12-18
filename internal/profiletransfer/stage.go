@@ -1,0 +1,343 @@
+package profiletransfer
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
+)
+
+// testHook, if set, runs between the steps of staging, with the name of the
+// step that is next. A test uses it to cancel or to interfere.
+var testHook func(step string)
+
+func step(name string) {
+	if testHook != nil {
+		testHook(name)
+	}
+}
+
+// CheckExternal reports, without writing anything, whether source is a Lunar
+// data root that no Lunar process is using. It creates no lock file, so it is
+// safe on a legacy command line folder. The answer can be out of date at once;
+// StageExternal checks again while it holds the source.
+func CheckExternal(ctx context.Context, source string) error {
+	if err := check(ctx); err != nil {
+		return err
+	}
+	src, err := openSource(source)
+	if err != nil {
+		return err
+	}
+	defer src.close()
+	if _, err := src.checkShape(); err != nil {
+		return err
+	}
+	return src.lockExternal()
+}
+
+// StageExternal copies the Lunar data root source, which no Lunar process may be
+// using, into a staging directory beside dest. Nothing is visible at dest until
+// Publish. The source is only read, and this process must not have its databases
+// open: a SQLite connection of its own would lose its locks.
+func StageExternal(ctx context.Context, source, dest string) (*Staged, error) {
+	if err := check(ctx); err != nil {
+		return nil, err
+	}
+	src, err := openSource(source)
+	if err != nil {
+		return nil, err
+	}
+	defer src.close()
+	return stageFrom(ctx, src, dest, src.lockExternal, true)
+}
+
+// StageManaged copies a source of the running app that its coordinator has
+// quiesced and locked. The coordinator must keep it so until this returns.
+func StageManaged(ctx context.Context, source Managed, dest string) (*Staged, error) {
+	if err := check(ctx); err != nil {
+		return nil, err
+	}
+	src, err := openSource(source.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer src.close()
+	return stageFrom(ctx, src, dest, func() error { return src.verifyManaged(source.Lock) }, false)
+}
+
+// stageFrom does the work of both. exclude takes the source; external says
+// whether its files are copied aside before SQLite reads them.
+func stageFrom(ctx context.Context, src *source, dest string, exclude func() error, external bool) (staged *Staged, err error) {
+	desktop, err := src.checkShape()
+	if err != nil {
+		return nil, err
+	}
+	st, dest, err := newStaging(dest)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, st.remove())
+		} else if rerr := removeOwned(st.scratch, st.scratID); rerr != nil {
+			err = rerr
+			staged = nil
+			st.remove()
+		}
+	}()
+	if err := overlap(src.root, dest); err != nil {
+		return nil, err
+	}
+	if err := exclude(); err != nil {
+		return nil, err
+	}
+	step("locked")
+
+	// Take every database before reading any of them, so that a failure
+	// costs nothing and the copies are of one quiet moment.
+	snapshots := map[string]string{}
+	for _, d := range databases {
+		if d.name == desktopDB.name && !desktop {
+			continue
+		}
+		if err := check(ctx); err != nil {
+			return nil, err
+		}
+		from, readOnly := filepath.Join(append([]string{src.root}, d.rel...)...), true
+		if external {
+			aside := filepath.Join(st.scratch, "copy-"+d.rel[0])
+			if err := os.Mkdir(aside, 0o700); err != nil {
+				return nil, err
+			}
+			if from, err = src.copyScratch(ctx, d, aside); err != nil {
+				return nil, err
+			}
+			// The copy is the scratch's own; reading it may recover its WAL.
+			readOnly = false
+		} else if err := src.checkManagedPath(d); err != nil {
+			return nil, err
+		}
+		to := filepath.Join(append([]string{st.dir}, d.rel...)...)
+		if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+			return nil, err
+		}
+		if err := snapshot(ctx, from, readOnly, to, d.name); err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(to, 0o600); err != nil {
+			return nil, err
+		}
+		snapshots[d.name] = to
+		step("snapshot " + d.name)
+	}
+	if err := src.recheck(external); err != nil {
+		return nil, err
+	}
+
+	summary, err := finish(ctx, st, snapshots, desktop)
+	if err != nil {
+		return nil, err
+	}
+	step("validated")
+	if err := check(ctx); err != nil {
+		return nil, err
+	}
+	if err := checkTree(st.dir); err != nil {
+		return nil, err
+	}
+	return &Staged{dest: dest, stage: st.dir, id: st.id, summary: summary}, nil
+}
+
+// checkManagedPath checks that no link is in the way of a database of a managed
+// source, without opening it: closing a file would release the locks that the
+// coordinator's own SQLite connections hold on it.
+func (s *source) checkManagedPath(d database) error {
+	var st unix.Stat_t
+	dir := s.fd
+	for i, name := range d.rel {
+		if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return fmt.Errorf("%s: %w", d.name, err)
+		}
+		last := i == len(d.rel)-1
+		switch {
+		case last && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink == 1:
+		case !last && st.Mode&unix.S_IFMT == unix.S_IFDIR:
+		default:
+			return fmt.Errorf("%s: %q is a link or not a plain entry: %w", d.name, name, ErrUnsafePath)
+		}
+		if !last {
+			// Names of the root are followed from it, never from the path.
+			fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			if err != nil {
+				return fmt.Errorf("%s: %w: %w", d.name, ErrUnsafePath, err)
+			}
+			if dir != s.fd {
+				unix.Close(dir)
+			}
+			dir = fd
+		}
+	}
+	if dir != s.fd {
+		unix.Close(dir)
+	}
+	return nil
+}
+
+// recheck looks again, after the copy, for what could have made it of a source
+// that was in use: a lock file or a writer that appeared.
+func (s *source) recheck(external bool) error {
+	if !external {
+		return nil
+	}
+	if s.held < 0 {
+		// A legacy folder: a command line that creates the lock now is a new
+		// writer.
+		if ok, err := s.exists("profile.lock"); err != nil || ok {
+			return fmt.Errorf("a Lunar process started during the copy: %w", ErrInUse)
+		}
+	}
+	return s.probeWriters()
+}
+
+// overlap refuses a destination in the source, and the source itself.
+func overlap(source, dest string) error {
+	srcInfo, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	for dir := filepath.Dir(dest); ; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err == nil && os.SameFile(info, srcInfo) {
+			return fmt.Errorf("destination %q is inside the source %q: %w", dest, source, ErrOverlap)
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	if info, err := os.Stat(dest); err == nil && os.SameFile(info, srcInfo) {
+		return fmt.Errorf("destination %q is the source: %w", dest, ErrOverlap)
+	}
+	// The source below the destination is as unsafe, and the destination does
+	// not exist yet, so only an alias of the same directory can show it.
+	for dir := filepath.Dir(source); ; dir = filepath.Dir(dir) {
+		if dir == dest {
+			return fmt.Errorf("source %q is inside the destination %q: %w", source, dest, ErrOverlap)
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	return nil
+}
+
+// finish validates the snapshots, prepares them for their new root and checks
+// them against the real stores.
+func finish(ctx context.Context, st *staging, snapshots map[string]string, desktop bool) (Summary, error) {
+	var sum Summary
+	sum.DesktopData = desktop
+	boardRef, runsRef, desktopRef, err := reference(ctx, filepath.Join(st.scratch, "reference"))
+	if err != nil {
+		return sum, fmt.Errorf("build reference schema: %w", err)
+	}
+	if err := checkCards(ctx, snapshots[cardsDB.name]); err != nil {
+		return sum, err
+	}
+	for _, c := range []struct {
+		d   database
+		ref schema
+	}{{boardDB, boardRef}, {runsDB, runsRef}, {desktopDB, desktopRef}} {
+		path, ok := snapshots[c.d.name]
+		if !ok {
+			continue
+		}
+		err := withDB(ctx, path, c.d.name, func(db *sql.DB) error { return checkSchema(ctx, db, c.d, c.ref) })
+		if err != nil {
+			return sum, err
+		}
+	}
+	err = withDB(ctx, snapshots[runsDB.name], runsDB.name, func(db *sql.DB) error {
+		if err := checkIdle(ctx, db); err != nil {
+			return err
+		}
+		// What names the tmux of the source root is of no use, and a risk, in
+		// a copy: no ended run is attached to again.
+		if _, err := db.ExecContext(ctx, `UPDATE runs SET socket = '', server_pid = 0, server_started = '',
+			session_id = '', pane_id = '', pane_pid = 0`); err != nil {
+			return classify(ctx, runsDB.name, err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM runs`).Scan(&sum.Runs); err != nil {
+			return classify(ctx, runsDB.name, err)
+		}
+		return db.QueryRowContext(ctx, `SELECT count(*) FROM events`).Scan(&sum.Events)
+	})
+	if err != nil {
+		return sum, err
+	}
+	step("scrubbed")
+	// Opening the copy as the app does completes older stores and proves it.
+	root := st.dir
+	if err := openRealStores(ctx, root, desktop); err != nil {
+		return sum, err
+	}
+	err = withDB(ctx, snapshots[boardDB.name], boardDB.name, func(db *sql.DB) error {
+		var old, fresh string
+		if err := db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'instance'`).Scan(&old); err != nil {
+			return classify(ctx, boardDB.name, err)
+		}
+		// A browser keeps its memory under this, and must find none of the source's.
+		for range 3 {
+			err := db.QueryRowContext(ctx, `UPDATE settings SET value = lower(hex(randomblob(16)))
+				WHERE key = 'instance' RETURNING value`).Scan(&fresh)
+			if err != nil {
+				return classify(ctx, boardDB.name, err)
+			}
+			if fresh != old {
+				break
+			}
+		}
+		if fresh == old {
+			return fmt.Errorf("could not make a new instance identity: %w", ErrCorrupt)
+		}
+		for table, into := range map[string]*int{"projects": &sum.Projects, "folders": &sum.Folders} {
+			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM `+table).Scan(into); err != nil {
+				return classify(ctx, boardDB.name, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return sum, err
+	}
+	err = withDB(ctx, snapshots[cardsDB.name], cardsDB.name, func(db *sql.DB) error {
+		return db.QueryRowContext(ctx, `SELECT count(*) FROM cards`).Scan(&sum.Cards)
+	})
+	if err != nil {
+		return sum, err
+	}
+	// Last, a check of what is to be published.
+	for _, d := range databases {
+		path, ok := snapshots[d.name]
+		if !ok {
+			continue
+		}
+		if err := withDB(ctx, path, d.name, func(db *sql.DB) error { return integrity(ctx, db, d.name) }); err != nil {
+			return sum, err
+		}
+	}
+	return sum, nil
+}
+
+// withDB runs fn on a read-write connection to a staged database and then
+// closes it, which also removes the side files of a WAL database.
+func withDB(ctx context.Context, path, what string, fn func(*sql.DB) error) error {
+	db, err := openSQLite(path, false)
+	if err != nil {
+		return classify(ctx, what, err)
+	}
+	err = fn(db)
+	return errors.Join(err, db.Close())
+}
