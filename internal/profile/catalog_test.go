@@ -1160,3 +1160,43 @@ func TestPlacedButNotRecordedBoardIsCompletedOnRecovery(t *testing.T) {
 		t.Fatalf("boards after recovery: %v", got)
 	}
 }
+
+func TestFailedAbortCanBeRetriedAndNeverPublishes(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Rejected")
+	must(t, err)
+	// The copy is placed, then the catalog cannot record anything.
+	must(t, os.Chmod(l.Dir, 0o500))
+	defer os.Chmod(l.Dir, 0o700)
+	if _, err := r.Place(func(root string) error {
+		write(t, filepath.Join(root, "data"), "x")
+		return nil
+	}); err == nil {
+		t.Skip("catalog directory is writable here")
+	}
+	if err := r.Abort(); err == nil {
+		t.Fatal("abort succeeded without write access")
+	}
+	// While writes fail, the name stays taken, but the rejected copy can never
+	// be published.
+	must(t, os.Chmod(l.Dir, 0o700))
+	if _, err := r.Publish(); !errors.Is(err, ErrNotReserved) {
+		t.Fatalf("publish after a failed abort: %v", err)
+	}
+	if _, err := r.Place(func(string) error { return nil }); !errors.Is(err, ErrNotReserved) {
+		t.Fatalf("place after a failed abort: %v", err)
+	}
+	// Once writes work, trying again frees the name and removes the copy.
+	must(t, r.Abort())
+	must(t, c.CheckName("Rejected"))
+	if _, err := os.Stat(r.Root()); !os.IsNotExist(err) {
+		t.Fatalf("rejected copy remains: %v", err)
+	}
+	if got := names(t, c); len(got) != 1 {
+		t.Fatalf("boards: %v", got)
+	}
+	again, err := c.Reserve("Rejected")
+	must(t, err)
+	must(t, again.Abort())
+}

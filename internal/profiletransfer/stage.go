@@ -2,11 +2,14 @@ package profiletransfer
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"golang.org/x/sys/unix"
 )
@@ -181,7 +184,25 @@ func stageFrom(ctx context.Context, src *source, dest string, exclude func() err
 	if err := checkTree(st.dir); err != nil {
 		return nil, err
 	}
-	return &Staged{dest: dest, stage: st.dir, id: st.id, summary: summary}, nil
+	return &Staged{dest: dest, stage: st.dir, id: st.id, summary: summary, identity: identityOf(window, summary)}, nil
+}
+
+// identityOf names the source snapshot that was validated: the state of every
+// database file and directory, change times included, that was the same before
+// and after the copy, and what the copy holds. A write that restores a file's
+// size and modification time still moves its change time.
+func identityOf(window map[string]entryState, sum Summary) string {
+	names := make([]string, 0, len(window))
+	for n := range window {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	h := sha256.New()
+	for _, n := range names {
+		fmt.Fprintf(h, "%s %+v\n", n, window[n])
+	}
+	fmt.Fprintf(h, "%+v\n", sum)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // checkManagedPath checks that no link is in the way of a database of a managed

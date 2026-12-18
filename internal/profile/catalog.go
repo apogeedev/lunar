@@ -359,6 +359,9 @@ type Reservation struct {
 	// renamed is set once Publish moved Dir to the final root. If recording it
 	// then failed, Publish may be retried and Abort discards the final root.
 	renamed bool
+	// aborting is set when Abort is first tried. From then on the reservation
+	// can no longer be published, even if Abort failed and is to be retried.
+	aborting bool
 }
 
 // ID is the ID the board will have.
@@ -446,7 +449,7 @@ func (r *Reservation) Place(place func(root string) error) (Board, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var b Board
-	if r.done {
+	if r.done || r.aborting {
 		return b, ErrNotReserved
 	}
 	if !r.renamed {
@@ -493,7 +496,7 @@ func (r *Reservation) Publish() (Board, error) {
 
 func (r *Reservation) publishLocked() (Board, error) {
 	var b Board
-	if r.done {
+	if r.done || r.aborting {
 		return b, ErrNotReserved
 	}
 	err := r.c.tx(true, func(m *manifest) error {
@@ -550,7 +553,8 @@ func (r *Reservation) discard(path string) error {
 }
 
 // Abort discards the reservation and its directory. It does nothing after
-// Publish or a previous Abort. If a directory other than the staged one is
+// Publish or a previous Abort. If it fails, the reservation can no longer be
+// published and Abort may be called again once writes work. If a directory other than the staged one is
 // found where the board was, it is left alone and Abort fails with ErrUnsafe.
 func (r *Reservation) Abort() error {
 	r.mu.Lock()
@@ -558,6 +562,7 @@ func (r *Reservation) Abort() error {
 	if r.done {
 		return nil
 	}
+	r.aborting = true
 	err := r.c.tx(true, func(m *manifest) error {
 		e := find(m, r.id, stateStaging)
 		if e == nil {

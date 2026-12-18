@@ -73,10 +73,11 @@ type Managed struct {
 // Staged is a finished copy that is not yet visible at its destination. It is
 // safe for concurrent use.
 type Staged struct {
-	dest    string
-	stage   string
-	id      fileID
-	summary Summary
+	dest     string
+	stage    string
+	id       fileID
+	summary  Summary
+	identity string
 
 	mu   sync.Mutex
 	done bool
@@ -84,6 +85,12 @@ type Staged struct {
 
 // Summary returns what the copy holds.
 func (s *Staged) Summary() Summary { return s.summary }
+
+// Identity names the source snapshot this copy was made from and validated
+// against. Two copies of an unchanged source have the same identity; any write
+// to a database of the source between them, even one that restores the size
+// and modification time, gives another.
+func (s *Staged) Identity() string { return s.identity }
 
 // Dest is the path Publish makes the copy appear at.
 func (s *Staged) Dest() string { return s.dest }

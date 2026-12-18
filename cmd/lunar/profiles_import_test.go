@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http/httptest"
 	"os"
@@ -580,4 +581,84 @@ func TestImportLeavesAnUnrelatedBoardRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	lease.Release()
+}
+
+func TestImportRefusesAWriteThatRestoresSizeAndTime(t *testing.T) {
+	h := newImportHarness(t)
+	src := makeSource(t, sourceOpts{})
+	ready := h.choose("Sneaky", src)
+	if ready.Body["settings"].(map[string]any)["yolo"] != false {
+		t.Fatalf("preview: %v", ready.Body)
+	}
+	db := filepath.Join(src, "board", "db.sqlite")
+	fi, err := os.Stat(db)
+	must(t, err)
+	st, err := board.Open(t.Context(), src)
+	must(t, err)
+	must(t, st.SetPermissionMode(t.Context(), board.ModeYOLO))
+	must(t, st.Close())
+	must(t, os.Chtimes(db, fi.ModTime(), fi.ModTime()))
+	got := h.send(`{"action":"confirm","selection":"` + ready.str("selection") + `"}`)
+	if got.Code != 409 || got.str("error") != "source_changed" {
+		t.Errorf("YOLO written after the choice: %d %v", got.Code, got.Body)
+	}
+	if len(boardNames(h)) != 1 || len(h.strayDirs()) != 0 {
+		t.Errorf("boards %v, stray %v", boardNames(h), h.strayDirs())
+	}
+}
+
+func TestImportSelectionDoesNotSurviveActivationChanges(t *testing.T) {
+	h := newImportHarness(t)
+	first := h.c.Active()
+	src := makeSource(t, sourceOpts{})
+	ready := h.choose("Round trip", src)
+	confirm := `{"action":"confirm","selection":"` + ready.str("selection") + `"}`
+	second, err := h.c.Add(context.Background(), "Second")
+	must(t, err)
+	_, err = h.c.Activate(second.ID, h.c.Profiles().Generation)
+	must(t, err)
+	_, err = h.c.Activate(first, h.c.Profiles().Generation)
+	must(t, err)
+	// A fresh page of the first board again: same board, newer generation.
+	h.refresh()
+	if got := h.send(confirm); got.Code != 409 || got.str("error") != "selection_expired" {
+		t.Errorf("A→B→A confirm: %d %v", got.Code, got.Body)
+	}
+	if len(boardNames(h)) != 2 {
+		t.Errorf("boards: %v", boardNames(h))
+	}
+}
+
+func TestImportEmptyCancelKeepsTheSelectionAndOthersCannotCancelIt(t *testing.T) {
+	h := newImportHarness(t)
+	src := makeSource(t, sourceOpts{})
+	ready := h.choose("Kept", src)
+	if got := h.send(`{"action":"cancel","selection":""}`); got.Code != 204 {
+		t.Fatalf("empty cancel: %d", got.Code)
+	}
+	if got := h.send(`{"action":"cancel"}`); got.Code != 204 {
+		t.Fatalf("missing cancel: %d", got.Code)
+	}
+	if got := h.send(`{"action":"confirm","selection":"` + ready.str("selection") + `"}`); got.Code != 201 {
+		t.Errorf("confirm after empty cancels: %d %v", got.Code, got.Body)
+	}
+}
+
+func TestImportStuckRollbackIsRetriedBeforeTheNextStep(t *testing.T) {
+	h := newImportHarness(t)
+	imp := h.importerOf()
+	res, err := h.cat.Reserve("Abandoned")
+	must(t, err)
+	must(t, os.Chmod(h.layout.Dir, 0o500))
+	imp.rollback(res)
+	must(t, os.Chmod(h.layout.Dir, 0o700))
+	if err := h.cat.CheckName("Abandoned"); !errors.Is(err, profile.ErrDuplicate) {
+		t.Fatalf("name freed while writes failed: %v", err)
+	}
+	// The next choose settles it first.
+	h.choosing("")
+	h.send(`{"action":"choose","name":"Next"}`)
+	if err := h.cat.CheckName("Abandoned"); err != nil {
+		t.Errorf("name still taken after writes resumed: %v", err)
+	}
 }

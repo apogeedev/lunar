@@ -187,13 +187,16 @@ ever carries a path.
   projects,cards,runs,events,desktopData},"notes"}`. Settings shows the name, source
   and settings, YOLO above all, and says transcripts may be summarized with the
   local account. The selection is held by the app for two minutes, for one
-  confirm, and only for the board of the page that chose.
-- `{"action":"confirm","selection"}` revalidates the source (same folder, same
-  database files, nothing running), copies, validates and publishes the board, and
-  starts it: `201 {"id","name","active":false,"available","reason","settings"}`.
+  confirm, and only for the board and generation of the page that chose: a page
+  that came after a switch away and back cannot use it.
+- `{"action":"confirm","selection"}` revalidates the source (same folder, nothing
+  running), copies and validates it, and publishes the board only if the snapshot
+  it validated is the one the person saw (same database state, change times
+  included, and same settings; otherwise `source_changed`), and starts it: `201 {"id","name","active":false,"available","reason","settings"}`.
   The board is not selected; the switch controller selects the id. A source with
   no desktop state gets fresh desktop defaults.
-- `{"action":"cancel","selection"}` is `204`.
+- `{"action":"cancel","selection"}` is `204`; without a held selection of the
+  caller's own it does nothing.
 
 Refusals are `{"error","message"}`: 409 `name_exists`, `picker_busy`,
 `import_busy` (one import at a time), `selection_expired`, `source_changed`,

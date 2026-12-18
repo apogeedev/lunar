@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -81,17 +80,20 @@ type importer struct {
 
 	mu  sync.Mutex
 	sel *selection // at most one is held
+	// stuck are reservations whose rollback failed. Their names stay taken
+	// until the rollback is retried, which happens before the next step.
+	stuck []*profile.Reservation
 }
 
 // selection is a chosen source that waits for the person's confirmation.
 type selection struct {
-	token   string
-	board   string // the board of the page that chose it
-	name    string
-	source  string
-	root    string // the identity of the source folder when chosen
-	print   string // its databases, as they were when it was inspected
-	expires time.Time
+	token    string
+	binding  Binding // the board and generation of the page that chose it
+	name     string
+	source   string
+	root     string // the identity of the source folder when chosen
+	identity string // the snapshot the person was shown, as the transfer names it
+	expires  time.Time
 }
 
 // registerImport adds the import command to the coordinator.
@@ -142,7 +144,7 @@ func (im *importer) command(ctx context.Context, call ProfileCall) (int, any, er
 	case "confirm":
 		return im.confirm(ctx, call, in)
 	case "cancel":
-		im.drop(in.Selection, call.Binding.Board)
+		im.drop(in.Selection, call.Binding)
 		return http.StatusNoContent, nil, nil
 	}
 	return 0, nil, board.ErrInvalid
@@ -150,6 +152,7 @@ func (im *importer) command(ctx context.Context, call ProfileCall) (int, any, er
 
 // choose is the first step.
 func (im *importer) choose(ctx context.Context, call ProfileCall, in importRequest) (int, any, error) {
+	im.settle()
 	if err := im.cat.CheckName(in.Name); err != nil {
 		return 0, nil, err
 	}
@@ -158,7 +161,7 @@ func (im *importer) choose(ctx context.Context, call ProfileCall, in importReque
 	}
 	defer im.busy.Unlock()
 	// A new choice replaces the one that waits.
-	im.drop("", "")
+	im.clear()
 	// The request's lease is not held while the panel waits: a board in
 	// maintenance would otherwise wait for the person.
 	if call.Lease != nil {
@@ -175,11 +178,7 @@ func (im *importer) choose(ctx context.Context, call ProfileCall, in importReque
 	if err != nil {
 		return im.refusal(ctx, err)
 	}
-	sum, err := im.preview(ctx, source)
-	if err != nil {
-		return im.refusal(ctx, err)
-	}
-	print, err := fingerprint(source.root)
+	sum, identity, err := im.preview(ctx, source)
 	if err != nil {
 		return im.refusal(ctx, err)
 	}
@@ -188,8 +187,8 @@ func (im *importer) choose(ctx context.Context, call ProfileCall, in importReque
 		return 0, nil, err
 	}
 	name, _ := profile.NormalizeName(in.Name)
-	sel := &selection{token: token, board: call.Binding.Board, name: name, source: source.path, root: source.id,
-		print: print, expires: im.now().Add(selectionTTL)}
+	sel := &selection{token: token, binding: call.Binding, name: name, source: source.path, root: source.id,
+		identity: identity, expires: im.now().Add(selectionTTL)}
 	im.mu.Lock()
 	im.sel = sel
 	im.mu.Unlock()
@@ -203,7 +202,8 @@ func (im *importer) confirm(ctx context.Context, call ProfileCall, in importRequ
 		return refuse(http.StatusConflict, "import_busy", "Another import is in progress.")
 	}
 	defer im.busy.Unlock()
-	sel := im.take(in.Selection, call.Binding.Board)
+	im.settle()
+	sel := im.take(in.Selection, call.Binding)
 	if sel == nil {
 		return refuse(http.StatusConflict, "selection_expired", "The folder choice is no longer held. Choose the folder again.")
 	}
@@ -218,11 +218,7 @@ func (im *importer) confirm(ctx context.Context, call ProfileCall, in importRequ
 	if err != nil {
 		return im.refusal(ctx, err)
 	}
-	print, err := fingerprint(source.root)
-	if err != nil {
-		return im.refusal(ctx, err)
-	}
-	if source.id != sel.root || print != sel.print {
+	if source.id != sel.root {
 		return refuse(http.StatusConflict, "source_changed", "The folder changed or was replaced after you chose it. Choose it again.")
 	}
 
@@ -233,9 +229,7 @@ func (im *importer) confirm(ctx context.Context, call ProfileCall, in importRequ
 	published := false
 	defer func() {
 		if !published {
-			if aerr := res.Abort(); aerr != nil {
-				fmt.Fprintf(im.boards.log, "lunar: discard import reservation: %v\n", aerr)
-			}
+			im.rollback(res)
 		}
 	}()
 	staged, err := profiletransfer.StageExternal(ctx, source.root, res.Root())
@@ -249,6 +243,11 @@ func (im *importer) confirm(ctx context.Context, call ProfileCall, in importRequ
 			}
 		}
 	}()
+	// What is published is the snapshot that was validated just now, and it
+	// must be the one the person saw: same source state, same settings.
+	if staged.Identity() != sel.identity {
+		return refuse(http.StatusConflict, "source_changed", "The folder changed after you chose it. Choose it again.")
+	}
 	// The source is read only up to here. From the last check on, the request's
 	// end no longer matters: the board is published or it is not.
 	if err := ctx.Err(); err != nil {
@@ -269,41 +268,71 @@ func (im *importer) confirm(ctx context.Context, call ProfileCall, in importRequ
 
 // preview learns what a copy of the source would hold, from a copy that is
 // discarded at once. Nothing is read from the source in place.
-func (im *importer) preview(ctx context.Context, src sourceDir) (profiletransfer.Summary, error) {
+func (im *importer) preview(ctx context.Context, src sourceDir) (profiletransfer.Summary, string, error) {
 	var tag [8]byte
 	if _, err := rand.Read(tag[:]); err != nil {
-		return profiletransfer.Summary{}, err
+		return profiletransfer.Summary{}, "", err
 	}
 	dest := filepath.Join(im.layout.Profiles, ".preview-"+hex.EncodeToString(tag[:]))
 	staged, err := profiletransfer.StageExternal(ctx, src.root, dest)
 	if err != nil {
-		return profiletransfer.Summary{}, err
+		return profiletransfer.Summary{}, "", err
 	}
-	sum := staged.Summary()
+	sum, identity := staged.Summary(), staged.Identity()
 	if err := staged.Discard(); err != nil {
 		fmt.Fprintf(im.boards.log, "lunar: discard import preview: %v\n", err)
 	}
-	return sum, nil
+	return sum, identity, nil
 }
 
-func (im *importer) drop(token, boardID string) {
+// rollback discards a reservation. If that fails, the reservation is kept to
+// be discarded again by the next step, once writes work: it can no longer be
+// published.
+func (im *importer) rollback(res *profile.Reservation) {
+	if err := res.Abort(); err != nil {
+		fmt.Fprintf(im.boards.log, "lunar: discard import reservation: %v\n", err)
+		im.mu.Lock()
+		im.stuck = append(im.stuck, res)
+		im.mu.Unlock()
+	}
+}
+
+// settle retries the rollbacks that failed.
+func (im *importer) settle() {
+	im.mu.Lock()
+	stuck := im.stuck
+	im.stuck = nil
+	im.mu.Unlock()
+	for _, res := range stuck {
+		im.rollback(res)
+	}
+}
+
+// clear forgets the held selection, whoever chose it.
+func (im *importer) clear() {
+	im.mu.Lock()
+	im.sel = nil
+	im.mu.Unlock()
+}
+
+func (im *importer) drop(token string, b Binding) {
 	im.mu.Lock()
 	defer im.mu.Unlock()
 	if im.sel == nil {
 		return
 	}
-	if token == "" || (equal(im.sel.token, token) && im.sel.board == boardID) {
+	if token != "" && equal(im.sel.token, token) && im.sel.binding == b {
 		im.sel = nil
 	}
 }
 
-// take removes and returns the held selection if token is it and the page is
-// the one that chose.
-func (im *importer) take(token, boardID string) *selection {
+// take removes and returns the held selection if token is it and the page, board
+// and generation, is the one that chose.
+func (im *importer) take(token string, b Binding) *selection {
 	im.mu.Lock()
 	defer im.mu.Unlock()
 	s := im.sel
-	if s == nil || !equal(s.token, token) || s.board != boardID {
+	if s == nil || !equal(s.token, token) || s.binding != b {
 		return nil
 	}
 	im.sel = nil
@@ -391,26 +420,6 @@ func inside(path string, dir os.FileInfo) bool {
 }
 
 func identity(fi os.FileInfo) string { return fmt.Sprintf("%v", fileKey(fi)) }
-
-// fingerprint says what the databases of a source look like, without reading
-// them: if it differs at confirmation, the source was written or replaced.
-func fingerprint(root string) (string, error) {
-	var out []byte
-	for _, rel := range []string{".bdd/bdd.sqlite", "board/db.sqlite", "runs/db.sqlite", "desktop/db.sqlite"} {
-		for _, suffix := range []string{"", "-wal", "-journal"} {
-			fi, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel)+suffix))
-			switch {
-			case errors.Is(err, fs.ErrNotExist):
-				out = append(out, '-', '\n')
-			case err != nil:
-				return "", err
-			default:
-				out = fmt.Appendf(out, "%v %d %d\n", fileKey(fi), fi.Size(), fi.ModTime().UnixNano())
-			}
-		}
-	}
-	return string(out), nil
-}
 
 // refusal turns what the transfer says into an answer for the person.
 func (im *importer) refusal(ctx context.Context, err error) (int, any, error) {
