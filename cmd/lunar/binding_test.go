@@ -305,7 +305,7 @@ func TestProfileCommandsHaveAnExtensionPoint(t *testing.T) {
 	send := func(name string) *httptest.ResponseRecorder {
 		return call(c, "POST", "/api/desktop/profiles/commands/"+name, token, `{"id":"`+b.ID+`"}`, "X-Lunar-Session", session)
 	}
-	for _, name := range []string{"switch", "delete", "import", "export", "other"} {
+	for _, name := range []string{"delete", "import", "export", "other"} {
 		if rec := send(name); rec.Code != 404 {
 			t.Errorf("%s before registration: %d", name, rec.Code)
 		}

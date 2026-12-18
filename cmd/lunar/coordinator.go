@@ -189,6 +189,7 @@ func newCoordinator(opts coordinatorOptions) *coordinator {
 	if c.grace <= 0 {
 		c.grace = 2 * time.Second
 	}
+	c.cmds = map[string]ProfileCommand{"switch": c.switchCommand}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	if c.cat != nil {
 		c.cat.SetCleanupGuard(c.registeredFolders)
@@ -433,6 +434,10 @@ func (c *coordinator) activate(id string, from uint64, check bool) (uint64, erro
 	case s.state != stateRunning:
 		c.mu.Unlock()
 		return 0, fmt.Errorf("board %q: %w", s.board.Name, ErrNotRunning)
+	case s.quiesced:
+		// Its requests are refused, so a page of it would not load.
+		c.mu.Unlock()
+		return 0, fmt.Errorf("board %q: %w", s.board.Name, ErrQuiesced)
 	}
 	c.mu.Unlock()
 	if err := c.cat.SetActive(id); err != nil {

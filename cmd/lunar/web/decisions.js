@@ -5,6 +5,7 @@ import {
   answered, decisions, deliveryState, emptyEntry, failureText, otherActive, pendingHeading, questionSpec, reply,
 } from "./decision-model.js";
 import { button, el } from "./dom.js";
+import { scoped } from "./platform.js";
 
 const POLL_MS = 1000;
 // A runtime that has not confirmed by now is worth looking at.
@@ -15,7 +16,7 @@ const SLOW_MS = 30000;
 const drafts = new Map(); // "run/request" -> { questions, entries }
 const sending = new Set(); // "run/request"
 
-const storageKey = (key) => `lunar-draft:${key}`;
+const storageKey = (key) => scoped(`lunar-draft:${key}`);
 
 function findDraft(key) {
   if (drafts.has(key)) return drafts.get(key);

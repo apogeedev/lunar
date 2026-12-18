@@ -9,6 +9,7 @@ import { openContinuation } from "./continuation.js";
 import { cardConversations } from "./history.js";
 import { createNotifications } from "./notify.js";
 import { host, onCommand } from "./platform.js";
+import { pageReady } from "./profiles.js";
 import { shortDate } from "./transcript.js";
 
 document.documentElement.dataset.host = host;
@@ -1345,4 +1346,5 @@ try {
   console.error(error);
   showLoadError();
 }
+pageReady();
 revalidateTimer = setTimeout(revalidate, REVALIDATE_MS);

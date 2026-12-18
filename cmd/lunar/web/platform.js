@@ -7,6 +7,18 @@ export const host = "browser";
 // every request. A browser has none: its server serves one board.
 export const binding = null;
 
+// The stable ID of the board this page shows. A browser serves one board, so it
+// has none, and keeps its storage keys as they are. The Mac app's platform.js
+// returns the ID, and scoped() puts it in front of a key.
+export const profile = null;
+export const scoped = (name) => name;
+
+// Runs the saves registered with beforeQuit, which a browser has none of.
+export const saveAll = async () => {};
+
+// The Mac app's switch of board, which a browser has none of.
+export const registerSwitch = () => {};
+
 // Registers what a menu command of the app does. A browser has no such menu.
 export function onCommand(name, run) {}
 
@@ -14,3 +26,7 @@ export function onCommand(name, run) {}
 export function beforeQuit(save) {
   return () => {};
 }
+
+// Keeps a click on a notification for the page of the board a switch loads. A
+// browser has no switch.
+export function openAfterSwitch() {}

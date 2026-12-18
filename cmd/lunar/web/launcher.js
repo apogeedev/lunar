@@ -6,7 +6,7 @@ import { PICK_ERRORS } from "./folders.js";
 import { UNSUPPORTED } from "./followup.js";
 import { claim, createMemory, drop, edit, follow, isBlank, keepShown, memoryOn, outcome, select, settle } from "./launch-model.js";
 import { createMenu, pathText } from "./menu.js";
-import { beforeQuit, host } from "./platform.js";
+import { beforeQuit, host, scoped } from "./platform.js";
 
 const SETTLE_MS = 2000;
 export const CHECK_MS = 30000; // how long Start waits for the runtime check
@@ -587,7 +587,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     const reason = await stale(request);
     if (reason) return stay(CHANGED[reason]);
     // Checked and claimed in one step, so that two tabs cannot each make a key.
-    const claimed = await navigator.locks.request(`lunar.launch.${card.id}`, () => {
+    const claimed = await navigator.locks.request(scoped(`lunar.launch.${card.id}`), () => {
       const next = claim(memory.draft(card.id), request.prompt, shown, () => crypto.randomUUID());
       if (next) memory.saveDraft(card.id, next.draft);
       return next;

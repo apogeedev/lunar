@@ -1,0 +1,203 @@
+// The Mac app's controller of the board the window shows (web/profiles.js), with
+// the app's own platform.js: what it saves and asks, in what order, what a
+// failure leaves, and what the next page is given.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+
+// Each page of the app has its own adapter.js and profiles.js; a test that wants
+// another page imports them again, under a new version.
+let version = 0;
+registerHooks({
+  resolve: (specifier, context, next) => {
+    if (specifier === "./platform.js") return next(new URL("../../cmd/lunar/desktop/platform.js", import.meta.url).href, context);
+    if (specifier === "./adapter.js") return next(new URL(`../../cmd/lunar/web/adapter.js?v=${version}`, import.meta.url).href, context);
+    return next(specifier, context);
+  },
+});
+
+const metas = { "lunar-binding": "g1.board-a.sig", "lunar-profile": "board-a", "lunar-generation": "1" };
+const store = new Map();
+const root = { dataset: {}, inert: false };
+let dialogs = [];
+const events = [];
+const navigations = [];
+let historyState = null;
+globalThis.window = { webkit: { messageHandlers: { external: { postMessage() {} } } } };
+globalThis.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
+globalThis.document = {
+  documentElement: root,
+  querySelector: (selector) => {
+    const m = /meta\[name="([^"]+)"\]/.exec(selector);
+    return m && metas[m[1]] ? { content: metas[m[1]] } : null;
+  },
+  querySelectorAll: () => dialogs,
+  dispatchEvent: (event) => events.push(event.type),
+};
+globalThis.sessionStorage = {
+  getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k),
+};
+globalThis.location = { href: "http://app/#x", replace: (url) => navigations.push(String(url)), reload() {} };
+globalThis.history = {
+  get state() { return historyState; },
+  replaceState: (s) => { historyState = s; }, pushState: (s) => { historyState = s; },
+};
+globalThis.addEventListener = () => {};
+
+const sent = [];
+let reply = () => null; // (path, options) -> [status, body]
+globalThis.fetch = async (path, options = {}) => {
+  sent.push({ path, method: options.method ?? "GET", body: options.body, binding: options.headers?.["X-Lunar-Binding"] });
+  const [status, value] = reply(path, options) ?? (path === "/api/session" ? [200, { token: "t" }] : [200, {}]);
+  return { ok: status < 400, status, json: async () => value };
+};
+
+const platform = await import("../../cmd/lunar/desktop/platform.js");
+const profiles = await import("../../cmd/lunar/web/profiles.js");
+const { switchProfile, createAndSwitch, onSwitch } = profiles;
+
+const switchCalls = () => sent.filter((s) => s.path.endsWith("/commands/switch"));
+const reset = () => { sent.length = 0; navigations.length = 0; events.length = 0; dialogs = []; root.inert = false; };
+
+test("storage names are scoped by profile and history entries are stamped", () => {
+  assert.equal(platform.scoped("lunar.followup.r1"), "board-a|lunar.followup.r1");
+  historyState = { reopen: { card: "c1" } };
+  history.pushState(historyState, "");
+  assert.deepEqual(historyState, { reopen: { card: "c1" }, lunar: "board-a.1" });
+});
+
+test("selecting the shown profile does nothing", async () => {
+  reset();
+  assert.deepEqual(await switchProfile("board-a"), { ok: true, changed: false, id: "board-a" });
+  assert.equal(sent.length, 0);
+  assert.equal(navigations.length, 0);
+});
+
+test("an open dialog refuses the switch before anything is saved or sent", async () => {
+  reset();
+  let saved = 0;
+  platform.beforeQuit(() => { saved++; });
+  dialogs = [{}];
+  await assert.rejects(switchProfile("board-b"), { code: "busy" });
+  assert.equal(saved, 0);
+  assert.equal(sent.length, 0);
+  // The dialog that asks for it does not count.
+  const from = dialogs[0];
+  reply = () => [200, { id: "board-b", changed: true, generation: 2 }];
+  const result = await switchProfile("board-b", { from });
+  assert.equal(result.changed, true);
+  assert.equal(navigations.length, 1);
+});
+
+// A fresh controller: the committed one above has ended its page.
+const fresh = async () => { version++; return import(`../../cmd/lunar/web/profiles.js?v=${version}`); };
+
+test("a failed save keeps the page, unblocks edits and can be retried", async () => {
+  const p = await fresh();
+  reset();
+  let full = true;
+  let saved = 0;
+  const undo = platform.beforeQuit(() => { saved++; if (full) throw new Error("disk full"); });
+  reply = () => [200, { id: "board-b", changed: true, generation: 2 }];
+  const seen = [];
+  const off = p.onSwitch((e) => seen.push(e.phase));
+  await assert.rejects(p.switchProfile("board-b"), (e) => e.code === "save_failed" && /disk full/.test(e.message));
+  assert.equal(switchCalls().length, 0, "nothing was asked of the app");
+  assert.equal(navigations.length, 0);
+  assert.equal(root.inert, false);
+  assert.deepEqual(seen, ["started", "failed"]);
+  full = false;
+  assert.equal((await p.switchProfile("board-b")).changed, true);
+  assert.equal(switchCalls().length, 1);
+  assert.equal(root.inert, true, "the page stays blocked while it is replaced");
+  off(); undo();
+  root.inert = false;
+});
+
+test("a refusal by the app is named and leaves the page usable", async () => {
+  for (const [status, code, want] of [[409, "profile_unavailable", "unavailable"], [404, "profile_not_found", "invalid_selection"], [503, "shutting_down", "quitting"], [503, "maintenance", "unavailable"]]) {
+    const p = await fresh();
+    reset();
+    reply = (path) => (path.endsWith("/switch") ? [status, { error: code }] : null);
+    await assert.rejects(p.switchProfile("board-b"), { code: want });
+    assert.equal(navigations.length, 0);
+    assert.equal(root.inert, false);
+  }
+});
+
+test("a stale page reloads once and never repeats the request", async () => {
+  const p = await fresh();
+  reset();
+  reply = (path) => (path.endsWith("/switch") ? [409, { error: "stale_profile" }] : null);
+  await assert.rejects(p.switchProfile("board-b"), { code: "stale", reloading: true });
+  assert.equal(navigations.length, 1);
+  assert.equal(switchCalls().length, 1);
+  await assert.rejects(p.switchProfile("board-c"), { code: "switching" });
+  assert.equal(switchCalls().length, 1);
+});
+
+test("overlapping selections run one after the other, and none after a commit", async () => {
+  const p = await fresh();
+  reset();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const undo = platform.beforeQuit(() => gate);
+  reply = () => [200, { id: "board-b", changed: true, generation: 2 }];
+  const first = p.switchProfile("board-b");
+  const second = p.switchProfile("board-c");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(switchCalls().length, 0, "the first still saves, the second waits");
+  release();
+  await first;
+  await assert.rejects(second, { code: "switching" });
+  assert.equal(switchCalls().length, 1);
+  assert.deepEqual(JSON.parse(switchCalls()[0].body), { id: "board-b" });
+  assert.equal(switchCalls()[0].binding, "g1.board-a.sig");
+  undo();
+});
+
+test("a lost answer is checked against the app before the page gives up", async () => {
+  const p = await fresh();
+  reset();
+  let listed = 0;
+  globalThis.fetch = async (path, options = {}) => {
+    sent.push({ path, method: options.method ?? "GET", body: options.body });
+    if (path === "/api/session") return { ok: true, status: 200, json: async () => ({ token: "t" }) };
+    if (path.endsWith("/switch")) throw new TypeError("network down");
+    listed++;
+    return { ok: false, status: 409, json: async () => ({ error: "stale_profile" }) };
+  };
+  const result = await p.switchProfile("board-b");
+  assert.equal(result.changed, true);
+  assert.ok(listed >= 1);
+  assert.equal(navigations.length, 1);
+});
+
+test("a click on a notification is kept for the page of the board it opens", async () => {
+  globalThis.fetch = async (path) => ({ ok: true, status: 200, json: async () => (path === "/api/session" ? { token: "t" } : { id: "board-b", changed: true, generation: 2 }) });
+  const p = await fresh();
+  reset();
+  await globalThis.lunarHost.switchProfile("board-b", { card: "c9", run: "r9" });
+  const pending = JSON.parse(store.get("lunar.pending-open"));
+  assert.deepEqual([pending.profile, pending.card, pending.run], ["board-b", "c9", "r9"]);
+});
+
+test("create then switch: a failed switch reports the profile and a repeat creates no other", async () => {
+  globalThis.fetch = async (path, options = {}) => {
+    sent.push({ path, method: options.method ?? "GET", body: options.body });
+    const out = (status, value) => ({ ok: status < 400, status, json: async () => value });
+    if (path === "/api/session") return out(200, { token: "t" });
+    if (path === "/api/desktop/profiles" && options.method === "POST") return out(201, { id: "board-n", name: "New", active: false, available: true, reason: "" });
+    if (path === "/api/desktop/profiles") return out(200, { active: "board-a", profiles: [{ id: "board-a" }, { id: "board-n" }] });
+    if (path.endsWith("/switch")) return sent.filter((s) => s.path.endsWith("/switch")).length === 1 ? out(409, { error: "profile_unavailable" }) : out(200, { id: "board-n", changed: true, generation: 2 });
+    return out(404, {});
+  };
+  const p = await fresh();
+  reset();
+  await assert.rejects(p.createAndSwitch("New"), (e) => e.code === "unavailable" && e.created?.id === "board-n" && /“New” was created/.test(e.message));
+  assert.equal(root.inert, false);
+  const result = await p.createAndSwitch("New");
+  assert.equal(result.changed, true);
+  assert.equal(sent.filter((s) => s.method === "POST" && s.path === "/api/desktop/profiles").length, 1, "created once");
+  assert.equal(navigations.length, 1);
+});

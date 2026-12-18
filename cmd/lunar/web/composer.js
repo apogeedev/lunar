@@ -3,6 +3,7 @@
 // so nothing here can reach a later run of the same card.
 import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from "./adapter.js";
 import { button, clickSequence, dismissOutside, el, icon } from "./dom.js";
+import { scoped } from "./platform.js";
 import {
   accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, isEmpty, maySend,
   nothingPlaced, place, reconcile, refused, rejected, turnActive, UNSUPPORTED,
@@ -17,7 +18,7 @@ const ENDED_MS = 5000;
 // overwrite each other, and are keyed by run, apart from any launch prompt, so
 // another run of the card starts blank.
 const memory = new Map(); // drafts storage would not take; newer than what it holds
-const key = (run) => `lunar.followup.${run}`;
+const key = (run) => scoped(`lunar.followup.${run}`);
 
 function loadDraft(run) {
   if (memory.has(run)) return memory.get(run);
@@ -74,7 +75,7 @@ function own(op) {
   owner = {};
   owners.set(op, owner);
   owner.held = new Promise((answer) => {
-    navigator.locks.request(`lunar.owner.${op}`, { ifAvailable: true }, (lock) => {
+    navigator.locks.request(scoped(`lunar.owner.${op}`), { ifAvailable: true }, (lock) => {
       answer(Boolean(lock));
       if (!lock) {
         owners.delete(op);
@@ -143,7 +144,7 @@ addEventListener("pageshow", (event) => { if (event.persisted) claimDrafts(); })
 // The text of a withdrawal goes to one tab only, whichever has it first. The
 // operations already answered are shared by the tabs. None is ever forgotten:
 // Lunar goes on answering for it, and a copy may ask at any later time.
-const TAKEN = "lunar.taken";
+const TAKEN = scoped("lunar.taken");
 
 function taken() {
   try {
@@ -543,7 +544,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
   async function ownedElsewhere(op) {
     if (!navigator.locks || owners.has(op)) return false;
     const { held } = await navigator.locks.query();
-    return held.some(({ name }) => name === `lunar.owner.${op}`);
+    return held.some(({ name }) => name === scoped(`lunar.owner.${op}`));
   }
 
   // Asks again for a held withdrawal. A tab that is reloading looks the same as

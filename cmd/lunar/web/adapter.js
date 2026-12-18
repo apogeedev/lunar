@@ -691,3 +691,26 @@ export const liveFolders = {
     });
   },
 };
+
+// The Mac app's profiles, for the controller in profiles.js. A browser serves one
+// board, and has no such routes. Every call is bound to this page like any other.
+export async function loadProfiles() {
+  return (await session("/api/desktop/profiles", bounded())).json();
+}
+
+// Creates an empty board. Not repeated if its outcome is unknown: the controller
+// lists the profiles again and selects the one it finds.
+export async function createProfile(name) {
+  return (await post("/api/desktop/profiles", { name })).json();
+}
+
+// Asks the app to show the board `id`: { id, changed, generation }.
+export async function switchProfileCommand(id) {
+  return (await post("/api/desktop/profiles/commands/switch", { id })).json();
+}
+
+// Ends every later request of this page, once it has been replaced by another
+// that shows another board.
+export function retirePage() {
+  retired ??= Object.assign(new Error("switched"), { status: 409, code: "stale_profile" });
+}

@@ -289,3 +289,35 @@ Notifications carry `<board id>:<card>` as their card, and a click on one whose
 board is not the one shown (deleted, or switched away from) opens nothing. QA:
 drive it with the page's binding and session headers like the other profile
 commands.
+
+## Switching the board of the window
+
+One window, one origin; the board it shows changes through one path, the
+controller `cmd/lunar/web/profiles.js`, which the menu, Settings, imported
+profiles and notification clicks all call (`switchProfile(id, {open, from})`,
+`createAndSwitch(name)`, also as `globalThis.lunarProfiles` and
+`lunarHost.switchProfile(id, open)` for native code). It refuses with a dialog
+open (`from` is the caller's own dialog), blocks edits, runs the `beforeQuit`
+saves, asks the app (`POST /api/desktop/profiles/commands/switch {"id"}`,
+`cmd/lunar/switch.go`), and loads `/` again on commit. Any failure leaves the
+board, page and stored selection as they were and can be retried; it never
+quits the app. Errors are `SwitchError` with `code`: `unsupported`,
+`invalid_selection`, `busy`, `save_failed`, `unavailable`, `stale`, `quitting`,
+`switching`, `failed`. Server answers: 200 `{id, changed, generation}`, 400
+`invalid`, 404 `profile_not_found`, 409 `profile_unavailable` (not running or
+in maintenance) or `stale_profile`, 503 `shutting_down`.
+
+For UI cards: `onSwitch(fn)` gets `started`, `failed` and `committed` events (also
+`lunar:profile-switch` on `document`); the new page signals `ready`, the
+`lunar:profile-ready` event and `data-profile-ready="true"` on `<html>` once its
+board has loaded. A failed `createAndSwitch` carries `error.created`; repeating
+it, or `switchProfile(id)`, selects that profile without creating another.
+A notification's `open` is kept in `sessionStorage` for the new page and opened
+once the page can take it.
+
+Page state is scoped by the stable profile ID (`<meta name="lunar-profile">`):
+`scoped(name)` of `platform.js` prefixes composer and decision drafts, the
+withdrawal-taken record and the Web Locks. `window.name` and its tab key stay the
+window's own, as the window is one; the drafts they protect are per profile. In a
+browser `scoped` changes nothing. History entries carry the page's profile and
+generation, and a page loaded on an entry of another resets to the Overview.

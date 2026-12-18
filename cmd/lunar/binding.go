@@ -47,8 +47,10 @@ import (
 // header. Anything that calls the API of the app itself, such as the QA driver,
 // reads that element of the page it works in; see docs/MACOS_APP.md.
 const (
-	bindingHeader = "X-Lunar-Binding"
-	bindingMeta   = "lunar-binding"
+	bindingHeader  = "X-Lunar-Binding"
+	bindingMeta    = "lunar-binding"
+	profileMeta    = "lunar-profile"
+	generationMeta = "lunar-generation"
 )
 
 // Binding is what a page is bound to.
@@ -151,7 +153,7 @@ func (c *coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer l.Release()
 	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
-		serveWithBinding(w, r, l.Service.Handler, c.token(b))
+		serveWithBinding(w, r, l.Service.Handler, c.token(b), b.Board, b.Generation)
 		return
 	}
 	l.Service.Handler.ServeHTTP(w, r)
@@ -195,12 +197,13 @@ func (c *coordinator) serveBound(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveWithBinding serves the page with the binding in its head.
-func serveWithBinding(w http.ResponseWriter, r *http.Request, h http.Handler, token string) {
+func serveWithBinding(w http.ResponseWriter, r *http.Request, h http.Handler, token, board string, gen uint64) {
 	rec := &pageRecorder{header: http.Header{}, status: http.StatusOK}
 	h.ServeHTTP(rec, r)
 	body := rec.body.Bytes()
 	if rec.status == http.StatusOK {
-		meta := fmt.Sprintf("<meta name=%q content=%q>", bindingMeta, token)
+		meta := fmt.Sprintf("<meta name=%q content=%q>\n  <meta name=%q content=%q>\n  <meta name=%q content=%q>",
+			bindingMeta, token, profileMeta, board, generationMeta, strconv.FormatUint(gen, 10))
 		if i := bytes.Index(body, []byte("<head>")); i >= 0 {
 			i += len("<head>")
 			body = append(append(append([]byte{}, body[:i]...), "\n  "+meta...), body[i:]...)
