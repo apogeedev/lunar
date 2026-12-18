@@ -52,6 +52,7 @@ void lunarNotificationPermission(uintptr_t handle);
 void lunarRequestNotifications(uintptr_t handle);
 void lunarDeliverNotification(const char *identifier, const char *title, const char *body,
                               const char *card, const char *run, uintptr_t handle);
+void lunarWithdrawNotifications(const char *prefix);
 
 // Reports to lunarForegroundAnswered, on the main thread, whether Lunar is the
 // active app with its window on screen. Any thread, once the app runs.

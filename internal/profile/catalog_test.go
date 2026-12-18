@@ -1362,3 +1362,358 @@ func TestRestoredPreviousCatalogDoesNotPromoteRejectedPlacement(t *testing.T) {
 		t.Fatal("foreign directory removed")
 	}
 }
+
+func TestFailedRemovalLeavesTheBoardListedAndUntouched(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores permissions")
+	}
+	l := fixture(t)
+	c := open(t, l)
+	def, _ := c.Active()
+	other, err := c.Create("Other", nil)
+	must(t, err)
+	must(t, c.SetActive(other.ID))
+	write(t, filepath.Join(other.Root, "keep"), "data")
+
+	must(t, os.Chmod(l.Profiles, 0o500))
+	err = c.Remove(other.ID)
+	must(t, os.Chmod(l.Profiles, 0o700))
+	if err == nil {
+		t.Fatal("removal under a read-only directory")
+	}
+	// Not "removing": the next operation must not finish what the caller was
+	// told did not happen.
+	got, err := c.Get(other.ID)
+	if err != nil || got.Status != StatusReady {
+		t.Fatalf("after the failure: %+v %v", got, err)
+	}
+	if a, _ := c.Active(); a.ID != other.ID {
+		t.Fatalf("the selection was lost: %v", a)
+	}
+	if data, err := os.ReadFile(filepath.Join(other.Root, "keep")); err != nil || string(data) != "data" {
+		t.Fatalf("files: %q %v", data, err)
+	}
+	if det, _ := c.Detached(); len(det) != 0 {
+		t.Fatalf("detached %v", det)
+	}
+	must(t, c.SetActive(def.ID))
+	must(t, c.Remove(other.ID))
+}
+
+func TestRemovalCrossesNeitherLinksNorProtectedFolders(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "tree")
+	outside := t.TempDir()
+	write(t, filepath.Join(outside, "dir", "keep"), "outside")
+	must(t, os.MkdirAll(filepath.Join(root, "a", "b"), 0o755))
+	write(t, filepath.Join(root, "a", "b", "f"), "x")
+	must(t, os.Symlink(outside, filepath.Join(root, "a", "link")))
+	must(t, os.Symlink(filepath.Join(outside, "dir", "keep"), filepath.Join(root, "filelink")))
+	must(t, os.Chmod(filepath.Join(root, "a", "b"), 0o500))
+	must(t, os.Chmod(filepath.Join(root, "a"), 0o000))
+	if err := removeTree(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("tree remains: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(outside, "dir", "keep")); err != nil || string(data) != "outside" {
+		t.Fatalf("the target of a link was touched: %q %v", data, err)
+	}
+	// A link in place of the tree is not followed.
+	link := filepath.Join(t.TempDir(), "link")
+	must(t, os.Symlink(outside, link))
+	if err := removeTree(link); !errors.Is(err, ErrUnsafe) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "dir", "keep")); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeTree(filepath.Join(t.TempDir(), "absent")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---- pinned removal ----
+
+// pinned creates a board, holds its lock and pins it, as the coordinator does.
+func pinned(t *testing.T, c *Catalog, name string) (Board, *Lock, Pin) {
+	t.Helper()
+	b, err := c.Create(name, nil)
+	must(t, err)
+	l, err := AcquireDesktop(b.Root)
+	must(t, err)
+	t.Cleanup(func() { l.Close() })
+	p, err := l.Pin(b.Root)
+	must(t, err)
+	return b, l, p
+}
+
+func TestRemovePinnedRefusesADirectoryThatReplacedTheBoards(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, _, pin := pinned(t, c, "Alpha")
+	must(t, os.Rename(b.Root, b.Root+".aside"))
+	must(t, os.Mkdir(b.Root, 0o700))
+	write(t, filepath.Join(b.Root, "stranger"), "x")
+	l2, err := AcquireDesktop(b.Root)
+	must(t, err)
+	defer l2.Close()
+	if err := c.RemovePinned(b.ID, pin, nil); !errors.Is(err, ErrUnsafe) || errors.Is(err, ErrRemoving) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(b.Root, "stranger")); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(filepath.Join(b.Root+".aside", LockName)); err != nil {
+		t.Error(err)
+	}
+	if got, err := c.Get(b.ID); err != nil || got.Name != "Alpha" {
+		t.Errorf("the board is not as it was: %+v %v", got, err)
+	}
+	if left, _ := c.Detached(); len(left) != 0 {
+		t.Errorf("detached %v", left)
+	}
+}
+
+func TestRemovePinnedAsksForASurvivorBeforeAnythingChanges(t *testing.T) {
+	c := open(t, fixture(t))
+	b, _, pin := pinned(t, c, "Alpha")
+	boom := errors.New("none usable")
+	var seen []Board
+	err := c.RemovePinned(b.ID, pin, func(others []Board) error { seen = others; return boom })
+	if !errors.Is(err, boom) || len(seen) != 1 || seen[0].Name != "Default" {
+		t.Fatalf("got %v, %+v", err, seen)
+	}
+	if _, err := os.Stat(b.Root); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestCleanupKeepsADirectoryThatIsNotTheDetachedOne(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	write(t, filepath.Join(b.Root, "mine"), "x")
+	must(t, c.RemovePinned(b.ID, pin, nil))
+	lk.Close()
+	det := filepath.Join(l.Profiles, ".detached-"+b.ID)
+	must(t, os.Rename(det, det+".aside"))
+	must(t, os.Mkdir(det, 0o700))
+	write(t, filepath.Join(det, "stranger"), "x")
+
+	c2 := open(t, l) // a later start
+	left, err := c2.Detached()
+	must(t, err)
+	if len(left) != 1 {
+		t.Fatalf("detached %v", left)
+	}
+	if err := c2.CleanupDetached(b.ID); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(det, "stranger")); err != nil {
+		t.Error("the replacement was removed:", err)
+	}
+	if _, err := os.Stat(filepath.Join(det+".aside", "mine")); err != nil {
+		t.Error("the original was removed:", err)
+	}
+	if left, _ := c2.Detached(); len(left) != 1 {
+		t.Errorf("no longer pending: %v", left)
+	}
+	// Put back, it is removed.
+	must(t, os.Rename(det, det+".stranger"))
+	must(t, os.Rename(det+".aside", det))
+	must(t, c2.CleanupDetached(b.ID))
+	if _, err := os.Stat(det); !errors.Is(err, os.ErrNotExist) {
+		t.Error(err)
+	}
+}
+
+// A crash after the removal was recorded, with another directory then at the
+// board's place, moves nothing and deletes nothing.
+func TestRecoveryOfAPinnedRemovalLeavesAStrangerAlone(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	// The crash: the manifest says removing, nothing was moved.
+	testHook = func(stage string) {
+		if stage == "saved" {
+			panic("crash")
+		}
+	}
+	func() {
+		defer func() { recover(); testHook = nil }()
+		c.RemovePinned(b.ID, pin, nil)
+	}()
+	lk.Close()
+	must(t, os.Rename(b.Root, b.Root+".aside"))
+	must(t, os.Mkdir(b.Root, 0o700))
+	write(t, filepath.Join(b.Root, "stranger"), "x")
+
+	c2 := open(t, l)
+	if _, err := c2.Get(b.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("the board: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(b.Root, "stranger")); err != nil {
+		t.Error("the stranger was moved or removed:", err)
+	}
+	if _, err := os.Stat(filepath.Join(b.Root+".aside", LockName)); err != nil {
+		t.Error("the original was touched:", err)
+	}
+	if left, _ := c2.Detached(); len(left) != 0 {
+		t.Errorf("detached %v", left)
+	}
+}
+
+func TestRemoveFailuresAfterTheRenameAreUncertain(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores permissions")
+	}
+	for name, tc := range map[string]struct {
+		stage   string
+		fail    func(l Layout) func()
+		removed bool // the board is gone once storage works again
+	}{
+		"final save fails after the rename": {"detached", func(l Layout) func() {
+			os.Chmod(l.Dir, 0o500)
+			return func() { os.Chmod(l.Dir, 0o700) }
+		}, true},
+		"rename and rollback fail": {"saved", func(l Layout) func() {
+			os.Chmod(l.Dir, 0o500)
+			os.Chmod(l.Profiles, 0o500)
+			return func() { os.Chmod(l.Dir, 0o700); os.Chmod(l.Profiles, 0o700) }
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := fixture(t)
+			c := open(t, l)
+			b, lk, pin := pinned(t, c, "Alpha")
+			var restore func()
+			testHook = func(stage string) {
+				if stage == tc.stage {
+					restore = tc.fail(l)
+				}
+			}
+			defer func() { testHook = nil }()
+			err := c.RemovePinned(b.ID, pin, nil)
+			testHook = nil
+			if restore != nil {
+				defer restore()
+			}
+			if !errors.Is(err, ErrRemoving) {
+				t.Fatalf("got %v", err)
+			}
+			restore()
+			restore = nil
+			lk.Close()
+			// The next operation finishes what was begun: one answer, whichever it was.
+			if _, err := c.Get(b.ID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("after recovery: %v", err)
+			}
+			if _, err := os.Stat(b.Root); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("root: %v", err)
+			}
+			if left, _ := c.Detached(); len(left) != 1 {
+				t.Errorf("detached %v", left)
+			}
+		})
+	}
+}
+
+func TestRemoveTreeNeverLeavesTheTree(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(root, "outside")
+	must(t, os.Mkdir(outside, 0o700))
+	write(t, filepath.Join(outside, "keep"), "x")
+	tree := filepath.Join(root, "tree")
+	must(t, os.MkdirAll(filepath.Join(tree, "a", "b"), 0o700))
+	must(t, os.Symlink(outside, filepath.Join(tree, "a", "link")))
+	must(t, os.Symlink(outside, filepath.Join(tree, "a", "b", "link2")))
+	write(t, filepath.Join(tree, "a", "b", "f"), "x")
+	must(t, os.Chmod(filepath.Join(tree, "a", "b"), 0))
+	must(t, os.Chmod(filepath.Join(tree, "a"), 0o500))
+	must(t, removeTree(tree))
+	if _, err := os.Lstat(tree); !errors.Is(err, os.ErrNotExist) {
+		t.Error(err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "keep")); err != nil {
+		t.Error("something outside was removed:", err)
+	}
+}
+
+// The detached entry changing right after the rename is checked never lets
+// cleanup delete what took its place.
+func TestCleanupKeepsAReplacementOfTheDirectoryMovedJustNow(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	write(t, filepath.Join(b.Root, "mine"), "x")
+	det := filepath.Join(l.Profiles, ".detached-"+b.ID)
+	testHook = func(stage string) {
+		if stage == "renamed" {
+			must(t, os.Rename(det, det+".aside"))
+			must(t, os.Mkdir(det, 0o700))
+			write(t, filepath.Join(det, "stranger"), "x")
+		}
+	}
+	defer func() { testHook = nil }()
+	must(t, c.RemovePinned(b.ID, pin, nil))
+	testHook = nil
+	lk.Close()
+	if err := c.CleanupDetached(b.ID); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(det, "stranger")); err != nil {
+		t.Error("the replacement was removed:", err)
+	}
+	if _, err := os.Stat(filepath.Join(det+".aside", "mine")); err != nil {
+		t.Error("the original was removed:", err)
+	}
+}
+
+// A directory that is gone right after it was moved leaves the removal
+// recorded and the board not reopened, and recovery completes it.
+func TestRemovalWhoseDetachedDirectoryVanishedStaysRecoverable(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, lk, pin := pinned(t, c, "Alpha")
+	det := filepath.Join(l.Profiles, ".detached-"+b.ID)
+	testHook = func(stage string) {
+		if stage == "moved" {
+			must(t, os.Rename(det, det+".away"))
+		}
+	}
+	defer func() { testHook = nil }()
+	err := c.RemovePinned(b.ID, pin, nil)
+	testHook = nil
+	if !errors.Is(err, ErrRemoving) {
+		t.Fatalf("got %v", err)
+	}
+	lk.Close()
+	if _, err := c.Get(b.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after recovery: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(det+".away", LockName)); err != nil {
+		t.Error("the directory was touched:", err)
+	}
+	if left, _ := c.Detached(); len(left) != 0 {
+		t.Errorf("detached %v", left)
+	}
+}
+
+// A directory holding a hard link to the lock file is not the one the lock was
+// taken in.
+func TestPinRefusesADirectoryHoldingALinkToTheLock(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, err := c.Create("Alpha", nil)
+	must(t, err)
+	lk, err := AcquireDesktop(b.Root)
+	must(t, err)
+	defer lk.Close()
+	must(t, os.Rename(b.Root, b.Root+".aside"))
+	must(t, os.Mkdir(b.Root, 0o700))
+	must(t, os.Link(filepath.Join(b.Root+".aside", LockName), filepath.Join(b.Root, LockName)))
+	if _, err := lk.Pin(b.Root); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("got %v", err)
+	}
+}

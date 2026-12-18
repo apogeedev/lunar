@@ -106,10 +106,19 @@ type fake struct {
 	enter   chan string   // if set, receives the board of a request that has started
 	hold    chan struct{} // if set, requests wait for it to be closed
 	fail    map[string]error
+	live    map[string]int   // agents each board reports live, 0 if absent
+	liveErr map[string]error // why a board cannot count its agents
+	noLive  bool             // boards have no Live at all
+	halts   map[string]int
+	onHalt  map[string]func() // run by a board's Halt, which comes before its removal is checked
+	onStop  map[string]func() // run by a board's Stop, which comes after
+	stopErr map[string]error  // what a board's Stop reports
 }
 
 func newFake() *fake {
-	return &fake{starts: map[string]int{}, stops: map[string]int{}, fail: map[string]error{}}
+	return &fake{starts: map[string]int{}, stops: map[string]int{}, fail: map[string]error{},
+		live: map[string]int{}, liveErr: map[string]error{}, halts: map[string]int{},
+		onHalt: map[string]func(){}, onStop: map[string]func(){}, stopErr: map[string]error{}}
 }
 
 func (f *fake) factory(t *testing.T) serviceFactory {
@@ -140,11 +149,41 @@ func (f *fake) factory(t *testing.T) serviceFactory {
 			}),
 			Start:  func(context.Context) { count(f.starts) },
 			Cancel: func() {},
-			Stop:   func() error { count(f.stops); return nil },
+			Stop: func() error {
+				count(f.stops)
+				f.mu.Lock()
+				fn := f.onStop[b.ID]
+				f.mu.Unlock()
+				if fn != nil {
+					fn()
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return f.stopErr[b.ID]
+			},
 			Target: func(_ context.Context, card, run string) (string, string, bool) {
 				return card + "@" + b.Name, run, true
 			},
 			Lock: lock,
+			Halt: func() {
+				count(f.halts)
+				f.mu.Lock()
+				fn := f.onHalt[b.ID]
+				f.mu.Unlock()
+				if fn != nil {
+					fn()
+				}
+			},
+			Live: func() func(context.Context) (int, error) {
+				if f.noLive {
+					return nil
+				}
+				return func(context.Context) (int, error) {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					return f.live[b.ID], f.liveErr[b.ID]
+				}
+			}(),
 		}, nil
 	}
 }

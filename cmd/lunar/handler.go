@@ -237,6 +237,18 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusBadRequest, "invalid_name"
 	case errors.Is(err, profile.ErrDuplicate):
 		status, code = http.StatusConflict, "name_exists"
+	case errors.Is(err, ErrConfirmation):
+		status, code = http.StatusConflict, "confirmation_invalid"
+	case errors.Is(err, ErrActiveBoard):
+		status, code = http.StatusConflict, "profile_active"
+	case errors.Is(err, ErrBoardBusy):
+		status, code = http.StatusConflict, "profile_busy"
+	case errors.Is(err, ErrBoardChanged):
+		status, code = http.StatusConflict, "profile_changed"
+	case errors.Is(err, errDeleteFailed):
+		status, code = http.StatusInternalServerError, "delete_failed"
+	case errors.Is(err, profile.ErrUnsafe):
+		status, code = http.StatusConflict, "profile_unavailable"
 	case errors.Is(err, profile.ErrLastBoard):
 		status, code = http.StatusConflict, "last_board"
 	case errors.Is(err, ErrUnknownBoard), errors.Is(err, profile.ErrNotFound):

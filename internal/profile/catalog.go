@@ -108,6 +108,16 @@ var (
 	ErrInvalidName = errors.New("invalid board name")
 	ErrLastBoard   = errors.New("the last board cannot be removed")
 	ErrNotReserved = errors.New("board reservation is no longer valid")
+	// ErrRemoving means a removal failed after it began to change storage and the
+	// catalog cannot tell whether the board is still there. The board must not be
+	// used until a later operation of the catalog has finished or undone it.
+	ErrRemoving = errors.New("the removal of the board is unfinished")
+	// errPinMismatch means a directory is not the one a removal was asked for.
+	errPinMismatch = errors.New("the directory is not the one being removed")
+	// errUnverified means that a directory was moved and then could not be
+	// found or checked. It is not put back; the removal stays recorded, for
+	// recovery to complete.
+	errUnverified = errors.New("the detached directory cannot be verified")
 )
 
 const (
@@ -229,6 +239,10 @@ type entry struct {
 	Name  string `json:"name"`
 	Seq   int    `json:"seq"`
 	State string `json:"state"`
+	// Pin is the identity of the directory a removal was asked for, kept while
+	// the board is being removed so that recovery moves that directory and no
+	// other.
+	Pin *Pin `json:"pin,omitempty"`
 }
 
 type manifest struct {
@@ -238,6 +252,9 @@ type manifest struct {
 	Boards     []entry  `json:"boards"`
 	Retired    []string `json:"retired,omitempty"`  // IDs and keys never to be reused
 	Detached   []string `json:"detached,omitempty"` // IDs of directories to clean up
+	// DetachedDirs is the identity of each detached directory, which cleanup
+	// deletes only while it is still that one.
+	DetachedDirs map[string]FileID `json:"detached_dirs,omitempty"`
 }
 
 // Open returns the catalog of layout, creating it on the first launch as
@@ -693,34 +710,103 @@ func (c *Catalog) Create(name string, initialize func(dir string) error) (b Boar
 // that the board may go, and holds its profile lock. Call CleanupDetached with
 // the ID to delete the files; until then they remain, and are listed by
 // Detached.
-func (c *Catalog) Remove(id string) error {
-	return c.tx(true, func(m *manifest) error {
+func (c *Catalog) Remove(id string) error { return c.remove(id, nil, nil) }
+
+// RemovePinned is Remove for a caller that holds the profile lock of the board
+// and has pinned its directory with Lock.Pin. It moves the directory only if it
+// is still the pinned one, at the start and again once moved (a directory moved
+// by mistake is put back), and keeps the pin until the removal is complete, so
+// that recovery and cleanup after a crash touch that directory and no other.
+//
+// survivors is called, under the catalog's lock and before anything changes,
+// with the other published boards, and must return nil only if one of them is
+// usable; its error refuses the removal.
+//
+// If the removal fails with ErrRemoving the caller must not use the board again.
+func (c *Catalog) RemovePinned(id string, pin Pin, survivors func(others []Board) error) error {
+	return c.remove(id, &pin, survivors)
+}
+
+// testHook, if set by a test, is called at points of a removal where storage can
+// be made to fail.
+var testHook func(stage string)
+
+func hook(stage string) {
+	if testHook != nil {
+		testHook(stage)
+	}
+}
+
+func (c *Catalog) remove(id string, pin *Pin, survivors func([]Board) error) error {
+	// Set once the root has been renamed, or if recording the failure of the
+	// removal failed: from then on the board's state is not known to the caller.
+	uncertain := false
+	err := c.tx(true, func(m *manifest) error {
 		e := find(m, id, stateReady)
 		if e == nil {
 			return fmt.Errorf("board %q: %w", id, ErrNotFound)
 		}
-		others := 0
-		for _, o := range m.Boards {
+		var others []Board
+		for _, o := range sorted(m) {
 			if o.State == stateReady && o.ID != id {
-				others++
+				others = append(others, c.board(o))
 			}
 		}
-		if others == 0 {
+		if len(others) == 0 {
 			return ErrLastBoard
 		}
-		if fi, err := os.Lstat(c.rootOf(e.Key)); err == nil && !fi.IsDir() {
+		if survivors != nil {
+			if err := survivors(others); err != nil {
+				return err
+			}
+		}
+		root := c.rootOf(e.Key)
+		if fi, err := os.Lstat(root); err == nil && !fi.IsDir() {
 			return fmt.Errorf("root of board %q is not a directory: %w", id, ErrUnsafe)
 		}
-		e.State = stateRemoving
+		if pin != nil && !pin.matches(root) {
+			return fmt.Errorf("the folder of board %q is not the one that was held: %w", id, ErrUnsafe)
+		}
+		last := m.LastActive
+		e.State, e.Pin = stateRemoving, pin
 		if m.LastActive == id {
 			m.LastActive = ""
 		}
 		// Saved in this state first, so a crash before the rename completes it.
 		if err := c.save(m); err != nil {
+			e.State, e.Pin, m.LastActive = stateReady, nil, last
 			return err
 		}
-		return c.detach(m, e)
+		hook("saved")
+		if err := c.detach(m, e); err != nil {
+			if errors.Is(err, errUnverified) {
+				// Moved, and not known to be the pinned directory any more:
+				// the file says "removing", which is what recovery completes.
+				uncertain = true
+				return err
+			}
+			// Nothing was moved, or what was moved is back: the board is as it
+			// was, not left half removed for the next operation to finish under a
+			// board that runs on.
+			if errors.Is(err, errPinMismatch) {
+				err = fmt.Errorf("the folder of board %q is not the one that was held: %w", id, errors.Join(ErrUnsafe, err))
+			}
+			e.State, e.Pin, m.LastActive = stateReady, nil, last
+			if saveErr := c.save(m); saveErr != nil {
+				// The file says "removing" while the board may run on.
+				uncertain = true
+				return errors.Join(err, saveErr)
+			}
+			return err
+		}
+		uncertain = true // moved: only the final save is left
+		hook("detached")
+		return nil
 	})
+	if err != nil && uncertain {
+		err = fmt.Errorf("%w: %w", ErrRemoving, err)
+	}
+	return err
 }
 
 // Detached lists the IDs of removed boards whose directories remain.
@@ -740,10 +826,14 @@ func (c *Catalog) CleanupDetached(id string) error {
 		if i < 0 {
 			return fmt.Errorf("detached board %q: %w", id, ErrNotFound)
 		}
-		if err := removeTree(filepath.Join(c.layout.Profiles, detachedPrefix+id)); err != nil {
+		if err := c.removeDetachedDir(id, m.DetachedDirs[id]); err != nil {
 			return err
 		}
 		m.Detached = slices.Delete(m.Detached, i, i+1)
+		delete(m.DetachedDirs, id)
+		if len(m.DetachedDirs) == 0 {
+			m.DetachedDirs = nil
+		}
 		return nil
 	})
 }
@@ -964,6 +1054,16 @@ func decode(data []byte) (*manifest, error) {
 			return nil, fmt.Errorf("bad detached id %q", id)
 		}
 	}
+	for id := range m.DetachedDirs {
+		if !slices.Contains(m.Detached, id) {
+			return nil, fmt.Errorf("identity of %q, which is not detached", id)
+		}
+	}
+	for _, e := range m.Boards {
+		if e.Pin != nil && e.State != stateRemoving {
+			return nil, fmt.Errorf("board %s is pinned but not being removed", e.ID)
+		}
+	}
 	for _, r := range m.Retired {
 		if !keyPattern.MatchString(r) {
 			return nil, fmt.Errorf("bad retired entry %q", r)
@@ -984,7 +1084,11 @@ func (c *Catalog) recover(m *manifest) error {
 		e := &m.Boards[i]
 		switch e.State {
 		case stateRemoving:
-			if err := c.detach(m, e); err != nil {
+			if err := c.detach(m, e); errors.Is(err, errPinMismatch) {
+				// What is there is not what the removal was asked for. Nothing is
+				// moved or deleted; the board is forgotten and the stranger left.
+				drop(m, e.ID)
+			} else if err != nil {
 				return err
 			}
 			i--
@@ -1053,6 +1157,9 @@ func (c *Catalog) detach(m *manifest, e *entry) error {
 	case !fi.IsDir():
 		return fmt.Errorf("root of board %s is not a directory: %w", e.ID, ErrUnsafe)
 	default:
+		if e.Pin != nil && !e.Pin.matches(root) {
+			return fmt.Errorf("%q: %w", root, errPinMismatch)
+		}
 		if _, err := os.Lstat(det); err == nil {
 			return fmt.Errorf("%q already exists: %w", det, ErrCorrupt)
 		}
@@ -1061,19 +1168,77 @@ func (c *Catalog) detach(m *manifest, e *entry) error {
 		}
 		syncDir(c.layout.Profiles)
 		moved = true
+		hook("moved")
+		if e.Pin != nil {
+			dfi, derr := os.Lstat(det)
+			if derr != nil {
+				return fmt.Errorf("%q: %w: %w", det, errUnverified, derr)
+			}
+			if !dfi.IsDir() || !e.Pin.matches(det) {
+				// Something else took the place of root between the check and the
+				// rename. Put it back, if its place is still free.
+				err := fmt.Errorf("%q: %w", root, errPinMismatch)
+				if _, serr := os.Lstat(root); errors.Is(serr, fs.ErrNotExist) {
+					if rerr := os.Rename(det, root); rerr != nil {
+						err = errors.Join(err, rerr)
+					}
+					syncDir(c.layout.Profiles)
+				}
+				return err
+			}
+			hook("renamed")
+		}
 	}
 	id := e.ID
+	var dir FileID
+	if e.Pin != nil {
+		// The directory that was pinned, whatever is at det now: cleanup removes
+		// that one, or nothing.
+		if !moved {
+			switch fi, derr := os.Lstat(det); {
+			case errors.Is(derr, fs.ErrNotExist):
+			case derr != nil:
+				return derr
+			case !fi.IsDir() || !e.Pin.matches(det):
+				return fmt.Errorf("%q: %w", det, errPinMismatch)
+			default:
+				dir = e.Pin.Dir
+			}
+		} else {
+			dir = e.Pin.Dir
+		}
+	} else if moved || slices.Contains(m.Detached, id) {
+		fi, derr := os.Lstat(det)
+		switch {
+		case errors.Is(derr, fs.ErrNotExist):
+			if moved {
+				return fmt.Errorf("the detached directory %q vanished: %w", det, ErrCorrupt)
+			}
+		case derr != nil:
+			return derr
+		case !fi.IsDir():
+			return fmt.Errorf("%q: %w", det, errPinMismatch)
+		default:
+			dir, _ = idOf(fi)
+		}
+	} else if fi, derr := os.Lstat(det); derr == nil && fi.IsDir() {
+		// A previous run renamed it but crashed before recording it.
+		dir, _ = idOf(fi)
+	}
 	if m.LastActive == id {
 		m.LastActive = ""
 	}
 	drop(m, id)
-	if moved || slices.Contains(m.Detached, id) {
+	if dir != (FileID{}) {
 		if !slices.Contains(m.Detached, id) {
 			m.Detached = append(m.Detached, id)
 		}
-	} else if _, err := os.Lstat(det); err == nil {
-		// A previous run renamed it but crashed before recording it.
-		m.Detached = append(m.Detached, id)
+		if _, known := m.DetachedDirs[id]; !known {
+			if m.DetachedDirs == nil {
+				m.DetachedDirs = map[string]FileID{}
+			}
+			m.DetachedDirs[id] = dir
+		}
 	}
 	return nil
 }
@@ -1214,21 +1379,6 @@ func requireDir(path string) error {
 		return fmt.Errorf("%q is a symbolic link or not a directory: %w", path, ErrUnsafe)
 	}
 	return nil
-}
-
-// removeTree deletes a directory that is not a symbolic link, if it exists.
-func removeTree(path string) error {
-	fi, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%q is not a directory: %w", path, ErrUnsafe)
-	}
-	return os.RemoveAll(path)
 }
 
 func (c *Catalog) flock() (func(), error) {

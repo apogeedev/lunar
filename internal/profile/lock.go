@@ -26,6 +26,7 @@ type Lock struct {
 	// Not an os.File, which the garbage collector would close.
 	fd        int
 	exclusive bool
+	dir       FileID // the directory the lock file was found in when it was taken; zero if unknown
 	closed    atomic.Bool
 	close     func() error
 }
@@ -45,6 +46,99 @@ func (l *Lock) Identity() (dev, ino uint64, exclusive bool, err error) {
 		return 0, 0, false, errors.New("the profile lock is closed")
 	}
 	return uint64(st.Dev), uint64(st.Ino), l.exclusive, nil
+}
+
+// FileID names a file or directory by its device and inode.
+type FileID struct {
+	Dev uint64 `json:"dev"`
+	Ino uint64 `json:"ino"`
+}
+
+func idOf(fi os.FileInfo) (FileID, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return FileID{}, false
+	}
+	return FileID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}, true
+}
+
+// Pin is the identity of a data root that is held: its directory, and the lock
+// file in it that the holder has open.
+type Pin struct {
+	Dir  FileID `json:"dir"`
+	Lock FileID `json:"lock"`
+}
+
+// Pin identifies the directory at root as the one this lock is on. It fails,
+// with ErrUnsafe, if root is a link or not a directory, or if the lock file in
+// it is not the file the lock is held on, as when the directory was replaced
+// or moved after the lock was taken. The lock must be held exclusively.
+func (l *Lock) Pin(root string) (Pin, error) {
+	dev, ino, excl, err := l.Identity()
+	if err != nil || !excl {
+		return Pin{}, fmt.Errorf("the data root is not exclusively held: %w", ErrUnsafe)
+	}
+	held := FileID{Dev: dev, Ino: ino}
+	if err := l.checkDir(root); err != nil {
+		return Pin{}, err
+	}
+	var p Pin
+	for range 2 {
+		fi, err := os.Lstat(root)
+		if err != nil {
+			return Pin{}, err
+		}
+		dir, ok := idOf(fi)
+		if !ok || !fi.IsDir() {
+			return Pin{}, fmt.Errorf("%q is not a directory: %w", root, ErrUnsafe)
+		}
+		lock, err := os.Lstat(filepath.Join(root, LockName))
+		if err != nil {
+			return Pin{}, err
+		}
+		lid, ok := idOf(lock)
+		if !ok || !lock.Mode().IsRegular() || lid != held {
+			return Pin{}, fmt.Errorf("%q is not the directory this lock is on: %w", root, ErrUnsafe)
+		}
+		if p.Dir != (FileID{}) && p.Dir != dir {
+			return Pin{}, fmt.Errorf("%q changed while it was identified: %w", root, ErrUnsafe)
+		}
+		p = Pin{Dir: dir, Lock: lid}
+	}
+	return p, nil
+}
+
+func (l *Lock) checkDir(root string) error {
+	if l.dir == (FileID{}) {
+		return nil
+	}
+	fi, err := os.Lstat(root)
+	if err != nil {
+		return err
+	}
+	if id, ok := idOf(fi); !ok || !fi.IsDir() || id != l.dir {
+		// Another directory, even one holding a link to the lock file.
+		return fmt.Errorf("%q is not the directory the lock was taken in: %w", root, ErrUnsafe)
+	}
+	return nil
+}
+
+// matches says whether dir is the directory of the pin: not a link, and holding
+// the lock file of the pin.
+func (p Pin) matches(dir string) bool {
+	fi, err := os.Lstat(dir)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	if id, ok := idOf(fi); !ok || id != p.Dir {
+		return false
+	}
+	lock, err := os.Lstat(filepath.Join(dir, LockName))
+	if err != nil || !lock.Mode().IsRegular() {
+		return false
+	}
+	id, ok := idOf(lock)
+	return ok && id == p.Lock
 }
 
 // AcquireDesktop takes root for the app alone, or fails at once with ErrInUse
@@ -87,6 +181,7 @@ func acquire(root string, how int, check func(string) error) (*Lock, error) {
 	// The lock is on the file itself, so every alias of root leads to the same
 	// one. The file must not be a link, which could lead out of root.
 	var fd int
+	before, _ := os.Stat(root)
 	err := retry(func() (err error) {
 		fd, err = syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0o600)
 		return err
@@ -107,6 +202,21 @@ func acquire(root string, how int, check func(string) error) (*Lock, error) {
 		return nil, fmt.Errorf("lock data root: %w", &os.PathError{Op: "lock", Path: path, Err: err})
 	}
 	l := &Lock{fd: fd, exclusive: how == syscall.LOCK_EX}
+	// The directory the lock file is in, found while the lock is held: the lock
+	// is on this file, and it was reached through root before and after.
+	if after, err := os.Stat(root); err == nil && before != nil {
+		bid, ok1 := idOf(before)
+		aid, ok2 := idOf(after)
+		lf, lerr := os.Lstat(path)
+		var held FileID
+		ok3 := lerr == nil && lf.Mode().IsRegular()
+		if ok3 {
+			held, ok3 = idOf(lf)
+		}
+		if ok1 && ok2 && ok3 && bid == aid && held == (FileID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}) {
+			l.dir = aid
+		}
+	}
 	l.close = sync.OnceValue(func() error {
 		l.closed.Store(true)
 		// Unlocked explicitly, as closing would leave the lock to any copy of

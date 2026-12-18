@@ -251,3 +251,41 @@ go version -m bin/Lunar.app/Contents/MacOS/Lunar        # tags, commit, modules
 - The identifier is permanent. macOS files permissions, notification settings and
   WebKit's storage under it, so changing it loses them. The board, unsent text and
   remembered choices are in the data root and are not affected.
+
+## Deleting a board
+
+`POST /api/desktop/profiles/commands/delete` (Mac app only; contract and error
+codes in `cmd/lunar/profile_delete.go`). Two steps, both naming the board by
+ID and the name the page shows, never a path (unknown fields are refused):
+
+1. `{"id","name"}` returns `{"confirm": token, "expires_in": 60}` if the board
+   could be deleted now. The token is single use and bound to the ID, name and
+   page binding.
+2. `{"id","name","confirm"}` deletes. A board is deleted only if it is not the
+   one shown or selected, another ready board remains, it runs, nothing holds
+   it (export), and it has no live agent (idle, working, waiting, starting or
+   disconnected all count; none is ever stopped). The deletion takes the
+   coordinator's operation lock (so it excludes switch, create, open),
+   quiesces the board, counts again after its background work is halted and its
+   lock is held, stops only that board, and has the catalog rename its folder
+   out of the way before anything is deleted. The directory moved is the one
+   the board's lock is held on (`Lock.Pin`: directory and lock file by device
+   and inode), checked before and after the rename and kept in the catalog
+   with the detached directory, so recovery and cleanup after a crash, or a
+   directory swapped in meanwhile, touch no other (`409 profile_unavailable`;
+   the board then stays down, never reopened on the stranger). The catalog
+   also asks, in the same transaction, that another board still runs
+   (`409 last_board`). Cleanup walks the tree with directory handles and
+   unlinkat, never following a link or leaving the device. A storage failure
+   before anything moved reopens the board unchanged (`500 delete_failed`); one
+   after (`profile.ErrRemoving`) leaves it down until the catalog's next
+   operation finishes the removal. Files that could not be deleted are
+   reported as `"cleanup":"incomplete"` and removed at the next start.
+
+Default is deleted like any board and is not recreated. A reused name gets a
+new ID. The host is told through `coordinatorOptions.OnRemoved`, after the
+operation lock is released; the Mac app withdraws the board's notifications.
+Notifications carry `<board id>:<card>` as their card, and a click on one whose
+board is not the one shown (deleted, or switched away from) opens nothing. QA:
+drive it with the page's binding and session headers like the other profile
+commands.

@@ -196,6 +196,21 @@ func (a *application) Cancel() {
 	}
 }
 
+// Halt ends the background work, the launches among it, and waits for what it
+// had started, leaving the stores open to read. Stop still follows. A host that
+// wants to know the runs cannot change before it removes the board calls it.
+func (a *application) Halt() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopped || a.cancel == nil {
+		return
+	}
+	a.cancel()
+	a.background.Wait()
+	a.control.Wait()
+	a.summarizer.Wait()
+}
+
 // Stop ends the background work, notifications included, and then closes the picker, onboarding, titles,
 // desktop state, runs and board, in that order. Agents go on in tmux. Call it after the host
 // stops taking requests. Any later or concurrent call waits for the first and

@@ -76,6 +76,14 @@ func (n notifier) Deliver(ctx context.Context, notice notify.Notice) error {
 	return err
 }
 
+// WithdrawNotifications removes from the system the notifications whose card
+// begins with prefix, and makes a later click on one that is gone do nothing.
+func (h *Host) WithdrawNotifications(prefix string) {
+	cs := C.CString(prefix)
+	defer C.free(unsafe.Pointer(cs))
+	C.lunarWithdrawNotifications(cs)
+}
+
 func (n notifier) Foreground(ctx context.Context) bool {
 	ch := make(chan bool, 1)
 	C.lunarAskForeground(C.uintptr_t(cgo.NewHandle(ch)))

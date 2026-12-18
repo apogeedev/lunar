@@ -75,13 +75,21 @@ func runDesktop() error {
 				// Each board has its own adapter. Until notifications say which
 				// board they are about, only the one in view notifies, as before.
 				Notifier: inViewNotifier{host.Notifier(), boards, b.ID}}}
-	})})
+	}), OnRemoved: func(b profile.Board) {
+		// What the board told the system is no longer anything: withdraw it, and
+		// a click on one that is still shown finds no board to open it in.
+		host.WithdrawNotifications(scopeCard(b.ID, ""))
+	}})
 	if err := boards.Start(ctx); err != nil {
 		return err
 	}
 	if err := registerImport(boards, catalog, layout, picker); err != nil {
 		return err
 	}
+	if err := registerDelete(boards); err != nil {
+		return err
+	}
+	boards.CleanupDetached()
 	host.OnNotificationClick(boards.NotificationTarget)
 	return host.Run(desktop.Services{
 		Handler: boards,
@@ -102,6 +110,10 @@ func (n inViewNotifier) Deliver(ctx context.Context, notice notify.Notice) error
 	if n.boards.Active() != n.id {
 		return nil
 	}
+	// The card carries the board, so that a click on this notification, even
+	// after a switch or the board's deletion, is not read in another board that
+	// has a card of the same ID.
+	notice.CardID = scopeCard(n.id, notice.CardID)
 	return n.Notifier.Deliver(ctx, notice)
 }
 

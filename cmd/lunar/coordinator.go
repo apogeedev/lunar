@@ -58,6 +58,13 @@ type boardService struct {
 	Target func(ctx context.Context, card, run string) (string, string, bool)
 	// Lock is the board's profile lock. The coordinator closes it after Stop.
 	Lock *profile.Lock
+	// Halt ends the background work that can start agents and waits for it,
+	// leaving the stores readable. Nil if there is none to end.
+	Halt func()
+	// Live counts the agents that hold a card: every run that has not ended,
+	// whatever it is doing, including those whose state is unknown. A board that
+	// cannot say has no Live, and is never removed.
+	Live func(ctx context.Context) (int, error)
 
 	app *application // of appFactory, for the tests of this package
 }
@@ -73,6 +80,9 @@ var (
 	ErrNotRunning = errors.New("the board is not running")
 	// ErrQuiesced means the board is in maintenance.
 	ErrQuiesced = errors.New("the board is in maintenance")
+	// errKeepClosed marks a failure after which the board must not be opened
+	// again where it was: its folder is not what its lock was taken on.
+	errKeepClosed = errors.New("the folder of the board is not the one that was held")
 	// ErrClosing means the app is quitting.
 	ErrClosing = errors.New("the app is quitting")
 	// ErrStaleProfile means a page or a caller refers to a board that is not the
@@ -114,6 +124,12 @@ type coordinatorOptions struct {
 	BusyRetry time.Duration
 	// Grace is how long Stop waits for requests, 2 seconds by default.
 	Grace time.Duration
+	// OnRemoved is told, after a board has left the catalog and stopped, which
+	// one it was, so that the host drops what it keeps for it. Called without
+	// any coordinator lock held.
+	OnRemoved func(profile.Board)
+	// ConfirmTTL is how long a deletion confirmation lasts, 60 seconds by default.
+	ConfirmTTL time.Duration
 }
 
 type coordinator struct {
@@ -123,6 +139,9 @@ type coordinator struct {
 	parallel  int
 	busyRetry time.Duration
 	grace     time.Duration
+	onRemoved func(profile.Board)
+	confirmTL time.Duration
+	now       func() time.Time
 
 	// opMu serializes Add, Open, Retry, Select and the opening of Start.
 	opMu sync.Mutex
@@ -135,6 +154,7 @@ type coordinator struct {
 	gen     uint64   // activation generation: counts the changes of the board shown
 	secret  [32]byte // signs the bindings of pages
 	cmds    map[string]ProfileCommand
+	confirm map[string]confirmation // pending deletion confirmations, by token
 	closing bool
 	ops     sync.WaitGroup // maintenance in progress
 
@@ -149,7 +169,11 @@ type coordinator struct {
 
 func newCoordinator(opts coordinatorOptions) *coordinator {
 	c := &coordinator{cat: opts.Catalog, factory: opts.Factory, log: opts.Log, parallel: opts.Parallel,
-		busyRetry: opts.BusyRetry, grace: opts.Grace, slots: map[string]*slot{}, stopped: make(chan struct{})}
+		busyRetry: opts.BusyRetry, grace: opts.Grace, slots: map[string]*slot{}, stopped: make(chan struct{}),
+		onRemoved: opts.OnRemoved, confirmTL: opts.ConfirmTTL, now: time.Now}
+	if c.confirmTL <= 0 {
+		c.confirmTL = time.Minute
+	}
 	if c.log == nil {
 		c.log = os.Stderr
 	}
@@ -643,6 +667,14 @@ func (m *Maintenance) Resume() {
 // fn fails the board is opened again and fn's error returned. Retire fails with
 // ErrClosing if the app is quitting, and the board stays as it is.
 func (m *Maintenance) Retire(ctx context.Context, fn func(root string) error) error {
+	return m.RetireChecked(ctx, nil, fn)
+}
+
+// RetireChecked is Retire, which first ends the board's background work, so
+// that nothing can start an agent, and calls verify, with the board still
+// readable and its lock held. If verify fails the board is opened again, fn is
+// not called, and verify's error is returned.
+func (m *Maintenance) RetireChecked(ctx context.Context, verify func(ctx context.Context, svc *boardService) error, fn func(root string) error) error {
 	c, s := m.c, m.s
 	var err error
 	ran := false
@@ -664,10 +696,36 @@ func (m *Maintenance) Retire(ctx context.Context, fn func(root string) error) er
 		c.mu.Unlock()
 
 		svc.Cancel()
+		if verify != nil {
+			if svc.Halt != nil {
+				svc.Halt()
+			}
+			err = verify(ctx, svc)
+		}
 		if stopErr := svc.Stop(); stopErr != nil {
 			fmt.Fprintf(c.log, "lunar: stop board %q: %v\n", s.board.Name, stopErr)
+			// A board whose stores did not close cleanly is not detached: its
+			// files stay as they are, and it is opened again below.
+			if err == nil {
+				err = fmt.Errorf("stop board %q: %w", s.board.Name, stopErr)
+			}
 		}
-		if err = fn(s.board.Root); err != nil {
+		if err == nil {
+			err = fn(s.board.Root)
+		}
+		if err != nil && (errors.Is(err, errKeepClosed) || errors.Is(err, profile.ErrRemoving)) {
+			// What is at the board's folder may not be the board, or the catalog
+			// may have moved it: opening it again could build a board there under
+			// a lock that belongs to something else. It stays down, with its lock
+			// released, until the catalog says what it is.
+			c.mu.Lock()
+			s.retire, s.quiesced = false, false
+			s.state, s.err, s.svc = stateFailed, err, nil
+			c.mu.Unlock()
+			err = errors.Join(err, svc.Lock.Close())
+			return
+		}
+		if err != nil {
 			// Still ours, since the lock is held: open it again.
 			again, openErr := c.factory(ctx, s.board, svc.Lock)
 			c.mu.Lock()
@@ -702,11 +760,35 @@ func (m *Maintenance) Retire(ctx context.Context, fn func(root string) error) er
 	return err
 }
 
+// scopeCard is the card of a notification that is about a board: the board's ID
+// and the card, so that a click can tell the board it came from.
+func scopeCard(board, card string) string { return board + ":" + card }
+
+// unscopeCard splits a scoped card. A card with no board comes from nowhere in
+// the app, and is the card of whatever board is shown.
+func unscopeCard(card string) (board, rest string) {
+	if i := strings.IndexByte(card, ':'); i == 32 {
+		return card[:i], card[i+1:]
+	}
+	return "", card
+}
+
 // NotificationTarget is what a click on a notification opens, in the board the
-// window shows.
+// window shows. A notification of another board, such as one that was deleted
+// and whose card IDs a board now shown also has, opens nothing.
 func (c *coordinator) NotificationTarget(ctx context.Context, card, run string) (string, string, bool) {
+	from, card := unscopeCard(card)
+	if from == "" {
+		// Sent by a build that did not name the board: there is no telling
+		// which board's card it is, so a click opens nothing.
+		return "", "", false
+	}
 	c.mu.Lock()
 	s := c.currentLocked()
+	if s == nil || s.board.ID != from {
+		c.mu.Unlock()
+		return "", "", false
+	}
 	var l *Lease
 	if s != nil {
 		l, _ = c.leaseLocked(s)

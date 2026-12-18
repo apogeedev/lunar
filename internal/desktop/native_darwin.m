@@ -280,6 +280,41 @@ void lunarDeliverNotification(const char *identifier, const char *title, const c
 	}
 }
 
+// lunarWithdrawNotifications removes the notifications, delivered or still
+// pending, whose card begins with prefix: those of one board.
+void lunarWithdrawNotifications(const char *prefix) {
+	@autoreleasepool {
+		if (!NSBundle.mainBundle.bundleIdentifier) {
+			return;
+		}
+		NSString *want = [NSString stringWithUTF8String:prefix];
+		if (want.length == 0) {
+			return;
+		}
+		UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+		[center getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *list) {
+			NSMutableArray *ids = [NSMutableArray array];
+			for (UNNotification *n in list) {
+				NSString *card = n.request.content.userInfo[@"card"];
+				if ([card isKindOfClass:[NSString class]] && [card hasPrefix:want]) {
+					[ids addObject:n.request.identifier];
+				}
+			}
+			[center removeDeliveredNotificationsWithIdentifiers:ids];
+		}];
+		[center getPendingNotificationRequestsWithCompletionHandler:^(NSArray<UNNotificationRequest *> *list) {
+			NSMutableArray *ids = [NSMutableArray array];
+			for (UNNotificationRequest *r in list) {
+				NSString *card = r.content.userInfo[@"card"];
+				if ([card isKindOfClass:[NSString class]] && [card hasPrefix:want]) {
+					[ids addObject:r.identifier];
+				}
+			}
+			[center removePendingNotificationRequestsWithIdentifiers:ids];
+		}];
+	}
+}
+
 void lunarAskForeground(uintptr_t handle) {
 	onMainLoop(^{
 		BOOL front = NO;

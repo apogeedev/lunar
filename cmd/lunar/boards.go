@@ -29,6 +29,10 @@ func appFactory(options func(profile.Board) applicationOptions) serviceFactory {
 			return nil, err
 		}
 		return &boardService{Handler: app.Handler, Start: app.Start, Cancel: app.Cancel, Stop: app.Stop,
-			Target: app.NotificationTarget, Lock: lock, app: app}, nil
+			Target: app.NotificationTarget, Lock: lock, app: app, Halt: app.Halt,
+			Live: func(ctx context.Context) (int, error) {
+				live, err := app.Runs.Live(ctx)
+				return len(live), err
+			}}, nil
 	}
 }
