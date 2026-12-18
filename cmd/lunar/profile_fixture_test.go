@@ -19,13 +19,14 @@ func TestFixtureProfileFailsClosed(t *testing.T) {
 	}
 	for _, dir := range []string{"", "relative", real, "/usr", filepath.Join(home, "missing")} {
 		t.Setenv(desktopRootEnv, dir)
-		if _, root, err := desktopProfile(); err == nil || root != "" {
-			t.Errorf("%s=%q: root %q, %v", desktopRootEnv, dir, root, err)
+		if _, layout, err := desktopProfile(); err == nil || layout.Legacy != "" {
+			t.Errorf("%s=%q: layout %+v, %v", desktopRootEnv, dir, layout, err)
 		}
 	}
 	dir := t.TempDir()
 	t.Setenv(desktopRootEnv, dir)
-	if _, root, err := desktopProfile(); err != nil || root != dir {
-		t.Errorf("root %q, %v, want %q", root, err, dir)
+	_, layout, err := desktopProfile()
+	if err != nil || layout.Legacy != dir || layout.Dir != dir+".catalog" {
+		t.Errorf("layout %+v, %v, want the board at %q", layout, err, dir)
 	}
 }

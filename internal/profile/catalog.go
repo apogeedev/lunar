@@ -141,6 +141,32 @@ type Layout struct {
 	Profiles string
 	// Legacy is the root of the board that existed before the catalog.
 	Legacy string
+	// outside is set by FixtureLayout only: Legacy is then a directory of its
+	// own, not profiles/default.
+	outside bool
+}
+
+// FixtureLayout is the layout of a fixture build whose board must stay at root,
+// as its QA harness expects. root is checked as DisposableRoot does and becomes
+// the board named Default. The catalog and every later board live in a private
+// sibling directory, root + ".catalog", so that they are neither inside the
+// board, which can be deleted, nor in the page's storage under it. The sibling
+// is as disposable as root, inside the same temporary directory.
+func FixtureLayout(root string) (Layout, error) {
+	root, err := DisposableRoot(root)
+	if err != nil {
+		return Layout{}, err
+	}
+	dir := root + ".catalog"
+	return Layout{Dir: dir, Profiles: filepath.Join(dir, "profiles"), Legacy: root, outside: true}, nil
+}
+
+// rootOf is the directory of the board with the root key.
+func (c *Catalog) rootOf(key string) string {
+	if key == legacyKey {
+		return c.layout.Legacy
+	}
+	return filepath.Join(c.layout.Profiles, key)
 }
 
 // DefaultLayout is the layout of the current user's app of variant v. It fails
@@ -410,7 +436,7 @@ func (r *Reservation) Publish() (Board, error) {
 		if e == nil {
 			return fmt.Errorf("board %q: %w", r.id, ErrNotReserved)
 		}
-		final := filepath.Join(r.c.layout.Profiles, e.Key)
+		final := r.c.rootOf(e.Key)
 		if r.renamed {
 			// A previous Publish moved the directory but could not record it:
 			// finish by recording it, once the final root is confirmed ours.
@@ -475,7 +501,7 @@ func (r *Reservation) Abort() error {
 		if r.renamed {
 			// Publish moved the board but could not record it. It was never
 			// published, so the reservation owner discards it too.
-			if err := r.discard(filepath.Join(r.c.layout.Profiles, e.Key)); err != nil {
+			if err := r.discard(r.c.rootOf(e.Key)); err != nil {
 				return err
 			}
 		} else if err := r.discard(r.dir); err != nil {
@@ -543,7 +569,7 @@ func (c *Catalog) Remove(id string) error {
 		if others == 0 {
 			return ErrLastBoard
 		}
-		if fi, err := os.Lstat(filepath.Join(c.layout.Profiles, e.Key)); err == nil && !fi.IsDir() {
+		if fi, err := os.Lstat(c.rootOf(e.Key)); err == nil && !fi.IsDir() {
 			return fmt.Errorf("root of board %q is not a directory: %w", id, ErrUnsafe)
 		}
 		e.State = stateRemoving
@@ -833,7 +859,7 @@ func (c *Catalog) recover(m *manifest) error {
 				continue
 			}
 			staging := filepath.Join(c.layout.Profiles, stagingPrefix+id)
-			final := filepath.Join(c.layout.Profiles, key)
+			final := c.rootOf(key)
 			_, serr := os.Lstat(staging)
 			_, ferr := os.Lstat(final)
 			switch {
@@ -859,7 +885,7 @@ func (c *Catalog) recover(m *manifest) error {
 // detach renames the root of e, which is being removed, and drops it. It saves
 // m, which must hold e as removing.
 func (c *Catalog) detach(m *manifest, e *entry) error {
-	root := filepath.Join(c.layout.Profiles, e.Key)
+	root := c.rootOf(e.Key)
 	det := filepath.Join(c.layout.Profiles, detachedPrefix+e.ID)
 	fi, err := os.Lstat(root)
 	moved := false
@@ -961,7 +987,7 @@ func newID(m *manifest) (string, error) {
 }
 
 func (c *Catalog) board(e entry) Board {
-	root := filepath.Join(c.layout.Profiles, e.Key)
+	root := c.rootOf(e.Key)
 	st := StatusReady
 	if fi, err := os.Lstat(root); err != nil {
 		st = StatusMissing
@@ -979,8 +1005,8 @@ func (c *Catalog) board(e entry) Board {
 func (c *Catalog) check() error {
 	l := c.layout
 	if validate(l.Dir) != nil || validate(l.Profiles) != nil || validate(l.Legacy) != nil ||
-		filepath.Dir(l.Legacy) != l.Profiles || filepath.Dir(l.Profiles) != l.Dir ||
-		filepath.Base(l.Legacy) != legacyKey {
+		(filepath.Dir(l.Legacy) != l.Profiles && !l.outside) || filepath.Dir(l.Profiles) != l.Dir ||
+		(filepath.Base(l.Legacy) != legacyKey && !l.outside) {
 		return fmt.Errorf("layout %+v: %w", l, ErrInvalid)
 	}
 	for _, d := range []string{l.Dir, l.Profiles} {

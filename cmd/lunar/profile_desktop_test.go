@@ -22,8 +22,8 @@ func TestDesktopProfileIgnoresArgumentsAndEnvironment(t *testing.T) {
 	t.Cleanup(func() { os.Args = args })
 	os.Args = []string{"lunar", "-data", t.TempDir()}
 	t.Chdir(t.TempDir())
-	name, root, err := desktopProfile()
-	if want := filepath.Join(base, name, "profiles", "default"); err != nil || root != want {
-		t.Errorf("root %q, %v, want %q", root, err, want)
+	name, layout, err := desktopProfile()
+	if want := filepath.Join(base, name, "profiles", "default"); err != nil || layout.Legacy != want || layout.Dir != filepath.Join(base, name) {
+		t.Errorf("layout %+v, %v, want root %q", layout, err, want)
 	}
 }

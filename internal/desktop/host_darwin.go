@@ -12,7 +12,6 @@ import "C"
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -34,7 +33,10 @@ import (
 type Options struct {
 	Name        string // in the menu bar and the window title
 	Description string // in the About panel
-	Root        string // the data root, of which one app at a time shows the board
+	// Instance names the installation: one app per value runs at a time, and a
+	// second launch shows the first one's window. It must not depend on which
+	// board is selected, so use the application directory of the catalog.
+	Instance string
 	// OpenURL hands a web or mail address to the system's app for it. It gets
 	// only those that have passed the checks of links.go.
 	OpenURL func(ctx context.Context, address string) error
@@ -43,7 +45,7 @@ type Options struct {
 // Host is the app and its one window. Create it first, so that services can be
 // built on it, then open the services and pass them to Run:
 //
-//	host, err := desktop.New(desktop.Options{Name: "Lunar", Root: root})
+//	host, err := desktop.New(desktop.Options{Name: "Lunar", Instance: dir})
 //	// open the services, which may use host.App and host.Window
 //	err = host.Run(desktop.Services{Handler: handler, Stop: stop})
 //
@@ -79,7 +81,7 @@ type Services struct {
 }
 
 // New prepares the app and its window without showing anything. If an app
-// already runs on the same root, New makes that one show its window and exits
+// already runs for the same Instance, New makes that one show its window and exits
 // the process, so call it before opening or locking anything.
 func New(opts Options) (*Host, error) {
 	// Builds without the "production" tag would load the page from there.
@@ -107,9 +109,9 @@ func New(opts Options) (*Host, error) {
 			// In place of what Wails serves, not only of its assets.
 			Middleware: func(http.Handler) http.Handler { return h.gate },
 		},
-		// Named after the root, so every kind of build and every fixture has its own.
+		// Named after the installation, so every kind of build and every fixture has its own.
 		SingleInstance: &application.SingleInstanceOptions{
-			UniqueID:               fmt.Sprintf("lunar-%x", sha256.Sum256([]byte(opts.Root)))[:30],
+			UniqueID:               InstanceID(opts.Instance),
 			OnSecondInstanceLaunch: func(application.SecondInstanceData) { h.Activate() },
 		},
 		// Its handler quits from the main dispatch queue, which would then stand

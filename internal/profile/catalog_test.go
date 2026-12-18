@@ -1061,3 +1061,46 @@ func TestInterruptedRemovalOfActiveBoardRecovers(t *testing.T) {
 		}
 	}
 }
+
+func TestFixtureLayoutKeepsTheBoardAtItsRootAndTheCatalogBeside(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "data")
+	must(t, os.Mkdir(root, 0o700))
+	write(t, filepath.Join(root, "runs", "marker"), "kept")
+	l, err := FixtureLayout(root)
+	must(t, err)
+	if l.Legacy != root || l.Dir != root+".catalog" || strings.HasPrefix(l.Dir, root+string(filepath.Separator)) {
+		t.Fatalf("layout %+v", l)
+	}
+	c := open(t, l)
+	def, err := c.Active()
+	must(t, err)
+	if def.Root != root || def.Name != "Default" {
+		t.Fatalf("default %+v", def)
+	}
+	other, err := c.Create("Other", nil)
+	must(t, err)
+	if filepath.Dir(other.Root) != l.Profiles {
+		t.Fatalf("other %+v", other)
+	}
+	if _, err := os.Stat(filepath.Join(root, "catalog.json")); err == nil {
+		t.Fatal("the catalog is inside the board")
+	}
+	// Deleting the board takes its root away and nothing else.
+	must(t, c.Remove(def.ID))
+	if _, err := os.Stat(root); err == nil {
+		t.Fatal("the removed board is still at its root")
+	}
+	if _, err := os.Stat(filepath.Join(l.Profiles, detachedPrefix+def.ID, "runs", "marker")); err != nil {
+		t.Fatal(err)
+	}
+	c2 := open(t, l)
+	if got := names(t, c2); len(got) != 1 || got[0] != "Other" {
+		t.Fatalf("after restart %v", got)
+	}
+	if _, err := os.Stat(root); err == nil {
+		t.Fatal("Default was recreated")
+	}
+	if _, err := FixtureLayout("/usr"); err == nil {
+		t.Fatal("a root outside the temporary directory was accepted")
+	}
+}

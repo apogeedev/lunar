@@ -255,8 +255,22 @@ func every(ctx context.Context, interval time.Duration, name string, fn func(con
 // no-turn model probe for signed-in runtimes that support it.
 func appDetect(opts runtimes.Options) func(context.Context) runtimes.Snapshot {
 	opts.ProbeModels = true
-	return func(ctx context.Context) runtimes.Snapshot { return runtimes.Detect(ctx, opts) }
+	return func(ctx context.Context) runtimes.Snapshot {
+		// The runtimes and their sign-ins belong to the person, not to a board:
+		// however many boards the app supervises, only a few probes run at once.
+		select {
+		case probeSlots <- struct{}{}:
+			defer func() { <-probeSlots }()
+		case <-ctx.Done():
+		}
+		return runtimes.Detect(ctx, opts)
+	}
 }
+
+// probeSlots bounds the runtime probes of all boards of the process, which each
+// start the CLIs of the runtimes. A request that waits for one is cancelled with
+// its context.
+var probeSlots = make(chan struct{}, 2)
 
 // noticeCodex wraps detect to call changed whenever Codex is found in another
 // state than the last time, as after signing in or an update.

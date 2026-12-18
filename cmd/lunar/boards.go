@@ -1,0 +1,34 @@
+package main
+
+import (
+	"context"
+
+	"github.com/apogeedev/lunar/internal/profile"
+)
+
+// appFactory is the serviceFactory of the Mac app: for each board, its profile
+// lock and an application opened on its root with the options options returns
+// for it. options is where a host attaches what belongs to one board, such as
+// its notification adapter (applicationOptions.Mac.Notifier); it must not return
+// the same mutable value for two boards. Boards share only what the host puts
+// in the options of all of them, such as the folder chooser.
+func appFactory(options func(profile.Board) applicationOptions) serviceFactory {
+	return func(ctx context.Context, b profile.Board, held *profile.Lock) (*boardService, error) {
+		lock := held
+		if lock == nil {
+			var err error
+			if lock, err = profile.AcquireDesktop(b.Root); err != nil {
+				return nil, err
+			}
+		}
+		app, err := openApplication(ctx, b.Root, options(b))
+		if err != nil {
+			if held == nil {
+				lock.Close()
+			}
+			return nil, err
+		}
+		return &boardService{Handler: app.Handler, Start: app.Start, Cancel: app.Cancel, Stop: app.Stop,
+			Target: app.NotificationTarget, Lock: lock, app: app}, nil
+	}
+}

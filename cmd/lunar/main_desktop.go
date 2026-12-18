@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"embed"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -14,6 +13,7 @@ import (
 	"github.com/apogeedev/lunar/internal/desktopenv"
 	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/folderpick"
+	"github.com/apogeedev/lunar/internal/notify"
 	"github.com/apogeedev/lunar/internal/profile"
 )
 
@@ -41,43 +41,65 @@ func runDesktop() error {
 	if ignored > 0 {
 		fmt.Fprintf(os.Stderr, "lunar: ignored %d entries of %s that are not absolute paths\n", ignored, desktopenv.OverrideVar)
 	}
-	name, root, err := desktopProfile()
+	name, layout, err := desktopProfile()
 	if err != nil {
 		return err
 	}
 	// Files and web addresses both go to the open of macOS, never to one on PATH,
 	// which could be any program and would be handed private sign-in links.
 	system := fileopen.NewSystem()
-	// Does not return if the app already runs on root, which then shows its window.
-	host, err := desktop.New(desktop.Options{Name: name, Description: "Version " + Version + " (" + buildCommit() + ")", Root: root,
+	// Does not return if the app already runs on this installation, which then
+	// shows its window. The key is the catalog's directory: it does not depend on
+	// the board selected, or on any board.
+	host, err := desktop.New(desktop.Options{Name: name, Description: "Version " + Version + " (" + buildCommit() + ")", Instance: layout.Dir,
 		OpenURL: systemURLOpener(system)})
 	if err != nil {
 		return err
 	}
-	lock, err := profile.AcquireDesktop(root)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
 	web, err := pageFiles()
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
-	picker := folderpick.NewWith(host.ChooseFolder)
-	app, err := openApplication(ctx, root, applicationOptions{
-		Web: desktopWeb{web}, Picker: picker, Opener: system,
-		Mac: &macApp{Name: name, OpenURL: host.OpenURL, Notifier: host.Notifier()}})
+	catalog, err := profile.Open(layout)
 	if err != nil {
 		return err
 	}
-	host.OnNotificationClick(app.NotificationTarget)
-	app.Start(ctx)
+	ctx := context.Background()
+	// One chooser for the app: two boards never open two panels.
+	picker := folderpick.NewWith(host.ChooseFolder)
+	var boards *coordinator
+	boards = newCoordinator(coordinatorOptions{Catalog: catalog, Factory: appFactory(func(b profile.Board) applicationOptions {
+		return applicationOptions{
+			Web: desktopWeb{web}, Picker: picker, Opener: system,
+			Mac: &macApp{Name: name, OpenURL: host.OpenURL,
+				// Each board has its own adapter. Until notifications say which
+				// board they are about, only the one in view notifies, as before.
+				Notifier: inViewNotifier{host.Notifier(), boards, b.ID}}}
+	})})
+	if err := boards.Start(ctx); err != nil {
+		return err
+	}
+	host.OnNotificationClick(boards.NotificationTarget)
 	return host.Run(desktop.Services{
-		Handler: app.Handler,
-		Cancel:  func() { app.Cancel(); picker.Close() },
-		Stop:    func() error { return errors.Join(app.Stop(), lock.Close()) },
+		Handler: boards,
+		Cancel:  func() { boards.Cancel(); picker.Close() },
+		Stop:    boards.Stop,
 	})
+}
+
+// inViewNotifier gives the notifications of one board to the system only while
+// the window shows that board, and is the place for what tells boards apart.
+type inViewNotifier struct {
+	notify.Notifier
+	boards *coordinator
+	id     string
+}
+
+func (n inViewNotifier) Deliver(ctx context.Context, notice notify.Notice) error {
+	if n.boards.Active() != n.id {
+		return nil
+	}
+	return n.Notifier.Deliver(ctx, notice)
 }
 
 // systemURLOpener hands a validated address, as the one argument, to the
