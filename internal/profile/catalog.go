@@ -1,0 +1,1005 @@
+package profile
+
+// The catalog is the private list of named boards of the Mac app. It is storage
+// only: it says which data roots exist, what they are called and which one was
+// used last. It never opens a board, takes a profile lock, starts an agent or
+// decides when a board may be copied or deleted; the desktop coordinator does,
+// and calls the catalog to record the outcome.
+//
+// # Layout
+//
+//	<Application Support>/Lunar[ Dev]/
+//	    catalog.json            the manifest, replaced atomically, mode 0600
+//	    catalog.json.prev       the manifest before its last replacement
+//	    catalog.bootstrapped    durable marker: the catalog has been created
+//	    catalog.lock            serializes every operation, across processes
+//	    .reserve-<id>.lock      held by the owner of an unpublished board
+//	    profiles/default        the board adopted from before the catalog
+//	    profiles/<id>           every later board, named after its opaque ID
+//	    profiles/.staging-<id>  a board being created or imported
+//	    profiles/.detached-<id> a deleted board waiting for CleanupDetached
+//
+// Production and Lunar Dev have separate application directories and so
+// separate catalogs. A fixture passes a temporary base to LayoutIn.
+//
+// # Rules for dependents
+//
+//   - Use Board.Root of a board whose Status is StatusReady, and no other path.
+//     Roots are never derived from a name, an ID alone or a request path, and
+//     are returned with symbolic links in place, as the tmux address of a board
+//     hashes the cleaned path.
+//   - Acquire the profile lock of a root (AcquireDesktop) before Remove and keep
+//     it until the removal returns, so that no store is open on it.
+//   - Names are validated by NormalizeName; callers send raw text and show
+//     Board.Name.
+//   - IDs are 32 lowercase hex digits, never reused, and never "default".
+//
+// # First launch
+//
+// With no catalog and no bootstrap marker, Open adopts profiles/default as the
+// board named Default if it is a real directory, leaving its contents alone, and
+// otherwise creates it empty. It writes the catalog and then the marker. Nothing
+// else is ever adopted: directories in profiles/ that the catalog does not list
+// are ignored, never scanned for boards.
+//
+// # Recovery
+//
+// Every operation runs under catalog.lock, reads the manifest again and first
+// finishes what an interrupted operation left:
+//
+//   - A board still being staged whose owner is gone (its .reserve lock is free)
+//     is discarded with its staging directory, unless the directory was already
+//     renamed to its final place, in which case the publish is completed. If
+//     both exist the catalog is ambiguous and the operation fails with
+//     ErrCorrupt.
+//   - A board being removed is detached (its root renamed to .detached-<id>) and
+//     dropped from the catalog. A removed board's directory is deleted only by
+//     CleanupDetached, never by recovery.
+//   - A board whose root is gone is kept, with StatusMissing. It is never
+//     recreated; remove it to forget it.
+//   - A board whose root is a symbolic link or not a directory has StatusUnsafe.
+//   - Metadata that does not parse, fails validation, or is missing while the
+//     marker exists makes every operation fail with ErrCorrupt. Nothing is
+//     overwritten and Default is not recreated. Recover restores
+//     catalog.json.prev if it is valid, setting the damaged file aside as
+//     catalog.json.corrupt. Boards published before that copy was written
+//     are listed by it; a board created after it keeps its directory but is
+//     not in the catalog, and is never adopted.
+//   - Deleting Default is an ordinary removal. As the marker stays, it is not
+//     recreated by a later launch.
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
+)
+
+var (
+	ErrCorrupt     = errors.New("board catalog is damaged")
+	ErrUnsafe      = errors.New("unsafe board directory")
+	ErrNotFound    = errors.New("no such board")
+	ErrDuplicate   = errors.New("a board with this name already exists")
+	ErrInvalidName = errors.New("invalid board name")
+	ErrLastBoard   = errors.New("the last board cannot be removed")
+	ErrNotReserved = errors.New("board reservation is no longer valid")
+)
+
+const (
+	catalogFile    = "catalog.json"
+	prevFile       = "catalog.json.prev"
+	corruptFile    = "catalog.json.corrupt"
+	markerFile     = "catalog.bootstrapped"
+	catalogLock    = "catalog.lock"
+	legacyKey      = "default"
+	defaultName    = "Default"
+	stagingPrefix  = ".staging-"
+	detachedPrefix = ".detached-"
+	maxNameRunes   = 64
+)
+
+const (
+	stateStaging  = "staging"
+	stateReady    = "ready"
+	stateRemoving = "removing"
+)
+
+var (
+	idPattern  = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	keyPattern = regexp.MustCompile(`^(default|[0-9a-f]{32})$`)
+)
+
+// Layout says where a catalog and its boards live.
+type Layout struct {
+	// Dir is the application directory that holds the catalog.
+	Dir string
+	// Profiles holds every board root.
+	Profiles string
+	// Legacy is the root of the board that existed before the catalog.
+	Legacy string
+}
+
+// DefaultLayout is the layout of the current user's app of variant v. It fails
+// with ErrUnsupported away from macOS.
+func DefaultLayout(v Variant) (Layout, error) {
+	legacy, err := Root(v)
+	if err != nil {
+		return Layout{}, err
+	}
+	return layoutOf(legacy), nil
+}
+
+// LayoutIn is DefaultLayout with base in place of Application Support, on any
+// system. base must be an absolute path to an existing directory.
+func LayoutIn(base string, v Variant) (Layout, error) {
+	legacy, err := RootIn(base, v)
+	if err != nil {
+		return Layout{}, err
+	}
+	return layoutOf(legacy), nil
+}
+
+func layoutOf(legacy string) Layout {
+	profiles := filepath.Dir(legacy)
+	return Layout{Dir: filepath.Dir(profiles), Profiles: profiles, Legacy: legacy}
+}
+
+// Status is the condition of the directory of a board.
+type Status string
+
+const (
+	StatusReady   Status = "ready"
+	StatusMissing Status = "missing"
+	StatusUnsafe  Status = "unsafe"
+)
+
+// Board is one entry of the catalog.
+type Board struct {
+	ID     string
+	Name   string
+	Root   string
+	Seq    int // creation order; never reused
+	Status Status
+}
+
+// Catalog gives access to the catalog of one layout. It holds no state besides
+// the layout, so any number of Catalogs, in any processes, may share one.
+type Catalog struct {
+	layout Layout
+	mu     sync.Mutex
+}
+
+type entry struct {
+	ID    string `json:"id"`
+	Key   string `json:"key"`
+	Name  string `json:"name"`
+	Seq   int    `json:"seq"`
+	State string `json:"state"`
+}
+
+type manifest struct {
+	Version    int      `json:"version"`
+	NextSeq    int      `json:"next_seq"`
+	LastActive string   `json:"last_active,omitempty"`
+	Boards     []entry  `json:"boards"`
+	Retired    []string `json:"retired,omitempty"`  // IDs and keys never to be reused
+	Detached   []string `json:"detached,omitempty"` // IDs of directories to clean up
+}
+
+// Open returns the catalog of layout, creating it on the first launch as
+// described in the package documentation, and recovering from interrupted
+// operations.
+func Open(layout Layout) (*Catalog, error) {
+	c := &Catalog{layout: layout}
+	if err := c.check(); err != nil {
+		return nil, err
+	}
+	err := c.tx(true, func(*manifest) error { return nil })
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// NormalizeName returns the stored form of a board name: outer white space
+// trimmed, Unicode NFC, 1 to 64 code points, no control or line separator
+// characters. Internal spaces and case are kept.
+func NormalizeName(name string) (string, error) {
+	if !utf8.ValidString(name) {
+		return "", fmt.Errorf("name is not valid UTF-8: %w", ErrInvalidName)
+	}
+	name = strings.TrimSpace(norm.NFC.String(name))
+	n := utf8.RuneCountInString(name)
+	if n < 1 || n > maxNameRunes {
+		return "", fmt.Errorf("name must have 1 to %d characters, not %d: %w", maxNameRunes, n, ErrInvalidName)
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return "", fmt.Errorf("name must not contain control characters: %w", ErrInvalidName)
+		}
+	}
+	return name, nil
+}
+
+var folder = cases.Fold()
+
+// nameKey is what two names are compared by.
+func nameKey(name string) string { return norm.NFC.String(folder.String(norm.NFC.String(name))) }
+
+// List returns every published board in creation order.
+func (c *Catalog) List() ([]Board, error) {
+	var out []Board
+	err := c.tx(false, func(m *manifest) error {
+		for _, e := range sorted(m) {
+			if e.State == stateReady {
+				out = append(out, c.board(e))
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// Get returns the board with the ID.
+func (c *Catalog) Get(id string) (Board, error) {
+	var b Board
+	err := c.tx(false, func(m *manifest) error {
+		e := find(m, id, stateReady)
+		if e == nil {
+			return fmt.Errorf("board %q: %w", id, ErrNotFound)
+		}
+		b = c.board(*e)
+		return nil
+	})
+	return b, err
+}
+
+// Active returns the board selected last, or the oldest one if none was
+// selected or the selected one is gone.
+func (c *Catalog) Active() (Board, error) {
+	var b Board
+	err := c.tx(false, func(m *manifest) error {
+		e := find(m, m.LastActive, stateReady)
+		if e == nil {
+			for _, o := range sorted(m) {
+				if o.State == stateReady {
+					e = &o
+					break
+				}
+			}
+		}
+		if e == nil {
+			return ErrNotFound
+		}
+		b = c.board(*e)
+		return nil
+	})
+	return b, err
+}
+
+// SetActive records id as the board selected last.
+func (c *Catalog) SetActive(id string) error {
+	return c.tx(true, func(m *manifest) error {
+		if find(m, id, stateReady) == nil {
+			return fmt.Errorf("board %q: %w", id, ErrNotFound)
+		}
+		m.LastActive = id
+		return nil
+	})
+}
+
+// Reservation is a board that is being created or imported. Its name and ID are
+// taken, and Dir is a private empty directory to fill. Publish makes it a board
+// by moving Dir to the final root; Abort discards it. A process that dies
+// holding one leaves it for recovery.
+type Reservation struct {
+	c    *Catalog
+	id   string
+	dir  string
+	lock *os.File
+	done bool
+}
+
+// ID is the ID the board will have.
+func (r *Reservation) ID() string { return r.id }
+
+// Dir is where to build the board. It is not its final root: do not start
+// anything there whose address depends on the path, such as tmux sessions.
+func (r *Reservation) Dir() string { return r.dir }
+
+// Reserve takes a validated name and a fresh ID, and creates the staging
+// directory.
+func (c *Catalog) Reserve(name string) (*Reservation, error) {
+	name, err := NormalizeName(name)
+	if err != nil {
+		return nil, err
+	}
+	var r *Reservation
+	err = c.tx(true, func(m *manifest) error {
+		if err := checkName(m, "", name); err != nil {
+			return err
+		}
+		id, err := newID(m)
+		if err != nil {
+			return err
+		}
+		lock, err := c.holdReservation(id)
+		if err != nil {
+			return err
+		}
+		dir := filepath.Join(c.layout.Profiles, stagingPrefix+id)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			lock.Close()
+			os.Remove(lock.Name())
+			return fmt.Errorf("stage board: %w", err)
+		}
+		m.Boards = append(m.Boards, entry{ID: id, Key: id, Name: name, Seq: m.NextSeq, State: stateStaging})
+		m.NextSeq++
+		r = &Reservation{c: c, id: id, dir: dir, lock: lock}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// Publish moves the staged directory to the final root of the board and adds
+// the board to the catalog.
+func (r *Reservation) Publish() (Board, error) {
+	var b Board
+	if r.done {
+		return b, ErrNotReserved
+	}
+	err := r.c.tx(true, func(m *manifest) error {
+		e := find(m, r.id, stateStaging)
+		if e == nil {
+			return fmt.Errorf("board %q: %w", r.id, ErrNotReserved)
+		}
+		final := filepath.Join(r.c.layout.Profiles, e.Key)
+		if err := requireDir(r.dir); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(final); err == nil {
+			return fmt.Errorf("root %q already exists: %w", final, ErrCorrupt)
+		}
+		if err := os.Rename(r.dir, final); err != nil {
+			return fmt.Errorf("publish board: %w", err)
+		}
+		syncDir(r.c.layout.Profiles)
+		e.State = stateReady
+		b = r.c.board(*e)
+		return nil
+	})
+	if err == nil {
+		r.release()
+	}
+	return b, err
+}
+
+// Abort discards the reservation and its directory. It does nothing after
+// Publish or a previous Abort.
+func (r *Reservation) Abort() error {
+	if r.done {
+		return nil
+	}
+	err := r.c.tx(true, func(m *manifest) error {
+		e := find(m, r.id, stateStaging)
+		if e == nil {
+			return nil
+		}
+		if err := removeTree(r.dir); err != nil {
+			return err
+		}
+		drop(m, e.ID)
+		return nil
+	})
+	if err == nil {
+		r.release()
+	}
+	return err
+}
+
+func (r *Reservation) release() {
+	r.done = true
+	r.lock.Close()
+	os.Remove(r.lock.Name())
+}
+
+// Create reserves name, runs initialize on the staging directory and publishes.
+// If initialize fails or panics the board is discarded, and nothing of it is
+// left in the catalog. Concurrent calls are safe; they never share a name.
+func (c *Catalog) Create(name string, initialize func(dir string) error) (b Board, err error) {
+	r, err := c.Reserve(name)
+	if err != nil {
+		return Board{}, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			if aerr := r.Abort(); aerr != nil {
+				err = errors.Join(err, aerr)
+			}
+		}
+	}()
+	if initialize != nil {
+		if err := initialize(r.Dir()); err != nil {
+			return Board{}, fmt.Errorf("initialize board %q: %w", name, err)
+		}
+	}
+	b, err = r.Publish()
+	ok = err == nil
+	return b, err
+}
+
+// Remove drops a board from the catalog and detaches its directory, renaming it
+// out of the way without deleting anything. The ID is retired. It fails with
+// ErrLastBoard if no other published board would remain. The caller decides
+// that the board may go, and holds its profile lock. Call CleanupDetached with
+// the ID to delete the files; until then they remain, and are listed by
+// Detached.
+func (c *Catalog) Remove(id string) error {
+	return c.tx(true, func(m *manifest) error {
+		e := find(m, id, stateReady)
+		if e == nil {
+			return fmt.Errorf("board %q: %w", id, ErrNotFound)
+		}
+		others := 0
+		for _, o := range m.Boards {
+			if o.State == stateReady && o.ID != id {
+				others++
+			}
+		}
+		if others == 0 {
+			return ErrLastBoard
+		}
+		if fi, err := os.Lstat(filepath.Join(c.layout.Profiles, e.Key)); err == nil && !fi.IsDir() {
+			return fmt.Errorf("root of board %q is not a directory: %w", id, ErrUnsafe)
+		}
+		e.State = stateRemoving
+		// Saved in this state first, so a crash before the rename completes it.
+		if err := c.save(m); err != nil {
+			return err
+		}
+		return c.detach(m, e)
+	})
+}
+
+// Detached lists the IDs of removed boards whose directories remain.
+func (c *Catalog) Detached() ([]string, error) {
+	var out []string
+	err := c.tx(false, func(m *manifest) error {
+		out = slices.Clone(m.Detached)
+		return nil
+	})
+	return out, err
+}
+
+// CleanupDetached deletes the directory of a removed board, and forgets it.
+func (c *Catalog) CleanupDetached(id string) error {
+	return c.tx(true, func(m *manifest) error {
+		i := slices.Index(m.Detached, id)
+		if i < 0 {
+			return fmt.Errorf("detached board %q: %w", id, ErrNotFound)
+		}
+		if err := removeTree(filepath.Join(c.layout.Profiles, detachedPrefix+id)); err != nil {
+			return err
+		}
+		m.Detached = slices.Delete(m.Detached, i, i+1)
+		return nil
+	})
+}
+
+// Recover restores the previous manifest when the current one is damaged or
+// missing while the bootstrap marker exists. It sets the damaged file aside as
+// catalog.json.corrupt, and does nothing if the catalog is fine. It fails with
+// ErrCorrupt if there is no valid previous manifest.
+func Recover(layout Layout) error {
+	c := &Catalog{layout: layout}
+	if err := c.check(); err != nil {
+		return err
+	}
+	unlock, err := c.flock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, err := c.read(catalogFile); err == nil {
+		return nil
+	}
+	prev, err := c.read(prevFile)
+	if err != nil {
+		return fmt.Errorf("no usable previous catalog: %w", ErrCorrupt)
+	}
+	path := filepath.Join(layout.Dir, catalogFile)
+	if _, err := os.Lstat(path); err == nil {
+		os.Remove(filepath.Join(layout.Dir, corruptFile))
+		if err := os.Rename(path, filepath.Join(layout.Dir, corruptFile)); err != nil {
+			return err
+		}
+	}
+	return writeAtomic(path, encode(prev), false)
+}
+
+// ---- transactions ----
+
+// tx runs fn on the manifest under the catalog lock, after recovery, and saves
+// it if recovery or fn changed it. A write transaction bootstraps a missing
+// catalog; a read one fails on it.
+func (c *Catalog) tx(write bool, fn func(*manifest) error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	unlock, err := c.flock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	m, err := c.load(write)
+	if err != nil {
+		return err
+	}
+	before := encode(m)
+	if err := c.recover(m); err != nil {
+		return err
+	}
+	if err := fn(m); err != nil {
+		// Keep recovery done even when fn fails, if it can be kept.
+		if write && !slices.Equal(before, encode(m)) {
+			_ = c.save(m)
+		}
+		return err
+	}
+	if slices.Equal(before, encode(m)) {
+		return nil
+	}
+	return c.save(m)
+}
+
+// load reads the manifest, or bootstraps the first one.
+func (c *Catalog) load(allowBootstrap bool) (*manifest, error) {
+	m, err := c.read(catalogFile)
+	if err == nil {
+		if _, serr := os.Lstat(filepath.Join(c.layout.Dir, markerFile)); serr != nil {
+			if !errors.Is(serr, fs.ErrNotExist) {
+				return nil, serr
+			}
+			if err := writeAtomic(filepath.Join(c.layout.Dir, markerFile), []byte("1\n"), true); err != nil {
+				return nil, err
+			}
+		}
+		return m, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if _, serr := os.Lstat(filepath.Join(c.layout.Dir, markerFile)); serr == nil {
+		return nil, fmt.Errorf("catalog is missing but was created before (run Recover): %w", ErrCorrupt)
+	} else if !errors.Is(serr, fs.ErrNotExist) {
+		return nil, serr
+	}
+	if !allowBootstrap {
+		return nil, fmt.Errorf("catalog is missing: %w", ErrNotFound)
+	}
+	return c.bootstrap()
+}
+
+func (c *Catalog) bootstrap() (*manifest, error) {
+	l := c.layout
+	fi, err := os.Lstat(l.Legacy)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		if err := os.Mkdir(l.Legacy, 0o700); err != nil {
+			return nil, fmt.Errorf("create the Default board: %w", err)
+		}
+	case err != nil:
+		return nil, err
+	case !fi.IsDir():
+		return nil, fmt.Errorf("existing root %q is a symbolic link or not a directory: %w", l.Legacy, ErrUnsafe)
+	}
+	id, err := newID(&manifest{})
+	if err != nil {
+		return nil, err
+	}
+	m := &manifest{
+		Version: 1, NextSeq: 2,
+		Boards: []entry{{ID: id, Key: legacyKey, Name: defaultName, Seq: 1, State: stateReady}},
+	}
+	if err := c.save(m); err != nil {
+		return nil, err
+	}
+	if err := writeAtomic(filepath.Join(l.Dir, markerFile), []byte("1\n"), true); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (c *Catalog) read(name string) (*manifest, error) {
+	data, err := os.ReadFile(filepath.Join(c.layout.Dir, name))
+	if err != nil {
+		return nil, err
+	}
+	m, err := decode(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %v: %w", name, err, ErrCorrupt)
+	}
+	return m, nil
+}
+
+func (c *Catalog) save(m *manifest) error {
+	path := filepath.Join(c.layout.Dir, catalogFile)
+	return writeAtomic(path, encode(m), true)
+}
+
+func encode(m *manifest) []byte {
+	data, _ := json.MarshalIndent(m, "", "  ")
+	return append(data, '\n')
+}
+
+func decode(data []byte) (*manifest, error) {
+	var m manifest
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("trailing data")
+	}
+	if m.Version != 1 {
+		return nil, fmt.Errorf("unsupported version %d", m.Version)
+	}
+	ids, keys, names, seqs := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[int]bool{}
+	for _, e := range m.Boards {
+		if !idPattern.MatchString(e.ID) || !keyPattern.MatchString(e.Key) {
+			return nil, fmt.Errorf("bad id or root key in %+v", e)
+		}
+		if e.Key != e.ID && e.Key != legacyKey {
+			return nil, fmt.Errorf("root key %q of board %s is not its own", e.Key, e.ID)
+		}
+		if e.State != stateStaging && e.State != stateReady && e.State != stateRemoving {
+			return nil, fmt.Errorf("bad state %q", e.State)
+		}
+		if n, err := NormalizeName(e.Name); err != nil || n != e.Name {
+			return nil, fmt.Errorf("bad name %q", e.Name)
+		}
+		if e.Seq < 1 || e.Seq >= m.NextSeq || seqs[e.Seq] {
+			return nil, fmt.Errorf("bad sequence %d", e.Seq)
+		}
+		if ids[e.ID] || keys[e.Key] || (e.State != stateRemoving && names[nameKey(e.Name)]) {
+			return nil, fmt.Errorf("duplicate board %q", e.ID)
+		}
+		if slices.Contains(m.Retired, e.ID) || slices.Contains(m.Retired, e.Key) {
+			return nil, fmt.Errorf("board %s is retired", e.ID)
+		}
+		ids[e.ID], keys[e.Key], seqs[e.Seq] = true, true, true
+		if e.State != stateRemoving {
+			names[nameKey(e.Name)] = true
+		}
+	}
+	for _, id := range m.Detached {
+		if !idPattern.MatchString(id) || ids[id] {
+			return nil, fmt.Errorf("bad detached id %q", id)
+		}
+	}
+	for _, r := range m.Retired {
+		if !keyPattern.MatchString(r) {
+			return nil, fmt.Errorf("bad retired entry %q", r)
+		}
+	}
+	if m.LastActive != "" && !ids[m.LastActive] {
+		return nil, fmt.Errorf("last active board %q is not in the catalog", m.LastActive)
+	}
+	return &m, nil
+}
+
+// recover finishes interrupted operations, in memory and on disk, and leaves m
+// to be saved.
+func (c *Catalog) recover(m *manifest) error {
+	for i := 0; i < len(m.Boards); i++ {
+		e := &m.Boards[i]
+		switch e.State {
+		case stateRemoving:
+			if err := c.detach(m, e); err != nil {
+				return err
+			}
+			i--
+		case stateStaging:
+			held, err := c.reservationHeld(e.ID)
+			if err != nil {
+				return err
+			}
+			if held {
+				continue
+			}
+			staging := filepath.Join(c.layout.Profiles, stagingPrefix+e.ID)
+			final := filepath.Join(c.layout.Profiles, e.Key)
+			_, serr := os.Lstat(staging)
+			_, ferr := os.Lstat(final)
+			switch {
+			case serr == nil && ferr == nil:
+				return fmt.Errorf("board %s exists both staged and published: %w", e.ID, ErrCorrupt)
+			case ferr == nil: // renamed, but not recorded
+				e.State = stateReady
+			default:
+				if serr == nil {
+					if err := removeTree(staging); err != nil {
+						return err
+					}
+				}
+				drop(m, e.ID)
+				i--
+			}
+			os.Remove(filepath.Join(c.layout.Dir, ".reserve-"+e.ID+".lock"))
+		}
+	}
+	return nil
+}
+
+// detach renames the root of e, which is being removed, and drops it. It saves
+// m, which must hold e as removing.
+func (c *Catalog) detach(m *manifest, e *entry) error {
+	root := filepath.Join(c.layout.Profiles, e.Key)
+	det := filepath.Join(c.layout.Profiles, detachedPrefix+e.ID)
+	fi, err := os.Lstat(root)
+	moved := false
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return err
+	case !fi.IsDir():
+		return fmt.Errorf("root of board %s is not a directory: %w", e.ID, ErrUnsafe)
+	default:
+		if _, err := os.Lstat(det); err == nil {
+			return fmt.Errorf("%q already exists: %w", det, ErrCorrupt)
+		}
+		if err := os.Rename(root, det); err != nil {
+			return fmt.Errorf("detach board: %w", err)
+		}
+		syncDir(c.layout.Profiles)
+		moved = true
+	}
+	id := e.ID
+	if m.LastActive == id {
+		m.LastActive = ""
+	}
+	drop(m, id)
+	if moved || slices.Contains(m.Detached, id) {
+		if !slices.Contains(m.Detached, id) {
+			m.Detached = append(m.Detached, id)
+		}
+	} else if _, err := os.Lstat(det); err == nil {
+		// A previous run renamed it but crashed before recording it.
+		m.Detached = append(m.Detached, id)
+	}
+	return nil
+}
+
+// ---- helpers ----
+
+func drop(m *manifest, id string) {
+	for i, e := range m.Boards {
+		if e.ID == id {
+			m.Retired = appendNew(m.Retired, e.ID)
+			m.Retired = appendNew(m.Retired, e.Key)
+			m.Boards = slices.Delete(m.Boards, i, i+1)
+			return
+		}
+	}
+}
+
+func appendNew(list []string, s string) []string {
+	if slices.Contains(list, s) {
+		return list
+	}
+	return append(list, s)
+}
+
+func find(m *manifest, id, state string) *entry {
+	if id == "" {
+		return nil
+	}
+	for i := range m.Boards {
+		if m.Boards[i].ID == id && m.Boards[i].State == state {
+			return &m.Boards[i]
+		}
+	}
+	return nil
+}
+
+func sorted(m *manifest) []entry {
+	out := slices.Clone(m.Boards)
+	slices.SortFunc(out, func(a, b entry) int { return a.Seq - b.Seq })
+	return out
+}
+
+func checkName(m *manifest, self, name string) error {
+	key := nameKey(name)
+	for _, e := range m.Boards {
+		if e.ID != self && e.State != stateRemoving && nameKey(e.Name) == key {
+			return fmt.Errorf("%q: %w", name, ErrDuplicate)
+		}
+	}
+	return nil
+}
+
+func newID(m *manifest) (string, error) {
+	for range 8 {
+		var b [16]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return "", err
+		}
+		id := hex.EncodeToString(b[:])
+		if !slices.Contains(m.Retired, id) && !slices.Contains(m.Detached, id) && !slices.ContainsFunc(m.Boards, func(e entry) bool { return e.ID == id }) {
+			return id, nil
+		}
+	}
+	return "", errors.New("cannot generate a board ID")
+}
+
+func (c *Catalog) board(e entry) Board {
+	root := filepath.Join(c.layout.Profiles, e.Key)
+	st := StatusReady
+	if fi, err := os.Lstat(root); err != nil {
+		st = StatusMissing
+		if !errors.Is(err, fs.ErrNotExist) {
+			st = StatusUnsafe
+		}
+	} else if !fi.IsDir() {
+		st = StatusUnsafe
+	}
+	return Board{ID: e.ID, Name: e.Name, Root: root, Seq: e.Seq, Status: st}
+}
+
+// check makes sure the application and profiles directories exist, are private
+// to create, and are not symbolic links.
+func (c *Catalog) check() error {
+	l := c.layout
+	if validate(l.Dir) != nil || validate(l.Profiles) != nil || validate(l.Legacy) != nil ||
+		filepath.Dir(l.Legacy) != l.Profiles || filepath.Dir(l.Profiles) != l.Dir ||
+		filepath.Base(l.Legacy) != legacyKey {
+		return fmt.Errorf("layout %+v: %w", l, ErrInvalid)
+	}
+	for _, d := range []string{l.Dir, l.Profiles} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return fmt.Errorf("create %q: %w", d, err)
+		}
+		if err := requireDir(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func requireDir(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%q is a symbolic link or not a directory: %w", path, ErrUnsafe)
+	}
+	return nil
+}
+
+// removeTree deletes a directory that is not a symbolic link, if it exists.
+func removeTree(path string) error {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%q is not a directory: %w", path, ErrUnsafe)
+	}
+	return os.RemoveAll(path)
+}
+
+func (c *Catalog) flock() (func(), error) {
+	path := filepath.Join(c.layout.Dir, catalogLock)
+	f, err := openLock(path)
+	if err != nil {
+		return nil, fmt.Errorf("lock catalog: %w", err)
+	}
+	if err := retry(func() error { return syscall.Flock(int(f.Fd()), syscall.LOCK_EX) }); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("lock catalog: %w", err)
+	}
+	return func() {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+	}, nil
+}
+
+func openLock(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+// holdReservation locks the file that proves the owner of a reservation lives.
+func (c *Catalog) holdReservation(id string) (*os.File, error) {
+	f, err := openLock(filepath.Join(c.layout.Dir, ".reserve-"+id+".lock"))
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func (c *Catalog) reservationHeld(id string) (bool, error) {
+	f, err := openLock(filepath.Join(c.layout.Dir, ".reserve-"+id+".lock"))
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return true, nil
+	}
+	return false, err
+}
+
+// writeAtomic replaces path with data: a private temporary file in the same
+// directory, flushed, then renamed, then the directory flushed. With keep the
+// old file stays as .prev, linked before the rename so path always exists.
+func writeAtomic(path string, data []byte, keep bool) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".tmp-"+filepath.Base(path)+"-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if keep && filepath.Base(path) == catalogFile {
+		if _, err := os.Lstat(path); err == nil {
+			prev := filepath.Join(dir, prevFile)
+			os.Remove(prev)
+			if err := os.Link(path, prev); err != nil {
+				return err
+			}
+		}
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	syncDir(dir)
+	return nil
+}
+
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+}

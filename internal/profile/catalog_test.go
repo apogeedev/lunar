@@ -1,0 +1,748 @@
+package profile
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func fixture(t *testing.T) Layout {
+	t.Helper()
+	l, err := LayoutIn(t.TempDir(), Production)
+	must(t, err)
+	return l
+}
+
+func open(t *testing.T, l Layout) *Catalog {
+	t.Helper()
+	c, err := Open(l)
+	must(t, err)
+	return c
+}
+
+func names(t *testing.T, c *Catalog) []string {
+	t.Helper()
+	list, err := c.List()
+	must(t, err)
+	var out []string
+	for _, b := range list {
+		out = append(out, b.Name)
+	}
+	return out
+}
+
+func write(t *testing.T, path, data string) {
+	t.Helper()
+	must(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	must(t, os.WriteFile(path, []byte(data), 0o600))
+}
+
+func TestEmptyInstallCreatesDefaultOnce(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	list, err := c.List()
+	must(t, err)
+	if len(list) != 1 || list[0].Name != "Default" || list[0].Root != l.Legacy || list[0].Status != StatusReady {
+		t.Fatalf("list = %+v", list)
+	}
+	if !idPattern.MatchString(list[0].ID) {
+		t.Fatalf("id %q", list[0].ID)
+	}
+	fi, err := os.Stat(l.Legacy)
+	must(t, err)
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("mode %v", fi.Mode())
+	}
+	id := list[0].ID
+	again := open(t, l)
+	if list, _ := again.List(); len(list) != 1 || list[0].ID != id {
+		t.Fatalf("after reopen = %+v", list)
+	}
+	info, err := os.Stat(filepath.Join(l.Dir, catalogFile))
+	must(t, err)
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("catalog mode %v", info.Mode())
+	}
+}
+
+func TestExistingDefaultIsAdoptedUntouched(t *testing.T) {
+	l := fixture(t)
+	write(t, filepath.Join(l.Legacy, "board.db"), "database")
+	write(t, filepath.Join(l.Legacy, "runs", "marker"), "marker")
+	must(t, os.Chmod(l.Legacy, 0o755))
+	before, err := os.Stat(l.Legacy)
+	must(t, err)
+	c := open(t, l)
+	list, _ := c.List()
+	if len(list) != 1 || list[0].Name != "Default" || list[0].Root != l.Legacy {
+		t.Fatalf("list = %+v", list)
+	}
+	after, err := os.Stat(l.Legacy)
+	must(t, err)
+	if !os.SameFile(before, after) || after.Mode() != before.Mode() {
+		t.Fatal("root changed")
+	}
+	for p, want := range map[string]string{"board.db": "database", "runs/marker": "marker"} {
+		got, err := os.ReadFile(filepath.Join(l.Legacy, p))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v", p, got, err)
+		}
+	}
+	if got := entries(t, l.Legacy); len(got) != 2 {
+		t.Fatalf("root entries %v", got)
+	}
+}
+
+func TestUnknownDirectoriesAreNeverAdopted(t *testing.T) {
+	l := fixture(t)
+	must(t, os.MkdirAll(filepath.Join(l.Profiles, strings.Repeat("a", 32)), 0o700))
+	must(t, os.MkdirAll(filepath.Join(l.Profiles, "other"), 0o700))
+	c := open(t, l)
+	if got := names(t, c); len(got) != 1 {
+		t.Fatalf("names %v", got)
+	}
+}
+
+func TestLegacySymlinkIsRefused(t *testing.T) {
+	l := fixture(t)
+	outside := t.TempDir()
+	must(t, os.MkdirAll(l.Profiles, 0o700))
+	must(t, os.Symlink(outside, l.Legacy))
+	if _, err := Open(l); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(l.Dir, catalogFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("catalog written: %v", err)
+	}
+}
+
+func TestProfilesSymlinkIsRefused(t *testing.T) {
+	l := fixture(t)
+	must(t, os.MkdirAll(l.Dir, 0o700))
+	must(t, os.Symlink(t.TempDir(), l.Profiles))
+	if _, err := Open(l); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestInvalidLayoutIsRefused(t *testing.T) {
+	l := fixture(t)
+	l.Legacy = filepath.Join(l.Profiles, "main")
+	if _, err := Open(l); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := Open(Layout{}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestDevAndFixtureStorageAreIndependent(t *testing.T) {
+	base := t.TempDir()
+	pl, err := LayoutIn(base, Production)
+	must(t, err)
+	dl, err := LayoutIn(base, Development)
+	must(t, err)
+	other := fixture(t)
+	if pl.Dir == dl.Dir || filepath.Base(dl.Dir) != "Lunar Dev" || filepath.Base(pl.Dir) != "Lunar" {
+		t.Fatalf("%+v %+v", pl, dl)
+	}
+	p, d, o := open(t, pl), open(t, dl), open(t, other)
+	_, err = p.Create("Work", nil)
+	must(t, err)
+	if len(names(t, p)) != 2 || len(names(t, d)) != 1 || len(names(t, o)) != 1 {
+		t.Fatal("catalogs are shared")
+	}
+	pb, _ := p.Active()
+	db, _ := d.Active()
+	if pb.ID == db.ID {
+		t.Fatal("same ID in two catalogs")
+	}
+}
+
+func TestCreateMakesPrivateOpaqueSibling(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	var staged string
+	b, err := c.Create("../../etc/passwd", func(dir string) error {
+		staged = dir
+		write(t, filepath.Join(dir, "board.db"), "x")
+		return nil
+	})
+	must(t, err)
+	if b.Root != filepath.Join(l.Profiles, b.ID) || !idPattern.MatchString(b.ID) {
+		t.Fatalf("board %+v", b)
+	}
+	if filepath.Dir(staged) != l.Profiles || staged == b.Root {
+		t.Fatalf("staged in %q", staged)
+	}
+	fi, err := os.Stat(b.Root)
+	must(t, err)
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("mode %v", fi.Mode())
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatal("staging directory remains")
+	}
+	if _, err := os.Stat(filepath.Join(b.Root, "board.db")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Get(b.ID)
+	must(t, err)
+	if got != b {
+		t.Fatalf("%+v != %+v", got, b)
+	}
+	if _, err := c.Get("nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+}
+
+func TestNameValidation(t *testing.T) {
+	nfd := "Cafe\u0301"
+	good := map[string]string{
+		"  Work  ":              "Work",
+		"My  Board":             "My  Board",
+		nfd:                     "Caf\u00e9",
+		"日本語ボード":                "日本語ボード",
+		"a":                     "a",
+		strings.Repeat("é", 64): strings.Repeat("é", 64),
+		"\u00a0x\u3000":         "x",
+	}
+	for in, want := range good {
+		got, err := NormalizeName(in)
+		if err != nil || got != want {
+			t.Errorf("NormalizeName(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	bad := []string{"", "   ", strings.Repeat("a", 65), "a\x00b", "a\nb", "a\tb", "a\u2028b", "a\x7fb", "\xff", "a\u0085b"}
+	for _, in := range bad {
+		if _, err := NormalizeName(in); !errors.Is(err, ErrInvalidName) {
+			t.Errorf("NormalizeName(%q) err = %v", in, err)
+		}
+	}
+	// 64 code points of combining form still count as code points after NFC.
+	if _, err := NormalizeName(strings.Repeat("e\u0301", 64)); err != nil {
+		t.Errorf("64 NFC code points: %v", err)
+	}
+}
+
+func TestDuplicateNames(t *testing.T) {
+	c := open(t, fixture(t))
+	for _, n := range []string{"default", " DEFAULT ", "Café"} {
+		if n == "Café" {
+			_, err := c.Create(n, nil)
+			must(t, err)
+			n = "Cafe\u0301"
+		}
+		if _, err := c.Create(n, nil); !errors.Is(err, ErrDuplicate) {
+			t.Errorf("Create(%q) = %v", n, err)
+		}
+	}
+	if _, err := c.Create("Straße", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Create("STRASSE", nil); !errors.Is(err, ErrDuplicate) {
+		t.Errorf("full case folding: %v", err)
+	}
+	b, err := c.Create("Dotted  name", nil)
+	must(t, err)
+	if b.Name != "Dotted  name" {
+		t.Fatal(b.Name)
+	}
+	if _, err := c.Create("dotted name", nil); err != nil {
+		t.Fatalf("internal spaces are significant: %v", err)
+	}
+}
+
+func TestCreationOrderAndSelectorPersist(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	var ids []string
+	for _, n := range []string{"Zed", "Alpha", "Mid"} {
+		b, err := c.Create(n, nil)
+		must(t, err)
+		ids = append(ids, b.ID)
+	}
+	if got := fmt.Sprint(names(t, c)); got != "[Default Zed Alpha Mid]" {
+		t.Fatal(got)
+	}
+	if a, _ := c.Active(); a.Name != "Default" {
+		t.Fatalf("fallback active %v", a)
+	}
+	must(t, c.SetActive(ids[1]))
+	if err := c.SetActive("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	re := open(t, l)
+	if a, _ := re.Active(); a.ID != ids[1] {
+		t.Fatalf("active %v", a)
+	}
+	if got := fmt.Sprint(names(t, re)); got != "[Default Zed Alpha Mid]" {
+		t.Fatal(got)
+	}
+	// Removing the selected board falls back to the oldest.
+	must(t, re.Remove(ids[1]))
+	if a, _ := re.Active(); a.Name != "Default" {
+		t.Fatalf("active after removal %v", a)
+	}
+}
+
+func TestConcurrentCreates(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	other := open(t, l) // a second handle, as a second process would have
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	dups, ok := 0, 0
+	for i := 0; i < 24; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h := c
+			if i%2 == 1 {
+				h = other
+			}
+			_, err := h.Create(fmt.Sprintf("Board %d", i%12), func(dir string) error {
+				return os.WriteFile(filepath.Join(dir, "f"), nil, 0o600)
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				ok++
+			case errors.Is(err, ErrDuplicate):
+				dups++
+			default:
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if ok != 12 || dups != 12 {
+		t.Fatalf("ok %d dups %d", ok, dups)
+	}
+	list, _ := c.List()
+	seen := map[int]bool{}
+	for _, b := range list {
+		if seen[b.Seq] || b.Status != StatusReady {
+			t.Fatalf("bad %+v", b)
+		}
+		seen[b.Seq] = true
+	}
+	if len(list) != 13 {
+		t.Fatalf("%d boards", len(list))
+	}
+	if got := entries(t, l.Profiles); len(got) != 13 {
+		t.Fatalf("profiles %v", got)
+	}
+}
+
+func TestFailedInitializationLeavesNothing(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	boom := errors.New("boom")
+	var dir string
+	_, err := c.Create("Broken", func(d string) error {
+		dir = d
+		write(t, filepath.Join(d, "partial"), "x")
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("staging remains")
+	}
+	if got := entries(t, l.Profiles); len(got) != 1 {
+		t.Fatalf("profiles %v", got)
+	}
+	if got := entries(t, l.Dir); strings.Contains(strings.Join(got, " "), ".reserve") {
+		t.Fatalf("reservation lock remains %v", got)
+	}
+	// The name is free again.
+	if _, err := c.Create("Broken", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPanickingInitializationIsAborted(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	func() {
+		defer func() { recover() }()
+		c.Create("Panic", func(string) error { panic("x") })
+	}()
+	if got := names(t, c); len(got) != 1 {
+		t.Fatalf("names %v", got)
+	}
+	if got := entries(t, l.Profiles); len(got) != 1 {
+		t.Fatalf("profiles %v", got)
+	}
+}
+
+func TestStagedImportPublishAndAbort(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Imported")
+	must(t, err)
+	if _, err := c.Reserve("imported"); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("name not reserved: %v", err)
+	}
+	if got := names(t, c); len(got) != 1 {
+		t.Fatalf("unpublished board listed: %v", got)
+	}
+	write(t, filepath.Join(r.Dir(), "board.db"), "imported")
+	b, err := r.Publish()
+	must(t, err)
+	if b.ID != r.ID() {
+		t.Fatal("ID changed")
+	}
+	if _, err := r.Publish(); !errors.Is(err, ErrNotReserved) {
+		t.Fatal(err)
+	}
+	must(t, r.Abort()) // no effect after publish
+	if _, err := os.Stat(filepath.Join(b.Root, "board.db")); err != nil {
+		t.Fatal(err)
+	}
+	r2, err := c.Reserve("Gone")
+	must(t, err)
+	must(t, r2.Abort())
+	must(t, r2.Abort())
+	if _, err := os.Stat(r2.Dir()); !os.IsNotExist(err) {
+		t.Fatal("staging remains")
+	}
+	if _, err := c.Create("Gone", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// crash simulates a process that died holding a reservation: the files stay,
+// the lock goes.
+func crash(r *Reservation) { r.lock.Close() }
+
+func TestInterruptedImportIsDiscardedOnRecovery(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Half")
+	must(t, err)
+	write(t, filepath.Join(r.Dir(), "partial"), "x")
+	// While the owner lives, other operations leave it alone.
+	if got := names(t, open(t, l)); len(got) != 1 {
+		t.Fatal(got)
+	}
+	if _, err := os.Stat(r.Dir()); err != nil {
+		t.Fatalf("live reservation discarded: %v", err)
+	}
+	crash(r)
+	re := open(t, l)
+	if got := names(t, re); len(got) != 1 {
+		t.Fatalf("names %v", got)
+	}
+	if _, err := os.Stat(r.Dir()); !os.IsNotExist(err) {
+		t.Fatal("staging remains")
+	}
+	if _, err := re.Create("Half", nil); err != nil {
+		t.Fatalf("name not freed: %v", err)
+	}
+	if err := r.Abort(); err == nil {
+		// Abort after a crash and recovery must not touch the new board.
+		if got := names(t, re); len(got) != 2 {
+			t.Fatalf("names %v", got)
+		}
+	}
+}
+
+func TestPublishRenamedButNotRecordedIsCompleted(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Moved")
+	must(t, err)
+	write(t, filepath.Join(r.Dir(), "board.db"), "x")
+	must(t, os.Rename(r.Dir(), filepath.Join(l.Profiles, r.ID())))
+	crash(r)
+	list, err := open(t, l).List()
+	must(t, err)
+	if len(list) != 2 || list[1].Name != "Moved" || list[1].Status != StatusReady {
+		t.Fatalf("list %+v", list)
+	}
+}
+
+func TestStagedAndPublishedTogetherIsAmbiguous(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Both")
+	must(t, err)
+	must(t, os.Mkdir(filepath.Join(l.Profiles, r.ID()), 0o700))
+	crash(r)
+	if _, err := Open(l); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(r.Dir()); err != nil {
+		t.Fatal("data removed on ambiguity")
+	}
+}
+
+func TestPublishOntoExistingRootFails(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	r, err := c.Reserve("Clash")
+	must(t, err)
+	must(t, os.Mkdir(filepath.Join(l.Profiles, r.ID()), 0o700))
+	if _, err := r.Publish(); !errors.Is(err, ErrCorrupt) {
+		t.Fatal(err)
+	}
+}
+
+func TestRemoveNeverRecreatesDefaultAndRetiresIDs(t *testing.T) {
+	l := fixture(t)
+	write(t, filepath.Join(l.Legacy, "board.db"), "precious")
+	c := open(t, l)
+	def, _ := c.Active()
+	other, err := c.Create("Other", nil)
+	must(t, err)
+	must(t, c.SetActive(def.ID))
+	must(t, c.Remove(def.ID))
+	if _, err := c.Get(def.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(l.Legacy); !os.IsNotExist(err) {
+		t.Fatal("root still in place")
+	}
+	det, err := c.Detached()
+	must(t, err)
+	if len(det) != 1 || det[0] != def.ID {
+		t.Fatalf("detached %v", det)
+	}
+	data, err := os.ReadFile(filepath.Join(l.Profiles, detachedPrefix+def.ID, "board.db"))
+	if err != nil || string(data) != "precious" {
+		t.Fatalf("data not preserved: %v", err)
+	}
+	if a, _ := c.Active(); a.ID != other.ID {
+		t.Fatalf("active %v", a)
+	}
+	// Restart.
+	re := open(t, l)
+	if got := names(t, re); fmt.Sprint(got) != "[Other]" {
+		t.Fatalf("names after restart %v", got)
+	}
+	if _, err := os.Lstat(l.Legacy); !os.IsNotExist(err) {
+		t.Fatal("Default recreated")
+	}
+	// An identical name gets a new ID and a new root.
+	again, err := re.Create("Default", nil)
+	must(t, err)
+	if again.ID == def.ID || again.Root == l.Legacy {
+		t.Fatalf("reused %+v", again)
+	}
+	must(t, re.CleanupDetached(def.ID))
+	if _, err := os.Lstat(filepath.Join(l.Profiles, detachedPrefix+def.ID)); !os.IsNotExist(err) {
+		t.Fatal("not cleaned")
+	}
+	if det, _ := re.Detached(); len(det) != 0 {
+		t.Fatal(det)
+	}
+	if err := re.CleanupDetached(def.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+}
+
+func TestRemoveKeepsLastBoard(t *testing.T) {
+	c := open(t, fixture(t))
+	def, _ := c.Active()
+	if err := c.Remove(def.ID); !errors.Is(err, ErrLastBoard) {
+		t.Fatal(err)
+	}
+	r, err := c.Reserve("Staged")
+	must(t, err)
+	defer r.Abort()
+	if err := c.Remove(def.ID); !errors.Is(err, ErrLastBoard) {
+		t.Fatalf("a staged board counted: %v", err)
+	}
+	if err := c.Remove(r.ID()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("staged board removed: %v", err)
+	}
+}
+
+func TestInterruptedRemovalCompletes(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, err := c.Create("Doomed", nil)
+	must(t, err)
+	// Crash after the first save: marked removing, root still in place.
+	err = c.tx(true, func(m *manifest) error {
+		find(m, b.ID, stateReady).State = stateRemoving
+		return nil
+	})
+	must(t, err)
+	re := open(t, l)
+	if got := names(t, re); fmt.Sprint(got) != "[Default]" {
+		t.Fatal(got)
+	}
+	if det, _ := re.Detached(); len(det) != 1 {
+		t.Fatalf("detached %v", det)
+	}
+	if _, err := os.Stat(filepath.Join(l.Profiles, detachedPrefix+b.ID)); err != nil {
+		t.Fatal(err)
+	}
+	// Crash after the rename, before it was recorded.
+	b2, err := re.Create("Doomed2", nil)
+	must(t, err)
+	must(t, re.tx(true, func(m *manifest) error {
+		find(m, b2.ID, stateReady).State = stateRemoving
+		return os.Rename(b2.Root, filepath.Join(l.Profiles, detachedPrefix+b2.ID))
+	}))
+	if det, _ := open(t, l).Detached(); len(det) != 2 {
+		t.Fatalf("detached %v", det)
+	}
+}
+
+func TestRemoveRefusesSymlinkRoot(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, err := c.Create("Linked", nil)
+	must(t, err)
+	target := t.TempDir()
+	write(t, filepath.Join(target, "keep"), "x")
+	must(t, os.RemoveAll(b.Root))
+	must(t, os.Symlink(target, b.Root))
+	if got, _ := c.Get(b.ID); got.Status != StatusUnsafe {
+		t.Fatalf("status %v", got.Status)
+	}
+	if err := c.Remove(b.ID); !errors.Is(err, ErrUnsafe) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(target, "keep")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.Get(b.ID); err != nil || got.Name != "Linked" {
+		t.Fatalf("board lost: %v", err)
+	}
+}
+
+func TestMissingRootIsReportedNotRecreated(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	b, err := c.Create("Lost", nil)
+	must(t, err)
+	must(t, os.RemoveAll(b.Root))
+	must(t, os.RemoveAll(l.Legacy))
+	re := open(t, l)
+	list, _ := re.List()
+	if len(list) != 2 || list[0].Status != StatusMissing || list[1].Status != StatusMissing {
+		t.Fatalf("list %+v", list)
+	}
+	for _, p := range []string{b.Root, l.Legacy} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s recreated", p)
+		}
+	}
+	// A missing board can be forgotten.
+	must(t, re.Remove(b.ID))
+	if det, _ := re.Detached(); len(det) != 0 {
+		t.Fatalf("detached %v", det)
+	}
+}
+
+func TestCorruptCatalogFailsSafely(t *testing.T) {
+	cases := map[string]string{
+		"garbage":       "not json",
+		"empty":         "",
+		"version":       `{"version":2,"next_seq":1,"boards":[]}`,
+		"unknown field": `{"version":1,"next_seq":1,"boards":[],"x":1}`,
+		"trailing":      `{"version":1,"next_seq":1,"boards":[]} {}`,
+		"bad key":       `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"../x","name":"A","seq":1,"state":"ready"}]}`,
+		"foreign key":   `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"` + strings.Repeat("b", 32) + `","name":"A","seq":1,"state":"ready"}]}`,
+		"bad name":      `{"version":1,"next_seq":2,"boards":[{"id":"` + strings.Repeat("a", 32) + `","key":"default","name":" A","seq":1,"state":"ready"}]}`,
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			l := fixture(t)
+			write(t, filepath.Join(l.Legacy, "board.db"), "data")
+			write(t, filepath.Join(l.Dir, catalogFile), content)
+			if _, err := Open(l); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("err = %v", err)
+			}
+			got, _ := os.ReadFile(filepath.Join(l.Dir, catalogFile))
+			if string(got) != content {
+				t.Fatal("damaged catalog overwritten")
+			}
+			if _, err := os.Stat(filepath.Join(l.Legacy, "board.db")); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestMissingCatalogAfterBootstrapDoesNotRecreateDefault(t *testing.T) {
+	l := fixture(t)
+	open(t, l)
+	must(t, os.Remove(filepath.Join(l.Dir, catalogFile)))
+	os.Remove(filepath.Join(l.Dir, prevFile))
+	if _, err := Open(l); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(l.Dir, catalogFile)); !os.IsNotExist(err) {
+		t.Fatal("catalog recreated")
+	}
+	if err := Recover(l); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("recover without backup: %v", err)
+	}
+}
+
+func TestRecoverRestoresPreviousCatalog(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	_, err := c.Create("Kept", nil)
+	must(t, err)
+	_, err = c.Create("Later", nil)
+	must(t, err)
+	path := filepath.Join(l.Dir, catalogFile)
+	write(t, path, "{broken")
+	if _, err := Open(l); !errors.Is(err, ErrCorrupt) {
+		t.Fatal(err)
+	}
+	must(t, Recover(l))
+	if got, err := os.ReadFile(filepath.Join(l.Dir, corruptFile)); err != nil || string(got) != "{broken" {
+		t.Fatalf("damaged file not kept: %q %v", got, err)
+	}
+	// The previous copy still had "Later" staged, with its directory renamed
+	// to the final place, so recovery completes its publish.
+	re := open(t, l)
+	if got := fmt.Sprint(names(t, re)); got != "[Default Kept Later]" {
+		t.Fatal(got)
+	}
+	must(t, Recover(l)) // a healthy catalog is left alone
+	if got := fmt.Sprint(names(t, open(t, l))); got != "[Default Kept Later]" {
+		t.Fatal(got)
+	}
+}
+
+func TestManifestLeavesNoTemporaryFiles(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	for i := 0; i < 3; i++ {
+		_, err := c.Create(fmt.Sprint("B", i), nil)
+		must(t, err)
+	}
+	for _, n := range entries(t, l.Dir) {
+		if strings.HasPrefix(n, ".tmp-") || strings.HasPrefix(n, ".reserve-") {
+			t.Fatalf("leftover %s", n)
+		}
+	}
+}
+
+func TestReadOnlyOperationsDoNotRewrite(t *testing.T) {
+	l := fixture(t)
+	c := open(t, l)
+	path := filepath.Join(l.Dir, catalogFile)
+	before, _ := os.Stat(path)
+	c.List()
+	c.Active()
+	after, _ := os.Stat(path)
+	if !os.SameFile(before, after) {
+		t.Fatal("catalog rewritten by a read")
+	}
+}
