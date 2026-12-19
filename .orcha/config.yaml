@@ -34,15 +34,11 @@ agents:
     reviewer: opencode-deepseek
     fallback: opencode-deepseek
   - name: opencode-deepseek
-    model: openrouter/deepseek/deepseek-v4.1-flash
+    model: openrouter/~deepseek/deepseek-flash-latest
     effort: high
     permission_mode: yolo
-    reviewer: codex-director
-  - name: opencode-glm
-    model: openrouter/z-ai/glm-5.3
+    reviewer: opencode-muse
+  - name: opencode-muse
+    model: openrouter/meta/muse-ember-1.1
     permission_mode: yolo
-    reviewer: codex
-  - name: opencode-glm-flash
-    model: openrouter/z-ai/glm-5.3-flash
-    permission_mode: yolo
-    reviewer: codex
+    reviewer: opencode-deepseek
