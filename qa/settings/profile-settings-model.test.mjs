@@ -32,6 +32,13 @@ test("live agents, idle ones included, turn off Delete and Export but not Switch
   assert.match(current.hint, /End them to export it/);
 });
 
+test("maintenance turns the current profile's export off and says so", () => {
+  const profiles = [board("a", { available: false, reason: "maintenance" }), board("b")];
+  const state = rowState(profiles[0], profiles, "a");
+  assert.match(state.export, /maintenance/);
+  assert.match(state.hint, /maintenance.*can’t be exported/);
+});
+
 test("an unavailable profile offers nothing and says why", () => {
   const profiles = [board("a"), board("b", { available: false, reason: "busy" })];
   const state = rowState(profiles[1], profiles, "a");

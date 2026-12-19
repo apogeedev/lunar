@@ -19,9 +19,14 @@ export function rowState(profile, profiles, current) {
     delete: isCurrent ? "Switch to another profile to delete this one." : why || live || (last ? "Lunar keeps at least one profile." : ""),
     hint: "",
   };
-  // The current board is always shown running: what the list says of it can lag.
-  if (isCurrent) state.export = live;
-  if (isCurrent) state.hint = live ? `${live} End them to export it. To delete it, switch to another profile first.` : "To delete it, switch to another profile first.";
+  if (isCurrent) {
+    // The current board is shown running, since what the list says of it can
+    // lag, except that maintenance is a state the app declares.
+    const held = profile.reason === "maintenance" ? why : "";
+    state.export = held || live;
+    const cannot = held ? `${held}. It can’t be exported now. ` : live ? `${live} End them to export it. ` : "";
+    state.hint = `${cannot}To delete it, switch to another profile first.`;
+  }
   else if (why) state.hint = `${why}. It can’t be opened, exported or deleted now.`;
   else if (live) state.hint = `${live} Switch to it and end them to export or delete it.`;
   else if (last) state.hint = "Lunar keeps at least one profile, so this one can’t be deleted.";

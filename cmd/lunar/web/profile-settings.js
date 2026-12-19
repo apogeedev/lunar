@@ -538,6 +538,9 @@ export function createProfileSettings({ repaint }) {
         }
       } finally {
         release();
+        // The copy holds the board in maintenance, which a read made meanwhile
+        // says: one begun now supersedes it.
+        load({ fresh: true });
       }
     }
 

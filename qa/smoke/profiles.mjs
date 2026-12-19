@@ -399,6 +399,15 @@ const sent = (command, action) => app.commands.filter((c) => c.command === comma
 const noticeHas = (text) => until(async () => (await section.locator(":scope > [role=status]").textContent()).includes(text), 3000);
 const shot = async (name) => { if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), `profiles-settings-${name}.png`) }); };
 const gone = () => until(async () => (await flow.count()) === 0, 3000);
+// Resolves once the page has applied the list read under way, or one made now.
+const readProfiles = () => page.evaluate(async () => { await (await import("/profile-menu.js")).refreshProfiles(); });
+// Opens Settings and waits for the read that doing so starts, so that a later
+// change of the catalog is not answered by it.
+const openSettings = async () => {
+  await page.locator("#settings-open").click();
+  await section.locator(".profile-row").first().waitFor();
+  await readProfiles();
+};
 
 await settle(check, [
   ["settings: the section, its rows and why an action is off", async () => {
@@ -583,8 +592,7 @@ await settle(check, [
   }],
   ["settings: live agents turn Delete and Export off until they end", async () => {
     if (await settings.count()) await settings.locator(".dialog-strip .icon-button").click();
-    await page.locator("#settings-open").click();
-    await section.locator(".profile-row").first().waitFor();
+    await openSettings();
     const off = async (name, label) => (await act(name, label).getAttribute("aria-disabled")) === "true";
     const current = app.profiles.find((p) => p.id === app.active);
     const other = app.profiles.find((p) => p.name === "Client 03");
@@ -605,8 +613,7 @@ await settle(check, [
     await settings.locator(".dialog-strip .icon-button").click();
   }],
   ["settings: a press and the focus survive late updates", async () => {
-    await page.locator("#settings-open").click();
-    await section.locator(".profile-row").first().waitFor();
+    await openSettings();
     const remove = act("Client 03", "Delete");
     await remove.scrollIntoViewIfNeeded();
     await remove.evaluate((n) => { n.marker = true; });
@@ -617,8 +624,8 @@ await settle(check, [
     // Another row changes while the pointer is down.
     app.profiles.find((p) => p.name === "Client 02").available = false;
     app.profiles.find((p) => p.name === "Client 02").reason = "busy";
-        await page.evaluate(() => dispatchEvent(new Event("focus")));
-    await until(async () => (await rowOf("Client 02").textContent()).includes("In use"), 3000);
+    await page.evaluate(() => dispatchEvent(new Event("focus")));
+    check("press: another row is repainted meanwhile", await until(async () => (await rowOf("Client 02").textContent()).includes("In use"), 3000));
     check("press: the button is the same node", await remove.evaluate((n) => n.marker === true));
     await page.mouse.up();
     check("press: and releasing on it asks", await until(async () => app.commands.length === before + 1, 2000));
@@ -640,7 +647,7 @@ await settle(check, [
   }],
   ["settings: a read under way does not undo a deletion", async () => {
     app.profiles.push({ id: "p-stale", name: "stale", available: true, reason: "" });
-    await page.locator("#settings-open").click();
+    await openSettings();
     await act("stale", "Delete").click();
     const confirm = flow.locator("[data-focus=profile-confirm]");
     await until(async () => (await confirm.getAttribute("aria-disabled")) === null, 3000);
@@ -648,7 +655,7 @@ await settle(check, [
     app.holdList = new Promise((resolve) => { release = resolve; });
     const lists = app.lists;
     await page.evaluate(() => dispatchEvent(new Event("focus")));
-    await until(async () => app.lists === lists + 1, 2000);
+    check("overlap: a read is under way", await until(async () => app.lists === lists + 1, 2000));
     await confirm.click();
     check("overlap: the deletion is reported with the profile gone", await noticeHas("was deleted") && await rowOf("stale").count() === 0);
     release();
@@ -656,7 +663,47 @@ await settle(check, [
     check("overlap: and the older answer does not bring it back", await rowOf("stale").count() === 0
       && (await settings.locator(".settings-rail [data-section=profiles] .badge").textContent()) === String(app.profiles.length));
   }],
+  ["settings: an export leaves no maintenance behind", async () => {
+    await settings.locator(".dialog-strip .icon-button").click();
+    await openSettings();
+    const target = app.profiles.find((p) => p.name === "Client 04");
+    const enabled = async () => {
+      for (const label of ["Switch", "Export", "Delete"]) {
+        if ((await act("Client 04", label).getAttribute("aria-disabled")) === "true") return false;
+      }
+      return !(await rowOf("Client 04").textContent()).includes("maintenance");
+    };
+    // The list is read while the copy holds the board, which is free again
+    // before the copy is answered.
+    const copyDuringRead = async () => {
+      app.delay["export.confirm"] = 1500;
+      const before = sent("export", "confirm");
+      await flow.locator("[data-focus=profile-confirm]").click();
+      await until(async () => sent("export", "confirm") === before + 1, 2000);
+      Object.assign(target, { available: false, reason: "maintenance" });
+      await readProfiles();
+      Object.assign(target, { available: true, reason: "" });
+    };
+    const preview = async () => {
+      await act("Client 04", "Export").click();
+      await flow.locator("[data-focus=profile-choose]").click();
+      await flow.locator(".profile-path").waitFor();
+    };
+    await preview();
+    await copyDuringRead();
+    await flow.locator("[data-focus=profile-done]").click();
+    check("export: the row is free again after a copy", await until(enabled, 3000));
+    await preview();
+    app.replies["export.confirm"] = [409, { error: "profile_busy", message: "Try again in a moment.", retry: true }];
+    await copyDuringRead();
+    await until(async () => (await flow.textContent()).includes("Try again in a moment."), 3000);
+    await flow.locator("[data-focus=profile-cancel]").click();
+    check("export: and after a refusal", await until(enabled, 3000));
+    app.delay = {};
+  }],
   ["settings: switch from a row", async () => {
+    if (await settings.count()) await settings.locator(".dialog-strip .icon-button").click();
+    await openSettings();
     app.switchReply = [409, { error: "profile_unavailable" }];
     await act("Default", "Switch").click();
     check("switch: a refusal stays, says why and keeps the focus", await noticeHas("stayed on this profile") && await settings.count() === 1 && (await focused()) === "profile-switch:p-default");
