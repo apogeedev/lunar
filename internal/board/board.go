@@ -121,12 +121,7 @@ func (s *Store) Card(ctx context.Context, id string) (CardDetail, error) {
 	if i < 0 {
 		return CardDetail{}, fmt.Errorf("card %q: %w", id, ErrCardNotFound)
 	}
-	detail := CardDetail{Card: cards[i], ProjectName: Unassigned, ColumnName: columnNames[cards[i].Column]}
-	for _, p := range projects {
-		if p.Slug == detail.Project {
-			detail.ProjectName = p.Label
-		}
-	}
+	detail := detailOf(projects, cards[i])
 	if err := s.addRecord(ctx, &detail); err != nil {
 		if errors.Is(err, bdd.ErrNotFound) {
 			err = ErrCardNotFound
@@ -136,12 +131,68 @@ func (s *Store) Card(ctx context.Context, id string) (CardDetail, error) {
 	return detail, nil
 }
 
+// CardForDisplay returns the card with id for reading its details, archived or
+// not. Unlike Card, which launch and resume use to refuse archived cards, an
+// archived record is included along with its notes and project name. A missing
+// card is ErrCardNotFound.
+func (s *Store) CardForDisplay(ctx context.Context, id string) (CardDetail, error) {
+	var projects []Project
+	var record *bdd.Card
+	err := s.locked(ctx, func(c catalog) (err error) {
+		if projects, err = c.projects(ctx); err != nil {
+			return err
+		}
+		record, err = s.cards.GetCard(ctx, id)
+		if errors.Is(err, bdd.ErrNotFound) {
+			return fmt.Errorf("card %q: %w", id, ErrCardNotFound)
+		}
+		return err
+	})
+	if err != nil {
+		return CardDetail{}, err
+	}
+	hidden := map[string]bool{}
+	for _, p := range projects {
+		hidden[p.Slug] = p.Hidden
+	}
+	detail := detailOf(projects, Card{
+		ID:          record.ID,
+		Project:     projectOf(*record, hidden),
+		Column:      columnOf(*record),
+		Title:       record.Title,
+		Description: record.Description,
+		Archived:    slices.Contains(record.Labels, archivedLabel),
+	})
+	if err := s.fillRecord(ctx, &detail, record); err != nil {
+		if errors.Is(err, bdd.ErrNotFound) {
+			err = ErrCardNotFound
+		}
+		return CardDetail{}, fmt.Errorf("card %q: %w", id, err)
+	}
+	return detail, nil
+}
+
+// detailOf projects a board card to its detail display names.
+func detailOf(projects []Project, card Card) CardDetail {
+	detail := CardDetail{Card: card, ProjectName: Unassigned, ColumnName: columnNames[card.Column]}
+	for _, p := range projects {
+		if p.Slug == detail.Project {
+			detail.ProjectName = p.Label
+		}
+	}
+	return detail
+}
+
 // addRecord fills in what the board does not load for every card.
 func (s *Store) addRecord(ctx context.Context, detail *CardDetail) error {
 	record, err := s.cards.GetCard(ctx, detail.ID)
 	if err != nil {
 		return err
 	}
+	return s.fillRecord(ctx, detail, record)
+}
+
+func (s *Store) fillRecord(ctx context.Context, detail *CardDetail, record *bdd.Card) error {
 	notes, err := s.cards.Notes(ctx, detail.ID)
 	if err != nil {
 		return err
@@ -152,6 +203,64 @@ func (s *Store) addRecord(ctx context.Context, detail *CardDetail) error {
 		detail.Notes[i] = Note{Body: note.Body, Author: note.Author, CreatedAt: note.CreatedAt}
 	}
 	return nil
+}
+
+// SearchResult is one card match for the global card search.
+type SearchResult struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Column   Column `json:"column"`
+	Archived bool   `json:"archived"`
+}
+
+const searchLimit = 20
+
+// Search finds the cards of this board matching query, across every project,
+// column and archived state, through bdd's literal substring search. A trimmed
+// blank query returns no results. An exact card ID comes first even when newer
+// cards also match; the rest keep bdd's recency order. At most searchLimit
+// results are returned.
+func (s *Store) Search(ctx context.Context, query string) ([]SearchResult, error) {
+	query = strings.TrimSpace(query)
+	results := make([]SearchResult, 0)
+	if query == "" {
+		return results, nil
+	}
+	var exact *bdd.Card
+	record, err := s.cards.GetCard(ctx, query)
+	switch {
+	case err == nil:
+		exact = record
+	case errors.Is(err, bdd.ErrNotFound):
+	default:
+		return nil, fmt.Errorf("search cards: %w", err)
+	}
+	stored, err := s.cards.SearchCards(ctx, bdd.SearchOptions{Query: query, All: true, Limit: searchLimit})
+	if err != nil {
+		return nil, fmt.Errorf("search cards: %w", err)
+	}
+	if exact != nil {
+		results = append(results, searchResult(*exact))
+	}
+	for _, record := range stored {
+		if exact != nil && record.ID == exact.ID {
+			continue
+		}
+		if len(results) == searchLimit {
+			break
+		}
+		results = append(results, searchResult(record))
+	}
+	return results, nil
+}
+
+func searchResult(record bdd.Card) SearchResult {
+	return SearchResult{
+		ID:       record.ID,
+		Title:    record.Title,
+		Column:   columnOf(record),
+		Archived: slices.Contains(record.Labels, archivedLabel),
+	}
 }
 
 // Read returns the current board. Archived cards and cards of hidden projects

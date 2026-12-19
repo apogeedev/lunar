@@ -119,6 +119,13 @@ export async function moveCard(id, project, column) {
   });
 }
 
+// Finds this profile's cards matching query, across projects, columns and
+// archived cards. Resolves to [{ id, title, column, archived }], at most 20.
+export async function searchCards(query, { signal } = {}) {
+  const path = `/api/cards/search?${new URLSearchParams({ q: query })}`;
+  return (await (await request(path, { signal })).json()).results;
+}
+
 // Resolves to a card with its projectName, columnName, dates and notes.
 export async function loadCard(id) {
   return (await request(`/api/cards/${encodeURIComponent(id)}`)).json();

@@ -24,7 +24,7 @@ function summary(run) {
 
 // The actions of an entry: its transcript, and for an ended one Resume and Change
 // agent. `act` is what to do with them; `info` is { live, options } for the run.
-function actions(card, run, info, act) {
+function actions(card, run, info, act, readOnly) {
   const ended = run.state === "ended";
   const when = runTimes(run.createdAt, run.endedAt);
   const link = el("a", {
@@ -38,7 +38,7 @@ function actions(card, run, info, act) {
     event.preventDefault();
     act.open(run.id);
   });
-  const shown = entryActions(run, info.live ? { live: true } : info.options);
+  const shown = readOnly ? { resume: false, change: false, always: false, note: "" } : entryActions(run, info.live ? { live: true } : info.options);
   const label = `${runtimeName(run.runtime)}, ${when}`;
   const resume = shown.resume
     ? [button("Resume", { class: "resume", "aria-label": `Resume ${label}` }, () => act.resume(run))]
@@ -51,12 +51,12 @@ function actions(card, run, info, act) {
   return el("div", { class: "entry-actions" }, link, ...resume, ...change);
 }
 
-function entry(card, run, info, act) {
+function entry(card, run, info, act, readOnly) {
   const ended = run.state === "ended";
   const when = runTimes(run.createdAt, run.endedAt);
   const state = ended ? el("span", { class: "ended" }, "ended") : chip(liveState(run));
   const from = run.parentRuntime ? [el("span", {}, `Continued from ${runtimeName(run.parentRuntime)}`)] : [];
-  const shown = entryActions(run, info.live ? { live: true } : info.options);
+  const shown = readOnly ? { resume: false, change: false, always: false, note: "" } : entryActions(run, info.live ? { live: true } : info.options);
   return el("li", { class: ended ? "" : "live", "data-run": run.id },
     el("div", { class: "entry-head" },
       el("strong", {}, runtimeName(run.runtime)),
@@ -65,7 +65,7 @@ function entry(card, run, info, act) {
       el("span", { class: "when" }, when),
       state),
     summary(run),
-    actions(card, run, info, act),
+    actions(card, run, info, act, readOnly),
     ...(!info.live && shown.note ? [el("p", { class: "resume-note" }, shown.note)] : []),
     el("p", { class: "resume-error", role: "alert" }));
 }
@@ -75,7 +75,7 @@ function entry(card, run, info, act) {
 // the keyboard to its entry, reading further pages as needed. `resumed(run)` shows
 // the run a resume made, `change(run)` opens the picker for an ended run, and
 // `jump(run)` shows the run that holds the card.
-export function cardConversations(card, first, open, { resumed = () => {}, change = () => {}, jump = () => {} } = {}) {
+export function cardConversations(card, first, open, { resumed = () => {}, change = () => {}, jump = () => {}, readOnly = false } = {}) {
   const count = el("span", { class: "mono" });
   const list = el("ul");
   const empty = el("p", { class: "no-history mono", hidden: "" }, "No conversations yet");
@@ -98,7 +98,7 @@ export function cardConversations(card, first, open, { resumed = () => {}, chang
   let reading = null;
 
   const live = () => [...runs.values()].some((run) => run.state !== "ended");
-  const draw = (run) => entry(card, run, { live: live(), options: options.get(run.id) }, act);
+  const draw = (run) => entry(card, run, { live: live(), options: options.get(run.id) }, act, readOnly);
 
   // Draws an entry again, keeping the keyboard on the control it was on.
   function redraw(id) {
@@ -127,7 +127,7 @@ export function cardConversations(card, first, open, { resumed = () => {}, chang
 
   // Reads what each ended entry can be continued with, one at a time.
   async function ask() {
-    if (asking) return;
+    if (asking || readOnly) return;
     asking = true;
     try {
       for (const [id, run] of runs) {

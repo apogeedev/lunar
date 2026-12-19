@@ -149,8 +149,16 @@ func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) r
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("GET /api/cards/search", func(w http.ResponseWriter, r *http.Request) {
+		results, err := store.Search(r.Context(), r.URL.Query().Get("q"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	})
 	mux.HandleFunc("GET /api/cards/{id}", func(w http.ResponseWriter, r *http.Request) {
-		card, err := store.Card(r.Context(), r.PathValue("id"))
+		card, err := store.CardForDisplay(r.Context(), r.PathValue("id"))
 		if err != nil {
 			writeError(w, err)
 			return

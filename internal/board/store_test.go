@@ -871,3 +871,206 @@ func TestRetitleRefusesAnotherSchema(t *testing.T) {
 		t.Errorf("%d events, %d before, %v", len(got), len(events), err)
 	}
 }
+
+func searchIDs(results []SearchResult) []string {
+	ids := make([]string, len(results))
+	for i, result := range results {
+		ids[i] = result.ID
+	}
+	return ids
+}
+
+func TestSearchAcrossFieldsAndCards(t *testing.T) {
+	s := open(t, t.TempDir())
+	project(t, s, "shown", 0)
+	project(t, s, "hidden", 1)
+
+	titleCard := card(t, s, "shown", "Title marker alpha", "")
+	descriptionCard := card(t, s, "", "Description card", "Description marker beta")
+	noteCard := card(t, s, "", "Note card", "")
+	_, err := s.cards.AddNote(ctx, bdd.AddNote{CardID: noteCard.ID, Body: "Note marker gamma", Author: "qa"})
+	must(t, err)
+	hiddenCard := card(t, s, "hidden", "Hidden card", "")
+	must(t, s.RemoveProject(ctx, "hidden"))
+	archivedCard := card(t, s, "shown", "Archived card", "")
+	must(t, s.Move(ctx, archivedCard.ID, "shown", Done))
+	_, err = s.cards.AddNote(ctx, bdd.AddNote{CardID: archivedCard.ID, Body: "Archived marker delta", Author: "qa"})
+	must(t, err)
+	must(t, s.Archive(ctx, archivedCard.ID))
+	unassignedCard := card(t, s, "", "Unassigned card", "Unassigned marker epsilon")
+
+	for _, tc := range []struct {
+		name   string
+		query  string
+		wantID string
+	}{
+		{"full ID", titleCard.ID, titleCard.ID},
+		{"partial ID", titleCard.ID[3 : len(titleCard.ID)-2], titleCard.ID},
+		{"title", "Title marker alpha", titleCard.ID},
+		{"description", "Description marker beta", descriptionCard.ID},
+		{"note", "Note marker gamma", noteCard.ID},
+		{"hidden project", "Hidden card", hiddenCard.ID},
+		{"archived note", "Archived marker delta", archivedCard.ID},
+		{"unassigned", "Unassigned marker epsilon", unassignedCard.ID},
+		{"trimmed query", "  Note marker gamma  ", noteCard.ID},
+	} {
+		results, err := s.Search(ctx, tc.query)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !slices.Contains(searchIDs(results), tc.wantID) {
+			t.Fatalf("%s: got %+v, want %s", tc.name, results, tc.wantID)
+		}
+		for _, result := range results {
+			if result.ID == archivedCard.ID && !result.Archived {
+				t.Fatalf("%s: archived flag missing in %+v", tc.name, result)
+			}
+			if result.ID == archivedCard.ID && result.Column != Done {
+				t.Fatalf("%s: archived column = %q, want %q", tc.name, result.Column, Done)
+			}
+		}
+	}
+
+	archivedResults, err := s.Search(ctx, "Archived marker delta")
+	must(t, err)
+	if len(archivedResults) != 1 || archivedResults[0].ID != archivedCard.ID || !archivedResults[0].Archived || archivedResults[0].Column != Done || archivedResults[0].Title != "Archived card" {
+		t.Fatalf("archived search = %+v", archivedResults)
+	}
+	blank, err := s.Search(ctx, " \t\n ")
+	must(t, err)
+	if blank == nil || len(blank) != 0 {
+		t.Fatalf("blank search = %#v", blank)
+	}
+}
+
+func TestSearchIsLiteral(t *testing.T) {
+	s := open(t, t.TempDir())
+	literal := card(t, s, "", "has_attachment:true", "100% (draft) under_score [x]")
+	other := card(t, s, "", "100 percent draft", "")
+
+	for _, query := range []string{"has_attachment:true", "100%", "under_score", "(draft)"} {
+		results, err := s.Search(ctx, query)
+		must(t, err)
+		if got := searchIDs(results); !slices.Equal(got, []string{literal.ID}) {
+			t.Errorf("Search(%q) = %v, want [%s] (other %s)", query, got, literal.ID, other.ID)
+		}
+	}
+}
+
+func TestSearchPrioritizesExactIDAndTruncates(t *testing.T) {
+	s := open(t, t.TempDir())
+	target := card(t, s, "", "Target card", "")
+	for i := range 21 {
+		card(t, s, "", "Reference "+fmt.Sprint(i), "refers to "+target.ID)
+	}
+	results, err := s.Search(ctx, target.ID)
+	must(t, err)
+	if len(results) != searchLimit {
+		t.Fatalf("results = %d, want %d", len(results), searchLimit)
+	}
+	if results[0].ID != target.ID || results[0].Title != "Target card" {
+		t.Fatalf("first result = %+v, want exact %s", results[0], target.ID)
+	}
+	seen := map[string]bool{}
+	for _, result := range results {
+		if seen[result.ID] {
+			t.Fatalf("duplicate result %s", result.ID)
+		}
+		seen[result.ID] = true
+	}
+	direct, err := s.cards.SearchCards(ctx, bdd.SearchOptions{Query: target.ID, All: true, Limit: searchLimit})
+	must(t, err)
+	want := []string{target.ID}
+	for _, record := range direct {
+		if record.ID == target.ID {
+			continue
+		}
+		if len(want) == searchLimit {
+			break
+		}
+		want = append(want, record.ID)
+	}
+	if got := searchIDs(results); !slices.Equal(got, want) {
+		t.Fatalf("results = %v, want %v", got, want)
+	}
+
+	// More than the limit matches: exactly the first 20 in bdd's order, with the
+	// newest archived card among them.
+	for i := range 24 {
+		c := card(t, s, "", "Overflow marker "+fmt.Sprint(i), "")
+		if i == 23 {
+			must(t, s.Move(ctx, c.ID, "", Done))
+			must(t, s.Archive(ctx, c.ID))
+		}
+	}
+	truncated, err := s.Search(ctx, "Overflow marker")
+	must(t, err)
+	if len(truncated) != searchLimit {
+		t.Fatalf("truncated results = %d, want %d", len(truncated), searchLimit)
+	}
+	direct, err = s.cards.SearchCards(ctx, bdd.SearchOptions{Query: "Overflow marker", All: true})
+	must(t, err)
+	want = want[:0]
+	for _, record := range direct {
+		if len(want) == searchLimit {
+			break
+		}
+		want = append(want, record.ID)
+	}
+	if got := searchIDs(truncated); !slices.Equal(got, want) {
+		t.Fatalf("truncated = %v, want %v", got, want)
+	}
+	if !slices.ContainsFunc(truncated, func(result SearchResult) bool { return result.Archived }) {
+		t.Fatal("archived match missing from truncated results")
+	}
+}
+
+func TestSearchSeparateProfilesStaySeparate(t *testing.T) {
+	first := open(t, t.TempDir())
+	second := open(t, t.TempDir())
+	firstCard := card(t, first, "", "Shared profile marker first", "")
+	secondCard := card(t, second, "", "Shared profile marker second", "")
+	firstResults, err := first.Search(ctx, "Shared profile marker")
+	must(t, err)
+	if got := searchIDs(firstResults); !slices.Equal(got, []string{firstCard.ID}) {
+		t.Fatalf("first profile = %v", got)
+	}
+	secondResults, err := second.Search(ctx, "Shared profile marker")
+	must(t, err)
+	if got := searchIDs(secondResults); !slices.Equal(got, []string{secondCard.ID}) {
+		t.Fatalf("second profile = %v", got)
+	}
+	cross, err := first.Search(ctx, secondCard.ID)
+	must(t, err)
+	if len(cross) != 0 {
+		t.Fatalf("first profile found another profile's card: %+v", cross)
+	}
+}
+
+func TestCardForDisplayReadsArchived(t *testing.T) {
+	s := open(t, t.TempDir())
+	project(t, s, "atlas", 0)
+	c := card(t, s, "atlas", "Archived title", "line one\nline two")
+	_, err := s.cards.AddNote(ctx, bdd.AddNote{CardID: c.ID, Body: "recorded note", Author: "qa"})
+	must(t, err)
+	must(t, s.Move(ctx, c.ID, "atlas", Done))
+	must(t, s.Archive(ctx, c.ID))
+
+	detail, err := s.CardForDisplay(ctx, c.ID)
+	must(t, err)
+	if detail.ID != c.ID || detail.Title != "Archived title" || detail.Description != "line one\nline two" ||
+		detail.Project != "atlas" || detail.ProjectName != "Label atlas" || detail.Column != Done || detail.ColumnName != "Done" ||
+		!detail.Archived || detail.CreatedAt.IsZero() || detail.UpdatedAt.IsZero() ||
+		len(detail.Notes) != 1 || detail.Notes[0].Body != "recorded note" || detail.Notes[0].Author != "qa" {
+		t.Fatalf("archived display = %+v", detail)
+	}
+	if _, err := s.Card(ctx, c.ID); !errors.Is(err, ErrCardNotFound) {
+		t.Fatalf("Card archived = %v, want ErrCardNotFound", err)
+	}
+	if _, err := s.CardForDisplay(ctx, "lunar-missing"); !errors.Is(err, ErrCardNotFound) {
+		t.Fatalf("CardForDisplay missing = %v, want ErrCardNotFound", err)
+	}
+	if b := read(t, s); b.CardCount != 0 || b.Columns[3].Count != 0 {
+		t.Fatalf("archived card shown on board: %+v", b)
+	}
+}

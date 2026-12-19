@@ -2,7 +2,7 @@ import { ARROW, clickSequence, dismissOutside, icon } from "./dom.js";
 import { finishSend, initLauncher, openLauncher, unsentTexts } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
-import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadRuns, loadVersion } from "./adapter.js";
+import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadRuns, loadVersion, searchCards } from "./adapter.js";
 import { cardTitle, conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich, showTitles } from "./conversation.js";
 import { openBugReport } from "./bug-report.js";
 import { openContinuation } from "./continuation.js";
@@ -111,8 +111,12 @@ const reachable = (node) => node?.closest(".cells[hidden]")
 
 function focusCard(id, options) {
   loadThrough(id);
-  reachable(cardButton(id))?.focus(options);
+  const target = reachable(cardButton(id));
+  target?.focus(options);
+  return Boolean(target);
 }
+
+const searchField = () => document.getElementById("card-search-input");
 
 // The card lists of the board by listKey(), one for each cell with cards:
 // { node, cell, column, top, loaded, placed }. `top` is how far the list is
@@ -304,7 +308,7 @@ const laterRun = (a, b) => (!a || (b && Date.parse(b.createdAt) > Date.parse(a.c
 let leaveCard = () => {};
 
 // Opens the card details, with `focusRun` on that entry of its conversations.
-async function showCard(id, { focusRun } = {}) {
+async function showCard(id, { focusRun, fromSearch = false } = {}) {
   if (openingCard || document.querySelector("dialog")) return;
   openingCard = true;
   const opener = clickSequence();
@@ -372,18 +376,26 @@ async function showCard(id, { focusRun } = {}) {
       dialog.close();
       continueWithAnother(card, run, { card: id, run: run.id });
     },
+    readOnly: Boolean(card.archived),
   });
   const body = card
     ? [
-        el("div", { class: "card-head" }, el("span", { class: `stage mono ${card.column}` }, card.columnName), title, cardDates(card)),
+        el("div", { class: "card-head" },
+          el("div", { class: "card-tags" },
+            el("span", { class: `stage mono ${card.column}` }, card.columnName),
+            ...(card.archived ? [el("span", { class: "archived-badge mono" }, "Archived")] : []),
+          ),
+          title,
+          cardDates(card),
+        ),
         cardSection("Description", true, [card.description.trim() ? rich(card.description) : el("p", { class: "empty" }, "No description")]),
         ...(card.notes.length ? [cardNotes(card.notes)] : []),
-        cardAction(card, live, () => {
+        ...(card.archived ? [] : [cardAction(card, live, () => {
           leaving = true;
           dialog.close();
           if (live) openConversation(id, laterRun(live, liveRun(id)));
           else launch(card);
-        }),
+        })]),
         conversations.node,
       ]
     : [title];
@@ -403,7 +415,7 @@ async function showCard(id, { focusRun } = {}) {
     // Closed by the user, so a reload does not bring it back.
     if (history.state?.reopen) history.replaceState(null, "");
     if (conversationOpen()) focusConversation();
-    else focusCard(id);
+    else if (!focusCard(id) && fromSearch) searchField()?.focus();
   });
   if (focusRun) conversations?.focus(focusRun);
 }
@@ -1348,6 +1360,163 @@ reopen();
 // A click on one of the Mac app's notifications: the run, or with null the
 // card's conversation.
 onCommand("open", (card, run) => showRun(card, run));
+
+// The global card search beside Settings: a combobox over a listbox of results.
+const SEARCH_DEBOUNCE_MS = 120;
+const SEARCH_COLUMNS = { draft: "Draft", in_progress: "In progress", in_review: "In review", done: "Done" };
+
+function initCardSearch() {
+  const input = document.getElementById("card-search-input");
+  const popup = document.getElementById("card-search-popup");
+  const status = document.getElementById("card-search-status");
+  const list = document.getElementById("card-search-listbox");
+  if (!input || !popup || !status || !list) return;
+  let timer = 0;
+  let controller = null;
+  let generation = 0;
+  let results = [];
+  let active = -1;
+
+  function setOpen(shown) {
+    popup.hidden = !shown;
+    input.setAttribute("aria-expanded", String(shown));
+    if (!shown) input.removeAttribute("aria-activedescendant");
+  }
+
+  function clearList() {
+    list.replaceChildren();
+    list.hidden = true;
+    results = [];
+    active = -1;
+    input.removeAttribute("aria-activedescendant");
+  }
+
+  function stopPending() {
+    clearTimeout(timer);
+    timer = 0;
+    controller?.abort();
+    controller = null;
+  }
+
+  function dismiss() {
+    stopPending();
+    generation++;
+    clearList();
+    status.textContent = "";
+    status.hidden = true;
+    setOpen(false);
+  }
+
+  function showMessage(text) {
+    clearList();
+    status.textContent = text;
+    status.hidden = false;
+    setOpen(true);
+  }
+
+  const columnName = (key) => current?.columns.find((column) => column.key === key)?.name ?? SEARCH_COLUMNS[key] ?? key;
+  const optionId = (index) => `card-search-option-${index}`;
+
+  function setActive(index) {
+    if (!results.length) return;
+    active = ((index % results.length) + results.length) % results.length;
+    [...list.children].forEach((node, i) => node.setAttribute("aria-selected", String(i === active)));
+    input.setAttribute("aria-activedescendant", optionId(active));
+    list.children[active]?.scrollIntoView({ block: "nearest" });
+  }
+
+  function render() {
+    list.replaceChildren(...results.map((result, index) => {
+      const option = el("li", {
+        id: optionId(index), class: "search-result", role: "option", "aria-selected": "false", "data-id": result.id,
+      },
+        el("span", { class: "search-result-title" }, result.title),
+        el("span", { class: "search-result-meta mono" },
+          el("span", { class: "search-result-id" }, result.id),
+          el("span", { class: "search-result-column" }, columnName(result.column)),
+          ...(result.archived ? [el("span", { class: "search-result-archived" }, "Archived")] : []),
+        ),
+      );
+      option.addEventListener("mousedown", (event) => event.preventDefault());
+      option.addEventListener("click", () => choose(index));
+      return option;
+    }));
+    status.textContent = "";
+    status.hidden = true;
+    list.hidden = results.length === 0;
+    setOpen(results.length > 0);
+  }
+
+  function choose(index) {
+    const result = results[index];
+    if (!result) return;
+    const id = result.id;
+    dismiss(); // close the popup before opening the detail
+    showCard(id, { fromSearch: true });
+  }
+
+  async function search(query, gen) {
+    const request = new AbortController();
+    controller = request;
+    try {
+      const found = await searchCards(query, { signal: request.signal });
+      if (gen !== generation) return;
+      results = Array.isArray(found) ? found : [];
+      active = -1;
+      if (!results.length) showMessage("No matches");
+      else render();
+    } catch (error) {
+      if (gen !== generation || request.signal.aborted || error.name === "AbortError") return;
+      console.warn(error);
+      showMessage("Couldn’t search. Try again.");
+    } finally {
+      if (controller === request) controller = null;
+    }
+  }
+
+  function onInput() {
+    const query = input.value.trim();
+    stopPending();
+    const gen = ++generation;
+    clearList();
+    if (!query) {
+      status.textContent = "";
+      status.hidden = true;
+      setOpen(false);
+      return;
+    }
+    showMessage("Searching…");
+    timer = setTimeout(() => { timer = 0; void search(query, gen); }, SEARCH_DEBOUNCE_MS);
+  }
+
+  input.addEventListener("input", onInput);
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    if (event.key === "ArrowDown") {
+      if (!results.length) return;
+      event.preventDefault();
+      setActive(active < 0 ? 0 : active + 1);
+    } else if (event.key === "ArrowUp") {
+      if (!results.length) return;
+      event.preventDefault();
+      setActive(active < 0 ? results.length - 1 : active - 1);
+    } else if (event.key === "Enter") {
+      if (!results.length) return;
+      event.preventDefault();
+      choose(active >= 0 ? active : 0);
+    } else if (event.key === "Escape") {
+      if (popup.hidden) return;
+      event.preventDefault();
+      dismiss();
+    }
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if (popup.hidden || popup.contains(event.target) || input.contains(event.target)) return;
+    dismiss();
+  });
+}
+
+initCardSearch();
 
 let failed = false;
 try {

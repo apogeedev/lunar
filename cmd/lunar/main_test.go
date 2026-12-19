@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -198,18 +199,99 @@ func TestCardAPI(t *testing.T) {
 	}
 }
 
+func TestSearchAPI(t *testing.T) {
+	handler, store := testHandler(t)
+	ctx := context.Background()
+	searchable, err := store.CreateCard(ctx, "", "Searchable title", "Description has_attachment:true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived, err := store.CreateCard(ctx, "", "Archived search hit", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Move(ctx, archived.ID, "", board.Done); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Archive(ctx, archived.ID); err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:7420"+path, nil))
+		return rec
+	}
+	do := func(path string, status int, contains ...string) string {
+		t.Helper()
+		rec := get(path)
+		if rec.Code != status {
+			t.Errorf("GET %s: status %d, body %q", path, rec.Code, rec.Body.String())
+		}
+		for _, want := range contains {
+			if !strings.Contains(rec.Body.String(), want) {
+				t.Errorf("GET %s: body %q lacks %q", path, rec.Body.String(), want)
+			}
+		}
+		return rec.Body.String()
+	}
+
+	if got := strings.TrimSpace(do("/api/cards/search", http.StatusOK)); got != `{"results":[]}` {
+		t.Errorf("blank search = %q", got)
+	}
+	if got := strings.TrimSpace(do("/api/cards/search?q=%20%09", http.StatusOK)); got != `{"results":[]}` {
+		t.Errorf("whitespace search = %q", got)
+	}
+
+	body := do("/api/cards/search?q="+url.QueryEscape("Searchable title"), http.StatusOK)
+	var out struct {
+		Results []map[string]any `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Results) != 1 {
+		t.Fatalf("results = %+v", out.Results)
+	}
+	result := out.Results[0]
+	if len(result) != 4 || result["id"] != searchable.ID || result["title"] != "Searchable title" ||
+		result["column"] != "draft" || result["archived"] != false {
+		t.Errorf("result = %#v", result)
+	}
+	for _, field := range []string{"description", "notes", "projectName", "count", "hasMore"} {
+		if strings.Contains(body, `"`+field+`"`) {
+			t.Errorf("result has %q: %s", field, body)
+		}
+	}
+
+	if got := do("/api/cards/search?q="+url.QueryEscape("has_attachment:true"), http.StatusOK); !strings.Contains(got, `"id":"`+searchable.ID+`"`) {
+		t.Errorf("literal punctuation search = %s", got)
+	}
+	archivedBody := do("/api/cards/search?q="+url.QueryEscape("Archived search hit"), http.StatusOK)
+	if !strings.Contains(archivedBody, `"id":"`+archived.ID+`"`) || !strings.Contains(archivedBody, `"column":"done"`) || !strings.Contains(archivedBody, `"archived":true`) {
+		t.Errorf("archived search = %s", archivedBody)
+	}
+	do("/api/cards/search?q="+url.QueryEscape("no such marker"), http.StatusOK, `"results":[]`)
+	do("/api/cards/search?q="+url.QueryEscape(searchable.ID), http.StatusOK, `"id":"`+searchable.ID+`"`)
+}
+
 func TestArchiveAPI(t *testing.T) {
 	handler, store := testHandler(t)
 	card, err := store.CreateCard(context.Background(), "", "title", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	do := func(method, path string, status int, contains string) {
+	do := func(method, path string, status int, contains ...string) {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest(method, "http://127.0.0.1:7420"+path, nil))
-		if rec.Code != status || !strings.Contains(rec.Body.String(), contains) {
+		if rec.Code != status {
 			t.Errorf("%s %s: status %d, body %q", method, path, rec.Code, rec.Body.String())
+		}
+		for _, want := range contains {
+			if !strings.Contains(rec.Body.String(), want) {
+				t.Errorf("%s %s: body %q lacks %q", method, path, rec.Body.String(), want)
+			}
 		}
 	}
 	archive := "/api/cards/" + card.ID + "/archive"
@@ -221,7 +303,14 @@ func TestArchiveAPI(t *testing.T) {
 	do("POST", archive, http.StatusNoContent, "")
 	do("POST", archive, http.StatusNoContent, "")
 	do("GET", "/api/board", http.StatusOK, `"cardCount":0`)
-	do("GET", "/api/cards/"+card.ID, http.StatusNotFound, "card_not_found")
+	do("GET", "/api/cards/"+card.ID, http.StatusOK, `"archived":true`, `"title":"title"`, `"column":"done"`, `"columnName":"Done"`, `"notes":[]`)
+	do("GET", "/api/cards/lunar-missing", http.StatusNotFound, "card_not_found")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("POST", "http://127.0.0.1:7420/api/cards/"+card.ID+"/move", strings.NewReader(`{"project":"","column":"draft"}`)))
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "card_not_found") {
+		t.Errorf("move archived: status %d, body %q", rec.Code, rec.Body.String())
+	}
+	do("GET", "/api/board", http.StatusOK, `"cardCount":0`)
 }
 
 func TestMoveAPI(t *testing.T) {

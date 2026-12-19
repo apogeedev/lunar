@@ -523,3 +523,30 @@ func TestRunInDataFolderContinuesThere(t *testing.T) {
 		t.Fatalf("continue: %+v, %v", next, err)
 	}
 }
+
+func TestArchivedCardRefusesLaunchAndContinue(t *testing.T) {
+	f := newFixture(t, "")
+	ctx := context.Background()
+	source := f.ended()
+	if err := f.store.Move(ctx, f.card.ID, "", board.Done); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Archive(ctx, f.card.ID); err != nil {
+		t.Fatal(err)
+	}
+	starts := len(f.adapter.starts)
+	if _, err := f.c.Launch(ctx, f.request("k-archived")); !errors.Is(err, board.ErrCardNotFound) {
+		t.Fatalf("launch archived = %v, want ErrCardNotFound", err)
+	}
+	if _, err := f.c.Continue(ctx, f.continuation("k-resumed", source, runs.StartHandoff)); !errors.Is(err, board.ErrCardNotFound) {
+		t.Fatalf("continue archived = %v, want ErrCardNotFound", err)
+	}
+	if len(f.adapter.starts) != starts {
+		t.Fatal("an archived card started a session")
+	}
+	for _, key := range []string{"k-archived", "k-resumed"} {
+		if _, err := f.c.runs.ByKey(ctx, f.card.ID, key); !errors.Is(err, runs.ErrNotFound) {
+			t.Fatalf("archived card reserved %s: %v", key, err)
+		}
+	}
+}

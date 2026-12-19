@@ -30,6 +30,13 @@
     <header>
       <h1>Overview</h1>
       <p id="totals" class="mono"></p>
+      <div class="search" id="card-search" role="search">
+        <input id="card-search-input" class="search-input" type="text" role="combobox" placeholder="Search..." aria-label="Search cards" aria-autocomplete="list" aria-expanded="false" aria-controls="card-search-listbox" autocomplete="off" spellcheck="false">
+        <div id="card-search-popup" class="search-popup" hidden>
+          <p id="card-search-status" class="search-status" role="status"></p>
+          <ul id="card-search-listbox" class="search-results" role="listbox" aria-label="Search results" hidden></ul>
+        </div>
+      </div>
       <button id="settings-open" type="button" class="icon-button settings-open" aria-label="Settings" title="Settings">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2 4h7M12.5 4H14M2 8h1.5M7 8h7M2 12h9M14 12h0"/><circle cx="10.5" cy="4" r="1.5"/><circle cx="5.25" cy="8" r="1.5"/><circle cx="12.5" cy="12" r="1.5"/></svg>
       </button>
