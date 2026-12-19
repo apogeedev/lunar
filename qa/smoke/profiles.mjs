@@ -46,6 +46,8 @@ const app = {
   commands: [], // every import, export and delete body
   replies: {}, // "command.action" -> [status, body] to answer the next such call with
   delay: {}, // "command.action" -> ms
+  lists: 0,
+  holdList: null, // a promise the next list answer waits for, holding what it read
 };
 for (let i = 1; i <= 14; i++) app.profiles.push({ id: `p-extra-${i}`, name: `Client ${String(i).padStart(2, "0")}`, available: true, reason: "" });
 const listed = () => ({ active: app.active, generation: app.generation, profiles: app.profiles.map((p) => ({ ...p, active: p.id === app.active })) });
@@ -65,7 +67,16 @@ async function asMac(context) {
   await context.route(`${base}/platform.js`, (route) => route.fulfill({ contentType: "text/javascript", body: macPlatform }));
   await context.route(`${base}/api/desktop/profiles`, async (route) => {
     const request = route.request();
-    if (request.method() === "GET") return route.fulfill({ json: listed() });
+    if (request.method() === "GET") {
+      app.lists++;
+      const snapshot = structuredClone(listed());
+      if (app.holdList) {
+        const release = app.holdList;
+        app.holdList = null;
+        await release;
+      }
+      return route.fulfill({ json: snapshot });
+    }
     const { name } = request.postDataJSON();
     app.creates.push(name);
     if (app.createDelay) await new Promise((r) => setTimeout(r, app.createDelay));
@@ -563,12 +574,87 @@ await settle(check, [
     })());
     app.replies["delete.confirm"] = [500, { error: "delete_failed" }];
     await confirm.click();
-    check("delete: a failure says so and nothing is gone", await noticeHas("Nothing was changed") && await gone() && await rowOf("work").count() === 1);
+    check("delete: a failure says so and nothing is gone", await noticeHas("couldn’t finish deleting") && await gone() && await rowOf("work").count() === 1);
     await act("work", "Delete").click();
     await until(async () => (await confirm.getAttribute("aria-disabled")) === null, 3000);
     await confirm.click();
     check("delete: a retry deletes, and the list, badge and focus follow", await noticeHas("was deleted") && await rowOf("work").count() === 0
       && (await settings.locator(".settings-rail [data-section=profiles] .badge").textContent()) === String(app.profiles.length) && await focused() === "profiles-anchor");
+  }],
+  ["settings: live agents turn Delete and Export off until they end", async () => {
+    if (await settings.count()) await settings.locator(".dialog-strip .icon-button").click();
+    await page.locator("#settings-open").click();
+    await section.locator(".profile-row").first().waitFor();
+    const off = async (name, label) => (await act(name, label).getAttribute("aria-disabled")) === "true";
+    const current = app.profiles.find((p) => p.id === app.active);
+    const other = app.profiles.find((p) => p.name === "Client 03");
+    current.liveAgents = other.liveAgents = true;
+    const refresh = () => page.evaluate(() => dispatchEvent(new Event("focus")));
+    await refresh();
+    check("live: an inactive profile offers Switch only, and says why", await until(async () => await off("Client 03", "Delete"), 3000) && await off("Client 03", "Export")
+      && !(await off("Client 03", "Switch")) && (await rowOf("Client 03").textContent()).includes("idle ones included"));
+    check("live: the current one cannot be exported", await off(current.name, "Export") && (await rowOf(current.name).textContent()).includes("End them to export"));
+    const before = app.commands.length;
+    await act("Client 03", "Delete").click({ force: true });
+    await act(current.name, "Export").click({ force: true });
+    check("live: neither starts a flow", await flow.count() === 0 && app.commands.length === before);
+    current.liveAgents = other.liveAgents = false;
+    await refresh();
+    check("live: they are offered again once the agents end", await until(async () => !(await off("Client 03", "Delete")), 3000)
+      && !(await off("Client 03", "Export")) && !(await off(current.name, "Export")));
+    await settings.locator(".dialog-strip .icon-button").click();
+  }],
+  ["settings: a press and the focus survive late updates", async () => {
+    await page.locator("#settings-open").click();
+    await section.locator(".profile-row").first().waitFor();
+    const remove = act("Client 03", "Delete");
+    await remove.scrollIntoViewIfNeeded();
+    await remove.evaluate((n) => { n.marker = true; });
+    const before = app.commands.length;
+    const box = await remove.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    // Another row changes while the pointer is down.
+    app.profiles.find((p) => p.name === "Client 02").available = false;
+    app.profiles.find((p) => p.name === "Client 02").reason = "busy";
+        await page.evaluate(() => dispatchEvent(new Event("focus")));
+    await until(async () => (await rowOf("Client 02").textContent()).includes("In use"), 3000);
+    check("press: the button is the same node", await remove.evaluate((n) => n.marker === true));
+    await page.mouse.up();
+    check("press: and releasing on it asks", await until(async () => app.commands.length === before + 1, 2000));
+    await flow.waitFor();
+    await page.keyboard.press("Escape");
+    await gone();
+    app.profiles.find((p) => p.name === "Client 02").available = true;
+    app.profiles.find((p) => p.name === "Client 02").reason = "";
+
+    app.delay["export.choose"] = 1200;
+    await act("Client 03", "Export").click();
+    await flow.locator("[data-focus=profile-choose]").click();
+    await settings.locator(".settings-rail [data-section=runtimes]").click();
+    const elsewhere = await focused();
+    await flow.locator(".profile-path").waitFor({ state: "attached" });
+    check("focus: a late preview does not take it from another section", elsewhere !== "profile-cancel" && await focused() === elsewhere, `${elsewhere} -> ${await focused()}`);
+    app.delay = {};
+    await settings.locator(".dialog-strip .icon-button").click();
+  }],
+  ["settings: a read under way does not undo a deletion", async () => {
+    app.profiles.push({ id: "p-stale", name: "stale", available: true, reason: "" });
+    await page.locator("#settings-open").click();
+    await act("stale", "Delete").click();
+    const confirm = flow.locator("[data-focus=profile-confirm]");
+    await until(async () => (await confirm.getAttribute("aria-disabled")) === null, 3000);
+    let release;
+    app.holdList = new Promise((resolve) => { release = resolve; });
+    const lists = app.lists;
+    await page.evaluate(() => dispatchEvent(new Event("focus")));
+    await until(async () => app.lists === lists + 1, 2000);
+    await confirm.click();
+    check("overlap: the deletion is reported with the profile gone", await noticeHas("was deleted") && await rowOf("stale").count() === 0);
+    release();
+    await page.waitForTimeout(300);
+    check("overlap: and the older answer does not bring it back", await rowOf("stale").count() === 0
+      && (await settings.locator(".settings-rail [data-section=profiles] .badge").textContent()) === String(app.profiles.length));
   }],
   ["settings: switch from a row", async () => {
     app.switchReply = [409, { error: "profile_unavailable" }];

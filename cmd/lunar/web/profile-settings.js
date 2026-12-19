@@ -13,7 +13,7 @@ import { deleteProfileCommand, exportProfileCommand, importProfileCommand } from
 import { button, el, icon } from "./dom.js";
 import { holdBusy, profile, saveAll } from "./platform.js";
 import { CREATE_LABEL, NAME_ERRORS, MAX_NAME, checkName } from "./profile-model.js";
-import { onProfiles, profileBadge, profileForm, profileList, profilesShown, refreshProfiles } from "./profile-menu.js";
+import { forgetProfile, onProfiles, ownsFocus, profileBadge, profileForm, profileList, profilesShown, refreshProfiles } from "./profile-menu.js";
 import * as words from "./profile-settings-model.js";
 import { switchProfile } from "./profiles.js";
 
@@ -26,16 +26,18 @@ export function createProfileSettings({ repaint }) {
   if (!profilesShown) return null;
   let section, head, notice, body; // the node, built anew for each dialog
   let createButton, importButton;
+  let rowList, rows; // the list and its rows by profile ID
   let flow = null; // { node, focus(), held(), dispose(), valid?(list) }
   let loadFailed = false;
   let switching = false;
   let loads = 0;
   onProfiles(() => { loadFailed = false; repaint(); });
 
-  async function load() {
+  // `fresh` after a change, so that an older read cannot answer for it.
+  async function load({ fresh = false } = {}) {
     const mine = ++loads;
     try {
-      await refreshProfiles();
+      await refreshProfiles({ fresh });
       if (mine === loads) loadFailed = false;
     } catch (error) {
       console.warn(error);
@@ -57,6 +59,14 @@ export function createProfileSettings({ repaint }) {
     node?.scrollIntoView({ block: "nearest", behavior: "instant" });
   };
 
+  // Replaces what a panel shows after an answer, moving the focus to `target`
+  // only if the panel still has it.
+  function show(node, content, target) {
+    const owned = ownsFocus(node);
+    node.replaceChildren(content);
+    if (owned) focus(target);
+  }
+
   // --- The list ---
 
   function build() {
@@ -68,46 +78,93 @@ export function createProfileSettings({ repaint }) {
       createButton, importButton);
     notice = el("p", { class: "settings-notice", role: "status" });
     body = el("div", { class: "profile-body" });
+    rows = new Map();
+    rowList = el("ul", { class: "profile-rows", "aria-label": "Profiles" });
     section = el("section", { id: "profiles", "aria-labelledby": "profiles-anchor" },
       head,
       el("p", { class: "profile-intro settings-intro" }, "Each profile is a separate board. Folders that agents work in are set in Folders."),
       notice, body);
   }
 
-  function action(label, name, key, why, hintId, run) {
-    const node = button(label, { "aria-label": name, "data-focus": key }, () => {
+  const setAttr = (node, name, value) => {
+    if (!value) node.removeAttribute(name);
+    else if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+  };
+  const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+
+  function action(label, key, run) {
+    const node = button(label, { "data-focus": key }, () => {
       if (node.getAttribute("aria-disabled") !== "true" && !switching) run();
     });
-    if (why || switching) node.setAttribute("aria-disabled", "true");
-    if (why) {
-      node.title = why;
-      if (hintId) node.setAttribute("aria-describedby", hintId);
-    }
     return node;
   }
 
-  function row(entry, profiles) {
-    const { id, name } = entry;
-    const state = words.rowState(entry, profiles, profile);
-    const hintId = state.hint ? `profile-hint-${id}` : "";
-    const title = el("h3", {}, el("span", { class: "profile-name" }, name));
-    if (state.current) title.append(el("span", { class: "profile-current" }, "Current"));
+  // A row's nodes last as long as its profile is listed, and are only changed
+  // where they differ, so a poll cannot interrupt a press on a button.
+  function makeRow(id) {
+    const nameNow = () => profileList()?.profiles.find((p) => p.id === id)?.name;
+    const name = el("span", { class: "profile-name" });
+    const current = el("span", { class: "profile-current" }, "Current");
+    const title = el("h3", {}, name);
+    const why = el("p", { id: `profile-hint-${id}`, class: "profile-why" });
     const text = el("div", { class: "profile-text" }, title);
-    if (state.hint) text.append(el("p", { id: hintId, class: "profile-why" }, state.hint));
-    const remove = action("Delete", `Delete ${name}`, `profile-delete:${id}`, state.delete, hintId, () => askDelete(id, name));
+    const go = action("Switch", `profile-switch:${id}`, () => switchTo(id));
+    const save = action("Export to folder…", `profile-export:${id}`, () => start(exportFlow, id, nameNow()));
+    const remove = action("Delete", `profile-delete:${id}`, () => askDelete(id, nameNow()));
     remove.classList.add("profile-delete");
-    return el("li", { class: "profile-row", "data-id": id, ...(state.current ? { "aria-current": "true" } : {}) },
-      profileBadge(name, { size: "large" }),
-      text,
-      el("div", { class: "profile-actions" },
-        action("Switch", `Switch to ${name}`, `profile-switch:${id}`, state.switch, hintId, () => switchTo(id)),
-        action("Export to folder…", `Export to folder: ${name}`, `profile-export:${id}`, state.export, hintId, () => start(exportFlow, id, name)),
-        remove));
+    let badge = el("span");
+    const node = el("li", { class: "profile-row", "data-id": id }, badge, text, el("div", { class: "profile-actions" }, go, save, remove));
+
+    function paint(entry, profiles) {
+      const state = words.rowState(entry, profiles, profile);
+      const nextBadge = profileBadge(entry.name, { size: "large" });
+      if (!badge.isEqualNode(nextBadge)) {
+        badge.replaceWith(nextBadge);
+        badge = nextBadge;
+      }
+      setText(name, entry.name);
+      if (!state.current) current.remove();
+      else if (!current.isConnected && current.parentNode !== title) title.append(current);
+      setAttr(node, "aria-current", state.current ? "true" : "");
+      setText(why, state.hint);
+      if (!state.hint) why.remove();
+      else if (why.parentNode !== text) text.append(why);
+      for (const [control, label, off] of [
+        [go, `Switch to ${entry.name}`, state.switch],
+        [save, `Export to folder: ${entry.name}`, state.export],
+        [remove, `Delete ${entry.name}`, state.delete],
+      ]) {
+        setAttr(control, "aria-label", label);
+        setAttr(control, "aria-disabled", off || switching ? "true" : "");
+        setAttr(control, "title", off);
+        setAttr(control, "aria-describedby", off && state.hint ? why.id : "");
+      }
+    }
+    return { node, paint };
+  }
+
+  // The list's rows, brought up to date without moving those that stay.
+  function paintRows({ profiles }) {
+    const listed = new Set(profiles.map((p) => p.id));
+    for (const [id, row] of rows) {
+      if (listed.has(id)) continue;
+      row.node.remove();
+      rows.delete(id);
+    }
+    let next = rowList.firstChild;
+    for (const entry of profiles) {
+      if (!rows.has(entry.id)) rows.set(entry.id, makeRow(entry.id));
+      const row = rows.get(entry.id);
+      row.paint(entry, profiles);
+      if (row.node === next) next = next.nextSibling;
+      else rowList.insertBefore(row.node, next);
+    }
+    return rowList;
   }
 
   function listing() {
     const list = profileList();
-    if (list) return el("ul", { class: "profile-rows", "aria-label": "Profiles" }, ...list.profiles.map((p) => row(p, list.profiles)));
+    if (list) return paintRows(list);
     if (!loadFailed) return el("p", { class: "settings-intro" }, "Loading…");
     return el("div", { class: "profile-failed" },
       el("p", { class: "settings-notice" }, "Couldn’t load your profiles."),
@@ -126,8 +183,7 @@ export function createProfileSettings({ repaint }) {
     createButton.hidden = importButton.hidden = Boolean(flow);
     const next = flow?.node ?? listing();
     const shown = body.firstChild;
-    // A panel is its own node and is left alone; a list unchanged keeps its
-    // nodes, so a poll cannot interrupt a press on one of its buttons.
+    // A panel and the list are their own nodes and are left in place.
     if (shown !== next && (flow || !shown?.isEqualNode(next))) body.replaceChildren(next);
     if (key && !section.contains(document.activeElement)) focus(find(key) ?? find("profiles-anchor"));
   }
@@ -150,7 +206,7 @@ export function createProfileSettings({ repaint }) {
     } catch (error) {
       console.warn(error);
       if (error.code !== "switching") say(error.message);
-      load();
+      load({ fresh: true });
     }
     switching = false;
     repaint();
@@ -171,11 +227,12 @@ export function createProfileSettings({ repaint }) {
   // Ends the flow and returns to the list, with the focus on `key`.
   function end(mine, key, message = "", failed = true) {
     if (flow !== mine) return;
+    const owned = ownsFocus(mine.node);
     flow.dispose();
     flow = null;
     say(message, failed);
     repaint();
-    focus(find(key) ?? find("profiles-anchor"));
+    if (owned) focus(find(key) ?? find("profiles-anchor"));
   }
 
   function frame(title, ...children) {
@@ -264,11 +321,10 @@ export function createProfileSettings({ repaint }) {
         }
         choose();
       });
-      node.replaceChildren(frame("Import from a folder",
+      show(node, frame("Import from a folder",
         ...paragraphs("Choose the folder of a Lunar board that is not running. It is copied into a new, independent profile.",
           words.COPY_WARNING, words.COPY_LIMITS, words.NO_LIVE_AGENTS),
-        form));
-      input.focus();
+        form), input);
     }
 
     async function choose() {
@@ -311,15 +367,14 @@ export function createProfileSettings({ repaint }) {
       const confirm = button("Import", { class: "primary", "data-focus": "profile-confirm" }, (event) => {
         if (event.detail <= 1) copy(found, [cancel, back, confirm]);
       });
-      node.replaceChildren(frame("Review the folder",
+      show(node, frame("Review the folder",
         ...paragraphs("Import only a folder you trust: its saved folder paths and permission mode apply to the new profile.",
           "This makes an independent copy. Later changes to one never reach the other."),
         facts,
         ...(found.settings.yolo ? [el("p", { class: "profile-yolo" }, words.YOLO_WARNING)] : []),
         ...found.notes.map((line) => el("p", {}, line)),
         el("p", { class: "profile-status", role: "status" }),
-        actions(cancel, back, confirm)));
-      focus(cancel);
+        actions(cancel, back, confirm)), cancel);
     }
 
     async function copy(found, buttons) {
@@ -336,7 +391,7 @@ export function createProfileSettings({ repaint }) {
       } catch (error) {
         release();
         console.warn(error);
-        await load();
+        await load({ fresh: true });
         if (flow !== mine) return;
         if (!error.status) return end(mine, "profile-import", `Lunar couldn’t tell whether “${found.name}” was imported. Check the list before trying again.`);
         const text = words.transferError(error, "import");
@@ -345,7 +400,7 @@ export function createProfileSettings({ repaint }) {
         return;
       }
       release();
-      await load();
+      await load({ fresh: true });
       // Settings was closed meanwhile: the profile is in the list, not opened.
       if (flow !== mine) return;
       if (!made.available) return end(mine, "profile-import", `“${made.name}” was imported, but isn’t available yet.`);
@@ -408,12 +463,11 @@ export function createProfileSettings({ repaint }) {
       drop();
       step = "intro";
       const choose = button("Choose destination folder…", { class: "primary", "data-focus": "profile-choose" }, pick);
-      node.replaceChildren(frame(title,
+      show(node, frame(title,
         ...paragraphs("Lunar makes a new folder, in one you choose, with an independent copy of this profile.",
           words.COPY_WARNING, words.COPY_LIMITS, words.NO_LIVE_AGENTS),
         el("p", { class: "notice profile-status", role: "status" }, message),
-        actions(button("Cancel", { "data-focus": "profile-cancel" }, leave), choose)));
-      focus(choose);
+        actions(button("Cancel", { "data-focus": "profile-cancel" }, leave), choose)), choose);
     }
 
     async function pick() {
@@ -450,13 +504,12 @@ export function createProfileSettings({ repaint }) {
       const confirm = button(message ? "Try again" : "Export", { class: "primary", "data-focus": "profile-confirm" }, (event) => {
         if (event.detail <= 1) copy(found, [cancel, confirm]);
       });
-      node.replaceChildren(frame(title,
+      show(node, frame(title,
         el("p", {}, "The copy goes into this new folder:"),
         el("p", { class: "profile-path mono" }, found.destination),
         ...found.notes.map((line) => el("p", {}, line)),
         el("p", { class: "notice profile-status", role: "status" }, message),
-        actions(cancel, confirm)));
-      focus(cancel);
+        actions(cancel, confirm)), cancel);
     }
 
     async function copy(found, buttons) {
@@ -491,12 +544,11 @@ export function createProfileSettings({ repaint }) {
     function done(answer) {
       step = "done";
       const close = button("Done", { class: "primary", "data-focus": "profile-done" }, leave);
-      node.replaceChildren(frame(title,
+      show(node, frame(title,
         el("p", { role: "status" }, "Exported to:"),
         el("p", { class: "profile-path mono" }, answer.path),
         ...answer.notes.map((line) => el("p", {}, line)),
-        actions(close)));
-      focus(close);
+        actions(close)), close);
     }
 
     Object.assign(mine, {
@@ -550,7 +602,7 @@ export function createProfileSettings({ repaint }) {
 
     const failed = async (error) => {
       console.warn(error);
-      await load();
+      await load({ fresh: true });
       end(mine, back, words.deleteError(error.code, name, Boolean(error.status)));
     };
 
@@ -569,9 +621,10 @@ export function createProfileSettings({ repaint }) {
         return failed(error);
       }
       release();
-      await load();
+      forgetProfile(id);
+      await load({ fresh: true });
       end(mine, "profiles-anchor", result.cleanup === "incomplete"
-        ? `“${name}” was deleted, but some of its files are still on disk. Lunar removes them at the next start.`
+        ? `“${name}” was deleted, but some of its files are still on disk. Lunar tries again to remove them at the next start.`
         : `“${name}” was deleted.`, result.cleanup === "incomplete");
     }
 

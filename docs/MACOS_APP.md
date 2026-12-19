@@ -411,8 +411,10 @@ held selection. Delete asks the app for its token first, so a refusal is said
 before the question, and Cancel has the focus. Export of the current profile
 runs the Quit saves (`saveAll`) before it sends `saved: true`.
 
-The list does not say which profiles have live agents; Delete and Export learn it
-from the app's refusal and explain it.
+The list's `liveAgents` turns Delete and Export off, with the reason, for a board
+with a run that has not ended; Switch stays. The app still checks on submit. Rows
+keep their nodes across reads, a read made after a change supersedes older ones,
+and a late answer moves the focus only if its panel still has it.
 
 ### Switch hardening
 

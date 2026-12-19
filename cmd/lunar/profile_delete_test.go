@@ -233,6 +233,35 @@ func TestDeleteRefusesAnyLiveAgentAndNeverEndsOne(t *testing.T) {
 	}
 }
 
+func TestProfileListSaysWhichBoardsHaveLiveAgents(t *testing.T) {
+	x := threeBoards(t)
+	live := func() map[string]bool {
+		out := map[string]bool{}
+		for _, p := range x.c.Profiles().Profiles {
+			out[p.ID] = p.LiveAgents
+		}
+		return out
+	}
+	x.f.mu.Lock()
+	x.f.live[x.def.ID], x.f.live[x.a.ID] = 1, 2
+	x.f.liveErr[x.b.ID] = errors.New("the store cannot be read")
+	x.f.mu.Unlock()
+	if got := live(); !got[x.def.ID] || !got[x.a.ID] || got[x.b.ID] {
+		t.Errorf("shown, other and uncountable: %v", got)
+	}
+	x.f.mu.Lock()
+	clear(x.f.live)
+	x.f.mu.Unlock()
+	if got := live(); got[x.def.ID] || got[x.a.ID] {
+		t.Errorf("after they ended: %v", got)
+	}
+	for _, st := range x.c.Status() {
+		if st.Leases != 0 {
+			t.Errorf("%s keeps a lease", st.Name)
+		}
+	}
+}
+
 func TestDeleteRefusesWhatDoesNotRunOrIsHeld(t *testing.T) {
 	x := threeBoards(t)
 	ctx := context.Background()

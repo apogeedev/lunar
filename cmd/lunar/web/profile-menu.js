@@ -19,7 +19,8 @@ const CROSS = "M4.5 4.5l7 7M11.5 4.5l-7 7";
 const RETRY_MS = [1000, 3000, 10000, 30000];
 
 let list = null; // the last list read: { active, profiles }
-let reading = null; // the read under way
+let reading = null; // the newest read under way
+let reads = 0; // how many were started
 let failures = 0;
 let retryTimer = null;
 const watchers = new Set();
@@ -46,28 +47,53 @@ export function onProfiles(watch) {
   return () => watchers.delete(watch);
 }
 
+function publish(next) {
+  list = next;
+  paintAll();
+  for (const watch of [...watchers]) {
+    try { watch(list); } catch (error) { console.error(error); }
+  }
+}
+
 // Reads the list again, and redraws every button and watcher with it. Reads
-// that overlap share one request. Resolves with the list; rejects if it
-// couldn't be read, keeping the last one shown.
-export function refreshProfiles() {
+// that overlap share one request, unless `fresh`: after a change, a read under
+// way may hold what was there before, so a new one is made and the older
+// answer is dropped. Resolves with the list; rejects if it couldn't be read,
+// keeping the last one shown.
+export function refreshProfiles({ fresh = false } = {}) {
   if (!profilesShown) return Promise.resolve(null);
-  reading ??= listProfiles().then((next) => {
-    list = next;
+  if (reading && !fresh) return reading;
+  const mine = ++reads;
+  // A superseded read answers with what the newer one does.
+  const superseded = () => reading ?? list;
+  const read = listProfiles().then((next) => {
+    if (mine !== reads) return superseded();
     failures = 0;
-    paintAll();
-    for (const watch of [...watchers]) {
-      try { watch(list); } catch (error) { console.error(error); }
-    }
+    publish(next);
     return list;
-  }).catch((error) => {
+  }, (error) => {
+    if (mine !== reads) return superseded();
     // Until a first list arrives the button has nothing to show; keep trying.
     if (!list && !retryTimer) {
       retryTimer = setTimeout(() => { retryTimer = null; refreshProfiles().catch(() => {}); }, RETRY_MS[Math.min(failures, RETRY_MS.length - 1)]);
       failures++;
     }
     throw error;
-  }).finally(() => { reading = null; });
-  return reading;
+  }).finally(() => { if (mine === reads) reading = null; });
+  reading = read;
+  return read;
+}
+
+// Drops a profile the app has said is deleted, ahead of the next read.
+export function forgetProfile(id) {
+  if (list) publish({ ...list, profiles: list.profiles.filter((p) => p.id !== id) });
+}
+
+// Whether the focus is still on `node`, on something that holds it, or nowhere,
+// so that a late answer may move it without taking it from elsewhere.
+export function ownsFocus(node) {
+  const active = document.activeElement;
+  return !active || node.contains(active) || active.contains(node);
 }
 
 function paintAll() {
@@ -80,7 +106,7 @@ export function initProfileMenu({ notice } = {}) {
   if (!profilesShown) return;
   if (notice) say = notice;
   // A failed switch may leave a profile that was created meanwhile.
-  onSwitch((event) => { if (event.phase === "failed") refreshProfiles().catch(() => {}); });
+  onSwitch((event) => { if (event.phase === "failed") refreshProfiles({ fresh: true }).catch(() => {}); });
   // Coming back to the window: a profile may have started, stopped or been made.
   window.addEventListener("focus", () => { if (!switchActive()) refreshProfiles().catch(() => {}); });
   refreshProfiles().catch(console.warn);
@@ -228,8 +254,8 @@ export function profileForm({ onCancel } = {}) {
       const shown = createFailure(failure);
       if (shown.field) fieldError(shown.field);
       else status.textContent = shown.notice;
-      input.focus();
-      refreshProfiles().catch(() => {});
+      if (ownsFocus(form)) input.focus();
+      refreshProfiles({ fresh: true }).catch(() => {});
     }
   });
 

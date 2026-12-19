@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/profile"
@@ -20,9 +21,12 @@ import (
 //
 //	GET  /api/desktop/profiles
 //	  200 {"active": id, "generation": n, "profiles": [
-//	        {"id", "name", "active", "available", "reason"}]}
+//	        {"id", "name", "active", "available", "reason", "liveAgents"}]}
 //	  reason is "" when the board runs, else one of opening, busy, missing,
 //	  damaged, unsafe, failed, maintenance, quitting. No path is ever returned.
+//	  liveAgents is true if a running board has a run that has not ended, idle
+//	  ones included, so that it can be neither exported nor deleted. It only
+//	  advises the page; both commands check again.
 //	POST /api/desktop/profiles {"name": "..."}
 //	  201 {"id", "name", "active": false, "available", "reason"}   created
 //	  400 invalid | invalid_name   409 name_exists   503 shutting_down
@@ -44,6 +48,8 @@ type ProfileInfo struct {
 	Active    bool   `json:"active"`
 	Available bool   `json:"available"`
 	Reason    string `json:"reason"`
+	// LiveAgents is only set by the list.
+	LiveAgents bool `json:"liveAgents"`
 }
 
 // ProfileList is the answer of GET /api/desktop/profiles.
@@ -134,7 +140,9 @@ func infoOf(st BoardStatus) ProfileInfo {
 func (c *coordinator) Profiles() ProfileList {
 	out := ProfileList{Profiles: []ProfileInfo{}}
 	for _, st := range c.Status() {
-		out.Profiles = append(out.Profiles, infoOf(st))
+		info := infoOf(st)
+		info.LiveAgents = info.Available && c.hasLiveAgents(st.ID)
+		out.Profiles = append(out.Profiles, info)
 		if st.Active {
 			out.Active = st.ID
 		}
@@ -144,6 +152,23 @@ func (c *coordinator) Profiles() ProfileList {
 	out.Generation = c.gen
 	c.mu.Unlock()
 	return out
+}
+
+// hasLiveAgents says whether the board counts a run that has not ended. A board
+// that cannot be asked now says false: export and delete check for themselves.
+func (c *coordinator) hasLiveAgents(id string) bool {
+	lease, err := c.Acquire(id)
+	if err != nil {
+		return false
+	}
+	defer lease.Release()
+	if lease.Service.Live == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	n, err := lease.Service.Live(ctx)
+	return err == nil && n > 0
 }
 
 // CreateProfile adds an empty board named name and starts it. Once the board is

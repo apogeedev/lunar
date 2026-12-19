@@ -49,7 +49,9 @@ import (
 //	                        or disconnected. None is ever stopped.
 //	409 profile_changed     its name or folder is not what was confirmed
 //	503 maintenance         the board is being exported or otherwise held
-//	500 delete_failed       storage failed; the board is back as it was
+//	500 delete_failed       storage failed; the board is usually back as it was,
+//	                        but if the catalog had started removing it, it may
+//	                        be gone or stay down until the next start
 //
 // # Order
 //

@@ -3,23 +3,27 @@
 // qa/settings/profile-settings-model.test.mjs tests them.
 import { reasonText } from "./profile-model.js";
 
+const LIVE_AGENTS = "It has agents that haven’t ended, idle ones included.";
+
 // What a row of the list offers. Each action is "" when it may be taken, else
 // why not; `hint` is what the row says about that, or "".
 export function rowState(profile, profiles, current) {
   const isCurrent = profile.id === current;
   const why = profile.available ? "" : reasonText(profile.reason);
   const last = !profiles.some((other) => other.id !== profile.id && other.available);
+  const live = profile.liveAgents ? LIVE_AGENTS : "";
   const state = {
     current: isCurrent,
     switch: isCurrent ? "This is the current profile." : why,
-    export: why,
-    delete: isCurrent ? "Switch to another profile to delete this one." : why || (last ? "Lunar keeps at least one profile." : ""),
+    export: why || live,
+    delete: isCurrent ? "Switch to another profile to delete this one." : why || live || (last ? "Lunar keeps at least one profile." : ""),
     hint: "",
   };
   // The current board is always shown running: what the list says of it can lag.
-  if (isCurrent) state.export = "";
-  if (isCurrent) state.hint = "To delete it, switch to another profile first.";
+  if (isCurrent) state.export = live;
+  if (isCurrent) state.hint = live ? `${live} End them to export it. To delete it, switch to another profile first.` : "To delete it, switch to another profile first.";
   else if (why) state.hint = `${why}. It can’t be opened, exported or deleted now.`;
+  else if (live) state.hint = `${live} Switch to it and end them to export or delete it.`;
   else if (last) state.hint = "Lunar keeps at least one profile, so this one can’t be deleted.";
   return state;
 }
@@ -41,7 +45,7 @@ const DELETE_ERRORS = {
   workspace_inside: (name) => `A folder used by agents is inside the files of “${name}”. Remove it in Folders first.`,
   maintenance: (name) => `“${name}” is busy with another operation. Try again in a moment.`,
   shutting_down: () => "Lunar is quitting.",
-  delete_failed: (name) => `Lunar couldn’t delete “${name}”. Nothing was changed. Try again.`,
+  delete_failed: (name) => `Lunar couldn’t finish deleting “${name}”. It may be partly done: check the list, and restart Lunar if the profile is unavailable.`,
   stale_profile: () => "The profile shown changed. Nothing was deleted.",
 };
 

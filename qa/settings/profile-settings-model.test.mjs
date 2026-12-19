@@ -19,6 +19,19 @@ test("another idle profile offers everything", () => {
   assert.deepEqual(rowState(profiles[1], profiles, "a"), { current: false, switch: "", export: "", delete: "", hint: "" });
 });
 
+test("live agents, idle ones included, turn off Delete and Export but not Switch", () => {
+  const profiles = [board("a", { liveAgents: true }), board("b", { liveAgents: true })];
+  const other = rowState(profiles[1], profiles, "a");
+  assert.equal(other.switch, "");
+  assert.match(other.export, /idle ones included/);
+  assert.match(other.delete, /idle ones included/);
+  assert.match(other.hint, /Switch to it and end them/);
+  const current = rowState(profiles[0], profiles, "a");
+  assert.match(current.export, /idle ones included/);
+  assert.match(current.delete, /Switch to another profile/);
+  assert.match(current.hint, /End them to export it/);
+});
+
 test("an unavailable profile offers nothing and says why", () => {
   const profiles = [board("a"), board("b", { available: false, reason: "busy" })];
   const state = rowState(profiles[1], profiles, "a");
@@ -39,7 +52,8 @@ test("Default is deleted like any other", () => {
 test("delete refusals name the profile, and a lost answer claims nothing", () => {
   assert.match(deleteError("profile_busy", "Work"), /“Work”.*idle/);
   assert.match(deleteError("confirmation_invalid", "Work"), /Nothing was deleted/);
-  assert.match(deleteError("something_new", "Work"), /couldn’t delete “Work”/);
+  assert.match(deleteError("something_new", "Work"), /couldn’t finish deleting “Work”/);
+  assert.doesNotMatch(deleteError("delete_failed", "Work"), /Nothing was/);
   assert.match(deleteError(undefined, "Work", false), /couldn’t tell whether “Work” was deleted/);
 });
 
