@@ -211,7 +211,9 @@ refuses live runs); `cmd/lunar/profile_notify_test.go` covers their identifiers.
 Exporting, importing as such and deletion are not covered here.
 
 To check that failures fail and clean up, with both agents live and the window
-hidden, both of these must exit 1:
+hidden, both of these must exit 1. Each prints an `injected --fail=…` line only if
+the setup before it passed and the failure was the one asked for; `all.mjs`
+rejects a run without it:
 
 ```sh
 node qa/desktop/profiles.mjs --fail=timeout     # a wait that never ends

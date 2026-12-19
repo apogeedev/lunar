@@ -23,7 +23,11 @@ if (obstacle) {
   process.exit(2);
 }
 
-const { check, finish } = reporter();
+const { check: report, finish } = reporter();
+let failures = 0;
+const check = (name, ok, detail) => { if (!ok) failures++; report(name, ok, detail); };
+// Set once an asked-for failure is about to be made, after a setup without one.
+let injected = false;
 const step = (name) => console.log(`\n${name}`);
 const evidence = (text) => console.log(`       ${text}`);
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
@@ -77,6 +81,13 @@ const menu = (app) => app.evaluate(() => [...document.querySelectorAll(".profile
   highlighted: node.classList.contains("active"), badge: node.querySelector(".profile-badge")?.textContent ?? "",
 })));
 
+// A posted key is handled after the driver has answered: nothing else may be
+// touched before the menu is gone, or the Escape closes what was opened since.
+const menuClosed = (app) => until(async () => {
+  const b = await button(app, "read");
+  return b.expanded === "false" && b.focused && (await menu(app)).length === 0;
+}, 5000);
+
 async function choose(app, id) {
   await noPageErrors(app);
   await app.wait("the profile button", () => [...document.querySelectorAll("button.profile-button")].some((b) => b.checkVisibility()));
@@ -113,6 +124,17 @@ const readTurns = (file) => { try { return readFileSync(file, "utf8").trim().spl
 const delivered = (run, ...texts) => JSON.stringify(readTurns(run.record)) === JSON.stringify(texts);
 const notices = (desktop) => readTurns(join(desktop.notices, "log.jsonl"));
 const shown = (desktop) => notices(desktop).filter((entry) => entry.op === "deliver");
+// A click on the recorded notification, reporting only what it carries.
+const clickOn = (app, entry) => app.notificationClick(entry.card, entry.run, entry.profile);
+// Whether the click opened the conversation of exactly that run, `said` being in it.
+async function opens(app, name, entry, said, ms = 10000) {
+  await shows(app, entry.profile);
+  const want = `#conversation=${entry.card}&run=${entry.run}`;
+  const read = () => app.evaluate(() => ({ hash: location.hash, card: document.querySelector(".conversation .card-link")?.textContent ?? null, text: document.querySelector(".conversation")?.textContent ?? "" }));
+  let page;
+  const found = await until(async () => { page = await read(); return page.hash === want && page.card === entry.card && page.text.includes(said); }, ms);
+  check(name, found, `wanted ${want} with "${said}", got ${page?.hash} of ${page?.card}`);
+}
 
 async function newCard(app, project, text) {
   const lane = `section.lane[aria-label="${project}"]`;
@@ -251,7 +273,7 @@ async function headerAndForm(desktop, app, main) {
   await app.key("ArrowDown");
   check("↓ moves the highlight", await until(async () => (await menu(app))[1]?.highlighted, 5000));
   await app.key("Escape");
-  check("Escape closes the menu and returns the focus", await until(async () => { const b = await button(app, "read"); return b.expanded === "false" && b.focused; }, 5000));
+  check("Escape closes the menu and returns the focus", await menuClosed(app));
 
   const open = async () => {
     await app.key("Enter");
@@ -290,6 +312,7 @@ async function headerAndForm(desktop, app, main) {
   items = await menu(app);
   check("the menu lists both in order, Work checked, creation last", items.map((i) => i.label).join("|") === "Default|Work|Create new profile..." && !items[0].checked && items[1].checked, JSON.stringify(items));
   await app.key("Escape");
+  if (!(await menuClosed(app))) throw new Error("Escape did not close Work's menu");
   return work;
 }
 
@@ -462,7 +485,8 @@ async function background(desktop, app, ids, a, b, report) {
   check("and Work's agent got nothing of it", delivered(b, b.prompt), JSON.stringify(readTurns(b.record)));
   const mine = shown(desktop).slice(before);
   check("Default, not shown, notifies with Lunar in front", mine.length === 1 && mine[0].profile === ids.main && mine[0].subtitle === "Default" && mine[0].title === "Agent finished"
-    && mine[0].run === a.id && mine[0].id === `${ids.main}:${a.id}`, JSON.stringify(mine));
+    && mine[0].card === a.card && mine[0].run === a.id && mine[0].id === `${ids.main}:${a.id}`, JSON.stringify(mine));
+  const finished = mine[0];
   const window = await app.window();
   check("Lunar is in front", window.key === 1 && window.active === 1, JSON.stringify(window));
   report(b, "working");
@@ -470,9 +494,10 @@ async function background(desktop, app, ids, a, b, report) {
   report(b, "idle");
   await sleep(quiet);
   check("Work, shown in front, does not notify", shown(desktop).length === before + 1, JSON.stringify(shown(desktop).slice(before)));
+  return finished;
 }
 
-async function hidden(desktop, app, ids, a, b, seed, report) {
+async function hidden(desktop, app, ids, a, b, seed, report, finished) {
   step("Window hidden: every profile with a switch on notifies, by its own switches");
   const askA = seed(a.root, "start", a.other);
   const askB = seed(b.root, "start", b.other);
@@ -489,16 +514,27 @@ async function hidden(desktop, app, ids, a, b, seed, report) {
   const now = shown(desktop).slice(before);
   const summary = now.map((e) => `${e.profile === ids.main ? "Default" : e.profile === ids.work ? "Work" : e.profile}:${e.title}`).sort().join();
   check("Default asks for input; Work, with input off, only says it finished", summary === "Default:Needs your input,Work:Agent finished", summary);
+  const asked = now.find((e) => e.profile === ids.main);
+  const done = now.find((e) => e.profile === ids.work);
+  check("Default's is of the card and run that ask", asked?.card === a.other && asked?.run === askA, JSON.stringify(asked));
+  check("Work's is of its agent's card and run", done?.card === b.card && done?.run === b.id, JSON.stringify(done));
   const all = shown(desktop);
   check("each identifier carries its profile and run, none repeated", all.every((e) => e.id === `${e.profile}:${e.run}`) && new Set(all.map((e) => e.id + e.title)).size === all.length, JSON.stringify(all));
+  if (!asked) throw new Error("Default's notification of the hidden window was not recorded");
 
-  step("A click on Default's notification while Work is shown");
-  await app.notificationClick(a.card, a.id, ids.main);
+  step("A click on Default's notification while Work is shown and the window hidden");
+  await clickOn(app, asked);
   check("shows the window", await until(async () => (await app.window()).visible === 1, 10000));
-  await shows(app, ids.main);
-  check("switches to Default and its run's conversation", await until(async () => (await hash(app)).startsWith(`#conversation=${a.card}`)
-    && (await app.evaluate(() => document.querySelector(".conversation .card-link")?.textContent)) === a.card, 10000), await hash(app));
+  await opens(app, "switches to Default and the conversation of the run that asks", asked, "Which one?");
   check("which is the selection now", (await profiles(app)).active === ids.main);
+
+  step("A click on the notification Default sent while Work was in front");
+  await overview(app);
+  await front(desktop, app);
+  await switchTo(app, ids.work);
+  await front(desktop, app);
+  await clickOn(app, finished);
+  await opens(app, "switches back to Default and exactly that run", finished, a.prompt);
   await app.wait("the composer", () => Boolean(document.querySelector(".composer textarea")));
   check("with the text typed there before", await until(async () => (await value(app, ".composer textarea")) === "typed on Default, not sent", 5000), String(await value(app, ".composer textarea")));
   seed(a.root, "end", askA);
@@ -507,7 +543,7 @@ async function hidden(desktop, app, ids, a, b, seed, report) {
   await overview(app);
 }
 
-async function relaunch(desktop, app, ids, a, b) {
+async function relaunch(desktop, app, ids, a, b, finished) {
   step("The last selection after a relaunch, then a click that starts the app");
   await front(desktop, app);
   await switchTo(app, ids.work);
@@ -521,9 +557,8 @@ async function relaunch(desktop, app, ids, a, b) {
   const before = shown(desktop).length;
   app = await desktop.launch();
   if (!(await until(async () => (await app.window()).window === 1, 15000))) throw new Error("no window");
-  await app.notificationClick(a.card, a.id, ids.main);
-  await shows(app, ids.main);
-  check("a click as the app starts opens Default's conversation", await until(async () => (await hash(app)).startsWith(`#conversation=${a.card}`), 15000), await hash(app));
+  await clickOn(app, finished);
+  await opens(app, "a click as the app starts opens Default's conversation of that run", finished, a.prompt, 15000);
   await sleep(quiet);
   check("and notifies nothing again", shown(desktop).length === before, JSON.stringify(shown(desktop).slice(before)));
   noListener(desktop, "after the relaunch");
@@ -621,7 +656,12 @@ async function journey(desktop) {
   if (fail) {
     await front(desktop, app);
     await hide(app);
-    evidence(`--fail=${fail}: ${servers.length} agents live, window hidden`);
+    const live = [panes(a.root), panes(b.root)].filter((s) => s.endsWith(" 0"));
+    const window = await app.window();
+    if (failures || live.length !== 2 || window.visible !== 0) {
+      throw new Error(`--fail=${fail} not made: the setup is not whole (${failures} failed checks, ${live.length} live agents, window ${JSON.stringify(window)})`);
+    }
+    injected = true;
     if (fail === "interrupt") { process.kill(process.pid, "SIGINT"); await sleep(60000); }
     await app.wait("something that never comes (--fail=timeout)", () => false, null, 3000);
     throw new Error(`--fail=${fail} did not make the run fail`);
@@ -633,9 +673,9 @@ async function journey(desktop) {
   await preferences(desktop, app, ids);
   await sameIDs(desktop, app, ids, old);
   await drafts(desktop, app, ids);
-  await background(desktop, app, ids, a, b, report);
-  await hidden(desktop, app, ids, a, b, seed, report);
-  app = await relaunch(desktop, app, ids, a, b);
+  const finished = await background(desktop, app, ids, a, b, report);
+  await hidden(desktop, app, ids, a, b, seed, report, finished);
+  app = await relaunch(desktop, app, ids, a, b, finished);
   await secondLaunch(desktop, app, ids, a, b);
   app = await restartBoth(desktop, app, ids, a, b, report);
   check("the same two tmux servers and agents throughout", panes(a.root) === servers[0] && panes(b.root) === servers[1], `${panes(a.root)} / ${panes(b.root)}`);
@@ -652,6 +692,9 @@ const timer = setTimeout(() => stop(new Error(`not finished within ${limit} ms`)
 try {
   await Promise.race([journey(desktop), stopped]);
 } catch (error) {
+  // all.mjs takes an expected-failure run only with this line.
+  const asked = fail === "interrupt" ? "interrupted by SIGINT" : "waited 3000 ms for something that never comes";
+  if (injected && !failures && error.message?.startsWith(asked)) console.log(`injected --fail=${fail}, with two live agents and the window hidden`);
   check("the journey finishes", false, desktop.sanitized(error.stack ?? String(error)));
   console.log(await desktop.diagnose());
 }
