@@ -72,10 +72,12 @@ export class Desktop {
   #waiting = null; // takes the next app to connect
   #app = null;
   #apps = new Set();
+  #cli = null;
+  #externalRoots = new Set();
 
-  constructor() {
+  constructor({ temporaryDirectory = tmpdir() } = {}) {
     // The space is deliberate: users have them in paths.
-    this.work = realpathSync(mkdtempSync(join(tmpdir(), "lunar desktop-")));
+    this.work = realpathSync(mkdtempSync(join(temporaryDirectory, "lunar desktop-")));
     this.name = basename(this.work);
     // Short, as the path of a socket is limited, and without spaces.
     this.link = realpathSync(mkdtempSync("/tmp/lunar-desktop-"));
@@ -121,6 +123,61 @@ export class Desktop {
   }
 
   #open() { if (this.#closed) throw new Error("the run is over"); }
+
+  // Run the actual folder-based entry point and remember its board for teardown.
+  async launchCLI(root) {
+    this.#open();
+    if (this.#cli) throw new Error("stop the previous CLI first");
+    if (dirname(root) !== this.work || realpathSync(root) !== root) throw new Error("expected a board directly under the private run directory");
+    this.#externalRoots.add(root);
+    const go = execFileSync("/usr/bin/which", ["go"], { encoding: "utf8" }).trim();
+    const cache = JSON.parse(execFileSync(go, ["env", "-json", "GOCACHE", "GOMODCACHE"], { encoding: "utf8", timeout: 10000 }));
+    const child = spawn(join(checkout, "tools/build.sh"), ["--launch", "-addr", "127.0.0.1:0"], {
+      cwd: root, detached: true, stdio: ["ignore", "pipe", "pipe"],
+      env: { ...cache, GOENV: "off", HOME: this.home, PATH: `${this.tools}:${dirname(go)}:/usr/bin:/bin`, TMPDIR: this.work },
+    });
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    const cli = { child, closed };
+    this.#cli = cli;
+    let output = "";
+    let timer;
+    try {
+      const url = await new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("tools/build.sh --launch timed out")), 180000);
+        child.once("error", reject);
+        child.once("close", (code) => reject(new Error(`tools/build.sh --launch exited ${code}: ${output}`)));
+        const read = (data) => {
+          output = (output + data).slice(-8000);
+          const url = output.match(/Lunar Overview (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+          if (url) resolve(url);
+        };
+        child.stdout.on("data", read);
+        child.stderr.on("data", read);
+      });
+      return { url, pid: child.pid, stop: () => this.#stopCLI(cli) };
+    } catch (error) {
+      await this.#stopCLI(cli);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #stopCLI(cli = this.#cli) {
+    if (!cli || this.#cli !== cli) return;
+    const kill = (signal) => {
+      if (!cli.child.pid) return;
+      try { process.kill(-cli.child.pid, signal); } catch (error) { if (error.code !== "ESRCH") throw error; }
+    };
+    kill("SIGINT");
+    let forced = false;
+    const timer = setTimeout(() => { forced = true; kill("SIGKILL"); }, 8000);
+    try { await cli.closed; } finally {
+      clearTimeout(timer);
+      if (this.#cli === cli) this.#cli = null;
+    }
+    if (forced) throw new Error("the folder-based CLI had to be killed");
+  }
 
   // Builds the fixture app with the entry point of testdata/driver.go added. With
   // `doubles`, also with the stand-ins of doubles(), which LUNAR_QA_SYSTEM_OPEN
@@ -292,7 +349,7 @@ export class Desktop {
     const dir = join(this.catalog, "profiles");
     let more = [];
     try { more = readdirSync(dir).map((entry) => join(dir, entry)); } catch { /* no catalog */ }
-    return [this.data, ...more];
+    return [...new Set([this.data, ...more, ...this.#externalRoots])];
   }
 
   // The run's processes: each has its directory in its arguments or environment.
@@ -312,6 +369,7 @@ export class Desktop {
     this.#closed = true;
     await settle(check, [
       ["the build stops", () => this.#stopBuild()],
+      ["the folder-based CLI stops", () => this.#stopCLI(), 12000],
       ["the app quits", async () => {
         const running = [...this.#apps].filter((app) => app.pid && alive(app.pid));
         for (const app of running) app.disconnect(); // it quits by itself then

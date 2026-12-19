@@ -75,6 +75,24 @@ Build the app with `make app`, or for items 7 and 8 use the signed release.
    window shows that profile's conversation. Quit, open Lunar again from the Dock:
    it shows the profile last chosen.
 
+10. **Profile transfers in the real folder panel.** Use disposable boards and
+    repositories only. In Settings > Profiles, import a stopped CLI board from
+    a scratch folder under Documents. Use ⌘⇧G, Return and Choose. Check the
+    permission mode and paths on the review screen before importing. Open the
+    chooser again, cancel with Escape, and verify that no profile is added.
+    Export the imported idle board to a scratch folder on Desktop, this time
+    choosing it with the mouse. Cancel once and verify there is no new folder,
+    then confirm and check the reported path in Finder. If macOS asks about
+    Documents or Desktop access, test Allow and Deny with separate scratch
+    paths and verify refusal leaves the source and destination intact. With
+    access allowed, quit and reopen the same app build. Check the selected
+    profile, availability of its registered protected folder and the ability
+    to export again. Cancel deleting an inactive scratch profile once, then
+    confirm and relaunch. Its source folder, registered repository and export
+    should still open and the deleted profile should stay gone. Automation
+    answers the panel programmatically. Record real keyboard, mouse, system
+    permission and relaunch results on the QA card after a human run.
+
 ## Results
 
 The latest results of `make qa-mac` and of these items are on the card of the

@@ -6,11 +6,13 @@ how the board behaves; these check what only the bundle can show. All of them, f
 the checkout:
 
 ```sh
-make qa-mac        # node qa/desktop/all.mjs --failures, about 8 minutes
+npm ci --prefix qa/smoke
+make qa-mac        # node qa/desktop/all.mjs --failures
 ```
 
-It runs `run.mjs`, `agent.mjs`, `parity.mjs` and `profiles.mjs` below, then the six runs that must
-fail and clean up, and ends with a line for each: its exit status, checks and time.
+It runs `run.mjs`, `agent.mjs`, `parity.mjs`, `profiles.mjs` and `transfers.mjs`
+below, then the six runs that must fail and clean up. The final summary shows
+each run's exit status, checks and elapsed time.
 It exits 0 only if every one did as it must. `node qa/desktop/all.mjs` leaves out
 the failing runs. **It brings its windows to the front** several times: leave the
 Mac alone until it ends. What it cannot check is in the
@@ -31,7 +33,9 @@ opens twice, behind the others. Leave it alone until it closes.
 
 - What [tools/app.sh](../../docs/MACOS_APP.md#requirements) needs: a Mac with Apple
   silicon, Go, the Xcode command line tools and a Git checkout
-- `tmux` and Node 20+. No npm packages, agent CLIs or sign-ins.
+- `tmux` and Node 20+. The transfer journey also uses `playwright-core` from
+  `qa/smoke` and a local Chromium or Chrome (set `CHROME_PATH` if needed).
+  The app and CLI use fixture tools.
 - You are logged in at the Mac's screen. A shell in tmux will do.
 
 If one is missing, or on another system, it prints `qa/desktop: not run:` with the
@@ -220,6 +224,42 @@ node qa/desktop/profiles.mjs --fail=timeout     # a wait that never ends
 node qa/desktop/profiles.mjs --fail=interrupt   # SIGINT
 ```
 
+## Profile transfers and deletion
+
+```sh
+npm ci --prefix qa/smoke
+node qa/desktop/transfers.mjs
+```
+
+The journey starts the production CLI with the checkout's
+`tools/build.sh --launch -addr 127.0.0.1:0` from an independent board directory
+under `/tmp`. Settings imports that stopped board and checks its project, card,
+ended history, permission mode and available registered folder. An active export
+carries the latest launcher draft and folder choice. Its exact file inventory
+is checked before the script launches it again. Chromium edits the export as a
+single board, and Settings reimports it with the browser edit and desktop draft.
+The original CLI board, desktop profile and exported copy are checked for
+independent edits.
+
+Refusals cover duplicate names, empty and bdd-only folders, a running CLI, a
+stopped CLI with a live fixture agent, corrupt SQLite, links in database paths,
+managed path overlap through an alias, a changed source and a destination that
+appears after preview. The journey checks cancellation feedback, no partial
+profile or transfer directories, and preservation of the colliding output.
+It checks deletion guards for the current board, including when it is the only
+one, and for an inactive live board. It exports and deletes inactive Default,
+cancelling deletion once, then relaunches and verifies the remaining profiles
+and copies. After checking that deletion removed the legacy root, the journey
+recreates an empty directory for the fixture app's WebKit home. Relaunch checks
+that the directory has no board data and the catalog has no Default. The older
+journey checks upgrade of an existing Default.
+
+The driver answers the app's native folder panel. Real chooser interaction,
+macOS protected-path permissions and their persistence across launches are
+pending human checks in [M10](MANUAL.md). Agents are fixture tmux panes. The
+browser and folder-based CLI each receive a disposable environment, and cleanup
+checks the CLI and board sockets as well as the app and its files.
+
 ## How it works
 
 The app is the `fixture` variant of `tools/app.sh` with one file added by Go's
@@ -277,15 +317,15 @@ node qa/desktop/run.mjs --fail=agent   # the scripted agent never takes the prom
 node qa/desktop/run.mjs --fail=page    # a script in the page never ends
 ```
 
-Everything a run makes is under two directories of its own, `$TMPDIR/lunar desktop-*`
+Each run uses two directories of its own, `$TMPDIR/lunar desktop-*`
+(`/tmp/lunar desktop-*` for the transfer journey)
 (the app, home, fake tools, the data root `data`, the board catalog `data.catalog`
 beside it, the root of the second app and its `.catalog`, the CLI's second root,
 WebKit's storage in `data/webkit`) and `/tmp/lunar-desktop-*` (driver socket, build
 overlays), plus the run's tmux servers, one for each board (`desktop.roots()`:
-the data root and every folder of the catalog's `profiles`). All are removed on success, on a limit and
-on a signal; "and no file" and "no process of the run is left" in each run's
-Cleanup prove it. The CLI lock and second-instance checks of `agent.mjs` are
-unchanged.
+the data root, every folder of the catalog's `profiles`, and the tracked CLI
+roots). Each run reports whether cleanup removed its processes and files on
+success, on a timeout and when interrupted.
 
 The cleanup also runs after Ctrl-C, SIGTERM and SIGHUP. It touches only processes
 that carry the run's unique directory name, the tmux servers at the sockets of the run's boards,

@@ -207,9 +207,9 @@ model catalog, and bounded waits. None asserts model prose.
 
 The release matrix of the Mac app. `make qa-mac` runs the journeys of
 [desktop/](desktop/README.md) in the packaged fixture app, in its own window and
-WebKit, on temporary data roots: `run`, `agent`, `parity` and `profiles` (`.mjs`), then the
+WebKit, on temporary data roots: `run`, `agent`, `parity`, `profiles` and `transfers` (`.mjs`), then the
 runs that must fail. The [manual checklist](desktop/MANUAL.md) has what needs a
-person or a signed release; its items are M1 to M9 below. The browser suites stay
+person or a signed release; its items are M1 to M10 below. The browser suites stay
 as they are: `make smoke` and `make smoke-full` still check the same page in a
 browser, and the third column names their scripts.
 
@@ -251,4 +251,7 @@ can see it; until someone records a result on a card, it is pending.
 | Unsent text per profile; failed or slow save and a switch; late writes of an old page | `profiles` | the page's `fetch` wrapped | | |
 | Notifications per profile: front, hidden, own switches, click and cold start, same IDs | `profiles` (same run ID live on two boards: Go tests only) | recorder for the notification center and the click | | M6, M9 |
 | Command line serves one board, without profiles | `profiles` "An existing single board" | | `profiles` | |
+| Import and export across the Mac app and folder-based CLI; independent copies, drafts, choices, permission mode and ended history | `transfers` | native panel response supplied by the driver | Chromium edit of the script-launched export in `transfers` | M10 |
+| Transfer cancellation, unsafe sources and destinations, running CLI, live agents, failed copy cleanup and inactive export | `transfers` | panel response supplied by the driver; live fixture tmux panes | `profiles` (stand-in API) | M10 |
+| Delete guards, cancel, confirmed inactive Default removal and persistence across restart | `transfers` | live fixture tmux pane | `profiles` (stand-in API) | M10 |
 | Release ZIP | `make release-check` (dry run), `make release-test` | stand-ins for Apple's services | | M8 |
