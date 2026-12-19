@@ -175,10 +175,12 @@ test("overlapping selections run one after the other, and none after a commit", 
   undo();
 });
 
-test("a lost answer is checked against the app before the page gives up", async () => {
+test("a lost answer is checked against the app before the page gives up", async (t) => {
   const p = await fresh();
   reset();
   let listed = 0;
+  const baseFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = baseFetch; });
   globalThis.fetch = async (path, options = {}) => {
     sent.push({ path, method: options.method ?? "GET", body: options.body });
     if (path === "/api/session") return { ok: true, status: 200, json: async () => ({ token: "t" }) };
@@ -192,7 +194,9 @@ test("a lost answer is checked against the app before the page gives up", async 
   assert.equal(navigations.length, 1);
 });
 
-test("a click on a notification is kept for the page of the board it opens", async () => {
+test("a click on a notification is kept for the page of the board it opens", async (t) => {
+  const baseFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = baseFetch; });
   globalThis.fetch = async (path) => ({ ok: true, status: 200, json: async () => (path === "/api/session" ? { token: "t" } : { id: "board-b", changed: true, generation: 2 }) });
   const p = await fresh();
   reset();
@@ -271,7 +275,9 @@ test("a conversation to open that cannot be kept refuses the switch before it co
   assert.equal(navigations.length, 0);
 });
 
-test("a kept conversation is taken back when the switch fails", async () => {
+test("a kept conversation is taken back when the switch fails", async (t) => {
+  const baseFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = baseFetch; });
   globalThis.fetch = async (path, options = {}) => {
     sent.push({ path, method: options.method ?? "GET", body: options.body });
     const [status, value] = reply(path, options) ?? (path === "/api/session" ? [200, { token: "t" }] : [200, {}]);
@@ -346,11 +352,13 @@ test("the fence is up before the started listeners run and through the saves", a
   root.inert = false;
 });
 
-test("a conversation to open is bound to the activation, not to a clock", async () => {
+test("a conversation to open is bound to the activation, not to a clock", async (t) => {
   const p = await fresh();
   reset();
   // The save and the app's answer both outlast any former expiry.
   const realNow = Date.now;
+  const baseFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = baseFetch; });
   let skew = 0;
   Date.now = () => realNow() + skew;
   const undo = platform.beforeQuit(() => { skew += 61500; });
@@ -369,4 +377,60 @@ test("a conversation to open is bound to the activation, not to a clock", async 
     undo();
     root.inert = false;
   }
+});
+
+// A sign-in as the Settings row starts one; `started` counts the flows asked for.
+async function signIns() {
+  const { runtimeActions } = await import(`../../cmd/lunar/web/adapter.js?v=${version}`);
+  const started = () => sent.filter((s) => s.path.endsWith("/start")).length;
+  return { runtimeActions, started };
+}
+const signedIn = (path) => (path.endsWith("/start") ? [201, { flow: "f", nonce: "n", done: true, event: { kind: "success" } }] : null);
+const creations = () => sent.filter((s) => s.path === "/api/desktop/profiles" && s.method === "POST").length;
+
+test("create is refused before anything is made while a sign-in runs", async () => {
+  const p = await fresh();
+  reset();
+  reply = (path) => {
+    if (path === "/api/desktop/profiles") return [201, { id: "board-n", name: "new", available: true }];
+    return path.endsWith("/switch") ? [200, { id: "board-n", changed: true, generation: 2 }] : null;
+  };
+  const release = platform.holdBusy("A runtime sign-in");
+  await assert.rejects(p.createAndSwitch("new"), (e) => e.code === "busy" && !e.created
+    && e.message === "A runtime sign-in is still open. Finish or cancel it, then try again. No profile was created.");
+  assert.equal(creations(), 0);
+  release();
+  assert.equal((await p.createAndSwitch("new")).changed, true);
+  assert.equal(creations(), 1);
+  root.inert = false;
+});
+
+test("a sign-in asked for while a profile is made starts once that settles, or never if cancelled", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const p = await fresh();
+  reset();
+  const { runtimeActions, started } = await signIns();
+  let kept, dropped, cancelled;
+  const events = [];
+  reply = (path) => {
+    if (path === "/api/desktop/profiles") {
+      // Asked while the profile is being made.
+      kept = runtimeActions.login("codex", { onEvent: (event) => events.push(event) });
+      dropped = assert.rejects(runtimeActions.login("claude"), { code: "cancelled" });
+      cancelled = runtimeActions.cancelLogin("claude");
+      return [201, { id: "board-n", name: "new", available: true }];
+    }
+    if (path.endsWith("/switch")) {
+      assert.equal(started(), 0, "no flow while the switch is asked");
+      return [409, { error: "profile_unavailable" }];
+    }
+    return signedIn(path);
+  };
+  await assert.rejects(p.createAndSwitch("new"), (e) => e.code === "unavailable" && e.created.id === "board-n");
+  await cancelled;
+  await dropped;
+  await kept;
+  assert.equal(started(), 1);
+  assert.equal(events[0].detail, "Sign-in starts once the new profile is ready.");
+  assert.equal(platform.busyReason(), null);
 });

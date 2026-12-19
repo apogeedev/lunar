@@ -503,6 +503,22 @@ const LOGIN_METHODS = {
 const loginMethods = (id) => LOGIN_METHODS[id] ?? [];
 const POLL_MISSES = 5; // consecutive failed status reads before a sign-in is abandoned
 const logins = new Map(); // runtime id -> the one active attempt
+
+// A sign-in blocks a switch of profile, so one asked for while a profile is
+// being made and opened starts only once that has settled.
+let deferrals = 0;
+const waiting = new Set(); // resolvers of the sign-ins held back
+export function deferSignIn() {
+  deferrals++;
+  let over = false;
+  return () => {
+    if (over) return;
+    over = true;
+    if (--deferrals) return;
+    for (const go of waiting) go();
+    waiting.clear();
+  };
+}
 const stranded = new Map(); // runtime id -> an attempt whose cancel was never acknowledged
 const CANCEL_TRIES = 3;
 const CANCEL_RETRY_MS = 300;
@@ -521,9 +537,19 @@ async function login(id, { action, onEvent } = {}) {
   const attempt = { id, flow: null, nonce: null, token: null, cancelled: false, event: null };
   attempt.finished = new Promise((resolve) => { attempt.finish = resolve; });
   logins.set(id, attempt); // registered before any await so a Cancel always finds it
-  const release = holdBusy("A runtime sign-in");
   const cancelled = () => failure("cancelled");
+  let release = () => {};
   try {
+    if (deferrals) {
+      onEvent?.({ detail: "Sign-in starts once the new profile is ready." });
+      // Looked at again after waking: another profile may be under way by then.
+      while (deferrals && !attempt.cancelled) {
+        await new Promise((resolve) => { waiting.add(resolve); attempt.wake = resolve; });
+      }
+      if (attempt.cancelled) throw cancelled();
+      onEvent?.({});
+    }
+    release = holdBusy("A runtime sign-in");
     // A flow whose cancellation never got through still holds the runtime.
     const previous = stranded.get(id);
     if (previous && !(await sendCancel(previous))) {
@@ -661,6 +687,7 @@ async function cancelLogin(id) {
     return;
   }
   attempt.cancelled = true;
+  attempt.wake?.(); // one still held back ends now
   if (attempt.flow) await sendCancel(attempt);
   await attempt.finished;
 }

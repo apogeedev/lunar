@@ -16,13 +16,13 @@
 // (adapter.js retirePage), so no late answer, timer or retry of the old board can
 // touch the new one, and the new page has no history entry, dialog, timer or
 // cached promise of the old.
-import { createProfile, loadProfiles, retirePage, switchProfileCommand } from "./adapter.js";
+import { createProfile, deferSignIn, loadProfiles, retirePage, switchProfileCommand } from "./adapter.js";
 import { beginSwitch, busyReason, host, openAfterSwitch, profile, quitStarted, registerSwitch, saveAll } from "./platform.js";
 
 // Why a switch did not happen, as error.code.
 //   unsupported       not the Mac app
 //   invalid_selection nothing, or no board with that ID
-//   busy              a dialog is open
+//   busy              a dialog, folder chooser or sign-in is open
 //   save_failed       what the page holds could not be saved
 //   unavailable       the board does not run: opening, busy, damaged, maintenance
 //   stale             the board shown changed meanwhile; this page reloads
@@ -99,6 +99,15 @@ export function pageReady() {
   document.dispatchEvent(new CustomEvent("lunar:profile-ready", { detail: { profile } }));
 }
 
+// The refusal while something goes on that no switch may interrupt, or null.
+export function blocked(outcome = "") {
+  const reason = busyReason();
+  if (!reason) return null;
+  const error = new SwitchError("busy");
+  error.message = `${reason} is still open. Finish or cancel it, then try again.${outcome}`;
+  return error;
+}
+
 let chain = Promise.resolve(); // selections run one at a time, in the order made
 let committed = false; // a switch has committed and the page is going away
 const created = new Map(); // name -> id of a profile made here whose switch failed
@@ -140,7 +149,8 @@ async function perform(id, { open, from } = {}) {
   if (id === profile) return { ok: true, changed: false, id };
   if ([...document.querySelectorAll("dialog[open]")].some((dialog) => dialog !== from)) throw new SwitchError("busy");
   // A chooser or sign-in that outlives the dialog it started from.
-  if (busyReason()) throw new SwitchError("busy", `${busyReason()} is still open.`);
+  const blocker = blocked();
+  if (blocker) throw blocker;
 
   // The fence goes up before anything is announced, so no listener, delayed read
   // or ownership query can present a dialog once the switch has begun.
@@ -233,35 +243,54 @@ export function createAndSwitch(name, options) {
       const listed = await loadProfiles().catch(() => null);
       if (listed && !listed.profiles.some(({ id }) => id === made.id)) made = null;
     }
-    if (!made) {
-      try {
-        made = await createProfile(name);
-      } catch (error) {
-        const code = classify(error);
-        const failure = Object.assign(new SwitchError(code, error.code === "name_exists" ? "A profile with that name already exists." : ""), { stage: "create", cause: error });
-        emit({ phase: "failed", id: null, error: failure, native: Boolean(options?.native) });
-        throw failure;
-      }
-      created.set(name, made.id);
+    // Asked before anything is made, as the switch would refuse it afterwards.
+    const blocker = blocked(made ? "" : " No profile was created.");
+    if (blocker) {
+      emit({ phase: "failed", id: made?.id ?? null, error: blocker, native: Boolean(options?.native) });
+      throw blocker;
     }
-    if (made.available === false) {
-      const failure = new SwitchError("unavailable", `“${made.name}” was created; select it once it is available.`, { created: made });
-      emit({ phase: "failed", id: made.id, error: failure, native: Boolean(options?.native) });
-      throw failure;
-    }
+    const resume = deferSignIn();
+    let changed = false;
     try {
-      const result = await perform(made.id, options);
-      created.delete(name);
-      return { ...result, created: made };
-    } catch (error) {
-      error.created = made;
-      error.message = `“${made.name}” was created, but Lunar couldn’t open it. ${error.message} Select it to try again.`;
-      if (error.code !== "switching") emit({ phase: "failed", id: made.id, error, native: Boolean(options?.native) });
-      throw error;
+      const result = await make(made, name, options);
+      changed = result.changed;
+      return result;
+    } finally {
+      // After a switch this page is going away, and no sign-in starts in it.
+      if (!changed) resume();
     }
   });
   chain = run.catch(() => {});
   return run;
+}
+
+async function make(made, name, options) {
+  if (!made) {
+    try {
+      made = await createProfile(name);
+    } catch (error) {
+      const code = classify(error);
+      const failure = Object.assign(new SwitchError(code, error.code === "name_exists" ? "A profile with that name already exists." : ""), { stage: "create", cause: error });
+      emit({ phase: "failed", id: null, error: failure, native: Boolean(options?.native) });
+      throw failure;
+    }
+    created.set(name, made.id);
+  }
+  if (made.available === false) {
+    const failure = new SwitchError("unavailable", `“${made.name}” was created; select it once it is available.`, { created: made });
+    emit({ phase: "failed", id: made.id, error: failure, native: Boolean(options?.native) });
+    throw failure;
+  }
+  try {
+    const result = await perform(made.id, options);
+    created.delete(name);
+    return { ...result, created: made };
+  } catch (error) {
+    error.created = made;
+    error.message = `“${made.name}” was created, but Lunar couldn’t open it. ${error.message} Select it to try again.`;
+    if (error.code !== "switching") emit({ phase: "failed", id: made.id, error, native: Boolean(options?.native) });
+    throw error;
+  }
 }
 
 if (host === "mac") {

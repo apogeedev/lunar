@@ -48,10 +48,30 @@ const app = {
   delay: {}, // "command.action" -> ms
   lists: 0,
   holdList: null, // a promise the next list answer waits for, holding what it read
+  auth: null, // when set, answers the live runtime source: { starts: [], cancels: 0 }
 };
 for (let i = 1; i <= 14; i++) app.profiles.push({ id: `p-extra-${i}`, name: `Client ${String(i).padStart(2, "0")}`, available: true, reason: "" });
 const listed = () => ({ active: app.active, generation: app.generation, profiles: app.profiles.map((p) => ({ ...p, active: p.id === app.active })) });
 const fold = (name) => name.normalize("NFC").trim().toLowerCase();
+const runtimeSnapshot = () => ({
+  runtimes: [
+    {
+      id: "claude", name: "Claude Code", executable: "claude",
+      install: { state: "installed" }, version: { state: "supported", value: "2.1.337", floor: "2.1.337" },
+      auth: { state: "signed_in" }, models: { state: "listed", items: [{ value: "claude-01", displayName: "Claude 01", supportedEffortLevels: [] }] },
+    },
+    {
+      id: "codex", name: "Codex", executable: "codex",
+      install: { state: "installed" }, version: { state: "supported", value: "0.174.0", floor: "0.174.0" },
+      auth: { state: "signed_out" }, models: { state: "not_probed", groups: [] },
+    },
+    {
+      id: "opencode", name: "OpenCode", executable: "opencode",
+      install: { state: "missing" }, version: { state: "unavailable", floor: "1.19.6" },
+      auth: { state: "unknown" }, models: { state: "not_probed", groups: [] },
+    },
+  ],
+});
 
 async function asMac(context) {
   await context.addInitScript(() => { window.webkit = { messageHandlers: { external: { postMessage() {} } } }; });
@@ -116,6 +136,28 @@ async function asMac(context) {
       return route.fulfill({ json: { status: "ready", selection: "sel-e", expiresIn: 120, profile: { id: body.profile }, parent: "/fixtures/out", destination: "/fixtures/out/Lunar export - X", notes: ["The copy holds private prompts."] } });
     }
     return route.fulfill({ status: 201, json: { status: "exported", path: "/fixtures/out/Lunar export - X", profile: {}, settings, notes: ["The folder is independent."] } });
+  });
+  await context.route((url) => url.origin === base && url.pathname === "/api/runtimes", (route) => {
+    if (!app.auth) return route.continue();
+    return route.fulfill({ json: runtimeSnapshot() });
+  });
+  await context.route((url) => url.origin === base && url.pathname.startsWith("/api/onboarding/"), (route) => {
+    if (!app.auth) return route.continue();
+    const { pathname } = new URL(route.request().url());
+    const method = route.request().method();
+    if (method === "POST" && pathname === "/api/onboarding/codex/start") {
+      app.auth.starts.push(route.request().postDataJSON());
+      return route.fulfill({ status: 201, json: { flow: "flow-1", nonce: "nonce-1", done: false, event: { detail: "A sign-in is waiting." } } });
+    }
+    if (method === "POST" && pathname === "/api/onboarding/flows/flow-1/cancel") {
+      app.auth.cancels++;
+      return route.fulfill({ status: 204 });
+    }
+    if (pathname === "/api/onboarding/flows/flow-1/open") return route.fulfill({ status: 204 });
+    if (pathname === "/api/onboarding/flows/flow-1") {
+      return route.fulfill({ json: { flow: "flow-1", nonce: "nonce-1", done: false, event: { detail: "A sign-in is waiting." } } });
+    }
+    return route.fulfill({ status: 404, json: { error: "not_found" } });
   });
   await context.route(`${base}/api/desktop/profiles/commands/switch`, (route) => {
     const { id } = route.request().postDataJSON();
@@ -722,6 +764,121 @@ await settle(check, [
     await page.locator("#board .matrix").waitFor();
     check("create: one profile, shown in the same window", app.creates.length === before + 1
       && await until(async () => (await button(page).getAttribute("title")) === "From Settings profile", 5000));
+  }],
+]);
+
+const authPage = await context.newPage();
+watch(authPage);
+await settle(check, [
+  ["settings: a running sign-in stops Create and Import, and they retry once it ends", async () => {
+    app.auth = { starts: [], cancels: 0 };
+    const open = async () => {
+      await authPage.goto(`${base}/?signin=1`);
+      await authPage.locator("#board .matrix").waitFor();
+      await button(authPage).waitFor();
+      await authPage.locator("#settings-open").click();
+      const dialog = authPage.locator("dialog.settings[open]");
+      await dialog.waitFor();
+      const profiles = dialog.locator("#profiles");
+      await profiles.locator(".profile-row").first().waitFor();
+      return { dialog, profiles };
+    };
+    const beginSignIn = async (dialog) => {
+      const before = app.auth.starts.length;
+      await dialog.locator(".settings-rail [data-section=runtimes]").click();
+      await dialog.locator('.runtime-row[data-id=codex] button[aria-label="Sign in Codex"]').click();
+      await dialog.locator("[data-focus=login-open]").click();
+      await until(async () => app.auth.starts.length === before + 1, 3000);
+      await until(async () => (await dialog.locator(".login-step").textContent()).includes("A sign-in is waiting."), 3000);
+    };
+    const endSignIn = async (dialog) => {
+      const before = app.auth.cancels;
+      await dialog.locator(".settings-rail [data-section=runtimes]").click();
+      await dialog.locator("[data-focus=login-cancel]").click();
+      await until(async () => app.auth.cancels === before + 1, 3000);
+      await until(async () => (await dialog.locator(".login").count()) === 0, 3000);
+      // The sign-in finishes cancelling in the background; the row is offered again once it has.
+      await until(async () => {
+        const b = dialog.locator('.runtime-row[data-id=codex] button[aria-label="Sign in Codex"]');
+        return await b.count() === 1 && await b.getAttribute("aria-disabled") !== "true";
+      }, 5000);
+    };
+    let { dialog, profiles } = await open();
+    await beginSignIn(dialog);
+    await dialog.locator(".settings-rail [data-section=profiles]").click();
+    await profiles.locator("[data-focus=profile-new]").click();
+    let flow = profiles.locator(".profile-flow");
+    await flow.locator("input").fill("Blocked create");
+    const createsBefore = app.creates.length;
+    const switchesBefore = app.switches.length;
+    const activeBefore = app.active;
+    await flow.locator("input").press("Enter");
+    await until(async () => (await flow.locator(".profile-status").textContent()).includes("A runtime sign-in is still open"), 3000);
+    check("sign-in first: Create is refused before making a profile, keeps the name, and changes nothing",
+      (await flow.locator(".profile-status").textContent()).includes("No profile was created.")
+      && app.creates.length === createsBefore && app.switches.length === switchesBefore && app.active === activeBefore
+      && await flow.locator("input").inputValue() === "Blocked create");
+    await endSignIn(dialog);
+    await dialog.locator(".settings-rail [data-section=profiles]").click();
+    check("sign-in first: the creation form and name stay for retry", await flow.count() === 1 && await flow.locator("input").inputValue() === "Blocked create");
+    await flow.locator("input").press("Enter");
+    await authPage.waitForEvent("load", { timeout: 5000 }).catch(() => {});
+    await authPage.locator("#board .matrix").waitFor();
+    check("sign-in first: Create retries after the sign-in ends and opens the new profile",
+      app.creates.length === createsBefore + 1 && app.active !== activeBefore
+      && await until(async () => (await button(authPage).getAttribute("title")) === "Blocked create profile", 5000));
+
+    ({ dialog, profiles } = await open());
+    await beginSignIn(dialog);
+    await dialog.locator(".settings-rail [data-section=profiles]").click();
+    await profiles.locator("[data-focus=profile-import]").click();
+    flow = profiles.locator(".profile-flow");
+    await flow.locator("input").fill("Blocked import");
+    await flow.locator("input").press("Enter");
+    await flow.locator(".profile-facts").waitFor();
+    const confirmsBefore = sent("import", "confirm");
+    const switchesBeforeImport = app.switches.length;
+    const activeBeforeImport = app.active;
+    await flow.locator("[data-focus=profile-confirm]").click();
+    await until(async () => (await flow.locator(".profile-status").textContent()).includes("A runtime sign-in is still open"), 3000);
+    check("sign-in first: Import is refused before copying, keeps its review, and changes nothing",
+      (await flow.locator(".profile-status").textContent()).includes("Nothing was imported.")
+      && sent("import", "confirm") === confirmsBefore && app.switches.length === switchesBeforeImport
+      && app.active === activeBeforeImport && await flow.locator(".profile-facts").count() === 1);
+    await endSignIn(dialog);
+    await dialog.locator(".settings-rail [data-section=profiles]").click();
+    await flow.locator("[data-focus=profile-confirm]").click();
+    await authPage.waitForEvent("load", { timeout: 5000 }).catch(() => {});
+    await authPage.locator("#board .matrix").waitFor();
+    check("sign-in first: Import retries after the sign-in ends and opens the imported profile",
+      sent("import", "confirm") === confirmsBefore + 1 && app.active !== activeBeforeImport
+      && await until(async () => (await button(authPage).getAttribute("title")) === "Blocked import profile", 5000));
+
+    ({ dialog, profiles } = await open());
+    await dialog.locator(".settings-rail [data-section=profiles]").click();
+    await profiles.locator("[data-focus=profile-import]").click();
+    flow = profiles.locator(".profile-flow");
+    await flow.locator("input").fill("Deferred import");
+    await flow.locator("input").press("Enter");
+    await flow.locator(".profile-facts").waitFor();
+    app.delay["import.confirm"] = 800;
+    app.replies["import.confirm"] = [500, { error: "import_failed", message: "The disk is full. Nothing was changed." }];
+    const startsBefore = app.auth.starts.length;
+    await flow.locator("[data-focus=profile-confirm]").click();
+    await dialog.locator(".settings-rail [data-section=runtimes]").click();
+    await dialog.locator('.runtime-row[data-id=codex] button[aria-label="Sign in Codex"]').click();
+    await dialog.locator("[data-focus=login-open]").click();
+    await until(async () => (await dialog.locator(".login-step").textContent()).includes("Sign-in starts once the new profile is ready."), 3000);
+    check("import first: a sign-in asked during the copy waits and starts no flow yet",
+      app.auth.starts.length === startsBefore && await dialog.locator(".login-step").textContent().then((t) => t.includes("Sign-in starts once the new profile is ready.")));
+    await until(async () => app.auth.starts.length === startsBefore + 1, 5000);
+    await until(async () => (await dialog.locator(".login-step").textContent()).includes("A sign-in is waiting."), 3000);
+    check("import first: the sign-in starts once the failed import settles, and the name stays for retry",
+      app.auth.starts.length === startsBefore + 1 && await profiles.locator(".profile-flow input").inputValue() === "Deferred import"
+      && (await profiles.locator(".profile-flow .profile-status").textContent()).includes("The disk is full"));
+    await endSignIn(dialog);
+    app.delay = {};
+    await dialog.locator(".dialog-strip .icon-button").click();
   }],
 ]);
 

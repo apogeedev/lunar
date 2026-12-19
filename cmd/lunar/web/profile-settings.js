@@ -9,13 +9,13 @@
 //
 // Nothing here is confirmed by Escape, Enter in a field, a click outside or
 // closing Settings: they only ever cancel, and are ignored while the app works.
-import { deleteProfileCommand, exportProfileCommand, importProfileCommand } from "./adapter.js";
+import { deferSignIn, deleteProfileCommand, exportProfileCommand, importProfileCommand } from "./adapter.js";
 import { button, el, icon } from "./dom.js";
 import { holdBusy, profile, saveAll } from "./platform.js";
 import { CREATE_LABEL, NAME_ERRORS, MAX_NAME, checkName } from "./profile-model.js";
 import { forgetProfile, onProfiles, ownsFocus, profileBadge, profileForm, profileList, profilesShown, refreshProfiles } from "./profile-menu.js";
 import * as words from "./profile-settings-model.js";
-import { switchProfile } from "./profiles.js";
+import { blocked, switchProfile } from "./profiles.js";
 
 const PLUS = "M8 3v10M3 8h10";
 const IMPORT_LABEL = "Import from folder…";
@@ -373,15 +373,36 @@ export function createProfileSettings({ repaint }) {
         facts,
         ...(found.settings.yolo ? [el("p", { class: "profile-yolo" }, words.YOLO_WARNING)] : []),
         ...found.notes.map((line) => el("p", {}, line)),
-        el("p", { class: "profile-status", role: "status" }),
+        el("p", { class: "notice profile-status", role: "status" }),
         actions(cancel, back, confirm)), cancel);
     }
 
     async function copy(found, buttons) {
       if (step !== "review") return;
+      const status = node.querySelector(".profile-status");
+      // What would refuse the switch afterwards refuses the copy now, and the
+      // review stays to be confirmed again.
+      const blocker = blocked(" Nothing was imported.");
+      if (blocker) {
+        status.textContent = blocker.message;
+        return;
+      }
       step = "copying";
       disable(buttons, true);
-      node.querySelector(".profile-status").textContent = "Copying…";
+      status.classList.remove("notice");
+      status.textContent = "Copying…";
+      const resume = deferSignIn();
+      let changed = false;
+      try {
+        changed = await importAndOpen(found);
+      } finally {
+        // After a switch this page is going away, and no sign-in starts in it.
+        if (!changed) resume();
+      }
+    }
+
+    // Whether the window is switching to the imported profile.
+    async function importAndOpen(found) {
       const release = holdBusy("A profile import");
       const token = selection;
       selection = null;
@@ -392,7 +413,7 @@ export function createProfileSettings({ repaint }) {
         release();
         console.warn(error);
         await load({ fresh: true });
-        if (flow !== mine) return;
+        if (flow !== mine) return false;
         if (!error.status) return end(mine, "profile-import", `Lunar couldn’t tell whether “${found.name}” was imported. Check the list before trying again.`);
         const text = words.transferError(error, "import");
         if (error.code === "name_exists") askName("", text);
@@ -405,7 +426,7 @@ export function createProfileSettings({ repaint }) {
       if (flow !== mine) return;
       if (!made.available) return end(mine, "profile-import", `“${made.name}” was imported, but isn’t available yet.`);
       try {
-        if ((await switchProfile(made.id, { from: dialogOf() })).changed) return;
+        if ((await switchProfile(made.id, { from: dialogOf() })).changed) return true;
         end(mine, `profile-switch:${made.id}`, `“${made.name}” was imported.`, false);
       } catch (error) {
         console.warn(error);
