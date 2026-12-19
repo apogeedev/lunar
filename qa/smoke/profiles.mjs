@@ -6,6 +6,10 @@
 // (GET and POST /api/desktop/profiles, POST .../commands/switch), and drives the
 // real controls: badge, tooltip, menu, keyboard, creation, errors and switching,
 // in the Overview and in a conversation, at the app's narrowest window (720px).
+// The last part drives Settings > Profiles (web/profile-settings.js) against a
+// stand-in for the import, export and delete commands: rows and why an action is
+// off, creation, both transfers, deletion, cancelling at every prompt, failures
+// and retries, repaints and a narrow window.
 // The packaged app's own run is in qa/desktop.
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,6 +43,9 @@ const app = {
   creates: [],
   createDelay: 0,
   switchReply: null, // [status, body] to answer the next switch with
+  commands: [], // every import, export and delete body
+  replies: {}, // "command.action" -> [status, body] to answer the next such call with
+  delay: {}, // "command.action" -> ms
 };
 for (let i = 1; i <= 14; i++) app.profiles.push({ id: `p-extra-${i}`, name: `Client ${String(i).padStart(2, "0")}`, available: true, reason: "" });
 const listed = () => ({ active: app.active, generation: app.generation, profiles: app.profiles.map((p) => ({ ...p, active: p.id === app.active })) });
@@ -66,6 +73,38 @@ async function asMac(context) {
     const made = { id: `p-new-${app.creates.length}`, name: name.normalize("NFC").trim(), available: true, reason: "" };
     app.profiles.push(made);
     return route.fulfill({ status: 201, json: { ...made, active: false } });
+  });
+  await context.route(/\/api\/desktop\/profiles\/commands\/(import|export|delete)$/, async (route) => {
+    const command = route.request().url().split("/").at(-1);
+    const body = route.request().postDataJSON();
+    app.commands.push({ command, ...body });
+    const key = `${command}.${body.action ?? (body.confirm ? "confirm" : "choose")}`;
+    if (app.delay[key]) await new Promise((r) => setTimeout(r, app.delay[key]));
+    const reply = app.replies[key];
+    if (reply) {
+      delete app.replies[key];
+      return route.fulfill({ status: reply[0], json: reply[1] });
+    }
+    if (body.action === "cancel") return route.fulfill({ status: 204 });
+    if (key === "delete.choose") return route.fulfill({ json: { id: body.id, name: body.name, confirm: "token-1", expires_in: 60 } });
+    if (key === "delete.confirm") {
+      app.profiles = app.profiles.filter((p) => p.id !== body.id);
+      return route.fulfill({ json: { deleted: true, id: body.id, cleanup: "complete" } });
+    }
+    const settings = { permissionMode: "yolo", yolo: true, folders: 2, projects: 1, cards: 3, runs: 4, events: 9, desktopData: true };
+    if (key === "import.choose") {
+      return route.fulfill({ json: { status: "ready", selection: "sel-i", expiresIn: 120, name: body.name.trim(), source: "/fixtures/old-board", settings, notes: ["The copy is independent of the source."] } });
+    }
+    if (key === "import.confirm") {
+      const name = app.commands.filter((c) => c.command === "import" && c.action === "choose").at(-1).name;
+      const made = { id: `p-imported-${app.commands.length}`, name, available: true, reason: "" };
+      app.profiles.push(made);
+      return route.fulfill({ status: 201, json: { ...made, active: false, settings } });
+    }
+    if (key === "export.choose") {
+      return route.fulfill({ json: { status: "ready", selection: "sel-e", expiresIn: 120, profile: { id: body.profile }, parent: "/fixtures/out", destination: "/fixtures/out/Lunar export - X", notes: ["The copy holds private prompts."] } });
+    }
+    return route.fulfill({ status: 201, json: { status: "exported", path: "/fixtures/out/Lunar export - X", profile: {}, settings, notes: ["The folder is independent."] } });
   });
   await context.route(`${base}/api/desktop/profiles/commands/switch`, (route) => {
     const { id } = route.request().postDataJSON();
@@ -101,6 +140,10 @@ await settle(check, [
     await page.waitForTimeout(500);
     check("browser: no profile button in the Overview", await page.locator(".profile-button, .profile-control").count() === 0);
     check("browser: Settings stays where it was", await page.locator(".content > header > #settings-open").isVisible());
+    await page.locator("#settings-open").click();
+    await page.locator("dialog.settings[open] #folders").waitFor();
+    check("browser: Settings has no Profiles section or rail link", await page.locator("#profiles, .settings-rail [data-section=profiles]").count() === 0);
+    await page.keyboard.press("Escape");
     await page.goto(`${base}/#conversation=nope`);
     await page.locator(".conversation > header").waitFor();
     check("browser: no profile button in a conversation", await page.locator(".profile-button").count() === 0);
@@ -332,6 +375,220 @@ await settle(check, [
       await page.locator("#board .matrix").waitFor();
       return until(async () => (await button(page).getAttribute("title")) === "Default profile", 5000);
     })());
+  }],
+]);
+
+const settings = page.locator("dialog.settings[open]");
+const section = settings.locator("#profiles");
+const flow = section.locator(".profile-flow");
+const rowOf = (name) => section.locator(".profile-row", { has: page.locator(".profile-name", { hasText: new RegExp(`^${name}$`) }) });
+const act = (name, label) => rowOf(name).locator("button", { hasText: label });
+const focused = () => page.evaluate(() => document.activeElement?.dataset?.focus ?? document.activeElement?.tagName ?? "");
+const sent = (command, action) => app.commands.filter((c) => c.command === command && (action === "token" ? c.confirm : c.action === action)).length;
+const noticeHas = (text) => until(async () => (await section.locator(":scope > [role=status]").textContent()).includes(text), 3000);
+const shot = async (name) => { if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), `profiles-settings-${name}.png`) }); };
+const gone = () => until(async () => (await flow.count()) === 0, 3000);
+
+await settle(check, [
+  ["settings: the section, its rows and why an action is off", async () => {
+    await page.locator("#settings-open").click();
+    await settings.waitFor();
+    await settings.locator(".settings-rail [data-section=profiles]").click();
+    await section.locator(".profile-row").first().waitFor();
+    check("settings: the rail link jumps to Profiles and focuses its heading", await focused() === "profiles-anchor");
+    check("settings: every profile is listed", await section.locator(".profile-row").count() === app.profiles.length);
+    check("settings: only the current one is marked", await section.locator(".profile-current").count() === 1 && await rowOf("Default").locator(".profile-current").count() === 1);
+    const off = async (name, label) => (await act(name, label).getAttribute("aria-disabled")) === "true";
+    check("settings: the current one can be exported, not switched to or deleted", await off("Default", "Switch") && await off("Default", "Delete") && !(await off("Default", "Export")));
+    check("settings: and says how to delete it", (await rowOf("Default").textContent()).includes("switch to another profile first"));
+    check("settings: an unavailable one offers nothing and says why", await off("Old archive", "Switch") && await off("Old archive", "Export") && await off("Old archive", "Delete") && (await rowOf("Old archive").textContent()).includes("Its data is damaged"));
+    await act("Default", "Delete").click({ force: true });
+    check("settings: a disabled Delete does nothing", await flow.count() === 0 && sent("delete") === 0 && app.commands.length === 0);
+    const fits = await section.evaluate((node) => {
+      const box = node.getBoundingClientRect();
+      return [...node.querySelectorAll("button, h3")].every((n) => n.getBoundingClientRect().right <= box.right + 0.5);
+    });
+    check("settings: long names and buttons fit at 720px", fits);
+    await shot("list");
+    await page.setViewportSize({ width: 560, height: 600 });
+    check("settings: and in a narrower window", await section.evaluate((node) => {
+      const box = node.getBoundingClientRect();
+      return box.right <= innerWidth && [...node.querySelectorAll("button, h3")].every((n) => n.getBoundingClientRect().right <= box.right + 0.5);
+    }));
+    await page.setViewportSize({ width: 720, height: 600 });
+  }],
+  ["settings: create, its form kept across repaints, and cancel", async () => {
+    await section.locator("[data-focus=profile-new]").click();
+    const input = flow.locator("input");
+    check("create: the name field has the focus", await input.evaluate((n) => n === document.activeElement));
+    await input.fill("Half typ");
+    await input.evaluate((n) => { n.marker = true; });
+    app.profiles.push({ id: "p-new-elsewhere", name: "Elsewhere", available: true, reason: "" });
+    await page.evaluate(() => dispatchEvent(new Event("focus")));
+    await until(async () => (await settings.locator(".settings-rail [data-section=profiles] .badge").textContent()) === String(app.profiles.length), 3000);
+    await page.waitForTimeout(300);
+    check("create: a refresh keeps the field, its text and its focus", await input.evaluate((n) => n.marker === true && n === document.activeElement && n.value === "Half typ"));
+    const box = await settings.boundingBox();
+    await page.mouse.click(Math.max(2, box.x / 2), 300);
+    check("create: a click outside keeps what is typed", await flow.count() === 1);
+    await page.keyboard.press("Escape");
+    check("create: Escape cancels the form and keeps Settings open", await gone() && await settings.count() === 1 && await focused() === "profile-new");
+    await section.locator("[data-focus=profile-new]").click();
+    await flow.locator("button", { hasText: "Cancel" }).click();
+    check("create: Cancel returns to the list", await gone() && await focused() === "profile-new");
+  }],
+  ["settings: import, cancelled, failed, retried", async () => {
+    const start = () => section.locator("[data-focus=profile-import]").click();
+    await start();
+    const text = await flow.textContent();
+    check("import: says what is copied, what is not, and that no agent may be live", text.includes("private prompts") && text.includes("don’t transfer") && text.includes("idle ones included"));
+    await page.keyboard.press("Enter");
+    check("import: a blank name is refused, nothing sent", (await flow.locator(".profile-error").textContent()).includes("Enter a name") && app.commands.length === 0);
+    await page.keyboard.press("Escape");
+    check("import: Escape at the name cancels", await gone() && await settings.count() === 1 && await focused() === "profile-import");
+    await start();
+    await flow.locator("input").fill("Imported");
+    app.replies["import.choose"] = [200, { status: "cancelled" }];
+    await page.keyboard.press("Enter");
+    await until(async () => (await flow.textContent()).includes("No folder was chosen"), 3000);
+    check("import: a cancelled panel keeps the name and says so", await flow.locator("input").inputValue() === "Imported");
+    app.replies["import.choose"] = [422, { error: "source_not_lunar", message: "This is not a Lunar folder." }];
+    await page.keyboard.press("Enter");
+    await until(async () => (await flow.textContent()).includes("not a Lunar folder"), 3000);
+    check("import: a refused folder is explained", await flow.locator("input").count() === 1);
+    await page.keyboard.press("Enter");
+    await flow.locator(".profile-facts").waitFor();
+    const review = await flow.textContent();
+    check("import: the review shows the source, YOLO and independence", review.includes("/fixtures/old-board") && review.includes("YOLO") && review.includes("without asking") && review.includes("independent copy") && review.includes("trust"));
+    check("import: Cancel has the focus", await focused() === "profile-cancel");
+    await shot("import-review");
+    await page.keyboard.press("Enter");
+    check("import: cancelling the review gives up the selection", await gone() && await until(async () => sent("import", "cancel") === 1, 2000) && sent("import", "confirm") === 0);
+    await start();
+    await flow.locator("input").fill("Imported");
+    await page.keyboard.press("Enter");
+    await flow.locator(".profile-facts").waitFor();
+    app.replies["import.confirm"] = [500, { error: "import_failed", message: "The disk is full. Nothing was changed." }];
+    await flow.locator("[data-focus=profile-confirm]").click();
+    await until(async () => (await flow.textContent()).includes("disk is full"), 3000);
+    check("import: a failed copy says why and can be retried", await flow.locator("input").inputValue() === "Imported" && app.active === "p-default");
+    await page.keyboard.press("Enter");
+    await flow.locator(".profile-facts").waitFor();
+    app.delay["import.confirm"] = 700;
+    const before = sent("import", "confirm");
+    await flow.locator("[data-focus=profile-confirm]").click();
+    await flow.locator("[data-focus=profile-confirm]").click({ force: true });
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await flow.locator("[data-focus=profile-cancel]").click({ force: true });
+    await settings.locator(".dialog-strip .icon-button").click();
+    check("import: while copying, nothing dismisses Settings or the panel", await settings.count() === 1 && await flow.count() === 1);
+    await page.waitForEvent("load", { timeout: 5000 }).catch(() => {});
+    app.delay = {};
+    await page.locator("#board .matrix").waitFor();
+    check("import: one copy, and the window shows the new profile", sent("import", "confirm") === before + 1 && app.active.startsWith("p-imported-")
+      && await until(async () => (await button(page).getAttribute("title")) === "Imported profile", 5000));
+  }],
+  ["settings: export the current profile", async () => {
+    await page.locator("#settings-open").click();
+    await section.locator(".profile-row").first().waitFor();
+    const start = () => act("Imported", "Export").click();
+    await start();
+    const text = await flow.textContent();
+    check("export: warns before the panel", text.includes("private prompts") && text.includes("don’t transfer") && text.includes("idle ones included") && sent("export", "choose") === 0);
+    await flow.locator("button", { hasText: "Cancel" }).click();
+    check("export: cancel before the panel sends nothing", await gone() && sent("export", "choose") === 0 && (await focused()).startsWith("profile-export:"));
+    await start();
+    app.replies["export.choose"] = [200, { status: "cancelled" }];
+    await flow.locator("[data-focus=profile-choose]").click();
+    await until(async () => (await flow.textContent()).includes("No folder was chosen"), 3000);
+    check("export: a cancelled panel says nothing was copied", (await flow.textContent()).includes("Nothing was copied"));
+    check("export: the current profile is sent as saved", app.commands.findLast((c) => c.command === "export").saved === true);
+    await flow.locator("[data-focus=profile-choose]").click();
+    await flow.locator(".profile-path").waitFor();
+    check("export: the new folder is previewed, Cancel focused", (await flow.locator(".profile-path").textContent()) === "/fixtures/out/Lunar export - X" && await focused() === "profile-cancel");
+    app.replies["export.confirm"] = [409, { error: "profile_live_runs", message: "Some agents are still running, idle ones included.", retry: true }];
+    await flow.locator("[data-focus=profile-confirm]").click();
+    await until(async () => (await flow.textContent()).includes("still running"), 3000);
+    check("export: live agents are explained and it can be tried again", (await flow.locator("[data-focus=profile-confirm]").textContent()) === "Try again");
+    await flow.locator("[data-focus=profile-confirm]").click();
+    await until(async () => (await flow.textContent()).includes("Exported to:"), 3000);
+    check("export: reports the exact path", (await flow.locator(".profile-path").textContent()) === "/fixtures/out/Lunar export - X" && await focused() === "profile-done");
+    await shot("export-done");
+    await page.keyboard.press("Enter");
+    check("export: Done returns to the list", await gone() && app.active.startsWith("p-imported-"));
+    await start();
+    await flow.locator("[data-focus=profile-choose]").click();
+    await flow.locator(".profile-path").waitFor();
+    const before = sent("export", "cancel");
+    await page.keyboard.press("Escape");
+    check("export: Escape at the preview gives up the selection", await gone() && await until(async () => sent("export", "cancel") === before + 1, 2000));
+    await start();
+    await flow.locator("[data-focus=profile-choose]").click();
+    await flow.locator(".profile-path").waitFor();
+    await settings.locator(".dialog-strip .icon-button").click();
+    check("export: closing Settings gives it up too", await until(async () => (await settings.count()) === 0 && sent("export", "cancel") === before + 2, 2000));
+  }],
+  ["settings: delete", async () => {
+    await page.locator("#settings-open").click();
+    await section.locator(".profile-row").first().waitFor();
+    const confirm = flow.locator("[data-focus=profile-confirm]");
+    app.replies["delete.choose"] = [409, { error: "profile_busy" }];
+    await act("work", "Delete").click();
+    check("delete: live agents are explained before any question", await noticeHas("idle ones included") && await gone());
+    await act("work", "Delete").focus();
+    await page.keyboard.press("Enter");
+    await until(async () => (await confirm.getAttribute("aria-disabled")) === null, 3000);
+    const text = await flow.textContent();
+    check("delete: names the profile, the permanent loss and what is kept", text.includes("“work”") && text.includes("can’t be undone") && text.includes("are kept"));
+    check("delete: Cancel has the focus", await focused() === "profile-cancel");
+    await shot("delete");
+    await page.keyboard.press("Enter");
+    check("delete: Enter cancels", await gone() && sent("delete", "token") === 0 && (await focused()) === "profile-delete:p-work");
+    await page.keyboard.press("Enter");
+    await flow.waitFor();
+    await page.keyboard.press("Escape");
+    check("delete: Escape cancels", await gone() && await settings.count() === 1 && sent("delete", "token") === 0);
+    await act("work", "Delete").click();
+    await flow.waitFor();
+    await settings.locator(".dialog-strip .icon-button").click();
+    check("delete: closing Settings deletes nothing", await settings.count() === 0 && sent("delete", "token") === 0 && app.profiles.some((p) => p.name === "work"));
+    await page.locator("#settings-open").click();
+    await act("work", "Delete").click();
+    check("delete: a double click does not confirm", await (async () => {
+      await until(async () => (await confirm.getAttribute("aria-disabled")) === null, 3000);
+      await confirm.dispatchEvent("click", { detail: 2 });
+      await page.waitForTimeout(100);
+      return sent("delete", "token") === 0;
+    })());
+    app.replies["delete.confirm"] = [500, { error: "delete_failed" }];
+    await confirm.click();
+    check("delete: a failure says so and nothing is gone", await noticeHas("Nothing was changed") && await gone() && await rowOf("work").count() === 1);
+    await act("work", "Delete").click();
+    await until(async () => (await confirm.getAttribute("aria-disabled")) === null, 3000);
+    await confirm.click();
+    check("delete: a retry deletes, and the list, badge and focus follow", await noticeHas("was deleted") && await rowOf("work").count() === 0
+      && (await settings.locator(".settings-rail [data-section=profiles] .badge").textContent()) === String(app.profiles.length) && await focused() === "profiles-anchor");
+  }],
+  ["settings: switch from a row", async () => {
+    app.switchReply = [409, { error: "profile_unavailable" }];
+    await act("Default", "Switch").click();
+    check("switch: a refusal stays, says why and keeps the focus", await noticeHas("stayed on this profile") && await settings.count() === 1 && (await focused()) === "profile-switch:p-default");
+    await act("Default", "Switch").click();
+    await page.waitForEvent("load", { timeout: 5000 }).catch(() => {});
+    await page.locator("#board .matrix").waitFor();
+    check("switch: and switches on retry", app.active === "p-default" && await until(async () => (await button(page).getAttribute("title")) === "Default profile", 5000));
+  }],
+  ["settings: create opens the new board", async () => {
+    await page.locator("#settings-open").click();
+    await section.locator("[data-focus=profile-new]").click();
+    await flow.locator("input").fill("From Settings");
+    const before = app.creates.length;
+    await page.keyboard.press("Enter");
+    await page.waitForEvent("load", { timeout: 5000 }).catch(() => {});
+    await page.locator("#board .matrix").waitFor();
+    check("create: one profile, shown in the same window", app.creates.length === before + 1
+      && await until(async () => (await button(page).getAttribute("title")) === "From Settings profile", 5000));
   }],
 ]);
 

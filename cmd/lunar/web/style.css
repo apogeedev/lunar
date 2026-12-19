@@ -780,6 +780,33 @@ dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset:
 .pill { display: inline-flex; align-items: center; min-height: 20px; padding: 0 8px; background: var(--board); border: 1px solid var(--line-soft); border-radius: 999px; color: #4A524B; font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .settings-content button.pill { height: 20px; padding: 0 8px; background: var(--board); border-style: dashed; color: var(--work-text); font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
 
+/* Settings > Profiles, in the Mac app. */
+.settings-content .section-head .section-button[hidden] { display: none; }
+.profile-rows, .profile-flow { padding: 0 14px; background: var(--card); border: 1px solid var(--line-soft); border-radius: 10px; }
+.profile-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 0; }
+.profile-row + .profile-row { border-top: 1px solid #EFEBE1; }
+.profile-text { flex: 1 1 160px; min-width: 0; }
+.profile-text h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 13px; font-weight: 500; }
+.profile-name { min-width: 0; overflow-wrap: anywhere; }
+.profile-current { padding: 0 6px; background: var(--board); border: 1px solid var(--line); border-radius: 999px; color: var(--work-text); font-size: 10px; line-height: 16px; }
+.profile-why { color: var(--muted); font-size: 11px; }
+.profile-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.settings-content button.profile-delete:not([aria-disabled="true"]) { color: var(--danger); }
+.settings-content .profile-actions button[aria-disabled="true"]:hover { background: var(--card); border-color: var(--line); }
+.profile-failed { display: flex; align-items: center; gap: 10px; }
+.profile-flow { display: flex; flex-direction: column; gap: 8px; padding: 14px; overflow-wrap: anywhere; }
+.profile-flow h3 { font-size: 13px; font-weight: 600; }
+.profile-flow .actions { flex-wrap: wrap; margin-top: 6px; }
+.profile-flow p:empty { display: none; }
+.profile-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; }
+.profile-facts dt { color: var(--muted); }
+.profile-path { padding: 6px 8px; background: var(--board); border: 1px solid var(--line-soft); border-radius: 6px; user-select: all; }
+.profile-yolo { color: var(--review-text); font-weight: 600; }
+.settings-content button.primary { background: var(--work); border-color: var(--work); color: var(--card); }
+.settings-content button.danger, .settings-content button.danger:hover { background: var(--danger); border-color: var(--danger); color: var(--card); font-weight: 600; }
+/* A long name must not push the button past the panel. */
+.settings-content .profile-flow button.danger { max-width: 100%; height: auto; min-height: 26px; white-space: normal; }
+
 @media (max-width: 640px) {
   .settings-layout { flex-direction: column; }
   .settings-rail { flex: none; flex-flow: row wrap; padding: 8px; border-right: 0; border-bottom: 1px solid var(--line-soft); }

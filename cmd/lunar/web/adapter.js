@@ -23,6 +23,8 @@ async function request(path, options = {}) {
   error.status = response.status;
   const body = await response.json().catch(() => ({}));
   error.code = body.error;
+  error.detail = body.message; // words for the person, from a transfer
+  error.retry = body.retry === true;
   error.run = body.run; // set when the server made or found one
   if (binding && bindingErrors.includes(error.code)) retired = error;
   throw error;
@@ -717,6 +719,20 @@ export async function createProfile(name) {
 export async function switchProfileCommand(id) {
   return (await post("/api/desktop/profiles/commands/switch", { id })).json();
 }
+
+// The import and export commands: { action: "choose" | "confirm" | "cancel", … },
+// as cmd/lunar/profiles_import.go and profiles_export.go describe them. A choose
+// is held while the Mac's folder panel is open, and aborting `signal` dismisses
+// it. None is repeated when its outcome is unknown.
+async function profileCommand(command, body, signal) {
+  const response = await session(`/api/desktop/profiles/commands/${command}`, { ...json(body), signal });
+  return response.status === 204 ? null : response.json();
+}
+export const importProfileCommand = (body, signal) => profileCommand("import", body, signal);
+export const exportProfileCommand = (body, signal) => profileCommand("export", body, signal);
+
+// { id, name } asks for the confirmation token, and with it as `confirm` deletes.
+export const deleteProfileCommand = (body) => profileCommand("delete", body);
 
 // Ends every later request of this page, once it has been replaced by another
 // that shows another board.

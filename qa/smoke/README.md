@@ -53,7 +53,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | A card's history, summaries, navigation | `SMOKE_EXTRA=history` |
 | Continuing a conversation, its picker | `SMOKE_EXTRA=resume-actions` (`resume` is full) |
 | Reporting a bug from the left bar | `SMOKE_EXTRA=bug-report` |
-| The Mac app's profile button, its menu and the creation form | `SMOKE_EXTRA=profiles` |
+| The Mac app's profile button, its menu, the creation form and Settings > Profiles | `SMOKE_EXTRA=profiles` |
 | A smoke script, changed or new | that script, in full |
 | The shared harness or seed, browser code used everywhere, broad or unrelated workflows | `make smoke-full` |
 
@@ -199,7 +199,11 @@ checks the badge, its colour and exact tooltip, the menu's order, check mark,
 unavailable entries, long names, scrolling and keyboard, the form's inline
 errors, IME Enter, Escape, Cancel and outside clicks, one creation for repeated
 submissions, switching from the Overview and from a conversation, and a refused
-switch. The packaged app itself is checked in `qa/desktop`.
+switch. It then checks Settings > Profiles (`profile-settings.js`), with the
+stand-in also answering import, export and delete: why an action is off,
+cancelling at every step, failures and retries, one copy for repeated clicks,
+repaints and focus, and that a browser has no such section. The packaged app
+itself is checked in `qa/desktop`.
 
 `settings.mjs` opens the packaged page with
 `?runtimes=<fixture>` (fixtures live in `cmd/lunar/web/fixtures.js`) to check

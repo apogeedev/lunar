@@ -395,6 +395,25 @@ redraws every button), `onProfiles(fn)`, `profileList()`, `profileForm({onCancel
 (the form alone, to show inside Settings' own dialog, which it then switches from)
 and `openCreateProfile({opener})` (the form in a dialog of its own).
 
+### Settings > Profiles
+
+`cmd/lunar/web/profile-settings.js`, in the Mac app only (a browser gets no
+section, rail link or request). It lists every profile with its badge, marks the
+current one, and offers Switch, Export to folder… and Delete per row, and Create
+new profile... and Import from folder… for the section. Creation (the menu's
+`profileForm`) and import open the new profile in the same window.
+
+Create, import, export and delete are panels inside the Settings dialog, one at a
+time, never dialogs of their own. Escape cancels the panel; while the app copies
+or deletes, Settings cannot be dismissed. A click outside does not close Settings
+while a panel is open. Closing Settings cancels a folder panel and gives up a
+held selection. Delete asks the app for its token first, so a refusal is said
+before the question, and Cancel has the focus. Export of the current profile
+runs the Quit saves (`saveAll`) before it sends `saved: true`.
+
+The list does not say which profiles have live agents; Delete and Export learn it
+from the app's refusal and explain it.
+
 ### Switch hardening
 
 - A page whose history traversal lands on an entry of another page of the window is reset to its Overview before any router reads the address or state (capturing `popstate`/`hashchange` in `desktop/platform.js`).

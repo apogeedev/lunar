@@ -1,13 +1,15 @@
 import { button, dismissOutside, el, icon } from "./dom.js";
 import { createFolders, CROSS } from "./folders.js";
 import { onCommand, switchActive } from "./platform.js";
+import { createProfileSettings } from "./profile-settings.js";
 import { autoOpens, bannerText, classify, introText, needsAttention } from "./runtimes-model.js";
 
 const REFRESH = "M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3";
 const JUMP_OFFSET = 18; // space kept above a section that was jumped to; --jump-offset in style.css
 
 // The Settings dialog, one scrolling page of sections: Runtimes here, Folders in
-// folders.js, Notifications in notify.js. `source` is { load(): Promise<snapshot>,
+// folders.js, Notifications in notify.js and, in the Mac app only, Profiles in
+// profile-settings.js. `source` is { load(): Promise<snapshot>,
 // actions } as in adapter.js. Checks run on landing, on return from the provider,
 // when an action completes and on "Check again". Only the landing check and explicit
 // ones (action completion, "Check again") may open the dialog, once per
@@ -17,6 +19,7 @@ const JUMP_OFFSET = 18; // space kept above a section that was jumped to; --jump
 export function initSettings({ source, folderSource, notifications, opener, banner, pollMs = 30000 }) {
   const folders = createFolders({ source: folderSource, repaint: () => paint() });
   notifications.onChange(() => paint());
+  const profiles = createProfileSettings({ repaint: () => paint() });
   // The page, in order. Each entry gets a rail link; `badge` returns what the link
   // shows after its label, or null, and `render` a <section> with the entry's id.
   const sections = [
@@ -24,6 +27,7 @@ export function initSettings({ source, folderSource, notifications, opener, bann
     { id: "folders", label: "Folders", badge: () => folders.count() === null ? null : el("span", { class: "badge" }, String(folders.count())), render: folders.panel },
     { id: "notifications", label: "Notifications", badge: () => null, render: notifications.panel },
   ];
+  if (profiles) sections.push({ id: "profiles", label: "Profiles", badge: () => profiles.count() === null ? null : el("span", { class: "badge" }, String(profiles.count())), render: profiles.panel });
   let summary = classify(null);
   let loadFailed = false;
   let haveSnapshot = false; // a snapshot was accepted; kept when a later refresh fails
@@ -547,7 +551,7 @@ export function initSettings({ source, folderSource, notifications, opener, bann
     if (switchActive()) return;
     dialogEvents++;
     const returnTo = from ?? (document.activeElement && document.activeElement !== document.body ? document.activeElement : opener);
-    const close = button(icon(CROSS, 12, 1.6, { "stroke-linecap": "round" }), { class: "icon-button", "aria-label": "Close" }, () => dialog.close());
+    const close = button(icon(CROSS, 12, 1.6, { "stroke-linecap": "round" }), { class: "icon-button", "aria-label": "Close" }, () => { if (!profiles?.held()) dialog.close(); });
     const rail = el("nav", { class: "settings-rail", "aria-label": "Jump to section" });
     const links = sections.map(({ id, label }) => {
       const link = el("a", { href: `#${id}`, "data-section": id }, label);
@@ -571,7 +575,15 @@ export function initSettings({ source, folderSource, notifications, opener, bann
       el("div", { class: "dialog-strip" }, el("h1", { id: "settings-title" }, "Settings"), el("span", { class: "mono", "aria-hidden": "true" }, "esc"), close),
       el("div", { class: "settings-layout" }, rail, content),
     );
+    // Escape first cancels what is open in Profiles, and does nothing while the
+    // app works on it. Held back at the key, as a browser lets a second Escape
+    // close a dialog whatever its cancel event says.
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229 && profiles?.escape()) event.preventDefault();
+    });
+    dialog.addEventListener("cancel", (event) => { if (profiles?.held()) event.preventDefault(); });
     dialog.addEventListener("close", () => {
+      profiles?.closed();
       dialogEvents++;
       dialog.remove();
       dialog = content = null;
@@ -584,7 +596,7 @@ export function initSettings({ source, folderSource, notifications, opener, bann
     });
     // People return from the provider's page with a click, which must not cancel
     // the sign-in.
-    dismissOutside(dialog, { heldOpen: () => loginFor !== null });
+    dismissOutside(dialog, { heldOpen: () => loginFor !== null || Boolean(profiles?.open()) });
     document.body.append(dialog);
     paintBanner();
     dialog.showModal();
@@ -592,6 +604,7 @@ export function initSettings({ source, folderSource, notifications, opener, bann
     notifications.reset();
     paint();
     folders.load();
+    profiles?.load();
     focusTarget(target);
   }
 
@@ -682,6 +695,8 @@ export function initSettings({ source, folderSource, notifications, opener, bann
   window.addEventListener("focus", () => { if (dialog) folders.load(); });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) check({ mode: "passive", refresh: true }); });
   setInterval(() => { if (!document.hidden) check({ mode: "passive" }); }, pollMs);
+  // Profiles start and stop on their own; the list follows while it shows.
+  if (profiles) setInterval(() => { if (dialog && !document.hidden && !switchActive()) profiles.load(); }, pollMs);
 
   paintBanner();
   return check({ mode: "landing" });
