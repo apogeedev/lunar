@@ -66,6 +66,14 @@ Build the app with `make app`, or for items 7 and 8 use the signed release.
    the board, the unsent text, the folders without a new access question, and
    notifications still on without a new question. Do the checks on [another
    Mac](../../docs/MACOS_RELEASE.md#check-it-on-another-mac) as well.
+9. **Profiles.** Hover the round badge at the top right: "<name> profile". Click
+   it, and use it with VoiceOver and with Full Keyboard Access (Tab, Space). In
+   "Create new profile..." type a name with an input method: Return and Escape
+   that end a composition neither create nor close. Switch with the mouse. With
+   notifications on for two profiles, let an agent of the one not shown finish:
+   the banner names its profile; click it, also after quitting Lunar, and the
+   window shows that profile's conversation. Quit, open Lunar again from the Dock:
+   it shows the profile last chosen.
 
 ## Results
 

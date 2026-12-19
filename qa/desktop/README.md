@@ -6,10 +6,10 @@ how the board behaves; these check what only the bundle can show. All of them, f
 the checkout:
 
 ```sh
-make qa-mac        # node qa/desktop/all.mjs --failures, about 5 minutes
+make qa-mac        # node qa/desktop/all.mjs --failures, about 8 minutes
 ```
 
-It runs `run.mjs`, `agent.mjs` and `parity.mjs` below, then the four runs that must
+It runs `run.mjs`, `agent.mjs`, `parity.mjs` and `profiles.mjs` below, then the six runs that must
 fail and clean up, and ends with a line for each: its exit status, checks and time.
 It exits 0 only if every one did as it must. `node qa/desktop/all.mjs` leaves out
 the failing runs. **It brings its windows to the front** several times: leave the
@@ -173,6 +173,51 @@ What stands for what, beyond the list under [the agent journey](#the-agent-journ
 - The update is a rebuild of the fixture app from this checkout, unsigned, not a
   signed release replacing another.
 
+## Several profiles
+
+```sh
+node qa/desktop/profiles.mjs
+```
+
+About a minute and a half. It brings its window to the front and posts keys to it: do not
+type or switch apps while it runs. It builds the fixture app with the doubles of
+`parity.mjs`, and starts from a board that a `-tags fixture` command line build
+made on the data root, with a project, a card and an ended run. It covers:
+
+- The upgrade: that board is `Default`, with its history
+- The header's badge (letter, colour, tooltip and label, far right), the menu
+  (order, check, "Create new profile...") and the creation form, by keyboard:
+  blank, duplicate and too long names, Escape, focus return, and the new board
+- A real tmux agent on each of two boards, each on its board's own server
+- A third profile imported from a copy of the old folder, so with the same card
+  and run IDs: its own drafts and switches, and a notification click opens the
+  profile it names; one naming a gone profile or none opens nothing
+- Unsent text across switches; a switch refused with a dialog open or a failed
+  save, held back by a save under way; writes with the old page's binding refused
+  (409 `stale_profile`), also after switching back
+- From a conversation to another board and Back; the queued message of the board
+  not shown delivered once; only the board shown, in front, not notifying; each
+  board's own switches with the window hidden; a click that switches to the run
+- The last selection after Quit, a click as the app starts, a second launch, and
+  Quit with a message queued on both boards, delivered once each after reopening
+- No TCP listener; the command line's page and server have nothing of profiles
+  (the browser's controls are checked by `qa/smoke/profiles.mjs`)
+
+The import and the clicks stand in for the person: the panel's answer is replaced,
+and a click is the call the system's click makes, here also used for a cold start
+once the app's window exists. Saves are made to fail or wait by wrapping the
+page's `fetch`. Two live runs with the same ID cannot be had by copying (an import
+refuses live runs); `cmd/lunar/profile_notify_test.go` covers their identifiers.
+Exporting, importing as such and deletion are not covered here.
+
+To check that failures fail and clean up, with both agents live and the window
+hidden, both of these must exit 1:
+
+```sh
+node qa/desktop/profiles.mjs --fail=timeout     # a wait that never ends
+node qa/desktop/profiles.mjs --fail=interrupt   # SIGINT
+```
+
 ## How it works
 
 The app is the `fixture` variant of `tools/app.sh` with one file added by Go's
@@ -180,7 +225,7 @@ The app is the `fixture` variant of `tools/app.sh` with one file added by Go's
 in a private directory and runs scripts in the page for `run.mjs`. No other build
 contains it, and Lunar itself has no such entry. The page is the one that ships.
 
-`parity.mjs` builds its app with two more files and two changed lines, made the
+`parity.mjs` and `profiles.mjs` build their app with two more files and two changed lines, made the
 same way from [`testdata/qa_open.go`](testdata/qa_open.go) and
 [`testdata/qa_notify.go`](testdata/qa_notify.go); the harness refuses to build if
 the lines they change are gone. They act only when the run sets
@@ -209,11 +254,13 @@ So a check's request goes through the harness, never a bare `fetch`:
 - `{ binding: null }` sends none, `{ binding: "<text>" }` sends that one. Use them
   for the refusal probes, next to a request with the page's own binding that
   succeeds, so a probe cannot pass for another reason.
+- To show a card's conversation use `app.openConversation(card)`. Setting
+  `location.hash` does not work in the app: it takes an unstamped conversation
+  address for another board's and shows the Overview.
 - A script that must call `fetch` inside `app.evaluate` reads the meta itself, as
   `parity.mjs` does for `/api/folders/pick`.
 - A genuinely stale binding (409 `stale_profile`, after a board switch or A, B, A)
-  needs the switch, which this harness does not do; the switching journey owns it.
-  Here "stale" is the binding of a page from before a restart (403
+  needs a switch, which `profiles.mjs` does. In `run.mjs` "stale" is the binding of a page from before a restart (403
   `binding_invalid`, the signing secret being the process's).
 
 ## Failures and cleanup
@@ -232,13 +279,14 @@ Everything a run makes is under two directories of its own, `$TMPDIR/lunar deskt
 (the app, home, fake tools, the data root `data`, the board catalog `data.catalog`
 beside it, the root of the second app and its `.catalog`, the CLI's second root,
 WebKit's storage in `data/webkit`) and `/tmp/lunar-desktop-*` (driver socket, build
-overlays), plus the run's tmux server. All are removed on success, on a limit and
+overlays), plus the run's tmux servers, one for each board (`desktop.roots()`:
+the data root and every folder of the catalog's `profiles`). All are removed on success, on a limit and
 on a signal; "and no file" and "no process of the run is left" in each run's
 Cleanup prove it. The CLI lock and second-instance checks of `agent.mjs` are
 unchanged.
 
 The cleanup also runs after Ctrl-C, SIGTERM and SIGHUP. It touches only processes
-that carry the run's unique directory name, the tmux server at the run's own socket,
+that carry the run's unique directory name, the tmux servers at the sockets of the run's boards,
 and files under the run's directories and bundle identifier. A process that had to
 be killed is a failed check.
 

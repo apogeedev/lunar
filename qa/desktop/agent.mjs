@@ -271,7 +271,7 @@ async function journey(desktop) {
   check("exactly once", delivered(prompt, followUp, second), JSON.stringify(turns()));
   const again = await readRun(app, card);
   check("it reconciled the same live run", again.id === run.id && again.state !== "ended" && pane() === original, `${again.id} ${again.state} ${pane()}`);
-  await app.evaluate((id) => { location.hash = `#conversation=${id}`; }, card);
+  await app.openConversation(card);
   const history = () => app.evaluate(() => [...document.querySelectorAll(".conversation .turns p.typed")].filter((node) => !node.closest(".input-slot")).map((node) => node.textContent));
   await app.wait("the history", (text) => [...document.querySelectorAll(".conversation .turns p.typed")].some((node) => node.textContent === text), second);
   const shown = await history();

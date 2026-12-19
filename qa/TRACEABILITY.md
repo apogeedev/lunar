@@ -207,9 +207,9 @@ model catalog, and bounded waits. None asserts model prose.
 
 The release matrix of the Mac app. `make qa-mac` runs the journeys of
 [desktop/](desktop/README.md) in the packaged fixture app, in its own window and
-WebKit, on temporary data roots: `run`, `agent` and `parity` (`.mjs`), then the
+WebKit, on temporary data roots: `run`, `agent`, `parity` and `profiles` (`.mjs`), then the
 runs that must fail. The [manual checklist](desktop/MANUAL.md) has what needs a
-person or a signed release; its items are M1 to M8 below. The browser suites stay
+person or a signed release; its items are M1 to M9 below. The browser suites stay
 as they are: `make smoke` and `make smoke-full` still check the same page in a
 browser, and the third column names their scripts.
 
@@ -244,4 +244,11 @@ can see it; until someone records a result on a card, it is pending.
 | No TCP port; nothing in the user's home; session token | `run` | | | |
 | Protected folders after relaunch | | | | M3 |
 | Hardened runtime | `parity --hardened` (run by hand, not in `make qa-mac`) | ad hoc signature | | M8 |
+| Upgrade of an existing board to the profile `Default`, history kept | `profiles` "The upgrade" | board made by a fixture build of the command line | | M8 |
+| Profile badge, tooltip, menu, creation form, keyboard, validation | `profiles` "The header's badge" | posted key presses; tooltip read from `title` | `profiles` | M9 |
+| Switching from Overview and conversation; Back stays on the profile; last selection kept | `profiles` | | `profiles` (stand-in API) | M9 |
+| Agents of boards not shown go on; queued message delivered once, also across Quit and second launch | `profiles` | fixture agents in real tmux panes | | |
+| Unsent text per profile; failed or slow save and a switch; late writes of an old page | `profiles` | the page's `fetch` wrapped | | |
+| Notifications per profile: front, hidden, own switches, click and cold start, same IDs | `profiles` (same run ID live on two boards: Go tests only) | recorder for the notification center and the click | | M6, M9 |
+| Command line serves one board, without profiles | `profiles` "An existing single board" | | `profiles` | |
 | Release ZIP | `make release-check` (dry run), `make release-test` | stand-ins for Apple's services | | M8 |

@@ -176,7 +176,7 @@ async function navigation(desktop, app, card) {
   check("Command-, opens Settings", await until(async () => (await dialogs(app)) === "settings", 5000), await dialogs(app));
   await app.key("Escape");
   check("Escape closes it", await until(async () => (await dialogs(app)) === "", 5000), await dialogs(app));
-  await app.evaluate((id) => { location.hash = `#conversation=${id}`; }, card);
+  await app.openConversation(card);
   await app.wait("the conversation", (id) => document.querySelector(".conversation .card-link")?.textContent === id, card);
   await app.key("[", ["cmd"]);
   check("Command-[ goes back to the board", await until(async () => (await app.evaluate(() => location.hash)) === "", 5000), await app.evaluate(() => location.hash));
@@ -363,7 +363,7 @@ async function draftsAfterQuit(app, card, other, first) {
     && await app.evaluate(() => document.querySelector("#launch-folder")?.getAttribute("aria-label")?.startsWith("Repository: my repo")));
   await app.key("Escape");
   await app.wait("the launcher to close", () => !document.querySelector("dialog.launcher"));
-  await app.evaluate((id) => { location.hash = `#conversation=${id}`; }, card);
+  await app.openConversation(card);
   await app.wait("the composer", () => document.querySelector(".composer textarea") !== null, null, 20000);
   check("unsent text in a conversation lasts only until Quit", (await value(app, ".composer textarea")) === "");
   check("the run is still live", (await app.request("GET", `/api/cards/${card}/run`, { headers: await session(app) })).body.id === first.id);
@@ -412,7 +412,7 @@ async function decisions(desktop, app, seed, card) {
   step("A decision on a run (seeded request; the seeded run takes no answer)");
   const run = seed("start", card);
   seed("append", run, [["request", { id: "sel", type: "selection", title: "Pick a model", options: [{ label: "Fast" }, { label: "Careful" }] }]]);
-  await app.evaluate((id) => { location.hash = `#conversation=${id}`; }, card);
+  await app.openConversation(card);
   await app.wait("the request", () => document.querySelector(".conversation .decision .request")?.textContent.includes("Pick a model"), null, 20000);
   check("the form shows its choices", await app.evaluate(() => [...document.querySelectorAll(".conversation .decision .request button")].map((b) => b.textContent).join("|").includes("Fast|Careful")));
   await app.evaluate(() => [...document.querySelectorAll(".conversation .decision .request button")].find((b) => b.textContent === "Fast").click());

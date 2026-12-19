@@ -19,10 +19,11 @@ if (obstacle) {
 }
 
 // [script, arguments, the exit status it must have]
-const runs = [["run.mjs", [], 0], ["agent.mjs", [], 0], ["parity.mjs", [], 0]];
+const runs = [["run.mjs", [], 0], ["agent.mjs", [], 0], ["parity.mjs", [], 0], ["profiles.mjs", [], 0]];
 if (args[0] === "--failures") {
   for (const fail of ["agent", "page"]) runs.push(["run.mjs", [`--fail=${fail}`], 1]);
   for (const fail of ["hidden", "interrupt"]) runs.push(["agent.mjs", [`--fail=${fail}`], 1]);
+  for (const fail of ["timeout", "interrupt"]) runs.push(["profiles.mjs", [`--fail=${fail}`], 1]);
 }
 
 let child = null;

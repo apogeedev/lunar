@@ -285,6 +285,16 @@ export class Desktop {
     return this.sanitized(parts.join("\n"));
   }
 
+  // The data root of every board the run has: the first, at this.data, and those
+  // of the catalog beside it, a removed or half made one included. Each has its
+  // own tmux server.
+  roots() {
+    const dir = join(this.catalog, "profiles");
+    let more = [];
+    try { more = readdirSync(dir).map((entry) => join(dir, entry)); } catch { /* no catalog */ }
+    return [this.data, ...more];
+  }
+
   // The run's processes: each has its directory in its arguments or environment.
   processes() { return processesNaming(this.name); }
 
@@ -311,7 +321,11 @@ export class Desktop {
       ["no app is left", async () => {
         for (const pid of this.processes()) if (commandOf(pid) === this.binary && !inAgent(pid)) process.kill(pid, "SIGKILL");
       }],
-      ["its tmux server stops", () => stopTmux(this.data), null],
+      ["the tmux servers of its boards stop", async () => {
+        const failed = [];
+        for (const root of this.roots()) await Promise.resolve(stopTmux(root)).catch((error) => failed.push(error.message));
+        if (failed.length) throw new Error(failed.join("; "));
+      }, null],
       ["no process of the run is left", async () => {
         if (await until(() => this.processes().length === 0, 5000)) return;
         const left = this.processes();
@@ -479,6 +493,17 @@ class App {
       node.dispatchEvent(new Event("input", { bubbles: true }));
       return true;
     }, [selector, text]);
+  }
+
+  // Shows the card's conversation, as the app's own controls do: a history entry
+  // made with pushState, which the page stamps as its own. Setting location.hash
+  // would not do: the Mac page takes an unstamped conversation address for one
+  // of another board, and shows the Overview instead.
+  openConversation(card) {
+    return this.evaluate((id) => {
+      history.pushState(null, "", `#conversation=${encodeURIComponent(id)}`);
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    }, card);
   }
 
   text(selector) { return this.evaluate((s) => document.querySelector(s)?.textContent ?? null, selector); }
