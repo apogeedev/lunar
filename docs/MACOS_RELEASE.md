@@ -19,8 +19,8 @@ runtime, same identifier), and puts
 unpacks the ZIP with both `unzip` and `ditto` and checks each copy. It contacts no
 Apple service and reads no keychain. Changes that are not committed are allowed,
 and reported. Do not distribute this ZIP: Gatekeeper blocks it on other Macs. Do
-not open its app for a check either, as it uses your real board; use a
-[fixture app](#checking-the-hardened-runtime) for that.
+not open its app for a check either, as it uses your real Lunar data and profiles;
+use a [fixture app](#checking-the-hardened-runtime) for that.
 
 `make release-test` runs the release itself with stand-ins for the certificate and
 Apple's services, and makes each step fail in turn. It says nothing about the real
@@ -152,39 +152,52 @@ macOS that the release is meant for.
    Security or by removing the mark.
 5. Reconnect. Check the version and commit at the bottom of the sidebar against
    `build.txt`, then create a project, quit, and open the app again. It must open
-   without a question and show the project.
+   without a question and show the project in the Default profile. Create another
+   profile, switch to it and back, then quit and open again: it shows the last
+   profile selected.
 6. Use the folder chooser, a link, and an agent if one is installed there.
 
 Note the Mac, macOS version, account type and result of each step.
 
 ## Replace the app and keep the board
 
-The app holds no data. The board is in
-`~/Library/Application Support/Lunar/profiles/default`, together with what the page
-keeps, such as unsent text. What WebKit stores and the permissions you gave are filed
-by macOS under the bundle identifier. Replacing `Lunar.app` touches neither.
+The app holds no data of its own. Its catalog and every profile are in
+`~/Library/Application Support/Lunar`: `catalog.json` and its companion files list
+the boards, `profiles/default` is Default, and `profiles/<id>` are the profiles
+created or imported since. Together with what the page keeps, such as unsent text,
+that directory holds all the profiles. What WebKit stores and the permissions you
+gave are filed by macOS under the bundle identifier. Replacing `Lunar.app` touches
+neither.
+
+An upgrade adopts the existing Default board in `profiles/default` without copying
+or changing it, creates an empty Default only when there is none, and keeps
+Default and every other profile on later upgrades.
 
 1. Quit Lunar with **Quit Lunar** and wait until it has gone from the Dock. Agents
-   go on in tmux, and the new version finds them again.
+   go on in tmux, and the new version finds them again at the same paths.
 2. [Back up the data](#back-up-the-data). A new version may change the databases
-   when it first opens them, and nothing changes them back.
+   and the catalog when it first opens them, and nothing changes them back.
 3. Keep the old app or its ZIP, for example as `Lunar 1.0.0.zip`.
 4. Move the new `Lunar.app` to Applications in Finder and choose **Replace**.
    Do not merge the two by copying over the old one with `cp -R`: files left from
    the old version break the signature.
-5. Open it and check the version in the sidebar, and that the projects are there.
+5. Open it and check the version in the sidebar, and that your profiles, their
+   projects and the last selection are there.
 
-Do not move or rename the data directory: the tmux sessions of running agents are
-found by its path. Uninstallers that remove an app's "leftovers" delete the board.
+Do not move or rename the `Lunar` directory or any profile folder: the tmux
+sessions of running agents are found by their root path, and the catalog and the
+profiles record absolute folder paths. Uninstallers that remove an app's
+"leftovers" delete every profile.
 
 Going from a local `make app` build to a release changes the signature, so macOS
 may ask again for permissions such as access to a folder.
 
 ### Back up the data
 
-Finish or end all agent sessions in Lunar first: they write below the same
+Finish or end all agent sessions in every profile first: they write below the same
 directory, and a backup does not contain the sessions themselves. Then quit Lunar,
-and any `lunar` command that uses this directory, and copy all of it:
+and any `lunar` command that uses any folder below this one, and copy the whole
+app directory, including the catalog and all profiles:
 
 ```sh
 cd ~/Library/Application\ Support
@@ -193,21 +206,30 @@ pgrep -x Lunar || ditto Lunar "$backup"
 ```
 
 If this prints a number, Lunar, or a development or test copy of it, is still
-running and nothing was copied. Never copy
-single database files, or any of it while Lunar runs: recent changes can be in a
-`-wal` file beside the database. The copy is as private as the original. Work
-folders of agents are elsewhere and not included.
+running and nothing was copied. Never copy single database files, one profile on
+its own, or any of it while Lunar runs: recent changes can be in a `-wal` file
+beside the database, and a profile without the catalog is not a backup the app can
+open as it was. The backup is offline: nothing of Lunar may have any profile open.
+The copy is as private as the original. Work folders of agents and exported copies
+are elsewhere and not included.
+
+Restore a backup at the same path, `~/Library/Application Support/Lunar`, with no
+folder above it renamed. The path of each profile is part of how running agents
+are found in tmux and how saved folder references are kept; do not move or rename
+it to restore it.
 
 ## Go back to an older version
 
 An older app must not open data that a newer one has used. It refuses a card
-database with a newer format, but the other two databases have no such check, so it
-may also start and misread them. Go back to the backup made before the update:
+database with a newer format, but the other databases and the catalog have no such
+check, so it may also start and misread them. In particular, a release from before
+profiles does not know the catalog or the named profiles and must not be pointed at
+this data directory. Go back to the backup made before the update:
 
-1. In Lunar, end all agent sessions, and quit. What was done since the backup will
-   not be on the board.
-2. Put the newer data aside and the backup in its place. Delete neither, and do not
-   combine them:
+1. In Lunar, end all agent sessions in every profile, and quit. What was done since
+   the backup will not be on the boards.
+2. Put the newer data aside and the backup in its place, at the same path. Delete
+   neither, and do not combine them:
 
    ```sh
    cd ~/Library/Application\ Support
@@ -218,11 +240,18 @@ may also start and misread them. Go back to the backup made before the update:
    Compare it with its `.sha256`, unpack it, and check it with `spctl` and
    `codesign` as [above](#check-it-on-another-mac). Its signature and ticket stay
    valid after the certificate expires, but not if it is revoked.
-4. Replace the app in Applications, open it, and check the version and the board.
+4. Replace the app in Applications, open it, and check the version, the profiles
+   and the boards.
 
 To return to the newer version, quit, swap the directories back in the same way and
 install the newer app. Without a backup, do not try the older version on the only
 copy of the data: copy that first.
+
+An exported folder is a copy of one profile, not a backup of the app: it leaves out
+the catalog and every other profile, and Import and Export accept only data of the
+format this build knows. Neither is a way to migrate between versions or to move
+data across versions. Back up before changing versions, and keep the matching app
+and data together.
 
 To withdraw a release, take its ZIP down. Never change what is in a published ZIP:
 a fix gets a new version.

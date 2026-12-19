@@ -12,10 +12,14 @@ you use, as each has an origin and a board of its own:
 | | Page at | Data root | Executable |
 | --- | --- | --- | --- |
 | `make dev-web` | `http://127.0.0.1:7430/` | `~/.lunar-dev` | `bin/lunar-dev` |
-| `make dev-mac` | `wails://localhost/`, stored under the identifier `io.github.apogeedev.lunar.dev` | `~/Library/Application Support/Lunar Dev/profiles/default` | `bin/Lunar Dev.app` |
+| `make dev-mac` | `wails://localhost/`, stored under the identifier `io.github.apogeedev.lunar.dev` | `~/Library/Application Support/Lunar Dev` (catalog, Default in `profiles/default`, and any other profiles) | `bin/Lunar Dev.app` |
 
-Neither reads `LUNAR_DATA`. The boards start empty and stay until you delete their
-data roots. All checkouts share them. Agents started on them are real ones.
+`make dev-web` serves one board. `make dev-mac` runs the Mac app with a catalog
+and profiles of its own: on first launch it adopts or creates Default in
+`profiles/default`, and keeps further profiles beside it. Neither reads
+`LUNAR_DATA`. The boards start empty and stay until you delete their data roots
+(for `make dev-mac`, the whole `~/Library/Application Support/Lunar Dev`
+directory). All checkouts share them. Agents started on them are real ones.
 
 `tools/dev.sh web` takes Lunar's flags, for example for a second checkout or a
 disposable board:
@@ -31,9 +35,10 @@ tools/dev.sh web -addr 127.0.0.1:0 -data "$(mktemp -d)"
 | HTML, CSS or JavaScript in `cmd/lunar/web` | Reload: the browser's reload, or Develop > Reload (Command-R) in the app |
 | Go, or `cmd/lunar/desktop/platform.js` | Press Ctrl-C in the terminal, wait for the prompt, run the same `make` command again |
 
-Agents go on in tmux while Lunar restarts, and the board is kept. Only one Lunar
-Dev app can run at a time: `make dev-mac` does not build while there is another,
-and names its process. It never ends one itself.
+Agents go on in tmux while Lunar restarts, and the boards and profiles are kept.
+Only one Lunar Dev app can run at a time, across all its profiles: `make dev-mac`
+does not build while there is another, and names its process. It never ends one
+itself.
 
 A missing page file is answered with a 404 that names the file, and is reported in
 the terminal. Files whose name starts with `.` or `_` count as missing, because

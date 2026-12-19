@@ -8,9 +8,11 @@ This runs `tools/app.sh`, which works from any directory and takes the options
 below. Nothing else needs it: `make build`, `make test` and `make smoke` build the
 command, on macOS and Linux alike.
 
-`bin/Lunar.app` opens the user's real board, in
-`~/Library/Application Support/Lunar/profiles/default`. For checks and
-development, build one of the other variants.
+`bin/Lunar.app` opens the user's real profiles under
+`~/Library/Application Support/Lunar`: its catalog, the board named Default in
+`profiles/default`, and any further profiles in `profiles/<id>`. On first launch
+after an upgrade it adopts an existing `profiles/default` as Default without
+copying it. For checks and development, build one of the other variants.
 
 ## Requirements
 
@@ -57,10 +59,12 @@ and quits. To stop it, quit it or send it SIGTERM, and wait for the process to e
 before removing the root.
 
 The fixture's board, named Default, is `$root` itself, where the checks look for
-its databases, `fixture-runs/` and tmux socket. Everything else the fixture keeps
-is in its sandbox, outside that board: the board catalog and any further board in
-the sibling `$root.catalog`, and the window's storage in `$root/webkit`. Remove
-`$root.catalog` together with `$root` when a run is done.
+its databases, `fixture-runs/` and tmux socket. It is adopted as Default on first
+launch, whether `$root` already holds a board (the QA upgrade setup) or is empty.
+Everything else the fixture keeps is in its sandbox, outside that board: the board
+catalog and any further board in the sibling `$root.catalog`, and the window's
+storage in `$root/webkit`. Remove `$root.catalog` together with `$root` when a run
+is done.
 
 ## Boards in one process
 
@@ -71,6 +75,17 @@ loop, summary and title workers and notification observer, and shares nothing
 mutable with the others. The window shows the selected board, which is the last
 selection or else the oldest. A selection only changes the window: no agent stops
 and no queued message waits because of it.
+
+The catalog (`internal/profile/catalog.go`) lists the profiles in
+`<Application Support>/Lunar/`: `catalog.json` and its recovery files, with
+`profiles/default` for Default and `profiles/<id>` for every later board. Without
+a catalog or bootstrap marker, the first launch adopts an existing
+`profiles/default` directory as the board named Default, leaving its contents
+alone, or creates it empty when absent; it never scans for and adopts other
+directories. Upgrades keep all entries. Deleting Default is an ordinary removal
+and it is not recreated, even though its name can be used again for a new ID.
+Production and Lunar Dev have separate catalog directories; the fixture puts its
+catalog beside `$root`.
 
 The pieces, all in `cmd/lunar`:
 
@@ -147,9 +162,11 @@ Static files (`GET`/`HEAD` outside `/api/`) need no binding.
 `POST`). It needs `X-Lunar-Binding` and `X-Lunar-Session`, and lists no path.
 
 - `GET /api/desktop/profiles` → 200 `{active, generation, profiles:[{id, name,
-  active, available, reason}]}`. `reason` is empty when the board runs, else
-  `opening`, `busy`, `missing`, `damaged`, `unsafe`, `failed`, `maintenance` or
-  `quitting`.
+  active, available, reason, liveAgents}]}`. `reason` is empty when the board runs,
+  else `opening`, `busy`, `missing`, `damaged`, `unsafe`, `failed`, `maintenance`
+  or `quitting`. `liveAgents` is true for a running board with a run that has not
+  ended, idle ones included, so the page can disable Export and Delete for it;
+  both commands check again on submit. The list is in creation order.
 - `POST /api/desktop/profiles {"name"}` → 201 with the same fields for the new
   board, empty and started, and not activated. 400 `invalid` (not JSON, no name)
   or `invalid_name`; 409 `name_exists` (also the answer to a repeat, so no second
@@ -204,11 +221,12 @@ Refusals are `{"error","message"}`: 409 `name_exists`, `picker_busy`,
 (any run not ended, disconnected or uncertain ones included); 422 `source_missing`,
 `source_not_lunar` (ordinary repos, bdd-only or Orcha folders), `source_incomplete`,
 `source_damaged`, `source_unsupported`, `source_unsafe`, `source_managed` (an
-app board, the profiles folder, or anything containing or inside them); 400
-`invalid`, `invalid_name`; 500 `import_failed` (such as a full disk); 503
-`shutting_down`. A refused, failed or cancelled request leaves the catalog, the
-current board and the source as they were and removes its staging; cancelling the
-request before the board is published stops the copy.
+app board, the profiles folder, or anything containing or inside them),
+`source_nested` (a folder that overlaps the profiles directory); 400 `invalid`,
+`invalid_name`; 500 `import_failed` (such as a full disk); 501
+`picker_unsupported`; 503 `shutting_down`. A refused, failed or cancelled request
+leaves the catalog, the current board and the source as they were and removes its
+staging; cancelling the request before the board is published stops the copy.
 
 ### Exporting a profile as a fresh folder
 
@@ -234,7 +252,14 @@ changes no selection.
   "exported","path","profile","settings","notes"}`. `path` is the exact folder
   made; show it. The folder holds `board/db.sqlite`, `runs/db.sqlite`,
   `.bdd/bdd.sqlite` and `desktop/db.sqlite` directly in it (no archive, no extra
-  level), private to the person, and nothing is overwritten or merged.
+  level), private to the person, and nothing is overwritten or merged. It is
+  served by `lunar -data` unchanged. The copy keeps run IDs and working
+  directories for display, clears ended runs' tmux identity, gets a new
+  `settings.instance` (so browser storage of the source does not apply), and keeps
+  registered folder paths absolute; only a registered folder that is the source
+  root or lies inside it is moved to the same place in the copy, where it is
+  reported missing because no repository was copied. Every run must have ended:
+  `profile_live_runs` refuses otherwise (retry).
 - `{"action":"cancel","selection"}` is `204`.
 
 `saved` is `true` only after the page's desktop records are stored (the `saved()`
@@ -255,14 +280,15 @@ Refusals are `{"error","message","retry"}`, `retry` saying the same selection is
 still held and may be confirmed again: 409 `profile_unavailable` (does not run),
 `profile_busy` (requests or other maintenance did not end in time; retry),
 `profile_live_runs` (retry), `source_changed` (retry), `destination_exists`,
-`destination_changed` (the parent was replaced), `selection_expired`, `cancelled`;
-422 `destination_invalid` (missing, not a folder, relative), `destination_managed`
-(an app folder or profile, anything inside one, aliases included, or a parent that
-would hold the copy inside its own source), `destination_not_writable` (retry);
-404 `profile_not_found`; 400 `invalid`; 500 `export_failed` (such as a full disk;
-retry); 503 `shutting_down`. A refused, failed or cancelled request leaves no
-folder, staging or hold behind and the board usable; ending the request stops the
-copy.
+`destination_changed` (the parent was replaced), `selection_expired`, `cancelled`,
+`unsaved_changes` (retry), `export_busy`, `picker_busy`; 422 `destination_invalid`
+(missing, not a folder, relative), `destination_managed` (an app folder or profile,
+anything inside one, aliases included, or a parent that would hold the copy inside
+its own source), `destination_not_writable` (retry); 404 `profile_not_found`; 400
+`invalid`; 500 `export_failed` (such as a full disk; retry); 501
+`picker_unsupported`; 503 `shutting_down`. A refused, failed or cancelled request
+leaves no folder, staging or hold behind and the board usable; ending the request
+stops the copy.
 
 ## What is in the app
 
@@ -303,8 +329,10 @@ go version -m bin/Lunar.app/Contents/MacOS/Lunar        # tags, commit, modules
   executable, so macOS may ask again for permissions after a rebuild, even though
   the identifier stays the same.
 - The identifier is permanent. macOS files permissions, notification settings and
-  WebKit's storage under it, so changing it loses them. The board, unsent text and
-  remembered choices are in the data root and are not affected.
+  WebKit's storage under it, so changing it loses them. The boards, unsent text and
+  remembered choices are in the profile data directories and are not affected.
+  Profiles share those permissions, WebKit storage, installed tools and accounts;
+  they separate board data only, not accounts, quotas or summaries.
 
 ## Deleting a board
 
@@ -318,7 +346,10 @@ ID and the name the page shows, never a path (unknown fields are refused):
 2. `{"id","name","confirm"}` deletes. A board is deleted only if it is not the
    one shown or selected, another ready board remains, it runs, nothing holds
    it (export), and it has no live agent (idle, working, waiting, starting or
-   disconnected all count; none is ever stopped). The deletion takes the
+   disconnected all count; none is ever stopped). It is also refused
+   (`409 workspace_inside`) while a working folder registered on any profile is
+   the board's folder or lies inside it, through a link too, because removal would
+   take that folder with it; the folder is never deleted. The deletion takes the
    coordinator's operation lock (so it excludes switch, create, open),
    quiesces the board, counts again after its background work is halted and its
    lock is held, stops only that board, and has the catalog rename its folder

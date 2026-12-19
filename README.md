@@ -10,8 +10,11 @@ A local board of cards where coding agents (Claude Code, Codex, OpenCode) work o
 - Start an agent from a card, and pick its runtime, model and effort.
 - Follow live conversations, answer questions and permissions, and review plans.
 - Agents run in tmux, so they survive a Lunar restart.
-- Your board is stored on your machine. Lunar listens on loopback only.
+- Your boards are stored on your machine. Lunar listens on loopback only.
 - Use the Mac app, or the `lunar` command with your browser.
+- In the Mac app, keep several named boards (profiles) in one window, each
+  supervised while the app runs. Each profile is its own board, while its agents
+  use the same installed tools and accounts.
 
 ## Getting started
 
@@ -31,7 +34,11 @@ make app
 open bin/Lunar.app
 ```
 
-The [Mac guide](docs/MAC_GUIDE.md) covers setup and daily use.
+The [Mac guide](docs/MAC_GUIDE.md) covers setup and daily use. On first launch the
+app adopts an existing board at
+`~/Library/Application Support/Lunar/profiles/default` as the profile named
+Default, and otherwise starts with an empty Default. Settings > Profiles switches,
+creates, imports, exports and deletes the other profiles.
 
 ### Option B: the `lunar` command (macOS and Linux)
 
@@ -80,10 +87,11 @@ Where your data lives when you set neither `-data` nor `LUNAR_DATA`:
 | --- | --- |
 | `bin/lunar` or an installed `lunar` | `~/.lunar` |
 | `tools/build.sh --launch` | the current directory |
-| Lunar.app | `~/Library/Application Support/Lunar/profiles/default` |
+| Lunar.app | `~/Library/Application Support/Lunar` (its catalog and all profiles; Default is in `profiles/default`) |
 
-The app ignores `-data` and `LUNAR_DATA`. Use a data root with the app or with
-`lunar` commands, never both.
+The app ignores `-data` and `LUNAR_DATA`. The `lunar` command serves one directory
+at a time and has no profiles. A board directory is used by either the app or
+`lunar` commands, never both at once.
 
 ## Good to know
 
@@ -91,11 +99,16 @@ The app ignores `-data` and `LUNAR_DATA`. Use a data root with the app or with
   your first YOLO run with Claude Code, run
   `claude --dangerously-skip-permissions` once in a terminal and accept its
   warning.
-- **Run summaries** are made with your signed-in Codex account. They send run
-  transcripts to OpenAI, whichever agent ran. Without Codex there are no
-  summaries.
+- **Run summaries** are made with your signed-in Codex account, for every board.
+  They send run transcripts to OpenAI, whichever agent ran. Without Codex there
+  are no summaries.
 - **Local only.** Lunar listens on loopback only.
 - **Agents keep running** in tmux after Lunar stops. The next start picks them up.
+  In the Mac app, closing the window only hides it and every profile stays
+  supervised; Quit stops Lunar, not the agents.
+- **Profiles share accounts.** In the Mac app, profiles separate boards and their
+  data, not accounts, quotas or system permissions. Tools, sign-ins, provider
+  usage and run summaries are shared by the whole app.
 - **"Report bug"** makes a local card and starts an agent to investigate. Lunar
   does not file the report anywhere: it stays on the card. When Codex is signed
   in, Lunar sends your description to OpenAI to generate the card title. The
