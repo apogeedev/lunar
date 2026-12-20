@@ -1356,3 +1356,44 @@ func TestInvalidUTF8IsRefusedBeforeQueueing(t *testing.T) {
 		t.Fatalf("connection ended: %v %v", r.Err(), ctrl.Err())
 	}
 }
+
+// A consumer owns a delivered batch's events and may change them at once;
+// the connection keeps the wire endpoint for acknowledgement and sequencing.
+func TestConsumerMayChangeDeliveredEvents(t *testing.T) {
+	ctrl, r := mustPair(t, nil)
+	run := RunRef{"r1", 1}
+	ctx := timeout(t)
+	for round := uint64(0); round < 20; round++ {
+		from := round*3 + 1
+		if err := r.SendEvents(ctx, batch(run, from, 3, `{}`)); err != nil {
+			t.Fatal(err)
+		}
+		b := <-ctrl.Events()
+		end, cursor := b.Events[2].Seq, b.Cursor
+		for i := range b.Events {
+			b.Events[i].Seq = 1000 + uint64(i) // local numbering
+		}
+		if end != from+2 {
+			t.Fatalf("round %d: end seq %d", round, end)
+		}
+		if err := ctrl.Ack(Ack{Run: run, Seq: end, Cursor: cursor}); err != nil {
+			t.Fatalf("round %d: ack of the wire endpoint: %v", round, err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.mu.Lock()
+		sent := len(r.sent)
+		r.mu.Unlock()
+		if sent == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("relay still holds %d batches", sent)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if r.Err() != nil || ctrl.Err() != nil {
+		t.Fatalf("connection ended: %v %v", r.Err(), ctrl.Err())
+	}
+}

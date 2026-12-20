@@ -1084,13 +1084,16 @@ func (c *Conn) receive(m Message) error {
 	if len(c.received)+c.ackHeld >= c.limits.EventWindow {
 		return fmt.Errorf("%w: more than %d unacknowledged batches", ErrMalformed, c.limits.EventWindow)
 	}
+	// The consumer owns b.Events once it is published and may change it at
+	// once, so the endpoint is read before.
+	last := b.Events[len(b.Events)-1].Seq
 	select {
 	case c.events <- b:
 	default:
 		return fmt.Errorf("%w: event queue is full", ErrMalformed)
 	}
-	c.recvLast[b.Run] = b.Events[len(b.Events)-1].Seq
-	c.received = append(c.received, batchMark{b.Run, b.Events[len(b.Events)-1].Seq, b.Cursor})
+	c.recvLast[b.Run] = last
+	c.received = append(c.received, batchMark{b.Run, last, b.Cursor})
 	return nil
 }
 
