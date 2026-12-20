@@ -1298,3 +1298,61 @@ func TestAckFromPeerMustNameABatchEndAndItsCursor(t *testing.T) {
 		}
 	})
 }
+
+func TestInvalidUTF8IsRefusedBeforeQueueing(t *testing.T) {
+	ctrl, r := mustPair(t, nil)
+	run := RunRef{"r1", 1}
+	ctx := timeout(t)
+	bad := string([]byte{0xff})
+	for name, mutate := range map[string]func(*Batch){
+		"cursor":     func(b *Batch) { b.Cursor = "c-" + bad },
+		"kind":       func(b *Batch) { b.Events[0].Kind = bad },
+		"source key": func(b *Batch) { b.Events[0].SourceKey = bad },
+	} {
+		b := batch(run, 1, 1, `{}`)
+		mutate(&b)
+		if err := r.SendEvents(ctx, b); err == nil || !strings.Contains(err.Error(), "UTF-8") {
+			t.Fatalf("%s: invalid UTF-8 accepted: %v", name, err)
+		}
+	}
+	r.mu.Lock()
+	sent, queued := len(r.sent), len(r.queue)
+	_, committed := r.sendLast[run]
+	r.mu.Unlock()
+	if sent != 0 || queued != 0 || committed {
+		t.Fatalf("refusals changed state: sent %d, queued %d, seq committed %v", sent, queued, committed)
+	}
+	// The same seq goes again with a valid cursor and is acknowledged.
+	if err := r.SendEvents(ctx, batch(run, 1, 1, `{}`)); err != nil {
+		t.Fatal(err)
+	}
+	b := <-ctrl.Events()
+	if b.Events[0].Seq != 1 || b.Cursor != "after-1" {
+		t.Fatalf("received %+v", b)
+	}
+	if err := ctrl.Ack(Ack{Run: run, Seq: 1, Cursor: "after-" + bad}); err == nil || !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("ack with invalid UTF-8 cursor: %v", err)
+	}
+	if err := ctrl.Ack(Ack{Run: run, Seq: 1, Cursor: b.Cursor}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.mu.Lock()
+		sent := len(r.sent)
+		r.mu.Unlock()
+		if sent == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("relay still holds %d batches", sent)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := ctrl.Call(ctx, Call{Op: "op-" + bad}); err == nil || !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("call with invalid UTF-8 op: %v", err)
+	}
+	if r.Err() != nil || ctrl.Err() != nil {
+		t.Fatalf("connection ended: %v %v", r.Err(), ctrl.Err())
+	}
+}

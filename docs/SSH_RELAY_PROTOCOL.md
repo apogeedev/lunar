@@ -128,7 +128,13 @@ while holding the connection's state, so reading always continues.
 ## Events and cursors
 
 A batch carries consecutive events of one run generation and the sender's
-opaque cursor after its last event. On one connection, each batch of a run
+opaque cursor after its last event. A cursor is 1 to 1024 bytes of valid UTF-8
+text, compared byte for byte; a sender with a binary position encodes it as
+text (for example base64) first. `SendEvents` and `Ack` refuse a cursor, event
+kind or source key that is not valid UTF-8 without changing anything, since
+JSON would replace the invalid bytes and the peer would see, and acknowledge,
+a different string. The same holds for call op names and capabilities. On one
+connection, each batch of a run
 generation must start right after the previous one; a repeat or gap ends the
 connection. An `ack` names a run generation, a seq and the cursor: the seq
 and cursor must be those of the last event of a batch not yet acknowledged, and

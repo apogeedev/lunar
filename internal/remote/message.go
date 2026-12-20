@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // Protocol versions this build speaks. A new version is added for any change a
@@ -326,8 +327,8 @@ func (b Batch) validate(maxBatch int) error {
 	if len(b.Events) > maxBatch {
 		return fmt.Errorf("batch of %d events, limit %d", len(b.Events), maxBatch)
 	}
-	if b.Cursor == "" || len(b.Cursor) > maxCursorLen {
-		return fmt.Errorf("cursor must be 1 to %d bytes", maxCursorLen)
+	if err := validText("cursor", b.Cursor, maxCursorLen); err != nil {
+		return err
 	}
 	for i, e := range b.Events {
 		if e.Seq == 0 {
@@ -336,15 +337,29 @@ func (b Batch) validate(maxBatch int) error {
 		if i > 0 && e.Seq != b.Events[i-1].Seq+1 {
 			return fmt.Errorf("event seq %d does not follow %d", e.Seq, b.Events[i-1].Seq)
 		}
-		if e.Kind == "" || len(e.Kind) > maxKindLen {
-			return fmt.Errorf("event kind must be 1 to %d bytes", maxKindLen)
+		if err := validText("event kind", e.Kind, maxKindLen); err != nil {
+			return err
 		}
-		if e.SourceKey == "" || len(e.SourceKey) > maxSourceKeyLen {
-			return fmt.Errorf("event source key must be 1 to %d bytes", maxSourceKeyLen)
+		if err := validText("event source key", e.SourceKey, maxSourceKeyLen); err != nil {
+			return err
 		}
 		if !isObject(e.Payload) {
 			return fmt.Errorf("event %d payload is not a JSON object", e.Seq)
 		}
+	}
+	return nil
+}
+
+// validText checks a string the peer compares as sent: 1 to max bytes of valid
+// UTF-8. JSON would replace invalid bytes with U+FFFD on the wire, so the peer
+// would see, and send back, a different string. Binary tokens must be encoded
+// as text (for example base64) first.
+func validText(what, s string, max int) error {
+	if s == "" || len(s) > max {
+		return fmt.Errorf("%s must be 1 to %d bytes", what, max)
+	}
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("%s is not valid UTF-8", what)
 	}
 	return nil
 }
@@ -359,8 +374,8 @@ func validCapabilities(cs []string) error {
 		return fmt.Errorf("more than %d capabilities", maxCapabilities)
 	}
 	for _, c := range cs {
-		if c == "" || len(c) > maxCapabilityLen {
-			return fmt.Errorf("capability must be 1 to %d bytes", maxCapabilityLen)
+		if err := validText("capability", c, maxCapabilityLen); err != nil {
+			return err
 		}
 	}
 	return nil

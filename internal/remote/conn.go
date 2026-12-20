@@ -699,8 +699,8 @@ func (c *Conn) lost(out *outgoing) (Reply, error) {
 }
 
 func validateCall(call Call) error {
-	if call.Op == "" || len(call.Op) > maxOpLen {
-		return fmt.Errorf("op must be 1 to %d bytes", maxOpLen)
+	if err := validText("op", call.Op, maxOpLen); err != nil {
+		return err
 	}
 	if call.Operation != "" {
 		if err := ValidID(call.Operation); err != nil {
@@ -785,8 +785,8 @@ func (c *Conn) Ack(a Ack) error {
 	if err := a.Run.validate(); err != nil {
 		return fmt.Errorf("invalid ack: %w", err)
 	}
-	if a.Cursor == "" || len(a.Cursor) > maxCursorLen {
-		return fmt.Errorf("invalid ack: cursor must be 1 to %d bytes", maxCursorLen)
+	if err := validText("cursor", a.Cursor, maxCursorLen); err != nil {
+		return fmt.Errorf("invalid ack: %w", err)
 	}
 	c.mu.Lock()
 	if c.isDone() || c.leaving != nil {
