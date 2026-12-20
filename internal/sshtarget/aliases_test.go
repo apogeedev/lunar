@@ -70,7 +70,7 @@ Host lambda\ mu
 Host -oProxyCommand=x user@good bad;rm $(x)
 Host xn--bcher-kva.example bücher.example
 `})
-	expect(t, home, "alpha", "beta", "gamma", "eta", "theta", "iota", "kappa", "user@good", "xn--bcher-kva.example", "bücher.example")
+	expect(t, home, "alpha", "beta", "gamma", "eta", "theta", "iota", "kappa", "xn--bcher-kva.example", "bücher.example")
 }
 
 func TestAliasesNeverExposeConfigValues(t *testing.T) {
@@ -236,5 +236,164 @@ func TestParseLine(t *testing.T) {
 		if keyword != c.keyword || !slices.Equal(args, c.args) {
 			t.Errorf("parseLine(%q) = %q %q, want %q %q", c.line, keyword, args, c.keyword, c.args)
 		}
+	}
+}
+
+// A Host pattern with "@" is never an alias: as a destination it means a user
+// at another host, outside its Host block. Typed by hand it stays valid.
+func TestAliasesSkipUserAtHostPatterns(t *testing.T) {
+	home := tree(t, map[string]string{".ssh/config": "Host lab user@other\n  HostName expected.invalid\nHost @x y@\n"})
+	expect(t, home, "lab")
+	if err := ValidateDestination("user@other"); err != nil {
+		t.Errorf("ValidateDestination(user@other) = %v, want nil", err)
+	}
+}
+
+func TestAliasesCapOnOneHostLine(t *testing.T) {
+	var line strings.Builder
+	line.WriteString("Host")
+	for i := range MaxAliases + 1 {
+		fmt.Fprintf(&line, " h%d", i)
+	}
+	got := Aliases(tree(t, map[string]string{".ssh/config": line.String() + "\nHost after\n"}))
+	if len(got) != MaxAliases || got[0] != "h0" || got[MaxAliases-1] != fmt.Sprintf("h%d", MaxAliases-1) {
+		t.Errorf("got %d aliases (%q ... %q), want h0 ... h%d", len(got), got[0], got[len(got)-1], MaxAliases-1)
+	}
+}
+
+func withLimits(f func(*limits)) limits {
+	l := defaultLimits
+	f(&l)
+	return l
+}
+
+func newReader(home string, lim limits) *reader {
+	return &reader{lim: lim, home: home, sshDir: filepath.Join(home, ".ssh"), seen: map[string]bool{}, known: map[string]bool{}, out: []string{}}
+}
+
+// A byte budget that ends inside a line drops that line instead of reading a
+// shorter alias or Include argument from it.
+func TestAliasesCutDropsPartialLastLine(t *testing.T) {
+	const body = "Host keep\nHost build-east\n"
+	home := tree(t, map[string]string{".ssh/config": body})
+	cut := int64(strings.Index(body, "build-east") + len("build"))
+	for _, lim := range []limits{
+		withLimits(func(l *limits) { l.fileBytes = cut }),
+		withLimits(func(l *limits) { l.totalBytes = cut }),
+	} {
+		if got := aliases(home, lim); !slices.Equal(got, []string{"keep"}) {
+			t.Errorf("cut after %q: got %q, want [keep]", body[:cut], got)
+		}
+	}
+	// A cut with no complete line yields nothing.
+	if got := aliases(home, withLimits(func(l *limits) { l.fileBytes = 6 })); len(got) != 0 {
+		t.Errorf("cut inside the first line: got %q", got)
+	}
+
+	// An Include argument cut short is not followed either.
+	inc := tree(t, map[string]string{
+		".ssh/config":            "Include extra.d/conf-long\n",
+		".ssh/extra.d/conf":      "Host wrong\n",
+		".ssh/extra.d/conf-long": "Host right\n",
+	})
+	if got := aliases(inc, withLimits(func(l *limits) { l.fileBytes = int64(len("Include extra.d/conf")) })); len(got) != 0 {
+		t.Errorf("cut Include: got %q", got)
+	}
+
+	// At exactly the budget, a complete file's last line counts with or
+	// without its newline.
+	for _, body := range []string{"Host a\nHost last\n", "Host a\nHost last"} {
+		home := tree(t, map[string]string{".ssh/config": body})
+		n := int64(len(body))
+		for _, lim := range []limits{
+			withLimits(func(l *limits) { l.fileBytes = n }),
+			withLimits(func(l *limits) { l.totalBytes = n }),
+		} {
+			if got := aliases(home, lim); !slices.Equal(got, []string{"a", "last"}) {
+				t.Errorf("%q at its own size: got %q", body, got)
+			}
+		}
+	}
+
+	// The second file is cut by what the first left of the shared budget.
+	two := tree(t, map[string]string{
+		".ssh/config": "Include second\n",
+		".ssh/second": "Host one\nHost build-east\n",
+	})
+	total := int64(len("Include second\n") + len("Host one\nHost build"))
+	if got := aliases(two, withLimits(func(l *limits) { l.totalBytes = total })); !slices.Equal(got, []string{"one"}) {
+		t.Errorf("shared budget cut: got %q, want [one]", got)
+	}
+}
+
+// Include expansion looks at a bounded number of directory entries, keeps
+// sorted order within that, and stops expanding once a budget is spent.
+func TestAliasesIncludeGlobIsBounded(t *testing.T) {
+	files := map[string]string{
+		".ssh/config": "Include many/* many/*/x\nInclude after\nHost last\n",
+		".ssh/after":  "Host after\n",
+	}
+	want := []string{}
+	for i := range 40 {
+		files[fmt.Sprintf(".ssh/many/f%02d", i)] = fmt.Sprintf("Host f%02d\n", i)
+		want = append(want, fmt.Sprintf("f%02d", i))
+	}
+	home := tree(t, files)
+
+	// Plenty of budget: everything, in order.
+	expect(t, home, append(slices.Clone(want), "after", "last")...)
+
+	// Matches per pattern are capped, in sorted order.
+	got := aliases(home, withLimits(func(l *limits) { l.globMatches = 5 }))
+	if !slices.Equal(got, append(slices.Clone(want[:5]), "after", "last")) {
+		t.Errorf("globMatches=5: got %q", got)
+	}
+
+	// A directory bigger than the entry budget is not listed at all, and the
+	// later Include is not expanded once the budget is spent; Host lines
+	// still count.
+	r := newReader(home, withLimits(func(l *limits) { l.globEntries = 10 }))
+	r.file(filepath.Join(home, ".ssh/config"), 0, nil)
+	if !slices.Equal(r.out, []string{"last"}) {
+		t.Errorf("globEntries=10: got %q, want [last]", r.out)
+	}
+	if r.globEntries > 10 {
+		t.Errorf("looked at %d entries, budget 10", r.globEntries)
+	}
+
+	// The budget bounds what a tree under wildcard directories costs.
+	deep := map[string]string{".ssh/config": "Include tree/*/*/*\nHost end\n"}
+	for i := range 8 {
+		for j := range 8 {
+			deep[fmt.Sprintf(".ssh/tree/d%d/e%d/x", i, j)] = fmt.Sprintf("Host x%d%d\n", i, j)
+		}
+	}
+	// 8 + 64 entries list both directory levels; what is left reaches only
+	// the first files, in order.
+	r = newReader(tree(t, deep), withLimits(func(l *limits) { l.globEntries = 100 }))
+	r.file(filepath.Join(r.sshDir, "config"), 0, nil)
+	if r.globEntries > 100 || len(r.out) < 2 || len(r.out) > 1+100-72 || r.out[0] != "x00" || r.out[len(r.out)-1] != "end" {
+		t.Errorf("deep tree: looked at %d entries, got %q", r.globEntries, r.out)
+	} else if hosts := r.out[:len(r.out)-1]; !slices.IsSorted(hosts) {
+		t.Errorf("deep tree: order %q", hosts)
+	}
+}
+
+// Once the shared file budget is spent, later Include arguments are not
+// expanded at all.
+func TestAliasesIncludeStopsWhenFull(t *testing.T) {
+	home := tree(t, map[string]string{
+		".ssh/config": "Include a b c\n",
+		".ssh/a":      "Host a\n",
+		".ssh/b":      "Host b\n",
+		".ssh/c":      "Host c\n",
+	})
+	r := newReader(home, withLimits(func(l *limits) { l.files = 2 }))
+	r.file(filepath.Join(home, ".ssh/config"), 0, nil)
+	if !slices.Equal(r.out, []string{"a"}) {
+		t.Errorf("got %q, want [a]", r.out)
+	}
+	if r.globEntries != 1 {
+		t.Errorf("expanded %d Include paths, want 1", r.globEntries)
 	}
 }
