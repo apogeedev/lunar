@@ -1,0 +1,357 @@
+package relay
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/remote"
+)
+
+// Defaults for a supervisor's timing.
+const (
+	// DefaultIdle is how long a supervisor with no connection and no live work
+	// waits before it exits.
+	DefaultIdle = 10 * time.Minute
+	// DefaultHandshakeTimeout bounds a connection's handshake.
+	DefaultHandshakeTimeout = 10 * time.Second
+	// exitGrace is how long an exiting supervisor keeps accepting from its
+	// backlog after unlinking its socket, so that a connection that reached it
+	// just before is served rather than dropped.
+	exitGrace = 100 * time.Millisecond
+)
+
+// Options configure a supervisor.
+type Options struct {
+	Layout Layout
+	// Hint is the sanitized profile hint, for logs only.
+	Hint string
+	// Software describes the relay in the handshake, such as
+	// "lunar-relay/1.0.0".
+	Software string
+	// Idle is how long to wait, with no connection and no live work, before
+	// exiting; zero means DefaultIdle.
+	Idle time.Duration
+	// HandshakeTimeout bounds each connection's handshake; zero means
+	// DefaultHandshakeTimeout.
+	HandshakeTimeout time.Duration
+	// LiveWork reports whether work that must outlive every connection is
+	// running, which keeps the supervisor from exiting. Nil means the relay's
+	// private tmux server is reachable (see TmuxLive).
+	LiveWork func() bool
+	// Logf records what the supervisor does; nil discards it.
+	Logf func(format string, args ...any)
+}
+
+// Supervisor is a running relay: it holds the lock and listens on the socket
+// of its layout until it is idle or its context ends.
+type Supervisor struct {
+	opts     Options
+	instance string
+	lock     *lockFile
+
+	mu         sync.Mutex
+	ln         *net.UnixListener
+	lnIno      uint64
+	pending    int // connections accepted and still in their handshake
+	conns      map[*remote.Conn]struct{}
+	lastActive time.Time
+	served     int // connections ever accepted, to notice one during exit
+}
+
+// Start prepares the layout, takes the lock, removes a socket a dead
+// supervisor left, and listens. It returns ErrLocked when another supervisor
+// holds the lock, ErrUnsafe when a path is not private to the user, and
+// ErrNamespace when the state directory belongs to another identity.
+func Start(opts Options) (*Supervisor, error) {
+	if opts.Idle <= 0 {
+		opts.Idle = DefaultIdle
+	}
+	if opts.HandshakeTimeout <= 0 {
+		opts.HandshakeTimeout = DefaultHandshakeTimeout
+	}
+	if opts.Logf == nil {
+		opts.Logf = func(string, ...any) {}
+	}
+	if opts.LiveWork == nil {
+		sock := opts.Layout.TmuxSocket
+		opts.LiveWork = func() bool { return TmuxLive(sock) }
+	}
+	l := opts.Layout
+	if err := l.Prepare(); err != nil {
+		return nil, err
+	}
+	lock, err := acquireLock(l.Lock, l.UID)
+	if err != nil {
+		return nil, err
+	}
+	s := &Supervisor{opts: opts, lock: lock, conns: map[*remote.Conn]struct{}{}, lastActive: time.Now()}
+	if err := func() error {
+		if err := l.CheckIdentity(true); err != nil {
+			return err
+		}
+		if s.instance, err = newInstance(); err != nil {
+			return err
+		}
+		if err := lock.record(os.Getpid()); err != nil {
+			return fmt.Errorf("record relay lock holder: %w", err)
+		}
+		return s.listen()
+	}(); err != nil {
+		lock.release()
+		return nil, err
+	}
+	opts.Logf("relay %s (%s) instance %s listening on %s", l.Key, opts.Hint, s.instance, l.Socket)
+	return s, nil
+}
+
+// Instance is this supervisor process's ID, new on every start.
+func (s *Supervisor) Instance() string { return s.instance }
+
+func newInstance() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "r" + hex.EncodeToString(b[:]), nil
+}
+
+// listen binds the socket afresh. The caller holds the lock, so anything at
+// the socket path is a dead supervisor's, or was put there by the user: it is
+// removed, unless it is a directory.
+func (s *Supervisor) listen() error {
+	path := s.opts.Layout.Socket
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.IsDir() {
+			return &UnsafeError{Path: path, Reason: "is a directory, expected a socket"}
+		}
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("remove stale relay socket: %w", err)
+		}
+		s.opts.Logf("removed a stale socket at %s", path)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("inspect relay socket: %w", err)
+	}
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return fmt.Errorf("listen on relay socket: %w", err)
+	}
+	ln.SetUnlinkOnClose(false)
+	if err := os.Chmod(path, 0o600); err != nil {
+		ln.Close()
+		return fmt.Errorf("restrict relay socket: %w", err)
+	}
+	ino, err := inode(path)
+	if err != nil {
+		ln.Close()
+		return err
+	}
+	s.ln, s.lnIno = ln, ino
+	go s.acceptLoop(ln)
+	return nil
+}
+
+func inode(path string) (uint64, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return 0, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, errors.New("socket inode cannot be read")
+	}
+	return uint64(st.Ino), nil
+}
+
+// unlinkOwn removes the socket path if it is still this supervisor's socket.
+func (s *Supervisor) unlinkOwn() {
+	if ino, err := inode(s.opts.Layout.Socket); err == nil && ino == s.lnIno {
+		os.Remove(s.opts.Layout.Socket)
+	}
+}
+
+func (s *Supervisor) acceptLoop(ln *net.UnixListener) {
+	for {
+		c, err := ln.AcceptUnix()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			s.opts.Logf("accept: %v", err)
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		uid, err := peerUID(c)
+		if err != nil || uid != s.opts.Layout.UID {
+			s.opts.Logf("refused a connection from uid %d: %v", uid, err)
+			c.Close()
+			continue
+		}
+		s.mu.Lock()
+		s.pending++
+		s.served++
+		s.lastActive = time.Now()
+		s.mu.Unlock()
+		go s.handle(c)
+	}
+}
+
+func (s *Supervisor) handle(c *net.UnixConn) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
+	conn, err := remote.Accept(ctx, c, remote.Config{
+		Identity: s.opts.Layout.Identity,
+		Instance: s.instance,
+		Software: s.opts.Software,
+		Handler:  remote.HandlerFunc(s.serveCall),
+	})
+	cancel()
+	s.mu.Lock()
+	s.pending--
+	s.lastActive = time.Now()
+	if err != nil {
+		s.mu.Unlock()
+		s.opts.Logf("handshake refused: %v", err)
+		return
+	}
+	s.conns[conn] = struct{}{}
+	s.mu.Unlock()
+	s.opts.Logf("controller attached (%d attached)", s.attached())
+	go func() {
+		// A controller sends no events; take any so the connection's reader
+		// never waits on them.
+		for range conn.Events() {
+		}
+	}()
+	<-conn.Done()
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.lastActive = time.Now()
+	s.mu.Unlock()
+	s.opts.Logf("controller detached: %v", conn.Err())
+}
+
+func (s *Supervisor) attached() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.conns)
+}
+
+// serveCall answers the operations this relay serves. Ops are looked up here
+// by name; nothing a call carries is run.
+func (s *Supervisor) serveCall(_ context.Context, call remote.Call) (remote.Reply, error) {
+	switch call.Op {
+	case remote.OpStatus:
+		res, err := json.Marshal(remote.Status{Instance: s.instance, Software: s.opts.Software, Runs: []remote.RunStatus{}})
+		if err != nil {
+			return remote.Reply{}, err
+		}
+		return remote.Reply{Result: res}, nil
+	}
+	return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "this relay does not serve that operation")
+}
+
+// Run serves until the supervisor has been idle for Options.Idle, or ctx
+// ends. Idle means no connection, none in its handshake, and no live work.
+// Either way it stops listening and removes its socket before releasing the
+// lock, and it never touches the tmux server or its sessions. When ctx ends,
+// attached connections are closed; an idle exit has none.
+func (s *Supervisor) Run(ctx context.Context) error {
+	defer s.lock.release()
+	tick := min(max(s.opts.Idle/4, 10*time.Millisecond), 15*time.Second)
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.shutdown()
+			s.opts.Logf("stopped: %v", context.Cause(ctx))
+			return nil
+		case <-t.C:
+		}
+		s.keepSocket()
+		if s.idle() && s.exitIfStillIdle() {
+			s.opts.Logf("exited after %v idle", s.opts.Idle)
+			return nil
+		}
+	}
+}
+
+// keepSocket listens again when the socket path no longer leads to this
+// supervisor's socket, as after a temporary-file cleaner removed it.
+func (s *Supervisor) keepSocket() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ino, err := inode(s.opts.Layout.Socket); err == nil && ino == s.lnIno {
+		return
+	}
+	s.opts.Logf("socket %s was removed or replaced; listening again", s.opts.Layout.Socket)
+	s.ln.Close()
+	if err := s.listen(); err != nil {
+		s.opts.Logf("listen again: %v", err)
+	}
+}
+
+func (s *Supervisor) idle() bool {
+	s.mu.Lock()
+	quiet := s.pending == 0 && len(s.conns) == 0 && time.Since(s.lastActive) >= s.opts.Idle
+	s.mu.Unlock()
+	return quiet && !s.opts.LiveWork()
+}
+
+// exitIfStillIdle unlinks the socket, so that new attaches start a successor,
+// then keeps accepting for exitGrace. If a connection arrived after all, it
+// listens again and reports false; otherwise it closes the listener.
+func (s *Supervisor) exitIfStillIdle() bool {
+	s.mu.Lock()
+	before := s.served
+	s.unlinkOwn()
+	s.mu.Unlock()
+	time.Sleep(exitGrace)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.served == before && s.pending == 0 && len(s.conns) == 0 {
+		s.ln.Close()
+		return true
+	}
+	s.opts.Logf("a controller attached while exiting; staying")
+	s.ln.Close()
+	if err := s.listen(); err != nil {
+		s.opts.Logf("listen again: %v", err)
+	}
+	return false
+}
+
+func (s *Supervisor) shutdown() {
+	s.mu.Lock()
+	s.ln.Close()
+	s.unlinkOwn()
+	conns := make([]*remote.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		c.Close()
+	}
+}
+
+// TmuxLive reports whether a tmux server answers at socket. A missing socket,
+// or one nobody listens on, is no live work; any other failure to tell counts
+// as live, so that a supervisor never exits on a doubt.
+func TmuxLive(socket string) bool {
+	c, err := net.DialTimeout("unix", socket, time.Second)
+	if err == nil {
+		c.Close()
+		return true
+	}
+	return !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED)
+}

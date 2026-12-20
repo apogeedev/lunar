@@ -6,7 +6,8 @@ every folder of the profile on that machine. The board and the synced history
 stay on the user's computer. The local controller and the relay talk over a
 byte stream, typically an SSH session's stdin and stdout, using the protocol in
 `internal/remote`. This page describes that protocol; the package's comments are
-the reference for each field.
+the reference for each field. How the relay process is started, attached to
+and kept is in [SSH relay supervisor](SSH_RELAY_SUPERVISOR.md).
 
 The package is shared by both ends. It imports only the Go standard library, and
 nothing in it knows about the desktop app, SSH or a particular runtime.

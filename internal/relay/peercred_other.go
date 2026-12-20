@@ -1,0 +1,13 @@
+//go:build !linux && !darwin
+
+package relay
+
+import (
+	"errors"
+	"net"
+)
+
+// peerUID cannot tell a peer's user here, so every peer is refused.
+func peerUID(*net.UnixConn) (int, error) {
+	return 0, errors.New("peer credentials are not supported on this system")
+}

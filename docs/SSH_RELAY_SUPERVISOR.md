@@ -1,0 +1,158 @@
+# SSH relay supervisor
+
+`lunar-relay` is the program Lunar runs on a Linux machine. For each profile
+installation and SSH machine record there is one long-lived **supervisor**,
+shared by every folder of that profile on that machine. An SSH session never
+runs the supervisor itself. It runs `lunar-relay attach`, which joins the
+session's stdin and stdout to the supervisor's private Unix socket and starts
+the supervisor first if none is running. When the SSH connection drops, only
+the attach process ends.
+
+The bytes on stdin and stdout are the protocol in
+[SSH relay protocol](SSH_RELAY_PROTOCOL.md). The handshake is between the
+controller and the supervisor; attach only copies bytes. Code:
+`cmd/lunar-relay` (command line) and `internal/relay` (layout, lock,
+supervisor and attach).
+
+## Build
+
+The relay is a static Go binary with no cgo:
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-X main.Version=<version>" -o lunar-relay-linux-amd64 ./cmd/lunar-relay
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-X main.Version=<version>" -o lunar-relay-linux-arm64 ./cmd/lunar-relay
+```
+
+Without `-X main.Version`, the version is `dev`. `lunar-relay version` prints
+one JSON object:
+
+```json
+{"name":"lunar-relay","version":"1.0.0","commit":"ae5f372276a5","protocol":{"min":1,"max":1},"os":"linux","arch":"arm64"}
+```
+
+The supervisor gives `lunar-relay/<version>` as `software` in its `welcome` and
+in `relay.status`. Binaries are shared across profiles only as immutable,
+versioned files, installed once per version and never written to afterwards.
+The relay never writes to its own binary or that binary's directory. It starts
+the supervisor from its own executable (`/proc/self/exe`), so a supervisor runs
+the exact version that started it. Packaging and installing the binaries
+belong to the build and deployment work, not to this program.
+
+## Attach contract
+
+The controller runs this fixed command over SSH, with no other input:
+
+```text
+<path-to-versioned-binary> attach --installation <installation-id> --machine <machine-id> [--hint <hint>]
+```
+
+- `installation` and `machine` are the IDs of the `hello` identity, and each
+  must pass `remote.ValidID`.
+- `hint` is optional and must already be `relay.SanitizeHint(profileName)`:
+  1 to 24 bytes of lowercase ASCII letters, digits and single inner dashes.
+  attach refuses any other hint rather than clean it up.
+- SSH passes the remote command to the user's shell as one string. Every
+  argument above is drawn from characters no shell changes, so the command
+  needs no quoting and carries no user text. The binary's path must be from
+  the same alphabet plus `/`.
+
+The rest of the flags are for tests and diagnostics: `--idle` (default
+`10m`) and `--start-timeout` (default `15s`).
+
+Before the handshake, attach writes nothing to stdout. A failure before the
+supervisor is reached is a message on stderr and one of these exit statuses:
+
+| Status | Meaning | What the controller does |
+| --- | --- | --- |
+| 0 | The connection ended normally | Nothing |
+| 1 | The stream failed after the supervisor was reached | Reconnect |
+| 2 | Malformed command line, such as an invalid ID or hint | Fix the controller; retrying does not help |
+| 3 | Refused: a relay path is not private to the user, records another identity, or is too long | Show stderr; the user fixes the path |
+| 4 | No supervisor could be reached in `--start-timeout` | Retry later; see `relay.log` |
+
+Once the handshake runs, failures are the protocol's own (for example
+`wrong_profile` from a supervisor of another identity).
+
+## Layout
+
+Everything a relay keeps is under the connecting user's home directory, named
+by a **key**: 16 lowercase base32 characters from a SHA-256 of the
+installation and machine IDs (`relay.Key`). The key depends on nothing else, so
+renaming a profile or an SSH alias never starts a second relay. The hint is
+display text only. It appears in the process listing as
+`lunar-relay: <hint>-<key> serve ...` and in the log, and never in a path.
+
+```text
+~/.local/state/lunar-relay/            0700
+  <key>/                               0700
+    lock                               0600  flock held by the live supervisor; holds its pid
+    identity.json                      0600  installation, machine and key
+    relay.log                          0600  supervisor output; moved to relay.log.1 past 1 MiB
+    relay.sock                         0600  the supervisor's socket
+    tmux/                              0700  the relay's tmux namespace
+      tmux.sock                              the private tmux server's socket (tmux -S)
+```
+
+Unix socket paths are limited to 107 bytes on Linux. If `relay.sock` or
+`tmux.sock` would be longer, both sockets move to
+`/tmp/lunar-relay-<uid>/<key>/`, and both of those directories must be the
+user's alone with mode 0700. If even that is too long, attach exits with 3.
+
+Every relay directory and file must belong to the user, must not be a symbolic
+link, and directories must have mode 0700. The relay creates what is missing.
+It never changes or takes over a path that fails these checks: it refuses with
+exit 3 and names the path. Supervisors refuse socket connections from other
+users (`SO_PEERCRED`), and attach refuses a socket served by another user. A
+state directory whose `identity.json` names another installation or machine is
+refused as well. The supervisor's handshake also rejects a `hello` for another
+identity.
+
+## Supervisor lifecycle
+
+- **Start.** attach connects to the socket. When nothing listens there, it
+  starts `lunar-relay serve` from its own binary, in a new session (`setsid`),
+  with stdin from `/dev/null`, output to `relay.log`, and `SIGHUP` ignored, and
+  waits for it to report on a pipe. The supervisor takes the lock without
+  waiting, records the identity, removes any socket left at the path, listens,
+  and then reports `ready`.
+- **Concurrent starts.** The lock decides. A supervisor that loses reports
+  `locked` and exits; its attach retries connecting, backing off up to 200 ms,
+  until `--start-timeout`. Every concurrent attach of one profile reaches the
+  same supervisor.
+- **Dead supervisor.** The kernel frees the lock however the process ended.
+  The next attach finds the socket refusing connections, starts a successor,
+  and the successor replaces the stale socket. A new supervisor has a new
+  `instance` ID.
+- **Removed socket.** If something such as a temporary-file cleaner removes or
+  replaces the socket, the supervisor notices within a quarter of the idle
+  time (at most 15 s) and listens again at the path.
+- **Idle exit.** A supervisor exits after `--idle` with no attached controller,
+  no handshake in progress, and no live work. Live work currently means its
+  private tmux server answers on `tmux.sock`; a doubt counts as live. To exit,
+  it first unlinks its socket, so that new attaches start a successor. It
+  keeps serving its backlog for 100 ms and stays if a controller arrived in
+  that time. Only then does it release the lock.
+- **Live work survives.** The supervisor never ends the tmux server or its
+  sessions: not on idle exit, `SIGTERM` or `SIGINT`, nor when it dies. A
+  successor finds them on the same private socket.
+
+A system that kills every process of a user when their last session ends
+(systemd-logind `KillUserProcesses=yes`, or no lingering for the user) also
+ends the supervisor. Most distributions do not do this by default.
+
+## Operations served
+
+This version serves `relay.status`, which returns its instance, its software
+and its runs (none yet). Every other op is answered `unsupported_op` with
+outcome `not_applied`. The relay looks ops up in a fixed table and never
+runs anything a peer sends.
+
+## Tests
+
+`go test ./internal/relay ./cmd/lunar-relay` runs every check on Linux or
+macOS, each test in a disposable home directory under `/tmp`. The
+`cmd/lunar-relay` tests run the test binary as `lunar-relay`, so attach spawns
+real supervisor processes from it. Root-only checks run as root: another
+user's directories, lock or socket. For the Linux run, build the tests with
+`CGO_ENABLED=0 GOOS=linux go test -c` and run them in a disposable container
+that has tmux, with `--init --network none`.

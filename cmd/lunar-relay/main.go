@@ -1,0 +1,277 @@
+// Command lunar-relay is Lunar's relay on a Linux machine. Lunar runs it over
+// SSH as "lunar-relay attach" with the profile installation and machine IDs;
+// attach joins the SSH session's stdin and stdout to the long-lived supervisor
+// of that profile and machine, starting it first when none is running. The
+// supervisor outlives the SSH session. See docs/SSH_RELAY_SUPERVISOR.md.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"runtime"
+	"runtime/debug"
+	"syscall"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/relay"
+	"github.com/apogeedev/lunar/internal/remote"
+)
+
+// Version is the relay's version. Release builds set it with
+// -ldflags "-X main.Version=<version>"; each version is installed as its own
+// immutable binary.
+var Version = "dev"
+
+// Exit statuses.
+const (
+	exitOK = 0
+	// exitFailed is any other failure.
+	exitFailed = 1
+	// exitUsage is a malformed command line.
+	exitUsage = 2
+	// exitRefused means a relay path is not private to the user, belongs to
+	// another identity, or is too long; retrying does not help.
+	exitRefused = 3
+	// exitStart means no supervisor could be reached in time.
+	exitStart = 4
+)
+
+// tmpDir is where sockets go when the home directory is too long for them.
+const tmpDir = "/tmp"
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, usage)
+		return exitUsage
+	}
+	switch args[0] {
+	case "attach":
+		return attach(args[1:], stdin, stdout, stderr)
+	case "serve":
+		return serve(args[1:], stderr)
+	case "version":
+		return version(stdout)
+	case "help", "-h", "--help":
+		fmt.Fprintln(stdout, usage)
+		return exitOK
+	}
+	fmt.Fprintf(stderr, "lunar-relay: unknown command %q\n%s\n", args[0], usage)
+	return exitUsage
+}
+
+const usage = `usage:
+  lunar-relay attach --installation ID --machine ID [--hint NAME]
+  lunar-relay serve  --installation ID --machine ID [--hint NAME] [--ready-fd N]
+  lunar-relay version`
+
+// common are the flags attach and serve share.
+type common struct {
+	installation, machine, hint string
+	idle                        time.Duration
+}
+
+func (c *common) register(fs *flag.FlagSet) {
+	fs.StringVar(&c.installation, "installation", "", "profile installation ID")
+	fs.StringVar(&c.machine, "machine", "", "machine record ID")
+	fs.StringVar(&c.hint, "hint", "", "readable profile name as relay.SanitizeHint gives it, for process listings")
+	fs.DurationVar(&c.idle, "idle", relay.DefaultIdle, "exit after this long with no controller and no live work")
+}
+
+func (c *common) layout() (relay.Layout, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return relay.Layout{}, err
+	}
+	return relay.NewLayout(remote.Identity{Installation: c.installation, Machine: c.machine}, home, tmpDir, os.Getuid())
+}
+
+func parse(name string, args []string, c *common, stderr io.Writer, more func(*flag.FlagSet)) (relay.Layout, int) {
+	fs := flag.NewFlagSet("lunar-relay "+name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	c.register(fs)
+	if more != nil {
+		more(fs)
+	}
+	if err := fs.Parse(args); err != nil {
+		return relay.Layout{}, exitUsage
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "lunar-relay %s: unexpected argument %q\n", name, fs.Arg(0))
+		return relay.Layout{}, exitUsage
+	}
+	// SSH hands the remote command to a shell as one string, so every
+	// argument must already be in a form no shell changes: IDs are checked by
+	// the layout, and the hint must be sanitized by the controller.
+	if c.hint != relay.SanitizeHint(c.hint) {
+		fmt.Fprintf(stderr, "lunar-relay %s: --hint must be lowercase letters, digits and single dashes, at most %d bytes\n", name, relay.MaxHintLen)
+		return relay.Layout{}, exitUsage
+	}
+	if c.idle <= 0 {
+		fmt.Fprintf(stderr, "lunar-relay %s: --idle must be positive\n", name)
+		return relay.Layout{}, exitUsage
+	}
+	l, err := c.layout()
+	if err != nil {
+		fmt.Fprintf(stderr, "lunar-relay %s: %v\n", name, err)
+		return relay.Layout{}, statusOf(err)
+	}
+	return l, exitOK
+}
+
+func statusOf(err error) int {
+	switch {
+	case err == nil:
+		return exitOK
+	case errors.Is(err, relay.ErrUnsafe), errors.Is(err, relay.ErrNamespace), errors.Is(err, relay.ErrPathTooLong):
+		return exitRefused
+	case errors.Is(err, relay.ErrStart):
+		return exitStart
+	}
+	return exitUsage
+}
+
+// attach connects stdin and stdout to the supervisor. Nothing is written to
+// stdout but the supervisor's bytes, so a failure before the handshake is
+// reported on stderr and by the exit status.
+func attach(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	var c common
+	var timeout time.Duration
+	l, status := parse("attach", args, &c, stderr, func(fs *flag.FlagSet) {
+		fs.DurationVar(&timeout, "start-timeout", relay.DefaultStartTimeout, "how long to wait for the supervisor")
+	})
+	if status != exitOK {
+		return status
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "lunar-relay attach: %v\n", err)
+		if s := statusOf(err); s != exitUsage {
+			return s
+		}
+		return exitFailed
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return fail(fmt.Errorf("find the relay binary: %w", err))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	spawn := func(ctx context.Context) error {
+		logf, err := l.OpenLog()
+		if err != nil {
+			return err
+		}
+		defer logf.Close()
+		serveArgs := []string{"lunar-relay: " + relay.Name(l.Key, c.hint), "serve",
+			"--installation", c.installation, "--machine", c.machine, "--idle", c.idle.String(), "--ready-fd", "3"}
+		if c.hint != "" {
+			serveArgs = append(serveArgs, "--hint", c.hint)
+		}
+		return relay.SpawnProcess(relay.Process{Path: exe, Args: serveArgs, Env: os.Environ(), Log: logf})(ctx)
+	}
+	conn, err := relay.Connect(ctx, l, spawn)
+	if err != nil {
+		return fail(err)
+	}
+	cancel()
+	if err := relay.Splice(conn, stdin, stdout); err != nil {
+		fmt.Fprintf(stderr, "lunar-relay attach: %v\n", err)
+		return exitFailed
+	}
+	return exitOK
+}
+
+// serve runs the supervisor in the foreground until it is idle or signaled.
+func serve(args []string, stderr io.Writer) int {
+	var c common
+	readyFD := -1
+	l, status := parse("serve", args, &c, stderr, func(fs *flag.FlagSet) {
+		fs.IntVar(&readyFD, "ready-fd", -1, "file descriptor to report readiness on")
+	})
+	var ready *os.File
+	if readyFD >= 0 {
+		if readyFD < 3 {
+			fmt.Fprintln(stderr, "lunar-relay serve: --ready-fd must be at least 3")
+			return exitUsage
+		}
+		ready = os.NewFile(uintptr(readyFD), "ready")
+	}
+	report := func(err error) {
+		if ready != nil {
+			relay.ReportReady(ready, err)
+			ready = nil
+		}
+	}
+	if status != exitOK {
+		report(errors.New("invalid arguments"))
+		return status
+	}
+	// The supervisor outlives the session that started it.
+	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
+	logger := log.New(stderr, "", log.LstdFlags|log.Lmicroseconds)
+	sup, err := relay.Start(relay.Options{
+		Layout:   l,
+		Hint:     c.hint,
+		Software: software(),
+		Idle:     c.idle,
+		Logf:     logger.Printf,
+	})
+	report(err)
+	if errors.Is(err, relay.ErrLocked) {
+		logger.Printf("relay %s: another supervisor is running", l.Key)
+		return exitOK
+	}
+	if err != nil {
+		logger.Printf("relay %s: %v", l.Key, err)
+		if s := statusOf(err); s != exitUsage {
+			return s
+		}
+		return exitFailed
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	if err := sup.Run(ctx); err != nil {
+		logger.Printf("relay %s: %v", l.Key, err)
+		return exitFailed
+	}
+	return exitOK
+}
+
+func software() string { return "lunar-relay/" + Version }
+
+// Info is what "lunar-relay version" prints, as one JSON object.
+type Info struct {
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Commit   string `json:"commit"`
+	Protocol struct {
+		Min int `json:"min"`
+		Max int `json:"max"`
+	} `json:"protocol"`
+	OS   string `json:"os"`
+	Arch string `json:"arch"`
+}
+
+func version(stdout io.Writer) int {
+	info := Info{Name: "lunar-relay", Version: Version, Commit: "unknown", OS: runtime.GOOS, Arch: runtime.GOARCH}
+	info.Protocol.Min, info.Protocol.Max = remote.MinProtocol, remote.MaxProtocol
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if s.Key == "vcs.revision" && s.Value != "" {
+				info.Commit = s.Value[:min(12, len(s.Value))]
+			}
+		}
+	}
+	json.NewEncoder(stdout).Encode(info)
+	return exitOK
+}
