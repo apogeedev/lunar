@@ -22,9 +22,14 @@ block() {
     && "$1" -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT \
     && "$1" -A OUTPUT -j REJECT
 }
-block iptables || { echo "lab: cannot block outbound IPv4 (needs --cap-add NET_ADMIN)" >&2; exit 1; }
-if [ -e /proc/net/if_inet6 ] && [ -s /proc/net/if_inet6 ]; then
-  block ip6tables || { echo "lab: cannot block outbound IPv6" >&2; exit 1; }
+blocked() { "$1" -S OUTPUT | grep -qx -- '-A OUTPUT -j REJECT.*'; }
+block iptables && blocked iptables \
+  || { echo "lab: cannot block outbound IPv4 (needs --cap-add NET_ADMIN)" >&2; exit 1; }
+# Whenever the kernel has an IPv6 stack, whether or not an address is up yet.
+# (procfs files report size 0, so "test -s" cannot tell whether one is empty.)
+if [ -e /proc/net/if_inet6 ] || [ -e /proc/sys/net/ipv6 ]; then
+  block ip6tables && blocked ip6tables \
+    || { echo "lab: cannot block outbound IPv6" >&2; exit 1; }
 fi
 
 # First start of a fixture lab: two writable working folders, one with a space.
