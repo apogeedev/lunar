@@ -175,6 +175,33 @@ The relay builds every process from typed fields. Nothing a peer sends is passed
 to a shell or run as a command: ops are looked up in the handler's own table,
 and every string is data.
 
+## Transport over system OpenSSH
+
+`internal/remote/openssh` provides the stream. It runs the installed `ssh`, so
+aliases, ProxyJump, identities, the agent and its forwarding, the port and
+connection sharing all come from the user's own configuration, and host keys
+are checked as configured. Lunar adds only `-T -x -e none -o BatchMode=yes -o
+ClearAllForwardings=yes`. It runs ssh in a new session without a controlling
+terminal and with `SSH_ASKPASS_REQUIRE=never`, so ssh never prompts: a password,
+a one-time code or an unknown host key is an error with guidance for a terminal.
+
+- `Client.Probe` runs one fixed command and reports `uname -s`, `uname -m` (as
+  the Go architecture `amd64` or `arm64`), the home directory and the state and
+  canonical path of a working directory. The directory is sent on stdin as
+  data, never on the command line.
+- `Client.Open` runs a remote program given as a vector of plain tokens (letters,
+  digits and `._/:+=-`) and returns its stdin and stdout as the stream. Before
+  the program starts, `/bin/sh` prints a marker with a random nonce that Lunar
+  reads past, so login script output never reaches the preface.
+- Failures are an `*openssh.Error` of one kind: ssh missing, unknown host key,
+  changed host key, authentication (with `MFA` set when the server wanted a
+  password or keyboard-interactive), DNS, timeout, unreachable, unsupported
+  platform, a remote side that did not answer, or another ssh failure. Its
+  `Detail` is only ssh's own diagnostic line, never banner or session output.
+- Cancelling the context, a probe's timeout or `Stream.Close` kills ssh's
+  session, including a ProxyCommand. A ControlPersist master that ssh detaches
+  is the user's and stays.
+
 ## Compatibility
 
 - Fields a peer does not know are ignored, so optional fields can be added
