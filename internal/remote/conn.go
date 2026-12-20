@@ -261,7 +261,8 @@ func closeOnDone(ctx context.Context, rw io.Closer) (stop func(error) error) {
 // After the handshake one goroutine writes every frame, from queues each
 // bounded by its own budget: this side's calls by their slots, cancels by the
 // calls they cancel, event batches by the window, answers by the calls served,
-// acknowledgements by one per run generation. Nothing waits on the stream
+// acknowledgements by the batches they release, which count against the
+// receive window until the writer takes them. Nothing waits on the stream
 // while holding the connection's state, and a caller whose context ends stops
 // waiting for its frame to be written.
 type Conn struct {
@@ -288,17 +289,20 @@ type Conn struct {
 	served map[string]*served
 	ops    map[string]bool
 	// sent and received are unacknowledged batches; sendLast and recvLast the
-	// last seq sent and received of each run generation.
+	// last seq sent and received of each run generation. ackHeld counts the
+	// received batches acknowledged by an ack the writer has not yet taken:
+	// the peer still holds them against its window.
 	sent     []batchMark
 	received []batchMark
 	sendLast map[RunRef]uint64
 	recvLast map[RunRef]uint64
+	ackHeld  int
 
 	// The writer's queues: goodbye first, then cancels, acknowledgements and
 	// the frames in order. wake tells the writer there is more.
 	goodbye *frame
 	cancels []string
-	acks    map[RunRef]Ack
+	acks    map[RunRef]pendingAck
 	queue   []*frame
 	wake    chan struct{}
 
@@ -310,9 +314,19 @@ type Conn struct {
 	err     error
 }
 
+// batchMark is an unacknowledged batch: its run generation, the seq of its
+// last event and its cursor, which an ack of that batch must repeat.
 type batchMark struct {
-	run  RunRef
-	last uint64
+	run    RunRef
+	last   uint64
+	cursor string
+}
+
+// pendingAck is an ack not yet taken by the writer, and how many received
+// batches it releases.
+type pendingAck struct {
+	ack     Ack
+	batches int
 }
 
 type outgoing struct {
@@ -355,7 +369,7 @@ func start(rw io.ReadWriteCloser, r *FrameReader, w *FrameWriter, cfg Config, ve
 		ops:      map[string]bool{},
 		sendLast: map[RunRef]uint64{},
 		recvLast: map[RunRef]uint64{},
-		acks:     map[RunRef]Ack{},
+		acks:     map[RunRef]pendingAck{},
 		wake:     make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
@@ -508,9 +522,10 @@ func (c *Conn) take() (f *frame, last bool) {
 		raw, _ := encodeMessage(TypeCancel, id, nil)
 		return &frame{raw: raw}, false
 	}
-	for run, a := range c.acks {
+	for run, p := range c.acks {
 		delete(c.acks, run)
-		raw, _ := encodeMessage(TypeAck, "", a)
+		c.ackHeld -= p.batches
+		raw, _ := encodeMessage(TypeAck, "", p.ack)
 		return &frame{raw: raw}, false
 	}
 	if len(c.queue) > 0 {
@@ -746,7 +761,7 @@ func (c *Conn) SendEvents(ctx context.Context, b Batch) error {
 		if queued = c.enqueue(&frame{raw: raw}); queued {
 			last := b.Events[len(b.Events)-1].Seq
 			c.sendLast[b.Run] = last
-			c.sent = append(c.sent, batchMark{b.Run, last})
+			c.sent = append(c.sent, batchMark{b.Run, last, b.Cursor})
 		}
 	}
 	c.mu.Unlock()
@@ -760,8 +775,11 @@ func (c *Conn) SendEvents(ctx context.Context, b Batch) error {
 	return c.endedErr()
 }
 
-// Ack tells the peer that a run generation's events up to a.Seq, which must
-// have been received, are stored. It does not wait for the write; an Ack not
+// Ack tells the peer that a run generation's events up to a.Seq are stored.
+// a.Seq and a.Cursor must be the last seq and the cursor of a batch received
+// and not yet acknowledged; the ack releases it and every earlier batch of its
+// run generation. An ack inside a batch, a repeat, or one with another cursor
+// is refused and changes nothing. Ack does not wait for the write; an ack not
 // yet written is replaced by a later one of the same run generation.
 func (c *Conn) Ack(a Ack) error {
 	if err := a.Run.validate(); err != nil {
@@ -776,28 +794,47 @@ func (c *Conn) Ack(a Ack) error {
 		return c.endedErr()
 	}
 	defer c.mu.Unlock()
-	if last, ok := c.recvLast[a.Run]; !ok || a.Seq > last || a.Seq == 0 {
-		return fmt.Errorf("invalid ack: seq %d was not received", a.Seq)
+	if err := acknowledges(c.received, a); err != nil {
+		return fmt.Errorf("invalid ack: %w", err)
 	}
-	c.received = release(c.received, a.Run, a.Seq, nil)
-	if prev, ok := c.acks[a.Run]; !ok || a.Seq >= prev.Seq {
-		c.acks[a.Run] = a
-	}
+	var n int
+	c.received, n = release(c.received, a.Run, a.Seq, nil)
+	// Entries stay bounded: each holds at least one batch of the window.
+	p := c.acks[a.Run]
+	c.acks[a.Run] = pendingAck{ack: a, batches: p.batches + n}
+	c.ackHeld += n
 	c.poke()
 	return nil
 }
 
-// release drops the marks of run up to seq, taking a window token for each.
-func release(marks []batchMark, run RunRef, seq uint64, window chan struct{}) []batchMark {
-	return slices.DeleteFunc(marks, func(m batchMark) bool {
+// acknowledges checks that a names the end of an unacknowledged batch, with
+// that batch's cursor.
+func acknowledges(marks []batchMark, a Ack) error {
+	i := slices.IndexFunc(marks, func(m batchMark) bool { return m.run == a.Run && m.last == a.Seq })
+	if i < 0 {
+		return fmt.Errorf("seq %d does not end an unacknowledged batch", a.Seq)
+	}
+	if marks[i].cursor != a.Cursor {
+		return fmt.Errorf("cursor is not that of the batch ending at seq %d", a.Seq)
+	}
+	return nil
+}
+
+// release drops the marks of run up to seq, taking a window token for each,
+// and says how many it dropped.
+func release(marks []batchMark, run RunRef, seq uint64, window chan struct{}) ([]batchMark, int) {
+	n := 0
+	marks = slices.DeleteFunc(marks, func(m batchMark) bool {
 		if m.run != run || m.last > seq {
 			return false
 		}
 		if window != nil {
 			<-window
 		}
+		n++
 		return true
 	})
+	return marks, n
 }
 
 func (c *Conn) readLoop() {
@@ -857,10 +894,10 @@ func (c *Conn) dispatch(m Message) error {
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if last, ok := c.sendLast[a.Run]; !ok || a.Seq > last {
-			return fmt.Errorf("%w: ack of seq %d that was not sent", ErrMalformed, a.Seq)
+		if err := acknowledges(c.sent, a); err != nil {
+			return fmt.Errorf("%w: ack: %v", ErrMalformed, err)
 		}
-		c.sent = release(c.sent, a.Run, a.Seq, c.window)
+		c.sent, _ = release(c.sent, a.Run, a.Seq, c.window)
 		return nil
 	}
 	return fmt.Errorf("%w: unexpected message %q", ErrMalformed, clip(string(m.Type), maxCodeLen))
@@ -1042,7 +1079,9 @@ func (c *Conn) receive(m Message) error {
 	if last, ok := c.recvLast[b.Run]; ok && b.Events[0].Seq != last+1 {
 		return fmt.Errorf("%w: batch seq %d does not follow %d", ErrMalformed, b.Events[0].Seq, last)
 	}
-	if len(c.received) >= c.limits.EventWindow {
+	// Batches acknowledged by an ack not yet taken still fill the peer's
+	// window, so they count here too.
+	if len(c.received)+c.ackHeld >= c.limits.EventWindow {
 		return fmt.Errorf("%w: more than %d unacknowledged batches", ErrMalformed, c.limits.EventWindow)
 	}
 	select {
@@ -1051,7 +1090,7 @@ func (c *Conn) receive(m Message) error {
 		return fmt.Errorf("%w: event queue is full", ErrMalformed)
 	}
 	c.recvLast[b.Run] = b.Events[len(b.Events)-1].Seq
-	c.received = append(c.received, batchMark{b.Run, b.Events[len(b.Events)-1].Seq})
+	c.received = append(c.received, batchMark{b.Run, b.Events[len(b.Events)-1].Seq, b.Cursor})
 	return nil
 }
 

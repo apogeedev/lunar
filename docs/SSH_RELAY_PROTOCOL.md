@@ -117,7 +117,9 @@ backpressure:
   `maxCalls`, from its arrival until the writer takes its `reply` or `error`,
   refusals included, so answers waiting on a slow reader are within the limit;
 - acknowledgements: one per run generation, a later `Ack` replacing one not
-  yet written.
+  yet written. Every `Ack` releases at least one received batch, and a batch
+  released by an `ack` the writer has not taken still counts against the
+  receive window, so pending acknowledgements never exceed `eventWindow`.
 
 `SendEvents` returns once its batch is queued, and `Ack` without waiting: the
 peer's `ack` is the confirmation of delivery. A side never waits on the stream
@@ -128,8 +130,12 @@ while holding the connection's state, so reading always continues.
 A batch carries consecutive events of one run generation and the sender's
 opaque cursor after its last event. On one connection, each batch of a run
 generation must start right after the previous one; a repeat or gap ends the
-connection. An `ack` names a run generation, a seq and the cursor: it releases
-every batch of that run generation up to the seq. After reconnecting, the
+connection. An `ack` names a run generation, a seq and the cursor: the seq
+and cursor must be those of the last event of a batch not yet acknowledged, and
+the `ack` releases that batch and every earlier one of its run generation. An
+acknowledgement inside a batch, with another cursor, or of a batch already
+acknowledged is refused by `Ack` without changing anything, and ends the
+connection (`malformed`) when received. After reconnecting, the
 controller subscribes from the cursor of its last acknowledged batch, so events
 it did not store are sent again and the local history deduplicates them by
 `sourceKey`.

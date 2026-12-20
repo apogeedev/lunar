@@ -1097,3 +1097,204 @@ func waitServed(t *testing.T, c *Conn, n int) {
 	}
 	t.Fatalf("the relay does not hold %d calls", n)
 }
+
+// writeBatch sends a batch as a raw relay.
+func writeBatch(t *testing.T, w *FrameWriter, b Batch) {
+	t.Helper()
+	if err := writeMessage(w, TypeEvents, "", b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ackState(c *Conn) (pending, held int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.acks), c.ackHeld
+}
+
+func TestRepeatedAcksStayWithinTheWindow(t *testing.T) {
+	const window = 2
+	c, b, r := dialRawRelay(t, Limits{EventWindow: window})
+	w := NewFrameWriter(b, MaxFrameLimit)
+	const runs = 5 * window
+	acks := make([]Ack, runs)
+	for i := range runs {
+		run := RunRef{fmt.Sprint("r", i), 1}
+		writeBatch(t, w, batch(run, 1, 1, `{}`))
+		got := <-c.Events()
+		acks[i] = Ack{Run: run, Seq: 1, Cursor: got.Cursor}
+		if err := c.Ack(acks[i]); err != nil {
+			t.Fatal(err)
+		}
+		if m, err := readMessage(r); err != nil || m.Type != TypeAck {
+			t.Fatalf("got %s %v, want ack", m.Type, err)
+		}
+	}
+	// The relay stops reading while a call is being written.
+	go c.Call(timeout(t), Call{Op: "stuck"})
+	waitTaken(t, c, 1)
+	// Repeating acks of every run generation so far queues nothing.
+	for i, a := range acks {
+		if err := c.Ack(a); err == nil {
+			t.Fatalf("repeated ack %d was accepted", i)
+		}
+		if pending, held := ackState(c); pending != 0 || held != 0 {
+			t.Fatalf("after repeated ack %d: %d acks queued holding %d batches", i, pending, held)
+		}
+	}
+	// New batches are acknowledged into one entry per run generation, and
+	// the acks waiting to be written keep their batches in the window.
+	run := RunRef{"fresh", 1}
+	var last Ack
+	for seq := uint64(1); seq <= window; seq++ {
+		writeBatch(t, w, batch(run, seq, 1, `{}`))
+		got := <-c.Events()
+		last = Ack{Run: run, Seq: seq, Cursor: got.Cursor}
+		if err := c.Ack(last); err != nil {
+			t.Fatal(err)
+		}
+		if pending, held := ackState(c); pending != 1 || held != int(seq) {
+			t.Fatalf("after batch %d: %d acks queued holding %d batches", seq, pending, held)
+		}
+	}
+	// Once the relay reads, it gets the call and one ack for both batches.
+	if m, err := readMessage(r); err != nil || m.Type != TypeCall {
+		t.Fatalf("got %s %v, want call", m.Type, err)
+	}
+	m, err := readMessage(r)
+	var a Ack
+	if err == nil {
+		err = decodeBody(m, &a)
+	}
+	if err != nil || m.Type != TypeAck || a != last {
+		t.Fatalf("got %s %+v %v, want ack %+v", m.Type, a, err, last)
+	}
+	if pending, held := ackState(c); pending != 0 || held != 0 {
+		t.Fatalf("after the write: %d acks queued holding %d batches", pending, held)
+	}
+	if c.Err() != nil {
+		t.Fatal(c.Err())
+	}
+}
+
+func TestBatchPastAWindowHeldByUnwrittenAcksEndsConnection(t *testing.T) {
+	const window = 2
+	c, b, _ := dialRawRelay(t, Limits{EventWindow: window})
+	w := NewFrameWriter(b, MaxFrameLimit)
+	go c.Call(timeout(t), Call{Op: "stuck"})
+	waitTaken(t, c, 1)
+	run := RunRef{"r1", 1}
+	for seq := uint64(1); seq <= window; seq++ {
+		writeBatch(t, w, batch(run, seq, 1, `{}`))
+		got := <-c.Events()
+		if err := c.Ack(Ack{Run: run, Seq: seq, Cursor: got.Cursor}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The relay has read none of the acks, so its window is still full.
+	writeBatch(t, w, batch(RunRef{"r2", 1}, 1, 1, `{}`))
+	if err := waitDone(t, c); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("controller ended with %v", err)
+	}
+}
+
+func TestAckMustNameABatchEndAndItsCursor(t *testing.T) {
+	ctrl, r := mustPair(t, nil)
+	run := RunRef{"r1", 1}
+	ctx := timeout(t)
+	for _, b := range []Batch{batch(run, 1, 2, `{}`), batch(run, 3, 2, `{}`)} {
+		if err := r.SendEvents(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+		<-ctrl.Events()
+	}
+	for name, a := range map[string]Ack{
+		"inside a batch":     {Run: run, Seq: 1, Cursor: "after-2"},
+		"other cursor":       {Run: run, Seq: 2, Cursor: "elsewhere"},
+		"earlier cursor":     {Run: run, Seq: 4, Cursor: "after-2"},
+		"other generation":   {Run: RunRef{"r1", 2}, Seq: 2, Cursor: "after-2"},
+		"past what was sent": {Run: run, Seq: 6, Cursor: "after-6"},
+	} {
+		if err := ctrl.Ack(a); err == nil {
+			t.Errorf("%s: accepted %+v", name, a)
+		}
+	}
+	ctrl.mu.Lock()
+	unacked := len(ctrl.received)
+	ctrl.mu.Unlock()
+	if unacked != 2 {
+		t.Fatalf("refused acks changed state: %d batches unacknowledged", unacked)
+	}
+	// A valid ack at the end of the second batch releases both.
+	if err := ctrl.Ack(Ack{Run: run, Seq: 4, Cursor: "after-4"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.mu.Lock()
+		sent := len(r.sent)
+		r.mu.Unlock()
+		if sent == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("relay still holds %d batches", sent)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := ctrl.Ack(Ack{Run: run, Seq: 4, Cursor: "after-4"}); err == nil {
+		t.Error("accepted a repeated ack")
+	}
+	if r.Err() != nil || ctrl.Err() != nil {
+		t.Fatalf("connection ended: %v %v", r.Err(), ctrl.Err())
+	}
+}
+
+func TestAckFromPeerMustNameABatchEndAndItsCursor(t *testing.T) {
+	run := RunRef{"r1", 1}
+	setup := func(t *testing.T) (*rawController, *Conn) {
+		raw, relay := dialRaw(t, echo2, Limits{})
+		for _, b := range []Batch{batch(run, 1, 2, `{}`), batch(run, 3, 2, `{}`)} {
+			if err := relay.SendEvents(timeout(t), b); err != nil {
+				t.Fatal(err)
+			}
+			if m := raw.next(); m.Type != TypeEvents {
+				t.Fatalf("got %s", m.Type)
+			}
+		}
+		return raw, relay
+	}
+	for name, acks := range map[string][]Ack{
+		"inside a batch": {{Run: run, Seq: 1, Cursor: "after-2"}},
+		"other cursor":   {{Run: run, Seq: 2, Cursor: "elsewhere"}},
+		"earlier cursor": {{Run: run, Seq: 4, Cursor: "after-2"}},
+		"repeat":         {{Run: run, Seq: 2, Cursor: "after-2"}, {Run: run, Seq: 2, Cursor: "after-2"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, relay := setup(t)
+			for _, a := range acks {
+				raw.send(TypeAck, "", a)
+			}
+			if err := waitDone(t, relay); !errors.Is(err, ErrMalformed) {
+				t.Fatalf("relay ended with %v", err)
+			}
+		})
+	}
+	t.Run("cumulative", func(t *testing.T) {
+		raw, relay := setup(t)
+		raw.send(TypeAck, "", Ack{Run: run, Seq: 4, Cursor: "after-4"})
+		// Both batches are released: the whole window is free again.
+		ctx := timeout(t)
+		for i := range relay.Limits().EventWindow {
+			short, cancel := context.WithTimeout(ctx, time.Second)
+			err := relay.SendEvents(short, batch(run, uint64(5+i), 1, `{}`))
+			cancel()
+			if err != nil {
+				t.Fatalf("send %d after the ack: %v", i, err)
+			}
+		}
+		if relay.Err() != nil {
+			t.Fatal(relay.Err())
+		}
+	})
+}
