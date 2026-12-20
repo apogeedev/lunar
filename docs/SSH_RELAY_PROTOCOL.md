@@ -83,10 +83,13 @@ different response.
 | The call was accepted and has not finished | `reply` with `pending: true`, or `error` with outcome `pending` (`operation_pending`) | Ask later with `operation.status`. |
 | The call finished | `reply`, or `error` with outcome `not_applied`, `failed` or `unknown` | `not_applied` may be retried; `failed` is terminal; `unknown` is resolved by operation ID. |
 
-A call cancelled by the caller after it was sent returns `ErrOutcomeUnknown`
-wrapping the context's error, and a `cancel` is sent; the relay still answers it,
-and until then it counts against the call limit. A call that never got a slot
-returns only the context's error: nothing was sent.
+A call cancelled by the caller after its frame may have reached the peer
+(the writer took it) returns `ErrOutcomeUnknown` wrapping the context's error,
+and a `cancel` is queued; the relay still answers it, and until then it counts
+against the call limit. A call whose context ends while it waits for a slot, or
+behind other frames on a stream the peer is not reading, returns only the
+context's error and is withdrawn: nothing was sent. Neither `Call` nor the
+`cancel` waits on a blocked stream past the caller's context.
 
 ## Limits
 
@@ -95,13 +98,30 @@ of each pair.
 
 | Limit | Default | Bound | On excess |
 | --- | --- | --- | --- |
-| `maxFrame` | 1 MiB | 16 KiB to 16 MiB | Connection ends (`malformed`). A reply too large to send becomes an `error`. |
-| `maxCalls` | 16 | 1 to 256 | A caller waits for a slot; a peer that exceeds it gets `busy` (`not_applied`). |
+| `maxFrame` | 1 MiB | 16 KiB to 16 MiB | Refused before anything is queued, so a call or batch may be retried smaller; connection ends (`malformed`) when received. A reply too large to send becomes an `error`. |
+| `maxCalls` | 16 | 1 to 256 | A caller waits for a slot; a peer that exceeds it gets `busy` (`not_applied`), and one with twice as many calls unanswered ends the connection. |
 | `eventWindow` | 8 | 1 to 256 | A sender waits for an `ack`; a peer that exceeds it ends the connection. |
 | `maxBatch` | 256 | 1 to 4096 | Refused before sending; ends the connection when received. |
 
-Calls are served on their own goroutines, at most `maxCalls` at a time, and
-writes are synchronous, so no queue grows without bound.
+After the handshake one writer per side sends every frame, in this order of
+priority: `goodbye`, `cancel`, `ack`, then calls, answers and batches in the
+order they were queued. Each queue has its own bound, so none grows with
+backpressure:
+
+- this side's calls: `maxCalls` slots, each held until the call is answered;
+- cancels: at most one per call holding a slot;
+- event batches: `eventWindow`, each held until acknowledged; a batch's
+  sequence is committed in the same step that queues it, so the wire order
+  matches, and a batch refused for its size commits nothing;
+- answers: a peer's call keeps its ID reserved, and counts against
+  `maxCalls`, from its arrival until the writer takes its `reply` or `error`,
+  refusals included, so answers waiting on a slow reader are within the limit;
+- acknowledgements: one per run generation, a later `Ack` replacing one not
+  yet written.
+
+`SendEvents` returns once its batch is queued, and `Ack` without waiting: the
+peer's `ack` is the confirmation of delivery. A side never waits on the stream
+while holding the connection's state, so reading always continues.
 
 ## Events and cursors
 

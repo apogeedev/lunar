@@ -699,3 +699,321 @@ func TestOversizeReplyIsReportedNotSent(t *testing.T) {
 		t.Fatalf("connection ended: %v", c.Err())
 	}
 }
+
+// dialRawRelay connects a controller Conn to a relay spoken by hand, which
+// reads nothing after the handshake until the test does.
+func dialRawRelay(t *testing.T, limits Limits) (*Conn, net.Conn, *FrameReader) {
+	t.Helper()
+	a, b := net.Pipe()
+	r := NewFrameReader(b, MaxFrameLimit)
+	w := NewFrameWriter(b, MaxFrameLimit)
+	errc := make(chan error, 1)
+	go func() {
+		errc <- func() error {
+			if err := r.ReadPreface(); err != nil {
+				return err
+			}
+			if _, err := readMessage(r); err != nil {
+				return err
+			}
+			if err := WritePreface(b); err != nil {
+				return err
+			}
+			return writeMessage(w, TypeWelcome, "", Welcome{Protocol: 1, Role: Relay, Identity: testID, Instance: "raw", Limits: limits.withDefaults()})
+		}()
+	}()
+	cfg := ctrlConfig()
+	cfg.Limits = limits
+	c, err := Dial(timeout(t), a, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close(); c.Close() })
+	return c, b, r
+}
+
+func TestCallStopsWaitingOnABlockedStream(t *testing.T) {
+	c, _, r := dialRawRelay(t, Limits{})
+	// The relay reads nothing, so the first call's frame stays in the write.
+	short := func() context.Context {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	begin := time.Now()
+	_, err := c.Call(short(), Call{Op: "first", Operation: "op-1"})
+	if !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("call blocked in the write: %v", err)
+	}
+	// The second waits behind it, and is withdrawn: it never reached the peer.
+	_, err = c.Call(short(), Call{Op: "second", Operation: "op-2"})
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("call queued behind a blocked write: %v", err)
+	}
+	if d := time.Since(begin); d > 2*time.Second {
+		t.Fatalf("calls outlived their deadlines by %v", d)
+	}
+	if c.Err() != nil {
+		t.Fatalf("connection ended: %v", c.Err())
+	}
+	// Once the relay reads, it sees the first call and its cancel, never the
+	// second.
+	want := []struct {
+		typ Type
+		id  string
+	}{{TypeCall, "c1"}, {TypeCancel, "c1"}}
+	for _, w := range want {
+		m, err := readMessage(r)
+		if err != nil || m.Type != w.typ || m.ID != w.id {
+			t.Fatalf("got %s %s %v, want %s %s", m.Type, m.ID, err, w.typ, w.id)
+		}
+	}
+	got := make(chan Message, 1)
+	go func() {
+		m, _ := readMessage(r)
+		got <- m
+	}()
+	select {
+	case m := <-got:
+		t.Fatalf("withdrawn call was sent: %s %s", m.Type, m.ID)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestCancelDoesNotWaitOnABlockedStream(t *testing.T) {
+	c, b, r := dialRawRelay(t, Limits{})
+	// The relay takes the call, then stops reading while it is cancelled.
+	ctx, cancel := context.WithCancel(timeout(t))
+	errc := make(chan error, 1)
+	go func() {
+		_, err := c.Call(ctx, Call{Op: "slow"})
+		errc <- err
+	}()
+	if m, err := readMessage(r); err != nil || m.Type != TypeCall {
+		t.Fatalf("relay got %s %v", m.Type, err)
+	}
+	// Block the writer with a call the relay is not reading.
+	go c.Call(timeout(t), Call{Op: "stuck"})
+	waitTaken(t, c, 2)
+	cancel()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled call: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel waited on the blocked stream")
+	}
+	// The cancel follows once the stream drains, ahead of nothing it must
+	// not pass: the call it cancels was already written.
+	for _, want := range []Type{TypeCall, TypeCancel} {
+		if m, err := readMessage(r); err != nil || m.Type != want {
+			t.Fatalf("got %s %v, want %s", m.Type, err, want)
+		}
+	}
+	b.Close()
+}
+
+func TestEventRetryAfterOversizeBatch(t *testing.T) {
+	ctrl, r := mustPair(t, nil)
+	run := RunRef{"r1", 1}
+	ctx := timeout(t)
+	big := batch(run, 1, 2, `{"text":"`+strings.Repeat("x", DefaultMaxFrame/2)+`"}`)
+	if err := r.SendEvents(ctx, big); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("oversize batch: %v", err)
+	}
+	// The same seq goes again, and the refusal took nothing from the window.
+	window := r.Limits().EventWindow
+	for i := range window {
+		short, cancel := context.WithTimeout(ctx, time.Second)
+		err := r.SendEvents(short, batch(run, uint64(i+1), 1, `{}`))
+		cancel()
+		if err != nil {
+			t.Fatalf("send %d after the refusal: %v", i+1, err)
+		}
+	}
+	for i := range window {
+		b := <-ctrl.Events()
+		if b.Events[0].Seq != uint64(i+1) {
+			t.Fatalf("batch %d has seq %d", i, b.Events[0].Seq)
+		}
+	}
+	if r.Err() != nil || ctrl.Err() != nil {
+		t.Fatalf("connection ended: %v %v", r.Err(), ctrl.Err())
+	}
+}
+
+func TestConcurrentEventSendsKeepWireOrder(t *testing.T) {
+	ctrl, r := mustPair(t, nil)
+	run := RunRef{"r1", 1}
+	ctx := timeout(t)
+	const n = 200
+	var next sync.Mutex
+	seq := uint64(0)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				next.Lock()
+				if seq == n {
+					next.Unlock()
+					return
+				}
+				seq++
+				s := seq
+				err := r.SendEvents(ctx, batch(run, s, 1, `{}`))
+				next.Unlock()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	for i := uint64(1); i <= n; i++ {
+		b := <-ctrl.Events()
+		if b.Events[0].Seq != i {
+			t.Fatalf("got seq %d, want %d", b.Events[0].Seq, i)
+		}
+		if err := ctrl.Ack(Ack{Run: run, Seq: i, Cursor: b.Cursor}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+}
+
+// gatedConn signals each Write it enters, and holds it there until let in.
+type gatedConn struct {
+	net.Conn
+	entered chan struct{}
+}
+
+func (g gatedConn) Write(p []byte) (int, error) {
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
+	return g.Conn.Write(p)
+}
+
+func TestAnswersWaitingToBeWrittenCountAgainstTheCallLimit(t *testing.T) {
+	for _, flood := range []bool{false, true} {
+		t.Run(fmt.Sprint("flood=", flood), func(t *testing.T) {
+			a, b := net.Pipe()
+			entered := make(chan struct{}, 1)
+			cfg := relayConfig(echo2)
+			cfg.Limits = Limits{MaxCalls: 2}
+			ch := make(chan *Conn, 1)
+			go func() {
+				c, err := Accept(timeout(t), gatedConn{b, entered}, cfg)
+				if err != nil {
+					t.Error(err)
+				}
+				ch <- c
+			}()
+			raw := &rawController{t: t, r: NewFrameReader(a, MaxFrameLimit), w: NewFrameWriter(a, MaxFrameLimit), conn: a}
+			WritePreface(a)
+			raw.send(TypeHello, "", Hello{Min: 1, Max: 1, Role: Controller, Identity: testID, Limits: DefaultLimits})
+			if err := raw.r.ReadPreface(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readMessage(raw.r); err != nil {
+				t.Fatal(err)
+			}
+			relay := <-ch
+			if relay == nil {
+				t.FailNow()
+			}
+			t.Cleanup(func() { a.Close(); relay.Close() })
+			// Forget the handshake's writes, which have all completed.
+			select {
+			case <-entered:
+			default:
+			}
+			// The controller reads nothing: the first answer blocks the
+			// writer, and every later one waits behind it.
+			raw.send(TypeCall, "c1", Call{Op: "echo"})
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no answer written")
+			}
+			raw.send(TypeCall, "c2", Call{Op: "echo"})
+			raw.send(TypeCall, "c3", Call{Op: "echo"})
+			// c2 and c3 fill the limit while their answers wait: the next are
+			// refused, and past twice the limit the controller is cut off.
+			raw.send(TypeCall, "c4", Call{Op: "echo"})
+			raw.send(TypeCall, "c5", Call{Op: "echo"})
+			if flood {
+				raw.send(TypeCall, "c6", Call{Op: "echo"})
+				if err := waitDone(t, relay); !errors.Is(err, ErrMalformed) {
+					t.Fatalf("relay ended with %v", err)
+				}
+				return
+			}
+			// c2 to c5 are all held, none written, before the controller reads.
+			waitServed(t, relay, 4)
+			got := map[string]Type{}
+			for len(got) < 5 {
+				m, err := readMessage(raw.r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got[m.ID] = m.Type
+				if m.Type == TypeError {
+					var e Error
+					if json.Unmarshal(m.Body, &e) != nil || e.Code != CodeBusy {
+						t.Fatalf("%s: %s", m.ID, m.Body)
+					}
+				}
+			}
+			want := map[string]Type{"c1": TypeReply, "c2": TypeReply, "c3": TypeReply, "c4": TypeError, "c5": TypeError}
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+			// Once answered, the limit is free again.
+			raw.send(TypeCall, "c7", Call{Op: "echo"})
+			if m, err := readMessage(raw.r); err != nil || m.Type != TypeReply || m.ID != "c7" {
+				t.Fatalf("got %s %s %v", m.Type, m.ID, err)
+			}
+		})
+	}
+}
+
+// waitTaken waits until c has n calls of its own open and the writer has
+// taken every queued frame.
+func waitTaken(t *testing.T, c *Conn, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		ok := len(c.calls) == n && len(c.queue) == 0
+		c.mu.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("the writer did not take the queued frames")
+}
+
+// waitServed waits until c holds n of the peer's calls.
+func waitServed(t *testing.T, c *Conn, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		got := len(c.served)
+		c.mu.Unlock()
+		if got == n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("the relay does not hold %d calls", n)
+}

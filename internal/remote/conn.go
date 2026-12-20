@@ -257,6 +257,13 @@ func closeOnDone(ctx context.Context, rw io.Closer) (stop func(error) error) {
 
 // Conn is an established relay connection. Its methods are safe for
 // concurrent use.
+//
+// After the handshake one goroutine writes every frame, from queues each
+// bounded by its own budget: this side's calls by their slots, cancels by the
+// calls they cancel, event batches by the window, answers by the calls served,
+// acknowledgements by one per run generation. Nothing waits on the stream
+// while holding the connection's state, and a caller whose context ends stops
+// waiting for its frame to be written.
 type Conn struct {
 	rw       io.ReadWriteCloser
 	r        *FrameReader
@@ -275,7 +282,10 @@ type Conn struct {
 	mu     sync.Mutex
 	nextID uint64
 	calls  map[string]*outgoing
-	served map[string]context.CancelFunc
+	// served holds each call of the peer's from its arrival until the writer
+	// takes its answer, so its ID stays reserved and it counts against the
+	// call limit until then.
+	served map[string]*served
 	ops    map[string]bool
 	// sent and received are unacknowledged batches; sendLast and recvLast the
 	// last seq sent and received of each run generation.
@@ -283,6 +293,14 @@ type Conn struct {
 	received []batchMark
 	sendLast map[RunRef]uint64
 	recvLast map[RunRef]uint64
+
+	// The writer's queues: goodbye first, then cancels, acknowledgements and
+	// the frames in order. wake tells the writer there is more.
+	goodbye *frame
+	cancels []string
+	acks    map[RunRef]Ack
+	queue   []*frame
+	wake    chan struct{}
 
 	// leaving is why this side is ending the connection, once it is.
 	leaving error
@@ -306,6 +324,25 @@ type result struct {
 	err   error
 }
 
+// served is a peer's call: running, or refused or answered and waiting to be
+// written. cancel is nil for a refusal.
+type served struct {
+	cancel context.CancelFunc
+}
+
+// frame is an encoded message waiting for the writer. Once taken it is being
+// written and can no longer be withdrawn; until then its sender may abandon
+// it. Both are set under Conn.mu.
+type frame struct {
+	raw []byte
+	// written, if not nil, receives the outcome of the write.
+	written chan error
+	// onTake runs under Conn.mu as the writer takes the frame.
+	onTake    func()
+	taken     bool
+	abandoned bool
+}
+
 func start(rw io.ReadWriteCloser, r *FrameReader, w *FrameWriter, cfg Config, version int, limits Limits, peer Peer) *Conn {
 	r.SetMax(limits.MaxFrame)
 	w.SetMax(limits.MaxFrame)
@@ -315,13 +352,16 @@ func start(rw io.ReadWriteCloser, r *FrameReader, w *FrameWriter, cfg Config, ve
 		window:   make(chan struct{}, limits.EventWindow),
 		events:   make(chan Batch, limits.EventWindow),
 		calls:    map[string]*outgoing{},
-		served:   map[string]context.CancelFunc{},
+		served:   map[string]*served{},
 		ops:      map[string]bool{},
 		sendLast: map[RunRef]uint64{},
 		recvLast: map[RunRef]uint64{},
+		acks:     map[RunRef]Ack{},
+		wake:     make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
 	go c.readLoop()
+	go c.writeLoop()
 	return c
 }
 
@@ -369,12 +409,24 @@ func (c *Conn) shutdown(err error) {
 		}
 		c.err = err
 		close(c.done)
-		for _, cancel := range c.served {
-			cancel()
+		for _, s := range c.served {
+			if s.cancel != nil {
+				s.cancel()
+			}
 		}
 		c.mu.Unlock()
 		c.rw.Close()
 	})
+}
+
+// isDone reports whether the connection has ended.
+func (c *Conn) isDone() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // fail ends the connection for a protocol violation, telling the peer why.
@@ -382,42 +434,127 @@ func (c *Conn) fail(err error) {
 	c.leave(Goodbye{Code: CodeMalformed, Message: clip(err.Error(), maxMessageLen)}, err)
 }
 
-// leave says goodbye, waiting a moment for it to be written, and ends the
-// connection with err.
+// leave says goodbye ahead of anything else queued, waits a moment for it to
+// be written, and ends the connection with err.
 func (c *Conn) leave(g Goodbye, err error) {
-	select {
-	case <-c.done:
+	if c.isDone() {
 		return
-	default:
 	}
+	raw, encErr := c.encode(TypeGoodbye, "", g)
 	c.mu.Lock()
-	if c.leaving == nil {
+	first := c.leaving == nil
+	if first {
 		c.leaving = err
 	}
+	var written chan error
+	if first && encErr == nil {
+		written = make(chan error, 1)
+		c.goodbye = &frame{raw: raw, written: written}
+	}
 	c.mu.Unlock()
-	sent := make(chan struct{})
-	go func() {
-		defer close(sent)
-		writeMessage(c.w, TypeGoodbye, "", g)
-	}()
-	select {
-	case <-sent:
-	case <-time.After(goodbyeGrace):
+	if written != nil {
+		c.poke()
+		select {
+		case <-written:
+		case <-c.done:
+		case <-time.After(goodbyeGrace):
+		}
 	}
 	c.shutdown(err)
 }
 
-func (c *Conn) send(typ Type, id string, body any) error {
+// encode makes a message's frame, refusing one over the negotiated limit with
+// ErrFrameTooLarge before anything is queued.
+func (c *Conn) encode(typ Type, id string, body any) ([]byte, error) {
+	raw, err := encodeMessage(typ, id, body)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > c.limits.MaxFrame {
+		return nil, fmt.Errorf("%w: %s of %d bytes, limit %d", ErrFrameTooLarge, typ, len(raw), c.limits.MaxFrame)
+	}
+	return raw, nil
+}
+
+// enqueue adds f to the writer's queue. Call with c.mu held. It reports false
+// once the connection has ended.
+func (c *Conn) enqueue(f *frame) bool {
+	if c.isDone() || c.leaving != nil {
+		return false
+	}
+	c.queue = append(c.queue, f)
+	c.poke()
+	return true
+}
+
+func (c *Conn) poke() {
 	select {
-	case <-c.done:
-		return c.closedErr()
+	case c.wake <- struct{}{}:
 	default:
 	}
-	err := writeMessage(c.w, typ, id, body)
-	if errors.Is(err, ErrTransport) {
-		c.shutdown(err)
+}
+
+// take hands the writer its next frame, or nil. Call with c.mu held.
+func (c *Conn) take() (f *frame, last bool) {
+	if c.goodbye != nil {
+		f, c.goodbye = c.goodbye, nil
+		return f, true
 	}
-	return err
+	if c.leaving != nil {
+		return nil, false
+	}
+	if len(c.cancels) > 0 {
+		id := c.cancels[0]
+		c.cancels = slices.Delete(c.cancels, 0, 1)
+		raw, _ := encodeMessage(TypeCancel, id, nil)
+		return &frame{raw: raw}, false
+	}
+	for run, a := range c.acks {
+		delete(c.acks, run)
+		raw, _ := encodeMessage(TypeAck, "", a)
+		return &frame{raw: raw}, false
+	}
+	for len(c.queue) > 0 {
+		f = c.queue[0]
+		c.queue[0] = nil
+		c.queue = c.queue[1:]
+		if f.abandoned {
+			continue
+		}
+		f.taken = true
+		if f.onTake != nil {
+			f.onTake()
+		}
+		return f, false
+	}
+	return nil, false
+}
+
+func (c *Conn) writeLoop() {
+	for {
+		c.mu.Lock()
+		f, last := c.take()
+		c.mu.Unlock()
+		if f == nil {
+			select {
+			case <-c.wake:
+				continue
+			case <-c.done:
+				return
+			}
+		}
+		err := c.w.Write(f.raw)
+		if f.written != nil {
+			f.written <- err
+		}
+		if err != nil {
+			c.shutdown(err)
+			return
+		}
+		if last {
+			return
+		}
+	}
 }
 
 func (c *Conn) closedErr() error {
@@ -427,13 +564,21 @@ func (c *Conn) closedErr() error {
 	return fmt.Errorf("%w: %w", ErrClosed, c.err)
 }
 
+// endedErr is why the connection ended, for an operation that saw it end. It
+// waits for the end to be recorded, as leave queues its goodbye first.
+func (c *Conn) endedErr() error {
+	<-c.done
+	return c.closedErr()
+}
+
 // Call performs call on the peer and waits for its answer. A Reply with
 // Pending set was accepted and has not finished. A failure the peer reports is
-// an *Error, whose Outcome says what it did. When ctx ends after the call was
-// sent, a cancel is sent and the error wraps ErrOutcomeUnknown and ctx's error;
-// when the transport fails first, ErrOutcomeUnknown and ErrTransport. Either
-// way ask again by call.Operation. An error before sending, which wraps
-// neither, means nothing reached the peer.
+// an *Error, whose Outcome says what it did. When ctx ends after the call may
+// have reached the peer, a cancel is sent and the error wraps
+// ErrOutcomeUnknown and ctx's error; when the transport fails first,
+// ErrOutcomeUnknown and ErrTransport. Either way ask again by call.Operation.
+// An error that wraps neither, such as ctx's error alone while the call waited
+// for a slot or behind other frames, means nothing reached the peer.
 func (c *Conn) Call(ctx context.Context, call Call) (Reply, error) {
 	if err := validateCall(call); err != nil {
 		return Reply{}, &Error{Code: CodeInvalidArgs, Outcome: NotApplied, Message: err.Error()}
@@ -448,19 +593,66 @@ func (c *Conn) Call(ctx context.Context, call Call) (Reply, error) {
 	c.mu.Lock()
 	c.nextID++
 	id := "c" + strconv.FormatUint(c.nextID, 10)
-	out := &outgoing{ch: make(chan result, 1)}
-	c.calls[id] = out
 	c.mu.Unlock()
-
-	if err := c.send(TypeCall, id, call); err != nil {
-		c.mu.Lock()
-		delete(c.calls, id)
-		c.mu.Unlock()
+	raw, err := c.encode(TypeCall, id, call)
+	if err != nil {
 		<-c.slots
-		if errors.Is(err, ErrTransport) {
-			return Reply{}, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
-		}
 		return Reply{}, err
+	}
+	out := &outgoing{ch: make(chan result, 1)}
+	f := &frame{raw: raw, written: make(chan error, 1)}
+	c.mu.Lock()
+	c.calls[id] = out
+	queued := c.enqueue(f)
+	if !queued {
+		delete(c.calls, id)
+	}
+	c.mu.Unlock()
+	if !queued {
+		<-c.slots
+		return Reply{}, c.endedErr()
+	}
+
+	// withdraw takes the call back if the writer has not taken it, and
+	// reports whether it did.
+	withdraw := func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if f.taken {
+			return false
+		}
+		f.abandoned = true
+		delete(c.calls, id)
+		<-c.slots
+		return true
+	}
+	// cancel asks the peer to stop a call it may have. The slot stays taken
+	// until the peer answers, as the call still counts against its limit
+	// until then.
+	cancel := func() error {
+		c.mu.Lock()
+		if _, open := c.calls[id]; open && c.leaving == nil && !c.isDone() {
+			c.cancels = append(c.cancels, id)
+			c.poke()
+		}
+		c.mu.Unlock()
+		return fmt.Errorf("%w: %w", ErrOutcomeUnknown, ctx.Err())
+	}
+	select {
+	case err := <-f.written:
+		if err != nil {
+			return c.lost(out)
+		}
+	case <-ctx.Done():
+		if withdraw() {
+			return Reply{}, ctx.Err()
+		}
+		return Reply{}, cancel()
+	case <-c.done:
+		if withdraw() {
+			return Reply{}, c.closedErr()
+		}
+		return c.lost(out)
 	}
 	select {
 	case r := <-out.ch:
@@ -471,21 +663,25 @@ func (c *Conn) Call(ctx context.Context, call Call) (Reply, error) {
 			return r.reply, r.err
 		default:
 		}
-		// The slot stays taken until the peer answers, as the call still
-		// counts against its limit until then.
-		c.send(TypeCancel, id, nil)
-		return Reply{}, fmt.Errorf("%w: %w", ErrOutcomeUnknown, ctx.Err())
+		return Reply{}, cancel()
 	case <-c.done:
-		select {
-		case r := <-out.ch:
-			return r.reply, r.err
-		default:
-		}
-		if errors.Is(c.err, ErrClosed) {
-			return Reply{}, fmt.Errorf("%w: %w", ErrOutcomeUnknown, c.err)
-		}
-		return Reply{}, fmt.Errorf("%w: %w: %w", ErrOutcomeUnknown, ErrTransport, c.err)
+		return c.lost(out)
 	}
+}
+
+// lost is the end of a call that may have reached the peer when the
+// connection ended, unless its answer arrived first.
+func (c *Conn) lost(out *outgoing) (Reply, error) {
+	<-c.done
+	select {
+	case r := <-out.ch:
+		return r.reply, r.err
+	default:
+	}
+	if errors.Is(c.err, ErrClosed) || errors.Is(c.err, ErrTransport) {
+		return Reply{}, fmt.Errorf("%w: %w", ErrOutcomeUnknown, c.err)
+	}
+	return Reply{}, fmt.Errorf("%w: %w: %w", ErrOutcomeUnknown, ErrTransport, c.err)
 }
 
 func validateCall(call Call) error {
@@ -508,11 +704,18 @@ func validateCall(call Call) error {
 	return nil
 }
 
-// SendEvents sends a batch of a run generation's events. It waits while
-// Limits.EventWindow batches are unacknowledged. A batch must continue the
-// previous one of its run generation on this connection without a gap.
+// SendEvents queues a batch of a run generation's events to be sent, in the
+// order SendEvents calls queue them. It waits while Limits.EventWindow batches
+// are unacknowledged, not for the write: the peer's Ack confirms delivery. A
+// batch must continue the previous one of its run generation on this
+// connection without a gap. A batch refused here, for its size or sequence,
+// changes nothing: the same seq may be sent again.
 func (c *Conn) SendEvents(ctx context.Context, b Batch) error {
 	if err := b.validate(c.limits.MaxBatch); err != nil {
+		return fmt.Errorf("invalid batch: %w", err)
+	}
+	raw, err := c.encode(TypeEvents, "", b)
+	if err != nil {
 		return fmt.Errorf("invalid batch: %w", err)
 	}
 	follows := func() error {
@@ -523,7 +726,7 @@ func (c *Conn) SendEvents(ctx context.Context, b Batch) error {
 	}
 	// Checked before waiting for the window, and again once it is open.
 	c.mu.Lock()
-	err := follows()
+	err = follows()
 	c.mu.Unlock()
 	if err != nil {
 		return err
@@ -536,20 +739,31 @@ func (c *Conn) SendEvents(ctx context.Context, b Batch) error {
 		return c.closedErr()
 	}
 	c.mu.Lock()
-	if err := follows(); err != nil {
-		c.mu.Unlock()
-		<-c.window
+	err = follows()
+	queued := false
+	if err == nil {
+		// The sequence is committed as the frame is queued, in one step, so
+		// that it matches the order on the wire.
+		if queued = c.enqueue(&frame{raw: raw}); queued {
+			last := b.Events[len(b.Events)-1].Seq
+			c.sendLast[b.Run] = last
+			c.sent = append(c.sent, batchMark{b.Run, last})
+		}
+	}
+	c.mu.Unlock()
+	if queued {
+		return nil
+	}
+	<-c.window
+	if err != nil {
 		return err
 	}
-	c.sendLast[b.Run] = b.Events[len(b.Events)-1].Seq
-	c.sent = append(c.sent, batchMark{b.Run, b.Events[len(b.Events)-1].Seq})
-	c.mu.Unlock()
-	// The mark stays if the send fails: the connection is then over.
-	return c.send(TypeEvents, "", b)
+	return c.endedErr()
 }
 
 // Ack tells the peer that a run generation's events up to a.Seq, which must
-// have been received, are stored.
+// have been received, are stored. It does not wait for the write; an Ack not
+// yet written is replaced by a later one of the same run generation.
 func (c *Conn) Ack(a Ack) error {
 	if err := a.Run.validate(); err != nil {
 		return fmt.Errorf("invalid ack: %w", err)
@@ -558,13 +772,20 @@ func (c *Conn) Ack(a Ack) error {
 		return fmt.Errorf("invalid ack: cursor must be 1 to %d bytes", maxCursorLen)
 	}
 	c.mu.Lock()
-	if last, ok := c.recvLast[a.Run]; !ok || a.Seq > last || a.Seq == 0 {
+	if c.isDone() || c.leaving != nil {
 		c.mu.Unlock()
+		return c.endedErr()
+	}
+	defer c.mu.Unlock()
+	if last, ok := c.recvLast[a.Run]; !ok || a.Seq > last || a.Seq == 0 {
 		return fmt.Errorf("invalid ack: seq %d was not received", a.Seq)
 	}
 	c.received = release(c.received, a.Run, a.Seq, nil)
-	c.mu.Unlock()
-	return c.send(TypeAck, "", a)
+	if prev, ok := c.acks[a.Run]; !ok || a.Seq >= prev.Seq {
+		c.acks[a.Run] = a
+	}
+	c.poke()
+	return nil
 }
 
 // release drops the marks of run up to seq, taking a window token for each.
@@ -623,8 +844,8 @@ func (c *Conn) dispatch(m Message) error {
 		return c.serve(m)
 	case TypeCancel:
 		c.mu.Lock()
-		if cancel, ok := c.served[m.ID]; ok {
-			cancel()
+		if s, ok := c.served[m.ID]; ok && s.cancel != nil {
+			s.cancel()
 		}
 		c.mu.Unlock()
 		return nil
@@ -691,25 +912,35 @@ func (c *Conn) answered(m Message) error {
 	return nil
 }
 
+// serve starts a peer's call, or queues its refusal. Each holds its call ID,
+// and counts against the call limit, until the writer takes its answer. A
+// peer that keeps sending calls past twice the limit, while answers wait to
+// be written, is not keeping to the limit and is cut off.
 func (c *Conn) serve(m Message) error {
 	if err := ValidID(m.ID); err != nil {
 		return fmt.Errorf("%w: call ID: %v", ErrMalformed, err)
 	}
 	c.mu.Lock()
 	_, dup := c.served[m.ID]
-	busy := len(c.served) >= c.limits.MaxCalls
+	n := len(c.served)
 	c.mu.Unlock()
-	if dup {
+	switch {
+	case dup:
 		return fmt.Errorf("%w: duplicate call ID %q", ErrMalformed, m.ID)
+	case n >= 2*c.limits.MaxCalls:
+		return fmt.Errorf("%w: more than %d calls unanswered", ErrMalformed, 2*c.limits.MaxCalls)
 	}
 	refuse := func(code string, outcome Outcome, msg string) error {
-		err := c.send(TypeError, m.ID, Error{Code: code, Outcome: outcome, Message: msg})
-		if errors.Is(err, ErrTransport) {
+		raw, err := c.encode(TypeError, m.ID, Error{Code: code, Outcome: outcome, Message: clip(msg, maxMessageLen)})
+		if err != nil {
 			return err
 		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.answer(m.ID, &served{}, "", raw)
 		return nil
 	}
-	if busy {
+	if n >= c.limits.MaxCalls {
 		return refuse(CodeBusy, NotApplied, "too many calls in flight")
 	}
 	var call Call
@@ -722,27 +953,42 @@ func (c *Conn) serve(m Message) error {
 	if c.handler == nil {
 		return refuse(CodeUnsupportedOp, NotApplied, "this side serves no calls")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	c.mu.Lock()
-	if call.Operation != "" && c.ops[call.Operation] {
-		c.mu.Unlock()
-		cancel()
+	pending := call.Operation != "" && c.ops[call.Operation]
+	c.mu.Unlock()
+	if pending {
 		return refuse(CodeOperationPending, StillPending, "the operation is already in progress")
 	}
-	select {
-	case <-c.done:
+	ctx, cancel := context.WithCancel(context.Background())
+	c.mu.Lock()
+	if c.isDone() {
 		c.mu.Unlock()
 		cancel()
 		return nil
-	default:
 	}
-	c.served[m.ID] = cancel
+	c.served[m.ID] = &served{cancel: cancel}
 	if call.Operation != "" {
 		c.ops[call.Operation] = true
 	}
 	c.mu.Unlock()
 	go c.run(ctx, cancel, m.ID, call)
 	return nil
+}
+
+// answer queues the frame that answers served call id, which, with its
+// operation, stays reserved until the writer takes the frame. Call with c.mu
+// held.
+func (c *Conn) answer(id string, s *served, operation string, raw []byte) {
+	c.served[id] = s
+	release := func() {
+		delete(c.served, id)
+		if operation != "" {
+			delete(c.ops, operation)
+		}
+	}
+	if !c.enqueue(&frame{raw: raw, onTake: release}) {
+		release()
+	}
 }
 
 func (c *Conn) run(ctx context.Context, cancel context.CancelFunc, id string, call Call) {
@@ -759,24 +1005,29 @@ func (c *Conn) run(ctx context.Context, cancel context.CancelFunc, id string, ca
 	default:
 		e = &Error{Code: CodeFailed, Outcome: Unknown, Message: clip(err.Error(), maxMessageLen)}
 	}
-	// Free the call ID before answering: the peer may reuse it once answered.
-	c.mu.Lock()
-	delete(c.served, id)
-	if call.Operation != "" {
-		delete(c.ops, call.Operation)
-	}
-	c.mu.Unlock()
 	cancel()
+	var raw []byte
 	if e == nil {
 		if len(reply.Result) > 0 && !json.Valid(reply.Result) {
 			e = &Error{Code: CodeFailed, Outcome: Unknown, Message: "the handler returned a result that is not JSON"}
-		} else if err := c.send(TypeReply, id, reply); err == nil || !errors.Is(err, ErrFrameTooLarge) {
-			return
-		} else {
+		} else if raw, err = c.encode(TypeReply, id, reply); errors.Is(err, ErrFrameTooLarge) {
 			e = &Error{Code: CodeFailed, Outcome: Unknown, Message: "the result exceeds the frame limit"}
+		} else if err != nil {
+			e = &Error{Code: CodeFailed, Outcome: Unknown, Message: clip(err.Error(), maxMessageLen)}
 		}
 	}
-	c.send(TypeError, id, e)
+	if e != nil {
+		raw, err = c.encode(TypeError, id, e)
+		if err != nil {
+			// An error body is far smaller than the least frame limit.
+			raw, _ = c.encode(TypeError, id, Error{Code: CodeFailed, Outcome: Unknown})
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// The call keeps its ID and its place against the limit until the writer
+	// takes the answer; the peer may reuse neither before it is answered.
+	c.answer(id, c.served[id], call.Operation, raw)
 }
 
 func (c *Conn) receive(m Message) error {
@@ -805,20 +1056,30 @@ func (c *Conn) receive(m Message) error {
 	return nil
 }
 
+// writeMessage writes a message directly, as in the handshake, before the
+// connection's writer starts.
 func writeMessage(w *FrameWriter, typ Type, id string, body any) error {
+	raw, err := encodeMessage(typ, id, body)
+	if err != nil {
+		return err
+	}
+	return w.Write(raw)
+}
+
+func encodeMessage(typ Type, id string, body any) ([]byte, error) {
 	m := Message{Type: typ, ID: id}
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("encode %s: %w", typ, err)
+			return nil, fmt.Errorf("encode %s: %w", typ, err)
 		}
 		m.Body = raw
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {
-		return fmt.Errorf("encode %s: %w", typ, err)
+		return nil, fmt.Errorf("encode %s: %w", typ, err)
 	}
-	return w.Write(raw)
+	return raw, nil
 }
 
 func readMessage(r *FrameReader) (Message, error) {
