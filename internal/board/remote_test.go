@@ -182,6 +182,56 @@ func TestRemoteInputIsChecked(t *testing.T) {
 	}
 }
 
+// A destination that carries a password is refused before anything is
+// written, and the error does not repeat it, as the destination is copied
+// with a profile.
+func TestRemoteDestinationRefusesCredentials(t *testing.T) {
+	ctx := t.Context()
+	s := openStore(t, t.TempDir())
+	const secret = "synthetic-secret"
+	uri := (&url.URL{Scheme: "ssh", User: url.UserPassword("dev", secret), Host: "lab.example"}).String()
+	for _, dest := range []string{
+		uri,
+		"ssh://dev:" + secret + "@lab.example:2222",
+		"dev:" + secret + "@lab.example",
+		"ssh://dev%3A" + secret + "@lab.example",
+		"dev:" + secret + "@other@lab.example",
+	} {
+		_, err := s.AddRemoteTarget(ctx, dest, "/srv")
+		if !errors.Is(err, ErrInvalid) {
+			t.Errorf("credential-bearing destination accepted: %v", err)
+		} else if strings.Contains(err.Error(), secret) {
+			t.Errorf("error repeats the credential: %v", err)
+		}
+	}
+	if machines, _ := s.RemoteMachines(ctx); len(machines) != 0 {
+		t.Fatalf("refused input registered %d machines", len(machines))
+	}
+	var targets int
+	if err := s.catalog.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM remote_machines) + (SELECT count(*) FROM remote_targets)`).Scan(&targets); err != nil || targets != 0 {
+		t.Fatalf("refused input left %d rows, %v", targets, err)
+	}
+
+	// The supported forms still register.
+	for _, dest := range []string{"lab", "dev@lab.example", "ssh://lab.example", "ssh://dev@lab.example:2222", "ssh://dev@[2001:db8::1]:22", "dev@2001:db8::1", "dev_1@10.0.0.2", "lab-01.internal"} {
+		got, err := s.AddRemoteTarget(ctx, dest, "/srv")
+		if err != nil {
+			t.Errorf("%q: %v", dest, err)
+			continue
+		}
+		launch, err := s.PrepareRemoteLaunch(ctx, got.ID)
+		if err != nil || launch.Destination != dest {
+			t.Errorf("%q launches as %+v, %v", dest, launch, err)
+		}
+	}
+	// Other forms ssh does not take as one destination are refused too.
+	for _, dest := range []string{"lab:22", "ssh://lab:", "ssh://lab:0", "ssh://lab:70000", "ssh://lab/path", "ssh://lab?x=1", "http://lab", "@lab", "dev@", "ssh://[lab]:22", "dev@-lab", "dev%@lab"} {
+		if _, err := s.AddRemoteTarget(ctx, dest, "/srv"); !errors.Is(err, ErrInvalid) {
+			t.Errorf("destination %q: %v", dest, err)
+		}
+	}
+}
+
 // Remote paths are text: one that does not exist here registers, and one that
 // does is not looked at, so no local state can make it differ.
 func TestRemotePathsAreNotLookedAtLocally(t *testing.T) {

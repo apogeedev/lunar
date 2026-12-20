@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -114,20 +116,111 @@ func newID(prefix string) (string, error) {
 	return prefix + hex.EncodeToString(b[:]), nil
 }
 
-// CanonicalDestination trims an SSH destination token and checks that ssh
-// would take it as one destination and never as an option.
+// CanonicalDestination trims an SSH destination and checks that it has one of
+// the forms ssh takes, [user@]host or ssh://[user@]host[:port], so that ssh
+// takes it as one destination and never as an option. A destination carrying
+// a password, such as ssh://user:secret@host or user:secret@host, is refused,
+// as the destination is kept in the board and copied with a profile. Errors
+// never repeat the input, which may hold a credential.
 func CanonicalDestination(dest string) (string, error) {
+	fail := func(why string) (string, error) {
+		return "", fmt.Errorf("SSH destination %s: %w", why, ErrInvalid)
+	}
 	trimmed := strings.TrimSpace(dest)
-	bad := trimmed == "" || len(trimmed) > MaxDestination || !utf8.ValidString(trimmed) || strings.HasPrefix(trimmed, "-")
-	for _, r := range trimmed {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			bad = true
+	switch {
+	case trimmed == "":
+		return fail("is empty")
+	case len(trimmed) > MaxDestination:
+		return fail("is too long")
+	case !utf8.ValidString(trimmed) || strings.ContainsFunc(trimmed, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }):
+		return fail("must be one token")
+	case strings.HasPrefix(trimmed, "-"):
+		return fail("must not start with '-'")
+	}
+	rest, uri := strings.CutPrefix(trimmed, "ssh://")
+	if uri && strings.HasSuffix(rest, "/") {
+		rest = strings.TrimSuffix(rest, "/")
+	}
+	if i := strings.LastIndexByte(rest, '@'); i >= 0 {
+		user := rest[:i]
+		if strings.ContainsAny(user, ":@") {
+			return fail("must not contain a password")
+		}
+		if !validSSHUser(user) {
+			return fail("has an unsupported user name")
+		}
+		rest = rest[i+1:]
+	}
+	host := rest
+	if uri {
+		var port string
+		if strings.HasPrefix(rest, "[") {
+			end := strings.IndexByte(rest, ']')
+			if end < 0 {
+				return fail("has an unsupported host")
+			}
+			host, port = rest[1:end], rest[end+1:]
+			if port != "" && !strings.HasPrefix(port, ":") {
+				return fail("has an unsupported host")
+			}
+			port = strings.TrimPrefix(port, ":")
+			if _, err := netip.ParseAddr(host); err != nil || !strings.Contains(host, ":") {
+				return fail("has an unsupported host")
+			}
+		} else if h, p, ok := strings.Cut(rest, ":"); ok {
+			host, port = h, p
+			if port == "" {
+				return fail("has an unsupported port")
+			}
+		}
+		if port != "" {
+			if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 || strings.HasPrefix(port, "+") {
+				return fail("has an unsupported port")
+			}
+		}
+		if strings.Contains(host, ":") {
+			return trimmed, nil
 		}
 	}
-	if bad {
-		return "", fmt.Errorf("SSH destination %q: %w", dest, ErrInvalid)
+	if !validSSHHost(host) {
+		return fail("has an unsupported host")
 	}
 	return trimmed, nil
+}
+
+// validSSHUser accepts portable user names.
+func validSSHUser(user string) bool {
+	if user == "" || strings.HasPrefix(user, "-") {
+		return false
+	}
+	for _, r := range user {
+		if !isASCIIAlnum(r) && !strings.ContainsRune("._-", r) {
+			return false
+		}
+	}
+	return true
+}
+
+// validSSHHost accepts a host name, an ssh_config alias, an IPv4 address or an
+// IPv6 address, which the plain form takes without brackets.
+func validSSHHost(host string) bool {
+	if host == "" || strings.HasPrefix(host, "-") {
+		return false
+	}
+	if strings.Contains(host, ":") {
+		addr, err := netip.ParseAddr(host)
+		return err == nil && addr.Is6()
+	}
+	for _, r := range host {
+		if !isASCIIAlnum(r) && !strings.ContainsRune("._-", r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlnum(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9'
 }
 
 // CanonicalRemotePath returns the canonical form of an absolute POSIX path on
