@@ -17,7 +17,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"unicode/utf8"
 )
 
@@ -129,8 +128,11 @@ func (l LaunchIdentity) Validate() error {
 const MaxIDLen = 128
 
 // ValidID accepts the IDs this protocol carries: 1 to MaxIDLen ASCII letters,
-// digits, '.', '_', ':' or '-', not starting with a '.' or '-'. They are safe
-// in a file name or a tmux name, and never need quoting.
+// digits, '_' or '-', not starting with a '-'. They need no quoting in a file
+// name or a command argument. They hold neither ':' nor '.', which tmux reads
+// as separators in a target, so an ID used whole as a tmux session name can be
+// targeted exactly as "=" + ID. A name joined from several IDs, or made unique
+// by a prefix, is the caller's to keep free of collisions.
 func ValidID(s string) error {
 	if s == "" {
 		return errors.New("empty ID")
@@ -138,12 +140,12 @@ func ValidID(s string) error {
 	if len(s) > MaxIDLen {
 		return fmt.Errorf("ID longer than %d bytes", MaxIDLen)
 	}
-	if s[0] == '.' || s[0] == '-' {
-		return errors.New("ID starts with '.' or '-'")
+	if s[0] == '-' {
+		return errors.New("ID starts with '-'")
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("._:-", c) >= 0
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
 		if !ok {
 			return fmt.Errorf("ID has a byte 0x%02x that is not allowed", c)
 		}

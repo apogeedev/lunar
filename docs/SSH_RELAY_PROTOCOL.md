@@ -65,8 +65,14 @@ acknowledged cursor.
 
 `LaunchIdentity` bundles installation, machine, run, generation and operation:
 it is what a local reservation is correlated by when a launch's reply is lost.
-IDs are 1 to 128 ASCII letters, digits, `.`, `_`, `:` or `-`, never starting with
-`.` or `-`, so they are safe as file and tmux names without quoting.
+IDs are 1 to 128 ASCII letters, digits, `_` or `-`, never starting with `-`, so
+they need no quoting in a file name or a command argument. They exclude `:` and
+`.` because tmux reads both as separators in a target: a session created as
+`run:alpha` cannot be found again as `-t run:alpha`. An ID used whole as a tmux
+session name is targeted exactly with `-t =ID`; without `=`, tmux also accepts a
+prefix or pattern match of another session. A supervisor that joins several IDs
+into one name, or adds a prefix, keeps that name collision-free itself, or
+targets the session by the `$N` session ID tmux assigned.
 
 A relay rejects a `hello` for another installation (`wrong_profile`) or another
 machine record (`wrong_machine`); both are reported as `ErrWrongProfile`.

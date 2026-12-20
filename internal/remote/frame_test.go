@@ -97,12 +97,12 @@ func TestPreface(t *testing.T) {
 }
 
 func TestValidID(t *testing.T) {
-	for _, ok := range []string{"a", "0f3c9a", "inst_1.2:x-y", strings.Repeat("a", MaxIDLen)} {
+	for _, ok := range []string{"a", "0f3c9a", "_x", "inst_1-x_y", "123", strings.Repeat("a", MaxIDLen)} {
 		if err := ValidID(ok); err != nil {
 			t.Errorf("ValidID(%q) = %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", "-rf", ".hidden", "a b", "a;b", "a/b", "$(x)", "é", "a\n", strings.Repeat("a", MaxIDLen+1)} {
+	for _, bad := range []string{"", "-rf", ".hidden", "run:alpha", "run.alpha", "a:", "a.", "a b", "a;b", "a/b", "$(x)", "é", "a\n", strings.Repeat("a", MaxIDLen+1)} {
 		if err := ValidID(bad); err == nil {
 			t.Errorf("ValidID(%q) accepted", bad)
 		}
