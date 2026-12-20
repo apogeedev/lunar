@@ -336,23 +336,13 @@ func finish(ctx context.Context, st *staging, snapshots map[string]string, deskt
 		return sum, err
 	}
 	err = withDB(ctx, snapshots[boardDB.name], boardDB.name, func(db *sql.DB) error {
-		var old, fresh string
-		if err := db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'instance'`).Scan(&old); err != nil {
-			return classify(ctx, boardDB.name, err)
-		}
-		// A browser keeps its memory under this, and must find none of the source's.
-		for range 3 {
-			err := db.QueryRowContext(ctx, `UPDATE settings SET value = lower(hex(randomblob(16)))
-				WHERE key = 'instance' RETURNING value`).Scan(&fresh)
-			if err != nil {
-				return classify(ctx, boardDB.name, err)
+		// A browser keeps its memory under the instance, and must find none of
+		// the source's. The installation names the relay and tmux namespace on
+		// remote machines, which a copy must never share with its source.
+		for _, key := range []string{"instance", "installation"} {
+			if err := renewIdentity(ctx, db, key); err != nil {
+				return err
 			}
-			if fresh != old {
-				break
-			}
-		}
-		if fresh == old {
-			return fmt.Errorf("could not make a new instance identity: %w", ErrCorrupt)
 		}
 		if err := relocateFolders(ctx, db, move); err != nil {
 			return err
@@ -393,6 +383,30 @@ func finish(ctx context.Context, st *staging, snapshots map[string]string, deskt
 		}
 	}
 	return sum, nil
+}
+
+// renewIdentity replaces the random identity stored under key in the board
+// settings with a new one of the same form.
+func renewIdentity(ctx context.Context, db *sql.DB, key string) error {
+	var old, fresh string
+	if err := db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&old); err != nil {
+		return classify(ctx, boardDB.name, err)
+	}
+	prefix := ""
+	if key == "installation" {
+		prefix = "i"
+	}
+	for range 3 {
+		err := db.QueryRowContext(ctx, `UPDATE settings SET value = ? || lower(hex(randomblob(16)))
+			WHERE key = ? RETURNING value`, prefix, key).Scan(&fresh)
+		if err != nil {
+			return classify(ctx, boardDB.name, err)
+		}
+		if fresh != old {
+			return nil
+		}
+	}
+	return fmt.Errorf("could not make a new %s identity: %w", key, ErrCorrupt)
 }
 
 // withDB runs fn on a read-write connection to a staged database and then

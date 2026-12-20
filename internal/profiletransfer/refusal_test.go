@@ -419,6 +419,10 @@ func TestUnsupportedData(t *testing.T) {
 		{"settings that allow NULL", "board/db.sqlite", `ALTER TABLE settings RENAME TO old_settings;
 			CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
 			INSERT INTO settings SELECT key, value FROM old_settings; DROP TABLE old_settings`},
+		{"remote directories without their uniqueness", "board/db.sqlite", `DROP TABLE remote_targets;
+			CREATE TABLE remote_targets(id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, machine INTEGER NOT NULL
+			REFERENCES remote_machines(id), path TEXT NOT NULL, original TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',
+			removed INTEGER NOT NULL DEFAULT 0)`},
 		{"events without their key", "runs/db.sqlite", `ALTER TABLE events RENAME TO old_events;
 			CREATE TABLE events AS SELECT * FROM old_events; DROP TABLE old_events`},
 	} {
@@ -448,6 +452,30 @@ func TestOlderRunStoreIsAccepted(t *testing.T) {
 	got := content(t, filepath.Join(dest, "runs", "db.sqlite"))["runs"]
 	if len(got) != 2 || !strings.Contains(got[0], "summary_text=") {
 		t.Errorf("the copy was not brought up to date: %q", got)
+	}
+}
+
+// A board from before remote targets has neither their tables nor an
+// installation. Its copy gains both, with folders as they were.
+func TestOlderBoardIsAccepted(t *testing.T) {
+	source := fixture{}.build(t)
+	db, err := rawDB(filepath.Join(source, "board", "db.sqlite"))
+	must(t, err)
+	_, err = db.Exec(`DROP TABLE remote_targets; DROP TABLE remote_machines; DELETE FROM settings WHERE key = 'installation'`)
+	must(t, err)
+	must(t, db.Close())
+	folders := content(t, filepath.Join(source, "board", "db.sqlite"))["folders"]
+	staged, dest := stage(t, source)
+	must(t, staged.Publish())
+	got := content(t, filepath.Join(dest, "board", "db.sqlite"))
+	if !slices.Equal(got["folders"], folders) || len(got["remote_machines"]) != 0 {
+		t.Errorf("the copy has folders %q and machines %q", got["folders"], got["remote_machines"])
+	}
+	store, err := board.Open(t.Context(), dest)
+	must(t, err)
+	defer store.Close()
+	if id, err := store.Installation(t.Context()); err != nil || !strings.HasPrefix(string(id), "i") || len(id) != 33 {
+		t.Errorf("installation %q, %v", id, err)
 	}
 }
 

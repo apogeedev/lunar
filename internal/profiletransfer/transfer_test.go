@@ -46,7 +46,7 @@ func sameContent(t *testing.T, from, to string, desktop bool) {
 func withoutInstance(rows []string) []string {
 	var out []string
 	for _, r := range rows {
-		if !strings.Contains(r, "key=instance|") {
+		if !strings.Contains(r, "key=instance|") && !strings.Contains(r, "key=installation|") {
 			out = append(out, r)
 		}
 	}
@@ -125,9 +125,27 @@ func TestRoundTrip(t *testing.T) {
 			must(t, err)
 			was, err := original.Settings(ctx)
 			must(t, err)
+			wasInstallation, err := original.Installation(ctx)
+			must(t, err)
 			must(t, original.Close())
 			if settings.Instance == "" || settings.Instance == was.Instance {
 				t.Errorf("instance %q must differ from %q", settings.Instance, was.Instance)
+			}
+			// The remote targets come along, but not the namespace they ran in.
+			installation, err := store.Installation(ctx)
+			must(t, err)
+			if installation == "" || installation == wasInstallation {
+				t.Errorf("installation %q must differ from %q", installation, wasInstallation)
+			}
+			machines, err := store.RemoteMachines(ctx)
+			must(t, err)
+			if len(machines) != 1 || machines[0].Destination != "lab-box" || len(machines[0].Targets) != 1 || machines[0].Targets[0].Path != "/srv/work" {
+				t.Errorf("remote machines are %+v", machines)
+			}
+			remote, err := store.PrepareRemoteLaunch(ctx, machines[0].Targets[0].ID)
+			must(t, err)
+			if remote.Installation != installation || remote.Dir != "/srv/work" {
+				t.Errorf("remote launch is %+v", remote)
 			}
 			if !strings.Contains(strings.Join(content(t, filepath.Join(dest, "board", "db.sqlite"))["projects"], "\n"), "hidden=1") {
 				t.Error("the hidden project is gone")

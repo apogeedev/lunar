@@ -1,0 +1,435 @@
+package board
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Remote targets are directories on SSH machines that agents can be launched
+// in. They are kept apart from local folders: their IDs are strings of their own
+// types, so they can never be mistaken for a folder ID or DataFolder, and their
+// paths are never looked at on this machine.
+//
+// What the board stores of them is safe to copy with a profile: the
+// destination as the user typed it, display text and paths. Trust decisions,
+// keys and other device-bound secrets, relay sessions, agent credentials and
+// connection bookkeeping such as the last check time belong elsewhere, outside
+// the databases that a profile transfer copies.
+
+// Installation is the persistent identity of one data root, whether an app
+// profile or a command line root. It names the root's relay and tmux namespace
+// on every machine, so two roots never share one, even with the same SSH alias.
+// It depends neither on the profile's name nor on where the root is, and a
+// transferred copy gets a new one.
+type Installation string
+
+// MachineID is the stable identity of a remote machine within one board.
+type MachineID string
+
+// TargetID is the stable identity of a remote directory within one board.
+type TargetID string
+
+const (
+	installationKey = "installation"
+	// MaxDestination is the longest destination token accepted, in bytes.
+	MaxDestination = 255
+	// MaxRemotePath is the longest remote path accepted, in bytes.
+	MaxRemotePath = 4096
+	// MaxRemoteLabel is the longest display label accepted, in runes.
+	MaxRemoteLabel = 80
+)
+
+var (
+	ErrMachineNotFound = errors.New("remote machine is not registered")
+	ErrTargetNotFound  = errors.New("remote directory is not registered")
+)
+
+const remoteSchema = `CREATE TABLE IF NOT EXISTS remote_machines(
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	uid TEXT NOT NULL UNIQUE,
+	destination TEXT NOT NULL UNIQUE,
+	label TEXT NOT NULL DEFAULT '',
+	removed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS remote_targets(
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	uid TEXT NOT NULL UNIQUE,
+	machine INTEGER NOT NULL REFERENCES remote_machines(id),
+	path TEXT NOT NULL,
+	original TEXT NOT NULL,
+	label TEXT NOT NULL DEFAULT '',
+	removed INTEGER NOT NULL DEFAULT 0,
+	UNIQUE(machine, path)
+);
+INSERT OR IGNORE INTO settings(key, value) VALUES ('installation', 'i' || lower(hex(randomblob(16))))`
+
+// RemoteMachine is a registered SSH machine. Its destination is the trimmed
+// token given to ssh, such as an alias from the user's SSH configuration or
+// user@host; it identifies the machine within the board. Label is display text
+// only.
+type RemoteMachine struct {
+	ID          MachineID      `json:"id"`
+	Destination string         `json:"destination"`
+	Label       string         `json:"label"`
+	Removed     bool           `json:"removed,omitempty"`
+	Targets     []RemoteTarget `json:"targets"`
+}
+
+// RemoteTarget is a registered directory on a remote machine. Path is its
+// canonical form, Original the text it was registered with.
+type RemoteTarget struct {
+	ID       TargetID  `json:"id"`
+	Machine  MachineID `json:"machine"`
+	Path     string    `json:"path"`
+	Original string    `json:"original"`
+	Label    string    `json:"label"`
+	Removed  bool      `json:"removed,omitempty"`
+}
+
+// RemoteLaunch is what a remote launch starts with, as PrepareLaunch is for a
+// local one: a snapshot of the target and the permission mode.
+type RemoteLaunch struct {
+	Installation   Installation
+	Machine        MachineID
+	Destination    string
+	Target         TargetID
+	Dir            string
+	PermissionMode PermissionMode
+}
+
+// newID returns prefix and 32 random hex digits.
+func newID(prefix string) (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(b[:]), nil
+}
+
+// CanonicalDestination trims an SSH destination token and checks that ssh
+// would take it as one destination and never as an option.
+func CanonicalDestination(dest string) (string, error) {
+	trimmed := strings.TrimSpace(dest)
+	bad := trimmed == "" || len(trimmed) > MaxDestination || !utf8.ValidString(trimmed) || strings.HasPrefix(trimmed, "-")
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			bad = true
+		}
+	}
+	if bad {
+		return "", fmt.Errorf("SSH destination %q: %w", dest, ErrInvalid)
+	}
+	return trimmed, nil
+}
+
+// CanonicalRemotePath returns the canonical form of an absolute POSIX path on
+// a remote machine, by its text alone: nothing on this machine is looked at.
+// Parent components are refused, as removing them by text could name another
+// directory than the remote machine would.
+func CanonicalRemotePath(p string) (string, error) {
+	fail := func() (string, error) { return "", fmt.Errorf("remote directory %q: %w", p, ErrInvalid) }
+	if !strings.HasPrefix(p, "/") || len(p) > MaxRemotePath || !utf8.ValidString(p) {
+		return fail()
+	}
+	for _, r := range p {
+		if unicode.IsControl(r) {
+			return fail()
+		}
+	}
+	for _, part := range strings.Split(p, "/") {
+		if part == ".." {
+			return fail()
+		}
+	}
+	return path.Clean(p), nil
+}
+
+func checkLabel(label string) (string, error) {
+	label = strings.TrimSpace(label)
+	if !utf8.ValidString(label) || utf8.RuneCountInString(label) > MaxRemoteLabel || strings.ContainsFunc(label, unicode.IsControl) {
+		return "", fmt.Errorf("label %q: %w", label, ErrInvalid)
+	}
+	return label, nil
+}
+
+func (c catalog) installation(ctx context.Context) (Installation, error) {
+	var id string
+	if err := c.tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, installationKey).Scan(&id); err != nil {
+		return "", fmt.Errorf("read installation: %w", err)
+	}
+	return Installation(id), nil
+}
+
+// Installation returns the persistent identity of this data root.
+func (s *Store) Installation(ctx context.Context) (Installation, error) {
+	var id Installation
+	err := s.locked(ctx, func(c catalog) (err error) {
+		id, err = c.installation(ctx)
+		return err
+	})
+	return id, err
+}
+
+const machineColumns = `uid, destination, label, removed`
+
+func scanMachine(row interface{ Scan(...any) error }) (RemoteMachine, error) {
+	var m RemoteMachine
+	err := row.Scan(&m.ID, &m.Destination, &m.Label, &m.Removed)
+	if m.Label == "" {
+		m.Label = m.Destination
+	}
+	return m, err
+}
+
+const targetColumns = `t.uid, m.uid, t.path, t.original, t.label, t.removed OR m.removed`
+
+func scanTarget(row interface{ Scan(...any) error }) (RemoteTarget, error) {
+	var t RemoteTarget
+	err := row.Scan(&t.ID, &t.Machine, &t.Path, &t.Original, &t.Label, &t.Removed)
+	if t.Label == "" {
+		t.Label = path.Base(t.Path)
+	}
+	return t, err
+}
+
+// remoteMachines reads the machines, oldest first, with their targets. Removed
+// ones are left out unless all is set.
+func (c catalog) remoteMachines(ctx context.Context, all bool) ([]RemoteMachine, error) {
+	rows, err := c.tx.QueryContext(ctx, `SELECT `+machineColumns+` FROM remote_machines
+		WHERE ? OR NOT removed ORDER BY id`, all)
+	if err != nil {
+		return nil, fmt.Errorf("read remote machines: %w", err)
+	}
+	machines := []RemoteMachine{}
+	index := map[MachineID]int{}
+	for rows.Next() {
+		m, err := scanMachine(rows)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("read remote machines: %w", err)
+		}
+		m.Targets = []RemoteTarget{}
+		index[m.ID] = len(machines)
+		machines = append(machines, m)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read remote machines: %w", err)
+	}
+	rows, err = c.tx.QueryContext(ctx, `SELECT `+targetColumns+` FROM remote_targets t
+		JOIN remote_machines m ON m.id = t.machine WHERE ? OR NOT (t.removed OR m.removed) ORDER BY t.id`, all)
+	if err != nil {
+		return nil, fmt.Errorf("read remote directories: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		t, err := scanTarget(rows)
+		if err != nil {
+			return nil, fmt.Errorf("read remote directories: %w", err)
+		}
+		if i, ok := index[t.Machine]; ok {
+			machines[i].Targets = append(machines[i].Targets, t)
+		}
+	}
+	return machines, rows.Err()
+}
+
+// RemoteMachines lists the registered machines and their directories, oldest
+// first. Removed ones are left out.
+func (s *Store) RemoteMachines(ctx context.Context) ([]RemoteMachine, error) {
+	var out []RemoteMachine
+	err := s.locked(ctx, func(c catalog) (err error) {
+		out, err = c.remoteMachines(ctx, false)
+		return err
+	})
+	return out, err
+}
+
+// RemoteTarget returns a directory by its ID, removed or not, so that history
+// can still name where a run took place.
+func (s *Store) RemoteTarget(ctx context.Context, id TargetID) (RemoteTarget, RemoteMachine, error) {
+	var t RemoteTarget
+	var m RemoteMachine
+	err := s.locked(ctx, func(c catalog) (err error) {
+		t, m, err = c.remoteTarget(ctx, id)
+		return err
+	})
+	return t, m, err
+}
+
+func (c catalog) remoteTarget(ctx context.Context, id TargetID) (RemoteTarget, RemoteMachine, error) {
+	t, err := scanTarget(c.tx.QueryRowContext(ctx, `SELECT `+targetColumns+` FROM remote_targets t
+		JOIN remote_machines m ON m.id = t.machine WHERE t.uid = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return t, RemoteMachine{}, fmt.Errorf("remote directory %q: %w", id, ErrTargetNotFound)
+	}
+	if err != nil {
+		return t, RemoteMachine{}, err
+	}
+	m, err := scanMachine(c.tx.QueryRowContext(ctx, `SELECT `+machineColumns+` FROM remote_machines WHERE uid = ?`, t.Machine))
+	return t, m, err
+}
+
+// AddRemoteTarget registers a directory on the machine with an SSH
+// destination, registering the machine first if it is new. A destination is
+// one machine however many directories it has, and a directory already
+// registered on it is returned as it is. A removed machine or directory
+// returns with the identity it had. Nothing is checked on either machine.
+func (s *Store) AddRemoteTarget(ctx context.Context, destination, dir string) (RemoteTarget, error) {
+	dest, err := CanonicalDestination(destination)
+	if err != nil {
+		return RemoteTarget{}, err
+	}
+	canonical, err := CanonicalRemotePath(dir)
+	if err != nil {
+		return RemoteTarget{}, err
+	}
+	var target RemoteTarget
+	err = s.locked(ctx, func(c catalog) error {
+		var machine int64
+		var removed bool
+		err := c.tx.QueryRowContext(ctx, `SELECT id, removed FROM remote_machines WHERE destination = ?`, dest).Scan(&machine, &removed)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			uid, err := newID("m")
+			if err != nil {
+				return err
+			}
+			if err := c.tx.QueryRowContext(ctx, `INSERT INTO remote_machines (uid, destination) VALUES (?, ?) RETURNING id`,
+				uid, dest).Scan(&machine); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case removed:
+			if _, err := c.tx.ExecContext(ctx, `UPDATE remote_machines SET removed = 0 WHERE id = ?`, machine); err != nil {
+				return err
+			}
+		}
+		var uid string
+		err = c.tx.QueryRowContext(ctx, `SELECT uid FROM remote_targets WHERE machine = ? AND path = ?`, machine, canonical).Scan(&uid)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if uid, err = newID("t"); err != nil {
+				return err
+			}
+			if _, err := c.tx.ExecContext(ctx, `INSERT INTO remote_targets (uid, machine, path, original) VALUES (?, ?, ?, ?)`,
+				uid, machine, canonical, dir); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		default:
+			if _, err := c.tx.ExecContext(ctx, `UPDATE remote_targets SET removed = 0 WHERE uid = ?`, uid); err != nil {
+				return err
+			}
+		}
+		target, _, err = c.remoteTarget(ctx, TargetID(uid))
+		return err
+	})
+	if err != nil {
+		return RemoteTarget{}, err
+	}
+	return target, nil
+}
+
+// SetRemoteMachineLabel changes the display text of a machine; empty shows its
+// destination. Its identity and directories are unchanged.
+func (s *Store) SetRemoteMachineLabel(ctx context.Context, id MachineID, label string) error {
+	label, err := checkLabel(label)
+	if err != nil {
+		return err
+	}
+	return s.locked(ctx, func(c catalog) error {
+		result, err := c.tx.ExecContext(ctx, `UPDATE remote_machines SET label = ? WHERE uid = ?`, label, id)
+		return affected(result, err, fmt.Errorf("remote machine %q: %w", id, ErrMachineNotFound))
+	})
+}
+
+// SetRemoteTargetLabel changes the display text of a directory; empty shows
+// the last component of its path. Its identity and path are unchanged.
+func (s *Store) SetRemoteTargetLabel(ctx context.Context, id TargetID, label string) error {
+	label, err := checkLabel(label)
+	if err != nil {
+		return err
+	}
+	return s.locked(ctx, func(c catalog) error {
+		result, err := c.tx.ExecContext(ctx, `UPDATE remote_targets SET label = ? WHERE uid = ?`, label, id)
+		return affected(result, err, fmt.Errorf("remote directory %q: %w", id, ErrTargetNotFound))
+	})
+}
+
+func affected(result sql.Result, err, missing error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return missing
+	}
+	return nil
+}
+
+// RemoveRemoteTarget takes a directory off the list. Its record is kept, so
+// that history can still name it, and it can no longer be launched in.
+// Removing one already removed, or unknown, succeeds.
+func (s *Store) RemoveRemoteTarget(ctx context.Context, id TargetID) error {
+	return s.locked(ctx, func(c catalog) error {
+		_, err := c.tx.ExecContext(ctx, `UPDATE remote_targets SET removed = 1 WHERE uid = ?`, id)
+		return err
+	})
+}
+
+// RemoveRemoteMachine takes a machine and all of its directories off the list,
+// keeping their records as RemoveRemoteTarget does.
+func (s *Store) RemoveRemoteMachine(ctx context.Context, id MachineID) error {
+	return s.locked(ctx, func(c catalog) error {
+		if _, err := c.tx.ExecContext(ctx, `UPDATE remote_targets SET removed = 1
+			WHERE machine = (SELECT id FROM remote_machines WHERE uid = ?)`, id); err != nil {
+			return err
+		}
+		_, err := c.tx.ExecContext(ctx, `UPDATE remote_machines SET removed = 1 WHERE uid = ?`, id)
+		return err
+	})
+}
+
+// PrepareRemoteLaunch snapshots a registered remote directory, the
+// installation and the permission mode. A removed directory, or one of a
+// removed machine, is refused with ErrTargetNotFound. Whether the directory
+// exists is for the remote machine to say.
+func (s *Store) PrepareRemoteLaunch(ctx context.Context, id TargetID) (RemoteLaunch, error) {
+	var launch RemoteLaunch
+	err := s.locked(ctx, func(c catalog) error {
+		t, m, err := c.remoteTarget(ctx, id)
+		if err != nil {
+			return err
+		}
+		if t.Removed {
+			return fmt.Errorf("remote directory %q: %w", id, ErrTargetNotFound)
+		}
+		if launch.Installation, err = c.installation(ctx); err != nil {
+			return err
+		}
+		if launch.PermissionMode, err = c.permissionMode(ctx); err != nil {
+			return err
+		}
+		launch.Machine, launch.Destination, launch.Target, launch.Dir = m.ID, m.Destination, t.ID, t.Path
+		return nil
+	})
+	if err != nil {
+		return RemoteLaunch{}, err
+	}
+	return launch, nil
+}

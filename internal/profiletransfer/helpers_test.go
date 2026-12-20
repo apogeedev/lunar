@@ -169,6 +169,8 @@ func (f fixture) build(t *testing.T) string {
 	must(t, os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main"), 0o600))
 	_, err = store.AddFolder(ctx, repo)
 	must(t, err)
+	_, err = store.AddRemoteTarget(ctx, "lab-box", "/srv/work/")
+	must(t, err)
 	must(t, store.Close())
 
 	m, err := runs.Open(ctx, root, runs.Options{})

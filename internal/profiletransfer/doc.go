@@ -38,5 +38,8 @@
 // The copy keeps run IDs, working directories and registered folders and their
 // IDs for display, but not the tmux identity of ended runs, which belongs to
 // the source root. It gets a new settings.instance, so that what a browser keeps
-// for the source is not applied to it.
+// for the source is not applied to it, and a new settings.installation, so that
+// it never shares a relay or tmux namespace on a remote machine with the source.
+// Registered remote machines and directories are copied with their IDs, as they
+// hold only destinations, paths and display text.
 package profiletransfer

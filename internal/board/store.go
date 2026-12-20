@@ -1,8 +1,9 @@
 // Package board stores Lunar's product data and builds the board read model.
 //
 // A data root holds two SQLite files: the bdd workspace at .bdd/bdd.sqlite
-// for cards, and the project catalog and launch settings at board/db.sqlite. Neither is related
-// to the bdd workspace used to develop Lunar.
+// for cards, and the project catalog, launch settings, local folders and remote
+// targets at board/db.sqlite. Neither is related to the bdd workspace used to
+// develop Lunar.
 package board
 
 import (
@@ -106,6 +107,9 @@ func Open(ctx context.Context, root string) (*Store, error) {
 	err = s.locked(ctx, func(c catalog) error {
 		if _, err := c.tx.ExecContext(ctx, catalogSchema); err != nil {
 			return fmt.Errorf("create project catalog: %w", err)
+		}
+		if _, err := c.tx.ExecContext(ctx, remoteSchema); err != nil {
+			return fmt.Errorf("create remote targets: %w", err)
 		}
 		s.cards, err = openCards(ctx, cardsPath)
 		return err
