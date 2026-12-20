@@ -331,16 +331,15 @@ type served struct {
 }
 
 // frame is an encoded message waiting for the writer. Once taken it is being
-// written and can no longer be withdrawn; until then its sender may abandon
-// it. Both are set under Conn.mu.
+// written and can no longer be withdrawn; until then its sender may remove it
+// from the queue. taken is set under Conn.mu.
 type frame struct {
 	raw []byte
 	// written, if not nil, receives the outcome of the write.
 	written chan error
 	// onTake runs under Conn.mu as the writer takes the frame.
-	onTake    func()
-	taken     bool
-	abandoned bool
+	onTake func()
+	taken  bool
 }
 
 func start(rw io.ReadWriteCloser, r *FrameReader, w *FrameWriter, cfg Config, version int, limits Limits, peer Peer) *Conn {
@@ -514,13 +513,10 @@ func (c *Conn) take() (f *frame, last bool) {
 		raw, _ := encodeMessage(TypeAck, "", a)
 		return &frame{raw: raw}, false
 	}
-	for len(c.queue) > 0 {
+	if len(c.queue) > 0 {
 		f = c.queue[0]
 		c.queue[0] = nil
 		c.queue = c.queue[1:]
-		if f.abandoned {
-			continue
-		}
 		f.taken = true
 		if f.onTake != nil {
 			f.onTake()
@@ -614,14 +610,17 @@ func (c *Conn) Call(ctx context.Context, call Call) (Reply, error) {
 	}
 
 	// withdraw takes the call back if the writer has not taken it, and
-	// reports whether it did.
+	// reports whether it did. The frame leaves the queue before the slot is
+	// returned, so the queue never holds more calls than there are slots.
 	withdraw := func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if f.taken {
 			return false
 		}
-		f.abandoned = true
+		if i := slices.Index(c.queue, f); i >= 0 {
+			c.queue = slices.Delete(c.queue, i, i+1)
+		}
 		delete(c.calls, id)
 		<-c.slots
 		return true

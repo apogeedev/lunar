@@ -783,6 +783,86 @@ func TestCallStopsWaitingOnABlockedStream(t *testing.T) {
 	}
 }
 
+func TestWithdrawnCallsLeaveTheQueue(t *testing.T) {
+	const maxCalls = 2
+	c, b, r := dialRawRelay(t, Limits{MaxCalls: maxCalls})
+	short := func() context.Context {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	// The relay reads nothing, so the first call stays in the write and
+	// keeps its slot until answered; the other slot is reused below.
+	ctx, cancel := context.WithCancel(timeout(t))
+	errc := make(chan error, 1)
+	go func() {
+		_, err := c.Call(ctx, Call{Op: "first"})
+		errc <- err
+	}()
+	waitTaken(t, c, 1)
+	cancel()
+	if err := <-errc; !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("first call: %v", err)
+	}
+	const withdrawn = 10 * maxCalls
+	for i := range withdrawn {
+		_, err := c.Call(short(), Call{Op: "later"})
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		c.mu.Lock()
+		queued, open := len(c.queue), len(c.calls)
+		c.mu.Unlock()
+		if queued != 0 || open != 1 {
+			t.Fatalf("after %d withdrawn calls: %d frames queued, %d calls open", i+1, queued, open)
+		}
+	}
+	// Concurrent calls beyond the limit: each either waits for a slot or is
+	// withdrawn, and the queue never holds more than the slots allow.
+	var wg sync.WaitGroup
+	for range 4 * maxCalls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := c.Call(short(), Call{Op: "later"})
+			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrOutcomeUnknown) {
+				t.Errorf("concurrent call: %v", err)
+			}
+			c.mu.Lock()
+			queued := len(c.queue)
+			c.mu.Unlock()
+			if queued > maxCalls {
+				t.Errorf("%d frames queued, limit %d", queued, maxCalls)
+			}
+		}()
+	}
+	wg.Wait()
+	c.mu.Lock()
+	queued := len(c.queue)
+	c.mu.Unlock()
+	if queued != 0 {
+		t.Fatalf("%d withdrawn frames still queued", queued)
+	}
+	// Once the relay reads, it sees the first call and its cancel only.
+	for _, want := range []Type{TypeCall, TypeCancel} {
+		m, err := readMessage(r)
+		if err != nil || m.Type != want || m.ID != "c1" {
+			t.Fatalf("got %s %s %v, want %s c1", m.Type, m.ID, err, want)
+		}
+	}
+	got := make(chan Message, 1)
+	go func() {
+		m, _ := readMessage(r)
+		got <- m
+	}()
+	select {
+	case m := <-got:
+		t.Fatalf("withdrawn call was sent: %s %s", m.Type, m.ID)
+	case <-time.After(100 * time.Millisecond):
+	}
+	b.Close()
+}
+
 func TestCancelDoesNotWaitOnABlockedStream(t *testing.T) {
 	c, b, r := dialRawRelay(t, Limits{})
 	// The relay takes the call, then stops reading while it is cancelled.
