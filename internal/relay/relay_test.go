@@ -262,6 +262,132 @@ func TestPrepareRefusesPathsThatAreNotPrivate(t *testing.T) {
 	}
 }
 
+// unsafeKinds put something other than a regular file at a relay file's path.
+var unsafeKinds = map[string]func(t *testing.T, path string){
+	"symbolic link": func(t *testing.T, path string) {
+		target := filepath.Join(filepath.Dir(path), "target")
+		must(t, os.WriteFile(target, nil, 0o600))
+		must(t, os.Symlink(target, path))
+	},
+	"dangling symbolic link": func(t *testing.T, path string) {
+		must(t, os.Symlink(filepath.Join(filepath.Dir(path), "missing"), path))
+	},
+	"directory":  func(t *testing.T, path string) { must(t, os.Mkdir(path, 0o700)) },
+	"named pipe": func(t *testing.T, path string) { must(t, syscall.Mkfifo(path, 0o600)) },
+}
+
+// TestRelayFilesMustBeRegular puts a link, directory or named pipe at the
+// lock, identity and log paths: every entry point refuses it at once, naming
+// the path, without waiting on it, changing it or starting a supervisor.
+func TestRelayFilesMustBeRegular(t *testing.T) {
+	files := map[string]func(Layout) string{
+		"lock":     func(l Layout) string { return l.Lock },
+		"identity": func(l Layout) string { return l.IDFile },
+		"log":      func(l Layout) string { return l.Log },
+	}
+	for file, pathOf := range files {
+		for kind, setup := range unsafeKinds {
+			t.Run(file+"/"+kind, func(t *testing.T) {
+				l := layout(t, idA, home(t))
+				must(t, l.Prepare())
+				path := pathOf(l)
+				setup(t, path)
+				before := mode(t, path)
+				unsafe := func(what string, err error) {
+					t.Helper()
+					var ue *UnsafeError
+					if !errors.As(err, &ue) || ue.Path != path {
+						t.Fatalf("%s = %v, want unsafe %s", what, err, path)
+					}
+				}
+				timed := func(what string, f func() error) {
+					t.Helper()
+					done := make(chan error, 1)
+					go func() { done <- f() }()
+					select {
+					case err := <-done:
+						unsafe(what, err)
+					case <-time.After(2 * time.Second):
+						t.Fatalf("%s blocked on %s", what, path)
+					}
+				}
+				timed("Prepare", l.Prepare)
+				timed("Start", func() error {
+					s, err := Start(Options{Layout: l, LiveWork: func() bool { return false }})
+					if err == nil {
+						s.Run(canceled())
+					}
+					return err
+				})
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				spawned := false
+				timed("Connect", func() error {
+					_, err := Connect(ctx, l, func(context.Context) error { spawned = true; return nil })
+					return err
+				})
+				if spawned {
+					t.Fatal("spawned a supervisor")
+				}
+				switch file {
+				case "identity":
+					timed("CheckIdentity", func() error { return l.CheckIdentity(true) })
+				case "log":
+					timed("OpenLog", func() error {
+						f, err := l.OpenLog()
+						if err == nil {
+							f.Close()
+						}
+						return err
+					})
+				case "lock":
+					timed("acquireLock", func() error {
+						lf, err := acquireLock(l.Lock, l.UID)
+						if err == nil {
+							lf.release()
+						}
+						return err
+					})
+				}
+				if after := mode(t, path); after != before {
+					t.Fatalf("%s changed from %v to %v", path, before, after)
+				}
+				if _, err := os.Lstat(l.Socket); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("a supervisor listened: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestOpenPrivateFile checks the open itself, apart from the Lstat before it.
+func TestOpenPrivateFile(t *testing.T) {
+	dir := home(t)
+	uid := os.Getuid()
+	reg := filepath.Join(dir, "reg")
+	f, err := openPrivateFile(reg, os.O_WRONLY|os.O_APPEND|os.O_CREATE, uid)
+	must(t, err)
+	if _, err := f.WriteString("x"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if m := mode(t, reg); m != 0o600 {
+		t.Fatalf("created with mode %v", m)
+	}
+	if _, err := openPrivateFile(reg, os.O_RDONLY, uid+1); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("another owner: %v", err)
+	}
+	if _, err := openPrivateFile(filepath.Join(dir, "absent"), os.O_RDONLY, uid); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("absent: %v", err)
+	}
+}
+
+func canceled() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
 func TestPrepareRefusesAnotherOwner(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("needs root to make a directory of another user")

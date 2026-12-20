@@ -62,7 +62,8 @@ type Supervisor struct {
 	mu         sync.Mutex
 	ln         *net.UnixListener
 	lnIno      uint64
-	pending    int // connections accepted and still in their handshake
+	acceptDone chan struct{} // closed when ln's accept loop has returned
+	pending    int           // connections accepted and still in their handshake
 	conns      map[*remote.Conn]struct{}
 	lastActive time.Time
 	served     int // connections ever accepted, to notice one during exit
@@ -155,8 +156,9 @@ func (s *Supervisor) listen() error {
 		ln.Close()
 		return err
 	}
-	s.ln, s.lnIno = ln, ino
-	go s.acceptLoop(ln)
+	done := make(chan struct{})
+	s.ln, s.lnIno, s.acceptDone = ln, ino, done
+	go s.acceptLoop(ln, done)
 	return nil
 }
 
@@ -179,7 +181,11 @@ func (s *Supervisor) unlinkOwn() {
 	}
 }
 
-func (s *Supervisor) acceptLoop(ln *net.UnixListener) {
+// acceptLoop accepts on ln until it is closed, then closes done. Each
+// connection is booked as pending before anything else, so that once done is
+// closed every connection ln accepted is counted.
+func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}) {
+	defer close(done)
 	for {
 		c, err := ln.AcceptUnix()
 		if err != nil {
@@ -190,14 +196,18 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener) {
 			time.Sleep(20 * time.Millisecond)
 			continue
 		}
+		s.mu.Lock()
+		s.pending++
+		s.mu.Unlock()
 		uid, err := peerUID(c)
+		s.mu.Lock()
 		if err != nil || uid != s.opts.Layout.UID {
+			s.pending--
+			s.mu.Unlock()
 			s.opts.Logf("refused a connection from uid %d: %v", uid, err)
 			c.Close()
 			continue
 		}
-		s.mu.Lock()
-		s.pending++
 		s.served++
 		s.lastActive = time.Now()
 		s.mu.Unlock()
@@ -308,22 +318,25 @@ func (s *Supervisor) idle() bool {
 }
 
 // exitIfStillIdle unlinks the socket, so that new attaches start a successor,
-// then keeps accepting for exitGrace. If a connection arrived after all, it
-// listens again and reports false; otherwise it closes the listener.
+// then keeps accepting for exitGrace. It then closes the listener and waits
+// for its accept loop to return, so that a connection accepted at that moment
+// is counted rather than dropped. If a connection arrived after all, it
+// listens again and reports false.
 func (s *Supervisor) exitIfStillIdle() bool {
 	s.mu.Lock()
 	before := s.served
 	s.unlinkOwn()
+	ln, done := s.ln, s.acceptDone
 	s.mu.Unlock()
 	time.Sleep(exitGrace)
+	ln.Close()
+	<-done
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.served == before && s.pending == 0 && len(s.conns) == 0 {
-		s.ln.Close()
 		return true
 	}
 	s.opts.Logf("a controller attached while exiting; staying")
-	s.ln.Close()
 	if err := s.listen(); err != nil {
 		s.opts.Logf("listen again: %v", err)
 	}

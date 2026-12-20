@@ -222,13 +222,17 @@ func parseReady(line string) error {
 const maxLog = 1 << 20
 
 // OpenLog opens l's log for appending, mode 0600, first moving a log past
-// 1 MiB aside to relay.log.1.
+// 1 MiB aside to relay.log.1. A log that is not a regular file of l.UID is
+// an UnsafeError, returned at once rather than waited on.
 func (l Layout) OpenLog() (*os.File, error) {
 	if fi, err := os.Lstat(l.Log); err == nil && fi.Mode().IsRegular() && fi.Size() > maxLog {
 		os.Rename(l.Log, l.Log+".1")
 	}
-	f, err := os.OpenFile(l.Log, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	f, err := openPrivateFile(l.Log, os.O_WRONLY|os.O_APPEND|os.O_CREATE, l.UID)
 	if err != nil {
+		if errors.Is(err, ErrUnsafe) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("open relay log: %w", err)
 	}
 	return f, nil

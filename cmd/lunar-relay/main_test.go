@@ -168,6 +168,9 @@ func waitExit(t *testing.T, a *attached, want int) {
 // supervisor is told from a dead one, zombie or not.
 func lockHeld(t *testing.T, l relay.Layout) bool {
 	t.Helper()
+	if fi, err := os.Lstat(l.Lock); err == nil && !fi.Mode().IsRegular() {
+		return false // a test put something else there; nothing can hold it
+	}
 	f, err := os.Open(l.Lock)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false
@@ -463,6 +466,70 @@ func TestAttachRefusesUnsafeOrForeignState(t *testing.T) {
 			t.Fatalf("stdout %q, stderr %q", out, a.stderr)
 		}
 	})
+}
+
+// TestAttachRefusesRelayFilesThatAreNotRegular puts a link, directory or
+// named pipe at the lock, identity or log path: attach exits 3 at once,
+// naming the path, well within --start-timeout, and starts no supervisor.
+func TestAttachRefusesRelayFilesThatAreNotRegular(t *testing.T) {
+	files := map[string]func(relay.Layout) string{
+		"lock":     func(l relay.Layout) string { return l.Lock },
+		"identity": func(l relay.Layout) string { return l.IDFile },
+		"log":      func(l relay.Layout) string { return l.Log },
+	}
+	kinds := map[string]func(path string) error{
+		"symbolic link": func(path string) error { return os.Symlink(path+".target", path) },
+		"directory":     func(path string) error { return os.Mkdir(path, 0o700) },
+		"named pipe":    func(path string) error { return syscall.Mkfifo(path, 0o600) },
+	}
+	for file, pathOf := range files {
+		for kind, setup := range kinds {
+			t.Run(file+"/"+kind, func(t *testing.T) {
+				home := tempHome(t)
+				l := relayOf(t, profileP, home)
+				for _, d := range []string{l.Root, l.Dir, l.TmuxDir} {
+					if err := os.MkdirAll(d, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				path := pathOf(l)
+				if err := setup(path); err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command(os.Args[0], "attach", "--installation", profileP.Installation,
+					"--machine", profileP.Machine, "--start-timeout", "3s")
+				cmd.Env = append(os.Environ(), "LUNAR_RELAY_TEST_MAIN=1", "HOME="+home)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout, cmd.Stderr = &stdout, &stderr
+				start := time.Now()
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan struct{})
+				go func() { cmd.Wait(); close(done) }()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					cmd.Process.Kill()
+					<-done
+					t.Fatalf("attach did not exit; stderr: %s", &stderr)
+				}
+				took := time.Since(start)
+				if got := cmd.ProcessState.ExitCode(); got != exitRefused {
+					t.Fatalf("attach exited %d, want %d; stderr: %s", got, exitRefused, &stderr)
+				}
+				if took > 2*time.Second {
+					t.Fatalf("attach took %v to refuse", took)
+				}
+				if stdout.Len() != 0 || !strings.Contains(stderr.String(), path) {
+					t.Fatalf("stdout %q, stderr %q", &stdout, &stderr)
+				}
+				if _, err := os.Lstat(l.Socket); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("a supervisor listened: %v", err)
+				}
+			})
+		}
+	}
 }
 
 func TestCommandLine(t *testing.T) {

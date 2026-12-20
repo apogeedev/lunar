@@ -99,9 +99,13 @@ Unix socket paths are limited to 107 bytes on Linux. If `relay.sock` or
 user's alone with mode 0700. If even that is too long, attach exits with 3.
 
 Every relay directory and file must belong to the user, must not be a symbolic
-link, and directories must have mode 0700. The relay creates what is missing.
-It never changes or takes over a path that fails these checks: it refuses with
-exit 3 and names the path. Supervisors refuse socket connections from other
+link, and directories must have mode 0700. `lock`, `identity.json` and
+`relay.log` must be regular files: a directory, named pipe, socket or device
+there is refused. These files are opened with `O_NOFOLLOW` and `O_NONBLOCK`
+and checked again after the open, so the relay never waits on what it finds.
+The relay creates what is missing. It never changes or takes over a path that
+fails these checks: attach refuses at once, before starting a supervisor, with
+exit 3 and the path on stderr. Supervisors refuse socket connections from other
 users (`SO_PEERCRED`), and attach refuses a socket served by another user. A
 state directory whose `identity.json` names another installation or machine is
 refused as well. The supervisor's handshake also rejects a `hello` for another
@@ -130,8 +134,10 @@ identity.
   no handshake in progress, and no live work. Live work currently means its
   private tmux server answers on `tmux.sock`; a doubt counts as live. To exit,
   it first unlinks its socket, so that new attaches start a successor. It
-  keeps serving its backlog for 100 ms and stays if a controller arrived in
-  that time. Only then does it release the lock.
+  keeps serving its backlog for 100 ms, then closes its listener and waits for
+  its accept loop to finish, so that a connection accepted at that moment is
+  counted. It stays if a controller arrived in that time. Only then does it
+  release the lock.
 - **Live work survives.** The supervisor never ends the tmux server or its
   sessions: not on idle exit, `SIGTERM` or `SIGINT`, nor when it dies. A
   successor finds them on the same private socket.

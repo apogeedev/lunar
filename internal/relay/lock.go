@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -21,20 +20,12 @@ type lockFile struct{ f *os.File }
 // acquireLock takes the lock at path without waiting, creating the file with
 // mode 0600 when absent. It returns ErrLocked when another process holds it.
 func acquireLock(path string, uid int) (*lockFile, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	f, err := openPrivateFile(path, os.O_RDWR|os.O_CREATE, uid)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, &UnsafeError{Path: path, Reason: "is a symbolic link"}
+		if errors.Is(err, ErrUnsafe) {
+			return nil, err
 		}
 		return nil, fmt.Errorf("open relay lock: %w", err)
-	}
-	fi, err := f.Stat()
-	if err == nil {
-		err = checkOwned(path, fi, uid, 0)
-	}
-	if err != nil {
-		f.Close()
-		return nil, err
 	}
 	for {
 		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
