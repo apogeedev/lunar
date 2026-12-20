@@ -397,3 +397,58 @@ func TestAliasesIncludeStopsWhenFull(t *testing.T) {
 		t.Errorf("expanded %d Include paths, want 1", r.globEntries)
 	}
 }
+
+// ".." in an Include path applies after any symlink before it, as the system
+// resolves it for OpenSSH, instead of being cleaned away lexically.
+func TestAliasesIncludeDotDotAfterSymlink(t *testing.T) {
+	home := tree(t, map[string]string{
+		".ssh/extra.conf":                 "Host direct\n",
+		".ssh/elsewhere/extra.conf":       "Host through-link\n",
+		".ssh/elsewhere/nested/keep":      "",
+		".ssh/elsewhere/nested/glob.conf": "",
+		".ssh/elsewhere/g1.conf":          "Host glob-link\n",
+		".ssh/g1.conf":                    "Host glob-direct\n",
+	})
+	if err := os.Symlink(filepath.Join(home, ".ssh/elsewhere/nested"), filepath.Join(home, ".ssh/link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ include, want string }{
+		{"link/../extra.conf", "through-link"},
+		{"~/.ssh/link/../extra.conf", "through-link"},
+		{filepath.Join(home, ".ssh") + "/link/../extra.conf", "through-link"},
+		{"link/../g*.conf", "glob-link"},
+		{"l*/../g*.conf", "glob-link"},
+	} {
+		if err := os.WriteFile(filepath.Join(home, ".ssh/config"), []byte("Include "+tc.include+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := Aliases(home); !slices.Equal(got, []string{tc.want}) {
+			t.Errorf("Include %s: got %q, want [%s]", tc.include, got, tc.want)
+		}
+	}
+}
+
+// glob(3) bracket expressions: "[!...]" negates, "]" first is a member.
+func TestAliasesIncludeBracketNegation(t *testing.T) {
+	home := tree(t, map[string]string{
+		".ssh/config":      "Include conf/[!x]*.conf\nInclude other/[]]*\nInclude other/[!]]*\n",
+		".ssh/conf/x.conf": "Host from-x\n",
+		".ssh/conf/y.conf": "Host from-y\n",
+		".ssh/other/]a":    "Host bracket\n",
+		".ssh/other/b":     "Host plain\n",
+	})
+	expect(t, home, "from-y", "bracket", "plain")
+
+	for in, want := range map[string]string{
+		"conf/[!x]*.conf": "conf/[^x]*.conf",
+		`a\[!x]`:          `a\[!x]`,
+		"[a!]":            "[a!]",
+		"[]a]":            `[\]a]`,
+		"[!]a]":           `[^\]a]`,
+		"plain":           "plain",
+	} {
+		if got := globToMatch(in); got != want {
+			t.Errorf("globToMatch(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -219,27 +219,39 @@ func isAlias(pattern string) bool {
 
 // expand turns an Include argument into the files it names, in the sorted
 // order glob(3) gives OpenSSH. A path that is not absolute is relative to
-// ~/.ssh, whichever file includes it.
+// ~/.ssh, whichever file includes it. Paths are joined as written, never
+// cleaned: ".." is left for the system to apply after any symlink before it,
+// as OpenSSH does.
 func (r *reader) expand(arg string) []string {
 	switch {
 	case arg == "~":
 		arg = r.home
 	case strings.HasPrefix(arg, "~/"):
-		arg = filepath.Join(r.home, arg[2:])
+		arg = joinRaw(r.home, arg[2:])
 	case strings.HasPrefix(arg, "~"):
 		return nil // another user's home is not followed
 	case !filepath.IsAbs(arg):
-		arg = filepath.Join(r.sshDir, arg)
+		arg = joinRaw(r.sshDir, arg)
 	}
 	return r.glob(arg)
+}
+
+// joinRaw joins dir and name with one separator and, unlike filepath.Join,
+// does not clean the result, so that "link/.." still goes through link.
+func joinRaw(dir, name string) string {
+	if dir == "" || strings.HasSuffix(dir, string(filepath.Separator)) {
+		return dir + name
+	}
+	return dir + string(filepath.Separator) + name
 }
 
 // glob is filepath.Glob within the reader's budgets: it stops once the
 // pattern has maxGlobMatches matches, or once all Include expansion has looked
 // at maxGlobEntries directory entries and paths, instead of listing whatever
 // tree it is pointed at. Like glob(3), a wildcard does not match a leading
-// dot. Results are in sorted order.
+// dot, and "[!...]" negates a bracket expression. Results are in sorted order.
 func (r *reader) glob(pattern string) []string {
+	pattern = globToMatch(pattern)
 	if _, err := filepath.Match(pattern, ""); err != nil {
 		return nil
 	}
@@ -277,7 +289,17 @@ func (r *reader) globInto(pattern string, out *[]string) {
 // globDir appends the names in dir matching pattern, in sorted order. A
 // directory with more entries than the budget has left is abandoned whole, so
 // that what is returned does not depend on the order the system lists them.
+// A literal name, such as ".." after a wildcard directory, is looked up
+// rather than listed, as glob(3) does.
 func (r *reader) globDir(dir, pattern string, out *[]string) {
+	if !hasMeta(pattern) {
+		if path := joinRaw(dir, pattern); r.charge(1) {
+			if _, err := os.Lstat(path); err == nil {
+				*out = append(*out, path)
+			}
+		}
+		return
+	}
 	left := r.lim.globEntries - r.globEntries
 	if left <= 0 {
 		return
@@ -312,7 +334,7 @@ func (r *reader) globDir(dir, pattern string, out *[]string) {
 			continue
 		}
 		if ok, _ := filepath.Match(pattern, name); ok {
-			*out = append(*out, filepath.Join(dir, name))
+			*out = append(*out, joinRaw(dir, name))
 		}
 	}
 }
@@ -338,6 +360,40 @@ func cleanGlobPath(path string) string {
 	default:
 		return path[:len(path)-1]
 	}
+}
+
+// globToMatch rewrites the glob(3) negated bracket expression "[!...]" as
+// the "[^...]" filepath.Match understands. Escaped characters are kept as
+// they are, and a "!" anywhere else in a bracket expression stays literal.
+func globToMatch(pattern string) string {
+	var b strings.Builder
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		switch {
+		case c == '\\' && i+1 < len(pattern):
+			b.WriteByte(c)
+			i++
+			c = pattern[i]
+		case !inClass && c == '[':
+			inClass = true
+			b.WriteByte(c)
+			if i+1 < len(pattern) && pattern[i+1] == '!' {
+				b.WriteByte('^')
+				i++
+			}
+			// A "]" right after the opening bracket is a member, as in glob(3).
+			if i+1 < len(pattern) && pattern[i+1] == ']' {
+				b.WriteString(`\]`)
+				i++
+			}
+			continue
+		case inClass && c == ']':
+			inClass = false
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 func hasMeta(s string) bool { return strings.ContainsAny(s, `*?[\`) }
