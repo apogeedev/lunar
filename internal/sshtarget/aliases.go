@@ -245,12 +245,14 @@ func joinRaw(dir, name string) string {
 	return dir + string(filepath.Separator) + name
 }
 
-// glob is filepath.Glob within the reader's budgets: it stops once the
-// pattern has maxGlobMatches matches, or once all Include expansion has looked
-// at maxGlobEntries directory entries and paths, instead of listing whatever
-// tree it is pointed at. Components match as in OpenSSH's glob(3) (see
-// globmatch.go), and a wildcard does not match a leading dot. A pattern with
-// an unknown character class matches nothing. Results are in sorted order.
+// glob is filepath.Glob within the reader's budgets: traversal, intermediate
+// directories included, stops once all Include expansion has looked at
+// maxGlobEntries directory entries and paths, instead of listing whatever tree
+// it is pointed at. Like glob(3), the complete paths found are then sorted
+// byte-wise as whole strings, so "a-/config" comes before "a/config"; only the
+// first maxGlobMatches of them are kept. Components match as in OpenSSH's
+// glob(3) (see globmatch.go), and a wildcard does not match a leading dot. A
+// pattern with an unknown character class matches nothing.
 func (r *reader) glob(pattern string) []string {
 	for _, part := range strings.Split(pattern, string(filepath.Separator)) {
 		if _, ok := compileGlob(part); !ok {
@@ -259,6 +261,10 @@ func (r *reader) glob(pattern string) []string {
 	}
 	var out []string
 	r.globInto(pattern, &out)
+	slices.Sort(out)
+	if len(out) > r.lim.globMatches {
+		out = out[:r.lim.globMatches]
+	}
 	return out
 }
 
@@ -281,14 +287,17 @@ func (r *reader) globInto(pattern string, out *[]string) {
 	var dirs []string
 	r.globInto(dir, &dirs)
 	for _, d := range dirs {
-		if len(*out) >= r.lim.globMatches || r.globFull() {
+		if r.globFull() {
 			return
 		}
 		r.globDir(d, file, out)
 	}
 }
 
-// globDir appends the names in dir matching pattern, in sorted order. A
+// globDir appends the names in dir matching pattern, in sorted order. Every
+// match is kept, whether it is a complete path or a directory to descend
+// into: the directory entries looked at bound the work, and the match cap
+// applies only to complete paths, in glob. A
 // directory with more entries than the budget has left is abandoned whole, so
 // that what is returned does not depend on the order the system lists them.
 // A literal name, such as ".." after a wildcard directory, is looked up
@@ -333,9 +342,6 @@ func (r *reader) globDir(dir, pattern string, out *[]string) {
 	r.charge(int64(max(len(names), 1)))
 	slices.Sort(names)
 	for _, name := range names {
-		if len(*out) >= r.lim.globMatches {
-			return
-		}
 		if strings.HasPrefix(name, ".") && !startsWithDot(toks) {
 			continue
 		}

@@ -379,6 +379,46 @@ func TestAliasesIncludeGlobIsBounded(t *testing.T) {
 	}
 }
 
+// Matches of a pattern with a wildcard directory are ordered as complete
+// paths, byte-wise, as glob(3) sorts them for OpenSSH: "a-/config" comes
+// before "a/config" because '-' sorts before '/', although directory "a"
+// sorts before "a-".
+func TestAliasesIncludeOrdersCompletePaths(t *testing.T) {
+	expect(t, tree(t, map[string]string{
+		".ssh/config":          "Include conf/*/config\n",
+		".ssh/conf/a/config":   "Host from-a\n",
+		".ssh/conf/a-/config":  "Host from-a-dash\n",
+		".ssh/conf/a.b/config": "Host from-a-dot\n",
+		".ssh/conf/b/config":   "Host from-b\n",
+	}), "from-a-dash", "from-a-dot", "from-a", "from-b")
+}
+
+// The match cap applies to complete paths, not to the directories traversed
+// on the way: many intermediate directories with one sole match still load
+// it, and the cap keeps the first matches in sorted order.
+func TestAliasesIncludeCapAppliesToCompletePaths(t *testing.T) {
+	files := map[string]string{".ssh/config": "Include conf/*/config\n"}
+	for i := range 257 {
+		files[fmt.Sprintf(".ssh/conf/%03d/keep", i)] = ""
+	}
+	files[".ssh/conf/256/config"] = "Host final-only\n"
+	home := tree(t, files)
+	expect(t, home, "final-only")
+
+	// With the cap below the number of complete matches, the lexically first
+	// ones are kept, whatever order the directories were walked in.
+	capped := tree(t, map[string]string{
+		".ssh/config":         "Include conf/*/config\n",
+		".ssh/conf/a/config":  "Host from-a\n",
+		".ssh/conf/a-/config": "Host from-a-dash\n",
+		".ssh/conf/b/config":  "Host from-b\n",
+	})
+	got := aliases(capped, withLimits(func(l *limits) { l.globMatches = 2 }))
+	if want := []string{"from-a-dash", "from-a"}; !slices.Equal(got, want) {
+		t.Errorf("globMatches=2: got %q, want %q", got, want)
+	}
+}
+
 // Once the shared file budget is spent, later Include arguments are not
 // expanded at all.
 func TestAliasesIncludeStopsWhenFull(t *testing.T) {
