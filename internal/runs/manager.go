@@ -260,18 +260,18 @@ func privateDir(dir string) error {
 	return nil
 }
 
-// Reconcile compares every live run with tmux: a matching session is adopted (a
-// reserved run's only if its pane is the process that claimed the run), a
-// missing pane ends its run once its worker is gone too, and an unclear answer
-// only marks the run disconnected.
+// Reconcile compares every live local run with tmux: a matching session is
+// adopted (a reserved run's only if its pane is the process that claimed the
+// run), a missing pane ends its run once its worker is gone too, and an unclear
+// answer only marks the run disconnected. Remote runs are left alone.
 func (m *Manager) Reconcile(ctx context.Context) error {
 	return m.exclusive(func() error { return m.reconcile(ctx, "") })
 }
 
-// reconcile checks the live runs of cardID, or all of them when it is empty.
-// The caller holds the supervision lock.
+// reconcile checks the live local runs of cardID, or all of them when it is
+// empty. The caller holds the supervision lock.
 func (m *Manager) reconcile(ctx context.Context, cardID string) error {
-	live, err := m.store.runs(ctx, `state <> ? AND (? = '' OR card_id = ?)`, Ended, cardID, cardID)
+	live, err := m.store.runs(ctx, `state <> ? AND (? = '' OR card_id = ?)`+notRemote, Ended, cardID, cardID)
 	if err != nil {
 		return err
 	}
@@ -422,8 +422,12 @@ func (m *Manager) observeReserved(ctx context.Context, run Run, rows []paneRow) 
 	return gone, Pane{}
 }
 
-// check brings one live run up to date. Only a store failure is an error.
+// check brings one live local run up to date. Only a store failure is an error.
+// A remote run has no pane or worker here to look for.
 func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneRow, error)) error {
+	if run.Remote != nil {
+		return nil
+	}
 	seen, pane := m.observe(ctx, run, list)
 	switch {
 	case seen == present && run.State == Reserved:
@@ -456,7 +460,7 @@ func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneR
 
 // End terminates one run's pane and worker and no other. Ending an ended run
 // changes nothing. If either cannot be confirmed gone the run stays live and the
-// error is ErrUncertain.
+// error is ErrUncertain. A remote run is ErrRemote, with the run.
 func (m *Manager) End(ctx context.Context, id string) (Run, error) {
 	return m.end(ctx, id, nil)
 }
@@ -478,6 +482,9 @@ func (m *Manager) end(ctx context.Context, id string, term *Terminal) (Run, erro
 		var err error
 		if run, err = m.store.run(ctx, id); err != nil || !run.Live() {
 			return err
+		}
+		if run.Remote != nil {
+			return errRemoteRun(id)
 		}
 		if err := m.check(ctx, run, m.lister(ctx)); err != nil {
 			return err

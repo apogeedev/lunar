@@ -586,7 +586,8 @@ func (c *Controller) step(ctx context.Context, runID string, send bool) error {
 func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error {
 	runID := run.ID
 	adapter := c.opts.Adapters[run.Runtime]
-	if adapter == nil {
+	// Local adapters read local panes and files: a remote run has neither.
+	if adapter == nil || run.Remote != nil {
 		return nil
 	}
 	state, err := c.runs.Interaction(ctx, runID)

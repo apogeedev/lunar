@@ -52,6 +52,10 @@ func (m *Manager) Terminal(ctx context.Context, id string) (*Terminal, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A remote run has no pane here, and nothing is written to it this way.
+	if run.Remote != nil {
+		return nil, errRemoteRun(id)
+	}
 	if !run.Live() || run.Disconnected || run.Pane.PaneID == "" || run.Pane.PanePID == 0 {
 		return nil, ErrNotSent
 	}

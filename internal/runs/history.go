@@ -62,6 +62,10 @@ func lineageOf(ctx context.Context, tx *sql.Tx, spec Spec, from Continuation) (*
 	if parent.Live() {
 		return nil, fmt.Errorf("the parent run has not ended: %w", ErrConflict)
 	}
+	// Its session and record are on another machine.
+	if parent.Remote != nil {
+		return nil, fmt.Errorf("a remote run cannot be continued here: %w", ErrInvalid)
+	}
 	if from.Kind == Native && parent.Runtime != spec.Runtime {
 		return nil, fmt.Errorf("a native resume keeps its runtime: %w", ErrInvalid)
 	}

@@ -119,3 +119,64 @@ func TestOpenFileAPI(t *testing.T) {
 	opener.OS = "linux"
 	check("other system", "token", body(file["registered"], ""), http.StatusNotImplemented, "open_unsupported")
 }
+
+// A remote run's links name files on its machine. None of them is opened here,
+// even where the same path is under a registered folder, whether the run is
+// live, disconnected or ended.
+func TestOpenFileRefusesRemoteRuns(t *testing.T) {
+	ctx := context.Background()
+	store, err := board.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	agents := testRuns(t)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "a.md")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddFolder(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	// The remote directory has the same path as the registered folder.
+	where := runs.RemoteTarget{Installation: "i1", Machine: "m1", Target: "t1", Label: "lab", Cwd: dir}
+	run, err := agents.ReserveRemote(ctx, runs.Spec{CardID: "c", Runtime: "claude"}, where, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ran [][]string
+	opener := &fileopen.Opener{OS: "darwin", Run: func(_ context.Context, args ...string) error {
+		ran = append(ran, args)
+		return nil
+	}}
+	mux := http.NewServeMux()
+	registerFiles(mux, "token", store, agents, opener)
+	check := func(name, target string) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]string{"target": target, "run": run.ID})
+		req := httptest.NewRequest("POST", "http://127.0.0.1/api/files/open", strings.NewReader(string(raw)))
+		req.Header.Set(sessionHeader, "token")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		var out struct{ Error string }
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		if rec.Code != http.StatusConflict || out.Error != "remote_run" || ran != nil {
+			t.Errorf("%s: %d %q, opened %q", name, rec.Code, out.Error, ran)
+		}
+	}
+	for _, step := range []func() error{
+		func() error { return nil },
+		func() error { _, err := agents.RemoteDisconnected(ctx, run.ID); return err },
+		func() error { _, err := agents.OrphanRemote(ctx, run.ID); return err },
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+		check("absolute path under a registered folder", file)
+		check("relative path", "a.md")
+	}
+}

@@ -233,19 +233,23 @@ func (m *Manager) SetCursor(ctx context.Context, runID, cursor string) error {
 }
 
 // Unclosed returns the ended runs whose record and inputs are not yet settled.
+// A remote run's are settled as it ends, since no local adapter reads it.
 func (m *Manager) Unclosed(ctx context.Context) ([]Run, error) {
-	return m.store.runs(ctx, `state = ? AND id IN (SELECT run_id FROM interactions WHERE closed = 0)`, Ended)
+	return m.store.runs(ctx, `state = ? AND id IN (SELECT run_id FROM interactions WHERE closed = 0)`+notRemote, Ended)
+}
+
+// closeQueries settle an ended run's inputs.
+var closeQueries = []string{
+	`UPDATE inputs SET state = 'failed', error = 'run_ended' WHERE run_id = ? AND state = 'queued'`,
+	`UPDATE inputs SET state = 'unknown', error = 'run_ended' WHERE run_id = ? AND state = 'sending'`,
+	`UPDATE answers SET state = 'unknown', error = 'run_ended' WHERE run_id = ? AND state = 'sending'`,
+	`UPDATE interactions SET closed = 1 WHERE run_id = ?`,
 }
 
 // CloseInteraction settles an ended run's inputs: what was never written failed,
 // and what was written without an acknowledgment stays unknown.
 func (m *Manager) CloseInteraction(ctx context.Context, runID string) error {
-	for _, q := range []string{
-		`UPDATE inputs SET state = 'failed', error = 'run_ended' WHERE run_id = ? AND state = 'queued'`,
-		`UPDATE inputs SET state = 'unknown', error = 'run_ended' WHERE run_id = ? AND state = 'sending'`,
-		`UPDATE answers SET state = 'unknown', error = 'run_ended' WHERE run_id = ? AND state = 'sending'`,
-		`UPDATE interactions SET closed = 1 WHERE run_id = ?`,
-	} {
+	for _, q := range closeQueries {
 		if _, err := m.store.change(ctx, q, runID); err != nil {
 			return err
 		}

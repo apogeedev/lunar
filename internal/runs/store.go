@@ -36,8 +36,12 @@ const (
 	Exited EndReason = "exited"
 	// Stopped means Lunar ended the run.
 	Stopped EndReason = "stopped"
-	// SpawnFailed means the run ended before a tmux session was recorded for it.
+	// SpawnFailed means the run ended before a tmux session was recorded for it,
+	// or, for a remote run, that its launch certainly did not happen.
 	SpawnFailed EndReason = "spawn_failed"
+	// Orphaned means the user released the card of a remote run that Lunar could
+	// not confirm had ended. Its remote session may still be running.
+	Orphaned EndReason = "orphaned"
 )
 
 var (
@@ -45,12 +49,15 @@ var (
 	// ErrNoDirectory means the run's directory is missing or is not one.
 	ErrNoDirectory = fmt.Errorf("directory is not available: %w", ErrInvalid)
 	// ErrNoRuntime is for a build that finds no executable of the run's runtime.
-	ErrNoRuntime   = errors.New("runtime executable not found")
-	ErrNotFound    = errors.New("run not found")
-	ErrCardBusy    = errors.New("card already has a live run")
-	ErrUncertain   = errors.New("tmux state is unknown")
-	ErrNoTmux      = errors.New("tmux is not installed")
-	ErrConflict    = errors.New("run is not in a state that allows this")
+	ErrNoRuntime = errors.New("runtime executable not found")
+	ErrNotFound  = errors.New("run not found")
+	ErrCardBusy  = errors.New("card already has a live run")
+	ErrUncertain = errors.New("tmux state is unknown")
+	ErrNoTmux    = errors.New("tmux is not installed")
+	ErrConflict  = errors.New("run is not in a state that allows this")
+	// ErrRemote is for a local operation, such as reading a pane, asked of a run
+	// on a remote machine.
+	ErrRemote      = errors.New("run is on a remote machine")
 	errKeyMismatch = fmt.Errorf("request key reused with other selections: %w", ErrConflict)
 )
 
@@ -95,13 +102,20 @@ type Run struct {
 	RuntimeSession string        `json:"-"`
 	Socket         string        `json:"-"`
 	Pane           Pane          `json:"-"`
+	// Remote is set for a run on a remote machine, which has no local
+	// directory, socket or pane: its Cwd is empty.
+	Remote *Remote `json:"remote,omitempty"`
 }
 
 // Live reports whether the run still holds its card.
 func (r Run) Live() bool { return r.State != Ended }
 
-// Attach is the shell command that opens the run's pane in a terminal.
+// Attach is the shell command that opens the run's pane in a terminal. A
+// remote run has none here.
 func (r Run) Attach() string {
+	if r.Remote != nil {
+		return ""
+	}
 	return fmt.Sprintf("tmux -S '%s' attach -t '%s'", strings.ReplaceAll(r.Socket, "'", `'\''`), r.Pane.PaneID)
 }
 
@@ -158,12 +172,13 @@ CREATE TABLE IF NOT EXISTS events(
 	PRIMARY KEY(run_id, seq),
 	UNIQUE(run_id, source_key)
 );
-` + interactionSchema
+` + interactionSchema + ";\n" + remoteSchema
 
 const columns = `id, card_id, cwd, runtime, model, effort, mode, state, end_reason, disconnected,
 	socket, server_pid, server_started, session_id, pane_id, pane_pid, runtime_session, created_at, ended_at,
 	parent_run_id, source_seq, resume_kind, summary_text, summary_model, summary_seq,
-	COALESCE(summary_stage, ''), COALESCE(summary_status, ''), COALESCE(summary_tries, 0), COALESCE(summary_retry_at, 0)`
+	COALESCE(summary_stage, ''), COALESCE(summary_status, ''), COALESCE(summary_tries, 0), COALESCE(summary_retry_at, 0),
+	` + remoteColumn
 
 // store is the run database. It is safe for concurrent use.
 type store struct{ db *sql.DB }
@@ -234,13 +249,13 @@ func scanRun(r row) (Run, error) {
 	var run Run
 	var created, retryAt int64
 	var ended, sourceSeq, summarySeq sql.NullInt64
-	var parent, kind, summary, model sql.NullString
+	var parent, kind, summary, model, remote sql.NullString
 	err := r.Scan(&run.ID, &run.CardID, &run.Cwd, &run.Runtime, &run.Model, &run.Effort, &run.Mode,
 		&run.State, &run.EndReason, &run.Disconnected, &run.Socket,
 		&run.Pane.ServerPID, &run.Pane.ServerStarted, &run.Pane.SessionID, &run.Pane.PaneID, &run.Pane.PanePID,
 		&run.RuntimeSession, &created, &ended,
 		&parent, &sourceSeq, &kind, &summary, &model, &summarySeq,
-		&run.SummaryWork.Stage, &run.SummaryStatus, &run.SummaryWork.Tries, &retryAt)
+		&run.SummaryWork.Stage, &run.SummaryStatus, &run.SummaryWork.Tries, &retryAt, &remote)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, ErrNotFound
 	}
@@ -262,6 +277,11 @@ func scanRun(r row) (Run, error) {
 	}
 	if summary.Valid {
 		run.Summary = &Summary{Text: summary.String, Model: model.String, Seq: summarySeq.Int64}
+	}
+	if remote.Valid {
+		if run.Remote, err = scanRemote(remote.String); err != nil {
+			return Run{}, err
+		}
 	}
 	return run, nil
 }
@@ -296,6 +316,13 @@ func scanRuns(rows *sql.Rows, err error) ([]Run, error) {
 // the run also finds what it was asked. A continuation's lineage is fixed in the
 // same step, and its key is not reused for another parent or kind.
 func (s *store) reserve(ctx context.Context, spec Spec, key, socket string, kickoff *Kickstart, from *Continuation) (run Run, created bool, err error) {
+	return s.reserveAt(ctx, spec, nil, key, socket, kickoff, from)
+}
+
+// reserveAt is reserve for a run here, with where nil, or on a remote target. A
+// request key names one location as well as one spec.
+func (s *store) reserveAt(ctx context.Context, spec Spec, where *RemoteTarget, key, socket string, kickoff *Kickstart,
+	from *Continuation) (run Run, created bool, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Run{}, false, fmt.Errorf("reserve run: %w", err)
@@ -309,7 +336,8 @@ func (s *store) reserve(ctx context.Context, spec Spec, key, socket string, kick
 			if run.Lineage != nil {
 				made = Continuation{run.Lineage.ParentID, run.Lineage.Kind}
 			}
-			if run.Spec != spec || (from == nil) != (run.Lineage == nil) || from != nil && *from != made {
+			if run.Spec != spec || (from == nil) != (run.Lineage == nil) || from != nil && *from != made ||
+				!sameTarget(run.Remote, where) {
 				return Run{}, false, errKeyMismatch
 			}
 			return run, false, nil
@@ -353,6 +381,11 @@ func (s *store) reserve(ctx context.Context, spec Spec, key, socket string, kick
 		run.State, socket, run.CreatedAt.UnixMilli(), parent, kind, sourceSeq)
 	if err != nil {
 		return Run{}, false, fmt.Errorf("reserve run: %w", err)
+	}
+	if where != nil {
+		if run.Remote, err = recordRemote(ctx, tx, run.ID, *where); err != nil {
+			return Run{}, false, err
+		}
 	}
 	if kickoff != nil {
 		if err := kickoff.record(ctx, tx, run.ID); err != nil {
@@ -420,6 +453,17 @@ func (s *store) appendEvent(ctx context.Context, runID, sourceKey, kind string, 
 	if _, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM runs WHERE id = ?`, runID)); err != nil {
 		return Event{}, false, err
 	}
+	if ev, added, err = appendTx(ctx, tx, runID, sourceKey, kind, payload); err != nil {
+		return Event{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Event{}, false, fmt.Errorf("append event: %w", err)
+	}
+	return ev, added, nil
+}
+
+// appendTx is appendEvent within tx, for a run known to exist.
+func appendTx(ctx context.Context, tx *sql.Tx, runID, sourceKey, kind string, payload json.RawMessage) (ev Event, added bool, err error) {
 	ev, err = scanEvent(tx.QueryRowContext(ctx,
 		`SELECT seq, kind, payload, created_at FROM events WHERE run_id = ? AND source_key = ?`, runID, sourceKey))
 	if err == nil {
@@ -433,9 +477,6 @@ func (s *store) appendEvent(ctx context.Context, runID, sourceKey, kind string, 
 		SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4, ?5 FROM events WHERE run_id = ?1 RETURNING seq`,
 		runID, sourceKey, kind, string(payload), ev.CreatedAt.UnixMilli()).Scan(&ev.Seq)
 	if err != nil {
-		return Event{}, false, fmt.Errorf("append event: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
 		return Event{}, false, fmt.Errorf("append event: %w", err)
 	}
 	return ev, true, nil

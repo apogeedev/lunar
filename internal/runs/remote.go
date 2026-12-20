@@ -1,0 +1,415 @@
+package runs
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"path"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/apogeedev/lunar/internal/remote"
+)
+
+// A remote run executes on an SSH machine, under the relay of this data root's
+// installation there. Its card, history and transcript stay here, in the same
+// tables as a local run's, so one live run per card holds across both. What
+// only a remote run has is kept in remote_runs, a table of its own, so a store
+// made before it stays valid as it is, every run in it local.
+//
+// A remote run has no local directory, socket or pane: its Cwd is empty, and
+// tmux reconciliation, process checks, Terminal and End leave it alone. It is
+// reserved here before its launch is sent, under an operation ID that the relay
+// answers for even after a lost reply, and it holds its card until the relay
+// reports it certainly never started or has ended, or the user orphans it. A
+// lost connection only marks it disconnected.
+
+const remoteSchema = `CREATE TABLE IF NOT EXISTS remote_runs(
+	run_id TEXT PRIMARY KEY REFERENCES runs(id),
+	installation TEXT NOT NULL,
+	machine TEXT NOT NULL,
+	target TEXT NOT NULL,
+	target_label TEXT NOT NULL,
+	remote_cwd TEXT NOT NULL,
+	operation TEXT NOT NULL UNIQUE,
+	generation INTEGER NOT NULL,
+	relay_instance TEXT NOT NULL DEFAULT '',
+	sync_cursor TEXT NOT NULL DEFAULT '',
+	synced_seq INTEGER NOT NULL DEFAULT 0
+)`
+
+// remoteColumn reads a run's remote part, NULL for a local run, along with the
+// run's other columns. It is correlated with a query of runs that has no alias.
+const remoteColumn = `(SELECT json_object('installation', installation, 'machine', machine, 'target', target,
+		'label', target_label, 'cwd', remote_cwd, 'operation', operation, 'generation', generation,
+		'relay', relay_instance, 'cursor', sync_cursor, 'syncedSeq', synced_seq)
+	FROM remote_runs WHERE remote_runs.run_id = runs.id)`
+
+// notRemote limits a query of runs to local runs.
+const notRemote = ` AND id NOT IN (SELECT run_id FROM remote_runs)`
+
+// RemoteTarget is where a remote run is launched, as the board named it when
+// the run was reserved. It never changes afterwards, so history still names the
+// target after it is relabeled or removed.
+type RemoteTarget struct {
+	// Installation is the data root's installation, which owns the relay.
+	Installation string `json:"-"`
+	Machine      string `json:"machine"`
+	Target       string `json:"target"`
+	// Label is the target's label at the reservation.
+	Label string `json:"label"`
+	// Cwd is a directory on the remote machine, never one here.
+	Cwd string `json:"cwd"`
+}
+
+// Remote is what Lunar keeps of a remote run.
+type Remote struct {
+	RemoteTarget
+	// Operation is the durable ID of the run's launch, by which a launch whose
+	// reply was lost is correlated with this reservation.
+	Operation string `json:"-"`
+	// Generation is the run's binding to the relay that its events belong to.
+	Generation uint64 `json:"-"`
+	// Relay is the relay instance that first reported the run, empty before.
+	Relay string `json:"-"`
+	// Cursor is the relay's cursor after the last stored event, from which the
+	// events resume, and SyncedSeq that event's seq on the wire.
+	Cursor    string `json:"-"`
+	SyncedSeq uint64 `json:"-"`
+}
+
+// Ref names the run's events on the relay.
+func (r Remote) Ref(runID string) remote.RunRef {
+	return remote.RunRef{Run: runID, Generation: r.Generation}
+}
+
+func scanRemote(raw string) (*Remote, error) {
+	var v struct {
+		Installation, Machine, Target, Label, Cwd, Operation, Relay, Cursor string
+		Generation, SyncedSeq                                               uint64
+	}
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return nil, fmt.Errorf("read remote run: %w", err)
+	}
+	return &Remote{
+		RemoteTarget: RemoteTarget{v.Installation, v.Machine, v.Target, v.Label, v.Cwd},
+		Operation:    v.Operation, Generation: v.Generation, Relay: v.Relay, Cursor: v.Cursor, SyncedSeq: v.SyncedSeq,
+	}, nil
+}
+
+// sameTarget reports whether a run was reserved at where: both remote at the
+// same target and directory, or both local.
+func sameTarget(r *Remote, where *RemoteTarget) bool {
+	if r == nil || where == nil {
+		return r == nil && where == nil
+	}
+	return r.Installation == where.Installation && r.Machine == where.Machine &&
+		r.Target == where.Target && r.Cwd == where.Cwd
+}
+
+func (t RemoteTarget) validate() error {
+	for _, id := range []string{t.Installation, t.Machine, t.Target} {
+		if remote.ValidID(id) != nil {
+			return fmt.Errorf("remote run needs an installation, a machine and a target: %w", ErrInvalid)
+		}
+	}
+	if !utf8.ValidString(t.Label) || !utf8.ValidString(t.Cwd) || strings.ContainsRune(t.Cwd, 0) ||
+		!path.IsAbs(t.Cwd) || path.Clean(t.Cwd) != t.Cwd {
+		return fmt.Errorf("remote run needs a clean absolute remote directory: %w", ErrInvalid)
+	}
+	return nil
+}
+
+// recordRemote stores a reserved run's remote part with a new launch operation.
+func recordRemote(ctx context.Context, tx *sql.Tx, runID string, where RemoteTarget) (*Remote, error) {
+	op, err := NewRunID()
+	if err != nil {
+		return nil, err
+	}
+	r := &Remote{RemoteTarget: where, Operation: "launch-" + op, Generation: 1}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO remote_runs
+		(run_id, installation, machine, target, target_label, remote_cwd, operation, generation)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		runID, r.Installation, r.Machine, r.Target, r.Label, r.Cwd, r.Operation, r.Generation); err != nil {
+		return nil, fmt.Errorf("reserve remote run: %w", err)
+	}
+	return r, nil
+}
+
+// ReserveRemote holds the card for a run at a remote target before its launch
+// is sent, as Start does for a local run, and spawns nothing. spec.Cwd must be
+// empty: the directory is where.Cwd, on the remote machine. A kickoff is stored
+// with the reservation; a continuation of another run is not supported.
+//
+// A retry with the same non-empty requestKey returns the first attempt's run,
+// whatever became of it. A card with a live run, local or remote, returns that
+// run with ErrCardBusy. The caller launches a run returned Reserved under its
+// LaunchIdentity, and repeats that same launch, never a new one, until the relay
+// answers for its operation.
+func (m *Manager) ReserveRemote(ctx context.Context, spec Spec, where RemoteTarget, requestKey string, kickoff *Kickstart) (Run, error) {
+	if spec.CardID == "" || spec.Runtime == "" || spec.Cwd != "" {
+		return Run{}, fmt.Errorf("remote run needs a card, a runtime and no local directory: %w", ErrInvalid)
+	}
+	if err := where.validate(); err != nil {
+		return Run{}, err
+	}
+	if kickoff != nil && kickoff.Opening != nil {
+		return Run{}, fmt.Errorf("a remote run cannot continue another: %w", ErrInvalid)
+	}
+	ctx = context.WithoutCancel(ctx)
+	var run Run
+	err := m.exclusive(func() error {
+		// Finalize a dead local run of this card, so that it does not block.
+		if err := m.reconcile(ctx, spec.CardID); err != nil {
+			return err
+		}
+		var err error
+		run, _, err = m.store.reserveAt(ctx, spec, &where, requestKey, "", kickoff, nil)
+		return err
+	})
+	return run, err
+}
+
+// LaunchIdentity is what the relay is asked to launch a remote run under.
+func (r Run) LaunchIdentity() (remote.LaunchIdentity, error) {
+	if r.Remote == nil {
+		return remote.LaunchIdentity{}, fmt.Errorf("run %s is local: %w", r.ID, ErrInvalid)
+	}
+	id := remote.LaunchIdentity{
+		Identity:  remote.Identity{Installation: r.Remote.Installation, Machine: r.Remote.Machine},
+		RunRef:    r.Remote.Ref(r.ID),
+		Operation: r.Remote.Operation,
+	}
+	return id, id.Validate()
+}
+
+// LaunchArgs are what the relay is asked to start a remote run with.
+func (r Run) LaunchArgs() remote.LaunchArgs {
+	var cwd string
+	if r.Remote != nil {
+		cwd = r.Remote.Cwd
+	}
+	return remote.LaunchArgs{Cwd: cwd, Runtime: r.Runtime, Model: r.Model, Effort: r.Effort, Mode: r.Mode}
+}
+
+// RemoteByOperation returns the remote run launched under operation.
+func (m *Manager) RemoteByOperation(ctx context.Context, operation string) (Run, error) {
+	return scanRun(m.store.db.QueryRowContext(ctx, `SELECT `+columns+` FROM runs
+		WHERE id = (SELECT run_id FROM remote_runs WHERE operation = ?)`, operation))
+}
+
+// RemoteLive returns the remote runs that hold their cards, oldest first, with
+// those of one installation and machine together: what a connection to that
+// machine has to account for.
+func (m *Manager) RemoteLive(ctx context.Context) ([]Run, error) {
+	return m.store.runs(ctx, `state <> ? AND id IN (SELECT run_id FROM remote_runs)`, Ended)
+}
+
+// remoteTx runs fn on a remote run within one transaction.
+func (m *Manager) remoteTx(ctx context.Context, runID string, fn func(tx *sql.Tx, run Run) error) (Run, error) {
+	tx, err := m.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Run{}, fmt.Errorf("update remote run: %w", err)
+	}
+	defer tx.Rollback()
+	run, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM runs WHERE id = ?`, runID))
+	if err != nil {
+		return Run{}, err
+	}
+	if run.Remote == nil {
+		return Run{}, fmt.Errorf("run %s is local: %w", runID, ErrInvalid)
+	}
+	if err := fn(tx, run); err != nil {
+		return Run{}, err
+	}
+	if run, err = scanRun(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM runs WHERE id = ?`, runID)); err != nil {
+		return Run{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Run{}, fmt.Errorf("update remote run: %w", err)
+	}
+	return run, nil
+}
+
+// finishTx ends a run and settles its inputs as CloseInteraction does. A run
+// that has already ended is left as it is.
+func finishTx(ctx context.Context, tx *sql.Tx, runID string, reason EndReason) error {
+	res, err := tx.ExecContext(ctx, `UPDATE runs SET state = ?, end_reason = ?, disconnected = 0, ended_at = ?,
+		summary_tries = NULL, summary_retry_at = NULL
+		WHERE id = ? AND state <> ?`, Ended, reason, time.Now().UnixMilli(), runID, Ended)
+	if err != nil {
+		return fmt.Errorf("end run: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	for _, q := range closeQueries {
+		if _, err := tx.ExecContext(ctx, q, runID); err != nil {
+			return fmt.Errorf("end run: %w", err)
+		}
+	}
+	return nil
+}
+
+// ObserveRemote records what the relay instance reports of a remote run, in a
+// launch's reply, an operation.status answer or relay.status. A pending launch
+// reply is reported as starting. The report must name the run's own generation
+// and launch operation. It reconnects the run and can move it forward only:
+// an ended run, orphaned ones included, stays as it is.
+func (m *Manager) ObserveRemote(ctx context.Context, runID, instance string, st remote.RunStatus) (Run, error) {
+	if remote.ValidID(instance) != nil {
+		return Run{}, fmt.Errorf("relay instance: %w", ErrInvalid)
+	}
+	var to State
+	switch st.State {
+	case remote.RunStarting:
+		to = Starting
+	case remote.RunReady:
+		to = Ready
+	case remote.RunEnded:
+		to = Ended
+	default:
+		return Run{}, fmt.Errorf("unknown remote run state %q: %w", st.State, ErrInvalid)
+	}
+	return m.remoteTx(ctx, runID, func(tx *sql.Tx, run Run) error {
+		if st.Run != run.Remote.Ref(run.ID) || st.Operation != run.Remote.Operation {
+			return fmt.Errorf("status of another launch: %w", ErrConflict)
+		}
+		if !run.Live() {
+			return nil
+		}
+		// The first relay instance to report the run is the one that launched it.
+		if _, err := tx.ExecContext(ctx, `UPDATE remote_runs SET relay_instance = ? WHERE run_id = ? AND relay_instance = ''`,
+			instance, runID); err != nil {
+			return fmt.Errorf("bind remote run: %w", err)
+		}
+		if st.RuntimeSession != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE runs SET runtime_session = ? WHERE id = ? AND runtime_session = ''`,
+				st.RuntimeSession, runID); err != nil {
+				return fmt.Errorf("bind remote run: %w", err)
+			}
+		}
+		if to == Ended {
+			reason := EndReason(st.EndReason)
+			if reason != Stopped && reason != SpawnFailed {
+				reason = Exited
+			}
+			return finishTx(ctx, tx, runID, reason)
+		}
+		// Ready never goes back to starting.
+		if _, err := tx.ExecContext(ctx, `UPDATE runs SET disconnected = 0,
+			state = CASE WHEN state = ? THEN state ELSE ? END WHERE id = ?`, Ready, to, runID); err != nil {
+			return fmt.Errorf("bind remote run: %w", err)
+		}
+		return nil
+	})
+}
+
+// FailRemoteLaunch ends a remote run whose launch certainly did not happen: the
+// relay answered its operation with a not_applied or failed outcome, or does
+// not know it at all. An unknown outcome is not a failure, and must not be
+// reported here. A run the relay has already reported is ErrConflict; an ended
+// one is returned as it is.
+func (m *Manager) FailRemoteLaunch(ctx context.Context, runID, why string) (Run, error) {
+	return m.remoteTx(ctx, runID, func(tx *sql.Tx, run Run) error {
+		switch {
+		case !run.Live():
+			return nil
+		case run.State != Reserved || run.Remote.Relay != "":
+			return fmt.Errorf("the remote run has started: %w", ErrConflict)
+		}
+		if err := finishTx(ctx, tx, runID, SpawnFailed); err != nil {
+			return err
+		}
+		text := "Lunar could not start the runtime on " + run.Remote.Label + "."
+		if why != "" {
+			text += " " + why
+		}
+		payload, err := json.Marshal(map[string]string{"text": text})
+		if err != nil {
+			return err
+		}
+		_, _, err = appendTx(ctx, tx, runID, "lunar:not-started", "notice", payload)
+		return err
+	})
+}
+
+// RemoteDisconnected records that a live remote run cannot be reached. It never
+// ends the run: only the relay can say that it has.
+func (m *Manager) RemoteDisconnected(ctx context.Context, runID string) (Run, error) {
+	return m.remoteTx(ctx, runID, func(tx *sql.Tx, run Run) error {
+		_, err := tx.ExecContext(ctx, `UPDATE runs SET disconnected = 1 WHERE id = ? AND state <> ?`, runID, Ended)
+		return err
+	})
+}
+
+// OrphanRemote ends a live remote run at the user's explicit word, freeing its
+// card, although its remote session may still be running. Its history and
+// identity stay, so that the session can still be named and stopped. Orphaning
+// an ended run changes nothing.
+func (m *Manager) OrphanRemote(ctx context.Context, runID string) (Run, error) {
+	return m.remoteTx(ctx, runID, func(tx *sql.Tx, run Run) error {
+		return finishTx(ctx, tx, runID, Orphaned)
+	})
+}
+
+// IngestRemote stores a batch of a remote run's events and the relay's cursor
+// after it, all in one transaction or not at all, and returns the Ack to send
+// once it has. The batch must continue the stored events: a repeat, whole or in
+// part, adds only what is new, never moves the cursor back and is acknowledged
+// again; a gap is ErrConflict. Events of an ended run are stored too, since its
+// transcript may end after it does.
+func (m *Manager) IngestRemote(ctx context.Context, b remote.Batch) (remote.Ack, error) {
+	if len(b.Events) == 0 || b.Cursor == "" || !utf8.ValidString(b.Cursor) {
+		return remote.Ack{}, fmt.Errorf("event batch needs events and a cursor: %w", ErrInvalid)
+	}
+	first := b.Events[0].Seq
+	for i, ev := range b.Events {
+		var obj map[string]json.RawMessage
+		if ev.Seq != first+uint64(i) || ev.Seq == 0 || ev.SourceKey == "" || ev.Kind == "" ||
+			json.Unmarshal(ev.Payload, &obj) != nil || obj == nil {
+			return remote.Ack{}, fmt.Errorf("event batch needs consecutive events with a source key, a kind and an object: %w", ErrInvalid)
+		}
+	}
+	last := b.Events[len(b.Events)-1].Seq
+	_, err := m.remoteTx(ctx, b.Run.Run, func(tx *sql.Tx, run Run) error {
+		r := run.Remote
+		if b.Run != r.Ref(run.ID) {
+			return fmt.Errorf("events of another generation: %w", ErrConflict)
+		}
+		if first > r.SyncedSeq+1 {
+			return fmt.Errorf("events %d to %d are missing: %w", r.SyncedSeq+1, first-1, ErrConflict)
+		}
+		if last <= r.SyncedSeq {
+			return nil
+		}
+		for _, ev := range b.Events[r.SyncedSeq+1-first:] {
+			if _, _, err := appendTx(ctx, tx, run.ID, ev.SourceKey, ev.Kind, ev.Payload); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE remote_runs SET sync_cursor = ?, synced_seq = ? WHERE run_id = ?`,
+			b.Cursor, last, run.ID)
+		if err != nil {
+			return fmt.Errorf("store events: %w", err)
+		}
+		if ingestHook != nil {
+			return ingestHook()
+		}
+		return nil
+	})
+	if err != nil {
+		return remote.Ack{}, err
+	}
+	return remote.Ack{Run: b.Run, Seq: last, Cursor: b.Cursor}, nil
+}
+
+// ingestHook, if set by a test, runs just before a batch would be committed.
+var ingestHook func() error
+
+// errRemoteRun is the error of a local operation asked of a remote run.
+func errRemoteRun(id string) error {
+	return fmt.Errorf("run %s: %w", id, ErrRemote)
+}

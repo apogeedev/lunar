@@ -12,7 +12,8 @@ import (
 // registerFiles opens the local files that Markdown links to, for the app page
 // only. The page names the link's target and the run it is from, if any, never a
 // folder: the run's own and the registered ones are allowed, and a relative target
-// starts from the run's own.
+// starts from the run's own. A remote run's links name files on its machine, so
+// none of them is opened here, not even one under a registered folder.
 func registerFiles(mux *http.ServeMux, app appSession, store *board.Store, agents *runs.Manager, opener *fileopen.Opener) {
 	mux.HandleFunc("POST /api/files/open", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -29,6 +30,10 @@ func registerFiles(mux *http.ServeMux, app appSession, store *board.Store, agent
 			run, err := agents.Run(r.Context(), in.Run)
 			if err != nil {
 				writeError(w, err)
+				return
+			}
+			if run.Remote != nil {
+				writeError(w, runs.ErrRemote)
 				return
 			}
 			base = run.Cwd

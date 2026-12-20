@@ -13,6 +13,7 @@ import (
 	"github.com/apogeedev/bdd"
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/profile"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // refused checks that staging fails with want, leaves no staging beside the
@@ -783,4 +784,70 @@ func unchangedButShm(t *testing.T, root string) func() {
 			t.Errorf("the source changed:\nbefore %q\nafter  %q", before, after)
 		}
 	}
+}
+
+// A run store from before remote runs has no remote_runs table; its copy gains
+// one, with every run in it local.
+func TestRunStoreWithoutRemoteRunsIsAccepted(t *testing.T) {
+	source := fixture{}.build(t)
+	db, err := rawDB(filepath.Join(source, "runs", "db.sqlite"))
+	must(t, err)
+	_, err = db.Exec(`DROP TABLE remote_runs`)
+	must(t, err)
+	must(t, db.Close())
+	staged, dest := stage(t, source)
+	must(t, staged.Publish())
+	got := content(t, filepath.Join(dest, "runs", "db.sqlite"))
+	if len(got["runs"]) != 2 || len(got["remote_runs"]) != 0 {
+		t.Errorf("copy holds %d runs, %d remote", len(got["runs"]), len(got["remote_runs"]))
+	}
+	if _, ok := got["remote_runs"]; !ok {
+		t.Error("the copy was not brought up to date")
+	}
+}
+
+// A remote run that holds its card, connected or not, stops an export as a
+// local one does; once it has ended, orphaned included, its history goes along.
+func TestRemoteRuns(t *testing.T) {
+	where := runs.RemoteTarget{Installation: "i1", Machine: "m1", Target: "t1", Label: "lab", Cwd: "/srv/work"}
+	reserve := func(t *testing.T) (string, *runs.Manager, runs.Run) {
+		source := fixture{}.build(t)
+		m, err := runs.Open(t.Context(), source, runs.Options{})
+		must(t, err)
+		t.Cleanup(func() { m.Close() })
+		run, err := m.ReserveRemote(t.Context(), runs.Spec{CardID: "remote-card", Runtime: "claude"}, where, "", nil)
+		must(t, err)
+		return source, m, run
+	}
+	t.Run("reserved", func(t *testing.T) {
+		source, m, _ := reserve(t)
+		must(t, m.Close())
+		refused(t, source, ErrLiveRuns)
+	})
+	t.Run("disconnected", func(t *testing.T) {
+		source, m, run := reserve(t)
+		_, err := m.RemoteDisconnected(t.Context(), run.ID)
+		must(t, err)
+		must(t, m.Close())
+		refused(t, source, ErrLiveRuns)
+	})
+	t.Run("orphaned", func(t *testing.T) {
+		source, m, run := reserve(t)
+		_, err := m.OrphanRemote(t.Context(), run.ID)
+		must(t, err)
+		must(t, m.Close())
+		staged, dest := stage(t, source)
+		if sum := staged.Summary(); sum.Runs != 3 {
+			t.Errorf("summary is %+v", sum)
+		}
+		must(t, staged.Publish())
+		copied, err := runs.Open(t.Context(), dest, runs.Options{})
+		must(t, err)
+		defer copied.Close()
+		got, err := copied.Run(t.Context(), run.ID)
+		must(t, err)
+		if got.Remote == nil || got.Remote.RemoteTarget != where || got.EndReason != runs.Orphaned {
+			t.Errorf("copied %+v", got)
+		}
+	})
 }
