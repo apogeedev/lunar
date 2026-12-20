@@ -61,3 +61,28 @@ func TestSettingsAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestSSHAliasesAPI(t *testing.T) {
+	handler, _ := testHandler(t)
+	get := func() (int, string) {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/ssh/aliases", nil))
+		return rec.Code, rec.Body.String()
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if code, body := get(); code != http.StatusOK || strings.TrimSpace(body) != `{"aliases":[]}` {
+		t.Errorf("no config: %d %s", code, body)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	config := "Host lab *.lan\n  HostName 192.0.2.10\n  IdentityFile ~/.ssh/lab_key\nHost build\n"
+	if err := os.WriteFile(filepath.Join(home, ".ssh", "config"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, body := get()
+	if code != http.StatusOK || strings.TrimSpace(body) != `{"aliases":["lab","build"]}` {
+		t.Errorf("config: %d %s", code, body)
+	}
+}

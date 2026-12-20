@@ -9,6 +9,7 @@ import (
 
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/folderpick"
+	"github.com/apogeedev/lunar/internal/sshtarget"
 )
 
 // registerSettings serves the registered folders and the global permission
@@ -54,6 +55,12 @@ func registerSettings(mux *http.ServeMux, store *board.Store, picker folderPicke
 			return
 		}
 		writeJSON(w, http.StatusOK, folder)
+	})
+	// Suggestions for an SSH destination: only the literal Host aliases of
+	// this server user's OpenSSH configuration, read locally on each request.
+	// Nothing else from the configuration is sent, and nothing is run.
+	mux.HandleFunc("GET /api/ssh/aliases", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string][]string{"aliases": sshtarget.UserAliases()})
 	})
 	mux.HandleFunc("DELETE /api/folders/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
