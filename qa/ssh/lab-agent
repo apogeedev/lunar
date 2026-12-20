@@ -1,0 +1,27 @@
+#!/bin/sh
+# A deterministic stand-in agent for tmux: no model, no network. It prints a
+# banner, then answers each input line with numbered output lines.
+#   lab-agent [--lines N] [--delay SECONDS] [--name NAME]
+lines=3 delay=0.2 name=lab-agent
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --lines) lines=$2; shift 2 ;;
+  --delay) delay=$2; shift 2 ;;
+  --name) name=$2; shift 2 ;;
+  --version) echo "lab-agent 1"; exit 0 ;;
+  *) echo "lab-agent: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+echo "$name ready pid=$$ cwd=$(pwd)"
+turn=0
+while IFS= read -r input; do
+  turn=$((turn + 1))
+  i=1
+  while [ "$i" -le "$lines" ]; do
+    echo "$name turn=$turn line=$i of $lines: $input"
+    sleep "$delay"
+    i=$((i + 1))
+  done
+  echo "$name turn=$turn done"
+done
+echo "$name exit"

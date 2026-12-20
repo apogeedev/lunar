@@ -1,0 +1,22 @@
+# Lab sshd: one unprivileged user, public-key login only, nothing forwarded
+# except what a single SSH connection carries itself.
+Port 22
+HostKey /etc/ssh/ssh_host_ed25519_key
+AuthorizedKeysFile .ssh/authorized_keys
+AllowUsers lunar
+PermitRootLogin no
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+AllowAgentForwarding no
+AllowTcpForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitUserEnvironment no
+PrintMotd no
+PrintLastLog no
+ClientAliveInterval 15
+ClientAliveCountMax 4
+MaxStartups 30:50:100
+Subsystem sftp internal-sftp

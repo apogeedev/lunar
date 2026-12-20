@@ -1,4 +1,4 @@
-.PHONY: build relay app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac
+.PHONY: build relay app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac ssh-lab
 
 build:
 	tools/build.sh
@@ -60,6 +60,13 @@ integration: build
 # brings its windows to the front. On macOS only. See qa/desktop/README.md.
 qa-mac:
 	node qa/desktop/all.mjs --failures
+
+# Disposable Debian and Ubuntu SSH hosts on 127.0.0.1 (Docker), checked end to
+# end and removed, also on failure and interrupt. Not part of smoke. For the
+# other architecture: make ssh-lab SSH_LAB_ARGS="--platform linux/amd64".
+# See qa/ssh/README.md.
+ssh-lab:
+	qa/ssh/selftest.sh $(SSH_LAB_ARGS)
 
 # Browser smoke tests of the packaged binary with temporary data roots. `smoke`
 # is the routine run, under two minutes; SMOKE_EXTRA=<name>,<name> adds scripts

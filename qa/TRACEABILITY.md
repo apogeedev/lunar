@@ -9,6 +9,7 @@ tests contacts a provider or uses quota.
 | `make webtest` | `qa/settings/*.test.mjs` |
 | `make smoke-full` | the packaged app in a browser: `smoke`, `refresh`, `settings`, `folders`, `conversation`, `composer`, `decisions`, `launcher`, `history`, `resume`, `resume-actions` (`.mjs`) |
 | `make integration` | the installed CLIs: `TestE2E…`, `TestIntegration…`, `real.mjs`, and `runtimes.mjs`, which drives them through the packaged app |
+| `make ssh-lab` | the disposable SSH hosts of [ssh/README.md](ssh/README.md) for SSH-target checks; outside this milestone and outside smoke |
 
 The routine `make smoke` runs only part of these browser checks: `smoke`,
 `folders` and `resume` in full, and the opening journeys of `launcher` (through
