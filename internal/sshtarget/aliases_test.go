@@ -438,17 +438,91 @@ func TestAliasesIncludeBracketNegation(t *testing.T) {
 		".ssh/other/b":     "Host plain\n",
 	})
 	expect(t, home, "from-y", "bracket", "plain")
+}
 
-	for in, want := range map[string]string{
-		"conf/[!x]*.conf": "conf/[^x]*.conf",
-		`a\[!x]`:          `a\[!x]`,
-		"[a!]":            "[a!]",
-		"[]a]":            `[\]a]`,
-		"[!]a]":           `[^\]a]`,
-		"plain":           "plain",
+// Bracket forms filepath.Match gets wrong: a literal "-" first or last, POSIX
+// classes, and "^", which OpenSSH's glob(3) treats as a member, not a
+// negation, on both macOS and Linux. Each file has its own alias.
+func TestAliasesIncludeBracketClasses(t *testing.T) {
+	home := tree(t, map[string]string{
+		".ssh/conf/-.conf": "Host dash\n",
+		".ssh/conf/1.conf": "Host one\n",
+		".ssh/conf/^.conf": "Host caret\n",
+		".ssh/conf/x.conf": "Host ex\n",
+		".ssh/conf/y.conf": "Host why\n",
+	})
+	for _, tc := range []struct {
+		include string
+		want    []string
+	}{
+		{"[-x].conf", []string{"dash", "ex"}},
+		{"[x-].conf", []string{"dash", "ex"}},
+		{"[!x-].conf", []string{"one", "caret", "why"}},
+		{"[!-x].conf", []string{"one", "caret", "why"}},
+		{"[[:alpha:]].conf", []string{"ex", "why"}},
+		{"[![:alpha:]].conf", []string{"dash", "one", "caret"}},
+		{"[[:digit:]-].conf", []string{"dash", "one"}},
+		{"[^y].conf", []string{"caret", "why"}},
+		{"[!^].conf", []string{"dash", "one", "ex", "why"}},
+		{"[[:foo:]].conf", []string{}},
+		{"[[:foo:]-].conf", []string{}},
 	} {
-		if got := globToMatch(in); got != want {
-			t.Errorf("globToMatch(%q) = %q, want %q", in, got, want)
+		if err := os.WriteFile(filepath.Join(home, ".ssh/config"), []byte("Include conf/"+tc.include+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := Aliases(home); !slices.Equal(got, tc.want) {
+			t.Errorf("Include conf/%s: got %q, want %q", tc.include, got, tc.want)
+		}
+	}
+}
+
+// The expected names are what ssh -G reported reading for each Include on
+// OpenSSH 10.5p1 (macOS) and 9.2p1/9.6p1 (Debian, Ubuntu) over a directory
+// holding exactly these files.
+func TestMatchGlobAgreesWithOpenSSH(t *testing.T) {
+	names := []string{"!", "-", "[ab", `\`, "]", "^", "a", "ab", "b", "x", "x]", "y", "z", "\u00e9"}
+	for _, tc := range []struct {
+		pattern string
+		want    []string
+	}{
+		{"[[:alpha:]]", []string{"a", "b", "x", "y", "z"}},
+		{"[^y]", []string{"^", "y"}},
+		{"[-x]", []string{"-", "x"}},
+		{"[x-]", []string{"-", "x"}},
+		{"[!x-]", []string{"!", `\`, "]", "^", "a", "b", "y", "z"}},
+		{"[ab", []string{"[ab"}},
+		{"[[.x.]]", []string{"x]"}},
+		{"[[=x=]]", []string{"x]"}},
+		{"[[:foo:]]", nil},
+		{"[[:foo:]]]", nil},
+		{"[[:alpha:]", nil},
+		{"[z-a]", nil},
+		{`[\]]`, []string{"]"}},
+		{`[a\-z]`, []string{"-", "a", "z"}},
+		{"[[:alpha:][:digit:]]", []string{"a", "b", "x", "y", "z"}},
+		{"[!]]", []string{"!", "-", `\`, "^", "a", "b", "x", "y", "z"}},
+		{"[]x]", []string{"]", "x"}},
+		{"[[:alpha:]-]", []string{"-", "a", "b", "x", "y", "z"}},
+		{"[a-]", []string{"-", "a"}},
+		{"[!a-y]", []string{"!", "-", `\`, "]", "^", "z"}},
+		{"?", []string{"!", "-", `\`, "]", "^", "a", "b", "x", "y", "z"}},
+		{"??", []string{"ab", "x]", "\u00e9"}},
+		{"[!", nil},
+		{"[]", nil},
+		{"[[]", nil},
+		{`\[ab`, []string{"[ab"}},
+		{"*b", []string{"[ab", "ab", "b"}},
+	} {
+		var got []string
+		if toks, ok := compileGlob(tc.pattern); ok {
+			for _, n := range names {
+				if matchGlob(toks, n) {
+					got = append(got, n)
+				}
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %q, want %q", tc.pattern, got, tc.want)
 		}
 	}
 }

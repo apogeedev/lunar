@@ -248,12 +248,14 @@ func joinRaw(dir, name string) string {
 // glob is filepath.Glob within the reader's budgets: it stops once the
 // pattern has maxGlobMatches matches, or once all Include expansion has looked
 // at maxGlobEntries directory entries and paths, instead of listing whatever
-// tree it is pointed at. Like glob(3), a wildcard does not match a leading
-// dot, and "[!...]" negates a bracket expression. Results are in sorted order.
+// tree it is pointed at. Components match as in OpenSSH's glob(3) (see
+// globmatch.go), and a wildcard does not match a leading dot. A pattern with
+// an unknown character class matches nothing. Results are in sorted order.
 func (r *reader) glob(pattern string) []string {
-	pattern = globToMatch(pattern)
-	if _, err := filepath.Match(pattern, ""); err != nil {
-		return nil
+	for _, part := range strings.Split(pattern, string(filepath.Separator)) {
+		if _, ok := compileGlob(part); !ok {
+			return nil
+		}
 	}
 	var out []string
 	r.globInto(pattern, &out)
@@ -300,6 +302,10 @@ func (r *reader) globDir(dir, pattern string, out *[]string) {
 		}
 		return
 	}
+	toks, ok := compileGlob(pattern)
+	if !ok {
+		return
+	}
 	left := r.lim.globEntries - r.globEntries
 	if left <= 0 {
 		return
@@ -330,10 +336,10 @@ func (r *reader) globDir(dir, pattern string, out *[]string) {
 		if len(*out) >= r.lim.globMatches {
 			return
 		}
-		if strings.HasPrefix(name, ".") && !strings.HasPrefix(pattern, ".") {
+		if strings.HasPrefix(name, ".") && !startsWithDot(toks) {
 			continue
 		}
-		if ok, _ := filepath.Match(pattern, name); ok {
+		if matchGlob(toks, name) {
 			*out = append(*out, joinRaw(dir, name))
 		}
 	}
@@ -360,40 +366,6 @@ func cleanGlobPath(path string) string {
 	default:
 		return path[:len(path)-1]
 	}
-}
-
-// globToMatch rewrites the glob(3) negated bracket expression "[!...]" as
-// the "[^...]" filepath.Match understands. Escaped characters are kept as
-// they are, and a "!" anywhere else in a bracket expression stays literal.
-func globToMatch(pattern string) string {
-	var b strings.Builder
-	inClass := false
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		switch {
-		case c == '\\' && i+1 < len(pattern):
-			b.WriteByte(c)
-			i++
-			c = pattern[i]
-		case !inClass && c == '[':
-			inClass = true
-			b.WriteByte(c)
-			if i+1 < len(pattern) && pattern[i+1] == '!' {
-				b.WriteByte('^')
-				i++
-			}
-			// A "]" right after the opening bracket is a member, as in glob(3).
-			if i+1 < len(pattern) && pattern[i+1] == ']' {
-				b.WriteString(`\]`)
-				i++
-			}
-			continue
-		case inClass && c == ']':
-			inClass = false
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
 }
 
 func hasMeta(s string) bool { return strings.ContainsAny(s, `*?[\`) }
