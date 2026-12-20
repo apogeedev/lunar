@@ -153,33 +153,16 @@ func CanonicalDestination(dest string) (string, error) {
 	}
 	host := rest
 	if uri {
-		var port string
+		// OpenSSH takes no IPv6 address in the URI form, bracketed or not;
+		// such an address is given in the plain form instead.
 		if strings.HasPrefix(rest, "[") {
-			end := strings.IndexByte(rest, ']')
-			if end < 0 {
-				return fail("has an unsupported host")
-			}
-			host, port = rest[1:end], rest[end+1:]
-			if port != "" && !strings.HasPrefix(port, ":") {
-				return fail("has an unsupported host")
-			}
-			port = strings.TrimPrefix(port, ":")
-			if _, err := netip.ParseAddr(host); err != nil || !strings.Contains(host, ":") {
-				return fail("has an unsupported host")
-			}
-		} else if h, p, ok := strings.Cut(rest, ":"); ok {
-			host, port = h, p
-			if port == "" {
-				return fail("has an unsupported port")
-			}
+			return fail("has an unsupported host")
 		}
-		if port != "" {
+		if h, port, ok := strings.Cut(rest, ":"); ok {
+			host = h
 			if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 || strings.HasPrefix(port, "+") {
 				return fail("has an unsupported port")
 			}
-		}
-		if strings.Contains(host, ":") {
-			return trimmed, nil
 		}
 	}
 	if !validSSHHost(host) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -213,7 +214,7 @@ func TestRemoteDestinationRefusesCredentials(t *testing.T) {
 	}
 
 	// The supported forms still register.
-	for _, dest := range []string{"lab", "dev@lab.example", "ssh://lab.example", "ssh://dev@lab.example:2222", "ssh://dev@[2001:db8::1]:22", "dev@2001:db8::1", "dev_1@10.0.0.2", "lab-01.internal"} {
+	for _, dest := range []string{"lab", "dev@lab.example", "ssh://lab.example", "ssh://dev@lab.example:2222", "ssh://dev@lab.example/", "dev@2001:db8::1", "2001:db8::2", "dev_1@10.0.0.2", "lab-01.internal"} {
 		got, err := s.AddRemoteTarget(ctx, dest, "/srv")
 		if err != nil {
 			t.Errorf("%q: %v", dest, err)
@@ -224,10 +225,61 @@ func TestRemoteDestinationRefusesCredentials(t *testing.T) {
 			t.Errorf("%q launches as %+v, %v", dest, launch, err)
 		}
 	}
-	// Other forms ssh does not take as one destination are refused too.
-	for _, dest := range []string{"lab:22", "ssh://lab:", "ssh://lab:0", "ssh://lab:70000", "ssh://lab/path", "ssh://lab?x=1", "http://lab", "@lab", "dev@", "ssh://[lab]:22", "dev@-lab", "dev%@lab"} {
+}
+
+// unsupportedDestinations are forms ssh does not take as one destination. An
+// IPv6 address is taken only in the plain form: OpenSSH refuses one in an
+// ssh:// URI, bracketed or not.
+var unsupportedDestinations = []string{
+	"lab:22", "ssh://lab:", "ssh://lab:0", "ssh://lab:70000", "ssh://lab/path", "ssh://lab?x=1", "http://lab", "@lab", "dev@", "ssh://[lab]:22", "dev@-lab", "dev%@lab",
+	"ssh://dev@[2001:db8::1]:22", "ssh://[2001:db8::1]", "ssh://[2001:db8::1]:", "ssh://dev@[2001:db8::1]", "ssh://[2001:db8::1]/",
+	"ssh://dev@2001:db8::1", "ssh://2001:db8::1", "ssh://[2001:db8::1",
+}
+
+// An unsupported destination is refused before anything is written, so no
+// target is stored that ssh would not launch.
+func TestRemoteDestinationRefusesUnsupportedForms(t *testing.T) {
+	ctx := t.Context()
+	s := openStore(t, t.TempDir())
+	for _, dest := range unsupportedDestinations {
 		if _, err := s.AddRemoteTarget(ctx, dest, "/srv"); !errors.Is(err, ErrInvalid) {
 			t.Errorf("destination %q: %v", dest, err)
+		}
+	}
+	var rows int
+	if err := s.catalog.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM remote_machines) + (SELECT count(*) FROM remote_targets)`).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("refused input left %d rows, %v", rows, err)
+	}
+	// Plain IPv6 and host name URIs still register and launch unchanged.
+	for _, dest := range []string{"dev@2001:db8::1", "2001:db8::1", "ssh://dev@lab.example:22", "ssh://lab.example"} {
+		got, err := s.AddRemoteTarget(ctx, dest, "/srv")
+		if err != nil {
+			t.Errorf("%q: %v", dest, err)
+			continue
+		}
+		if launch, err := s.PrepareRemoteLaunch(ctx, got.ID); err != nil || launch.Destination != dest {
+			t.Errorf("%q launches as %+v, %v", dest, launch, err)
+		}
+	}
+}
+
+// Where an OpenSSH client is installed, its own parser agrees with
+// CanonicalDestination. ssh -G only prints the configuration it would use, and
+// -F /dev/null keeps the user's configuration out: nothing connects.
+func TestRemoteDestinationsAgreeWithOpenSSH(t *testing.T) {
+	ssh, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("no ssh client")
+	}
+	accepted := []string{"lab", "dev@lab.example", "ssh://lab.example", "ssh://dev@lab.example:2222", "ssh://dev@lab.example/", "dev@2001:db8::1", "2001:db8::2", "dev_1@10.0.0.2"}
+	for _, dest := range append(accepted, unsupportedDestinations...) {
+		_, ourErr := CanonicalDestination(dest)
+		cmd := exec.CommandContext(t.Context(), ssh, "-G", "-F", "/dev/null", "--", dest)
+		cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+		sshErr := cmd.Run()
+		// ssh may accept more than Lunar stores, never less.
+		if ourErr == nil && sshErr != nil {
+			t.Errorf("%q is stored, but ssh refuses it: %v", dest, sshErr)
 		}
 	}
 }
