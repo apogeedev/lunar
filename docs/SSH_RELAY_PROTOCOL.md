@@ -1,0 +1,177 @@
+# SSH relay protocol
+
+Lunar runs agents on a Linux machine through a relay: a supervisor process on
+that machine, one per profile installation and SSH machine record, shared by
+every folder of the profile on that machine. The board and the synced history
+stay on the user's computer. The local controller and the relay talk over a
+byte stream, typically an SSH session's stdin and stdout, using the protocol in
+`internal/remote`. This page describes that protocol; the package's comments are
+the reference for each field.
+
+The package is shared by both ends. It imports only the Go standard library, and
+nothing in it knows about the desktop app, SSH or a particular runtime.
+
+## Framing
+
+Each direction of the stream begins with the preface `lunar-relay-frames/1\n`,
+then carries frames: a 4-byte big-endian body length, then that many bytes of
+JSON, one message per frame.
+
+- Anything before the preface, such as a login banner or a shell warning, is
+  malformed input and ends the connection.
+- A preface naming another framing version is reported as an unsupported
+  version, not as malformed input.
+- A frame of length 0, or over the negotiated limit, ends the connection. An
+  oversize frame is refused from its header, before its body is read.
+- The handshake frames are limited to 16 KiB. After it, both sides use the lower
+  of the two advertised `maxFrame` limits (1 MiB by default, at most 16 MiB).
+
+Every message has the shape `{"type": ..., "id": ..., "body": {...}}`. `id`
+names a call on this connection and appears only on `call`, `reply`, `error`
+and `cancel`.
+
+## Lifecycle
+
+1. **Handshake.** The controller sends `hello` with the versions it speaks, the
+   identity of the relay it means to reach, its capabilities and its limits. The
+   relay answers `welcome` with the chosen version (the highest both speak), its
+   own identity, its process instance ID, capabilities and limits, or `reject`
+   and closes. The controller checks the `welcome` identity as well, so a relay
+   that answers for another profile is refused even if it did not check.
+2. **Calls.** Either side may call the other; the relay serves the operations
+   below, and the controller normally serves none. Each call is answered exactly
+   once, by `reply` or `error`, including a call that was cancelled.
+3. **Events.** The relay streams a run generation's transcript as `events`
+   batches; the controller sends `ack` once it has stored them durably.
+4. **End.** A side that closes deliberately sends `goodbye` with code `closing`;
+   one that receives malformed input sends `goodbye` with code `malformed`. A
+   stream that just ends is a transport failure.
+
+A dropped connection ends nothing on the relay: runs keep going, and the
+controller reconnects, asks for status and resumes each stream from its last
+acknowledged cursor.
+
+## Identity
+
+| Field | Meaning |
+| --- | --- |
+| `installation` | The profile installation's opaque ID. |
+| `machine` | The SSH machine record's opaque ID in that profile. |
+| `instance` | The relay process; a new one after a relay restart. |
+| `run` | The run's ID, the same as in Lunar's local history. |
+| `generation` | Counts bindings of the run's process to the relay, from 1. |
+| `operation` | The controller's durable ID for a request, such as a launch. |
+| `seq` | An event's number within its run generation, from 1, without gaps. |
+
+`LaunchIdentity` bundles installation, machine, run, generation and operation:
+it is what a local reservation is correlated by when a launch's reply is lost.
+IDs are 1 to 128 ASCII letters, digits, `.`, `_`, `:` or `-`, never starting with
+`.` or `-`, so they are safe as file and tmux names without quoting.
+
+A relay rejects a `hello` for another installation (`wrong_profile`) or another
+machine record (`wrong_machine`); both are reported as `ErrWrongProfile`.
+
+## Outcomes
+
+The protocol keeps four kinds of failure apart, because each calls for a
+different response.
+
+| Situation | Reported as | What the controller does |
+| --- | --- | --- |
+| The stream broke, closed or timed out | `ErrTransport`; calls in flight also wrap `ErrOutcomeUnknown` | Reconnect and ask by operation ID. Never treat it as the run ending. |
+| No common version, or another framing | `ErrUnsupportedVersion` (`unsupported_version`), with the peer's range | Update one side; retrying does not help. |
+| The call was accepted and has not finished | `reply` with `pending: true`, or `error` with outcome `pending` (`operation_pending`) | Ask later with `operation.status`. |
+| The call finished | `reply`, or `error` with outcome `not_applied`, `failed` or `unknown` | `not_applied` may be retried; `failed` is terminal; `unknown` is resolved by operation ID. |
+
+A call cancelled by the caller after it was sent returns `ErrOutcomeUnknown`
+wrapping the context's error, and a `cancel` is sent; the relay still answers it,
+and until then it counts against the call limit. A call that never got a slot
+returns only the context's error: nothing was sent.
+
+## Limits
+
+Each side advertises limits in its handshake message and both keep to the lower
+of each pair.
+
+| Limit | Default | Bound | On excess |
+| --- | --- | --- | --- |
+| `maxFrame` | 1 MiB | 16 KiB to 16 MiB | Connection ends (`malformed`). A reply too large to send becomes an `error`. |
+| `maxCalls` | 16 | 1 to 256 | A caller waits for a slot; a peer that exceeds it gets `busy` (`not_applied`). |
+| `eventWindow` | 8 | 1 to 256 | A sender waits for an `ack`; a peer that exceeds it ends the connection. |
+| `maxBatch` | 256 | 1 to 4096 | Refused before sending; ends the connection when received. |
+
+Calls are served on their own goroutines, at most `maxCalls` at a time, and
+writes are synchronous, so no queue grows without bound.
+
+## Events and cursors
+
+A batch carries consecutive events of one run generation and the sender's
+opaque cursor after its last event. On one connection, each batch of a run
+generation must start right after the previous one; a repeat or gap ends the
+connection. An `ack` names a run generation, a seq and the cursor: it releases
+every batch of that run generation up to the seq. After reconnecting, the
+controller subscribes from the cursor of its last acknowledged batch, so events
+it did not store are sent again and the local history deduplicates them by
+`sourceKey`.
+
+Event kinds and payloads follow package `runs` (`message`, `tool_call`,
+`request`, `resolved`, `status` and the rest). Payloads must be JSON objects and
+are carried as they are, so runtime-specific fields pass through.
+
+## Operations (version 1)
+
+| Op | Needs `operation` | Args | Result |
+| --- | --- | --- | --- |
+| `relay.status` | no | none | `Status`: instance and every run's `RunStatus` |
+| `run.launch` | yes | `LaunchArgs`; `run` names the run and generation | `RunStatus`, or pending while starting |
+| `operation.status` | no | `{"operation": ...}` | The operation's own reply or error; `not_found`/`not_applied` if it never arrived |
+| `run.subscribe` | no | `{"after": cursor}`; `run` names the run generation | empty, at once; batches follow |
+| `run.stop` | yes | none; `run` names the run generation | `RunStatus` |
+
+An unknown op is answered `unsupported_op` with outcome `not_applied`, so a
+controller can try a newer op and fall back. `LaunchArgs.cwd` is a path on the
+relay's machine and is never used as a local path. `LaunchArgs.options` holds a
+runtime's own settings, which the protocol does not read.
+
+The relay builds every process from typed fields. Nothing a peer sends is passed
+to a shell or run as a command: ops are looked up in the handler's own table,
+and every string is data.
+
+## Compatibility
+
+- Fields a peer does not know are ignored, so optional fields can be added
+  within a version. A field whose absence an older peer would misread needs a
+  new version.
+- New behavior that a peer may lack is announced as a capability in `hello` and
+  `welcome`, and checked with `Peer.Has`.
+- A new message type needs a new version: an unknown type ends the connection.
+- The framing preface changes only if the frame format does.
+- A controller speaks every version from `MinProtocol` to `MaxProtocol`; the
+  relay binaries for each version are immutable, so a controller can install the
+  one it needs.
+
+## Example
+
+A synthetic session, one message per line, with frame headers left out.
+
+```text
+controller: lunar-relay-frames/1
+controller: {"type":"hello","body":{"min":1,"max":1,"role":"controller","identity":{"installation":"inst-7f3a","machine":"mach-02"},"limits":{"maxFrame":1048576,"maxCalls":16,"eventWindow":8,"maxBatch":256}}}
+relay:      lunar-relay-frames/1
+relay:      {"type":"welcome","body":{"protocol":1,"role":"relay","identity":{"installation":"inst-7f3a","machine":"mach-02"},"instance":"rly-91c0","limits":{"maxFrame":1048576,"maxCalls":16,"eventWindow":8,"maxBatch":256}}}
+controller: {"type":"call","id":"c1","body":{"op":"run.launch","operation":"op-launch-1","run":{"run":"run-4d2e","generation":1},"args":{"cwd":"/home/dev/project","runtime":"claude","model":"default"}}}
+relay:      {"type":"reply","id":"c1","body":{"pending":true}}
+controller: {"type":"call","id":"c2","body":{"op":"run.subscribe","run":{"run":"run-4d2e","generation":1}}}
+relay:      {"type":"reply","id":"c2","body":{}}
+relay:      {"type":"events","body":{"run":{"run":"run-4d2e","generation":1},"events":[{"seq":1,"sourceKey":"s-1","kind":"status","payload":{"state":"idle"}}],"cursor":"cur-1"}}
+controller: {"type":"ack","body":{"run":{"run":"run-4d2e","generation":1},"seq":1,"cursor":"cur-1"}}
+controller: {"type":"call","id":"c3","body":{"op":"operation.status","args":{"operation":"op-launch-1"}}}
+relay:      {"type":"reply","id":"c3","body":{"result":{"run":{"run":"run-4d2e","generation":1},"state":"ready","operation":"op-launch-1","lastSeq":1}}}
+```
+
+A controller for another profile is turned away:
+
+```text
+controller: {"type":"hello","body":{"min":1,"max":1,"role":"controller","identity":{"installation":"inst-0000","machine":"mach-02"},"limits":{...}}}
+relay:      {"type":"reject","body":{"code":"wrong_profile","message":"this relay belongs to another profile installation","min":1,"max":1}}
+```

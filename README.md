@@ -122,6 +122,7 @@ at a time and has no profiles. A board directory is used by either the app or
 | [Building the Mac app](docs/MACOS_APP.md) | Requirements and build variants |
 | [Mac release](docs/MACOS_RELEASE.md) | Making a signed app |
 | [Development](docs/DEVELOPMENT.md) | Dev loop, tests and orchestration |
+| [SSH relay protocol](docs/SSH_RELAY_PROTOCOL.md) | Controller and relay messages, lifecycle and compatibility |
 | [Browser checks](qa/smoke/README.md) | Smoke and integration tests |
 | [Desktop checks](qa/desktop/README.md) | Tests of the packaged Mac app |
 
