@@ -1105,7 +1105,7 @@ func patch(changes map[string]change) string {
 // find returns the rollout of the session this run started: one of the user's,
 // in the run's directory, begun after the run, whose first message is the
 // run's own kickoff, naming the run.
-func find(home string, run runs.Run) (path, session string, err error) {
+func (a *Adapter) find(home string, run runs.Run) (path, session string, err error) {
 	since := run.CreatedAt
 	seen := map[string]bool{}
 	// Codex files sessions by local date; allow for a change of zone.
@@ -1128,7 +1128,7 @@ func find(home string, run runs.Run) (path, session string, err error) {
 				continue
 			}
 			file := filepath.Join(dir, e.Name())
-			if id := started(file, run); id != "" {
+			if id := a.started(file, run); id != "" {
 				return file, id, nil
 			}
 		}
@@ -1137,7 +1137,7 @@ func find(home string, run runs.Run) (path, session string, err error) {
 }
 
 // started returns the session ID of a rollout if it is this run's.
-func started(path string, run runs.Run) string {
+func (a *Adapter) started(path string, run runs.Run) string {
 	f, err := os.Open(path)
 	if err != nil {
 		return ""
@@ -1169,7 +1169,9 @@ func started(path string, run runs.Run) string {
 		case p.Item != nil && p.Item.Type == "UserMessage":
 			// The user's message comes after the separator and is not looked at.
 			context, _, ok := cutTurn(p.Item.text(), run.ID)
-			if ok && strings.HasPrefix(context, opening+run.CardID+",") {
+			// Both stores require the unique run mark. Only the local store
+			// also knows the board card named in the same kickoff.
+			if ok && (a.opts.Relay || strings.HasPrefix(context, opening+run.CardID+",")) {
 				return session
 			}
 			return ""

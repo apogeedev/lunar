@@ -8,26 +8,53 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { createInterface } from "node:readline";
 
 const [runtime, dir, ...args] = process.argv.slice(2);
-const relay = runtime === "claude" && process.env.LUNAR_TEST_CLAUDE_RELAY === "1";
+const claudeRelay = runtime === "claude" && process.env.LUNAR_TEST_CLAUDE_RELAY === "1";
+const codexRelay = runtime === "codex" && process.env.LUNAR_TEST_CODEX_RELAY === "1";
 const option = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : "";
 if (args.includes("--version")) {
-  if (relay) console.log("2.1.400 (Claude Code)");
+  if (claudeRelay) console.log("2.1.400 (Claude Code)");
+  if (codexRelay) console.log("codex-cli 0.180.0");
   process.exit(0);
 }
-if (relay && args[0] === "auth" && args[1] === "status") {
+if (claudeRelay && args[0] === "auth" && args[1] === "status") {
   console.log('{"loggedIn":true}');
   process.exit(0);
 }
-if (relay && args[0] === "-p") process.exit(1);
+if (claudeRelay && args[0] === "-p") process.exit(1);
+if (codexRelay && args[0] === "login" && args[1] === "status") {
+  console.log("Logged in using ChatGPT");
+  process.exit(0);
+}
+if (codexRelay && args[0] === "app-server") {
+  const input = createInterface({ input: process.stdin });
+  for await (const line of input) {
+    const { id, method } = JSON.parse(line);
+    if (method === "initialize") {
+      console.log(JSON.stringify({ id, result: { codexHome: process.env.CODEX_HOME } }));
+    } else if (method === "model/list") {
+      console.log(JSON.stringify({ id, result: { data: [{ id: "fixture-model", displayName: "Fixture Model",
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }], defaultReasoningEffort: "high" }] } }));
+    }
+  }
+  process.exit(0);
+}
+if (codexRelay) {
+  appendFileSync(join(dir, "launch.log"), JSON.stringify({ args, home: process.env.CODEX_HOME, bdd: process.env.LUNAR_BDD }) + "\n");
+  if (args.includes("--model=fixture-failure")) {
+    console.log("Fixture Codex stopped before its first response.");
+    process.exit(17);
+  }
+}
 
 const claude = runtime === "claude";
 const session = claude ? option("--session-id") : randomUUID();
 const record = claude
-  ? join(relay ? process.env.CLAUDE_CONFIG_DIR : join(dir, ".claude"), "projects", "fake", `${session}.jsonl`)
+  ? join(claudeRelay ? process.env.CLAUDE_CONFIG_DIR : join(dir, ".claude"), "projects", "fake", `${session}.jsonl`)
   : join(process.env.CODEX_HOME, "sessions", ...new Date().toLocaleDateString("sv").split("-"), `rollout-${session}.jsonl`);
-if (relay) {
+if (claudeRelay) {
   writeFileSync(join(dir, `${session}.launch`), JSON.stringify({
     args: args.filter((arg, i) => i !== args.indexOf("--settings") + 1),
     cwd: process.cwd(), bdd: process.env.LUNAR_BDD,
@@ -105,14 +132,14 @@ function claudeQuestion() {
 }
 
 function hook(event, data = {}) {
-  if (!relay) return;
+  if (!claudeRelay) return;
   const command = JSON.parse(option("--settings")).hooks[event][0].hooks[0].command;
   execFileSync("/bin/sh", ["-c", command], {
     input: JSON.stringify({ session_id: session, hook_event_name: event, transcript_path: record, ...data }),
   });
 }
 
-function relayTrust() {
+function claudeRelayTrust() {
   let cursor = 0;
   const labels = ["No, exit", "Yes, I trust this folder"];
   const show = () => draw([rule, " Accessing workspace:", "", ` ${process.cwd()}`, "",
@@ -126,7 +153,7 @@ function relayTrust() {
   show();
 }
 
-function relayTurn() {
+function claudeRelayTurn() {
   say([{ type: "text", text: "First streamed message" }]);
   const timer = setInterval(() => {
     if (!existsSync(join(dir, "continue"))) return;
@@ -156,7 +183,7 @@ function relayPermission() {
   show();
 }
 
-function relayInterrupt() {
+function claudeRelayInterrupt() {
   draw([rule, "❯ ", rule, " esc to interrupt"]);
   onKey = (key) => {
     if (key !== "Escape") return;
@@ -269,6 +296,48 @@ function codexApproval(broader) {
   show();
 }
 
+function codexRelayTrust() {
+  let cursor = 1;
+  const options = ["Trust this folder", "Do not trust this folder"];
+  const show = () => draw(["Folder access", process.cwd(), "", "Trust this folder?", "",
+    ...numbered(options, cursor, "›", ""), "", "enter continue"]);
+  onKey = (key) => {
+    if (key === "Enter" && cursor === 0) return composer();
+    cursor = move(cursor, key, options.length);
+    show();
+  };
+  show();
+}
+
+function codexRelayTurn() {
+  const assistant = (id, text) => event({ type: "item_completed", item: {
+    type: "AgentMessage", id, content: [{ type: "text", text }],
+  } });
+  assistant("early", "Codex started its reply.");
+  // Wait for an explicit fixture signal so the test can take the link down
+  // between rollout writes without depending on scheduler timing.
+  const timer = setInterval(() => {
+    if (!existsSync(join(dir, "continue"))) return;
+    clearInterval(timer);
+    event({ type: "item_completed", item: { type: "CommandExecution", id: "cmd", command: ["echo", "fixture"], status: "completed",
+      aggregated_output: "fixture output", exit_code: 0 } });
+    event({ type: "item_completed", item: { type: "FileChange", id: "patch", status: "completed",
+      changes: { "fixture.txt": { type: "add", content: "fixture edit" } } } });
+    assistant("late", "Codex continued while disconnected.");
+    codexQuestions(true);
+    log({ waiting: "questions" });
+  }, 50);
+}
+
+function codexRelayInterrupt() {
+  composer();
+  onKey = (key) => {
+    if (key !== "Escape") return;
+    event({ type: "turn_aborted", reason: "interrupted" });
+    composer();
+  };
+}
+
 // ----
 
 const scenarios = {
@@ -280,9 +349,11 @@ const scenarios = {
   conflict: () => codexQuestions(false, (answers) => ({ ...answers, q1: { answers: ["Red"] } })),
   extra: () => codexQuestions(false, (answers) => ({ ...answers, unasked: { answers: ["Unknown"] } })),
   silent: () => codexQuestions(false, () => null),
+  ...(codexRelay ? { relayturn: codexRelayTurn, relayinterrupt: codexRelayInterrupt } : {}),
 };
-if (relay) Object.assign(scenarios, { stream: relayTurn, interrupt: relayInterrupt });
+if (claudeRelay) Object.assign(scenarios, { stream: claudeRelayTurn, interrupt: claudeRelayInterrupt });
 
+let turns = 0;
 function start(text) {
   name = text.match(/scen:(\w+)/)?.[1] ?? "none";
   if (claude) {
@@ -290,9 +361,12 @@ function start(text) {
     hook("UserPromptSubmit");
   }
   else {
-    write({ type: "session_meta", payload: { id: session, cwd: process.cwd(), thread_source: "user", timestamp: new Date().toISOString() } });
+    if (!codexRelay || turns === 0) {
+      write({ type: "session_meta", payload: { id: session, cwd: process.cwd(), thread_source: "user", timestamp: new Date().toISOString() } });
+    }
     event({ type: "task_started" });
-    event({ type: "item_completed", item: { type: "UserMessage", id: "u1", content: [{ type: "text", text }] } });
+    const id = codexRelay ? `u${++turns}` : "u1";
+    event({ type: "item_completed", item: { type: "UserMessage", id, content: [{ type: "text", text }] } });
   }
   (scenarios[name] ?? composer)();
 }
@@ -322,5 +396,6 @@ process.stdin.on("data", (chunk) => {
     }
   }
 });
-if (relay) relayTrust();
+if (claudeRelay) claudeRelayTrust();
+else if (codexRelay) codexRelayTrust();
 else composer();

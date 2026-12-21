@@ -37,6 +37,8 @@ type Options struct {
 	Home string
 	// Dir holds each run's effective Codex home across a Lunar restart.
 	Dir string
+	// Relay means the run store uses the run ID in place of the board card ID.
+	Relay bool
 	// Timeout bounds each wait for the screen to follow a key; 3s by default.
 	Timeout time.Duration
 }
@@ -249,7 +251,7 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	if frame != "" {
 		view(r, sc, now, &seen)
 		if sc.kind == announcementScreen {
-			seen.Blocked = announced(run)
+			seen.Blocked = a.announced(run)
 		}
 	}
 	a.place(run, s)
@@ -314,13 +316,16 @@ func (a *Adapter) locate(s *state, run runs.Run) (err error) {
 	if from != "" {
 		return forked(s, run, from)
 	}
-	s.Path, s.Session, err = find(s.Home, run)
+	s.Path, s.Session, err = a.find(s.Home, run)
 	return err
 }
 
 // announced is what to tell the user at a model announcement. Choosing is left
 // to them: Codex remembers the choice in their own configuration.
-func announced(run runs.Run) string {
+func (a *Adapter) announced(run runs.Run) string {
+	if a.opts.Relay {
+		return "Codex is offering a new model and waits for your choice. To keep the selected model, end the run and dismiss the announcement in Codex on the SSH machine before trying again."
+	}
 	return fmt.Sprintf("Codex is offering a new model and waits for your choice, so your message has not been sent. "+
 		"In a terminal, run: %s and choose “Use existing model” to keep the model you "+
 		"selected. Or end the run.", run.Attach())
@@ -899,7 +904,7 @@ func (a *Adapter) live(run runs.Run, req request, sc screen) bool {
 			return false
 		}
 	} else if s.Path != "" {
-		s.Session = started(s.Path, run)
+		s.Session = a.started(s.Path, run)
 	} else if a.locate(&s, run) != nil {
 		return false
 	}
