@@ -5,7 +5,10 @@
 #
 #   tools/relay.sh                       build, or reuse, the bundle in bin/relay
 #   tools/relay.sh --overlay             the same, but print the file for go build
-#                                        -tags relayassets -overlay <file>
+#                                        -tags relayassets -overlay <file>, with
+#                                        what an -overlay in GOFLAGS replaces
+#   tools/relay.sh --overlay --tags <t>  first print a line with these tags and
+#                                        those in GOFLAGS, for -tags
 #   tools/relay.sh --dir <directory>     keep the builds there instead
 #   tools/relay.sh --verify <directory>  check a bundle of this version
 set -euo pipefail

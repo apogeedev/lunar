@@ -343,10 +343,24 @@ func checkELF(data []byte, arch string) error {
 	if f.Type != elf.ET_EXEC {
 		return fmt.Errorf("the ELF type is %v, not a fixed-address executable", f.Type)
 	}
+	// The headers alone would do for all of the above, but not to run.
+	entry := false
 	for _, p := range f.Progs {
-		if p.Type == elf.PT_INTERP {
+		switch p.Type {
+		case elf.PT_INTERP:
 			return errors.New("the executable needs a dynamic loader")
+		case elf.PT_LOAD:
+			if size := uint64(len(data)); p.Off > size || p.Filesz > size-p.Off || p.Filesz > p.Memsz {
+				return errors.New("a segment of the executable is not within the file")
+			}
+			// The bytes at the entry point have to come from the file.
+			if p.Flags&elf.PF_X != 0 && f.Entry >= p.Vaddr && f.Entry-p.Vaddr < p.Filesz {
+				entry = true
+			}
 		}
+	}
+	if !entry {
+		return errors.New("the executable has no code at its entry point")
 	}
 	return nil
 }

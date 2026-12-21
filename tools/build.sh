@@ -58,15 +58,10 @@ if [ -n "$launch" ] && [ -z "${LUNAR_DATA:-}" ] && ! has_data_flag "$@"; then
   export LUNAR_DATA="$cwd"
 fi
 
-# The overlay adds the relays to the build and nothing to the checkout. Go takes
-# only one, so the caller's would be ignored without a word.
-case " $(go env GOFLAGS)" in
-  *' -overlay'* | *' --overlay'*)
-    echo "tools/build.sh: GOFLAGS must not set -overlay, which this build uses itself" >&2
-    exit 1
-    ;;
-esac
-overlay=$("$checkout/tools/relay.sh" --overlay) || exit
-(cd -- "$checkout" && go build -tags relayassets -overlay "$overlay" -o bin/lunar ./cmd/lunar) || exit
+# The overlay adds the relays to the build and nothing to the checkout. These
+# flags replace those in GOFLAGS, so relay.sh adds the caller's to them.
+settings=$("$checkout/tools/relay.sh" --overlay --tags relayassets) || exit
+tags=${settings%%$'\n'*} overlay=${settings#*$'\n'}
+(cd -- "$checkout" && go build -tags "$tags" -overlay "$overlay" -o bin/lunar ./cmd/lunar) || exit
 
 [ -z "$launch" ] || exec "$checkout/bin/lunar" "$@"

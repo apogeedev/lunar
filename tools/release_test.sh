@@ -178,10 +178,13 @@ dry_run_passed() {
     ! called 'security|notarytool|stapler|spctl|--timestamp |--sign [^-]'
 }
 check "dry run makes an archive without credentials or Apple's services" dry_run_passed
+relay_builds() { [ "$code" = 0 ] && [ "$(grep -c '^Building the Linux relays' "$work/out")" = "$1" ]; }
+check "the first run builds the relays once" relay_builds 1
 first=$(sed -n 's/^code hash: *//p' "$work/out")
 run none --dry-run
 same_hash() { [ "$code" = 0 ] && [ -n "$first" ] && [ "$first" = "$(sed -n 's/^code hash: *//p' "$work/out")" ]; }
 check "a second dry run gives the same code" same_hash
+check "a second dry run does not build the relays again" relay_builds 0
 run none --dry-run --identity "$title"
 check "dry run refuses an identity" refused_early "takes no identity"
 run none --keychain-profile test-profile

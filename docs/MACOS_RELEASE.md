@@ -85,7 +85,8 @@ up none of this itself. Keep certificates, keys and passwords out of the checkou
   name of the ZIP; the permanent bundle identifier; arm64 only; the same
   deployment target in the executable and `Info.plist`.
 - **Linux relays:** both are in the app, match their manifest, and are the same
-  bytes as relays built anew for this run. The summary lists their digests.
+  bytes as the relays that `tools/relay.sh` gives for this source, which it builds
+  only if `bin/relay` has none for it. The summary lists their digests.
 - **Signature:** valid and strict, from a Developer ID Application certificate of
   the team in the identity's name, with hardened runtime, a secure timestamp and
   no entitlements.

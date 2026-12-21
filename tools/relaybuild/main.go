@@ -15,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,7 +49,8 @@ func run(args []string) error {
 	checkout := flags.String("checkout", "", "the checkout (set by the script)")
 	cwd := flags.String("cwd", "", "what relative paths are relative to (set by the script)")
 	dir := flags.String("dir", "", "where to keep the builds (default bin/relay in the checkout)")
-	overlay := flags.Bool("overlay", false, "print the overlay file for go build instead of the bundle's directory")
+	overlay := flags.Bool("overlay", false, "print the overlay file for go build, with the replacements of an -overlay in GOFLAGS, instead of the bundle's directory")
+	tags := flags.String("tags", "", "with --overlay, first print a line with these build tags and those in GOFLAGS")
 	verify := flags.String("verify", "", "check the bundle in this directory instead of building one")
 	flags.Parse(args)
 	if flags.NArg() > 0 {
@@ -59,6 +61,9 @@ func run(args []string) error {
 			return filepath.Clean(path)
 		}
 		return filepath.Join(*cwd, path)
+	}
+	if *tags != "" && !*overlay {
+		return errors.New("--tags needs --overlay")
 	}
 	version, err := lunarVersion(*checkout)
 	if err != nil {
@@ -71,11 +76,21 @@ func run(args []string) error {
 	if *dir != "" {
 		b.dir = absolute(*dir)
 	}
+	var caller settings
+	if *overlay {
+		if caller, err = callerSettings(*checkout); err != nil {
+			return err
+		}
+		b.replace = caller.replace
+	}
 	bundle, overlayFile, err := b.build()
 	if err != nil {
 		return err
 	}
 	if *overlay {
+		if *tags != "" {
+			fmt.Println(mergeTags(*tags, caller.tags))
+		}
 		fmt.Println(overlayFile)
 	} else {
 		fmt.Println(bundle)
@@ -120,8 +135,9 @@ func verifyDir(dir, version string) error {
 
 type builder struct {
 	checkout, dir, version string
-	env                    []string // of go; see goTool
-	compiled               int      // how often build compiled, for tests
+	replace                map[string]string // what else the overlay file replaces
+	env                    []string          // of go; see goTool
+	compiled               int               // how often build compiled, for tests
 }
 
 // build returns the directory of the bundle and the overlay file that puts it
@@ -151,15 +167,15 @@ func (b *builder) build() (bundle, overlay string, err error) {
 		return "", "", err
 	}
 	home := filepath.Join(b.dir, key)
-	bundle, overlay = filepath.Join(home, "bundle"), filepath.Join(home, "overlay.json")
+	bundle = filepath.Join(home, "bundle")
 	if verifyDir(bundle, b.version) != nil {
 		if key, err = b.make(key); err != nil {
 			return "", "", err
 		}
 		home = filepath.Join(b.dir, key)
-		bundle, overlay = filepath.Join(home, "bundle"), filepath.Join(home, "overlay.json")
+		bundle = filepath.Join(home, "bundle")
 	}
-	if err := b.writeOverlay(bundle, overlay); err != nil {
+	if overlay, err = b.writeOverlay(home, bundle); err != nil {
 		return "", "", err
 	}
 	now := time.Now()
@@ -304,22 +320,29 @@ func (b *builder) key() (string, error) {
 
 // writeOverlay writes the file even for a kept bundle, as the checkout may have
 // moved, but leaves an equal one alone for the builds that are reading it.
-func (b *builder) writeOverlay(bundle, file string) error {
+// One with replacements of the caller has a name of its own, so that builds with
+// different ones do not get each other's.
+func (b *builder) writeOverlay(home, bundle string) (string, error) {
 	replace := map[string]string{}
+	maps.Copy(replace, b.replace)
 	for _, name := range relayassets.Files() {
 		replace[filepath.Join(b.checkout, filepath.FromSlash(embedDir), name)] = filepath.Join(bundle, name)
 	}
 	data, err := json.MarshalIndent(map[string]any{"Replace": replace}, "", "  ")
 	if err != nil {
-		return err
+		return "", err
+	}
+	file := filepath.Join(home, "overlay.json")
+	if len(b.replace) > 0 {
+		file = filepath.Join(home, fmt.Sprintf("overlay-%x.json", sha256.Sum256(data)))
 	}
 	if old, err := os.ReadFile(file); err == nil && bytes.Equal(old, data) {
-		return nil
+		return file, nil
 	}
 	if err := os.WriteFile(file+".new", data, 0o644); err != nil {
-		return err
+		return "", err
 	}
-	return os.Rename(file+".new", file)
+	return file, os.Rename(file+".new", file)
 }
 
 var keyName = regexp.MustCompile(`^([0-9a-f]{32}|stage-[0-9]+)$`)

@@ -619,10 +619,16 @@ func TestCheckRelay(t *testing.T) {
 	t.Setenv(relayassets.EnvDir, dir)
 	binaries := map[string][]byte{}
 	for arch, machine := range map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64} {
-		h := elf.Header64{Type: uint16(elf.ET_EXEC), Machine: uint16(machine), Version: 1, Ehsize: 64, Phentsize: 56, Shentsize: 64}
+		h := elf.Header64{Type: uint16(elf.ET_EXEC), Machine: uint16(machine), Version: 1, Entry: 0x400000 + 64 + 56,
+			Phoff: 64, Ehsize: 64, Phentsize: 56, Phnum: 1, Shentsize: 64}
 		copy(h.Ident[:], []byte{0x7f, 'E', 'L', 'F', byte(elf.ELFCLASS64), byte(elf.ELFDATA2LSB), 1})
+		const size = 64 + 56 + 4 // the headers and some code
+		p := elf.Prog64{Type: uint32(elf.PT_LOAD), Flags: uint32(elf.PF_R | elf.PF_X), Vaddr: 0x400000, Paddr: 0x400000,
+			Filesz: size, Memsz: size, Align: 0x1000}
 		var buf bytes.Buffer
 		binary.Write(&buf, binary.LittleEndian, h)
+		binary.Write(&buf, binary.LittleEndian, p)
+		buf.WriteString("code")
 		binaries[arch] = buf.Bytes()
 	}
 	if err := relayassets.Pack(dir, Version, binaries, []byte("licenses")); err != nil {

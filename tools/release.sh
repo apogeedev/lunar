@@ -109,7 +109,7 @@ check_contents() {
   for file in "$binary" "$app"/Contents/Resources/{Lunar.icns,LICENSE,ThirdPartyNotices.txt}; do
     [ -f "$file" ] && [ -s "$file" ] || fail "missing from the app: ${file#"$app/"}"
   done
-  # Against relays built for this run, not those that the app was built from.
+  # Against the relays of this source, whatever app.sh put into the app.
   tools/relay.sh --verify "$app/Contents/Resources/relay" || fail "the Linux relays in the app are not valid"
   diff -r "$relay" "$app/Contents/Resources/relay" >&2 || fail "the Linux relays in the app are not those of this commit"
   expect "the architecture" "$(lipo -archs "$binary")" $arch
@@ -220,7 +220,8 @@ notarize() {
 }
 
 step "Building $version from ${commit:0:7}"
-relay=$(tools/relay.sh --dir "$staging/relay") || fail "cannot build the Linux relays"
+# From the cache that app.sh uses too, whose key covers all that goes into them.
+relay=$(tools/relay.sh) || fail "cannot build the Linux relays"
 tools/app.sh -o "$app" >&2
 check_contents "$app"
 

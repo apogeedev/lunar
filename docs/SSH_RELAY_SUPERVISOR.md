@@ -74,6 +74,12 @@ for a week are removed. `tools/relay.sh --verify <directory>` checks a bundle.
 | `make app`, `make dev-mac`, a release | `Contents/Resources/relay`, under the app's signature |
 | `go install ./cmd/lunar`, `go build`, `go test`, `bin/lunar-fixture` | Nowhere. Everything but SSH machines works. |
 
+`tools/build.sh` and `make dev-web` keep the caller's `-tags` and `-overlay` from
+`GOFLAGS`: they add their own tags, and merge the overlays. An overlay that
+replaces something in `internal/relayassets/bundle`, where the relays go, is an
+error. None of this reaches the relays, which are built from the files in the
+checkout.
+
 To give a build of the last kind its relays, run `tools/relay.sh` in a checkout
 of the same version and set `LUNAR_RELAY_ASSETS` to the absolute path that it
 prints, or to a copy of that directory. The variable takes precedence over the
@@ -87,7 +93,8 @@ the order `LUNAR_RELAY_ASSETS`, executable, app. It stops at the first that
 exists: a bad one is an error, not a reason to try the next. `Artifact(arch)`
 describes a relay, and `Compressed(arch)` and `Binary(arch)` return its bytes
 after checking them against the manifest; `Binary` also checks that it is a
-static executable for that architecture. Errors are one of `ErrMissing`,
+static executable for that architecture, with code from the file at its entry
+point. Errors are one of `ErrMissing`,
 `ErrCorrupt`, `ErrMismatch` (another version, schema or protocol) and
 `ErrTarget`. During development, relays that differ can have the same version,
 so an installed binary has to be identified by its SHA-256 as well.

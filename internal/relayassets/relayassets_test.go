@@ -16,21 +16,31 @@ import (
 
 const testVersion = "1.2.3"
 
-// fakeELF is the smallest file that has the headers of an executable.
-func fakeELF(machine elf.Machine, typ elf.Type, prog elf.ProgType) []byte {
-	var buf bytes.Buffer
-	h := elf.Header64{Type: uint16(typ), Machine: uint16(machine), Version: 1, Phoff: 64, Ehsize: 64, Phentsize: 56, Phnum: 1, Shentsize: 64}
+// fakeELF is a file with one segment, which holds all of it, and the entry point
+// after the headers. The changes are made to the headers before they are written.
+func fakeELF(machine elf.Machine, changes ...func(*elf.Header64, *elf.Prog64)) []byte {
+	const headers, address = 64 + 56, 0x400000
+	code := strings.Repeat(machine.String(), 1000)
+	size := uint64(headers + len(code))
+	h := elf.Header64{Type: uint16(elf.ET_EXEC), Machine: uint16(machine), Version: 1, Entry: address + headers,
+		Phoff: 64, Ehsize: 64, Phentsize: 56, Phnum: 1, Shentsize: 64}
 	copy(h.Ident[:], []byte{0x7f, 'E', 'L', 'F', byte(elf.ELFCLASS64), byte(elf.ELFDATA2LSB), 1})
+	p := elf.Prog64{Type: uint32(elf.PT_LOAD), Flags: uint32(elf.PF_R | elf.PF_X), Vaddr: address, Paddr: address,
+		Filesz: size, Memsz: size, Align: 0x1000}
+	for _, change := range changes {
+		change(&h, &p)
+	}
+	var buf bytes.Buffer
 	binary.Write(&buf, binary.LittleEndian, h)
-	binary.Write(&buf, binary.LittleEndian, elf.Prog64{Type: uint32(prog)})
-	buf.WriteString(strings.Repeat(machine.String(), 1000))
+	binary.Write(&buf, binary.LittleEndian, p)
+	buf.WriteString(code)
 	return buf.Bytes()
 }
 
 func fakeBinaries() map[string][]byte {
 	return map[string][]byte{
-		"amd64": fakeELF(elf.EM_X86_64, elf.ET_EXEC, elf.PT_LOAD),
-		"arm64": fakeELF(elf.EM_AARCH64, elf.ET_EXEC, elf.PT_LOAD),
+		"amd64": fakeELF(elf.EM_X86_64),
+		"arm64": fakeELF(elf.EM_AARCH64),
 	}
 }
 
@@ -87,12 +97,20 @@ func TestRoundTrip(t *testing.T) {
 }
 
 func TestPackRefusesOtherExecutables(t *testing.T) {
+	amd64 := func(change func(*elf.Header64, *elf.Prog64)) []byte { return fakeELF(elf.EM_X86_64, change) }
 	for name, amd64 := range map[string][]byte{
 		"none":          nil,
 		"not ELF":       []byte("#!/bin/sh\n"),
-		"other machine": fakeELF(elf.EM_AARCH64, elf.ET_EXEC, elf.PT_LOAD),
-		"object file":   fakeELF(elf.EM_X86_64, elf.ET_REL, elf.PT_LOAD),
-		"dynamic":       fakeELF(elf.EM_X86_64, elf.ET_EXEC, elf.PT_INTERP),
+		"other machine": fakeELF(elf.EM_AARCH64),
+		"object file":   amd64(func(h *elf.Header64, _ *elf.Prog64) { h.Type = uint16(elf.ET_REL) }),
+		"dynamic":       amd64(func(_ *elf.Header64, p *elf.Prog64) { p.Type = uint32(elf.PT_INTERP) }),
+		"header only":   amd64(func(h *elf.Header64, _ *elf.Prog64) { h.Phoff, h.Phnum = 0, 0 })[:64],
+		"no segment":    amd64(func(_ *elf.Header64, p *elf.Prog64) { p.Type = uint32(elf.PT_NOTE) }),
+		"no code":       amd64(func(_ *elf.Header64, p *elf.Prog64) { p.Flags = uint32(elf.PF_R) }),
+		"empty segment": amd64(func(_ *elf.Header64, p *elf.Prog64) { p.Filesz = 0 }),
+		"entry before":  amd64(func(h *elf.Header64, p *elf.Prog64) { h.Entry = p.Vaddr - 1 }),
+		"entry after":   amd64(func(h *elf.Header64, p *elf.Prog64) { h.Entry = p.Vaddr + p.Filesz; p.Memsz *= 2 }),
+		"cut off":       fakeELF(elf.EM_X86_64)[:1000],
 	} {
 		binaries := fakeBinaries()
 		binaries["amd64"] = amd64
@@ -155,7 +173,7 @@ func TestDamagedFiles(t *testing.T) {
 }
 
 func TestManifestMismatch(t *testing.T) {
-	other := fakeELF(elf.EM_AARCH64, elf.ET_EXEC, elf.PT_LOAD)
+	other := fakeELF(elf.EM_AARCH64)
 	for _, tc := range []struct {
 		name   string
 		change func(*Manifest)
