@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -239,3 +240,28 @@ func TestSuggestDebounceWithDelayedReplyExactCutoff(t *testing.T) {
 		})
 	}
 }
+
+// A reply that reaches the controller before the cutoff but is still being
+// processed after it must not produce names.
+func TestSuggestReplyProcessedAfterCutoff(t *testing.T) {
+	start := time.Unix(1000, 0)
+	n := 0
+	now := func() time.Time {
+		n++
+		if n <= 1 { // before sending
+			return start.Add(199 * time.Millisecond)
+		}
+		return start.Add(200*time.Millisecond + 300*time.Microsecond) // after decoding
+	}
+	pad := strings.Repeat("x", 1<<16)
+	res, _ := json.Marshal(map[string]any{"names": []string{"app"}, "pad": pad})
+	s := &Suggester{Caller: fixedCaller{Reply{Result: res}}, Now: now}
+	got, err := s.Suggest(context.Background(), start, PathArgs{Base: "~"})
+	if !errors.Is(err, ErrTooLate) || len(got.Names) != 0 {
+		t.Fatalf("names after cutoff: %v %v", got, err)
+	}
+}
+
+type fixedCaller struct{ r Reply }
+
+func (f fixedCaller) Call(context.Context, Call) (Reply, error) { return f.r, nil }

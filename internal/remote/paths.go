@@ -170,8 +170,13 @@ func (s *Suggester) Suggest(ctx context.Context, typed time.Time, a PathArgs) (P
 	if err != nil {
 		return PathSuggestions{}, s.fail(ctx, gen, err)
 	}
-	// Check identity, cancellation and age again before handing names over:
-	// a Caller may return a ready result after its context ended.
+	var out PathSuggestions
+	if err := json.Unmarshal(r.Result, &out); err != nil {
+		return PathSuggestions{}, fmt.Errorf("path.complete result: %w", err)
+	}
+	// Check identity, cancellation and age last, after decoding, immediately
+	// before handing names over: a Caller may return a ready result after its
+	// context ended, and decoding itself takes time.
 	if !s.current(gen) {
 		return PathSuggestions{}, ErrSuperseded
 	}
@@ -180,10 +185,6 @@ func (s *Suggester) Suggest(ctx context.Context, typed time.Time, a PathArgs) (P
 	}
 	if !s.now().Before(limit) {
 		return PathSuggestions{}, ErrTooLate
-	}
-	var out PathSuggestions
-	if err := json.Unmarshal(r.Result, &out); err != nil {
-		return PathSuggestions{}, fmt.Errorf("path.complete result: %w", err)
 	}
 	return out, nil
 }

@@ -67,6 +67,11 @@ func inspectDir(path string) remote.PathInfo {
 	if err != nil {
 		return remote.PathInfo{State: classify(err)}
 	}
+	// The wire schema is JSON text: bytes that are not valid UTF-8 would be
+	// replaced and could name a different directory. Refuse instead.
+	if !utf8.ValidString(canon) {
+		return remote.PathInfo{State: remote.PathInvalid}
+	}
 	fi, err := os.Stat(canon)
 	if err != nil {
 		return remote.PathInfo{State: classify(err)}

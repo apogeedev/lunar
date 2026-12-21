@@ -352,3 +352,16 @@ func TestScanDirsStopsAtBudget(t *testing.T) {
 		t.Fatalf("scanned %d truncated %v names %d, want exactly %d", scanned, truncated, len(names), maxScan)
 	}
 }
+
+func TestPathInspectRefusesUnrepresentableCanonical(t *testing.T) {
+	c, h := pathConn(t)
+	raw := filepath.Join(h, "raw\xff")
+	if err := os.Mkdir(raw, 0o755); err != nil {
+		t.Skip("filesystem rejects invalid UTF-8 names")
+	}
+	must(t, os.Mkdir(filepath.Join(h, "raw\uFFFD"), 0o755))
+	must(t, os.Symlink(raw, filepath.Join(h, "alias")))
+	if got := inspect(t, c, "~", "alias"); got.State != remote.PathInvalid || got.Canonical != "" {
+		t.Fatalf("alias to non-UTF-8 directory: %+v", got)
+	}
+}

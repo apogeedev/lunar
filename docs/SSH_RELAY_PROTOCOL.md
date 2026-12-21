@@ -234,9 +234,8 @@ an error: only `path.inspect` validates.
    Expect `late-frac` 0 for the first (about 130 ms) and 1 for the second (at
    least 200 ms: no suggestion may appear). Exact-cutoff cases run on an
    injected clock in step 1 (`TestSuggestDebounceWithDelayedReplyExactCutoff`).
-5. Against real SSH, only on a disposable lab machine (never a personal or
-   shared server): run the relay there and repeat step 4 with a Linux
-   `tc qdisc add dev eth0 root netem delay 80ms` on the lab host.
+   Real-SSH latency is not measured by this benchmark (it dials a local
+   socket); use step 4's injected delay for the budget.
 
 Consumers must check, at display time, that the input still matches the input
 the answer was for and that the answer is younger than 200 ms from that input;
