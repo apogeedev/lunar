@@ -54,8 +54,9 @@ type entry struct {
 	ctx        context.Context // the registration's lifetime: ends when the machine is dropped
 	cancel     context.CancelFunc
 	retryable  bool // the last failure may be retried by itself
-	demand     bool // what the latest Reconcile or Wake found the inventory to want
-	dseq       int  // counts those, so a result can tell its own inventory read went stale
+	demand     bool // what the newest inventory reading found the inventory to want
+	tseq       int  // numbers inventory readings in the order they were started
+	dseq       int  // the number of the newest reading recorded in demand
 	everFailed bool
 }
 
@@ -280,14 +281,21 @@ func (m *Manager) keys() []Key {
 }
 
 func (m *Manager) reconcile(k Key) {
-	wants := m.cfg.Inventory.Demand(k).Wants()
 	m.mu.Lock()
-	defer m.unlock()
 	e := m.entries[k]
-	if e == nil || m.closed {
+	if e == nil {
+		m.mu.Unlock()
 		return
 	}
-	e.publish(wants)
+	mark := e.nextMark()
+	m.mu.Unlock()
+	read := m.cfg.Inventory.Demand(k).Wants()
+	m.mu.Lock()
+	defer m.unlock()
+	if m.entries[k] != e || m.closed {
+		return
+	}
+	wants := e.settle(read, mark)
 	if !wants {
 		if e.attempt != nil {
 			e.attempt.keep = false
@@ -311,14 +319,21 @@ func (m *Manager) reconcile(k Key) {
 // Machines that need the user's action are left for a refresh.
 func (m *Manager) Wake() {
 	for _, k := range m.keys() {
-		wants := m.cfg.Inventory.Demand(k).Wants()
 		m.mu.Lock()
 		e := m.entries[k]
+		var mark int
 		if e != nil {
-			e.publish(wants)
+			mark = e.nextMark()
 		}
+		m.mu.Unlock()
+		if e == nil {
+			continue
+		}
+		read := m.cfg.Inventory.Demand(k).Wants()
+		m.mu.Lock()
+		wants := e.settle(read, mark)
 		switch {
-		case e == nil || m.closed || !wants:
+		case m.entries[k] != e || m.closed || !wants:
 		case e.attempt != nil:
 			e.attempt.keep = true
 		case e.link != nil:
@@ -445,28 +460,30 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	close(a.done)
 }
 
-// demandMark is taken before the inventory is read and settled under m.mu.
-// Reconcile and Wake publish what they found under the lock; a reading taken
-// before one of them is older than it, so the published demand replaces it.
-// That orders every demand update against the transitions that follow it.
+// demandMark numbers an inventory reading; take it just before the reading.
+// Readings are ordered by when they were started, and under m.mu only the
+// newest one seen decides what the inventory wants: a reading that was
+// overtaken by a newer one, however late it arrives, is replaced by it. That
+// orders every demand update against the transitions and starts that follow it.
 func (m *Manager) demandMark(e *entry) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return e.dseq
+	return e.nextMark()
 }
 
-// settle returns the current demand given a reading taken at mark. m.mu is held.
+// nextMark numbers a reading. m.mu is held.
+func (e *entry) nextMark() int {
+	e.tseq++
+	return e.tseq
+}
+
+// settle records the reading taken at mark if it is the newest so far and
+// returns the demand the newest reading found. m.mu is held.
 func (e *entry) settle(read bool, mark int) bool {
-	if e.dseq != mark {
-		return e.demand
+	if mark > e.dseq {
+		e.demand, e.dseq = read, mark
 	}
-	return read
-}
-
-// publish records the demand a Reconcile or Wake found. m.mu is held.
-func (e *entry) publish(wants bool) {
-	e.demand = wants
-	e.dseq++
+	return e.demand
 }
 
 // restoreRetry re-arms the live retry a cancelled attempt displaced. m.mu is held.
@@ -651,16 +668,28 @@ func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, erro
 		return nil, err, false
 	}
 	manual := md == refresh
-	wants := m.cfg.Inventory.Demand(k).Wants()
 	m.mu.Lock()
 	e := m.entries[k]
+	if e == nil {
+		m.mu.Unlock()
+		return nil, ErrUnknown, false
+	}
+	mark := e.nextMark()
+	m.mu.Unlock()
+	read := m.cfg.Inventory.Demand(k).Wants()
+	m.mu.Lock()
+	wants := e.settle(read, mark)
 	switch {
-	case e == nil:
+	case m.entries[k] != e:
 		m.mu.Unlock()
 		return nil, ErrUnknown, false
 	case m.closed:
 		m.mu.Unlock()
 		return nil, ErrClosed, false
+	case ctx.Err() != nil:
+		// Cancelled while the inventory was read: neither lease nor dial.
+		m.mu.Unlock()
+		return nil, ctx.Err(), false
 	case e.link != nil && !manual:
 		e.leases++
 		m.stopIdle(e)

@@ -1276,3 +1276,141 @@ func TestDemandArrivingWhileTransportLossIsPublishedKeepsTheRetry(t *testing.T) 
 	l.clock.Advance(time.Minute)
 	eventually(t, "retried", func() bool { return l.state(k) == Reachable })
 }
+
+func TestStaleWakeReadCannotStartAConnection(t *testing.T) {
+	var armed atomic.Bool
+	read, release := make(chan struct{}), make(chan struct{})
+	var l *lab
+	l = newLab(t, func(c *Config) {
+		c.Inventory = InventoryFunc(func(k Key) Demand {
+			l.mu.Lock()
+			d := l.demand[k]
+			l.mu.Unlock()
+			if armed.CompareAndSwap(true, false) {
+				close(read) // sampled live; the answer is held
+				<-release
+			}
+			return d
+		})
+	})
+	k := l.add("i1", "m")
+	l.set(k, live)
+	armed.Store(true)
+	done := make(chan struct{})
+	go func() { l.m.Wake(); close(done) }()
+	<-read
+	l.set(k, Demand{}) // the work ends and a newer reconciliation sees it
+	l.m.Reconcile()
+	close(release)
+	<-done
+	settle()
+	if n := l.count(k); n != 0 {
+		t.Fatalf("a stale reading started %d connections", n)
+	}
+	if s, _ := l.m.Snapshot(k); s.State != NeverChecked {
+		t.Fatalf("state %v", s.State)
+	}
+}
+
+func TestStaleReconcileReadCannotStartAConnection(t *testing.T) {
+	var armed atomic.Bool
+	read, release := make(chan struct{}), make(chan struct{})
+	var l *lab
+	l = newLab(t, func(c *Config) {
+		c.Inventory = InventoryFunc(func(k Key) Demand {
+			l.mu.Lock()
+			d := l.demand[k]
+			l.mu.Unlock()
+			if armed.CompareAndSwap(true, false) {
+				close(read)
+				<-release
+			}
+			return d
+		})
+	})
+	k := l.add("i1", "m")
+	l.set(k, live)
+	armed.Store(true)
+	done := make(chan struct{})
+	go func() { l.m.Reconcile(); close(done) }()
+	<-read
+	l.set(k, Demand{})
+	l.m.Reconcile()
+	close(release)
+	<-done
+	settle()
+	if n := l.count(k); n != 0 {
+		t.Fatalf("a stale reading started %d connections", n)
+	}
+}
+
+func TestAcquireCancelledDuringItsInventoryReadGetsNoLease(t *testing.T) {
+	var armed atomic.Bool
+	read, release := make(chan struct{}), make(chan struct{})
+	var l *lab
+	l = newLab(t, func(c *Config) {
+		c.Inventory = InventoryFunc(func(k Key) Demand {
+			l.mu.Lock()
+			d := l.demand[k]
+			l.mu.Unlock()
+			if armed.CompareAndSwap(true, false) {
+				close(read)
+				<-release
+			}
+			return d
+		})
+	})
+	k := l.add("i1", "m")
+	lease, err := l.m.Acquire(context.Background(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	armed.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	type res struct {
+		l   *Lease
+		err error
+	}
+	out := make(chan res, 1)
+	go func() { l, err := l.m.Acquire(ctx, k); out <- res{l, err} }()
+	<-read
+	cancel()
+	close(release)
+	r := <-out
+	if r.l != nil || !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("lease %v err %v", r.l, r.err)
+	}
+}
+
+func TestAcquireCancelledDuringItsInventoryReadDoesNotDial(t *testing.T) {
+	var armed atomic.Bool
+	read, release := make(chan struct{}), make(chan struct{})
+	var l *lab
+	l = newLab(t, func(c *Config) {
+		c.Inventory = InventoryFunc(func(k Key) Demand {
+			l.mu.Lock()
+			d := l.demand[k]
+			l.mu.Unlock()
+			if armed.CompareAndSwap(true, false) {
+				close(read)
+				<-release
+			}
+			return d
+		})
+	})
+	k := l.add("i1", "m")
+	armed.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan error, 1)
+	go func() { _, err := l.m.Acquire(ctx, k); out <- err }()
+	<-read
+	cancel()
+	close(release)
+	if err := <-out; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if n := l.count(k); n != 0 {
+		t.Fatalf("dialed %d times", n)
+	}
+}
