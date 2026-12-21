@@ -435,7 +435,7 @@ func TestSSHNeedsSessionAndBinding(t *testing.T) {
 	l := newSSHLab(t)
 	p, c := desktopPage(t, l)
 	routes := [][2]string{{"GET", "/api/ssh/aliases"}, {"GET", "/api/ssh/machines"}, {"POST", "/api/ssh/setups"}, {"GET", "/api/ssh/setups/x"},
-		{"POST", "/api/ssh/machines/x/directories/suggest"},
+		{"POST", "/api/ssh/machines/x/directories/suggest"}, {"POST", "/api/ssh/machines/x/folders/x/check"},
 		{"POST", "/api/ssh/setups/x/confirm"}, {"POST", "/api/ssh/setups/x/cancel"}, {"POST", "/api/ssh/machines/x/authorize"},
 		{"POST", "/api/ssh/machines/x/refresh"}, {"DELETE", "/api/ssh/machines/x/trust"}, {"DELETE", "/api/ssh/machines/x"},
 		{"GET", "/api/ssh/machines/x/runtimes/codex/signin"}, {"POST", "/api/ssh/machines/x/runtimes/codex/signin"},
@@ -787,4 +787,25 @@ func TestSSHSetupShowsResolvedMachineWhenProbeFails(t *testing.T) {
 	if setup.Canonical == nil || *setup.Canonical != (sshCanonical{"dev", "one.example", 2222}) {
 		t.Fatalf("failed setup did not retain its resolved machine: %+v", setup.Canonical)
 	}
+}
+
+func TestSSHLaunchDirectoryCheck(t *testing.T) {
+	lab := newSSHLab(t)
+	p := browserPage(t, t.TempDir(), lab)
+	pending := p.until(p.add("~/work/app").ID, setupConfirm)
+	v := p.confirm(pending, `"relay":true,"board":true`)
+	path := "/api/ssh/machines/" + string(v.Machine) + "/folders/" + string(v.Target.ID) + "/check"
+	p.do("POST", path, "{}", http.StatusNoContent, nil)
+	p.refused("POST", path, `{"directory":"/"}`, http.StatusBadRequest, "invalid")
+	wrongMachine := "/api/ssh/machines/unknown/folders/" + string(v.Target.ID) + "/check"
+	p.refused("POST", wrongMachine, "{}", http.StatusNotFound, "target_not_found")
+
+	if err := os.Remove(v.Target.Path); err != nil {
+		t.Fatal(err)
+	}
+	p.refused("POST", path, "{}", http.StatusUnprocessableEntity, "remote_directory_unavailable")
+	if err := os.Symlink(filepath.Join(lab.home, "work", "other"), v.Target.Path); err != nil {
+		t.Fatal(err)
+	}
+	p.refused("POST", path, "{}", http.StatusUnprocessableEntity, "remote_directory_unavailable")
 }

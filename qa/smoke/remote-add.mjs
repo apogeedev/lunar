@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
-import { chooseOption, findChrome, startLunar } from "./harness.mjs";
+import { chooseOption, findChrome, startLunar, until } from "./harness.mjs";
 
 const work = mkdtempSync(join(tmpdir(), "lunar-remote-add-"));
 let app, browser;
@@ -40,12 +40,19 @@ try {
   let toolConfirmed = 0, toolPlans = 0, checks = 0, checkAfterFailure = false;
   let change, signIn, signInCancels = 0, signInConfirms = 0;
   let stale = false;
+  let remoteTmux = false;
+  let absent = false;
+  let staleFolder = false;
+  let holdFolder = false;
+  let releaseFolder;
+  let model = "ssh-model";
   const signedIn = new Set();
   const identity = { machine: "m1", destination: "lab", canonical };
   const readiness = () => ({ ...identity, current: true, found: {
-    tools: [refreshes < 2 ? { id: "tmux", state: "missing" } : { id: "tmux", state: "ready", version: "3.4" }],
+    tools: [!remoteTmux && refreshes < 2 ? { id: "tmux", state: "missing" } : { id: "tmux", state: "ready", version: "3.4" }],
     runtimes: ["claude", "codex", "opencode"].map((id) => ({
       id, state: signedIn.has(id) ? "ready" : "signed_out", version: "2.9.0",
+      models: { state: "ready", items: [{ id: model, name: "Remote model", efforts: ["low", "high"], defaultEffort: "high" }] },
     })),
   } });
   const provider = {
@@ -56,7 +63,7 @@ try {
   const savedMachine = () => ({ id: "m1", destination: "lab", canonical,
     state: offline ? "disconnected" : "reachable", connected: !offline, arch: "amd64", relayVersion: "1.2.3",
     lastCheck: "2026-01-02T03:04:05Z", ...(offline ? { problem: problem("authentication", "open_terminal") } : {}),
-    targets: folders, consent: { relay: { granted: !uninstalled } }, uninstallToken: "fixture-uninstall",
+    targets: folders, launch: { allowed: true }, consent: { relay: { granted: !uninstalled } }, uninstallToken: "fixture-uninstall",
     ...(uninstalled ? { uninstall: "done" } : {}),
   });
   await page.route("**/api/ssh/**", (route) => {
@@ -161,6 +168,15 @@ try {
         assert.deepEqual(route.request().postDataJSON(), { token: "fixture", relay: true, board: true });
         folders = [target, { id: "t2", machine: "m1", path: "/home/dev/code/second" }];
         return send({ ...setup, state: "done", target });
+      case "/api/ssh/machines/m1/folders/t1/check":
+        if (staleFolder) return send({ error: "stale_profile" }, 409);
+        return absent ? send({ error: "remote_directory_unavailable" }, 422) : send(undefined, 204);
+      case "/api/ssh/machines/m1/folders/t2/check":
+        if (holdFolder) {
+          releaseFolder = () => send({ error: "remote_directory_unavailable" }, 422).catch(() => {});
+          return;
+        }
+        return send(undefined, 204);
       case "/api/ssh/machines/m1/runtimes":
         return send({ ...readiness(), checking: cachedChecking });
       case "/api/ssh/machines/m1/runtimes/check":
@@ -359,6 +375,7 @@ try {
   await dialog.waitFor({ state: "hidden" });
   assert.equal(await prompt.inputValue(), "Keep this launch draft");
   assert.equal(await focused(launcher.locator("#launch-folder")), true);
+  assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "remote:t1");
   assert.equal(await launcher.getByRole("button", { name: "Start conversation" }).isDisabled(), true);
   await launcher.press("Escape");
   await launcher.waitFor({ state: "hidden" });
@@ -399,7 +416,94 @@ try {
   await actionButton("Confirm sign-in").click();
   await actionDialog.waitFor({ state: "hidden" });
   assert.equal(await page.getByText("TEST-12345").count(), 0);
-  assert.deepEqual([toolPlans, toolConfirmed, checks, signInConfirms], [2, 1, 2, 4]);
+  assert.deepEqual([toolPlans, toolConfirmed, signInConfirms], [2, 1, 4]);
+  assert.ok(checks >= 2);
+
+  const start = launcher.getByRole("button", { name: "Start conversation" });
+  const openLauncher = async () => {
+    await page.locator(`.card-open[data-id="${card.id}"]`).click();
+    await page.getByRole("button", { name: "Refine", exact: true }).click();
+    assert.ok(await until(() => prompt.isEditable()));
+  };
+  let launches = [];
+  await page.route(`**/api/cards/${card.id}/run`, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    launches.push(route.request().postDataJSON());
+    await route.fulfill({ status: 409, json: { error: "mode_changed" } });
+  });
+  await page.route("**/api/settings", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    await route.fulfill({ json: { ...data, permissionMode: "yolo",
+      folders: [{ id: 42, name: "Local fixture", path: "/fixture/local", available: true }] } });
+  });
+
+  remoteTmux = true;
+  await page.goto(app.url + "/?runtimes=noneInstalled");
+  await openLauncher();
+  assert.ok(await until(() => start.isEnabled()));
+  assert.equal(await prompt.inputValue(), "Keep this launch draft");
+  assert.match(await launcher.locator("#launch-folder").innerText(), /SSH.*lab:\/home\/dev\/code\/app/s);
+  await launcher.locator("#launch-runtime").click();
+  const runtimeOptions = launcher.locator("#launch-runtime-menu [role=option]");
+  assert.equal(await runtimeOptions.count(), 3);
+  assert.match(await runtimeOptions.filter({ hasText: "Codex" }).innerText(), /isn’t signed in.*Settings → Targets to sign in/s);
+  await launcher.locator("#launch-runtime-menu").press("Escape");
+
+  // A late check for the second folder must not block the first.
+  holdFolder = true;
+  await chooseOption(launcher, "#launch-folder", "remote:t2");
+  assert.ok(await until(() => Boolean(releaseFolder)));
+  assert.equal(await start.isDisabled(), true);
+  await chooseOption(launcher, "#launch-folder", "remote:t1");
+  assert.ok(await until(() => start.isEnabled()));
+  await releaseFolder();
+  assert.equal(await start.isEnabled(), true);
+
+  // A newly missing directory blocks before the launch POST and keeps the draft.
+  absent = true;
+  await start.click();
+  await launcher.locator(".launch-hint").filter({ hasText: "That directory can’t be used on the machine." }).waitFor();
+  assert.deepEqual(launches, []);
+  assert.equal(await start.isDisabled(), true);
+  assert.equal(await prompt.inputValue(), "Keep this launch draft");
+  absent = false;
+  await launcher.getByRole("button", { name: "Check again" }).click();
+  assert.ok(await until(() => start.isEnabled()));
+
+  model = "replacement";
+  await start.click();
+  await launcher.getByText("Review the selection before starting.", { exact: false }).waitFor();
+  assert.equal(await start.isDisabled(), true);
+  assert.deepEqual(launches, []);
+  await chooseOption(launcher, "#launch-model", "replacement");
+  await start.click();
+  await launcher.getByText("The permission mode has changed.", { exact: false }).waitFor();
+  assert.equal(launches.length, 1);
+  const [{ key, ...launch }] = launches;
+  assert.ok(key);
+  assert.deepEqual(launch, { targetId: "t1", runtime: "claude", model: "replacement", effort: "high",
+    prompt: "Keep this launch draft", mode: "yolo" });
+
+  // Ready local tools do not make an offline remote directory launchable.
+  offline = true;
+  await page.goto(app.url + "/?runtimes=allReady");
+  await openLauncher();
+  await launcher.locator(".launch-hint").filter({ hasText: "The machine didn’t accept the sign-in." }).waitFor();
+  assert.equal(await start.isDisabled(), true);
+  await chooseOption(launcher, "#launch-folder", "42");
+  assert.ok(await until(() => start.isEnabled()));
+
+  // A retired profile's directory check cannot enable a launch.
+  offline = false;
+  staleFolder = true;
+  const staleCheck = page.waitForResponse((response) => response.url().endsWith("/folders/t1/check") && response.status() === 409);
+  await chooseOption(launcher, "#launch-folder", "remote:t1");
+  await staleCheck;
+  assert.equal(await start.isDisabled(), true);
+  assert.equal(await prompt.inputValue(), "Keep this launch draft");
+
+  remoteTmux = false;
   const beforeOpen = sshWrites.length;
   await page.reload();
   await page.getByRole("button", { name: "Settings", exact: true }).click();

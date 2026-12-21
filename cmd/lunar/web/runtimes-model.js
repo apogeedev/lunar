@@ -62,6 +62,12 @@ export function describeRow(row) {
   };
 }
 
+export function launchRuntime(row) {
+  const { id, name, configured, status, action } = describeRow(row);
+  return { id, name, ready: configured, status,
+    guidance: !configured && action ? `Open Settings → Runtimes to ${action.label.toLowerCase()}.` : "" };
+}
+
 // Distinct models of the whole row, in stable display order, grouped by
 // provider. Returns { total, visible: groups, hidden: groups } where the first
 // nine models are visible and the rest are hidden behind "+N more".
@@ -142,4 +148,5 @@ export function bannerText(summary) {
 }
 
 export const needsAttention = (summary) => ["none_installed", "none_ready", "attention"].includes(summary.state);
-export const autoOpens = (summary) => summary.state === "none_installed" || summary.state === "none_ready";
+// An empty detection response does not establish that the supported tools are missing.
+export const autoOpens = (summary) => summary.rows.length > 0 && (summary.state === "none_installed" || summary.state === "none_ready");

@@ -76,6 +76,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
       needsCheck.delete(id);
       notify();
     }
+    return result;
   }
 
   async function refresh(id) {

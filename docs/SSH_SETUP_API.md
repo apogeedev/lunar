@@ -117,6 +117,7 @@ runs in the background. Read it until `state` settles, about every 300 ms.
 | `POST /api/ssh/machines/{machine}/directories/suggest` `{"prefix":"~/work/a"}` | `200 {"names":["app"]}`, directory names from a ready relay |
 | `POST /api/ssh/machines/{machine}/refresh`, no body | `200` machine, also when it is offline. `409 relay_consent_required` contacts nothing |
 | `DELETE /api/ssh/machines/{machine}/trust` | `200` machine, without trust in the board, for good for the sessions there. The relay stays |
+| `POST /api/ssh/machines/{machine}/folders/{target}/check`, empty body | `204` if the registered canonical directory is usable. Requires launch consent. Returns `remote_directory_unavailable` if the directory is missing, inaccessible or resolves to another path |
 | `DELETE /api/ssh/machines/{machine}/folders/{target}` | `200` machine. Forgets the directory association and preserves its history. The machine remains saved, even with zero directories. No SSH contact |
 | `DELETE /api/ssh/machines/{machine}` | `204`. Forgets the machine, its directories and consent. No SSH contact |
 | `POST /api/ssh/machines/{machine}/abandon-cleanup` `{"confirmed":true}` | `204`. Explicitly gives up pending orphan cleanup and forgets the machine. No SSH contact. Orphaned sessions may remain running |

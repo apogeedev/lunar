@@ -1,17 +1,20 @@
 // The prompt-first launcher of a card, and the care of its unsent prompt.
-import { launchRun, loadInteraction, loadRunByKey, openDesktopState } from "./adapter.js";
+import { launchRun, loadInteraction, loadRunByKey, liveRemote, openDesktopState, pageSignal } from "./adapter.js";
 import { desktopRecords, unsavedText } from "./desktop-state.js";
 import { button, el, icon } from "./dom.js";
 import { PICK_ERRORS } from "./folders.js";
 import { UNSUPPORTED } from "./followup.js";
-import { claim, createMemory, drop, edit, follow, isBlank, keepShown, memoryOn, outcome, select, settle } from "./launch-model.js";
+import { claim, createMemory, drop, edit, follow, isBlank, keepShown, launchDestination, memoryOn, outcome, remoteSelection, select, selectRemote, settle } from "./launch-model.js";
 import { createMenu, pathText } from "./menu.js";
+import { describeError, launchBlock } from "./remote-model.js";
 import { beforeQuit, holdBusy, host, scoped } from "./platform.js";
 
 const SETTLE_MS = 2000;
 export const CHECK_MS = 30000; // how long Start waits for the runtime check
 const ADD = "add"; // the value of "Add folder…", which no folder ID equals
 const ADD_REMOTE = "add-remote";
+const REMOTE = "remote:";
+const remoteMark = () => el("span", { class: "menu-remote" }, "SSH");
 const CHEVRON = "M4 6l4 4 4-4";
 export const CROSS = "M4.5 4.5l7 7M11.5 4.5l-7 7";
 export const FOLDER = "M2 4.5c0-.6.4-1 1-1h3.2l1.4 1.5H13c.6 0 1 .4 1 1V12c0 .6-.4 1-1 1H3c-.6 0-1-.4-1-1z";
@@ -46,6 +49,7 @@ let desktopMemory = null; // the Mac app's, for the one instance it shows; null 
 let desktopRead = null; // its read, under way
 let folderSource;
 let remoteAdd;
+let remoteRuntimes;
 let instance; // the one the sweep read at app start, known long before a dialog opens
 let instanceRead; // its read, shared so that opening a dialog needs none of its own
 
@@ -147,14 +151,14 @@ export function paintMode(mode, permission) {
 export function paintAgent({ runtime, model, effort }, chosen, checked) {
   const current = chosen?.runtimes.find((r) => r.id === chosen.runtime);
   const text = current?.name ?? (checked ? "None ready" : "Checking…");
-  showChoice(runtime, "Runtime", current?.id ?? "", text, ...(current ? [el("span", { class: "launch-dot" })] : []), name(text));
-  runtime.trigger.classList.toggle("ready", Boolean(current));
+  showChoice(runtime, "Runtime", current?.id ?? "", text, ...(current?.ready ? [el("span", { class: "launch-dot" })] : []), name(text));
+  runtime.trigger.classList.toggle("ready", Boolean(current?.ready));
   runtime.update([{ items: (chosen?.runtimes ?? []).map((r) => ({
-    value: r.id, label: r.name, note: r.ready ? "" : r.status, disabled: !r.ready, selected: r === current,
+    value: r.id, label: r.name, note: r.ready ? "" : r.status, guidance: r.guidance, wrap: Boolean(r.guidance), disabled: !r.ready, selected: r === current,
   })) }]);
 
   const groups = chosen?.groups ?? [];
-  const shown = groups.flatMap((group) => group.models).find((m) => m.key === chosen.model)?.name ?? "";
+  const shown = groups.flatMap((group) => group.models).find((m) => m.key === chosen.model)?.name ?? (groups.length ? "Choose a model" : "");
   showChoice(model, "Model", chosen?.model ?? "", shown, name(shown));
   model.update(groups.map((group) => ({
     label: group.provider || current?.name,
@@ -163,8 +167,8 @@ export function paintAgent({ runtime, model, effort }, chosen, checked) {
 
   const efforts = chosen?.efforts ?? [];
   const level = efforts.indexOf(chosen?.effort) + 1;
-  showChoice(effort, "Effort", chosen?.effort ?? "", chosen?.effort ?? "",
-    el("span", { class: "launch-meter" }, ...Array.from({ length: level }, () => el("i"))), name(chosen?.effort ?? ""));
+  showChoice(effort, "Effort", chosen?.effort ?? "", chosen?.effort || (efforts.length ? "Choose effort" : ""),
+    el("span", { class: "launch-meter" }, ...Array.from({ length: level }, () => el("i"))), name(chosen?.effort || (efforts.length ? "Choose effort" : "")));
   effort.update([{ items: efforts.map((e) => ({ value: e, label: e, selected: e === chosen.effort })) }]);
 }
 
@@ -208,9 +212,10 @@ beforeQuit(async () => {
 });
 
 // Clears delivered prompts even when no launcher or conversation shows them.
-export function initLauncher({ folders, remoteAdd: addRemote }) {
+export function initLauncher({ folders, remoteAdd: addRemote, remoteRuntimes: machineRuntimes }) {
   folderSource = folders;
   remoteAdd = addRemote;
+  remoteRuntimes = machineRuntimes;
   const sweep = async () => {
     try {
       const memory = memoryOf(await instanceOf());
@@ -252,6 +257,10 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   let settings = null;
   let rows = null;
   let wanted = { runtime: "", models: {} }; // the selections asked for, valid or not
+  let remoteChoice = {};
+  let checkingRemote = false;
+  let remoteProblem = null;
+  let probe = null;
   let selectionEdited = false;
   let chosen = null; // the valid selection made from them
   let saving = false;
@@ -268,7 +277,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   const effort = pill("launch-effort", "Effort", (value) => chooseModel({ effort: value }));
   const mode = el("span", { class: "launch-mode", role: "img", hidden: "" });
   const hint = el("p", { class: "launch-hint", role: "status" });
-  const retry = button("Retry", { class: "launch-retry", hidden: "" }, () => load(true));
+  const retry = button("Retry", { class: "launch-retry", hidden: "" }, () => wanted.remote ? checkRemote(true) : load(true));
   const prompt = el("textarea", { id: "launch-prompt", readonly: "", autofocus: "", placeholder: "What should the agent do?" });
   const error = el("p", { class: "notice", role: "alert" });
   const open = button("Open conversation", { hidden: "" }, () => {
@@ -299,19 +308,37 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       el("div", { class: "launch-status" }, hint, retry, error, open)),
   );
 
-  const currentFolder = () => settings?.folders.find((f) => f.id === wanted?.folderId);
-  const ready = () => Boolean(!saving && memory && currentFolder()?.available && chosen?.model && !isBlank(prompt.value));
+  const currentFolder = () => settings?.folders.find((f) => f.id === wanted.folderId);
+  const machines = () => remoteRuntimes?.snapshot().machines ?? [];
+  const currentMachine = () => machines().find((m) => m.id === wanted.remote?.machine);
+  const remoteBlock = () => remoteProblem ?? (checkingRemote
+    ? { message: "Checking the remote machine and directory…" }
+    : launchBlock(wanted.remote, currentMachine(), null));
+  const ready = () => Boolean(!saving && !picking && !pageSignal.aborted && memory && MODES[settings?.permissionMode]
+    && (wanted.remote ? !remoteBlock() && !chosen?.incompatibleEffort : currentFolder()?.available)
+    && chosen?.model && !isBlank(prompt.value));
 
   function paintFolders() {
-    const current = currentFolder();
-    const none = !settings ? "Loading…" : settings.folders.length ? "Choose a folder" : "No folders yet";
-    showChoice(repository, "Repository", current ? String(current.id) : "",
-      current ? `${current.name}, ${current.path}${current.available ? "" : ", missing"}` : none,
-      icon(FOLDER, 14, 1.4, ROUND), name(current?.name ?? none), ...(current ? [pathText(current.path)] : []));
+    const machine = currentMachine();
+    const remote = machine?.folders.find((f) => f.id === wanted.remote?.target);
+    const address = (m, f) => `${m.destination}:${f.path}`;
+    const local = currentFolder();
+    const current = wanted.remote ? remote : local;
+    const path = wanted.remote ? remote && address(machine, remote) : local?.path;
+    const none = !settings ? "Loading…" : wanted.remote ? "Remote target unavailable"
+      : settings.folders.length || machines().some((m) => m.folders.length) ? "Choose a folder" : "No folders yet";
+    const label = current?.name ?? current?.label ?? none;
+    const value = wanted.remote ? REMOTE + wanted.remote.target : current ? String(current.id) : "";
+    showChoice(repository, "Repository", value,
+      path ? `${label}, ${path}${wanted.remote ? ", SSH" : local.available ? "" : ", missing"}` : none,
+      icon(FOLDER, 14, 1.4, ROUND), ...(wanted.remote ? [remoteMark()] : []), name(label), ...(path ? [pathText(path)] : []));
     repository.update([
       { items: (settings?.folders ?? []).map((f) => ({
         value: String(f.id), label: f.name, path: f.path, note: f.available ? "" : "missing", disabled: !f.available, selected: f === current,
       })) },
+      { items: machines().flatMap((m) => m.folders.map((f) => ({
+        value: REMOTE + f.id, label: f.label, path: address(m, f), marker: "SSH", selected: f.id === remote?.id,
+      }))) },
       { separator: true, items: [
         { value: ADD, label: "Add folder…", add: true, disabled: picking },
         ...(remoteAdd ? [{ value: ADD_REMOTE, label: "Add remote target…", add: true }] : []),
@@ -320,26 +347,42 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   }
 
   function paint() {
+    if (pageSignal.aborted) {
+      start.disabled = true;
+      return;
+    }
     let text = "";
-    if (rows) {
+    if (wanted.remote) {
+      const block = remoteBlock();
+      chosen = selectRemote(wanted.remote, currentMachine(), remoteChoice, block);
+      const current = chosen.runtimes.find((r) => r.id === chosen.runtime);
+      text = block?.message ?? (current && !current.ready ? [current.status, current.guidance].filter(Boolean).join(" ")
+        : !chosen.runtime ? "No runtime is ready on this machine. Review Settings → Targets."
+        : !chosen.model ? "Choose an available model for this machine."
+        : chosen.incompatibleEffort ? "Choose an available effort or another model." : "");
+      if (chosen.model && !chosen.incompatibleEffort) keepRemoteChoice();
+    } else if (rows) {
       chosen = select(rows, wanted);
       if (!chosen.runtime) text = "No runtime is ready. Open Settings to install, update or log in to one.";
       else if (!chosen.model) text = "Couldn’t list this runtime’s models.";
-    } else if (!rows) {
+    } else {
+      chosen = null;
       text = "Checking runtimes…";
     }
-    if (currentFolder() && !currentFolder().available) text = "This folder is missing or can’t be read. Choose another one.";
+    if (!wanted.remote && currentFolder() && !currentFolder().available) text = "This folder is missing or can’t be read. Choose another one.";
     paintFolders();
     paintMode(mode, settings?.permissionMode);
-    paintAgent({ runtime, model, effort }, chosen, Boolean(rows));
+    paintAgent({ runtime, model, effort }, chosen, Boolean(rows || wanted.remote));
     hint.textContent = text;
-    const retryable = (chosen && !chosen.model) || (!settings && error.textContent);
+    const retryable = wanted.remote ? !saving && !checkingRemote && Boolean(text)
+      : (chosen && !chosen.model) || (!settings && error.textContent);
+    retry.textContent = wanted.remote ? "Check again" : "Retry";
     if (!retryable && document.activeElement === retry) prompt.focus();
     retry.hidden = !retryable;
-    effort.hide(!chosen?.efforts.length, chosen?.model ? model.trigger : prompt);
-    model.hide(!chosen?.model, prompt);
-    runtime.trigger.disabled = saving || !rows || !chosen?.runtimes.length;
-    model.trigger.disabled = saving || !rows;
+    effort.hide(!chosen?.efforts.length, chosen?.groups.length ? model.trigger : prompt);
+    model.hide(!chosen?.groups.length, prompt);
+    runtime.trigger.disabled = saving || !chosen?.runtimes.length;
+    model.trigger.disabled = saving;
     effort.trigger.disabled = saving;
     repository.trigger.disabled = saving || !settings;
     close.disabled = saving;
@@ -364,6 +407,8 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
         wanted = selectionEdited
           ? { ...prefs, ...wanted, models: { ...prefs.models, ...wanted.models }, folderId: wanted.folderId ?? prefs.folderId ?? next.folders.find((f) => f.available)?.id ?? null }
           : { ...prefs, folderId: prefs.folderId ?? next.folders.find((f) => f.available)?.id ?? null };
+        checkingRemote = Boolean(wanted.remote);
+        remoteChoice = wanted.machines?.[wanted.remote?.machine] ?? {};
         display(held.draft(card.id));
         error.textContent = "";
         memory = held;
@@ -400,7 +445,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
 
   // Takes a newer runtime check, saying so if it changes what was selected.
   function show(next) {
-    const before = chosen;
+    const before = wanted.remote ? null : chosen;
     // What is on screen is what has to remain valid, chosen or defaulted.
     if (before?.model) wanted = { ...wanted, runtime: before.runtime, models: keepShown(wanted.models, before) };
     rows = next;
@@ -425,6 +470,8 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     memory = memoryOf(instance);
     const prefs = memory.prefs();
     wanted = { ...prefs, folderId: prefs.folderId ?? null };
+    checkingRemote = Boolean(wanted.remote);
+    remoteChoice = prefs.machines?.[wanted.remote?.machine] ?? {};
     display(draft);
     error.textContent = "";
   }
@@ -443,13 +490,12 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   async function load(refresh = false) {
     if (!memory && instance) wake();
     if (refresh) rows = null;
-    // A warm runtime source paints its last good check at once; the fresh one
-    // below reconciles with what is on screen.
     rows ??= runtimes.peek?.() ?? null;
     paint();
     await Promise.all([
-      loadSettings().then(paint),
+      loadSettings().then(() => wanted.remote ? checkRemote() : paint()),
       loadRows(refresh).then(paint),
+      remoteRuntimes?.load(),
     ]);
     paint();
   }
@@ -458,8 +504,12 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     if (!memory) return;
     const prefs = memory.prefs();
     prefs.folderId = wanted.folderId;
-    if (wanted.runtime) prefs.runtime = wanted.runtime;
-    prefs.models = { ...prefs.models, ...wanted.models };
+    prefs.remote = wanted.remote;
+    if (wanted.remote) prefs.machines = { ...prefs.machines, [wanted.remote.machine]: remoteChoice };
+    else {
+      if (wanted.runtime) prefs.runtime = wanted.runtime;
+      prefs.models = { ...prefs.models, ...wanted.models };
+    }
     memory.savePrefs(prefs);
   }
 
@@ -471,18 +521,89 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     remember();
   }
 
+  function keepRemoteChoice(change) {
+    remoteChoice = { runtime: chosen.runtime, models: keepShown(remoteChoice.models ?? {}, chosen, change) };
+  }
+
+  async function checkRemote(retryConnection = false) {
+    probe?.abort();
+    const target = wanted.remote;
+    if (!target || pageSignal.aborted || !dialog.open) return false;
+    const mine = new AbortController();
+    probe = mine;
+    const current = () => probe === mine && !mine.signal.aborted && !pageSignal.aborted && dialog.open;
+    checkingRemote = true;
+    remoteProblem = null;
+    paint();
+    try {
+      const loaded = await remoteRuntimes.load();
+      if (!current()) return false;
+      const machine = currentMachine();
+      const block = launchBlock(target, machine, null);
+      if (loaded.status !== "done") remoteProblem = loaded.error ?? { message: "Couldn’t check this machine. Check again." };
+      else if (block && (!machine?.launch.allowed || !machine.folders.some((f) => f.id === target.target)
+        || !["check", "wait", "refresh", "retry"].includes(block.remedy))) remoteProblem = block;
+      else {
+        if (retryConnection && machine.availability === "offline") await remoteRuntimes.refresh(target.machine);
+        if (!current()) return false;
+        const result = await remoteRuntimes.check(target.machine);
+        if (!current()) return false;
+        const checked = currentMachine();
+        remoteProblem = launchBlock(target, checked, null) ?? result?.error ?? checked?.readiness.problem
+          ?? (result?.status !== "done" ? { message: "Couldn’t check this machine. Check again." } : null);
+        if (!remoteProblem) await liveRemote.checkFolder(target.machine, target.target, { signal: mine.signal });
+      }
+    } catch (failure) {
+      if (current()) remoteProblem = describeError(failure, currentMachine()?.destination);
+    } finally {
+      if (current()) {
+        checkingRemote = false;
+        paint();
+      }
+    }
+    return current() && !remoteProblem;
+  }
+
+  function chooseDestination(remote, folderId = wanted.folderId) {
+    probe?.abort();
+    if (wanted.remote) remember();
+    remoteChoice = memory?.prefs().machines?.[remote?.machine] ?? {};
+    checkingRemote = Boolean(remote);
+    remoteProblem = null;
+    error.textContent = "";
+    choose({ remote, folderId });
+    if (remote) checkRemote();
+  }
+
   function chooseFolder(value) {
     if (value === ADD) pick();
-    else if (value === ADD_REMOTE) remoteAdd.open(repository.trigger);
-    else choose({ folderId: Number(value) });
+    else if (value === ADD_REMOTE) remoteAdd.open(repository.trigger, null, (target) => {
+      if (dialog.open && !pageSignal.aborted) chooseDestination(remoteSelection(target.machine, target.id));
+    });
+    else if (value.startsWith(REMOTE)) {
+      const id = value.slice(REMOTE.length);
+      const machine = machines().find((m) => m.folders.some((f) => f.id === id));
+      if (machine) chooseDestination(remoteSelection(machine.id, id));
+    } else chooseDestination(null, Number(value));
   }
-  // The runtime's own last model and effort come with it.
+
   function chooseRuntime(value) {
-    choose({ runtime: value });
+    if (!wanted.remote) return choose({ runtime: value });
+    remoteChoice = { ...remoteChoice, runtime: value };
+    paint();
+    remember();
   }
+
   // Also without a change, to record what is on screen.
   function chooseModel(change) {
-    choose({ runtime: chosen.runtime, models: keepShown(wanted.models, chosen, change) });
+    if (!wanted.remote) return choose({ runtime: chosen.runtime, models: keepShown(wanted.models, chosen, change) });
+    if (change?.model) {
+      const next = chosen.groups.flatMap((group) => group.models).find((m) => m.key === change.model);
+      if (!next?.efforts.includes(chosen.effort)) change = { ...change, effort: "" };
+    }
+    keepRemoteChoice(change);
+    paint();
+    remember();
   }
 
   prompt.addEventListener("keydown", (event) => {
@@ -512,8 +633,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       if (added) {
         error.textContent = "";
         await loadSettings();
-        wanted = { ...wanted, folderId: added.id };
-        remember();
+        chooseDestination(null, added.id);
       }
     } catch (failure) {
       console.error(failure);
@@ -529,9 +649,10 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   async function stale(request) {
     let timer;
     const late = new Promise((resolve) => { timer = setTimeout(resolve, CHECK_MS, false); });
-    const checked = await Promise.race([loadRows(true), late]);
+    const checked = await Promise.race([wanted.remote ? checkRemote() : loadRows(true), late]);
     clearTimeout(timer);
     if (!checked) return "unchecked";
+    if (chosen?.incompatibleEffort) return "selection";
     if (["runtime", "model", "effort"].some((k) => chosen[k] !== request[k])) return "selection";
     await settleDraft(memory, card.id);
     return null;
@@ -570,7 +691,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     event.preventDefault();
     if (!ready()) return;
     const request = {
-      folderId: wanted.folderId, runtime: chosen.runtime, model: chosen.model,
+      ...launchDestination(wanted), runtime: chosen.runtime, model: chosen.model,
       effort: chosen.effort, prompt: prompt.value, mode: settings.permissionMode,
     };
     // What was clicked: the draft may be replaced while the checks below wait.
@@ -595,7 +716,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       uncertain = null;
     }
     const reason = await stale(request);
-    if (reason) return stay(CHANGED[reason]);
+    if (reason) return stay(remoteProblem?.message ?? CHANGED[reason]);
     // Checked and claimed in one step, so that two tabs cannot each make a key.
     const claimed = await navigator.locks.request(scoped(`lunar.launch.${card.id}`), () => {
       const next = claim(memory.draft(card.id), request.prompt, shown, () => crypto.randomUUID());
@@ -627,10 +748,13 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     // not it received the prompt.
     const seen = run && await inspect(run);
     if (seen?.result === "live" || seen?.result === "delivered") return succeed(key, seen);
+    const remoteFailure = wanted.remote && failure && !LAUNCH_ERRORS[failure.code]
+      ? describeError(failure, currentMachine()?.destination) : null;
+    const remoteRefusal = remoteFailure && remoteFailure.code !== "unknown" && remoteFailure.code !== "timeout";
     // No status, or an unexplained server error: the run may exist. So may the
     // delivery of an ended run that cannot be read yet.
     const unknown = seen ? seen.result === "waiting"
-      : failure.code !== "launch_failed" && !(failure.status < 500) && !LAUNCH_ERRORS[failure.code];
+      : failure?.code !== "launch_failed" && !(failure?.status < 500) && !LAUNCH_ERRORS[failure?.code] && !remoteRefusal;
     // A key Lunar made no run for stays claimed: a delayed request may use it.
     if (run) memory.update(card.id, (draft) => unknown ? follow(draft, key, run.id) : drop(draft, key));
     if (failure?.code === "card_busy") {
@@ -639,7 +763,8 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     }
     // The new mode is on screen before Start can be clicked again.
     if (failure?.code === "mode_changed") await loadSettings();
-    stay(unknown ? unconfirmed : LAUNCH_ERRORS[failure?.code] ?? failed);
+    if (remoteRefusal) remoteProblem = remoteFailure;
+    stay(unknown ? unconfirmed : (remoteRefusal ? remoteFailure.message : LAUNCH_ERRORS[failure?.code]) ?? failed);
     uncertain = unknown ? { key, rev } : null;
     if (failure?.code?.startsWith("folder_")) loadSettings().then(paint);
   });
@@ -656,11 +781,18 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     if (!memory || saving) return;
     reconcile();
     loadSettings().then(paint);
-    loadRows(true).then(paint);
+    if (wanted.remote) checkRemote();
+    else loadRows(true).then(paint);
   };
+  const unsubscribe = remoteRuntimes?.subscribe(paint);
+  const retire = () => { probe?.abort(); paint(); };
+  pageSignal.addEventListener("abort", retire, { once: true });
   window.addEventListener("focus", refresh);
   window.addEventListener("storage", reconcile);
   dialog.addEventListener("close", () => {
+    probe?.abort();
+    unsubscribe?.();
+    pageSignal.removeEventListener("abort", retire);
     window.removeEventListener("focus", refresh);
     window.removeEventListener("storage", reconcile);
     if (!started) onDismissed();

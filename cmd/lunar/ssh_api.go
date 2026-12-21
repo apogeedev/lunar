@@ -507,6 +507,16 @@ func registerSSH(mux *http.ServeMux, app appSession, ssh *sshAccess, mac *macApp
 		v, err := ssh.RevokeTrust(r.Context(), machineOf(r))
 		answer(w, http.StatusOK, v, err)
 	}))
+	mux.HandleFunc("POST /api/ssh/machines/{machine}/folders/{target}/check", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		if !bare(w, r) {
+			return
+		}
+		if err := ssh.checkLaunchDirectory(r.Context(), machineOf(r), board.TargetID(r.PathValue("target"))); err != nil {
+			answer(w, http.StatusNoContent, nil, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
 	mux.HandleFunc("DELETE /api/ssh/machines/{machine}/folders/{target}", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		if !bare(w, r) {
 			return

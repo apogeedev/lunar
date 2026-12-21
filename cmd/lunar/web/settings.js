@@ -149,6 +149,9 @@ export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, 
       paint();
     }
     if (mayOpen && events === dialogEvents && autoOpens(summary) && !autoOpened.has(summary.key) && !document.querySelector("dialog[open]")) {
+      await remoteRuntimes?.load();
+      if (mine !== checks || events !== dialogEvents || document.querySelector("dialog[open]")) return;
+      if (remoteRuntimes?.snapshot().machines.some((machine) => machine.folders.length)) return;
       autoOpened.add(summary.key);
       open({ target: "row" });
     }

@@ -1353,7 +1353,7 @@ startSettings().catch(console.error);
 initProfileMenu({ notice: announce });
 const overviewProfile = profileButton();
 if (overviewProfile) document.querySelector(".content > header").append(overviewProfile);
-initLauncher({ folders: liveFolders, remoteAdd });
+initLauncher({ folders: liveFolders, remoteAdd, remoteRuntimes });
 initConversations({ details: showCard, launch: launchCard, onRuns: notifications.observe, notice: announce });
 // After the conversations' own listener, so the view under the details is right.
 window.addEventListener("popstate", () => {

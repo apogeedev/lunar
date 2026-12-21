@@ -147,7 +147,7 @@ journey: try {
   check("a blank prompt cannot start", await start.isDisabled());
 
   step("Selections");
-  check("signed-out runtimes cannot be chosen", (await launcher.locator('#launch-runtime-menu [data-value="opencode"][aria-disabled=true]').textContent()) === "OpenCodeSigned out");
+  check("signed-out runtimes cannot be chosen", (await launcher.locator('#launch-runtime-menu [data-value="opencode"][aria-disabled=true]').textContent()) === "OpenCodeSigned out Open Settings → Runtimes to sign in.");
   check("all models are offered", (await options("#launch-model").count()) === 12);
   await chooseOption(launcher, "#launch-effort", "high");
   await chooseOption(launcher, "#launch-runtime", "codex");

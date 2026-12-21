@@ -158,8 +158,8 @@ export async function loadRunByKey(card, key) {
   return (await session(path, { signal: AbortSignal.timeout(10000) })).json();
 }
 
-// Starts a run on a card. `body` is { key, folderId, runtime, model, effort,
-// prompt }; repeating a key returns the run it first made. A launch that is not
+// Starts a run on a card. `body` is { key, folderId or targetId, runtime, model, effort,
+// prompt, mode }; repeating a key returns the run it first made. A launch that is not
 // answered in time throws with the code "timeout": Lunar may have made the run.
 export async function launchRun(card, body) {
   try {
@@ -790,6 +790,8 @@ export const liveRemote = {
   refresh: (machine, options) => sshPost(`${machinePath(machine)}/refresh`, {}, { limit: SSH_CONTACT_MS, ...options }),
   revokeTrust: (machine) => sshRequest(`${machinePath(machine)}/trust`, { method: "DELETE" }),
   remove: (machine) => sshRequest(machinePath(machine), { method: "DELETE" }),
+  checkFolder: (machine, target, options) =>
+    sshPost(`${machinePath(machine)}/folders/${encodeURIComponent(target)}/check`, {}, options),
   forgetFolder: (machine, target) =>
     sshRequest(`${machinePath(machine)}/folders/${encodeURIComponent(target)}`, { method: "DELETE" }),
   uninstall: (machine, token) => sshPost(`${machinePath(machine)}/uninstall`, { confirmed: true, token }, { limit: SSH_CONTACT_MS }),

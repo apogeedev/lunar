@@ -43,14 +43,16 @@ export function createMenu({ id, label, above = false, onChoose, decorate }, att
   function option(item) {
     const mark = item.add ? PLUS : item.selected ? CHECK : "";
     return el("div", {
-      id: `${id}-option-${items.indexOf(item)}`, class: "menu-item", role: "option", "data-value": item.value,
+      id: `${id}-option-${items.indexOf(item)}`, class: item.wrap ? "menu-item menu-item-wrap" : "menu-item", role: "option", "data-value": item.value,
       "aria-selected": String(Boolean(item.selected)), ...(item.disabled ? { "aria-disabled": "true" } : {}),
+      ...(item.guidance ? { title: [item.note, item.guidance].filter(Boolean).join(" "), "aria-description": item.guidance } : {}),
     },
       el("span", { class: "menu-mark" }, ...(mark ? [icon(mark, 14, 1.8, { "stroke-linecap": "round", "stroke-linejoin": "round" })] : [])),
       ...[decorate?.(item)].filter(Boolean),
+      ...(item.marker ? [el("span", { class: "menu-remote" }, item.marker)] : []),
       el("span", { class: "menu-label", title: item.label }, item.label),
       ...(item.note || item.path ? [el("span", { class: "menu-note" },
-        ...(item.note ? [el("span", {}, item.path ? `${item.note} ·\u00a0` : item.note)] : []),
+        ...(item.note ? [el("span", {}, item.path ? `${item.note} ·\u00a0` : item.note, ...(item.wrap && item.guidance ? [` ${item.guidance}`] : []))] : []),
         ...(item.path ? [pathText(item.path)] : []))] : []));
   }
 

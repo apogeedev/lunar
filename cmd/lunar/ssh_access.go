@@ -359,6 +359,42 @@ func (s *sshAccess) Lease(ctx context.Context, id board.MachineID) (*connmgr.Lea
 	return s.manager.Acquire(ctx, s.key(id))
 }
 
+// checkLaunchDirectory checks only the canonical path of a saved target.
+func (s *sshAccess) checkLaunchDirectory(ctx context.Context, machine board.MachineID, target board.TargetID) error {
+	where, err := s.PrepareLaunch(ctx, target)
+	if err != nil {
+		return err
+	}
+	if where.Machine != machine {
+		return board.ErrTargetNotFound
+	}
+	ctx, cancel := context.WithTimeout(ctx, inspectTimeout)
+	defer cancel()
+	lease, err := s.Lease(ctx, machine)
+	if err != nil {
+		return launch.ErrRemoteUnavailable
+	}
+	defer lease.Release()
+	if lease.Remote().ID() != where.Identity {
+		return launch.ErrRemoteChanged
+	}
+	caller, err := callerOf(lease.Link())
+	if err != nil {
+		return launch.ErrRemoteRelay
+	}
+	path, err := remote.ValidateDir(ctx, caller, remote.PathArgs{Base: "/", Rel: strings.TrimPrefix(where.Dir, "/")})
+	var refused *remote.PathError
+	switch {
+	case errors.As(err, &refused):
+		return launch.ErrRemoteDirectory
+	case err != nil:
+		return launch.ErrRemoteUnavailable
+	case path != where.Dir:
+		return launch.ErrRemoteDirectory
+	}
+	return nil
+}
+
 // callerOf is what path requests go through on a link.
 func callerOf(l connmgr.Link) (remote.Caller, error) {
 	switch l := l.(type) {

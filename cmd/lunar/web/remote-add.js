@@ -43,12 +43,12 @@ function field(id, label, placeholder, value, onAccept) {
 }
 
 // One controller per page. open() is shared by the launcher and Settings.
-// onSaved receives the persisted target, once, without selecting it for launch.
+// A caller can receive the persisted target once for its own selection.
 export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRuntimes({ client }), onSaved = () => {} } = {}) {
   const draft = { destination: "", directory: "" };
   let active = null;
 
-  function open(returnTo = document.activeElement, machine = null) {
+  function open(returnTo = document.activeElement, machine = null, savedTarget = onSaved) {
     if (active || switchActive()) return;
     const release = holdBusy("Add remote target");
     const returnDialog = returnTo?.closest("dialog");
@@ -161,7 +161,7 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
       if (phase === "done" && view?.target && !saved) {
         saved = true;
         if (!machine) Object.assign(draft, { destination: "", directory: "" });
-        onSaved(view.target, view.destination);
+        savedTarget(view.target, view.destination);
         if (!closing) {
           paintRuntimes();
           runtimes.load().then(() => runtimes.check(view.machine));

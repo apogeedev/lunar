@@ -1,6 +1,7 @@
 // The launcher's rules and what it keeps in the browser. No DOM, so it is unit
 // tested in node.
-import { describeRow } from "./runtimes-model.js";
+import { describeReadiness, launchBlock, normalizeTarget } from "./remote-model.js";
+import { launchRuntime } from "./runtimes-model.js";
 
 // Blank as the server defines it. trim() differs: it keeps U+0085 and drops U+FEFF.
 export const isBlank = (text) => !/\P{White_Space}/u.test(text);
@@ -79,10 +80,13 @@ export function memoryOn(records) {
   // { folderId, runtime, models: { runtime: { model, effort } } }
   function prefs() {
     const saved = read("launch", "") ?? {};
+    const remote = normalizeTarget(saved.remote);
     return {
       folderId: Number.isInteger(saved.folderId) ? saved.folderId : null,
       runtime: string(saved.runtime),
       models: isObject(saved.models) ? saved.models : {},
+      ...(remote?.kind === "remote" ? { remote } : {}),
+      ...(isObject(saved.machines) ? { machines: saved.machines } : {}),
     };
   }
 
@@ -191,19 +195,56 @@ export function modelGroups(row) {
 // Only an installed, supported and signed-in runtime can be chosen. `effort` is
 // empty for a model without an effort choice.
 export function select(rows, wanted) {
-  const runtimes = rows.map((row) => {
-    const { id, name, configured, status } = describeRow(row);
-    return { id, name, ready: configured, status };
+  return selectAgent(rows.map(launchRuntime), rows, wanted);
+}
+
+const ACTION_TEXT = {
+  install: "Install in Settings → Targets.",
+  update: "Update in Settings → Targets.",
+  sign_in: "Open Settings → Targets to sign in.",
+  check: "Check again.",
+  refresh: "Check again.",
+  authorize: "Review access in Settings → Targets.",
+  open_terminal: "Review connection guidance in Settings → Targets.",
+  update_lunar: "Update Lunar.",
+};
+
+// Every runtime is visible even when the machine or its catalog is unavailable.
+export function selectRemote(target, machine, wanted, problem) {
+  const readiness = machine?.readiness;
+  const rows = readiness?.runtimes ?? [];
+  const runtimes = describeReadiness(target.machine, null).runtimes.map(({ id, name }) => {
+    const row = rows.find((row) => row.id === id);
+    const block = problem ?? launchBlock(target, machine, readiness, { runtime: id })
+      ?? (!readiness.tools.some((tool) => tool.id === "tmux") ? { message: "tmux readiness is unknown.", remedy: "check" } : null)
+      ?? (row?.models.state !== "ready" || !modelGroups(row).length
+        ? { message: "No confirmed models are available.", remedy: "check" } : null);
+    return { id, name, ready: !block, status: block?.message, guidance: ACTION_TEXT[block?.remedy] };
   });
+  return selectAgent(runtimes, rows, wanted ?? {}, true);
+}
+
+export const remoteSelection = (machine, folder) => normalizeTarget({ kind: "remote", machine, target: folder });
+
+export function launchDestination({ folderId, remote }) {
+  return remote ? { targetId: remote.target } : { folderId };
+}
+
+function selectAgent(runtimes, rows, wanted, strict = false) {
   const ready = runtimes.filter((r) => r.ready);
-  const runtime = (ready.find((r) => r.id === wanted.runtime) ?? ready[0])?.id ?? "";
-  const groups = modelGroups(rows.find((row) => row.id === runtime));
+  const runtime = strict && wanted.runtime ? wanted.runtime
+    : (ready.find((r) => r.id === wanted.runtime) ?? ready[0])?.id ?? "";
+  const usable = ready.some((r) => r.id === runtime);
+  const groups = usable ? modelGroups(rows.find((row) => row.id === runtime)) : [];
   const models = groups.flatMap((group) => group.models);
   const last = wanted.models?.[runtime] ?? {};
-  const model = models.find((m) => m.key === last.model) ?? models[0];
+  const model = models.find((m) => m.key === last.model) ?? (strict && last.model ? undefined : models[0]);
   const efforts = model?.efforts ?? [];
-  const effort = [last.effort, model?.defaultEffort, "medium", efforts[0]].find((e) => efforts.includes(e)) ?? "";
-  return { runtimes, runtime, groups, model: model?.key ?? "", efforts, effort };
+  const incompatibleEffort = Boolean(strict && model && last.effort && !efforts.includes(last.effort));
+  const effort = incompatibleEffort ? ""
+    : [last.effort, model?.defaultEffort, "medium", efforts[0]].find((e) => efforts.includes(e)) ?? "";
+  return { runtimes, runtime, groups, model: model?.key ?? "", efforts, effort,
+    ...(strict ? { incompatibleEffort } : {}) };
 }
 
 // The remembered `models` with the selection on screen, `chosen` by select(), and

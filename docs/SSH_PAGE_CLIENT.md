@@ -77,11 +77,13 @@ aliases, and `liveRemote.changes(machine)` the changes that the server keeps.
 ## Add remote target
 
 `createRemoteAdd({client, runtimes, onSaved})` creates the page's shared dialog controller.
-Call `open(returnTo)` from the launcher or Settings, passing the element that should
-regain focus on dismissal. The controller shares the draft between entry points.
-`onSaved(target, destination)` runs once on a successful registration, before the
-readiness check finishes. The launcher can use that callback when remote selection
-is wired up.
+Pass the element that should regain focus on dismissal to `open(returnTo)`.
+Unrestricted setup shares a draft between entry points. Settings can pass a
+machine as the second argument to keep the SSH target fixed. Registration calls
+`onSaved(target, destination)` once before the readiness check finishes. The
+launcher supplies a callback as the third argument to select the new directory.
+It checks the shared machine readiness and the saved directory before enabling
+Start and again when Start is pressed.
 
 Settings → Targets lists one collapsed row per saved destination in the profile.
 Opening Settings reads the saved list, and expanding a row reads cached readiness.

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { FIXTURES } from "../../cmd/lunar/web/fixtures.js";
-import { bannerText, classify, describeRow, modelPills } from "../../cmd/lunar/web/runtimes-model.js";
+import { autoOpens, bannerText, classify, describeRow, modelPills } from "../../cmd/lunar/web/runtimes-model.js";
 
 const summary = (name) => classify(FIXTURES[name]());
 const count = (groups) => groups.reduce((n, g) => n + g.models.length, 0);
@@ -12,6 +12,8 @@ test("none installed offers install links for all three and auto-opens", () => {
   assert.deepEqual(s.rows.map((r) => r.action.kind), ["install", "install", "install"]);
   assert.ok(s.rows.every((r) => r.action.href.startsWith("https://")));
   assert.equal(s.affected.length, 0);
+  assert.equal(autoOpens(s), true);
+  assert.equal(autoOpens(classify({ runtimes: [] })), false);
 });
 
 test("zero signed in asks for login; outdated shows Update required first", () => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claim, createMemory, edit, follow, isBlank, keepShown, modelGroups, select, settle } from "../../cmd/lunar/web/launch-model.js";
+import { claim, createMemory, edit, follow, isBlank, keepShown, launchDestination, modelGroups, remoteSelection, select, selectRemote, settle } from "../../cmd/lunar/web/launch-model.js";
 
 const row = (id, models, extra = {}) => ({
   id, name: id, install: { state: "installed" }, version: { state: "supported" }, auth: { state: "signed_in" },
@@ -242,4 +242,48 @@ test("a submission is followed until its delivery is known", () => {
 test("blankness matches the server", () => {
   assert.ok(isBlank(" \n\t\u0085"));
   assert.ok(!isBlank("﻿"));
+});
+
+test("remote choices require current machine tools and a confirmed model catalog", () => {
+  const target = remoteSelection("m1", "t1");
+  const readiness = { machine: "m1", state: "known", current: true,
+    tools: [{ id: "tmux", state: "ready" }],
+    runtimes: [
+      { id: "claude", state: "signed_out", message: "Sign-in required.", action: { kind: "sign_in" } },
+      { ...rows[1], state: "ready", models: { ...rows[1].models, state: "ready" } },
+      { ...rows[2], state: "ready", models: { ...rows[2].models, state: "not_checked" } },
+    ] };
+  const machine = { id: "m1", folders: [{ id: "t1" }], availability: "online",
+    launch: { allowed: true }, readiness };
+  const selected = selectRemote(target, machine, {});
+  assert.deepEqual(selected.runtimes.map((r) => r.ready), [false, true, false]);
+  assert.match(selected.runtimes[0].guidance, /sign in/);
+  assert.deepEqual([selected.runtime, selected.model, selected.effort], ["codex", "c", "xhigh"]);
+
+  const wanted = { runtime: "codex", models: { codex: { model: "c", effort: "xhigh" } } };
+  const old = selectRemote(target, { ...machine, readiness: { ...readiness, current: false } }, wanted);
+  assert.equal(old.model, "");
+  assert.equal(old.runtimes.every((r) => !r.ready), true);
+
+  const incompatible = selectRemote(target, machine, { ...wanted, models: { codex: { model: "d", effort: "xhigh" } } });
+  assert.equal(incompatible.incompatibleEffort, true);
+  assert.equal(incompatible.effort, "");
+  const removed = selectRemote(target, machine, { ...wanted, models: { codex: { model: "gone" } } });
+  assert.equal(removed.model, "");
+  assert.equal(removed.groups[0].models.length, 2);
+  assert.equal(selectRemote(target, machine, { runtime: "claude" }).runtime, "claude");
+});
+
+test("remote launcher preferences preserve the local choice and are scoped by instance", () => {
+  const storage = fakeStorage();
+  const memory = createMemory(() => storage, "one");
+  const remote = remoteSelection("m1", "t1");
+  const prefs = { folderId: 42, runtime: "claude", models: { claude: { model: "local" } },
+    remote, machines: { m1: { runtime: "codex", models: { codex: { model: "remote", effort: "high" } } } } };
+  memory.savePrefs(prefs);
+  assert.deepEqual(memory.prefs(), prefs);
+  assert.deepEqual(launchDestination(memory.prefs()), { targetId: "t1" });
+  memory.savePrefs({ ...prefs, remote: null });
+  assert.deepEqual(launchDestination(memory.prefs()), { folderId: 42 });
+  assert.equal(createMemory(() => storage, "two").prefs().machines, undefined);
 });
