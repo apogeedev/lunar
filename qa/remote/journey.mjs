@@ -182,8 +182,17 @@ async function conversation(base, lab, lunars) {
   await check(all);
   step(`resynced at event ${behind} of ${a.want.length}, still mid-turn: every transcript is the agent's own record, no event missing, repeated or out of order`);
 
-  const ended = await one.end(a.id);
-  assert.equal(ended.endReason, "stopped");
+  const stop = async (r) => {
+    // End acknowledges the stop before the relay has necessarily finished it.
+    const ack = await r.lunar.end(r.id);
+    assert.equal(ack.id, r.id);
+    const ended = await until("the graceful stop", async () => {
+      const run = await r.lunar.latest(r.card);
+      return run.id === r.id && run.state === "ended" && run;
+    });
+    assert.equal(ended.endReason, "stopped");
+  };
+  await stop(a);
   await until("the agent to be gone", async () => !(await lab.agents()).some((x) => x.run === a.id));
   assert.deepEqual((await lab.agents()).map((x) => x.run).sort(), [b.id, c.id].sort(), "the others go on");
   assert.equal((await one.latest(a.card)).state, "ended");
@@ -194,7 +203,7 @@ async function conversation(base, lab, lunars) {
   await lab.disconnect();
   await until("the connection to be lost", async () => (await two.latest(c.card)).disconnected);
   await until("the connection to be back", async () => !(await two.latest(c.card)).disconnected);
-  for (const r of [b, c]) assert.equal((await r.lunar.end(r.id)).endReason, "stopped");
+  for (const r of [b, c]) await stop(r);
   await until("no agent", async () => (await lab.agents()).length === 0);
   await check(all);
   await quiet("after the runs ended");
