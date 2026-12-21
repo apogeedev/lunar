@@ -461,8 +461,8 @@ export function createAttempt({
     if (stopped) return; // the board is no longer shown
     phase = "lost";
     busy = null;
-    onChange();
     if (thrown.status === 404) end();
+    onChange();
   }
 
   async function follow() {

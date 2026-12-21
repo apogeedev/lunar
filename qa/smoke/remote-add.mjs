@@ -37,16 +37,19 @@ try {
           delayed = () => send({ names: ["obsolete"] }).catch(() => {});
           return;
         }
-        return send({ names: ["app"] });
+        return send({ names: ["app", "app-two"] });
       case "/api/ssh/setups": {
         starts++;
         const { destination, directory } = route.request().postDataJSON();
+        if (!destination) return send({ error: "invalid_destination", reason: "empty" }, 400);
         if (destination.startsWith("-")) return send({ error: "invalid_destination", reason: "option" }, 400);
+        if (!directory) return send({ error: "invalid_directory", reason: "empty" }, 400);
         setup = { id: "s1", machine: "m1", destination, directory, canonical, state: "testing",
           steps: [{ id: "resolve", status: "ok" }, { id: "connect", status: "running" }] };
         return send(setup, 201);
       }
       case "/api/ssh/setups/s1":
+        if (outcome === "gone") return send({ error: "setup_not_found" }, 404);
         if (outcome === "missing") return send({ ...setup, state: "failed", problem: problem("directory_absent", "edit_directory") });
         if (outcome === "mfa") return send({ ...setup, state: "failed", problem: problem("authentication", "open_terminal") });
         return send({ ...setup, state: "confirm", confirm: { token: "fixture", relay: { arch: "amd64" }, board: true } });
@@ -109,10 +112,24 @@ try {
   await entry.click();
   assert.equal(await dir.inputValue(), "~/code/a");
 
+  await fill(ssh, "");
+  await test.click();
+  await text("Enter an SSH alias or user@hostname.");
+  assert.equal(await ssh.getAttribute("aria-invalid"), "true");
   await fill(ssh, "-invalid");
   await test.click();
   await text("can’t start with a dash");
   await fill(ssh, "dev@lab.example.invalid");
+  await fill(dir, "");
+  await test.click();
+  await text("Enter a directory on the machine.");
+  assert.equal(await dir.getAttribute("aria-invalid"), "true");
+  await fill(dir, "~/code/a");
+  outcome = "gone";
+  await test.click();
+  await text("This setup has ended. Start it again.");
+  assert.equal(await dialog.getByRole("button", { name: "Check setup status" }).count(), 0);
+  outcome = "missing";
   await test.click();
   await text("Choose an existing directory before saving or launching.");
   assert.equal(await dir.getAttribute("aria-invalid"), "true");
@@ -144,9 +161,23 @@ try {
   assert.equal(await ssh.inputValue(), "dev@lab.example.invalid");
   await fill(ssh, "lab");
   await fill(dir, "~/code/a");
-  await text("~/code/app");
+  const ghost = dialog.locator(".remote-ghost").last();
+  await dialog.getByText("~/code/app", { exact: true }).waitFor();
+  const beforeAccept = suggests;
+  const repeat = page.waitForRequest((r) => r.url().endsWith("/directories/suggest"), { timeout: 300 })
+    .then(() => true, (error) => {
+      if (error.name !== "TimeoutError") throw error;
+      return false;
+    });
   await dir.press("Tab");
   assert.equal(await dir.inputValue(), "~/code/app");
+  assert.equal(await focused(dir), true);
+  assert.equal(await repeat, false);
+  assert.equal(await ghost.textContent(), "");
+  await dir.press("Tab");
+  assert.equal(await focused(dialog.getByRole("button", { name: "Cancel", exact: true })), true);
+  assert.equal(await dir.inputValue(), "~/code/app");
+  assert.equal(suggests, beforeAccept);
   delay = true;
   const requested = page.waitForRequest((r) => r.url().endsWith("/directories/suggest") && r.postDataJSON().prefix === "~/code/o");
   await fill(dir, "~/code/o");
@@ -164,7 +195,7 @@ try {
   await text("Not installed");
   await text("Signed out");
   await text("You can finish runtime setup later.");
-  assert.deepEqual([starts, confirms], [5, 1]);
+  assert.deepEqual([starts, confirms], [8, 1]);
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
   assert.equal(await prompt.inputValue(), "Keep this launch draft");

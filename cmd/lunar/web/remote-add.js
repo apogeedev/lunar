@@ -30,7 +30,7 @@ export function remoteReadinessSlot(readiness, actionFor = () => null) {
         ...[actionFor(row.action)].filter(Boolean)))));
 }
 
-function field(id, label, placeholder, value) {
+function field(id, label, placeholder, value, onAccept) {
   const ghost = el("span", { class: "remote-ghost", "aria-hidden": "true" });
   const input = el("input", { id, placeholder, required: "", autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
   input.value = value;
@@ -50,7 +50,7 @@ function field(id, label, placeholder, value) {
     event.preventDefault();
     input.value = suggestion;
     show();
-    input.dispatchEvent(new Event("input", { bubbles: true }));
+    onAccept();
   });
   return { node, input, show, atEnd };
 }
@@ -74,13 +74,13 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
     const returnDialog = returnTo?.closest("dialog");
     const returnKey = returnTo?.dataset.focus;
     const lifetime = new AbortController();
-    const ssh = field("remote-destination", "SSH target", "SSH alias or user@hostname", draft.destination);
-    const dir = field("remote-directory", "Working directory", "/path/to/project or ~/project", draft.directory);
+    const ssh = field("remote-destination", "SSH target", "SSH alias or user@hostname", draft.destination, acceptCompletion);
+    const dir = field("remote-directory", "Working directory", "/path/to/project or ~/project", draft.directory, acceptCompletion);
     const guide = el("div", { class: "remote-guide", hidden: "", tabindex: "-1" });
     const live = el("p", { class: "visually-hidden", role: "status" });
     const test = el("button", { type: "submit", class: "primary" }, "Test connection");
     const close = button("Cancel", {}, dismiss);
-    const form = el("form", { class: "dialog-body" }, ssh.node, dir.node, guide, live,
+    const form = el("form", { class: "dialog-body", novalidate: "" }, ssh.node, dir.node, guide, live,
       el("div", { class: "remote-actions" }, close, test));
     const dialog = el("dialog", { class: "remote-add", "aria-labelledby": "remote-add-title" },
       el("div", { class: "dialog-strip" }, el("h2", { id: "remote-add-title" }, "Add remote target")), form);
@@ -139,6 +139,10 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
       if (announced !== value) live.textContent = announced = value;
     }
 
+    function canTestAgain({ phase, error }) {
+      return TERMINAL.includes(phase) || (phase === "lost" && error?.code === "setup_not_found");
+    }
+
     function confirmButtons(asked) {
       const actions = [];
       if (asked.board) {
@@ -159,7 +163,8 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
 
     function paint() {
       if (!attempt) return;
-      const { view, phase, error, busy } = attempt.state();
+      const state = attempt.state();
+      const { view, phase, error, busy } = state;
       if (phase === "done" && view?.target && !saved) {
         saved = true;
         Object.assign(draft, { destination: "", directory: "" });
@@ -176,7 +181,7 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
       rendered = key;
       const focused = document.activeElement;
       const inGuide = guide.contains(focused);
-      const editing = TERMINAL.includes(phase) && !saved;
+      const editing = canTestAgain(state) && !saved;
       ssh.input.readOnly = dir.input.readOnly = !editing;
       test.hidden = saved;
       test.disabled = !editing;
@@ -250,7 +255,7 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
     }
 
     function changed() {
-      if (attempt && TERMINAL.includes(attempt.state().phase) && !saved) {
+      if (attempt && canTestAgain(attempt.state()) && !saved) {
         attempt = null;
         guide.hidden = true;
         test.textContent = "Test connection";
@@ -259,6 +264,11 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
       }
       draft.destination = ssh.input.value;
       draft.directory = dir.input.value;
+    }
+
+    function acceptCompletion() {
+      changed();
+      abortSuggestion();
     }
 
     ssh.input.addEventListener("input", (event) => {
@@ -287,7 +297,7 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
     }
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      if (ime || saved || attempt && !TERMINAL.includes(attempt.state().phase)) return;
+      if (ime || saved || attempt && !canTestAgain(attempt.state())) return;
       abortSuggestion();
       ssh.show();
       focusGuide = true;

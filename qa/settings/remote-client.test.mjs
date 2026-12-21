@@ -19,9 +19,10 @@ const calls = () => sent.filter((r) => r.path !== "/api/session");
 const reset = (next) => { sent.length = 0; answer = next; };
 
 test("each operation is its route, with only the fields that the route takes", async () => {
-  reset((path) => [200, { aliases: ["lab"], machines: [], changes: [] }]);
+  reset(() => [200, { aliases: ["lab"], machines: [], changes: [], names: ["app"] }]);
   assert.deepEqual(await liveRemote.aliases(), ["lab"]);
   assert.deepEqual(await liveRemote.machines(), []);
+  assert.deepEqual(await liveRemote.suggestDirectories("m1", "~/a"), ["app"]);
   await liveRemote.refresh("m1");
   await liveRemote.runtimes("m1");
   await liveRemote.checkRuntimes("m1");
@@ -40,6 +41,7 @@ test("each operation is its route, with only the fields that the route takes", a
   assert.equal(await liveRemote.remove("m/1"), null);
   assert.deepEqual(calls().map((r) => [r.method, r.path.replace("/api/ssh", ""), r.body]), [
     ["GET", "/aliases", undefined], ["GET", "/machines", undefined],
+    ["POST", "/machines/m1/directories/suggest", { prefix: "~/a" }],
     ["POST", "/machines/m1/refresh", {}], ["GET", "/machines/m1/runtimes", undefined],
     ["POST", "/machines/m1/runtimes/check", {}],
     ["POST", "/setups", { destination: "lab", directory: "~/a" }], ["POST", "/machines/m1/authorize", {}],
@@ -50,6 +52,19 @@ test("each operation is its route, with only the fields that the route takes", a
     ["DELETE", "/machines/m1/trust", undefined], ["DELETE", "/machines/m%2F1", undefined],
   ]);
   assert.ok(calls().every((r) => r.token), "every one has the session");
+});
+
+test("directory suggestions time out at 200 ms", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  reset(() => new Promise(() => {}));
+  const pending = liveRemote.suggestDirectories("m1", "~/a").catch((error) => error);
+  const waiting = Symbol("waiting");
+  const result = () => Promise.race([pending, new Promise((resolve) => setImmediate(() => resolve(waiting)))]);
+  t.mock.timers.tick(199);
+  assert.equal(await result(), waiting);
+  t.mock.timers.tick(1);
+  assert.equal((await result()).code, "timeout");
+  assert.equal(calls().length, 1);
 });
 
 test("a refused session is renewed once and the request sent once more", async () => {
