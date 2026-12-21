@@ -926,3 +926,138 @@ func TestNotifyIsOrderedForASlowConsumer(t *testing.T) {
 		t.Fatalf("last delivered %d, current %d", last.Revision, cur.Revision)
 	}
 }
+
+func TestCancelledRefreshKeepsTheLiveRetry(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.fail(k, errUnreach)
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "disconnected", func() bool { return l.state(k) == Disconnected })
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(ctx context.Context) (Link, error) {
+		select {
+		case <-gate:
+			return nil, errUnreach
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	l.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	go l.m.Refresh(ctx, k)
+	eventually(t, "refresh under way", func() bool { return l.state(k) == Probing })
+	cancel()
+	settle()
+	l.heal(k)
+	close(gate)
+	settle()
+	if s, _ := l.m.Snapshot(k); s.NextRetry.IsZero() {
+		t.Fatalf("the retry was lost: %+v", s)
+	}
+	l.clock.Advance(time.Minute)
+	eventually(t, "retried", func() bool { return l.state(k) == Reachable })
+}
+
+func TestOrdinaryAcquireWaitsForRefreshOnBlockedMachines(t *testing.T) {
+	for name, err := range map[string]error{"trust": errHostKey, "unsupported": errPlatform,
+		"authentication": &openssh.Error{Destination: "a", Kind: openssh.ErrAuthentication}} {
+		t.Run(name, func(t *testing.T) {
+			l := newLab(t, nil)
+			k := l.add("i1", "m")
+			l.fail(k, err)
+			if _, e := l.m.Refresh(context.Background(), k); e == nil {
+				t.Fatal("expected a failure")
+			}
+			l.clock.Advance(time.Hour)
+			if _, e := l.m.Acquire(context.Background(), k); !errors.Is(e, ErrNeedsAction) || l.count(k) != 1 {
+				t.Fatalf("%v calls=%d", e, l.count(k))
+			}
+			l.heal(k)
+			if _, e := l.m.Refresh(context.Background(), k); e != nil {
+				t.Fatal(e)
+			}
+			lease, e := l.m.Acquire(context.Background(), k)
+			if e != nil {
+				t.Fatal(e)
+			}
+			lease.Release()
+		})
+	}
+}
+
+func TestStopProfileCancelsActiveCleanup(t *testing.T) {
+	started := make(chan struct{})
+	var ended atomic.Bool
+	l := newLab(t, func(c *Config) {
+		c.Cleanup = func(ctx context.Context, _ Key, _ Link) error {
+			close(started)
+			<-ctx.Done()
+			ended.Store(true)
+			return nil // a callback that ignores the cancellation and reports success
+		}
+	})
+	k := l.add("i1", "m")
+	l.set(k, Demand{Orphans: true})
+	l.m.Start()
+	l.clock.Advance(5 * time.Minute)
+	<-started
+	l.m.StopProfile("i1")
+	eventually(t, "cleanup cancelled", ended.Load)
+	settle()
+	if _, ok := l.m.Snapshot(k); ok {
+		t.Fatal("the machine came back")
+	}
+}
+
+func TestCleanupResultDoesNotLandOnAReplacedRegistration(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	l := newLab(t, func(c *Config) {
+		c.Cleanup = func(context.Context, Key, Link) error {
+			close(started)
+			<-release
+			return nil
+		}
+	})
+	k := l.add("i1", "m")
+	l.set(k, Demand{Orphans: true})
+	l.m.Start()
+	l.clock.Advance(5 * time.Minute)
+	<-started
+	l.m.Remove(k)
+	l.add("i1", "m")
+	close(release)
+	settle()
+	if s, _ := l.m.Snapshot(k); !s.LastCleanup.IsZero() {
+		t.Fatalf("a stale cleanup was recorded: %+v", s)
+	}
+}
+
+func TestWakeChecksAnApparentlyOpenLink(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "reachable", func() bool { return l.state(k) == Reachable })
+	l.clock.Advance(time.Hour)
+	l.fail(k, errUnreach) // the old link has not reported its loss
+	l.m.Wake()
+	eventually(t, "noticed", func() bool { return l.state(k) == Disconnected })
+	if l.count(k) != 2 {
+		t.Fatalf("%d attempts", l.count(k))
+	}
+	if s, _ := l.m.Snapshot(k); s.Connected || s.NextRetry.IsZero() {
+		t.Fatalf("%+v", s)
+	}
+	// A healthy link survives the wake check.
+	l.heal(k)
+	l.clock.Advance(time.Minute)
+	eventually(t, "reachable again", func() bool { return l.state(k) == Reachable })
+	l.m.Wake()
+	settle()
+	if s, _ := l.m.Snapshot(k); s.State != Reachable || !s.Connected {
+		t.Fatalf("%+v", s)
+	}
+}

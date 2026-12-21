@@ -51,6 +51,8 @@ type entry struct {
 	idle       Timer
 	idleGen    int
 	sweeping   bool
+	ctx        context.Context // the registration's lifetime: ends when the machine is dropped
+	cancel     context.CancelFunc
 	retryable  bool // the last failure may be retried by itself
 	everFailed bool
 }
@@ -149,6 +151,7 @@ func (m *Manager) Register(t deploy.Target, g deploy.Grant) Key {
 	e := m.entries[k]
 	if e == nil {
 		e = &entry{key: k, state: NeverChecked}
+		e.ctx, e.cancel = context.WithCancel(m.ctx)
 		m.entries[k] = e
 	}
 	e.target, e.grant = t, g
@@ -303,7 +306,14 @@ func (m *Manager) Wake() {
 		wants := m.cfg.Inventory.Demand(k).Wants()
 		m.mu.Lock()
 		e := m.entries[k]
-		if e != nil && !m.closed && wants && e.link == nil && e.attempt == nil && (e.state == NeverChecked || e.retryable) {
+		switch {
+		case e == nil || m.closed || !wants:
+		case e.attempt != nil:
+			e.attempt.keep = true
+		case e.link != nil:
+			// The link may be stale after sleep without having reported it: check it.
+			m.start(e, true, true)
+		case e.state == NeverChecked || e.retryable:
 			m.begin(e, true)
 		}
 		m.unlock()
@@ -375,6 +385,9 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 		}
 	case cancelled || err != nil && errors.Is(err, context.Canceled):
 		e.state = e.prevState
+		if wants && e.link == nil && e.retryable {
+			m.armRetry(e) // starting this attempt dropped the retry the live work relies on
+		}
 		m.changed(e)
 		a.err = context.Canceled
 	case err != nil:
@@ -575,6 +588,7 @@ func (m *Manager) acquire(ctx context.Context, k Key, md mode) (*Lease, error) {
 		return nil, err
 	}
 	manual := md == refresh
+	wants := m.cfg.Inventory.Demand(k).Wants()
 	m.mu.Lock()
 	e := m.entries[k]
 	switch {
@@ -593,8 +607,8 @@ func (m *Manager) acquire(ctx context.Context, k Key, md mode) (*Lease, error) {
 	}
 	a := e.attempt
 	if a == nil {
-		if md == scheduled && e.state != NeverChecked && !e.retryable {
-			// Trust, authentication and platform failures wait for the user.
+		if !manual && e.state != NeverChecked && !e.retryable {
+			// Trust, authentication and platform failures wait for an explicit refresh.
 			m.mu.Unlock()
 			return nil, ErrNeedsAction
 		}
@@ -602,7 +616,8 @@ func (m *Manager) acquire(ctx context.Context, k Key, md mode) (*Lease, error) {
 			m.mu.Unlock()
 			return nil, ErrCoolingDown
 		}
-		a = m.start(e, false, manual && e.link != nil)
+		// What live work wants is not given up because a caller leaves.
+		a = m.start(e, wants, manual && e.link != nil)
 	}
 	a.waiters++
 	m.unlock()
@@ -663,6 +678,9 @@ func (m *Manager) drop(k Key) {
 	if e.attempt != nil {
 		e.attempt.cancel()
 	}
+	if e.cancel != nil {
+		e.cancel()
+	}
 	if l := e.link; l != nil {
 		e.link = nil
 		l.Close()
@@ -718,16 +736,19 @@ func (m *Manager) sweepDue() {
 
 func (m *Manager) cleanup(k Key, e *entry) {
 	defer func() { m.mu.Lock(); e.sweeping = false; m.mu.Unlock() }()
-	l, err := m.acquire(m.ctx, k, scheduled)
+	l, err := m.acquire(e.ctx, k, scheduled)
 	if err != nil {
 		return
 	}
 	defer l.Release()
-	if err := m.cfg.Cleanup(m.ctx, k, l.Link()); err != nil {
+	if err := m.cfg.Cleanup(e.ctx, k, l.Link()); err != nil {
 		return
 	}
 	m.mu.Lock()
 	defer m.unlock()
+	if m.entries[k] != e {
+		return // stopped, removed or registered again meanwhile
+	}
 	e.lastClean = m.clock.Now().UTC()
 	m.changed(e)
 }
