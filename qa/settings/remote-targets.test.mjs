@@ -246,6 +246,22 @@ test("a read answered during a refresh is not current either", async () => {
   assert.equal(code(s), "not_current");
 });
 
+test("nothing asked and answered while a refresh is at work is current", async () => {
+  const s = await ready();
+  s.store.refresh("m1");
+  s.store.read("m1");
+  await s.answer("runtimes", view("m1"));
+  assert.equal(s.one("m1").readiness.current, false);
+  s.store.check("m1");
+  await s.answer("checkRuntimes", view("m1"));
+  assert.equal(s.one("m1").readiness.current, false);
+  assert.equal(s.open("runtimes").length, 0, "the refresh reads again itself");
+  await s.answer("refresh", machine("m1"));
+  assert.equal(s.one("m1").readiness.current, false);
+  await s.answer("runtimes", view("m1"));
+  assert.equal(code(s), null);
+});
+
 test("no change shown at the end of a refresh allows a launch on what a check found during it", async () => {
   const shown = [];
   const s = setup({ onChange: () => shown.push(code(s)) });
@@ -255,7 +271,7 @@ test("no change shown at the end of a refresh allows a launch on what a check fo
   s.store.refresh("m1");
   s.store.check("m1");
   await s.answer("checkRuntimes", view("m1"));
-  assert.equal(s.one("m1").readiness.current, true);
+  assert.equal(s.one("m1").readiness.current, false);
   await s.answer("refresh", machine("m1"));
   assert.ok(!shown.includes(null));
   assert.equal(code(s), "not_current");
@@ -271,6 +287,41 @@ test("a refresh that fails or is cancelled leaves nothing current", async () => 
   s.store.refresh("m1");
   s.store.cancel("m1");
   assert.equal(code(s), "not_current");
+});
+
+test("a refresh cancelled while it reads again ends as cancelled, and keeps its answer", async () => {
+  const s = await loaded([machine("m1", { state: "disconnected" })]);
+  s.store.select(at("m1"));
+  await s.answer("runtimes", view("m1"));
+  const joined = [s.store.refresh("m1"), s.store.refresh("m1")];
+  await s.answer("refresh", machine("m1"));
+  s.store.cancel("m1");
+  assert.equal(s.open("runtimes")[0].signal.aborted, true);
+  // The read is not answered yet.
+  assert.deepEqual(await Promise.all(joined), [{ status: "cancelled" }, { status: "cancelled" }]);
+  assert.deepEqual([s.one("m1").availability, code(s)], ["online", "not_current"]);
+  await s.answer("runtimes", view("m1"));
+  assert.equal(code(s), "not_current");
+});
+
+test("a refresh that failed is still told as failed if its last read is cancelled", async () => {
+  const s = await ready();
+  const refresh = s.store.refresh("m1");
+  await s.refuse("refresh", httpError(undefined, "timeout"));
+  s.store.cancel("m1");
+  assert.equal((await refresh).error.code, "timeout");
+});
+
+test("a check cancelled while the list is read keeps what it found, and the list goes on", async () => {
+  const s = await loaded([machine("m1")]);
+  s.store.select(at("m1"));
+  await s.answer("runtimes", unread("m1"));
+  const check = s.store.check("m1");
+  await s.answer("checkRuntimes", view("m1"));
+  s.store.cancel("m1");
+  assert.deepEqual(await check, { status: "cancelled" });
+  assert.equal(code(s), null);
+  assert.equal(s.open("machines")[0].signal.aborted, false);
 });
 
 test("a check that a refresh overtook is confirmed by one read before it counts", async () => {
@@ -307,6 +358,16 @@ test("partial readiness: each runtime stands by itself, signed out apart from mi
   const block = (runtime, model, effort) => launchBlock(at("m1"), m, r, { runtime, model, effort })?.code ?? null;
   assert.deepEqual([block("claude"), block("codex"), block("opencode")], [null, "signed_out", "missing"]);
   assert.deepEqual([block("claude", "claude-m", "low"), block("claude", "claude-m", "max"), block("claude", "other")], [null, "model_not_offered", "model_not_offered"]);
+});
+
+test("an effort needs a model, also when the models are not known", () => {
+  const m = describeMachine(machine("m1"));
+  for (const models of [undefined, { state: "unavailable" }]) {
+    const r = describeReadiness("m1", view("m1", { found: found(row("claude", "ready", models && { models })) }));
+    const block = (choice) => launchBlock(at("m1"), m, r, { runtime: "claude", ...choice });
+    assert.equal(block({}), null);
+    assert.deepEqual([block({ effort: "high" }).code, block({ effort: "high" }).remedy], ["model_not_offered", "choose_model"]);
+  }
 });
 
 test("a missing tool or an old finding blocks every runtime", () => {
@@ -499,6 +560,21 @@ test("an action cancelled while its handler goes on can be started again", async
   await s.answer("checkRuntimes", view("m1"));
   await s.answer("machines", [machine("m1")]);
   assert.equal((await second).status, "done");
+});
+
+test("an action cancelled during the check that follows ends as cancelled for all who joined", async () => {
+  const s = await ready();
+  const action = { kind: "install", machine: "m1", tool: "codex" };
+  let runs = 0;
+  s.store.register("install", async () => { runs++; });
+  const joined = [s.store.act(action), s.store.act(action)];
+  await tick();
+  s.store.cancel("m1");
+  assert.equal(s.open("checkRuntimes")[0].signal.aborted, true);
+  assert.deepEqual(await Promise.all(joined), [{ status: "cancelled" }, { status: "cancelled" }]);
+  assert.equal(code(s), "not_current", "the action may have changed the machine");
+  s.store.act(action);
+  assert.equal(runs, 2, "it can be started again");
 });
 
 test("failures are short words, never the server's own", () => {

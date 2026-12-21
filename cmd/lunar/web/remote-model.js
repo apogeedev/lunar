@@ -315,7 +315,9 @@ export function launchBlock(target, machine, readiness, choice = {}) {
   for (const row of [...readiness.tools, wanted]) {
     if (row.state !== "ready") return { ...failure(row.state, row.message, row.action?.kind ?? "fix_machine"), action: row.action };
   }
-  if (!choice.model || wanted.models.state !== "ready") return null;
+  // An effort needs a model, also when the models are not known.
+  if (!choice.model) return choice.effort ? failure("model_not_offered", "Choose a model to set an effort.", "choose_model") : null;
+  if (wanted.models.state !== "ready") return null;
   const model = wanted.models.groups.flatMap((g) => g.models).find((m) => m.key === choice.model || m.resolved === choice.model);
   const offered = model ? !choice.effort || model.effortsTruncated || model.efforts.includes(choice.effort) : wanted.models.truncated;
   return offered ? null : failure("model_not_offered", ERRORS.model_not_offered[0], "choose_model");

@@ -31,11 +31,14 @@ when it is replaced. The store does so itself on `stale_profile`.
 - Local runtimes (`liveRuntimes`) say nothing about a machine.
 - An answer counts only for the machine it was asked of, and not once a newer
   request, a removal or `dispose()` has overtaken it.
-- Readiness is not current from the start of a refresh, also of one that fails or is
-  cancelled, until an answer to a later request says so. The same holds after an
-  action or a change of a tool.
+- Readiness is not current during a refresh, whatever is answered meanwhile. After it,
+  also if it failed or was cancelled, only an answer to a later request makes it
+  current. The same holds after an action or a change of a tool.
 - Callers who join an operation share all of it, with the reads and the check that
   follow it. If a newer request replaces it, they get the result of that one.
+- `cancel()` ends an operation until all of that is over. `cancelled` thus does not say
+  that nothing was done: the machine may have finished, and what was found by then
+  stays in the snapshot. An operation that had already failed still resolves to `failed`.
 - All directories of a machine share its state, its readiness and its checks.
 
 ## Operations
@@ -50,7 +53,7 @@ They never throw. They resolve to `{status: "done"}`, `{status: "cancelled"}` or
 | `read(machine)` | Reads what is known of the runtimes | No, but joins a check at work |
 | `check(machine)` | Checks tools and runtimes. Can take more than a minute. A second call joins the first | Yes |
 | `refresh(machine)` | Asks whether it can be reached. What was found before is then not current | Yes |
-| `cancel(machine)` | Gives up waiting. The machine may finish what it was asked | No |
+| `cancel(machine)` | Gives up waiting, also for what follows an operation. The machine may finish, or have finished, what it was asked | No |
 | `revokeTrust(machine)`, `remove(machine)` | As in the API. Not cancellable. The selection stays, and is blocked | No |
 
 `add(destination, directory)`, `authorize(machine)` and `changeTool(machine, tool)`
@@ -115,7 +118,8 @@ const off = targets.register("install", async ({ machine, tool, signal, targets 
 if (targets.can(row.action)) await targets.act(row.action);
 ```
 
-- `machine` is its view, and `signal` ends with `cancel(machine)`.
+- `machine` is its view, and `signal` ends with `cancel(machine)`. A cancellation during
+  the check that follows also makes `act` resolve to `cancelled`, though the action is over.
 - Resolve once the action is over, and throw if it failed: a `code` or `problem` is put
   into words. The machine is checked again either way, for all its directories.
 - One action for a tool of a machine runs at a time. A second call joins it, also

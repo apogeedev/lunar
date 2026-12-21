@@ -11,6 +11,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const DONE = Object.freeze({ status: "done" });
 const CANCELLED = Object.freeze({ status: "cancelled" });
 const failed = (error) => ({ status: "failed", error });
+const aborted = (signal) => new Promise((resolve) => {
+  if (signal.aborted) resolve();
+  else signal.addEventListener("abort", () => resolve(), { once: true });
+});
 
 // `client` is liveRemote of adapter.js, and `profile` the ID of the board shown.
 // `actions` are the handlers of extensions by kind, as register() takes them.
@@ -35,6 +39,7 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
     view: null, viewed: 0, // the answer of /runtimes, and when it was taken
     outdated: 0, // when the machine may last have changed: see outdate()
     ops: new Map(), errors: {}, // by kind of operation
+    following: new Set(), // operations that are over but for their follow-up
     checkFailed: 0, // when the last check of this page failed
   });
 
@@ -97,6 +102,7 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
     dropRefresh(entry);
     for (const op of entry.ops.values()) op.controller.abort();
     entry.ops.clear();
+    for (const op of entry.following) op.controller.abort();
     unwatch(entry);
   }
 
@@ -112,7 +118,8 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
     entry.outdated = ++clock;
     if (entry.view) entry.view = { ...entry.view, current: false };
   }
-  const asOf = (entry, view, began) => (began > entry.outdated ? view : { ...view, current: false });
+  // Nor is any answer that comes during a refresh, which reads again at its end.
+  const asOf = (entry, view, began) => (began > entry.outdated && !entry.ops.has("refresh") ? view : { ...view, current: false });
 
   // The server may have begun a refresh that is given up here.
   function dropRefresh(entry) {
@@ -126,8 +133,9 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
   // One request about a machine. A second of its kind joins it, unless `again`:
   // then the first is given up, and its callers get the result of the second.
   // `apply` runs only if nothing has overtaken the request. `after` runs once for
-  // all who joined, unless it was cancelled, and they wait for it. With `hold`,
-  // others can join until that is over too.
+  // all who joined, unless it was cancelled, and they wait for it. They stop
+  // waiting if it is cancelled then: what was done or found stays, and a failure
+  // is still told. With `hold`, others can join until the follow-up is over too.
   function operate(id, kind, send, apply, { again = false, after, hold = false } = {}) {
     const entry = entries.get(id);
     if (gone) return Promise.resolve(CANCELLED);
@@ -141,11 +149,14 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
     const overtaken = () => op.next?.promise ?? CANCELLED;
     const finish = async (result) => {
       if (!hold) entry.ops.delete(kind);
+      entry.following.add(op);
+      const { signal } = op.controller;
       const rest = after?.(entry, result, op.began); // first, as it can outdate what is shown
       changed();
-      await rest;
+      if (rest) await Promise.race([rest, aborted(signal)]);
+      entry.following.delete(op);
       if (entry.ops.get(kind) === op) entry.ops.delete(kind);
-      return result;
+      return signal.aborted && result === DONE ? CANCELLED : result;
     };
     entry.ops.set(kind, op);
     delete entry.errors[kind];
@@ -223,7 +234,8 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
     return read(id, { again: true });
   }
 
-  // Gives up waiting for the machine. It may still finish what it was asked.
+  // Gives up waiting for the machine, also in the reads and the check that follow
+  // an operation. The machine may still finish, or have finished, what it was asked.
   function cancel(id) {
     const entry = entries.get(id);
     if (!entry) return;
