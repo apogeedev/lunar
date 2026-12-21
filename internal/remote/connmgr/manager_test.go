@@ -1143,3 +1143,79 @@ func TestSeededRevisionDoesNotOutrankNewChecks(t *testing.T) {
 		return last.State == Reachable && last.Revision > 100
 	})
 }
+
+func TestDemandReconciledWhileAFailureIsRecordedKeepsTheRetry(t *testing.T) {
+	var armed atomic.Bool
+	read, release := make(chan struct{}), make(chan struct{})
+	var l *lab
+	l = newLab(t, func(c *Config) {
+		c.Inventory = InventoryFunc(func(k Key) Demand {
+			l.mu.Lock()
+			d := l.demand[k]
+			l.mu.Unlock()
+			if armed.CompareAndSwap(true, false) {
+				close(read) // the result's own read of the inventory: idle
+				<-release
+			}
+			return d
+		})
+	})
+	k := l.add("i1", "m")
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) { armed.Store(true); return nil, errUnreach }
+	l.mu.Unlock()
+	go l.m.Acquire(context.Background(), k)
+	<-read
+	l.set(k, live) // live work appears while the failure is being recorded
+	l.m.Reconcile()
+	close(release)
+	eventually(t, "disconnected", func() bool { return l.state(k) == Disconnected })
+	if s, _ := l.m.Snapshot(k); s.NextRetry.IsZero() {
+		t.Fatalf("no retry armed: %+v", s)
+	}
+	l.heal(k)
+	l.clock.Advance(time.Minute)
+	eventually(t, "retried", func() bool { return l.state(k) == Reachable })
+}
+
+func TestAcquireDuringCancellationGetsItsOwnResult(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	started := make(chan struct{}, 2)
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(ctx context.Context) (Link, error) {
+		started <- struct{}{}
+		if l.count(k) == 1 {
+			<-ctx.Done()
+			<-gate // keeps tearing down after it saw the cancel
+			return nil, ctx.Err()
+		}
+		return l.ok(k)
+	}
+	l.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { _, err := l.m.Acquire(ctx, k); first <- err }()
+	<-started
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("%v", err)
+	}
+	type res struct {
+		lease *Lease
+		err   error
+	}
+	second := make(chan res, 1)
+	go func() { le, err := l.m.Acquire(context.Background(), k); second <- res{le, err} }()
+	settle()
+	close(gate)
+	r := <-second
+	if r.err != nil || r.lease == nil {
+		t.Fatalf("active caller got %v", r.err)
+	}
+	r.lease.Release()
+	if n := l.count(k); n != 2 {
+		t.Fatalf("dials = %d, want 2", n)
+	}
+}

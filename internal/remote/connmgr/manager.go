@@ -63,6 +63,7 @@ type attempt struct {
 	waiters int
 	probe   bool // a fresh check of a machine that already has a link
 	keep    bool // wanted by the inventory, so no waiter leaving cancels it
+	stopped bool // cancelled for good: new callers wait for it to end instead of joining
 	link    Link
 	err     error
 }
@@ -370,6 +371,8 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	e.attempt = nil
 	cancelled := ctx.Err() != nil
 	a.cancel()
+	// Reconcile may have acknowledged new demand after the inventory was read above.
+	wants = wants || a.keep
 	switch {
 	case m.entries[e.key] != e || m.closed:
 		// Stopped or removed while connecting: leave nothing behind.
@@ -593,8 +596,18 @@ const (
 )
 
 func (m *Manager) acquire(ctx context.Context, k Key, md mode) (*Lease, error) {
+	for {
+		l, err, again := m.acquireOnce(ctx, k, md)
+		if !again {
+			return l, err
+		}
+	}
+}
+
+// acquireOnce reports again when it only waited for a cancelled attempt to end.
+func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, error, bool) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, err, false
 	}
 	manual := md == refresh
 	wants := m.cfg.Inventory.Demand(k).Wants()
@@ -603,27 +616,37 @@ func (m *Manager) acquire(ctx context.Context, k Key, md mode) (*Lease, error) {
 	switch {
 	case e == nil:
 		m.mu.Unlock()
-		return nil, ErrUnknown
+		return nil, ErrUnknown, false
 	case m.closed:
 		m.mu.Unlock()
-		return nil, ErrClosed
+		return nil, ErrClosed, false
 	case e.link != nil && !manual:
 		e.leases++
 		m.stopIdle(e)
 		l := &Lease{m: m, e: e, link: e.link}
 		m.mu.Unlock()
-		return l, nil
+		return l, nil, false
 	}
 	a := e.attempt
+	if a != nil && a.stopped {
+		// Joining it would hand this caller the cancellation of another: wait for the teardown.
+		m.mu.Unlock()
+		select {
+		case <-a.done:
+			return nil, nil, true
+		case <-ctx.Done():
+			return nil, ctx.Err(), false
+		}
+	}
 	if a == nil {
 		if !manual && e.state != NeverChecked && !e.retryable {
 			// Trust, authentication and platform failures wait for an explicit refresh.
 			m.mu.Unlock()
-			return nil, ErrNeedsAction
+			return nil, ErrNeedsAction, false
 		}
 		if !manual && e.everFailed && e.state != NeverChecked && m.clock.Now().Before(e.failedAt.Add(m.cfg.OnDemandGap)) {
 			m.mu.Unlock()
-			return nil, ErrCoolingDown
+			return nil, ErrCoolingDown, false
 		}
 		// What live work wants is not given up because a caller leaves.
 		a = m.start(e, wants, manual && e.link != nil)
@@ -637,23 +660,24 @@ func (m *Manager) acquire(ctx context.Context, k Key, md mode) (*Lease, error) {
 		m.mu.Lock()
 		a.waiters--
 		if a.waiters == 0 && !a.keep {
+			a.stopped = true
 			a.cancel()
 		}
 		m.mu.Unlock()
-		return nil, ctx.Err()
+		return nil, ctx.Err(), false
 	}
 	m.mu.Lock()
 	defer m.unlock()
 	a.waiters--
 	if a.err != nil {
-		return nil, a.err
+		return nil, a.err, false
 	}
 	if e.link == nil || e.link != a.link {
-		return nil, ErrClosed
+		return nil, ErrClosed, false
 	}
 	e.leases++
 	m.stopIdle(e)
-	return &Lease{m: m, e: e, link: e.link}, nil
+	return &Lease{m: m, e: e, link: e.link}, nil, false
 }
 
 // Remove forgets one machine, closing its link.
