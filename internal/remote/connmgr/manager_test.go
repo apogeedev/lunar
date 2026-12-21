@@ -609,8 +609,15 @@ func TestStopProfileDuringAnAttemptClosesTheResult(t *testing.T) {
 	l.set(k, live)
 	l.m.Start()
 	eventually(t, "dialing", func() bool { return l.count(k) == 1 })
-	l.m.StopProfile("i1")
-	close(gate)
+	stopped := make(chan struct{})
+	go func() { l.m.StopProfile("i1"); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("StopProfile returned while the dial was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(gate) // this fake dial ignores cancellation, so it ends only now
+	<-stopped
 	eventually(t, "link closed", func() bool { l.mu.Lock(); defer l.mu.Unlock(); return len(l.links) == 1 && l.links[0].closed.Load() })
 }
 
@@ -1842,4 +1849,59 @@ func TestStopProfileWaitsForAnIdleExpiryClose(t *testing.T) {
 	if !slow.closed.Load() {
 		t.Fatal("link not closed")
 	}
+}
+
+func TestStopProfileWaitsForAConnectionNotYetPublished(t *testing.T) {
+	var armed atomic.Bool
+	read, release := make(chan struct{}), make(chan struct{})
+	var open sync.Once
+	free := func() { open.Do(func() { close(release) }) }
+	defer free() // a failure must not leave the attempt hanging
+	var l *lab
+	l = newLab(t, func(c *Config) {
+		c.Inventory = InventoryFunc(func(k Key) Demand {
+			l.mu.Lock()
+			d := l.demand[k]
+			l.mu.Unlock()
+			if armed.CompareAndSwap(true, false) {
+				close(read)
+				<-release
+			}
+			return d
+		})
+	})
+	k := l.add("stop", "m")
+	fresh := newLink()
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) { armed.Store(true); return fresh, nil }
+	l.mu.Unlock()
+	acquired := make(chan struct{})
+	go func() {
+		if lease, err := l.m.Acquire(context.Background(), k); err == nil {
+			lease.Release()
+		}
+		close(acquired)
+	}()
+	select {
+	case <-read: // connected, not yet published
+	case <-time.After(5 * time.Second):
+		t.Fatal("the attempt never reached its inventory read")
+	}
+	stopped := make(chan struct{})
+	go func() { l.m.StopProfile("stop"); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("StopProfile returned while a connection was still unpublished")
+	case <-time.After(100 * time.Millisecond):
+	}
+	free()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopProfile did not finish")
+	}
+	if !fresh.closed.Load() {
+		t.Fatal("the connection was left open after StopProfile returned")
+	}
+	<-acquired
 }

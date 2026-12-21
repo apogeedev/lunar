@@ -133,14 +133,30 @@ func (m *Manager) unlock() {
 func (m *Manager) closeAll(doomed []doomedLink) {
 	for _, d := range doomed {
 		d.link.Close()
-		m.mu.Lock()
-		if g := m.closing[d.inst]; g != nil {
-			if g.n--; g.n == 0 {
-				delete(m.closing, d.inst)
-				close(g.done)
-			}
+		m.release(d.inst)
+	}
+}
+
+// hold counts one more unfinished teardown for the profile: a detached link
+// or a connection attempt. m.mu is held.
+func (m *Manager) hold(inst string) {
+	g := m.closing[inst]
+	if g == nil {
+		g = &closeGroup{done: make(chan struct{})}
+		m.closing[inst] = g
+	}
+	g.n++
+}
+
+// release ends one hold. It takes m.mu itself.
+func (m *Manager) release(inst string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if g := m.closing[inst]; g != nil {
+		if g.n--; g.n == 0 {
+			delete(m.closing, inst)
+			close(g.done)
 		}
-		m.mu.Unlock()
 	}
 }
 
@@ -148,12 +164,7 @@ func (m *Manager) closeAll(doomed []doomedLink) {
 // released by unlock. The link counts as closing for its profile until then.
 func (m *Manager) discard(inst string, l Link) {
 	m.doomed = append(m.doomed, doomedLink{inst, l})
-	g := m.closing[inst]
-	if g == nil {
-		g = &closeGroup{done: make(chan struct{})}
-		m.closing[inst] = g
-	}
-	g.n++
+	m.hold(inst)
 }
 
 // deliver hands changes to Notify one at a time, in the order they were made,
@@ -407,7 +418,14 @@ func (m *Manager) start(e *entry, keep, probe bool) *attempt {
 	m.changed(e)
 	c := m.connector(e.key.Installation)
 	t, g := e.target, e.grant
-	go m.run(ctx, e, a, c, t, g)
+	// The attempt counts as unfinished teardown for its profile until run has
+	// published or discarded whatever it connected, so StopProfile can wait.
+	inst := e.key.Installation
+	m.hold(inst)
+	go func() {
+		defer m.release(inst)
+		m.run(ctx, e, a, c, t, g)
+	}()
 	return a
 }
 
