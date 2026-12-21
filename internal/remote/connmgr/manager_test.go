@@ -1946,3 +1946,47 @@ func TestWakeDuringACancelledAttemptStartsAReplacementAtOnce(t *testing.T) {
 		t.Fatalf("state %v", s.State)
 	}
 }
+
+func TestWakeDuringACancelledRefreshProbeChecksTheExistingLinkAtOnce(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	if _, err := l.m.Refresh(context.Background(), k); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{}, 4)
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(ctx context.Context) (Link, error) {
+		started <- struct{}{}
+		if l.count(k) == 2 {
+			<-ctx.Done()
+			<-gate // keeps unwinding after it saw the cancel
+			return nil, ctx.Err()
+		}
+		return nil, errUnreach // the replacement probe finds the transport gone
+	}
+	l.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { _, err := l.m.Refresh(ctx, k); first <- err }()
+	<-started
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("%v", err)
+	}
+	l.set(k, live)
+	l.m.Wake()
+	close(gate)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no replacement probe without advancing the clock")
+	}
+	eventually(t, "transport failure recorded", func() bool {
+		s, _ := l.m.Snapshot(k)
+		return s.State == Disconnected && !s.Connected
+	})
+	if n := l.count(k); n != 3 {
+		t.Fatalf("connects = %d, want 3", n)
+	}
+}

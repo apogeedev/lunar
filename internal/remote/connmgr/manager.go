@@ -486,7 +486,10 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 			// recorded meanwhile, and its retry, stand.
 			e.state = e.prevState
 		}
-		if a.wake && wants && e.link == nil && (e.state == NeverChecked || e.retryable) {
+		if a.wake && wants && e.link != nil {
+			// A wake arrived while this attempt unwound: probe the link again at once.
+			m.start(e, true, true)
+		} else if a.wake && wants && e.link == nil && (e.state == NeverChecked || e.retryable) {
 			// A wake arrived while this attempt unwound: check again at once.
 			m.begin(e, true)
 		} else {
