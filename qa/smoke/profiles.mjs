@@ -196,7 +196,7 @@ await settle(check, [
     check("browser: no profile button in the Overview", await page.locator(".profile-button, .profile-control").count() === 0);
     check("browser: Settings stays where it was", await page.locator(".content > header > #settings-open").isVisible());
     await page.locator("#settings-open").click();
-    await page.locator("dialog.settings[open] #folders").waitFor();
+    await page.locator("dialog.settings[open] #targets").waitFor();
     check("browser: Settings has no Profiles section or rail link", await page.locator("#profiles, .settings-rail [data-section=profiles]").count() === 0);
     await page.keyboard.press("Escape");
     await page.goto(`${base}/#conversation=nope`);

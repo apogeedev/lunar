@@ -71,7 +71,7 @@ A command installed this way lacks the Linux relays for SSH machines, which
 ## First steps
 
 1. Add a project with the + in the Project column header.
-2. Register the folder your agents should work in, under Settings > Folders.
+2. Register the folder your agents should work in, under Settings > Targets.
 3. Create a card with "New card".
 4. Open the card and choose "Start conversation" (or "Refine" for a Draft card).
 5. Pick the folder, runtime, model and effort, then send your prompt.

@@ -187,6 +187,9 @@ type Session struct {
 	UpgradePending bool
 }
 
+// RelayVersion is the version of the supervisor that answered.
+func (s *Session) RelayVersion() string { return strings.TrimPrefix(s.Status.Software, softwarePrefix) }
+
 // Deployer installs relays and connects to them. It is safe for concurrent use.
 type Deployer struct {
 	SSH    *openssh.Client

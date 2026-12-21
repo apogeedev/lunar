@@ -150,6 +150,7 @@ export function describeError(error, destination = "") {
   }
   // Another code of the server is not known here, and its text is not shown.
   if (error?.code === "identity_changed") return describeProblem({ code: error.code, remedy: "authorize" }, destination);
+  if (Object.hasOwn(PROBLEMS, error?.code ?? "")) return describeProblem({ code: error.code }, destination);
   return failure("unknown", "Lunar couldn’t do that. Try again.", "retry", true);
 }
 
@@ -189,6 +190,8 @@ export function describeMachine(machine, { refreshing = false, error = null } = 
     status: AVAILABILITY_LABELS[availability],
     connected: machine.connected === true,
     lastCheck: time(machine.lastCheck),
+    arch: machine.arch ?? "",
+    relayVersion: machine.relayVersion ?? "",
     nextRetry: time(machine.nextRetry),
     problem: describeProblem(machine.problem, machine.destination),
     error,

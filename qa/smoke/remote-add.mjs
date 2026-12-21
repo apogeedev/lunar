@@ -24,6 +24,10 @@ try {
   let ready = false;
   let folders = [];
   let uninstalls = 0;
+  let refreshes = 0;
+  let offline = false;
+  let cachedChecking = false;
+  const sshWrites = [];
   let abandons = 0;
   let uninstalled = false;
   let outcome = "missing";
@@ -32,13 +36,14 @@ try {
   let delayed;
   let delay = false;
   const target = { id: "t1", machine: "m1", path: "/home/dev/code/app", original: "~/code/app" };
+  const third = { id: "t3", machine: "m1", path: "/home/dev/code/third", original: "~/code/third" };
   let toolConfirmed = 0, toolPlans = 0, checks = 0, checkAfterFailure = false;
   let change, signIn, signInCancels = 0, signInConfirms = 0;
   let stale = false;
   const signedIn = new Set();
   const identity = { machine: "m1", destination: "lab", canonical };
   const readiness = () => ({ ...identity, current: true, found: {
-    tools: [{ id: "tmux", state: "missing" }],
+    tools: [refreshes < 2 ? { id: "tmux", state: "missing" } : { id: "tmux", state: "ready", version: "3.4" }],
     runtimes: ["claude", "codex", "opencode"].map((id) => ({
       id, state: signedIn.has(id) ? "ready" : "signed_out", version: "2.9.0",
     })),
@@ -48,8 +53,15 @@ try {
     codex: { kind: "browser", code: "TEST-12345", url: "https://auth.openai.com/codex/device" },
     opencode: { kind: "choice", question: "provider", choices: [{ label: "Fixture provider", action: "fixture" }] },
   };
+  const savedMachine = () => ({ id: "m1", destination: "lab", canonical,
+    state: offline ? "disconnected" : "reachable", connected: !offline, arch: "amd64", relayVersion: "1.2.3",
+    lastCheck: "2026-01-02T03:04:05Z", ...(offline ? { problem: problem("authentication", "open_terminal") } : {}),
+    targets: folders, consent: { relay: { granted: !uninstalled } }, uninstallToken: "fixture-uninstall",
+    ...(uninstalled ? { uninstall: "done" } : {}),
+  });
   await page.route("**/api/ssh/**", (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (route.request().method() !== "GET") sshWrites.push(path);
     const send = (json, status = 200) => route.fulfill({ json, status });
     const body = () => route.request().postDataJSON();
     const method = path.match(/^\/api\/ssh\/machines\/m1\/runtimes\/(claude|codex|opencode)\/signin$/);
@@ -91,10 +103,11 @@ try {
     switch (path) {
       case "/api/ssh/aliases": return send({ aliases: ["lab", "lab-two"] });
       case "/api/ssh/machines":
-        return send({ machines: ready ? [{ id: "m1", destination: "lab", canonical, state: "reachable", connected: true,
-          targets: folders, consent: { relay: { granted: !uninstalled } }, uninstallToken: "fixture-uninstall",
-          ...(uninstalled ? { uninstall: "done" } : {}) },
+        return send({ machines: ready ? [savedMachine(),
           { id: "m2", destination: "other", state: "reachable", connected: true }] : [] });
+      case "/api/ssh/machines/m1/refresh":
+        offline = ++refreshes === 1;
+        return send(savedMachine());
       case "/api/ssh/machines/m1":
         assert.equal(route.request().method(), "DELETE");
         return send({ error: "orphan_cleanup_pending" }, 409);
@@ -103,12 +116,14 @@ try {
         return send({});
       case "/api/ssh/machines/m1/folders/t1":
       case "/api/ssh/machines/m1/folders/t2":
+      case "/api/ssh/machines/m1/folders/t3":
         assert.equal(route.request().method(), "DELETE");
         folders = folders.filter((folder) => !path.endsWith("/" + folder.id));
         return send({});
       case "/api/ssh/machines/m1/uninstall":
         assert.deepEqual(route.request().postDataJSON(), { confirmed: true, token: "fixture-uninstall" });
         if (++uninstalls === 1) return send({ error: "uninstall_busy" }, 409);
+        if (uninstalls === 2) return send({ error: "unreachable" }, 502);
         uninstalled = true;
         return send({});
       case "/api/ssh/machines/m1/directories/suggest":
@@ -129,6 +144,11 @@ try {
         return send(setup, 201);
       }
       case "/api/ssh/setups/s1":
+        if (setup.directory === third.original) {
+          assert.equal(setup.destination, "lab");
+          if (!folders.some((folder) => folder.id === third.id)) folders.push(third);
+          return send({ ...setup, state: "done", target: third });
+        }
         if (outcome === "gone") return send({ error: "setup_not_found" }, 404);
         if (outcome === "missing") return send({ ...setup, state: "failed", problem: problem("directory_absent", "edit_directory") });
         if (outcome === "mfa") return send({ ...setup, state: "failed", problem: problem("authentication", "open_terminal") });
@@ -142,7 +162,7 @@ try {
         folders = [target, { id: "t2", machine: "m1", path: "/home/dev/code/second" }];
         return send({ ...setup, state: "done", target });
       case "/api/ssh/machines/m1/runtimes":
-        return send(readiness());
+        return send({ ...readiness(), checking: cachedChecking });
       case "/api/ssh/machines/m1/runtimes/check":
         checks++;
         if (toolConfirmed) checkAfterFailure = true;
@@ -177,7 +197,7 @@ try {
   await page.goto(app.url + "/?runtimes=allReady");
   const settings = page.locator("dialog.settings[open]");
   if (!await settings.isVisible()) await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await settings.getByRole("link", { name: "Folders" }).click();
+  await settings.getByRole("link", { name: "Targets" }).click();
   const entry = settings.getByRole("button", { name: "Add remote target…" });
   await entry.click();
 
@@ -343,9 +363,9 @@ try {
   await launcher.press("Escape");
   await launcher.waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await settings.getByRole("link", { name: "Folders" }).click();
+  await settings.getByRole("link", { name: "Targets" }).click();
   const hostRow = settings.locator('.remote-folder-row[data-id="m1"]');
-  await hostRow.getByRole("button", { name: /lab →/ }).press("Enter");
+  await hostRow.getByRole("button", { name: "lab", exact: true }).press("Enter");
   await hostRow.getByText("/home/dev/code/second", { exact: true }).waitFor();
   await hostRow.getByRole("button", { name: "Update Claude Code" }).waitFor();
   assert.equal(await hostRow.getByRole("button", { name: "Sign in Claude Code" }).count(), 0);
@@ -380,26 +400,80 @@ try {
   await actionDialog.waitFor({ state: "hidden" });
   assert.equal(await page.getByText("TEST-12345").count(), 0);
   assert.deepEqual([toolPlans, toolConfirmed, checks, signInConfirms], [2, 1, 2, 4]);
+  const beforeOpen = sshWrites.length;
   await page.reload();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await settings.getByRole("link", { name: "Folders" }).click();
-  await hostRow.getByRole("button", { name: /lab →/ }).press("Enter");
-  await hostRow.getByText(target.path, { exact: true }).waitFor();
-  const actions = settings.locator('summary[aria-label="Actions for lab"]');
+  await settings.getByRole("link", { name: "Targets" }).click();
+  const toggle = hostRow.getByRole("button", { name: "lab", exact: true });
+  const refresh = hostRow.getByRole("button", { name: "Refresh connection for lab" });
+  const status = hostRow.locator(".remote-machine-status");
+  await toggle.waitFor();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await status.textContent(), "Online");
+  assert.equal(await settings.locator(".remote-folder-row").count(), 2);
+  assert.equal(await hostRow.getByRole("list", { name: "Directories on this machine" }).count(), 0);
+  assert.equal(sshWrites.length, beforeOpen, "opening Settings only reads the catalog");
+
+  cachedChecking = true;
+  await toggle.press("Space");
+  await hostRow.getByText("Checking the remote environment…").waitFor();
+  assert.equal(sshWrites.length, beforeOpen, "expansion only reads cached readiness, even during a check");
+  assert.equal(await focused(toggle), true);
+  await toggle.press("Enter");
+  cachedChecking = false;
+  await toggle.press("Enter");
+  await hostRow.locator('.remote-machine-refresh[aria-disabled="false"]').waitFor();
+  assert.equal(await hostRow.getByRole("list", { name: "Directories on this machine" }).getByRole("listitem").count(), 2);
+  await hostRow.getByText("amd64", { exact: true }).waitFor();
+  await hostRow.getByText("1.2.3", { exact: true }).waitFor();
+  assert.equal(await hostRow.locator("time").getAttribute("datetime"), "2026-01-02T03:04:05.000Z");
+
+  await refresh.press("Enter");
+  await hostRow.getByText("The machine didn’t accept the sign-in.", { exact: false }).waitFor();
+  assert.equal(await status.textContent(), "Offline");
+  assert.equal(await focused(refresh), true);
+  await refresh.press("Enter");
+  await hostRow.locator('.remote-machine-refresh[aria-disabled="false"]').waitFor();
+  assert.equal(await status.textContent(), "Online");
+  assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(await focused(refresh), true);
+  await hostRow.getByText("3.4", { exact: true }).waitFor();
+  assert.deepEqual(sshWrites.slice(beforeOpen), Array(2).fill("/api/ssh/machines/m1/refresh")
+    .concat("/api/ssh/machines/m1/runtimes/check"));
+
+  const addFolder = hostRow.getByRole("button", { name: "Add folder on this machine…" });
+  await addFolder.press("Enter");
+  await dialog.getByRole("heading", { name: "Add folder on this machine" }).waitFor();
+  assert.equal(await ssh.inputValue(), "lab");
+  assert.equal(await ssh.evaluate((node) => node.readOnly), true);
+  assert.equal(await focused(dir), true);
+  await dir.fill(third.original);
+  await test.press("Enter");
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await focused(addFolder), true);
+  await hostRow.getByText(third.path, { exact: true }).waitFor();
+  assert.equal(await hostRow.getByRole("list", { name: "Directories on this machine" }).getByRole("listitem").count(), 3);
+  assert.equal(await settings.locator(".remote-folder-row").count(), 2);
+
+  const actions = hostRow.locator('summary[aria-label="Actions for lab"]');
   const manage = async (label) => {
     const menu = actions.locator("..");
-    if (await menu.getAttribute("open") === null) await actions.click();
+    if (await menu.getAttribute("open") === null) await actions.press("Enter");
     await menu.getByRole("button", { name: label, exact: true }).click();
   };
-  await manage("Forget /home/dev/code/app…");
+  await hostRow.getByRole("button", { name: `Forget ${target.path}…` }).press("Enter");
   await dialog.getByRole("button", { name: "Forget folder", exact: true }).click();
   await settings.getByText("Folder forgotten.", { exact: true }).waitFor();
-  assert.equal(await actions.isVisible(), true);
   await hostRow.getByText(target.path, { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await focused(toggle), true);
 
-  await manage("Forget /home/dev/code/second…");
+  await hostRow.getByRole("button", { name: "Forget /home/dev/code/second…" }).press("Enter");
   await dialog.getByRole("button", { name: "Forget folder", exact: true }).click();
   await hostRow.getByText("/home/dev/code/second", { exact: true }).waitFor({ state: "hidden" });
+  await hostRow.getByRole("button", { name: `Forget ${third.path}…` }).press("Enter");
+  await dialog.getByRole("button", { name: "Forget folder", exact: true }).click();
+  await hostRow.getByText("No folders on this machine.", { exact: true }).waitFor();
 
   await manage("Forget machine…");
   await dialog.getByRole("button", { name: "Forget machine", exact: true }).click();
@@ -418,9 +492,18 @@ try {
   await settings.getByText("The relay has active work", { exact: false }).waitFor();
   await manage("Uninstall Lunar relay…");
   await dialog.getByRole("button", { name: "Uninstall Lunar relay", exact: true }).click();
+  await hostRow.getByText("The machine can’t be reached.", { exact: false }).waitFor();
+  await manage("Uninstall Lunar relay…");
+  await dialog.getByRole("button", { name: "Uninstall Lunar relay", exact: true }).click();
   await settings.getByText("Relay uninstalled", { exact: true }).waitFor();
-  assert.equal(uninstalls, 2);
+  assert.equal(uninstalls, 3);
   assert.equal(await actions.isVisible(), true);
+  const beforeReopen = sshWrites.length;
+  await settings.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await settings.getByRole("link", { name: "Targets" }).click();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(sshWrites.length, beforeReopen);
   assert.deepEqual(errors, []);
   console.log("Remote add browser journey passed");
 } finally {

@@ -436,10 +436,10 @@ async function journey(desktop) {
   await disabled(app, `profile-delete:${defaultID}`, "Switch to another profile");
   await refuseDelete(app, { id: defaultID, name: "Default" }, "profile_active");
   check("the sole profile stays present", (await profiles(app)).profiles.length === 1);
-  await settings(app, "folders");
-  await app.click('#folders [data-focus="add-folder"]');
+  await settings(app, "targets");
+  await app.click('#targets [data-focus="add-folder"]');
   await app.chooseFolder(repo);
-  await text(app, "#folders", repo);
+  await text(app, "#targets", repo);
   await settings(app);
   await refusedImports(desktop, app, source, cli, seed, card, slug);
   const orphan = seed(source, "orphan", card);

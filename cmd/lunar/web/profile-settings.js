@@ -82,7 +82,7 @@ export function createProfileSettings({ repaint }) {
     rowList = el("ul", { class: "profile-rows", "aria-label": "Profiles" });
     section = el("section", { id: "profiles", "aria-labelledby": "profiles-anchor" },
       head,
-      el("p", { class: "profile-intro settings-intro" }, "Each profile is a separate board. Folders that agents work in are set in Folders."),
+      el("p", { class: "profile-intro settings-intro" }, "Each profile is a separate board. Folders that agents work in are set in Targets."),
       notice, body);
   }
 

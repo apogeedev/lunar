@@ -169,18 +169,20 @@ type sshLaunch struct {
 
 // sshMachine is a saved machine, from what is stored and cached.
 type sshMachine struct {
-	ID          board.MachineID      `json:"id"`
-	Destination string               `json:"destination"`
-	Label       string               `json:"label"`
-	Targets     []board.RemoteTarget `json:"targets"`
-	Canonical   *sshCanonical        `json:"canonical"`
-	State       connmgr.State        `json:"state"`
-	Connected   bool                 `json:"connected"`
-	LastCheck   time.Time            `json:"lastCheck,omitzero"`
-	LastSync    time.Time            `json:"lastSync,omitzero"`
-	NextRetry   time.Time            `json:"nextRetry,omitzero"`
-	Problem     *sshProblem          `json:"problem"`
-	Consent     struct {
+	ID           board.MachineID      `json:"id"`
+	Destination  string               `json:"destination"`
+	Label        string               `json:"label"`
+	Targets      []board.RemoteTarget `json:"targets"`
+	Canonical    *sshCanonical        `json:"canonical"`
+	State        connmgr.State        `json:"state"`
+	Connected    bool                 `json:"connected"`
+	LastCheck    time.Time            `json:"lastCheck,omitzero"`
+	LastSync     time.Time            `json:"lastSync,omitzero"`
+	Arch         string               `json:"arch,omitempty"`
+	RelayVersion string               `json:"relayVersion,omitempty"`
+	NextRetry    time.Time            `json:"nextRetry,omitzero"`
+	Problem      *sshProblem          `json:"problem"`
+	Consent      struct {
 		Relay sshConsent `json:"relay"`
 		Board sshConsent `json:"board"`
 	} `json:"consent"`
@@ -208,6 +210,7 @@ func (s *sshAccess) view(_ context.Context, m board.RemoteMachine) (sshMachine, 
 		}
 		if snap, known := s.manager.Snapshot(s.key(m.ID)); known && r.Uninstall == "" {
 			v.State, v.Connected, v.LastCheck, v.LastSync, v.NextRetry = snap.State, snap.Connected, snap.LastCheck, snap.LastSync, snap.NextRetry
+			v.Arch, v.RelayVersion = snap.Arch, snap.RelayVersion
 			if snap.Problem != nil {
 				v.Problem = newSSHProblem(*snap.Problem, snap.State == connmgr.Disconnected)
 			}

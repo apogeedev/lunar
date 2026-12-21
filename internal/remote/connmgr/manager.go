@@ -48,7 +48,9 @@ type entry struct {
 	target deploy.Target
 	grant  deploy.Grant
 
-	connectedAt time.Time
+	connectedAt  time.Time
+	arch         string
+	relayVersion string
 
 	rev        uint64
 	state      State
@@ -189,8 +191,8 @@ func (m *Manager) deliver() {
 
 func (m *Manager) snap(e *entry) Snapshot {
 	s := Snapshot{Key: e.key, Destination: e.target.Destination, State: e.state, Connected: e.link != nil,
-		RemoteIdentity: e.grant.Remote.ID(),
-		ConnectedAt:    e.connectedAt, LastCheck: e.lastCheck, LastSync: e.lastSync, NextRetry: e.nextRetry, LastCleanup: e.lastClean, Revision: e.rev}
+		RemoteIdentity: e.grant.Remote.ID(), Arch: e.arch, RelayVersion: e.relayVersion,
+		ConnectedAt: e.connectedAt, LastCheck: e.lastCheck, LastSync: e.lastSync, NextRetry: e.nextRetry, LastCleanup: e.lastClean, Revision: e.rev}
 	if e.problem != nil {
 		p := *e.problem
 		s.Problem = &p
@@ -251,6 +253,7 @@ func (m *Manager) Seed(s Snapshot) {
 		}
 	}
 	e.lastCheck, e.lastSync, e.lastClean = s.LastCheck, s.LastSync, s.LastCleanup
+	e.arch, e.relayVersion = s.Arch, s.RelayVersion
 	m.rev = max(m.rev, s.Revision) // new snapshots must outrank the restored one
 	if s.Problem != nil {
 		p := *s.Problem
@@ -541,6 +544,9 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 		}
 		m.changed(e)
 	default:
+		if observed, ok := link.(interface{ MachineDetails() (string, string) }); ok {
+			e.arch, e.relayVersion = observed.MachineDetails()
+		}
 		e.state, e.problem, e.retryable = Reachable, nil, true
 		e.lastCheck = now
 		m.stopRetry(e)

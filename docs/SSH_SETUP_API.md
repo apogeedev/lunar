@@ -127,6 +127,7 @@ runs in the background. Read it until `state` settles, about every 300 ms.
   "id": "m…", "destination": "lab", "label": "lab", "targets": [],
   "canonical": {"user": "dev", "host": "lab.example", "port": 22},
   "state": "disconnected", "connected": false, "lastCheck": "…",
+  "arch": "amd64", "relayVersion": "1.0.0",
   "problem": {"code": "unreachable", "detail": "…", "guidance": "…", "remedy": "check_network", "retry": true},
   "consent": {"relay": {"granted": true, "grantedAt": "…"}, "board": {"granted": false}},
   "launch": {"allowed": false, "reason": "board_trust_required"},
@@ -138,6 +139,9 @@ runs in the background. Read it until `state` settles, about every 300 ms.
   or `action_needed`. It is not kept across restarts yet.
 - `lastCheck`, `lastSync` and `nextRetry` are left out until there is one, and
   `canonical` is null until the machine has a saved relay agreement.
+- `arch` and `relayVersion` are optional cached values from the last successful
+  connection to this profile’s machine. The version is what the running
+  supervisor reports.
 - `launch.reason`: `relay_consent_required`, `board_trust_required` or
   `identity_changed`. For all of them offer `authorize`.
 - A refresh installs the relay again, or upgrades it, if needed: the `relay`

@@ -45,7 +45,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | Runtime settings, models, banners | `SMOKE_EXTRA=settings` (`live` is full) |
 | Runtime installation, sign-in, onboarding | `SMOKE_EXTRA=onboarding` (`live` is full) |
 | Folders | `make smoke` (`folders` is full) |
-| Add remote target, SSH setup guide, and remote runtime actions | `SMOKE_EXTRA=remote-add` |
+| Remote machines in Targets, Add remote target, SSH setup guide, and remote runtime actions | `SMOKE_EXTRA=remote-add` |
 | Notifications | `make smoke` (`notifications` is full) |
 | Starting runs, drafts, folder trust, recovery | `SMOKE_EXTRA=launcher` |
 | Transcript, its layout and paging | `SMOKE_EXTRA=conversation` |
@@ -273,12 +273,12 @@ browser notification and opens what a click on the app's notification names.
 
 ## Folders
 
-`folders.mjs` drives Settings > Folders in the
+`folders.mjs` drives Settings > Targets in the
 packaged binary with a scripted `osascript` standing in for the macOS chooser.
 
 The real dialog is a manual check on macOS. Run
 `tools/build.sh --launch -data /tmp/lunar-demo -addr 127.0.0.1:0`, open
-Settings > Folders and confirm that:
+Settings > Targets and confirm that:
 
 1. The chooser appears within about a second of clicking "Add folder…".
 2. Choosing a folder whose name has spaces lists its full path.

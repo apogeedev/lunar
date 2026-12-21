@@ -133,7 +133,7 @@ that remains. The app checks these rules again when an operation is confirmed.
 
 ### Add folder is not a board
 
-Settings > Folders > "Add folder…", and the same item at the end of the folder menu
+Settings > Targets > "Add folder…", and the same item at the end of the folder menu
 in "New conversation", registers a folder that agents may work in, such as a
 repository. Lunar never writes the board there, never creates, moves or deletes the
 folder, and × only forgets it. It does not change which profile is open and does not
@@ -316,7 +316,7 @@ Folder references are absolute paths. The copy keeps saved folder paths and the
 working directory recorded for each ended conversation, and may relocate a
 registered folder that was inside the source folder into the new copy. No
 repository is copied: a registered folder that does not exist at that path on the
-Mac shows as missing in Settings > Folders, and "New conversation" offers only
+Mac shows as missing in Settings > Targets, and "New conversation" offers only
 available folders. Add the folder again if the repository is at another path. A
 moved or renamed repository must be added again, and a profile cannot be used as a
 way to move a workspace between paths.

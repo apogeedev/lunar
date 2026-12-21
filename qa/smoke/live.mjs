@@ -117,13 +117,13 @@ try {
   console.log("\nClaude sign-in: a late question and where the person is");
   for (const { where, height, go, settle = 800 } of [
     { where: "sign-in", height: 300 },
-    { where: "Folders by the rail", height: 240, go: "rail" },
-    { where: "Folders by the rail, still scrolling", height: 240, go: "rail", settle: 0 },
-    { where: "Folders by the wheel", height: 240, go: "wheel" },
-    // Folders' top stops 50px below the scroller's: in sight, but not yet the
+    { where: "Targets by the rail", height: 240, go: "rail" },
+    { where: "Targets by the rail, still scrolling", height: 240, go: "rail", settle: 0 },
+    { where: "Targets by the wheel", height: 240, go: "wheel" },
+    // Targets' top stops 50px below the scroller's: in sight, but not yet the
     // section the rail marks.
-    { where: "partly into Folders by the wheel", height: 740, go: "partly" },
-    { where: "back from Folders by the wheel", height: 240, go: "back" },
+    { where: "partly into Targets by the wheel", height: 740, go: "partly" },
+    { where: "back from Targets by the wheel", height: 240, go: "back" },
   ]) {
     let release;
     const state = {
@@ -149,11 +149,11 @@ try {
       const seen = (node) => { const r = node.getBoundingClientRect(); return r.top >= view.top && r.bottom <= view.bottom; };
       return {
         focus: document.activeElement.dataset.focus ?? document.activeElement.id, focusSeen: seen(document.activeElement),
-        folders: top("#folders"), row: top(".folder-row"), rowSeen: seen(document.querySelector(".folder-row")), scrollTop: content.scrollTop,
+        folders: top("#targets"), row: top(".folder-row"), rowSeen: seen(document.querySelector(".folder-row")), scrollTop: content.scrollTop,
         rail: document.querySelector(".settings-rail [aria-current]").dataset.section,
       };
     });
-    if (go === "rail" || go === "back") await dialog(page).getByRole("link", { name: "Folders" }).click();
+    if (go === "rail" || go === "back") await dialog(page).getByRole("link", { name: "Targets" }).click();
     if (go === "back") await sleep(page, 800);
     if (go && go !== "rail") {
       await dialog(page).locator(".settings-content").hover();
@@ -171,9 +171,9 @@ try {
       check(`${where}: the question leaves focus alone`, after.focus === before.focus && after.focus !== "login-input", detail);
       if (go === "back") check(`${where}: the page stays at the top`, before.scrollTop === 0 && after.scrollTop === 0, detail);
       else if (settle) check(`${where}: the folder row stays where it was`, before.rowSeen && Math.abs(after.row - before.row) <= 1, detail);
-      else check(`${where}: the jump still ends at Folders`, Math.abs(after.folders - 18) <= 1 && after.rowSeen, detail);
-      check(`${where}: the rail keeps its mark`, after.rail === (settle ? before.rail : "folders"), detail);
-      if (go === "partly") check(`${where}: Folders began 50px down`, Math.abs(before.folders - 50) <= 1 && before.rail === "runtimes", detail);
+      else check(`${where}: the jump still ends at Targets`, Math.abs(after.folders - 18) <= 1 && after.rowSeen, detail);
+      check(`${where}: the rail keeps its mark`, after.rail === (settle ? before.rail : "targets"), detail);
+      if (go === "partly") check(`${where}: Targets began 50px down`, Math.abs(before.folders - 50) <= 1 && before.rail === "runtimes", detail);
     }
     await page.close();
   }

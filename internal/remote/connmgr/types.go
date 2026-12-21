@@ -43,12 +43,14 @@ type Problem struct {
 
 // Snapshot is the cached state of a machine, safe to show without any I/O.
 type Snapshot struct {
-	Key         Key       `json:"key"`
-	Destination string    `json:"destination"`
-	State       State     `json:"state"`
-	Connected   bool      `json:"connected"`
-	LastCheck   time.Time `json:"lastCheck,omitzero"`
-	LastSync    time.Time `json:"lastSync,omitzero"`
+	Key          Key       `json:"key"`
+	Destination  string    `json:"destination"`
+	State        State     `json:"state"`
+	Connected    bool      `json:"connected"`
+	LastCheck    time.Time `json:"lastCheck,omitzero"`
+	LastSync     time.Time `json:"lastSync,omitzero"`
+	Arch         string    `json:"arch,omitempty"`
+	RelayVersion string    `json:"relayVersion,omitempty"`
 	// NextRetry is when the next automatic attempt is due, if one is.
 	NextRetry   time.Time `json:"nextRetry,omitzero"`
 	LastCleanup time.Time `json:"lastCleanup,omitzero"`

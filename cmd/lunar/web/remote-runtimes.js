@@ -56,6 +56,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
   const listeners = new Set();
   const operations = new Map();
   const needsCheck = new Set();
+  const refreshing = new Set();
   const notify = () => { for (const listener of listeners) listener(); };
   const targets = createRemoteTargets({ client, profile, onChange: notify });
   const machine = (id) => targets.snapshot().machines.find((entry) => entry.id === id);
@@ -77,7 +78,19 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
     }
   }
 
-  function panel(entry) {
+  async function refresh(id) {
+    if (refreshing.has(id)) return;
+    refreshing.add(id);
+    try {
+      const result = await targets.refresh(id, { watch: false });
+      if (result.status === "done" && machine(id)?.availability === "online") await check(id);
+    } finally {
+      refreshing.delete(id);
+      notify();
+    }
+  }
+
+  function panel(entry, { showCheck = true } = {}) {
     const { id } = entry;
     const blank = describeReadiness(id, null);
     const { readiness = blank } = machine(id) ?? {};
@@ -88,13 +101,14 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
     const canChange = readiness.current && !checking && !readiness.problem && !needsCheck.has(id) && !op;
     const action = (kind, row) => button(TITLES[kind], {
       "aria-label": `${TITLES[kind]} ${row.name}`, "data-focus": `remote:${id}:${row.id}:${kind}`,
+      "data-focus-fallback": `settings-remote-${id}`,
     }, (event) => open(entry, { ...row, kind }, event.currentTarget));
     return el("div", { class: "remote-readiness" },
       el("h3", {}, "tmux and runtimes"),
       el("p", { role: "status" }, checking ? "Checking the remote environment…"
         : needsCheck.has(id) ? "Check the machine to verify the last change."
         : readiness.problem?.message ?? (readiness.state === "known" && !readiness.current
-          ? "Last known results. Check again for current readiness." : "")),
+          ? (showCheck ? "Last known results. Check again for current readiness." : "Last known results. Refresh the machine for current readiness.") : "")),
       ...commands([readiness.problem?.command]),
       el("ul", {}, ...rows.map((row) => {
         const actions = [];
@@ -119,8 +133,8 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
       el("div", { class: "remote-actions" },
         ...(op ? [button(`View ${op.row.name} setup`, { "data-focus": `remote:${id}:operation` },
           (event) => show(op, event.currentTarget))] : []),
-        button("Check readiness again", { "data-focus": `remote:${id}:check`, ...(checking ? { "aria-disabled": "true" } : {}) },
-          () => { if (!checking) check(id); })));
+        ...(showCheck ? [button("Check readiness again", { "data-focus": `remote:${id}:check`, ...(checking ? { "aria-disabled": "true" } : {}) },
+          () => { if (!checking) check(id); })] : [])));
   }
 
   function open(entry, row, trigger) {
@@ -344,7 +358,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
   }
 
   return {
-    panel, check, load: targets.load, read: targets.read, refresh: targets.refresh, snapshot: targets.snapshot,
+    panel, check, load: targets.load, read: (id) => targets.read(id, { watch: false }), refresh, refreshing: (id) => refreshing.has(id), snapshot: targets.snapshot,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   };
 }

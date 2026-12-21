@@ -1,13 +1,12 @@
 import { button, dismissOutside, el, icon } from "./dom.js";
-import { createFolders, CROSS } from "./folders.js";
+import { createFolders, CROSS, REFRESH } from "./folders.js";
 import { onCommand, switchActive } from "./platform.js";
 import { createProfileSettings } from "./profile-settings.js";
 import { autoOpens, bannerText, classify, introText, needsAttention } from "./runtimes-model.js";
 
-const REFRESH = "M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3";
 const JUMP_OFFSET = 18; // space kept above a section that was jumped to; --jump-offset in style.css
 
-// The Settings dialog, one scrolling page of sections: Runtimes here, Folders in
+// The Settings dialog, one scrolling page of sections: Runtimes here, Targets in
 // folders.js, Notifications in notify.js and, in the Mac app only, Profiles in
 // profile-settings.js. `source` is { load(): Promise<snapshot>,
 // actions } as in adapter.js. Checks run on landing, on return from the provider,
@@ -24,7 +23,7 @@ export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, 
   // shows after its label, or null, and `render` a <section> with the entry's id.
   const sections = [
     { id: "runtimes", label: "Runtimes", badge: attentionBadge, render: runtimesPanel },
-    { id: "folders", label: "Folders", badge: () => folders.count() === null ? null : el("span", { class: "badge" }, String(folders.count())), render: folders.panel },
+    { id: "targets", label: "Targets", badge: () => folders.count() === null ? null : el("span", { class: "badge" }, String(folders.count())), render: folders.panel },
     { id: "notifications", label: "Notifications", badge: () => null, render: notifications.panel },
   ];
   if (profiles) sections.push({ id: "profiles", label: "Profiles", badge: () => profiles.count() === null ? null : el("span", { class: "badge" }, String(profiles.count())), render: profiles.panel });
@@ -190,8 +189,10 @@ export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, 
       else if (!patch(old, next)) old.replaceWith(next);
       if (key && !content.contains(document.activeElement)) {
         const now = content.querySelector(`:scope > #${id}`);
+        const fallback = active.dataset.focusFallback;
         // The last anchor is the sign-in panel's title while that shows.
-        (now.querySelector(`[data-focus="${CSS.escape(key)}"]`) ?? [...now.querySelectorAll("[data-anchor]")].at(-1))?.focus({ preventScroll: true });
+        (now.querySelector(`[data-focus="${CSS.escape(key)}"]`) ??
+          (fallback ? now.querySelector(`[data-focus="${CSS.escape(fallback)}"]`) : null) ?? [...now.querySelectorAll("[data-anchor]")].at(-1))?.focus({ preventScroll: true });
       }
       const link = dialog.querySelector(`.settings-rail [data-section="${id}"]`);
       const shown = badge();

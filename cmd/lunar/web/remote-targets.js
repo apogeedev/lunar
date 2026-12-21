@@ -186,8 +186,8 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
   }
 
   // What is known of the machine's runtimes. Contacts nothing, except that it
-  // joins a check already at work there.
-  async function read(id, options) {
+  // joins a check already at work there when watch is enabled.
+  async function read(id, { watch = true, ...options } = {}) {
     const result = await operate(id, "read", (signal) => client.runtimes(id, { signal }), (entry, view, began) => {
       if (entry.viewed > began) return; // a check answered meanwhile
       entry.view = asOf(entry, view, began);
@@ -195,7 +195,7 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
       // The server knows of later checks, such as the one after a change.
       if (entry.checkFailed < began) delete entry.errors.check;
     }, options);
-    if (result === DONE && entries.get(id)?.view?.checking) check(id);
+    if (watch && result === DONE && entries.get(id)?.view?.checking) check(id);
     return result;
   }
 
@@ -221,17 +221,17 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
   // Asks whether the machine can be reached. What was found before is no longer
   // current from some moment in it, whether or not it succeeds, so that only a
   // read that begins after it tells.
-  function refresh(id) {
+  function refresh(id, { watch = true } = {}) {
     const entry = entries.get(id);
     if (entry && !entry.ops.has("refresh")) outdate(entry);
     return operate(id, "refresh", (signal) => client.refresh(id, { signal }), (entry, machine) => {
       entry.machine = machine;
       entry.settled = ++clock;
-    }, { after: (entry) => reread(id, entry) });
+    }, { after: (entry) => reread(id, entry, watch) });
   }
-  function reread(id, entry) {
+  function reread(id, entry, watch = true) {
     outdate(entry);
-    return read(id, { again: true });
+    return read(id, { again: true, watch });
   }
   const rereadMachine = (id) => entries.has(id) && reread(id, entries.get(id));
 

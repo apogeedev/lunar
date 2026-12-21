@@ -1148,10 +1148,31 @@ dialog.remote-add {
 .remote-warning { padding: 8px 10px; background: var(--band); border-left: 2px solid var(--danger); }
 .remote-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 
+.remote-machines > p:not(:empty) { margin-block: 8px; }
+.remote-machines .section-head h3 { font-size: 13px; font-weight: 600; }
 .remote-folder-rows, .remote-directories { list-style: none; padding: 0; }
-.remote-folder-row { padding-block: 10px; border-top: 1px solid var(--line); }
-.remote-machine-head > button { text-align: left; overflow-wrap: anywhere; }
-.remote-folder-row > div[id] { margin: 10px 0 0 12px; }
+.remote-folder-rows { margin-top: 8px; }
+.remote-folder-row { padding: 8px 0; border-top: 1px solid var(--line); }
+.remote-folder-row p:empty { display: none; }
+.remote-machine-head {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto auto;
+  align-items: start; gap: 8px;
+}
+.settings-content .remote-machine-toggle {
+  min-width: 0; height: auto; min-height: 28px; padding: 4px;
+  border-color: transparent; background: none; text-align: left; font-weight: 600; overflow-wrap: anywhere;
+}
+.remote-machine-toggle svg { flex: none; color: var(--muted); }
+.remote-machine-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.remote-machine-status { align-self: start; padding-block: 6px; color: var(--muted); }
+.settings-content .remote-machine-refresh { display: grid; width: 28px; height: 28px; padding: 0; }
+.remote-machine-details { margin: 10px 0 0 16px; }
+.remote-machine-details > :is(dl, p, h4, ul, code) { margin-block: 8px; }
+.remote-machine-details h4 { font-size: 12px; }
+.remote-machine-details .remote-command { display: block; overflow-wrap: anywhere; user-select: text; }
+.remote-directories li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-block: 4px; }
+.remote-directories button { max-width: 50%; white-space: normal; overflow-wrap: anywhere; }
+.settings-content .remote-directories button { height: auto; min-height: 26px; }
 .remote-folder-row .mono, .remote-readiness .remote-command, .remote-setup-body { overflow-wrap: anywhere; }
 .remote-readiness { margin-block: 12px; }
 .remote-readiness li { padding-block: 5px; }
@@ -1165,8 +1186,16 @@ dialog.remote-add {
 .remote-plan dd { margin: 0; }
 .remote-setup-body label { margin-block: 8px; }
 
-.remote-machine-head { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
-.remote-machine-actions { flex: none; max-width: 65%; }
-.remote-machine-actions summary { cursor: pointer; text-align: end; }
-.remote-machine-actions .remote-actions { display: grid; justify-items: end; }
+.remote-machine-actions { position: relative; }
+.remote-machine-actions summary {
+  display: grid; place-items: center; width: 28px; height: 28px; border-radius: 4px;
+  cursor: pointer; list-style: none; font-size: 17px; color: var(--muted);
+}
+.remote-machine-actions summary::-webkit-details-marker { display: none; }
+.remote-machine-actions summary:hover { background: var(--hover); color: var(--text); }
+.remote-machine-actions .remote-actions {
+  position: absolute; z-index: 1; inset: 100% 0 auto auto;
+  display: grid; width: max-content; max-width: 220px; margin: 3px 0 0;
+  padding: 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--card);
+}
 .remote-machine-actions button { white-space: normal; overflow-wrap: anywhere; }

@@ -48,14 +48,15 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
   const draft = { destination: "", directory: "" };
   let active = null;
 
-  function open(returnTo = document.activeElement) {
+  function open(returnTo = document.activeElement, machine = null) {
     if (active || switchActive()) return;
     const release = holdBusy("Add remote target");
     const returnDialog = returnTo?.closest("dialog");
     const returnKey = returnTo?.dataset.focus;
     const lifetime = new AbortController();
-    const ssh = field("remote-destination", "SSH target", "SSH alias or user@hostname", draft.destination, acceptCompletion);
-    const dir = field("remote-directory", "Working directory", "/path/to/project or ~/project", draft.directory, acceptCompletion);
+    const ssh = field("remote-destination", "SSH target", "SSH alias or user@hostname", machine?.destination ?? draft.destination, acceptCompletion);
+    const dir = field("remote-directory", "Working directory", "/path/to/project or ~/project", machine ? "" : draft.directory, acceptCompletion);
+    if (machine) ssh.input.readOnly = true;
     const guide = el("div", { class: "remote-guide", hidden: "", tabindex: "-1" });
     const runtimeSlot = el("div");
     const live = el("p", { class: "visually-hidden", role: "status" });
@@ -64,7 +65,7 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
     const form = el("form", { class: "dialog-body", novalidate: "" }, ssh.node, dir.node, guide, runtimeSlot, live,
       el("div", { class: "remote-actions" }, close, test));
     const dialog = el("dialog", { class: "remote-add", "aria-labelledby": "remote-add-title" },
-      el("div", { class: "dialog-strip" }, el("h2", { id: "remote-add-title" }, "Add remote target")), form);
+      el("div", { class: "dialog-strip" }, el("h2", { id: "remote-add-title" }, machine ? "Add folder on this machine" : "Add remote target")), form);
     const targets = createRemoteTargets({ client, onChange: paint });
     let aliases = [];
     let pending = null;
@@ -159,7 +160,7 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
       const { view, phase, error, busy } = state;
       if (phase === "done" && view?.target && !saved) {
         saved = true;
-        Object.assign(draft, { destination: "", directory: "" });
+        if (!machine) Object.assign(draft, { destination: "", directory: "" });
         onSaved(view.target, view.destination);
         if (!closing) {
           paintRuntimes();
@@ -230,8 +231,10 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
         for (const { input } of [ssh, dir]) input.removeAttribute("aria-invalid");
         report("");
       }
-      draft.destination = ssh.input.value;
-      draft.directory = dir.input.value;
+      if (!machine) {
+        draft.destination = ssh.input.value;
+        draft.directory = dir.input.value;
+      }
     }
 
     function acceptCompletion() {
@@ -301,8 +304,9 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
     dismissOutside(dialog);
     document.body.append(dialog);
     dialog.showModal();
-    ssh.input.focus();
+    (machine ? dir : ssh).input.focus();
     targets.load();
+    if (machine) return;
     client.aliases({ signal: lifetime.signal }).then((values) => {
       if (!lifetime.signal.aborted) {
         aliases = values ?? [];

@@ -157,6 +157,8 @@ type labLink struct {
 func (l *labLink) Done() <-chan struct{} { return l.done }
 func (l *labLink) Close() error          { l.once.Do(func() { close(l.done) }); return nil }
 
+func (*labLink) MachineDetails() (string, string) { return "amd64", "1.0.0" }
+
 func (l *labLink) Call(ctx context.Context, c remote.Call) (remote.Reply, error) {
 	if c.Op == remote.OpReadiness {
 		l.lab.mu.Lock()
@@ -391,6 +393,16 @@ func TestSSHSetupOnBothHosts(t *testing.T) {
 				t.Errorf("machine %+v", m)
 			}
 
+			if m.Arch != "amd64" || m.RelayVersion != "1.0.0" {
+				t.Errorf("missing cached platform or supervisor version: %+v", m)
+			}
+			sessions := l.sessions()
+			p.machines()
+			p.runtimes(m.ID, false)
+			if l.sessions() != sessions {
+				t.Fatal("reading saved targets or readiness contacted SSH")
+			}
+
 			// Trust in the board is asked for by itself, and can be taken back.
 			path := "/api/ssh/machines/" + string(m.ID)
 			p.do("POST", path+"/authorize", "", http.StatusCreated, &v)
@@ -454,6 +466,43 @@ func TestSSHNeedsSessionAndBinding(t *testing.T) {
 	other.refused("POST", "/api/ssh/setups/"+v.ID+"/confirm", body, http.StatusNotFound, "setup_not_found")
 	if l.installs.Load() != 0 {
 		t.Error("another profile's page installed the relay")
+	}
+}
+
+func TestSSHSavedTargetsAreScopedToTheShownProfile(t *testing.T) {
+	l := newSSHLab(t)
+	first, c := desktopPage(t, l)
+	firstID := c.Active()
+	a := first.confirm(first.until(first.add("~/work/app").ID, setupConfirm), `"relay":true,"board":true`)
+	secondProfile, err := c.Add(t.Context(), "Second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Activate(secondProfile.ID, c.Profiles().Generation); err != nil {
+		t.Fatal(err)
+	}
+	second := newSSHPage(t, c, shownToken(t, c), openedApp(t, c, secondProfile.ID))
+	sessions := l.sessions()
+	if got := second.machines(); len(got) != 0 || l.sessions() != sessions {
+		t.Fatalf("opening a second profile exposed or contacted the first profile's targets: %+v", got)
+	}
+	refresh := "/api/ssh/machines/" + string(a.Machine) + "/refresh"
+	first.refused("POST", refresh, "", http.StatusConflict, "stale_profile")
+	second.refused("POST", refresh, "", http.StatusNotFound, "machine_not_found")
+
+	b := second.confirm(second.until(second.add("~/work/other").ID, setupConfirm), `"relay":true,"board":true`)
+	if got := second.machines(); len(got) != 1 || got[0].Destination != "lab" ||
+		len(got[0].Targets) != 1 || got[0].Targets[0].ID != b.Target.ID {
+		t.Fatalf("the same destination in the second profile: %+v", got)
+	}
+	if _, err := c.Activate(firstID, c.Profiles().Generation); err != nil {
+		t.Fatal(err)
+	}
+	first = newSSHPage(t, c, shownToken(t, c), openedApp(t, c, firstID))
+	sessions = l.sessions()
+	if got := first.machines(); len(got) != 1 || len(got[0].Targets) != 1 ||
+		got[0].Targets[0].ID != a.Target.ID || l.sessions() != sessions {
+		t.Fatalf("returning to the first profile exposed or contacted other targets: %+v", got)
 	}
 }
 

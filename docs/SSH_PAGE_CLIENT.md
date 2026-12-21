@@ -83,7 +83,12 @@ regain focus on dismissal. The controller shares the draft between entry points.
 readiness check finishes. The launcher can use that callback when remote selection
 is wired up.
 
-The Add dialog and the expanded machine row under Settings → Folders use the
+Settings → Targets lists one collapsed row per saved destination in the profile.
+Opening Settings reads the saved list, and expanding a row reads cached readiness.
+The row’s refresh button explicitly checks the connection and, if reachable,
+checks runtime readiness.
+
+The Add dialog and the expanded machine row under Settings → Targets use the
 same page-scoped `createRemoteRuntimes()` controller. Its `panel(machine)` shows
 tmux and the three runtimes, with readiness and actions keyed by machine ID.
 The action dialogs use the server's confirmation and poll the operation. When

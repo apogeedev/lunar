@@ -20,7 +20,7 @@ Build the app with `make app`, or for items 7 and 8 use the signed release.
    Finder gives the app no shell `PATH`. Start a conversation; the agent starts in
    the chosen folder. Close the window (⌘W), click the Dock icon: the same window
    comes back with its route and unsent text.
-2. **Real folder panel.** Settings > Folders > Add folder…. The panel is attached to
+2. **Real folder panel.** Settings > Targets > Add folder…. The panel is attached to
    the window and has the keyboard: type ⌘⇧G and a path, press Return, then
    Choose. Then open it again and press Escape: nothing is added. Pick a Finder
    alias of a folder: the folder itself is added, once. Use the mouse for Choose

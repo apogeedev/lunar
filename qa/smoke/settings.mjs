@@ -101,25 +101,25 @@ try {
       return now;
     };
     const order = () => dialog(page).locator(".settings-content > section").evaluateAll((all) => all.map((s) => s.id).join());
-    check(`${reducedMotion}: all sections are on the page, Runtimes current`, await order() === "runtimes,folders,notifications" && await current() === "runtimes", await order());
+    check(`${reducedMotion}: all sections are on the page, Runtimes current`, await order() === "runtimes,targets,notifications" && await current() === "runtimes", await order());
     await page.evaluate(() => { for (const s of document.querySelectorAll(".settings-content > section")) s.__same = true; });
-    await jump("Folders");
-    const folders = await top("folders");
-    check(`${reducedMotion}: the rail brings Folders to the top and marks it`, folders >= 0 && folders < 40 && await current() === "folders", `${folders} ${await current()}`);
+    await jump("Targets");
+    const folders = await top("targets");
+    check(`${reducedMotion}: the rail brings Targets to the top and marks it`, folders >= 0 && folders < 40 && await current() === "targets", `${folders} ${await current()}`);
     await jump("Runtimes");
     const runtimes = await top("runtimes");
     check(`${reducedMotion}: and Runtimes again`, runtimes >= 0 && runtimes < 40 && await current() === "runtimes", `${runtimes} ${await current()}`);
     await dialog(page).locator(".settings-content").hover();
-    await page.mouse.wheel(0, await top("folders") - 18);
-    await top("folders");
-    check(`${reducedMotion}: scrolling by hand moves the mark`, await current() === "folders");
+    await page.mouse.wheel(0, await top("targets") - 18);
+    await top("targets");
+    check(`${reducedMotion}: scrolling by hand moves the mark`, await current() === "targets");
     await page.mouse.wheel(0, 2000);
     await top("notifications");
     check(`${reducedMotion}: and on to the last section`, await current() === "notifications");
-    check(`${reducedMotion}: no jump replaced a section or touched the address`, await order() === "runtimes,folders,notifications"
+    check(`${reducedMotion}: no jump replaced a section or touched the address`, await order() === "runtimes,targets,notifications"
       && await page.evaluate(() => [...document.querySelectorAll(".settings-content > section")].every((s) => s.__same) && location.hash === ""));
     const badge = (id) => rail.locator(`[data-section=${id}] .badge`);
-    check(`${reducedMotion}: the rail counts what needs attention and the folders`, /^1\b/.test(await badge("runtimes").textContent()) && await badge("runtimes").locator(".dot").isVisible() && await badge("folders").textContent() === "0");
+    check(`${reducedMotion}: the rail counts what needs attention and the folders`, /^1\b/.test(await badge("runtimes").textContent()) && await badge("runtimes").locator(".dot").isVisible() && await badge("targets").textContent() === "0");
     await page.evaluate(() => { window.__runtimes.set("allReady"); window.dispatchEvent(new Event("focus")); });
     await settle(page);
     check(`${reducedMotion}: the attention count goes once all are ready`, await badge("runtimes").count() === 0);
@@ -138,8 +138,8 @@ try {
     await page.getByRole("button", { name: "Settings" }).click();
     const link = (id) => dialog(page).locator(`.settings-rail [data-section=${id}]`);
     const scrolled = () => dialog(page).locator(".settings-content").evaluate((n) => n.scrollTop);
-    await link("folders").click();
-    await dialog(page).locator(".settings-rail [data-section=folders][aria-current=true]").waitFor();
+    await link("targets").click();
+    await dialog(page).locator(".settings-rail [data-section=targets][aria-current=true]").waitFor();
     await page.clock.runFor(100);
     await link("runtimes").evaluate((n) => { window.__clicks = 0; n.addEventListener("click", () => window.__clicks++); });
     const before = await scrolled();
@@ -159,15 +159,15 @@ try {
     await page.close();
   }
 
-  // A jump while the sign-in panel shows leaves it alone, and Folders stays below it.
+  // A jump while the sign-in panel shows leaves it alone, and Targets stays below it.
   page = await open("zeroLoggedIn");
   await dialog(page).waitFor();
   await dialog(page).getByRole("button", { name: "Sign in Claude Code" }).click();
   check("the sign-in panel replaces only the runtime list", await dialog(page).locator("#runtimes #login-title").count() === 1 && await dialog(page).locator(".runtime-rows").count() === 0
-    && await dialog(page).locator("#runtimes").getByRole("button", { name: "YOLO" }).count() === 1 && await dialog(page).locator("#folders").getByRole("button", { name: "Add folder…" }).isVisible());
+    && await dialog(page).locator("#runtimes").getByRole("button", { name: "YOLO" }).count() === 1 && await dialog(page).locator("#targets").getByRole("button", { name: "Add folder…" }).isVisible());
   await page.evaluate(() => window.__runtimes.holdActions());
   await dialog(page).getByRole("button", { name: "Open sign-in" }).click();
-  await dialog(page).getByRole("link", { name: "Folders" }).click();
+  await dialog(page).getByRole("link", { name: "Targets" }).click();
   await settle(page);
   check("a rail jump keeps a running sign-in", await dialog(page).locator("#login-title").count() === 1 && await page.evaluate(() => window.__runtimeCalls.map((c) => c.kind).join()) === "login");
   await page.close();

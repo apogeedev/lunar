@@ -1,4 +1,4 @@
-// Browser checks of Settings > Folders and the permission mode against the packaged binary. A scripted
+// Browser checks of Settings > Targets and the permission mode against the packaged binary. A scripted
 // `osascript` alone on PATH stands in for the macOS chooser; the dialog itself
 // is a manual check (see README.md).
 import { spawn } from "node:child_process";
@@ -80,12 +80,12 @@ try {
   const mode = (name) => dialog.getByRole("button", { name, exact: true });
   const pressed = async (name) => await mode(name).getAttribute("aria-pressed") === "true";
   const add = dialog.getByRole("button", { name: "Add folder…" });
-  const notice = dialog.locator("#folders .settings-notice");
+  const notice = dialog.locator("#targets > .settings-notice");
   const modeNotice = dialog.locator(".mode .settings-notice");
-  async function openFolders() {
+  async function openTargets() {
     await page.goto(`${base}/?runtimes=allReady`);
     if (!await dialog.count()) await page.getByRole("button", { name: "Settings" }).click();
-    await dialog.getByRole("link", { name: "Folders" }).click();
+    await dialog.getByRole("link", { name: "Targets" }).click();
     await rows.or(dialog.getByText("No folders yet.")).first().waitFor();
   }
   async function pick(path) {
@@ -98,8 +98,8 @@ try {
     await page.waitForFunction(() => !document.querySelector("[data-focus='add-folder'][aria-disabled]"));
   }
 
-  await openFolders();
-  check("the rail jumps to Folders", await page.waitForFunction(() => document.querySelector(".settings-rail [data-section=folders][aria-current=true]"), null, { timeout: 3000 }).then(() => true, () => false));
+  await openTargets();
+  check("the rail jumps to Targets", await page.waitForFunction(() => document.querySelector(".settings-rail [data-section=targets][aria-current=true]"), null, { timeout: 3000 }).then(() => true, () => false));
   check("starts empty", await dialog.getByText("No folders yet.").count() === 1);
   check("Auto is the default", await pressed("Auto") && !await pressed("YOLO"));
   check("the mode comes first in Runtimes, and says what it covers", await dialog.locator("#runtimes > :nth-child(2)").getByRole("group", { name: "Permission mode" }).count() === 1
@@ -109,7 +109,7 @@ try {
 
   await pick(repo);
   check("a path with spaces is listed by name and canonical path", await rows.count() === 1 && await rows.locator("h3").textContent() === "my repo" && await rows.locator(".folder-path").textContent() === repo);
-  const badge = dialog.locator(".settings-rail [data-section=folders] .badge");
+  const badge = dialog.locator(".settings-rail [data-section=targets] .badge");
   check("the rail counts it", await badge.textContent() === "1");
   const removal = dialog.getByRole("button", { name: "Remove my repo" });
   const opacity = () => removal.evaluate((n) => getComputedStyle(n).opacity);
@@ -120,11 +120,11 @@ try {
   await page.mouse.move(0, 0);
   await add.focus();
   await page.keyboard.press("Tab");
-  const addRemote = dialog.getByRole("button", { name: "Add remote target…" });
-  check("the remote add action follows the local action in tab order",
-    await addRemote.evaluate((n) => n === document.activeElement));
-  await page.keyboard.press("Tab");
   check("Remove shows on hover and on keyboard focus only", hidden === "0" && hovered === "1" && await opacity() === "1" && await removal.evaluate((n) => n === document.activeElement), `${hidden} ${hovered} ${await opacity()}`);
+  await page.keyboard.press("Tab");
+  const addRemote = dialog.getByRole("button", { name: "Add remote target…" });
+  check("the remote add action follows the local folder controls in tab order",
+    await addRemote.evaluate((n) => n === document.activeElement));
   await pick(alias);
   check("a symlink to it adds nothing", await rows.count() === 1);
   await pick("");
@@ -133,13 +133,13 @@ try {
   check("a missing choice is reported", await rows.count() === 1 && /can’t be opened/.test(await notice.textContent()));
 
   // A poll that changes the height of Runtimes while the pointer is down on a
-  // Folders control must leave it under the pointer, or the release misses it.
+  // Targets control must leave it under the pointer, or the release misses it.
   writeFileSync(answer, "");
   for (const { how, from, to, partly, name, request } of [
-    { how: "Runtimes growing, Folders partly in view", from: "noneInstalled", to: "allReady", partly: true, name: "Add folder…", request: "POST /api/folders/pick" },
+    { how: "Runtimes growing, Targets partly in view", from: "noneInstalled", to: "allReady", partly: true, name: "Add folder…", request: "POST /api/folders/pick" },
     { how: "Runtimes growing, page at the top", from: "noneInstalled", to: "allReady", name: "Add folder…", request: "POST /api/folders/pick" },
     { how: "Runtimes shrinking, page at the top", from: "allReady", to: "noneInstalled", name: "Add folder…", request: "POST /api/folders/pick" },
-    { how: "Runtimes growing, Folders partly in view", from: "noneInstalled", to: "allReady", partly: true, name: "Remove my repo", request: "DELETE /api/folders/" },
+    { how: "Runtimes growing, Targets partly in view", from: "noneInstalled", to: "allReady", partly: true, name: "Remove my repo", request: "DELETE /api/folders/" },
     { how: "Runtimes unchanged", from: "noneInstalled", to: "noneInstalled", partly: true, name: "Add folder…", request: "POST /api/folders/pick" },
   ]) {
     const tab = await browser.newPage({ viewport: { width: 1040, height: 740 } });
@@ -156,7 +156,7 @@ try {
     await settings.locator(".folder-row").waitFor();
     const scroller = settings.locator(".settings-content");
     const at = () => scroller.evaluate((n) => ({
-      folders: Math.round(n.querySelector("#folders").getBoundingClientRect().top - n.getBoundingClientRect().top),
+      folders: Math.round(n.querySelector("#targets").getBoundingClientRect().top - n.getBoundingClientRect().top),
       runtimes: n.querySelector("#runtimes").offsetHeight, scrollTop: n.scrollTop, padding: n.style.paddingTop,
     }));
     if (partly) {
@@ -190,7 +190,7 @@ try {
 
   await stop();
   base = await start();
-  await openFolders();
+  await openTargets();
   check("folder and mode survive a restart", await rows.count() === 1 && await pressed("YOLO"));
 
   await dialog.getByRole("button", { name: "Remove my repo" }).click();
@@ -200,13 +200,13 @@ try {
   await dialog.locator("[data-focus='mode:auto'][aria-pressed='true']").waitFor();
   await stop();
   base = await start();
-  await openFolders();
+  await openTargets();
   check("removal and Auto survive a restart", await rows.count() === 0 && await pressed("Auto"));
   check("the directory is untouched", describe() === before);
 
   await pick(repo);
   rmSync(repo, { recursive: true });
-  await openFolders();
+  await openTargets();
   check("a removed directory is marked unavailable", await rows.locator(".folder-path").textContent() === `missing · ${repo}`);
   await page.mouse.move(0, 0);
   check("and its Remove always shows", await opacity() === "1");
@@ -224,7 +224,7 @@ try {
     ]);
     return written.status();
   }
-  await openFolders();
+  await openTargets();
   await page.route("**/api/settings", failReads);
   check("YOLO is written", await choose("YOLO") === 204);
   check("an acknowledged YOLO shows although the reread fails", await pressed("YOLO") && !await pressed("Auto"));
