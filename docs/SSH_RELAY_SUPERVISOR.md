@@ -166,8 +166,10 @@ controller is attached. Code that runs agents in the supervisor gets it from
 
 Events are numbered from 1 per run generation, without gaps, and cursors are
 bound to the stream by a random token, so one from a lost journal is refused.
-Pages are read from disk as the controller acknowledges earlier ones: at most
-`eventWindow` pages of up to 512 KiB, or one larger event each, are in memory.
+Pages are read from disk as the controller acknowledges earlier ones. However
+many runs a connection subscribes to, one page at a time is read ahead of its
+window: at most `eventWindow` and one more pages of up to 512 KiB, or one larger
+event each, are in memory for it.
 An event of more than 16 MiB (less 2 KiB) on the wire is refused by `Append`.
 
 Events are deleted only when a controller acknowledges them, and the space goes
@@ -175,7 +177,10 @@ back to the disk. Source keys stay until the stream is sealed, and streams and
 operations stay for good; they are small. Nothing unacknowledged is ever
 deleted. When less than 32 MiB is free, `Append` fails with `ErrLowDisk`,
 leaving room to record acknowledgements; any other failure is `ErrStorage`.
-Both show in `relay.status` until a write succeeds. A supervisor whose journal
+Both show in `relay.status`. A failed append shows until its run's recorder
+makes it again or seals the stream, or, for low disk, until there is space;
+acknowledgements and other runs' events that are written meanwhile do not hide
+it. A supervisor whose journal
 cannot be opened still starts, reports it as `failed`, and tries again at each
 use. It never replaces a damaged journal.
 

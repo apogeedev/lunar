@@ -92,6 +92,9 @@ type session struct {
 	// conn is set once ready is closed: a call may arrive before that.
 	conn  *remote.Conn
 	ready chan struct{}
+	// staging is held by the one stream that has a page of events in memory
+	// which the connection has not taken yet.
+	staging chan struct{}
 
 	mu sync.Mutex
 	// subscribed holds every run generation streamed on this connection, on
@@ -123,9 +126,9 @@ func (c *session) subscribe(ctx context.Context, call remote.Call) (remote.Reply
 	if err != nil {
 		return refuse(remote.CodeStorage, err)
 	}
-	// Read once before answering, so that a cursor or an event that cannot be
+	// Checked before answering, so that a cursor or an event that cannot be
 	// served is refused rather than found out later.
-	if _, err := j.Read(ctx, ref, args.After, c.conn.Limits()); err != nil {
+	if err := j.Check(ctx, ref, args.After, c.conn.Limits()); err != nil {
 		code := remote.CodeStorage
 		switch {
 		case errors.Is(err, journal.ErrNotFound):
@@ -159,10 +162,8 @@ func (c *session) subscribe(ctx context.Context, call remote.Call) (remote.Reply
 
 // stream sends a run generation's events after cursor, page by page and then
 // as they are appended, until its record is complete or the connection ends.
-// SendEvents waits while the controller has not acknowledged enough, so no more
-// than a window of pages is held for it. When the next event cannot be sent,
-// the connection is closed rather than the event left out: the controller
-// subscribes again and is told why.
+// When the next event cannot be sent, the connection is closed rather than the
+// event left out: the controller subscribes again and is told why.
 func (c *session) stream(j *journal.Journal, ref remote.RunRef, cursor string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -173,48 +174,40 @@ func (c *session) stream(j *journal.Journal, ref remote.RunRef, cursor string) {
 		case <-ctx.Done():
 		}
 	}()
-	fail := func(err error) {
-		if ctx.Err() == nil {
-			c.s.opts.Logf("stream of run %s generation %d stopped: %v", ref.Run, ref.Generation, err)
-			c.conn.Close()
-		}
-	}
 	for {
-		changed := j.Changed(ref)
-		b, err := j.Read(ctx, ref, cursor, c.conn.Limits())
+		more, err := j.Wait(ctx, ref, cursor)
+		if err == nil && more {
+			cursor, err = c.sendPage(ctx, j, ref, cursor)
+		}
 		if err != nil {
-			fail(err)
+			if ctx.Err() == nil {
+				c.s.opts.Logf("stream of run %s generation %d stopped: %v", ref.Run, ref.Generation, err)
+				c.conn.Close()
+			}
 			return
 		}
-		if len(b.Events) > 0 {
-			if err := c.conn.SendEvents(ctx, b); err != nil {
-				fail(err)
-				return
-			}
-			cursor = b.Cursor
-			continue
-		}
-		// A sealed stream takes no more events, so having read to its end just
-		// now, with nothing changed since, is having read it all.
-		st, err := j.Stream(ctx, ref)
-		if err != nil {
-			fail(err)
-			return
-		}
-		if st.Sealed {
-			select {
-			case <-changed:
-				continue
-			default:
-				return
-			}
-		}
-		select {
-		case <-changed:
-		case <-ctx.Done():
+		if !more {
 			return
 		}
 	}
+}
+
+// sendPage sends the page of events after cursor and returns the cursor after
+// it. SendEvents waits while the controller has not acknowledged enough, and
+// other streams wait here before they read theirs, so that however many there
+// are, one page is held for the connection beyond its window.
+func (c *session) sendPage(ctx context.Context, j *journal.Journal, ref remote.RunRef, cursor string) (string, error) {
+	select {
+	case c.staging <- struct{}{}:
+		defer func() { <-c.staging }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	b, err := j.Read(ctx, ref, cursor, c.conn.Limits())
+	if err != nil {
+		return "", err
+	}
+	return b.Cursor, c.conn.SendEvents(ctx, b)
 }
 
 // recordAcks records what the controller acknowledges until the connection

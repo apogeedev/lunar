@@ -292,12 +292,44 @@ func TestLongTranscriptIsReadInPages(t *testing.T) {
 func TestSeal(t *testing.T) {
 	j, _ := fresh(t, Options{})
 	appendN(t, j, 1, 2, "a")
-	ch := j.Changed(ref)
+	_, end := readAll(t, j, ref, "", limits)
+	// Several readers at the end, as after a replay, and one that gives up.
+	type result struct {
+		more bool
+		err  error
+	}
+	woken := make(chan result, 3)
+	for range cap(woken) {
+		go func() {
+			more, err := j.Wait(ctx, ref, end)
+			woken <- result{more, err}
+		}()
+	}
+	brief, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := j.Wait(brief, ref, end); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait that gives up: %v", err)
+	}
 	must(t, j.Seal(ctx, ref))
-	select {
-	case <-ch:
-	default:
-		t.Error("seal did not wake readers")
+	for range cap(woken) {
+		select {
+		case r := <-woken:
+			if r.more || r.err != nil {
+				t.Fatalf("wait at the end of a sealed record: %+v", r)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("seal did not wake readers")
+		}
+	}
+	// Those that come once it is sealed.
+	if more, err := j.Wait(ctx, ref, ""); err != nil || !more {
+		t.Fatalf("wait before the events: %v %v", more, err)
+	}
+	if more, err := j.Wait(ctx, ref, end); err != nil || more {
+		t.Fatalf("wait after the events: %v %v", more, err)
+	}
+	if n := len(j.changed); n != 0 {
+		t.Errorf("%d watches left without a waiter", n)
 	}
 	must(t, j.Seal(ctx, ref))
 	if _, err := j.Append(ctx, ref, entry(3, "late")); !errors.Is(err, ErrSealed) {
@@ -305,6 +337,28 @@ func TestSeal(t *testing.T) {
 	}
 	if got, _ := readAll(t, j, ref, "", limits); len(got) != 2 {
 		t.Fatalf("%d events after seal", len(got))
+	}
+}
+
+func TestWaitSeesAppends(t *testing.T) {
+	j, _ := fresh(t, Options{})
+	woken := make(chan error, 1)
+	go func() {
+		more, err := j.Wait(ctx, ref, "")
+		if err == nil && !more {
+			err = errors.New("the record is not complete")
+		}
+		woken <- err
+	}()
+	appendN(t, j, 1, 1, "a")
+	select {
+	case err := <-woken:
+		must(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("append did not wake the reader")
+	}
+	if n := len(j.changed); n != 0 {
+		t.Errorf("%d watches left without a waiter", n)
 	}
 }
 
@@ -350,12 +404,35 @@ func TestFullDatabaseRecordsAllOrNothing(t *testing.T) {
 	if _, err := j.Append(ctx, ref, batch...); !errors.Is(err, ErrStorage) {
 		t.Fatalf("append: %v", err)
 	}
-	if h := j.Health(ctx); h.State != remote.StorageFailed || h.Message == "" || h.Since.IsZero() {
-		t.Fatalf("health %+v", h)
+	first := j.Health(ctx)
+	blocked := func(after string) {
+		t.Helper()
+		if h := j.Health(ctx); h.State != remote.StorageFailed || h.Message == "" || h.Since.IsZero() || !h.Since.Equal(first.Since) {
+			t.Fatalf("health after %s: %+v", after, h)
+		}
 	}
-	if got, _ := readAll(t, j, ref, "", limits); len(got) != 3 {
+	blocked("a failed append")
+	got, end := readAll(t, j, ref, "", limits)
+	if len(got) != 3 {
 		t.Fatalf("%d events after a failed append", len(got))
 	}
+	// Writes that succeed meanwhile do not mean that recording can go on.
+	must(t, j.Ack(ctx, ref, end))
+	blocked("an acknowledgement")
+	if last, err := j.Append(ctx, ref, entry(1, "a"), entry(2, "a")); err != nil || last != 3 {
+		t.Fatalf("repeats: %d %v", last, err)
+	}
+	blocked("an append of repeats")
+	other := remote.RunRef{Run: "run2", Generation: 1}
+	must(t, j.Create(ctx, other))
+	_, err = j.Append(ctx, other, entry(1, "a"))
+	must(t, err)
+	must(t, j.Seal(ctx, other))
+	blocked("recording another run")
+	if _, err := j.Append(ctx, ref, batch...); !errors.Is(err, ErrStorage) {
+		t.Fatalf("append again: %v", err)
+	}
+	blocked("failing again")
 	_, err = j.db.ExecContext(ctx, `PRAGMA max_page_count = 1000000`)
 	must(t, err)
 	last, err := j.Append(ctx, ref, batch...)
@@ -478,6 +555,19 @@ func TestOperationsAreBegunOnce(t *testing.T) {
 	}
 	if r, begun, err := j.Begin(ctx, call); err != nil || begun || string(r.Result) != string(want.Result) {
 		t.Fatalf("after done: %+v %v %v", r, begun, err)
+	}
+	// Numbers that are the same as float64 are not the same request.
+	number := remote.Call{Op: remote.OpLaunch, Operation: "op3", Run: &ref, Args: json.RawMessage(`{"options":{"number":9007199254740992}}`)}
+	if _, begun, err := j.Begin(ctx, number); err != nil || !begun {
+		t.Fatalf("large number: %v %v", begun, err)
+	}
+	must(t, j.Finish(ctx, "op3", want, nil))
+	if _, begun, err := j.Begin(ctx, number); err != nil || begun {
+		t.Fatalf("large number again: %v %v", begun, err)
+	}
+	number.Args = json.RawMessage(`{"options":{"number":9007199254740993}}`)
+	if _, _, err := j.Begin(ctx, number); !errors.Is(err, ErrReused) {
+		t.Fatalf("another large number: %v", err)
 	}
 	// A failure is terminal.
 	call.Operation = "op2"

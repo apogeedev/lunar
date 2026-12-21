@@ -233,7 +233,7 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}) {
 
 func (s *Supervisor) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
-	sess := &session{s: s, ready: make(chan struct{}), subscribed: map[remote.RunRef]bool{}}
+	sess := &session{s: s, ready: make(chan struct{}), staging: make(chan struct{}, 1), subscribed: map[remote.RunRef]bool{}}
 	conn, err := remote.Accept(ctx, c, remote.Config{
 		Identity: s.opts.Layout.Identity,
 		Instance: s.instance,

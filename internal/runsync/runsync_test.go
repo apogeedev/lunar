@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -466,6 +467,63 @@ func TestLongTranscriptAndLargeEvents(t *testing.T) {
 }
 
 // A local store that fails keeps its place, and the relay keeps the events.
+// However many runs are replayed to a controller that has stopped
+// acknowledging, only the window and one more page are in memory.
+func TestStalledReplayOfManyRunsIsBounded(t *testing.T) {
+	h := newHost(t, identity, tempDir(t))
+	h.start()
+	const runs, size = 40, 400 << 10
+	payload, err := json.Marshal(map[string]string{"text": strings.Repeat("x", size)})
+	must(t, err)
+	refs := make([]remote.RunRef, runs)
+	for i := range refs {
+		refs[i] = remote.RunRef{Run: fmt.Sprint("run", i), Generation: 1}
+		must(t, h.journal().Create(ctx, refs[i]))
+		h.record(refs[i], journal.Entry{SourceKey: "a", Kind: "notice", Payload: payload},
+			journal.Entry{SourceKey: "b", Kind: "notice", Payload: payload})
+		must(t, h.journal().Seal(ctx, refs[i]))
+	}
+	heap := func() uint64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	conn := h.dial(unlimited, remote.Limits{EventWindow: 1})
+	before := heap()
+	for _, ref := range refs {
+		// Answered though the window is full.
+		_, err := conn.Call(call(t), remote.Call{Op: remote.OpSubscribe, Run: &ref})
+		must(t, err)
+	}
+	// A page and its frame for each run would be some 32 MB.
+	for end := time.Now().Add(500 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if now := heap(); now > before+8<<20 {
+			t.Fatalf("a stalled controller holds %d bytes", now-before)
+		}
+	}
+	// Once it goes on, every run gets there.
+	last := map[remote.RunRef]uint64{}
+	for n := 0; n < 2*runs; {
+		select {
+		case b, ok := <-conn.Events():
+			if !ok {
+				t.Fatal(conn.Err())
+			}
+			for _, ev := range b.Events {
+				if n++; ev.Seq != last[b.Run]+1 {
+					t.Fatalf("event %d of %v after %d", ev.Seq, b.Run, last[b.Run])
+				}
+				last[b.Run] = ev.Seq
+			}
+			must(t, conn.Ack(remote.Ack{Run: b.Run, Seq: last[b.Run], Cursor: b.Cursor}))
+		case <-time.After(20 * time.Second):
+			t.Fatalf("stuck after %d events", n)
+		}
+	}
+	waitFor(t, "acknowledgements", func() bool { return unacked(t, h) == 0 })
+}
+
 func TestLocalStorageFailure(t *testing.T) {
 	entries := transcript(4)
 	h, m := newHost(t, identity, tempDir(t)), openStore(t)

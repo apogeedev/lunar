@@ -1,6 +1,7 @@
 package journal
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -24,9 +25,15 @@ const (
 func request(call remote.Call) (string, error) {
 	args := call.Args
 	if len(args) > 0 {
-		// The same arguments, however they were spaced or ordered.
+		// The same arguments, however they were spaced or ordered. Numbers stay
+		// as written: as float64, different ones could become the same.
+		if !json.Valid(args) {
+			return "", fmt.Errorf("%w: operation args are not JSON", ErrInvalid)
+		}
+		d := json.NewDecoder(bytes.NewReader(args))
+		d.UseNumber()
 		var v any
-		if err := json.Unmarshal(args, &v); err != nil {
+		if err := d.Decode(&v); err != nil {
 			return "", fmt.Errorf("%w: operation args: %v", ErrInvalid, err)
 		}
 		var err error
@@ -60,27 +67,27 @@ func (j *Journal) Begin(ctx context.Context, call remote.Call) (reply remote.Rep
 		return remote.Reply{}, false, err
 	}
 	var state, answer string
-	err = j.write(ctx, "begin operation", true, func(tx *sql.Tx) error {
+	err = j.add(ctx, "begin operation", func(tx *sql.Tx) (bool, error) {
 		var was string
 		err := tx.QueryRowContext(ctx, `SELECT request, state, answer FROM operations WHERE id = ?`, call.Operation).Scan(&was, &state, &answer)
 		if errors.Is(err, sql.ErrNoRows) {
 			begun = true
 			_, err = tx.ExecContext(ctx, `INSERT INTO operations (id, request, state) VALUES (?, ?, ?)`, call.Operation, req, pending)
-			return err
+			return true, err
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if was != req {
-			return ErrReused
+			return false, ErrReused
 		}
 		var e *remote.Error
 		if _, err := outcome(state, answer); errors.As(err, &e) && e.Outcome == remote.NotApplied {
 			begun = true
 			_, err = tx.ExecContext(ctx, `UPDATE operations SET state = ?, answer = '' WHERE id = ?`, pending, call.Operation)
-			return err
+			return true, err
 		}
-		return nil
+		return false, nil
 	})
 	if err != nil || begun {
 		return remote.Reply{}, err == nil && begun, err
@@ -109,7 +116,7 @@ func (j *Journal) Finish(ctx context.Context, operation string, reply remote.Rep
 	}
 	// Finishing uses the reserve: the command has been performed, and its
 	// outcome matters most when the disk is nearly full.
-	return j.write(ctx, "finish operation", false, func(tx *sql.Tx) error {
+	return j.write(ctx, "finish operation", func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE operations SET state = ?, answer = ? WHERE id = ? AND state = ?`,
 			state, string(raw), operation, pending)
 		if err != nil {
