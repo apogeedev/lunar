@@ -7,6 +7,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -17,6 +19,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"sync"
 	"syscall"
 	"time"
 
@@ -223,6 +226,7 @@ func serve(args []string, stderr io.Writer) int {
 		Layout:   l,
 		Hint:     c.hint,
 		Software: software(),
+		Build:    sync.OnceValue(buildSum),
 		Idle:     c.idle,
 		Logf:     logger.Printf,
 	})
@@ -245,6 +249,29 @@ func serve(args []string, stderr io.Writer) int {
 		return exitFailed
 	}
 	return exitOK
+}
+
+// buildSum is the SHA-256 of this process's executable, by which Lunar tells
+// whether the running relay is the one it would install. It is a variable for
+// tests.
+var buildSum = func() string {
+	path := "/proc/self/exe" // the file that was started, also if since replaced
+	if runtime.GOOS != "linux" {
+		var err error
+		if path, err = os.Executable(); err != nil {
+			return ""
+		}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func software() string { return "lunar-relay/" + Version }

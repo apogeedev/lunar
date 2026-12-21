@@ -188,6 +188,7 @@ are carried as they are, so runtime-specific fields pass through.
 | `operation.status` | no | `{"operation": ...}` | The operation's own reply or error; `not_found`/`not_applied` if it never arrived |
 | `run.subscribe` | no | `{"after": cursor}`; `run` names the run generation | empty, at once; batches follow |
 | `run.stop` | yes | none; `run` names the run generation | `RunStatus` |
+| `relay.handover` | no | none | empty; the relay exits once this connection has closed. `busy`/`not_applied` when that would interrupt anything |
 | `path.inspect` | no | `PathArgs` (`base` `/` or `~`, `rel`) | `PathInfo`: `state` and, when `ok`, the canonical directory |
 | `path.complete` | no | `PathArgs`, optional `limit` | `PathSuggestions`: sorted directory names, `truncated` |
 
@@ -195,6 +196,10 @@ are carried as they are, so runtime-specific fields pass through.
 events are refused until there is room) or `failed`, with a `message`, `since`
 when writes began to fail, and `unacked`, the number of events it keeps for the
 controller. A relay from before it leaves it out.
+
+`build` in `Status` is the SHA-256 of the relay's executable, which tells builds
+of one version apart. A relay advertises capability `handover.v1` when it serves
+`relay.handover`; [Upgrades](SSH_RELAY_SUPERVISOR.md#upgrades) says when it agrees.
 
 `operation.status` answers `storage_failed` with outcome `unknown`, never
 `not_found`, when the relay cannot read its record.
@@ -289,6 +294,8 @@ a one-time code or an unknown host key is an error with guidance for a terminal.
   digits and `._/:+=-`) and returns its stdin and stdout as the stream. Before
   the program starts, `/bin/sh` prints a marker with a random nonce that Lunar
   reads past, so login script output never reaches the preface.
+- `Client.OpenScript` does the same for a constant one-line script, which reads
+  its values from the stream as data.
 - Failures are an `*openssh.Error` of one kind: ssh missing, unknown host key,
   changed host key, authentication (with `MFA` set when the server wanted a
   password or keyboard-interactive), DNS, timeout, unreachable, unsupported

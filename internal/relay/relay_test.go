@@ -846,3 +846,124 @@ func TestTmuxLive(t *testing.T) {
 		t.Fatal("live with a stale socket")
 	}
 }
+
+// controller attaches to the relay of l and stays.
+func controller(t *testing.T, l Layout) *remote.Conn {
+	t.Helper()
+	c, err := dialSupervisor(l.Socket, os.Getuid())
+	must(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := remote.Dial(ctx, c, remote.Config{Identity: l.Identity})
+	must(t, err)
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+// TestHandover makes a supervisor leave for its successor, but only when that
+// interrupts nothing.
+func TestHandover(t *testing.T) {
+	l := layout(t, idA, home(t))
+	var live atomic.Bool
+	live.Store(true)
+	s, done := running(t, Options{Layout: l, LiveWork: live.Load, Build: func() string { return "sum" }})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn := controller(t, l)
+	if !conn.Peer().Has(remote.CapabilityHandover) {
+		t.Fatal("the capability is not advertised")
+	}
+	handover := func(what string, want bool) {
+		t.Helper()
+		_, err := conn.Call(ctx, remote.Call{Op: remote.OpHandover})
+		var e *remote.Error
+		if want && err != nil || !want && (!errors.As(err, &e) || e.Code != remote.CodeBusy || e.Outcome != remote.NotApplied) {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	handover("with live work", false)
+	live.Store(false)
+
+	j, err := s.Journal()
+	must(t, err)
+	if _, _, err := j.Begin(ctx, remote.Call{Op: remote.OpStop, Operation: "op-1", Run: &remote.RunRef{Run: "run-1", Generation: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	handover("with an unsettled operation", false)
+	must(t, j.Finish(ctx, "op-1", remote.Reply{}, nil))
+
+	other := controller(t, l)
+	handover("with another controller", false)
+	other.Close()
+	waitFor(t, "the other controller to leave", func() bool { return s.attached() == 1 })
+	if st, err := status(t, l.Socket, idA); err != nil || st.Instance != s.Instance() || st.Build != "sum" {
+		t.Fatalf("status %+v, %v", st, err)
+	}
+	waitFor(t, "the status controller to leave", func() bool { return s.attached() == 1 })
+
+	handover("when free", true)
+	if _, err := os.Lstat(l.Socket); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the socket is still there: %v", err)
+	}
+	if _, err := conn.Call(ctx, remote.Call{Op: remote.OpStatus}); err == nil {
+		t.Fatal("served a call after the handover")
+	}
+	conn.Close()
+	select {
+	case err := <-done:
+		must(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("did not exit")
+	}
+	next, _ := running(t, Options{Layout: l, LiveWork: live.Load})
+	if next.Instance() == s.Instance() {
+		t.Fatal("same instance")
+	}
+}
+
+// TestHandoverIsTakenBack has work become live after the handover was granted.
+func TestHandoverIsTakenBack(t *testing.T) {
+	l := layout(t, idA, home(t))
+	var live atomic.Bool
+	s, done := running(t, Options{Layout: l, LiveWork: live.Load})
+	conn := controller(t, l)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := conn.Call(ctx, remote.Call{Op: remote.OpHandover}); err != nil {
+		t.Fatal(err)
+	}
+	live.Store(true)
+	conn.Close()
+	waitFor(t, "the relay to listen again", func() bool {
+		st, err := status(t, l.Socket, idA)
+		return err == nil && st.Instance == s.Instance()
+	})
+	select {
+	case err := <-done:
+		t.Fatalf("exited: %v", err)
+	default:
+	}
+}
+
+// TestRefusedControllersDoNotKeepRelay lets an incompatible controller that
+// keeps trying not hold off the idle exit it is waiting for.
+func TestRefusedControllersDoNotKeepRelay(t *testing.T) {
+	l := layout(t, idA, home(t))
+	_, done := running(t, Options{Layout: l, Idle: 400 * time.Millisecond, LiveWork: func() bool { return false }})
+	end := time.After(10 * time.Second)
+	for {
+		if c, err := dialSupervisor(l.Socket, os.Getuid()); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			remote.Dial(ctx, c, remote.Config{Identity: idA, Min: remote.MaxProtocol + 1, Max: remote.MaxProtocol + 1})
+			cancel()
+		}
+		select {
+		case err := <-done:
+			must(t, err)
+			return
+		case <-end:
+			t.Fatal("still running")
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}

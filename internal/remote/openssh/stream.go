@@ -52,9 +52,13 @@ func ValidCommand(argv []string) error {
 // becomes the program with the rest of stdin. read in sh takes stdin one byte
 // at a time, so it consumes nothing past the nonce's line.
 func streamCommand(argv []string) string {
-	return `exec /bin/sh -c 'IFS= read -r n || exit 97; printf %s "lunar-ready-$n"; echo; exec "$0" "$@"' ` +
-		strings.Join(argv, " ")
+	return `exec /bin/sh -c '` + scriptStart + `exec "$0" "$@"' ` + strings.Join(argv, " ")
 }
+
+const scriptStart = `IFS= read -r n || exit 97; printf %s "lunar-ready-$n"; echo; `
+
+// ErrScript is a script that a login shell would not pass on unchanged.
+var ErrScript = errors.New("remote script must be one line without single quotes, backslashes or exclamation marks")
 
 // Stream is a running remote program's stdin and stdout, over ssh. It is an
 // io.ReadWriteCloser for remote.Dial. Its stderr is kept, bounded, to explain
@@ -78,7 +82,25 @@ func (c *Client) Open(ctx context.Context, dest string, argv []string) (*Stream,
 	if err := ValidCommand(argv); err != nil {
 		return nil, err
 	}
-	p, err := c.start(dest, streamCommand(argv))
+	return c.open(ctx, dest, streamCommand(argv))
+}
+
+// OpenScript is Open for a script that the remote /bin/sh runs. The script must
+// be a constant of the program: values belong on the stream, where the script
+// reads them as data with read -r. It finds a random word of hex digits, new
+// for each call, in $n.
+func (c *Client) OpenScript(ctx context.Context, dest, script string) (*Stream, error) {
+	if err := validDestination(dest); err != nil {
+		return nil, err
+	}
+	if script == "" || strings.ContainsAny(script, "'\\!\n\r\x00") {
+		return nil, ErrScript
+	}
+	return c.open(ctx, dest, `exec /bin/sh -c '`+scriptStart+script+`'`)
+}
+
+func (c *Client) open(ctx context.Context, dest, command string) (*Stream, error) {
+	p, err := c.start(dest, command)
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +149,31 @@ func (s *Stream) Close() error {
 		s.p.stop()
 	})
 	return nil
+}
+
+// ExitStatus waits for ssh to exit and returns its exit status, which is the
+// remote program's unless ssh itself failed (255). It is -1 after Close ended
+// ssh.
+func (s *Stream) ExitStatus() int {
+	<-s.p.done
+	return s.p.exitCode()
+}
+
+// Diagnostic waits for ssh to exit and returns the last line on its stderr that
+// starts with prefix, without it: what the remote program said, as opposed to
+// anything else there, such as a login banner.
+func (s *Stream) Diagnostic(prefix string) string {
+	<-s.p.done
+	lines := strings.Split(s.p.stderr.Text(), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if text, ok := strings.CutPrefix(strings.TrimRight(lines[i], "\r"), prefix); ok {
+			if len(text) > maxDetail {
+				text = text[:maxDetail] + "…"
+			}
+			return strings.ToValidUTF8(text, "")
+		}
+	}
+	return ""
 }
 
 // Done is closed once ssh has exited.

@@ -732,3 +732,39 @@ func TestCaptureIsBounded(t *testing.T) {
 		t.Errorf("kept %d bytes", len(text))
 	}
 }
+
+// TestOpenScript passes values to a script on stdin, and reads all of its
+// output though it has long exited.
+func TestOpenScript(t *testing.T) {
+	f := newFake(t)
+	f.sync()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s, err := f.client.OpenScript(ctx, "lab", `IFS= read -r v; printf "%s-%s" "$v" "${#n}"; echo; printf "%s" "relay: it is $v" >&2; exit 7`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	value := `$(touch pwned) 'q' "d" \n`
+	if _, err := io.WriteString(s, value+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	<-s.Done()
+	if out, err := io.ReadAll(s); err != nil || string(out) != value+"-32\n" {
+		t.Fatalf("output %q, %v", out, err)
+	}
+	if s.ExitStatus() != 7 || s.Diagnostic("relay: ") != "it is "+value || s.Diagnostic("other: ") != "" {
+		t.Fatalf("status %d, diagnostic %q", s.ExitStatus(), s.Diagnostic("relay: "))
+	}
+	if _, err := os.Stat(filepath.Join(f.home, "pwned")); err == nil {
+		t.Fatal("a value was executed")
+	}
+	for _, bad := range []string{"", "echo 'x'", `echo \n`, "[ ! -e x ]", "a\nb"} {
+		if _, err := f.client.OpenScript(ctx, "lab", bad); !errors.Is(err, ErrScript) {
+			t.Errorf("OpenScript(%q): %v", bad, err)
+		}
+	}
+	if _, err := f.client.OpenScript(ctx, "-oProxyCommand=x", "echo"); err == nil {
+		t.Error("an invalid destination was accepted")
+	}
+}

@@ -29,6 +29,9 @@ const (
 	// backlog after unlinking its socket, so that a connection that reached it
 	// just before is served rather than dropped.
 	exitGrace = 100 * time.Millisecond
+	// handoverGrace is how long a controller that was granted a handover has to
+	// close its connection before the relay takes the handover back.
+	handoverGrace = 5 * time.Second
 )
 
 // Options configure a supervisor.
@@ -39,6 +42,9 @@ type Options struct {
 	// Software describes the relay in the handshake, such as
 	// "lunar-relay/1.0.0".
 	Software string
+	// Build gives the SHA-256 of the relay's executable for its status, or ""
+	// if it cannot tell. It may be nil.
+	Build func() string
 	// Idle is how long to wait, with no connection and no live work, before
 	// exiting; zero means DefaultIdle.
 	Idle time.Duration
@@ -70,6 +76,11 @@ type Supervisor struct {
 	conns      map[*remote.Conn]struct{}
 	lastActive time.Time
 	served     int // connections ever accepted, to notice one during exit
+	// handingOver is set from a granted handover until the relay exits or
+	// takes it back. The socket is unlinked meanwhile and calls are refused.
+	handingOver bool
+	// handover wakes Run once the granted controller left, or had its time.
+	handover chan struct{}
 
 	journalMu sync.Mutex
 	journal   *journal.Journal // nil until it could be opened
@@ -102,7 +113,8 @@ func Start(opts Options) (*Supervisor, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Supervisor{opts: opts, lock: lock, conns: map[*remote.Conn]struct{}{}, lastActive: time.Now()}
+	s := &Supervisor{opts: opts, lock: lock, conns: map[*remote.Conn]struct{}{}, lastActive: time.Now(),
+		handover: make(chan struct{}, 1)}
 	if err := func() error {
 		if err := l.CheckIdentity(true); err != nil {
 			return err
@@ -225,7 +237,6 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}) {
 			continue
 		}
 		s.served++
-		s.lastActive = time.Now()
 		s.mu.Unlock()
 		go s.handle(c)
 	}
@@ -238,19 +249,22 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 		Identity:     s.opts.Layout.Identity,
 		Instance:     s.instance,
 		Software:     s.opts.Software,
-		Capabilities: []string{remote.CapabilityPaths},
+		Capabilities: []string{remote.CapabilityPaths, remote.CapabilityHandover},
 		Limits:       remote.Limits{MaxFrame: remote.MaxFrameLimit},
 		Handler:      remote.HandlerFunc(sess.serveCall),
 	})
 	cancel()
 	s.mu.Lock()
 	s.pending--
-	s.lastActive = time.Now()
 	if err != nil {
+		// Not activity: a controller that this relay cannot serve, such as one
+		// of an incompatible version that keeps trying, must not keep it from
+		// exiting when idle, after which a compatible one can start.
 		s.mu.Unlock()
 		s.opts.Logf("handshake refused: %v", err)
 		return
 	}
+	s.lastActive = time.Now()
 	s.conns[conn] = struct{}{}
 	s.mu.Unlock()
 	s.opts.Logf("controller attached (%d attached)", s.attached())
@@ -267,7 +281,11 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 	s.mu.Lock()
 	delete(s.conns, conn)
 	s.lastActive = time.Now()
+	left := s.handingOver
 	s.mu.Unlock()
+	if left {
+		s.wakeHandover()
+	}
 	s.opts.Logf("controller detached: %v", conn.Err())
 }
 
@@ -281,9 +299,18 @@ func (s *Supervisor) attached() int {
 // by name; nothing a call carries is run.
 func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	s := c.s
+	if s.isHandingOver() {
+		return remote.Reply{}, remote.Errorf(remote.CodeBusy, remote.NotApplied, "this relay is making way for another version")
+	}
 	switch call.Op {
+	case remote.OpHandover:
+		return s.grantHandover(ctx)
 	case remote.OpStatus:
-		res, err := json.Marshal(remote.Status{Instance: s.instance, Software: s.opts.Software,
+		build := ""
+		if s.opts.Build != nil {
+			build = s.opts.Build()
+		}
+		res, err := json.Marshal(remote.Status{Instance: s.instance, Software: s.opts.Software, Build: build,
 			Runs: []remote.RunStatus{}, Storage: s.storage(ctx)})
 		if err != nil {
 			return remote.Reply{}, err
@@ -301,8 +328,68 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 	return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "this relay does not serve that operation")
 }
 
-// Run serves until the supervisor has been idle for Options.Idle, or ctx
-// ends. Idle means no connection, none in its handshake, and no live work.
+// grantHandover serves remote.OpHandover. A granted handover unlinks the
+// socket, so that from then on an attach starts a successor, which waits for
+// the lock. Run then exits when the controller has left.
+func (s *Supervisor) grantHandover(ctx context.Context) (remote.Reply, error) {
+	refuse := func(why string) (remote.Reply, error) {
+		return remote.Reply{}, remote.Errorf(remote.CodeBusy, remote.NotApplied, "%s", why)
+	}
+	if s.opts.LiveWork() {
+		return refuse("conversations are running")
+	}
+	j, err := s.Journal()
+	if err != nil {
+		return refuse("the relay's record cannot be read")
+	}
+	if ops, err := j.Pending(ctx); err != nil {
+		return refuse("the relay's record cannot be read")
+	} else if len(ops) > 0 {
+		return refuse("an operation is in progress")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handingOver || s.pending > 0 || len(s.conns) != 1 {
+		return refuse("another controller is attached")
+	}
+	s.handingOver = true
+	s.unlinkOwn()
+	time.AfterFunc(handoverGrace, s.wakeHandover)
+	s.opts.Logf("handing over to another version")
+	return remote.Reply{}, nil
+}
+
+func (s *Supervisor) isHandingOver() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.handingOver
+}
+
+func (s *Supervisor) wakeHandover() {
+	select {
+	case s.handover <- struct{}{}:
+	default:
+	}
+}
+
+// finishHandover exits for a granted handover, and reports whether it did. If a
+// controller is attached or work became live after all, the relay goes on.
+func (s *Supervisor) finishHandover() bool {
+	if !s.isHandingOver() {
+		return false // an earlier one's timer
+	}
+	if !s.opts.LiveWork() && s.exitIfStillIdle() {
+		return true
+	}
+	s.mu.Lock()
+	s.handingOver = false
+	s.mu.Unlock()
+	s.keepSocket()
+	return false
+}
+
+// Run serves until the supervisor has been idle for Options.Idle, has handed
+// over, or ctx ends. Idle means no connection, none in its handshake, and no live work.
 // Either way it stops listening and removes its socket before releasing the
 // lock, and it never touches the tmux server or its sessions. When ctx ends,
 // attached connections are closed; an idle exit has none.
@@ -318,7 +405,16 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			s.shutdown()
 			s.opts.Logf("stopped: %v", context.Cause(ctx))
 			return nil
+		case <-s.handover:
+			if s.finishHandover() {
+				s.opts.Logf("exited to hand over")
+				return nil
+			}
+			continue
 		case <-t.C:
+		}
+		if s.isHandingOver() {
+			continue
 		}
 		s.keepSocket()
 		if s.idle() && s.exitIfStillIdle() {

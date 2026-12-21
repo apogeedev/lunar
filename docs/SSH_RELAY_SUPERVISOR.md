@@ -49,8 +49,8 @@ in `relay.status`. Binaries are shared across profiles only as immutable,
 versioned files, installed once per version and never written to afterwards.
 The relay never writes to its own binary or that binary's directory. It starts
 the supervisor from its own executable (`/proc/self/exe`), so a supervisor runs
-the exact version that started it. Installing the binaries belongs to the
-deployment work, not to this program.
+the exact version that started it. [Installation](#installation) says how the
+binaries get there.
 
 ## Bundle
 
@@ -102,6 +102,80 @@ point. Errors are one of `ErrMissing`,
 `ErrCorrupt`, `ErrMismatch` (another version, schema or protocol) and
 `ErrTarget`. During development, relays that differ can have the same version,
 so an installed binary has to be identified by its SHA-256 as well.
+
+## Installation
+
+`internal/remote/deploy` installs the relay over SSH and connects to it. Nothing
+in it needs `sudo`, a package manager or a download on the machine, only `/bin/sh`
+and what every Linux has, BusyBox included.
+
+```go
+plan, err := d.Prepare(ctx, target)             // looks, changes nothing
+grant, err := d.Confirm(plan.ID, target)        // the user agreed; contacts nothing
+session, err := d.Connect(ctx, target, grant, progress)
+```
+
+- **Consent.** `Prepare` returns what to show: architecture, version, digest,
+  sizes and path. The user answers with `Confirm`, once and within 10 minutes, or
+  `Decline`. The `Grant` is for one installation, machine record and destination.
+  The caller stores it with the profile, and never copies it to another profile
+  or in an export. `Connect` without a grant that covers its target is
+  `ErrNotAuthorized` and does not contact the machine. The grant covers later
+  versions, so upgrades do not ask again.
+- **Files.** Each build has a directory of its own, which profiles share:
+
+  ```text
+  ~/.local/share/lunar-relay/        0700
+    <version>-<sha256>/              0700
+      lunar-relay                    0500
+  ```
+
+  Both directories must be real ones that belong to the user and are closed to
+  others. Lunar refuses any other and never changes it.
+- **Transfer.** `Connect` checks the installed relay's SHA-256 each time and uses
+  it if it matches. If not, it sends the one for the machine's architecture,
+  compressed when the machine has `gzip`. The relay is staged in its directory
+  under a random name, its digest is checked, it is run once (`version`), and it
+  is then renamed into place. So a relay is there whole or not at all, a failure
+  needs no cleaning up, and a file that a process runs is never written to.
+  Old versions stay.
+- **Simultaneous installs.** A lock in the build's directory lets one installer
+  send the relay while others wait and then use it, whichever profile or Lunar
+  they are of. The lock of an installer that died, or one older than five
+  minutes, is taken over. Correctness does not depend on it.
+- **Errors.** A failure to connect is an `*openssh.Error`. Any other is a
+  `*deploy.Error` with `Code()`, `Detail`, `Guidance` for the user, and `Retry`,
+  which is set if trying again may help by itself:
+
+| Code | Meaning |
+| --- | --- |
+| `not_authorized`, `plan_invalid` | No grant for this target; the plan is unknown, used, declined or expired |
+| `assets` | This Lunar has no usable relay (see [Bundle](#bundle)) |
+| `transfer` | The relay arrived incomplete or changed |
+| `disk_full`, `permission`, `noexec`, `unsafe_path` | The machine's home directory needs attention |
+| `incompatible` | The running supervisor shares no protocol version with this Lunar |
+| `start` | The supervisor could not be started or reached |
+| `install` | Anything else |
+
+### Upgrades
+
+Installing another version does not touch the supervisor that runs. After
+connecting, `Connect` compares its `build` with the installed one. If they differ,
+and it is not of a newer release, `Connect` calls `relay.handover`. The supervisor
+agrees only with no live work, no unsettled operation and no other controller. It
+then unlinks its socket at once and exits when the caller has disconnected; the
+next attach starts the new version, with the same journal. If the caller stays
+for 5 seconds, or work became live, the supervisor takes the handover back.
+
+Otherwise the session is with the old supervisor and has `UpgradePending` set.
+Its conversations go on, and a `Connect` after they ended replaces it. So does
+its idle exit. Other profiles have supervisors of their own and are not affected.
+
+With no protocol version in common, `Connect` fails with `incompatible`. It leaves
+the supervisor, its conversations and its journal alone, and says whether to
+update Lunar or to finish the conversations with the older one. Refused
+handshakes do not count as activity, so an old supervisor still exits when idle
+while a new Lunar keeps trying.
 
 ## Attach contract
 
@@ -196,6 +270,7 @@ identity.
 - **Removed socket.** If something such as a temporary-file cleaner removes or
   replaces the socket, the supervisor notices within a quarter of the idle
   time (at most 15 s) and listens again at the path.
+- **Handover.** See [Upgrades](#upgrades).
 - **Idle exit.** A supervisor exits after `--idle` with no attached controller,
   no handshake in progress, and no live work. Live work currently means its
   private tmux server answers on `tmux.sock`; a doubt counts as live. To exit,
@@ -253,9 +328,9 @@ applies, so every confirmed event is kept and no part of an unconfirmed one.
 
 ## Operations served
 
-This version serves `relay.status`, which returns its instance, its software,
-its runs (none yet) and the state of its journal; `run.subscribe`;
-`operation.status`; and, under capability `paths.v1`, `path.inspect` and
+This version serves `relay.status`, which returns its instance, its software and
+build, its runs (none yet) and the state of its journal; `run.subscribe`;
+`operation.status`; under capability `handover.v1`, `relay.handover`; and, under capability `paths.v1`, `path.inspect` and
 `path.complete`. It takes frames of up to 16 MiB. Every other op is answered
 `unsupported_op` with outcome `not_applied`. The relay looks ops up in a fixed
 table and never runs anything a peer sends.

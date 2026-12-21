@@ -1,0 +1,612 @@
+// Package deploy puts Lunar's relay on a Linux machine and connects to it. It
+// joins the pieces that do the work: package openssh reaches the machine,
+// package relayassets holds the relays that ship with Lunar, and package remote
+// speaks to the one that runs.
+//
+// The user decides once for each profile and machine. Prepare looks at the
+// machine without changing it and returns a Plan to show. Confirm turns the
+// user's agreement into a Grant, which the caller stores with the profile.
+// Connect needs that grant: it installs this Lunar's relay if it is not there
+// yet, starts or joins the profile's supervisor, and returns the connection.
+// Later versions are installed under the same grant.
+//
+// Everything runs as the connecting user, without sudo, in directories that
+// are private to them; the relay comes from this program, never from a
+// download. See docs/SSH_RELAY_SUPERVISOR.md.
+package deploy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/relay"
+	"github.com/apogeedev/lunar/internal/relayassets"
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/remote/openssh"
+)
+
+const (
+	// PlanTTL is how long a plan can be confirmed.
+	PlanTTL = 10 * time.Minute
+	// DefaultTimeout bounds Connect as a whole. It leaves time to wait for
+	// another installer and to send the relay over a slow line.
+	DefaultTimeout = 10 * time.Minute
+	// startTimeout bounds attaching and the handshake. The relay itself gives
+	// up on starting a supervisor sooner, and says why.
+	startTimeout = 45 * time.Second
+	// maxPlans bounds the plans waiting for an answer.
+	maxPlans = 64
+)
+
+// Assets are the relays to install; *relayassets.Bundle has them.
+type Assets interface {
+	Artifact(arch string) (relayassets.Artifact, error)
+	// Binary and Compressed return the relay and its gzip file, verified.
+	Binary(arch string) ([]byte, error)
+	Compressed(arch string) ([]byte, error)
+}
+
+// Target is one profile's relay on one machine.
+type Target struct {
+	Identity remote.Identity
+	// Destination is the machine as ssh names it.
+	Destination string
+	// Hint is the profile's name. A sanitized form of it shows in the machine's
+	// process listing, and nothing depends on it.
+	Hint string
+}
+
+// Plan is what an installation would do, for the user to agree to.
+type Plan struct {
+	// ID confirms or declines the plan, once, until ExpiresAt.
+	ID        string    `json:"id"`
+	ExpiresAt time.Time `json:"expiresAt"`
+
+	Destination string `json:"destination"`
+	// Arch is "amd64" or "arm64".
+	Arch    string `json:"arch"`
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+	// Size is that of the installed relay in bytes, and TransferSize what is
+	// sent for it.
+	Size         int64 `json:"size"`
+	TransferSize int64 `json:"transferSize"`
+	// Path is where the relay goes on the machine.
+	Path string `json:"path"`
+	// Present is set when the same relay is there already, as for another
+	// profile, so that nothing would be sent.
+	Present bool `json:"present"`
+}
+
+// Grant is the user's agreement to have Lunar install and upgrade its relay on
+// a machine for a profile. It holds for that installation, machine record and
+// destination only. It is no secret, but whoever stores it must not carry it
+// over to a copy of the profile, which has another installation ID.
+type Grant struct {
+	Installation string    `json:"installation"`
+	Machine      string    `json:"machine"`
+	Destination  string    `json:"destination"`
+	GrantedAt    time.Time `json:"grantedAt"`
+}
+
+// Covers reports whether the grant is for t.
+func (g Grant) Covers(t Target) bool {
+	return !g.GrantedAt.IsZero() && g.Installation == t.Identity.Installation &&
+		g.Machine == t.Identity.Machine && g.Destination == t.Destination && t.Destination != ""
+}
+
+// Stage is a step of Connect, for showing progress.
+type Stage string
+
+const (
+	StageProbing Stage = "probing"
+	// StageWaiting means another Lunar is installing the same relay.
+	StageWaiting    Stage = "waiting"
+	StageInstalling Stage = "installing"
+	StageStarting   Stage = "starting"
+	StageReady      Stage = "ready"
+)
+
+// Session is a connection to a profile's relay, ready for calls.
+type Session struct {
+	Conn     *remote.Conn
+	Platform openssh.Platform
+	// Status is what the relay said of itself on connecting.
+	Status remote.Status
+	// Version and SHA256 are those of the relay installed for this Lunar.
+	Version string
+	SHA256  string
+	// Installed is set when it was sent now rather than found there.
+	Installed bool
+	// UpgradePending is set when the supervisor that runs is of another build
+	// than the one installed. It is compatible and keeps its conversations. A
+	// Connect after they ended replaces it.
+	UpgradePending bool
+}
+
+// Deployer installs relays and connects to them. It is safe for concurrent use.
+type Deployer struct {
+	SSH    *openssh.Client
+	Assets Assets
+	// Version is the version of the relays in Assets, which is Lunar's.
+	Version string
+	// Config is used for each connection, with the Identity of the target.
+	Config remote.Config
+	// Timeout bounds Connect; zero means DefaultTimeout.
+	Timeout time.Duration
+	// Now is the clock, for tests; nil means time.Now.
+	Now func() time.Time
+
+	mu    sync.Mutex
+	plans map[string]pendingPlan
+}
+
+type pendingPlan struct {
+	target  Target
+	expires time.Time
+}
+
+func (d *Deployer) now() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
+}
+
+// build is one relay to install.
+type build struct {
+	artifact relayassets.Artifact
+	dir      string // its directory in installRoot
+}
+
+var versionPattern = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$`)
+
+func (d *Deployer) build(arch string) (build, error) {
+	if !versionPattern.MatchString(d.Version) {
+		return build{}, newError(ErrAssets, fmt.Sprintf("%q is not a version", d.Version), nil)
+	}
+	a, err := d.Assets.Artifact(arch)
+	if err != nil {
+		return build{}, newError(ErrAssets, err.Error(), err)
+	}
+	return build{artifact: a, dir: d.Version + "-" + a.SHA256}, nil
+}
+
+func (b build) path() string { return path.Join(installRoot, b.dir, programName) }
+
+func (t Target) validate() error {
+	if err := remote.ValidID(t.Identity.Installation); err != nil {
+		return fmt.Errorf("installation: %w", err)
+	}
+	if err := remote.ValidID(t.Identity.Machine); err != nil {
+		return fmt.Errorf("machine: %w", err)
+	}
+	return nil
+}
+
+// Prepare looks at the machine and says what an installation for t would do. It
+// changes nothing there. A machine that cannot have a relay, and one that
+// cannot be reached, are errors.
+func (d *Deployer) Prepare(ctx context.Context, t Target) (Plan, error) {
+	if err := t.validate(); err != nil {
+		return Plan{}, err
+	}
+	platform, err := d.SSH.Probe(ctx, t.Destination, nil)
+	if err != nil {
+		return Plan{}, err
+	}
+	b, err := d.build(platform.Arch)
+	if err != nil {
+		return Plan{}, err
+	}
+	// Before the user is asked to agree to it.
+	if _, err := d.Assets.Binary(platform.Arch); err != nil {
+		return Plan{}, newError(ErrAssets, err.Error(), err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	x, err := d.script(ctx, t.Destination, checkScript, b)
+	if err != nil {
+		return Plan{}, err
+	}
+	defer x.stream.Close()
+	answer, err := x.answer()
+	if err != nil {
+		return Plan{}, err
+	}
+	if answer != "present" && answer != "absent" {
+		return Plan{}, unexpected(answer)
+	}
+	now := d.now()
+	p := Plan{ID: rand.Text(), ExpiresAt: now.Add(PlanTTL), Destination: t.Destination, Arch: platform.Arch,
+		Version: d.Version, SHA256: b.artifact.SHA256, Size: b.artifact.Size, TransferSize: b.artifact.Compressed.Size,
+		Path: path.Join(platform.Home, b.path()), Present: answer == "present"}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.plans == nil {
+		d.plans = map[string]pendingPlan{}
+	}
+	maps.DeleteFunc(d.plans, func(_ string, q pendingPlan) bool { return !now.Before(q.expires) })
+	if len(d.plans) >= maxPlans {
+		return Plan{}, newError(ErrPlan, "too many requests are waiting for an answer", nil)
+	}
+	d.plans[p.ID] = pendingPlan{target: t, expires: p.ExpiresAt}
+	return p, nil
+}
+
+// Confirm records that the user agreed to the plan with this ID for t, the
+// target it was prepared for. It contacts nothing: pass the grant to Connect.
+// A plan is confirmed once.
+func (d *Deployer) Confirm(id string, t Target) (Grant, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	p, ok := d.plans[id]
+	if !ok || p.target.Identity != t.Identity || p.target.Destination != t.Destination {
+		return Grant{}, newError(ErrPlan, "", nil)
+	}
+	delete(d.plans, id)
+	now := d.now()
+	if !now.Before(p.expires) {
+		return Grant{}, newError(ErrPlan, "it expired", nil)
+	}
+	return Grant{Installation: t.Identity.Installation, Machine: t.Identity.Machine, Destination: t.Destination, GrantedAt: now.UTC()}, nil
+}
+
+// Decline forgets a plan that the user did not agree to.
+func (d *Deployer) Decline(id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.plans, id)
+}
+
+// Connect returns a connection to the relay of t, installing this Lunar's relay
+// first when it is not on the machine. Without a grant that covers t it fails
+// with ErrNotAuthorized and contacts nothing. progress may be nil.
+//
+// When the profile's supervisor is of another build, Connect asks it to make
+// way for the new one, which it does unless conversations are running. In that
+// case the connection is to the supervisor that runs them.
+//
+// ctx bounds Connect, not the connection. A failure leaves nothing that has to
+// be cleaned up before trying again.
+func (d *Deployer) Connect(ctx context.Context, t Target, g Grant, progress func(Stage)) (*Session, error) {
+	if err := t.validate(); err != nil {
+		return nil, err
+	}
+	if !g.Covers(t) {
+		return nil, newError(ErrNotAuthorized, "", nil)
+	}
+	if progress == nil {
+		progress = func(Stage) {}
+	}
+	timeout := d.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	progress(StageProbing)
+	platform, err := d.SSH.Probe(ctx, t.Destination, nil)
+	if err != nil {
+		return nil, err
+	}
+	b, err := d.build(platform.Arch)
+	if err != nil {
+		return nil, err
+	}
+	installed, err := d.install(ctx, t.Destination, platform.Arch, b, progress)
+	if err != nil {
+		return nil, err
+	}
+	progress(StageStarting)
+	s := &Session{Platform: platform, Version: d.Version, SHA256: b.artifact.SHA256, Installed: installed}
+	argv := attachCommand(platform.Home, b, t)
+	if err := d.attach(ctx, t, argv, s); err != nil {
+		return nil, err
+	}
+	if d.differs(s.Status, b) && !newer(s.Status.Software, d.Version) {
+		s.UpgradePending = true
+		if handOver(ctx, s.Conn) {
+			// The old supervisor exits once this connection has ended.
+			s.Conn.Close()
+			if err := d.attach(ctx, t, argv, s); err != nil {
+				return nil, err
+			}
+			s.UpgradePending = d.differs(s.Status, b)
+		}
+	}
+	progress(StageReady)
+	return s, nil
+}
+
+// attachCommand names the relay by its absolute path when that needs no
+// quoting, and otherwise relative to the home directory, where ssh starts.
+func attachCommand(home string, b build, t Target) []string {
+	program := path.Join(home, b.path())
+	if openssh.ValidCommand([]string{program}) != nil {
+		program = b.path()
+	}
+	argv := []string{program, "attach", "--installation", t.Identity.Installation, "--machine", t.Identity.Machine}
+	if hint := relay.SanitizeHint(t.Hint); hint != "" {
+		argv = append(argv, "--hint", hint)
+	}
+	return argv
+}
+
+// differs reports whether the relay that runs is another build than b.
+func (d *Deployer) differs(st remote.Status, b build) bool {
+	if st.Build != "" {
+		return st.Build != b.artifact.SHA256
+	}
+	return st.Software != softwarePrefix+d.Version
+}
+
+const softwarePrefix = "lunar-relay/"
+
+// newer reports whether software names a release after version, which this Lunar
+// must not replace: it does not know what that one records. Development
+// versions have no order.
+func newer(software, version string) bool {
+	a, ok := numbers(strings.TrimPrefix(software, softwarePrefix))
+	b, ok2 := numbers(version)
+	if !ok || !ok2 {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return a[i] > b[i]
+		}
+	}
+	return false
+}
+
+func numbers(version string) (n [3]int, ok bool) {
+	version, _, _ = strings.Cut(version, "+")
+	version, _, _ = strings.Cut(version, "-")
+	parts := strings.Split(version, ".")
+	if len(parts) != len(n) {
+		return n, false
+	}
+	for i, p := range parts {
+		v, err := strconv.Atoi(p)
+		if err != nil || v < 0 {
+			return n, false
+		}
+		n[i] = v
+	}
+	return n, true
+}
+
+// handOver asks the relay to make way, and reports whether it agreed. When in
+// doubt it did not: the next Connect finds out.
+func handOver(ctx context.Context, c *remote.Conn) bool {
+	if !c.Peer().Has(remote.CapabilityHandover) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	_, err := c.Call(ctx, remote.Call{Op: remote.OpHandover})
+	return err == nil
+}
+
+// attach connects to the supervisor through the installed relay, which starts
+// one if none runs, and fills in s.
+func (d *Deployer) attach(ctx context.Context, t Target, argv []string, s *Session) error {
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	stream, err := d.SSH.Open(ctx, t.Destination, argv)
+	if err != nil {
+		return err
+	}
+	cfg := d.Config
+	cfg.Identity = t.Identity
+	conn, err := remote.Dial(ctx, &attached{Stream: stream}, cfg)
+	if err != nil {
+		return attachFailure(ctx, stream, err)
+	}
+	reply, err := conn.Call(ctx, remote.Call{Op: remote.OpStatus})
+	var status remote.Status
+	if err == nil {
+		err = json.Unmarshal(reply.Result, &status)
+	}
+	if err != nil {
+		conn.Close()
+		return newError(ErrStart, "it did not give its status: "+err.Error(), err)
+	}
+	s.Conn, s.Status = conn, status
+	return nil
+}
+
+// attached lets a relay that ended by itself be asked why. The protocol closes
+// its stream as soon as that ends, which would kill ssh before it has passed on
+// the relay's exit status.
+type attached struct {
+	*openssh.Stream
+	ended atomic.Bool
+}
+
+func (a *attached) Read(b []byte) (int, error) {
+	n, err := a.Stream.Read(b)
+	if err != nil {
+		a.ended.Store(true)
+	}
+	return n, err
+}
+
+func (a *attached) Close() error {
+	if a.ended.Load() {
+		select {
+		case <-a.Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return a.Stream.Close()
+}
+
+// Exit statuses of "lunar-relay attach", from docs/SSH_RELAY_SUPERVISOR.md, and
+// of the shell that starts it.
+const (
+	statusRefused = 3
+	statusStart   = 4
+	statusNoExec  = 126
+	statusSSH     = 255
+)
+
+func attachFailure(ctx context.Context, stream *openssh.Stream, err error) error {
+	var h *remote.HandshakeError
+	if errors.As(err, &h) {
+		if h.Code == remote.CodeUnsupportedVersion {
+			return incompatible(h)
+		}
+		return newError(ErrStart, h.Error(), err)
+	}
+	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return ctx.Err()
+		}
+		return newError(ErrStart, "it did not answer in time", err)
+	}
+	said := stream.Diagnostic("lunar-relay attach: ")
+	switch stream.ExitStatus() {
+	case statusSSH:
+		return stream.Err()
+	case statusRefused:
+		return newError(ErrUnsafePath, said, err)
+	case statusNoExec:
+		return newError(ErrNoExec, said, err)
+	case statusStart:
+		return newError(ErrStart, said, err)
+	}
+	if said == "" {
+		said = err.Error()
+	}
+	return newError(ErrStart, said, err)
+}
+
+// install makes sure that b is on the machine and whole, and reports whether it
+// had to be sent.
+func (d *Deployer) install(ctx context.Context, dest, arch string, b build, progress func(Stage)) (bool, error) {
+	x, err := d.script(ctx, dest, installScript, b)
+	if err != nil {
+		return false, err
+	}
+	defer x.stream.Close()
+	var answer string
+	for waiting := false; ; waiting = true {
+		if answer, err = x.answer(); err != nil {
+			return false, err
+		}
+		if answer != "wait" {
+			break
+		}
+		if !waiting {
+			progress(StageWaiting)
+		}
+	}
+	var payload []byte
+	switch answer {
+	case "present":
+		return false, nil
+	case "send gzip":
+		// Also checks what the gzip file holds.
+		if _, err = d.Assets.Binary(arch); err == nil {
+			payload, err = d.Assets.Compressed(arch)
+		}
+	case "send raw":
+		payload, err = d.Assets.Binary(arch)
+	default:
+		return false, unexpected(answer)
+	}
+	if err != nil {
+		return false, newError(ErrAssets, err.Error(), err)
+	}
+	progress(StageInstalling)
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		// If this fails, the script or ssh has ended and says why.
+		_, _ = io.Copy(x.stream, bytes.NewReader(payload))
+		_ = x.stream.CloseWrite()
+	}()
+	answer, err = x.answer()
+	x.stream.Close()
+	<-sent
+	if err != nil {
+		return false, err
+	}
+	if answer != "installed" {
+		return false, unexpected(answer)
+	}
+	return true, nil
+}
+
+// exchange is a script at work on the machine.
+type exchange struct {
+	ctx    context.Context
+	stream *openssh.Stream
+	out    *bufio.Reader
+}
+
+func (d *Deployer) script(ctx context.Context, dest, script string, b build) (*exchange, error) {
+	stream, err := d.SSH.OpenScript(ctx, dest, script)
+	if err != nil {
+		return nil, err
+	}
+	context.AfterFunc(ctx, func() { stream.Close() })
+	if _, err := io.WriteString(stream, b.dir+"\n"+b.artifact.SHA256+"\n"); err != nil {
+		<-stream.Done()
+		return nil, (&exchange{ctx: ctx, stream: stream}).ended()
+	}
+	return &exchange{ctx: ctx, stream: stream, out: bufio.NewReaderSize(stream, 4096)}, nil
+}
+
+// answer returns the script's next line. "fail" is an error, with everything
+// that follows it.
+func (x *exchange) answer() (string, error) {
+	line, err := x.out.ReadSlice('\n')
+	if err != nil {
+		return "", x.ended()
+	}
+	text := strings.TrimSuffix(string(line), "\n")
+	what, ok := strings.CutPrefix(text, "fail ")
+	if !ok {
+		return text, nil
+	}
+	rest, _ := io.ReadAll(io.LimitReader(x.out, 4096))
+	return "", remoteFailure(strings.TrimSpace(what + "\n" + string(rest)))
+}
+
+// ended explains a script that ended without an answer.
+func (x *exchange) ended() error {
+	if err := x.ctx.Err(); errors.Is(err, context.DeadlineExceeded) {
+		e := newError(ErrInstall, "it took too long", err)
+		e.Retry = true
+		e.Guidance = "The connection may be slow, or another Lunar may be installing the relay. Refresh to try again."
+		return e
+	} else if err != nil {
+		return err
+	}
+	if err := x.stream.Err(); err != nil {
+		return err
+	}
+	return newError(ErrInstall, "the machine gave no answer", nil)
+}
+
+func unexpected(answer string) error {
+	return newError(ErrInstall, fmt.Sprintf("the machine answered %q", answer), nil)
+}

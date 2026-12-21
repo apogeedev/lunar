@@ -33,6 +33,22 @@ const (
 	OpStop = "run.stop"
 )
 
+// Handover, announced by CapabilityHandover, replaces a relay process by one
+// of another version.
+const (
+	// CapabilityHandover is advertised by a relay that serves OpHandover.
+	CapabilityHandover = "handover.v1"
+	// OpHandover asks the relay to make way for the next one to be started,
+	// typically by an upgraded binary. Args: none. Result: none.
+	//
+	// The relay agrees only when nothing would be interrupted: it has no live
+	// work, no unsettled operation and no other controller. Otherwise it
+	// answers CodeBusy with NotApplied, and goes on as before. Once it agreed
+	// the caller closes the connection, on which the relay exits; whoever
+	// attaches next starts and reaches the new one. Every record stays on disk.
+	OpHandover = "relay.handover"
+)
+
 // LaunchArgs are what a run is started with. The relay builds the process
 // itself from these fields, never by passing them to a shell.
 type LaunchArgs struct {
@@ -85,9 +101,13 @@ type RunStatus struct {
 
 // Status describes a relay.
 type Status struct {
-	Instance string      `json:"instance"`
-	Software string      `json:"software,omitempty"`
-	Runs     []RunStatus `json:"runs"`
+	Instance string `json:"instance"`
+	Software string `json:"software,omitempty"`
+	// Build is the SHA-256 of the relay's executable, in lowercase hex. Two
+	// builds can have the same version during development. It is empty when the
+	// relay cannot tell.
+	Build string      `json:"build,omitempty"`
+	Runs  []RunStatus `json:"runs"`
 	// Storage is the state of the relay's record of events. An older relay
 	// leaves it out.
 	Storage *Storage `json:"storage,omitempty"`

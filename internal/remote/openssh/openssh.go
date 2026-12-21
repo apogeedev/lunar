@@ -118,7 +118,7 @@ type proc struct {
 	dest   string
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
-	stdout io.ReadCloser
+	stdout *os.File
 	stderr *capture
 
 	done    chan struct{} // closed once Wait returned
@@ -139,10 +139,19 @@ func (c *Client) start(dest, remote string) (*proc, error) {
 	if p.stdin, err = cmd.StdinPipe(); err != nil {
 		return nil, err
 	}
-	if p.stdout, err = cmd.StdoutPipe(); err != nil {
+	// Not cmd.StdoutPipe, which Wait closes: the last output would be lost when
+	// ssh exits before it is read.
+	stdout, w, err := os.Pipe()
+	if err != nil {
+		p.stdin.Close()
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	p.stdout, cmd.Stdout = stdout, w
+	err = cmd.Start()
+	w.Close()
+	if err != nil {
+		p.stdin.Close()
+		stdout.Close()
 		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 			return nil, newError(dest, ErrSSHMissing, "", err)
 		}
@@ -152,6 +161,8 @@ func (c *Client) start(dest, remote string) (*proc, error) {
 		p.waitErr = cmd.Wait()
 		// Anything ssh left behind in its session goes with it.
 		p.killGroup()
+		// A process that left the session may still hold the pipe open.
+		_ = p.stdout.SetReadDeadline(time.Now().Add(waitDelay))
 		close(p.done)
 	}()
 	return p, nil
@@ -164,10 +175,11 @@ func (p *proc) killGroup() {
 	p.kill.Do(func() { _ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL) })
 }
 
-// stop kills ssh and waits for it and its pipes.
+// stop kills ssh, waits for it and closes its output.
 func (p *proc) stop() {
 	p.killGroup()
 	<-p.done
+	_ = p.stdout.Close()
 }
 
 // exitCode is ssh's exit status, or -1 if it did not exit normally.
