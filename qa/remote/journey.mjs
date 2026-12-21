@@ -3,7 +3,7 @@
 // starts and removes. See qa/remote/README.md.
 //
 //   node qa/remote/journey.mjs [--distro debian|ubuntu] [--platform linux/amd64]
-//   node qa/remote/journey.mjs --all [--platform P]    twice, then the cleanup cases
+//   node qa/remote/journey.mjs --all [--platform P]    two journeys and two cleanup cases in parallel
 //
 // --fail-at cut fails on purpose in the middle of the turn, with SSH cut; --hang-at cut
 // waits there for a signal. Both are for the cleanup cases.

@@ -56,20 +56,43 @@ that is native to the Docker engine or emulated.
 
 ## For further checks
 
+Run this example from the repository root with `node --input-type=module`
+and the code on standard input.
+
 ```js
-const lab = new Lab(dir);                    // dir: directly in /tmp, absent or empty
-await lab.up({ distro: "ubuntu" });
-const { lunar, relays } = await buildFixtures(base, "/tmp/name");
-const one = new Lunar({ name: "one", binary: lunar, relays, dir: `${base}/one`, sshConfig: lab.config });
-await one.start();
-const { target } = await one.addDirectory(lab.alias, "/home/lunar/work/alpha");
-const run = await one.launch("key", await one.card("title"), target.id, "hello fixture:count=100");
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { Lab, Lunar, buildFixtures, settle } from "./qa/remote/harness.mjs";
+
+const base = fs.mkdtempSync("/tmp/lunar-check-");
+const lab = new Lab(path.join(base, "lab"));
+let one;
+try {
+  await lab.up({ distro: "ubuntu" });
+  const { lunar, relays } = await buildFixtures(base, "/tmp/lunar-check");
+  one = new Lunar({
+    name: "one", binary: lunar, relays, dir: path.join(base, "one"), sshConfig: lab.config,
+  });
+  await one.start();
+  const { target } = await one.addDirectory(lab.alias, "/home/lunar/work/alpha");
+  const card = await one.card("title");
+  const { status, body: run } = await one.launch("key", card, target.id, "hello fixture:count=100");
+  assert.equal(status, 200, JSON.stringify(run));
+  assert.ok(run.id);
+  console.log(run.id);
+} finally {
+  await settle();
+  await one?.stop();
+  await lab.down();
+  fs.rmSync(base, { recursive: true, force: true });
+}
 ```
 
-- In a `finally`, call `settle()`, stop every Lunar, then `lab.down()`. `settle` ends
-  the steps in progress, as the lab requires before it is removed. Handle SIGINT and
-  SIGTERM so that they get there; steps have sessions of their own, so a Ctrl-C does
-  not reach them by itself.
+- Call `settle()` to end steps in progress, stop every Lunar, and call `lab.down()`
+  to remove the lab. Then remove `base`, which holds the fixtures and profiles.
+  For interruptible checks, follow `journey.mjs` so SIGINT and SIGTERM trigger
+  the same cleanup. The steps run in sessions of their own.
 - `lab.look(command)`, `agents()`, `records(root)` and `listeners()` see the host
   without SSH, so also while it is cut. An agent has a record only once it got its
   first message.
