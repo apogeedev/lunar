@@ -60,12 +60,14 @@ func DetectTmux(ctx context.Context, opts Options) Tool {
 	return t
 }
 
-// psPath is the ps by which package runs identifies its processes.
-const psPath = "/bin/ps"
+// PSPath is the ps by which package runs identifies processes, both in a pane's
+// gate and from Lunar. It is the system's own: one earlier on the search path
+// need not know when a process started.
+const PSPath = "/bin/ps"
 
 // DetectPS probes whether ps can tell when a process started, which that of
 // BusyBox cannot. Then its state is VersionOutdated.
-func DetectPS(ctx context.Context, opts Options) Tool { return detectPS(ctx, psPath, opts) }
+func DetectPS(ctx context.Context, opts Options) Tool { return detectPS(ctx, PSPath, opts) }
 
 func detectPS(ctx context.Context, bin string, opts Options) Tool {
 	if opts.Timeout <= 0 {

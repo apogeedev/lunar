@@ -37,7 +37,7 @@ func TestDetectTmux(t *testing.T) {
 func TestDetectPS(t *testing.T) {
 	dir := t.TempDir()
 	fake(t, dir, "busybox", "echo \"ps: bad -o argument 'lstart'\" >&2; exit 1")
-	for bin, want := range map[string]VersionState{psPath: VersionSupported, dir + "/busybox": VersionOutdated, dir + "/none": VersionUnavailable} {
+	for bin, want := range map[string]VersionState{PSPath: VersionSupported, dir + "/busybox": VersionOutdated, dir + "/none": VersionUnavailable} {
 		if got := detectPS(context.Background(), bin, Options{}); got.State != want {
 			t.Errorf("%s: %+v, want %s", bin, got, want)
 		}

@@ -36,6 +36,8 @@ func TestReadinessInTheLaunchEnvironment(t *testing.T) {
 	if err := os.Symlink(tmux, filepath.Join(m.home, "sys/tmux")); err != nil {
 		t.Fatal(err)
 	}
+	// The launch below must not depend on this one, as the check does not.
+	write("sys/ps", "#!/bin/sh\nexit 2\n")
 	const rc = "touch \"$HOME/sourced\"\n"
 	for _, name := range []string{".profile", ".bashrc", ".zshenv", ".bash_profile"} {
 		write(name, rc)
@@ -86,6 +88,7 @@ func TestReadinessInTheLaunchEnvironment(t *testing.T) {
 	if _, err := l.launch(run, argsOf(run, "hello")); err != nil {
 		t.Fatal(err)
 	}
+	l.waitRun(run.ID, "a ready run", func(st remote.RunStatus) bool { return st.State == remote.RunReady })
 	newer := ".nvm/versions/node/v24.0.0/bin/"
 	write(newer+"node", "#!/bin/sh\ncase \"$2\" in --version) echo codex-cli 0.180.0;; login) echo Not logged in; exit 1;; esac\n")
 	write(newer+"codex", "#!/usr/bin/env node\n")

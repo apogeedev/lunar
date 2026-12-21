@@ -350,7 +350,9 @@ applies, so every confirmed event is kept and no part of an unconfirmed one.
 uses for local runs (`internal/runs`, `internal/launch`), in the relay's state
 directory and on its private tmux socket. No board is read or kept here: each run
 stands in for its own card, and `launch.Controller.LaunchPrepared` starts it
-from the launch's fields alone. The machine needs `tmux` and `ps` (procps).
+from the launch's fields alone. The machine needs `tmux` and
+procps, as `/bin/ps`. Readiness checks that `ps` and runs use no other, whatever
+is on the PATH.
 
 - **Always driven.** The supervisor reads and drives live runs every 500 ms and
   compares them with tmux every 2 s, attached or not.
