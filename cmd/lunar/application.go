@@ -63,6 +63,10 @@ type applicationOptions struct {
 	// set them to stay clear of the installed CLIs and of real sessions.
 	Runtimes runtimes.Options
 	Runs     runs.Options
+	// SSH configures the connections to SSH machines, and Profile is the name
+	// that a machine shows for this board's relay, if any.
+	SSH     sshOptions
+	Profile string
 	// Log receives the failures of background work, os.Stderr by default.
 	Log io.Writer
 }
@@ -88,6 +92,7 @@ type application struct {
 	notifier   *notify.Watcher // nil but in the Mac app
 	control    *launch.Controller
 	summarizer *summaries.Worker
+	ssh        *sshAccess
 	log        io.Writer
 
 	gate       gate       // holds the loops back, see Pause
@@ -156,8 +161,13 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 	a.summarizer = summaries.New(a.Runs, summaries.Options{
 		Select: summaries.Codex{}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
 	a.notifier = a.notifications(opts.Mac)
+	if a.ssh, err = openSSHAccess(ctx, root, opts.Profile, a.Board, a.Runs, opts.SSH, a.gate.enter, opts.Log); err != nil {
+		return nil, err
+	}
+	a.closers = append(a.closers, a.ssh.Close)
+	a.prompts = append(a.prompts, a.ssh.Cancel)
 	a.Handler, err = newWebHandler(opts.Web, a.Board, noticeCodex(detect, a.summarizer.Recheck), flows, opts.Runtimes,
-		a.Runs, opts.Picker, opts.Opener, a.control, a.summarizer.Opened, titles, opts.Mac, a.State)
+		a.Runs, opts.Picker, opts.Opener, a.control, a.summarizer.Opened, titles, opts.Mac, a.State, a.ssh)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +189,7 @@ func (a *application) Start(ctx context.Context) {
 		return
 	}
 	ctx, a.cancel = context.WithCancel(ctx)
+	a.ssh.manager.Start()
 	a.background.Go(func() { supervise(ctx, a.Runs, a.gate.hold(a.Runs.Reconcile), a.log) })
 	// Often enough that a queued message follows an idle report closely.
 	a.background.Go(func() { every(ctx, 500*time.Millisecond, "drive runs", a.gate.hold(a.control.Tick), a.log) })
@@ -219,6 +230,7 @@ func (a *application) Pause(ctx context.Context) (func(), error) {
 type gate struct {
 	mu      sync.Mutex
 	held    bool
+	free    chan struct{} // closed when what holds it back ends
 	running sync.WaitGroup
 }
 
@@ -246,16 +258,40 @@ func (g *gate) pause() bool {
 		return false
 	}
 	g.held = true
+	g.free = make(chan struct{})
 	return true
 }
 
 func (g *gate) resume() {
 	g.mu.Lock()
-	g.held = false
+	if g.held {
+		g.held = false
+		close(g.free)
+	}
 	g.mu.Unlock()
 }
 
-// Cancel dismisses the folder chooser and ends sign-ins, and refuses later ones,
+// enter waits until the gate is not held, for work that must be done rather than
+// skipped, and returns the function to call after it.
+func (g *gate) enter(ctx context.Context) (func(), error) {
+	for {
+		g.mu.Lock()
+		if !g.held {
+			g.running.Add(1)
+			g.mu.Unlock()
+			return g.running.Done, nil
+		}
+		free := g.free
+		g.mu.Unlock()
+		select {
+		case <-free:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// Cancel dismisses the folder chooser, ends sign-ins, SSH setups and checks, and refuses later ones,
 // so that the requests waiting for them end. A host that waits for its requests
 // before Stop calls it first. A given Picker is the host's to dismiss.
 func (a *application) Cancel() {
@@ -270,6 +306,9 @@ func (a *application) Cancel() {
 func (a *application) Halt() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if !a.stopped {
+		a.ssh.Halt()
+	}
 	if a.stopped || a.cancel == nil {
 		return
 	}
@@ -279,7 +318,7 @@ func (a *application) Halt() {
 	a.summarizer.Wait()
 }
 
-// Stop ends the background work, notifications included, and then closes the picker, onboarding, titles,
+// Stop ends the background work, notifications included, and then closes the SSH connections, picker, onboarding, titles,
 // desktop state, runs and board, in that order. Agents go on in tmux. Call it after the host
 // stops taking requests. Any later or concurrent call waits for the first and
 // returns its result.

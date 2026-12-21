@@ -37,6 +37,7 @@ import (
 	"github.com/apogeedev/lunar/internal/relayassets"
 	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/remote/openssh"
+	"github.com/apogeedev/lunar/internal/sshtarget"
 )
 
 const (
@@ -90,23 +91,46 @@ type Plan struct {
 	TransferSize int64 `json:"transferSize"`
 	// Path is where the relay goes on the machine.
 	Path string `json:"path"`
+	// Remote is the machine that was found, to which an agreement is bound.
+	Remote Remote `json:"remote"`
+	// Dir is the directory asked about with PrepareDir, or nil.
+	Dir *openssh.Dir `json:"-"`
 	// Present is set when the same relay is there already, as for another
 	// profile, so that nothing would be sent.
 	Present bool `json:"present"`
 }
 
+// Remote identifies the machine and account that a destination led to: where the
+// user's SSH configuration points, and what answered there once ssh had checked
+// its host key. Two are the same machine and account if they are equal.
+type Remote struct {
+	openssh.Route
+	UID  string `json:"uid"`
+	Home string `json:"home"`
+	// Digest is that of openssh.Platform.Host.
+	Digest string `json:"digest"`
+}
+
+func remoteOf(r openssh.Route, p openssh.Platform) Remote {
+	return Remote{Route: r, UID: p.UID, Home: p.Home, Digest: p.Host}
+}
+
 // Grant is the user's agreement to have Lunar install and upgrade its relay on
-// a machine for a profile. It holds for that installation, machine record and
-// destination only. It is no secret, but whoever stores it must not carry it
+// a machine for a profile. It holds for that installation, machine record,
+// destination and remote identity only: Connect refuses with ErrIdentity when
+// the destination leads elsewhere. It covers neither access to the board nor
+// changes to the runtimes on the machine. It is no secret, but whoever stores it must not carry it
 // over to a copy of the profile, which has another installation ID.
 type Grant struct {
 	Installation string    `json:"installation"`
 	Machine      string    `json:"machine"`
 	Destination  string    `json:"destination"`
+	Remote       Remote    `json:"remote"`
 	GrantedAt    time.Time `json:"grantedAt"`
 }
 
-// Covers reports whether the grant is for t.
+// Covers reports whether the grant is for t. Whether the machine is still the
+// one agreed to is only known on connecting.
 func (g Grant) Covers(t Target) bool {
 	return !g.GrantedAt.IsZero() && g.Installation == t.Identity.Installation &&
 		g.Machine == t.Identity.Machine && g.Destination == t.Destination && t.Destination != ""
@@ -116,7 +140,11 @@ func (g Grant) Covers(t Target) bool {
 type Stage string
 
 const (
-	StageProbing Stage = "probing"
+	// StageResolving asks the local ssh where the destination leads.
+	StageResolving Stage = "resolving"
+	StageProbing   Stage = "probing"
+	// StageChecking looks for the relay on the machine, in Prepare only.
+	StageChecking Stage = "checking"
 	// StageWaiting means another installer is at work on the machine, on
 	// this relay or another version.
 	StageWaiting    Stage = "waiting"
@@ -161,6 +189,7 @@ type Deployer struct {
 
 type pendingPlan struct {
 	target  Target
+	remote  Remote
 	expires time.Time
 }
 
@@ -206,13 +235,30 @@ func (t Target) validate() error {
 // changes nothing there. A machine that cannot have a relay, and one that
 // cannot be reached, are errors.
 func (d *Deployer) Prepare(ctx context.Context, t Target) (Plan, error) {
+	return d.PrepareDir(ctx, t, nil, nil)
+}
+
+// PrepareDir is Prepare that also looks at dir, if not nil, in the same
+// connection. A directory that cannot be used is no error: see Plan.Dir.
+// progress may be nil.
+func (d *Deployer) PrepareDir(ctx context.Context, t Target, dir *sshtarget.Dir, progress func(Stage)) (Plan, error) {
 	if err := t.validate(); err != nil {
 		return Plan{}, err
 	}
-	platform, err := d.SSH.Probe(ctx, t.Destination, nil)
+	if progress == nil {
+		progress = func(Stage) {}
+	}
+	progress(StageResolving)
+	route, err := d.SSH.Resolve(ctx, t.Destination)
 	if err != nil {
 		return Plan{}, err
 	}
+	progress(StageProbing)
+	platform, err := d.SSH.Probe(ctx, t.Destination, dir)
+	if err != nil {
+		return Plan{}, err
+	}
+	progress(StageChecking)
 	b, err := d.build(platform.Arch)
 	if err != nil {
 		return Plan{}, err
@@ -238,7 +284,8 @@ func (d *Deployer) Prepare(ctx context.Context, t Target) (Plan, error) {
 	now := d.now()
 	p := Plan{ID: rand.Text(), ExpiresAt: now.Add(PlanTTL), Destination: t.Destination, Arch: platform.Arch,
 		Version: d.Version, SHA256: b.artifact.SHA256, Size: b.artifact.Size, TransferSize: b.artifact.Compressed.Size,
-		Path: path.Join(platform.Home, b.path()), Present: answer == "present"}
+		Path: path.Join(platform.Home, b.path()), Present: answer == "present",
+		Remote: remoteOf(route, platform), Dir: platform.Dir}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.plans == nil {
@@ -248,7 +295,7 @@ func (d *Deployer) Prepare(ctx context.Context, t Target) (Plan, error) {
 	if len(d.plans) >= maxPlans {
 		return Plan{}, newError(ErrPlan, "too many requests are waiting for an answer", nil)
 	}
-	d.plans[p.ID] = pendingPlan{target: t, expires: p.ExpiresAt}
+	d.plans[p.ID] = pendingPlan{target: t, remote: p.Remote, expires: p.ExpiresAt}
 	return p, nil
 }
 
@@ -267,7 +314,8 @@ func (d *Deployer) Confirm(id string, t Target) (Grant, error) {
 	if !now.Before(p.expires) {
 		return Grant{}, newError(ErrPlan, "it expired", nil)
 	}
-	return Grant{Installation: t.Identity.Installation, Machine: t.Identity.Machine, Destination: t.Destination, GrantedAt: now.UTC()}, nil
+	return Grant{Installation: t.Identity.Installation, Machine: t.Identity.Machine, Destination: t.Destination,
+		Remote: p.remote, GrantedAt: now.UTC()}, nil
 }
 
 // Decline forgets a plan that the user did not agree to.
@@ -279,7 +327,8 @@ func (d *Deployer) Decline(id string) {
 
 // Connect returns a connection to the relay of t, installing this Lunar's relay
 // first when it is not on the machine. Without a grant that covers t it fails
-// with ErrNotAuthorized and contacts nothing. progress may be nil.
+// with ErrNotAuthorized and contacts nothing, and with ErrIdentity when the
+// machine is not the one the grant is for. progress may be nil.
 //
 // When the profile's supervisor is of another build, Connect asks it to make
 // way for the new one, which it does unless conversations are running. In that
@@ -304,10 +353,24 @@ func (d *Deployer) Connect(ctx context.Context, t Target, g Grant, progress func
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// The user agreed to one machine and account. One that the destination does
+	// not lead to any more is not contacted, and one that answers as another is
+	// not touched.
+	progress(StageResolving)
+	route, err := d.SSH.Resolve(ctx, t.Destination)
+	if err != nil {
+		return nil, err
+	}
+	if route != g.Remote.Route {
+		return nil, newError(ErrIdentity, "the SSH configuration now leads to another host, port or user", nil)
+	}
 	progress(StageProbing)
 	platform, err := d.SSH.Probe(ctx, t.Destination, nil)
 	if err != nil {
 		return nil, err
+	}
+	if remoteOf(route, platform) != g.Remote {
+		return nil, newError(ErrIdentity, "another machine or account answered", nil)
 	}
 	b, err := d.build(platform.Arch)
 	if err != nil {

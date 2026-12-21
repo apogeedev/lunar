@@ -127,7 +127,11 @@ type proc struct {
 }
 
 func (c *Client) start(dest, remote string) (*proc, error) {
-	cmd := exec.Command(c.program(), c.args(dest, remote)...)
+	return c.run(dest, c.args(dest, remote))
+}
+
+func (c *Client) run(dest string, args []string) (*proc, error) {
+	cmd := exec.Command(c.program(), args...)
 	cmd.Env = c.env()
 	// A new session: no controlling terminal to prompt on, and one process
 	// group holding ssh and whatever it starts, such as a ProxyCommand.

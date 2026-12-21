@@ -434,3 +434,46 @@ func TestOlderBoardUpgrades(t *testing.T) {
 		t.Errorf("folder after a remote target: %+v, %v", next, err)
 	}
 }
+
+func TestAddRemoteMachine(t *testing.T) {
+	ctx := t.Context()
+	s := openStore(t, t.TempDir())
+	if _, err := s.MachineByDestination(ctx, "lab"); !errors.Is(err, ErrMachineNotFound) {
+		t.Errorf("unknown machine: %v", err)
+	}
+	id, err := NewMachineID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.AddRemoteMachine(ctx, id, " lab "); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A directory joins the machine, and keeps the text it was named with.
+	a, err := s.AddRemoteTargetAs(ctx, "lab", "/home/me/app", "~/app")
+	if err != nil || a.Machine != id || a.Path != "/home/me/app" || a.Original != "~/app" {
+		t.Fatalf("target %+v, %v", a, err)
+	}
+	other, _ := NewMachineID()
+	if err := s.AddRemoteMachine(ctx, other, "lab"); !errors.Is(err, ErrMachineExists) {
+		t.Errorf("a second ID for one destination: %v", err)
+	}
+	if err := s.AddRemoteMachine(ctx, "", "elsewhere"); !errors.Is(err, ErrInvalid) {
+		t.Errorf("no ID: %v", err)
+	}
+	// A removed machine returns under its ID, without its directories.
+	if err := s.RemoveRemoteMachine(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := s.MachineByDestination(ctx, "lab"); err != nil || !m.Removed || m.ID != id {
+		t.Errorf("removed machine %+v, %v", m, err)
+	}
+	if err := s.AddRemoteMachine(ctx, id, "lab"); err != nil {
+		t.Fatal(err)
+	}
+	all, err := s.RemoteMachines(ctx)
+	if err != nil || len(all) != 1 || all[0].ID != id || len(all[0].Targets) != 0 {
+		t.Errorf("machines %+v, %v", all, err)
+	}
+}

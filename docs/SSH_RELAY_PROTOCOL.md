@@ -314,8 +314,11 @@ ClearAllForwardings=yes`. It runs ssh in a new session without a controlling
 terminal and with `SSH_ASKPASS_REQUIRE=never`, so ssh never prompts: a password,
 a one-time code or an unknown host key is an error with guidance for a terminal.
 
+- `Client.Resolve` asks `ssh -G`, which contacts nothing, for the user, host and
+  port a destination leads to.
 - `Client.Probe` runs one fixed command and reports `uname -s`, `uname -m` (as
-  the Go architecture `amd64` or `arm64`), the home directory and the state and
+  the Go architecture `amd64` or `arm64`), the home directory, the user ID, a
+  digest of the machine ID (or of the node name) and the state and
   canonical path of a working directory. The directory is sent on stdin as
   data, never on the command line.
 - `Client.Open` runs a remote program given as a vector of plain tokens (letters,

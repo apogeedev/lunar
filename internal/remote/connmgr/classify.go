@@ -45,3 +45,10 @@ func classify(err error) (State, Problem, bool) {
 	}
 	return Disconnected, Problem{Code: "error", Detail: err.Error()}, true
 }
+
+// Describe explains a failure of a Connector or of deploy.Prepare as a Snapshot
+// does, and says whether trying again may help without the user doing anything.
+func Describe(err error) (Problem, bool) {
+	_, p, retry := classify(err)
+	return p, retry
+}

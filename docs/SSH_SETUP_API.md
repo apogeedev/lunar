@@ -1,0 +1,156 @@
+# SSH setup API
+
+How the page adds directories on SSH machines and manages what the user has
+agreed to there. The browser and the Mac app serve the same routes
+(`cmd/lunar/ssh_api.go`, on `sshAccess` in `cmd/lunar/ssh_access.go`). Local
+folders keep their own routes and integer IDs, and machines and directories have
+string IDs, `m…` and `t…`.
+
+Every route needs the `X-Lunar-Session` header (`403 no_session`), and in the Mac
+app also `X-Lunar-Binding` (`403 binding_required`, `409 stale_profile`). Request
+bodies take the fields below and no others. Errors are `{"error": code}`.
+
+## Consent
+
+Three things are separate, and none implies another:
+
+| Scope | What it allows | Where it is asked |
+| --- | --- | --- |
+| `relay` | Install, start and upgrade Lunar's relay on the machine | `confirm.relay` of a setup |
+| `board` | Agents on the machine may use this profile's whole board. Without it nothing is launched there | `confirm.board` of a setup |
+| Runtime changes | Installing or updating Claude Code, Codex or OpenCode there | Not here: no setup asks for it or grants it |
+
+`relay` and `board` are for one profile, one saved machine and one remote
+identity: the user, host, port and `HostKeyAlias` that `ssh -G` gives for the
+destination, and the account, home and machine that answered. ssh has checked
+the host key by then, under the user's own configuration, which Lunar never
+relaxes. The machine is known by a digest of its machine ID, or of its node name
+if it has none. If any of these differ, Lunar does not connect (a changed
+configuration) or changes nothing there (another machine answered), and asks
+again. New trust in the board is then needed too.
+
+They are stored in `ssh/consent.json` of the data root. Exports and imports do
+not copy it, and a folder copied by hand does not match it, so a copied profile
+asks again. Removing a machine revokes both.
+
+## Setups
+
+A setup adds a directory, or asks for the consent that a saved machine lacks. It
+runs in the background. Read it until `state` settles, about every 300 ms.
+
+| Request | Answer |
+| --- | --- |
+| `POST /api/ssh/setups` `{"destination","directory"}` | `201` setup |
+| `POST /api/ssh/machines/{machine}/authorize`, no body | `201` setup, without a directory |
+| `GET /api/ssh/setups/{setup}` | `200` setup |
+| `POST /api/ssh/setups/{setup}/confirm` `{"token","relay":bool,"board":bool}` | `202` setup |
+| `POST /api/ssh/setups/{setup}/cancel`, no body | `200` setup as it ended: `done` if it had saved already |
+
+```json
+{
+  "id": "…", "state": "confirm", "machine": "m…", "destination": "lab",
+  "canonical": {"user": "dev", "host": "lab.example", "port": 22},
+  "directory": "~/work/app", "path": "/home/dev/work/app",
+  "steps": [{"id": "resolve", "status": "ok"}, {"id": "install", "status": "pending"}],
+  "confirm": {
+    "token": "…", "expiresAt": "2026-01-02T03:04:05Z",
+    "relay": {"reason": "first_install", "version": "1.2.3", "arch": "amd64", "sha256": "…",
+              "size": 1, "transferSize": 1, "path": "/home/dev/.local/share/lunar-relay/…", "present": false},
+    "board": true
+  },
+  "target": null, "problem": null
+}
+```
+
+- `state`: `testing` → `confirm` → `connecting` → `done`, or `failed`,
+  `cancelled` or `expired`. `testing` changes nothing on the machine. It goes
+  straight to `connecting` when the machine is one the user has agreed to, so
+  another folder there asks nothing.
+- `steps`: `resolve`, `connect`, `relay`, `directory` (only with one), `install`,
+  `save`. `status` is `pending`, `running`, `ok`, `failed` or `skipped`. A running
+  `install` has a `stage`: `resolving`, `probing`, `waiting` (for another
+  installer), `installing` or `starting`. The relay checks `directory` again after
+  `install`, so that step can run twice.
+- `confirm` is null except in state `confirm`. `relay` is null when it is agreed
+  to already; its `reason` is `first_install` or `identity_changed`. `present`
+  means that nothing has to be sent. `board` true means that trust is not given
+  yet. It may be declined with `false`: the folder is saved, and launches there
+  are refused.
+- `token` works once, for 10 minutes, for this setup only.
+- `target` is the saved directory: `id`, `machine`, `path`, `original`, `label`. A
+  directory saved before returns with the ID it has.
+- `problem` is set when `failed`, and on the step that failed.
+- A new setup cancels one of the same destination that is not confirmed yet.
+- Once the relay is installed the machine is saved, even if the directory then
+  fails or the setup is cancelled, so that it can be managed.
+- Setups are kept in memory, and for 10 minutes after they end.
+
+| Status | Error | Meaning |
+| --- | --- | --- |
+| 400 | `invalid` | Not the body described |
+| 400 | `invalid_destination`, `invalid_directory` | With `reason`: `empty`, `too_long`, `encoding`, `control_character`, `whitespace`, `option`, `syntax`, `other_home`, `malformed` |
+| 404 | `setup_not_found`, `machine_not_found` | Unknown, or of another profile |
+| 409 | `confirmation_invalid` | Wrong or used token, or nothing to confirm |
+| 409 | `confirmation_expired` | Start again |
+| 409 | `relay_consent_required`, `board_trust_required` | The answer lacks what the setup needs. It still waits |
+| 409 | `setup_in_progress` | A confirmed setup of this destination is at work, or too many wait |
+| 503 | `shutting_down` | |
+
+## Machines
+
+| Request | Answer |
+| --- | --- |
+| `GET /api/ssh/aliases` | `200 {"aliases": ["lab"]}`, literal `Host` names only |
+| `GET /api/ssh/machines` | `200 {"machines": [machine]}`, from what is cached. Contacts nothing |
+| `POST /api/ssh/machines/{machine}/refresh`, no body | `200` machine, also when it is offline. `409 relay_consent_required` contacts nothing |
+| `DELETE /api/ssh/machines/{machine}/trust` | `200` machine, without trust in the board. The relay stays |
+| `DELETE /api/ssh/machines/{machine}` | `204`. Forgets it, its directories and all consent. Changes nothing on the machine. `409 machine_busy` while a run there has not ended |
+
+```json
+{
+  "id": "m…", "destination": "lab", "label": "lab", "targets": [],
+  "canonical": {"user": "dev", "host": "lab.example", "port": 22},
+  "state": "disconnected", "connected": false, "lastCheck": "…",
+  "problem": {"code": "unreachable", "detail": "…", "guidance": "…", "remedy": "check_network", "retry": true},
+  "consent": {"relay": {"granted": true, "grantedAt": "…"}, "board": {"granted": false}},
+  "launch": {"allowed": false, "reason": "board_trust_required"}
+}
+```
+
+- `state`: `never_checked`, `probing`, `reachable`, `disconnected`, `unsupported`
+  or `action_needed`. It is not kept across restarts yet.
+- `lastCheck`, `lastSync` and `nextRetry` are left out until there is one, and
+  `canonical` is null without relay consent.
+- `launch.reason`: `relay_consent_required`, `board_trust_required` or
+  `identity_changed`. For all of them offer `authorize`.
+- A refresh installs the relay again, or upgrades it, if needed: the `relay`
+  consent covers that. Without the consent it does nothing.
+
+## Problems
+
+`code`, `remedy` and `retry` are stable. `detail` and `guidance` are text to show.
+`retry` means that the same may work later by itself.
+
+| Remedy | Offer | Codes |
+| --- | --- | --- |
+| `open_terminal` | Run `ssh <destination>` in a terminal, as `guidance` says | `unknown_host_key`, `changed_host_key`, `authentication`, `ssh`, `remote` |
+| `check_network` | Try again | `dns`, `timeout`, `unreachable` |
+| `install_ssh` | Install OpenSSH here | `ssh_missing` |
+| `choose_machine` | Another destination | `unsupported_platform` |
+| `edit_directory` | Another directory | `directory_absent`, `directory_not_directory`, `directory_inaccessible`, `directory_invalid` |
+| `authorize` | Review the machine and agree again | `identity_changed`, `not_authorized` |
+| `fix_machine` | What `guidance` says, on the machine | `disk_full`, `permission`, `noexec`, `unsafe_path` |
+| `reinstall_lunar`, `update_lunar` | | `assets`; `incompatible` with a newer relay |
+| `finish_conversations` | End them with the older Lunar | `incompatible` with an older relay |
+| `retry` | Try again | `transfer`, `start`, `install`, `connection_lost`, `machine_changed`, `internal` |
+
+## For the code that launches
+
+- `sshAccess.PrepareLaunch(ctx, target)` is the only way to a remote launch. It
+  fails with `ErrRelayConsent`, `ErrBoardTrust` or `ErrIdentityChanged`, reads the
+  consent from disk, and contacts nothing. Call it when the run is reserved and
+  again before the launch is sent.
+- `sshAccess.Lease(ctx, machine)` gives the connection. The directory still has to
+  pass `remote.ValidateDir` before each launch.
+- `applicationOptions.SSH` takes the connector, for fake transports, and the
+  inventory of runs that need a connection, by default none.

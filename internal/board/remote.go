@@ -52,6 +52,8 @@ const (
 var (
 	ErrMachineNotFound = errors.New("remote machine is not registered")
 	ErrTargetNotFound  = errors.New("remote directory is not registered")
+	// ErrMachineExists means that the destination is registered under another ID.
+	ErrMachineExists = errors.New("remote machine is already registered")
 )
 
 const remoteSchema = `CREATE TABLE IF NOT EXISTS remote_machines(
@@ -355,12 +357,72 @@ func (c catalog) remoteTarget(ctx context.Context, id TargetID) (RemoteTarget, R
 	return t, m, err
 }
 
+// NewMachineID returns an ID for a machine that is yet to be registered, so
+// that a relay can be set up under it first. See AddRemoteMachine.
+func NewMachineID() (MachineID, error) {
+	id, err := newID("m")
+	return MachineID(id), err
+}
+
+// MachineByDestination returns the machine registered with an SSH destination,
+// removed or not and without its directories, or ErrMachineNotFound.
+func (s *Store) MachineByDestination(ctx context.Context, destination string) (RemoteMachine, error) {
+	dest, err := CanonicalDestination(destination)
+	if err != nil {
+		return RemoteMachine{}, err
+	}
+	var m RemoteMachine
+	err = s.locked(ctx, func(c catalog) (err error) {
+		m, err = scanMachine(c.tx.QueryRowContext(ctx, `SELECT `+machineColumns+` FROM remote_machines WHERE destination = ?`, dest))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrMachineNotFound
+		}
+		return err
+	})
+	return m, err
+}
+
+// AddRemoteMachine registers a machine with an SSH destination under id, which
+// NewMachineID gave, or returns a removed one of that ID to the list, without
+// its directories. A destination registered under another ID is
+// ErrMachineExists. Nothing is checked on either machine.
+func (s *Store) AddRemoteMachine(ctx context.Context, id MachineID, destination string) error {
+	dest, err := CanonicalDestination(destination)
+	if err != nil {
+		return err
+	}
+	if len(id) < 2 || id[0] != 'm' {
+		return fmt.Errorf("remote machine %q: %w", id, ErrInvalid)
+	}
+	return s.locked(ctx, func(c catalog) error {
+		var known MachineID
+		err := c.tx.QueryRowContext(ctx, `SELECT uid FROM remote_machines WHERE destination = ?`, dest).Scan(&known)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			_, err = c.tx.ExecContext(ctx, `INSERT INTO remote_machines (uid, destination) VALUES (?, ?)`, id, dest)
+			return err
+		case err != nil:
+			return err
+		case known != id:
+			return ErrMachineExists
+		}
+		_, err = c.tx.ExecContext(ctx, `UPDATE remote_machines SET removed = 0 WHERE uid = ?`, id)
+		return err
+	})
+}
+
 // AddRemoteTarget registers a directory on the machine with an SSH
 // destination, registering the machine first if it is new. A destination is
 // one machine however many directories it has, and a directory already
 // registered on it is returned as it is. A removed machine or directory
 // returns with the identity it had. Nothing is checked on either machine.
 func (s *Store) AddRemoteTarget(ctx context.Context, destination, dir string) (RemoteTarget, error) {
+	return s.AddRemoteTargetAs(ctx, destination, dir, dir)
+}
+
+// AddRemoteTargetAs is AddRemoteTarget for a directory that the user named as
+// original, such as "~/work", and that the machine says is dir.
+func (s *Store) AddRemoteTargetAs(ctx context.Context, destination, dir, original string) (RemoteTarget, error) {
 	dest, err := CanonicalDestination(destination)
 	if err != nil {
 		return RemoteTarget{}, err
@@ -399,7 +461,7 @@ func (s *Store) AddRemoteTarget(ctx context.Context, destination, dir string) (R
 				return err
 			}
 			if _, err := c.tx.ExecContext(ctx, `INSERT INTO remote_targets (uid, machine, path, original) VALUES (?, ?, ?, ?)`,
-				uid, machine, canonical, dir); err != nil {
+				uid, machine, canonical, original); err != nil {
 				return err
 			}
 		case err != nil:

@@ -21,7 +21,9 @@ func appFactory(options func(profile.Board) applicationOptions) serviceFactory {
 				return nil, err
 			}
 		}
-		app, err := openApplication(ctx, b.Root, options(b))
+		opts := options(b)
+		opts.Profile = b.Name
+		app, err := openApplication(ctx, b.Root, opts)
 		if err != nil {
 			if held == nil {
 				lock.Close()

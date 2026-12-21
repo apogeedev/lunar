@@ -37,14 +37,15 @@ func newHandler(store *board.Store, detect func(context.Context) runtimes.Snapsh
 	if err != nil {
 		return nil, err
 	}
-	return newWebHandler(web, store, detect, flows, opts, agents, picker, opener, control, opened, titles, nil, nil)
+	return newWebHandler(web, store, detect, flows, opts, agents, picker, opener, control, opened, titles, nil, nil, nil)
 }
 
 // newWebHandler serves the web assets, with the Overview at "/", and the
 // board and runtime APIs under /api/. Requests must name a loopback host, and cross-origin
 // writes are refused. opened is told which card's history is being read, and titles
 // names the cards of bug reports. mac and state are nil in a browser.
-func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker folderPicker, opener *fileopen.Opener, control *launch.Controller, opened func(cardID string), titles *titler, mac *macApp, state *desktopstate.Store) (http.Handler, error) {
+// Without ssh there are no SSH machines.
+func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) runtimes.Snapshot, flows *onboarding.Controller, opts runtimes.Options, agents *runs.Manager, picker folderPicker, opener *fileopen.Opener, control *launch.Controller, opened func(cardID string), titles *titler, mac *macApp, state *desktopstate.Store, ssh *sshAccess) (http.Handler, error) {
 	// Without it, "/" would list the files.
 	if _, err := fs.Stat(web, "index.html"); err != nil {
 		return nil, fmt.Errorf("web page: %w", err)
@@ -75,6 +76,7 @@ func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) r
 	registerBugReports(mux, app, store, control, titles, mac)
 	registerResume(mux, app, agents, control)
 	registerSettings(mux, store, picker)
+	registerSSH(mux, app, ssh)
 	registerFiles(mux, app, store, agents, opener)
 	registerDesktopState(mux, app, state, mac)
 	registerProfiles(mux, app, mac)
@@ -230,6 +232,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // writeError answers with a stable code; unexpected errors are only logged.
 func writeError(w http.ResponseWriter, err error) {
 	status, code := http.StatusInternalServerError, "internal"
+	if s, c := sshErrorCode(err); c != "" {
+		writeJSON(w, s, map[string]string{"error": c})
+		return
+	}
 	switch {
 	case errors.Is(err, board.ErrInvalid):
 		status, code = http.StatusBadRequest, "invalid"

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -64,9 +65,13 @@ func TestSettingsAPI(t *testing.T) {
 
 func TestSSHAliasesAPI(t *testing.T) {
 	handler, _ := testHandler(t)
+	if rec := call(handler, "GET", "/api/ssh/aliases", "", ""); rec.Code != http.StatusForbidden || errorCode(t, rec) != "no_session" {
+		t.Errorf("without a session: %d", rec.Code)
+	}
+	var session struct{ Token string }
+	json.Unmarshal(call(handler, "GET", "/api/session", "", "").Body.Bytes(), &session)
 	get := func() (int, string) {
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/ssh/aliases", nil))
+		rec := call(handler, "GET", "/api/ssh/aliases", "", "", sessionHeader, session.Token)
 		return rec.Code, rec.Body.String()
 	}
 	home := t.TempDir()

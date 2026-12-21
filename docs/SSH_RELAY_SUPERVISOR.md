@@ -117,8 +117,11 @@ session, err := d.Connect(ctx, target, grant, progress)
 
 - **Consent.** `Prepare` returns what to show: architecture, version, digest,
   sizes and path. The user answers with `Confirm`, once and within 10 minutes, or
-  `Decline`. The `Grant` is for one installation, machine record and destination.
-  The caller stores it with the profile, and never copies it to another profile
+  `Decline`. The `Grant` is for one installation, machine record, destination and
+  remote identity: where `ssh -G` says the destination leads, and the machine and
+  account that answered. `Connect` compares both before it changes anything, and
+  fails with `ErrIdentity` if one differs.
+  The caller stores it with the profile (see [SSH_SETUP_API.md](SSH_SETUP_API.md)), and never copies it to another profile
   or in an export. `Connect` without a grant that covers its target is
   `ErrNotAuthorized` and does not contact the machine. The grant covers later
   versions, so upgrades do not ask again.
@@ -157,6 +160,7 @@ session, err := d.Connect(ctx, target, grant, progress)
 | Code | Meaning |
 | --- | --- |
 | `not_authorized`, `plan_invalid` | No grant for this target; the plan is unknown, used, declined or expired |
+| `identity_changed` | The destination leads to another host, port or user, or another machine or account answered |
 | `assets` | This Lunar has no usable relay (see [Bundle](#bundle)) |
 | `transfer` | The relay arrived incomplete or changed |
 | `disk_full`, `permission`, `noexec`, `unsafe_path` | The machine's home directory needs attention |

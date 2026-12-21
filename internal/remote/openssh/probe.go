@@ -2,9 +2,12 @@ package openssh
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 
 	"github.com/apogeedev/lunar/internal/sshtarget"
@@ -22,6 +25,8 @@ const probeCommand = `exec /bin/sh -c '` +
 	`unset CDPATH; p() { printf %s "$1"; echo; }; ` +
 	`IFS= read -r n || exit 97; IFS= read -r b || exit 97; IFS= read -r r || exit 97; ` +
 	`p "lunar-probe-$n"; p "os $(uname -s)"; p "arch $(uname -m)"; p "home $HOME"; ` +
+	`p "uid $(id -u)"; m=; for f in /etc/machine-id /var/lib/dbus/machine-id; do ` +
+	`if [ -z "$m" ] && [ -r "$f" ]; then IFS= read -r m < "$f"; fi; done; p "machine $m"; p "node $(uname -n)"; ` +
 	`case $b in /) d="/$r";; "~") d="$HOME/$r";; *) d=;; esac; ` +
 	`if [ -z "$b" ]; then p "dir none"; ` +
 	`elif [ -d "$d" ]; then if c=$(cd -P -- "$d" 2>/dev/null && pwd -P); then p "dir ok $c"; else p "dir denied"; fi; ` +
@@ -38,6 +43,12 @@ type Platform struct {
 	Arch string
 	// Home is the remote user's home directory.
 	Home string
+	// UID is the remote user's numeric ID.
+	UID string
+	// Host tells this machine from others: a digest of its machine ID, or of
+	// its node name where it has none. The raw ID is never kept. The machine
+	// says this of itself, over a connection whose host key ssh has checked.
+	Host string
 	// Dir is the working directory asked about, or nil.
 	Dir *Dir
 }
@@ -160,14 +171,27 @@ func (c *Client) Probe(ctx context.Context, dest string, dir *sshtarget.Dir) (Pl
 	return plat, nil
 }
 
+var machineID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// hostDigest identifies a machine by its machine ID, which systemd asks not to
+// expose as it is, or else by its node name.
+func hostDigest(id, node string) string {
+	what := "node " + node
+	if machineID.MatchString(id) {
+		what = "machine " + id
+	}
+	sum := sha256.Sum256([]byte("lunar remote host\n" + what))
+	return hex.EncodeToString(sum[:])
+}
+
 // parseProbe reads the answer after the marker line.
 func parseProbe(out, nonce string, dir *sshtarget.Dir) (Platform, error) {
 	lines := strings.Split(out, "\n")
-	want := []string{"os ", "arch ", "home ", "dir ", "end "}
+	want := []string{"os ", "arch ", "home ", "uid ", "machine ", "node ", "dir ", "end "}
 	if len(lines) < len(want) {
 		return Platform{}, errors.New("the probe's answer is incomplete")
 	}
-	var v [5]string
+	var v [8]string
 	for i, prefix := range want {
 		value, ok := strings.CutPrefix(lines[i], prefix)
 		if !ok {
@@ -175,24 +199,24 @@ func parseProbe(out, nonce string, dir *sshtarget.Dir) (Platform, error) {
 		}
 		v[i] = value
 	}
-	if v[4] != nonce {
+	if v[7] != nonce {
 		return Platform{}, errors.New("the probe's answer is malformed at its end")
 	}
 	if rest := strings.Join(lines[len(want):], "\n"); strings.TrimSpace(rest) != "" {
 		return Platform{}, errors.New("the probe's answer has extra lines")
 	}
-	plat := Platform{OS: v[0], Machine: v[1], Arch: GoArch(v[1]), Home: v[2]}
+	plat := Platform{OS: v[0], Machine: v[1], Arch: GoArch(v[1]), Home: v[2], UID: v[3], Host: hostDigest(v[4], v[5])}
 	if plat.OS == "Linux" && !strings.HasPrefix(plat.Home, "/") {
 		return plat, errors.New("the remote home directory is not an absolute path")
 	}
-	state, path, _ := strings.Cut(v[3], " ")
+	state, path, _ := strings.Cut(v[6], " ")
 	switch {
-	case dir == nil && v[3] == "none":
+	case dir == nil && v[6] == "none":
 	case dir != nil && state == "ok" && strings.HasPrefix(path, "/"):
 		plat.Dir = &Dir{Requested: *dir, State: DirOK, Path: path}
 	case dir != nil && path == "" && (state == "missing" || state == "denied"):
 		plat.Dir = &Dir{Requested: *dir, State: DirState(state)}
-	case dir != nil && v[3] == "notdir":
+	case dir != nil && v[6] == "notdir":
 		plat.Dir = &Dir{Requested: *dir, State: DirNotDir}
 	default:
 		return plat, errors.New("the probe's answer about the directory is malformed")

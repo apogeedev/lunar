@@ -15,6 +15,9 @@ var (
 	// ErrNotAuthorized means the user has not agreed to install a relay on this
 	// machine for this profile. Nothing was contacted.
 	ErrNotAuthorized = errors.New("installing a relay on this machine is not authorized")
+	// ErrIdentity means the destination leads to another machine or account
+	// than the one the user agreed to. Nothing was changed there.
+	ErrIdentity = errors.New("this is not the machine that was authorized")
 	// ErrPlan means a plan to confirm is unknown, used, declined or expired.
 	ErrPlan = errors.New("the installation request is no longer valid")
 	// ErrAssets means this Lunar has no usable relay to install. The error also
@@ -41,6 +44,7 @@ var (
 
 var codes = map[error]string{
 	ErrNotAuthorized: "not_authorized",
+	ErrIdentity:      "identity_changed",
 	ErrPlan:          "plan_invalid",
 	ErrAssets:        "assets",
 	ErrTransfer:      "transfer",
@@ -99,11 +103,13 @@ const where = "~/" + installRoot
 
 var guidance = map[error]string{
 	ErrNotAuthorized: "Review what Lunar installs on this machine and agree to it.",
-	ErrPlan:          "Check the machine again, then confirm.",
-	ErrAssets:        "Install Lunar again. If you built it yourself, " + relayassets.Rebuild + ".",
-	ErrTransfer:      "Refresh to send it again. Nothing incomplete was installed.",
-	ErrDiskFull:      "Free some space, or raise the quota, for the home directory on the machine. Then refresh.",
-	ErrPermission:    "Make sure that your account on the machine can write to " + where + ". Lunar needs no administrator rights. Then refresh.",
+	ErrIdentity: "The SSH alias, or the machine behind it, has changed. If that is expected, review the machine and authorize it again. " +
+		"If not, correct ~/.ssh/config, then refresh.",
+	ErrPlan:       "Check the machine again, then confirm.",
+	ErrAssets:     "Install Lunar again. If you built it yourself, " + relayassets.Rebuild + ".",
+	ErrTransfer:   "Refresh to send it again. Nothing incomplete was installed.",
+	ErrDiskFull:   "Free some space, or raise the quota, for the home directory on the machine. Then refresh.",
+	ErrPermission: "Make sure that your account on the machine can write to " + where + ". Lunar needs no administrator rights. Then refresh.",
 	ErrNoExec: "The home directory is probably mounted with noexec, or a security policy blocks programs in it. " +
 		"Ask the machine's administrator to allow programs in " + where + ", then refresh.",
 	ErrUnsafePath: "Lunar uses this path only if it is a real directory or file, belongs to you and is closed to other users. " +

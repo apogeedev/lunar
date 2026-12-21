@@ -26,6 +26,7 @@ import (
 	"github.com/apogeedev/lunar/internal/relayassets"
 	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/remote/openssh"
+	"github.com/apogeedev/lunar/internal/sshtarget"
 )
 
 // relayEnv makes this test binary act as a relay of the version it names. The
@@ -111,6 +112,7 @@ func (w withoutHandover) Write(b []byte) (int, error) {
 // fakeSSH runs the command line in a fake remote home. It counts sessions, and
 // FAKE_CUT lets only so many bytes through before the connection breaks.
 const fakeSSH = `#!/bin/sh
+if [ "$1" = -G ]; then echo "user me"; echo "hostname ${FAKE_HOST:-lab.example}"; echo "port 22"; exit 0; fi
 echo x >> "$FAKE_LOG"
 while [ $# -gt 0 ]; do a=$1; shift; [ "$a" = "--" ] && break; done
 shift
@@ -268,15 +270,21 @@ func target(id remote.Identity) Target {
 	return Target{Identity: id, Destination: "lab", Hint: "My Profile"}
 }
 
-func granted(id remote.Identity) Grant {
-	return Grant{Installation: id.Installation, Machine: id.Machine, Destination: "lab", GrantedAt: time.Unix(1, 0)}
+// granted is an agreement to the machine that d reaches now.
+func (d *Deployer) granted(id remote.Identity) Grant {
+	g := Grant{Installation: id.Installation, Machine: id.Machine, Destination: "lab", GrantedAt: time.Unix(1, 0)}
+	if route, err := d.SSH.Resolve(context.Background(), "lab"); err == nil {
+		p, _ := d.SSH.Probe(context.Background(), "lab", nil)
+		g.Remote = remoteOf(route, p)
+	}
+	return g
 }
 
 func connect(t *testing.T, d *Deployer, id remote.Identity) (*Session, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	s, err := d.Connect(ctx, target(id), granted(id), nil)
+	s, err := d.Connect(ctx, target(id), d.granted(id), nil)
 	if err == nil {
 		t.Cleanup(func() { s.Conn.Close() })
 	}
@@ -355,7 +363,7 @@ func TestConsentThenInstall(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.Conn.Close()
-			if want := []Stage{StageProbing, StageInstalling, StageStarting, StageReady}; !slices.Equal(stages, want) {
+			if want := []Stage{StageResolving, StageProbing, StageInstalling, StageStarting, StageReady}; !slices.Equal(stages, want) {
 				t.Errorf("stages %v, want %v", stages, want)
 			}
 			if !s.Installed || s.UpgradePending || s.Status.Build != plan.SHA256 || s.Status.Software != "lunar-relay/1.0.0" {
@@ -564,7 +572,8 @@ func TestSimultaneousInstalls(t *testing.T) {
 			id := remote.Identity{Installation: fmt.Sprintf("i%04d", i), Machine: "m0001"}
 			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 			defer cancel()
-			sessions[i], errs[i] = m.deployer("1.0.0", assets).Connect(ctx, target(id), granted(id), nil)
+			d := m.deployer("1.0.0", assets)
+			sessions[i], errs[i] = d.Connect(ctx, target(id), d.granted(id), nil)
 		})
 	}
 	wg.Wait()
@@ -650,7 +659,8 @@ func hold(t *testing.T, m *machine, assets payloads, id remote.Identity) held {
 		defer close(done)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		s, err = m.deployer("1.0.0", assets).Connect(ctx, target(id), granted(id), func(st Stage) {
+		d := m.deployer("1.0.0", assets)
+		s, err = d.Connect(ctx, target(id), d.granted(id), func(st Stage) {
 			if st == StageInstalling {
 				close(at)
 				<-goOn
@@ -692,7 +702,8 @@ func TestLiveInstallerKeepsLock(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
-		s, err := m.deployer("1.0.0", assets).Connect(ctx, target(profileQ), granted(profileQ), func(st Stage) {
+		d := m.deployer("1.0.0", assets)
+		s, err := d.Connect(ctx, target(profileQ), d.granted(profileQ), func(st Stage) {
 			if st == StageWaiting {
 				close(waiting)
 			}
@@ -764,7 +775,8 @@ func TestInstallersOfOtherBuildsWait(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
-		s, err := m.deployer("1.1.0", newer).Connect(ctx, target(profileQ), granted(profileQ), func(st Stage) { stages <- st })
+		d := m.deployer("1.1.0", newer)
+		s, err := d.Connect(ctx, target(profileQ), d.granted(profileQ), func(st Stage) { stages <- st })
 		got <- result{s, err}
 	}()
 	for st := StageProbing; st != StageWaiting; {
@@ -1104,7 +1116,8 @@ func TestCancel(t *testing.T) {
 	m := newMachine(t, "x86_64")
 	m.program("gzip", "#!/bin/sh\nsleep 30\n")
 	ctx, cancel := context.WithCancel(context.Background())
-	_, err := m.deployer("1.0.0", relays(t, "1.0.0")).Connect(ctx, target(profileP), granted(profileP), func(s Stage) {
+	d := m.deployer("1.0.0", relays(t, "1.0.0"))
+	_, err := d.Connect(ctx, target(profileP), d.granted(profileP), func(s Stage) {
 		if s == StageInstalling {
 			cancel()
 		}
@@ -1143,6 +1156,73 @@ func TestNewer(t *testing.T) {
 	} {
 		if got := newer(tc.software, tc.version); got != tc.want {
 			t.Errorf("newer(%q, %q) = %v", tc.software, tc.version, got)
+		}
+	}
+}
+
+// TestIdentityChange binds the agreement to the machine and account it was given
+// for: a destination that leads elsewhere now is not contacted, and another
+// account that answers is not touched.
+func TestIdentityChange(t *testing.T) {
+	m := newMachine(t, "x86_64")
+	assets := relays(t, "1.0.0")
+	ctx := context.Background()
+	d := m.deployer("1.0.0", assets)
+	p, err := d.Prepare(ctx, target(profileP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Remote.User != "me" || p.Remote.Host != "lab.example" || p.Remote.Port != 22 || p.Remote.Home != m.home || p.Remote.UID == "" || p.Remote.Digest == "" {
+		t.Fatalf("remote %+v", p.Remote)
+	}
+	g, err := d.Confirm(p.ID, target(profileP))
+	if err != nil || g.Remote != p.Remote {
+		t.Fatalf("grant %+v, %v", g, err)
+	}
+	before, n := m.tree(), m.sessions()
+
+	m.env["FAKE_HOST"] = "other.example"
+	_, err = m.deployer("1.0.0", assets).Connect(ctx, target(profileP), g, nil)
+	if e := wantKind(t, err, ErrIdentity, "SSH configuration"); e.Code() != "identity_changed" || e.Retry {
+		t.Errorf("error %+v", e)
+	}
+	if m.sessions() != n {
+		t.Error("the other machine was contacted")
+	}
+
+	delete(m.env, "FAKE_HOST")
+	m.program("id", "#!/bin/sh\necho 4242\n")
+	_, err = m.deployer("1.0.0", assets).Connect(ctx, target(profileP), g, nil)
+	wantKind(t, err, ErrIdentity, "answered")
+	if m.tree() != before {
+		t.Error("the other account was changed")
+	}
+
+	// A grant that names no machine is good for none.
+	g.Remote = Remote{}
+	_, err = m.deployer("1.0.0", assets).Connect(ctx, target(profileP), g, nil)
+	wantKind(t, err, ErrIdentity, "")
+}
+
+// TestPrepareDir looks at the directory in the connection that Prepare makes.
+func TestPrepareDir(t *testing.T) {
+	m := newMachine(t, "x86_64")
+	d := m.deployer("1.0.0", relays(t, "1.0.0"))
+	if err := os.Mkdir(filepath.Join(m.home, "a repo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for typed, want := range map[string]openssh.DirState{"~/a repo": openssh.DirOK, "nope": openssh.DirMissing} {
+		dir, err := sshtarget.ParseDir(typed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stages []Stage
+		p, err := d.PrepareDir(context.Background(), target(profileP), &dir, func(s Stage) { stages = append(stages, s) })
+		if err != nil || p.Dir == nil || p.Dir.State != want {
+			t.Fatalf("%q: %+v, %v", typed, p.Dir, err)
+		}
+		if !slices.Equal(stages, []Stage{StageResolving, StageProbing, StageChecking}) {
+			t.Errorf("stages %v", stages)
 		}
 	}
 }
