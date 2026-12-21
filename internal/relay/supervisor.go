@@ -218,10 +218,11 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}) {
 func (s *Supervisor) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
 	conn, err := remote.Accept(ctx, c, remote.Config{
-		Identity: s.opts.Layout.Identity,
-		Instance: s.instance,
-		Software: s.opts.Software,
-		Handler:  remote.HandlerFunc(s.serveCall),
+		Identity:     s.opts.Layout.Identity,
+		Instance:     s.instance,
+		Software:     s.opts.Software,
+		Capabilities: []string{remote.CapabilityPaths},
+		Handler:      remote.HandlerFunc(s.serveCall),
 	})
 	cancel()
 	s.mu.Lock()
@@ -257,7 +258,7 @@ func (s *Supervisor) attached() int {
 
 // serveCall answers the operations this relay serves. Ops are looked up here
 // by name; nothing a call carries is run.
-func (s *Supervisor) serveCall(_ context.Context, call remote.Call) (remote.Reply, error) {
+func (s *Supervisor) serveCall(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	switch call.Op {
 	case remote.OpStatus:
 		res, err := json.Marshal(remote.Status{Instance: s.instance, Software: s.opts.Software, Runs: []remote.RunStatus{}})
@@ -265,6 +266,10 @@ func (s *Supervisor) serveCall(_ context.Context, call remote.Call) (remote.Repl
 			return remote.Reply{}, err
 		}
 		return remote.Reply{Result: res}, nil
+	case remote.OpPathInspect:
+		return s.pathInspect(call)
+	case remote.OpPathComplete:
+		return s.pathComplete(ctx, call)
 	}
 	return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "this relay does not serve that operation")
 }

@@ -166,6 +166,8 @@ are carried as they are, so runtime-specific fields pass through.
 | `operation.status` | no | `{"operation": ...}` | The operation's own reply or error; `not_found`/`not_applied` if it never arrived |
 | `run.subscribe` | no | `{"after": cursor}`; `run` names the run generation | empty, at once; batches follow |
 | `run.stop` | yes | none; `run` names the run generation | `RunStatus` |
+| `path.inspect` | no | `PathArgs` (`base` `/` or `~`, `rel`) | `PathInfo`: `state` and, when `ok`, the canonical directory |
+| `path.complete` | no | `PathArgs`, optional `limit` | `PathSuggestions`: sorted directory names, `truncated` |
 
 An unknown op is answered `unsupported_op` with outcome `not_applied`, so a
 controller can try a newer op and fall back. `LaunchArgs.cwd` is a path on the
@@ -175,6 +177,56 @@ runtime's own settings, which the protocol does not read.
 The relay builds every process from typed fields. Nothing a peer sends is passed
 to a shell or run as a command: ops are looked up in the handler's own table,
 and every string is data.
+
+## Path operations
+
+A relay advertises capability `paths.v1` when it serves `path.inspect` and
+`path.complete`. Both work on the relay's machine as the connected user, with
+Linux path semantics, and treat every string as data: no shell, no `$HOME` or
+glob expansion, no directory creation. `~` is the home directory the relay's
+layout lives under; a plain relative path is `base: "~"`. `..` is resolved by
+the kernel after symlinks.
+
+`path.inspect` states, each distinct: `ok` (with `canonical`, the
+symlink-resolved absolute directory the user can enter and list), `absent`
+(including a dangling link), `not_directory` (also a file used as a parent),
+`inaccessible`, and `invalid` (unknown base, NUL, absolute `rel`, over 4096
+bytes, symlink loop). Bad argument JSON is an `invalid_args` error instead.
+
+`path.complete` lists directories (symlinks to directories included) whose
+name starts with the text after the last `/` of `rel`, under the part before
+it. Dot-directories appear only when the prefix starts with `.`. It returns at
+most `limit` names (default 20, cap 50), scans at most 5000 entries, and sets
+`truncated` when it cut anything. An unusable parent yields an empty list, not
+an error: only `path.inspect` validates.
+
+### Controller contract
+
+- Validation is independent of suggestions. Registration of a folder and
+  every launch must each call `remote.ValidateDir` (or `remote.Inspect`) on the
+  connected relay and use `canonical` as the working directory; a suggestion
+  never counts as validation, and a stale `ok` is never reused.
+- `remote.Suggester` is the cancellable suggestion API over an existing
+  `Conn`. `Suggest(ctx, typedAt, args)` enforces `SuggestDeadline` (200 ms)
+  from `typedAt`, debounce and transport included. An answer at or after
+  `typedAt+200ms` returns `ErrTooLate` and no names; a newer `Suggest` or
+  `Cancel()` makes the older one return `ErrSuperseded`. It never opens an SSH
+  connection; callers must not call it without a connected target.
+
+### Benchmark procedure (QA)
+
+1. Unit edge cases with injected latency (exactly 200 ms and slower):
+   `go test ./internal/remote -run Suggest -race -count=1`.
+2. Relay behavior: `go test ./internal/relay -run 'Path|ValidateDir' -count=1`.
+3. Round-trip cost over a real relay socket on a fixture of 200 directories:
+   `go test ./internal/relay -run xxx -bench PathComplete -benchtime 2000x`;
+   `ns/op` is the mean and `worst-us` the slowest request. Local socket cost
+   is well under 1 ms, so the 200 ms budget is spent on SSH transport.
+4. For SSH latency, run the same benchmark against a disposable lab machine
+   (never a personal or shared server) with injected delay, e.g.
+   `tc qdisc add dev eth0 root netem delay 80ms` on the lab host; expect
+   suggestions at 80 ms RTT plus processing and none (`ErrTooLate`) once
+   debounce plus RTT reaches 200 ms.
 
 ## Transport over system OpenSSH
 
