@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds bin/lunar in this checkout and, with --launch, runs it on the data in
-# the current directory. Works from any directory. See README.md.
+# Builds bin/lunar in this checkout, with the Linux relays of tools/relay.sh
+# inside, and, with --launch, runs it on the data in the current directory. Works from any directory. See README.md.
 set -euo pipefail
 
 usage() {
@@ -58,6 +58,15 @@ if [ -n "$launch" ] && [ -z "${LUNAR_DATA:-}" ] && ! has_data_flag "$@"; then
   export LUNAR_DATA="$cwd"
 fi
 
-(cd -- "$checkout" && go build -o bin/lunar ./cmd/lunar) || exit
+# The overlay adds the relays to the build and nothing to the checkout. Go takes
+# only one, so the caller's would be ignored without a word.
+case " $(go env GOFLAGS)" in
+  *' -overlay'* | *' --overlay'*)
+    echo "tools/build.sh: GOFLAGS must not set -overlay, which this build uses itself" >&2
+    exit 1
+    ;;
+esac
+overlay=$("$checkout/tools/relay.sh" --overlay) || exit
+(cd -- "$checkout" && go build -tags relayassets -overlay "$overlay" -o bin/lunar ./cmd/lunar) || exit
 
 [ -z "$launch" ] || exec "$checkout/bin/lunar" "$@"

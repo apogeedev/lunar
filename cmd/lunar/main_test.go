@@ -2,7 +2,10 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"debug/elf"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,6 +22,7 @@ import (
 	"github.com/apogeedev/lunar/internal/fileopen"
 	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/profile"
+	"github.com/apogeedev/lunar/internal/relayassets"
 	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
@@ -599,5 +603,41 @@ func TestRuntimesAPIReturnsAllRows(t *testing.T) {
 	}
 	if r := snap.Runtimes[0]; r.ID != "claude" || r.Install.State != runtimes.NotInstalled || r.Version.Floor != "2.1.337" {
 		t.Errorf("first row: %+v", r)
+	}
+}
+
+// Neither outcome opens a board: the data root stays absent.
+func TestCheckRelay(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "data")
+	args := []string{"-check-relay", "-data", root}
+	t.Setenv(relayassets.EnvDir, t.TempDir()) // empty
+	if err := run(context.Background(), args, io.Discard, io.Discard); !errors.Is(err, relayassets.ErrMissing) {
+		t.Errorf("no relays: %v", err)
+	}
+
+	dir := t.TempDir()
+	t.Setenv(relayassets.EnvDir, dir)
+	binaries := map[string][]byte{}
+	for arch, machine := range map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64} {
+		h := elf.Header64{Type: uint16(elf.ET_EXEC), Machine: uint16(machine), Version: 1, Ehsize: 64, Phentsize: 56, Shentsize: 64}
+		copy(h.Ident[:], []byte{0x7f, 'E', 'L', 'F', byte(elf.ELFCLASS64), byte(elf.ELFDATA2LSB), 1})
+		var buf bytes.Buffer
+		binary.Write(&buf, binary.LittleEndian, h)
+		binaries[arch] = buf.Bytes()
+	}
+	if err := relayassets.Pack(dir, Version, binaries, []byte("licenses")); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := run(context.Background(), args, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Linux relays " + Version, dir, "linux/amd64", "linux/arm64"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("%q lacks %q", out.String(), want)
+		}
+	}
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the data root: %v", err)
 	}
 }

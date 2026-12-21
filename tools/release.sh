@@ -109,6 +109,9 @@ check_contents() {
   for file in "$binary" "$app"/Contents/Resources/{Lunar.icns,LICENSE,ThirdPartyNotices.txt}; do
     [ -f "$file" ] && [ -s "$file" ] || fail "missing from the app: ${file#"$app/"}"
   done
+  # Against relays built for this run, not those that the app was built from.
+  tools/relay.sh --verify "$app/Contents/Resources/relay" || fail "the Linux relays in the app are not valid"
+  diff -r "$relay" "$app/Contents/Resources/relay" >&2 || fail "the Linux relays in the app are not those of this commit"
   expect "the architecture" "$(lipo -archs "$binary")" $arch
   expect "the deployment target" "$(vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }')" \
     "$(plist "$app" LSMinimumSystemVersion)"
@@ -217,6 +220,7 @@ notarize() {
 }
 
 step "Building $version from ${commit:0:7}"
+relay=$(tools/relay.sh --dir "$staging/relay") || fail "cannot build the Linux relays"
 tools/app.sh -o "$app" >&2
 check_contents "$app"
 
@@ -248,13 +252,17 @@ min_macos=$(plist "$app" LSMinimumSystemVersion)
 go_version=$(go env GOVERSION)
 sdk=$(vtool -show-build "$app/Contents/MacOS/Lunar" | awk '$1 == "sdk" { print $2 }')
 code_hash=$(codesign --display --verbose=4 "$app" 2>&1 | sed -n 's/^CDHash=//p')
+relays=$(for arch in amd64 arm64; do
+  printf '%s  linux/%s\n' "$(gzip -dc "$app/Contents/Resources/relay/lunar-relay-linux-$arch.gz" | shasum -a 256 | cut -d' ' -f1)" "$arch"
+done)
 summary="archive:    $name.zip
 sha256:     $checksum
 version:    $version
 commit:     $commit
 runs on:    $arch, macOS $min_macos or newer
 built with: $go_version, macOS SDK $sdk
-code hash:  $code_hash"
+code hash:  $code_hash
+relays:     ${relays/$'\n'/$'\n'            }"
 
 if [ -n "$dry_run" ]; then
   mv -- "$out/$name.zip" bin/release-check/

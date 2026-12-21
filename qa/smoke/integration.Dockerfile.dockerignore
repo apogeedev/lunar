@@ -1,5 +1,6 @@
 # Allowlist: a working checkout also holds credentials and local state.
 **
+!LICENSE
 !Makefile
 !go.mod
 !go.sum

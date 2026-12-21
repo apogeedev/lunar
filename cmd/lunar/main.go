@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/apogeedev/lunar/internal/profile"
+	"github.com/apogeedev/lunar/internal/relayassets"
 )
 
 // run serves the Overview until ctx is cancelled.
@@ -21,11 +22,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flags.SetOutput(stderr)
 	addr := flags.String("addr", defaultAddr, "loopback listen address (port 0 picks a free port)")
 	data := flags.String("data", dataFromEnv(), "absolute path of the data root, without '?' (default "+dataDefault+")")
+	checkRelay := flags.Bool("check-relay", false, "check the Linux relays that this build carries for SSH machines, print them and exit")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	if *checkRelay {
+		return printRelays(stdout)
 	}
 
 	root, err := dataRoot(*data)
@@ -66,6 +71,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		// Connections still busy after the grace period are dropped.
 		return server.Close()
+	}
+	return nil
+}
+
+// printRelays checks the relays completely. It needs no board.
+func printRelays(stdout io.Writer) error {
+	bundle, err := relayassets.Load(Version)
+	if err != nil {
+		return err
+	}
+	if err := bundle.Verify(); err != nil {
+		return err
+	}
+	m := bundle.Manifest
+	fmt.Fprintf(stdout, "Linux relays %s, protocol %d to %d, from %s\n", m.Version, m.Protocol.Min, m.Protocol.Max, bundle.Source)
+	for _, a := range m.Artifacts {
+		fmt.Fprintf(stdout, "%s  %s  %d bytes\n", a.SHA256, a.Target, a.Size)
 	}
 	return nil
 }

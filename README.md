@@ -64,6 +64,10 @@ To install the `lunar` command instead, run this in the checkout:
 go install ./cmd/lunar
 ```
 
+A command installed this way lacks the Linux relays for SSH machines, which
+`tools/build.sh` and `make app` include; see
+[SSH relay supervisor](docs/SSH_RELAY_SUPERVISOR.md#bundle).
+
 ## First steps
 
 1. Add a project with the + in the Project column header.
@@ -123,7 +127,7 @@ at a time and has no profiles. A board directory is used by either the app or
 | [Mac release](docs/MACOS_RELEASE.md) | Making a signed app |
 | [Development](docs/DEVELOPMENT.md) | Dev loop, tests and orchestration |
 | [SSH relay protocol](docs/SSH_RELAY_PROTOCOL.md) | Controller and relay messages, lifecycle and compatibility |
-| [SSH relay supervisor](docs/SSH_RELAY_SUPERVISOR.md) | The Linux relay's build, attach command, private layout and lifecycle |
+| [SSH relay supervisor](docs/SSH_RELAY_SUPERVISOR.md) | The Linux relay's build, bundle, attach command, private layout and lifecycle |
 | [Browser checks](qa/smoke/README.md) | Smoke and integration tests |
 | [Desktop checks](qa/desktop/README.md) | Tests of the packaged Mac app |
 

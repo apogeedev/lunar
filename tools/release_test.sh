@@ -225,6 +225,17 @@ committed tools/app.sh 's/tags=desktop,production ;;/tags=desktop ;;/'
 check "a development build" dry_run_refused "build tags is 'desktop'"
 committed tools/app.sh 's|^cp LICENSE .*|&; cp "$binary" "$resources/helper"|'
 check "nested code" dry_run_refused "nested code"
+relays='tools/relay.sh --verify "$resources\/relay"'
+committed tools/app.sh "s/^$relays/rm -r \"\$resources\/relay\"/"
+check "an app without the Linux relays" dry_run_refused "the Linux relays in the app are not valid"
+committed tools/app.sh "s/^$relays/rm \"\$resources\/relay\/lunar-relay-linux-arm64.gz\"/"
+check "an app without the relay for ARM64" dry_run_refused "no lunar-relay-linux-arm64.gz"
+committed tools/app.sh "s/^$relays/echo >>\"\$resources\/relay\/lunar-relay-linux-amd64.gz\"/"
+check "a damaged relay" dry_run_refused "the Linux relay files are damaged"
+committed tools/app.sh "s/^$relays/touch \"\$resources\/relay\/other\"/"
+check "another file among the relays" dry_run_refused "does not belong"
+committed tools/app.sh 's/^relay=.*/sed -i "" "s,^const usage = .,\&changed ," cmd\/lunar-relay\/main.go; &; git checkout -q cmd\/lunar-relay/'
+check "relays of another source" dry_run_refused "not those of this commit"
 committed cmd/lunar/version.go 's/"1.2.3"/"1.2.3-rc1"/'
 check "malformed version" dry_run_refused "states no version"
 

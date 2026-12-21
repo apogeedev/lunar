@@ -297,6 +297,9 @@ stops the copy.
 - `Contents/Info.plist`. The version comes from `cmd/lunar/version.go`.
 - `Contents/Resources`: the icon, Lunar's license, and `ThirdPartyNotices.txt`
   with the license files of Go and of every module in the executable.
+- `Contents/Resources/relay`: the Linux relays for SSH machines, with a manifest
+  and licenses of their own. See
+  [SSH relay supervisor](SSH_RELAY_SUPERVISOR.md#bundle).
 
 `tools/macos/Lunar.icns` is made from `Lunar.svg` beside it, a redrawing of
 `cmd/lunar/web/favicon.ico`. After changing the drawing, run `tools/macos/icon.sh`
@@ -304,7 +307,7 @@ and commit both.
 
 Each build starts from an empty directory and replaces the previous app only once
 the new one has passed these checks: property list, architecture, deployment
-target, libraries and signature. To repeat them by hand:
+target, libraries, relays and signature. To repeat them by hand:
 
 ```sh
 plutil -lint bin/Lunar.app/Contents/Info.plist
@@ -312,6 +315,7 @@ lipo -archs bin/Lunar.app/Contents/MacOS/Lunar
 vtool -show-build bin/Lunar.app/Contents/MacOS/Lunar    # minos, sdk
 codesign --verify --strict --deep --verbose=2 bin/Lunar.app
 go version -m bin/Lunar.app/Contents/MacOS/Lunar        # tags, commit, modules
+tools/relay.sh --verify bin/Lunar.app/Contents/Resources/relay
 ```
 
 ## Limits

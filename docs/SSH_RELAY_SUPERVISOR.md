@@ -16,10 +16,24 @@ supervisor and attach).
 
 ## Build
 
-The relay is a static Go binary with no cgo:
+`tools/relay.sh` (or `make relay`) builds the relay for `linux/amd64` and
+`linux/arm64` and prints the directory of the result. It needs only Go, and no
+network once Go has the modules. `make build`, `make app`, `make dev-web`,
+`make dev-mac` and `tools/release.sh` all run it, and
+[Bundle](#bundle) says where they put what it made. Nothing is ever compiled on
+a remote machine.
+
+The relays are static binaries with no cgo, built with `-trimpath`,
+`-buildvcs=false` and `-ldflags "-s -w -buildid= -X main.Version=<version>"`,
+where the version is Lunar's own, from `cmd/lunar/version.go`. The caller's Go
+settings that affect generated code are ignored. So one source and Go version
+give the same bytes in any checkout, and a commit that does not touch the relay
+does not change it. For the same reason these builds report their commit as
+`unknown`; the digest in the manifest identifies them.
+
+For one binary by hand:
 
 ```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-X main.Version=<version>" -o lunar-relay-linux-amd64 ./cmd/lunar-relay
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-X main.Version=<version>" -o lunar-relay-linux-arm64 ./cmd/lunar-relay
 ```
 
@@ -35,8 +49,48 @@ in `relay.status`. Binaries are shared across profiles only as immutable,
 versioned files, installed once per version and never written to afterwards.
 The relay never writes to its own binary or that binary's directory. It starts
 the supervisor from its own executable (`/proc/self/exe`), so a supervisor runs
-the exact version that started it. Packaging and installing the binaries
-belong to the build and deployment work, not to this program.
+the exact version that started it. Installing the binaries belongs to the
+deployment work, not to this program.
+
+## Bundle
+
+A bundle is a directory of four files:
+
+| File | |
+| --- | --- |
+| `manifest.json` | schema, version, protocol range and, for each target, the size and SHA-256 of the executable and of its gzip file |
+| `lunar-relay-linux-amd64.gz`, `lunar-relay-linux-arm64.gz` | the executables |
+| `ThirdPartyNotices.txt` | the licenses of Lunar, Go and the modules in the relays |
+
+`tools/relay.sh` keeps bundles in `bin/relay/<key>/bundle`. The key is a hash of
+everything that goes into one, so the relays are compiled once per change, and
+an existing bundle is checked and used again. Builds that run at the same time
+in a checkout wait for each other, and a bundle appears in one step. Those unused
+for a week are removed. `tools/relay.sh --verify <directory>` checks a bundle.
+
+| Build | Where the relays are |
+| --- | --- |
+| `make build`, `tools/build.sh`, `make dev-web` | Inside the executable, which can be moved anywhere. `go build -tags relayassets -overlay <file>` adds them without a file in the source tree. |
+| `make app`, `make dev-mac`, a release | `Contents/Resources/relay`, under the app's signature |
+| `go install ./cmd/lunar`, `go build`, `go test`, `bin/lunar-fixture` | Nowhere. Everything but SSH machines works. |
+
+To give a build of the last kind its relays, run `tools/relay.sh` in a checkout
+of the same version and set `LUNAR_RELAY_ASSETS` to the absolute path that it
+prints, or to a copy of that directory. The variable takes precedence over the
+relays of any build.
+
+`lunar -check-relay` checks the relays that a command would use, prints their
+source, digests and sizes, and exits without opening a board.
+
+In Go, `relayassets.Load(Version)` (`internal/relayassets`) finds the bundle in
+the order `LUNAR_RELAY_ASSETS`, executable, app. It stops at the first that
+exists: a bad one is an error, not a reason to try the next. `Artifact(arch)`
+describes a relay, and `Compressed(arch)` and `Binary(arch)` return its bytes
+after checking them against the manifest; `Binary` also checks that it is a
+static executable for that architecture. Errors are one of `ErrMissing`,
+`ErrCorrupt`, `ErrMismatch` (another version, schema or protocol) and
+`ErrTarget`. During development, relays that differ can have the same version,
+so an installed binary has to be identified by its SHA-256 as well.
 
 ## Attach contract
 

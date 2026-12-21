@@ -113,6 +113,12 @@ env GOOS=darwin GOARCH=$arch CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=$min_macos \
 cp tools/macos/Lunar.icns "$resources/Lunar.icns"
 cp LICENSE "$resources/LICENSE"
 
+# The Linux relays, where internal/relayassets looks for them. With licenses of
+# their own, as they are other programs.
+relay=$(tools/relay.sh)
+cp -R "$relay" "$resources/relay"
+tools/relay.sh --verify "$resources/relay"
+
 cat >"$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -173,7 +179,8 @@ print_licenses() { # title, directory
   [ -n "$found" ] || fail "no license found for $1"
 }
 {
-  echo "Lunar includes the following software, under the licenses shown."
+  echo "Lunar includes the following software, under the licenses shown. Those of its"
+  echo "Linux relay are in relay/ThirdPartyNotices.txt."
   go_version=$(go env GOVERSION)
   goroot=$(go env GOROOT)
   print_licenses "$go_version" "$goroot"

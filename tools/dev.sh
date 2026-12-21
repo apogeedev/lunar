@@ -25,7 +25,8 @@ case $host in
   web)
     web=$checkout/cmd/lunar/web
     case $web in *\'*) fail "the checkout's path must not contain a single quote" ;; esac
-    (cd -- "$checkout" && go build -tags liveweb -ldflags "-X 'main.liveWebDir=$web'" -o bin/lunar-dev ./cmd/lunar)
+    overlay=$("$checkout/tools/relay.sh" --overlay)
+    (cd -- "$checkout" && go build -tags liveweb,relayassets -overlay "$overlay" -ldflags "-X 'main.liveWebDir=$web'" -o bin/lunar-dev ./cmd/lunar)
     echo "Page from $web"
     exec "$checkout/bin/lunar-dev" "$@"
     ;;

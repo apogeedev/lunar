@@ -84,6 +84,8 @@ up none of this itself. Keep certificates, keys and passwords out of the checkou
 - **Metadata:** one version in `version.go`, both fields of `Info.plist` and the
   name of the ZIP; the permanent bundle identifier; arm64 only; the same
   deployment target in the executable and `Info.plist`.
+- **Linux relays:** both are in the app, match their manifest, and are the same
+  bytes as relays built anew for this run. The summary lists their digests.
 - **Signature:** valid and strict, from a Developer ID Application certificate of
   the team in the identity's name, with hardened runtime, a secure timestamp and
   no entitlements.
@@ -97,8 +99,9 @@ All work happens in a temporary directory under `bin/`. The release directory
 appears only after the last check, so a run that fails leaves none. An existing
 one is never replaced or reused: move it away to repeat a release.
 
-The app has no nested code: no frameworks, helpers or libraries of its own. If that
-changes, the script stops. Each such item then has to be signed in the script with
+The app has no nested code: no frameworks, helpers or libraries of its own. The
+Linux relays in its resources are compressed files that macOS never runs, and the
+app's signature covers them. If nested code appears, the script stops. Each such item then has to be signed in the script with
 the same options, innermost first and before the app. Do not use
 `codesign --deep` for signing.
 

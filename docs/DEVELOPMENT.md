@@ -66,6 +66,9 @@ go test -tags liveweb ./cmd/lunar
 go test -tags desktop,liveweb ./cmd/lunar ./internal/desktop     # on a Mac
 ```
 
+Both development builds carry the Linux relays, which are built again only after
+their source changed; see [SSH relay supervisor](SSH_RELAY_SUPERVISOR.md#bundle).
+
 ## Tests
 
 Run the tests with `make test`, and the page's unit tests with `make webtest`.

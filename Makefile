@@ -1,7 +1,12 @@
-.PHONY: build app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac
+.PHONY: build relay app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac
 
 build:
 	tools/build.sh
+
+# The Linux relays alone, which every other build here makes as needed. Prints
+# their directory. See docs/SSH_RELAY_SUPERVISOR.md.
+relay:
+	tools/relay.sh
 
 # bin/Lunar.app, on macOS only. Nothing else here needs it. See docs/MACOS_APP.md.
 app:
