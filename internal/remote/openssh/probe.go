@@ -173,9 +173,9 @@ func (c *Client) Probe(ctx context.Context, dest string, dir *sshtarget.Dir) (Pl
 
 var machineID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-// hostDigest identifies a machine by its machine ID, which systemd asks not to
+// HostDigest identifies a machine by its machine ID, which systemd asks not to
 // expose as it is, or else by its node name.
-func hostDigest(id, node string) string {
+func HostDigest(id, node string) string {
 	what := "node " + node
 	if machineID.MatchString(id) {
 		what = "machine " + id
@@ -205,7 +205,7 @@ func parseProbe(out, nonce string, dir *sshtarget.Dir) (Platform, error) {
 	if rest := strings.Join(lines[len(want):], "\n"); strings.TrimSpace(rest) != "" {
 		return Platform{}, errors.New("the probe's answer has extra lines")
 	}
-	plat := Platform{OS: v[0], Machine: v[1], Arch: GoArch(v[1]), Home: v[2], UID: v[3], Host: hostDigest(v[4], v[5])}
+	plat := Platform{OS: v[0], Machine: v[1], Arch: GoArch(v[1]), Home: v[2], UID: v[3], Host: HostDigest(v[4], v[5])}
 	if plat.OS == "Linux" && !strings.HasPrefix(plat.Home, "/") {
 		return plat, errors.New("the remote home directory is not an absolute path")
 	}

@@ -1,4 +1,5 @@
 import { button, el, icon } from "./dom.js";
+import { createRemoteMachines } from "./remote-machines.js";
 import { holdBusy } from "./platform.js";
 import { machineName } from "./remote-runtimes.js";
 
@@ -27,6 +28,7 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
   let saving = false;
   let loads = 0;
   const expanded = new Set();
+  const machines = remoteRuntimes ? createRemoteMachines(remoteRuntimes) : null;
   remoteRuntimes?.subscribe(repaint);
 
   async function load() {
@@ -118,11 +120,13 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
         remoteRuntimes.read(machine.id);
       }
     });
-    return el("li", { class: "remote-folder-row", "data-id": machine.id }, toggle,
+    return el("li", { class: "remote-folder-row", "data-id": machine.id },
+      el("div", { class: "remote-machine-head" }, toggle, machines.actions(machine)),
+      ...machines.status(machine),
       el("div", { id, ...(open ? {} : { hidden: "" }) }, ...(open ? [
         el("ul", { class: "remote-directories", "aria-label": "Directories on this machine" }, ...machine.folders.map((folder) =>
           el("li", { class: "mono", "data-id": folder.id }, folder.path))),
-        remoteRuntimes.panel(machine),
+        ...(!machine.uninstall ? [remoteRuntimes.panel(machine)] : []),
       ] : [])));
   }
 
@@ -142,6 +146,7 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
       el("p", { class: "settings-notice", role: "status" },
         notices.folders || (loadFailed ? "Couldn’t load your folders. Reopen Settings to try again." : "")),
       body,
+      ...(machines?.notices() ?? []),
       ...(remote?.error ? [el("p", { role: "status" }, remote.error.message)] : []),
       ...(remote?.machines.length ? [el("ul", { class: "remote-folder-rows", "aria-label": "SSH machines" },
         ...remote.machines.map(remoteRow))] : []));
@@ -169,6 +174,6 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
     panel,
     modeRow,
     count: () => settings?.folders.length ?? null, // null until the first read
-    reset: () => { notices.folders = notices.mode = ""; },
+    reset: () => { notices.folders = notices.mode = ""; machines?.reset(); },
   };
 }

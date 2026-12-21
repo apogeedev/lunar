@@ -66,6 +66,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "attach":
 		return attach(args[1:], stdin, stdout, stderr)
+	case "uninstall":
+		if len(args) == 1 {
+			return uninstall(stdin, stdout)
+		}
 	case "serve":
 		return serve(args[1:], stderr)
 	case "bdd":

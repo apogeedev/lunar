@@ -62,7 +62,8 @@ const (
 	// answers CodeBusy with NotApplied, and goes on as before. Once it agreed
 	// the caller closes the connection, on which the relay exits; whoever
 	// attaches next starts and reaches the new one. Every record stays on disk.
-	OpHandover = "relay.handover"
+	OpHandover         = "relay.handover"
+	OpQuiesceUninstall = "relay.quiesce_uninstall"
 )
 
 // LaunchArgs are what a run is started with. The relay builds the process

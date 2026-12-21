@@ -232,17 +232,21 @@ func openSSHAccess(ctx context.Context, root, hint string, store *board.Store, a
 func (s *sshAccess) checked(inner connmgr.Connector) connmgr.Connector {
 	return connmgr.ConnectorFunc(func(ctx context.Context, t deploy.Target, g deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
 		machine := t.Identity.Machine
+		unlock, err := s.consent.LockManagement(machine, false)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
 		s.mu.Lock()
 		pending, ok := s.pending[machine]
 		s.mu.Unlock()
-		if !ok || pending != g {
-			r, ok, err := s.consent.Get(machine)
-			if err != nil {
-				return nil, err
-			}
-			if !ok || r.Relay.Remote != g.Remote || !r.Relay.Covers(t) {
-				g = deploy.Grant{} // refused before anything is contacted
-			}
+		r, saved, err := s.consent.Get(machine)
+		if err != nil {
+			return nil, err
+		}
+		if r.Uninstall == "pending" || (!ok || pending != g) &&
+			(!saved || r.Uninstall != "" || r.Relay.Remote != g.Remote || !r.Relay.Covers(t)) {
+			g = deploy.Grant{} // refused before anything is contacted
 		}
 		if !g.Covers(t) {
 			return nil, &deploy.Error{Kind: deploy.ErrNotAuthorized, Guidance: "Review what Lunar installs on this machine and agree to it."}
@@ -262,7 +266,7 @@ func (s *sshAccess) target(id board.MachineID, destination string) deploy.Target
 // agreed returns what the user agreed to for the machine at destination.
 func (s *sshAccess) agreed(id board.MachineID, destination string) (consent.Record, bool, error) {
 	r, ok, err := s.consent.Get(string(id))
-	if err != nil || !ok || !r.Relay.Covers(s.target(id, destination)) {
+	if err != nil || !ok || r.Uninstall != "" || !r.Relay.Covers(s.target(id, destination)) {
 		return consent.Record{}, false, err
 	}
 	return r, true, nil
@@ -428,25 +432,38 @@ func (s *sshAccess) RevokeTrust(ctx context.Context, id board.MachineID) (sshMac
 // consent. Nothing on the machine is changed or stopped, so one with runs that
 // have not ended is refused. Adding it again asks again.
 func (s *sshAccess) Remove(ctx context.Context, id board.MachineID) error {
+	return s.removeMachine(ctx, id, false)
+}
+
+func (s *sshAccess) removeMachine(ctx context.Context, id board.MachineID, abandon bool) error {
 	s.admin.Lock()
 	defer s.admin.Unlock()
-	if _, err := s.machine(ctx, id); err != nil {
-		return err
-	}
-	live, err := s.agents.RemoteLive(ctx)
+	unlock, err := s.consent.LockManagement(string(id), true)
 	if err != nil {
 		return err
 	}
-	for _, run := range live {
-		if run.Remote.Machine == string(id) {
-			return ErrMachineBusy
-		}
+	defer unlock()
+	if _, err := s.machine(ctx, id); err != nil {
+		return err
+	}
+	if r, ok, err := s.consent.Get(string(id)); err != nil {
+		return err
+	} else if ok && r.Uninstall == "pending" {
+		return deploy.ErrUninstallIncomplete
+	}
+	orphans, err := s.removableWork(ctx, id, "")
+	if err != nil {
+		return err
+	}
+	if len(orphans) > 0 && !abandon {
+		return errAbandonRequired
 	}
 	s.end(func(st *sshSetup) bool { return st.machine == id })
 	s.endSignIns(func(f *sshSignIn) bool { return f.Machine == id })
-	// Not tied to the request any more. The consent goes first: whatever fails
-	// after that, it does not outlive the wish to remove it.
 	ctx = context.WithoutCancel(ctx)
+	if err := s.agents.AbandonRemoteStops(ctx, orphans); err != nil {
+		return err
+	}
 	if err := s.consent.Revoke(string(id)); err != nil {
 		return err
 	}
@@ -702,6 +719,12 @@ func (s *sshAccess) Authorize(ctx context.Context, id board.MachineID) (sshSetup
 
 // begin starts the test. s.admin is held.
 func (s *sshAccess) begin(id board.MachineID, destination string, dir *sshtarget.Dir, saved bool) (sshSetupView, error) {
+	if r, ok, err := s.consent.Get(string(id)); err != nil {
+		return sshSetupView{}, err
+	} else if ok && r.Uninstall == "pending" {
+		return sshSetupView{}, deploy.ErrUninstallIncomplete
+	}
+
 	same := func(st *sshSetup) bool { return st.destination == destination }
 	s.mu.Lock()
 	active := 0
@@ -896,6 +919,15 @@ func (s *sshAccess) connecting(st *sshSetup, r *consent.Record) {
 }
 
 func (s *sshAccess) connect(st *sshSetup, r *consent.Record) (err error) {
+	unlock, err := s.consent.LockManagement(string(st.machine), false)
+	if err != nil {
+		// Confirm records this grant before dispatching the worker.
+		s.mu.Lock()
+		delete(s.pending, string(st.machine))
+		s.mu.Unlock()
+		return err
+	}
+	defer unlock()
 	key, target := s.key(st.machine), s.target(st.machine, st.destination)
 	if r != nil {
 		// A connection made under an earlier agreement is not used for this one.

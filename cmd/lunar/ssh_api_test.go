@@ -52,6 +52,7 @@ type sshLab struct {
 	t        *testing.T
 	dir      string
 	home     string
+	assets   deploy.Assets
 	installs atomic.Int32
 	skew     atomic.Int64
 
@@ -105,9 +106,13 @@ func (l *sshLab) sessions() int {
 }
 
 func (l *sshLab) options() sshOptions {
+	assets := l.assets
+	if assets == nil {
+		assets = labAssets{}
+	}
 	return sshOptions{
 		Client:    &openssh.Client{Program: filepath.Join(l.dir, "ssh"), Env: []string{"PATH=/usr/bin:/bin", "LAB=" + l.dir}},
-		Assets:    labAssets{},
+		Assets:    assets,
 		Version:   "1.0.0",
 		Now:       func() time.Time { return time.Now().Add(time.Duration(l.skew.Load())) },
 		Connector: l.connector,

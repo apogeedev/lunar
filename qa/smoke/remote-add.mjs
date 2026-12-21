@@ -22,13 +22,17 @@ try {
   const canonical = { user: "dev", host: "lab.example.invalid", port: 2222 };
   const problem = (code, remedy) => ({ code, remedy, detail: "RAW SSH OUTPUT" });
   let ready = false;
+  let folders = [];
+  let uninstalls = 0;
+  let abandons = 0;
+  let uninstalled = false;
   let outcome = "missing";
   let starts = 0, cancels = 0, confirms = 0, suggests = 0;
   let setup;
   let delayed;
   let delay = false;
   const target = { id: "t1", machine: "m1", path: "/home/dev/code/app", original: "~/code/app" };
-  let registered = false, toolConfirmed = 0, toolPlans = 0, checks = 0, checkAfterFailure = false;
+  let toolConfirmed = 0, toolPlans = 0, checks = 0, checkAfterFailure = false;
   let change, signIn, signInCancels = 0, signInConfirms = 0;
   let stale = false;
   const signedIn = new Set();
@@ -88,8 +92,25 @@ try {
       case "/api/ssh/aliases": return send({ aliases: ["lab", "lab-two"] });
       case "/api/ssh/machines":
         return send({ machines: ready ? [{ id: "m1", destination: "lab", canonical, state: "reachable", connected: true,
-          targets: registered ? [target, { id: "t2", machine: "m1", path: "/home/dev/code/second" }] : [] },
+          targets: folders, consent: { relay: { granted: !uninstalled } }, uninstallToken: "fixture-uninstall",
+          ...(uninstalled ? { uninstall: "done" } : {}) },
           { id: "m2", destination: "other", state: "reachable", connected: true }] : [] });
+      case "/api/ssh/machines/m1":
+        assert.equal(route.request().method(), "DELETE");
+        return send({ error: "orphan_cleanup_pending" }, 409);
+      case "/api/ssh/machines/m1/abandon-cleanup":
+        abandons++;
+        return send({});
+      case "/api/ssh/machines/m1/folders/t1":
+      case "/api/ssh/machines/m1/folders/t2":
+        assert.equal(route.request().method(), "DELETE");
+        folders = folders.filter((folder) => !path.endsWith("/" + folder.id));
+        return send({});
+      case "/api/ssh/machines/m1/uninstall":
+        assert.deepEqual(route.request().postDataJSON(), { confirmed: true, token: "fixture-uninstall" });
+        if (++uninstalls === 1) return send({ error: "uninstall_busy" }, 409);
+        uninstalled = true;
+        return send({});
       case "/api/ssh/machines/m1/directories/suggest":
         suggests++;
         if (delay) {
@@ -118,7 +139,7 @@ try {
       case "/api/ssh/setups/s1/confirm":
         confirms++;
         assert.deepEqual(route.request().postDataJSON(), { token: "fixture", relay: true, board: true });
-        registered = true;
+        folders = [target, { id: "t2", machine: "m1", path: "/home/dev/code/second" }];
         return send({ ...setup, state: "done", target });
       case "/api/ssh/machines/m1/runtimes":
         return send(readiness());
@@ -325,7 +346,7 @@ try {
   await settings.getByRole("link", { name: "Folders" }).click();
   const hostRow = settings.locator('.remote-folder-row[data-id="m1"]');
   await hostRow.getByRole("button", { name: /lab →/ }).press("Enter");
-  await hostRow.getByText("/home/dev/code/second").waitFor();
+  await hostRow.getByText("/home/dev/code/second", { exact: true }).waitFor();
   await hostRow.getByRole("button", { name: "Update Claude Code" }).waitFor();
   assert.equal(await hostRow.getByRole("button", { name: "Sign in Claude Code" }).count(), 0);
   assert.equal(await settings.locator('.remote-folder-row[data-id="m2"] .remote-readiness').count(), 0);
@@ -359,6 +380,47 @@ try {
   await actionDialog.waitFor({ state: "hidden" });
   assert.equal(await page.getByText("TEST-12345").count(), 0);
   assert.deepEqual([toolPlans, toolConfirmed, checks, signInConfirms], [2, 1, 2, 4]);
+  await page.reload();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await settings.getByRole("link", { name: "Folders" }).click();
+  await hostRow.getByRole("button", { name: /lab →/ }).press("Enter");
+  await hostRow.getByText(target.path, { exact: true }).waitFor();
+  const actions = settings.locator('summary[aria-label="Actions for lab"]');
+  const manage = async (label) => {
+    const menu = actions.locator("..");
+    if (await menu.getAttribute("open") === null) await actions.click();
+    await menu.getByRole("button", { name: label, exact: true }).click();
+  };
+  await manage("Forget /home/dev/code/app…");
+  await dialog.getByRole("button", { name: "Forget folder", exact: true }).click();
+  await settings.getByText("Folder forgotten.", { exact: true }).waitFor();
+  assert.equal(await actions.isVisible(), true);
+  await hostRow.getByText(target.path, { exact: true }).waitFor({ state: "hidden" });
+
+  await manage("Forget /home/dev/code/second…");
+  await dialog.getByRole("button", { name: "Forget folder", exact: true }).click();
+  await hostRow.getByText("/home/dev/code/second", { exact: true }).waitFor({ state: "hidden" });
+
+  await manage("Forget machine…");
+  await dialog.getByRole("button", { name: "Forget machine", exact: true }).click();
+  await dialog.getByText("They may still be running", { exact: false }).waitFor();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(abandons, 0);
+  assert.equal(await actions.isVisible(), true);
+
+  await manage("Uninstall Lunar relay…");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(uninstalls, 0);
+  await manage("Uninstall Lunar relay…");
+  await dialog.getByRole("button", { name: "Uninstall Lunar relay", exact: true }).click();
+  await settings.getByText("The relay has active work", { exact: false }).waitFor();
+  await manage("Uninstall Lunar relay…");
+  await dialog.getByRole("button", { name: "Uninstall Lunar relay", exact: true }).click();
+  await settings.getByText("Relay uninstalled", { exact: true }).waitFor();
+  assert.equal(uninstalls, 2);
+  assert.equal(await actions.isVisible(), true);
   assert.deepEqual(errors, []);
   console.log("Remote add browser journey passed");
 } finally {

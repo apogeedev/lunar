@@ -785,6 +785,10 @@ export const liveRemote = {
   refresh: (machine, options) => sshPost(`${machinePath(machine)}/refresh`, {}, { limit: SSH_CONTACT_MS, ...options }),
   revokeTrust: (machine) => sshRequest(`${machinePath(machine)}/trust`, { method: "DELETE" }),
   remove: (machine) => sshRequest(machinePath(machine), { method: "DELETE" }),
+  forgetFolder: (machine, target) =>
+    sshRequest(`${machinePath(machine)}/folders/${encodeURIComponent(target)}`, { method: "DELETE" }),
+  uninstall: (machine, token) => sshPost(`${machinePath(machine)}/uninstall`, { confirmed: true, token }, { limit: SSH_CONTACT_MS }),
+  abandonCleanup: (machine) => sshPost(`${machinePath(machine)}/abandon-cleanup`, { confirmed: true }),
   runtimes: (machine, options) => sshRequest(`${machinePath(machine)}/runtimes`, options),
   checkRuntimes: (machine, options) => sshPost(`${machinePath(machine)}/runtimes/check`, {}, { limit: SSH_CONTACT_MS, ...options }),
 

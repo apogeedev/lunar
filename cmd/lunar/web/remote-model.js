@@ -80,6 +80,13 @@ const ERRORS = {
   board_trust_required: ["Agents there need your trust with this board first.", "authorize"],
   setup_in_progress: ["This machine is being set up already.", "wait"],
   machine_busy: ["An agent is still running on this machine. End it first.", "wait"],
+  machine_maintenance: ["Machine maintenance is in progress. Try again shortly.", "retry"],
+  orphan_cleanup_pending: ["Lunar is still trying to stop an orphaned session.", "wait"],
+  uninstall_cleanup_pending: ["Lunar still has remote cleanup to finish. Let it reconnect and try again.", "wait"],
+  uninstall_busy: ["The relay has active work, another controller, or unsynced history. Let it finish and try again.", "retry"],
+  uninstall_unsafe: ["Lunar couldn’t verify ownership of the relay’s files. Check the relay state on the original machine.", "review"],
+  uninstall_unavailable: ["The installed relay can’t uninstall itself. Refresh the machine to update Lunar’s relay, then try again.", "refresh"],
+  uninstall_incomplete: ["Lunar couldn’t confirm cleanup. Reconnect to the original machine and retry uninstall.", "retry"],
   change_not_found: ["This change has ended. Check the machine.", "check"],
   change_in_progress: ["This tool is being changed already.", "wait"],
   signin_not_found: ["This sign-in has ended. Start it again.", "restart"],
@@ -187,6 +194,8 @@ export function describeMachine(machine, { refreshing = false, error = null } = 
     error,
     consent: { relay: machine.consent?.relay?.granted === true, board: machine.consent?.board?.granted === true },
     launch: { allowed: machine.launch?.allowed === true, reason: machine.launch?.reason ?? "" },
+    uninstall: machine.uninstall,
+    uninstallToken: machine.uninstallToken,
     folders: (machine.targets ?? []).filter((t) => !t.removed)
       .map((t) => ({ id: t.id, machine: machine.id, path: t.path, original: t.original, label: t.label || t.path })),
   };

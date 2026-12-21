@@ -273,3 +273,9 @@ func signInOf(st onboarding.Status) remote.SignIn {
 	}
 	return out
 }
+
+func (all *signIns) busy() bool {
+	all.mu.Lock()
+	defer all.mu.Unlock()
+	return len(all.active) > 0
+}

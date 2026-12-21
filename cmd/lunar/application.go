@@ -176,7 +176,7 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 	a.closers = append(a.closers, closer(a.remote.Close))
 	detect := appDetect(opts.Runtimes)
 	a.control = launch.New(a.Runs, a.Board, launch.Options{Workspace: root, Adapters: runtimeAdapters(root),
-		ValidateTarget: validateTarget(detect, flows), Remote: a.remote})
+		ValidateTarget: validateTarget(detect, flows), Remote: a.remote, GuardRemoteReservation: a.ssh.guardReservation})
 	a.summarizer = summaries.New(a.Runs, summaries.Options{
 		Select: summaries.Codex{Runtimes: opts.Runtimes}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
 	a.notifier = a.notifications(opts.Mac)

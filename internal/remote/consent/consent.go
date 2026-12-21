@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/remote/deploy"
 )
 
@@ -49,12 +50,15 @@ type Board struct {
 type Record struct {
 	Relay deploy.Grant `json:"relay"`
 	Board *Board       `json:"board,omitempty"`
+	// Uninstall is "pending" while the outcome may be unknown and "done"
+	// once the original namespace has been removed. Neither grants access.
+	Uninstall string `json:"uninstall,omitempty"`
 }
 
 // Trusted reports whether agents on the machine may use the board: trust given
 // to the same machine and account as the relay is.
 func (r Record) Trusted() bool {
-	return r.Board != nil && r.Board.ID != "" && !r.Board.GrantedAt.IsZero() && r.Board.Remote == r.Relay.Remote
+	return r.Uninstall == "" && r.Board != nil && r.Board.ID != "" && !r.Board.GrantedAt.IsZero() && r.Board.Remote == r.Relay.Remote
 }
 
 type file struct {
@@ -127,7 +131,19 @@ func (s *Store) Put(r Record) error {
 		b.ID = rand.Text()
 		r.Board = &b
 	}
-	return s.update(func(m map[string]Record) bool { m[r.Relay.Machine] = r; return true })
+	var blocked bool
+	err := s.update(func(m map[string]Record) bool {
+		blocked = m[r.Relay.Machine].Uninstall == "pending"
+		if blocked {
+			return false
+		}
+		m[r.Relay.Machine] = r
+		return true
+	})
+	if blocked {
+		return ErrMaintenance
+	}
+	return err
 }
 
 // RevokeBoard takes back the trust in the machine with the board.
@@ -198,4 +214,55 @@ func (s *Store) update(change func(map[string]Record) bool) error {
 		return fail(err)
 	}
 	return nil
+}
+
+var ErrMaintenance = errors.New("SSH machine maintenance is in progress")
+
+// LockManagement serializes reservations and local machine maintenance
+// across processes using this profile's data root.
+func (s *Store) LockManagement(machine string, exclusive bool) (func(), error) {
+	if err := remote.ValidID(machine); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(s.dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(s.dir, "management-"+machine+".lock"), os.O_RDWR|os.O_CREATE|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	kind := syscall.LOCK_SH
+	if exclusive {
+		kind = syscall.LOCK_EX
+	}
+	if err := syscall.Flock(int(f.Fd()), kind|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrMaintenance
+		}
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+// SetUninstall changes the availability of the exact saved agreement.
+func (s *Store) SetUninstall(grant deploy.Grant, state string) error {
+	var changed bool
+	err := s.update(func(m map[string]Record) bool {
+		r, ok := m[grant.Machine]
+		if !ok || r.Relay != grant {
+			return false
+		}
+		r.Uninstall = state
+		if state == "done" {
+			r.Board = nil
+		}
+		m[grant.Machine] = r
+		changed = true
+		return true
+	})
+	if err == nil && !changed {
+		return ErrMaintenance
+	}
+	return err
 }

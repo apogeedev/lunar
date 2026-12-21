@@ -344,7 +344,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
   }
 
   return {
-    panel, check, load: targets.load, read: targets.read, snapshot: targets.snapshot,
+    panel, check, load: targets.load, read: targets.read, refresh: targets.refresh, snapshot: targets.snapshot,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   };
 }

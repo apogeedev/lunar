@@ -579,6 +579,23 @@ calls the controller, with
 `unsupported_op` with outcome `not_applied`. The relay looks ops up in a fixed
 table and never runs anything a peer sends.
 
+### Uninstall
+
+The controller uses the installed relay binary to run the uninstall command
+over authenticated SSH. It verifies the saved SSH route and host, and the
+command independently checks the original account, home and host before
+looking up the installation and machine namespace.
+
+If a supervisor holds the namespace lock, the command asks it to quiesce with
+`relay.quiesce_uninstall`. The supervisor refuses while it has other
+controllers, active work or unsettled records. After it exits, the command
+holds the namespace lock and checks for private tmux activity, live runs and
+unsettled journal records again. The state directory is renamed before deletion
+so an interrupted cleanup can resume while attach and serve refuse to recreate
+the namespace. The command removes the namespace's stale sockets and state.
+The shared binary and other namespaces and tmux servers stay in place.
+
+
 ## Tests
 
 `go test ./internal/relay ./cmd/lunar-relay` runs every check on Linux or

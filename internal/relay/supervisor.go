@@ -132,6 +132,17 @@ func Start(opts Options) (*Supervisor, error) {
 		opts.LiveWork = func() bool { return TmuxLive(sock) }
 	}
 	l := opts.Layout
+	if err := l.prepareRoot(); err != nil {
+		return nil, err
+	}
+	guard, err := l.lockRoot(false)
+	if err != nil {
+		return nil, err
+	}
+	defer guard.Close()
+	if err := l.checkRemoving(); err != nil {
+		return nil, err
+	}
 	if err := l.Prepare(); err != nil {
 		return nil, err
 	}
@@ -382,7 +393,9 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 	}
 	switch call.Op {
 	case remote.OpHandover:
-		return s.grantHandover(ctx)
+		return s.grantHandover(ctx, false)
+	case remote.OpQuiesceUninstall:
+		return s.grantHandover(ctx, true)
 	case remote.OpStatus:
 		build := ""
 		if s.opts.Build != nil {
@@ -456,13 +469,19 @@ func (s *Supervisor) command(ctx context.Context, call remote.Call) (remote.Repl
 // grantHandover serves remote.OpHandover. A granted handover unlinks the
 // socket, so that from then on an attach starts a successor, which waits for
 // the lock. Run then exits when the controller has left.
-func (s *Supervisor) grantHandover(ctx context.Context) (remote.Reply, error) {
+func (s *Supervisor) grantHandover(ctx context.Context, uninstall bool) (remote.Reply, error) {
 	s.mu.Lock()
 	before, serving := s.commands, s.serving
 	s.mu.Unlock()
 	why := "an operation is in progress"
 	if serving == 0 {
 		why = s.inUse(ctx)
+		if uninstall && why == "" {
+			j, err := s.Journal()
+			if err != nil || settledJournal(ctx, j) != nil {
+				why = "the relay has unsettled records"
+			}
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -471,6 +490,8 @@ func (s *Supervisor) grantHandover(ctx context.Context) (remote.Reply, error) {
 	case s.commands != before:
 		// It may have begun after inUse looked.
 		why = "an operation has just begun"
+	case uninstall && (s.signIns.busy() || s.setups.busy()):
+		why = "an installation or sign-in is in progress"
 	case s.handingOver || s.pending > 0 || len(s.conns) != 1:
 		why = "another controller is attached"
 	}

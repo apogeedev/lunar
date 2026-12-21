@@ -184,23 +184,29 @@ type sshMachine struct {
 		Relay sshConsent `json:"relay"`
 		Board sshConsent `json:"board"`
 	} `json:"consent"`
-	Launch sshLaunch `json:"launch"`
+	Launch         sshLaunch `json:"launch"`
+	Uninstall      string    `json:"uninstall,omitempty"`
+	UninstallToken string    `json:"uninstallToken,omitempty"`
 }
 
 // view does no I/O but to read what is stored here.
 func (s *sshAccess) view(_ context.Context, m board.RemoteMachine) (sshMachine, error) {
 	v := sshMachine{ID: m.ID, Destination: m.Destination, Label: m.Label, Targets: m.Targets, State: connmgr.NeverChecked}
-	r, ok, err := s.agreed(m.ID, m.Destination)
+	r, ok, err := s.consent.Get(string(m.ID))
 	if err != nil {
 		return sshMachine{}, err
 	}
-	if ok {
+	if ok && r.Relay.Covers(s.target(m.ID, m.Destination)) {
+		v.Uninstall = r.Uninstall
+		v.UninstallToken = uninstallToken(r.Relay)
 		v.Canonical = canonicalOf(r.Relay.Remote)
-		v.Consent.Relay = sshConsent{true, r.Relay.GrantedAt}
+		if r.Uninstall == "" {
+			v.Consent.Relay = sshConsent{true, r.Relay.GrantedAt}
+		}
 		if r.Trusted() {
 			v.Consent.Board = sshConsent{true, r.Board.GrantedAt}
 		}
-		if snap, known := s.manager.Snapshot(s.key(m.ID)); known {
+		if snap, known := s.manager.Snapshot(s.key(m.ID)); known && r.Uninstall == "" {
 			v.State, v.Connected, v.LastCheck, v.LastSync, v.NextRetry = snap.State, snap.Connected, snap.LastCheck, snap.LastSync, snap.NextRetry
 			if snap.Problem != nil {
 				v.Problem = newSSHProblem(*snap.Problem, snap.State == connmgr.Disconnected)
@@ -301,6 +307,9 @@ func (s *sshAccess) viewSetup(st *sshSetup) sshSetupView {
 
 // sshErrorCode is the answer to an error of sshAccess, or no code.
 func sshErrorCode(err error) (int, string) {
+	if code := removalErrorCode(err); code != "" {
+		return http.StatusConflict, code
+	}
 	switch {
 	case errors.Is(err, ErrRelayConsent):
 		return http.StatusConflict, "relay_consent_required"
@@ -494,6 +503,48 @@ func registerSSH(mux *http.ServeMux, app appSession, ssh *sshAccess, mac *macApp
 	mux.HandleFunc("DELETE /api/ssh/machines/{machine}/trust", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		v, err := ssh.RevokeTrust(r.Context(), machineOf(r))
 		answer(w, http.StatusOK, v, err)
+	}))
+	mux.HandleFunc("DELETE /api/ssh/machines/{machine}/folders/{target}", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		if !bare(w, r) {
+			return
+		}
+		v, err := ssh.forgetTarget(r.Context(), machineOf(r), board.TargetID(r.PathValue("target")))
+		answer(w, http.StatusOK, v, err)
+	}))
+	mux.HandleFunc("POST /api/ssh/machines/{machine}/uninstall", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Confirmed bool   `json:"confirmed"`
+			Token     string `json:"token"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		v, err := ssh.uninstall(r.Context(), machineOf(r), in.Confirmed, in.Token)
+		var transport *openssh.Error
+		if removalErrorCode(err) == "" && errors.As(err, &transport) {
+			p := newSSHProblem(connmgr.Describe(err))
+			p.Detail = ""
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": p.Code, "problem": p})
+			return
+		}
+		answer(w, http.StatusOK, v, err)
+	}))
+	mux.HandleFunc("POST /api/ssh/machines/{machine}/abandon-cleanup", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Confirmed bool `json:"confirmed"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		if !in.Confirmed {
+			answer(w, 0, nil, ErrSetupConfirm)
+			return
+		}
+		if err := ssh.removeMachine(r.Context(), machineOf(r), true); err != nil {
+			answer(w, 0, nil, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	mux.HandleFunc("DELETE /api/ssh/machines/{machine}", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		if err := ssh.Remove(r.Context(), machineOf(r)); err != nil {

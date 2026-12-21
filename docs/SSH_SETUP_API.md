@@ -117,7 +117,10 @@ runs in the background. Read it until `state` settles, about every 300 ms.
 | `POST /api/ssh/machines/{machine}/directories/suggest` `{"prefix":"~/work/a"}` | `200 {"names":["app"]}`, directory names from a ready relay |
 | `POST /api/ssh/machines/{machine}/refresh`, no body | `200` machine, also when it is offline. `409 relay_consent_required` contacts nothing |
 | `DELETE /api/ssh/machines/{machine}/trust` | `200` machine, without trust in the board, for good for the sessions there. The relay stays |
-| `DELETE /api/ssh/machines/{machine}` | `204`. Forgets it, its directories and all consent. Changes nothing on the machine. `409 machine_busy` while a run there has not ended |
+| `DELETE /api/ssh/machines/{machine}/folders/{target}` | `200` machine. Forgets the directory association and preserves its history. The machine remains saved, even with zero directories. No SSH contact |
+| `DELETE /api/ssh/machines/{machine}` | `204`. Forgets the machine, its directories and consent. No SSH contact |
+| `POST /api/ssh/machines/{machine}/abandon-cleanup` `{"confirmed":true}` | `204`. Explicitly gives up pending orphan cleanup and forgets the machine. No SSH contact. Orphaned sessions may remain running |
+| `POST /api/ssh/machines/{machine}/uninstall` `{"confirmed":true,"token":"…"}` | `200` machine. Removes the selected profile’s relay namespace on its original SSH account and host. Revokes relay and board authority and keeps the machine, folders and local history |
 
 ```json
 {
@@ -126,14 +129,15 @@ runs in the background. Read it until `state` settles, about every 300 ms.
   "state": "disconnected", "connected": false, "lastCheck": "…",
   "problem": {"code": "unreachable", "detail": "…", "guidance": "…", "remedy": "check_network", "retry": true},
   "consent": {"relay": {"granted": true, "grantedAt": "…"}, "board": {"granted": false}},
-  "launch": {"allowed": false, "reason": "board_trust_required"}
+  "launch": {"allowed": false, "reason": "board_trust_required"},
+  "uninstallToken": "…"
 }
 ```
 
 - `state`: `never_checked`, `probing`, `reachable`, `disconnected`, `unsupported`
   or `action_needed`. It is not kept across restarts yet.
 - `lastCheck`, `lastSync` and `nextRetry` are left out until there is one, and
-  `canonical` is null without relay consent.
+  `canonical` is null until the machine has a saved relay agreement.
 - `launch.reason`: `relay_consent_required`, `board_trust_required` or
   `identity_changed`. For all of them offer `authorize`.
 - A refresh installs the relay again, or upgrades it, if needed: the `relay`
@@ -143,6 +147,36 @@ runs in the background. Read it until `state` settles, about every 300 ms.
   its budget. The page measures the full time since typing and displays only
   results that take less than 200 ms. Setup and launch validate the chosen
   path separately.
+
+### Forget and uninstall refusals
+
+Show confirmation before sending uninstall, using the machine's
+`uninstallToken` from the displayed list. The token is bound to the saved
+agreement. A cancelled confirmation sends no request. The machine view reports
+`uninstall: "pending"` if cleanup needs a retry or `"done"` after success.
+While pending, reconnect through the uninstall action to retry on the original
+machine. A repeated confirmed request after success returns the saved result.
+
+| Status and code | Meaning |
+| --- | --- |
+| `404 target_not_found`, `machine_not_found` | The requested association is missing or belongs to a different machine |
+| `409 confirmation_invalid` | The user did not confirm or the displayed agreement changed |
+| `409 machine_busy` | There is a local live or reserved run for the requested scope, or uninstall would interrupt setup or sign-in |
+| `409 machine_maintenance` | Another process is working on the same machine |
+| `409 orphan_cleanup_pending` | Forgetting the machine would abandon orphan cleanup. Offer the separate action with its warning |
+| `409 uninstall_cleanup_pending` | Let Lunar finish outstanding orphan cleanup before uninstalling |
+| `409 uninstall_busy` | The relay sees live work, another controller or unsettled records |
+| `409 uninstall_unsafe` | The relay could not verify its paths or namespace |
+| `409 uninstall_unavailable` | The installed relay cannot perform the operation. Refresh it under the existing relay agreement before retrying |
+| `409 uninstall_incomplete` | Retry on the original SSH machine to finish or confirm cleanup |
+| `409 identity_changed`, `relay_consent_required` | The original saved account and machine could not be verified, or no agreement is saved |
+| `502` with an SSH problem | The SSH connection failed before cleanup could be requested |
+
+Forgetting a folder preserves pending cleanup through the saved machine.
+Uninstall checks the relay's own live work, tmux socket and durable records
+before removal. It removes the selected namespace's state and sockets and
+leaves shared relay builds, tools, credentials and repositories in place.
+
 
 ## Runtimes
 

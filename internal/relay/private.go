@@ -168,10 +168,10 @@ func checkFile(path string, uid int) error {
 // present, are regular files of l.UID. The parents of Root are created when
 // absent but neither checked nor changed, as they are the user's own home layout.
 func (l Layout) Prepare() error {
-	if err := os.MkdirAll(filepath.Dir(l.Root), 0o700); err != nil {
-		return fmt.Errorf("create relay state parent: %w", err)
+	if err := l.prepareRoot(); err != nil {
+		return err
 	}
-	dirs := []string{l.Root, l.Dir, l.TmuxDir}
+	dirs := []string{l.Dir, l.TmuxDir}
 	if l.Fallback {
 		dirs = append(dirs, l.SocketBase, l.SocketDir)
 	}
@@ -203,10 +203,17 @@ const maxIdentityFile = 4096
 // whether a key collision or a directory copied from elsewhere, is
 // ErrNamespace.
 func (l Layout) CheckIdentity(record bool) error {
+	return l.checkIdentity(record, false)
+}
+
+func (l Layout) checkIdentity(record, required bool) error {
 	want := identityRecord{Installation: l.Identity.Installation, Machine: l.Identity.Machine, Key: l.Key}
 	f, err := openPrivateFile(l.IDFile, os.O_RDONLY, l.UID)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
+		if required {
+			return ErrNamespace
+		}
 		if !record {
 			return nil
 		}

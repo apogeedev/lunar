@@ -791,3 +791,15 @@ func (j *Journal) Health(ctx context.Context) Health {
 	}
 	return h
 }
+
+// Settled reports whether all recorded runs, events, notes and operations
+// have reached a durable outcome before the namespace is removed.
+func (j *Journal) Settled(ctx context.Context) (bool, error) {
+	var settled bool
+	err := j.db.QueryRowContext(ctx, `SELECT NOT (
+		EXISTS (SELECT 1 FROM streams WHERE NOT sealed OR acked_seq < last_seq)
+		OR EXISTS (SELECT 1 FROM operations WHERE state = ?)
+		OR EXISTS (SELECT 1 FROM board_notes)
+	)`, pending).Scan(&settled)
+	return settled, err
+}

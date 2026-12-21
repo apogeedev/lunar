@@ -58,11 +58,11 @@ func TestResolveWithInstalledSSH(t *testing.T) {
 
 func TestHostDigest(t *testing.T) {
 	id := strings.Repeat("ab", 16)
-	a := hostDigest(id, "lab")
-	if a != hostDigest(id, "renamed") || a == hostDigest(strings.Repeat("cd", 16), "lab") || strings.Contains(a, id) {
+	a := HostDigest(id, "lab")
+	if a != HostDigest(id, "renamed") || a == HostDigest(strings.Repeat("cd", 16), "lab") || strings.Contains(a, id) {
 		t.Error("the machine ID does not decide")
 	}
-	if hostDigest("", "lab") != hostDigest("uninitialized", "lab") || hostDigest("", "lab") == hostDigest("", "other") {
+	if HostDigest("", "lab") != HostDigest("uninitialized", "lab") || HostDigest("", "lab") == HostDigest("", "other") {
 		t.Error("the node name does not stand in for a missing machine ID")
 	}
 }

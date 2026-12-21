@@ -178,9 +178,17 @@ func (c *Controller) LaunchRemote(ctx context.Context, req RemoteRequest) (runs.
 	if err != nil {
 		return runs.Run{}, err
 	}
+	release := func() {}
+	if c.opts.GuardRemoteReservation != nil {
+		release, err = c.opts.GuardRemoteReservation(ctx, prepared)
+		if err != nil {
+			return runs.Run{}, err
+		}
+	}
 	run, err := c.runs.ReserveRemote(ctx, spec, runs.RemoteTarget{Installation: string(prepared.Installation),
 		Machine: string(prepared.Machine), Identity: prepared.Identity, Target: string(prepared.Target), Label: prepared.Label, Cwd: dir, Trust: prepared.BoardTrust},
 		req.Key, &runs.Kickstart{RunID: runID, Input: runs.Input{Text: prompt, Wire: string(wire)}})
+	release()
 	if run.ID == "" && errors.Is(err, runs.ErrConflict) {
 		if first, findErr := c.runs.ByKey(ctx, req.CardID, req.Key); findErr == nil {
 			return again(first)

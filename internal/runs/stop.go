@@ -161,3 +161,23 @@ func (m *Manager) ConfirmRemoteGone(ctx context.Context, id string) (Run, error)
 		return err
 	})
 }
+
+// AbandonRemoteStops releases the explicitly selected orphan cleanup records.
+// It preserves the ended runs and their history.
+func (m *Manager) AbandonRemoteStops(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := m.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM remote_stops WHERE run_id = ?
+			AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND state = ?)`, id, id, Ended); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

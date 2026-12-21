@@ -35,6 +35,17 @@ type Spawner func(ctx context.Context) error
 // supervisor: the lock lets one start, and the others retry until it listens.
 // It refuses a socket whose listener runs as another user.
 func Connect(ctx context.Context, l Layout, spawn Spawner) (*net.UnixConn, error) {
+	if err := l.prepareRoot(); err != nil {
+		return nil, err
+	}
+	guard, err := l.lockRoot(false)
+	if err != nil {
+		return nil, err
+	}
+	defer guard.Close()
+	if err := l.checkRemoving(); err != nil {
+		return nil, err
+	}
 	if err := l.Prepare(); err != nil {
 		return nil, err
 	}

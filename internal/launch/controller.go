@@ -105,6 +105,9 @@ type Options struct {
 	// Remote runs the agents of remote runs. Without it none can be launched or
 	// ended here.
 	Remote RemoteHost
+	// GuardRemoteReservation serializes the final permission check and
+	// reservation with maintenance of the selected machine or directory.
+	GuardRemoteReservation func(context.Context, board.RemoteLaunch) (func(), error)
 }
 
 // Board is what a Controller reads of Lunar's board: the card and folder that
