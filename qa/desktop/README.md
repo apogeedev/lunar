@@ -10,8 +10,8 @@ npm ci --prefix qa/smoke
 make qa-mac        # node qa/desktop/all.mjs --failures
 ```
 
-It runs `run.mjs`, `agent.mjs`, `parity.mjs`, `profiles.mjs` and `transfers.mjs`
-below, then the six runs that must fail and clean up. The final summary shows
+It runs `run.mjs`, `agent.mjs`, `parity.mjs`, `profiles.mjs`, `transfers.mjs` and
+`ssh.mjs`, then the six runs that must fail and clean up. The final summary shows
 each run's exit status, checks and elapsed time.
 It exits 0 only if every one did as it must. `node qa/desktop/all.mjs` leaves out
 the failing runs. **It brings its windows to the front** several times: leave the
@@ -339,3 +339,37 @@ be killed is a failed check.
   `$TMPDIR/com.apple.WebKit.*+io.github.apogeedev.lunar.fixture.qa-*`, that System
   Integrity Protection lets nobody delete. They are left empty, and the last lines
   of the output count them.
+
+## Packaged SSH journey
+
+```sh
+npm ci --prefix qa/smoke --no-audit --no-fund
+node qa/desktop/ssh.mjs
+node qa/desktop/ssh.mjs --hardened
+```
+
+The SSH journey also runs in `make qa-mac`. It needs Docker with the disposable
+Debian lab and `node:24-bookworm-slim` images available for the lab architecture
+(see [the lab README](../ssh/README.md)) and local Chrome or Chromium. Leave the
+Mac's keyboard and window focus alone while the journey is running.
+
+The fixture app uses LaunchServices, WKWebView, the native folder panel and
+Command-W. It ships the production relay binaries and uses OpenSSH to deploy to
+a private loopback-published Linux container. The CLI leg opens a separate local
+board in Chromium and uses the same disposable SSH host. The journey's SSH
+wrapper selects only the lab's pinned config and records connection starts. A
+fixture CLI supplies the sign-in code exchange and agent turns. The panel
+selection, system URL opener, notification delivery and notification clicks use
+the desktop fixture driver. The [manual checklist](MANUAL.md) covers the OS and
+provider steps.
+
+The two desktop profiles share an alias and a card ID. The test checks consent
+and authority after import, idle startup, independent supervisors and panes,
+missing and signed-out tools, viewer contents, hidden queue delivery, notification
+routing, cold restart, and the explicit abandonment required to delete a profile
+with pending remote cleanup. Teardown stops the desktop and CLI, removes the
+owned lab containers, and checks for leftover local processes and files.
+
+Selecting an SSH target in the launcher can bring up a save warning on Quit.
+When that warning appears, the journey reports it and uses **Quit Anyway** before
+checking the persisted target and transcript after restart.

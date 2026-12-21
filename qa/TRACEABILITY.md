@@ -40,6 +40,8 @@ number of model turns, and the recap after a reload.
 | Fresh and saved target launches from the CLI's local board, guarded read-only file viewer, cached transcript, permission gating, queue replacement and delivery, Stop, orphan confirmation and cleanup | `ssh-journey.mjs`, `TestRemoteConversationSurvivesARestart`, `TestRemoteFollowUpsWhileAway`, `TestRemoteOrphanOfferThroughEndAPI`, `TestSSHForgetKeepsOrphanCleanupUntilExplicitAbandonment` |
 | Cached assigned card, offline bdd notes, ordered replay and refusal | `TestRemoteNotesWrittenWhileAway`, `TestStartContextIsReadOffline`, `TestOfflineNotesArriveOnceInOrder`, `TestQueuedNotesThatCannotBeAdded` |
 | Actual CLI, OpenSSH and Linux relay with no native picker or provider account, profile-local boards and isolation through disconnect and stop | `make ssh-journey` in the disposable Linux lab |
+| Packaged payload integrity, SSH setup, mixed picker, readiness, decisions and remote viewer in WKWebView and Chromium | `qa/desktop/ssh.mjs` via `make qa-mac`. Real OpenSSH, bundled relay, Linux tmux and local boards. Fixture provider, folder panel answers and system opener. |
+| Matching aliases and card IDs, imported targets without inherited authority, idle cold start, independent relay/tmux, hidden queue, profile notification routing, restart and explicit abandonment | `qa/desktop/ssh.mjs`. Actual transfer, lifecycle and transport, with fixture Notification Center and click callbacks. See [manual checks](desktop/MANUAL.md) for Finder, system banners, keyboard and provider pages. |
 
 ## Questions
 
@@ -220,9 +222,9 @@ model catalog, and bounded waits. None asserts model prose.
 
 The release matrix of the Mac app. `make qa-mac` runs the journeys of
 [desktop/](desktop/README.md) in the packaged fixture app, in its own window and
-WebKit, on temporary data roots: `run`, `agent`, `parity`, `profiles` and `transfers` (`.mjs`), then the
-runs that must fail. The [manual checklist](desktop/MANUAL.md) has what needs a
-person or a signed release; its items are M1 to M10 below. The browser suites stay
+WebKit, on temporary data roots: `run`, `agent`, `parity`, `profiles`, `transfers` and
+`ssh` (`.mjs`), then the runs that must fail. The [manual checklist](desktop/MANUAL.md)
+has what needs a person or a signed release. Its items are M1 to M12 below. The browser suites stay
 as they are: `make smoke` and `make smoke-full` still check the same page in a
 browser, and the third column names their scripts.
 
@@ -256,7 +258,9 @@ can see it; until someone records a result on a card, it is pending.
 | App replaced, data kept | `parity` "Replacing the app" | an unsigned rebuild with another version | | M8 |
 | No TCP port; nothing in the user's home; session token | `run` | | | |
 | Protected folders after relaunch | | | | M3 |
-| Hardened runtime | `parity --hardened` (run by hand, not in `make qa-mac`) | ad hoc signature | | M8 |
+| Hardened runtime | `parity --hardened`, `ssh --hardened` (standalone journeys) | ad hoc signature | | M8 |
+| SSH folder setup, remote file viewer, hidden delivery and profile notification click | `ssh` using the bundled Linux relay and real OpenSSH | folder panel answer, fixture agent and notification double | `ssh` through the real browser CLI | M11 |
+| Remote provider sign-in, runtime readiness and fresh approval after import | `ssh` in a disposable Linux account | fixture code exchange and system URL opener | `remote-add`, `ssh-journey` | M12 |
 | Upgrade of an existing board to the profile `Default`, history kept | `profiles` "The upgrade" | board made by a fixture build of the command line | | M8 |
 | Profile badge, tooltip, menu, creation form, keyboard, validation | `profiles` "The header's badge" | posted key presses; tooltip read from `title` | `profiles` | M9 |
 | Switching from Overview and conversation; Back stays on the profile; last selection kept | `profiles` | | `profiles` (stand-in API) | M9 |

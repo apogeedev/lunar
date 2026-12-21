@@ -365,7 +365,7 @@ export class Desktop {
 
   // Ends and removes all that the run made, however far it got. Every step is
   // bounded. `check` gets one failure for each thing that had to be forced.
-  async close(check) {
+  async close(check, { beforeRemove } = {}) {
     this.#closed = true;
     await settle(check, [
       ["the build stops", () => this.#stopBuild()],
@@ -395,6 +395,7 @@ export class Desktop {
       ["LaunchServices forgets the app", async () => {
         if (existsSync(this.bundle)) await run(lsregister, ["-u", this.bundle], { timeout: 10000 }).catch(() => {});
       }],
+      ...(beforeRemove ? [["external resources are removed", beforeRemove, null]] : []),
       ["its files are removed", async () => {
         for (const path of [this.work, this.link, ...traces(this.id)]) {
           const all = existsSync(path) && protectedByMacOS(path) ? readdirSync(path).map((entry) => join(path, entry)) : [path];

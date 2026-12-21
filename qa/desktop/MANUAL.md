@@ -5,7 +5,7 @@ apps, and a signed release. Do them before a release, on a Mac with Apple silico
 in a standard user account that has no Lunar data of value: they use the real
 profile, `~/Library/Application Support/Lunar/profiles/default`. Make a
 [backup](../../docs/MACOS_RELEASE.md#back-up-the-data) first if there is one.
-About 30 minutes. No provider account is needed, except for item 7.
+Items 7 and 12 use provider accounts. The other checks use disposable data and take about 30 minutes.
 
 Note for each item the Mac, macOS version, build (version and commit in the
 sidebar), who did it, when, and pass or fail with what was seen. A failure is a
@@ -97,3 +97,21 @@ Build the app with `make app`, or for items 7 and 8 use the signed release.
 
 The latest results of `make qa-mac` and of these items are on the card of the
 round that ran them, in the project's tracker, not here.
+
+11. **Packaged SSH targets.** Use a disposable Linux host with an isolated SSH
+    config and a throwaway identity. Launch the signed build from Finder. In a
+    card's launcher, use the real folder panel to add a local folder, then add
+    the SSH alias and an existing Linux folder. Use Tab to complete the alias.
+    Check that both folders appear in the picker and switch between them using
+    the keyboard. Open a file link from the remote conversation and confirm the
+    read-only viewer stays in Lunar. Close the window with ⌘W during a turn,
+    click its macOS notification and check that it restores the originating
+    profile and conversation. Repeat after quitting the app. With two profiles
+    on the same alias, check that the banner identifies the correct profile.
+12. **Remote provider authentication.** With separately authorized disposable
+    credentials, use Settings → Targets to choose the machine and its signed-out
+    runtime. Confirm that the provider page opens in the default browser. Follow
+    that provider's browser callback, one-time code or terminal instructions as
+    applicable, and verify that the remote runtime reaches Ready. Keep provider
+    pages, credentials and returned codes out of the test record. The automated
+    journey uses a fixture CLI and a substitute for the system URL opener.
