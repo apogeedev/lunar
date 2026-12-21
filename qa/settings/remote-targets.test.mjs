@@ -585,3 +585,14 @@ test("failures are short words, never the server's own", () => {
   assert.equal(describeError(new DOMException("x", "AbortError")), null);
   assert.equal(describeError({ code: "identity_changed" }).remedy, "authorize");
 });
+
+test("each refusal of a remote launch says what to do", () => {
+  const remedies = {
+    remote_unreachable: "refresh", remote_machine_changed: "authorize",
+    remote_relay_unsupported: "finish_conversations", remote_directory_unavailable: "choose_target",
+  };
+  for (const [code, remedy] of Object.entries(remedies)) {
+    const words = describeError(httpError(409, code, { detail: "secret" }), "lab");
+    assert.deepEqual([words.code, words.remedy, JSON.stringify(words).includes("secret")], [code, remedy, false]);
+  }
+});
