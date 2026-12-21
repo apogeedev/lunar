@@ -5,7 +5,8 @@ apps, and a signed release. Do them before a release, on a Mac with Apple silico
 in a standard user account that has no Lunar data of value: they use the real
 profile, `~/Library/Application Support/Lunar/profiles/default`. Make a
 [backup](../../docs/MACOS_RELEASE.md#back-up-the-data) first if there is one.
-Items 7 and 12 use provider accounts. The other checks use disposable data and take about 30 minutes.
+Items 7 and 12 use provider accounts. The other checks use disposable data and
+take about 30 minutes.
 
 Note for each item the Mac, macOS version, build (version and commit in the
 sidebar), who did it, when, and pass or fail with what was seen. A failure is a
@@ -93,11 +94,6 @@ Build the app with `make app`, or for items 7 and 8 use the signed release.
     answers the panel programmatically. Record real keyboard, mouse, system
     permission and relaunch results on the QA card after a human run.
 
-## Results
-
-The latest results of `make qa-mac` and of these items are on the card of the
-round that ran them, in the project's tracker, not here.
-
 11. **Packaged SSH targets.** Use a disposable Linux host with an isolated SSH
     config and a throwaway identity. Launch the signed build from Finder. In a
     card's launcher, use the real folder panel to add a local folder, then add
@@ -115,3 +111,8 @@ round that ran them, in the project's tracker, not here.
     applicable, and verify that the remote runtime reaches Ready. Keep provider
     pages, credentials and returned codes out of the test record. The automated
     journey uses a fixture CLI and a substitute for the system URL opener.
+
+## Results
+
+The latest results of `make qa-mac` and of these items are on the card of the
+round that ran them, in the project's tracker, not here.

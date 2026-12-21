@@ -33,9 +33,12 @@ opens twice, behind the others. Leave it alone until it closes.
 
 - What [tools/app.sh](../../docs/MACOS_APP.md#requirements) needs: a Mac with Apple
   silicon, Go, the Xcode command line tools and a Git checkout
-- `tmux` and Node 20+. The transfer journey also uses `playwright-core` from
-  `qa/smoke` and a local Chromium or Chrome (set `CHROME_PATH` if needed).
-  The app and CLI use fixture tools.
+- `tmux` and Node 20+. The transfer and SSH journeys in `make qa-mac` also use
+  `playwright-core` (`npm ci --prefix qa/smoke`) and a local Chromium or Chrome
+  (set `CHROME_PATH` if needed). The app and CLI use fixture tools.
+- The SSH journey in `make qa-mac` also needs a running Docker engine, the
+  disposable [Debian lab image](../ssh/README.md) (built by the lab if missing),
+  and a locally available `node:24-bookworm-slim` image for the lab architecture.
 - You are logged in at the Mac's screen. A shell in tmux will do.
 
 If one is missing, or on another system, it prints `qa/desktop: not run:` with the
@@ -348,10 +351,8 @@ node qa/desktop/ssh.mjs
 node qa/desktop/ssh.mjs --hardened
 ```
 
-The SSH journey also runs in `make qa-mac`. It needs Docker with the disposable
-Debian lab and `node:24-bookworm-slim` images available for the lab architecture
-(see [the lab README](../ssh/README.md)) and local Chrome or Chromium. Leave the
-Mac's keyboard and window focus alone while the journey is running.
+The SSH journey also runs in `make qa-mac`. Leave the Mac's keyboard and window
+focus alone while the journey is running.
 
 The fixture app uses LaunchServices, WKWebView, the native folder panel and
 Command-W. It ships the production relay binaries and uses OpenSSH to deploy to

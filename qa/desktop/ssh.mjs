@@ -1,5 +1,6 @@
 // Packaged WKWebView and browser CLI against a pinned, disposable SSH lab.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -10,10 +11,21 @@ import { findChrome, reporter } from "../smoke/harness.mjs";
 const hardened = process.argv[2] === "--hardened";
 const obstacle = unsupported();
 if (obstacle || process.argv.length !== (hardened ? 3 : 2)) {
-  console.error(obstacle || "usage: node qa/desktop/ssh.mjs [--hardened]");
+  console.error(obstacle ? `qa/desktop: not run: ${obstacle}` : "usage: node qa/desktop/ssh.mjs [--hardened]");
   process.exit(2);
 }
-const { chromium } = createRequire(new URL("../smoke/package.json", import.meta.url))("playwright-core");
+let chromium, chrome;
+let dependency = "playwright-core from qa/smoke (run npm ci --prefix qa/smoke)";
+try {
+  ({ chromium } = createRequire(new URL("../smoke/package.json", import.meta.url))("playwright-core"));
+  dependency = "Chrome or Chromium (set CHROME_PATH if needed)";
+  chrome = findChrome();
+  dependency = "Docker with a reachable engine";
+  execFileSync("docker", ["version"], { stdio: "ignore", timeout: 10000 });
+} catch {
+  console.error(`qa/desktop: not run: SSH journey needs ${dependency}. See qa/desktop/README.md.`);
+  process.exit(2);
+}
 const desktop = new Desktop();
 desktop.hardened = hardened;
 const lab = new Lab(join(desktop.link, "lab"));
@@ -69,7 +81,7 @@ async function quitAfterRemoteChoice(app) {
     await until("Quit Anyway to exit", () => !alive(app.pid), 20);
   } catch (error) {
     // A successful Quit can close the driver before it answers the alert probe.
-    if (error.message !== "the app closed the connection") throw error;
+    if (!["the app closed the connection", "the app is not connected"].includes(error.message)) throw error;
     await until("the process to exit after the driver closes", () => !alive(app.pid), 5);
   }
 }
@@ -219,6 +231,7 @@ async function journey() {
   await app.evaluate(() => [...document.querySelectorAll("dialog.remote-add button")]
     .find((button) => button.textContent === "Done").click());
   await app.wait("setup closed", () => !document.querySelector("dialog.remote-add[open]"));
+  assert.ok(lines(sshLog).length > 0, "SSH wrapper recorded no connections during setup");
   await quitAfterRemoteChoice(app);
   const copied = join(desktop.work, "source");
   cpSync(desktop.data, copied, { recursive: true });
@@ -392,7 +405,7 @@ async function journey() {
   mkdirSync(cliRoot);
   const cli = await desktop.launchCLI(cliRoot);
   if (stopping) return;
-  browserLaunch = chromium.launch({ executablePath: findChrome() });
+  browserLaunch = chromium.launch({ executablePath: chrome });
   const browser = await browserLaunch;
   const page = await browser.newPage();
   // The browser can reach only the local CLI, including when exercising SSH setup.
