@@ -237,7 +237,7 @@ stays the way to sign in here).
 - `terminal` says how to do it without Lunar: run `connect` in a terminal on this
   computer, then `run` in the shell that it gives. It is set for `manual` and most
   failures. With `unsupported_callback` the provider sends the browser to a port of
-  the machine, and `connect` forwards that port.
+  the machine, or its page is there itself, and `connect` forwards that port.
 - `problem` is set instead of `event` when Lunar's side failed: one of those below,
   or `relay_outdated` (`finish_conversations`), `signin_busy` or `signin_failed`
   (both `retry`), or `signin_refused` (`open_terminal`: the machine sent a page or
@@ -246,7 +246,9 @@ stays the way to sign in here).
   machine has then been checked again, and `/runtimes` is current. After any other
   end it is checked in the background.
 - A lost connection cancels a sign-in, on both sides. So does removing the machine,
-  and confirming another of the same runtime there. Sign-ins are kept in memory,
+  and confirming another of the same runtime there. In the Mac app so does
+  switching to another profile: the CLI is stopped, and a late approval at the
+  provider signs nobody in. The page has to begin anew if its profile is shown again. Sign-ins are kept in memory,
   for 10 minutes after they end, without link and code.
 
 | Status | Error | Meaning |

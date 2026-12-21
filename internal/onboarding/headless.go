@@ -61,13 +61,13 @@ func (f *flow) inTerminal(ev Event) Event {
 }
 
 // callback tells whether a provider's page would send the browser to its own
-// machine, and to which port.
+// machine, or is on it already, and to which port.
 func callback(raw string) (port int, ok bool) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return 0, false
 	}
-	if loopback(u) {
+	if (u.Scheme == "http" || u.Scheme == "https") && loopback(u) {
 		return portOf(u), true
 	}
 	for name, values := range u.Query() {

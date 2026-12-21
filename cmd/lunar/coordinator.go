@@ -52,6 +52,11 @@ type boardService struct {
 	Start func(ctx context.Context)
 	// Cancel dismisses what waits for the person. Safe to repeat.
 	Cancel func()
+	// Left is told that the window no longer shows the board as it did in the
+	// activation generation: no page of that one, or of an earlier one, can take
+	// part in anything any more. It is called with the coordinator's lock held, so
+	// it must neither wait nor call the coordinator. Nil if the board does not care.
+	Left func(generation uint64)
 	// Stop ends the background work and closes the stores. Agents go on in tmux.
 	Stop func() error
 	// Target says what a click on the notification about run of card opens.
@@ -479,6 +484,9 @@ func (c *coordinator) viewLocked() *slot {
 		id = s.board.ID
 	}
 	if id != c.shown {
+		if old := c.slots[c.shown]; old != nil && old.svc != nil && old.svc.Left != nil {
+			old.svc.Left(c.gen)
+		}
 		c.shown = id
 		c.gen++
 	}

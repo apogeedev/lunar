@@ -68,12 +68,33 @@ func TestStepCommandIsTextOnlyOnTheUsersOwnMachine(t *testing.T) {
 	}
 }
 
+// A page on the loopback of the CLI's machine is never shown, whatever its scheme.
+func TestHeadlessRefusesLoopbackPages(t *testing.T) {
+	for _, page := range []string{"http://localhost:1455/authorize", "https://localhost:1455/authorize", "https://a.test/x?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2F"} {
+		var refused error
+		drv := func(_ context.Context, h Handle) error {
+			refused = h.Publish(Event{Kind: EventBrowser, URL: page})
+			return refused
+		}
+		c, _ := fakeCLI(t, "", nil, Options{Headless: true, Drivers: map[string]Driver{"opencode.login": drv}})
+		st, _ := c.Start(context.Background(), "opencode", "opencode.login")
+		ev := wait(t, c, st.Flow, func(s Status) bool { return s.Done }).Event
+		if refused == nil || ev.Reason != ReasonCallback || ev.Port != 1455 || ev.URL != "" {
+			t.Errorf("%s: %v, %+v", page, refused, ev)
+		}
+	}
+}
+
 func TestCallback(t *testing.T) {
 	for raw, want := range map[string]int{
 		"https://a.test/x?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth": 1455,
 		"https://a.test/x?redirect_uri=http://127.0.0.1/":                    80,
 		"https://a.test/x?Redirect_URI=http://[::1]:9/":                      9,
-		"https://localhost/x": 443,
+		"https://localhost/x":                                    443,
+		"http://localhost:1455/authorize":                        1455,
+		"http://127.0.0.1/authorize":                             80,
+		"http://a.test/x":                                        -1,
+		"javascript://localhost/%0aalert()":                      -1,
 		"https://a.test/x?redirect_uri=https://a.test/localhost": -1,
 		"https://a.test/localhost?q=localhost":                   -1,
 	} {

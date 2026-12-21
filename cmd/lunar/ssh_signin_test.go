@@ -350,10 +350,17 @@ func TestSSHSignInFailures(t *testing.T) {
 		p.write("codex.mode", mode)
 		fails(p.begin("codex", "codex.device"), "failed", &sshTerminal{"ssh lab", "codex login --device-auth"})
 	}
-	s = p.begin("opencode", "opencode.login")
-	p.answer(s, p.reaches(s.ID, "providers", asks("choice")), "openai")
-	p.answer(s, p.reaches(s.ID, "methods", asks("choice")), "0")
-	fails(s, "unsupported_callback", &sshTerminal{"ssh -L 1455:localhost:1455 lab", "opencode auth login --provider openai"})
+	// The provider's page returns to the machine, or is there itself.
+	for _, mode := range []string{"", "loopback"} {
+		p.write("opencode.mode", mode)
+		s = p.begin("opencode", "opencode.login")
+		p.answer(s, p.reaches(s.ID, "providers", asks("choice")), "openai")
+		p.answer(s, p.reaches(s.ID, "methods", asks("choice")), "0")
+		fails(s, "unsupported_callback", &sshTerminal{"ssh -L 1455:localhost:1455 lab", "opencode auth login --provider openai"})
+	}
+	if strings.Contains(p.events.String(), "http://localhost") {
+		t.Error("a page on the machine's loopback was shown")
+	}
 	p.write("opencode.mode", "unknown")
 	s = p.begin("opencode", "opencode.login")
 	p.answer(s, p.reaches(s.ID, "providers", asks("choice")), "acme")
@@ -481,6 +488,72 @@ func TestSSHSignInOfAnotherProfile(t *testing.T) {
 	if len(p.opened) != 0 || p.read("claude.account") != "" {
 		t.Error("another profile took part")
 	}
+}
+
+// TestSSHSignInEndsWithItsProfile: a device code needs nothing more from the page,
+// so a switch has to end the sign-in on the machine, for good.
+func TestSSHSignInEndsWithItsProfile(t *testing.T) {
+	p := newSignInPage(t, true)
+	first, from := p.c.Active(), p.c.Profiles().Generation
+	waiting := p.prepare("claude", "claude.subscription")
+	s := p.begin("codex", "codex.device")
+	p.reaches(s.ID, "page", hasPage)
+	pid, err := strconv.Atoi(strings.Fields(p.read("started"))[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := p.c.Add(context.Background(), "Second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.c.Activate(second.ID, from); err != nil {
+		t.Fatal(err)
+	}
+	// Nobody looks at the first profile meanwhile.
+	eventually(t, "the CLI to end", func() bool { return syscall.Kill(pid, 0) != nil })
+	p.write("approved", "")
+	time.Sleep(200 * time.Millisecond)
+	if p.read("codex.account") != "" {
+		t.Error("a late approval was taken")
+	}
+	ssh, machine := p.app.ssh, s.Machine
+	eventually(t, "the machine to be asked again", func() bool {
+		v, err := ssh.Runtimes(context.Background(), machine)
+		return err == nil && v.Current && v.Found != nil
+	})
+	for _, id := range []string{s.ID, waiting.ID} {
+		if v, err := ssh.SignIn(id); err != nil || v.State != signInCancelled || v.Event != nil {
+			t.Errorf("%s %+v %v", v.State, v.Event, err)
+		}
+	}
+
+	// Requests of the old page that were accepted just before the switch.
+	old := context.WithValue(context.Background(), pinKey{}, &pin{Binding: Binding{Board: first, Generation: from}})
+	if _, err := ssh.PrepareSignIn(old, machine, "codex", "codex.device"); !errors.Is(err, ErrStaleProfile) {
+		t.Errorf("prepared after the switch: %v", err)
+	}
+	if _, err := ssh.ConfirmSignIn(old, waiting.ID, waiting.Nonce); !errors.Is(err, ErrStaleProfile) {
+		t.Errorf("confirmed after the switch: %v", err)
+	}
+
+	// Shown again, the profile can sign in as before.
+	if err := os.Remove(filepath.Join(p.fixture, "approved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.c.Select(first); err != nil {
+		t.Fatal(err)
+	}
+	p.sshPage = newSSHPage(t, p.c, shownToken(t, p.c), openedApp(t, p.c, first))
+	if state, current := p.account("codex"); state != remote.AuthSignedOut || !current {
+		t.Errorf("codex is %q, current %v", state, current)
+	}
+	s = p.begin("codex", "codex.device")
+	p.reaches(s.ID, "page", hasPage)
+	p.write("approved", "")
+	if v := p.reaches(s.ID, "end", ended); v.State != signInDone {
+		t.Errorf("%s %+v %+v", v.State, v.Event, v.Problem)
+	}
+	p.untouched()
 }
 
 // TestAcceptSignIn does not trust what a machine sends.

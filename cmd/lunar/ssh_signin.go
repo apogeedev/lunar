@@ -29,7 +29,9 @@ import (
 //
 // It begins only when the user has confirmed the machine and method. It is bound
 // to the page that asked, by a nonce, to the machine that was shown, and to one
-// connection: if that is lost it is over, here and there. However it ends, the
+// connection: if that is lost it is over, here and there. In the Mac app it also
+// ends when the window shows another profile, as nobody could follow or cancel it
+// then, while the provider's page could still complete it. However it ends, the
 // machine is asked again who is signed in.
 //
 // Links, codes and what the user enters are kept in memory only, while they are
@@ -246,6 +248,9 @@ func (s *sshAccess) PrepareSignIn(ctx context.Context, id board.MachineID, runti
 	if s.closed {
 		return sshSignInStarted{}, ErrClosing
 	}
+	if s.leftBy(ctx) {
+		return sshSignInStarted{}, ErrStaleProfile
+	}
 	s.tidySignIns()
 	for key, old := range s.signIns {
 		if old.State == signInConfirm && old.Machine == id && old.Runtime == runtime {
@@ -331,6 +336,8 @@ func (s *sshAccess) ConfirmSignIn(ctx context.Context, id, nonce string) (sshSig
 		switch {
 		case s.closed:
 			return ErrClosing
+		case s.leftBy(ctx):
+			return ErrStaleProfile
 		case f.State == signInExpired:
 			return ErrSetupExpired
 		case f.State != signInConfirm:
@@ -454,6 +461,33 @@ func (s *sshAccess) endSignIns(match func(*sshSignIn) bool) {
 	s.mu.Unlock()
 	for _, done := range wait {
 		<-done
+	}
+}
+
+// leftBy reports whether the request is of a page that was shown before the last
+// switch, and was accepted just before it. s.mu is held.
+func (s *sshAccess) leftBy(ctx context.Context) bool {
+	p := pinOf(ctx)
+	return p != nil && p.Binding.Generation <= s.left
+}
+
+// LeaveSignIns cancels the sign-ins of the pages up to the activation generation,
+// which are all there are, and refuses later ones of those pages. It does not
+// wait: each tells its machine, and has it checked again, in the background.
+func (s *sshAccess) LeaveSignIns(generation uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.left = max(s.left, generation)
+	for _, f := range s.signIns {
+		switch f.State {
+		case signInConfirm:
+			s.finishSignIn(f, signInCancelled, nil, nil)
+		case signInRunning:
+			f.cancel()
+			// A request under way gets neither the page nor an answer through.
+			f.caller, f.Event = nil, &sshSignInEvent{Kind: string(onboarding.EventBrowser)}
+			f.turn++
+		}
 	}
 }
 

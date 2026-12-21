@@ -145,6 +145,8 @@ type sshAccess struct {
 	readiness map[board.MachineID]*sshReadiness
 	// signIns are those on the machines, by ID (ssh_signin.go).
 	signIns map[string]*sshSignIn
+	// left is the last activation generation whose pages may not sign in any more.
+	left uint64
 }
 
 // openSSHAccess connects to nothing.

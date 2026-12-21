@@ -81,12 +81,13 @@ type handle struct {
 func (h *handle) Path() string { return h.f.path }
 
 func (h *handle) Publish(ev Event) error {
-	if ev.Kind == EventBrowser && ev.URL != "" && !safeLink(ev.URL) {
-		return errors.New("onboarding: unsafe link")
-	}
+	// First, as a page on the loopback itself is often plain http.
 	if port, ok := callback(ev.URL); ok && h.c.opts.Headless {
 		return &StepError{Reason: ReasonCallback, Port: port,
 			Detail: "This sign-in method sends your browser back to the machine it runs on, which your browser cannot reach."}
+	}
+	if ev.Kind == EventBrowser && ev.URL != "" && !safeLink(ev.URL) {
+		return errors.New("onboarding: unsafe link")
 	}
 	h.c.mu.Lock()
 	defer h.c.mu.Unlock()

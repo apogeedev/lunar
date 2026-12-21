@@ -11,7 +11,8 @@
 //	turns           anything that is no part of a sign-in or a check
 //
 // Modes: "denied" (the provider refuses), "expired" (so does it, for the code),
-// "unknown" (a prompt that Lunar does not know), "evil" (a page elsewhere).
+// "unknown" (a prompt that Lunar does not know), "evil" (a page elsewhere),
+// "loopback" (OpenCode: OpenAI's page is itself on the machine's loopback).
 package signinfixture
 
 import (
@@ -197,6 +198,8 @@ func openCodeServer(port string) {
 		appendTo("started", fmt.Sprintf("opencode %d", os.Getpid()))
 		out := map[string]string{"url": OpenCodePage, "method": "code", "instructions": "Paste the code"}
 		switch {
+		case r.PathValue("id") == "openai" && in.Method == 0 && mode == "loopback":
+			out = map[string]string{"url": "http://localhost:1455/authorize?state=mock-state", "method": "auto"}
 		case r.PathValue("id") == "openai" && in.Method == 0:
 			out = map[string]string{"url": "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback", "method": "auto"}
 		case r.PathValue("id") == "openai":
