@@ -769,9 +769,10 @@ const machinePath = (id) => `/machines/${encodeURIComponent(id)}`;
 const setupPath = (id) => `/setups/${encodeURIComponent(id)}`;
 const changePath = (id) => `/changes/${encodeURIComponent(id)}`;
 
-// Machines and directories reached over SSH: the routes of docs/SSH_SETUP_API.md,
-// for createRemoteTargets() of remote-targets.js. Reads and checks take { signal }.
-// Nothing here is repeated, except after a refused session, which had no effect.
+// Machines and directories reached over SSH: the routes of docs/SSH_SETUP_API.md
+// except those for signing in, for createRemoteTargets() of remote-targets.js.
+// Reads and checks take { signal }. Nothing here is repeated, except after a
+// refused session, which had no effect.
 export const liveRemote = {
   aliases: async (options) => (await sshRequest("/aliases", options)).aliases,
   machines: async (options) => (await sshRequest("/machines", options)).machines,

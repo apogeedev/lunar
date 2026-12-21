@@ -7,7 +7,7 @@ None of it touches the DOM, and `make webtest` tests it. The routes are those of
 
 | Module in `cmd/lunar/web` | What it is |
 | --- | --- |
-| `adapter.js`, `liveRemote` | One function per route. Adds the session and the binding, as for every request |
+| `adapter.js`, `liveRemote` | One function per route, except those for signing in, which have none yet. Adds the session and the binding, as for every request |
 | `remote-targets.js`, `createRemoteTargets` | The state of one profile's machines, and the operations on them |
 | `remote-model.js` | Pure functions: views, words for failures, and whether an agent can be launched |
 
