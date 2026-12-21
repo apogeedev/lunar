@@ -90,6 +90,9 @@ type Suggester struct {
 	// advance an injected clock.
 	Wait func(ctx context.Context, d time.Duration) error
 
+	// decode replaces json.Unmarshal; tests use it to make decoding take time.
+	decode func([]byte, any) error
+
 	mu     sync.Mutex
 	gen    uint64
 	cancel context.CancelFunc
@@ -171,7 +174,11 @@ func (s *Suggester) Suggest(ctx context.Context, typed time.Time, a PathArgs) (P
 		return PathSuggestions{}, s.fail(ctx, gen, err)
 	}
 	var out PathSuggestions
-	if err := json.Unmarshal(r.Result, &out); err != nil {
+	decode := s.decode
+	if decode == nil {
+		decode = json.Unmarshal
+	}
+	if err := decode(r.Result, &out); err != nil {
 		return PathSuggestions{}, fmt.Errorf("path.complete result: %w", err)
 	}
 	// Check identity, cancellation and age last, after decoding, immediately

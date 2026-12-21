@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -245,20 +244,25 @@ func TestSuggestDebounceWithDelayedReplyExactCutoff(t *testing.T) {
 // processed after it must not produce names.
 func TestSuggestReplyProcessedAfterCutoff(t *testing.T) {
 	start := time.Unix(1000, 0)
-	n := 0
-	now := func() time.Time {
-		n++
-		if n <= 1 { // before sending
-			return start.Add(199 * time.Millisecond)
-		}
-		return start.Add(200*time.Millisecond + 300*time.Microsecond) // after decoding
-	}
-	pad := strings.Repeat("x", 1<<16)
-	res, _ := json.Marshal(map[string]any{"names": []string{"app"}, "pad": pad})
+	elapsed := 199 * time.Millisecond
+	now := func() time.Time { return start.Add(elapsed) }
+	res, _ := json.Marshal(map[string]any{"names": []string{"app"}})
 	s := &Suggester{Caller: fixedCaller{Reply{Result: res}}, Now: now}
+	// The reply is in budget when received; decoding crosses the cutoff.
+	s.decode = func(b []byte, v any) error {
+		err := json.Unmarshal(b, v)
+		elapsed = 201 * time.Millisecond
+		return err
+	}
 	got, err := s.Suggest(context.Background(), start, PathArgs{Base: "~"})
 	if !errors.Is(err, ErrTooLate) || len(got.Names) != 0 {
 		t.Fatalf("names after cutoff: %v %v", got, err)
+	}
+	// Control: without the slow decode the same reply is accepted.
+	elapsed = 199 * time.Millisecond
+	s2 := &Suggester{Caller: fixedCaller{Reply{Result: res}}, Now: now}
+	if got, err := s2.Suggest(context.Background(), start, PathArgs{Base: "~"}); err != nil || len(got.Names) != 1 {
+		t.Fatalf("in-budget reply: %v %v", got, err)
 	}
 }
 
