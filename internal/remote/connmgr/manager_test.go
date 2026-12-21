@@ -1518,3 +1518,123 @@ func TestObservedTransportLossStartsTheCooldown(t *testing.T) {
 		t.Fatalf("explicit refresh: %v calls=%d", err, l.count(k))
 	}
 }
+
+// lateCtx reports cancellation through Err only, so a caller can have both its
+// request's result and its cancellation ready when it looks.
+type lateCtx struct {
+	context.Context
+	cancelled atomic.Bool
+}
+
+func (c *lateCtx) Err() error {
+	if c.cancelled.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestCancellationAtTheLeaseHandoffGrantsNothingAndIdlesTheLink(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	gate, entered := make(chan struct{}), make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) {
+		close(entered)
+		<-gate
+		return l.ok(k)
+	}
+	l.mu.Unlock()
+	ctx := &lateCtx{Context: context.Background()}
+	type res struct {
+		l   *Lease
+		err error
+	}
+	out := make(chan res, 1)
+	go func() { lease, err := l.m.Acquire(ctx, k); out <- res{lease, err} }()
+	<-entered
+	ctx.cancelled.Store(true)
+	close(gate)
+	r := <-out
+	if r.l != nil || !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("lease %v err %v", r.l, r.err)
+	}
+	l.clock.Advance(3 * time.Minute)
+	if s, _ := l.m.Snapshot(k); s.Connected {
+		t.Fatalf("the link stayed open with nobody using it: %+v", s)
+	}
+}
+
+func TestCancellationAfterTheResultKeepsALiveLinkOpen(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.set(k, live)
+	gate, entered := make(chan struct{}), make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) {
+		close(entered)
+		<-gate
+		return l.ok(k)
+	}
+	l.mu.Unlock()
+	ctx := &lateCtx{Context: context.Background()}
+	out := make(chan error, 1)
+	go func() { _, err := l.m.Acquire(ctx, k); out <- err }()
+	<-entered
+	ctx.cancelled.Store(true)
+	close(gate)
+	if err := <-out; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	l.clock.Advance(3 * time.Minute)
+	if s, _ := l.m.Snapshot(k); !s.Connected {
+		t.Fatalf("live work lost its link: %+v", s)
+	}
+}
+
+func TestAcquireNeverHandsOutAnEndedLinkWhileTheWatcherIsReading(t *testing.T) {
+	var armed atomic.Bool
+	read, release := make(chan struct{}), make(chan struct{})
+	var l *lab
+	l = newLab(t, func(c *Config) {
+		c.Inventory = InventoryFunc(func(k Key) Demand {
+			l.mu.Lock()
+			d := l.demand[k]
+			l.mu.Unlock()
+			if armed.CompareAndSwap(true, false) {
+				close(read)
+				<-release
+			}
+			return d
+		})
+	})
+	k := l.add("i1", "m")
+	lease, err := l.m.Acquire(context.Background(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	armed.Store(true)
+	l.mu.Lock()
+	l.links[0].lose()
+	l.mu.Unlock()
+	<-read // the watcher is inside its inventory read
+	lease, err = l.m.Acquire(context.Background(), k)
+	if lease != nil || !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("lease %v err %v", lease, err)
+	}
+	close(release)
+	settle()
+	s, _ := l.m.Snapshot(k)
+	if s.Connected || s.State != Disconnected || s.Problem == nil || s.Problem.Code != "connection_lost" {
+		t.Fatalf("%+v", s)
+	}
+	if l.count(k) != 1 {
+		t.Fatalf("%d dials", l.count(k))
+	}
+	l.clock.Advance(6 * time.Second)
+	if lease, err := l.m.Acquire(context.Background(), k); err != nil || l.count(k) != 2 {
+		t.Fatalf("after the cooldown: %v calls=%d", err, l.count(k))
+	} else {
+		lease.Release()
+	}
+}

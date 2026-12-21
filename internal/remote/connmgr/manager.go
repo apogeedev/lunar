@@ -517,6 +517,12 @@ func (m *Manager) watch(e *entry, l Link) {
 	if e.link != l {
 		return // closed by the manager
 	}
+	m.lost(e, wants)
+}
+
+// lost records the end of the entry's current link. m.mu is held. Whoever
+// sees the ended transport first, the watcher or a request, records it once.
+func (m *Manager) lost(e *entry, wants bool) {
 	e.link = nil
 	m.stopIdle(e)
 	now := m.clock.Now().UTC()
@@ -528,6 +534,14 @@ func (m *Manager) watch(e *entry, l Link) {
 		m.armRetry(e)
 	}
 	m.changed(e)
+}
+
+// idleIfUnused restores idle closure for a link nobody holds or awaits and
+// nothing live needs. m.mu is held.
+func (m *Manager) idleIfUnused(e *entry) {
+	if e.link != nil && e.leases == 0 && !e.demand && !m.closed && m.entries[e.key] == e {
+		m.armIdle(e)
+	}
 }
 
 func (m *Manager) armRetry(e *entry) {
@@ -684,6 +698,10 @@ func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, erro
 	read := m.cfg.Inventory.Demand(k).Wants()
 	m.mu.Lock()
 	wants := e.settle(read, mark)
+	if l := e.link; l != nil && m.entries[k] == e && !m.closed && closedLink(l) {
+		// The transport ended and the watcher has yet to record it: never hand it out.
+		m.lost(e, wants)
+	}
 	switch {
 	case m.entries[k] != e:
 		m.mu.Unlock()
@@ -746,6 +764,16 @@ func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, erro
 	a.waiters--
 	if a.err != nil {
 		return nil, a.err, false
+	}
+	if err := ctx.Err(); err != nil {
+		// Both the result and the cancellation were ready: the cancellation wins.
+		if a.waiters == 0 {
+			m.idleIfUnused(e)
+		}
+		return nil, err, false
+	}
+	if e.link != nil && e.link == a.link && closedLink(e.link) {
+		m.lost(e, e.demand)
 	}
 	if e.link == nil || e.link != a.link {
 		return nil, ErrClosed, false
