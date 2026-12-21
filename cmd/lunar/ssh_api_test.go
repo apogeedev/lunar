@@ -60,6 +60,14 @@ type sshLab struct {
 	// runtimes answers readiness checks, by destination. Without it the relay is
 	// one that does not serve them.
 	runtimes func(ctx context.Context, destination string, only []string) (remote.Readiness, error)
+	// setup serves the changes to tools. Without it the relay does not.
+	setup func(*labLink, remote.Call) (remote.Reply, error)
+}
+
+func (l *sshLab) setupOf() func(*labLink, remote.Call) (remote.Reply, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.setup
 }
 
 func newSSHLab(t *testing.T) *sshLab {
@@ -157,6 +165,17 @@ func (l *labLink) Call(ctx context.Context, c remote.Call) (remote.Reply, error)
 		}
 		b, err := json.Marshal(found)
 		return remote.Reply{Result: b}, err
+	}
+	if setup := l.lab.setupOf(); setup != nil && (c.Op == remote.OpSetupPlan || c.Op == remote.OpSetupApply || c.Op == remote.OpOperation) {
+		select {
+		case <-l.done:
+			return remote.Reply{}, remote.ErrClosed
+		default:
+		}
+		return setup(l, c)
+	}
+	if c.Op == remote.OpSetupPlan {
+		return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "unknown")
 	}
 	var a remote.PathArgs
 	if c.Op != remote.OpPathInspect || json.Unmarshal(c.Args, &a) != nil {
@@ -389,7 +408,8 @@ func TestSSHNeedsSessionAndBinding(t *testing.T) {
 	p, c := desktopPage(t, l)
 	routes := [][2]string{{"GET", "/api/ssh/aliases"}, {"GET", "/api/ssh/machines"}, {"POST", "/api/ssh/setups"}, {"GET", "/api/ssh/setups/x"},
 		{"POST", "/api/ssh/setups/x/confirm"}, {"POST", "/api/ssh/setups/x/cancel"}, {"POST", "/api/ssh/machines/x/authorize"},
-		{"POST", "/api/ssh/machines/x/refresh"}, {"DELETE", "/api/ssh/machines/x/trust"}, {"DELETE", "/api/ssh/machines/x"}}
+		{"POST", "/api/ssh/machines/x/refresh"}, {"GET", "/api/ssh/machines/x/changes"}, {"POST", "/api/ssh/machines/x/changes"},
+		{"GET", "/api/ssh/changes/x"}, {"POST", "/api/ssh/changes/x/confirm"}, {"POST", "/api/ssh/changes/x/cancel"}, {"DELETE", "/api/ssh/machines/x/trust"}, {"DELETE", "/api/ssh/machines/x"}}
 	for _, r := range routes {
 		if rec := call(p.h, r[0], r[1], p.binding, "{}"); rec.Code != 403 || errorCode(t, rec) != "no_session" {
 			t.Errorf("%v without a session: %d %s", r, rec.Code, rec.Body)

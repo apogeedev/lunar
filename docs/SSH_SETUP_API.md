@@ -18,7 +18,7 @@ Three things are separate, and none implies another:
 | --- | --- | --- |
 | `relay` | Install, start and upgrade Lunar's relay on the machine | `confirm.relay` of a setup |
 | `board` | Agents on the machine may use this profile's whole board. Without it nothing is launched there | `confirm.board` of a setup |
-| Runtime changes | Installing or updating Claude Code, Codex or OpenCode there | Not here: no setup asks for it or grants it |
+| Tool changes | One installation or update of tmux, Claude Code, Codex or OpenCode there | [Each change](#changes-to-tools) by itself. No setup asks for it, and it is never granted for later |
 
 `relay` and `board` are for one profile, one saved machine and one remote
 identity: the user, host, port and `HostKeyAlias` that `ssh -G` gives for the
@@ -193,6 +193,80 @@ stand by themselves, so that a runtime can be `outdated` and signed in.
 A `problem` is one of those below, or `relay_outdated` (`finish_conversations`:
 an older relay that cannot do this still runs conversations), `check_timeout` or
 `check_failed` (both `retry`).
+
+## Changes to tools
+
+Installing or updating `tmux`, `claude`, `codex` or `opencode` on a machine. The
+relay first plans, which changes nothing. It then does what the user confirmed, if
+it would still do the same. Nothing else changes a tool: no setup, check, launch or
+upgrade of the relay does.
+
+| Request | Answer |
+| --- | --- |
+| `POST /api/ssh/machines/{machine}/changes` `{"tool"}` | `201` change. Asks the machine, connecting if needed |
+| `GET /api/ssh/machines/{machine}/changes` | `200 {"changes": [change]}`, those kept. Contacts nothing |
+| `GET /api/ssh/changes/{change}` | `200` change |
+| `POST /api/ssh/changes/{change}/confirm` `{"token"}` | `202` change |
+| `POST /api/ssh/changes/{change}/cancel`, no body | `200` change. Declines a plan; `409 change_in_progress` once confirmed |
+
+```json
+{
+  "id": "…", "state": "confirm", "machine": "m…", "destination": "lab",
+  "canonical": {"user": "dev", "host": "lab.example", "port": 22},
+  "plan": {
+    "tool": "claude", "name": "Claude Code", "action": "install", "automatic": true,
+    "system": {"id": "ubuntu", "name": "Ubuntu 24.04 LTS", "host": "lab", "user": "dev", "supported": true},
+    "method": "installer", "package": "Claude Code", "scope": "user", "source": "https://claude.ai/install.sh",
+    "commands": ["curl -fsSL https://claude.ai/install.sh | bash"], "floor": "2.1.337", "digest": "…"
+  },
+  "confirm": {"token": "…", "expiresAt": "…"}, "result": null, "problem": null
+}
+```
+
+- Before the user confirms, show the machine (`destination`, `canonical`,
+  `plan.system`), `package`, `method`, `scope` and `source`. `commands` do the same
+  in a terminal.
+- `state`: `confirm` → `running` → `done` or `failed`; `cancelled` or `expired`
+  without a confirmation; or at once `manual` (for the user: show `guidance` and
+  `plan.commands`, then check again) or `current` (nothing to do). Poll while
+  `running`, which can take 15 minutes.
+- `plan.action`: `install`, `update` or `none`. An update is offered also when
+  `version` is not below `floor`: whether there is a newer one shows only then.
+  `path` and `version` are of the copy there now, and `target` is the version it
+  will have, if known.
+- `plan.method`: `installer`, `npm`, `pnpm`, `bun`, `brew`, `apt`, `snap`,
+  `version_manager` or `unknown`. `plan.scope`: `user` or `system`.
+- `plan.reason`, when `manual`: `unsupported_system`, `needs_root`, `no_permission`,
+  `missing_program` (named in `missing`), `other_owner`, `path_taken`,
+  `release_too_old` or `in_use`.
+- `result` is set once the plan was carried out: `outcome`, `before` and `after`
+  (versions) and `path`. `done` is `changed` or `current` (it was the newest). The
+  machine has then been checked again, and `/runtimes` is current. The tool may
+  still need a sign-in.
+- `token` works once, for 10 minutes, for this plan. A new plan for the same tool
+  takes the place of one not confirmed. One change of a tool runs at a time.
+- The relay goes on if the connection is lost or Lunar ends. Changes are kept in
+  memory here, for 10 minutes after they end; after a restart check the machine.
+
+A failed change has a `problem`, with nothing done for the first two:
+
+| Code | Remedy | Meaning |
+| --- | --- | --- |
+| `plan_changed` | `plan_again` | The machine is not as it was when it was planned |
+| `change_busy` | `plan_again` | The tool is being changed there, as by another profile |
+| `connection_lost` | `plan_again` or `retry` | The change did not begin |
+| `change_failed`, `change_timeout`, `change_not_found`, `change_outdated` | `fix_machine` | It ran. `guidance` says what to look at |
+| `change_interrupted` | `plan_again` | The relay ended meanwhile |
+| `change_unknown` | `retry` | Its outcome could not be found out. Check the machine |
+
+| Status | Error | Meaning |
+| --- | --- | --- |
+| 400 | `invalid_tool` | Not one of the four |
+| 404 | `change_not_found`, `machine_not_found` | |
+| 409 | `change_in_progress` | |
+| 409 | `confirmation_invalid`, `confirmation_expired` | |
+| 409 | `identity_changed`, `relay_consent_required` | The destination leads elsewhere than when it was planned, or the consent is gone |
+| 502 | `plan_failed` | With a `problem` as for a check of the runtimes |
 
 ## Problems
 

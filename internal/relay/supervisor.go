@@ -67,6 +67,8 @@ type Options struct {
 	// and runtimes are found, before each readiness check and launch. Nil leaves
 	// it as it is.
 	Environment func()
+
+	osRelease string // toolsetup.Options.OSRelease, in tests
 }
 
 // Supervisor is a running relay: it holds the lock and listens on the socket
@@ -89,7 +91,7 @@ type Supervisor struct {
 	handingOver bool
 	// handover wakes Run once the granted controller left, or had its time.
 	handover chan struct{}
-	// commands counts the launches and stops ever admitted, and serving those
+	// commands counts the launches, stops and setups ever admitted, and serving those
 	// being answered. A handover is granted only if neither tells of one since
 	// it began to look for work, and none is admitted once it is granted.
 	commands uint64
@@ -99,7 +101,8 @@ type Supervisor struct {
 	journal   *journal.Journal // nil until it could be opened
 	stopped   bool             // the lock is being released: open it no more
 
-	agents *agents       // nil without adapters
+	agents *agents // nil without adapters
+	setups *setups
 	checks chan struct{} // holds an element for each readiness check at work
 }
 
@@ -133,7 +136,7 @@ func Start(opts Options) (*Supervisor, error) {
 		return nil, err
 	}
 	s := &Supervisor{opts: opts, lock: lock, conns: map[*remote.Conn]struct{}{}, lastActive: time.Now(),
-		handover: make(chan struct{}, 1), checks: make(chan struct{}, maxChecks)}
+		handover: make(chan struct{}, 1), checks: make(chan struct{}, maxChecks), setups: newSetups()}
 	if err := func() error {
 		if err := l.CheckIdentity(true); err != nil {
 			return err
@@ -151,6 +154,8 @@ func Start(opts Options) (*Supervisor, error) {
 			return err
 		} else if err != nil {
 			opts.Logf("%v", err)
+		} else if err := s.settleSetups(context.Background()); err != nil {
+			opts.Logf("settle interrupted changes: %v", err) // tried again before the next
 		}
 		if len(opts.Adapters) > 0 {
 			s.agents = newAgents(l, opts.Adapters, s.Journal, opts.Logf)
@@ -277,7 +282,7 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}) {
 func (s *Supervisor) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
 	sess := &session{s: s, ready: make(chan struct{}), staging: make(chan struct{}, 1), subscribed: map[remote.RunRef]bool{}}
-	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover, remote.CapabilityReadiness}
+	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover, remote.CapabilityReadiness, remote.CapabilitySetup}
 	if s.agents != nil {
 		capabilities = append(capabilities, remote.CapabilityRuns)
 	}
@@ -340,6 +345,8 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 		if s.agents != nil {
 			return s.command(ctx, call)
 		}
+	case remote.OpSetupApply:
+		return s.command(ctx, call)
 	case remote.OpOperation:
 		// Also during a handover: "busy" would not say what became of it.
 		return s.operation(ctx, call)
@@ -374,13 +381,15 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 		return s.pathComplete(ctx, call)
 	case remote.OpReadiness:
 		return c.readiness(ctx, call)
+	case remote.OpSetupPlan:
+		return s.setupPlan(ctx, call)
 	}
 	return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "this relay does not serve that operation")
 }
 
 var errHandingOver = remote.Errorf(remote.CodeBusy, remote.NotApplied, "this relay is making way for another version")
 
-// command serves run.launch and run.stop, unless a handover was granted. Then
+// command serves run.launch, run.stop and setup.apply, unless a handover was granted. Then
 // it begins nothing, and still says what became of a command begun before.
 func (s *Supervisor) command(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	s.mu.Lock()
@@ -391,6 +400,9 @@ func (s *Supervisor) command(ctx context.Context, call remote.Call) (remote.Repl
 	}
 	s.mu.Unlock()
 	if !admitted {
+		if call.Op == remote.OpSetupApply {
+			return s.setupApply(ctx, call, false)
+		}
 		return s.agents.refuse(ctx, call, remote.CodeBusy, errors.New(errHandingOver.Message))
 	}
 	defer func() {
@@ -398,7 +410,10 @@ func (s *Supervisor) command(ctx context.Context, call remote.Call) (remote.Repl
 		s.serving--
 		s.mu.Unlock()
 	}()
-	if call.Op == remote.OpLaunch {
+	switch call.Op {
+	case remote.OpSetupApply:
+		return s.setupApply(ctx, call, true)
+	case remote.OpLaunch:
 		return s.agents.launch(ctx, call)
 	}
 	return s.agents.stopRun(ctx, call)
@@ -501,6 +516,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	defer s.lock.release()
 	defer s.closeJournal()
 	defer s.stopAgents()
+	defer s.setups.stop()
 	tick := min(max(s.opts.Idle/4, 10*time.Millisecond), 15*time.Second)
 	t := time.NewTicker(tick)
 	defer t.Stop()
@@ -552,7 +568,7 @@ func (s *Supervisor) idle() bool {
 }
 
 func (s *Supervisor) liveWork() bool {
-	return s.opts.LiveWork() || s.agents != nil && s.agents.busy()
+	return s.opts.LiveWork() || s.setups.busy() || s.agents != nil && s.agents.busy()
 }
 
 // exitIfStillIdle unlinks the socket, so that new attaches start a successor,

@@ -408,6 +408,35 @@ key that the SSH session has gained since then is in neither. If the server does
 not tell its environment, the runtimes are not asked and are `unknown`. A runtime without
 an adapter in this relay is reported as `unsupported` once all else is right.
 
+## Changes to tools
+
+`setup.apply` installs or updates one tool, after the user confirmed it, on Ubuntu
+20.04, Debian 10 or later, and systems whose `/etc/os-release` says they are like
+them. The methods were checked against the vendors' pages on 21 December 2026:
+
+| Tool | Installed by | Updated by |
+| --- | --- | --- |
+| Claude Code | `https://claude.ai/install.sh` | `claude update`, for a copy of that or of npm |
+| Codex | `https://chatgpt.com/codex/install.sh` | The same, or `codex update` for a copy of npm |
+| OpenCode | `https://opencode.ai/install --version <floor> --no-modify-path` | The same. Without a version it would install OpenCode 2, which Lunar has not been measured with |
+| tmux | `apt-get install tmux`, after `apt-get update` | The same, unless agents run in it |
+
+- The installers are for the user alone and need no privileges. They are downloaded
+  whole with curl, over HTTPS only, before any of it runs. No shell startup file
+  gets a line, as the directories they use are on the relay's PATH; the user's
+  terminal may lack them.
+- tmux needs root, so the relay installs it only if it runs as root itself. It never
+  runs sudo. The programs have no terminal and no input to ask for a password with.
+- What pnpm, Bun, Homebrew, Snap, Volta, mise, asdf or apt own, npm packages in a
+  directory of someone else, and what cannot be told are left to the user, with the
+  command where there is one.
+- One change of a tool runs at a time for all relays of the user, by a lock,
+  `setup-<tool>.lock` in `~/.local/state/lunar-relay`. The lock file names the
+  process group at work, so that an installer that outlived its relay counts.
+- After 15 minutes, or when the relay is stopped, the program is told to end, and
+  killed 10 s later.
+- Afterwards the relay looks for the tool as an agent would find it.
+
 ## Fixture build
 
 `go build -tags fixture ./cmd/lunar-relay` is a disposable relay for integration

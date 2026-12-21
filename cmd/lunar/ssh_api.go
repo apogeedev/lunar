@@ -285,6 +285,9 @@ func sshErrorCode(err error) (int, string) {
 	case errors.Is(err, board.ErrTargetNotFound):
 		return http.StatusNotFound, "target_not_found"
 	}
+	if status, code := changeErrorCode(err); code != "" {
+		return status, code
+	}
 	return runtimeErrorCode(err)
 }
 
@@ -322,9 +325,12 @@ func registerSSH(mux *http.ServeMux, app appSession, ssh *sshAccess) {
 	}
 	answer := func(w http.ResponseWriter, status int, v any, err error) {
 		var in *sshInputError
+		var plan *sshChangeError
 		switch {
 		case errors.As(err, &in):
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": in.code, "reason": in.reason()})
+		case errors.As(err, &plan):
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "plan_failed", "problem": plan.problem})
 		case errors.Is(err, context.Canceled):
 			// The page has gone.
 		case err != nil:
@@ -392,6 +398,41 @@ func registerSSH(mux *http.ServeMux, app appSession, ssh *sshAccess) {
 			return
 		}
 		v, err := ssh.CheckRuntimes(r.Context(), machineOf(r))
+		answer(w, http.StatusOK, v, err)
+	}))
+	mux.HandleFunc("GET /api/ssh/machines/{machine}/changes", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		all, err := ssh.Changes(r.Context(), machineOf(r))
+		answer(w, http.StatusOK, map[string]any{"changes": all}, err)
+	}))
+	mux.HandleFunc("POST /api/ssh/machines/{machine}/changes", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Tool string `json:"tool"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		v, err := ssh.PlanChange(r.Context(), machineOf(r), in.Tool)
+		answer(w, http.StatusCreated, v, err)
+	}))
+	mux.HandleFunc("GET /api/ssh/changes/{change}", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		v, err := ssh.Change(r.PathValue("change"))
+		answer(w, http.StatusOK, v, err)
+	}))
+	mux.HandleFunc("POST /api/ssh/changes/{change}/confirm", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Token string `json:"token"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		v, err := ssh.ConfirmChange(r.Context(), r.PathValue("change"), in.Token)
+		answer(w, http.StatusAccepted, v, err)
+	}))
+	mux.HandleFunc("POST /api/ssh/changes/{change}/cancel", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		if !bare(w, r) {
+			return
+		}
+		v, err := ssh.CancelChange(r.PathValue("change"))
 		answer(w, http.StatusOK, v, err)
 	}))
 	mux.HandleFunc("DELETE /api/ssh/machines/{machine}/trust", app.guarded(func(w http.ResponseWriter, r *http.Request) {

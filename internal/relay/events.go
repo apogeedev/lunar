@@ -74,6 +74,9 @@ func (s *Supervisor) operation(ctx context.Context, call remote.Call) (remote.Re
 	if err != nil {
 		return remote.Reply{}, remote.Errorf(remote.CodeStorage, remote.Unknown, "%v", err)
 	}
+	if err := s.settleSetups(ctx); err != nil {
+		s.opts.Logf("settle interrupted changes: %v", err)
+	}
 	reply, err := j.Operation(ctx, args.Operation)
 	var own *remote.Error
 	switch {

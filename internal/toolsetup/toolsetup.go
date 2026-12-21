@@ -1,0 +1,474 @@
+// Package toolsetup installs and updates what agents need on a relay's Linux
+// machine: tmux, Claude Code, Codex and OpenCode. New plans what it would do for
+// one tool, which changes nothing, and Run does it.
+//
+// Only the methods written down here are ever run, on Ubuntu, Debian and systems
+// that say they are like them:
+//
+//   - a runtime that is missing: the vendor's own installer, for this user alone;
+//   - a runtime that such an installer or npm put there: the same installer, or
+//     the runtime's own updater;
+//   - tmux: apt-get, and only if the relay runs as root.
+//
+// Nothing asks for a password or for more privileges, and nothing owned by
+// another package manager is touched. Those plans say what the user can run in a
+// terminal instead.
+package toolsetup
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/runtimes"
+)
+
+// Tmux is the ID of tmux. The others are those of the runtimes.
+const Tmux = "tmux"
+
+// installer is a vendor's install script, as documented on 21 December 2026.
+type installer struct {
+	url   string
+	shell string
+	args  []string
+	// command is what the vendor documents for a terminal.
+	command string
+	// bin is where it puts the command, under the home directory.
+	bin   string
+	needs []string
+}
+
+var installers = map[string]installer{
+	"claude": {url: "https://claude.ai/install.sh", shell: "bash", bin: ".local/bin/claude",
+		command: "curl -fsSL https://claude.ai/install.sh | bash"},
+	"codex": {url: "https://chatgpt.com/codex/install.sh", shell: "sh", bin: ".local/bin/codex", needs: []string{"tar"},
+		command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh"},
+	// Without a version it installs OpenCode 2, which Lunar has not been measured
+	// with.
+	"opencode": {url: "https://opencode.ai/install", shell: "bash", bin: ".opencode/bin/opencode", needs: []string{"tar"},
+		args:    []string{"--version", openCodeVersion(), "--no-modify-path"},
+		command: "curl -fsSL https://opencode.ai/install | bash -s -- --version " + openCodeVersion()},
+}
+
+func specOf(id string) (runtimes.Spec, bool) {
+	all := runtimes.Registry()
+	i := slices.IndexFunc(all, func(s runtimes.Spec) bool { return s.ID == id })
+	if i < 0 {
+		return runtimes.Spec{}, false
+	}
+	return all[i], true
+}
+
+// openCodeVersion is the one installed: that which the registry was measured with.
+func openCodeVersion() string {
+	s, _ := specOf("opencode")
+	return s.Floor
+}
+
+// Known reports whether tool can be planned for.
+func Known(tool string) bool {
+	_, ok := specOf(tool)
+	return ok || tool == Tmux
+}
+
+// Options say where to look and act.
+type Options struct {
+	// Env is the environment of an agent's pane. Its PATH is the search path.
+	Env  []string
+	Home string
+	UID  int
+	// InUse reports whether agents run in tmux.
+	InUse func() bool
+
+	// OSRelease is the system's description of itself; empty means
+	// /etc/os-release. Only tests set it.
+	OSRelease string
+	// timeout replaces the limit of a probe in tests.
+	timeout time.Duration
+}
+
+func (o Options) env(name string) string {
+	for _, v := range slices.Backward(o.Env) {
+		if v, ok := strings.CutPrefix(v, name+"="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// look finds a program on the search path.
+func (o Options) look(name string) string {
+	for _, dir := range filepath.SplitList(o.env("PATH")) {
+		file := filepath.Join(dir, name)
+		if fi, err := os.Stat(file); filepath.IsAbs(dir) && err == nil && fi.Mode().IsRegular() && syscall.Access(file, 1) == nil {
+			return file
+		}
+	}
+	return ""
+}
+
+func (o Options) probe() runtimes.Options {
+	p := runtimes.Options{Path: o.env("PATH"), Env: o.Env, Timeout: o.timeout, SkipAuth: true}
+	if p.Env == nil {
+		p.Env = []string{}
+	}
+	if p.Path == "" {
+		p.Path = "/nonexistent" // not this process's own
+	}
+	if p.Timeout <= 0 {
+		p.Timeout = 10 * time.Second
+	}
+	return p
+}
+
+// step is a program to run, or a script to download and run.
+type step struct {
+	installer *installer
+	argv      []string
+	// mayFail lets the next step run whatever this one says.
+	mayFail bool
+	env     []string
+}
+
+// Plan is a plan with what carries it out.
+type Plan struct {
+	remote.SetupPlan
+	steps []step
+}
+
+// New plans for a tool that is Known.
+func New(ctx context.Context, tool string, o Options) Plan {
+	p := Plan{SetupPlan: remote.SetupPlan{Tool: tool, System: o.system()}}
+	if tool == Tmux {
+		planTmux(ctx, &p, o)
+	} else {
+		planRuntime(ctx, &p, o)
+	}
+	p.Automatic = p.Action != remote.SetupNone && p.Reason == ""
+	if !p.Automatic {
+		p.steps = nil
+	}
+	p.Digest = ""
+	b, _ := json.Marshal(p.SetupPlan) // strings only
+	sum := sha256.Sum256(b)
+	p.Digest = hex.EncodeToString(sum[:])
+	return p
+}
+
+func (o Options) system() remote.SetupSystem {
+	file := o.OSRelease
+	if file == "" {
+		file = "/etc/os-release"
+	}
+	b, _ := os.ReadFile(file)
+	v := map[string]string{}
+	for line := range strings.Lines(string(b)) {
+		if name, value, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+			v[name] = strings.Trim(value, `"'`)
+		}
+	}
+	s := remote.SetupSystem{ID: text(v["ID"]), Name: text(v["PRETTY_NAME"])}
+	if s.Name == "" {
+		s.Name = s.ID
+	}
+	host, _ := os.Hostname()
+	s.Host, s.User = text(host), strconv.Itoa(o.UID)
+	if u, err := user.LookupId(s.User); err == nil {
+		s.User = text(u.Username)
+	}
+	// The oldest that the runtimes support. A derivative numbers its own way.
+	oldest := map[string]float64{"ubuntu": 20.04, "debian": 10}
+	if least, ok := oldest[s.ID]; ok {
+		n, err := strconv.ParseFloat(v["VERSION_ID"], 64)
+		s.Supported = err != nil || n >= least // Debian testing has no number
+	} else {
+		like := strings.Fields(v["ID_LIKE"])
+		s.Supported = slices.Contains(like, "debian") || slices.Contains(like, "ubuntu")
+	}
+	return s
+}
+
+// text is s if it can be shown as it is.
+func text(s string) string {
+	if len(s) > 128 || strings.ContainsFunc(s, func(r rune) bool { return r < ' ' || r == 0x7f || r == '\uFFFD' }) {
+		return ""
+	}
+	return s
+}
+
+func (o Options) sudo(command string) string {
+	if o.UID == 0 {
+		return command
+	}
+	return "sudo " + command
+}
+
+var (
+	candidate   = regexp.MustCompile(`(?m)^\s*Candidate: (?:\d+:)?((\d{1,4})\.(\d{1,4})[A-Za-z0-9.+~-]{0,64})\s*$`)
+	packageName = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]{0,99}$`)
+)
+
+func planTmux(ctx context.Context, p *Plan, o Options) {
+	found := runtimes.DetectTmux(ctx, o.probe())
+	p.Name, p.Floor, p.Path, p.Version = "tmux", runtimes.TmuxFloor, found.Path, found.Version
+	p.Action = remote.SetupInstall
+	switch found.State {
+	case runtimes.VersionUnavailable:
+	case runtimes.VersionOutdated:
+		p.Action = remote.SetupUpdate
+	default:
+		p.Action = remote.SetupNone
+		return
+	}
+	p.Package, p.Scope, p.Method = "tmux", remote.ScopeSystem, remote.MethodAPT
+	apt := o.look("apt-get")
+	if !p.System.Supported || apt == "" {
+		p.Reason, p.Method = remote.SetupUnsupportedSystem, remote.MethodUnknown
+		return
+	}
+	if p.Path != "" && o.debPackage(ctx, p.Path) != "tmux" {
+		p.Reason, p.Method = remote.SetupOtherOwner, remote.MethodUnknown
+		return
+	}
+	if out, err := o.output(ctx, "apt-cache", "policy", "tmux"); err == nil {
+		// None is known before the first apt-get update.
+		if m := candidate.FindStringSubmatch(out); m != nil {
+			p.Target = m[1]
+			if older(m[2], m[3], runtimes.TmuxFloor) {
+				p.Reason = remote.SetupReleaseTooOld
+				return
+			}
+		}
+	}
+	p.Commands = []string{o.sudo("apt-get update"), o.sudo("apt-get install tmux")}
+	switch {
+	case o.UID != 0:
+		p.Reason = remote.SetupNeedsRoot
+	case p.Action == remote.SetupUpdate && o.InUse != nil && o.InUse():
+		p.Reason = remote.SetupInUse
+	}
+	// The hook of needrestart would restart services that have nothing to do with
+	// this.
+	env := []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_SUSPEND=1", "APT_LISTCHANGES_FRONTEND=none"}
+	p.steps = []step{
+		// Fails if any of the user's own sources does.
+		{argv: []string{apt, "-q", "update"}, mayFail: true, env: env},
+		{argv: []string{apt, "-q", "-y", "--no-remove", "--no-install-recommends", "-o", "DPkg::Lock::Timeout=60", "install", "tmux"}, env: env},
+	}
+}
+
+func older(major, minor, floor string) bool {
+	a, b, _ := strings.Cut(floor, ".")
+	n := func(s string) int { i, _ := strconv.Atoi(s); return i }
+	return n(major) < n(a) || n(major) == n(a) && n(minor) < n(b)
+}
+
+func planRuntime(ctx context.Context, p *Plan, o Options) {
+	spec, _ := specOf(p.Tool)
+	probe := o.probe()
+	probe.Only = []string{p.Tool}
+	row := runtimes.Detect(ctx, probe).Runtimes[0]
+	p.Name, p.Floor, p.Path, p.Version = spec.Name, spec.Floor, row.Install.Path, row.Version.Value
+	in := installers[p.Tool]
+	useInstaller := func() {
+		p.Method, p.Scope, p.Source, p.Package = remote.MethodInstaller, remote.ScopeUser, in.url, spec.Name
+		p.Commands = []string{in.command}
+		p.steps = []step{{installer: &in}}
+		if p.Tool == "opencode" {
+			p.Target = openCodeVersion()
+		}
+		o.need(p, append([]string{"curl", in.shell}, in.needs...)...)
+	}
+	if row.Install.State != runtimes.Installed {
+		p.Action = remote.SetupInstall
+		useInstaller()
+		target := filepath.Join(o.Home, in.bin)
+		switch fi, err := os.Lstat(target); {
+		case p.Reason != "":
+		case !o.canCreate(filepath.Dir(target)):
+			p.Reason, p.Commands = remote.SetupNoPermission, nil
+		case err == nil && fi.Mode()&os.ModeSymlink == 0:
+			p.Reason, p.Commands = remote.SetupPathTaken, nil
+		}
+		return
+	}
+
+	p.Action = remote.SetupUpdate
+	if p.Tool == "opencode" && row.Version.State == runtimes.VersionSupported {
+		p.Action = remote.SetupNone // Lunar installs no later one
+		return
+	}
+	p.Method, p.Scope = o.owner(p.Tool, p.Path), remote.ScopeUser
+	update := step{argv: append([]string{p.Path}, spec.UpdateArgs...)}
+	switch p.Method {
+	case remote.MethodInstaller:
+		if p.Tool == "claude" {
+			p.Package, p.Commands, p.steps = spec.Name, []string{"claude update"}, []step{update}
+			o.need(p)
+			return
+		}
+		useInstaller()
+	case remote.MethodNPM, remote.MethodPNPM, remote.MethodBun, remote.MethodBrew:
+		p.Package = runtimes.Package(p.Tool, runtimes.Channel(p.Method))
+		version := "@latest"
+		if p.Tool == "opencode" {
+			version = "@" + openCodeVersion()
+		}
+		p.Commands = []string{map[string]string{
+			remote.MethodNPM: "npm install -g " + p.Package + version, remote.MethodPNPM: "pnpm add -g " + p.Package + version,
+			remote.MethodBun: "bun add -g " + p.Package + version, remote.MethodBrew: "brew upgrade " + p.Package}[p.Method]}
+		if p.Method != remote.MethodNPM || len(spec.UpdateArgs) == 0 {
+			p.Reason = remote.SetupOtherOwner
+			return
+		}
+		// npm of the same Node, if there are several.
+		dir := filepath.Dir(p.Path)
+		o.Env = append(slices.Clone(o.Env), "PATH="+dir+":"+o.env("PATH"))
+		update.env = []string{"PATH=" + o.env("PATH")}
+		p.steps = []step{update}
+		o.need(p, "npm", "node")
+		if p.Reason == "" && !o.ownsGlobal(p.Path) {
+			p.Reason = remote.SetupNoPermission
+		}
+	default:
+		p.Reason = remote.SetupOtherOwner
+		if p.Method != remote.MethodUnknown {
+			return
+		}
+		if name := o.debPackage(ctx, p.Path); name != "" {
+			p.Method, p.Package, p.Scope = remote.MethodAPT, name, remote.ScopeSystem
+			p.Commands = []string{o.sudo("apt-get update"), o.sudo("apt-get install --only-upgrade " + name)}
+		}
+	}
+}
+
+// need leaves the plan to the user if the system is not supported or lacks one
+// of the programs.
+func (o Options) need(p *Plan, programs ...string) {
+	if !p.System.Supported {
+		p.Reason = remote.SetupUnsupportedSystem
+		return
+	}
+	for _, name := range programs {
+		if o.look(name) != "" {
+			continue
+		}
+		p.Reason, p.Missing = remote.SetupMissingProgram, name
+		if name == "curl" {
+			name = "ca-certificates curl"
+		}
+		if name != "npm" && name != "node" { // which are rarely the system's
+			p.Commands = append([]string{o.sudo("apt-get update"), o.sudo("apt-get install " + name)}, p.Commands...)
+		}
+		return
+	}
+}
+
+// owner tells by its location what installed a runtime.
+func (o Options) owner(id, path string) string {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return remote.MethodUnknown
+	}
+	for _, p := range []string{path, real} {
+		switch {
+		case strings.Contains(p, "/.volta/"), strings.Contains(p, "/mise/"), strings.Contains(p, "/.asdf/"):
+			return remote.MethodManager
+		case strings.HasPrefix(p, "/snap/"), strings.HasPrefix(p, "/var/lib/snapd/"):
+			return remote.MethodSnap
+		}
+	}
+	// The installer replaces only what is where it puts it.
+	if path == filepath.Join(o.Home, installers[id].bin) {
+		native := map[string]bool{
+			"claude":   strings.Contains(real, "/claude/versions/"),
+			"codex":    strings.Contains(real, "/packages/standalone/releases/"),
+			"opencode": filepath.Base(filepath.Dir(filepath.Dir(real))) == ".opencode",
+		}
+		if native[id] {
+			return remote.MethodInstaller
+		}
+	}
+	if ch := runtimes.ResolveChannel(path); ch != "" {
+		return string(ch)
+	}
+	return remote.MethodUnknown
+}
+
+// ownsGlobal reports whether this user may replace the npm package of path.
+func (o Options) ownsGlobal(path string) bool {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	prefix, rest, ok := strings.Cut(real, "/lib/node_modules/")
+	if !ok {
+		return false
+	}
+	// npm renames the package's directory within the one it is in.
+	name, tail, _ := strings.Cut(rest, "/")
+	dirs := []string{prefix + "/bin", prefix + "/lib/node_modules", prefix + "/lib/node_modules/" + name}
+	if strings.HasPrefix(name, "@") {
+		pkg, _, _ := strings.Cut(tail, "/")
+		dirs = append(dirs, dirs[2]+"/"+pkg)
+	}
+	return !slices.ContainsFunc(dirs, func(d string) bool { return syscall.Access(d, 2) != nil })
+}
+
+// canCreate reports whether dir can be written, or be made and then written.
+func (o Options) canCreate(dir string) bool {
+	for {
+		fi, err := os.Stat(dir)
+		if err == nil {
+			return fi.IsDir() && syscall.Access(dir, 2|1) == nil
+		}
+		if !os.IsNotExist(err) || dir == filepath.Dir(dir) {
+			return false
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
+// debPackage is the Debian package that the file at path is of, or "".
+func (o Options) debPackage(ctx context.Context, path string) string {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return ""
+	}
+	out, err := o.output(ctx, "dpkg-query", "-S", real)
+	if err != nil {
+		return ""
+	}
+	name, _, _ := strings.Cut(out, ":")
+	if !packageName.MatchString(name) {
+		return ""
+	}
+	return name
+}
+
+// output runs a program that only reads.
+func (o Options) output(ctx context.Context, name string, args ...string) (string, error) {
+	bin := o.look(name)
+	if bin == "" {
+		return "", exec.ErrNotFound
+	}
+	ctx, cancel := context.WithTimeout(ctx, o.probe().Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env, cmd.Dir = append(slices.Clone(o.Env), "LC_ALL=C"), "/"
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	return string(out[:min(len(out), 16<<10)]), err
+}
