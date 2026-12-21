@@ -5,10 +5,10 @@ package deploy
 // and is never written to once it is there:
 //
 //	~/.local/share/lunar-relay/        0700
+//	  .lock                            names the installer at work, on any build
 //	  <version>-<sha256>/              0700
 //	    lunar-relay                    0500  the relay
 //	    .staging-<random>              a transfer in progress
-//	    .lock                          names the installer at work
 const installRoot = ".local/share/lunar-relay"
 
 const programName = "lunar-relay"
@@ -43,7 +43,8 @@ const checkScript = scriptCommon +
 // otherwise "send gzip" or "send raw", upon which it takes the relay from the
 // rest of stdin and answers "installed", "present" if another installer was
 // first after all, or "fail". Before that it says "wait" each second that
-// another installer of the same build is at work.
+// another installer is at work, on this build or another one. A build that is
+// installed already is used without waiting for anybody.
 //
 // A build appears whole or not at all, and once there it is not replaced: it is
 // staged under a name of its own, verified, tried, and then linked to its name,
@@ -70,7 +71,7 @@ const installScript = scriptCommon +
 	`mk "$b"; mk "$d"; ` +
 	`if [ -d "$f" ]; then fail unsafe "$f"; fi; ` +
 	`if good; then p present; exit 0; fi; ` +
-	`exec 3<&0; l=$d/.lock; t=$d/.staging-$n; ` +
+	`exec 3<&0; l=$b/.lock; t=$d/.staging-$n; ` +
 	// The start time is field 22, and 20 after the name, which may have spaces.
 	`born() { x=; IFS= read -r x 2>/dev/null <"/proc/$1/stat"; x=${x##*")" }; set -- $x; echo "${20:--}"; }; ` +
 	`h=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || uname -n):$(readlink /proc/self/ns/pid 2>/dev/null); ` +
@@ -85,10 +86,12 @@ const installScript = scriptCommon +
 	`e=$( { echo "$me" >"$t.own"; } 2>&1 ) || fail write "$e"; ` +
 	`i=0; until e=$(ln "$t.own" "$l" 2>&1) || own; do ` +
 	`if [ -e "$l" ]; then i=0; else i=$((i+1)); if [ $i -gt 5 ]; then fail write "$e"; fi; continue; fi; ` +
-	`o=$(cat "$l" 2>/dev/null); c=$d/.gone-${o##* }; ` +
+	`o=$(cat "$l" 2>/dev/null); c=$b/.gone-${o##* }; ` +
 	`if gone && mkdir "$c" 2>/dev/null; then ` +
 	`if [ "$(cat "$l" 2>/dev/null)" = "$o" ]; then rm -f "$l"; fi; rmdir "$c"; ` +
-	`else find "$c" -prune -mmin +5 -exec rmdir {} + 2>/dev/null; p wait; sleep 1; fi; done; ` +
+	`else find "$c" -prune -mmin +5 -exec rmdir {} + 2>/dev/null; ` +
+	// The build may be there by now, and the lock with an installer of another.
+	`if good; then bye; p present; exit 0; fi; p wait; sleep 1; fi; done; ` +
 	`rm -f "$t.own"; ` +
 	// It ends by itself, at the latest five seconds after the lock is released,
 	// and is without the connection's descriptors, which would keep that open.

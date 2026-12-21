@@ -613,7 +613,7 @@ func TestStaleLock(t *testing.T) {
 			m := newMachine(t, "x86_64")
 			assets := relays(t, "1.0.0")
 			dir := filepath.Join(m.home, installRoot, "1.0.0-"+sum(assets["amd64"]))
-			lock := filepath.Join(dir, ".lock")
+			lock := filepath.Join(m.home, installRoot, ".lock")
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -669,7 +669,7 @@ func hold(t *testing.T, m *machine, assets payloads, id remote.Identity) held {
 	case <-done:
 		t.Fatalf("did not get to installing: %v", err)
 	}
-	return held{file: filepath.Join(dir, programName), lock: filepath.Join(dir, ".lock"),
+	return held{file: filepath.Join(dir, programName), lock: filepath.Join(m.home, installRoot, ".lock"),
 		release: func() (*Session, error) { release(); return s, err }}
 }
 
@@ -736,6 +736,78 @@ func TestLiveInstallerKeepsLock(t *testing.T) {
 	}
 	if got := m.installed(); len(got) != 1 {
 		t.Fatalf("left behind: %v", got)
+	}
+}
+
+// TestInstallersOfOtherBuildsWait has an installer of one version hold the lock
+// while another profile wants a newer one. That waits, and both get theirs. A
+// profile whose version is installed already does not wait.
+func TestInstallersOfOtherBuildsWait(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t, "x86_64")
+	present := relays(t, "0.9.0")
+	mustConnect(t, m.deployer("0.9.0", present), profileP).Conn.Close()
+	a := hold(t, m, relays(t, "1.0.0"), profileP)
+
+	third := remote.Identity{Installation: "i0003", Machine: "m0001"}
+	if s := mustConnect(t, m.deployer("0.9.0", present), third); s.Installed {
+		t.Fatal("installed again")
+	}
+
+	newer := relays(t, "1.1.0")
+	newerDir := filepath.Join(m.home, installRoot, "1.1.0-"+sum(newer["amd64"]))
+	type result struct {
+		s   *Session
+		err error
+	}
+	stages, got := make(chan Stage, 8), make(chan result, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		s, err := m.deployer("1.1.0", newer).Connect(ctx, target(profileQ), granted(profileQ), func(st Stage) { stages <- st })
+		got <- result{s, err}
+	}()
+	for st := StageProbing; st != StageWaiting; {
+		select {
+		case st = <-stages:
+			if st == StageInstalling {
+				t.Fatal("installed beside the installer of another version")
+			}
+		case r := <-got:
+			t.Fatalf("did not wait: %+v, %v", r.s, r.err)
+		}
+	}
+	// Long enough for it to have looked at the lock again.
+	select {
+	case st := <-stages:
+		t.Fatalf("went on to %q while the lock was held", st)
+	case r := <-got:
+		t.Fatalf("did not wait: %+v, %v", r.s, r.err)
+	case <-time.After(2500 * time.Millisecond):
+	}
+	if _, err := os.Stat(filepath.Join(newerDir, programName)); !os.IsNotExist(err) {
+		t.Fatalf("published while the lock was held: %v", err)
+	}
+
+	first, err := a.release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := <-got
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	defer r.s.Conn.Close()
+	if !first.Installed || !r.s.Installed || r.s.Status.Software != "lunar-relay/1.1.0" {
+		t.Fatalf("not both installed: %+v, %+v", first, r.s)
+	}
+	for _, s := range []*Session{first, r.s} {
+		if _, err := s.Conn.Call(t.Context(), remote.Call{Op: remote.OpStatus}); err != nil {
+			t.Fatalf("not ready: %v", err)
+		}
+	}
+	if got := m.installed(); len(got) != 3 {
+		t.Fatalf("want the three relays and nothing else: %v", got)
 	}
 }
 

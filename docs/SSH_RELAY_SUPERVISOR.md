@@ -141,9 +141,10 @@ session, err := d.Connect(ctx, target, grant, progress)
   relay is there whole or not at all, a failure needs no cleaning up, and a file
   that a process runs is never written to.
   Old versions stay.
-- **Simultaneous installs.** A lock in the build's directory lets one installer
-  send the relay while others wait and then use it, whichever profile or Lunar
-  they are of. A lock is taken over only when its installer is gone. On the same
+- **Simultaneous installs.** A lock in `~/.local/share/lunar-relay` lets one installer
+  at a time send and publish a relay, whichever version, profile or Lunar it is
+  of. Others wait, and then use that relay or send their own. A version that is
+  installed already is used without waiting. A lock is taken over only when its installer is gone. On the same
   machine that is told from the process, however old the lock is. From elsewhere,
   as with a shared home directory or after a reboot, it is told from the lock,
   which a working installer touches every few seconds: after five minutes without

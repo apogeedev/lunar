@@ -117,7 +117,8 @@ type Stage string
 
 const (
 	StageProbing Stage = "probing"
-	// StageWaiting means another Lunar is installing the same relay.
+	// StageWaiting means another installer is at work on the machine, on
+	// this relay or another version.
 	StageWaiting    Stage = "waiting"
 	StageInstalling Stage = "installing"
 	StageStarting   Stage = "starting"
