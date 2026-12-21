@@ -30,7 +30,7 @@ func (l *lab) note(run runs.Run, operation, body string, queued bool) error {
 	return l.noteOn(here, run, run.CardID, operation, body, queued)
 }
 
-func (l *lab) noteOn(id remote.Identity, run runs.Run, card, operation, body string, queued bool) error {
+func (l *lab) noteOn(from runs.Source, run runs.Run, card, operation, body string, queued bool) error {
 	l.t.Helper()
 	in := remote.BoardNote{Card: card, Body: []byte(body)}
 	if queued {
@@ -39,7 +39,7 @@ func (l *lab) noteOn(id remote.Identity, run runs.Run, card, operation, body str
 	}
 	raw, _ := json.Marshal(in)
 	ref := run.Remote.Ref(run.ID)
-	r, err := l.serve(id, remote.Call{Op: remote.OpBoardNote, Operation: operation, Run: &ref, Args: raw})
+	r, err := l.serve(from, remote.Call{Op: remote.OpBoardNote, Operation: operation, Run: &ref, Args: raw})
 	if err == nil && r.Exit != 0 {
 		return errors.New(string(r.Stderr))
 	}
@@ -343,9 +343,55 @@ func TestARefusedNoteStaysRefusedAndIsShown(t *testing.T) {
 	}
 
 	// Another relay cannot write to the run's transcript either.
-	other := remote.Identity{Installation: here.Installation, Machine: "m2"}
+	other := runs.Source{Relay: remote.Identity{Installation: here.Relay.Installation, Machine: "m2"}, Identity: here.Identity}
 	l.refused(l.noteOn(other, run, run.CardID, "n7", "from elsewhere", true), remote.CodeNotAuthorized, remote.NotApplied)
 	if got := l.notices(run); len(got) != 3 {
 		t.Fatalf("notices %q", got)
 	}
+}
+
+// The machine that a destination has come to lead to goes by the same IDs. It
+// neither reads the card of a run of the one before, nor learns, settles or refuses
+// that run's notes, which wait for the machine that has them.
+func TestAnotherMachineHasNothingOfTheRunsNotes(t *testing.T) {
+	l := newLab(t, nil)
+	run := l.card("c")
+	if err := l.note(run, "n1", "added", true); err != nil {
+		t.Fatal(err)
+	}
+	l.begin(run, "n2", "begun")
+	l.write(run, "begun")
+	for name, from := range map[string]runs.Source{
+		"another account": {Relay: here.Relay, Identity: "r2"},
+		"not verified":    {Relay: here.Relay},
+	} {
+		ref := run.Remote.Ref(run.ID)
+		_, err := l.serve(from, remote.Call{Op: remote.OpBoardContext, Run: &ref})
+		l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
+		for op, body := range map[string]string{"n1": "added", "n2": "begun", "n3": "waiting"} {
+			if err := l.noteOn(from, run, run.CardID, op, body, true); err == nil {
+				t.Fatalf("%s: %s was accepted", name, op)
+			} else {
+				l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
+			}
+		}
+		if begun, err := l.runs.BegunRemoteNotes(t.Context(), run.ID); err != nil || len(begun) != 1 {
+			t.Fatalf("%s: begun notes %+v, %v", name, begun, err)
+		}
+		if _, err := l.runs.RemoteNote(t.Context(), run.ID, "n3"); !errors.Is(err, runs.ErrNotFound) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if got := l.notices(run); len(got) != 0 {
+		t.Fatalf("notices %q", got)
+	}
+	for op, body := range map[string]string{"n1": "added", "n2": "begun"} {
+		if err := l.note(run, op, body, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.note(run, "n3", "waiting", true); err != nil {
+		t.Fatal(err)
+	}
+	l.wantNotes(run, "added", "begun", "waiting")
 }

@@ -23,16 +23,16 @@ const maxNoticeNote = 256 << 10
 
 // context serves remote.OpBoardContext: the run's own card and what "bdd prime"
 // says, which lists no card.
-func (h *Host) context(ctx context.Context, id remote.Identity, call remote.Call) (remote.Reply, error) {
+func (h *Host) context(ctx context.Context, from runs.Source, call remote.Call) (remote.Reply, error) {
 	if call.Run == nil {
 		return remote.Reply{}, refuse(remote.CodeInvalidArgs, "a run is needed")
 	}
-	ctx, leave, err := h.enter(ctx, id)
+	ctx, leave, err := h.enter(ctx, from)
 	if err != nil {
 		return remote.Reply{}, err
 	}
 	defer leave()
-	run, err := h.authorize(ctx, id, *call.Run)
+	run, err := h.authorize(ctx, from, *call.Run)
 	if err != nil {
 		return remote.Reply{}, err
 	}
@@ -59,7 +59,7 @@ func (h *Host) context(ctx context.Context, id remote.Identity, call remote.Call
 
 // note serves remote.OpBoardNote. h.turn is held throughout, so that no other
 // command of a run comes between what is read of the board and what is written.
-func (h *Host) note(ctx context.Context, id remote.Identity, call remote.Call) (remote.Reply, error) {
+func (h *Host) note(ctx context.Context, from runs.Source, call remote.Call) (remote.Reply, error) {
 	var in remote.BoardNote
 	switch {
 	case call.Run == nil || remote.ValidID(call.Operation) != nil:
@@ -70,14 +70,14 @@ func (h *Host) note(ctx context.Context, id remote.Identity, call remote.Call) (
 	if err := in.Validate(); err != nil {
 		return remote.Reply{}, refuse(remote.CodeInvalidArgs, "%v", err)
 	}
-	ctx, leave, err := h.enter(ctx, id)
+	ctx, leave, err := h.enter(ctx, from)
 	if err != nil {
 		return remote.Reply{}, err
 	}
 	defer leave()
 	// Not refused in the transcript: that of another relay's run is not to be
 	// written to.
-	run, err := h.find(ctx, id, *call.Run)
+	run, err := h.find(ctx, from, *call.Run)
 	if err != nil {
 		return remote.Reply{}, err
 	}
@@ -100,7 +100,7 @@ func (h *Host) note(ctx context.Context, id remote.Identity, call remote.Call) (
 		return remote.Reply{}, refuse(was.Code, "%s", was.Reason)
 	}
 
-	if err := h.allow(ctx, id, run); err != nil {
+	if err := h.allow(ctx, from, run); err != nil {
 		return remote.Reply{}, n.refuse(ctx, err)
 	}
 	if in.Card != run.CardID {

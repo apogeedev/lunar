@@ -199,7 +199,7 @@ func isEnded(st remote.RunStatus) bool { return st.State == remote.RunEnded && s
 func (m *machine) reserve(card string) runs.Run {
 	m.t.Helper()
 	run, err := m.local.ReserveRemote(context.Background(), runs.Spec{CardID: card, Runtime: "fixture", Mode: "auto"},
-		runs.RemoteTarget{Installation: m.id.Installation, Machine: m.id.Machine, Target: "t1", Label: "lab", Cwd: m.work, Trust: m.trusted}, "k", nil)
+		runs.RemoteTarget{Installation: m.id.Installation, Machine: m.id.Machine, Identity: "lab", Target: "t1", Label: "lab", Cwd: m.work, Trust: m.trusted}, "k", nil)
 	if err != nil {
 		m.t.Fatal(err)
 	}
@@ -227,7 +227,7 @@ func (l *link) stop(run runs.Run, operation string) (remote.Reply, error) {
 // sync stores the run's events locally from now on, until the connection ends.
 func (l *link) sync(run runs.Run) {
 	l.m.t.Helper()
-	c := runsync.New(l.Conn, l.m.local)
+	c := runsync.New(l.Conn, "lab", l.m.local)
 	done := make(chan struct{})
 	go func() { defer close(done); c.Run(context.Background()) }()
 	// The store must outlive the syncing.

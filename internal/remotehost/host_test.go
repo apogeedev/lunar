@@ -29,12 +29,22 @@ type scripted struct {
 	answer func(call remote.Call) (any, error)
 	calls  []string
 	conn   *remote.Conn // the relay's end
+	old    bool         // it gives agents no board
+}
+
+func (r *scripted) capabilities() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.old {
+		return nil
+	}
+	return []string{remote.CapabilityBoard}
 }
 
 func (r *scripted) connect(ctx context.Context, t deploy.Target, _ deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
 	here, there := net.Pipe()
 	go func() {
-		conn, err := remote.Accept(context.Background(), there, remote.Config{Identity: t.Identity, Instance: "relay1",
+		conn, err := remote.Accept(context.Background(), there, remote.Config{Identity: t.Identity, Instance: "relay1", Capabilities: r.capabilities(),
 			Handler: remote.HandlerFunc(func(_ context.Context, call remote.Call) (remote.Reply, error) {
 				r.mu.Lock()
 				defer r.mu.Unlock()
@@ -312,6 +322,84 @@ func TestAnotherMachineIsNotAsked(t *testing.T) {
 	}
 }
 
+// Events that the machine which the destination has come to lead to sends for a run
+// of the one before are neither stored nor acknowledged: the run's own relay goes
+// on from where it was, with nothing of the other's in between.
+func TestAnotherMachineCannotAddEvents(t *testing.T) {
+	var mu sync.Mutex
+	var after []string // cursors asked for
+	f := start(t, func(f *fixture, call remote.Call) (any, error) {
+		switch call.Op {
+		case remote.OpStatus:
+			return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{f.status(remote.RunReady)}}, nil
+		case remote.OpSubscribe:
+			var args remote.SubscribeArgs
+			if err := json.Unmarshal(call.Args, &args); err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			after = append(after, args.After)
+			mu.Unlock()
+			return struct{}{}, nil
+		}
+		return nil, errors.New("unexpected " + call.Op)
+	})
+	asked := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(after)
+	}
+	relay := func() *remote.Conn {
+		f.r.mu.Lock()
+		defer f.r.mu.Unlock()
+		return f.r.conn
+	}
+	send := func(conn *remote.Conn, seq uint64, text string) {
+		t.Helper()
+		if err := conn.SendEvents(t.Context(), remote.Batch{Run: f.run.Remote.Ref(f.run.ID), Cursor: fmt.Sprint(text, seq),
+			Events: []remote.Event{{Seq: seq, SourceKey: fmt.Sprint(text, seq), Kind: "notice", Payload: json.RawMessage(`{"text":"` + text + `"}`)}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.until("a subscription", func(runs.Run) bool { return len(asked()) == 1 })
+	send(relay(), 1, "own")
+	f.until("the first event", func(run runs.Run) bool { return run.Remote.SyncedSeq == 1 })
+
+	own := relay()
+	f.access.leads.Store(secondLab)
+	f.until("a displaced run", func(run runs.Run) bool { return run.Disconnected && relay() != own })
+	other := relay()
+	send(other, 2, "other") // continues the stored events, under the same IDs
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if ack, err := other.NextAck(ctx); err == nil || ctx.Err() != nil {
+		t.Fatalf("the other machine got %+v, %v; want a closed connection", ack, err)
+	}
+	run := f.until("the refusal", func(runs.Run) bool {
+		return slices.ContainsFunc(f.errs, func(e string) bool { return strings.Contains(e, remote.ErrWrongProfile.Error()) })
+	})
+	if run.State != runs.Ready || run.Remote.SyncedSeq != 1 || run.Remote.Cursor != "own1" {
+		t.Fatalf("run %+v at %q/%d", run, run.Remote.Cursor, run.Remote.SyncedSeq)
+	}
+
+	f.access.leads.Store(firstLab)
+	f.until("a new subscription", func(runs.Run) bool { return len(asked()) == 2 })
+	if got := asked(); got[1] != "own1" {
+		t.Fatalf("resumed after %q", got[1])
+	}
+	send(relay(), 2, "own")
+	f.until("the second event", func(run runs.Run) bool { return run.Remote.SyncedSeq == 2 && run.Remote.Cursor == "own2" })
+	events, err := f.m.Events(t.Context(), f.run.ID, runs.Page{})
+	if err != nil || len(events) != 3 { // with the notice of the change
+		t.Fatalf("record %+v, %v", events, err)
+	}
+	for _, ev := range events {
+		if strings.Contains(string(ev.Payload), `"other"`) {
+			t.Fatalf("the other machine's event was stored: %s", ev.Payload)
+		}
+	}
+}
+
 // A consent given for another machine meanwhile, which this connection does not
 // follow yet, stops the sending and leaves the run to be found out.
 func TestLaunchIsNotSentUnderAnotherConsent(t *testing.T) {
@@ -324,6 +412,32 @@ func TestLaunchIsNotSentUnderAnotherConsent(t *testing.T) {
 	f.access.refuse = func() error { f.access.leads.Store(secondLab); return nil }
 	run := f.until("a displaced run", func(run runs.Run) bool { return run.Disconnected })
 	if run.State != runs.Reserved || f.r.count(remote.OpLaunch) != 0 || f.r.count(remote.OpOperation) == 0 {
+		t.Fatalf("run %+v, calls %q", run, f.r.calls)
+	}
+}
+
+// A relay that gives agents no board is not used for one: its agent would be told of
+// a command that it does not have. Nothing is reserved for it, and what another
+// relay had confirmed ends as never sent.
+func TestRelayWithoutTheBoard(t *testing.T) {
+	f := start(t, func(f *fixture, call remote.Call) (any, error) {
+		if call.Op == remote.OpStatus {
+			return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{}}, nil
+		}
+		return nil, neverArrived
+	})
+	f.r.mu.Lock()
+	f.r.old = true
+	f.r.mu.Unlock()
+	where, err := f.h.Prepare(t.Context(), "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.h.Directory(t.Context(), where); !errors.Is(err, launch.ErrRemoteRelay) {
+		t.Fatal(err)
+	}
+	run := f.until("the end", func(run runs.Run) bool { return !run.Live() })
+	if run.EndReason != runs.SpawnFailed || f.r.count(remote.OpLaunch) != 0 || f.r.count(remote.OpOperation) == 0 {
 		t.Fatalf("run %+v, calls %q", run, f.r.calls)
 	}
 }

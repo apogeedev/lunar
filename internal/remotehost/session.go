@@ -81,7 +81,7 @@ func (h *Host) serve(machine string) {
 // run goes on until no run is live, or the connection or ctx ends.
 func (s *session) run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
-	client := runsync.New(s.conn, s.h.cfg.Runs)
+	client := runsync.New(s.conn, s.lease.Remote().ID(), s.h.cfg.Runs)
 	ended := make(chan error, 1)
 	go func() { ended <- client.Run(ctx) }()
 	running := true
@@ -374,6 +374,10 @@ func (s *session) send(ctx context.Context, id remote.LaunchIdentity) (remote.Re
 	case l.Identity != run.Remote.Identity:
 		// Agreed to in another process: this connection is about to be replaced.
 		return remote.Reply{}, launch.ErrRemoteChanged
+	case !s.conn.Peer().Has(remote.CapabilityBoard):
+		// Another relay than the one that confirmed the directory. The agent would
+		// be told of a bdd command that it does not have.
+		return remote.Reply{}, &notSent{launch.ErrRemoteRelay}
 	}
 	return s.h.call(ctx, s.conn, remote.Call{Op: remote.OpLaunch, Operation: id.Operation, Run: &id.RunRef, Args: json.RawMessage(in.Wire)})
 }

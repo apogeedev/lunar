@@ -196,8 +196,9 @@ type Deployer struct {
 	// Config is used for each connection, with the Identity of the target.
 	Config remote.Config
 	// Serve, if set, gives what answers the calls of a target's relay, in place
-	// of Config.Handler. It is how a call is known to come from that relay.
-	Serve func(Target) remote.Handler
+	// of Config.Handler. It is how a call is known to come from that relay, on the
+	// machine and account that the connection was verified to lead to.
+	Serve func(Target, Remote) remote.Handler
 	// Timeout bounds Connect; zero means DefaultTimeout.
 	Timeout time.Duration
 	// Now is the clock, for tests; nil means time.Now.
@@ -403,7 +404,7 @@ func (d *Deployer) Connect(ctx context.Context, t Target, g Grant, progress func
 	progress(StageStarting)
 	s := &Session{Platform: platform, Version: d.Version, SHA256: b.artifact.SHA256, Installed: installed}
 	argv := attachCommand(platform.Home, b, t)
-	if err := d.attach(ctx, t, argv, s); err != nil {
+	if err := d.attach(ctx, t, g.Remote, argv, s); err != nil {
 		return nil, err
 	}
 	if d.differs(s.Status, b) && !newer(s.Status.Software, d.Version) {
@@ -411,7 +412,7 @@ func (d *Deployer) Connect(ctx context.Context, t Target, g Grant, progress func
 		if handOver(ctx, s.Conn) {
 			// The old supervisor exits once this connection has ended.
 			s.Conn.Close()
-			if err := d.attach(ctx, t, argv, s); err != nil {
+			if err := d.attach(ctx, t, g.Remote, argv, s); err != nil {
 				return nil, err
 			}
 			s.UpgradePending = d.differs(s.Status, b)
@@ -492,8 +493,8 @@ func handOver(ctx context.Context, c *remote.Conn) bool {
 }
 
 // attach connects to the supervisor through the installed relay, which starts
-// one if none runs, and fills in s.
-func (d *Deployer) attach(ctx context.Context, t Target, argv []string, s *Session) error {
+// one if none runs, and fills in s. r is the machine that was found there.
+func (d *Deployer) attach(ctx context.Context, t Target, r Remote, argv []string, s *Session) error {
 	ctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
 	stream, err := d.SSH.Open(ctx, t.Destination, argv)
@@ -503,7 +504,7 @@ func (d *Deployer) attach(ctx context.Context, t Target, argv []string, s *Sessi
 	cfg := d.Config
 	cfg.Identity = t.Identity
 	if d.Serve != nil {
-		cfg.Handler = d.Serve(t)
+		cfg.Handler = d.Serve(t, r)
 	}
 	conn, err := remote.Dial(ctx, &attached{Stream: stream}, cfg)
 	if err != nil {

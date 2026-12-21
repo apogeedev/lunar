@@ -52,7 +52,7 @@ func (m *machine) desk() *desk {
 	d := &desk{machine: m, root: tempHome(m.t), shells: map[string]*os.File{}}
 	initBoard(m.t, d.root, "lab")
 	d.setTrust(true)
-	d.host = boardhost.New(boardhost.Config{Workspace: d.root, Run: m.local.Run, Notes: m.local, Authorize: func(context.Context, string) (string, error) {
+	d.host = boardhost.New(boardhost.Config{Workspace: d.root, Run: m.local.Run, Notes: m.local, Authorize: func(context.Context, runs.Source) (string, error) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		if d.trust == "" {
@@ -82,7 +82,7 @@ func (d *desk) attach() *link {
 	at := attach1(d.t, d.home, d.id, "", longIdle, d.env...)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	own := d.host.Handler(d.id)
+	own := d.host.Handler(runs.Source{Relay: d.id, Identity: "lab"})
 	c, err := remote.Dial(ctx, at, remote.Config{Identity: d.id, Limits: runsync.Limits, Capabilities: []string{remote.CapabilityBoard, remote.CapabilityBoardSync},
 		Handler: remote.HandlerFunc(func(ctx context.Context, call remote.Call) (remote.Reply, error) {
 			d.mu.Lock()

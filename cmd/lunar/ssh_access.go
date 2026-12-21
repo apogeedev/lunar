@@ -203,7 +203,9 @@ func openSSHAccess(ctx context.Context, root, hint string, store *board.Store, a
 				Capabilities: []string{remote.CapabilityBoard, remote.CapabilityBoardSync}}}}
 	s.signIns = map[string]*sshSignIn{}
 	s.host = boardhost.New(boardhost.Config{Workspace: root, Run: agents.Run, Notes: agents, Authorize: s.boardAccess, Enter: enter})
-	s.deploy.Serve = func(t deploy.Target) remote.Handler { return s.host.Handler(t.Identity) }
+	s.deploy.Serve = func(t deploy.Target, r deploy.Remote) remote.Handler {
+		return s.host.Handler(runs.Source{Relay: t.Identity, Identity: r.ID()})
+	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	inner := opts.Connector(s.deploy)
 	s.manager = connmgr.New(connmgr.Config{
@@ -328,15 +330,23 @@ func (s *sshAccess) launchable(id board.MachineID, destination string) (identity
 	return r.Relay.Remote.ID(), r.Board.ID, nil
 }
 
-// boardAccess returns the trust under which agents on a machine may use the board
-// now, or why they may not: what a launch there needs, without its directory.
-func (s *sshAccess) boardAccess(ctx context.Context, machine string) (trust string, err error) {
-	m, err := s.machine(ctx, board.MachineID(machine))
+// boardAccess returns the trust under which agents of a relay may use the board
+// now, or why they may not: what a launch there needs, without its directory. The
+// trust must be in the machine and account that the relay's connection leads to.
+func (s *sshAccess) boardAccess(ctx context.Context, from runs.Source) (trust string, err error) {
+	m, err := s.machine(ctx, board.MachineID(from.Relay.Machine))
 	if err != nil {
 		return "", err
 	}
-	_, trust, err = s.launchable(m.ID, m.Destination)
-	return trust, err
+	identity, trust, err := s.launchable(m.ID, m.Destination)
+	if err != nil {
+		return "", err
+	}
+	if identity != from.Identity {
+		// Agreed to in another process: this connection is about to be replaced.
+		return "", ErrIdentityChanged
+	}
+	return trust, nil
 }
 
 // Lease gives a connection to a machine that the user has authorized.

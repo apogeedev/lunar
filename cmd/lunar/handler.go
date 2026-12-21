@@ -309,6 +309,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusServiceUnavailable, "remote_unreachable"
 	case errors.Is(err, launch.ErrRemoteChanged):
 		status, code = http.StatusConflict, "remote_machine_changed"
+	case errors.Is(err, launch.ErrRemoteRelay):
+		status, code = http.StatusConflict, "remote_relay_unsupported"
 	case errors.Is(err, launch.ErrRemoteDirectory):
 		status, code = http.StatusUnprocessableEntity, "remote_directory_unavailable"
 	case errors.Is(err, launch.ErrUnsupportedInput):

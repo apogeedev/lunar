@@ -407,7 +407,8 @@ func TestSSHChangeNeedsANewerRelay(t *testing.T) {
 // machine ends both.
 func TestSSHChangeBesideBoardAccess(t *testing.T) {
 	_, relay, p, id := changePage(t)
-	access := func() error { _, err := p.app.ssh.boardAccess(t.Context(), string(id)); return err }
+	from := sourceOf(t, p.app, id)
+	access := func() error { _, err := p.app.ssh.boardAccess(t.Context(), from); return err }
 	trust := func() {
 		var v sshSetupView
 		p.do("POST", "/api/ssh/machines/"+string(id)+"/authorize", "", http.StatusCreated, &v)

@@ -26,13 +26,16 @@ import (
 	"github.com/apogeedev/lunar/internal/remote/connmgr"
 	"github.com/apogeedev/lunar/internal/remote/deploy"
 	"github.com/apogeedev/lunar/internal/runs"
-	"github.com/apogeedev/lunar/internal/runsync"
 	"github.com/apogeedev/lunar/internal/tmuxtest"
 )
 
-// The test binary is also the scripted agent of the relay below.
+// The test binary is also the scripted agent of the relay below, and the bdd
+// command that the relay gives it.
 func TestMain(m *testing.M) {
 	relayfixture.RunIfAgent()
+	if len(os.Args) > 2 && os.Args[1] == "bdd" {
+		os.Exit(relay.Bdd(os.Args[2], os.Args[3:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	os.Exit(m.Run())
 }
 
@@ -200,7 +203,7 @@ func (l *lab) setLaunchHook(fn func(w *wire, frame []byte)) {
 	l.onLaunch = fn
 }
 
-func (l *lab) connect(ctx context.Context, t deploy.Target, g deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
+func (l *lab) connect(ctx context.Context, d *deploy.Deployer, t deploy.Target, g deploy.Grant) (connmgr.Link, error) {
 	l.mu.Lock()
 	l.dials++
 	down := l.down
@@ -222,10 +225,12 @@ func (l *lab) connect(ctx context.Context, t deploy.Target, g deploy.Grant, _ fu
 		return nil, err
 	}
 	w := &wire{Conn: c, l: l}
+	cfg := d.Config
+	cfg.Identity, cfg.Handler = t.Identity, d.Serve(t, g.Remote)
 	l.mu.Lock()
 	l.wires[w] = true
 	l.mu.Unlock()
-	conn, err := remote.Dial(ctx, w, remote.Config{Identity: t.Identity, Limits: runsync.Limits})
+	conn, err := remote.Dial(ctx, w, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +283,7 @@ func (l *lab) options() applicationOptions {
 			if route != g.Remote.Route || g.Remote.Digest == "" {
 				return connmgr.Deploy(d).Connect(ctx, t, g, p) // refuses
 			}
-			return l.connect(ctx, t, g, p)
+			return l.connect(ctx, d, t, g)
 		})
 	}
 	return opts
@@ -841,6 +846,79 @@ func TestRemoteLaunchNeedsConsent(t *testing.T) {
 		p.confirm(p.until(v.ID, setupConfirm), `"board":true`)
 		c.launch("k2", "hello") // the card was free
 	})
+}
+
+// The agent of a launched run is told of its bdd command, which works on the board
+// here for as long as the user trusts its machine.
+func TestRemoteAgentUsesTheBoard(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	jobs := filepath.Join(l.home, "jobs")
+	if err := os.Mkdir(jobs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Runs each job that appears, as the agent would its commands.
+	script := filepath.Join(l.home, "shell")
+	if err := os.WriteFile(script, []byte(`cd '`+jobs+`' || exit
+while [ -d . ] && [ ! -e quit ]; do
+	for job in *.sh; do
+		[ -e "$job" ] || continue
+		/bin/sh "./$job" >"$job.tmp" 2>&1
+		echo "exit $?" >>"$job.tmp"
+		mv "$job" "$job.ran" && mv "$job.tmp" "$job.out"
+	done
+	sleep 0.05
+done
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.WriteFile(filepath.Join(jobs, "quit"), nil, 0o600) })
+	bdd := func(name, command string) string {
+		t.Helper()
+		path := filepath.Join(jobs, name+".sh")
+		if err := errors.Join(os.WriteFile(path+".new", []byte(command), 0o600), os.Rename(path+".new", path)); err != nil {
+			t.Fatal(err)
+		}
+		var out []byte
+		c.wait("the agent's command "+name, func() (ok bool) {
+			var err error
+			out, err = os.ReadFile(path + ".out")
+			return err == nil
+		})
+		return string(out)
+	}
+
+	prompt := "hello fixture:sh=" + script
+	run := c.launch("k1", prompt)
+	in, err := c.Runs.Input(t.Context(), run.ID, runs.Kickoff)
+	var args remote.LaunchArgs
+	if err == nil {
+		err = json.Unmarshal([]byte(in.Wire), &args)
+	}
+	card, cardErr := c.Board.Card(t.Context(), c.card)
+	if err != nil || cardErr != nil || args.System != launch.RemoteKickoff(card) {
+		t.Fatalf("launched with %q, %v, %v", args.System, err, cardErr)
+	}
+	if out := bdd("show", "bdd show "+c.card); !strings.Contains(out, "Remote work") || !strings.HasSuffix(out, "exit 0\n") {
+		t.Fatalf("show: %s", out)
+	}
+	if out := bdd("create", `"$LUNAR_BDD" create "from the agent" --description d`); !strings.HasSuffix(out, "exit 0\n") {
+		t.Fatalf("create: %s", out)
+	}
+	if cards, err := c.Board.Search(t.Context(), "from the agent"); err != nil || len(cards) != 1 {
+		t.Fatalf("the board has %+v, %v", cards, err)
+	}
+	if _, err := c.ssh.RevokeTrust(t.Context(), c.machine); err != nil {
+		t.Fatal(err)
+	}
+	if out := bdd("revoked", "bdd list"); !strings.Contains(out, "does not trust this machine") || !strings.HasSuffix(out, "exit 1\n") {
+		t.Fatalf("without trust: %s", out)
+	}
+	c.wantTranscript(run.ID, prompt, 3)
+	if ended, err := c.control.End(t.Context(), run.ID); err != nil || ended.EndReason != runs.Stopped {
+		t.Fatalf("ended %+v, %v", ended, err)
+	}
 }
 
 // Trust is for launches: a run that goes on is followed and can be ended without.

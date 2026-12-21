@@ -29,7 +29,7 @@ type boardRelays struct {
 }
 
 func (b *boardRelays) connector(d *deploy.Deployer) connmgr.Connector {
-	return connmgr.ConnectorFunc(func(ctx context.Context, t deploy.Target, _ deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
+	return connmgr.ConnectorFunc(func(ctx context.Context, t deploy.Target, g deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
 		near, far := net.Pipe()
 		accepted := make(chan *remote.Conn, 1)
 		go func() {
@@ -41,7 +41,7 @@ func (b *boardRelays) connector(d *deploy.Deployer) connmgr.Connector {
 			accepted <- c
 		}()
 		cfg := d.Config
-		cfg.Identity, cfg.Handler = t.Identity, d.Serve(t)
+		cfg.Identity, cfg.Handler = t.Identity, d.Serve(t, g.Remote)
 		conn, err := remote.Dial(ctx, near, cfg)
 		if err != nil {
 			return nil, err
@@ -69,6 +69,16 @@ func (b *boardRelays) bdd(run runs.Run, operation string, args ...string) (remot
 	return r, err
 }
 
+// sourceOf is the machine that the user agreed to as id.
+func sourceOf(t *testing.T, app *application, id board.MachineID) runs.Source {
+	t.Helper()
+	r, ok, err := app.ssh.consent.Get(string(id))
+	if err != nil || !ok {
+		t.Fatalf("no consent: %v", err)
+	}
+	return runs.Source{Relay: remote.Identity{Installation: app.ssh.installation, Machine: string(id)}, Identity: r.Relay.Remote.ID()}
+}
+
 func wantNoAccess(t *testing.T, what string, err error) {
 	t.Helper()
 	var e *remote.Error
@@ -93,7 +103,8 @@ func TestSSHAgentsUseTheBoardWhileTrusted(t *testing.T) {
 	v := p.until(p.add("~/work/app").ID, setupConfirm)
 	v = p.until(p.confirm(v, `"relay":true,"board":false`).ID, setupDone)
 	target := *v.Target
-	where := runs.RemoteTarget{Installation: app.ssh.installation, Machine: string(target.Machine), Target: string(target.ID), Label: "lab", Cwd: target.Path}
+	where := runs.RemoteTarget{Installation: app.ssh.installation, Machine: string(target.Machine),
+		Identity: sourceOf(t, app, target.Machine).Identity, Target: string(target.ID), Label: "lab", Cwd: target.Path}
 	reserve := func(card string) runs.Run {
 		if l, err := app.ssh.PrepareLaunch(t.Context(), target.ID); err == nil {
 			where.Trust = l.BoardTrust
@@ -199,6 +210,67 @@ func TestSSHAgentsUseTheBoardWhileTrusted(t *testing.T) {
 	}
 }
 
+// The machine that a destination has come to lead to is trusted with the board, but
+// not as a run of the one before, though both go by the same IDs.
+func TestSSHAnotherMachineIsNotTheRun(t *testing.T) {
+	l := newSSHLab(t)
+	relays := &boardRelays{t: t, l: l}
+	opts := testOptions(t)
+	opts.SSH = l.options()
+	opts.SSH.Connector = relays.connector
+	app := testApplication(t, t.TempDir(), opts)
+	app.Start(t.Context())
+	p := newSSHPage(t, app.Handler, "", app)
+	v := p.until(p.add("~/work/app").ID, setupConfirm)
+	target := *p.until(p.confirm(v, `"relay":true,"board":true`).ID, setupDone).Target
+	reserve := func(card string) runs.Run {
+		l, err := app.ssh.PrepareLaunch(t.Context(), target.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err := app.Runs.ReserveRemote(t.Context(), runs.Spec{CardID: card, Runtime: "claude", Mode: "auto"},
+			runs.RemoteTarget{Installation: app.ssh.installation, Machine: string(target.Machine),
+				Identity: l.Identity, Target: string(target.ID), Label: "lab", Cwd: target.Path, Trust: l.BoardTrust}, "k", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	leadTo := func(host string) {
+		l.write("host", host)
+		var v sshSetupView
+		p.do("POST", "/api/ssh/machines/"+string(target.Machine)+"/authorize", "", http.StatusCreated, &v)
+		p.confirm(p.until(v.ID, setupConfirm), `"relay":true,"board":true`)
+	}
+	first := reserve("card1")
+	if r, err := relays.bdd(first, "op1", "list"); err != nil || r.Exit != 0 {
+		t.Fatalf("%+v, %v", r, err)
+	}
+	before := sourceOf(t, app, target.Machine)
+
+	leadTo("two.example")
+	_, err := relays.bdd(first, "op2", "create", "from elsewhere", "--description", "d")
+	wantNoAccess(t, "as a run of the machine before", err)
+	if cards, err := app.Board.Search(t.Context(), "from elsewhere"); err != nil || len(cards) != 0 {
+		t.Fatalf("the board has %+v, %v", cards, err)
+	}
+	if r, err := relays.bdd(reserve("card2"), "op3", "list"); err != nil || r.Exit != 0 {
+		t.Fatalf("its own run: %+v, %v", r, err)
+	}
+	// A connection to the machine before that is still open here has no trust.
+	if _, err := app.ssh.boardAccess(t.Context(), before); !errors.Is(err, ErrIdentityChanged) {
+		t.Fatal(err)
+	}
+
+	// The first machine is trusted anew, so the run from before stays refused.
+	leadTo("one.example")
+	_, err = relays.bdd(first, "op4", "list")
+	wantNoAccess(t, "back on its machine", err)
+	if r, err := relays.bdd(reserve("card3"), "op5", "list"); err != nil || r.Exit != 0 {
+		t.Fatalf("a new run there: %+v, %v", r, err)
+	}
+}
+
 // Removing a machine takes its agents' access with it, also when it is saved
 // again.
 func TestSSHRemovedMachineHasNoBoardAccess(t *testing.T) {
@@ -211,16 +283,17 @@ func TestSSHRemovedMachineHasNoBoardAccess(t *testing.T) {
 	v := p.until(p.add("~/work/app").ID, setupConfirm)
 	v = p.until(p.confirm(v, `"relay":true,"board":true`).ID, setupDone)
 	id := v.Target.Machine
-	if _, err := app.ssh.boardAccess(t.Context(), string(id)); err != nil {
+	from := sourceOf(t, app, id)
+	if _, err := app.ssh.boardAccess(t.Context(), from); err != nil {
 		t.Fatal(err)
 	}
 	p.do("DELETE", "/api/ssh/machines/"+string(id), "", http.StatusNoContent, nil)
-	if _, err := app.ssh.boardAccess(t.Context(), string(id)); !errors.Is(err, board.ErrMachineNotFound) {
+	if _, err := app.ssh.boardAccess(t.Context(), from); !errors.Is(err, board.ErrMachineNotFound) {
 		t.Fatal(err)
 	}
 	v = p.until(p.add("~/work/app").ID, setupConfirm)
 	p.until(p.confirm(v, `"relay":true,"board":false`).ID, setupDone)
-	if _, err := app.ssh.boardAccess(t.Context(), string(id)); !errors.Is(err, ErrBoardTrust) {
+	if _, err := app.ssh.boardAccess(t.Context(), from); !errors.Is(err, ErrBoardTrust) {
 		t.Fatal(err)
 	}
 }

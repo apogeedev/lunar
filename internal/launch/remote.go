@@ -22,6 +22,9 @@ var (
 	// account than the run's, or than a moment ago. That one cannot say anything
 	// about the run, and nothing was asked of it.
 	ErrRemoteChanged = errors.New("the SSH destination now leads to another machine")
+	// ErrRemoteRelay means the relay that runs on the machine cannot give agents
+	// the board, which RemoteKickoff counts on.
+	ErrRemoteRelay = errors.New("the relay running on the remote machine cannot give agents access to the board")
 	// ErrRemoteLaunch means the machine refused a launch, or its process never
 	// started. The run's record says why.
 	ErrRemoteLaunch = errors.New("the remote run did not start")

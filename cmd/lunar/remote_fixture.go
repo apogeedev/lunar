@@ -28,7 +28,6 @@ import (
 	"github.com/apogeedev/lunar/internal/remote/deploy"
 	"github.com/apogeedev/lunar/internal/remote/openssh"
 	"github.com/apogeedev/lunar/internal/runs"
-	"github.com/apogeedev/lunar/internal/runsync"
 )
 
 const (
@@ -58,7 +57,7 @@ func fixtureSSH(opts *sshOptions) error {
 	case mode == "" || opts.Client != nil || opts.Connector != nil:
 	case local && filepath.IsAbs(program):
 		opts.Assets = execAssets(program)
-		opts.Connector = func(*deploy.Deployer) connmgr.Connector { return execConnector(program) }
+		opts.Connector = func(d *deploy.Deployer) connmgr.Connector { return execConnector(d, program) }
 	case mode == "ssh":
 		config := os.Getenv(fixtureSSHEnv)
 		if !filepath.IsAbs(config) {
@@ -104,8 +103,8 @@ func (p attachProcess) Close() error {
 	return p.ReadCloser.Close()
 }
 
-func execConnector(program string) connmgr.Connector {
-	return connmgr.ConnectorFunc(func(ctx context.Context, t deploy.Target, _ deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
+func execConnector(d *deploy.Deployer, program string) connmgr.Connector {
+	return connmgr.ConnectorFunc(func(ctx context.Context, t deploy.Target, g deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
 		cmd := exec.Command(program, "attach", "--installation", t.Identity.Installation, "--machine", t.Identity.Machine)
 		cmd.Stderr = os.Stderr
 		stdin, err := cmd.StdinPipe()
@@ -122,8 +121,10 @@ func execConnector(program string) connmgr.Connector {
 		go cmd.Process.Wait()
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		conn, err := remote.Dial(ctx, attachProcess{stdout, stdin, cmd}, remote.Config{Identity: t.Identity,
-			Software: "lunar-fixture", Limits: runsync.Limits})
+		// As the deployer would connect, the board included.
+		cfg := d.Config
+		cfg.Identity, cfg.Handler = t.Identity, d.Serve(t, g.Remote)
+		conn, err := remote.Dial(ctx, attachProcess{stdout, stdin, cmd}, cfg)
 		if err != nil {
 			return nil, err
 		}

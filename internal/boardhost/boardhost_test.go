@@ -19,7 +19,7 @@ import (
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
-var here = remote.Identity{Installation: "i1", Machine: "m1"}
+var here = runs.Source{Relay: remote.Identity{Installation: "i1", Machine: "m1"}, Identity: "r1"}
 
 type lab struct {
 	t       *testing.T
@@ -45,10 +45,10 @@ func newLab(t *testing.T, change func(*Config)) *lab {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.runs.Close() })
-	cfg := Config{Workspace: l.root, Run: l.runs.Run, Notes: l.runs, Authorize: func(_ context.Context, machine string) (string, error) {
+	cfg := Config{Workspace: l.root, Run: l.runs.Run, Notes: l.runs, Authorize: func(_ context.Context, from runs.Source) (string, error) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		if machine != here.Machine {
+		if from.Relay.Machine != here.Relay.Machine {
 			return "", errors.New("another machine")
 		}
 		if l.trusted == "" {
@@ -77,7 +77,7 @@ func (l *lab) revoke() {
 	l.trusted = ""
 	l.mu.Unlock()
 	if l.host != nil {
-		l.host.Revoke(here.Machine)
+		l.host.Revoke(here.Relay.Machine)
 	}
 }
 
@@ -109,7 +109,7 @@ func mkdir(t *testing.T, elem ...string) string {
 func (l *lab) reserve(card string) runs.Run {
 	l.t.Helper()
 	run, err := l.runs.ReserveRemote(l.t.Context(), runs.Spec{CardID: card, Runtime: "claude", Mode: "auto"},
-		runs.RemoteTarget{Installation: here.Installation, Machine: here.Machine, Target: "t1", Label: "lab", Cwd: "/work", Trust: l.trusted}, "k", nil)
+		runs.RemoteTarget{Installation: here.Relay.Installation, Machine: here.Relay.Machine, Identity: here.Identity, Target: "t1", Label: "lab", Cwd: "/work", Trust: l.trusted}, "k", nil)
 	if err != nil {
 		l.t.Fatal(err)
 	}
@@ -125,8 +125,8 @@ func (l *lab) call(ref remote.RunRef, stdin string, args ...string) remote.Call 
 	return remote.Call{Op: remote.OpBoard, Operation: "op" + strings.Repeat("x", l.ops), Run: &ref, Args: raw}
 }
 
-func (l *lab) serve(id remote.Identity, call remote.Call) (remote.BoardResult, error) {
-	reply, err := l.host.Handler(id).ServeCall(l.t.Context(), call)
+func (l *lab) serve(from runs.Source, call remote.Call) (remote.BoardResult, error) {
+	reply, err := l.host.Handler(from).ServeCall(l.t.Context(), call)
 	var r remote.BoardResult
 	if err == nil {
 		err = json.Unmarshal(reply.Result, &r)
@@ -165,10 +165,13 @@ func TestOnlyALiveRunOfTheRelayMayUseTheBoard(t *testing.T) {
 	ref := run.Remote.Ref(run.ID)
 	create := []string{"create", "from afar", "--description", "d"}
 
-	for name, id := range map[string]remote.Identity{
-		"profile": {Installation: "i2", Machine: "m1"}, "machine": {Installation: "i1", Machine: "m2"},
+	for name, from := range map[string]runs.Source{
+		"profile":         {Relay: remote.Identity{Installation: "i2", Machine: "m1"}, Identity: "r1"},
+		"machine":         {Relay: remote.Identity{Installation: "i1", Machine: "m2"}, Identity: "r1"},
+		"another account": {Relay: here.Relay, Identity: "r2"},
+		"not verified":    {Relay: here.Relay},
 	} {
-		_, err := l.serve(id, l.call(ref, "", create...))
+		_, err := l.serve(from, l.call(ref, "", create...))
 		t.Log(name)
 		l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
 	}
@@ -353,7 +356,7 @@ func TestRevokeAndCloseEndWaitingCommands(t *testing.T) {
 		}
 	})
 	run := l.reserve("card1")
-	for _, end := range []func(){func() { l.host.Revoke(here.Machine) }, l.host.Close} {
+	for _, end := range []func(){func() { l.host.Revoke(here.Relay.Machine) }, l.host.Close} {
 		call := l.call(run.Remote.Ref(run.ID), "", "create", "late", "--description", "d")
 		errs := make(chan error, 1)
 		go func() { _, err := l.serve(here, call); errs <- err }()

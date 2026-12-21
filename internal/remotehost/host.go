@@ -361,6 +361,9 @@ func (h *Host) Directory(ctx context.Context, where board.RemoteLaunch) (string,
 		return "", err
 	}
 	defer release()
+	if !conn.Peer().Has(remote.CapabilityBoard) {
+		return "", launch.ErrRemoteRelay
+	}
 	ctx, cancel := context.WithTimeout(ctx, h.cfg.CallTimeout)
 	defer cancel()
 	dir, err := remote.ValidateDir(ctx, conn, remote.PathArgs{Base: "/", Rel: strings.TrimPrefix(where.Dir, "/")})

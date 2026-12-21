@@ -131,7 +131,7 @@ func openStore(t *testing.T) *runs.Manager {
 func reserve(t *testing.T, m *runs.Manager, id remote.Identity, card, runID string) runs.Run {
 	t.Helper()
 	run, err := m.ReserveRemote(ctx, runs.Spec{CardID: card, Runtime: "claude", Model: "m", Effort: "high", Mode: "auto"},
-		runs.RemoteTarget{Installation: id.Installation, Machine: id.Machine, Target: "t1", Label: "lab", Cwd: "/srv/work"},
+		runs.RemoteTarget{Installation: id.Installation, Machine: id.Machine, Identity: sshHost, Target: "t1", Label: "lab", Cwd: "/srv/work"},
 		"", &runs.Kickstart{RunID: runID, Input: runs.Input{Text: "go", Wire: "go"}})
 	must(t, err)
 	return run
@@ -244,7 +244,7 @@ type flaky struct {
 	before, after func(remote.Batch) error
 }
 
-func (f *flaky) IngestRemote(ctx context.Context, from remote.Identity, b remote.Batch) (remote.Ack, error) {
+func (f *flaky) IngestRemote(ctx context.Context, from runs.Source, b remote.Batch) (remote.Ack, error) {
 	if f.before != nil {
 		if err := f.before(b); err != nil {
 			return remote.Ack{}, err
@@ -262,6 +262,9 @@ func call(t *testing.T) context.Context {
 	t.Cleanup(cancel)
 	return c
 }
+
+// sshHost is the machine that every relay here is verified to be on.
+const sshHost = "lab"
 
 var identity = remote.Identity{Installation: "iaaaa0000", Machine: "m0001"}
 
@@ -310,7 +313,7 @@ func TestInterruptedSyncMatchesUninterruptedRun(t *testing.T) {
 						store.after = hook
 					}
 				}
-				c := New(conn, store)
+				c := New(conn, sshHost, store)
 				done := make(chan error, 1)
 				go func() { done <- c.Run(ctx) }()
 				if err := c.Subscribe(call(t), run.ID); err != nil && conn.Err() == nil {
@@ -331,7 +334,7 @@ func TestInterruptedSyncMatchesUninterruptedRun(t *testing.T) {
 
 			// The last ack may be lost; subscribing again settles it.
 			conn := h.dial(unlimited, Limits)
-			c := New(conn, m)
+			c := New(conn, sshHost, m)
 			go c.Run(ctx)
 			must(t, c.Subscribe(call(t), run.ID))
 			waitFor(t, "the relay to forget what is stored", func() bool { return unacked(t, h) == 0 })
@@ -354,7 +357,7 @@ func TestLostAckIsReplayedOnce(t *testing.T) {
 	h.record(ref, entries...)
 	conn := h.dial(unlimited, remote.Limits{MaxBatch: 10})
 	lost := errors.New("crashed after the commit")
-	c := New(conn, &flaky{Manager: m, after: func(remote.Batch) error { return lost }})
+	c := New(conn, sshHost, &flaky{Manager: m, after: func(remote.Batch) error { return lost }})
 	done := make(chan error, 1)
 	go func() { done <- c.Run(ctx) }()
 	c.Subscribe(call(t), run.ID)
@@ -369,12 +372,12 @@ func TestLostAckIsReplayedOnce(t *testing.T) {
 	b, err := h.journal().Read(ctx, ref, "", remote.Limits{MaxFrame: 1 << 20, MaxBatch: 15})
 	must(t, err)
 	for range 2 {
-		if ack, err := m.IngestRemote(ctx, identity, b); err != nil || ack.Seq != 15 {
+		if ack, err := m.IngestRemote(ctx, runs.Source{Relay: identity, Identity: sshHost}, b); err != nil || ack.Seq != 15 {
 			t.Fatalf("ingest: %+v %v", ack, err)
 		}
 	}
 	conn = h.dial(unlimited, Limits)
-	c = New(conn, m)
+	c = New(conn, sshHost, m)
 	go c.Run(ctx)
 	must(t, c.Subscribe(call(t), run.ID))
 	waitFor(t, "the rest", func() bool { return unacked(t, h) == 0 })
@@ -406,7 +409,7 @@ func TestSameRunIDInTwoProfiles(t *testing.T) {
 				}
 			}
 		}()
-		c := New(h.dial(unlimited, Limits), m)
+		c := New(h.dial(unlimited, Limits), sshHost, m)
 		go c.Run(ctx)
 		must(t, c.Subscribe(call(t), run.ID))
 		checks = append(checks, func() {
@@ -421,21 +424,31 @@ func TestSameRunIDInTwoProfiles(t *testing.T) {
 }
 
 // A connection to one profile's relay leaves another profile's run alone, though
-// that relay has a run of the same ID and generation.
+// that relay has a run of the same ID and generation. So does one to the relay of
+// another machine that the same SSH destination leads to, whose IDs are all the same.
 func TestRunOfAnotherRelayIsRefused(t *testing.T) {
-	home := tempDir(t)
-	other := remote.Identity{Installation: "ibbbb0000", Machine: identity.Machine}
+	t.Run("another profile", func(t *testing.T) {
+		home := tempDir(t)
+		refusesAnotherRelay(t, home, home, remote.Identity{Installation: "ibbbb0000", Machine: identity.Machine}, sshHost)
+	})
+	t.Run("another machine", func(t *testing.T) {
+		refusesAnotherRelay(t, tempDir(t), tempDir(t), identity, "another host")
+	})
+}
+
+func refusesAnotherRelay(t *testing.T, home, otherHome string, other remote.Identity, otherHost string) {
+	t.Helper()
 	m := openStore(t)
 	run := reserve(t, m, identity, "c", "run1")
 	ref := run.Remote.Ref(run.ID)
-	a, b := newHost(t, identity, home), newHost(t, other, home)
+	a, b := newHost(t, identity, home), newHost(t, other, otherHome)
 	entries := transcript(1)
 	for _, h := range []*host{a, b} {
 		h.start()
 		must(t, h.journal().Create(ctx, ref))
 	}
 	a.record(ref, entries...)
-	b.record(ref, journal.Entry{SourceKey: "b", Kind: "notice", Payload: json.RawMessage(`{"text":"of the other profile"}`)})
+	b.record(ref, journal.Entry{SourceKey: "b", Kind: "notice", Payload: json.RawMessage(`{"text":"of the other relay"}`)})
 	untouched := func() {
 		t.Helper()
 		got, err := m.Run(ctx, run.ID)
@@ -449,7 +462,7 @@ func TestRunOfAnotherRelayIsRefused(t *testing.T) {
 	}
 
 	conn := b.dial(unlimited, Limits)
-	c := New(conn, m)
+	c := New(conn, otherHost, m)
 	done := make(chan error, 1)
 	go func() { done <- c.Run(ctx) }()
 	if err := c.Subscribe(call(t), run.ID); !errors.Is(err, remote.ErrWrongProfile) {
@@ -472,7 +485,7 @@ func TestRunOfAnotherRelayIsRefused(t *testing.T) {
 	untouched()
 
 	// The run's own relay then delivers all of it.
-	c = New(a.dial(unlimited, Limits), m)
+	c = New(a.dial(unlimited, Limits), sshHost, m)
 	go c.Run(ctx)
 	must(t, c.Subscribe(call(t), run.ID))
 	waitFor(t, "sync", func() bool { return unacked(t, a) == 0 })
@@ -497,7 +510,7 @@ func TestLongTranscriptAndLargeEvents(t *testing.T) {
 	// A connection with small frames stops before the large event and says why.
 	small := func() error {
 		conn := h.dial(unlimited, remote.Limits{})
-		c := New(conn, m)
+		c := New(conn, sshHost, m)
 		done := make(chan error, 1)
 		go func() { done <- c.Run(ctx) }()
 		if err := c.Subscribe(call(t), run.ID); err != nil {
@@ -521,7 +534,7 @@ func TestLongTranscriptAndLargeEvents(t *testing.T) {
 	if n := seq(t, m, run.ID); n != uint64(len(entries)-2) {
 		t.Fatalf("%d events before the large one", n)
 	}
-	c := New(h.dial(unlimited, Limits), m)
+	c := New(h.dial(unlimited, Limits), sshHost, m)
 	go c.Run(ctx)
 	must(t, c.Subscribe(call(t), run.ID))
 	waitFor(t, "the large event", func() bool { return seq(t, m, run.ID) == uint64(len(entries)) })
@@ -597,7 +610,7 @@ func TestLocalStorageFailure(t *testing.T) {
 	full := errors.New("disk full")
 	conn := h.dial(unlimited, remote.Limits{MaxBatch: 7})
 	n := 0
-	c := New(conn, &flaky{Manager: m, before: func(remote.Batch) error {
+	c := New(conn, sshHost, &flaky{Manager: m, before: func(remote.Batch) error {
 		if n++; n > 2 {
 			return full
 		}
@@ -615,7 +628,7 @@ func TestLocalStorageFailure(t *testing.T) {
 	if left := unacked(t, h); left < uint64(len(entries)-14) {
 		t.Fatalf("the relay kept only %d events", left)
 	}
-	c = New(h.dial(unlimited, Limits), m)
+	c = New(h.dial(unlimited, Limits), sshHost, m)
 	go c.Run(ctx)
 	must(t, c.Subscribe(call(t), run.ID))
 	waitFor(t, "the rest", func() bool { return unacked(t, h) == 0 })
@@ -665,7 +678,7 @@ func TestGapIsRefusedAndRefetched(t *testing.T) {
 	must(t, err)
 	late, err := h.journal().Read(ctx, ref, first.Cursor, remote.Limits{MaxFrame: 1 << 20, MaxBatch: 3})
 	must(t, err)
-	c := New(fakeRelay(t, late), m)
+	c := New(fakeRelay(t, late), sshHost, m)
 	done := make(chan error, 1)
 	go func() { done <- c.Run(ctx) }()
 	c.Subscribe(call(t), run.ID)
@@ -675,7 +688,7 @@ func TestGapIsRefusedAndRefetched(t *testing.T) {
 	if n := seq(t, m, run.ID); n != 0 || len(history(t, m, run.ID)) != 0 {
 		t.Fatalf("stored up to %d over a gap", n)
 	}
-	c = New(h.dial(unlimited, Limits), m)
+	c = New(h.dial(unlimited, Limits), sshHost, m)
 	go c.Run(ctx)
 	must(t, c.Subscribe(call(t), run.ID))
 	waitFor(t, "all events", func() bool { return unacked(t, h) == 0 })
@@ -719,7 +732,7 @@ func TestSubscribeRefusals(t *testing.T) {
 	if got := subscribe(ref, ""); got != remote.CodeHistoryGone {
 		t.Errorf("acknowledged events: %q", got)
 	}
-	if err := New(conn, m).Subscribe(call(t), run.ID); err == nil {
+	if err := New(conn, sshHost, m).Subscribe(call(t), run.ID); err == nil {
 		t.Error("the client hid that history is gone")
 	}
 	if got := subscribe(ref, b.Cursor); got != "" {
@@ -765,7 +778,7 @@ func TestRelayStorageIsReported(t *testing.T) {
 		t.Fatalf("storage %+v", s)
 	}
 	// What is recorded is still delivered, and the rest once there is room.
-	c := New(conn, m)
+	c := New(conn, sshHost, m)
 	go c.Run(ctx)
 	must(t, c.Subscribe(call(t), run.ID))
 	waitFor(t, "delivery on a full disk", func() bool { return unacked(t, h) == 0 })

@@ -97,10 +97,22 @@ type Remote struct {
 	SyncedSeq uint64 `json:"-"`
 }
 
-// At reports whether id is the relay the run was reserved at. Run IDs and
-// generations can coincide across relays, so they do not tell.
-func (r Remote) At(id remote.Identity) bool {
-	return r.Installation == id.Installation && r.Machine == id.Machine
+// Source is the relay at the other end of a connection.
+type Source struct {
+	// Relay is what the relay calls itself. The relays of every machine that an
+	// SSH destination has led to can have the same.
+	Relay remote.Identity
+	// Identity names the machine and account that the connection was verified to
+	// lead to, as RemoteTarget.Identity does.
+	Identity string
+}
+
+// At reports whether from is the relay the run was reserved at. Run IDs and
+// generations can coincide across relays, so they do not tell. A run or a source
+// without a verified machine matches none.
+func (r Remote) At(from Source) bool {
+	return r.Installation == from.Relay.Installation && r.Machine == from.Relay.Machine &&
+		r.Identity != "" && r.Identity == from.Identity
 }
 
 // Ref names the run's events on the relay.
@@ -422,13 +434,14 @@ func (m *Manager) RemoteDisplaced(ctx context.Context, runID string) (Run, error
 
 // IngestRemote stores a batch of a remote run's events, received from the relay
 // from, and the relay's cursor after it, all in one transaction or not at all,
-// and returns the Ack to send once it has. A run reserved at another relay is
+// and returns the Ack to send once it has. A run reserved at another relay, or on
+// another machine or account behind the same SSH destination, is
 // remote.ErrWrongProfile, even if the batch names its ID. The batch must
 // continue the stored events: a repeat, whole or in part, adds only what is new,
 // never moves the cursor back and is acknowledged again; a gap is ErrConflict.
 // Events of an ended run are stored too, since its transcript may end after it
 // does.
-func (m *Manager) IngestRemote(ctx context.Context, from remote.Identity, b remote.Batch) (remote.Ack, error) {
+func (m *Manager) IngestRemote(ctx context.Context, from Source, b remote.Batch) (remote.Ack, error) {
 	if len(b.Events) == 0 || b.Cursor == "" || !utf8.ValidString(b.Cursor) {
 		return remote.Ack{}, fmt.Errorf("event batch needs events and a cursor: %w", ErrInvalid)
 	}

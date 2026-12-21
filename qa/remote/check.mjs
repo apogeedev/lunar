@@ -129,6 +129,21 @@ async function agree(setup) {
   return { setup, asked };
 }
 
+// agentScript puts what an agent runs, beside its turn, on the machine, and returns its
+// path. It makes a card named title if it can read its own.
+let scripts = 0;
+function agentScript(title, card) {
+  const text = `"$LUNAR_BDD" show ${card} && "$LUNAR_BDD" create '${title}' --description 'read ${card}'\n`;
+  const name = `bdd-${++scripts}.sh`;
+  if (!ssh) {
+    fs.writeFileSync(path.join(base, name), text);
+    return path.join(base, name);
+  }
+  const file = `/tmp/lunar-remote-check-${name}`;
+  execFileSync("ssh", ["-F", path.resolve(args["ssh-config"]), args.destination, `cat >${file}`], { input: text });
+  return file;
+}
+
 async function conversation(dir, name, isFirst) {
   const { setup, asked } = await agree(await ok("POST", "/api/ssh/setups", { destination: args.destination ?? "local", directory: dir }));
   const { target } = setup;
@@ -147,7 +162,8 @@ async function conversation(dir, name, isFirst) {
     step(`${name}: nothing is launched without the user's trust in the machine`);
   }
 
-  const count = 160, prompt = `hello fixture:count=${count} fixture:every=50ms`;
+  const note = `from the agent in ${name}`;
+  const count = 160, prompt = `hello fixture:count=${count} fixture:every=50ms fixture:sh=${agentScript(note, card)}`;
   const first = await launch("k1", prompt);
   assert.equal(first.status, 200, JSON.stringify(first.body));
   const run = first.body.id;
@@ -158,6 +174,11 @@ async function conversation(dir, name, isFirst) {
   assert.equal(second.body.error, "card_busy");
   assert.equal(second.body.run.id, run);
   step(`${name}: launched once in ${dir}, and a second launch is refused`);
+
+  const made = await until("the agent's card", async () =>
+    (await ok("GET", `/api/cards/search?q=${encodeURIComponent(note)}`)).results.find((c) => c.title === note));
+  assert.match(JSON.stringify(await ok("GET", `/api/cards/${made.id}`)), new RegExp(`read ${card}`));
+  step(`${name}: the agent reads its card and makes another with the bdd command it was given`);
 
   await until("events", async () => (await transcript(run)).length > 8);
   cut();

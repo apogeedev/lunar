@@ -53,10 +53,11 @@ type Config struct {
 	// Notes is where the delivery of notes is recorded: the profile's run store.
 	// Without it OpBoardContext and OpBoardNote are not served.
 	Notes *runs.Manager
-	// Authorize returns the trust under which agents on a machine may use the board
-	// now, or why they may not. Only runs with that runs.RemoteTarget.Trust may. It
-	// is asked for each command.
-	Authorize func(ctx context.Context, machine string) (trust string, err error)
+	// Authorize returns the trust under which the agents of a relay may use the
+	// board now, or why they may not. Only runs with that runs.RemoteTarget.Trust
+	// may. It is asked for each command, and must check that the trust is in the
+	// machine and account that from.Identity names.
+	Authorize func(ctx context.Context, from runs.Source) (trust string, err error)
 	// Enter, if set, waits until the board may be written, and returns what to
 	// call after.
 	Enter func(context.Context) (func(), error)
@@ -92,17 +93,18 @@ func New(cfg Config) *Host {
 	return &Host{cfg: cfg, turn: make(chan struct{}, 1), active: map[*command]struct{}{}, seen: map[string]bool{}}
 }
 
-// Handler serves the relay that a connection was made to as id. That identity,
-// and nothing the relay says later, is what a run is checked against.
-func (h *Host) Handler(id remote.Identity) remote.Handler {
+// Handler serves the relay that a connection was verified to lead to. That, and
+// nothing the relay says later, is what a run is checked against: the relays of
+// all machines that a destination has led to can call themselves the same.
+func (h *Host) Handler(from runs.Source) remote.Handler {
 	return remote.HandlerFunc(func(ctx context.Context, call remote.Call) (remote.Reply, error) {
 		switch {
 		case call.Op == remote.OpBoard:
-			return h.serve(ctx, id, call)
+			return h.serve(ctx, from, call)
 		case call.Op == remote.OpBoardContext && h.cfg.Notes != nil:
-			return h.context(ctx, id, call)
+			return h.context(ctx, from, call)
 		case call.Op == remote.OpBoardNote && h.cfg.Notes != nil:
-			return h.note(ctx, id, call)
+			return h.note(ctx, from, call)
 		}
 		return remote.Reply{}, refuse(remote.CodeUnsupportedOp, "Lunar does not serve that operation")
 	})
@@ -149,7 +151,7 @@ func refuse(code, format string, args ...any) *remote.Error {
 	return remote.Errorf(code, remote.NotApplied, format, args...)
 }
 
-func (h *Host) serve(ctx context.Context, id remote.Identity, call remote.Call) (remote.Reply, error) {
+func (h *Host) serve(ctx context.Context, from runs.Source, call remote.Call) (remote.Reply, error) {
 	var args remote.BoardArgs
 	switch {
 	case call.Run == nil || call.Operation == "":
@@ -161,12 +163,12 @@ func (h *Host) serve(ctx context.Context, id remote.Identity, call remote.Call) 
 		return remote.Reply{}, refuse(remote.CodeInvalidArgs, "%v", err)
 	}
 
-	ctx, leave, err := h.enter(ctx, id)
+	ctx, leave, err := h.enter(ctx, from)
 	if err != nil {
 		return remote.Reply{}, err
 	}
 	defer leave()
-	run, err := h.authorize(ctx, id, *call.Run)
+	run, err := h.authorize(ctx, from, *call.Run)
 	if err != nil {
 		return remote.Reply{}, err
 	}
@@ -199,7 +201,7 @@ func replyOf(v any) (remote.Reply, error) {
 
 // enter waits for the turn of a command of a machine. Until leave is called,
 // Revoke and Close find the command, cancel ctx and wait for it.
-func (h *Host) enter(ctx context.Context, id remote.Identity) (_ context.Context, leave func(), err error) {
+func (h *Host) enter(ctx context.Context, from runs.Source) (_ context.Context, leave func(), err error) {
 	ctx, cancel := context.WithTimeout(ctx, h.cfg.Timeout)
 	undo := []func(){cancel}
 	release := func() {
@@ -214,7 +216,7 @@ func (h *Host) enter(ctx context.Context, id remote.Identity) (_ context.Context
 	}()
 	// Known to Revoke and Close before it is authorized, so that they either
 	// find it or have already made it be refused.
-	c := &command{machine: id.Machine, cancel: cancel, done: make(chan struct{})}
+	c := &command{machine: from.Relay.Machine, cancel: cancel, done: make(chan struct{})}
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -274,34 +276,34 @@ func (h *Host) first(operation string) bool {
 
 // authorize finds the run that asks, if it may use the board now. What it says of
 // a run of another relay is what it says of one that does not exist.
-func (h *Host) authorize(ctx context.Context, id remote.Identity, ref remote.RunRef) (runs.Run, error) {
-	run, err := h.find(ctx, id, ref)
+func (h *Host) authorize(ctx context.Context, from runs.Source, ref remote.RunRef) (runs.Run, error) {
+	run, err := h.find(ctx, from, ref)
 	if err != nil {
 		return run, err
 	}
-	return run, h.allow(ctx, id, run)
+	return run, h.allow(ctx, from, run)
 }
 
 // find finds the run that a relay names, if it is one of that relay.
-func (h *Host) find(ctx context.Context, id remote.Identity, ref remote.RunRef) (runs.Run, error) {
+func (h *Host) find(ctx context.Context, from runs.Source, ref remote.RunRef) (runs.Run, error) {
 	run, err := h.cfg.Run(ctx, ref.Run)
 	switch {
 	case ctx.Err() != nil:
 		return run, errBusy
 	case err != nil && !errors.Is(err, runs.ErrNotFound):
 		return run, refuse(remote.CodeStorage, "Lunar cannot read its sessions")
-	case err != nil || run.Remote == nil || !run.Remote.At(id) || run.Remote.Ref(run.ID) != ref:
+	case err != nil || run.Remote == nil || !run.Remote.At(from) || run.Remote.Ref(run.ID) != ref:
 		return run, refuse(remote.CodeNotAuthorized, "Lunar does not know this session")
 	}
 	return run, nil
 }
 
 // allow reports why a run may not use the board now, or nil.
-func (h *Host) allow(ctx context.Context, id remote.Identity, run runs.Run) error {
+func (h *Host) allow(ctx context.Context, from runs.Source, run runs.Run) error {
 	if !run.Live() {
 		return refuse(remote.CodeNotAuthorized, "this session has ended in Lunar")
 	}
-	trust, err := h.cfg.Authorize(ctx, id.Machine)
+	trust, err := h.cfg.Authorize(ctx, from)
 	switch {
 	case err != nil && ctx.Err() != nil:
 		return errBusy

@@ -106,7 +106,7 @@ func status(run Run, state string) remote.RunStatus {
 }
 
 // labRelay is the relay of labTarget.
-var labRelay = remote.Identity{Installation: labTarget.Installation, Machine: labTarget.Machine}
+var labRelay = Source{remote.Identity{Installation: labTarget.Installation, Machine: labTarget.Machine}, labTarget.Identity}
 
 func batch(run Run, from, to uint64, cursor string) remote.Batch {
 	b := remote.Batch{Run: run.Remote.Ref(run.ID), Cursor: cursor}
@@ -450,9 +450,11 @@ func TestRemoteEventsIngestOnceInOrder(t *testing.T) {
 	other := batch(run, 6, 6, "c6")
 	other.Run.Generation = 2
 	// Nor does the next batch of the same run ID from another profile's or
-	// machine's relay change anything.
-	for _, from := range []remote.Identity{{Installation: "i2", Machine: labRelay.Machine},
-		{Installation: labRelay.Installation, Machine: "m2"}, {}} {
+	// machine's relay, or from one that the same SSH destination leads to now.
+	for _, from := range []Source{
+		{remote.Identity{Installation: "i2", Machine: labRelay.Relay.Machine}, labRelay.Identity},
+		{remote.Identity{Installation: labRelay.Relay.Installation, Machine: "m2"}, labRelay.Identity},
+		{labRelay.Relay, "lab-2"}, {labRelay.Relay, ""}, {}} {
 		if _, err := f.m.IngestRemote(ctx, from, batch(run, 6, 6, "c6")); !errors.Is(err, remote.ErrWrongProfile) {
 			t.Errorf("batch from relay %+v: %v", from, err)
 		}

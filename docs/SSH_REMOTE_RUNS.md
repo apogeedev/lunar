@@ -27,14 +27,17 @@ product does not offer remote runs yet: only fixture builds can start one.
    trust for this machine, whose identity has not changed. It contacts nothing. A
    card that a live run holds, local or remote, is refused before that.
 2. **Directory.** The machine confirms it with `path.inspect`, which may connect
-   first. While it does not, nothing is reserved and the launch fails.
+   first. While it does not, nothing is reserved and the launch fails. So it does if
+   the relay lacks capability `board.v1`, with `launch.ErrRemoteRelay` (409
+   `remote_relay_unsupported`): its agents would have no `bdd` command.
 3. **Reservation.** The card is held, and the exact `LaunchArgs` are stored as the
-   kickoff's wire text. They are never built again: a card edited since would make
-   them another request. So is the identity of the machine and account that confirmed
+   kickoff's wire text, `launch.RemoteKickoff` among them. They are never built
+   again: a card edited since would make them another request. So is the identity of the machine and account that confirmed
    the directory (`RemoteTarget.Identity`, from `deploy.Remote.ID`).
 4. **Launch.** The operation ID is asked about first (`operation.status`), and the
    launch is sent only if it never arrived. Consent is then asked for again. If it
-   was taken back meanwhile, here or in another process, the run ends as
+   was taken back meanwhile, here or in another process, or the relay is now one
+   without `board.v1`, the run ends as
    `spawn_failed`, as it certainly did not start. An answer with outcome `failed` or
    `not_applied` ends the run as `spawn_failed`, with the machine's reason in its
    record; `busy` and `cancelled` are tried again. Anything else, a lost answer or
@@ -47,6 +50,11 @@ product does not offer remote runs yet: only fixture builds can start one.
    the run's ID, so that repeating it is safe. The run ends here, and frees its card,
    once the relay's record is complete and stored. If part of the record cannot be
    had any more, a notice says so and the end does not wait for it.
+
+While it is live its agent uses the board through the same connection, if the machine
+is trusted with it ([board access](SSH_RELAY_PROTOCOL.md#board-access)). A pause of
+the application closes the connections that events arrive on. A command that waits on
+one of them at that moment is reported to the agent as of unknown effect.
 
 A run's generation stays 1: a relay binds a run once and keeps that through its own
 restarts. A relay that no longer knows a run it reported leaves it disconnected.
@@ -62,6 +70,11 @@ launch is sent also that of the current consent. If they differ:
 
 - the run keeps its state and its card, `reserved` included, and is disconnected. A
   notice in its record and the log say why. Nothing is asked of the other machine.
+- events of the run that the other machine sends all the same are neither stored nor
+  acknowledged, and the connection they came on is closed. The transcript and its
+  cursor stay as they were, for the earlier machine to go on from.
+- `bdd` commands that the other machine sends for the run are refused
+  (`not_authorized`), though it may be trusted with the board for runs of its own.
 - `Controller.End` and a launch caught by the change fail with
   `launch.ErrRemoteChanged` (409 `remote_machine_changed`).
 - it goes on by itself once the destination leads to the earlier machine again and
@@ -113,8 +126,9 @@ account signed in there.
 ## Checks
 
 `node qa/remote/check.mjs` builds what it needs and takes about 40 s: setup and
-consent, refusal without the board trust, launch, refusal of a second one, a connection cut mid-turn, a restart mid-turn, end, and an
-agent that ends while Lunar is away, in two directories, comparing the whole
+consent, refusal without the board trust, launch, refusal of a second one, the agent
+reading and writing the board with its `bdd` command, a connection cut mid-turn, a
+restart mid-turn, end, and an agent that ends while Lunar is away, in two directories, comparing the whole
 transcript each time. It needs Go, tmux and node. Over SSH, against a disposable
 machine:
 

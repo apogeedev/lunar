@@ -174,6 +174,8 @@ from the local store, and `Client.Run` stores each batch in one transaction with
 its cursor and acknowledges it only then. Run IDs and generations can coincide
 across relays, so both refuse a run whose installation and machine are not those
 of the connected relay (`remote.ErrWrongProfile`), without a call or an `ack`.
+They refuse one whose `RemoteTarget.Identity` is not that of the machine and
+account the connection was verified to lead to in the same way.
 
 Event kinds and payloads follow package `runs` (`message`, `tool_call`,
 `request`, `resolved`, `status` and the rest). Payloads must be JSON objects and
@@ -265,11 +267,13 @@ that uses it, which `launch.RemoteKickoff` counts on.
 
 - **Authority.** The controller decides anew for each command, just before it runs
   it (`internal/boardhost`): the run must be reserved for the relay of this
-  connection, its generation must match, it must not have ended or been orphaned
-  here, and the machine must be trusted with the board
+  connection and the SSH machine and account that it was verified to lead to, its
+  generation must match, it must not have ended or been orphaned here, and that
+  machine and account must be trusted with the board
   ([consent](SSH_SETUP_API.md#consent)) by the same trust that the run was started
   under. Trust that is taken back and given again is another one: runs from before
-  stay refused, also if none of them asked in between and across restarts. The call carries no credential, so none can
+  stay refused, also if none of them asked in between and across restarts. The same
+  goes for notes that were queued. The call carries no credential, so none can
   leak, expire or need renewal: after a reconnect the same checks apply to the new
   connection. Taking back the trust or removing the machine also cancels commands
   under way and waits for them, and so does closing the profile.

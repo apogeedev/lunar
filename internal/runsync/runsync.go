@@ -24,7 +24,7 @@ type Store interface {
 	// IngestRemote returns only once the batch is committed, or has failed
 	// and changed nothing. It refuses events of a run that is not reserved at
 	// the relay they are from.
-	IngestRemote(ctx context.Context, from remote.Identity, b remote.Batch) (remote.Ack, error)
+	IngestRemote(ctx context.Context, from runs.Source, b remote.Batch) (remote.Ack, error)
 }
 
 // RunError is a failure to store events of one run.
@@ -40,16 +40,21 @@ func (e *RunError) Unwrap() error { return e.Err }
 // again and use a new Client: Subscribe resumes from what is stored.
 type Client struct {
 	conn  *remote.Conn
+	from  runs.Source
 	store Store
 }
 
-// New makes a client for conn, whose events it alone receives.
-func New(conn *remote.Conn, store Store) *Client { return &Client{conn: conn, store: store} }
+// New makes a client for conn, whose events it alone receives. Identity names the
+// machine and account that conn was verified to lead to (deploy.Remote.ID): only
+// events of runs reserved there are stored.
+func New(conn *remote.Conn, identity string, store Store) *Client {
+	return &Client{conn: conn, from: runs.Source{Relay: conn.Peer().Identity, Identity: identity}, store: store}
+}
 
 // Subscribe asks for a remote run's events after the last one stored here. Run
 // must be receiving, or be started soon: events may arrive before Subscribe
 // returns. A run is subscribed to once per connection. One reserved at another
-// relay than the connection's is remote.ErrWrongProfile, and nothing is sent:
+// relay, machine or account than the connection's is remote.ErrWrongProfile, and nothing is sent:
 // that relay may have a run of the same ID, and the cursor would acknowledge
 // its events.
 //
@@ -65,7 +70,7 @@ func (c *Client) Subscribe(ctx context.Context, runID string) error {
 		if run.Remote == nil {
 			return fmt.Errorf("run %s is local: %w", runID, runs.ErrInvalid)
 		}
-		if !run.Remote.At(c.conn.Peer().Identity) {
+		if !run.Remote.At(c.from) {
 			return fmt.Errorf("subscribe to run %s: %w", runID, remote.ErrWrongProfile)
 		}
 		args, err := json.Marshal(remote.SubscribeArgs{After: run.Remote.Cursor})
@@ -104,7 +109,7 @@ func (c *Client) Run(ctx context.Context) error {
 			if !ok {
 				return c.conn.Err()
 			}
-			ack, err := c.store.IngestRemote(ctx, c.conn.Peer().Identity, b)
+			ack, err := c.store.IngestRemote(ctx, c.from, b)
 			if err != nil {
 				c.conn.Close()
 				return &RunError{RunID: b.Run.Run, Err: err}
