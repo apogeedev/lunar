@@ -171,7 +171,9 @@ answers the next `run.subscribe` with the reason, each with outcome
 
 `internal/runsync` is the controller's side: `Client.Subscribe` resumes a run
 from the local store, and `Client.Run` stores each batch in one transaction with
-its cursor and acknowledges it only then.
+its cursor and acknowledges it only then. Run IDs and generations can coincide
+across relays, so both refuse a run whose installation and machine are not those
+of the connected relay (`remote.ErrWrongProfile`), without a call or an `ack`.
 
 Event kinds and payloads follow package `runs` (`message`, `tool_call`,
 `request`, `resolved`, `status` and the rest). Payloads must be JSON objects and

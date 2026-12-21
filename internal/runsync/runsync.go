@@ -22,8 +22,9 @@ var Limits = remote.Limits{MaxFrame: remote.MaxFrameLimit}
 type Store interface {
 	Run(ctx context.Context, id string) (runs.Run, error)
 	// IngestRemote returns only once the batch is committed, or has failed
-	// and changed nothing.
-	IngestRemote(ctx context.Context, b remote.Batch) (remote.Ack, error)
+	// and changed nothing. It refuses events of a run that is not reserved at
+	// the relay they are from.
+	IngestRemote(ctx context.Context, from remote.Identity, b remote.Batch) (remote.Ack, error)
 }
 
 // RunError is a failure to store events of one run.
@@ -47,7 +48,10 @@ func New(conn *remote.Conn, store Store) *Client { return &Client{conn: conn, st
 
 // Subscribe asks for a remote run's events after the last one stored here. Run
 // must be receiving, or be started soon: events may arrive before Subscribe
-// returns. A run is subscribed to once per connection.
+// returns. A run is subscribed to once per connection. One reserved at another
+// relay than the connection's is remote.ErrWrongProfile, and nothing is sent:
+// that relay may have a run of the same ID, and the cursor would acknowledge
+// its events.
 //
 // A refusal is a *remote.Error. CodeHistoryGone and CodeUnknownCursor mean that
 // the relay's record and the local one no longer fit together, and that events
@@ -60,6 +64,9 @@ func (c *Client) Subscribe(ctx context.Context, runID string) error {
 	for {
 		if run.Remote == nil {
 			return fmt.Errorf("run %s is local: %w", runID, runs.ErrInvalid)
+		}
+		if !run.Remote.At(c.conn.Peer().Identity) {
+			return fmt.Errorf("subscribe to run %s: %w", runID, remote.ErrWrongProfile)
 		}
 		args, err := json.Marshal(remote.SubscribeArgs{After: run.Remote.Cursor})
 		if err != nil {
@@ -86,7 +93,8 @@ func (c *Client) Subscribe(ctx context.Context, runID string) error {
 // with why, or with a *RunError when a batch could not be stored. That batch is
 // not acknowledged, so the relay keeps it, and Run closes the connection, on
 // which nothing after the batch could be stored either: runs.ErrConflict means
-// that events before it are missing here, and a new subscription brings them.
+// that events before it are missing here, and a new subscription brings them;
+// remote.ErrWrongProfile that the run belongs to another relay.
 func (c *Client) Run(ctx context.Context) error {
 	for {
 		select {
@@ -96,7 +104,7 @@ func (c *Client) Run(ctx context.Context) error {
 			if !ok {
 				return c.conn.Err()
 			}
-			ack, err := c.store.IngestRemote(ctx, b)
+			ack, err := c.store.IngestRemote(ctx, c.conn.Peer().Identity, b)
 			if err != nil {
 				c.conn.Close()
 				return &RunError{RunID: b.Run.Run, Err: err}

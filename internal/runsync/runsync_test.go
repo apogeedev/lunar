@@ -244,13 +244,13 @@ type flaky struct {
 	before, after func(remote.Batch) error
 }
 
-func (f *flaky) IngestRemote(ctx context.Context, b remote.Batch) (remote.Ack, error) {
+func (f *flaky) IngestRemote(ctx context.Context, from remote.Identity, b remote.Batch) (remote.Ack, error) {
 	if f.before != nil {
 		if err := f.before(b); err != nil {
 			return remote.Ack{}, err
 		}
 	}
-	ack, err := f.Manager.IngestRemote(ctx, b)
+	ack, err := f.Manager.IngestRemote(ctx, from, b)
 	if err == nil && f.after != nil {
 		err = f.after(b)
 	}
@@ -369,7 +369,7 @@ func TestLostAckIsReplayedOnce(t *testing.T) {
 	b, err := h.journal().Read(ctx, ref, "", remote.Limits{MaxFrame: 1 << 20, MaxBatch: 15})
 	must(t, err)
 	for range 2 {
-		if ack, err := m.IngestRemote(ctx, b); err != nil || ack.Seq != 15 {
+		if ack, err := m.IngestRemote(ctx, identity, b); err != nil || ack.Seq != 15 {
 			t.Fatalf("ingest: %+v %v", ack, err)
 		}
 	}
@@ -417,6 +417,68 @@ func TestSameRunIDInTwoProfiles(t *testing.T) {
 	wg.Wait()
 	for _, check := range checks {
 		check()
+	}
+}
+
+// A connection to one profile's relay leaves another profile's run alone, though
+// that relay has a run of the same ID and generation.
+func TestRunOfAnotherRelayIsRefused(t *testing.T) {
+	home := tempDir(t)
+	other := remote.Identity{Installation: "ibbbb0000", Machine: identity.Machine}
+	m := openStore(t)
+	run := reserve(t, m, identity, "c", "run1")
+	ref := run.Remote.Ref(run.ID)
+	a, b := newHost(t, identity, home), newHost(t, other, home)
+	entries := transcript(1)
+	for _, h := range []*host{a, b} {
+		h.start()
+		must(t, h.journal().Create(ctx, ref))
+	}
+	a.record(ref, entries...)
+	b.record(ref, journal.Entry{SourceKey: "b", Kind: "notice", Payload: json.RawMessage(`{"text":"of the other profile"}`)})
+	untouched := func() {
+		t.Helper()
+		got, err := m.Run(ctx, run.ID)
+		must(t, err)
+		if got.Remote.Cursor != "" || got.Remote.SyncedSeq != 0 || len(history(t, m, run.ID)) != 0 {
+			t.Fatalf("stored another relay's events: %+v", got.Remote)
+		}
+		if n := unacked(t, b); n != 1 {
+			t.Fatalf("the other relay keeps %d events, want 1", n)
+		}
+	}
+
+	conn := b.dial(unlimited, Limits)
+	c := New(conn, m)
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	if err := c.Subscribe(call(t), run.ID); !errors.Is(err, remote.ErrWrongProfile) {
+		t.Fatalf("subscribe: %v", err)
+	}
+	untouched()
+
+	// Its events are refused even if they come, and are not acknowledged.
+	_, err := conn.Call(call(t), remote.Call{Op: remote.OpSubscribe, Run: &ref})
+	must(t, err)
+	var re *RunError
+	select {
+	case err = <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the events were not refused")
+	}
+	if !errors.Is(err, remote.ErrWrongProfile) || !errors.As(err, &re) || re.RunID != run.ID {
+		t.Fatalf("run: %v", err)
+	}
+	untouched()
+
+	// The run's own relay then delivers all of it.
+	c = New(a.dial(unlimited, Limits), m)
+	go c.Run(ctx)
+	must(t, c.Subscribe(call(t), run.ID))
+	waitFor(t, "sync", func() bool { return unacked(t, a) == 0 })
+	same(t, history(t, m, run.ID), uninterrupted(t, entries))
+	if n := unacked(t, b); n != 1 {
+		t.Fatalf("the other relay keeps %d events, want 1", n)
 	}
 }
 

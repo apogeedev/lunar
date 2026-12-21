@@ -105,6 +105,9 @@ func status(run Run, state string) remote.RunStatus {
 	return remote.RunStatus{Run: run.Remote.Ref(run.ID), State: state, Operation: run.Remote.Operation}
 }
 
+// labRelay is the relay of labTarget.
+var labRelay = remote.Identity{Installation: labTarget.Installation, Machine: labTarget.Machine}
+
 func batch(run Run, from, to uint64, cursor string) remote.Batch {
 	b := remote.Batch{Run: run.Remote.Ref(run.ID), Cursor: cursor}
 	for seq := from; seq <= to; seq++ {
@@ -353,7 +356,7 @@ func TestOrphanFreesTheCardAndKeepsTheIdentity(t *testing.T) {
 		t.Errorf("orphaning again: %+v, %v", again, err)
 	}
 	// What the session still says is history; its status changes nothing.
-	if _, err := f.m.IngestRemote(ctx, batch(run, 1, 2, "c2")); err != nil {
+	if _, err := f.m.IngestRemote(ctx, labRelay, batch(run, 1, 2, "c2")); err != nil {
 		t.Errorf("events after orphaning: %v", err)
 	}
 	if after, err := f.m.ObserveRemote(ctx, run.ID, "relay1", status(run, remote.RunReady)); err != nil || after.EndReason != Orphaned {
@@ -423,21 +426,21 @@ func TestRemoteEventsIngestOnceInOrder(t *testing.T) {
 		}
 		return n
 	}
-	ack, err := f.m.IngestRemote(ctx, batch(run, 1, 3, "c3"))
+	ack, err := f.m.IngestRemote(ctx, labRelay, batch(run, 1, 3, "c3"))
 	if err != nil || ack != (remote.Ack{Run: run.Remote.Ref(run.ID), Seq: 3, Cursor: "c3"}) {
 		t.Fatalf("ack %+v, %v", ack, err)
 	}
 	// An identical replay, as after a reconnect, is acknowledged and adds nothing.
-	again, err := f.m.IngestRemote(ctx, batch(run, 1, 3, "c3"))
+	again, err := f.m.IngestRemote(ctx, labRelay, batch(run, 1, 3, "c3"))
 	if err != nil || again != ack || count() != 3 {
 		t.Fatalf("replay: %+v, %v, %d events", again, err, count())
 	}
 	// A batch overlapping what is stored adds what follows it.
-	if ack, err = f.m.IngestRemote(ctx, batch(run, 2, 5, "c5")); err != nil || ack.Seq != 5 || count() != 5 {
+	if ack, err = f.m.IngestRemote(ctx, labRelay, batch(run, 2, 5, "c5")); err != nil || ack.Seq != 5 || count() != 5 {
 		t.Fatalf("overlap: %+v, %v, %d events", ack, err, count())
 	}
 	// An older batch replayed never moves the cursor back.
-	if _, err := f.m.IngestRemote(ctx, batch(run, 1, 2, "c2")); err != nil {
+	if _, err := f.m.IngestRemote(ctx, labRelay, batch(run, 1, 2, "c2")); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.run(run.ID).Remote; got.Cursor != "c5" || got.SyncedSeq != 5 {
@@ -446,6 +449,14 @@ func TestRemoteEventsIngestOnceInOrder(t *testing.T) {
 	// A gap, another generation, a local or unknown run change nothing.
 	other := batch(run, 6, 6, "c6")
 	other.Run.Generation = 2
+	// Nor does the next batch of the same run ID from another profile's or
+	// machine's relay change anything.
+	for _, from := range []remote.Identity{{Installation: "i2", Machine: labRelay.Machine},
+		{Installation: labRelay.Installation, Machine: "m2"}, {}} {
+		if _, err := f.m.IngestRemote(ctx, from, batch(run, 6, 6, "c6")); !errors.Is(err, remote.ErrWrongProfile) {
+			t.Errorf("batch from relay %+v: %v", from, err)
+		}
+	}
 	local := batch(run, 6, 6, "c6")
 	local.Run.Run = "nope"
 	for name, tc := range map[string]struct {
@@ -458,18 +469,18 @@ func TestRemoteEventsIngestOnceInOrder(t *testing.T) {
 		"no cursor":        {batch(run, 6, 6, ""), ErrInvalid},
 		"no events":        {remote.Batch{Run: run.Remote.Ref(run.ID), Cursor: "c6"}, ErrInvalid},
 	} {
-		if _, err := f.m.IngestRemote(ctx, tc.b); !errors.Is(err, tc.want) {
+		if _, err := f.m.IngestRemote(ctx, labRelay, tc.b); !errors.Is(err, tc.want) {
 			t.Errorf("%s: %v, want %v", name, err, tc.want)
 		}
 	}
 	bad := batch(run, 6, 7, "c7")
 	bad.Events[1].Seq = 9
-	if _, err := f.m.IngestRemote(ctx, bad); !errors.Is(err, ErrInvalid) {
+	if _, err := f.m.IngestRemote(ctx, labRelay, bad); !errors.Is(err, ErrInvalid) {
 		t.Errorf("non-consecutive: %v", err)
 	}
 	bad = batch(run, 6, 7, "c7")
 	bad.Events[1].Payload = json.RawMessage(`[1]`)
-	if _, err := f.m.IngestRemote(ctx, bad); !errors.Is(err, ErrInvalid) {
+	if _, err := f.m.IngestRemote(ctx, labRelay, bad); !errors.Is(err, ErrInvalid) {
 		t.Errorf("non-object payload: %v", err)
 	}
 	if got := f.run(run.ID).Remote; count() != 5 || got.Cursor != "c5" || got.SyncedSeq != 5 {
@@ -478,7 +489,7 @@ func TestRemoteEventsIngestOnceInOrder(t *testing.T) {
 	// A source key seen before under another seq is not stored twice.
 	dup := batch(run, 6, 6, "c6")
 	dup.Events[0].SourceKey = "r1"
-	if _, err := f.m.IngestRemote(ctx, dup); err != nil || count() != 5 || f.run(run.ID).Remote.SyncedSeq != 6 {
+	if _, err := f.m.IngestRemote(ctx, labRelay, dup); err != nil || count() != 5 || f.run(run.ID).Remote.SyncedSeq != 6 {
 		t.Errorf("repeated source key: %v, %d events", err, count())
 	}
 	// A local run takes no remote events.
@@ -487,7 +498,7 @@ func TestRemoteEventsIngestOnceInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	local.Run.Run = localRun.ID
-	if _, err := f.m.IngestRemote(ctx, local); !errors.Is(err, ErrInvalid) {
+	if _, err := f.m.IngestRemote(ctx, labRelay, local); !errors.Is(err, ErrInvalid) {
 		t.Errorf("events of a local run: %v", err)
 	}
 }
@@ -496,12 +507,12 @@ func TestFailedIngestDoesNotAdvanceTheCursor(t *testing.T) {
 	f := newRemoteFixture(t)
 	ctx := context.Background()
 	run := f.reserve("c", "")
-	if _, err := f.m.IngestRemote(ctx, batch(run, 1, 2, "c2")); err != nil {
+	if _, err := f.m.IngestRemote(ctx, labRelay, batch(run, 1, 2, "c2")); err != nil {
 		t.Fatal(err)
 	}
 	boom := errors.New("disk full")
 	ingestHook = func() error { return boom }
-	_, err := f.m.IngestRemote(ctx, batch(run, 3, 5, "c5"))
+	_, err := f.m.IngestRemote(ctx, labRelay, batch(run, 3, 5, "c5"))
 	ingestHook = nil
 	if !errors.Is(err, boom) {
 		t.Fatalf("ingest: %v", err)
@@ -510,7 +521,7 @@ func TestFailedIngestDoesNotAdvanceTheCursor(t *testing.T) {
 		t.Fatalf("after rollback: cursor %q/%d, %d events", got.Cursor, got.SyncedSeq, last)
 	}
 	// The same batch, sent again from the cursor that stayed, is stored whole.
-	ack, err := f.m.IngestRemote(ctx, batch(run, 3, 5, "c5"))
+	ack, err := f.m.IngestRemote(ctx, labRelay, batch(run, 3, 5, "c5"))
 	if err != nil || ack.Seq != 5 || mustLastSeq(t, f.m, run.ID) != 5 {
 		t.Fatalf("retry: %+v, %v", ack, err)
 	}
@@ -537,7 +548,7 @@ func TestOfflineRemoteHistoryPages(t *testing.T) {
 		if _, err := f.m.ObserveRemote(ctx, run.ID, "relay1", status(run, remote.RunReady)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.m.IngestRemote(ctx, batch(run, 1, 30, "c30")); err != nil {
+		if _, err := f.m.IngestRemote(ctx, labRelay, batch(run, 1, 30, "c30")); err != nil {
 			t.Fatal(err)
 		}
 		if i < 2 {
@@ -719,7 +730,7 @@ func TestConcurrentIngestStoresEachEventOnce(t *testing.T) {
 	for _, m := range []*Manager{f.m, other, f.m, other} {
 		wg.Go(func() {
 			for from := uint64(1); from <= 40; from += 4 {
-				if _, err := m.IngestRemote(ctx, batch(run, from, from+3, fmt.Sprint("c", from+3))); err != nil {
+				if _, err := m.IngestRemote(ctx, labRelay, batch(run, from, from+3, fmt.Sprint("c", from+3))); err != nil {
 					t.Error(err)
 					return
 				}

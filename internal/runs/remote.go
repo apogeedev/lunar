@@ -80,6 +80,12 @@ type Remote struct {
 	SyncedSeq uint64 `json:"-"`
 }
 
+// At reports whether id is the relay the run was reserved at. Run IDs and
+// generations can coincide across relays, so they do not tell.
+func (r Remote) At(id remote.Identity) bool {
+	return r.Installation == id.Installation && r.Machine == id.Machine
+}
+
 // Ref names the run's events on the relay.
 func (r Remote) Ref(runID string) remote.RunRef {
 	return remote.RunRef{Run: runID, Generation: r.Generation}
@@ -355,13 +361,15 @@ func (m *Manager) OrphanRemote(ctx context.Context, runID string) (Run, error) {
 	})
 }
 
-// IngestRemote stores a batch of a remote run's events and the relay's cursor
-// after it, all in one transaction or not at all, and returns the Ack to send
-// once it has. The batch must continue the stored events: a repeat, whole or in
-// part, adds only what is new, never moves the cursor back and is acknowledged
-// again; a gap is ErrConflict. Events of an ended run are stored too, since its
-// transcript may end after it does.
-func (m *Manager) IngestRemote(ctx context.Context, b remote.Batch) (remote.Ack, error) {
+// IngestRemote stores a batch of a remote run's events, received from the relay
+// from, and the relay's cursor after it, all in one transaction or not at all,
+// and returns the Ack to send once it has. A run reserved at another relay is
+// remote.ErrWrongProfile, even if the batch names its ID. The batch must
+// continue the stored events: a repeat, whole or in part, adds only what is new,
+// never moves the cursor back and is acknowledged again; a gap is ErrConflict.
+// Events of an ended run are stored too, since its transcript may end after it
+// does.
+func (m *Manager) IngestRemote(ctx context.Context, from remote.Identity, b remote.Batch) (remote.Ack, error) {
 	if len(b.Events) == 0 || b.Cursor == "" || !utf8.ValidString(b.Cursor) {
 		return remote.Ack{}, fmt.Errorf("event batch needs events and a cursor: %w", ErrInvalid)
 	}
@@ -376,6 +384,9 @@ func (m *Manager) IngestRemote(ctx context.Context, b remote.Batch) (remote.Ack,
 	last := b.Events[len(b.Events)-1].Seq
 	_, err := m.remoteTx(ctx, b.Run.Run, func(tx *sql.Tx, run Run) error {
 		r := run.Remote
+		if !r.At(from) {
+			return fmt.Errorf("events of a run on another relay: %w", remote.ErrWrongProfile)
+		}
 		if b.Run != r.Ref(run.ID) {
 			return fmt.Errorf("events of another generation: %w", ErrConflict)
 		}
