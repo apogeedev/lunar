@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -318,6 +319,9 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 	capabilities = append(capabilities, remote.CapabilitySignIn)
 	if s.agents != nil {
 		capabilities = append(capabilities, remote.CapabilityRuns, remote.CapabilityBoard, remote.CapabilityInput, remote.CapabilityInteraction)
+		if runtime.GOOS == "linux" {
+			capabilities = append(capabilities, remote.CapabilityFileRead)
+		}
 	}
 	conn, err := remote.Accept(ctx, c, remote.Config{
 		Identity:     s.opts.Layout.Identity,
@@ -414,6 +418,10 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 		return marshalReply(st)
 	case remote.OpSubscribe:
 		return c.subscribe(ctx, call)
+	case remote.OpFileRead:
+		if s.agents != nil {
+			return c.readFile(ctx, call)
+		}
 	case remote.OpPathInspect:
 		return s.pathInspect(call)
 	case remote.OpPathComplete:

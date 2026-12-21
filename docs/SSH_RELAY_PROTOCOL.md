@@ -199,6 +199,7 @@ are carried as they are, so runtime-specific fields pass through.
 | `relay.handover` | no | none | empty; the relay exits once this connection has closed. `busy`/`not_applied` when that would interrupt anything |
 | `path.inspect` | no | `PathArgs` (`base` `/` or `~`, `rel`) | `PathInfo`: `state` and, when `ok`, the canonical directory |
 | `path.complete` | no | `PathArgs`, optional `limit` | `PathSuggestions`: sorted directory names, `truncated` |
+| `file.read` | no | `FileReadArgs`: link `target`, authorized `roots`, original `launch` operation ID. `run` names the run generation | `FileText`: absolute display `path` and UTF-8 `text` |
 | `runtime.readiness` | no | `ReadinessArgs`: `only`, runtime IDs | `Readiness`: tmux, `ps` and each runtime with version, sign-in and models |
 | `setup.plan` | no | `{"tool": ...}` | `SetupPlan`: what the relay would do to install or update it. Changes nothing |
 | `setup.apply` | yes | `{"tool": ..., "digest": ...}` of a plan | `SetupResult`, or pending while it is at work |
@@ -259,6 +260,24 @@ run that has just ended may still have events to be recorded, so sync up to
 counts the notes of its agent that wait to be [sent](#offline-copies-and-notes): the
 controller lets them arrive before it records the run's end. `relay.status` fails with
 `storage_failed`, rather than list no runs, when the run store cannot be read.
+
+### File links
+
+Linux relays with `file-read.v1` serve `file.read`. The controller derives the
+roots from the current profile's registrations for the run's machine. It
+checks the run's original trust and uses an existing connection to the verified
+machine and account. The relay looks up the run by its generation and launch
+operation. Relative links resolve beneath the recorded working directory.
+Absolute links resolve beneath the most specific matching registered root.
+The relay uses Linux `openat2` to confine the open to that directory. Relative
+symlinks can resolve within that root.
+
+The relay returns up to 128 KiB of plain UTF-8 text, subject to the negotiated
+frame limit. It tries literal, line-suffix-stripped, and percent-decoded path
+spellings in the same order as the local opener. The display path identifies
+the spelling that was opened. File refusals include `file_not_allowed`,
+`file_not_found`, `file_inaccessible`, `file_not_regular`, `file_not_text`,
+`file_too_large` and `file_read_unsupported`, all with outcome `not_applied`.
 
 ### Follow-ups
 

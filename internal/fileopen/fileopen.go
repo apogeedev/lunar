@@ -105,10 +105,14 @@ func (o *Opener) Open(ctx context.Context, target, base string, roots []string) 
 // that exists. A relative target never starts from the process's own directory.
 func resolve(target, base string) (string, error) {
 	relative := !strings.HasPrefix(target, "/")
-	if target == "" || strings.HasPrefix(target, "//") || !valid(target) || relative && !filepath.IsAbs(base) {
+	if relative && !filepath.IsAbs(base) {
 		return "", ErrInvalid
 	}
-	for _, candidate := range candidates(target) {
+	paths, err := LinkPaths(target)
+	if err != nil {
+		return "", err
+	}
+	for _, candidate := range paths {
 		if relative {
 			// Not filepath.Join, which drops "x/.." even where x is a symlink.
 			candidate = base + "/" + candidate
@@ -127,9 +131,12 @@ func resolve(target, base string) (string, error) {
 
 func valid(path string) bool { return utf8.ValidString(path) && !strings.ContainsRune(path, 0) }
 
-// candidates lists the paths target may mean, in the order to try them: as
+// LinkPaths lists the paths target may mean, in the order to try them: as
 // written, without its line, and then each of these percent-decoded.
-func candidates(target string) []string {
+func LinkPaths(target string) ([]string, error) {
+	if target == "" || strings.HasPrefix(target, "//") || !valid(target) {
+		return nil, ErrInvalid
+	}
 	out := []string{target}
 	if bare := lineSuffix.ReplaceAllString(target, ""); bare != target {
 		out = append(out, bare)
@@ -139,7 +146,7 @@ func candidates(target string) []string {
 			out = append(out, decoded)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // within reports whether path, free of symlinks, is in one of roots. A root that
