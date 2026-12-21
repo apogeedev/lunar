@@ -466,6 +466,8 @@ the server credential and adapter state under `runs/opencode/<run>/` in
 the profile's private state directory and removes them after final transcript
 collection.
 
+The ordinary relay also registers Codex in `cmd/lunar-relay/adapters.go`.
+
 ## Environment
 
 sshd runs no login shell for a command, so the PATH that it gives the relay often
