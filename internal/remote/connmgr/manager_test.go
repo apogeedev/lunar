@@ -1,0 +1,762 @@
+package connmgr
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/remote/deploy"
+	"github.com/apogeedev/lunar/internal/remote/openssh"
+)
+
+// fakeClock is a clock that moves only when told.
+type fakeClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	timers []*fakeTimer
+}
+
+type fakeTimer struct {
+	c    *fakeClock
+	at   time.Time
+	f    func()
+	done bool
+}
+
+func newClock() *fakeClock { return &fakeClock{now: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)} }
+
+func (c *fakeClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *fakeClock) AfterFunc(d time.Duration, f func()) Timer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &fakeTimer{c: c, at: c.now.Add(d), f: f}
+	c.timers = append(c.timers, t)
+	return t
+}
+func (t *fakeTimer) Stop() bool {
+	t.c.mu.Lock()
+	defer t.c.mu.Unlock()
+	was := !t.done
+	t.done = true
+	return was
+}
+
+// Advance moves time, firing due timers in order, each outside the lock.
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	target := c.now.Add(d)
+	c.mu.Unlock()
+	for {
+		c.mu.Lock()
+		var next *fakeTimer
+		for _, t := range c.timers {
+			if !t.done && !t.at.After(target) && (next == nil || t.at.Before(next.at)) {
+				next = t
+			}
+		}
+		if next == nil {
+			c.now = target
+			c.mu.Unlock()
+			return
+		}
+		next.done = true
+		if next.at.After(c.now) {
+			c.now = next.at
+		}
+		c.mu.Unlock()
+		next.f()
+		settle()
+	}
+}
+
+// settle lets goroutines that were started run.
+func settle() { time.Sleep(15 * time.Millisecond) }
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for i := 0; i < 400; i++ {
+		if ok() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out: %s", what)
+}
+
+type fakeLink struct {
+	done   chan struct{}
+	once   sync.Once
+	closed atomic.Bool
+}
+
+func newLink() *fakeLink                  { return &fakeLink{done: make(chan struct{})} }
+func (l *fakeLink) Done() <-chan struct{} { return l.done }
+func (l *fakeLink) Close() error {
+	l.closed.Store(true)
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+func (l *fakeLink) lose() { l.once.Do(func() { close(l.done) }) }
+
+// lab is a Manager over fakes.
+type lab struct {
+	t     *testing.T
+	clock *fakeClock
+	m     *Manager
+
+	mu      sync.Mutex
+	demand  map[Key]Demand
+	calls   map[Key]int
+	links   []*fakeLink
+	results map[Key]func(ctx context.Context) (Link, error)
+	built   map[string]int
+	running int
+	peak    int
+}
+
+func newLab(t *testing.T, mod func(*Config)) *lab {
+	l := &lab{t: t, clock: newClock(), demand: map[Key]Demand{}, calls: map[Key]int{},
+		results: map[Key]func(context.Context) (Link, error){}, built: map[string]int{}}
+	cfg := Config{Clock: l.clock,
+		Inventory: InventoryFunc(func(k Key) Demand { l.mu.Lock(); defer l.mu.Unlock(); return l.demand[k] }),
+		Connectors: func(inst string) Connector {
+			l.mu.Lock()
+			l.built[inst]++
+			l.mu.Unlock()
+			return ConnectorFunc(func(ctx context.Context, tg deploy.Target, g deploy.Grant, _ func(deploy.Stage)) (Link, error) {
+				k := Key{tg.Identity.Installation, tg.Identity.Machine}
+				l.mu.Lock()
+				l.calls[k]++
+				l.running++
+				l.peak = max(l.peak, l.running)
+				f := l.results[k]
+				l.mu.Unlock()
+				defer func() { l.mu.Lock(); l.running--; l.mu.Unlock() }()
+				if f == nil {
+					return l.ok(k)
+				}
+				return f(ctx)
+			})
+		}}
+	if mod != nil {
+		mod(&cfg)
+	}
+	l.m = New(cfg)
+	t.Cleanup(l.m.Close)
+	return l
+}
+
+func (l *lab) ok(Key) (Link, error) {
+	lk := newLink()
+	l.mu.Lock()
+	l.links = append(l.links, lk)
+	l.mu.Unlock()
+	return lk, nil
+}
+
+func (l *lab) add(inst, machine string) Key {
+	tg := deploy.Target{Identity: remote.Identity{Installation: inst, Machine: machine}, Destination: machine + ".example"}
+	return l.m.Register(tg, deploy.Grant{Installation: inst, Machine: machine, Destination: tg.Destination, GrantedAt: l.clock.Now()})
+}
+
+func (l *lab) set(k Key, d Demand) { l.mu.Lock(); l.demand[k] = d; l.mu.Unlock() }
+func (l *lab) count(k Key) int     { l.mu.Lock(); defer l.mu.Unlock(); return l.calls[k] }
+func (l *lab) total() (n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.calls {
+		n += c
+	}
+	return
+}
+func (l *lab) fail(k Key, err error) {
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) { return nil, err }
+	l.mu.Unlock()
+}
+func (l *lab) heal(k Key) { l.mu.Lock(); delete(l.results, k); l.mu.Unlock() }
+func (l *lab) state(k Key) State {
+	s, _ := l.m.Snapshot(k)
+	return s.State
+}
+
+var (
+	live        = Demand{Live: true}
+	errUnreach  = &openssh.Error{Destination: "a", Kind: openssh.ErrUnreachable}
+	errHostKey  = &openssh.Error{Destination: "a", Kind: openssh.ErrChangedHostKey, Guidance: "check the key"}
+	errPlatform = &openssh.Error{Destination: "a", Kind: openssh.ErrUnsupportedPlatform}
+)
+
+func TestStartupWithoutActivityConnectsToNothing(t *testing.T) {
+	l := newLab(t, nil)
+	a, b := l.add("i1", "m1"), l.add("i1", "m2")
+	l.set(a, Demand{Orphans: true}) // orphans alone are for the scheduled cleanup
+	l.m.Start()
+	l.clock.Advance(time.Hour)
+	if n := l.total(); n != 0 {
+		t.Fatalf("%d connections after launch with idle targets", n)
+	}
+	for _, k := range []Key{a, b} {
+		s, _ := l.m.Snapshot(k)
+		if s.State != NeverChecked || !s.LastCheck.IsZero() || s.Connected {
+			t.Fatalf("%v: %+v", k, s)
+		}
+	}
+}
+
+func TestStartupConnectsForLiveUnresolvedAndTerminating(t *testing.T) {
+	l := newLab(t, nil)
+	keys := []Key{l.add("i1", "a"), l.add("i1", "b"), l.add("i1", "c"), l.add("i1", "idle")}
+	l.set(keys[0], Demand{Live: true})
+	l.set(keys[1], Demand{Unresolved: true})
+	l.set(keys[2], Demand{Terminating: true})
+	l.m.Start()
+	for _, k := range keys[:3] {
+		eventually(t, "connected", func() bool { s, _ := l.m.Snapshot(k); return s.State == Reachable && s.Connected })
+	}
+	if l.count(keys[3]) != 0 {
+		t.Fatal("the idle machine was contacted")
+	}
+}
+
+func TestSettingsReadsCacheOnly(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	for range 5 {
+		l.m.Snapshots("i1")
+		l.m.Snapshot(k)
+	}
+	if l.total() != 0 {
+		t.Fatal("reading snapshots connected")
+	}
+}
+
+func TestHiddenProfileIsOnlyServedWhileItHasWork(t *testing.T) {
+	l := newLab(t, nil)
+	hidden := l.add("hidden", "m")
+	shown := l.add("shown", "m")
+	other := Key{"hidden", "unregistered"}
+	l.set(other, live) // demand of a machine nobody registered
+	l.m.Start()
+	l.clock.Advance(10 * time.Minute)
+	if l.total() != 0 {
+		t.Fatal("connected without demand on a registered machine")
+	}
+	l.set(hidden, live)
+	l.m.Reconcile()
+	eventually(t, "hidden profile with live run", func() bool { return l.state(hidden) == Reachable })
+	if l.count(shown) != 0 || l.count(other) != 0 {
+		t.Fatal("another machine was contacted")
+	}
+}
+
+func TestLiveRetryEveryMinute(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.fail(k, errUnreach)
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "first attempt", func() bool { return l.state(k) == Disconnected })
+	s, _ := l.m.Snapshot(k)
+	if s.NextRetry.IsZero() || s.LastCheck.IsZero() || s.Problem == nil || s.Problem.Code != "unreachable" {
+		t.Fatalf("%+v", s)
+	}
+	l.clock.Advance(59 * time.Second)
+	if l.count(k) != 1 {
+		t.Fatalf("retried early: %d", l.count(k))
+	}
+	l.clock.Advance(time.Second)
+	eventually(t, "second attempt", func() bool { return l.count(k) == 2 })
+	settle()
+	l.clock.Advance(60 * time.Second)
+	eventually(t, "third attempt", func() bool { return l.count(k) == 3 })
+	l.heal(k)
+	l.clock.Advance(60 * time.Second)
+	eventually(t, "reachable", func() bool { return l.state(k) == Reachable })
+	l.clock.Advance(10 * time.Minute)
+	if l.count(k) != 4 {
+		t.Fatalf("kept dialing after success: %d", l.count(k))
+	}
+}
+
+func TestNoRetryWithoutLiveWork(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.fail(k, errUnreach)
+	if _, err := l.m.Refresh(context.Background(), k); err == nil {
+		t.Fatal("no error")
+	}
+	l.clock.Advance(10 * time.Minute)
+	if l.count(k) != 1 {
+		t.Fatalf("%d attempts", l.count(k))
+	}
+}
+
+func TestRetryStopsWhenTheWorkEnds(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.fail(k, errUnreach)
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "failed", func() bool { return l.state(k) == Disconnected })
+	l.set(k, Demand{})
+	l.clock.Advance(5 * time.Minute)
+	if l.count(k) != 1 {
+		t.Fatalf("retried for a finished run: %d", l.count(k))
+	}
+}
+
+func TestSleepWakeAttemptsAtOnce(t *testing.T) {
+	l := newLab(t, nil)
+	k, idle := l.add("i1", "m"), l.add("i1", "idle")
+	l.fail(k, errUnreach)
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "failed", func() bool { return l.state(k) == Disconnected })
+	l.clock.Advance(20 * time.Second)
+	l.heal(k)
+	l.m.Wake()
+	eventually(t, "reachable at once", func() bool { return l.state(k) == Reachable })
+	if l.count(idle) != 0 {
+		t.Fatal("wake contacted an idle machine")
+	}
+	// The old retry timer must not fire a second dial.
+	l.clock.Advance(2 * time.Minute)
+	if l.count(k) != 2 {
+		t.Fatalf("%d attempts", l.count(k))
+	}
+}
+
+func TestWakeLeavesTrustErrorsForRefresh(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.fail(k, errHostKey)
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "action needed", func() bool { return l.state(k) == ActionNeeded })
+	s, _ := l.m.Snapshot(k)
+	if s.Problem.Code != "changed_host_key" || s.Problem.Guidance == "" || !s.NextRetry.IsZero() {
+		t.Fatalf("%+v", s)
+	}
+	l.clock.Advance(30 * time.Minute)
+	l.m.Wake()
+	l.m.Reconcile()
+	settle()
+	if l.count(k) != 1 {
+		t.Fatalf("a trust error was retried: %d", l.count(k))
+	}
+	l.heal(k)
+	snap, err := l.m.Refresh(context.Background(), k)
+	if err != nil || snap.State != Reachable || snap.Problem != nil {
+		t.Fatalf("%+v %v", snap, err)
+	}
+}
+
+func TestUnsupportedMachineIsNotRetried(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.fail(k, errPlatform)
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "unsupported", func() bool { return l.state(k) == Unsupported })
+	l.clock.Advance(time.Hour)
+	if l.count(k) != 1 {
+		t.Fatal("retried an unsupported machine")
+	}
+}
+
+func TestRefreshesAreDeduplicated(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) { <-gate; return l.ok(k) }
+	l.mu.Unlock()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if s, err := l.m.Refresh(context.Background(), k); err != nil || s.State != Reachable {
+				t.Errorf("%+v %v", s, err)
+			}
+		}()
+	}
+	eventually(t, "attempt under way", func() bool { return l.state(k) == Probing })
+	settle()
+	close(gate)
+	wg.Wait()
+	if l.count(k) != 1 {
+		t.Fatalf("%d connections for 8 refreshes", l.count(k))
+	}
+}
+
+func TestRefreshBypassesRetryDelayAndCooldown(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.fail(k, errUnreach)
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "failed", func() bool { return l.state(k) == Disconnected })
+	// On demand soon after a failure: answered from the failure.
+	if _, err := l.m.Acquire(context.Background(), k); !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("%v", err)
+	}
+	l.heal(k)
+	if s, err := l.m.Refresh(context.Background(), k); err != nil || s.State != Reachable {
+		t.Fatalf("%+v %v", s, err)
+	}
+	l.clock.Advance(10 * time.Minute)
+	if l.count(k) != 2 {
+		t.Fatalf("%d", l.count(k))
+	}
+}
+
+func TestSimultaneousMachinesAreBounded(t *testing.T) {
+	l := newLab(t, func(c *Config) { c.MaxParallel = 2 })
+	var keys []Key
+	for _, n := range []string{"a", "b", "c", "d", "e", "f"} {
+		k := l.add("i1", n)
+		keys = append(keys, k)
+		l.set(k, live)
+		l.mu.Lock()
+		l.results[k] = func(context.Context) (Link, error) { time.Sleep(30 * time.Millisecond); return l.ok(k) }
+		l.mu.Unlock()
+	}
+	l.m.Start()
+	for _, k := range keys {
+		eventually(t, "reachable", func() bool { return l.state(k) == Reachable })
+	}
+	if l.peak > 2 {
+		t.Fatalf("%d connections at once", l.peak)
+	}
+}
+
+func TestTransportLossRetriesOnlyLiveWork(t *testing.T) {
+	l := newLab(t, nil)
+	a, b := l.add("i1", "a"), l.add("i1", "b")
+	l.set(a, live)
+	l.m.Start()
+	eventually(t, "a up", func() bool { return l.state(a) == Reachable })
+	if _, err := l.m.Refresh(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	links := slicesCopy(l.links)
+	l.mu.Unlock()
+	for _, lk := range links {
+		lk.lose()
+	}
+	eventually(t, "both lost", func() bool { return l.state(a) == Disconnected && l.state(b) == Disconnected })
+	s, _ := l.m.Snapshot(a)
+	if s.Connected || s.Problem == nil || s.Problem.Code != "connection_lost" || s.NextRetry.IsZero() {
+		t.Fatalf("%+v", s)
+	}
+	if sb, _ := l.m.Snapshot(b); !sb.NextRetry.IsZero() {
+		t.Fatal("scheduled a retry for a machine without work")
+	}
+	l.clock.Advance(time.Minute)
+	eventually(t, "a back", func() bool { return l.state(a) == Reachable })
+	l.clock.Advance(10 * time.Minute)
+	if l.count(b) != 1 || l.count(a) != 2 {
+		t.Fatalf("a=%d b=%d", l.count(a), l.count(b))
+	}
+}
+
+func slicesCopy[T any](s []T) []T { return append([]T(nil), s...) }
+
+func TestCancellationOfTheOnlyWaiterStopsTheAttempt(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	started := make(chan struct{})
+	var cancelled atomic.Bool
+	l.mu.Lock()
+	l.results[k] = func(ctx context.Context) (Link, error) {
+		close(started)
+		<-ctx.Done()
+		cancelled.Store(true)
+		return nil, ctx.Err()
+	}
+	l.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { _, err := l.m.Acquire(ctx, k); errc <- err }()
+	<-started
+	cancel()
+	if err := <-errc; !errors.Is(err, context.Canceled) {
+		t.Fatalf("%v", err)
+	}
+	eventually(t, "attempt cancelled", func() bool { return cancelled.Load() && l.state(k) == NeverChecked })
+	s, _ := l.m.Snapshot(k)
+	if s.Problem != nil || !s.LastCheck.IsZero() {
+		t.Fatalf("cancelling recorded a failure: %+v", s)
+	}
+	l.clock.Advance(10 * time.Minute)
+	if l.count(k) != 1 {
+		t.Fatal("cancelled attempt was retried")
+	}
+}
+
+func TestOneWaiterLeavingDoesNotCancelTheOthers(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(ctx context.Context) (Link, error) {
+		select {
+		case <-gate:
+			return l.ok(k)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	l.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	go l.m.Acquire(ctx, k)
+	eventually(t, "probing", func() bool { return l.state(k) == Probing })
+	got := make(chan error, 1)
+	go func() {
+		lease, err := l.m.Acquire(context.Background(), k)
+		if lease != nil {
+			lease.Release()
+		}
+		got <- err
+	}()
+	settle()
+	cancel()
+	settle()
+	close(gate)
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
+	if l.count(k) != 1 {
+		t.Fatalf("%d", l.count(k))
+	}
+}
+
+func TestCancellationKeepsAttemptWantedByLiveWork(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(ctx context.Context) (Link, error) {
+		select {
+		case <-gate:
+			return l.ok(k)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	l.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	go l.m.Acquire(ctx, k)
+	eventually(t, "probing", func() bool { return l.state(k) == Probing })
+	l.set(k, live)
+	l.m.Reconcile()
+	cancel()
+	settle()
+	close(gate)
+	eventually(t, "reachable", func() bool { return l.state(k) == Reachable })
+}
+
+func TestStopProfileLeavesNothingBehind(t *testing.T) {
+	l := newLab(t, nil)
+	k, other := l.add("stop", "m"), l.add("keep", "m")
+	l.fail(k, errUnreach)
+	l.set(k, live)
+	l.set(other, live)
+	l.m.Start()
+	eventually(t, "both tried", func() bool { return l.count(k) == 1 && l.state(other) == Reachable })
+	l.m.StopProfile("stop")
+	l.clock.Advance(time.Hour)
+	l.m.Wake()
+	l.m.Reconcile()
+	settle()
+	if l.count(k) != 1 {
+		t.Fatalf("a stopped profile connected: %d", l.count(k))
+	}
+	if _, ok := l.m.Snapshot(k); ok || len(l.m.Snapshots("stop")) != 0 {
+		t.Fatal("stopped profile is still listed")
+	}
+	if _, err := l.m.Acquire(context.Background(), k); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("%v", err)
+	}
+	if l.state(other) != Reachable || l.links[0].closed.Load() && l.count(other) != 1 {
+		t.Fatal("another profile was disturbed")
+	}
+}
+
+func TestStopProfileDuringAnAttemptClosesTheResult(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) { <-gate; return l.ok(k) }
+	l.mu.Unlock()
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "dialing", func() bool { return l.count(k) == 1 })
+	l.m.StopProfile("i1")
+	close(gate)
+	eventually(t, "link closed", func() bool { l.mu.Lock(); defer l.mu.Unlock(); return len(l.links) == 1 && l.links[0].closed.Load() })
+}
+
+func TestIdleLinksCloseButNotForLiveWork(t *testing.T) {
+	l := newLab(t, nil)
+	idle, busy := l.add("i1", "idle"), l.add("i1", "busy")
+	l.set(busy, live)
+	lease, err := l.m.Acquire(context.Background(), idle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.m.Start()
+	eventually(t, "busy up", func() bool { return l.state(busy) == Reachable })
+	l.clock.Advance(10 * time.Minute)
+	if s, _ := l.m.Snapshot(idle); !s.Connected {
+		t.Fatal("closed a link in use")
+	}
+	lease.Release()
+	l.clock.Advance(119 * time.Second)
+	if s, _ := l.m.Snapshot(idle); !s.Connected {
+		t.Fatal("closed before the idle time")
+	}
+	l.clock.Advance(time.Second)
+	s, _ := l.m.Snapshot(idle)
+	if s.Connected || s.State != Reachable || s.LastCheck.IsZero() {
+		t.Fatalf("%+v", s)
+	}
+	if sb, _ := l.m.Snapshot(busy); !sb.Connected {
+		t.Fatal("closed the link of live work")
+	}
+	l.clock.Advance(time.Hour)
+	if l.count(idle) != 1 || l.count(busy) != 1 {
+		t.Fatal("idle close caused a reconnect")
+	}
+}
+
+func TestEndOfLiveWorkLetsTheLinkIdleOut(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "up", func() bool { return l.state(k) == Reachable })
+	l.set(k, Demand{})
+	l.m.Reconcile()
+	l.clock.Advance(3 * time.Minute)
+	if s, _ := l.m.Snapshot(k); s.Connected {
+		t.Fatal("still connected")
+	}
+}
+
+func TestProfilesShareNothing(t *testing.T) {
+	l := newLab(t, nil)
+	a, b := l.add("profile-a", "same"), l.add("profile-b", "same")
+	l.fail(a, errHostKey)
+	l.set(a, live)
+	l.set(b, live)
+	l.m.Start()
+	eventually(t, "b up", func() bool { return l.state(b) == Reachable })
+	if l.state(a) != ActionNeeded {
+		t.Fatalf("%v", l.state(a))
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.built["profile-a"] != 1 || l.built["profile-b"] != 1 {
+		t.Fatalf("connectors: %v", l.built)
+	}
+	if len(l.links) != 1 {
+		t.Fatal("profiles share a link")
+	}
+}
+
+func TestMachineLinkIsSharedByDirectories(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	var leases []*Lease
+	for range 3 {
+		ls, err := l.m.Acquire(context.Background(), k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leases = append(leases, ls)
+	}
+	if l.count(k) != 1 || leases[0].Link() != leases[2].Link() {
+		t.Fatal("not shared")
+	}
+}
+
+func TestOrphanCleanupHasItsOwnSchedule(t *testing.T) {
+	var cleaned atomic.Int32
+	l := newLab(t, func(c *Config) {
+		c.Cleanup = func(context.Context, Key, Link) error { cleaned.Add(1); return nil }
+	})
+	orph, plain := l.add("i1", "orph"), l.add("i1", "plain")
+	l.set(orph, Demand{Orphans: true})
+	l.m.Start()
+	l.clock.Advance(4 * time.Minute)
+	if l.total() != 0 {
+		t.Fatal("orphans alone connected before their schedule")
+	}
+	l.clock.Advance(time.Minute)
+	eventually(t, "cleanup", func() bool { return cleaned.Load() == 1 })
+	if l.count(plain) != 0 || l.count(orph) != 1 {
+		t.Fatal("wrong machines")
+	}
+	s, _ := l.m.Snapshot(orph)
+	if s.LastCleanup.IsZero() {
+		t.Fatal("no cleanup time")
+	}
+	l.clock.Advance(5 * time.Minute)
+	eventually(t, "second cleanup", func() bool { return cleaned.Load() == 2 })
+	if l.count(orph) != 2 { // the link idled out between sweeps
+		t.Fatalf("%d connections", l.count(orph))
+	}
+}
+
+func TestSeedRestoresTimesWithoutConnecting(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	at := l.clock.Now().Add(-time.Hour)
+	l.m.Seed(Snapshot{Key: k, State: Reachable, LastCheck: at, LastSync: at})
+	s, _ := l.m.Snapshot(k)
+	if s.State != Disconnected || s.Connected || !s.LastSync.Equal(at) || l.total() != 0 {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestNotifyReportsChanges(t *testing.T) {
+	var mu sync.Mutex
+	var states []State
+	l := newLab(t, func(c *Config) {
+		c.Notify = func(s Snapshot) { mu.Lock(); states = append(states, s.State); mu.Unlock() }
+	})
+	k := l.add("i1", "m")
+	if _, err := l.m.Refresh(context.Background(), k); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []State{NeverChecked, Probing, Reachable}
+	if len(states) < 3 || states[0] != want[0] || states[1] != want[1] || states[len(states)-1] != Reachable {
+		t.Fatalf("%v", states)
+	}
+}
+
+func TestClassifyDeployErrors(t *testing.T) {
+	st, p, retry := classify(&deploy.Error{Kind: deploy.ErrNoExec, Guidance: "g"})
+	if st != ActionNeeded || retry || p.Code != "noexec" {
+		t.Fatalf("%v %v %v", st, p, retry)
+	}
+	st, _, retry = classify(&deploy.Error{Kind: deploy.ErrStart, Retry: true})
+	if st != Disconnected || !retry {
+		t.Fatal("start failure should retry")
+	}
+	st, _, retry = classify(&openssh.Error{Kind: openssh.ErrAuthentication})
+	if st != ActionNeeded || retry {
+		t.Fatal("authentication must not be retried")
+	}
+}

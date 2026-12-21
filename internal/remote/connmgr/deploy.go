@@ -1,0 +1,26 @@
+package connmgr
+
+import (
+	"context"
+
+	"github.com/apogeedev/lunar/internal/remote/deploy"
+)
+
+// DeployLink is the Link of a deploy session; use Session for calls.
+type DeployLink struct{ Session *deploy.Session }
+
+func (l *DeployLink) Done() <-chan struct{} { return l.Session.Conn.Done() }
+func (l *DeployLink) Close() error          { return l.Session.Conn.Close() }
+
+type deployer struct{ d *deploy.Deployer }
+
+// Deploy connects with d, which installs and starts the relay as needed.
+func Deploy(d *deploy.Deployer) Connector { return deployer{d} }
+
+func (c deployer) Connect(ctx context.Context, t deploy.Target, g deploy.Grant, p func(deploy.Stage)) (Link, error) {
+	s, err := c.d.Connect(ctx, t, g, p)
+	if err != nil {
+		return nil, err
+	}
+	return &DeployLink{Session: s}, nil
+}

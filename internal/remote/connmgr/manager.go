@@ -1,0 +1,660 @@
+package connmgr
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/remote/deploy"
+)
+
+// Manager schedules connections. It is safe for concurrent use.
+type Manager struct {
+	cfg    Config
+	clock  Clock
+	ctx    context.Context
+	cancel context.CancelFunc
+	slots  chan struct{}
+
+	mu         sync.Mutex
+	closed     bool
+	entries    map[Key]*entry
+	connectors map[string]Connector
+	sweep      Timer
+	pending    []Snapshot
+}
+
+type entry struct {
+	key    Key
+	target deploy.Target
+	grant  deploy.Grant
+
+	state      State
+	problem    *Problem
+	lastCheck  time.Time
+	lastSync   time.Time
+	lastClean  time.Time
+	failedAt   time.Time
+	nextRetry  time.Time
+	prevState  State
+	link       Link
+	leases     int
+	attempt    *attempt
+	retry      Timer
+	retryGen   int
+	idle       Timer
+	idleGen    int
+	sweeping   bool
+	retryable  bool // the last failure may be retried by itself
+	everFailed bool
+}
+
+type attempt struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	keep    bool // wanted by the inventory, so no waiter leaving cancels it
+	link    Link
+	err     error
+}
+
+// New returns a Manager. It connects to nothing until Start, and then only to
+// what the inventory needs.
+func New(cfg Config) *Manager {
+	if cfg.Clock == nil {
+		cfg.Clock = realClock{}
+	}
+	if cfg.MaxParallel <= 0 {
+		cfg.MaxParallel = 4
+	}
+	if cfg.RetryInterval <= 0 {
+		cfg.RetryInterval = 60 * time.Second
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 2 * time.Minute
+	}
+	if cfg.OnDemandGap <= 0 {
+		cfg.OnDemandGap = 5 * time.Second
+	}
+	if cfg.CleanupInterval <= 0 {
+		cfg.CleanupInterval = 5 * time.Minute
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Manager{cfg: cfg, clock: cfg.Clock, ctx: ctx, cancel: cancel,
+		slots: make(chan struct{}, cfg.MaxParallel), entries: map[Key]*entry{}, connectors: map[string]Connector{}}
+}
+
+// unlock releases the lock and then reports the changes made under it.
+func (m *Manager) unlock() {
+	p := m.pending
+	m.pending = nil
+	m.mu.Unlock()
+	if m.cfg.Notify != nil {
+		for _, s := range p {
+			m.cfg.Notify(s)
+		}
+	}
+}
+
+func (m *Manager) snap(e *entry) Snapshot {
+	s := Snapshot{Key: e.key, Destination: e.target.Destination, State: e.state, Connected: e.link != nil,
+		LastCheck: e.lastCheck, LastSync: e.lastSync, NextRetry: e.nextRetry, LastCleanup: e.lastClean}
+	if e.problem != nil {
+		p := *e.problem
+		s.Problem = &p
+	}
+	return s
+}
+
+func (m *Manager) changed(e *entry) { m.pending = append(m.pending, m.snap(e)) }
+
+// Register adds a machine, or updates its target and grant. It connects to
+// nothing. A grant is that of the profile for this machine, from deploy.Confirm.
+func (m *Manager) Register(t deploy.Target, g deploy.Grant) Key {
+	k := Key{t.Identity.Installation, t.Identity.Machine}
+	m.mu.Lock()
+	defer m.unlock()
+	if m.closed {
+		return k
+	}
+	e := m.entries[k]
+	if e == nil {
+		e = &entry{key: k, state: NeverChecked}
+		m.entries[k] = e
+	}
+	e.target, e.grant = t, g
+	m.changed(e)
+	return k
+}
+
+// Seed restores what was known before a restart: checks and syncs, never a
+// connection. It does nothing for a machine that is not registered.
+func (m *Manager) Seed(s Snapshot) {
+	m.mu.Lock()
+	defer m.unlock()
+	e := m.entries[s.Key]
+	if e == nil || e.state != NeverChecked || e.attempt != nil {
+		return
+	}
+	switch s.State {
+	case Reachable, Disconnected, Unsupported, ActionNeeded:
+		e.state = s.State
+		if s.State == Reachable {
+			e.state = Disconnected // nothing is connected yet
+		}
+	}
+	e.lastCheck, e.lastSync, e.lastClean = s.LastCheck, s.LastSync, s.LastCleanup
+	if s.Problem != nil {
+		p := *s.Problem
+		e.problem = &p
+	}
+	e.retryable = e.state == Disconnected
+	m.changed(e)
+}
+
+// Snapshot returns the cached state of a machine. It does no I/O.
+func (m *Manager) Snapshot(k Key) (Snapshot, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.entries[k]
+	if e == nil {
+		return Snapshot{}, false
+	}
+	return m.snap(e), true
+}
+
+// Snapshots returns the cached state of a profile's machines, in machine
+// order. It does no I/O.
+func (m *Manager) Snapshots(installation string) []Snapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Snapshot
+	for k, e := range m.entries {
+		if k.Installation == installation {
+			out = append(out, m.snap(e))
+		}
+	}
+	slices.SortFunc(out, func(a, b Snapshot) int {
+		switch {
+		case a.Key.Machine < b.Key.Machine:
+			return -1
+		case a.Key.Machine > b.Key.Machine:
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+// MarkSynced records that history was synced over the machine's link.
+func (m *Manager) MarkSynced(k Key) {
+	m.mu.Lock()
+	defer m.unlock()
+	if e := m.entries[k]; e != nil {
+		e.lastSync = m.clock.Now().UTC()
+		m.changed(e)
+	}
+}
+
+// Start begins the scheduled cleanup and connects for what the inventory
+// needs. Saved machines with no live, unresolved or terminating run stay
+// untouched.
+func (m *Manager) Start() {
+	m.mu.Lock()
+	if m.closed || m.sweep != nil {
+		m.mu.Unlock()
+		return
+	}
+	m.sweep = m.clock.AfterFunc(m.cfg.CleanupInterval, m.sweepDue)
+	m.mu.Unlock()
+	m.Reconcile()
+}
+
+// Reconcile compares the inventory with the connections: it connects for new
+// demand, and lets go of a link nothing needs. Call it when runs change.
+func (m *Manager) Reconcile() {
+	for _, k := range m.keys() {
+		m.reconcile(k)
+	}
+}
+
+func (m *Manager) keys() []Key {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.SortedFunc(func(yield func(Key) bool) {
+		for k := range m.entries {
+			if !yield(k) {
+				return
+			}
+		}
+	}, func(a, b Key) int {
+		if a.Installation != b.Installation {
+			if a.Installation < b.Installation {
+				return -1
+			}
+			return 1
+		}
+		if a.Machine < b.Machine {
+			return -1
+		} else if a.Machine > b.Machine {
+			return 1
+		}
+		return 0
+	})
+}
+
+func (m *Manager) reconcile(k Key) {
+	wants := m.cfg.Inventory.Demand(k).Wants()
+	m.mu.Lock()
+	defer m.unlock()
+	e := m.entries[k]
+	if e == nil || m.closed {
+		return
+	}
+	if !wants {
+		m.armIdle(e)
+		return
+	}
+	m.stopIdle(e)
+	if e.attempt != nil {
+		e.attempt.keep = true
+		return
+	}
+	// A pending retry stays: it is the delay that prevents a storm.
+	if e.link == nil && e.retry == nil && (e.state == NeverChecked || e.retryable) {
+		m.begin(e, true)
+	}
+}
+
+// Wake tells the manager the computer woke from sleep: whatever the
+// inventory needs and has no link is tried at once, ignoring the retry delay.
+// Machines that need the user's action are left for a refresh.
+func (m *Manager) Wake() {
+	for _, k := range m.keys() {
+		wants := m.cfg.Inventory.Demand(k).Wants()
+		m.mu.Lock()
+		e := m.entries[k]
+		if e != nil && !m.closed && wants && e.link == nil && e.attempt == nil && (e.state == NeverChecked || e.retryable) {
+			m.begin(e, true)
+		}
+		m.unlock()
+	}
+}
+
+// begin starts the shared attempt of e. m.mu is held.
+func (m *Manager) begin(e *entry, keep bool) *attempt {
+	m.stopRetry(e)
+	ctx, cancel := context.WithCancel(m.ctx)
+	a := &attempt{done: make(chan struct{}), cancel: cancel, keep: keep}
+	e.attempt = a
+	e.prevState = e.state
+	e.state = Probing
+	m.changed(e)
+	c := m.connector(e.key.Installation)
+	t, g := e.target, e.grant
+	go m.run(ctx, e, a, c, t, g)
+	return a
+}
+
+func (m *Manager) connector(installation string) Connector {
+	c, ok := m.connectors[installation]
+	if !ok {
+		c = m.cfg.Connectors(installation)
+		m.connectors[installation] = c
+	}
+	return c
+}
+
+func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t deploy.Target, g deploy.Grant) {
+	var link Link
+	var err error
+	select {
+	case m.slots <- struct{}{}:
+		link, err = c.Connect(ctx, t, g, nil)
+		<-m.slots
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	wants := m.cfg.Inventory.Demand(e.key).Wants()
+
+	m.mu.Lock()
+	defer m.unlock()
+	now := m.clock.Now().UTC()
+	e.attempt = nil
+	cancelled := ctx.Err() != nil
+	a.cancel()
+	switch {
+	case m.entries[e.key] != e || m.closed || (cancelled && err == nil):
+		// Stopped or removed while connecting: leave nothing behind.
+		if link != nil {
+			link.Close()
+		}
+		if m.entries[e.key] == e {
+			e.state = e.prevState
+			m.changed(e)
+		}
+		a.err = errors.Join(ErrClosed, err)
+		if cancelled {
+			a.err = context.Canceled
+		}
+	case cancelled || err != nil && errors.Is(err, context.Canceled):
+		e.state = e.prevState
+		m.changed(e)
+		a.err = context.Canceled
+	case err != nil:
+		st, p, retry := classify(err)
+		e.state, e.problem, e.retryable = st, &p, retry
+		e.lastCheck, e.failedAt = now, now
+		e.everFailed = true
+		a.err = err
+		if retry && wants {
+			m.armRetry(e)
+		}
+		m.changed(e)
+	default:
+		e.state, e.problem, e.retryable = Reachable, nil, true
+		e.lastCheck = now
+		e.link = link
+		a.link = link
+		go m.watch(e, link)
+		if !wants && e.leases == 0 && a.waiters == 0 {
+			m.armIdle(e)
+		}
+		m.changed(e)
+	}
+	close(a.done)
+}
+
+// watch notices the end of a link.
+func (m *Manager) watch(e *entry, l Link) {
+	<-l.Done()
+	wants := m.cfg.Inventory.Demand(e.key).Wants()
+	m.mu.Lock()
+	defer m.unlock()
+	if e.link != l {
+		return // closed by the manager
+	}
+	e.link = nil
+	m.stopIdle(e)
+	now := m.clock.Now().UTC()
+	e.state, e.lastCheck, e.failedAt = Disconnected, now, now
+	e.problem = &Problem{Code: "connection_lost", Detail: "the connection to the machine ended"}
+	e.retryable = true
+	if wants && !m.closed && m.entries[e.key] == e {
+		m.armRetry(e)
+	}
+	m.changed(e)
+}
+
+func (m *Manager) armRetry(e *entry) {
+	m.stopRetry(e)
+	e.retryGen++
+	gen := e.retryGen
+	e.nextRetry = m.clock.Now().Add(m.cfg.RetryInterval).UTC()
+	e.retry = m.clock.AfterFunc(m.cfg.RetryInterval, func() { m.retryDue(e, gen) })
+}
+
+func (m *Manager) stopRetry(e *entry) {
+	if e.retry != nil {
+		e.retry.Stop()
+		e.retry = nil
+	}
+	e.retryGen++
+	e.nextRetry = time.Time{}
+}
+
+func (m *Manager) retryDue(e *entry, gen int) {
+	wants := m.cfg.Inventory.Demand(e.key).Wants()
+	m.mu.Lock()
+	defer m.unlock()
+	if e.retryGen != gen || m.closed || m.entries[e.key] != e {
+		return
+	}
+	e.retry, e.nextRetry = nil, time.Time{}
+	if wants && e.link == nil && e.attempt == nil {
+		m.begin(e, true)
+	} else {
+		m.changed(e)
+	}
+}
+
+func (m *Manager) armIdle(e *entry) {
+	if e.link == nil || e.leases > 0 || e.idle != nil {
+		return
+	}
+	e.idleGen++
+	gen := e.idleGen
+	e.idle = m.clock.AfterFunc(m.cfg.IdleTimeout, func() { m.idleDue(e, gen) })
+}
+
+func (m *Manager) stopIdle(e *entry) {
+	if e.idle != nil {
+		e.idle.Stop()
+		e.idle = nil
+	}
+	e.idleGen++
+}
+
+func (m *Manager) idleDue(e *entry, gen int) {
+	wants := m.cfg.Inventory.Demand(e.key).Wants()
+	m.mu.Lock()
+	defer m.unlock()
+	if e.idleGen != gen {
+		return
+	}
+	e.idle = nil
+	if wants || e.leases > 0 || e.link == nil {
+		return
+	}
+	l := e.link
+	e.link = nil
+	l.Close()
+	m.changed(e)
+}
+
+// Lease is a use of a machine's link; release it when done. The link stays
+// open at least that long.
+type Lease struct {
+	m    *Manager
+	e    *entry
+	link Link
+	once sync.Once
+}
+
+// Link is the connection.
+func (l *Lease) Link() Link { return l.link }
+
+// Release gives the link back. It is safe to call more than once.
+func (l *Lease) Release() {
+	l.once.Do(func() {
+		wants := l.m.cfg.Inventory.Demand(l.e.key).Wants()
+		l.m.mu.Lock()
+		defer l.m.unlock()
+		l.e.leases--
+		if !wants {
+			l.m.armIdle(l.e)
+		}
+	})
+}
+
+// Acquire returns the link of a machine for an action of the user, such as a
+// selection, onboarding or a read-only file request, connecting if needed.
+// Requests for one machine share a single attempt. Soon after a failure it
+// answers with that failure instead of dialing again.
+func (m *Manager) Acquire(ctx context.Context, k Key) (*Lease, error) {
+	return m.acquire(ctx, k, false)
+}
+
+// Refresh checks a machine now, whatever delay or earlier failure there was,
+// sharing an attempt already under way. The machine is left connected only
+// while something needs it. The snapshot is the result, success or not.
+func (m *Manager) Refresh(ctx context.Context, k Key) (Snapshot, error) {
+	l, err := m.acquire(ctx, k, true)
+	if l != nil {
+		l.Release()
+	}
+	s, ok := m.Snapshot(k)
+	if !ok && err == nil {
+		err = ErrUnknown
+	}
+	return s, err
+}
+
+func (m *Manager) acquire(ctx context.Context, k Key, manual bool) (*Lease, error) {
+	m.mu.Lock()
+	e := m.entries[k]
+	switch {
+	case e == nil:
+		m.mu.Unlock()
+		return nil, ErrUnknown
+	case m.closed:
+		m.mu.Unlock()
+		return nil, ErrClosed
+	case e.link != nil:
+		e.leases++
+		m.stopIdle(e)
+		if manual {
+			e.lastCheck = m.clock.Now().UTC()
+			m.changed(e)
+		}
+		l := &Lease{m: m, e: e, link: e.link}
+		m.unlock()
+		return l, nil
+	}
+	a := e.attempt
+	if a == nil {
+		if !manual && e.everFailed && e.state != NeverChecked && m.clock.Now().Before(e.failedAt.Add(m.cfg.OnDemandGap)) {
+			m.mu.Unlock()
+			return nil, ErrCoolingDown
+		}
+		a = m.begin(e, false)
+	}
+	a.waiters++
+	m.unlock()
+
+	select {
+	case <-a.done:
+	case <-ctx.Done():
+		m.mu.Lock()
+		a.waiters--
+		if a.waiters == 0 && !a.keep {
+			a.cancel()
+		}
+		m.mu.Unlock()
+		return nil, ctx.Err()
+	}
+	m.mu.Lock()
+	defer m.unlock()
+	a.waiters--
+	if a.err != nil {
+		return nil, a.err
+	}
+	if e.link == nil || e.link != a.link {
+		return nil, ErrClosed
+	}
+	e.leases++
+	m.stopIdle(e)
+	return &Lease{m: m, e: e, link: e.link}, nil
+}
+
+// Remove forgets one machine, closing its link.
+func (m *Manager) Remove(k Key) {
+	m.mu.Lock()
+	defer m.unlock()
+	m.drop(k)
+}
+
+// StopProfile forgets every machine of a stopped profile: attempts are
+// cancelled, timers stopped and links closed, and nothing reconnects. Remote
+// agents keep running. Register machines again when the profile starts.
+func (m *Manager) StopProfile(installation string) {
+	m.mu.Lock()
+	defer m.unlock()
+	for k := range m.entries {
+		if k.Installation == installation {
+			m.drop(k)
+		}
+	}
+	delete(m.connectors, installation)
+}
+
+func (m *Manager) drop(k Key) {
+	e := m.entries[k]
+	if e == nil {
+		return
+	}
+	m.stopRetry(e)
+	m.stopIdle(e)
+	if e.attempt != nil {
+		e.attempt.cancel()
+	}
+	if l := e.link; l != nil {
+		e.link = nil
+		l.Close()
+	}
+	delete(m.entries, k)
+}
+
+// Close stops everything. Agents on the machines keep running.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	defer m.unlock()
+	if m.closed {
+		return
+	}
+	m.closed = true
+	m.cancel()
+	if m.sweep != nil {
+		m.sweep.Stop()
+	}
+	for k := range m.entries {
+		m.drop(k)
+	}
+}
+
+// sweepDue runs the orphan cleanup, on its own schedule.
+func (m *Manager) sweepDue() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.sweep = m.clock.AfterFunc(m.cfg.CleanupInterval, m.sweepDue)
+	m.mu.Unlock()
+	if m.cfg.Cleanup == nil {
+		return
+	}
+	for _, k := range m.keys() {
+		if !m.cfg.Inventory.Demand(k).Orphans {
+			continue
+		}
+		m.mu.Lock()
+		e := m.entries[k]
+		start := e != nil && !e.sweeping
+		if start {
+			e.sweeping = true
+		}
+		m.mu.Unlock()
+		if start {
+			go m.cleanup(k, e)
+		}
+	}
+}
+
+func (m *Manager) cleanup(k Key, e *entry) {
+	defer func() { m.mu.Lock(); e.sweeping = false; m.mu.Unlock() }()
+	l, err := m.acquire(m.ctx, k, false)
+	if err != nil {
+		return
+	}
+	defer l.Release()
+	if err := m.cfg.Cleanup(m.ctx, k, l.Link()); err != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.unlock()
+	e.lastClean = m.clock.Now().UTC()
+	m.changed(e)
+}
