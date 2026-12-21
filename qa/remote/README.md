@@ -1,14 +1,14 @@
 # Checks of remote runs
 
-Whole conversations with the scripted agent of `internal/relayfixture`, through
-fixture builds of Lunar and its relay. No model, account or provider is involved,
-and Lunar is given no installed runtime. How remote runs work is in
+The lab runs scripted agents and deterministic provider stand-ins. Each Lunar
+profile starts without a local runtime. How remote runs work is in
 [SSH_REMOTE_RUNS.md](../../docs/SSH_REMOTE_RUNS.md).
 
 | File | |
 | --- | --- |
 | `check.mjs` | The flow in two directories, without SSH, or over it on a host you name. |
 | `journey.mjs` | The first conversation over real SSH, on a host of the [SSH lab](../ssh/README.md) that it starts and removes. |
+| `providers.mjs` | Normal host API launches with the production relay and three offline provider fixtures. |
 | `agent-forwarding.mjs` | OpenSSH agent forwarding through a relay reconnect on a dedicated variant of the disposable lab. |
 | `harness.mjs` | What `journey.mjs` is made of, for further checks. |
 | `bundle` | Builds the fixture relays for both Linux targets. |
@@ -56,6 +56,55 @@ local process of it may be left.
 
 The first lines say which distribution and architecture the host has, and whether
 that is native to the Docker engine or emulated.
+
+## Production provider journey
+
+```sh
+make ssh-providers
+make ssh-providers SSH_JOURNEY_ARGS="--platform linux/amd64"
+```
+
+This uses the browser CLI's production host API with a verified OpenSSH route
+and the production relay bundle. Go, Node.js and Docker are required. Docker
+may fetch the lab image and `node:24-bookworm-slim` before the run. The Node
+container runs with networking disabled and supplies only the interpreter.
+The Linux lab keeps its outbound block in force. The providers use the Claude
+and Codex TUI fixtures and the authenticated OpenCode HTTP/SSE fixture shared
+with `cmd/lunar-relay/opencode_test.go`.
+
+The journey uses two disposable profiles on one host. It exercises start at
+the initial trust prompt, output during a partition, cancellation and delivery
+of queued input across a partition with an outstanding approval, stale
+answers, plan approval, interruption, a same-target native fork, and stop.
+The delegated board case compares online access with a stale own-card cache,
+refuses a sibling card, and makes the fixture exit offline after queuing its
+note. Reconnection requires one board write or one explicit transcript
+refusal. Revoking and granting trust again leaves the old run unauthorized.
+A container restart removes the test processes while retaining their disk,
+so the old orphan can be reconciled while the card gets a replacement. The
+journey also checks that uninstalling one profile leaves the sibling usable.
+The container, local processes and temporary profiles are removed on exit.
+
+The elapsed HTTP stop time is reported separately from the exact two 200 ms
+attempt budgets. The focused tests below check deadlines, 60 s retry and
+24-hour capped backoff using fake time. They also cover journal corruption,
+relay upgrades, and the export made by the desktop coordinator and opened by
+the browser CLI with an observable SSH command.
+
+```sh
+go test ./internal/remotehost -run '^TestStopBudgetIncludesConnectionWait$'
+go test ./internal/runs -run '^TestRemoteStopDecisionAndScheduleSurviveRestart$'
+go test ./internal/remote/connmgr -run '^TestLiveRetryEveryMinute$'
+go test ./internal/relay/journal -run '^TestDamagedFileIsRefusedUnchanged$'
+go test ./internal/remote/deploy -run '^TestUpgrade(FromBeforeHandover)?$'
+go test ./cmd/lunar -run '^TestExportIsIndependentAndTheCLIServesIt$'
+```
+
+An emulated journey tests the Linux executable for the reported architecture.
+Host files supplied by the emulator, such as Rosetta's cache, are outside relay
+cleanup checks. The container restart exercises process loss with retained
+storage. A physical reboot and dropping an individual operation's reply are
+outside this journey's failure injection.
 
 ## Agent forwarding after SSH reconnect
 
@@ -181,4 +230,5 @@ try {
   machines: Docker Desktop's port proxy is in between.
 - `linux/amd64` was only tried emulated, by Rosetta on an Apple silicon Mac. Docker on
   Linux was not tried.
-- Runs are launched by the fixture route: the product has no control for it yet.
+- `journey.mjs` uses a synthetic runtime. `providers.mjs` uses the production
+  launch route with stand-ins for the installed provider programs.

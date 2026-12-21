@@ -122,7 +122,7 @@ The other commands:
 | `lab.sh ssh NAME [CMD…]` | ssh with the lab config; extra `ssh` options may follow `NAME` |
 | `lab.sh disconnect NAME` | kills the lab user's `sshd` session processes; every open connection closes at once, tmux and its agents live on |
 | `lab.sh partition NAME on` / `off` | drops, or passes again, inbound packets to port 22; open connections hang until a keepalive gives up, new ones time out |
-| `lab.sh restart NAME` | restarts the host: every process and `/tmp` go, home and host key stay; the loopback port may change |
+| `lab.sh restart NAME` | restarts the host: every process and `/tmp` go, home and host key stay. Use `up --port PORT` to keep the published loopback port across restart. |
 | `lab.sh down` | removes this lab's hosts and networks, then what the lab made in its directory, then the directory if it is left empty. A directory that is not a lab is refused and left alone. If Docker cannot be reached, it fails and keeps everything, so run it again |
 | `lab.sh prune` | removes every lab host and network on this Docker engine, other people's labs included. It also removes each pruned host's alias from its lab directory, if it can find that directory |
 

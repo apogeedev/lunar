@@ -72,6 +72,10 @@ func serveOpenCodeFixture(t *testing.T, args []string) {
 	}
 	defer listener.Close()
 	session := "ses_" + args[4]
+	systemPrefix := os.Getenv("LUNAR_OC_FIXTURE_SYSTEM_PREFIX")
+	if systemPrefix == "" {
+		systemPrefix = "You were started from Lunar.\n"
+	}
 	const command = "printf fixture"
 	const patch = "--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-old\n+new"
 	tool := ocJSON{"id": "edit", "callID": "edit-call", "type": "tool", "tool": "edit",
@@ -141,7 +145,7 @@ func serveOpenCodeFixture(t *testing.T, args []string) {
 			cwd, err := os.Getwd()
 			bdd, _ := exec.LookPath("bdd")
 			if json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Parts) != 1 ||
-				!strings.HasPrefix(in.System, "You were started from Lunar.\n") || in.Variant != "high" ||
+				!strings.HasPrefix(in.System, systemPrefix) || in.Variant != "high" ||
 				in.Model.ProviderID != "lab" || in.Model.ModelID != "m" ||
 				err != nil || cwd != os.Getenv("LUNAR_OC_FIXTURE_CWD") ||
 				bdd == "" || bdd != os.Getenv("LUNAR_BDD") || os.Getenv("BDD_WORKSPACE") == "" {

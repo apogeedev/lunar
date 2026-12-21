@@ -47,7 +47,10 @@ function claude() {
     lines().on("line", (line) => {
       const request = JSON.parse(line);
       if (request.type !== "control_request") { log("unexpected user turn"); process.exit(1); }
-      const models = Array.from({ length: 12 }, (_, i) => ({ value: `claude-fixture-${i + 1}`, displayName: `Claude Fixture ${i + 1}` }));
+      const models = Array.from({ length: 12 }, (_, i) => ({
+        value: `claude-fixture-${i + 1}`, displayName: `Claude Fixture ${i + 1}`,
+        supportsEffort: true, supportedEffortLevels: ["high"],
+      }));
       say({ type: "control_response", response: { subtype: "success", request_id: request.request_id, response: { models } } });
     });
   } else process.exit(2);

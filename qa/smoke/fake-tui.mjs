@@ -204,6 +204,19 @@ function claudeRelayInterrupt() {
   };
 }
 
+// The real-SSH journey controls the link from outside this pane. The fixture
+// executes a fixed QA script with the actual delegated bdd environment.
+function delegatedBoard() {
+  const timer = setInterval(() => {
+    const script = join(dir, "board-control");
+    if (!existsSync(script)) return;
+    clearInterval(timer);
+    execFileSync("/bin/sh", [script], { cwd: process.cwd() });
+    writeFileSync(join(dir, "board-done"), String(process.pid));
+    process.exit(0);
+  }, 50);
+}
+
 // `options` are the dialog's rows; `records` overrides what Enter records.
 function claudePlan(options = ["Yes, and auto-accept edits", "Yes, and manually approve edits", "Tell Claude what to change"], records) {
   const end = toolUse("ExitPlanMode", { plan: "## Steps\n\n1. Build" });
@@ -363,7 +376,7 @@ const scenarios = {
   silent: () => codexQuestions(false, () => null),
   ...(codexRelay ? { relayturn: codexRelayTurn, relayinterrupt: codexRelayInterrupt } : {}),
 };
-if (claudeRelay) Object.assign(scenarios, { stream: claudeRelayTurn, interrupt: claudeRelayInterrupt });
+if (claudeRelay) Object.assign(scenarios, { stream: claudeRelayTurn, interrupt: claudeRelayInterrupt, delegated: delegatedBoard });
 
 let turns = 0;
 function start(text) {

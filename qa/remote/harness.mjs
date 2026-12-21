@@ -75,14 +75,18 @@ export class Lab {
   #script(argv, opts) {
     return run(labScript, argv, { ...opts, env: { ...process.env, LUNAR_SSH_LAB_DIR: this.dir } });
   }
-  async up({ distro = "debian", platform } = {}) {
+  async up({ distro = "debian", platform, port } = {}) {
     // The first build of the image may take minutes.
-    await this.#script(["up", "--name", this.name, "--distro", distro, ...(platform ? ["--platform", platform] : [])], { seconds: 1200 });
+    const argv = ["up", "--name", this.name, "--distro", distro];
+    if (platform) argv.push("--platform", platform);
+    if (port) argv.push("--port", String(port));
+    await this.#script(argv, { seconds: 1200 });
     this.container = fs.readFileSync(path.join(this.dir, "hosts", this.name), "utf8").trim();
   }
   down() { return this.#script(["down"], { seconds: 180, cleanup: true }); }
   disconnect() { return this.#script(["disconnect", this.name]); }
   partition(state) { return this.#script(["partition", this.name, state]); }
+  restart() { return this.#script(["restart", this.name], { seconds: 90 }); }
   ssh(command, input) { return run("/usr/bin/ssh", ["-F", this.config, this.alias, command], { input }); }
 
   // look runs a shell command as the lab's user without SSH, so that the host can be
@@ -119,14 +123,25 @@ export class Lab {
   }
 }
 
-// Lunar is one fixture Lunar on a data root of its own: a local profile.
+// Lunar runs on a data root of its own: a local profile.
 export class Lunar {
-  constructor({ name, binary, relays, dir, sshConfig }) {
+  constructor({ name, binary, relays, dir, sshConfig, production = false }) {
     Object.assign(this, { name, binary, data: path.join(dir, "data") });
     const home = path.join(dir, "home");
     for (const d of [this.data, home]) fs.mkdirSync(d, { recursive: true });
     this.env = { HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: dir, LANG: "en_US.UTF-8",
-      LUNAR_FIXTURE_REMOTE: "ssh", LUNAR_FIXTURE_SSH_CONFIG: sshConfig, LUNAR_RELAY_ASSETS: relays, LUNAR_FIXTURE_REMOTE_RETRY: "1s" };
+      LUNAR_RELAY_ASSETS: relays };
+    if (production) {
+      const bin = path.join(dir, "bin");
+      fs.mkdirSync(bin);
+      // Production resolves ssh on PATH. Pin it to the disposable lab config
+      // regardless of the invoking user's OpenSSH configuration.
+      fs.writeFileSync(path.join(bin, "ssh"), '#!/bin/sh\nexec /usr/bin/ssh -F "$QA_SSH_CONFIG" "$@"\n', { mode: 0o700 });
+      this.env.PATH = `${bin}:${this.env.PATH}`;
+      this.env.QA_SSH_CONFIG = sshConfig;
+    } else {
+      Object.assign(this.env, { LUNAR_FIXTURE_REMOTE: "ssh", LUNAR_FIXTURE_SSH_CONFIG: sshConfig, LUNAR_FIXTURE_REMOTE_RETRY: "1s" });
+    }
     this.log = "";
   }
 
@@ -164,7 +179,7 @@ export class Lunar {
 
   async call(method, route, body) {
     const headers = { "Content-Type": "application/json", ...(this.token && { "X-Lunar-Session": this.token }) };
-    const res = await fetch(this.address + route, { method, headers, body: body && JSON.stringify(body) });
+    const res = await fetch(this.address + route, { method, headers, body: body && JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
     const text = await res.text();
     return { status: res.status, body: text ? JSON.parse(text) : null };
   }
@@ -176,7 +191,10 @@ export class Lunar {
 
   // addDirectory sees a setup through as the user does, agreeing to what it asks.
   async addDirectory(destination, directory) {
-    let setup = await this.ok("POST", "/api/ssh/setups", { destination, directory });
+    return this.confirmSetup(await this.ok("POST", "/api/ssh/setups", { destination, directory }));
+  }
+
+  async confirmSetup(setup) {
     const asked = [];
     await until("the setup", async () => {
       setup = await this.ok("GET", `/api/ssh/setups/${setup.id}`);

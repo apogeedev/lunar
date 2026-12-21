@@ -3,7 +3,7 @@
 # only on 127.0.0.1, with credentials made at run time. See README.md.
 #
 #   lab.sh init                     make the lab directory only (no Docker call)
-#   lab.sh up [--name NAME] [--distro debian|ubuntu] [--empty] [--ipv6] [--platform P]
+#   lab.sh up [--name NAME] [--distro debian|ubuntu] [--empty] [--ipv6] [--platform P] [--port PORT]
 #   lab.sh env                      shell lines that put the lab's ssh first on PATH
 #   lab.sh status
 #   lab.sh ssh NAME [COMMAND...]    non-interactive unless COMMAND is empty
@@ -290,7 +290,7 @@ ensure_network() {
 }
 
 cmd_up() {
-  local name=main distro=debian empty=0 platform="" ipv6=0 c net=""
+  local name=main distro=debian empty=0 platform="" ipv6=0 c net="" port=""
   while [ $# -gt 0 ]; do
     case "$1" in
     --name) name=$2; shift 2 ;;
@@ -298,6 +298,11 @@ cmd_up() {
     --empty) empty=1; shift ;;
     --ipv6) ipv6=1; shift ;;
     --platform) platform=$2; shift 2 ;;
+    --port)
+      port=${2:-}
+      [[ "$port" =~ ^[1-9][0-9]{3,4}$ ]] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] ||
+        die "up: --port needs a loopback port between 1024 and 65535"
+      shift 2 ;;
     *) die "up: unknown argument $1" ;;
     esac
   done
@@ -317,7 +322,7 @@ cmd_up() {
     --label "$LABEL=$(lab_id)" --label "$LABEL.name=$name" --label "$LABEL.dir=$LAB_DIR" \
     --init --cap-add NET_ADMIN \
     --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 --tmpfs /run:rw,nosuid,nodev,mode=0755 \
-    -p 127.0.0.1::22 $net \
+    -p "127.0.0.1:$port:22" $net \
     -e LAB_AUTHORIZED_KEY="$(cat "$LAB_DIR/ssh/id_ed25519.pub")" -e LAB_FIXTURES=$((1 - empty)) \
     ${platform:+--platform "$platform"} "$(image_of "$distro" "$platform")" >/dev/null
   local status=$?

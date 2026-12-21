@@ -1,4 +1,4 @@
-.PHONY: build relay app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac ssh-lab ssh-journey
+.PHONY: build relay app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac ssh-lab ssh-journey ssh-providers
 
 build:
 	tools/build.sh
@@ -74,6 +74,9 @@ ssh-lab:
 # qa/remote/README.md.
 ssh-journey:
 	node qa/remote/journey.mjs --all $(SSH_JOURNEY_ARGS)
+
+ssh-providers:
+	node qa/remote/providers.mjs $(SSH_JOURNEY_ARGS)
 
 # Browser smoke tests of the packaged binary with temporary data roots. `smoke`
 # is the routine run, under two minutes; SMOKE_EXTRA=<name>,<name> adds scripts
