@@ -206,7 +206,7 @@ func (s *sshAccess) view(_ context.Context, m board.RemoteMachine) (sshMachine, 
 			}
 		}
 	}
-	switch _, err := s.launchable(m.ID, m.Destination); {
+	switch _, _, err := s.launchable(m.ID, m.Destination); {
 	case err == nil:
 		v.Launch.Allowed = true
 	default:

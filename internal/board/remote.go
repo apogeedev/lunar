@@ -101,9 +101,13 @@ type RemoteTarget struct {
 // RemoteLaunch is what a remote launch starts with, as PrepareLaunch is for a
 // local one: a snapshot of the target and the permission mode.
 type RemoteLaunch struct {
-	Installation   Installation
-	Machine        MachineID
-	Destination    string
+	Installation Installation
+	Machine      MachineID
+	Destination  string
+	// Identity names the machine and account that the user agreed to for the
+	// destination, as deploy.Remote.ID does. The board does not know it: whoever
+	// checks that agreement sets it.
+	Identity       string
 	Target         TargetID
 	Label          string // the directory's display text, for the run's history
 	Dir            string

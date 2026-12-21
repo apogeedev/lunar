@@ -724,6 +724,14 @@ type Lease struct {
 // Link is the connection.
 func (l *Lease) Link() Link { return l.link }
 
+// Remote is the machine and account that the link was made to. A link is never
+// kept for another: see Register.
+func (l *Lease) Remote() deploy.Remote {
+	l.m.mu.Lock()
+	defer l.m.mu.Unlock()
+	return l.e.grant.Remote
+}
+
 // Release gives the link back. It is safe to call more than once.
 func (l *Lease) Release() {
 	l.once.Do(func() {

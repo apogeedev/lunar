@@ -18,6 +18,10 @@ var (
 	// ErrRemoteDirectory means the machine has no usable directory where the
 	// target says.
 	ErrRemoteDirectory = errors.New("the remote directory is not available")
+	// ErrRemoteChanged means the SSH destination leads to another machine or
+	// account than the run's, or than a moment ago. That one cannot say anything
+	// about the run, and nothing was asked of it.
+	ErrRemoteChanged = errors.New("the SSH destination now leads to another machine")
 	// ErrRemoteLaunch means the machine refused a launch, or its process never
 	// started. The run's record says why.
 	ErrRemoteLaunch = errors.New("the remote run did not start")
@@ -36,7 +40,9 @@ type RemoteHost interface {
 	// nothing. The host asks again itself before it sends a launch.
 	Prepare(ctx context.Context, id board.TargetID) (board.RemoteLaunch, error)
 	// Directory asks the machine for the canonical path of where's directory,
-	// connecting to it if needed. A path is never judged on this computer.
+	// connecting to it if needed. The answer is that of the machine named by
+	// where.Identity, or the error ErrRemoteChanged. A path is never judged on this
+	// computer.
 	Directory(ctx context.Context, where board.RemoteLaunch) (string, error)
 	// Confirm waits a short time for the machine's word on a reserved run and
 	// returns the run. One that is still Reserved may be starting: its launch
@@ -67,7 +73,8 @@ type RemoteRequest struct {
 // anything is reserved while the machine cannot confirm the directory. From then
 // on the card is held, and what is sent to the machine is stored with the
 // reservation, so that a launch whose answer was lost is only ever repeated as it
-// was. Like Launch, it returns the run along with an error when one was reserved.
+// was, and only to the machine and account that confirmed the directory. Like
+// Launch, it returns the run along with an error when one was reserved.
 func (c *Controller) LaunchRemote(ctx context.Context, req RemoteRequest) (runs.Run, error) {
 	prompt, err := clean(req.Prompt)
 	if err != nil {
@@ -135,7 +142,7 @@ func (c *Controller) LaunchRemote(ctx context.Context, req RemoteRequest) (runs.
 		return runs.Run{}, err
 	}
 	run, err := c.runs.ReserveRemote(ctx, spec, runs.RemoteTarget{Installation: string(prepared.Installation),
-		Machine: string(prepared.Machine), Target: string(prepared.Target), Label: prepared.Label, Cwd: dir},
+		Machine: string(prepared.Machine), Identity: prepared.Identity, Target: string(prepared.Target), Label: prepared.Label, Cwd: dir, Trust: prepared.BoardTrust},
 		req.Key, &runs.Kickstart{RunID: runID, Input: runs.Input{Text: prompt, Wire: string(wire)}})
 	if run.ID == "" && errors.Is(err, runs.ErrConflict) {
 		if first, findErr := c.runs.ByKey(ctx, req.CardID, req.Key); findErr == nil {

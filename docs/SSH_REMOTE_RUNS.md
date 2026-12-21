@@ -30,7 +30,8 @@ product does not offer remote runs yet: only fixture builds can start one.
    first. While it does not, nothing is reserved and the launch fails.
 3. **Reservation.** The card is held, and the exact `LaunchArgs` are stored as the
    kickoff's wire text. They are never built again: a card edited since would make
-   them another request.
+   them another request. So is the identity of the machine and account that confirmed
+   the directory (`RemoteTarget.Identity`, from `deploy.Remote.ID`).
 4. **Launch.** The operation ID is asked about first (`operation.status`), and the
    launch is sent only if it never arrived. Consent is then asked for again. If it
    was taken back meanwhile, here or in another process, the run ends as
@@ -49,6 +50,25 @@ product does not offer remote runs yet: only fixture builds can start one.
 
 A run's generation stays 1: a relay binds a run once and keeps that through its own
 restarts. A relay that no longer knows a run it reported leaves it disconnected.
+
+## When the destination leads elsewhere
+
+The user can authorize another machine or account behind the same SSH destination.
+The machine record and its directories keep their IDs, but the runs reserved before
+belong to the earlier identity, and only that one can answer for them: that another
+relay does not know a launch does not mean that it never arrived. Before anything is
+asked or sent the connection's identity is compared with the run's, and before a
+launch is sent also that of the current consent. If they differ:
+
+- the run keeps its state and its card, `reserved` included, and is disconnected. A
+  notice in its record and the log say why. Nothing is asked of the other machine.
+- `Controller.End` and a launch caught by the change fail with
+  `launch.ErrRemoteChanged` (409 `remote_machine_changed`).
+- it goes on by itself once the destination leads to the earlier machine again and
+  that is authorized again.
+
+All of `deploy.Remote` counts, so a changed host name, port or user in the SSH
+configuration is another identity even if the machine is the same.
 
 ## Several processes
 

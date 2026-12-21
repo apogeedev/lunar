@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -109,6 +111,21 @@ type Remote struct {
 	Home string `json:"home"`
 	// Digest is that of openssh.Platform.Host.
 	Digest string `json:"digest"`
+}
+
+// ID is a digest that names this machine and account, for keeping with what
+// happens there: two have the same ID if they are equal. That of no machine is
+// empty.
+func (r Remote) ID() string {
+	if r == (Remote{}) {
+		return ""
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		panic(err) // it holds only text and a number
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func remoteOf(r openssh.Route, p openssh.Platform) Remote {

@@ -385,9 +385,11 @@ first three. For `plan_changed` the package lists may have been refreshed:
 - `sshAccess.PrepareLaunch(ctx, target)` is the only way to a remote launch. It
   fails with `ErrRelayConsent`, `ErrBoardTrust` or `ErrIdentityChanged`, reads the
   consent from disk, and contacts nothing. Call it when the run is reserved and
-  again before the launch is sent. Its `BoardTrust` goes into
-  `runs.RemoteTarget.Trust` at the reservation. Without it, or if the second call gives
-  another one, the run has no access to the board: do not launch it.
+  again before the launch is sent. `Identity` in its result names the machine and
+  account agreed to. `Lease.Remote().ID()` names the one a connection leads to, and
+  a run belongs to the one it was reserved on. `BoardTrust` names the trust that the
+  run gets its board access from. Both go into `runs.RemoteTarget` at the reservation.
+  If the second call gives another of either, do not launch that run.
 - `sshAccess.Lease(ctx, machine)` gives the connection. The directory still has to
   pass `remote.ValidateDir` before each launch.
 - Agents get their board access from the connection itself: `sshAccess` serves

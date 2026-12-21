@@ -11,6 +11,7 @@ import (
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/remote/connmgr"
 	"github.com/apogeedev/lunar/internal/runs"
 	"github.com/apogeedev/lunar/internal/runsync"
 )
@@ -21,11 +22,14 @@ type session struct {
 	machine string
 	cancel  context.CancelFunc
 	conn    *remote.Conn
+	lease   *connmgr.Lease // that of conn
 
 	// Only the session's loop uses these.
 	subscribed map[string]bool
 	// torn are runs some of whose events cannot be had any more.
 	torn map[string]bool
+	// displaced are runs of another machine that are recorded as such.
+	displaced map[string]bool
 
 	mu        sync.Mutex
 	launching map[string]bool
@@ -42,7 +46,7 @@ func (h *Host) serve(machine string) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{h: h, machine: machine, cancel: cancel, subscribed: map[string]bool{}, torn: map[string]bool{},
+	s := &session{h: h, machine: machine, cancel: cancel, subscribed: map[string]bool{}, torn: map[string]bool{}, displaced: map[string]bool{},
 		launching: map[string]bool{}, seen: map[string]remote.RunStatus{}, reported: map[string]string{}}
 	h.sessions[machine] = s
 	h.serving.Go(func() {
@@ -62,7 +66,7 @@ func (h *Host) serve(machine string) {
 			h.report(fmt.Errorf("a connector gave a %T", lease.Link()))
 			return
 		}
-		s.conn = link.Relay()
+		s.conn, s.lease = link.Relay(), lease
 		err = s.run(ctx)
 		if err != nil && ctx.Err() == nil {
 			h.report(fmt.Errorf("connection to machine %s: %w", machine, err))
@@ -113,9 +117,28 @@ func (s *session) pass(ctx context.Context, client *runsync.Client) (more bool, 
 		s.note("", err)
 		return true, nil
 	}
-	live := all[s.machine]
-	if len(live) == 0 {
+	if len(all[s.machine]) == 0 {
 		return false, nil
+	}
+	// What this relay does not know of the runs of another says nothing, so it is
+	// not even asked. A connection leads to one machine as long as it lasts.
+	var live []runs.Run
+	for _, run := range all[s.machine] {
+		if leadsTo(s.lease, run.Remote.Identity) {
+			live = append(live, run)
+			continue
+		}
+		s.note(run.ID, launch.ErrRemoteChanged)
+		if !s.displaced[run.ID] {
+			if _, err := s.h.cfg.Runs.RemoteDisplaced(ctx, run.ID); err != nil {
+				s.note(run.ID, err)
+				continue
+			}
+			s.displaced[run.ID] = true
+		}
+	}
+	if len(live) == 0 {
+		return true, nil
 	}
 	reply, err := s.h.call(ctx, s.conn, remote.Call{Op: remote.OpStatus})
 	var refused *remote.Error
@@ -348,6 +371,9 @@ func (s *session) send(ctx context.Context, id remote.LaunchIdentity) (remote.Re
 		return remote.Reply{}, err
 	case string(l.Machine) != run.Remote.Machine:
 		return remote.Reply{}, fmt.Errorf("remote directory %s is not on machine %s: %w", l.Target, run.Remote.Machine, runs.ErrConflict)
+	case l.Identity != run.Remote.Identity:
+		// Agreed to in another process: this connection is about to be replaced.
+		return remote.Reply{}, launch.ErrRemoteChanged
 	}
 	return s.h.call(ctx, s.conn, remote.Call{Op: remote.OpLaunch, Operation: id.Operation, Run: &id.RunRef, Args: json.RawMessage(in.Wire)})
 }

@@ -75,7 +75,7 @@ func (f *remoteFixture) tmuxCalls() string {
 }
 
 var labTarget = RemoteTarget{
-	Installation: "i0123456789abcdef0123456789abcdef", Machine: "m0123456789abcdef0123456789abcdef",
+	Installation: "i0123456789abcdef0123456789abcdef", Machine: "m0123456789abcdef0123456789abcdef", Identity: "lab-1",
 	Target: "t0123456789abcdef0123456789abcdef", Label: "lab: work", Cwd: "/srv/work", Trust: "trust1",
 }
 
@@ -177,10 +177,10 @@ func TestRemoteReservationHoldsTheCard(t *testing.T) {
 		where RemoteTarget
 	}{
 		"local directory":    {Spec{CardID: "d", Runtime: "claude", Cwd: "/tmp"}, labTarget},
-		"relative directory": {remoteSpec("d"), RemoteTarget{labTarget.Installation, labTarget.Machine, labTarget.Target, "", "srv", ""}},
-		"unclean directory":  {remoteSpec("d"), RemoteTarget{labTarget.Installation, labTarget.Machine, labTarget.Target, "", "/srv/../etc", ""}},
-		"no machine":         {remoteSpec("d"), RemoteTarget{labTarget.Installation, "", labTarget.Target, "", "/srv", ""}},
-		"machine with colon": {remoteSpec("d"), RemoteTarget{labTarget.Installation, "m:1", labTarget.Target, "", "/srv", ""}},
+		"relative directory": {remoteSpec("d"), RemoteTarget{Installation: labTarget.Installation, Machine: labTarget.Machine, Target: labTarget.Target, Cwd: "srv"}},
+		"unclean directory":  {remoteSpec("d"), RemoteTarget{Installation: labTarget.Installation, Machine: labTarget.Machine, Target: labTarget.Target, Cwd: "/srv/../etc"}},
+		"no machine":         {remoteSpec("d"), RemoteTarget{Installation: labTarget.Installation, Machine: "", Target: labTarget.Target, Cwd: "/srv"}},
+		"machine with colon": {remoteSpec("d"), RemoteTarget{Installation: labTarget.Installation, Machine: "m:1", Target: labTarget.Target, Cwd: "/srv"}},
 	} {
 		if _, err := f.m.ReserveRemote(ctx, tc.spec, tc.where, "", nil); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: %v", name, err)
@@ -647,6 +647,14 @@ func TestOlderStoreMigratesAsLocal(t *testing.T) {
 	again := f.run(run.ID)
 	if again.Remote == nil || *again.Remote != *run.Remote {
 		t.Fatalf("reopened %+v, want %+v", again.Remote, run.Remote)
+	}
+	// One from before the machine's identity was kept names none.
+	if _, err := f.m.store.db.Exec(`ALTER TABLE remote_runs DROP COLUMN remote_identity`); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	if again = f.run(run.ID); again.Remote == nil || again.Remote.Identity != "" || again.Remote.Operation != run.Remote.Operation {
+		t.Fatalf("upgraded %+v", again.Remote)
 	}
 	h, err := f.m.History(ctx, "c", "", 10)
 	if err != nil || len(h.Runs) != 2 || h.Runs[0].Remote == nil || h.Runs[1].Remote != nil {

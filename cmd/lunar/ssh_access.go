@@ -304,28 +304,28 @@ func (s *sshAccess) PrepareLaunch(ctx context.Context, id board.TargetID) (board
 	if err != nil {
 		return board.RemoteLaunch{}, err
 	}
-	if l.BoardTrust, err = s.launchable(l.Machine, l.Destination); err != nil {
+	if l.Identity, l.BoardTrust, err = s.launchable(l.Machine, l.Destination); err != nil {
 		return board.RemoteLaunch{}, err
 	}
 	return l, nil
 }
 
-// launchable returns the trust in a machine that its agents run under, or why
-// nothing may be launched there.
-func (s *sshAccess) launchable(id board.MachineID, destination string) (trust string, err error) {
+// launchable returns the ID of the remote identity on which launches are allowed,
+// and the trust in it that its agents run under, or why nothing may be launched.
+func (s *sshAccess) launchable(id board.MachineID, destination string) (identity, trust string, err error) {
 	r, ok, err := s.agreed(id, destination)
 	switch {
 	case err != nil:
-		return "", err
+		return "", "", err
 	case !ok:
-		return "", ErrRelayConsent
+		return "", "", ErrRelayConsent
 	case !r.Trusted():
-		return "", ErrBoardTrust
+		return "", "", ErrBoardTrust
 	}
 	if snap, ok := s.manager.Snapshot(s.key(id)); ok && snap.Problem != nil && snap.Problem.Code == codeIdentityChanged {
-		return "", ErrIdentityChanged
+		return "", "", ErrIdentityChanged
 	}
-	return r.Board.ID, nil
+	return r.Relay.Remote.ID(), r.Board.ID, nil
 }
 
 // boardAccess returns the trust under which agents on a machine may use the board
@@ -335,7 +335,8 @@ func (s *sshAccess) boardAccess(ctx context.Context, machine string) (trust stri
 	if err != nil {
 		return "", err
 	}
-	return s.launchable(m.ID, m.Destination)
+	_, trust, err = s.launchable(m.ID, m.Destination)
+	return trust, err
 }
 
 // Lease gives a connection to a machine that the user has authorized.

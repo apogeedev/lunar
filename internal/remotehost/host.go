@@ -5,7 +5,9 @@
 // The run store is the only state. A run is reserved there before anything is
 // sent, under an operation ID that its relay keeps, so whatever is interrupted,
 // here or on the way, is found out by asking for that ID. What was not answered
-// is unknown, never failed, and the run keeps its card.
+// is unknown, never failed, and the run keeps its card. Only the machine and account
+// that a run was reserved on can answer for it: when the user lets the SSH
+// destination lead to another, that one is asked nothing about the run.
 //
 // Any number of processes may have the data root open. One of them, the holder of
 // Config.Lock, follows the runs; when it ends another takes over from the store.
@@ -308,8 +310,9 @@ func (h *Host) report(err error) {
 	h.failures = append(h.failures, err)
 }
 
-// connect gives the connection to a machine for an action of the user.
-func (h *Host) connect(ctx context.Context, machine, target string) (*remote.Conn, func(), error) {
+// connect gives the connection to a machine for an action of the user, if it leads
+// to the machine and account that identity names.
+func (h *Host) connect(ctx context.Context, machine, target, identity string) (*remote.Conn, func(), error) {
 	if err := h.follow(ctx, machine, target); err != nil {
 		return nil, nil, err
 	}
@@ -317,12 +320,22 @@ func (h *Host) connect(ctx context.Context, machine, target string) (*remote.Con
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", launch.ErrRemoteUnavailable, err)
 	}
+	if !leadsTo(lease, identity) {
+		lease.Release()
+		return nil, nil, launch.ErrRemoteChanged
+	}
 	link, ok := lease.Link().(Link)
 	if !ok {
 		lease.Release()
 		return nil, nil, fmt.Errorf("a connector gave a %T", lease.Link())
 	}
 	return link.Relay(), lease.Release, nil
+}
+
+// leadsTo reports whether a connection is to the machine and account that
+// identity names. No name is no machine.
+func leadsTo(lease *connmgr.Lease, identity string) bool {
+	return identity != "" && lease.Remote().ID() == identity
 }
 
 // call makes one bounded call.
@@ -339,7 +352,7 @@ func (h *Host) Prepare(ctx context.Context, id board.TargetID) (board.RemoteLaun
 
 // Directory implements launch.RemoteHost.
 func (h *Host) Directory(ctx context.Context, where board.RemoteLaunch) (string, error) {
-	conn, release, err := h.connect(ctx, string(where.Machine), string(where.Target))
+	conn, release, err := h.connect(ctx, string(where.Machine), string(where.Target), where.Identity)
 	if err != nil {
 		// Connecting may have found another machine than the one allowed.
 		if _, refused := h.Prepare(ctx, where.Target); errors.Is(refused, launch.ErrRemoteNotAllowed) {
@@ -378,7 +391,7 @@ func (h *Host) End(ctx context.Context, run runs.Run) (runs.Run, error) {
 	if run.State == runs.Reserved {
 		return run, fmt.Errorf("the start of run %s is not confirmed yet: %w", run.ID, runs.ErrConflict)
 	}
-	conn, release, err := h.connect(ctx, run.Remote.Machine, run.Remote.Target)
+	conn, release, err := h.connect(ctx, run.Remote.Machine, run.Remote.Target, run.Remote.Identity)
 	if err != nil {
 		return run, err
 	}

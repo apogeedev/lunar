@@ -37,7 +37,8 @@ const remoteSchema = `CREATE TABLE IF NOT EXISTS remote_runs(
 	generation INTEGER NOT NULL,
 	relay_instance TEXT NOT NULL DEFAULT '',
 	sync_cursor TEXT NOT NULL DEFAULT '',
-	synced_seq INTEGER NOT NULL DEFAULT 0
+	synced_seq INTEGER NOT NULL DEFAULT 0,
+	remote_identity TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS remote_trust(
 	run_id TEXT PRIMARY KEY REFERENCES remote_runs(run_id),
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS remote_trust(
 const remoteColumn = `(SELECT json_object('installation', installation, 'machine', machine, 'target', target,
 		'label', target_label, 'cwd', remote_cwd, 'operation', operation, 'generation', generation,
 		'relay', relay_instance, 'cursor', sync_cursor, 'syncedSeq', synced_seq,
+		'identity', remote_identity,
 		'trust', (SELECT trust FROM remote_trust WHERE remote_trust.run_id = remote_runs.run_id))
 	FROM remote_runs WHERE remote_runs.run_id = runs.id)`
 
@@ -62,7 +64,12 @@ type RemoteTarget struct {
 	// Installation is the data root's installation, which owns the relay.
 	Installation string `json:"-"`
 	Machine      string `json:"machine"`
-	Target       string `json:"target"`
+	// Identity names the machine and account on which Cwd was found, as
+	// deploy.Remote.ID does. The user can let Machine's SSH destination lead to
+	// another one later; only this one can answer for the run. Empty, in a store
+	// from before it was kept, is no machine.
+	Identity string `json:"-"`
+	Target   string `json:"target"`
 	// Label is the target's label at the reservation.
 	Label string `json:"label"`
 	// Cwd is a directory on the remote machine, never one here.
@@ -103,26 +110,27 @@ func (r Remote) Ref(runID string) remote.RunRef {
 
 func scanRemote(raw string) (*Remote, error) {
 	var v struct {
-		Installation, Machine, Target, Label, Cwd, Operation, Relay, Cursor, Trust string
-		Generation, SyncedSeq                                                      uint64
+		Installation, Machine, Target, Label, Cwd, Operation, Relay, Cursor, Identity, Trust string
+		Generation, SyncedSeq                                                                uint64
 	}
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
 		return nil, fmt.Errorf("read remote run: %w", err)
 	}
 	return &Remote{
-		RemoteTarget: RemoteTarget{v.Installation, v.Machine, v.Target, v.Label, v.Cwd, v.Trust},
-		Operation:    v.Operation, Generation: v.Generation, Relay: v.Relay, Cursor: v.Cursor, SyncedSeq: v.SyncedSeq,
+		RemoteTarget: RemoteTarget{Installation: v.Installation, Machine: v.Machine, Identity: v.Identity,
+			Target: v.Target, Label: v.Label, Cwd: v.Cwd, Trust: v.Trust},
+		Operation: v.Operation, Generation: v.Generation, Relay: v.Relay, Cursor: v.Cursor, SyncedSeq: v.SyncedSeq,
 	}, nil
 }
 
 // sameTarget reports whether a run was reserved at where: both remote at the
-// same target and directory, or both local.
+// same target and directory of the same machine, or both local.
 func sameTarget(r *Remote, where *RemoteTarget) bool {
 	if r == nil || where == nil {
 		return r == nil && where == nil
 	}
 	return r.Installation == where.Installation && r.Machine == where.Machine &&
-		r.Target == where.Target && r.Cwd == where.Cwd
+		r.Identity == where.Identity && r.Target == where.Target && r.Cwd == where.Cwd
 }
 
 func (t RemoteTarget) validate() error {
@@ -146,9 +154,9 @@ func recordRemote(ctx context.Context, tx *sql.Tx, runID string, where RemoteTar
 	}
 	r := &Remote{RemoteTarget: where, Operation: "launch-" + op, Generation: 1}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO remote_runs
-		(run_id, installation, machine, target, target_label, remote_cwd, operation, generation)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		runID, r.Installation, r.Machine, r.Target, r.Label, r.Cwd, r.Operation, r.Generation); err != nil {
+		(run_id, installation, machine, target, target_label, remote_cwd, operation, generation, remote_identity)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		runID, r.Installation, r.Machine, r.Target, r.Label, r.Cwd, r.Operation, r.Generation, r.Identity); err != nil {
 		return nil, fmt.Errorf("reserve remote run: %w", err)
 	}
 	if r.Trust != "" {
@@ -387,6 +395,28 @@ func (m *Manager) RemoteDisconnected(ctx context.Context, runID string) (Run, er
 func (m *Manager) OrphanRemote(ctx context.Context, runID string) (Run, error) {
 	return m.remoteTx(ctx, runID, func(tx *sql.Tx, run Run) error {
 		return finishTx(ctx, tx, runID, Orphaned)
+	})
+}
+
+// RemoteDisplaced records that the SSH destination of a live remote run leads to
+// another machine or account than the run's, so that nothing can be learned of it
+// there: it is disconnected, whatever its state, and its record says why, once.
+func (m *Manager) RemoteDisplaced(ctx context.Context, runID string) (Run, error) {
+	return m.remoteTx(ctx, runID, func(tx *sql.Tx, run Run) error {
+		if !run.Live() {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE runs SET disconnected = 1 WHERE id = ?`, runID); err != nil {
+			return fmt.Errorf("disconnect remote run: %w", err)
+		}
+		payload, err := json.Marshal(map[string]string{"text": "The SSH destination of " + run.Remote.Label +
+			" now leads to another machine or account than the one this session was started on. " +
+			"Lunar cannot tell what became of the session until the destination leads there again and is authorized."})
+		if err != nil {
+			return err
+		}
+		_, _, err = appendTx(ctx, tx, runID, "lunar:machine-changed", "notice", payload)
+		return err
 	})
 }
 

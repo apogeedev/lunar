@@ -48,11 +48,18 @@ type lab struct {
 	down    bool
 	dials   int
 	wires   map[*wire]bool
-	relays  map[remote.Identity]relay.Layout
+	relays  map[place]relay.Layout
 	stop    []func()
 	started int // run.launch calls that were passed on
 	// onLaunch, if set, is given the next run.launch in place of the relay.
 	onLaunch func(w *wire, frame []byte)
+}
+
+// place is a relay: those of one profile and machine record are apart on the
+// hosts that the destination can lead to.
+type place struct {
+	host string
+	remote.Identity
 }
 
 func newLab(t *testing.T) *lab {
@@ -68,7 +75,7 @@ func newLab(t *testing.T) *lab {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := &lab{t: t, home: home, ssh: newSSHLab(t), work: filepath.Join(real, "work"), wires: map[*wire]bool{}, relays: map[remote.Identity]relay.Layout{}}
+	l := &lab{t: t, home: home, ssh: newSSHLab(t), work: filepath.Join(real, "work"), wires: map[*wire]bool{}, relays: map[place]relay.Layout{}}
 	if err := os.Mkdir(l.work, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -193,14 +200,15 @@ func (l *lab) setLaunchHook(fn func(w *wire, frame []byte)) {
 	l.onLaunch = fn
 }
 
-func (l *lab) connect(ctx context.Context, t deploy.Target, _ deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
+func (l *lab) connect(ctx context.Context, t deploy.Target, g deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
 	l.mu.Lock()
 	l.dials++
 	down := l.down
-	layout, ok := l.relays[t.Identity]
+	at := place{g.Remote.Host, t.Identity}
+	layout, ok := l.relays[at]
 	var err error
 	if !ok && !down {
-		layout, err = l.start(t.Identity)
+		layout, err = l.start(at)
 	}
 	l.mu.Unlock()
 	if down {
@@ -225,10 +233,20 @@ func (l *lab) connect(ctx context.Context, t deploy.Target, _ deploy.Grant, _ fu
 }
 
 // start runs a relay until the end of the test. l.mu is held.
-func (l *lab) start(id remote.Identity) (relay.Layout, error) {
-	layout, err := relay.NewLayout(id, l.home, "/tmp", os.Getuid())
+func (l *lab) start(at place) (relay.Layout, error) {
+	home := l.home
+	if n := len(l.relays); n > 0 {
+		home = filepath.Join(home, fmt.Sprint(n))
+		if err := os.Mkdir(home, 0o755); err != nil {
+			return relay.Layout{}, err
+		}
+	}
+	layout, err := relay.NewLayout(at.Identity, home, "/tmp", os.Getuid())
 	if err != nil {
 		return layout, err
+	}
+	if layout.Fallback {
+		return layout, errors.New("the relays of two hosts would share their sockets")
 	}
 	sup, err := relay.Start(relay.Options{Layout: layout, Software: "lunar-relay/test", Idle: time.Minute,
 		Adapters: relayfixture.Adapters(layout.Runs), Logf: func(format string, args ...any) { l.t.Logf("relay: "+format, args...) }})
@@ -239,7 +257,7 @@ func (l *lab) start(id remote.Identity) (relay.Layout, error) {
 	done := make(chan struct{})
 	go func() { defer close(done); sup.Run(ctx) }()
 	l.stop = append(l.stop, func() { cancel(); <-done })
-	l.relays[id] = layout
+	l.relays[at] = layout
 	return layout, nil
 }
 
@@ -564,6 +582,85 @@ func TestRemoteLaunchWithoutAnAnswer(t *testing.T) {
 				t.Fatalf("%d launches passed on, want %d; agents %v", sent, test.sent, l.agents())
 			}
 		})
+	}
+}
+
+// The answer to a launch is lost, and the user then agrees to another machine
+// behind the same destination, which has the same directory. That one is not given
+// the launch, and the first one still tells what became of it.
+func TestRemoteLaunchStaysOnItsMachine(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	lost := make(chan struct{})
+	l.setLaunchHook(func(w *wire, frame []byte) {
+		l.mu.Lock()
+		w.stall = make(chan struct{}) // no answer arrives
+		stall := w.stall
+		l.mu.Unlock()
+		w.Conn.Write(frame)
+		time.AfterFunc(time.Second, func() { l.setDown(true); close(stall); close(lost) })
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { <-lost; cancel() }()
+	run, err := c.control.LaunchRemote(ctx, c.request("k1", "hello"))
+	if !errors.Is(err, context.Canceled) || run.State != runs.Reserved || len(l.agents()) != 1 {
+		t.Fatalf("launched %+v, %v, agents %v", run, err, l.agents())
+	}
+
+	l.ssh.write("host", "two.example")
+	l.setDown(false)
+	c.agree(true)
+	other := func() []remote.RunStatus {
+		t.Helper()
+		lease, err := c.ssh.Lease(t.Context(), c.machine)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Release()
+		if host := lease.Remote().Host; host != "two.example" {
+			t.Fatalf("connected to %s", host)
+		}
+		reply, err := lease.Link().(relayLink).Call(t.Context(), remote.Call{Op: remote.OpStatus})
+		var st remote.Status
+		if err == nil {
+			err = json.Unmarshal(reply.Result, &st)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Runs
+	}
+	const why = "leads to another machine or account"
+	c.wait("the change in the run's record", func() bool {
+		got := c.transcript(run.ID)
+		return len(got) == 1 && strings.Contains(got[0], why)
+	})
+	time.Sleep(time.Second) // a few ticks
+	if again, err := c.control.LaunchRemote(t.Context(), c.request("k1", "hello")); err != nil || again.ID != run.ID || again.State != runs.Reserved {
+		t.Fatalf("a retry on the other machine: %+v, %v", again, err)
+	}
+	if known := other(); len(known) != 0 {
+		t.Fatalf("the other machine has runs %+v", known)
+	}
+	if _, sent := l.counts(); sent != 0 || len(l.agents()) != 1 {
+		t.Fatalf("%d launches passed on, agents %v", sent, l.agents())
+	}
+
+	l.ssh.write("host", "one.example")
+	c.agree(true)
+	c.wait("the outcome", func() bool { now := c.run(run.ID); return now.State == runs.Ready && !now.Disconnected })
+	want := whole("hello", 3)
+	c.waitLines(run.ID, 1+len(want))
+	if got := c.transcript(run.ID); !strings.Contains(got[0], why) || !slices.Equal(got[1:], want) {
+		t.Fatalf("transcript %q, want %q after the change", got, want)
+	}
+	if _, sent := l.counts(); sent != 0 || len(l.agents()) != 1 {
+		t.Fatalf("%d launches passed on, agents %v", sent, l.agents())
+	}
+	if ended, err := c.control.End(t.Context(), run.ID); err != nil || ended.EndReason != runs.Stopped {
+		t.Fatalf("ended %+v, %v", ended, err)
 	}
 }
 

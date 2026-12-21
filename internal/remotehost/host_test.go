@@ -84,6 +84,20 @@ func (oneMachine) RemoteTarget(context.Context, board.TargetID) (board.RemoteTar
 type open struct {
 	conns  *connmgr.Manager
 	refuse func() error
+	leads  atomic.Value // the deploy.Remote agreed to now, if not firstLab
+}
+
+// Two machines that the destination can lead to.
+var (
+	firstLab  = deploy.Remote{Digest: "first"}
+	secondLab = deploy.Remote{Digest: "second"}
+)
+
+func (a *open) remote() deploy.Remote {
+	if r, ok := a.leads.Load().(deploy.Remote); ok {
+		return r
+	}
+	return firstLab
 }
 
 func (a *open) PrepareLaunch(context.Context, board.TargetID) (board.RemoteLaunch, error) {
@@ -92,11 +106,11 @@ func (a *open) PrepareLaunch(context.Context, board.TargetID) (board.RemoteLaunc
 			return board.RemoteLaunch{}, err
 		}
 	}
-	return board.RemoteLaunch{Installation: "i1", Machine: "m1", Destination: "lab", Target: "t1", Dir: "/work"}, nil
+	return board.RemoteLaunch{Installation: "i1", Machine: "m1", Destination: "lab", Identity: a.remote().ID(), Target: "t1", Dir: "/work"}, nil
 }
 
 func (a *open) Follow(id board.MachineID, destination string) error {
-	a.conns.Register(deploy.Target{Identity: remote.Identity{Installation: "i1", Machine: string(id)}, Destination: destination}, deploy.Grant{})
+	a.conns.Register(deploy.Target{Identity: remote.Identity{Installation: "i1", Machine: string(id)}, Destination: destination}, deploy.Grant{Remote: a.remote()})
 	return nil
 }
 
@@ -125,7 +139,7 @@ func start(t *testing.T, answer func(f *fixture, call remote.Call) (any, error))
 	f := &fixture{t: t, m: m, r: &scripted{}}
 	f.r.answer = func(call remote.Call) (any, error) { return answer(f, call) }
 	f.run, err = m.ReserveRemote(t.Context(), runs.Spec{CardID: "c1", Runtime: "fake", Mode: "auto"},
-		runs.RemoteTarget{Installation: "i1", Machine: "m1", Target: "t1", Label: "lab", Cwd: "/work"}, "k1",
+		runs.RemoteTarget{Installation: "i1", Machine: "m1", Identity: firstLab.ID(), Target: "t1", Label: "lab", Cwd: "/work"}, "k1",
 		&runs.Kickstart{Input: runs.Input{Text: "hello", Wire: `{"prompt":"hello"}`}})
 	if err != nil {
 		t.Fatal(err)
@@ -242,6 +256,75 @@ func TestLaunchAsksBeforeSending(t *testing.T) {
 	run := f.until("the end", func(run runs.Run) bool { return !run.Live() })
 	if run.EndReason != runs.SpawnFailed || f.r.count(remote.OpLaunch) != 0 {
 		t.Fatalf("%+v after %d launches", run, f.r.count(remote.OpLaunch))
+	}
+}
+
+// A machine that the destination has come to lead to is asked nothing about a run
+// of the one before, whatever became of that run's launch, and never given it.
+func TestAnotherMachineIsNotAsked(t *testing.T) {
+	for _, state := range []runs.State{runs.Reserved, runs.Ready} {
+		var first atomic.Bool
+		f := start(t, func(f *fixture, call remote.Call) (any, error) {
+			if first.Load() && call.Op == remote.OpStatus {
+				return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{f.status(remote.RunReady)}}, nil
+			}
+			if first.Load() && call.Op == remote.OpSubscribe {
+				return struct{}{}, nil
+			}
+			return nil, neverArrived
+		})
+		if state == runs.Ready {
+			if _, err := f.m.ObserveRemote(t.Context(), f.run.ID, "relay1", f.status(remote.RunReady)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.access.leads.Store(secondLab)
+		run := f.until("a displaced run", func(run runs.Run) bool { return run.Disconnected })
+		for range 20 {
+			f.until("a tick", func(runs.Run) bool { return true })
+			time.Sleep(10 * time.Millisecond)
+		}
+		if run.State != state || len(f.errs) != 1 || !strings.Contains(f.errs[0], launch.ErrRemoteChanged.Error()) {
+			t.Fatalf("run %+v, errors %q", run, f.errs)
+		}
+		if state == runs.Ready {
+			if _, err := f.h.End(t.Context(), run); !errors.Is(err, launch.ErrRemoteChanged) {
+				t.Fatalf("end: %v", err)
+			}
+		}
+		if _, err := f.h.Directory(t.Context(), board.RemoteLaunch{Machine: "m1", Target: "t1", Identity: firstLab.ID(), Dir: "/work"}); !errors.Is(err, launch.ErrRemoteChanged) {
+			t.Fatalf("directory: %v", err)
+		}
+		f.r.mu.Lock()
+		calls := slices.Clone(f.r.calls)
+		f.r.mu.Unlock()
+		if len(calls) != 0 {
+			t.Fatalf("the other machine was asked %q", calls)
+		}
+		events, err := f.m.Events(t.Context(), run.ID, runs.Page{})
+		if err != nil || len(events) != 1 || !strings.Contains(string(events[0].Payload), "another machine") {
+			t.Fatalf("record %+v, %v", events, err)
+		}
+
+		first.Store(true)
+		f.access.leads.Store(firstLab)
+		f.until("the run on its own machine", func(run runs.Run) bool { return run.State == runs.Ready && !run.Disconnected })
+	}
+}
+
+// A consent given for another machine meanwhile, which this connection does not
+// follow yet, stops the sending and leaves the run to be found out.
+func TestLaunchIsNotSentUnderAnotherConsent(t *testing.T) {
+	f := start(t, func(f *fixture, call remote.Call) (any, error) {
+		if call.Op == remote.OpStatus {
+			return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{}}, nil
+		}
+		return nil, neverArrived
+	})
+	f.access.refuse = func() error { f.access.leads.Store(secondLab); return nil }
+	run := f.until("a displaced run", func(run runs.Run) bool { return run.Disconnected })
+	if run.State != runs.Reserved || f.r.count(remote.OpLaunch) != 0 || f.r.count(remote.OpOperation) == 0 {
+		t.Fatalf("run %+v, calls %q", run, f.r.calls)
 	}
 }
 

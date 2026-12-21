@@ -236,6 +236,15 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			}
 		}
 	}
+	var bound bool
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('remote_runs') WHERE name = 'remote_identity'`).Scan(&bound); err != nil {
+		return err
+	}
+	if !bound {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE remote_runs ADD COLUMN remote_identity TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
 	// A card's history in order; the rowid that breaks ties is part of any index.
 	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS runs_history ON runs(card_id, created_at)`); err != nil {
 		return err
