@@ -704,26 +704,26 @@ func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, erro
 	}
 	switch {
 	case m.entries[k] != e:
-		m.mu.Unlock()
+		m.unlock()
 		return nil, ErrUnknown, false
 	case m.closed:
-		m.mu.Unlock()
+		m.unlock()
 		return nil, ErrClosed, false
 	case ctx.Err() != nil:
 		// Cancelled while the inventory was read: neither lease nor dial.
-		m.mu.Unlock()
+		m.unlock()
 		return nil, ctx.Err(), false
 	case e.link != nil && !manual:
 		e.leases++
 		m.stopIdle(e)
 		l := &Lease{m: m, e: e, link: e.link}
-		m.mu.Unlock()
+		m.unlock()
 		return l, nil, false
 	}
 	a := e.attempt
 	if a != nil && a.stopped {
 		// Joining it would hand this caller the cancellation of another: wait for the teardown.
-		m.mu.Unlock()
+		m.unlock()
 		select {
 		case <-a.done:
 			return nil, nil, true
@@ -734,11 +734,11 @@ func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, erro
 	if a == nil {
 		if !manual && e.state != NeverChecked && !e.retryable {
 			// Trust, authentication and platform failures wait for an explicit refresh.
-			m.mu.Unlock()
+			m.unlock()
 			return nil, ErrNeedsAction, false
 		}
 		if !manual && e.everFailed && e.state != NeverChecked && m.clock.Now().Before(e.failedAt.Add(m.cfg.OnDemandGap)) {
-			m.mu.Unlock()
+			m.unlock()
 			return nil, ErrCoolingDown, false
 		}
 		// What live work wants is not given up because a caller leaves.
@@ -752,11 +752,20 @@ func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, erro
 	case <-ctx.Done():
 		m.mu.Lock()
 		a.waiters--
-		if a.waiters == 0 && !a.keep {
-			a.stopped = true
-			a.cancel()
+		if a.waiters == 0 {
+			select {
+			case <-a.done:
+				// The attempt had already published: the last waiter leaving
+				// restores idle closure for the link it produced.
+				m.idleIfUnused(e)
+			default:
+				if !a.keep {
+					a.stopped = true
+					a.cancel()
+				}
+			}
 		}
-		m.mu.Unlock()
+		m.unlock()
 		return nil, ctx.Err(), false
 	}
 	m.mu.Lock()

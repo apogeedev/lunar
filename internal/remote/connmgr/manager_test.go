@@ -1638,3 +1638,105 @@ func TestAcquireNeverHandsOutAnEndedLinkWhileTheWatcherIsReading(t *testing.T) {
 		lease.Release()
 	}
 }
+
+// slowDoneCtx hands out its Done channel only once released, so a caller can
+// be held just before it selects between its result and its cancellation.
+type slowDoneCtx struct {
+	context.Context
+	armed   atomic.Bool
+	reached chan struct{}
+	release chan struct{}
+}
+
+func (c *slowDoneCtx) Done() <-chan struct{} {
+	if c.armed.CompareAndSwap(true, false) {
+		close(c.reached)
+		<-c.release
+	}
+	return c.Context.Done()
+}
+
+func TestCancellationWithBothReadyOnARealDoneChannelIdlesTheLink(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	gate, entered := make(chan struct{}), make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) {
+		close(entered)
+		<-gate
+		return l.ok(k)
+	}
+	l.mu.Unlock()
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := &slowDoneCtx{Context: base, reached: make(chan struct{}), release: make(chan struct{})}
+	ctx.armed.Store(true)
+	out := make(chan error, 1)
+	go func() {
+		lease, err := l.m.Acquire(ctx, k)
+		if lease != nil {
+			lease.Release()
+		}
+		out <- err
+	}()
+	<-entered
+	<-ctx.reached // the caller is about to select
+	close(gate)
+	eventually(t, "reachable", func() bool { return l.state(k) == Reachable })
+	cancel()
+	close(ctx.release)
+	if err := <-out; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	l.clock.Advance(3 * time.Minute)
+	if s, _ := l.m.Snapshot(k); s.Connected {
+		t.Fatalf("the link stayed open with nobody using it: %+v", s)
+	}
+}
+
+func TestInlineLossIsNotifiedBeforeTheWatcherResumes(t *testing.T) {
+	var armed atomic.Bool
+	read, release := make(chan struct{}), make(chan struct{})
+	var l *lab
+	got := make(chan Snapshot, 16)
+	l = newLab(t, func(c *Config) {
+		c.Notify = func(s Snapshot) { got <- s }
+		c.Inventory = InventoryFunc(func(k Key) Demand {
+			l.mu.Lock()
+			d := l.demand[k]
+			l.mu.Unlock()
+			if armed.CompareAndSwap(true, false) {
+				close(read)
+				<-release
+			}
+			return d
+		})
+	})
+	k := l.add("i1", "m")
+	lease, err := l.m.Acquire(context.Background(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	armed.Store(true)
+	l.mu.Lock()
+	l.links[0].lose()
+	l.mu.Unlock()
+	<-read // the watcher is inside its inventory read
+	if _, err := l.m.Acquire(context.Background(), k); !errors.Is(err, ErrCoolingDown) {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case s := <-got:
+			if s.State == Disconnected {
+				close(release)
+				return
+			}
+		case <-deadline:
+			close(release)
+			t.Fatal("no Disconnected notification while the watcher was paused")
+		}
+	}
+}
