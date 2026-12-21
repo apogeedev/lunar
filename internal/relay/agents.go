@@ -51,6 +51,9 @@ type agents struct {
 	logf     func(format string, args ...any)
 	// environment is Options.Environment.
 	environment func()
+	// context reads what a run may see of the board without a controller, or
+	// returns nil.
+	context func(context.Context, remote.RunRef) []byte
 
 	cancel context.CancelFunc
 	kick   chan struct{} // asks for a drive now
@@ -70,11 +73,13 @@ type agents struct {
 	unsealed map[string]bool
 	// unsettled are the commands whose outcome is not known yet, by operation.
 	unsettled map[string]remote.Call
+	// contexts are those read for the runs being launched.
+	contexts map[string][]byte
 }
 
 func newAgents(l Layout, adapters map[string]launch.Adapter, journal func() (*journal.Journal, error), logf func(string, ...any)) *agents {
 	return &agents{layout: l, adapters: adapters, journal: journal, logf: logf, kick: make(chan struct{}, 1),
-		unsealed: map[string]bool{}, unsettled: map[string]remote.Call{}}
+		unsealed: map[string]bool{}, unsettled: map[string]remote.Call{}, contexts: map[string][]byte{}}
 }
 
 // start begins the background work, which goes on until stop.
@@ -182,8 +187,27 @@ func (a *agents) ready() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.runs, a.unsealed, a.unsettled = m, unsealed, unsettled
-	a.control = launch.New(m, nil, launch.Options{Adapters: a.adapters, Environment: a.layout.giveBdd})
+	a.control = launch.New(m, nil, launch.Options{Adapters: a.adapters, Environment: a.giveBdd})
 	return nil
+}
+
+// giveBdd gives a reserved run its bdd command, and what that says without a
+// controller, before its process starts.
+func (a *agents) giveBdd(run runs.Run, env []string) ([]string, error) {
+	a.mu.Lock()
+	data := a.contexts[run.ID]
+	a.mu.Unlock()
+	if data != nil {
+		j, err := a.journal()
+		if err == nil {
+			err = j.KeepCopy(context.Background(), refOf(run.ID), data, time.Now())
+		}
+		if err != nil {
+			// The board is read again while the run lives.
+			a.logf("keep the card of run %s: %v", run.ID, err)
+		}
+	}
+	return a.layout.giveBdd(run, env)
 }
 
 // busy reports whether there is work that needs this supervisor: a command, or a
@@ -425,6 +449,16 @@ func (a *agents) launch(ctx context.Context, call remote.Call) (remote.Reply, er
 			return fmt.Errorf("%w: %s is %s", runs.ErrNoDirectory, args.Cwd, info.State)
 		}
 		a.environment()
+		if data := a.context(ctx, *call.Run); data != nil {
+			a.mu.Lock()
+			a.contexts[call.Run.Run] = data
+			a.mu.Unlock()
+			defer func() {
+				a.mu.Lock()
+				delete(a.contexts, call.Run.Run)
+				a.mu.Unlock()
+			}()
+		}
 		_, err := a.control.LaunchPrepared(ctx, launch.Prepared{RunID: call.Run.Run, Key: call.Operation, Dir: args.Cwd,
 			Runtime: args.Runtime, Model: args.Model, Effort: args.Effort, Mode: board.PermissionMode(args.Mode),
 			System: args.System, Prompt: args.Prompt})

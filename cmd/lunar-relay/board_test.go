@@ -35,7 +35,9 @@ type desk struct {
 	mu   sync.Mutex
 	// after, if set, runs once a command has run and before its answer is sent.
 	after func(ctx context.Context)
-	trust bool
+	// afterNote is the same for a note.
+	afterNote func(ctx context.Context)
+	trust     bool
 	// shells take the jobs of each run's agent, by run.
 	shells map[string]*os.File
 	jobs   atomic.Int64
@@ -45,7 +47,7 @@ func (m *machine) desk() *desk {
 	m.t.Helper()
 	d := &desk{machine: m, root: tempHome(m.t), trust: true, shells: map[string]*os.File{}}
 	initBoard(m.t, d.root, "lab")
-	d.host = boardhost.New(boardhost.Config{Workspace: d.root, Run: m.local.Run, Authorize: func(context.Context, string) error {
+	d.host = boardhost.New(boardhost.Config{Workspace: d.root, Run: m.local.Run, Notes: m.local, Authorize: func(context.Context, string) error {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		if !d.trust {
@@ -76,11 +78,11 @@ func (d *desk) attach() *link {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	own := d.host.Handler(d.id)
-	c, err := remote.Dial(ctx, at, remote.Config{Identity: d.id, Limits: runsync.Limits, Capabilities: []string{remote.CapabilityBoard},
+	c, err := remote.Dial(ctx, at, remote.Config{Identity: d.id, Limits: runsync.Limits, Capabilities: []string{remote.CapabilityBoard, remote.CapabilityBoardSync},
 		Handler: remote.HandlerFunc(func(ctx context.Context, call remote.Call) (remote.Reply, error) {
 			reply, err := own.ServeCall(ctx, call)
 			d.mu.Lock()
-			after := d.after
+			after := map[string]func(context.Context){remote.OpBoard: d.after, remote.OpBoardNote: d.afterNote}[call.Op]
 			d.mu.Unlock()
 			if after != nil {
 				after(ctx)

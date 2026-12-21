@@ -1,6 +1,6 @@
 // Package boardhost runs the bdd commands of agents on SSH machines on the board
 // of their profile, here where the board is. It is the controller's side of
-// remote.OpBoard.
+// remote.OpBoard, OpBoardContext and OpBoardNote.
 //
 // A command runs in this process with bdd's embedded runner under its delegated
 // profile: no shell and no other process is started, no hook runs, no path that
@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -47,6 +48,9 @@ type Config struct {
 	Workspace string
 	// Run reads a run from the profile's run store.
 	Run func(ctx context.Context, id string) (runs.Run, error)
+	// Notes is where the delivery of notes is recorded: the profile's run store.
+	// Without it OpBoardContext and OpBoardNote are not served.
+	Notes *runs.Manager
 	// Authorize reports why the agents on a machine may not use the board now, or
 	// nil. It is asked for each command.
 	Authorize func(ctx context.Context, machine string) error
@@ -89,10 +93,15 @@ func New(cfg Config) *Host {
 // and nothing the relay says later, is what a run is checked against.
 func (h *Host) Handler(id remote.Identity) remote.Handler {
 	return remote.HandlerFunc(func(ctx context.Context, call remote.Call) (remote.Reply, error) {
-		if call.Op != remote.OpBoard {
-			return remote.Reply{}, refuse(remote.CodeUnsupportedOp, "Lunar does not serve that operation")
+		switch {
+		case call.Op == remote.OpBoard:
+			return h.serve(ctx, id, call)
+		case call.Op == remote.OpBoardContext && h.cfg.Notes != nil:
+			return h.context(ctx, id, call)
+		case call.Op == remote.OpBoardNote && h.cfg.Notes != nil:
+			return h.note(ctx, id, call)
 		}
-		return h.serve(ctx, id, call)
+		return remote.Reply{}, refuse(remote.CodeUnsupportedOp, "Lunar does not serve that operation")
 	})
 }
 
@@ -149,38 +158,11 @@ func (h *Host) serve(ctx context.Context, id remote.Identity, call remote.Call) 
 		return remote.Reply{}, refuse(remote.CodeInvalidArgs, "%v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, h.cfg.Timeout)
-	defer cancel()
-	// Known to Revoke and Close before it is authorized, so that they either
-	// find it or have already made it be refused.
-	c := &command{machine: id.Machine, cancel: cancel, done: make(chan struct{})}
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		return remote.Reply{}, errClosing
+	ctx, leave, err := h.enter(ctx, id)
+	if err != nil {
+		return remote.Reply{}, err
 	}
-	h.active[c] = struct{}{}
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		delete(h.active, c)
-		h.mu.Unlock()
-		close(c.done)
-	}()
-
-	select {
-	case h.turn <- struct{}{}:
-		defer func() { <-h.turn }()
-	case <-ctx.Done():
-		return remote.Reply{}, errBusy
-	}
-	if h.cfg.Enter != nil {
-		leave, err := h.cfg.Enter(ctx)
-		if err != nil {
-			return remote.Reply{}, errBusy
-		}
-		defer leave()
-	}
+	defer leave()
 	run, err := h.authorize(ctx, id, *call.Run)
 	if err != nil {
 		return remote.Reply{}, err
@@ -194,7 +176,63 @@ func (h *Host) serve(ctx context.Context, id remote.Identity, call remote.Call) 
 	case !first:
 		return remote.Reply{}, remote.Errorf(remote.CodeOperationReused, remote.Unknown, "this command was run before")
 	}
-	return h.run(ctx, run, args)
+	result, err := h.run(ctx, run, args)
+	if err != nil {
+		return remote.Reply{}, err
+	}
+	return replyOf(result)
+}
+
+func replyOf(v any) (remote.Reply, error) {
+	raw, err := json.Marshal(v)
+	return remote.Reply{Result: raw}, err
+}
+
+// enter waits for the turn of a command of a machine. Until leave is called,
+// Revoke and Close find the command, cancel ctx and wait for it.
+func (h *Host) enter(ctx context.Context, id remote.Identity) (_ context.Context, leave func(), err error) {
+	ctx, cancel := context.WithTimeout(ctx, h.cfg.Timeout)
+	undo := []func(){cancel}
+	release := func() {
+		for _, f := range slices.Backward(undo) {
+			f()
+		}
+	}
+	defer func() {
+		if err != nil {
+			release()
+		}
+	}()
+	// Known to Revoke and Close before it is authorized, so that they either
+	// find it or have already made it be refused.
+	c := &command{machine: id.Machine, cancel: cancel, done: make(chan struct{})}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil, nil, errClosing
+	}
+	h.active[c] = struct{}{}
+	h.mu.Unlock()
+	undo = append(undo, func() {
+		h.mu.Lock()
+		delete(h.active, c)
+		h.mu.Unlock()
+		close(c.done)
+	})
+	select {
+	case h.turn <- struct{}{}:
+		undo = append(undo, func() { <-h.turn })
+	case <-ctx.Done():
+		return nil, nil, errBusy
+	}
+	if h.cfg.Enter != nil {
+		done, err := h.cfg.Enter(ctx)
+		if err != nil {
+			return nil, nil, errBusy
+		}
+		undo = append(undo, done)
+	}
+	return ctx, release, nil
 }
 
 var (
@@ -219,6 +257,15 @@ func (h *Host) first(operation string) bool {
 // authorize finds the run that asks, if it may use the board now. What it says of
 // a run of another relay is what it says of one that does not exist.
 func (h *Host) authorize(ctx context.Context, id remote.Identity, ref remote.RunRef) (runs.Run, error) {
+	run, err := h.find(ctx, id, ref)
+	if err != nil {
+		return run, err
+	}
+	return run, h.allow(ctx, id, run)
+}
+
+// find finds the run that a relay names, if it is one of that relay.
+func (h *Host) find(ctx context.Context, id remote.Identity, ref remote.RunRef) (runs.Run, error) {
 	run, err := h.cfg.Run(ctx, ref.Run)
 	switch {
 	case ctx.Err() != nil:
@@ -227,26 +274,32 @@ func (h *Host) authorize(ctx context.Context, id remote.Identity, ref remote.Run
 		return run, refuse(remote.CodeStorage, "Lunar cannot read its sessions")
 	case err != nil || run.Remote == nil || !run.Remote.At(id) || run.Remote.Ref(run.ID) != ref:
 		return run, refuse(remote.CodeNotAuthorized, "Lunar does not know this session")
-	case !run.Live():
-		return run, refuse(remote.CodeNotAuthorized, "this session has ended in Lunar")
+	}
+	return run, nil
+}
+
+// allow reports why a run may not use the board now, or nil.
+func (h *Host) allow(ctx context.Context, id remote.Identity, run runs.Run) error {
+	if !run.Live() {
+		return refuse(remote.CodeNotAuthorized, "this session has ended in Lunar")
 	}
 	if err := h.cfg.Authorize(ctx, id.Machine); err != nil {
 		if ctx.Err() != nil {
-			return run, errBusy
+			return errBusy
 		}
-		return run, refuse(remote.CodeNotAuthorized, "Lunar's user does not trust this machine with the board")
+		return refuse(remote.CodeNotAuthorized, "Lunar's user does not trust this machine with the board")
 	}
-	return run, nil
+	return nil
 }
 
 // Actor is who the changes of a run are recorded as: the run that the relay named.
 func Actor(run runs.Run) string { return "lunar-" + run.Runtime + "-" + run.ID }
 
-func (h *Host) run(ctx context.Context, run runs.Run, args remote.BoardArgs) (reply remote.Reply, err error) {
+func (h *Host) run(ctx context.Context, run runs.Run, args remote.BoardArgs) (result remote.BoardResult, err error) {
 	defer func() {
 		// What an agent sends must not be able to end Lunar.
 		if r := recover(); r != nil {
-			reply, err = remote.Reply{}, remote.Errorf(remote.CodeFailed, remote.Unknown, "the command failed inside Lunar")
+			result, err = remote.BoardResult{}, remote.Errorf(remote.CodeFailed, remote.Unknown, "the command failed inside Lunar")
 		}
 	}()
 	out := &output{left: remote.MaxBoardOutput}
@@ -260,19 +313,19 @@ func (h *Host) run(ctx context.Context, run runs.Run, args remote.BoardArgs) (re
 			return 0, errors.New("the input was not sent")
 		})
 	}
-	result := remote.BoardResult{Exit: cli.Runner{
+	result.Exit = cli.Runner{
 		Workspace: h.cfg.Workspace,
 		Actor:     Actor(run),
 		Stdin:     stdin,
 		Stdout:    out.to(&out.stdout),
 		Stderr:    out.to(&out.stderr),
 		Profile:   cli.ProfileDelegated,
-	}.Run(ctx, args.Args)}
+	}.Run(ctx, args.Args)
 	switch {
 	case lacking && result.Exit != cli.ExitSuccess:
-		return remote.Reply{}, refuse(remote.CodeInputNeeded, "the command reads its input, which was not sent")
+		return result, refuse(remote.CodeInputNeeded, "the command reads its input, which was not sent")
 	case result.Exit != cli.ExitSuccess && ctx.Err() != nil:
-		return remote.Reply{}, remote.Errorf(remote.CodeCancelled, remote.Unknown, "the command was interrupted")
+		return result, remote.Errorf(remote.CodeCancelled, remote.Unknown, "the command was interrupted")
 	case out.over:
 		// Part of it could pass for the whole.
 		result.Exit = max(result.Exit, cli.ExitOther)
@@ -280,11 +333,7 @@ func (h *Host) run(ctx context.Context, run runs.Run, args remote.BoardArgs) (re
 	default:
 		result.Stdout, result.Stderr = out.stdout.Bytes(), out.stderr.Bytes()
 	}
-	raw, err := json.Marshal(result)
-	if err != nil {
-		return remote.Reply{}, err
-	}
-	return remote.Reply{Result: raw}, nil
+	return result, nil
 }
 
 // output keeps what a command writes, up to a limit for both streams.

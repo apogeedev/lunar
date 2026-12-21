@@ -13,7 +13,9 @@ func TestBoardCommandsFitAFrame(t *testing.T) {
 	if err := args.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	for name, v := range map[string]any{"args": args, "result": BoardResult{Stdout: make([]byte, MaxBoardOutput)}} {
+	for name, v := range map[string]any{"args": args, "result": BoardResult{Stdout: make([]byte, MaxBoardOutput)},
+		"note":    BoardNote{Card: "c", Body: make([]byte, MaxBoardInput)},
+		"context": BoardContext{Card: "c", Outputs: []BoardOutput{{Stdout: make([]byte, MaxBoardContext)}}}} {
 		raw, err := json.Marshal(v)
 		if err != nil || len(raw) > MaxFrameLimit-1024 {
 			t.Errorf("%s: %d bytes, %v", name, len(raw), err)

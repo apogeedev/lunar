@@ -160,6 +160,7 @@ func Start(opts Options) (*Supervisor, error) {
 				s.agents.start() // for stop
 				return err
 			}
+			s.agents.context = s.board.read
 			s.agents.start()
 		}
 		return s.listen()
@@ -320,6 +321,9 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 	s.conns[conn] = s.served
 	s.mu.Unlock()
 	s.opts.Logf("controller attached (%d attached)", s.attached())
+	if s.board != nil {
+		s.board.syncNow()
+	}
 	sess.conn = conn
 	close(sess.ready)
 	go sess.recordAcks()

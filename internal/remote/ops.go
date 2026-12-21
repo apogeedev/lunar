@@ -260,3 +260,63 @@ type BoardResult struct {
 	Stdout []byte `json:"stdout,omitempty"`
 	Stderr []byte `json:"stderr,omitempty"`
 }
+
+// Board access that survives a lost connection, announced by CapabilityBoardSync.
+// The relay keeps what a run needs to read of its own card, and nothing else of
+// the board, and the notes the run wrote for that card until they are delivered.
+const (
+	// CapabilityBoardSync is advertised by a controller that serves
+	// OpBoardContext and OpBoardNote.
+	CapabilityBoardSync = "board.sync.v1"
+	// OpBoardContext reads what the relay may keep for Call.Run. Args: none.
+	// Result: BoardContext.
+	OpBoardContext = "board.context"
+	// OpBoardNote adds a note to the card of Call.Run. Args: BoardNote. Result:
+	// BoardResult, as of the bdd command. Call.Operation is durable: unlike
+	// OpBoard, a call whose outcome is not known is sent again, by any process and
+	// at any time, and the note is added once. A refusal of a queued note is for
+	// good, whatever is asked later, if its code is CodeNotAuthorized,
+	// CodeNotFound (the card is gone) or CodeInvalidArgs.
+	OpBoardNote = "board.note"
+
+	// MaxBoardContext bounds the outputs of a BoardContext together, in bytes.
+	MaxBoardContext = 8 << 20
+)
+
+// BoardContext is what a run needs at its start and may read while offline.
+type BoardContext struct {
+	// Card is the run's card.
+	Card string `json:"card"`
+	// Removed means that the board no longer has the card. There are no Outputs.
+	Removed bool          `json:"removed,omitempty"`
+	Outputs []BoardOutput `json:"outputs,omitempty"`
+}
+
+// BoardOutput is what a bdd command that succeeded printed.
+type BoardOutput struct {
+	Args   []string `json:"args"`
+	Stdout []byte   `json:"stdout"`
+}
+
+// BoardNote is a note for the card of the run that sends it.
+type BoardNote struct {
+	// Card is the card the run meant, which must be its own.
+	Card string `json:"card"`
+	Body []byte `json:"body"`
+	// JSON asks for the output that --json gives. It is not part of the note.
+	JSON bool `json:"json,omitempty"`
+	// Queued is when the run wrote the note, if it is no longer waiting for the
+	// answer. What becomes of it is then the user's to know as well.
+	Queued *time.Time `json:"queued,omitempty"`
+}
+
+// Validate checks n against the limits.
+func (n BoardNote) Validate() error {
+	switch {
+	case n.Card == "":
+		return errors.New("a note needs a card")
+	case len(n.Body) > MaxBoardInput:
+		return fmt.Errorf("the note is over %d MiB", MaxBoardInput>>20)
+	}
+	return nil
+}

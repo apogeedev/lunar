@@ -116,6 +116,15 @@ func TestSSHAgentsUseTheBoardWhileTrusted(t *testing.T) {
 	if err != nil || r.Exit != 0 {
 		t.Fatalf("%+v, %v", r, err)
 	}
+	// What the relay keeps for the run is served as well.
+	ref := run.Remote.Ref(run.ID)
+	if !relays.latest.Peer().Has(remote.CapabilityBoardSync) {
+		t.Fatal("Lunar does not announce the board's copies and notes")
+	}
+	reply, err := relays.latest.Call(t.Context(), remote.Call{Op: remote.OpBoardContext, Run: &ref})
+	if err != nil || !strings.Contains(string(reply.Result), run.CardID) {
+		t.Fatalf("%s, %v", reply.Result, err)
+	}
 	cards, err := app.Board.Search(t.Context(), "from afar")
 	if err != nil || len(cards) != 1 {
 		t.Fatalf("the board has %+v, %v", cards, err)

@@ -182,8 +182,8 @@ func openSSHAccess(ctx context.Context, root, hint string, store *board.Store, a
 		now: opts.Now, enter: enter, log: log, setups: map[string]*sshSetup{}, pending: map[string]deploy.Grant{},
 		readiness: map[board.MachineID]*sshReadiness{},
 		deploy:    &deploy.Deployer{SSH: opts.Client, Assets: opts.Assets, Version: opts.Version, Now: opts.Now}}
-	s.host = boardhost.New(boardhost.Config{Workspace: root, Run: agents.Run, Authorize: s.boardAccess, Enter: enter})
-	s.deploy.Config = remote.Config{Limits: runsync.Limits, Capabilities: []string{remote.CapabilityBoard}}
+	s.host = boardhost.New(boardhost.Config{Workspace: root, Run: agents.Run, Notes: agents, Authorize: s.boardAccess, Enter: enter})
+	s.deploy.Config = remote.Config{Limits: runsync.Limits, Capabilities: []string{remote.CapabilityBoard, remote.CapabilityBoardSync}}
 	s.deploy.Serve = func(t deploy.Target) remote.Handler { return s.host.Handler(t.Identity) }
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	inner := opts.Connector(s.deploy)

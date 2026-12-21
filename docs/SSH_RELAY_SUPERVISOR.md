@@ -243,7 +243,7 @@ display text only. It appears in the process listing as
     lock                               0600  flock held by the live supervisor; holds its pid
     identity.json                      0600  installation, machine and key
     relay.log                          0600  supervisor output; moved to relay.log.1 past 1 MiB
-    journal.db                         0600  events and command outcomes (SQLite); journal.db-journal while writing
+    journal.db                         0600  events, command outcomes, and the offline copies and notes (SQLite); journal.db-journal while writing
     runs/                              0700  the run store (db.sqlite) and the claims of its processes
     bdd/<run>/                         0700  a run's bdd command, and its token in session.json (0600)
     relay.sock                         0600  the supervisor's socket
@@ -384,7 +384,8 @@ path, for a shell whose startup files change `PATH`. It is a script that runs
 `lunar-relay bdd <directory>`, which passes the arguments, and stdin once bdd
 reads it, to the supervisor over `bdd.sock`. The supervisor asks the controller that
 attached last and serves [`board.run`](SSH_RELAY_PROTOCOL.md#board-access). Output,
-stderr and exit status are bdd's own. Nothing of the board is kept on the machine.
+stderr and exit status are bdd's own. Of the board only what [Offline](#offline) lists
+is kept on the machine.
 
 - **Bound to the run.** `session.json` holds a random token of the run. The supervisor
   checks it, and that the run is live, before it takes the command. It is on no
@@ -406,7 +407,8 @@ stderr and exit status are bdd's own. Nothing of the board is kept on the machin
   run of this or another profile that has access. The recorded actor is therefore a
   record of what happened, not proof against such a program. Only a separate user for
   each run would prevent that.
-- **Without Lunar.** With no controller attached a command waits 15 s and then fails.
+- **Without Lunar.** With no controller attached a command waits 15 s and then fails,
+  except for those under [Offline](#offline).
 - **Failures** that are not bdd's are one line on stderr and exit 1 (2 if the command
   is over a limit). It says either that nothing was done, or that it is unknown
   whether the command took effect, as when the connection is lost before the answer.
@@ -415,6 +417,37 @@ stderr and exit status are bdd's own. Nothing of the board is kept on the machin
   names a place where any other `bdd` finds a file that is no database and fails.
   Without that file it would go on to the directories above.
 - **Limits.** 64 clients, 12 commands at once, 4 of one run; others wait.
+
+#### Offline
+
+With no controller attached for 2 s, or if it does not answer, these commands of a run
+still work. All others fail as above, with nothing done, and none is put off.
+
+| Command | Without Lunar |
+| --- | --- |
+| `bdd prime`, `bdd show <own card>`, with or without `--json` | Answered from a copy. stderr says from when it is. JSON stays one object and gets a field `lunar`: `stale`, `as_of` and, for the card, `pending_notes`. The text of `show` ends with the pending notes |
+| `bdd note <own card>`, inline or with `--stdin` | Queued, exit 0. stderr says that it is pending, and `--json` gives `id` null, `pending` true and the `operation` |
+
+- **Copy.** Read with [`board.context`](SSH_RELAY_PROTOCOL.md#offline-copies-and-notes)
+  before the agent starts (for at most 5 s; the launch goes on without it), on each new
+  connection, after the run's commands, and every minute while connected. It holds the
+  run's own card and what `prime` prints, which includes required runes and memories
+  and lists no card. It is dropped when the run ends or the controller refuses the run, so
+  after trust was taken back nothing is answered offline. A relay that is not connected
+  cannot know that yet.
+- **Notes.** Every note on the own card has an operation ID from the start. If its answer
+  is lost it is queued under that ID, so it is never "unknown" whether it was added. Notes
+  are sent one at a time in the order written, by whichever supervisor runs, before any
+  other command of the run. 1000 notes or 32 MiB can wait for each run; more, or a full
+  disk, is an error and nothing is kept.
+- **Refused notes.** A note that will never be added is not dropped silently: the agent's
+  next command says so on stderr, once, and Lunar puts it with the note's text in the
+  transcript.
+- **Ended runs.** Notes that wait when a run ends are still sent. Lunar takes them if it does
+  not know of the end yet, and refuses them if it does.
+
+Both are in the relay's `journal.db`, by run, and so belong to one profile on one machine.
+The run's token is in neither.
 
 A relay without runtimes does none of this, and the ordinary build has none
 until real adapters are added: `cmd/lunar-relay/adapters.go`.
@@ -476,7 +509,8 @@ build, its runs and the state of its journal; `run.subscribe`;
 `path.complete`; under capability `handover.v1`, `relay.handover`; under
 capability `readiness.v1`, `runtime.readiness`; and, under
 capability `runs.v1`, which only a relay with runtimes has, `run.launch` and
-`run.stop`. Such a relay also announces `board.v1`, and then calls the controller. It takes frames of up to 16 MiB. Every other op is answered
+`run.stop`. Such a relay also announces `board.v1`, and then calls the controller, with
+`board.context` and `board.note` only if that announces `board.sync.v1`. It takes frames of up to 16 MiB. Every other op is answered
 `unsupported_op` with outcome `not_applied`. The relay looks ops up in a fixed
 table and never runs anything a peer sends.
 

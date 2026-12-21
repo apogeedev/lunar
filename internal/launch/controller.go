@@ -205,7 +205,7 @@ func RemoteKickoff(card board.CardDetail) string {
 	return introduce(card, "You were started from Lunar on card %s, in the %s column. You work on a remote machine; Lunar and its tracker are on the user's computer.",
 		`Here bdd is Lunar's own command, which reaches that tracker through Lunar, even if this directory has a tracker of its own. If your shell finds another bdd, run "$LUNAR_BDD" instead.
 It works as usual, except that it sets the workspace and the actor itself and takes no file paths: pass text inline or with --stdin, add an attachment with "attachment add <card> - --filename <name>" and read one with "attachment show <id> --data". Paths it prints are on the user's computer, not here.
-If it says that nothing was done, as while Lunar is not connected, go on and try again later. If it says that it is unknown whether a command took effect, look before you repeat it.`)
+While Lunar is not connected, "bdd prime" and "bdd show" of this card answer from a copy that may be out of date, and "bdd note" on this card keeps the note and adds it once Lunar is back: do not write it again. Everything else says that nothing was done; go on and try again later. If it says that it is unknown whether a command took effect, look before you repeat it.`)
 }
 
 func introduce(card board.CardDetail, start, tracker string) string {

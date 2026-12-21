@@ -42,7 +42,7 @@ func newLab(t *testing.T, change func(*Config)) *lab {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.runs.Close() })
-	cfg := Config{Workspace: l.root, Run: l.runs.Run, Authorize: func(_ context.Context, machine string) error {
+	cfg := Config{Workspace: l.root, Run: l.runs.Run, Notes: l.runs, Authorize: func(_ context.Context, machine string) error {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if machine != here.Machine {

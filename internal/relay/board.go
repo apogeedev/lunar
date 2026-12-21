@@ -25,8 +25,9 @@ import (
 // its PATH: a script that starts this program as "lunar-relay bdd" with the run's
 // directory, where a file private to the user has the run's token. That client
 // (Bdd) passes the command to the supervisor over BoardSocket, and the supervisor
-// asks a controller to run it (remote.OpBoard). No board is kept or read here, and
-// a run whose token is right may still be refused by the controller.
+// asks a controller to run it (remote.OpBoard). No board is kept here, only what
+// boardsync.go keeps for a run that has no controller, and a run whose token is
+// right may still be refused by the controller.
 //
 // On the socket each side sends frames of package remote, JSON in them:
 //
@@ -92,6 +93,8 @@ type boardAnswer struct {
 	Result *remote.BoardResult `json:"result,omitempty"`
 	Error  string              `json:"error,omitempty"`
 	Input  bool                `json:"input,omitempty"`
+	// Notice is for stderr, beside the answer.
+	Notice string `json:"notice,omitempty"`
 }
 
 const (
@@ -207,15 +210,23 @@ type boardServer struct {
 	ln     *net.UnixListener
 	ino    uint64
 	perRun map[string]chan struct{}
+
+	noting map[string]chan struct{} // held, by run, while its notes are sent or queued
+	wake   chan struct{}            // asks for a round of sync now
+	stale  map[string]bool          // runs whose copy a command may have outdated
 }
 
 func startBoard(s *Supervisor) (*boardServer, error) {
 	b := &boardServer{s: s, clients: make(chan struct{}, boardClients), running: make(chan struct{}, boardRunning),
-		perRun: map[string]chan struct{}{}}
+		perRun: map[string]chan struct{}{}, noting: map[string]chan struct{}{}, wake: make(chan struct{}, 1), stale: map[string]bool{}}
 	b.ctx, b.cancel = context.WithCancel(context.Background())
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b, b.listen()
+	if err := b.listen(); err != nil {
+		return b, err
+	}
+	b.wg.Go(b.sync)
+	return b, nil
 }
 
 // listen binds the socket afresh. b.mu is held.
@@ -297,11 +308,13 @@ func (b *boardServer) handle(c *net.UnixConn) {
 		raw, err := r.Read()
 		return err == nil && json.Unmarshal(raw, v) == nil
 	}
-	answer := func(a boardAnswer) {
-		if raw, err := json.Marshal(a); err == nil {
+	answer := func(a boardAnswer) bool {
+		raw, err := json.Marshal(a)
+		if err == nil {
 			c.SetWriteDeadline(time.Now().Add(boardCallTimeout))
-			w.Write(raw)
+			err = w.Write(raw)
 		}
+		return err == nil
 	}
 	var hello boardHello
 	if !receive(&hello) {
@@ -339,16 +352,26 @@ func (b *boardServer) handle(c *net.UnixConn) {
 		r.Read()
 		cancel()
 	}()
-	answer(b.call(ctx, refOf(hello.Run), args))
+	run := refOf(hello.Run)
+	a := b.serve(ctx, run, args)
+	var told []string
+	if !a.Input {
+		a.Notice, told = b.notice(ctx, run)
+	}
+	if answer(a) {
+		b.forget(told)
+	}
 }
 
-func (b *boardServer) slotsOf(run string) chan struct{} {
+func (b *boardServer) slotsOf(run string) chan struct{} { return b.channel(b.perRun, run, boardPerRun) }
+
+func (b *boardServer) channel(of map[string]chan struct{}, run string, size int) chan struct{} {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.perRun[run] == nil {
-		b.perRun[run] = make(chan struct{}, boardPerRun)
+	if of[run] == nil {
+		of[run] = make(chan struct{}, size)
 	}
-	return b.perRun[run]
+	return of[run]
 }
 
 // admit checks that a client, a process of lineage from, speaks for a run that
@@ -388,50 +411,33 @@ const (
 	outcomeUnknown = "; whether the command took effect is unknown, so check before repeating it"
 )
 
-// call has a controller run the command, once at most: it is sent again only if it
-// certainly never left.
-func (b *boardServer) call(ctx context.Context, run remote.RunRef, args remote.BoardArgs) boardAnswer {
-	raw, err := json.Marshal(args)
-	if err != nil {
-		return boardAnswer{Error: err.Error() + nothingDone}
-	}
-	call := remote.Call{Op: remote.OpBoard, Operation: "bdd-" + rand.Text(), Run: &run, Args: raw}
-	ctx, cancel := context.WithTimeout(ctx, boardCallTimeout)
+// errOffline means that no controller was connected, so that nothing was asked.
+var errOffline = errors.New("Lunar is not connected to this machine now")
+
+// ask calls the controller attached last that has the capability, and waits a
+// while for one. The call is sent once at most: again only if it certainly never
+// left.
+func (b *boardServer) ask(ctx context.Context, capability string, call remote.Call, wait, timeout time.Duration) (remote.Reply, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	for deadline := time.Now().Add(boardWait); ; {
-		conn := b.s.boardController()
+	for deadline := time.Now().Add(wait); ; {
+		conn := b.s.controllerWith(capability)
 		if conn == nil {
-			if time.Now().After(deadline) {
-				return boardAnswer{Error: "Lunar is not connected to this machine now" + nothingDone + ". Try again later"}
+			if !time.Now().Before(deadline) {
+				return remote.Reply{}, errOffline
 			}
 			select {
 			case <-ctx.Done():
-				return boardAnswer{Error: "the relay is stopping" + nothingDone}
+				return remote.Reply{}, ctx.Err()
 			case <-time.After(50 * time.Millisecond):
 			}
 			continue
 		}
 		reply, err := conn.Call(ctx, call)
 		var refused *remote.Error
-		switch {
-		case err == nil:
-			var result remote.BoardResult
-			if reply.Pending || json.Unmarshal(reply.Result, &result) != nil {
-				return boardAnswer{Error: "Lunar gave no readable answer" + outcomeUnknown}
-			}
-			return boardAnswer{Result: &result}
-		case errors.As(err, &refused) && refused.Code == remote.CodeInputNeeded && args.Stdin == nil:
-			return boardAnswer{Input: true}
-		case errors.As(err, &refused) && refused.Outcome == remote.NotApplied:
-			return boardAnswer{Error: clip(refused.Message) + nothingDone}
-		case refused != nil:
-			return boardAnswer{Error: clip(refused.Message) + outcomeUnknown}
-		case errors.Is(err, remote.ErrOutcomeUnknown):
-			return boardAnswer{Error: "the connection to Lunar was lost" + outcomeUnknown}
-		case errors.Is(err, remote.ErrFrameTooLarge):
-			return boardAnswer{Error: "the command is too large for this connection" + nothingDone}
-		case ctx.Err() != nil:
-			return boardAnswer{Error: "Lunar did not take the command in time" + nothingDone}
+		if err == nil || errors.As(err, &refused) || errors.Is(err, remote.ErrOutcomeUnknown) ||
+			errors.Is(err, remote.ErrFrameTooLarge) || ctx.Err() != nil {
+			return reply, err
 		}
 		// The connection had ended before the call left. Wait for the next one.
 		select {
@@ -441,13 +447,52 @@ func (b *boardServer) call(ctx context.Context, run remote.RunRef, args remote.B
 	}
 }
 
-// boardController is the controller attached last that serves the board, or nil.
-func (s *Supervisor) boardController() *remote.Conn {
+// call has a controller run the command, once at most. lost means that the answer
+// says no more than that Lunar could not be asked, or did not answer.
+func (b *boardServer) call(ctx context.Context, run remote.RunRef, args remote.BoardArgs, wait, timeout time.Duration) (a boardAnswer, lost bool) {
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return boardAnswer{Error: err.Error() + nothingDone}, false
+	}
+	reply, err := b.ask(ctx, remote.CapabilityBoard,
+		remote.Call{Op: remote.OpBoard, Operation: "bdd-" + rand.Text(), Run: &run, Args: raw}, wait, timeout)
+	var refused *remote.Error
+	switch {
+	case err == nil:
+		var result remote.BoardResult
+		if reply.Pending || json.Unmarshal(reply.Result, &result) != nil {
+			return boardAnswer{Error: "Lunar gave no readable answer" + outcomeUnknown}, false
+		}
+		return boardAnswer{Result: &result}, false
+	case errors.As(err, &refused):
+		if refused.Code == remote.CodeInputNeeded && args.Stdin == nil {
+			return boardAnswer{Input: true}, false
+		}
+		if refused.Code == remote.CodeNotAuthorized {
+			b.revoked(run)
+		}
+		end := outcomeUnknown
+		if refused.Outcome == remote.NotApplied {
+			end = nothingDone
+		}
+		return boardAnswer{Error: clip(refused.Message) + end}, refused.Code == remote.CodeClosing
+	case errors.Is(err, remote.ErrOutcomeUnknown):
+		return boardAnswer{Error: "the connection to Lunar was lost" + outcomeUnknown}, true
+	case errors.Is(err, remote.ErrFrameTooLarge):
+		return boardAnswer{Error: "the command is too large for this connection" + nothingDone}, false
+	case errors.Is(err, errOffline):
+		return boardAnswer{Error: err.Error() + nothingDone + ". Try again later"}, true
+	}
+	return boardAnswer{Error: "Lunar did not take the command in time" + nothingDone}, true
+}
+
+// controllerWith is the controller attached last that has a capability, or nil.
+func (s *Supervisor) controllerWith(capability string) *remote.Conn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var latest *remote.Conn
 	for c, n := range s.conns {
-		if c.Err() == nil && c.Peer().Has(remote.CapabilityBoard) && (latest == nil || n > s.conns[latest]) {
+		if c.Err() == nil && c.Peer().Has(capability) && (latest == nil || n > s.conns[latest]) {
 			latest = c
 		}
 	}
@@ -491,6 +536,9 @@ func Bdd(dir string, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 			return fail(bddUsage, err.Error()+nothingDone)
 		}
 		a, err = askBoard(session, uid, in)
+	}
+	if a.Notice != "" {
+		defer fmt.Fprint(stderr, a.Notice)
 	}
 	switch {
 	case err != nil:

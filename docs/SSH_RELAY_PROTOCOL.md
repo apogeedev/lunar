@@ -40,7 +40,7 @@ and `cancel`.
    and closes. The controller checks the `welcome` identity as well, so a relay
    that answers for another profile is refused even if it did not check.
 2. **Calls.** Either side may call the other; the relay serves the operations
-   below, and the controller serves [one](#board-access). Each call is answered exactly
+   below, and the controller serves [the board](#board-access). Each call is answered exactly
    once, by `reply` or `error`, including a call that was cancelled.
 3. **Events.** The relay streams a run generation's transcript as `events`
    batches; the controller sends `ack` once it has stored them durably.
@@ -244,7 +244,7 @@ and every string is data.
 
 ## Board access
 
-`board.run` is the one operation that the **relay calls and the controller serves**.
+`board.run` is an operation that the **relay calls and the controller serves**, as are the two [below](#offline-copies-and-notes).
 It runs a bdd command of an agent on the profile's board, which is only on the
 controller's side. A controller that serves it advertises capability `board.v1` in
 `hello`. A relay advertises the same in `welcome` when its agents get a bdd command
@@ -292,6 +292,36 @@ that uses it, which `launch.RemoteKickoff` counts on.
 | `input_needed` | `not_applied` | The command reads its stdin, and `stdin` was null |
 | `busy`, `closing`, `storage_failed` | `not_applied` | Its turn did not come in time; the profile is closing; the runs cannot be read |
 | `cancelled`, `failed`, `operation_reused` | `unknown` | It was begun |
+
+### Offline copies and notes
+
+A controller that advertises capability `board.sync.v1` also serves the two
+operations with which a relay bridges a lost connection. Authority is checked for
+each call as for `board.run`.
+
+| Op | Args | Result |
+| --- | --- | --- |
+| `board.context` | none | `BoardContext`: the run's `card`, and what `show <card>` and `prime` print, each also with `--json`, at most 8 MiB together. `removed` if the board no longer has the card. It holds no other card |
+| `board.note` | `BoardNote`: `card`, which must be the run's own, `body` in base64, `json` for the output of `--json`, and `queued`, when it was written, once its agent no longer waits | `BoardResult`. Empty if the note had been added before |
+
+`board.note` is safe to repeat, unlike `board.run`. Its `operation` is durable: the
+relay sends a note whose answer it did not get again under the same ID, after any
+number of connections and restarts of either side, and the controller adds it once.
+
+- The controller records each note in the profile's run store (`remote_notes`): begun,
+  before it writes to the board, then added or refused. The board is another
+  database, so a note that a crash left begun is looked for on the board, by the run's
+  actor, its text and the card's last note before it. A note known to be another
+  operation's is passed over, so equal texts stay as many notes as were written.
+- `not_authorized` (ended, orphaned or unknown run, or no trust), `not_found` (the card
+  was removed) and `invalid_args` refuse a queued note **for good**. The refusal is
+  recorded: trusting the machine again does not deliver it. The controller adds a
+  `notice` with the reason and the note to the run's transcript, also if the run has
+  ended, so that the user sees it. Only a run that is not this relay's gets none.
+- A note that was in fact added is answered as added, also when the run may write no
+  more.
+- Any other failure means: send it again later.
+- Only notes are repeated. No other command is ever queued or replayed.
 
 ## Readiness
 

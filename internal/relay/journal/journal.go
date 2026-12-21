@@ -9,6 +9,9 @@
 // however long that takes. When the disk cannot take more, Append fails and
 // Health says so: nothing is dropped to make room.
 //
+// It also keeps, for each run, the notes that were written while no controller was
+// connected, and what was last read of the run's own card.
+//
 // The journal is one SQLite database, private to the relay that holds the
 // lock. Only pages asked for are ever in memory.
 package journal
@@ -177,7 +180,7 @@ func Open(ctx context.Context, path string, opts Options) (*Journal, error) {
 		return nil, storage("open", err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, schema); err != nil {
+	if _, err := db.ExecContext(ctx, schema+";\n"+boardSchema); err != nil {
 		db.Close()
 		return nil, storage("open", err)
 	}

@@ -27,7 +27,7 @@ func TestKickoffsSayWhereTheBoardIs(t *testing.T) {
 	if !strings.Contains(local, "BDD_WORKSPACE already selects") || strings.Contains(local, "remote") {
 		t.Errorf("local:\n%s", local)
 	}
-	for _, want := range []string{"remote machine", "$LUNAR_BDD", "--stdin", "nothing was done"} {
+	for _, want := range []string{"remote machine", "$LUNAR_BDD", "--stdin", "nothing was done", "do not write it again"} {
 		if !strings.Contains(remote, want) {
 			t.Errorf("no %q in\n%s", want, remote)
 		}
