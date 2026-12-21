@@ -730,24 +730,16 @@ func TestProfilesRunApart(t *testing.T) {
 	decode(t, reply, err)
 }
 
-// TestProductionRelayRunsNoAgents checks that the ordinary build has no runtime
-// to offer, does not link the scripted one, and says so.
-func TestProductionRelayRunsNoAgents(t *testing.T) {
+// TestProductionRelayRejectsFixture checks the ordinary relay never serves
+// the scripted runtime.
+func TestProductionRelayRejectsFixture(t *testing.T) {
 	t.Parallel()
-	if len(runtimeAdapters(t.TempDir())) != 0 {
-		t.Fatal("the ordinary build has runtimes")
-	}
 	m := &machine{t: t, home: tempHome(t), id: profileP}
 	m.l = relayOf(t, profileP, m.home)
 	c := m.connect()
-	if c.Peer().Has(remote.CapabilityRuns) {
-		t.Error("it announces that it runs agents")
-	}
 	ref := remote.RunRef{Run: "run1", Generation: 1}
-	for _, op := range []string{remote.OpLaunch, remote.OpStop} {
-		reply, err := c.call(op, "op-1", &ref, remote.LaunchArgs{Cwd: m.home, Runtime: "fixture", Mode: "auto", Prompt: "hi"})
-		wantFailure(t, reply, err, remote.CodeUnsupportedOp, remote.NotApplied)
-	}
+	reply, err := c.call(remote.OpLaunch, "op-1", &ref, remote.LaunchArgs{Cwd: m.home, Runtime: "fixture", Mode: "auto", Prompt: "hi"})
+	wantFailure(t, reply, err, remote.CodeUnsupportedRuntime, remote.NotApplied)
 	if out, err := exec.Command("go", "list", "-deps", ".").Output(); err != nil {
 		t.Logf("dependencies not checked: %v", err)
 	} else if strings.Contains(string(out), "relayfixture") {

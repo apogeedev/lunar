@@ -459,8 +459,12 @@ still work. All others fail as above, with nothing done, and none is put off.
 Both are in the relay's `journal.db`, by run, and so belong to one profile on one machine.
 The run's token is in neither.
 
-A relay without runtimes does none of this, and the ordinary build has none
-until real adapters are added: `cmd/lunar-relay/adapters.go`.
+The ordinary relay registers OpenCode in `cmd/lunar-relay/adapters.go`.
+Each conversation runs its own authenticated loopback server in the target
+directory using the SSH account's OpenCode configuration. The relay keeps
+the server credential and adapter state under `runs/opencode/<run>/` in
+the profile's private state directory and removes them after final transcript
+collection.
 
 ## Environment
 

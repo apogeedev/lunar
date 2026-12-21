@@ -57,6 +57,13 @@ type Server struct {
 	client           *http.Client
 }
 
+// serverClient keeps authenticated calls on the run's own loopback port.
+func serverClient() *http.Client {
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
 var listening = regexp.MustCompile(`listening on (http://127\.0\.0\.1:\d+)`)
 
 func token() string {
@@ -88,7 +95,7 @@ func StartServer(ctx context.Context, e Env) (*Server, error) {
 		os.RemoveAll(dir)
 		return nil, err
 	}
-	s := &Server{user: "lunar", pass: token(), dir: dir, done: make(chan struct{}), client: &http.Client{}}
+	s := &Server{user: "lunar", pass: token(), dir: dir, done: make(chan struct{}), client: serverClient()}
 	cmd := exec.CommandContext(ctx, e.Path, "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprint(port))
 	cmd.Env = append(e.base(), "OPENCODE_SERVER_USERNAME="+s.user, "OPENCODE_SERVER_PASSWORD="+s.pass)
 	cmd.Dir = dir

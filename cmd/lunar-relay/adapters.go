@@ -4,13 +4,19 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 
 	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/opencode"
 )
 
-// runtimeAdapters are the runtimes this relay can run: none yet, so it neither
-// serves nor announces launches.
-func runtimeAdapters(string) map[string]launch.Adapter { return nil }
+// runtimeAdapters supplies the relay's launch adapters and readiness capabilities.
+// dir is the run store of this profile's relay on the remote machine.
+func runtimeAdapters(dir string) map[string]launch.Adapter {
+	return map[string]launch.Adapter{
+		"opencode": opencode.NewAdapter(filepath.Join(dir, "opencode")),
+	}
+}
 
 // places gives the home and temporary directories that hold the relay's state
 // and sockets.

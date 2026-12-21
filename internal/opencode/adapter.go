@@ -140,7 +140,7 @@ func (a *Adapter) open(id string) (runState, *Server, error) {
 		return st, nil, err
 	}
 	return st, &Server{base: fmt.Sprintf("http://127.0.0.1:%d", st.Port), user: serverUser,
-		pass: string(pass), client: &http.Client{}}, nil
+		pass: string(pass), client: serverClient()}, nil
 }
 
 func (a *Adapter) executable() (string, error) {

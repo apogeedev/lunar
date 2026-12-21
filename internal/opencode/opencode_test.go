@@ -3,6 +3,8 @@ package opencode
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -122,6 +124,25 @@ func TestServerRequiresCredentialsBindsLoopbackAndIsReaped(t *testing.T) {
 	reaped(t, p)
 	if argv, _ := os.ReadFile(filepath.Join(p.state, "argv")); strings.Contains(string(argv), srv.pass) {
 		t.Fatal("server password in argv")
+	}
+}
+
+func TestServerDoesNotFollowRedirects(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("authenticated call followed the redirect to another server")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
+
+	srv := &Server{base: redirect.URL, user: "lunar", pass: "fixture-password", client: serverClient()}
+	err := srv.call(t.Context(), http.MethodPost, "/session", struct{}{}, nil)
+	var api *APIError
+	if !errors.As(err, &api) || api.Status != http.StatusTemporaryRedirect {
+		t.Fatalf("expected redirect status, got %v", err)
 	}
 }
 
