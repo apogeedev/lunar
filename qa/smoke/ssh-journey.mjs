@@ -1,0 +1,343 @@
+// Browser-to-API SSH conversation fixture. Only the local board is real.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { chromium } from "playwright-core";
+import { chooseOption, findChrome, startLunar, until } from "./harness.mjs";
+
+const root = mkdtempSync(join(tmpdir(), "lunar-ssh-browser-"));
+let app, browser;
+try {
+  app = await startLunar(join(root, "data"), { HOME: root, PATH: "/usr/bin:/bin" });
+  const token = (await (await fetch(app.url + "/api/session")).json()).token;
+  const board = async (path, body) => {
+    const reply = await fetch(app.url + path, body === undefined ? {} : {
+      method: "POST", headers: { "X-Lunar-Session": token, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.ok(reply.ok, `${path}: ${reply.status}`);
+    return reply.json();
+  };
+  const cards = await Promise.all(["Fresh SSH work", "Saved SSH work"].map((prompt) => board("/api/cards", { project: "", prompt })));
+  const localCards = () => board("/api/cards/search?q=SSH");
+  const initialBoard = (await localCards()).results.map(({ id }) => id).sort();
+  assert.deepEqual(initialBoard, cards.map(({ id }) => id).sort());
+
+  browser = await chromium.launch({ executablePath: findChrome() });
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(10000);
+  const errors = [];
+  const unexpected = [];
+  page.on("pageerror", (error) => errors.push(String(error)));
+  const date = "2026-01-02T03:04:05Z";
+  const cwd = "/home/fixture/project";
+  const target = { id: "project", machine: "linux", path: cwd };
+  const machine = {
+    id: "linux", destination: "lab", canonical: { user: "fixture", host: "lab.example.invalid", port: 22 },
+    targets: [target], launch: { allowed: true }, consent: { relay: { granted: true }, board: { granted: true } },
+  };
+  const readiness = { machine: machine.id, destination: machine.destination, canonical: machine.canonical, current: true,
+    found: {
+      tools: [{ id: "tmux", state: "ready", version: "3.4" }],
+      runtimes: [
+        { id: "claude", state: "ready", models: { state: "ready", items: [{ id: "fixture-model", name: "Fixture model", efforts: [] }] } },
+        { id: "codex", state: "signed_out" },
+        { id: "opencode", state: "missing" },
+      ],
+    },
+  };
+  const runs = new Map();
+  const answers = [], writes = [], launches = [];
+  let offline = false;
+  let registered = false;
+  let filesRead = 0, cleaned = 0;
+  const question = { id: "permission", type: "permission", title: "Read fixture source?",
+    command: "cat README.md", options: [{ id: "once", label: "Allow once" }] };
+  const snapshot = (state) => ({ ...state.run, disconnected: offline && state.run.state !== "ended",
+    remote: { machine: machine.id, cwd, stop: state.stop } });
+  const activity = (state) => offline ? "disconnected" : state.request ? "attention" : "idle";
+  const interaction = (state) => ({ run: snapshot(state), activity: activity(state), lastSeq: state.events.length,
+    queue: state.queue, request: offline ? null : state.request, awaiting: offline ? state.request : null });
+  const append = (state, kind, payload) =>
+    state.events.push({ seq: state.events.length + 1, kind, payload, createdAt: date });
+  const message = (state, role, text) => append(state, "message", { role, text });
+  const end = (state, endReason) => Object.assign(state.run, { state: "ended", endReason, endedAt: date });
+
+  // Refuse unexpected remote operations (including mkdir, shell and local file
+  // opening). All unmocked board and asset requests stay on the loopback CLI.
+  await page.route("**/*", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+    const method = request.method();
+    const send = (json, status = 200) => route.fulfill({ json, status });
+    const reject = () => {
+      unexpected.push(`${method} ${path}`);
+      return send({ error: "unexpected_fixture_request" }, 400);
+    };
+    if (url.origin !== app.url || path === "/api/files/open") return reject();
+    if (path.startsWith("/api/ssh/")) {
+      if (method !== "GET") writes.push(path);
+      const listing = { ...machine, connected: !offline, state: offline ? "disconnected" : "reachable" };
+      const setup = { id: "setup", machine: machine.id, canonical: machine.canonical,
+        destination: "lab", directory: "~/project" };
+      switch (path) {
+        case "/api/ssh/aliases": return send({ aliases: ["lab"] });
+        case "/api/ssh/machines": return send({ machines: registered ? [listing] : [] });
+        case "/api/ssh/setups":
+          assert.deepEqual(request.postDataJSON(), { destination: "lab", directory: "~/project" });
+          return send({ ...setup, state: "testing" }, 201);
+        case "/api/ssh/setups/setup":
+          return send({ ...setup, state: "confirm", confirm: { token: "fixture", relay: { arch: "arm64" }, board: true } });
+        case "/api/ssh/setups/setup/confirm":
+          assert.deepEqual(request.postDataJSON(), { token: "fixture", relay: true, board: true });
+          registered = true;
+          return send({ ...setup, state: "done", target });
+        case "/api/ssh/machines/linux/runtimes":
+        case "/api/ssh/machines/linux/runtimes/check": return send(readiness);
+        case "/api/ssh/machines/linux/folders/project/check": return send(undefined, 204);
+        case "/api/ssh/machines/linux/refresh":
+          for (const state of runs.values()) {
+            if (state.run.endReason === "orphaned" && state.stop) {
+              state.stop = undefined;
+              cleaned++;
+            }
+          }
+          return send(listing);
+        default: return reject();
+      }
+    }
+    if (path === "/api/runs") {
+      return send({ runs: [...runs.values()].filter(({ run }) => run.state !== "ended")
+        .map((state) => ({ ...snapshot(state), activity: activity(state) })) });
+    }
+    const [,, resource, id, action, arg, extra] = path.split("/");
+    if (resource === "cards" && action === "run" && method === "POST") {
+      const { key, ...launch } = request.postDataJSON();
+      assert.ok(key);
+      launches.push(launch);
+      const run = { id: `remote-${id}`, cardId: id, runtime: launch.runtime, model: launch.model,
+        state: "ready", createdAt: date, cwd: "" };
+      assert.ok(!runs.has(run.id), "duplicate launch for the same card");
+      const state = { run, events: [], request: runs.size === 0 ? { id: question.id, payload: question } : null };
+      message(state, "user", launch.prompt);
+      message(state, "assistant", "Synced [source](./README.md#L2).");
+      if (state.request) append(state, "request", question);
+      runs.set(run.id, state);
+      return send(snapshot(state));
+    }
+    if (resource === "cards" && ["run", "runs"].includes(action)) {
+      const state = runs.get(`remote-${id}`);
+      if (action === "run" && state) return send(snapshot(state));
+      if (action === "runs" && !arg) return send({ runs: state ? [snapshot(state)] : [] });
+      if (action === "runs" && arg === state?.run.id && !extra) return send({ run: snapshot(state), ancestry: [] });
+    }
+    if (path === "/api/files/read") {
+      const body = request.postDataJSON();
+      assert.equal(body.run, `remote-${cards[0].id}`);
+      assert.equal(body.target, "./README.md#L2");
+      assert.equal(request.headers()["x-lunar-session"], token);
+      filesRead++;
+      return offline ? send({ error: "remote_unreachable", detail: "RAW SSH OUTPUT" }, 503)
+        : send({ path: cwd + "/README.md", text: "# Fixture\nRead-only source\n" });
+    }
+    if (resource !== "runs") return route.continue();
+    const state = runs.get(id);
+    if (!state) return reject();
+    switch (action) {
+      case "interaction": return send(interaction(state));
+      case "events": {
+        const after = Number(url.searchParams.get("after") ?? 0);
+        const before = Number(url.searchParams.get("before") ?? Infinity);
+        return send({ events: state.events.filter(({ seq }) => seq > after && seq < before) });
+      }
+      case "requests":
+        assert.equal(arg, state.request?.id);
+        assert.equal(offline, false, "a disconnected decision must never be posted");
+        answers.push(request.postDataJSON());
+        append(state, "resolved", { id: arg, ...answers.at(-1) });
+        state.request = null;
+        return send(interaction(state));
+      case "queue": {
+        assert.equal(method, "PUT");
+        assert.equal(offline, true);
+        const { id, text, replaces } = request.postDataJSON();
+        assert.ok(id);
+        assert.equal(replaces || undefined, state.queue?.id);
+        state.queue = { id, text, state: "queued" };
+        return send(interaction(state));
+      }
+      case "end":
+        if (arg === "orphan") {
+          const { decision } = request.postDataJSON();
+          state.orphanDecisions.push(decision);
+          if (decision === "yes") end(state, "orphaned");
+          return send(snapshot(state));
+        }
+        if (offline) {
+          state.stop = { orphanOffered: true };
+          state.orphanDecisions ??= [];
+          return send({ error: "remote_orphan_offer", offer: { runId: id }, run: snapshot(state) }, 409);
+        }
+        state.stop = { acknowledged: true };
+        return send(snapshot(state));
+      default: return reject();
+    }
+  });
+
+  const cardStart = async ({ id }, prompt, fresh = false) => {
+    await page.locator(`.card-open[data-id="${id}"]`).click();
+    await page.getByRole("button", { name: "Refine", exact: true }).click();
+    const launcher = page.locator("dialog.launcher[open]");
+    await launcher.locator("#launch-prompt").fill(prompt);
+    if (fresh) {
+      await chooseOption(launcher, "#launch-folder", "add-remote");
+      const setup = page.locator("dialog.remote-add[open]");
+      const alias = setup.getByRole("textbox", { name: "SSH target" });
+      await alias.fill("la");
+      await setup.getByText("lab", { exact: true }).waitFor();
+      await alias.press("Tab");
+      assert.equal(await alias.inputValue(), "lab");
+      await alias.press("Tab");
+      const directory = setup.getByRole("textbox", { name: "Working directory" });
+      assert.equal(await directory.evaluate((node) => node === document.activeElement), true);
+      await directory.fill("~/project");
+      assert.deepEqual(writes, [], "typing and accepting a fresh alias does not connect");
+      await setup.getByRole("button", { name: /^Test/ }).click();
+      await setup.getByRole("button", { name: "Grant full board access and save" }).click();
+      await setup.getByRole("button", { name: "Done", exact: true }).click();
+      await setup.waitFor({ state: "hidden" });
+      assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "remote:project");
+    } else {
+      await chooseOption(launcher, "#launch-folder", "remote:project");
+    }
+    await launcher.locator("#launch-runtime").click();
+    const options = launcher.locator("#launch-runtime-menu [role=option]");
+    assert.equal(await options.count(), 3);
+    for (const name of ["Codex", "OpenCode"]) {
+      assert.equal(await options.filter({ hasText: name }).getAttribute("aria-disabled"), "true");
+    }
+    await options.filter({ hasText: "Claude Code" }).click();
+    const start = launcher.getByRole("button", { name: "Start conversation" });
+    await start.click();
+    await launcher.waitFor({ state: "hidden" });
+    await page.locator(".remote-machine").getByText("lab", { exact: true }).waitFor();
+    await page.getByText(cwd, { exact: true }).waitFor();
+    await page.getByRole("button", { name: "source", exact: true }).waitFor();
+    assert.equal(launches.at(-1).targetId, target.id);
+    assert.equal(launches.at(-1).runtime, "claude");
+    assert.equal(launches.at(-1).model, "fixture-model");
+    assert.equal(launches.at(-1).prompt, prompt);
+    assert.equal("folderId" in launches.at(-1), false);
+    return runs.get(`remote-${id}`);
+  };
+
+  await page.goto(app.url + "/?runtimes=allReady");
+  await page.locator(".card-open").first().waitFor();
+  assert.deepEqual(writes, [], "fresh startup issues no SSH writes");
+  const run = await cardStart(cards[0], "Inspect the fixture", true);
+  const source = page.getByRole("button", { name: "source", exact: true });
+  await source.press("Enter");
+  const viewer = page.getByRole("dialog", { name: "Remote file" });
+  await viewer.getByText(cwd + "/README.md", { exact: true }).waitFor();
+  assert.equal(await viewer.locator("code").textContent(), "# Fixture\nRead-only source\n");
+  assert.equal(await viewer.locator("textarea, [contenteditable=true]").count(), 0);
+  await page.keyboard.press("Escape");
+  await viewer.waitFor({ state: "hidden" });
+  assert.equal(await source.evaluate((node) => node === document.activeElement), true);
+
+  const allow = page.locator(".decision-choices").getByRole("button", { name: "Allow once" });
+  assert.ok(await until(() => allow.isEnabled()));
+  offline = true;
+  await page.locator(".remote-connection").getByText("Target offline", { exact: true }).waitFor();
+  assert.ok(await until(() => allow.isDisabled()));
+  assert.deepEqual(answers, []);
+  assert.equal(await source.isVisible(), true, "synced history remains readable offline");
+  assert.deepEqual((await localCards()).results.map(({ id }) => id).sort(), initialBoard);
+  await source.click();
+  await viewer.getByText("The target is offline. Try again when it’s connected.", { exact: true }).waitFor();
+  assert.doesNotMatch(await viewer.innerText(), /RAW SSH OUTPUT/);
+  await viewer.press("Escape");
+  await viewer.waitFor({ state: "hidden" });
+
+  const input = page.locator(".composer textarea");
+  const queue = page.locator('.input-slot[data-slot="queue"]');
+  await input.fill("Original queued text");
+  await page.getByRole("button", { name: "Queue", exact: true }).click();
+  await queue.getByText("Original queued text", { exact: true }).waitFor();
+  await input.fill("Edited queued text");
+  await page.getByRole("button", { name: "Replace queued" }).click();
+  await queue.getByText("Edited queued text", { exact: true }).waitFor();
+  assert.match(await queue.innerText(), /when the target is back/);
+
+  offline = false;
+  await allow.click();
+  await allow.waitFor({ state: "hidden" });
+  assert.deepEqual(answers, [{ outcome: "once" }]);
+  // The relay acknowledges the queued text once after the decision clears.
+  message(run, "user", run.queue.text);
+  Object.assign(run.queue, { state: "delivered", ackSeq: run.events.length });
+  await page.locator(".turns").getByText("Edited queued text", { exact: true }).waitFor();
+  await queue.waitFor({ state: "hidden" });
+  assert.equal(await page.getByText("Edited queued text", { exact: true }).count(), 1);
+  assert.equal(await page.getByText("Original queued text", { exact: true }).count(), 0);
+
+  await page.getByRole("button", { name: "End session", exact: true }).click();
+  assert.ok(await until(() => page.getByRole("button", { name: "Stop pending", exact: true }).isDisabled()));
+  end(run, "stopped");
+  await page.locator(".conversation.ended").waitFor();
+  assert.equal(await source.isVisible(), true);
+
+  const beforeReload = writes.length;
+  await page.goto(app.url + "/?runtimes=noneInstalled");
+  await page.locator(".card-open").first().waitFor();
+  assert.equal(writes.length, beforeReload, "startup leaves the idle saved target alone");
+  const orphan = await cardStart(cards[1], "Keep a local record");
+  offline = true;
+  await page.locator(".remote-connection").getByText("Target offline", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "End session", exact: true }).click();
+  const offer = page.locator("dialog.orphan-session[open]");
+  await offer.getByText(/Lunar will retry cleanup/).waitFor();
+  await offer.getByRole("button", { name: "No", exact: true }).press("Enter");
+  await offer.waitFor({ state: "hidden" });
+  assert.equal(orphan.run.state, "ready");
+  await page.locator(".end-session").click();
+  await offer.getByRole("button", { name: "Yes", exact: true }).click();
+  await page.locator(".conversation.ended").waitFor();
+  assert.deepEqual(orphan.orphanDecisions, ["no", "yes"]);
+  assert.equal(cleaned, 0);
+
+  await page.goto(app.url + "/?runtimes=noneInstalled");
+  await page.locator(".card-open").first().waitFor();
+  assert.equal(cleaned, 0);
+  const beforeSettings = writes.length;
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.locator("dialog.settings[open]");
+  await settings.getByRole("link", { name: "Targets" }).click();
+  const refresh = settings.getByRole("button", { name: "Refresh connection for lab" });
+  await refresh.waitFor();
+  const status = settings.locator(".remote-machine-status");
+  await status.getByText("Offline", { exact: true }).waitFor();
+  assert.equal(writes.length, beforeSettings, "opening Settings issues no remote writes");
+  offline = false;
+  await refresh.press("Enter");
+  await status.getByText("Online", { exact: true }).waitFor();
+  assert.equal(cleaned, 1);
+  assert.equal(filesRead, 2);
+  assert.equal(launches.length, 2);
+  assert.deepEqual((await localCards()).results.map(({ id }) => id).sort(), initialBoard);
+  assert.deepEqual(unexpected, []);
+  assert.deepEqual(errors, []);
+  console.log("SSH conversation browser journey passed: launch, file, decision, offline queue, stop and orphan cleanup");
+} finally {
+  try {
+    await browser?.close();
+  } finally {
+    try {
+      await app?.stop();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+}

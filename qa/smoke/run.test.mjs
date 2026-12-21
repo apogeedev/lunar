@@ -12,7 +12,7 @@ import { dispatchOrder, fullOrder, parseExtra, plan, registry, runScripts, smoke
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const everything = [
-  "smoke", "projects", "refresh", "collapse", "overview", "settings", "folders", "remote-add", "notifications", "live", "conversation", "composer",
+  "smoke", "projects", "refresh", "collapse", "overview", "settings", "folders", "remote-add", "ssh-journey", "notifications", "live", "conversation", "composer",
   "decisions", "onboarding", "launcher", "teardown", "history", "resume", "resume-actions", "bug-report", "columns", "profiles",
 ];
 const routine = [
@@ -23,7 +23,7 @@ const routine = [
 // profiles are not in fullOrder: their durations place them.
 const started = [
   "launcher", "decisions", "composer", "refresh", "conversation", "onboarding", "history", "overview", "collapse",
-  "settings", "projects", "resume", "columns", "live", "bug-report", "resume-actions", "notifications", "profiles", "smoke", "teardown", "remote-add", "folders",
+  "settings", "projects", "resume", "columns", "live", "bug-report", "resume-actions", "notifications", "profiles", "ssh-journey", "smoke", "teardown", "remote-add", "folders",
 ];
 
 const commands = (entries) => entries.map(({ script, args }) => [script.replace(/\.mjs$/, ""), ...args].join(" "));

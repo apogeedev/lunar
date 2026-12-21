@@ -17,7 +17,7 @@ first run only) and starts `run.mjs`, whose `registry` lists every script.
 | --- | --- | --- |
 | `smoke`, `overview`, `folders`, `notifications`, `live`, `teardown`, `resume` | full | full |
 | `launcher`, `composer`, `decisions` | opening journey (`--quick`, see [below](#quick-journeys)) | full |
-| `projects`, `refresh`, `collapse`, `settings`, `conversation`, `onboarding`, `history`, `resume-actions`, `bug-report`, `columns`, `profiles` | only if named in `SMOKE_EXTRA` | full |
+| `projects`, `refresh`, `collapse`, `settings`, `remote-add`, `ssh-journey`, `conversation`, `onboarding`, `history`, `resume-actions`, `bug-report`, `columns`, `profiles` | only if named in `SMOKE_EXTRA` | full |
 
 `SMOKE_EXTRA` takes names from this table, without `.mjs`, separated by commas
 only. A named script always runs in full, so `SMOKE_EXTRA=composer` replaces its
@@ -46,6 +46,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | Runtime installation, sign-in, onboarding | `SMOKE_EXTRA=onboarding` (`live` is full) |
 | Folders | `make smoke` (`folders` is full) |
 | Remote machines in Targets, Add remote target, SSH setup guide, and remote runtime actions | `SMOKE_EXTRA=remote-add` |
+| Fresh and saved SSH launches, remote transcript and file viewer, offline decisions and queue, stop and orphan cleanup | `SMOKE_EXTRA=remote-add,ssh-journey` |
 | Notifications | `make smoke` (`notifications` is full) |
 | Starting runs, drafts, folder trust, recovery | `SMOKE_EXTRA=launcher` |
 | Transcript, its layout and paging | `SMOKE_EXTRA=conversation` |
@@ -61,7 +62,21 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 End session and everything about approvals past the first permission are outside
 the opening journeys: a change there needs `composer` or `decisions` by name.
 
-The `remote-add` fixture covers the blocked browser popup. The Mac app's native
+Run both SSH browser scripts in full with `make smoke SMOKE_EXTRA=remote-add,ssh-journey`.
+After `make smoke-setup`, run them directly with `node qa/smoke/remote-add.mjs`
+and `node qa/smoke/ssh-journey.mjs`. Both use a disposable CLI data root and
+browser-controlled SSH and provider replies. The conversation fixture keeps the
+CLI board live while it holds and releases the simulated remote connection.
+The setup fixture measures from the directory input event to a visible ghost
+in Chromium, checks Tab acceptance, and suppresses both a response held
+past 200 ms and an obsolete response after changing the target.
+
+The browser fixtures simulate transport and relay state. Run `make ssh-journey`
+and `node qa/remote/completion.mjs` separately for real OpenSSH, the Linux relay,
+and directory-completion timing in the disposable Docker lab. Prerequisites are
+in [Remote checks](../remote/README.md).
+
+The `remote-add` fixture also covers the blocked browser popup. The Mac app's native
 `/open` failure path is outside this fixture's coverage.
 
 This comes on top of what the card asks for by name and of the Go (`make test`),

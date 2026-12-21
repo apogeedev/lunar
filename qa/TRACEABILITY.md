@@ -7,7 +7,7 @@ tests contacts a provider or uses quota.
 | --- | --- |
 | `make test` | Go tests, named `Test…` below. Those of `internal/runs` and `internal/launch` use real tmux panes |
 | `make webtest` | `qa/settings/*.test.mjs` |
-| `make smoke-full` | the packaged app in a browser: `smoke`, `refresh`, `settings`, `folders`, `conversation`, `composer`, `decisions`, `launcher`, `history`, `resume`, `resume-actions` (`.mjs`) |
+| `make smoke-full` | the packaged app in a browser, including `remote-add.mjs` and `ssh-journey.mjs` |
 | `make integration` | the installed CLIs: `TestE2E…`, `TestIntegration…`, `real.mjs`, and `runtimes.mjs`, which drives them through the packaged app |
 | `make ssh-lab` | the disposable SSH hosts of [ssh/README.md](ssh/README.md) for SSH-target checks; outside this milestone and outside smoke |
 | `make ssh-journey` | a whole remote conversation over real SSH on such a host ([remote/README.md](remote/README.md)); outside this milestone and outside smoke |
@@ -29,6 +29,17 @@ disposable user or VM; see [smoke/README.md](smoke/README.md).
 form is filled in on the page and answered by the installed CLI. The check
 compares the answers Lunar records, the tool result the model is given, the
 number of model turns, and the recap after a reload.
+
+## SSH targets and conversations
+
+| Case | Tests |
+| --- | --- |
+| Fresh aliases, keyboard focus, machine switching, setup consent and cancellation, privacy-safe failures, missing directory and local launch | `remote-add.mjs`, `TestSSHSetupOnBothHosts`, `TestSSHCancel`, `TestSSHLaunchDirectoryCheck` |
+| No connection from typing, idle startup or opening Targets, one refresh per machine, missing and signed-out runtimes, confirmed sign-in and ready launch | `remote-add.mjs`, `ssh-journey.mjs`, `TestSSHRuntimesCache`, `TestSSHSignIn` |
+| Tab-usable directory suggestions below 200 ms, late and stale replies | `remote-add.mjs`, `TestSSHDirectorySuggestionsOnlyBorrowReadyLinks`, and `qa/remote/completion.mjs` for the same latency bound over the Linux lab connection |
+| Fresh and saved target launches from the CLI's local board, guarded read-only file viewer, cached transcript, permission gating, queue replacement and delivery, Stop, orphan confirmation and cleanup | `ssh-journey.mjs`, `TestRemoteConversationSurvivesARestart`, `TestRemoteFollowUpsWhileAway`, `TestRemoteOrphanOfferThroughEndAPI`, `TestSSHForgetKeepsOrphanCleanupUntilExplicitAbandonment` |
+| Cached assigned card, offline bdd notes, ordered replay and refusal | `TestRemoteNotesWrittenWhileAway`, `TestStartContextIsReadOffline`, `TestOfflineNotesArriveOnceInOrder`, `TestQueuedNotesThatCannotBeAdded` |
+| Actual CLI, OpenSSH and Linux relay with no native picker or provider account, profile-local boards and isolation through disconnect and stop | `make ssh-journey` in the disposable Linux lab |
 
 ## Questions
 

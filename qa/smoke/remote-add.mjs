@@ -16,6 +16,15 @@ try {
   await page.addInitScript(() => {
     window.openedProviders = [];
     window.open = (url) => { window.openedProviders.push(url); return null; };
+    // Deliver the timed and stale controls even after the app aborts their
+    // signals, so the assertions exercise response suppression as well.
+    const fetch = window.fetch;
+    window.fetch = (url, options) => {
+      if (String(url).endsWith("/directories/suggest") && /code\/(late|obsolete)/.test(options.body)) {
+        return fetch(url, { ...options, signal: undefined });
+      }
+      return fetch(url, options);
+    };
   });
   page.on("pageerror", (error) => errors.push(String(error)));
   page.setDefaultTimeout(5000);
@@ -33,8 +42,7 @@ try {
   let outcome = "missing";
   let starts = 0, cancels = 0, confirms = 0, suggests = 0;
   let setup;
-  let delayed;
-  let delay = false;
+  const heldSuggestions = new Map();
   const target = { id: "t1", machine: "m1", path: "/home/dev/code/app", original: "~/code/app" };
   const third = { id: "t3", machine: "m1", path: "/home/dev/code/third", original: "~/code/third" };
   let toolConfirmed = 0, toolPlans = 0, checks = 0, checkAfterFailure = false;
@@ -135,8 +143,8 @@ try {
         return send({});
       case "/api/ssh/machines/m1/directories/suggest":
         suggests++;
-        if (delay) {
-          delayed = () => send({ names: ["obsolete"] }).catch(() => {});
+        if (heldSuggestions.has(body().prefix)) {
+          heldSuggestions.get(body().prefix)(() => send({ names: [body().prefix.split("/").at(-1) + "-reply"] }));
           return;
         }
         return send({ names: ["app", "app-two"] });
@@ -244,6 +252,12 @@ try {
   assert.equal(await focused(dir), true);
   await fill(dir, "~/code/a");
   assert.deepEqual([starts, suggests], [0, 0]);
+  await fill(ssh, "lab-t");
+  await ssh.press("Tab");
+  assert.equal(await ssh.inputValue(), "lab-two");
+  await fill(dir, "~/code/another");
+  assert.deepEqual(sshWrites, [], "switching between fresh aliases does not contact either host");
+  await fill(dir, "~/code/a");
   await dir.press("Escape");
   await dialog.waitFor({ state: "hidden" });
   assert.equal(await focused(entry), true);
@@ -271,7 +285,7 @@ try {
   await test.click();
   await text("Choose an existing directory before saving or launching.");
   assert.equal(await dir.getAttribute("aria-invalid"), "true");
-  assert.equal(await dialog.getByRole("button", { name: /save|mkdir/i }).count(), 0);
+  assert.equal(await dialog.getByRole("button", { name: /save|create directory|mkdir/i }).count(), 0);
   outcome = "mfa";
   await test.click();
   await text("dev@lab.example.invalid → dev@lab.example.invalid:2222");
@@ -298,9 +312,24 @@ try {
   await listed;
   assert.equal(await ssh.inputValue(), "dev@lab.example.invalid");
   await fill(ssh, "lab");
-  await fill(dir, "~/code/a");
   const ghost = dialog.locator(".remote-ghost").last();
+  await dir.evaluate((input) => {
+    const ghost = input.parentElement.querySelector(".remote-ghost");
+    let typed;
+    window.directoryCompletions = [];
+    input.addEventListener("input", (event) => { typed = event.timeStamp; }, { capture: true });
+    new MutationObserver(() => {
+      if (ghost.textContent && ghost.getClientRects().length && getComputedStyle(ghost).visibility === "visible") {
+        window.directoryCompletions.push({ text: ghost.textContent, ms: performance.now() - typed });
+      }
+    }).observe(ghost, { childList: true, subtree: true });
+  });
+  await fill(dir, "~/code/a");
   await dialog.getByText("~/code/app", { exact: true }).waitFor();
+  const [sample] = await page.evaluate(() => window.directoryCompletions);
+  assert.equal(sample.text, "~/code/app");
+  assert.ok(sample.ms < 200, `input to visible suggestion took ${sample.ms} ms`);
+  console.log(`Directory input to visible suggestion: ${sample.ms.toFixed(1)} ms (<200 ms)`);
   const beforeAccept = suggests;
   const repeat = page.waitForRequest((r) => r.url().endsWith("/directories/suggest"), { timeout: 300 })
     .then(() => true, (error) => {
@@ -316,13 +345,32 @@ try {
   assert.equal(await focused(dialog.getByRole("button", { name: "Cancel", exact: true })), true);
   assert.equal(await dir.inputValue(), "~/code/app");
   assert.equal(suggests, beforeAccept);
-  delay = true;
-  const requested = page.waitForRequest((r) => r.url().endsWith("/directories/suggest") && r.postDataJSON().prefix === "~/code/o");
-  await fill(dir, "~/code/o");
-  await requested;
+  const holdSuggestion = async (prefix) => {
+    const held = new Promise((resolve) => heldSuggestions.set(prefix, resolve));
+    const requested = page.waitForRequest((r) =>
+      r.url().endsWith("/directories/suggest") && r.postDataJSON().prefix === prefix);
+    await fill(dir, prefix);
+    await requested;
+    return held;
+  };
+  const releaseSuggestion = async (prefix, release) => {
+    const arrived = page.waitForResponse((r) => r.url().endsWith("/directories/suggest") && r.request().postDataJSON().prefix === prefix);
+    await release();
+    heldSuggestions.delete(prefix);
+    assert.equal(await (await arrived).finished(), null);
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  };
+  const lateReply = await holdSuggestion("~/code/late");
+  const late = await page.evaluate(() => performance.now());
+  await page.waitForFunction((start) => performance.now() - start >= 210, late);
+  await releaseSuggestion("~/code/late", lateReply);
+  assert.equal(await ghost.textContent(), "");
+  const obsolete = await holdSuggestion("~/code/obsolete");
   await fill(ssh, "manual@lab.example.invalid");
-  await delayed?.();
-  assert.equal(await dialog.locator(".remote-ghost").last().textContent(), "");
+  await dir.focus();
+  await releaseSuggestion("~/code/obsolete", obsolete);
+  assert.equal(await ghost.textContent(), "");
+  assert.deepEqual(await page.evaluate(() => window.directoryCompletions.map(({ text }) => text)), ["~/code/app"]);
   await fill(ssh, "lab");
   await fill(dir, "~/code/app");
   await test.evaluate((node) => { node.click(); node.click(); });
@@ -493,6 +541,13 @@ try {
   assert.equal(await start.isDisabled(), true);
   await chooseOption(launcher, "#launch-folder", "42");
   assert.ok(await until(() => start.isEnabled()));
+  const beforeLocal = sshWrites.length;
+  await start.click();
+  await launcher.getByText("The permission mode has changed.", { exact: false }).waitFor();
+  assert.equal(launches.length, 2);
+  assert.equal(launches.at(-1).folderId, 42);
+  assert.equal("targetId" in launches.at(-1), false);
+  assert.equal(sshWrites.length, beforeLocal, "launching locally with an offline target makes no SSH request");
 
   // A retired profile's directory check cannot enable a launch.
   offline = false;
@@ -506,6 +561,8 @@ try {
   remoteTmux = false;
   const beforeOpen = sshWrites.length;
   await page.reload();
+  await page.locator(".card-open").first().waitFor();
+  assert.equal(sshWrites.length, beforeOpen, "starting the board with idle targets does not connect");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await settings.getByRole("link", { name: "Targets" }).click();
   const toggle = hostRow.getByRole("button", { name: "lab", exact: true });
@@ -515,6 +572,7 @@ try {
   assert.equal(await toggle.getAttribute("aria-expanded"), "false");
   assert.equal(await status.textContent(), "Online");
   assert.equal(await settings.locator(".remote-folder-row").count(), 2);
+  assert.equal(await hostRow.getByRole("button", { name: /refresh connection/i }).count(), 1);
   assert.equal(await hostRow.getByRole("list", { name: "Directories on this machine" }).count(), 0);
   assert.equal(sshWrites.length, beforeOpen, "opening Settings only reads the catalog");
 
@@ -568,6 +626,9 @@ try {
   assert.equal(await settings.locator(".remote-folder-row").count(), 2);
 
   const actions = hostRow.locator('summary[aria-label="Actions for lab"]');
+  assert.equal(await hostRow.getByRole("button", {
+    name: /reconnect|manage target|copy diagnostics|permission/i, includeHidden: true,
+  }).count(), 0);
   const manage = async (label) => {
     const menu = actions.locator("..");
     if (await menu.getAttribute("open") === null) await actions.press("Enter");
