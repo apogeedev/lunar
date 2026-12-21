@@ -127,6 +127,9 @@ type SetupPlan struct {
 	Method    string `json:"method,omitempty"`
 	Package   string `json:"package,omitempty"`
 	Scope     string `json:"scope,omitempty"`
+	// Prefix is the directory of npm that the copy is in, to which the change is
+	// held. Another prefix in npm's settings does not count.
+	Prefix string `json:"prefix,omitempty"`
 	// Source is the address of the installer.
 	Source string `json:"source,omitempty"`
 	// Commands do in a terminal what the relay does itself.
@@ -156,10 +159,11 @@ const (
 	SetupFailed   = "failed"
 	SetupTimeout  = "timeout"
 	// SetupUnverified: it ran to its end without an error, and what agents would get
-	// could not be found out, as their environment could not be read.
+	// could not be found out: their environment could not be read, or the tool did
+	// not tell its version.
 	SetupUnverified = "unverified"
 	// SetupPlanChanged: the package lists were refreshed as planned, and then the
-	// change would have been another one. The tool was not touched.
+	// change would have been another one. No package was changed.
 	SetupPlanChanged = "plan_changed"
 	// SetupInterrupted: the relay ended meanwhile. The tool may be in any state.
 	SetupInterrupted = "interrupted"

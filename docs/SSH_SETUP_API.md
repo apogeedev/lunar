@@ -224,8 +224,8 @@ upgrade of the relay does.
 ```
 
 - Before the user confirms, show the machine (`destination`, `canonical`,
-  `plan.system`), `package`, `method`, `scope`, `source` and `packages`. `commands` do the same
-  in a terminal.
+  `plan.system`), `package`, `method`, `scope`, `source`, `prefix` and `packages`.
+  `commands` do the same in a terminal.
 - `state`: `confirm` → `running` → `done`, `unverified` or `failed`; `cancelled` or `expired`
   without a confirmation; or at once `manual` (for the user: show `guidance` and
   `plan.commands`, then check again) or `current` (nothing to do). Poll while
@@ -235,7 +235,9 @@ upgrade of the relay does.
   `path` and `version` are of the copy there now, and `target` is the version it
   will have, if known. `packages` are all that apt would install or change, each
   with `name`, `version` and, if it is there already, `before`. The relay changes
-  nothing else, and refuses if these are no longer the same.
+  nothing else, and refuses if these are no longer the same. `prefix`, for `npm`, is
+  the directory of npm that the copy is in. Only that one is changed, whatever
+  prefix npm's settings name.
 - `plan.method`: `installer`, `npm`, `pnpm`, `bun`, `brew`, `apt`, `snap`,
   `version_manager` or `unknown`. `plan.scope`: `user` or `system`.
 - `plan.reason`, when `manual`: `unsupported_system`, `needs_root`, `no_permission`,
@@ -248,7 +250,8 @@ upgrade of the relay does.
   after it found the tool at a version that works. `outcome` is then usually
   `changed` or `current` (it was the newest). The tool may still need a sign-in.
 - `unverified` means that it ran without an error, and that what agents would get
-  could not be found out: the check failed, or their environment could not be read.
+  could not be found out: the check failed, their environment could not be read, or
+  the tool did not tell its version.
   `result` is set, and `problem` is `change_unverified`. Do not show the tool as
   ready. Offer a check of the machine, not the change again.
 - `token` works once, for 10 minutes, for this plan. A new plan for the same tool

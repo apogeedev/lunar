@@ -70,9 +70,33 @@ func newHost(t *testing.T) *host {
 	}
 	h.cli("bin/curl", curl)
 	// apt's lists are the files candidate and transaction. An update takes those of
-	// the directory fresh, if there is one, and fails, as with one bad source.
+	// the directory fresh, if there is one, and fails, as with one bad source. The
+	// file locked is the transaction once apt has its lock, if that is another.
 	h.cli("bin/apt-get", `case $1 in -s) cat "$HOME/transaction"; exit;; esac
+hook= args=
+while [ $# -gt 0 ]; do
+	case $2 in
+	DPkg::Tools::Options::exec::Version=3) shift 2;;
+	DPkg::Pre-Install-Pkgs::=*) hook=${2#*=}; shift 2;;
+	*) args="$args $1"; shift;;
+	esac
+done
+set -- $args
 echo "apt-get $* [$DEBIAN_FRONTEND]" >> "$HOME/log"
+case "$*" in *install*)
+	[ -n "$hook" ] || exit 9
+	settled="$HOME/transaction"; [ ! -e "$HOME/locked" ] || settled="$HOME/locked"
+	{ printf 'VERSION 3\nAPT::Architecture=arm64\n\n'
+	while read -r word name rest; do
+		old='- - none'
+		case $rest in "["*) old=${rest#?}; old="${old%%]*} arm64 same"; rest=${rest#*"] "};; esac
+		new=${rest#?}; new=${new%% *}; arch=${rest#*[}; arch=${arch%%]*}
+		case $word in
+		Inst) echo "$name $old < $new $arch same /var/cache/apt/archives/$name.deb"; echo "$name $old < $new $arch same **CONFIGURE**";;
+		Remv) echo "$name $old > - - none **REMOVE**";;
+		esac
+	done < "$settled"; } | sh -c "$hook" || { echo refused >> "$HOME/log"; exit 100; }
+esac
 case "$*" in
 *update) [ ! -d "$HOME/fresh" ] || for f in candidate transaction; do cat "$HOME/fresh/$f" > "$HOME/$f"; done; exit 100;;
 *install*) printf '#!/bin/sh\necho "tmux 3.4"\n' > "$HOME/bin/tmux"; chmod +x "$HOME/bin/tmux";;
@@ -120,6 +144,25 @@ func (h *host) link(name, to string) {
 	if err := os.Symlink(filepath.Join(h.dir, to), filepath.Join(h.dir, name)); err != nil {
 		h.t.Fatal(err)
 	}
+}
+
+const (
+	codexJS = "node/lib/node_modules/@openai/codex/bin/codex.js"
+	// npm goes by its settings unless it is told a prefix, and notes what it
+	// installs where.
+	npm = `prefix=${npm_config_prefix:-/configured}; [ -z "$NPM_CONFIG_PREFIX" ] || prefix=$NPM_CONFIG_PREFIX
+command=$1; for arg; do [ "$last" != --prefix ] || prefix=$arg; last=$arg; done
+[ "$command" = prefix ] && { echo "$prefix"; exit; }
+echo "npm $prefix $arg" >> "$HOME/log"`
+)
+
+// npmCodex is a copy of Codex below the floor, of a Node with its own prefix.
+func (h *host) npmCodex() {
+	h.cli(codexJS, "echo 0.1.0")
+	h.link("node/bin/codex", codexJS)
+	h.cli("node/bin/npm", npm)
+	h.cli("node/bin/node", "")
+	h.opts.Env = append(h.opts.Env, "PATH="+h.dir+"/bin:"+h.dir+"/node/bin")
 }
 
 func (h *host) log() string {
@@ -191,18 +234,13 @@ func TestUpdateRuntimes(t *testing.T) {
 	os.Remove(filepath.Join(h.dir, "log"))
 
 	// An npm copy below the floor, with a node of its own, which an update leaves so.
-	npm := "node/lib/node_modules/@openai/codex/bin/codex.js"
-	h.cli(npm, `[ "$1" = update ] && echo "$PATH" >> "$HOME/log"; echo 0.1.0`)
-	h.link("node/bin/codex", npm)
-	h.cli("node/bin/npm", "")
-	h.cli("node/bin/node", "")
-	h.opts.Env = append(h.opts.Env, "PATH="+h.dir+"/bin:"+h.dir+"/node/bin")
+	h.npmCodex()
 	p = h.plan("codex")
 	if p.Method != remote.MethodNPM || p.Package != "@openai/codex" || p.Version != "0.1.0" {
 		t.Errorf("plan %+v", p.SetupPlan)
 	}
-	if r := h.apply(p); r.Outcome != remote.SetupStillOutdated || !strings.HasPrefix(h.log(), h.dir+"/node/bin:") {
-		t.Errorf("result %+v with PATH %s", r, h.log())
+	if r := h.apply(p); r.Outcome != remote.SetupStillOutdated || h.log() != "npm "+h.dir+"/node @openai/codex@latest\n" {
+		t.Errorf("result %+v after %s", r, h.log())
 	}
 	os.Remove(filepath.Join(h.dir, "log"))
 
@@ -242,7 +280,7 @@ func TestLeftToTheUser(t *testing.T) {
 		{"npm without node", "claude", func(h *host) {
 			h.cli("n/lib/node_modules/@anthropic-ai/claude-code/cli.js", old)
 			h.link("bin/claude", "n/lib/node_modules/@anthropic-ai/claude-code/cli.js")
-		}, remote.SetupMissingProgram, remote.MethodNPM, "npm install -g @anthropic-ai/claude-code@latest"},
+		}, remote.SetupMissingProgram, remote.MethodNPM, "npm install -g --prefix HOME/n @anthropic-ai/claude-code@latest"},
 		{"a file in the way", "claude", func(h *host) { h.file(".local/bin/claude", "notes"); os.Chmod(h.dir+"/.local/bin/claude", 0o600) }, remote.SetupPathTaken, remote.MethodInstaller, ""},
 		{"another's directory", "claude", func(h *host) {
 			if os.Getuid() == 0 {
@@ -263,13 +301,31 @@ func TestLeftToTheUser(t *testing.T) {
 			h.opts.Env = append(h.opts.Env, "PATH="+h.dir+"/bin:"+h.dir+"/n/bin")
 			os.Chmod(h.dir+"/n/lib/node_modules", 0o555)
 			h.t.Cleanup(func() { os.Chmod(h.dir+"/n/lib/node_modules", 0o755) })
-		}, remote.SetupNoPermission, remote.MethodNPM, "npm install -g @anthropic-ai/claude-code@latest"},
+		}, remote.SetupNoPermission, remote.MethodNPM, "npm install -g --prefix HOME/n @anthropic-ai/claude-code@latest"},
+		{"npm that ignores the prefix", "codex", func(h *host) {
+			h.npmCodex()
+			h.cli("node/bin/npm", `echo /elsewhere`)
+		}, remote.SetupOtherOwner, remote.MethodNPM, "npm install -g --prefix HOME/node @openai/codex@latest"},
+		{"npm that fails", "codex", func(h *host) {
+			h.npmCodex()
+			h.cli("node/bin/npm", `exit 1`)
+		}, remote.SetupOtherOwner, remote.MethodNPM, "npm install -g --prefix HOME/node @openai/codex@latest"},
+		{"another npm package's command", "codex", func(h *host) {
+			h.npmCodex()
+			h.cli("node/lib/node_modules/codex-fork/cli.js", old)
+			os.Remove(h.dir + "/node/bin/codex")
+			h.link("node/bin/codex", "node/lib/node_modules/codex-fork/cli.js")
+		}, remote.SetupOtherOwner, remote.MethodNPM, ""},
+		{"OpenCode of npm", "opencode", func(h *host) {
+			h.cli("n o/lib/node_modules/opencode-ai/bin/opencode", old)
+			h.link("bin/opencode", "n o/lib/node_modules/opencode-ai/bin/opencode")
+		}, remote.SetupOtherOwner, remote.MethodNPM, "npm install -g --prefix 'HOME/n o' opencode-ai@1.19.6"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHost(t)
 			tc.setup(h)
 			p := h.plan(tc.tool)
-			if p.Automatic || p.Reason != tc.reason || p.Method != tc.method || strings.Join(p.Commands, ";") != tc.commands {
+			if p.Automatic || p.Reason != tc.reason || p.Method != tc.method || strings.Join(p.Commands, ";") != strings.ReplaceAll(tc.commands, "HOME", h.dir) {
 				t.Errorf("plan %+v", p.SetupPlan)
 			}
 			if p.Run(context.Background(), h.opts, nil) == nil || h.log() != "" {
@@ -342,6 +398,67 @@ func TestTmuxAfterRefresh(t *testing.T) {
 	}
 }
 
+// TestTmuxUnderLock has the packages change after the last simulation, which holds
+// no lock, and before apt-get has its own and settles what to do.
+func TestTmuxUnderLock(t *testing.T) {
+	const libc = "(2.39-0ubuntu9 Ubuntu:24.04/noble [arm64])\n"
+	for name, tc := range map[string]struct{ planned, locked string }{
+		"a new dependency":      {transaction, "Inst libutempter0 " + libc + transaction},
+		"an upgrade of another": {transaction, "Inst libc6 [2.39-0ubuntu8] " + libc + transaction},
+		"a removal":             {transaction, "Remv screen [4.9.1-1]\n" + transaction},
+		"a newer dependency":    {transaction, strings.ReplaceAll(transaction, "9ubuntu2", "9ubuntu3")},
+		"another architecture":  {transaction, strings.ReplaceAll(transaction, "arm64", "armhf")},
+		"one installed by now":  {transaction, strings.Replace(transaction, "libevent-core-2.1-7t64 (", "libevent-core-2.1-7t64 [2.1.11] (", 1)},
+		"fewer packages":        {transaction, "Inst tmux (3.4-1build1 Ubuntu:24.04/noble [arm64])\n"},
+		"the same twice":        {transaction, transaction + transaction},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			h.opts.UID = 0
+			h.apt("", "3.4-1build1", tc.planned)
+			h.file("locked", tc.locked)
+			if r := h.apply(h.plan(Tmux)); r.Outcome != remote.SetupPlanChanged || r.After != "" || !strings.HasSuffix(h.log(), "\nrefused\n") {
+				t.Errorf("result %+v after %s", r, h.log())
+			}
+		})
+	}
+	// apt-get may have another order.
+	h := newHost(t)
+	h.opts.UID = 0
+	h.file("locked", "Inst tmux (3.4-1build1 Ubuntu:24.04/noble [arm64])\nInst libevent-core-2.1-7t64 (2.1.12-stable-9ubuntu2 Ubuntu:24.04/noble [arm64])\n")
+	if r := h.apply(h.plan(Tmux)); r.Outcome != remote.SetupChanged {
+		t.Errorf("another order: %+v after %s", r, h.log())
+	}
+}
+
+// TestNPMPrefix updates the copy that agents run, whatever prefix npm's settings
+// name.
+func TestNPMPrefix(t *testing.T) {
+	h := newHost(t)
+	h.npmCodex()
+	h.opts.Env = append(h.opts.Env, "npm_config_prefix="+h.dir+"/other", "NPM_CONFIG_PREFIX="+h.dir+"/other")
+	p := h.plan("codex")
+	if !p.Automatic || p.Prefix != h.dir+"/node" || p.Scope != remote.ScopeUser ||
+		!slices.Equal(p.Commands, []string{"npm install -g --prefix " + h.dir + "/node @openai/codex@latest"}) {
+		t.Errorf("plan %+v", p.SetupPlan)
+	}
+	h.cli("fresh.js", "echo 0.180.0")
+	h.cli("node/bin/npm", npm+`
+cat "$HOME/fresh.js" > "$prefix/lib/node_modules/@openai/codex/bin/codex.js"`)
+	if r := h.apply(p); r.Outcome != remote.SetupChanged || r.After != "0.180.0" || h.log() != "npm "+h.dir+"/node @openai/codex@latest\n" {
+		t.Errorf("result %+v after %s", r, h.log())
+	}
+
+	// A prefix that is not this user's own.
+	h = newHost(t)
+	h.npmCodex()
+	h.opts.Home = filepath.Join(h.dir, "home")
+	os.Mkdir(h.opts.Home, 0o755)
+	if p := h.plan("codex"); p.Scope != remote.ScopeSystem {
+		t.Errorf("a shared prefix: %+v", p.SetupPlan)
+	}
+}
+
 // TestTmuxTransactions leaves to the user what is not only tmux and packages that
 // are new, or is not understood.
 func TestTmuxTransactions(t *testing.T) {
@@ -395,6 +512,25 @@ func TestUnknownEnvironment(t *testing.T) {
 	h.file("scripts/claude", "#!/bin/sh\nexit 3\n")
 	if r := h.apply(h.plan("claude")); r.Outcome != remote.SetupFailed {
 		t.Errorf("a failed installer: %+v", r)
+	}
+}
+
+// TestInconclusiveVersion keeps that the installer ended well if what it installed
+// does not tell its version.
+func TestInconclusiveVersion(t *testing.T) {
+	for name, says := range map[string]string{"not understood": "echo soon", "fails": "exit 3", "takes too long": "sleep 30"} {
+		t.Run(name, func(t *testing.T) {
+			for _, end := range []struct{ script, outcome string }{{"", remote.SetupUnverified}, {"exit 3", remote.SetupFailed}} {
+				h := newHost(t)
+				h.opts.timeout = time.Second
+				h.cli("odd", says)
+				h.script("claude", `mkdir -p "$HOME/.local/bin"; cat "$HOME/odd" > "$HOME/.local/bin/claude"; chmod +x "$HOME/.local/bin/claude"
+`+end.script)
+				if r := h.apply(h.plan("claude")); r.Outcome != end.outcome || r.Path != h.dir+"/.local/bin/claude" || r.After != "" {
+					t.Errorf("result %+v", r)
+				}
+			}
+		})
 	}
 }
 

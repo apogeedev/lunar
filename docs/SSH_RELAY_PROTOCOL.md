@@ -277,9 +277,9 @@ One that was cut short by the end of the relay has the outcome `interrupted`, an
 never taken up again by itself. After a lost connection `not_found` from
 `operation.status` does not mean that it will never begin, as the relay may not have
 read the call yet. The outcome `unverified` means that the program ended well and
-that the environment of agents could not be read, so what they would get is not
-known. With `plan_changed` as an outcome apt's lists were refreshed, and the tool was
-not changed as the plan is another one with them. The programs' output is not passed on.
+that what agents would get is not known: their environment could not be read, or the
+tool did not tell its version. With `plan_changed` as an outcome apt's lists were
+refreshed, and no package was changed, as others than planned would have been. The programs' output is not passed on.
 [SSH relay supervisor](SSH_RELAY_SUPERVISOR.md#changes-to-tools) has the methods.
 
 ## Path operations

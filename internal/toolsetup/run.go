@@ -49,6 +49,8 @@ func (p Plan) Run(ctx context.Context, o Options, started func(pgid int)) error 
 			}
 		} else if s.installer != nil {
 			err = o.install(ctx, *s.installer, started)
+		} else if s.approved != nil {
+			err = o.apt(ctx, s, started)
 		} else {
 			err = o.exec(ctx, s.argv, s.env, started)
 		}
@@ -87,13 +89,71 @@ func (o Options) install(ctx context.Context, in installer, started func(int)) e
 	return o.exec(ctx, append([]string{o.look(in.shell), file}, in.args...), []string{"CODEX_NON_INTERACTIVE=1"}, started)
 }
 
-// childEnv leaves out what would redirect an installer from what the user was
+// aptCheck is run by apt-get, which has its lock and has settled what to do by
+// then, and has not started dpkg. It gives apt-get no leave unless that is exactly
+// what was approved. apt.conf(5) has the format, under DPkg::Pre-Install-Pkgs.
+const aptCheck = `no() { : > '%[1]s/refused'; exit 1; }
+all='|%[2]s'
+left=$all
+IFS= read -r line && [ "$line" = 'VERSION 3' ] || no
+while IFS= read -r line && [ -n "$line" ]; do :; done # its settings
+while read -r name before a b c version arch d action; do
+	change="|$name $before $version $arch|"
+	case $action in
+	/*)
+		case $left in *"$change"*) ;; *) no ;; esac
+		left="${left%%%%"$change"*}|${left#*"$change"}" ;;
+	'**CONFIGURE**')
+		case $all in *"$change"*) ;; *) no ;; esac ;;
+	*) no ;;
+	esac
+done
+[ "$left" = '|' ] || no
+`
+
+// apt runs apt-get so that it changes the approved packages or none.
+func (o Options) apt(ctx context.Context, s step, started func(int)) error {
+	dir, err := os.MkdirTemp("", "lunar-setup-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	if strings.Contains(dir, "'") {
+		return errors.New("the temporary directory has a quote in its name")
+	}
+	// The packages have only characters that simulated allows.
+	var approved strings.Builder
+	for _, c := range s.approved {
+		name, _, _ := strings.Cut(c.Name, ":") // of another architecture
+		before := c.Before
+		if before == "" {
+			before = "-"
+		}
+		fmt.Fprintf(&approved, "%s %s %s %s|", name, before, c.Version, c.arch)
+	}
+	file := filepath.Join(dir, "check")
+	if err := os.WriteFile(file, fmt.Appendf(nil, aptCheck, dir, approved.String()), 0o600); err != nil {
+		return err
+	}
+	// The format is chosen for the first word of the command. With exec it is for
+	// this one alone.
+	argv := append([]string{s.argv[0], "-o", "DPkg::Tools::Options::exec::Version=3",
+		"-o", "DPkg::Pre-Install-Pkgs::=exec sh '" + file + "'"}, s.argv[1:]...)
+	err = o.exec(ctx, argv, s.env, started)
+	if _, refused := os.Stat(filepath.Join(dir, "refused")); err != nil && refused == nil {
+		return ErrPlanChanged
+	}
+	return err
+}
+
+// childEnv leaves out what would redirect an installer or npm from what the user was
 // shown, or ask for a password in a window.
 func (o Options) childEnv(more []string) []string {
 	env := slices.DeleteFunc(slices.Clone(o.Env), func(v string) bool {
 		name, _, _ := strings.Cut(v, "=")
 		return strings.HasPrefix(name, "CODEX_INSTALL") || name == "CODEX_RELEASE" || name == "CODEX_NON_INTERACTIVE" ||
-			name == "VERSION" || name == "SUDO_ASKPASS" || name == "SSH_ASKPASS" || name == "HOME"
+			name == "VERSION" || name == "SUDO_ASKPASS" || name == "SSH_ASKPASS" || name == "HOME" ||
+			strings.EqualFold(strings.ReplaceAll(name, "-", "_"), "npm_config_prefix")
 	})
 	return append(append(env, "HOME="+o.Home), more...)
 }
@@ -169,7 +229,7 @@ func (p Plan) Result(ctx context.Context, err error, o Options) remote.SetupResu
 	case state == runtimes.VersionOutdated:
 		r.Outcome = remote.SetupStillOutdated
 	case state != runtimes.VersionSupported:
-		r.Outcome = remote.SetupFailed // it does not even say its version
+		r.Outcome = remote.SetupUnverified // it does not say its version, or not in time
 	case r.Path == p.Path && r.After == p.Version:
 		r.Outcome = remote.SetupCurrent
 	default:

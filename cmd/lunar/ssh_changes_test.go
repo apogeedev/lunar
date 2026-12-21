@@ -286,6 +286,8 @@ func TestSSHChangeUnverified(t *testing.T) {
 			return remote.Readiness{}, remote.Errorf(remote.CodeFailed, remote.Unknown, "no")
 		}, changeUnverified, "change_unverified"},
 		{"the environment is unreadable", remote.SetupUnverified, state(remote.StateUnknown, remote.ReasonEnvironment), changeUnverified, "change_unverified"},
+		{"its version is not understood", remote.SetupUnverified, state(remote.StateUnknown, remote.ReasonVersion), changeUnverified, "change_unverified"},
+		{"its version takes too long", remote.SetupUnverified, state(remote.StateTimeout, remote.ReasonVersion), changeUnverified, "change_unverified"},
 		{"it is readable by then", remote.SetupUnverified, state(remote.StateReady, ""), changeDone, ""},
 		{"only the sign-in is unknown", remote.SetupChanged, state(remote.StateUnknown, remote.ReasonAuth), changeDone, ""},
 		{"agents do not find it", remote.SetupChanged, state(remote.StateMissing, ""), changeFailed, "change_not_found"},
@@ -302,6 +304,9 @@ func TestSSHChangeUnverified(t *testing.T) {
 		}
 		if v.State != tc.state || code != tc.code || v.Result == nil || v.Result.Outcome != tc.outcome {
 			t.Errorf("%s: %+v, problem %+v, result %+v", tc.name, v, v.Problem, v.Result)
+		}
+		if tc.state == changeUnverified && (!strings.Contains(v.Guidance, "Check the machine again") || strings.Contains(v.Guidance, "run the commands")) {
+			t.Errorf("%s: advises %q", tc.name, v.Guidance)
 		}
 	}
 }

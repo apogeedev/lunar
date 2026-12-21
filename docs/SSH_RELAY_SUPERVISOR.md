@@ -416,8 +416,8 @@ them. The methods were checked against the vendors' pages on 21 December 2026:
 
 | Tool | Installed by | Updated by |
 | --- | --- | --- |
-| Claude Code | `https://claude.ai/install.sh` | `claude update`, for a copy of that or of npm |
-| Codex | `https://chatgpt.com/codex/install.sh` | The same, or `codex update` for a copy of npm |
+| Claude Code | `https://claude.ai/install.sh` | `claude update`, or npm for a copy of npm |
+| Codex | `https://chatgpt.com/codex/install.sh` | The same, or npm for a copy of npm |
 | OpenCode | `https://opencode.ai/install --version <floor> --no-modify-path` | The same. Without a version it would install OpenCode 2, which Lunar has not been measured with |
 | tmux | `apt-get install tmux=<version>`, after `apt-get update` | The same, unless agents run in it |
 
@@ -429,7 +429,16 @@ them. The methods were checked against the vendors' pages on 21 December 2026:
   runs sudo. The plan has the version and all packages that `apt-get -s` says would
   be installed. If it says nothing that the relay understands, or if a package that
   is there already would change or go, the plan is left to the user. After
-  `apt-get update` the relay plans again, and installs only if the plan is the same.
+  `apt-get update` the relay plans again, and goes on only if the plan is the same.
+  A simulation holds no lock, so the installation has a `DPkg::Pre-Install-Pkgs`
+  hook too. apt-get runs it with its lock held and its decision made, before dpkg
+  starts. Unless the packages, versions and architectures are exactly those of the
+  plan, the hook stops apt-get, and the outcome is `plan_changed`.
+- A copy of npm is updated by `npm install -g --prefix <prefix> <package>@latest`,
+  where the prefix is the one that the copy is in. The runtime's own updater would
+  use the prefix of npm's settings, which can be another. The plan shows the prefix,
+  and permissions are checked there. If npm does not confirm that it would use it, or
+  the copy is not of the expected package, the plan is left to the user.
 - The programs have no terminal and no input to ask for a password with.
 - What pnpm, Bun, Homebrew, Snap, Volta, mise, asdf or apt own, npm packages in a
   directory of someone else, and what cannot be told are left to the user, with the
@@ -441,6 +450,7 @@ them. The methods were checked against the vendors' pages on 21 December 2026:
   killed 10 s later.
 - Afterwards the relay looks for the tool as an agent would find it. If tmux does not
   tell its environment, it does not ask a runtime, and the outcome is `unverified`.
+  So it is if the program ended well and the tool does not tell its version.
 
 ## Fixture build
 

@@ -6,8 +6,9 @@
 // that say they are like them:
 //
 //   - a runtime that is missing: the vendor's own installer, for this user alone;
-//   - a runtime that such an installer or npm put there: the same installer, or
-//     the runtime's own updater;
+//   - a runtime that such an installer put there: the same installer, or the
+//     runtime's own updater;
+//   - a runtime that npm put there: npm, held to the prefix that the copy is in;
 //   - tmux: apt-get, and only if the relay runs as root.
 //
 // Nothing asks for a password or for more privileges, and nothing owned by
@@ -31,6 +32,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/runtimes"
@@ -148,6 +151,8 @@ type step struct {
 	env     []string
 	// replan runs nothing: it goes on only if the plan would still be the same.
 	replan bool
+	// approved is all that apt-get may do in this step.
+	approved []aptChange
 }
 
 // Plan is a plan with what carries it out.
@@ -228,7 +233,7 @@ var (
 	packageName = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]{0,99}$`)
 	// What apt-get -s says it would do, such as
 	//	Inst tmux [3.3a-3] (3.4-1 Debian:13/stable [amd64])
-	simulated = regexp.MustCompile(`^Inst ([a-z0-9][a-z0-9+.:-]{0,99}) (?:\[([A-Za-z0-9.+~:-]{1,99})\] )?\(([A-Za-z0-9.+~:-]{1,99})[ )]`)
+	simulated = regexp.MustCompile(`^Inst ([a-z0-9][a-z0-9+.:-]{0,99}) (?:\[([A-Za-z0-9.+~:-]{1,99})\] )?\(([A-Za-z0-9.+~:-]{1,99}) [^()\[\]]*\[([a-z0-9-]{1,30})\]\)`)
 )
 
 func planTmux(ctx context.Context, p *Plan, o Options) {
@@ -276,11 +281,15 @@ func planTmux(ctx context.Context, p *Plan, o Options) {
 		return
 	}
 	install := []string{"-y", "--no-remove", "--no-install-recommends", "-o", "DPkg::Lock::Timeout=60", "install", "tmux=" + p.Target}
-	var others bool
-	if p.Packages, others = o.simulate(ctx, p.Target, install); p.Packages == nil {
+	approved, others := o.simulate(ctx, p.Target, install)
+	if approved == nil {
 		p.Reason = remote.SetupPackagesUnknown
 		return
-	} else if others {
+	}
+	for _, c := range approved {
+		p.Packages = append(p.Packages, c.SetupPackage)
+	}
+	if others {
 		p.Reason = remote.SetupOtherPackages
 		return
 	}
@@ -294,14 +303,21 @@ func planTmux(ctx context.Context, p *Plan, o Options) {
 		// The lists may now have another version, or other dependencies, than the
 		// user agreed to.
 		{replan: true},
-		{argv: append([]string{apt, "-q"}, install...), env: env},
+		// The simulation held no lock, so apt-get is also held to its packages.
+		{argv: append([]string{apt, "-q"}, install...), env: env, approved: approved},
 	}
+}
+
+// aptChange is one package that apt would install or change.
+type aptChange struct {
+	remote.SetupPackage
+	arch string
 }
 
 // simulate asks apt-get what it would do to install tmux at version target. The
 // result is nil unless all of that is understood. others is true if it includes
 // more than tmux and packages that are not there yet.
-func (o Options) simulate(ctx context.Context, target string, install []string) (all []remote.SetupPackage, others bool) {
+func (o Options) simulate(ctx context.Context, target string, install []string) (all []aptChange, others bool) {
 	out, err := o.output(ctx, "apt-get", append([]string{"-s"}, install...)...)
 	if err != nil {
 		return nil, false
@@ -315,7 +331,7 @@ func (o Options) simulate(ctx context.Context, target string, install []string) 
 			if m == nil {
 				return nil, false
 			}
-			all, named[m[1]] = append(all, remote.SetupPackage{Name: m[1], Version: m[3], Before: m[2]}), true
+			all, named[m[1]] = append(all, aptChange{remote.SetupPackage{Name: m[1], Version: m[3], Before: m[2]}, m[4]}), true
 			if m[1] == "tmux" {
 				found = m[3] == target
 			} else if m[2] != "" {
@@ -393,22 +409,14 @@ func planRuntime(ctx context.Context, p *Plan, o Options) {
 		if p.Tool == "opencode" {
 			version = "@" + openCodeVersion()
 		}
-		p.Commands = []string{map[string]string{
-			remote.MethodNPM: "npm install -g " + p.Package + version, remote.MethodPNPM: "pnpm add -g " + p.Package + version,
-			remote.MethodBun: "bun add -g " + p.Package + version, remote.MethodBrew: "brew upgrade " + p.Package}[p.Method]}
-		if p.Method != remote.MethodNPM || len(spec.UpdateArgs) == 0 {
-			p.Reason = remote.SetupOtherOwner
+		if p.Method == remote.MethodNPM {
+			o.planNPM(ctx, p, p.Package+version, len(spec.UpdateArgs) > 0)
 			return
 		}
-		// npm of the same Node, if there are several.
-		dir := filepath.Dir(p.Path)
-		o.Env = append(slices.Clone(o.Env), "PATH="+dir+":"+o.env("PATH"))
-		update.env = []string{"PATH=" + o.env("PATH")}
-		p.steps = []step{update}
-		o.need(p, "npm", "node")
-		if p.Reason == "" && !o.ownsGlobal(p.Path) {
-			p.Reason = remote.SetupNoPermission
-		}
+		p.Reason = remote.SetupOtherOwner
+		p.Commands = []string{map[string]string{
+			remote.MethodPNPM: "pnpm add -g " + p.Package + version,
+			remote.MethodBun:  "bun add -g " + p.Package + version, remote.MethodBrew: "brew upgrade " + p.Package}[p.Method]}
 	default:
 		p.Reason = remote.SetupOtherOwner
 		if p.Method != remote.MethodUnknown {
@@ -419,6 +427,51 @@ func planRuntime(ctx context.Context, p *Plan, o Options) {
 			p.Commands = []string{o.sudo("apt-get update"), o.sudo("apt-get install --only-upgrade " + name)}
 		}
 	}
+}
+
+// planNPM updates the copy that was found. npm's settings may name another
+// prefix, where the runtime's own updater would install a second copy, so npm is
+// run with the prefix that this copy is in.
+func (o Options) planNPM(ctx context.Context, p *Plan, pkg string, automatic bool) {
+	prefix := npmPrefix(p.Path, p.Package)
+	if prefix == "" {
+		p.Reason = remote.SetupOtherOwner // and no command is known to be for this copy
+		return
+	}
+	p.Prefix = prefix
+	if home, err := filepath.EvalSymlinks(o.Home); err != nil || !strings.HasPrefix(prefix, home+"/") {
+		p.Scope = remote.ScopeSystem // others may use it too
+	}
+	p.Commands = []string{"npm install -g --prefix " + quoted(prefix) + " " + pkg}
+	if !automatic {
+		p.Reason = remote.SetupOtherOwner
+		return
+	}
+	// npm of the same Node, if there are several.
+	env := []string{"PATH=" + prefix + "/bin:" + o.env("PATH"), "npm_config_prefix=" + prefix}
+	o.Env = o.childEnv(env)
+	if o.need(p, "npm", "node"); p.Reason != "" {
+		return
+	}
+	if !ownsGlobal(prefix, p.Package) {
+		p.Reason = remote.SetupNoPermission
+		return
+	}
+	// Something else called npm, as of a version manager, may go its own way.
+	out, err := o.output(ctx, "npm", "prefix", "-g", "--prefix", prefix, "--logs-max=0", "--no-update-notifier")
+	if err != nil || strings.TrimSpace(out) != prefix {
+		p.Reason = remote.SetupOtherOwner
+		return
+	}
+	p.steps = []step{{argv: []string{o.look("npm"), "install", "-g", "--prefix", prefix, pkg}, env: env}}
+}
+
+// quoted is s as one word of a shell.
+func quoted(s string) string {
+	if regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`).MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
 // need leaves the plan to the user if the system is not supported or lacks one
@@ -474,23 +527,26 @@ func (o Options) owner(id, path string) string {
 	return remote.MethodUnknown
 }
 
-// ownsGlobal reports whether this user may replace the npm package of path.
-func (o Options) ownsGlobal(path string) bool {
+// npmPrefix is the prefix of npm that the command at path belongs to as the
+// global package pkg, or "".
+func npmPrefix(path, pkg string) string {
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return false
+		return ""
 	}
 	prefix, rest, ok := strings.Cut(real, "/lib/node_modules/")
-	if !ok {
-		return false
+	if !ok || !filepath.IsAbs(prefix) || !strings.HasPrefix(rest, pkg+"/") || !utf8.ValidString(prefix) || strings.ContainsFunc(prefix, unicode.IsControl) ||
+		strings.Contains(prefix, ":") { // it goes on a PATH
+		return ""
 	}
+	return prefix
+}
+
+// ownsGlobal reports whether this user may replace the npm package pkg of prefix.
+func ownsGlobal(prefix, pkg string) bool {
 	// npm renames the package's directory within the one it is in.
-	name, tail, _ := strings.Cut(rest, "/")
-	dirs := []string{prefix + "/bin", prefix + "/lib/node_modules", prefix + "/lib/node_modules/" + name}
-	if strings.HasPrefix(name, "@") {
-		pkg, _, _ := strings.Cut(tail, "/")
-		dirs = append(dirs, dirs[2]+"/"+pkg)
-	}
+	modules := prefix + "/lib/node_modules"
+	dirs := []string{prefix + "/bin", modules, filepath.Dir(modules + "/" + pkg), modules + "/" + pkg}
 	return !slices.ContainsFunc(dirs, func(d string) bool { return syscall.Access(d, 2) != nil })
 }
 
