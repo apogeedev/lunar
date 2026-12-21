@@ -186,6 +186,8 @@ are carried as they are, so runtime-specific fields pass through.
 | `operation.status` | no | `{"operation": ...}` | The operation's own reply or error; `not_found`/`not_applied` if it never arrived |
 | `run.subscribe` | no | `{"after": cursor}`; `run` names the run generation | empty, at once; batches follow |
 | `run.stop` | yes | none; `run` names the run generation | `RunStatus` |
+| `path.inspect` | no | `PathArgs` (`base` `/` or `~`, `rel`) | `PathInfo`: `state` and, when `ok`, the canonical directory |
+| `path.complete` | no | `PathArgs`, optional `limit` | `PathSuggestions`: sorted directory names, `truncated` |
 
 `storage` says whether the relay can record: `state` is `ok`, `low_disk` (new
 events are refused until there is room) or `failed`, with a `message`, `since`
@@ -203,6 +205,69 @@ runtime's own settings, which the protocol does not read.
 The relay builds every process from typed fields. Nothing a peer sends is passed
 to a shell or run as a command: ops are looked up in the handler's own table,
 and every string is data.
+
+## Path operations
+
+A relay advertises capability `paths.v1` when it serves `path.inspect` and
+`path.complete`. Both work on the relay's machine as the connected user, with
+Linux path semantics, and treat every string as data: no shell, no `$HOME` or
+glob expansion, no directory creation. `~` is the home directory the relay's
+layout lives under; a plain relative path is `base: "~"`. `..` is resolved by
+the kernel after symlinks.
+
+`path.inspect` states, each distinct: `ok` (with `canonical`, the
+symlink-resolved absolute directory the user can enter and list), `absent`
+(including a dangling link), `not_directory` (also a file used as a parent),
+`inaccessible`, and `invalid` (unknown base, NUL, absolute `rel`, over 4096
+bytes, symlink loop). Bad argument JSON is an `invalid_args` error instead.
+
+`path.complete` lists directories (symlinks to directories included) whose
+name starts with the text after the last `/` of `rel`, under the part before
+it. Dot-directories appear only when the prefix starts with `.`. It returns at
+most `limit` names (default 20, cap 50), scans at most 5000 entries (each read is limited to the remaining budget), and sets
+`truncated` when it cut anything. An unusable parent yields an empty list, not
+an error: only `path.inspect` validates.
+
+### Controller contract
+
+- Validation is independent of suggestions. Registration of a folder and
+  every launch must each call `remote.ValidateDir` (or `remote.Inspect`) on the
+  connected relay and use `canonical` as the working directory; a suggestion
+  never counts as validation, and a stale `ok` is never reused.
+- `remote.Suggester` is the cancellable suggestion API over an existing
+  `Conn`. `Suggest(ctx, typedAt, args)` enforces `SuggestDeadline` (200 ms)
+  from `typedAt`, debounce and transport included. An answer at or after
+  `typedAt+200ms` returns `ErrTooLate` and no names; a newer `Suggest` or
+  `Cancel()` makes the older one return `ErrSuperseded`. It never opens an SSH
+  connection; callers must not call it without a connected target.
+
+### Benchmark procedure (QA)
+
+1. Unit edge cases with injected latency (exactly 200 ms and slower):
+   `go test ./internal/remote -run Suggest -race -count=1`.
+2. Relay behavior: `go test ./internal/relay -run 'Path|ValidateDir' -count=1`.
+3. Round-trip cost over a real relay socket on a fixture of 200 directories:
+   `go test ./internal/relay -run xxx -bench 'PathComplete$' -benchtime 2000x`;
+   `ns/op` is the mean, `worst-us` the slowest request and `late-frac` the
+   share that missed 200 ms. Local socket cost is well under 1 ms, so the
+   budget is spent on transport and debounce.
+4. Injected delay and debounce, with no SSH and no remote machine. The
+   benchmark wraps the controller's side of the socket so every request and
+   every reply is delayed by half of `LUNAR_BENCH_RTT`, and applies
+   `LUNAR_BENCH_DEBOUNCE` before each request (it counts against the 200 ms):
+   ```
+   LUNAR_BENCH_RTT=80ms  LUNAR_BENCH_DEBOUNCE=50ms go test ./internal/relay -run xxx -bench 'PathComplete$' -benchtime 50x
+   LUNAR_BENCH_RTT=150ms LUNAR_BENCH_DEBOUNCE=50ms go test ./internal/relay -run xxx -bench 'PathComplete$' -benchtime 50x
+   ```
+   Expect `late-frac` 0 for the first (about 130 ms) and 1 for the second (at
+   least 200 ms: no suggestion may appear). Exact-cutoff cases run on an
+   injected clock in step 1 (`TestSuggestDebounceWithDelayedReplyExactCutoff`).
+   Real-SSH latency is not measured by this benchmark (it dials a local
+   socket); use step 4's injected delay for the budget.
+
+Consumers must check, at display time, that the input still matches the input
+the answer was for and that the answer is younger than 200 ms from that input;
+`Suggest` guarantees this only at the moment it returns.
 
 ## Transport over system OpenSSH
 

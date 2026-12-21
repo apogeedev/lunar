@@ -235,11 +235,12 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
 	sess := &session{s: s, ready: make(chan struct{}), staging: make(chan struct{}, 1), subscribed: map[remote.RunRef]bool{}}
 	conn, err := remote.Accept(ctx, c, remote.Config{
-		Identity: s.opts.Layout.Identity,
-		Instance: s.instance,
-		Software: s.opts.Software,
-		Limits:   remote.Limits{MaxFrame: remote.MaxFrameLimit},
-		Handler:  remote.HandlerFunc(sess.serveCall),
+		Identity:     s.opts.Layout.Identity,
+		Instance:     s.instance,
+		Software:     s.opts.Software,
+		Capabilities: []string{remote.CapabilityPaths},
+		Limits:       remote.Limits{MaxFrame: remote.MaxFrameLimit},
+		Handler:      remote.HandlerFunc(sess.serveCall),
 	})
 	cancel()
 	s.mu.Lock()
@@ -292,6 +293,10 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 		return c.subscribe(ctx, call)
 	case remote.OpOperation:
 		return s.operation(ctx, call)
+	case remote.OpPathInspect:
+		return s.pathInspect(call)
+	case remote.OpPathComplete:
+		return s.pathComplete(ctx, call)
 	}
 	return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "this relay does not serve that operation")
 }

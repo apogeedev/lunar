@@ -112,3 +112,49 @@ type Storage struct {
 	// Unacked counts the events kept for a controller to store.
 	Unacked uint64 `json:"unacked"`
 }
+
+// Path operations, announced by CapabilityPaths. They inspect and complete
+// directories under the connected user's home with Linux path semantics. The
+// relay never expands, globs or runs anything: every string is data.
+const (
+	// CapabilityPaths is advertised by a relay that serves OpPathInspect and
+	// OpPathComplete.
+	CapabilityPaths = "paths.v1"
+	// OpPathInspect validates one directory. Args: PathArgs. Result: PathInfo.
+	OpPathInspect = "path.inspect"
+	// OpPathComplete lists directory-only suggestions for a prefix. Args:
+	// PathArgs. Result: PathSuggestions.
+	OpPathComplete = "path.complete"
+)
+
+// PathArgs name a directory as sshtarget.Dir does: Base is "/" or "~", Rel the
+// slash-separated path below it (".." allowed, resolved by the relay).
+type PathArgs struct {
+	Base string `json:"base"`
+	Rel  string `json:"rel"`
+	// Limit bounds the suggestions returned; the relay applies its own cap.
+	Limit int `json:"limit,omitempty"`
+}
+
+// Path states reported by OpPathInspect, distinct so the UI can say why.
+const (
+	PathOK           = "ok"
+	PathAbsent       = "absent"
+	PathNotDirectory = "not_directory"
+	PathInaccessible = "inaccessible"
+	PathInvalid      = "invalid"
+)
+
+// PathInfo is the verdict on one directory. Canonical is the symlink-resolved
+// absolute working directory, set only when State is PathOK.
+type PathInfo struct {
+	State     string `json:"state"`
+	Canonical string `json:"canonical,omitempty"`
+}
+
+// PathSuggestions are directory names (not paths) under the parent of the
+// typed prefix, bounded and sorted.
+type PathSuggestions struct {
+	Names     []string `json:"names"`
+	Truncated bool     `json:"truncated,omitempty"`
+}

@@ -190,10 +190,11 @@ applies, so every confirmed event is kept and no part of an unconfirmed one.
 ## Operations served
 
 This version serves `relay.status`, which returns its instance, its software,
-its runs (none yet) and the state of its journal; `run.subscribe`; and
-`operation.status`. It takes frames of up to 16 MiB. Every other op is answered `unsupported_op` with
-outcome `not_applied`. The relay looks ops up in a fixed table and never
-runs anything a peer sends.
+its runs (none yet) and the state of its journal; `run.subscribe`;
+`operation.status`; and, under capability `paths.v1`, `path.inspect` and
+`path.complete`. It takes frames of up to 16 MiB. Every other op is answered
+`unsupported_op` with outcome `not_applied`. The relay looks ops up in a fixed
+table and never runs anything a peer sends.
 
 ## Tests
 
