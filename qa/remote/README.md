@@ -54,6 +54,50 @@ local process of it may be left.
 The first lines say which distribution and architecture the host has, and whether
 that is native to the Docker engine or emulated.
 
+## Directory completion timing
+
+From the repository root, install the smoke browser dependency and run the
+opt-in check against the disposable SSH lab. It needs Go, Node, Docker and
+Chromium. Set `CHROME_PATH` if the smoke harness cannot find Chromium.
+
+```sh
+npm ci --prefix qa/smoke --no-audit --no-fund
+node qa/remote/completion.mjs
+```
+
+The check shows cold SSH setup, fixture supervisor startup and relay handshake
+as one separate measurement. It then collects two sets of 50 warm samples on
+one SSH connection.
+
+- **Relay** measures from the local QA bridge receiving a prefix to decoding
+  directory suggestions returned by the fixture relay over the production
+  OpenSSH stream, relay protocol and Go suggester.
+- **Browser** measures from an input event in the production Add remote target
+  dialog to the first visible ghost in the DOM. Each displayed suggestion must
+  be usable with Tab and arrive in strictly less than 200 ms. There is no
+  debounce in the current dialog. This includes browser fetch, the QA bridge,
+  transport and DOM update. The QA bridge supplies a synthetic ready machine
+  and skips product inventory, authorization and setup. The clock stops at
+  DOM observation. It does not measure compositor paint or OS input delivery.
+
+The report gives attempts, drops, median, nearest-rank p95 and maximum. Latency
+statistics use the successful samples. The check also verifies that the relay
+classifies a missing directory as absent, completion below a missing parent
+returns no names and the browser suppresses a real reply deliberately delayed
+by at least 240 ms. The delayed and missing cases are outside the timing samples.
+Run `make smoke SMOKE_EXTRA=remote-add` for the dialog's setup and save behavior.
+
+For an explicitly authorized Linux fixture target, the operator can supply an
+SSH alias or destination in `LUNAR_COMPLETION_TARGET` through the environment
+and run `node qa/remote/completion.mjs --live`. Reviewers use the default lab.
+Live mode needs an existing trusted SSH route with non-interactive
+authentication and Linux `flock`. It starts fresh connections without sharing
+and requires host verification. An independent control SSH session owns the
+private temporary tree and verifies that the fixture relay releases its lock,
+its sockets are gone and the tree is removed. The check verifies fresh SSH
+access before and after. The destination is never sent to Chromium or printed
+in the report.
+
 ## For further checks
 
 Run this example from the repository root with `node --input-type=module`
