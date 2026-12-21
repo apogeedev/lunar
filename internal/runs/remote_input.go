@@ -216,15 +216,19 @@ func (m *Manager) ExpireRemoteInputs(ctx context.Context, t time.Time) error {
 // the run, whether or not the machine learns of that: one that waits has failed,
 // with its text kept, and one on its way is not queued again if it did not arrive.
 func (m *Manager) SupersedeRemoteInput(ctx context.Context, runID string) error {
-	_, err := m.remoteTx(ctx, runID, func(tx *sql.Tx, run Run) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE inputs SET state = ?, error = 'run_ended' WHERE run_id = ? AND slot = ? AND state = ?`,
-			Failed, runID, Queue, Queued); err != nil {
-			return fmt.Errorf("supersede remote input: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE remote_inputs SET superseded = 1 WHERE run_id = ? AND resolved = 0`, runID); err != nil {
-			return fmt.Errorf("supersede remote input: %w", err)
-		}
-		return nil
+	_, err := m.remoteTx(ctx, runID, func(tx *sql.Tx, _ Run) error {
+		return supersedeRemoteInputTx(ctx, tx, runID)
 	})
 	return err
+}
+
+func supersedeRemoteInputTx(ctx context.Context, tx *sql.Tx, runID string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE inputs SET state = ?, error = 'run_ended' WHERE run_id = ? AND slot = ? AND state = ?`,
+		Failed, runID, Queue, Queued); err != nil {
+		return fmt.Errorf("supersede remote input: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE remote_inputs SET superseded = 1 WHERE run_id = ? AND resolved = 0`, runID); err != nil {
+		return fmt.Errorf("supersede remote input: %w", err)
+	}
+	return nil
 }

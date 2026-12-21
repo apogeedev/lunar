@@ -151,8 +151,19 @@ func stopOn(ctx context.Context, conn *remote.Conn, run runs.Run) (ack, gone boo
 		return false, false, launch.ErrRemoteChanged
 	}
 	ref := r.Ref(run.ID)
-	reply, err := conn.Call(ctx, remote.Call{Op: remote.OpStop, Operation: remote.BoundStopOperation(r.Operation), Run: &ref})
+	call := remote.Call{Op: remote.OpStop, Operation: remote.BoundStopOperation(r.Operation), Run: &ref}
+	reply, err := conn.Call(ctx, call)
 	var refusal *remote.Error
+	// A connection can already be serving this operation for another caller.
+	// Wait within this attempt's budget for the bound operation's own result.
+	for errors.As(err, &refusal) && refusal.Code == remote.CodeOperationPending && refusal.Outcome == remote.StillPending {
+		select {
+		case <-ctx.Done():
+			return false, false, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+		reply, err = conn.Call(ctx, call)
+	}
 	switch {
 	case errors.As(err, &refusal) && refusal.Code == remote.CodeNotFound && refusal.Outcome == remote.NotApplied:
 		return true, true, nil
@@ -171,9 +182,9 @@ func stopOn(ctx context.Context, conn *remote.Conn, run runs.Run) (ack, gone boo
 	return true, !run.Live(), nil
 }
 
-func stopDue(list []runs.Run, now, connectedAt time.Time) bool {
+func stopDue(list []runs.Run, identity string, now, connectedAt time.Time) bool {
 	for _, run := range list {
-		if run.Remote.Stop.Due(now, connectedAt) {
+		if identity != "" && run.Remote.Identity == identity && run.Remote.Stop.Due(now, connectedAt) {
 			return true
 		}
 	}
@@ -181,7 +192,7 @@ func stopDue(list []runs.Run, now, connectedAt time.Time) bool {
 }
 
 // deferStops records a failed scheduled dial for each due stop on the machine.
-func (s *session) deferStops(ctx context.Context) {
+func (s *session) deferStops(ctx context.Context, identity string) {
 	work, err := s.h.work(ctx)
 	if err != nil {
 		s.note("", err)
@@ -189,7 +200,7 @@ func (s *session) deferStops(ctx context.Context) {
 	}
 	now := time.Now()
 	for _, run := range work[s.machine] {
-		if run.Remote.Stop != nil {
+		if run.Remote.Identity == identity && run.Remote.Stop != nil {
 			if _, _, err := s.h.cfg.Runs.ScheduleRemoteStop(ctx, run.ID, now, time.Time{}); err != nil {
 				s.note(run.ID, err)
 			}

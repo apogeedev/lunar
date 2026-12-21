@@ -59,6 +59,8 @@ type Snapshot struct {
 	// ConnectedAt is when the current link was established. Probes that
 	// retain the same link leave it alone.
 	ConnectedAt time.Time `json:"-"`
+	// RemoteIdentity identifies the registered grant for this destination.
+	RemoteIdentity string `json:"-"`
 }
 
 // Demand is what the profile has on a machine that needs a connection.

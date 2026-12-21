@@ -189,7 +189,8 @@ func (m *Manager) deliver() {
 
 func (m *Manager) snap(e *entry) Snapshot {
 	s := Snapshot{Key: e.key, Destination: e.target.Destination, State: e.state, Connected: e.link != nil,
-		ConnectedAt: e.connectedAt, LastCheck: e.lastCheck, LastSync: e.lastSync, NextRetry: e.nextRetry, LastCleanup: e.lastClean, Revision: e.rev}
+		RemoteIdentity: e.grant.Remote.ID(),
+		ConnectedAt:    e.connectedAt, LastCheck: e.lastCheck, LastSync: e.lastSync, NextRetry: e.nextRetry, LastCleanup: e.lastClean, Revision: e.rev}
 	if e.problem != nil {
 		p := *e.problem
 		s.Problem = &p
@@ -771,7 +772,7 @@ func (m *Manager) AcquireReady(k Key, identity deploy.Remote) *Lease {
 	}
 	e.leases++
 	m.stopIdle(e)
-	return &Lease{m: m, e: e, link: e.link}
+	return &Lease{m: m, e: e, link: e.link, connectedAt: e.connectedAt}
 }
 
 // Refresh checks a machine now, whatever delay or earlier failure there was,

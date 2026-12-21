@@ -40,6 +40,12 @@ func (m *Manager) RequestRemoteStop(ctx context.Context, id string, now time.Tim
 		if !run.Live() {
 			return nil
 		}
+		if run.State == Reserved {
+			return fmt.Errorf("the start of run %s is not confirmed yet: %w", id, ErrConflict)
+		}
+		if err := supersedeRemoteInputTx(ctx, tx, id); err != nil {
+			return err
+		}
 		until := now.Add(initial).UnixMilli()
 		if stop := run.Remote.Stop; stop != nil {
 			if stop.Acknowledged || stop.Offered || now.UnixMilli() < stop.InitialUntil {
@@ -48,9 +54,6 @@ func (m *Manager) RequestRemoteStop(ctx context.Context, id string, now time.Tim
 			_, err := tx.ExecContext(ctx, `UPDATE remote_stops SET initial_until = ? WHERE run_id = ?`, until, id)
 			deliver = err == nil
 			return err
-		}
-		if run.State == Reserved {
-			return fmt.Errorf("the start of run %s is not confirmed yet: %w", id, ErrConflict)
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO remote_stops (run_id, initial_until, last_link_since, next_at, delay)
 			VALUES (?, ?, ?, ?, ?)`, id, until, 0, now.Add(stopDelay).UnixMilli(), stopDelay.Milliseconds())
@@ -131,6 +134,9 @@ func (m *Manager) ResolveRemoteStop(ctx context.Context, id string, release bool
 		}
 		if !release {
 			return nil
+		}
+		if err := supersedeRemoteInputTx(ctx, tx, id); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE remote_stops SET next_at = ?, delay = ? WHERE run_id = ?`,
 			now.Add(stopDelay).UnixMilli(), stopDelay.Milliseconds(), id); err != nil {

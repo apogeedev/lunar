@@ -205,10 +205,10 @@ func (h *Host) Tick(ctx context.Context) error {
 	for machine, list := range live {
 		snap, known := h.cfg.Conns.Snapshot(h.key(machine))
 		switch {
-		case snap.Connected && (h.Demand(h.key(machine)).Wants() || stopDue(list, now, snap.ConnectedAt)):
-			h.serve(machine, false)
-		case !snap.Connected && stopDue(list, now, time.Time{}) && !h.Demand(h.key(machine)).Wants():
-			h.serve(machine, true)
+		case snap.Connected && (h.Demand(h.key(machine)).Wants() || stopDue(list, snap.RemoteIdentity, now, snap.ConnectedAt)):
+			h.serve(machine, "")
+		case !snap.Connected && stopDue(list, snap.RemoteIdentity, now, time.Time{}) && !h.Demand(h.key(machine)).Wants():
+			h.serve(machine, snap.RemoteIdentity)
 		case !known || snap.Problem != nil:
 			// The last check failed, though another may be under way.
 			for _, run := range list {

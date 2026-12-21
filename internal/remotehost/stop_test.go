@@ -206,3 +206,126 @@ func TestStopReconcilesOnReconnectBeforeStatus(t *testing.T) {
 		return run.EndReason == runs.Orphaned && run.Remote.Stop == nil
 	})
 }
+
+func TestStopDueOrphanIgnoresAnotherIdentity(t *testing.T) {
+	f := start(t, func(_ *fixture, call remote.Call) (any, error) {
+		t.Errorf("replacement relay received %s", call.Op)
+		return nil, nil
+	})
+	ctx := t.Context()
+	run := readyForStop(f)
+	past := time.Now().Add(-2 * time.Minute)
+	if _, _, err := f.m.RequestRemoteStop(ctx, run.ID, past, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.RecordRemoteStop(ctx, run.ID, false, true, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	orphan, err := f.m.ResolveRemoteStop(ctx, run.ID, true, past)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !orphan.Remote.Stop.Due(time.Now(), time.Time{}) {
+		t.Fatal("orphan cleanup should be due")
+	}
+	f.access.leads.Store(secondLab)
+	if err := f.h.followMachine(ctx, "m1"); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := f.access.Lease(ctx, "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	s := session{h: f.h, machine: "m1", lease: lease, conn: lease.Link().(Link).Relay(),
+		displaced: map[string]bool{}, reported: map[string]string{}}
+	if _, err := s.pass(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	current, err := f.m.Run(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Remote.Stop == nil || *current.Remote.Stop != *orphan.Remote.Stop {
+		t.Fatalf("replacement link changed retry from %+v to %+v", orphan.Remote.Stop, current.Remote.Stop)
+	}
+}
+
+func TestStopConcurrentScheduledRetryAndEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refused bool
+	}{
+		{"acknowledged", false},
+		{"refused", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var stops int
+				f := start(t, func(f *fixture, call remote.Call) (any, error) {
+					switch call.Op {
+					case remote.OpStop:
+						stops++
+						if stops == 1 {
+							close(entered)
+							select {
+							case <-release:
+							case <-ctx.Done():
+							}
+						}
+						if tc.refused {
+							return nil, remote.Errorf(remote.CodeBusy, remote.NotApplied, "busy")
+						}
+						return nil, nil
+					case remote.OpStatus:
+						return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{f.status(remote.RunReady)}}, nil
+					case remote.OpSubscribe:
+						return struct{}{}, nil
+					default:
+						t.Errorf("unexpected call %s", call.Op)
+						return nil, neverArrived
+					}
+				})
+				run := readyForStop(f)
+				if _, _, err := f.m.RequestRemoteStop(ctx, run.ID, time.Now().Add(-2*time.Minute), 0); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.h.followMachine(ctx, "m1"); err != nil {
+					t.Fatal(err)
+				}
+				lease, err := f.access.Lease(ctx, "m1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lease.Release()
+				if err := f.h.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+				<-entered
+				results := make(chan stopDelivery, 1)
+				go func() {
+					run, err := f.h.End(ctx, run)
+					results <- stopDelivery{run: run, err: err}
+				}()
+				synctest.Wait()
+				close(release)
+				result := <-results
+				if tc.refused {
+					var refusal *remote.Error
+					if !errors.As(result.err, &refusal) || refusal.Code != remote.CodeBusy {
+						t.Fatalf("End error = %v, want busy", result.err)
+					}
+				} else if result.err != nil {
+					t.Fatal(result.err)
+				}
+				if result.run.Remote.Stop == nil || result.run.Remote.Stop.Acknowledged == tc.refused {
+					t.Fatalf("End stop = %+v", result.run.Remote.Stop)
+				}
+			})
+		})
+	}
+}

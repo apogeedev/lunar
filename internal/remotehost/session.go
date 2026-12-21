@@ -12,6 +12,7 @@ import (
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/remote/connmgr"
+	"github.com/apogeedev/lunar/internal/remote/deploy"
 	"github.com/apogeedev/lunar/internal/runs"
 	"github.com/apogeedev/lunar/internal/runsync"
 )
@@ -46,7 +47,7 @@ type session struct {
 }
 
 // serve starts a session on a connected machine, unless it has one. Tick calls it.
-func (h *Host) serve(machine string, dial bool) {
+func (h *Host) serve(machine, dialIdentity string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.sessions[machine] != nil {
@@ -65,15 +66,23 @@ func (h *Host) serve(machine string, dial bool) {
 			delete(h.sessions, machine)
 		}()
 		connect := ctx
-		if dial {
+		if dialIdentity != "" {
+			snap, _ := h.cfg.Conns.Snapshot(h.key(machine))
+			if snap.RemoteIdentity != dialIdentity {
+				return
+			}
 			var cancel context.CancelFunc
 			connect, cancel = context.WithTimeout(ctx, h.cfg.CallTimeout)
 			defer cancel()
 		}
 		lease, err := h.cfg.Access.Lease(connect, board.MachineID(machine))
 		if err != nil {
-			if dial && ctx.Err() == nil {
-				s.deferStops(ctx)
+			if dialIdentity != "" && ctx.Err() == nil && !errors.Is(err, connmgr.ErrUnknown) &&
+				!errors.Is(err, connmgr.ErrClosed) && !errors.Is(err, deploy.ErrIdentity) {
+				snap, _ := h.cfg.Conns.Snapshot(h.key(machine))
+				if snap.RemoteIdentity == dialIdentity {
+					s.deferStops(ctx, dialIdentity)
+				}
 			}
 			return
 		}
@@ -143,7 +152,7 @@ func (s *session) pass(ctx context.Context, client *runsync.Client) (more bool, 
 	connectedAt := s.lease.ConnectedAt()
 	for _, run := range all[s.machine] {
 		matches := leadsTo(s.lease, run.Remote.Identity)
-		if stop := run.Remote.Stop; stop != nil {
+		if stop := run.Remote.Stop; matches && stop != nil {
 			now := time.Now()
 			if stop.Due(now, connectedAt) {
 				current, claimed, err := s.h.cfg.Runs.ScheduleRemoteStop(ctx, run.ID, now, connectedAt)
@@ -151,7 +160,7 @@ func (s *session) pass(ctx context.Context, client *runsync.Client) (more bool, 
 					s.note(run.ID, err)
 				} else {
 					run = current
-					if claimed && matches {
+					if claimed {
 						run = s.retryStop(ctx, run)
 					}
 				}

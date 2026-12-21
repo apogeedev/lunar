@@ -99,7 +99,8 @@ every 60 seconds. After accepting an orphan offer, cleanup retries after
 60 seconds, then 90, then 135, increasing by a factor of 1.5 to a 24-hour
 cap. The schedule survives quitting Lunar. On reconnection to the original
 identity, Lunar retries immediately and handles due stops before polling run
-status. It clears the pending cleanup when it confirms the original session
+status. A connection to a different identity leaves the retry schedule intact.
+Lunar clears the pending cleanup when it confirms the original session
 is gone, including after a remote reboot. Late replies and replay cannot
 restore an orphaned run or change a replacement run on its former card.
 

@@ -234,6 +234,9 @@ original launch operation ID (`end-launch-…`). The relay checks both the
 launch operation and the run generation before targeting the session. A pending
 reply acknowledges that the stop was journaled and will be carried out
 asynchronously. Retries use the same operation ID and run reference.
+A concurrent call can receive `operation_pending` while the first call is
+still in progress. Lunar waits for an acknowledgement or a refusal of the
+bound stop within its attempt budget.
 `not_found`/`not_applied` from the bound relay confirms that the specified
 launch has no matching run there.
 
