@@ -7,10 +7,11 @@ The state and view models are tested by `make webtest`. The routes are those of 
 
 | Module in `cmd/lunar/web` | What it is |
 | --- | --- |
-| `adapter.js`, `liveRemote` | One function per route, except those for signing in, which have none yet. Adds the session and the binding, as for every request |
+| `adapter.js`, `liveRemote` | Wraps the SSH setup routes with the session and profile binding. Sign-in methods are `signInMethods`, `startSignIn`, `signIn`, `confirmSignIn`, `answerSignIn`, `openSignIn` and `cancelSignIn` |
 | `remote-targets.js`, `createRemoteTargets` | The state of one profile's machines, and the operations on them |
 | `remote-model.js` | Pure functions: views, words for failures, and whether an agent can be launched |
-| `remote-add.js` | Shared Add remote target dialog and readiness display |
+| `remote-add.js`, `createRemoteAdd` | Shared Add remote target dialog for connection setup and directory registration |
+| `remote-runtimes.js`, `createRemoteRuntimes`, `machineName` | Shared readiness panel and tool and sign-in actions for Add and Settings. `machineName` formats the SSH destination with its canonical address when available |
 
 ```js
 const targets = createRemoteTargets({ client: liveRemote, profile, onChange: () => render(targets.snapshot()) });
@@ -44,14 +45,15 @@ when it is replaced. The store does so itself on `stale_profile`.
 
 ## Operations
 
-They never throw. They resolve to `{status: "done"}`, `{status: "cancelled"}` or
-`{status: "failed", error}`, and `onChange` runs after each change.
+Asynchronous operations resolve to `{status: "done"}`, `{status: "cancelled"}` or
+`{status: "failed", error}`. `onChange` runs after each change.
 
 | Operation | What it does | Contacts the machine |
 | --- | --- | --- |
 | `load()` | Reads the list | No |
 | `select(target)` | Chooses a target, or null, and reads what is known of its runtimes. `cancelled` if another was chosen meanwhile | No, but joins a check at work |
 | `read(machine)` | Reads what is known of the runtimes | No, but joins a check at work |
+| `reread(machine)` | Marks readiness stale and starts a fresh read, replacing any pending read. Returns `false` if the machine is absent from the store | No, but follows a check already in progress |
 | `check(machine)` | Checks tools and runtimes. Can take more than a minute. A second call joins the first | Yes |
 | `refresh(machine)` | Asks whether it can be reached. What was found before is then not current | Yes |
 | `cancel(machine)` | Gives up waiting, also for what follows an operation. The machine may finish, or have finished, what it was asked | No |
@@ -84,10 +86,13 @@ is wired up.
 The Add dialog and the expanded machine row under Settings → Folders use the
 same page-scoped `createRemoteRuntimes()` controller. Its `panel(machine)` shows
 tmux and the three runtimes, with readiness and actions keyed by machine ID.
-The action dialogs use the server's confirmation, poll the operation and read
-readiness again as it settles. Provider questions and codes stay in the active
-sign-in dialog. A confirmed tool change can be followed again from its machine
-row after closing the action dialog.
+The action dialogs use the server's confirmation and poll the operation. When
+the attempt settles with a server response, the controller calls
+`store.reread(machine)` so all directories show the latest machine readiness.
+Provider questions and codes stay in the active sign-in dialog. The Mac app opens
+provider pages through `liveRemote.openSignIn`. The browser offers a link that
+stays available if its popup is blocked. A confirmed tool change can be
+followed again from its machine row after closing the action dialog.
 
 Setup follows the shared store's attempt. `canResume()` indicates whether a lost
 attempt can still be read. Directory completion calls

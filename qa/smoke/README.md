@@ -45,7 +45,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | Runtime settings, models, banners | `SMOKE_EXTRA=settings` (`live` is full) |
 | Runtime installation, sign-in, onboarding | `SMOKE_EXTRA=onboarding` (`live` is full) |
 | Folders | `make smoke` (`folders` is full) |
-| Add remote target and SSH setup guide | `SMOKE_EXTRA=remote-add` |
+| Add remote target, SSH setup guide, and remote runtime actions | `SMOKE_EXTRA=remote-add` |
 | Notifications | `make smoke` (`notifications` is full) |
 | Starting runs, drafts, folder trust, recovery | `SMOKE_EXTRA=launcher` |
 | Transcript, its layout and paging | `SMOKE_EXTRA=conversation` |
@@ -60,6 +60,9 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 
 End session and everything about approvals past the first permission are outside
 the opening journeys: a change there needs `composer` or `decisions` by name.
+
+The `remote-add` fixture covers the blocked browser popup. The Mac app's native
+`/open` failure path is outside this fixture's coverage.
 
 This comes on top of what the card asks for by name and of the Go (`make test`),
 JavaScript (`make webtest`) and installed-runtime (`make integration`) checks the
