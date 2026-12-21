@@ -39,8 +39,12 @@ func watchBoard(c *coordinator, id string, system notify.Notifier, prefs notify.
 }
 
 func (b *boardWatch) set(activity string) {
+	b.setRun(notify.Run{ID: "run-1", CardID: "lunar-1", Activity: activity})
+}
+
+func (b *boardWatch) setRun(run notify.Run) {
 	b.mu.Lock()
-	b.runs = []notify.Run{{ID: "run-1", CardID: "lunar-1", Activity: activity}}
+	b.runs = []notify.Run{run}
 	b.mu.Unlock()
 	b.w.Tick(context.Background())
 }
@@ -149,11 +153,16 @@ func TestRepeatedSwitchesNotifyNothingTwice(t *testing.T) {
 	x := threeBoards(t)
 	system := &fakeSystem{permission: notify.Granted, foreground: true}
 	def, alpha := watchBoard(x.c, x.def.ID, system, both), watchBoard(x.c, x.a.ID, system, both)
-	def.set(notify.Working)
-	alpha.set(notify.Working)
-	def.set(notify.Attention)
-	alpha.set(notify.Attention)
-	if got := shown(system); len(got) != 1 {
+	setRemote := func(w *boardWatch, activity string) {
+		w.setRun(notify.Run{ID: "run-1", CardID: "lunar-1", Activity: activity,
+			Remote: &notify.RemoteRun{Machine: "machine", Label: "lab", Prompt: "q1"}})
+	}
+	setRemote(def, notify.Working)
+	setRemote(alpha, notify.Working)
+	setRemote(def, notify.Attention)
+	setRemote(alpha, notify.Attention)
+	if got := shown(system); len(got) != 1 ||
+		got[0] != x.a.ID+"|Alpha|"+x.a.ID+":remote:machine:run-1|Needs your input|lunar-1|run-1" {
 		t.Fatalf("first: %v", got)
 	}
 	for i := 0; i < 6; i++ {
@@ -176,8 +185,8 @@ func TestRepeatedSwitchesNotifyNothingTwice(t *testing.T) {
 	if x.c.Active() != x.def.ID {
 		t.Fatal("Default is not shown")
 	}
-	alpha.set(notify.Working)
-	alpha.set(notify.Idle)
+	setRemote(alpha, notify.Working)
+	setRemote(alpha, notify.Idle)
 	alpha.tick()
 	if got := shown(system); len(got) != 1 || !strings.Contains(got[0], "|Agent finished|") {
 		t.Fatalf("a later finish: %v", got)

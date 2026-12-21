@@ -16,7 +16,8 @@ import (
 //     as they do while Lunar is hidden.
 //   - What it delivers carries the board: its name for the banner, its ID for a
 //     click, and an identifier with the ID, so that boards copied from one
-//     another, whose runs have the same IDs, never replace each other's.
+//     another, whose runs have the same IDs, never replace each other's. The
+//     notice already carries the remote target's name and machine-scoped ID.
 //   - A board the coordinator no longer has delivers nothing.
 type profileNotifier struct {
 	notify.Notifier

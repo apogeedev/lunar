@@ -32,6 +32,31 @@ const (
 type Run struct {
 	ID, CardID string
 	Activity   string
+	Remote     *RemoteRun
+}
+
+// RemoteRun identifies the launch target and whether its activity is ready to
+// compare. Prompt distinguishes successive requests while activity stays at
+// attention.
+type RemoteRun struct {
+	Machine string `json:"machine"`
+	Label   string `json:"label"`
+	Paused  bool   `json:"paused,omitempty"`
+	Prompt  string `json:"prompt,omitempty"`
+}
+
+func runKey(id, machine string) string {
+	if machine == "" {
+		return id
+	}
+	return "remote:" + machine + ":" + id
+}
+
+func (r Run) key() string {
+	if r.Remote != nil {
+		return runKey(r.ID, r.Remote.Machine)
+	}
+	return r.ID
 }
 
 // Kind is what a notification is about.
@@ -44,8 +69,10 @@ const (
 
 // Event is one thing to notify about.
 type Event struct {
-	Kind          Kind
-	RunID, CardID string
+	Kind           Kind
+	RunID, CardID  string
+	Machine, Label string
+	VerifyEnd      bool
 }
 
 // Prefs are the person's two switches.
@@ -113,7 +140,14 @@ func Next(prev Baseline, runs []Run) Baseline {
 	}
 	next := make(Baseline, len(runs))
 	for _, run := range runs {
-		next[run.ID] = run
+		key := run.key()
+		if run.Remote != nil && run.Remote.Paused {
+			run.Activity = ""
+			if was, ok := prev[key]; ok {
+				run = was
+			}
+		}
+		next[key] = run
 	}
 	return next
 }
@@ -126,25 +160,35 @@ func Transitions(prev Baseline, next []Run, prefs Prefs, background bool) []Even
 		return nil
 	}
 	var found []Event
-	add := func(kind Kind, run Run) {
+	add := func(kind Kind, run Run, vanished bool) {
 		if prefs.on(kind) {
-			found = append(found, Event{Kind: kind, RunID: run.ID, CardID: run.CardID})
+			event := Event{Kind: kind, RunID: run.ID, CardID: run.CardID}
+			if run.Remote != nil {
+				event.Machine, event.Label = run.Remote.Machine, run.Remote.Label
+				event.VerifyEnd = vanished
+			}
+			found = append(found, event)
 		}
 	}
 	listed := make(map[string]bool, len(next))
 	for _, run := range next {
-		listed[run.ID] = true
-		was, known := prev[run.ID]
-		if run.Activity == Attention && (!known || was.Activity != Attention) {
-			add(Input, run)
+		key := run.key()
+		listed[key] = true
+		if run.Remote != nil && run.Remote.Paused {
+			continue
+		}
+		was, known := prev[key]
+		newPrompt := run.Remote != nil && was.Remote != nil && run.Remote.Prompt != was.Remote.Prompt
+		if run.Activity == Attention && (!known || was.Activity != Attention || newPrompt) {
+			add(Input, run, false)
 		}
 		if run.Activity == Idle && known && was.Activity == Working {
-			add(Finish, run)
+			add(Finish, run, false)
 		}
 	}
-	for _, run := range prev {
-		if run.Activity == Working && !listed[run.ID] {
-			add(Finish, run)
+	for key, run := range prev {
+		if run.Activity == Working && !listed[key] {
+			add(Finish, run, true)
 		}
 	}
 	return found
@@ -159,7 +203,9 @@ type Watcher struct {
 	Prefs func(ctx context.Context) (Prefs, error)
 	// Title returns what a card's notification says, its title; the card ID if
 	// that cannot be read.
-	Title    func(ctx context.Context, cardID string) string
+	Title func(ctx context.Context, cardID string) string
+	// Ended confirms that a vanished remote run really finished.
+	Ended    func(ctx context.Context, event Event) (bool, error)
 	Notifier Notifier
 	// Log receives failures, each lasting one once.
 	Log func(error)
@@ -219,8 +265,24 @@ func (w *Watcher) tick(ctx context.Context) error {
 	w.baseline = Next(w.baseline, runs)
 	var errs []error
 	for _, event := range found {
+		if event.VerifyEnd {
+			if w.Ended == nil {
+				continue
+			}
+			ended, err := w.Ended(ctx, event)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("verify remote run end: %w", err))
+			}
+			if !ended {
+				continue
+			}
+		}
+		body := w.Title(ctx, event.CardID)
+		if event.Label != "" {
+			body += " · " + event.Label
+		}
 		if err := w.Notifier.Deliver(ctx, Notice{
-			ID: event.RunID, Title: Titles[event.Kind], Body: w.Title(ctx, event.CardID),
+			ID: runKey(event.RunID, event.Machine), Title: Titles[event.Kind], Body: body,
 			CardID: event.CardID, RunID: event.RunID,
 		}); err != nil {
 			errs = append(errs, fmt.Errorf("deliver a notification: %w", err))

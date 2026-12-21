@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/apogeedev/lunar/internal/notify"
+	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
@@ -321,5 +322,95 @@ func TestNotificationTarget(t *testing.T) {
 		if card != tc.wantCard || r != tc.wantRun || ok != tc.ok {
 			t.Errorf("%q %q: %q %q %v", tc.card, tc.run, card, r, ok)
 		}
+	}
+}
+
+func TestRemoteNotificationsUseReconciledActivity(t *testing.T) {
+	for _, tc := range []struct {
+		name, initial, finalKind, finalPayload, title string
+	}{
+		{"resolved question", "idle", runs.EventResolved, `{"id":"q1"}`, ""},
+		{"outstanding question", "working", runs.EventStatus, `{"state":"working"}`, "Needs your input"},
+		{"completed turn", "working", runs.EventResolved, `{"id":"q1"}`, "Agent finished"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			system := &fakeSystem{permission: notify.Granted}
+			app, token := notifyingApplication(t, t.TempDir(), system)
+			if rec := ask(app, "PUT", "/api/desktop/notifications", token, `{"input":true,"finish":true}`); rec.Code != http.StatusNoContent {
+				t.Fatal(rec.Code)
+			}
+			card := createCard(t, app, token, "Remote task")
+			target := runs.RemoteTarget{
+				Installation: "i0123456789abcdef0123456789abcdef", Machine: "m0123456789abcdef0123456789abcdef",
+				Target: "t0123456789abcdef0123456789abcdef", Label: "Research lab", Identity: "fixture", Cwd: "/srv/work",
+			}
+			run, err := app.Runs.ReserveRemote(ctx, runs.Spec{CardID: card, Runtime: "fixture"}, target, "replay", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := run.Remote.Ref(run.ID)
+			from := runs.Source{Relay: remote.Identity{Installation: target.Installation, Machine: target.Machine}, Identity: target.Identity}
+			status := remote.RunStatus{Run: ref, Operation: run.Remote.Operation, State: remote.RunReady}
+			observe := func() {
+				t.Helper()
+				if _, err := app.Runs.ObserveRemote(ctx, run.ID, "relay", status); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ingest := func(seq uint64, kind, payload string) {
+				t.Helper()
+				key := fmt.Sprint("event-", seq)
+				batch := remote.Batch{Run: ref, Cursor: key, Events: []remote.Event{
+					{Seq: seq, SourceKey: key, Kind: kind, Payload: json.RawMessage(payload)},
+				}}
+				if _, err := app.Runs.IngestRemote(ctx, from, batch); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pause := func(paused bool) {
+				t.Helper()
+				if err := app.Runs.SetRemoteCatchingUp(ctx, run.ID, paused); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tick := func(want string) {
+				t.Helper()
+				app.notifier.Tick(ctx)
+				if got := system.take(); got != want {
+					t.Fatalf("notified %q, want %q", got, want)
+				}
+			}
+			observe()
+			ingest(1, runs.EventStatus, fmt.Sprintf(`{"state":%q}`, tc.initial))
+			tick("")
+			if _, err := app.Runs.RemoteDisconnected(ctx, run.ID); err != nil {
+				t.Fatal(err)
+			}
+			tick("")
+			pause(true)
+			observe()
+			ingest(2, runs.EventRequest, `{"id":"q1","type":"question","title":"Continue?"}`)
+			tick("")
+			ingest(3, runs.EventStatus, `{"state":"idle"}`)
+			tick("")
+			ingest(4, tc.finalKind, tc.finalPayload)
+			pause(false)
+
+			want := ""
+			if tc.title != "" {
+				want = tc.title + "|Remote task · Research lab|remote:" + target.Machine + ":" + run.ID + "|" + card + "|" + run.ID
+			}
+			tick(want)
+			ingest(4, tc.finalKind, tc.finalPayload)
+			tick("")
+			pause(true)
+			tick("")
+			pause(false)
+			tick("")
+			if gotCard, gotRun, ok := app.NotificationTarget(ctx, card, run.ID); !ok || gotCard != card || gotRun != run.ID {
+				t.Fatalf("click resolved to %q/%q, ok=%v", gotCard, gotRun, ok)
+			}
+		})
 	}
 }

@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/notify"
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
@@ -14,9 +16,9 @@ import (
 // names it, so a stale page never reaches a later run of the same card.
 // Starting a run and acting on one are in registerInteraction. opened is called
 // with the card whose history is read.
-func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, control *launch.Controller, opened func(cardID string)) {
+func registerRuns(mux *http.ServeMux, app appSession, store *board.Store, agents *runs.Manager, control *launch.Controller, opened func(cardID string)) {
 	mux.HandleFunc("GET /api/runs", app.guarded(func(w http.ResponseWriter, r *http.Request) {
-		out, err := liveRuns(r.Context(), agents, control)
+		out, err := liveRuns(r.Context(), store, agents, control)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -114,16 +116,18 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, cont
 type liveRun struct {
 	runs.Run
 	runs.Activity
+	Notification *notify.RemoteRun `json:"notification,omitempty"`
 }
 
 // liveRuns are the live runs with what each is doing, as /api/runs serves them
 // and the Mac app's notifications follow them.
-func liveRuns(ctx context.Context, agents *runs.Manager, control *launch.Controller) ([]liveRun, error) {
+func liveRuns(ctx context.Context, store *board.Store, agents *runs.Manager, control *launch.Controller) ([]liveRun, error) {
 	live, err := agents.Live(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]liveRun, len(live))
+	var machineNames map[string]string
 	for i, run := range live {
 		activity, err := agents.Activity(ctx, run)
 		if err != nil {
@@ -132,10 +136,24 @@ func liveRuns(ctx context.Context, agents *runs.Manager, control *launch.Control
 		// A launch waiting at folder trust, or at a screen Lunar has no
 		// control for, needs the user.
 		blocked, _ := control.Blocked(run)
-		if control.TrustOf(run) != nil || blocked != "" && activity.State == runs.ActivityStarting {
+		trust := control.TrustOf(run)
+		if trust != nil || blocked != "" && activity.State == runs.ActivityStarting {
 			activity.State = runs.ActivityAttention
 		}
-		out[i] = liveRun{run, activity}
+		var notice *notify.RemoteRun
+		if run.Remote != nil {
+			if machineNames == nil {
+				machineNames, err = notificationMachineNames(ctx, store)
+				if err != nil {
+					return nil, err
+				}
+			}
+			notice, err = remoteNotification(ctx, agents, run, activity, trust, machineNames[run.Remote.Machine])
+			if err != nil {
+				return nil, err
+			}
+		}
+		out[i] = liveRun{Run: run, Activity: activity, Notification: notice}
 	}
 	return out, nil
 }

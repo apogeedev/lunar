@@ -202,7 +202,7 @@ func TestRemoteFolderTrust(t *testing.T) {
 	if first.Dir != l.work || first.Runtime != "fixture" {
 		t.Fatalf("asks for %+v", first)
 	}
-	live, err := liveRuns(t.Context(), c.Runs, c.control)
+	live, err := liveRuns(t.Context(), c.Board, c.Runs, c.control)
 	if err != nil || len(live) != 1 || live[0].Activity.State != runs.ActivityAttention {
 		t.Fatalf("live runs %+v, %v", live, err)
 	}

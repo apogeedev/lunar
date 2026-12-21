@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS remote_trust(
 	run_id TEXT PRIMARY KEY REFERENCES remote_runs(run_id),
 	trust TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS remote_replay(
+	run_id TEXT PRIMARY KEY REFERENCES remote_runs(run_id)
+);
 CREATE TABLE IF NOT EXISTS remote_prompts(
 	run_id TEXT PRIMARY KEY REFERENCES remote_runs(run_id),
 	prompts TEXT NOT NULL
@@ -63,6 +66,8 @@ const remoteColumn = `(SELECT json_object('installation', installation, 'machine
 		'label', target_label, 'cwd', remote_cwd, 'operation', operation, 'generation', generation,
 		'relay', relay_instance, 'cursor', sync_cursor, 'syncedSeq', synced_seq,
 		'identity', remote_identity,
+		'catchingUp', json(CASE WHEN EXISTS(SELECT 1 FROM remote_replay WHERE run_id = remote_runs.run_id)
+			THEN 'true' ELSE 'false' END),
 		'prompts', (SELECT json(prompts) FROM remote_prompts WHERE remote_prompts.run_id = remote_runs.run_id),
 		'stop', (SELECT json_object('InitialUntil', initial_until, 'LastLinkSince', last_link_since, 'NextAt', next_at, 'Delay', delay,
 			'acknowledged', json(CASE acknowledged WHEN 1 THEN 'true' ELSE 'false' END),
@@ -116,6 +121,8 @@ type Remote struct {
 	// reported it. They hold only while the run is live and not Disconnected.
 	Prompts remote.Prompts `json:"-"`
 	Stop    *RemoteStop    `json:"stop,omitempty"`
+	// CatchingUp holds notifications while a subscription brings the backlog.
+	CatchingUp bool `json:"-"`
 }
 
 // Source is the relay at the other end of a connection.
@@ -146,6 +153,7 @@ func scanRemote(raw string) (*Remote, error) {
 		Installation, Machine, Target, Label, Cwd, Operation, Relay, Cursor, Identity, Trust string
 		Generation, SyncedSeq                                                                uint64
 		Prompts                                                                              remote.Prompts
+		CatchingUp                                                                           bool
 		Stop                                                                                 *struct {
 			InitialUntil, LastLinkSince, NextAt, Delay int64
 			Acknowledged                               bool
@@ -165,7 +173,7 @@ func scanRemote(raw string) (*Remote, error) {
 		RemoteTarget: RemoteTarget{Installation: v.Installation, Machine: v.Machine, Identity: v.Identity,
 			Target: v.Target, Label: v.Label, Cwd: v.Cwd, Trust: v.Trust},
 		Operation: v.Operation, Generation: v.Generation, Relay: v.Relay, Cursor: v.Cursor, SyncedSeq: v.SyncedSeq,
-		Prompts: v.Prompts,
+		Prompts: v.Prompts, CatchingUp: v.CatchingUp,
 	}, nil
 }
 
@@ -332,10 +340,26 @@ func finishTx(ctx context.Context, tx *sql.Tx, runID string, reason EndReason) e
 			return fmt.Errorf("end run: %w", err)
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM remote_replay WHERE run_id = ?`, runID); err != nil {
+		return fmt.Errorf("end run: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM remote_decisions WHERE run_id = ?`, runID); err != nil {
 		return fmt.Errorf("end run: %w", err)
 	}
 	return nil
+}
+
+// SetRemoteCatchingUp records whether notifications should wait for the remote
+// transcript to catch up. The supervising host sets it before subscribing.
+func (m *Manager) SetRemoteCatchingUp(ctx context.Context, runID string, waiting bool) error {
+	if waiting {
+		_, err := m.store.db.ExecContext(ctx, `INSERT OR IGNORE INTO remote_replay (run_id)
+			SELECT remote_runs.run_id FROM remote_runs JOIN runs ON runs.id = remote_runs.run_id
+			WHERE runs.id = ? AND runs.state <> ?`, runID, Ended)
+		return err
+	}
+	_, err := m.store.db.ExecContext(ctx, `DELETE FROM remote_replay WHERE run_id = ?`, runID)
+	return err
 }
 
 // ObserveRemote records what the relay instance reports of a remote run, in a

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/notify"
 	"github.com/apogeedev/lunar/internal/runs"
 )
@@ -24,13 +25,13 @@ func (a *application) notifications(mac *macApp) *notify.Watcher {
 	}
 	return &notify.Watcher{
 		Read: func(ctx context.Context) ([]notify.Run, error) {
-			live, err := liveRuns(ctx, a.Runs, a.control)
+			live, err := liveRuns(ctx, a.Board, a.Runs, a.control)
 			if err != nil {
 				return nil, err
 			}
 			out := make([]notify.Run, len(live))
 			for i, run := range live {
-				out[i] = notify.Run{ID: run.ID, CardID: run.CardID, Activity: run.Activity.State}
+				out[i] = notify.Run{ID: run.ID, CardID: run.CardID, Activity: run.Activity.State, Remote: run.Notification}
 			}
 			return out, nil
 		},
@@ -45,9 +46,63 @@ func (a *application) notifications(mac *macApp) *notify.Watcher {
 			}
 			return card.Title
 		},
+		Ended: func(ctx context.Context, event notify.Event) (bool, error) {
+			run, err := a.Runs.CardRun(ctx, event.CardID, event.RunID)
+			if errors.Is(err, runs.ErrNotFound) {
+				return false, nil
+			}
+			return run.Remote != nil && run.Remote.Machine == event.Machine && run.State == runs.Ended &&
+				(run.EndReason == runs.Exited || run.EndReason == runs.Stopped), err
+		},
 		Notifier: mac.Notifier,
 		Log:      func(err error) { fmt.Fprintln(a.log, "lunar: notifications:", err) },
 	}
+}
+
+// notificationMachineNames uses the same display name as the conversation.
+func notificationMachineNames(ctx context.Context, store *board.Store) (map[string]string, error) {
+	machines, err := store.RemoteMachines(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]string, len(machines))
+	for _, machine := range machines {
+		name := machine.Label
+		if name == "" {
+			name = machine.Destination
+		}
+		names[string(machine.ID)] = name
+	}
+	return names, nil
+}
+
+// remoteNotification is shared by the Mac watcher and browser polling. If a
+// sync batch or relay status committed while we read activity, leave the
+// notification baseline alone until the next read.
+func remoteNotification(ctx context.Context, agents *runs.Manager, run runs.Run, activity runs.Activity, trust *launch.TrustRequest, machineName string) (*notify.RemoteRun, error) {
+	label := run.Remote.Label
+	if machineName != "" && machineName != label {
+		if label == "" {
+			label = machineName
+		} else {
+			label += " on " + machineName
+		}
+	}
+	n := &notify.RemoteRun{Machine: run.Remote.Machine, Label: label, Prompt: activity.RequestID,
+		Paused: run.Disconnected || run.Remote.CatchingUp}
+	if trust != nil {
+		n.Prompt = "trust:" + trust.ID
+	}
+	if n.Paused {
+		return n, nil
+	}
+	current, err := agents.Run(ctx, run.ID)
+	if err != nil {
+		return nil, err
+	}
+	n.Paused = current.Disconnected || current.Remote.CatchingUp || current.State != run.State ||
+		current.Remote.SyncedSeq != run.Remote.SyncedSeq || current.Remote.Prompts != run.Remote.Prompts
+	return n, nil
 }
 
 // NotificationTarget is what a click on the notification about run of card

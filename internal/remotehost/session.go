@@ -271,12 +271,23 @@ func (s *session) advance(ctx context.Context, client *runsync.Client, run runs.
 	if err != nil {
 		return err
 	}
-	if st.State == remote.RunEnded {
+	ending := st.State == remote.RunEnded
+	if ending {
 		// Its card is released once its transcript is here: after that nothing
 		// would bring the rest. Nor would anything tell what became of a follow-up.
 		if !s.torn[run.ID] && (!st.Complete || run.Remote.SyncedSeq < st.LastSeq) || open != nil || s.notesLeft(run.ID, st) {
 			st.State, st.EndReason = remote.RunStarting, ""
 			st.AcceptsInput = false
+		}
+	}
+	// A status read after subscribing covers the backlog at the time the
+	// subscription started. Keep notifications frozen until that backlog is
+	// committed and its status is observed, including a deferred end.
+	wait := !s.subscribed[run.ID] || ending && st.State != remote.RunEnded ||
+		run.Remote.CatchingUp && (st.Disconnected || run.Remote.SyncedSeq < st.LastSeq)
+	if wait && !run.Remote.CatchingUp {
+		if err := s.h.cfg.Runs.SetRemoteCatchingUp(ctx, run.ID, true); err != nil {
+			return err
 		}
 	}
 	if err := s.record(ctx, run, st); err != nil {
@@ -287,6 +298,11 @@ func (s *session) advance(ctx context.Context, client *runsync.Client, run runs.
 	}
 	if st.State == remote.RunEnded {
 		return nil
+	}
+	if !wait && run.Remote.CatchingUp {
+		if err := s.h.cfg.Runs.SetRemoteCatchingUp(ctx, run.ID, false); err != nil {
+			return err
+		}
 	}
 	s.followUp(ctx, run, st, open)
 	if s.subscribed[run.ID] || s.torn[run.ID] {

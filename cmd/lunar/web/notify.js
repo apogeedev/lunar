@@ -1,4 +1,4 @@
-import { loadDesktopNotifications, requestDesktopNotifications, saveDesktopNotifications } from "./adapter.js";
+import { loadCardRun, loadDesktopNotifications, requestDesktopNotifications, saveDesktopNotifications } from "./adapter.js";
 import { button, el } from "./dom.js";
 import { baseline, prefsKey, readPrefs, transitions, writePrefs } from "./notify-model.js";
 import { host } from "./platform.js";
@@ -38,6 +38,7 @@ export function createNotifications({ loadSettings, loadRuns, cardTitle, open })
   let loadFailed = false;
   let prefs = { input: false, finish: false }; // as stored, whatever the permission
   let runs = null; // the baseline the next read is compared with
+  let live = null; // the latest observation, including paused remote runs
   let asking = false; // the browser is asking for permission
   let refused = false; // a switch could not be turned on since Settings opened
   let broken = false; // the browser has the API but cannot show from a page
@@ -87,10 +88,25 @@ export function createNotifications({ loadSettings, loadRuns, cardTitle, open })
     }
   }
 
-  async function notify({ kind, runId, cardId }) {
-    const body = await cardTitle(cardId);
+  async function notify({ kind, runId, cardId, key, remote, verifyEnd }) {
+    if (verifyEnd) {
+      const { run } = await loadCardRun(cardId, runId);
+      if (run.remote?.machine !== remote.machine || run.state !== "ended" ||
+          !["exited", "stopped"].includes(run.endReason)) return;
+    }
+    const title = await cardTitle(cardId);
+    let body = title;
+    let tag = runId;
+    if (remote) {
+      if (!inBackground() || !enabled()[kind]) return;
+      const current = live?.find((run) => run.id === runId && run.notification?.machine === remote.machine);
+      if (!verifyEnd && (current?.activity !== (kind === "input" ? "attention" : "idle") ||
+          current.notification.paused || current.notification.prompt !== remote.prompt)) return;
+      if (remote.label) body += ` · ${remote.label}`;
+      tag = `${instance}:${key}`;
+    }
     // A later one of the same run replaces it, and alerts again.
-    show(TITLES[kind], { body, tag: runId, renotify: true }, () => open(cardId, runId));
+    show(TITLES[kind], { body, tag, renotify: true }, () => open(cardId, runId));
   }
 
   async function loadMac() {
@@ -111,6 +127,7 @@ export function createNotifications({ loadSettings, loadRuns, cardTitle, open })
     if (mac) return;
     const found = transitions(runs, next, enabled(), inBackground());
     runs = baseline(runs, next);
+    if (next) live = next;
     for (const each of found) notify(each).catch(console.error);
   }
 

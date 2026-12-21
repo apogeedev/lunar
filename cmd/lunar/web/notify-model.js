@@ -24,26 +24,43 @@ export function writePrefs(storage, instance, { input, finish }) {
   }
 }
 
-// The runs by id to compare the next read with. `runs` is null for a failed
-// read, which tells nothing and so changes nothing.
-export const baseline = (prev, runs) => runs ? new Map(runs.map((run) => [run.id, run])) : prev;
+const runKey = (run) => run.notification ? `remote:${run.notification.machine}:${run.id}` : run.id;
 
-// What happened between two reads of the live runs, as [{ kind, runId, cardId }]:
-// "input" for an agent that came to need input, "finish" for one whose turn, or
-// whole run, ended. `prev` is the last baseline(), null before the first read.
+// A paused remote run keeps its last reconciled activity. A failed read keeps
+// the whole baseline.
+export function baseline(prev, runs) {
+  if (!runs) return prev;
+  return new Map(runs.map((run) => {
+    const key = runKey(run);
+    const saved = run.notification?.paused ? prev?.get(key) ?? { ...run, activity: "" } : run;
+    return [key, saved];
+  }));
+}
+
+// Report one current change per run. A vanished remote run needs confirmation
+// from its stored record before it can notify.
 export function transitions(prev, next, prefs, background) {
   if (!prev || !next || !background) return [];
   const found = [];
-  const add = (kind, run) => { if (prefs[kind]) found.push({ kind, runId: run.id, cardId: run.cardId }); };
+  const add = (kind, run, vanished = false) => {
+    if (!prefs[kind]) return;
+    const event = { kind, runId: run.id, cardId: run.cardId };
+    if (run.notification) {
+      Object.assign(event, { key: runKey(run), remote: run.notification, verifyEnd: vanished });
+    }
+    found.push(event);
+  };
   const listed = new Set();
   for (const run of next) {
-    listed.add(run.id);
-    const was = prev.get(run.id)?.activity;
-    if (run.activity === "attention" && was !== "attention") add("input", run);
-    if (run.activity === "idle" && was === "working") add("finish", run);
+    const key = runKey(run);
+    listed.add(key);
+    if (run.notification?.paused) continue;
+    const was = prev.get(key);
+    if (run.activity === "attention" && (was?.activity !== "attention" || run.notification?.prompt !== was.notification?.prompt)) add("input", run);
+    if (run.activity === "idle" && was?.activity === "working") add("finish", run);
   }
-  for (const run of prev.values()) {
-    if (run.activity === "working" && !listed.has(run.id)) add("finish", run);
+  for (const [key, run] of prev) {
+    if (run.activity === "working" && !listed.has(key)) add("finish", run, true);
   }
   return found;
 }

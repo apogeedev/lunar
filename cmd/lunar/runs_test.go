@@ -44,7 +44,7 @@ func TestRunAPI(t *testing.T) {
 	agents := testRuns(t)
 	mux := http.NewServeMux()
 	control := launch.New(agents, nil, launch.Options{})
-	registerRuns(mux, "token", agents, control, func(string) {})
+	registerRuns(mux, "token", nil, agents, control, func(string) {})
 	registerInteraction(mux, "token", control)
 	do := func(method, path, token string, status int, contains string) {
 		t.Helper()
@@ -106,7 +106,7 @@ func TestCardHistoryAPI(t *testing.T) {
 	dir := t.TempDir()
 	agents := testRunsIn(t, dir)
 	mux := http.NewServeMux()
-	registerRuns(mux, "token", agents, launch.New(agents, nil, launch.Options{}), func(string) {})
+	registerRuns(mux, "token", nil, agents, launch.New(agents, nil, launch.Options{}), func(string) {})
 	get := func(path, token string, status int, contains ...string) {
 		t.Helper()
 		req := httptest.NewRequest("GET", "http://127.0.0.1"+path, nil)
@@ -206,7 +206,7 @@ func TestReadingHistoryReportsTheCard(t *testing.T) {
 	}
 	var opened []string
 	mux := http.NewServeMux()
-	registerRuns(mux, "token", agents, nil, func(id string) { opened = append(opened, id) })
+	registerRuns(mux, "token", nil, agents, nil, func(id string) { opened = append(opened, id) })
 	for _, card := range []string{"c", "none"} {
 		req := httptest.NewRequest("GET", "http://127.0.0.1/api/cards/"+card+"/runs", nil)
 		req.Header.Set(sessionHeader, "token")

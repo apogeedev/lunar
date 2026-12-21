@@ -3,6 +3,7 @@ package runs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -47,8 +48,9 @@ const (
 type Activity struct {
 	State string `json:"activity"`
 	// Since is when the current stretch of work began.
-	Since   *time.Time `json:"since,omitempty"`
-	Stalled bool       `json:"stalled,omitempty"`
+	Since     *time.Time `json:"since,omitempty"`
+	Stalled   bool       `json:"stalled,omitempty"`
+	RequestID string     `json:"-"`
 }
 
 // Activity reads what a live run is doing from its record. Losing sight of the
@@ -63,7 +65,9 @@ func (m *Manager) Activity(ctx context.Context, run Run) (Activity, error) {
 		return Activity{}, err
 	}
 	if pending != nil {
-		return Activity{State: ActivityAttention}, nil
+		var request struct{ ID string }
+		_ = json.Unmarshal(pending.Payload, &request)
+		return Activity{State: ActivityAttention, RequestID: request.ID}, nil
 	}
 	if run.State != Ready {
 		return Activity{State: ActivityStarting}, nil

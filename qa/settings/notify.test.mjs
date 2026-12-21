@@ -82,3 +82,97 @@ test("storage that throws reads as off", () => {
   writePrefs(storage, "a", both);
   assert.deepEqual(readPrefs(storage, "a"), { input: false, finish: false });
 });
+
+const remote = (activity, machine, { paused, prompt } = {}) => ({
+  ...run(activity), cardId: `card-${machine}`,
+  notification: { machine, label: machine, paused, prompt },
+});
+
+test("a multi-batch replay reports only the reconciled result", () => {
+  let before = baseline(null, [remote("working", "lab"), remote("idle", "spare")]);
+  for (const activity of ["disconnected", "attention", "idle", "working"]) {
+    const next = [remote(activity, "lab", { paused: true }), remote(activity, "spare", { paused: true })];
+    assert.deepEqual(transitions(before, next, both, true), []);
+    before = baseline(before, next);
+  }
+  const current = [remote("idle", "lab"), remote("idle", "spare")];
+  assert.deepEqual(transitions(before, current, both, true), [{
+    ...finish, cardId: "card-lab", key: "remote:lab:r1", remote: current[0].notification, verifyEnd: false,
+  }]);
+  assert.deepEqual(transitions(baseline(before, current), current, both, true), []);
+});
+
+test("only the outstanding question on each machine can notify across replay", () => {
+  const last = [remote("attention", "lab", { prompt: "q1" }), remote("working", "spare")];
+  const paused = last.map((entry) => remote("attention", entry.notification.machine, { paused: true, prompt: "already resolved" }));
+  const before = baseline(baseline(null, last), paused);
+  const current = [last[0], remote("attention", "spare", { prompt: "q2" })];
+  const got = transitions(before, current, both, true);
+  assert.equal(got.length, 1);
+  assert.equal(got[0].key, "remote:spare:r1");
+  assert.equal(got[0].cardId, "card-spare");
+  assert.deepEqual(transitions(before, current, both, false), []);
+  assert.deepEqual(transitions(baseline(before, current), current, both, true), []);
+});
+
+test("browser notices name the target and open the original card and run", async (t) => {
+  const notices = [];
+  const clicks = [];
+  class TestNotification {
+    static permission = "granted";
+    constructor(title, options) {
+      Object.assign(this, { title, ...options });
+      notices.push(this);
+    }
+    close() {}
+  }
+  for (const [key, value] of Object.entries({
+    Notification: TestNotification,
+    addEventListener() {},
+    window: { Notification: TestNotification, addEventListener() {}, focus() {} },
+    document: { hidden: false, hasFocus: () => false, addEventListener() {} },
+    localStorage: { getItem: () => JSON.stringify(both) },
+    fetch: async (path) => {
+      if (path === "/api/session") return { ok: true, json: async () => ({ token: "test" }) };
+      const ends = {
+        "/api/cards/card-lab/runs/r1": { machine: "lab", reason: "exited" },
+        "/api/cards/card-spare/runs/r1": { machine: "spare", reason: "orphaned" },
+      };
+      assert.ok(ends[path], path);
+      const { machine, reason } = ends[path];
+      return { ok: true, json: async () => ({ run: { state: "ended", endReason: reason, remote: { machine } } }) };
+    },
+  })) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    });
+  }
+  const { createNotifications } = await import("../../cmd/lunar/web/notify.js");
+  const notify = createNotifications({
+    loadSettings: async () => ({ instance: "board" }),
+    cardTitle: async (cardId) => `Title for ${cardId}`,
+    open: (cardId, runId) => clicks.push([cardId, runId]),
+  });
+  await new Promise(setImmediate);
+  notify.observe([remote("working", "lab"), remote("working", "spare")]);
+  notify.observe([remote("attention", "lab", { prompt: "q" }), remote("idle", "spare")]);
+  await new Promise(setImmediate);
+  assert.deepEqual(notices.map(({ title, body, tag }) => [title, body, tag]), [
+    ["Needs your input", "Title for card-lab · lab", "board:remote:lab:r1"],
+    ["Agent finished", "Title for card-spare · spare", "board:remote:spare:r1"],
+  ]);
+  for (const notice of notices) notice.onclick();
+  assert.deepEqual(clicks, [["card-lab", "r1"], ["card-spare", "r1"]]);
+
+  notify.observe([remote("working", "lab"), remote("working", "spare")]);
+  notify.observe([]);
+  await new Promise(setImmediate);
+  assert.equal(notices.length, 3);
+  assert.equal(notices[2].tag, "board:remote:lab:r1");
+  assert.equal(notices[2].title, "Agent finished");
+  notices[2].onclick();
+  assert.deepEqual(clicks[2], ["card-lab", "r1"]);
+});

@@ -22,8 +22,8 @@ func run(activity string, id ...string) Run {
 func between(was, now []Run) []Event { return Transitions(Next(nil, was), now, both, true) }
 
 var (
-	input  = []Event{{Input, "r1", "card-r1"}}
-	finish = []Event{{Finish, "r1", "card-r1"}}
+	input  = []Event{{Kind: Input, RunID: "r1", CardID: "card-r1"}}
+	finish = []Event{{Kind: Finish, RunID: "r1", CardID: "card-r1"}}
 )
 
 func same(t *testing.T, got, want []Event, msg ...any) {
@@ -55,7 +55,7 @@ func TestTransitions(t *testing.T) {
 	same(t, Transitions(Next(nil, []Run{run(Working)}), nil, both, true), nil, "a failed read")
 	same(t, Transitions(Next(nil, []Run{run(Working)}), []Run{run(Idle)}, both, false), nil, "in front")
 	same(t, Transitions(Next(nil, []Run{run(Working), run(Idle, "r2")}), []Run{run(Idle), run(Attention, "r2")}, Prefs{Input: true}, true),
-		[]Event{{Input, "r2", "card-r2"}}, "input only")
+		[]Event{{Kind: Input, RunID: "r2", CardID: "card-r2"}}, "input only")
 	same(t, Transitions(Next(nil, []Run{run(Working), run(Idle, "r2")}), []Run{run(Idle), run(Attention, "r2")}, Prefs{Finish: true}, true),
 		finish, "finish only")
 	if b := Next(Next(nil, []Run{run(Working)}), nil); b["r1"].Activity != Working {

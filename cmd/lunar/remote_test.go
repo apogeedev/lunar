@@ -23,6 +23,7 @@ import (
 
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/notify"
 	"github.com/apogeedev/lunar/internal/profile"
 	"github.com/apogeedev/lunar/internal/relay"
 	"github.com/apogeedev/lunar/internal/relayfixture"
@@ -50,6 +51,7 @@ type lab struct {
 	home string
 	work string  // a directory on it, by its canonical path
 	ssh  *sshLab // what ssh finds there
+	mac  *macApp
 
 	mu      sync.Mutex
 	down    bool
@@ -293,6 +295,7 @@ func (l *lab) start(at place) (relay.Layout, error) {
 // check of where the destination leads are the real ones, on a fake ssh.
 func (l *lab) options() applicationOptions {
 	opts := testOptions(l.t)
+	opts.Mac = l.mac
 	opts.SSH = l.ssh.options()
 	opts.SSH.allowFixtureRuntime = true
 	opts.SSH.Retry = 200 * time.Millisecond
@@ -535,12 +538,27 @@ func TestRemoteConversationSurvivesARestart(t *testing.T) {
 func TestRemoteRunEndsWhileAway(t *testing.T) {
 	t.Parallel()
 	l := newLab(t)
+	l.mac = &macApp{Name: "Lunar Test"}
 	c := newClient(l)
 	prompt := "hello fixture:count=80 fixture:every=50ms fixture:exit=0"
 	run := c.launch("k1", prompt)
 	c.waitLines(run.ID, 5)
+	if err := c.Board.SetRemoteMachineLabel(t.Context(), c.machine, "Research host"); err != nil {
+		t.Fatal(err)
+	}
+	c.wait("the initial catch-up to finish", func() bool {
+		return !c.run(run.ID).Remote.CatchingUp
+	})
+	system := &fakeSystem{permission: notify.Granted}
+	watcher := c.notifications(&macApp{Notifier: system})
+	watcher.Prefs = func(context.Context) (notify.Prefs, error) { return notify.Prefs{Finish: true}, nil }
+	watcher.Tick(t.Context())
 	l.setDown(true)
 	c.wait("a disconnected run", func() bool { return c.run(run.ID).Disconnected })
+	watcher.Tick(t.Context())
+	if got := system.take(); got != "" {
+		t.Fatalf("disconnect notified: %q", got)
+	}
 	c.wait("the agent to exit", func() bool { return len(l.agents()) == 0 })
 	time.Sleep(500 * time.Millisecond) // a few failed attempts
 	if now := c.run(run.ID); !now.Live() || !now.Disconnected {
@@ -555,6 +573,15 @@ func TestRemoteRunEndsWhileAway(t *testing.T) {
 	l.setDown(false)
 	c.ended(run.ID, runs.Exited)
 	c.wantTranscript(run.ID, prompt, 80)
+	watcher.Tick(t.Context())
+	want := "Agent finished|Remote work · work on Research host|remote:" + run.Remote.Machine + ":" + run.ID + "|" + c.card + "|" + run.ID
+	if got := system.take(); got != want {
+		t.Fatalf("finish after reconnect = %q, want %q", got, want)
+	}
+	watcher.Tick(t.Context())
+	if got := system.take(); got != "" {
+		t.Fatalf("end repeated: %q", got)
+	}
 	if in, err := c.Runs.Input(t.Context(), run.ID, runs.Kickoff); err != nil || in.State != runs.Delivered {
 		t.Fatalf("kickoff %+v, %v", in, err)
 	}

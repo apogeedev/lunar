@@ -71,7 +71,7 @@ func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) r
 	})
 	app := newAppSession()
 	registerOnboarding(mux, app, flows, opts, mac)
-	registerRuns(mux, app, agents, control, opened)
+	registerRuns(mux, app, store, agents, control, opened)
 	registerInteraction(mux, app, control)
 	registerBugReports(mux, app, store, control, titles, mac)
 	registerResume(mux, app, agents, control)
