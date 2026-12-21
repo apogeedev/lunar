@@ -38,10 +38,11 @@ opening a board. Lunar transfers the matching payload over SSH.
    relative to the remote account's home. Enter spaces directly. Lunar treats
    the field as a path, so shell variables and globs stay literal. The
    machine resolves links and checks access. `~otheruser` is unsupported.
-4. Choose **Test connection**, verify the destination, and review the separate
-   requests for relay installation and board trust. You can save with relay
-   access alone. When you are ready to grant board trust, test the saved
-   directory again through **Add folder on this machine…**.
+4. Choose **Test connection** and verify the destination. Review
+   [what board trust allows](#board-trust-and-privacy) before granting it.
+   When asked for relay permission and board trust, choose **Grant full board
+   access and save** to enable launches, or **Allow relay and save without board
+   access** to save the folder with launches blocked.
 
 Saved machines start collapsed in Settings. Opening Settings shows cached
 information. Use the machine's refresh icon to check the connection and tools.
@@ -121,6 +122,11 @@ board**. An authorized run can use `bdd` to read and change other cards or
 delete board data. Other programs running as the same Linux user can act through
 an authorized run. The relay and tmux namespaces organize work by profile
 within that account.
+
+When the verified SSH identity is unchanged, **Add folder on this machine…**
+reuses existing relay permission and leaves board trust as it was. If you saved
+with relay permission alone, granting board trust later requires the
+saved-machine authorization flow in the [setup API](SSH_SETUP_API.md#setups).
 
 While offline, the agent can read the previously cached assigned card and
 `bdd prime` context. It can queue `bdd note` on its assigned card for
