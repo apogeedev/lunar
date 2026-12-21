@@ -17,7 +17,7 @@ Three things are separate, and none implies another:
 | Scope | What it allows | Where it is asked |
 | --- | --- | --- |
 | `relay` | Install, start and upgrade Lunar's relay on the machine | `confirm.relay` of a setup |
-| `board` | Agents on the machine may use this profile's whole board. Without it nothing is launched there | `confirm.board` of a setup |
+| `board` | The account on the machine is trusted with this profile's whole board, deletion included. Without it nothing is launched there | `confirm.board` of a setup |
 | Runtime changes | Installing or updating Claude Code, Codex or OpenCode there | Not here: no setup asks for it or grants it |
 
 `relay` and `board` are for one profile, one saved machine and one remote
@@ -28,6 +28,13 @@ relaxes. The machine is known by a digest of its machine ID, or of its node name
 if it has none. If any of these differ, Lunar does not connect (a changed
 configuration) or changes nothing there (another machine answered), and asks
 again. New trust in the board is then needed too.
+
+`board` trust covers the account as a whole, not single agents. Only the commands of
+live runs of this profile are accepted, and an agent cannot use the command or token
+of another run. But every program of that account, agents of other profiles
+included, runs as the same user, and one that sets out to can take over a run that
+has access and act as it. Whoever asks for this trust should say so. See
+[what the relay checks](SSH_RELAY_SUPERVISOR.md#the-bdd-command).
 
 They are stored in `ssh/consent.json` of the data root. Exports and imports do
 not copy it, and a folder copied by hand does not match it, so a copied profile
@@ -286,5 +293,9 @@ stays the way to sign in here).
   again before the launch is sent.
 - `sshAccess.Lease(ctx, machine)` gives the connection. The directory still has to
   pass `remote.ValidateDir` before each launch.
+- Agents get their board access from the connection itself: `sshAccess` serves
+  [`board.run`](SSH_RELAY_PROTOCOL.md#board-access) on each one, for the runs that
+  `runs.ReserveRemote` reserved there. A launch needs a relay with
+  `remote.CapabilityBoard`, and `launch.RemoteKickoff(card)` as its `system` text.
 - `applicationOptions.SSH` takes the connector, for fake transports, and the
   inventory of runs that need a connection, by default none.

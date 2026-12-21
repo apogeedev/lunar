@@ -1,0 +1,201 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/remote/connmgr"
+	"github.com/apogeedev/lunar/internal/remote/deploy"
+	"github.com/apogeedev/lunar/internal/runs"
+)
+
+// boardRelays plays the relays of a lab: the far ends of real connections, made
+// with what the deployer would connect with.
+type boardRelays struct {
+	t  *testing.T
+	l  *sshLab
+	mu sync.Mutex
+	// latest is the relay's end of the last connection.
+	latest *remote.Conn
+}
+
+func (b *boardRelays) connector(d *deploy.Deployer) connmgr.Connector {
+	return connmgr.ConnectorFunc(func(ctx context.Context, t deploy.Target, _ deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
+		near, far := net.Pipe()
+		accepted := make(chan *remote.Conn, 1)
+		go func() {
+			c, err := remote.Accept(ctx, far, remote.Config{Identity: t.Identity, Instance: "relay1", Limits: remote.Limits{MaxFrame: remote.MaxFrameLimit},
+				Handler: remote.HandlerFunc((&labLink{home: b.l.home}).Call)})
+			if err != nil {
+				b.t.Error(err)
+			}
+			accepted <- c
+		}()
+		cfg := d.Config
+		cfg.Identity, cfg.Handler = t.Identity, d.Serve(t)
+		conn, err := remote.Dial(ctx, near, cfg)
+		if err != nil {
+			return nil, err
+		}
+		b.mu.Lock()
+		b.latest = <-accepted
+		b.mu.Unlock()
+		return &connmgr.DeployLink{Session: &deploy.Session{Conn: conn}}, nil
+	})
+}
+
+func (b *boardRelays) bdd(run runs.Run, operation string, args ...string) (remote.BoardResult, error) {
+	b.mu.Lock()
+	c := b.latest
+	b.mu.Unlock()
+	raw, _ := json.Marshal(remote.BoardArgs{Args: args})
+	ref := run.Remote.Ref(run.ID)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	reply, err := c.Call(ctx, remote.Call{Op: remote.OpBoard, Operation: operation, Run: &ref, Args: raw})
+	var r remote.BoardResult
+	if err == nil {
+		err = json.Unmarshal(reply.Result, &r)
+	}
+	return r, err
+}
+
+func wantNoAccess(t *testing.T, what string, err error) {
+	t.Helper()
+	var e *remote.Error
+	if !errors.As(err, &e) || e.Code != remote.CodeNotAuthorized || e.Outcome != remote.NotApplied {
+		t.Fatalf("%s: %v", what, err)
+	}
+}
+
+// Agents on a machine reach the board only while its user trusts the machine with
+// it, over the connections that Lunar itself makes.
+func TestSSHAgentsUseTheBoardWhileTrusted(t *testing.T) {
+	l := newSSHLab(t)
+	relays := &boardRelays{t: t, l: l}
+	opts := testOptions(t)
+	opts.SSH = l.options()
+	opts.SSH.Connector = relays.connector
+	app := testApplication(t, t.TempDir(), opts)
+	app.Start(t.Context())
+	p := newSSHPage(t, app.Handler, "", app)
+
+	// The relay is agreed to, the board is not.
+	v := p.until(p.add("~/work/app").ID, setupConfirm)
+	v = p.until(p.confirm(v, `"relay":true,"board":false`).ID, setupDone)
+	target := *v.Target
+	where := runs.RemoteTarget{Installation: app.ssh.installation, Machine: string(target.Machine), Target: string(target.ID), Label: "lab", Cwd: target.Path}
+	reserve := func(card string) runs.Run {
+		run, err := app.Runs.ReserveRemote(t.Context(), runs.Spec{CardID: card, Runtime: "claude", Mode: "auto"}, where, "k", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	run := reserve("card1")
+	_, err := relays.bdd(run, "op1", "list")
+	wantNoAccess(t, "without trust", err)
+
+	authorize := func() {
+		var v sshSetupView
+		p.do("POST", "/api/ssh/machines/"+string(target.Machine)+"/authorize", "", http.StatusCreated, &v)
+		v = p.until(v.ID, setupConfirm)
+		p.until(p.confirm(v, `"board":true`).ID, setupDone)
+	}
+	authorize()
+	r, err := relays.bdd(run, "op2", "create", "from afar", "--description", "d")
+	if err != nil || r.Exit != 0 {
+		t.Fatalf("%+v, %v", r, err)
+	}
+	cards, err := app.Board.Search(t.Context(), "from afar")
+	if err != nil || len(cards) != 1 {
+		t.Fatalf("the board has %+v, %v", cards, err)
+	}
+
+	p.do("DELETE", "/api/ssh/machines/"+string(target.Machine)+"/trust", "", http.StatusOK, nil)
+	_, err = relays.bdd(run, "op3", "list")
+	wantNoAccess(t, "revoked", err)
+	if err := p.launch(target.ID); !errors.Is(err, ErrBoardTrust) {
+		t.Fatal(err)
+	}
+	authorize()
+	if r, err := relays.bdd(run, "op4", "list"); err != nil || !strings.Contains(string(r.Stdout), "from afar") {
+		t.Fatalf("trusted again: %+v, %v", r, err)
+	}
+
+	// A command waits for maintenance to end rather than write during it.
+	resume, err := app.Pause(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := relays.bdd(run, "op5", "create", "held back", "--description", "d"); done <- err }()
+	select {
+	case err := <-done:
+		t.Fatalf("ran during maintenance: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	resume()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	// An abandoned run has no access, though the machine is trusted.
+	if _, err := app.Runs.OrphanRemote(t.Context(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = relays.bdd(run, "op6", "list")
+	wantNoAccess(t, "orphaned", err)
+
+	// A profile that closes ends the access with its connections.
+	next := reserve("card2")
+	if r, err := relays.bdd(next, "op7", "list"); err != nil || r.Exit != 0 {
+		t.Fatalf("%+v, %v", r, err)
+	}
+	app.Cancel()
+	var e *remote.Error
+	if _, err := relays.bdd(next, "op8", "list"); !errors.As(err, &e) || e.Code != remote.CodeClosing || e.Outcome != remote.NotApplied {
+		t.Fatalf("closing: %v", err)
+	}
+	if err := app.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := relays.bdd(next, "op9", "list"); !errors.Is(err, remote.ErrClosed) {
+		t.Fatalf("closed: %v", err)
+	}
+}
+
+// Removing a machine takes its agents' access with it, also when it is saved
+// again.
+func TestSSHRemovedMachineHasNoBoardAccess(t *testing.T) {
+	l := newSSHLab(t)
+	opts := testOptions(t)
+	opts.SSH = l.options()
+	app := testApplication(t, t.TempDir(), opts)
+	app.Start(t.Context())
+	p := newSSHPage(t, app.Handler, "", app)
+	v := p.until(p.add("~/work/app").ID, setupConfirm)
+	v = p.until(p.confirm(v, `"relay":true,"board":true`).ID, setupDone)
+	id := v.Target.Machine
+	if err := app.ssh.boardAccess(t.Context(), string(id)); err != nil {
+		t.Fatal(err)
+	}
+	p.do("DELETE", "/api/ssh/machines/"+string(id), "", http.StatusNoContent, nil)
+	if err := app.ssh.boardAccess(t.Context(), string(id)); !errors.Is(err, board.ErrMachineNotFound) {
+		t.Fatal(err)
+	}
+	v = p.until(p.add("~/work/app").ID, setupConfirm)
+	p.until(p.confirm(v, `"relay":true,"board":false`).ID, setupDone)
+	if err := app.ssh.boardAccess(t.Context(), string(id)); !errors.Is(err, ErrBoardTrust) {
+		t.Fatal(err)
+	}
+}

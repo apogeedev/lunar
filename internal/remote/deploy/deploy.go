@@ -178,6 +178,9 @@ type Deployer struct {
 	Version string
 	// Config is used for each connection, with the Identity of the target.
 	Config remote.Config
+	// Serve, if set, gives what answers the calls of a target's relay, in place
+	// of Config.Handler. It is how a call is known to come from that relay.
+	Serve func(Target) remote.Handler
 	// Timeout bounds Connect; zero means DefaultTimeout.
 	Timeout time.Duration
 	// Now is the clock, for tests; nil means time.Now.
@@ -482,6 +485,9 @@ func (d *Deployer) attach(ctx context.Context, t Target, argv []string, s *Sessi
 	}
 	cfg := d.Config
 	cfg.Identity = t.Identity
+	if d.Serve != nil {
+		cfg.Handler = d.Serve(t)
+	}
 	conn, err := remote.Dial(ctx, &attached{Stream: stream}, cfg)
 	if err != nil {
 		return attachFailure(ctx, stream, err)

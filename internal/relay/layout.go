@@ -97,11 +97,13 @@ var ErrPathTooLong = errors.New("relay socket path is longer than this system al
 //	    relay.log                             Log: the supervisor's output
 //	    journal.db                            Journal: events and command outcomes
 //	    runs/                                 Runs: the run store and its claims
+//	    bdd/<run>/                            Bdd: the bdd command of each run
 //	    relay.sock                            Socket, when short enough
+//	    bdd.sock                              BoardSocket: where that command asks
 //	    tmux/                                 TmuxDir: the tmux namespace's state
 //	      tmux.sock                           TmuxSocket, when short enough
 //
-// When either socket path would pass MaxSocketPath, both sockets move to
+// When a socket path would pass MaxSocketPath, all sockets move to
 // <tmp>/lunar-relay-<uid>/<key>/ (SocketDir), a private directory of the user.
 type Layout struct {
 	Identity remote.Identity
@@ -115,14 +117,16 @@ type Layout struct {
 	Log      string
 	Journal  string
 	Runs     string
+	Bdd      string
 	TmuxDir  string
 	Fallback bool
 	// SocketBase is the per-user directory holding SocketDir when sockets
 	// fall back to tmp; empty otherwise.
-	SocketBase string
-	SocketDir  string
-	Socket     string
-	TmuxSocket string
+	SocketBase  string
+	SocketDir   string
+	Socket      string
+	BoardSocket string // shorter than Socket
+	TmuxSocket  string
 }
 
 // StateRoot is the directory, under the home directory, that holds every
@@ -155,6 +159,7 @@ func NewLayout(id remote.Identity, home, tmp string, uid int) (Layout, error) {
 	l.Log = filepath.Join(l.Dir, "relay.log")
 	l.Journal = filepath.Join(l.Dir, "journal.db")
 	l.Runs = filepath.Join(l.Dir, "runs")
+	l.Bdd = filepath.Join(l.Dir, "bdd")
 	l.TmuxDir = filepath.Join(l.Dir, "tmux")
 	l.SocketDir = l.Dir
 	l.Socket = filepath.Join(l.Dir, "relay.sock")
@@ -169,5 +174,6 @@ func NewLayout(id remote.Identity, home, tmp string, uid int) (Layout, error) {
 			return Layout{}, fmt.Errorf("%w: %s", ErrPathTooLong, l.TmuxSocket)
 		}
 	}
+	l.BoardSocket = filepath.Join(l.SocketDir, "bdd.sock")
 	return l, nil
 }

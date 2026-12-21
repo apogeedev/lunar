@@ -77,6 +77,10 @@ type Options struct {
 	// Workspace is the root of Lunar's product tracker, empty where there is
 	// none.
 	Workspace string
+	// Environment, if set, prepares what the process of a reserved run needs
+	// besides its runtime, and returns env, its environment, with the additions.
+	// An error fails the launch.
+	Environment func(run runs.Run, env []string) ([]string, error)
 	// Adapters by runtime name.
 	Adapters map[string]Adapter
 	// AckTimeout is how long a sent input waits for its acknowledgment before
@@ -188,16 +192,31 @@ type Request struct {
 	Mode board.PermissionMode `json:"mode"`
 }
 
-// kickoff is the Lunar-authored context of a run.
+// kickoff is the Lunar-authored context of a local run.
 func kickoff(card board.CardDetail) string {
+	return introduce(card, "You were started from Lunar on card %s, in the %s column.",
+		"BDD_WORKSPACE already selects Lunar's tracker, which holds this card even if this directory has a tracker of its own.")
+}
+
+// RemoteKickoff is the Lunar-authored context of a run on an SSH machine, for
+// remote.LaunchArgs.System. It counts on the bdd command that a relay with
+// remote.CapabilityBoard gives its agents.
+func RemoteKickoff(card board.CardDetail) string {
+	return introduce(card, "You were started from Lunar on card %s, in the %s column. You work on a remote machine; Lunar and its tracker are on the user's computer.",
+		`Here bdd is Lunar's own command, which reaches that tracker through Lunar, even if this directory has a tracker of its own. If your shell finds another bdd, run "$LUNAR_BDD" instead.
+It works as usual, except that it sets the workspace and the actor itself and takes no file paths: pass text inline or with --stdin, add an attachment with "attachment add <card> - --filename <name>" and read one with "attachment show <id> --data". Paths it prints are on the user's computer, not here.
+If it says that nothing was done, as while Lunar is not connected, go on and try again later. If it says that it is unknown whether a command took effect, look before you repeat it.`)
+}
+
+func introduce(card board.CardDetail, start, tracker string) string {
 	policy := "Follow the user's request. If it is unclear whether they want the card refined or the work carried out, ask."
 	if card.Column == board.Draft {
 		policy = "The card is a draft: by default investigate and refine it. Implement it only when the user explicitly asks for implementation."
 	}
-	return fmt.Sprintf(`You were started from Lunar on card %[1]s, in the %[2]s column.
-Run "bdd prime" and "bdd show %[1]s" for its current title, description, acceptance criteria and notes. Read the card again after it is edited. BDD_WORKSPACE already selects Lunar's tracker, which holds this card even if this directory has a tracker of its own.
-%[3]s
-Starting this session did not claim, move or close the card.`, card.ID, card.ColumnName, policy)
+	return fmt.Sprintf(start, card.ID, card.ColumnName) + fmt.Sprintf(`
+Run "bdd prime" and "bdd show %s" for its current title, description, acceptance criteria and notes. Read the card again after it is edited. %s
+%s
+Starting this session did not claim, move or close the card.`, card.ID, tracker, policy)
 }
 
 // RunMark is the last line of a run's System text. A runtime's record that holds
@@ -362,6 +381,9 @@ func (c *Controller) command(ctx context.Context, adapter Adapter, s Start) func
 		command, err := adapter.Command(context.WithoutCancel(ctx), s)
 		if c.opts.Workspace != "" {
 			command.Env = append(command.Env, "BDD_WORKSPACE="+c.opts.Workspace)
+		}
+		if err == nil && c.opts.Environment != nil {
+			command.Env, err = c.opts.Environment(run, command.Env)
 		}
 		return command, err
 	}
