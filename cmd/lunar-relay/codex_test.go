@@ -48,7 +48,13 @@ func TestCodexConversationThroughRelay(t *testing.T) {
 	if err := os.Symlink(mustLookPath(t, "tmux"), filepath.Join(bin, "tmux")); err != nil {
 		t.Fatal(err)
 	}
-	m.env = []string{"LUNAR_RELAY_TEST_AGENTS=0", "LUNAR_TEST_CODEX_RELAY=1", "NO_COLOR=1",
+	claudeConfig := filepath.Join(m.home, "claude-config")
+	script = fmt.Sprintf("#!/bin/sh\nexec %s %s claude %s \"$@\"\n", shellWord(node), shellWord(fixture), shellWord(m.work))
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m.env = []string{"LUNAR_RELAY_TEST_AGENTS=0", "LUNAR_TEST_CODEX_RELAY=1", "LUNAR_TEST_CLAUDE_RELAY=1",
+		"CLAUDE_CONFIG_DIR=" + claudeConfig, "NO_COLOR=1",
 		"CODEX_HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin"}
 
 	ctx := t.Context()
@@ -219,6 +225,63 @@ func TestCodexConversationThroughRelay(t *testing.T) {
 		return strings.Contains(strings.Join(lines, "\n"), "Fixture Codex stopped before its first response.")
 	})
 	checkCodexLaunch(t, m, home, 2, "--dangerously-bypass-approvals-and-sandbox", "--model=fixture-failure")
+	child := second.fork(run, ended)
+	if child.Runtime != "codex" {
+		t.Fatal("Codex fork switched runtime")
+	}
+	checkCodexLaunch(t, m, home, 3, "fork", ended.RuntimeSession)
+
+	original := remote.ContinuationSource{Run: ended.Run, Operation: ended.Operation, Session: ended.RuntimeSession}
+	paths, err := filepath.Glob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-"+ended.RuntimeSession+".jsonl"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("original rollout: %v, %v", paths, err)
+	}
+	if err := os.Remove(paths[0]); err != nil {
+		t.Fatal(err)
+	}
+	_, err = second.call(remote.OpCheckContinuation, "", nil, remote.ContinuationArgs{
+		Source: original, Cwd: m.work, Runtime: "codex", Start: string(runs.StartNative)})
+	var refusal *remote.Error
+	if !errors.As(err, &refusal) || refusal.Code != remote.CodeNoSession {
+		t.Fatalf("deleted rollout: %v", err)
+	}
+	// Change agent uses the synchronized context after the provider's rollout is gone.
+	const standing = "You were started from Lunar."
+	const briefing = "Earlier: Codex started its reply."
+	spec := runs.Spec{CardID: run.CardID, Runtime: "claude", Mode: "auto", Model: "fixture-model", Effort: "high"}
+	wire := remote.LaunchArgs{Cwd: m.work, Runtime: spec.Runtime, Mode: spec.Mode, Model: spec.Model, Effort: spec.Effort,
+		Start: string(runs.StartHandoff), Source: &original, Standing: standing, System: standing + "\n\n" + briefing}
+	raw, err := json.Marshal(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoff, err := m.local.ReserveRemote(ctx, spec, run.Remote.RemoteTarget, "change-agent", &runs.Kickstart{
+		Opening: &runs.Opening{Mode: runs.StartHandoff, SourceID: run.ID}, Input: runs.Input{Wire: string(raw)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.launch(handoff, wire); err != nil {
+		t.Fatal(err)
+	}
+	trust = second.waitRun(handoff.ID, "Claude trust after handoff", func(st remote.RunStatus) bool { return st.Prompts.Trust.ID != "" })
+	ref = handoff.Remote.Ref(handoff.ID)
+	decide(second, remote.OpTrust, "handoff-trust", remote.TrustArgs{Request: trust.Prompts.Trust.ID, Decision: remote.DecisionTrust})
+	ready := second.waitRun(handoff.ID, "empty handoff composer", func(st remote.RunStatus) bool { return st.AcceptsInput })
+	if ready.Kickoff != "" || ready.LastSeq != 0 {
+		t.Fatalf("handoff wrote before the user: %+v", ready)
+	}
+	argv, err := os.ReadFile(filepath.Join(m.work, ready.RuntimeSession+".launch"))
+	if err != nil || !strings.Contains(string(argv), briefing) {
+		t.Fatalf("handoff context did not reach Claude: %s, %v", argv, err)
+	}
+	decide(second, remote.OpInput, "handoff-first-message", remote.InputArgs{Text: "scen:question"})
+	second.waitRun(handoff.ID, "Claude's first question", func(st remote.RunStatus) bool {
+		return st.Prompts.Request != "" && st.Input != nil && st.Input.State == string(runs.Delivered)
+	})
+	if _, err := second.stop(handoff, remote.BoundStopOperation(handoff.Remote.Operation)); err != nil {
+		t.Fatal(err)
+	}
+	second.waitRun(handoff.ID, "sealed handoff", isEnded)
 }
 
 func shellWord(s string) string {

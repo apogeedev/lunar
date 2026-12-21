@@ -62,6 +62,7 @@ function entry(card, run, info, act, readOnly) {
       el("strong", {}, runtimeName(run.runtime)),
       el("span", {}, [run.model, run.effort].filter(Boolean).join(" · ")),
       ...from,
+      ...(run.remote ? [el("span", { title: run.remote.cwd }, run.remote.label || run.remote.cwd)] : []),
       el("span", { class: "when" }, when),
       state),
     summary(run),
@@ -133,9 +134,10 @@ export function cardConversations(card, first, open, { resumed = () => {}, chang
       for (const [id, run] of runs) {
         if (live() || run.state !== "ended" || options.has(id)) continue;
         try {
-          options.set(id, await loadResume(card, id));
+          options.set(id, await loadResume(card, id, Boolean(run.remote)));
         } catch (error) {
-          console.warn(error); // Change agent stays; Resume reports its own failure
+          console.warn(error);
+          if (run.remote) options.set(id, { remoteBlocked: error.code ?? "remote_unreachable" });
           options.set(id, { native: false, nativeReason: "no_session" });
         }
         redraw(id);
@@ -160,12 +162,13 @@ export function cardConversations(card, first, open, { resumed = () => {}, chang
       const key = keys.get(run.id) ?? crypto.randomUUID();
       keys.set(run.id, key);
       try {
-        const made = await resumeRun(card, run.id, { key, mode: "native" });
+        const target = run.remote ? { targetId: run.remote.target, permission: options.get(run.id)?.permission } : {};
+        const made = await resumeRun(card, run.id, { key, mode: "native", ...target });
         keys.delete(run.id);
         resumed(made);
       } catch (failure) {
         console.error(failure);
-        if (failure.code !== "timeout" && failure.status < 500) keys.delete(run.id);
+        if (failure.run?.state === "ended" || (failure.code !== "timeout" && failure.status < 500)) keys.delete(run.id);
         if (failure.code === "card_busy" && failure.run) {
           say(run.id, RESUME_ERRORS.card_busy);
           const go = button("Jump to live conversation", { class: "jump" }, () => jump(failure.run));
@@ -174,7 +177,12 @@ export function cardConversations(card, first, open, { resumed = () => {}, chang
         } else {
           say(run.id, RESUME_ERRORS[failure.code] ?? RESUME_ERRORS.launch_failed);
           // The session could not be forked: only a change of agent can go on.
-          if (failure.code === "native_unavailable") options.set(run.id, { native: false, nativeReason: "no_session" });
+          if (["native_unavailable", "no_session", "no_fork", "pending_context"].includes(failure.code)) {
+            options.set(run.id, { native: false, nativeReason: failure.code === "native_unavailable" ? "no_session" : failure.code });
+          } else if (run.remote && failure.code === "mode_changed") {
+            options.delete(run.id);
+            ask();
+          }
         }
         redraw(run.id);
       } finally {

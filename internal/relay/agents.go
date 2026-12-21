@@ -439,6 +439,50 @@ func (a *agents) statuses(ctx context.Context) ([]remote.RunStatus, error) {
 	return out, nil
 }
 
+// continuationSource resolves the exact original launch in this relay's namespace.
+func (a *agents) continuationSource(ctx context.Context, args remote.ContinuationArgs) (runs.Run, error) {
+	ref := args.Source
+	if ref.Run.Generation != 1 || remote.ValidID(ref.Run.Run) != nil || remote.ValidID(ref.Operation) != nil ||
+		args.Start != string(runs.StartNative) && args.Start != string(runs.StartHandoff) {
+		return runs.Run{}, failure(remote.CodeInvalidArgs, remote.NotApplied, runs.ErrInvalid)
+	}
+	source, err := a.boundRun(ctx, ref.Run.Run, ref.Operation)
+	if errors.Is(err, runs.ErrNotFound) || err == nil && (source.Live() || source.Cwd != args.Cwd ||
+		ref.Session != "" && source.RuntimeSession != ref.Session ||
+		args.Start == string(runs.StartNative) && (ref.Session == "" || source.Runtime != args.Runtime)) {
+		return runs.Run{}, failure(remote.CodeNoSession, remote.NotApplied, launch.ErrNativeUnavailable)
+	}
+	if err != nil {
+		return runs.Run{}, err
+	}
+	if args.Start == string(runs.StartNative) {
+		reason, err := a.control.ProbeNative(ctx, source)
+		if err != nil {
+			return runs.Run{}, err
+		}
+		if reason != "" {
+			return runs.Run{}, failure(reason, remote.NotApplied, launch.ErrNativeUnavailable)
+		}
+	}
+	return source, nil
+}
+
+func (a *agents) checkContinuation(ctx context.Context, call remote.Call) (remote.Reply, error) {
+	if err := a.ready(); err != nil {
+		return remote.Reply{}, failure(remote.CodeFailed, remote.NotApplied, err)
+	}
+	var args remote.ContinuationArgs
+	if err := json.Unmarshal(call.Args, &args); err != nil {
+		return remote.Reply{}, failure(remote.CodeInvalidArgs, remote.NotApplied, err)
+	}
+	_, err := a.continuationSource(ctx, args)
+	var refusal *remote.Error
+	if err != nil && !errors.As(err, &refusal) {
+		err = failure(remote.CodeFailed, remote.NotApplied, err)
+	}
+	return remote.Reply{}, err
+}
+
 // launch serves run.launch.
 func (a *agents) launch(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	refuse := func(format string, args ...any) (remote.Reply, error) {
@@ -451,7 +495,16 @@ func (a *agents) launch(ctx context.Context, call remote.Call) (remote.Reply, er
 	if err := json.Unmarshal(call.Args, &args); err != nil {
 		return refuse("launch arguments: %w", err)
 	}
-	if args.Start != "" && args.Start != string(runs.StartFresh) {
+	switch runs.StartMode(args.Start) {
+	case "", runs.StartFresh:
+		if args.Source != nil || args.Standing != "" {
+			return refuse("a fresh run cannot have a continuation source")
+		}
+	case runs.StartNative, runs.StartHandoff:
+		if args.Source == nil || args.Prompt != "" {
+			return refuse("a continuation needs a source and an empty composer")
+		}
+	default:
 		return refuse("this relay cannot start a session as %q", clip(args.Start))
 	}
 	if o := strings.TrimSpace(string(args.Options)); o != "" && o != "null" && o != "{}" {
@@ -487,9 +540,22 @@ func (a *agents) launch(ctx context.Context, call remote.Call) (remote.Reply, er
 				a.mu.Unlock()
 			}()
 		}
-		_, err := a.control.LaunchPrepared(ctx, launch.Prepared{RunID: call.Run.Run, Key: call.Operation, Dir: args.Cwd,
+		p := launch.Prepared{RunID: call.Run.Run, Key: call.Operation, Dir: args.Cwd,
 			Runtime: args.Runtime, Model: args.Model, Effort: args.Effort, Mode: board.PermissionMode(args.Mode),
-			System: args.System, Prompt: args.Prompt})
+			System: args.System, Prompt: args.Prompt}
+		if args.Source != nil {
+			source, err := a.continuationSource(ctx, remote.ContinuationArgs{
+				Source: *args.Source, Cwd: args.Cwd, Runtime: args.Runtime, Start: args.Start})
+			if err != nil {
+				return err
+			}
+			if runs.StartMode(args.Start) == runs.StartNative && (p.Model != source.Model || p.Effort != source.Effort) {
+				return runs.ErrInvalid
+			}
+			_, err = a.control.PreparedContinuation(ctx, p, runs.StartMode(args.Start), source, args.Standing)
+			return err
+		}
+		_, err := a.control.LaunchPrepared(ctx, p)
 		return err
 	})
 }
@@ -693,11 +759,23 @@ func (a *agents) finish(ctx context.Context, call remote.Call, run runs.Run, sen
 	return j.Finish(ctx, call.Operation, reply, nil)
 }
 
+func (a *agents) boundRun(ctx context.Context, id, operation string) (runs.Run, error) {
+	run, err := a.runs.Run(ctx, id)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	key, err := a.runs.RequestKey(ctx, id)
+	if err == nil && key != operation {
+		err = runs.ErrNotFound
+	}
+	return run, err
+}
+
 // launched tells what became of a launch from the run store: a run reserved
 // under its operation, or none, which means that nothing was started.
 func (a *agents) launched(ctx context.Context, call remote.Call, cause error) (run runs.Run, refused *remote.Error, settled bool, err error) {
 	id := call.Run.Run
-	run, err = a.runs.ByKey(ctx, id, call.Operation)
+	run, err = a.boundRun(ctx, id, call.Operation)
 	if errors.Is(err, runs.ErrNotFound) {
 		if _, err := a.runs.Run(ctx, id); err == nil {
 			return run, failure(remote.CodeRunExists, remote.Failed, errors.New("another operation launched this run")), true, nil
@@ -706,6 +784,10 @@ func (a *agents) launched(ctx context.Context, call remote.Call, cause error) (r
 		}
 		if cause == nil {
 			cause = errors.New("the relay stopped before the launch began")
+		}
+		var refusal *remote.Error
+		if errors.As(cause, &refusal) {
+			return run, refusal, true, nil
 		}
 		return run, failure(launchCode(cause), remote.NotApplied, cause), true, nil
 	}
@@ -735,11 +817,7 @@ func (a *agents) launched(ctx context.Context, call remote.Call, cause error) (r
 // ended ends the run of a stop, if it has not ended, and no other.
 func (a *agents) ended(ctx context.Context, call remote.Call) (run runs.Run, refused *remote.Error, settled bool, err error) {
 	if operation, bound := remote.StopLaunch(call.Operation); bound {
-		// ByKey uses the remote run ID as the relay's private card ID.
-		run, err = a.runs.ByKey(ctx, call.Run.Run, operation)
-		if err == nil && run.ID != call.Run.Run {
-			err = runs.ErrNotFound
-		}
+		run, err = a.boundRun(ctx, call.Run.Run, operation)
 		if err != nil && !errors.Is(err, runs.ErrNotFound) {
 			return run, nil, false, err
 		}

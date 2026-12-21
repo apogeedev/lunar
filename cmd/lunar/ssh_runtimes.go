@@ -290,6 +290,10 @@ func (s *sshAccess) RuntimesChanged(id board.MachineID) {
 // ErrRuntimeChoice. As for local runs, a model is refused only if the runtime's
 // list was read and lacks it. An empty model is the runtime's default.
 func (s *sshAccess) CheckRuntime(ctx context.Context, id board.MachineID, lease *connmgr.Lease, runtime, model, effort string) error {
+	return s.checkRuntime(ctx, id, lease, runtime, model, effort, false)
+}
+
+func (s *sshAccess) checkRuntime(ctx context.Context, id board.MachineID, lease *connmgr.Lease, runtime, model, effort string, requireCatalog bool) error {
 	caller, err := callerOf(lease.Link())
 	if err != nil {
 		return err
@@ -311,6 +315,16 @@ func (s *sshAccess) CheckRuntime(ctx context.Context, id board.MachineID, lease 
 	r := now.Runtimes[i]
 	if r.State != remote.StateReady {
 		return &sshNotReady{ErrRuntimeNotReady, r.ID, r.State, r.Reason}
+	}
+	if requireCatalog {
+		if r.Models.State == remote.ModelsReady {
+			for _, item := range r.Models.Items {
+				if item.ID == model && (effort == "" || slices.Contains(item.Efforts, effort)) {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("%w: the machine must list the selected model and effort", ErrRuntimeChoice)
 	}
 	return offers(r.Models, model, effort)
 }

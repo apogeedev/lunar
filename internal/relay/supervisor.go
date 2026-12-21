@@ -370,7 +370,7 @@ func (s *Supervisor) handle(c *net.UnixConn, generation int, localAttach bool) {
 	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover, remote.CapabilityReadiness, remote.CapabilitySetup}
 	capabilities = append(capabilities, remote.CapabilitySignIn)
 	if s.agents != nil {
-		capabilities = append(capabilities, remote.CapabilityRuns, remote.CapabilityBoard, remote.CapabilityInput, remote.CapabilityInteraction)
+		capabilities = append(capabilities, remote.CapabilityRuns, remote.CapabilityContinuation, remote.CapabilityBoard, remote.CapabilityInput, remote.CapabilityInteraction)
 		if runtime.GOOS == "linux" {
 			capabilities = append(capabilities, remote.CapabilityFileRead)
 		}
@@ -468,6 +468,10 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 		return remote.Reply{}, errHandingOver
 	}
 	switch call.Op {
+	case remote.OpCheckContinuation:
+		if s.agents != nil {
+			return s.agents.checkContinuation(ctx, call)
+		}
 	case remote.OpHandover:
 		return s.grantHandover(ctx, false)
 	case remote.OpQuiesceUninstall:

@@ -194,8 +194,8 @@ export function modelGroups(row) {
 // Makes a valid selection from what was wanted and what the runtimes offer now.
 // Only an installed, supported and signed-in runtime can be chosen. `effort` is
 // empty for a model without an effort choice.
-export function select(rows, wanted) {
-  return selectAgent(rows.map(launchRuntime), rows, wanted);
+export function select(rows, wanted, describe = launchRuntime) {
+  return selectAgent(rows.map(describe), rows, wanted);
 }
 
 const ACTION_TEXT = {

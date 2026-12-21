@@ -40,6 +40,10 @@ const remoteSchema = `CREATE TABLE IF NOT EXISTS remote_runs(
 	synced_seq INTEGER NOT NULL DEFAULT 0,
 	remote_identity TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS remote_opening_launch(
+	run_id TEXT PRIMARY KEY REFERENCES runs(id),
+	wire TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS remote_trust(
 	run_id TEXT PRIMARY KEY REFERENCES remote_runs(run_id),
 	trust TEXT NOT NULL
@@ -224,11 +228,22 @@ func recordRemote(ctx context.Context, tx *sql.Tx, runID string, where RemoteTar
 // ReserveRemote holds the card for a run at a remote target before its launch
 // is sent, as Start does for a local run, and spawns nothing. spec.Cwd must be
 // empty: the directory is where.Cwd, on the remote machine. A kickoff is stored
-// with the reservation; a continuation of another run is not supported.
+// with the reservation, or an opening and its relay launch arguments.
 //
 // A retry with the same non-empty requestKey returns the first attempt's run,
 // whatever became of it. A card with a live run, local or remote, returns that
 // run with ErrCardBusy. The caller launches a run returned Reserved under its
+// RemoteLaunchWire reads the original launch payload, including for empty-composer continuations.
+func (m *Manager) RemoteLaunchWire(ctx context.Context, runID string) (string, error) {
+	var wire string
+	err := m.store.db.QueryRowContext(ctx, `SELECT wire FROM remote_opening_launch WHERE run_id = ?
+		UNION ALL SELECT wire FROM inputs WHERE run_id = ? AND slot = ?`, runID, runID, Kickoff).Scan(&wire)
+	if err == sql.ErrNoRows {
+		err = ErrNotFound
+	}
+	return wire, err
+}
+
 // LaunchIdentity, and repeats that same launch, never a new one, until the relay
 // answers for its operation.
 func (m *Manager) ReserveRemote(ctx context.Context, spec Spec, where RemoteTarget, requestKey string, kickoff *Kickstart) (Run, error) {
@@ -238,8 +253,13 @@ func (m *Manager) ReserveRemote(ctx context.Context, spec Spec, where RemoteTarg
 	if err := where.validate(); err != nil {
 		return Run{}, err
 	}
+	var from *Continuation
 	if kickoff != nil && kickoff.Opening != nil {
-		return Run{}, fmt.Errorf("a remote run cannot continue another: %w", ErrInvalid)
+		opening := kickoff.Opening
+		if !json.Valid([]byte(kickoff.Input.Wire)) {
+			return Run{}, fmt.Errorf("a remote continuation needs relay launch arguments: %w", ErrInvalid)
+		}
+		from = &Continuation{ParentID: opening.SourceID, Kind: ResumeKind(opening.Mode)}
 	}
 	ctx = context.WithoutCancel(ctx)
 	var run Run
@@ -249,7 +269,7 @@ func (m *Manager) ReserveRemote(ctx context.Context, spec Spec, where RemoteTarg
 			return err
 		}
 		var err error
-		run, _, err = m.store.reserveAt(ctx, spec, &where, requestKey, "", kickoff, nil)
+		run, _, err = m.store.reserveAt(ctx, spec, &where, requestKey, "", kickoff, from)
 		return err
 	})
 	return run, err

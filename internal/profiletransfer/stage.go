@@ -402,7 +402,7 @@ func scrubRemoteRuns(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, `PRAGMA secure_delete = ON`); err != nil {
 		return err
 	}
-	for _, table := range []string{"remote_stops", "remote_trust", "remote_prompts", "remote_decisions", "remote_inputs", "remote_notes"} {
+	for _, table := range []string{"remote_stops", "remote_opening_launch", "remote_trust", "remote_prompts", "remote_decisions", "remote_inputs", "remote_notes"} {
 		if _, err := db.ExecContext(ctx, `DELETE FROM `+table); err != nil {
 			return err
 		}

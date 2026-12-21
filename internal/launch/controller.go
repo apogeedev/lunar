@@ -343,6 +343,52 @@ type Prepared struct {
 	System, Prompt string
 }
 
+// PreparedContinuation starts an empty composer on a relay after the relay has
+// verified the source in its own store.
+func (c *Controller) PreparedContinuation(ctx context.Context, p Prepared, mode runs.StartMode, source runs.Run, standing string) (runs.Run, error) {
+	adapter := c.opts.Adapters[p.Runtime]
+	if adapter == nil {
+		return runs.Run{}, ErrUnsupported
+	}
+	system, err := clean(p.System)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	standing, err = clean(standing)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	mark := "\n" + RunMark(p.RunID)
+	opening := runs.Opening{Mode: mode, SourceID: source.ID, SourceSession: source.RuntimeSession, System: system + mark}
+	start := Start{Mode: mode, System: opening.System, Standing: standing + mark}
+	if mode == runs.StartNative {
+		start.Source = &source
+	}
+	spec := runs.Spec{CardID: source.CardID, Cwd: p.Dir, Runtime: p.Runtime, Model: p.Model, Effort: p.Effort, Mode: string(p.Mode)}
+	return c.runs.StartWithKickoff(ctx, spec, p.Key, runs.Kickstart{RunID: p.RunID, Opening: &opening},
+		c.command(ctx, adapter, start))
+}
+
+// ProbeNative checks the adapter and its recorded transcript boundary in this store.
+func (c *Controller) ProbeNative(ctx context.Context, source runs.Run) (string, error) {
+	adapter := c.opts.Adapters[source.Runtime]
+	if _, ok := adapter.(Forker); !ok {
+		return remote.CodeNoFork, nil
+	}
+	err := c.forkable(ctx, adapter, source)
+	if errors.Is(err, ErrNativeUnavailable) {
+		opening, err := c.runs.Opening(ctx, source.ID)
+		if err != nil {
+			return "", err
+		}
+		if opening != nil && opening.ContextPending {
+			return remote.CodePendingContext, nil
+		}
+		return remote.CodeNoSession, nil
+	}
+	return "", err
+}
+
 // LaunchPrepared starts a run from p. Like Launch, it returns the run along with
 // an error when one was reserved. The run stands in for a card of its own.
 func (c *Controller) LaunchPrepared(ctx context.Context, p Prepared) (runs.Run, error) {
@@ -416,6 +462,7 @@ type Continuation struct {
 	Key      string
 	CardID   string
 	SourceID string
+	TargetID board.TargetID
 	// Mode is runs.StartNative or runs.StartHandoff.
 	Mode runs.StartMode
 	// Runtime, Model and Effort are the destination of a handoff. A native
@@ -439,7 +486,7 @@ func (c *Controller) Continue(ctx context.Context, req Continuation) (runs.Run, 
 		return runs.Run{}, fmt.Errorf("continuation needs a request key and a mode: %w", runs.ErrInvalid)
 	}
 	if run, err := c.runs.ByKey(ctx, req.CardID, req.Key); err == nil {
-		return run, c.sameContinuation(ctx, run, req)
+		return c.confirmContinuation(ctx, run, req)
 	} else if !errors.Is(err, runs.ErrNotFound) {
 		return runs.Run{}, err
 	}
@@ -450,15 +497,24 @@ func (c *Controller) Continue(ctx context.Context, req Continuation) (runs.Run, 
 	if source.CardID != req.CardID {
 		return runs.Run{}, runs.ErrNotFound
 	}
+	if req.TargetID != "" && (source.Remote == nil || string(req.TargetID) != source.Remote.Target) {
+		return runs.Run{}, ErrContinuationTarget
+	}
 	if source.Live() {
 		return source, runs.ErrCardBusy
 	}
 	// Whoever holds the card is named before anything is built; the reservation
 	// below stays the judge of a race.
 	if holder, err := c.runs.Latest(ctx, req.CardID); err == nil && holder.Live() {
+		if first, err := c.runs.ByKey(ctx, req.CardID, req.Key); err == nil {
+			return c.confirmContinuation(ctx, first, req)
+		}
 		return holder, runs.ErrCardBusy
 	} else if err != nil && !errors.Is(err, runs.ErrNotFound) {
 		return runs.Run{}, err
+	}
+	if source.Remote != nil {
+		return c.continueRemote(ctx, req, source)
 	}
 	runtime, model, effort := req.Runtime, req.Model, req.Effort
 	if req.Mode == runs.StartNative {
@@ -583,7 +639,11 @@ func (c *Controller) sameContinuation(ctx context.Context, run runs.Run, req Con
 	if err != nil {
 		return err
 	}
+	if req.TargetID != "" && (run.Remote == nil || run.Remote.Target != string(req.TargetID)) {
+		return ErrContinuationTarget
+	}
 	if opening == nil || opening.Mode != req.Mode || opening.SourceID != req.SourceID ||
+		run.Remote != nil && req.Permission != "" && string(req.Permission) != run.Mode ||
 		req.Mode == runs.StartHandoff && (run.Runtime != req.Runtime || run.Model != req.Model || run.Effort != req.Effort ||
 			req.Context != "" && opening.ContextDigest != contextDigest(req.Context)) {
 		return fmt.Errorf("request key reused with other selections: %w", runs.ErrConflict)
@@ -1350,15 +1410,14 @@ func (c *Controller) Send(ctx context.Context, runID string, in Input) error {
 			if err != nil {
 				return err
 			}
-			adapter := c.opts.Adapters[run.Runtime]
-			wire := text
-			if adapter != nil {
-				if wire, _, err = c.wire(ctx, adapter, runID, text); err != nil {
+			if adapter := c.opts.Adapters[run.Runtime]; adapter != nil && (run.Remote == nil || run.Lineage == nil) {
+				wire, _, err := c.wire(ctx, adapter, runID, text)
+				if err != nil {
 					return err
 				}
-			}
-			if err := check(adapter, wire); err != nil {
-				return err
+				if err := check(adapter, wire); err != nil {
+					return err
+				}
 			}
 		}
 		return c.runs.PutQueued(ctx, runID, in.ID, in.Replaces, text)

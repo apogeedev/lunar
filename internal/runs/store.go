@@ -366,8 +366,11 @@ func (s *store) reserveAt(ctx context.Context, spec Spec, where *RemoteTarget, k
 	var lineage *Lineage
 	var parent, kind, sourceSeq any // NULL for a fresh run
 	if from != nil {
-		if lineage, err = lineageOf(ctx, tx, spec, *from); err != nil {
+		if lineage, err = lineageOf(ctx, tx, spec, where, *from); err != nil {
 			return Run{}, false, err
+		}
+		if kickoff != nil && kickoff.SourceSeq != nil && lineage.SourceSeq != *kickoff.SourceSeq {
+			return Run{}, false, fmt.Errorf("the source conversation changed while the context was built: %w", ErrConflict)
 		}
 		parent, kind, sourceSeq = lineage.ParentID, lineage.Kind, lineage.SourceSeq
 	}
@@ -397,6 +400,11 @@ func (s *store) reserveAt(ctx context.Context, spec Spec, where *RemoteTarget, k
 		}
 	}
 	if kickoff != nil {
+		if where != nil && kickoff.Opening != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO remote_opening_launch (run_id, wire) VALUES (?, ?)`, run.ID, kickoff.Input.Wire); err != nil {
+				return Run{}, false, err
+			}
+		}
 		if err := kickoff.record(ctx, tx, run.ID); err != nil {
 			return Run{}, false, err
 		}

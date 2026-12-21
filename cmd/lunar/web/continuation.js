@@ -2,12 +2,12 @@
 // source card, folder and run in view, offers the other ready runtimes with their
 // own last model and effort, and has no prompt: the user's first words are written
 // in the conversation it opens.
-import { loadBriefing, resumeRun } from "./adapter.js";
+import { loadBriefing, loadContinuationCatalog, resumeRun } from "./adapter.js";
 import { button, el, icon } from "./dom.js";
 import { modelMemory, savedModels } from "./launcher.js";
 import { keepShown } from "./launch-model.js";
 import { createMenu } from "./menu.js";
-import { canPlay, describeBriefing, RESUME_ERRORS, sameChoice, targets } from "./resume-model.js";
+import { canPlay, describeBriefing, remoteRows, RESUME_ERRORS, sameChoice, targets } from "./resume-model.js";
 import { runTimes } from "./transcript.js";
 
 const CHECK_MS = 30000;
@@ -23,6 +23,10 @@ const NAMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
 // that holds the card, and `onDismissed` follows a close without either.
 export function openContinuation({ card, source, runtimes, permission, openDialog, onStarted, onLive, onDismissed }) {
   let rows = null;
+  let catalogError = "";
+  let catalogPermission = permission;
+  const onSSH = Boolean(source.remote);
+  const folder = source.remote ? [source.remote.label, source.remote.cwd].filter(Boolean).join(" · ") : source.cwd;
   let remembered = null;
   let wanted = { runtime: "", models: {} };
   let selectionEdited = false;
@@ -38,6 +42,7 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
   const runtime = createMenu({ id: "launch-runtime", label: "Runtime", above: true, onChoose: (value) => choose({ runtime: value }) }, { class: "launch-pill" });
   const model = createMenu({ id: "launch-model", label: "Model", above: true, onChoose: (value) => chooseModel({ model: value }) }, { class: "launch-pill" });
   const effort = createMenu({ id: "launch-effort", label: "Effort", above: true, onChoose: (value) => chooseModel({ effort: value }) }, { class: "launch-pill" });
+  const mode = el("p", { class: "launch-hint", hidden: "" });
   const hint = el("p", { class: "launch-hint", role: "status" });
   const error = el("p", { class: "notice", role: "alert" });
   const retry = button("Retry", { class: "launch-retry", hidden: "" }, () => load(true));
@@ -65,13 +70,13 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
       el("div", { class: "continue-source" },
         el("span", { class: "eyebrow" }, "Continuing from"),
         el("p", {}, el("strong", {}, NAMES[source.runtime] ?? source.runtime), from ? ` · ${from}` : "", ` · ${runTimes(source.createdAt, source.endedAt)}`),
-        el("p", { class: "mono continue-folder", title: source.cwd }, source.cwd)),
+        el("p", { class: "mono continue-folder", title: folder }, folder)),
       el("div", { class: "launch-composer continue-target" },
         el("div", { class: "launch-controls" },
           ...[runtime, model, effort].flatMap((menu) => [menu.trigger, menu.list]),
           el("div", { class: "launch-submit" }, el("span", { class: "launch-key mono" }, "↵ play"), play))),
       history,
-      el("div", { class: "launch-status" }, hint, retry, error, jump)),
+      el("div", { class: "launch-status" }, mode, hint, retry, error, jump)),
   );
 
   const showChoice = ({ trigger }, label, value, text, ...content) => {
@@ -87,11 +92,16 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
     let text = "";
     if (rows) {
       chosen = targets(rows, source, wanted);
-      if (!chosen.runtime) text = `No other runtime is ready. Open Settings to install, update or log in to one besides ${NAMES[source.runtime] ?? source.runtime}.`;
+      if (!chosen.runtime) text = catalogError || (onSSH
+        ? "No other runtime is ready on the original SSH machine."
+        : `No other runtime is ready. Open Settings to install, update or log in to one besides ${NAMES[source.runtime] ?? source.runtime}.`);
       else if (!chosen.model) text = "Couldn’t list this runtime’s models.";
-    } else if (!rows) {
+    } else {
+      if (onSSH) chosen = null;
       text = "Checking runtimes…";
     }
+    mode.hidden = !onSSH || !rows || !catalogPermission || Boolean(catalogError);
+    mode.textContent = catalogPermission === "yolo" ? "Permission mode is YOLO." : "Permission mode is Auto.";
     const current = chosen?.runtimes.find((r) => r.id === chosen.runtime);
     const label = current?.name ?? (rows ? "None ready" : "Checking…");
     showChoice(runtime, "Runtime", current?.id ?? "", label, ...(current ? [el("span", { class: "launch-dot" })] : []), name(label));
@@ -166,12 +176,21 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
   async function loadRows(refresh) {
     const read = ++reads;
     try {
-      const next = (await runtimes.load({ refresh })).runtimes;
-      if (read === reads) show(next);
+      const catalog = onSSH
+        ? await loadContinuationCatalog(card.id, source.id)
+        : await runtimes.load({ refresh });
+      if (read !== reads) return !onSSH;
+      catalogError = "";
+      if (onSSH) catalogPermission = catalog.permission;
+      show(onSSH ? remoteRows(catalog, NAMES) : catalog.runtimes);
       return true;
     } catch (failure) {
       console.error(failure);
-      rows ??= [];
+      if (!onSSH) rows ??= [];
+      else if (read === reads) {
+        rows = [];
+        catalogError = RESUME_ERRORS[failure.code] ?? RESUME_ERRORS.remote_unreachable;
+      }
       return false;
     }
   }
@@ -188,6 +207,12 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
 
   async function load(refresh = false) {
     if (refresh) rows = null;
+    if (onSSH) {
+      paint();
+      await loadRows(refresh);
+      paint();
+      return;
+    }
     // A warm runtime source paints a default or remembered selection at once;
     // the settings and runtime reads below reconcile with it.
     remembered ??= savedModels();
@@ -232,11 +257,13 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
     paint();
     // The runtimes may have changed since the picker opened: what is played is
     // what is offered now.
+    const shownPermission = catalogPermission;
     let timer;
     const late = new Promise((resolve) => { timer = setTimeout(resolve, CHECK_MS, false); });
-    const checked = await Promise.race([loadRows(true), late]);
+    const checked = onSSH ? await loadRows(true) : await Promise.race([loadRows(true), late]);
     clearTimeout(timer);
-    if (!checked) return stay("Couldn’t check your runtimes. Try again.");
+    if (!checked) return stay(catalogError || "Couldn’t check your runtimes. Try again.");
+    if (shownPermission !== catalogPermission) return stay(RESUME_ERRORS.mode_changed);
     chosen = targets(rows, source, wanted);
     if (!sameChoice(chosen, request)) {
       briefed = "";
@@ -251,7 +278,7 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
       keyed = request;
     }
     try {
-      const run = await resumeRun(card.id, source.id, { key, mode: "handoff", ...request, permission });
+      const run = await resumeRun(card.id, source.id, { key, mode: "handoff", ...request, permission: catalogPermission, ...(onSSH ? { targetId: source.remote.target } : {}) });
       next = () => onStarted(run);
       dialog.close();
     } catch (failure) {
@@ -261,7 +288,7 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
         jump.hidden = false;
       }
       // Another launch or resume holds the card; this attempt reserved nothing.
-      if (failure.code !== "timeout" && failure.status < 500) key = null;
+      if (failure.run?.state === "ended" || (failure.code !== "timeout" && failure.status < 500)) key = null;
       stay(RESUME_ERRORS[failure.code] ?? RESUME_ERRORS.launch_failed);
     }
   });

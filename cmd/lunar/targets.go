@@ -81,12 +81,12 @@ func fromCodex(models []codexrpc.Model) []efforts {
 
 // validateRemoteRuntime checks the remote catalog and classifies failures for
 // the supervisor, which retries transport failures before dispatching a launch.
-func validateRemoteRuntime(ssh *sshAccess, fixture bool) func(context.Context, board.MachineID, *connmgr.Lease, string, string, string) error {
+func validateRemoteRuntime(ssh *sshAccess, fixture, requireCatalog bool) func(context.Context, board.MachineID, *connmgr.Lease, string, string, string) error {
 	return func(ctx context.Context, machine board.MachineID, lease *connmgr.Lease, runtime, model, effort string) error {
 		if fixture && runtime == "fixture" {
 			return nil
 		}
-		err := ssh.CheckRuntime(ctx, machine, lease, runtime, model, effort)
+		err := ssh.checkRuntime(ctx, machine, lease, runtime, model, effort, requireCatalog)
 		if err == nil {
 			return nil
 		}

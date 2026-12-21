@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/remote/consent"
 	"github.com/apogeedev/lunar/internal/remote/deploy"
 )
@@ -21,8 +22,12 @@ func (s *sshAccess) guardReservation(ctx context.Context, where board.RemoteLaun
 		return nil, err
 	}
 	current, err := s.PrepareLaunch(ctx, where.Target)
-	if err == nil && (current.Identity != where.Identity || current.BoardTrust != where.BoardTrust || current.Machine != where.Machine) {
+	if err == nil && (current.Identity != where.Identity || current.BoardTrust != where.BoardTrust || current.Machine != where.Machine ||
+		current.Installation != where.Installation || current.Dir != where.Dir || current.Target != where.Target) {
 		err = ErrIdentityChanged
+	}
+	if err == nil && current.PermissionMode != where.PermissionMode {
+		err = launch.ErrModeChanged
 	}
 	if err != nil {
 		unlock()

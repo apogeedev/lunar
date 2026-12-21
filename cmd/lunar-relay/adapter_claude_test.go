@@ -204,6 +204,7 @@ func TestClaudeRelayConversation(t *testing.T) {
 		events, err := m.local.Events(t.Context(), run.ID, runs.Page{Limit: 100})
 		return err == nil && uint64(len(events)) == ended.LastSeq
 	})
+	c.fork(run, ended)
 	c.cut()
 	archive, err := runs.Open(t.Context(), archiveRoot, runs.Options{})
 	if err != nil {
@@ -243,7 +244,7 @@ func TestClaudeRelayConversation(t *testing.T) {
 		t.Fatalf("failed run state survived cleanup: %v", err)
 	}
 	launches, err := filepath.Glob(filepath.Join(m.home, "*.launch"))
-	if err != nil || len(launches) != 2 {
+	if err != nil || len(launches) != 3 {
 		t.Fatalf("fixture launches: %v, %v", launches, err)
 	}
 	for _, path := range launches {
@@ -251,6 +252,12 @@ func TestClaudeRelayConversation(t *testing.T) {
 			continue
 		}
 		data, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(data), "--fork-session") {
+			if !strings.Contains(string(data), `"--resume","`+ended.RuntimeSession+`"`) {
+				t.Fatalf("Claude fork command: %s", data)
+			}
+			continue
+		}
 		if err != nil || !strings.Contains(string(data), "--dangerously-skip-permissions") || strings.Contains(string(data), "--permission-mode") {
 			t.Fatalf("YOLO fixture command: %s, %v", data, err)
 		}

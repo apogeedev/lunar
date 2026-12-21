@@ -84,6 +84,8 @@ type Config struct {
 	// CheckRuntime validates the selection on the same lease used for launch.
 	// Transient failures wrap launch.ErrRemoteUnavailable.
 	CheckRuntime func(context.Context, board.MachineID, *connmgr.Lease, string, string, string) error
+	// CheckHandoffRuntime requires the remote account to offer the new selection.
+	CheckHandoffRuntime func(context.Context, board.MachineID, *connmgr.Lease, string, string, string) error
 	// Conns are the connections behind Access, whose links must be of type Link.
 	// They are shared with other users. Its Inventory must ask Host.Demand.
 	Conns *connmgr.Manager
@@ -408,6 +410,19 @@ func (h *Host) Prepare(ctx context.Context, id board.TargetID) (board.RemoteLaun
 
 // CheckLaunch implements launch.RemoteHost.
 func (h *Host) CheckLaunch(ctx context.Context, where board.RemoteLaunch, runtime, model, effort string) (string, error) {
+	return h.checkLaunch(ctx, where, runtime, model, effort, h.cfg.CheckRuntime)
+}
+
+func (h *Host) CheckHandoffLaunch(ctx context.Context, where board.RemoteLaunch, runtime, model, effort string) (string, error) {
+	check := h.cfg.CheckHandoffRuntime
+	if check == nil {
+		check = h.cfg.CheckRuntime
+	}
+	return h.checkLaunch(ctx, where, runtime, model, effort, check)
+}
+
+func (h *Host) checkLaunch(ctx context.Context, where board.RemoteLaunch, runtime, model, effort string,
+	check func(context.Context, board.MachineID, *connmgr.Lease, string, string, string) error) (string, error) {
 	if err := h.follow(ctx, string(where.Machine), string(where.Target)); err != nil {
 		return "", err
 	}
@@ -430,8 +445,8 @@ func (h *Host) CheckLaunch(ctx context.Context, where board.RemoteLaunch, runtim
 	if err != nil {
 		return "", err
 	}
-	if h.cfg.CheckRuntime != nil {
-		if err := h.cfg.CheckRuntime(ctx, where.Machine, lease, runtime, model, effort); err != nil {
+	if check != nil {
+		if err := check(ctx, where.Machine, lease, runtime, model, effort); err != nil {
 			return "", err
 		}
 	}
@@ -490,4 +505,58 @@ func decode[T any](r remote.Reply) (v T, err error) {
 		err = fmt.Errorf("the relay's answer cannot be read: %w", err)
 	}
 	return v, err
+}
+
+func (h *Host) continuationLink(ctx context.Context, where board.RemoteLaunch) (*remote.Conn, func(), error) {
+	conn, release, err := h.connect(ctx, string(where.Machine), string(where.Target), where.Identity)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !conn.Peer().Has(remote.CapabilityBoard) || !conn.Peer().Has(remote.CapabilityContinuation) {
+		release()
+		return nil, nil, launch.ErrRemoteRelay
+	}
+	if _, err := h.directory(ctx, conn, where.Dir); err != nil {
+		release()
+		return nil, nil, err
+	}
+	return conn, release, nil
+}
+
+// CheckContinuation checks the source on the verified relay before reserving a run.
+func (h *Host) CheckContinuation(ctx context.Context, where board.RemoteLaunch, args remote.ContinuationArgs) error {
+	conn, release, err := h.continuationLink(ctx, where)
+	if err != nil {
+		return err
+	}
+	defer release()
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return err
+	}
+	_, err = h.call(ctx, conn, remote.Call{Op: remote.OpCheckContinuation, Args: raw})
+	var refusal *remote.Error
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &refusal) && refusal.Code == remote.CodeUnsupportedOp:
+		return launch.ErrRemoteRelay
+	case errors.As(err, &refusal):
+		return refusal
+	default:
+		return fmt.Errorf("%w: %w", launch.ErrRemoteUnavailable, err)
+	}
+}
+
+func (h *Host) ContinuationCatalog(ctx context.Context, where board.RemoteLaunch) (remote.Readiness, error) {
+	conn, release, err := h.continuationLink(ctx, where)
+	if err != nil {
+		return remote.Readiness{}, err
+	}
+	defer release()
+	got, err := remote.CheckReadiness(ctx, conn)
+	if err != nil {
+		return got, fmt.Errorf("%w: %w", launch.ErrRemoteUnavailable, err)
+	}
+	return got, nil
 }

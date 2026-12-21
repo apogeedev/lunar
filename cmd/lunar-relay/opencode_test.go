@@ -211,6 +211,8 @@ exec "$LUNAR_OC_FIXTURE_EXE" -test.run='^TestOpenCodeFixtureProcess$' -- "$@"
 		t.Fatalf("exported message copies: %d", exported)
 	}
 
+	second.fork(run, ended)
+
 	// YOLO answers only the permission. The question still waits for a person.
 	auto := start(second, "yolo", "yolo", "kickoff")
 	autoRef := auto.Remote.Ref(auto.ID)

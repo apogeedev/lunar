@@ -167,8 +167,10 @@ type Kickstart struct {
 	// name it. Empty leaves the choice to the store.
 	RunID string
 	// Opening, if set, starts the run with an empty composer instead: Input is
-	// not used.
+	// used only for the launch arguments of a remote reservation.
 	Opening *Opening
+	// SourceSeq, if set, is the source boundary used to build the briefing.
+	SourceSeq *int64
 }
 
 // record stores a run's kickoff, or its opening. The kickoff's id is the slot's name, which no follow-up

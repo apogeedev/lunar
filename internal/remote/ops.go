@@ -66,6 +66,28 @@ const (
 	OpQuiesceUninstall = "relay.quiesce_uninstall"
 )
 
+const (
+	CapabilityContinuation = "continuation.v1"
+	OpCheckContinuation    = "run.check_continuation"
+	CodeNoSession          = "no_session"
+	CodeNoFork             = "no_fork"
+	CodePendingContext     = "pending_context"
+)
+
+// ContinuationSource binds a continuation to one launch in the relay's store.
+type ContinuationSource struct {
+	Run       RunRef `json:"run"`
+	Operation string `json:"operation"`
+	Session   string `json:"session,omitempty"`
+}
+
+type ContinuationArgs struct {
+	Source  ContinuationSource `json:"source"`
+	Cwd     string             `json:"cwd"`
+	Runtime string             `json:"runtime"`
+	Start   string             `json:"start"`
+}
+
 // LaunchArgs are what a run is started with. The relay builds the process
 // itself from these fields, never by passing them to a shell.
 type LaunchArgs struct {
@@ -78,9 +100,10 @@ type LaunchArgs struct {
 	// Mode is the permission mode, "auto" or "yolo". It is required and stays
 	// the run's own for good.
 	Mode string `json:"mode,omitempty"`
-	// Start says what the session begins from, as runs.StartMode does. Empty is
-	// fresh, the only one served in this version.
-	Start string `json:"start,omitempty"`
+	// Empty Start means fresh. Continuations use an empty prompt.
+	Start    string              `json:"start,omitempty"`
+	Source   *ContinuationSource `json:"source,omitempty"`
+	Standing string              `json:"standing,omitempty"`
 	// System is Lunar's context for the agent, which may be empty, and Prompt
 	// the user's first message. A retry must carry the same text.
 	System string `json:"system,omitempty"`

@@ -312,6 +312,9 @@ func (s *sshAccess) PrepareLaunch(ctx context.Context, id board.TargetID) (board
 		return board.RemoteLaunch{}, err
 	}
 	if l.Identity, l.BoardTrust, err = s.launchable(l.Machine, l.Destination); err != nil {
+		if errors.Is(err, ErrIdentityChanged) {
+			err = fmt.Errorf("%w: %w", launch.ErrRemoteChanged, err)
+		}
 		return board.RemoteLaunch{}, err
 	}
 	return l, nil

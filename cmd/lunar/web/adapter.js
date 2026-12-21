@@ -208,8 +208,12 @@ const cardRunPath = (card, run) => `/api/cards/${encodeURIComponent(card)}/runs/
 
 // What an ended run of the card can be continued with now: { run, live?, native,
 // nativeReason? }. A run that is not this card's fails with run_not_found.
-export async function loadResume(card, run) {
-  return (await session(`${cardRunPath(card, run)}/resume`, { signal: AbortSignal.timeout(10000) })).json();
+export async function loadResume(card, run, remote = false) {
+  return (await session(`${cardRunPath(card, run)}/resume`, { signal: AbortSignal.timeout(remote ? 30000 : 10000) })).json();
+}
+
+export async function loadContinuationCatalog(card, run) {
+  return (await session(`${cardRunPath(card, run)}/resume/catalog`, { signal: AbortSignal.timeout(SSH_CONTACT_MS) })).json();
 }
 
 // What a handoff of the run to `runtime` would make available, without its
@@ -226,7 +230,8 @@ export async function loadBriefing(card, run, runtime) {
 // throws with the code "timeout": Lunar may have made the run.
 export async function resumeRun(card, run, body) {
   try {
-    return await (await session(`${cardRunPath(card, run)}/resume`, { ...json(body), signal: AbortSignal.timeout(15000) })).json();
+    const options = { ...json(body), signal: AbortSignal.timeout(body.targetId ? SSH_CONTACT_MS : 15000) };
+    return await (await session(`${cardRunPath(card, run)}/resume`, options)).json();
   } catch (error) {
     if (error.name !== "TimeoutError") throw error;
     throw failure("timeout");

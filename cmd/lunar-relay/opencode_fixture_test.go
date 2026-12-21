@@ -201,8 +201,19 @@ func serveOpenCodeFixture(t *testing.T, args []string) {
 			messages = append(messages, m)
 			phase = "idle"
 		default:
-			w.WriteHeader(http.StatusNotFound)
-			return
+			from, fork := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/session/"), "/fork")
+			if r.Method != "POST" || !fork || !strings.HasPrefix(from, "ses_") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			raw, err := os.ReadFile(filepath.Join(os.Getenv("XDG_DATA_HOME"), from+".json"))
+			var archived struct{ Messages []ocJSON }
+			if err != nil || json.Unmarshal(raw, &archived) != nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			messages = archived.Messages
+			result = ocJSON{"id": session}
 		}
 		if r.Method == "POST" && turn > 0 {
 			final := ocMessage("export", "assistant", true, ocText("export-only", "recovered by export"))

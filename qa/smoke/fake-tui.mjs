@@ -4,7 +4,7 @@
 // message picks what is asked; every key and result is logged under that word.
 //
 //   fake-tui.mjs <claude|codex> <dir> [the CLI's own arguments]
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -66,6 +66,18 @@ if (claudeRelay) {
   }
 }
 mkdirSync(join(record, ".."), { recursive: true });
+
+const forkSource = claudeRelay ? option("--resume") : codexRelay && args[0] === "fork" ? args.at(-1) : "";
+if (forkSource) {
+  const original = readFileSync(record.replace(session, forkSource), "utf8");
+  if (claude) {
+    writeFileSync(record, original);
+  } else {
+    const meta = { type: "session_meta", payload: { id: session, cwd: process.cwd(), thread_source: "user",
+      forked_from_id: forkSource, timestamp: new Date().toISOString() } };
+    writeFileSync(record, JSON.stringify(meta) + "\n" + original.slice(original.indexOf("\n") + 1));
+  }
+}
 
 let name = "none";
 const write = (entry) => appendFileSync(record, `${JSON.stringify(entry)}\n`);
@@ -361,11 +373,11 @@ function start(text) {
     hook("UserPromptSubmit");
   }
   else {
-    if (!codexRelay || turns === 0) {
+    if (!codexRelay || (turns === 0 && !forkSource)) {
       write({ type: "session_meta", payload: { id: session, cwd: process.cwd(), thread_source: "user", timestamp: new Date().toISOString() } });
     }
     event({ type: "task_started" });
-    const id = codexRelay ? `u${++turns}` : "u1";
+    const id = forkSource ? randomUUID() : codexRelay ? `u${++turns}` : "u1";
     event({ type: "item_completed", item: { type: "UserMessage", id, content: [{ type: "text", text }] } });
   }
   (scenarios[name] ?? composer)();

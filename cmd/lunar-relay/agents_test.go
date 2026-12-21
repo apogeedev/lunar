@@ -224,6 +224,67 @@ func (l *link) stop(run runs.Run, operation string) (remote.Reply, error) {
 	return l.call(remote.OpStop, operation, &ref, nil)
 }
 
+// fork checks and starts a native continuation against the production relay.
+func (l *link) fork(parent runs.Run, ended remote.RunStatus) runs.Run {
+	t := l.m.t
+	t.Helper()
+	ctx := t.Context()
+	if _, err := l.m.local.ObserveRemote(ctx, parent.ID, l.Peer().Instance, ended); err != nil {
+		t.Fatal(err)
+	}
+	source := remote.ContinuationSource{Run: ended.Run, Session: ended.RuntimeSession, Operation: ended.Operation}
+	check := remote.ContinuationArgs{Source: source, Cwd: parent.Remote.Cwd, Runtime: parent.Runtime, Start: string(runs.StartNative)}
+	wrong := check
+	wrong.Source.Session = "other-session"
+	if _, err := l.call(remote.OpCheckContinuation, "", nil, wrong); err == nil {
+		t.Fatal("accepted a different session")
+	}
+	if _, err := l.call(remote.OpCheckContinuation, "", nil, check); err != nil {
+		t.Fatalf("original session is not forkable: %v", err)
+	}
+	args := parent.LaunchArgs()
+	args.Start, args.Source = check.Start, &source
+	args.System, args.Standing = "You were started from Lunar.", "You were started from Lunar."
+	wire, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := l.m.local.ReserveRemote(ctx, parent.Spec, parent.Remote.RemoteTarget, "native-"+parent.ID,
+		&runs.Kickstart{Opening: &runs.Opening{Mode: runs.StartNative, SourceID: parent.ID, SourceSession: source.Session},
+			Input: runs.Input{Wire: string(wire)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		reply, err := l.launch(child, args)
+		if err != nil || !reply.Pending && decode(t, reply, err).Run.Run != child.ID {
+			t.Fatalf("fork launch: %+v, %v", reply, err)
+		}
+	}
+	if child.Lineage == nil || child.Lineage.ParentID != parent.ID {
+		t.Fatalf("fork ancestry: %+v", child)
+	}
+	if trust := l.waitRun(child.ID, "fork to reach trust or ready", func(st remote.RunStatus) bool {
+		return st.Prompts.Trust.ID != "" || st.State == remote.RunReady
+	}); trust.Prompts.Trust.ID != "" {
+		ref := child.Remote.Ref(child.ID)
+		reply, err := l.call(remote.OpTrust, "trust-"+child.ID, &ref, remote.TrustArgs{Request: trust.Prompts.Trust.ID, Decision: remote.DecisionTrust})
+		decode(t, reply, err)
+	}
+	ready := l.waitRun(child.ID, "fork to bind its own session", func(st remote.RunStatus) bool { return st.State == remote.RunReady })
+	if ready.RuntimeSession == "" || ready.RuntimeSession == source.Session || ready.Kickoff != "" || ready.LastSeq != 0 {
+		t.Fatalf("fork should open an empty composer and a distinct session: %+v", ready)
+	}
+	if _, err := l.stop(child, remote.BoundStopOperation(child.Remote.Operation)); err != nil {
+		t.Fatal(err)
+	}
+	sealed := l.waitRun(child.ID, "fork to end", isEnded)
+	if _, err := l.m.local.ObserveRemote(ctx, child.ID, l.Peer().Instance, sealed); err != nil {
+		t.Fatal(err)
+	}
+	return child
+}
+
 // sync stores the run's events locally from now on, until the connection ends.
 func (l *link) sync(run runs.Run) {
 	l.m.t.Helper()

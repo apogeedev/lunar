@@ -474,18 +474,22 @@ func (s *session) send(ctx context.Context, id remote.LaunchIdentity) (remote.Re
 	if run.State != runs.Reserved {
 		return remote.Reply{}, errNotLive
 	}
-	in, err := s.h.cfg.Runs.Input(ctx, id.Run, runs.Kickoff)
+	wire, err := s.h.cfg.Runs.RemoteLaunchWire(ctx, id.Run)
+	if errors.Is(err, runs.ErrNotFound) {
+		return remote.Reply{}, remote.Errorf(remote.CodeInvalidArgs, remote.NotApplied, "the run has no launch arguments")
+	}
 	if err != nil {
 		return remote.Reply{}, err
-	}
-	if in == nil {
-		return remote.Reply{}, remote.Errorf(remote.CodeInvalidArgs, remote.NotApplied, "the run has no first message")
 	}
 	if err := s.checkLaunchTarget(ctx, run); err != nil {
 		return remote.Reply{}, err
 	}
-	if s.h.cfg.CheckRuntime != nil {
-		err := s.h.cfg.CheckRuntime(ctx, board.MachineID(run.Remote.Machine), s.lease, run.Runtime, run.Model, run.Effort)
+	check := s.h.cfg.CheckRuntime
+	if run.Lineage != nil && run.Lineage.Kind == runs.Handoff && s.h.cfg.CheckHandoffRuntime != nil {
+		check = s.h.cfg.CheckHandoffRuntime
+	}
+	if check != nil {
+		err := check(ctx, board.MachineID(run.Remote.Machine), s.lease, run.Runtime, run.Model, run.Effort)
 		if errors.Is(err, launch.ErrRemoteUnavailable) {
 			return remote.Reply{}, err
 		}
@@ -502,7 +506,7 @@ func (s *session) send(ctx context.Context, id remote.LaunchIdentity) (remote.Re
 	if err := s.checkLaunchTarget(ctx, run); err != nil {
 		return remote.Reply{}, err
 	}
-	return s.h.call(ctx, s.conn, remote.Call{Op: remote.OpLaunch, Operation: id.Operation, Run: &id.RunRef, Args: json.RawMessage(in.Wire)})
+	return s.h.call(ctx, s.conn, remote.Call{Op: remote.OpLaunch, Operation: id.Operation, Run: &id.RunRef, Args: json.RawMessage(wire)})
 }
 
 func (s *session) checkLaunchTarget(ctx context.Context, run runs.Run) error {
@@ -524,6 +528,10 @@ func (s *session) checkLaunchTarget(ctx context.Context, run runs.Run) error {
 		return &notSent{errTrustRenewed}
 	case l.Dir != run.Remote.Cwd:
 		return &notSent{launch.ErrRemoteDirectory}
+	case run.Lineage != nil && string(l.PermissionMode) != run.Mode:
+		return &notSent{launch.ErrModeChanged}
+	case run.Lineage != nil && !s.conn.Peer().Has(remote.CapabilityContinuation):
+		return &notSent{launch.ErrRemoteRelay}
 	case !s.conn.Peer().Has(remote.CapabilityBoard):
 		// Another relay than the one that confirmed the directory. The agent would
 		// be told of a bdd command that it does not have.

@@ -8,6 +8,7 @@ import (
 
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
@@ -24,6 +25,17 @@ func registerResume(mux *http.ServeMux, app appSession, agents *runs.Manager, co
 			return
 		}
 		writeJSON(w, http.StatusOK, options)
+	}))
+	mux.HandleFunc("GET /api/cards/{id}/runs/{run}/resume/catalog", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		catalog, permission, err := control.ContinuationCatalog(r.Context(), r.PathValue("id"), r.PathValue("run"))
+		if err != nil {
+			writeResumeError(w, r, agents, r.PathValue("id"), runs.Run{}, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			remote.Readiness
+			Permission board.PermissionMode `json:"permission"`
+		}{catalog, permission})
 	}))
 	// Which earlier conversation a handoff to ?runtime= would make available,
 	// without its text: the segments, their size and what the budget leaves out.
@@ -42,20 +54,23 @@ func registerResume(mux *http.ServeMux, app appSession, agents *runs.Manager, co
 	}))
 	mux.HandleFunc("POST /api/cards/{id}/runs/{run}/resume", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Key     string `json:"key"`
-			Mode    string `json:"mode"`
-			Runtime string `json:"runtime"`
-			Model   string `json:"model"`
-			Effort  string `json:"effort"`
+			TargetID board.TargetID `json:"targetId"`
+			Key      string         `json:"key"`
+			Mode     string         `json:"mode"`
+			Runtime  string         `json:"runtime"`
+			Model    string         `json:"model"`
+			Effort   string         `json:"effort"`
 			// Permission is the permission mode the page showed.
 			Permission board.PermissionMode `json:"permission"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(&in); err != nil {
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&in); err != nil {
 			writeError(w, runs.ErrInvalid)
 			return
 		}
 		req := launch.Continuation{Key: in.Key, CardID: r.PathValue("id"), SourceID: r.PathValue("run"),
-			Runtime: in.Runtime, Model: in.Model, Effort: in.Effort, Permission: in.Permission}
+			Runtime: in.Runtime, Model: in.Model, Effort: in.Effort, Permission: in.Permission, TargetID: in.TargetID}
 		switch in.Mode {
 		case "native":
 			req.Mode = runs.StartNative
@@ -81,7 +96,13 @@ func registerResume(mux *http.ServeMux, app appSession, agents *runs.Manager, co
 // writeResumeError answers a failed continuation with a code the page can act
 // on. run is the one Continue returned with the error, if any.
 func writeResumeError(w http.ResponseWriter, r *http.Request, agents *runs.Manager, cardID string, run runs.Run, err error) {
+	var refusal *remote.Error
 	switch {
+	case errors.Is(err, launch.ErrContinuationTarget):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "continuation_target_changed"})
+	case errors.As(err, &refusal) && (refusal.Code == remote.CodeNoSession ||
+		refusal.Code == remote.CodeNoFork || refusal.Code == remote.CodePendingContext):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": refusal.Code})
 	case errors.Is(err, runs.ErrCardBusy):
 		// The run that holds the card, so that the page can jump to it. A
 		// reservation lost to another tab names none, so it is looked up.

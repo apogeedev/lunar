@@ -50,7 +50,7 @@ func (m *Manager) StartContinuation(ctx context.Context, spec Spec, requestKey s
 
 // lineageOf checks a continuation within the reservation's transaction and
 // freezes the parent's record.
-func lineageOf(ctx context.Context, tx *sql.Tx, spec Spec, from Continuation) (*Lineage, error) {
+func lineageOf(ctx context.Context, tx *sql.Tx, spec Spec, where *RemoteTarget, from Continuation) (*Lineage, error) {
 	if from.Kind != Native && from.Kind != Handoff {
 		return nil, fmt.Errorf("unknown resume kind %q: %w", from.Kind, ErrInvalid)
 	}
@@ -62,9 +62,8 @@ func lineageOf(ctx context.Context, tx *sql.Tx, spec Spec, from Continuation) (*
 	if parent.Live() {
 		return nil, fmt.Errorf("the parent run has not ended: %w", ErrConflict)
 	}
-	// Its session and record are on another machine.
-	if parent.Remote != nil {
-		return nil, fmt.Errorf("a remote run cannot be continued here: %w", ErrInvalid)
+	if !sameTarget(parent.Remote, where) {
+		return nil, fmt.Errorf("a continuation must keep the original target: %w", ErrInvalid)
 	}
 	if from.Kind == Native && parent.Runtime != spec.Runtime {
 		return nil, fmt.Errorf("a native resume keeps its runtime: %w", ErrInvalid)

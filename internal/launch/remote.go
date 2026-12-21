@@ -180,7 +180,7 @@ func (c *Controller) LaunchRemote(ctx context.Context, req RemoteRequest) (runs.
 	}
 	release := func() {}
 	if c.opts.GuardRemoteReservation != nil {
-		release, err = c.opts.GuardRemoteReservation(ctx, prepared)
+		release, err = c.opts.GuardRemoteReservation(ctx, current)
 		if err != nil {
 			return runs.Run{}, err
 		}

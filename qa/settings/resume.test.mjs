@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { canPlay, describeBriefing, entryActions, LIVE_NOTE, sameChoice, targets } from "../../cmd/lunar/web/resume-model.js";
+import { canPlay, describeBriefing, entryActions, LIVE_NOTE, remoteRows, sameChoice, targets } from "../../cmd/lunar/web/resume-model.js";
 
 const row = (id, models, extra = {}) => ({
   id, name: id, install: { state: "installed" }, version: { state: "supported" }, auth: { state: "signed_in" },
@@ -62,4 +62,33 @@ test("a briefing is described without its text", () => {
     { claude: "Claude Code", codex: "Codex" });
   assert.deepEqual(out.lines, ["Claude Code · sonnet: 1 item", "Codex: 4 items, 2 left out to fit"]);
   assert.equal(out.omitted, 2);
+});
+
+test("remote continuation offers served models from the original machine", () => {
+  const snapshot = {
+    tools: [{ state: "ready" }],
+    runtimes: [
+      { id: "claude", state: "ready", served: true, models: { state: "ready", items: [{ id: "original" }] } },
+      { id: "codex", state: "ready", served: false, models: { state: "ready", items: [{ id: "unserved" }] } },
+      { id: "opencode", state: "ready", served: true, auth: { providers: [{ id: "lab", name: "Remote Lab" }] },
+        models: { state: "ready", items: [{ id: "lab/m", name: "Remote Model", provider: "lab",
+          efforts: ["low", "high"], defaultEffort: "high" }] } },
+    ],
+  };
+  const source = { ...ended, runtime: "claude", remote: { target: "original" } };
+  const chosen = targets(remoteRows(snapshot, {}), source, { runtime: "codex", models: { opencode: { model: "local" } } });
+  assert.deepEqual([chosen.runtime, chosen.model, chosen.effort], ["opencode", "lab/m", "high"]);
+  assert.equal(chosen.groups[0].provider, "Remote Lab");
+  assert.equal(chosen.runtimes.find((row) => row.id === "codex").ready, false);
+  snapshot.runtimes[2].models.state = "timeout";
+  assert.equal(canPlay(targets(remoteRows(snapshot, {}), source, {}), false), false);
+});
+
+test("offline or removed SSH targets give history a reason with a retry path", () => {
+  for (const code of ["target_not_found", "remote_unreachable", "remote_relay_unsupported"]) {
+    const shown = entryActions({ ...ended, remote: { target: "original" } }, { remoteBlocked: code });
+    assert.equal(shown.resume, false);
+    assert.equal(shown.change, true);
+    assert.match(shown.note, /SSH|relay/);
+  }
 });

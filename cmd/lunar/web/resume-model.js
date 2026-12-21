@@ -13,6 +13,9 @@ export const LIVE_NOTE = "End the live session to resume an earlier conversation
 export function entryActions(entry, options) {
   if (entry.state !== "ended") return { resume: false, change: false, always: false, note: "" };
   if (options?.live) return { resume: false, change: false, always: false, note: LIVE_NOTE };
+  if (options?.remoteBlocked) {
+    return { resume: false, change: true, always: true, note: RESUME_ERRORS[options.remoteBlocked] ?? RESUME_ERRORS.remote_unreachable };
+  }
   const native = Boolean(options?.native);
   const known = Boolean(options);
   return {
@@ -33,9 +36,36 @@ const NATIVE_NOTES = {
 // The destinations of a continuation: the other ready runtimes, each with its
 // own last model and effort from `wanted` ({ runtime, models }) and never the
 // source's. Valid for the rows now offered, or empty if none is.
+export function remoteRows(catalog, names) {
+  const toolsReady = (catalog.tools ?? []).every((tool) => tool.state === "ready");
+  return (catalog.runtimes ?? []).map((row) => {
+    const groups = new Map();
+    const providers = new Map((row.auth?.providers ?? []).map((p) => [p.id, p.name]));
+    const items = row.models?.state === "ready" ? row.models.items ?? [] : [];
+    for (const model of items) {
+      const id = model.provider ?? "";
+      if (!groups.has(id)) groups.set(id, { id, provider: providers.get(id) ?? id, models: [] });
+      groups.get(id).models.push({ key: model.id, name: model.name || model.id,
+        efforts: model.efforts ?? [], defaultEffort: model.defaultEffort });
+    }
+    return {
+      id: row.id, name: names[row.id] ?? row.id,
+      ready: toolsReady && row.served && row.state === "ready",
+      status: row.state === "ready" && !toolsReady ? "Machine setup required" : REMOTE_STATES[row.state] ?? "Unavailable",
+      models: { groups: [...groups.values()] },
+    };
+  });
+}
+
+const REMOTE_STATES = {
+  unsupported: "Unsupported on this relay", missing: "Not installed",
+  outdated: "Update required", signed_out: "Signed out",
+};
+
 export function targets(rows, source, wanted) {
   const others = rows.filter((row) => row.id !== source.runtime);
-  const chosen = select(others, { runtime: wanted?.runtime ?? "", models: wanted?.models ?? {} });
+  const chosen = select(others, { runtime: wanted?.runtime ?? "", models: wanted?.models ?? {} },
+    source.remote ? ({ id, name, ready, status }) => ({ id, name, ready, status }) : undefined);
   return { ...chosen, runtimes: chosen.runtimes.filter((r) => r.id !== source.runtime) };
 }
 
@@ -53,6 +83,22 @@ export function describeBriefing(briefing, names) {
 }
 
 export const RESUME_ERRORS = {
+  target_not_found: "The original SSH target was removed. Its transcript is still available.",
+  machine_not_found: "The original SSH machine was removed. Its transcript is still available.",
+  remote_unreachable: "Couldn’t reach the original SSH machine. The transcript is still available.",
+  remote_machine_changed: "This SSH target now points to a different machine or account.",
+  identity_changed: "This SSH target now points to a different machine or account.",
+  remote_relay_unsupported: "The relay on the original machine does not support continuation.",
+  remote_directory_unavailable: "The original SSH directory is missing or has changed.",
+  relay_consent_required: "Authorize the relay on the original machine before continuing.",
+  board_trust_required: "Allow the original SSH machine to use the board before continuing.",
+  continuation_target_changed: "A continuation must stay on its original target.",
+  no_fork: NATIVE_NOTES.no_fork,
+  no_session: NATIVE_NOTES.no_session,
+  pending_context: NATIVE_NOTES.pending_context,
+  tool_not_ready: "The original SSH machine needs setup before it can start an agent.",
+  runtime_not_ready: "This runtime is unavailable on the original SSH machine.",
+  model_not_offered: "This model or effort is unavailable on the original SSH machine.",
   card_busy: "Another conversation is live on this card.",
   native_unavailable: "The original session can’t be resumed. Use Change agent to continue from the transcript.",
   no_context: "This conversation has no readable history to continue from.",
