@@ -147,5 +147,9 @@ machine:
 node qa/remote/check.mjs --ssh-config <file> --destination <alias> --dir <absolute path>
 ```
 
+`make ssh-journey` needs Docker and brings its own disposable machine: two profiles and
+two directories over real SSH, cut and restarted mid-turn
+([qa/remote/README.md](../qa/remote/README.md)).
+
 The Go tests of the same flow, with a transport that loses and delays answers, are
 `go test -race ./internal/remotehost` and `go test -race -run TestRemote ./cmd/lunar`.

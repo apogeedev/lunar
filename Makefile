@@ -1,4 +1,4 @@
-.PHONY: build relay app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac ssh-lab
+.PHONY: build relay app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac ssh-lab ssh-journey
 
 build:
 	tools/build.sh
@@ -67,6 +67,13 @@ qa-mac:
 # See qa/ssh/README.md.
 ssh-lab:
 	qa/ssh/selftest.sh $(SSH_LAB_ARGS)
+
+# The first remote conversation over real SSH on such a host, twice, and its
+# cleanup after a failure and an interrupt. About a minute; not part of smoke.
+# Takes SSH_JOURNEY_ARGS="--distro ubuntu --platform linux/amd64". See
+# qa/remote/README.md.
+ssh-journey:
+	node qa/remote/journey.mjs --all $(SSH_JOURNEY_ARGS)
 
 # Browser smoke tests of the packaged binary with temporary data roots. `smoke`
 # is the routine run, under two minutes; SMOKE_EXTRA=<name>,<name> adds scripts

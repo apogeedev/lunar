@@ -1,0 +1,85 @@
+# Checks of remote runs
+
+Whole conversations with the scripted agent of `internal/relayfixture`, through
+fixture builds of Lunar and its relay. No model, account or provider is involved,
+and Lunar is given no installed runtime. How remote runs work is in
+[SSH_REMOTE_RUNS.md](../../docs/SSH_REMOTE_RUNS.md).
+
+| File | |
+| --- | --- |
+| `check.mjs` | The flow in two directories, without SSH, or over it on a host you name. |
+| `journey.mjs` | The first conversation over real SSH, on a host of the [SSH lab](../ssh/README.md) that it starts and removes. |
+| `harness.mjs` | What `journey.mjs` is made of, for further checks. |
+| `bundle` | Builds the fixture relays for both Linux targets. |
+
+## The journey
+
+```sh
+make ssh-journey                                     # twice, and the cleanup cases
+make ssh-journey SSH_JOURNEY_ARGS="--distro ubuntu"
+node qa/remote/journey.mjs                           # once, Debian 12, native
+node qa/remote/journey.mjs --distro ubuntu --platform linux/amd64
+```
+
+It needs Docker, Go and node. The first run also builds the lab's image, which
+needs the network. With that done one journey takes 35 to 45 s, and `make
+ssh-journey`, which runs its four cases side by side on a lab each, about as long.
+It is not part of `make smoke` or `make integration`.
+
+Two Lunar processes with a data root each stand for two local profiles. The first
+adds `~/work/alpha` and `~/work/beta folder`, the second `~/work/alpha`, and each
+directory gets a conversation, all three at once. Checked are:
+
+- **Payload.** The installed relay is the bundle's for the architecture of the host,
+  by its SHA-256, and there once. Consent is asked for once per profile.
+- **One launch.** Launching with the same key gives the same run, and with another
+  `card_busy`, also after the restart. The agents' processes stay those of the first
+  launch, and no other agent ever left a record on the host.
+- **Isolation.** A supervisor, a tmux namespace, runs and a board per profile. Ending
+  a run leaves the others alone.
+- **No TCP listener.** Those of the host (`ss -ltn`) are the same before, during and
+  after the runs. The connections use no `ssh` port forwarding.
+- **The cut.** Mid-turn, the host drops packets to sshd and Lunar's `ssh` processes
+  are killed. The host is watched through `docker exec` meanwhile: the agents write
+  on. Lunar is restarted while still cut and has its transcript. When SSH is back,
+  before the turn is over, it catches up. Later the host's end closes the connections
+  (`lab.sh disconnect`), which is repaired without a restart.
+- **The transcript.** Event by event equal to the turn that is due and to the record
+  that the agent wrote itself, so that a hole, a repeat or a swap fails.
+
+`--all` also runs it with a failure and with a SIGINT, both mid-turn with SSH cut,
+and expects exit 1 and 130. After each of the four cases no container, directory or
+local process of it may be left.
+
+The first lines say which distribution and architecture the host has, and whether
+that is native to the Docker engine or emulated.
+
+## For further checks
+
+```js
+const lab = new Lab(dir);                    // dir: directly in /tmp, absent or empty
+await lab.up({ distro: "ubuntu" });
+const { lunar, relays } = await buildFixtures(base, "/tmp/name");
+const one = new Lunar({ name: "one", binary: lunar, relays, dir: `${base}/one`, sshConfig: lab.config });
+await one.start();
+const { target } = await one.addDirectory(lab.alias, "/home/lunar/work/alpha");
+const run = await one.launch("key", await one.card("title"), target.id, "hello fixture:count=100");
+```
+
+- In a `finally`, call `settle()`, stop every Lunar, then `lab.down()`. `settle` ends
+  the steps in progress, as the lab requires before it is removed. Handle SIGINT and
+  SIGTERM so that they get there; steps have sessions of their own, so a Ctrl-C does
+  not reach them by itself.
+- `lab.look(command)`, `agents()`, `records(root)` and `listeners()` see the host
+  without SSH, so also while it is cut. An agent has a record only once it got its
+  first message.
+- The turn has to outlast the cut. `journey.mjs` fails, rather than pass without
+  having tested the resync, if it does not.
+
+## Limits
+
+- The cut is made in the container and by killing `ssh`, not on a network between two
+  machines: Docker Desktop's port proxy is in between.
+- `linux/amd64` was only tried emulated, by Rosetta on an Apple silicon Mac. Docker on
+  Linux was not tried.
+- Runs are launched by the fixture route: the product has no control for it yet.
