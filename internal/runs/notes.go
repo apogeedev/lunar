@@ -6,12 +6,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
 )
 
 // A remote run's notes for its card can reach Lunar more than once, as when an
 // answer was lost. What became of each is kept here, by its operation. The board is
 // another database, so a note is recorded as begun before it is added, with the
 // last note the card had: what a crash left begun is then found out from the board.
+// That is certain only if the run writes nothing else to the board in between, so
+// whoever writes there for a run holds LockRemoteNotes, and first finds out what
+// became of BegunRemoteNotes.
 
 const noteSchema = `CREATE TABLE IF NOT EXISTS remote_notes(
 	run_id TEXT NOT NULL REFERENCES remote_runs(run_id),
@@ -60,11 +67,67 @@ func (m *Manager) RemoteNote(ctx context.Context, runID, operation string) (Remo
 	return n, nil
 }
 
-// BeginRemoteNote records that a note is about to be added. One begun before
-// stays as it is.
+// BeginRemoteNote records that a note, of which nothing is recorded, is about to be
+// added.
 func (m *Manager) BeginRemoteNote(ctx context.Context, runID string, n RemoteNote) error {
 	_, err := m.store.db.ExecContext(ctx, `INSERT INTO remote_notes (run_id, operation, digest, state, after_note)
-		VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, runID, n.Operation, n.Digest, NoteBegun, n.After)
+		VALUES (?, ?, ?, ?, ?)`, runID, n.Operation, n.Digest, NoteBegun, n.After)
+	if err != nil {
+		return fmt.Errorf("record note: %w", err)
+	}
+	return nil
+}
+
+// LockRemoteNotes waits until no other process of the data root writes to the board
+// for remote runs, and keeps it so until release is called or this process ends.
+func (m *Manager) LockRemoteNotes(ctx context.Context) (release func(), err error) {
+	f, err := os.OpenFile(filepath.Join(filepath.Dir(m.lock), "notes.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("lock notes: %w", err)
+	}
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { f.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			f.Close()
+			return nil, fmt.Errorf("lock notes: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// BegunRemoteNotes are a run's notes of which it is not recorded whether they were
+// added, in the order they were begun.
+func (m *Manager) BegunRemoteNotes(ctx context.Context, runID string) ([]RemoteNote, error) {
+	rows, err := m.store.db.QueryContext(ctx, `SELECT operation, digest, state, after_note FROM remote_notes
+		WHERE run_id = ? AND state = ? ORDER BY rowid`, runID, NoteBegun)
+	if err != nil {
+		return nil, fmt.Errorf("read notes: %w", err)
+	}
+	defer rows.Close()
+	var out []RemoteNote
+	for rows.Next() {
+		var n RemoteNote
+		if err := rows.Scan(&n.Operation, &n.Digest, &n.State, &n.After); err != nil {
+			return nil, fmt.Errorf("read notes: %w", err)
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// ForgetRemoteNote records that a begun note did not reach the board: it is then as
+// one that never came.
+func (m *Manager) ForgetRemoteNote(ctx context.Context, runID, operation string) error {
+	_, err := m.store.db.ExecContext(ctx, `DELETE FROM remote_notes WHERE run_id = ? AND operation = ? AND state = ?`,
+		runID, operation, NoteBegun)
 	if err != nil {
 		return fmt.Errorf("record note: %w", err)
 	}

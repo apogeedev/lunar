@@ -124,20 +124,21 @@ func (b *boardServer) serve(ctx context.Context, run remote.RunRef, args remote.
 	if own && cmd.verb == "note" {
 		return b.note(ctx, run, cmd, c, args.Stdin)
 	}
-	// What the run wrote before comes first.
-	turn, cancel := context.WithTimeout(ctx, boardWait)
-	if release, err := b.noteTurn(turn, run); err == nil {
-		b.deliver(turn, run, boardWait)
-		release()
-	}
-	cancel()
 	if own {
+		// What the run wrote before comes first if it can. If not, the answer says
+		// that it is pending.
+		turn, cancel := context.WithTimeout(ctx, boardWait)
+		if release, err := b.noteTurn(turn, run); err == nil {
+			b.deliver(turn, run, boardWait)
+			release()
+		}
+		cancel()
 		if a, lost := b.call(ctx, run, args, offlineWait, readTimeout); !lost {
 			return a
 		}
 		return b.fromCopy(ctx, run, cmd, c)
 	}
-	a, _ := b.call(ctx, run, args, boardWait, boardCallTimeout)
+	a := b.afterNotes(ctx, run, args)
 	switch {
 	case a.Result != nil && a.Result.Exit == 0:
 		b.outdated(run)
@@ -145,6 +146,48 @@ func (b *boardServer) serve(ctx context.Context, run remote.RunRef, args remote.
 		a.Error += fmt.Sprintf(". Without Lunar only \"bdd prime\", \"bdd show %[1]s\" and \"bdd note %[1]s\" work", c.Card)
 	}
 	return a
+}
+
+// afterNotes has the controller run a command that may write to the board, once
+// none of the run's notes waits. The run has its note turn meanwhile. The command is
+// refused if a note cannot be settled: any command can write a note, in more forms
+// than parseOwn knows, and it would come before the one that waits.
+func (b *boardServer) afterNotes(ctx context.Context, run remote.RunRef, args remote.BoardArgs) boardAnswer {
+	// Without the turn, as notes can be queued while there is no controller.
+	if !b.awaitController(ctx, boardWait) {
+		return boardAnswer{Error: errOffline.Error() + nothingDone + ". Try again later"}
+	}
+	turn, cancel := context.WithTimeout(ctx, boardCallTimeout)
+	defer cancel()
+	release, err := b.noteTurn(turn, run)
+	if err != nil {
+		return boardAnswer{Error: "other commands of this session are still under way" + nothingDone}
+	}
+	defer release()
+	left, err := b.deliver(turn, run, boardCallTimeout)
+	switch {
+	case err != nil:
+		return boardAnswer{Error: "the relay cannot read its record of notes" + nothingDone}
+	case left > 0:
+		return boardAnswer{Error: "notes that this session wrote before are not on the board yet, and no command may pass them" + nothingDone + ". Try again later"}
+	}
+	a, _ := b.call(ctx, run, args, boardWait, boardCallTimeout)
+	return a
+}
+
+// awaitController waits a while for a controller that serves the board.
+func (b *boardServer) awaitController(ctx context.Context, wait time.Duration) bool {
+	for deadline := time.Now().Add(wait); b.s.controllerWith(remote.CapabilityBoard) == nil; {
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return true
 }
 
 // fromCopy answers show or prime without a controller. The answer says that it is
@@ -222,7 +265,8 @@ func markJSON(object []byte, at time.Time, notes []remote.BoardNote, operations 
 	return slices.Concat(text[:len(text)-1], []byte(`,"lunar":`), raw, []byte("}\n"))
 }
 
-// noteTurn waits until no other note of the run is on its way.
+// noteTurn waits until no note of the run is on its way, and no command that could
+// write one.
 func (b *boardServer) noteTurn(ctx context.Context, run remote.RunRef) (release func(), err error) {
 	turn := b.channel(b.noting, run.Run, 1)
 	select {
@@ -545,10 +589,13 @@ func (b *boardServer) sweep() (live map[string]bool, err error) {
 	var errs []error
 	for _, ref := range kept {
 		if b.s.controllerWith(remote.CapabilityBoardSync) != nil {
-			if release, err := b.noteTurn(b.ctx, ref); err == nil {
-				_, err = b.deliver(b.ctx, ref, syncTimeout)
-				release()
+			turn := b.channel(b.noting, ref.Run, 1)
+			select {
+			case turn <- struct{}{}:
+				_, err := b.deliver(b.ctx, ref, syncTimeout)
+				<-turn
 				errs = append(errs, err)
+			default: // whoever has the turn delivers, and other runs do not wait
 			}
 		}
 		run, err := a.runs.Run(b.ctx, ref.Run)

@@ -433,12 +433,15 @@ still work. All others fail as above, with nothing done, and none is put off.
   connection, after the run's commands, and every minute while connected. It holds the
   run's own card and what `prime` prints, which includes required runes and memories
   and lists no card. It is dropped when the run ends or the controller refuses the run, so
-  after trust was taken back nothing is answered offline. A relay that is not connected
+  after trust was taken back nothing is answered offline, and the run does not get it back
+  with new trust: that takes a new session. A relay that is not connected
   cannot know that yet.
 - **Notes.** Every note on the own card has an operation ID from the start. If its answer
   is lost it is queued under that ID, so it is never "unknown" whether it was added. Notes
   are sent one at a time in the order written, by whichever supervisor runs, before any
-  other command of the run. 1000 notes or 32 MiB can wait for each run; more, or a full
+  other command of the run. While one cannot be delivered, though Lunar is connected, other
+  commands of the run fail with nothing done, as any of them could write a note that would
+  pass it; `prime` and `show <own card>` still work and say that notes are pending. 1000 notes or 32 MiB can wait for each run; more, or a full
   disk, is an error and nothing is kept.
 - **Refused notes.** A note that will never be added is not dropped silently: the agent's
   next command says so on stderr, once, and Lunar puts it with the note's text in the

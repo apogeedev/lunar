@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -80,8 +81,12 @@ func (h *Host) note(ctx context.Context, id remote.Identity, call remote.Call) (
 	if err != nil {
 		return remote.Reply{}, err
 	}
-	n := delivery{h: h, run: run, in: in, rec: runs.RemoteNote{Operation: call.Operation, Digest: digest(in)}}
+	n := delivery{h: h, run: run, in: in, rec: runs.RemoteNote{Operation: call.Operation, Digest: digest(in.Card, in.Body)}}
 
+	// What is known of the note is said also to a run that may write no more.
+	if err := h.settle(ctx, run); err != nil {
+		return remote.Reply{}, errNotes
+	}
 	was, err := h.cfg.Notes.RemoteNote(ctx, run.ID, call.Operation)
 	switch {
 	case errors.Is(err, runs.ErrNotFound):
@@ -91,16 +96,8 @@ func (h *Host) note(ctx context.Context, id remote.Identity, call remote.Call) (
 		return remote.Reply{}, remote.Errorf(remote.CodeOperationReused, remote.Unknown, "this operation was another note")
 	case was.State == runs.NoteAdded:
 		return replyOf(remote.BoardResult{})
-	case was.State == runs.NoteRefused:
-		return remote.Reply{}, refuse(was.Code, "%s", was.Reason)
 	default:
-		// Begun, and its outcome lost. Also of a run that may write no more: this
-		// is to say what happened.
-		if added, err := n.settle(ctx, was.After); err != nil {
-			return remote.Reply{}, errNotes
-		} else if added {
-			return replyOf(remote.BoardResult{})
-		}
+		return remote.Reply{}, refuse(was.Code, "%s", was.Reason)
 	}
 
 	if err := h.allow(ctx, id, run); err != nil {
@@ -109,7 +106,7 @@ func (h *Host) note(ctx context.Context, id remote.Identity, call remote.Call) (
 	if in.Card != run.CardID {
 		return remote.Reply{}, n.refuse(ctx, refuse(remote.CodeInvalidArgs, "it is not this session's card"))
 	}
-	notes, err := n.notes(ctx)
+	notes, err := h.notes(ctx, run)
 	if errors.Is(err, bdd.ErrNotFound) && in.Queued != nil {
 		return remote.Reply{}, n.refuse(ctx, refuse(remote.CodeNotFound, "the card was removed from the board"))
 	} else if err != nil && !errors.Is(err, bdd.ErrNotFound) {
@@ -141,14 +138,18 @@ func (h *Host) note(ctx context.Context, id remote.Identity, call remote.Call) (
 	}
 	// Recorded also when the command was just cancelled.
 	after := context.WithoutCancel(ctx)
-	added, err := n.settle(after, n.rec.After)
-	switch {
-	case result.Exit == cli.ExitSuccess:
-		// Without its record the note is found again as above.
+	err = h.settle(after, run)
+	if result.Exit == cli.ExitSuccess {
+		// Without its record the note is found before the run's next command.
 		return replyOf(result)
-	case err != nil:
+	}
+	if err == nil {
+		was, err = h.cfg.Notes.RemoteNote(after, run.ID, call.Operation)
+	}
+	switch {
+	case err != nil && !errors.Is(err, runs.ErrNotFound):
 		return remote.Reply{}, remote.Errorf(remote.CodeStorage, remote.Unknown, "Lunar cannot read the board")
-	case added:
+	case err == nil && was.State == runs.NoteAdded:
 		return replyOf(remote.BoardResult{})
 	case in.Queued == nil:
 		return replyOf(result)
@@ -160,10 +161,10 @@ func (h *Host) note(ctx context.Context, id remote.Identity, call remote.Call) (
 
 var errNotes = refuse(remote.CodeStorage, "Lunar cannot read the board or its record of notes")
 
-func digest(in remote.BoardNote) string {
+func digest(card string, body []byte) string {
 	h := sha256.New()
-	h.Write([]byte(in.Card + "\x00"))
-	h.Write(in.Body)
+	h.Write([]byte(card + "\x00"))
+	h.Write(body)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -183,39 +184,52 @@ type delivery struct {
 }
 
 // notes are those of the run's card, or bdd.ErrNotFound.
-func (n *delivery) notes(ctx context.Context) ([]bdd.Note, error) {
-	db, err := bdd.Open(ctx, bdd.OpenOptions{Path: filepath.Join(n.h.cfg.Workspace, ".bdd", "bdd.sqlite"), ReadOnly: true})
+func (h *Host) notes(ctx context.Context, run runs.Run) ([]bdd.Note, error) {
+	db, err := bdd.Open(ctx, bdd.OpenOptions{Path: filepath.Join(h.cfg.Workspace, ".bdd", "bdd.sqlite"), ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
-	if _, err := db.GetCard(ctx, n.run.CardID); err != nil {
+	if _, err := db.GetCard(ctx, run.CardID); err != nil {
 		return nil, err
 	}
-	return db.Notes(ctx, n.run.CardID)
+	return db.Notes(ctx, run.CardID)
 }
 
-// settle looks for the note on the board, where it was begun after the card's note
-// after, and records it if it is there. The run is the only author under its name.
-// It may have written the same text more than once, so a note that is known to be
-// of another operation is passed over.
-func (n *delivery) settle(ctx context.Context, after int64) (bool, error) {
-	notes, err := n.notes(ctx)
-	if errors.Is(err, bdd.ErrNotFound) {
-		return false, nil
-	} else if err != nil {
-		return false, err
+// settle finds out whether a note that was begun, and whose outcome was not
+// recorded, reached the board. It comes before anything else is written for the run,
+// whichever command it is, in the same turn and under the same lock as that. So
+// since the note was begun the run can have added no other: one of the run's with
+// its text, after those the card had then, is that very note, and if there is none
+// it was not added.
+func (h *Host) settle(ctx context.Context, run runs.Run) error {
+	begun, err := h.cfg.Notes.BegunRemoteNotes(ctx, run.ID)
+	if err != nil || len(begun) == 0 {
+		return err
 	}
-	taken, err := n.h.cfg.Notes.AddedRemoteNotes(ctx, n.run.ID)
+	notes, err := h.notes(ctx, run)
+	if err != nil && !errors.Is(err, bdd.ErrNotFound) {
+		return err
+	}
+	taken, err := h.cfg.Notes.AddedRemoteNotes(ctx, run.ID)
 	if err != nil {
-		return false, err
+		return err
 	}
-	for _, note := range notes {
-		if note.ID > after && !taken[note.ID] && note.Author == Actor(n.run) && note.Body == string(n.in.Body) {
-			return true, n.h.cfg.Notes.AddedRemoteNote(ctx, n.run.ID, n.rec.Operation, note.ID)
+	for _, b := range begun {
+		i := slices.IndexFunc(notes, func(n bdd.Note) bool {
+			return n.ID > b.After && !taken[n.ID] && n.Author == Actor(run) && digest(run.CardID, []byte(n.Body)) == b.Digest
+		})
+		if i < 0 {
+			err = h.cfg.Notes.ForgetRemoteNote(ctx, run.ID, b.Operation)
+		} else {
+			taken[notes[i].ID] = true
+			err = h.cfg.Notes.AddedRemoteNote(ctx, run.ID, b.Operation, notes[i].ID)
+		}
+		if err != nil {
+			return err
 		}
 	}
-	return false, nil
+	return nil
 }
 
 // refuse returns err. If that is for good and nobody waits for the answer, it first

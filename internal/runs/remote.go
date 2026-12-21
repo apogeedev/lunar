@@ -38,13 +38,18 @@ const remoteSchema = `CREATE TABLE IF NOT EXISTS remote_runs(
 	relay_instance TEXT NOT NULL DEFAULT '',
 	sync_cursor TEXT NOT NULL DEFAULT '',
 	synced_seq INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS remote_trust(
+	run_id TEXT PRIMARY KEY REFERENCES remote_runs(run_id),
+	trust TEXT NOT NULL
 )`
 
 // remoteColumn reads a run's remote part, NULL for a local run, along with the
 // run's other columns. It is correlated with a query of runs that has no alias.
 const remoteColumn = `(SELECT json_object('installation', installation, 'machine', machine, 'target', target,
 		'label', target_label, 'cwd', remote_cwd, 'operation', operation, 'generation', generation,
-		'relay', relay_instance, 'cursor', sync_cursor, 'syncedSeq', synced_seq)
+		'relay', relay_instance, 'cursor', sync_cursor, 'syncedSeq', synced_seq,
+		'trust', (SELECT trust FROM remote_trust WHERE remote_trust.run_id = remote_runs.run_id))
 	FROM remote_runs WHERE remote_runs.run_id = runs.id)`
 
 // notRemote limits a query of runs to local runs.
@@ -62,6 +67,11 @@ type RemoteTarget struct {
 	Label string `json:"label"`
 	// Cwd is a directory on the remote machine, never one here.
 	Cwd string `json:"cwd"`
+	// Trust is the user's trust in the machine with the board that the run is
+	// started under, board.RemoteLaunch.BoardTrust. The run has access to the board
+	// for as long as that trust lasts, and never under another. Without one it has
+	// none.
+	Trust string `json:"-"`
 }
 
 // Remote is what Lunar keeps of a remote run.
@@ -93,14 +103,14 @@ func (r Remote) Ref(runID string) remote.RunRef {
 
 func scanRemote(raw string) (*Remote, error) {
 	var v struct {
-		Installation, Machine, Target, Label, Cwd, Operation, Relay, Cursor string
-		Generation, SyncedSeq                                               uint64
+		Installation, Machine, Target, Label, Cwd, Operation, Relay, Cursor, Trust string
+		Generation, SyncedSeq                                                      uint64
 	}
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
 		return nil, fmt.Errorf("read remote run: %w", err)
 	}
 	return &Remote{
-		RemoteTarget: RemoteTarget{v.Installation, v.Machine, v.Target, v.Label, v.Cwd},
+		RemoteTarget: RemoteTarget{v.Installation, v.Machine, v.Target, v.Label, v.Cwd, v.Trust},
 		Operation:    v.Operation, Generation: v.Generation, Relay: v.Relay, Cursor: v.Cursor, SyncedSeq: v.SyncedSeq,
 	}, nil
 }
@@ -140,6 +150,11 @@ func recordRemote(ctx context.Context, tx *sql.Tx, runID string, where RemoteTar
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		runID, r.Installation, r.Machine, r.Target, r.Label, r.Cwd, r.Operation, r.Generation); err != nil {
 		return nil, fmt.Errorf("reserve remote run: %w", err)
+	}
+	if r.Trust != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO remote_trust (run_id, trust) VALUES (?, ?)`, runID, r.Trust); err != nil {
+			return nil, fmt.Errorf("reserve remote run: %w", err)
+		}
 	}
 	return r, nil
 }

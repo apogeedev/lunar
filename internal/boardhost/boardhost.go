@@ -9,9 +9,11 @@
 //
 // Whether it may at all is decided for each command, just before it runs: its run
 // must have been reserved for the relay that the connection is with, must not
-// have ended, and Config.Authorize must agree. Nothing is handed out that could
-// be used later or elsewhere, so there is nothing to renew or to expire: a new
-// connection carries on, and a run that ended has no access from then on.
+// have ended, and the trust that Config.Authorize names must be the one the run was
+// started under. Nothing is handed out that could be used later or elsewhere, so
+// there is nothing to renew or to expire: a new connection carries on. A run that
+// ended, or whose trust was taken back, has no access from then on, also if the
+// machine is trusted again and nobody asked in between.
 //
 // Which run asks is what the relay says. It checks that the command comes from the
 // run's own session, but the trust is in the machine's account as a whole: see
@@ -51,9 +53,10 @@ type Config struct {
 	// Notes is where the delivery of notes is recorded: the profile's run store.
 	// Without it OpBoardContext and OpBoardNote are not served.
 	Notes *runs.Manager
-	// Authorize reports why the agents on a machine may not use the board now, or
-	// nil. It is asked for each command.
-	Authorize func(ctx context.Context, machine string) error
+	// Authorize returns the trust under which agents on a machine may use the board
+	// now, or why they may not. Only runs with that runs.RemoteTarget.Trust may. It
+	// is asked for each command.
+	Authorize func(ctx context.Context, machine string) (trust string, err error)
 	// Enter, if set, waits until the board may be written, and returns what to
 	// call after.
 	Enter func(context.Context) (func(), error)
@@ -167,6 +170,12 @@ func (h *Host) serve(ctx context.Context, id remote.Identity, call remote.Call) 
 	if err != nil {
 		return remote.Reply{}, err
 	}
+	if h.cfg.Notes != nil {
+		// The command may write a note that could be taken for one left begun.
+		if err := h.settle(ctx, run); err != nil {
+			return remote.Reply{}, errNotes
+		}
+	}
 	h.mu.Lock()
 	closed, first := h.closed, h.first(run.ID+"/"+call.Operation)
 	h.mu.Unlock()
@@ -232,6 +241,15 @@ func (h *Host) enter(ctx context.Context, id remote.Identity) (_ context.Context
 		}
 		undo = append(undo, done)
 	}
+	if h.cfg.Notes != nil {
+		unlock, err := h.cfg.Notes.LockRemoteNotes(ctx)
+		if err != nil && ctx.Err() == nil {
+			return nil, nil, errNotes
+		} else if err != nil {
+			return nil, nil, errBusy
+		}
+		undo = append(undo, unlock)
+	}
 	return ctx, release, nil
 }
 
@@ -283,11 +301,14 @@ func (h *Host) allow(ctx context.Context, id remote.Identity, run runs.Run) erro
 	if !run.Live() {
 		return refuse(remote.CodeNotAuthorized, "this session has ended in Lunar")
 	}
-	if err := h.cfg.Authorize(ctx, id.Machine); err != nil {
-		if ctx.Err() != nil {
-			return errBusy
-		}
+	trust, err := h.cfg.Authorize(ctx, id.Machine)
+	switch {
+	case err != nil && ctx.Err() != nil:
+		return errBusy
+	case err != nil:
 		return refuse(remote.CodeNotAuthorized, "Lunar's user does not trust this machine with the board")
+	case trust == "" || run.Remote.Trust != trust:
+		return refuse(remote.CodeNotAuthorized, "the trust that this session was started under was taken back; a new session is needed")
 	}
 	return nil
 }

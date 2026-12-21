@@ -19,6 +19,7 @@
 package consent
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,10 @@ const version = 1
 // Board is the user's trust in the account on a machine, and so in all agents
 // there, with the board.
 type Board struct {
+	// ID tells this trust from any given before or after it. Put sets it. A
+	// session keeps the trust that it was started with: once that was taken back,
+	// trusting the machine again is not for that session.
+	ID        string        `json:"id"`
 	Remote    deploy.Remote `json:"remote"`
 	GrantedAt time.Time     `json:"grantedAt"`
 }
@@ -49,7 +54,7 @@ type Record struct {
 // Trusted reports whether agents on the machine may use the board: trust given
 // to the same machine and account as the relay is.
 func (r Record) Trusted() bool {
-	return r.Board != nil && !r.Board.GrantedAt.IsZero() && r.Board.Remote == r.Relay.Remote
+	return r.Board != nil && r.Board.ID != "" && !r.Board.GrantedAt.IsZero() && r.Board.Remote == r.Relay.Remote
 }
 
 type file struct {
@@ -111,10 +116,16 @@ func (s *Store) Get(machine string) (Record, bool, error) {
 	return r, ok, err
 }
 
-// Put replaces what was agreed to on the machine that r.Relay is for.
+// Put replaces what was agreed to on the machine that r.Relay is for. Trust with
+// the board is a new one each time.
 func (s *Store) Put(r Record) error {
 	if r.Relay.Installation != s.installation || r.Relay.Machine == "" || r.Relay.GrantedAt.IsZero() {
 		return errors.New("SSH consent: the agreement is not for this profile")
+	}
+	if r.Board != nil {
+		b := *r.Board
+		b.ID = rand.Text()
+		r.Board = &b
 	}
 	return s.update(func(m map[string]Record) bool { m[r.Relay.Machine] = r; return true })
 }

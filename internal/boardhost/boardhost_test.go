@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,13 +27,15 @@ type lab struct {
 	runs    *runs.Manager
 	host    *Host
 	mu      sync.Mutex
-	refusal error
+	trusted string // the trust that the user gives now, or none
+	grants  int
 	ops     int
 }
 
 func newLab(t *testing.T, change func(*Config)) *lab {
 	t.Helper()
 	l := &lab{t: t, root: t.TempDir()}
+	l.trust()
 	db, err := bdd.Init(t.Context(), bdd.InitOptions{DBPath: filepath.Join(mkdir(t, l.root, ".bdd"), "bdd.sqlite"), Prefix: "lab"})
 	if err != nil {
 		t.Fatal(err)
@@ -42,13 +45,16 @@ func newLab(t *testing.T, change func(*Config)) *lab {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.runs.Close() })
-	cfg := Config{Workspace: l.root, Run: l.runs.Run, Notes: l.runs, Authorize: func(_ context.Context, machine string) error {
+	cfg := Config{Workspace: l.root, Run: l.runs.Run, Notes: l.runs, Authorize: func(_ context.Context, machine string) (string, error) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if machine != here.Machine {
-			return errors.New("another machine")
+			return "", errors.New("another machine")
 		}
-		return l.refusal
+		if l.trusted == "" {
+			return "", errors.New("not trusted")
+		}
+		return l.trusted, nil
 	}}
 	if change != nil {
 		change(&cfg)
@@ -56,6 +62,39 @@ func newLab(t *testing.T, change func(*Config)) *lab {
 	l.host = New(cfg)
 	t.Cleanup(l.host.Close)
 	return l
+}
+
+// trust has the user trust the machine, anew each time.
+func (l *lab) trust() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.grants++
+	l.trusted = fmt.Sprint("trust", l.grants)
+}
+
+func (l *lab) revoke() {
+	l.mu.Lock()
+	l.trusted = ""
+	l.mu.Unlock()
+	if l.host != nil {
+		l.host.Revoke(here.Machine)
+	}
+}
+
+// restart is Lunar ending and starting again.
+func (l *lab) restart() {
+	l.t.Helper()
+	l.host.Close()
+	l.runs.Close()
+	var err error
+	if l.runs, err = runs.Open(l.t.Context(), l.root, runs.Options{SocketDir: l.t.TempDir()}); err != nil {
+		l.t.Fatal(err)
+	}
+	l.t.Cleanup(func() { l.runs.Close() })
+	cfg := l.host.cfg
+	cfg.Run, cfg.Notes = l.runs.Run, l.runs
+	l.host = New(cfg)
+	l.t.Cleanup(l.host.Close)
 }
 
 func mkdir(t *testing.T, elem ...string) string {
@@ -70,7 +109,7 @@ func mkdir(t *testing.T, elem ...string) string {
 func (l *lab) reserve(card string) runs.Run {
 	l.t.Helper()
 	run, err := l.runs.ReserveRemote(l.t.Context(), runs.Spec{CardID: card, Runtime: "claude", Mode: "auto"},
-		runs.RemoteTarget{Installation: here.Installation, Machine: here.Machine, Target: "t1", Label: "lab", Cwd: "/work"}, "k", nil)
+		runs.RemoteTarget{Installation: here.Installation, Machine: here.Machine, Target: "t1", Label: "lab", Cwd: "/work", Trust: l.trusted}, "k", nil)
 	if err != nil {
 		l.t.Fatal(err)
 	}
@@ -146,15 +185,15 @@ func TestOnlyALiveRunOfTheRelayMayUseTheBoard(t *testing.T) {
 	_, err = l.serve(here, launch)
 	l.refused(err, remote.CodeUnsupportedOp, remote.NotApplied)
 
-	// The user takes the trust back, and gives it again.
-	l.mu.Lock()
-	l.refusal = errors.New("revoked")
-	l.mu.Unlock()
+	// The user takes the trust back, and gives it again: not to the old sessions.
+	l.revoke()
 	_, err = l.serve(here, l.call(ref, "", create...))
 	l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
-	l.mu.Lock()
-	l.refusal = nil
-	l.mu.Unlock()
+	l.trust()
+	_, err = l.serve(here, l.call(ref, "", create...))
+	l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
+	run, other = l.reserve("card3"), l.reserve("card4")
+	ref = run.Remote.Ref(run.ID)
 	if out := l.cards(); strings.Contains(out, "from afar") {
 		t.Fatalf("a refused command ran: %s", out)
 	}

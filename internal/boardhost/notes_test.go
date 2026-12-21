@@ -3,6 +3,8 @@ package boardhost
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -84,12 +86,6 @@ func (l *lab) notices(run runs.Run) (out []string) {
 	return out
 }
 
-func (l *lab) trust(err error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.refusal = err
-}
-
 func TestContextIsTheRunsOwnCard(t *testing.T) {
 	l := newLab(t, nil)
 	run, other := l.card("mine"), l.card("theirs")
@@ -117,7 +113,7 @@ func TestContextIsTheRunsOwnCard(t *testing.T) {
 	if c, err := read(); err != nil || !c.Removed || len(c.Outputs) != 0 {
 		t.Fatalf("removed: %+v, %v", c, err)
 	}
-	l.trust(errors.New("revoked"))
+	l.revoke()
 	_, err = read()
 	l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
 }
@@ -146,68 +142,191 @@ func TestANoteIsAddedOncePerOperation(t *testing.T) {
 	}
 }
 
+// begin records a note as begun, as Lunar does just before it writes it.
+func (l *lab) begin(run runs.Run, op, body string) {
+	l.t.Helper()
+	rec := runs.RemoteNote{Operation: op, Digest: digest(run.CardID, []byte(body))}
+	notes, err := l.host.notes(l.t.Context(), run)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	for _, n := range notes {
+		rec.After = max(rec.After, n.ID)
+	}
+	if err := l.runs.BeginRemoteNote(l.t.Context(), run.ID, rec); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+// write adds a note to the board and records nothing.
+func (l *lab) write(run runs.Run, body string) {
+	l.t.Helper()
+	if _, err := l.host.run(l.t.Context(), run, remote.BoardArgs{Args: []string{"note", run.CardID, "--", body}}); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
 // Lunar ended between recording a note as begun and recording it as added.
 func TestANoteLeftBegunIsFoundOut(t *testing.T) {
 	l := newLab(t, nil)
 	run := l.card("c")
-	begin := func(op, body string) {
+	send := func(op, body string) {
 		t.Helper()
-		rec := runs.RemoteNote{Operation: op, Digest: digest(remote.BoardNote{Card: run.CardID, Body: []byte(body)})}
-		if err := l.runs.BeginRemoteNote(t.Context(), run.ID, rec); err != nil {
+		if err := l.note(run, op, body, true); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// Two with the same text, of which one reached the board.
-	begin("n1", "x")
-	begin("n2", "x")
-	l.do(run, "x", "note", run.CardID, "--stdin")
-	for _, op := range []string{"n2", "n1", "n2", "n1"} {
-		if err := l.note(run, op, "x", true); err != nil {
-			t.Fatal(err)
-		}
-	}
-	l.wantNotes(run, "x", "x")
+	// It had reached the board.
+	l.begin(run, "n1", "x")
+	l.write(run, "x")
+	l.restart()
+	send("n1", "x")
+	l.wantNotes(run, "x")
 
-	// Someone else's note with that text is not the run's.
-	begin("n3", "y")
-	l.do(l.reserve("other"), "", "note", run.CardID, "y")
-	if err := l.note(run, "n3", "y", true); err != nil {
-		t.Fatal(err)
-	}
-	l.wantNotes(run, "x", "x", "y", "y")
+	// It had not, and there are notes with its text: the run's, from before, and
+	// somebody else's, from after.
+	l.begin(run, "n2", "x")
+	l.do(l.reserve("other"), "", "note", run.CardID, "x")
+	send("n2", "x")
+	send("n2", "x")
+	l.wantNotes(run, "x", "x", "x")
+
+	// Another note, sent first, is not taken for it either.
+	l.begin(run, "n3", "x")
+	send("n4", "x")
+	send("n3", "x")
+	l.wantNotes(run, "x", "x", "x", "x", "x")
 
 	// One that did arrive is reported as added, also when the run may write no more.
-	begin("n4", "z")
-	begin("n5", "never")
-	l.do(run, "", "note", run.CardID, "z")
+	l.begin(run, "n5", "z")
+	l.write(run, "z")
 	if _, err := l.runs.OrphanRemote(t.Context(), run.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.note(run, "n4", "z", true); err != nil {
+	send("n5", "z")
+	l.begin(run, "n6", "never")
+	l.refused(l.note(run, "n6", "never", true), remote.CodeNotAuthorized, remote.NotApplied)
+	l.wantNotes(run, "x", "x", "x", "x", "x", "z")
+}
+
+// A crash came before the write, and the run then writes the same words with an
+// ordinary command, in whichever form, before its note is sent again.
+func TestAnotherCommandsNoteIsNotTakenForOneLeftBegun(t *testing.T) {
+	l := newLab(t, nil)
+	for _, args := range [][]string{{"note", "ID", "--", "same"}, {"note", "ID", "same"}, {"note", "--stdin=1", "ID"}, {"close", "ID", "same"}} {
+		for _, reached := range []bool{false, true} {
+			run := l.card(strings.Join(args, "_") + fmt.Sprint(reached))
+			want := []string{"same", "same"}
+			l.begin(run, "queued", "same")
+			if reached {
+				l.write(run, "same")
+			}
+			l.restart()
+			cmd := slices.Clone(args)
+			cmd[slices.Index(cmd, "ID")] = run.CardID
+			if r := l.do(run, "same", cmd...); r.Exit != 0 {
+				t.Fatalf("%q: %+v", args, r)
+			}
+			for range 2 {
+				if err := l.note(run, "queued", "same", true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Log(args, reached)
+			l.wantNotes(run, want...)
+		}
+	}
+}
+
+// Two Lunar processes of one data root do not write for a run at once.
+func TestNotesAreWrittenByOneProcessAtATime(t *testing.T) {
+	l := newLab(t, func(c *Config) { c.Timeout = 300 * time.Millisecond })
+	run := l.card("c")
+	other, err := runs.Open(t.Context(), l.root, runs.Options{SocketDir: t.TempDir()})
+	if err != nil {
 		t.Fatal(err)
 	}
-	l.refused(l.note(run, "n5", "never", true), remote.CodeNotAuthorized, remote.NotApplied)
-	l.wantNotes(run, "x", "x", "y", "y", "z")
+	defer other.Close()
+	release, err := other.LockRemoteNotes(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.refused(l.note(run, "n1", "x", true), remote.CodeBusy, remote.NotApplied)
+	_, err = l.serve(here, l.call(run.Remote.Ref(run.ID), "", "note", run.CardID, "x"))
+	l.refused(err, remote.CodeBusy, remote.NotApplied)
+	release()
+	if err := l.note(run, "n1", "x", true); err != nil {
+		t.Fatal(err)
+	}
+	l.wantNotes(run, "x")
+}
+
+// The trust is taken back and given again while the relay is away, so that nobody
+// asks in between.
+func TestNewTrustIsNotForNotesQueuedBefore(t *testing.T) {
+	for name, between := range map[string]func(*lab){"running": func(*lab) {}, "restarted": (*lab).restart} {
+		t.Run(name, func(t *testing.T) {
+			l := newLab(t, nil)
+			run := l.card("c")
+			l.begin(run, "arrived", "on the board")
+			l.write(run, "on the board")
+			l.revoke()
+			between(l)
+			l.trust()
+			between(l)
+
+			for range 2 {
+				l.refused(l.note(run, "unseen", "my findings", true), remote.CodeNotAuthorized, remote.NotApplied)
+			}
+			if err := l.note(run, "arrived", "on the board", true); err != nil {
+				t.Fatalf("a note that was added before: %v", err)
+			}
+			for _, args := range [][]string{{"list"}, {"note", run.CardID, "--", "later"}} {
+				_, err := l.serve(here, l.call(run.Remote.Ref(run.ID), "", args...))
+				l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
+			}
+			got := l.notices(run)
+			if len(got) != 1 || !strings.Contains(got[0], "my findings") || !strings.Contains(got[0], "taken back") {
+				t.Fatalf("notices %q", got)
+			}
+			l.wantNotes(run, "on the board")
+
+			// A session started since then has access.
+			next := l.card("next")
+			if err := l.note(next, "n1", "fresh", true); err != nil {
+				t.Fatal(err)
+			}
+			l.wantNotes(next, "fresh")
+		})
+	}
+	// Nor has a run any access that was reserved without a trust.
+	l := newLab(t, nil)
+	l.revoke()
+	run := l.reserve("card1")
+	l.trust()
+	_, err := l.serve(here, l.call(run.Remote.Ref(run.ID), "", "list"))
+	l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
 }
 
 func TestARefusedNoteStaysRefusedAndIsShown(t *testing.T) {
 	l := newLab(t, nil)
-	run := l.card("c")
-	l.trust(errors.New("revoked"))
+	untrusted := l.card("untrusted")
+	l.revoke()
 	// Its agent waits for this answer and is told.
-	l.refused(l.note(run, "direct", "told", false), remote.CodeNotAuthorized, remote.NotApplied)
+	l.refused(l.note(untrusted, "direct", "told", false), remote.CodeNotAuthorized, remote.NotApplied)
 	for range 2 {
-		l.refused(l.note(run, "n1", "my findings", true), remote.CodeNotAuthorized, remote.NotApplied)
+		l.refused(l.note(untrusted, "n1", "my findings", true), remote.CodeNotAuthorized, remote.NotApplied)
 	}
-	l.trust(nil)
+	l.trust()
 	// New trust is not for what was refused.
-	l.refused(l.note(run, "n1", "my findings", true), remote.CodeNotAuthorized, remote.NotApplied)
-	l.wantNotes(run)
-	got := l.notices(run)
-	if len(got) != 1 || !strings.Contains(got[0], "my findings") || !strings.Contains(got[0], run.CardID) || !strings.Contains(got[0], "does not trust") {
+	l.refused(l.note(untrusted, "n1", "my findings", true), remote.CodeNotAuthorized, remote.NotApplied)
+	l.wantNotes(untrusted)
+	got := l.notices(untrusted)
+	if len(got) != 1 || !strings.Contains(got[0], "my findings") || !strings.Contains(got[0], untrusted.CardID) || !strings.Contains(got[0], "does not trust") {
 		t.Fatalf("notices %q", got)
 	}
 
+	run := l.card("c")
 	l.refused(l.noteOn(here, run, "lab-other", "n2", "astray", true), remote.CodeInvalidArgs, remote.NotApplied)
 	l.refused(l.note(run, "n3", "", true), remote.CodeInvalidArgs, remote.NotApplied)
 	if err := l.note(run, "n4", "kept", true); err != nil {
@@ -219,14 +338,14 @@ func TestARefusedNoteStaysRefusedAndIsShown(t *testing.T) {
 	if err := l.note(run, "n6", "too late", false); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("a direct note to a removed card: %v", err)
 	}
-	if got := l.notices(run); len(got) != 4 || !strings.Contains(got[3], "removed") {
+	if got := l.notices(run); len(got) != 3 || !strings.Contains(got[2], "removed") {
 		t.Fatalf("notices %q", got)
 	}
 
 	// Another relay cannot write to the run's transcript either.
 	other := remote.Identity{Installation: here.Installation, Machine: "m2"}
 	l.refused(l.noteOn(other, run, run.CardID, "n7", "from elsewhere", true), remote.CodeNotAuthorized, remote.NotApplied)
-	if got := l.notices(run); len(got) != 4 {
+	if got := l.notices(run); len(got) != 3 {
 		t.Fatalf("notices %q", got)
 	}
 }

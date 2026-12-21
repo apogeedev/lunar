@@ -35,9 +35,13 @@ type desk struct {
 	mu   sync.Mutex
 	// after, if set, runs once a command has run and before its answer is sent.
 	after func(ctx context.Context)
+	// busy refuses notes for now.
+	busy bool
 	// afterNote is the same for a note.
 	afterNote func(ctx context.Context)
-	trust     bool
+	// trust is the user's, or empty.
+	trust  string
+	grants int
 	// shells take the jobs of each run's agent, by run.
 	shells map[string]*os.File
 	jobs   atomic.Int64
@@ -45,15 +49,16 @@ type desk struct {
 
 func (m *machine) desk() *desk {
 	m.t.Helper()
-	d := &desk{machine: m, root: tempHome(m.t), trust: true, shells: map[string]*os.File{}}
+	d := &desk{machine: m, root: tempHome(m.t), shells: map[string]*os.File{}}
 	initBoard(m.t, d.root, "lab")
-	d.host = boardhost.New(boardhost.Config{Workspace: d.root, Run: m.local.Run, Notes: m.local, Authorize: func(context.Context, string) error {
+	d.setTrust(true)
+	d.host = boardhost.New(boardhost.Config{Workspace: d.root, Run: m.local.Run, Notes: m.local, Authorize: func(context.Context, string) (string, error) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		if !d.trust {
-			return errors.New("not trusted")
+		if d.trust == "" {
+			return "", errors.New("not trusted")
 		}
-		return nil
+		return d.trust, nil
 	}})
 	m.t.Cleanup(d.host.Close)
 	return d
@@ -80,6 +85,12 @@ func (d *desk) attach() *link {
 	own := d.host.Handler(d.id)
 	c, err := remote.Dial(ctx, at, remote.Config{Identity: d.id, Limits: runsync.Limits, Capabilities: []string{remote.CapabilityBoard, remote.CapabilityBoardSync},
 		Handler: remote.HandlerFunc(func(ctx context.Context, call remote.Call) (remote.Reply, error) {
+			d.mu.Lock()
+			busy := d.busy && call.Op == remote.OpBoardNote
+			d.mu.Unlock()
+			if busy {
+				return remote.Reply{}, remote.Errorf(remote.CodeBusy, remote.NotApplied, "not now")
+			}
 			reply, err := own.ServeCall(ctx, call)
 			d.mu.Lock()
 			after := map[string]func(context.Context){remote.OpBoard: d.after, remote.OpBoardNote: d.afterNote}[call.Op]
@@ -356,19 +367,17 @@ func TestAgentsUseTheBoardOfTheirProfile(t *testing.T) {
 		t.Fatal("the other session changed")
 	}
 
-	// Trust taken back holds at once, and so does the end of a run.
-	d.mu.Lock()
-	d.trust = false
-	d.mu.Unlock()
-	d.bdd(run, "", "list").want(t, "without trust", 1, "", "nothing was done")
-	d.mu.Lock()
-	d.trust = true
-	d.mu.Unlock()
+	// The end of a run ends its access.
 	if _, err := d.local.OrphanRemote(t.Context(), other.ID); err != nil {
 		t.Fatal(err)
 	}
 	d.bdd(other, "", "list").want(t, "orphaned", 1, "", "ended")
 	d.bdd(run, "", "list").want(t, "the run beside it", 0, card.ID, "")
+	// So does taking back the trust, at once and for good.
+	d.setTrust(false)
+	d.bdd(run, "", "list").want(t, "without trust", 1, "", "nothing was done")
+	d.setTrust(true)
+	d.bdd(run, "", "list").want(t, "under new trust", 1, "", "taken back")
 	cmd, result = d.prepare(run, "list")
 	reply, err := l.stop(run, "stop-1")
 	decode(t, reply, err)

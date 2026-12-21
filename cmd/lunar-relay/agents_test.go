@@ -32,6 +32,8 @@ type machine struct {
 	l     relay.Layout
 	local *runs.Manager
 	env   []string // of its relay
+	// trusted is the trust that runs are reserved under.
+	trusted string
 }
 
 func newMachine(t *testing.T) *machine {
@@ -197,7 +199,7 @@ func isEnded(st remote.RunStatus) bool { return st.State == remote.RunEnded && s
 func (m *machine) reserve(card string) runs.Run {
 	m.t.Helper()
 	run, err := m.local.ReserveRemote(context.Background(), runs.Spec{CardID: card, Runtime: "fixture", Mode: "auto"},
-		runs.RemoteTarget{Installation: m.id.Installation, Machine: m.id.Machine, Target: "t1", Label: "lab", Cwd: m.work}, "k", nil)
+		runs.RemoteTarget{Installation: m.id.Installation, Machine: m.id.Machine, Target: "t1", Label: "lab", Cwd: m.work, Trust: m.trusted}, "k", nil)
 	if err != nil {
 		m.t.Fatal(err)
 	}

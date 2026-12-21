@@ -263,7 +263,9 @@ that uses it, which `launch.RemoteKickoff` counts on.
   it (`internal/boardhost`): the run must be reserved for the relay of this
   connection, its generation must match, it must not have ended or been orphaned
   here, and the machine must be trusted with the board
-  ([consent](SSH_SETUP_API.md#consent)). The call carries no credential, so none can
+  ([consent](SSH_SETUP_API.md#consent)) by the same trust that the run was started
+  under. Trust that is taken back and given again is another one: runs from before
+  stay refused, also if none of them asked in between and across restarts. The call carries no credential, so none can
   leak, expire or need renewal: after a reconnect the same checks apply to the new
   connection. Taking back the trust or removing the machine also cancels commands
   under way and waits for them, and so does closing the profile.
@@ -289,7 +291,7 @@ that uses it, which `launch.RemoteKickoff` counts on.
 
 | Code | Outcome | Meaning |
 | --- | --- | --- |
-| `not_authorized` | `not_applied` | The run is unknown here or has ended, or the machine is not trusted |
+| `not_authorized` | `not_applied` | The run is unknown here or has ended, the machine is not trusted, or the run is from before the trust that it has now |
 | `invalid_args` | `not_applied` | Not a command, or over a limit |
 | `input_needed` | `not_applied` | The command reads its stdin, and `stdin` was null |
 | `busy`, `closing`, `storage_failed` | `not_applied` | Its turn did not come in time; the profile is closing; the runs cannot be read |
@@ -312,17 +314,23 @@ number of connections and restarts of either side, and the controller adds it on
 
 - The controller records each note in the profile's run store (`remote_notes`): begun,
   before it writes to the board, then added or refused. The board is another
-  database, so a note that a crash left begun is looked for on the board, by the run's
-  actor, its text and the card's last note before it. A note known to be another
-  operation's is passed over, so equal texts stay as many notes as were written.
-- `not_authorized` (ended, orphaned or unknown run, or no trust), `not_found` (the card
+  database, so a crash can leave a note begun. Before anything else is written for that
+  run, by `board.run` as well, the controller finds out whether the note is on the
+  board: by the run's actor, its text and the card's last note before it. The run has
+  written nothing in between, so no other note of it can be taken for this one, and
+  equal texts stay as many notes as were written. Several Lunar processes of one data
+  root take turns for this (`runs/notes.lock`).
+- `not_authorized` (ended, orphaned or unknown run, no trust, or not the trust it was started under), `not_found` (the card
   was removed) and `invalid_args` refuse a queued note **for good**. The refusal is
-  recorded: trusting the machine again does not deliver it. The controller adds a
+  recorded: trusting the machine again does not deliver it, whether or not the note had
+  been sent by then. The controller adds a
   `notice` with the reason and the note to the run's transcript, also if the run has
   ended, so that the user sees it. Only a run that is not this relay's gets none.
 - A note that was in fact added is answered as added, also when the run may write no
   more.
 - Any other failure means: send it again later.
+- A relay sends no other command of a run while one of its notes waits, except to read
+  the run's card or `prime`.
 - Only notes are repeated. No other command is ever queued or replayed.
 
 ## Readiness

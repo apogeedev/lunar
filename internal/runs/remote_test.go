@@ -76,7 +76,7 @@ func (f *remoteFixture) tmuxCalls() string {
 
 var labTarget = RemoteTarget{
 	Installation: "i0123456789abcdef0123456789abcdef", Machine: "m0123456789abcdef0123456789abcdef",
-	Target: "t0123456789abcdef0123456789abcdef", Label: "lab: work", Cwd: "/srv/work",
+	Target: "t0123456789abcdef0123456789abcdef", Label: "lab: work", Cwd: "/srv/work", Trust: "trust1",
 }
 
 func remoteSpec(card string) Spec {
@@ -177,10 +177,10 @@ func TestRemoteReservationHoldsTheCard(t *testing.T) {
 		where RemoteTarget
 	}{
 		"local directory":    {Spec{CardID: "d", Runtime: "claude", Cwd: "/tmp"}, labTarget},
-		"relative directory": {remoteSpec("d"), RemoteTarget{labTarget.Installation, labTarget.Machine, labTarget.Target, "", "srv"}},
-		"unclean directory":  {remoteSpec("d"), RemoteTarget{labTarget.Installation, labTarget.Machine, labTarget.Target, "", "/srv/../etc"}},
-		"no machine":         {remoteSpec("d"), RemoteTarget{labTarget.Installation, "", labTarget.Target, "", "/srv"}},
-		"machine with colon": {remoteSpec("d"), RemoteTarget{labTarget.Installation, "m:1", labTarget.Target, "", "/srv"}},
+		"relative directory": {remoteSpec("d"), RemoteTarget{labTarget.Installation, labTarget.Machine, labTarget.Target, "", "srv", ""}},
+		"unclean directory":  {remoteSpec("d"), RemoteTarget{labTarget.Installation, labTarget.Machine, labTarget.Target, "", "/srv/../etc", ""}},
+		"no machine":         {remoteSpec("d"), RemoteTarget{labTarget.Installation, "", labTarget.Target, "", "/srv", ""}},
+		"machine with colon": {remoteSpec("d"), RemoteTarget{labTarget.Installation, "m:1", labTarget.Target, "", "/srv", ""}},
 	} {
 		if _, err := f.m.ReserveRemote(ctx, tc.spec, tc.where, "", nil); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: %v", name, err)

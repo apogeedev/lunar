@@ -74,8 +74,36 @@ func TestConsentIsSeparateAndRevocable(t *testing.T) {
 	}
 }
 
+func TestTrustGivenAgainIsAnother(t *testing.T) {
+	s := open(t, t.TempDir(), "ione")
+	seen := map[string]bool{}
+	for _, revoke := range []func(string) error{s.RevokeBoard, s.Revoke, s.Revoke} {
+		// The same agreement in every other way, its time included.
+		if err := s.Put(record("ione", "m1", "a")); err != nil {
+			t.Fatal(err)
+		}
+		r, _ := get(t, s, "m1")
+		if again, _ := get(t, s, "m1"); !r.Trusted() || again.Board.ID != r.Board.ID || seen[r.Board.ID] {
+			t.Fatalf("trust %+v after %v", r.Board, seen)
+		}
+		seen[r.Board.ID] = true
+		if err := revoke("m1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One without an ID cannot be told from another.
+	r := record("ione", "m1", "a")
+	if r.Trusted() {
+		t.Error("trust without an ID holds")
+	}
+}
+
 func TestBoardTrustIsForOneIdentity(t *testing.T) {
 	r := record("ione", "m1", "a")
+	r.Board.ID = "trust1"
+	if !r.Trusted() {
+		t.Error("no trust")
+	}
 	r.Relay.Remote.Host = "b"
 	if r.Trusted() {
 		t.Error("trust carried over to another machine")

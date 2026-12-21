@@ -270,34 +270,36 @@ func (s *sshAccess) PrepareLaunch(ctx context.Context, id board.TargetID) (board
 	if err != nil {
 		return board.RemoteLaunch{}, err
 	}
-	if err := s.launchable(l.Machine, l.Destination); err != nil {
+	if l.BoardTrust, err = s.launchable(l.Machine, l.Destination); err != nil {
 		return board.RemoteLaunch{}, err
 	}
 	return l, nil
 }
 
-func (s *sshAccess) launchable(id board.MachineID, destination string) error {
+// launchable returns the trust in a machine that its agents run under, or why
+// nothing may be launched there.
+func (s *sshAccess) launchable(id board.MachineID, destination string) (trust string, err error) {
 	r, ok, err := s.agreed(id, destination)
 	switch {
 	case err != nil:
-		return err
+		return "", err
 	case !ok:
-		return ErrRelayConsent
+		return "", ErrRelayConsent
 	case !r.Trusted():
-		return ErrBoardTrust
+		return "", ErrBoardTrust
 	}
 	if snap, ok := s.manager.Snapshot(s.key(id)); ok && snap.Problem != nil && snap.Problem.Code == codeIdentityChanged {
-		return ErrIdentityChanged
+		return "", ErrIdentityChanged
 	}
-	return nil
+	return r.Board.ID, nil
 }
 
-// boardAccess reports why agents on a machine may not use the board now, or nil:
-// what a launch there needs, without its directory.
-func (s *sshAccess) boardAccess(ctx context.Context, machine string) error {
+// boardAccess returns the trust under which agents on a machine may use the board
+// now, or why they may not: what a launch there needs, without its directory.
+func (s *sshAccess) boardAccess(ctx context.Context, machine string) (trust string, err error) {
 	m, err := s.machine(ctx, board.MachineID(machine))
 	if err != nil {
-		return err
+		return "", err
 	}
 	return s.launchable(m.ID, m.Destination)
 }
@@ -359,7 +361,8 @@ func (s *sshAccess) Refresh(ctx context.Context, id board.MachineID) (sshMachine
 }
 
 // RevokeTrust takes back the trust in a machine with the board. The relay and
-// what runs there stay, but its agents have no access to the board any more.
+// what runs there stay, but its agents have no access to the board any more, also
+// if the machine is trusted again: that is for sessions started from then on.
 func (s *sshAccess) RevokeTrust(ctx context.Context, id board.MachineID) (sshMachine, error) {
 	s.admin.Lock()
 	defer s.admin.Unlock()

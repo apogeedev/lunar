@@ -107,6 +107,9 @@ type RemoteLaunch struct {
 	Target         TargetID
 	Dir            string
 	PermissionMode PermissionMode
+	// BoardTrust is the user's trust in the machine that the run is started under,
+	// for runs.RemoteTarget. The board does not know of it and leaves it empty.
+	BoardTrust string
 }
 
 // newID returns prefix and 32 random hex digits.

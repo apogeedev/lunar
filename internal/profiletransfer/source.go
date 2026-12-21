@@ -290,7 +290,7 @@ func busy(root string, err error) error {
 }
 
 // supervision files that a writer holds a flock on.
-var supervision = [][]string{{"runs", "lock"}, {"runs", "summaries.lock"}}
+var supervision = [][]string{{"runs", "lock"}, {"runs", "summaries.lock"}, {"runs", "notes.lock"}}
 
 // probeWriters looks for a live Lunar process without taking or changing
 // anything: a held supervision lock, or a file lock on a database or its

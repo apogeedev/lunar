@@ -95,6 +95,9 @@ func TestSSHAgentsUseTheBoardWhileTrusted(t *testing.T) {
 	target := *v.Target
 	where := runs.RemoteTarget{Installation: app.ssh.installation, Machine: string(target.Machine), Target: string(target.ID), Label: "lab", Cwd: target.Path}
 	reserve := func(card string) runs.Run {
+		if l, err := app.ssh.PrepareLaunch(t.Context(), target.ID); err == nil {
+			where.Trust = l.BoardTrust
+		}
 		run, err := app.Runs.ReserveRemote(t.Context(), runs.Spec{CardID: card, Runtime: "claude", Mode: "auto"}, where, "k", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -112,6 +115,9 @@ func TestSSHAgentsUseTheBoardWhileTrusted(t *testing.T) {
 		p.until(p.confirm(v, `"board":true`).ID, setupDone)
 	}
 	authorize()
+	_, err = relays.bdd(run, "op1b", "list")
+	wantNoAccess(t, "started without trust", err)
+	run = reserve("card1b")
 	r, err := relays.bdd(run, "op2", "create", "from afar", "--description", "d")
 	if err != nil || r.Exit != 0 {
 		t.Fatalf("%+v, %v", r, err)
@@ -136,7 +142,17 @@ func TestSSHAgentsUseTheBoardWhileTrusted(t *testing.T) {
 	if err := p.launch(target.ID); !errors.Is(err, ErrBoardTrust) {
 		t.Fatal(err)
 	}
+	// Nobody asks between these two.
+	before := run
 	authorize()
+	run = reserve("card1c")
+	p.do("DELETE", "/api/ssh/machines/"+string(target.Machine)+"/trust", "", http.StatusOK, nil)
+	authorize()
+	for _, old := range []runs.Run{before, run} {
+		_, err = relays.bdd(old, "op4"+old.ID, "list")
+		wantNoAccess(t, "trusted again", err)
+	}
+	run = reserve("card1d")
 	if r, err := relays.bdd(run, "op4", "list"); err != nil || !strings.Contains(string(r.Stdout), "from afar") {
 		t.Fatalf("trusted again: %+v, %v", r, err)
 	}
@@ -195,16 +211,16 @@ func TestSSHRemovedMachineHasNoBoardAccess(t *testing.T) {
 	v := p.until(p.add("~/work/app").ID, setupConfirm)
 	v = p.until(p.confirm(v, `"relay":true,"board":true`).ID, setupDone)
 	id := v.Target.Machine
-	if err := app.ssh.boardAccess(t.Context(), string(id)); err != nil {
+	if _, err := app.ssh.boardAccess(t.Context(), string(id)); err != nil {
 		t.Fatal(err)
 	}
 	p.do("DELETE", "/api/ssh/machines/"+string(id), "", http.StatusNoContent, nil)
-	if err := app.ssh.boardAccess(t.Context(), string(id)); !errors.Is(err, board.ErrMachineNotFound) {
+	if _, err := app.ssh.boardAccess(t.Context(), string(id)); !errors.Is(err, board.ErrMachineNotFound) {
 		t.Fatal(err)
 	}
 	v = p.until(p.add("~/work/app").ID, setupConfirm)
 	p.until(p.confirm(v, `"relay":true,"board":false`).ID, setupDone)
-	if err := app.ssh.boardAccess(t.Context(), string(id)); !errors.Is(err, ErrBoardTrust) {
+	if _, err := app.ssh.boardAccess(t.Context(), string(id)); !errors.Is(err, ErrBoardTrust) {
 		t.Fatal(err)
 	}
 }

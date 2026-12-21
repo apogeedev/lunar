@@ -60,7 +60,12 @@ func (d *desk) waitNotes(card string, want ...string) {
 func (d *desk) setTrust(on bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.trust = on
+	d.trust = ""
+	if on {
+		d.grants++
+		d.trust = fmt.Sprint("trust", d.grants)
+	}
+	d.trusted = d.trust // what reserve starts runs under
 }
 
 func (d *desk) onNote(f func(context.Context)) {
@@ -387,13 +392,53 @@ func TestQueuedNotesThatCannotBeAdded(t *testing.T) {
 	}
 	d.setTrust(true)
 	l = d.attach()
-	d.bdd(untrusted, "", "note", untrusted.CardID, "trusted again").want(t, "trusted again", 0, untrusted.CardID, "")
+	d.bdd(untrusted, "", "note", untrusted.CardID, "trusted again").want(t, "trusted again", 1, "", "taken back")
 	time.Sleep(3 * time.Second)
-	d.waitNotes(untrusted.CardID, "from "+untrusted.ID, "trusted again")
+	d.waitNotes(untrusted.CardID, "from "+untrusted.ID)
 	if bodies, _ := d.notes(orphaned.CardID); len(bodies) != 0 {
 		t.Errorf("an ended session wrote %q", bodies)
 	}
-	d.finish(l, untrusted, removed, orphaned)
+
+	// The trust is taken back and given again before anyone asks.
+	unaware := d.start(l, d.create("d", "d"))
+	l.cut()
+	d.bdd(unaware, "", "note", unaware.CardID, "under old trust").want(t, "queue", 0, unaware.CardID, "pending")
+	d.setTrust(false)
+	d.setTrust(true)
+	l = d.attach()
+	waitFor(t, "the user to be told", 20*time.Second, func() bool { return strings.Contains(notices(unaware), "under old trust") })
+	d.bdd(unaware, "", "note", unaware.CardID, "--", "more").want(t, "an old session", 1, "", "taken back")
+	d.waitNotes(unaware.CardID)
+	fresh := d.start(l, d.create("e", "d"))
+	d.bdd(fresh, "", "note", fresh.CardID, "under new trust").want(t, "a new session", 0, fresh.CardID, "")
+	d.finish(l, untrusted, removed, orphaned, unaware, fresh)
+}
+
+// TestNoCommandPassesAWaitingNote has Lunar connected and not take a note yet.
+func TestNoCommandPassesAWaitingNote(t *testing.T) {
+	t.Parallel()
+	d := newMachine(t).desk()
+	card := d.create("my card", "the plan")
+	l := d.attach()
+	run := d.start(l, card)
+	setBusy := func(on bool) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.busy = on
+	}
+	setBusy(true)
+	d.bdd(run, "", "note", card, "same").want(t, "the first", 0, card, "pending")
+	for _, args := range [][]string{{"note", card, "--", "same"}, {"note", "--stdin=1", card}, {"close", card, "same"}, {"update", card, "--title", "x"}, {"list"}} {
+		d.bdd(run, "same", args...).want(t, strings.Join(args, " "), 1, "", "not on the board yet, and no command may pass them; nothing was done")
+	}
+	// Its own card can be read, and the answer says what is missing.
+	d.bdd(run, "", "show", card).want(t, "show", 0, "the plan", "1 of this session's notes pending")
+	d.waitNotes(card)
+	setBusy(false)
+	d.bdd(run, "", "note", card, "--", "same").want(t, "the second", 0, card, "")
+	time.Sleep(3 * time.Second)
+	d.waitNotes(card, "same", "same")
+	d.finish(l, run)
 }
 
 func (o outcome) stderrHas(t *testing.T, texts ...string) {

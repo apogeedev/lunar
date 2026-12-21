@@ -36,6 +36,10 @@ included, runs as the same user, and one that sets out to can take over a run th
 has access and act as it. Whoever asks for this trust should say so. See
 [what the relay checks](SSH_RELAY_SUPERVISOR.md#the-bdd-command).
 
+Trust in the board is for the sessions started under it. Once taken back it is over
+for them: trusting the machine again gives access to sessions started from then on, and
+notes that an older one had waiting are refused and shown in its transcript.
+
 They are stored in `ssh/consent.json` of the data root. Exports and imports do
 not copy it, and a folder copied by hand does not match it, so a copied profile
 asks again. Removing a machine revokes both.
@@ -110,7 +114,7 @@ runs in the background. Read it until `state` settles, about every 300 ms.
 | `GET /api/ssh/aliases` | `200 {"aliases": ["lab"]}`, literal `Host` names only |
 | `GET /api/ssh/machines` | `200 {"machines": [machine]}`, from what is cached. Contacts nothing |
 | `POST /api/ssh/machines/{machine}/refresh`, no body | `200` machine, also when it is offline. `409 relay_consent_required` contacts nothing |
-| `DELETE /api/ssh/machines/{machine}/trust` | `200` machine, without trust in the board. The relay stays |
+| `DELETE /api/ssh/machines/{machine}/trust` | `200` machine, without trust in the board, for good for the sessions there. The relay stays |
 | `DELETE /api/ssh/machines/{machine}` | `204`. Forgets it, its directories and all consent. Changes nothing on the machine. `409 machine_busy` while a run there has not ended |
 
 ```json
@@ -313,7 +317,9 @@ first three. For `plan_changed` the package lists may have been refreshed:
 - `sshAccess.PrepareLaunch(ctx, target)` is the only way to a remote launch. It
   fails with `ErrRelayConsent`, `ErrBoardTrust` or `ErrIdentityChanged`, reads the
   consent from disk, and contacts nothing. Call it when the run is reserved and
-  again before the launch is sent.
+  again before the launch is sent. Its `BoardTrust` goes into
+  `runs.RemoteTarget.Trust` at the reservation. Without it, or if the second call gives
+  another one, the run has no access to the board: do not launch it.
 - `sshAccess.Lease(ctx, machine)` gives the connection. The directory still has to
   pass `remote.ValidateDir` before each launch.
 - Agents get their board access from the connection itself: `sshAccess` serves
