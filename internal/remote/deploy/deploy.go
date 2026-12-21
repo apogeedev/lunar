@@ -48,6 +48,9 @@ const (
 	// startTimeout bounds attaching and the handshake. The relay itself gives
 	// up on starting a supervisor sooner, and says why.
 	startTimeout = 45 * time.Second
+	// holdMargin is how much longer than Connect an installer may hold the lock
+	// on the machine, before it takes it that nobody is there any more.
+	holdMargin = time.Minute
 	// maxPlans bounds the plans waiting for an answer.
 	maxPlans = 64
 )
@@ -219,7 +222,7 @@ func (d *Deployer) Prepare(ctx context.Context, t Target) (Plan, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
-	x, err := d.script(ctx, t.Destination, checkScript, b)
+	x, err := d.script(ctx, t.Destination, checkScript, b, startTimeout)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -501,7 +504,11 @@ func attachFailure(ctx context.Context, stream *openssh.Stream, err error) error
 // install makes sure that b is on the machine and whole, and reports whether it
 // had to be sent.
 func (d *Deployer) install(ctx context.Context, dest, arch string, b build, progress func(Stage)) (bool, error) {
-	x, err := d.script(ctx, dest, installScript, b)
+	hold := DefaultTimeout
+	if end, ok := ctx.Deadline(); ok {
+		hold = time.Until(end)
+	}
+	x, err := d.script(ctx, dest, installScript, b, hold+holdMargin)
 	if err != nil {
 		return false, err
 	}
@@ -549,10 +556,13 @@ func (d *Deployer) install(ctx context.Context, dest, arch string, b build, prog
 	if err != nil {
 		return false, err
 	}
-	if answer != "installed" {
-		return false, unexpected(answer)
+	switch answer {
+	case "installed":
+		return true, nil
+	case "present":
+		return false, nil // another installer was first
 	}
-	return true, nil
+	return false, unexpected(answer)
 }
 
 // exchange is a script at work on the machine.
@@ -562,13 +572,13 @@ type exchange struct {
 	out    *bufio.Reader
 }
 
-func (d *Deployer) script(ctx context.Context, dest, script string, b build) (*exchange, error) {
+func (d *Deployer) script(ctx context.Context, dest, script string, b build, hold time.Duration) (*exchange, error) {
 	stream, err := d.SSH.OpenScript(ctx, dest, script)
 	if err != nil {
 		return nil, err
 	}
 	context.AfterFunc(ctx, func() { stream.Close() })
-	if _, err := io.WriteString(stream, b.dir+"\n"+b.artifact.SHA256+"\n"); err != nil {
+	if _, err := io.WriteString(stream, fmt.Sprintf("%s\n%s\n%d\n", b.dir, b.artifact.SHA256, int(hold.Seconds()))); err != nil {
 		<-stream.Done()
 		return nil, (&exchange{ctx: ctx, stream: stream}).ended()
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/relay/journal"
 	"github.com/apogeedev/lunar/internal/remote"
 )
@@ -59,6 +59,10 @@ type Options struct {
 	Logf func(format string, args ...any)
 	// Journal configures the relay's record of events.
 	Journal journal.Options
+	// Adapters are the runtimes this relay can run, by name. Without any it
+	// runs no agents: it neither serves run.launch and run.stop nor announces
+	// them.
+	Adapters map[string]launch.Adapter
 }
 
 // Supervisor is a running relay: it holds the lock and listens on the socket
@@ -81,10 +85,17 @@ type Supervisor struct {
 	handingOver bool
 	// handover wakes Run once the granted controller left, or had its time.
 	handover chan struct{}
+	// commands counts the launches and stops ever admitted, and serving those
+	// being answered. A handover is granted only if neither tells of one since
+	// it began to look for work, and none is admitted once it is granted.
+	commands uint64
+	serving  int
 
 	journalMu sync.Mutex
 	journal   *journal.Journal // nil until it could be opened
 	stopped   bool             // the lock is being released: open it no more
+
+	agents *agents // nil without adapters
 }
 
 // Start prepares the layout, takes the lock, removes a socket a dead
@@ -133,14 +144,26 @@ func Start(opts Options) (*Supervisor, error) {
 		} else if err != nil {
 			opts.Logf("%v", err)
 		}
+		if len(opts.Adapters) > 0 {
+			s.agents = newAgents(l, opts.Adapters, s.Journal, opts.Logf)
+			s.agents.start()
+		}
 		return s.listen()
 	}(); err != nil {
+		s.stopAgents()
 		s.closeJournal()
 		lock.release()
 		return nil, err
 	}
 	opts.Logf("relay %s (%s) instance %s listening on %s", l.Key, opts.Hint, s.instance, l.Socket)
 	return s, nil
+}
+
+// stopAgents ends the work on the agents, which go on in tmux.
+func (s *Supervisor) stopAgents() {
+	if s.agents != nil {
+		s.agents.stop()
+	}
 }
 
 // Instance is this supervisor process's ID, new on every start.
@@ -245,11 +268,15 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}) {
 func (s *Supervisor) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
 	sess := &session{s: s, ready: make(chan struct{}), staging: make(chan struct{}, 1), subscribed: map[remote.RunRef]bool{}}
+	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover}
+	if s.agents != nil {
+		capabilities = append(capabilities, remote.CapabilityRuns)
+	}
 	conn, err := remote.Accept(ctx, c, remote.Config{
 		Identity:     s.opts.Layout.Identity,
 		Instance:     s.instance,
 		Software:     s.opts.Software,
-		Capabilities: []string{remote.CapabilityPaths, remote.CapabilityHandover},
+		Capabilities: capabilities,
 		Limits:       remote.Limits{MaxFrame: remote.MaxFrameLimit},
 		Handler:      remote.HandlerFunc(sess.serveCall),
 	})
@@ -299,8 +326,17 @@ func (s *Supervisor) attached() int {
 // by name; nothing a call carries is run.
 func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	s := c.s
+	switch call.Op {
+	case remote.OpLaunch, remote.OpStop:
+		if s.agents != nil {
+			return s.command(ctx, call)
+		}
+	case remote.OpOperation:
+		// Also during a handover: "busy" would not say what became of it.
+		return s.operation(ctx, call)
+	}
 	if s.isHandingOver() {
-		return remote.Reply{}, remote.Errorf(remote.CodeBusy, remote.NotApplied, "this relay is making way for another version")
+		return remote.Reply{}, errHandingOver
 	}
 	switch call.Op {
 	case remote.OpHandover:
@@ -310,16 +346,19 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 		if s.opts.Build != nil {
 			build = s.opts.Build()
 		}
-		res, err := json.Marshal(remote.Status{Instance: s.instance, Software: s.opts.Software, Build: build,
-			Runs: []remote.RunStatus{}, Storage: s.storage(ctx)})
-		if err != nil {
-			return remote.Reply{}, err
+		st := remote.Status{Instance: s.instance, Software: s.opts.Software, Build: build,
+			Runs: []remote.RunStatus{}, Storage: s.storage(ctx)}
+		if s.agents != nil {
+			list, err := s.agents.statuses(ctx)
+			if err != nil {
+				// Not an empty list: that would say there are no runs.
+				return remote.Reply{}, failure(remote.CodeStorage, remote.NotApplied, err)
+			}
+			st.Runs = list
 		}
-		return remote.Reply{Result: res}, nil
+		return marshalReply(st)
 	case remote.OpSubscribe:
 		return c.subscribe(ctx, call)
-	case remote.OpOperation:
-		return s.operation(ctx, call)
 	case remote.OpPathInspect:
 		return s.pathInspect(call)
 	case remote.OpPathComplete:
@@ -328,35 +367,89 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 	return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "this relay does not serve that operation")
 }
 
+var errHandingOver = remote.Errorf(remote.CodeBusy, remote.NotApplied, "this relay is making way for another version")
+
+// command serves run.launch and run.stop, unless a handover was granted. Then
+// it begins nothing, and still says what became of a command begun before.
+func (s *Supervisor) command(ctx context.Context, call remote.Call) (remote.Reply, error) {
+	s.mu.Lock()
+	admitted := !s.handingOver
+	if admitted {
+		s.commands++
+		s.serving++
+	}
+	s.mu.Unlock()
+	if !admitted {
+		return s.agents.refuse(ctx, call, remote.CodeBusy, errors.New(errHandingOver.Message))
+	}
+	defer func() {
+		s.mu.Lock()
+		s.serving--
+		s.mu.Unlock()
+	}()
+	if call.Op == remote.OpLaunch {
+		return s.agents.launch(ctx, call)
+	}
+	return s.agents.stopRun(ctx, call)
+}
+
 // grantHandover serves remote.OpHandover. A granted handover unlinks the
 // socket, so that from then on an attach starts a successor, which waits for
 // the lock. Run then exits when the controller has left.
 func (s *Supervisor) grantHandover(ctx context.Context) (remote.Reply, error) {
-	refuse := func(why string) (remote.Reply, error) {
-		return remote.Reply{}, remote.Errorf(remote.CodeBusy, remote.NotApplied, "%s", why)
-	}
-	if s.opts.LiveWork() {
-		return refuse("conversations are running")
-	}
-	j, err := s.Journal()
-	if err != nil {
-		return refuse("the relay's record cannot be read")
-	}
-	if ops, err := j.Pending(ctx); err != nil {
-		return refuse("the relay's record cannot be read")
-	} else if len(ops) > 0 {
-		return refuse("an operation is in progress")
+	s.mu.Lock()
+	before, serving := s.commands, s.serving
+	s.mu.Unlock()
+	why := "an operation is in progress"
+	if serving == 0 {
+		why = s.inUse(ctx)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.handingOver || s.pending > 0 || len(s.conns) != 1 {
-		return refuse("another controller is attached")
+	switch {
+	case why != "":
+	case s.commands != before:
+		// It may have begun after inUse looked.
+		why = "an operation has just begun"
+	case s.handingOver || s.pending > 0 || len(s.conns) != 1:
+		why = "another controller is attached"
+	}
+	if why != "" {
+		return remote.Reply{}, remote.Errorf(remote.CodeBusy, remote.NotApplied, "%s", why)
 	}
 	s.handingOver = true
 	s.unlinkOwn()
 	time.AfterFunc(handoverGrace, s.wakeHandover)
 	s.opts.Logf("handing over to another version")
 	return remote.Reply{}, nil
+}
+
+// inUse says what a handover would interrupt, or "" if nothing. What it cannot
+// tell counts. A command that is no longer answered may still be performed, and
+// may start the tmux server, so that is looked for after the commands.
+func (s *Supervisor) inUse(ctx context.Context) string {
+	if s.agents != nil {
+		// Until the run store is open, busy knows of no earlier runs.
+		if err := s.agents.ready(); err != nil {
+			return "the relay's runs cannot be read"
+		}
+		if s.agents.busy() {
+			return "conversations are running"
+		}
+	}
+	j, err := s.Journal()
+	if err != nil {
+		return "the relay's record cannot be read"
+	}
+	if ops, err := j.Pending(ctx); err != nil {
+		return "the relay's record cannot be read"
+	} else if len(ops) > 0 {
+		return "an operation is in progress"
+	}
+	if s.opts.LiveWork() {
+		return "conversations are running"
+	}
+	return ""
 }
 
 func (s *Supervisor) isHandingOver() bool {
@@ -378,7 +471,7 @@ func (s *Supervisor) finishHandover() bool {
 	if !s.isHandingOver() {
 		return false // an earlier one's timer
 	}
-	if !s.opts.LiveWork() && s.exitIfStillIdle() {
+	if !s.liveWork() && s.exitIfStillIdle() {
 		return true
 	}
 	s.mu.Lock()
@@ -389,13 +482,14 @@ func (s *Supervisor) finishHandover() bool {
 }
 
 // Run serves until the supervisor has been idle for Options.Idle, has handed
-// over, or ctx ends. Idle means no connection, none in its handshake, and no live work.
-// Either way it stops listening and removes its socket before releasing the
+// over, or ctx ends. Idle means no connection, none in its handshake, and no
+// live work. Either way it stops listening and removes its socket before releasing the
 // lock, and it never touches the tmux server or its sessions. When ctx ends,
 // attached connections are closed; an idle exit has none.
 func (s *Supervisor) Run(ctx context.Context) error {
 	defer s.lock.release()
 	defer s.closeJournal()
+	defer s.stopAgents()
 	tick := min(max(s.opts.Idle/4, 10*time.Millisecond), 15*time.Second)
 	t := time.NewTicker(tick)
 	defer t.Stop()
@@ -443,7 +537,11 @@ func (s *Supervisor) idle() bool {
 	s.mu.Lock()
 	quiet := s.pending == 0 && len(s.conns) == 0 && time.Since(s.lastActive) >= s.opts.Idle
 	s.mu.Unlock()
-	return quiet && !s.opts.LiveWork()
+	return quiet && !s.liveWork()
+}
+
+func (s *Supervisor) liveWork() bool {
+	return s.opts.LiveWork() || s.agents != nil && s.agents.busy()
 }
 
 // exitIfStillIdle unlinks the socket, so that new attaches start a successor,

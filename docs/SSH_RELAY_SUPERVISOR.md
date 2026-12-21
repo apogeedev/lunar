@@ -136,13 +136,19 @@ session, err := d.Connect(ctx, target, grant, progress)
   it if it matches. If not, it sends the one for the machine's architecture,
   compressed when the machine has `gzip`. The relay is staged in its directory
   under a random name, its digest is checked, it is run once (`version`), and it
-  is then renamed into place. So a relay is there whole or not at all, a failure
-  needs no cleaning up, and a file that a process runs is never written to.
+  is then linked into place, which cannot replace a file. A damaged file there is
+  moved away first; one with the right digest stays, whoever put it there. So a
+  relay is there whole or not at all, a failure needs no cleaning up, and a file
+  that a process runs is never written to.
   Old versions stay.
 - **Simultaneous installs.** A lock in the build's directory lets one installer
   send the relay while others wait and then use it, whichever profile or Lunar
-  they are of. The lock of an installer that died, or one older than five
-  minutes, is taken over. Correctness does not depend on it.
+  they are of. A lock is taken over only when its installer is gone. On the same
+  machine that is told from the process, however old the lock is. From elsewhere,
+  as with a shared home directory or after a reboot, it is told from the lock,
+  which a working installer touches every few seconds: after five minutes without
+  that it is taken over. An installer whose Lunar vanished without closing the
+  connection ends by itself a minute after that Lunar has given up.
 - **Errors.** A failure to connect is an `*openssh.Error`. Any other is a
   `*deploy.Error` with `Code()`, `Detail`, `Guidance` for the user, and `Retry`,
   which is set if trying again may help by itself:
@@ -162,14 +168,19 @@ session, err := d.Connect(ctx, target, grant, progress)
 Installing another version does not touch the supervisor that runs. After
 connecting, `Connect` compares its `build` with the installed one. If they differ,
 and it is not of a newer release, `Connect` calls `relay.handover`. The supervisor
-agrees only with no live work, no unsettled operation and no other controller. It
-then unlinks its socket at once and exits when the caller has disconnected; the
-next attach starts the new version, with the same journal. If the caller stays
-for 5 seconds, or work became live, the supervisor takes the handover back.
+agrees only with no live work, no run whose record is incomplete, no unsettled
+operation and no other controller. A `run.launch` or `run.stop` either was
+admitted first, and then the handover is refused, or it comes after and is
+answered `busy`/`not_applied` (or with its outcome, if it is a repeated one). The
+supervisor then unlinks its socket at once and exits when the caller has
+disconnected; the next attach starts the new version, with the same journal. If
+the caller stays for 5 seconds, or work became live, the supervisor takes the
+handover back.
 
 Otherwise the session is with the old supervisor and has `UpgradePending` set.
 Its conversations go on, and a `Connect` after they ended replaces it. So does
-its idle exit. Other profiles have supervisors of their own and are not affected.
+its idle exit, which is the only way for a relay from before `handover.v1`. Other
+profiles have supervisors of their own and are not affected.
 
 With no protocol version in common, `Connect` fails with `incompatible`. It leaves
 the supervisor, its conversations and its journal alone, and says whether to
@@ -228,6 +239,7 @@ display text only. It appears in the process listing as
     identity.json                      0600  installation, machine and key
     relay.log                          0600  supervisor output; moved to relay.log.1 past 1 MiB
     journal.db                         0600  events and command outcomes (SQLite); journal.db-journal while writing
+    runs/                              0700  the run store (db.sqlite) and the claims of its processes
     relay.sock                         0600  the supervisor's socket
     tmux/                              0700  the relay's tmux namespace
       tmux.sock                              the private tmux server's socket (tmux -S)
@@ -272,8 +284,9 @@ identity.
   time (at most 15 s) and listens again at the path.
 - **Handover.** See [Upgrades](#upgrades).
 - **Idle exit.** A supervisor exits after `--idle` with no attached controller,
-  no handshake in progress, and no live work. Live work currently means its
-  private tmux server answers on `tmux.sock`; a doubt counts as live. To exit,
+  no handshake in progress, and no live work. Live work means that its private
+  tmux server answers on `tmux.sock` (a doubt counts as live), a command is not
+  settled, or a run is live or its last events are not all in the journal. To exit,
   it first unlinks its socket, so that new attaches start a successor. It
   keeps serving its backlog for 100 ms, then closes its listener and waits for
   its accept loop to finish, so that a connection accepted at that moment is
@@ -326,12 +339,65 @@ hide it. A supervisor whose journal cannot be opened still starts, reports it as
 A process killed while writing leaves a rollback file that the next open
 applies, so every confirmed event is kept and no part of an unconfirmed one.
 
+## Agents
+
+`internal/relay/agents.go` runs agents with the run store and controller Lunar
+uses for local runs (`internal/runs`, `internal/launch`), in the relay's state
+directory and on its private tmux socket. No board is read or kept here: each run
+stands in for its own card, and `launch.Controller.LaunchPrepared` starts it
+from the launch's fields alone. The machine needs `tmux` and `ps` (procps).
+
+- **Always driven.** The supervisor reads and drives live runs every 500 ms and
+  compares them with tmux every 2 s, attached or not.
+- **Recording.** A run's events go to its run store first and are then copied to
+  the journal in order, one for one, so the journal's last seq says where to go
+  on after a failure or a restart. An event too large for the protocol becomes a
+  notice. The stream is sealed once the run has ended and its last events are
+  in. The run store keeps its own copy of the events, also after they were
+  acknowledged.
+- **Commands.** `run.launch` and `run.stop` are begun in the journal before
+  anything is done, and finished with a certain outcome only. What a relay that
+  died left pending, its successor finds out from the run store: a launch without
+  a run had no effect; one with a run is that run; a stop is carried out.
+- **Directory.** A launch runs in exactly the directory named, which must be the
+  canonical path of an existing one that the user can enter and list. It is
+  checked before anything is reserved and again, by inode, by the process in
+  the pane. Anything else is refused; there is no fallback.
+- **Ends.** A run ends as `exited` only once its process is confirmed gone. One
+  that lost its pane and still runs is `disconnected`, and its events still
+  count. A stop ends the run's own pane and process and no other. After a reboot
+  the next supervisor finds both gone and reports `exited`; it restarts nothing.
+
+A relay without runtimes does none of this, and the ordinary build has none
+until real adapters are added: `cmd/lunar-relay/adapters.go`.
+
+## Fixture build
+
+`go build -tags fixture ./cmd/lunar-relay` is a disposable relay for integration
+tests. Its only runtime is a scripted program in a real pane
+(`internal/relayfixture`, whose package comment lists what a model name and
+the words of a message make it do), offered as `fixture`, `claude`, `codex` and
+`opencode`. It keeps everything, home directory, state and sockets, under a test
+root: a directory directly in `/tmp`, private to the user, created when absent.
+Without one it exits with 3 and writes nothing. The root comes from
+`LUNAR_RELAY_TEST_ROOT`, or, as SSH passes no environment, from the build:
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags fixture -ldflags "-X main.testRoot=/tmp/lunar-it-1" -o lunar-relay-fixture ./cmd/lunar-relay
+```
+
+To clean up, stop every run with `run.stop`, end the supervisor whose pid is in
+its `lock` file, and remove the root. `ps` shows a scripted agent with the
+argument `lunar-relay-fixture-agent`.
+
 ## Operations served
 
 This version serves `relay.status`, which returns its instance, its software and
-build, its runs (none yet) and the state of its journal; `run.subscribe`;
-`operation.status`; under capability `handover.v1`, `relay.handover`; and, under capability `paths.v1`, `path.inspect` and
-`path.complete`. It takes frames of up to 16 MiB. Every other op is answered
+build, its runs and the state of its journal; `run.subscribe`;
+`operation.status`; under capability `paths.v1`, `path.inspect` and
+`path.complete`; under capability `handover.v1`, `relay.handover`; and, under
+capability `runs.v1`, which only a relay with runtimes has, `run.launch` and
+`run.stop`. It takes frames of up to 16 MiB. Every other op is answered
 `unsupported_op` with outcome `not_applied`. The relay looks ops up in a fixed
 table and never runs anything a peer sends.
 

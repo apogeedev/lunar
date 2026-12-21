@@ -106,6 +106,12 @@ CREATE TABLE IF NOT EXISTS operations(
 	request TEXT NOT NULL,
 	state TEXT NOT NULL,
 	answer TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS operation_targets(
+	id TEXT PRIMARY KEY REFERENCES operations(id),
+	op TEXT NOT NULL,
+	run TEXT NOT NULL,
+	generation INTEGER NOT NULL
 )`
 
 // Options configure a journal.

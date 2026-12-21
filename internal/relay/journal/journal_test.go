@@ -575,6 +575,9 @@ func TestOperationsAreBegunOnce(t *testing.T) {
 	if _, err := j.Operation(ctx, "op1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("before: %v", err)
 	}
+	if _, err := j.Answer(ctx, call); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("answer before: %v", err)
+	}
 	if _, begun, err := j.Begin(ctx, call); err != nil || !begun {
 		t.Fatalf("first: %v %v", begun, err)
 	}
@@ -587,13 +590,20 @@ func TestOperationsAreBegunOnce(t *testing.T) {
 	if r, begun, err := j.Begin(ctx, retry); err != nil || begun || !r.Pending {
 		t.Fatalf("retry: %+v %v %v", r, begun, err)
 	}
-	if ids, err := j.Pending(ctx); err != nil || !reflect.DeepEqual(ids, []string{"op1"}) {
-		t.Fatalf("pending: %v %v", ids, err)
+	if r, err := j.Answer(ctx, retry); err != nil || !r.Pending {
+		t.Fatalf("answer while pending: %+v %v", r, err)
+	}
+	left := []remote.Call{{Op: call.Op, Operation: "op1", Run: call.Run}}
+	if calls, err := j.Pending(ctx); err != nil || !reflect.DeepEqual(calls, left) {
+		t.Fatalf("pending: %+v %v", calls, err)
 	}
 	other := call
 	other.Args = json.RawMessage(`{"cwd":"/b","runtime":"x"}`)
 	if _, _, err := j.Begin(ctx, other); !errors.Is(err, ErrReused) {
 		t.Fatalf("other request: %v", err)
+	}
+	if _, err := j.Answer(ctx, other); !errors.Is(err, ErrReused) {
+		t.Fatalf("answer to another request: %v", err)
 	}
 	if err := j.Finish(ctx, "op1", remote.Reply{}, remote.Errorf(remote.CodeFailed, remote.Unknown, "?")); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("unknown outcome: %v", err)

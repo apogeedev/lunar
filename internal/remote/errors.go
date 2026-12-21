@@ -23,6 +23,25 @@ const (
 	CodeCancelled        = "cancelled"
 	CodeFailed           = "failed"
 
+	// Launches.
+
+	// CodeUnsupportedRuntime is a runtime this relay cannot run.
+	CodeUnsupportedRuntime = "unsupported_runtime"
+	// CodeInvalidDirectory is a working directory that is missing, cannot be
+	// entered and listed, or is not the canonical path of one.
+	CodeInvalidDirectory = "invalid_directory"
+	// CodeUnsupportedInput is a first message the runtime would change.
+	CodeUnsupportedInput = "unsupported_input"
+	// CodeMissingTool means the machine lacks a program the relay needs, tmux.
+	CodeMissingTool = "missing_tool"
+	// CodeLaunchFailed means the run was recorded but its process never started.
+	CodeLaunchFailed = "launch_failed"
+	// CodeRunExists refuses to launch a run ID that another operation launched.
+	CodeRunExists = "run_exists"
+	// CodeOperationReused is an operation ID used before for another request.
+	// That request's outcome is what operation.status answers.
+	CodeOperationReused = "operation_reused"
+
 	// Event streams.
 
 	// CodeHistoryGone refuses a cursor whose following events were already

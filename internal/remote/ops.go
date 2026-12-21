@@ -58,9 +58,16 @@ type LaunchArgs struct {
 	Runtime string `json:"runtime"`
 	Model   string `json:"model,omitempty"`
 	Effort  string `json:"effort,omitempty"`
-	Mode    string `json:"mode,omitempty"`
-	// Start says what the session begins from, as runs.StartMode does.
+	// Mode is the permission mode, "auto" or "yolo". It is required and stays
+	// the run's own for good.
+	Mode string `json:"mode,omitempty"`
+	// Start says what the session begins from, as runs.StartMode does. Empty is
+	// fresh, the only one served in this version.
 	Start string `json:"start,omitempty"`
+	// System is Lunar's context for the agent, which may be empty, and Prompt
+	// the user's first message. A retry must carry the same text.
+	System string `json:"system,omitempty"`
+	Prompt string `json:"prompt"`
 	// Options are the runtime's own settings, which the protocol carries
 	// without reading.
 	Options json.RawMessage `json:"options,omitempty"`
@@ -78,6 +85,10 @@ type SubscribeArgs struct {
 	After string `json:"after,omitempty"`
 }
 
+// CapabilityRuns is advertised by a relay that can run agents: one that serves
+// OpLaunch and OpStop.
+const CapabilityRuns = "runs.v1"
+
 // Run states a relay reports.
 const (
 	RunStarting = "starting"
@@ -93,8 +104,17 @@ type RunStatus struct {
 	Operation string `json:"operation"`
 	// EndReason is set once ended, as runs.EndReason.
 	EndReason string `json:"endReason,omitempty"`
+	// Disconnected means the relay cannot tell now whether the run is alive, as
+	// when its pane is gone and its process is not. The run has not ended.
+	Disconnected bool `json:"disconnected,omitempty"`
+	// Kickoff is how far delivery of the first message has got, as
+	// runs.Delivery.
+	Kickoff string `json:"kickoff,omitempty"`
 	// LastSeq is the run generation's last event.
 	LastSeq uint64 `json:"lastSeq"`
+	// Complete means that LastSeq is final. A run that has just ended may still
+	// have events to be recorded.
+	Complete bool `json:"complete,omitempty"`
 	// RuntimeSession is the runtime's own session ID, once known.
 	RuntimeSession string `json:"runtimeSession,omitempty"`
 }

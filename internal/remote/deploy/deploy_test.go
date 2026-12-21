@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -52,6 +53,8 @@ func relayMain(version string, args []string) int {
 		fmt.Println(version)
 		return 0
 	}
+	// Relays from before handover.v1 neither offer it nor tell their build.
+	legacy := strings.HasPrefix(version, "0.")
 	home := os.Getenv("HOME")
 	id := remote.Identity{Installation: args[2], Machine: args[4]}
 	l, err := relay.NewLayout(id, home, "/tmp", os.Getuid())
@@ -60,8 +63,12 @@ func relayMain(version string, args []string) int {
 	}
 	if args[0] == "serve" {
 		syscall.CloseOnExec(3)
-		sup, err := relay.Start(relay.Options{Layout: l, Software: "lunar-relay/" + version, Idle: 30 * time.Second,
-			Build: func() string { return os.Getenv("RELAY_BUILD") },
+		idle, build := 30*time.Second, os.Getenv("RELAY_BUILD")
+		if legacy {
+			idle, build = 2*time.Second, ""
+		}
+		sup, err := relay.Start(relay.Options{Layout: l, Software: "lunar-relay/" + version, Idle: idle,
+			Build: func() string { return build },
 			LiveWork: func() bool {
 				_, err := os.Stat(filepath.Join(home, "busy"))
 				return err == nil
@@ -83,10 +90,22 @@ func relayMain(version string, args []string) int {
 	if err != nil {
 		return fail(err)
 	}
-	if err := relay.Splice(conn, os.Stdin, os.Stdout); err != nil {
+	var out io.Writer = os.Stdout
+	if legacy {
+		out = withoutHandover{out}
+	}
+	if err := relay.Splice(conn, os.Stdin, out); err != nil {
 		return fail(err)
 	}
 	return 0
+}
+
+// withoutHandover passes on what a relay sends, with the capability changed to
+// one that Lunar does not know.
+type withoutHandover struct{ io.Writer }
+
+func (w withoutHandover) Write(b []byte) (int, error) {
+	return w.Writer.Write(bytes.ReplaceAll(b, []byte(remote.CapabilityHandover), []byte("handover.v0")))
 }
 
 // fakeSSH runs the command line in a fake remote home. It counts sessions, and
@@ -192,7 +211,7 @@ func (m *machine) installed() []string {
 	root := filepath.Join(m.home, installRoot)
 	var out []string
 	filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
-		if err == nil && p != root && (!e.IsDir() || e.Name() == ".lock") {
+		if err == nil && p != root && (!e.IsDir() || strings.HasPrefix(e.Name(), ".")) {
 			out = append(out, strings.TrimPrefix(p, root+"/"))
 		}
 		return nil
@@ -466,6 +485,55 @@ func TestUpgrade(t *testing.T) {
 	}
 }
 
+// TestUpgradeFromBeforeHandover has a supervisor that cannot be asked to make
+// way. It is used as it is, busy or not, and is replaced after its idle exit.
+func TestUpgradeFromBeforeHandover(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t, "x86_64")
+	first := mustConnect(t, m.deployer("0.9.0", relays(t, "0.9.0")), profileP)
+	if first.Conn.Peer().Has(remote.CapabilityHandover) || first.Status.Build != "" {
+		t.Fatalf("not a relay from before: %+v", first.Status)
+	}
+	busy := filepath.Join(m.home, "busy")
+	if err := os.WriteFile(busy, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first.Conn.Close()
+	d := m.deployer("1.0.0", relays(t, "1.0.0"))
+	kept := func(what string) {
+		t.Helper()
+		s := mustConnect(t, d, profileP)
+		if !s.UpgradePending || s.Status.Instance != first.Status.Instance {
+			t.Fatalf("%s: %+v", what, s)
+		}
+		if _, err := s.Conn.Call(context.Background(), remote.Call{Op: remote.OpStatus}); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		s.Conn.Close()
+	}
+	kept("busy")
+	time.Sleep(3 * time.Second) // longer than its idle time
+	kept("busy for long")
+	if err := os.Remove(busy); err != nil {
+		t.Fatal(err)
+	}
+	l, err := relay.NewLayout(profileP, m.home, "/tmp", os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Lstat(l.Socket); errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("no idle exit")
+		}
+	}
+	if s := mustConnect(t, d, profileP); s.UpgradePending || s.Status.Build != s.SHA256 || s.Status.Instance == first.Status.Instance {
+		t.Fatalf("not replaced: %+v", s)
+	}
+}
+
 // TestRebuildOfSameVersion tells builds of one version apart by digest.
 func TestRebuildOfSameVersion(t *testing.T) {
 	m := newMachine(t, "x86_64")
@@ -529,13 +597,16 @@ func TestStaleLock(t *testing.T) {
 	if b, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
 		host = strings.TrimSpace(string(b))
 	}
+	ns, _ := os.Readlink("/proc/self/ns/pid")
+	host += ":" + ns
 	for name, tc := range map[string]struct {
 		owner string
 		age   time.Duration
 	}{
-		"dead process":          {fmt.Sprintf("%s %d abc\n", host, dead.Process.Pid), 0},
-		"other machine, old":    {"elsewhere 1 abc\n", time.Hour},
-		"no owner written, old": {"", time.Hour},
+		"dead process":       {fmt.Sprintf("%s %d - abc\n", host, dead.Process.Pid), 0},
+		"reused PID":         {fmt.Sprintf("%s %d 1 abc\n", host, os.Getpid()), 0},
+		"other machine, old": {"elsewhere: 1 1 abc\n", time.Hour},
+		"empty, old":         {"", time.Hour},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -543,13 +614,11 @@ func TestStaleLock(t *testing.T) {
 			assets := relays(t, "1.0.0")
 			dir := filepath.Join(m.home, installRoot, "1.0.0-"+sum(assets["amd64"]))
 			lock := filepath.Join(dir, ".lock")
-			if err := os.MkdirAll(lock, 0o700); err != nil {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if tc.owner != "" {
-				if err := os.WriteFile(filepath.Join(lock, "owner"), []byte(tc.owner), 0o600); err != nil {
-					t.Fatal(err)
-				}
+			if err := os.WriteFile(lock, []byte(tc.owner), 0o600); err != nil {
+				t.Fatal(err)
 			}
 			when := time.Now().Add(-tc.age)
 			if err := os.Chtimes(lock, when, when); err != nil {
@@ -562,6 +631,170 @@ func TestStaleLock(t *testing.T) {
 				t.Fatalf("left behind: %v", got)
 			}
 		})
+	}
+}
+
+// held is an installer that has the lock and does not send the relay yet.
+type held struct {
+	file, lock string
+	release    func() (*Session, error)
+}
+
+func hold(t *testing.T, m *machine, assets payloads, id remote.Identity) held {
+	t.Helper()
+	dir := filepath.Join(m.home, installRoot, "1.0.0-"+sum(assets["amd64"]))
+	at, goOn, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var s *Session
+	var err error
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		s, err = m.deployer("1.0.0", assets).Connect(ctx, target(id), granted(id), func(st Stage) {
+			if st == StageInstalling {
+				close(at)
+				<-goOn
+			}
+		})
+	}()
+	release := sync.OnceFunc(func() { close(goOn); <-done })
+	t.Cleanup(func() {
+		release()
+		if err == nil {
+			s.Conn.Close()
+		}
+	})
+	select {
+	case <-at:
+	case <-done:
+		t.Fatalf("did not get to installing: %v", err)
+	}
+	return held{file: filepath.Join(dir, programName), lock: filepath.Join(dir, ".lock"),
+		release: func() (*Session, error) { release(); return s, err }}
+}
+
+// TestLiveInstallerKeepsLock has a live installer hold the lock for longer than
+// a lock from elsewhere is respected. Another one waits for it all the same.
+func TestLiveInstallerKeepsLock(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t, "x86_64")
+	assets := relays(t, "1.0.0")
+	a := hold(t, m, assets, profileP)
+	old := time.Now().Add(-6 * time.Minute)
+	if err := os.Chtimes(a.lock, old, old); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		s   *Session
+		err error
+	}
+	waiting, got := make(chan struct{}), make(chan result, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		s, err := m.deployer("1.0.0", assets).Connect(ctx, target(profileQ), granted(profileQ), func(st Stage) {
+			if st == StageWaiting {
+				close(waiting)
+			}
+		})
+		got <- result{s, err}
+	}()
+	select {
+	case <-waiting:
+	case r := <-got:
+		t.Fatalf("did not wait: %+v, %v", r.s, r.err)
+	}
+	// The holder touches its lock, by which another machine knows of it.
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		fi, err := os.Stat(a.lock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(fi.ModTime()) < time.Minute {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the lock was not touched")
+		}
+	}
+	select {
+	case r := <-got:
+		t.Fatalf("did not wait: %+v, %v", r.s, r.err)
+	default:
+	}
+	first, err := a.release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := <-got
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	defer r.s.Conn.Close()
+	if !first.Installed || r.s.Installed {
+		t.Fatalf("installed %v and %v, want only the first", first.Installed, r.s.Installed)
+	}
+	if got := m.installed(); len(got) != 1 {
+		t.Fatalf("left behind: %v", got)
+	}
+}
+
+// TestPublishedRelayIsNotReplaced takes the lock from a live installer, as
+// nothing but a fault could, and lets another one publish and start the relay.
+// The first then uses that one, and does not put its own in its place.
+func TestPublishedRelayIsNotReplaced(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t, "x86_64")
+	assets := relays(t, "1.0.0")
+	a := hold(t, m, assets, profileP)
+	if err := os.Remove(a.lock); err != nil {
+		t.Fatal(err)
+	}
+	if s := mustConnect(t, m.deployer("1.0.0", assets), profileQ); !s.Installed {
+		t.Fatal("not installed")
+	}
+	before, err := os.Stat(a.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := a.release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(a.file)
+	if err != nil || !os.SameFile(before, after) || s.Installed {
+		t.Fatalf("the running relay was replaced: installed %v, %v", s.Installed, err)
+	}
+	if got := m.installed(); len(got) != 1 {
+		t.Fatalf("left behind: %v", got)
+	}
+}
+
+// TestVanishedLunar leaves an installer on the machine with a connection that
+// nobody closed. It gives up by itself, and the next one gets on.
+func TestVanishedLunar(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t, "x86_64")
+	d := m.deployer("1.0.0", relays(t, "1.0.0"))
+	b, err := d.build("amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	x, err := d.script(ctx, "lab", installScript, b, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.stream.Close()
+	if answer, err := x.answer(); answer != "send gzip" {
+		t.Fatalf("answer %q, %v", answer, err)
+	}
+	if s := mustConnect(t, d, profileP); !s.Installed {
+		t.Fatal("not installed")
+	}
+	if got := m.installed(); len(got) != 1 {
+		t.Fatalf("left behind: %v", got)
 	}
 }
 

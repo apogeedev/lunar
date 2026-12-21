@@ -72,7 +72,15 @@ func (j *Journal) Begin(ctx context.Context, call remote.Call) (reply remote.Rep
 		err := tx.QueryRowContext(ctx, `SELECT request, state, answer FROM operations WHERE id = ?`, call.Operation).Scan(&was, &state, &answer)
 		if errors.Is(err, sql.ErrNoRows) {
 			begun = true
-			_, err = tx.ExecContext(ctx, `INSERT INTO operations (id, request, state) VALUES (?, ?, ?)`, call.Operation, req, pending)
+			if _, err = tx.ExecContext(ctx, `INSERT INTO operations (id, request, state) VALUES (?, ?, ?)`, call.Operation, req, pending); err != nil {
+				return true, err
+			}
+			var ref remote.RunRef
+			if call.Run != nil {
+				ref = *call.Run
+			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO operation_targets (id, op, run, generation) VALUES (?, ?, ?, ?)`,
+				call.Operation, call.Op, ref.Run, int64(ref.Generation))
 			return true, err
 		}
 		if err != nil {
@@ -145,26 +153,50 @@ func (j *Journal) Operation(ctx context.Context, operation string) (remote.Reply
 	return outcome(state, answer)
 }
 
-// Pending returns the IDs of the operations begun and not finished, which a
-// relay that has just started must settle.
-func (j *Journal) Pending(ctx context.Context) ([]string, error) {
-	rows, err := j.db.QueryContext(ctx, `SELECT id FROM operations WHERE state = ? ORDER BY rowid`, pending)
+// Answer returns what the caller of call is to be told of its operation, as Begin
+// does, without beginning it: ErrNotFound if it never arrived, and ErrReused if
+// its ID was used for another request.
+func (j *Journal) Answer(ctx context.Context, call remote.Call) (remote.Reply, error) {
+	var was, state, answer string
+	err := j.db.QueryRowContext(ctx, `SELECT request, state, answer FROM operations WHERE id = ?`, call.Operation).Scan(&was, &state, &answer)
+	if errors.Is(err, sql.ErrNoRows) {
+		return remote.Reply{}, fmt.Errorf("operation %s: %w", call.Operation, ErrNotFound)
+	}
+	if err != nil {
+		return remote.Reply{}, storage("read operation", err)
+	}
+	// A request that cannot be identified is not the one recorded.
+	if req, err := request(call); err != nil || req != was {
+		return remote.Reply{}, ErrReused
+	}
+	return outcome(state, answer)
+}
+
+// Pending returns the operations begun and not finished, oldest first, which a
+// relay that has just started must settle. Their Args are not kept.
+func (j *Journal) Pending(ctx context.Context) ([]remote.Call, error) {
+	rows, err := j.db.QueryContext(ctx, `SELECT o.id, t.op, t.run, t.generation FROM operations o
+		JOIN operation_targets t ON t.id = o.id WHERE o.state = ? ORDER BY o.rowid`, pending)
 	if err != nil {
 		return nil, storage("read operations", err)
 	}
 	defer rows.Close()
-	var ids []string
+	var calls []remote.Call
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var call remote.Call
+		var ref remote.RunRef
+		if err := rows.Scan(&call.Operation, &call.Op, &ref.Run, &ref.Generation); err != nil {
 			return nil, storage("read operations", err)
 		}
-		ids = append(ids, id)
+		if ref.Run != "" {
+			call.Run = &ref
+		}
+		calls = append(calls, call)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, storage("read operations", err)
 	}
-	return ids, nil
+	return calls, nil
 }
 
 func outcome(state, answer string) (remote.Reply, error) {

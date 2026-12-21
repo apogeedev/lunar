@@ -49,6 +49,10 @@ const (
 // tmpDir is where sockets go when the home directory is too long for them.
 const tmpDir = "/tmp"
 
+// adapters gives the runtimes the relay can run, which may keep state in dir.
+// Tests replace it.
+var adapters = runtimeAdapters
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
@@ -92,11 +96,11 @@ func (c *common) register(fs *flag.FlagSet) {
 }
 
 func (c *common) layout() (relay.Layout, error) {
-	home, err := os.UserHomeDir()
+	home, tmp, err := places()
 	if err != nil {
 		return relay.Layout{}, err
 	}
-	return relay.NewLayout(remote.Identity{Installation: c.installation, Machine: c.machine}, home, tmpDir, os.Getuid())
+	return relay.NewLayout(remote.Identity{Installation: c.installation, Machine: c.machine}, home, tmp, os.Getuid())
 }
 
 func parse(name string, args []string, c *common, stderr io.Writer, more func(*flag.FlagSet)) (relay.Layout, int) {
@@ -229,6 +233,7 @@ func serve(args []string, stderr io.Writer) int {
 		Build:    sync.OnceValue(buildSum),
 		Idle:     c.idle,
 		Logf:     logger.Printf,
+		Adapters: adapters(l.Runs),
 	})
 	report(err)
 	if errors.Is(err, relay.ErrLocked) {

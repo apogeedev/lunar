@@ -96,6 +96,7 @@ var ErrPathTooLong = errors.New("relay socket path is longer than this system al
 //	    identity.json                         Identity: installation and machine
 //	    relay.log                             Log: the supervisor's output
 //	    journal.db                            Journal: events and command outcomes
+//	    runs/                                 Runs: the run store and its claims
 //	    relay.sock                            Socket, when short enough
 //	    tmux/                                 TmuxDir: the tmux namespace's state
 //	      tmux.sock                           TmuxSocket, when short enough
@@ -113,6 +114,7 @@ type Layout struct {
 	IDFile   string
 	Log      string
 	Journal  string
+	Runs     string
 	TmuxDir  string
 	Fallback bool
 	// SocketBase is the per-user directory holding SocketDir when sockets
@@ -152,6 +154,7 @@ func NewLayout(id remote.Identity, home, tmp string, uid int) (Layout, error) {
 	l.IDFile = filepath.Join(l.Dir, "identity.json")
 	l.Log = filepath.Join(l.Dir, "relay.log")
 	l.Journal = filepath.Join(l.Dir, "journal.db")
+	l.Runs = filepath.Join(l.Dir, "runs")
 	l.TmuxDir = filepath.Join(l.Dir, "tmux")
 	l.SocketDir = l.Dir
 	l.Socket = filepath.Join(l.Dir, "relay.sock")
