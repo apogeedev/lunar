@@ -3,6 +3,7 @@ package connmgr
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -738,6 +739,7 @@ func TestNotifyReportsChanges(t *testing.T) {
 	if _, err := l.m.Refresh(context.Background(), k); err != nil {
 		t.Fatal(err)
 	}
+	eventually(t, "reachable reported", func() bool { mu.Lock(); defer mu.Unlock(); return slices.Contains(states, Reachable) })
 	mu.Lock()
 	defer mu.Unlock()
 	want := []State{NeverChecked, Probing, Reachable}
@@ -758,5 +760,169 @@ func TestClassifyDeployErrors(t *testing.T) {
 	st, _, retry = classify(&openssh.Error{Kind: openssh.ErrAuthentication})
 	if st != ActionNeeded || retry {
 		t.Fatal("authentication must not be retried")
+	}
+}
+
+func TestRefreshChecksAgainOverAnExistingLink(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	if _, err := l.m.Refresh(context.Background(), k); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := l.m.Snapshot(k)
+	l.clock.Advance(time.Minute)
+	// A healthy check keeps the link in use and closes the probe's.
+	s, err := l.m.Refresh(context.Background(), k)
+	if err != nil || s.State != Reachable || !s.Connected || !s.LastCheck.After(first.LastCheck) || l.count(k) != 2 {
+		t.Fatalf("%+v %v calls=%d", s, err, l.count(k))
+	}
+	l.mu.Lock()
+	kept, probe := l.links[0], l.links[1]
+	l.mu.Unlock()
+	if kept.closed.Load() || !probe.closed.Load() {
+		t.Fatal("the live link was not preserved")
+	}
+	// A failing check is reported, not answered from the cache.
+	l.clock.Advance(time.Minute)
+	l.fail(k, errUnreach)
+	s, err = l.m.Refresh(context.Background(), k)
+	if err == nil || s.State != Disconnected || s.Problem == nil || l.count(k) != 3 {
+		t.Fatalf("%+v %v calls=%d", s, err, l.count(k))
+	}
+	if !s.LastCheck.After(first.LastCheck.Add(time.Minute)) {
+		t.Fatal("the failed check was not recorded")
+	}
+}
+
+func TestConcurrentRefreshesOverALinkShareOneCheck(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	if _, err := l.m.Refresh(context.Background(), k); err != nil {
+		t.Fatal(err)
+	}
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) { <-gate; return l.ok(k) }
+	l.mu.Unlock()
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := l.m.Refresh(context.Background(), k); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	eventually(t, "check under way", func() bool { return l.count(k) == 2 })
+	settle()
+	close(gate)
+	wg.Wait()
+	if l.count(k) != 2 {
+		t.Fatalf("%d connector calls", l.count(k))
+	}
+}
+
+func TestScheduledCleanupRespectsBlockedMachines(t *testing.T) {
+	for name, err := range map[string]error{"trust": errHostKey, "unsupported": errPlatform} {
+		t.Run(name, func(t *testing.T) {
+			var cleaned atomic.Int32
+			l := newLab(t, func(c *Config) {
+				c.Cleanup = func(context.Context, Key, Link) error { cleaned.Add(1); return nil }
+			})
+			k := l.add("i1", "m")
+			l.set(k, Demand{Orphans: true})
+			l.fail(k, err)
+			l.m.Start()
+			l.clock.Advance(5 * time.Minute)
+			eventually(t, "first sweep tried", func() bool { return l.count(k) == 1 })
+			l.clock.Advance(10 * time.Minute)
+			if l.count(k) != 1 || cleaned.Load() != 0 {
+				t.Fatalf("sweeps retried a blocked machine: %d", l.count(k))
+			}
+			l.heal(k)
+			if _, err := l.m.Refresh(context.Background(), k); err != nil {
+				t.Fatal(err)
+			}
+			l.clock.Advance(5 * time.Minute)
+			eventually(t, "sweep after refresh", func() bool { return cleaned.Load() == 1 })
+		})
+	}
+}
+
+func TestCancelledRequestNeverDials(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := l.m.Acquire(ctx, k); !errors.Is(err, context.Canceled) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := l.m.Refresh(ctx, k); !errors.Is(err, context.Canceled) {
+		t.Fatalf("%v", err)
+	}
+	settle()
+	if l.total() != 0 || l.state(k) != NeverChecked {
+		t.Fatalf("a cancelled request dialed: %d %v", l.total(), l.state(k))
+	}
+	// Also with a link already open: no lease for a caller that is gone.
+	if _, err := l.m.Refresh(context.Background(), k); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.m.Acquire(ctx, k); !errors.Is(err, context.Canceled) {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestQueuedAttemptCancelledBeforeItsSlotDoesNotDial(t *testing.T) {
+	l := newLab(t, func(c *Config) { c.MaxParallel = 1 })
+	a, b := l.add("i1", "a"), l.add("i1", "b")
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[a] = func(context.Context) (Link, error) { <-gate; return l.ok(a) }
+	l.mu.Unlock()
+	go l.m.Refresh(context.Background(), a)
+	eventually(t, "slot taken", func() bool { return l.count(a) == 1 })
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { _, err := l.m.Acquire(ctx, b); errc <- err }()
+	eventually(t, "queued", func() bool { return l.state(b) == Probing })
+	cancel()
+	<-errc
+	close(gate)
+	eventually(t, "first done", func() bool { return l.state(a) == Reachable })
+	settle()
+	if l.count(b) != 0 {
+		t.Fatal("a cancelled queued attempt dialed")
+	}
+}
+
+func TestNotifyIsOrderedForASlowConsumer(t *testing.T) {
+	var mu sync.Mutex
+	var revs []uint64
+	var last Snapshot
+	release := make(chan struct{})
+	l := newLab(t, func(c *Config) {
+		c.Notify = func(s Snapshot) {
+			if s.State == Probing {
+				<-release // a slow consumer
+			}
+			mu.Lock()
+			if len(revs) > 0 && s.Revision <= revs[len(revs)-1] {
+				t.Errorf("revision %d after %d", s.Revision, revs[len(revs)-1])
+			}
+			revs = append(revs, s.Revision)
+			last = s
+			mu.Unlock()
+		}
+	})
+	k := l.add("i1", "m")
+	if _, err := l.m.Refresh(context.Background(), k); err != nil {
+		t.Fatal(err) // the manager does not wait for its consumer
+	}
+	close(release)
+	eventually(t, "delivered", func() bool { mu.Lock(); defer mu.Unlock(); return last.State == Reachable })
+	if cur, _ := l.m.Snapshot(k); cur.Revision != last.Revision {
+		t.Fatalf("last delivered %d, current %d", last.Revision, cur.Revision)
 	}
 }

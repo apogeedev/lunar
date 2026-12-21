@@ -53,6 +53,9 @@ type Snapshot struct {
 	NextRetry   time.Time `json:"nextRetry,omitzero"`
 	LastCleanup time.Time `json:"lastCleanup,omitzero"`
 	Problem     *Problem  `json:"problem,omitempty"`
+	// Revision grows with each change of the machine; a consumer that stores
+	// snapshots keeps the highest one.
+	Revision uint64 `json:"revision"`
 }
 
 // Demand is what the profile has on a machine that needs a connection.
@@ -124,6 +127,9 @@ var (
 	// ErrClosed is a Manager that was closed, or a link that ended as it was
 	// handed out.
 	ErrClosed = errors.New("connmgr: closed")
+	// ErrNeedsAction is background work refused because the last failure needs
+	// the user; only a refresh tries again.
+	ErrNeedsAction = errors.New("connmgr: the machine needs the user's action")
 	// ErrCoolingDown is an on-demand request refused to avoid a storm of
 	// attempts after a failure; Refresh does not wait.
 	ErrCoolingDown = errors.New("connmgr: the last attempt failed a moment ago")
@@ -150,6 +156,7 @@ type Config struct {
 	CleanupInterval time.Duration
 	// Cleanup removes orphans over a link. nil means none.
 	Cleanup func(ctx context.Context, k Key, l Link) error
-	// Notify is called, in no particular lock, with each changed snapshot.
+	// Notify is called with each changed snapshot, one call at a time and in
+	// the order of the changes, outside the Manager's lock.
 	Notify func(Snapshot)
 }

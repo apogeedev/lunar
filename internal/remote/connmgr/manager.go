@@ -24,6 +24,9 @@ type Manager struct {
 	connectors map[string]Connector
 	sweep      Timer
 	pending    []Snapshot
+	rev        uint64
+	outbox     []Snapshot
+	delivering bool
 }
 
 type entry struct {
@@ -31,6 +34,7 @@ type entry struct {
 	target deploy.Target
 	grant  deploy.Grant
 
+	rev        uint64
 	state      State
 	problem    *Problem
 	lastCheck  time.Time
@@ -55,6 +59,7 @@ type attempt struct {
 	done    chan struct{}
 	cancel  context.CancelFunc
 	waiters int
+	probe   bool // a fresh check of a machine that already has a link
 	keep    bool // wanted by the inventory, so no waiter leaving cancels it
 	link    Link
 	err     error
@@ -88,19 +93,37 @@ func New(cfg Config) *Manager {
 
 // unlock releases the lock and then reports the changes made under it.
 func (m *Manager) unlock() {
-	p := m.pending
+	if m.cfg.Notify != nil && len(m.pending) > 0 {
+		m.outbox = append(m.outbox, m.pending...)
+		if !m.delivering {
+			m.delivering = true
+			go m.deliver()
+		}
+	}
 	m.pending = nil
 	m.mu.Unlock()
-	if m.cfg.Notify != nil {
-		for _, s := range p {
-			m.cfg.Notify(s)
+}
+
+// deliver hands changes to Notify one at a time, in the order they were made,
+// off the caller's goroutine so a slow consumer delays nobody else.
+func (m *Manager) deliver() {
+	for {
+		m.mu.Lock()
+		if len(m.outbox) == 0 {
+			m.delivering = false
+			m.mu.Unlock()
+			return
 		}
+		s := m.outbox[0]
+		m.outbox = m.outbox[1:]
+		m.mu.Unlock()
+		m.cfg.Notify(s)
 	}
 }
 
 func (m *Manager) snap(e *entry) Snapshot {
 	s := Snapshot{Key: e.key, Destination: e.target.Destination, State: e.state, Connected: e.link != nil,
-		LastCheck: e.lastCheck, LastSync: e.lastSync, NextRetry: e.nextRetry, LastCleanup: e.lastClean}
+		LastCheck: e.lastCheck, LastSync: e.lastSync, NextRetry: e.nextRetry, LastCleanup: e.lastClean, Revision: e.rev}
 	if e.problem != nil {
 		p := *e.problem
 		s.Problem = &p
@@ -108,7 +131,11 @@ func (m *Manager) snap(e *entry) Snapshot {
 	return s
 }
 
-func (m *Manager) changed(e *entry) { m.pending = append(m.pending, m.snap(e)) }
+func (m *Manager) changed(e *entry) {
+	m.rev++
+	e.rev = m.rev
+	m.pending = append(m.pending, m.snap(e))
+}
 
 // Register adds a machine, or updates its target and grant. It connects to
 // nothing. A grant is that of the profile for this machine, from deploy.Confirm.
@@ -285,9 +312,13 @@ func (m *Manager) Wake() {
 
 // begin starts the shared attempt of e. m.mu is held.
 func (m *Manager) begin(e *entry, keep bool) *attempt {
+	return m.start(e, keep, false)
+}
+
+func (m *Manager) start(e *entry, keep, probe bool) *attempt {
 	m.stopRetry(e)
 	ctx, cancel := context.WithCancel(m.ctx)
-	a := &attempt{done: make(chan struct{}), cancel: cancel, keep: keep}
+	a := &attempt{done: make(chan struct{}), cancel: cancel, keep: keep, probe: probe}
 	e.attempt = a
 	e.prevState = e.state
 	e.state = Probing
@@ -312,7 +343,10 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	var err error
 	select {
 	case m.slots <- struct{}{}:
-		link, err = c.Connect(ctx, t, g, nil)
+		// Both cases may be ready: a request cancelled while queued must not dial.
+		if err = ctx.Err(); err == nil {
+			link, err = c.Connect(ctx, t, g, nil)
+		}
 		<-m.slots
 	case <-ctx.Done():
 		err = ctx.Err()
@@ -344,6 +378,12 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 		m.changed(e)
 		a.err = context.Canceled
 	case err != nil:
+		if l := e.link; l != nil && a.probe {
+			// The fresh check failed, so the link it was meant to confirm cannot be trusted.
+			e.link = nil
+			m.stopIdle(e)
+			l.Close()
+		}
 		st, p, retry := classify(err)
 		e.state, e.problem, e.retryable = st, &p, retry
 		e.lastCheck, e.failedAt = now, now
@@ -356,15 +396,35 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	default:
 		e.state, e.problem, e.retryable = Reachable, nil, true
 		e.lastCheck = now
-		e.link = link
+		m.stopRetry(e)
+		if old := e.link; old != nil && a.probe && !closedLink(old) {
+			// The check passed: keep the link in use, drop the probe's.
+			link.Close()
+			link = old
+		} else {
+			if old != nil {
+				e.link = nil
+				old.Close()
+			}
+			e.link = link
+			go m.watch(e, link)
+		}
 		a.link = link
-		go m.watch(e, link)
 		if !wants && e.leases == 0 && a.waiters == 0 {
 			m.armIdle(e)
 		}
 		m.changed(e)
 	}
 	close(a.done)
+}
+
+func closedLink(l Link) bool {
+	select {
+	case <-l.Done():
+		return true
+	default:
+		return false
+	}
 }
 
 // watch notices the end of a link.
@@ -484,14 +544,14 @@ func (l *Lease) Release() {
 // Requests for one machine share a single attempt. Soon after a failure it
 // answers with that failure instead of dialing again.
 func (m *Manager) Acquire(ctx context.Context, k Key) (*Lease, error) {
-	return m.acquire(ctx, k, false)
+	return m.acquire(ctx, k, onDemand)
 }
 
 // Refresh checks a machine now, whatever delay or earlier failure there was,
 // sharing an attempt already under way. The machine is left connected only
 // while something needs it. The snapshot is the result, success or not.
 func (m *Manager) Refresh(ctx context.Context, k Key) (Snapshot, error) {
-	l, err := m.acquire(ctx, k, true)
+	l, err := m.acquire(ctx, k, refresh)
 	if l != nil {
 		l.Release()
 	}
@@ -502,7 +562,19 @@ func (m *Manager) Refresh(ctx context.Context, k Key) (Snapshot, error) {
 	return s, err
 }
 
-func (m *Manager) acquire(ctx context.Context, k Key, manual bool) (*Lease, error) {
+type mode int
+
+const (
+	onDemand  mode = iota // a user action
+	refresh               // an explicit refresh: a fresh check, no delay
+	scheduled             // background work: held to the rules of live retries
+)
+
+func (m *Manager) acquire(ctx context.Context, k Key, md mode) (*Lease, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	manual := md == refresh
 	m.mu.Lock()
 	e := m.entries[k]
 	switch {
@@ -512,24 +584,25 @@ func (m *Manager) acquire(ctx context.Context, k Key, manual bool) (*Lease, erro
 	case m.closed:
 		m.mu.Unlock()
 		return nil, ErrClosed
-	case e.link != nil:
+	case e.link != nil && !manual:
 		e.leases++
 		m.stopIdle(e)
-		if manual {
-			e.lastCheck = m.clock.Now().UTC()
-			m.changed(e)
-		}
 		l := &Lease{m: m, e: e, link: e.link}
-		m.unlock()
+		m.mu.Unlock()
 		return l, nil
 	}
 	a := e.attempt
 	if a == nil {
+		if md == scheduled && e.state != NeverChecked && !e.retryable {
+			// Trust, authentication and platform failures wait for the user.
+			m.mu.Unlock()
+			return nil, ErrNeedsAction
+		}
 		if !manual && e.everFailed && e.state != NeverChecked && m.clock.Now().Before(e.failedAt.Add(m.cfg.OnDemandGap)) {
 			m.mu.Unlock()
 			return nil, ErrCoolingDown
 		}
-		a = m.begin(e, false)
+		a = m.start(e, false, manual && e.link != nil)
 	}
 	a.waiters++
 	m.unlock()
@@ -645,7 +718,7 @@ func (m *Manager) sweepDue() {
 
 func (m *Manager) cleanup(k Key, e *entry) {
 	defer func() { m.mu.Lock(); e.sweeping = false; m.mu.Unlock() }()
-	l, err := m.acquire(m.ctx, k, false)
+	l, err := m.acquire(m.ctx, k, scheduled)
 	if err != nil {
 		return
 	}
