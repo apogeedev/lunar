@@ -549,7 +549,7 @@ type sshSetup struct {
 
 	state   string
 	steps   []sshStep
-	remote  *deploy.Remote
+	route   *openssh.Route
 	path    string // the canonical directory, once known
 	target  *board.RemoteTarget
 	request *sshRequest
@@ -773,11 +773,12 @@ func (s *sshAccess) work(st *sshSetup, fn func(*sshSetup) error) {
 // test looks at the machine without changing it.
 func (s *sshAccess) test(st *sshSetup) error {
 	t := s.target(st.machine, st.destination)
-	plan, err := s.deploy.PrepareDir(st.ctx, t, st.dir, func(stage deploy.Stage) {
+	plan, err := s.deploy.PrepareDir(st.ctx, t, st.dir, func(stage deploy.Stage, route openssh.Route) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		switch stage {
 		case deploy.StageProbing:
+			st.route = &route
 			st.step(stepConnect, stage)
 		case deploy.StageChecking:
 			st.step(stepRelay, stage)
@@ -787,7 +788,6 @@ func (s *sshAccess) test(st *sshSetup) error {
 		return err
 	}
 	s.mu.Lock()
-	st.remote = &plan.Remote
 	if st.dir != nil {
 		st.step(stepDirectory, "")
 	}

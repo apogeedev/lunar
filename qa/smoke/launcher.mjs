@@ -138,7 +138,9 @@ journey: try {
   check("adding a folder clears it", await until(async () => (await launcher.locator(".notice").textContent()) === ""));
   check("the added folder is selected", await until(async () => (await launcher.locator("#launch-folder").getAttribute("aria-label")) === `Repository: my repo, ${repo}`));
   check("and checked, with its path", (await options("#launch-folder").first().getAttribute("aria-selected")) === "true" && (await options("#launch-folder").first().textContent()) === `my repo${repo}`);
-  check("Add folder… stays last, after a separator", (await options("#launch-folder").last().textContent()).startsWith("Add folder…")
+  const addGroup = launcher.locator("#launch-folder-menu > :last-child [role=option]");
+  check("the local and remote add actions share a group below the folders",
+    (await addGroup.allTextContents()).join("|") === "Add folder…|Add remote target…"
     && (await launcher.locator("#launch-folder-menu > :nth-last-child(2)").getAttribute("class")) === "menu-separator");
   check("Start is enabled", await start.isEnabled());
   await prompt.fill(" \n ");

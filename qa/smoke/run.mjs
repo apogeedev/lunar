@@ -18,6 +18,7 @@ export const registry = [
   { name: "overview", routine: "full", seconds: 34 },
   { name: "settings", seconds: 29 },
   { name: "folders", routine: "full", seconds: 3 },
+  { name: "remote-add", seconds: 4 },
   { name: "notifications", routine: "full", seconds: 12 },
   { name: "live", routine: "full", seconds: 21 },
   { name: "conversation", seconds: 68 },

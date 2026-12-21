@@ -776,6 +776,8 @@ const changePath = (id) => `/changes/${encodeURIComponent(id)}`;
 export const liveRemote = {
   aliases: async (options) => (await sshRequest("/aliases", options)).aliases,
   machines: async (options) => (await sshRequest("/machines", options)).machines,
+  suggestDirectories: async (machine, prefix, options) =>
+    (await sshPost(`${machinePath(machine)}/directories/suggest`, { prefix }, { limit: 200, ...options })).names,
   refresh: (machine, options) => sshPost(`${machinePath(machine)}/refresh`, {}, { limit: SSH_CONTACT_MS, ...options }),
   revokeTrust: (machine) => sshRequest(`${machinePath(machine)}/trust`, { method: "DELETE" }),
   remove: (machine) => sshRequest(machinePath(machine), { method: "DELETE" }),

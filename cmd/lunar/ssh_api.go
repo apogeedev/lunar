@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
@@ -20,8 +21,8 @@ import (
 
 // The routes and their JSON are described in docs/SSH_SETUP_API.md. All need the
 // session token and, in the Mac app, the page's binding, which the coordinator
-// checks for everything under /api/. Only POST /api/ssh/setups takes a
-// destination and a directory; every other action names what is saved by its ID.
+// checks for everything under /api/. Other than starting setup, actions address
+// saved machines or attempts by ID.
 
 const codeIdentityChanged = "identity_changed"
 
@@ -234,6 +235,43 @@ func (s *sshAccess) Machines(ctx context.Context) ([]sshMachine, error) {
 	return out, nil
 }
 
+func (s *sshAccess) suggestDirectories(ctx context.Context, id board.MachineID, prefix string) []string {
+	started := time.Now()
+	ctx, cancel := context.WithDeadline(ctx, started.Add(remote.SuggestDeadline))
+	defer cancel()
+	dir, err := sshtarget.ParseDir(prefix)
+	if err != nil {
+		return nil
+	}
+	machine, err := s.machine(ctx, id)
+	if err != nil || machine.Removed {
+		return nil
+	}
+	consent, ok, err := s.agreed(id, machine.Destination)
+	if err != nil || !ok {
+		return nil
+	}
+	lease := s.manager.AcquireReady(s.key(id), consent.Relay.Remote)
+	if lease == nil {
+		return nil
+	}
+	defer lease.Release()
+	caller, err := callerOf(lease.Link())
+	if err != nil {
+		return nil
+	}
+	rel := dir.Rel
+	if rel != "" && strings.HasSuffix(prefix, "/") {
+		rel += "/"
+	}
+	suggest := remote.Suggester{Caller: caller}
+	result, err := suggest.Suggest(ctx, started, remote.PathArgs{Base: string(dir.Base), Rel: rel})
+	if err != nil {
+		return nil
+	}
+	return result.Names
+}
+
 type sshSetupView struct {
 	ID          string              `json:"id"`
 	State       string              `json:"state"`
@@ -252,8 +290,8 @@ type sshSetupView struct {
 func (s *sshAccess) viewSetup(st *sshSetup) sshSetupView {
 	v := sshSetupView{ID: st.id, State: st.state, Machine: st.machine, Destination: st.destination, Path: st.path,
 		Steps: slices.Clone(st.steps), Confirm: st.request, Target: st.target, Problem: st.problem}
-	if st.remote != nil {
-		v.Canonical = canonicalOf(*st.remote)
+	if st.route != nil {
+		v.Canonical = &sshCanonical{st.route.User, st.route.Host, st.route.Port}
 	}
 	if st.dir != nil {
 		v.Directory = st.dir.String()
@@ -348,6 +386,19 @@ func registerSSH(mux *http.ServeMux, app appSession, ssh *sshAccess, mac *macApp
 	mux.HandleFunc("GET /api/ssh/machines", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		all, err := ssh.Machines(r.Context())
 		answer(w, http.StatusOK, map[string]any{"machines": all}, err)
+	}))
+	mux.HandleFunc("POST /api/ssh/machines/{machine}/directories/suggest", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Prefix string `json:"prefix"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		names := ssh.suggestDirectories(r.Context(), machineOf(r), in.Prefix)
+		if names == nil {
+			names = []string{}
+		}
+		writeJSON(w, http.StatusOK, map[string][]string{"names": names})
 	}))
 	mux.HandleFunc("POST /api/ssh/setups", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {

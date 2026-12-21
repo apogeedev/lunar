@@ -120,6 +120,10 @@ try {
   await page.mouse.move(0, 0);
   await add.focus();
   await page.keyboard.press("Tab");
+  const addRemote = dialog.getByRole("button", { name: "Add remote target…" });
+  check("the remote add action follows the local action in tab order",
+    await addRemote.evaluate((n) => n === document.activeElement));
+  await page.keyboard.press("Tab");
   check("Remove shows on hover and on keyboard focus only", hidden === "0" && hovered === "1" && await opacity() === "1" && await removal.evaluate((n) => n === document.activeElement), `${hidden} ${hovered} ${await opacity()}`);
   await pick(alias);
   check("a symlink to it adds nothing", await rows.count() === 1);

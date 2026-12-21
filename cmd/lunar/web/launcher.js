@@ -11,6 +11,7 @@ import { beforeQuit, holdBusy, host, scoped } from "./platform.js";
 const SETTLE_MS = 2000;
 export const CHECK_MS = 30000; // how long Start waits for the runtime check
 const ADD = "add"; // the value of "Add folder…", which no folder ID equals
+const ADD_REMOTE = "add-remote";
 const CHEVRON = "M4 6l4 4 4-4";
 export const CROSS = "M4.5 4.5l7 7M11.5 4.5l-7 7";
 export const FOLDER = "M2 4.5c0-.6.4-1 1-1h3.2l1.4 1.5H13c.6 0 1 .4 1 1V12c0 .6-.4 1-1 1H3c-.6 0-1-.4-1-1z";
@@ -44,6 +45,7 @@ const memories = new Map(); // instance -> its memory, so unsaved values last
 let desktopMemory = null; // the Mac app's, for the one instance it shows; null until read
 let desktopRead = null; // its read, under way
 let folderSource;
+let remoteAdd;
 let instance; // the one the sweep read at app start, known long before a dialog opens
 let instanceRead; // its read, shared so that opening a dialog needs none of its own
 
@@ -206,8 +208,9 @@ beforeQuit(async () => {
 });
 
 // Clears delivered prompts even when no launcher or conversation shows them.
-export function initLauncher({ folders }) {
+export function initLauncher({ folders, remoteAdd: addRemote }) {
   folderSource = folders;
+  remoteAdd = addRemote;
   const sweep = async () => {
     try {
       const memory = memoryOf(await instanceOf());
@@ -309,7 +312,10 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       { items: (settings?.folders ?? []).map((f) => ({
         value: String(f.id), label: f.name, path: f.path, note: f.available ? "" : "missing", disabled: !f.available, selected: f === current,
       })) },
-      { separator: true, items: [{ value: ADD, label: "Add folder…", add: true, disabled: picking }] },
+      { separator: true, items: [
+        { value: ADD, label: "Add folder…", add: true, disabled: picking },
+        ...(remoteAdd ? [{ value: ADD_REMOTE, label: "Add remote target…", add: true }] : []),
+      ] },
     ]);
   }
 
@@ -467,6 +473,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
 
   function chooseFolder(value) {
     if (value === ADD) pick();
+    else if (value === ADD_REMOTE) remoteAdd.open(repository.trigger);
     else choose({ folderId: Number(value) });
   }
   // The runtime's own last model and effort come with it.

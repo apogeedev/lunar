@@ -114,6 +114,7 @@ runs in the background. Read it until `state` settles, about every 300 ms.
 | --- | --- |
 | `GET /api/ssh/aliases` | `200 {"aliases": ["lab"]}`, literal `Host` names only |
 | `GET /api/ssh/machines` | `200 {"machines": [machine]}`, from what is cached. Contacts nothing |
+| `POST /api/ssh/machines/{machine}/directories/suggest` `{"prefix":"~/work/a"}` | `200 {"names":["app"]}`, directory names from a ready relay |
 | `POST /api/ssh/machines/{machine}/refresh`, no body | `200` machine, also when it is offline. `409 relay_consent_required` contacts nothing |
 | `DELETE /api/ssh/machines/{machine}/trust` | `200` machine, without trust in the board, for good for the sessions there. The relay stays |
 | `DELETE /api/ssh/machines/{machine}` | `204`. Forgets it, its directories and all consent. Changes nothing on the machine. `409 machine_busy` while a run there has not ended |
@@ -137,6 +138,11 @@ runs in the background. Read it until `state` settles, about every 300 ms.
   `identity_changed`. For all of them offer `authorize`.
 - A refresh installs the relay again, or upgrades it, if needed: the `relay`
   consent covers that. Without the consent it does nothing.
+- Suggestions borrow an existing ready connection for the saved identity. They
+  return an empty array when the link is unavailable or the request exceeds
+  its budget. The page measures the full time since typing and displays only
+  results that take less than 200 ms. Setup and launch validate the chosen
+  path separately.
 
 ## Runtimes
 

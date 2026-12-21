@@ -2,6 +2,7 @@ import { ARROW, clickSequence, dismissOutside, icon } from "./dom.js";
 import { finishSend, initLauncher, openLauncher, unsentTexts } from "./launcher.js";
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
+import { createRemoteAdd } from "./remote-add.js";
 import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadRuns, loadVersion, searchCards } from "./adapter.js";
 import { cardTitle, conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich, showTitles } from "./conversation.js";
 import { openBugReport } from "./bug-report.js";
@@ -1318,6 +1319,7 @@ document.addEventListener("visibilitychange", revalidate);
 window.addEventListener("focus", revalidate);
 
 const notifications = createNotifications({ loadSettings: liveFolders.load, loadRuns, cardTitle, open: showRun });
+const remoteAdd = createRemoteAdd();
 
 // Runtime checks never block the board; ?runtimes=<name> selects a fixture.
 async function startSettings() {
@@ -1327,6 +1329,7 @@ async function startSettings() {
   await initSettings({
     source,
     folderSource: liveFolders,
+    remoteAdd,
     notifications,
     opener: document.getElementById("settings-open"),
     banner: document.getElementById("attention"),
@@ -1347,7 +1350,7 @@ startSettings().catch(console.error);
 initProfileMenu({ notice: announce });
 const overviewProfile = profileButton();
 if (overviewProfile) document.querySelector(".content > header").append(overviewProfile);
-initLauncher({ folders: liveFolders });
+initLauncher({ folders: liveFolders, remoteAdd });
 initConversations({ details: showCard, launch: launchCard, onRuns: notifications.observe, notice: announce });
 // After the conversations' own listener, so the view under the details is right.
 window.addEventListener("popstate", () => {

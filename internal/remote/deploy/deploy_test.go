@@ -1217,7 +1217,7 @@ func TestPrepareDir(t *testing.T) {
 			t.Fatal(err)
 		}
 		var stages []Stage
-		p, err := d.PrepareDir(context.Background(), target(profileP), &dir, func(s Stage) { stages = append(stages, s) })
+		p, err := d.PrepareDir(context.Background(), target(profileP), &dir, func(s Stage, _ openssh.Route) { stages = append(stages, s) })
 		if err != nil || p.Dir == nil || p.Dir.State != want {
 			t.Fatalf("%q: %+v, %v", typed, p.Dir, err)
 		}

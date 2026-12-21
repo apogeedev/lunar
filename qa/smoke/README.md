@@ -45,6 +45,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | Runtime settings, models, banners | `SMOKE_EXTRA=settings` (`live` is full) |
 | Runtime installation, sign-in, onboarding | `SMOKE_EXTRA=onboarding` (`live` is full) |
 | Folders | `make smoke` (`folders` is full) |
+| Add remote target and SSH setup guide | `SMOKE_EXTRA=remote-add` |
 | Notifications | `make smoke` (`notifications` is full) |
 | Starting runs, drafts, folder trust, recovery | `SMOKE_EXTRA=launcher` |
 | Transcript, its layout and paging | `SMOKE_EXTRA=conversation` |

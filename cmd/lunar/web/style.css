@@ -1108,3 +1108,42 @@ dialog.launcher[open], .launcher form { display: flex; flex-direction: column; m
 .transcript:has(.decision:not([hidden]) > .request[data-type="permission"]) .jump { bottom: calc(16px + var(--decision-height, 0px)); }
 .decision :is(input, textarea, button, h3, pre):focus-visible { outline: 2px solid var(--work); outline-offset: 2px; }
 .decision[hidden], .decision-failure[hidden], .turns > [hidden] { display: none; }
+
+/* SSH setup uses a nested modal from either the folder menu or Settings. */
+dialog.remote-add {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+}
+.remote-add[open] { display: flex; flex-direction: column; }
+.remote-add label { display: block; font-weight: 600; }
+.remote-add label + label { margin-top: 12px; }
+.remote-input { position: relative; display: block; margin-top: 5px; }
+.remote-input :is(input, .remote-ghost) {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.remote-input input { position: relative; background: transparent; border-color: var(--line); }
+.remote-input input[aria-invalid="true"] { border-color: var(--danger); }
+.remote-ghost {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  white-space: pre;
+  color: var(--muted);
+  pointer-events: none;
+}
+.remote-ghost > span { visibility: hidden; }
+.remote-guide { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.remote-guide p + p, .remote-guide ol + p { margin-top: 8px; }
+.remote-guide :is(.remote-machine, .remote-command) { overflow-wrap: anywhere; }
+.remote-guide .remote-command { display: block; margin-top: 6px; user-select: text; }
+.remote-steps, .remote-readiness ul { margin: 8px 0; padding: 0; list-style: none; }
+.remote-steps li { display: flex; justify-content: space-between; gap: 8px; }
+.remote-steps li span { text-align: right; color: var(--muted); }
+.remote-readiness li { margin-bottom: 5px; }
+.remote-warning { padding: 8px 10px; background: var(--band); border-left: 2px solid var(--danger); }
+.remote-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 14px; }

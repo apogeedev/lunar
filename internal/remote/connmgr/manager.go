@@ -755,6 +755,19 @@ func (m *Manager) Acquire(ctx context.Context, k Key) (*Lease, error) {
 	return m.acquire(ctx, k, onDemand)
 }
 
+// AcquireReady borrows an existing link without starting or joining a dial.
+func (m *Manager) AcquireReady(k Key, identity deploy.Remote) *Lease {
+	m.mu.Lock()
+	defer m.unlock()
+	e := m.entries[k]
+	if m.closed || e == nil || e.state != Reachable || e.grant.Remote != identity || e.link == nil || closedLink(e.link) {
+		return nil
+	}
+	e.leases++
+	m.stopIdle(e)
+	return &Lease{m: m, e: e, link: e.link}
+}
+
 // Refresh checks a machine now, whatever delay or earlier failure there was,
 // sharing an attempt already under way. The machine is left connected only
 // while something needs it. The snapshot is the result, success or not.

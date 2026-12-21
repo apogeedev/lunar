@@ -183,7 +183,13 @@ func (l *labLink) Call(ctx context.Context, c remote.Call) (remote.Reply, error)
 		return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "unknown")
 	}
 	var a remote.PathArgs
-	if c.Op != remote.OpPathInspect || json.Unmarshal(c.Args, &a) != nil {
+	if json.Unmarshal(c.Args, &a) != nil {
+		return remote.Reply{}, errors.New("unexpected call")
+	}
+	if c.Op == remote.OpPathComplete && a.Base == "~" && a.Rel == "work/" {
+		return remote.Reply{Result: json.RawMessage(`{"names":["app","other"]}`)}, nil
+	}
+	if c.Op != remote.OpPathInspect {
 		return remote.Reply{}, errors.New("unexpected call")
 	}
 	path := "/" + a.Rel
@@ -412,6 +418,7 @@ func TestSSHNeedsSessionAndBinding(t *testing.T) {
 	l := newSSHLab(t)
 	p, c := desktopPage(t, l)
 	routes := [][2]string{{"GET", "/api/ssh/aliases"}, {"GET", "/api/ssh/machines"}, {"POST", "/api/ssh/setups"}, {"GET", "/api/ssh/setups/x"},
+		{"POST", "/api/ssh/machines/x/directories/suggest"},
 		{"POST", "/api/ssh/setups/x/confirm"}, {"POST", "/api/ssh/setups/x/cancel"}, {"POST", "/api/ssh/machines/x/authorize"},
 		{"POST", "/api/ssh/machines/x/refresh"}, {"DELETE", "/api/ssh/machines/x/trust"}, {"DELETE", "/api/ssh/machines/x"},
 		{"GET", "/api/ssh/machines/x/runtimes/codex/signin"}, {"POST", "/api/ssh/machines/x/runtimes/codex/signin"},
@@ -689,4 +696,41 @@ func TestSSHSetupHoldsNoWritesInMaintenance(t *testing.T) {
 	}
 	resume()
 	p.until(v.ID, setupDone)
+}
+
+func TestSSHDirectorySuggestionsOnlyBorrowReadyLinks(t *testing.T) {
+	lab := newSSHLab(t)
+	page := browserPage(t, t.TempDir(), lab)
+	setup := page.until(page.add("~/work/app").ID, setupConfirm)
+	setup = page.confirm(setup, `"relay":true,"board":false`)
+	endpoint := "/api/ssh/machines/" + string(setup.Machine) + "/directories/suggest"
+	suggest := func(prefix string) []string {
+		var answer struct{ Names []string }
+		page.do("POST", endpoint, `{"prefix":"`+prefix+`"}`, http.StatusOK, &answer)
+		return answer.Names
+	}
+	if names := suggest("~/work/"); strings.Join(names, ",") != "app,other" {
+		t.Fatalf("suggestions over the existing link: %v", names)
+	}
+	page.app.ssh.manager.Remove(page.app.ssh.key(setup.Machine))
+	if err := page.app.ssh.register(setup.Machine, setup.Destination); err != nil {
+		t.Fatal(err)
+	}
+	sessions, installs := lab.sessions(), lab.installs.Load()
+	if names := suggest("~/work/"); names == nil || len(names) != 0 {
+		t.Fatalf("suggestions with no ready link: %v", names)
+	}
+	if lab.sessions() != sessions || lab.installs.Load() != installs {
+		t.Fatal("a suggestion caused a connection")
+	}
+}
+
+func TestSSHSetupShowsResolvedMachineWhenProbeFails(t *testing.T) {
+	lab := newSSHLab(t)
+	lab.write("down", "")
+	page := browserPage(t, t.TempDir(), lab)
+	setup := page.until(page.add("~/work/app").ID, setupFailed)
+	if setup.Canonical == nil || *setup.Canonical != (sshCanonical{"dev", "one.example", 2222}) {
+		t.Fatalf("failed setup did not retain its resolved machine: %+v", setup.Canonical)
+	}
 }

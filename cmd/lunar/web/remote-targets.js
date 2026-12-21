@@ -572,6 +572,7 @@ export function createAttempt({
 
   return {
     begin, confirm, cancel, resume,
+    canResume: () => phase === "lost" && !ended && !stopped && !busy,
     state: () => ({ phase, view: describeAttempt(view), error, busy }),
     // Stops following it. The server is not told.
     stop: () => { stopped = true; controller.abort(); },

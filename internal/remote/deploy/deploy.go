@@ -261,25 +261,25 @@ func (d *Deployer) Prepare(ctx context.Context, t Target) (Plan, error) {
 
 // PrepareDir is Prepare that also looks at dir, if not nil, in the same
 // connection. A directory that cannot be used is no error: see Plan.Dir.
-// progress may be nil.
-func (d *Deployer) PrepareDir(ctx context.Context, t Target, dir *sshtarget.Dir, progress func(Stage)) (Plan, error) {
+// progress receives the route once resolved and may be nil.
+func (d *Deployer) PrepareDir(ctx context.Context, t Target, dir *sshtarget.Dir, progress func(Stage, openssh.Route)) (Plan, error) {
 	if err := t.validate(); err != nil {
 		return Plan{}, err
 	}
 	if progress == nil {
-		progress = func(Stage) {}
+		progress = func(Stage, openssh.Route) {}
 	}
-	progress(StageResolving)
+	progress(StageResolving, openssh.Route{})
 	route, err := d.SSH.Resolve(ctx, t.Destination)
 	if err != nil {
 		return Plan{}, err
 	}
-	progress(StageProbing)
+	progress(StageProbing, route)
 	platform, err := d.SSH.Probe(ctx, t.Destination, dir)
 	if err != nil {
 		return Plan{}, err
 	}
-	progress(StageChecking)
+	progress(StageChecking, route)
 	b, err := d.build(platform.Arch)
 	if err != nil {
 		return Plan{}, err

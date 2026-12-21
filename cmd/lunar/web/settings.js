@@ -16,8 +16,8 @@ const JUMP_OFFSET = 18; // space kept above a section that was jumped to; --jump
 // attention state and never after the person opened or dismissed Settings
 // while the check was pending. Polling and focus/visibility returns only
 // refresh what is on screen.
-export function initSettings({ source, folderSource, notifications, opener, banner, pollMs = 30000 }) {
-  const folders = createFolders({ source: folderSource, repaint: () => paint() });
+export function initSettings({ source, folderSource, remoteAdd, notifications, opener, banner, pollMs = 30000 }) {
+  const folders = createFolders({ source: folderSource, remoteAdd, repaint: () => paint() });
   notifications.onChange(() => paint());
   const profiles = createProfileSettings({ repaint: () => paint() });
   // The page, in order. Each entry gets a rail link; `badge` returns what the link

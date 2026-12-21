@@ -2,7 +2,7 @@
 
 The shared code behind every part of the page that deals with SSH machines: the
 launcher, the Add dialog and Settings. The browser and the Mac app use the same.
-None of it touches the DOM, and `make webtest` tests it. The routes are those of the
+The state and view models are tested by `make webtest`. The routes are those of the
 [SSH setup API](SSH_SETUP_API.md).
 
 | Module in `cmd/lunar/web` | What it is |
@@ -10,6 +10,7 @@ None of it touches the DOM, and `make webtest` tests it. The routes are those of
 | `adapter.js`, `liveRemote` | One function per route, except those for signing in, which have none yet. Adds the session and the binding, as for every request |
 | `remote-targets.js`, `createRemoteTargets` | The state of one profile's machines, and the operations on them |
 | `remote-model.js` | Pure functions: views, words for failures, and whether an agent can be launched |
+| `remote-add.js` | Shared Add remote target dialog and readiness display |
 
 ```js
 const targets = createRemoteTargets({ client: liveRemote, profile, onChange: () => render(targets.snapshot()) });
@@ -70,6 +71,22 @@ return an attempt at once, which follows a setup or a change of a tool:
 
 A new setup cancels the last one of this store. `liveRemote.aliases()` gives the SSH
 aliases, and `liveRemote.changes(machine)` the changes that the server keeps.
+
+## Add remote target
+
+`createRemoteAdd({client, onSaved})` creates the page's shared dialog controller.
+Call `open(returnTo)` from the launcher or Settings, passing the element that should
+regain focus on dismissal. The controller shares the draft between entry points.
+`onSaved(target, destination)` runs once on a successful registration, before the
+readiness check finishes. The launcher can use that callback when remote selection
+is wired up.
+
+`remoteReadinessSlot(readiness, actionFor)` renders tmux and runtime results. The
+optional `actionFor(action)` returns a control for a readiness row, or nothing.
+Setup follows the shared store's attempt. `canResume()` indicates whether a lost
+attempt can still be read. Directory completion calls
+`liveRemote.suggestDirectories(machine, prefix, { signal })` only for a matching
+saved machine whose cached state shows a ready link.
 
 ## Views
 

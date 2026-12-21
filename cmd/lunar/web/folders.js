@@ -17,7 +17,7 @@ export const PICK_ERRORS = {
 // and the permission mode, shown by modeRow() in Settings > Runtimes. One read
 // covers both. `source` is liveFolders from adapter.js; `repaint` redraws the
 // dialog.
-export function createFolders({ source, repaint }) {
+export function createFolders({ source, remoteAdd, repaint }) {
   let settings = null; // the last settings read
   let permissionMode = null; // as last read or acknowledged; null is unknown
   let loadFailed = false;
@@ -111,7 +111,9 @@ export function createFolders({ source, repaint }) {
     else body = el("p", { class: "settings-intro" }, settings ? "No folders yet." : loadFailed ? "" : "Loading…");
     return el("section", { id: "folders", "aria-labelledby": "folders-anchor" },
       el("div", { class: "section-head" },
-        el("h2", { id: "folders-anchor", tabindex: "-1", "data-anchor": "", "data-focus": "folders-anchor" }, "Folders"), add_),
+        el("h2", { id: "folders-anchor", tabindex: "-1", "data-anchor": "", "data-focus": "folders-anchor" }, "Folders"), add_,
+        ...(remoteAdd ? [button("Add remote target…", { class: "section-button", "data-focus": "add-remote" },
+          (event) => remoteAdd.open(event.currentTarget))] : [])),
       el("p", { class: "settings-notice", role: "status" },
         notices.folders || (loadFailed ? "Couldn’t load your folders. Reopen Settings to try again." : "")),
       body);
