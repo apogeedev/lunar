@@ -9,6 +9,7 @@ and Lunar is given no installed runtime. How remote runs work is in
 | --- | --- |
 | `check.mjs` | The flow in two directories, without SSH, or over it on a host you name. |
 | `journey.mjs` | The first conversation over real SSH, on a host of the [SSH lab](../ssh/README.md) that it starts and removes. |
+| `agent-forwarding.mjs` | OpenSSH agent forwarding through a relay reconnect on a dedicated variant of the disposable lab. |
 | `harness.mjs` | What `journey.mjs` is made of, for further checks. |
 | `bundle` | Builds the fixture relays for both Linux targets. |
 
@@ -55,6 +56,35 @@ local process of it may be left.
 
 The first lines say which distribution and architecture the host has, and whether
 that is native to the Docker engine or emulated.
+
+## Agent forwarding after SSH reconnect
+
+```sh
+node qa/remote/agent-forwarding.mjs
+node qa/remote/agent-forwarding.mjs --distro ubuntu --platform linux/amd64
+```
+
+This opt-in check needs Docker, Go, Node and the OpenSSH client tools. It
+clears the inherited agent environment, creates its own agent with one
+throwaway identity, and reloads sshd inside its own lab container to permit
+forwarding. Its isolated SSH config uses the host key pinned by the lab,
+disables connection sharing, and requests forwarding only for the positive
+alias. The default SSH lab remains configured with forwarding disabled.
+
+The fixture agent starts an identity probe inside its tmux pane. The probe
+compares the full result of `ssh-add -L` with the generated public key and
+reports only the result of the comparison or whether access is unavailable.
+The journey partitions SSH and closes the SSH sessions while the fixture and
+supervisor keep running. A fresh forwarding connection restores access for
+the original pane and a new launch on the same supervisor. A second profile on
+the disabled alias stays isolated. After another cut, reconnecting the original
+profile without forwarding leaves its existing panes without access and its
+next pane without a socket.
+
+The command prints the host, OpenSSH and tmux versions and checks that its
+container was removed. It stops its disposable agent and local Lunar processes
+and removes the temporary profiles and credentials on completion, error,
+SIGINT or SIGTERM.
 
 ## Directory completion timing
 
