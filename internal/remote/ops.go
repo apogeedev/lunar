@@ -203,8 +203,8 @@ type PathSuggestions struct {
 }
 
 // Board access, announced by CapabilityBoard, lets the agents of a relay use the
-// board of the profile it belongs to. It is the one operation that the relay asks
-// of the controller. The controller decides on each call whether the run may; the
+// board of the profile it belongs to. The relay asks it of the controller, as it
+// does OpBoardContext and OpBoardNote, and nothing else. The controller decides on each call whether the run may; the
 // relay says only which run asks.
 const (
 	// CapabilityBoard is advertised by a controller that serves OpBoard, and by a
