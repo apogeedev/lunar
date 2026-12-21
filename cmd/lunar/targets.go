@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/codexrpc"
+	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/onboarding"
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/remote/connmgr"
 	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
@@ -73,4 +77,26 @@ func fromCodex(models []codexrpc.Model) []efforts {
 		out = append(out, efforts{ids: []string{m.ID}, levels: m.Efforts})
 	}
 	return out
+}
+
+// validateRemoteRuntime checks the remote catalog and classifies failures for
+// the supervisor, which retries transport failures before dispatching a launch.
+func validateRemoteRuntime(ssh *sshAccess, fixture bool) func(context.Context, board.MachineID, *connmgr.Lease, string, string, string) error {
+	return func(ctx context.Context, machine board.MachineID, lease *connmgr.Lease, runtime, model, effort string) error {
+		if fixture && runtime == "fixture" {
+			return nil
+		}
+		err := ssh.CheckRuntime(ctx, machine, lease, runtime, model, effort)
+		if err == nil {
+			return nil
+		}
+		if _, code := runtimeErrorCode(err); code != "" {
+			return err
+		}
+		var refusal *remote.Error
+		if errors.As(err, &refusal) && (refusal.Code == remote.CodeUnsupportedOp || refusal.Code == remote.CodeUnsupportedRuntime) {
+			return &sshNotReady{ErrRuntimeNotReady, runtime, remote.StateUnsupported, remote.ReasonNotServed}
+		}
+		return fmt.Errorf("%w: %w", launch.ErrRemoteUnavailable, err)
+	}
 }

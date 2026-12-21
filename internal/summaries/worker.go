@@ -196,6 +196,9 @@ func (w *Worker) schedule(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Synced conversations are read from history without starting a local model.
+	live = slices.DeleteFunc(live, func(run runs.Run) bool { return run.Remote != nil })
+	ended = slices.DeleteFunc(ended, func(run runs.Run) bool { return run.Remote != nil })
 	if !now.Before(w.nextCheck) {
 		w.nextCheck, w.spare, w.modelTill = now.Add(interval), true, time.Time{}
 		clear(w.due)

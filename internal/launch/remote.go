@@ -58,11 +58,9 @@ type RemoteHost interface {
 	// launches there; otherwise the error wraps ErrRemoteNotAllowed. It contacts
 	// nothing. The host asks again itself before it sends a launch.
 	Prepare(ctx context.Context, id board.TargetID) (board.RemoteLaunch, error)
-	// Directory asks the machine for the canonical path of where's directory,
-	// connecting to it if needed. The answer is that of the machine named by
-	// where.Identity, or the error ErrRemoteChanged. A path is never judged on this
-	// computer.
-	Directory(ctx context.Context, where board.RemoteLaunch) (string, error)
+	// CheckLaunch checks the directory and runtime selection on the machine
+	// named by where.Identity and returns the canonical remote directory.
+	CheckLaunch(ctx context.Context, where board.RemoteLaunch, runtime, model, effort string) (string, error)
 	// Confirm waits a short time for the machine's word on a reserved run and
 	// returns the run. One that is still Reserved may be starting: its launch
 	// goes on being reconciled, and it must not be launched as another run. One
@@ -154,15 +152,27 @@ func (c *Controller) LaunchRemote(ctx context.Context, req RemoteRequest) (runs.
 	if req.Mode != "" && req.Mode != prepared.PermissionMode {
 		return runs.Run{}, ErrModeChanged
 	}
-	dir, err := c.opts.Remote.Directory(ctx, prepared)
+	dir, err := c.opts.Remote.CheckLaunch(ctx, prepared, req.Runtime, req.Model, req.Effort)
 	if err != nil {
 		return runs.Run{}, err
+	}
+	current, err := c.opts.Remote.Prepare(ctx, req.TargetID)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	if prepared.Identity != current.Identity || prepared.Machine != current.Machine ||
+		prepared.Installation != current.Installation || prepared.Dir != current.Dir ||
+		prepared.BoardTrust != current.BoardTrust {
+		return runs.Run{}, ErrRemoteChanged
+	}
+	if req.Mode != "" && req.Mode != current.PermissionMode {
+		return runs.Run{}, ErrModeChanged
 	}
 	runID, err := runs.NewRunID()
 	if err != nil {
 		return runs.Run{}, err
 	}
-	spec := runs.Spec{CardID: card.ID, Runtime: req.Runtime, Model: req.Model, Effort: req.Effort, Mode: string(prepared.PermissionMode)}
+	spec := runs.Spec{CardID: card.ID, Runtime: req.Runtime, Model: req.Model, Effort: req.Effort, Mode: string(current.PermissionMode)}
 	wire, err := json.Marshal(remote.LaunchArgs{Cwd: dir, Runtime: spec.Runtime, Model: spec.Model, Effort: spec.Effort,
 		Mode: spec.Mode, System: RemoteKickoff(card), Prompt: prompt})
 	if err != nil {

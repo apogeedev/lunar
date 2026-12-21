@@ -160,7 +160,12 @@ func start(t *testing.T, answer func(f *fixture, call remote.Call) (any, error))
 	}
 	t.Cleanup(func() { m.Close() })
 	f := &fixture{t: t, m: m, r: &scripted{}}
-	f.r.answer = func(call remote.Call) (any, error) { return answer(f, call) }
+	f.r.answer = func(call remote.Call) (any, error) {
+		if call.Op == remote.OpPathInspect {
+			return remote.PathInfo{State: remote.PathOK, Canonical: "/work"}, nil
+		}
+		return answer(f, call)
+	}
 	f.run, err = m.ReserveRemote(t.Context(), runs.Spec{CardID: "c1", Runtime: "fake", Mode: "auto"},
 		runs.RemoteTarget{Installation: "i1", Machine: "m1", Identity: firstLab.ID(), Target: "t1", Label: "lab", Cwd: "/work", Trust: "trust1"}, "k1",
 		&runs.Kickstart{Input: runs.Input{Text: "hello", Wire: `{"prompt":"hello"}`}})
@@ -385,7 +390,7 @@ func TestAnotherMachineIsNotAsked(t *testing.T) {
 				t.Fatalf("end: %v", err)
 			}
 		}
-		if _, err := f.h.Directory(t.Context(), board.RemoteLaunch{Machine: "m1", Target: "t1", Identity: firstLab.ID(), Dir: "/work"}); !errors.Is(err, launch.ErrRemoteChanged) {
+		if _, err := f.h.CheckLaunch(t.Context(), board.RemoteLaunch{Machine: "m1", Target: "t1", Identity: firstLab.ID(), Dir: "/work"}, "fixture", "", ""); !errors.Is(err, launch.ErrRemoteChanged) {
 			t.Fatalf("directory: %v", err)
 		}
 		f.r.mu.Lock()
@@ -577,7 +582,7 @@ func TestRelayWithoutTheBoard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.h.Directory(t.Context(), where); !errors.Is(err, launch.ErrRemoteRelay) {
+	if _, err := f.h.CheckLaunch(t.Context(), where, "fixture", "", ""); !errors.Is(err, launch.ErrRemoteRelay) {
 		t.Fatal(err)
 	}
 	run := f.until("the end", func(run runs.Run) bool { return !run.Live() })
@@ -687,5 +692,48 @@ func TestConfirmNamesTheRunAfterTheDeadline(t *testing.T) {
 	cancel()
 	if run, err := f.h.Confirm(ctx, f.run.ID); !errors.Is(err, context.Canceled) || run.ID != f.run.ID {
 		t.Fatalf("%+v, %v", run, err)
+	}
+}
+
+func TestLaunchRechecksTheSelectionBeforeDispatch(t *testing.T) {
+	for _, reason := range []string{"runtime changed", "model changed", "effort changed", "directory moved"} {
+		t.Run(reason, func(t *testing.T) {
+			f := start(t, func(_ *fixture, call remote.Call) (any, error) {
+				if call.Op == remote.OpStatus {
+					return remote.Status{Instance: "relay1"}, nil
+				}
+				return nil, neverArrived
+			})
+			f.h.cfg.CheckRuntime = func(_ context.Context, machine board.MachineID, lease *connmgr.Lease, runtime, model, effort string) error {
+				if machine != "m1" || lease.Remote() != firstLab || runtime != "fake" || model != "" || effort != "" {
+					t.Errorf("checked %s %s %s %s on %v", machine, runtime, model, effort, lease.Remote())
+				}
+				if reason == "directory moved" {
+					return nil
+				}
+				return errors.New(reason)
+			}
+			if reason == "directory moved" {
+				answer := f.r.answer
+				f.r.answer = func(call remote.Call) (any, error) {
+					if call.Op == remote.OpPathInspect {
+						return remote.PathInfo{State: remote.PathOK, Canonical: "/elsewhere"}, nil
+					}
+					return answer(call)
+				}
+			}
+			run := f.until("the refused launch", func(run runs.Run) bool { return run.State == runs.Ended })
+			if run.EndReason != runs.SpawnFailed || f.r.count(remote.OpLaunch) != 0 {
+				t.Fatalf("run %+v; launches %d", run, f.r.count(remote.OpLaunch))
+			}
+			events, err := f.m.Events(t.Context(), run.ID, runs.Page{})
+			want := reason
+			if reason == "directory moved" {
+				want = "resolves to another path"
+			}
+			if err != nil || len(events) != 1 || !strings.Contains(string(events[0].Payload), want) {
+				t.Fatalf("record %+v, %v", events, err)
+			}
+		})
 	}
 }

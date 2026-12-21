@@ -91,6 +91,8 @@ type sshOptions struct {
 	// a minute by default.
 	Retry time.Duration
 	Now   func() time.Time
+
+	allowFixtureRuntime bool
 }
 
 // lazyAssets loads the bundled relays when they are first needed, so that a

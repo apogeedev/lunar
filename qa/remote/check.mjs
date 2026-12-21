@@ -29,8 +29,7 @@ const step = (text) => console.log(`ok - ${text}`);
 const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lunar-remote-")));
 const relayRoot = fs.mkdtempSync("/tmp/lrq-"); // short, for sockets; used without SSH
 const data = path.join(base, "data");
-// Nothing is inherited, above all no installed runtime: Lunar would summarize the
-// runs that end here with the Codex account of whoever runs this.
+// No installed runtime or account is visible to the fixture CLI.
 const env = { HOME: path.join(base, "home"), PATH: `${path.join(base, "bin")}:/usr/bin:/bin:/usr/sbin:/sbin`,
   TMPDIR: os.tmpdir(), LANG: "en_US.UTF-8", LUNAR_FIXTURE_REMOTE_RETRY: "1s" };
 let lunar, address, token;
@@ -150,7 +149,7 @@ async function conversation(dir, name, isFirst) {
   assert.equal(target.path, dir);
   assert.deepEqual(asked, isFirst ? ["first_install", "board"] : [], "consent is asked for once per machine");
   const card = (await ok("POST", "/api/cards", { project: "", prompt: name })).id;
-  const launch = (key, prompt) => call("POST", "/api/fixture/remote/runs", { key, cardId: card, targetId: target.id, runtime: "fixture", prompt });
+  const launch = (key, prompt) => call("POST", `/api/cards/${card}/run`, { key, targetId: target.id, runtime: "fixture", prompt });
 
   if (isFirst) {
     await ok("DELETE", `/api/ssh/machines/${target.machine}/trust`);
@@ -230,8 +229,8 @@ async function conversation(dir, name, isFirst) {
   step(`${name}: an agent that ended while Lunar was away is found ended, with its transcript`);
 
   const asking = "choose fixture:ask=question";
-  const third = await call("POST", "/api/fixture/remote/runs",
-    { key: "k4", cardId: card, targetId: target.id, runtime: "fixture", model: "trust", prompt: asking });
+  const third = await call("POST", `/api/cards/${card}/run`,
+    { key: "k4", targetId: target.id, runtime: "fixture", model: "trust", prompt: asking });
   assert.equal(third.status, 200, JSON.stringify(third.body));
   const id = third.body.id;
   const view = () => ok("GET", `/api/runs/${id}/interaction`);

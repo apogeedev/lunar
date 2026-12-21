@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/profile"
 	"github.com/apogeedev/lunar/internal/relay"
 	"github.com/apogeedev/lunar/internal/relayfixture"
 	"github.com/apogeedev/lunar/internal/remote"
@@ -292,6 +294,7 @@ func (l *lab) start(at place) (relay.Layout, error) {
 func (l *lab) options() applicationOptions {
 	opts := testOptions(l.t)
 	opts.SSH = l.ssh.options()
+	opts.SSH.allowFixtureRuntime = true
 	opts.SSH.Retry = 200 * time.Millisecond
 	opts.SSH.Connector = func(d *deploy.Deployer) connmgr.Connector {
 		return connmgr.ConnectorFunc(func(ctx context.Context, t deploy.Target, g deploy.Grant, p func(deploy.Stage)) (connmgr.Link, error) {
@@ -850,8 +853,20 @@ func TestRemoteLaunchRefused(t *testing.T) {
 	if _, err := c.ssh.Refresh(t.Context(), c.machine); err != nil {
 		t.Fatal(err)
 	}
+	rec := ask(c.application, "GET", "/api/session", "", "")
+	var session struct{ Token string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &session); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(launch.Request{Key: "runtime", TargetID: c.target, Runtime: "unknown", Prompt: "hello"})
+	rec = ask(c.application, "POST", "/api/cards/"+c.card+"/run", session.Token, string(body))
+	if rec.Code != http.StatusConflict || errorCode(t, rec) != "runtime_not_ready" {
+		t.Fatalf("unknown runtime: %d %s", rec.Code, rec.Body)
+	}
+	if _, err := c.Runs.Latest(t.Context(), c.card); !errors.Is(err, runs.ErrNotFound) {
+		t.Fatalf("unknown runtime reserved a run: %v", err)
+	}
 	for key, change := range map[string]func(*launch.RemoteRequest){
-		"runtime": func(r *launch.RemoteRequest) { r.Runtime = "unknown" },
 		"process": func(r *launch.RemoteRequest) { r.Model = "fail" },
 		"input":   func(r *launch.RemoteRequest) { r.Prompt = "<pasted_content" },
 	} {
@@ -1298,4 +1313,189 @@ func TestRemoteOrphanOfferThroughEndAPI(t *testing.T) {
 	if !c.run(next.ID).Live() {
 		t.Fatal("late decision affected the replacement")
 	}
+}
+
+func TestRemoteHistorySurvivesAForgottenAlias(t *testing.T) {
+	l := newLab(t)
+	c := newClient(l)
+	prompt := "record this"
+	run := c.launch("k", prompt)
+	c.wantTranscript(run.ID, prompt, 3)
+	c.Stop()
+
+	// SSH can no longer resolve the alias to the saved host. A restarted
+	// application must still serve the original conversation and card owner.
+	l.ssh.remove("host")
+	c.open()
+	c.wait("the unavailable alias", func() bool { return c.run(run.ID).Disconnected })
+	p := newSSHPage(t, c.Handler, "", c.application)
+	var latest runs.Run
+	p.do("GET", "/api/cards/"+c.card+"/run", "", http.StatusOK, &latest)
+	if latest.ID != run.ID || latest.Remote == nil || latest.Remote.Machine != run.Remote.Machine ||
+		!latest.Live() || !latest.Disconnected || c.run(run.ID).Remote.Identity != run.Remote.Identity {
+		t.Fatalf("cached run: %+v", latest)
+	}
+	var events struct{ Events []runs.Event }
+	p.do("GET", "/api/runs/"+run.ID+"/events", "", http.StatusOK, &events)
+	if len(events.Events) != len(whole(prompt, 3)) {
+		t.Fatalf("cached events: %+v", events.Events)
+	}
+	body, _ := json.Marshal(launch.Request{Key: "other", TargetID: c.target, Runtime: "fixture", Prompt: "hello"})
+	var held struct {
+		Error string
+		Run   runs.Run
+	}
+	p.do("POST", "/api/cards/"+c.card+"/run", string(body), http.StatusConflict, &held)
+	if held.Error != "card_busy" || held.Run.ID != run.ID {
+		t.Fatalf("replacement launch: %+v", held)
+	}
+	if _, launches := l.counts(); launches != 1 {
+		t.Fatalf("launches %d, want 1", launches)
+	}
+	l.ssh.write("host", "one.example")
+	if _, err := c.control.End(t.Context(), run.ID); err != nil {
+		var offer *launch.OrphanOffer
+		if !errors.As(err, &offer) {
+			t.Fatal(err)
+		}
+	}
+	c.ended(run.ID, runs.Stopped)
+}
+
+func TestRemoteRunFollowsItsProfileWithoutAPage(t *testing.T) {
+	l := newLab(t)
+	cat, _ := openCatalog(t)
+	boards, _ := testCoordinator(t, cat, appFactory(func(profile.Board) applicationOptions {
+		opts := l.options()
+		opts.Runs.Tmux = filepath.Join(t.TempDir(), "no-local-tmux")
+		return opts
+	}))
+	if err := boards.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	first := boards.Active()
+	second, err := boards.Add(t.Context(), "Second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := boards.Acquire(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &client{l: l, application: lease.Service.app}
+	lease.Release()
+	card, err := c.Board.CreateCard(t.Context(), "", "Remote work", "Remote work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := c.agree(true)
+	c.card, c.target, c.machine = card.ID, target.ID, target.Machine
+	binding := shownToken(t, boards)
+	headers := []string{sessionHeader, sessionOf(t, boards, binding)}
+	prompt := "keep working fixture:count=80 fixture:every=50ms"
+	body, _ := json.Marshal(launch.Request{Key: "k", TargetID: c.target, Runtime: "fixture", Prompt: prompt, Mode: board.ModeYOLO})
+	path := "/api/cards/" + c.card + "/run"
+	send := func() *httptest.ResponseRecorder {
+		return call(boards, "POST", path, binding, string(body), headers...)
+	}
+	if rec := send(); rec.Code != http.StatusConflict || errorCode(t, rec) != "mode_changed" {
+		t.Fatalf("stale mode: %d %s", rec.Code, rec.Body)
+	}
+	if err := c.Board.SetPermissionMode(t.Context(), board.ModeYOLO); err != nil {
+		t.Fatal(err)
+	}
+	mixed, _ := json.Marshal(launch.Request{Key: "k", FolderID: 1, TargetID: c.target, Runtime: "fixture", Prompt: prompt})
+	if rec := call(boards, "POST", path, binding, string(mixed), headers...); rec.Code != http.StatusBadRequest || errorCode(t, rec) != "invalid" {
+		t.Fatalf("mixed selectors: %d %s", rec.Code, rec.Body)
+	}
+	rec := send()
+	var run runs.Run
+	if err := json.Unmarshal(rec.Body.Bytes(), &run); err != nil || rec.Code != http.StatusOK || run.Remote == nil ||
+		run.Remote.Machine != string(c.machine) || run.Remote.Cwd != l.work || run.Cwd != "" || run.Mode != string(board.ModeYOLO) {
+		t.Fatalf("launch: %d %s (%v)", rec.Code, rec.Body, err)
+	}
+	if err := c.Board.SetPermissionMode(t.Context(), board.ModeAuto); err != nil {
+		t.Fatal(err)
+	}
+	if rec := send(); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), run.ID) {
+		t.Fatalf("retry: %d %s", rec.Code, rec.Body)
+	}
+	if _, err := boards.Activate(second.ID, boards.Profiles().Generation); err != nil {
+		t.Fatal(err)
+	}
+	if rec := send(); rec.Code != http.StatusConflict || errorCode(t, rec) != "stale_profile" {
+		t.Fatalf("stale page: %d %s", rec.Code, rec.Body)
+	}
+	// With another profile selected and no page polling, the original
+	// application still syncs the conversation and can finish the run.
+	c.wantTranscript(run.ID, prompt, 80)
+	if _, err := c.control.End(t.Context(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	c.wait("the stopped run", func() bool {
+		r, err := c.Runs.Run(t.Context(), run.ID)
+		return err == nil && r.EndReason == runs.Stopped
+	})
+	secondLease, err := boards.Acquire(second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondLease.Release()
+	if _, err := secondLease.Service.app.Runs.Run(t.Context(), run.ID); !errors.Is(err, runs.ErrNotFound) {
+		t.Fatalf("second profile sees the first profile's run: %v", err)
+	}
+	if _, launches := l.counts(); launches != 1 {
+		t.Fatalf("launches %d, want 1", launches)
+	}
+}
+
+func TestCardLaunchUsesTheRemoteRuntimeCatalog(t *testing.T) {
+	l := newLab(t)
+	t.Setenv("HOME", l.ssh.home)
+	t.Setenv("PATH", filepath.Join(l.ssh.dir, "bin")+":"+os.Getenv("PATH"))
+	l.ssh.write("bin/claude", `#!/bin/sh
+case "$1" in
+  --version) echo "2.1.400 (Claude Code)";;
+  auth) echo '{"loggedIn":true}';;
+  -p) read -r line
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":[%s]}}}\n' "$(cat "${0%/*}/models")";;
+esac
+`)
+	l.ssh.write("bin/models", `{"value":"first","displayName":"First","supportedEffortLevels":["low"]}`)
+	c := newClient(l)
+	p := newSSHPage(t, c.Handler, "", c.application)
+	if snapshot := p.runtimes(c.machine, true); !snapshot.Current || snapshot.Found == nil {
+		t.Fatalf("remote runtime snapshot: %+v", snapshot)
+	}
+	l.ssh.write("bin/models", `{"value":"current","displayName":"Current","supportedEffortLevels":["low"]}`)
+	in := launch.Request{Key: "k", TargetID: c.target, Runtime: "claude", Model: "first", Effort: "low", Prompt: "hello"}
+	send := func(status int, out any) {
+		t.Helper()
+		body, _ := json.Marshal(in)
+		p.do("POST", "/api/cards/"+c.card+"/run", string(body), status, out)
+	}
+	var refused struct{ Error string }
+	send(http.StatusConflict, &refused)
+	if refused.Error != "model_not_offered" || p.runtimes(c.machine, false).Current {
+		t.Fatalf("stale model: %+v", refused)
+	}
+	in.Model, in.Effort = "current", "high"
+	send(http.StatusConflict, &refused)
+	if refused.Error != "model_not_offered" {
+		t.Fatalf("stale effort: %+v", refused)
+	}
+	if _, err := c.Runs.Latest(t.Context(), c.card); !errors.Is(err, runs.ErrNotFound) {
+		t.Fatalf("refused selections reserved a run: %v", err)
+	}
+	in.Effort = "low"
+	var run runs.Run
+	send(http.StatusOK, &run)
+	if run.Remote == nil || run.Model != in.Model || run.Effort != in.Effort {
+		t.Fatalf("launched %+v", run)
+	}
+	c.wantTranscript(run.ID, in.Prompt, 3)
+	if _, err := c.control.End(t.Context(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	c.ended(run.ID, runs.Stopped)
 }

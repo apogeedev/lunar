@@ -465,26 +465,53 @@ func (s *session) send(ctx context.Context, id remote.LaunchIdentity) (remote.Re
 	if in == nil {
 		return remote.Reply{}, remote.Errorf(remote.CodeInvalidArgs, remote.NotApplied, "the run has no first message")
 	}
+	if err := s.checkLaunchTarget(ctx, run); err != nil {
+		return remote.Reply{}, err
+	}
+	if s.h.cfg.CheckRuntime != nil {
+		err := s.h.cfg.CheckRuntime(ctx, board.MachineID(run.Remote.Machine), s.lease, run.Runtime, run.Model, run.Effort)
+		if errors.Is(err, launch.ErrRemoteUnavailable) {
+			return remote.Reply{}, err
+		}
+		if err != nil {
+			return remote.Reply{}, &notSent{err}
+		}
+	}
+	if _, err := s.h.directory(ctx, s.conn, run.Remote.Cwd); err != nil {
+		if errors.Is(err, launch.ErrRemoteDirectory) {
+			err = &notSent{err}
+		}
+		return remote.Reply{}, err
+	}
+	if err := s.checkLaunchTarget(ctx, run); err != nil {
+		return remote.Reply{}, err
+	}
+	return s.h.call(ctx, s.conn, remote.Call{Op: remote.OpLaunch, Operation: id.Operation, Run: &id.RunRef, Args: json.RawMessage(in.Wire)})
+}
+
+func (s *session) checkLaunchTarget(ctx context.Context, run runs.Run) error {
 	// The user may have changed their mind since the reservation, here or in
 	// another process. The launch never arrived, so refusing it now is definite.
 	l, err := s.h.Prepare(ctx, board.TargetID(run.Remote.Target))
 	switch {
 	case errors.Is(err, launch.ErrRemoteNotAllowed) || errors.Is(err, board.ErrTargetNotFound):
-		return remote.Reply{}, &notSent{err}
+		return &notSent{err}
 	case err != nil:
-		return remote.Reply{}, err
-	case string(l.Machine) != run.Remote.Machine:
-		return remote.Reply{}, fmt.Errorf("remote directory %s is not on machine %s: %w", l.Target, run.Remote.Machine, runs.ErrConflict)
+		return err
+	case string(l.Installation) != run.Remote.Installation || string(l.Machine) != run.Remote.Machine:
+		return &notSent{launch.ErrRemoteChanged}
 	case l.Identity != run.Remote.Identity:
 		// Agreed to in another process: this connection is about to be replaced.
-		return remote.Reply{}, launch.ErrRemoteChanged
+		return launch.ErrRemoteChanged
 	case l.BoardTrust == "" || l.BoardTrust != run.Remote.Trust:
 		// Its agent would never be let to the board.
-		return remote.Reply{}, &notSent{errTrustRenewed}
+		return &notSent{errTrustRenewed}
+	case l.Dir != run.Remote.Cwd:
+		return &notSent{launch.ErrRemoteDirectory}
 	case !s.conn.Peer().Has(remote.CapabilityBoard):
 		// Another relay than the one that confirmed the directory. The agent would
 		// be told of a bdd command that it does not have.
-		return remote.Reply{}, &notSent{launch.ErrRemoteRelay}
+		return &notSent{launch.ErrRemoteRelay}
 	}
-	return s.h.call(ctx, s.conn, remote.Call{Op: remote.OpLaunch, Operation: id.Operation, Run: &id.RunRef, Args: json.RawMessage(in.Wire)})
+	return nil
 }

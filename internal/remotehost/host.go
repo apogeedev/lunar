@@ -81,6 +81,9 @@ type Config struct {
 	// Installation is the data root's own. Runs of another are left alone.
 	Installation board.Installation
 	Access       Access
+	// CheckRuntime validates the selection on the same lease used for launch.
+	// Transient failures wrap launch.ErrRemoteUnavailable.
+	CheckRuntime func(context.Context, board.MachineID, *connmgr.Lease, string, string, string) error
 	// Conns are the connections behind Access, whose links must be of type Link.
 	// They are shared with other users. Its Inventory must ask Host.Demand.
 	Conns *connmgr.Manager
@@ -403,29 +406,50 @@ func (h *Host) Prepare(ctx context.Context, id board.TargetID) (board.RemoteLaun
 	return h.cfg.Access.PrepareLaunch(ctx, id)
 }
 
-// Directory implements launch.RemoteHost.
-func (h *Host) Directory(ctx context.Context, where board.RemoteLaunch) (string, error) {
-	conn, release, err := h.connect(ctx, string(where.Machine), string(where.Target), where.Identity)
+// CheckLaunch implements launch.RemoteHost.
+func (h *Host) CheckLaunch(ctx context.Context, where board.RemoteLaunch, runtime, model, effort string) (string, error) {
+	if err := h.follow(ctx, string(where.Machine), string(where.Target)); err != nil {
+		return "", err
+	}
+	conn, lease, err := h.lease(ctx, string(where.Machine), where.Identity)
 	if err != nil {
 		// Connecting may have found another machine than the one allowed.
 		if _, refused := h.Prepare(ctx, where.Target); errors.Is(refused, launch.ErrRemoteNotAllowed) {
 			return "", refused
 		}
+		if !errors.Is(err, launch.ErrRemoteChanged) {
+			err = fmt.Errorf("%w: %w", launch.ErrRemoteUnavailable, err)
+		}
 		return "", err
 	}
-	defer release()
+	defer lease.Release()
 	if !conn.Peer().Has(remote.CapabilityBoard) {
 		return "", launch.ErrRemoteRelay
 	}
+	dir, err := h.directory(ctx, conn, where.Dir)
+	if err != nil {
+		return "", err
+	}
+	if h.cfg.CheckRuntime != nil {
+		if err := h.cfg.CheckRuntime(ctx, where.Machine, lease, runtime, model, effort); err != nil {
+			return "", err
+		}
+	}
+	return dir, nil
+}
+
+func (h *Host) directory(ctx context.Context, conn *remote.Conn, path string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, h.cfg.CallTimeout)
 	defer cancel()
-	dir, err := remote.ValidateDir(ctx, conn, remote.PathArgs{Base: "/", Rel: strings.TrimPrefix(where.Dir, "/")})
+	dir, err := remote.ValidateDir(ctx, conn, remote.PathArgs{Base: "/", Rel: strings.TrimPrefix(path, "/")})
 	var refused *remote.PathError
 	switch {
 	case errors.As(err, &refused):
 		return "", fmt.Errorf("%w: %w", launch.ErrRemoteDirectory, err)
 	case err != nil:
 		return "", fmt.Errorf("%w: %w", launch.ErrRemoteUnavailable, err)
+	case dir != path:
+		return "", fmt.Errorf("%w: the registered directory now resolves to another path", launch.ErrRemoteDirectory)
 	}
 	return dir, nil
 }

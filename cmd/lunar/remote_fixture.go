@@ -52,6 +52,7 @@ func fixtureSSH(opts *sshOptions) error {
 		}
 	}
 	mode := os.Getenv(fixtureRemoteEnv)
+	opts.allowFixtureRuntime = opts.allowFixtureRuntime || mode != ""
 	program, local := strings.CutPrefix(mode, "exec:")
 	switch {
 	case mode == "" || opts.Client != nil || opts.Connector != nil:

@@ -172,7 +172,7 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 	a.closers = append(a.closers, a.ssh.Close)
 	a.prompts = append(a.prompts, a.ssh.Cancel)
 	a.remote = remotehost.New(remotehost.Config{Runs: a.Runs, Board: a.Board, Installation: board.Installation(a.ssh.installation),
-		Access: a.ssh, Conns: a.ssh.manager, Lock: filepath.Join(root, "runs", "remote.lock")})
+		Access: a.ssh, CheckRuntime: validateRemoteRuntime(a.ssh, opts.SSH.allowFixtureRuntime), Conns: a.ssh.manager, Lock: filepath.Join(root, "runs", "remote.lock")})
 	a.closers = append(a.closers, closer(a.remote.Close))
 	detect := appDetect(opts.Runtimes)
 	a.control = launch.New(a.Runs, a.Board, launch.Options{Workspace: root, Adapters: runtimeAdapters(root),

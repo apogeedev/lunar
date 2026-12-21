@@ -186,13 +186,14 @@ func (c *Controller) runLock(runID string) *sync.Mutex {
 // Request asks for a run on a card.
 type Request struct {
 	// Key makes retries of one launch return its run.
-	Key      string `json:"key"`
-	CardID   string `json:"-"`
-	FolderID int64  `json:"folderId"`
-	Runtime  string `json:"runtime"`
-	Model    string `json:"model"`
-	Effort   string `json:"effort"`
-	Prompt   string `json:"prompt"`
+	Key      string         `json:"key"`
+	CardID   string         `json:"-"`
+	FolderID int64          `json:"folderId"`
+	TargetID board.TargetID `json:"targetId"`
+	Runtime  string         `json:"runtime"`
+	Model    string         `json:"model"`
+	Effort   string         `json:"effort"`
+	Prompt   string         `json:"prompt"`
 	// Mode, if set, is the permission mode the user was shown. A new run is
 	// refused under any other.
 	Mode board.PermissionMode `json:"mode"`
@@ -259,6 +260,13 @@ func (c *Controller) Prompt(runtime, text string) (string, error) {
 // Launch starts a run on a card. It returns the run along with an error when one
 // was reserved. The card is left as it is.
 func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) {
+	if req.TargetID != "" {
+		if req.FolderID != 0 {
+			return runs.Run{}, runs.ErrInvalid
+		}
+		return c.LaunchRemote(ctx, RemoteRequest{Key: req.Key, CardID: req.CardID, TargetID: req.TargetID,
+			Runtime: req.Runtime, Model: req.Model, Effort: req.Effort, Prompt: req.Prompt, Mode: req.Mode})
+	}
 	prompt, err := clean(req.Prompt)
 	if err != nil {
 		return runs.Run{}, err
@@ -365,6 +373,9 @@ func (c *Controller) LaunchPrepared(ctx context.Context, p Prepared) (runs.Run, 
 }
 
 func (c *Controller) sameLaunch(ctx context.Context, run runs.Run, req Request, prompt string) error {
+	if run.Remote != nil {
+		return fmt.Errorf("request key reused with a local folder: %w", runs.ErrConflict)
+	}
 	state, err := c.runs.Interaction(ctx, run.ID)
 	if err != nil {
 		return err

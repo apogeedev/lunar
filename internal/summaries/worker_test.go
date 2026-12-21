@@ -906,3 +906,27 @@ func TestClean(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncedRemoteHistoryDoesNotRunALocalSummary(t *testing.T) {
+	b := newBench(t)
+	run, err := b.m.ReserveRemote(b.ctx, runs.Spec{CardID: "c1", Runtime: "claude"},
+		runs.RemoteTarget{Installation: "i1", Machine: "m1", Target: "t1", Cwd: "/work"}, "launch", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.say(run.ID, 500)
+	b.pass(interval)
+	b.tick()
+	if _, err := b.m.OrphanRemote(b.ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	b.restart()
+	b.w.Opened(run.CardID)
+	b.tick()
+	b.calls(0)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.selects != 0 {
+		t.Errorf("selected a local model %d times", b.selects)
+	}
+}

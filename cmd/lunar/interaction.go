@@ -44,7 +44,8 @@ func registerInteraction(mux *http.ServeMux, app appSession, control *launch.Con
 			return
 		}
 		// A run was reserved but did not start; the card and prompt are intact.
-		if err != nil && run.ID != "" && !errors.Is(err, runs.ErrConflict) {
+		if err != nil && run.ID != "" &&
+			(errors.Is(err, launch.ErrRemoteLaunch) || run.Remote == nil && !errors.Is(err, runs.ErrConflict)) {
 			log.Print("lunar: launch: ", err)
 			status, code := http.StatusBadGateway, "launch_failed"
 			switch {

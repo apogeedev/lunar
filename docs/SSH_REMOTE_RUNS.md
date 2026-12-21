@@ -2,8 +2,9 @@
 
 How Lunar launches and follows agents on SSH machines from its own side. The
 machine's side is in [SSH_RELAY_SUPERVISOR.md](SSH_RELAY_SUPERVISOR.md) and what
-passes between them in [SSH_RELAY_PROTOCOL.md](SSH_RELAY_PROTOCOL.md). The
-product does not offer remote runs yet: only fixture builds can start one.
+passes between them in [SSH_RELAY_PROTOCOL.md](SSH_RELAY_PROTOCOL.md). Both
+hosts expose the guarded card launch API. Production runtime adapters and the
+browser folder picker are integrated separately.
 
 ## Parts
 
@@ -28,8 +29,8 @@ product does not offer remote runs yet: only fixture builds can start one.
    trust for this machine, whose identity has not changed. It contacts nothing. A
    card that a live run holds, local or remote, is refused before that.
 2. **Directory.** The machine confirms it with `path.inspect`, which may connect
-   first. While it does not, nothing is reserved and the launch fails. So it does if
-   the relay lacks capability `board.v1`, with `launch.ErrRemoteRelay` (409
+   first. Lunar also checks remote tools and the selected runtime, model and effort.
+   If a check fails, the launch is refused before reservation. So it is if the relay lacks capability `board.v1`, with `launch.ErrRemoteRelay` (409
    `remote_relay_unsupported`): its agents would have no `bdd` command.
 3. **Reservation.** The card is held, and the exact `LaunchArgs` are stored as the
    kickoff's wire text, `launch.RemoteKickoff` among them. They are never built
@@ -38,10 +39,9 @@ product does not offer remote runs yet: only fixture builds can start one.
    (`RemoteTarget.Identity`, from `deploy.Remote.ID`) and the board trust it was made
    under (`RemoteTarget.Trust`). Neither changes later.
 4. **Launch.** The operation ID is asked about first (`operation.status`), and the
-   launch is sent only if it never arrived. Consent is then asked for again. If it
-   was taken back meanwhile, here or in another process, also if it was given again
-   since, or the relay is now one without `board.v1`, the run ends as
-   `spawn_failed`, as it certainly did not start. An answer with outcome `failed` or
+   launch is sent only if it never arrived. Lunar checks the current runtime
+   selection and canonical directory on that same connection, then rechecks
+   consent. A definite refusal ends the reservation as `spawn_failed`. An answer with outcome `failed` or
    `not_applied` ends the run as `spawn_failed`, with the machine's reason in its
    record; `busy` and `cancelled` are tried again. Anything else, a lost answer or
    a pending one included, leaves the run reserved and its card held. Only the
@@ -199,6 +199,23 @@ for the holder to send them. Any process can send a foreground End and can retry
 if an earlier delivery's reservation expires. When the follower quits, another
 takes over from the store.
 
+## Card launch API
+
+`POST /api/cards/{card}/run` accepts the existing launch body with `targetId`
+for a registered SSH directory. Send either `targetId` or `folderId`. The target is
+resolved within the page's profile. Send the permission mode shown on the page
+to reject a new launch if the mode changed. The run stores the mode in effect
+when it is reserved.
+
+The first attempt checks the remote directory and readiness before reserving
+the card. A known unavailable tool, runtime, model or effort returns HTTP 409
+with `tool_not_ready`, `runtime_not_ready` or `model_not_offered`. An unavailable
+directory returns `remote_directory_unavailable`. If a recheck after reservation
+refuses the launch, the run ends with a reason in its transcript. Retrying the
+same key and selections returns the original run. The existing interaction,
+events and history endpoints read the synced local record. Remote runs are
+excluded from local model summaries.
+
 ## Fixture entry point
 
 `go build -tags fixture ./cmd/lunar` reads:
@@ -229,9 +246,9 @@ go run ./qa/remote/bundle -out <empty directory> -test-root /tmp/<name>
 The test root holds the relay's state and sockets on the machine. The installed
 binary goes where the ordinary one does.
 
-**Give a fixture Lunar no installed runtime**, by an empty `HOME` and a `PATH`
-without one. It would summarize the runs that end with the installed Codex, on the
-account signed in there.
+Give fixture Lunar an empty `HOME` and a `PATH` without installed agent runtimes
+to exercise remote launches without local runtime dependencies. The scripted
+`fixture` runtime uses the fixture relay when `LUNAR_FIXTURE_REMOTE` is set.
 
 ## Checks
 

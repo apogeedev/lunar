@@ -146,7 +146,7 @@ export class Lunar {
       child.once("error", fail);
       child.once("exit", (code) => fail(new Error(`${this.name}: Lunar exited with ${code}\n${this.log}`)));
     });
-    // It would summarize runs with the account of an installed runtime.
+    // A fixture launch must work without local runtimes.
     const { runtimes } = (await this.call("GET", "/api/runtimes")).body;
     assert.deepEqual(runtimes.filter((r) => r.install.state !== "missing"), [], "Lunar must not see an installed runtime here");
     this.token = (await this.call("GET", "/api/session")).body.token;
@@ -195,7 +195,7 @@ export class Lunar {
 
   async card(prompt) { return (await this.ok("POST", "/api/cards", { project: "", prompt })).id; }
   launch(key, cardId, targetId, prompt) {
-    return this.call("POST", "/api/fixture/remote/runs", { key, cardId, targetId, runtime: "fixture", prompt });
+    return this.call("POST", `/api/cards/${cardId}/run`, { key, targetId, runtime: "fixture", prompt });
   }
   latest(card) { return this.ok("GET", `/api/cards/${card}/run`); }
   end(run) { return this.ok("POST", `/api/runs/${run}/end`); }
