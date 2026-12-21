@@ -241,6 +241,70 @@ func TestLaunchOutcomes(t *testing.T) {
 	}
 }
 
+// The relay lists a run before its process exists. Whatever it lists, the run stays
+// reserved until its launch operation has an outcome, and the launch is not sent
+// again.
+func TestListedRunIsNotYetLaunched(t *testing.T) {
+	failed := remote.Errorf(remote.CodeLaunchFailed, remote.Failed, "no process")
+	for name, test := range map[string]struct {
+		listed   string
+		meantime error // of the operation, nil is pending
+		outcome  error // nil is started
+	}{
+		"fails":               {remote.RunStarting, nil, failed},
+		"starts":              {remote.RunStarting, nil, nil},
+		"starts and is ready": {remote.RunReady, nil, nil},
+		"operation unknown":   {remote.RunStarting, neverArrived, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var settled atomic.Bool
+			f := start(t, func(f *fixture, call remote.Call) (any, error) {
+				switch call.Op {
+				case remote.OpStatus:
+					st := f.status(test.listed)
+					if settled.Load() && test.outcome != nil {
+						st.State, st.EndReason = remote.RunEnded, string(runs.SpawnFailed)
+					}
+					return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{st}}, nil
+				case remote.OpOperation:
+					if !settled.Load() {
+						return nil, test.meantime
+					}
+					if test.outcome != nil {
+						return nil, test.outcome
+					}
+					return f.status(remote.RunStarting), nil
+				case remote.OpSubscribe:
+					return struct{}{}, nil
+				}
+				return nil, errors.New("unexpected " + call.Op)
+			})
+			f.until("several status polls and questions", func(run runs.Run) bool {
+				if run.State != runs.Reserved {
+					t.Fatalf("run %+v before its launch had an outcome", run)
+				}
+				return f.r.count(remote.OpStatus) >= 5 && f.r.count(remote.OpOperation) >= 3
+			})
+			if run, err := f.h.Confirm(t.Context(), f.run.ID); err != nil || run.State != runs.Reserved {
+				t.Fatalf("confirmed %+v, %v", run, err)
+			}
+			settled.Store(true)
+			f.until("the outcome", func(run runs.Run) bool { return run.State != runs.Reserved })
+			run, err := f.h.Confirm(t.Context(), f.run.ID)
+			if test.outcome != nil {
+				if !errors.Is(err, launch.ErrRemoteLaunch) || run.EndReason != runs.SpawnFailed {
+					t.Fatalf("confirmed %+v, %v", run, err)
+				}
+			} else if err != nil || !run.Live() {
+				t.Fatalf("confirmed %+v, %v", run, err)
+			}
+			if n := f.r.count(remote.OpLaunch); n != 0 {
+				t.Fatalf("launch sent %d times", n)
+			}
+		})
+	}
+}
+
 // The user's consent is asked for at each sending. Only a refusal ends the run: a
 // consent that cannot be read says nothing.
 func TestLaunchAsksBeforeSending(t *testing.T) {
@@ -277,6 +341,9 @@ func TestAnotherMachineIsNotAsked(t *testing.T) {
 		f := start(t, func(f *fixture, call remote.Call) (any, error) {
 			if first.Load() && call.Op == remote.OpStatus {
 				return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{f.status(remote.RunReady)}}, nil
+			}
+			if first.Load() && call.Op == remote.OpOperation {
+				return f.status(remote.RunStarting), nil
 			}
 			if first.Load() && call.Op == remote.OpSubscribe {
 				return struct{}{}, nil
@@ -332,6 +399,8 @@ func TestAnotherMachineCannotAddEvents(t *testing.T) {
 		switch call.Op {
 		case remote.OpStatus:
 			return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{f.status(remote.RunReady)}}, nil
+		case remote.OpOperation:
+			return f.status(remote.RunStarting), nil
 		case remote.OpSubscribe:
 			var args remote.SubscribeArgs
 			if err := json.Unmarshal(call.Args, &args); err != nil {
@@ -471,6 +540,8 @@ func TestEndWaitsForTheTranscript(t *testing.T) {
 				st := f.status(remote.RunEnded)
 				st.EndReason, st.Kickoff, st.LastSeq, st.Complete = "exited", "delivered", last, complete
 				return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{st}}, nil
+			case remote.OpOperation:
+				return f.status(remote.RunStarting), nil
 			case remote.OpSubscribe:
 				if gone {
 					return nil, remote.Errorf(remote.CodeHistoryGone, remote.NotApplied, "gone")

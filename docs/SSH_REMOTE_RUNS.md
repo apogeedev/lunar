@@ -41,7 +41,9 @@ product does not offer remote runs yet: only fixture builds can start one.
    `spawn_failed`, as it certainly did not start. An answer with outcome `failed` or
    `not_applied` ends the run as `spawn_failed`, with the machine's reason in its
    record; `busy` and `cancelled` are tried again. Anything else, a lost answer or
-   a pending one included, leaves the run reserved and its card held.
+   a pending one included, leaves the run reserved and its card held. Only the
+   operation's outcome settles a reserved run: `relay.status` lists a run as
+   `starting` before it has a process, when its launch can still fail.
 5. **Following.** This needs the relay consent only, not the board trust. Events are stored as they arrive, and `relay.status` is read every
    second for the state, the delivery of the first message and whether the relay
    still sees the agent. A lost connection marks the run disconnected and is made

@@ -56,6 +56,9 @@ type lab struct {
 	started int // run.launch calls that were passed on
 	// onLaunch, if set, is given the next run.launch in place of the relay.
 	onLaunch func(w *wire, frame []byte)
+	// held, if set before the relay starts, keeps launches there from getting a
+	// process until it is closed.
+	held <-chan struct{}
 }
 
 // place is a relay: those of one profile and machine record are apart on the
@@ -253,8 +256,12 @@ func (l *lab) start(at place) (relay.Layout, error) {
 	if layout.Fallback {
 		return layout, errors.New("the relays of two hosts would share their sockets")
 	}
+	adapters := relayfixture.Adapters(layout.Runs)
+	if l.held != nil {
+		adapters["fixture"] = heldAdapter{adapters["fixture"], l.held}
+	}
 	sup, err := relay.Start(relay.Options{Layout: layout, Software: "lunar-relay/test", Idle: time.Minute,
-		Adapters: relayfixture.Adapters(layout.Runs), Logf: func(format string, args ...any) { l.t.Logf("relay: "+format, args...) }})
+		Adapters: adapters, Logf: func(format string, args ...any) { l.t.Logf("relay: "+format, args...) }})
 	if err != nil {
 		return layout, err
 	}
@@ -585,6 +592,88 @@ func TestRemoteLaunchWithoutAnAnswer(t *testing.T) {
 			c.wantTranscript(run.ID, "hello", 3)
 			if _, sent := l.counts(); sent != test.sent || len(l.agents()) != 1 {
 				t.Fatalf("%d launches passed on, want %d; agents %v", sent, test.sent, l.agents())
+			}
+		})
+	}
+}
+
+// heldAdapter is a runtime whose command takes until held is closed to build.
+type heldAdapter struct {
+	launch.Adapter
+	held <-chan struct{}
+}
+
+func (a heldAdapter) Command(ctx context.Context, s launch.Start) (runs.Command, error) {
+	<-a.held
+	return a.Adapter.Command(ctx, s)
+}
+
+// While the relay prepares a process it lists the run as starting. That is not a
+// start: the launch stays unconfirmed, and can still fail.
+func TestRemoteLaunchHeldBeforeItsProcess(t *testing.T) {
+	t.Parallel()
+	for _, model := range []string{"", "fail"} {
+		t.Run("model "+model, func(t *testing.T) {
+			t.Parallel()
+			l := newLab(t)
+			held := make(chan struct{})
+			release := sync.OnceFunc(func() { close(held) })
+			t.Cleanup(release) // before the relay is stopped
+			l.held = held
+			c := newClient(l)
+			req := c.request("k1", "hello")
+			req.Model = model
+			type result struct {
+				run runs.Run
+				err error
+			}
+			first := make(chan result, 1)
+			go func() {
+				run, err := c.control.LaunchRemote(context.Background(), req)
+				first <- result{run, err}
+			}()
+			listed := func() []remote.RunStatus {
+				t.Helper()
+				lease, err := c.ssh.Lease(t.Context(), c.machine)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lease.Release()
+				reply, err := lease.Link().(relayLink).Call(t.Context(), remote.Call{Op: remote.OpStatus})
+				var st remote.Status
+				if err == nil {
+					err = json.Unmarshal(reply.Result, &st)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				return st.Runs
+			}
+			c.wait("the relay to list the run", func() bool { return len(listed()) == 1 })
+			if st := listed()[0]; st.State != remote.RunStarting {
+				t.Fatalf("listed as %+v", st)
+			}
+			id := listed()[0].Run.Run
+			for until := time.Now().Add(3 * time.Second); time.Now().Before(until); time.Sleep(50 * time.Millisecond) { // a few polls
+				if run := c.run(id); run.State != runs.Reserved {
+					t.Fatalf("recorded as %+v", run)
+				}
+			}
+			release()
+			got := <-first
+			if got.run.ID != id {
+				t.Fatalf("launched %+v, %v", got.run, got.err)
+			}
+			if model == "" {
+				c.wantTranscript(id, "hello", 3)
+			} else {
+				c.ended(id, runs.SpawnFailed)
+				if run, err := c.control.LaunchRemote(t.Context(), req); !errors.Is(err, launch.ErrRemoteLaunch) || run.ID != id {
+					t.Fatalf("confirmed %+v, %v", run, err)
+				}
+			}
+			if _, sent := l.counts(); sent != 1 {
+				t.Fatalf("%d launches sent", sent)
 			}
 		})
 	}

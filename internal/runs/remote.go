@@ -297,10 +297,12 @@ func finishTx(ctx context.Context, tx *sql.Tx, runID string, reason EndReason) e
 }
 
 // ObserveRemote records what the relay instance reports of a remote run, in a
-// launch's reply, an operation.status answer or relay.status. A pending launch
-// reply is reported as starting. The report must name the run's own generation
-// and launch operation. It reconnects the run, unless the relay itself has lost
-// sight of it, and can move it forward only: an ended run, orphaned ones
+// launch's reply, an operation.status answer or relay.status. A reserved run is
+// thereby confirmed as started, so for one report only the outcome of its launch
+// operation: neither a pending reply nor relay.status, which lists a run as
+// starting before its process exists, is one. The report must name the run's own
+// generation and launch operation. It reconnects the run, unless the relay itself
+// has lost sight of it, and can move it forward only: an ended run, orphaned ones
 // included, stays as it is. The kickoff gets the delivery the relay reports.
 //
 // An ended run is no longer synced after a restart, so report the end once its

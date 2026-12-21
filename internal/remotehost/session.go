@@ -190,9 +190,10 @@ func (s *session) note(runID string, err error) {
 
 // advance takes a live run on from what the relay says of it, if it knows it.
 func (s *session) advance(ctx context.Context, client *runsync.Client, run runs.Run, st remote.RunStatus, known bool) error {
-	if run.State == runs.Reserved && (!known || st.EndReason == string(runs.SpawnFailed)) {
-		// Never launched, being launched, or refused: the operation tells.
-		s.launch(ctx, run)
+	if run.State == runs.Reserved {
+		// Only the operation tells what became of the launch. The relay lists a run
+		// as starting before there is a process, which may still fail to start.
+		s.launch(ctx, run, known)
 		return nil
 	}
 	if !known {
@@ -263,8 +264,9 @@ func (s *session) subscribe(ctx context.Context, client *runsync.Client, run run
 }
 
 // launch finds out what became of a reserved run's launch, and sends it if it
-// never arrived. It goes on in the background: other runs do not wait for it.
-func (s *session) launch(ctx context.Context, run runs.Run) {
+// never arrived. known is whether the relay lists the run. It goes on in the
+// background: other runs do not wait for it.
+func (s *session) launch(ctx context.Context, run runs.Run, known bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.launching[run.ID] {
@@ -272,7 +274,7 @@ func (s *session) launch(ctx context.Context, run runs.Run) {
 	}
 	s.launching[run.ID] = true
 	s.launches.Go(func() {
-		err := s.settle(ctx, run)
+		err := s.settle(ctx, run, known)
 		s.mu.Lock()
 		delete(s.launching, run.ID)
 		s.mu.Unlock()
@@ -285,7 +287,7 @@ func (s *session) launch(ctx context.Context, run runs.Run) {
 // settle asks for the launch's operation and records its outcome, if it has one.
 // Anything short of a definite answer leaves the run reserved, to be asked about
 // again.
-func (s *session) settle(ctx context.Context, run runs.Run) error {
+func (s *session) settle(ctx context.Context, run runs.Run, known bool) error {
 	id, err := run.LaunchIdentity()
 	if err != nil {
 		return err
@@ -297,6 +299,10 @@ func (s *session) settle(ctx context.Context, run runs.Run) error {
 	reply, err := s.h.call(ctx, s.conn, remote.Call{Op: remote.OpOperation, Args: args})
 	var answer *remote.Error
 	if errors.As(err, &answer) && answer.Code == remote.CodeNotFound && answer.Outcome == remote.NotApplied {
+		if known {
+			// It did arrive, so it is neither sent again nor given up.
+			return errors.New("its relay lists the run but has no record of its launch")
+		}
 		reply, err = s.send(ctx, id)
 		if err == errNotLive {
 			return nil
