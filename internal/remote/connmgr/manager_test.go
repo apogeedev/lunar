@@ -1219,3 +1219,60 @@ func TestAcquireDuringCancellationGetsItsOwnResult(t *testing.T) {
 		t.Fatalf("dials = %d, want 2", n)
 	}
 }
+
+func TestDemandEndingWhileConnectingStillClosesTheIdleLink(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.set(k, live)
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) { <-gate; return l.ok(k) }
+	l.mu.Unlock()
+	l.m.Start()
+	eventually(t, "connecting", func() bool { return l.state(k) == Probing })
+	l.set(k, Demand{}) // the last live run ends while the link is being established
+	l.m.Reconcile()
+	close(gate)
+	eventually(t, "connected", func() bool { s, _ := l.m.Snapshot(k); return s.Connected })
+	l.clock.Advance(3 * time.Minute)
+	eventually(t, "idle link closed", func() bool { s, _ := l.m.Snapshot(k); return !s.Connected })
+}
+
+func TestDemandArrivingWhileTransportLossIsPublishedKeepsTheRetry(t *testing.T) {
+	var armed atomic.Bool
+	read, release := make(chan struct{}), make(chan struct{})
+	var l *lab
+	l = newLab(t, func(c *Config) {
+		c.Inventory = InventoryFunc(func(k Key) Demand {
+			l.mu.Lock()
+			d := l.demand[k]
+			l.mu.Unlock()
+			if armed.CompareAndSwap(true, false) {
+				close(read) // the watcher's own read of the inventory: idle
+				<-release
+			}
+			return d
+		})
+	})
+	k := l.add("i1", "m")
+	lease, err := l.m.Acquire(context.Background(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	armed.Store(true)
+	l.mu.Lock()
+	lk := l.links[0]
+	l.mu.Unlock()
+	lk.lose()
+	<-read
+	l.set(k, live) // live work appears while the loss is being recorded
+	l.m.Reconcile()
+	close(release)
+	eventually(t, "disconnected", func() bool { return l.state(k) == Disconnected })
+	if s, _ := l.m.Snapshot(k); s.NextRetry.IsZero() {
+		t.Fatalf("no retry armed: %+v", s)
+	}
+	l.clock.Advance(time.Minute)
+	eventually(t, "retried", func() bool { return l.state(k) == Reachable })
+}

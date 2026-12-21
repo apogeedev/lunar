@@ -54,6 +54,8 @@ type entry struct {
 	ctx        context.Context // the registration's lifetime: ends when the machine is dropped
 	cancel     context.CancelFunc
 	retryable  bool // the last failure may be retried by itself
+	demand     bool // what the latest Reconcile or Wake found the inventory to want
+	dseq       int  // counts those, so a result can tell its own inventory read went stale
 	everFailed bool
 }
 
@@ -285,7 +287,11 @@ func (m *Manager) reconcile(k Key) {
 	if e == nil || m.closed {
 		return
 	}
+	e.publish(wants)
 	if !wants {
+		if e.attempt != nil {
+			e.attempt.keep = false
+		}
 		m.armIdle(e)
 		return
 	}
@@ -308,6 +314,9 @@ func (m *Manager) Wake() {
 		wants := m.cfg.Inventory.Demand(k).Wants()
 		m.mu.Lock()
 		e := m.entries[k]
+		if e != nil {
+			e.publish(wants)
+		}
 		switch {
 		case e == nil || m.closed || !wants:
 		case e.attempt != nil:
@@ -363,16 +372,16 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	case <-ctx.Done():
 		err = ctx.Err()
 	}
+	mark := m.demandMark(e)
 	wants := m.cfg.Inventory.Demand(e.key).Wants()
 
 	m.mu.Lock()
 	defer m.unlock()
+	wants = e.settle(wants, mark)
 	now := m.clock.Now().UTC()
 	e.attempt = nil
 	cancelled := ctx.Err() != nil
 	a.cancel()
-	// Reconcile may have acknowledged new demand after the inventory was read above.
-	wants = wants || a.keep
 	switch {
 	case m.entries[e.key] != e || m.closed:
 		// Stopped or removed while connecting: leave nothing behind.
@@ -436,6 +445,30 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	close(a.done)
 }
 
+// demandMark is taken before the inventory is read and settled under m.mu.
+// Reconcile and Wake publish what they found under the lock; a reading taken
+// before one of them is older than it, so the published demand replaces it.
+// That orders every demand update against the transitions that follow it.
+func (m *Manager) demandMark(e *entry) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return e.dseq
+}
+
+// settle returns the current demand given a reading taken at mark. m.mu is held.
+func (e *entry) settle(read bool, mark int) bool {
+	if e.dseq != mark {
+		return e.demand
+	}
+	return read
+}
+
+// publish records the demand a Reconcile or Wake found. m.mu is held.
+func (e *entry) publish(wants bool) {
+	e.demand = wants
+	e.dseq++
+}
+
 // restoreRetry re-arms the live retry a cancelled attempt displaced. m.mu is held.
 func (m *Manager) restoreRetry(e *entry, wants bool) {
 	if wants && e.link == nil && e.retry == nil && (e.state == NeverChecked || e.retryable) {
@@ -455,9 +488,11 @@ func closedLink(l Link) bool {
 // watch notices the end of a link.
 func (m *Manager) watch(e *entry, l Link) {
 	<-l.Done()
+	mark := m.demandMark(e)
 	wants := m.cfg.Inventory.Demand(e.key).Wants()
 	m.mu.Lock()
 	defer m.unlock()
+	wants = e.settle(wants, mark)
 	if e.link != l {
 		return // closed by the manager
 	}
@@ -491,9 +526,11 @@ func (m *Manager) stopRetry(e *entry) {
 }
 
 func (m *Manager) retryDue(e *entry, gen int) {
+	mark := m.demandMark(e)
 	wants := m.cfg.Inventory.Demand(e.key).Wants()
 	m.mu.Lock()
 	defer m.unlock()
+	wants = e.settle(wants, mark)
 	if e.retryGen != gen || m.closed || m.entries[e.key] != e {
 		return
 	}
@@ -523,9 +560,11 @@ func (m *Manager) stopIdle(e *entry) {
 }
 
 func (m *Manager) idleDue(e *entry, gen int) {
+	mark := m.demandMark(e)
 	wants := m.cfg.Inventory.Demand(e.key).Wants()
 	m.mu.Lock()
 	defer m.unlock()
+	wants = e.settle(wants, mark)
 	if e.idleGen != gen {
 		return
 	}
@@ -554,9 +593,11 @@ func (l *Lease) Link() Link { return l.link }
 // Release gives the link back. It is safe to call more than once.
 func (l *Lease) Release() {
 	l.once.Do(func() {
+		mark := l.m.demandMark(l.e)
 		wants := l.m.cfg.Inventory.Demand(l.e.key).Wants()
 		l.m.mu.Lock()
 		defer l.m.unlock()
+		wants = l.e.settle(wants, mark)
 		l.e.leases--
 		if !wants {
 			l.m.armIdle(l.e)
