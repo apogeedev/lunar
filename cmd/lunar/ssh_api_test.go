@@ -57,6 +57,9 @@ type sshLab struct {
 
 	mu   sync.Mutex
 	hold chan struct{} // when set, connecting waits for it or for the cancellation
+	// runtimes answers readiness checks, by destination. Without it the relay is
+	// one that does not serve them.
+	runtimes func(ctx context.Context, destination string, only []string) (remote.Readiness, error)
 }
 
 func newSSHLab(t *testing.T) *sshLab {
@@ -120,11 +123,14 @@ func (l *sshLab) connector(d *deploy.Deployer) connmgr.Connector {
 			}
 		}
 		l.installs.Add(1)
-		return &labLink{home: l.home, done: make(chan struct{})}, nil
+		return &labLink{lab: l, destination: t.Destination, home: l.home, done: make(chan struct{})}, nil
 	})
 }
 
 type labLink struct {
+	lab         *sshLab
+	destination string
+
 	home string
 	done chan struct{}
 	once sync.Once
@@ -133,7 +139,25 @@ type labLink struct {
 func (l *labLink) Done() <-chan struct{} { return l.done }
 func (l *labLink) Close() error          { l.once.Do(func() { close(l.done) }); return nil }
 
-func (l *labLink) Call(_ context.Context, c remote.Call) (remote.Reply, error) {
+func (l *labLink) Call(ctx context.Context, c remote.Call) (remote.Reply, error) {
+	if c.Op == remote.OpReadiness {
+		l.lab.mu.Lock()
+		answer := l.lab.runtimes
+		l.lab.mu.Unlock()
+		if answer == nil {
+			return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "unknown")
+		}
+		var args remote.ReadinessArgs
+		if err := json.Unmarshal(c.Args, &args); err != nil {
+			return remote.Reply{}, err
+		}
+		found, err := answer(ctx, l.destination, args.Only)
+		if err != nil {
+			return remote.Reply{}, err
+		}
+		b, err := json.Marshal(found)
+		return remote.Reply{Result: b}, err
+	}
 	var a remote.PathArgs
 	if c.Op != remote.OpPathInspect || json.Unmarshal(c.Args, &a) != nil {
 		return remote.Reply{}, errors.New("unexpected call")

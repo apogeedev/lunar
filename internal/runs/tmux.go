@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 // marker is the tmux session option naming the run that owns a session.
@@ -43,10 +46,7 @@ func (t tmux) input(ctx context.Context, stdin, socket string, args ...string) (
 	ctx, cancel := context.WithTimeout(ctx, tmuxTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, t.bin, append([]string{"-u", "-f", "/dev/null", "-S", socket}, args...)...)
-	// Lunar may itself run inside tmux.
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool {
-		return strings.HasPrefix(v, "TMUX=") || strings.HasPrefix(v, "TMUX_PANE=")
-	})
+	cmd.Env = OwnEnv()
 	cmd.WaitDelay = time.Second
 	cmd.Stdin = strings.NewReader(stdin)
 	var stdout, stderr bytes.Buffer
@@ -107,7 +107,8 @@ func parsePane(line string) (paneRow, error) {
 // the tmux server, which outlives Lunar and keeps the environment it was started
 // with. They are where tools are found and where the runtimes keep their
 // sessions and sign-ins: Lunar reads those places by its own environment, so a
-// worker must use the same. One that Lunar does not have is unset.
+// worker must use the same. One that Lunar does not have is unset. They add to
+// tmux's own update-environment, which has SSH_AUTH_SOCK and the like.
 var refreshed = []string{"PATH", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"}
 
 // spawn starts argv in a new detached session marked as runID's, in one tmux
@@ -223,11 +224,162 @@ func processStarted(ctx context.Context, pid int) (string, error) {
 	if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
 		return "", nil
 	}
-	cmd := exec.CommandContext(ctx, "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+	cmd := exec.CommandContext(ctx, runtimes.PSPath, "-o", "lstart=", "-p", strconv.Itoa(pid))
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("identify process %d: %v: %w", pid, err, ErrUncertain)
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// OwnEnv is this process's environment, as a tmux server started from it gets it.
+// Lunar may itself run inside tmux.
+func OwnEnv() []string {
+	return slices.DeleteFunc(os.Environ(), func(v string) bool {
+		return strings.HasPrefix(v, "TMUX=") || strings.HasPrefix(v, "TMUX_PANE=")
+	})
+}
+
+// PaneEnv is the environment that a session started now on the tmux server at
+// socket would have, but for what tmux and the runtime's Command add. A server
+// keeps the environment it was started with, which need not be this process's:
+// new-session brings up to date only what the server's update-environment names,
+// to which spawn adds the refreshed variables. Without a server it is this
+// process's own, as the server would be started from it. Any other failure to
+// read the server's is ErrUncertain.
+func PaneEnv(ctx context.Context, socket string) ([]string, error) {
+	bin, err := exec.LookPath("tmux")
+	if err != nil {
+		return nil, errors.Join(ErrNoTmux, err)
+	}
+	t := tmux{bin}
+	// tmux's own entries differ between versions.
+	updated, stderr, err := t.command(ctx, socket, "show-options", "-g", "-v", "update-environment")
+	var stdout string
+	if err == nil {
+		stdout, stderr, err = t.command(ctx, socket, "show-environment", "-g", "-s")
+	}
+	if err != nil {
+		if noServer(stderr) {
+			return OwnEnv(), nil
+		}
+		// What tmux says could hold a value.
+		return nil, fmt.Errorf("read the tmux environment: %v: %w", err, ErrUncertain)
+	}
+	env, err := parseEnv(stdout)
+	if err != nil {
+		return nil, err
+	}
+	return updateEnv(env, OwnEnv(), append(strings.Fields(updated), refreshed...))
+}
+
+// updateEnv brings env up to date with client as new-session does. Each entry of
+// update-environment is an fnmatch(3) pattern: the client's variables that match
+// it are taken, and if there are none, the one with the entry itself as its name
+// is removed. So a wildcard never removes what only the server has.
+func updateEnv(env, client, entries []string) ([]string, error) {
+	// With no flags, fnmatch lets a wildcard match a slash; path.Match does not.
+	slash := strings.NewReplacer("/", "\x01")
+	take := map[string]bool{}
+	remove := map[string]bool{}
+	for _, entry := range entries {
+		pattern := strings.ReplaceAll(slash.Replace(entry), "[!", "[^")
+		found := false
+		for _, v := range client {
+			name, _, _ := strings.Cut(v, "=")
+			ok, err := path.Match(pattern, slash.Replace(name))
+			if err != nil {
+				return nil, fmt.Errorf("unrecognized tmux update-environment: %w", ErrUncertain)
+			}
+			if ok {
+				take[name], found = true, true
+			}
+		}
+		if !found {
+			remove[entry] = true
+		}
+	}
+	env = slices.DeleteFunc(env, func(v string) bool {
+		name, _, _ := strings.Cut(v, "=")
+		return take[name] || remove[name]
+	})
+	for _, v := range client {
+		if name, _, _ := strings.Cut(v, "="); take[name] {
+			env = append(env, v)
+		}
+	}
+	return env, nil
+}
+
+// parseEnv reads what "show-environment -s" prints: for each variable
+//
+//	NAME="value"; export NAME;
+//
+// with a backslash before each of $ ` " \ in the value, or "unset NAME;" for one
+// that sessions do not get. Unlike the plain form, it tells a line of a value
+// from the next variable.
+//
+// Some versions, such as 3.4, then encode that text as vis(3) does: a control
+// character or a byte that is not UTF-8 becomes \r or \033, and a $ before a name
+// gets another backslash. Neither can be mistaken for the plain text, where a
+// backslash comes only before those four, and a $ only after an odd number.
+func parseEnv(out string) ([]string, error) {
+	// Without the text, which could hold a value.
+	bad := fmt.Errorf("unrecognized tmux environment: %w", ErrUncertain)
+	var env []string
+	for out != "" {
+		line, rest, _ := strings.Cut(out, "\n")
+		if strings.HasPrefix(line, "unset ") && strings.HasSuffix(line, ";") && !strings.Contains(line, "=") {
+			out = rest
+			continue
+		}
+		name, rest, ok := strings.Cut(out, `="`)
+		if !ok || name == "" {
+			return nil, bad
+		}
+		var value []byte
+		i := 0
+		for i < len(rest) && rest[i] != '"' {
+			c := rest[i]
+			i++
+			switch {
+			case c == '$':
+				if !bytes.HasSuffix(value, []byte{'\\'}) {
+					return nil, bad
+				}
+				value = value[:len(value)-1]
+			case c == '\\' && i < len(rest) && strings.IndexByte("$`\"\\", rest[i]) >= 0:
+				c = rest[i]
+				i++
+			case c == '\\':
+				var n int
+				if c, n = unvis(rest[i:]); n == 0 {
+					return nil, bad
+				}
+				i += n
+			}
+			value = append(value, c)
+		}
+		if out, ok = strings.CutPrefix(rest[i:], `"; export `+name+";\n"); !ok {
+			return nil, bad
+		}
+		env = append(env, name+"="+string(value))
+	}
+	return env, nil
+}
+
+// unvis decodes what follows a backslash of vis(3), and returns its length, or 0.
+func unvis(s string) (byte, int) {
+	if len(s) >= 3 {
+		if n, err := strconv.ParseUint(s[:3], 8, 8); err == nil {
+			return byte(n), 3
+		}
+	}
+	if s != "" {
+		if i := strings.IndexByte("abtnvfrs", s[0]); i >= 0 {
+			return "\a\b\t\n\v\f\r "[i], 1
+		}
+	}
+	return 0, 0
 }

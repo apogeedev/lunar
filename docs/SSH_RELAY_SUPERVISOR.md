@@ -352,7 +352,9 @@ applies, so every confirmed event is kept and no part of an unconfirmed one.
 uses for local runs (`internal/runs`, `internal/launch`), in the relay's state
 directory and on its private tmux socket. No board is read or kept here: each run
 stands in for its own card, and `launch.Controller.LaunchPrepared` starts it
-from the launch's fields alone. The machine needs `tmux` and `ps` (procps).
+from the launch's fields alone. The machine needs `tmux` and
+procps, as `/bin/ps`. Readiness checks that `ps` and runs use no other, whatever
+is on the PATH.
 
 - **Always driven.** The supervisor reads and drives live runs every 500 ms and
   compares them with tmux every 2 s, attached or not.
@@ -417,6 +419,36 @@ stderr and exit status are bdd's own. Nothing of the board is kept on the machin
 A relay without runtimes does none of this, and the ordinary build has none
 until real adapters are added: `cmd/lunar-relay/adapters.go`.
 
+## Environment
+
+sshd runs no login shell for a command, so the PATH that it gives the relay often
+lacks what a terminal finds. The relay reads no shell startup file. It sets its
+own PATH (`internal/readiness`), which `launch.Adapter`s and tmux panes then
+use, to:
+
+1. the directories of `LUNAR_TOOL_PATH`, if the SSH session has it;
+2. the inherited PATH, in its order;
+3. just before the first system directory of that: `~/.local/bin`, `~/bin`,
+   `~/.opencode/bin`, `~/.bun/bin`, `~/.npm-global/bin`, `~/.local/share/pnpm`,
+   `~/.volta/bin`, `~/.local/share/mise/shims`, `~/.asdf/shims`, the Node versions
+   of nvm, newest first, and `/home/linuxbrew/.linuxbrew/bin`;
+4. the system directories, `/usr/local` included, and `/snap/bin`.
+
+A tool elsewhere is found through a link in `~/.local/bin`, with one to its
+interpreter if it is a script. The PATH is composed again before each launch and
+readiness check, so an installation needs no restart of the relay.
+
+`runtime.readiness` runs the CLIs in the environment that a new pane would have
+(`runs.PaneEnv`). A tmux server keeps the environment it was started with, so
+with one running that is the server's, with PATH, HOME, `CLAUDE_CONFIG_DIR`,
+`CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` from the relay's own. So are
+the variables in tmux's own `update-environment`, such as `SSH_AUTH_SOCK` and
+`KRB5CCNAME`; the list is read from the server, as it depends on the version. One
+of these that the relay does not have is unset. An API
+key that the SSH session has gained since then is in neither. If the server does
+not tell its environment, the runtimes are not asked and are `unknown`. A runtime without
+an adapter in this relay is reported as `unsupported` once all else is right.
+
 ## Fixture build
 
 `go build -tags fixture ./cmd/lunar-relay` is a disposable relay for integration
@@ -441,7 +473,8 @@ argument `lunar-relay-fixture-agent`.
 This version serves `relay.status`, which returns its instance, its software and
 build, its runs and the state of its journal; `run.subscribe`;
 `operation.status`; under capability `paths.v1`, `path.inspect` and
-`path.complete`; under capability `handover.v1`, `relay.handover`; and, under
+`path.complete`; under capability `handover.v1`, `relay.handover`; under
+capability `readiness.v1`, `runtime.readiness`; and, under
 capability `runs.v1`, which only a relay with runtimes has, `run.launch` and
 `run.stop`. Such a relay also announces `board.v1`, and then calls the controller. It takes frames of up to 16 MiB. Every other op is answered
 `unsupported_op` with outcome `not_applied`. The relay looks ops up in a fixed

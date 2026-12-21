@@ -191,6 +191,7 @@ are carried as they are, so runtime-specific fields pass through.
 | `relay.handover` | no | none | empty; the relay exits once this connection has closed. `busy`/`not_applied` when that would interrupt anything |
 | `path.inspect` | no | `PathArgs` (`base` `/` or `~`, `rel`) | `PathInfo`: `state` and, when `ok`, the canonical directory |
 | `path.complete` | no | `PathArgs`, optional `limit` | `PathSuggestions`: sorted directory names, `truncated` |
+| `runtime.readiness` | no | `ReadinessArgs`: `only`, runtime IDs | `Readiness`: tmux, `ps` and each runtime with version, sign-in and models |
 
 `storage` says whether the relay can record: `state` is `ok`, `low_disk` (new
 events are refused until there is room) or `failed`, with a `message`, `since`
@@ -291,6 +292,19 @@ that uses it, which `launch.RemoteKickoff` counts on.
 | `input_needed` | `not_applied` | The command reads its stdin, and `stdin` was null |
 | `busy`, `closing`, `storage_failed` | `not_applied` | Its turn did not come in time; the profile is closing; the runs cannot be read |
 | `cancelled`, `failed`, `operation_reused` | `unknown` | It was begun |
+
+## Readiness
+
+A relay advertises capability `readiness.v1` when it serves `runtime.readiness`.
+It asks the installed CLIs on its machine, each with a time limit, and answers
+when all have answered or failed, which can take about a minute: use
+`remote.CheckReadiness`. It changes nothing, sends no prompt to a model, and
+returns only the typed fields of `remote.Readiness`. An answer over the negotiated
+`maxFrame`, as encoded, loses models from the longest lists, then providers, and
+last the paths; the lists cut are marked, and every state stays. No output of a CLI and no credential is among them.
+[SSH setup API](SSH_SETUP_API.md#runtimes) lists the states, and
+[SSH relay supervisor](SSH_RELAY_SUPERVISOR.md#environment) says where it looks.
+`only` with an unknown runtime is `unsupported_runtime`/`not_applied`.
 
 ## Path operations
 

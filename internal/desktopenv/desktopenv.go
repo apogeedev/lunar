@@ -67,25 +67,29 @@ func Setup() (ignored int, err error) {
 // relative entries are dropped, as they would search the current directory;
 // ignored counts those of the override. A home that is not absolute adds nothing.
 func SearchPath(override, inherited, home string) (path string, ignored int) {
-	first, ignored := absolute(override)
-	rest, _ := absolute(inherited)
-
 	var install []string
 	if filepath.IsAbs(home) {
 		for _, dir := range userDirs {
 			install = append(install, filepath.Join(home, dir))
 		}
 	}
-	install = append(install, sharedDirs...)
-	// Those the user already placed stay where they are.
-	install = slices.DeleteFunc(install, func(dir string) bool { return slices.Contains(rest, dir) })
+	return Compose(override, inherited, append(install, sharedDirs...), systemDirs)
+}
 
-	at := slices.IndexFunc(rest, func(dir string) bool { return slices.Contains(systemDirs, dir) })
+// Compose is SearchPath for other lists of install and system directories.
+func Compose(override, inherited string, install, system []string) (path string, ignored int) {
+	first, ignored := absolute(override)
+	rest, _ := absolute(inherited)
+
+	// Those the user already placed stay where they are.
+	install = slices.DeleteFunc(slices.Clone(install), func(dir string) bool { return slices.Contains(rest, dir) })
+
+	at := slices.IndexFunc(rest, func(dir string) bool { return slices.Contains(system, dir) })
 	if at < 0 {
 		at = len(rest)
 	}
 	var dirs []string
-	for _, dir := range slices.Concat(first, rest[:at], install, rest[at:], systemDirs) {
+	for _, dir := range slices.Concat(first, rest[:at], install, rest[at:], system) {
 		if !slices.Contains(dirs, dir) {
 			dirs = append(dirs, dir)
 		}

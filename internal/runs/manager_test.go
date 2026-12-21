@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apogeedev/lunar/internal/runtimes"
 	"github.com/apogeedev/lunar/internal/tmuxtest"
 )
 
@@ -123,6 +124,27 @@ func (f *fixture) settle(id string, state State) Run {
 			f.t.Fatalf("run stayed %+v, want %s", run, state)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestShadowingPS has a ps first on the PATH that cannot tell when a process
+// started. Runs are identified all the same, by the ps that readiness checks.
+func TestShadowingPS(t *testing.T) {
+	f := newFixture(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nexit 2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	if got := runtimes.DetectPS(t.Context(), runtimes.Options{}); got.State != runtimes.VersionSupported {
+		t.Fatalf("ps is %+v", got)
+	}
+	if started, err := processStarted(t.Context(), os.Getpid()); err != nil || started == "" {
+		t.Errorf("this process started %q, %v", started, err)
+	}
+	run := f.start("card")
+	if run.Pane.ServerStarted == "" {
+		t.Errorf("the tmux server of %+v is not identified", run)
 	}
 }
 

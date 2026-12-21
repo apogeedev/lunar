@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
 // A run's claim file settles, once and for good, whether its worker may start.
@@ -28,7 +30,7 @@ import (
 // elsewhere without complaint when it cannot. That comes after claiming, so that
 // failing is the end of the run's one worker, and what it says is kept. The
 // inode tells that it is still the directory Lunar checked.
-const gate = `lunar_started=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$) &&
+const gate = `lunar_started=$(LC_ALL=C TZ=UTC ` + runtimes.PSPath + ` -o lstart= -p $$) &&
 printf '%s\n%s\n' $$ "$lunar_started" >"$1.$$" &&
 /bin/ln "$1.$$" "$1" 2>/dev/null
 lunar_status=$?

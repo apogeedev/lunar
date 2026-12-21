@@ -145,6 +145,8 @@ type sshAccess struct {
 	setups map[string]*sshSetup
 	// pending are the agreements of confirmed setups that are not saved yet.
 	pending map[string]deploy.Grant
+	// readiness is what the machines were found to have for running agents.
+	readiness map[board.MachineID]*sshReadiness
 }
 
 // openSSHAccess connects to nothing.
@@ -178,7 +180,8 @@ func openSSHAccess(ctx context.Context, root, hint string, store *board.Store, a
 	}
 	s := &sshAccess{board: store, agents: agents, consent: agreed, installation: string(installation), hint: hint,
 		now: opts.Now, enter: enter, log: log, setups: map[string]*sshSetup{}, pending: map[string]deploy.Grant{},
-		deploy: &deploy.Deployer{SSH: opts.Client, Assets: opts.Assets, Version: opts.Version, Now: opts.Now}}
+		readiness: map[board.MachineID]*sshReadiness{},
+		deploy:    &deploy.Deployer{SSH: opts.Client, Assets: opts.Assets, Version: opts.Version, Now: opts.Now}}
 	s.host = boardhost.New(boardhost.Config{Workspace: root, Run: agents.Run, Authorize: s.boardAccess, Enter: enter})
 	s.deploy.Config = remote.Config{Limits: runsync.Limits, Capabilities: []string{remote.CapabilityBoard}}
 	s.deploy.Serve = func(t deploy.Target) remote.Handler { return s.host.Handler(t.Identity) }
@@ -333,17 +336,10 @@ func (s *sshAccess) Refresh(ctx context.Context, id board.MachineID) (sshMachine
 	if err != nil {
 		return sshMachine{}, err
 	}
-	if _, ok, err := s.agreed(id, m.Destination); err != nil {
+	if _, err := s.authorized(ctx, id); err != nil {
 		return sshMachine{}, err
-	} else if !ok {
-		return sshMachine{}, ErrRelayConsent
 	}
-	if _, ok := s.manager.Snapshot(s.key(id)); !ok {
-		// Another process of this data root may have saved the consent.
-		if err := s.register(id, m.Destination); err != nil {
-			return sshMachine{}, err
-		}
-	}
+	s.RuntimesChanged(id)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(s.ctx, cancel)()
@@ -403,6 +399,9 @@ func (s *sshAccess) Remove(ctx context.Context, id board.MachineID) error {
 	}
 	s.host.Revoke(string(id))
 	s.manager.Remove(s.key(id))
+	s.mu.Lock()
+	delete(s.readiness, id)
+	s.mu.Unlock()
 	return s.board.RemoveRemoteMachine(ctx, id)
 }
 

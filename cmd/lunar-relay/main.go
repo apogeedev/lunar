@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/apogeedev/lunar/internal/readiness"
 	"github.com/apogeedev/lunar/internal/relay"
 	"github.com/apogeedev/lunar/internal/remote"
 )
@@ -232,6 +233,8 @@ func serve(args []string, stderr io.Writer) int {
 	// The supervisor outlives the session that started it.
 	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
 	logger := log.New(stderr, "", log.LstdFlags|log.Lmicroseconds)
+	environment := readiness.Environment()
+	environment()
 	sup, err := relay.Start(relay.Options{
 		Layout:   l,
 		Hint:     c.hint,
@@ -240,6 +243,8 @@ func serve(args []string, stderr io.Writer) int {
 		Idle:     c.idle,
 		Logf:     logger.Printf,
 		Adapters: adapters(l.Runs),
+
+		Environment: environment,
 	})
 	report(err)
 	if errors.Is(err, relay.ErrLocked) {
