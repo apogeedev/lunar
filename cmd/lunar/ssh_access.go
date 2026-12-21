@@ -14,6 +14,7 @@ import (
 
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/boardhost"
+	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/relayassets"
 	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/remote/connmgr"
@@ -47,11 +48,11 @@ import (
 var (
 	// ErrRelayConsent means the user has not agreed to a relay on the machine,
 	// or agreed to another machine than the destination now leads to.
-	ErrRelayConsent = errors.New("the relay is not authorized on this machine")
+	ErrRelayConsent error = notAllowed("the relay is not authorized on this machine")
 	// ErrBoardTrust means the user has not trusted the machine with the board.
-	ErrBoardTrust      = errors.New("the machine is not trusted with this board")
-	ErrIdentityChanged = errors.New("the SSH destination leads to another machine")
-	ErrSetupNotFound   = errors.New("unknown SSH setup")
+	ErrBoardTrust      error = notAllowed("the machine is not trusted with this board")
+	ErrIdentityChanged error = notAllowed("the SSH destination leads to another machine")
+	ErrSetupNotFound         = errors.New("unknown SSH setup")
 	// ErrSetupBusy means a confirmed setup of the same destination is at work.
 	ErrSetupBusy      = errors.New("an SSH setup of this machine is in progress")
 	ErrSetupConfirm   = errors.New("the SSH setup is not confirmed")
@@ -59,6 +60,12 @@ var (
 	ErrMachineBusy    = errors.New("the machine has conversations that have not ended")
 	errMachineRemoved = errors.New("the machine was removed")
 )
+
+// notAllowed is an error by which PrepareLaunch refuses a launch for good.
+type notAllowed string
+
+func (e notAllowed) Error() string { return string(e) }
+func (e notAllowed) Unwrap() error { return launch.ErrRemoteNotAllowed }
 
 const (
 	// maxSetups bounds the setups that are not over, and keptSetups how long one
@@ -77,10 +84,13 @@ type sshOptions struct {
 	Version string
 	// Connector connects with the board's deployer; connmgr.Deploy by default.
 	Connector func(*deploy.Deployer) connmgr.Connector
-	// Inventory tells what needs a connection. By default nothing does, and
-	// only a request of the user connects.
+	// Inventory tells what needs a connection: the remote runs, in an
+	// application. Without one, only a request of the user connects.
 	Inventory connmgr.Inventory
-	Now       func() time.Time
+	// Retry is the delay before a lost connection that is needed is made again,
+	// a minute by default.
+	Retry time.Duration
+	Now   func() time.Time
 }
 
 // lazyAssets loads the bundled relays when they are first needed, so that a
@@ -188,16 +198,17 @@ func openSSHAccess(ctx context.Context, root, hint string, store *board.Store, a
 	s := &sshAccess{board: store, agents: agents, consent: agreed, installation: string(installation), hint: hint,
 		now: opts.Now, enter: enter, log: log, setups: map[string]*sshSetup{}, pending: map[string]deploy.Grant{},
 		readiness: map[board.MachineID]*sshReadiness{}, changes: map[string]*sshChange{},
-		deploy: &deploy.Deployer{SSH: opts.Client, Assets: opts.Assets, Version: opts.Version, Now: opts.Now}}
+		deploy: &deploy.Deployer{SSH: opts.Client, Assets: opts.Assets, Version: opts.Version, Now: opts.Now,
+			Config: remote.Config{Software: "lunar/" + opts.Version, Limits: runsync.Limits,
+				Capabilities: []string{remote.CapabilityBoard, remote.CapabilityBoardSync}}}}
 	s.signIns = map[string]*sshSignIn{}
 	s.host = boardhost.New(boardhost.Config{Workspace: root, Run: agents.Run, Notes: agents, Authorize: s.boardAccess, Enter: enter})
-	s.deploy.Config = remote.Config{Limits: runsync.Limits, Capabilities: []string{remote.CapabilityBoard, remote.CapabilityBoardSync}}
 	s.deploy.Serve = func(t deploy.Target) remote.Handler { return s.host.Handler(t.Identity) }
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	inner := opts.Connector(s.deploy)
 	s.manager = connmgr.New(connmgr.Config{
 		Connectors: func(string) connmgr.Connector { return s.checked(inner) },
-		Inventory:  opts.Inventory,
+		Inventory:  opts.Inventory, RetryInterval: opts.Retry,
 	})
 	machines, err := store.RemoteMachines(ctx)
 	if err != nil {
@@ -263,6 +274,24 @@ func (s *sshAccess) register(id board.MachineID, destination string) error {
 		return err
 	}
 	s.manager.Register(s.target(id, destination), r.Relay)
+	return nil
+}
+
+// Follow is register for a machine that has remote runs, by which a change of
+// the consent in another process holds here too. It fails with ErrRelayConsent
+// without any. While a setup connects under a new agreement it does nothing.
+func (s *sshAccess) Follow(id board.MachineID, destination string) error {
+	s.mu.Lock() // so that no setup is confirmed meanwhile
+	defer s.mu.Unlock()
+	if _, ok := s.pending[string(id)]; ok {
+		return nil
+	}
+	if err := s.register(id, destination); err != nil {
+		return err
+	}
+	if _, ok := s.manager.Snapshot(s.key(id)); !ok {
+		return ErrRelayConsent
+	}
 	return nil
 }
 

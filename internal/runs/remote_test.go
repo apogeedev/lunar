@@ -751,3 +751,39 @@ func TestConcurrentIngestStoresEachEventOnce(t *testing.T) {
 		t.Errorf("cursor %q/%d", r.Cursor, r.SyncedSeq)
 	}
 }
+
+// A relay's report also says whether it still sees the run, and what became of
+// the first message.
+func TestRemoteStatusCarriesSightAndKickoff(t *testing.T) {
+	ctx := context.Background()
+	m, err := Open(ctx, t.TempDir(), Options{SocketDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	run, err := m.ReserveRemote(ctx, Spec{CardID: "c1", Runtime: "claude"},
+		RemoteTarget{Installation: "i1", Machine: "m1", Target: "t1", Label: "lab", Cwd: "/work"}, "k", &Kickstart{Input: Input{Text: "hi", Wire: "hi"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		state, kickoff string
+		lost           bool
+		want           Delivery
+	}{
+		{remote.RunStarting, "queued", false, Queued},
+		{remote.RunReady, "sending", true, Sending},
+		{remote.RunReady, "delivered", false, Delivered},
+		{remote.RunReady, "sending", false, Delivered}, // an older report
+		{remote.RunEnded, "", false, Delivered},
+	} {
+		st := remote.RunStatus{Run: run.Remote.Ref(run.ID), Operation: run.Remote.Operation, State: step.state, Kickoff: step.kickoff, Disconnected: step.lost}
+		got, err := m.ObserveRemote(ctx, run.ID, "relay1", st)
+		if err != nil || got.Disconnected != step.lost {
+			t.Fatalf("%+v: %+v, %v", step, got, err)
+		}
+		if in, err := m.Input(ctx, run.ID, Kickoff); err != nil || in.State != step.want {
+			t.Fatalf("%+v: kickoff %+v, %v", step, in, err)
+		}
+	}
+}

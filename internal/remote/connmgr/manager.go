@@ -203,6 +203,9 @@ func (m *Manager) changed(e *entry) {
 
 // Register adds a machine, or updates its target and grant. It connects to
 // nothing. A grant is that of the profile for this machine, from deploy.Confirm.
+// Repeating it changes nothing. If the grant is for another remote machine or
+// account, or the destination is another, the machine starts afresh: a link made
+// under the earlier one is closed, as it leads elsewhere.
 func (m *Manager) Register(t deploy.Target, g deploy.Grant) Key {
 	k := Key{t.Identity.Installation, t.Identity.Machine}
 	m.mu.Lock()
@@ -211,6 +214,13 @@ func (m *Manager) Register(t deploy.Target, g deploy.Grant) Key {
 		return k
 	}
 	e := m.entries[k]
+	if e != nil && e.target == t && e.grant.Remote == g.Remote && e.grant.Destination == g.Destination && e.grant.GrantedAt.Equal(g.GrantedAt) {
+		return k
+	}
+	if e != nil && (e.target.Destination != t.Destination || e.grant.Remote != g.Remote) {
+		m.drop(k)
+		e = nil
+	}
 	if e == nil {
 		e = &entry{key: k, state: NeverChecked}
 		e.ctx, e.cancel = context.WithCancel(m.ctx)

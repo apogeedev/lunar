@@ -19,6 +19,8 @@ import (
 	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/notify"
+	"github.com/apogeedev/lunar/internal/remote/connmgr"
+	"github.com/apogeedev/lunar/internal/remotehost"
 	"github.com/apogeedev/lunar/internal/runs"
 	"github.com/apogeedev/lunar/internal/runtimes"
 	"github.com/apogeedev/lunar/internal/summaries"
@@ -59,8 +61,9 @@ type applicationOptions struct {
 	Web fs.FS
 	// Mac is set by the Mac app only.
 	Mac *macApp
-	// Runtimes and Runs configure runtime detection and the tmux sessions. Tests
-	// set them to stay clear of the installed CLIs and of real sessions.
+	// Runtimes and Runs configure runtime detection, that of the summaries' Codex
+	// included, and the tmux sessions. Tests set them to stay clear of the
+	// installed CLIs and of real sessions.
 	Runtimes runtimes.Options
 	Runs     runs.Options
 	// SSH configures the connections to SSH machines, and Profile is the name
@@ -91,6 +94,7 @@ type application struct {
 	prompts    []func()        // end what waits for the person; safe to repeat
 	notifier   *notify.Watcher // nil but in the Mac app
 	control    *launch.Controller
+	remote     *remotehost.Host
 	summarizer *summaries.Worker
 	ssh        *sshAccess
 	log        io.Writer
@@ -155,22 +159,33 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 		opts.Picker = picker
 	}
 
-	detect := appDetect(opts.Runtimes)
-	a.control = launch.New(a.Runs, a.Board, launch.Options{Workspace: root, Adapters: runtimeAdapters(root),
-		ValidateTarget: validateTarget(detect, flows)})
-	a.summarizer = summaries.New(a.Runs, summaries.Options{
-		Select: summaries.Codex{}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
-	a.notifier = a.notifications(opts.Mac)
+	if err := fixtureSSH(&opts.SSH); err != nil {
+		return nil, err
+	}
+	if opts.SSH.Inventory == nil {
+		// Asked once there is a machine to connect to, after a.remote is set.
+		opts.SSH.Inventory = connmgr.InventoryFunc(func(k connmgr.Key) connmgr.Demand { return a.remote.Demand(k) })
+	}
 	if a.ssh, err = openSSHAccess(ctx, root, opts.Profile, a.Board, a.Runs, opts.SSH, a.gate.enter, opts.Log); err != nil {
 		return nil, err
 	}
 	a.closers = append(a.closers, a.ssh.Close)
 	a.prompts = append(a.prompts, a.ssh.Cancel)
+	a.remote = remotehost.New(remotehost.Config{Runs: a.Runs, Board: a.Board, Installation: board.Installation(a.ssh.installation),
+		Access: a.ssh, Conns: a.ssh.manager, Lock: filepath.Join(root, "runs", "remote.lock")})
+	a.closers = append(a.closers, closer(a.remote.Close))
+	detect := appDetect(opts.Runtimes)
+	a.control = launch.New(a.Runs, a.Board, launch.Options{Workspace: root, Adapters: runtimeAdapters(root),
+		ValidateTarget: validateTarget(detect, flows), Remote: a.remote})
+	a.summarizer = summaries.New(a.Runs, summaries.Options{
+		Select: summaries.Codex{Runtimes: opts.Runtimes}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
+	a.notifier = a.notifications(opts.Mac)
 	a.Handler, err = newWebHandler(opts.Web, a.Board, noticeCodex(detect, a.summarizer.Recheck), flows, opts.Runtimes,
 		a.Runs, opts.Picker, opts.Opener, a.control, a.summarizer.Opened, titles, opts.Mac, a.State, a.ssh)
 	if err != nil {
 		return nil, err
 	}
+	a.Handler = fixtureRemote(a, a.Handler)
 	return a, nil
 }
 
@@ -178,8 +193,8 @@ func closer(fn func()) func() error {
 	return func() error { fn(); return nil }
 }
 
-// Start begins the background work: reconciling runs with tmux, driving them and
-// summarizing them. Call it once the host is sure to go on, so that a start that
+// Start begins the background work: reconciling runs with tmux, driving them,
+// following the remote ones and summarizing them. Call it once the host is sure to go on, so that a start that
 // fails leaves the runs alone. The work ends when ctx is cancelled or on Stop,
 // which is needed either way. Later calls, and any after Stop, do nothing.
 func (a *application) Start(ctx context.Context) {
@@ -193,6 +208,7 @@ func (a *application) Start(ctx context.Context) {
 	a.background.Go(func() { supervise(ctx, a.Runs, a.gate.hold(a.Runs.Reconcile), a.log) })
 	// Often enough that a queued message follows an idle report closely.
 	a.background.Go(func() { every(ctx, 500*time.Millisecond, "drive runs", a.gate.hold(a.control.Tick), a.log) })
+	a.background.Go(func() { every(ctx, 500*time.Millisecond, "follow remote runs", a.gate.hold(a.remote.Tick), a.log) })
 	a.background.Go(func() { every(ctx, time.Second, "summarize runs", a.gate.hold(a.summarizer.Tick), a.log) })
 	if a.notifier != nil {
 		a.background.Go(func() { a.notifier.Run(ctx, notifyEvery) })
@@ -212,7 +228,9 @@ func (a *application) Pause(ctx context.Context) (func(), error) {
 	drained := make(chan struct{})
 	go func() {
 		a.gate.running.Wait()
-		// Nothing starts them again, so these may wait.
+		// Nothing starts them again, so these may wait. Remote runs are followed
+		// between the ticks too; the next one connects again.
+		a.remote.Quiesce()
 		a.control.Wait()
 		a.summarizer.Wait()
 		close(drained)
@@ -314,6 +332,7 @@ func (a *application) Halt() {
 	}
 	a.cancel()
 	a.background.Wait()
+	a.remote.Close()
 	a.control.Wait()
 	a.summarizer.Wait()
 }

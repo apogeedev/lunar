@@ -91,7 +91,7 @@ func TestRemoteTargets(t *testing.T) {
 	}
 	launch, err := s.PrepareRemoteLaunch(ctx, b.ID)
 	want := RemoteLaunch{Installation: installation, Machine: a.Machine, Destination: "lab-box", Target: b.ID,
-		Dir: "/home/dev/work/repo", PermissionMode: ModeAuto}
+		Label: "repo", Dir: "/home/dev/work/repo", PermissionMode: ModeAuto}
 	if err != nil || launch != want {
 		t.Errorf("launch is %+v, %v; want %+v", launch, err, want)
 	}

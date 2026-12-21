@@ -105,6 +105,7 @@ type RemoteLaunch struct {
 	Machine        MachineID
 	Destination    string
 	Target         TargetID
+	Label          string // the directory's display text, for the run's history
 	Dir            string
 	PermissionMode PermissionMode
 	// BoardTrust is the user's trust in the machine that the run is started under,
@@ -566,7 +567,7 @@ func (s *Store) PrepareRemoteLaunch(ctx context.Context, id TargetID) (RemoteLau
 		if launch.PermissionMode, err = c.permissionMode(ctx); err != nil {
 			return err
 		}
-		launch.Machine, launch.Destination, launch.Target, launch.Dir = m.ID, m.Destination, t.ID, t.Path
+		launch.Machine, launch.Destination, launch.Target, launch.Label, launch.Dir = m.ID, m.Destination, t.ID, t.Label, t.Path
 		return nil
 	})
 	if err != nil {

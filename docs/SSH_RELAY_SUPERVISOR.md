@@ -553,7 +553,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags fixture -ldflags "-X main.t
 
 To clean up, stop every run with `run.stop`, end the supervisor whose pid is in
 its `lock` file, and remove the root. `ps` shows a scripted agent with the
-argument `lunar-relay-fixture-agent`.
+argument `lunar-relay-fixture-agent`. [SSH_REMOTE_RUNS.md](SSH_REMOTE_RUNS.md) has
+the matching build of Lunar and a check of both together.
 
 ## Operations served
 

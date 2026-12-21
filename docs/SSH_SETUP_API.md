@@ -380,6 +380,8 @@ first three. For `plan_changed` the package lists may have been refreshed:
 
 ## For the code that launches
 
+[SSH_REMOTE_RUNS.md](SSH_REMOTE_RUNS.md) describes that code, package `remotehost`.
+
 - `sshAccess.PrepareLaunch(ctx, target)` is the only way to a remote launch. It
   fails with `ErrRelayConsent`, `ErrBoardTrust` or `ErrIdentityChanged`, reads the
   consent from disk, and contacts nothing. Call it when the run is reserved and
@@ -392,5 +394,7 @@ first three. For `plan_changed` the package lists may have been refreshed:
   [`board.run`](SSH_RELAY_PROTOCOL.md#board-access) on each one, for the runs that
   `runs.ReserveRemote` reserved there. A launch needs a relay with
   `remote.CapabilityBoard`, and `launch.RemoteKickoff(card)` as its `system` text.
-- `applicationOptions.SSH` takes the connector, for fake transports, and the
-  inventory of runs that need a connection, by default none.
+- `sshAccess.Follow(machine, destination)` makes the connection of a machine with
+  runs obey a consent that another process changed.
+- `applicationOptions.SSH` takes the connector, for fake transports. The inventory of
+  runs that need a connection is `remotehost.Host.Demand`.

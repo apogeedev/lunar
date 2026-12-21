@@ -1,0 +1,424 @@
+// Package remotehost runs the remote runs of one data root: it launches those the
+// run store holds reserved, brings their status and events into it, and ends
+// them, over the connections that the application has to its machines.
+//
+// The run store is the only state. A run is reserved there before anything is
+// sent, under an operation ID that its relay keeps, so whatever is interrupted,
+// here or on the way, is found out by asking for that ID. What was not answered
+// is unknown, never failed, and the run keeps its card.
+//
+// Any number of processes may have the data root open. One of them, the holder of
+// Config.Lock, follows the runs; when it ends another takes over from the store.
+// All can check directories, wait for a launch and stop a run.
+package remotehost
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/remote/connmgr"
+	"github.com/apogeedev/lunar/internal/runs"
+)
+
+const (
+	defaultPoll    = time.Second
+	defaultConfirm = 15 * time.Second
+	defaultCall    = 30 * time.Second
+	// asleep is a gap between ticks after which the computer must have slept.
+	asleep = 30 * time.Second
+	// storeEvery is how often a wait reads the run store.
+	storeEvery = 100 * time.Millisecond
+)
+
+// Link is what a Connector must return: a connection to a relay, on which nothing
+// but this package receives events. *connmgr.DeployLink is one. Connect with
+// runsync.Limits.
+type Link interface {
+	connmgr.Link
+	Relay() *remote.Conn
+}
+
+// Board is what a Host reads of the board.
+type Board interface {
+	RemoteTarget(ctx context.Context, id board.TargetID) (board.RemoteTarget, board.RemoteMachine, error)
+}
+
+// Access is what the user allows on the machines, and the only way to them.
+type Access interface {
+	// PrepareLaunch is launch.RemoteHost.Prepare.
+	PrepareLaunch(ctx context.Context, id board.TargetID) (board.RemoteLaunch, error)
+	// Follow makes what Conns knows of a machine follow what the user allows now,
+	// and fails if its use is not allowed. It contacts nothing.
+	Follow(id board.MachineID, destination string) error
+	// Lease gives the connection to a machine, connecting if needed.
+	Lease(ctx context.Context, id board.MachineID) (*connmgr.Lease, error)
+}
+
+// Config configures a Host. Runs, Board, Installation, Access, Conns and Lock are
+// required.
+type Config struct {
+	Runs  *runs.Manager
+	Board Board
+	// Installation is the data root's own. Runs of another are left alone.
+	Installation board.Installation
+	Access       Access
+	// Conns are the connections behind Access, whose links must be of type Link.
+	// They are shared with other users. Its Inventory must ask Host.Demand.
+	Conns *connmgr.Manager
+	// Lock is a file that lets one process per data root follow the runs.
+	Lock string
+	// Poll is how often a relay is asked for its status; 1 s by default. Events
+	// arrive by themselves.
+	Poll time.Duration
+	// ConfirmWithin bounds Confirm, and the wait of End for the last events; 15 s
+	// by default.
+	ConfirmWithin time.Duration
+	// CallTimeout bounds each call to a relay; 30 s by default. A relay that does
+	// not answer for so long is taken for disconnected.
+	CallTimeout time.Duration
+}
+
+// Host implements launch.RemoteHost. It is safe for concurrent use.
+type Host struct {
+	cfg Config
+
+	// ticking is held by Tick, Quiesce and Close, which alone use these.
+	ticking  sync.Mutex
+	lock     *os.File
+	resumed  bool // the last tick was followed by Quiesce
+	lastTick time.Time
+	closed   bool
+	serving  sync.WaitGroup
+
+	mu       sync.Mutex
+	demand   map[string]connmgr.Demand // by machine
+	sessions map[string]*session
+	failures []error
+}
+
+var _ launch.RemoteHost = (*Host)(nil)
+
+// New makes a Host. It connects to nothing until Tick finds a live remote run or
+// a method needs a machine.
+func New(cfg Config) *Host {
+	if cfg.Poll <= 0 {
+		cfg.Poll = defaultPoll
+	}
+	if cfg.ConfirmWithin <= 0 {
+		cfg.ConfirmWithin = defaultConfirm
+	}
+	if cfg.CallTimeout <= 0 {
+		cfg.CallTimeout = defaultCall
+	}
+	return &Host{cfg: cfg, demand: map[string]connmgr.Demand{}, sessions: map[string]*session{}}
+}
+
+// Demand is what the remote runs need of a machine, while this process follows
+// them. It is for the Inventory of Config.Conns.
+func (h *Host) Demand(k connmgr.Key) connmgr.Demand {
+	if k.Installation != string(h.cfg.Installation) {
+		return connmgr.Demand{}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.demand[k.Machine]
+}
+
+// Tick compares the live remote runs with the connections and starts what is
+// missing. Call it often; it does not wait for a machine. What failed since the
+// last call in the background is returned.
+func (h *Host) Tick(ctx context.Context) error {
+	h.ticking.Lock()
+	defer h.ticking.Unlock()
+	if h.closed {
+		return nil
+	}
+	// By the wall clock: the monotonic one may stand still in sleep.
+	now := time.Now().Round(0)
+	slept := !h.lastTick.IsZero() && now.Sub(h.lastTick) > asleep
+	h.lastTick = now
+
+	live, err := h.live(ctx)
+	if err != nil {
+		return err
+	}
+	if len(live) == 0 && h.lock == nil {
+		return nil
+	}
+	if held, err := h.acquire(); !held {
+		return err
+	}
+	h.mu.Lock()
+	errs := h.failures
+	h.failures = nil
+	h.mu.Unlock()
+
+	h.setDemand(live)
+	for machine, list := range live {
+		if err := h.follow(ctx, machine, list[0].Remote.Target); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	h.cfg.Conns.Reconcile()
+	if slept || h.resumed {
+		// No delay of a retry applies.
+		h.cfg.Conns.Wake()
+	}
+	h.resumed = false
+	for machine, list := range live {
+		snap, known := h.cfg.Conns.Snapshot(h.key(machine))
+		switch {
+		case snap.Connected:
+			h.serve(machine)
+		case !known || snap.Problem != nil:
+			// The last check failed, though another may be under way.
+			for _, run := range list {
+				if !run.Disconnected {
+					_, err := h.cfg.Runs.RemoteDisconnected(ctx, run.ID)
+					errs = append(errs, err)
+				}
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// live are this data root's live remote runs by machine.
+func (h *Host) live(ctx context.Context) (map[string][]runs.Run, error) {
+	all, err := h.cfg.Runs.RemoteLive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][]runs.Run{}
+	for _, run := range all {
+		if run.Remote.Installation == string(h.cfg.Installation) {
+			out[run.Remote.Machine] = append(out[run.Remote.Machine], run)
+		}
+	}
+	return out, nil
+}
+
+func (h *Host) setDemand(live map[string][]runs.Run) {
+	demand := map[string]connmgr.Demand{}
+	for machine, list := range live {
+		var d connmgr.Demand
+		for _, run := range list {
+			d.Unresolved = d.Unresolved || run.State == runs.Reserved
+			d.Live = d.Live || run.State != runs.Reserved
+		}
+		demand[machine] = d
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.demand = demand
+}
+
+func (h *Host) key(machine string) connmgr.Key {
+	return connmgr.Key{Installation: string(h.cfg.Installation), Machine: machine}
+}
+
+// follow is Access.Follow for the machine of a directory, which may have been
+// removed since.
+func (h *Host) follow(ctx context.Context, machine, target string) error {
+	_, m, err := h.cfg.Board.RemoteTarget(ctx, board.TargetID(target))
+	if err != nil {
+		return err
+	}
+	if string(m.ID) != machine {
+		return fmt.Errorf("remote directory %s is not on machine %s: %w", target, machine, runs.ErrConflict)
+	}
+	return h.cfg.Access.Follow(m.ID, m.Destination)
+}
+
+func (h *Host) acquire() (bool, error) {
+	if h.lock != nil {
+		return true, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(h.cfg.Lock), 0o700); err != nil {
+		return false, fmt.Errorf("lock remote runs: %w", err)
+	}
+	f, err := os.OpenFile(h.cfg.Lock, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return false, fmt.Errorf("lock remote runs: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lock remote runs: %w", err)
+	}
+	h.lock = f
+	return true, nil
+}
+
+// Quiesce stops following the runs and waits for the work on them, so that
+// nothing here writes the run store until the next Tick, which goes on. Agents
+// keep running. The connections are left to their other users, but for those that
+// events of runs arrive on.
+func (h *Host) Quiesce() {
+	h.ticking.Lock()
+	defer h.ticking.Unlock()
+	h.quiesce()
+}
+
+func (h *Host) quiesce() {
+	h.mu.Lock()
+	// First, so that no lost connection is made again.
+	h.demand = map[string]connmgr.Demand{}
+	for _, s := range h.sessions {
+		s.cancel()
+	}
+	h.mu.Unlock()
+	h.serving.Wait()
+	h.cfg.Conns.Reconcile()
+	h.resumed = true
+}
+
+// Close is Quiesce for good, and lets another process follow the runs. Close it
+// before Config.Conns.
+func (h *Host) Close() {
+	h.ticking.Lock()
+	defer h.ticking.Unlock()
+	if h.closed {
+		return
+	}
+	h.closed = true
+	h.quiesce()
+	if h.lock != nil {
+		h.lock.Close()
+		h.lock = nil
+	}
+}
+
+func (h *Host) report(err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.failures = append(h.failures, err)
+}
+
+// connect gives the connection to a machine for an action of the user.
+func (h *Host) connect(ctx context.Context, machine, target string) (*remote.Conn, func(), error) {
+	if err := h.follow(ctx, machine, target); err != nil {
+		return nil, nil, err
+	}
+	lease, err := h.cfg.Access.Lease(ctx, board.MachineID(machine))
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", launch.ErrRemoteUnavailable, err)
+	}
+	link, ok := lease.Link().(Link)
+	if !ok {
+		lease.Release()
+		return nil, nil, fmt.Errorf("a connector gave a %T", lease.Link())
+	}
+	return link.Relay(), lease.Release, nil
+}
+
+// call makes one bounded call.
+func (h *Host) call(ctx context.Context, conn *remote.Conn, c remote.Call) (remote.Reply, error) {
+	ctx, cancel := context.WithTimeout(ctx, h.cfg.CallTimeout)
+	defer cancel()
+	return conn.Call(ctx, c)
+}
+
+// Prepare implements launch.RemoteHost.
+func (h *Host) Prepare(ctx context.Context, id board.TargetID) (board.RemoteLaunch, error) {
+	return h.cfg.Access.PrepareLaunch(ctx, id)
+}
+
+// Directory implements launch.RemoteHost.
+func (h *Host) Directory(ctx context.Context, where board.RemoteLaunch) (string, error) {
+	conn, release, err := h.connect(ctx, string(where.Machine), string(where.Target))
+	if err != nil {
+		// Connecting may have found another machine than the one allowed.
+		if _, refused := h.Prepare(ctx, where.Target); errors.Is(refused, launch.ErrRemoteNotAllowed) {
+			return "", refused
+		}
+		return "", err
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(ctx, h.cfg.CallTimeout)
+	defer cancel()
+	dir, err := remote.ValidateDir(ctx, conn, remote.PathArgs{Base: "/", Rel: strings.TrimPrefix(where.Dir, "/")})
+	var refused *remote.PathError
+	switch {
+	case errors.As(err, &refused):
+		return "", fmt.Errorf("%w: %w", launch.ErrRemoteDirectory, err)
+	case err != nil:
+		return "", fmt.Errorf("%w: %w", launch.ErrRemoteUnavailable, err)
+	}
+	return dir, nil
+}
+
+// Confirm implements launch.RemoteHost. The process that follows the runs, which
+// need not be this one, sends the launch.
+func (h *Host) Confirm(ctx context.Context, runID string) (runs.Run, error) {
+	run, err := h.await(ctx, runID, func(run runs.Run) bool { return run.State != runs.Reserved })
+	if err == nil && run.State == runs.Ended && run.EndReason == runs.SpawnFailed {
+		err = launch.ErrRemoteLaunch
+	}
+	return run, err
+}
+
+// End implements launch.RemoteHost. A run has one stop operation, so repeating it
+// asks for the same one. A run whose start is not confirmed cannot be named to its
+// relay yet.
+func (h *Host) End(ctx context.Context, run runs.Run) (runs.Run, error) {
+	if run.State == runs.Reserved {
+		return run, fmt.Errorf("the start of run %s is not confirmed yet: %w", run.ID, runs.ErrConflict)
+	}
+	conn, release, err := h.connect(ctx, run.Remote.Machine, run.Remote.Target)
+	if err != nil {
+		return run, err
+	}
+	defer release()
+	ref := run.Remote.Ref(run.ID)
+	_, err = h.call(ctx, conn, remote.Call{Op: remote.OpStop, Operation: "stop-" + run.ID, Run: &ref})
+	var refused *remote.Error
+	switch {
+	case errors.As(err, &refused):
+		return run, fmt.Errorf("stop run %s: %w", run.ID, err)
+	case err != nil:
+		return run, fmt.Errorf("%w: stop run %s: %w", launch.ErrRemoteUnavailable, run.ID, err)
+	}
+	return h.await(ctx, run.ID, func(run runs.Run) bool { return !run.Live() })
+}
+
+// await reads a run until ok or the time is up, and returns it as it then is,
+// also when ctx ends: the caller has to know which run it leaves.
+func (h *Host) await(ctx context.Context, runID string, ok func(runs.Run) bool) (runs.Run, error) {
+	late := time.NewTimer(h.cfg.ConfirmWithin)
+	defer late.Stop()
+	for {
+		run, err := h.cfg.Runs.Run(context.WithoutCancel(ctx), runID)
+		if err != nil || ok(run) {
+			return run, err
+		}
+		select {
+		case <-ctx.Done():
+			return run, ctx.Err()
+		case <-late.C:
+			return run, nil
+		case <-time.After(storeEvery):
+		}
+	}
+}
+
+// decode reads a reply's result.
+func decode[T any](r remote.Reply) (v T, err error) {
+	if err = json.Unmarshal(r.Result, &v); err != nil {
+		err = fmt.Errorf("the relay's answer cannot be read: %w", err)
+	}
+	return v, err
+}

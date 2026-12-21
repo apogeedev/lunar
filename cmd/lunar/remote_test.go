@@ -1,0 +1,859 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/relay"
+	"github.com/apogeedev/lunar/internal/relayfixture"
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/remote/connmgr"
+	"github.com/apogeedev/lunar/internal/remote/deploy"
+	"github.com/apogeedev/lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runsync"
+	"github.com/apogeedev/lunar/internal/tmuxtest"
+)
+
+// The test binary is also the scripted agent of the relay below.
+func TestMain(m *testing.M) {
+	relayfixture.RunIfAgent()
+	os.Exit(m.Run())
+}
+
+// lab is a machine: a relay of this process with the scripted runtime, in a
+// disposable home, and a transport to it that a test can break.
+type lab struct {
+	t    *testing.T
+	home string
+	work string  // a directory on it, by its canonical path
+	ssh  *sshLab // what ssh finds there
+
+	mu      sync.Mutex
+	down    bool
+	dials   int
+	wires   map[*wire]bool
+	relays  map[remote.Identity]relay.Layout
+	stop    []func()
+	started int // run.launch calls that were passed on
+	// onLaunch, if set, is given the next run.launch in place of the relay.
+	onLaunch func(w *wire, frame []byte)
+}
+
+func newLab(t *testing.T) *lab {
+	t.Helper()
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	home, err := os.MkdirTemp("/tmp", "lrm") // short, for the relay's sockets
+	if err != nil {
+		t.Fatal(err)
+	}
+	real, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &lab{t: t, home: home, ssh: newSSHLab(t), work: filepath.Join(real, "work"), wires: map[*wire]bool{}, relays: map[remote.Identity]relay.Layout{}}
+	if err := os.Mkdir(l.work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		l.setDown(true)
+		for _, stop := range l.stop {
+			stop()
+		}
+		for _, layout := range l.relays {
+			if err := tmuxtest.StopSocket(layout.TmuxSocket); err != nil {
+				t.Error(err)
+			}
+		}
+		for deadline := time.Now().Add(5 * time.Second); len(l.agents()) > 0; time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Errorf("agents %v were left running", l.agents())
+				for _, pid := range l.agents() {
+					syscall.Kill(pid, syscall.SIGKILL)
+				}
+				break
+			}
+		}
+		os.RemoveAll(home)
+	})
+	return l
+}
+
+// agents are the pids of the scripted agents on the machine.
+func (l *lab) agents() []int {
+	out, err := exec.Command("ps", "-axww", "-o", "pid=,stat=,args=").Output()
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	var pids []int
+	for line := range strings.Lines(string(out)) {
+		f := strings.Fields(line)
+		if len(f) < 5 || f[1][0] == 'Z' || f[3] != relayfixture.AgentArg || !strings.HasPrefix(f[4], l.home+"/") {
+			continue
+		}
+		var pid int
+		fmt.Sscan(f[0], &pid)
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+// wire is one connection. While it is stalled, nothing the relay sends arrives.
+type wire struct {
+	net.Conn
+	l     *lab
+	stall chan struct{} // closed when it may go on
+}
+
+func (w *wire) Read(b []byte) (int, error) {
+	n, err := w.Conn.Read(b)
+	w.l.mu.Lock()
+	stall := w.stall
+	w.l.mu.Unlock()
+	if stall != nil {
+		<-stall
+		w.l.mu.Lock()
+		defer w.l.mu.Unlock()
+		if !w.l.wires[w] {
+			return 0, net.ErrClosed // cut meanwhile: what was held back is lost
+		}
+	}
+	return n, err
+}
+
+func (w *wire) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte(`"op":"`+remote.OpLaunch+`"`)) {
+		w.l.mu.Lock()
+		hook := w.l.onLaunch
+		w.l.onLaunch = nil
+		if hook == nil {
+			w.l.started++
+		}
+		w.l.mu.Unlock()
+		if hook != nil {
+			hook(w, b)
+			return len(b), nil
+		}
+	}
+	return w.Conn.Write(b)
+}
+
+func (w *wire) Close() error {
+	w.l.mu.Lock()
+	delete(w.l.wires, w)
+	w.l.mu.Unlock()
+	return w.Conn.Close()
+}
+
+type relayLink struct{ *remote.Conn }
+
+func (l relayLink) Relay() *remote.Conn { return l.Conn }
+
+func (l *lab) setDown(down bool) {
+	l.mu.Lock()
+	l.down = down
+	var cut []*wire
+	if down {
+		for w := range l.wires {
+			cut = append(cut, w)
+		}
+	}
+	l.mu.Unlock()
+	for _, w := range cut {
+		w.Close()
+	}
+}
+
+func (l *lab) counts() (dials, launches int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.dials, l.started
+}
+
+func (l *lab) setLaunchHook(fn func(w *wire, frame []byte)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.onLaunch = fn
+}
+
+func (l *lab) connect(ctx context.Context, t deploy.Target, _ deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
+	l.mu.Lock()
+	l.dials++
+	down := l.down
+	layout, ok := l.relays[t.Identity]
+	var err error
+	if !ok && !down {
+		layout, err = l.start(t.Identity)
+	}
+	l.mu.Unlock()
+	if down {
+		return nil, errors.New("the lab is down")
+	}
+	if err != nil {
+		return nil, err
+	}
+	c, err := relay.Connect(ctx, layout, func(context.Context) error { return errors.New("no relay runs") })
+	if err != nil {
+		return nil, err
+	}
+	w := &wire{Conn: c, l: l}
+	l.mu.Lock()
+	l.wires[w] = true
+	l.mu.Unlock()
+	conn, err := remote.Dial(ctx, w, remote.Config{Identity: t.Identity, Limits: runsync.Limits})
+	if err != nil {
+		return nil, err
+	}
+	return relayLink{conn}, nil
+}
+
+// start runs a relay until the end of the test. l.mu is held.
+func (l *lab) start(id remote.Identity) (relay.Layout, error) {
+	layout, err := relay.NewLayout(id, l.home, "/tmp", os.Getuid())
+	if err != nil {
+		return layout, err
+	}
+	sup, err := relay.Start(relay.Options{Layout: layout, Software: "lunar-relay/test", Idle: time.Minute,
+		Adapters: relayfixture.Adapters(layout.Runs), Logf: func(format string, args ...any) { l.t.Logf("relay: "+format, args...) }})
+	if err != nil {
+		return layout, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); sup.Run(ctx) }()
+	l.stop = append(l.stop, func() { cancel(); <-done })
+	l.relays[id] = layout
+	return layout, nil
+}
+
+// options are an application's whose machines are all the lab. Setups and the
+// check of where the destination leads are the real ones, on a fake ssh.
+func (l *lab) options() applicationOptions {
+	opts := testOptions(l.t)
+	opts.SSH = l.ssh.options()
+	opts.SSH.Retry = 200 * time.Millisecond
+	opts.SSH.Connector = func(d *deploy.Deployer) connmgr.Connector {
+		return connmgr.ConnectorFunc(func(ctx context.Context, t deploy.Target, g deploy.Grant, p func(deploy.Stage)) (connmgr.Link, error) {
+			began := time.Now()
+			route, err := d.SSH.Resolve(ctx, t.Destination)
+			if err != nil {
+				l.t.Logf("ssh -G failed after %v: %v", time.Since(began), err)
+				return nil, err
+			}
+			if route != g.Remote.Route || g.Remote.Digest == "" {
+				return connmgr.Deploy(d).Connect(ctx, t, g, p) // refuses
+			}
+			return l.connect(ctx, t, g, p)
+		})
+	}
+	return opts
+}
+
+// client is an application on a data root with a card and a directory of the lab.
+type client struct {
+	*application
+	l      *lab
+	root   string
+	card   string
+	target board.TargetID
+
+	machine board.MachineID
+}
+
+func newClient(l *lab) *client {
+	l.t.Helper()
+	c := &client{l: l, root: l.t.TempDir()}
+	c.open()
+	card, err := c.Board.CreateCard(l.t.Context(), "", "Remote work", "Remote work")
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	target := c.agree(true)
+	c.card, c.target, c.machine = card.ID, target.ID, target.Machine
+	return c
+}
+
+// agree adds the lab's directory as the user does, trusting it with the board or
+// not.
+func (c *client) agree(trust bool) board.RemoteTarget {
+	c.l.t.Helper()
+	p := newSSHPage(c.l.t, c.Handler, "", c.application)
+	v := p.until(p.add(c.l.work).ID, setupConfirm, setupDone)
+	if v.State == setupConfirm {
+		v = p.confirm(v, fmt.Sprintf(`"relay":true,"board":%t`, trust))
+	}
+	if v.Target.Path != c.l.work {
+		c.l.t.Fatalf("added %+v", v.Target)
+	}
+	return *v.Target
+}
+
+func (c *client) connected() bool {
+	snap, _ := c.ssh.manager.Snapshot(c.ssh.key(c.machine))
+	return snap.Connected
+}
+
+// open opens and starts the application, as a new process on the same data would.
+func (c *client) open() {
+	c.l.t.Helper()
+	c.application = testApplication(c.l.t, c.root, c.l.options())
+	c.Start(context.Background())
+}
+
+// beside is another process on the same data.
+func (c *client) beside() *client {
+	other := *c
+	other.open()
+	return &other
+}
+
+func (c *client) request(key, prompt string) launch.RemoteRequest {
+	return launch.RemoteRequest{Key: key, CardID: c.card, TargetID: c.target, Runtime: "fixture", Prompt: prompt}
+}
+
+func (c *client) launch(key, prompt string) runs.Run {
+	c.l.t.Helper()
+	run, err := c.control.LaunchRemote(c.l.t.Context(), c.request(key, prompt))
+	if err != nil || run.State == runs.Reserved || run.Remote == nil || run.Cwd != "" {
+		snap, _ := c.ssh.manager.Snapshot(c.ssh.key(c.machine))
+		c.l.t.Logf("connection %+v, problem %+v", snap, snap.Problem)
+		c.l.t.Fatalf("launched %+v, %v", run, err)
+	}
+	return run
+}
+
+func (c *client) run(id string) runs.Run {
+	c.l.t.Helper()
+	run, err := c.Runs.Run(context.Background(), id)
+	if err != nil {
+		c.l.t.Fatal(err)
+	}
+	return run
+}
+
+func (c *client) wait(what string, ok func() bool) {
+	c.l.t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			snap, _ := c.ssh.manager.Snapshot(c.ssh.key(c.machine))
+			c.l.t.Fatalf("timed out waiting for %s; connection %+v, problem %+v", what, snap, snap.Problem)
+		}
+	}
+}
+
+// transcript is a run's stored messages and statuses in order.
+func (c *client) transcript(id string) (lines []string) {
+	c.l.t.Helper()
+	after := int64(0)
+	for {
+		events, err := c.Runs.Events(context.Background(), id, runs.Page{After: &after})
+		if err != nil {
+			c.l.t.Fatal(err)
+		}
+		if len(events) == 0 {
+			return lines
+		}
+		for _, ev := range events {
+			after = ev.Seq
+			var p struct{ Role, Text, Delta, State string }
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				c.l.t.Fatal(err)
+			}
+			lines = append(lines, strings.TrimSpace(strings.Join([]string{p.Role, p.State, p.Delta, p.Text}, " ")))
+		}
+	}
+}
+
+func (c *client) waitLines(id string, n int) {
+	c.l.t.Helper()
+	c.wait(fmt.Sprintf("%d events", n), func() bool { return len(c.transcript(id)) >= n })
+}
+
+// whole is the transcript of one turn of n deltas, each event once.
+func whole(prompt string, n int) []string {
+	lines, text := []string{"user   " + prompt, "working"}, ""
+	for i := 1; i <= n; i++ {
+		lines = append(lines, fmt.Sprintf("assistant  tick %d", i))
+		text += fmt.Sprintf("tick %d\n", i)
+	}
+	return append(lines, strings.TrimSpace("assistant   "+text), "idle")
+}
+
+func (c *client) wantTranscript(id, prompt string, n int) {
+	c.l.t.Helper()
+	want := whole(prompt, n)
+	c.waitLines(id, len(want))
+	if got := c.transcript(id); !slices.Equal(got, want) {
+		c.l.t.Fatalf("transcript %q, want %q", got, want)
+	}
+}
+
+func (c *client) ended(id string, reason runs.EndReason) runs.Run {
+	c.l.t.Helper()
+	c.wait("the end of the run", func() bool { return !c.run(id).Live() })
+	run := c.run(id)
+	if run.EndReason != reason || run.Disconnected {
+		c.l.t.Fatalf("ended as %+v, want %s", run, reason)
+	}
+	return run
+}
+
+// The whole of a remote conversation, with Lunar quitting while the agent writes.
+func TestRemoteConversationSurvivesARestart(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	const n = 50
+	prompt := fmt.Sprintf("hello fixture:count=%d fixture:every=50ms", n)
+	run := c.launch("k1", prompt)
+	if run.Remote.Cwd != l.work || run.Remote.Label != "work" {
+		t.Fatalf("launched at %+v", run.Remote)
+	}
+
+	// The same request again is the same run, another one is refused.
+	if again := c.launch("k1", prompt); again.ID != run.ID {
+		t.Fatalf("a retry launched %s", again.ID)
+	}
+	if _, err := c.control.LaunchRemote(t.Context(), c.request("k1", "something else")); !errors.Is(err, runs.ErrConflict) {
+		t.Fatalf("the key with another message: %v", err)
+	}
+	if held, err := c.control.LaunchRemote(t.Context(), c.request("k2", prompt)); !errors.Is(err, runs.ErrCardBusy) || held.ID != run.ID {
+		t.Fatalf("a second launch: %+v, %v", held, err)
+	}
+
+	c.waitLines(run.ID, 6)
+	if err := c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	pids := l.agents()
+	if len(pids) != 1 {
+		t.Fatalf("agents %v after Lunar quit", pids)
+	}
+	c.open()
+	if got := c.transcript(run.ID); len(got) >= len(whole(prompt, n)) {
+		t.Fatal("the turn was over before Lunar quit")
+	}
+	c.wantTranscript(run.ID, prompt, n)
+	c.wait("a ready run", func() bool { return c.run(run.ID).State == runs.Ready })
+	if in, err := c.Runs.Input(t.Context(), run.ID, runs.Kickoff); err != nil || in.State != runs.Delivered {
+		t.Fatalf("kickoff %+v, %v", in, err)
+	}
+	if now := l.agents(); !slices.Equal(now, pids) {
+		t.Fatalf("agents %v, want %v", now, pids)
+	}
+	if _, launches := l.counts(); launches != 1 {
+		t.Fatalf("the launch was sent %d times", launches)
+	}
+
+	// The page's own request to end a run.
+	var session struct{ Token string }
+	if err := json.Unmarshal(ask(c.application, "GET", "/api/session", "", "").Body.Bytes(), &session); err != nil {
+		t.Fatal(err)
+	}
+	rec := ask(c.application, "POST", "/api/runs/"+run.ID+"/end", session.Token, "")
+	var ended runs.Run
+	if err := json.Unmarshal(rec.Body.Bytes(), &ended); err != nil || rec.Code != http.StatusOK || ended.EndReason != runs.Stopped {
+		t.Fatalf("end: %d %s", rec.Code, rec.Body)
+	}
+	if left := l.agents(); len(left) != 0 {
+		t.Fatalf("agents %v after the end", left)
+	}
+	c.wantTranscript(run.ID, prompt, n)
+	// The card is free again.
+	next := c.launch("k3", "again fixture:exit=0")
+	c.ended(next.ID, runs.Exited)
+	c.wantTranscript(next.ID, "again fixture:exit=0", 3)
+}
+
+// The connection breaks while the agent writes, and the agent exits before it is
+// back: until then the run is only out of sight.
+func TestRemoteRunEndsWhileAway(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	prompt := "hello fixture:count=80 fixture:every=50ms fixture:exit=0"
+	run := c.launch("k1", prompt)
+	c.waitLines(run.ID, 5)
+	l.setDown(true)
+	c.wait("a disconnected run", func() bool { return c.run(run.ID).Disconnected })
+	c.wait("the agent to exit", func() bool { return len(l.agents()) == 0 })
+	time.Sleep(500 * time.Millisecond) // a few failed attempts
+	if now := c.run(run.ID); !now.Live() || !now.Disconnected {
+		t.Fatalf("while away: %+v", now)
+	}
+	if held, err := c.control.LaunchRemote(t.Context(), c.request("k2", prompt)); !errors.Is(err, runs.ErrCardBusy) || held.ID != run.ID {
+		t.Fatalf("a launch while away: %+v, %v", held, err)
+	}
+	if _, err := c.control.End(t.Context(), run.ID); !errors.Is(err, launch.ErrRemoteUnavailable) {
+		t.Fatalf("end while away: %v", err)
+	}
+	l.setDown(false)
+	c.ended(run.ID, runs.Exited)
+	c.wantTranscript(run.ID, prompt, 80)
+	if in, err := c.Runs.Input(t.Context(), run.ID, runs.Kickoff); err != nil || in.State != runs.Delivered {
+		t.Fatalf("kickoff %+v, %v", in, err)
+	}
+}
+
+// Whatever happens to a launch on its way, one agent comes of it.
+func TestRemoteLaunchWithoutAnAnswer(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		hook func(l *lab, w *wire, frame []byte, over func())
+		sent int // launches passed on after it
+	}{
+		"request lost": {func(l *lab, w *wire, _ []byte, over func()) { l.setDown(true); over() }, 1},
+		"answer lost": {func(l *lab, w *wire, frame []byte, over func()) {
+			l.mu.Lock()
+			w.stall = make(chan struct{}) // nothing more arrives
+			stall := w.stall
+			l.mu.Unlock()
+			w.Conn.Write(frame)
+			time.AfterFunc(time.Second, func() { l.setDown(true); close(stall); over() })
+		}, 0},
+		"answer late": {func(l *lab, w *wire, frame []byte, over func()) {
+			l.mu.Lock()
+			w.stall = make(chan struct{})
+			stall := w.stall
+			l.mu.Unlock()
+			w.Conn.Write(frame)
+			time.AfterFunc(3*time.Second, func() { close(stall) })
+			over()
+		}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := newLab(t)
+			c := newClient(l)
+			hooked := make(chan struct{})
+			l.setLaunchHook(func(w *wire, frame []byte) { test.hook(l, w, frame, func() { close(hooked) }) })
+			// The page gives up waiting; the launch does not.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			go func() { <-hooked; cancel() }()
+			run, err := c.control.LaunchRemote(ctx, c.request("k1", "hello"))
+			if !errors.Is(err, context.Canceled) || run.State != runs.Reserved {
+				t.Fatalf("launched %+v, %v", run, err)
+			}
+			if held, err := c.control.LaunchRemote(t.Context(), c.request("k2", "hello")); !errors.Is(err, runs.ErrCardBusy) || held.ID != run.ID {
+				t.Fatalf("another launch meanwhile: %+v, %v", held, err)
+			}
+			l.setDown(false)
+			if again := c.launch("k1", "hello"); again.ID != run.ID {
+				t.Fatalf("a retry launched %s", again.ID)
+			}
+			c.wantTranscript(run.ID, "hello", 3)
+			if _, sent := l.counts(); sent != test.sent || len(l.agents()) != 1 {
+				t.Fatalf("%d launches passed on, want %d; agents %v", sent, test.sent, l.agents())
+			}
+		})
+	}
+}
+
+// Two processes on one data root: one follows the runs, and the other takes over
+// when it quits. Neither sends or stores anything twice.
+func TestRemoteRunsWithTwoProcesses(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	first := newClient(l)
+	const n = 60
+	prompt := fmt.Sprintf("hello fixture:count=%d fixture:every=50ms", n)
+	first.launch("warm", "hello fixture:exit=0") // so that it follows
+	first.wait("a free card", func() bool {
+		r, err := first.Runs.Latest(context.Background(), first.card)
+		return err == nil && !r.Live()
+	})
+	second := first.beside()
+
+	var wg sync.WaitGroup
+	got := make([]runs.Run, 6)
+	for i := range got {
+		c := []*client{first, second}[i%2]
+		wg.Go(func() {
+			var err error
+			if got[i], err = c.control.LaunchRemote(t.Context(), c.request("k1", prompt)); err != nil {
+				t.Errorf("launch %d: %v", i, err)
+			}
+		})
+	}
+	wg.Wait()
+	run := got[0]
+	for _, r := range got {
+		if r.ID != run.ID || r.State == runs.Reserved {
+			t.Fatalf("launched %+v and %+v", run, r)
+		}
+	}
+	second.waitLines(run.ID, 5)
+	if err := first.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	second.wantTranscript(run.ID, prompt, n)
+	if _, sent := l.counts(); sent != 2 || len(l.agents()) != 1 {
+		t.Fatalf("%d launches sent, agents %v", sent, l.agents())
+	}
+	if ended, err := second.control.End(t.Context(), run.ID); err != nil || ended.EndReason != runs.Stopped {
+		t.Fatalf("ended %+v, %v", ended, err)
+	}
+}
+
+// What the machine certainly refuses leaves the card free, with the reason on
+// record if a run was reserved.
+func TestRemoteLaunchRefused(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	gone, err := c.Board.AddRemoteTarget(t.Context(), "lab", l.work+"/gone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := c.request("k1", "hello")
+	in.TargetID = gone.ID
+	if run, err := c.control.LaunchRemote(t.Context(), in); !errors.Is(err, launch.ErrRemoteDirectory) || run.ID != "" {
+		t.Fatalf("in a missing directory: %+v, %v", run, err)
+	}
+	l.setDown(true)
+	c.wait("the link to end", func() bool { return !c.connected() })
+	if run, err := c.control.LaunchRemote(t.Context(), c.request("k1", "hello")); !errors.Is(err, launch.ErrRemoteUnavailable) || run.ID != "" {
+		t.Fatalf("with the machine away: %+v, %v", run, err)
+	}
+	if _, err := c.Runs.Latest(t.Context(), c.card); !errors.Is(err, runs.ErrNotFound) {
+		t.Fatalf("something was reserved: %v", err)
+	}
+	l.setDown(false)
+	if _, err := c.ssh.Refresh(t.Context(), c.machine); err != nil {
+		t.Fatal(err)
+	}
+	for key, change := range map[string]func(*launch.RemoteRequest){
+		"runtime": func(r *launch.RemoteRequest) { r.Runtime = "unknown" },
+		"process": func(r *launch.RemoteRequest) { r.Model = "fail" },
+		"input":   func(r *launch.RemoteRequest) { r.Prompt = "<pasted_content" },
+	} {
+		in := c.request(key, "hello")
+		change(&in)
+		run, err := c.control.LaunchRemote(t.Context(), in)
+		if !errors.Is(err, launch.ErrRemoteLaunch) || run.EndReason != runs.SpawnFailed {
+			t.Fatalf("%s: %+v, %v", key, run, err)
+		}
+		if got := c.transcript(run.ID); len(got) != 1 || !strings.HasPrefix(got[0], "Lunar could not start the runtime on work. The machine answered: ") {
+			t.Fatalf("%s: record %q", key, got)
+		}
+	}
+	if left := l.agents(); len(left) != 0 {
+		t.Fatalf("agents %v", left)
+	}
+}
+
+// What the user allows is asked for before a run is reserved and again before its
+// launch is sent, whichever process changed it.
+func TestRemoteLaunchNeedsConsent(t *testing.T) {
+	t.Parallel()
+	refused := func(t *testing.T, c *client, want error) {
+		t.Helper()
+		dials, sent := c.l.counts()
+		if run, err := c.control.LaunchRemote(t.Context(), c.request("refused", "hello")); !errors.Is(err, want) || run.ID != "" {
+			t.Fatalf("launched %+v, %v, want %v", run, err, want)
+		}
+		if d, s := c.l.counts(); d != dials || s != sent {
+			t.Fatal("the machine was contacted")
+		}
+	}
+	t.Run("at the reservation", func(t *testing.T) {
+		t.Parallel()
+		l := newLab(t)
+		c := newClient(l)
+		if _, err := c.ssh.RevokeTrust(t.Context(), c.machine); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, c, ErrBoardTrust)
+		if err := c.ssh.consent.Revoke(string(c.machine)); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, c, ErrRelayConsent)
+
+		c.agree(true)
+		l.setDown(true)
+		c.wait("the link to end", func() bool { return !c.connected() })
+		l.setDown(false)
+		l.ssh.write("host", "two.example")
+		if _, err := c.ssh.Refresh(t.Context(), c.machine); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, c, ErrIdentityChanged)
+		if _, err := c.Runs.Latest(t.Context(), c.card); !errors.Is(err, runs.ErrNotFound) {
+			t.Fatalf("something was reserved: %v", err)
+		}
+	})
+	t.Run("on connecting", func(t *testing.T) {
+		t.Parallel()
+		l := newLab(t)
+		c := newClient(l)
+		if err := c.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		c.open()
+		l.ssh.write("host", "two.example")
+		refused(t, c, ErrIdentityChanged)
+	})
+	t.Run("before sending", func(t *testing.T) {
+		t.Parallel()
+		l := newLab(t)
+		c := newClient(l)
+		lost := make(chan struct{})
+		l.setLaunchHook(func(*wire, []byte) { l.setDown(true); close(lost) })
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() { <-lost; cancel() }()
+		run, err := c.control.LaunchRemote(ctx, c.request("k1", "hello"))
+		if !errors.Is(err, context.Canceled) || run.State != runs.Reserved {
+			t.Fatalf("launched %+v, %v", run, err)
+		}
+		// Another process of the same data root takes the trust back.
+		other := c.beside()
+		if _, err := other.ssh.RevokeTrust(t.Context(), c.machine); err != nil {
+			t.Fatal(err)
+		}
+		l.setDown(false)
+		c.ended(run.ID, runs.SpawnFailed)
+		if got := c.transcript(run.ID); len(got) != 1 || !strings.Contains(got[0], "It was not sent: "+ErrBoardTrust.Error()) {
+			t.Fatalf("record %q", got)
+		}
+		if _, sent := l.counts(); sent != 0 || len(l.agents()) != 0 {
+			t.Fatalf("%d launches passed on, agents %v", sent, l.agents())
+		}
+		c.agree(true)
+		p := newSSHPage(t, c.Handler, "", c.application)
+		var v sshSetupView
+		p.do("POST", "/api/ssh/machines/"+string(c.machine)+"/authorize", "", http.StatusCreated, &v)
+		p.confirm(p.until(v.ID, setupConfirm), `"board":true`)
+		c.launch("k2", "hello") // the card was free
+	})
+}
+
+// Trust is for launches: a run that goes on is followed and can be ended without.
+func TestRemoteRunWithoutTrustGoesOn(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	run := c.launch("k1", "hello")
+	if _, err := c.ssh.RevokeTrust(t.Context(), c.machine); err != nil {
+		t.Fatal(err)
+	}
+	c.wantTranscript(run.ID, "hello", 3)
+	if m, err := c.ssh.Machines(t.Context()); err != nil || len(m) != 1 || !m[0].Connected {
+		t.Fatalf("machines %+v, %v", m, err)
+	}
+	if ended, err := c.control.End(t.Context(), run.ID); err != nil || ended.EndReason != runs.Stopped {
+		t.Fatalf("ended %+v, %v", ended, err)
+	}
+}
+
+// A card held by a local run is refused without asking the machine.
+func TestRemoteLaunchOnACardHeldLocally(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := c.Runs.Start(t.Context(), runs.Spec{CardID: c.card, Runtime: "claude", Cwd: dir}, "local",
+		func(runs.Run) (runs.Command, error) { return runs.Command{Argv: []string{"/bin/sleep", "60"}}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.setDown(true)
+	c.wait("the link to end", func() bool { return !c.connected() })
+	dials, _ := l.counts()
+	if run, err := c.control.LaunchRemote(t.Context(), c.request("k1", "hello")); !errors.Is(err, runs.ErrCardBusy) || run.ID != held.ID {
+		t.Fatalf("launched %+v, %v", run, err)
+	}
+	if now, _ := l.counts(); now != dials {
+		t.Fatal("the machine was contacted")
+	}
+	if _, err := c.Runs.End(t.Context(), held.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A pause lets nothing write the stores, and a saved machine alone is not
+// contacted.
+func TestRemoteRunsPause(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	if err := c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := l.counts()
+	c.open()
+	time.Sleep(time.Second)
+	if dials, _ := l.counts(); dials != before {
+		t.Fatalf("%d connections without a remote run", dials-before)
+	}
+	if _, err := os.Stat(filepath.Join(c.root, "runs", "remote.lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a data root without remote runs has a lock for them: %v", err)
+	}
+	prompt := "hello fixture:count=60 fixture:every=50ms"
+	run := c.launch("k1", prompt)
+	c.waitLines(run.ID, 5)
+	resume, err := c.Pause(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := len(c.transcript(run.ID))
+	time.Sleep(time.Second)
+	if now := len(c.transcript(run.ID)); now != stored || stored >= 60 {
+		t.Fatalf("%d events, then %d, during a pause", stored, now)
+	}
+	resume()
+	c.wantTranscript(run.ID, prompt, 60)
+	if now := c.run(run.ID); !now.Live() || now.Disconnected {
+		t.Fatalf("after the pause: %+v", now)
+	}
+}
+
+// An application given other runtimes than the installed ones summarizes with none
+// of those either: they are signed in to somebody's account.
+func TestSummariesKeepToTheGivenRuntimes(t *testing.T) {
+	bin, log := t.TempDir(), filepath.Join(t.TempDir(), "log")
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\necho called >>'"+log+"'\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	t.Setenv("HOME", t.TempDir())
+	app := testApplication(t, t.TempDir(), testOptions(t))
+	run, err := app.Runs.ReserveRemote(t.Context(), runs.Spec{CardID: "c1", Runtime: "claude"},
+		runs.RemoteTarget{Installation: "i1", Machine: "m1", Target: "t1", Label: "lab", Cwd: "/work"}, "k", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, _ := json.Marshal(map[string]string{"id": "m1", "role": "assistant", "text": strings.Repeat("something to summarize ", 50)})
+	if _, _, err := app.Runs.Append(t.Context(), run.ID, "e1", "message", text); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Runs.OrphanRemote(t.Context(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	app.Start(t.Context())
+	time.Sleep(1500 * time.Millisecond) // the summaries tick every second, at once first
+	if data, err := os.ReadFile(log); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the Codex on PATH was run: %s", data)
+	}
+}

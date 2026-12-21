@@ -3,6 +3,7 @@ package connmgr
 import (
 	"context"
 
+	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/remote/deploy"
 )
 
@@ -24,3 +25,6 @@ func (c deployer) Connect(ctx context.Context, t deploy.Target, g deploy.Grant, 
 	}
 	return &DeployLink{Session: s}, nil
 }
+
+// Relay is the connection itself.
+func (l *DeployLink) Relay() *remote.Conn { return l.Session.Conn }

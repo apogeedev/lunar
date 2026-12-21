@@ -1,0 +1,353 @@
+package remotehost
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runsync"
+)
+
+// session follows the live runs of one machine over one connection.
+type session struct {
+	h       *Host
+	machine string
+	cancel  context.CancelFunc
+	conn    *remote.Conn
+
+	// Only the session's loop uses these.
+	subscribed map[string]bool
+	// torn are runs some of whose events cannot be had any more.
+	torn map[string]bool
+
+	mu        sync.Mutex
+	launching map[string]bool
+	seen      map[string]remote.RunStatus // as last recorded
+	reported  map[string]string
+	launches  sync.WaitGroup
+}
+
+// serve starts a session on a connected machine, unless it has one. Tick calls it.
+func (h *Host) serve(machine string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sessions[machine] != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &session{h: h, machine: machine, cancel: cancel, subscribed: map[string]bool{}, torn: map[string]bool{},
+		launching: map[string]bool{}, seen: map[string]remote.RunStatus{}, reported: map[string]string{}}
+	h.sessions[machine] = s
+	h.serving.Go(func() {
+		defer func() {
+			cancel()
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			delete(h.sessions, machine)
+		}()
+		lease, err := h.cfg.Access.Lease(ctx, board.MachineID(machine))
+		if err != nil {
+			return // the manager knows, and connects again
+		}
+		defer lease.Release()
+		link, ok := lease.Link().(Link)
+		if !ok {
+			h.report(fmt.Errorf("a connector gave a %T", lease.Link()))
+			return
+		}
+		s.conn = link.Relay()
+		err = s.run(ctx)
+		if err != nil && ctx.Err() == nil {
+			h.report(fmt.Errorf("connection to machine %s: %w", machine, err))
+		}
+		// A run is subscribed to once per connection, so start afresh.
+		if err != nil || ctx.Err() != nil && len(s.subscribed) > 0 {
+			link.Close()
+		}
+	})
+}
+
+// run goes on until no run is live, or the connection or ctx ends.
+func (s *session) run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	client := runsync.New(s.conn, s.h.cfg.Runs)
+	ended := make(chan error, 1)
+	go func() { ended <- client.Run(ctx) }()
+	running := true
+	defer func() {
+		cancel()
+		if running {
+			<-ended
+		}
+		s.launches.Wait()
+	}()
+	for {
+		more, err := s.pass(ctx, client)
+		if err != nil || !more {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-ended:
+			running = false
+			return err
+		case <-time.After(s.h.cfg.Poll):
+		}
+	}
+}
+
+// pass brings every live run of the machine up to date once. It reports false
+// when there is none. Its error means that the connection is of no more use.
+func (s *session) pass(ctx context.Context, client *runsync.Client) (more bool, err error) {
+	// Before the status: a run seen launched here is then one the relay knew.
+	all, err := s.h.live(ctx)
+	if err != nil {
+		s.note("", err)
+		return true, nil
+	}
+	live := all[s.machine]
+	if len(live) == 0 {
+		return false, nil
+	}
+	reply, err := s.h.call(ctx, s.conn, remote.Call{Op: remote.OpStatus})
+	var refused *remote.Error
+	if errors.As(err, &refused) {
+		s.note("", err)
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	status, err := decode[remote.Status](reply)
+	if err != nil {
+		return false, err
+	}
+	known := map[string]remote.RunStatus{}
+	for _, st := range status.Runs {
+		known[st.Run.Run] = st
+	}
+	synced := true
+	for _, run := range live {
+		st, ok := known[run.ID]
+		if err := s.advance(ctx, client, run, st, ok); err != nil {
+			if s.conn.Err() != nil || errors.Is(err, remote.ErrOutcomeUnknown) && !errors.As(err, &refused) {
+				return false, err
+			}
+			s.note(run.ID, err)
+		}
+		synced = synced && ok && run.Remote.SyncedSeq >= st.LastSeq
+	}
+	if snap, _ := s.h.cfg.Conns.Snapshot(s.h.key(s.machine)); synced && time.Since(snap.LastSync) > 10*time.Second {
+		s.h.cfg.Conns.MarkSynced(s.h.key(s.machine))
+	}
+	return true, nil
+}
+
+// note reports a failure about a run once.
+func (s *session) note(runID string, err error) {
+	s.mu.Lock()
+	again := s.reported[runID] == err.Error()
+	s.reported[runID] = err.Error()
+	s.mu.Unlock()
+	if !again {
+		if runID != "" {
+			err = fmt.Errorf("remote run %s: %w", runID, err)
+		}
+		s.h.report(err)
+	}
+}
+
+// advance takes a live run on from what the relay says of it, if it knows it.
+func (s *session) advance(ctx context.Context, client *runsync.Client, run runs.Run, st remote.RunStatus, known bool) error {
+	if run.State == runs.Reserved && (!known || st.EndReason == string(runs.SpawnFailed)) {
+		// Never launched, being launched, or refused: the operation tells.
+		s.launch(ctx, run)
+		return nil
+	}
+	if !known {
+		// It was there. The relay's record is gone, which does not say that the
+		// agent is.
+		if !run.Disconnected {
+			if _, err := s.h.cfg.Runs.RemoteDisconnected(ctx, run.ID); err != nil {
+				return err
+			}
+		}
+		return errors.New("its relay has no record of it any more")
+	}
+	if st.State == remote.RunEnded {
+		// Its card is released once its transcript is here: after that nothing
+		// would bring the rest.
+		if !s.torn[run.ID] && (!st.Complete || run.Remote.SyncedSeq < st.LastSeq) {
+			st.State, st.EndReason = remote.RunStarting, ""
+		}
+	}
+	if err := s.observe(ctx, run, st); err != nil {
+		return err
+	}
+	if st.State == remote.RunEnded || s.subscribed[run.ID] || s.torn[run.ID] {
+		return nil
+	}
+	return s.subscribe(ctx, client, run, st)
+}
+
+// observe records a status, unless it says nothing new.
+func (s *session) observe(ctx context.Context, run runs.Run, st remote.RunStatus) error {
+	news := st
+	news.LastSeq, news.Complete = 0, false
+	s.mu.Lock()
+	same := s.seen[run.ID] == news
+	s.mu.Unlock()
+	if same && run.State != runs.Reserved && run.Disconnected == st.Disconnected {
+		return nil
+	}
+	if _, err := s.h.cfg.Runs.ObserveRemote(ctx, run.ID, s.conn.Peer().Instance, st); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.seen[run.ID] = news
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *session) subscribe(ctx context.Context, client *runsync.Client, run runs.Run, st remote.RunStatus) error {
+	ctx, cancel := context.WithTimeout(ctx, s.h.cfg.CallTimeout)
+	defer cancel()
+	err := client.Subscribe(ctx, run.ID)
+	var refused *remote.Error
+	if errors.As(err, &refused) {
+		switch refused.Code {
+		case remote.CodeHistoryGone, remote.CodeUnknownCursor, remote.CodeEventTooLarge:
+			// Asking again brings the same answer. The run goes on without.
+			s.torn[run.ID] = true
+			text, _ := json.Marshal(map[string]string{"text": "Part of this session's record on " + run.Remote.Label +
+				" can no longer be brought here. The rest of its transcript is missing."})
+			_, _, noted := s.h.cfg.Runs.Append(ctx, run.ID, "lunar:record-lost", "notice", text)
+			return errors.Join(err, noted)
+		}
+		// As when its record is not there yet: with the next status.
+		return err
+	}
+	s.subscribed[run.ID] = err == nil
+	return err
+}
+
+// launch finds out what became of a reserved run's launch, and sends it if it
+// never arrived. It goes on in the background: other runs do not wait for it.
+func (s *session) launch(ctx context.Context, run runs.Run) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.launching[run.ID] {
+		return
+	}
+	s.launching[run.ID] = true
+	s.launches.Go(func() {
+		err := s.settle(ctx, run)
+		s.mu.Lock()
+		delete(s.launching, run.ID)
+		s.mu.Unlock()
+		if err != nil && ctx.Err() == nil && s.conn.Err() == nil {
+			s.note(run.ID, err)
+		}
+	})
+}
+
+// settle asks for the launch's operation and records its outcome, if it has one.
+// Anything short of a definite answer leaves the run reserved, to be asked about
+// again.
+func (s *session) settle(ctx context.Context, run runs.Run) error {
+	id, err := run.LaunchIdentity()
+	if err != nil {
+		return err
+	}
+	args, err := json.Marshal(remote.OperationArgs{Operation: id.Operation})
+	if err != nil {
+		return err
+	}
+	reply, err := s.h.call(ctx, s.conn, remote.Call{Op: remote.OpOperation, Args: args})
+	var answer *remote.Error
+	if errors.As(err, &answer) && answer.Code == remote.CodeNotFound && answer.Outcome == remote.NotApplied {
+		reply, err = s.send(ctx, id)
+		if err == errNotLive {
+			return nil
+		}
+	}
+	answer = nil
+	var given *notSent
+	switch {
+	case errors.As(err, &given):
+		_, err = s.h.cfg.Runs.FailRemoteLaunch(ctx, run.ID, "It was not sent: "+given.Error()+".")
+		return err
+	case errors.As(err, &answer):
+		definite := answer.Outcome == remote.NotApplied || answer.Outcome == remote.Failed
+		if !definite || answer.Code == remote.CodeBusy || answer.Code == remote.CodeCancelled {
+			return err
+		}
+		why := answer.Message
+		if why == "" {
+			why = answer.Code
+		}
+		_, err = s.h.cfg.Runs.FailRemoteLaunch(ctx, run.ID, "The machine answered: "+why)
+		return err
+	case err != nil:
+		return err
+	case reply.Pending:
+		// Not recorded as started: it can still turn out to have had no effect.
+		return nil
+	}
+	st, err := decode[remote.RunStatus](reply)
+	if err != nil {
+		return err
+	}
+	if st.State == remote.RunEnded {
+		// The end is recorded with the transcript, from the relay's status.
+		st.State, st.EndReason = remote.RunStarting, ""
+	}
+	return s.observe(ctx, run, st)
+}
+
+// errNotLive means a run was given up before its launch was sent.
+var errNotLive = errors.New("the run is not live")
+
+// notSent is why a launch that never arrived will not be sent either.
+type notSent struct{ err error }
+
+func (e *notSent) Error() string { return e.err.Error() }
+func (e *notSent) Unwrap() error { return e.err }
+
+// send sends the launch stored with the reservation, always the same one.
+func (s *session) send(ctx context.Context, id remote.LaunchIdentity) (remote.Reply, error) {
+	run, err := s.h.cfg.Runs.Run(ctx, id.Run)
+	if err != nil {
+		return remote.Reply{}, err
+	}
+	if run.State != runs.Reserved {
+		return remote.Reply{}, errNotLive
+	}
+	in, err := s.h.cfg.Runs.Input(ctx, id.Run, runs.Kickoff)
+	if err != nil {
+		return remote.Reply{}, err
+	}
+	if in == nil {
+		return remote.Reply{}, remote.Errorf(remote.CodeInvalidArgs, remote.NotApplied, "the run has no first message")
+	}
+	// The user may have changed their mind since the reservation, here or in
+	// another process. The launch never arrived, so refusing it now is definite.
+	l, err := s.h.Prepare(ctx, board.TargetID(run.Remote.Target))
+	switch {
+	case errors.Is(err, launch.ErrRemoteNotAllowed) || errors.Is(err, board.ErrTargetNotFound):
+		return remote.Reply{}, &notSent{err}
+	case err != nil:
+		return remote.Reply{}, err
+	case string(l.Machine) != run.Remote.Machine:
+		return remote.Reply{}, fmt.Errorf("remote directory %s is not on machine %s: %w", l.Target, run.Remote.Machine, runs.ErrConflict)
+	}
+	return s.h.call(ctx, s.conn, remote.Call{Op: remote.OpLaunch, Operation: id.Operation, Run: &id.RunRef, Args: json.RawMessage(in.Wire)})
+}

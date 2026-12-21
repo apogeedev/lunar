@@ -101,10 +101,13 @@ type Options struct {
 	// reserved. An error refuses it as runs.ErrInvalid before anything is
 	// reserved, so that a source's model name is never taken for a target's.
 	ValidateTarget func(ctx context.Context, runtime, model, effort string) error
+	// Remote runs the agents of remote runs. Without it none can be launched or
+	// ended here.
+	Remote RemoteHost
 }
 
 // Board is what a Controller reads of Lunar's board: the card and folder that
-// Launch and Continue start from. Nothing else needs it.
+// Launch, LaunchRemote and Continue start from. Nothing else needs it.
 type Board interface {
 	Card(ctx context.Context, id string) (board.CardDetail, error)
 	PrepareLaunch(ctx context.Context, folderID int64) (board.Launch, error)
@@ -1160,6 +1163,15 @@ func stale(err error) error {
 // End saves what the runtime has recorded, ends one run and no other, and
 // settles it. A queued input is not sent on the way.
 func (c *Controller) End(ctx context.Context, runID string) (runs.Run, error) {
+	if c.opts.Remote != nil {
+		// Not under the run's lock: this may wait for the machine.
+		if run, err := c.runs.Run(ctx, runID); err != nil || run.Remote != nil {
+			if err != nil || !run.Live() {
+				return run, err
+			}
+			return c.opts.Remote.End(ctx, run)
+		}
+	}
 	defer c.lock(runID)()
 	return c.end(ctx, runID)
 }

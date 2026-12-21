@@ -1,0 +1,106 @@
+# Remote runs on this computer
+
+How Lunar launches and follows agents on SSH machines from its own side. The
+machine's side is in [SSH_RELAY_SUPERVISOR.md](SSH_RELAY_SUPERVISOR.md) and what
+passes between them in [SSH_RELAY_PROTOCOL.md](SSH_RELAY_PROTOCOL.md). The
+product does not offer remote runs yet: only fixture builds can start one.
+
+## Parts
+
+- `internal/launch`: `Controller.LaunchRemote` and `Controller.End`. Everything
+  remote goes through the interface `launch.RemoteHost`: ask whether launches are
+  allowed, confirm a directory, wait for the word on a launch, end a run. Local
+  adapters and tmux are never given a remote run.
+- `internal/remotehost`: `Host`, which implements it. `Tick` starts what the run
+  store says is needed.
+- `sshAccess` in `cmd/lunar`: the user's consent and the only connections, shared
+  with the setups ([SSH_SETUP_API.md](SSH_SETUP_API.md)). The host reaches machines
+  through `remotehost.Access`, which it implements, and tells its connection
+  manager what the live runs need (`Host.Demand`).
+- `cmd/lunar/application.go` opens one of each for each data root, for the browser
+  CLI and the Mac app alike. `applicationOptions.SSH` replaces how machines are
+  reached.
+
+## A run
+
+1. **Consent.** `sshAccess.PrepareLaunch` has to allow it: the relay and the board
+   trust for this machine, whose identity has not changed. It contacts nothing. A
+   card that a live run holds, local or remote, is refused before that.
+2. **Directory.** The machine confirms it with `path.inspect`, which may connect
+   first. While it does not, nothing is reserved and the launch fails.
+3. **Reservation.** The card is held, and the exact `LaunchArgs` are stored as the
+   kickoff's wire text. They are never built again: a card edited since would make
+   them another request.
+4. **Launch.** The operation ID is asked about first (`operation.status`), and the
+   launch is sent only if it never arrived. Consent is then asked for again. If it
+   was taken back meanwhile, here or in another process, the run ends as
+   `spawn_failed`, as it certainly did not start. An answer with outcome `failed` or
+   `not_applied` ends the run as `spawn_failed`, with the machine's reason in its
+   record; `busy` and `cancelled` are tried again. Anything else, a lost answer or
+   a pending one included, leaves the run reserved and its card held.
+5. **Following.** This needs the relay consent only, not the board trust. Events are stored as they arrive, and `relay.status` is read every
+   second for the state, the delivery of the first message and whether the relay
+   still sees the agent. A lost connection marks the run disconnected and is made
+   again after a minute, or at once after sleep.
+6. **End.** The agent exits, or `run.stop` is sent, whose operation ID is `stop-` and
+   the run's ID, so that repeating it is safe. The run ends here, and frees its card,
+   once the relay's record is complete and stored. If part of the record cannot be
+   had any more, a notice says so and the end does not wait for it.
+
+A run's generation stays 1: a relay binds a run once and keeps that through its own
+restarts. A relay that no longer knows a run it reported leaves it disconnected.
+
+## Several processes
+
+One process per data root follows the runs: the holder of `runs/remote.lock`, which
+is made with the first remote run. The others can launch and end runs too; they
+reserve, and the holder sends. When it quits another takes over from the store.
+
+## Fixture entry point
+
+`go build -tags fixture ./cmd/lunar` reads:
+
+| Variable | Meaning |
+| --- | --- |
+| `LUNAR_FIXTURE_REMOTE` | `exec:<absolute path>` runs that fixture `lunar-relay` here in place of an installed one, while setups still look at the machine with the `ssh` on `PATH`; `ssh` uses SSH for all. Unset, the route below does not exist |
+| `LUNAR_FIXTURE_SSH_CONFIG` | with `ssh`, the absolute path of the only ssh configuration used; required |
+| `LUNAR_RELAY_ASSETS` | with `ssh`, the bundle of relays to install |
+| `LUNAR_FIXTURE_REMOTE_RETRY` | delay before a lost connection is made again, such as `1s` |
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `POST /api/fixture/remote/runs` | `{key, cardId, targetId, runtime, model, effort, prompt, mode}` | the run; 409 `{error, message, run}` if one was reserved or holds the card |
+
+Directories are added, and consent is given, by the ordinary setup routes
+([SSH_SETUP_API.md](SSH_SETUP_API.md)): without it a launch answers 409 with
+`relay_consent_required`, `board_trust_required` or `identity_changed`. A run is read and ended by the ordinary routes, such as `GET /api/runs/{run}/events`
+and `POST /api/runs/{run}/end`. The runtime is `fixture`; the package comment of
+`internal/relayfixture` lists what models and words in a prompt script.
+
+The bundle of fixture relays, for both architectures:
+
+```sh
+go run ./qa/remote/bundle -out <empty directory> -test-root /tmp/<name>
+```
+
+The test root holds the relay's state and sockets on the machine. The installed
+binary goes where the ordinary one does.
+
+**Give a fixture Lunar no installed runtime**, by an empty `HOME` and a `PATH`
+without one. It would summarize the runs that end with the installed Codex, on the
+account signed in there.
+
+## Checks
+
+`node qa/remote/check.mjs` builds what it needs and takes about 40 s: setup and
+consent, refusal without the board trust, launch, refusal of a second one, a connection cut mid-turn, a restart mid-turn, end, and an
+agent that ends while Lunar is away, in two directories, comparing the whole
+transcript each time. It needs Go, tmux and node. Over SSH, against a disposable
+machine:
+
+```sh
+node qa/remote/check.mjs --ssh-config <file> --destination <alias> --dir <absolute path>
+```
+
+The Go tests of the same flow, with a transport that loses and delays answers, are
+`go test -race ./internal/remotehost` and `go test -race -run TestRemote ./cmd/lunar`.

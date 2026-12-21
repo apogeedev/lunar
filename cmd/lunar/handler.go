@@ -305,6 +305,10 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusConflict, "conflict"
 	case errors.Is(err, runs.ErrRemote):
 		status, code = http.StatusConflict, "remote_run"
+	case errors.Is(err, launch.ErrRemoteUnavailable):
+		status, code = http.StatusServiceUnavailable, "remote_unreachable"
+	case errors.Is(err, launch.ErrRemoteDirectory):
+		status, code = http.StatusUnprocessableEntity, "remote_directory_unavailable"
 	case errors.Is(err, launch.ErrUnsupportedInput):
 		status, code = http.StatusBadRequest, launch.UnsupportedCode(err)
 	case errors.Is(err, launch.ErrQueued):

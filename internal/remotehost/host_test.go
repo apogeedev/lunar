@@ -1,0 +1,348 @@
+package remotehost
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/remote/connmgr"
+	"github.com/apogeedev/lunar/internal/remote/deploy"
+	"github.com/apogeedev/lunar/internal/runs"
+)
+
+// scripted is a relay that answers as a test tells it. The whole flow against the
+// real one is tested in cmd/lunar.
+type scripted struct {
+	mu     sync.Mutex
+	answer func(call remote.Call) (any, error)
+	calls  []string
+	conn   *remote.Conn // the relay's end
+}
+
+func (r *scripted) connect(ctx context.Context, t deploy.Target, _ deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
+	here, there := net.Pipe()
+	go func() {
+		conn, err := remote.Accept(context.Background(), there, remote.Config{Identity: t.Identity, Instance: "relay1",
+			Handler: remote.HandlerFunc(func(_ context.Context, call remote.Call) (remote.Reply, error) {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				r.calls = append(r.calls, call.Op)
+				v, err := r.answer(call)
+				if v == nil || err != nil {
+					return remote.Reply{Pending: v == nil}, err
+				}
+				raw, _ := json.Marshal(v)
+				return remote.Reply{Result: raw}, nil
+			})})
+		if err == nil {
+			r.mu.Lock()
+			r.conn = conn
+			r.mu.Unlock()
+		}
+	}()
+	conn, err := remote.Dial(ctx, here, remote.Config{Identity: t.Identity})
+	if err != nil {
+		return nil, err
+	}
+	return testLink{conn}, nil
+}
+
+func (r *scripted) count(op string) (n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.calls {
+		if c == op {
+			n++
+		}
+	}
+	return n
+}
+
+type testLink struct{ *remote.Conn }
+
+func (l testLink) Relay() *remote.Conn { return l.Conn }
+
+type oneMachine struct{}
+
+func (oneMachine) RemoteTarget(context.Context, board.TargetID) (board.RemoteTarget, board.RemoteMachine, error) {
+	return board.RemoteTarget{ID: "t1", Machine: "m1", Path: "/work"}, board.RemoteMachine{ID: "m1", Destination: "lab"}, nil
+}
+
+// open is an Access that allows all but what a test refuses.
+type open struct {
+	conns  *connmgr.Manager
+	refuse func() error
+}
+
+func (a *open) PrepareLaunch(context.Context, board.TargetID) (board.RemoteLaunch, error) {
+	if a.refuse != nil {
+		if err := a.refuse(); err != nil {
+			return board.RemoteLaunch{}, err
+		}
+	}
+	return board.RemoteLaunch{Installation: "i1", Machine: "m1", Destination: "lab", Target: "t1", Dir: "/work"}, nil
+}
+
+func (a *open) Follow(id board.MachineID, destination string) error {
+	a.conns.Register(deploy.Target{Identity: remote.Identity{Installation: "i1", Machine: string(id)}, Destination: destination}, deploy.Grant{})
+	return nil
+}
+
+func (a *open) Lease(ctx context.Context, id board.MachineID) (*connmgr.Lease, error) {
+	return a.conns.Acquire(ctx, connmgr.Key{Installation: "i1", Machine: string(id)})
+}
+
+type fixture struct {
+	access *open
+	t      *testing.T
+	m      *runs.Manager
+	h      *Host
+	r      *scripted
+	run    runs.Run
+	errs   []string
+}
+
+func start(t *testing.T, answer func(f *fixture, call remote.Call) (any, error)) *fixture {
+	t.Helper()
+	root := t.TempDir()
+	m, err := runs.Open(t.Context(), root, runs.Options{SocketDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	f := &fixture{t: t, m: m, r: &scripted{}}
+	f.r.answer = func(call remote.Call) (any, error) { return answer(f, call) }
+	f.run, err = m.ReserveRemote(t.Context(), runs.Spec{CardID: "c1", Runtime: "fake", Mode: "auto"},
+		runs.RemoteTarget{Installation: "i1", Machine: "m1", Target: "t1", Label: "lab", Cwd: "/work"}, "k1",
+		&runs.Kickstart{Input: runs.Input{Text: "hello", Wire: `{"prompt":"hello"}`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conns := connmgr.New(connmgr.Config{RetryInterval: 50 * time.Millisecond,
+		Connectors: func(string) connmgr.Connector { return connmgr.ConnectorFunc(f.r.connect) },
+		Inventory:  connmgr.InventoryFunc(func(k connmgr.Key) connmgr.Demand { return f.h.Demand(k) })})
+	t.Cleanup(conns.Close)
+	f.access = &open{conns: conns}
+	f.h = New(Config{Runs: m, Board: oneMachine{}, Installation: "i1", Lock: filepath.Join(root, "runs", "remote.lock"),
+		Access: f.access, Conns: conns, Poll: 10 * time.Millisecond, ConfirmWithin: 100 * time.Millisecond, CallTimeout: 2 * time.Second})
+	t.Cleanup(f.h.Close)
+	return f
+}
+
+// until ticks until ok.
+func (f *fixture) until(what string, ok func(run runs.Run) bool) runs.Run {
+	f.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if err := f.h.Tick(context.Background()); err != nil {
+			f.errs = append(f.errs, err.Error())
+		}
+		run, err := f.m.Run(context.Background(), f.run.ID)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if ok(run) {
+			return run
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("timed out waiting for %s: %+v, errors %q", what, run, f.errs)
+		}
+	}
+}
+
+func (f *fixture) status(state string) remote.RunStatus {
+	return remote.RunStatus{Run: f.run.Remote.Ref(f.run.ID), Operation: f.run.Remote.Operation, State: state}
+}
+
+var neverArrived = remote.Errorf(remote.CodeNotFound, remote.NotApplied, "that operation never arrived")
+
+// Only a definite answer ends a reserved run. Until there is one its operation is
+// asked about, and its launch sent again only if it never arrived or was put off.
+func TestLaunchOutcomes(t *testing.T) {
+	for name, test := range map[string]struct {
+		operation, launch error // nil is pending
+		ended             bool
+		resent            bool
+	}{
+		"refused":             {neverArrived, remote.Errorf(remote.CodeInvalidDirectory, remote.NotApplied, "/work is absent"), true, false},
+		"failed":              {neverArrived, remote.Errorf(remote.CodeLaunchFailed, remote.Failed, "no process"), true, false},
+		"failed earlier":      {remote.Errorf(remote.CodeLaunchFailed, remote.Failed, "no process"), nil, true, false},
+		"pending":             {nil, nil, false, false},
+		"unknown":             {remote.Errorf(remote.CodeStorage, remote.Unknown, "cannot read"), nil, false, false},
+		"operation ID reused": {neverArrived, remote.Errorf(remote.CodeOperationReused, remote.Unknown, "reused"), false, true},
+		"busy":                {neverArrived, remote.Errorf(remote.CodeBusy, remote.NotApplied, "handing over"), false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := start(t, func(f *fixture, call remote.Call) (any, error) {
+				switch call.Op {
+				case remote.OpStatus:
+					return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{}}, nil
+				case remote.OpOperation:
+					return nil, test.operation
+				case remote.OpLaunch:
+					if string(call.Args) != `{"prompt":"hello"}` || call.Operation != f.run.Remote.Operation || *call.Run != f.run.Remote.Ref(f.run.ID) {
+						t.Errorf("launch %+v with %s", call, call.Args)
+					}
+					return nil, test.launch
+				}
+				return nil, errors.New("unexpected " + call.Op)
+			})
+			if test.ended {
+				run := f.until("the end", func(run runs.Run) bool { return !run.Live() })
+				events, err := f.m.Events(t.Context(), run.ID, runs.Page{})
+				if err != nil || run.EndReason != runs.SpawnFailed || len(events) != 1 || !strings.Contains(string(events[0].Payload), "The machine answered: ") {
+					t.Fatalf("%+v, %v, record %+v", run, err, events)
+				}
+				return
+			}
+			run := f.until("several questions", func(runs.Run) bool { return f.r.count(remote.OpOperation) >= 3 })
+			if run.State != runs.Reserved {
+				t.Fatalf("run %+v", run)
+			}
+			if sent := f.r.count(remote.OpLaunch); test.resent != (sent > 1) || !test.resent && sent != 0 {
+				t.Fatalf("launch sent %d times", sent)
+			}
+		})
+	}
+}
+
+// The user's consent is asked for at each sending. Only a refusal ends the run: a
+// consent that cannot be read says nothing.
+func TestLaunchAsksBeforeSending(t *testing.T) {
+	f := start(t, func(f *fixture, call remote.Call) (any, error) {
+		switch call.Op {
+		case remote.OpStatus:
+			return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{}}, nil
+		case remote.OpOperation:
+			return nil, neverArrived
+		}
+		return nil, errors.New("unexpected " + call.Op)
+	})
+	var asked atomic.Int32
+	f.access.refuse = func() error {
+		if asked.Add(1) <= 3 {
+			return errors.New("cannot read the consent")
+		}
+		return fmt.Errorf("no trust: %w", launch.ErrRemoteNotAllowed)
+	}
+	if run := f.until("a few questions", func(runs.Run) bool { return asked.Load() >= 2 }); run.State != runs.Reserved {
+		t.Fatalf("run %+v", run)
+	}
+	run := f.until("the end", func(run runs.Run) bool { return !run.Live() })
+	if run.EndReason != runs.SpawnFailed || f.r.count(remote.OpLaunch) != 0 {
+		t.Fatalf("%+v after %d launches", run, f.r.count(remote.OpLaunch))
+	}
+}
+
+// A run the relay has lost its record of is out of sight, not ended.
+func TestRelayWithoutARecordOfTheRun(t *testing.T) {
+	f := start(t, func(*fixture, remote.Call) (any, error) {
+		return remote.Status{Instance: "relay2", Runs: []remote.RunStatus{}}, nil
+	})
+	if _, err := f.m.ObserveRemote(t.Context(), f.run.ID, "relay1", f.status(remote.RunReady)); err != nil {
+		t.Fatal(err)
+	}
+	if run := f.until("a disconnected run", func(run runs.Run) bool { return run.Disconnected }); !run.Live() {
+		t.Fatalf("run %+v", run)
+	}
+	f.until("a report", func(runs.Run) bool { return len(f.errs) > 0 })
+	f.until("more questions", func(runs.Run) bool { return f.r.count(remote.OpStatus) > 20 })
+	if len(f.errs) != 1 || f.r.count(remote.OpLaunch) != 0 {
+		t.Fatalf("errors %q, %d launches", f.errs, f.r.count(remote.OpLaunch))
+	}
+}
+
+// An ended run keeps its card until its last events are stored, which is when the
+// relay says that there are no more, unless they cannot be had.
+func TestEndWaitsForTheTranscript(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		var last, complete = uint64(2), false
+		f := start(t, func(f *fixture, call remote.Call) (any, error) {
+			switch call.Op {
+			case remote.OpStatus:
+				st := f.status(remote.RunEnded)
+				st.EndReason, st.Kickoff, st.LastSeq, st.Complete = "exited", "delivered", last, complete
+				return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{st}}, nil
+			case remote.OpSubscribe:
+				if gone {
+					return nil, remote.Errorf(remote.CodeHistoryGone, remote.NotApplied, "gone")
+				}
+				return struct{}{}, nil
+			}
+			return nil, errors.New("unexpected " + call.Op)
+		})
+		if gone {
+			run := f.until("the end", func(run runs.Run) bool { return !run.Live() })
+			events, err := f.m.Events(t.Context(), run.ID, runs.Page{})
+			if err != nil || run.EndReason != runs.Exited || len(events) != 1 || !strings.Contains(string(events[0].Payload), "missing") {
+				t.Fatalf("%+v, %v, record %+v", run, err, events)
+			}
+			continue
+		}
+		send := func(seq uint64) {
+			t.Helper()
+			f.r.mu.Lock()
+			conn := f.r.conn
+			f.r.mu.Unlock()
+			if err := conn.SendEvents(t.Context(), remote.Batch{Run: f.run.Remote.Ref(f.run.ID), Cursor: "c" + string(rune('0'+seq)),
+				Events: []remote.Event{{Seq: seq, SourceKey: "e" + string(rune('0'+seq)), Kind: "notice", Payload: json.RawMessage(`{"text":"x"}`)}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		live := func(what string) {
+			t.Helper()
+			before := f.r.count(remote.OpStatus)
+			if run := f.until(what, func(runs.Run) bool { return f.r.count(remote.OpStatus) > before+3 }); run.State != runs.Starting {
+				t.Fatalf("%s: %+v", what, run)
+			}
+		}
+		f.until("a subscription", func(runs.Run) bool { return f.r.count(remote.OpSubscribe) == 1 })
+		send(1)
+		live("an event missing")
+		send(2)
+		live("a record that is not complete")
+		f.r.mu.Lock()
+		complete = true
+		f.r.mu.Unlock()
+		run := f.until("the end", func(run runs.Run) bool { return !run.Live() })
+		if in, err := f.m.Input(t.Context(), run.ID, runs.Kickoff); err != nil || run.Remote.SyncedSeq != 2 || in.State != runs.Delivered {
+			t.Fatalf("%+v, kickoff %+v, %v", run, in, err)
+		}
+	}
+}
+
+// Runs that belong to another installation are none of this host's business.
+func TestAnotherInstallationIsLeftAlone(t *testing.T) {
+	f := start(t, func(*fixture, remote.Call) (any, error) { return nil, errors.New("called") })
+	f.h.cfg.Installation = "i2"
+	for range 20 {
+		if err := f.h.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if m := f.access.conns.Snapshots("i1"); len(m) != 0 || !slices.Equal(f.r.calls, nil) {
+		t.Fatalf("machines %+v, calls %q", m, f.r.calls)
+	}
+}
+
+// Whoever stops waiting for a launch still learns which run holds the card.
+func TestConfirmNamesTheRunAfterTheDeadline(t *testing.T) {
+	f := start(t, func(*fixture, remote.Call) (any, error) { return nil, errors.New("called") })
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if run, err := f.h.Confirm(ctx, f.run.ID); !errors.Is(err, context.Canceled) || run.ID != f.run.ID {
+		t.Fatalf("%+v, %v", run, err)
+	}
+}

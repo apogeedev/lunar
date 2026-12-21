@@ -2024,3 +2024,30 @@ func TestQueuedBackgroundAttemptWithWithdrawnDemandDoesNotDial(t *testing.T) {
 		t.Fatalf("explicit refresh dials = %d, want 1", n)
 	}
 }
+
+// A machine agreed to anew at another identity is another machine: the link to
+// the earlier one is not used for it. Repeating a registration changes nothing.
+func TestRegisterKeepsALinkOnlyForTheSameRemote(t *testing.T) {
+	l := newLab(t, nil)
+	target := deploy.Target{Identity: remote.Identity{Installation: "i1", Machine: "m"}, Destination: "m.example"}
+	grant := deploy.Grant{Installation: "i1", Machine: "m", Destination: "m.example", GrantedAt: l.clock.Now()}
+	k := l.m.Register(target, grant)
+	if _, err := l.m.Refresh(context.Background(), k); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := l.m.Snapshot(k)
+	l.m.Register(target, grant)
+	if now, _ := l.m.Snapshot(k); now.Revision != before.Revision || !now.Connected {
+		t.Fatalf("repeated: %+v, before %+v", now, before)
+	}
+	grant.GrantedAt = l.clock.Now().Add(time.Hour)
+	l.m.Register(target, grant)
+	if now, _ := l.m.Snapshot(k); !now.Connected {
+		t.Fatalf("agreed to again: %+v", now)
+	}
+	grant.Remote.UID = "1001"
+	l.m.Register(target, grant)
+	if now, _ := l.m.Snapshot(k); now.Connected || now.State != NeverChecked || !l.links[0].closed.Load() {
+		t.Fatalf("another account: %+v", now)
+	}
+}
