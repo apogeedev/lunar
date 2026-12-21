@@ -252,8 +252,8 @@ min_macos=$(plist "$app" LSMinimumSystemVersion)
 go_version=$(go env GOVERSION)
 sdk=$(vtool -show-build "$app/Contents/MacOS/Lunar" | awk '$1 == "sdk" { print $2 }')
 code_hash=$(codesign --display --verbose=4 "$app" 2>&1 | sed -n 's/^CDHash=//p')
-relays=$(for arch in amd64 arm64; do
-  printf '%s  linux/%s\n' "$(gzip -dc "$app/Contents/Resources/relay/lunar-relay-linux-$arch.gz" | shasum -a 256 | cut -d' ' -f1)" "$arch"
+relays=$(for target in amd64 arm64; do
+  printf '%s  linux/%s\n' "$(gzip -dc "$app/Contents/Resources/relay/lunar-relay-linux-$target.gz" | shasum -a 256 | cut -d' ' -f1)" "$target"
 done)
 summary="archive:    $name.zip
 sha256:     $checksum
