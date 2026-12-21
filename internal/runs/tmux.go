@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -104,7 +105,8 @@ func parsePane(line string) (paneRow, error) {
 // the tmux server, which outlives Lunar and keeps the environment it was started
 // with. They are where tools are found and where the runtimes keep their
 // sessions and sign-ins: Lunar reads those places by its own environment, so a
-// worker must use the same. One that Lunar does not have is unset.
+// worker must use the same. One that Lunar does not have is unset. They add to
+// tmux's own update-environment, which has SSH_AUTH_SOCK and the like.
 var refreshed = []string{"PATH", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"}
 
 // spawn starts argv in a new detached session marked as runID's, in one tmux
@@ -234,15 +236,22 @@ func OwnEnv() []string {
 // PaneEnv is the environment that a session started now on the tmux server at
 // socket would have, but for what tmux and the runtime's Command add. A server
 // keeps the environment it was started with, which need not be this process's:
-// spawn brings only the refreshed variables up to date. Without a server it is
-// this process's own, as the server would be started from it. Any other failure
-// to read the server's is ErrUncertain.
+// new-session brings up to date only what the server's update-environment names,
+// to which spawn adds the refreshed variables. Without a server it is this
+// process's own, as the server would be started from it. Any other failure to
+// read the server's is ErrUncertain.
 func PaneEnv(ctx context.Context, socket string) ([]string, error) {
 	bin, err := exec.LookPath("tmux")
 	if err != nil {
 		return nil, errors.Join(ErrNoTmux, err)
 	}
-	stdout, stderr, err := tmux{bin}.command(ctx, socket, "show-environment", "-g", "-s")
+	t := tmux{bin}
+	// tmux's own entries differ between versions.
+	updated, stderr, err := t.command(ctx, socket, "show-options", "-g", "-v", "update-environment")
+	var stdout string
+	if err == nil {
+		stdout, stderr, err = t.command(ctx, socket, "show-environment", "-g", "-s")
+	}
 	if err != nil {
 		if noServer(stderr) {
 			return OwnEnv(), nil
@@ -254,13 +263,42 @@ func PaneEnv(ctx context.Context, socket string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return updateEnv(env, OwnEnv(), append(strings.Fields(updated), refreshed...))
+}
+
+// updateEnv brings env up to date with client as new-session does. Each entry of
+// update-environment is an fnmatch(3) pattern: the client's variables that match
+// it are taken, and if there are none, the one with the entry itself as its name
+// is removed. So a wildcard never removes what only the server has.
+func updateEnv(env, client, entries []string) ([]string, error) {
+	// With no flags, fnmatch lets a wildcard match a slash; path.Match does not.
+	slash := strings.NewReplacer("/", "\x01")
+	take := map[string]bool{}
+	remove := map[string]bool{}
+	for _, entry := range entries {
+		pattern := strings.ReplaceAll(slash.Replace(entry), "[!", "[^")
+		found := false
+		for _, v := range client {
+			name, _, _ := strings.Cut(v, "=")
+			ok, err := path.Match(pattern, slash.Replace(name))
+			if err != nil {
+				return nil, fmt.Errorf("unrecognized tmux update-environment: %w", ErrUncertain)
+			}
+			if ok {
+				take[name], found = true, true
+			}
+		}
+		if !found {
+			remove[entry] = true
+		}
+	}
 	env = slices.DeleteFunc(env, func(v string) bool {
 		name, _, _ := strings.Cut(v, "=")
-		return slices.Contains(refreshed, name)
+		return take[name] || remove[name]
 	})
-	for _, name := range refreshed {
-		if v, ok := os.LookupEnv(name); ok {
-			env = append(env, name+"="+v)
+	for _, v := range client {
+		if name, _, _ := strings.Cut(v, "="); take[name] {
+			env = append(env, v)
 		}
 	}
 	return env, nil

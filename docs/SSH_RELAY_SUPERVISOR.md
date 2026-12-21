@@ -398,7 +398,10 @@ readiness check, so an installation needs no restart of the relay.
 `runtime.readiness` runs the CLIs in the environment that a new pane would have
 (`runs.PaneEnv`). A tmux server keeps the environment it was started with, so
 with one running that is the server's, with PATH, HOME, `CLAUDE_CONFIG_DIR`,
-`CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` from the relay's own. An API
+`CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` from the relay's own. So are
+the variables in tmux's own `update-environment`, such as `SSH_AUTH_SOCK` and
+`KRB5CCNAME`; the list is read from the server, as it depends on the version. One
+of these that the relay does not have is unset. An API
 key that the SSH session has gained since then is in neither. If the server does
 not tell its environment, the runtimes are not asked and are `unknown`. A runtime without
 an adapter in this relay is reported as `unsupported` once all else is right.

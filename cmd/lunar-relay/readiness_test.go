@@ -118,7 +118,7 @@ func TestReadinessKeepsEveryRow(t *testing.T) {
 	bin := filepath.Join(m.home, "sys")
 	for name, text := range map[string]string{
 		"models": strings.Join(models, ","),
-		"tmux": "#!/bin/sh\nif [ -e '" + bin + "/broken' ]; then case \"$*\" in *show-environment*) echo lost server >&2; exit 1;; esac; fi\n" +
+		"tmux": "#!/bin/sh\nif [ -e '" + bin + "/broken' ]; then case \"$*\" in *show-options*|*show-environment*) echo lost server >&2; exit 1;; esac; fi\n" +
 			"exec '" + tmux + "' \"$@\"\n",
 		"claude": "#!/bin/sh\ncase \"$1\" in --version) echo 2.1.400;; auth) echo '{\"loggedIn\":true}';;\n" +
 			"-p) read line; printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"models\",\"response\":{\"models\":[%s]}}}\\n' \"$(cat '" + bin + "/models')\";; esac\n",

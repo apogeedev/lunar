@@ -49,13 +49,20 @@ func TestPaneEnv(t *testing.T) {
 	}
 	t.Setenv("CODEX_HOME", "/old/codex")
 	t.Setenv("CLAUDE_CONFIG_DIR", "/old/claude")
+	// These are in tmux's own update-environment.
+	t.Setenv("SSH_AUTH_SOCK", "/old.sock")
+	t.Setenv("KRB5CCNAME", "FILE:/old")
+	t.Setenv("DISPLAY", "") // restored after the test
+	os.Unsetenv("DISPLAY")
+	// Everything but what tmux and the pane's shell set themselves.
 	of := func(env []string) string {
 		var out []string
 		for _, v := range env {
-			for _, name := range []string{"LUNAR_T_", "CODEX_HOME=", "CLAUDE_CONFIG_DIR=", "PATH=", "HOME="} {
-				if strings.HasPrefix(v, name) {
-					out = append(out, v)
-				}
+			name, _, _ := strings.Cut(v, "=")
+			switch name {
+			case "", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "TMUX", "TMUX_PANE", "SHELL", "PWD", "OLDPWD", "SHLVL", "_":
+			default:
+				out = append(out, v)
 			}
 		}
 		slices.Sort(out)
@@ -89,15 +96,37 @@ func TestPaneEnv(t *testing.T) {
 	t.Setenv("CODEX_HOME", "/new/codex")
 	t.Setenv("PATH", os.Getenv("PATH")+":/new/bin")
 	os.Unsetenv("CLAUDE_CONFIG_DIR")
+	t.Setenv("SSH_AUTH_SOCK", "/new.sock")
+	os.Unsetenv("KRB5CCNAME")
+	t.Setenv("DISPLAY", ":7")
 	if env, err = PaneEnv(ctx, socket); err != nil {
 		t.Fatal(err)
 	}
 	got := of(env)
-	if !strings.Contains(got, "LUNAR_T_KEY=old") || !strings.Contains(got, "CODEX_HOME=/new/codex") || strings.Contains(got, "CLAUDE_CONFIG_DIR") {
-		t.Errorf("expected %s", got)
+	for _, want := range []string{"LUNAR_T_KEY=old", "CODEX_HOME=/new/codex", "SSH_AUTH_SOCK=/new.sock", "DISPLAY=:7"} {
+		if !strings.Contains(got, `"`+want+`"`) {
+			t.Errorf("no %s in %s", want, got)
+		}
+	}
+	for _, gone := range []string{"CLAUDE_CONFIG_DIR=", "KRB5CCNAME="} {
+		if strings.Contains(got, `"`+gone) {
+			t.Errorf("%s in %s", gone, got)
+		}
 	}
 	if real := pane("two"); real != got {
 		t.Errorf("the second pane has\n%s, expected\n%s", real, got)
+	}
+}
+
+func TestUpdateEnv(t *testing.T) {
+	server := []string{"KEEP=old", "SET=old", "UNSET=old", "LC_A=old", "LC_B=old", "Q_A=old", "Q_B=old"}
+	client := []string{"KEEP=new", "SET=a=b", "ADDED=", "LC_A=new", "Z_A/B=new", "Q_A=new", "Q_B=new"}
+	got, err := updateEnv(server, client, []string{"SET", "UNSET", "ADDED", "ABSENT", "LC_*", "X_*", "Z_*", "Q_[!A]"})
+	if want := []string{"KEEP=old", "LC_B=old", "Q_A=old", "SET=a=b", "ADDED=", "LC_A=new", "Z_A/B=new", "Q_B=new"}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("%q, %v, want %q", got, err, want)
+	}
+	if env, err := updateEnv(nil, client, []string{"[a"}); !errors.Is(err, ErrUncertain) {
+		t.Errorf("%q, %v", env, err)
 	}
 }
 
@@ -118,14 +147,17 @@ func TestParseEnv(t *testing.T) {
 	}
 }
 
-// TestPaneEnvUnreadable has a tmux that cannot say what its server has.
+// TestPaneEnvUnreadable has a tmux that cannot say one of the things that a
+// session's environment depends on.
 func TestPaneEnvUnreadable(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte("#!/bin/sh\necho lost server >&2\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	t.Setenv("PATH", dir)
-	if env, err := PaneEnv(t.Context(), filepath.Join(dir, "s")); !errors.Is(err, ErrUncertain) || env != nil {
-		t.Errorf("%d variables, %v", len(env), err)
+	for _, broken := range []string{"show-options", "show-environment"} {
+		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte("#!/bin/sh\ncase \"$*\" in *"+broken+"*) echo lost server >&2; exit 1;; esac\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if env, err := PaneEnv(t.Context(), filepath.Join(dir, "s")); !errors.Is(err, ErrUncertain) || env != nil {
+			t.Errorf("%s: %d variables, %v", broken, len(env), err)
+		}
 	}
 }
