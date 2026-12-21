@@ -446,8 +446,9 @@ still work. All others fail as above, with nothing done, and none is put off.
 - **Refused notes.** A note that will never be added is not dropped silently: the agent's
   next command says so on stderr, once, and Lunar puts it with the note's text in the
   transcript.
-- **Ended runs.** Notes that wait when a run ends are still sent. Lunar takes them if it does
-  not know of the end yet, and refuses them if it does.
+- **Ended runs.** Notes that wait when a run ends are still sent. `relay.status` counts them
+  (`pendingNotes`), and Lunar puts off recording the end for up to a minute while there
+  are any. Once it has recorded the end it refuses them.
 
 Both are in the relay's `journal.db`, by run, and so belong to one profile on one machine.
 The run's token is in neither.

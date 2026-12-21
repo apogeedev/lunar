@@ -95,6 +95,7 @@ type open struct {
 	conns  *connmgr.Manager
 	refuse func() error
 	leads  atomic.Value // the deploy.Remote agreed to now, if not firstLab
+	trust  atomic.Value // the trust in it, if not trust1
 }
 
 // Two machines that the destination can lead to.
@@ -116,7 +117,11 @@ func (a *open) PrepareLaunch(context.Context, board.TargetID) (board.RemoteLaunc
 			return board.RemoteLaunch{}, err
 		}
 	}
-	return board.RemoteLaunch{Installation: "i1", Machine: "m1", Destination: "lab", Identity: a.remote().ID(), Target: "t1", Dir: "/work"}, nil
+	trust, ok := a.trust.Load().(string)
+	if !ok {
+		trust = "trust1"
+	}
+	return board.RemoteLaunch{Installation: "i1", Machine: "m1", Destination: "lab", Identity: a.remote().ID(), BoardTrust: trust, Target: "t1", Dir: "/work"}, nil
 }
 
 func (a *open) Follow(id board.MachineID, destination string) error {
@@ -149,7 +154,7 @@ func start(t *testing.T, answer func(f *fixture, call remote.Call) (any, error))
 	f := &fixture{t: t, m: m, r: &scripted{}}
 	f.r.answer = func(call remote.Call) (any, error) { return answer(f, call) }
 	f.run, err = m.ReserveRemote(t.Context(), runs.Spec{CardID: "c1", Runtime: "fake", Mode: "auto"},
-		runs.RemoteTarget{Installation: "i1", Machine: "m1", Identity: firstLab.ID(), Target: "t1", Label: "lab", Cwd: "/work"}, "k1",
+		runs.RemoteTarget{Installation: "i1", Machine: "m1", Identity: firstLab.ID(), Target: "t1", Label: "lab", Cwd: "/work", Trust: "trust1"}, "k1",
 		&runs.Kickstart{Input: runs.Input{Text: "hello", Wire: `{"prompt":"hello"}`}})
 	if err != nil {
 		t.Fatal(err)
@@ -160,7 +165,7 @@ func start(t *testing.T, answer func(f *fixture, call remote.Call) (any, error))
 	t.Cleanup(conns.Close)
 	f.access = &open{conns: conns}
 	f.h = New(Config{Runs: m, Board: oneMachine{}, Installation: "i1", Lock: filepath.Join(root, "runs", "remote.lock"),
-		Access: f.access, Conns: conns, Poll: 10 * time.Millisecond, ConfirmWithin: 100 * time.Millisecond, CallTimeout: 2 * time.Second})
+		Access: f.access, Conns: conns, Poll: 10 * time.Millisecond, ConfirmWithin: 100 * time.Millisecond, NotesWithin: time.Second, CallTimeout: 2 * time.Second})
 	t.Cleanup(f.h.Close)
 	return f
 }
@@ -482,6 +487,57 @@ func TestLaunchIsNotSentUnderAnotherConsent(t *testing.T) {
 	run := f.until("a displaced run", func(run runs.Run) bool { return run.Disconnected })
 	if run.State != runs.Reserved || f.r.count(remote.OpLaunch) != 0 || f.r.count(remote.OpOperation) == 0 {
 		t.Fatalf("run %+v, calls %q", run, f.r.calls)
+	}
+}
+
+// Trust that was taken back and given again is another: the agent would have no board,
+// so a launch that never arrived is not sent under it.
+func TestLaunchIsNotSentUnderNewTrust(t *testing.T) {
+	f := start(t, func(f *fixture, call remote.Call) (any, error) {
+		if call.Op == remote.OpStatus {
+			return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{}}, nil
+		}
+		return nil, neverArrived
+	})
+	f.access.trust.Store("trust2")
+	run := f.until("the end", func(run runs.Run) bool { return !run.Live() })
+	events, err := f.m.Events(t.Context(), run.ID, runs.Page{})
+	if err != nil || run.EndReason != runs.SpawnFailed || f.r.count(remote.OpLaunch) != 0 ||
+		len(events) != 1 || !strings.Contains(string(events[0].Payload), "given again") {
+		t.Fatalf("%+v, %v, record %+v, calls %q", run, err, events, f.r.calls)
+	}
+}
+
+// The board refuses the notes of a run that has ended here, so the end waits for
+// those that its relay still has, for a time.
+func TestEndWaitsForTheLastNotes(t *testing.T) {
+	for _, stuck := range []bool{false, true} {
+		var waiting atomic.Int32
+		waiting.Store(1)
+		f := start(t, func(f *fixture, call remote.Call) (any, error) {
+			switch call.Op {
+			case remote.OpStatus:
+				st := f.status(remote.RunEnded)
+				st.EndReason, st.Complete, st.PendingNotes = "exited", true, int(waiting.Load())
+				return remote.Status{Instance: "relay1", Runs: []remote.RunStatus{st}}, nil
+			case remote.OpOperation:
+				return f.status(remote.RunStarting), nil
+			case remote.OpSubscribe:
+				return struct{}{}, nil
+			}
+			return nil, errors.New("unexpected " + call.Op)
+		})
+		f.until("a start", func(run runs.Run) bool { return run.State != runs.Reserved })
+		if !stuck {
+			before := f.r.count(remote.OpStatus)
+			if run := f.until("a few polls", func(runs.Run) bool { return f.r.count(remote.OpStatus) > before+3 }); !run.Live() {
+				t.Fatalf("ended with a note on its way: %+v", run)
+			}
+			waiting.Store(0)
+		}
+		if run := f.until("the end", func(run runs.Run) bool { return !run.Live() }); run.EndReason != runs.Exited {
+			t.Fatalf("%+v", run)
+		}
 	}
 }
 

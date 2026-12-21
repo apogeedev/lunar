@@ -118,6 +118,9 @@ type RunStatus struct {
 	// Complete means that LastSeq is final. A run that has just ended may still
 	// have events to be recorded.
 	Complete bool `json:"complete,omitempty"`
+	// PendingNotes is how many notes of the run's agent wait to be sent with
+	// OpBoardNote. The controller refuses them once it has recorded the run's end.
+	PendingNotes int `json:"pendingNotes,omitempty"`
 	// RuntimeSession is the runtime's own session ID, once known.
 	RuntimeSession string `json:"runtimeSession,omitempty"`
 }

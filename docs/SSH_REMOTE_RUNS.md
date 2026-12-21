@@ -32,12 +32,14 @@ product does not offer remote runs yet: only fixture builds can start one.
    `remote_relay_unsupported`): its agents would have no `bdd` command.
 3. **Reservation.** The card is held, and the exact `LaunchArgs` are stored as the
    kickoff's wire text, `launch.RemoteKickoff` among them. They are never built
-   again: a card edited since would make them another request. So is the identity of the machine and account that confirmed
-   the directory (`RemoteTarget.Identity`, from `deploy.Remote.ID`).
+   again: a card edited since would make them another request. The reservation also
+   keeps the identity of the machine and account that confirmed the directory
+   (`RemoteTarget.Identity`, from `deploy.Remote.ID`) and the board trust it was made
+   under (`RemoteTarget.Trust`). Neither changes later.
 4. **Launch.** The operation ID is asked about first (`operation.status`), and the
    launch is sent only if it never arrived. Consent is then asked for again. If it
-   was taken back meanwhile, here or in another process, or the relay is now one
-   without `board.v1`, the run ends as
+   was taken back meanwhile, here or in another process, also if it was given again
+   since, or the relay is now one without `board.v1`, the run ends as
    `spawn_failed`, as it certainly did not start. An answer with outcome `failed` or
    `not_applied` ends the run as `spawn_failed`, with the machine's reason in its
    record; `busy` and `cancelled` are tried again. Anything else, a lost answer or
@@ -51,10 +53,12 @@ product does not offer remote runs yet: only fixture builds can start one.
 6. **End.** The agent exits, or `run.stop` is sent, whose operation ID is `stop-` and
    the run's ID, so that repeating it is safe. The run ends here, and frees its card,
    once the relay's record is complete and stored. If part of the record cannot be
-   had any more, a notice says so and the end does not wait for it.
+   had any more, a notice says so and the end does not wait for it. It waits up to a
+   minute for notes that the agent wrote while Lunar was away and the relay is still
+   sending: the board refuses those of a run that has ended here.
 
-While it is live its agent uses the board through the same connection, if the machine
-is trusted with it ([board access](SSH_RELAY_PROTOCOL.md#board-access)). A pause of
+While it is live its agent uses the board through the same connection, for as long as
+the trust that the run was reserved under lasts ([board access](SSH_RELAY_PROTOCOL.md#board-access)). A pause of
 the application closes the connections that events arrive on. A command that waits on
 one of them at that moment is reported to the agent as of unknown effect. A
 [sign-in](SSH_SETUP_API.md#signing-in) on that machine then ends with `connection_lost`.
@@ -80,8 +84,12 @@ launch is sent also that of the current consent. If they differ:
   (`not_authorized`), though it may be trusted with the board for runs of its own.
 - `Controller.End` and a launch caught by the change fail with
   `launch.ErrRemoteChanged` (409 `remote_machine_changed`).
+- the other machine cannot read the run's card or settle its queued notes. The
+  notes stay with the relay that has them.
 - it goes on by itself once the destination leads to the earlier machine again and
-  that is authorized again.
+  that is authorized again. That is new trust, though, so the run stays without the
+  board: its commands and the notes it had queued are refused, and a notice shows
+  each such note. A launch that never arrived is not sent and ends as `spawn_failed`.
 
 All of `deploy.Remote` counts, so a changed host name, port or user in the SSH
 configuration is another identity even if the machine is the same.

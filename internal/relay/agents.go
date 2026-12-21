@@ -391,7 +391,8 @@ func (a *agents) status(ctx context.Context, run runs.Run) (remote.RunStatus, er
 		return st, err
 	}
 	st.LastSeq, st.Complete = s.LastSeq, s.Sealed && run.State == runs.Ended
-	return st, nil
+	st.PendingNotes, err = j.Waiting(ctx, st.Run)
+	return st, err
 }
 
 // statuses reports every run.

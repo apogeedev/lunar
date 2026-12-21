@@ -86,6 +86,9 @@ type Config struct {
 	// ConfirmWithin bounds Confirm, and the wait of End for the last events; 15 s
 	// by default.
 	ConfirmWithin time.Duration
+	// NotesWithin bounds how long the end of a run waits for notes that its agent
+	// left on the machine to reach the board; a minute by default.
+	NotesWithin time.Duration
 	// CallTimeout bounds each call to a relay; 30 s by default. A relay that does
 	// not answer for so long is taken for disconnected.
 	CallTimeout time.Duration
@@ -119,6 +122,9 @@ func New(cfg Config) *Host {
 	}
 	if cfg.ConfirmWithin <= 0 {
 		cfg.ConfirmWithin = defaultConfirm
+	}
+	if cfg.NotesWithin <= 0 {
+		cfg.NotesWithin = time.Minute
 	}
 	if cfg.CallTimeout <= 0 {
 		cfg.CallTimeout = defaultCall

@@ -32,9 +32,21 @@ func (b *boardRelays) connector(d *deploy.Deployer) connmgr.Connector {
 	return connmgr.ConnectorFunc(func(ctx context.Context, t deploy.Target, g deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
 		near, far := net.Pipe()
 		accepted := make(chan *remote.Conn, 1)
+		others := (&labLink{lab: b.l, destination: t.Destination, home: b.l.home, done: make(chan struct{})}).Call
 		go func() {
 			c, err := remote.Accept(ctx, far, remote.Config{Identity: t.Identity, Instance: "relay1", Limits: remote.Limits{MaxFrame: remote.MaxFrameLimit},
-				Handler: remote.HandlerFunc((&labLink{lab: b.l, destination: t.Destination, home: b.l.home, done: make(chan struct{})}).Call)})
+				Handler: remote.HandlerFunc(func(ctx context.Context, c remote.Call) (remote.Reply, error) {
+					switch c.Op {
+					case remote.OpStatus:
+						raw, err := json.Marshal(remote.Status{Instance: "relay1", Runs: []remote.RunStatus{}})
+						return remote.Reply{Result: raw}, err
+					case remote.OpOperation:
+						// Lunar follows the runs that a test reserves. Their launches
+						// stay under way, so that it neither sends nor ends them.
+						return remote.Reply{Pending: true}, nil
+					}
+					return others(ctx, c)
+				})})
 			if err != nil {
 				b.t.Error(err)
 			}

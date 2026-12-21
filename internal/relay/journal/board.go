@@ -96,6 +96,16 @@ func (j *Journal) Notes(ctx context.Context, ref remote.RunRef, refused bool) ([
 	return out, nil
 }
 
+// Waiting counts the notes of a run that wait for delivery.
+func (j *Journal) Waiting(ctx context.Context, ref remote.RunRef) (n int, err error) {
+	err = j.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM board_notes WHERE run = ? AND generation = ? AND refused = ''`,
+		ref.Run, int64(ref.Generation)).Scan(&n)
+	if err != nil {
+		return 0, storage("count notes", err)
+	}
+	return n, nil
+}
+
 // RefuseNote keeps a note that was refused until it is dropped, and never offers
 // it for delivery again.
 func (j *Journal) RefuseNote(ctx context.Context, operation, why string) error {

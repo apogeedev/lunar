@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apogeedev/bdd"
+
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/relay"
@@ -699,9 +701,11 @@ func TestRemoteLaunchStaysOnItsMachine(t *testing.T) {
 	defer cancel()
 	go func() { <-lost; cancel() }()
 	run, err := c.control.LaunchRemote(ctx, c.request("k1", "hello"))
-	if !errors.Is(err, context.Canceled) || run.State != runs.Reserved || len(l.agents()) != 1 {
-		t.Fatalf("launched %+v, %v, agents %v", run, err, l.agents())
+	if !errors.Is(err, context.Canceled) || run.State != runs.Reserved {
+		t.Fatalf("launched %+v, %v", run, err)
 	}
+	// The relay may have waited for the card until the connection was lost.
+	c.wait("the agent", func() bool { return len(l.agents()) == 1 })
 
 	l.ssh.write("host", "two.example")
 	l.setDown(false)
@@ -937,12 +941,10 @@ func TestRemoteLaunchNeedsConsent(t *testing.T) {
 	})
 }
 
-// The agent of a launched run is told of its bdd command, which works on the board
-// here for as long as the user trusts its machine.
-func TestRemoteAgentUsesTheBoard(t *testing.T) {
-	t.Parallel()
-	l := newLab(t)
-	c := newClient(l)
+// shell has the agent of a run whose prompt holds the returned word run commands.
+func (c *client) shell() (word string, run func(name, command string) string) {
+	t, l := c.l.t, c.l
+	t.Helper()
 	jobs := filepath.Join(l.home, "jobs")
 	if err := os.Mkdir(jobs, 0o700); err != nil {
 		t.Fatal(err)
@@ -963,7 +965,7 @@ done
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.WriteFile(filepath.Join(jobs, "quit"), nil, 0o600) })
-	bdd := func(name, command string) string {
+	return "fixture:sh=" + script, func(name, command string) string {
 		t.Helper()
 		path := filepath.Join(jobs, name+".sh")
 		if err := errors.Join(os.WriteFile(path+".new", []byte(command), 0o600), os.Rename(path+".new", path)); err != nil {
@@ -977,8 +979,16 @@ done
 		})
 		return string(out)
 	}
+}
 
-	prompt := "hello fixture:sh=" + script
+// The agent of a launched run is told of its bdd command, which works on the board
+// here for as long as the user trusts its machine.
+func TestRemoteAgentUsesTheBoard(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	word, bdd := c.shell()
+	prompt := "hello " + word
 	run := c.launch("k1", prompt)
 	in, err := c.Runs.Input(t.Context(), run.ID, runs.Kickoff)
 	var args remote.LaunchArgs
@@ -1005,6 +1015,101 @@ done
 		t.Fatalf("without trust: %s", out)
 	}
 	c.wantTranscript(run.ID, prompt, 3)
+	if ended, err := c.control.End(t.Context(), run.ID); err != nil || ended.EndReason != runs.Stopped {
+		t.Fatalf("ended %+v, %v", ended, err)
+	}
+}
+
+// Notes that an agent writes while Lunar is away reach its card, those of a run that
+// ended meanwhile as well.
+func TestRemoteNotesWrittenWhileAway(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	word, bdd := c.shell()
+	run := c.launch("k1", "hello "+word)
+	away := func(name, text string) {
+		t.Helper()
+		l.setDown(true)
+		c.wait("a disconnected run", func() bool { return c.run(run.ID).Disconnected })
+		if out := bdd(name, "bdd note "+c.card+" '"+text+"'"); !strings.Contains(out, "pending") || !strings.HasSuffix(out, "exit 0\n") {
+			t.Fatalf("%s: %s", name, out)
+		}
+	}
+	away("first", "written away")
+	l.setDown(false)
+	c.wait("the note", func() bool { return slices.Equal(c.notes(), []string{"written away"}) })
+	if out := bdd("back", "bdd note "+c.card+" 'back again'"); !strings.HasSuffix(out, "exit 0\n") || strings.Contains(out, "pending") {
+		t.Fatalf("connected again: %s", out)
+	}
+
+	away("last", "last words")
+	for _, pid := range l.agents() {
+		syscall.Kill(pid, syscall.SIGKILL)
+	}
+	c.wait("the agent to end", func() bool { return len(l.agents()) == 0 })
+	l.setDown(false)
+	c.wait("the end", func() bool { return !c.run(run.ID).Live() })
+	if got := c.notes(); !slices.Equal(got, []string{"written away", "back again", "last words"}) {
+		t.Fatalf("notes %q, transcript %q", got, c.transcript(run.ID))
+	}
+}
+
+// notes are those of the client's card.
+func (c *client) notes() (out []string) {
+	c.l.t.Helper()
+	db, err := bdd.Open(c.l.t.Context(), bdd.OpenOptions{Path: filepath.Join(c.root, ".bdd", "bdd.sqlite"), ReadOnly: true})
+	if err != nil {
+		c.l.t.Fatal(err)
+	}
+	defer db.Close()
+	notes, err := db.Notes(c.l.t.Context(), c.card)
+	if err != nil {
+		c.l.t.Fatal(err)
+	}
+	for _, n := range notes {
+		out = append(out, n.Body)
+	}
+	return out
+}
+
+// Notes queued on one machine wait for it when the destination leads to another. The
+// first is then trusted anew, which is not for a run from before: they are refused,
+// and the user is told.
+func TestRemoteNotesStayOnTheirMachine(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	word, bdd := c.shell()
+	run := c.launch("k1", "hello "+word)
+	l.setDown(true)
+	c.wait("a disconnected run", func() bool { return c.run(run.ID).Disconnected })
+	if out := bdd("queued", "bdd note "+c.card+" 'for the first'"); !strings.HasSuffix(out, "exit 0\n") {
+		t.Fatalf("queued: %s", out)
+	}
+	told := func() bool {
+		return slices.ContainsFunc(c.transcript(run.ID), func(s string) bool { return strings.Contains(s, "for the first") })
+	}
+	l.ssh.write("host", "two.example")
+	l.setDown(false)
+	c.agree(true)
+	c.wait("the change in the run's record", func() bool {
+		return slices.ContainsFunc(c.transcript(run.ID), func(s string) bool { return strings.Contains(s, "leads to another machine or account") })
+	})
+	time.Sleep(3 * time.Second) // more than a round of the relays' deliveries
+	if got := c.notes(); len(got) != 0 || told() || !c.run(run.ID).Live() {
+		t.Fatalf("on the other machine: notes %q, transcript %q", got, c.transcript(run.ID))
+	}
+	l.ssh.write("host", "one.example")
+	c.agree(true)
+	c.wait("the refusal", told)
+	if out := bdd("again", "bdd list"); !strings.Contains(out, "taken back") || !strings.HasSuffix(out, "exit 1\n") {
+		t.Fatalf("under new trust: %s", out)
+	}
+	if got := c.notes(); len(got) != 0 {
+		t.Fatalf("notes %q", got)
+	}
+	c.wait("the run on its machine", func() bool { return !c.run(run.ID).Disconnected })
 	if ended, err := c.control.End(t.Context(), run.ID); err != nil || ended.EndReason != runs.Stopped {
 		t.Fatalf("ended %+v, %v", ended, err)
 	}

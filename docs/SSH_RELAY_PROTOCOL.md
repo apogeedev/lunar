@@ -238,7 +238,9 @@ In `RunStatus`, `disconnected` means that the relay cannot tell whether the run 
 alive, as when only its pane is gone: it has not ended. `kickoff` is how far
 delivery of the first message has got. `complete` means that `lastSeq` is final: a
 run that has just ended may still have events to be recorded, so sync up to
-`lastSeq` of a complete status before taking its transcript as whole. `relay.status` fails with
+`lastSeq` of a complete status before taking its transcript as whole. `pendingNotes`
+counts the notes of its agent that wait to be [sent](#offline-copies-and-notes): the
+controller lets them arrive before it records the run's end. `relay.status` fails with
 `storage_failed`, rather than list no runs, when the run store cannot be read.
 
 An unknown op is answered `unsupported_op` with outcome `not_applied`, so a

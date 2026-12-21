@@ -28,6 +28,8 @@ type session struct {
 	subscribed map[string]bool
 	// torn are runs some of whose events cannot be had any more.
 	torn map[string]bool
+	// leaving is until when the ends of runs wait for their agents' last notes.
+	leaving map[string]time.Time
 	// displaced are runs of another machine that are recorded as such.
 	displaced map[string]bool
 
@@ -46,7 +48,7 @@ func (h *Host) serve(machine string) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{h: h, machine: machine, cancel: cancel, subscribed: map[string]bool{}, torn: map[string]bool{}, displaced: map[string]bool{},
+	s := &session{h: h, machine: machine, cancel: cancel, subscribed: map[string]bool{}, torn: map[string]bool{}, displaced: map[string]bool{}, leaving: map[string]time.Time{},
 		launching: map[string]bool{}, seen: map[string]remote.RunStatus{}, reported: map[string]string{}}
 	h.sessions[machine] = s
 	h.serving.Go(func() {
@@ -209,7 +211,7 @@ func (s *session) advance(ctx context.Context, client *runsync.Client, run runs.
 	if st.State == remote.RunEnded {
 		// Its card is released once its transcript is here: after that nothing
 		// would bring the rest.
-		if !s.torn[run.ID] && (!st.Complete || run.Remote.SyncedSeq < st.LastSeq) {
+		if !s.torn[run.ID] && (!st.Complete || run.Remote.SyncedSeq < st.LastSeq) || s.notesLeft(run.ID, st) {
 			st.State, st.EndReason = remote.RunStarting, ""
 		}
 	}
@@ -222,10 +224,24 @@ func (s *session) advance(ctx context.Context, client *runsync.Client, run runs.
 	return s.subscribe(ctx, client, run, st)
 }
 
+// notesLeft reports whether the end of a run has to wait for notes that the relay
+// is sending: once it is recorded here they are refused.
+func (s *session) notesLeft(runID string, st remote.RunStatus) bool {
+	if st.PendingNotes == 0 {
+		return false
+	}
+	until, ok := s.leaving[runID]
+	if !ok {
+		until = time.Now().Add(s.h.cfg.NotesWithin)
+		s.leaving[runID] = until
+	}
+	return time.Now().Before(until)
+}
+
 // observe records a status, unless it says nothing new.
 func (s *session) observe(ctx context.Context, run runs.Run, st remote.RunStatus) error {
 	news := st
-	news.LastSeq, news.Complete = 0, false
+	news.LastSeq, news.Complete, news.PendingNotes = 0, false, 0
 	s.mu.Lock()
 	same := s.seen[run.ID] == news
 	s.mu.Unlock()
@@ -345,6 +361,10 @@ func (s *session) settle(ctx context.Context, run runs.Run, known bool) error {
 // errNotLive means a run was given up before its launch was sent.
 var errNotLive = errors.New("the run is not live")
 
+// errTrustRenewed means the trust in the machine is not the one that a run was
+// reserved under, though launches are allowed.
+var errTrustRenewed = errors.New("the trust in the machine with the board was taken back and given again since")
+
 // notSent is why a launch that never arrived will not be sent either.
 type notSent struct{ err error }
 
@@ -380,6 +400,9 @@ func (s *session) send(ctx context.Context, id remote.LaunchIdentity) (remote.Re
 	case l.Identity != run.Remote.Identity:
 		// Agreed to in another process: this connection is about to be replaced.
 		return remote.Reply{}, launch.ErrRemoteChanged
+	case l.BoardTrust == "" || l.BoardTrust != run.Remote.Trust:
+		// Its agent would never be let to the board.
+		return remote.Reply{}, &notSent{errTrustRenewed}
 	case !s.conn.Peer().Has(remote.CapabilityBoard):
 		// Another relay than the one that confirmed the directory. The agent would
 		// be told of a bdd command that it does not have.
