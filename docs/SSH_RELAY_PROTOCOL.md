@@ -248,8 +248,9 @@ A relay advertises capability `readiness.v1` when it serves `runtime.readiness`.
 It asks the installed CLIs on its machine, each with a time limit, and answers
 when all have answered or failed, which can take about a minute: use
 `remote.CheckReadiness`. It changes nothing, sends no prompt to a model, and
-returns only the typed fields of `remote.Readiness`, bounded to fit a frame of
-1 MiB. No output of a CLI and no credential is among them.
+returns only the typed fields of `remote.Readiness`. An answer over the negotiated
+`maxFrame`, as encoded, loses models from the longest lists, then providers, and
+last the paths; the lists cut are marked, and every state stays. No output of a CLI and no credential is among them.
 [SSH setup API](SSH_SETUP_API.md#runtimes) lists the states, and
 [SSH relay supervisor](SSH_RELAY_SUPERVISOR.md#environment) says where it looks.
 `only` with an unknown runtime is `unsupported_runtime`/`not_applied`.

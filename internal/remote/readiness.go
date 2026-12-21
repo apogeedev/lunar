@@ -51,6 +51,9 @@ const (
 	ReasonInterpreter = "interpreter_missing"
 	ReasonVersion     = "version"
 	ReasonAuth        = "auth"
+	// ReasonEnvironment: the environment that its agents would get could not be
+	// read, so it was not asked anything.
+	ReasonEnvironment = "environment"
 	// ReasonNotServed: this relay cannot run agents of the runtime.
 	ReasonNotServed = "not_served"
 	// ReasonFeature: the tool lacks something Lunar needs of it.
@@ -110,6 +113,8 @@ type RuntimeAuth struct {
 	ExpiresAt string `json:"expiresAt,omitempty"`
 	// Providers are those signed in to, for a CLI that has several.
 	Providers []RuntimeProvider `json:"providers,omitempty"`
+	// ProvidersTruncated means that there are more than Providers has.
+	ProvidersTruncated bool `json:"providersTruncated,omitempty"`
 }
 
 // RuntimeProvider is a model provider.
@@ -145,8 +150,10 @@ type RuntimeModel struct {
 	// Free marks a model that needs no account.
 	Free bool `json:"free,omitempty"`
 	// Efforts are the efforts it accepts; empty if it has no such choice.
-	Efforts       []string `json:"efforts,omitempty"`
-	DefaultEffort string   `json:"defaultEffort,omitempty"`
+	Efforts []string `json:"efforts,omitempty"`
+	// EffortsTruncated means that it accepts more than Efforts has.
+	EffortsTruncated bool   `json:"effortsTruncated,omitempty"`
+	DefaultEffort    string `json:"defaultEffort,omitempty"`
 }
 
 // ReadinessTimeout is enough for a relay to answer OpReadiness: each program it

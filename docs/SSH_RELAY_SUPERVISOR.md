@@ -399,7 +399,8 @@ readiness check, so an installation needs no restart of the relay.
 (`runs.PaneEnv`). A tmux server keeps the environment it was started with, so
 with one running that is the server's, with PATH, HOME, `CLAUDE_CONFIG_DIR`,
 `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` from the relay's own. An API
-key that the SSH session has gained since then is in neither. A runtime without
+key that the SSH session has gained since then is in neither. If the server does
+not tell its environment, the runtimes are not asked and are `unknown`. A runtime without
 an adapter in this relay is reported as `unsupported` once all else is right.
 
 ## Fixture build

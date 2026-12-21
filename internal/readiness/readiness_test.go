@@ -290,8 +290,29 @@ func TestBounds(t *testing.T) {
 	for i := range maxModels + 5 {
 		add(&out, remote.RuntimeModel{ID: fmt.Sprint(i), Name: strings.Repeat("é", 500), Efforts: make([]string, 50)})
 	}
-	if len(out.Items) != maxModels || len(out.Items[0].Name) > maxText || len(out.Items[0].Efforts) != 0 {
+	if len(out.Items) != maxModels || len(out.Items[0].Name) > maxText || len(out.Items[0].Efforts) != 0 || !out.Items[0].EffortsTruncated {
 		t.Errorf("%d models, the first %+v", len(out.Items), out.Items[0])
+	}
+}
+
+// TestUnknownEnvironment asks no runtime in an environment that may not be the
+// agents'.
+func TestUnknownEnvironment(t *testing.T) {
+	h := newHost(t)
+	for _, id := range []string{"claude", "codex", "opencode"} {
+		h.cli(id, `echo "$0" >>"$STATE/asked"`)
+	}
+	r := Check(t.Context(), Options{Env: h.env, EnvUnknown: true, Served: func(string) bool { return true }})
+	if len(r.Runtimes) != 3 || r.Tools[0].State != remote.StateReady {
+		t.Errorf("%+v", r)
+	}
+	for _, s := range r.Runtimes {
+		if s.State != remote.StateUnknown || s.Reason != remote.ReasonEnvironment || s.Name == "" || s.Floor == "" || !s.Served {
+			t.Errorf("%+v", s)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(h.dir, "asked")); err == nil {
+		t.Errorf("ran %s", b)
 	}
 }
 

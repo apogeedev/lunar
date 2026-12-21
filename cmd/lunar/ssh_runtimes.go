@@ -329,7 +329,7 @@ func offers(models remote.RuntimeModels, model, effort string) error {
 		if m.ID != model && m.Resolved != model {
 			continue
 		}
-		if effort != "" && !slices.Contains(m.Efforts, effort) {
+		if effort != "" && !m.EffortsTruncated && !slices.Contains(m.Efforts, effort) {
 			return fmt.Errorf("%w: effort %q of %s", ErrRuntimeChoice, effort, model)
 		}
 		return nil

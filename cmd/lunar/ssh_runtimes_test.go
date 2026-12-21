@@ -267,6 +267,8 @@ func TestSSHCheckBeforeLaunch(t *testing.T) {
 	}
 	now(func(r *remote.Readiness) { r.Runtimes[0].Models = remote.RuntimeModels{State: remote.ModelsFailed} })
 	check("claude", "b", "", nil)
+	now(func(r *remote.Readiness) { r.Runtimes[0].Models.Items[0].EffortsTruncated = true })
+	check("claude", "a", "max", nil)
 	now(func(r *remote.Readiness) { r.Tools[0].State = remote.StateMissing })
 	check("claude", "a", "", ErrToolNotReady)
 	var nr *sshNotReady

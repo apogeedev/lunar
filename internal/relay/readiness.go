@@ -17,7 +17,8 @@ const maxChecks = 4
 
 // readiness serves remote.OpReadiness. When the controller cancels, the programs
 // it started are killed.
-func (s *Supervisor) readiness(ctx context.Context, call remote.Call) (remote.Reply, error) {
+func (c *session) readiness(ctx context.Context, call remote.Call) (remote.Reply, error) {
+	s := c.s
 	var args remote.ReadinessArgs
 	if len(call.Args) > 0 {
 		if err := json.Unmarshal(call.Args, &args); err != nil {
@@ -30,23 +31,34 @@ func (s *Supervisor) readiness(ctx context.Context, call remote.Call) (remote.Re
 		}
 	}
 	select {
+	case <-c.ready:
+	case <-ctx.Done():
+		return remote.Reply{}, ctx.Err()
+	}
+	select {
 	case s.checks <- struct{}{}:
 		defer func() { <-s.checks }()
 	case <-ctx.Done():
 		return remote.Reply{}, ctx.Err()
 	}
 	s.opts.Environment()
+	unknown := false
 	env, err := runs.PaneEnv(ctx, s.opts.Layout.TmuxSocket)
 	if err != nil {
 		if ctx.Err() != nil {
 			return remote.Reply{}, ctx.Err()
 		}
-		// Nothing can be launched without tmux, which its own entry says.
+		// The tools need no more than the PATH, which panes have from here.
+		env = runs.OwnEnv()
+		// Nothing can be launched without tmux, which its own entry says. With it,
+		// what the runtimes say here need not hold in a pane.
 		if !errors.Is(err, runs.ErrNoTmux) {
 			s.opts.Logf("readiness: %v", err)
+			unknown = true
 		}
-		env = runs.OwnEnv()
 	}
-	return marshalReply(readiness.Check(ctx, readiness.Options{Env: env, Only: args.Only,
-		Served: func(id string) bool { return s.opts.Adapters[id] != nil }}))
+	found := readiness.Check(ctx, readiness.Options{Env: env, EnvUnknown: unknown, Only: args.Only,
+		Served: func(id string) bool { return s.opts.Adapters[id] != nil }})
+	readiness.Fit(&found, c.conn.Limits().MaxFrame)
+	return marshalReply(found)
 }

@@ -29,7 +29,7 @@ const (
 	serverTimeout = 30 * time.Second
 )
 
-// Bounds of what is reported, so that the answer fits a frame of 1 MiB.
+// Bounds of what is reported. Fit keeps the whole within a frame.
 const (
 	maxModels    = 200
 	maxProviders = 50
@@ -46,6 +46,9 @@ type Options struct {
 	Served func(runtime string) bool
 	// Only restricts the check to these runtimes. Empty means all.
 	Only []string
+	// EnvUnknown says that Env is not known to be that of a pane, though its PATH
+	// is. The runtimes are then unknown too, and not asked.
+	EnvUnknown bool
 
 	// timeout and slow replace the timeouts in tests.
 	timeout, slow time.Duration
@@ -80,6 +83,12 @@ func Check(ctx context.Context, opts Options) remote.Readiness {
 		out.Tools[1] = tool("ps", runtimes.DetectPS(ctx, base), remote.StateUnsupported)
 	})
 	for i, spec := range specs {
+		if opts.EnvUnknown {
+			out.Runtimes[i] = remote.RuntimeStatus{ID: spec.ID, Name: spec.Name, Floor: spec.Floor,
+				State: remote.StateUnknown, Reason: remote.ReasonEnvironment, Served: opts.Served != nil && opts.Served(spec.ID),
+				Auth: remote.RuntimeAuth{State: remote.AuthUnknown}, Models: remote.RuntimeModels{State: remote.ModelsNotChecked}}
+			continue
+		}
 		wg.Go(func() { out.Runtimes[i] = check(ctx, spec.ID, base, opts) })
 	}
 	wg.Wait()
@@ -228,9 +237,11 @@ func inspectOpenCode(ctx context.Context, path string, base runtimes.Options, op
 		st.Auth.State = remote.AuthSignedIn
 	}
 	for _, p := range found.Providers {
-		if len(st.Auth.Providers) < maxProviders && plain(p.ID) {
-			st.Auth.Providers = append(st.Auth.Providers, remote.RuntimeProvider{ID: p.ID, Name: clip(p.Name)})
+		if len(st.Auth.Providers) >= maxProviders || !plain(p.ID) {
+			st.Auth.ProvidersTruncated = true
+			continue
 		}
+		st.Auth.Providers = append(st.Auth.Providers, remote.RuntimeProvider{ID: p.ID, Name: clip(p.Name)})
 	}
 	st.Models.State = remote.ModelsReady
 	for _, g := range slices.Concat(found.Models.Groups, found.Models.More) {
@@ -252,7 +263,9 @@ func add(out *remote.RuntimeModels, m remote.RuntimeModel) {
 	}
 	m.Name, m.Resolved = clip(m.Name), clip(m.Resolved)
 	efforts := slices.DeleteFunc(slices.Clone(m.Efforts), func(e string) bool { return !plain(e) })
-	m.Efforts = efforts[:min(len(efforts), maxEfforts)]
+	efforts = efforts[:min(len(efforts), maxEfforts)]
+	m.EffortsTruncated = len(efforts) < len(m.Efforts)
+	m.Efforts = efforts
 	if !slices.Contains(m.Efforts, m.DefaultEffort) {
 		m.DefaultEffort = ""
 	}

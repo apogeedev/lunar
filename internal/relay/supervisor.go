@@ -373,7 +373,7 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 	case remote.OpPathComplete:
 		return s.pathComplete(ctx, call)
 	case remote.OpReadiness:
-		return s.readiness(ctx, call)
+		return c.readiness(ctx, call)
 	}
 	return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "this relay does not serve that operation")
 }

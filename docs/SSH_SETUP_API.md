@@ -174,17 +174,19 @@ stand by themselves, so that a runtime can be `outdated` and signed in.
 | `missing` | Not found | |
 | `outdated` | `version` is below `floor` | |
 | `timeout` | It did not answer in time | `version`, `auth`: which question |
-| `unknown` | It failed, or its answer was not understood | `version`, `auth`, or `interpreter_missing`: the script's `interpreter`, such as `node`, was not found |
+| `unknown` | It failed, or its answer was not understood | `version`, `auth`, `environment`: what agents get there could not be read, so it was not asked, or `interpreter_missing`: the script's `interpreter`, such as `node`, was not found |
 | `signed_out` | It has no account | |
 | `unsupported` | It works, but this relay cannot use it | `not_served`: the relay runs no agents of this runtime (`served` is false). `feature`: `ps` cannot tell when a process started, as that of BusyBox |
 | `ready` | An agent can be started | |
 
 - `auth.state`: `signed_in`, `signed_out`, `timeout`, `failed` or `unknown`. With
   `method` (`chatgpt`, `apikey`) and `expiresAt` where the CLI gives them, and
-  for OpenCode `providers` (`id`, `name`).
+  for OpenCode `providers` (`id`, `name`), with `providersTruncated` if there are
+  more.
 - `models.state`: `ready`, `failed`, `timeout` or `not_checked`. A list that could
   not be read does not keep the runtime from being ready. `items` has at most 200,
-  and `truncated` says that there are more. OpenCode's have a `provider`, and
+  fewer if the texts are long, and `truncated` says that there are more. A model's
+  `effortsTruncated` says so of its `efforts`. OpenCode's have a `provider`, and
   `free` ones need no account, so that they can be listed while signed out.
   `resolved` is what an alias stands for, `defaultEffort` is Codex's.
 

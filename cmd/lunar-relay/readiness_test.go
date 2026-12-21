@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,5 +100,63 @@ func TestReadinessInTheLaunchEnvironment(t *testing.T) {
 	}
 	if _, err := l.stop(run, "stop-1"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestReadinessKeepsEveryRow has a long model list for a controller that takes
+// small frames only, then a tmux server that does not tell its environment.
+func TestReadinessKeepsEveryRow(t *testing.T) {
+	m := newMachine(t)
+	tmux, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var models []string
+	for i := range 100 {
+		models = append(models, fmt.Sprintf(`{"value":"m%d","displayName":"%s"}`, i, strings.Repeat("<", 120)))
+	}
+	bin := filepath.Join(m.home, "sys")
+	for name, text := range map[string]string{
+		"models": strings.Join(models, ","),
+		"tmux": "#!/bin/sh\nif [ -e '" + bin + "/broken' ]; then case \"$*\" in *show-environment*) echo lost server >&2; exit 1;; esac; fi\n" +
+			"exec '" + tmux + "' \"$@\"\n",
+		"claude": "#!/bin/sh\ncase \"$1\" in --version) echo 2.1.400;; auth) echo '{\"loggedIn\":true}';;\n" +
+			"-p) read line; printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"models\",\"response\":{\"models\":[%s]}}}\\n' \"$(cat '" + bin + "/models')\";; esac\n",
+	} {
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.env = append(m.env, "PATH="+bin+":/usr/bin:/bin")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	c, err := remote.Dial(ctx, attach1(t, m.home, m.id, "", longIdle, m.env...),
+		remote.Config{Identity: m.id, Limits: remote.Limits{MaxFrame: remote.MinFrameLimit}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	r, err := remote.CheckReadiness(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Tools) != 2 || len(r.Runtimes) != 3 {
+		t.Fatalf("%+v", r)
+	}
+	if s := r.Runtimes[0]; s.State != remote.StateReady || !s.Models.Truncated || len(s.Models.Items) == 0 || len(s.Models.Items) >= len(models) {
+		t.Errorf("claude is %s with %d models, truncated %v", s.State, len(s.Models.Items), s.Models.Truncated)
+	}
+
+	if err := os.WriteFile(filepath.Join(bin, "broken"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r, err = remote.CheckReadiness(ctx, c, "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if s := r.Runtimes[0]; s.State != remote.StateUnknown || s.Reason != remote.ReasonEnvironment || r.Tools[0].State != remote.StateReady {
+		t.Errorf("claude: %+v, tools %+v", s, r.Tools)
 	}
 }

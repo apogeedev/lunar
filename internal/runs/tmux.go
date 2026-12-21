@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -232,35 +231,28 @@ func OwnEnv() []string {
 	})
 }
 
-var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
-
 // PaneEnv is the environment that a session started now on the tmux server at
 // socket would have, but for what tmux and the runtime's Command add. A server
 // keeps the environment it was started with, which need not be this process's:
 // spawn brings only the refreshed variables up to date. Without a server it is
-// this process's own, as the server would be started from it.
+// this process's own, as the server would be started from it. Any other failure
+// to read the server's is ErrUncertain.
 func PaneEnv(ctx context.Context, socket string) ([]string, error) {
 	bin, err := exec.LookPath("tmux")
 	if err != nil {
 		return nil, errors.Join(ErrNoTmux, err)
 	}
-	stdout, stderr, err := tmux{bin}.command(ctx, socket, "show-environment", "-g")
+	stdout, stderr, err := tmux{bin}.command(ctx, socket, "show-environment", "-g", "-s")
 	if err != nil {
 		if noServer(stderr) {
 			return OwnEnv(), nil
 		}
 		// What tmux says could hold a value.
-		return nil, fmt.Errorf("read the tmux environment: %w", err)
+		return nil, fmt.Errorf("read the tmux environment: %v: %w", err, ErrUncertain)
 	}
-	var env []string
-	for line := range strings.Lines(stdout) {
-		line = strings.TrimSuffix(line, "\n")
-		switch {
-		case envName.MatchString(line):
-			env = append(env, line)
-		case len(env) > 0 && !strings.HasPrefix(line, "-"):
-			env[len(env)-1] += "\n" + line // a value of several lines
-		}
+	env, err := parseEnv(stdout)
+	if err != nil {
+		return nil, err
 	}
 	env = slices.DeleteFunc(env, func(v string) bool {
 		name, _, _ := strings.Cut(v, "=")
@@ -272,4 +264,76 @@ func PaneEnv(ctx context.Context, socket string) ([]string, error) {
 		}
 	}
 	return env, nil
+}
+
+// parseEnv reads what "show-environment -s" prints: for each variable
+//
+//	NAME="value"; export NAME;
+//
+// with a backslash before each of $ ` " \ in the value, or "unset NAME;" for one
+// that sessions do not get. Unlike the plain form, it tells a line of a value
+// from the next variable.
+//
+// Some versions, such as 3.4, then encode that text as vis(3) does: a control
+// character or a byte that is not UTF-8 becomes \r or \033, and a $ before a name
+// gets another backslash. Neither can be mistaken for the plain text, where a
+// backslash comes only before those four, and a $ only after an odd number.
+func parseEnv(out string) ([]string, error) {
+	// Without the text, which could hold a value.
+	bad := fmt.Errorf("unrecognized tmux environment: %w", ErrUncertain)
+	var env []string
+	for out != "" {
+		line, rest, _ := strings.Cut(out, "\n")
+		if strings.HasPrefix(line, "unset ") && strings.HasSuffix(line, ";") && !strings.Contains(line, "=") {
+			out = rest
+			continue
+		}
+		name, rest, ok := strings.Cut(out, `="`)
+		if !ok || name == "" {
+			return nil, bad
+		}
+		var value []byte
+		i := 0
+		for i < len(rest) && rest[i] != '"' {
+			c := rest[i]
+			i++
+			switch {
+			case c == '$':
+				if !bytes.HasSuffix(value, []byte{'\\'}) {
+					return nil, bad
+				}
+				value = value[:len(value)-1]
+			case c == '\\' && i < len(rest) && strings.IndexByte("$`\"\\", rest[i]) >= 0:
+				c = rest[i]
+				i++
+			case c == '\\':
+				var n int
+				if c, n = unvis(rest[i:]); n == 0 {
+					return nil, bad
+				}
+				i += n
+			}
+			value = append(value, c)
+		}
+		if out, ok = strings.CutPrefix(rest[i:], `"; export `+name+";\n"); !ok {
+			return nil, bad
+		}
+		env = append(env, name+"="+string(value))
+	}
+	return env, nil
+}
+
+// unvis decodes what follows a backslash of vis(3), and returns its length, or 0.
+func unvis(s string) (byte, int) {
+	if len(s) >= 3 {
+		if n, err := strconv.ParseUint(s[:3], 8, 8); err == nil {
+			return byte(n), 3
+		}
+	}
+	if s != "" {
+		if i := strings.IndexByte("abtnvfrs", s[0]); i >= 0 {
+			return "\a\b\t\n\v\f\r "[i], 1
+		}
+	}
+	return 0, 0
 }
