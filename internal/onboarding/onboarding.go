@@ -287,7 +287,7 @@ func (c *Controller) browserURL(runtime string, p prompt, raw string) string {
 	if c.opts.Hosts != nil {
 		p.hosts = c.opts.Hosts[runtime]
 	}
-	if _, ok := callback(raw); ok && c.opts.Headless {
+	if _, ok := Callback(raw); ok && c.opts.Headless {
 		return ""
 	}
 	return p.link(raw)

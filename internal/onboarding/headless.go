@@ -60,9 +60,9 @@ func (f *flow) inTerminal(ev Event) Event {
 	return ev
 }
 
-// callback tells whether a provider's page would send the browser to its own
+// Callback tells whether a provider's page would send the browser to its own
 // machine, or is on it already, and to which port.
-func callback(raw string) (port int, ok bool) {
+func Callback(raw string) (port int, ok bool) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return 0, false
@@ -111,7 +111,7 @@ func AcceptLink(action, raw string) bool {
 	if !safeLink(raw) {
 		return false
 	}
-	if _, ok := callback(raw); ok {
+	if _, ok := Callback(raw); ok {
 		return false
 	}
 	p, known := prompts[action]

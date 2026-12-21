@@ -345,8 +345,16 @@ func fakeTerminalLogin(provider, method string) {
 			fmt.Print("▲  Failed to authorize\r\n└  Done\r\n")
 			return
 		}
-		fmt.Print("◇  Enter your API key\r\n│  ▪▪▪▪\r\n│\r\n│  Verify at https://auth.example.test/verify?s=1\r\n")
+		page := os.Getenv("FAKE_VERIFY_URL")
+		if page == "" {
+			page = "https://auth.example.test/verify?s=1"
+		}
+		fmt.Print("◇  Enter your API key\r\n│  ▪▪▪▪\r\n│\r\n│  Verify at " + page + "\r\n")
 		time.Sleep(300 * time.Millisecond)
+		if os.Getenv("FAKE_NO_BROWSER") != "" { // nobody reached the CLI's own page
+			fmt.Print("▲  Failed to authorize\r\n└  Done\r\n")
+			return
+		}
 	default:
 		fmt.Print("◆  Something unexpected\r\n│  _\r\n└\r\n")
 		select {} // waits until the caller stops it

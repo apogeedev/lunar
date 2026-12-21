@@ -82,7 +82,7 @@ func (h *handle) Path() string { return h.f.path }
 
 func (h *handle) Publish(ev Event) error {
 	// First, as a page on the loopback itself is often plain http.
-	if port, ok := callback(ev.URL); ok && h.c.opts.Headless {
+	if port, ok := Callback(ev.URL); ok && h.c.opts.Headless {
 		return &StepError{Reason: ReasonCallback, Port: port,
 			Detail: "This sign-in method sends your browser back to the machine it runs on, which your browser cannot reach."}
 	}

@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -40,6 +41,7 @@ var (
 	// exchangeFailure is the CLI's explicit outcome for a rejected plugin exchange.
 	exchangeFailure = regexp.MustCompile(`(?i)failed to authorize`)
 	pageURL         = regexp.MustCompile(`https://[^\s"'<>]+`)
+	plainURL        = regexp.MustCompile(`http://[^\s"'<>]+`)
 	// verifyCue marks a provider instruction to open a link. A URL that is
 	// merely echoed from an answer (an enterprise URL field) has no cue.
 	verifyCue = regexp.MustCompile(`(?i)\b(verify|verification|authori[sz]e|authori[sz]ation|approve|sign[ -]?in|log[ -]?in|go to|visit|open|browse|continue (at|in)|activate)\b`)
@@ -133,6 +135,17 @@ func render(raw string) string {
 // answer or the option rows, up to the next blank line) are never candidates
 // and never supply a cue.
 func verificationURL(clean string, sent ...string) string {
+	return introducedURL(clean, pageURL, func(string) bool { return true }, sent)
+}
+
+// loopbackURL returns the first plain HTTP link, introduced in the same way,
+// that leads to the loopback of the machine the CLI runs on. It is never one to
+// open for the user, but tells a headless flow that the method cannot work.
+func loopbackURL(clean string, sent ...string) string {
+	return introducedURL(clean, plainURL, func(u string) bool { _, ok := onboarding.Callback(u); return ok }, sent)
+}
+
+func introducedURL(clean string, link *regexp.Regexp, accept func(string) bool, sent []string) string {
 	prev := ""
 	inPrompt := false
 	for _, l := range strings.Split(clean, "\n") {
@@ -150,10 +163,12 @@ func verificationURL(clean string, sent ...string) string {
 		if inPrompt || echoes(t, sent) {
 			continue
 		}
-		if loc := pageURL.FindStringIndex(t); loc != nil {
+		if loc := link.FindStringIndex(t); loc != nil {
 			around := t[:loc[0]] + " " + t[loc[1]:]
 			if verifyCue.MatchString(around) || (strings.TrimSpace(t[:loc[0]]) == "" && verifyCue.MatchString(prev)) {
-				return strings.TrimRight(t[loc[0]:loc[1]], ".,)")
+				if u := strings.TrimRight(t[loc[0]:loc[1]], ".,)"); accept(u) {
+					return u
+				}
 			}
 		}
 		prev = t
@@ -280,6 +295,15 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 				return unpublished(ctx, err, provider)
 			}
 			published = u
+		} else if u == "" && published == "" {
+			// Only a headless flow refuses the method for such a link. On the
+			// user's own computer the CLI's page works without Lunar's help.
+			if u := loopbackURL(clean, typed...); u != "" {
+				err := h.Publish(onboarding.Event{Kind: onboarding.EventBrowser, URL: u})
+				if se := (*onboarding.StepError)(nil); errors.As(err, &se) {
+					return unpublished(ctx, err, provider)
+				}
+			}
 		}
 		if exchangeFailure.MatchString(clean) {
 			exchangeFailed = true

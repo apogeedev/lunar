@@ -98,7 +98,7 @@ func TestCallback(t *testing.T) {
 		"https://a.test/x?redirect_uri=https://a.test/localhost": -1,
 		"https://a.test/localhost?q=localhost":                   -1,
 	} {
-		if port, ok := callback(raw); ok != (want >= 0) || ok && port != want {
+		if port, ok := Callback(raw); ok != (want >= 0) || ok && port != want {
 			t.Errorf("%s: %d %v", raw, port, ok)
 		}
 	}

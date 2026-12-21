@@ -480,6 +480,79 @@ func TestPluginAPIMethodWithExchangeButNoPromptsUsesTerminalNotPutAuth(t *testin
 	}
 }
 
+// A page on the loopback of the CLI's machine cannot be reached from the
+// browser of a headless flow, so the user is told how to do it in a terminal.
+func TestHeadlessPluginMethodWithLoopbackPageGivesTerminalInstructions(t *testing.T) {
+	for _, page := range []string{
+		"http://localhost:1455/authorize",
+		"http://127.0.0.1:1455/authorize",
+		"http://[::1]:1455/authorize",
+		"https://localhost:1455/authorize",
+		"https://auth.example.test/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fcb",
+	} {
+		t.Run(page, func(t *testing.T) {
+			p := newProfile(t, "FAKE_NO_BROWSER=1", "FAKE_VERIFY_URL="+page)
+			c := controller(t, p, onboarding.Options{Headless: true})
+			st := start(t, c)
+			answer(t, c, st, onboarding.EventChoice, "exch")
+			waitFor(t, c, st.Flow, kind(onboarding.EventInput))
+			reply(c, st, synthetic)
+			done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool {
+				if s.Event.URL != "" {
+					t.Fatalf("published %q", s.Event.URL)
+				}
+				return s.Done
+			})
+			if ev := done.Event; ev.Reason != onboarding.ReasonCallback || ev.Port != 1455 || ev.Command != "opencode auth login --provider exch" {
+				t.Fatalf("%+v", ev)
+			}
+			reaped(t, p)
+			if _, err := os.Stat(filepath.Join(p.data, "opencode", "auth.json")); err == nil {
+				t.Fatal("a credential was stored")
+			}
+		})
+	}
+}
+
+// On the user's own computer such a page works, and the CLI is left to it.
+func TestLocalPluginMethodWithLoopbackPageIsLeftToTheCLI(t *testing.T) {
+	p := newProfile(t, "FAKE_VERIFY_URL=http://localhost:1455/authorize")
+	c := controller(t, p, onboarding.Options{})
+	st := start(t, c)
+	answer(t, c, st, onboarding.EventChoice, "exch")
+	waitFor(t, c, st.Flow, kind(onboarding.EventInput))
+	reply(c, st, synthetic)
+	done := waitFor(t, c, st.Flow, func(s onboarding.Status) bool {
+		if s.Event.URL != "" {
+			t.Fatalf("published %q", s.Event.URL)
+		}
+		return s.Done
+	})
+	if done.Event.Kind != onboarding.EventSuccess {
+		t.Fatalf("%+v", done)
+	}
+}
+
+func TestLoopbackURLNeedsAnInstructionAndALoopbackAddress(t *testing.T) {
+	const page = "http://localhost:1455/authorize"
+	for in, want := range map[string]string{
+		"Verify at " + page + ".\n":                                page,
+		"Open this link to verify:\n" + page + "\n":                page,
+		"Listening on " + page + "\n":                              "",
+		"Verify at http://auth.example.test/authorize\n":           "",
+		"◆  Visit " + page + " for your key\n│  _\n└\n":            "",
+		"◇  Tenant\n│  Visit " + page + "\n│\n":                    "",
+		"Visit http://docs.example.test\nVerify at " + page + "\n": page,
+	} {
+		if u := loopbackURL(in); u != want {
+			t.Errorf("%q: got %q", in, u)
+		}
+	}
+	if u := loopbackURL("Verify at "+page+"\n", "Verify at "+page); u != "" {
+		t.Errorf("standalone echo gave %q", u)
+	}
+}
+
 func TestPluginAPIMethodUnknownStepStopsCleanlyAndReapsChild(t *testing.T) {
 	p := newProfile(t)
 	c := controller(t, p, onboarding.Options{})
