@@ -400,7 +400,8 @@ func TestFullDatabaseRecordsAllOrNothing(t *testing.T) {
 	_, err := j.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA max_page_count = %d`, pages+20))
 	must(t, err)
 	big := strings.Repeat("x", 30<<10)
-	batch := []Entry{entry(4, big), entry(5, big), entry(6, big), entry(7, big)}
+	// It ends with an entry recorded before.
+	batch := []Entry{entry(4, big), entry(5, big), entry(6, big), entry(7, big), entry(3, "a")}
 	if _, err := j.Append(ctx, ref, batch...); !errors.Is(err, ErrStorage) {
 		t.Fatalf("append: %v", err)
 	}
@@ -423,6 +424,10 @@ func TestFullDatabaseRecordsAllOrNothing(t *testing.T) {
 		t.Fatalf("repeats: %d %v", last, err)
 	}
 	blocked("an append of repeats")
+	if last, err := j.Append(ctx, ref, entry(3, "a")); err != nil || last != 3 {
+		t.Fatalf("repeat of the last entry: %d %v", last, err)
+	}
+	blocked("a repeat of the failed append's last entry")
 	other := remote.RunRef{Run: "run2", Generation: 1}
 	must(t, j.Create(ctx, other))
 	_, err = j.Append(ctx, other, entry(1, "a"))
@@ -442,6 +447,60 @@ func TestFullDatabaseRecordsAllOrNothing(t *testing.T) {
 	}
 	if h := j.Health(ctx); h.State != remote.StorageOK {
 		t.Fatalf("health after recovery %+v", h)
+	}
+}
+
+// A failed append stays in the health until every entry of it is recorded,
+// whatever else is, and in however many appends.
+func TestFailedAppendsAreSettledByTheirEntries(t *testing.T) {
+	free := uint64(DefaultMinFree)
+	j, _ := fresh(t, Options{FreeSpace: func(string) (uint64, error) { return free, nil }})
+	appendN(t, j, 1, 1, "a")
+	var pages int
+	must(t, j.db.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&pages))
+	_, err := j.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA max_page_count = %d`, pages+20))
+	must(t, err)
+	big := strings.Repeat("x", 120<<10)
+	for _, batch := range [][]Entry{{entry(2, big), entry(3, "a")}, {entry(4, big), entry(1, "a")}} {
+		if _, err := j.Append(ctx, ref, batch...); !errors.Is(err, ErrStorage) {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	first := j.Health(ctx)
+	// Running low on space as well, and having it again, settles nothing.
+	free--
+	if _, err := j.Append(ctx, ref, entry(2, big)); !errors.Is(err, ErrLowDisk) {
+		t.Fatalf("append on low disk: %v", err)
+	}
+	free++
+	check := func(after, state string) {
+		t.Helper()
+		h := j.Health(ctx)
+		if h.State != state || state == remote.StorageFailed && (h.Message != first.Message || !h.Since.Equal(first.Since)) {
+			t.Fatalf("health after %s: %+v, at first %+v", after, h, first)
+		}
+	}
+	check("low disk", remote.StorageFailed)
+	for _, step := range []struct {
+		key   int
+		text  string
+		state string
+	}{
+		{5, "a", remote.StorageFailed}, // new, but not one that failed
+		{3, "a", remote.StorageFailed},
+		{2, big, remote.StorageFailed},
+		{4, big, remote.StorageOK},
+	} {
+		if step.text == big {
+			_, err = j.db.ExecContext(ctx, `PRAGMA max_page_count = 1000000`)
+			must(t, err)
+		}
+		_, err := j.Append(ctx, ref, entry(step.key, step.text))
+		must(t, err)
+		check(fmt.Sprint("recording entry ", step.key), step.state)
+	}
+	if len(j.blocked) != 0 {
+		t.Fatalf("still blocked: %v", j.blocked)
 	}
 }
 

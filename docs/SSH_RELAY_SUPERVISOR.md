@@ -177,12 +177,11 @@ back to the disk. Source keys stay until the stream is sealed, and streams and
 operations stay for good; they are small. Nothing unacknowledged is ever
 deleted. When less than 32 MiB is free, `Append` fails with `ErrLowDisk`,
 leaving room to record acknowledgements; any other failure is `ErrStorage`.
-Both show in `relay.status`. A failed append shows until its run's recorder
-makes it again or seals the stream, or, for low disk, until there is space;
-acknowledgements and other runs' events that are written meanwhile do not hide
-it. A supervisor whose journal
-cannot be opened still starts, reports it as `failed`, and tries again at each
-use. It never replaces a damaged journal.
+Both show in `relay.status`. A failed append shows until every entry of it is
+recorded or its stream is sealed, or, for low disk, until there is space.
+Acknowledgements, repeats and other events that are written meanwhile do not
+hide it. A supervisor whose journal cannot be opened still starts, reports it as
+`failed`, and tries again at each use. It never replaces a damaged journal.
 
 A process killed while writing leaves a rollback file that the next open
 applies, so every confirmed event is kept and no part of an unconfirmed one.

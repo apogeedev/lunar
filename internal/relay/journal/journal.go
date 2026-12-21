@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -126,10 +127,10 @@ type Journal struct {
 	mu sync.Mutex
 	// changed holds a watch for each stream somebody waits on, and no other.
 	changed map[remote.RunRef]*watch
-	// blocked holds, for each stream, the append that failed until it is made
-	// again: other writes that succeed do not mean that this one can. Under the
-	// zero RunRef is the last failure to add a stream or an operation, until
-	// anything is added.
+	// blocked holds, for each stream, the appends that failed until all their
+	// entries are recorded: other writes that succeed do not mean that these
+	// can. Under the zero RunRef is the last failure to add a stream or an
+	// operation, until anything is added.
 	blocked map[remote.RunRef]*failure
 	// failure is the last failure of a write that adds nothing, such as an
 	// acknowledgement, until a write succeeds.
@@ -147,8 +148,9 @@ type watch struct {
 type failure struct {
 	err   error
 	since time.Time
-	// key is the last source key of a failed append.
-	key string
+	// keys are the source keys of the failed appends, less those found to be
+	// recorded since.
+	keys map[string]bool
 }
 
 // Open opens the journal at path, creating it when absent. The caller makes
@@ -316,7 +318,7 @@ func (j *Journal) write(ctx context.Context, what string, fn func(tx *sql.Tx) er
 	if err == nil {
 		j.failure = nil
 	} else {
-		j.failure = keep(ctx, j.failure, err, "")
+		j.failure = keep(ctx, j.failure, err, nil)
 	}
 	return err
 }
@@ -324,47 +326,56 @@ func (j *Journal) write(ctx context.Context, what string, fn func(tx *sql.Tx) er
 // add is a transaction that adds a stream or an operation, unless fn returns
 // false because there is nothing to add.
 func (j *Journal) add(ctx context.Context, what string, fn func(tx *sql.Tx) (bool, error)) error {
-	return j.record(ctx, what, remote.RunRef{}, "", fn)
+	added := false
+	return j.record(ctx, what, remote.RunRef{}, nil, func(tx *sql.Tx) (err error) {
+		added, err = fn(tx)
+		return err
+	}, func() {
+		if added {
+			delete(j.blocked, remote.RunRef{})
+		}
+	})
 }
 
 // record is a transaction that adds to the record of ref, or for the zero
-// RunRef a stream or an operation. fn returns whether what failed before, if
-// anything, has now been recorded. key is the last source key of an append.
-func (j *Journal) record(ctx context.Context, what string, ref remote.RunRef, key string, fn func(tx *sql.Tx) (bool, error)) error {
-	added := false
+// RunRef a stream or an operation. entries are those of an append. done is
+// called with j.mu held once the transaction is on disk, to drop from blocked
+// what it settled.
+func (j *Journal) record(ctx context.Context, what string, ref remote.RunRef, entries []Entry, fn func(tx *sql.Tx) error, done func()) error {
 	err := j.roomToAdd()
 	if err == nil {
-		err = j.transact(ctx, what, func(tx *sql.Tx) (err error) {
-			added, err = fn(tx)
-			return err
-		})
+		err = j.transact(ctx, what, fn)
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err != nil {
-		if f := keep(ctx, j.blocked[ref], err, key); f != nil {
+		if f := keep(ctx, j.blocked[ref], err, entries); f != nil {
 			j.blocked[ref] = f
 		}
 		return err
 	}
 	j.failure = nil
-	if added {
-		delete(j.blocked, ref)
-		delete(j.blocked, remote.RunRef{})
-	}
+	done()
 	return nil
 }
 
 // keep returns the failure to keep after err, given the one before it.
-func keep(ctx context.Context, before *failure, err error, key string) *failure {
+func keep(ctx context.Context, before *failure, err error, entries []Entry) *failure {
 	if ctx.Err() != nil || !errors.Is(err, ErrStorage) && !errors.Is(err, ErrLowDisk) {
 		// The caller gave up or asked for something wrong; that says nothing
 		// about the disk.
 		return before
 	}
-	f := &failure{err: err, since: time.Now(), key: key}
+	f := &failure{err: err, since: time.Now(), keys: map[string]bool{}}
 	if before != nil {
-		f.since = before.since
+		f.since, f.keys = before.since, before.keys
+		if errors.Is(err, ErrLowDisk) && !errors.Is(before.err, ErrLowDisk) {
+			// Space alone does not settle the failure before this one.
+			f.err = before.err
+		}
+	}
+	for _, e := range entries {
+		f.keys[e.SourceKey] = true
 	}
 	return f
 }
@@ -412,23 +423,24 @@ func (j *Journal) Append(ctx context.Context, ref remote.RunRef, entries ...Entr
 	}
 	var last uint64
 	added := false
-	err := j.record(ctx, "append events", ref, entries[len(entries)-1].SourceKey, func(tx *sql.Tx) (bool, error) {
+	var settled []string
+	err := j.record(ctx, "append events", ref, entries, func(tx *sql.Tx) error {
 		s, err := stream(ctx, tx, ref)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if s.Sealed {
-			return false, ErrSealed
+			return ErrSealed
 		}
 		last = s.LastSeq
 		for i, e := range wire {
 			res, err := tx.ExecContext(ctx, `INSERT INTO source_keys (stream, source_key) VALUES (?, ?) ON CONFLICT DO NOTHING`,
 				s.id, e.SourceKey)
 			if err != nil {
-				return false, err
+				return err
 			}
 			if n, err := res.RowsAffected(); err != nil {
-				return false, err
+				return err
 			} else if n == 0 {
 				continue
 			}
@@ -436,16 +448,28 @@ func (j *Journal) Append(ctx context.Context, ref remote.RunRef, entries ...Entr
 			added = true
 			if _, err := tx.ExecContext(ctx, `INSERT INTO events (stream, seq, source_key, kind, payload, size) VALUES (?, ?, ?, ?, ?, ?)`,
 				s.id, int64(last), e.SourceKey, e.Kind, []byte(e.Payload), sizes[i]); err != nil {
-				return false, err
+				return err
 			}
 		}
-		if !added {
-			// Repeats alone do not show that the append that failed can be
-			// made, unless it turns out to have been made.
-			return j.has(ref, entries), nil
+		if added {
+			if _, err := tx.ExecContext(ctx, `UPDATE streams SET last_seq = ? WHERE id = ?`, int64(last), s.id); err != nil {
+				return err
+			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE streams SET last_seq = ? WHERE id = ?`, int64(last), s.id)
-		return true, err
+		settled, err = j.settled(ctx, tx, ref, s.id)
+		return err
+	}, func() {
+		if added {
+			delete(j.blocked, remote.RunRef{})
+		}
+		if f := j.blocked[ref]; f != nil {
+			for _, key := range settled {
+				delete(f.keys, key)
+			}
+			if len(f.keys) == 0 {
+				delete(j.blocked, ref)
+			}
+		}
 	})
 	if err != nil {
 		return 0, err
@@ -456,12 +480,28 @@ func (j *Journal) Append(ctx context.Context, ref remote.RunRef, entries ...Entr
 	return last, nil
 }
 
-// has reports whether entries hold the end of the append to ref that failed.
-func (j *Journal) has(ref remote.RunRef, entries []Entry) bool {
+// settled returns which entries of the failed appends to ref are recorded, as
+// tx sees it. Neither a repeat nor another entry that could be appended shows
+// that the ones that failed have been.
+func (j *Journal) settled(ctx context.Context, tx *sql.Tx, ref remote.RunRef, id int64) ([]string, error) {
 	j.mu.Lock()
-	defer j.mu.Unlock()
-	f := j.blocked[ref]
-	return f != nil && slices.ContainsFunc(entries, func(e Entry) bool { return e.SourceKey == f.key })
+	var keys []string
+	if f := j.blocked[ref]; f != nil {
+		keys = slices.Collect(maps.Keys(f.keys))
+	}
+	j.mu.Unlock()
+	var recorded []string
+	for _, key := range keys {
+		var has bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM source_keys WHERE stream = ? AND source_key = ?)`,
+			id, key).Scan(&has); err != nil {
+			return nil, err
+		}
+		if has {
+			recorded = append(recorded, key)
+		}
+	}
+	return recorded, nil
 }
 
 func text(s string, max int) bool { return s != "" && len(s) <= max && utf8.ValidString(s) }
@@ -703,8 +743,8 @@ type Health struct {
 }
 
 // Health reports whether the journal can record: an append that failed, until
-// it is made again, any other failed write, until one like it succeeds, and low
-// disk space as it is now.
+// all its entries are recorded, any other failed write, until one like it
+// succeeds, and low disk space as it is now.
 func (j *Journal) Health(ctx context.Context) Health {
 	h := Health{State: remote.StorageOK}
 	j.mu.Lock()
