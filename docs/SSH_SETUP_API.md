@@ -205,6 +205,72 @@ A `problem` is one of those below, or `relay_outdated` (`finish_conversations`:
 an older relay that cannot do this still runs conversations), `check_timeout` or
 `check_failed` (both `retry`).
 
+## Signing in
+
+Has the CLI on the machine sign in to an account there, through its relay. The
+account of this computer is neither used, changed nor copied (`/api/onboarding`
+stays the way to sign in here).
+
+| Request | Answer |
+| --- | --- |
+| `GET /api/ssh/machines/{machine}/runtimes/{runtime}/signin` | `200` `machine`, `destination`, `canonical`, `runtime`, `name`, `disclosure` and `methods`, best first: `action`, `label`, and `terminal` if it works only there. Contacts nothing |
+| `POST /api/ssh/machines/{machine}/runtimes/{runtime}/signin` `{"action"}` | `201` sign-in with its `nonce`, which is given only here. Contacts nothing |
+| `GET /api/ssh/signins/{signin}` | `200` sign-in |
+| `POST /api/ssh/signins/{signin}/confirm` `{"nonce"}` | `202` sign-in |
+| `POST /api/ssh/signins/{signin}/input` `{"nonce","question","value"}` | `204`. `question` is that of the event, or `""` |
+| `POST /api/ssh/signins/{signin}/open` `{"nonce"}` | `204`. Mac app only: opens the event's page in the browser. `502 open_failed` leaves the sign-in as it was |
+| `POST /api/ssh/signins/{signin}/cancel` `{"nonce"}` | `200` sign-in as it ended, once the machine was told |
+
+```json
+{
+  "id": "…", "state": "running", "machine": "m…", "destination": "lab",
+  "canonical": {"user": "dev", "host": "lab.example", "port": 22},
+  "runtime": "codex", "name": "Codex", "action": "codex.device", "label": "Use a device code",
+  "disclosure": "Lunar will sign in to Codex on lab (dev@lab.example). …",
+  "event": {"kind": "browser", "url": "https://auth.openai.com/codex/device", "code": "ABCD-12345"},
+  "terminal": null, "problem": null
+}
+```
+
+- `state`: `confirm` → `running` → `done` or `failed`; `cancelled`; `expired`
+  without a confirmation in 10 minutes (`expiresAt`); or at once `manual`. Poll
+  every second while `running`.
+- Show `disclosure` before the user confirms, and keep the machine in sight of any
+  input: that is where a code or key goes.
+- `event` while `running` is as for a sign-in on this computer: `browser` (open
+  `url`, type `code` there; without a `url`, wait), `input` (`label`, `masked`, and
+  a `url` to get the value from) or `choice` (`choices`, answered with an `action`).
+  Open each new `url` once: a browser with `window.open`, the Mac app with `/open`.
+- `event` when `failed`: `reason` with `detail`, and other methods in `choices`.
+  Reasons are `not_ready` (install or update it first), `failed` (denied, wrong or
+  expired code), `not_signed`, `timeout` (10 minutes), `unsupported_step`,
+  `unsupported_callback`, or one of OpenCode's, such as `login_failed`.
+- `terminal` says how to do it without Lunar: run `connect` in a terminal on this
+  computer, then `run` in the shell that it gives. It is set for `manual` and most
+  failures. With `unsupported_callback` the provider sends the browser to a port of
+  the machine, or its page is there itself, and `connect` forwards that port.
+- `problem` is set instead of `event` when Lunar's side failed: one of those below,
+  or `relay_outdated` (`finish_conversations`), `signin_busy` or `signin_failed`
+  (both `retry`), or `signin_refused` (`open_terminal`: the machine sent a page or
+  code that cannot be shown).
+- `done` means that the CLI says so in a fresh check. No model is asked. The
+  machine has then been checked again, and `/runtimes` is current. After any other
+  end it is checked in the background.
+- A lost connection cancels a sign-in, on both sides. So does removing the machine,
+  and confirming another of the same runtime there. In the Mac app so does
+  switching to another profile: the CLI is stopped, and a late approval at the
+  provider signs nobody in. The page has to begin anew if its profile is shown again. Sign-ins are kept in memory,
+  for 10 minutes after they end, without link and code.
+
+| Status | Error | Meaning |
+| --- | --- | --- |
+| 403 | `wrong_attempt` | Not the nonce of this sign-in |
+| 404 | `signin_not_found`, `machine_not_found`, `not_found` | Unknown, or of another profile; no such runtime or method |
+| 409 | `conflict` | It does not ask for that, or not any more |
+| 409 | `confirmation_invalid`, `confirmation_expired` | |
+| 409 | `identity_changed`, `relay_consent_required` | The destination leads elsewhere than was shown, or the consent is gone |
+| 502 | `connection_lost` | The machine did not take the input |
+
 ## Changes to tools
 
 Installing or updating `tmux`, `claude`, `codex` or `opencode` on a machine. The

@@ -106,6 +106,8 @@ type Supervisor struct {
 	board  *boardServer // nil without agents
 	setups *setups
 	checks chan struct{} // holds an element for each readiness check at work
+
+	signIns *signIns
 }
 
 // Start prepares the layout, takes the lock, removes a socket a dead
@@ -139,6 +141,7 @@ func Start(opts Options) (*Supervisor, error) {
 	}
 	s := &Supervisor{opts: opts, lock: lock, conns: map[*remote.Conn]int{}, lastActive: time.Now(),
 		handover: make(chan struct{}, 1), checks: make(chan struct{}, maxChecks), setups: newSetups()}
+	s.signIns = newSignIns()
 	if err := func() error {
 		if err := l.CheckIdentity(true); err != nil {
 			return err
@@ -301,6 +304,7 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
 	sess := &session{s: s, ready: make(chan struct{}), staging: make(chan struct{}, 1), subscribed: map[remote.RunRef]bool{}}
 	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover, remote.CapabilityReadiness, remote.CapabilitySetup}
+	capabilities = append(capabilities, remote.CapabilitySignIn)
 	if s.agents != nil {
 		capabilities = append(capabilities, remote.CapabilityRuns, remote.CapabilityBoard)
 	}
@@ -340,6 +344,7 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 		}
 	}()
 	<-conn.Done()
+	s.signIns.drop(sess)
 	s.mu.Lock()
 	delete(s.conns, conn)
 	s.lastActive = time.Now()
@@ -402,6 +407,8 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 		return s.pathComplete(ctx, call)
 	case remote.OpReadiness:
 		return c.readiness(ctx, call)
+	case remote.OpSignInStart, remote.OpSignInStatus, remote.OpSignInInput, remote.OpSignInCancel:
+		return c.signIn(ctx, call)
 	case remote.OpSetupPlan:
 		return s.setupPlan(ctx, call)
 	}
@@ -537,6 +544,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	defer s.lock.release()
 	defer s.closeJournal()
 	defer s.stopAgents()
+	defer s.signIns.stop()
 	defer s.setups.stop()
 	tick := min(max(s.opts.Idle/4, 10*time.Millisecond), 15*time.Second)
 	t := time.NewTicker(tick)

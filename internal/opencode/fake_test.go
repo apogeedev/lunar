@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -279,8 +280,13 @@ func fakeServe(args []string) {
 		}
 		mux.ServeHTTP(w, r)
 	})
+	// Listen before saying so: the client connects at once.
+	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		os.Exit(1)
+	}
 	fmt.Printf("opencode server listening on http://127.0.0.1:%s\n", port)
-	if err := http.ListenAndServe("127.0.0.1:"+port, h); err != nil {
+	if err := http.Serve(ln, h); err != nil {
 		os.Exit(1)
 	}
 }
@@ -339,8 +345,16 @@ func fakeTerminalLogin(provider, method string) {
 			fmt.Print("▲  Failed to authorize\r\n└  Done\r\n")
 			return
 		}
-		fmt.Print("◇  Enter your API key\r\n│  ▪▪▪▪\r\n│\r\n│  Verify at https://auth.example.test/verify?s=1\r\n")
+		page := os.Getenv("FAKE_VERIFY_URL")
+		if page == "" {
+			page = "https://auth.example.test/verify?s=1"
+		}
+		fmt.Print("◇  Enter your API key\r\n│  ▪▪▪▪\r\n│\r\n│  Verify at " + page + "\r\n")
 		time.Sleep(300 * time.Millisecond)
+		if os.Getenv("FAKE_NO_BROWSER") != "" { // nobody reached the CLI's own page
+			fmt.Print("▲  Failed to authorize\r\n└  Done\r\n")
+			return
+		}
 	default:
 		fmt.Print("◆  Something unexpected\r\n│  _\r\n└\r\n")
 		select {} // waits until the caller stops it

@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -40,6 +41,7 @@ var (
 	// exchangeFailure is the CLI's explicit outcome for a rejected plugin exchange.
 	exchangeFailure = regexp.MustCompile(`(?i)failed to authorize`)
 	pageURL         = regexp.MustCompile(`https://[^\s"'<>]+`)
+	plainURL        = regexp.MustCompile(`http://[^\s"'<>]+`)
 	// verifyCue marks a provider instruction to open a link. A URL that is
 	// merely echoed from an answer (an enterprise URL field) has no cue.
 	verifyCue = regexp.MustCompile(`(?i)\b(verify|verification|authori[sz]e|authori[sz]ation|approve|sign[ -]?in|log[ -]?in|go to|visit|open|browse|continue (at|in)|activate)\b`)
@@ -133,6 +135,17 @@ func render(raw string) string {
 // answer or the option rows, up to the next blank line) are never candidates
 // and never supply a cue.
 func verificationURL(clean string, sent ...string) string {
+	return introducedURL(clean, pageURL, func(string) bool { return true }, sent)
+}
+
+// loopbackURL returns the first plain HTTP link, introduced in the same way,
+// that leads to the loopback of the machine the CLI runs on. It is never one to
+// open for the user, but tells a headless flow that the method cannot work.
+func loopbackURL(clean string, sent ...string) string {
+	return introducedURL(clean, plainURL, func(u string) bool { _, ok := onboarding.Callback(u); return ok }, sent)
+}
+
+func introducedURL(clean string, link *regexp.Regexp, accept func(string) bool, sent []string) string {
 	prev := ""
 	inPrompt := false
 	for _, l := range strings.Split(clean, "\n") {
@@ -150,10 +163,12 @@ func verificationURL(clean string, sent ...string) string {
 		if inPrompt || echoes(t, sent) {
 			continue
 		}
-		if loc := pageURL.FindStringIndex(t); loc != nil {
+		if loc := link.FindStringIndex(t); loc != nil {
 			around := t[:loc[0]] + " " + t[loc[1]:]
 			if verifyCue.MatchString(around) || (strings.TrimSpace(t[:loc[0]]) == "" && verifyCue.MatchString(prev)) {
-				return strings.TrimRight(t[loc[0]:loc[1]], ".,)")
+				if u := strings.TrimRight(t[loc[0]:loc[1]], ".,)"); accept(u) {
+					return u
+				}
 			}
 		}
 		prev = t
@@ -180,10 +195,9 @@ func echoes(line string, sent []string) bool {
 
 // terminalLogin runs the CLI's login for one plugin API method.
 func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, provider string, m Method, answers map[string]string, name string) error {
-	hint := "In a terminal, run: opencode auth login --provider " + provider
 	master, slave, err := openPty()
 	if err != nil {
-		return step("unsupported_step", "Lunar could not open a private terminal for this sign-in method. "+hint)
+		return manual("Lunar could not open a private terminal for this sign-in method.", provider)
 	}
 	cmd := exec.CommandContext(ctx, h.Path(), "auth", "login", "--provider", provider, "--method", m.Label)
 	cmd.Env = Env{Env: base}.base()
@@ -278,9 +292,18 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 		clean := render(screen.String())
 		if u := verificationURL(clean, typed...); u != "" && u != published {
 			if err := h.Publish(onboarding.Event{Kind: onboarding.EventBrowser, URL: u}); err != nil {
-				return failed(ctx, "login_failed", "The provider returned a sign-in link Lunar will not open.")
+				return unpublished(ctx, err, provider)
 			}
 			published = u
+		} else if u == "" && published == "" {
+			// Only a headless flow refuses the method for such a link. On the
+			// user's own computer the CLI's page works without Lunar's help.
+			if u := loopbackURL(clean, typed...); u != "" {
+				err := h.Publish(onboarding.Event{Kind: onboarding.EventBrowser, URL: u})
+				if se := (*onboarding.StepError)(nil); errors.As(err, &se) {
+					return unpublished(ctx, err, provider)
+				}
+			}
 		}
 		if exchangeFailure.MatchString(clean) {
 			exchangeFailed = true
@@ -294,7 +317,7 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 			return err
 		}
 		if reply == "" {
-			return step("unsupported_step", "This sign-in method has a step Lunar does not know. "+hint)
+			return manual("This sign-in method has a step Lunar does not know.", provider)
 		}
 		if v := strings.TrimSuffix(reply, enter); v != "" && !strings.HasPrefix(v, "\x1b") {
 			typed = append(typed, v)
@@ -335,7 +358,7 @@ func answerPrompt(ctx context.Context, h onboarding.Handle, provider string, m M
 		// The rendered prompt must be the declared type: a select has option
 		// rows, a text prompt has none. Mismatches write nothing.
 		if (d.Type == "select") != (len(p.options) > 0) {
-			return "", step("unsupported_step", "OpenCode asked a different kind of question than this method declares. In a terminal, run: opencode auth login --provider "+provider)
+			return "", manual("OpenCode asked a different kind of question than this method declares.", provider)
 		}
 		used[d.Key] = true
 		v := answers[d.Key]
@@ -380,7 +403,7 @@ func answerPrompt(ctx context.Context, h onboarding.Handle, provider string, m M
 			}
 		}
 		if matches > 1 {
-			return "", step("unsupported_step", "OpenCode listed the same choice twice, so Lunar cannot pick one safely. In a terminal, run: opencode auth login --provider "+provider)
+			return "", manual("OpenCode listed the same choice twice, so Lunar cannot pick one safely.", provider)
 		}
 		if cur < 0 || want < 0 {
 			return "", nil

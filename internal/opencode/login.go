@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,32 @@ import (
 )
 
 func step(reason, detail string) error { return &onboarding.StepError{Reason: reason, Detail: detail} }
+
+// manual is a step that the user can take in a terminal instead.
+func manual(detail, provider string) error {
+	return &onboarding.StepError{Reason: onboarding.ReasonStep, Detail: detail, Command: loginCommand(provider)}
+}
+
+var plainID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/@-]*$`)
+
+// loginCommand leaves the choice of a provider to the CLI if its ID is not one
+// to paste into a shell.
+func loginCommand(provider string) string {
+	if !plainID.MatchString(provider) {
+		return "opencode auth login"
+	}
+	return "opencode auth login --provider " + provider
+}
+
+// unpublished explains why a link was not shown.
+func unpublished(ctx context.Context, err error, provider string) error {
+	if se := (*onboarding.StepError)(nil); errors.As(err, &se) {
+		out := *se
+		out.Command = loginCommand(provider)
+		return &out
+	}
+	return failed(ctx, "login_failed", "The provider returned a sign-in link Lunar will not open.")
+}
 
 const maxAnswer = 512
 
@@ -81,7 +108,7 @@ func Login(base []string, rej *Rejections) onboarding.Driver {
 			for j, o := range ms {
 				if j != mi && norm(o.Label) == norm(m.Label) {
 					srv.Close()
-					return step("unsupported_step", "OpenCode lists more than one sign-in method named \""+m.Label+"\" for "+name+", so Lunar cannot pick the right one. In a terminal, run: opencode auth login --provider "+pid)
+					return manual("OpenCode lists more than one sign-in method named \""+m.Label+"\" for "+name+", so Lunar cannot pick the right one.", pid)
 				}
 			}
 		}
@@ -104,7 +131,7 @@ func Login(base []string, rej *Rejections) onboarding.Driver {
 			srv.Close()
 		default:
 			srv.Close()
-			return step("unsupported_step", "This sign-in method is not supported by Lunar yet. In a terminal, run: opencode auth login --provider "+pid)
+			return manual("This sign-in method is not supported by Lunar yet.", pid)
 		}
 		if err != nil {
 			var se *onboarding.StepError
@@ -237,12 +264,12 @@ func askPrompts(ctx context.Context, h onboarding.Handle, prompts []Prompt) (map
 				ev.Choices = append(ev.Choices, onboarding.Choice{Action: o.Value, Label: o.Label})
 			}
 			if len(ev.Choices) == 0 {
-				return nil, step("unsupported_step", "This sign-in method declares an empty choice. In a terminal, run: opencode auth login")
+				return nil, manual("This sign-in method declares an empty choice.", "")
 			}
 		case "text":
 			ev = onboarding.Event{Kind: onboarding.EventInput, Label: p.Message, Detail: p.Placeholder}
 		default:
-			return nil, step("unsupported_step", "This sign-in method has a step Lunar does not know. In a terminal, run: opencode auth login")
+			return nil, manual("This sign-in method has a step Lunar does not know.", "")
 		}
 		v, err := h.Ask(ctx, ev)
 		if err != nil {
@@ -262,7 +289,7 @@ func oauth(ctx context.Context, h onboarding.Handle, srv *Server, pid string, mi
 		return failed(ctx, "login_failed", "The provider could not start sign-in. Check your answers and try again.")
 	}
 	if err := h.Publish(onboarding.Event{Kind: onboarding.EventBrowser, URL: auth.URL, Detail: auth.Instructions}); err != nil {
-		return failed(ctx, "login_failed", "The provider returned a sign-in link Lunar will not open.")
+		return unpublished(ctx, err, pid)
 	}
 	code := ""
 	if auth.Method == "code" {

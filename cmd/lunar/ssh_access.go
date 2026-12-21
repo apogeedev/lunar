@@ -148,6 +148,10 @@ type sshAccess struct {
 	pending map[string]deploy.Grant
 	// readiness is what the machines were found to have for running agents.
 	readiness map[board.MachineID]*sshReadiness
+	// signIns are those on the machines, by ID (ssh_signin.go).
+	signIns map[string]*sshSignIn
+	// left is the last activation generation whose pages may not sign in any more.
+	left uint64
 	// changes are those of the machines' tools, by ID.
 	changes map[string]*sshChange
 }
@@ -185,6 +189,7 @@ func openSSHAccess(ctx context.Context, root, hint string, store *board.Store, a
 		now: opts.Now, enter: enter, log: log, setups: map[string]*sshSetup{}, pending: map[string]deploy.Grant{},
 		readiness: map[board.MachineID]*sshReadiness{}, changes: map[string]*sshChange{},
 		deploy: &deploy.Deployer{SSH: opts.Client, Assets: opts.Assets, Version: opts.Version, Now: opts.Now}}
+	s.signIns = map[string]*sshSignIn{}
 	s.host = boardhost.New(boardhost.Config{Workspace: root, Run: agents.Run, Notes: agents, Authorize: s.boardAccess, Enter: enter})
 	s.deploy.Config = remote.Config{Limits: runsync.Limits, Capabilities: []string{remote.CapabilityBoard, remote.CapabilityBoardSync}}
 	s.deploy.Serve = func(t deploy.Target) remote.Handler { return s.host.Handler(t.Identity) }
@@ -397,6 +402,7 @@ func (s *sshAccess) Remove(ctx context.Context, id board.MachineID) error {
 		}
 	}
 	s.end(func(st *sshSetup) bool { return st.machine == id })
+	s.endSignIns(func(f *sshSignIn) bool { return f.Machine == id })
 	// Not tied to the request any more. The consent goes first: whatever fails
 	// after that, it does not outlive the wish to remove it.
 	ctx = context.WithoutCancel(ctx)

@@ -285,14 +285,18 @@ func sshErrorCode(err error) (int, string) {
 	case errors.Is(err, board.ErrTargetNotFound):
 		return http.StatusNotFound, "target_not_found"
 	}
+	if status, code := signInErrorCode(err); code != "" {
+		return status, code
+	}
 	if status, code := changeErrorCode(err); code != "" {
 		return status, code
 	}
 	return runtimeErrorCode(err)
 }
 
-// registerSSH serves the SSH aliases and, unless ssh is nil, the machines.
-func registerSSH(mux *http.ServeMux, app appSession, ssh *sshAccess) {
+// registerSSH serves the SSH aliases and, unless ssh is nil, the machines. mac is
+// nil in a browser.
+func registerSSH(mux *http.ServeMux, app appSession, ssh *sshAccess, mac *macApp) {
 	// Suggestions for an SSH destination: only the literal Host aliases of
 	// this server user's OpenSSH configuration, read locally on each request.
 	// Nothing else from the configuration is sent, and nothing is run.
@@ -400,6 +404,7 @@ func registerSSH(mux *http.ServeMux, app appSession, ssh *sshAccess) {
 		v, err := ssh.CheckRuntimes(r.Context(), machineOf(r))
 		answer(w, http.StatusOK, v, err)
 	}))
+	registerSSHSignIns(mux, app, ssh, mac, decode, answer)
 	mux.HandleFunc("GET /api/ssh/machines/{machine}/changes", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		all, err := ssh.Changes(r.Context(), machineOf(r))
 		answer(w, http.StatusOK, map[string]any{"changes": all}, err)
