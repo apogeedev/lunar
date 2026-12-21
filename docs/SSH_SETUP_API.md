@@ -234,8 +234,9 @@ upgrade of the relay does.
   `version` is not below `floor`: whether there is a newer one shows only then.
   `path` and `version` are of the copy there now, and `target` is the version it
   will have, if known. `packages` are all that apt would install or change, each
-  with `name`, `version` and, if it is there already, `before`. The relay changes
-  nothing else, and refuses if these are no longer the same. `prefix`, for `npm`, is
+  with `name`, `version`, `arch` (its architecture, such as `arm64` or `all`) and, if
+  it is there already, `before`. Show all of these. The relay changes nothing else,
+  and refuses if any of them is no longer the same. `prefix`, for `npm`, is
   the directory of npm that the copy is in. Only that one is changed, whatever
   prefix npm's settings name.
 - `plan.method`: `installer`, `npm`, `pnpm`, `bun`, `brew`, `apt`, `snap`,

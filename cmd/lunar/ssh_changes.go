@@ -553,7 +553,7 @@ func outcomeProblem(p remote.SetupPlan, outcome string) *sshProblem {
 		out.Guidance = "The installer finished, but agents would not find " + p.Name + " on the machine." + hint
 	case remote.SetupPlanChanged:
 		out.Code, out.Remedy = "plan_changed", "plan_again"
-		out.Guidance = "The machine’s package lists were refreshed, and installing " + p.Name + " would now change other packages or versions than you confirmed. It was not installed. Review the new plan."
+		out.Guidance = "The machine’s package lists were refreshed, and installing " + p.Name + " would now change other packages, versions or architectures than you confirmed. It was not installed. Review the new plan."
 	case remote.SetupTimeout:
 		out.Guidance = "Changing " + p.Name + " took too long and was stopped." + hint
 	case remote.SetupInterrupted:

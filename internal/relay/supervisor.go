@@ -69,6 +69,7 @@ type Options struct {
 	Environment func()
 
 	osRelease string // toolsetup.Options.OSRelease, in tests
+	setupRoot bool   // toolsetup.Options.UID is 0, in tests
 }
 
 // Supervisor is a running relay: it holds the lock and listens on the socket

@@ -152,7 +152,7 @@ type step struct {
 	// replan runs nothing: it goes on only if the plan would still be the same.
 	replan bool
 	// approved is all that apt-get may do in this step.
-	approved []aptChange
+	approved []remote.SetupPackage
 }
 
 // Plan is a plan with what carries it out.
@@ -286,9 +286,7 @@ func planTmux(ctx context.Context, p *Plan, o Options) {
 		p.Reason = remote.SetupPackagesUnknown
 		return
 	}
-	for _, c := range approved {
-		p.Packages = append(p.Packages, c.SetupPackage)
-	}
+	p.Packages = approved
 	if others {
 		p.Reason = remote.SetupOtherPackages
 		return
@@ -308,16 +306,10 @@ func planTmux(ctx context.Context, p *Plan, o Options) {
 	}
 }
 
-// aptChange is one package that apt would install or change.
-type aptChange struct {
-	remote.SetupPackage
-	arch string
-}
-
 // simulate asks apt-get what it would do to install tmux at version target. The
 // result is nil unless all of that is understood. others is true if it includes
 // more than tmux and packages that are not there yet.
-func (o Options) simulate(ctx context.Context, target string, install []string) (all []aptChange, others bool) {
+func (o Options) simulate(ctx context.Context, target string, install []string) (all []remote.SetupPackage, others bool) {
 	out, err := o.output(ctx, "apt-get", append([]string{"-s"}, install...)...)
 	if err != nil {
 		return nil, false
@@ -331,7 +323,7 @@ func (o Options) simulate(ctx context.Context, target string, install []string) 
 			if m == nil {
 				return nil, false
 			}
-			all, named[m[1]] = append(all, aptChange{remote.SetupPackage{Name: m[1], Version: m[3], Before: m[2]}, m[4]}), true
+			all, named[m[1]] = append(all, remote.SetupPackage{Name: m[1], Version: m[3], Arch: m[4], Before: m[2]}), true
 			if m[1] == "tmux" {
 				found = m[3] == target
 			} else if m[2] != "" {

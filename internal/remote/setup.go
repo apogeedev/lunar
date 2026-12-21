@@ -109,6 +109,8 @@ type SetupSystem struct {
 type SetupPackage struct {
 	Name    string `json:"name"`
 	Version string `json:"version,omitempty"`
+	// Arch is the package's own architecture, as "arm64" or "all".
+	Arch string `json:"arch,omitempty"`
 	// Before is the version there now, if any.
 	Before string `json:"before,omitempty"`
 }

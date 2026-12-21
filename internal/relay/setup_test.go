@@ -257,3 +257,37 @@ func TestSetupEnvironmentUnreadable(t *testing.T) {
 		t.Errorf("readiness %+v", c)
 	}
 }
+
+// TestSetupPackageArchitecture has a dependency change its architecture alone
+// between the plan that the user sees and the one that the relay makes to apply it.
+func TestSetupPackageArchitecture(t *testing.T) {
+	h, opts := setupHome(t)
+	os.Remove(filepath.Join(h, "bin", "tmux"))
+	lists := func(arch string) {
+		t.Helper()
+		must(t, os.WriteFile(filepath.Join(h, "transaction"), []byte("Inst libevent-core-2.1-7 (2.1.12-1 Debian:13/stable ["+arch+"])\n"+
+			"Inst tmux (3.5a-3 Debian:13/stable [arm64])\n"), 0o600))
+	}
+	lists("arm64")
+	must(t, os.WriteFile(filepath.Join(h, "bin", "apt-cache"), []byte("#!/bin/sh\necho '  Candidate: 3.5a-3'\n"), 0o755))
+	must(t, os.WriteFile(filepath.Join(h, "bin", "apt-get"), []byte("#!/bin/sh\n[ \"$1\" = -s ] && exec cat \"$HOME/transaction\"\necho run >> \"$HOME/runs\"\n"), 0o755))
+	opts.Layout, opts.setupRoot = layout(t, idA, h), true
+	running(t, opts)
+	conn := controller(t, opts.Layout)
+	plan, err := remote.PlanSetup(t.Context(), conn, "tmux")
+	must(t, err)
+	if !plan.Automatic || len(plan.Packages) != 2 || plan.Packages[0].Arch != "arm64" {
+		t.Fatalf("plan %+v", plan)
+	}
+	lists("all")
+	_, err = conn.Call(t.Context(), applyCall(t, "op-1", plan))
+	refused(t, err, remote.CodePlanChanged, remote.NotApplied)
+	if n := runsOf(h); n != 0 {
+		t.Errorf("apt-get changed something %d times", n)
+	}
+	again, err := remote.PlanSetup(t.Context(), conn, "tmux")
+	must(t, err)
+	if again.Digest == plan.Digest || again.Packages[0].Arch != "all" {
+		t.Errorf("new plan %+v", again)
+	}
+}

@@ -129,7 +129,7 @@ func (o Options) apt(ctx context.Context, s step, started func(int)) error {
 		if before == "" {
 			before = "-"
 		}
-		fmt.Fprintf(&approved, "%s %s %s %s|", name, before, c.Version, c.arch)
+		fmt.Fprintf(&approved, "%s %s %s %s|", name, before, c.Version, c.Arch)
 	}
 	file := filepath.Join(dir, "check")
 	if err := os.WriteFile(file, fmt.Appendf(nil, aptCheck, dir, approved.String()), 0o600); err != nil {

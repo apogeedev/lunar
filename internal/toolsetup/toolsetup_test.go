@@ -341,7 +341,7 @@ func TestTmuxAsRoot(t *testing.T) {
 	p := h.plan(Tmux)
 	if p.Scope != remote.ScopeSystem || p.Package != "tmux" || p.Target != "3.4-1build1" ||
 		p.Commands[1] != "apt-get install --no-remove --no-install-recommends tmux=3.4-1build1" || !slices.Equal(p.Packages, []remote.SetupPackage{
-		{Name: "libevent-core-2.1-7t64", Version: "2.1.12-stable-9ubuntu2"}, {Name: "tmux", Version: "3.4-1build1"}}) {
+		{Name: "libevent-core-2.1-7t64", Version: "2.1.12-stable-9ubuntu2", Arch: "arm64"}, {Name: "tmux", Version: "3.4-1build1", Arch: "arm64"}}) {
 		t.Errorf("plan %+v", p.SetupPlan)
 	}
 	// apt-get update fails, as with one bad source, and the installation goes on.
@@ -371,6 +371,7 @@ func TestTmuxAfterRefresh(t *testing.T) {
 	for name, fresh := range map[string][2]string{
 		"a newer candidate":    {"3.5-1", newer},
 		"a newer dependency":   {"3.4-1build1", strings.ReplaceAll(transaction, "9ubuntu2", "9ubuntu3")},
+		"another architecture": {"3.4-1build1", strings.Replace(transaction, "[arm64]", "[all]", 1)},
 		"another dependency":   {"3.4-1build1", "Inst libutempter0 (1.2.1-3build1 Ubuntu:24.04/noble [arm64])\n" + transaction},
 		"an upgrade of others": {"3.4-1build1", "Inst libc6 [2.39-0ubuntu8] (2.39-0ubuntu9 Ubuntu:24.04/noble [arm64])\n" + transaction},
 	} {
@@ -491,7 +492,7 @@ func TestTmuxTransactions(t *testing.T) {
 	h.cli("bin/tmux", "echo tmux 3.0a")
 	h.apt("", "1:3.4-1", "Inst tmux [3.0a-2] (1:3.4-1 Debian:13/stable [amd64])\nConf tmux (1:3.4-1 Debian:13/stable [amd64])\n")
 	p := h.plan(Tmux)
-	if !p.Automatic || p.Action != remote.SetupUpdate || !slices.Equal(p.Packages, []remote.SetupPackage{{Name: "tmux", Version: "1:3.4-1", Before: "3.0a-2"}}) {
+	if !p.Automatic || p.Action != remote.SetupUpdate || !slices.Equal(p.Packages, []remote.SetupPackage{{Name: "tmux", Version: "1:3.4-1", Arch: "amd64", Before: "3.0a-2"}}) {
 		t.Errorf("update: %+v", p.SetupPlan)
 	}
 	if r := h.apply(p); r.Outcome != remote.SetupChanged || !strings.Contains(h.log(), " install tmux=1:3.4-1 ") {

@@ -426,9 +426,10 @@ them. The methods were checked against the vendors' pages on 21 December 2026:
   gets a line, as the directories they use are on the relay's PATH; the user's
   terminal may lack them.
 - tmux needs root, so the relay installs it only if it runs as root itself. It never
-  runs sudo. The plan has the version and all packages that `apt-get -s` says would
-  be installed. If it says nothing that the relay understands, or if a package that
-  is there already would change or go, the plan is left to the user. After
+  runs sudo. The plan, and so its digest, has all packages that `apt-get -s` says
+  would be installed, each with its version and architecture. If it says nothing that
+  the relay understands, or if a package that is there already would change or go,
+  the plan is left to the user. After
   `apt-get update` the relay plans again, and goes on only if the plan is the same.
   A simulation holds no lock, so the installation has a `DPkg::Pre-Install-Pkgs`
   hook too. apt-get runs it with its lock held and its decision made, before dpkg
