@@ -152,5 +152,9 @@ runs in the background. Read it until `state` settles, about every 300 ms.
   again before the launch is sent.
 - `sshAccess.Lease(ctx, machine)` gives the connection. The directory still has to
   pass `remote.ValidateDir` before each launch.
+- Agents get their board access from the connection itself: `sshAccess` serves
+  [`board.run`](SSH_RELAY_PROTOCOL.md#board-access) on each one, for the runs that
+  `runs.ReserveRemote` reserved there. A launch needs a relay with
+  `remote.CapabilityBoard`, and `launch.RemoteKickoff(card)` as its `system` text.
 - `applicationOptions.SSH` takes the connector, for fake transports, and the
   inventory of runs that need a connection, by default none.

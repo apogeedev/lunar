@@ -2,7 +2,10 @@ package remote
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
+	"unicode/utf8"
 )
 
 // Operations a relay serves in protocol version 1. A relay answers any other
@@ -197,4 +200,60 @@ type PathInfo struct {
 type PathSuggestions struct {
 	Names     []string `json:"names"`
 	Truncated bool     `json:"truncated,omitempty"`
+}
+
+// Board access, announced by CapabilityBoard, lets the agents of a relay use the
+// board of the profile it belongs to. It is the one operation that the relay asks
+// of the controller. The controller decides on each call whether the run may; the
+// relay says only which run asks.
+const (
+	// CapabilityBoard is advertised by a controller that serves OpBoard, and by a
+	// relay that gives its agents a bdd command that uses it.
+	CapabilityBoard = "board.v1"
+	// OpBoard runs one bdd command on the board. Call.Operation is required and
+	// new for each command, and Call.Run names the run that asks. Args:
+	// BoardArgs. Result: BoardResult, also of a command that failed. An error
+	// with NotApplied means that nothing was run. The relay never repeats a call
+	// that may have arrived, and a repeated Operation is not run again: it is
+	// CodeOperationReused.
+	OpBoard = "board.run"
+
+	// Limits of one command, in bytes. In JSON it then fits MaxFrameLimit.
+	MaxBoardArgs   = 256 << 10 // the arguments together
+	MaxBoardArgc   = 1024      // how many arguments
+	MaxBoardInput  = 8 << 20   // stdin
+	MaxBoardOutput = 8 << 20   // stdout and stderr together
+)
+
+// BoardArgs is a bdd command: the arguments after its name, and its stdin.
+type BoardArgs struct {
+	Args  []string `json:"args"`
+	Stdin []byte   `json:"stdin,omitempty"`
+}
+
+// Validate checks a against the limits.
+func (a BoardArgs) Validate() error {
+	size := 0
+	for _, arg := range a.Args {
+		if !utf8.ValidString(arg) {
+			return errors.New("an argument is not valid UTF-8")
+		}
+		size += len(arg)
+	}
+	switch {
+	case len(a.Args) > MaxBoardArgc:
+		return fmt.Errorf("more than %d arguments", MaxBoardArgc)
+	case size > MaxBoardArgs:
+		return fmt.Errorf("the arguments are over %d KiB; pass long text with --stdin", MaxBoardArgs>>10)
+	case len(a.Stdin) > MaxBoardInput:
+		return fmt.Errorf("the input is over %d MiB", MaxBoardInput>>20)
+	}
+	return nil
+}
+
+// BoardResult is what a bdd command did.
+type BoardResult struct {
+	Exit   int    `json:"exit"`
+	Stdout []byte `json:"stdout,omitempty"`
+	Stderr []byte `json:"stderr,omitempty"`
 }

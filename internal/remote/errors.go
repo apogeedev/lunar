@@ -42,6 +42,11 @@ const (
 	// That request's outcome is what operation.status answers.
 	CodeOperationReused = "operation_reused"
 
+	// Board access.
+
+	// CodeNotAuthorized refuses a run that may not use the board, or no longer.
+	CodeNotAuthorized = "not_authorized"
+
 	// Event streams.
 
 	// CodeHistoryGone refuses a cursor whose following events were already

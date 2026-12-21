@@ -180,7 +180,7 @@ func (a *agents) ready() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.runs, a.unsealed, a.unsettled = m, unsealed, unsettled
-	a.control = launch.New(m, nil, launch.Options{Adapters: a.adapters})
+	a.control = launch.New(m, nil, launch.Options{Adapters: a.adapters, Environment: a.layout.giveBdd})
 	return nil
 }
 
@@ -292,6 +292,9 @@ func (a *agents) forward(ctx context.Context, runID string) error {
 		if err := j.Seal(ctx, ref); err != nil {
 			return err
 		}
+	}
+	if err := a.layout.takeBdd(runID); err != nil {
+		return err
 	}
 	a.mu.Lock()
 	delete(a.unsealed, runID)

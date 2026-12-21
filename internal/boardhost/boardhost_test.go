@@ -1,0 +1,306 @@
+package boardhost
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/apogeedev/bdd"
+	"github.com/apogeedev/bdd/cli"
+
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/runs"
+)
+
+var here = remote.Identity{Installation: "i1", Machine: "m1"}
+
+type lab struct {
+	t       *testing.T
+	root    string
+	runs    *runs.Manager
+	host    *Host
+	mu      sync.Mutex
+	refusal error
+	ops     int
+}
+
+func newLab(t *testing.T, change func(*Config)) *lab {
+	t.Helper()
+	l := &lab{t: t, root: t.TempDir()}
+	db, err := bdd.Init(t.Context(), bdd.InitOptions{DBPath: filepath.Join(mkdir(t, l.root, ".bdd"), "bdd.sqlite"), Prefix: "lab"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if l.runs, err = runs.Open(t.Context(), l.root, runs.Options{SocketDir: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.runs.Close() })
+	cfg := Config{Workspace: l.root, Run: l.runs.Run, Authorize: func(_ context.Context, machine string) error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if machine != here.Machine {
+			return errors.New("another machine")
+		}
+		return l.refusal
+	}}
+	if change != nil {
+		change(&cfg)
+	}
+	l.host = New(cfg)
+	t.Cleanup(l.host.Close)
+	return l
+}
+
+func mkdir(t *testing.T, elem ...string) string {
+	t.Helper()
+	dir := filepath.Join(elem...)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func (l *lab) reserve(card string) runs.Run {
+	l.t.Helper()
+	run, err := l.runs.ReserveRemote(l.t.Context(), runs.Spec{CardID: card, Runtime: "claude", Mode: "auto"},
+		runs.RemoteTarget{Installation: here.Installation, Machine: here.Machine, Target: "t1", Label: "lab", Cwd: "/work"}, "k", nil)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return run
+}
+
+func (l *lab) call(ref remote.RunRef, stdin string, args ...string) remote.Call {
+	raw, err := json.Marshal(remote.BoardArgs{Args: args, Stdin: []byte(stdin)})
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.ops++
+	return remote.Call{Op: remote.OpBoard, Operation: "op" + strings.Repeat("x", l.ops), Run: &ref, Args: raw}
+}
+
+func (l *lab) serve(id remote.Identity, call remote.Call) (remote.BoardResult, error) {
+	reply, err := l.host.Handler(id).ServeCall(l.t.Context(), call)
+	var r remote.BoardResult
+	if err == nil {
+		err = json.Unmarshal(reply.Result, &r)
+	}
+	return r, err
+}
+
+// do runs a command that must be allowed.
+func (l *lab) do(run runs.Run, stdin string, args ...string) remote.BoardResult {
+	l.t.Helper()
+	r, err := l.serve(here, l.call(run.Remote.Ref(run.ID), stdin, args...))
+	if err != nil {
+		l.t.Fatalf("%q: %v", args, err)
+	}
+	return r
+}
+
+func (l *lab) refused(err error, code string, outcome remote.Outcome) {
+	l.t.Helper()
+	var e *remote.Error
+	if !errors.As(err, &e) || e.Code != code || e.Outcome != outcome {
+		l.t.Fatalf("%v; want %s (%s)", err, code, outcome)
+	}
+}
+
+func (l *lab) cards() string {
+	l.t.Helper()
+	var out strings.Builder
+	cli.Runner{Workspace: l.root, Actor: "test", Stdout: &out, Profile: cli.ProfileDelegated}.Run(l.t.Context(), []string{"list", "--all"})
+	return out.String()
+}
+
+func TestOnlyALiveRunOfTheRelayMayUseTheBoard(t *testing.T) {
+	l := newLab(t, nil)
+	run, other := l.reserve("card1"), l.reserve("card2")
+	ref := run.Remote.Ref(run.ID)
+	create := []string{"create", "from afar", "--description", "d"}
+
+	for name, id := range map[string]remote.Identity{
+		"profile": {Installation: "i2", Machine: "m1"}, "machine": {Installation: "i1", Machine: "m2"},
+	} {
+		_, err := l.serve(id, l.call(ref, "", create...))
+		t.Log(name)
+		l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
+	}
+	for _, bad := range []remote.RunRef{{Run: "nobody", Generation: 1}, {Run: run.ID, Generation: 2}} {
+		_, err := l.serve(here, l.call(bad, "", create...))
+		l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
+	}
+	noRun := l.call(ref, "", create...)
+	noRun.Run = nil
+	_, err := l.serve(here, noRun)
+	l.refused(err, remote.CodeInvalidArgs, remote.NotApplied)
+	launch := l.call(ref, "", create...)
+	launch.Op = remote.OpLaunch
+	_, err = l.serve(here, launch)
+	l.refused(err, remote.CodeUnsupportedOp, remote.NotApplied)
+
+	// The user takes the trust back, and gives it again.
+	l.mu.Lock()
+	l.refusal = errors.New("revoked")
+	l.mu.Unlock()
+	_, err = l.serve(here, l.call(ref, "", create...))
+	l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
+	l.mu.Lock()
+	l.refusal = nil
+	l.mu.Unlock()
+	if out := l.cards(); strings.Contains(out, "from afar") {
+		t.Fatalf("a refused command ran: %s", out)
+	}
+	if r := l.do(run, "", create...); r.Exit != 0 {
+		t.Fatalf("%d %s", r.Exit, r.Stderr)
+	}
+
+	// The end of a run, whichever way, ends its access and no other's.
+	if _, err := l.runs.OrphanRemote(t.Context(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = l.serve(here, l.call(ref, "", "list"))
+	l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
+	st := remote.RunStatus{Run: other.Remote.Ref(other.ID), State: remote.RunReady, Operation: other.Remote.Operation}
+	if _, err := l.runs.ObserveRemote(t.Context(), other.ID, "relay1", st); err != nil {
+		t.Fatal(err)
+	}
+	if r := l.do(other, "", "list"); r.Exit != 0 || !strings.Contains(string(r.Stdout), "from afar") {
+		t.Fatalf("%+v", r)
+	}
+	st.State = remote.RunEnded
+	if _, err := l.runs.ObserveRemote(t.Context(), other.ID, "relay1", st); err != nil {
+		t.Fatal(err)
+	}
+	_, err = l.serve(here, l.call(other.Remote.Ref(other.ID), "", "list"))
+	l.refused(err, remote.CodeNotAuthorized, remote.NotApplied)
+}
+
+func TestDelegatedCommandsStayOnTheBoard(t *testing.T) {
+	l := newLab(t, nil)
+	run := l.reserve("card1")
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("private words"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BDD_ACTOR", "ambient")
+	t.Setenv("BDD_WORKSPACE", t.TempDir())
+
+	r := l.do(run, "", "create", "a card", "--description", "d", "--json")
+	var card struct{ ID string }
+	if r.Exit != 0 || json.Unmarshal(r.Stdout, &card) != nil || card.ID == "" {
+		t.Fatalf("%d %s %s", r.Exit, r.Stdout, r.Stderr)
+	}
+	for _, args := range [][]string{
+		{"list", "--workspace", t.TempDir()}, {"list", "-C", "/"}, {"list", "--actor=me"},
+		{"init", t.TempDir()}, {"snapshot"}, {"restore", secret, "--force"},
+		{"create", "x", "--description-file", secret},
+		{"attachment", "add", card.ID, secret},
+		{"config", "set", "hooks.enabled", "true"},
+	} {
+		r := l.do(run, "", args...)
+		if r.Exit != cli.ExitUsage || len(r.Stdout) != 0 || len(r.Stderr) == 0 || strings.Contains(string(r.Stderr), "private words") {
+			t.Errorf("%q: %d %s %s", args, r.Exit, r.Stdout, r.Stderr)
+		}
+	}
+	if r := l.do(run, "", "show", "lab-none"); r.Exit != cli.ExitNotFound || len(r.Stderr) == 0 {
+		t.Errorf("%d %s", r.Exit, r.Stderr)
+	}
+	if r := l.do(run, "line one\nline two\n", "note", card.ID, "--stdin"); r.Exit != 0 {
+		t.Errorf("%d %s", r.Exit, r.Stderr)
+	}
+	data := "\x00\xff binary"
+	r = l.do(run, data, "attachment", "add", card.ID, "-", "--filename", "f.bin", "--json")
+	var att struct{ UUID string }
+	if json.Unmarshal(r.Stdout, &att); r.Exit != 0 || att.UUID == "" {
+		t.Fatalf("%d %s %s", r.Exit, r.Stdout, r.Stderr)
+	}
+	if r := l.do(run, "", "attachment", "show", att.UUID, "--data"); string(r.Stdout) != data {
+		t.Errorf("attachment %q %s", r.Stdout, r.Stderr)
+	}
+	if out := string(l.do(run, "", "show", card.ID).Stdout); !strings.Contains(out, "line two") ||
+		!strings.Contains(out, Actor(run)) || strings.Contains(out, "ambient") {
+		t.Errorf("card:\n%s", out)
+	}
+	if r := l.do(run, "", "delete", card.ID, "--force"); r.Exit != 0 || strings.Contains(l.cards(), card.ID) {
+		t.Errorf("delete: %d %s", r.Exit, r.Stderr)
+	}
+}
+
+func TestAnOperationRunsOnce(t *testing.T) {
+	l := newLab(t, nil)
+	run := l.reserve("card1")
+	call := l.call(run.Remote.Ref(run.ID), "", "create", "only one", "--description", "d")
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ran := 0
+	for range 6 {
+		wg.Go(func() {
+			_, err := l.serve(here, call)
+			var e *remote.Error
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				ran++
+			} else if !errors.As(err, &e) || e.Code != remote.CodeOperationReused || e.Outcome != remote.Unknown {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := strings.Count(l.cards(), "only one"); ran != 1 || n != 1 {
+		t.Fatalf("ran %d times, %d cards", ran, n)
+	}
+}
+
+// Revoke and Close leave no command behind, also one that was waiting.
+func TestRevokeAndCloseEndWaitingCommands(t *testing.T) {
+	entered := make(chan struct{}, 8)
+	l := newLab(t, func(c *Config) {
+		c.Enter = func(ctx context.Context) (func(), error) {
+			entered <- struct{}{}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+	})
+	run := l.reserve("card1")
+	for _, end := range []func(){func() { l.host.Revoke(here.Machine) }, l.host.Close} {
+		call := l.call(run.Remote.Ref(run.ID), "", "create", "late", "--description", "d")
+		errs := make(chan error, 1)
+		go func() { _, err := l.serve(here, call); errs <- err }()
+		<-entered
+		l.host.Revoke("m2") // another machine's
+		select {
+		case err := <-errs:
+			t.Fatal(err)
+		case <-time.After(20 * time.Millisecond):
+		}
+		end()
+		l.refused(<-errs, remote.CodeBusy, remote.NotApplied)
+	}
+	_, err := l.serve(here, l.call(run.Remote.Ref(run.ID), "", "list"))
+	l.refused(err, remote.CodeClosing, remote.NotApplied)
+	if strings.Contains(l.cards(), "late") {
+		t.Fatal("a cancelled command ran")
+	}
+}
+
+func TestOutputIsBounded(t *testing.T) {
+	o := &output{left: 5}
+	out, errs := o.to(&o.stdout), o.to(&o.stderr)
+	out.Write([]byte("abc"))
+	errs.Write([]byte("de"))
+	if o.over {
+		t.Fatal("over at the limit")
+	}
+	if n, err := out.Write([]byte("f")); n != 1 || err != nil || !o.over || o.stdout.String() != "abc" {
+		t.Fatalf("%d, %v, %+v", n, err, o)
+	}
+}

@@ -67,19 +67,25 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return attach(args[1:], stdin, stdout, stderr)
 	case "serve":
 		return serve(args[1:], stderr)
+	case "bdd":
+		// The bdd command of a run, through the script the relay gave it.
+		if len(args) > 1 {
+			return relay.Bdd(args[1], args[2:], stdin, stdout, stderr)
+		}
 	case "version":
 		return version(stdout)
 	case "help", "-h", "--help":
 		fmt.Fprintln(stdout, usage)
 		return exitOK
 	}
-	fmt.Fprintf(stderr, "lunar-relay: unknown command %q\n%s\n", args[0], usage)
+	fmt.Fprintf(stderr, "lunar-relay: unknown command or missing arguments: %q\n%s\n", args[0], usage)
 	return exitUsage
 }
 
 const usage = `usage:
   lunar-relay attach --installation ID --machine ID [--hint NAME]
   lunar-relay serve  --installation ID --machine ID [--hint NAME] [--ready-fd N]
+  lunar-relay bdd    DIRECTORY [ARGUMENT...]   (run by the bdd command of an agent)
   lunar-relay version`
 
 // common are the flags attach and serve share.

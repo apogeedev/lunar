@@ -75,9 +75,9 @@ type Supervisor struct {
 	mu         sync.Mutex
 	ln         *net.UnixListener
 	lnIno      uint64
-	acceptDone chan struct{} // closed when ln's accept loop has returned
-	pending    int           // connections accepted and still in their handshake
-	conns      map[*remote.Conn]struct{}
+	acceptDone chan struct{}        // closed when ln's accept loop has returned
+	pending    int                  // connections accepted and still in their handshake
+	conns      map[*remote.Conn]int // with the value of served when it attached
 	lastActive time.Time
 	served     int // connections ever accepted, to notice one during exit
 	// handingOver is set from a granted handover until the relay exits or
@@ -95,7 +95,8 @@ type Supervisor struct {
 	journal   *journal.Journal // nil until it could be opened
 	stopped   bool             // the lock is being released: open it no more
 
-	agents *agents // nil without adapters
+	agents *agents      // nil without adapters
+	board  *boardServer // nil without agents
 }
 
 // Start prepares the layout, takes the lock, removes a socket a dead
@@ -124,7 +125,7 @@ func Start(opts Options) (*Supervisor, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Supervisor{opts: opts, lock: lock, conns: map[*remote.Conn]struct{}{}, lastActive: time.Now(),
+	s := &Supervisor{opts: opts, lock: lock, conns: map[*remote.Conn]int{}, lastActive: time.Now(),
 		handover: make(chan struct{}, 1)}
 	if err := func() error {
 		if err := l.CheckIdentity(true); err != nil {
@@ -146,6 +147,10 @@ func Start(opts Options) (*Supervisor, error) {
 		}
 		if len(opts.Adapters) > 0 {
 			s.agents = newAgents(l, opts.Adapters, s.Journal, opts.Logf)
+			if s.board, err = startBoard(s); err != nil {
+				s.agents.start() // for stop
+				return err
+			}
 			s.agents.start()
 		}
 		return s.listen()
@@ -161,6 +166,9 @@ func Start(opts Options) (*Supervisor, error) {
 
 // stopAgents ends the work on the agents, which go on in tmux.
 func (s *Supervisor) stopAgents() {
+	if s.board != nil {
+		s.board.stop()
+	}
 	if s.agents != nil {
 		s.agents.stop()
 	}
@@ -177,40 +185,48 @@ func newInstance() (string, error) {
 	return "r" + hex.EncodeToString(b[:]), nil
 }
 
-// listen binds the socket afresh. The caller holds the lock, so anything at
-// the socket path is a dead supervisor's, or was put there by the user: it is
-// removed, unless it is a directory.
+// listen binds the socket afresh and serves it.
 func (s *Supervisor) listen() error {
-	path := s.opts.Layout.Socket
-	if fi, err := os.Lstat(path); err == nil {
-		if fi.IsDir() {
-			return &UnsafeError{Path: path, Reason: "is a directory, expected a socket"}
-		}
-		if err := os.Remove(path); err != nil {
-			return fmt.Errorf("remove stale relay socket: %w", err)
-		}
-		s.opts.Logf("removed a stale socket at %s", path)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("inspect relay socket: %w", err)
-	}
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	ln, ino, err := bind(s.opts.Layout.Socket, s.opts.Logf)
 	if err != nil {
-		return fmt.Errorf("listen on relay socket: %w", err)
-	}
-	ln.SetUnlinkOnClose(false)
-	if err := os.Chmod(path, 0o600); err != nil {
-		ln.Close()
-		return fmt.Errorf("restrict relay socket: %w", err)
-	}
-	ino, err := inode(path)
-	if err != nil {
-		ln.Close()
 		return err
 	}
 	done := make(chan struct{})
 	s.ln, s.lnIno, s.acceptDone = ln, ino, done
 	go s.acceptLoop(ln, done)
 	return nil
+}
+
+// bind listens at path, and returns the socket's inode. The caller holds the
+// lock, so anything there is a dead supervisor's, or was put there by the user: it
+// is removed, unless it is a directory.
+func bind(path string, logf func(string, ...any)) (*net.UnixListener, uint64, error) {
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.IsDir() {
+			return nil, 0, &UnsafeError{Path: path, Reason: "is a directory, expected a socket"}
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, 0, fmt.Errorf("remove stale relay socket: %w", err)
+		}
+		logf("removed a stale socket at %s", path)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, 0, fmt.Errorf("inspect relay socket: %w", err)
+	}
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return nil, 0, fmt.Errorf("listen on relay socket: %w", err)
+	}
+	ln.SetUnlinkOnClose(false)
+	if err := os.Chmod(path, 0o600); err != nil {
+		ln.Close()
+		return nil, 0, fmt.Errorf("restrict relay socket: %w", err)
+	}
+	ino, err := inode(path)
+	if err != nil {
+		ln.Close()
+		return nil, 0, err
+	}
+	return ln, ino, nil
 }
 
 func inode(path string) (uint64, error) {
@@ -270,7 +286,7 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 	sess := &session{s: s, ready: make(chan struct{}), staging: make(chan struct{}, 1), subscribed: map[remote.RunRef]bool{}}
 	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover}
 	if s.agents != nil {
-		capabilities = append(capabilities, remote.CapabilityRuns)
+		capabilities = append(capabilities, remote.CapabilityRuns, remote.CapabilityBoard)
 	}
 	conn, err := remote.Accept(ctx, c, remote.Config{
 		Identity:     s.opts.Layout.Identity,
@@ -292,7 +308,7 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 		return
 	}
 	s.lastActive = time.Now()
-	s.conns[conn] = struct{}{}
+	s.conns[conn] = s.served
 	s.mu.Unlock()
 	s.opts.Logf("controller attached (%d attached)", s.attached())
 	sess.conn = conn
@@ -518,9 +534,12 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 }
 
-// keepSocket listens again when the socket path no longer leads to this
+// keepSocket listens again when a socket path no longer leads to this
 // supervisor's socket, as after a temporary-file cleaner removed it.
 func (s *Supervisor) keepSocket() {
+	if s.board != nil {
+		s.board.keep()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ino, err := inode(s.opts.Layout.Socket); err == nil && ino == s.lnIno {
