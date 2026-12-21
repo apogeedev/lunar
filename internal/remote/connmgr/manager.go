@@ -24,6 +24,7 @@ type Manager struct {
 	connectors map[string]Connector
 	sweep      Timer
 	pending    []Snapshot
+	doomed     []Link // detached links awaiting Close once the lock is released
 	rev        uint64
 	outbox     []Snapshot
 	delivering bool
@@ -99,6 +100,8 @@ func New(cfg Config) *Manager {
 
 // unlock releases the lock and then reports the changes made under it.
 func (m *Manager) unlock() {
+	doomed := m.doomed
+	m.doomed = nil
 	if m.cfg.Notify != nil && len(m.pending) > 0 {
 		m.outbox = append(m.outbox, m.pending...)
 		if !m.delivering {
@@ -108,7 +111,17 @@ func (m *Manager) unlock() {
 	}
 	m.pending = nil
 	m.mu.Unlock()
+	// Closing a link can wait on the network, so it happens only after the
+	// lock is released and never stalls other machines. Callers that tear
+	// down still return only after the links are closed.
+	for _, l := range doomed {
+		l.Close()
+	}
 }
+
+// discard detaches a link for closing; the close runs when the lock is
+// released by unlock.
+func (m *Manager) discard(l Link) { m.doomed = append(m.doomed, l) }
 
 // deliver hands changes to Notify one at a time, in the order they were made,
 // off the caller's goroutine so a slow consumer delays nobody else.
@@ -401,7 +414,7 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	case m.entries[e.key] != e || m.closed:
 		// Stopped or removed while connecting: leave nothing behind.
 		if link != nil {
-			link.Close()
+			m.discard(link)
 		}
 		a.err = errors.Join(ErrClosed, err)
 		if cancelled {
@@ -410,7 +423,7 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	case cancelled || err != nil && errors.Is(err, context.Canceled):
 		// A link that arrived after the cancel is discarded like one that never came.
 		if link != nil {
-			link.Close()
+			m.discard(link)
 		}
 		if e.state == Probing {
 			// Only an attempt that still owns the state restores it: a transport loss
@@ -425,7 +438,7 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 			// The fresh check failed, so the link it was meant to confirm cannot be trusted.
 			e.link = nil
 			m.stopIdle(e)
-			l.Close()
+			m.discard(l)
 		}
 		st, p, retry := classify(err)
 		e.state, e.problem, e.retryable = st, &p, retry
@@ -445,12 +458,12 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 		m.stopRetry(e)
 		if old := e.link; old != nil && a.probe && !closedLink(old) {
 			// The check passed: keep the link in use, drop the probe's.
-			link.Close()
+			m.discard(link)
 			link = old
 		} else {
 			if old != nil {
 				e.link = nil
-				old.Close()
+				m.discard(old)
 			}
 			e.link = link
 			go m.watch(e, link)
@@ -610,7 +623,7 @@ func (m *Manager) idleDue(e *entry, gen int) {
 	}
 	l := e.link
 	e.link = nil
-	l.Close()
+	m.discard(l)
 	m.changed(e)
 }
 
@@ -828,7 +841,7 @@ func (m *Manager) drop(k Key) {
 	}
 	if l := e.link; l != nil {
 		e.link = nil
-		l.Close()
+		m.discard(l)
 	}
 	delete(m.entries, k)
 }

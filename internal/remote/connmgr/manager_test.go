@@ -89,6 +89,8 @@ func eventually(t *testing.T, what string, ok func() bool) {
 }
 
 type fakeLink struct {
+	gate   chan struct{} // when set, Close blocks until it is closed
+	begun  chan struct{} // when set, closed as Close starts
 	done   chan struct{}
 	once   sync.Once
 	closed atomic.Bool
@@ -97,6 +99,12 @@ type fakeLink struct {
 func newLink() *fakeLink                  { return &fakeLink{done: make(chan struct{})} }
 func (l *fakeLink) Done() <-chan struct{} { return l.done }
 func (l *fakeLink) Close() error {
+	if l.begun != nil {
+		close(l.begun)
+	}
+	if l.gate != nil {
+		<-l.gate
+	}
 	l.closed.Store(true)
 	l.once.Do(func() { close(l.done) })
 	return nil
@@ -1738,5 +1746,48 @@ func TestInlineLossIsNotifiedBeforeTheWatcherResumes(t *testing.T) {
 			close(release)
 			t.Fatal("no Disconnected notification while the watcher was paused")
 		}
+	}
+}
+
+func TestSlowLinkCloseDoesNotStallOtherProfiles(t *testing.T) {
+	l := newLab(t, nil)
+	k, other := l.add("stop", "m"), l.add("keep", "m")
+	slow := newLink()
+	slow.gate, slow.begun = make(chan struct{}), make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) { return slow, nil }
+	l.mu.Unlock()
+	lease, err := l.m.Acquire(context.Background(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	stopped := make(chan struct{})
+	go func() { l.m.StopProfile("stop"); close(stopped) }()
+	select {
+	case <-slow.begun:
+	case <-time.After(5 * time.Second):
+		t.Fatal("close never started")
+	}
+	answered := make(chan struct{})
+	go func() { l.m.Snapshot(other); l.m.Snapshots("keep"); close(answered) }()
+	select {
+	case <-answered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("another profile stalled behind a slow link close")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("StopProfile returned before the link finished closing")
+	default:
+	}
+	close(slow.gate)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopProfile did not finish")
+	}
+	if !slow.closed.Load() {
+		t.Fatal("link not closed")
 	}
 }
