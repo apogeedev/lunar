@@ -34,7 +34,8 @@ import (
 //
 // Three things are asked for separately: installing the relay, trusting the
 // machine's agents with the board, and changing its runtimes. A setup asks for
-// the first two, each by name. Nothing here grants the third.
+// the first two, each by name. The third is never granted for good: each change
+// is confirmed by itself (ssh_changes.go).
 //
 // A setup first tests, which changes nothing on the machine. It then waits for
 // a confirmation, unless the machine it found is one that the user has already
@@ -151,6 +152,8 @@ type sshAccess struct {
 	signIns map[string]*sshSignIn
 	// left is the last activation generation whose pages may not sign in any more.
 	left uint64
+	// changes are those of the machines' tools, by ID.
+	changes map[string]*sshChange
 }
 
 // openSSHAccess connects to nothing.
@@ -184,8 +187,8 @@ func openSSHAccess(ctx context.Context, root, hint string, store *board.Store, a
 	}
 	s := &sshAccess{board: store, agents: agents, consent: agreed, installation: string(installation), hint: hint,
 		now: opts.Now, enter: enter, log: log, setups: map[string]*sshSetup{}, pending: map[string]deploy.Grant{},
-		readiness: map[board.MachineID]*sshReadiness{},
-		deploy:    &deploy.Deployer{SSH: opts.Client, Assets: opts.Assets, Version: opts.Version, Now: opts.Now}}
+		readiness: map[board.MachineID]*sshReadiness{}, changes: map[string]*sshChange{},
+		deploy: &deploy.Deployer{SSH: opts.Client, Assets: opts.Assets, Version: opts.Version, Now: opts.Now}}
 	s.signIns = map[string]*sshSignIn{}
 	s.host = boardhost.New(boardhost.Config{Workspace: root, Run: agents.Run, Authorize: s.boardAccess, Enter: enter})
 	s.deploy.Config = remote.Config{Limits: runsync.Limits, Capabilities: []string{remote.CapabilityBoard}}
@@ -407,6 +410,7 @@ func (s *sshAccess) Remove(ctx context.Context, id board.MachineID) error {
 	s.manager.Remove(s.key(id))
 	s.mu.Lock()
 	delete(s.readiness, id)
+	s.forgetChanges(id)
 	s.mu.Unlock()
 	return s.board.RemoveRemoteMachine(ctx, id)
 }
