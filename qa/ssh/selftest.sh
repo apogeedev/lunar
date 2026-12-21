@@ -174,6 +174,16 @@ eq "PATH wrapper runs a non-interactive command, no agent forwarded" \
   "lunar /home/lunar noagent notty"
 eq "remote exit status is passed back" "$(rssh main 'exit 7'; echo $?)" 7
 
+# Exercise the SSH guide's batch and directory checks with the pinned lab key.
+rssh main -o BatchMode=yes true || fail "guide: batch connection"
+rssh main 'test -d "$HOME/work/beta folder" && test -x "$HOME/work/beta folder"' ||
+  fail "guide: directory with a space is not accessible"
+if rssh empty 'test -d "$HOME/work/beta folder" && test -x "$HOME/work/beta folder"'; then
+  fail "guide: missing directory passed the access check"
+fi
+rssh main 'command -v tmux' >/dev/null || fail "guide: tmux missing from noninteractive PATH"
+ok "guide: batch connection, valid and missing directories, noninteractive PATH"
+
 # Authentication: only the lab's key, only the lab user.
 # IdentityFile adds up across config sources, so the stranger's attempt uses no
 # config at all.

@@ -9,6 +9,7 @@ import (
 func TestValidateDestination(t *testing.T) {
 	for _, ok := range []string{
 		"box", "build-01", "host.example.com", "user@host.example.com", "deploy_bot@10.0.0.5",
+		"lunar-lab-main", "dev@build.example.com", // SSH guide examples
 		"::1", "user@fe80::1", "bücher.example", "ユーザー@ホスト", "a",
 		strings.Repeat("a", MaxDestinationBytes),
 	} {
@@ -66,6 +67,8 @@ func TestParseDir(t *testing.T) {
 	}{
 		{"/", "/", Root},
 		{"/srv/app", "/srv/app", Root},
+		{"~/work/beta folder", "~/work/beta folder", Home},
+		{"work/alpha", "~/work/alpha", Home},
 		{"//srv//app/./", "/srv/app", Root},
 		{"/srv/../etc", "/srv/../etc", Root},
 		{"~", "~", Home},

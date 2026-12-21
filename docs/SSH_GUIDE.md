@@ -1,0 +1,198 @@
+# Run agents on SSH machines
+
+Lunar.app and the browser UI served by `lunar` can run Claude Code, Codex and
+OpenCode in an existing directory on a Linux machine. The board and synchronized
+conversation history stay on the computer running Lunar. Each profile has its
+own supervised relay and tmux namespace on each saved machine. Folders on that
+machine share the namespace. With the browser CLI, the board's data directory
+serves as the profile.
+
+## Build Lunar with the relay
+
+From a checkout, use `make app` and open `bin/Lunar.app` on an Apple silicon
+Mac, or use `make build` (also `tools/build.sh`) for `bin/lunar` on macOS
+or Linux. Run the CLI from your board directory and open the browser URL it
+prints. The app bundles the relay in its resources and the script-built CLI
+embeds it. Both carry release payloads for Linux x86-64 (amd64) and
+AArch64 (arm64). Debian 12 and Ubuntu 24.04 are covered by the disposable
+[SSH lab](../qa/ssh/README.md#architecture-coverage), with arm64 tested
+natively and amd64 under emulation on Apple silicon.
+
+A plain `go install ./cmd/lunar` works for local use. To add SSH support,
+rebuild with the scripts above or run `tools/relay.sh` in the matching
+checkout and set `LUNAR_RELAY_ASSETS` to the absolute bundle directory it
+prints before starting `lunar`. Use `lunar -check-relay` (or
+`bin/lunar -check-relay` for a script build) to verify the bundle without
+opening a board. Lunar transfers the matching payload over SSH.
+
+## Add a target
+
+1. In **Settings > Targets > Remote machines**, choose **Add remote target…**.
+   The folder picker in **New conversation** offers the same action.
+2. In **SSH target**, enter a saved OpenSSH alias such as `lunar-lab-main` or
+   a destination such as `dev@build.example.com`. The alias suggestions come from
+   literal `Host` entries, including entries in files read through `Include`.
+   Set ports, identity files and jump hosts in OpenSSH configuration.
+3. In **Working directory**, enter an existing Linux directory such as
+   `~/work/beta folder` or `/srv/app`. A plain path like `work/alpha` is
+   relative to the remote account's home. Enter spaces directly. Lunar treats
+   the field as a path, so shell variables and globs stay literal. The
+   machine resolves links and checks access. `~otheruser` is unsupported.
+4. Choose **Test connection**, verify the destination, and review the separate
+   requests for relay installation and board trust. You can save with relay
+   access alone. When you are ready to grant board trust, test the saved
+   directory again through **Add folder on this machine…**.
+
+Saved machines start collapsed in Settings. Opening Settings shows cached
+information. Use the machine's refresh icon to check the connection and tools.
+Expand its row for diagnostics, runtime setup and **Add folder on this machine…**.
+Relay permission covers automatic upgrades on connection. An older supervisor
+can keep serving live work until it can hand over to the new version. If Lunar
+asks you to finish conversations using an older build, do that before retrying.
+
+## Prepare the Linux account
+
+The machine needs tmux 3.2 or newer, a `ps` that reports process start time
+(such as Debian and Ubuntu's `procps`), and at least one supported agent CLI.
+Install and sign in on the SSH account that will run the agents. Local tools
+and sign-ins are separate from remote ones.
+
+On Debian or Ubuntu, an authorized administrator can install the system tools
+with `sudo apt-get update` and `sudo apt-get install tmux procps`. If the
+distribution's tmux is older than 3.2, use a supported package source or a newer
+distribution. Lunar can propose a tmux package change when its SSH account
+already has the required privileges. The relay never invokes `sudo`.
+
+The remote runtime panel offers **Install**, **Update** or **Sign in** as
+applicable. Read the machine, package, scope and source before confirming a tool
+change. Supported Debian and Ubuntu setups can use the user-scoped runtime
+installers. For a manual plan, use the displayed commands or the runtime's
+supported installer or package manager in your own SSH terminal. Refresh the
+machine afterward.
+
+| Runtime | Sign-in from Lunar | Manual sign-in on the machine |
+| --- | --- | --- |
+| Claude Code | Claude subscription or Anthropic Console, with browser authorization | `claude auth login --claudeai` or `claude auth login --console` |
+| Codex | ChatGPT device code or OpenAI API key | `codex login --device-auth`, or the displayed terminal instructions for browser login |
+| OpenCode | Provider choice and supported API key and OAuth flows | `opencode auth login`, or the displayed provider-specific command |
+
+For a provider that redirects to a loopback callback, use Lunar's displayed
+terminal instructions, including the local port forward when shown. Lunar has
+no built-in terminal. Sign-in saves credentials on the SSH account. If a sign-in
+expires or the connection drops, start a fresh attempt and refresh readiness.
+
+## Work and reconnect
+
+Pick the saved remote folder in **New conversation**. Lunar checks that machine
+and shows why any runtime is unavailable. Choose a model and effort offered
+there. The conversation uses the profile's permission mode at launch and keeps
+it for that session. A continuation uses the profile mode in effect when you
+launch it.
+
+Remote conversation file links open supported text in a read-only viewer within
+authorized Linux directories. The viewer needs the original target online.
+Notifications include the machine and open the original conversation. On
+reconnect Lunar reconciles missed events and shows at most one current relevant
+notification per run.
+
+Remote work may continue in tmux while Lunar is closed or SSH is down. While
+Lunar runs, it normally retries a lost connection after 60 seconds and catches
+up with the relay. You can read the synchronized transcript and queue a
+follow-up locally. Replies to permission prompts, file reads and new launches
+require a connection. **Resume** forks the original runtime session on its
+original target. If that session is gone, **Change agent** can use synchronized
+history to start another runtime on that same target while the relay still
+knows the source run. Both require the original account, machine and directory.
+
+**End session** asks the relay to stop the run. Acknowledgment can leave
+**Stop pending** until the exit is confirmed. If two attempts of up to 200 ms
+each get no acknowledgment because the relay is unreachable, Lunar offers to
+orphan the session after about 400 ms. **Yes** frees the local card and revokes
+the run's board access. The remote process may still be running. **No** or
+dismissal keeps the card occupied and the stop pending. Lunar retries against the
+original identity, once a minute for a live pending stop. After orphaning, it
+backs off from 60 seconds to 90, 135 and so on, up to 24 hours. The schedule
+survives restarts, and reconnection to the original identity triggers a retry.
+
+## Board trust and privacy
+
+Grant board trust only to an SSH account you trust with the **whole profile
+board**. An authorized run can use `bdd` to read and change other cards or
+delete board data. Other programs running as the same Linux user can act through
+an authorized run. The relay and tmux namespaces organize work by profile
+within that account.
+
+While offline, the agent can read the previously cached assigned card and
+`bdd prime` context. It can queue `bdd note` on its assigned card for
+delivery when its authorization still holds. Other board commands need the live
+connection. Revoking board trust invalidates all runs started under that grant,
+including their queued notes. A new grant applies to future runs. Forgetting the
+machine or uninstalling its relay revokes both grants. To revoke board authority
+alone while retaining relay consent, see the [setup API](SSH_SETUP_API.md#machines).
+
+The remote account can access its own runtime data, relay records and cached
+card context. Synchronized conversation history is readable locally offline and
+may contain prompts, outputs, paths and secrets you or the agent included.
+Lunar's local model summaries exclude remote conversations.
+
+## Remove a target safely
+
+- **Forget a folder** in its machine row removes the local association while
+  leaving the directory, its history and any pending cleanup under the machine.
+- **Uninstall Lunar relay…** in the machine's actions menu requires the original,
+  verified SSH machine and account. End live work and let pending cleanup finish
+  first. Lunar refuses when it sees active or unsettled work or cannot verify
+  safe removal. If cleanup is interrupted, retry Uninstall on the original
+  machine. It removes only this profile's relay state and namespace. Saved
+  folders, local history, other profiles, shared relay binaries, repositories,
+  tools and account credentials stay in place.
+- **Forget machine…** removes local associations and grants without contacting
+  the machine. If you want to remove its remote relay state, uninstall first.
+  If orphan cleanup is pending, a separate **Abandon cleanup and forget
+  machine** confirmation ends retries. A process may still be running.
+
+Profile exports can include ended remote transcripts and saved target metadata.
+Live or disconnected runs, including those with an unconfirmed stop, block
+export until resolved. Explicitly orphaned runs are ended locally and can be
+exported. A copy gets fresh identities and carries no SSH grants or
+credentials, remote control state, or pending operations. Authorize imported
+targets again before use. Export and import
+leave source cleanup running and make no SSH connection. Deleting a profile with
+pending orphan cleanup requires an explicit opt-in to abandon it. To sign out
+of an external provider or revoke access, use the runtime on that account or the
+provider's own account controls.
+
+## Troubleshooting
+
+Commands below use the example alias `lunar-lab-main`. Substitute your own
+destination. Run the SSH diagnostics from the computer that runs Lunar.
+
+| Symptom | What to check |
+| --- | --- |
+| Unknown host key | Get the expected fingerprint from the administrator over a trusted channel. In your terminal, compare the fingerprint shown by `ssh lunar-lab-main` before accepting it, or ask the administrator for a verified known-hosts entry. Then retry Lunar. [OpenSSH host authentication](https://man.openbsd.org/ssh#VERIFYING_HOST_KEYS) |
+| Changed host key | Stop and verify the change with the administrator. After confirming a legitimate rotation, update the precise entry OpenSSH identifies in the applicable known-hosts file and verify the replacement before retrying. If the account, route or machine identity has changed, review Lunar's authorization again. [OpenSSH host authentication](https://man.openbsd.org/ssh#VERIFYING_HOST_KEYS) |
+| Timeout, DNS error or jump host failure | Check the VPN or network. Use `ssh -G lunar-lab-main` to inspect the resolved host, user, port and `ProxyJump`, and `ssh -o BatchMode=yes lunar-lab-main true` to test the actual route. Fix the target or jump-host configuration and retry. [OpenSSH client configuration](https://man.openbsd.org/ssh_config) |
+| SSH authentication, agent or MFA failure | Check `ssh-add -l` from the controller environment and make sure Lunar can reach the intended local agent if you use one. Lunar uses batch-mode SSH, so a login that requires an interactive password, passphrase or MFA prompt on every connection needs an administrator-approved route that works noninteractively. Terminal login can help diagnose the prompt. [OpenSSH client configuration](https://man.openbsd.org/ssh_config#BatchMode) |
+| Working directory missing | Check it on the machine, for example `ssh lunar-lab-main 'test -d "$HOME/work/beta folder" && test -x "$HOME/work/beta folder"'`. Create the directory or correct access using your terminal, then retry with the intended path. |
+| Tool works only in your interactive shell | Use `ssh lunar-lab-main 'command -v tmux; command -v claude'` to inspect the noninteractive shell. The relay also searches common user bin directories. Put the CLI and its interpreter in a location the relay searches, such as links in `~/.local/bin`, then refresh. [Relay tool discovery](SSH_RELAY_SUPERVISOR.md#environment) |
+| Unsupported CPU or OS | Check `ssh lunar-lab-main 'uname -s; uname -m'`. Choose a supported Linux amd64 or arm64 target. For a missing local payload, verify or rebuild Lunar's bundle. |
+| Expired runtime credentials | Use **Sign in** for the remote runtime or the terminal fallback above, then refresh. |
+| Failed or unverified update | Refresh to check what is installed before retrying. Follow the new plan or use its manual steps. For relay transfer failures, check quota and permissions in the remote home, then refresh. |
+| Relay cannot execute (`noexec`) | Ask the machine administrator to check the mount and execution policy for `~/.local/share/lunar-relay`, or use an approved account or machine with an executable home filesystem. |
+
+### Configured SSH agent forwarding
+
+The local SSH agent can authenticate the connection without forwarding. If
+OpenSSH is already configured to forward the agent to this machine, and the
+server permits it, newly started tools get a stable private relay socket.
+The account can request authentications from the forwarded agent while it is
+available, so use forwarding only with accounts and machines you trust.
+[OpenSSH agent forwarding](https://man.openbsd.org/ssh#FlA)
+
+When SSH detaches, forwarded agent access drops and agent streams close.
+Processes started with the stable socket can use it again after an
+agent-forwarding reconnect. If the new connection has forwarding off, the
+socket stays unavailable and new tools start without it. Existing sessions
+started without forwarding or with a pre-upgrade OpenSSH socket need a new
+launch to get the stable path. If an older supervisor is still serving live
+work, the stable path becomes available when the upgraded supervisor starts.

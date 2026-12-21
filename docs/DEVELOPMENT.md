@@ -68,6 +68,7 @@ go test -tags desktop,liveweb ./cmd/lunar ./internal/desktop     # on a Mac
 
 Both development builds carry the Linux relays, which are built again only after
 their source changed; see [SSH relay supervisor](SSH_RELAY_SUPERVISOR.md#bundle).
+For onboarding and bare-build setup, see [Run agents on SSH machines](SSH_GUIDE.md).
 
 ## Tests
 

@@ -21,8 +21,9 @@ A local board of cards where coding agents (Claude Code, Codex, OpenCode) work o
 ### Requirements
 
 - Go 1.26.5 or newer
-- tmux 3.2 or newer (3.8 or newer is recommended for Codex input)
-- At least one agent CLI: `claude`, `codex` or `opencode`
+- On the machine that runs agents, tmux 3.2 or newer (3.8 or newer is
+  recommended for Codex input) and at least one agent CLI: `claude`, `codex`
+  or `opencode`
 - For the Mac app: macOS on Apple silicon and the Xcode command line tools
 
 ### Option A: Mac app
@@ -66,7 +67,8 @@ go install ./cmd/lunar
 
 A command installed this way lacks the Linux relays for SSH machines, which
 `tools/build.sh` and `make app` include; see
-[SSH relay supervisor](docs/SSH_RELAY_SUPERVISOR.md#bundle).
+[Run agents on SSH machines](docs/SSH_GUIDE.md) for setup and the relay bundle
+fallback.
 
 ## First steps
 

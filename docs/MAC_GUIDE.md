@@ -39,6 +39,9 @@ column header, and a card with "New card". To work on another board, use the rou
 profile badge at the right end of the Overview and conversation headers, or
 Settings > Profiles.
 
+To run agents in existing Linux directories from the Mac app, see
+[Run agents on SSH machines](SSH_GUIDE.md).
+
 ## Where the profiles are
 
 The app keeps its catalog and every profile in:
@@ -66,9 +69,8 @@ if others can open it. macOS also files a few things under the app's identifier
 permission, and folder access permissions. Those belong to the app and are shared
 by its profiles, as are its one window, installed tools and account sign-ins.
 
-A profile holds no code. The folders that agents work in are elsewhere, wherever
-they already are on your Mac. The paths to them are absolute and belong to the Mac,
-not to a profile.
+A profile holds no code. Agents work in the existing folders you register on
+your Mac or on an SSH machine.
 
 To back up or restore the app's data, copy the whole `Lunar` directory, catalog and
 all profiles together, while nothing uses it; see
