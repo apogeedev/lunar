@@ -1754,6 +1754,9 @@ func TestSlowLinkCloseDoesNotStallOtherProfiles(t *testing.T) {
 	k, other := l.add("stop", "m"), l.add("keep", "m")
 	slow := newLink()
 	slow.gate, slow.begun = make(chan struct{}), make(chan struct{})
+	var open sync.Once
+	release := func() { open.Do(func() { close(slow.gate) }) }
+	defer release() // a failure must not leave the close hanging
 	l.mu.Lock()
 	l.results[k] = func(context.Context) (Link, error) { return slow, nil }
 	l.mu.Unlock()
@@ -1781,7 +1784,56 @@ func TestSlowLinkCloseDoesNotStallOtherProfiles(t *testing.T) {
 		t.Fatal("StopProfile returned before the link finished closing")
 	default:
 	}
-	close(slow.gate)
+	release()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopProfile did not finish")
+	}
+	if !slow.closed.Load() {
+		t.Fatal("link not closed")
+	}
+}
+
+func TestStopProfileWaitsForAnIdleExpiryClose(t *testing.T) {
+	l := newLab(t, nil)
+	k, other := l.add("stop", "m"), l.add("keep", "m")
+	slow := newLink()
+	slow.gate, slow.begun = make(chan struct{}), make(chan struct{})
+	var open sync.Once
+	release := func() { open.Do(func() { close(slow.gate) }) }
+	defer release()
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) { return slow, nil }
+	l.mu.Unlock()
+	lease, err := l.m.Acquire(context.Background(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	// The fake clock fires timers inside Advance, so the gated close blocks it.
+	go l.clock.Advance(10 * time.Minute) // idle expiry detaches the link and starts closing it
+	select {
+	case <-slow.begun:
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle close never started")
+	}
+	stopped := make(chan struct{})
+	go func() { l.m.StopProfile("stop"); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("StopProfile returned while the idle-expired link was still closing")
+	case <-time.After(100 * time.Millisecond):
+	}
+	// Another profile stays responsive while the close is pending.
+	answered := make(chan struct{})
+	go func() { l.m.Snapshot(other); close(answered) }()
+	select {
+	case <-answered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("another profile stalled behind the pending close")
+	}
+	release()
 	select {
 	case <-stopped:
 	case <-time.After(5 * time.Second):

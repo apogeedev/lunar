@@ -24,10 +24,23 @@ type Manager struct {
 	connectors map[string]Connector
 	sweep      Timer
 	pending    []Snapshot
-	doomed     []Link // detached links awaiting Close once the lock is released
+	doomed     []doomedLink           // detached links awaiting Close once the lock is released
+	closing    map[string]*closeGroup // links being closed, by profile, until Close returns
 	rev        uint64
 	outbox     []Snapshot
 	delivering bool
+}
+
+type doomedLink struct {
+	inst string
+	link Link
+}
+
+// closeGroup counts a profile's links that are detached but not yet closed,
+// so StopProfile can wait for teardown another goroutine has begun.
+type closeGroup struct {
+	n    int
+	done chan struct{}
 }
 
 type entry struct {
@@ -95,7 +108,7 @@ func New(cfg Config) *Manager {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{cfg: cfg, clock: cfg.Clock, ctx: ctx, cancel: cancel,
-		slots: make(chan struct{}, cfg.MaxParallel), entries: map[Key]*entry{}, connectors: map[string]Connector{}}
+		slots: make(chan struct{}, cfg.MaxParallel), entries: map[Key]*entry{}, connectors: map[string]Connector{}, closing: map[string]*closeGroup{}}
 }
 
 // unlock releases the lock and then reports the changes made under it.
@@ -111,17 +124,37 @@ func (m *Manager) unlock() {
 	}
 	m.pending = nil
 	m.mu.Unlock()
-	// Closing a link can wait on the network, so it happens only after the
-	// lock is released and never stalls other machines. Callers that tear
-	// down still return only after the links are closed.
-	for _, l := range doomed {
-		l.Close()
+	m.closeAll(doomed)
+}
+
+// closeAll closes detached links outside the lock: closing can wait on the
+// network and must never stall other machines. Each link stays counted in its
+// profile's closeGroup until Close returns.
+func (m *Manager) closeAll(doomed []doomedLink) {
+	for _, d := range doomed {
+		d.link.Close()
+		m.mu.Lock()
+		if g := m.closing[d.inst]; g != nil {
+			if g.n--; g.n == 0 {
+				delete(m.closing, d.inst)
+				close(g.done)
+			}
+		}
+		m.mu.Unlock()
 	}
 }
 
 // discard detaches a link for closing; the close runs when the lock is
-// released by unlock.
-func (m *Manager) discard(l Link) { m.doomed = append(m.doomed, l) }
+// released by unlock. The link counts as closing for its profile until then.
+func (m *Manager) discard(inst string, l Link) {
+	m.doomed = append(m.doomed, doomedLink{inst, l})
+	g := m.closing[inst]
+	if g == nil {
+		g = &closeGroup{done: make(chan struct{})}
+		m.closing[inst] = g
+	}
+	g.n++
+}
 
 // deliver hands changes to Notify one at a time, in the order they were made,
 // off the caller's goroutine so a slow consumer delays nobody else.
@@ -414,7 +447,7 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	case m.entries[e.key] != e || m.closed:
 		// Stopped or removed while connecting: leave nothing behind.
 		if link != nil {
-			m.discard(link)
+			m.discard(e.key.Installation, link)
 		}
 		a.err = errors.Join(ErrClosed, err)
 		if cancelled {
@@ -423,7 +456,7 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	case cancelled || err != nil && errors.Is(err, context.Canceled):
 		// A link that arrived after the cancel is discarded like one that never came.
 		if link != nil {
-			m.discard(link)
+			m.discard(e.key.Installation, link)
 		}
 		if e.state == Probing {
 			// Only an attempt that still owns the state restores it: a transport loss
@@ -438,7 +471,7 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 			// The fresh check failed, so the link it was meant to confirm cannot be trusted.
 			e.link = nil
 			m.stopIdle(e)
-			m.discard(l)
+			m.discard(e.key.Installation, l)
 		}
 		st, p, retry := classify(err)
 		e.state, e.problem, e.retryable = st, &p, retry
@@ -458,12 +491,12 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 		m.stopRetry(e)
 		if old := e.link; old != nil && a.probe && !closedLink(old) {
 			// The check passed: keep the link in use, drop the probe's.
-			m.discard(link)
+			m.discard(e.key.Installation, link)
 			link = old
 		} else {
 			if old != nil {
 				e.link = nil
-				m.discard(old)
+				m.discard(e.key.Installation, old)
 			}
 			e.link = link
 			go m.watch(e, link)
@@ -623,7 +656,7 @@ func (m *Manager) idleDue(e *entry, gen int) {
 	}
 	l := e.link
 	e.link = nil
-	m.discard(l)
+	m.discard(e.key.Installation, l)
 	m.changed(e)
 }
 
@@ -817,13 +850,20 @@ func (m *Manager) Remove(k Key) {
 // agents keep running. Register machines again when the profile starts.
 func (m *Manager) StopProfile(installation string) {
 	m.mu.Lock()
-	defer m.unlock()
 	for k := range m.entries {
 		if k.Installation == installation {
 			m.drop(k)
 		}
 	}
 	delete(m.connectors, installation)
+	// Links of this profile detached earlier (idle expiry, a lost transport)
+	// may still be closing in another goroutine: wait for them too, outside
+	// the lock, so a restarted profile never overlaps its old teardown.
+	g := m.closing[installation]
+	m.unlock()
+	if g != nil {
+		<-g.done
+	}
 }
 
 func (m *Manager) drop(k Key) {
@@ -841,7 +881,7 @@ func (m *Manager) drop(k Key) {
 	}
 	if l := e.link; l != nil {
 		e.link = nil
-		m.discard(l)
+		m.discard(e.key.Installation, l)
 	}
 	delete(m.entries, k)
 }
