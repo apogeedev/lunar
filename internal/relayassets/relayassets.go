@@ -18,6 +18,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/apogeedev/lunar/internal/remote"
 )
@@ -125,14 +126,14 @@ func load(version, dir string, inside fs.FS, executable string) (*Bundle, error)
 		if !filepath.IsAbs(dir) {
 			return nil, fmt.Errorf("%w: %s must be an absolute path, not %q", ErrMissing, EnvDir, dir)
 		}
-		return Open(os.DirFS(dir), dir, version)
+		return OpenDir(dir, version)
 	}
 	if inside != nil {
-		return Open(inside, "this executable", version)
+		return open(inside, "this executable", version)
 	}
 	if macos := filepath.Dir(executable); filepath.Base(macos) == "MacOS" && filepath.Base(filepath.Dir(macos)) == "Contents" {
 		dir := filepath.Join(filepath.Dir(macos), "Resources", "relay")
-		b, err := Open(os.DirFS(dir), dir, version)
+		b, err := OpenDir(dir, version)
 		if err != nil {
 			return nil, fmt.Errorf("%w; install Lunar again", err)
 		}
@@ -141,9 +142,14 @@ func load(version, dir string, inside fs.FS, executable string) (*Bundle, error)
 	return nil, fmt.Errorf("%w: this build of Lunar has none; %s", ErrMissing, Rebuild)
 }
 
-// Open checks the manifest of the bundle in files against version. The other
-// files are checked when they are read.
-func Open(files fs.FS, source, version string) (*Bundle, error) {
+// OpenDir checks the manifest of the bundle in dir against version. The other
+// files are checked when they are read. None of them may be a link or anything
+// else but a regular file, and what is there instead is never waited for.
+func OpenDir(dir, version string) (*Bundle, error) {
+	return open(directory(dir), dir, version)
+}
+
+func open(files fs.FS, source, version string) (*Bundle, error) {
 	data, err := read(files, source, ManifestName, maxManifest)
 	if err != nil {
 		return nil, err
@@ -311,6 +317,44 @@ func (b *Bundle) Verify() error {
 	}
 	_, err := b.Notices()
 	return err
+}
+
+// directory is the file system of a bundle on disk. Unlike that of os.DirFS, it
+// opens regular files only.
+type directory string
+
+func (d directory) Open(name string) (fs.File, error) {
+	path := filepath.Join(string(d), name)
+	// Before the open, which can have effects on a device.
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRegular(info); err != nil {
+		return nil, err
+	}
+	// The file may have been replaced since, and opening or reading a named pipe
+	// would wait for a writer. So this neither waits nor follows a link, and the
+	// check is repeated on what was opened.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	if info, err = f.Stat(); err == nil {
+		err = checkRegular(info)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func checkRegular(info fs.FileInfo) error {
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("it is not a regular file (%v)", info.Mode())
+	}
+	return nil
 }
 
 // read reads a file of at most max bytes; a longer one is cut one byte after.

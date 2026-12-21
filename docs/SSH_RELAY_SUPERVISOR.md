@@ -78,7 +78,9 @@ for a week are removed. `tools/relay.sh --verify <directory>` checks a bundle.
 `GOFLAGS`: they add their own tags, and merge the overlays. An overlay that
 replaces something in `internal/relayassets/bundle`, where the relays go, is an
 error. None of this reaches the relays, which are built from the files in the
-checkout.
+checkout. Of the caller's Go settings, from the environment or `go env -w`, only
+those for the toolchain, module downloads and caches apply to them and to the
+program that packs them.
 
 To give a build of the last kind its relays, run `tools/relay.sh` in a checkout
 of the same version and set `LUNAR_RELAY_ASSETS` to the absolute path that it
@@ -90,7 +92,9 @@ source, digests and sizes, and exits without opening a board.
 
 In Go, `relayassets.Load(Version)` (`internal/relayassets`) finds the bundle in
 the order `LUNAR_RELAY_ASSETS`, executable, app. It stops at the first that
-exists: a bad one is an error, not a reason to try the next. `Artifact(arch)`
+exists: a bad one is an error, not a reason to try the next. In a directory, a
+link, named pipe or anything else that is not a regular file is `ErrCorrupt`, and
+is never waited for. `Artifact(arch)`
 describes a relay, and `Compressed(arch)` and `Binary(arch)` return its bytes
 after checking them against the manifest; `Binary` also checks that it is a
 static executable for that architecture, with code from the file at its entry

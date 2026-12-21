@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/apogeedev/lunar/internal/relayassets"
 )
@@ -71,7 +74,7 @@ func TestBuild(t *testing.T) {
 	}
 
 	b := testBuilder(t, dir)
-	bundle, err := relayassets.Open(os.DirFS(bundles[0]), bundles[0], b.version)
+	bundle, err := relayassets.OpenDir(bundles[0], b.version)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +126,10 @@ func TestBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(bundles[0], relayassets.FileName("amd64")), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A named pipe in it must not be waited for, as the lock is held.
+	if err := errors.Join(os.Remove(manifest), unix.Mkfifo(manifest, 0o600)); err != nil {
 		t.Fatal(err)
 	}
 	// And what was not used for long goes, but nothing that is not a build.

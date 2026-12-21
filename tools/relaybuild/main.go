@@ -114,7 +114,7 @@ func lunarVersion(checkout string) (string, error) {
 
 // verifyDir checks a bundle, and that nothing else is in its directory.
 func verifyDir(dir, version string) error {
-	b, err := relayassets.Open(os.DirFS(dir), dir, version)
+	b, err := relayassets.OpenDir(dir, version)
 	if err != nil {
 		return err
 	}
@@ -254,7 +254,7 @@ func (b *builder) flags() []string {
 }
 
 // kept are the Go settings of the caller that only say where things come from
-// and where they are kept.
+// and where they are kept. tools/relay.sh has the same list.
 var kept = []string{"GOTOOLCHAIN", "GOPATH", "GOMODCACHE", "GOCACHE", "GOPROXY", "GONOPROXY", "GOSUMDB", "GONOSUMDB", "GOPRIVATE", "GOINSECURE", "GOVCS", "GOAUTH"}
 
 // goTool runs go for a Linux architecture. The caller's other settings, from the

@@ -21,5 +21,18 @@ cd -- "$checkout"
 host_os=$(go env GOHOSTOS) host_arch=$(go env GOHOSTARCH)
 tool=$(mktemp -d)
 trap 'rm -rf -- "$tool"' EXIT
-GOFLAGS='' GOOS=$host_os GOARCH=$host_arch CGO_ENABLED=0 go build -buildvcs=false -o "$tool/relaybuild" ./tools/relaybuild
+# Nor with its other build settings, from the environment or "go env -w": they
+# could break the tool, and its bytes are part of the key of a bundle. Only those
+# that say where Go and modules come from and are kept apply, as in goTool. An
+# empty GOFLAGS alone would not do, as go then reads the one of "go env -w".
+kept=(GOTOOLCHAIN GOPATH GOMODCACHE GOCACHE GOPROXY GONOPROXY GOSUMDB GONOSUMDB GOPRIVATE GOINSECURE GOVCS GOAUTH)
+values=$(go env "${kept[@]}")
+environment=(GOENV=off GOWORK=off GOFLAGS= GOEXPERIMENT= GOFIPS140= GO111MODULE= GOAMD64= GOARM64=)
+i=0
+while IFS= read -r value; do # a line for each, in order
+  environment+=("${kept[i]}=$value")
+  i=$((i + 1))
+done <<<"$values"
+env "${environment[@]}" GOOS=$host_os GOARCH=$host_arch CGO_ENABLED=0 go build -buildvcs=false -o "$tool/relaybuild" ./tools/relaybuild
+# With the caller's environment, as it reads the tags and overlay in GOFLAGS.
 "$tool/relaybuild" --checkout "$checkout" --cwd "$cwd" "$@"

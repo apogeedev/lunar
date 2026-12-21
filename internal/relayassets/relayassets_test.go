@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/apogeedev/lunar/internal/remote"
 )
@@ -53,7 +55,7 @@ func pack(t *testing.T) string {
 	return dir
 }
 
-func openDir(dir string) (*Bundle, error) { return Open(os.DirFS(dir), dir, testVersion) }
+func openDir(dir string) (*Bundle, error) { return OpenDir(dir, testVersion) }
 
 func TestRoundTrip(t *testing.T) {
 	dir := pack(t)
@@ -169,6 +171,46 @@ func TestDamagedFiles(t *testing.T) {
 				t.Errorf("got %v", err)
 			}
 		})
+	}
+}
+
+// Nothing but a regular file is read, and a named pipe is not waited for.
+func TestIrregularFiles(t *testing.T) {
+	kinds := map[string]func(path string) error{
+		"named pipe": func(path string) error { return syscall.Mkfifo(path, 0o600) },
+		"directory":  func(path string) error { return os.Mkdir(path, 0o700) },
+		"link":       func(path string) error { return os.Symlink(path+".moved", path) },
+	}
+	for kind, create := range kinds {
+		for _, file := range Files() {
+			t.Run(kind+" "+file, func(t *testing.T) {
+				dir := pack(t)
+				path := filepath.Join(dir, file)
+				// The intact file stays beside it, as the target of the link.
+				if err := os.Rename(path, path+".moved"); err != nil {
+					t.Fatal(err)
+				}
+				if err := create(path); err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan error, 1)
+				go func() {
+					b, err := load(testVersion, dir, nil, "")
+					if err == nil {
+						err = b.Verify()
+					}
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), file) || !strings.Contains(err.Error(), "not a regular file") {
+						t.Errorf("got %v", err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("still waiting for the file")
+				}
+			})
+		}
 	}
 }
 
