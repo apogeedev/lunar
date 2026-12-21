@@ -26,6 +26,8 @@ async function request(path, options = {}) {
   error.detail = body.message; // words for the person, from a transfer
   error.retry = body.retry === true;
   error.run = body.run; // set when the server made or found one
+  error.reason = body.reason; // what is wrong with an SSH destination or directory
+  error.problem = body.problem; // why a change on an SSH machine has no plan
   if (binding && bindingErrors.includes(error.code)) retired = error;
   throw error;
 }
@@ -728,6 +730,63 @@ export const liveFolders = {
       body: JSON.stringify({ mode }),
     });
   },
+};
+
+// One request of the SSH setup API. Aborting `signal` gives up waiting: nothing
+// is sent after it, also not once the session is renewed. A request without an
+// answer within `limit` throws with the code "timeout", and its outcome is then
+// unknown. Combined by hand, as WebKit of macOS 13 may lack AbortSignal.any.
+async function sshRequest(path, { method = "GET", body, signal, limit = 15000 } = {}) {
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(() => controller.abort(failure("timeout")), limit);
+  try {
+    const options = { ...(body ? json(body) : {}), method, signal: controller.signal };
+    const response = await session(`/api/ssh${path}`, options, () => controller.signal.throwIfAborted());
+    const value = response.status === 204 ? null : await response.json();
+    controller.signal.throwIfAborted();
+    return value;
+  } catch (error) {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    throw error.name === "TimeoutError" ? failure("timeout") : error; // of the session
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+// What asks a machine connects first, and may install Lunar's relay there.
+const SSH_CONTACT_MS = 5 * 60 * 1000;
+const sshPost = (path, body = {}, options) => sshRequest(path, { ...options, method: "POST", body });
+const machinePath = (id) => `/machines/${encodeURIComponent(id)}`;
+const setupPath = (id) => `/setups/${encodeURIComponent(id)}`;
+const changePath = (id) => `/changes/${encodeURIComponent(id)}`;
+
+// Machines and directories reached over SSH: the routes of docs/SSH_SETUP_API.md,
+// for createRemoteTargets() of remote-targets.js. Reads and checks take { signal }.
+// Nothing here is repeated, except after a refused session, which had no effect.
+export const liveRemote = {
+  aliases: async (options) => (await sshRequest("/aliases", options)).aliases,
+  machines: async (options) => (await sshRequest("/machines", options)).machines,
+  refresh: (machine, options) => sshPost(`${machinePath(machine)}/refresh`, {}, { limit: SSH_CONTACT_MS, ...options }),
+  revokeTrust: (machine) => sshRequest(`${machinePath(machine)}/trust`, { method: "DELETE" }),
+  remove: (machine) => sshRequest(machinePath(machine), { method: "DELETE" }),
+  runtimes: (machine, options) => sshRequest(`${machinePath(machine)}/runtimes`, options),
+  checkRuntimes: (machine, options) => sshPost(`${machinePath(machine)}/runtimes/check`, {}, { limit: SSH_CONTACT_MS, ...options }),
+
+  startSetup: ({ destination, directory }) => sshPost("/setups", { destination, directory }),
+  authorize: (machine) => sshPost(`${machinePath(machine)}/authorize`),
+  setup: (id, options) => sshRequest(setupPath(id), options),
+  confirmSetup: (id, { token, relay, board }) => sshPost(`${setupPath(id)}/confirm`, { token, relay, board }),
+  cancelSetup: (id) => sshPost(`${setupPath(id)}/cancel`),
+
+  planChange: (machine, tool) => sshPost(`${machinePath(machine)}/changes`, { tool }, { limit: SSH_CONTACT_MS }),
+  changes: async (machine, options) => (await sshRequest(`${machinePath(machine)}/changes`, options)).changes,
+  change: (id, options) => sshRequest(changePath(id), options),
+  confirmChange: (id, { token }) => sshPost(`${changePath(id)}/confirm`, { token }),
+  cancelChange: (id) => sshPost(`${changePath(id)}/cancel`),
 };
 
 // The Mac app's profiles, for the controller in profiles.js. A browser serves one

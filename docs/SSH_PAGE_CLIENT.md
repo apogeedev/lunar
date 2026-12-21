@@ -1,0 +1,117 @@
+# SSH machines in the page
+
+The shared code behind every part of the page that deals with SSH machines: the
+launcher, the Add dialog and Settings. The browser and the Mac app use the same.
+None of it touches the DOM, and `make webtest` tests it. The routes are those of the
+[SSH setup API](SSH_SETUP_API.md).
+
+| Module in `cmd/lunar/web` | What it is |
+| --- | --- |
+| `adapter.js`, `liveRemote` | One function per route. Adds the session and the binding, as for every request |
+| `remote-targets.js`, `createRemoteTargets` | The state of one profile's machines, and the operations on them |
+| `remote-model.js` | Pure functions: views, words for failures, and whether an agent can be launched |
+
+```js
+const targets = createRemoteTargets({ client: liveRemote, profile, onChange: () => render(targets.snapshot()) });
+await targets.load();
+await targets.select({ kind: "remote", machine: "m…", target: "t…" });
+const block = targets.blocked({ runtime, model, effort }); // null, or a failure to show
+```
+
+Make one store for a page and pass it on. A page shows one profile: call `dispose()`
+when it is replaced. The store does so itself on `stale_profile`.
+
+## Rules
+
+- A target is `{kind: "local", folderId}` or `{kind: "remote", machine, target}`. One
+  never stands in for the other. Launch on what `launchTarget(choice)` returns. It
+  throws, with the failure as `block`, and a caller must then not choose another.
+- `blocked` says what is known here. The server decides again at the launch. For a
+  local target it is always null: the launcher has the rules for those.
+- Local runtimes (`liveRuntimes`) say nothing about a machine.
+- An answer counts only for the machine it was asked of, and not once a newer
+  request, a removal or `dispose()` has overtaken it.
+- All directories of a machine share its state, its readiness and its checks.
+
+## Operations
+
+They never throw. They resolve to `{status: "done"}`, `{status: "cancelled"}` or
+`{status: "failed", error}`, and `onChange` runs after each change.
+
+| Operation | What it does | Contacts the machine |
+| --- | --- | --- |
+| `load()` | Reads the list | No |
+| `select(target)` | Chooses a target, or null, and reads what is known of its runtimes. `cancelled` if another was chosen meanwhile | No, but joins a check at work |
+| `read(machine)` | Reads what is known of the runtimes | No, but joins a check at work |
+| `check(machine)` | Checks tools and runtimes. Can take more than a minute. A second call joins the first | Yes |
+| `refresh(machine)` | Asks whether it can be reached. What was found before is then not current | Yes |
+| `cancel(machine)` | Gives up waiting. The machine may finish what it was asked | No |
+| `revokeTrust(machine)`, `remove(machine)` | As in the API. Not cancellable. The selection stays, and is blocked | No |
+
+`add(destination, directory)`, `authorize(machine)` and `changeTool(machine, tool)`
+return an attempt at once, which follows a setup or a change of a tool:
+
+- `state()` is `{phase, view, error, busy}`. `phase` is `starting`, `cancelling`, a
+  `state` of the API, or `lost`: it could not be read, so its outcome is unknown.
+  Never show `lost` as failed. `resume()` reads it again. `view` is the setup or
+  change with each `problem` in words. `busy` is `confirm` or `cancel` while that is sent.
+- `confirm({relay, board})` agrees to what `view.confirm` asks, once. What is not
+  `true` is declined. For a change of a tool, call `confirm()`.
+- `cancel()` works in any phase, also before the server has answered. A confirmed
+  change of a tool cannot be cancelled: it goes on, and `error` says so.
+
+A new setup cancels the last one of this store. `liveRemote.aliases()` gives the SSH
+aliases, and `liveRemote.changes(machine)` the changes that the server keeps.
+
+## Views
+
+`snapshot()` is `{profile, status, error, machines, selection, selected}`. `status` is
+`loading`, `ready` or `failed`: the list was never read. `error` can be set beside an
+older list. `selected` is `{machine, folder}` of a remote selection, each null if it is
+no longer in Lunar.
+
+A machine has `id`, `destination`, `label`, `canonical`, `availability`, `status` (its
+words), `connected`, `lastCheck` and `nextRetry` (milliseconds or null), `problem`,
+`error` (why the last refresh failed), `consent`, `launch`, `folders` (`id`, `machine`,
+`path`, `original`, `label`) and `readiness`.
+
+| `availability` | State in the API |
+| --- | --- |
+| `checking` | `probing`, or a refresh of this page |
+| `never_checked` | `never_checked`, as after each start of Lunar |
+| `online` | `reachable` |
+| `offline` | `disconnected`. The machine and its directories stay in the list |
+| `unavailable` | `unsupported` |
+| `action_needed` | `action_needed` |
+
+`readiness` has `state`, `checking`, `current`, `checkedAt`, `problem`, `tools` and
+`runtimes`. Its `state` is `never_checked`, `checking`, `failed` or `known`. With
+`current` false the rows are only what was last known. Each row stands by itself, with
+the `state` of the API, `status` and `message` for the user, `version`, `floor`, `path`
+and `action`. A runtime also has `auth` and `models`, whose `groups` are those that
+`modelGroups()` of `launch-model.js` takes.
+
+## Failures
+
+A failure is `{code, message, remedy, retry, command?}`, from `describeProblem` or
+`describeError`. Show `message`, offer `remedy`, and with `command` what to run in a
+terminal. `remedy` is one of the API, or `check`, `refresh`, `restart`, `wait`,
+`choose_target` or `choose_model`. A block by a tool has the row's `action` too, whose
+kind is then the remedy. The server's `detail`, which can quote ssh, is never passed on. A
+code that is not known here gets general words.
+
+## Extensions
+
+An action is `{kind, machine, tool}`, as rows have it: `install`, `update`, `sign_in` or
+`check`. The store itself does `check` and `refresh`. Register the others:
+
+```js
+const off = targets.register("install", async ({ machine, tool, signal, targets }) => { … });
+if (targets.can(row.action)) await targets.act(row.action);
+```
+
+- `machine` is its view, and `signal` ends with `cancel(machine)`.
+- Resolve once the action is over, and throw if it failed: a `code` or `problem` is put
+  into words. The machine is checked again either way, for all its directories.
+- One action for a tool of a machine runs at a time. A second call joins it.
+- Offer no button for an action where `can` is false.

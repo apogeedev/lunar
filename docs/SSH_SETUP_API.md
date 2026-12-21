@@ -4,7 +4,8 @@ How the page adds directories on SSH machines and manages what the user has
 agreed to there. The browser and the Mac app serve the same routes
 (`cmd/lunar/ssh_api.go`, on `sshAccess` in `cmd/lunar/ssh_access.go`). Local
 folders keep their own routes and integer IDs, and machines and directories have
-string IDs, `m…` and `t…`.
+string IDs, `m…` and `t…`. The page's own client is described in
+[SSH machines in the page](SSH_PAGE_CLIENT.md).
 
 Every route needs the `X-Lunar-Session` header (`403 no_session`), and in the Mac
 app also `X-Lunar-Binding` (`403 binding_required`, `409 stale_profile`). Request
