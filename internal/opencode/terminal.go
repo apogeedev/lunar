@@ -180,10 +180,9 @@ func echoes(line string, sent []string) bool {
 
 // terminalLogin runs the CLI's login for one plugin API method.
 func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, provider string, m Method, answers map[string]string, name string) error {
-	hint := "In a terminal, run: opencode auth login --provider " + provider
 	master, slave, err := openPty()
 	if err != nil {
-		return step("unsupported_step", "Lunar could not open a private terminal for this sign-in method. "+hint)
+		return manual("Lunar could not open a private terminal for this sign-in method.", provider)
 	}
 	cmd := exec.CommandContext(ctx, h.Path(), "auth", "login", "--provider", provider, "--method", m.Label)
 	cmd.Env = Env{Env: base}.base()
@@ -278,7 +277,7 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 		clean := render(screen.String())
 		if u := verificationURL(clean, typed...); u != "" && u != published {
 			if err := h.Publish(onboarding.Event{Kind: onboarding.EventBrowser, URL: u}); err != nil {
-				return failed(ctx, "login_failed", "The provider returned a sign-in link Lunar will not open.")
+				return unpublished(ctx, err, provider)
 			}
 			published = u
 		}
@@ -294,7 +293,7 @@ func terminalLogin(ctx context.Context, h onboarding.Handle, base []string, prov
 			return err
 		}
 		if reply == "" {
-			return step("unsupported_step", "This sign-in method has a step Lunar does not know. "+hint)
+			return manual("This sign-in method has a step Lunar does not know.", provider)
 		}
 		if v := strings.TrimSuffix(reply, enter); v != "" && !strings.HasPrefix(v, "\x1b") {
 			typed = append(typed, v)
@@ -335,7 +334,7 @@ func answerPrompt(ctx context.Context, h onboarding.Handle, provider string, m M
 		// The rendered prompt must be the declared type: a select has option
 		// rows, a text prompt has none. Mismatches write nothing.
 		if (d.Type == "select") != (len(p.options) > 0) {
-			return "", step("unsupported_step", "OpenCode asked a different kind of question than this method declares. In a terminal, run: opencode auth login --provider "+provider)
+			return "", manual("OpenCode asked a different kind of question than this method declares.", provider)
 		}
 		used[d.Key] = true
 		v := answers[d.Key]
@@ -380,7 +379,7 @@ func answerPrompt(ctx context.Context, h onboarding.Handle, provider string, m M
 			}
 		}
 		if matches > 1 {
-			return "", step("unsupported_step", "OpenCode listed the same choice twice, so Lunar cannot pick one safely. In a terminal, run: opencode auth login --provider "+provider)
+			return "", manual("OpenCode listed the same choice twice, so Lunar cannot pick one safely.", provider)
 		}
 		if cur < 0 || want < 0 {
 			return "", nil

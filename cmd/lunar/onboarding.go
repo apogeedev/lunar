@@ -13,50 +13,15 @@ import (
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/codexrpc"
 	"github.com/apogeedev/lunar/internal/onboarding"
-	"github.com/apogeedev/lunar/internal/opencode"
 	"github.com/apogeedev/lunar/internal/runtimes"
+	"github.com/apogeedev/lunar/internal/signin"
 )
 
 const sessionHeader = "X-Lunar-Session"
 
 // newOnboarding builds the flow controller that probes the real runtimes.
 func newOnboarding(opts runtimes.Options) *onboarding.Controller {
-	rejections := &opencode.Rejections{}
-	return onboarding.New(onboarding.Options{
-		Drivers: map[string]onboarding.Driver{
-			"opencode.login":   opencode.Login(opts.Env, rejections),
-			"opencode.upgrade": opencode.Upgrade(opts.Env),
-		},
-		Inspectors: map[string]func(context.Context, string) (any, error){
-			"opencode": func(ctx context.Context, path string) (any, error) {
-				return opencode.Inspect(ctx, opencode.Env{Path: path, Env: opts.Env}, rejections)
-			},
-		},
-		Ready: func(ctx context.Context, id string) onboarding.Readiness {
-			for _, row := range runtimes.Detect(ctx, opts).Runtimes {
-				if row.ID == id {
-					r := onboarding.Readiness{
-						Path:      row.Install.Path,
-						Supported: row.Version.State == runtimes.VersionSupported,
-						SignedIn:  row.Auth.State == runtimes.AuthSignedIn,
-					}
-					if id == "opencode" {
-						// The aggregate credential list cannot tell which provider
-						// is signed in or that the free fallback is not a login:
-						// readiness comes from a fresh provider-aware check, and a
-						// failed check never counts as signed in.
-						r.SignedIn = false
-						if r.Path != "" && r.Supported {
-							st, err := opencode.Inspect(ctx, opencode.Env{Path: r.Path, Env: opts.Env}, rejections)
-							r.SignedIn = err == nil && st.SignedIn
-						}
-					}
-					return r
-				}
-			}
-			return onboarding.Readiness{}
-		},
-	})
+	return onboarding.New(signin.Options(opts))
 }
 
 // appSession is the random token of this process's app page.
@@ -202,12 +167,7 @@ func registerOnboarding(mux *http.ServeMux, app appSession, flows *onboarding.Co
 				writeError(w, err)
 				return
 			}
-			if err := mac.OpenURL(r.Context(), page); err != nil {
-				log.Print("lunar: sign-in page: ", err)
-				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "open_failed"})
-				return
-			}
-			w.WriteHeader(http.StatusNoContent)
+			openSignInPage(w, r, mac, page)
 		}))
 	}
 	mux.HandleFunc("POST /api/onboarding/flows/{flow}/cancel", guarded(func(w http.ResponseWriter, r *http.Request) {
@@ -223,4 +183,90 @@ func registerOnboarding(mux *http.ServeMux, app appSession, flows *onboarding.Co
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
+}
+
+// openSignInPage has the Mac open a page that a sign-in has published. The log
+// does not get the address.
+func openSignInPage(w http.ResponseWriter, r *http.Request, mac *macApp, page string) {
+	if err := mac.OpenURL(r.Context(), page); err != nil {
+		log.Print("lunar: sign-in page: ", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "open_failed"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// registerSSHSignIns serves the sign-ins on SSH machines, which are described in
+// docs/SSH_SETUP_API.md. Like those of this computer each has a nonce, so that
+// only the page that asked for it can take part.
+func registerSSHSignIns(mux *http.ServeMux, app appSession, ssh *sshAccess, mac *macApp,
+	decode func(http.ResponseWriter, *http.Request, any) bool, answer func(http.ResponseWriter, int, any, error)) {
+	const machine, flow = "/api/ssh/machines/{machine}/runtimes/{runtime}/signin", "/api/ssh/signins/{signin}"
+	target := func(r *http.Request) (board.MachineID, string) {
+		return board.MachineID(r.PathValue("machine")), r.PathValue("runtime")
+	}
+	// attempt serves an action that takes only the nonce.
+	attempt := func(fn func(w http.ResponseWriter, r *http.Request, id, nonce string)) http.HandlerFunc {
+		return app.guarded(func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				Nonce string `json:"nonce"`
+			}
+			if decode(w, r, &in) {
+				fn(w, r, r.PathValue("signin"), in.Nonce)
+			}
+		})
+	}
+	mux.HandleFunc("GET "+machine, app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		id, runtime := target(r)
+		v, err := ssh.SignInMethods(r.Context(), id, runtime)
+		answer(w, http.StatusOK, v, err)
+	}))
+	mux.HandleFunc("POST "+machine, app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Action string `json:"action"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		id, runtime := target(r)
+		v, err := ssh.PrepareSignIn(r.Context(), id, runtime, in.Action)
+		answer(w, http.StatusCreated, v, err)
+	}))
+	mux.HandleFunc("GET "+flow, app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		v, err := ssh.SignIn(r.PathValue("signin"))
+		answer(w, http.StatusOK, v, err)
+	}))
+	mux.HandleFunc("POST "+flow+"/confirm", attempt(func(w http.ResponseWriter, r *http.Request, id, nonce string) {
+		v, err := ssh.ConfirmSignIn(r.Context(), id, nonce)
+		answer(w, http.StatusAccepted, v, err)
+	}))
+	mux.HandleFunc("POST "+flow+"/cancel", attempt(func(w http.ResponseWriter, r *http.Request, id, nonce string) {
+		v, err := ssh.CancelSignIn(id, nonce)
+		answer(w, http.StatusOK, v, err)
+	}))
+	mux.HandleFunc("POST "+flow+"/input", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Nonce    string `json:"nonce"`
+			Question string `json:"question"`
+			Value    string `json:"value"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		if err := ssh.AnswerSignIn(r.Context(), r.PathValue("signin"), in.Nonce, in.Question, in.Value); err != nil {
+			answer(w, 0, nil, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	if mac != nil {
+		mux.HandleFunc("POST "+flow+"/open", attempt(func(w http.ResponseWriter, r *http.Request, id, nonce string) {
+			page, err := ssh.SignInPage(id, nonce)
+			if err != nil {
+				answer(w, 0, nil, err)
+				return
+			}
+			openSignInPage(w, r, mac, page)
+		}))
+	}
 }

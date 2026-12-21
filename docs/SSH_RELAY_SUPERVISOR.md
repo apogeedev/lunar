@@ -408,6 +408,12 @@ key that the SSH session has gained since then is in neither. If the server does
 not tell its environment, the runtimes are not asked and are `unknown`. A runtime without
 an adapter in this relay is reported as `unsupported` once all else is right.
 
+A [sign-in](SSH_RELAY_PROTOCOL.md#sign-in) runs in the same environment, but for
+`DISPLAY` and `WAYLAND_DISPLAY`, which it lacks, and `BROWSER`, which is `true`: no page
+opens on the machine's own screen. If the tmux server does not tell its environment, no
+sign-in starts, as the account might be stored where agents do not look. The relay ends
+the CLIs of all sign-ins before it exits.
+
 ## Fixture build
 
 `go build -tags fixture ./cmd/lunar-relay` is a disposable relay for integration

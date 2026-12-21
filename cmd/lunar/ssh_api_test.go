@@ -60,6 +60,8 @@ type sshLab struct {
 	// runtimes answers readiness checks, by destination. Without it the relay is
 	// one that does not serve them.
 	runtimes func(ctx context.Context, destination string, only []string) (remote.Readiness, error)
+	// relay, if set, gives the connections instead (ssh_signin_test.go).
+	relay func(deploy.Target) (connmgr.Link, error)
 }
 
 func newSSHLab(t *testing.T) *sshLab {
@@ -123,6 +125,9 @@ func (l *sshLab) connector(d *deploy.Deployer) connmgr.Connector {
 			}
 		}
 		l.installs.Add(1)
+		if l.relay != nil {
+			return l.relay(t)
+		}
 		return &labLink{lab: l, destination: t.Destination, home: l.home, done: make(chan struct{})}, nil
 	})
 }
@@ -389,7 +394,10 @@ func TestSSHNeedsSessionAndBinding(t *testing.T) {
 	p, c := desktopPage(t, l)
 	routes := [][2]string{{"GET", "/api/ssh/aliases"}, {"GET", "/api/ssh/machines"}, {"POST", "/api/ssh/setups"}, {"GET", "/api/ssh/setups/x"},
 		{"POST", "/api/ssh/setups/x/confirm"}, {"POST", "/api/ssh/setups/x/cancel"}, {"POST", "/api/ssh/machines/x/authorize"},
-		{"POST", "/api/ssh/machines/x/refresh"}, {"DELETE", "/api/ssh/machines/x/trust"}, {"DELETE", "/api/ssh/machines/x"}}
+		{"POST", "/api/ssh/machines/x/refresh"}, {"DELETE", "/api/ssh/machines/x/trust"}, {"DELETE", "/api/ssh/machines/x"},
+		{"GET", "/api/ssh/machines/x/runtimes/codex/signin"}, {"POST", "/api/ssh/machines/x/runtimes/codex/signin"},
+		{"GET", "/api/ssh/signins/x"}, {"POST", "/api/ssh/signins/x/confirm"}, {"POST", "/api/ssh/signins/x/input"},
+		{"POST", "/api/ssh/signins/x/open"}, {"POST", "/api/ssh/signins/x/cancel"}}
 	for _, r := range routes {
 		if rec := call(p.h, r[0], r[1], p.binding, "{}"); rec.Code != 403 || errorCode(t, rec) != "no_session" {
 			t.Errorf("%v without a session: %d %s", r, rec.Code, rec.Body)

@@ -193,6 +193,11 @@ are carried as they are, so runtime-specific fields pass through.
 | `path.complete` | no | `PathArgs`, optional `limit` | `PathSuggestions`: sorted directory names, `truncated` |
 | `runtime.readiness` | no | `ReadinessArgs`: `only`, runtime IDs | `Readiness`: tmux, `ps` and each runtime with version, sign-in and models |
 
+| `signin.start` | no | `SignInArgs`: `flow` (an ID of the controller's), `runtime`, `action` | `SignIn`: `done` and the `event` to show |
+| `signin.status` | no | `{"flow": ...}` | `SignIn` |
+| `signin.input` | no | `SignInInput`: `flow`, `question`, `value` | empty |
+| `signin.cancel` | no | `{"flow": ...}` | empty, once the CLI has ended |
+
 `storage` says whether the relay can record: `state` is `ok`, `low_disk` (new
 events are refused until there is room) or `failed`, with a `message`, `since`
 when writes began to fail, and `unacked`, the number of events it keeps for the
@@ -254,6 +259,24 @@ last the paths; the lists cut are marked, and every state stays. No output of a 
 [SSH setup API](SSH_SETUP_API.md#runtimes) lists the states, and
 [SSH relay supervisor](SSH_RELAY_SUPERVISOR.md#environment) says where it looks.
 `only` with an unknown runtime is `unsupported_runtime`/`not_applied`.
+
+## Sign-in
+
+A relay advertises capability `signin.v1` when it serves the `signin` operations. It
+runs one of the fixed methods of `internal/onboarding` that work without a browser on
+its machine, in the environment that agents get. The credentials stay with the CLI
+there.
+
+- A sign-in belongs to the connection that started it: for others it is `not_found`.
+  It is cancelled when that connection ends, after 45 s without a question about it,
+  and after 10 minutes. One of each runtime is under way at a time (`busy`).
+- `signin.input` may carry a secret. It takes no `operation`, so that it is not in
+  the journal, and nothing of a sign-in is logged. An answer that is not asked for is
+  `not_expecting`. All refusals have the outcome `not_applied`.
+- The controller chooses `flow`, so that it can cancel also when the answer to
+  `signin.start` was lost.
+- An event never has a CLI's output or what the user entered. The controller still
+  checks each link, code and command before it shows them.
 
 ## Path operations
 

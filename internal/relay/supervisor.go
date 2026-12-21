@@ -101,6 +101,8 @@ type Supervisor struct {
 
 	agents *agents       // nil without adapters
 	checks chan struct{} // holds an element for each readiness check at work
+
+	signIns *signIns
 }
 
 // Start prepares the layout, takes the lock, removes a socket a dead
@@ -134,6 +136,7 @@ func Start(opts Options) (*Supervisor, error) {
 	}
 	s := &Supervisor{opts: opts, lock: lock, conns: map[*remote.Conn]struct{}{}, lastActive: time.Now(),
 		handover: make(chan struct{}, 1), checks: make(chan struct{}, maxChecks)}
+	s.signIns = newSignIns()
 	if err := func() error {
 		if err := l.CheckIdentity(true); err != nil {
 			return err
@@ -278,6 +281,7 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
 	sess := &session{s: s, ready: make(chan struct{}), staging: make(chan struct{}, 1), subscribed: map[remote.RunRef]bool{}}
 	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover, remote.CapabilityReadiness}
+	capabilities = append(capabilities, remote.CapabilitySignIn)
 	if s.agents != nil {
 		capabilities = append(capabilities, remote.CapabilityRuns)
 	}
@@ -314,6 +318,7 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 		}
 	}()
 	<-conn.Done()
+	s.signIns.drop(sess)
 	s.mu.Lock()
 	delete(s.conns, conn)
 	s.lastActive = time.Now()
@@ -374,6 +379,8 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 		return s.pathComplete(ctx, call)
 	case remote.OpReadiness:
 		return c.readiness(ctx, call)
+	case remote.OpSignInStart, remote.OpSignInStatus, remote.OpSignInInput, remote.OpSignInCancel:
+		return c.signIn(ctx, call)
 	}
 	return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "this relay does not serve that operation")
 }
@@ -501,6 +508,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	defer s.lock.release()
 	defer s.closeJournal()
 	defer s.stopAgents()
+	defer s.signIns.stop()
 	tick := min(max(s.opts.Idle/4, 10*time.Millisecond), 15*time.Second)
 	t := time.NewTicker(tick)
 	defer t.Stop()

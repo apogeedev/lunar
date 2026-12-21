@@ -29,6 +29,11 @@ func (c *Controller) launchManagedLocked(f *flow) {
 			var se *StepError
 			if errors.As(err, &se) {
 				ev.Reason, ev.Detail = se.Reason, se.Detail
+				if c.opts.Headless {
+					ev.Command, ev.Port = se.Command, se.Port
+				} else if se.Command != "" {
+					ev.Detail += " In a terminal, run: " + se.Command
+				}
 			}
 			c.end(f, ev)
 		}
@@ -78,6 +83,10 @@ func (h *handle) Path() string { return h.f.path }
 func (h *handle) Publish(ev Event) error {
 	if ev.Kind == EventBrowser && ev.URL != "" && !safeLink(ev.URL) {
 		return errors.New("onboarding: unsafe link")
+	}
+	if port, ok := callback(ev.URL); ok && h.c.opts.Headless {
+		return &StepError{Reason: ReasonCallback, Port: port,
+			Detail: "This sign-in method sends your browser back to the machine it runs on, which your browser cannot reach."}
 	}
 	h.c.mu.Lock()
 	defer h.c.mu.Unlock()

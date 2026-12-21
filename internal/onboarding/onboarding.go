@@ -45,6 +45,11 @@ const (
 	ReasonTimeout   = "timeout"
 	ReasonCancelled = "cancelled"
 	ReasonShutdown  = "shutdown"
+	// ReasonStep: the CLI asked for something that Lunar does not know.
+	ReasonStep = "unsupported_step"
+	// ReasonCallback: the provider would send the user's browser back to the
+	// machine of the CLI, which it cannot reach (Options.Headless).
+	ReasonCallback = "unsupported_callback"
 )
 
 // Choice is one allowed action offered to the user.
@@ -67,6 +72,11 @@ type Event struct {
 	URL      string    `json:"url,omitempty"`    // browser
 	Code     string    `json:"code,omitempty"`   // browser, transient
 	Reason   string    `json:"reason,omitempty"` // failure
+	// Command, on a failure of a headless flow, does the same in a terminal on
+	// the CLI's machine. Port is the one on that machine's loopback that the
+	// browser has to reach then, if any.
+	Command string `json:"command,omitempty"`
+	Port    int    `json:"port,omitempty"`
 }
 
 // A failed sign-in that another method may fix (callback port taken, expired
@@ -112,6 +122,12 @@ type Action struct {
 	// below its supported floor, for actions that fix that (an update). The
 	// supported check still runs after the action exits.
 	InstalledOnly bool
+	// Callback is the loopback port that the provider sends the browser back to:
+	// the action needs a browser on the CLI's machine.
+	Callback int
+	// Terminal is the command that does the same in a terminal, if there is one
+	// to recommend.
+	Terminal string
 }
 
 // Handle is what a Driver uses to talk to the user. All of it is a no-op or an
@@ -133,20 +149,25 @@ type Handle interface {
 type Driver func(ctx context.Context, h Handle) error
 
 // StepError is a recoverable driver failure with a stable reason and a fixed,
-// secret-free explanation shown to the user.
-type StepError struct{ Reason, Detail string }
+// secret-free explanation shown to the user. Command and Port are as in Event;
+// a flow on the user's own machine has the command in its text instead.
+type StepError struct {
+	Reason, Detail string
+	Command        string
+	Port           int
+}
 
 func (e *StepError) Error() string { return "onboarding: " + e.Reason }
 
 // Actions is the allowlist, in display order. Nothing else is ever executed.
 func Actions() []Action {
 	return []Action{
-		{ID: "claude.subscription", Runtime: "claude", Label: "Sign in with Claude subscription", Args: []string{"auth", "login", "--claudeai"}, CodeLabel: "Authorization code"},
-		{ID: "claude.console", Runtime: "claude", Label: "Sign in with Anthropic Console", Args: []string{"auth", "login", "--console"}, CodeLabel: "Authorization code"},
-		{ID: "codex.browser", Runtime: "codex", Label: "Continue with ChatGPT", Login: codexrpc.LoginBrowser},
-		{ID: "codex.device", Runtime: "codex", Label: "Use a device code", Login: codexrpc.LoginDevice},
+		{ID: "claude.subscription", Runtime: "claude", Label: "Sign in with Claude subscription", Args: []string{"auth", "login", "--claudeai"}, CodeLabel: "Authorization code", Terminal: "claude auth login --claudeai"},
+		{ID: "claude.console", Runtime: "claude", Label: "Sign in with Anthropic Console", Args: []string{"auth", "login", "--console"}, CodeLabel: "Authorization code", Terminal: "claude auth login --console"},
+		{ID: "codex.browser", Runtime: "codex", Label: "Continue with ChatGPT", Login: codexrpc.LoginBrowser, Callback: 1455, Terminal: "codex login"},
+		{ID: "codex.device", Runtime: "codex", Label: "Use a device code", Login: codexrpc.LoginDevice, Terminal: "codex login --device-auth"},
 		{ID: "codex.apikey", Runtime: "codex", Label: "Use an API key", Login: codexrpc.LoginAPIKey, SecretLabel: "OpenAI API key"},
-		{ID: "opencode.login", Runtime: "opencode", Label: "Sign in to a provider", Managed: true},
+		{ID: "opencode.login", Runtime: "opencode", Label: "Sign in to a provider", Managed: true, Terminal: "opencode auth login"},
 		{ID: "opencode.upgrade", Runtime: "opencode", Label: "Update OpenCode", Managed: true, SkipSignIn: true, InstalledOnly: true},
 	}
 }
@@ -180,6 +201,11 @@ type Options struct {
 	Expiry time.Duration
 	// Grace is how long finished flows stay queryable; zero means 1 minute.
 	Grace time.Duration
+	// Headless is for a machine that the user is not at (see headless.go).
+	Headless bool
+	// PromptWait, if set, ends a flow whose CLI has not printed the prompt that
+	// Lunar knows by then, with ReasonStep.
+	PromptWait time.Duration
 }
 
 // Errors returned for bad requests.
@@ -258,10 +284,16 @@ var prompts = map[string]prompt{
 // browserURL returns raw only when it is an https URL on the action's expected
 // host and path, with no credentials in it.
 func (c *Controller) browserURL(runtime string, p prompt, raw string) string {
-	hosts := p.hosts
 	if c.opts.Hosts != nil {
-		hosts = c.opts.Hosts[runtime]
+		p.hosts = c.opts.Hosts[runtime]
 	}
+	if _, ok := callback(raw); ok && c.opts.Headless {
+		return ""
+	}
+	return p.link(raw)
+}
+
+func (p prompt) link(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
 		return ""
@@ -276,7 +308,7 @@ func (c *Controller) browserURL(runtime string, p prompt, raw string) string {
 		return ""
 	}
 	h := strings.ToLower(u.Hostname())
-	for _, d := range hosts {
+	for _, d := range p.hosts {
 		if h == d {
 			return raw
 		}
@@ -314,7 +346,7 @@ func (c *Controller) Start(ctx context.Context, runtime, actionID string) (Start
 				action, found = a, true
 			}
 		}
-		if !found {
+		if !found || c.opts.Headless && !HeadlessAction(runtime, actionID) {
 			return Started{}, ErrUnknownAction
 		}
 	} else if len(Choices(runtime)) == 0 {
@@ -347,7 +379,7 @@ func (c *Controller) Start(ctx context.Context, runtime, actionID string) (Start
 	c.flows[f.id] = f
 	switch {
 	case actionID == "":
-		f.event = Event{Kind: EventChoice, Choices: Choices(runtime)}
+		f.event = Event{Kind: EventChoice, Choices: c.choices(runtime)}
 		c.finishLocked(f, f.event) // choosing holds no process; the next Start is a new flow
 		return c.startedLocked(f), nil
 	case ready.Path == "" || (!ready.Supported && !action.InstalledOnly):
@@ -549,11 +581,14 @@ func (c *Controller) finishLocked(f *flow, ev Event) {
 		return
 	}
 	if ev.Kind == EventFailure && f.action.Login != "" && ev.Reason != ReasonCancelled && ev.Reason != ReasonShutdown {
-		for _, ch := range Choices(f.runtime) {
+		for _, ch := range c.choices(f.runtime) {
 			if ch.Action != f.action.ID {
 				ev.Choices = append(ev.Choices, ch)
 			}
 		}
+	}
+	if c.opts.Headless && ev.Kind == EventFailure {
+		ev = f.inTerminal(ev)
 	}
 	f.done, f.event, f.secrets = true, ev, nil
 	if !f.started {
@@ -628,6 +663,15 @@ func (c *Controller) launchLocked(f *flow, secret string) {
 		return
 	}
 	f.stdin = codeIn
+	if codeIn != nil && c.opts.PromptWait > 0 {
+		time.AfterFunc(c.opts.PromptWait, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if f.stdin != nil && f.event.URL == "" {
+				c.finishLocked(f, Event{Kind: EventFailure, Reason: ReasonStep, Detail: "The sign-in asked for something Lunar does not know."})
+			}
+		})
+	}
 	go c.scan(f, pr, f.action.SecretLabel == "")
 	go func() {
 		err := cmd.Wait()

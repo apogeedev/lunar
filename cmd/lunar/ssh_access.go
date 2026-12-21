@@ -143,6 +143,8 @@ type sshAccess struct {
 	pending map[string]deploy.Grant
 	// readiness is what the machines were found to have for running agents.
 	readiness map[board.MachineID]*sshReadiness
+	// signIns are those on the machines, by ID (ssh_signin.go).
+	signIns map[string]*sshSignIn
 }
 
 // openSSHAccess connects to nothing.
@@ -178,6 +180,7 @@ func openSSHAccess(ctx context.Context, root, hint string, store *board.Store, a
 		now: opts.Now, enter: enter, log: log, setups: map[string]*sshSetup{}, pending: map[string]deploy.Grant{},
 		readiness: map[board.MachineID]*sshReadiness{},
 		deploy:    &deploy.Deployer{SSH: opts.Client, Assets: opts.Assets, Version: opts.Version, Now: opts.Now}}
+	s.signIns = map[string]*sshSignIn{}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	inner := opts.Connector(s.deploy)
 	s.manager = connmgr.New(connmgr.Config{
@@ -373,6 +376,7 @@ func (s *sshAccess) Remove(ctx context.Context, id board.MachineID) error {
 		}
 	}
 	s.end(func(st *sshSetup) bool { return st.machine == id })
+	s.endSignIns(func(f *sshSignIn) bool { return f.Machine == id })
 	// Not tied to the request any more. The consent goes first: whatever fails
 	// after that, it does not outlive the wish to remove it.
 	ctx = context.WithoutCancel(ctx)
