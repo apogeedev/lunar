@@ -120,6 +120,7 @@ type Host struct {
 	mu       sync.Mutex
 	demand   map[string]connmgr.Demand // by machine
 	sessions map[string]*session
+	stopping map[string]*stopDelivery
 	failures []error
 }
 

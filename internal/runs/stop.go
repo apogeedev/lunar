@@ -31,23 +31,33 @@ type RemoteStop struct {
 
 const stopDelay = time.Minute
 
-// RequestRemoteStop records the intent before the first delivery. A repeated
-// request joins the existing intent and leaves its schedule intact.
+// RequestRemoteStop records the intent and reserves foreground delivery. A
+// repeated request can reserve delivery after the earlier reservation expires
+// or is cleared, while leaving the background schedule intact.
 func (m *Manager) RequestRemoteStop(ctx context.Context, id string, now time.Time, initial time.Duration) (Run, bool, error) {
-	var created bool
+	var deliver bool
 	run, err := m.remoteTx(ctx, id, func(tx *sql.Tx, run Run) error {
-		if !run.Live() || run.Remote.Stop != nil {
+		if !run.Live() {
 			return nil
+		}
+		until := now.Add(initial).UnixMilli()
+		if stop := run.Remote.Stop; stop != nil {
+			if stop.Acknowledged || stop.Offered || now.UnixMilli() < stop.InitialUntil {
+				return nil
+			}
+			_, err := tx.ExecContext(ctx, `UPDATE remote_stops SET initial_until = ? WHERE run_id = ?`, until, id)
+			deliver = err == nil
+			return err
 		}
 		if run.State == Reserved {
 			return fmt.Errorf("the start of run %s is not confirmed yet: %w", id, ErrConflict)
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO remote_stops (run_id, initial_until, last_link_since, next_at, delay)
-			VALUES (?, ?, ?, ?, ?)`, id, now.Add(initial).UnixMilli(), 0, now.Add(stopDelay).UnixMilli(), stopDelay.Milliseconds())
-		created = err == nil
+			VALUES (?, ?, ?, ?, ?)`, id, until, 0, now.Add(stopDelay).UnixMilli(), stopDelay.Milliseconds())
+		deliver = err == nil
 		return err
 	})
-	return run, created, err
+	return run, deliver, err
 }
 
 // RemoteWork includes live runs and orphan cleanup, even after a restart.

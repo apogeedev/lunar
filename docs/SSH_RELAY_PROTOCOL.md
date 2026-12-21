@@ -189,7 +189,7 @@ are carried as they are, so runtime-specific fields pass through.
 | `run.launch` | yes | `LaunchArgs`; `run` names the run and generation | `RunStatus`, or pending while starting |
 | `operation.status` | no | `{"operation": ...}` | The operation's own reply or error; `not_found`/`not_applied` if it never arrived |
 | `run.subscribe` | no | `{"after": cursor}`; `run` names the run generation | empty, at once; batches follow |
-| `run.stop` | yes | none; `run` names the run generation | `RunStatus` |
+| `run.stop` | yes | none; `run` names the run generation | `RunStatus`, or pending while stopping |
 | `run.input` | yes | `{"text": ...}`; `run` names the run generation | `InputStatus`, once the message was or may have been written |
 | `run.input.void` | that of the `run.input` | none; `run` names the run generation | The `run.input`'s own reply or error; `cancelled`/`failed` if it never arrived, and then it never takes effect |
 | `run.trust` | yes | `{"request": ..., "decision": "trust" or "cancel"}`; `run` as above | `RunStatus`, see [Decisions](#decisions) |
@@ -226,8 +226,16 @@ which the relay adds the line that marks the run. `generation` is 1. A retry mus
 send the same arguments, text included, so keep them with the reservation. The
 first outcome of an operation is its answer for good, so a repeated launch may
 say `starting` of a run that has since ended; `relay.status` says what is true
-now. A launch or stop that takes over 10 s, or whose effect cannot be told yet, is
-answered as pending and settled by the relay itself.
+now. A launch or unbound stop that takes over 10 s, or whose effect cannot be
+told yet, is answered as pending and settled by the relay itself.
+
+Lunar sends a bound `run.stop` with operation ID `end-` followed by the
+original launch operation ID (`end-launch-…`). The relay checks both the
+launch operation and the run generation before targeting the session. A pending
+reply acknowledges that the stop was journaled and will be carried out
+asynchronously. Retries use the same operation ID and run reference.
+`not_found`/`not_applied` from the bound relay confirms that the specified
+launch has no matching run there.
 
 | Code | Outcome | Meaning |
 | --- | --- | --- |

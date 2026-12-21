@@ -370,13 +370,17 @@ is on the PATH.
   a run had no effect; one with a run is that run; a stop is carried out; a message is
   claimed in the run store before it is written, so one that was not claimed is
   withdrawn and one that was is never written again.
+  A bound stop (`end-` plus the launch operation ID) is acknowledged as
+  pending once it is journaled. The supervisor drives it asynchronously
+  and recovers the original launch binding from the journal on restart.
 - **Directory.** A launch runs in exactly the directory named, which must be the
   canonical path of an existing one that the user can enter and list. It is
   checked before anything is reserved and again, by inode, by the process in
   the pane. Anything else is refused; there is no fallback.
 - **Ends.** A run ends as `exited` only once its process is confirmed gone. One
   that lost its pane and still runs is `disconnected`, and its events still
-  count. A stop ends the run's own pane and process and no other. After a reboot
+  count. A bound stop checks the original launch operation and run generation
+  and stops only that run's pane and process. After a reboot
   the next supervisor finds both gone and reports `exited`; it restarts nothing.
 
 ### The bdd command

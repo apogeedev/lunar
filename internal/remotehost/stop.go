@@ -17,30 +17,64 @@ import (
 const stopAttempt = 200 * time.Millisecond
 const stopAttempts = 2
 
+type stopDelivery struct {
+	done chan struct{}
+	run  runs.Run
+	err  error
+}
+
 // End waits only for acknowledgement. The follower confirms exit and syncs
 // the final events independently of the request.
 func (h *Host) End(ctx context.Context, run runs.Run) (runs.Run, error) {
-	run, created, err := h.cfg.Runs.RequestRemoteStop(ctx, run.ID, time.Now(), stopAttempts*stopAttempt)
-	if err != nil || !run.Live() {
-		return run, err
-	}
-	if !created {
-		// Concurrent End requests join the foreground delivery already under way.
-		if until := time.UnixMilli(run.Remote.Stop.InitialUntil); time.Now().Before(until) {
-			wait, cancel := context.WithDeadline(ctx, until)
-			defer cancel()
-			run, err = h.await(wait, run.ID, func(run runs.Run) bool {
-				return run.Remote.Stop == nil || run.Remote.Stop.InitialUntil == 0
-			})
-			if err != nil && !errors.Is(err, context.DeadlineExceeded) {
-				return run, err
-			}
+	h.mu.Lock()
+	if delivery := h.stopping[run.ID]; delivery != nil {
+		h.mu.Unlock()
+		select {
+		case <-delivery.done:
+			return delivery.run, delivery.err
+		case <-ctx.Done():
+			return run, ctx.Err()
 		}
-		if run.Live() && run.Remote.Stop != nil && run.Remote.Stop.Offered && !run.Remote.Stop.Acknowledged {
+	}
+	if h.stopping == nil {
+		h.stopping = make(map[string]*stopDelivery)
+	}
+	delivery := &stopDelivery{done: make(chan struct{})}
+	h.stopping[run.ID] = delivery
+	h.mu.Unlock()
+
+	delivery.run, delivery.err = h.end(ctx, run.ID)
+	h.mu.Lock()
+	delete(h.stopping, run.ID)
+	close(delivery.done)
+	h.mu.Unlock()
+	return delivery.run, delivery.err
+}
+
+func (h *Host) end(ctx context.Context, id string) (runs.Run, error) {
+	for {
+		run, deliver, err := h.cfg.Runs.RequestRemoteStop(ctx, id, time.Now(), stopAttempts*stopAttempt)
+		if err != nil || !run.Live() || run.Remote.Stop.Acknowledged {
+			return run, err
+		}
+		if run.Remote.Stop.Offered {
 			return run, &launch.OrphanOffer{RunID: run.ID}
 		}
-		return run, nil
+		if deliver {
+			return h.deliverStop(ctx, run)
+		}
+		// Another process holds the reservation. Recheck the store for its
+		// outcome, or take over if it quit before settling the reservation.
+		until := time.UnixMilli(run.Remote.Stop.InitialUntil)
+		select {
+		case <-ctx.Done():
+			return run, ctx.Err()
+		case <-time.After(min(storeEvery, time.Until(until))):
+		}
 	}
+}
+
+func (h *Host) deliverStop(ctx context.Context, run runs.Run) (runs.Run, error) {
 	var last error
 	var lastLink time.Time
 	for range stopAttempts {
@@ -59,13 +93,18 @@ func (h *Host) End(ctx context.Context, run runs.Run) (runs.Run, error) {
 		}
 		if ctx.Err() != nil || !stopUnreachable(last) {
 			updated, err := h.cfg.Runs.RecordRemoteStop(context.WithoutCancel(ctx), run.ID, false, false, lastLink)
-			if err == nil && !updated.Live() {
-				return updated, nil
+			if err == nil {
+				if !updated.Live() || updated.Remote.Stop.Acknowledged {
+					return updated, nil
+				}
+				if updated.Remote.Stop.Offered {
+					return updated, &launch.OrphanOffer{RunID: run.ID, Cause: last}
+				}
 			}
 			return updated, errors.Join(last, err)
 		}
 	}
-	run, err = h.cfg.Runs.RecordRemoteStop(context.WithoutCancel(ctx), run.ID, false, true, lastLink)
+	run, err := h.cfg.Runs.RecordRemoteStop(context.WithoutCancel(ctx), run.ID, false, true, lastLink)
 	if err != nil || !run.Live() || run.Remote.Stop.Acknowledged {
 		return run, err
 	}

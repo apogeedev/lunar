@@ -52,13 +52,17 @@ product does not offer remote runs yet: only fixture builds can start one.
    still sees the agent. A lost connection marks the run disconnected and is made
    again after a minute, or at once after sleep.
 6. **Follow-ups.** See [below](#follow-ups).
-7. **End.** The agent exits, or `run.stop` is sent, whose operation ID is `stop-` and
-   the run's ID, so that repeating it is safe. The run ends here, and frees its card,
-   once the relay's record is complete and stored. If part of the record cannot be
-   had any more, a notice says so and the end does not wait for it. It waits for the
-   relay's word on a follow-up that was sent, and up to a
-   minute for notes that the agent wrote while Lunar was away and the relay is still
-   sending: the board refuses those of a run that has ended here.
+7. **End.** Before sending `run.stop`, Lunar saves the request against the
+   original profile, machine and verified SSH identity, relay namespace, and run
+   generation. The operation ID is `end-` followed by the original launch
+   operation ID (`end-launch-…`). Lunar waits up to 200 ms per attempt, including
+   connection acquisition, and makes a second attempt if the relay is
+   unreachable. After acknowledgement, the relay finishes the graceful stop
+   asynchronously. Lunar normally frees the card after it confirms exit and
+   stores the final events. If some events are unavailable, Lunar records a
+   notice and continues. Lunar waits for the relay to settle any follow-up already
+   sent, and up to a minute for outstanding notes
+   because the board refuses notes from a run that has ended locally.
 
 While it is live its agent uses the board through the same connection, for as long as
 the trust that the run was reserved under lasts ([board access](SSH_RELAY_PROTOCOL.md#board-access)). A pause of
@@ -67,7 +71,37 @@ one of them at that moment is reported to the agent as of unknown effect. A
 [sign-in](SSH_SETUP_API.md#signing-in) on that machine then ends with `connection_lost`.
 
 A run's generation stays 1: a relay binds a run once and keeps that through its own
-restarts. A relay that no longer knows a run it reported leaves it disconnected.
+restarts. Without a pending stop, a relay that no longer knows a run it reported
+leaves it disconnected.
+
+## Ending a remote session
+
+`POST /api/runs/{run}/end` returns HTTP 200 with the run after acknowledgement
+or if the run has already ended. An acknowledged run can still be live.
+If Lunar gets no acknowledgement after both attempts because of a transport
+failure or timeout, HTTP 409 returns `remote_orphan_offer` with
+`offer.runId` and `run`. The run is still live and holds the card.
+A relay refusal returns HTTP 502 with
+`remote_stop_refused`, the relay's `code`, and `run`. A later End can retry
+an unresolved request after a refusal. End while launch is still reserved
+returns a conflict.
+
+`POST /api/runs/{run}/end/orphan` accepts `{"decision":"yes"}`,
+`{"decision":"no"}`, or `{"decision":"dismiss"}` and returns the run.
+Yes ends the run locally as `orphaned`, immediately frees the card and
+revokes the run's board authority, while retaining readable history and
+pending cleanup. No and dismiss keep the card occupied while the stop is
+pending. Cleanup targets the original run in all three cases.
+
+`run.remote.stop` is present while cleanup is pending and exposes the booleans
+`acknowledged` and `orphanOffered`. A live run with pending cleanup retries
+every 60 seconds. After accepting an orphan offer, cleanup retries after
+60 seconds, then 90, then 135, increasing by a factor of 1.5 to a 24-hour
+cap. The schedule survives quitting Lunar. On reconnection to the original
+identity, Lunar retries immediately and handles due stops before polling run
+status. It clears the pending cleanup when it confirms the original session
+is gone, including after a remote reboot. Late replies and replay cannot
+restore an orphaned run or change a replacement run on its former card.
 
 ## Follow-ups
 
@@ -143,7 +177,9 @@ launch is sent also that of the current consent. If they differ:
 - `bdd` commands that the other machine sends for the run are refused
   (`not_authorized`), though it may be trusted with the board for runs of its own.
 - `Controller.End` and a launch caught by the change fail with
-  `launch.ErrRemoteChanged` (409 `remote_machine_changed`).
+  `launch.ErrRemoteChanged` (409 `remote_machine_changed`). End leaves a
+  durable pending stop that retries when the original identity returns
+  and is authorized again.
 - the other machine cannot read the run's card or settle its queued notes. The
   notes stay with the relay that has them.
 - it goes on by itself once the destination leads to the earlier machine again and
@@ -157,8 +193,10 @@ configuration is another identity even if the machine is the same.
 ## Several processes
 
 One process per data root follows the runs: the holder of `runs/remote.lock`, which
-is made with the first remote run. The others can launch and end runs too; they
-reserve, and the holder sends. When it quits another takes over from the store.
+is made with the first remote run. Other processes can reserve launches and wait
+for the holder to send them. Any process can send a foreground End and can retry
+if an earlier delivery's reservation expires. When the follower quits, another
+takes over from the store.
 
 ## Fixture entry point
 

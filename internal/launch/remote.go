@@ -68,9 +68,10 @@ type RemoteHost interface {
 	// goes on being reconciled, and it must not be launched as another run. One
 	// that certainly did not start is ErrRemoteLaunch.
 	Confirm(ctx context.Context, runID string) (runs.Run, error)
-	// End stops a live remote run on its machine and returns it. It is ended
-	// here once its last events are, so it may be returned live. Repeating it is
-	// safe.
+	// End durably requests a graceful stop on the run's original relay. It
+	// returns after acknowledgement, so the run may still be live while its
+	// final events sync. If the relay cannot be reached, End returns an
+	// OrphanOffer and leaves cleanup pending. Repeating End is safe.
 	End(ctx context.Context, run runs.Run) (runs.Run, error)
 	// Act sends one decision of the user to a live run's machine, once, and
 	// returns the run. What the machine refused, or what was certainly not sent, is

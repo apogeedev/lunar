@@ -96,8 +96,77 @@ func TestStopAcknowledgementAndRefusal(t *testing.T) {
 			if time.Since(started) >= stopAttempt || f.r.count(remote.OpStop) != 1 {
 				t.Fatal("End waited or retried after a relay response")
 			}
+			if refused {
+				pending, err = f.h.End(t.Context(), run)
+				if !errors.As(err, &refusal) || refusal.Code != remote.CodeBusy ||
+					!pending.Live() || pending.Remote.Stop.Acknowledged || f.r.count(remote.OpStop) != 2 {
+					t.Fatalf("End after refusal = %+v, %v", pending.Remote.Stop, err)
+				}
+			}
 		})
 	}
+}
+
+func TestStopConcurrentDuplicateSharesOffer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := start(t, nil)
+		run := readyForStop(f)
+		var attempts atomic.Int32
+		entered := make(chan struct{})
+		f.h.cfg.Access = stopAccess{Access: f.h.cfg.Access, lease: func(ctx context.Context, _ board.MachineID) (*connmgr.Lease, error) {
+			if attempts.Add(1) == 1 {
+				close(entered)
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		results := make(chan stopDelivery, 2)
+		end := func() {
+			run, err := f.h.End(t.Context(), run)
+			results <- stopDelivery{run: run, err: err}
+		}
+		started := time.Now()
+		go end()
+		<-entered
+		go end()
+		synctest.Wait()
+		for range 2 {
+			result := <-results
+			var offer *launch.OrphanOffer
+			if !errors.As(result.err, &offer) || offer.RunID != run.ID ||
+				!result.run.Live() || !result.run.Remote.Stop.Offered {
+				t.Fatalf("concurrent End = %+v, %v", result.run, result.err)
+			}
+		}
+		if attempts.Load() != 2 || time.Since(started) != 2*stopAttempt {
+			t.Fatalf("concurrent End used %d attempts in %s", attempts.Load(), time.Since(started))
+		}
+	})
+}
+
+func TestStopTakesOverExpiredForegroundDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := start(t, func(_ *fixture, call remote.Call) (any, error) {
+			if call.Op != remote.OpStop {
+				t.Errorf("unexpected call %s", call.Op)
+			}
+			return nil, nil
+		})
+		run := readyForStop(f)
+		started := time.Now()
+		// Simulate a process that persisted the intent but exited before delivery.
+		budget := stopAttempts * stopAttempt
+		pending, deliver, err := f.m.RequestRemoteStop(t.Context(), run.ID, started, budget)
+		if err != nil || !deliver {
+			t.Fatalf("reserve stop delivery = %v, %v", deliver, err)
+		}
+		updated, err := f.h.End(t.Context(), run)
+		if err != nil || !updated.Live() || !updated.Remote.Stop.Acknowledged ||
+			updated.Remote.Stop.NextAt != pending.Remote.Stop.NextAt ||
+			f.r.count(remote.OpStop) != 1 || time.Since(started) != budget {
+			t.Fatalf("takeover = %+v, %v after %s", updated.Remote.Stop, err, time.Since(started))
+		}
+	})
 }
 
 func TestStopReconcilesOnReconnectBeforeStatus(t *testing.T) {
