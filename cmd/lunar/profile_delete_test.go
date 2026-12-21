@@ -713,3 +713,48 @@ func TestDeleteCommandOverHTTP(t *testing.T) {
 		t.Errorf("again: %d %s", rec.Code, rec.Body)
 	}
 }
+
+func TestDeleteOrphanCleanupRequiresWarnedOptIn(t *testing.T) {
+	h := newExportHarness(t)
+	must(t, registerDelete(h.c))
+	b := h.other("Offline history")
+	post := func(token string, abandon bool) reply {
+		t.Helper()
+		body, err := json.Marshal(DeleteRequest{ID: b.ID, Name: b.Name, Confirm: token, AbandonOrphans: abandon})
+		must(t, err)
+		rec := call(h.c, "POST", "/api/desktop/profiles/commands/delete", h.token, string(body), "X-Lunar-Session", h.session)
+		out := reply{Code: rec.Code}
+		must(t, json.Unmarshal(rec.Body.Bytes(), &out.Body))
+		return out
+	}
+	before := post("", false)
+	if before.Code != 200 || before.Body["orphan_cleanup"] != false {
+		t.Fatalf("initial preview: %+v", before)
+	}
+	app := openedApp(t, h.c, b.ID)
+	_, orphan := makeProfileOrphan(t, app, "offline-card")
+	if got := post(before.str("confirm"), true); got.Code != 409 || got.str("error") != "orphan_cleanup_pending" {
+		t.Fatalf("unwarned opt-in: %+v", got)
+	}
+	preview := post("", false)
+	if preview.Code != 200 || preview.Body["orphan_cleanup"] != true {
+		t.Fatalf("orphan warning: %+v", preview)
+	}
+	// Abandon the dialog by choosing again without using the first confirmation.
+	second := post("", false)
+	if second.Code != 200 || second.Body["orphan_cleanup"] != true {
+		t.Fatalf("reopened warning: %+v", second)
+	}
+	if got := post(second.str("confirm"), false); got.Code != 409 || got.str("error") != "orphan_cleanup_pending" {
+		t.Fatalf("missing opt-in: %+v", got)
+	}
+	still, err := app.Runs.Run(t.Context(), orphan.ID)
+	must(t, err)
+	if still.Remote.Stop == nil || *still.Remote.Stop != *orphan.Remote.Stop {
+		t.Fatalf("cancellation or refusal altered cleanup: %+v", still.Remote)
+	}
+	final := post("", false)
+	if got := post(final.str("confirm"), true); got.Code != 200 || got.Body["deleted"] != true {
+		t.Fatalf("warned opt-in: %+v", got)
+	}
+}

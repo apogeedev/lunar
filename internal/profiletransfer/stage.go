@@ -311,9 +311,17 @@ func finish(ctx context.Context, st *staging, snapshots map[string]string, deskt
 			return sum, err
 		}
 	}
+	// Upgrade the staged stores before scrubbing, so legacy stores can use the
+	// same queries as current ones. Opening stores does not start services.
+	if err := openRealStores(ctx, st.dir, desktop); err != nil {
+		return sum, err
+	}
 	err = withDB(ctx, snapshots[runsDB.name], runsDB.name, func(db *sql.DB) error {
 		if err := checkIdle(ctx, db); err != nil {
 			return err
+		}
+		if err := scrubRemoteRuns(ctx, db); err != nil {
+			return classify(ctx, runsDB.name, err)
 		}
 		// What names the tmux of the source root is of no use, and a risk, in
 		// a copy: no ended run is attached to again.
@@ -330,12 +338,10 @@ func finish(ctx context.Context, st *staging, snapshots map[string]string, deskt
 		return sum, err
 	}
 	step("scrubbed")
-	// Opening the copy as the app does completes older stores and proves it.
-	root := st.dir
-	if err := openRealStores(ctx, root, desktop); err != nil {
-		return sum, err
-	}
 	err = withDB(ctx, snapshots[boardDB.name], boardDB.name, func(db *sql.DB) error {
+		if _, err := db.ExecContext(ctx, `PRAGMA secure_delete = ON`); err != nil {
+			return classify(ctx, boardDB.name, err)
+		}
 		// A browser keeps its memory under the instance, and must find none of
 		// the source's. The installation names the relay and tmux namespace on
 		// remote machines, which a copy must never share with its source.
@@ -343,6 +349,9 @@ func finish(ctx context.Context, st *staging, snapshots map[string]string, deskt
 			if err := renewIdentity(ctx, db, key); err != nil {
 				return err
 			}
+		}
+		if err := checkRemoteDestinations(ctx, db); err != nil {
+			return err
 		}
 		if err := relocateFolders(ctx, db, move); err != nil {
 			return err
@@ -361,7 +370,8 @@ func finish(ctx context.Context, st *staging, snapshots map[string]string, deskt
 				return classify(ctx, boardDB.name, err)
 			}
 		}
-		return nil
+		return classify(ctx, boardDB.name, db.QueryRowContext(ctx,
+			`SELECT count(*) FROM remote_targets WHERE removed = 0`).Scan(&sum.RemoteTargets))
 	})
 	if err != nil {
 		return sum, err
@@ -383,6 +393,33 @@ func finish(ctx context.Context, st *staging, snapshots map[string]string, deskt
 		}
 	}
 	return sum, nil
+}
+
+// scrubRemoteRuns keeps historic target display data and transcript events.
+// The operation column is unique even for history. Its replacement is outside
+// the relay launch ID format and stable across repeated transfers.
+func scrubRemoteRuns(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `PRAGMA secure_delete = ON`); err != nil {
+		return err
+	}
+	for _, table := range []string{"remote_stops", "remote_trust", "remote_prompts", "remote_decisions", "remote_inputs", "remote_notes"} {
+		if _, err := db.ExecContext(ctx, `DELETE FROM `+table); err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{"interactions", "inputs", "sends", "queued_ids", "withdrawals", "answers", "sent_answers", "openings"} {
+		if _, err := db.ExecContext(ctx, `DELETE FROM `+table+` WHERE run_id IN (SELECT run_id FROM remote_runs)`); err != nil {
+			return err
+		}
+	}
+	_, err := db.ExecContext(ctx, `
+		UPDATE runs SET disconnected = 0, cwd = '', runtime_session = '', request_key = NULL
+			WHERE id IN (SELECT run_id FROM remote_runs);
+		UPDATE events SET source_key = 'portable:' || seq WHERE run_id IN (SELECT run_id FROM remote_runs);
+		UPDATE remote_runs SET installation = '', operation = 'history:' || run_id, generation = 0,
+			relay_instance = '', sync_cursor = '', synced_seq = 0, remote_identity = '';
+	`)
+	return err
 }
 
 // renewIdentity replaces the random identity stored under key in the board

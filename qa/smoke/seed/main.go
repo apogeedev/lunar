@@ -8,6 +8,7 @@
 //	seed <data> continue <run>          prints a new run handing off from that ended one
 //	seed <data> summary <run>           sets its summary to the text read from stdin
 //	seed <data> folder <path>           registers a folder and prints its ID
+//	seed <data> orphan <card>           records a disconnected SSH run and its pending stop
 package main
 
 import (
@@ -17,8 +18,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
@@ -51,6 +54,8 @@ func run(ctx context.Context, args []string) error {
 	}
 	defer m.Close()
 	switch args[1] {
+	case "orphan":
+		return seedOrphan(ctx, m, args[0], args[2])
 	case "start":
 		spec := runs.Spec{CardID: args[2], Cwd: args[0], Runtime: "claude", Model: "fixture-model", Effort: "high", Mode: "auto"}
 		if len(args) > 3 {
@@ -125,4 +130,52 @@ func run(ctx context.Context, args []string) error {
 		return m.SetSummary(ctx, args[2], runs.Summary{Text: string(text), Model: "fixture", Seq: events[len(events)-1].Seq})
 	}
 	return fmt.Errorf("unknown command %q", args[1])
+}
+
+func seedOrphan(ctx context.Context, m *runs.Manager, root, card string) error {
+	store, err := board.Open(ctx, root)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	target, err := store.AddRemoteTarget(ctx, "stale-fixture-alias", "/srv/fixture")
+	if err != nil {
+		return err
+	}
+	installation, err := store.Installation(ctx)
+	if err != nil {
+		return err
+	}
+	// The fixture has no SSH consent and cannot contact the saved alias.
+	run, err := m.ReserveRemote(ctx, runs.Spec{CardID: card, Runtime: "claude"},
+		runs.RemoteTarget{Installation: string(installation), Machine: string(target.Machine), Target: string(target.ID),
+			Identity: "fixture-machine", Label: "Offline fixture", Cwd: target.Path}, "", nil)
+	if err != nil {
+		return err
+	}
+	ref := run.Remote.Ref(run.ID)
+	if _, err := m.ObserveRemote(ctx, run.ID, "fixture-relay", remote.RunStatus{
+		Run: ref, Operation: run.Remote.Operation, State: remote.RunReady,
+	}); err != nil {
+		return err
+	}
+	if _, err := m.IngestRemote(ctx, runs.Source{Relay: remote.Identity{
+		Installation: string(installation), Machine: string(target.Machine),
+	}, Identity: "fixture-machine"}, remote.Batch{Run: ref, Cursor: "fixture-cursor", Events: []remote.Event{
+		{Seq: 1, SourceKey: "e1", Kind: "message", Payload: json.RawMessage(`{"role":"assistant","text":"Offline SSH transcript"}`)},
+	}}); err != nil {
+		return err
+	}
+	now := time.Now()
+	if _, _, err := m.RequestRemoteStop(ctx, run.ID, now, 0); err != nil {
+		return err
+	}
+	if _, err := m.RecordRemoteStop(ctx, run.ID, false, true, time.Time{}); err != nil {
+		return err
+	}
+	if _, err := m.ResolveRemoteStop(ctx, run.ID, true, now); err != nil {
+		return err
+	}
+	fmt.Println(run.ID)
+	return nil
 }

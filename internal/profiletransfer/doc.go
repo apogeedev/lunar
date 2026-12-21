@@ -32,8 +32,8 @@
 // required databases (and the desktop one, when present) are read; nothing else
 // of the source is looked at, let alone copied, so working repositories, hooks,
 // locks, tmux state, caches and credentials stay behind. The copy is refused
-// unless every run has ended and none is flagged disconnected. The engine never
-// ends a run, adopts a tmux socket or replays a queued action.
+// unless every run has ended and disconnected runs or unconfirmed stops were
+// explicitly orphaned. The engine performs no SSH operations.
 //
 // The copy keeps run IDs, working directories and registered folders and their
 // IDs for display, but not the tmux identity of ended runs, which belongs to
@@ -41,5 +41,8 @@
 // for the source is not applied to it, and a new settings.installation, so that
 // it never shares a relay or tmux namespace on a remote machine with the source.
 // Registered remote machines and directories are copied with their IDs, as they
-// hold only destinations, paths and display text.
+// hold destinations, paths and display text. SSH destinations can include
+// usernames and hostnames. Ended remote history keeps its display metadata
+// and synced events. The copy has no remote control bindings, retry state
+// or trust grants. A user must approve SSH access anew.
 package profiletransfer

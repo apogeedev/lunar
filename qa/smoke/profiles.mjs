@@ -110,7 +110,9 @@ async function asMac(context) {
     const body = route.request().postDataJSON();
     app.commands.push({ command, ...body });
     const key = `${command}.${body.action ?? (body.confirm ? "confirm" : "choose")}`;
-    if (app.delay[key]) await new Promise((r) => setTimeout(r, app.delay[key]));
+    const delay = app.delay[key];
+    if (typeof delay === "number") await new Promise((r) => setTimeout(r, delay));
+    else if (delay) await delay;
     const reply = app.replies[key];
     if (reply) {
       delete app.replies[key];
@@ -626,9 +628,23 @@ await settle(check, [
     app.replies["delete.confirm"] = [500, { error: "delete_failed" }];
     await confirm.click();
     check("delete: a failure says so and nothing is gone", await noticeHas("couldn’t finish deleting") && await gone() && await rowOf("work").count() === 1);
+    const orphanWarning = [200, { confirm: "token-1", expires_in: 60, orphan_cleanup: true }];
+    const confirmsBefore = sent("delete", "token");
+    app.replies["delete.choose"] = orphanWarning;
     await act("work", "Delete").click();
-    await until(async () => (await confirm.getAttribute("aria-disabled")) === null, 3000);
+    const abandon = flow.getByRole("checkbox", { name: "Abandon remote cleanup" });
+    await abandon.waitFor();
+    check("delete: orphan cleanup warns and requires opt-in", (await flow.textContent()).includes("sessions may still be running")
+      && await confirm.getAttribute("aria-disabled") === "true");
+    await flow.locator("[data-focus=profile-cancel]").click();
+    check("delete: cancelling orphan abandonment preserves the profile", await gone()
+      && sent("delete", "token") === confirmsBefore && await rowOf("work").count() === 1);
+    app.replies["delete.choose"] = orphanWarning;
+    await act("work", "Delete").click();
+    await abandon.check();
     await confirm.click();
+    check("delete: sends the explicit orphan cleanup opt-in", app.commands.findLast((c) => c.command === "delete")?.abandon_orphans === true
+      || await until(async () => app.commands.findLast((c) => c.command === "delete")?.abandon_orphans === true, 2000));
     check("delete: a retry deletes, and the list, badge and focus follow", await noticeHas("was deleted") && await rowOf("work").count() === 0
       && (await settings.locator(".settings-rail [data-section=profiles] .badge").textContent()) === String(app.profiles.length) && await focused() === "profiles-anchor");
   }],
@@ -861,16 +877,21 @@ await settle(check, [
     await flow.locator("input").fill("Deferred import");
     await flow.locator("input").press("Enter");
     await flow.locator(".profile-facts").waitFor();
-    app.delay["import.confirm"] = 800;
+    let finishImport;
+    app.delay["import.confirm"] = new Promise((resolve) => { finishImport = resolve; });
     app.replies["import.confirm"] = [500, { error: "import_failed", message: "The disk is full. Nothing was changed." }];
     const startsBefore = app.auth.starts.length;
-    await flow.locator("[data-focus=profile-confirm]").click();
-    await dialog.locator(".settings-rail [data-section=runtimes]").click();
-    await dialog.locator('.runtime-row[data-id=codex] button[aria-label="Sign in Codex"]').click();
-    await dialog.locator("[data-focus=login-open]").click();
-    await until(async () => (await dialog.locator(".login-step").textContent()).includes("Sign-in starts once the new profile is ready."), 3000);
-    check("import first: a sign-in asked during the copy waits and starts no flow yet",
-      app.auth.starts.length === startsBefore && await dialog.locator(".login-step").textContent().then((t) => t.includes("Sign-in starts once the new profile is ready.")));
+    try {
+      await flow.locator("[data-focus=profile-confirm]").click();
+      await dialog.locator(".settings-rail [data-section=runtimes]").click();
+      await dialog.locator('.runtime-row[data-id=codex] button[aria-label="Sign in Codex"]').click();
+      await dialog.locator("[data-focus=login-open]").click();
+      await until(async () => (await dialog.locator(".login-step").textContent()).includes("Sign-in starts once the new profile is ready."), 3000);
+      check("import first: a sign-in asked during the copy waits and starts no flow yet",
+        app.auth.starts.length === startsBefore && await dialog.locator(".login-step").textContent().then((t) => t.includes("Sign-in starts once the new profile is ready.")));
+    } finally {
+      finishImport();
+    }
     await until(async () => app.auth.starts.length === startsBefore + 1, 5000);
     await until(async () => (await dialog.locator(".login-step").textContent()).includes("A sign-in is waiting."), 3000);
     check("import first: the sign-in starts once the failed import settles, and the name stays for retry",

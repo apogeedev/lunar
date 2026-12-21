@@ -233,15 +233,29 @@ async function browserEdit(desktop, cli) {
   }
 }
 
-async function roundTrip(desktop, app, source, sourceCard, run, repo, defaultID) {
+async function verifyRemoteHistory(app, orphan) {
+  const headers = await session(app);
+  const history = await app.request("GET", `/api/runs/${orphan}/events`, { headers });
+  const saved = await app.request("GET", "/api/ssh/machines", { headers });
+  const machine = saved.body.machines?.find((row) => row.destination === "stale-fixture-alias");
+  check("offline SSH transcript is readable in the Mac app",
+    history.status === 200 && JSON.stringify(history.body).includes("Offline SSH transcript"));
+  check("the saved SSH alias is inert and asks for fresh approval",
+    machine?.targets.some((target) => target.path === "/srv/fixture") && !machine.connected &&
+    !machine.consent.relay.granted && !machine.consent.board.granted);
+}
+
+async function roundTrip(desktop, app, source, sourceCard, run, orphan, repo, defaultID) {
   step("An independent import, an active export, and a browser edit of the export");
   await chooseImport(app, "Travel", source);
   await text(app, "#profiles .profile-facts", "YOLO");
   await text(app, "#profiles .profile-facts", "1 project");
-  await text(app, "#profiles .profile-facts", "2 conversations");
+  await text(app, "#profiles .profile-facts", "3 conversations");
+  await text(app, "#profiles .profile-facts", "1 saved SSH folder");
   await text(app, "#profiles .profile-yolo", "without asking for permission");
   const travel = await confirmImport(app, "Travel", defaultID);
   await verifyBoard(app, sourceCard, run, repo);
+  await verifyRemoteHistory(app, orphan);
   const workingTree = join(desktop.catalog, "profiles", travel, "working tree");
   mkdirSync(workingTree);
   writeFileSync(join(workingTree, "keep"), "local working tree sentinel");
@@ -311,6 +325,12 @@ async function roundTrip(desktop, app, source, sourceCard, run, repo, defaultID)
   check("desktop edits after export do not reach the CLI copy",
     !JSON.stringify(await http(cli, "/api/board")).includes("Desktop-only after export"));
   await browserEdit(desktop, cli);
+  const token = (await http(cli, "/api/session")).token;
+  const history = await fetch(cli.url + `/api/runs/${orphan}/events`, {
+    headers: { "X-Lunar-Session": token }, signal: AbortSignal.timeout(10000),
+  });
+  check("the exported CLI serves the offline SSH transcript",
+    history.ok && (await history.text()).includes("Offline SSH transcript"));
   check("browser edits to the export do not reach the desktop profile",
     !JSON.stringify((await app.request("GET", "/api/board")).body).includes("Browser-only card"));
   await cli.stop();
@@ -319,6 +339,7 @@ async function roundTrip(desktop, app, source, sourceCard, run, repo, defaultID)
   await text(app, "#profiles .profile-facts", "Included");
   const round = await confirmImport(app, "Round Trip", travel);
   await verifyBoard(app, sourceCard, run, repo);
+  await verifyRemoteHistory(app, orphan);
   await app.wait("the browser card on the reimported board", () => [...document.querySelectorAll(".card-open")].some((card) => card.textContent.includes("Browser-only card")));
   await openLauncher(app, sourceCard);
   await app.wait("the exported draft and launcher folder choice", ([draft, path]) => document.querySelector("#launch-prompt")?.value === draft &&
@@ -352,19 +373,22 @@ async function removeDefault(desktop, app, data, seed, card, defaultID) {
   await click(app, "profile-done");
   seed(travelRoot, "end", agent);
 
+  seed(desktop.data, "orphan", card);
   const previewDelete = async () => {
     await click(app, `profile-delete:${defaultID}`);
     await text(app, "#profile-flow-title", "Delete “Default”?");
     await text(app, "#profiles .profile-flow", "permanently deleted");
     await text(app, "#profiles .profile-flow", "exported copies are kept");
-    await app.wait("Cancel focused and Delete available", () => document.activeElement?.dataset.focus === "profile-cancel" &&
-      document.querySelector('#profiles [data-focus="profile-confirm"]')?.getAttribute("aria-disabled") !== "true");
+    await text(app, "#profiles .profile-flow", "sessions may still be running");
+    await app.wait("Cancel focused and Delete requires opt-in", () => document.activeElement?.dataset.focus === "profile-cancel" &&
+      document.querySelector('#profiles [data-focus="profile-confirm"]')?.getAttribute("aria-disabled") === "true");
   };
   await previewDelete();
   await click(app, "profile-cancel");
   check("cancelled deletion keeps Default and its files",
     existsSync(join(desktop.data, "board/db.sqlite")) && (await profiles(app)).profiles.some((entry) => entry.id === defaultID));
   await previewDelete();
+  await click(app, "profile-abandon-orphans");
   await click(app, "profile-confirm");
   await text(app, "#profiles > [role=status]", "“Default” was deleted.");
   check("confirmed deletion removes Default from the catalog and disk",
@@ -418,7 +442,8 @@ async function journey(desktop) {
   await text(app, "#folders", repo);
   await settings(app);
   await refusedImports(desktop, app, source, cli, seed, card, slug);
-  const data = await roundTrip(desktop, app, source, card, run, repo, defaultID);
+  const orphan = seed(source, "orphan", card);
+  const data = await roundTrip(desktop, app, source, card, run, orphan, repo, defaultID);
   const defaultCopy = await removeDefault(desktop, app, data, seed, card, defaultID);
 
   step("The originals, repositories and exported copies after restart");

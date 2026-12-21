@@ -74,6 +74,8 @@ type boardService struct {
 	// whatever it is doing, including those whose state is unknown. A board that
 	// cannot say has no Live, and is never removed.
 	Live func(ctx context.Context) (int, error)
+	// OrphanCleanup reports whether deletion would abandon remote stop retries.
+	OrphanCleanup func(ctx context.Context) (bool, error)
 	// Folders lists the working folders registered on the board. A board that
 	// cannot say has no Folders, and is never removed.
 	Folders func(ctx context.Context) ([]string, error)

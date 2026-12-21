@@ -323,7 +323,7 @@ export function createProfileSettings({ repaint }) {
       });
       show(node, frame("Import from a folder",
         ...paragraphs("Choose the folder of a Lunar board that is not running. It is copied into a new, independent profile.",
-          words.COPY_WARNING, words.COPY_LIMITS, words.NO_LIVE_AGENTS),
+          words.COPY_WARNING, words.COPY_LIMITS, words.COPY_SSH, words.NO_LIVE_AGENTS),
         form), input);
     }
 
@@ -486,7 +486,7 @@ export function createProfileSettings({ repaint }) {
       const choose = button("Choose destination folder…", { class: "primary", "data-focus": "profile-choose" }, pick);
       show(node, frame(title,
         ...paragraphs("Lunar makes a new folder, in one you choose, with an independent copy of this profile.",
-          words.COPY_WARNING, words.COPY_LIMITS, words.NO_LIVE_AGENTS),
+          words.COPY_WARNING, words.COPY_LIMITS, words.COPY_SSH, words.NO_LIVE_AGENTS),
         el("p", { class: "notice profile-status", role: "status" }, message),
         actions(button("Cancel", { "data-focus": "profile-cancel" }, leave), choose)), choose);
     }
@@ -610,7 +610,17 @@ export function createProfileSettings({ repaint }) {
       // Not the second click of the double click that asked.
       if (event.detail <= 1) remove();
     });
-    node.append(actions(cancel, confirm));
+    const abandon = el("input", { type: "checkbox", "data-focus": "profile-abandon-orphans" });
+    const cleanup = el("div", {},
+      el("p", {}, words.ORPHAN_WARNING),
+      el("label", {}, abandon, " Abandon remote cleanup"));
+    cleanup.hidden = true;
+    abandon.addEventListener("change", () => {
+      if (step !== "confirm") return;
+      if (abandon.checked) confirm.removeAttribute("aria-disabled");
+      else confirm.setAttribute("aria-disabled", "true");
+    });
+    node.append(cleanup, actions(cancel, confirm));
     Object.assign(mine, {
       node,
       focus: () => focus(cancel),
@@ -631,14 +641,15 @@ export function createProfileSettings({ repaint }) {
     };
 
     async function remove() {
-      if (step !== "confirm" || flow !== mine) return;
+      if (step !== "confirm" || flow !== mine || (!cleanup.hidden && !abandon.checked)) return;
       step = "deleting";
       disable([cancel, confirm], true);
+      abandon.disabled = true;
       node.querySelector(".profile-status").textContent = "Deleting…";
       const release = holdBusy("A profile deletion");
       let result;
       try {
-        result = await deleteProfileCommand({ id, name, confirm: token });
+        result = await deleteProfileCommand({ id, name, confirm: token, ...(!cleanup.hidden && { abandon_orphans: true }) });
       } catch (error) {
         release();
         // Settings may be gone, so this is not asked of the flow.
@@ -658,7 +669,8 @@ export function createProfileSettings({ repaint }) {
       token = answer.confirm;
       step = "confirm";
       node.querySelector(".profile-status").textContent = "";
-      confirm.removeAttribute("aria-disabled");
+      cleanup.hidden = answer.orphan_cleanup !== true;
+      if (cleanup.hidden) confirm.removeAttribute("aria-disabled");
     } catch (error) {
       if (flow === mine) await failed(error);
     }

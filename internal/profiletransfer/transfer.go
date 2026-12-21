@@ -52,12 +52,13 @@ var (
 
 // Summary says what a staged copy holds.
 type Summary struct {
-	Cards       int
-	Projects    int
-	Folders     int
-	Runs        int
-	Events      int
-	DesktopData bool // whether the source had desktop state
+	Cards         int
+	Projects      int
+	Folders       int
+	RemoteTargets int
+	Runs          int
+	Events        int
+	DesktopData   bool // whether the source had desktop state
 	// PermissionMode is the global approval mode the copy carries: "auto" or "yolo".
 	PermissionMode string
 }

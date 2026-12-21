@@ -255,6 +255,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusConflict, "confirmation_invalid"
 	case errors.Is(err, ErrActiveBoard):
 		status, code = http.StatusConflict, "profile_active"
+	case errors.Is(err, ErrOrphanCleanup):
+		status, code = http.StatusConflict, "orphan_cleanup_pending"
 	case errors.Is(err, ErrBoardBusy):
 		status, code = http.StatusConflict, "profile_busy"
 	case errors.Is(err, ErrBoardChanged):

@@ -233,7 +233,7 @@ func (ex *exporter) choose(ctx context.Context, call ProfileCall, in exportReque
 	ex.mu.Unlock()
 	return http.StatusOK, map[string]any{"status": "ready", "selection": token, "expiresIn": int(selectionTTL.Seconds()),
 		"profile": map[string]string{"id": st.ID, "name": st.Name}, "parent": parent, "destination": dest,
-		"notes": []string{exportNoteCopy, exportNoteLeft, exportNoteIdentity}}, nil
+		"notes": []string{exportNoteCopy, exportNoteLeft, noteRemote, exportNoteIdentity}}, nil
 }
 
 // confirm is the second step.

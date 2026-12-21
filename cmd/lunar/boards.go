@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/apogeedev/lunar/internal/profile"
+	"github.com/apogeedev/lunar/internal/runs"
 )
 
 // appFactory is the serviceFactory of the Mac app: for each board, its profile
@@ -42,6 +44,23 @@ func appFactory(options func(profile.Board) applicationOptions) serviceFactory {
 					paths = append(paths, f.Path)
 				}
 				return paths, nil
+			},
+			OrphanCleanup: func(ctx context.Context) (bool, error) {
+				work, err := app.Runs.RemoteWork(ctx)
+				if err != nil {
+					return false, fmt.Errorf("could not check remote stop requests: %w", ErrBoardBusy)
+				}
+				var pending bool
+				for _, run := range work {
+					if run.Live() {
+						continue
+					}
+					if run.Remote == nil || run.Remote.Stop == nil || run.EndReason != runs.Orphaned {
+						return false, ErrBoardBusy
+					}
+					pending = true
+				}
+				return pending, nil
 			},
 			Live: func(ctx context.Context) (int, error) {
 				live, err := app.Runs.Live(ctx)

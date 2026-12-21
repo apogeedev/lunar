@@ -1,7 +1,9 @@
 package profiletransfer
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,10 +11,12 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/apogeedev/bdd"
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/profile"
+	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
@@ -809,7 +813,7 @@ func TestRunStoreWithoutRemoteRunsIsAccepted(t *testing.T) {
 // A remote run that holds its card, connected or not, stops an export as a
 // local one does; once it has ended, orphaned included, its history goes along.
 func TestRemoteRuns(t *testing.T) {
-	where := runs.RemoteTarget{Installation: "i1", Machine: "m1", Target: "t1", Label: "lab", Cwd: "/srv/work"}
+	where := runs.RemoteTarget{Installation: "i-original", Machine: "m1", Target: "t1", Label: "lab", Cwd: "/srv/work", Identity: "original-identity", Trust: "original-trust"}
 	reserve := func(t *testing.T) (string, *runs.Manager, runs.Run) {
 		source := fixture{}.build(t)
 		m, err := runs.Open(t.Context(), source, runs.Options{})
@@ -831,23 +835,137 @@ func TestRemoteRuns(t *testing.T) {
 		must(t, m.Close())
 		refused(t, source, ErrLiveRuns)
 	})
-	t.Run("orphaned", func(t *testing.T) {
+	t.Run("unconfirmed stop", func(t *testing.T) {
 		source, m, run := reserve(t)
-		_, err := m.OrphanRemote(t.Context(), run.ID)
+		ctx := t.Context()
+		_, err := m.ObserveRemote(ctx, run.ID, "original-relay", remote.RunStatus{
+			Run: run.Remote.Ref(run.ID), Operation: run.Remote.Operation, State: remote.RunReady,
+		})
+		must(t, err)
+		_, _, err = m.RequestRemoteStop(ctx, run.ID, time.Now(), 0)
+		must(t, err)
+		_, err = m.RecordRemoteStop(ctx, run.ID, false, true, time.Time{})
+		must(t, err)
+		_, err = m.RemoteDisconnected(ctx, run.ID)
 		must(t, err)
 		must(t, m.Close())
+		refused(t, source, ErrLiveRuns)
+
+		// A non-orphan end with an unsettled stop is also an unsafe snapshot.
+		db, err := rawDB(filepath.Join(source, "runs", "db.sqlite"))
+		must(t, err)
+		_, err = db.Exec(`UPDATE runs SET state = 'ended', disconnected = 0 WHERE id = ?`, run.ID)
+		must(t, err)
+		must(t, db.Close())
+		refused(t, source, ErrLiveRuns)
+	})
+	t.Run("orphaned", func(t *testing.T) {
+		source, m, run := reserve(t)
+		ctx := t.Context()
+		_, err := m.ObserveRemote(ctx, run.ID, "original-relay", remote.RunStatus{
+			Run: run.Remote.Ref(run.ID), Operation: run.Remote.Operation, State: remote.RunReady, RuntimeSession: "original-session",
+		})
+		must(t, err)
+		from := runs.Source{Relay: remote.Identity{Installation: where.Installation, Machine: where.Machine}, Identity: where.Identity}
+		batch := remote.Batch{Run: run.Remote.Ref(run.ID), Cursor: "original-cursor", Events: []remote.Event{
+			{Seq: 1, SourceKey: "original-event-key", Kind: "message", Payload: json.RawMessage(`{"role":"assistant","text":"offline transcript"}`)},
+		}}
+		_, err = m.IngestRemote(ctx, from, batch)
+		must(t, err)
+		_, _, err = m.RequestRemoteStop(ctx, run.ID, time.Now(), 0)
+		must(t, err)
+		_, err = m.RecordRemoteStop(ctx, run.ID, false, true, time.Time{})
+		must(t, err)
+		orphan, err := m.ResolveRemoteStop(ctx, run.ID, true, time.Now())
+		must(t, err)
+		must(t, m.Close())
+		db, err := rawDB(filepath.Join(source, "runs", "db.sqlite"))
+		must(t, err)
+		_, err = db.Exec(`UPDATE runs SET disconnected = 1 WHERE id = ?1;
+			INSERT INTO remote_inputs (operation, run_id, input_id) VALUES ('original-input-op', ?1, 'queued');
+			INSERT INTO remote_notes (run_id, operation, digest, state) VALUES (?1, 'original-note-op', 'digest', 'begun')`, run.ID)
+		must(t, err)
+		must(t, db.Close())
+		st, err := board.Open(ctx, source)
+		must(t, err)
+		target, err := st.AddRemoteTarget(ctx, "stale-lab-alias", where.Cwd)
+		must(t, err)
+		must(t, st.Close())
+		must(t, os.WriteFile(filepath.Join(source, "private-ssh-state"), []byte("original-credential"), 0o600))
+		verify := unchanged(t, source)
+		parent := filepath.Dir(source)
+		listing := entries(t, parent)
+		failedCtx, cancel := context.WithCancel(ctx)
+		testHook = func(step string) {
+			if step == "scrubbed" {
+				cancel()
+			}
+		}
+		defer func() { testHook = nil }()
+		_, err = StageExternal(failedCtx, source, filepath.Join(parent, "cancelled-copy"))
+		cancel()
+		testHook = nil
+		if !errors.Is(err, context.Canceled) || !slices.Equal(entries(t, parent), listing) {
+			t.Fatalf("cancelled staging left a copy or did not cancel: %v", err)
+		}
+		verify()
+
 		staged, dest := stage(t, source)
-		if sum := staged.Summary(); sum.Runs != 3 {
+		if sum := staged.Summary(); sum.Runs != 3 || sum.RemoteTargets != 2 {
 			t.Errorf("summary is %+v", sum)
 		}
 		must(t, staged.Publish())
-		copied, err := runs.Open(t.Context(), dest, runs.Options{})
+		verify()
+
+		st, err = board.Open(ctx, dest)
+		must(t, err)
+		gotTarget, machine, err := st.RemoteTarget(ctx, target.ID)
+		must(t, err)
+		if gotTarget != target || machine.Destination != "stale-lab-alias" {
+			t.Errorf("saved SSH metadata: %+v %+v", gotTarget, machine)
+		}
+		must(t, st.Close())
+		if _, err := os.Stat(filepath.Join(dest, "private-ssh-state")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("staged private SSH state: %v", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(dest, "runs", "db.sqlite"))
+		must(t, err)
+		for _, secret := range []string{run.Remote.Operation, where.Installation, where.Identity, where.Trust,
+			"original-relay", "original-session", "original-cursor", "original-event-key", "original-input-op", "original-note-op"} {
+			if bytes.Contains(raw, []byte(secret)) {
+				t.Errorf("staged database retains %q", secret)
+			}
+		}
+		copied, err := runs.Open(ctx, dest, runs.Options{})
 		must(t, err)
 		defer copied.Close()
-		got, err := copied.Run(t.Context(), run.ID)
+		got, err := copied.Run(ctx, run.ID)
 		must(t, err)
-		if got.Remote == nil || got.Remote.RemoteTarget != where || got.EndReason != runs.Orphaned {
-			t.Errorf("copied %+v", got)
+		display := runs.RemoteTarget{Machine: where.Machine, Target: where.Target, Label: where.Label, Cwd: where.Cwd}
+		if got.Remote == nil || got.Remote.RemoteTarget != display || got.EndReason != runs.Orphaned || got.Disconnected ||
+			got.Remote.Stop != nil || got.Remote.SyncedSeq != 0 || got.Remote.Generation != 0 {
+			t.Fatalf("copied run: %+v remote: %+v", got, got.Remote)
+		}
+		work, err := copied.RemoteWork(ctx)
+		must(t, err)
+		if len(work) != 0 {
+			t.Errorf("copy owns remote work: %+v", work)
+		}
+		_, err = copied.IngestRemote(ctx, from, batch)
+		if !errors.Is(err, remote.ErrWrongProfile) {
+			t.Errorf("copy accepted events from the original relay: %v", err)
+		}
+
+		m, err = runs.Open(ctx, source, runs.Options{})
+		must(t, err)
+		defer m.Close()
+		work, err = m.RemoteWork(ctx)
+		must(t, err)
+		if len(work) != 1 || work[0].Remote.Stop == nil || work[0].Remote.Operation != run.Remote.Operation || *work[0].Remote.Stop != *orphan.Remote.Stop {
+			t.Fatalf("source lost retry state: %+v", work)
+		}
+		if _, ok, err := m.ScheduleRemoteStop(ctx, run.ID, time.UnixMilli(orphan.Remote.Stop.NextAt), time.Time{}); err != nil || !ok {
+			t.Errorf("source retry did not schedule: %t %v", ok, err)
 		}
 	})
 }

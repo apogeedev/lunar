@@ -35,12 +35,15 @@ export function rowState(profile, profiles, current) {
 
 export const COPY_WARNING = "The copy can include private prompts, conversations, drafts, settings and absolute folder paths.";
 export const COPY_LIMITS = "Repositories, provider sign-ins and running sessions don’t transfer. The source stays where it is.";
+export const COPY_SSH = "Saved SSH aliases, hostnames, usernames and remote paths may be included. SSH credentials, trust grants and pending remote cleanup stay with the source. The copy needs fresh approval to use SSH.";
+export const ORPHAN_WARNING = "Lunar is still trying to stop orphaned remote sessions. Deleting this profile ends those retries. The sessions may still be running on their machines.";
 export const NO_LIVE_AGENTS = "The profile being copied must have no live agents, idle ones included.";
 export const DELETE_WARNING = "Its cards, conversations, settings and unsent text are permanently deleted from this Mac. This can’t be undone.";
 export const DELETE_KEPT = "Folders outside Lunar that its agents worked in, a folder it was imported from and exported copies are kept.";
 
 const DELETE_ERRORS = {
   profile_busy: (name) => `“${name}” has agents that haven’t ended, idle ones included. Switch to it, end them, then delete it.`,
+  orphan_cleanup_pending: () => "This profile has pending remote cleanup. Choose Delete again to review what would be abandoned.",
   profile_active: (name) => `“${name}” is the current profile. Switch to another one first.`,
   last_board: () => "Lunar keeps at least one profile.",
   profile_unavailable: (name) => `“${name}” isn’t available, so it can’t be deleted now.`,
@@ -85,6 +88,7 @@ export function importFacts(settings) {
     ["Contents", [
       count(settings.projects, "project"), count(settings.cards, "card"), count(settings.runs, "conversation"),
       count(settings.folders, "saved folder path"),
+      ...(settings.remoteTargets ? [count(settings.remoteTargets, "saved SSH folder")] : []),
     ].join(", ")],
     ["Unsent text and choices", settings.desktopData ? "Included" : "None"],
   ];

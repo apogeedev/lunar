@@ -38,7 +38,7 @@ import (
 //	  200 {"status":"cancelled"}                   the panel was cancelled
 //	  200 {"status":"ready","selection":"…","expiresIn":120,"name":"Work",
 //	       "source":"/chosen/folder","settings":{"permissionMode":"auto|yolo",
-//	       "yolo":false,"folders":n,"projects":n,"cards":n,"runs":n,"events":n,
+//	       "yolo":false,"folders":n,"remoteTargets":n,"projects":n,"cards":n,"runs":n,"events":n,
 //	       "desktopData":bool},"notes":["…"]}
 //	  The selection is held by the app, bound to the board of the page, valid for
 //	  expiresIn seconds and for one confirm. Nothing is activated or published.
@@ -64,6 +64,7 @@ const (
 	selectionTTL = 2 * time.Minute
 	// importNotes are shown with every selection.
 	noteTranscripts = "Conversation transcripts are copied. Lunar may summarize them with the local account when the board runs."
+	noteRemote      = "Saved SSH destinations, usernames, labels and remote paths can be included. A copy needs fresh approval to use SSH. SSH credentials, trust grants and pending remote cleanup stay with the source."
 	noteIndependent = "The copy is independent of the source: later changes to one never reach the other."
 )
 
@@ -112,6 +113,7 @@ type importSettings struct {
 	PermissionMode string `json:"permissionMode"`
 	YOLO           bool   `json:"yolo"`
 	Folders        int    `json:"folders"`
+	RemoteTargets  int    `json:"remoteTargets"`
 	Projects       int    `json:"projects"`
 	Cards          int    `json:"cards"`
 	Runs           int    `json:"runs"`
@@ -120,7 +122,7 @@ type importSettings struct {
 }
 
 func settingsOf(s profiletransfer.Summary) importSettings {
-	return importSettings{PermissionMode: s.PermissionMode, YOLO: s.PermissionMode == "yolo", Folders: s.Folders,
+	return importSettings{PermissionMode: s.PermissionMode, YOLO: s.PermissionMode == "yolo", Folders: s.Folders, RemoteTargets: s.RemoteTargets,
 		Projects: s.Projects, Cards: s.Cards, Runs: s.Runs, Events: s.Events, DesktopData: s.DesktopData}
 }
 
@@ -193,7 +195,7 @@ func (im *importer) choose(ctx context.Context, call ProfileCall, in importReque
 	im.sel = sel
 	im.mu.Unlock()
 	return http.StatusOK, map[string]any{"status": "ready", "selection": token, "expiresIn": int(selectionTTL.Seconds()),
-		"name": name, "source": source.path, "settings": settingsOf(sum), "notes": []string{noteTranscripts, noteIndependent}}, nil
+		"name": name, "source": source.path, "settings": settingsOf(sum), "notes": []string{noteTranscripts, noteRemote, noteIndependent}}, nil
 }
 
 // confirm is the second step.

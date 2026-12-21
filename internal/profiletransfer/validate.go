@@ -292,11 +292,15 @@ func checkCards(ctx context.Context, path string) error {
 	return nil
 }
 
-// checkIdle fails unless every run has ended and none is marked disconnected.
+// checkIdle allows explicitly orphaned remote runs, including ones that still
+// have source-side cleanup. An uncertain stop without an explicit orphan is live work.
 // It reads only, and never ends, adopts or replays anything.
 func checkIdle(ctx context.Context, db *sql.DB) error {
 	rows, err := db.QueryContext(ctx, `SELECT id, state, disconnected FROM runs
-		WHERE state <> 'ended' OR disconnected <> 0 ORDER BY created_at, rowid`)
+		WHERE state <> 'ended' OR (
+			(disconnected <> 0 OR id IN (SELECT run_id FROM remote_stops))
+			AND NOT (end_reason = 'orphaned' AND id IN (SELECT run_id FROM remote_runs))
+		) ORDER BY created_at, rowid`)
 	if err != nil {
 		return classify(ctx, "run store", err)
 	}
@@ -320,6 +324,26 @@ func checkIdle(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("%d runs are not ended, such as %s: %w", n, strings.Join(live, ", "), ErrLiveRuns)
 	}
 	return nil
+}
+
+// Saved destinations are display metadata, but an external database may have
+// bypassed the board's validation. Refuse a destination that could carry a secret.
+func checkRemoteDestinations(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `SELECT destination FROM remote_machines`)
+	if err != nil {
+		return classify(ctx, boardDB.name, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var destination string
+		if err := rows.Scan(&destination); err != nil {
+			return classify(ctx, boardDB.name, err)
+		}
+		if canonical, err := board.CanonicalDestination(destination); err != nil || canonical != destination {
+			return fmt.Errorf("invalid saved SSH destination: %w", ErrUnsupported)
+		}
+	}
+	return classify(ctx, boardDB.name, rows.Err())
 }
 
 // openRealStores opens and closes the stores of root as the app would, which

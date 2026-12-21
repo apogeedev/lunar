@@ -23,6 +23,10 @@ import (
 	"github.com/apogeedev/lunar/internal/desktopstate"
 	"github.com/apogeedev/lunar/internal/folderpick"
 	"github.com/apogeedev/lunar/internal/profile"
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/remote/consent"
+	"github.com/apogeedev/lunar/internal/remote/deploy"
+	"github.com/apogeedev/lunar/internal/runs"
 	_ "modernc.org/sqlite"
 )
 
@@ -211,18 +215,31 @@ func TestExportIsIndependentAndTheCLIServesIt(t *testing.T) {
 	app := openedApp(t, h.c, b.ID)
 	_, err := app.Board.CreateProject(t.Context(), "Gamma")
 	must(t, err)
-	_, err = app.Board.CreateCard(t.Context(), "gamma", "Exported card", "details")
+	card, err := app.Board.CreateCard(t.Context(), "gamma", "Exported card", "details")
 	must(t, err)
+	ctx := t.Context()
+	target, orphan := makeProfileOrphan(t, app, card.ID)
+	oldInstance, err := app.Board.Settings(ctx)
+	must(t, err)
+	// Any attempt to consult SSH, including resolving a stale alias, is observable.
+	bin := t.TempDir()
+	marker := filepath.Join(bin, "ssh-called")
+	must(t, os.WriteFile(filepath.Join(bin, "ssh"), []byte(`#!/bin/sh
+printf called > "$LUNAR_TEST_SSH_MARKER"
+exit 1
+`), 0o700))
+	t.Setenv("LUNAR_TEST_SSH_MARKER", marker)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	parent := t.TempDir()
 	_, done := h.exportOK(b.ID, parent)
 	root := done.str("path")
 
-	ctx, cancel := context.WithCancel(t.Context())
+	cliCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	out, in := io.Pipe()
 	ended := make(chan error, 1)
 	go func() {
-		err := run(ctx, []string{"-addr", "127.0.0.1:0", "-data", root}, in, io.Discard)
+		err := run(cliCtx, []string{"-addr", "127.0.0.1:0", "-data", root}, in, io.Discard)
 		in.CloseWithError(err)
 		ended <- err
 	}()
@@ -242,6 +259,22 @@ func TestExportIsIndependentAndTheCLIServesIt(t *testing.T) {
 	if res.StatusCode != 200 || !strings.Contains(string(body), "Exported card") {
 		t.Fatalf("the CLI did not serve the export: %d %s", res.StatusCode, body)
 	}
+	res, err = client.Get(url + "api/session")
+	must(t, err)
+	var session struct{ Token string }
+	must(t, json.NewDecoder(res.Body).Decode(&session))
+	res.Body.Close()
+	historyReq, err := http.NewRequest("GET", url+"api/cards/"+card.ID+"/runs/"+orphan.ID+"/events", nil)
+	must(t, err)
+	historyReq.Header.Set(sessionHeader, session.Token)
+	res, err = client.Do(historyReq)
+	must(t, err)
+	body, err = io.ReadAll(res.Body)
+	res.Body.Close()
+	must(t, err)
+	if res.StatusCode != 200 || !strings.Contains(string(body), "offline SSH transcript") {
+		t.Fatalf("CLI transcript: %d %s", res.StatusCode, body)
+	}
 	// An edit in the CLI does not reach the profile, and one in the profile does
 	// not reach the folder.
 	req, _ := http.NewRequest("POST", url+"api/cards", strings.NewReader(`{"project":"gamma","prompt":"Only in the CLI"}`))
@@ -260,7 +293,7 @@ func TestExportIsIndependentAndTheCLIServesIt(t *testing.T) {
 	}
 	st, err := board.Open(t.Context(), root)
 	must(t, err)
-	defer st.Close()
+	t.Cleanup(func() { st.Close() })
 	cards := boardText(t, st)
 	if strings.Contains(cards, "Only in the profile") || !strings.Contains(cards, "Exported card") || !strings.Contains(cards, "Only in the CLI") {
 		t.Errorf("the folder holds %s", cards)
@@ -268,6 +301,100 @@ func TestExportIsIndependentAndTheCLIServesIt(t *testing.T) {
 	if mine := boardText(t, app.Board); strings.Contains(mine, "Only in the CLI") {
 		t.Errorf("the CLI's edit reached the profile: %s", mine)
 	}
+	exportedInstance, err := st.Settings(ctx)
+	must(t, err)
+	exportedInstallation, err := st.Installation(ctx)
+	must(t, err)
+	must(t, st.Close())
+
+	_, imported := h.importOK("Imported SSH history", root)
+	copyApp := openedApp(t, h.c, imported.str("id"))
+	if imported.str("id") == b.ID {
+		t.Fatal("import reused the source profile ID")
+	}
+	newInstance, err := copyApp.Board.Settings(ctx)
+	must(t, err)
+	newInstallation, err := copyApp.Board.Installation(ctx)
+	must(t, err)
+	if newInstance.Instance == oldInstance.Instance || newInstance.Instance == exportedInstance.Instance || oldInstance.Instance == exportedInstance.Instance ||
+		newInstallation == exportedInstallation || string(newInstallation) == orphan.Remote.Installation ||
+		string(exportedInstallation) == orphan.Remote.Installation {
+		t.Fatal("transfer reused a board or relay identity")
+	}
+	got, machine, err := copyApp.Board.RemoteTarget(ctx, target.ID)
+	must(t, err)
+	if got != target || machine.Destination != "stale-profile-alias" {
+		t.Fatalf("imported SSH metadata: %+v %+v", got, machine)
+	}
+	if _, err := copyApp.ssh.PrepareLaunch(ctx, target.ID); !errors.Is(err, ErrRelayConsent) {
+		t.Fatalf("import unexpectedly has SSH access: %v", err)
+	}
+	if _, ok, err := copyApp.ssh.consent.Get(string(target.Machine)); err != nil || ok {
+		t.Fatalf("imported source grants: %t %v", ok, err)
+	}
+	if _, err := copyApp.control.End(ctx, orphan.ID); err != nil {
+		t.Fatalf("ending already ended history: %v", err)
+	}
+	work, err := copyApp.Runs.RemoteWork(ctx)
+	must(t, err)
+	if len(work) != 0 {
+		t.Fatalf("import has pending remote work: %+v", work)
+	}
+	must(t, json.Unmarshal(ask(copyApp, "GET", "/api/session", "", "").Body.Bytes(), &session))
+	rec := ask(copyApp, "GET", "/api/runs/"+orphan.ID+"/events", session.Token, "")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "offline SSH transcript") {
+		t.Fatalf("imported transcript: %d %s", rec.Code, rec.Body)
+	}
+	source, err := app.Runs.Run(ctx, orphan.ID)
+	must(t, err)
+	if source.Remote.Stop == nil || source.Remote.Operation != orphan.Remote.Operation {
+		t.Fatalf("source cleanup changed: %+v", source.Remote)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("transfer ran SSH: %v", err)
+	}
+
+}
+
+// makeProfileOrphan seeds an offline stop without contacting a machine.
+func makeProfileOrphan(t *testing.T, app *application, card string) (board.RemoteTarget, runs.Run) {
+	t.Helper()
+	ctx := t.Context()
+	resume, err := app.Pause(ctx)
+	must(t, err)
+	defer resume()
+	target, err := app.Board.AddRemoteTarget(ctx, "stale-profile-alias", "/srv/project")
+	must(t, err)
+	installation, err := app.Board.Installation(ctx)
+	must(t, err)
+	now := time.Now()
+	host := deploy.Remote{UID: "1000", Home: "/home/lab", Digest: "fixture-host"}
+	must(t, app.ssh.consent.Put(consent.Record{
+		Relay: deploy.Grant{Installation: string(installation), Machine: string(target.Machine), Destination: "stale-profile-alias", Remote: host, GrantedAt: now},
+		Board: &consent.Board{Remote: host, GrantedAt: now},
+	}))
+	ready, err := app.ssh.PrepareLaunch(ctx, target.ID)
+	must(t, err)
+	run, err := app.Runs.ReserveRemote(ctx, runs.Spec{CardID: card, Runtime: "claude"},
+		runs.RemoteTarget{Installation: string(installation), Machine: string(target.Machine), Target: string(target.ID),
+			Identity: ready.Identity, Trust: ready.BoardTrust, Label: "Lab history", Cwd: target.Path}, "", nil)
+	must(t, err)
+	ref := run.Remote.Ref(run.ID)
+	_, err = app.Runs.ObserveRemote(ctx, run.ID, "fixture-relay", remote.RunStatus{Run: ref, Operation: run.Remote.Operation, State: remote.RunReady})
+	must(t, err)
+	_, err = app.Runs.IngestRemote(ctx,
+		runs.Source{Relay: remote.Identity{Installation: string(installation), Machine: string(target.Machine)}, Identity: ready.Identity},
+		remote.Batch{Run: ref, Cursor: "fixture-cursor", Events: []remote.Event{
+			{Seq: 1, SourceKey: "e1", Kind: "message", Payload: json.RawMessage(`{"role":"assistant","text":"offline SSH transcript"}`)},
+		}})
+	must(t, err)
+	_, _, err = app.Runs.RequestRemoteStop(ctx, run.ID, now, 0)
+	must(t, err)
+	_, err = app.Runs.RecordRemoteStop(ctx, run.ID, false, true, time.Time{})
+	must(t, err)
+	orphan, err := app.Runs.ResolveRemoteStop(ctx, run.ID, true, now)
+	must(t, err)
+	return target, orphan
 }
 
 // boardText is the board of a store as JSON, for what it holds.

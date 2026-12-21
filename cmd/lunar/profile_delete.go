@@ -26,11 +26,13 @@ import (
 // shows:
 //
 //	POST /api/desktop/profiles/commands/delete {"id", "name"}
-//	  200 {"id", "name", "confirm": token, "expires_in": seconds}
+//	  200 {"id", "name", "confirm": token, "expires_in": seconds, "orphan_cleanup": bool}
 //	  The token is single use, short lived, and bound to the ID, the name and
 //	  the page (board and generation) that asked. The board must be deletable
 //	  now, so that the page learns why not before it asks the person.
-//	POST /api/desktop/profiles/commands/delete {"id", "name", "confirm": token}
+//	  When orphan_cleanup is true, the user must also agree to abandon remote
+//	  stop retries. Any remote sessions may keep running.
+//	POST /api/desktop/profiles/commands/delete {"id", "name", "confirm": token, "abandon_orphans": bool}
 //	  200 {"deleted": true, "id", "cleanup": "complete" | "incomplete"}
 //	  "incomplete" means the board is gone from the catalog and the app but some
 //	  of its files are still on disk, listed by Catalog.Detached and retried at
@@ -47,6 +49,7 @@ import (
 //	409 profile_unavailable the board does not run (busy, damaged, missing, unsafe)
 //	409 profile_busy        an agent is live on it: idle, working, waiting, starting
 //	                        or disconnected. None is ever stopped.
+//	409 orphan_cleanup_pending  pending retries need a warned, explicit opt-in
 //	409 profile_changed     its name or folder is not what was confirmed
 //	503 maintenance         the board is being exported or otherwise held
 //	500 delete_failed       storage failed; the board is usually back as it was,
@@ -74,21 +77,24 @@ var (
 	// ErrBoardBusy means an agent is live on the board, or the board cannot say.
 	ErrBoardBusy = errors.New("the board has live agents")
 	// ErrBoardChanged means the board is not what was confirmed.
-	ErrBoardChanged = errors.New("the board is not the one confirmed")
+	ErrBoardChanged  = errors.New("the board is not the one confirmed")
+	ErrOrphanCleanup = errors.New("abandoning orphan cleanup requires explicit confirmation")
 )
 
 // confirmation is a pending deletion the person may confirm.
 type confirmation struct {
-	id, name string
-	page     Binding
-	expires  time.Time
+	id, name      string
+	page          Binding
+	expires       time.Time
+	orphanCleanup bool
 }
 
 // DeleteRequest is what the page sends. Name is the one the page shows.
 type DeleteRequest struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Confirm string `json:"confirm,omitempty"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Confirm        string `json:"confirm,omitempty"`
+	AbandonOrphans bool   `json:"abandon_orphans,omitempty"`
 }
 
 // DeleteResult says what a deletion did.
@@ -102,14 +108,28 @@ type DeleteResult struct {
 // ConfirmDelete checks that the board can be deleted now and issues the
 // confirmation for page, valid for the TTL, to be given to DeleteProfile.
 func (c *coordinator) ConfirmDelete(page Binding, id, name string) (token string, ttl time.Duration, err error) {
+	token, ttl, _, err = c.confirmDelete(context.Background(), page, id, name)
+	return
+}
+
+func (c *coordinator) confirmDelete(ctx context.Context, page Binding, id, name string) (string, time.Duration, bool, error) {
 	if err := c.deletable(page, id, name, false); err != nil {
-		return "", 0, err
+		return "", 0, false, err
+	}
+	lease, err := c.Acquire(id)
+	if err != nil {
+		return "", 0, false, err
+	}
+	defer lease.Release()
+	orphanCleanup, err := pendingOrphanCleanup(ctx, lease.Service)
+	if err != nil {
+		return "", 0, false, err
 	}
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
-	token = hex.EncodeToString(raw[:])
+	token := hex.EncodeToString(raw[:])
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
@@ -122,22 +142,22 @@ func (c *coordinator) ConfirmDelete(page Binding, id, name string) (token string
 		}
 	}
 	if len(c.confirm) >= 64 {
-		return "", 0, fmt.Errorf("too many deletions awaiting confirmation: %w", ErrConfirmation)
+		return "", 0, false, fmt.Errorf("too many deletions awaiting confirmation: %w", ErrConfirmation)
 	}
-	c.confirm[token] = confirmation{id: id, name: name, page: page, expires: now.Add(c.confirmTL)}
-	return token, c.confirmTL, nil
+	c.confirm[token] = confirmation{id: id, name: name, page: page, expires: now.Add(c.confirmTL), orphanCleanup: orphanCleanup}
+	return token, c.confirmTL, orphanCleanup, nil
 }
 
 // spend consumes the confirmation, whether or not it fits.
-func (c *coordinator) spend(token string, page Binding, id, name string) error {
+func (c *coordinator) spend(token string, page Binding, id, name string) (confirmation, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v, ok := c.confirm[token]
 	delete(c.confirm, token)
 	if !ok || token == "" || !c.now().Before(v.expires) || v.id != id || v.name != name || v.page != page {
-		return ErrConfirmation
+		return confirmation{}, ErrConfirmation
 	}
-	return nil
+	return v, nil
 }
 
 // deletable is every check that does not need the board to be held. Callers
@@ -202,14 +222,18 @@ func (c *coordinator) deletable(page Binding, id, name string, held bool) error 
 // DeleteProfile deletes the board, if the confirmation fits and the board has
 // no agent. See the notes above. page is the binding of the page that asks.
 func (c *coordinator) DeleteProfile(ctx context.Context, page Binding, req DeleteRequest) (DeleteResult, error) {
-	if err := c.spend(req.Confirm, page, req.ID, req.Name); err != nil {
+	confirmed, err := c.spend(req.Confirm, page, req.ID, req.Name)
+	if err != nil {
 		return DeleteResult{}, err
+	}
+	if confirmed.orphanCleanup && !req.AbandonOrphans {
+		return DeleteResult{}, ErrOrphanCleanup
 	}
 	// Not tied to the request: a page that gives up halfway must not leave the
 	// board half removed, which is what a cancelled context could do.
 	ctx = context.WithoutCancel(ctx)
 
-	removed, res, err := c.deleteExclusive(ctx, page, req)
+	removed, res, err := c.deleteExclusive(ctx, page, req, confirmed.orphanCleanup && req.AbandonOrphans)
 	if err != nil {
 		return DeleteResult{}, err
 	}
@@ -222,7 +246,7 @@ func (c *coordinator) DeleteProfile(ctx context.Context, page Binding, req Delet
 }
 
 // deleteExclusive is DeleteProfile while the coordinator's operations are held.
-func (c *coordinator) deleteExclusive(ctx context.Context, page Binding, req DeleteRequest) (profile.Board, DeleteResult, error) {
+func (c *coordinator) deleteExclusive(ctx context.Context, page Binding, req DeleteRequest, abandon bool) (profile.Board, DeleteResult, error) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	if err := c.deletable(page, req.ID, req.Name, false); err != nil {
@@ -250,11 +274,19 @@ func (c *coordinator) deleteExclusive(ctx context.Context, page Binding, req Del
 		return profile.Board{}, DeleteResult{}, err
 	}
 
+	if err := checkOrphanAbandonment(ctx, svc, abandon); err != nil {
+		m.Resume()
+		return profile.Board{}, DeleteResult{}, err
+	}
+
 	var removed profile.Board
 	var pin profile.Pin
 	err = m.RetireChecked(ctx, func(ctx context.Context, svc *boardService) error {
 		// Nothing can launch any more.
 		if err := checkIdle(ctx, svc); err != nil {
+			return err
+		}
+		if err := checkOrphanAbandonment(ctx, svc, abandon); err != nil {
 			return err
 		}
 		// No registered working folder, of this board or another, may be inside
@@ -296,7 +328,7 @@ func (c *coordinator) deleteExclusive(ctx context.Context, page Binding, req Del
 		return err
 	})
 	if err != nil {
-		if errors.Is(err, ErrBoardBusy) || errors.Is(err, ErrBoardChanged) || errors.Is(err, ErrClosing) ||
+		if errors.Is(err, ErrBoardBusy) || errors.Is(err, ErrOrphanCleanup) || errors.Is(err, ErrBoardChanged) || errors.Is(err, ErrClosing) ||
 			errors.Is(err, profile.ErrLastBoard) || errors.Is(err, profile.ErrUnsafe) || errors.Is(err, ErrNestedWorkspace) {
 			return profile.Board{}, DeleteResult{}, err
 		}
@@ -467,6 +499,21 @@ func checkIdle(ctx context.Context, svc *boardService) error {
 	return nil
 }
 
+func pendingOrphanCleanup(ctx context.Context, svc *boardService) (bool, error) {
+	if svc == nil || svc.OrphanCleanup == nil {
+		return false, nil
+	}
+	return svc.OrphanCleanup(ctx)
+}
+
+func checkOrphanAbandonment(ctx context.Context, svc *boardService, abandon bool) error {
+	pending, err := pendingOrphanCleanup(ctx, svc)
+	if err == nil && pending && !abandon {
+		return ErrOrphanCleanup
+	}
+	return err
+}
+
 // CleanupDetached deletes what earlier removals left in the catalog's detached
 // folders, and reports what remains. The app calls it once at start.
 func (c *coordinator) CleanupDetached() []string {
@@ -496,8 +543,8 @@ func (c *coordinator) CleanupDetached() []string {
 // deleteCommand is the "delete" profile command.
 func deleteCommand(ctx context.Context, call ProfileCall) (int, any, error) {
 	var req DeleteRequest
-	// Only the ID, the name shown and the token: any other field, a path above
-	// all, is refused rather than ignored.
+	// A deletion request may carry the explicit orphan cleanup opt-in.
+	// Unknown fields, including paths, are refused.
 	dec := json.NewDecoder(bytes.NewReader(call.Body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil || req.ID == "" || req.Name == "" || dec.More() {
@@ -508,11 +555,11 @@ func deleteCommand(ctx context.Context, call ProfileCall) (int, any, error) {
 		return http.StatusNotFound, map[string]string{"error": "not_found"}, nil
 	}
 	if req.Confirm == "" {
-		token, ttl, err := c.ConfirmDelete(call.Binding, req.ID, req.Name)
+		token, ttl, orphanCleanup, err := c.confirmDelete(ctx, call.Binding, req.ID, req.Name)
 		if err != nil {
 			return 0, nil, err
 		}
-		return http.StatusOK, map[string]any{"id": req.ID, "name": req.Name, "confirm": token, "expires_in": int(ttl.Seconds())}, nil
+		return http.StatusOK, map[string]any{"id": req.ID, "name": req.Name, "confirm": token, "expires_in": int(ttl.Seconds()), "orphan_cleanup": orphanCleanup}, nil
 	}
 	res, err := c.DeleteProfile(ctx, call.Binding, req)
 	if err != nil {
