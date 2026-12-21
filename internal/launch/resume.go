@@ -77,7 +77,7 @@ func (c *Controller) Resumable(ctx context.Context, cardID, runID string) (Resum
 	case errors.Is(err, ErrRemoteRelay):
 		out.RemoteBlocked = "remote_relay_unsupported"
 	case errors.Is(err, ErrRemoteNotAllowed):
-		out.RemoteBlocked = "board_trust_required"
+		out.RemoteBlocked = "remote_authorization_required"
 	default:
 		out.RemoteBlocked = "remote_unreachable"
 	}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { canPlay, describeBriefing, entryActions, LIVE_NOTE, remoteRows, sameChoice, targets } from "../../cmd/lunar/web/resume-model.js";
+import { canPlay, describeBriefing, entryActions, LIVE_NOTE, remoteRows, RESUME_ERRORS, resumeLoadFailure, sameChoice, targets } from "../../cmd/lunar/web/resume-model.js";
 
 const row = (id, models, extra = {}) => ({
   id, name: id, install: { state: "installed" }, version: { state: "supported" }, auth: { state: "signed_in" },
@@ -91,4 +91,17 @@ test("offline or removed SSH targets give history a reason with a retry path", (
     assert.equal(shown.change, true);
     assert.match(shown.note, /SSH|relay/);
   }
+});
+
+test("failed resume reads keep the SSH reason and preserve the local fallback", () => {
+  const source = { ...ended, remote: { target: "original" } };
+  for (const error of [new Error("network failure"), new Error("timeout"), { status: 500, code: "internal" }]) {
+    assert.deepEqual(entryActions(source, resumeLoadFailure(source, error)), {
+      resume: false, change: true, always: true, note: RESUME_ERRORS.remote_unreachable,
+    });
+  }
+  const removed = resumeLoadFailure(source, { code: "target_not_found" });
+  assert.equal(entryActions(source, removed).note, RESUME_ERRORS.target_not_found);
+  const local = resumeLoadFailure(ended, new Error("network failure"));
+  assert.equal(entryActions(ended, local).note, RESUME_ERRORS.no_session);
 });

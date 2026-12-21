@@ -32,8 +32,8 @@ browser folder picker are integrated separately.
    first. Lunar also checks remote tools and the selected runtime, model and effort.
    If a check fails, the launch is refused before reservation. So it is if the relay lacks capability `board.v1`, with `launch.ErrRemoteRelay` (409
    `remote_relay_unsupported`): its agents would have no `bdd` command.
-3. **Reservation.** The card is held, and the exact `LaunchArgs` are stored as the
-   kickoff's wire text, `launch.RemoteKickoff` among them. They are never built
+3. **Reservation.** The card is held, and the exact `LaunchArgs` are stored with the
+   kickoff or continuation opening. They are never built
    again: a card edited since would make them another request. The reservation also
    keeps the identity of the machine and account that confirmed the directory
    (`RemoteTarget.Identity`, from `deploy.Remote.ID`) and the board trust it was made
@@ -215,6 +215,24 @@ refuses the launch, the run ends with a reason in its transcript. Retrying the
 same key and selections returns the original run. The existing interaction,
 events and history endpoints read the synced local record. Remote runs are
 excluded from local model summaries.
+
+## Continuing an ended run
+
+Resume forks the original runtime session on the same SSH target. Change agent
+opens a new session there using a model from that machine's catalog and a
+briefing built from locally synchronized history. Both open with an empty
+composer. The source transcript and inherited history remain readable offline.
+
+The resume and catalog endpoints use the original target and verified SSH
+identity. Lunar checks relay consent, board trust, canonical directory and
+support for [continuation](SSH_RELAY_PROTOCOL.md#continuation). It checks the
+current permission mode against the mode shown at submission. If native Resume
+is unavailable because the provider session is gone, Change agent can still use
+the synchronized transcript as long as the source run remains on the relay.
+
+The resume API accepts `targetId` only when it matches the source target.
+The reservation keeps the source and exact launch arguments. Retrying the same
+key returns the original continuation, including after a Lunar restart.
 
 ## Fixture entry point
 

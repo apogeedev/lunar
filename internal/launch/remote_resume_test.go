@@ -102,6 +102,7 @@ func TestRemoteContinuationKeepsTheOriginalTarget(t *testing.T) {
 		{ErrRemoteUnavailable, "remote_unreachable"},
 		{board.ErrTargetNotFound, "target_not_found"},
 		{ErrRemoteRelay, "remote_relay_unsupported"},
+		{ErrRemoteNotAllowed, "remote_authorization_required"},
 	} {
 		host.problem = blocked.err
 		options, err := control.Resumable(ctx, card.ID, source.ID)

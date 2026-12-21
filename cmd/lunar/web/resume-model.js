@@ -4,6 +4,11 @@ import { select } from "./launch-model.js";
 
 export const LIVE_NOTE = "End the live session to resume an earlier conversation.";
 
+export function resumeLoadFailure(run, error) {
+  if (run.remote) return { remoteBlocked: error.code ?? "remote_unreachable" };
+  return { native: false, nativeReason: "no_session" };
+}
+
 // What the actions of one ended entry are, from what the server says it can be
 // continued with (see /api/cards/{id}/runs/{run}/resume). Without that answer
 // yet, nothing is promised except Change agent, which every ended entry has.
@@ -92,6 +97,7 @@ export const RESUME_ERRORS = {
   remote_directory_unavailable: "The original SSH directory is missing or has changed.",
   relay_consent_required: "Authorize the relay on the original machine before continuing.",
   board_trust_required: "Allow the original SSH machine to use the board before continuing.",
+  remote_authorization_required: "Authorize the relay and allow the original SSH machine to use the board before continuing.",
   continuation_target_changed: "A continuation must stay on its original target.",
   no_fork: NATIVE_NOTES.no_fork,
   no_session: NATIVE_NOTES.no_session,

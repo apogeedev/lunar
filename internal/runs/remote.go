@@ -225,14 +225,6 @@ func recordRemote(ctx context.Context, tx *sql.Tx, runID string, where RemoteTar
 	return r, nil
 }
 
-// ReserveRemote holds the card for a run at a remote target before its launch
-// is sent, as Start does for a local run, and spawns nothing. spec.Cwd must be
-// empty: the directory is where.Cwd, on the remote machine. A kickoff is stored
-// with the reservation, or an opening and its relay launch arguments.
-//
-// A retry with the same non-empty requestKey returns the first attempt's run,
-// whatever became of it. A card with a live run, local or remote, returns that
-// run with ErrCardBusy. The caller launches a run returned Reserved under its
 // RemoteLaunchWire reads the original launch payload, including for empty-composer continuations.
 func (m *Manager) RemoteLaunchWire(ctx context.Context, runID string) (string, error) {
 	var wire string
@@ -244,6 +236,14 @@ func (m *Manager) RemoteLaunchWire(ctx context.Context, runID string) (string, e
 	return wire, err
 }
 
+// ReserveRemote holds the card for a run at a remote target before its launch
+// is sent, as Start does for a local run, and spawns nothing. spec.Cwd must be
+// empty: the directory is where.Cwd, on the remote machine. A kickoff is stored
+// with the reservation, or an opening and its relay launch arguments.
+//
+// A retry with the same non-empty requestKey returns the first attempt's run,
+// whatever became of it. A card with a live run, local or remote, returns that
+// run with ErrCardBusy. The caller launches a run returned Reserved under its
 // LaunchIdentity, and repeats that same launch, never a new one, until the relay
 // answers for its operation.
 func (m *Manager) ReserveRemote(ctx context.Context, spec Spec, where RemoteTarget, requestKey string, kickoff *Kickstart) (Run, error) {

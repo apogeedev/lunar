@@ -4,7 +4,7 @@
 import { loadHistory, loadResume, resumeRun } from "./adapter.js";
 import { RUNTIMES, chip, conversationHash, liveState } from "./conversation.js";
 import { button, el } from "./dom.js";
-import { RESUME_ERRORS, entryActions, LIVE_NOTE } from "./resume-model.js";
+import { RESUME_ERRORS, entryActions, LIVE_NOTE, resumeLoadFailure } from "./resume-model.js";
 import { runTimes } from "./transcript.js";
 
 const REFRESH = 3000;
@@ -137,8 +137,7 @@ export function cardConversations(card, first, open, { resumed = () => {}, chang
           options.set(id, await loadResume(card, id, Boolean(run.remote)));
         } catch (error) {
           console.warn(error);
-          if (run.remote) options.set(id, { remoteBlocked: error.code ?? "remote_unreachable" });
-          options.set(id, { native: false, nativeReason: "no_session" });
+          options.set(id, resumeLoadFailure(run, error));
         }
         redraw(id);
       }

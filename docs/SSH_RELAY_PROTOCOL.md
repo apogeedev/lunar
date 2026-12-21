@@ -187,6 +187,7 @@ are carried as they are, so runtime-specific fields pass through.
 | --- | --- | --- | --- |
 | `relay.status` | no | none | `Status`: instance, every run's `RunStatus` and `storage` |
 | `run.launch` | yes | `LaunchArgs`; `run` names the run and generation | `RunStatus`, or pending while starting |
+| `run.check_continuation` | no | `ContinuationArgs` (`source`, `cwd`, `runtime`, `start`) | empty on success, or a refusal |
 | `operation.status` | no | `{"operation": ...}` | The operation's own reply or error; `not_found`/`not_applied` if it never arrived |
 | `run.subscribe` | no | `{"after": cursor}`; `run` names the run generation | empty, at once; batches follow |
 | `run.stop` | yes | none; `run` names the run generation | `RunStatus`, or pending while stopping |
@@ -221,9 +222,12 @@ of one version apart. A relay advertises capability `handover.v1` when it serves
 `not_found`, when the relay cannot read its record.
 
 A relay advertises capability `runs.v1` when it serves `run.launch` and
-`run.stop`. `LaunchArgs` needs `cwd`, `runtime`, `mode` (`auto` or `yolo`, fixed
-for the run) and `prompt`; `system` is Lunar's own context for the agent, to
-which the relay adds the line that marks the run. `generation` is 1. A retry must
+`run.stop`. `LaunchArgs` needs `cwd`, `runtime` and `mode` (`auto` or `yolo`,
+fixed for the run). For a fresh launch, omit `start` or send `fresh`, put the
+first user message in `prompt`, and omit `source` and `standing`. `system`
+is Lunar's context for the agent, to which the relay adds the line that marks
+the run. For continuation launches, see [Continuation](#continuation).
+`generation` is 1. A retry must
 send the same arguments, text included, so keep them with the reservation. The
 first outcome of an operation is its answer for good, so a repeated launch may
 say `starting` of a run that has since ended; `relay.status` says what is true
@@ -278,6 +282,29 @@ spellings in the same order as the local opener. The display path identifies
 the spelling that was opened. File refusals include `file_not_allowed`,
 `file_not_found`, `file_inaccessible`, `file_not_regular`, `file_not_text`,
 `file_too_large` and `file_read_unsupported`, all with outcome `not_applied`.
+
+### Continuation
+
+A relay advertises `continuation.v1` when it serves `run.check_continuation`
+and accepts continuation launches. A check uses `start` (`native` or `handoff`)
+and identifies the original launch with `source.run` (run ID and generation),
+`source.operation` (launch operation ID) and `source.session` (runtime session
+ID, required for `native`). The relay checks that this launch ended in the
+same `cwd` in its own store and that any supplied session ID matches its record.
+For `native`, it also checks the original runtime and whether its adapter can
+fork the recorded session. The check starts nothing.
+
+Send the same `start` and `source` in `LaunchArgs`, with an empty `prompt`.
+Use `standing` for the ongoing board instructions and `system` for the context
+at startup. Lunar includes the transcript briefing in `system` for a handoff.
+The relay repeats the source check at launch. A native fork keeps the original
+runtime, model and effort. A handoff starts a new session and can proceed if
+the provider session is gone, provided the original run still matches the
+relay's record.
+
+The check can refuse with `no_session` for a missing or mismatched source or
+an unavailable native session, `no_fork` when the runtime cannot fork, or
+`pending_context` when the source never received its inherited context.
 
 ### Follow-ups
 
