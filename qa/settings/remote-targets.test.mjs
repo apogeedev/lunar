@@ -208,6 +208,98 @@ test("a refresh shows as checking, and an older list does not undo its answer", 
   assert.equal((await refresh).status, "done");
 });
 
+const code = (s) => s.store.blocked({ runtime: "claude" })?.code ?? null;
+async function ready() {
+  const s = await loaded([machine("m1")]);
+  s.store.select(at("m1"));
+  await s.answer("runtimes", view("m1"));
+  assert.equal(code(s), null);
+  return s;
+}
+
+test("a read that a refresh overtook does not count, and one that begins after it does", async () => {
+  const s = await ready();
+  const old = s.store.read("m1");
+  const refreshes = [s.store.refresh("m1"), s.store.refresh("m1")];
+  assert.equal(s.one("m1").readiness.current, false);
+  await s.answer("refresh", machine("m1"));
+  const [before, after, ...more] = s.open("runtimes", "m1");
+  assert.deepEqual([before.signal.aborted, after.signal.aborted, more.length], [true, false, 0]);
+  assert.equal(code(s), "not_current");
+  await s.answer("runtimes", view("m1")); // the old one
+  assert.equal(code(s), "not_current");
+  await s.answer("runtimes", view("m1", { current: false }));
+  assert.equal(code(s), "not_current");
+  assert.deepEqual((await Promise.all([old, ...refreshes])).map((r) => r.status), ["done", "done", "done"]);
+  s.store.check("m1");
+  await s.answer("checkRuntimes", view("m1"));
+  assert.equal(code(s), null);
+});
+
+test("a read answered during a refresh is not current either", async () => {
+  const s = await ready();
+  s.store.read("m1");
+  s.store.refresh("m1");
+  await s.answer("runtimes", view("m1"));
+  assert.equal(s.one("m1").readiness.current, false);
+  await s.answer("refresh", machine("m1"));
+  assert.equal(code(s), "not_current");
+});
+
+test("no change shown at the end of a refresh allows a launch on what a check found during it", async () => {
+  const shown = [];
+  const s = setup({ onChange: () => shown.push(code(s)) });
+  s.store.load();
+  await s.answer("machines", [machine("m1")]);
+  s.store.select(at("m1"));
+  s.store.refresh("m1");
+  s.store.check("m1");
+  await s.answer("checkRuntimes", view("m1"));
+  assert.equal(s.one("m1").readiness.current, true);
+  await s.answer("refresh", machine("m1"));
+  assert.ok(!shown.includes(null));
+  assert.equal(code(s), "not_current");
+});
+
+test("a refresh that fails or is cancelled leaves nothing current", async () => {
+  const s = await ready();
+  s.store.refresh("m1");
+  await s.refuse("refresh", httpError(undefined, "timeout"));
+  assert.equal(code(s), "not_current");
+  await s.answer("runtimes", view("m1"));
+  assert.equal(code(s), null);
+  s.store.refresh("m1");
+  s.store.cancel("m1");
+  assert.equal(code(s), "not_current");
+});
+
+test("a check that a refresh overtook is confirmed by one read before it counts", async () => {
+  const s = await ready();
+  const checks = [s.store.check("m1"), s.store.check("m1")];
+  s.store.refresh("m1");
+  await s.answer("refresh", machine("m1"));
+  await s.answer("runtimes", view("m1", { current: false }));
+  await s.answer("checkRuntimes", view("m1"));
+  assert.equal(code(s), "not_current");
+  assert.equal(s.open("runtimes").length, 1);
+  await s.answer("runtimes", view("m1"));
+  assert.equal(code(s), null);
+  await s.answer("machines", [machine("m1")]);
+  assert.deepEqual((await Promise.all(checks)).map((r) => r.status), ["done", "done"]);
+});
+
+test("a read of before a change of a tool ended does not count", async () => {
+  const s = await ready();
+  const change = s.store.changeTool("m1", "tmux");
+  s.store.read("m1");
+  await s.answer("planChange", { id: "c1", state: "done", machine: "m1", problem: null });
+  assert.equal(change.state().phase, "done");
+  await s.answer("runtimes", view("m1")); // the old one
+  assert.equal(code(s), "not_current");
+  await s.answer("runtimes", view("m1"));
+  assert.equal(code(s), null);
+});
+
 test("partial readiness: each runtime stands by itself, signed out apart from missing", () => {
   const r = describeReadiness("m1", view("m1", { found: found(row("claude"), row("codex", "signed_out"), row("opencode", "missing"), row("x", "timeout")) }));
   assert.deepEqual(r.runtimes.map((x) => [x.state, x.action?.kind ?? null]), [["ready", null], ["signed_out", "sign_in"], ["missing", "install"], ["timeout", "check"]]);
@@ -365,6 +457,48 @@ test("a registered action runs for its machine, which is then checked again", as
   assert.equal((await run).status, "done");
   off();
   assert.equal(s.store.can(action), false);
+});
+
+test("callers who join an action share its handler and the one check that follows", async () => {
+  const s = await loaded([machine("m1")]);
+  const action = { kind: "install", machine: "m1", tool: "codex" };
+  let runs = 0;
+  let release;
+  s.store.register("install", () => { runs++; return new Promise((resolve) => { release = resolve; }); });
+  const joined = [s.store.act(action), s.store.act(action)];
+  await tick();
+  release();
+  await tick();
+  joined.push(s.store.act(action)); // during the check
+  await tick();
+  const checks = s.calls.filter((c) => c.name === "checkRuntimes");
+  assert.deepEqual([runs, checks.length, checks[0].signal.aborted], [1, 1, false]);
+  await s.answer("checkRuntimes", view("m1"));
+  assert.equal(s.open("machines").length, 1);
+  await s.answer("machines", [machine("m1")]);
+  assert.deepEqual((await Promise.all(joined)).map((r) => r.status), ["done", "done", "done"]);
+  assert.equal(s.calls.filter((c) => c.name === "checkRuntimes").length, 1);
+  s.store.act(action);
+  assert.equal(runs, 2, "a later one runs again");
+});
+
+test("an action cancelled while its handler goes on can be started again", async () => {
+  const s = await loaded([machine("m1")]);
+  const action = { kind: "install", machine: "m1", tool: "codex" };
+  const releases = [];
+  s.store.register("install", () => new Promise((resolve) => { releases.push(resolve); }));
+  const first = s.store.act(action);
+  s.store.cancel("m1");
+  const second = s.store.act(action);
+  assert.equal(releases.length, 2);
+  releases[0]();
+  assert.deepEqual(await first, { status: "cancelled" });
+  assert.equal(s.open("checkRuntimes").length, 0);
+  releases[1]();
+  await tick();
+  await s.answer("checkRuntimes", view("m1"));
+  await s.answer("machines", [machine("m1")]);
+  assert.equal((await second).status, "done");
 });
 
 test("failures are short words, never the server's own", () => {

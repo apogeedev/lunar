@@ -74,6 +74,37 @@ test("a request cancelled while the session is renewed is not sent again", async
   assert.equal(calls().length, 1);
 });
 
+test("a request cancelled during a renewal ends before it, and the renewal serves the others", async () => {
+  const controller = new AbortController();
+  let refuse = true;
+  reset(() => (refuse ? [403, { error: "no_session" }] : [200, { machine: "m2" }]));
+  const real = globalThis.fetch;
+  let release;
+  let renewals = 0;
+  const held = new Promise((resolve) => { release = resolve; });
+  globalThis.fetch = async (path, options) => {
+    if (path === "/api/session") { renewals++; await held; }
+    return real(path, options);
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  try {
+    const cancelled = liveRemote.checkRuntimes("m1", { signal: controller.signal });
+    await settle();
+    assert.deepEqual([calls().length, renewals], [1, 1]);
+    refuse = false;
+    const other = liveRemote.checkRuntimes("m2");
+    const late = liveRemote.checkRuntimes("m3", { limit: 5 });
+    controller.abort();
+    await assert.rejects(cancelled, { name: "AbortError" }); // the renewal is still held
+    await assert.rejects(late, { code: "timeout" });
+    release();
+    assert.deepEqual(await other, { machine: "m2" });
+    await settle();
+    assert.equal(renewals, 1);
+    assert.deepEqual(calls().map((r) => r.path), ["/api/ssh/machines/m1/runtimes/check", "/api/ssh/machines/m2/runtimes/check"]);
+  } finally { release(); globalThis.fetch = real; }
+});
+
 test("a cancelled request ends at once, and one cancelled before is never sent", async () => {
   const controller = new AbortController();
   reset(() => new Promise(() => {}));

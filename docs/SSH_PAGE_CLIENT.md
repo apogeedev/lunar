@@ -31,6 +31,11 @@ when it is replaced. The store does so itself on `stale_profile`.
 - Local runtimes (`liveRuntimes`) say nothing about a machine.
 - An answer counts only for the machine it was asked of, and not once a newer
   request, a removal or `dispose()` has overtaken it.
+- Readiness is not current from the start of a refresh, also of one that fails or is
+  cancelled, until an answer to a later request says so. The same holds after an
+  action or a change of a tool.
+- Callers who join an operation share all of it, with the reads and the check that
+  follow it. If a newer request replaces it, they get the result of that one.
 - All directories of a machine share its state, its readiness and its checks.
 
 ## Operations
@@ -113,5 +118,6 @@ if (targets.can(row.action)) await targets.act(row.action);
 - `machine` is its view, and `signal` ends with `cancel(machine)`.
 - Resolve once the action is over, and throw if it failed: a `code` or `problem` is put
   into words. The machine is checked again either way, for all its directories.
-- One action for a tool of a machine runs at a time. A second call joins it.
+- One action for a tool of a machine runs at a time. A second call joins it, also
+  during the check that follows.
 - Offer no button for an action where `can` is false.

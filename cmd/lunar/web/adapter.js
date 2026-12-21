@@ -732,19 +732,24 @@ export const liveFolders = {
   },
 };
 
-// One request of the SSH setup API. Aborting `signal` gives up waiting: nothing
-// is sent after it, also not once the session is renewed. A request without an
+// One request of the SSH setup API. Aborting `signal` gives up waiting at once,
+// also for the session, whose renewal goes on for the others who share it.
+// Nothing is sent after it. A request without an
 // answer within `limit` throws with the code "timeout", and its outcome is then
 // unknown. Combined by hand, as WebKit of macOS 13 may lack AbortSignal.any.
 async function sshRequest(path, { method = "GET", body, signal, limit = 15000 } = {}) {
   signal?.throwIfAborted();
   const controller = new AbortController();
   const abort = () => controller.abort(signal.reason);
+  const aborted = new Promise((_, reject) => {
+    controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+  });
   signal?.addEventListener("abort", abort, { once: true });
   const timer = setTimeout(() => controller.abort(failure("timeout")), limit);
   try {
     const options = { ...(body ? json(body) : {}), method, signal: controller.signal };
-    const response = await session(`/api/ssh${path}`, options, () => controller.signal.throwIfAborted());
+    const sent = session(`/api/ssh${path}`, options, () => controller.signal.throwIfAborted());
+    const response = await Promise.race([sent, aborted]);
     const value = response.status === 204 ? null : await response.json();
     controller.signal.throwIfAborted();
     return value;

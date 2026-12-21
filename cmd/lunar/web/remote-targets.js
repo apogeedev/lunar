@@ -33,6 +33,7 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
   const newEntry = (machine) => ({
     machine, settled: 0, // when an answer about this machine alone was taken
     view: null, viewed: 0, // the answer of /runtimes, and when it was taken
+    outdated: 0, // when the machine may last have changed: see outdate()
     ops: new Map(), errors: {}, // by kind of operation
     checkFailed: 0, // when the last check of this page failed
   });
@@ -93,6 +94,7 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
   }
 
   function abort(entry) {
+    dropRefresh(entry);
     for (const op of entry.ops.values()) op.controller.abort();
     entry.ops.clear();
     unwatch(entry);
@@ -104,17 +106,47 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
     if (entry.view?.checking) entry.view = { ...entry.view, checking: false };
   }
 
-  // One request about a machine. A second of its kind joins it, unless `again`.
-  // `apply` runs only if nothing has overtaken the request.
-  function operate(id, kind, send, apply, { again = false } = {}) {
+  // Something may have changed on the machine. What is known is no longer current,
+  // nor is any answer to a request that began before now.
+  function outdate(entry) {
+    entry.outdated = ++clock;
+    if (entry.view) entry.view = { ...entry.view, current: false };
+  }
+  const asOf = (entry, view, began) => (began > entry.outdated ? view : { ...view, current: false });
+
+  // The server may have begun a refresh that is given up here.
+  function dropRefresh(entry) {
+    const op = entry.ops.get("refresh");
+    if (!op) return;
+    op.controller.abort();
+    entry.ops.delete("refresh");
+    outdate(entry);
+  }
+
+  // One request about a machine. A second of its kind joins it, unless `again`:
+  // then the first is given up, and its callers get the result of the second.
+  // `apply` runs only if nothing has overtaken the request. `after` runs once for
+  // all who joined, unless it was cancelled, and they wait for it. With `hold`,
+  // others can join until that is over too.
+  function operate(id, kind, send, apply, { again = false, after, hold = false } = {}) {
     const entry = entries.get(id);
     if (gone) return Promise.resolve(CANCELLED);
     if (!entry) return Promise.resolve(failed(describeError({ code: "machine_not_found" })));
     const held = entry.ops.get(kind);
     if (held && !again) return held.promise;
     held?.controller.abort();
-    const op = { controller: new AbortController(), began: ++clock };
+    const op = { controller: new AbortController(), began: ++clock, next: null };
+    if (held) held.next = op;
     const lost = () => gone || entries.get(id) !== entry || entry.ops.get(kind) !== op;
+    const overtaken = () => op.next?.promise ?? CANCELLED;
+    const finish = async (result) => {
+      if (!hold) entry.ops.delete(kind);
+      const rest = after?.(entry, result, op.began); // first, as it can outdate what is shown
+      changed();
+      await rest;
+      if (entry.ops.get(kind) === op) entry.ops.delete(kind);
+      return result;
+    };
     entry.ops.set(kind, op);
     delete entry.errors[kind];
     op.promise = (async () => {
@@ -122,22 +154,21 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
       try {
         value = await send(op.controller.signal);
       } catch (error) {
-        if (lost()) return CANCELLED;
-        entry.ops.delete(kind);
+        if (lost()) return overtaken();
         const words = explain(error, id);
         if (words) entry.errors[kind] = words;
         if (kind === "check") {
           entry.checkFailed = ++clock;
           unwatch(entry);
         }
+        if (words) return finish(failed(words));
+        entry.ops.delete(kind);
         changed();
-        return words ? failed(words) : CANCELLED;
+        return CANCELLED;
       }
-      if (lost()) return CANCELLED;
-      entry.ops.delete(kind);
+      if (lost()) return overtaken();
       apply(entry, value, op.began);
-      changed();
-      return DONE;
+      return finish(DONE);
     })();
     changed();
     return op.promise;
@@ -145,42 +176,51 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
 
   // What is known of the machine's runtimes. Contacts nothing, except that it
   // joins a check already at work there.
-  async function read(id) {
+  async function read(id, options) {
     const result = await operate(id, "read", (signal) => client.runtimes(id, { signal }), (entry, view, began) => {
       if (entry.viewed > began) return; // a check answered meanwhile
-      entry.view = view;
+      entry.view = asOf(entry, view, began);
       entry.viewed = ++clock;
       // The server knows of later checks, such as the one after a change.
       if (entry.checkFailed < began) delete entry.errors.check;
-    });
+    }, options);
     if (result === DONE && entries.get(id)?.view?.checking) check(id);
     return result;
   }
 
   // Asks the machine for its tools and runtimes, connecting if needed. All its
   // directories share the check.
-  async function check(id, options) {
-    const joins = !options?.again && entries.get(id)?.ops.has("check");
-    const result = await operate(id, "check", (signal) => client.checkRuntimes(id, { signal }), (entry, view) => {
-      entry.view = view;
+  function check(id, { again = false } = {}) {
+    return operate(id, "check", (signal) => client.checkRuntimes(id, { signal }), (entry, view, began) => {
+      entry.view = asOf(entry, view, began);
       entry.viewed = ++clock;
       delete entry.errors.read;
       unwatch(entry);
-    }, options);
-    // The check may have connected, or failed to. Those who share it share the list.
-    if (result !== CANCELLED) await (joins && loading ? loading.promise : load());
-    return result;
+    }, {
+      again,
+      after: (entry, result, began) => Promise.all([
+        load(), // the check may have connected, or failed to
+        // Only the server knows whether an answer that was overtaken still counts.
+        // A refresh at work reads that itself.
+        result === DONE && began < entry.outdated && !entry.ops.has("refresh") && read(id, { again: true }),
+      ]),
+    });
   }
 
-  // Asks whether the machine can be reached.
-  async function refresh(id) {
-    const result = await operate(id, "refresh", (signal) => client.refresh(id, { signal }), (entry, machine) => {
+  // Asks whether the machine can be reached. What was found before is no longer
+  // current from some moment in it, whether or not it succeeds, so that only a
+  // read that begins after it tells.
+  function refresh(id) {
+    const entry = entries.get(id);
+    if (entry && !entry.ops.has("refresh")) outdate(entry);
+    return operate(id, "refresh", (signal) => client.refresh(id, { signal }), (entry, machine) => {
       entry.machine = machine;
       entry.settled = ++clock;
-    });
-    // What was found before is no longer current.
-    if (result === DONE) await read(id);
-    return result;
+    }, { after: (entry) => reread(id, entry) });
+  }
+  function reread(id, entry) {
+    outdate(entry);
+    return read(id, { again: true });
   }
 
   // Gives up waiting for the machine. It may still finish what it was asked.
@@ -215,12 +255,11 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
     const entry = entries.get(id);
     if (gone) return CANCELLED;
     if (!entry) return failed(describeError({ code: "machine_not_found" }));
-    const overtake = () => { entry.ops.get("refresh")?.controller.abort(); entry.ops.delete("refresh"); };
-    overtake();
+    dropRefresh(entry);
     try {
       const value = await send();
       if (gone) return CANCELLED;
-      overtake();
+      dropRefresh(entry);
       apply(entry, value);
       changed();
       return DONE;
@@ -275,7 +314,11 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
     start: () => client.planChange(id, tool), read: client.change, cancel: client.cancelChange,
     confirm: (change, token) => client.confirmChange(change, { token }),
     working: ["running"], every: 2000,
-    onEnd: () => { load(); read(id); },
+    onEnd: () => {
+      load();
+      const entry = entries.get(id);
+      if (entry) reread(id, entry);
+    },
   });
 
   // Extensions. A handler is async ({ kind, machine, tool, signal, targets }) for
@@ -292,12 +335,13 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
     if (kind === "refresh") return refresh(id);
     const handler = handlers.get(kind);
     if (!handler) return failed(describeError({ code: "unknown" }));
-    const result = await operate(id, `act:${kind}:${tool}`, async (signal) => {
+    return operate(id, `act:${kind}:${tool}`, async (signal) => {
       await handler({ kind, machine: describeMachine(entries.get(id).machine), tool, signal, targets: store });
-    }, () => {});
-    // A failed one may have changed the machine too. One under way began before.
-    if (result !== CANCELLED) await check(id, { again: true });
-    return result;
+    }, () => {}, {
+      hold: true,
+      // A failed one may have changed the machine too. A check under way began before.
+      after: (entry) => { outdate(entry); return check(id, { again: true }); },
+    });
   }
 
   function machineView(entry) {
