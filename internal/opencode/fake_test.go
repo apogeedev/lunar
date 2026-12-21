@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -279,8 +280,13 @@ func fakeServe(args []string) {
 		}
 		mux.ServeHTTP(w, r)
 	})
+	// Listen before saying so: the client connects at once.
+	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		os.Exit(1)
+	}
 	fmt.Printf("opencode server listening on http://127.0.0.1:%s\n", port)
-	if err := http.ListenAndServe("127.0.0.1:"+port, h); err != nil {
+	if err := http.Serve(ln, h); err != nil {
 		os.Exit(1)
 	}
 }
