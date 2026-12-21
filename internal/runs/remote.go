@@ -303,7 +303,8 @@ func finishTx(ctx context.Context, tx *sql.Tx, runID string, reason EndReason) e
 // starting before its process exists, is one. The report must name the run's own
 // generation and launch operation. It reconnects the run, unless the relay itself
 // has lost sight of it, and can move it forward only: an ended run, orphaned ones
-// included, stays as it is. The kickoff gets the delivery the relay reports.
+// included, stays as it is. The kickoff gets the delivery the relay reports, unless
+// the user has dismissed it.
 //
 // An ended run is no longer synced after a restart, so report the end once its
 // events are stored.
@@ -343,8 +344,8 @@ func (m *Manager) ObserveRemote(ctx context.Context, runID, instance string, st 
 		// Before the end, which settles a kickoff not known to have been sent.
 		switch d := Delivery(st.Kickoff); d {
 		case Sending, Delivered, Unknown, Failed:
-			if _, err := tx.ExecContext(ctx, `UPDATE inputs SET state = ? WHERE run_id = ? AND slot = ? AND state <> ?`,
-				d, runID, Kickoff, Delivered); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE inputs SET state = ? WHERE run_id = ? AND slot = ? AND state NOT IN (?, ?)`,
+				d, runID, Kickoff, Delivered, Cancelled); err != nil {
 				return fmt.Errorf("bind remote run: %w", err)
 			}
 		}

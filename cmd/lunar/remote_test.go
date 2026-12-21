@@ -56,8 +56,9 @@ type lab struct {
 	relays  map[place]relay.Layout
 	stop    []func()
 	started int // run.launch calls that were passed on
-	// onLaunch, if set, is given the next run.launch in place of the relay.
-	onLaunch func(w *wire, frame []byte)
+	inputs  int // run.input calls that were passed on
+	// hooks, by operation, are given its next call in place of the relay.
+	hooks map[string]func(w *wire, frame []byte)
 	// held, if set before the relay starts, keeps launches there from getting a
 	// process until it is closed.
 	held <-chan struct{}
@@ -83,7 +84,8 @@ func newLab(t *testing.T) *lab {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := &lab{t: t, home: home, ssh: newSSHLab(t), work: filepath.Join(real, "work"), wires: map[*wire]bool{}, relays: map[place]relay.Layout{}}
+	l := &lab{t: t, home: home, ssh: newSSHLab(t), work: filepath.Join(real, "work"), wires: map[*wire]bool{}, relays: map[place]relay.Layout{},
+		hooks: map[string]func(*wire, []byte){}}
 	if err := os.Mkdir(l.work, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -154,12 +156,15 @@ func (w *wire) Read(b []byte) (int, error) {
 }
 
 func (w *wire) Write(b []byte) (int, error) {
-	if bytes.Contains(b, []byte(`"op":"`+remote.OpLaunch+`"`)) {
+	for op, passed := range map[string]*int{remote.OpLaunch: &w.l.started, remote.OpInput: &w.l.inputs} {
+		if !bytes.Contains(b, []byte(`"op":"`+op+`"`)) {
+			continue
+		}
 		w.l.mu.Lock()
-		hook := w.l.onLaunch
-		w.l.onLaunch = nil
+		hook := w.l.hooks[op]
+		delete(w.l.hooks, op)
 		if hook == nil {
-			w.l.started++
+			*passed++
 		}
 		w.l.mu.Unlock()
 		if hook != nil {
@@ -202,10 +207,12 @@ func (l *lab) counts() (dials, launches int) {
 	return l.dials, l.started
 }
 
-func (l *lab) setLaunchHook(fn func(w *wire, frame []byte)) {
+func (l *lab) setLaunchHook(fn func(w *wire, frame []byte)) { l.setHook(remote.OpLaunch, fn) }
+
+func (l *lab) setHook(op string, fn func(w *wire, frame []byte)) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.onLaunch = fn
+	l.hooks[op] = fn
 }
 
 func (l *lab) connect(ctx context.Context, d *deploy.Deployer, t deploy.Target, g deploy.Grant) (connmgr.Link, error) {

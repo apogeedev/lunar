@@ -38,7 +38,7 @@ func (r *scripted) capabilities() []string {
 	if r.old {
 		return nil
 	}
-	return []string{remote.CapabilityBoard}
+	return []string{remote.CapabilityBoard, remote.CapabilityInput}
 }
 
 func (r *scripted) connect(ctx context.Context, t deploy.Target, _ deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {

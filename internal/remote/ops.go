@@ -121,8 +121,51 @@ type RunStatus struct {
 	// PendingNotes is how many notes of the run's agent wait to be sent with
 	// OpBoardNote. The controller refuses them once it has recorded the run's end.
 	PendingNotes int `json:"pendingNotes,omitempty"`
+	// AcceptsInput means that the agent waits for its next message, so that
+	// OpInput is worth calling. The relay looks again before it writes anything.
+	AcceptsInput bool `json:"acceptsInput,omitempty"`
+	// Input is the latest message taken by OpInput, if any.
+	Input *InputStatus `json:"input,omitempty"`
 	// RuntimeSession is the runtime's own session ID, once known.
 	RuntimeSession string `json:"runtimeSession,omitempty"`
+}
+
+// Follow-ups, announced by CapabilityInput. The controller keeps the queue, and
+// hands over one message at a time when the run accepts it.
+const (
+	// CapabilityInput is advertised by a relay that serves OpInput and
+	// OpInputVoid.
+	CapabilityInput = "input.v1"
+	// OpInput writes one message to a run that waits for it. Call.Operation is
+	// required and names this attempt for good. Args: InputArgs. Result:
+	// InputStatus, once the message was written or may have been, or a Pending
+	// reply before. A message is never written twice, nor kept for later: if the
+	// run is not waiting for one the answer is CodeNotReady, whose outcome is
+	// Failed, so that no copy of the call can take effect afterwards.
+	OpInput = "run.input"
+	// OpInputVoid finds out what became of an OpInput whose answer was lost, and
+	// makes sure that one which has not arrived never takes effect.
+	// Call.Operation is that of the OpInput. Args: none. The answer is that
+	// operation's own, as OpOperation gives it, or CodeCancelled with Failed if it
+	// never arrived.
+	OpInputVoid = "run.input.void"
+)
+
+// InputArgs are a message for a run.
+type InputArgs struct {
+	Text string `json:"text"`
+}
+
+// InputStatus is how far a message has got.
+type InputStatus struct {
+	// Operation is that of the OpInput.
+	Operation string `json:"operation"`
+	// State is as runs.Delivery: sending, delivered, unknown or failed.
+	State string `json:"state"`
+	// Error says why, for unknown and failed, as the errors of a local input.
+	Error string `json:"error,omitempty"`
+	// Ack is the SourceKey of the event that shows a delivered message.
+	Ack string `json:"ack,omitempty"`
 }
 
 // Status describes a relay.

@@ -39,6 +39,9 @@ const (
 	defaultCall    = 30 * time.Second
 	// asleep is a gap between ticks after which the computer must have slept.
 	asleep = 30 * time.Second
+	// inDoubtAfter is how long a follow-up may be on its way before its delivery
+	// is shown as unknown, as launch.Options.AckTimeout is for a local one.
+	inDoubtAfter = 30 * time.Second
 	// storeEvery is how often a wait reads the run store.
 	storeEvery = 100 * time.Millisecond
 )
@@ -92,6 +95,9 @@ type Config struct {
 	// CallTimeout bounds each call to a relay; 30 s by default. A relay that does
 	// not answer for so long is taken for disconnected.
 	CallTimeout time.Duration
+	// InDoubtAfter is how long a follow-up waits for the relay's word before its
+	// delivery is shown as unknown; 30 s by default. The relay is still asked.
+	InDoubtAfter time.Duration
 }
 
 // Host implements launch.RemoteHost. It is safe for concurrent use.
@@ -128,6 +134,9 @@ func New(cfg Config) *Host {
 	}
 	if cfg.CallTimeout <= 0 {
 		cfg.CallTimeout = defaultCall
+	}
+	if cfg.InDoubtAfter <= 0 {
+		cfg.InDoubtAfter = inDoubtAfter
 	}
 	return &Host{cfg: cfg, demand: map[string]connmgr.Demand{}, sessions: map[string]*session{}}
 }
@@ -171,6 +180,7 @@ func (h *Host) Tick(ctx context.Context) error {
 	errs := h.failures
 	h.failures = nil
 	h.mu.Unlock()
+	errs = append(errs, h.cfg.Runs.ExpireRemoteInputs(ctx, now.Add(-h.cfg.InDoubtAfter)))
 
 	h.setDemand(live)
 	for machine, list := range live {
@@ -395,10 +405,14 @@ func (h *Host) Confirm(ctx context.Context, runID string) (runs.Run, error) {
 
 // End implements launch.RemoteHost. A run has one stop operation, so repeating it
 // asks for the same one. A run whose start is not confirmed cannot be named to its
-// relay yet.
+// relay yet. A follow-up that waits here is not sent any more, even if the machine
+// cannot be reached and the run goes on.
 func (h *Host) End(ctx context.Context, run runs.Run) (runs.Run, error) {
 	if run.State == runs.Reserved {
 		return run, fmt.Errorf("the start of run %s is not confirmed yet: %w", run.ID, runs.ErrConflict)
+	}
+	if err := h.cfg.Runs.SupersedeRemoteInput(ctx, run.ID); err != nil {
+		return run, err
 	}
 	conn, release, err := h.connect(ctx, run.Remote.Machine, run.Remote.Target, run.Remote.Identity)
 	if err != nil {

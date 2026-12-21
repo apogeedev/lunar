@@ -33,11 +33,16 @@ type session struct {
 	// displaced are runs of another machine that are recorded as such.
 	displaced map[string]bool
 
-	mu        sync.Mutex
-	launching map[string]bool
-	seen      map[string]remote.RunStatus // as last recorded
-	reported  map[string]string
-	launches  sync.WaitGroup
+	// recorded is what was last stored of each run's follow-up, once that was all.
+	recorded map[string]remote.InputStatus
+
+	mu sync.Mutex
+	// working are the runs with a launch or a follow-up under way.
+	working  map[string]bool
+	refusals map[string]refusals
+	seen     map[string]remote.RunStatus // as last recorded
+	reported map[string]string
+	launches sync.WaitGroup
 }
 
 // serve starts a session on a connected machine, unless it has one. Tick calls it.
@@ -49,7 +54,8 @@ func (h *Host) serve(machine string) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{h: h, machine: machine, cancel: cancel, subscribed: map[string]bool{}, torn: map[string]bool{}, displaced: map[string]bool{}, leaving: map[string]time.Time{},
-		launching: map[string]bool{}, seen: map[string]remote.RunStatus{}, reported: map[string]string{}}
+		recorded: map[string]remote.InputStatus{}, refusals: map[string]refusals{},
+		working: map[string]bool{}, seen: map[string]remote.RunStatus{}, reported: map[string]string{}}
 	h.sessions[machine] = s
 	h.serving.Go(func() {
 		defer func() {
@@ -208,17 +214,32 @@ func (s *session) advance(ctx context.Context, client *runsync.Client, run runs.
 		}
 		return errors.New("its relay has no record of it any more")
 	}
+	if st.Run != run.Remote.Ref(run.ID) {
+		return fmt.Errorf("its relay reports generation %d of it: %w", st.Run.Generation, runs.ErrConflict)
+	}
+	open, err := s.h.cfg.Runs.OpenRemoteInput(ctx, run.ID)
+	if err != nil {
+		return err
+	}
 	if st.State == remote.RunEnded {
 		// Its card is released once its transcript is here: after that nothing
-		// would bring the rest.
-		if !s.torn[run.ID] && (!st.Complete || run.Remote.SyncedSeq < st.LastSeq) || s.notesLeft(run.ID, st) {
+		// would bring the rest. Nor would anything tell what became of a follow-up.
+		if !s.torn[run.ID] && (!st.Complete || run.Remote.SyncedSeq < st.LastSeq) || open != nil || s.notesLeft(run.ID, st) {
 			st.State, st.EndReason = remote.RunStarting, ""
+			st.AcceptsInput = false
 		}
+	}
+	if err := s.record(ctx, run, st); err != nil {
+		return err
 	}
 	if err := s.observe(ctx, run, st); err != nil {
 		return err
 	}
-	if st.State == remote.RunEnded || s.subscribed[run.ID] || s.torn[run.ID] {
+	if st.State == remote.RunEnded {
+		return nil
+	}
+	s.followUp(ctx, run, st, open)
+	if s.subscribed[run.ID] || s.torn[run.ID] {
 		return nil
 	}
 	return s.subscribe(ctx, client, run, st)
@@ -242,6 +263,7 @@ func (s *session) notesLeft(runID string, st remote.RunStatus) bool {
 func (s *session) observe(ctx context.Context, run runs.Run, st remote.RunStatus) error {
 	news := st
 	news.LastSeq, news.Complete, news.PendingNotes = 0, false, 0
+	news.AcceptsInput, news.Input = false, nil
 	s.mu.Lock()
 	same := s.seen[run.ID] == news
 	s.mu.Unlock()
@@ -283,19 +305,24 @@ func (s *session) subscribe(ctx context.Context, client *runsync.Client, run run
 // never arrived. known is whether the relay lists the run. It goes on in the
 // background: other runs do not wait for it.
 func (s *session) launch(ctx context.Context, run runs.Run, known bool) {
+	s.background(ctx, run.ID, func() error { return s.settle(ctx, run, known) })
+}
+
+// background does work on a run, unless some is under way.
+func (s *session) background(ctx context.Context, runID string, work func() error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.launching[run.ID] {
+	if s.working[runID] {
 		return
 	}
-	s.launching[run.ID] = true
+	s.working[runID] = true
 	s.launches.Go(func() {
-		err := s.settle(ctx, run, known)
+		err := work()
 		s.mu.Lock()
-		delete(s.launching, run.ID)
+		delete(s.working, runID)
 		s.mu.Unlock()
 		if err != nil && ctx.Err() == nil && s.conn.Err() == nil {
-			s.note(run.ID, err)
+			s.note(runID, err)
 		}
 	})
 }

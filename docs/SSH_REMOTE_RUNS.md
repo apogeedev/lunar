@@ -50,10 +50,12 @@ product does not offer remote runs yet: only fixture builds can start one.
    second for the state, the delivery of the first message and whether the relay
    still sees the agent. A lost connection marks the run disconnected and is made
    again after a minute, or at once after sleep.
-6. **End.** The agent exits, or `run.stop` is sent, whose operation ID is `stop-` and
+6. **Follow-ups.** See [below](#follow-ups).
+7. **End.** The agent exits, or `run.stop` is sent, whose operation ID is `stop-` and
    the run's ID, so that repeating it is safe. The run ends here, and frees its card,
    once the relay's record is complete and stored. If part of the record cannot be
-   had any more, a notice says so and the end does not wait for it. It waits up to a
+   had any more, a notice says so and the end does not wait for it. It waits for the
+   relay's word on a follow-up that was sent, and up to a
    minute for notes that the agent wrote while Lunar was away and the relay is still
    sending: the board refuses those of a run that has ended here.
 
@@ -65,6 +67,38 @@ one of them at that moment is reported to the agent as of unknown effect. A
 
 A run's generation stays 1: a relay binds a run once and keeps that through its own
 restarts. A relay that no longer knows a run it reported leaves it disconnected.
+
+## Follow-ups
+
+The queue of a remote run is the local one: one message, put, replaced and withdrawn
+through `Controller.Send` and `Controller.Cancel` in the run store, whether or not
+the machine can be reached. `internal/runs/remote_input.go` and
+`internal/remotehost/input.go` bring it to the relay
+([protocol](SSH_RELAY_PROTOCOL.md#follow-ups)):
+
+1. When `relay.status` says that this run, in this generation, `acceptsInput`, the
+   message is claimed: it becomes `sending`, and a new operation ID is stored in
+   `remote_inputs`. From then on it cannot be edited or withdrawn. Only the process
+   that follows the runs does this, and only one message is claimed.
+2. `run.input` is sent, once.
+3. The relay's answer resolves the operation. If it took the message, that is never
+   sent again. If it refused, the message is `queued` again, to be sent under another
+   operation; after repeated refusals Lunar waits longer, up to 30 s.
+4. Without an answer, after a lost connection or a restart, `run.input.void` is asked,
+   as often as it takes. Until it has answered, nothing else is sent to the run.
+
+A message is `delivered` once the event that shows it is stored here. If nothing tells
+for 30 s what became of it, because the relay does not answer or is out of reach, it
+is shown as `unknown`. The user can then put it aside and queue another, which waits
+until the first one is accounted for. If the relay turns out never to have had a
+message that was not put aside, it is queued again.
+
+Ending a run gives up its follow-up at once, also when the machine cannot be reached
+and the run goes on: one that waits is `failed` with `run_ended`, its text kept, and
+one on its way is not queued again. So does orphaning it. The first message is part of
+the launch and cannot be withdrawn, only put aside once `failed` or `unknown`.
+
+A relay without `input.v1` is sent nothing: the message waits.
 
 ## When the destination leads elsewhere
 
@@ -139,7 +173,7 @@ account signed in there.
 `node qa/remote/check.mjs` builds what it needs and takes about 40 s: setup and
 consent, refusal without the board trust, launch, refusal of a second one, the agent
 reading and writing the board with its `bdd` command, a connection cut mid-turn, a
-restart mid-turn, end, and an agent that ends while Lunar is away, in two directories, comparing the whole
+restart mid-turn, a follow-up queued and edited while the machine is away, end, and an agent that ends while Lunar is away, in two directories, comparing the whole
 transcript each time. It needs Go, tmux and node. Over SSH, against a disposable
 machine:
 

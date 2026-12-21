@@ -364,10 +364,12 @@ is on the PATH.
   notice. The stream is sealed once the run has ended and its last events are
   in. The run store keeps its own copy of the events, also after they were
   acknowledged.
-- **Commands.** `run.launch` and `run.stop` are begun in the journal before
+- **Commands.** `run.launch`, `run.stop` and `run.input` are begun in the journal before
   anything is done, and finished with a certain outcome only. What a relay that
   died left pending, its successor finds out from the run store: a launch without
-  a run had no effect; one with a run is that run; a stop is carried out.
+  a run had no effect; one with a run is that run; a stop is carried out; a message is
+  claimed in the run store before it is written, so one that was not claimed is
+  withdrawn and one that was is never written again.
 - **Directory.** A launch runs in exactly the directory named, which must be the
   canonical path of an existing one that the user can enter and list. It is
   checked before anything is reserved and again, by inode, by the process in
@@ -565,7 +567,8 @@ build, its runs and the state of its journal; `run.subscribe`;
 `path.complete`; under capability `handover.v1`, `relay.handover`; under
 capability `readiness.v1`, `runtime.readiness`; and, under
 capability `runs.v1`, which only a relay with runtimes has, `run.launch` and
-`run.stop`. Such a relay also announces `board.v1`, and then calls the controller, with
+`run.stop`. Such a relay also announces `input.v1`, with `run.input` and
+`run.input.void`, and `board.v1`, and then calls the controller, with
 `board.context` and `board.note` only if that announces `board.sync.v1`. It takes frames of up to 16 MiB. Every other op is answered
 `unsupported_op` with outcome `not_applied`. The relay looks ops up in a fixed
 table and never runs anything a peer sends.

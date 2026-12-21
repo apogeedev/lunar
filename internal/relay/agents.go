@@ -331,12 +331,15 @@ func (a *agents) forward(ctx context.Context, runID string) error {
 	return nil
 }
 
+// sourceKey names an event of the run store in the journal.
+func sourceKey(seq int64) string { return fmt.Sprintf("e%d", seq) }
+
 // record appends events, which follow the stream's last one. One that the
 // protocol cannot carry is replaced by a notice that says so.
 func record(ctx context.Context, j *journal.Journal, ref remote.RunRef, events []runs.Event) error {
 	entries := make([]journal.Entry, len(events))
 	for i, ev := range events {
-		entries[i] = journal.Entry{SourceKey: fmt.Sprintf("e%d", ev.Seq), Kind: ev.Kind, Payload: ev.Payload}
+		entries[i] = journal.Entry{SourceKey: sourceKey(ev.Seq), Kind: ev.Kind, Payload: ev.Payload}
 	}
 	last, err := j.Append(ctx, ref, entries...)
 	if errors.Is(err, journal.ErrTooLarge) || errors.Is(err, journal.ErrInvalid) {
@@ -381,6 +384,16 @@ func (a *agents) status(ctx context.Context, run runs.Run) (remote.RunStatus, er
 	}
 	if in != nil {
 		st.Kickoff = string(in.State)
+	}
+	if in, err = a.runs.Input(ctx, run.ID, runs.Queue); err != nil {
+		return st, err
+	}
+	if in != nil && in.State != runs.Queued && in.State != runs.Cancelled {
+		got := inputStatus(*in)
+		st.Input = &got
+	}
+	if st.AcceptsInput, err = a.control.Accepts(ctx, run); err != nil {
+		return st, err
 	}
 	j, err := a.journal()
 	if err != nil {
@@ -612,6 +625,7 @@ func (a *agents) recorded(ctx context.Context, call remote.Call, cause error, re
 // supervise settles it again.
 func (a *agents) settle(ctx context.Context, call remote.Call, cause error) error {
 	var run runs.Run
+	var sent *remote.InputStatus
 	var refused *remote.Error
 	var err error
 	settled := false
@@ -620,11 +634,15 @@ func (a *agents) settle(ctx context.Context, call remote.Call, cause error) erro
 		run, refused, settled, err = a.launched(ctx, call, cause)
 	case remote.OpStop:
 		run, refused, settled, err = a.ended(ctx, call)
+	case remote.OpInput:
+		sent, refused, settled, err = a.sent(ctx, call, cause)
+	case remote.OpInputVoid:
+		refused, settled = errVoided, true
 	default:
 		err = fmt.Errorf("operation %s is of an unknown kind %q", call.Operation, call.Op)
 	}
 	if settled && err == nil {
-		err = a.finish(ctx, call, run, refused)
+		err = a.finish(ctx, call, run, sent, refused)
 		settled = err == nil
 	}
 	a.mu.Lock()
@@ -636,7 +654,9 @@ func (a *agents) settle(ctx context.Context, call remote.Call, cause error) erro
 	return err
 }
 
-func (a *agents) finish(ctx context.Context, call remote.Call, run runs.Run, refused *remote.Error) error {
+// finish records the outcome of a command: refused, or else sent, or else the state
+// of run.
+func (a *agents) finish(ctx context.Context, call remote.Call, run runs.Run, sent *remote.InputStatus, refused *remote.Error) error {
 	j, err := a.journal()
 	if err != nil {
 		return err
@@ -644,11 +664,13 @@ func (a *agents) finish(ctx context.Context, call remote.Call, run runs.Run, ref
 	if refused != nil {
 		return j.Finish(ctx, call.Operation, remote.Reply{}, refused)
 	}
-	st, err := a.status(ctx, run)
-	if err != nil {
-		return err
+	var result any = sent
+	if sent == nil {
+		if result, err = a.status(ctx, run); err != nil {
+			return err
+		}
 	}
-	reply, err := marshalReply(st)
+	reply, err := marshalReply(result)
 	if err != nil {
 		return err
 	}

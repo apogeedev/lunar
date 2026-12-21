@@ -197,6 +197,17 @@ async function conversation(dir, name, isFirst) {
   assert.deepEqual(await transcript(run), want);
   step(`${name}: after a restart in the middle of the turn, every event is there once`);
 
+  cut();
+  await until("a disconnected run", async () => (await latest(card)).disconnected);
+  await ok("PUT", `/api/runs/${run}/queue`, { id: "q1", text: "not this" });
+  await ok("PUT", `/api/runs/${run}/queue`, { id: "q2", replaces: "q1", text: "go on" });
+  want.push(...whole("go on", 3));
+  await until("the follow-up's turn", async () => (await transcript(run)).length >= want.length);
+  await sleep(1500); // for a duplicate to show
+  assert.deepEqual(await transcript(run), want);
+  assert.equal((await ok("GET", `/api/runs/${run}/interaction`)).queue.state, "delivered");
+  step(`${name}: a follow-up edited while the machine is away is delivered once`);
+
   const ended = await ok("POST", `/api/runs/${run}/end`);
   assert.equal(ended.endReason, "stopped");
   assert.deepEqual(await transcript(run), want);

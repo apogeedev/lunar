@@ -128,6 +128,8 @@ type Controller struct {
 	offScreen map[string]string
 	// blocked is the Blocked of each run's latest observation.
 	blocked map[string]string
+	// composer are the ready runs whose latest observation showed a composer.
+	composer map[string]bool
 	// booting is since when each starting run has shown nothing recognized.
 	booting map[string]time.Time
 	// settling are the ended runs Tick is settling in the background, and
@@ -159,7 +161,7 @@ func New(agents *runs.Manager, store Board, opts Options) *Controller {
 	}
 	return &Controller{runs: agents, board: store, opts: opts,
 		locks: map[string]*sync.Mutex{}, prompt: map[string]shownDialog{},
-		offScreen: map[string]string{}, blocked: map[string]string{}, booting: map[string]time.Time{},
+		offScreen: map[string]string{}, blocked: map[string]string{}, composer: map[string]bool{}, booting: map[string]time.Time{},
 		settling: map[string]bool{}, slots: make(chan struct{}, maxSettling)}
 }
 
@@ -684,6 +686,7 @@ func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error
 	if !run.Live() {
 		c.setTrust(run, nil)
 		c.setBooting(runID, false)
+		c.setComposer(runID, false)
 		// Another call may have settled it while this one waited for the lock.
 		if state.Closed {
 			return nil
@@ -742,6 +745,7 @@ func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error
 		run.State = runs.Ready
 	}
 	c.setBooting(runID, run.State == runs.Starting && (seen.Phase == Booting || seen.Phase == Composer))
+	c.setComposer(runID, run.State == runs.Ready && seen.Phase == Composer)
 	if err := c.expire(ctx, runID); err != nil {
 		return err
 	}
@@ -822,6 +826,7 @@ func (c *Controller) unobserved(runID string) {
 	defer c.mu.Unlock()
 	delete(c.offScreen, runID)
 	delete(c.blocked, runID)
+	delete(c.composer, runID)
 }
 
 func (c *Controller) setBooting(runID string, booting bool) {
@@ -889,12 +894,7 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 		return nil
 	}
 	if next != first {
-		activity, err := c.runs.Activity(ctx, run)
-		if err != nil || activity.State != runs.ActivityIdle {
-			return err
-		}
-		// After anything was written, wait for that turn to be reported over.
-		if over, err := c.runs.TurnOver(ctx, run.ID); err != nil || !over {
+		if idle, err := c.idle(ctx, run); err != nil || !idle {
 			return err
 		}
 	}
@@ -930,6 +930,16 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 	default:
 		return errors.Join(err, c.runs.SettleInput(ctx, run.ID, next.ID, runs.Unknown, "send_failed"))
 	}
+}
+
+// idle reports whether a run waits for its next message: nothing is asked of the
+// user, and after anything was written that turn has been reported over.
+func (c *Controller) idle(ctx context.Context, run runs.Run) (bool, error) {
+	activity, err := c.runs.Activity(ctx, run)
+	if err != nil || activity.State != runs.ActivityIdle {
+		return false, err
+	}
+	return c.runs.TurnOver(ctx, run.ID)
 }
 
 // wire is what to write for a follow-up of text: the text itself, except that a

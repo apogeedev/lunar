@@ -42,6 +42,10 @@ const (
 	// That request's outcome is what operation.status answers.
 	CodeOperationReused = "operation_reused"
 
+	// CodeNotReady refuses a message to a run that does not wait for one.
+	// Nothing was written.
+	CodeNotReady = "not_ready"
+
 	// Board access.
 
 	// CodeNotAuthorized refuses a run that may not use the board, or no longer.

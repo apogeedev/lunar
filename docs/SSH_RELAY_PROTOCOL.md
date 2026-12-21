@@ -190,6 +190,8 @@ are carried as they are, so runtime-specific fields pass through.
 | `operation.status` | no | `{"operation": ...}` | The operation's own reply or error; `not_found`/`not_applied` if it never arrived |
 | `run.subscribe` | no | `{"after": cursor}`; `run` names the run generation | empty, at once; batches follow |
 | `run.stop` | yes | none; `run` names the run generation | `RunStatus` |
+| `run.input` | yes | `{"text": ...}`; `run` names the run generation | `InputStatus`, once the message was or may have been written |
+| `run.input.void` | that of the `run.input` | none; `run` names the run generation | The `run.input`'s own reply or error; `cancelled`/`failed` if it never arrived, and then it never takes effect |
 | `relay.handover` | no | none | empty; the relay exits once this connection has closed. `busy`/`not_applied` when that would interrupt anything |
 | `path.inspect` | no | `PathArgs` (`base` `/` or `~`, `rel`) | `PathInfo`: `state` and, when `ok`, the canonical directory |
 | `path.complete` | no | `PathArgs`, optional `limit` | `PathSuggestions`: sorted directory names, `truncated` |
@@ -242,6 +244,37 @@ run that has just ended may still have events to be recorded, so sync up to
 counts the notes of its agent that wait to be [sent](#offline-copies-and-notes): the
 controller lets them arrive before it records the run's end. `relay.status` fails with
 `storage_failed`, rather than list no runs, when the run store cannot be read.
+
+### Follow-ups
+
+A relay advertises capability `input.v1` when it serves `run.input` and
+`run.input.void`. The controller keeps the queue; the relay holds no message for
+later. `acceptsInput` in `RunStatus` says that the agent waits for its next message.
+The relay looks at the run again before it writes. If the agent works, asks
+something, or shows a trust dialog or anything else but its composer, it writes
+nothing and answers `not_ready`.
+
+Each attempt has an operation ID of its own, which is never used for another. Its
+outcome is final as soon as there is one: a refusal of an operation that was begun is
+`failed`, not `not_applied`, so that a copy of the call that arrives late does not
+take effect. When an answer is lost, do not send the message again. Call
+`run.input.void` with its operation ID. Either the message had arrived, and the
+answer is its own, or it had not, and never will.
+
+| Code | Outcome | Meaning |
+| --- | --- | --- |
+| `not_ready` | `failed` | Nothing was written, as the run does not wait for a message. It may be sent under another ID |
+| `cancelled` | `failed` | The answer to `run.input.void`: the message never arrived. It may be sent under another ID |
+| `not_found` | `failed` | This relay has no such run |
+| `invalid_args` | `not_applied` or `failed` | The target or the text is not valid |
+
+`InputStatus` has the `operation`, a `state` as of `runs.Delivery`, the `error` of one
+that is `unknown` or `failed`, and `ack`, the `sourceKey` of the event that shows a
+`delivered` message. The reply often says `sending`: the message was typed, and the
+runtime has not acknowledged it yet. `input` in `RunStatus` is the state of the
+latest one now. A message that may have been written and is not acknowledged within
+30 s is `unknown`. The relay never writes it again, and it can still become
+`delivered`.
 
 An unknown op is answered `unsupported_op` with outcome `not_applied`, so a
 controller can try a newer op and fall back. `LaunchArgs.cwd` is a path on the

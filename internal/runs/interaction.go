@@ -377,9 +377,13 @@ func (m *Manager) CancelInput(ctx context.Context, runID, id, op string) (Input,
 	if !run.Live() {
 		return in, ErrConflict
 	}
+	waiting := Queued
+	if run.Remote != nil && id == string(Kickoff) {
+		waiting = "" // it is part of the launch, which may have been sent
+	}
 	err = tx.QueryRowContext(ctx, `UPDATE inputs SET state = ?, error = ''
 		WHERE run_id = ? AND id = ? AND state IN (?, ?, ?) RETURNING text`,
-		Cancelled, runID, id, Queued, Failed, Unknown).Scan(&in.Text)
+		Cancelled, runID, id, waiting, Failed, Unknown).Scan(&in.Text)
 	if errors.Is(err, sql.ErrNoRows) {
 		return in, ErrConflict
 	}
@@ -402,8 +406,18 @@ func (m *Manager) ClaimInput(ctx context.Context, runID, id string) (bool, error
 		return false, fmt.Errorf("claim input: %w", err)
 	}
 	defer tx.Rollback()
+	if ok, err := claimTx(ctx, tx, runID, id); err != nil || !ok {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("claim input: %w", err)
+	}
+	return true, nil
+}
+
+func claimTx(ctx context.Context, tx *sql.Tx, runID, id string) (bool, error) {
 	var wire string
-	err = tx.QueryRowContext(ctx, `UPDATE inputs SET state = ?, error = '', sent_at = ?
+	err := tx.QueryRowContext(ctx, `UPDATE inputs SET state = ?, error = '', sent_at = ?
 		WHERE run_id = ? AND id = ? AND state = ? RETURNING wire`,
 		Sending, time.Now().UnixMilli(), runID, id, Queued).Scan(&wire)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -414,9 +428,6 @@ func (m *Manager) ClaimInput(ctx context.Context, runID, id string) (bool, error
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO sends (run_id, input_id, wire, after_seq)
 		SELECT ?1, ?2, ?3, COALESCE(MAX(seq), 0) FROM events WHERE run_id = ?1`, runID, id, wire); err != nil {
-		return false, fmt.Errorf("claim input: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("claim input: %w", err)
 	}
 	return true, nil
