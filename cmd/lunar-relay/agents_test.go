@@ -487,6 +487,40 @@ func TestSupervisorRestartKeepsTheRun(t *testing.T) {
 	m.waitTranscript(run.ID, expected(prompt, n))
 }
 
+func TestBoundStopOnlyEndsItsLaunch(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	run := m.reserve("card")
+	c := m.connect()
+	reply, err := c.launch(run, argsOf(run, "fixture:stay fixture:count=100000 fixture:every=20ms"))
+	decode(t, reply, err)
+	c.waitRun(run.ID, "live process", func(st remote.RunStatus) bool { return st.LastSeq > 5 })
+
+	// The run ID and generation are right, but belong to a different launch.
+	stop := remote.BoundStopOperation("launch-superseded")
+	reply, err = c.stop(run, stop)
+	if err != nil || !reply.Pending {
+		t.Fatalf("stop acknowledgement: %+v, %v", reply, err)
+	}
+	waitFor(t, "refusal of the old stop", 5*time.Second, func() bool {
+		reply, err := c.call(remote.OpOperation, "", nil, remote.OperationArgs{Operation: stop})
+		if err == nil && reply.Pending {
+			return false
+		}
+		wantFailure(t, reply, err, remote.CodeNotFound, remote.NotApplied)
+		return true
+	})
+	if len(workers(t, m.home)) != 1 {
+		t.Fatal("the wrong launch was stopped")
+	}
+
+	reply, err = c.stop(run, remote.BoundStopOperation(run.Remote.Operation))
+	if err != nil || !reply.Pending {
+		t.Fatalf("bound stop acknowledgement: %+v, %v", reply, err)
+	}
+	c.waitRun(run.ID, "graceful end", isEnded)
+}
+
 // TestRebootEndsTheRun takes away the supervisor, the tmux server and the agent
 // at once. The next supervisor says that the run ended, keeps what it had
 // recorded, and starts nothing.
@@ -515,6 +549,18 @@ func TestRebootEndsTheRun(t *testing.T) {
 	if st.EndReason != string(runs.Exited) || st.LastSeq < recorded.LastSeq {
 		t.Fatalf("status %+v, had %+v", st, recorded)
 	}
+	stop := remote.BoundStopOperation(run.Remote.Operation)
+	if reply, err := next.stop(run, stop); err != nil || !reply.Pending {
+		t.Fatalf("stop after reboot: %+v, %v", reply, err)
+	}
+	waitFor(t, "stop reconciled after reboot", 5*time.Second, func() bool {
+		reply, err := next.call(remote.OpOperation, "", nil, remote.OperationArgs{Operation: stop})
+		if err == nil && reply.Pending {
+			return false
+		}
+		return isEnded(decode(t, reply, err))
+	})
+
 	// The controller asks again for the launch it never heard about.
 	reply, err = next.launch(run, args)
 	decode(t, reply, err)

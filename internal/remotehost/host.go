@@ -59,6 +59,7 @@ type Link interface {
 // Board is what a Host reads of the board.
 type Board interface {
 	RemoteTarget(ctx context.Context, id board.TargetID) (board.RemoteTarget, board.RemoteMachine, error)
+	RemoteMachines(context.Context) ([]board.RemoteMachine, error)
 }
 
 // Access is what the user allows on the machines, and the only way to them.
@@ -88,8 +89,7 @@ type Config struct {
 	// Poll is how often a relay is asked for its status; 1 s by default. Events
 	// arrive by themselves.
 	Poll time.Duration
-	// ConfirmWithin bounds Confirm, and the wait of End for the last events; 15 s
-	// by default.
+	// ConfirmWithin bounds Confirm; 15 s by default.
 	ConfirmWithin time.Duration
 	// NotesWithin bounds how long the end of a run waits for notes that its agent
 	// left on the machine to reach the board; a minute by default.
@@ -125,8 +125,7 @@ type Host struct {
 
 var _ launch.RemoteHost = (*Host)(nil)
 
-// New makes a Host. It connects to nothing until Tick finds a live remote run or
-// a method needs a machine.
+// New makes a Host. It connects for live runs, due cleanup or a user action.
 func New(cfg Config) *Host {
 	if cfg.Poll <= 0 {
 		cfg.Poll = defaultPoll
@@ -174,7 +173,7 @@ func (h *Host) Tick(ctx context.Context) error {
 	slept := !h.lastTick.IsZero() && now.Sub(h.lastTick) > asleep
 	h.lastTick = now
 
-	live, err := h.live(ctx)
+	live, err := h.work(ctx)
 	if err != nil {
 		return err
 	}
@@ -191,8 +190,8 @@ func (h *Host) Tick(ctx context.Context) error {
 	errs = append(errs, h.cfg.Runs.ExpireRemoteInputs(ctx, now.Add(-h.cfg.InDoubtAfter)))
 
 	h.setDemand(live)
-	for machine, list := range live {
-		if err := h.follow(ctx, machine, list[0].Remote.Target); err != nil {
+	for machine := range live {
+		if err := h.followMachine(ctx, machine); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -205,12 +204,14 @@ func (h *Host) Tick(ctx context.Context) error {
 	for machine, list := range live {
 		snap, known := h.cfg.Conns.Snapshot(h.key(machine))
 		switch {
-		case snap.Connected:
-			h.serve(machine)
+		case snap.Connected && (h.Demand(h.key(machine)).Wants() || stopDue(list, now, snap.ConnectedAt)):
+			h.serve(machine, false)
+		case !snap.Connected && stopDue(list, now, time.Time{}) && !h.Demand(h.key(machine)).Wants():
+			h.serve(machine, true)
 		case !known || snap.Problem != nil:
 			// The last check failed, though another may be under way.
 			for _, run := range list {
-				if !run.Disconnected {
+				if run.Live() && !run.Disconnected {
 					_, err := h.cfg.Runs.RemoteDisconnected(ctx, run.ID)
 					errs = append(errs, err)
 				}
@@ -220,9 +221,9 @@ func (h *Host) Tick(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// live are this data root's live remote runs by machine.
-func (h *Host) live(ctx context.Context) (map[string][]runs.Run, error) {
-	all, err := h.cfg.Runs.RemoteLive(ctx)
+// work groups this profile's live remote runs and pending cleanup by machine.
+func (h *Host) work(ctx context.Context) (map[string][]runs.Run, error) {
+	all, err := h.cfg.Runs.RemoteWork(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +242,9 @@ func (h *Host) setDemand(live map[string][]runs.Run) {
 		var d connmgr.Demand
 		for _, run := range list {
 			d.Unresolved = d.Unresolved || run.State == runs.Reserved
-			d.Live = d.Live || run.State != runs.Reserved
+			d.Live = d.Live || run.Live() && run.State != runs.Reserved
+			d.Terminating = d.Terminating || run.Live() && run.Remote.Stop != nil
+			d.Orphans = d.Orphans || !run.Live()
 		}
 		demand[machine] = d
 	}
@@ -265,6 +268,20 @@ func (h *Host) follow(ctx context.Context, machine, target string) error {
 		return fmt.Errorf("remote directory %s is not on machine %s: %w", target, machine, runs.ErrConflict)
 	}
 	return h.cfg.Access.Follow(m.ID, m.Destination)
+}
+
+// A stop is attached to the machine, independent of edits to its folders.
+func (h *Host) followMachine(ctx context.Context, machine string) error {
+	all, err := h.cfg.Board.RemoteMachines(ctx)
+	if err != nil {
+		return err
+	}
+	for _, m := range all {
+		if string(m.ID) == machine {
+			return h.cfg.Access.Follow(m.ID, m.Destination)
+		}
+	}
+	return board.ErrMachineNotFound
 }
 
 func (h *Host) acquire() (bool, error) {
@@ -340,9 +357,20 @@ func (h *Host) connect(ctx context.Context, machine, target, identity string) (*
 	if err := h.follow(ctx, machine, target); err != nil {
 		return nil, nil, err
 	}
+	conn, lease, err := h.lease(ctx, machine, identity)
+	if err != nil && !errors.Is(err, launch.ErrRemoteChanged) {
+		err = fmt.Errorf("%w: %w", launch.ErrRemoteUnavailable, err)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, lease.Release, nil
+}
+
+func (h *Host) lease(ctx context.Context, machine, identity string) (*remote.Conn, *connmgr.Lease, error) {
 	lease, err := h.cfg.Access.Lease(ctx, board.MachineID(machine))
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", launch.ErrRemoteUnavailable, err)
+		return nil, nil, err
 	}
 	if !leadsTo(lease, identity) {
 		lease.Release()
@@ -353,7 +381,7 @@ func (h *Host) connect(ctx context.Context, machine, target, identity string) (*
 		lease.Release()
 		return nil, nil, fmt.Errorf("a connector gave a %T", lease.Link())
 	}
-	return link.Relay(), lease.Release, nil
+	return link.Relay(), lease, nil
 }
 
 // leadsTo reports whether a connection is to the machine and account that
@@ -409,34 +437,6 @@ func (h *Host) Confirm(ctx context.Context, runID string) (runs.Run, error) {
 		err = launch.ErrRemoteLaunch
 	}
 	return run, err
-}
-
-// End implements launch.RemoteHost. A run has one stop operation, so repeating it
-// asks for the same one. A run whose start is not confirmed cannot be named to its
-// relay yet. A follow-up that waits here is not sent any more, even if the machine
-// cannot be reached and the run goes on.
-func (h *Host) End(ctx context.Context, run runs.Run) (runs.Run, error) {
-	if run.State == runs.Reserved {
-		return run, fmt.Errorf("the start of run %s is not confirmed yet: %w", run.ID, runs.ErrConflict)
-	}
-	if err := h.cfg.Runs.SupersedeRemoteInput(ctx, run.ID); err != nil {
-		return run, err
-	}
-	conn, release, err := h.connect(ctx, run.Remote.Machine, run.Remote.Target, run.Remote.Identity)
-	if err != nil {
-		return run, err
-	}
-	defer release()
-	ref := run.Remote.Ref(run.ID)
-	_, err = h.call(ctx, conn, remote.Call{Op: remote.OpStop, Operation: "stop-" + run.ID, Run: &ref})
-	var refused *remote.Error
-	switch {
-	case errors.As(err, &refused):
-		return run, fmt.Errorf("stop run %s: %w", run.ID, err)
-	case err != nil:
-		return run, fmt.Errorf("%w: stop run %s: %w", launch.ErrRemoteUnavailable, run.ID, err)
-	}
-	return h.await(ctx, run.ID, func(run runs.Run) bool { return !run.Live() })
 }
 
 // await reads a run until ok or the time is up, and returns it as it then is,

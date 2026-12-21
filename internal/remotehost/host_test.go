@@ -90,6 +90,10 @@ func (l testLink) Relay() *remote.Conn { return l.Conn }
 
 type oneMachine struct{}
 
+func (oneMachine) RemoteMachines(context.Context) ([]board.RemoteMachine, error) {
+	return []board.RemoteMachine{{ID: "m1", Destination: "lab"}}, nil
+}
+
 func (oneMachine) RemoteTarget(context.Context, board.TargetID) (board.RemoteTarget, board.RemoteMachine, error) {
 	return board.RemoteTarget{ID: "t1", Machine: "m1", Path: "/work"}, board.RemoteMachine{ID: "m1", Destination: "lab"}, nil
 }
@@ -354,6 +358,9 @@ func TestAnotherMachineIsNotAsked(t *testing.T) {
 			if first.Load() && call.Op == remote.OpOperation {
 				return f.status(remote.RunStarting), nil
 			}
+			if first.Load() && call.Op == remote.OpStop {
+				return nil, remote.Errorf(remote.CodeNotFound, remote.NotApplied, "original session is gone")
+			}
 			if first.Load() && call.Op == remote.OpSubscribe {
 				return struct{}{}, nil
 			}
@@ -394,7 +401,15 @@ func TestAnotherMachineIsNotAsked(t *testing.T) {
 
 		first.Store(true)
 		f.access.leads.Store(firstLab)
-		f.until("the run on its own machine", func(run runs.Run) bool { return run.State == runs.Ready && !run.Disconnected })
+		if state == runs.Ready {
+			f.until("the original stop reconciled", func(run runs.Run) bool {
+				return run.EndReason == runs.Stopped && run.Remote.Stop == nil
+			})
+		} else {
+			f.until("the run on its own machine", func(run runs.Run) bool {
+				return run.State == runs.Ready && !run.Disconnected
+			})
+		}
 	}
 }
 

@@ -48,6 +48,8 @@ type entry struct {
 	target deploy.Target
 	grant  deploy.Grant
 
+	connectedAt time.Time
+
 	rev        uint64
 	state      State
 	problem    *Problem
@@ -187,7 +189,7 @@ func (m *Manager) deliver() {
 
 func (m *Manager) snap(e *entry) Snapshot {
 	s := Snapshot{Key: e.key, Destination: e.target.Destination, State: e.state, Connected: e.link != nil,
-		LastCheck: e.lastCheck, LastSync: e.lastSync, NextRetry: e.nextRetry, LastCleanup: e.lastClean, Revision: e.rev}
+		ConnectedAt: e.connectedAt, LastCheck: e.lastCheck, LastSync: e.lastSync, NextRetry: e.nextRetry, LastCleanup: e.lastClean, Revision: e.rev}
 	if e.problem != nil {
 		p := *e.problem
 		s.Problem = &p
@@ -550,7 +552,7 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 				e.link = nil
 				m.discard(e.key.Installation, old)
 			}
-			e.link = link
+			e.link, e.connectedAt = link, now
 			go m.watch(e, link)
 		}
 		a.link = link
@@ -715,14 +717,18 @@ func (m *Manager) idleDue(e *entry, gen int) {
 // Lease is a use of a machine's link; release it when done. The link stays
 // open at least that long.
 type Lease struct {
-	m    *Manager
-	e    *entry
-	link Link
-	once sync.Once
+	m           *Manager
+	e           *entry
+	link        Link
+	connectedAt time.Time
+	once        sync.Once
 }
 
 // Link is the connection.
 func (l *Lease) Link() Link { return l.link }
+
+// ConnectedAt belongs to the leased link even if the pool has replaced it.
+func (l *Lease) ConnectedAt() time.Time { return l.connectedAt }
 
 // Remote is the machine and account that the link was made to. A link is never
 // kept for another: see Register.
@@ -835,7 +841,7 @@ func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, erro
 	case e.link != nil && !manual:
 		e.leases++
 		m.stopIdle(e)
-		l := &Lease{m: m, e: e, link: e.link}
+		l := &Lease{m: m, e: e, link: e.link, connectedAt: e.connectedAt}
 		m.unlock()
 		return l, nil, false
 	}
@@ -908,7 +914,7 @@ func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, erro
 	}
 	e.leases++
 	m.stopIdle(e)
-	return &Lease{m: m, e: e, link: e.link}, nil, false
+	return &Lease{m: m, e: e, link: e.link, connectedAt: e.connectedAt}, nil, false
 }
 
 // Remove forgets one machine, closing its link.

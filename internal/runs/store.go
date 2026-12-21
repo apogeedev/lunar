@@ -172,7 +172,7 @@ CREATE TABLE IF NOT EXISTS events(
 	PRIMARY KEY(run_id, seq),
 	UNIQUE(run_id, source_key)
 );
-` + interactionSchema + ";\n" + remoteSchema + ";\n" + remoteInputSchema + ";\n" + noteSchema
+` + interactionSchema + ";\n" + remoteSchema + ";\n" + remoteInputSchema + ";\n" + noteSchema + ";\n" + stopSchema
 
 const columns = `id, card_id, cwd, runtime, model, effort, mode, state, end_reason, disconnected,
 	socket, server_pid, server_started, session_id, pane_id, pane_pid, runtime_session, created_at, ended_at,

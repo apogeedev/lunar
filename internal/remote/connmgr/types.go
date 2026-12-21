@@ -56,6 +56,9 @@ type Snapshot struct {
 	// Revision grows with each change of the machine; a consumer that stores
 	// snapshots keeps the highest one.
 	Revision uint64 `json:"revision"`
+	// ConnectedAt is when the current link was established. Probes that
+	// retain the same link leave it alone.
+	ConnectedAt time.Time `json:"-"`
 }
 
 // Demand is what the profile has on a machine that needs a connection.

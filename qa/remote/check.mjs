@@ -208,7 +208,11 @@ async function conversation(dir, name, isFirst) {
   assert.equal((await ok("GET", `/api/runs/${run}/interaction`)).queue.state, "delivered");
   step(`${name}: a follow-up edited while the machine is away is delivered once`);
 
-  const ended = await ok("POST", `/api/runs/${run}/end`);
+  await ok("POST", `/api/runs/${run}/end`);
+  const ended = await until("the graceful stop", async () => {
+    const r = await latest(card);
+    return r.id === run && r.state === "ended" && r;
+  });
   assert.equal(ended.endReason, "stopped");
   assert.deepEqual(await transcript(run), want);
   step(`${name}: ended, with its transcript`);

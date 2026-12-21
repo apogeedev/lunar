@@ -513,9 +513,10 @@ func TestRemoteConversationSurvivesARestart(t *testing.T) {
 	}
 	rec := ask(c.application, "POST", "/api/runs/"+run.ID+"/end", session.Token, "")
 	var ended runs.Run
-	if err := json.Unmarshal(rec.Body.Bytes(), &ended); err != nil || rec.Code != http.StatusOK || ended.EndReason != runs.Stopped {
+	if err := json.Unmarshal(rec.Body.Bytes(), &ended); err != nil || rec.Code != http.StatusOK || ended.ID != run.ID {
 		t.Fatalf("end: %d %s", rec.Code, rec.Body)
 	}
+	c.ended(run.ID, runs.Stopped)
 	if left := l.agents(); len(left) != 0 {
 		t.Fatalf("agents %v after the end", left)
 	}
@@ -769,9 +770,10 @@ func TestRemoteLaunchStaysOnItsMachine(t *testing.T) {
 	if _, sent := l.counts(); sent != 0 || len(l.agents()) != 1 {
 		t.Fatalf("%d launches passed on, agents %v", sent, l.agents())
 	}
-	if ended, err := c.control.End(t.Context(), run.ID); err != nil || ended.EndReason != runs.Stopped {
-		t.Fatalf("ended %+v, %v", ended, err)
+	if _, err := c.control.End(t.Context(), run.ID); err != nil {
+		t.Fatal(err)
 	}
+	c.ended(run.ID, runs.Stopped)
 }
 
 // Two processes on one data root: one follows the runs, and the other takes over
@@ -815,9 +817,10 @@ func TestRemoteRunsWithTwoProcesses(t *testing.T) {
 	if _, sent := l.counts(); sent != 2 || len(l.agents()) != 1 {
 		t.Fatalf("%d launches sent, agents %v", sent, l.agents())
 	}
-	if ended, err := second.control.End(t.Context(), run.ID); err != nil || ended.EndReason != runs.Stopped {
-		t.Fatalf("ended %+v, %v", ended, err)
+	if _, err := second.control.End(t.Context(), run.ID); err != nil {
+		t.Fatal(err)
 	}
+	second.ended(run.ID, runs.Stopped)
 }
 
 // What the machine certainly refuses leaves the card free, with the reason on
@@ -1027,9 +1030,10 @@ func TestRemoteAgentUsesTheBoard(t *testing.T) {
 		t.Fatalf("without trust: %s", out)
 	}
 	c.wantTranscript(run.ID, prompt, 3)
-	if ended, err := c.control.End(t.Context(), run.ID); err != nil || ended.EndReason != runs.Stopped {
-		t.Fatalf("ended %+v, %v", ended, err)
+	if _, err := c.control.End(t.Context(), run.ID); err != nil {
+		t.Fatal(err)
 	}
+	c.ended(run.ID, runs.Stopped)
 }
 
 // Notes that an agent writes while Lunar is away reach its card, those of a run that
@@ -1122,9 +1126,10 @@ func TestRemoteNotesStayOnTheirMachine(t *testing.T) {
 		t.Fatalf("notes %q", got)
 	}
 	c.wait("the run on its machine", func() bool { return !c.run(run.ID).Disconnected })
-	if ended, err := c.control.End(t.Context(), run.ID); err != nil || ended.EndReason != runs.Stopped {
-		t.Fatalf("ended %+v, %v", ended, err)
+	if _, err := c.control.End(t.Context(), run.ID); err != nil {
+		t.Fatal(err)
 	}
+	c.ended(run.ID, runs.Stopped)
 }
 
 // Trust is for launches: a run that goes on is followed and can be ended without.
@@ -1140,9 +1145,10 @@ func TestRemoteRunWithoutTrustGoesOn(t *testing.T) {
 	if m, err := c.ssh.Machines(t.Context()); err != nil || len(m) != 1 || !m[0].Connected {
 		t.Fatalf("machines %+v, %v", m, err)
 	}
-	if ended, err := c.control.End(t.Context(), run.ID); err != nil || ended.EndReason != runs.Stopped {
-		t.Fatalf("ended %+v, %v", ended, err)
+	if _, err := c.control.End(t.Context(), run.ID); err != nil {
+		t.Fatal(err)
 	}
+	c.ended(run.ID, runs.Stopped)
 }
 
 // A card held by a local run is refused without asking the machine.
@@ -1236,5 +1242,60 @@ func TestSummariesKeepToTheGivenRuntimes(t *testing.T) {
 	time.Sleep(1500 * time.Millisecond) // the summaries tick every second, at once first
 	if data, err := os.ReadFile(log); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the Codex on PATH was run: %s", data)
+	}
+}
+
+func TestRemoteOrphanOfferThroughEndAPI(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	c := newClient(l)
+	run := c.launch("orphan", "hello fixture:count=100000 fixture:every=20ms")
+	c.waitLines(run.ID, 5)
+	l.setDown(true)
+	c.wait("disconnected run", func() bool { return c.run(run.ID).Disconnected })
+
+	token := func() string {
+		var session struct{ Token string }
+		if err := json.Unmarshal(ask(c.application, "GET", "/api/session", "", "").Body.Bytes(), &session); err != nil {
+			t.Fatal(err)
+		}
+		return session.Token
+	}
+	end := "/api/runs/" + run.ID + "/end"
+	for range 2 {
+		rec := ask(c.application, "POST", end, token(), "")
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"error":"remote_orphan_offer"`) {
+			t.Fatalf("offer = %d %s", rec.Code, rec.Body)
+		}
+	}
+	for _, decision := range []string{"no", "dismiss", "yes", "yes"} {
+		rec := ask(c.application, "POST", end+"/orphan", token(), `{"decision":"`+decision+`"}`)
+		wantLive := decision != "yes"
+		current := c.run(run.ID)
+		if rec.Code != http.StatusOK || current.Live() != wantLive || current.Remote.Stop == nil {
+			t.Fatalf("decision %s = %d %s", decision, rec.Code, rec.Body)
+		}
+	}
+	if err := c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	c.open()
+	orphan := c.ended(run.ID, runs.Orphaned)
+	if orphan.Remote.Stop == nil || len(c.transcript(run.ID)) < 5 {
+		t.Fatal("restart lost orphan cleanup or history")
+	}
+	l.setDown(false)
+	if _, err := c.ssh.manager.Refresh(t.Context(), c.ssh.key(c.machine)); err != nil {
+		t.Fatal(err)
+	}
+	c.wait("orphan cleanup after reconnect", func() bool {
+		return c.run(run.ID).Remote.Stop == nil && len(l.agents()) == 0
+	})
+	next := c.launch("replacement", "new run")
+	if rec := ask(c.application, "POST", end+"/orphan", token(), `{"decision":"yes"}`); rec.Code != http.StatusOK {
+		t.Fatalf("late decision = %d %s", rec.Code, rec.Body)
+	}
+	if !c.run(next.ID).Live() {
+		t.Fatal("late decision affected the replacement")
 	}
 }

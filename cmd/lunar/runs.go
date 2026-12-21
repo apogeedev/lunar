@@ -107,14 +107,7 @@ func registerRuns(mux *http.ServeMux, app appSession, agents *runs.Manager, cont
 		}
 		events(w, r)
 	}))
-	mux.HandleFunc("POST /api/runs/{run}/end", app.guarded(func(w http.ResponseWriter, r *http.Request) {
-		run, err := control.End(r.Context(), r.PathValue("run"))
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, run)
-	}))
+
 }
 
 // liveRun is a live run as the page reads it.

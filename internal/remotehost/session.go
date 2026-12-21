@@ -46,7 +46,7 @@ type session struct {
 }
 
 // serve starts a session on a connected machine, unless it has one. Tick calls it.
-func (h *Host) serve(machine string) {
+func (h *Host) serve(machine string, dial bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.sessions[machine] != nil {
@@ -64,9 +64,18 @@ func (h *Host) serve(machine string) {
 			defer h.mu.Unlock()
 			delete(h.sessions, machine)
 		}()
-		lease, err := h.cfg.Access.Lease(ctx, board.MachineID(machine))
+		connect := ctx
+		if dial {
+			var cancel context.CancelFunc
+			connect, cancel = context.WithTimeout(ctx, h.cfg.CallTimeout)
+			defer cancel()
+		}
+		lease, err := h.cfg.Access.Lease(connect, board.MachineID(machine))
 		if err != nil {
-			return // the manager knows, and connects again
+			if dial && ctx.Err() == nil {
+				s.deferStops(ctx)
+			}
+			return
 		}
 		defer lease.Release()
 		link, ok := lease.Link().(Link)
@@ -120,7 +129,7 @@ func (s *session) run(ctx context.Context) error {
 // when there is none. Its error means that the connection is of no more use.
 func (s *session) pass(ctx context.Context, client *runsync.Client) (more bool, err error) {
 	// Before the status: a run seen launched here is then one the relay knew.
-	all, err := s.h.live(ctx)
+	all, err := s.h.work(ctx)
 	if err != nil {
 		s.note("", err)
 		return true, nil
@@ -131,11 +140,31 @@ func (s *session) pass(ctx context.Context, client *runsync.Client) (more bool, 
 	// What this relay does not know of the runs of another says nothing, so it is
 	// not even asked. A connection leads to one machine as long as it lasts.
 	var live []runs.Run
+	connectedAt := s.lease.ConnectedAt()
 	for _, run := range all[s.machine] {
-		if leadsTo(s.lease, run.Remote.Identity) {
-			live = append(live, run)
+		matches := leadsTo(s.lease, run.Remote.Identity)
+		if stop := run.Remote.Stop; stop != nil {
+			now := time.Now()
+			if stop.Due(now, connectedAt) {
+				current, claimed, err := s.h.cfg.Runs.ScheduleRemoteStop(ctx, run.ID, now, connectedAt)
+				if err != nil {
+					s.note(run.ID, err)
+				} else {
+					run = current
+					if claimed && matches {
+						run = s.retryStop(ctx, run)
+					}
+				}
+			}
+		}
+		if matches {
+			if run.Live() || run.Remote.Stop != nil {
+				live = append(live, run)
+			}
+			more = more || run.Live() || run.Remote.Stop != nil && run.Remote.Stop.Acknowledged
 			continue
 		}
+		more = more || run.Live()
 		s.note(run.ID, launch.ErrRemoteChanged)
 		if !s.displaced[run.ID] {
 			if _, err := s.h.cfg.Runs.RemoteDisplaced(ctx, run.ID); err != nil {
@@ -146,13 +175,13 @@ func (s *session) pass(ctx context.Context, client *runsync.Client) (more bool, 
 		}
 	}
 	if len(live) == 0 {
-		return true, nil
+		return more, nil
 	}
 	reply, err := s.h.call(ctx, s.conn, remote.Call{Op: remote.OpStatus})
 	var refused *remote.Error
 	if errors.As(err, &refused) {
 		s.note("", err)
-		return true, nil
+		return more, nil
 	}
 	if err != nil {
 		return false, err
@@ -168,6 +197,14 @@ func (s *session) pass(ctx context.Context, client *runsync.Client) (more bool, 
 	synced := true
 	for _, run := range live {
 		st, ok := known[run.ID]
+		if !run.Live() {
+			if ok && st.State == remote.RunEnded && st.Run == run.Remote.Ref(run.ID) && st.Operation == run.Remote.Operation {
+				if _, err := s.h.cfg.Runs.ConfirmRemoteGone(ctx, run.ID); err != nil {
+					s.note(run.ID, err)
+				}
+			}
+			continue
+		}
 		err := s.advance(ctx, client, run, st, ok)
 		if err == nil && ok {
 			err = s.settleDecisions(ctx, run)
@@ -183,7 +220,7 @@ func (s *session) pass(ctx context.Context, client *runsync.Client) (more bool, 
 	if snap, _ := s.h.cfg.Conns.Snapshot(s.h.key(s.machine)); synced && time.Since(snap.LastSync) > 10*time.Second {
 		s.h.cfg.Conns.MarkSynced(s.h.key(s.machine))
 	}
-	return true, nil
+	return more, nil
 }
 
 // note reports a failure about a run once.

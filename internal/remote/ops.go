@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -35,6 +36,18 @@ const (
 	// RunStatus.
 	OpStop = "run.stop"
 )
+
+// BoundStopOperation names a durable stop by its original launch operation.
+// Such stops are acknowledged when journaled and check the launch binding
+// again when recovered by a new relay process.
+func BoundStopOperation(launch string) string { return "end-" + launch }
+
+func StopLaunch(operation string) (string, bool) {
+	if !strings.HasPrefix(operation, "end-launch-") {
+		return "", false
+	}
+	return strings.TrimPrefix(operation, "end-"), true
+}
 
 // Handover, announced by CapabilityHandover, replaces a relay process by one
 // of another version.

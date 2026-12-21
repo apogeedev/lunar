@@ -1,0 +1,179 @@
+package remotehost
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/remote/connmgr"
+	"github.com/apogeedev/lunar/internal/remote/deploy"
+	"github.com/apogeedev/lunar/internal/remote/openssh"
+	"github.com/apogeedev/lunar/internal/runs"
+)
+
+const stopAttempt = 200 * time.Millisecond
+const stopAttempts = 2
+
+// End waits only for acknowledgement. The follower confirms exit and syncs
+// the final events independently of the request.
+func (h *Host) End(ctx context.Context, run runs.Run) (runs.Run, error) {
+	run, created, err := h.cfg.Runs.RequestRemoteStop(ctx, run.ID, time.Now(), stopAttempts*stopAttempt)
+	if err != nil || !run.Live() {
+		return run, err
+	}
+	if !created {
+		// Concurrent End requests join the foreground delivery already under way.
+		if until := time.UnixMilli(run.Remote.Stop.InitialUntil); time.Now().Before(until) {
+			wait, cancel := context.WithDeadline(ctx, until)
+			defer cancel()
+			run, err = h.await(wait, run.ID, func(run runs.Run) bool {
+				return run.Remote.Stop == nil || run.Remote.Stop.InitialUntil == 0
+			})
+			if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+				return run, err
+			}
+		}
+		if run.Live() && run.Remote.Stop != nil && run.Remote.Stop.Offered && !run.Remote.Stop.Acknowledged {
+			return run, &launch.OrphanOffer{RunID: run.ID}
+		}
+		return run, nil
+	}
+	var last error
+	var lastLink time.Time
+	for range stopAttempts {
+		attempt, cancel := context.WithTimeout(ctx, stopAttempt)
+		ack, gone, link, err := h.requestStop(attempt, run)
+		last = err
+		if link.After(lastLink) {
+			lastLink = link
+		}
+		cancel()
+		if gone {
+			return h.cfg.Runs.ConfirmRemoteGone(context.WithoutCancel(ctx), run.ID)
+		}
+		if ack {
+			return h.cfg.Runs.RecordRemoteStop(context.WithoutCancel(ctx), run.ID, true, false, lastLink)
+		}
+		if ctx.Err() != nil || !stopUnreachable(last) {
+			updated, err := h.cfg.Runs.RecordRemoteStop(context.WithoutCancel(ctx), run.ID, false, false, lastLink)
+			if err == nil && !updated.Live() {
+				return updated, nil
+			}
+			return updated, errors.Join(last, err)
+		}
+	}
+	run, err = h.cfg.Runs.RecordRemoteStop(context.WithoutCancel(ctx), run.ID, false, true, lastLink)
+	if err != nil || !run.Live() || run.Remote.Stop.Acknowledged {
+		return run, err
+	}
+	return run, &launch.OrphanOffer{RunID: run.ID, Cause: last}
+}
+
+func stopUnreachable(err error) bool {
+	if errors.Is(err, remote.ErrMalformed) || errors.Is(err, remote.ErrWrongProfile) {
+		return false
+	}
+	return errors.Is(err, launch.ErrRemoteUnavailable) || errors.Is(err, remote.ErrTransport) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, remote.ErrClosed)
+}
+
+func (h *Host) requestStop(ctx context.Context, run runs.Run) (ack, gone bool, connectedAt time.Time, err error) {
+	if err := h.followMachine(ctx, run.Remote.Machine); err != nil {
+		return false, false, time.Time{}, err
+	}
+	conn, lease, err := h.lease(ctx, run.Remote.Machine, run.Remote.Identity)
+	if err != nil {
+		switch {
+		case errors.Is(err, deploy.ErrIdentity):
+			err = launch.ErrRemoteChanged
+		case errors.Is(err, launch.ErrRemoteChanged), errors.Is(err, connmgr.ErrNeedsAction),
+			errors.Is(err, openssh.ErrAuthentication), errors.Is(err, openssh.ErrChangedHostKey),
+			errors.Is(err, openssh.ErrUnknownHostKey), errors.Is(err, openssh.ErrUnsupportedPlatform),
+			errors.Is(err, openssh.ErrSSHMissing), errors.Is(err, openssh.ErrRemote):
+		default:
+			var failure *deploy.Error
+			if !errors.As(err, &failure) {
+				err = fmt.Errorf("%w: %w", launch.ErrRemoteUnavailable, err)
+			}
+		}
+		return false, false, time.Time{}, err
+	}
+	defer lease.Release()
+	ack, gone, err = stopOn(ctx, conn, run)
+	return ack, gone, lease.ConnectedAt(), err
+}
+
+func stopOn(ctx context.Context, conn *remote.Conn, run runs.Run) (ack, gone bool, err error) {
+	r := run.Remote
+	if conn.Peer().Identity != (remote.Identity{Installation: r.Installation, Machine: r.Machine}) {
+		return false, false, launch.ErrRemoteChanged
+	}
+	ref := r.Ref(run.ID)
+	reply, err := conn.Call(ctx, remote.Call{Op: remote.OpStop, Operation: remote.BoundStopOperation(r.Operation), Run: &ref})
+	var refusal *remote.Error
+	switch {
+	case errors.As(err, &refusal) && refusal.Code == remote.CodeNotFound && refusal.Outcome == remote.NotApplied:
+		return true, true, nil
+	case err != nil:
+		return false, false, err
+	case reply.Pending:
+		return true, false, nil
+	}
+	st, err := decode[remote.RunStatus](reply)
+	if err != nil {
+		return false, false, err
+	}
+	if st.Run != ref || st.Operation != r.Operation || st.State != remote.RunEnded {
+		return false, false, fmt.Errorf("stop acknowledgement does not match the launch: %w", runs.ErrConflict)
+	}
+	return true, !run.Live(), nil
+}
+
+func stopDue(list []runs.Run, now, connectedAt time.Time) bool {
+	for _, run := range list {
+		if run.Remote.Stop.Due(now, connectedAt) {
+			return true
+		}
+	}
+	return false
+}
+
+// deferStops records a failed scheduled dial for each due stop on the machine.
+func (s *session) deferStops(ctx context.Context) {
+	work, err := s.h.work(ctx)
+	if err != nil {
+		s.note("", err)
+		return
+	}
+	now := time.Now()
+	for _, run := range work[s.machine] {
+		if run.Remote.Stop != nil {
+			if _, _, err := s.h.cfg.Runs.ScheduleRemoteStop(ctx, run.ID, now, time.Time{}); err != nil {
+				s.note(run.ID, err)
+			}
+		}
+	}
+}
+
+func (s *session) retryStop(ctx context.Context, run runs.Run) runs.Run {
+	attempt, cancel := context.WithTimeout(ctx, stopAttempt)
+	defer cancel()
+	ack, gone, err := stopOn(attempt, s.conn, run)
+	var updated runs.Run
+	switch {
+	case gone:
+		updated, err = s.h.cfg.Runs.ConfirmRemoteGone(ctx, run.ID)
+	case ack:
+		updated, err = s.h.cfg.Runs.RecordRemoteStop(ctx, run.ID, true, false, s.lease.ConnectedAt())
+	}
+	if err != nil {
+		s.note(run.ID, err)
+	}
+	if err == nil && ack {
+		return updated
+	}
+	return run
+}

@@ -565,6 +565,9 @@ func (a *agents) perform(ctx context.Context, call remote.Call, do func(context.
 		default:
 		}
 	}()
+	if _, bound := remote.StopLaunch(call.Operation); call.Op == remote.OpStop && bound {
+		return remote.Reply{Pending: true}, nil
+	}
 	late := time.NewTimer(answerWithin)
 	defer late.Stop()
 	select {
@@ -727,7 +730,19 @@ func (a *agents) launched(ctx context.Context, call remote.Call, cause error) (r
 
 // ended ends the run of a stop, if it has not ended, and no other.
 func (a *agents) ended(ctx context.Context, call remote.Call) (run runs.Run, refused *remote.Error, settled bool, err error) {
-	run, err = a.control.End(ctx, call.Run.Run)
+	if operation, bound := remote.StopLaunch(call.Operation); bound {
+		// ByKey uses the remote run ID as the relay's private card ID.
+		run, err = a.runs.ByKey(ctx, call.Run.Run, operation)
+		if err == nil && run.ID != call.Run.Run {
+			err = runs.ErrNotFound
+		}
+		if err != nil && !errors.Is(err, runs.ErrNotFound) {
+			return run, nil, false, err
+		}
+	}
+	if err == nil {
+		run, err = a.control.End(ctx, call.Run.Run)
+	}
 	if errors.Is(err, runs.ErrNotFound) {
 		return run, failure(remote.CodeNotFound, remote.NotApplied, errors.New("this relay has no such run")), true, nil
 	}

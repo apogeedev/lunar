@@ -64,6 +64,10 @@ const remoteColumn = `(SELECT json_object('installation', installation, 'machine
 		'relay', relay_instance, 'cursor', sync_cursor, 'syncedSeq', synced_seq,
 		'identity', remote_identity,
 		'prompts', (SELECT json(prompts) FROM remote_prompts WHERE remote_prompts.run_id = remote_runs.run_id),
+		'stop', (SELECT json_object('InitialUntil', initial_until, 'LastLinkSince', last_link_since, 'NextAt', next_at, 'Delay', delay,
+			'acknowledged', json(CASE acknowledged WHEN 1 THEN 'true' ELSE 'false' END),
+			'orphanOffered', json(CASE offered WHEN 1 THEN 'true' ELSE 'false' END))
+			FROM remote_stops WHERE remote_stops.run_id = remote_runs.run_id),
 		'trust', (SELECT trust FROM remote_trust WHERE remote_trust.run_id = remote_runs.run_id))
 	FROM remote_runs WHERE remote_runs.run_id = runs.id)`
 
@@ -111,6 +115,7 @@ type Remote struct {
 	// Prompts are what the run waited for the user with when the relay last
 	// reported it. They hold only while the run is live and not Disconnected.
 	Prompts remote.Prompts `json:"-"`
+	Stop    *RemoteStop    `json:"stop,omitempty"`
 }
 
 // Source is the relay at the other end of a connection.
@@ -141,11 +146,22 @@ func scanRemote(raw string) (*Remote, error) {
 		Installation, Machine, Target, Label, Cwd, Operation, Relay, Cursor, Identity, Trust string
 		Generation, SyncedSeq                                                                uint64
 		Prompts                                                                              remote.Prompts
+		Stop                                                                                 *struct {
+			InitialUntil, LastLinkSince, NextAt, Delay int64
+			Acknowledged                               bool
+			Offered                                    bool `json:"orphanOffered"`
+		}
 	}
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
 		return nil, fmt.Errorf("read remote run: %w", err)
 	}
+	var stop *RemoteStop
+	if v.Stop != nil {
+		stop = &RemoteStop{InitialUntil: v.Stop.InitialUntil, LastLinkSince: v.Stop.LastLinkSince, NextAt: v.Stop.NextAt, Delay: v.Stop.Delay,
+			Acknowledged: v.Stop.Acknowledged, Offered: v.Stop.Offered}
+	}
 	return &Remote{
+		Stop: stop,
 		RemoteTarget: RemoteTarget{Installation: v.Installation, Machine: v.Machine, Identity: v.Identity,
 			Target: v.Target, Label: v.Label, Cwd: v.Cwd, Trust: v.Trust},
 		Operation: v.Operation, Generation: v.Generation, Relay: v.Relay, Cursor: v.Cursor, SyncedSeq: v.SyncedSeq,
@@ -305,6 +321,11 @@ func finishTx(ctx context.Context, tx *sql.Tx, runID string, reason EndReason) e
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return err
+	}
+	if reason != Orphaned {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM remote_stops WHERE run_id = ?`, runID); err != nil {
+			return err
+		}
 	}
 	for _, q := range closeQueries {
 		if _, err := tx.ExecContext(ctx, q, runID); err != nil {

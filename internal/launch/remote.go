@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/remote"
@@ -32,6 +33,21 @@ var (
 	// or no longer, allow launches on a machine.
 	ErrRemoteNotAllowed = errors.New("launches on the remote machine are not allowed")
 )
+
+// OrphanOffer means a stop is pending and its target did not acknowledge it.
+type OrphanOffer struct {
+	RunID string `json:"runId"`
+	Cause error  `json:"-"`
+}
+
+func (e *OrphanOffer) Error() string { return "the remote stop is pending without acknowledgement" }
+func (e *OrphanOffer) Unwrap() error { return errors.Join(ErrRemoteUnavailable, e.Cause) }
+
+// ResolveOrphanOffer applies a decision to the original run, even if its card
+// has since been taken by another run.
+func (c *Controller) ResolveOrphanOffer(ctx context.Context, runID string, release bool) (runs.Run, error) {
+	return c.runs.ResolveRemoteStop(ctx, runID, release, time.Now())
+}
 
 // RemoteHost is all a Controller needs of remote execution; package remotehost
 // has it. Local adapters, tmux and the board stay out of it: a remote run is a

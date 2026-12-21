@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/apogeedev/lunar/internal/launch"
+	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
@@ -62,6 +63,40 @@ func registerInteraction(mux *http.ServeMux, app appSession, control *launch.Con
 			return
 		}
 		writeJSON(w, http.StatusOK, run)
+	}))
+	mux.HandleFunc("POST /api/runs/{run}/end", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		run, err := control.End(r.Context(), r.PathValue("run"))
+		var offer *launch.OrphanOffer
+		var refusal *remote.Error
+		switch {
+		case errors.As(err, &offer):
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "remote_orphan_offer", "offer": offer, "run": run})
+		case errors.As(err, &refusal):
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "remote_stop_refused", "code": refusal.Code, "run": run})
+		case err != nil:
+			writeError(w, err)
+		default:
+			writeJSON(w, http.StatusOK, run)
+		}
+	}))
+	mux.HandleFunc("POST /api/runs/{run}/end/orphan", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Decision string `json:"decision"`
+		}
+		if !read(w, r, &in) {
+			return
+		}
+		switch in.Decision {
+		case "yes", "no", "dismiss":
+			run, err := control.ResolveOrphanOffer(r.Context(), r.PathValue("run"), in.Decision == "yes")
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, run)
+		default:
+			writeError(w, runs.ErrInvalid)
+		}
 	}))
 	mux.HandleFunc("GET /api/runs/{run}/interaction", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		view(w, r.Context(), r.PathValue("run"))
