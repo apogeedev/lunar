@@ -19,6 +19,8 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -195,9 +197,11 @@ func attach(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if c.hint != "" {
 			serveArgs = append(serveArgs, "--hint", c.hint)
 		}
-		return relay.SpawnProcess(relay.Process{Path: exe, Args: serveArgs, Env: os.Environ(), Log: logf})(ctx)
+		return relay.SpawnProcess(relay.Process{Path: exe, Args: serveArgs, Env: slices.DeleteFunc(os.Environ(), func(v string) bool {
+			return strings.HasPrefix(v, "SSH_AUTH_SOCK=")
+		}), Log: logf})(ctx)
 	}
-	conn, err := relay.Connect(ctx, l, spawn)
+	conn, err := relay.ConnectAttach(ctx, l, spawn, os.Getenv("SSH_AUTH_SOCK"))
 	if err != nil {
 		return fail(err)
 	}
@@ -235,6 +239,7 @@ func serve(args []string, stderr io.Writer) int {
 		return status
 	}
 	// The supervisor outlives the session that started it.
+	os.Unsetenv("SSH_AUTH_SOCK")
 	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
 	logger := log.New(stderr, "", log.LstdFlags|log.Lmicroseconds)
 	environment := readiness.Environment()

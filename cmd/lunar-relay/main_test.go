@@ -33,8 +33,11 @@ import (
 // whose agents are this binary too.
 func TestMain(m *testing.M) {
 	relayfixture.RunIfAgent()
-	if os.Getenv("LUNAR_RELAY_TEST_AGENTS") == "1" {
+	switch os.Getenv("LUNAR_RELAY_TEST_AGENTS") {
+	case "1":
 		adapters = relayfixture.Adapters
+	case "forwarding":
+		adapters = forwardingTestAdapters
 	}
 	if os.Getenv("LUNAR_RELAY_TEST_MAIN") == "1" {
 		main()
@@ -101,7 +104,7 @@ func attach1(t *testing.T, home string, id remote.Identity, hint string, idle ti
 		args = append(args, "--hint", hint)
 	}
 	cmd := exec.Command(os.Args[0], args...)
-	cmd.Env = append(append(os.Environ(), "LUNAR_RELAY_TEST_MAIN=1", "HOME="+home), env...)
+	cmd.Env = append(append(os.Environ(), "LUNAR_RELAY_TEST_MAIN=1", "HOME="+home, "SSH_AUTH_SOCK="), env...)
 	a := &attached{cmd: cmd, stderr: &bytes.Buffer{}}
 	var err error
 	if a.stdin, err = cmd.StdinPipe(); err != nil {

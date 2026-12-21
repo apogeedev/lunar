@@ -182,10 +182,10 @@ func Uninstall(ctx context.Context, l Layout) error {
 		return fmt.Errorf("%w: %v", ErrUninstallFailed, err)
 	}
 	if sockets != nil {
-		if TmuxLive(l.TmuxSocket) || TmuxLive(l.Socket) || TmuxLive(l.BoardSocket) {
+		if TmuxLive(l.TmuxSocket) || TmuxLive(l.Socket) || TmuxLive(l.BoardSocket) || TmuxLive(l.AttachSocket) || TmuxLive(l.AgentSocket) {
 			return ErrUninstallFailed
 		}
-		for _, name := range []string{"relay.sock", "bdd.sock", "tmux.sock"} {
+		for _, name := range []string{"relay.sock", "bdd.sock", "tmux.sock", "link.sock", agentSocketName} {
 			if err := sockets.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return fmt.Errorf("%w: %v", ErrUninstallFailed, err)
 			}
@@ -324,7 +324,7 @@ func (l Layout) fallbackSockets() (*os.Root, error) {
 	if err == nil {
 		for _, entry := range entries {
 			switch entry.Name() {
-			case "relay.sock", "bdd.sock", "tmux.sock":
+			case "relay.sock", "bdd.sock", "tmux.sock", "link.sock", agentSocketName:
 				var info fs.FileInfo
 				info, err = entry.Info()
 				if err == nil {

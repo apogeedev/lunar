@@ -35,6 +35,38 @@ type Spawner func(ctx context.Context) error
 // supervisor: the lock lets one start, and the others retry until it listens.
 // It refuses a socket whose listener runs as another user.
 func Connect(ctx context.Context, l Layout, spawn Spawner) (*net.UnixConn, error) {
+	return connect(ctx, l, spawn, func() (*net.UnixConn, error) {
+		return dialSupervisor(l.Socket, l.UID)
+	})
+}
+
+// ConnectAttach uses the local attach protocol when supported. The legacy
+// socket stays available so upgrading attach never requires stopping live work.
+func ConnectAttach(ctx context.Context, l Layout, spawn Spawner, endpoint string) (*net.UnixConn, error) {
+	return connect(ctx, l, spawn, func() (*net.UnixConn, error) {
+		c, err := dialSupervisor(l.AttachSocket, l.UID)
+		if errors.Is(err, errNoSupervisor) {
+			return dialSupervisor(l.Socket, l.UID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !validAgentPath(endpoint) {
+			endpoint = ""
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			c.SetWriteDeadline(deadline)
+		}
+		if _, err := c.Write(append([]byte{byte(len(endpoint))}, endpoint...)); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("send local attach environment: %w", err)
+		}
+		c.SetWriteDeadline(time.Time{})
+		return c, nil
+	})
+}
+
+func connect(ctx context.Context, l Layout, spawn Spawner, dial func() (*net.UnixConn, error)) (*net.UnixConn, error) {
 	if err := l.prepareRoot(); err != nil {
 		return nil, err
 	}
@@ -55,7 +87,7 @@ func Connect(ctx context.Context, l Layout, spawn Spawner) (*net.UnixConn, error
 	backoff := 10 * time.Millisecond
 	var last error
 	for {
-		c, err := dialSupervisor(l.Socket, l.UID)
+		c, err := dial()
 		if err == nil {
 			return c, nil
 		}

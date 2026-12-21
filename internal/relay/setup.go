@@ -104,7 +104,7 @@ func (s *Supervisor) setupOptions(ctx context.Context) toolsetup.Options {
 	if s.opts.setupRoot {
 		uid = 0
 	}
-	return toolsetup.Options{Env: env, EnvUnknown: unknown, Home: home, UID: uid, OSRelease: s.opts.osRelease,
+	return toolsetup.Options{Env: s.agentEnv(env), EnvUnknown: unknown, Home: home, UID: uid, OSRelease: s.opts.osRelease,
 		InUse: func() bool { return TmuxLive(s.opts.Layout.TmuxSocket) }}
 }
 

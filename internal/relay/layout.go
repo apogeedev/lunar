@@ -99,6 +99,8 @@ var ErrPathTooLong = errors.New("relay socket path is longer than this system al
 //	    runs/                                 Runs: the run store and its claims
 //	    bdd/<run>/                            Bdd: the bdd command of each run
 //	    relay.sock                            Socket, when short enough
+//	    link.sock                             AttachSocket: attach metadata and relay protocol
+//	    lunar-auth                            AgentSocket: remote tools
 //	    bdd.sock                              BoardSocket: where that command asks
 //	    tmux/                                 TmuxDir: the tmux namespace's state
 //	      tmux.sock                           TmuxSocket, when short enough
@@ -122,11 +124,13 @@ type Layout struct {
 	Fallback bool
 	// SocketBase is the per-user directory holding SocketDir when sockets
 	// fall back to tmp; empty otherwise.
-	SocketBase  string
-	SocketDir   string
-	Socket      string
-	BoardSocket string // shorter than Socket
-	TmuxSocket  string
+	SocketBase   string
+	SocketDir    string
+	Socket       string
+	AttachSocket string
+	AgentSocket  string
+	BoardSocket  string // shorter than Socket
+	TmuxSocket   string
 }
 
 // StateRoot is the directory, under the home directory, that holds every
@@ -175,5 +179,7 @@ func NewLayout(id remote.Identity, home, tmp string, uid int) (Layout, error) {
 		}
 	}
 	l.BoardSocket = filepath.Join(l.SocketDir, "bdd.sock")
+	l.AttachSocket = filepath.Join(l.SocketDir, "link.sock")
+	l.AgentSocket = filepath.Join(l.SocketDir, agentSocketName)
 	return l, nil
 }

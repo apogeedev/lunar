@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -80,14 +81,15 @@ type Supervisor struct {
 	instance string
 	lock     *lockFile
 
-	mu         sync.Mutex
-	ln         *net.UnixListener
-	lnIno      uint64
-	acceptDone chan struct{}        // closed when ln's accept loop has returned
-	pending    int                  // connections accepted and still in their handshake
-	conns      map[*remote.Conn]int // with the value of served when it attached
-	lastActive time.Time
-	served     int // connections ever accepted, to notice one during exit
+	mu              sync.Mutex
+	listeners       [2]supervisorListener
+	closing         bool
+	agentGeneration int
+	agent           *forwardedAgent
+	pending         int                  // connections accepted and still in their handshake
+	conns           map[*remote.Conn]int // with the value of served when it attached
+	lastActive      time.Time
+	served          int // connections ever accepted, to notice one during exit
 	// handingOver is set from a granted handover until the relay exits or
 	// takes it back. The socket is unlinked meanwhile and calls are refused.
 	handingOver bool
@@ -177,6 +179,7 @@ func Start(opts Options) (*Supervisor, error) {
 		if len(opts.Adapters) > 0 {
 			s.agents = newAgents(l, opts.Adapters, s.Journal, opts.Logf)
 			s.agents.environment = opts.Environment
+			s.agents.agentEnv = s.agentEnv
 			if s.board, err = startBoard(s); err != nil {
 				s.agents.start() // for stop
 				return err
@@ -184,8 +187,19 @@ func Start(opts Options) (*Supervisor, error) {
 			s.agents.context = s.board.read
 			s.agents.start()
 		}
-		return s.listen()
+		// Make the attach socket available before the compatibility socket.
+		s.listeners = [2]supervisorListener{
+			{path: l.AttachSocket, localAttach: true},
+			{path: l.Socket},
+		}
+		for i := range s.listeners {
+			if err := s.listen(&s.listeners[i]); err != nil {
+				return err
+			}
+		}
+		return nil
 	}(); err != nil {
+		s.shutdown()
 		s.stopAgents()
 		s.closeJournal()
 		lock.release()
@@ -216,15 +230,23 @@ func newInstance() (string, error) {
 	return "r" + hex.EncodeToString(b[:]), nil
 }
 
+type supervisorListener struct {
+	path        string
+	localAttach bool
+	ln          *net.UnixListener
+	ino         uint64
+	done        chan struct{}
+}
+
 // listen binds the socket afresh and serves it.
-func (s *Supervisor) listen() error {
-	ln, ino, err := bind(s.opts.Layout.Socket, s.opts.Logf)
+func (s *Supervisor) listen(l *supervisorListener) error {
+	ln, ino, err := bind(l.path, s.opts.Logf)
 	if err != nil {
 		return err
 	}
 	done := make(chan struct{})
-	s.ln, s.lnIno, s.acceptDone = ln, ino, done
-	go s.acceptLoop(ln, done)
+	l.ln, l.ino, l.done = ln, ino, done
+	go s.acceptLoop(ln, done, l.localAttach)
 	return nil
 }
 
@@ -272,17 +294,25 @@ func inode(path string) (uint64, error) {
 	return uint64(st.Ino), nil
 }
 
-// unlinkOwn removes the socket path if it is still this supervisor's socket.
+// unlinkSocket removes the path if it is still the socket we bound.
+func unlinkSocket(path string, own uint64) {
+	if ino, err := inode(path); err == nil && ino == own {
+		os.Remove(path)
+	}
+}
+
 func (s *Supervisor) unlinkOwn() {
-	if ino, err := inode(s.opts.Layout.Socket); err == nil && ino == s.lnIno {
-		os.Remove(s.opts.Layout.Socket)
+	for _, l := range s.listeners {
+		if l.ln != nil {
+			unlinkSocket(l.path, l.ino)
+		}
 	}
 }
 
 // acceptLoop accepts on ln until it is closed, then closes done. Each
 // connection is booked as pending before anything else, so that once done is
 // closed every connection ln accepted is counted.
-func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}) {
+func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}, localAttach bool) {
 	defer close(done)
 	for {
 		c, err := ln.AcceptUnix()
@@ -307,13 +337,35 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}) {
 			continue
 		}
 		s.served++
+		generation := s.served
 		s.mu.Unlock()
-		go s.handle(c)
+		go s.handle(c, generation, localAttach)
 	}
 }
 
-func (s *Supervisor) handle(c *net.UnixConn) {
+func (s *Supervisor) handle(c *net.UnixConn, generation int, localAttach bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
+	defer cancel()
+	var endpoint string
+	if localAttach {
+		deadline, _ := ctx.Deadline()
+		c.SetReadDeadline(deadline)
+		var size [1]byte
+		var path [255]byte
+		_, err := io.ReadFull(c, size[:])
+		if err == nil {
+			_, err = io.ReadFull(c, path[:size[0]])
+		}
+		if err != nil {
+			c.Close()
+			s.mu.Lock()
+			s.pending--
+			s.mu.Unlock()
+			return
+		}
+		c.SetReadDeadline(time.Time{})
+		endpoint = string(path[:size[0]])
+	}
 	sess := &session{s: s, ready: make(chan struct{}), staging: make(chan struct{}, 1), subscribed: map[remote.RunRef]bool{}}
 	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover, remote.CapabilityReadiness, remote.CapabilitySetup}
 	capabilities = append(capabilities, remote.CapabilitySignIn)
@@ -342,8 +394,20 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 		s.opts.Logf("handshake refused: %v", err)
 		return
 	}
+	if s.closing {
+		s.mu.Unlock()
+		conn.Close()
+		return
+	}
 	s.lastActive = time.Now()
 	s.conns[conn] = s.served
+	if localAttach && generation > s.agentGeneration {
+		s.agentGeneration = generation
+		s.clearAgent()
+		if conn.Err() == nil {
+			s.agent = s.forwardAgent(conn, endpoint)
+		}
+	}
 	s.mu.Unlock()
 	s.opts.Logf("controller attached (%d attached)", s.attached())
 	if s.board != nil {
@@ -359,12 +423,15 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 		}
 	}()
 	<-conn.Done()
-	s.signIns.drop(sess)
 	s.mu.Lock()
+	if generation == s.agentGeneration {
+		s.clearAgent()
+	}
 	delete(s.conns, conn)
 	s.lastActive = time.Now()
 	left := s.handingOver
 	s.mu.Unlock()
+	s.signIns.drop(sess)
 	if left {
 		s.wakeHandover()
 	}
@@ -381,6 +448,11 @@ func (s *Supervisor) attached() int {
 // by name; nothing a call carries is run.
 func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	s := c.s
+	select {
+	case <-c.ready:
+	case <-ctx.Done():
+		return remote.Reply{}, ctx.Err()
+	}
 	switch call.Op {
 	case remote.OpLaunch, remote.OpStop, remote.OpInput, remote.OpInputVoid, remote.OpTrust, remote.OpRespond, remote.OpInterrupt:
 		if s.agents != nil {
@@ -617,13 +689,16 @@ func (s *Supervisor) keepSocket() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ino, err := inode(s.opts.Layout.Socket); err == nil && ino == s.lnIno {
-		return
-	}
-	s.opts.Logf("socket %s was removed or replaced; listening again", s.opts.Layout.Socket)
-	s.ln.Close()
-	if err := s.listen(); err != nil {
-		s.opts.Logf("listen again: %v", err)
+	for i := range s.listeners {
+		l := &s.listeners[i]
+		if ino, err := inode(l.path); err == nil && ino == l.ino {
+			continue
+		}
+		s.opts.Logf("socket %s was removed or replaced; listening again", l.path)
+		l.ln.Close()
+		if err := s.listen(l); err != nil {
+			s.opts.Logf("listen again: %v", err)
+		}
 	}
 }
 
@@ -647,27 +722,37 @@ func (s *Supervisor) exitIfStillIdle() bool {
 	s.mu.Lock()
 	before := s.served
 	s.unlinkOwn()
-	ln, done := s.ln, s.acceptDone
+	listeners := s.listeners
 	s.mu.Unlock()
 	time.Sleep(exitGrace)
-	ln.Close()
-	<-done
+	for _, l := range listeners {
+		l.ln.Close()
+		<-l.done
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.served == before && s.pending == 0 && len(s.conns) == 0 {
 		return true
 	}
 	s.opts.Logf("a controller attached while exiting; staying")
-	if err := s.listen(); err != nil {
-		s.opts.Logf("listen again: %v", err)
+	for i := range s.listeners {
+		if err := s.listen(&s.listeners[i]); err != nil {
+			s.opts.Logf("listen again: %v", err)
+		}
 	}
 	return false
 }
 
 func (s *Supervisor) shutdown() {
 	s.mu.Lock()
-	s.ln.Close()
+	s.closing = true
+	for _, l := range s.listeners {
+		if l.ln != nil {
+			l.ln.Close()
+		}
+	}
 	s.unlinkOwn()
+	s.clearAgent()
 	conns := make([]*remote.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		conns = append(conns, c)

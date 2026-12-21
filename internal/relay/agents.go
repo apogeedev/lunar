@@ -51,6 +51,7 @@ type agents struct {
 	logf     func(format string, args ...any)
 	// environment is Options.Environment.
 	environment func()
+	agentEnv    func([]string) []string
 	// context reads what a run may see of the board without a controller, or
 	// returns nil.
 	context func(context.Context, remote.RunRef) []byte
@@ -209,6 +210,9 @@ func (a *agents) giveBdd(run runs.Run, env []string) ([]string, error) {
 			// The board is read again while the run lives.
 			a.logf("keep the card of run %s: %v", run.ID, err)
 		}
+	}
+	if a.agentEnv != nil {
+		env = a.agentEnv(env)
 	}
 	return a.layout.giveBdd(run, env)
 }

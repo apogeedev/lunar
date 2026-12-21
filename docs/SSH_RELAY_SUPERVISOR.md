@@ -228,6 +228,30 @@ supervisor is reached is a message on stderr and one of these exit statuses:
 Once the handshake runs, failures are the protocol's own (for example
 `wrong_profile` from a supervisor of another identity).
 
+### SSH agent forwarding
+
+Lunar uses the system OpenSSH client and its forwarding settings. When the
+remote OpenSSH session gives attach an `SSH_AUTH_SOCK`, attach passes the
+path in a local prelude on the private `link.sock`. The prelude is a one-byte
+length followed by the path, with zero length when no agent is available.
+The supervisor checks the local peer UID and validates the controller's
+handshake before enabling the endpoint. The prelude stays on the remote host.
+The relay stores no agent credentials and uses only Unix sockets for this path.
+
+New tools started with forwarding enabled get the relay's private
+`lunar-auth` path. That path stays the same across reconnects for the same
+installation and machine. The latest validated attach through `link.sock`
+supplies the endpoint. Disconnecting, replacing the attachment or shutting down
+the supervisor closes its agent streams. A reconnect without agent forwarding
+leaves the socket unavailable and starts new tools with `SSH_AUTH_SOCK` unset.
+
+A process keeps the environment it started with. Processes started with the
+relay's stable path can open it again once forwarding resumes. A process
+started without the variable or with a pre-upgrade OpenSSH path needs a new
+launch to pick up the stable path. A new attach can still connect through
+`relay.sock` to an older supervisor while it finishes live work. Forwarding
+through the stable path becomes available once the upgraded supervisor starts.
+
 ## Layout
 
 Everything a relay keeps is under the connecting user's home directory, named
@@ -246,7 +270,9 @@ display text only. It appears in the process listing as
     journal.db                         0600  events, command outcomes, and the offline copies and notes (SQLite); journal.db-journal while writing
     runs/                              0700  the run store (db.sqlite) and the claims of its processes
     bdd/<run>/                         0700  a run's bdd command, and its token in session.json (0600)
-    relay.sock                         0600  the supervisor's socket
+    relay.sock                         0600  the compatibility socket for the relay protocol
+    link.sock                          0600  the local attach prelude and relay protocol
+    lunar-auth                         0600  the forwarded agent while available
     bdd.sock                           0600  where the bdd commands ask
     tmux/                              0700  the relay's tmux namespace
       tmux.sock                              the private tmux server's socket (tmux -S)

@@ -166,10 +166,12 @@ func TestUninstallRemovesOnlyPrivateFallbackSockets(t *testing.T) {
 		t.Fatalf("substituted fallback socket = %v", err)
 	}
 	must(t, os.Remove(l.TmuxSocket))
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: l.TmuxSocket, Net: "unix"})
-	must(t, err)
-	listener.SetUnlinkOnClose(false)
-	must(t, listener.Close())
+	for _, path := range []string{l.TmuxSocket, l.AttachSocket, l.AgentSocket} {
+		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+		must(t, err)
+		listener.SetUnlinkOnClose(false)
+		must(t, listener.Close())
+	}
 	must(t, Uninstall(t.Context(), l))
 	if _, err := os.Stat(l.SocketDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("fallback socket directory survived: %v", err)

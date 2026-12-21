@@ -122,6 +122,12 @@ async function conversation(base, lab, lunars) {
   assert.equal(sockets.length, 2, "one tmux namespace for each profile");
   const panes = await Promise.all(sockets.map(async (s) => (await lab.look(`tmux -S '${s}' list-panes -a -F '#{pane_pid} #{pane_current_path}'`)).trim().split("\n")));
   assert.deepEqual(panes.map((p) => p.length).sort(), [1, 2], "profile one's two agents share one, profile two's is alone");
+  for (const pane of panes.flat()) {
+    const pid = /^([0-9]+) /.exec(pane)?.[1];
+    assert.ok(pid, "tmux reported a pane PID");
+    await lab.look(`grep -zq '^SSH_AUTH_SOCK=' /proc/${pid}/environ; test "$?" -eq 1`);
+  }
+  step("the lab's disabled alias leaves SSH_AUTH_SOCK unset in all three panes");
   const supervisors = (await lab.look("ps -eo args= -ww")).split("\n").filter((l) => /lunar-relay: \S+ serve /.test(l));
   assert.equal(new Set(supervisors.map((l) => /--installation (\S+)/.exec(l)[1])).size, 2);
   assert.equal(supervisors.length, 2, "one supervisor for each profile");

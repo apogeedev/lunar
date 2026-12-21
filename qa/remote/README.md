@@ -37,6 +37,8 @@ directory gets a conversation, all three at once. Checked are:
   launch, and no other agent ever left a record on the host.
 - **Isolation.** A supervisor, a tmux namespace, runs and a board per profile. Ending
   a run leaves the others alone.
+- **Agent forwarding disabled.** The lab alias leaves `SSH_AUTH_SOCK` unset in
+  all three tmux panes.
 - **No TCP listener.** Those of the host (`ss -ltn`) are the same before, during and
   after the runs. The connections use no `ssh` port forwarding.
 - **The cut.** Mid-turn, the host drops packets to sshd and Lunar's `ssh` processes

@@ -180,7 +180,7 @@ func (c *session) begin(f *signIn, args remote.SignInArgs) (onboarding.Status, e
 		// The CLI might store the account where agents do not look.
 		return onboarding.Status{}, remote.Errorf(remote.CodeFailed, remote.NotApplied, "the environment of agents cannot be read")
 	}
-	opts := signin.Headless(env)
+	opts := signin.Headless(s.agentEnv(env))
 	opts.Grace = time.Hour // it is dropped with its connection
 	ctrl := onboarding.New(opts)
 	flow, err := ctrl.Start(f.ctx, args.Runtime, args.Action)

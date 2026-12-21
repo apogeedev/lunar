@@ -57,7 +57,7 @@ func (c *session) readiness(ctx context.Context, call remote.Call) (remote.Reply
 			unknown = true
 		}
 	}
-	found := readiness.Check(ctx, readiness.Options{Env: env, EnvUnknown: unknown, Only: args.Only,
+	found := readiness.Check(ctx, readiness.Options{Env: s.agentEnv(env), EnvUnknown: unknown, Only: args.Only,
 		Served: func(id string) bool { return s.opts.Adapters[id] != nil }})
 	readiness.Fit(&found, c.conn.Limits().MaxFrame)
 	return marshalReply(found)
