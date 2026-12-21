@@ -1061,3 +1061,85 @@ func TestWakeChecksAnApparentlyOpenLink(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 }
+
+func TestOldLinkDroppingDuringABlockedCheckLeavesNoRetry(t *testing.T) {
+	for name, err := range map[string]error{"trust": errHostKey, "unsupported": errPlatform,
+		"authentication": &openssh.Error{Destination: "a", Kind: openssh.ErrAuthentication}} {
+		t.Run(name, func(t *testing.T) {
+			l := newLab(t, nil)
+			k := l.add("i1", "m")
+			l.set(k, live)
+			l.m.Start()
+			eventually(t, "reachable", func() bool { return l.state(k) == Reachable })
+			gate := make(chan struct{})
+			l.mu.Lock()
+			l.results[k] = func(context.Context) (Link, error) { <-gate; return nil, err }
+			old := l.links[0]
+			l.mu.Unlock()
+			go l.m.Refresh(context.Background(), k)
+			eventually(t, "checking", func() bool { return l.state(k) == Probing })
+			old.lose() // the watch arms a live retry meanwhile
+			settle()
+			close(gate)
+			eventually(t, "blocked", func() bool { s, _ := l.m.Snapshot(k); return s.State == ActionNeeded || s.State == Unsupported })
+			if s, _ := l.m.Snapshot(k); !s.NextRetry.IsZero() {
+				t.Fatalf("a retry is still pending: %+v", s)
+			}
+			l.clock.Advance(5 * time.Minute)
+			settle()
+			if n := l.count(k); n != 2 {
+				t.Fatalf("%d attempts", n)
+			}
+		})
+	}
+}
+
+func TestLateSuccessAfterCancelKeepsTheLiveRetry(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	l.fail(k, errUnreach)
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "disconnected", func() bool { return l.state(k) == Disconnected })
+	l.set(k, Demand{}) // live work pauses
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(context.Context) (Link, error) { <-gate; return newLink(), nil } // ignores the cancel
+	l.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	go l.m.Refresh(ctx, k)
+	eventually(t, "refresh under way", func() bool { return l.state(k) == Probing })
+	cancel()
+	settle()
+	l.set(k, live) // the work returns while the cancellation settles
+	l.m.Reconcile()
+	l.heal(k)
+	close(gate)
+	eventually(t, "settled", func() bool { return l.state(k) == Disconnected })
+	if s, _ := l.m.Snapshot(k); s.NextRetry.IsZero() || s.Connected {
+		t.Fatalf("the retry was lost: %+v", s)
+	}
+	l.clock.Advance(time.Minute)
+	eventually(t, "retried", func() bool { return l.state(k) == Reachable })
+}
+
+func TestSeededRevisionDoesNotOutrankNewChecks(t *testing.T) {
+	var mu sync.Mutex
+	var last Snapshot
+	l := newLab(t, func(c *Config) {
+		c.Notify = func(s Snapshot) { mu.Lock(); last = s; mu.Unlock() }
+	})
+	k := l.add("i1", "m")
+	l.m.Seed(Snapshot{Key: k, State: Disconnected, Revision: 100, LastCheck: l.clock.Now()})
+	if s, _ := l.m.Snapshot(k); s.Revision <= 100 {
+		t.Fatalf("seeded revision not outranked: %d", s.Revision)
+	}
+	if _, err := l.m.Refresh(context.Background(), k); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "delivered", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return last.State == Reachable && last.Revision > 100
+	})
+}

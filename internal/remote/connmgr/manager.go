@@ -176,6 +176,7 @@ func (m *Manager) Seed(s Snapshot) {
 		}
 	}
 	e.lastCheck, e.lastSync, e.lastClean = s.LastCheck, s.LastSync, s.LastCleanup
+	m.rev = max(m.rev, s.Revision) // new snapshots must outrank the restored one
 	if s.Problem != nil {
 		p := *s.Problem
 		e.problem = &p
@@ -370,24 +371,22 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	cancelled := ctx.Err() != nil
 	a.cancel()
 	switch {
-	case m.entries[e.key] != e || m.closed || (cancelled && err == nil):
+	case m.entries[e.key] != e || m.closed:
 		// Stopped or removed while connecting: leave nothing behind.
 		if link != nil {
 			link.Close()
-		}
-		if m.entries[e.key] == e {
-			e.state = e.prevState
-			m.changed(e)
 		}
 		a.err = errors.Join(ErrClosed, err)
 		if cancelled {
 			a.err = context.Canceled
 		}
 	case cancelled || err != nil && errors.Is(err, context.Canceled):
-		e.state = e.prevState
-		if wants && e.link == nil && e.retryable {
-			m.armRetry(e) // starting this attempt dropped the retry the live work relies on
+		// A link that arrived after the cancel is discarded like one that never came.
+		if link != nil {
+			link.Close()
 		}
+		e.state = e.prevState
+		m.restoreRetry(e, wants) // starting this attempt dropped the retry the live work relies on
 		m.changed(e)
 		a.err = context.Canceled
 	case err != nil:
@@ -404,6 +403,9 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 		a.err = err
 		if retry && wants {
 			m.armRetry(e)
+		} else {
+			// A retry armed meanwhile, such as by a link dropping during this check, no longer applies.
+			m.stopRetry(e)
 		}
 		m.changed(e)
 	default:
@@ -429,6 +431,13 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 		m.changed(e)
 	}
 	close(a.done)
+}
+
+// restoreRetry re-arms the live retry a cancelled attempt displaced. m.mu is held.
+func (m *Manager) restoreRetry(e *entry, wants bool) {
+	if wants && e.link == nil && e.retry == nil && (e.state == NeverChecked || e.retryable) {
+		m.armRetry(e)
+	}
 }
 
 func closedLink(l Link) bool {
@@ -486,7 +495,7 @@ func (m *Manager) retryDue(e *entry, gen int) {
 		return
 	}
 	e.retry, e.nextRetry = nil, time.Time{}
-	if wants && e.link == nil && e.attempt == nil {
+	if wants && e.link == nil && e.attempt == nil && (e.state == NeverChecked || e.retryable) {
 		m.begin(e, true)
 	} else {
 		m.changed(e)
