@@ -13,6 +13,8 @@ import { host, binding, holdBusy } from "./platform.js";
 // to a board that is no longer shown, and so does the page: it is never
 // repeated, and nothing else is sent after it.
 let retired = null; // the stale_profile error of this page, once seen
+const pageLifetime = new AbortController();
+export const pageSignal = pageLifetime.signal;
 const bindingErrors = ["stale_profile", "binding_required", "binding_invalid"];
 
 async function request(path, options = {}) {
@@ -28,7 +30,7 @@ async function request(path, options = {}) {
   error.run = body.run; // set when the server made or found one
   error.reason = body.reason; // what is wrong with an SSH destination or directory
   error.problem = body.problem; // why a change on an SSH machine has no plan
-  if (binding && bindingErrors.includes(error.code)) retired = error;
+  if (error.code === "stale_profile" || binding && bindingErrors.includes(error.code)) retirePage(error);
   throw error;
 }
 
@@ -768,9 +770,11 @@ const sshPost = (path, body = {}, options) => sshRequest(path, { ...options, met
 const machinePath = (id) => `/machines/${encodeURIComponent(id)}`;
 const setupPath = (id) => `/setups/${encodeURIComponent(id)}`;
 const changePath = (id) => `/changes/${encodeURIComponent(id)}`;
+const signInPath = (id) => `/signins/${encodeURIComponent(id)}`;
+const signInMethodsPath = (id, runtime) => `${machinePath(id)}/runtimes/${encodeURIComponent(runtime)}/signin`;
 
 // Machines and directories reached over SSH: the routes of docs/SSH_SETUP_API.md
-// except those for signing in, for createRemoteTargets() of remote-targets.js.
+// for remote-targets.js and remote-runtimes.js.
 // Reads and checks take { signal }. Nothing here is repeated, except after a
 // refused session, which had no effect.
 export const liveRemote = {
@@ -795,6 +799,14 @@ export const liveRemote = {
   change: (id, options) => sshRequest(changePath(id), options),
   confirmChange: (id, { token }) => sshPost(`${changePath(id)}/confirm`, { token }),
   cancelChange: (id) => sshPost(`${changePath(id)}/cancel`),
+
+  signInMethods: (id, runtime, options) => sshRequest(signInMethodsPath(id, runtime), options),
+  startSignIn: (id, runtime, action) => sshPost(signInMethodsPath(id, runtime), { action }),
+  signIn: (id, options) => sshRequest(signInPath(id), options),
+  confirmSignIn: (id, nonce) => sshPost(`${signInPath(id)}/confirm`, { nonce }),
+  answerSignIn: (id, nonce, question, value) => sshPost(`${signInPath(id)}/input`, { nonce, question, value }),
+  openSignIn: (id, nonce) => sshPost(`${signInPath(id)}/open`, { nonce }),
+  cancelSignIn: (id, nonce) => sshPost(`${signInPath(id)}/cancel`, { nonce }),
 };
 
 // The Mac app's profiles, for the controller in profiles.js. A browser serves one
@@ -830,6 +842,7 @@ export const deleteProfileCommand = (body) => profileCommand("delete", body);
 
 // Ends every later request of this page, once it has been replaced by another
 // that shows another board.
-export function retirePage() {
-  retired ??= Object.assign(new Error("switched"), { status: 409, code: "stale_profile" });
+export function retirePage(error = Object.assign(new Error("switched"), { status: 409, code: "stale_profile" })) {
+  retired ??= error;
+  pageLifetime.abort();
 }

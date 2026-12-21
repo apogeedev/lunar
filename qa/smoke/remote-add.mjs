@@ -13,6 +13,10 @@ try {
   browser = await chromium.launch({ executablePath: findChrome() });
   const page = await browser.newPage();
   const errors = [];
+  await page.addInitScript(() => {
+    window.openedProviders = [];
+    window.open = (url) => { window.openedProviders.push(url); return null; };
+  });
   page.on("pageerror", (error) => errors.push(String(error)));
   page.setDefaultTimeout(5000);
   const canonical = { user: "dev", host: "lab.example.invalid", port: 2222 };
@@ -24,13 +28,68 @@ try {
   let delayed;
   let delay = false;
   const target = { id: "t1", machine: "m1", path: "/home/dev/code/app", original: "~/code/app" };
+  let registered = false, toolConfirmed = 0, toolPlans = 0, checks = 0, checkAfterFailure = false;
+  let change, signIn, signInCancels = 0, signInConfirms = 0;
+  let stale = false;
+  const signedIn = new Set();
+  const identity = { machine: "m1", destination: "lab", canonical };
+  const readiness = () => ({ ...identity, current: true, found: {
+    tools: [{ id: "tmux", state: "missing" }],
+    runtimes: ["claude", "codex", "opencode"].map((id) => ({
+      id, state: signedIn.has(id) ? "ready" : "signed_out", version: "2.9.0",
+    })),
+  } });
+  const provider = {
+    claude: { kind: "input", question: "claude-code", masked: true, label: "Authorization code", url: "https://claude.ai/oauth/authorize" },
+    codex: { kind: "browser", code: "TEST-12345", url: "https://auth.openai.com/codex/device" },
+    opencode: { kind: "choice", question: "provider", choices: [{ label: "Fixture provider", action: "fixture" }] },
+  };
   await page.route("**/api/ssh/**", (route) => {
     const path = new URL(route.request().url()).pathname;
     const send = (json, status = 200) => route.fulfill({ json, status });
+    const body = () => route.request().postDataJSON();
+    const method = path.match(/^\/api\/ssh\/machines\/m1\/runtimes\/(claude|codex|opencode)\/signin$/);
+    if (method) {
+      const runtime = method[1];
+      const action = `${runtime}.fixture`;
+      const disclosure = "Your code or key will be sent to dev@lab.example.invalid.";
+      if (route.request().method() === "GET") return send({ ...identity, runtime, disclosure,
+        methods: [{ action, label: "Use fixture sign-in" }, { action: "terminal", label: "Use a terminal" }] });
+      assert.ok([action, "terminal"].includes(body().action));
+      signIn = { ...identity, id: `s-${runtime}`, runtime, disclosure, state: "confirm" };
+      if (body().action === "terminal") Object.assign(signIn, { state: "manual",
+        terminal: { connect: "ssh -L 1455:localhost:1455 lab", run: "codex login" } });
+      return send({ ...signIn, nonce: "sign-in-fixture" }, 201);
+    }
+    if (path.startsWith("/api/ssh/signins/")) {
+      const [, , , , id, suffix] = path.split("/");
+      assert.equal(id, signIn.id);
+      if (suffix === "confirm") {
+        assert.deepEqual(body(), { nonce: "sign-in-fixture" });
+        signInConfirms++;
+        if (stale) return send({ error: "stale_profile" }, 409);
+        signIn = { ...signIn, state: "running", event: provider[signIn.runtime] };
+      } else if (suffix === "input") {
+        assert.deepEqual(body(), { nonce: "sign-in-fixture", question: signIn.event.question,
+          value: signIn.runtime === "claude" ? "fixture-authorization-code" : "fixture" });
+        if (signIn.runtime === "claude") {
+          signedIn.add(signIn.runtime);
+          signIn = { ...signIn, state: "done", event: { kind: "success" } };
+        } else signIn = { ...signIn, state: "failed", event: { kind: "failure", reason: "timeout", detail: "Sign-in timed out." } };
+        return send(undefined, 204);
+      } else if (suffix === "cancel") {
+        signInCancels++;
+        assert.deepEqual(body(), { nonce: "sign-in-fixture" });
+        signIn = { ...signIn, state: "cancelled", event: null };
+      }
+      return send(signIn);
+    }
     switch (path) {
       case "/api/ssh/aliases": return send({ aliases: ["lab", "lab-two"] });
       case "/api/ssh/machines":
-        return send({ machines: ready ? [{ id: "m1", destination: "lab", state: "reachable", connected: true }] : [] });
+        return send({ machines: ready ? [{ id: "m1", destination: "lab", canonical, state: "reachable", connected: true,
+          targets: registered ? [target, { id: "t2", machine: "m1", path: "/home/dev/code/second" }] : [] },
+          { id: "m2", destination: "other", state: "reachable", connected: true }] : [] });
       case "/api/ssh/machines/m1/directories/suggest":
         suggests++;
         if (delay) {
@@ -59,10 +118,32 @@ try {
       case "/api/ssh/setups/s1/confirm":
         confirms++;
         assert.deepEqual(route.request().postDataJSON(), { token: "fixture", relay: true, board: true });
+        registered = true;
         return send({ ...setup, state: "done", target });
+      case "/api/ssh/machines/m1/runtimes":
+        return send(readiness());
       case "/api/ssh/machines/m1/runtimes/check":
-        return send({ current: true, found: { tools: [{ id: "tmux", state: "ready" }],
-          runtimes: [{ id: "codex", state: "missing" }, { id: "claude", state: "signed_out" }] } });
+        checks++;
+        if (toolConfirmed) checkAfterFailure = true;
+        return send(readiness());
+      case "/api/ssh/machines/m1/changes":
+        assert.deepEqual(body(), { tool: "tmux" });
+        toolPlans++;
+        change = { ...identity, id: "change-1", state: "confirm", confirm: { token: "change-fixture" }, plan: {
+          tool: "tmux", action: "install", package: "tmux", method: "apt", scope: "system",
+          system: { name: "Ubuntu 24.04", host: "lab", user: "dev" },
+          packages: [{ name: "tmux", version: "3.4-1", arch: "arm64" }], commands: ["apt-get install tmux=3.4-1"],
+        } };
+        if (toolPlans === 2) Object.assign(change, { state: "manual", confirm: null,
+          guidance: "This needs administrator rights on the machine." });
+        return send(change, 201);
+      case "/api/ssh/changes/change-1/confirm":
+        assert.deepEqual(body(), { token: "change-fixture" });
+        toolConfirmed++;
+        return send({ ...change, state: "running", confirm: null });
+      case "/api/ssh/changes/change-1":
+        return send({ ...change, state: "failed", confirm: null, problem: problem("change_failed", "fix_machine"),
+          guidance: "Check write permissions on the machine." });
       default: throw new Error(`Unexpected fixture route ${path}`);
     }
   });
@@ -194,13 +275,90 @@ try {
   await text("Registered /home/dev/code/app.");
   await text("Not installed");
   await text("Signed out");
-  await text("You can finish runtime setup later.");
+  const actionDialog = page.locator("dialog.remote-setup[open]");
+  const actionText = (value) => actionDialog.getByText(value, { exact: false }).first().waitFor();
+  const actionButton = (name) => actionDialog.getByRole("button", { name, exact: true });
+  const install = dialog.getByRole("button", { name: "Install tmux" });
+  await install.press("Enter");
+  await actionText("dev@lab.example.invalid:2222");
+  await actionText("tmux (arm64) · 3.4-1");
+  await actionText("System-wide");
+  assert.equal(toolConfirmed, 0);
+  await actionButton("Confirm installation").evaluate((node) => { node.click(); node.click(); });
+  await actionText("Check write permissions on the machine.");
+  assert.equal(toolConfirmed, 1);
+  await actionButton("Check readiness again").press("Enter");
+  await install.waitFor();
+  assert.equal(checkAfterFailure, true);
+  await install.press("Enter");
+  await actionText("This needs administrator rights");
+  await actionText("apt-get install tmux=3.4-1");
+  await actionButton("Close").press("Enter");
+  assert.equal(await focused(install), true);
+
+  async function prepareSignIn(panel, name, method = "Use fixture sign-in") {
+    await panel.getByRole("button", { name: `Sign in ${name}`, exact: true }).click();
+    await actionButton(method).click();
+    await actionText("Your code or key will be sent to dev@lab.example.invalid.");
+  }
+
+  await prepareSignIn(dialog, "Claude Code");
+  await actionButton("Confirm sign-in").press("Enter");
+  const code = actionDialog.getByLabel("Authorization code");
+  await code.waitFor();
+  assert.equal(await code.getAttribute("type"), "password");
+  await code.fill("fixture-authorization-code");
+  await code.press("Enter");
+  await actionText("Signed in on the machine.");
+  await actionButton("Close").click();
+  assert.equal(await dialog.getByRole("button", { name: "Sign in Claude Code" }).count(), 0);
+
   assert.deepEqual([starts, confirms], [8, 1]);
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
   assert.equal(await prompt.inputValue(), "Keep this launch draft");
   assert.equal(await focused(launcher.locator("#launch-folder")), true);
   assert.equal(await launcher.getByRole("button", { name: "Start conversation" }).isDisabled(), true);
+  await launcher.press("Escape");
+  await launcher.waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await settings.getByRole("link", { name: "Folders" }).click();
+  const hostRow = settings.locator('.remote-folder-row[data-id="m1"]');
+  await hostRow.getByRole("button", { name: /lab →/ }).press("Enter");
+  await hostRow.getByText("/home/dev/code/second").waitFor();
+  await hostRow.getByRole("button", { name: "Update Claude Code" }).waitFor();
+  assert.equal(await hostRow.getByRole("button", { name: "Sign in Claude Code" }).count(), 0);
+  assert.equal(await settings.locator('.remote-folder-row[data-id="m2"] .remote-readiness').count(), 0);
+
+  await prepareSignIn(hostRow, "Codex", "Use a terminal");
+  await actionText("ssh -L 1455:localhost:1455 lab");
+  await actionText("codex login");
+  await actionButton("Close").click();
+  await prepareSignIn(hostRow, "Codex");
+  await actionButton("Confirm sign-in").click();
+  await actionText("TEST-12345");
+  assert.equal(await actionDialog.getByRole("link", { name: "Open provider page" }).getAttribute("href"),
+    "https://auth.openai.com/codex/device");
+  await actionButton("Cancel").press("Escape");
+  await actionDialog.waitFor({ state: "hidden" });
+  await hostRow.getByRole("button", { name: "Sign in Codex" }).waitFor();
+  assert.equal(signInCancels, 1);
+  assert.equal(await page.getByText("TEST-12345").count(), 0);
+
+  await prepareSignIn(hostRow, "OpenCode");
+  await actionButton("Confirm sign-in").click();
+  await actionButton("Fixture provider").press("Enter");
+  await actionText("Sign-in timed out.");
+  await actionButton("Close").click();
+  assert.deepEqual(await page.evaluate(() => window.openedProviders),
+    ["https://claude.ai/oauth/authorize", "https://auth.openai.com/codex/device"]);
+
+  await prepareSignIn(hostRow, "Codex");
+  stale = true;
+  await actionButton("Confirm sign-in").click();
+  await actionDialog.waitFor({ state: "hidden" });
+  assert.equal(await page.getByText("TEST-12345").count(), 0);
+  assert.deepEqual([toolPlans, toolConfirmed, checks, signInConfirms], [2, 1, 2, 4]);
   assert.deepEqual(errors, []);
   console.log("Remote add browser journey passed");
 } finally {

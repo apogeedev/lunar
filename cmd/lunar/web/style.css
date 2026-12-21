@@ -1147,3 +1147,20 @@ dialog.remote-add {
 .remote-readiness li { margin-bottom: 5px; }
 .remote-warning { padding: 8px 10px; background: var(--band); border-left: 2px solid var(--danger); }
 .remote-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+
+.remote-folder-rows, .remote-directories { list-style: none; padding: 0; }
+.remote-folder-row { padding-block: 10px; border-top: 1px solid var(--line); }
+.remote-folder-row > button { text-align: left; overflow-wrap: anywhere; }
+.remote-folder-row > div { margin: 10px 0 0 12px; }
+.remote-folder-row .mono, .remote-readiness .remote-command, .remote-setup-body { overflow-wrap: anywhere; }
+.remote-readiness { margin-block: 12px; }
+.remote-readiness li { padding-block: 5px; }
+.remote-readiness p:empty { display: none; }
+.remote-readiness li p { margin: 4px 0; }
+.remote-setup-body .remote-command, .remote-readiness .remote-command {
+  display: block; margin-block: 6px; user-select: text;
+}
+.remote-plan { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; }
+.remote-plan dt { font-weight: 600; }
+.remote-plan dd { margin: 0; }
+.remote-setup-body label { margin-block: 8px; }

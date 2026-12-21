@@ -74,15 +74,21 @@ aliases, and `liveRemote.changes(machine)` the changes that the server keeps.
 
 ## Add remote target
 
-`createRemoteAdd({client, onSaved})` creates the page's shared dialog controller.
+`createRemoteAdd({client, runtimes, onSaved})` creates the page's shared dialog controller.
 Call `open(returnTo)` from the launcher or Settings, passing the element that should
 regain focus on dismissal. The controller shares the draft between entry points.
 `onSaved(target, destination)` runs once on a successful registration, before the
 readiness check finishes. The launcher can use that callback when remote selection
 is wired up.
 
-`remoteReadinessSlot(readiness, actionFor)` renders tmux and runtime results. The
-optional `actionFor(action)` returns a control for a readiness row, or nothing.
+The Add dialog and the expanded machine row under Settings → Folders use the
+same page-scoped `createRemoteRuntimes()` controller. Its `panel(machine)` shows
+tmux and the three runtimes, with readiness and actions keyed by machine ID.
+The action dialogs use the server's confirmation, poll the operation and read
+readiness again as it settles. Provider questions and codes stay in the active
+sign-in dialog. A confirmed tool change can be followed again from its machine
+row after closing the action dialog.
+
 Setup follows the shared store's attempt. `canResume()` indicates whether a lost
 attempt can still be read. Directory completion calls
 `liveRemote.suggestDirectories(machine, prefix, { signal })` only for a matching

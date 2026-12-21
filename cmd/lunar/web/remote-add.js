@@ -2,7 +2,7 @@ import { liveRemote } from "./adapter.js";
 import { button, dismissOutside, el } from "./dom.js";
 import { holdBusy, switchActive } from "./platform.js";
 import { completion, directoryCompletion } from "./remote-add-model.js";
-import { describeError, describeReadiness } from "./remote-model.js";
+import { createRemoteRuntimes, machineName } from "./remote-runtimes.js";
 import { createRemoteTargets } from "./remote-targets.js";
 
 const STEPS = {
@@ -16,19 +16,6 @@ const STEPS = {
 const STATUS = { pending: "Waiting", running: "Checking…", ok: "Passed", failed: "Failed", skipped: "Skipped" };
 const TERMINAL = ["done", "failed", "cancelled", "expired"];
 const composing = (event) => event.isComposing || event.keyCode === 229;
-
-// The slot supports later setup actions without changing how readiness is shown.
-export function remoteReadinessSlot(readiness, actionFor = () => null) {
-  return el("div", { class: "remote-readiness" },
-    el("h3", {}, "tmux and runtimes"),
-    ...(readiness.checking ? [el("p", {}, "Checking the remote environment…")] : []),
-    ...(readiness.state === "known" && !readiness.current ? [el("p", {}, "Last known results. Check again for current readiness.")] : []),
-    ...(readiness.problem ? [el("p", {}, readiness.problem.message)] : []),
-    el("ul", {}, ...[...readiness.tools.filter((row) => row.id === "tmux"), ...readiness.runtimes].map((row) =>
-      el("li", {}, el("strong", {}, row.name), " · ", row.status,
-        ...(row.message ? [el("p", {}, row.message)] : []),
-        ...[actionFor(row.action)].filter(Boolean)))));
-}
 
 function field(id, label, placeholder, value, onAccept) {
   const ghost = el("span", { class: "remote-ghost", "aria-hidden": "true" });
@@ -55,16 +42,9 @@ function field(id, label, placeholder, value, onAccept) {
   return { node, input, show, atEnd };
 }
 
-function machineName(view, destination) {
-  const { user, host, port } = view?.canonical ?? {};
-  if (!host) return destination;
-  const address = port === 22 ? host : `${host.includes(":") ? `[${host}]` : host}:${port}`;
-  return `${destination} → ${user}@${address}`;
-}
-
 // One controller per page. open() is shared by the launcher and Settings.
 // onSaved receives the persisted target, once, without selecting it for launch.
-export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}) {
+export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRuntimes({ client }), onSaved = () => {} } = {}) {
   const draft = { destination: "", directory: "" };
   let active = null;
 
@@ -77,10 +57,11 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
     const ssh = field("remote-destination", "SSH target", "SSH alias or user@hostname", draft.destination, acceptCompletion);
     const dir = field("remote-directory", "Working directory", "/path/to/project or ~/project", draft.directory, acceptCompletion);
     const guide = el("div", { class: "remote-guide", hidden: "", tabindex: "-1" });
+    const runtimeSlot = el("div");
     const live = el("p", { class: "visually-hidden", role: "status" });
     const test = el("button", { type: "submit", class: "primary" }, "Test connection");
     const close = button("Cancel", {}, dismiss);
-    const form = el("form", { class: "dialog-body", novalidate: "" }, ssh.node, dir.node, guide, live,
+    const form = el("form", { class: "dialog-body", novalidate: "" }, ssh.node, dir.node, guide, runtimeSlot, live,
       el("div", { class: "remote-actions" }, close, test));
     const dialog = el("dialog", { class: "remote-add", "aria-labelledby": "remote-add-title" },
       el("div", { class: "dialog-strip" }, el("h2", { id: "remote-add-title" }, "Add remote target")), form);
@@ -95,7 +76,18 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
     let ime = false;
     let rendered = "";
     let boardDeclined = false;
-    let readiness = null;
+    const unsubscribe = runtimes.subscribe(paintRuntimes);
+
+    function paintRuntimes() {
+      if (!saved || closing) return;
+      const view = attempt.state().view;
+      const next = runtimes.panel({ id: view.machine, destination: view.destination, canonical: view.canonical });
+      if (runtimeSlot.firstChild?.outerHTML === next.outerHTML) return;
+      const focused = runtimeSlot.contains(document.activeElement) && document.activeElement.dataset.focus;
+      runtimeSlot.replaceChildren(next);
+      if (focused) (next.querySelector(`[data-focus="${CSS.escape(focused)}"]`) ??
+        next.querySelector(`[data-focus="remote:${CSS.escape(view.machine)}:check"]`))?.focus({ preventScroll: true });
+    }
     active = dialog;
 
     function abortSuggestion() {
@@ -170,13 +162,12 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
         Object.assign(draft, { destination: "", directory: "" });
         onSaved(view.target, view.destination);
         if (!closing) {
-          // Check directly after registration. The store reload from setup is
-          // asynchronous and may not contain this machine yet.
-          check(view.machine);
+          paintRuntimes();
+          runtimes.load().then(() => runtimes.check(view.machine));
         }
       }
       if (!dialog.open || closing) return;
-      const key = JSON.stringify([view, phase, error, busy, readiness]);
+      const key = JSON.stringify([view, phase, error, busy]);
       if (key === rendered) return;
       rendered = key;
       const focused = document.activeElement;
@@ -225,33 +216,10 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
       }
       if (phase === "lost" && attempt.canResume()) nodes.push(button("Check setup status", {}, () => attempt.resume()));
       if (saved && boardDeclined) nodes.push(el("p", {}, "Grant board access before launching agents here."));
-      if (saved && readiness) {
-        nodes.push(remoteReadinessSlot(readiness));
-        if (!readiness.checking && (!readiness.current || readiness.problem)) {
-          nodes.push(button("Check readiness again", {}, () => check(view.machine)));
-        }
-        if (!readiness.checking && readiness.runtimes.some((row) => row.state !== "ready")) {
-          nodes.push(el("p", {}, "You can finish runtime setup later."));
-        }
-      }
       guide.replaceChildren(...nodes);
-      report(problem?.message ?? (saved && readiness
-        ? `${status} ${readiness.checking ? "Checking tmux and runtimes." : "Readiness check finished."}`
-        : status));
+      report(problem?.message ?? status);
       if (focusGuide || inGuide && focused !== guide) guide.focus({ preventScroll: true });
       focusGuide = false;
-    }
-
-    async function check(machine) {
-      readiness = describeReadiness(machine, null, { checking: true });
-      if (saved && rendered) paint();
-      try {
-        const view = await client.checkRuntimes(machine, { signal: lifetime.signal });
-        readiness = describeReadiness(machine, view, { destination: ssh.input.value });
-      } catch (error) {
-        readiness = describeReadiness(machine, null, { error: describeError(error, ssh.input.value) });
-      }
-      if (dialog.open) paint();
     }
 
     function changed() {
@@ -315,6 +283,7 @@ export function createRemoteAdd({ client = liveRemote, onSaved = () => {} } = {}
     dialog.addEventListener("cancel", (event) => { if (ime) event.preventDefault(); });
     dialog.addEventListener("close", async () => {
       closing = true;
+      unsubscribe();
       lifetime.abort();
       abortSuggestion();
       dialog.remove();

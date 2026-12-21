@@ -1,5 +1,6 @@
 import { button, el, icon } from "./dom.js";
 import { holdBusy } from "./platform.js";
+import { machineName } from "./remote-runtimes.js";
 
 const MODES = [{ value: "auto", label: "Auto" }, { value: "yolo", label: "YOLO" }];
 
@@ -17,7 +18,7 @@ export const PICK_ERRORS = {
 // and the permission mode, shown by modeRow() in Settings > Runtimes. One read
 // covers both. `source` is liveFolders from adapter.js; `repaint` redraws the
 // dialog.
-export function createFolders({ source, remoteAdd, repaint }) {
+export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
   let settings = null; // the last settings read
   let permissionMode = null; // as last read or acknowledged; null is unknown
   let loadFailed = false;
@@ -25,8 +26,11 @@ export function createFolders({ source, remoteAdd, repaint }) {
   let picking = false;
   let saving = false;
   let loads = 0;
+  const expanded = new Set();
+  remoteRuntimes?.subscribe(repaint);
 
   async function load() {
+    remoteRuntimes?.load();
     const mine = ++loads;
     let next, failed = false;
     try {
@@ -102,6 +106,26 @@ export function createFolders({ source, remoteAdd, repaint }) {
       remove);
   }
 
+  function remoteRow(machine) {
+    const open = expanded.has(machine.id);
+    const id = `settings-remote-${machine.id}`;
+    const toggle = button(machineName(machine), { "aria-expanded": String(open), "aria-controls": id,
+      "data-focus": id }, () => {
+      if (expanded.delete(machine.id)) repaint();
+      else {
+        expanded.add(machine.id);
+        repaint();
+        remoteRuntimes.read(machine.id);
+      }
+    });
+    return el("li", { class: "remote-folder-row", "data-id": machine.id }, toggle,
+      el("div", { id, ...(open ? {} : { hidden: "" }) }, ...(open ? [
+        el("ul", { class: "remote-directories", "aria-label": "Directories on this machine" }, ...machine.folders.map((folder) =>
+          el("li", { class: "mono", "data-id": folder.id }, folder.path))),
+        remoteRuntimes.panel(machine),
+      ] : [])));
+  }
+
   function panel() {
     const add_ = button("Add folder…", { class: "section-button", "data-focus": "add-folder" }, add);
     add_.prepend(icon(PLUS, 11, 1.7, { "stroke-linecap": "round" }));
@@ -109,6 +133,7 @@ export function createFolders({ source, remoteAdd, repaint }) {
     let body;
     if (settings?.folders.length) body = el("ul", { class: "folder-rows", "aria-label": "Registered folders" }, ...settings.folders.map(row));
     else body = el("p", { class: "settings-intro" }, settings ? "No folders yet." : loadFailed ? "" : "Loading…");
+    const remote = remoteRuntimes?.snapshot();
     return el("section", { id: "folders", "aria-labelledby": "folders-anchor" },
       el("div", { class: "section-head" },
         el("h2", { id: "folders-anchor", tabindex: "-1", "data-anchor": "", "data-focus": "folders-anchor" }, "Folders"), add_,
@@ -116,7 +141,10 @@ export function createFolders({ source, remoteAdd, repaint }) {
           (event) => remoteAdd.open(event.currentTarget))] : [])),
       el("p", { class: "settings-notice", role: "status" },
         notices.folders || (loadFailed ? "Couldn’t load your folders. Reopen Settings to try again." : "")),
-      body);
+      body,
+      ...(remote?.error ? [el("p", { role: "status" }, remote.error.message)] : []),
+      ...(remote?.machines.length ? [el("ul", { class: "remote-folder-rows", "aria-label": "SSH machines" },
+        ...remote.machines.map(remoteRow))] : []));
   }
 
   // Shown even when the settings can't be read, so Auto can always be restored.

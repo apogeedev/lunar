@@ -64,6 +64,9 @@ const PROBLEMS = {
   change_interrupted: "The change was interrupted. Check the machine, then plan it again.",
   change_unknown: "Lunar couldn’t find out what became of the change. Check the machine before you try again.",
   change_unverified: "The change ran, but its result couldn’t be checked. Check the machine.",
+  signin_busy: "An earlier sign-in is still ending on the machine. Try again in a minute.",
+  signin_failed: "The relay couldn’t start sign-in. Try again.",
+  signin_refused: "Lunar couldn’t show the sign-in step. Use the runtime’s sign-in in a terminal on the machine.",
 };
 
 // The words for the error codes of the routes.
@@ -79,6 +82,8 @@ const ERRORS = {
   machine_busy: ["An agent is still running on this machine. End it first.", "wait"],
   change_not_found: ["This change has ended. Check the machine.", "check"],
   change_in_progress: ["This tool is being changed already.", "wait"],
+  signin_not_found: ["This sign-in has ended. Start it again.", "restart"],
+  conflict: ["The sign-in has moved on. Check what it asks for now.", "retry"],
   tool_not_ready: ["The machine isn’t set up to run agents yet. Check it again.", "check"],
   runtime_not_ready: ["This runtime isn’t ready on the machine. Check it again.", "check"],
   model_not_offered: ["The machine doesn’t offer that model or effort. Choose another.", "choose_model"],
@@ -193,7 +198,7 @@ const KNOWN = {
   tools: [{ id: "tmux", name: "tmux" }],
   runtimes: [{ id: "claude", name: "Claude Code" }, { id: "codex", name: "Codex" }, { id: "opencode", name: "OpenCode" }],
 };
-const TOOL_NAMES = { tmux: "tmux", ps: "ps" };
+const TOOL_NAMES = Object.fromEntries([...KNOWN.tools, ...KNOWN.runtimes].map(({ id, name }) => [id, name]));
 const CHANGEABLE = ["tmux", "claude", "codex", "opencode"]; // what /changes accepts
 
 const READINESS = {

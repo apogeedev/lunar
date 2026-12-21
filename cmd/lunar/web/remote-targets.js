@@ -233,6 +233,7 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
     outdate(entry);
     return read(id, { again: true });
   }
+  const rereadMachine = (id) => entries.has(id) && reread(id, entries.get(id));
 
   // Gives up waiting for the machine, also in the reads and the check that follow
   // an operation. The machine may still finish, or have finished, what it was asked.
@@ -408,7 +409,7 @@ export function createRemoteTargets({ client, profile = null, onChange = () => {
   }
 
   const store = {
-    load, select, read, check, refresh, cancel, revokeTrust, remove, add, authorize, changeTool,
+    load, select, read, check, reread: rereadMachine, refresh, cancel, revokeTrust, remove, add, authorize, changeTool,
     register, can, act, snapshot, blocked, launchTarget, dispose,
   };
   return store;
@@ -548,7 +549,7 @@ export function createAttempt({
   async function confirm(answer) {
     if (phase !== "confirm" || busy || stopped) return;
     const { id, confirm: asked } = view;
-    await send("confirm", () => sendConfirm(id, asked.token, answer));
+    await send("confirm", () => sendConfirm(id, asked?.token, answer));
   }
 
   // Ends the attempt. One that is not answered yet is cancelled once it is, and

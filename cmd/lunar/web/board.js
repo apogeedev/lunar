@@ -3,6 +3,7 @@ import { finishSend, initLauncher, openLauncher, unsentTexts } from "./launcher.
 import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
 import { createRemoteAdd } from "./remote-add.js";
+import { createRemoteRuntimes } from "./remote-runtimes.js";
 import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadRuns, loadVersion, searchCards } from "./adapter.js";
 import { cardTitle, conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich, showTitles } from "./conversation.js";
 import { openBugReport } from "./bug-report.js";
@@ -1319,7 +1320,8 @@ document.addEventListener("visibilitychange", revalidate);
 window.addEventListener("focus", revalidate);
 
 const notifications = createNotifications({ loadSettings: liveFolders.load, loadRuns, cardTitle, open: showRun });
-const remoteAdd = createRemoteAdd();
+const remoteRuntimes = createRemoteRuntimes();
+const remoteAdd = createRemoteAdd({ runtimes: remoteRuntimes });
 
 // Runtime checks never block the board; ?runtimes=<name> selects a fixture.
 async function startSettings() {
@@ -1330,6 +1332,7 @@ async function startSettings() {
     source,
     folderSource: liveFolders,
     remoteAdd,
+    remoteRuntimes,
     notifications,
     opener: document.getElementById("settings-open"),
     banner: document.getElementById("attention"),

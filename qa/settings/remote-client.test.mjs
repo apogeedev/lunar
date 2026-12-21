@@ -36,6 +36,13 @@ test("each operation is its route, with only the fields that the route takes", a
   await liveRemote.change("c1");
   await liveRemote.confirmChange("c1", { token: "k" });
   await liveRemote.cancelChange("c1");
+  await liveRemote.signInMethods("m1", "codex");
+  await liveRemote.startSignIn("m1", "codex", "codex.device");
+  await liveRemote.signIn("s2");
+  await liveRemote.confirmSignIn("s2", "n");
+  await liveRemote.answerSignIn("s2", "n", "q", "fixture");
+  await liveRemote.openSignIn("s2", "n");
+  await liveRemote.cancelSignIn("s2", "n");
   await liveRemote.revokeTrust("m1");
   answer = () => [204];
   assert.equal(await liveRemote.remove("m/1"), null);
@@ -49,6 +56,11 @@ test("each operation is its route, with only the fields that the route takes", a
     ["POST", "/setups/s1/cancel", {}],
     ["POST", "/machines/m1/changes", { tool: "tmux" }], ["GET", "/machines/m1/changes", undefined],
     ["GET", "/changes/c1", undefined], ["POST", "/changes/c1/confirm", { token: "k" }], ["POST", "/changes/c1/cancel", {}],
+    ["GET", "/machines/m1/runtimes/codex/signin", undefined],
+    ["POST", "/machines/m1/runtimes/codex/signin", { action: "codex.device" }],
+    ["GET", "/signins/s2", undefined], ["POST", "/signins/s2/confirm", { nonce: "n" }],
+    ["POST", "/signins/s2/input", { nonce: "n", question: "q", value: "fixture" }],
+    ["POST", "/signins/s2/open", { nonce: "n" }], ["POST", "/signins/s2/cancel", { nonce: "n" }],
     ["DELETE", "/machines/m1/trust", undefined], ["DELETE", "/machines/m%2F1", undefined],
   ]);
   assert.ok(calls().every((r) => r.token), "every one has the session");
