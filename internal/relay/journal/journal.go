@@ -1,0 +1,552 @@
+// Package journal is the relay's durable record of its runs' events, and of the
+// outcomes of the commands it was given. It is what lets recording go on while
+// no controller is connected, and lets a controller that returns, to this relay
+// process or a later one, resume exactly where its own history stops.
+//
+// Each run generation has a stream of events numbered from 1 without gaps. An
+// event is on disk before Append returns. It is deleted only once a controller
+// has acknowledged it, which it does after storing it; until then it is kept,
+// however long that takes. When the disk cannot take more, Append fails and
+// Health says so: nothing is dropped to make room.
+//
+// The journal is one SQLite database, private to the relay that holds the
+// lock. Only pages asked for are ever in memory.
+package journal
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
+	_ "modernc.org/sqlite" // database/sql driver "sqlite"
+
+	"github.com/apogeedev/lunar/internal/remote"
+)
+
+var (
+	// ErrInvalid is an event, cursor or operation that is not well formed.
+	ErrInvalid = errors.New("invalid journal input")
+	// ErrNotFound is a run generation or operation the journal does not have.
+	ErrNotFound = errors.New("not in the relay journal")
+	// ErrTooLarge is an event that no frame could carry, or none of the size
+	// a reader takes.
+	ErrTooLarge = errors.New("event is too large for the relay protocol")
+	// ErrSealed is an append to a run generation that has been sealed.
+	ErrSealed = errors.New("the run generation's record is complete")
+	// ErrCompacted is a read from before events that were acknowledged and
+	// deleted. They cannot be sent again; the reader must have a later cursor.
+	ErrCompacted = errors.New("events after the cursor were acknowledged and deleted")
+	// ErrCursor is a cursor this journal did not give for the run generation.
+	ErrCursor = errors.New("the cursor is not from this relay journal")
+	// ErrLowDisk is an append refused because the disk is nearly full. Nothing
+	// was recorded; append again once there is room.
+	ErrLowDisk = errors.New("the disk of the relay journal is nearly full")
+	// ErrStorage is a failure to read or write the journal. An append that
+	// returns it recorded nothing.
+	ErrStorage = errors.New("the relay journal cannot be read or written")
+	// ErrReused is an operation ID used before for another request.
+	ErrReused = errors.New("operation ID was used for another request")
+)
+
+const (
+	// DefaultMinFree is the free disk space below which appends are refused. It
+	// leaves room for acknowledgements to be recorded and space to be freed.
+	DefaultMinFree = 32 << 20
+	// envelope is more than a batch's frame adds around its events: the
+	// message, the run generation and the cursor.
+	envelope = 2 << 10
+	// MaxEvent is the largest encoded event accepted: the largest frame that
+	// may be negotiated always carries it.
+	MaxEvent = remote.MaxFrameLimit - envelope
+	// pageBytes is how much of a page is read ahead, whatever the frame limit
+	// allows. A single event may be larger.
+	pageBytes = 512 << 10
+)
+
+const schema = `CREATE TABLE IF NOT EXISTS streams(
+	id INTEGER PRIMARY KEY,
+	run TEXT NOT NULL,
+	generation INTEGER NOT NULL,
+	nonce TEXT NOT NULL,
+	last_seq INTEGER NOT NULL DEFAULT 0,
+	acked_seq INTEGER NOT NULL DEFAULT 0,
+	sealed INTEGER NOT NULL DEFAULT 0,
+	UNIQUE(run, generation)
+);
+CREATE TABLE IF NOT EXISTS events(
+	stream INTEGER NOT NULL REFERENCES streams(id),
+	seq INTEGER NOT NULL,
+	source_key TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	payload BLOB NOT NULL,
+	size INTEGER NOT NULL,
+	PRIMARY KEY(stream, seq)
+);
+CREATE TABLE IF NOT EXISTS source_keys(
+	stream INTEGER NOT NULL REFERENCES streams(id),
+	source_key TEXT NOT NULL,
+	PRIMARY KEY(stream, source_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS operations(
+	id TEXT PRIMARY KEY,
+	request TEXT NOT NULL,
+	state TEXT NOT NULL,
+	answer TEXT NOT NULL DEFAULT ''
+)`
+
+// Options configure a journal.
+type Options struct {
+	// MinFree is the free space, in bytes, below which appends are refused;
+	// zero means DefaultMinFree.
+	MinFree uint64
+	// FreeSpace reports the bytes free to the user on the disk that holds dir.
+	// Nil asks the system.
+	FreeSpace func(dir string) (uint64, error)
+}
+
+// Journal is an open journal. It is safe for concurrent use.
+type Journal struct {
+	db   *sql.DB
+	dir  string
+	opts Options
+
+	mu sync.Mutex
+	// changed holds, for each stream somebody waits on, a channel closed at
+	// its next append or seal.
+	changed map[remote.RunRef]chan struct{}
+	// failure is the last failed write, until one succeeds.
+	failure      error
+	failureSince time.Time
+}
+
+// Open opens the journal at path, creating it when absent. The caller makes
+// sure that path is private and that no other process has it open. What a
+// process that died was writing is rolled back; all it had confirmed is kept.
+func Open(ctx context.Context, path string, opts Options) (*Journal, error) {
+	if opts.MinFree == 0 {
+		opts.MinFree = DefaultMinFree
+	}
+	if opts.FreeSpace == nil {
+		opts.FreeSpace = freeSpace
+	}
+	// EXTRA also makes a commit survive a power loss just after it.
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_txlock=immediate&_pragma=busy_timeout(5000)" +
+		"&_pragma=auto_vacuum(INCREMENTAL)&_pragma=foreign_keys(1)&_pragma=synchronous(EXTRA)"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, storage("open", err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, schema); err != nil {
+		db.Close()
+		return nil, storage("open", err)
+	}
+	return &Journal{db: db, dir: filepath.Dir(path), opts: opts, changed: map[remote.RunRef]chan struct{}{}}, nil
+}
+
+// Close closes the journal. Everything recorded is already on disk.
+func (j *Journal) Close() error { return j.db.Close() }
+
+func storage(what string, err error) error {
+	return fmt.Errorf("%w: %s: %w", ErrStorage, what, err)
+}
+
+func freeSpace(dir string) (uint64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return uint64(st.Bavail) * uint64(st.Bsize), nil
+}
+
+// Stream is what the journal holds of one run generation.
+type Stream struct {
+	Run remote.RunRef
+	// LastSeq is the last event recorded, and AckedSeq the last one a
+	// controller has stored: those after it are still here.
+	LastSeq, AckedSeq uint64
+	// Sealed means no event will follow LastSeq.
+	Sealed bool
+
+	id    int64
+	nonce string
+}
+
+// cursor names the position after seq. The nonce, new with every stream, keeps
+// a cursor of a journal that was lost from being taken for one of its successor.
+func (s Stream) cursor(seq uint64) string {
+	return s.nonce + "-" + strconv.FormatUint(seq, 10)
+}
+
+// position reads a cursor of this stream; an empty one is its start.
+func (s Stream) position(cursor string) (uint64, error) {
+	if cursor == "" {
+		return 0, nil
+	}
+	nonce, num, ok := strings.Cut(cursor, "-")
+	seq, err := strconv.ParseUint(num, 10, 63)
+	if !ok || err != nil || nonce != s.nonce || s.cursor(seq) != cursor || seq > s.LastSeq {
+		return 0, ErrCursor
+	}
+	return seq, nil
+}
+
+type queryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func stream(ctx context.Context, q queryer, ref remote.RunRef) (Stream, error) {
+	s := Stream{Run: ref}
+	err := q.QueryRowContext(ctx, `SELECT id, nonce, last_seq, acked_seq, sealed FROM streams WHERE run = ? AND generation = ?`,
+		ref.Run, int64(ref.Generation)).Scan(&s.id, &s.nonce, &s.LastSeq, &s.AckedSeq, &s.Sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Stream{}, fmt.Errorf("run %s generation %d: %w", ref.Run, ref.Generation, ErrNotFound)
+	}
+	if err != nil {
+		return Stream{}, storage("read stream", err)
+	}
+	return s, nil
+}
+
+// Stream returns what the journal holds of a run generation, or ErrNotFound.
+func (j *Journal) Stream(ctx context.Context, ref remote.RunRef) (Stream, error) {
+	return stream(ctx, j.db, ref)
+}
+
+// HasRun reports whether the journal has any generation of a run.
+func (j *Journal) HasRun(ctx context.Context, run string) (bool, error) {
+	var has bool
+	if err := j.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM streams WHERE run = ?)`, run).Scan(&has); err != nil {
+		return false, storage("read stream", err)
+	}
+	return has, nil
+}
+
+// Create starts the stream of a run generation. One that exists is left as it
+// is, so a relay that restarts creates it again and goes on.
+func (j *Journal) Create(ctx context.Context, ref remote.RunRef) error {
+	if remote.ValidID(ref.Run) != nil || ref.Generation == 0 || ref.Generation > 1<<62 {
+		return fmt.Errorf("%w: run generation", ErrInvalid)
+	}
+	raw := make([]byte, 8)
+	if _, err := rand.Read(raw); err != nil {
+		return err
+	}
+	return j.write(ctx, "create stream", true, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO streams (run, generation, nonce) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
+			ref.Run, int64(ref.Generation), hex.EncodeToString(raw))
+		return err
+	})
+}
+
+// write runs fn in one transaction, on disk once write returns nil and without
+// effect otherwise, and keeps the journal's health. grows says that it adds to
+// the record, which needs free space beyond the reserve.
+func (j *Journal) write(ctx context.Context, what string, grows bool, fn func(tx *sql.Tx) error) error {
+	err := func() error {
+		if grows {
+			// Not being able to tell is no reason to stop recording.
+			if free, err := j.opts.FreeSpace(j.dir); err == nil && free < j.opts.MinFree {
+				return fmt.Errorf("%w: %d bytes free, %d kept in reserve", ErrLowDisk, free, j.opts.MinFree)
+			}
+		}
+		tx, err := j.db.BeginTx(ctx, nil)
+		if err != nil {
+			return storage(what, err)
+		}
+		defer tx.Rollback()
+		if err := fn(tx); err != nil {
+			for _, own := range []error{ErrInvalid, ErrNotFound, ErrSealed, ErrCursor, ErrReused, ErrStorage} {
+				if errors.Is(err, own) {
+					return err
+				}
+			}
+			return storage(what, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return storage(what, err)
+		}
+		return nil
+	}()
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	switch {
+	case err == nil:
+		j.failure = nil
+	case ctx.Err() != nil:
+		// The caller gave up; that says nothing about the disk.
+	case errors.Is(err, ErrStorage) || errors.Is(err, ErrLowDisk):
+		if j.failure == nil {
+			j.failureSince = time.Now()
+		}
+		j.failure = err
+	}
+	return err
+}
+
+// Entry is an event to record. SourceKey names it within its run generation,
+// and Kind and Payload are as in package runs.
+type Entry struct {
+	SourceKey string
+	Kind      string
+	Payload   json.RawMessage
+}
+
+// Append records entries in order after those already there, all of them or, on
+// an error, none, and returns the stream's last seq. An entry whose source key
+// the stream has had is skipped, even if that event has since been acknowledged
+// and deleted, so a recorder that starts over repeats nothing.
+//
+// A recorder that gets an error must append the same entries again before any
+// later one; otherwise the record would silently lack them.
+func (j *Journal) Append(ctx context.Context, ref remote.RunRef, entries ...Entry) (uint64, error) {
+	wire := make([]remote.Event, len(entries))
+	sizes := make([]int, len(entries))
+	for i, e := range entries {
+		var obj map[string]json.RawMessage
+		if !text(e.SourceKey, 512) || !text(e.Kind, 64) || json.Unmarshal(e.Payload, &obj) != nil || obj == nil {
+			return 0, fmt.Errorf("%w: an event needs a source key, a kind and a JSON object", ErrInvalid)
+		}
+		// Kept as it will be sent, so that its size on the wire is known.
+		payload, err := json.Marshal(e.Payload)
+		if err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		wire[i] = remote.Event{Seq: 1 << 62, SourceKey: e.SourceKey, Kind: e.Kind, Payload: payload}
+		raw, err := json.Marshal(wire[i])
+		if err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		if sizes[i] = len(raw) + 1; sizes[i] > MaxEvent {
+			return 0, fmt.Errorf("%w: event %q takes %d bytes, at most %d", ErrTooLarge, e.SourceKey, sizes[i], MaxEvent)
+		}
+	}
+	var last uint64
+	added := false
+	err := j.write(ctx, "append events", true, func(tx *sql.Tx) error {
+		s, err := stream(ctx, tx, ref)
+		if err != nil {
+			return err
+		}
+		if s.Sealed {
+			return ErrSealed
+		}
+		last = s.LastSeq
+		for i, e := range wire {
+			res, err := tx.ExecContext(ctx, `INSERT INTO source_keys (stream, source_key) VALUES (?, ?) ON CONFLICT DO NOTHING`,
+				s.id, e.SourceKey)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n == 0 {
+				continue
+			}
+			last++
+			added = true
+			if _, err := tx.ExecContext(ctx, `INSERT INTO events (stream, seq, source_key, kind, payload, size) VALUES (?, ?, ?, ?, ?, ?)`,
+				s.id, int64(last), e.SourceKey, e.Kind, []byte(e.Payload), sizes[i]); err != nil {
+				return err
+			}
+		}
+		if !added {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE streams SET last_seq = ? WHERE id = ?`, int64(last), s.id)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	if added {
+		j.notify(ref)
+	}
+	return last, nil
+}
+
+func text(s string, max int) bool { return s != "" && len(s) <= max && utf8.ValidString(s) }
+
+// Seal marks a run generation's record as complete: nothing can be appended
+// any more, and its readers finish after the last event. Call it only once the
+// run has ended and its last events are recorded.
+func (j *Journal) Seal(ctx context.Context, ref remote.RunRef) error {
+	err := j.write(ctx, "seal stream", false, func(tx *sql.Tx) error {
+		s, err := stream(ctx, tx, ref)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE streams SET sealed = 1 WHERE id = ?`, s.id); err != nil {
+			return err
+		}
+		// Nothing is appended again, so no source key is looked up again.
+		_, err = tx.ExecContext(ctx, `DELETE FROM source_keys WHERE stream = ?`, s.id)
+		return err
+	})
+	if err == nil {
+		j.notify(ref)
+	}
+	return err
+}
+
+// Changed returns a channel that is closed at the next append to, or seal of,
+// a run generation. Take it before reading, so that nothing falls in between.
+func (j *Journal) Changed(ref remote.RunRef) <-chan struct{} {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	ch := j.changed[ref]
+	if ch == nil {
+		ch = make(chan struct{})
+		j.changed[ref] = ch
+	}
+	return ch
+}
+
+func (j *Journal) notify(ref remote.RunRef) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if ch := j.changed[ref]; ch != nil {
+		close(ch)
+		delete(j.changed, ref)
+	}
+}
+
+// Read returns the batch of events that follows cursor, for a connection with
+// the given limits, or one without events when there are none yet. It fails
+// rather than leave out an event: with ErrCompacted when the next ones were
+// acknowledged and deleted, ErrTooLarge when the next one does not fit the
+// connection's frames, and ErrStorage when one is missing.
+func (j *Journal) Read(ctx context.Context, ref remote.RunRef, cursor string, limits remote.Limits) (remote.Batch, error) {
+	// One transaction, so that an ack cannot delete what is being read.
+	tx, err := j.db.BeginTx(ctx, nil)
+	if err != nil {
+		return remote.Batch{}, storage("read events", err)
+	}
+	defer tx.Rollback()
+	s, err := stream(ctx, tx, ref)
+	if err != nil {
+		return remote.Batch{}, err
+	}
+	after, err := s.position(cursor)
+	if err != nil {
+		return remote.Batch{}, err
+	}
+	if after < s.AckedSeq {
+		return remote.Batch{}, fmt.Errorf("%w: events %d to %d", ErrCompacted, after+1, s.AckedSeq)
+	}
+	b := remote.Batch{Run: ref, Cursor: cursor}
+	if after == s.LastSeq {
+		return b, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT seq, size, source_key, kind, payload FROM events
+		WHERE stream = ? AND seq > ? ORDER BY seq LIMIT ?`, s.id, int64(after), limits.MaxBatch)
+	if err != nil {
+		return remote.Batch{}, storage("read events", err)
+	}
+	defer rows.Close()
+	room := limits.MaxFrame - envelope
+	total, next := 0, after+1
+	for rows.Next() {
+		var ev remote.Event
+		var size int
+		var payload []byte
+		if err := rows.Scan(&ev.Seq, &size, &ev.SourceKey, &ev.Kind, &payload); err != nil {
+			return remote.Batch{}, storage("read events", err)
+		}
+		if ev.Seq != next {
+			return remote.Batch{}, storage("read events", fmt.Errorf("event %d is missing", next))
+		}
+		if len(b.Events) == 0 && size > room {
+			return remote.Batch{}, fmt.Errorf("%w: event %d takes %d bytes, the connection carries %d", ErrTooLarge, ev.Seq, size, room)
+		}
+		if total += size; len(b.Events) > 0 && total > min(room, pageBytes) {
+			break
+		}
+		ev.Payload = payload
+		b.Events = append(b.Events, ev)
+		next++
+	}
+	if err := rows.Err(); err != nil {
+		return remote.Batch{}, storage("read events", err)
+	}
+	if len(b.Events) == 0 {
+		return remote.Batch{}, storage("read events", fmt.Errorf("event %d is missing", next))
+	}
+	b.Cursor = s.cursor(next - 1)
+	return b, nil
+}
+
+// Ack records that a controller has stored every event up to cursor, and
+// deletes them. An older cursor than one acknowledged before changes nothing.
+func (j *Journal) Ack(ctx context.Context, ref remote.RunRef, cursor string) error {
+	freed := false
+	err := j.write(ctx, "acknowledge events", false, func(tx *sql.Tx) error {
+		s, err := stream(ctx, tx, ref)
+		if err != nil {
+			return err
+		}
+		seq, err := s.position(cursor)
+		if err != nil || seq <= s.AckedSeq {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE streams SET acked_seq = ? WHERE id = ?`, int64(seq), s.id); err != nil {
+			return err
+		}
+		freed = true
+		_, err = tx.ExecContext(ctx, `DELETE FROM events WHERE stream = ? AND seq <= ?`, s.id, int64(seq))
+		return err
+	})
+	if err == nil && freed {
+		// Give the space back to the disk. The events are deleted either way,
+		// and their space is used again if this fails.
+		j.db.ExecContext(ctx, `PRAGMA incremental_vacuum`)
+	}
+	return err
+}
+
+// Health is whether the journal can record.
+type Health struct {
+	// State is one of the remote.Storage states.
+	State   string
+	Message string
+	// Since is when writes began to fail.
+	Since time.Time
+	// Unacked counts the events no controller has stored yet.
+	Unacked uint64
+}
+
+// Health reports whether the journal can record: the last write's failure
+// until a write succeeds, and low disk space as it is now.
+func (j *Journal) Health(ctx context.Context) Health {
+	h := Health{State: remote.StorageOK}
+	j.mu.Lock()
+	failure, since := j.failure, j.failureSince
+	j.mu.Unlock()
+	free, ferr := j.opts.FreeSpace(j.dir)
+	low := ferr == nil && free < j.opts.MinFree
+	switch {
+	case low:
+		h.State, h.Message = remote.StorageLowDisk, fmt.Sprintf("%d bytes free, %d needed to record", free, j.opts.MinFree)
+		if failure != nil {
+			h.Since = since
+		}
+	case failure != nil && !errors.Is(failure, ErrLowDisk):
+		h.State, h.Message, h.Since = remote.StorageFailed, failure.Error(), since
+	}
+	if err := j.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(last_seq - acked_seq), 0) FROM streams`).Scan(&h.Unacked); err != nil && h.State == remote.StorageOK {
+		h.State, h.Message = remote.StorageFailed, err.Error()
+	}
+	return h
+}

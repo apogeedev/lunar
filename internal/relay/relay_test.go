@@ -134,6 +134,7 @@ func TestNewLayout(t *testing.T) {
 		Lock:       "/home/dev/.local/state/lunar-relay/" + k + "/lock",
 		IDFile:     "/home/dev/.local/state/lunar-relay/" + k + "/identity.json",
 		Log:        "/home/dev/.local/state/lunar-relay/" + k + "/relay.log",
+		Journal:    "/home/dev/.local/state/lunar-relay/" + k + "/journal.db",
 		TmuxDir:    "/home/dev/.local/state/lunar-relay/" + k + "/tmux",
 		SocketDir:  "/home/dev/.local/state/lunar-relay/" + k,
 		Socket:     "/home/dev/.local/state/lunar-relay/" + k + "/relay.sock",
@@ -284,6 +285,7 @@ func TestRelayFilesMustBeRegular(t *testing.T) {
 		"lock":     func(l Layout) string { return l.Lock },
 		"identity": func(l Layout) string { return l.IDFile },
 		"log":      func(l Layout) string { return l.Log },
+		"journal":  func(l Layout) string { return l.Journal },
 	}
 	for file, pathOf := range files {
 		for kind, setup := range unsafeKinds {

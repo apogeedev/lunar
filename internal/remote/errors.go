@@ -23,6 +23,20 @@ const (
 	CodeCancelled        = "cancelled"
 	CodeFailed           = "failed"
 
+	// Event streams.
+
+	// CodeHistoryGone refuses a cursor whose following events were already
+	// acknowledged and deleted: the subscriber must have a later cursor.
+	CodeHistoryGone = "history_gone"
+	// CodeUnknownCursor refuses a cursor this relay's record did not give, as
+	// after the relay's state was lost.
+	CodeUnknownCursor = "unknown_cursor"
+	// CodeEventTooLarge means the next event does not fit the negotiated frame
+	// limit.
+	CodeEventTooLarge = "event_too_large"
+	// CodeStorage means the relay cannot read or write its own record.
+	CodeStorage = "storage_failed"
+
 	// Connection.
 	CodeMalformed = "malformed"
 	CodeClosing   = "closing"

@@ -164,9 +164,9 @@ func checkFile(path string, uid int) error {
 }
 
 // Prepare creates the directories of l, each private to l.UID, and checks
-// those that exist, and that the lock, identity and log files, where present,
-// are regular files of l.UID. The parents of Root are created when absent but neither
-// checked nor changed, as they are the user's own home layout.
+// those that exist, and that the lock, identity, log and journal files, where
+// present, are regular files of l.UID. The parents of Root are created when
+// absent but neither checked nor changed, as they are the user's own home layout.
 func (l Layout) Prepare() error {
 	if err := os.MkdirAll(filepath.Dir(l.Root), 0o700); err != nil {
 		return fmt.Errorf("create relay state parent: %w", err)
@@ -180,7 +180,8 @@ func (l Layout) Prepare() error {
 			return err
 		}
 	}
-	for _, f := range []string{l.Lock, l.IDFile, l.Log} {
+	// SQLite keeps its rollback journal beside the database.
+	for _, f := range []string{l.Lock, l.IDFile, l.Log, l.Journal, l.Journal + "-journal"} {
 		if err := checkFile(f, l.UID); err != nil {
 			return err
 		}

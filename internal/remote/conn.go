@@ -297,6 +297,10 @@ type Conn struct {
 	sendLast map[RunRef]uint64
 	recvLast map[RunRef]uint64
 	ackHeld  int
+	// acked is the peer's latest ack of each run generation that NextAck has
+	// not returned yet; ackWake tells NextAck there is one.
+	acked   map[RunRef]Ack
+	ackWake chan struct{}
 
 	// The writer's queues: goodbye first, then cancels, acknowledgements and
 	// the frames in order. wake tells the writer there is more.
@@ -370,6 +374,8 @@ func start(rw io.ReadWriteCloser, r *FrameReader, w *FrameWriter, cfg Config, ve
 		sendLast: map[RunRef]uint64{},
 		recvLast: map[RunRef]uint64{},
 		acks:     map[RunRef]pendingAck{},
+		acked:    map[RunRef]Ack{},
+		ackWake:  make(chan struct{}, 1),
 		wake:     make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
@@ -807,6 +813,33 @@ func (c *Conn) Ack(a Ack) error {
 	return nil
 }
 
+// NextAck waits for the peer's next acknowledgement of a batch sent here. One
+// not yet taken is replaced by a later one of its run generation, which covers
+// it, so they never pile up. Those received before the connection ended are
+// still returned. Only one goroutine may call it at a time.
+func (c *Conn) NextAck(ctx context.Context) (Ack, error) {
+	for {
+		// Looked at first: an ack recorded before the end is then seen below.
+		ended := c.isDone()
+		c.mu.Lock()
+		for run, a := range c.acked {
+			delete(c.acked, run)
+			c.mu.Unlock()
+			return a, nil
+		}
+		c.mu.Unlock()
+		if ended {
+			return Ack{}, c.closedErr()
+		}
+		select {
+		case <-c.ackWake:
+		case <-c.done:
+		case <-ctx.Done():
+			return Ack{}, ctx.Err()
+		}
+	}
+}
+
 // acknowledges checks that a names the end of an unacknowledged batch, with
 // that batch's cursor.
 func acknowledges(marks []batchMark, a Ack) error {
@@ -898,6 +931,11 @@ func (c *Conn) dispatch(m Message) error {
 			return fmt.Errorf("%w: ack: %v", ErrMalformed, err)
 		}
 		c.sent, _ = release(c.sent, a.Run, a.Seq, c.window)
+		c.acked[a.Run] = a
+		select {
+		case c.ackWake <- struct{}{}:
+		default:
+		}
 		return nil
 	}
 	return fmt.Errorf("%w: unexpected message %q", ErrMalformed, clip(string(m.Type), maxCodeLen))
@@ -1064,6 +1102,9 @@ func (c *Conn) run(ctx context.Context, cancel context.CancelFunc, id string, ca
 	// The call keeps its ID and its place against the limit until the writer
 	// takes the answer; the peer may reuse neither before it is answered.
 	c.answer(id, c.served[id], call.Operation, raw)
+	if e == nil && reply.Sent != nil {
+		reply.Sent()
+	}
 }
 
 func (c *Conn) receive(m Message) error {

@@ -88,6 +88,7 @@ display text only. It appears in the process listing as
     lock                               0600  flock held by the live supervisor; holds its pid
     identity.json                      0600  installation, machine and key
     relay.log                          0600  supervisor output; moved to relay.log.1 past 1 MiB
+    journal.db                         0600  events and command outcomes (SQLite); journal.db-journal while writing
     relay.sock                         0600  the supervisor's socket
     tmux/                              0700  the relay's tmux namespace
       tmux.sock                              the private tmux server's socket (tmux -S)
@@ -99,8 +100,8 @@ Unix socket paths are limited to 107 bytes on Linux. If `relay.sock` or
 user's alone with mode 0700. If even that is too long, attach exits with 3.
 
 Every relay directory and file must belong to the user, must not be a symbolic
-link, and directories must have mode 0700. `lock`, `identity.json` and
-`relay.log` must be regular files: a directory, named pipe, socket or device
+link, and directories must have mode 0700. `lock`, `identity.json`,
+`relay.log` and `journal.db` must be regular files: a directory, named pipe, socket or device
 there is refused. These files are opened with `O_NOFOLLOW` and `O_NONBLOCK`
 and checked again after the open, so the relay never waits on what it finds.
 The relay creates what is missing. It never changes or takes over a path that
@@ -146,10 +147,46 @@ A system that kills every process of a user when their last session ends
 (systemd-logind `KillUserProcesses=yes`, or no lingering for the user) also
 ends the supervisor. Most distributions do not do this by default.
 
+## Journal
+
+`internal/relay/journal` records each run generation's events, whether or not a
+controller is attached. Code that runs agents in the supervisor gets it from
+`Supervisor.Journal()`:
+
+- `Create` starts a run generation's stream. It is safe to repeat.
+- `Append` adds events, all or none, and returns once they are on disk. A source
+  key the stream has had is skipped, also after its event was deleted, so a
+  recorder that starts over after a restart repeats nothing. **On an error the
+  recorder must append the same events again before any later one.**
+- `Seal` ends the stream, after the run's last event. Subscriptions then finish.
+- `Begin` records a command by its operation ID before it is performed and
+  `Finish` its certain outcome. A retry gets the first outcome, or pending. An
+  operation that was pending when the relay died stays so: `Pending` lists them
+  for the successor to settle.
+
+Events are numbered from 1 per run generation, without gaps, and cursors are
+bound to the stream by a random token, so one from a lost journal is refused.
+Pages are read from disk as the controller acknowledges earlier ones: at most
+`eventWindow` pages of up to 512 KiB, or one larger event each, are in memory.
+An event of more than 16 MiB (less 2 KiB) on the wire is refused by `Append`.
+
+Events are deleted only when a controller acknowledges them, and the space goes
+back to the disk. Source keys stay until the stream is sealed, and streams and
+operations stay for good; they are small. Nothing unacknowledged is ever
+deleted. When less than 32 MiB is free, `Append` fails with `ErrLowDisk`,
+leaving room to record acknowledgements; any other failure is `ErrStorage`.
+Both show in `relay.status` until a write succeeds. A supervisor whose journal
+cannot be opened still starts, reports it as `failed`, and tries again at each
+use. It never replaces a damaged journal.
+
+A process killed while writing leaves a rollback file that the next open
+applies, so every confirmed event is kept and no part of an unconfirmed one.
+
 ## Operations served
 
-This version serves `relay.status`, which returns its instance, its software
-and its runs (none yet). Every other op is answered `unsupported_op` with
+This version serves `relay.status`, which returns its instance, its software,
+its runs (none yet) and the state of its journal; `run.subscribe`; and
+`operation.status`. It takes frames of up to 16 MiB. Every other op is answered `unsupported_op` with
 outcome `not_applied`. The relay looks ops up in a fixed table and never
 runs anything a peer sends.
 

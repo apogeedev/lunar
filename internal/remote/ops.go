@@ -1,6 +1,9 @@
 package remote
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Operations a relay serves in protocol version 1. A relay answers any other
 // Op with CodeUnsupportedOp and a NotApplied outcome, so a controller may try
@@ -21,7 +24,9 @@ const (
 	// OpSubscribe starts streaming a run generation's events from after a
 	// cursor. It is answered at once with an empty Reply; Batches then follow
 	// on the connection until the run generation ends or the connection does.
-	// Args: SubscribeArgs.
+	// A run generation is subscribed to once per connection. A relay that can
+	// no longer send its next event closes the connection rather than skip it,
+	// and answers the next subscription with the reason. Args: SubscribeArgs.
 	OpSubscribe = "run.subscribe"
 	// OpStop ends a run. Call.Operation is required. Args: none. Result:
 	// RunStatus.
@@ -51,7 +56,8 @@ type OperationArgs struct {
 }
 
 // SubscribeArgs say where to resume a run generation's events. An empty After
-// starts from its first event.
+// starts from its first event. After acknowledges what comes before it, as an
+// Ack that was lost would have, so it must be a cursor stored with its events.
 type SubscribeArgs struct {
 	After string `json:"after,omitempty"`
 }
@@ -82,4 +88,27 @@ type Status struct {
 	Instance string      `json:"instance"`
 	Software string      `json:"software,omitempty"`
 	Runs     []RunStatus `json:"runs"`
+	// Storage is the state of the relay's record of events. An older relay
+	// leaves it out.
+	Storage *Storage `json:"storage,omitempty"`
+}
+
+// States of a relay's storage.
+const (
+	StorageOK = "ok"
+	// StorageLowDisk means new events are refused until there is more room.
+	// Those already recorded are kept.
+	StorageLowDisk = "low_disk"
+	// StorageFailed means the last write failed, or the record cannot be read.
+	StorageFailed = "failed"
+)
+
+// Storage says whether a relay can record events.
+type Storage struct {
+	State   string `json:"state"`
+	Message string `json:"message,omitempty"`
+	// Since is when writes began to fail, if they have.
+	Since *time.Time `json:"since,omitempty"`
+	// Unacked counts the events kept for a controller to store.
+	Unacked uint64 `json:"unacked"`
 }

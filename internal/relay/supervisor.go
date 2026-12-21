@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/apogeedev/lunar/internal/relay/journal"
 	"github.com/apogeedev/lunar/internal/remote"
 )
 
@@ -50,6 +51,8 @@ type Options struct {
 	LiveWork func() bool
 	// Logf records what the supervisor does; nil discards it.
 	Logf func(format string, args ...any)
+	// Journal configures the relay's record of events.
+	Journal journal.Options
 }
 
 // Supervisor is a running relay: it holds the lock and listens on the socket
@@ -67,6 +70,10 @@ type Supervisor struct {
 	conns      map[*remote.Conn]struct{}
 	lastActive time.Time
 	served     int // connections ever accepted, to notice one during exit
+
+	journalMu sync.Mutex
+	journal   *journal.Journal // nil until it could be opened
+	stopped   bool             // the lock is being released: open it no more
 }
 
 // Start prepares the layout, takes the lock, removes a socket a dead
@@ -106,8 +113,17 @@ func Start(opts Options) (*Supervisor, error) {
 		if err := lock.record(os.Getpid()); err != nil {
 			return fmt.Errorf("record relay lock holder: %w", err)
 		}
+		// Runs of an earlier supervisor may be live, so a journal that cannot
+		// be opened, as on a full disk, does not keep the relay from starting.
+		// Its status says so, and each use tries again.
+		if _, err := s.Journal(); errors.Is(err, ErrUnsafe) {
+			return err
+		} else if err != nil {
+			opts.Logf("%v", err)
+		}
 		return s.listen()
 	}(); err != nil {
+		s.closeJournal()
 		lock.release()
 		return nil, err
 	}
@@ -217,11 +233,13 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}) {
 
 func (s *Supervisor) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
+	sess := &session{s: s, ready: make(chan struct{}), subscribed: map[remote.RunRef]bool{}}
 	conn, err := remote.Accept(ctx, c, remote.Config{
 		Identity: s.opts.Layout.Identity,
 		Instance: s.instance,
 		Software: s.opts.Software,
-		Handler:  remote.HandlerFunc(s.serveCall),
+		Limits:   remote.Limits{MaxFrame: remote.MaxFrameLimit},
+		Handler:  remote.HandlerFunc(sess.serveCall),
 	})
 	cancel()
 	s.mu.Lock()
@@ -235,6 +253,9 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 	s.conns[conn] = struct{}{}
 	s.mu.Unlock()
 	s.opts.Logf("controller attached (%d attached)", s.attached())
+	sess.conn = conn
+	close(sess.ready)
+	go sess.recordAcks()
 	go func() {
 		// A controller sends no events; take any so the connection's reader
 		// never waits on them.
@@ -257,14 +278,20 @@ func (s *Supervisor) attached() int {
 
 // serveCall answers the operations this relay serves. Ops are looked up here
 // by name; nothing a call carries is run.
-func (s *Supervisor) serveCall(_ context.Context, call remote.Call) (remote.Reply, error) {
+func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply, error) {
+	s := c.s
 	switch call.Op {
 	case remote.OpStatus:
-		res, err := json.Marshal(remote.Status{Instance: s.instance, Software: s.opts.Software, Runs: []remote.RunStatus{}})
+		res, err := json.Marshal(remote.Status{Instance: s.instance, Software: s.opts.Software,
+			Runs: []remote.RunStatus{}, Storage: s.storage(ctx)})
 		if err != nil {
 			return remote.Reply{}, err
 		}
 		return remote.Reply{Result: res}, nil
+	case remote.OpSubscribe:
+		return c.subscribe(ctx, call)
+	case remote.OpOperation:
+		return s.operation(ctx, call)
 	}
 	return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "this relay does not serve that operation")
 }
@@ -276,6 +303,7 @@ func (s *Supervisor) serveCall(_ context.Context, call remote.Call) (remote.Repl
 // attached connections are closed; an idle exit has none.
 func (s *Supervisor) Run(ctx context.Context) error {
 	defer s.lock.release()
+	defer s.closeJournal()
 	tick := min(max(s.opts.Idle/4, 10*time.Millisecond), 15*time.Second)
 	t := time.NewTicker(tick)
 	defer t.Stop()

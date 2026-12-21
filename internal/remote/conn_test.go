@@ -1397,3 +1397,60 @@ func TestConsumerMayChangeDeliveredEvents(t *testing.T) {
 		t.Fatalf("connection ended: %v %v", r.Err(), ctrl.Err())
 	}
 }
+
+func TestNextAck(t *testing.T) {
+	ctrl, r := mustPair(t, nil)
+	ctx := timeout(t)
+	a, b := RunRef{"r1", 1}, RunRef{"r2", 1}
+	for _, x := range []Batch{batch(a, 1, 1, `{}`), batch(a, 2, 1, `{}`), batch(b, 1, 1, `{}`)} {
+		if err := r.SendEvents(ctx, x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		x := <-ctrl.Events()
+		if err := ctrl.Ack(Ack{Run: x.Run, Seq: x.Events[0].Seq, Cursor: x.Cursor}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Each generation's latest ack arrives; an earlier one may be covered by it.
+	last := map[RunRef]uint64{}
+	for last[a] != 2 || last[b] != 1 {
+		got, err := r.NextAck(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Seq <= last[got.Run] || got.Cursor != fmt.Sprint("after-", got.Seq) {
+			t.Fatalf("ack %+v after %d", got, last[got.Run])
+		}
+		last[got.Run] = got.Seq
+	}
+	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := r.NextAck(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("with none left: %v", err)
+	}
+	ctrl.Close()
+	if _, err := r.NextAck(ctx); !errors.Is(err, ErrClosed) {
+		t.Fatalf("after the end: %v", err)
+	}
+}
+
+func TestReplySentPrecedesWhatFollows(t *testing.T) {
+	var relay *Conn
+	ready := make(chan struct{})
+	run := RunRef{"r1", 1}
+	raw, r := dialRaw(t, HandlerFunc(func(ctx context.Context, _ Call) (Reply, error) {
+		<-ready
+		return Reply{Sent: func() { go relay.SendEvents(context.Background(), batch(run, 1, 1, `{}`)) }}, nil
+	}), Limits{})
+	relay = r
+	close(ready)
+	raw.send(TypeCall, "c1", Call{Op: "x"})
+	if m := raw.next(); m.Type != TypeReply {
+		t.Fatalf("first message is %s", m.Type)
+	}
+	if m := raw.next(); m.Type != TypeEvents {
+		t.Fatalf("second message is %s", m.Type)
+	}
+}

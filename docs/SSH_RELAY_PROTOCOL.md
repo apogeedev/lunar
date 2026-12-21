@@ -148,10 +148,30 @@ and cursor must be those of the last event of a batch not yet acknowledged, and
 the `ack` releases that batch and every earlier one of its run generation. An
 acknowledgement inside a batch, with another cursor, or of a batch already
 acknowledged is refused by `Ack` without changing anything, and ends the
-connection (`malformed`) when received. After reconnecting, the
-controller subscribes from the cursor of its last acknowledged batch, so events
-it did not store are sent again and the local history deduplicates them by
-`sourceKey`.
+connection (`malformed`) when received.
+
+After reconnecting, the controller subscribes from the cursor it stored with its
+last events. That cursor also acknowledges everything before it, since the `ack`
+itself may have been lost, so it must never be one that is not stored durably.
+Events the controller did not store are sent again, and its history drops any
+it has by `seq` and `sourceKey`.
+
+A run generation is subscribed to once per connection. The relay never leaves an
+event out: when it cannot send the next one it closes the connection, and
+answers the next `run.subscribe` with the reason, each with outcome
+`not_applied`:
+
+| Code | Meaning | What the controller does |
+| --- | --- | --- |
+| `not_found`, `stale_generation` | The relay has no record of the run, or not of that generation | Ask `relay.status` and `operation.status` |
+| `history_gone` | The events after the cursor were acknowledged and deleted | Read the stored cursor again, as another process may have moved it. If it has not moved, events are missing: say so |
+| `unknown_cursor` | The cursor is from another record, as after the relay's state was lost | Events may be missing: say so |
+| `event_too_large` | The next event does not fit the negotiated `maxFrame` | Connect with `runsync.Limits` (16 MiB), which fits every event a relay records |
+| `storage_failed` | The relay cannot read its record | Retry later; see `storage` in `relay.status` |
+
+`internal/runsync` is the controller's side: `Client.Subscribe` resumes a run
+from the local store, and `Client.Run` stores each batch in one transaction with
+its cursor and acknowledges it only then.
 
 Event kinds and payloads follow package `runs` (`message`, `tool_call`,
 `request`, `resolved`, `status` and the rest). Payloads must be JSON objects and
@@ -161,11 +181,19 @@ are carried as they are, so runtime-specific fields pass through.
 
 | Op | Needs `operation` | Args | Result |
 | --- | --- | --- | --- |
-| `relay.status` | no | none | `Status`: instance and every run's `RunStatus` |
+| `relay.status` | no | none | `Status`: instance, every run's `RunStatus` and `storage` |
 | `run.launch` | yes | `LaunchArgs`; `run` names the run and generation | `RunStatus`, or pending while starting |
 | `operation.status` | no | `{"operation": ...}` | The operation's own reply or error; `not_found`/`not_applied` if it never arrived |
 | `run.subscribe` | no | `{"after": cursor}`; `run` names the run generation | empty, at once; batches follow |
 | `run.stop` | yes | none; `run` names the run generation | `RunStatus` |
+
+`storage` says whether the relay can record: `state` is `ok`, `low_disk` (new
+events are refused until there is room) or `failed`, with a `message`, `since`
+when writes began to fail, and `unacked`, the number of events it keeps for the
+controller. A relay from before it leaves it out.
+
+`operation.status` answers `storage_failed` with outcome `unknown`, never
+`not_found`, when the relay cannot read its record.
 
 An unknown op is answered `unsupported_op` with outcome `not_applied`, so a
 controller can try a newer op and fall back. `LaunchArgs.cwd` is a path on the

@@ -283,6 +283,10 @@ type Reply struct {
 	// Otherwise the operation is complete.
 	Pending bool            `json:"pending,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
+	// Sent, if set by a Handler, is called once the reply is queued, so that
+	// what it sends follows the reply. It must neither block nor use the
+	// connection itself; it may start a goroutine that does.
+	Sent func() `json:"-"`
 }
 
 // Event is one entry of a run's record as the relay read it. Kind and Payload
