@@ -198,8 +198,23 @@ journey: try {
   await until(() => page.locator(".stop-turn").isEnabled()); // answered, before unrouting
   request = null;
   await page.unroute("**/interrupt");
-  await page.waitForTimeout(1500);
 
+  step("Remote interrupt refusals");
+  const stop = page.locator(".stop-turn");
+  const notice = page.locator(".composer .notice");
+  for (const [error, status, message] of [
+    ["remote_unreachable", 503, "The machine can’t be reached. Nothing was interrupted."],
+    ["remote_machine_changed", 409, "The SSH destination leads to another machine now. Nothing was interrupted."],
+    ["remote_relay_unsupported", 409, "The relay on the machine is too old to interrupt the turn. Nothing was interrupted."],
+  ]) {
+    const refuse = (route) => route.fulfill({ status, json: { error } });
+    await page.route("**/interrupt", refuse);
+    await stop.click();
+    check(error + " explains why nothing was interrupted",
+      await until(async () => (await notice.textContent()) !== "") && (await notice.textContent()) === message);
+    await until(() => stop.isEnabled());
+    await page.unroute("**/interrupt", refuse);
+  }
   // Another tab queues after Escape was pressed and before it reaches Lunar.
   seed("append", one, [working]);
   await until(() => page.locator(".stop-turn").isVisible());

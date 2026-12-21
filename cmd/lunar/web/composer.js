@@ -606,6 +606,8 @@ export function composer(first, { activity, ended, record, show, sent }) {
       say(error.code === "stale" ? "Nothing was interrupted: the turn or its request changed."
         : error.code === "not_sent" ? "The interrupt wasn’t sent. Try again."
         : error.code === "remote_unreachable" ? "The machine can’t be reached. Nothing was interrupted."
+        : error.code === "remote_machine_changed" ? "The SSH destination leads to another machine now. Nothing was interrupted."
+        : error.code === "remote_relay_unsupported" ? "The relay on the machine is too old to interrupt the turn. Nothing was interrupted."
           : "Couldn’t confirm the interrupt.");
     }
   }
