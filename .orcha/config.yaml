@@ -6,7 +6,7 @@ dispatch:
 llm:
   base-url: http://localhost:8083
   model: gemma-4-12b-qat
-default_agent: claude
+default_agent: codex
 fallback_threshold: 80
 agents:
   - name: claude
