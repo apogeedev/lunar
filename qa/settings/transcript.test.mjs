@@ -1,9 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { blocks, countChanges, diffLines, elapsed, markdown, previewCall, runTimes, safeHref, shortDate, toolInput, transcript, withoutInstructions } from "../../cmd/lunar/web/transcript.js";
+import { blocks, countChanges, diffLines, elapsed, linkedLine, markdown, previewCall, runTimes, safeHref, shortDate, toolInput, transcript, withoutInstructions } from "../../cmd/lunar/web/transcript.js";
 
 const events = (...list) => list.map(([kind, payload], i) => ({ seq: i + 1, kind, payload }));
+
+test("file links jump only when the reader strips a line suffix", () => {
+  const cwd = "/srv/project";
+  for (const [target, path, line] of [
+    ["main.go:12", "/srv/project/main.go", 12],
+    ["/srv//project/./main.go:12:3", "/srv/project/main.go", 12],
+    ["./a%20b.js#L9C4", "/srv/project/a b.js", 9],
+    ["main.go#L3", "/srv/project/main.go#L3", null],
+    ["a%20b.js:8", "/srv/project/a b.js:8", null],
+    ["a%20b.js:8", "/srv/project/a%20b.js", 8],
+    ["a%3A8:8", "/srv/project/a:8", 8],
+    ["a%ZZ:10", "/srv/project/a%ZZ", 10],
+    ["main.go:0", "/srv/project/main.go", null],
+    ["main.go:999999999999999999999", "/srv/project/main.go", null],
+  ]) assert.equal(linkedLine(target, path, cwd), line, target);
+});
 
 test("partial text and the committed turn make one bubble, in first-seen order", () => {
   const items = transcript(events(

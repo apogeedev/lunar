@@ -219,7 +219,7 @@ try {
     check("a relative link opens from the run's folder", await until(() => openArgs().length > 3) && openArgs().slice(3).join("|") === join(data, "Board.md"), openArgs().join("|"));
     check("the page sends it as written", JSON.stringify(sentOpens.at(-1)) === JSON.stringify({ target: "./Board.md", run: one }), JSON.stringify(sentOpens.at(-1)));
     check("and stays at its address", page.url() === address, page.url());
-    const refused = page.waitForResponse((r) => r.url().endsWith("/api/files/open"));
+    const refused = page.waitForResponse((r) => r.url().endsWith("/api/files/open") && r.request().postDataJSON().target === "out.md");
     await file("the way out").click();
     check("a relative link that leads outside is refused", (await refused).status() === 403 && await until(async () => (await toast.textContent()).includes("only opens files in")));
     check("and opens nothing", openArgs().length === 4, openArgs().join("|"));
@@ -796,6 +796,135 @@ try {
   check("all three recover", await all("Working"), await states());
 
   if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "conversation.png") });
+
+  step("Remote file links in a synchronized conversation");
+  {
+    const card = (await api("/api/cards", { project, prompt: "Remote files" })).id;
+    const run = seed("start", card);
+    const target = "./main.go:72:4";
+    const path = "/srv/project/main.go";
+    const text = "package main\n" + "// fixture\n".repeat(70) +
+      'var html = "<img src=x onerror=window.filePwned=1>"\n// ' + "long".repeat(700) + "\n";
+    seed("append", run, [
+      say("files", "See [source](" + target + "), [slow](./slow.go) and [unavailable](./unavailable.go)."),
+      ["plan", { id: "plan", text: "See [plan source](./main.go#L72C4).", status: "proposed" }],
+      ...numbered(1, 50),
+    ]);
+    seed("end", run);
+    const remote = await context.newPage();
+    remote.on("pageerror", (error) => errors.push(String(error)));
+    await remote.addInitScript(() => {
+      window.copies = [];
+      Object.defineProperty(navigator, "clipboard", { value: {
+        async writeText(value) {
+          if (window.failCopy) throw new Error("fixture clipboard refused");
+          window.copies.push(value);
+        },
+      } });
+    });
+    await remote.route("**/api/ssh/machines", (route) => route.fulfill({ json: { machines: [
+      { id: "machine-1", label: "Fixture Linux", connected: true, state: "reachable" },
+    ] } }));
+    await remote.route("**/api/cards/" + card + "/runs/" + run, async (route) => {
+      const data = await (await route.fetch()).json();
+      await route.fulfill({ json: { ...data, run: { ...data.run, remote: { machine: "machine-1", cwd: "/srv/project" } } } });
+    });
+    let localOpens = 0;
+    let release;
+    let refusal;
+    const reads = [];
+    remote.on("request", (request) => { if (request.url().endsWith("/api/files/open")) localOpens++; });
+    await remote.route("**/api/files/read", async (route) => {
+      const request = route.request();
+      const body = request.postDataJSON();
+      reads.push({ body, session: request.headers()["x-lunar-session"] });
+      if (body.target === "./slow.go") {
+        await new Promise((done) => { release = done; });
+        return route.fulfill({ json: { path: "/srv/project/slow.go", text: "Late contents" } }).catch(() => {});
+      }
+      if (body.target === "./unavailable.go") return route.fulfill(refusal);
+      return route.fulfill({ json: { path, text } });
+    });
+    await remote.goto(server.url + "/#conversation=" + card + "&run=" + run);
+    await remote.locator(".remote-machine").getByText("Fixture Linux").waitFor();
+    const reader = remote.getByRole("dialog", { name: "Remote file" });
+    const source = reader.getByRole("region", { name: "File contents" });
+    const remoteReading = remote.locator(".reading");
+    const fileLink = (name) => remote.getByRole("button", { name, exact: true });
+    const startRead = async (name) => {
+      await fileLink(name).scrollIntoViewIfNeeded();
+      await fileLink(name).focus();
+      const top = await remoteReading.evaluate((node) => node.scrollTop);
+      await remote.keyboard.press("Enter");
+      return top;
+    };
+    const top = await startRead("source");
+    await reader.getByText(path, { exact: true }).waitFor();
+    check("a remote link uses the guarded reader with the original target and run", reads[0].session &&
+      JSON.stringify(reads[0].body) === JSON.stringify({ target, run }) && localOpens === 0);
+    check("the modal identifies the machine and full path", await reader.getByText("Fixture Linux", { exact: true }).isVisible());
+    check("the source stays inert and has lexical highlighting", await source.locator("code").textContent() === text &&
+      await source.locator(".source-keyword").count() > 0 && await source.locator("img").count() === 0 &&
+      await remote.evaluate(() => !window.filePwned));
+    check("the referenced line is numbered, highlighted and in view", await source.locator("pre[data-line='72']").count() === 1 &&
+      (await source.locator(".remote-file-lines").textContent()).split("\n")[71] === "72" &&
+      await source.evaluate((node) => {
+        const height = parseFloat(getComputedStyle(node.querySelector("code")).lineHeight);
+        return node.scrollTop > 0 && height * 71 >= node.scrollTop && height * 72 <= node.scrollTop + node.clientHeight;
+      }));
+    await fileLink("Copy contents").click();
+    await fileLink("Copy path").click();
+    check("copy buttons use the full original contents and path", await remote.evaluate(([text, path]) =>
+      window.copies.length === 2 && window.copies[0] === text && window.copies[1] === path, [text, path]));
+    await remote.evaluate(() => { window.failCopy = true; });
+    await fileLink("Copy path").click();
+    check("a clipboard refusal is reported in the modal", await reader.getByText("Couldn’t copy the file path.").isVisible());
+    await remote.keyboard.press("Escape");
+    check("Escape restores focus and the transcript scroll position", await until(() => focused(fileLink("source"))) &&
+      Math.abs(await remoteReading.evaluate((node) => node.scrollTop) - top) < 2);
+
+    await remote.setViewportSize({ width: 400, height: 540 });
+    await startRead("plan source");
+    await source.waitFor();
+    check("a plan link uses the same viewer and parses hash anchors", reads.at(-1).body.target === "./main.go#L72C4" &&
+      await source.locator("pre[data-line='72']").count() === 1);
+    const bounds = await reader.boundingBox();
+    check("a long line scrolls inside the narrow dialog", bounds.x >= 0 && bounds.x + bounds.width <= 400 &&
+      await reader.evaluate((node) => node.scrollWidth <= node.clientWidth) &&
+      await source.evaluate((node) => node.scrollWidth > node.clientWidth));
+    await fileLink("Close").click();
+
+    for (const [error, status, message] of [
+      ["remote_unreachable", 503, "The target is offline."],
+      ["file_not_found", 404, "That file doesn’t exist"],
+      ["file_not_allowed", 403, "This path is unsafe"],
+      ["file_too_large", 413, "That file is too large"],
+      ["file_not_text", 422, "That file isn’t UTF-8 text."],
+    ]) {
+      refusal = { status, json: { error } };
+      await startRead("unavailable");
+      const shown = await reader.getByText(message, { exact: false }).waitFor({ timeout: 3000 }).then(() => true, () => false);
+      check(error + " has a specific message and disables copy", shown &&
+        await fileLink("Copy contents").isDisabled() && await fileLink("Copy path").isDisabled());
+      await remote.keyboard.press("Escape");
+      await reader.waitFor({ state: "detached" });
+    }
+
+    for (const retire of [false, true]) {
+      release = null;
+      await startRead("slow");
+      if (!await until(() => release !== null)) throw new Error("the slow file request did not arrive");
+      const failed = remote.waitForEvent("requestfailed", { predicate: (request) => request.url().endsWith("/api/files/read") });
+      if (retire) await remote.evaluate(async () => (await import("/adapter.js")).retirePage());
+      else await remote.keyboard.press("Escape");
+      const aborted = (await failed).failure()?.errorText.includes("ABORTED");
+      release();
+      await reader.waitFor({ state: "detached" });
+      check(retire ? "profile retirement aborts the file read" : "closing aborts the read and discards its late reply",
+        aborted && await remote.getByText("Late contents", { exact: true }).count() === 0);
+    }
+    await remote.close();
+  }
 
   step("A live agent of a removed project");
   await fetch(`${server.url}/api/projects/${project}`, { method: "DELETE" });

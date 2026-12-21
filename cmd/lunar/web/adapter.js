@@ -274,6 +274,12 @@ export async function openFile(target, run) {
   await session("/api/files/open", jsonAs("POST", { target, run }));
 }
 
+// The remote reader resolves the original link under the run's authorized roots.
+export async function readRemoteFile(target, run, signal) {
+  const response = await session("/api/files/read", { ...json({ target, run }), signal }, () => signal.throwIfAborted());
+  return response.json();
+}
+
 export async function endRun(run) {
   return (await session(`${runPath(run)}/end`, bounded({ method: "POST" }))).json();
 }

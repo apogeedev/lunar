@@ -374,12 +374,35 @@ const unlinked = (nodes) => nodes.flatMap((node) => !node.children ? node
 // Whether a link's target is a local path, absolute or relative: neither empty, nor
 // another host, an anchor, a query or a URL with a scheme. The line it may end in
 // goes first, as main.go:12 would otherwise have the scheme "main.go:".
+const FILE_LINE = /(?::(\d+)(?::\d+)?|#L(\d+)(?:C\d+)?)$/;
+
 function isPath(target) {
-  const path = target.trim().replace(/(?::\d+(?::\d+)?|#L\d+(?:C\d+)?)$/, "");
+  const path = target.trim().replace(FILE_LINE, "");
   return path !== "" && !/^(\/\/|[#?]|[a-z][a-z\d+.-]*:)/i.test(path);
 }
 
-// Inline nodes: plain strings and { type, ... }. A link to a local path is a file,
+// Detect an anchor only if the reader opened the spelling with the suffix
+// stripped. It tries literal paths and percent-decoded spellings as well.
+export function linkedLine(target, path, cwd) {
+  const anchor = FILE_LINE.exec(target);
+  if (!anchor) return null;
+  const absolute = (name) => "/" + (name.startsWith("/") ? name : `${cwd}/${name}`)
+    .split("/").filter((part) => part && part !== ".").join("/");
+  const bare = target.slice(0, anchor.index);
+  const line = Number(anchor[1] ?? anchor[2]);
+  if (line < 1 || !Number.isSafeInteger(line)) return null;
+  if (path === absolute(target)) return null;
+  if (path === absolute(bare)) return line;
+  try {
+    if (path === absolute(decodeURIComponent(target))) return null;
+    if (path === absolute(decodeURIComponent(bare))) return line;
+  } catch {
+    // An invalid percent escape can still be part of a literal filename.
+  }
+  return null;
+}
+
+// Inline nodes: plain strings and { type, ... }. A link to a path is a file,
 // with its target as written; the server decides what it opens.
 export function inline(text) {
   const out = [];

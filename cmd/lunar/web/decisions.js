@@ -276,7 +276,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
       ...(text ? [el("p", { class: "decision-text" }, text)] : []),
       ...(payload.command ? [code(String(payload.command))] : []),
       ...(payload.type !== "plan" ? []
-        : [payload.plan ? rich(payload.plan, run.id) : el("p", {}, "The plan text is unavailable.")]),
+        : [payload.plan ? rich(payload.plan, run) : el("p", {}, "The plan text is unavailable.")]),
       ...(payload.type === "plan" && payload.actions && !payload.actions.includes("approved")
         ? [el("p", {}, "Lunar can’t approve from this dialog. To approve, use the runtime’s terminal.")] : []),
       rows.length ? el("ul", { class: "decision-choices" }, ...rows)

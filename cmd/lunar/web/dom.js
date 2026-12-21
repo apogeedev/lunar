@@ -24,6 +24,17 @@ export function button(text, attrs, onClick) {
   return node;
 }
 
+// A streamed message may replace its links while a modal has the keyboard.
+export function linkFocus(link, fallback) {
+  const row = link.closest("article, .decision");
+  const matching = () => [...row?.querySelectorAll(".file-link") ?? []].filter((other) => other.title === link.title);
+  const index = matching().indexOf(link);
+  return () => {
+    const target = link.isConnected ? link : matching()[index];
+    (target?.checkVisibility() ? target : fallback).focus({ preventScroll: true });
+  };
+}
+
 // Pointer clicks the browser counts as one double click share a sequence. A click
 // made with the keyboard has none.
 let sequence = null;

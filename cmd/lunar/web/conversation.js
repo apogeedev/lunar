@@ -5,10 +5,11 @@ import { decideTrust, loadCard, loadCardRun, loadEvents, loadInteraction, loadLa
 import { composer } from "./composer.js";
 import { HEADINGS, confirmedAnswers, recapChoices, resolvedHeading, unconfirmed } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
-import { ARROW, clickSequence, icon } from "./dom.js";
+import { ARROW, clickSequence, icon, linkFocus } from "./dom.js";
 import { profileButton } from "./profile-menu.js";
 import { UNSUPPORTED } from "./followup.js";
 import { FOLDER, MODES, ROUND } from "./launcher.js";
+import { showRemoteFile } from "./remote-file.js";
 import { blocks, countChanges, diffLines, elapsed, looksLikeDiff, markdown, previewCall, shortDate, toolInput, transcript, withoutInstructions } from "./transcript.js";
 
 const RUNS_MS = 2000;
@@ -372,7 +373,10 @@ function inlineNodes(nodes, run) {
       // Without a run, a relative path has no folder to start from.
       if (!run && !node.target.startsWith("/")) return ["[", ...inlineNodes(node.children, run), `](${node.target})`];
       const button = el("button", { type: "button", class: "file-link", title: node.target }, ...inlineNodes(node.children, run));
-      button.addEventListener("click", () => openLinked(node.target, run));
+      if (run?.remote) {
+        button.setAttribute("aria-haspopup", "dialog");
+        button.addEventListener("click", () => view?.openRemoteFile(run, node.target, button));
+      } else button.addEventListener("click", () => openLinked(node.target, run?.id));
       return button;
     }
     return el(node.type, {}, ...inlineNodes(node.children, run));
@@ -398,8 +402,8 @@ function blockNodes(nodes, run) {
   });
 }
 
-// `run` is the ID of the run the text is from, if any: its files may be opened, and
-// relative links start from its folder.
+// `run` is the run the text is from, if any. Its location determines how its file
+// links are opened, and relative links start from its folder.
 export const rich = (text, run) => el("div", { class: "markdown" }, ...blockNodes(markdown(text), run));
 const code = (text) => el("pre", { tabindex: "0" }, el("code", {}, text));
 const diff = (lines) => el("pre", { class: "diff", tabindex: "0" },
@@ -520,12 +524,13 @@ function answerRecap(questions, answers) {
 const planStatus = { approved: "Plan approved", declined: "Plan declined" };
 
 // The read-only record of a request: what was asked and what was confirmed.
-function requestBody({ request, resolved }, { id, runtime }, ended) {
+function requestBody({ request, resolved }, run, ended) {
+  const { runtime } = run;
   const out = [el("h3", {}, resolved ? resolvedHeading(runtime, request, resolved) : HEADINGS[request.type] ?? HEADINGS.selection)];
   const { offered, given } = recapChoices(runtime, request, resolved);
   if (request.title) out.push(el("p", {}, request.title));
   if (request.command) out.push(code(String(request.command)));
-  if (request.plan) out.push(rich(request.plan, id));
+  if (request.plan) out.push(rich(request.plan, run));
   else if (request.type === "plan") out.push(el("p", {}, "The plan text is unavailable."));
   if (request.questions) out.push(...answerRecap(request.questions, resolved && confirmedAnswers(runtime, request, resolved)));
   else if (given) out.push(el("button", { type: "button", class: "given", disabled: "" }, given));
@@ -552,9 +557,9 @@ function itemBody(item, run, ended) {
       // What the user typed is shown as typed, without the instructions Lunar adds
       // to a bug report; the agent writes Markdown.
       ...item.parts.map((part) => part.type === "image" ? placeholder()
-        : item.role === "user" ? el("p", { class: "typed" }, withoutInstructions(part.text)) : rich(part.text, run.id)),
+        : item.role === "user" ? el("p", { class: "typed" }, withoutInstructions(part.text)) : rich(part.text, run)),
     ];
-    case "plan": return [el("h3", {}, planStatus[item.status] ?? "Plan"), rich(item.text ?? "Plan text is unavailable.", run.id)];
+    case "plan": return [el("h3", {}, planStatus[item.status] ?? "Plan"), rich(item.text ?? "Plan text is unavailable.", run)];
     case "request": return requestBody(item, run, ended);
     default: return [el("p", {}, item.text)];
   }
@@ -933,6 +938,7 @@ function conversation(card, pinned, run) {
   let reading = false;
   let loaded = false;
   let follow = true;
+  let viewer;
   const nodes = new Map(); // every key of an item -> { node, signature }
   // The recorded items in order, as [{ node, user }], `user` being the event of a
   // user message.
@@ -1037,6 +1043,7 @@ function conversation(card, pinned, run) {
   const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
   let lastTop = 0;
   const toEnd = () => {
+    if (viewer?.open) return;
     scroller.scrollTop = scroller.scrollHeight;
     lastTop = scroller.scrollTop;
   };
@@ -1086,12 +1093,13 @@ function conversation(card, pinned, run) {
     // The event of a scroll up may still be on its way.
     if (scroller.scrollTop < lastTop && !atBottom()) follow = false;
     const top = scroller.getBoundingClientRect().top;
-    const held = follow ? [] : [...scroller.querySelectorAll("[data-anchor]")]
+    const following = follow && !viewer?.open;
+    const held = following ? [] : [...scroller.querySelectorAll("[data-anchor]")]
       .filter((node) => node.checkVisibility())
       .map((node) => ({ node, box: node.getBoundingClientRect() }))
       .filter(({ box }) => box.bottom > top);
     change();
-    if (follow) toEnd();
+    if (following) toEnd();
     else {
       const left = held.filter(({ node }) => node.isConnected && node.checkVisibility());
       // Earlier messages go in below a divider, and earlier calls below the head
@@ -1336,7 +1344,7 @@ function conversation(card, pinned, run) {
     const remote = run.remote;
     if (!remote) return;
     remoteLocation.hidden = false;
-    const name = snapshot?.label || snapshot?.destination || remote.machine;
+    const name = machineName(remote.machine);
     setText(machine, name);
     machine.title = name;
     setText(directory, remote.cwd);
@@ -1353,13 +1361,20 @@ function conversation(card, pinned, run) {
     setText(connectionDetails, `Last sync · ${date(snapshot?.lastSync) ?? "No sync recorded"}\nNext retry · ${date(snapshot?.nextRetry) ?? "None scheduled"}`);
   }
 
+  function machineName(id) {
+    const saved = machines.find((machine) => machine.id === id);
+    return saved?.label || saved?.destination || id;
+  }
+
+  let machines = [];
   async function readMachine() {
     const { run, ended } = current;
     if (readingMachine || Date.now() - machineReadAt < RUNS_MS || ended && machineReadAt) return;
     readingMachine = true;
     try {
-      const machines = await liveRemote.machines();
+      const saved = await liveRemote.machines();
       if (closed) return;
+      machines = saved;
       snapshot = machines.find(({ id }) => id === run.remote.machine);
       paintRemote();
     } catch (error) {
@@ -1485,8 +1500,19 @@ function conversation(card, pinned, run) {
   };
   current.header = header;
   current.focus = () => details.focus();
+  current.openRemoteFile = (origin, target, opener) => {
+    viewer?.close();
+    viewer = showRemoteFile({
+      run: origin,
+      target,
+      machine: machineName(origin.remote.machine),
+      restoreFocus: linkFocus(opener, scroller),
+      onClose: () => { viewer = null; },
+    });
+  };
   current.close = () => {
     closed = true;
+    viewer?.close();
     clearTimeout(timer);
     clearInterval(clock);
     banner.close();

@@ -918,6 +918,55 @@ dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset:
 .markdown :is(ul, ol) { padding-left: 22px; list-style: revert; }
 /* A button, as its target is no address, with the look of a link. */
 .markdown .file-link { display: inline; padding: 0; background: none; border: 0; border-radius: 2px; color: LinkText; overflow-wrap: anywhere; text-align: left; text-decoration: underline; white-space: inherit; }
+
+dialog.remote-file {
+  width: min(760px, calc(100vw - 24px));
+  max-height: min(680px, calc(100dvh - 24px));
+  padding: 0;
+}
+
+.remote-file[open] { display: flex; flex-direction: column; }
+.remote-file .dialog-strip { justify-content: space-between; padding-inline: 12px; }
+.remote-file-location { padding: 8px 12px; max-height: 25vh; overflow: auto; }
+.remote-file-path { white-space: pre-wrap; color: var(--muted); }
+.remote-file-source {
+  display: grid;
+  grid-template-columns: max-content minmax(max-content, 1fr);
+  min-height: 0;
+  overflow: auto;
+  border-block: 1px solid var(--line);
+  background: var(--board);
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  tab-size: 4;
+}
+
+.remote-file-source[hidden] { display: none; }
+.remote-file-source pre { font: inherit; white-space: pre; }
+.remote-file-source code { font: inherit; }
+.remote-file-lines {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  padding: 0 8px;
+  border-right: 1px solid var(--line);
+  background: var(--band);
+  color: var(--muted);
+  text-align: right;
+  user-select: none;
+}
+
+.remote-file-code { padding: 0 10px; }
+.remote-file-code[data-line] {
+  background: linear-gradient(var(--sand), var(--sand)) no-repeat 0 calc(var(--linked-line) * 1.5em) / 100% 1.5em;
+}
+.remote-file-code .source-comment { color: var(--muted); }
+.remote-file-code .source-keyword { color: #57428b; font-weight: 600; }
+.remote-file-code .source-string { color: var(--work-text); }
+.remote-file-code .source-number { color: var(--review-text); }
+.remote-file-footer, .remote-file-footer > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.remote-file-footer { justify-content: space-between; padding: 8px 12px; }
+.remote-file-status { color: var(--muted); }
+.remote-file :focus-visible { outline: 2px solid var(--work); outline-offset: -2px; }
 .markdown blockquote { padding-left: 10px; border-left: 3px solid var(--line); color: var(--muted); }
 .markdown code, .conversation pre { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .conversation pre { max-height: 360px; overflow: auto; padding: 8px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 6px; white-space: pre-wrap; }
