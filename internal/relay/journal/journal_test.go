@@ -587,8 +587,9 @@ func TestOperationsAreBegunOnce(t *testing.T) {
 	if r, begun, err := j.Begin(ctx, retry); err != nil || begun || !r.Pending {
 		t.Fatalf("retry: %+v %v %v", r, begun, err)
 	}
-	if ids, err := j.Pending(ctx); err != nil || !reflect.DeepEqual(ids, []string{"op1"}) {
-		t.Fatalf("pending: %v %v", ids, err)
+	left := []remote.Call{{Op: call.Op, Operation: "op1", Run: call.Run}}
+	if calls, err := j.Pending(ctx); err != nil || !reflect.DeepEqual(calls, left) {
+		t.Fatalf("pending: %+v %v", calls, err)
 	}
 	other := call
 	other.Args = json.RawMessage(`{"cwd":"/b","runtime":"x"}`)

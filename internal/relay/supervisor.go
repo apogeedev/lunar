@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/relay/journal"
 	"github.com/apogeedev/lunar/internal/remote"
 )
@@ -53,6 +53,10 @@ type Options struct {
 	Logf func(format string, args ...any)
 	// Journal configures the relay's record of events.
 	Journal journal.Options
+	// Adapters are the runtimes this relay can run, by name. Without any it
+	// runs no agents: it neither serves run.launch and run.stop nor announces
+	// them.
+	Adapters map[string]launch.Adapter
 }
 
 // Supervisor is a running relay: it holds the lock and listens on the socket
@@ -74,6 +78,8 @@ type Supervisor struct {
 	journalMu sync.Mutex
 	journal   *journal.Journal // nil until it could be opened
 	stopped   bool             // the lock is being released: open it no more
+
+	agents *agents // nil without adapters
 }
 
 // Start prepares the layout, takes the lock, removes a socket a dead
@@ -121,14 +127,26 @@ func Start(opts Options) (*Supervisor, error) {
 		} else if err != nil {
 			opts.Logf("%v", err)
 		}
+		if len(opts.Adapters) > 0 {
+			s.agents = newAgents(l, opts.Adapters, s.Journal, opts.Logf)
+			s.agents.start()
+		}
 		return s.listen()
 	}(); err != nil {
+		s.stopAgents()
 		s.closeJournal()
 		lock.release()
 		return nil, err
 	}
 	opts.Logf("relay %s (%s) instance %s listening on %s", l.Key, opts.Hint, s.instance, l.Socket)
 	return s, nil
+}
+
+// stopAgents ends the work on the agents, which go on in tmux.
+func (s *Supervisor) stopAgents() {
+	if s.agents != nil {
+		s.agents.stop()
+	}
 }
 
 // Instance is this supervisor process's ID, new on every start.
@@ -234,11 +252,15 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}) {
 func (s *Supervisor) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
 	sess := &session{s: s, ready: make(chan struct{}), staging: make(chan struct{}, 1), subscribed: map[remote.RunRef]bool{}}
+	capabilities := []string{remote.CapabilityPaths}
+	if s.agents != nil {
+		capabilities = append(capabilities, remote.CapabilityRuns)
+	}
 	conn, err := remote.Accept(ctx, c, remote.Config{
 		Identity:     s.opts.Layout.Identity,
 		Instance:     s.instance,
 		Software:     s.opts.Software,
-		Capabilities: []string{remote.CapabilityPaths},
+		Capabilities: capabilities,
 		Limits:       remote.Limits{MaxFrame: remote.MaxFrameLimit},
 		Handler:      remote.HandlerFunc(sess.serveCall),
 	})
@@ -283,12 +305,24 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 	s := c.s
 	switch call.Op {
 	case remote.OpStatus:
-		res, err := json.Marshal(remote.Status{Instance: s.instance, Software: s.opts.Software,
-			Runs: []remote.RunStatus{}, Storage: s.storage(ctx)})
-		if err != nil {
-			return remote.Reply{}, err
+		st := remote.Status{Instance: s.instance, Software: s.opts.Software, Runs: []remote.RunStatus{}, Storage: s.storage(ctx)}
+		if s.agents != nil {
+			list, err := s.agents.statuses(ctx)
+			if err != nil {
+				// Not an empty list: that would say there are no runs.
+				return remote.Reply{}, failure(remote.CodeStorage, remote.NotApplied, err)
+			}
+			st.Runs = list
 		}
-		return remote.Reply{Result: res}, nil
+		return marshalReply(st)
+	case remote.OpLaunch:
+		if s.agents != nil {
+			return s.agents.launch(ctx, call)
+		}
+	case remote.OpStop:
+		if s.agents != nil {
+			return s.agents.stopRun(ctx, call)
+		}
 	case remote.OpSubscribe:
 		return c.subscribe(ctx, call)
 	case remote.OpOperation:
@@ -309,6 +343,7 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 func (s *Supervisor) Run(ctx context.Context) error {
 	defer s.lock.release()
 	defer s.closeJournal()
+	defer s.stopAgents()
 	tick := min(max(s.opts.Idle/4, 10*time.Millisecond), 15*time.Second)
 	t := time.NewTicker(tick)
 	defer t.Stop()
@@ -347,7 +382,7 @@ func (s *Supervisor) idle() bool {
 	s.mu.Lock()
 	quiet := s.pending == 0 && len(s.conns) == 0 && time.Since(s.lastActive) >= s.opts.Idle
 	s.mu.Unlock()
-	return quiet && !s.opts.LiveWork()
+	return quiet && !s.opts.LiveWork() && (s.agents == nil || !s.agents.busy())
 }
 
 // exitIfStillIdle unlinks the socket, so that new attaches start a successor,

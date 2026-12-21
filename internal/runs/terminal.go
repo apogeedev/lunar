@@ -39,6 +39,8 @@ type Terminal struct {
 	// the first one.
 	screen string
 	height int
+	// separator is what stands between the rows in screen.
+	separator string
 	// generation is the pane output generation at the styled capture inspected
 	// by Solid. A subsequent redraw invalidates the observation.
 	generation string
@@ -102,9 +104,10 @@ func (t *Terminal) run(ctx context.Context, stdin string, args ...string) (strin
 }
 
 // readRows is a tmux script that puts every visible row into a pane option, by
-// position. Copy mode is the one way formats can read a given row. The rows are
-// separated by a control character, which no cell can show.
-func (t *Terminal) readRows(option string, height int) string {
+// position. Copy mode is the one way formats can read a given row. separator is a
+// token, which no screen can have anticipated. A control character would not do:
+// tmux 3.4 prints one as an escape, so what was printed would never compare equal.
+func (t *Terminal) readRows(option, separator string, height int) string {
 	target := " -t " + t.pane.PaneID
 	var b strings.Builder
 	b.WriteString("copy-mode" + target + "\n")
@@ -112,7 +115,7 @@ func (t *Terminal) readRows(option string, height int) string {
 	b.WriteString("set-option -p" + target + " -F " + option + " \"#{copy_cursor_line}\"\n")
 	for range height - 1 {
 		b.WriteString("send-keys" + target + " -X cursor-down\n")
-		b.WriteString("set-option -p" + target + " -a -F " + option + " \"\x01#{copy_cursor_line}\"\n")
+		b.WriteString("set-option -p" + target + " -a -F " + option + " \"" + separator + "#{copy_cursor_line}\"\n")
 	}
 	b.WriteString("send-keys" + target + " -X cancel\n")
 	return b.String()
@@ -149,7 +152,7 @@ func (t *Terminal) Frame(ctx context.Context) (string, error) {
 	script := "if-shell -F" + target + " '" + t.readable(height) + "' {\n" +
 		"capture-pane -p -J" + target + "\n" +
 		"display-message -p " + name + "\n" +
-		t.readRows(option, height) +
+		t.readRows(option, name, height) +
 		"display-message -p" + target + " \"#{" + option + "}\"\n" +
 		"set-option -p -u" + target + " " + option + "\n" +
 		"display-message -p " + done + "\n}\n"
@@ -161,7 +164,7 @@ func (t *Terminal) Frame(ctx context.Context) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("unrecognized capture: %w", ErrUncertain)
 	}
-	t.screen, t.height = strings.TrimSuffix(screen, "\n"), height
+	t.screen, t.height, t.separator = strings.TrimSuffix(screen, "\n"), height, name
 	t.generation, t.styled = "", ""
 	return frame, nil
 }
@@ -201,7 +204,7 @@ func (t *Terminal) unchanged(ctx context.Context, command string) (string, error
 	seen, now := "@"+name+"_seen", "@"+name+"_now"
 	script := "set-option -p" + target + " " + seen + " " + quoted(t.screen) + "\n" +
 		"if-shell -F" + target + " '" + t.readable(t.height) + "' {\n" +
-		t.readRows(now, t.height) +
+		t.readRows(now, t.separator, t.height) +
 		"if-shell -F" + target + " '" + t.writeGuard(now, seen) + "' {\n" +
 		command + "\ndisplay-message -p " + done + "\n}\n}\n" +
 		"set-option -p -u" + target + " " + seen + "\n" +

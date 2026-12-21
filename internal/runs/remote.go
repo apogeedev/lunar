@@ -191,7 +191,9 @@ func (r Run) LaunchIdentity() (remote.LaunchIdentity, error) {
 	return id, id.Validate()
 }
 
-// LaunchArgs are what the relay is asked to start a remote run with.
+// LaunchArgs are what the relay is asked to start a remote run with, apart from
+// its first message and Lunar's context, which the caller adds: the same ones
+// every time the launch is sent.
 func (r Run) LaunchArgs() remote.LaunchArgs {
 	var cwd string
 	if r.Remote != nil {

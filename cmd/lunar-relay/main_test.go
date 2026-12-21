@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/apogeedev/lunar/internal/relay"
+	"github.com/apogeedev/lunar/internal/relayfixture"
 	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/tmuxtest"
 	"golang.org/x/sys/unix"
@@ -27,7 +28,14 @@ import (
 // it runs the command line it was given, so attach spawns this binary as the
 // supervisor exactly as the real one spawns itself. Each test gives the
 // processes a disposable home directory, which holds all their state.
+//
+// With LUNAR_RELAY_TEST_AGENTS set as well, that relay runs the scripted runtime,
+// whose agents are this binary too.
 func TestMain(m *testing.M) {
+	relayfixture.RunIfAgent()
+	if os.Getenv("LUNAR_RELAY_TEST_AGENTS") == "1" {
+		adapters = relayfixture.Adapters
+	}
 	if os.Getenv("LUNAR_RELAY_TEST_MAIN") == "1" {
 		main()
 	}
@@ -86,14 +94,14 @@ const (
 	shortIdle = time.Second
 )
 
-func attach1(t *testing.T, home string, id remote.Identity, hint string, idle time.Duration) *attached {
+func attach1(t *testing.T, home string, id remote.Identity, hint string, idle time.Duration, env ...string) *attached {
 	t.Helper()
 	args := []string{"attach", "--installation", id.Installation, "--machine", id.Machine, "--idle", idle.String()}
 	if hint != "" {
 		args = append(args, "--hint", hint)
 	}
 	cmd := exec.Command(os.Args[0], args...)
-	cmd.Env = append(os.Environ(), "LUNAR_RELAY_TEST_MAIN=1", "HOME="+home)
+	cmd.Env = append(append(os.Environ(), "LUNAR_RELAY_TEST_MAIN=1", "HOME="+home), env...)
 	a := &attached{cmd: cmd, stderr: &bytes.Buffer{}}
 	var err error
 	if a.stdin, err = cmd.StdinPipe(); err != nil {

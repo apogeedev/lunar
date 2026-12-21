@@ -17,13 +17,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apogeedev/lunar/internal/relayfixture"
 	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/tmuxtest"
 )
 
 // TestMain lets the test binary stand in for a process of another user: with
 // LUNAR_RELAY_TEST_LISTEN set it listens on that socket until killed.
+// It is also the scripted agent of the runs started here.
 func TestMain(m *testing.M) {
+	relayfixture.RunIfAgent()
 	if path := os.Getenv("LUNAR_RELAY_TEST_LISTEN"); path != "" {
 		ln, err := net.Listen("unix", path)
 		if err != nil {
@@ -135,6 +138,7 @@ func TestNewLayout(t *testing.T) {
 		IDFile:     "/home/dev/.local/state/lunar-relay/" + k + "/identity.json",
 		Log:        "/home/dev/.local/state/lunar-relay/" + k + "/relay.log",
 		Journal:    "/home/dev/.local/state/lunar-relay/" + k + "/journal.db",
+		Runs:       "/home/dev/.local/state/lunar-relay/" + k + "/runs",
 		TmuxDir:    "/home/dev/.local/state/lunar-relay/" + k + "/tmux",
 		SocketDir:  "/home/dev/.local/state/lunar-relay/" + k,
 		Socket:     "/home/dev/.local/state/lunar-relay/" + k + "/relay.sock",

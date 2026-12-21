@@ -154,6 +154,7 @@ display text only. It appears in the process listing as
     identity.json                      0600  installation, machine and key
     relay.log                          0600  supervisor output; moved to relay.log.1 past 1 MiB
     journal.db                         0600  events and command outcomes (SQLite); journal.db-journal while writing
+    runs/                              0700  the run store (db.sqlite) and the claims of its processes
     relay.sock                         0600  the supervisor's socket
     tmux/                              0700  the relay's tmux namespace
       tmux.sock                              the private tmux server's socket (tmux -S)
@@ -197,8 +198,9 @@ identity.
   replaces the socket, the supervisor notices within a quarter of the idle
   time (at most 15 s) and listens again at the path.
 - **Idle exit.** A supervisor exits after `--idle` with no attached controller,
-  no handshake in progress, and no live work. Live work currently means its
-  private tmux server answers on `tmux.sock`; a doubt counts as live. To exit,
+  no handshake in progress, and no live work. Live work means that its private
+  tmux server answers on `tmux.sock` (a doubt counts as live), a command is not
+  settled, or a run is live or its last events are not all in the journal. To exit,
   it first unlinks its socket, so that new attaches start a successor. It
   keeps serving its backlog for 100 ms, then closes its listener and waits for
   its accept loop to finish, so that a connection accepted at that moment is
@@ -251,12 +253,64 @@ hide it. A supervisor whose journal cannot be opened still starts, reports it as
 A process killed while writing leaves a rollback file that the next open
 applies, so every confirmed event is kept and no part of an unconfirmed one.
 
+## Agents
+
+`internal/relay/agents.go` runs agents with the run store and controller Lunar
+uses for local runs (`internal/runs`, `internal/launch`), in the relay's state
+directory and on its private tmux socket. No board is read or kept here: each run
+stands in for its own card, and `launch.Controller.LaunchPrepared` starts it
+from the launch's fields alone. The machine needs `tmux` and `ps` (procps).
+
+- **Always driven.** The supervisor reads and drives live runs every 500 ms and
+  compares them with tmux every 2 s, attached or not.
+- **Recording.** A run's events go to its run store first and are then copied to
+  the journal in order, one for one, so the journal's last seq says where to go
+  on after a failure or a restart. An event too large for the protocol becomes a
+  notice. The stream is sealed once the run has ended and its last events are
+  in. The run store keeps its own copy of the events, also after they were
+  acknowledged.
+- **Commands.** `run.launch` and `run.stop` are begun in the journal before
+  anything is done, and finished with a certain outcome only. What a relay that
+  died left pending, its successor finds out from the run store: a launch without
+  a run had no effect; one with a run is that run; a stop is carried out.
+- **Directory.** A launch runs in exactly the directory named, which must be the
+  canonical path of an existing one that the user can enter and list. It is
+  checked before anything is reserved and again, by inode, by the process in
+  the pane. Anything else is refused; there is no fallback.
+- **Ends.** A run ends as `exited` only once its process is confirmed gone. One
+  that lost its pane and still runs is `disconnected`, and its events still
+  count. A stop ends the run's own pane and process and no other. After a reboot
+  the next supervisor finds both gone and reports `exited`; it restarts nothing.
+
+A relay without runtimes does none of this, and the ordinary build has none
+until real adapters are added: `cmd/lunar-relay/adapters.go`.
+
+## Fixture build
+
+`go build -tags fixture ./cmd/lunar-relay` is a disposable relay for integration
+tests. Its only runtime is a scripted program in a real pane
+(`internal/relayfixture`, whose package comment lists what a model name and
+the words of a message make it do), offered as `fixture`, `claude`, `codex` and
+`opencode`. It keeps everything, home directory, state and sockets, under a test
+root: a directory directly in `/tmp`, private to the user, created when absent.
+Without one it exits with 3 and writes nothing. The root comes from
+`LUNAR_RELAY_TEST_ROOT`, or, as SSH passes no environment, from the build:
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags fixture -ldflags "-X main.testRoot=/tmp/lunar-it-1" -o lunar-relay-fixture ./cmd/lunar-relay
+```
+
+To clean up, stop every run with `run.stop`, end the supervisor whose pid is in
+its `lock` file, and remove the root. `ps` shows a scripted agent with the
+argument `lunar-relay-fixture-agent`.
+
 ## Operations served
 
 This version serves `relay.status`, which returns its instance, its software,
-its runs (none yet) and the state of its journal; `run.subscribe`;
-`operation.status`; and, under capability `paths.v1`, `path.inspect` and
-`path.complete`. It takes frames of up to 16 MiB. Every other op is answered
+its runs and the state of its journal; `run.subscribe`; `operation.status`;
+under capability `paths.v1`, `path.inspect` and `path.complete`; and, under
+capability `runs.v1`, which only a relay with runtimes has, `run.launch` and
+`run.stop`. It takes frames of up to 16 MiB. Every other op is answered
 `unsupported_op` with outcome `not_applied`. The relay looks ops up in a fixed
 table and never runs anything a peer sends.
 

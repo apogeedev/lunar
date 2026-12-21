@@ -199,6 +199,34 @@ controller. A relay from before it leaves it out.
 `operation.status` answers `storage_failed` with outcome `unknown`, never
 `not_found`, when the relay cannot read its record.
 
+A relay advertises capability `runs.v1` when it serves `run.launch` and
+`run.stop`. `LaunchArgs` needs `cwd`, `runtime`, `mode` (`auto` or `yolo`, fixed
+for the run) and `prompt`; `system` is Lunar's own context for the agent, to
+which the relay adds the line that marks the run. `generation` is 1. A retry must
+send the same arguments, text included, so keep them with the reservation. The
+first outcome of an operation is its answer for good, so a repeated launch may
+say `starting` of a run that has since ended; `relay.status` says what is true
+now. A launch or stop that takes over 10 s, or whose effect cannot be told yet, is
+answered as pending and settled by the relay itself.
+
+| Code | Outcome | Meaning |
+| --- | --- | --- |
+| `invalid_args` | `not_applied` | An argument is missing or not valid |
+| `invalid_directory` | `not_applied` | `cwd` is missing, unusable or not canonical |
+| `unsupported_runtime`, `unsupported_input`, `missing_tool` | `not_applied` | No such runtime here; a message it would change; no tmux |
+| `storage_failed` | `not_applied` or `unknown` | The relay cannot record; `not_applied` only if it knows the operation never arrived |
+| `launch_failed` | `failed` | The run was recorded, but its process never started |
+| `run_exists` | `failed` | Another operation launched that run |
+| `operation_reused` | `unknown` | The operation ID was used for another request; `operation.status` has that one's outcome |
+| `not_found` | `not_applied` | `run.stop` of a run this relay does not have |
+
+In `RunStatus`, `disconnected` means that the relay cannot tell whether the run is
+alive, as when only its pane is gone: it has not ended. `kickoff` is how far
+delivery of the first message has got. `complete` means that `lastSeq` is final: a
+run that has just ended may still have events to be recorded, so sync up to
+`lastSeq` of a complete status before taking its transcript as whole. `relay.status` fails with
+`storage_failed`, rather than list no runs, when the run store cannot be read.
+
 An unknown op is answered `unsupported_op` with outcome `not_applied`, so a
 controller can try a newer op and fall back. `LaunchArgs.cwd` is a path on the
 relay's machine and is never used as a local path. `LaunchArgs.options` holds a

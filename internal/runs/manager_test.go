@@ -730,6 +730,32 @@ func TestRemovingPaneSparesPaneJoinedToItsSession(t *testing.T) {
 	}
 }
 
+// A tmux server that exits with its last pane may answer oddly just then. The end
+// that closed the pane still knows that it did.
+func TestEndSurvivesAnExitingServer(t *testing.T) {
+	f := newFixture(t)
+	run := f.start("card")
+	real, mark := f.m.tmux.bin, filepath.Join(t.TempDir(), "killed")
+	f.m.tmux.bin = filepath.Join(t.TempDir(), "tmux")
+	script := fmt.Sprintf(`#!/bin/sh
+case " $* " in
+*" kill-pane "*) : >'%[1]s' ;;
+*" list-panes "*) if [ -e '%[1]s' ]; then rm '%[1]s'; echo 'no current target' >&2; exit 1; fi ;;
+esac
+exec '%[2]s' "$@"
+`, mark, real)
+	if err := os.WriteFile(f.m.tmux.bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ended, err := f.m.End(context.Background(), run.ID)
+	if err != nil || ended.EndReason != Stopped {
+		t.Fatalf("got %+v, %v", ended, err)
+	}
+	if _, err := os.Stat(mark); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the odd answer was not given: %v", err)
+	}
+}
+
 func TestUncertainConnectionKeepsRun(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

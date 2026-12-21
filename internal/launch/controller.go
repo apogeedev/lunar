@@ -74,7 +74,8 @@ func check(adapter Adapter, wire string) error {
 
 // Options configures a Controller.
 type Options struct {
-	// Workspace is the root of Lunar's product tracker.
+	// Workspace is the root of Lunar's product tracker, empty where there is
+	// none.
 	Workspace string
 	// Adapters by runtime name.
 	Adapters map[string]Adapter
@@ -98,10 +99,17 @@ type Options struct {
 	ValidateTarget func(ctx context.Context, runtime, model, effort string) error
 }
 
+// Board is what a Controller reads of Lunar's board: the card and folder that
+// Launch and Continue start from. Nothing else needs it.
+type Board interface {
+	Card(ctx context.Context, id string) (board.CardDetail, error)
+	PrepareLaunch(ctx context.Context, folderID int64) (board.Launch, error)
+}
+
 // Controller drives the runs of one data root. It is safe for concurrent use.
 type Controller struct {
 	runs  *runs.Manager
-	board *board.Store
+	board Board
 	opts  Options
 
 	mu     sync.Mutex
@@ -129,8 +137,10 @@ type Controller struct {
 const maxSettling = 4
 
 // New makes a Controller. Its state is read back from the run store, so a new
-// one carries on where an earlier process stopped.
-func New(agents *runs.Manager, store *board.Store, opts Options) *Controller {
+// one carries on where an earlier process stopped. store may be nil where there
+// is no board, as on a remote machine: runs are then started with LaunchPrepared
+// alone.
+func New(agents *runs.Manager, store Board, opts Options) *Controller {
 	if opts.AckTimeout == 0 {
 		opts.AckTimeout = 30 * time.Second
 	}
@@ -282,6 +292,53 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 	return run, err
 }
 
+// Prepared is a launch that was decided on elsewhere, with everything a run
+// needs, so that starting it reads no board.
+type Prepared struct {
+	// RunID is the run's ID, and Key the request it is started under. A run ID is
+	// started once: under another key it is an error.
+	RunID, Key string
+	// Dir is an existing directory, free of symbolic links.
+	Dir                    string
+	Runtime, Model, Effort string
+	Mode                   board.PermissionMode
+	// System is Lunar's context for the agent, to which the run's RunMark is
+	// added, and Prompt the user's first message.
+	System, Prompt string
+}
+
+// LaunchPrepared starts a run from p. Like Launch, it returns the run along with
+// an error when one was reserved. The run stands in for a card of its own.
+func (c *Controller) LaunchPrepared(ctx context.Context, p Prepared) (runs.Run, error) {
+	if p.RunID == "" || p.Key == "" || p.Mode != board.ModeAuto && p.Mode != board.ModeYOLO {
+		return runs.Run{}, fmt.Errorf("launch needs a run ID, a request key and a permission mode: %w", runs.ErrInvalid)
+	}
+	prompt, err := clean(p.Prompt)
+	if err != nil {
+		return runs.Run{}, err
+	}
+	system := RunMark(p.RunID)
+	if p.System != "" {
+		text, err := clean(p.System)
+		if err != nil {
+			return runs.Run{}, err
+		}
+		system = text + "\n" + system
+	}
+	adapter := c.opts.Adapters[p.Runtime]
+	if adapter == nil {
+		return runs.Run{}, ErrUnsupported
+	}
+	wire := adapter.FirstTurn(system, prompt)
+	if err := check(adapter, wire); err != nil {
+		return runs.Run{}, err
+	}
+	spec := runs.Spec{CardID: p.RunID, Cwd: p.Dir, Runtime: p.Runtime, Model: p.Model, Effort: p.Effort, Mode: string(p.Mode)}
+	return c.runs.StartWithKickoff(ctx, spec, p.Key,
+		runs.Kickstart{RunID: p.RunID, Input: runs.Input{Text: prompt, Wire: wire}},
+		c.command(ctx, adapter, Start{Mode: runs.StartFresh, System: system, Standing: system}))
+}
+
 func (c *Controller) sameLaunch(ctx context.Context, run runs.Run, req Request, prompt string) error {
 	state, err := c.runs.Interaction(ctx, run.ID)
 	if err != nil {
@@ -303,7 +360,9 @@ func (c *Controller) command(ctx context.Context, adapter Adapter, s Start) func
 	return func(run runs.Run) (runs.Command, error) {
 		s.Run = run
 		command, err := adapter.Command(context.WithoutCancel(ctx), s)
-		command.Env = append(command.Env, "BDD_WORKSPACE="+c.opts.Workspace)
+		if c.opts.Workspace != "" {
+			command.Env = append(command.Env, "BDD_WORKSPACE="+c.opts.Workspace)
+		}
 		return command, err
 	}
 }

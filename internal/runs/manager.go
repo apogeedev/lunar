@@ -7,6 +7,7 @@ package runs
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Options configures a Manager. The zero value is the app's.
@@ -26,6 +28,10 @@ type Options struct {
 	// SocketDir holds the tmux server socket, by default a private directory
 	// in /tmp: socket paths have a short length limit.
 	SocketDir string
+	// Socket, if set, is the absolute path of the tmux server socket itself, in
+	// place of one named after the data root in SocketDir. Its directory must be
+	// private to the user, and no other data root may use it.
+	Socket string
 }
 
 // Manager is the run store of one data root together with its tmux sessions.
@@ -58,11 +64,14 @@ func Open(ctx context.Context, root string, opts Options) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(filepath.Clean(root)))
+	if opts.Socket == "" {
+		sum := sha256.Sum256([]byte(filepath.Clean(root)))
+		opts.Socket = filepath.Join(opts.SocketDir, fmt.Sprintf("%x", sum[:8]))
+	}
 	return &Manager{
 		store:  st,
 		tmux:   tmux{opts.Tmux},
-		socket: filepath.Join(opts.SocketDir, fmt.Sprintf("%x", sum[:8])),
+		socket: opts.Socket,
 		lock:   filepath.Join(dir, "lock"),
 		claims: claims,
 	}, nil
@@ -509,7 +518,12 @@ func (m *Manager) end(ctx context.Context, id string, term *Terminal) (Run, erro
 			if err := kill(); err != nil {
 				return err
 			}
+			// A server that exits with its last pane gives odd answers meanwhile.
 			rows, err := m.tmux.panes(ctx, run.Socket)
+			for deadline := time.Now().Add(killGrace); err != nil && time.Now().Before(deadline); {
+				time.Sleep(20 * time.Millisecond)
+				rows, err = m.tmux.panes(ctx, run.Socket)
+			}
 			if err != nil {
 				return err
 			}
@@ -542,6 +556,22 @@ func (m *Manager) Run(ctx context.Context, id string) (Run, error) { return m.st
 // Live returns the runs that hold their cards, oldest first.
 func (m *Manager) Live(ctx context.Context) ([]Run, error) {
 	return m.store.runs(ctx, `state <> ?`, Ended)
+}
+
+// All returns every run, live or ended, oldest first.
+func (m *Manager) All(ctx context.Context) ([]Run, error) { return m.store.runs(ctx, `1`) }
+
+// RequestKey returns the request key a run was started under, empty if none.
+func (m *Manager) RequestKey(ctx context.Context, id string) (string, error) {
+	var key string
+	err := m.store.db.QueryRowContext(ctx, `SELECT COALESCE(request_key, '') FROM runs WHERE id = ?`, id).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("read run: %w", err)
+	}
+	return key, nil
 }
 
 // ByKey returns the run a request key first made on a card.
