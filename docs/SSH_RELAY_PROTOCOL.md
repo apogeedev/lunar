@@ -196,7 +196,7 @@ bytes, symlink loop). Bad argument JSON is an `invalid_args` error instead.
 `path.complete` lists directories (symlinks to directories included) whose
 name starts with the text after the last `/` of `rel`, under the part before
 it. Dot-directories appear only when the prefix starts with `.`. It returns at
-most `limit` names (default 20, cap 50), scans at most 5000 entries, and sets
+most `limit` names (default 20, cap 50), scans at most 5000 entries (each read is limited to the remaining budget), and sets
 `truncated` when it cut anything. An unusable parent yields an empty list, not
 an error: only `path.inspect` validates.
 
@@ -219,14 +219,28 @@ an error: only `path.inspect` validates.
    `go test ./internal/remote -run Suggest -race -count=1`.
 2. Relay behavior: `go test ./internal/relay -run 'Path|ValidateDir' -count=1`.
 3. Round-trip cost over a real relay socket on a fixture of 200 directories:
-   `go test ./internal/relay -run xxx -bench PathComplete -benchtime 2000x`;
-   `ns/op` is the mean and `worst-us` the slowest request. Local socket cost
-   is well under 1 ms, so the 200 ms budget is spent on SSH transport.
-4. For SSH latency, run the same benchmark against a disposable lab machine
-   (never a personal or shared server) with injected delay, e.g.
-   `tc qdisc add dev eth0 root netem delay 80ms` on the lab host; expect
-   suggestions at 80 ms RTT plus processing and none (`ErrTooLate`) once
-   debounce plus RTT reaches 200 ms.
+   `go test ./internal/relay -run xxx -bench 'PathComplete$' -benchtime 2000x`;
+   `ns/op` is the mean, `worst-us` the slowest request and `late-frac` the
+   share that missed 200 ms. Local socket cost is well under 1 ms, so the
+   budget is spent on transport and debounce.
+4. Injected delay and debounce, with no SSH and no remote machine. The
+   benchmark wraps the controller's side of the socket so every request and
+   every reply is delayed by half of `LUNAR_BENCH_RTT`, and applies
+   `LUNAR_BENCH_DEBOUNCE` before each request (it counts against the 200 ms):
+   ```
+   LUNAR_BENCH_RTT=80ms  LUNAR_BENCH_DEBOUNCE=50ms go test ./internal/relay -run xxx -bench 'PathComplete$' -benchtime 50x
+   LUNAR_BENCH_RTT=150ms LUNAR_BENCH_DEBOUNCE=50ms go test ./internal/relay -run xxx -bench 'PathComplete$' -benchtime 50x
+   ```
+   Expect `late-frac` 0 for the first (about 130 ms) and 1 for the second (at
+   least 200 ms: no suggestion may appear). Exact-cutoff cases run on an
+   injected clock in step 1 (`TestSuggestDebounceWithDelayedReplyExactCutoff`).
+5. Against real SSH, only on a disposable lab machine (never a personal or
+   shared server): run the relay there and repeat step 4 with a Linux
+   `tc qdisc add dev eth0 root netem delay 80ms` on the lab host.
+
+Consumers must check, at display time, that the input still matches the input
+the answer was for and that the answer is younger than 200 ms from that input;
+`Suggest` guarantees this only at the moment it returns.
 
 ## Transport over system OpenSSH
 

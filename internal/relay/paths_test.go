@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -259,20 +261,94 @@ func BenchmarkPathComplete(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	conn, err := remote.Dial(ctx, c, remote.Config{Identity: idA})
+	// LUNAR_BENCH_RTT injects a round-trip delay on the transport and
+	// LUNAR_BENCH_DEBOUNCE a typing debounce; see the protocol doc.
+	rtt, _ := time.ParseDuration(os.Getenv("LUNAR_BENCH_RTT"))
+	debounce, _ := time.ParseDuration(os.Getenv("LUNAR_BENCH_DEBOUNCE"))
+	var rw io.ReadWriteCloser = c
+	if rtt > 0 {
+		rw = &delayConn{ReadWriteCloser: c, oneWay: rtt / 2}
+	}
+	conn, err := remote.Dial(ctx, rw, remote.Config{Identity: idA})
 	if err != nil {
 		b.Fatal(err)
 	}
 	defer conn.Close()
-	sg := &remote.Suggester{Caller: conn}
+	sg := &remote.Suggester{Caller: conn, Debounce: debounce}
 	b.ResetTimer()
 	var worst time.Duration
+	late := 0
 	for i := 0; i < b.N; i++ {
 		t0 := time.Now()
-		if _, err := sg.Suggest(ctx, t0, remote.PathArgs{Base: "~", Rel: "projects/app"}); err != nil {
+		_, err := sg.Suggest(ctx, t0, remote.PathArgs{Base: "~", Rel: "projects/app"})
+		if errors.Is(err, remote.ErrTooLate) {
+			late++
+		} else if err != nil {
 			b.Fatal(err)
 		}
 		worst = max(worst, time.Since(t0))
 	}
 	b.ReportMetric(float64(worst.Microseconds()), "worst-us")
+	b.ReportMetric(float64(late)/float64(b.N), "late-frac")
+}
+
+// delayConn delays every write, and every read that returned data, by oneWay,
+// modelling a slow link under the existing connection without any SSH.
+type delayConn struct {
+	io.ReadWriteCloser
+	oneWay time.Duration
+}
+
+func (d *delayConn) Write(p []byte) (int, error) {
+	time.Sleep(d.oneWay)
+	return d.ReadWriteCloser.Write(p)
+}
+
+func (d *delayConn) Read(p []byte) (int, error) {
+	n, err := d.ReadWriteCloser.Read(p)
+	if n > 0 {
+		time.Sleep(d.oneWay)
+	}
+	return n, err
+}
+
+func TestPathInspectChecksSpellingAsTyped(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores permissions")
+	}
+	c, h := pathConn(t)
+	ns := filepath.Join(h, "sub", "no-search")
+	must(t, os.MkdirAll(ns, 0o755))
+	must(t, os.MkdirAll(filepath.Join(h, "sub", "other", "deep"), 0o755))
+	must(t, os.Chmod(ns, 0o600))
+	t.Cleanup(func() { os.Chmod(ns, 0o755) })
+	if got := inspect(t, c, "~", "sub/no-search/.."); got.State != remote.PathInaccessible {
+		t.Fatalf("inspect through no-search dir: %+v", got)
+	}
+	if s := complete(t, c, "~", "sub/no-search/../o", 0); len(s.Names) != 0 {
+		t.Fatalf("completion through no-search dir: %v", s.Names)
+	}
+	// Traversable spellings, including .. after a symlink, still resolve.
+	must(t, os.Symlink(filepath.Join(h, "sub", "other", "deep"), filepath.Join(h, "lnk")))
+	if got := inspect(t, c, "~", "lnk/.."); got.State != remote.PathOK || got.Canonical != filepath.Join(h, "sub", "other") {
+		t.Fatalf("symlink then ..: %+v", got)
+	}
+	if s := complete(t, c, "~", "sub/other/../o", 0); len(s.Names) != 1 || s.Names[0] != "other" {
+		t.Fatalf("traversable ..: %v", s.Names)
+	}
+}
+
+func TestScanDirsStopsAtBudget(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < maxScan+300; i++ {
+		must(t, os.WriteFile(filepath.Join(dir, "f"+strconv.Itoa(i)), nil, 0o644))
+	}
+	f, err := os.Open(dir)
+	must(t, err)
+	defer f.Close()
+	names, scanned, truncated, err := scanDirs(context.Background(), f, dir, "")
+	must(t, err)
+	if scanned != maxScan || !truncated || len(names) != 0 {
+		t.Fatalf("scanned %d truncated %v names %d, want exactly %d", scanned, truncated, len(names), maxScan)
+	}
 }

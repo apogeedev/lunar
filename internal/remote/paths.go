@@ -77,12 +77,18 @@ type Suggester struct {
 	// Debounce delays the request after input; it counts against Deadline.
 	Debounce time.Duration
 	// Deadline is the total budget from the input time; zero means
-	// SuggestDeadline.
+	// SuggestDeadline. It can only shorten the budget: SuggestDeadline is a
+	// hard upper bound.
 	Deadline time.Duration
 	// Limit bounds suggestions; zero leaves the relay's default.
 	Limit int
 	// Now is the clock; nil means time.Now. Tests inject latency through it.
+	// With Now set the real-time context deadline is not applied, so the
+	// injected clock alone decides lateness.
 	Now func() time.Time
+	// Wait waits d for the debounce; nil means a real timer. Tests use it to
+	// advance an injected clock.
+	Wait func(ctx context.Context, d time.Duration) error
 
 	mu     sync.Mutex
 	gen    uint64
@@ -116,9 +122,12 @@ func (s *Suggester) current(gen uint64) bool {
 // Suggest returns suggestions for a typed at the time typed. It returns
 // ErrSuperseded when replaced or cancelled, and ErrTooLate when the answer
 // came at or after typed+Deadline; in neither case are names returned.
+// A consumer must still compare the input it shows against the input the
+// answer was for, and its age at display time: the result is only as fresh
+// as this return.
 func (s *Suggester) Suggest(ctx context.Context, typed time.Time, a PathArgs) (PathSuggestions, error) {
 	deadline := s.Deadline
-	if deadline <= 0 {
+	if deadline <= 0 || deadline > SuggestDeadline {
 		deadline = SuggestDeadline
 	}
 	limit := typed.Add(deadline)
@@ -128,17 +137,18 @@ func (s *Suggester) Suggest(ctx context.Context, typed time.Time, a PathArgs) (P
 	if s.cancel != nil {
 		s.cancel()
 	}
-	ctx, cancel := context.WithDeadline(ctx, limit)
+	var cancel context.CancelFunc
+	if s.Now == nil {
+		ctx, cancel = context.WithDeadline(ctx, limit)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
 	s.cancel = cancel
 	s.mu.Unlock()
 	defer cancel()
 
 	if s.Debounce > 0 {
-		t := time.NewTimer(s.Debounce)
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-			t.Stop()
+		if err := s.wait(ctx, s.Debounce); err != nil {
 			return PathSuggestions{}, s.fail(ctx, gen)
 		}
 	}
@@ -160,6 +170,14 @@ func (s *Suggester) Suggest(ctx context.Context, typed time.Time, a PathArgs) (P
 	if err != nil {
 		return PathSuggestions{}, s.fail(ctx, gen, err)
 	}
+	// Check identity, cancellation and age again before handing names over:
+	// a Caller may return a ready result after its context ended.
+	if !s.current(gen) {
+		return PathSuggestions{}, ErrSuperseded
+	}
+	if ctx.Err() != nil {
+		return PathSuggestions{}, s.fail(ctx, gen)
+	}
 	if !s.now().Before(limit) {
 		return PathSuggestions{}, ErrTooLate
 	}
@@ -168,6 +186,20 @@ func (s *Suggester) Suggest(ctx context.Context, typed time.Time, a PathArgs) (P
 		return PathSuggestions{}, fmt.Errorf("path.complete result: %w", err)
 	}
 	return out, nil
+}
+
+func (s *Suggester) wait(ctx context.Context, d time.Duration) error {
+	if s.Wait != nil {
+		return s.Wait(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // fail names why a request ended without an answer.

@@ -57,6 +57,12 @@ func resolvePath(home string, a remote.PathArgs) (string, bool) {
 // inspectDir classifies path and returns its canonical form when it is a
 // directory the user can enter and list.
 func inspectDir(path string) remote.PathInfo {
+	// Let the kernel walk the spelling as typed first: a component such as
+	// "dir/.." needs search permission on dir even though its canonical form
+	// does not mention dir.
+	if _, err := os.Stat(path); err != nil {
+		return remote.PathInfo{State: classify(err)}
+	}
 	canon, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return remote.PathInfo{State: classify(err)}
@@ -138,34 +144,11 @@ func (s *Supervisor) pathComplete(ctx context.Context, call remote.Call) (remote
 		return marshalReply(out)
 	}
 	defer f.Close()
-	showHidden := strings.HasPrefix(prefix, ".")
-	var names []string
-	scanned := 0
-	for scanned < maxScan {
-		if ctx.Err() != nil {
-			return remote.Reply{}, remote.Errorf(remote.CodeCancelled, remote.NotApplied, "cancelled")
-		}
-		ents, err := f.ReadDir(256)
-		for _, e := range ents {
-			scanned++
-			n := e.Name()
-			if !strings.HasPrefix(n, prefix) || !utf8.ValidString(n) || (!showHidden && strings.HasPrefix(n, ".")) {
-				continue
-			}
-			if isDir(e, info.Canonical) {
-				names = append(names, n)
-			}
-		}
-		if err != nil {
-			if err != io.EOF {
-				out.Truncated = true
-			}
-			break
-		}
+	names, _, truncated, err := scanDirs(ctx, f, info.Canonical, prefix)
+	if err != nil {
+		return remote.Reply{}, err
 	}
-	if scanned >= maxScan {
-		out.Truncated = true
-	}
+	out.Truncated = truncated
 	sort.Strings(names)
 	if len(names) > limit {
 		names, out.Truncated = names[:limit], true
@@ -194,4 +177,34 @@ func marshalReply(v any) (remote.Reply, error) {
 		return remote.Reply{}, err
 	}
 	return remote.Reply{Result: res}, nil
+}
+
+// scanDirs reads at most maxScan entries of f and returns the directories
+// whose name starts with prefix, with the number of entries it looked at.
+func scanDirs(ctx context.Context, f *os.File, dir, prefix string) (names []string, scanned int, truncated bool, err error) {
+	showHidden := strings.HasPrefix(prefix, ".")
+	for scanned < maxScan {
+		if ctx.Err() != nil {
+			return nil, scanned, false, remote.Errorf(remote.CodeCancelled, remote.NotApplied, "cancelled")
+		}
+		ents, rerr := f.ReadDir(min(256, maxScan-scanned))
+		for _, e := range ents {
+			scanned++
+			n := e.Name()
+			if !strings.HasPrefix(n, prefix) || !utf8.ValidString(n) || (!showHidden && strings.HasPrefix(n, ".")) {
+				continue
+			}
+			if isDir(e, dir) {
+				names = append(names, n)
+			}
+		}
+		if rerr != nil {
+			if rerr != io.EOF {
+				truncated = true
+			}
+			return names, scanned, truncated, nil
+		}
+	}
+	// The budget is spent; more entries may remain.
+	return names, scanned, true, nil
 }

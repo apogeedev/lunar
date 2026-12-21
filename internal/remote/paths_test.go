@@ -170,3 +170,72 @@ func TestSuggestUsesOnlyPathComplete(t *testing.T) {
 		t.Fatalf("ops %v", f.ops)
 	}
 }
+
+func TestSuggestDeadlineIsHardCap(t *testing.T) {
+	start := time.Unix(1000, 0)
+	clk := &fakeClock{t: start}
+	f := &fakeCaller{clock: clk, latency: 250 * time.Millisecond}
+	s := &Suggester{Caller: f, Now: clk.now, Deadline: time.Second}
+	got, err := s.Suggest(context.Background(), start, PathArgs{Base: "~"})
+	if !errors.Is(err, ErrTooLate) || len(got.Names) != 0 {
+		t.Fatalf("Deadline above 200ms was honoured: %v %v", got, err)
+	}
+	// A shorter Deadline still shortens the budget.
+	clk2 := &fakeClock{t: start}
+	s2 := &Suggester{Caller: &fakeCaller{clock: clk2, latency: 60 * time.Millisecond}, Now: clk2.now, Deadline: 50 * time.Millisecond}
+	if _, err := s2.Suggest(context.Background(), start, PathArgs{Base: "~"}); !errors.Is(err, ErrTooLate) {
+		t.Fatal(err)
+	}
+}
+
+// readyCaller cancels the caller's parent context and still returns a result.
+type readyCaller struct{ cancel context.CancelFunc }
+
+func (r readyCaller) Call(ctx context.Context, call Call) (Reply, error) {
+	r.cancel()
+	res, _ := json.Marshal(PathSuggestions{Names: []string{"a"}})
+	return Reply{Result: res}, nil
+}
+
+func TestSuggestCancelledContextReturnsNoNames(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Suggester{Caller: readyCaller{cancel}}
+	got, err := s.Suggest(ctx, time.Now(), PathArgs{Base: "~"})
+	if err == nil || len(got.Names) != 0 {
+		t.Fatalf("names after cancellation: %v %v", got, err)
+	}
+}
+
+func TestSuggestDebounceWithDelayedReplyExactCutoff(t *testing.T) {
+	start := time.Unix(1000, 0)
+	cases := []struct {
+		name              string
+		debounce, latency time.Duration
+		want              error
+	}{
+		{"debounce+reply 1us inside", 80 * time.Millisecond, 120*time.Millisecond - time.Microsecond, nil},
+		{"debounce+reply exactly 200ms", 80 * time.Millisecond, 120 * time.Millisecond, ErrTooLate},
+		{"debounce+reply slower", 80 * time.Millisecond, 300 * time.Millisecond, ErrTooLate},
+		{"debounce alone exactly 200ms", 200 * time.Millisecond, 0, ErrTooLate},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := &fakeClock{t: start}
+			f := &fakeCaller{clock: clk, latency: tc.latency}
+			s := &Suggester{
+				Caller: f, Now: clk.now, Debounce: tc.debounce,
+				Wait: func(ctx context.Context, d time.Duration) error { clk.add(d); return nil },
+			}
+			got, err := s.Suggest(context.Background(), start, PathArgs{Base: "~"})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err %v, want %v", err, tc.want)
+			}
+			if tc.want != nil && len(got.Names) != 0 {
+				t.Fatalf("late names: %v", got.Names)
+			}
+			if tc.debounce >= SuggestDeadline && f.calls != 0 {
+				t.Fatal("sent after debounce used the budget")
+			}
+		})
+	}
+}
