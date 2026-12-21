@@ -450,6 +450,17 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	case m.slots <- struct{}{}:
 		// Both cases may be ready: a request cancelled while queued must not dial.
 		if err = ctx.Err(); err == nil {
+			// Queued work whose demand ended while it waited for the slot settles
+			// without dialing, and is not a network failure.
+			m.mu.Lock()
+			if a.waiters == 0 && !a.keep {
+				a.stopped = true // new callers wait for the teardown instead of joining
+				a.cancel()
+				err = context.Canceled
+			}
+			m.mu.Unlock()
+		}
+		if err == nil {
 			link, err = c.Connect(ctx, t, g, nil)
 		}
 		<-m.slots

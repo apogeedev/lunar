@@ -1244,6 +1244,7 @@ func TestDemandEndingWhileConnectingStillClosesTheIdleLink(t *testing.T) {
 	l.results[k] = func(context.Context) (Link, error) { <-gate; return l.ok(k) }
 	l.mu.Unlock()
 	l.m.Start()
+	eventually(t, "dialing", func() bool { return l.count(k) == 1 }) // past the slot queue
 	eventually(t, "connecting", func() bool { return l.state(k) == Probing })
 	l.set(k, Demand{}) // the last live run ends while the link is being established
 	l.m.Reconcile()
@@ -1988,5 +1989,38 @@ func TestWakeDuringACancelledRefreshProbeChecksTheExistingLinkAtOnce(t *testing.
 	})
 	if n := l.count(k); n != 3 {
 		t.Fatalf("connects = %d, want 3", n)
+	}
+}
+
+func TestQueuedBackgroundAttemptWithWithdrawnDemandDoesNotDial(t *testing.T) {
+	l := newLab(t, func(c *Config) { c.MaxParallel = 1 })
+	a, b := l.add("i1", "a"), l.add("i1", "b")
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[a] = func(context.Context) (Link, error) { <-gate; return l.ok(a) }
+	l.mu.Unlock()
+	go l.m.Refresh(context.Background(), a)
+	eventually(t, "slot taken", func() bool { return l.count(a) == 1 })
+	l.set(b, live)
+	l.m.Reconcile()
+	eventually(t, "queued", func() bool { return l.state(b) == Probing })
+	l.set(b, Demand{})
+	l.m.Reconcile()
+	close(gate)
+	eventually(t, "first done", func() bool { return l.state(a) == Reachable })
+	eventually(t, "queued work settled", func() bool { return l.state(b) != Probing })
+	settle()
+	if n := l.count(b); n != 0 {
+		t.Fatalf("withdrawn queued work dialed %d times", n)
+	}
+	if s, _ := l.m.Snapshot(b); s.State != NeverChecked {
+		t.Fatalf("state %v: settling queued work is not a network failure", s.State)
+	}
+	// An explicit request does not depend on the inventory.
+	if _, err := l.m.Refresh(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	if n := l.count(b); n != 1 {
+		t.Fatalf("explicit refresh dials = %d, want 1", n)
 	}
 }
