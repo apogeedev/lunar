@@ -218,7 +218,7 @@ func newRig(t *testing.T) *rig {
 	}
 	project := filepath.Join(root, "config", "projects", "p")
 	os.MkdirAll(project, 0o700)
-	r.log = filepath.Join(project, sessionID(r.run)+".jsonl")
+	r.log = filepath.Join(project, r.a.sessionID(r.run)+".jsonl")
 	return r
 }
 
@@ -246,7 +246,7 @@ var hookNumber int
 
 func (r *rig) hook(event string, fields map[string]any) {
 	hookNumber++
-	fields["hook_event_name"], fields["session_id"] = event, sessionID(r.run)
+	fields["hook_event_name"], fields["session_id"] = event, r.a.sessionID(r.run)
 	b, _ := json.Marshal(fields)
 	os.WriteFile(filepath.Join(r.a.hooks(r.run), fmt.Sprintf("new.%04d.json", hookNumber)), b, 0o600)
 }
@@ -286,7 +286,8 @@ func TestCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	line := strings.Join(auto.Argv, "\x00")
-	for _, want := range []string{"--session-id\x00" + sessionID(run), "--append-system-prompt\x00card context",
+	// Keep the session ID of an existing local run across upgrades.
+	for _, want := range []string{"--session-id\x00245f4f0e-9eaa-4f27-ae65-82672245908c", "--append-system-prompt\x00card context",
 		"--model\x00sonnet", "--effort\x00high", "--permission-mode\x00acceptEdits", "--settings\x00{"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("missing %q", want)
@@ -303,7 +304,7 @@ func TestCommand(t *testing.T) {
 	}
 	other := r.run
 	other.ID = "run2"
-	if sessionID(other) == sessionID(r.run) || r.a.FirstTurn("system", "prompt") != "prompt" {
+	if r.a.sessionID(other) == r.a.sessionID(r.run) || r.a.FirstTurn("system", "prompt") != "prompt" {
 		t.Error("session or first turn")
 	}
 }

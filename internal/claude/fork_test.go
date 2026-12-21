@@ -53,7 +53,7 @@ func newSource(t *testing.T) *sourceRig {
 func (s *sourceRig) child(id string) *rig {
 	run := runs.Run{ID: id, Spec: runs.Spec{Cwd: s.run.Cwd, Mode: "auto", Runtime: "claude"},
 		Lineage: &runs.Lineage{ParentID: "run0", Kind: runs.Native}}
-	c := &rig{t: s.t, a: s.a, run: run, keys: map[string]bool{}, log: filepath.Join(filepath.Dir(s.path), sessionID(run)+".jsonl")}
+	c := &rig{t: s.t, a: s.a, run: run, keys: map[string]bool{}, log: filepath.Join(filepath.Dir(s.path), s.a.sessionID(run)+".jsonl")}
 	cmd, err := s.a.Command(context.Background(), launch.Start{Run: run, Mode: runs.StartNative, System: "ctx",
 		Source: &runs.Run{ID: "run0", Spec: runs.Spec{Cwd: s.run.Cwd}, RuntimeSession: source}})
 	if err != nil {
@@ -72,14 +72,14 @@ func TestNativeCommandForksTheRecordedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	argv := strings.Join(cmd.Argv, "\x00")
-	for _, want := range []string{"--resume\x00" + source + "\x00--fork-session", "--session-id\x00" + sessionID(run),
+	for _, want := range []string{"--resume\x00" + source + "\x00--fork-session", "--session-id\x00" + s.a.sessionID(run),
 		"--model\x00sonnet", "--effort\x00high", "--dangerously-skip-permissions"} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("missing %q in %q", want, argv)
 		}
 	}
 	// The child never takes the source's ID, and no argument is a prompt.
-	if i := slices.Index(cmd.Argv, "--session-id"); sessionID(run) == source || cmd.Argv[i+1] == source {
+	if i := slices.Index(cmd.Argv, "--session-id"); s.a.sessionID(run) == source || cmd.Argv[i+1] == source {
 		t.Error("child shares the source's session")
 	}
 	for _, flag := range []string{"-p", "--print", "--continue", "-c"} {
@@ -149,7 +149,7 @@ func TestForkRecordsOnlyItsOwnTurns(t *testing.T) {
 	os.WriteFile(child.log, copyOf, 0o600)
 	child.append(map[string]any{"type": "user", "uuid": "renamed", "forkedFrom": map[string]any{"sessionId": source}, "message": map[string]any{"content": "hello"}})
 	empty := child.observe(composer("", "? for shortcuts"))
-	if len(empty.Records) != 0 || empty.RuntimeSession != sessionID(child.run) || empty.RuntimeSession == source {
+	if len(empty.Records) != 0 || empty.RuntimeSession != child.a.sessionID(child.run) || empty.RuntimeSession == source {
 		t.Fatalf("a fresh fork recorded %v, session %q", empty.Records, empty.RuntimeSession)
 	}
 	child.said("new-1", "assistant", "my own answer")
@@ -166,7 +166,7 @@ func TestForkRecordsOnlyItsOwnTurns(t *testing.T) {
 func TestSiblingForksNeverInheritEachOther(t *testing.T) {
 	s := newSource(t)
 	b, c := s.child("child-b"), s.child("child-c")
-	if sessionID(b.run) == sessionID(c.run) {
+	if b.a.sessionID(b.run) == c.a.sessionID(c.run) {
 		t.Fatal("siblings share a session")
 	}
 	copyOf, _ := os.ReadFile(s.path)

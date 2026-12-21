@@ -4,18 +4,40 @@
 // message picks what is asked; every key and result is logged under that word.
 //
 //   fake-tui.mjs <claude|codex> <dir> [the CLI's own arguments]
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
 const [runtime, dir, ...args] = process.argv.slice(2);
-if (args.includes("--version")) process.exit(0);
+const relay = runtime === "claude" && process.env.LUNAR_TEST_CLAUDE_RELAY === "1";
+const option = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : "";
+if (args.includes("--version")) {
+  if (relay) console.log("2.1.400 (Claude Code)");
+  process.exit(0);
+}
+if (relay && args[0] === "auth" && args[1] === "status") {
+  console.log('{"loggedIn":true}');
+  process.exit(0);
+}
+if (relay && args[0] === "-p") process.exit(1);
 
 const claude = runtime === "claude";
-const session = claude ? args[args.indexOf("--session-id") + 1] : randomUUID();
+const session = claude ? option("--session-id") : randomUUID();
 const record = claude
-  ? join(dir, ".claude", "projects", "fake", `${session}.jsonl`)
+  ? join(relay ? process.env.CLAUDE_CONFIG_DIR : join(dir, ".claude"), "projects", "fake", `${session}.jsonl`)
   : join(process.env.CODEX_HOME, "sessions", ...new Date().toLocaleDateString("sv").split("-"), `rollout-${session}.jsonl`);
+if (relay) {
+  writeFileSync(join(dir, `${session}.launch`), JSON.stringify({
+    args: args.filter((arg, i) => i !== args.indexOf("--settings") + 1),
+    cwd: process.cwd(), bdd: process.env.LUNAR_BDD,
+    path: process.env.PATH,
+  }));
+  if (option("--model") === "fixture-fail") {
+    process.stderr.write("fixture startup failed before the composer\n");
+    process.exit(1);
+  }
+}
 mkdirSync(join(record, ".."), { recursive: true });
 
 let name = "none";
@@ -56,12 +78,14 @@ const say = (content, extra) => write({ type: "assistant", uuid: randomUUID(), m
 function toolUse(tool, toolInput) {
   const id = `toolu_${++calls}`;
   say([{ type: "tool_use", id, name: tool, input: toolInput }]);
-  return (result, failed = false) => {
+  return (result, failed = false, last = true) => {
     log({ result, failed });
     write({ type: "user", uuid: randomUUID(), toolUseResult: result,
       message: { content: [{ type: "tool_result", tool_use_id: id, content: failed ? String(result) : "ok", is_error: failed }] } });
-    write({ type: "system", subtype: "turn_duration", uuid: randomUUID() });
-    composer();
+    if (last) {
+      write({ type: "system", subtype: "turn_duration", uuid: randomUUID() });
+      composer();
+    }
   };
 }
 
@@ -78,6 +102,67 @@ function claudeQuestion() {
     show();
   };
   show();
+}
+
+function hook(event, data = {}) {
+  if (!relay) return;
+  const command = JSON.parse(option("--settings")).hooks[event][0].hooks[0].command;
+  execFileSync("/bin/sh", ["-c", command], {
+    input: JSON.stringify({ session_id: session, hook_event_name: event, transcript_path: record, ...data }),
+  });
+}
+
+function relayTrust() {
+  let cursor = 0;
+  const labels = ["No, exit", "Yes, I trust this folder"];
+  const show = () => draw([rule, " Accessing workspace:", "", ` ${process.cwd()}`, "",
+    " Quick safety check: Is this a project you trust?", "",
+    ...labels.map((label, i) => ` ${i === cursor ? "❯" : " "} ${label}`), "", " Enter to confirm · Esc to cancel"]);
+  onKey = (key) => {
+    if (key === "Enter") return cursor === 1 ? composer() : process.exit(1);
+    cursor = move(cursor, key, labels.length);
+    show();
+  };
+  show();
+}
+
+function relayTurn() {
+  say([{ type: "text", text: "First streamed message" }]);
+  const timer = setInterval(() => {
+    if (!existsSync(join(dir, "continue"))) return;
+    clearInterval(timer);
+    say([{ type: "text", text: "Second streamed message" }]);
+    const finish = toolUse("Edit", { file_path: "fixture.txt", old_string: "old line", new_string: "new line" });
+    finish({ ok: true }, false, false);
+    relayPermission();
+  }, 30);
+}
+
+function relayPermission() {
+  const command = "printf fixture";
+  const input = { command };
+  const finish = toolUse("Bash", input);
+  hook("PermissionRequest", { tool_name: "Bash", tool_input: input, tool_use_id: `toolu_${calls}` });
+  const labels = ["Yes", "No"];
+  let cursor = 0;
+  const dashes = "╌".repeat(60);
+  const show = () => draw([rule, " Bash command", "", dashes, ` ${command}`, dashes, "",
+    " Do you want to proceed?", "", ...numbered(labels, cursor, "❯", " "), "", " Esc to cancel · Tab to amend"]);
+  onKey = (key) => {
+    if (key === "Enter") return cursor === 0 ? finish("fixture output") : finish("User rejected tool use", true);
+    cursor = move(cursor, key, labels.length);
+    show();
+  };
+  show();
+}
+
+function relayInterrupt() {
+  draw([rule, "❯ ", rule, " esc to interrupt"]);
+  onKey = (key) => {
+    if (key !== "Escape") return;
+    write({ type: "user", uuid: randomUUID(), message: { content: "[Request interrupted by user]" } });
+    composer();
+  };
 }
 
 // `options` are the dialog's rows; `records` overrides what Enter records.
@@ -196,10 +281,14 @@ const scenarios = {
   extra: () => codexQuestions(false, (answers) => ({ ...answers, unasked: { answers: ["Unknown"] } })),
   silent: () => codexQuestions(false, () => null),
 };
+if (relay) Object.assign(scenarios, { stream: relayTurn, interrupt: relayInterrupt });
 
 function start(text) {
   name = text.match(/scen:(\w+)/)?.[1] ?? "none";
-  if (claude) write({ type: "user", uuid: randomUUID(), promptSource: "typed", message: { content: text } });
+  if (claude) {
+    write({ type: "user", uuid: randomUUID(), promptSource: "typed", message: { content: text } });
+    hook("UserPromptSubmit");
+  }
   else {
     write({ type: "session_meta", payload: { id: session, cwd: process.cwd(), thread_source: "user", timestamp: new Date().toISOString() } });
     event({ type: "task_started" });
@@ -233,4 +322,5 @@ process.stdin.on("data", (chunk) => {
     }
   }
 });
-composer();
+if (relay) relayTrust();
+else composer();

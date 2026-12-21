@@ -164,7 +164,7 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	}
 
 	s := parseScreen(frame)
-	seen := launch.Observation{Phase: launch.Booting, RuntimeSession: sessionID(run)}
+	seen := launch.Observation{Phase: launch.Booting, RuntimeSession: a.sessionID(run)}
 	switch s.kind {
 	case composerScreen:
 		seen.Phase = launch.Composer
@@ -660,6 +660,7 @@ func (a *Adapter) readHooks(run runs.Run) (out []hookFile, err error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
+	session := a.sessionID(run)
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -673,7 +674,7 @@ func (a *Adapter) readHooks(run runs.Run) (out []hookFile, err error) {
 			continue
 		}
 		h := hookFile{file: e.Name(), modified: info.ModTime().UnixNano()}
-		if json.Unmarshal(b, &h) != nil || h.Session != sessionID(run) {
+		if json.Unmarshal(b, &h) != nil || h.Session != session {
 			h = hookFile{file: e.Name()}
 		}
 		out = append(out, h)
@@ -811,12 +812,13 @@ func toolUses(b []byte) (out []block) {
 
 // transcriptPath finds the session's transcript, as hooks name it or by ID.
 func (a *Adapter) transcriptPath(run runs.Run, hooks []hookFile) string {
+	name := a.sessionID(run) + ".jsonl"
 	for _, h := range hooks {
-		if h.Path != "" && filepath.Base(h.Path) == sessionID(run)+".jsonl" {
+		if h.Path != "" && filepath.Base(h.Path) == name {
 			return h.Path
 		}
 	}
-	found, _ := filepath.Glob(filepath.Join(a.opts.Config, "projects", "*", sessionID(run)+".jsonl"))
+	found, _ := filepath.Glob(filepath.Join(a.opts.Config, "projects", "*", name))
 	if len(found) > 0 {
 		return found[0]
 	}

@@ -34,6 +34,9 @@ import (
 type Options struct {
 	// Dir is an absolute directory for what each run needs across restarts.
 	Dir string
+	// SessionNamespace distinguishes relays sharing one Claude account and
+	// transcript directory. Leave it empty for existing local sessions.
+	SessionNamespace string
 	// Bin is the executable; by default "claude" as found on PATH at launch.
 	Bin string
 	// Config is Claude Code's configuration directory; by default
@@ -84,9 +87,13 @@ func New(opts Options) *Adapter {
 var efforts = []string{"low", "medium", "high", "xhigh", "max"}
 
 // sessionID is the run's own Claude session: a UUID made from the run's random
-// ID, so that it is known again after a restart.
-func sessionID(run runs.Run) string {
-	sum := sha256.Sum256([]byte("lunar-claude-session:" + run.ID))
+// ID and the relay namespace, so that it is known again after a restart.
+func (a *Adapter) sessionID(run runs.Run) string {
+	key := "lunar-claude-session:" + run.ID
+	if a.opts.SessionNamespace != "" {
+		key += "\x00" + a.opts.SessionNamespace
+	}
+	sum := sha256.Sum256([]byte(key))
 	sum[6] = sum[6]&0x0f | 0x40
 	sum[8] = sum[8]&0x3f | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
@@ -136,9 +143,10 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 	// later resumes attach to the child and never to the source. No mode passes
 	// a prompt: only Lunar's own send ever gives a session a turn.
 	argv := []string{bin}
+	session := a.sessionID(run)
 	switch s.Mode {
 	case runs.StartNative:
-		if s.Source == nil || !uuid.MatchString(s.Source.RuntimeSession) || s.Source.RuntimeSession == sessionID(run) {
+		if s.Source == nil || !uuid.MatchString(s.Source.RuntimeSession) || s.Source.RuntimeSession == session {
 			return runs.Command{}, fmt.Errorf("no session to fork: %w", launch.ErrNativeUnavailable)
 		}
 		if err := a.note(run, "fork", s.Source.RuntimeSession); err != nil {
@@ -146,7 +154,7 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 		}
 		argv = append(argv, "--resume", s.Source.RuntimeSession, "--fork-session")
 	}
-	argv = append(argv, "--session-id", sessionID(run), "--settings", hooks, "--append-system-prompt", s.System)
+	argv = append(argv, "--session-id", session, "--settings", hooks, "--append-system-prompt", s.System)
 	if run.Model != "" {
 		argv = append(argv, "--model", run.Model)
 	}
