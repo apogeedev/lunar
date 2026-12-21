@@ -447,6 +447,13 @@ try {
   assert.equal(await ssh.inputValue(), "lab");
   assert.equal(await ssh.evaluate((node) => node.readOnly), true);
   assert.equal(await focused(dir), true);
+  outcome = "missing";
+  await dir.fill("~/code/missing");
+  await test.press("Enter");
+  await text("Choose an existing directory before saving or launching.");
+  await dialog.getByRole("button", { name: "Test again", exact: true }).waitFor();
+  assert.equal(await ssh.inputValue(), "lab");
+  assert.equal(await ssh.evaluate((node) => node.readOnly), true, "a failed setup keeps the SSH target locked");
   await dir.fill(third.original);
   await test.press("Enter");
   await dialog.getByRole("button", { name: "Done", exact: true }).click();

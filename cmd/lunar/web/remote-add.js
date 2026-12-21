@@ -174,7 +174,8 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
       const focused = document.activeElement;
       const inGuide = guide.contains(focused);
       const editing = canTestAgain(state) && !saved;
-      ssh.input.readOnly = dir.input.readOnly = !editing;
+      dir.input.readOnly = !editing;
+      ssh.input.readOnly = Boolean(machine) || !editing;
       test.hidden = saved;
       test.disabled = !editing;
       test.textContent = editing ? "Test again" : "Test connection";
