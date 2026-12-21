@@ -1414,3 +1414,107 @@ func TestAcquireCancelledDuringItsInventoryReadDoesNotDial(t *testing.T) {
 		t.Fatalf("dialed %d times", n)
 	}
 }
+
+func TestCancelledRefreshKeepsATransportLossRecordedMeanwhile(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	lease, err := l.m.Acquire(context.Background(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	l.mu.Lock()
+	orig := l.links[0]
+	l.mu.Unlock()
+	entered := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(ctx context.Context) (Link, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	l.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { l.m.Refresh(ctx, k); close(done) }()
+	<-entered
+	orig.lose()
+	eventually(t, "loss recorded", func() bool { s, _ := l.m.Snapshot(k); return s.State == Disconnected })
+	cancel()
+	<-done
+	settle() // the cancelled attempt ends on its own
+	s, _ := l.m.Snapshot(k)
+	if s.State != Disconnected || s.Connected || s.Problem == nil || s.Problem.Code != "connection_lost" {
+		t.Fatalf("the loss was overwritten: %+v", s)
+	}
+}
+
+func TestOrphanSweepDoesNotUseAnOldRegistrationsReading(t *testing.T) {
+	var armed atomic.Bool
+	read, release := make(chan struct{}), make(chan struct{})
+	var cleaned atomic.Int32
+	var l *lab
+	l = newLab(t, func(c *Config) {
+		c.Cleanup = func(context.Context, Key, Link) error { cleaned.Add(1); return nil }
+		c.Inventory = InventoryFunc(func(k Key) Demand {
+			l.mu.Lock()
+			d := l.demand[k]
+			l.mu.Unlock()
+			if d.Orphans && armed.CompareAndSwap(true, false) {
+				close(read)
+				<-release
+			}
+			return d
+		})
+	})
+	k := l.add("i1", "m")
+	l.set(k, Demand{Orphans: true})
+	l.m.Start()
+	armed.Store(true)
+	go l.clock.Advance(5 * time.Minute)
+	<-read
+	l.m.StopProfile("i1")
+	l.set(k, Demand{})
+	l.add("i1", "m")
+	close(release)
+	settle()
+	if n := l.count(k); n != 0 || cleaned.Load() != 0 {
+		t.Fatalf("the replacement was dialled %d times, cleaned %d", n, cleaned.Load())
+	}
+}
+
+func TestObservedTransportLossStartsTheCooldown(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	acquire := func() error {
+		lease, err := l.m.Acquire(context.Background(), k)
+		if err == nil {
+			lease.Release()
+		}
+		return err
+	}
+	if err := acquire(); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	l.links[0].lose()
+	l.mu.Unlock()
+	eventually(t, "loss recorded", func() bool { return l.state(k) == Disconnected })
+	if err := acquire(); !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("an immediate request after a loss: %v", err)
+	}
+	if l.count(k) != 1 {
+		t.Fatalf("%d dials", l.count(k))
+	}
+	l.clock.Advance(6 * time.Second)
+	if err := acquire(); err != nil || l.count(k) != 2 {
+		t.Fatalf("after the cooldown: %v calls=%d", err, l.count(k))
+	}
+	l.mu.Lock()
+	l.links[1].lose()
+	l.mu.Unlock()
+	eventually(t, "second loss", func() bool { return l.state(k) == Disconnected })
+	if _, err := l.m.Refresh(context.Background(), k); err != nil || l.count(k) != 3 {
+		t.Fatalf("explicit refresh: %v calls=%d", err, l.count(k))
+	}
+}

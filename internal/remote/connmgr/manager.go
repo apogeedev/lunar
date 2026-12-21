@@ -412,7 +412,11 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 		if link != nil {
 			link.Close()
 		}
-		e.state = e.prevState
+		if e.state == Probing {
+			// Only an attempt that still owns the state restores it: a transport loss
+			// recorded meanwhile, and its retry, stand.
+			e.state = e.prevState
+		}
 		m.restoreRetry(e, wants) // starting this attempt dropped the retry the live work relies on
 		m.changed(e)
 		a.err = context.Canceled
@@ -517,6 +521,7 @@ func (m *Manager) watch(e *entry, l Link) {
 	m.stopIdle(e)
 	now := m.clock.Now().UTC()
 	e.state, e.lastCheck, e.failedAt = Disconnected, now, now
+	e.everFailed = true // an observed loss starts the same cooldown as a failed attempt
 	e.problem = &Problem{Code: "connection_lost", Detail: "the connection to the machine ended"}
 	e.retryable = true
 	if wants && !m.closed && m.entries[e.key] == e {
@@ -821,12 +826,16 @@ func (m *Manager) sweepDue() {
 		return
 	}
 	for _, k := range m.keys() {
-		if !m.cfg.Inventory.Demand(k).Orphans {
+		// Take the registration before asking the inventory, so the answer is
+		// only ever applied to the registration it was about.
+		m.mu.Lock()
+		e := m.entries[k]
+		m.mu.Unlock()
+		if e == nil || !m.cfg.Inventory.Demand(k).Orphans {
 			continue
 		}
 		m.mu.Lock()
-		e := m.entries[k]
-		start := e != nil && !e.sweeping
+		start := m.entries[k] == e && !m.closed && !e.sweeping
 		if start {
 			e.sweeping = true
 		}
