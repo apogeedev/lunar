@@ -430,8 +430,16 @@ func TestRunOutlivesItsConnection(t *testing.T) {
 	m.waitTranscript(run.ID, expected(prompt, n))
 	reply, err = second.call(remote.OpStop, "stop-3", &remote.RunRef{Run: "nosuchrun", Generation: 1}, nil)
 	wantFailure(t, reply, err, remote.CodeNotFound, remote.NotApplied)
-	// No copy of the board is kept on the machine.
+	// No copy of the board is kept on the machine: the one file by its name is the
+	// run's, which is there to be no database.
+	decoy := filepath.Join(m.l.Bdd, run.ID, "none", ".bdd")
+	if data, err := os.ReadFile(filepath.Join(decoy, "bdd.sqlite")); err != nil || !strings.HasPrefix(string(data), "The board of this session is on another computer.") {
+		t.Errorf("decoy %q, %v", data, err)
+	}
 	filepath.WalkDir(m.home, func(path string, _ os.DirEntry, _ error) error {
+		if path == decoy {
+			return filepath.SkipDir
+		}
 		if strings.Contains(filepath.Base(path), ".bdd") || filepath.Base(path) == "board" {
 			t.Errorf("found %s", path)
 		}

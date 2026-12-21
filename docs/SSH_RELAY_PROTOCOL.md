@@ -40,7 +40,7 @@ and `cancel`.
    and closes. The controller checks the `welcome` identity as well, so a relay
    that answers for another profile is refused even if it did not check.
 2. **Calls.** Either side may call the other; the relay serves the operations
-   below, and the controller normally serves none. Each call is answered exactly
+   below, and the controller serves [one](#board-access). Each call is answered exactly
    once, by `reply` or `error`, including a call that was cancelled.
 3. **Events.** The relay streams a run generation's transcript as `events`
    batches; the controller sends `ack` once it has stored them durably.
@@ -243,6 +243,57 @@ runtime's own settings, which the protocol does not read.
 The relay builds every process from typed fields. Nothing a peer sends is passed
 to a shell or run as a command: ops are looked up in the handler's own table,
 and every string is data.
+
+## Board access
+
+`board.run` is the one operation that the **relay calls and the controller serves**.
+It runs a bdd command of an agent on the profile's board, which is only on the
+controller's side. A controller that serves it advertises capability `board.v1` in
+`hello`. A relay advertises the same in `welcome` when its agents get a bdd command
+that uses it, which `launch.RemoteKickoff` counts on.
+
+| | |
+| --- | --- |
+| `operation` | A new ID for each command |
+| `run` | The run generation whose agent asks |
+| Args, `BoardArgs` | `args`: what follows `bdd`; `stdin`: base64, or null if it was not read |
+| Result, `BoardResult` | `exit`, and `stdout` and `stderr` in base64, exactly bdd's own, also of a command that failed |
+
+- **Authority.** The controller decides anew for each command, just before it runs
+  it (`internal/boardhost`): the run must be reserved for the relay of this
+  connection, its generation must match, it must not have ended or been orphaned
+  here, and the machine must be trusted with the board
+  ([consent](SSH_SETUP_API.md#consent)). The call carries no credential, so none can
+  leak, expire or need renewal: after a reconnect the same checks apply to the new
+  connection. Taking back the trust or removing the machine also cancels commands
+  under way and waits for them, and so does closing the profile.
+- **What a command may do.** Anything to the board, other cards and deletion
+  included. It runs inside Lunar with bdd's embedded runner in
+  its delegated profile: no shell, process or hook is started, and an argument that
+  names a workspace, an actor or a file here is a usage error (exit 2). The actor
+  recorded is `lunar-<runtime>-<run ID>`: the run that the relay named. The
+  controller can vouch for the machine's account and that the run is live, not for
+  which process there asked. That is for the relay to check, and
+  [has limits](SSH_RELAY_SUPERVISOR.md#the-bdd-command).
+- **Once at most.** The relay never sends a command again that may have left, and
+  the controller does not run an operation again that it has run
+  (`operation_reused`, `unknown`).
+- **Input.** Only bdd knows whether a command reads its stdin: `note ID -` does not.
+  A command is therefore asked for without it first. If bdd then tries to read it,
+  the answer is `input_needed`, nothing was done, and the relay's command asks again
+  with the input under a new operation. All checks are made again.
+- **Limits.** 256 KiB and 1024 arguments, 8 MiB of input and 8 MiB of output. A board
+  runs one command at a time, and a command has one minute, waiting included.
+  Output over the limit is replaced by an error, never cut. Both sides need 16 MiB
+  frames (`runsync.Limits`) for the largest.
+
+| Code | Outcome | Meaning |
+| --- | --- | --- |
+| `not_authorized` | `not_applied` | The run is unknown here or has ended, or the machine is not trusted |
+| `invalid_args` | `not_applied` | Not a command, or over a limit |
+| `input_needed` | `not_applied` | The command reads its stdin, and `stdin` was null |
+| `busy`, `closing`, `storage_failed` | `not_applied` | Its turn did not come in time; the profile is closing; the runs cannot be read |
+| `cancelled`, `failed`, `operation_reused` | `unknown` | It was begun |
 
 ## Readiness
 

@@ -14,6 +14,8 @@
 //	fixture:exit=C    exit with status C after the turn
 //	fixture:stay      from then on ignore a hangup, so that the process
 //	                  outlives its pane until the turn is over
+//	fixture:sh=PATH   start the shell script PATH beside the turn, as a command
+//	                  of the agent
 //
 // A turn records the message, the status "working", each delta "tick <i>\n" as
 // it is made, the whole reply, and the status "idle".
@@ -300,6 +302,12 @@ func (a *agent) start(text string) {
 		case name == "exit":
 			t.exit = true
 			t.status, _ = strconv.Atoi(value)
+		case name == "sh":
+			cmd := exec.Command("/bin/sh", value)
+			if err := cmd.Start(); err != nil {
+				panic(err)
+			}
+			go cmd.Wait()
 		case name == "stay":
 			t.stays = true
 			signal.Ignore(syscall.SIGHUP)

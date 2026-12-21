@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/boardhost"
 	"github.com/apogeedev/lunar/internal/relayassets"
 	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/remote/connmgr"
@@ -20,6 +21,7 @@ import (
 	"github.com/apogeedev/lunar/internal/remote/deploy"
 	"github.com/apogeedev/lunar/internal/remote/openssh"
 	"github.com/apogeedev/lunar/internal/runs"
+	"github.com/apogeedev/lunar/internal/runsync"
 	"github.com/apogeedev/lunar/internal/sshtarget"
 )
 
@@ -121,6 +123,8 @@ type sshAccess struct {
 	consent *consent.Store
 	deploy  *deploy.Deployer
 	manager *connmgr.Manager
+	// host runs the bdd commands of the machines' agents.
+	host *boardhost.Host
 
 	installation string
 	hint         string
@@ -181,6 +185,9 @@ func openSSHAccess(ctx context.Context, root, hint string, store *board.Store, a
 		now: opts.Now, enter: enter, log: log, setups: map[string]*sshSetup{}, pending: map[string]deploy.Grant{},
 		readiness: map[board.MachineID]*sshReadiness{}, changes: map[string]*sshChange{},
 		deploy: &deploy.Deployer{SSH: opts.Client, Assets: opts.Assets, Version: opts.Version, Now: opts.Now}}
+	s.host = boardhost.New(boardhost.Config{Workspace: root, Run: agents.Run, Authorize: s.boardAccess, Enter: enter})
+	s.deploy.Config = remote.Config{Limits: runsync.Limits, Capabilities: []string{remote.CapabilityBoard}}
+	s.deploy.Serve = func(t deploy.Target) remote.Handler { return s.host.Handler(t.Identity) }
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	inner := opts.Connector(s.deploy)
 	s.manager = connmgr.New(connmgr.Config{
@@ -285,6 +292,16 @@ func (s *sshAccess) launchable(id board.MachineID, destination string) error {
 	return nil
 }
 
+// boardAccess reports why agents on a machine may not use the board now, or nil:
+// what a launch there needs, without its directory.
+func (s *sshAccess) boardAccess(ctx context.Context, machine string) error {
+	m, err := s.machine(ctx, board.MachineID(machine))
+	if err != nil {
+		return err
+	}
+	return s.launchable(m.ID, m.Destination)
+}
+
 // Lease gives a connection to a machine that the user has authorized.
 func (s *sshAccess) Lease(ctx context.Context, id board.MachineID) (*connmgr.Lease, error) {
 	return s.manager.Acquire(ctx, s.key(id))
@@ -342,7 +359,7 @@ func (s *sshAccess) Refresh(ctx context.Context, id board.MachineID) (sshMachine
 }
 
 // RevokeTrust takes back the trust in a machine with the board. The relay and
-// what runs there stay.
+// what runs there stay, but its agents have no access to the board any more.
 func (s *sshAccess) RevokeTrust(ctx context.Context, id board.MachineID) (sshMachine, error) {
 	s.admin.Lock()
 	defer s.admin.Unlock()
@@ -354,6 +371,7 @@ func (s *sshAccess) RevokeTrust(ctx context.Context, id board.MachineID) (sshMac
 	if err := s.consent.RevokeBoard(string(id)); err != nil {
 		return sshMachine{}, err
 	}
+	s.host.Revoke(string(id))
 	return s.view(ctx, m)
 }
 
@@ -382,6 +400,7 @@ func (s *sshAccess) Remove(ctx context.Context, id board.MachineID) error {
 	if err := s.consent.Revoke(string(id)); err != nil {
 		return err
 	}
+	s.host.Revoke(string(id))
 	s.manager.Remove(s.key(id))
 	s.mu.Lock()
 	delete(s.readiness, id)
@@ -390,17 +409,19 @@ func (s *sshAccess) Remove(ctx context.Context, id board.MachineID) error {
 	return s.board.RemoveRemoteMachine(ctx, id)
 }
 
-// Cancel ends all setups and checks, and refuses later ones.
+// Cancel ends all setups, checks and commands of agents, and refuses later ones.
 func (s *sshAccess) Cancel() {
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
+	s.host.Cancel()
 	s.cancel()
 }
 
-// Halt is Cancel that waits for what the setups were writing.
+// Halt is Cancel that waits for what the setups and commands were writing.
 func (s *sshAccess) Halt() {
 	s.Cancel()
+	s.host.Close()
 	s.wg.Wait()
 }
 

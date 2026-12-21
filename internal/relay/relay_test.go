@@ -132,23 +132,25 @@ func TestNewLayout(t *testing.T) {
 	}
 	k := Key(idA)
 	want := Layout{Identity: idA, Key: k, UID: 1000,
-		Root:       "/home/dev/.local/state/lunar-relay",
-		Dir:        "/home/dev/.local/state/lunar-relay/" + k,
-		Lock:       "/home/dev/.local/state/lunar-relay/" + k + "/lock",
-		IDFile:     "/home/dev/.local/state/lunar-relay/" + k + "/identity.json",
-		Log:        "/home/dev/.local/state/lunar-relay/" + k + "/relay.log",
-		Journal:    "/home/dev/.local/state/lunar-relay/" + k + "/journal.db",
-		Runs:       "/home/dev/.local/state/lunar-relay/" + k + "/runs",
-		TmuxDir:    "/home/dev/.local/state/lunar-relay/" + k + "/tmux",
-		SocketDir:  "/home/dev/.local/state/lunar-relay/" + k,
-		Socket:     "/home/dev/.local/state/lunar-relay/" + k + "/relay.sock",
-		TmuxSocket: "/home/dev/.local/state/lunar-relay/" + k + "/tmux/tmux.sock",
+		Root:        "/home/dev/.local/state/lunar-relay",
+		Dir:         "/home/dev/.local/state/lunar-relay/" + k,
+		Lock:        "/home/dev/.local/state/lunar-relay/" + k + "/lock",
+		IDFile:      "/home/dev/.local/state/lunar-relay/" + k + "/identity.json",
+		Log:         "/home/dev/.local/state/lunar-relay/" + k + "/relay.log",
+		Journal:     "/home/dev/.local/state/lunar-relay/" + k + "/journal.db",
+		Runs:        "/home/dev/.local/state/lunar-relay/" + k + "/runs",
+		Bdd:         "/home/dev/.local/state/lunar-relay/" + k + "/bdd",
+		TmuxDir:     "/home/dev/.local/state/lunar-relay/" + k + "/tmux",
+		SocketDir:   "/home/dev/.local/state/lunar-relay/" + k,
+		Socket:      "/home/dev/.local/state/lunar-relay/" + k + "/relay.sock",
+		BoardSocket: "/home/dev/.local/state/lunar-relay/" + k + "/bdd.sock",
+		TmuxSocket:  "/home/dev/.local/state/lunar-relay/" + k + "/tmux/tmux.sock",
 	}
 	if l != want {
 		t.Fatalf("layout\n%+v\nwant\n%+v", l, want)
 	}
 	lb, _ := NewLayout(idB, "/home/dev", "/tmp", 1000)
-	if lb.Dir == l.Dir || lb.TmuxSocket == l.TmuxSocket || lb.Socket == l.Socket {
+	if lb.Dir == l.Dir || lb.TmuxSocket == l.TmuxSocket || lb.Socket == l.Socket || lb.BoardSocket == l.BoardSocket {
 		t.Fatal("two identities share a path")
 	}
 
@@ -161,7 +163,7 @@ func TestNewLayout(t *testing.T) {
 		f.TmuxSocket != "/tmp/lunar-relay-1000/"+k+"/tmux.sock" || f.TmuxDir != long+"/.local/state/lunar-relay/"+k+"/tmux" {
 		t.Fatalf("fallback layout %+v", f)
 	}
-	for _, p := range []string{f.Socket, f.TmuxSocket} {
+	for _, p := range []string{f.Socket, f.TmuxSocket, f.BoardSocket} {
 		if len(p) > MaxSocketPath {
 			t.Fatalf("%s is longer than %d", p, MaxSocketPath)
 		}

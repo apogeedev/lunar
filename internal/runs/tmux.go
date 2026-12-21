@@ -129,6 +129,12 @@ func (t tmux) spawn(ctx context.Context, socket, runID, cwd string, env, argv []
 	// A lone command argument would be run through a shell; env keeps there
 	// being at least two.
 	args = append(args, "--", "/usr/bin/env")
+	for _, v := range env {
+		// tmux gives a pane the PATH of its client, whatever -e says.
+		if strings.HasPrefix(v, "PATH=") {
+			args = append(args, argument(v))
+		}
+	}
 	for _, v := range argv {
 		args = append(args, argument(v))
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -398,5 +399,45 @@ func TestSSHChangeNeedsANewerRelay(t *testing.T) {
 	p.do("POST", "/api/ssh/machines/"+string(id)+"/changes", `{"tool":"claude"}`, http.StatusBadGateway, &out)
 	if out.Error != "plan_failed" || out.Problem.Code != "relay_outdated" {
 		t.Errorf("answered %+v", out)
+	}
+}
+
+// TestSSHChangeBesideBoardAccess has a change wait on a machine that is trusted
+// with the board: taking back that trust is not about the change, and removing the
+// machine ends both.
+func TestSSHChangeBesideBoardAccess(t *testing.T) {
+	_, relay, p, id := changePage(t)
+	access := func() error { return p.app.ssh.boardAccess(t.Context(), string(id)) }
+	trust := func() {
+		var v sshSetupView
+		p.do("POST", "/api/ssh/machines/"+string(id)+"/authorize", "", http.StatusCreated, &v)
+		p.until(p.confirm(p.until(v.ID, setupConfirm), `"board":true`).ID, setupDone)
+	}
+	if access() != nil {
+		trust()
+	}
+	if err := access(); err != nil {
+		t.Fatal(err)
+	}
+	v := p.planChange(id, "claude")
+	p.do("DELETE", "/api/ssh/machines/"+string(id)+"/trust", "", http.StatusOK, nil)
+	if err := access(); !errors.Is(err, ErrBoardTrust) {
+		t.Errorf("without trust: %v", err)
+	}
+	p.confirmChange(v)
+	relay.outcome(remote.SetupChanged)
+	if v = p.changed(v.ID); v.State != changeDone {
+		t.Errorf("changed: %+v", v)
+	}
+
+	trust()
+	v = p.planChange(id, "codex")
+	p.do("DELETE", "/api/ssh/machines/"+string(id), "", http.StatusNoContent, nil)
+	if err := access(); !errors.Is(err, board.ErrMachineNotFound) {
+		t.Errorf("removed: %v", err)
+	}
+	p.refused("POST", "/api/ssh/changes/"+v.ID+"/confirm", `{"token":"`+v.Confirm.Token+`"}`, http.StatusNotFound, "change_not_found")
+	if sent := relay.sent(); !slices.Equal(sent, []string{"lab claude d1"}) {
+		t.Errorf("sent %v", sent)
 	}
 }

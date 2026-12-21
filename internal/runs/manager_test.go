@@ -920,10 +920,11 @@ func TestSpawnPassesArgumentsVerbatim(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := filepath.Join(t.TempDir(), "out")
+	path := "/first #{pid}:/usr/bin:/bin:/last;"
 	args := []string{"-lead", "two\nlines", "$HOME `x` 'q' \"d\"", "semi;", ";", `\;`, "ünï #{pid}"}
 	_, err := f.m.Start(context.Background(), f.spec("card"), "", func(Run) (Command, error) {
-		script := `{ pwd -P; printf '[%s]' "$X" "$@"; } > "$0.tmp"; mv "$0.tmp" "$0"; sleep 60`
-		return Command{Argv: append([]string{"/bin/sh", "-c", script, out}, args...), Env: []string{"X=v #{pid};"}}, nil
+		script := `{ pwd -P; printf '[%s]' "$X" "$PATH" "$@"; } > "$0.tmp"; mv "$0.tmp" "$0"; sleep 60`
+		return Command{Argv: append([]string{"/bin/sh", "-c", script, out}, args...), Env: []string{"X=v #{pid};", "PATH=" + path}}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -932,7 +933,7 @@ func TestSpawnPassesArgumentsVerbatim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := cwd + "\n[v #{pid};][" + strings.Join(args, "][") + "]"
+	want := cwd + "\n[v #{pid};][" + path + "][" + strings.Join(args, "][") + "]"
 	var got []byte
 	for range 250 {
 		if got, err = os.ReadFile(out); err == nil {

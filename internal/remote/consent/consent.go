@@ -33,7 +33,8 @@ import (
 
 const version = 1
 
-// Board is the user's trust in the agents on a machine with the board.
+// Board is the user's trust in the account on a machine, and so in all agents
+// there, with the board.
 type Board struct {
 	Remote    deploy.Remote `json:"remote"`
 	GrantedAt time.Time     `json:"grantedAt"`

@@ -245,13 +245,15 @@ display text only. It appears in the process listing as
     relay.log                          0600  supervisor output; moved to relay.log.1 past 1 MiB
     journal.db                         0600  events and command outcomes (SQLite); journal.db-journal while writing
     runs/                              0700  the run store (db.sqlite) and the claims of its processes
+    bdd/<run>/                         0700  a run's bdd command, and its token in session.json (0600)
     relay.sock                         0600  the supervisor's socket
+    bdd.sock                           0600  where the bdd commands ask
     tmux/                              0700  the relay's tmux namespace
       tmux.sock                              the private tmux server's socket (tmux -S)
 ```
 
 Unix socket paths are limited to 107 bytes on Linux. If `relay.sock` or
-`tmux.sock` would be longer, both sockets move to
+`tmux.sock` would be longer, all sockets move to
 `/tmp/lunar-relay-<uid>/<key>/`, and both of those directories must be the
 user's alone with mode 0700. If even that is too long, attach exits with 3.
 
@@ -375,6 +377,45 @@ is on the PATH.
   count. A stop ends the run's own pane and process and no other. After a reboot
   the next supervisor finds both gone and reports `exited`; it restarts nothing.
 
+### The bdd command
+
+Each run gets a `bdd` of its own, first in its `PATH`; `$LUNAR_BDD` is its absolute
+path, for a shell whose startup files change `PATH`. It is a script that runs
+`lunar-relay bdd <directory>`, which passes the arguments, and stdin once bdd
+reads it, to the supervisor over `bdd.sock`. The supervisor asks the controller that
+attached last and serves [`board.run`](SSH_RELAY_PROTOCOL.md#board-access). Output,
+stderr and exit status are bdd's own. Nothing of the board is kept on the machine.
+
+- **Bound to the run.** `session.json` holds a random token of the run. The supervisor
+  checks it, and that the run is live, before it takes the command. It is on no
+  command line and in no environment or log. It lasts as long as the run, through
+  reconnects and new supervisors, and is removed when the run's record is complete.
+- **Asked from the run.** All agents of a machine run as one user, so one can read
+  another's token. The supervisor therefore also takes the PID of the process that
+  connected from the kernel, and refuses it unless the run's own process, as recorded
+  when the run started, is among its ancestors or leads the terminal session of one.
+  Another run's command or token is refused when an agent of this or another profile
+  uses it, so changes are recorded as those of the run whose session asked.
+  A command that a daemon outside the pane starts for an agent is refused as well:
+  a runtime must start its tools below its own process.
+- **The trust unit is the account.** The user trusts the whole remote account with the
+  profile's board. The checks above keep runs apart in ordinary use; they are no
+  boundary against a hostile program of that account. Unix does not protect processes
+  of one user from each other: one that sets out to can debug an agent's process, type
+  into its pane through the tmux server, or replace the supervisor, and so act as a
+  run of this or another profile that has access. The recorded actor is therefore a
+  record of what happened, not proof against such a program. Only a separate user for
+  each run would prevent that.
+- **Without Lunar.** With no controller attached a command waits 15 s and then fails.
+- **Failures** that are not bdd's are one line on stderr and exit 1 (2 if the command
+  is over a limit). It says either that nothing was done, or that it is unknown
+  whether the command took effect, as when the connection is lost before the answer.
+  Such a command is never repeated by itself.
+- **Other trackers.** The command never looks at one on this machine. `BDD_WORKSPACE`
+  names a place where any other `bdd` finds a file that is no database and fails.
+  Without that file it would go on to the directories above.
+- **Limits.** 64 clients, 12 commands at once, 4 of one run; others wait.
+
 A relay without runtimes does none of this, and the ordinary build has none
 until real adapters are added: `cmd/lunar-relay/adapters.go`.
 
@@ -480,7 +521,7 @@ build, its runs and the state of its journal; `run.subscribe`;
 `path.complete`; under capability `handover.v1`, `relay.handover`; under
 capability `readiness.v1`, `runtime.readiness`; and, under
 capability `runs.v1`, which only a relay with runtimes has, `run.launch` and
-`run.stop`. It takes frames of up to 16 MiB. Every other op is answered
+`run.stop`. Such a relay also announces `board.v1`, and then calls the controller. It takes frames of up to 16 MiB. Every other op is answered
 `unsupported_op` with outcome `not_applied`. The relay looks ops up in a fixed
 table and never runs anything a peer sends.
 
