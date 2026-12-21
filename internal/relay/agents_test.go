@@ -210,6 +210,10 @@ func TestLowDiskDelaysTheRecord(t *testing.T) {
 	ok(t, r, err)
 	_, err = s.agents.launch(ctx, launchCall(t, "op-2", "run2", work, "hi"))
 	refused(t, err, remote.CodeStorage, remote.NotApplied)
+	// Another request under the first one's ID does not get its reply, nor is it
+	// said to have had no effect.
+	_, err = s.agents.launch(ctx, launchCall(t, "op-1", "run1", work, "other"))
+	refused(t, err, remote.CodeOperationReused, remote.Unknown)
 	if _, err := s.agents.runs.Run(ctx, "run2"); !errors.Is(err, runs.ErrNotFound) {
 		t.Fatalf("a refused launch left a run: %v", err)
 	}
@@ -313,6 +317,10 @@ func TestLaunchBeforeTheRunStoreOpens(t *testing.T) {
 	call := launchCall(t, "op-1", "run1", work, "hi")
 	_, err := s.agents.launch(ctx, call)
 	refused(t, err, remote.CodeStorage, remote.NotApplied)
+	bad := call
+	bad.Args = json.RawMessage(`{}`)
+	_, err = s.agents.launch(ctx, bad)
+	refused(t, err, remote.CodeInvalidArgs, remote.NotApplied)
 	if err := os.Remove(l.Runs); err != nil {
 		t.Fatal(err)
 	}

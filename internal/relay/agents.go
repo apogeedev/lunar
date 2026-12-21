@@ -385,7 +385,7 @@ func (a *agents) statuses(ctx context.Context) ([]remote.RunStatus, error) {
 // launch serves run.launch.
 func (a *agents) launch(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	refuse := func(format string, args ...any) (remote.Reply, error) {
-		return remote.Reply{}, failure(remote.CodeInvalidArgs, remote.NotApplied, fmt.Errorf(format, args...))
+		return a.invalid(ctx, call, fmt.Errorf(format, args...))
 	}
 	if err := checkTarget(call); err != nil {
 		return refuse("%w", err)
@@ -429,7 +429,7 @@ func (a *agents) launch(ctx context.Context, call remote.Call) (remote.Reply, er
 // stopRun serves run.stop.
 func (a *agents) stopRun(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	if err := checkTarget(call); err != nil {
-		return remote.Reply{}, failure(remote.CodeInvalidArgs, remote.NotApplied, err)
+		return a.invalid(ctx, call, err)
 	}
 	// Settling a stop performs it, as often as it takes.
 	return a.perform(ctx, call, func(context.Context) error { return nil })
@@ -484,8 +484,7 @@ func (a *agents) perform(ctx context.Context, call remote.Call, do func(context.
 		case err == nil || errors.As(err, &own):
 			return reply, err
 		case errors.Is(err, journal.ErrReused):
-			// Unknown, not refused: the operation of that ID may be running.
-			return remote.Reply{}, failure(remote.CodeOperationReused, remote.Unknown, err)
+			return remote.Reply{}, reused(err)
 		}
 		return a.earlier(ctx, call, err)
 	}
@@ -515,21 +514,44 @@ func (a *agents) perform(ctx context.Context, call remote.Call, do func(context.
 	return reply, err
 }
 
-// earlier answers a call that could not be begun because of cause. Unless the
-// journal can say that the operation never arrived, it may have, earlier.
+// invalid refuses a call whose arguments or target are not valid. That says
+// nothing about an operation begun before under the same ID, which may be running.
+func (a *agents) invalid(ctx context.Context, call remote.Call, cause error) (remote.Reply, error) {
+	refusal := failure(remote.CodeInvalidArgs, remote.NotApplied, cause)
+	if remote.ValidID(call.Operation) != nil {
+		// No operation has such an ID.
+		return remote.Reply{}, refusal
+	}
+	return a.recorded(ctx, call, cause, refusal)
+}
+
+// earlier answers a call that could not be begun because of cause.
 func (a *agents) earlier(ctx context.Context, call remote.Call, cause error) (remote.Reply, error) {
+	return a.recorded(ctx, call, cause, failure(remote.CodeStorage, remote.NotApplied, cause))
+}
+
+// reused is Unknown, not refused: the operation of that ID may be running.
+func reused(err error) *remote.Error {
+	return failure(remote.CodeOperationReused, remote.Unknown, err)
+}
+
+// recorded answers a call that is not begun, because of cause, from the journal.
+// Only if that says that the operation never arrived is the answer refusal.
+func (a *agents) recorded(ctx context.Context, call remote.Call, cause error, refusal *remote.Error) (remote.Reply, error) {
 	unknown := failure(remote.CodeStorage, remote.Unknown, cause)
 	j, err := a.journal()
 	if err != nil {
 		return remote.Reply{}, unknown
 	}
-	reply, err := j.Operation(ctx, call.Operation)
+	reply, err := j.Answer(ctx, call)
 	var own *remote.Error
 	switch {
 	case err == nil || errors.As(err, &own):
 		return reply, err
+	case errors.Is(err, journal.ErrReused):
+		return remote.Reply{}, reused(err)
 	case errors.Is(err, journal.ErrNotFound):
-		return remote.Reply{}, failure(remote.CodeStorage, remote.NotApplied, cause)
+		return remote.Reply{}, refusal
 	}
 	return remote.Reply{}, unknown
 }

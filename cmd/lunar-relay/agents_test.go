@@ -366,12 +366,34 @@ func TestRunOutlivesItsConnection(t *testing.T) {
 	reply, err = second.call(remote.OpOperation, "", nil, remote.OperationArgs{Operation: run.Remote.Operation})
 	decode(t, reply, err)
 	// The same operation with another permission mode, and another operation for
-	// the same run.
-	changed := args
-	changed.Mode = "yolo"
-	reply, err = second.launch(run, changed)
-	wantFailure(t, reply, err, remote.CodeOperationReused, remote.Unknown)
+	// the same run. Arguments that are not valid are no exception: a refusal as
+	// not applied would say that nothing runs.
 	ref := run.Remote.Ref(run.ID)
+	unchanged := func(operation string, want json.RawMessage) {
+		t.Helper()
+		r, err := second.call(remote.OpOperation, "", nil, remote.OperationArgs{Operation: operation})
+		if decode(t, r, err); string(r.Result) != string(want) {
+			t.Fatalf("operation %s answers %s, want %s", operation, r.Result, want)
+		}
+	}
+	launched := reply.Result
+	for _, change := range []func(*remote.LaunchArgs){
+		func(a *remote.LaunchArgs) { a.Mode = "yolo" },
+		func(a *remote.LaunchArgs) { a.Mode = "" },
+		func(a *remote.LaunchArgs) { a.Start = "native" },
+		func(a *remote.LaunchArgs) { a.Options = json.RawMessage(`{"x":1}`) },
+		func(a *remote.LaunchArgs) { a.Model = "a\nb" },
+	} {
+		changed := args
+		change(&changed)
+		reply, err = second.launch(run, changed)
+		wantFailure(t, reply, err, remote.CodeOperationReused, remote.Unknown)
+		unchanged(run.Remote.Operation, launched)
+	}
+	next := remote.RunRef{Run: ref.Run, Generation: 2}
+	reply, err = second.call(remote.OpLaunch, run.Remote.Operation, &next, args)
+	wantFailure(t, reply, err, remote.CodeOperationReused, remote.Unknown)
+	unchanged(run.Remote.Operation, launched)
 	reply, err = second.call(remote.OpLaunch, "launch-other", &ref, args)
 	wantFailure(t, reply, err, remote.CodeRunExists, remote.Failed)
 	if now := workers(t, m.home); !slices.Equal(now, pids) {
@@ -388,6 +410,13 @@ func TestRunOutlivesItsConnection(t *testing.T) {
 			t.Fatalf("%s: %+v", operation, st)
 		}
 	}
+	// A stop of another generation, under a used ID and under a new one.
+	stopped := reply.Result
+	reply, err = second.call(remote.OpStop, "stop-2", &next, nil)
+	wantFailure(t, reply, err, remote.CodeOperationReused, remote.Unknown)
+	unchanged("stop-2", stopped)
+	reply, err = second.call(remote.OpStop, "stop-g2", &next, nil)
+	wantFailure(t, reply, err, remote.CodeInvalidArgs, remote.NotApplied)
 	if left := workers(t, m.home); len(left) != 0 {
 		t.Fatalf("workers %v after the end", left)
 	}

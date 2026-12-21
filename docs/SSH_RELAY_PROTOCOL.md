@@ -211,13 +211,13 @@ answered as pending and settled by the relay itself.
 
 | Code | Outcome | Meaning |
 | --- | --- | --- |
-| `invalid_args` | `not_applied` | An argument is missing or not valid |
+| `invalid_args` | `not_applied` | An argument is missing or not valid, and no operation of that ID ever arrived |
 | `invalid_directory` | `not_applied` | `cwd` is missing, unusable or not canonical |
 | `unsupported_runtime`, `unsupported_input`, `missing_tool` | `not_applied` | No such runtime here; a message it would change; no tmux |
 | `storage_failed` | `not_applied` or `unknown` | The relay cannot record; `not_applied` only if it knows the operation never arrived |
 | `launch_failed` | `failed` | The run was recorded, but its process never started |
 | `run_exists` | `failed` | Another operation launched that run |
-| `operation_reused` | `unknown` | The operation ID was used for another request; `operation.status` has that one's outcome |
+| `operation_reused` | `unknown` | The operation ID was used for another request, whether or not this one is valid; `operation.status` has that one's outcome |
 | `not_found` | `not_applied` | `run.stop` of a run this relay does not have |
 
 In `RunStatus`, `disconnected` means that the relay cannot tell whether the run is
