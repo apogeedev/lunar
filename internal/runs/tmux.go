@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,10 +44,7 @@ func (t tmux) input(ctx context.Context, stdin, socket string, args ...string) (
 	ctx, cancel := context.WithTimeout(ctx, tmuxTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, t.bin, append([]string{"-u", "-f", "/dev/null", "-S", socket}, args...)...)
-	// Lunar may itself run inside tmux.
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool {
-		return strings.HasPrefix(v, "TMUX=") || strings.HasPrefix(v, "TMUX_PANE=")
-	})
+	cmd.Env = OwnEnv()
 	cmd.WaitDelay = time.Second
 	cmd.Stdin = strings.NewReader(stdin)
 	var stdout, stderr bytes.Buffer
@@ -224,4 +222,54 @@ func processStarted(ctx context.Context, pid int) (string, error) {
 		return "", fmt.Errorf("identify process %d: %v: %w", pid, err, ErrUncertain)
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// OwnEnv is this process's environment, as a tmux server started from it gets it.
+// Lunar may itself run inside tmux.
+func OwnEnv() []string {
+	return slices.DeleteFunc(os.Environ(), func(v string) bool {
+		return strings.HasPrefix(v, "TMUX=") || strings.HasPrefix(v, "TMUX_PANE=")
+	})
+}
+
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+
+// PaneEnv is the environment that a session started now on the tmux server at
+// socket would have, but for what tmux and the runtime's Command add. A server
+// keeps the environment it was started with, which need not be this process's:
+// spawn brings only the refreshed variables up to date. Without a server it is
+// this process's own, as the server would be started from it.
+func PaneEnv(ctx context.Context, socket string) ([]string, error) {
+	bin, err := exec.LookPath("tmux")
+	if err != nil {
+		return nil, errors.Join(ErrNoTmux, err)
+	}
+	stdout, stderr, err := tmux{bin}.command(ctx, socket, "show-environment", "-g")
+	if err != nil {
+		if noServer(stderr) {
+			return OwnEnv(), nil
+		}
+		// What tmux says could hold a value.
+		return nil, fmt.Errorf("read the tmux environment: %w", err)
+	}
+	var env []string
+	for line := range strings.Lines(stdout) {
+		line = strings.TrimSuffix(line, "\n")
+		switch {
+		case envName.MatchString(line):
+			env = append(env, line)
+		case len(env) > 0 && !strings.HasPrefix(line, "-"):
+			env[len(env)-1] += "\n" + line // a value of several lines
+		}
+	}
+	env = slices.DeleteFunc(env, func(v string) bool {
+		name, _, _ := strings.Cut(v, "=")
+		return slices.Contains(refreshed, name)
+	})
+	for _, name := range refreshed {
+		if v, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+v)
+		}
+	}
+	return env, nil
 }

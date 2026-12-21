@@ -49,6 +49,8 @@ type agents struct {
 	adapters map[string]launch.Adapter
 	journal  func() (*journal.Journal, error)
 	logf     func(format string, args ...any)
+	// environment is Options.Environment.
+	environment func()
 
 	cancel context.CancelFunc
 	kick   chan struct{} // asks for a drive now
@@ -419,6 +421,7 @@ func (a *agents) launch(ctx context.Context, call remote.Call) (remote.Reply, er
 			}
 			return fmt.Errorf("%w: %s is %s", runs.ErrNoDirectory, args.Cwd, info.State)
 		}
+		a.environment()
 		_, err := a.control.LaunchPrepared(ctx, launch.Prepared{RunID: call.Run.Run, Key: call.Operation, Dir: args.Cwd,
 			Runtime: args.Runtime, Model: args.Model, Effort: args.Effort, Mode: board.PermissionMode(args.Mode),
 			System: args.System, Prompt: args.Prompt})

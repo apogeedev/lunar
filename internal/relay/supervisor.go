@@ -63,6 +63,10 @@ type Options struct {
 	// runs no agents: it neither serves run.launch and run.stop nor announces
 	// them.
 	Adapters map[string]launch.Adapter
+	// Environment brings this process's environment up to date, by which tools
+	// and runtimes are found, before each readiness check and launch. Nil leaves
+	// it as it is.
+	Environment func()
 }
 
 // Supervisor is a running relay: it holds the lock and listens on the socket
@@ -95,7 +99,8 @@ type Supervisor struct {
 	journal   *journal.Journal // nil until it could be opened
 	stopped   bool             // the lock is being released: open it no more
 
-	agents *agents // nil without adapters
+	agents *agents       // nil without adapters
+	checks chan struct{} // holds an element for each readiness check at work
 }
 
 // Start prepares the layout, takes the lock, removes a socket a dead
@@ -112,6 +117,9 @@ func Start(opts Options) (*Supervisor, error) {
 	if opts.Logf == nil {
 		opts.Logf = func(string, ...any) {}
 	}
+	if opts.Environment == nil {
+		opts.Environment = func() {}
+	}
 	if opts.LiveWork == nil {
 		sock := opts.Layout.TmuxSocket
 		opts.LiveWork = func() bool { return TmuxLive(sock) }
@@ -125,7 +133,7 @@ func Start(opts Options) (*Supervisor, error) {
 		return nil, err
 	}
 	s := &Supervisor{opts: opts, lock: lock, conns: map[*remote.Conn]struct{}{}, lastActive: time.Now(),
-		handover: make(chan struct{}, 1)}
+		handover: make(chan struct{}, 1), checks: make(chan struct{}, maxChecks)}
 	if err := func() error {
 		if err := l.CheckIdentity(true); err != nil {
 			return err
@@ -146,6 +154,7 @@ func Start(opts Options) (*Supervisor, error) {
 		}
 		if len(opts.Adapters) > 0 {
 			s.agents = newAgents(l, opts.Adapters, s.Journal, opts.Logf)
+			s.agents.environment = opts.Environment
 			s.agents.start()
 		}
 		return s.listen()
@@ -268,7 +277,7 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}) {
 func (s *Supervisor) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.HandshakeTimeout)
 	sess := &session{s: s, ready: make(chan struct{}), staging: make(chan struct{}, 1), subscribed: map[remote.RunRef]bool{}}
-	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover}
+	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover, remote.CapabilityReadiness}
 	if s.agents != nil {
 		capabilities = append(capabilities, remote.CapabilityRuns)
 	}
@@ -363,6 +372,8 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 		return s.pathInspect(call)
 	case remote.OpPathComplete:
 		return s.pathComplete(ctx, call)
+	case remote.OpReadiness:
+		return s.readiness(ctx, call)
 	}
 	return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "this relay does not serve that operation")
 }

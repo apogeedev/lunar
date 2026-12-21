@@ -126,6 +126,72 @@ runs in the background. Read it until `state` settles, about every 300 ms.
 - A refresh installs the relay again, or upgrades it, if needed: the `relay`
   consent covers that. Without the consent it does nothing.
 
+## Runtimes
+
+What a machine has for running agents, as its relay finds it in the environment
+that agents get there. It says nothing about this computer's own runtimes
+(`/api/runtimes`), which are never shown or used in its place.
+
+| Request | Answer |
+| --- | --- |
+| `GET /api/ssh/machines/{machine}/runtimes` | `200` what is known. Contacts nothing |
+| `POST /api/ssh/machines/{machine}/runtimes/check`, no body | `200` the same after asking the machine, connecting if needed. It can take more than a minute |
+
+Both answer `404 machine_not_found` and `409 relay_consent_required`. Checks at the
+same time are one check. One that the page gives up on goes on, and
+`checking` says so.
+
+```json
+{
+  "machine": "m…", "checking": false, "current": true, "checkedAt": "…",
+  "found": {
+    "tools": [{"id": "tmux", "state": "ready", "path": "/usr/bin/tmux", "version": "3.4", "floor": "3.2"},
+              {"id": "ps", "state": "ready", "path": "/bin/ps"}],
+    "runtimes": [{
+      "id": "claude", "name": "Claude Code", "state": "ready", "served": true,
+      "path": "/home/dev/.local/bin/claude", "version": "2.1.400", "floor": "2.1.337",
+      "auth": {"state": "signed_in"},
+      "models": {"state": "ready", "items": [{"id": "opus", "name": "Opus", "efforts": ["low", "high"]}]}
+    }]
+  },
+  "problem": null
+}
+```
+
+- `found` is null until a check succeeded. A failed check sets `problem` and
+  leaves `found` as it was.
+- `current` is false once the connection it came over has ended, after a refresh
+  of the machine, after Lunar changed something there, and when a launch found
+  otherwise. Show `found` then as what was last known, and check again.
+  Another machine behind the same destination has nothing of the first.
+- Nothing is kept across restarts.
+
+`state` of a tool or runtime is the first of these that holds. The other fields
+stand by themselves, so that a runtime can be `outdated` and signed in.
+
+| `state` | Meaning | `reason` |
+| --- | --- | --- |
+| `missing` | Not found | |
+| `outdated` | `version` is below `floor` | |
+| `timeout` | It did not answer in time | `version`, `auth`: which question |
+| `unknown` | It failed, or its answer was not understood | `version`, `auth`, or `interpreter_missing`: the script's `interpreter`, such as `node`, was not found |
+| `signed_out` | It has no account | |
+| `unsupported` | It works, but this relay cannot use it | `not_served`: the relay runs no agents of this runtime (`served` is false). `feature`: `ps` cannot tell when a process started, as that of BusyBox |
+| `ready` | An agent can be started | |
+
+- `auth.state`: `signed_in`, `signed_out`, `timeout`, `failed` or `unknown`. With
+  `method` (`chatgpt`, `apikey`) and `expiresAt` where the CLI gives them, and
+  for OpenCode `providers` (`id`, `name`).
+- `models.state`: `ready`, `failed`, `timeout` or `not_checked`. A list that could
+  not be read does not keep the runtime from being ready. `items` has at most 200,
+  and `truncated` says that there are more. OpenCode's have a `provider`, and
+  `free` ones need no account, so that they can be listed while signed out.
+  `resolved` is what an alias stands for, `defaultEffort` is Codex's.
+
+A `problem` is one of those below, or `relay_outdated` (`finish_conversations`:
+an older relay that cannot do this still runs conversations), `check_timeout` or
+`check_failed` (both `retry`).
+
 ## Problems
 
 `code`, `remedy` and `retry` are stable. `detail` and `guidance` are text to show.

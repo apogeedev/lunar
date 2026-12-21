@@ -58,6 +58,8 @@ type Row struct {
 		State VersionState `json:"state"`
 		Value string       `json:"value,omitempty"`
 		Floor string       `json:"floor"`
+		// TimedOut says why State is unknown.
+		TimedOut bool `json:"-"`
 	} `json:"version"`
 	Auth struct {
 		State AuthState `json:"state"`
@@ -73,6 +75,8 @@ type Row struct {
 		// differ from the profile agents will actually run with.
 		Profile string  `json:"profile,omitempty"`
 		Items   []Model `json:"items,omitempty"`
+		// TimedOut says why State is failed.
+		TimedOut bool `json:"-"`
 	} `json:"models"`
 }
 
@@ -161,14 +165,14 @@ func detectOne(ctx context.Context, spec Spec, opts Options) Row {
 		out, err := run(ctx, path, spec.VersionArgs, env, opts.Timeout)
 		if err != nil {
 			row.Version.State = VersionUnknown // failed or hung probe
+			row.Version.TimedOut = isTimeout(err)
 			return
 		}
 		row.Version.State, row.Version.Value = judge(out, spec.Floor)
 	}()
 	if !opts.SkipAuth {
 		out, err := run(ctx, path, spec.AuthArgs, env, opts.Timeout)
-		var timedOut *timeoutError
-		if errors.As(err, &timedOut) {
+		if isTimeout(err) {
 			row.Auth.State = AuthTimeout
 		} else {
 			out = strings.TrimSpace(out)
@@ -190,6 +194,7 @@ func detectOne(ctx context.Context, spec Spec, opts Options) Row {
 		models, err := ProbeClaudeModels(ctx, path, env, opts.Timeout)
 		if err != nil {
 			row.Models.State = ModelsFailed
+			row.Models.TimedOut = isTimeout(err)
 		} else {
 			row.Models.State, row.Models.Items, row.Models.Profile = ModelsReady, models, ProfileIsolated
 		}
@@ -242,6 +247,11 @@ func childEnv(opts Options) []string {
 type timeoutError struct{}
 
 func (*timeoutError) Error() string { return "probe timed out" }
+
+func isTimeout(err error) bool {
+	var t *timeoutError
+	return errors.As(err, &t)
+}
 
 // run executes a probe with a deadline. The child gets its own process group
 // so a hanging probe and anything it spawned are killed together.

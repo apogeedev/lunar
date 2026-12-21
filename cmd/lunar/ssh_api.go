@@ -285,7 +285,7 @@ func sshErrorCode(err error) (int, string) {
 	case errors.Is(err, board.ErrTargetNotFound):
 		return http.StatusNotFound, "target_not_found"
 	}
-	return 0, ""
+	return runtimeErrorCode(err)
 }
 
 // registerSSH serves the SSH aliases and, unless ssh is nil, the machines.
@@ -381,6 +381,17 @@ func registerSSH(mux *http.ServeMux, app appSession, ssh *sshAccess) {
 			return
 		}
 		v, err := ssh.Refresh(r.Context(), machineOf(r))
+		answer(w, http.StatusOK, v, err)
+	}))
+	mux.HandleFunc("GET /api/ssh/machines/{machine}/runtimes", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		v, err := ssh.Runtimes(r.Context(), machineOf(r))
+		answer(w, http.StatusOK, v, err)
+	}))
+	mux.HandleFunc("POST /api/ssh/machines/{machine}/runtimes/check", app.guarded(func(w http.ResponseWriter, r *http.Request) {
+		if !bare(w, r) {
+			return
+		}
+		v, err := ssh.CheckRuntimes(r.Context(), machineOf(r))
 		answer(w, http.StatusOK, v, err)
 	}))
 	mux.HandleFunc("DELETE /api/ssh/machines/{machine}/trust", app.guarded(func(w http.ResponseWriter, r *http.Request) {

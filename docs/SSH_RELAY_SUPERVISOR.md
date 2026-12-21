@@ -376,6 +376,32 @@ from the launch's fields alone. The machine needs `tmux` and `ps` (procps).
 A relay without runtimes does none of this, and the ordinary build has none
 until real adapters are added: `cmd/lunar-relay/adapters.go`.
 
+## Environment
+
+sshd runs no login shell for a command, so the PATH that it gives the relay often
+lacks what a terminal finds. The relay reads no shell startup file. It sets its
+own PATH (`internal/readiness`), which `launch.Adapter`s and tmux panes then
+use, to:
+
+1. the directories of `LUNAR_TOOL_PATH`, if the SSH session has it;
+2. the inherited PATH, in its order;
+3. just before the first system directory of that: `~/.local/bin`, `~/bin`,
+   `~/.opencode/bin`, `~/.bun/bin`, `~/.npm-global/bin`, `~/.local/share/pnpm`,
+   `~/.volta/bin`, `~/.local/share/mise/shims`, `~/.asdf/shims`, the Node versions
+   of nvm, newest first, and `/home/linuxbrew/.linuxbrew/bin`;
+4. the system directories, `/usr/local` included, and `/snap/bin`.
+
+A tool elsewhere is found through a link in `~/.local/bin`, with one to its
+interpreter if it is a script. The PATH is composed again before each launch and
+readiness check, so an installation needs no restart of the relay.
+
+`runtime.readiness` runs the CLIs in the environment that a new pane would have
+(`runs.PaneEnv`). A tmux server keeps the environment it was started with, so
+with one running that is the server's, with PATH, HOME, `CLAUDE_CONFIG_DIR`,
+`CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` from the relay's own. An API
+key that the SSH session has gained since then is in neither. A runtime without
+an adapter in this relay is reported as `unsupported` once all else is right.
+
 ## Fixture build
 
 `go build -tags fixture ./cmd/lunar-relay` is a disposable relay for integration
@@ -400,7 +426,8 @@ argument `lunar-relay-fixture-agent`.
 This version serves `relay.status`, which returns its instance, its software and
 build, its runs and the state of its journal; `run.subscribe`;
 `operation.status`; under capability `paths.v1`, `path.inspect` and
-`path.complete`; under capability `handover.v1`, `relay.handover`; and, under
+`path.complete`; under capability `handover.v1`, `relay.handover`; under
+capability `readiness.v1`, `runtime.readiness`; and, under
 capability `runs.v1`, which only a relay with runtimes has, `run.launch` and
 `run.stop`. It takes frames of up to 16 MiB. Every other op is answered
 `unsupported_op` with outcome `not_applied`. The relay looks ops up in a fixed
