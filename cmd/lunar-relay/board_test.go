@@ -260,8 +260,8 @@ func TestAgentsUseTheBoardOfTheirProfile(t *testing.T) {
 	d := newMachine(t).desk()
 	initBoard(t, d.work, "repo") // the repository's tracker
 	l := d.attach()
-	if !l.Peer().Has(remote.CapabilityBoard) {
-		t.Fatal("the relay does not announce the board")
+	if !l.Peer().Has(remote.CapabilityBoard) || !l.Peer().Has(remote.CapabilitySetup) {
+		t.Fatal("the relay does not announce the board and changes to tools")
 	}
 	run, other := d.start(l, "card1"), d.start(l, "card2")
 

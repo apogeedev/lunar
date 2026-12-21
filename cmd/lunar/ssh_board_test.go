@@ -34,7 +34,7 @@ func (b *boardRelays) connector(d *deploy.Deployer) connmgr.Connector {
 		accepted := make(chan *remote.Conn, 1)
 		go func() {
 			c, err := remote.Accept(ctx, far, remote.Config{Identity: t.Identity, Instance: "relay1", Limits: remote.Limits{MaxFrame: remote.MaxFrameLimit},
-				Handler: remote.HandlerFunc((&labLink{home: b.l.home}).Call)})
+				Handler: remote.HandlerFunc((&labLink{lab: b.l, destination: t.Destination, home: b.l.home, done: make(chan struct{})}).Call)})
 			if err != nil {
 				b.t.Error(err)
 			}

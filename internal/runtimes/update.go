@@ -59,6 +59,9 @@ var packages = map[string]map[Channel]string{
 	"opencode": {ChannelBrew: "opencode", ChannelNPM: "opencode-ai", ChannelPNPM: "opencode-ai", ChannelBun: "opencode-ai"},
 }
 
+// Package is the runtime's package name on a channel, or "".
+func Package(id string, ch Channel) string { return packages[id][ch] }
+
 // ResolveChannel inspects the executable's real location. It never runs it.
 func ResolveChannel(path string) Channel {
 	if path == "" {

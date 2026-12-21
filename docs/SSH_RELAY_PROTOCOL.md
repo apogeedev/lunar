@@ -192,6 +192,8 @@ are carried as they are, so runtime-specific fields pass through.
 | `path.inspect` | no | `PathArgs` (`base` `/` or `~`, `rel`) | `PathInfo`: `state` and, when `ok`, the canonical directory |
 | `path.complete` | no | `PathArgs`, optional `limit` | `PathSuggestions`: sorted directory names, `truncated` |
 | `runtime.readiness` | no | `ReadinessArgs`: `only`, runtime IDs | `Readiness`: tmux, `ps` and each runtime with version, sign-in and models |
+| `setup.plan` | no | `{"tool": ...}` | `SetupPlan`: what the relay would do to install or update it. Changes nothing |
+| `setup.apply` | yes | `{"tool": ..., "digest": ...}` of a plan | `SetupResult`, or pending while it is at work |
 
 `storage` says whether the relay can record: `state` is `ok`, `low_disk` (new
 events are refused until there is room) or `failed`, with a `message`, `since`
@@ -335,6 +337,31 @@ last the paths; the lists cut are marked, and every state stays. No output of a 
 [SSH setup API](SSH_SETUP_API.md#runtimes) lists the states, and
 [SSH relay supervisor](SSH_RELAY_SUPERVISOR.md#environment) says where it looks.
 `only` with an unknown runtime is `unsupported_runtime`/`not_applied`.
+
+## Changes to tools
+
+A relay advertises capability `setup.v1` when it serves `setup.plan` and
+`setup.apply`, for `tmux`, `claude`, `codex` and `opencode`. A controller sends
+`setup.apply` only when the user has confirmed that plan. The call names a tool and
+the digest of the plan, never a command: the relay plans again, and does only what
+its own fixed table has (`internal/toolsetup`). Refusals are all `not_applied`:
+
+| Code | Meaning |
+| --- | --- |
+| `plan_changed` | The plan would now be another one: show that |
+| `manual_only` | The plan is for the user to carry out |
+| `busy` | The tool is being changed by this or another relay of the user, or the relay is handing over |
+
+A change that takes over 10 s is answered as pending; ask with `operation.status`.
+It goes on without a connection, and keeps the relay from exiting or handing over.
+One that was cut short by the end of the relay has the outcome `interrupted`, and is
+never taken up again by itself. After a lost connection `not_found` from
+`operation.status` does not mean that it will never begin, as the relay may not have
+read the call yet. The outcome `unverified` means that the program ended well and
+that what agents would get is not known: their environment could not be read, or the
+tool did not tell its version. With `plan_changed` as an outcome apt's lists were
+refreshed, and no package was changed, as others than planned would have been. The programs' output is not passed on.
+[SSH relay supervisor](SSH_RELAY_SUPERVISOR.md#changes-to-tools) has the methods.
 
 ## Path operations
 

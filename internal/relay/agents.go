@@ -176,6 +176,9 @@ func (a *agents) ready() error {
 		}
 		calls, err := j.Pending(ctx)
 		for _, call := range calls {
+			if call.Op == remote.OpSetupApply {
+				continue // the supervisor's own
+			}
 			unsettled[call.Operation] = call
 		}
 		return err
