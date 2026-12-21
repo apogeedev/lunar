@@ -197,11 +197,10 @@ func openSSHAccess(ctx context.Context, root, hint string, store *board.Store, a
 	}
 	s := &sshAccess{board: store, agents: agents, consent: agreed, installation: string(installation), hint: hint,
 		now: opts.Now, enter: enter, log: log, setups: map[string]*sshSetup{}, pending: map[string]deploy.Grant{},
-		readiness: map[board.MachineID]*sshReadiness{}, changes: map[string]*sshChange{},
+		readiness: map[board.MachineID]*sshReadiness{}, changes: map[string]*sshChange{}, signIns: map[string]*sshSignIn{},
 		deploy: &deploy.Deployer{SSH: opts.Client, Assets: opts.Assets, Version: opts.Version, Now: opts.Now,
 			Config: remote.Config{Software: "lunar/" + opts.Version, Limits: runsync.Limits,
 				Capabilities: []string{remote.CapabilityBoard, remote.CapabilityBoardSync}}}}
-	s.signIns = map[string]*sshSignIn{}
 	s.host = boardhost.New(boardhost.Config{Workspace: root, Run: agents.Run, Notes: agents, Authorize: s.boardAccess, Enter: enter})
 	s.deploy.Serve = func(t deploy.Target, r deploy.Remote) remote.Handler {
 		return s.host.Handler(runs.Source{Relay: t.Identity, Identity: r.ID()})

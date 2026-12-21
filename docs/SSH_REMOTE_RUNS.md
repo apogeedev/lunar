@@ -56,7 +56,8 @@ product does not offer remote runs yet: only fixture builds can start one.
 While it is live its agent uses the board through the same connection, if the machine
 is trusted with it ([board access](SSH_RELAY_PROTOCOL.md#board-access)). A pause of
 the application closes the connections that events arrive on. A command that waits on
-one of them at that moment is reported to the agent as of unknown effect.
+one of them at that moment is reported to the agent as of unknown effect. A
+[sign-in](SSH_SETUP_API.md#signing-in) on that machine then ends with `connection_lost`.
 
 A run's generation stays 1: a relay binds a run once and keeps that through its own
 restarts. A relay that no longer knows a run it reported leaves it disconnected.
