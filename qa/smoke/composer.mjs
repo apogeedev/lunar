@@ -1152,6 +1152,144 @@ journey: try {
   await page.unroute("**/api/runs");
   check("and once listed", await until(async () => (await page.locator(".rail-item").count()) > 0) && await composes());
 
+  {
+    step("A remote conversation through a lost connection");
+    // Script the relay-facing state at the browser boundary. The local fixture still
+    // supplies events and the real queue endpoints, even while the target is offline.
+    async function remoteFixture(title) {
+      const card = (await api("/api/cards", { project, prompt: title })).id;
+      const id = seed("start", card);
+      started.push(id);
+      seed("append", id, [working, ["message", { id: "partial", role: "assistant", text: "Already synchronized", partial: true }]]);
+      const remote = await context.newPage();
+      remote.on("pageerror", (error) => errors.push(String(error)));
+      const state = { offline: false, stop: undefined, stopCalls: 0, decisions: [], answers: 0, request: null, slow: false };
+      const decorate = (run) => ({ ...run, disconnected: state.offline,
+        remote: { machine: "machine-1", cwd: "/srv/project", stop: state.stop } });
+      await remote.route("**/api/ssh/machines", (route) => route.fulfill({ json: { machines: [{
+        id: "machine-1", label: "Fixture Linux", connected: !state.offline, state: state.offline ? "disconnected" : "reachable",
+        lastSync: "2025-04-01T12:00:00Z", nextRetry: state.offline ? "2025-04-01T12:01:00Z" : undefined,
+      }] } }));
+      await remote.route("**/api/runs", async (route) => {
+        const { runs } = await (await route.fetch()).json();
+        await route.fulfill({ json: { runs: runs.map((run) => run.id === id
+          ? { ...decorate(run), activity: state.offline ? "disconnected" : run.activity } : run) } });
+      });
+      const interaction = async (route) => {
+        const response = await route.fetch();
+        const json = await response.json();
+        if (!response.ok()) return route.fulfill({ response });
+        const { request } = state;
+        return route.fulfill({ json: { ...json, run: decorate(json.run),
+          activity: state.offline ? "disconnected" : json.activity,
+          request: state.offline ? null : request, awaiting: state.offline ? request : null } });
+      };
+      await remote.route(`**/api/runs/${id}/interaction`, interaction);
+      await remote.route(`**/api/runs/${id}/queue`, interaction);
+      await remote.route(`**/api/runs/${id}/requests/*`, async (route) => {
+        state.answers++;
+        await route.fulfill({ status: 409, json: { error: "stale" } });
+      });
+      await remote.route(`**/api/runs/${id}/end`, async (route) => {
+        state.stopCalls++;
+        if (state.slow) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          state.stop = { acknowledged: true };
+          await route.fulfill({ json: decorate({ id, state: "ready" }) });
+        } else {
+          state.stop = { orphanOffered: true };
+          await route.fulfill({ status: 409, json: { error: "remote_orphan_offer", offer: { runId: id }, run: decorate({ id, state: "ready" }) } });
+        }
+      });
+      await remote.route(`**/api/runs/${id}/end/orphan`, async (route) => {
+        const { decision } = route.request().postDataJSON();
+        state.decisions.push(decision);
+        if (decision === "yes") seed("end", id);
+        await route.fulfill({ json: decorate({ id, cardId: card, runtime: "claude", state: decision === "yes" ? "ended" : "ready" }) });
+      });
+      await remote.goto(`${server.url}/#conversation=${card}`);
+      await remote.getByText("Already synchronized").waitFor();
+      return { card, id, remote, state, end: remote.locator(".end-session"), prompt: remote.locator("dialog.orphan-session") };
+    }
+
+    const offline = await remoteFixture("Remote queue");
+    const { remote, state, prompt } = offline;
+    await remote.getByText("Fixture Linux").waitFor();
+    check("the remote machine and canonical directory are shown", await remote.getByText("/srv/project", { exact: true }).isVisible());
+    state.request = { id: "permission", payload: { id: "permission", type: "permission", title: "Permission", command: "echo fixture", options: [{ id: "once", label: "Allow" }] } };
+    const choices = remote.locator(".decision .decision-choices button");
+    await choices.first().waitFor();
+    state.offline = true;
+    const connection = remote.locator(".remote-connection");
+    await connection.getByText("Target offline", { exact: true }).waitFor();
+    await connection.focus();
+    check("offline keeps the cached transcript and reveals connection times on focus", await remote.getByText("Already synchronized").isVisible()
+      && await until(async () => (await connection.locator(".remote-connection-details").textContent()).split("\n")[1] !== "Next retry · None scheduled"
+        && await connection.locator(".remote-connection-details").evaluate((node) => getComputedStyle(node).opacity === "1")));
+    check("an offline permission is visible but disabled", await until(() => choices.first().isDisabled()) && state.answers === 0);
+    const remoteBox = remote.locator(".composer textarea");
+    const remoteQueue = remote.locator('.input-slot[data-slot="queue"]');
+    await remoteBox.fill("offline draft");
+    await remote.getByRole("button", { name: "Queue", exact: true }).click();
+    await remoteQueue.getByText("offline draft").waitFor();
+    check("offline queue reports when it can send", (await remoteQueue.textContent()).includes("when the target is back"));
+    await remoteBox.fill("replacement draft");
+    await remote.getByRole("button", { name: "Replace queued" }).click();
+    await remoteQueue.getByText("replacement draft").waitFor();
+    await remoteQueue.getByRole("button", { name: "Cancel and edit" }).click();
+    check("offline queue can be replaced and withdrawn", await until(async () => (await remoteBox.inputValue()) === "replacement draft"
+      && (await remoteQueue.count()) === 0));
+
+    state.offline = false;
+    check("a fresh interaction response re-enables a verified request", await until(() => choices.first().isEnabled()));
+    await choices.first().click();
+    check("a stale answer is refused without clearing the transcript", await until(async () => state.answers === 1
+      && await remote.locator(".decision-failure").isVisible()) && await remote.getByText("Already synchronized").isVisible());
+
+    state.offline = true;
+    await offline.end.dblclick();
+    await prompt.waitFor();
+    check("repeated End opens one offer and explains release and cleanup", state.stopCalls === 1
+      && (await prompt.textContent()).includes("Remote work might continue, and Lunar will retry cleanup."));
+    await prompt.getByRole("button", { name: "No", exact: true }).click();
+    await prompt.waitFor({ state: "hidden" });
+    check("No keeps the stop pending", state.decisions.join() === "no" && await offline.end.isEnabled());
+    await offline.end.click();
+    await remote.keyboard.press("Escape");
+    await prompt.waitFor({ state: "hidden" });
+    check("Escape dismisses without releasing the run", state.decisions.join() === "no,dismiss" && state.stopCalls === 1);
+    await offline.end.click();
+    state.stop.acknowledged = true;
+    await prompt.waitFor({ state: "hidden" });
+    check("late acknowledgement withdraws the prompt", await offline.end.isDisabled() && state.decisions.join() === "no,dismiss");
+    await remote.close();
+
+    const slow = await remoteFixture("Slow remote acknowledgement");
+    slow.state.slow = true;
+    await slow.end.dblclick();
+    check("a slow acknowledgement leaves the transcript live without offering to orphan", await until(async () => (await slow.end.textContent()) === "Stop pending")
+      && slow.state.stopCalls === 1 && (await slow.prompt.count()) === 0 && await slow.remote.locator(".composer textarea").isVisible());
+    await slow.remote.close();
+
+    const orphaned = await remoteFixture("Orphan this session");
+    await orphaned.end.click();
+    await orphaned.prompt.getByRole("button", { name: "Yes", exact: true }).click();
+    check("Yes releases the original run", await until(() => orphaned.remote.locator(".conversation.ended").isVisible())
+      && orphaned.state.decisions.join() === "yes");
+    await orphaned.remote.close();
+
+    const terminal = await remoteFixture("Terminal while offered");
+    await terminal.end.click();
+    await terminal.prompt.waitFor();
+    seed("end", terminal.id);
+    const replacement = seed("start", terminal.card);
+    started.push(replacement);
+    await terminal.prompt.waitFor({ state: "hidden" });
+    check("terminal state closes the offer without affecting the replacement", await terminal.remote.locator(".conversation.ended").isVisible()
+      && terminal.state.decisions.length === 0 && await until(() => terminal.remote.locator(`.rail-item[data-run="${replacement}"]`).isVisible()));
+    await terminal.remote.close();
+  }
+
   if (process.env.SMOKE_SHOTS) {
     await box.fill("A queued follow-up");
     seed("append", next, [working]);

@@ -1,7 +1,7 @@
 // The live agents of the rail, their state on board cards, and the conversation
 // that replaces the board. The same reader shows a live run and an ended one.
 // All recorded text goes through textContent.
-import { decideTrust, loadCard, loadCardRun, loadEvents, loadInteraction, loadLatestRun, loadRuns, openFile } from "./adapter.js";
+import { decideTrust, loadCard, loadCardRun, loadEvents, loadInteraction, loadLatestRun, loadRuns, liveRemote, openFile } from "./adapter.js";
 import { composer } from "./composer.js";
 import { HEADINGS, confirmedAnswers, recapChoices, resolvedHeading, unconfirmed } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
@@ -782,11 +782,13 @@ function launchBanner(card, shownRun, changed, pinned) {
   let closed = false;
   let timer;
   let last = null;
+  let trustStale = false;
+  const stale = (run) => Boolean(run?.remote && (!observing || run.disconnected || run.remote.stop));
 
   // An answer holds back others to the same prompt until it settles or times
   // out. It is never repeated here: each one sent is a click on the prompt shown.
   async function decide(run, request, decision) {
-    if (deciding?.request === request) return;
+    if (deciding?.request === request || trustStale || stale(shownRun())) return;
     const opener = clickSequence();
     const mine = deciding = { request };
     notice = "";
@@ -872,7 +874,11 @@ function launchBanner(card, shownRun, changed, pinned) {
     const asking = view.run.state !== "ended" && view.trust;
     if (!asking && view.kickoff?.state === "delivered") notice = "";
     const sending = asking && deciding?.request === view.trust.id;
-    const text = sending ? "Sending your answer…" : asking ? notice : "";
+    const locked = asking && (trustStale || stale(shownRun()));
+    if (asking && view.run.remote) {
+      for (const button of node.querySelectorAll("button")) button.disabled = Boolean(locked);
+    }
+    const text = sending ? "Sending your answer…" : locked ? "Waiting for Lunar to verify this request." : asking ? notice : "";
     message.classList.toggle("sending", Boolean(sending));
     if (message.textContent !== text) message.textContent = text;
     message.hidden = !text;
@@ -885,9 +891,15 @@ function launchBanner(card, shownRun, changed, pinned) {
     try {
       const view = await loadInteraction(run.id);
       if (closed || shownRun()?.id !== view.run.id) return;
+      trustStale = stale(view.run);
+      if (trustStale && view.run.state !== "ended" && !view.trust && last?.trust) view.trust = last.trust;
       paint(view);
     } catch (error) {
       console.warn(error);
+      if (!closed && run.remote && last) {
+        trustStale = true;
+        paint(last);
+      }
     }
     clearTimeout(timer);
     // A trust dialog can appear at any point of a live run.
@@ -898,6 +910,12 @@ function launchBanner(card, shownRun, changed, pinned) {
   return {
     node,
     watch,
+    update() {
+      if (last && stale(shownRun())) {
+        trustStale = true;
+        paint(last);
+      }
+    },
     close: () => {
       closed = true;
       clearTimeout(timer);
@@ -928,6 +946,16 @@ function conversation(card, pinned, run) {
   const title = el("h1", {}, titles.get(card) ?? card);
   const details = el("button", { type: "button", class: "card-link", title: "Open card details" }, card);
   const facts = el("div", { class: "facts" });
+  const machine = el("span", { class: "remote-machine" });
+  const directory = el("span", { class: "remote-directory" });
+  const connectionText = el("span", { role: "status" });
+  const connectionDetails = el("span", { id: "remote-connection-details", class: "remote-connection-details" });
+  const connection = el("span", { class: "remote-connection", tabindex: "0", "aria-describedby": connectionDetails.id },
+    dot(), connectionText, connectionDetails);
+  const remoteLocation = el("div", { class: "remote-location", hidden: "" }, machine, directory, connection);
+  let snapshot;
+  let readingMachine = false;
+  let machineReadAt = 0;
   const mode = el("span", { class: "run-mode", role: "img", hidden: "" });
   // Announced when it changes, so the time, which always does, stays outside.
   const state = el("span", { class: "state", role: "status" });
@@ -958,6 +986,7 @@ function conversation(card, pinned, run) {
   const banner = launchBanner(card, () => current.run, () => { current.update(); refreshRuns(); }, pinned !== null);
   const root = el("section", { class: "conversation", "aria-label": "Conversation" },
     el("header", {}, title, details, facts, mode, el("span", { class: "run-state" }, state, took), ...[profileButton()].filter(Boolean)),
+    remoteLocation,
     banner.node,
     el("div", { class: "transcript" }, scroller, jump),
   );
@@ -973,7 +1002,17 @@ function conversation(card, pinned, run) {
     if (!composing) {
       composing = composer(run, {
         activity: () => activity(current.run),
-        ended: () => pollRuns(),
+        ended: (terminal) => {
+          if (!terminal) return pollRuns();
+          if (!closed && !current.ended && terminal.id === current.run.id) {
+            current.run = terminal;
+            current.ended = true;
+            header();
+            read();
+            banner.watch();
+          }
+          refreshRuns();
+        },
         record: () => record,
         show: showSent,
         // Whoever sends a message wants to see it, wherever they were reading.
@@ -1136,6 +1175,7 @@ function conversation(card, pinned, run) {
       });
       working.before(deciding.root);
     }
+    deciding?.update(current.run, observing);
   }
 
   // Puts what is sent but not recorded yet after the last recorded item.
@@ -1281,7 +1321,7 @@ function conversation(card, pinned, run) {
       ...fact(runtime, `Runtime: ${runtime}`, dot()),
       ...fact(run.model, `Model: ${run.model}`),
       ...fact(run.effort, `Effort: ${run.effort}`),
-      ...fact(folder, run.cwd, icon(FOLDER, 11, 1.4, ROUND)),
+      ...fact(run.remote ? null : folder, run.cwd, icon(FOLDER, 11, 1.4, ROUND)),
     );
     if (run.mode !== "yolo") return;
     const text = `Permission mode: ${MODES.yolo.text}`;
@@ -1291,6 +1331,45 @@ function conversation(card, pinned, run) {
     mode.hidden = false;
   }
 
+  function paintRemote() {
+    const { run, ended } = current;
+    const remote = run.remote;
+    if (!remote) return;
+    remoteLocation.hidden = false;
+    const name = snapshot?.label || snapshot?.destination || remote.machine;
+    setText(machine, name);
+    machine.title = name;
+    setText(directory, remote.cwd);
+    directory.title = remote.cwd;
+    const label = ended ? "Session ended"
+      : run.disconnected || snapshot?.state === "disconnected" ? "Target offline"
+        : !observing ? "Connection unknown"
+          : snapshot?.connected ? "Connected"
+            : snapshot?.state === "probing" || run.state === "reserved" ? "Connecting"
+              : snapshot ? "Target offline" : "Connection unknown";
+    connection.dataset.connected = String(label === "Connected");
+    setText(connectionText, label);
+    const date = (value) => Number.isFinite(Date.parse(value)) ? shortDate(value) : null;
+    setText(connectionDetails, `Last sync · ${date(snapshot?.lastSync) ?? "No sync recorded"}\nNext retry · ${date(snapshot?.nextRetry) ?? "None scheduled"}`);
+  }
+
+  async function readMachine() {
+    const { run, ended } = current;
+    if (readingMachine || Date.now() - machineReadAt < RUNS_MS || ended && machineReadAt) return;
+    readingMachine = true;
+    try {
+      const machines = await liveRemote.machines();
+      if (closed) return;
+      snapshot = machines.find(({ id }) => id === run.remote.machine);
+      paintRemote();
+    } catch (error) {
+      if (!closed) console.warn(error);
+    } finally {
+      readingMachine = false;
+      machineReadAt = Date.now();
+    }
+  }
+
   function header() {
     const { run, ended } = current;
     setText(title, titles.get(card) ?? card);
@@ -1298,6 +1377,11 @@ function conversation(card, pinned, run) {
     document.title = `${title.textContent} · Lunar`;
     if (!run) return;
     showFacts(run);
+    if (run.remote) {
+      paintRemote();
+      readMachine();
+      banner.update();
+    }
     paintChip(state, ended ? "ended" : activity(run));
     const wasEnded = root.classList.contains("ended");
     root.classList.toggle("ended", ended);

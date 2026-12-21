@@ -84,7 +84,7 @@ export function rejected(draft, id) {
 export function reconcile(draft, view) {
   const { queue } = view;
   const next = queue ? accepted(draft, queue.id) : draft;
-  if (!next.sent || (queue?.id === next.sent.id && queue.state === "queued" && view.activity === "idle")) return next;
+  if (!next.sent || (queue?.id === next.sent.id && queue.state === "queued" && !waiting(view))) return next;
   const { sent, ...rest } = next;
   return rest;
 }
@@ -94,10 +94,20 @@ const unresolved = (input) => input?.state === "unknown" || input?.state === "fa
 // Whether a message may be put in the queue. An unresolved one has to be dealt
 // with first, so that its uncertainty is never silently replaced.
 export const canQueue = (view) =>
-  Boolean(view) && !unresolved(view.kickoff) && !unresolved(view.queue) && view.queue?.state !== "sending";
+  Boolean(view) && view.run?.state !== "ended" && !view.run?.remote?.stop && !unresolved(view.kickoff) && !unresolved(view.queue) && view.queue?.state !== "sending";
+
+const waiting = (view) => view.activity !== "idle" || view.run?.disconnected;
+
+// Acknowledgement and termination supersede any earlier offer for this run.
+export function remoteEndState(run) {
+  if (run.state === "ended") return "ended";
+  if (run.remote?.stop?.acknowledged) return "acknowledged";
+  if (run.remote?.stop?.orphanOffered) return "offered";
+  return "available";
+}
 
 export const turnActive = (run, activity) =>
-  run.state === "ready" && (activity === "working" || activity === "attention");
+  run.state === "ready" && !(run.remote && (run.disconnected || run.remote.stop)) && (activity === "working" || activity === "attention");
 
 // What Escape does: a queued message comes back first, then the turn stops.
 export function escapeAction(view, run, activity) {
@@ -228,9 +238,9 @@ export function place(before, { view = null, seen, ended = false, attempt = null
     if (waits && !first) {
       // One already queued as the page opens has waited for an unknown time, and
       // may have been in its box: only a send known to be recent is held.
-      if (view.activity === "idle") mark.since ??= sent?.id === item.id ? sent.at : before.viewed ? now : -Infinity;
+      if (!waiting(view)) mark.since ??= sent?.id === item.id ? sent.at : before.viewed ? now : -Infinity;
       const left = mark.since + HOLD_MS - now;
-      if (mark.boxed || view.activity !== "idle" || left <= 0) {
+      if (mark.boxed || waiting(view) || left <= 0) {
         mark.boxed = true;
         boxes.add(slot);
         continue;

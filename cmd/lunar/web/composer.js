@@ -1,12 +1,12 @@
 // The live end of a conversation: the follow-up composer, a message that waits or
 // is in doubt, interrupting a turn and ending the session. Every call names the run,
 // so nothing here can reach a later run of the same card.
-import { cancelInput, endRun, interruptRun, loadInteraction, sendFollowUp } from "./adapter.js";
+import { cancelInput, endRun, interruptRun, loadInteraction, resolveOrphan, sendFollowUp } from "./adapter.js";
 import { button, clickSequence, dismissOutside, el, icon } from "./dom.js";
 import { beforeQuit, scoped, switchActive } from "./platform.js";
 import {
   accepted, attemptFor, cancelFor, cancelled, cancelling, canQueue, emptyDraft, escapeAction, hold, isEmpty, maySend,
-  nothingPlaced, place, reconcile, refused, rejected, turnActive, UNSUPPORTED,
+  nothingPlaced, place, reconcile, refused, rejected, remoteEndState, turnActive, UNSUPPORTED,
 } from "./followup.js";
 import { ROUND, SEND } from "./launcher.js";
 
@@ -224,6 +224,10 @@ export function composer(first, { activity, ended, record, show, sent }) {
   let writes = 0; // changes made from here; a read overlapping one is dropped
   let timer;
   let dialog = null;
+  let orphan = null;
+  let ending = false;
+  let endState = "available";
+  const orphanQuestion = "Target offline, orphan session ?";
 
   const input = el("textarea", { rows: "2", "aria-label": "Message", placeholder: "Send a follow-up…" });
   const send = button("", { class: "send" }, () => submit());
@@ -286,7 +290,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
   function controls() {
     input.readOnly = busy && !typable;
     const queued = placed.boxes.has("queue") && view.queue.state === "queued";
-    const waits = queued || activity() !== "idle";
+    const waits = queued || offline() || activity() !== "idle";
     input.placeholder = fresh() ? "What would you like to do next?"
       : queued ? "Replace the queued message…" : waits ? "Queue a follow-up…" : "Send a follow-up…";
     const label = queued ? "Replace queued" : waits ? "Queue" : "Send";
@@ -295,9 +299,11 @@ export function composer(first, { activity, ended, record, show, sent }) {
     send.disabled = busy || settling() || !canQueue(view) || !input.value.trim() || !maySend(loadDraft(id), input.value);
     retry.disabled = busy || !canQueue(view);
     stop.hidden = !turnActive(run, activity());
-    stop.disabled = busy || !view;
+    stop.disabled = busy || !view || offline();
     for (const node of slots.querySelectorAll("button")) node.disabled = busy;
   }
+
+  const offline = () => Boolean(run.remote && (run.disconnected || view?.run?.disconnected || activity() === "disconnected"));
 
   const gone = () => over || view?.run?.state === "ended";
 
@@ -310,7 +316,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
     if (gone()) {
       status = item.state === "failed" ? refused : item.state === "queued" ? "Not delivered" : "Delivery unconfirmed";
     } else if (item.state === "queued") {
-      status = "Sends when the agent is idle";
+      status = offline() ? "Sends when the target is back and the agent is idle" : "Sends when the agent is idle";
       actions.push(button("Cancel and edit", { class: "withdraw" }, () => withdraw(item.id, true)));
     } else {
       status = item.state === "failed" ? refused
@@ -329,13 +335,14 @@ export function composer(first, { activity, ended, record, show, sent }) {
   function arrange() {
     const { attempt: open, sent: recent } = loadDraft(id);
     const attempt = !over && open?.emptied && flying.has(open.id) ? open : null;
-    placed = place(placed, { view, seen: view?.lastSeq, ended: gone(), attempt, sent: recent, lost: attempt ? undefined : open?.id, record: record(), now: Date.now() });
+    const placementView = view && offline() ? { ...view, activity: "disconnected" } : view;
+    placed = place(placed, { view: placementView, seen: view?.lastSeq, ended: gone(), attempt, sent: recent, lost: attempt ? undefined : open?.id, record: record(), now: Date.now() });
     clearTimeout(holding);
     if (placed.wait !== null) holding = setTimeout(refresh, placed.wait);
     const { cancels, ...current } = loadDraft(id);
     const draft = over ? current : null;
     const held = cancels.filter((cancel) => cancel.held);
-    const signature = JSON.stringify([over, gone(), [...placed.boxes], view?.kickoff, view?.queue, draft?.text, draft?.attempt, held]);
+    const signature = JSON.stringify([over, gone(), offline(), [...placed.boxes], view?.kickoff, view?.queue, draft?.text, draft?.attempt, held]);
     if (signature !== drawn) {
       drawn = signature;
       const focused = slots.contains(document.activeElement);
@@ -383,6 +390,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
   function apply(next) {
     asked = true;
     view = next;
+    observeEnd(next.run);
     change(id, (draft) => reconcile(draft, next));
     draw();
   }
@@ -467,7 +475,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
     const before = loadDraft(id);
     const again = Boolean(before.attempt); // then that very attempt is repeated, as Retry does
     // An idle agent takes it at once, so it shows as sent before Lunar answers.
-    const emptied = !again && !replaces && activity() === "idle";
+    const emptied = !again && !replaces && !offline() && activity() === "idle";
     const attempt = attemptFor(before, { text, replaces, request, after: latest(), sentAt: Date.now(), emptied }, () => crypto.randomUUID());
     act(async () => {
       if (!change(id, (draft) => ({ ...draft, text: emptied ? "" : text, attempt }))) {
@@ -620,7 +628,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
   function escape() {
     const action = escapeAction(view, run, activity());
     if (action === "cancel") withdraw(view.queue.id, true);
-    if (action !== "interrupt") return;
+    if (action !== "interrupt" || offline()) return;
     const request = view.request?.id ?? "";
     act(async () => {
       // Another tab may have queued something: that comes back first.
@@ -646,22 +654,101 @@ export function composer(first, { activity, ended, record, show, sent }) {
     dismissOutside(dialog, { opener });
     document.body.append(dialog);
     dialog.showModal();
+    return dialog;
   }
 
-  // Not a change for `act`, which would drop the click while another is under way.
-  async function endSession() {
-    end.disabled = true;
-    say("");
+  function paintEnd() {
+    end.disabled = ending || ["acknowledged", "ended"].includes(endState);
+    const label = endState === "offered" ? orphanQuestion
+      : endState === "acknowledged" ? "Stop pending" : "End session";
+    if (end.textContent !== label) end.textContent = label;
+    for (const action of orphan?.querySelectorAll("button") ?? []) action.disabled = ending;
+  }
+
+  function observeEnd(next) {
+    if (!next?.remote || next.id !== id || closed || over || endState === "ended") return;
+    const state = remoteEndState(next);
+    // A read started before End can still carry an earlier stop state.
+    if (state === "ended" || state === "acknowledged" || endState === "available") endState = state;
+    if (endState !== "offered") orphan?.close();
+    paintEnd();
+    if (endState === "ended") ended(next);
+  }
+
+  function confirmOrphan(opener) {
+    if (dialog || closed || over || endState !== "offered") return;
+    const prompt = ask("orphan-session", orphanQuestion, [
+      el("p", {}, "Yes releases the local card. Remote work might continue, and Lunar will retry cleanup."),
+      el("p", {}, "No or dismissal keeps the stop pending."),
+      el("p", { class: "notice", role: "status" }),
+    ], [
+      button("No", { autofocus: "" }, () => answerOrphan("no")),
+      button("Yes", { class: "danger" }, () => answerOrphan("yes")),
+    ], opener);
+    if (!prompt) return;
+    orphan = prompt;
+    prompt.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      answerOrphan("dismiss");
+    });
+    prompt.addEventListener("close", () => { orphan = null; });
+  }
+
+  async function answerOrphan(decision) {
+    if (ending || closed || over || endState !== "offered") return;
+    ending = true;
+    paintEnd();
     try {
-      await endRun(id);
+      if (decision === "yes") {
+        // Recheck the original run in case a late acknowledgement beat the click.
+        observeEnd((await loadInteraction(id)).run);
+      }
+      if (!closed && !over && endState === "offered") {
+        observeEnd(await resolveOrphan(id, decision));
+        orphan?.close();
+      }
     } catch (error) {
       console.warn(error);
-      if (closed || over) return;
-      say("Couldn’t confirm the session ended. Try again.");
-      end.disabled = false;
+      const status = orphan?.querySelector(".notice");
+      if (status) status.textContent = "Couldn’t confirm your choice. Try again.";
+    } finally {
+      ending = false;
+      if (!closed && !over) paintEnd();
+    }
+  }
+
+  async function endSession() {
+    if (closed || over || end.disabled) return;
+    const opener = clickSequence();
+    if (endState === "offered") {
+      confirmOrphan(opener);
       return;
     }
-    ended();
+    ending = true;
+    paintEnd();
+    say("");
+    try {
+      const next = await endRun(id);
+      if (closed || over) return;
+      if (run.remote) observeEnd(next);
+      else {
+        endState = "ended";
+        ended();
+      }
+    } catch (error) {
+      if (closed || over) return;
+      if (run.remote && error.code === "remote_orphan_offer" && error.offer?.runId === id) {
+        observeEnd(error.run);
+        confirmOrphan(opener);
+      } else {
+        console.warn(error);
+        say("Couldn’t confirm the session ended. Try again.");
+      }
+    } finally {
+      ending = false;
+      if (!closed && !over && run.remote) paintEnd();
+      else if (!closed && !over && endState === "available") end.disabled = false;
+    }
   }
 
   input.addEventListener("input", () => {
@@ -686,6 +773,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
   };
   document.addEventListener("keydown", onKey);
 
+  if (first.state !== "ended") observeEnd(first);
   draw();
   queueMicrotask(poll);
 
@@ -702,10 +790,11 @@ export function composer(first, { activity, ended, record, show, sent }) {
     // The run and its activity as last observed.
     update(next) {
       run = next;
+      observeEnd(next);
       if (over) return;
       // A draft restored before the composer was on the page has no height yet.
       if (!input.style.height) resize();
-      controls();
+      refresh();
     },
     // Leaves only what was not delivered, to be read.
     finish() {

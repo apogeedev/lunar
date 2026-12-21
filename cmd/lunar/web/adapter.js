@@ -27,6 +27,7 @@ async function request(path, options = {}) {
   error.code = body.error;
   error.detail = body.message; // words for the person, from a transfer
   error.retry = body.retry === true;
+  error.offer = body.offer; // a remote stop awaiting orphan confirmation
   error.run = body.run; // set when the server made or found one
   error.reason = body.reason; // what is wrong with an SSH destination or directory
   error.problem = body.problem; // why a change on an SSH machine has no plan
@@ -269,7 +270,11 @@ export async function openFile(target, run) {
 }
 
 export async function endRun(run) {
-  await session(`${runPath(run)}/end`, bounded({ method: "POST" }));
+  return (await session(`${runPath(run)}/end`, bounded({ method: "POST" }))).json();
+}
+
+export async function resolveOrphan(run, decision) {
+  return (await session(`${runPath(run)}/end/orphan`, jsonAs("POST", { decision }))).json();
 }
 
 // Answers the outstanding request of a run; resolving means it was written to

@@ -856,6 +856,45 @@ dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset:
   .conversation > header .facts { display: none; }
 }
 
+.conversation .remote-location[hidden] { display: none; }
+.conversation .remote-location {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.remote-machine, .remote-directory { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.remote-machine { font-weight: 600; color: var(--text); }
+.remote-directory { flex: 0 1 auto; }
+.remote-connection {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+.remote-connection > .dot { background: var(--muted); }
+.remote-connection[data-connected="true"] > .dot { background: var(--work); }
+.remote-connection-details {
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 4px);
+  right: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--board);
+  white-space: pre;
+  opacity: 0;
+  pointer-events: none;
+}
+.remote-connection:is(:hover, :focus) .remote-connection-details { opacity: 1; }
+
 .conversation .transcript { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
 /* Positioned, so that its visually hidden text scrolls with it. It has
    focus on opening, for the keys that scroll it; a ring would look like a selection. */

@@ -95,10 +95,13 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
   const root = el("section", { class: "decision", "aria-label": "Waiting for you" }, message, form);
 
   let shown = null; // { id, key, signature, controls, ready, since }
+  let remoteBlocked = Boolean(run.remote && (run.disconnected || run.remote.stop));
+  let revalidate = Boolean(run.remote);
   let state = null; // the server's { id, answer, error, payload }
   let failed = null; // { id, text } of the last answer that did not go through
   let closed = false;
   let timer;
+  let reading = false;
   let generation = 0; // of what was last applied, so an older read cannot undo it
 
   // What floats over the transcript has to stay clear of a pinned approval.
@@ -114,6 +117,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
 
   const apply = (view) => {
     generation++;
+    revalidate = Boolean(view.run.remote && (view.run.disconnected || view.run.remote.stop));
     // One that can’t be answered now shows only why, or how its answer went.
     state = view.run.state === "ended" ? null
       : view.request ?? (view.awaiting && { ...view.awaiting, closed: true });
@@ -121,6 +125,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
   };
 
   async function send(answer) {
+    if (!shown || remoteBlocked || revalidate || state?.closed) return;
     const { id, key, payload } = shown;
     if (sending.has(key)) return;
     sending.add(key);
@@ -135,6 +140,10 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
     } catch (error) {
       console.warn(error);
       failed = { id, text: failureText(error.code) };
+      if (run.remote) {
+        revalidate = true;
+        generation++;
+      }
     }
     sending.delete(key);
     if (closed) return;
@@ -298,10 +307,12 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
       const delivery = (state.closed ? closedState : deliveryState)(state.answer);
       const busy = sending.has(shown.key);
       shown.since = state.answer === "sending" ? shown.since ?? Date.now() : null;
-      shown.lock(busy || delivery.locked);
+      const stale = remoteBlocked || revalidate;
+      shown.lock(busy || delivery.locked || stale);
       const slow = shown.since && Date.now() - shown.since > SLOW_MS;
       const text = busy ? "Sending your answer…"
         : slow ? "Still unconfirmed. Lunar will not send it again; check the runtime."
+          : stale && !delivery.locked ? "Waiting for Lunar to verify this request. Your entries are kept."
           // The message above already says why it did not go through.
           : failed?.id === state.id && !delivery.locked ? "" : delivery.text;
       if (status.textContent !== text) status.textContent = text;
@@ -319,14 +330,20 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
 
   async function read() {
     clearTimeout(timer);
-    if (closed) return;
+    if (closed || reading) return;
+    reading = true;
     const asked = generation;
     try {
       const view = await loadInteraction(run.id);
       if (!closed && asked === generation) apply(view);
     } catch (error) {
       console.warn(error);
+      if (!closed && run.remote && asked === generation) {
+        revalidate = true;
+        place(paint);
+      }
     }
+    reading = false;
     clearTimeout(timer);
     if (!closed) timer = setTimeout(read, POLL_MS);
   }
@@ -335,6 +352,15 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
   queueMicrotask(read);
   return {
     root,
+    update(next, observing) {
+      if (!next.remote) return;
+      const blocked = Boolean(!observing || next.disconnected || next.remote.stop);
+      if (blocked === remoteBlocked) return;
+      remoteBlocked = blocked;
+      revalidate = true;
+      generation++;
+      place(paint);
+    },
     // The transcript shows these requests as confirmed.
     confirmed(ids) {
       for (const id of ids) dropDraft(`${run.id}/${id}`);
