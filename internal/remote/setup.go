@@ -87,6 +87,12 @@ const (
 	SetupReleaseTooOld = "release_too_old"
 	// SetupInUse: conversations are running in it.
 	SetupInUse = "in_use"
+	// SetupPackagesUnknown: the system's package manager does not say what it would
+	// install, as before its lists were ever fetched.
+	SetupPackagesUnknown = "packages_unknown"
+	// SetupOtherPackages: packages that are installed already would change too.
+	// SetupPlan.Packages has them.
+	SetupOtherPackages = "other_packages"
 )
 
 // SetupSystem is the machine as it describes itself.
@@ -97,6 +103,14 @@ type SetupSystem struct {
 	User string `json:"user"`
 	// Supported says whether it is an Ubuntu or Debian that the relay changes.
 	Supported bool `json:"supported"`
+}
+
+// SetupPackage is a package of the system that a plan installs or changes.
+type SetupPackage struct {
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"`
+	// Before is the version there now, if any.
+	Before string `json:"before,omitempty"`
 }
 
 // SetupPlan is one change to one tool.
@@ -123,6 +137,9 @@ type SetupPlan struct {
 	Floor   string `json:"floor"`
 	// Target is the version that it will have, if that is known.
 	Target string `json:"target,omitempty"`
+	// Packages are all that apt would install or change, the tool's own included,
+	// if the relay found that out. It makes the change only if they are still these.
+	Packages []SetupPackage `json:"packages,omitempty"`
 	// Digest identifies all of the above.
 	Digest string `json:"digest"`
 }
@@ -138,6 +155,12 @@ const (
 	SetupNotFound = "not_found"
 	SetupFailed   = "failed"
 	SetupTimeout  = "timeout"
+	// SetupUnverified: it ran to its end without an error, and what agents would get
+	// could not be found out, as their environment could not be read.
+	SetupUnverified = "unverified"
+	// SetupPlanChanged: the package lists were refreshed as planned, and then the
+	// change would have been another one. The tool was not touched.
+	SetupPlanChanged = "plan_changed"
 	// SetupInterrupted: the relay ended meanwhile. The tool may be in any state.
 	SetupInterrupted = "interrupted"
 )

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
@@ -36,6 +37,9 @@ var (
 	ErrChangeBusy    = errors.New("the tool is being changed")
 	ErrChangeConfirm = errors.New("the change is not confirmed")
 	ErrChangeExpired = errors.New("the plan has expired")
+	// errChangeUnknown means that a change was sent, and that it is not known
+	// whether it was, or will be, carried out.
+	errChangeUnknown = errors.New("the outcome of the change is unknown")
 )
 
 // sshChangeError is a plan that could not be made. The problem says why.
@@ -66,10 +70,13 @@ const (
 	changeCurrent = "current" // nothing to do
 	changeRunning = "running"
 	// changeDone: agents would get the tool, at a version that works.
-	changeDone      = "done"
-	changeFailed    = "failed"
-	changeCancelled = "cancelled"
-	changeExpired   = "expired"
+	changeDone = "done"
+	// changeUnverified: it ran without an error, and what agents would get could
+	// not be found out.
+	changeUnverified = "unverified"
+	changeFailed     = "failed"
+	changeCancelled  = "cancelled"
+	changeExpired    = "expired"
 )
 
 const (
@@ -83,6 +90,11 @@ const (
 
 // changePoll is how often a relay is asked. Tests shorten it.
 var changePoll = 2 * time.Second
+
+// changeMissing is how long a relay is asked for a change that it does not know.
+// It may get to it only then, if the connection was lost as the change was sent.
+// Tests shorten it.
+var changeMissing = time.Minute
 
 // sshChange changes under sshAccess.mu.
 type sshChange struct {
@@ -336,10 +348,12 @@ func (s *sshAccess) runChange(c *sshChange) {
 		return // the relay goes on
 	}
 	s.RuntimesChanged(c.Machine)
+	var now sshRuntimesView
+	var checkErr error
 	if err == nil {
 		// So that what the page shows next is what agents get now.
-		if _, err := s.CheckRuntimes(ctx, c.Machine); err != nil && s.ctx.Err() == nil {
-			fmt.Fprintf(s.log, "lunar: check after a change: %v\n", err)
+		if now, checkErr = s.CheckRuntimes(ctx, c.Machine); s.ctx.Err() != nil {
+			return
 		}
 	}
 	s.mu.Lock()
@@ -349,13 +363,73 @@ func (s *sshAccess) runChange(c *sshChange) {
 		return
 	}
 	c.Result = &result
-	switch result.Outcome {
-	case remote.SetupChanged, remote.SetupCurrent:
-		s.finishChange(c, changeDone, nil)
-	default:
-		s.finishChange(c, changeFailed, outcomeProblem(c.Plan, result.Outcome))
-		c.Guidance = c.Problem.Guidance
+	outcome := result.Outcome
+	switch outcome {
+	case remote.SetupChanged, remote.SetupCurrent, remote.SetupUnverified:
+		var why *sshProblem
+		if checkErr != nil {
+			why = s.runtimesProblem(c.Machine, checkErr)
+		} else {
+			why = now.Problem
+		}
+		state, known := remote.ReadyState(""), false
+		if why == nil && now.Current {
+			state, known = installedState(now.Found, c.Plan.Tool)
+		}
+		switch {
+		case !known:
+			s.finishChange(c, changeUnverified, unverifiedProblem(c.Plan, why))
+			c.Guidance = c.Problem.Guidance
+			return
+		case state == remote.StateMissing:
+			outcome = remote.SetupNotFound
+		case state == remote.StateOutdated:
+			outcome = remote.SetupStillOutdated
+		default:
+			s.finishChange(c, changeDone, nil)
+			return
+		}
 	}
+	s.finishChange(c, changeFailed, outcomeProblem(c.Plan, outcome))
+	c.Guidance = c.Problem.Guidance
+}
+
+// installedState is what a check found of a tool. known is false if it could not
+// tell which version agents would get. That a runtime's sign-in could not be read
+// does not matter here.
+func installedState(found *remote.Readiness, tool string) (state remote.ReadyState, known bool) {
+	reason := ""
+	for _, t := range found.Tools {
+		if t.ID == tool {
+			state, reason = t.State, t.Reason
+		}
+	}
+	for _, r := range found.Runtimes {
+		if r.ID == tool {
+			state, reason = r.State, r.Reason
+		}
+	}
+	switch state {
+	case "":
+		return state, false
+	case remote.StateTimeout, remote.StateUnknown:
+		return state, reason == remote.ReasonAuth
+	}
+	return state, true
+}
+
+// unverifiedProblem explains that a plan was carried out and the check after it
+// failed, for the reason why, if that is known.
+func unverifiedProblem(p remote.SetupPlan, why *sshProblem) *sshProblem {
+	out := &sshProblem{Code: "change_unverified", Remedy: "retry", Retry: true,
+		Guidance: "Changing " + p.Name + " finished without an error, but Lunar could not find out what agents would get. Check the machine again."}
+	if why != nil {
+		out.Detail, out.Remedy, out.Retry = why.Detail, why.Remedy, why.Retry
+		if why.Remedy != "retry" {
+			out.Guidance += " " + why.Guidance
+		}
+	}
+	return out
 }
 
 // applyChange sends the plan, and asks after it until the outcome is known.
@@ -367,6 +441,7 @@ func (s *sshAccess) applyChange(ctx context.Context, c *sshChange) (remote.Setup
 	operation := "setup-" + c.ID
 	call := remote.Call{Op: remote.OpSetupApply, Operation: operation, Args: args}
 	sent := false
+	var missing time.Time // since when the relay says that it does not know it
 	for {
 		reply, err := s.callChange(ctx, c, call, &sent)
 		var answer *remote.Error
@@ -374,15 +449,24 @@ func (s *sshAccess) applyChange(ctx context.Context, c *sshChange) (remote.Setup
 		case err == nil && !reply.Pending:
 			var out remote.SetupResult
 			if err := json.Unmarshal(reply.Result, &out); err != nil {
-				return out, fmt.Errorf("%s result: %w", remote.OpSetupApply, err)
+				return out, fmt.Errorf("%w: %s result: %w", errChangeUnknown, remote.OpSetupApply, err)
 			}
 			return out, nil
 		case !sent:
 			return remote.SetupResult{}, err // nothing was started
+		case errors.As(err, &answer) && answer.Code == remote.CodeNotFound:
+			// Not that it never will: the relay may be about to read it.
+			if missing.IsZero() {
+				missing = time.Now()
+			} else if time.Since(missing) >= changeMissing {
+				return remote.SetupResult{}, fmt.Errorf("%w: %w", errChangeUnknown, err)
+			}
 		case errors.As(err, &answer) && (answer.Outcome == remote.NotApplied || answer.Outcome == remote.Failed):
 			return remote.SetupResult{}, err
 		case errors.Is(err, ErrIdentityChanged), errors.Is(err, ErrRelayConsent), errors.Is(err, board.ErrMachineNotFound):
-			return remote.SetupResult{}, err
+			return remote.SetupResult{}, fmt.Errorf("%w: %w", errChangeUnknown, err)
+		case err == nil:
+			missing = time.Time{} // at work
 		}
 		// At work, or the connection was lost: from now on only ask, so that a
 		// change is never started later than the user expects.
@@ -394,11 +478,12 @@ func (s *sshAccess) applyChange(ctx context.Context, c *sshChange) (remote.Setup
 		select {
 		case <-time.After(changePoll):
 		case <-ctx.Done():
-			return remote.SetupResult{}, ctx.Err()
+			return remote.SetupResult{}, fmt.Errorf("%w: %w", errChangeUnknown, ctx.Err())
 		}
 	}
 }
 
+// callChange sets sent once the relay may have got a call.
 func (s *sshAccess) callChange(ctx context.Context, c *sshChange, call remote.Call, sent *bool) (remote.Reply, error) {
 	lease, err := s.Lease(ctx, c.Machine)
 	if err != nil {
@@ -415,16 +500,21 @@ func (s *sshAccess) callChange(ctx context.Context, c *sshChange, call remote.Ca
 	if err != nil {
 		return remote.Reply{}, err
 	}
-	*sent = true
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	return caller.Call(ctx, call)
+	reply, err := caller.Call(ctx, call)
+	var answer *remote.Error
+	if err == nil || errors.As(err, &answer) || errors.Is(err, remote.ErrOutcomeUnknown) {
+		*sent = true // as Conn.Call documents
+	}
+	return reply, err
 }
 
 // changeProblem explains why it is not known that a plan was carried out.
 func (s *sshAccess) changeProblem(id board.MachineID, err error) *sshProblem {
+	unknown := errors.Is(err, errChangeUnknown)
 	var answer *remote.Error
-	if errors.As(err, &answer) {
+	if !unknown && errors.As(err, &answer) {
 		switch answer.Code {
 		case remote.CodePlanChanged, remote.CodeManual:
 			return &sshProblem{Code: "plan_changed", Remedy: "plan_again",
@@ -432,18 +522,19 @@ func (s *sshAccess) changeProblem(id board.MachineID, err error) *sshProblem {
 		case remote.CodeBusy:
 			return &sshProblem{Code: "change_busy", Remedy: "plan_again", Retry: true,
 				Guidance: "This tool is being changed on the machine already, or its relay is being replaced. Nothing more was started. Try again in a few minutes."}
-		case remote.CodeNotFound:
-			return &sshProblem{Code: "connection_lost", Remedy: "plan_again", Retry: true,
-				Guidance: "The connection was lost before the change began, so nothing was done. Try again."}
 		}
 	}
 	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		return &sshProblem{Code: "change_unknown", Remedy: "retry",
-			Guidance: "Lunar could not find out what became of the change. Check the machine again."}
 	case errors.Is(err, ErrIdentityChanged), errors.Is(err, ErrRelayConsent):
-		return &sshProblem{Code: codeIdentityChanged, Remedy: "authorize",
+		out := &sshProblem{Code: codeIdentityChanged, Remedy: "authorize",
 			Guidance: "The destination no longer leads to the machine that the change was confirmed for."}
+		if unknown {
+			out.Guidance += " Lunar cannot ask there what became of the change, which may have been made."
+		}
+		return out
+	case unknown:
+		return &sshProblem{Code: "change_unknown", Remedy: "retry",
+			Guidance: "Lunar could not find out what became of the change. It may have been made, or may still begin. Check the machine before you try again."}
 	}
 	return s.runtimesProblem(id, err)
 }
@@ -460,6 +551,9 @@ func outcomeProblem(p remote.SetupPlan, outcome string) *sshProblem {
 		out.Guidance = p.Name + " is still older than " + p.Floor + ", which Lunar needs. Another copy may come first on the PATH, or its settings may hold the version back."
 	case remote.SetupNotFound:
 		out.Guidance = "The installer finished, but agents would not find " + p.Name + " on the machine." + hint
+	case remote.SetupPlanChanged:
+		out.Code, out.Remedy = "plan_changed", "plan_again"
+		out.Guidance = "The machine’s package lists were refreshed, and installing " + p.Name + " would now change other packages or versions than you confirmed. It was not installed. Review the new plan."
 	case remote.SetupTimeout:
 		out.Guidance = "Changing " + p.Name + " took too long and was stopped." + hint
 	case remote.SetupInterrupted:
@@ -497,6 +591,16 @@ func manualGuidance(p remote.SetupPlan) string {
 		return "A file that is not from " + p.Name + "’s installer is where it would go. Move it away, then check again."
 	case remote.SetupReleaseTooOld:
 		return fmt.Sprintf("The packages of %s have only tmux %s, and Lunar needs %s or later. Upgrade the system, or build a later tmux into ~/.local/bin, then check again.", p.System.Name, p.Target, runtimes.TmuxFloor)
+	case remote.SetupPackagesUnknown:
+		return "The machine’s package manager does not say what installing " + p.Name + " would change, as when its package lists were never fetched." + run
+	case remote.SetupOtherPackages:
+		names := []string{}
+		for _, k := range p.Packages {
+			if k.Before != "" && k.Name != p.Package {
+				names = append(names, k.Name)
+			}
+		}
+		return "This would also change packages that are installed already: " + strings.Join(names, ", ") + "." + run
 	case remote.SetupInUse:
 		return "Conversations are running in tmux on the machine. End them, then try again."
 	}

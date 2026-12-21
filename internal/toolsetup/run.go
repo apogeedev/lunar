@@ -28,6 +28,10 @@ const (
 	maxScript = 4 << 20
 )
 
+// ErrPlanChanged means that the plan would no longer be the same, and that the
+// tool was not touched.
+var ErrPlanChanged = errors.New("the plan has changed")
+
 // Run carries out an automatic plan. started is told the process group of each
 // program. When ctx ends the program is stopped, with all that it started.
 //
@@ -39,7 +43,11 @@ func (p Plan) Run(ctx context.Context, o Options, started func(pgid int)) error 
 	}
 	for _, s := range p.steps {
 		var err error
-		if s.installer != nil {
+		if s.replan {
+			if New(ctx, p.Tool, o).Digest != p.Digest {
+				err = ErrPlanChanged
+			}
+		} else if s.installer != nil {
 			err = o.install(ctx, *s.installer, started)
 		} else {
 			err = o.exec(ctx, s.argv, s.env, started)
@@ -133,7 +141,10 @@ func (o Options) exec(ctx context.Context, argv, env []string, started func(int)
 func (p Plan) Result(ctx context.Context, err error, o Options) remote.SetupResult {
 	r := remote.SetupResult{Before: p.Version}
 	var state runtimes.VersionState
-	if p.Tool == Tmux {
+	unknown := o.EnvUnknown && p.Tool != Tmux // which needs only the PATH
+	if unknown {
+		// What it says here need not be what agents get.
+	} else if p.Tool == Tmux {
 		t := runtimes.DetectTmux(ctx, o.probe())
 		state, r.Path, r.After = t.State, t.Path, t.Version
 	} else {
@@ -147,8 +158,12 @@ func (p Plan) Result(ctx context.Context, err error, o Options) remote.SetupResu
 		r.Outcome = remote.SetupTimeout
 	case errors.Is(err, context.Canceled):
 		r.Outcome = remote.SetupInterrupted
+	case errors.Is(err, ErrPlanChanged):
+		r.Outcome = remote.SetupPlanChanged
 	case err != nil:
 		r.Outcome = remote.SetupFailed
+	case unknown:
+		r.Outcome = remote.SetupUnverified
 	case r.Path == "":
 		r.Outcome = remote.SetupNotFound
 	case state == runtimes.VersionOutdated:

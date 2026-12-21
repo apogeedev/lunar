@@ -33,6 +33,24 @@ case $1 in *claude*) f=claude;; *chatgpt*) f=codex;; *opencode*) f=opencode;; es
 cat "$HOME/scripts/$f" > "$out"`
 )
 
+// transaction is what apt-get -s says of tmux on an Ubuntu without it.
+const transaction = `NOTE: This is only a simulation!
+Reading package lists...
+The following NEW packages will be installed:
+  libevent-core-2.1-7t64 tmux
+0 upgraded, 2 newly installed, 0 to remove and 0 not upgraded.
+Inst libevent-core-2.1-7t64 (2.1.12-stable-9ubuntu2 Ubuntu:24.04/noble [arm64])
+Inst tmux (3.4-1build1 Ubuntu:24.04/noble [arm64])
+Conf libevent-core-2.1-7t64 (2.1.12-stable-9ubuntu2 Ubuntu:24.04/noble [arm64])
+Conf tmux (3.4-1build1 Ubuntu:24.04/noble [arm64])
+`
+
+// apt sets the package lists, or with a directory "fresh/" those of an update.
+func (h *host) apt(dir, candidate, transaction string) {
+	h.file(dir+"candidate", candidate+"\n")
+	h.file(dir+"transaction", transaction)
+}
+
 func newHost(t *testing.T) *host {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -51,9 +69,16 @@ func newHost(t *testing.T) *host {
 		}
 	}
 	h.cli("bin/curl", curl)
-	h.cli("bin/apt-get", `echo "apt-get $* [$DEBIAN_FRONTEND]" >> "$HOME/log"
-case "$*" in *update) exit 100;; *install*) printf '#!/bin/sh\necho "tmux 3.4"\n' > "$HOME/bin/tmux"; chmod +x "$HOME/bin/tmux";; esac`)
-	h.cli("bin/apt-cache", `printf 'tmux:\n  Installed: (none)\n  Candidate: 3.4-1build1\n'`)
+	// apt's lists are the files candidate and transaction. An update takes those of
+	// the directory fresh, if there is one, and fails, as with one bad source.
+	h.cli("bin/apt-get", `case $1 in -s) cat "$HOME/transaction"; exit;; esac
+echo "apt-get $* [$DEBIAN_FRONTEND]" >> "$HOME/log"
+case "$*" in
+*update) [ ! -d "$HOME/fresh" ] || for f in candidate transaction; do cat "$HOME/fresh/$f" > "$HOME/$f"; done; exit 100;;
+*install*) printf '#!/bin/sh\necho "tmux 3.4"\n' > "$HOME/bin/tmux"; chmod +x "$HOME/bin/tmux";;
+esac`)
+	h.cli("bin/apt-cache", `printf 'tmux:\n  Installed: (none)\n  Candidate: '; cat "$HOME/candidate"`)
+	h.apt("", "3.4-1build1", transaction)
 	h.cli("bin/dpkg-query", `case $2 in */bin/tmux) echo "tmux: $2";; */usr/*) echo "claude-code: $2";; *) exit 1;; esac`)
 	h.cli("bin/sudo", `echo "sudo $*" >> "$HOME/log"`)
 	h.script("claude", `mkdir -p "$HOME/.local/bin" "$HOME/.local/share/claude/versions"
@@ -258,7 +283,9 @@ func TestTmuxAsRoot(t *testing.T) {
 	h := newHost(t)
 	h.opts.UID = 0
 	p := h.plan(Tmux)
-	if p.Scope != remote.ScopeSystem || p.Package != "tmux" || p.Target != "3.4-1build1" || p.Commands[1] != "apt-get install tmux" {
+	if p.Scope != remote.ScopeSystem || p.Package != "tmux" || p.Target != "3.4-1build1" ||
+		p.Commands[1] != "apt-get install --no-remove --no-install-recommends tmux=3.4-1build1" || !slices.Equal(p.Packages, []remote.SetupPackage{
+		{Name: "libevent-core-2.1-7t64", Version: "2.1.12-stable-9ubuntu2"}, {Name: "tmux", Version: "3.4-1build1"}}) {
 		t.Errorf("plan %+v", p.SetupPlan)
 	}
 	// apt-get update fails, as with one bad source, and the installation goes on.
@@ -266,7 +293,7 @@ func TestTmuxAsRoot(t *testing.T) {
 		t.Errorf("result %+v", r)
 	}
 	want := "apt-get -q update [noninteractive]\n" +
-		"apt-get -q -y --no-remove --no-install-recommends -o DPkg::Lock::Timeout=60 install tmux [noninteractive]\n"
+		"apt-get -q -y --no-remove --no-install-recommends -o DPkg::Lock::Timeout=60 install tmux=3.4-1build1 [noninteractive]\n"
 	if h.log() != want {
 		t.Errorf("ran %s", h.log())
 	}
@@ -278,6 +305,96 @@ func TestTmuxAsRoot(t *testing.T) {
 	h.opts.InUse = func() bool { return true }
 	if p := h.plan(Tmux); p.Action != remote.SetupUpdate || p.Reason != remote.SetupInUse {
 		t.Errorf("in use: %+v", p.SetupPlan)
+	}
+}
+
+// TestTmuxAfterRefresh has apt-get update find other packages than those that the
+// user agreed to.
+func TestTmuxAfterRefresh(t *testing.T) {
+	newer := strings.ReplaceAll(transaction, "3.4-1build1", "3.5-1")
+	for name, fresh := range map[string][2]string{
+		"a newer candidate":    {"3.5-1", newer},
+		"a newer dependency":   {"3.4-1build1", strings.ReplaceAll(transaction, "9ubuntu2", "9ubuntu3")},
+		"another dependency":   {"3.4-1build1", "Inst libutempter0 (1.2.1-3build1 Ubuntu:24.04/noble [arm64])\n" + transaction},
+		"an upgrade of others": {"3.4-1build1", "Inst libc6 [2.39-0ubuntu8] (2.39-0ubuntu9 Ubuntu:24.04/noble [arm64])\n" + transaction},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			h.opts.UID = 0
+			h.apt("fresh/", fresh[0], fresh[1])
+			p := h.plan(Tmux)
+			r := h.apply(p)
+			if r.Outcome != remote.SetupPlanChanged || r.After != "" || h.log() != "apt-get -q update [noninteractive]\n" {
+				t.Errorf("result %+v after %s", r, h.log())
+			}
+			os.Remove(filepath.Join(h.dir, "log"))
+			if h.plan(Tmux).Digest == p.Digest {
+				t.Error("the new plan has the digest of the old one")
+			}
+		})
+	}
+	// Lists that say the same go on, whatever else is in them.
+	h := newHost(t)
+	h.opts.UID = 0
+	h.apt("fresh/", "3.4-1build1", "Building dependency tree...\n"+transaction)
+	if r := h.apply(h.plan(Tmux)); r.Outcome != remote.SetupChanged {
+		t.Errorf("unchanged: %+v", r)
+	}
+}
+
+// TestTmuxTransactions leaves to the user what is not only tmux and packages that
+// are new, or is not understood.
+func TestTmuxTransactions(t *testing.T) {
+	for _, tc := range []struct{ name, candidate, transaction, reason string }{
+		{"upgrades another", "3.4-1build1", "Inst libc6 [2.39-0ubuntu8] (2.39-0ubuntu9 Ubuntu:24.04/noble [arm64]) []\n" + transaction, remote.SetupOtherPackages},
+		{"removes another", "3.4-1build1", "Remv screen [4.9.1-1]\n" + transaction, remote.SetupPackagesUnknown},
+		{"configures another", "3.4-1build1", transaction + "Conf nginx (1.24.0-2 Ubuntu:24.04/noble [arm64])\n", remote.SetupPackagesUnknown},
+		{"another version", "3.4-1build1", strings.ReplaceAll(transaction, "3.4-1build1", "3.5-1"), remote.SetupPackagesUnknown},
+		{"without tmux", "3.4-1build1", "0 upgraded\n", remote.SetupPackagesUnknown},
+		{"not understood", "3.4-1build1", "Inst libc6\n" + transaction, remote.SetupPackagesUnknown},
+		{"no lists yet", "(none)", "", remote.SetupPackagesUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHost(t)
+			h.opts.UID = 0
+			h.apt("", tc.candidate, tc.transaction)
+			p := h.plan(Tmux)
+			if p.Automatic || p.Reason != tc.reason || !slices.Equal(p.Commands, []string{"apt-get update", "apt-get install tmux"}) {
+				t.Errorf("plan %+v", p.SetupPlan)
+			}
+			if p.Run(context.Background(), h.opts, nil) == nil || h.log() != "" {
+				t.Errorf("it was run: %s", h.log())
+			}
+		})
+	}
+
+	// An update of tmux itself, with an epoch.
+	h := newHost(t)
+	h.opts.UID = 0
+	h.cli("bin/tmux", "echo tmux 3.0a")
+	h.apt("", "1:3.4-1", "Inst tmux [3.0a-2] (1:3.4-1 Debian:13/stable [amd64])\nConf tmux (1:3.4-1 Debian:13/stable [amd64])\n")
+	p := h.plan(Tmux)
+	if !p.Automatic || p.Action != remote.SetupUpdate || !slices.Equal(p.Packages, []remote.SetupPackage{{Name: "tmux", Version: "1:3.4-1", Before: "3.0a-2"}}) {
+		t.Errorf("update: %+v", p.SetupPlan)
+	}
+	if r := h.apply(p); r.Outcome != remote.SetupChanged || !strings.Contains(h.log(), " install tmux=1:3.4-1 ") {
+		t.Errorf("result %+v after %s", r, h.log())
+	}
+}
+
+// TestUnknownEnvironment does not take what a runtime says in this process's
+// environment for what agents get.
+func TestUnknownEnvironment(t *testing.T) {
+	h := newHost(t)
+	h.opts.EnvUnknown = true
+	if r := h.apply(h.plan("claude")); r != (remote.SetupResult{Outcome: remote.SetupUnverified}) {
+		t.Errorf("result %+v", r)
+	}
+	h = newHost(t)
+	h.opts.EnvUnknown = true
+	h.file("scripts/claude", "#!/bin/sh\nexit 3\n")
+	if r := h.apply(h.plan("claude")); r.Outcome != remote.SetupFailed {
+		t.Errorf("a failed installer: %+v", r)
 	}
 }
 

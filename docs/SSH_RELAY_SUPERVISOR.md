@@ -419,14 +419,18 @@ them. The methods were checked against the vendors' pages on 21 December 2026:
 | Claude Code | `https://claude.ai/install.sh` | `claude update`, for a copy of that or of npm |
 | Codex | `https://chatgpt.com/codex/install.sh` | The same, or `codex update` for a copy of npm |
 | OpenCode | `https://opencode.ai/install --version <floor> --no-modify-path` | The same. Without a version it would install OpenCode 2, which Lunar has not been measured with |
-| tmux | `apt-get install tmux`, after `apt-get update` | The same, unless agents run in it |
+| tmux | `apt-get install tmux=<version>`, after `apt-get update` | The same, unless agents run in it |
 
 - The installers are for the user alone and need no privileges. They are downloaded
   whole with curl, over HTTPS only, before any of it runs. No shell startup file
   gets a line, as the directories they use are on the relay's PATH; the user's
   terminal may lack them.
 - tmux needs root, so the relay installs it only if it runs as root itself. It never
-  runs sudo. The programs have no terminal and no input to ask for a password with.
+  runs sudo. The plan has the version and all packages that `apt-get -s` says would
+  be installed. If it says nothing that the relay understands, or if a package that
+  is there already would change or go, the plan is left to the user. After
+  `apt-get update` the relay plans again, and installs only if the plan is the same.
+- The programs have no terminal and no input to ask for a password with.
 - What pnpm, Bun, Homebrew, Snap, Volta, mise, asdf or apt own, npm packages in a
   directory of someone else, and what cannot be told are left to the user, with the
   command where there is one.
@@ -435,7 +439,8 @@ them. The methods were checked against the vendors' pages on 21 December 2026:
   process group at work, so that an installer that outlived its relay counts.
 - After 15 minutes, or when the relay is stopped, the program is told to end, and
   killed 10 s later.
-- Afterwards the relay looks for the tool as an agent would find it.
+- Afterwards the relay looks for the tool as an agent would find it. If tmux does not
+  tell its environment, it does not ask a runtime, and the outcome is `unverified`.
 
 ## Fixture build
 

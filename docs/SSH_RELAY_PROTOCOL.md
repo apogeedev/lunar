@@ -274,7 +274,12 @@ its own fixed table has (`internal/toolsetup`). Refusals are all `not_applied`:
 A change that takes over 10 s is answered as pending; ask with `operation.status`.
 It goes on without a connection, and keeps the relay from exiting or handing over.
 One that was cut short by the end of the relay has the outcome `interrupted`, and is
-never taken up again by itself. The programs' output is not passed on.
+never taken up again by itself. After a lost connection `not_found` from
+`operation.status` does not mean that it will never begin, as the relay may not have
+read the call yet. The outcome `unverified` means that the program ended well and
+that the environment of agents could not be read, so what they would get is not
+known. With `plan_changed` as an outcome apt's lists were refreshed, and the tool was
+not changed as the plan is another one with them. The programs' output is not passed on.
 [SSH relay supervisor](SSH_RELAY_SUPERVISOR.md#changes-to-tools) has the methods.
 
 ## Path operations

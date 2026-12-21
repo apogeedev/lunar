@@ -89,12 +89,18 @@ func (s *Supervisor) settleSetups(ctx context.Context) error {
 func (s *Supervisor) setupOptions(ctx context.Context) toolsetup.Options {
 	s.opts.Environment()
 	env, err := runs.PaneEnv(ctx, s.opts.Layout.TmuxSocket)
+	unknown := false
 	if err != nil {
 		env = runs.OwnEnv() // the PATH is the same
+		// As for readiness. Without tmux there is no other environment.
+		if !errors.Is(err, runs.ErrNoTmux) {
+			s.opts.Logf("setup: %v", err)
+			unknown = true
+		}
 	}
 	// <home>/.local/state/lunar-relay
 	home := filepath.Dir(filepath.Dir(filepath.Dir(s.opts.Layout.Root)))
-	return toolsetup.Options{Env: env, Home: home, UID: s.opts.Layout.UID, OSRelease: s.opts.osRelease,
+	return toolsetup.Options{Env: env, EnvUnknown: unknown, Home: home, UID: s.opts.Layout.UID, OSRelease: s.opts.osRelease,
 		InUse: func() bool { return TmuxLive(s.opts.Layout.TmuxSocket) }}
 }
 

@@ -33,6 +33,11 @@ func (l *sshLab) setups() *labSetup {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.setup = s.call
+	if l.runtimes == nil {
+		l.runtimes = func(_ context.Context, _ string, only []string) (remote.Readiness, error) {
+			return labRuntimes("2.1.400", only), nil
+		}
+	}
 	return s
 }
 
@@ -108,12 +113,12 @@ func (p *sshPage) changed(id string) sshChangeView {
 
 func changePage(t *testing.T) (*sshLab, *labSetup, *sshPage, board.MachineID) {
 	t.Helper()
-	old := changePoll
-	changePoll = 5 * time.Millisecond
+	old, oldMissing := changePoll, changeMissing
+	changePoll, changeMissing = 5*time.Millisecond, 100*time.Millisecond
 	l := newSSHLab(t)
 	p := browserPage(t, t.TempDir(), l)
 	// Registered last, so that it runs before the application has ended.
-	t.Cleanup(func() { p.app.ssh.Halt(); changePoll = old })
+	t.Cleanup(func() { p.app.ssh.Halt(); changePoll, changeMissing = old, oldMissing })
 	return l, l.setups(), p, p.addTo("lab").Machine
 }
 
@@ -208,6 +213,99 @@ func TestSSHChangeLostConnection(t *testing.T) {
 	}
 }
 
+// TestSSHChangeArrivesLate has the relay begin a change only after it was asked
+// for it and did not know it.
+func TestSSHChangeArrivesLate(t *testing.T) {
+	_, relay, p, id := changePage(t)
+	changeMissing = time.Minute // restored by changePage
+	lost, missing, pending := false, 0, 0
+	b, _ := json.Marshal(remote.SetupResult{Outcome: remote.SetupChanged, After: "2.1.400"})
+	relay.set(func() {
+		relay.answer = func() (remote.Reply, error) {
+			if !lost {
+				lost = true
+				return remote.Reply{}, remote.ErrOutcomeUnknown
+			}
+			if missing < 3 {
+				missing++
+				return remote.Reply{}, remote.Errorf(remote.CodeNotFound, remote.NotApplied, "that operation never arrived")
+			}
+			if pending < 3 {
+				pending++
+				return remote.Reply{Pending: true}, nil
+			}
+			return remote.Reply{Result: b}, nil
+		}
+	})
+	v := p.planChange(id, "claude")
+	p.confirmChange(v)
+	if v = p.changed(v.ID); v.State != changeDone || v.Problem != nil || v.Result.Outcome != remote.SetupChanged {
+		t.Errorf("late: %+v, problem %+v", v, v.Problem)
+	}
+
+	// It never says more.
+	changeMissing = 50 * time.Millisecond
+	relay.set(func() {
+		lost = false
+		relay.answer = func() (remote.Reply, error) {
+			if !lost {
+				lost = true
+				return remote.Reply{}, remote.ErrOutcomeUnknown
+			}
+			return remote.Reply{}, remote.Errorf(remote.CodeNotFound, remote.NotApplied, "that operation never arrived")
+		}
+	})
+	v = p.planChange(id, "claude")
+	p.confirmChange(v)
+	if v = p.changed(v.ID); v.State != changeFailed || v.Result != nil || v.Problem.Code != "change_unknown" ||
+		strings.Contains(v.Problem.Guidance, "nothing was done") || !strings.Contains(v.Problem.Guidance, "Check the machine") {
+		t.Errorf("missing: %+v, problem %+v", v, v.Problem)
+	}
+	if sent := relay.sent(); len(sent) != 2 { // once for each
+		t.Errorf("sent %v", sent)
+	}
+}
+
+// TestSSHChangeUnverified keeps what the installer did apart from what the check
+// after it finds.
+func TestSSHChangeUnverified(t *testing.T) {
+	l, relay, p, id := changePage(t)
+	state := func(st remote.ReadyState, reason string) func([]string) (remote.Readiness, error) {
+		return func(only []string) (remote.Readiness, error) {
+			r := labRuntimes("2.1.400", only)
+			r.Runtimes[0].State, r.Runtimes[0].Reason = st, reason
+			return r, nil
+		}
+	}
+	for _, tc := range []struct {
+		name, outcome string
+		check         func([]string) (remote.Readiness, error)
+		state, code   string
+	}{
+		{"the check fails", remote.SetupChanged, func([]string) (remote.Readiness, error) {
+			return remote.Readiness{}, remote.Errorf(remote.CodeFailed, remote.Unknown, "no")
+		}, changeUnverified, "change_unverified"},
+		{"the environment is unreadable", remote.SetupUnverified, state(remote.StateUnknown, remote.ReasonEnvironment), changeUnverified, "change_unverified"},
+		{"it is readable by then", remote.SetupUnverified, state(remote.StateReady, ""), changeDone, ""},
+		{"only the sign-in is unknown", remote.SetupChanged, state(remote.StateUnknown, remote.ReasonAuth), changeDone, ""},
+		{"agents do not find it", remote.SetupChanged, state(remote.StateMissing, ""), changeFailed, "change_not_found"},
+		{"the installer failed too", remote.SetupFailed, state(remote.StateUnknown, remote.ReasonEnvironment), changeFailed, "change_failed"},
+	} {
+		l.answer(func(_ context.Context, _ string, only []string) (remote.Readiness, error) { return tc.check(only) })
+		relay.outcome(tc.outcome)
+		v := p.planChange(id, "claude")
+		p.confirmChange(v)
+		v = p.changed(v.ID)
+		code := ""
+		if v.Problem != nil {
+			code = v.Problem.Code
+		}
+		if v.State != tc.state || code != tc.code || v.Result == nil || v.Result.Outcome != tc.outcome {
+			t.Errorf("%s: %+v, problem %+v, result %+v", tc.name, v, v.Problem, v.Result)
+		}
+	}
+}
+
 func TestSSHChangeProblems(t *testing.T) {
 	_, relay, p, id := changePage(t)
 	refusal := func(code string) func() {
@@ -225,11 +323,12 @@ func TestSSHChangeProblems(t *testing.T) {
 	}{
 		{refusal(remote.CodePlanChanged), changeFailed, "plan_changed", "nothing was done"},
 		{refusal(remote.CodeBusy), changeFailed, "change_busy", "already"},
-		{refusal(remote.CodeNotFound), changeFailed, "connection_lost", "nothing was done"},
+		{refusal(remote.CodeNotFound), changeFailed, "change_unknown", "may still begin"},
 		{result(remote.SetupFailed), changeFailed, "change_failed", "in a terminal"},
 		{result(remote.SetupTimeout), changeFailed, "change_timeout", "too long"},
 		{result(remote.SetupNotFound), changeFailed, "change_not_found", "would not find"},
 		{result(remote.SetupStillOutdated), changeFailed, "change_outdated", "older than 2.0.0"},
+		{result(remote.SetupPlanChanged), changeFailed, "plan_changed", "not installed"},
 		{result(remote.SetupCurrent), changeDone, "", ""},
 	} {
 		relay.set(tc.answer)

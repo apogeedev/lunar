@@ -224,40 +224,51 @@ upgrade of the relay does.
 ```
 
 - Before the user confirms, show the machine (`destination`, `canonical`,
-  `plan.system`), `package`, `method`, `scope` and `source`. `commands` do the same
+  `plan.system`), `package`, `method`, `scope`, `source` and `packages`. `commands` do the same
   in a terminal.
-- `state`: `confirm` → `running` → `done` or `failed`; `cancelled` or `expired`
+- `state`: `confirm` → `running` → `done`, `unverified` or `failed`; `cancelled` or `expired`
   without a confirmation; or at once `manual` (for the user: show `guidance` and
   `plan.commands`, then check again) or `current` (nothing to do). Poll while
   `running`, which can take 15 minutes.
 - `plan.action`: `install`, `update` or `none`. An update is offered also when
   `version` is not below `floor`: whether there is a newer one shows only then.
   `path` and `version` are of the copy there now, and `target` is the version it
-  will have, if known.
+  will have, if known. `packages` are all that apt would install or change, each
+  with `name`, `version` and, if it is there already, `before`. The relay changes
+  nothing else, and refuses if these are no longer the same.
 - `plan.method`: `installer`, `npm`, `pnpm`, `bun`, `brew`, `apt`, `snap`,
   `version_manager` or `unknown`. `plan.scope`: `user` or `system`.
 - `plan.reason`, when `manual`: `unsupported_system`, `needs_root`, `no_permission`,
   `missing_program` (named in `missing`), `other_owner`, `path_taken`,
-  `release_too_old` or `in_use`.
+  `release_too_old`, `in_use`, `packages_unknown` (apt does not say what it would do,
+  as before its lists were ever fetched) or `other_packages` (packages installed
+  already would change too; they are in `packages`).
 - `result` is set once the plan was carried out: `outcome`, `before` and `after`
-  (versions) and `path`. `done` is `changed` or `current` (it was the newest). The
-  machine has then been checked again, and `/runtimes` is current. The tool may
-  still need a sign-in.
+  (versions) and `path`. `done` means that it ran and that the check of the machine
+  after it found the tool at a version that works. `outcome` is then usually
+  `changed` or `current` (it was the newest). The tool may still need a sign-in.
+- `unverified` means that it ran without an error, and that what agents would get
+  could not be found out: the check failed, or their environment could not be read.
+  `result` is set, and `problem` is `change_unverified`. Do not show the tool as
+  ready. Offer a check of the machine, not the change again.
 - `token` works once, for 10 minutes, for this plan. A new plan for the same tool
   takes the place of one not confirmed. One change of a tool runs at a time.
 - The relay goes on if the connection is lost or Lunar ends. Changes are kept in
   memory here, for 10 minutes after they end; after a restart check the machine.
 
-A failed change has a `problem`, with nothing done for the first two:
+A failed or unverified change has a `problem`. The tool was not changed for the
+first three. For `plan_changed` the package lists may have been refreshed:
 
 | Code | Remedy | Meaning |
 | --- | --- | --- |
 | `plan_changed` | `plan_again` | The machine is not as it was when it was planned |
 | `change_busy` | `plan_again` | The tool is being changed there, as by another profile |
-| `connection_lost` | `plan_again` or `retry` | The change did not begin |
+| `connection_lost`, or another problem of the connection | its own | The change was never sent |
 | `change_failed`, `change_timeout`, `change_not_found`, `change_outdated` | `fix_machine` | It ran. `guidance` says what to look at |
 | `change_interrupted` | `plan_again` | The relay ended meanwhile |
-| `change_unknown` | `retry` | Its outcome could not be found out. Check the machine |
+| `change_unknown` | `retry` | It was sent, and its outcome could not be found out. It may have been made, or may still begin. Check the machine before planning again |
+| `change_unverified` | `retry`, or that of the check's problem | With the state `unverified` only |
+| `identity_changed` | `authorize` | The destination leads elsewhere now. The change may have been made |
 
 | Status | Error | Meaning |
 | --- | --- | --- |

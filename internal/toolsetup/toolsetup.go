@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"os/user"
@@ -86,7 +87,12 @@ func Known(tool string) bool {
 // Options say where to look and act.
 type Options struct {
 	// Env is the environment of an agent's pane. Its PATH is the search path.
-	Env  []string
+	Env []string
+	// EnvUnknown says that the pane's could not be read and Env is this process's.
+	// The PATH is the same, so that it will do for a change, but what a runtime
+	// says in it need not hold for agents.
+	EnvUnknown bool
+
 	Home string
 	UID  int
 	// InUse reports whether agents run in tmux.
@@ -140,6 +146,8 @@ type step struct {
 	// mayFail lets the next step run whatever this one says.
 	mayFail bool
 	env     []string
+	// replan runs nothing: it goes on only if the plan would still be the same.
+	replan bool
 }
 
 // Plan is a plan with what carries it out.
@@ -216,8 +224,11 @@ func (o Options) sudo(command string) string {
 }
 
 var (
-	candidate   = regexp.MustCompile(`(?m)^\s*Candidate: (?:\d+:)?((\d{1,4})\.(\d{1,4})[A-Za-z0-9.+~-]{0,64})\s*$`)
+	candidate   = regexp.MustCompile(`(?m)^\s*Candidate: ((?:\d+:)?(\d{1,4})\.(\d{1,4})[A-Za-z0-9.+~-]{0,64})\s*$`)
 	packageName = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]{0,99}$`)
+	// What apt-get -s says it would do, such as
+	//	Inst tmux [3.3a-3] (3.4-1 Debian:13/stable [amd64])
+	simulated = regexp.MustCompile(`^Inst ([a-z0-9][a-z0-9+.:-]{0,99}) (?:\[([A-Za-z0-9.+~:-]{1,99})\] )?\(([A-Za-z0-9.+~:-]{1,99})[ )]`)
 )
 
 func planTmux(ctx context.Context, p *Plan, o Options) {
@@ -256,17 +267,73 @@ func planTmux(ctx context.Context, p *Plan, o Options) {
 	switch {
 	case o.UID != 0:
 		p.Reason = remote.SetupNeedsRoot
+		return
 	case p.Action == remote.SetupUpdate && o.InUse != nil && o.InUse():
 		p.Reason = remote.SetupInUse
+		return
+	case p.Target == "":
+		p.Reason = remote.SetupPackagesUnknown
+		return
 	}
+	install := []string{"-y", "--no-remove", "--no-install-recommends", "-o", "DPkg::Lock::Timeout=60", "install", "tmux=" + p.Target}
+	var others bool
+	if p.Packages, others = o.simulate(ctx, p.Target, install); p.Packages == nil {
+		p.Reason = remote.SetupPackagesUnknown
+		return
+	} else if others {
+		p.Reason = remote.SetupOtherPackages
+		return
+	}
+	p.Commands[1] = "apt-get install --no-remove --no-install-recommends tmux=" + p.Target
 	// The hook of needrestart would restart services that have nothing to do with
 	// this.
 	env := []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_SUSPEND=1", "APT_LISTCHANGES_FRONTEND=none"}
 	p.steps = []step{
 		// Fails if any of the user's own sources does.
 		{argv: []string{apt, "-q", "update"}, mayFail: true, env: env},
-		{argv: []string{apt, "-q", "-y", "--no-remove", "--no-install-recommends", "-o", "DPkg::Lock::Timeout=60", "install", "tmux"}, env: env},
+		// The lists may now have another version, or other dependencies, than the
+		// user agreed to.
+		{replan: true},
+		{argv: append([]string{apt, "-q"}, install...), env: env},
 	}
+}
+
+// simulate asks apt-get what it would do to install tmux at version target. The
+// result is nil unless all of that is understood. others is true if it includes
+// more than tmux and packages that are not there yet.
+func (o Options) simulate(ctx context.Context, target string, install []string) (all []remote.SetupPackage, others bool) {
+	out, err := o.output(ctx, "apt-get", append([]string{"-s"}, install...)...)
+	if err != nil {
+		return nil, false
+	}
+	found, named := false, map[string]bool{}
+	for line := range strings.Lines(out) {
+		word, rest, _ := strings.Cut(strings.TrimSpace(line), " ")
+		switch word {
+		case "Inst":
+			m := simulated.FindStringSubmatch(line)
+			if m == nil {
+				return nil, false
+			}
+			all, named[m[1]] = append(all, remote.SetupPackage{Name: m[1], Version: m[3], Before: m[2]}), true
+			if m[1] == "tmux" {
+				found = m[3] == target
+			} else if m[2] != "" {
+				others = true
+			}
+		case "Conf":
+			// One that an earlier run of apt left half installed.
+			if name, _, _ := strings.Cut(rest, " "); !named[name] {
+				return nil, false
+			}
+		case "Remv", "Purg":
+			return nil, false
+		}
+	}
+	if !found {
+		return nil, false
+	}
+	return all, others
 }
 
 func older(major, minor, floor string) bool {
@@ -470,5 +537,11 @@ func (o Options) output(ctx context.Context, name string, args ...string) (strin
 	cmd.Env, cmd.Dir = append(slices.Clone(o.Env), "LC_ALL=C"), "/"
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
-	return string(out[:min(len(out), 16<<10)]), err
+	if err == nil && len(out) > 64<<10 {
+		err = errors.New("too much output")
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }

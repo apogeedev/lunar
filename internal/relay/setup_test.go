@@ -232,3 +232,28 @@ func TestSetupLeftToTheUser(t *testing.T) {
 		t.Error("the installer ran")
 	}
 }
+
+// TestSetupEnvironmentUnreadable has a tmux whose environment cannot be read. The
+// installer's end is known then, and what agents would get is not.
+func TestSetupEnvironmentUnreadable(t *testing.T) {
+	h, opts := setupHome(t)
+	fake := filepath.Join(h, "bin", "tmux")
+	os.Remove(fake)
+	must(t, os.WriteFile(fake, []byte("#!/bin/sh\ncase \"$*\" in *-V*) echo tmux 3.4;; *show-*) echo lost server >&2; exit 1;; esac\n"), 0o755))
+	must(t, os.WriteFile(filepath.Join(h, "go"), nil, 0o600))
+	opts.Layout = layout(t, idA, h)
+	running(t, opts)
+	conn := controller(t, opts.Layout)
+	plan, err := remote.PlanSetup(t.Context(), conn, "claude")
+	must(t, err)
+	_, err = conn.Call(t.Context(), applyCall(t, "op-1", plan))
+	must(t, err)
+	if got := settled(t, conn, "op-1"); got != (remote.SetupResult{Outcome: remote.SetupUnverified}) || runsOf(h) != 1 {
+		t.Errorf("result %+v after %d runs", got, runsOf(h))
+	}
+	found, err := remote.CheckReadiness(t.Context(), conn, "claude")
+	must(t, err)
+	if c := found.Runtimes[0]; c.State != remote.StateUnknown || c.Reason != remote.ReasonEnvironment {
+		t.Errorf("readiness %+v", c)
+	}
+}
