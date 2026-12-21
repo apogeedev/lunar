@@ -234,6 +234,49 @@ func TestDelegatedCommandsStayOnTheBoard(t *testing.T) {
 	}
 }
 
+// A command that reads stdin, and whose call has none, is refused before it does
+// anything, whichever it is. No other command is.
+func TestInputIsAskedForOnlyWhenItIsRead(t *testing.T) {
+	l := newLab(t, nil)
+	run := l.reserve("card1")
+	ref := run.Remote.Ref(run.ID)
+	without := func(args ...string) (remote.BoardResult, error) {
+		call := l.call(ref, "", args...)
+		call.Args, _ = json.Marshal(remote.BoardArgs{Args: args})
+		return l.serve(here, call)
+	}
+	var card struct{ ID string }
+	r, err := without("create", "a card", "--description", "d", "--json")
+	if err != nil || json.Unmarshal(r.Stdout, &card) != nil || r.Exit != 0 {
+		t.Fatalf("%+v, %v", r, err)
+	}
+	if r, err := without("memory", "create", "old", "--key", "k"); err != nil || r.Exit != 0 {
+		t.Fatalf("%+v, %v", r, err)
+	}
+	state := func() string {
+		return l.cards() + string(l.do(run, "", "show", card.ID, "--json").Stdout) + string(l.do(run, "", "memory", "list", "--json").Stdout)
+	}
+	before := state()
+	for _, args := range [][]string{
+		{"note", card.ID, "--stdin"}, {"note", "--stdin=true", card.ID}, {"create", "x", "--type", "feature", "--stdin"},
+		{"memory", "create", "--key", "new", "--stdin"}, {"memory", "update", "k", "--stdin"},
+		{"attachment", "add", card.ID, "-", "--filename", "f"},
+	} {
+		_, err := without(args...)
+		t.Log(args)
+		l.refused(err, remote.CodeInputNeeded, remote.NotApplied)
+	}
+	if after := state(); after != before {
+		t.Fatalf("from\n%s\nto\n%s", before, after)
+	}
+	for _, args := range [][]string{{"note", card.ID, "-"}, {"note", card.ID, "--", "--stdin"},
+		{"note", card.ID, "inline", "--stdin=false"}, {"update", card.ID, "--title", "--stdin"}} {
+		if r, err := without(args...); err != nil || r.Exit != 0 {
+			t.Errorf("%q: %+v, %v", args, r, err)
+		}
+	}
+}
+
 func TestAnOperationRunsOnce(t *testing.T) {
 	l := newLab(t, nil)
 	run := l.reserve("card1")

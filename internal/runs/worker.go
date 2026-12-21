@@ -110,6 +110,26 @@ func (m *Manager) claim(id string) (w worker, claimed bool, err error) {
 	return worker{n, started}, true, nil
 }
 
+// WorkerPID is the process that run id was started as, the leader of its pane's
+// session, while it is running. Otherwise it is ErrNotFound.
+func (m *Manager) WorkerPID(ctx context.Context, id string) (int, error) {
+	w, _, err := m.claim(id)
+	if err != nil {
+		return 0, err
+	}
+	if w.pid == 0 {
+		return 0, ErrNotFound
+	}
+	started, err := processStarted(ctx, w.pid)
+	if err != nil {
+		return 0, err
+	}
+	if started != w.started {
+		return 0, ErrNotFound
+	}
+	return w.pid, nil
+}
+
 // alive reports whether the worker, or anything left in its process group, may
 // still be running.
 func (w worker) alive(ctx context.Context) bool {

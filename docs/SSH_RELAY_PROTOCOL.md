@@ -253,7 +253,7 @@ that uses it, which `launch.RemoteKickoff` counts on.
 | --- | --- |
 | `operation` | A new ID for each command |
 | `run` | The run generation whose agent asks |
-| Args, `BoardArgs` | `args`: what follows `bdd`; `stdin`: base64 |
+| Args, `BoardArgs` | `args`: what follows `bdd`; `stdin`: base64, or null if it was not read |
 | Result, `BoardResult` | `exit`, and `stdout` and `stderr` in base64, exactly bdd's own, also of a command that failed |
 
 - **Authority.** The controller decides anew for each command, just before it runs
@@ -272,6 +272,10 @@ that uses it, which `launch.RemoteKickoff` counts on.
 - **Once at most.** The relay never sends a command again that may have left, and
   the controller does not run an operation again that it has run
   (`operation_reused`, `unknown`).
+- **Input.** Only bdd knows whether a command reads its stdin: `note ID -` does not.
+  A command is therefore asked for without it first. If bdd then tries to read it,
+  the answer is `input_needed`, nothing was done, and the relay's command asks again
+  with the input under a new operation. All checks are made again.
 - **Limits.** 256 KiB and 1024 arguments, 8 MiB of input and 8 MiB of output. A board
   runs one command at a time, and a command has one minute, waiting included.
   Output over the limit is replaced by an error, never cut. Both sides need 16 MiB
@@ -281,6 +285,7 @@ that uses it, which `launch.RemoteKickoff` counts on.
 | --- | --- | --- |
 | `not_authorized` | `not_applied` | The run is unknown here or has ended, or the machine is not trusted |
 | `invalid_args` | `not_applied` | Not a command, or over a limit |
+| `input_needed` | `not_applied` | The command reads its stdin, and `stdin` was null |
 | `busy`, `closing`, `storage_failed` | `not_applied` | Its turn did not come in time; the profile is closing; the runs cannot be read |
 | `cancelled`, `failed`, `operation_reused` | `unknown` | It was begun |
 

@@ -246,15 +246,27 @@ func (h *Host) run(ctx context.Context, run runs.Run, args remote.BoardArgs) (re
 		}
 	}()
 	out := &output{left: remote.MaxBoardOutput}
+	// bdd takes in all of its stdin before it opens the board, and fails if it
+	// cannot, so a command that lacked its input has done nothing.
+	var stdin io.Reader = bytes.NewReader(args.Stdin)
+	lacking := false
+	if args.Stdin == nil {
+		stdin = readerFunc(func([]byte) (int, error) {
+			lacking = true
+			return 0, errors.New("the input was not sent")
+		})
+	}
 	result := remote.BoardResult{Exit: cli.Runner{
 		Workspace: h.cfg.Workspace,
 		Actor:     Actor(run),
-		Stdin:     bytes.NewReader(args.Stdin),
+		Stdin:     stdin,
 		Stdout:    out.to(&out.stdout),
 		Stderr:    out.to(&out.stderr),
 		Profile:   cli.ProfileDelegated,
 	}.Run(ctx, args.Args)}
 	switch {
+	case lacking && result.Exit != cli.ExitSuccess:
+		return remote.Reply{}, refuse(remote.CodeInputNeeded, "the command reads its input, which was not sent")
 	case result.Exit != cli.ExitSuccess && ctx.Err() != nil:
 		return remote.Reply{}, remote.Errorf(remote.CodeCancelled, remote.Unknown, "the command was interrupted")
 	case out.over:
@@ -282,6 +294,10 @@ type output struct {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func (o *output) to(b *bytes.Buffer) io.Writer {
 	return writerFunc(func(p []byte) (int, error) {

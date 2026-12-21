@@ -379,18 +379,28 @@ from the launch's fields alone. The machine needs `tmux` and `ps` (procps).
 
 Each run gets a `bdd` of its own, first in its `PATH`; `$LUNAR_BDD` is its absolute
 path, for a shell whose startup files change `PATH`. It is a script that runs
-`lunar-relay bdd <directory>`, which passes the arguments, and stdin when bdd would
-read it, to the supervisor over `bdd.sock`. The supervisor asks the controller that
+`lunar-relay bdd <directory>`, which passes the arguments, and stdin once bdd
+reads it, to the supervisor over `bdd.sock`. The supervisor asks the controller that
 attached last and serves [`board.run`](SSH_RELAY_PROTOCOL.md#board-access). Output,
 stderr and exit status are bdd's own. Nothing of the board is kept on the machine.
 
-- **Bound to the run.** `session.json` holds a random token that only this run's
-  command uses. The supervisor checks it, and that the run is live, before it takes
-  the command. It is on no command line and in no environment or log. It lasts as
-  long as the run, through reconnects and new supervisors, and is removed when the
-  run's record is complete. All agents of a machine run as one user, so it keeps apart
-  sessions that use their own command, not one that searches for another's files:
-  trust is in the machine as a whole.
+- **Bound to the run.** `session.json` holds a random token of the run. The supervisor
+  checks it, and that the run is live, before it takes the command. It is on no
+  command line and in no environment or log. It lasts as long as the run, through
+  reconnects and new supervisors, and is removed when the run's record is complete.
+- **Asked from the run.** All agents of a machine run as one user, so one can read
+  another's token. The supervisor therefore also takes the PID of the process that
+  connected from the kernel, and refuses it unless the run's own process, as recorded
+  when the run started, is among its ancestors or leads the terminal session of one.
+  Another run's command or token is of no use to an agent of this or another profile,
+  and changes are recorded as those of the run that made them.
+  A command that a daemon outside the pane starts for an agent is refused as well:
+  a runtime must start its tools below its own process.
+- **What this cannot do.** Unix does not protect processes of one user from each
+  other. An agent that sets out to can debug another agent's process, type into its
+  pane through the tmux server, or replace the supervisor, and so act as another run
+  of this machine. Only a separate user for each run would prevent that. Trust is
+  given to the machine as a whole.
 - **Without Lunar.** With no controller attached a command waits 15 s and then fails.
 - **Failures** that are not bdd's are one line on stderr and exit 1 (2 if the command
   is over a limit). It says either that nothing was done, or that it is unknown

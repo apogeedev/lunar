@@ -46,6 +46,9 @@ const (
 
 	// CodeNotAuthorized refuses a run that may not use the board, or no longer.
 	CodeNotAuthorized = "not_authorized"
+	// CodeInputNeeded means that the command reads stdin, which the call did not
+	// carry. Nothing was done: the command is asked for again with it.
+	CodeInputNeeded = "input_needed"
 
 	// Event streams.
 

@@ -227,8 +227,11 @@ const (
 
 // BoardArgs is a bdd command: the arguments after its name, and its stdin.
 type BoardArgs struct {
-	Args  []string `json:"args"`
-	Stdin []byte   `json:"stdin,omitempty"`
+	Args []string `json:"args"`
+	// Stdin is nil if it was not read, which is not the same as empty. Only bdd
+	// knows which commands read it: one that does is then refused with
+	// CodeInputNeeded.
+	Stdin []byte `json:"stdin"`
 }
 
 // Validate checks a against the limits.

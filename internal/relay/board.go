@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,14 +33,19 @@ import (
 //	client      boardHello    which run, and its token
 //	supervisor  boardAnswer   empty to go on, or an Error
 //	client      BoardArgs
-//	supervisor  boardAnswer   a Result or an Error
+//	supervisor  boardAnswer   a Result, an Error, or Input to ask for stdin
 //
 // The client keeps the connection open while it waits: closing it cancels the
-// command. Until it has sent BoardArgs nothing can have been done.
+// command. Until it has sent BoardArgs nothing can have been done. After Input
+// nothing was done either, and it asks again, on a new connection, with its stdin.
 //
-// The token keeps the runs apart as long as they use their own command. It cannot
-// keep out a program that goes looking for another run's file, as all agents of a
-// machine are the same user.
+// All agents of a machine are the same user, so one can read another's token. The
+// token is therefore not enough: the client must also belong to the run, by what
+// the kernel says of the process that connected (lineage). A process cannot give
+// itself another parent, or enter the session of another terminal. This does not
+// hold against a program that takes control of the other agent's processes or of
+// the supervisor, as with a debugger or through their tmux server: one user's
+// processes cannot be protected from each other in that.
 
 const (
 	boardProtocol = 1
@@ -84,6 +90,7 @@ type boardHello struct {
 type boardAnswer struct {
 	Result *remote.BoardResult `json:"result,omitempty"`
 	Error  string              `json:"error,omitempty"`
+	Input  bool                `json:"input,omitempty"`
 }
 
 const (
@@ -277,6 +284,9 @@ func (b *boardServer) accept(ln *net.UnixListener) {
 }
 
 func (b *boardServer) handle(c *net.UnixConn) {
+	// Looked up before anything is read. A client could otherwise connect, leave
+	// the connection to another process, and wait for its PID to be used again.
+	from, fromErr := peerLineage(c)
 	ctx, cancel := context.WithCancel(b.ctx)
 	defer cancel()
 	defer context.AfterFunc(ctx, func() { c.Close() })()
@@ -300,7 +310,10 @@ func (b *boardServer) handle(c *net.UnixConn) {
 		answer(boardAnswer{Error: "the relay was replaced by one that does not serve this command" + nothingDone})
 		return
 	}
-	if err := b.admit(ctx, hello); err != nil {
+	if fromErr != nil {
+		b.s.opts.Logf("identify the process of a bdd command: %v", fromErr)
+	}
+	if err := b.admit(ctx, hello, from); err != nil {
 		b.s.opts.Logf("refused a bdd command: %v", err)
 		answer(boardAnswer{Error: err.Error() + nothingDone})
 		return
@@ -337,8 +350,9 @@ func (b *boardServer) slotsOf(run string) chan struct{} {
 	return b.perRun[run]
 }
 
-// admit checks that a client speaks for a run that has not ended.
-func (b *boardServer) admit(ctx context.Context, hello boardHello) error {
+// admit checks that a client, a process of lineage from, speaks for a run that
+// has not ended, and is part of it.
+func (b *boardServer) admit(ctx context.Context, hello boardHello, from []int) error {
 	unknown := errors.New("this session has no access to Lunar's board, or no longer")
 	if remote.ValidID(hello.Run) != nil {
 		return unknown
@@ -357,6 +371,13 @@ func (b *boardServer) admit(ctx context.Context, hello boardHello) error {
 		return errors.New("the relay cannot read its sessions")
 	case err != nil || !run.Live():
 		return unknown
+	}
+	worker, err := b.s.agents.runs.WorkerPID(ctx, hello.Run)
+	if err != nil && !errors.Is(err, runs.ErrNotFound) {
+		b.s.opts.Logf("identify the process of run %s: %v", hello.Run, err)
+	}
+	if err != nil || !slices.Contains(from, worker) {
+		return errors.New("this command was not started from the session it belongs to")
 	}
 	return nil
 }
@@ -398,6 +419,8 @@ func (b *boardServer) call(ctx context.Context, run remote.RunRef, args remote.B
 				return boardAnswer{Error: "Lunar gave no readable answer" + outcomeUnknown}
 			}
 			return boardAnswer{Result: &result}
+		case errors.As(err, &refused) && refused.Code == remote.CodeInputNeeded && args.Stdin == nil:
+			return boardAnswer{Input: true}
 		case errors.As(err, &refused) && refused.Outcome == remote.NotApplied:
 			return boardAnswer{Error: clip(refused.Message) + nothingDone}
 		case refused != nil:
@@ -452,52 +475,25 @@ func Bdd(dir string, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		return fail(bddFailed, err.Error()+nothingDone)
 	}
 	in := remote.BoardArgs{Args: args}
-	if readsStdin(args) {
-		// One byte more than allowed shows that it is too much.
-		if in.Stdin, err = io.ReadAll(io.LimitReader(stdin, remote.MaxBoardInput+1)); err != nil {
-			return fail(bddFailed, "read the input: "+err.Error()+nothingDone)
-		}
-	}
 	if err := in.Validate(); err != nil {
 		return fail(bddUsage, err.Error()+nothingDone)
 	}
-	c, err := dialBoard(session.Socket, uid)
-	if err != nil {
-		return fail(bddFailed, "Lunar's relay cannot be reached: "+err.Error()+nothingDone)
-	}
-	defer c.Close()
-	r, w := remote.NewFrameReader(c, remote.MaxFrameLimit), remote.NewFrameWriter(c, remote.MaxFrameLimit)
-	send := func(v any) error {
-		raw, err := json.Marshal(v)
-		if err == nil {
-			err = w.Write(raw)
+	a, err := askBoard(session, uid, in)
+	if err == nil && a.Input {
+		// Read only when bdd asks for it: an agent's shell may leave stdin open,
+		// and reading it could then wait for ever. One byte more than allowed
+		// shows that it is too much.
+		if in.Stdin, err = io.ReadAll(io.LimitReader(stdin, remote.MaxBoardInput+1)); err != nil {
+			return fail(bddFailed, "read the input: "+err.Error()+nothingDone)
 		}
-		return err
-	}
-	receive := func() (a boardAnswer, err error) {
-		raw, err := r.Read()
-		if err == nil {
-			err = json.Unmarshal(raw, &a)
+		if err := in.Validate(); err != nil {
+			return fail(bddUsage, err.Error()+nothingDone)
 		}
-		return a, err
-	}
-	err = send(boardHello{Version: boardProtocol, Run: session.Run, Token: session.Token})
-	var a boardAnswer
-	if err == nil {
-		a, err = receive()
+		a, err = askBoard(session, uid, in)
 	}
 	switch {
 	case err != nil:
-		return fail(bddFailed, "Lunar's relay did not take the command"+nothingDone)
-	case a.Error != "":
-		return fail(bddFailed, a.Error)
-	}
-	if err = send(in); err == nil {
-		a, err = receive()
-	}
-	switch {
-	case err != nil:
-		return fail(bddFailed, "Lunar's relay went away"+outcomeUnknown)
+		return fail(bddFailed, err.Error())
 	case a.Error != "":
 		return fail(bddFailed, a.Error)
 	case a.Result == nil:
@@ -510,15 +506,38 @@ func Bdd(dir string, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	return a.Result.Exit
 }
 
-// readsStdin reports whether bdd would read its stdin. Reading it for any other
-// command could wait for ever, as an agent's shell may leave it open.
-func readsStdin(args []string) bool {
-	for _, arg := range args {
-		if arg == "-" || arg == "--stdin" || strings.HasPrefix(arg, "--stdin=") {
-			return true
-		}
+// askBoard has the supervisor run a command. Its error says what became of it.
+func askBoard(session boardSession, uid int, in remote.BoardArgs) (a boardAnswer, err error) {
+	c, err := dialBoard(session.Socket, uid)
+	if err != nil {
+		return a, errors.New("Lunar's relay cannot be reached: " + err.Error() + nothingDone)
 	}
-	return false
+	defer c.Close()
+	r, w := remote.NewFrameReader(c, remote.MaxFrameLimit), remote.NewFrameWriter(c, remote.MaxFrameLimit)
+	exchange := func(v any) (a boardAnswer, err error) {
+		raw, err := json.Marshal(v)
+		if err == nil {
+			err = w.Write(raw)
+		}
+		if err == nil {
+			raw, err = r.Read()
+		}
+		if err == nil {
+			err = json.Unmarshal(raw, &a)
+		}
+		return a, err
+	}
+	a, err = exchange(boardHello{Version: boardProtocol, Run: session.Run, Token: session.Token})
+	if err != nil {
+		return a, errors.New("Lunar's relay did not take the command" + nothingDone)
+	}
+	if a.Error != "" {
+		return a, nil
+	}
+	if a, err = exchange(in); err != nil {
+		return a, errors.New("Lunar's relay went away" + outcomeUnknown)
+	}
+	return a, nil
 }
 
 // dialBoard connects to the supervisor, and waits a while for one to start.
