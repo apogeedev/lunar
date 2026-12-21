@@ -392,15 +392,18 @@ stderr and exit status are bdd's own. Nothing of the board is kept on the machin
   another's token. The supervisor therefore also takes the PID of the process that
   connected from the kernel, and refuses it unless the run's own process, as recorded
   when the run started, is among its ancestors or leads the terminal session of one.
-  Another run's command or token is of no use to an agent of this or another profile,
-  and changes are recorded as those of the run that made them.
+  Another run's command or token is refused when an agent of this or another profile
+  uses it, so changes are recorded as those of the run whose session asked.
   A command that a daemon outside the pane starts for an agent is refused as well:
   a runtime must start its tools below its own process.
-- **What this cannot do.** Unix does not protect processes of one user from each
-  other. An agent that sets out to can debug another agent's process, type into its
-  pane through the tmux server, or replace the supervisor, and so act as another run
-  of this machine. Only a separate user for each run would prevent that. Trust is
-  given to the machine as a whole.
+- **The trust unit is the account.** The user trusts the whole remote account with the
+  profile's board. The checks above keep runs apart in ordinary use; they are no
+  boundary against a hostile program of that account. Unix does not protect processes
+  of one user from each other: one that sets out to can debug an agent's process, type
+  into its pane through the tmux server, or replace the supervisor, and so act as a
+  run of this or another profile that has access. The recorded actor is therefore a
+  record of what happened, not proof against such a program. Only a separate user for
+  each run would prevent that.
 - **Without Lunar.** With no controller attached a command waits 15 s and then fails.
 - **Failures** that are not bdd's are one line on stderr and exit 1 (2 if the command
   is over a limit). It says either that nothing was done, or that it is unknown

@@ -268,7 +268,10 @@ that uses it, which `launch.RemoteKickoff` counts on.
   included. It runs inside Lunar with bdd's embedded runner in
   its delegated profile: no shell, process or hook is started, and an argument that
   names a workspace, an actor or a file here is a usage error (exit 2). The actor
-  recorded is `lunar-<runtime>-<run ID>`.
+  recorded is `lunar-<runtime>-<run ID>`: the run that the relay named. The
+  controller can vouch for the machine's account and that the run is live, not for
+  which process there asked. That is for the relay to check, and
+  [has limits](SSH_RELAY_SUPERVISOR.md#the-bdd-command).
 - **Once at most.** The relay never sends a command again that may have left, and
   the controller does not run an operation again that it has run
   (`operation_reused`, `unknown`).

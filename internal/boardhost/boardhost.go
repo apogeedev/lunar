@@ -12,6 +12,10 @@
 // have ended, and Config.Authorize must agree. Nothing is handed out that could
 // be used later or elsewhere, so there is nothing to renew or to expire: a new
 // connection carries on, and a run that ended has no access from then on.
+//
+// Which run asks is what the relay says. It checks that the command comes from the
+// run's own session, but the trust is in the machine's account as a whole: see
+// docs/SSH_RELAY_SUPERVISOR.md.
 package boardhost
 
 import (
@@ -235,7 +239,7 @@ func (h *Host) authorize(ctx context.Context, id remote.Identity, ref remote.Run
 	return run, nil
 }
 
-// Actor is who the changes of a run are recorded as.
+// Actor is who the changes of a run are recorded as: the run that the relay named.
 func Actor(run runs.Run) string { return "lunar-" + run.Runtime + "-" + run.ID }
 
 func (h *Host) run(ctx context.Context, run runs.Run, args remote.BoardArgs) (reply remote.Reply, err error) {

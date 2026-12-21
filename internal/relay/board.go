@@ -45,7 +45,8 @@ import (
 // itself another parent, or enter the session of another terminal. This does not
 // hold against a program that takes control of the other agent's processes or of
 // the supervisor, as with a debugger or through their tmux server: one user's
-// processes cannot be protected from each other in that.
+// processes cannot be protected from each other in that. What the user trusts with
+// the board is the account as a whole.
 
 const (
 	boardProtocol = 1
