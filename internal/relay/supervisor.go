@@ -306,7 +306,7 @@ func (s *Supervisor) handle(c *net.UnixConn) {
 	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover, remote.CapabilityReadiness, remote.CapabilitySetup}
 	capabilities = append(capabilities, remote.CapabilitySignIn)
 	if s.agents != nil {
-		capabilities = append(capabilities, remote.CapabilityRuns, remote.CapabilityBoard, remote.CapabilityInput)
+		capabilities = append(capabilities, remote.CapabilityRuns, remote.CapabilityBoard, remote.CapabilityInput, remote.CapabilityInteraction)
 	}
 	conn, err := remote.Accept(ctx, c, remote.Config{
 		Identity:     s.opts.Layout.Identity,
@@ -367,13 +367,13 @@ func (s *Supervisor) attached() int {
 func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	s := c.s
 	switch call.Op {
-	case remote.OpLaunch, remote.OpStop, remote.OpInput, remote.OpInputVoid:
+	case remote.OpLaunch, remote.OpStop, remote.OpInput, remote.OpInputVoid, remote.OpTrust, remote.OpRespond, remote.OpInterrupt:
 		if s.agents != nil {
 			return s.command(ctx, call)
 		}
 	case remote.OpSetupApply:
 		return s.command(ctx, call)
-	case remote.OpOperation:
+	case remote.OpOperation, remote.OpWithdraw:
 		// Also during a handover: "busy" would not say what became of it.
 		return s.operation(ctx, call)
 	}
@@ -417,8 +417,8 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 
 var errHandingOver = remote.Errorf(remote.CodeBusy, remote.NotApplied, "this relay is making way for another version")
 
-// command serves run.launch, run.stop, run.input, run.input.void and setup.apply,
-// unless a handover was granted. Then it begins nothing, and still says what became of a command begun before.
+// command serves setup.apply and what is done to a run, unless a handover was granted. Then
+// it begins nothing, and still says what became of a command begun before.
 func (s *Supervisor) command(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	s.mu.Lock()
 	admitted := !s.handingOver
@@ -447,6 +447,8 @@ func (s *Supervisor) command(ctx context.Context, call remote.Call) (remote.Repl
 		return s.agents.input(ctx, call)
 	case remote.OpInputVoid:
 		return s.agents.voidInput(ctx, call)
+	case remote.OpTrust, remote.OpRespond, remote.OpInterrupt:
+		return s.agents.decide(ctx, call)
 	}
 	return s.agents.stopRun(ctx, call)
 }

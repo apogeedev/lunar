@@ -9,7 +9,8 @@ product does not offer remote runs yet: only fixture builds can start one.
 
 - `internal/launch`: `Controller.LaunchRemote` and `Controller.End`. Everything
   remote goes through the interface `launch.RemoteHost`: ask whether launches are
-  allowed, confirm a directory, wait for the word on a launch, end a run. Local
+  allowed, confirm a directory, wait for the word on a launch, end a run, carry a
+  decision of the user to it. Local
   adapters and tmux are never given a remote run.
 - `internal/remotehost`: `Host`, which implements it. `Tick` starts what the run
   store says is needed.
@@ -100,6 +101,31 @@ the launch and cannot be withdrawn, only put aside once `failed` or `unknown`.
 
 A relay without `input.v1` is sent nothing: the message waits.
 
+## Trust, requests and interrupts
+
+`Controller.Trust`, `CancelLaunch`, `Respond`, `Interrupt` and `InterruptUnlessQueued`
+take remote runs too, through `RemoteHost.Act`, and give the errors of a local run. The
+routes and the page are the same. The relay does what the controller does for a local
+run, on its own pane ([Decisions](SSH_RELAY_PROTOCOL.md#decisions)).
+
+- **What is shown.** Each status brings the run's prompts, which are kept with the run
+  (`Remote.Prompts`), so every process shows them. A request is offered only while the
+  relay says that it can be answered and its event is stored here.
+- **Out of sight.** While a run is disconnected nothing is offered or sent: 503
+  `remote_unreachable`. Nothing waits for the connection either. The outstanding request
+  is then `awaiting` in the view, so that the page keeps it with what was entered, and
+  is offered again with the first status after the reconnect.
+- **Sent once.** A decision is recorded (`remote_decisions`) before it is sent. An answer
+  is claimed in the same step, across processes, so a second one is refused
+  (`unconfirmed`) unless the first certainly was not delivered.
+- **Lost acknowledgment.** The user is told `unconfirmed`. The process that follows the
+  runs then withdraws the operation: if it had arrived, its outcome counts, and if not,
+  it never will be carried out, and the request can be answered anew. The same is done
+  two minutes after a process died while it waited.
+- The queue is local: `unlessQueued` looks there, and the relay in its own.
+- The permission mode is that of the launch, stored with the run and in its
+  `LaunchArgs`. A change of the profile's does not reach runs that exist.
+
 ## When the destination leads elsewhere
 
 The user can authorize another machine or account behind the same SSH destination.
@@ -173,7 +199,9 @@ account signed in there.
 `node qa/remote/check.mjs` builds what it needs and takes about 40 s: setup and
 consent, refusal without the board trust, launch, refusal of a second one, the agent
 reading and writing the board with its `bdd` command, a connection cut mid-turn, a
-restart mid-turn, a follow-up queued and edited while the machine is away, end, and an agent that ends while Lunar is away, in two directories, comparing the whole
+restart mid-turn, a follow-up queued and edited while the machine is away, end,
+folder trust and a question answered after a cut, and an agent that ends while
+Lunar is away, in two directories, comparing the whole
 transcript each time. It needs Go, tmux and node. Over SSH, against a disposable
 machine:
 

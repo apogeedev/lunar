@@ -168,7 +168,11 @@ func (s *session) pass(ctx context.Context, client *runsync.Client) (more bool, 
 	synced := true
 	for _, run := range live {
 		st, ok := known[run.ID]
-		if err := s.advance(ctx, client, run, st, ok); err != nil {
+		err := s.advance(ctx, client, run, st, ok)
+		if err == nil && ok {
+			err = s.settleDecisions(ctx, run)
+		}
+		if err != nil {
 			if s.conn.Err() != nil || errors.Is(err, remote.ErrOutcomeUnknown) && !errors.As(err, &refused) {
 				return false, err
 			}
@@ -267,7 +271,8 @@ func (s *session) observe(ctx context.Context, run runs.Run, st remote.RunStatus
 	s.mu.Lock()
 	same := s.seen[run.ID] == news
 	s.mu.Unlock()
-	if same && run.State != runs.Reserved && run.Disconnected == st.Disconnected {
+	// What it waits for is also recorded by Act, so the store is compared with too.
+	if same && run.State != runs.Reserved && run.Disconnected == st.Disconnected && run.Remote.Prompts == st.Prompts {
 		return nil
 	}
 	if _, err := s.h.cfg.Runs.ObserveRemote(ctx, run.ID, s.conn.Peer().Instance, st); err != nil {

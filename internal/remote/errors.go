@@ -46,6 +46,22 @@ const (
 	// Nothing was written.
 	CodeNotReady = "not_ready"
 
+	// Decisions of the user.
+
+	// CodeStale refuses a decision on a dialog, request or turn that is not the
+	// current one.
+	CodeStale = "stale"
+	// CodeNotSent refuses one that the screen did not allow to be written.
+	CodeNotSent = "not_sent"
+	// CodeQueued refuses an interrupt because a follow-up is waiting.
+	CodeQueued = "queued"
+	// CodeUnconfirmed, with the outcome Failed, means that something may have been
+	// written and that its effect will not be known from this operation.
+	CodeUnconfirmed = "unconfirmed"
+	// CodeWithdrawn, with the outcome Failed, is an operation that never arrived
+	// before OpWithdraw did. It had no effect and never will.
+	CodeWithdrawn = "withdrawn"
+
 	// Board access.
 
 	// CodeNotAuthorized refuses a run that may not use the board, or no longer.

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { answered, confirmedAnswers, decisions, deliveryState, emptyEntry, pendingHeading, questionSpec, recapChoices, reply, resolvedHeading } from "../../cmd/lunar/web/decision-model.js";
+import { answered, closedState, confirmedAnswers, decisions, deliveryState, emptyEntry, failureText, pendingHeading, questionSpec, recapChoices, reply, resolvedHeading } from "../../cmd/lunar/web/decision-model.js";
 
 const options = [{ label: "A" }, { label: "B" }, { label: "C" }];
 const entry = (more) => ({ ...emptyEntry(), ...more });
@@ -91,6 +91,11 @@ test("a resolved Codex approval says how it went and shows only the choice made"
 
 test("delivery and resolution never claim more than was confirmed", () => {
   assert.deepEqual(["", "failed", "sending", "unknown"].map((a) => deliveryState(a).locked), [false, false, true, true]);
+  // Out of reach nothing can be answered, and an answer on its way is not called lost.
+  assert.deepEqual(["", "failed", "sending", "unknown"].map((a) => closedState(a).locked), [true, true, true, true]);
+  assert.match(closedState("").text, /can’t be reached now/);
+  assert.equal(closedState("unknown").text, deliveryState("unknown").text);
+  assert.match(failureText("remote_unreachable"), /Nothing was sent/);
   const heading = (type, resolved) => resolvedHeading("claude", { type, questions: type === "question" ? [{ options }] : undefined }, resolved);
   assert.equal(heading("question", { error: "x" }), "Question · not confirmed");
   assert.equal(heading("question", { outcome: "rejected" }), "Question · rejected");

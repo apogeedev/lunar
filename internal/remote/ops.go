@@ -128,6 +128,9 @@ type RunStatus struct {
 	Input *InputStatus `json:"input,omitempty"`
 	// RuntimeSession is the runtime's own session ID, once known.
 	RuntimeSession string `json:"runtimeSession,omitempty"`
+	// Prompts are what a live run waits for the user with. A relay without
+	// CapabilityInteraction leaves them out.
+	Prompts Prompts `json:"prompts,omitzero"`
 }
 
 // Follow-ups, announced by CapabilityInput. The controller keeps the queue, and

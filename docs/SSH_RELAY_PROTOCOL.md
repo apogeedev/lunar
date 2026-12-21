@@ -192,6 +192,10 @@ are carried as they are, so runtime-specific fields pass through.
 | `run.stop` | yes | none; `run` names the run generation | `RunStatus` |
 | `run.input` | yes | `{"text": ...}`; `run` names the run generation | `InputStatus`, once the message was or may have been written |
 | `run.input.void` | that of the `run.input` | none; `run` names the run generation | The `run.input`'s own reply or error; `cancelled`/`failed` if it never arrived, and then it never takes effect |
+| `run.trust` | yes | `{"request": ..., "decision": "trust" or "cancel"}`; `run` as above | `RunStatus`, see [Decisions](#decisions) |
+| `run.respond` | yes | `{"request": ..., "answer": launch.Answer}` | `RunStatus` |
+| `run.interrupt` | yes | `InterruptArgs`: `request`, `turn`, `unlessQueued` | `RunStatus` |
+| `operation.withdraw` | no | `{"operation": ...}` | As `operation.status`, but an operation that never arrived never will: `withdrawn`/`failed` |
 | `relay.handover` | no | none | empty; the relay exits once this connection has closed. `busy`/`not_applied` when that would interrupt anything |
 | `path.inspect` | no | `PathArgs` (`base` `/` or `~`, `rel`) | `PathInfo`: `state` and, when `ok`, the canonical directory |
 | `path.complete` | no | `PathArgs`, optional `limit` | `PathSuggestions`: sorted directory names, `truncated` |
@@ -284,6 +288,41 @@ runtime's own settings, which the protocol does not read.
 The relay builds every process from typed fields. Nothing a peer sends is passed
 to a shell or run as a command: ops are looked up in the handler's own table,
 and every string is data.
+
+## Decisions
+
+A relay advertises capability `interaction.v1` when it serves `run.trust`,
+`run.respond`, `run.interrupt` and `operation.withdraw`, and says in `RunStatus` what
+a live run waits for the user with (`prompts`):
+
+- `trust`: a folder trust dialog of the runtime, by an ID that lasts as long as that
+  dialog is in view and this relay process lives, and its directory. This is the
+  provider's question, not trust in the SSH host or with the board.
+- `request`: the ID of the outstanding request that can be answered on the screen of
+  now. All that it asks, choices, texts, plan and command, is in its `request` event.
+- `answered` and `answer`: how far the answer to a request has got.
+- `blocked` and `slow`: why a starting run does not go on.
+
+The relay reads the pane again under the run's lock before it writes, and writes only
+while the screen is the one it read. The controller does not decide any of this.
+
+| Code | Outcome | Meaning |
+| --- | --- | --- |
+| `stale` | `not_applied` | Not the current dialog, request or turn, or a screen that is not known |
+| `queued` | `not_applied` | A follow-up waits, and the interrupt was for none |
+| `invalid_args` | `not_applied` | The answer does not fit the request |
+| `not_sent` | `not_applied` | The screen changed before anything was written |
+| `unconfirmed` | `failed` | Something may have been written; also an earlier answer to the request, and a decision that a dying relay had begun |
+| `withdrawn` | `failed` | It never arrived before `operation.withdraw` did, and never will |
+
+- **Once.** A controller sends a decision once, under a new `operation`, and never
+  again. A success of `run.respond` means that the answer was written; that the runtime
+  took it is its `resolved` event.
+- **Lost answers.** `operation.withdraw` settles them. `operation.status` would not do:
+  `not_found` leaves open that the call is still on its way.
+- **Turns.** `turn` is the source key of the last `status` event that the controller has
+  whose state is not `working`, empty if none. The relay refuses to interrupt if its own
+  last one is another: the turn that the user saw is over.
 
 ## Board access
 

@@ -64,11 +64,11 @@ func (s *Supervisor) storage(ctx context.Context) *remote.Storage {
 	return st
 }
 
-// operation answers operation.status from the journal.
+// operation answers operation.status and operation.withdraw from the journal.
 func (s *Supervisor) operation(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	var args remote.OperationArgs
 	if json.Unmarshal(call.Args, &args) != nil || remote.ValidID(args.Operation) != nil {
-		return remote.Reply{}, remote.Errorf(remote.CodeInvalidArgs, remote.Unknown, "operation.status needs an operation ID")
+		return remote.Reply{}, remote.Errorf(remote.CodeInvalidArgs, remote.Unknown, "%s needs an operation ID", call.Op)
 	}
 	j, err := s.Journal()
 	if err != nil {
@@ -77,7 +77,11 @@ func (s *Supervisor) operation(ctx context.Context, call remote.Call) (remote.Re
 	if err := s.settleSetups(ctx); err != nil {
 		s.opts.Logf("settle interrupted changes: %v", err)
 	}
-	reply, err := j.Operation(ctx, args.Operation)
+	read := j.Operation
+	if call.Op == remote.OpWithdraw {
+		read = j.Withdraw
+	}
+	reply, err := read(ctx, args.Operation)
 	var own *remote.Error
 	switch {
 	case err == nil || errors.As(err, &own):

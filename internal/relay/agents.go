@@ -243,7 +243,11 @@ func (a *agents) supervise(ctx context.Context) error {
 	}
 	errs := []error{a.runs.Reconcile(ctx)}
 	for _, call := range calls {
-		errs = append(errs, a.settle(context.Background(), call, nil))
+		var cause error
+		if isDecision(call.Op) {
+			cause = errInterrupted
+		}
+		errs = append(errs, a.settle(context.Background(), call, cause))
 	}
 	return errors.Join(errs...)
 }
@@ -404,7 +408,10 @@ func (a *agents) status(ctx context.Context, run runs.Run) (remote.RunStatus, er
 		return st, err
 	}
 	st.LastSeq, st.Complete = s.LastSeq, s.Sealed && run.State == runs.Ended
-	st.PendingNotes, err = j.Waiting(ctx, st.Run)
+	if st.PendingNotes, err = j.Waiting(ctx, st.Run); err != nil || !run.Live() {
+		return st, err
+	}
+	st.Prompts, err = a.prompts(ctx, run.ID)
 	return st, err
 }
 
@@ -638,6 +645,8 @@ func (a *agents) settle(ctx context.Context, call remote.Call, cause error) erro
 		sent, refused, settled, err = a.sent(ctx, call, cause)
 	case remote.OpInputVoid:
 		refused, settled = errVoided, true
+	case remote.OpTrust, remote.OpRespond, remote.OpInterrupt:
+		run, refused, settled, err = a.decided(ctx, call, cause)
 	default:
 		err = fmt.Errorf("operation %s is of an unknown kind %q", call.Operation, call.Op)
 	}

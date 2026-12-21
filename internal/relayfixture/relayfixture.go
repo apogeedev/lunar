@@ -5,7 +5,8 @@
 //
 // The model of a run chooses how it starts: "slow" shows nothing for two
 // seconds, "blocked" never gets to a composer, "noack" never records what it is
-// sent, "fail" cannot be started, and anything else is ready at once.
+// sent, "fail" cannot be started, "trust" first asks whether to trust its folder,
+// with No highlighted, and anything else is ready at once.
 //
 // Words in a message script the turn it starts:
 //
@@ -14,11 +15,18 @@
 //	fixture:exit=C    exit with status C after the turn
 //	fixture:stay      from then on ignore a hangup, so that the process
 //	                  outlives its pane until the turn is over
+//	fixture:ask=KIND  before the deltas ask a question, or for a permission, a
+//	                  selection or a plan (a key of Requests), and wait
 //	fixture:sh=PATH   start the shell script PATH beside the turn, as a command
 //	                  of the agent
 //
 // A turn records the message, the status "working", each delta "tick <i>\n" as
-// it is made, the whole reply, and the status "idle".
+// it is made, the whole reply, and the status "idle". Escape ends it early.
+//
+// Two signals change what an agent that waits for a decision shows. SIGUSR1 puts
+// another dialog of the same kind in its place, and SIGUSR2 a screen that the
+// adapter does not know, until the next one. A key pressed on that screen is
+// recorded as the notice "stray input".
 package relayfixture
 
 import (
@@ -26,10 +34,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -114,6 +124,19 @@ func (a adapter) Observe(_ context.Context, run runs.Run, frame, cursor string) 
 		seen.Blocked = "The fixture waits for a choice in its terminal."
 	case strings.HasPrefix(first, "COMPOSER"):
 		seen.Phase, seen.RuntimeSession = launch.Composer, "fixture-"+run.ID
+	case strings.HasPrefix(first, "SELECTOR "):
+		seen.Phase, seen.SelectorRequestID = launch.Selector, strings.Fields(first)[1]
+	case strings.HasPrefix(first, "TRUST "):
+		var marked string
+		for row := range strings.SplitSeq(frame, "\n") {
+			if strings.HasPrefix(row, "> ") {
+				marked = row
+			}
+		}
+		seen.Phase = launch.Trust
+		seen.Trust = &launch.TrustPrompt{Dir: strings.TrimRight(strings.TrimPrefix(first, "TRUST "), " \r"), Highlighted: marked,
+			Text: strings.Replace(frame, "> ", "  ", 1), Selected: strings.HasPrefix(marked, "> Yes"),
+			Move: []string{"Down"}, Confirm: []string{"Enter"}}
 	}
 	data, err := os.ReadFile(a.record(run))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -153,8 +176,71 @@ func (adapter) Interrupt(ctx context.Context, _ runs.Run, term launch.Terminal) 
 	return term.Keys(ctx, "Escape")
 }
 
-func (adapter) Respond(context.Context, runs.Run, launch.Terminal, json.RawMessage, launch.Answer) error {
-	return fmt.Errorf("fixture takes no decisions: %w", runs.ErrNotSent)
+// Requests are what fixture:ask can ask, without their IDs.
+var Requests = map[string]map[string]any{
+	"question": {"type": "question", "questions": []any{
+		map[string]any{"header": "Color", "question": "Which color?", "options": []any{
+			map[string]any{"label": "Red", "description": "Like a rose"}, map[string]any{"label": "Blue"}}},
+		map[string]any{"header": "Sizes", "question": "Which sizes?", "multiSelect": true, "options": []any{
+			map[string]any{"label": "Small"}, map[string]any{"label": "Large"}}}}},
+	"permission": {"type": "permission", "title": "Run a command?", "command": "make test",
+		"options": []any{map[string]any{"id": "once", "label": "Allow once"}, map[string]any{"id": "reject", "label": "Reject"}}},
+	"selection": {"type": "selection", "title": "Pick a branch",
+		"options": []any{map[string]any{"id": "main", "label": "main"}, map[string]any{"id": "next", "label": "next"}}},
+	"plan": {"type": "plan", "title": "Ready to go?", "plan": "1. Read\n2. Write",
+		"options": []any{map[string]any{"id": "approved", "label": "Approve"}, map[string]any{"id": "declined", "label": "Decline"}}},
+}
+
+// Respond pastes the answer, as JSON, into the dialog of its request.
+func (adapter) Respond(ctx context.Context, _ runs.Run, term launch.Terminal, request json.RawMessage, a launch.Answer) error {
+	var asked struct {
+		ID        string
+		Questions []struct{ Options []struct{ Label string } }
+		Options   []struct{ ID string }
+	}
+	if err := json.Unmarshal(request, &asked); err != nil {
+		return errors.Join(err, runs.ErrNotSent)
+	}
+	frame, err := term.Frame(ctx)
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(frame, "SELECTOR "+asked.ID+" ") {
+		return errors.Join(launch.ErrStale, runs.ErrNotSent)
+	}
+	valid := len(a.Answers) == len(asked.Questions)
+	for i := 0; valid && i < len(a.Answers); i++ {
+		for _, label := range a.Answers[i].Selected {
+			valid = valid && slices.ContainsFunc(asked.Questions[i].Options, func(o struct{ Label string }) bool { return o.Label == label })
+		}
+		valid = valid && (len(a.Answers[i].Selected) > 0 || a.Answers[i].Text != "")
+	}
+	if len(asked.Questions) == 0 {
+		valid = slices.ContainsFunc(asked.Options, func(o struct{ ID string }) bool { return o.ID == a.Outcome })
+	}
+	if !valid {
+		return fmt.Errorf("fixture: %w", errors.Join(runs.ErrInvalid, runs.ErrNotSent))
+	}
+	text, err := json.Marshal(a)
+	if err != nil {
+		return errors.Join(err, runs.ErrNotSent)
+	}
+	if err := term.Paste(ctx, string(text)); err != nil {
+		return err
+	}
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		frame, err := term.Frame(ctx)
+		if err == nil && strings.HasPrefix(frame, "SELECTOR "+asked.ID+" holding") {
+			err = term.Keys(ctx, "Enter")
+			if err == nil {
+				return nil
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("fixture: answer: %v", err)
+		}
+	}
+	return errors.New("fixture: the dialog never held the answer")
 }
 
 func (adapter) End(context.Context, runs.Run) error { return nil }
@@ -177,6 +263,14 @@ type agent struct {
 	shown       string
 	turns       int
 	turn        *turn
+
+	cwd      string
+	trusting bool // at the folder trust dialog
+	yes      bool // which has Yes highlighted
+	dialogs  int  // counts dialogs, so that each has a text of its own
+	asking   string
+	hidden   bool // behind an unknown screen
+	left     bool // the user did not trust the folder
 }
 
 // turn is a reply being generated.
@@ -187,6 +281,7 @@ type turn struct {
 	text        strings.Builder
 	exit, stays bool
 	status      int
+	ask         string // the kind of request to make first
 }
 
 func (a *agent) run() int {
@@ -200,6 +295,10 @@ func (a *agent) run() int {
 	if a.model == "slow" {
 		time.Sleep(2 * time.Second)
 	}
+	a.cwd, _ = os.Getwd()
+	a.trusting = a.model == "trust"
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGUSR1, syscall.SIGUSR2)
 	input := make(chan string)
 	go func() {
 		defer close(input)
@@ -217,7 +316,7 @@ func (a *agent) run() int {
 	for {
 		a.show()
 		var next <-chan time.Time
-		if a.turn != nil {
+		if a.turn != nil && a.asking == "" {
 			next = time.After(a.turn.every)
 		}
 		select {
@@ -229,7 +328,21 @@ func (a *agent) run() int {
 				input = nil // the pane is gone; finish the turn without it
 				continue
 			}
-			a.read(text)
+			if a.read(text); a.left {
+				return 0
+			}
+		case sig := <-signals:
+			if !a.trusting && a.asking == "" {
+				continue
+			}
+			if a.hidden = sig == syscall.SIGUSR2; a.hidden {
+				continue
+			}
+			a.dialogs++
+			if a.asking != "" {
+				a.write(runs.EventResolved, map[string]any{"id": a.asking, "error": "withdrawn"}, "")
+				a.request()
+			}
 		case <-next:
 			if a.step() {
 				continue
@@ -251,6 +364,18 @@ func (a *agent) show() {
 	switch {
 	case a.model == "blocked":
 		frame = "BLOCKED"
+	case a.hidden:
+		frame = "SOMETHING ELSE"
+	case a.trusting:
+		mark := []string{"> ", "  "}
+		if a.yes {
+			mark = []string{"  ", "> "}
+		}
+		frame = fmt.Sprintf("TRUST %s\r\nDialog %d\r\n%sNo\r\n%sYes", a.cwd, a.dialogs, mark[0], mark[1])
+	case a.asking != "" && a.draft != "":
+		frame = "SELECTOR " + a.asking + " holding"
+	case a.asking != "":
+		frame = "SELECTOR " + a.asking + " waiting"
 	case a.draft != "":
 		frame = "COMPOSER holding"
 	}
@@ -264,12 +389,27 @@ func (a *agent) read(text string) {
 	a.pending += text
 	for a.pending != "" {
 		switch {
+		case a.hidden:
+			a.pending = ""
+			a.write("notice", map[string]any{"text": "stray input"}, "")
 		case strings.HasPrefix(a.pending, "\x1b[200~"):
 			text, rest, ok := strings.Cut(a.pending[6:], "\x1b[201~")
 			if !ok {
 				return // the rest of the paste is still coming
 			}
 			a.draft, a.pending = strings.ReplaceAll(a.draft+text, "\r", "\n"), rest
+		case strings.HasPrefix(a.pending, "\x1b[B"):
+			a.pending, a.yes = a.pending[3:], true
+		case a.pending[0] == '\r' && a.trusting:
+			a.pending, a.trusting, a.left = a.pending[1:], false, !a.yes
+		case a.pending[0] == '\r' && a.asking != "":
+			a.pending = a.pending[1:]
+			var answer launch.Answer
+			if err := json.Unmarshal([]byte(a.draft), &answer); err != nil {
+				continue
+			}
+			a.write(runs.EventResolved, map[string]any{"id": a.asking, "outcome": answer.Outcome, "answers": answer.Answers}, "")
+			a.asking, a.draft = "", ""
 		case a.pending[0] == '\r':
 			a.pending = a.pending[1:]
 			if a.draft != "" && a.model != "noack" {
@@ -278,6 +418,10 @@ func (a *agent) read(text string) {
 			a.draft = ""
 		case a.pending == "\x1b":
 			a.pending = ""
+			if a.asking != "" {
+				a.write(runs.EventResolved, map[string]any{"id": a.asking, "error": "interrupted"}, "")
+				a.asking = ""
+			}
 			if a.turn != nil {
 				a.turn = nil
 				a.write(runs.EventStatus, map[string]any{"state": "idle"}, "")
@@ -302,6 +446,8 @@ func (a *agent) start(text string) {
 		case name == "exit":
 			t.exit = true
 			t.status, _ = strconv.Atoi(value)
+		case name == "ask":
+			t.ask = value
 		case name == "sh":
 			cmd := exec.Command("/bin/sh", value)
 			if err := cmd.Start(); err != nil {
@@ -316,6 +462,18 @@ func (a *agent) start(text string) {
 	a.write("message", map[string]any{"id": "turn" + strconv.Itoa(a.turns), "role": "user", "text": text}, text)
 	a.write(runs.EventStatus, map[string]any{"state": "working"}, "")
 	a.turn = t
+	if t.ask != "" {
+		a.request()
+	}
+}
+
+// request asks what the turn was told to, under an ID of its own.
+func (a *agent) request() {
+	a.dialogs++
+	a.asking = "ask" + strconv.Itoa(a.dialogs)
+	payload := maps.Clone(Requests[a.turn.ask])
+	payload["id"] = a.asking
+	a.write(runs.EventRequest, payload, "")
 }
 
 // step makes the next piece of the reply, or ends it and reports false.

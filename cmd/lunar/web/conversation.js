@@ -766,6 +766,9 @@ async function hasEnded(run) {
 const TRUST_ERRORS = {
   stale: "That prompt has changed. Check it and decide again.",
   unconfirmed: "Couldn’t confirm that your answer took effect. Check again below.",
+  remote_unreachable: "The machine can’t be reached. Nothing was sent.",
+  remote_machine_changed: "The SSH destination leads to another machine now. Nothing was sent.",
+  remote_relay_unsupported: "The relay on the machine is too old to take an answer. Nothing was sent.",
 };
 
 // The banner over a run's transcript. `shownRun` is the run of the view, and
@@ -794,7 +797,7 @@ function launchBanner(card, shownRun, changed, pinned) {
       view = await decideTrust(run, request, decision);
     } catch (error) {
       console.warn(error);
-      failed = error.lost ? TRUST_ERRORS.unconfirmed : TRUST_ERRORS[error.code] ?? "Couldn’t send your answer. Try again.";
+      failed = TRUST_ERRORS[error.code] ?? (error.lost ? TRUST_ERRORS.unconfirmed : "Couldn’t send your answer. Try again.");
     }
     // A replacement prompt may have been answered meanwhile.
     if (closed || deciding !== mine) return;

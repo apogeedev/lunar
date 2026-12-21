@@ -224,6 +224,36 @@ async function conversation(dir, name, isFirst) {
   assert.equal(over.endReason, "exited");
   assert.deepEqual(await transcript(next.body.id), whole(leaving, 40));
   step(`${name}: an agent that ended while Lunar was away is found ended, with its transcript`);
+
+  const asking = "choose fixture:ask=question";
+  const third = await call("POST", "/api/fixture/remote/runs",
+    { key: "k4", cardId: card, targetId: target.id, runtime: "fixture", model: "trust", prompt: asking });
+  assert.equal(third.status, 200, JSON.stringify(third.body));
+  const id = third.body.id;
+  const view = () => ok("GET", `/api/runs/${id}/interaction`);
+  const trust = await until("folder trust", async () => (await view()).trust);
+  assert.equal(trust.dir, dir);
+  await ok("POST", `/api/runs/${id}/trust`, { request: trust.id, decision: "trust" });
+  const request = await until("the question", async () => (await view()).request);
+  assert.deepEqual(request.payload.questions.map((q) => q.options.map((o) => o.label)), [["Red", "Blue"], ["Small", "Large"]]);
+  const answer = { answers: [{ selected: ["Blue"] }, { selected: ["Large"], text: "for now" }] };
+  cut();
+  await until("a disconnected run", async () => (await latest(card)).disconnected);
+  const away = await call("POST", `/api/runs/${id}/requests/${request.id}`, answer);
+  // The connection can be back by the time that the answer is given.
+  if (away.status !== 200) {
+    assert.equal(away.body.error, "remote_unreachable");
+    const again = await until("the question again", async () => (await view()).request);
+    assert.equal(again.id, request.id);
+    assert.equal(again.answer, undefined, "nothing was answered meanwhile");
+    await ok("POST", `/api/runs/${id}/requests/${request.id}`, answer);
+  }
+  await until("the end of the turn", async () => (await view()).activity === "idle");
+  const { events } = await ok("GET", `/api/runs/${id}/events?after=0`);
+  const resolved = events.filter((e) => e.kind === "resolved").map((e) => e.payload.answers);
+  assert.deepEqual(resolved, [answer.answers]);
+  await ok("POST", `/api/runs/${id}/end`);
+  step(`${name}: folder trust and a question reach the user, and one answer the agent, across a cut`);
 }
 
 try {

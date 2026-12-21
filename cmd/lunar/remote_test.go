@@ -59,6 +59,8 @@ type lab struct {
 	inputs  int // run.input calls that were passed on
 	// hooks, by operation, are given its next call in place of the relay.
 	hooks map[string]func(w *wire, frame []byte)
+	// decided counts user decisions passed on to the relay.
+	decided int
 	// held, if set before the relay starts, keeps launches there from getting a
 	// process until it is closed.
 	held <-chan struct{}
@@ -156,7 +158,10 @@ func (w *wire) Read(b []byte) (int, error) {
 }
 
 func (w *wire) Write(b []byte) (int, error) {
-	for op, passed := range map[string]*int{remote.OpLaunch: &w.l.started, remote.OpInput: &w.l.inputs} {
+	for op, passed := range map[string]*int{
+		remote.OpLaunch: &w.l.started, remote.OpInput: &w.l.inputs,
+		remote.OpTrust: &w.l.decided, remote.OpRespond: &w.l.decided, remote.OpInterrupt: &w.l.decided,
+	} {
 		if !bytes.Contains(b, []byte(`"op":"`+op+`"`)) {
 			continue
 		}

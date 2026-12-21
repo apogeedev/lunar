@@ -43,6 +43,18 @@ const remoteSchema = `CREATE TABLE IF NOT EXISTS remote_runs(
 CREATE TABLE IF NOT EXISTS remote_trust(
 	run_id TEXT PRIMARY KEY REFERENCES remote_runs(run_id),
 	trust TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS remote_prompts(
+	run_id TEXT PRIMARY KEY REFERENCES remote_runs(run_id),
+	prompts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS remote_decisions(
+	operation TEXT PRIMARY KEY,
+	run_id TEXT NOT NULL REFERENCES remote_runs(run_id),
+	op TEXT NOT NULL,
+	request_id TEXT NOT NULL,
+	sent_at INTEGER NOT NULL,
+	lost INTEGER NOT NULL DEFAULT 0
 )`
 
 // remoteColumn reads a run's remote part, NULL for a local run, along with the
@@ -51,6 +63,7 @@ const remoteColumn = `(SELECT json_object('installation', installation, 'machine
 		'label', target_label, 'cwd', remote_cwd, 'operation', operation, 'generation', generation,
 		'relay', relay_instance, 'cursor', sync_cursor, 'syncedSeq', synced_seq,
 		'identity', remote_identity,
+		'prompts', (SELECT json(prompts) FROM remote_prompts WHERE remote_prompts.run_id = remote_runs.run_id),
 		'trust', (SELECT trust FROM remote_trust WHERE remote_trust.run_id = remote_runs.run_id))
 	FROM remote_runs WHERE remote_runs.run_id = runs.id)`
 
@@ -95,6 +108,9 @@ type Remote struct {
 	// events resume, and SyncedSeq that event's seq on the wire.
 	Cursor    string `json:"-"`
 	SyncedSeq uint64 `json:"-"`
+	// Prompts are what the run waited for the user with when the relay last
+	// reported it. They hold only while the run is live and not Disconnected.
+	Prompts remote.Prompts `json:"-"`
 }
 
 // Source is the relay at the other end of a connection.
@@ -124,6 +140,7 @@ func scanRemote(raw string) (*Remote, error) {
 	var v struct {
 		Installation, Machine, Target, Label, Cwd, Operation, Relay, Cursor, Identity, Trust string
 		Generation, SyncedSeq                                                                uint64
+		Prompts                                                                              remote.Prompts
 	}
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
 		return nil, fmt.Errorf("read remote run: %w", err)
@@ -132,6 +149,7 @@ func scanRemote(raw string) (*Remote, error) {
 		RemoteTarget: RemoteTarget{Installation: v.Installation, Machine: v.Machine, Identity: v.Identity,
 			Target: v.Target, Label: v.Label, Cwd: v.Cwd, Trust: v.Trust},
 		Operation: v.Operation, Generation: v.Generation, Relay: v.Relay, Cursor: v.Cursor, SyncedSeq: v.SyncedSeq,
+		Prompts: v.Prompts,
 	}, nil
 }
 
@@ -293,6 +311,9 @@ func finishTx(ctx context.Context, tx *sql.Tx, runID string, reason EndReason) e
 			return fmt.Errorf("end run: %w", err)
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM remote_decisions WHERE run_id = ?`, runID); err != nil {
+		return fmt.Errorf("end run: %w", err)
+	}
 	return nil
 }
 
@@ -305,6 +326,7 @@ func finishTx(ctx context.Context, tx *sql.Tx, runID string, reason EndReason) e
 // has lost sight of it, and can move it forward only: an ended run, orphaned ones
 // included, stays as it is. The kickoff gets the delivery the relay reports, unless
 // the user has dismissed it.
+// Remote.Prompts records what the relay says the run waits for.
 //
 // An ended run is no longer synced after a restart, so report the end once its
 // events are stored.
@@ -348,6 +370,9 @@ func (m *Manager) ObserveRemote(ctx context.Context, runID, instance string, st 
 				d, runID, Kickoff, Delivered, Cancelled); err != nil {
 				return fmt.Errorf("bind remote run: %w", err)
 			}
+		}
+		if err := keepPrompts(ctx, tx, run, st.Prompts); err != nil {
+			return err
 		}
 		if to == Ended {
 			reason := EndReason(st.EndReason)

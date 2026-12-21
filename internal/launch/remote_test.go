@@ -52,3 +52,14 @@ func TestRemoteRunsAreNotDrivenLocally(t *testing.T) {
 		t.Error("a remote run asks for local folder trust")
 	}
 }
+
+// noRemote is a RemoteHost that nothing may be asked of.
+type noRemote struct {
+	RemoteHost
+	t *testing.T
+}
+
+func (h noRemote) Act(context.Context, runs.Run, runs.Decision) (runs.Run, error) {
+	h.t.Error("a decision on a local run was sent to a machine")
+	return runs.Run{}, nil
+}

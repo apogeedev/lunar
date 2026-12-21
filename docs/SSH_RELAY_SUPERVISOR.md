@@ -567,8 +567,10 @@ build, its runs and the state of its journal; `run.subscribe`;
 `path.complete`; under capability `handover.v1`, `relay.handover`; under
 capability `readiness.v1`, `runtime.readiness`; and, under
 capability `runs.v1`, which only a relay with runtimes has, `run.launch` and
-`run.stop`. Such a relay also announces `input.v1`, with `run.input` and
-`run.input.void`, and `board.v1`, and then calls the controller, with
+`run.stop`. Such a relay also announces `input.v1` for `run.input` and
+`run.input.void`, and `interaction.v1` for `run.trust`, `run.respond`,
+`run.interrupt` and `operation.withdraw`. It announces `board.v1` too, and then
+calls the controller, with
 `board.context` and `board.note` only if that announces `board.sync.v1`. It takes frames of up to 16 MiB. Every other op is answered
 `unsupported_op` with outcome `not_applied`. The relay looks ops up in a fixed
 table and never runs anything a peer sends.

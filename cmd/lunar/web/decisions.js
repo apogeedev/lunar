@@ -2,7 +2,7 @@
 // claimed here: it is the runtime's resolved event, which the transcript recaps.
 import { loadInteraction, respondRequest } from "./adapter.js";
 import {
-  answered, decisions, deliveryState, emptyEntry, failureText, otherActive, pendingHeading, questionSpec, reply,
+  answered, closedState, decisions, deliveryState, emptyEntry, failureText, otherActive, pendingHeading, questionSpec, reply,
 } from "./decision-model.js";
 import { button, el } from "./dom.js";
 import { beforeQuit, scoped } from "./platform.js";
@@ -114,7 +114,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
 
   const apply = (view) => {
     generation++;
-    // One answered and off its screen shows only how that went.
+    // One that can’t be answered now shows only why, or how its answer went.
     state = view.run.state === "ended" ? null
       : view.request ?? (view.awaiting && { ...view.awaiting, closed: true });
     place(paint);
@@ -295,10 +295,10 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
           ? questionForm(payload, key) : choiceForm(payload, text));
         if (another && focused) heading.focus({ preventScroll: true });
       }
-      const delivery = deliveryState(state.answer);
+      const delivery = (state.closed ? closedState : deliveryState)(state.answer);
       const busy = sending.has(shown.key);
       shown.since = state.answer === "sending" ? shown.since ?? Date.now() : null;
-      shown.lock(busy || delivery.locked || Boolean(state.closed));
+      shown.lock(busy || delivery.locked);
       const slow = shown.since && Date.now() - shown.since > SLOW_MS;
       const text = busy ? "Sending your answer…"
         : slow ? "Still unconfirmed. Lunar will not send it again; check the runtime."

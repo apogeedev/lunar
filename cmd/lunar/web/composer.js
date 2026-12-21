@@ -605,6 +605,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
       if (error.code === "queued") return error.code;
       say(error.code === "stale" ? "Nothing was interrupted: the turn or its request changed."
         : error.code === "not_sent" ? "The interrupt wasn’t sent. Try again."
+        : error.code === "remote_unreachable" ? "The machine can’t be reached. Nothing was interrupted."
           : "Couldn’t confirm the interrupt.");
     }
   }

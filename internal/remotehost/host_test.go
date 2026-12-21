@@ -30,6 +30,7 @@ type scripted struct {
 	calls  []string
 	conn   *remote.Conn // the relay's end
 	old    bool         // it gives agents no board
+	silent bool         // it takes no decisions
 }
 
 func (r *scripted) capabilities() []string {
@@ -38,7 +39,10 @@ func (r *scripted) capabilities() []string {
 	if r.old {
 		return nil
 	}
-	return []string{remote.CapabilityBoard, remote.CapabilityInput}
+	if r.silent {
+		return []string{remote.CapabilityBoard, remote.CapabilityInput}
+	}
+	return []string{remote.CapabilityBoard, remote.CapabilityInput, remote.CapabilityInteraction}
 }
 
 func (r *scripted) connect(ctx context.Context, t deploy.Target, _ deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {

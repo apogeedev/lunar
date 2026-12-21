@@ -549,18 +549,20 @@ const renamed = `WITH RECURSIVE
 // ClaimAnswer reserves the one delivery of an answer to a request, under any of
 // its ids. A request whose earlier answers certainly failed can be claimed again.
 func (m *Manager) ClaimAnswer(ctx context.Context, runID, requestID string) (bool, error) {
-	return m.store.change(ctx, renamed+`INSERT INTO answers (run_id, request_id, state)
-		SELECT ?1, ?2, ?3 WHERE NOT EXISTS(SELECT 1 FROM answers
-			WHERE run_id = ?1 AND request_id IN (SELECT id FROM chain) AND state <> ?4)
-		ON CONFLICT DO UPDATE SET state = excluded.state, error = ''`,
-		runID, requestID, Sending, Failed)
+	return m.store.change(ctx, claimAnswer, runID, requestID, Sending, Failed)
 }
+
+const claimAnswer = renamed + `INSERT INTO answers (run_id, request_id, state)
+	SELECT ?1, ?2, ?3 WHERE NOT EXISTS(SELECT 1 FROM answers
+		WHERE run_id = ?1 AND request_id IN (SELECT id FROM chain) AND state <> ?4)
+	ON CONFLICT DO UPDATE SET state = excluded.state, error = ''`
+
+const noteAnswer = `INSERT INTO sent_answers (run_id, request_id, answer, sent_at) VALUES (?, ?, ?, ?)
+	ON CONFLICT DO UPDATE SET answer = excluded.answer, sent_at = excluded.sent_at`
 
 // NoteAnswer keeps what a claimed answer is about to send, and when.
 func (m *Manager) NoteAnswer(ctx context.Context, runID, requestID string, answer []byte) error {
-	_, err := m.store.change(ctx, `INSERT INTO sent_answers (run_id, request_id, answer, sent_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT DO UPDATE SET answer = excluded.answer, sent_at = excluded.sent_at`,
-		runID, requestID, string(answer), time.Now().UnixMilli())
+	_, err := m.store.change(ctx, noteAnswer, runID, requestID, string(answer), time.Now().UnixMilli())
 	return err
 }
 

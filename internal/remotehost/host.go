@@ -37,6 +37,8 @@ const (
 	defaultPoll    = time.Second
 	defaultConfirm = 15 * time.Second
 	defaultCall    = 30 * time.Second
+	// defaultAct is less than the page waits for an answer.
+	defaultAct = 12 * time.Second
 	// asleep is a gap between ticks after which the computer must have slept.
 	asleep = 30 * time.Second
 	// inDoubtAfter is how long a follow-up may be on its way before its delivery
@@ -98,6 +100,9 @@ type Config struct {
 	// InDoubtAfter is how long a follow-up waits for the relay's word before its
 	// delivery is shown as unknown; 30 s by default. The relay is still asked.
 	InDoubtAfter time.Duration
+	// ActWithin bounds Act, connecting included; 12 s by default. The outcome of
+	// what takes longer is found out later.
+	ActWithin time.Duration
 }
 
 // Host implements launch.RemoteHost. It is safe for concurrent use.
@@ -137,6 +142,9 @@ func New(cfg Config) *Host {
 	}
 	if cfg.InDoubtAfter <= 0 {
 		cfg.InDoubtAfter = inDoubtAfter
+	}
+	if cfg.ActWithin <= 0 {
+		cfg.ActWithin = defaultAct
 	}
 	return &Host{cfg: cfg, demand: map[string]connmgr.Demand{}, sessions: map[string]*session{}}
 }

@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
@@ -845,6 +846,12 @@ func (c *Controller) Blocked(run runs.Run) (reason string, slow bool) {
 	if run.State != runs.Starting {
 		return "", false
 	}
+	if run.Remote != nil {
+		if p := run.Remote.Prompts; p.Blocked != "" && !run.Disconnected {
+			return "On " + run.Remote.Label + ": " + p.Blocked, p.Slow
+		}
+		return "", false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.blocked[run.ID] != "" {
@@ -1055,6 +1062,10 @@ func press(ctx context.Context, term Terminal, keys []string) error {
 // permission mode. The frame is read again before anything is pressed, and
 // confirmation is pressed only on a frame that highlights trusting this folder.
 func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
+	if run, err := c.remoteRun(ctx, runID); err != nil || run != nil {
+		_, err := c.trustRemote(ctx, run, requestID, remote.DecisionTrust, err)
+		return err
+	}
 	defer c.lock(runID)()
 	ctx = context.WithoutCancel(ctx)
 	run, err := c.runs.Run(ctx, runID)
@@ -1130,6 +1141,9 @@ func (c *Controller) Trust(ctx context.Context, runID, requestID string) error {
 // requestID. It presses nothing, and ends the run only while the pane still
 // shows that dialog: a replaced or unreadable one is stale.
 func (c *Controller) CancelLaunch(ctx context.Context, runID, requestID string) (runs.Run, error) {
+	if run, err := c.remoteRun(ctx, runID); err != nil || run != nil {
+		return c.trustRemote(ctx, run, requestID, remote.DecisionCancel, err)
+	}
 	defer c.lock(runID)()
 	ctx = context.WithoutCancel(ctx)
 	run, err := c.runs.Run(ctx, runID)
@@ -1241,6 +1255,13 @@ func (c *Controller) actionable(ctx context.Context, runID string) (*runs.Event,
 	if err != nil || pending == nil {
 		return nil, err
 	}
+	if run, err := c.remoteRun(ctx, runID); err != nil || run != nil {
+		// The relay says what its screen can take. A run out of sight takes nothing.
+		if err != nil || run.Disconnected || run.Remote.Prompts.Request != requestIDs(pending.Payload).ID {
+			return nil, err
+		}
+		return pending, nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if id, seen := c.offScreen[runID]; !seen || id != "" && id == requestIDs(pending.Payload).ID {
@@ -1348,6 +1369,9 @@ func (c *Controller) Cancel(ctx context.Context, runID, inputID, op string) (run
 // a working one may, is read and checked again for the turn recorded before
 // refresh. A selector is interrupted only for its verified request, and once.
 func (c *Controller) Interrupt(ctx context.Context, runID, requestID string) error {
+	if run, err := c.remoteRun(ctx, runID); err != nil || run != nil {
+		return c.interruptRemote(ctx, run, requestID, false, err)
+	}
 	defer c.lock(runID)()
 	return c.stopTurn(ctx, runID, requestID)
 }
@@ -1357,6 +1381,41 @@ func (c *Controller) Interrupt(ctx context.Context, runID, requestID string) err
 // on. No follow-up can be queued between that check and the interrupt.
 func (c *Controller) InterruptUnlessQueued(ctx context.Context, runID, requestID string) error {
 	defer c.lock(runID)()
+	if err := c.noneQueued(ctx, runID); err != nil {
+		return err
+	}
+	if run, err := c.remoteRun(ctx, runID); err != nil || run != nil {
+		return c.interruptRemote(ctx, run, requestID, true, err)
+	}
+	return c.stopTurn(ctx, runID, requestID)
+}
+
+// InterruptTurn is Interrupt for a caller whose view of the run may be late: it is
+// ErrStale unless the run is still in turn, as runs.Manager.Turn has it. With
+// unlessQueued it is InterruptUnlessQueued.
+func (c *Controller) InterruptTurn(ctx context.Context, runID, requestID string, turn int64, unlessQueued bool) error {
+	defer c.lock(runID)()
+	if unlessQueued {
+		if err := c.noneQueued(ctx, runID); err != nil {
+			return err
+		}
+	}
+	ctx = context.WithoutCancel(ctx)
+	if err := c.refresh(ctx, runID); err != nil {
+		return err
+	}
+	now, err := c.runs.Turn(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if now != turn {
+		return ErrStale
+	}
+	return c.stopTurn(ctx, runID, requestID)
+}
+
+// noneQueued is ErrQueued while a follow-up waits in a run whose lock is held.
+func (c *Controller) noneQueued(ctx context.Context, runID string) error {
 	in, err := c.runs.Input(ctx, runID, runs.Queue)
 	if err != nil {
 		return err
@@ -1364,7 +1423,7 @@ func (c *Controller) InterruptUnlessQueued(ctx context.Context, runID, requestID
 	if in != nil && in.State == runs.Queued {
 		return ErrQueued
 	}
-	return c.stopTurn(ctx, runID, requestID)
+	return nil
 }
 
 // stopTurn is Interrupt on a run whose lock is held.
@@ -1435,6 +1494,9 @@ func (c *Controller) interrupt(ctx context.Context, runID, requestID string, tur
 // Respond delivers one decision on the outstanding request requestID. A second
 // answer is refused unless the first certainly was not delivered.
 func (c *Controller) Respond(ctx context.Context, runID, requestID string, a Answer) error {
+	if run, err := c.remoteRun(ctx, runID); err != nil || run != nil {
+		return c.respondRemote(ctx, run, requestID, a, err)
+	}
 	defer c.lock(runID)()
 	ctx = context.WithoutCancel(ctx)
 	if err := c.refresh(ctx, runID); err != nil {
@@ -1496,7 +1558,8 @@ type View struct {
 	// Opening is set for a continuation, which has no kickoff.
 	Opening *runs.Opening `json:"opening,omitempty"`
 	// Awaiting is an outstanding request that was answered and can no longer be
-	// decided on, so that how its delivery went stays in view.
+	// decided on, so that how its delivery went stays in view, or one of a remote
+	// run that is out of sight, which can be decided on once it is back.
 	Awaiting *RequestState `json:"awaiting,omitempty"`
 	// Blocked says why a starting run cannot go on by itself, if it is known.
 	Blocked string `json:"blocked,omitempty"`
@@ -1536,7 +1599,7 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 		}
 		v.Activity = activity.State
 	}
-	v.Trust = c.PendingTrust(runID)
+	v.Trust = c.TrustOf(v.Run)
 	v.Blocked, v.Slow = c.Blocked(v.Run)
 	if v.Kickoff, err = c.runs.Input(ctx, runID, runs.Kickoff); err != nil {
 		return v, err
@@ -1559,7 +1622,7 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 		return v, err
 	}
 	state, err := c.requestState(ctx, runID, pending)
-	if err == nil && state.Answer != "" && state.Answer != runs.Failed {
+	if err == nil && (state.Answer != "" && state.Answer != runs.Failed || v.Run.Remote != nil && v.Run.Disconnected) {
 		v.Awaiting = state
 	}
 	return v, err

@@ -153,6 +153,29 @@ func (j *Journal) Operation(ctx context.Context, operation string) (remote.Reply
 	return outcome(state, answer)
 }
 
+// Withdraw is Operation, except that an operation that never arrived is recorded
+// as remote.CodeWithdrawn, so that a call of that ID that is still on its way is
+// not performed.
+func (j *Journal) Withdraw(ctx context.Context, operation string) (remote.Reply, error) {
+	if remote.ValidID(operation) != nil {
+		return remote.Reply{}, fmt.Errorf("%w: operation ID", ErrInvalid)
+	}
+	raw, err := json.Marshal(remote.Errorf(remote.CodeWithdrawn, remote.Failed, "the operation was withdrawn before it arrived"))
+	if err != nil {
+		return remote.Reply{}, err
+	}
+	// No request is identified by the empty text, so Begin refuses them all.
+	err = j.write(ctx, "withdraw operation", func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO operations (id, request, state, answer) VALUES (?, '', ?, ?)
+			ON CONFLICT DO NOTHING`, operation, failed, string(raw))
+		return err
+	})
+	if err != nil {
+		return remote.Reply{}, err
+	}
+	return j.Operation(ctx, operation)
+}
+
 // Answer returns what the caller of call is to be told of its operation, as Begin
 // does, without beginning it: ErrNotFound if it never arrived, and ErrReused if
 // its ID was used for another request.

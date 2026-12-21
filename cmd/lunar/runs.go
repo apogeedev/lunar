@@ -139,7 +139,7 @@ func liveRuns(ctx context.Context, agents *runs.Manager, control *launch.Control
 		// A launch waiting at folder trust, or at a screen Lunar has no
 		// control for, needs the user.
 		blocked, _ := control.Blocked(run)
-		if control.PendingTrust(run.ID) != nil || blocked != "" && activity.State == runs.ActivityStarting {
+		if control.TrustOf(run) != nil || blocked != "" && activity.State == runs.ActivityStarting {
 			activity.State = runs.ActivityAttention
 		}
 		out[i] = liveRun{run, activity}

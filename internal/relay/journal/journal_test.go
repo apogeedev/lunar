@@ -647,3 +647,44 @@ func TestOperationsAreBegunOnce(t *testing.T) {
 		t.Fatalf("after failure: %v %v", begun, err)
 	}
 }
+
+// TestWithdraw settles an operation that never arrived for good, and changes
+// nothing about one that did.
+func TestWithdraw(t *testing.T) {
+	j, path := fresh(t, Options{})
+	call := remote.Call{Op: remote.OpInterrupt, Operation: "op1", Run: &ref, Args: json.RawMessage(`{"turn":"e1"}`)}
+	bare := remote.Call{Op: remote.OpInterrupt, Operation: "op1"}
+	withdrawn := func(err error) {
+		t.Helper()
+		var e *remote.Error
+		if !errors.As(err, &e) || e.Code != remote.CodeWithdrawn || e.Outcome != remote.Failed {
+			t.Fatalf("got %v, want a withdrawn operation", err)
+		}
+	}
+	_, err := j.Withdraw(ctx, "op1")
+	withdrawn(err)
+	must(t, j.Close())
+	j = open(t, path, Options{})
+	for _, late := range []remote.Call{call, bare} {
+		if _, begun, err := j.Begin(ctx, late); begun || !errors.Is(err, ErrReused) {
+			t.Fatalf("a withdrawn operation was begun: %v, %v", begun, err)
+		}
+	}
+	_, err = j.Withdraw(ctx, "op1")
+	withdrawn(err)
+	if left, err := j.Pending(ctx); err != nil || len(left) != 0 {
+		t.Fatalf("pending %+v, %v", left, err)
+	}
+
+	call.Operation = "op2"
+	if _, begun, err := j.Begin(ctx, call); err != nil || !begun {
+		t.Fatalf("begin: %v, %v", begun, err)
+	}
+	if r, err := j.Withdraw(ctx, "op2"); err != nil || !r.Pending {
+		t.Fatalf("under way: %+v, %v", r, err)
+	}
+	must(t, j.Finish(ctx, "op2", remote.Reply{Result: json.RawMessage(`{"a":1}`)}, nil))
+	if r, err := j.Withdraw(ctx, "op2"); err != nil || string(r.Result) != `{"a":1}` {
+		t.Fatalf("done: %+v, %v", r, err)
+	}
+}

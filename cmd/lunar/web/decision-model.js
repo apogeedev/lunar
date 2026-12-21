@@ -102,6 +102,9 @@ const FAILURES = {
   invalid: "The runtime can’t take that answer. Nothing was sent, and your entries are kept.",
   unconfirmed: "Couldn’t confirm this answer. One may already have been sent, so check the conversation.",
   run_not_found: "That session no longer exists. Nothing was sent.",
+  remote_unreachable: "The machine can’t be reached. Nothing was sent, and your entries are kept.",
+  remote_machine_changed: "The SSH destination leads to another machine now. Nothing was sent, and your entries are kept.",
+  remote_relay_unsupported: "The relay on the machine is too old to take an answer. Nothing was sent, and your entries are kept.",
 };
 
 export const failureText = (code) => FAILURES[code]
@@ -116,6 +119,13 @@ export function deliveryState(answer) {
     case "failed": return { locked: false, text: "Nothing was sent. You can try again." };
     default: return { locked: false, text: "" };
   }
+}
+
+// The same for a request that can't be answered now: one answered before shows how
+// that went, and any other is of a machine that is out of reach.
+export function closedState(answer) {
+  const { locked, text } = deliveryState(answer);
+  return { locked: true, text: locked ? text : "The machine can’t be reached now. Your entries are kept, and you can answer once it is back." };
 }
 
 const OUTCOMES = { once: "allowed once", always: "always allowed", reject: "rejected" };

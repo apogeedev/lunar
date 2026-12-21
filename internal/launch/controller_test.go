@@ -90,7 +90,7 @@ func (f *fixture) restart() {
 	if f.m, err = runs.Open(ctx, f.root, runs.Options{SocketDir: f.sockets}); err != nil {
 		f.t.Fatal(err)
 	}
-	f.c = New(f.m, f.store, Options{Workspace: f.root, Adapters: map[string]Adapter{"fake": f.adapter}, AckTimeout: f.ack})
+	f.c = New(f.m, f.store, Options{Remote: noRemote{t: f.t}, Workspace: f.root, Adapters: map[string]Adapter{"fake": f.adapter}, AckTimeout: f.ack})
 }
 
 func (f *fixture) write(name, content string) {

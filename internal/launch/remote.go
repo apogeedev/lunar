@@ -56,6 +56,13 @@ type RemoteHost interface {
 	// here once its last events are, so it may be returned live. Repeating it is
 	// safe.
 	End(ctx context.Context, run runs.Run) (runs.Run, error)
+	// Act sends one decision of the user to a live run's machine, once, and
+	// returns the run. What the machine refused, or what was certainly not sent, is
+	// the error that a local run would give, or ErrRemoteUnavailable; one whose
+	// outcome is not known is ErrUnconfirmed, and is found out later without being
+	// sent again. A second answer to a request is refused as for a local run. After
+	// remote.DecisionCancel it waits a short time for the end.
+	Act(ctx context.Context, run runs.Run, d runs.Decision) (runs.Run, error)
 }
 
 // RemoteRequest asks for a run on a card in a remote directory.
@@ -168,4 +175,106 @@ func (c *Controller) sameRemoteLaunch(ctx context.Context, run runs.Run, req Rem
 		return fmt.Errorf("request key reused with other selections: %w", runs.ErrConflict)
 	}
 	return nil
+}
+
+// remoteRun returns the run if it is remote, and nil if it is local.
+func (c *Controller) remoteRun(ctx context.Context, runID string) (*runs.Run, error) {
+	if c.opts.Remote == nil {
+		return nil, nil
+	}
+	run, err := c.runs.Run(ctx, runID)
+	if err != nil || run.Remote == nil {
+		return nil, err
+	}
+	return &run, nil
+}
+
+// TrustOf returns the trust dialog a run is waiting at, or nil: PendingTrust for a
+// local run, and for a remote one what its relay reports while it is in sight.
+func (c *Controller) TrustOf(run runs.Run) *TrustRequest {
+	if run.Remote == nil {
+		return c.PendingTrust(run.ID)
+	}
+	p := run.Remote.Prompts.Trust
+	if !run.Live() || run.Disconnected || p.ID == "" {
+		return nil
+	}
+	return &TrustRequest{ID: p.ID, Runtime: run.Runtime, Dir: p.Dir}
+}
+
+// act sends a decision on a remote run. The relay judges it against its pane: what
+// was checked here only spares it what is stale already.
+func (c *Controller) act(ctx context.Context, run runs.Run, op, request string, args any) (runs.Run, error) {
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return run, err
+	}
+	return c.opts.Remote.Act(context.WithoutCancel(ctx), run, runs.Decision{Op: op, Request: request, Args: raw})
+}
+
+// decidable checks that a remote run is in sight and can take a decision.
+func decidable(run *runs.Run) error {
+	switch {
+	case !run.Live() || run.State == runs.Reserved:
+		return ErrStale
+	case run.Disconnected:
+		return ErrRemoteUnavailable
+	}
+	return nil
+}
+
+func (c *Controller) trustRemote(ctx context.Context, run *runs.Run, requestID, decision string, err error) (runs.Run, error) {
+	if err != nil {
+		return runs.Run{}, err
+	}
+	if err := decidable(run); err != nil {
+		return *run, err
+	}
+	shown := c.TrustOf(*run)
+	if shown == nil || shown.ID != requestID || decision == remote.DecisionCancel && run.State == runs.Ready {
+		return *run, ErrStale
+	}
+	return c.act(ctx, *run, remote.OpTrust, requestID, remote.TrustArgs{Request: requestID, Decision: decision})
+}
+
+func (c *Controller) respondRemote(ctx context.Context, run *runs.Run, requestID string, a Answer, err error) error {
+	if err != nil {
+		return err
+	}
+	if err := decidable(run); err != nil {
+		return err
+	}
+	if requestID == "" {
+		return ErrStale
+	}
+	if _, err := c.current(ctx, run.ID, requestID); err != nil {
+		return err
+	}
+	answer, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	_, err = c.act(ctx, *run, remote.OpRespond, requestID, remote.RespondArgs{Request: requestID, Answer: answer})
+	return err
+}
+
+// interruptRemote interrupts the turn that is stored here, which is the one the
+// user can have seen.
+func (c *Controller) interruptRemote(ctx context.Context, run *runs.Run, requestID string, unlessQueued bool, err error) error {
+	if err != nil {
+		return err
+	}
+	if err := decidable(run); err != nil {
+		return err
+	}
+	if _, err := c.current(ctx, run.ID, requestID); err != nil {
+		return err
+	}
+	turn, err := c.runs.RemoteTurn(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	_, err = c.act(ctx, *run, remote.OpInterrupt, requestID,
+		remote.InterruptArgs{Request: requestID, Turn: turn, UnlessQueued: unlessQueued})
+	return err
 }
