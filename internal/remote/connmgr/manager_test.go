@@ -1905,3 +1905,44 @@ func TestStopProfileWaitsForAConnectionNotYetPublished(t *testing.T) {
 	}
 	<-acquired
 }
+
+func TestWakeDuringACancelledAttemptStartsAReplacementAtOnce(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	started := make(chan struct{}, 2)
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.results[k] = func(ctx context.Context) (Link, error) {
+		started <- struct{}{}
+		if l.count(k) == 1 {
+			<-ctx.Done()
+			<-gate // keeps unwinding after it saw the cancel
+			return nil, ctx.Err()
+		}
+		return l.ok(k)
+	}
+	l.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { _, err := l.m.Acquire(ctx, k); first <- err }()
+	<-started
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("%v", err)
+	}
+	l.set(k, live)
+	l.m.Wake()
+	close(gate)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no replacement dial without advancing the clock")
+	}
+	settle()
+	if n := l.count(k); n != 2 {
+		t.Fatalf("dials = %d, want 2", n)
+	}
+	if s, _ := l.m.Snapshot(k); s.State != Reachable {
+		t.Fatalf("state %v", s.State)
+	}
+}

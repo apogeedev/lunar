@@ -80,6 +80,7 @@ type attempt struct {
 	waiters int
 	probe   bool // a fresh check of a machine that already has a link
 	keep    bool // wanted by the inventory, so no waiter leaving cancels it
+	wake    bool // a wake asked for an immediate check while this attempt was stopped
 	stopped bool // cancelled for good: new callers wait for it to end instead of joining
 	link    Link
 	err     error
@@ -393,6 +394,10 @@ func (m *Manager) Wake() {
 		case m.entries[k] != e || m.closed || !wants:
 		case e.attempt != nil:
 			e.attempt.keep = true
+			if e.attempt.stopped {
+				// It cannot be revived: ask for a replacement once it has unwound.
+				e.attempt.wake = true
+			}
 		case e.link != nil:
 			// The link may be stale after sleep without having reported it: check it.
 			m.start(e, true, true)
@@ -481,7 +486,12 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 			// recorded meanwhile, and its retry, stand.
 			e.state = e.prevState
 		}
-		m.restoreRetry(e, wants) // starting this attempt dropped the retry the live work relies on
+		if a.wake && wants && e.link == nil && (e.state == NeverChecked || e.retryable) {
+			// A wake arrived while this attempt unwound: check again at once.
+			m.begin(e, true)
+		} else {
+			m.restoreRetry(e, wants) // starting this attempt dropped the retry the live work relies on
+		}
 		m.changed(e)
 		a.err = context.Canceled
 	case err != nil:
