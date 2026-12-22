@@ -71,10 +71,10 @@ under its installed kernel and security policy.
 
 ## Pinned Linux x86-64 candidates
 
-| Runtime | Lunar floor | Candidate | Publisher artifact |
+| Runtime | Lunar floor | Installed journey pin | Publisher artifact |
 | --- | --- | --- | --- |
-| Codex | 0.174.0 | 0.179.0 | `codex-x86_64-unknown-linux-musl.tar.gz` from [OpenAI](https://github.com/openai/codex/releases/tag/rust-v0.179.0) |
-| Claude Code | 2.1.337 | 2.1.354 | `linux-x64/claude` from the [Anthropic native release channel](https://code.claude.com/docs/en/setup#binary-integrity-and-code-signing) |
+| Codex | 0.174.0 | 0.174.0 | `codex-x86_64-unknown-linux-musl.tar.gz` from [OpenAI](https://github.com/openai/codex/releases/tag/rust-v0.174.0) |
+| Claude Code | 2.1.337 | 2.1.337 | [`2.1.337/linux-x64/claude`](https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude) |
 | OpenCode | 1.19.6 | 1.19.6 | `opencode-linux-x64-baseline.tar.gz` from [OpenCode v1](https://github.com/anomalyco/opencode/releases/tag/v1.19.6) |
 
 Pin OpenCode to the v1 line used by the shipped adapter and the smoke
@@ -85,20 +85,23 @@ with networking disabled in disposable Ubuntu x86-64.
 
 With operator authorization, retrieve each artifact before entering the
 sandbox. Compare the OpenCode and Codex archives to the SHA-256 digests in
-the respective GitHub release asset metadata. Verify Claude's signed
-`manifest.json` against Anthropic's published signing key and fingerprint,
-then compare the native binary to the manifest's `linux-x64` digest. Stage
-only the selected executables in a new versioned directory owned by the test
-user. Expose it on the isolated PATH, with existing trusted system tools such
+the respective GitHub release asset metadata. Follow the [Anthropic native
+release verification instructions](https://code.claude.com/docs/en/setup#binary-integrity-and-code-signing)
+with `VERSION=2.1.337`. Verify the signed manifest against Anthropic's
+published signing key and fingerprint, then compare the native binary to
+the manifest's `linux-x64` digest. Stage only the selected executables in a new
+versioned directory owned by the test user. Expose it on the isolated PATH,
+with existing trusted system tools such
 as tmux and Git. Check exact `--version` output inside the sandbox before any
 turn. Keep package-manager state, current CLI installations and shell startup
 files outside this procedure.
 
 Start with an empty HOME, TMPDIR, CODEX_HOME, CLAUDE_CONFIG_DIR and all four
 XDG directories (config, data, cache and state). Mount the temporary profile
-inside the namespace at a path such as `/home/qa`. Codex 0.179.0 refused to
-create its helper aliases when CODEX_HOME resolved under `/tmp`. Construct the runtime
-configuration from [the deterministic smoke setup](../smoke/runtimes.mjs).
+inside the namespace at a path such as `/home/qa`. Keeping CODEX_HOME under
+that home avoids a helper alias failure observed with Codex 0.179.0 under
+`/tmp`. Construct the runtime configuration from
+[the deterministic smoke setup](../smoke/runtime-stand-in.mjs).
 Codex selects the mock Responses provider at `/codex/v1`. Claude uses
 `ANTHROPIC_BASE_URL` on loopback with the synthetic smoke key, turns off
 nonessential traffic and telemetry, sets `DISABLE_UPDATES=1`, and approves only the synthetic

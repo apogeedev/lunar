@@ -12,6 +12,9 @@ profile starts without a local runtime. How remote runs work is in
 | `agent-forwarding.mjs` | OpenSSH agent forwarding through a relay reconnect on a dedicated variant of the disposable lab. |
 | [Linux sandbox prerequisites](runtime-sandbox.md) | Loopback-only process probe and isolated CLI build plan. |
 | `host-readiness.mjs` | Explicit account-free preflight on an authorized Linux host with real tmux and the shipped relay. |
+| `installed-journey.mjs` | Stages and exercises the pinned, installed Linux runtimes on both clients. |
+| `installed-sandbox.py` | Qualifies and manages each journey namespace and its private command socket. |
+| `installed-model.mjs` | Serves the shared deterministic smoke model inside each journey namespace. |
 | `harness.mjs` | What `journey.mjs` is made of, for further checks. |
 | `bundle` | Builds the fixture relays for both Linux targets. |
 
@@ -216,13 +219,12 @@ Python 3 and working unprivileged user and network namespaces. Supply the
 explicit, authorized destination in `LUNAR_QA_SSH_TARGET`. Set
 `LUNAR_QA_LINUX_BIN_DIR` to a local directory containing the verified native
 Linux executables for the destination architecture, named `claude`, `codex`,
-`opencode` and `node`. Use Codex 0.174.0, Claude Code 2.1.337, OpenCode 1.19.6 and a trusted Node 22 or
-newer Linux binary. Verify the artifacts through the
-[publisher channels](runtime-sandbox.md#pinned-linux-x86-64-candidates) for these
-versions. The runner uploads copies after
-the standalone host probe passes and removes the copies at teardown. For a
-disposable replay, `LUNAR_QA_SSH_CONFIG` can point to its generated SSH
-configuration and verified host key.
+`opencode` and `node`. Use the [pinned versions and publisher verification
+instructions](runtime-sandbox.md#pinned-linux-x86-64-candidates) plus a trusted
+Node 22 or newer Linux binary. The runner uploads copies after the standalone
+host probe passes and removes the copies at teardown. For a disposable replay,
+`LUNAR_QA_SSH_CONFIG` can point to its generated SSH configuration and
+verified host key.
 
 ```sh
 node qa/remote/host-readiness.mjs --installed

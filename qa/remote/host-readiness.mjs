@@ -40,9 +40,9 @@ function openLease(command) {
   return child;
 }
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { interrupted = true; });
-function step(name) {
-  phase = name;
+function step(name = phase) {
   if (interrupted) throw stop;
+  phase = name;
 }
 const unitPrefix = () => "lunar-qa-" + root.slice(-8) + "-";
 
@@ -257,7 +257,8 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
         ["browser", browserLabel, browserTarget, client.call.bind(client)],
         ["mac", macLabel, macTarget, call],
       ];
-      const outcomes = await Promise.all(profiles.map(async ([profile, label, result, invoke]) => {
+      // Wait for both clients to stop before releasing their shared resources.
+      const outcomes = await Promise.allSettled(profiles.map(async ([profile, label, result, invoke]) => {
         const ready = result.runtimes.every(({ id, state, version }) => state === "ready" && version === pins[id]);
         if (!ready) {
           console.error(label + ": installed turns withheld because isolated readiness or a version pin failed.");
@@ -265,7 +266,11 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
         }
         return exerciseInstalled({ profile, label, call: invoke, target: result.target, dispatch, step });
       }));
-      if (outcomes.includes(false)) process.exitCode = 1;
+      step();
+      for (const outcome of outcomes) {
+        if (outcome.status === "rejected") throw outcome.reason;
+        if (!outcome.value) process.exitCode = 1;
+      }
     }
   }
 

@@ -67,6 +67,7 @@ exec ${python} ${root}/qa/installed-sandbox.py dispatch "${root}/$profile/socket
 
 export async function exerciseInstalled({ profile, label, call, target, dispatch, step }) {
   const ok = async (...args) => {
+    step();
     const response = await call(...args);
     if (response.status >= 300) {
       const code = response.body?.error;
@@ -78,7 +79,10 @@ export async function exerciseInstalled({ profile, label, call, target, dispatch
     return response.body;
   };
   const machine = "/api/ssh/machines/" + target.machine;
-  const remote = (command) => dispatch(profile, command);
+  const remote = (command) => {
+    step();
+    return dispatch(profile, command);
+  };
   const health = async () => assert.equal(await remote("health"), "healthy");
   const state = async () => JSON.parse(await remote("state"));
   let passed = true;
@@ -190,6 +194,7 @@ export async function exerciseInstalled({ profile, label, call, target, dispatch
       assert.deepEqual((await events()).slice(0, recovered.length), recovered);
       console.log(`${label} ${runtime} ${pins[runtime]}: launch, question, transcript, follow-up, stream recovery, once-only queue, one pane and End passed.`);
     } catch (error) {
+      step();
       passed = false;
       const status = error.qaStatus ? ` (${error.qaStatus})` : "";
       console.error(`${label} ${runtime}: installed journey failed during ${current}${status}.`);
@@ -202,6 +207,7 @@ export async function exerciseInstalled({ profile, label, call, target, dispatch
         }
         await until("failed run pane removed", async () => !(await remote("panes")).trim(), 20);
       } catch {
+        step();
         console.error(label + ": stopping after the failed run's cleanup could not be verified.");
         return false;
       }
