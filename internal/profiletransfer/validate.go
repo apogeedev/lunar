@@ -278,16 +278,14 @@ func checkCards(ctx context.Context, path string) error {
 	if prefix != cardPrefix {
 		return fmt.Errorf("card store belongs to workspace %q: %w", prefix, ErrNotLunar)
 	}
-	// Lunar keeps neither runes nor memories; a workspace with them is another tool's.
-	for _, table := range []string{"runes", "memories"} {
-		var n int
-		err := raw.QueryRowContext(ctx, `SELECT count(*) FROM `+table).Scan(&n)
-		if err != nil && !strings.Contains(err.Error(), "no such table") {
-			return classify(ctx, "card store", err)
-		}
-		if n > 0 {
-			return fmt.Errorf("card store holds %s of a project workspace: %w", table, ErrNotLunar)
-		}
+	// Lunar agents can save memories. Runes carry project workspace instructions.
+	var n int
+	err = raw.QueryRowContext(ctx, `SELECT count(*) FROM runes`).Scan(&n)
+	if err != nil && !strings.Contains(err.Error(), "no such table") {
+		return classify(ctx, "card store", err)
+	}
+	if n > 0 {
+		return fmt.Errorf("card store holds runes of a project workspace: %w", ErrNotLunar)
 	}
 	return nil
 }

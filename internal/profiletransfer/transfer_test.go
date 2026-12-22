@@ -8,10 +8,65 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apogeedev/bdd"
+
 	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/desktopstate"
+	"github.com/apogeedev/lunar/internal/profile"
 	"github.com/apogeedev/lunar/internal/runs"
 )
+
+func TestTransferMemories(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		managed bool
+	}{
+		{name: "import"},
+		{name: "export", managed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			source := fixture{desktop: tc.managed}.build(t)
+			cardPath := filepath.Join(".bdd", "bdd.sqlite")
+			db, err := bdd.Open(ctx, bdd.OpenOptions{Path: filepath.Join(source, cardPath)})
+			must(t, err)
+			want, err := db.CreateMemory(ctx, bdd.Remember{
+				Key: "board/setup", Body: "Build the sample project.\nUse the test fixtures.", Actor: "test",
+			})
+			must(t, err)
+			must(t, db.Close())
+
+			var managed Managed
+			if tc.managed {
+				lock, err := profile.AcquireDesktop(source)
+				must(t, err)
+				defer lock.Close()
+				managed = Managed{Root: source, Lock: lock}
+			}
+			verify := unchanged(t, source)
+			dest := filepath.Join(filepath.Dir(source), "copy")
+			var staged *Staged
+			if tc.managed {
+				staged, err = StageManaged(ctx, managed, dest)
+			} else {
+				staged, err = StageExternal(ctx, source, dest)
+			}
+			must(t, err)
+			defer staged.Discard()
+			must(t, staged.Publish())
+			verify()
+
+			copied, err := bdd.Open(ctx, bdd.OpenOptions{Path: filepath.Join(dest, cardPath), ReadOnly: true})
+			must(t, err)
+			defer copied.Close()
+			got, err := copied.Memories(ctx, bdd.MemoryQuery{})
+			must(t, err)
+			if !slices.Equal(got, []bdd.Memory{*want}) {
+				t.Errorf("copied memories = %+v, want %+v", got, *want)
+			}
+		})
+	}
+}
 
 // sameContent compares the databases of two roots, but for what a transfer is
 // meant to change.
