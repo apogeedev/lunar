@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -111,6 +112,7 @@ func parseScreen(frame string) screen {
 }
 
 const confirmFooter = "enter to confirm · esc to cancel" // in any case
+const compactTrustTitle = " Trust this folder?"
 
 // parseTrust reads the folder trust dialog and the bypass permissions warning,
 // which must be the bottom of the screen.
@@ -130,19 +132,54 @@ func parseTrust(all []string) (screen, bool) {
 	if strings.Contains(text, "Bypass Permissions mode") {
 		return screen{kind: bypassScreen, text: text}, true
 	}
-	if !strings.Contains(text, "Accessing workspace:") || !strings.Contains(text, "Yes, I trust this folder") {
+	// The compact dialog is a startup screen. Require its top rule to be
+	// the first visible line so a dialog quoted in a transcript cannot match.
+	if block[0] == compactTrustTitle {
+		if start < 0 || strings.TrimSpace(strings.Join(all[:start], "\n")) != "" {
+			return screen{}, false
+		}
+		dir, ok := compactTrustDir(text)
+		if !ok {
+			return screen{}, false
+		}
+		return trustRows(block, dir)
+	}
+	at := slices.IndexFunc(block, func(l string) bool { return strings.TrimSpace(l) == "Accessing workspace:" })
+	if at < 0 {
 		return screen{}, false
 	}
-	s := screen{kind: trustScreen, text: text}
-	body := slices.Clone(block)
-	at := slices.IndexFunc(block, func(l string) bool { return strings.TrimSpace(l) == "Accessing workspace:" })
+	var dir string
 	for _, line := range block[at+1:] {
 		if line = strings.TrimSpace(line); line != "" {
-			s.dir += line
-		} else if s.dir != "" {
+			dir += line
+		} else if dir != "" {
 			break
 		}
 	}
+	return trustRows(block, dir)
+}
+
+func compactTrustDir(text string) (string, bool) {
+	parts := strings.Split(text, "\n\n")
+	if len(parts) != 5 || parts[0] != compactTrustTitle ||
+		strings.Join(strings.Fields(parts[2]), " ") != "Files here can run code without asking. Learn more" {
+		return "", false
+	}
+	switch parts[3] {
+	case " ❯ No, exit\n   Yes, I trust this folder",
+		"   No, exit\n ❯ Yes, I trust this folder":
+	default:
+		return "", false
+	}
+	// Claude's multiline path display can discard spaces at a wrap. The
+	// exact directory is required for consent, so only take a single row.
+	dir, indented := strings.CutPrefix(parts[1], " ")
+	return dir, indented && filepath.IsAbs(dir) && !strings.ContainsAny(dir, "\r\n\t")
+}
+
+func trustRows(block []string, dir string) (screen, bool) {
+	s := screen{kind: trustScreen, text: strings.Join(block, "\n"), dir: dir}
+	body := slices.Clone(block)
 	marked := 0
 	for i, line := range block {
 		trimmed := strings.TrimSpace(line)
