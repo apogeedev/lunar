@@ -150,7 +150,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
           if (["install", "update", "sign_in"].includes(kind)) actions.push(action(kind, row));
           if (!upToDate && row.version && ["ready", "signed_out"].includes(row.state)) actions.push(action("update", row));
         }
-        if (readiness.current && (row.reason === "interpreter_missing" || row.reason === "environment" || row.state === "missing")) {
+        if (row.reason === "interpreter_missing" || row.reason === "environment" || row.state === "missing") {
           const hint = row.state === "missing"
             ? el("p", {}, "Already installed? Make sure ", el("code", {}, row.id),
               " is on the remote PATH, then check again.")

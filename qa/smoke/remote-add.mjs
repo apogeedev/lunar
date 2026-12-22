@@ -37,6 +37,7 @@ try {
   let refreshes = 0;
   let offline = false;
   let cachedChecking = false;
+  let cachedCurrent = true;
   const sshWrites = [];
   let abandons = 0;
   let uninstalled = false;
@@ -192,7 +193,7 @@ try {
         }
         return send(undefined, 204);
       case "/api/ssh/machines/m1/runtimes":
-        return send({ ...readiness(), checking: cachedChecking });
+        return send({ ...readiness(), current: cachedCurrent, checking: cachedChecking });
       case "/api/ssh/machines/m1/runtimes/check":
         checks++;
         if (toolConfirmed) checkAfterFailure = true;
@@ -692,6 +693,7 @@ try {
   assert.equal(await prompt.inputValue(), "Keep this launch draft");
 
   remoteTmux = false;
+  cachedCurrent = false;
   const beforeOpen = sshWrites.length;
   await page.reload();
   await page.locator(".card-open").first().waitFor();
@@ -718,6 +720,12 @@ try {
   cachedChecking = false;
   await toggle.press("Enter");
   await hostRow.locator('.remote-machine-refresh[aria-disabled="false"]').waitFor();
+  await hostRow.getByText("Last known results. Refresh the machine for current readiness.", { exact: true }).waitFor();
+  const tmuxRow = hostRow.locator('.remote-readiness li[data-id="tmux"]');
+  await tmuxRow.getByText("Already installed? Make sure tmux is on the remote PATH, then check again.", { exact: true }).waitFor();
+  await tmuxRow.getByText("ssh lab", { exact: true }).waitFor();
+  assert.equal(await tmuxRow.getByRole("button", { name: "Install tmux" }).count(), 0);
+  cachedCurrent = true;
   assert.equal(await hostRow.getByRole("list", { name: "Directories on this machine" }).getByRole("listitem").count(), 2);
   await hostRow.getByText("amd64", { exact: true }).waitFor();
   await hostRow.getByText("1.2.3", { exact: true }).waitFor();

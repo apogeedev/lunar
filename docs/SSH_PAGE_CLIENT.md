@@ -11,7 +11,8 @@ The state and view models are tested by `make webtest`. The routes are those of 
 | `remote-targets.js`, `createRemoteTargets` | The state of one profile's machines, and the operations on them |
 | `remote-model.js` | Pure functions: views, words for failures, and whether an agent can be launched |
 | `remote-add.js`, `createRemoteAdd` | Shared Add remote target dialog for connection setup and directory registration |
-| `remote-runtimes.js`, `createRemoteRuntimes`, `machineName` | Shared readiness panel and tool and sign-in actions for Add and Settings. `machineName` formats the SSH destination with its canonical address when available |
+| `remote-runtimes.js`, `createRemoteRuntimes` | Shared readiness panel and tool and sign-in actions for Add and Settings |
+| `remote-dialog.js`, `machineName` | Shared dialog elements and SSH destination formatting with the canonical address when available |
 
 ```js
 const targets = createRemoteTargets({ client: liveRemote, profile, onChange: () => render(targets.snapshot()) });
