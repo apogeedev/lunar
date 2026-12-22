@@ -158,8 +158,12 @@ function hook(event, data = {}) {
 function claudeRelayTrust() {
   let cursor = 0;
   const labels = ["No, exit", "Yes, I trust this folder"];
-  const show = () => draw([rule, " Accessing workspace:", "", ` ${process.cwd()}`, "",
-    " Quick safety check: Is this a project you trust?", "",
+  // Fill and wrap the divider as the native screen does in tmux.
+  const divider = "─".repeat(process.stdout.columns + 1);
+  const show = () => draw(["", divider, " Accessing workspace:", "", ` ${process.cwd()}`, "",
+    " Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source",
+    " project, or work from your team). If not, take a moment to review what's in this folder first.", "",
+    " Claude Code'll be able to read, edit, and execute files here.", "", " Security guide", "",
     ...labels.map((label, i) => ` ${i === cursor ? "❯" : " "} ${label}`), "", " Enter to confirm · Esc to cancel"]);
   onKey = (key) => {
     if (key === "Enter") return cursor === 1 ? composer() : process.exit(1);
