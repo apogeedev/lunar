@@ -198,6 +198,8 @@ async function conversation(binary, relays) {
   const question = await codex.request(/Which color/);
   assert.equal((await codex.answer(question.id, { answers: [{ selected: ["Blue"] }, { selected: ["Large"] }] })).status, 200);
   await codex.wait("Codex ready", (v) => v.activity === "idle");
+  const kickoff = (await two.events(codex.id)).filter((e) => e.kind === "message" && e.payload.role === "user");
+  assert.deepEqual(kickoff.map((e) => e.payload.text), ["scen:relayturn"]);
   await codex.queue("interrupt", "scen:relayinterrupt");
   await codex.wait("Codex turn active", (v) => v.activity === "working");
   await codex.interrupt();

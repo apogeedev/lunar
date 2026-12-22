@@ -104,18 +104,21 @@ func (t *Terminal) run(ctx context.Context, stdin string, args ...string) (strin
 }
 
 // readRows is a tmux script that puts every visible row into a pane option, by
-// position. Copy mode is the one way formats can read a given row. separator is a
-// token, which no screen can have anticipated. A control character would not do:
-// tmux 3.4 prints one as an escape, so what was printed would never compare equal.
+// position. Copy mode is the one way formats can read a given row. tmux 3.4
+// escapes dollar signs before letters, underscores, or braces when it prints
+// an option. That includes a dollar sign at the end of a row before our
+// separator. Encode dollars and the escape prefix before storing each row so
+// the snapshot can round-trip without losing any distinction between rows.
 func (t *Terminal) readRows(option, separator string, height int) string {
+	const row = "#{s|~|~~|;s|[$]|~d|:copy_cursor_line}"
 	target := " -t " + t.pane.PaneID
 	var b strings.Builder
 	b.WriteString("copy-mode" + target + "\n")
 	b.WriteString("send-keys" + target + " -X top-line\n")
-	b.WriteString("set-option -p" + target + " -F " + option + " \"#{copy_cursor_line}\"\n")
+	b.WriteString("set-option -p" + target + " -F " + option + " \"" + row + "\"\n")
 	for range height - 1 {
 		b.WriteString("send-keys" + target + " -X cursor-down\n")
-		b.WriteString("set-option -p" + target + " -a -F " + option + " \"" + separator + "#{copy_cursor_line}\"\n")
+		b.WriteString("set-option -p" + target + " -a -F " + option + " \"" + separator + row + "\"\n")
 	}
 	b.WriteString("send-keys" + target + " -X cancel\n")
 	return b.String()

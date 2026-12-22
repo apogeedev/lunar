@@ -90,9 +90,13 @@ const draw = (rows) => process.stdout.write(`\x1b[H\x1b[2J${rows.join("\r\n")}`)
 let input = "";
 let onKey;
 function composer() {
+  // Match the installed Codex composer, whose rules reach the right edge.
+  const edge = codexRelay ? "─".repeat(process.stdout.columns || 60) : rule;
+  // Exercise tmux's dollar-sign escaping even when its copy mode omits the right-edge marker.
+  const status = codexRelay ? "  model · $HOME/folder" : "  model · folder";
   const rows = claude
     ? [rule, `❯ ${input}`, rule, "  ? for shortcuts"]
-    : [rule, `› ${input || faint("Ask Codex to do anything")}`, rule, "  model · folder", "  ← for agents · ? for shortcuts"];
+    : [edge, `› ${input || faint("Ask Codex to do anything")}`, edge, status, "  ← for agents · ? for shortcuts"];
   draw(["Ready.", "", ...rows]);
   onKey = (key, text) => {
     if (text !== undefined) {
