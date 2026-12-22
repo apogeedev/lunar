@@ -5,13 +5,17 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Desktop, unsupported } from "../desktop/harness.mjs";
 import { Lunar, repo, run, until } from "./harness.mjs";
-import { exerciseInstalled, pins, stageInstalled } from "./installed-journey.mjs";
+import { claudeVersions, exerciseInstalled, pins, stageInstalled } from "./installed-journey.mjs";
 
 const destination = process.env.LUNAR_QA_SSH_TARGET;
 const installed = process.argv[2] === "--installed";
 const mac = installed || process.argv[2] === "--mac";
 if (process.argv.length !== (mac ? 3 : 2) || (mac && unsupported()) || !/^(?:[\w.-]+@)?[\w.][\w.:-]*$/.test(destination ?? "")) {
   console.error("Set LUNAR_QA_SSH_TARGET to an explicitly authorized, trusted destination.");
+  process.exit(2);
+}
+if (installed && !claudeVersions.includes(pins.claude)) {
+  console.error("Set LUNAR_QA_CLAUDE_VERSION to " + claudeVersions.join(" or ") + ".");
   process.exit(2);
 }
 const ssh = "/usr/bin/ssh";
@@ -29,6 +33,9 @@ const stop = new Error("interrupted");
 const runtimes = ["claude", "codex", "opencode"];
 const states = ["missing", "outdated", "timeout", "unknown", "signed_out", "unsupported", "ready"];
 const reasons = ["interpreter_missing", "version", "auth", "environment", "not_served", "feature"];
+const sshBlockers = ["Host key verification failed", "REMOTE HOST IDENTIFICATION HAS CHANGED",
+  "Permission denied", "Connection refused", "Connection timed out", "Operation timed out",
+  "No route to host", "Could not resolve hostname", "Connection closed"];
 let root, control, controlClosed, controlOutput = "", client, desktop, interrupted = false;
 let phase = "fresh SSH";
 let dispatch;
@@ -209,6 +216,11 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
   }
 
   step("production CLI and relay build");
+  if (installed) {
+    const revision = (await run("git", ["rev-parse", "HEAD"])).trim();
+    assert.match(revision, /^[a-f0-9]{40}$/);
+    console.log(`Source revision ${revision}. Expected Linux runtimes: ${runtimes.map((id) => id + " " + pins[id]).join(", ")}.`);
+  }
   const binary = join(local, "lunar");
   await run("go", ["build", "-o", binary, "./cmd/lunar"], { seconds: 300 });
   const assets = (await run(join(repo, "tools/relay.sh"), ["--dir", join(local, "relay")], { seconds: 300 })).trim();
@@ -286,7 +298,9 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
     console.log("Real tmux opened and closed an owned pane in the synthetic repository.");
   }
 } catch (error) {
-  console.error(`SSH QA failed during ${phase}.`);
+  const stderr = error.message.split("\n").slice(1).join("\n");
+  const blocker = sshBlockers.find((message) => stderr.includes(message));
+  console.error(`SSH QA failed during ${phase}${blocker ? " (" + blocker + ")" : ""}.`);
   if (error !== stop) process.exitCode = 1;
 } finally {
   await desktop?.close((name, passed) => {

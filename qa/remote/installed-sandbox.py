@@ -21,7 +21,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 # Python's isolated mode excludes the script's directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 probe = __import__("runtime-sandbox")
-VERSIONS = {"claude": "2.1.337", "codex": "0.174.0", "opencode": "1.19.6"}
+CLAUDE_VERSIONS = ("2.1.354", "2.1.337")
+VERSIONS = {"codex": "0.174.0", "opencode": "1.19.6"}
 MODEL = Path("/tmp/model.json")
 HTTP = build_opener(ProxyHandler({}))
 ATTACH_LOCK = Lock()
@@ -41,7 +42,8 @@ def health():
     probe.require(model_call("health") == "lunar-stand-in", "stand-in health check failed")
 
 
-def launch(root, profile):
+def launch(root, profile, claude_version):
+    probe.require(claude_version in CLAUDE_VERSIONS, "unsupported Claude QA pin")
     base = root / profile
     command = probe.namespace("/home/qa")
     command += [
@@ -57,7 +59,7 @@ def launch(root, profile):
         "--setenv", "LANG", "C.UTF-8", "--setenv", "SHELL", "/bin/sh",
         "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
         "/usr/bin/python3", "-IB", "/qa/installed-sandbox.py",
-        "serve", os.readlink("/proc/self/ns/net"), str(base / "repo with spaces"),
+        "serve", os.readlink("/proc/self/ns/net"), str(base / "repo with spaces"), claude_version,
     ]
     marker = base / "lease"
     marker.touch(exist_ok=False)
@@ -143,9 +145,10 @@ def handle(link, env):
                 pass
 
 
-def serve(outer, repo):
+def serve(outer, repo, claude_version):
+    probe.require(claude_version in CLAUDE_VERSIONS, "unsupported Claude QA pin")
     probe.probe(outer)
-    for name, version in VERSIONS.items():
+    for name, version in {"claude": claude_version, **VERSIONS}.items():
         executable = "/qa-bin/" + name
         with open(executable, "rb") as file:
             probe.require(file.read(4) == b"\x7fELF", f"{name} is not a native Linux executable")
@@ -215,7 +218,7 @@ if __name__ == "__main__":
     try:
         action, *args = sys.argv[1:]
         if action == "launch":
-            sys.exit(launch(Path(args[0]), args[1]))
+            sys.exit(launch(Path(args[0]), *args[1:]))
         if action == "serve":
             serve(*args)
         elif action == "dispatch":

@@ -230,6 +230,16 @@ verified host key.
 node qa/remote/host-readiness.mjs --installed
 ```
 
+The default replay uses Claude Code 2.1.354, Codex 0.174.0 and OpenCode 1.19.6.
+For the legacy Claude folder-trust regression, use a separate artifact
+directory with Claude Code 2.1.337 and the same Codex, OpenCode and Node
+binaries.
+
+```sh
+LUNAR_QA_CLAUDE_VERSION=2.1.337 LUNAR_QA_LINUX_BIN_DIR="$legacy_bin_dir" \
+  node qa/remote/host-readiness.mjs --installed
+```
+
 The runner uses the production browser CLI and packaged Mac WKWebView. Each
 client gets its own network and PID namespaces, clean runtime profiles, relay,
 tmux sockets, synthetic repository and local board. The runner requires the
@@ -242,7 +252,8 @@ and then verifies recovery, queued delivery and the original tmux pane.
 
 The runner holds independent system SSH control while it releases the temporary
 namespaces, checks that the leases ended, removes its own remote tree and checks
-a fresh login. Its output records sanitized version and client outcomes. Run it
+a fresh login. Its output records the source revision, sanitized versions and
+client outcomes. Build from a clean checkout to tie results to the revision. Run it
 only by explicit invocation. Use a disposable offline Linux SSH lab for review
 replays. The lab image needs the Ubuntu probe prerequisites and namespace
 options in [the sandbox replay](runtime-sandbox.md#disposable-replay), together

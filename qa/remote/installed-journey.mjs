@@ -4,7 +4,12 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { repo, until } from "./harness.mjs";
 
-export const pins = { claude: "2.1.337", codex: "0.174.0", opencode: "1.19.6" };
+export const claudeVersions = ["2.1.354", "2.1.337"];
+export const pins = {
+  claude: process.env.LUNAR_QA_CLAUDE_VERSION ?? claudeVersions[0],
+  codex: "0.174.0",
+  opencode: "1.19.6",
+};
 // Codex and OpenCode use their isolated configured defaults. The remote
 // launch API validates an explicit model against its discovered catalog.
 const models = { opencode: "", claude: "sonnet", codex: "" };
@@ -21,14 +26,28 @@ export async function stageInstalled({ root, remote, shell, openLease, step }) {
     remote(`umask 077; cat > ${root}/${relative} && chmod ${mode} ${root}/${relative}`, readFileSync(source), 180);
   step("distribution Linux sandbox prerequisites");
   // The host-only qualification runs before any binaries are transferred.
-  const inventory = (await remote(`uname -sm; tmux -V; /usr/bin/bwrap --version
+  const inventory = (await remote(`set -eu
+    for tool in bwrap python3 git tmux; do
+      if [ ! -x "/usr/bin/$tool" ]; then printf 'missing %s\\n' "$tool"; exit; fi
+    done
+    uname -sm; /usr/bin/tmux -V; /usr/bin/bwrap --version
     . /etc/os-release
     printf '%s %s\\n' "$ID" "$VERSION_ID"`)).trim();
+  if (/^missing (bwrap|python3|git|tmux)$/.test(inventory)) step("Linux sandbox prerequisites (" + inventory + ")");
   assert.match(inventory, /^Linux (?:x86_64|aarch64)\ntmux [\w.]+\nbubblewrap [\d.]+\n[a-z0-9_-]+ [\d.]+$/);
   console.log(inventory);
   await remote(`umask 077; mkdir ${root}/qa ${root}/bin`);
   await upload("qa/runtime-sandbox.py", join(repo, "qa", files["runtime-sandbox.py"]));
-  const standalone = (await remote(`${python} ${root}/qa/runtime-sandbox.py`)).trim();
+  step("standalone host containment probe");
+  const standalone = (await remote(`${python} ${root}/qa/runtime-sandbox.py`).catch((error) => {
+    const stderr = error.message.split("\n").slice(1).join("\n");
+    const blockers = ["No permissions to create a new namespace", "Operation not permitted", "Permission denied",
+      "network namespace is shared", "expected loopback to be the only active interface", "network capabilities retained",
+      "expected a routing denial", "non-loopback traffic was permitted", "bubblewrap exceeded the deadline"];
+    const blocker = blockers.find((message) => stderr.includes(message));
+    if (blocker) step("standalone host containment probe (" + blocker + ")");
+    throw error;
+  })).trim();
   assert.equal(standalone, "PASS: private loopback TCP/UDP and non-loopback IPv4/IPv6 routing denial in parent and child");
   console.log(standalone);
 
@@ -48,7 +67,7 @@ export async function stageInstalled({ root, remote, shell, openLease, step }) {
   for (const profile of ["browser", "mac"]) {
     step(profile + " journey namespace qualification and stand-in");
     await remote(`umask 077; mkdir -p ${root}/${profile}/socket ${shell(root + "/" + profile + "/repo with spaces")}`);
-    const lease = openLease(`${python} ${root}/qa/installed-sandbox.py launch ${root} ${profile}`);
+    const lease = openLease(`${python} ${root}/qa/installed-sandbox.py launch ${root} ${profile} ${shell(pins.claude)}`);
     await until("sandbox and model", async () => {
       assert.equal(lease.exitCode, null);
       assert.equal(lease.signalCode, null);
@@ -147,13 +166,18 @@ export async function exerciseInstalled({ profile, label, call, target, dispatch
       await queue("qa-follow", follow);
       await until("follow-up seen", () => turns("FOLLOW"), 90);
       await replied(/^Stand-in reply \d+\./);
-      await wait("follow-up idle", (v) => v.activity === "idle");
+      await wait("follow-up delivered and idle", (v) =>
+        v.queue?.id === "qa-follow" && v.queue.state === "delivered" && v.activity === "idle");
       assert.equal(await turns("FOLLOW"), 1);
 
       phase("held turn and queued input");
       await health();
       await queue("qa-held", held);
       await until("model holding turn", async () => (await state()).held, 90);
+      phase("held input delivery acknowledged");
+      // The model can see the prompt before the relay frees the queue slot.
+      await wait("held input delivered", (v) => v.queue?.id === "qa-held" && v.queue.state === "delivered");
+      phase("queue input while the reply is held");
       await health();
       await queue("qa-queue", queued);
       assert.equal((await view()).queue?.id, "qa-queue");
@@ -192,7 +216,8 @@ export async function exerciseInstalled({ profile, label, call, target, dispatch
       assert.equal(ended.run.endReason, "stopped");
       await until("pane removed", async () => !(await remote("panes")).trim(), 30);
       assert.deepEqual((await events()).slice(0, recovered.length), recovered);
-      console.log(`${label} ${runtime} ${pins[runtime]}: launch, question, transcript, follow-up, stream recovery, once-only queue, one pane and End passed.`);
+      const trust = runtime === "opencode" ? "no native trust dialog expected" : "explicit folder trust before kickoff";
+      console.log(`${label} ${runtime} ${pins[runtime]}: ${trust}, first turn, question and answer, follow-up, attachment loss, exact transcript recovery, once-only queue, one pane and graceful End passed.`);
     } catch (error) {
       step();
       passed = false;

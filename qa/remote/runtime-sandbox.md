@@ -74,22 +74,24 @@ under its installed kernel and security policy.
 | Runtime | Lunar floor | Installed journey pin | Publisher artifact |
 | --- | --- | --- | --- |
 | Codex | 0.174.0 | 0.174.0 | `codex-x86_64-unknown-linux-musl.tar.gz` from [OpenAI](https://github.com/openai/codex/releases/tag/rust-v0.174.0) |
-| Claude Code | 2.1.337 | 2.1.337 | [`2.1.337/linux-x64/claude`](https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude) |
+| Claude Code (default) | 2.1.337 | 2.1.354 | [`2.1.354/linux-x64/claude`](https://downloads.claude.ai/claude-code-releases/2.1.354/linux-x64/claude) |
+| Claude Code (legacy regression) | 2.1.337 | 2.1.337 | [`2.1.337/linux-x64/claude`](https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude) |
 | OpenCode | 1.19.6 | 1.19.6 | `opencode-linux-x64-baseline.tar.gz` from [OpenCode v1](https://github.com/anomalyco/opencode/releases/tag/v1.19.6) |
 
 Pin OpenCode to the v1 line used by the shipped adapter and the smoke
 configuration. These versions meet the registry floors. Installed-runtime
-compatibility is checked in the downstream journey. All three pinned
-artifacts passed publisher integrity checks and reported the pinned versions
+compatibility is checked in the downstream journey. The pinned artifacts
+passed publisher integrity checks and reported the expected versions
 with networking disabled in disposable Ubuntu x86-64.
 
 With operator authorization, retrieve each artifact before entering the
 sandbox. Compare the OpenCode and Codex archives to the SHA-256 digests in
 the respective GitHub release asset metadata. Follow the [Anthropic native
 release verification instructions](https://code.claude.com/docs/en/setup#binary-integrity-and-code-signing)
-with `VERSION=2.1.337`. Verify the signed manifest against Anthropic's
-published signing key and fingerprint, then compare the native binary to
-the manifest's `linux-x64` digest. Stage only the selected executables in a new
+with `VERSION=2.1.354` or `VERSION=2.1.337` for the selected replay. Verify the
+signed manifest against Anthropic's published signing key and fingerprint,
+then compare the native binary to the manifest's `linux-x64` digest. Stage
+only the selected executables in a new
 versioned directory owned by the test user. Expose it on the isolated PATH,
 with existing trusted system tools such
 as tmux and Git. Check exact `--version` output inside the sandbox before any
@@ -122,10 +124,10 @@ an approved scoped install for downstream QA, record its versions and
 ownership in the private handoff. Verify another fresh SSH login while the
 independent control connection is still open.
 
-The parent readiness run reported Ubuntu 24.04.5 LTS x86-64, tmux 3.4,
+An earlier readiness run reported Ubuntu 24.04.5 LTS x86-64, tmux 3.4,
 Claude Code 2.1.91 and no Codex or OpenCode in the checked paths. It verified
-fresh SSH and its own cleanup. This card needs separate authorization for
-the designated host. Until the host probe and a fresh SSH check succeed,
+fresh SSH and its own cleanup. Use the designated host only with explicit
+operator authorization. Until the host probe and a fresh SSH check succeed,
 the installed-runtime journey remains gated. If the installed package is
 missing or policy prevents namespace creation, report that specific blocker
 before installing any CLIs. Namespace qualification requires no changes to
