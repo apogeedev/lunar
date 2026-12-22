@@ -21,14 +21,24 @@ const remote = (command, input) => run(ssh, [...sshArgs, "/bin/sh -c " + shell(c
 const local = mkdtempSync("/tmp/lunar-host-");
 const systemd = "systemd-run --user --quiet --wait --pipe --collect --expand-environment=no";
 const guard = "-p RestrictAddressFamilies=AF_UNIX -p ExitType=cgroup -p RuntimeMaxSec=15min";
+const stop = new Error("interrupted");
+const runtimes = ["claude", "codex", "opencode"];
+const states = ["missing", "outdated", "timeout", "unknown", "signed_out", "unsupported", "ready"];
+const reasons = ["interpreter_missing", "version", "auth", "environment", "not_served", "feature"];
 let root, control, controlClosed, controlOutput = "", client, desktop, interrupted = false;
 let phase = "fresh SSH";
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { interrupted = true; });
 function step(name) {
   phase = name;
-  if (interrupted) throw new Error("interrupted");
+  if (interrupted) throw stop;
 }
 const unitPrefix = () => "lunar-qa-" + root.slice(-8) + "-";
+
+function reportStatus({ id, state, version, floor, reason }) {
+  assert.ok(states.includes(state));
+  const safeVersion = (value) => /^\d+(?:\.\d+){0,2}[a-z]?(?:-[a-z0-9.-]+)?$/i.test(value ?? "") ? value : "unavailable";
+  console.log(`${id} ${state} version=${safeVersion(version)} floor=${safeVersion(floor)} reason=${reasons.includes(reason) ? reason : "none"}`);
+}
 
 async function checkTarget(label, call, directory) {
   step(label + " SSH target setup");
@@ -63,15 +73,13 @@ async function checkTarget(label, call, directory) {
 
   step(label + " remote readiness");
   const machine = "/api/ssh/machines/" + setup.target.machine;
-  const { found } = await call("POST", machine + "/runtimes/check");
-  assert.equal(found?.tools.find(({ id }) => id === "tmux")?.state, "ready");
-  const states = ["missing", "outdated", "timeout", "unknown", "signed_out", "unsupported", "ready"];
-  const expected = ["claude", "codex", "opencode"];
-  assert.deepEqual(found.runtimes.map(({ id }) => id).sort(), expected);
-  for (const { id, state } of found.runtimes) {
-    assert.ok(states.includes(state));
-    console.log(`${id} ${state}`);
-  }
+  // Allow the relay's full 90-second readiness budget plus transport time.
+  const { found } = await call("POST", machine + "/runtimes/check", undefined, { timeoutMs: 110_000 });
+  assert.deepEqual(found.tools.map(({ id }) => id).sort(), ["ps", "tmux"]);
+  assert.deepEqual(found.runtimes.map(({ id }) => id).sort(), runtimes);
+  console.log(label + " isolated readiness:");
+  for (const status of [...found.tools, ...found.runtimes]) reportStatus(status);
+  assert.equal(found.tools.find(({ id }) => id === "tmux").state, "ready");
   console.log(label + " onboarded a path with spaces and detected real Linux tmux.");
 }
 
@@ -130,6 +138,31 @@ print("guarded")
   console.log(host);
   console.log("Guard blocked IPv4 and IPv6 TCP and UDP socket creation.");
 
+  step("host runtime inventory");
+  // Mirror the install locations in internal/readiness/path.go. This inventory
+  // checks executable files without running them or exposing their paths.
+  const inventory = (await remote(`for runtime in ${runtimes.join(" ")}; do
+    resolved=$(command -v "$runtime" || true)
+    present=absent
+    for path in "$resolved" "$HOME"/.local/bin/"$runtime" "$HOME"/bin/"$runtime" \\
+      "$HOME"/.opencode/bin/"$runtime" "$HOME"/.bun/bin/"$runtime" "$HOME"/.npm-global/bin/"$runtime" \\
+      "$HOME"/.local/share/pnpm/"$runtime" "$HOME"/.volta/bin/"$runtime" \\
+      "$HOME"/.local/share/mise/shims/"$runtime" "$HOME"/.asdf/shims/"$runtime" \\
+      "$HOME"/.nvm/versions/node/*/bin/"$runtime" /home/linuxbrew/.linuxbrew/bin/"$runtime" \\
+      /usr/local/sbin/"$runtime" /usr/local/bin/"$runtime" /usr/sbin/"$runtime" /usr/bin/"$runtime" \\
+      /sbin/"$runtime" /bin/"$runtime" /snap/bin/"$runtime"; do
+      case "$path" in
+        /*) if [ -f "$path" ] && [ -x "$path" ]; then present=present; break; fi;;
+      esac
+    done
+    printf '%s %s\\n' "$runtime" "$present"
+  done`)).trim().split("\n");
+  assert.equal(inventory.length, runtimes.length);
+  for (const [index, line] of inventory.entries()) {
+    assert.ok(["present", "absent"].some((state) => line === `${runtimes[index]} ${state}`));
+    console.log(`Host inventory: ${line}`);
+  }
+
   step("private workspace");
   const path = (await remote("umask 077; mktemp -d /tmp/lunar-host.XXXXXXXX")).trim();
   assert.match(path, /^\/tmp\/lunar-host\.[A-Za-z0-9]{8}$/);
@@ -180,9 +213,9 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
     await desktop.build();
     const app = await desktop.launch({ env: sshEnv() });
     await app.wait("profile ready", () => document.documentElement.dataset.profileReady === "true", null, 30000);
-    const request = async (method, route, body) => {
+    const request = async (method, route, body, { timeoutMs } = {}) => {
       const { token } = (await app.request("GET", "/api/session")).body;
-      const reply = await app.request(method, route, { body, headers: { "X-Lunar-Session": token, "Content-Type": "application/json" } });
+      const reply = await app.request(method, route, { body, timeoutMs, headers: { "X-Lunar-Session": token, "Content-Type": "application/json" } });
       assert.ok(reply.status < 300);
       return reply.body;
     };
@@ -205,9 +238,9 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
   await until("private tmux server exit", async () => await remote(
     `if ! tmux -S ${socket} list-sessions >/dev/null 2>&1; then printf stopped; fi`), 10);
   console.log("Real tmux opened and closed an owned pane in the synthetic repository.");
-} catch {
+} catch (error) {
   console.error(`Preflight failed during ${phase}.`);
-  process.exitCode = interrupted ? 130 : 1;
+  if (error !== stop) process.exitCode = 1;
 } finally {
   await desktop?.close((name, passed) => {
     if (!passed) {
@@ -215,7 +248,10 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
       process.exitCode = 1;
     }
   });
-  await client?.stop().catch(() => { process.exitCode = 1; });
+  await client?.stop().catch(() => {
+    console.error("Local browser CLI cleanup failed.");
+    process.exitCode = 1;
+  });
   try {
     if (root) {
       await remote(`set -eu
@@ -250,6 +286,6 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
     control?.stdin.end();
     await controlClosed;
     rmSync(local, { recursive: true, force: true });
-    if (interrupted) process.exitCode = 130;
+    if (interrupted && !process.exitCode) process.exitCode = 130;
   }
 }

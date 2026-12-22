@@ -200,13 +200,17 @@ The Linux host needs tmux, Git, Python 3 and a systemd user manager that
 enforces `RestrictAddressFamilies=AF_UNIX`. The runner checks that both TCP
 and UDP socket creation fail for IPv4 and IPv6 before it installs the test
 relay. It can inspect existing CLI installations with disposable runtime
-configuration. It starts a separate private tmux pane running only `sleep`
+configuration. The host inventory checks for executables in the SSH command
+path and Lunar's standard Linux install locations without executing them.
+The relay readiness report separately shows state, version, floor and reason
+from the isolated home. It starts a separate private tmux pane running only `sleep`
 to check the directory and teardown. It stops the services it started and
 checks a fresh SSH login while the independent control connection is open.
 
-This is a readiness check. Runtime conversations, questions, permissions and
-recovery through a stream cut require a separate installed-runtime journey
-with an enforced loopback-only sandbox and the deterministic model stand-in in
+This preflight covers SSH onboarding, readiness, board isolation and tmux.
+The installed-runtime journey remains pending. It covers conversations,
+questions, permissions and recovery through a stream cut, and requires an
+enforced loopback-only sandbox and the deterministic model stand-in in
 `qa/smoke/runtimes.mjs`. Reviewers replay `make ssh-providers` and the desktop
 SSH journey in the disposable lab. The authorized-host check has no default
 destination and is invoked independently of smoke, CI and app startup.

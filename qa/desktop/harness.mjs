@@ -575,15 +575,52 @@ class App {
   // none, a string sends that one, as a test of a missing, forged or stale
   // binding needs. It never renews or retries anything: a refusal is returned
   // as it is, so a stale request cannot be replayed on another board.
-  request(method, path, { body, headers, binding } = {}) {
-    return this.evaluate(async (r) => {
+  async request(method, path, { body, headers, binding, timeoutMs = 30_000 } = {}) {
+    // Keep long fetches in the page. WebKit can drop a pending evaluation's
+    // completion handler before the fetch returns.
+    const id = timeoutMs > 30_000 ? this.#next++ : null;
+    const start = () => this.evaluate(async (r) => {
       const own = document.querySelector('meta[name="lunar-binding"]')?.content;
       const sent = r.binding === undefined ? own : r.binding;
-      const response = await fetch(r.path, { method: r.method, headers: { ...(sent ? { "X-Lunar-Binding": sent } : {}), ...r.headers }, body: r.body === undefined ? undefined : JSON.stringify(r.body) });
-      const text = await response.text();
-      let parsed = text;
-      try { parsed = JSON.parse(text); } catch { /* not JSON */ }
-      return { status: response.status, body: parsed };
-    }, { method, path, body, headers, binding }, 30);
+      const request = async (signal) => {
+        const response = await fetch(r.path, { method: r.method, headers: { ...(sent ? { "X-Lunar-Binding": sent } : {}), ...r.headers }, body: r.body === undefined ? undefined : JSON.stringify(r.body), signal });
+        const text = await response.text();
+        let parsed = text;
+        try { parsed = JSON.parse(text); } catch { /* not JSON */ }
+        return { status: response.status, body: parsed };
+      };
+      if (r.id === null) return request();
+      const job = { controller: new AbortController() };
+      (window.lunarQARequests ??= new Map()).set(r.id, job);
+      job.pending = request(job.controller.signal).then(
+        (value) => { job.result = { value }; },
+        (error) => { job.result = { error: String(error) }; },
+      );
+      return null;
+    }, { method, path, body, headers, binding, id }, Math.min(timeoutMs, 30_000) / 1000);
+    if (id === null) return start();
+
+    let result;
+    try {
+      await start();
+      const ready = await until(async () => {
+        result = await this.evaluate((id) => {
+          const job = window.lunarQARequests?.get(id);
+          return job ? job.result : { error: "the request page was replaced" };
+        }, id);
+        return result !== null;
+      }, timeoutMs);
+      if (!ready) throw new Error(`the page request did not finish within ${timeoutMs} ms`);
+      if (result.error) throw new Error(result.error);
+      return result.value;
+    } finally {
+      await this.evaluate((id) => {
+        const job = window.lunarQARequests?.get(id);
+        if (job) {
+          if (!job.result) job.controller.abort();
+          window.lunarQARequests.delete(id);
+        }
+      }, id).catch(() => {}); // A replaced or closed page already lost its jobs.
+    }
   }
 }

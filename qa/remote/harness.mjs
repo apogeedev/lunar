@@ -177,14 +177,14 @@ export class Lunar {
     clearTimeout(hard);
   }
 
-  async call(method, route, body) {
+  async call(method, route, body, { timeoutMs = 60_000 } = {}) {
     const headers = { "Content-Type": "application/json", ...(this.token && { "X-Lunar-Session": this.token }) };
-    const res = await fetch(this.address + route, { method, headers, body: body && JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
+    const res = await fetch(this.address + route, { method, headers, body: body && JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
     const text = await res.text();
     return { status: res.status, body: text ? JSON.parse(text) : null };
   }
-  async ok(method, route, body) {
-    const res = await this.call(method, route, body);
+  async ok(method, route, body, options) {
+    const res = await this.call(method, route, body, options);
     assert.ok(res.status < 300, `${this.name}: ${method} ${route}: ${res.status} ${JSON.stringify(res.body)}`);
     return res.body;
   }
