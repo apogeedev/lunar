@@ -19,7 +19,7 @@ const composing = (event) => event.isComposing || event.keyCode === 229;
 
 function field(id, label, placeholder, value, onAccept) {
   const ghost = el("span", { class: "remote-ghost", "aria-hidden": "true" });
-  const input = el("input", { id, placeholder, required: "", autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
+  const input = el("input", { id, class: "text-field", placeholder, required: "", autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
   input.value = value;
   const node = el("label", { for: id }, label, el("span", { class: "remote-input" }, ghost, input));
   let suggestion = "";

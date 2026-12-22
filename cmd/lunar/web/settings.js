@@ -424,7 +424,7 @@ export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, 
         box.append(el("a", { class: "button-link", href: ev.url, target: "_blank", rel: "noopener noreferrer", "data-focus": "login-link" }, "Open provider page"));
       }
       const id = "login-input";
-      const input = el("input", { id, class: "login-input", type: ev.masked ? "password" : "text", autocomplete: "off", spellcheck: "false", "data-focus": "login-input" });
+      const input = el("input", { id, class: "login-input text-field", type: ev.masked ? "password" : "text", autocomplete: "off", spellcheck: "false", "data-focus": "login-input" });
       const submit = () => {
         const value = input.value;
         if (!value.trim()) return;

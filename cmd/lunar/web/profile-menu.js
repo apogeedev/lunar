@@ -180,7 +180,7 @@ export function profileForm({ onCancel } = {}) {
   const n = ++forms;
   const ids = { name: `profile-name-${n}`, error: `profile-name-error-${n}`, hint: `profile-name-hint-${n}` };
   const input = el("input", {
-    id: ids.name, type: "text", name: "name", autocomplete: "off", spellcheck: "false", autofocus: "",
+    id: ids.name, class: "text-field", type: "text", name: "name", autocomplete: "off", spellcheck: "false", autofocus: "",
     "aria-describedby": `${ids.hint} ${ids.error}`,
   });
   const error = el("p", { id: ids.error, class: "notice profile-error", role: "alert" });

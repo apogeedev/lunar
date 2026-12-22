@@ -599,7 +599,7 @@ const textsKnown = unsentTexts(() => unstored.size > 0).then((memory) => {
 });
 
 function newCard(lane) {
-  const input = el("textarea", { id: "card-prompt", rows: "6", placeholder: "Describe the task…", autofocus: "" });
+  const input = el("textarea", { id: "card-prompt", class: "text-field", rows: "6", placeholder: "Describe the task…", autofocus: "" });
   const error = el("p", { class: "notice", role: "alert" });
   // Any other way out keeps the text.
   const cancel = button("cancel", {}, () => {

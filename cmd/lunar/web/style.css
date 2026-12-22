@@ -343,6 +343,15 @@ button, input, textarea, select {
   font: inherit;
 }
 
+.text-field {
+  background: var(--card);
+  border: 1px solid var(--muted);
+  border-radius: 6px;
+}
+.text-field::placeholder { color: var(--muted); }
+.text-field:focus { outline: 2px solid var(--work); outline-offset: 1px; }
+.text-field[aria-invalid="true"] { border-color: var(--danger); outline-color: var(--danger); }
+
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: 0.6; }
 
@@ -357,9 +366,7 @@ button:disabled { cursor: default; opacity: 0.6; }
 
 /* The Overview's card search, right-aligned beside Settings. */
 .search { position: relative; flex: 0 1 20%; min-width: 96px; margin-left: auto; }
-.search-input { display: block; width: 100%; height: 26px; padding: 0 9px; border-radius: 5px; font-size: 12px; }
-.search-input::placeholder { color: var(--muted); }
-.search-input:focus-visible { outline: 2px solid var(--work); outline-offset: 1px; }
+.search-input { display: block; width: 100%; height: 26px; padding: 0 9px; font-size: 12px; }
 .search-popup { position: absolute; top: calc(100% + 5px); right: 0; z-index: 30; width: max-content; min-width: min(280px, calc(100vw - 96px)); max-width: min(360px, calc(100vw - 96px)); max-height: min(320px, calc(100dvh - 56px)); overflow-y: auto; padding: 4px; background: var(--card); border: 1px solid #CBC6B8; border-radius: 8px; box-shadow: 0 8px 24px rgb(48 57 49 / 0.16); }
 .search-popup[hidden], .search-results[hidden] { display: none; }
 .search-status { padding: 7px 9px; color: var(--muted); font-size: 12px; }
@@ -389,10 +396,8 @@ dialog.profile-create { width: min(400px, calc(100vw - 32px)); padding: 0; }
 .profile-create .dialog-strip { padding: 6px 8px 6px 20px; }
 .profile-create .dialog-strip h2 { margin-right: auto; font-size: 13px; }
 .profile-form label { display: block; margin-bottom: 6px; font-weight: 600; }
-.profile-form input { display: block; width: 100%; height: 30px; padding: 0 10px; border-color: var(--muted); }
-.profile-form input:focus-visible { outline: 2px solid var(--work); outline-offset: 1px; }
-.profile-form input[aria-invalid="true"] { border-color: var(--danger); outline-color: var(--danger); }
-.profile-create :is(button, input):focus-visible { outline-offset: 1px; }
+.profile-form input { display: block; width: 100%; height: 30px; padding: 0 10px; }
+.profile-create button:focus-visible { outline-offset: 1px; }
 .profile-hint { margin-top: 6px; color: var(--muted); font-size: 11.5px; }
 .profile-form .notice:not(:empty) { margin-top: 8px; font-size: 12px; }
 
@@ -478,7 +483,7 @@ dialog.card-detail[open], dialog.new-card[open] { display: flex; flex-direction:
 .dialog-body h3 { margin: 16px 0 6px; color: var(--muted); font-weight: 400; }
 
 .new-card label { display: block; margin-bottom: 8px; font-weight: 600; }
-.new-card textarea { display: block; width: 100%; resize: vertical; padding: 8px 10px; border-color: var(--muted); }
+.new-card textarea { display: block; width: 100%; resize: vertical; padding: 8px 10px; }
 .new-card .notice:not(:empty) { margin-top: 8px; }
 
 /* Card details */
@@ -660,7 +665,7 @@ dialog.settings[open] { display: flex; flex-direction: column; }
 dialog.settings .dialog-strip { gap: 8px; height: 34px; padding: 0 8px 0 14px; }
 dialog.settings .dialog-strip h1 { margin-right: auto; font-size: 12.5px; font-weight: 600; }
 dialog.settings .dialog-strip .mono { color: var(--muted); font-size: 10.5px; }
-dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset: 1px; }
+dialog.settings :focus-visible:where(:not(.text-field)) { outline: 2px solid var(--work); outline-offset: 1px; }
 
 .settings-layout { display: flex; flex: 1; min-height: 0; }
 .settings-rail { flex: 0 0 170px; gap: 2px; padding: 12px 8px; background: var(--board); border-color: var(--line-soft); }
@@ -771,7 +776,7 @@ dialog.settings :focus-visible { outline: 2px solid var(--work); outline-offset:
 .login h3 { margin-bottom: 6px; font-size: 13px; font-weight: 600; }
 .login-step { display: grid; justify-items: start; gap: 8px; margin-top: 10px; }
 .login-step .actions { justify-content: flex-start; margin-top: 0; flex-wrap: wrap; }
-.login-input { width: 100%; max-width: 420px; padding: 6px 8px; background: var(--card); border: 1px solid var(--line); border-radius: 6px; color: var(--text); font: inherit; }
+.login-input { width: 100%; max-width: 420px; padding: 6px 8px; }
 .login-other { margin-top: 14px; color: var(--muted); }
 
 .provider { margin: 0 0 4px; color: var(--muted); font-size: 10.5px; }
@@ -1177,7 +1182,7 @@ dialog.launcher[open], .launcher form { display: flex; flex-direction: column; m
 .choice { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; column-gap: 8px; padding: 4px 0; }
 .choice label { white-space: pre-wrap; }
 .choice .about { grid-column: 2; }
-.custom-text { display: block; width: 100%; padding: 6px 8px; background: var(--card); border: 1px solid var(--muted); border-radius: 6px; }
+.custom-text { display: block; width: 100%; padding: 6px 8px; }
 .notes { display: block; margin-top: 4px; }
 .decision .actions { justify-content: flex-start; flex-wrap: wrap; }
 .decision-choices li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-top: 6px; }
@@ -1203,7 +1208,7 @@ dialog.launcher[open], .launcher form { display: flex; flex-direction: column; m
 .request[data-type="permission"] .decision-choices button { max-width: 100%; text-align: left; }
 .decision-choices .quiet { background: none; color: var(--muted); }
 .transcript:has(.decision:not([hidden]) > .request[data-type="permission"]) .jump { bottom: calc(16px + var(--decision-height, 0px)); }
-.decision :is(input, textarea, button, h3, pre):focus-visible { outline: 2px solid var(--work); outline-offset: 2px; }
+.decision :is(input, textarea, button, h3, pre):focus-visible:where(:not(.text-field)) { outline: 2px solid var(--work); outline-offset: 2px; }
 .decision[hidden], .decision-failure[hidden], .turns > [hidden] { display: none; }
 
 /* SSH setup uses a nested modal from either the folder menu or Settings. */
@@ -1215,19 +1220,20 @@ dialog.remote-add {
 .remote-add[open] { display: flex; flex-direction: column; }
 .remote-add label { display: block; font-weight: 600; }
 .remote-add label + label { margin-top: 12px; }
-.remote-input { position: relative; display: block; margin-top: 5px; }
+.remote-input { position: relative; display: block; margin-top: 5px; background: var(--card); border-radius: 6px; }
+.remote-input:has(> input[readonly]) { background: var(--board); }
 .remote-input :is(input, .remote-ghost) {
   display: block;
   width: 100%;
   padding: 8px 10px;
-  border: 1px solid transparent;
   font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
-.remote-input input { position: relative; background: transparent; border-color: var(--line); }
-.remote-input input[aria-invalid="true"] { border-color: var(--danger); }
+/* The input sits over the suggestion. Match its border width on the ghost. */
+.remote-input input { position: relative; background: transparent; }
 .remote-ghost {
   position: absolute;
   inset: 0;
+  border: 1px solid transparent;
   overflow: hidden;
   white-space: pre;
   color: var(--muted);

@@ -234,6 +234,16 @@ try {
   const text = (value) => dialog.getByText(value, { exact: false }).first().waitFor();
   assert.equal(await dialog.locator("input").count(), 2);
   assert.equal(await focused(ssh), true);
+  await test.focus();
+  for (const input of [ssh, dir]) {
+    const { id, width, color } = await input.evaluate((node) => {
+      const style = getComputedStyle(node);
+      return { id: node.id, width: style.borderTopWidth, color: style.borderTopColor };
+    });
+    assert.equal(await focused(input), false, `${id} should be unfocused`);
+    assert.ok(parseFloat(width) > 0, `${id} should have a non-zero border`);
+    assert.doesNotMatch(color, /^(transparent|rgba\(.*?, 0\))$/, `${id} should have a visible border`);
+  }
   await fill(ssh, "la");
   await text("lab");
   assert.equal(await dialog.locator("[role=listbox], datalist, select").count(), 0);

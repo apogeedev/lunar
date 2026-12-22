@@ -292,7 +292,7 @@ export function createProfileSettings({ repaint }) {
       drop();
       step = "name";
       const input = el("input", {
-        id: "profile-import-name", type: "text", autocomplete: "off", spellcheck: "false",
+        id: "profile-import-name", class: "text-field", type: "text", autocomplete: "off", spellcheck: "false",
         "aria-describedby": "profile-import-error", "data-focus": "profile-import-name",
       });
       input.value = name;

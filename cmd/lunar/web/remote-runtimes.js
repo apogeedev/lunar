@@ -280,7 +280,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
     }
     if (waiting) box.append(el("p", { role: "status" }, "Waiting for the next sign-in step…"));
     else if (event.kind === "input") {
-      const input = el("input", { id: "remote-signin-value", class: "login-input", "data-focus": "answer",
+      const input = el("input", { id: "remote-signin-value", class: "login-input text-field", "data-focus": "answer",
         type: event.masked ? "password" : "text", autocomplete: "off", spellcheck: "false" });
       const send = () => {
         const value = input.value;

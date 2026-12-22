@@ -205,7 +205,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
       });
       if (spec.custom !== "none") {
         text = el(spec.multiline ? "textarea" : "input", {
-          class: "custom-text", "aria-label": `${spec.custom === "notes" ? "Notes" : "Other answer"} for: ${q.question}`,
+          class: "custom-text text-field", "aria-label": `${spec.custom === "notes" ? "Notes" : "Other answer"} for: ${q.question}`,
           ...(spec.multiline ? { rows: "2" } : { type: "text" }),
         });
         text.value = entry.text;
