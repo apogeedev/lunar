@@ -10,6 +10,7 @@ profile starts without a local runtime. How remote runs work is in
 | `journey.mjs` | The first conversation over real SSH, on a host of the [SSH lab](../ssh/README.md) that it starts and removes. |
 | `providers.mjs` | Normal host API launches with the production relay and three offline provider fixtures. |
 | `agent-forwarding.mjs` | OpenSSH agent forwarding through a relay reconnect on a dedicated variant of the disposable lab. |
+| `host-readiness.mjs` | Explicit account-free preflight on an authorized Linux host with real tmux and the shipped relay. |
 | `harness.mjs` | What `journey.mjs` is made of, for further checks. |
 | `bundle` | Builds the fixture relays for both Linux targets. |
 
@@ -178,6 +179,37 @@ private temporary tree and verifies that the fixture relay releases its lock,
 its sockets are gone and the tree is removed. The check verifies fresh SSH
 access before and after. The destination is never sent to Chromium or printed
 in the report.
+
+## Authorized Linux host readiness
+
+On a Mac with Go, Node and system OpenSSH, set `LUNAR_QA_SSH_TARGET` privately
+to the authorized destination and run:
+
+```sh
+node qa/remote/host-readiness.mjs --mac
+```
+
+Omit `--mac` to check only the browser CLI host API. With `--mac`, the
+packaged app uses the desktop QA driver to call that app's own API from
+WKWebView. Both paths use the production relay, a strict system SSH route,
+separate temporary homes and a synthetic directory with spaces. The SSH shim
+keeps the real destination out of the test profiles. Only terminal output
+from the runner is suitable for the QA report.
+
+The Linux host needs tmux, Git, Python 3 and a systemd user manager that
+enforces `RestrictAddressFamilies=AF_UNIX`. The runner checks that both TCP
+and UDP socket creation fail for IPv4 and IPv6 before it installs the test
+relay. It can inspect existing CLI installations with disposable runtime
+configuration. It starts a separate private tmux pane running only `sleep`
+to check the directory and teardown. It stops the services it started and
+checks a fresh SSH login while the independent control connection is open.
+
+This is a readiness check. Runtime conversations, questions, permissions and
+recovery through a stream cut require a separate installed-runtime journey
+with an enforced loopback-only sandbox and the deterministic model stand-in in
+`qa/smoke/runtimes.mjs`. Reviewers replay `make ssh-providers` and the desktop
+SSH journey in the disposable lab. The authorized-host check has no default
+destination and is invoked independently of smoke, CI and app startup.
 
 ## For further checks
 

@@ -1,0 +1,255 @@
+// Explicit, account-free preflight for the production SSH route.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Desktop, unsupported } from "../desktop/harness.mjs";
+import { Lunar, repo, run, until } from "./harness.mjs";
+
+const destination = process.env.LUNAR_QA_SSH_TARGET;
+const mac = process.argv[2] === "--mac";
+if (process.argv.length !== (mac ? 3 : 2) || (mac && unsupported()) || !/^(?:[\w.-]+@)?[\w.][\w.:-]*$/.test(destination ?? "")) {
+  console.error("Set LUNAR_QA_SSH_TARGET to an explicitly authorized, trusted destination.");
+  process.exit(2);
+}
+const ssh = "/usr/bin/ssh";
+const options = ["-T", "-a", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",
+  "-oControlMaster=no", "-oControlPath=none", "-oClearAllForwardings=yes", "-oConnectTimeout=8"];
+const sshArgs = [...options, "--", destination];
+const shell = (s) => "'" + s.replaceAll("'", "'\\''") + "'";
+const remote = (command, input) => run(ssh, [...sshArgs, "/bin/sh -c " + shell(command)], { input, seconds: 45 });
+const local = mkdtempSync("/tmp/lunar-host-");
+const systemd = "systemd-run --user --quiet --wait --pipe --collect --expand-environment=no";
+const guard = "-p RestrictAddressFamilies=AF_UNIX -p ExitType=cgroup -p RuntimeMaxSec=15min";
+let root, control, controlClosed, controlOutput = "", client, desktop, interrupted = false;
+let phase = "fresh SSH";
+for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { interrupted = true; });
+function step(name) {
+  phase = name;
+  if (interrupted) throw new Error("interrupted");
+}
+const unitPrefix = () => "lunar-qa-" + root.slice(-8) + "-";
+
+async function checkTarget(label, call, directory) {
+  step(label + " SSH target setup");
+  let setup = await call("POST", "/api/ssh/setups", { destination: "qa-target", directory });
+  const permissions = [];
+  await until("setup", async () => {
+    const route = "/api/ssh/setups/" + setup.id;
+    setup = await call("GET", route);
+    if (setup.state === "confirm") {
+      const { token, relay, board } = setup.confirm;
+      if (relay) permissions.push(relay.reason);
+      if (board) permissions.push("board");
+      await call("POST", route + "/confirm", { token, relay: Boolean(relay), board });
+      return false;
+    }
+    return !["testing", "connecting"].includes(setup.state);
+  }, 90);
+  if (setup.state !== "done") {
+    const code = setup.problem?.code;
+    phase += /^[a-z_]+$/.test(code ?? "") ? " (" + code + ")" : "";
+    const detail = setup.problem?.detail ?? "";
+    const known = ["it took too long", "the machine gave no answer", "Operation not permitted",
+      "Permission denied", "Broken pipe", "unexpected end of file", "the machine answered", "status 97",
+      "failed to read", "SSH exited", "No such file or directory", "input/output error",
+      "Resource temporarily unavailable", "write", "lock", "mkdir", "digest", "gzip", "exit status"];
+    const reason = known.find((text) => detail.includes(text));
+    if (reason) phase += " " + reason;
+  }
+  assert.equal(setup.state, "done");
+  assert.equal(setup.target.path, directory);
+  assert.deepEqual(permissions, ["first_install", "board"]);
+
+  step(label + " remote readiness");
+  const machine = "/api/ssh/machines/" + setup.target.machine;
+  const { found } = await call("POST", machine + "/runtimes/check");
+  assert.equal(found?.tools.find(({ id }) => id === "tmux")?.state, "ready");
+  const states = ["missing", "outdated", "timeout", "unknown", "signed_out", "unsupported", "ready"];
+  const expected = ["claude", "codex", "opencode"];
+  assert.deepEqual(found.runtimes.map(({ id }) => id).sort(), expected);
+  for (const { id, state } of found.runtimes) {
+    assert.ok(states.includes(state));
+    console.log(`${id} ${state}`);
+  }
+  console.log(label + " onboarded a path with spaces and detected real Linux tmux.");
+}
+
+function sshEnv() {
+  return { QA_DESTINATION: destination, ...(process.env.SSH_AUTH_SOCK ? { SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } : {}) };
+}
+
+function writeSSH(file, profile) {
+  writeFileSync(file, `#!/bin/sh
+set -eu
+for argument do
+  if [ "$argument" = -G ]; then
+    # The app sees a synthetic alias and user. System SSH still resolves and
+    # verifies the operator's original destination on each connection.
+    conf=$(${ssh} ${options.join(" ")} -G -- "$QA_DESTINATION")
+    /usr/bin/printf '%s\\n' "$conf" | /usr/bin/awk '
+      $1 == "hostname" { print "hostname qa-target"; next }
+      $1 == "user" { print "user qa"; next }
+      $1 == "hostkeyalias" { next }
+      { print }
+    '
+    exit
+  fi
+done
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+[ "$#" -eq 3 ] && [ "$2" = qa-target ] || exit 2
+escaped=$(/usr/bin/printf %s "$3" | /usr/bin/sed "s/'/'\\\\\\\\''/g")
+exec ${ssh} ${options.join(" ")} -- "$QA_DESTINATION" "${root}/dispatch ${profile} '$escaped'"
+`, { mode: 0o700 });
+}
+
+try {
+  assert.equal(await remote("printf OK"), "OK");
+  control = spawn(ssh, [...sshArgs, "printf CONTROL; cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
+  controlClosed = new Promise((resolve) => control.once("close", resolve));
+  control.stdin.on("error", () => {});
+  control.stdout.on("data", (chunk) => { controlOutput += chunk; });
+  await until("control", () => controlOutput === "CONTROL", 12);
+  assert.equal(await remote("printf OK"), "OK");
+  console.log("Fresh and independent control SSH connections verified.");
+
+  step("socket guard");
+  const probe = `import errno, socket
+with socket.socket(socket.AF_UNIX): pass
+for family in (socket.AF_INET, socket.AF_INET6):
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        try: socket.socket(family, kind).close()
+        except OSError as e:
+            assert e.errno in (errno.EPERM, errno.EAFNOSUPPORT)
+        else: raise AssertionError("IP socket unexpectedly allowed")
+print("guarded")
+`;
+  assert.equal((await remote(`${systemd} ${guard} /usr/bin/python3 -`, probe)).trim(), "guarded");
+  const host = (await remote("uname -sm; tmux -V")).trim();
+  assert.match(host, /^Linux (x86_64|aarch64)\ntmux [\w.]+$/);
+  console.log(host);
+  console.log("Guard blocked IPv4 and IPv6 TCP and UDP socket creation.");
+
+  step("private workspace");
+  const path = (await remote("umask 077; mktemp -d /tmp/lunar-host.XXXXXXXX")).trim();
+  assert.match(path, /^\/tmp\/lunar-host\.[A-Za-z0-9]{8}$/);
+  root = path;
+  const directory = root + "/repo with spaces";
+  await remote(`set -eu; umask 077
+    mkdir -p ${root}/browser/.local/bin ${root}/mac/.local/bin ${root}/units ${shell(directory)}
+    for profile in browser mac; do
+      for runtime in claude codex opencode; do
+        if [ -x "$HOME/.local/bin/$runtime" ]; then
+          ln -s -- "$HOME/.local/bin/$runtime" "${root}/$profile/.local/bin/$runtime"
+        fi
+      done
+    done
+    env -i HOME=${root}/browser PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 git init -q ${shell(directory)}
+    cat > ${root}/dispatch
+    chmod 700 ${root}/dispatch`, `#!/bin/sh
+set -eu
+case "$1" in browser|mac) home=${root}/$1;; *) exit 2;; esac
+shift
+marker=$(mktemp "${root}/units/XXXXXXXX")
+unit=${unitPrefix()}"\${marker##*/}".service
+exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
+  /usr/bin/env -i HOME="$home" TMPDIR=${root} PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/sh -c "$1"
+`);
+
+  step("production CLI and relay build");
+  const binary = join(local, "lunar");
+  await run("go", ["build", "-o", binary, "./cmd/lunar"], { seconds: 300 });
+  const assets = (await run(join(repo, "tools/relay.sh"), ["--dir", join(local, "relay")], { seconds: 300 })).trim();
+  const dir = join(local, "client");
+  client = new Lunar({ name: "browser CLI", binary, relays: assets, dir, production: true });
+  // Lunar's system SSH calls use one complete remote command after the target.
+  // The shim moves only that command into the test's home and sandbox.
+  writeSSH(join(dir, "bin", "ssh"), "browser");
+  Object.assign(client.env, sshEnv());
+  step("scoped SSH command preflight");
+  assert.equal((await run(join(dir, "bin", "ssh"), ["--", "qa-target", "/bin/sh -c 'printf QA_OK'"], {
+    env: client.env,
+  })).trim(), "QA_OK");
+  await client.start();
+
+  await checkTarget("Production browser CLI", client.ok.bind(client), directory);
+  if (mac) {
+    step("packaged Mac build and launch");
+    desktop = new Desktop();
+    writeSSH(join(desktop.tools, "ssh"), "mac");
+    await desktop.build();
+    const app = await desktop.launch({ env: sshEnv() });
+    await app.wait("profile ready", () => document.documentElement.dataset.profileReady === "true", null, 30000);
+    const request = async (method, route, body) => {
+      const { token } = (await app.request("GET", "/api/session")).body;
+      const reply = await app.request(method, route, { body, headers: { "X-Lunar-Session": token, "Content-Type": "application/json" } });
+      assert.ok(reply.status < 300);
+      return reply.body;
+    };
+    await checkTarget("Packaged Mac WKWebView", request, directory);
+    step("local board isolation");
+    const { id } = await request("POST", "/api/cards", { project: "", prompt: "Synthetic Mac card" });
+    assert.equal((await client.call("GET", "/api/cards/" + id)).status, 404);
+    const other = await client.card("Synthetic browser card");
+    const reply = await app.request("GET", "/api/cards/" + other);
+    assert.equal(reply.status, 404);
+    console.log("Both local boards refused the other board's synthetic card.");
+  }
+
+  step("private tmux socket");
+  const socket = root + "/qa.sock";
+  await remote(`env -i HOME=${root}/browser PATH=/usr/bin:/bin TERM=xterm ` +
+    `tmux -f /dev/null -S ${socket} new-session -d -s qa -c ${shell(directory)} 'sleep 120'`);
+  assert.equal((await remote(`tmux -S ${socket} list-panes -a -F '#{pane_current_path}'`)).trim(), directory);
+  await remote(`tmux -S ${socket} kill-server`);
+  await until("private tmux server exit", async () => await remote(
+    `if ! tmux -S ${socket} list-sessions >/dev/null 2>&1; then printf stopped; fi`), 10);
+  console.log("Real tmux opened and closed an owned pane in the synthetic repository.");
+} catch {
+  console.error(`Preflight failed during ${phase}.`);
+  process.exitCode = interrupted ? 130 : 1;
+} finally {
+  await desktop?.close((name, passed) => {
+    if (!passed) {
+      console.error("Local desktop cleanup failed.");
+      process.exitCode = 1;
+    }
+  });
+  await client?.stop().catch(() => { process.exitCode = 1; });
+  try {
+    if (root) {
+      await remote(`set -eu
+        socket=${root}/qa.sock
+        if tmux -S "$socket" list-sessions >/dev/null 2>&1; then
+          tmux -S "$socket" kill-server
+        fi
+        for marker in ${root}/units/*; do
+          [ -f "$marker" ] || continue
+          unit=${unitPrefix()}"\${marker##*/}".service
+          state=$(systemctl --user show "$unit" -p LoadState --value)
+          [ "$state" = not-found ] || systemctl --user stop "$unit"
+          state=$(systemctl --user show "$unit" -p ActiveState --value)
+          case "$state" in inactive|failed) ;; *) exit 1;; esac
+        done
+        rm -rf -- ${root}
+        test ! -e ${root}`);
+      console.log("Owned remote services stopped and private tree removed.");
+    }
+  } catch {
+    console.error("Remote cleanup failed.");
+    process.exitCode = 1;
+  }
+  try {
+    if (control) assert.equal(control.exitCode, null);
+    assert.equal(await remote("printf OK"), "OK");
+    console.log("Final fresh SSH verified.");
+  } catch {
+    console.error("Final SSH or independent control check failed.");
+    process.exitCode = 1;
+  } finally {
+    control?.stdin.end();
+    await controlClosed;
+    rmSync(local, { recursive: true, force: true });
+    if (interrupted) process.exitCode = 130;
+  }
+}
