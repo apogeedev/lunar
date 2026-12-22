@@ -5,19 +5,23 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Desktop, unsupported } from "../desktop/harness.mjs";
 import { Lunar, repo, run, until } from "./harness.mjs";
+import { exerciseInstalled, pins, stageInstalled } from "./installed-journey.mjs";
 
 const destination = process.env.LUNAR_QA_SSH_TARGET;
-const mac = process.argv[2] === "--mac";
+const installed = process.argv[2] === "--installed";
+const mac = installed || process.argv[2] === "--mac";
 if (process.argv.length !== (mac ? 3 : 2) || (mac && unsupported()) || !/^(?:[\w.-]+@)?[\w.][\w.:-]*$/.test(destination ?? "")) {
   console.error("Set LUNAR_QA_SSH_TARGET to an explicitly authorized, trusted destination.");
   process.exit(2);
 }
 const ssh = "/usr/bin/ssh";
-const options = ["-T", "-a", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",
+const config = installed && process.env.LUNAR_QA_SSH_CONFIG;
+const options = [...(config ? ["-F", config] : []), "-T", "-a", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",
   "-oControlMaster=no", "-oControlPath=none", "-oClearAllForwardings=yes", "-oConnectTimeout=8"];
 const sshArgs = [...options, "--", destination];
 const shell = (s) => "'" + s.replaceAll("'", "'\\''") + "'";
-const remote = (command, input) => run(ssh, [...sshArgs, "/bin/sh -c " + shell(command)], { input, seconds: 45 });
+const remote = (command, input, seconds = 45) => run(ssh, [...sshArgs, "/bin/sh -c " + shell(command)], { input, seconds });
+const shimOptions = options.map(shell).join(" ");
 const local = mkdtempSync("/tmp/lunar-host-");
 const systemd = "systemd-run --user --quiet --wait --pipe --collect --expand-environment=no";
 const guard = "-p RestrictAddressFamilies=AF_UNIX -p ExitType=cgroup -p RuntimeMaxSec=15min";
@@ -27,6 +31,14 @@ const states = ["missing", "outdated", "timeout", "unknown", "signed_out", "unsu
 const reasons = ["interpreter_missing", "version", "auth", "environment", "not_served", "feature"];
 let root, control, controlClosed, controlOutput = "", client, desktop, interrupted = false;
 let phase = "fresh SSH";
+let dispatch;
+const leases = [];
+function openLease(command) {
+  const child = spawn(ssh, [...sshArgs, "exec " + command], { stdio: ["pipe", "ignore", "ignore"] });
+  child.stdin.on("error", () => {});
+  leases.push({ child, closed: new Promise((resolve) => child.once("close", resolve)) });
+  return child;
+}
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { interrupted = true; });
 function step(name) {
   phase = name;
@@ -81,6 +93,7 @@ async function checkTarget(label, call, directory) {
   for (const status of [...found.tools, ...found.runtimes]) reportStatus(status);
   assert.equal(found.tools.find(({ id }) => id === "tmux").state, "ready");
   console.log(label + " onboarded a path with spaces and detected real Linux tmux.");
+  return { target: setup.target, runtimes: found.runtimes };
 }
 
 function sshEnv() {
@@ -94,7 +107,7 @@ for argument do
   if [ "$argument" = -G ]; then
     # The app sees a synthetic alias and user. System SSH still resolves and
     # verifies the operator's original destination on each connection.
-    conf=$(${ssh} ${options.join(" ")} -G -- "$QA_DESTINATION")
+    conf=$(${ssh} ${shimOptions} -G -- "$QA_DESTINATION")
     /usr/bin/printf '%s\\n' "$conf" | /usr/bin/awk '
       $1 == "hostname" { print "hostname qa-target"; next }
       $1 == "user" { print "user qa"; next }
@@ -107,7 +120,7 @@ done
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 [ "$#" -eq 3 ] && [ "$2" = qa-target ] || exit 2
 escaped=$(/usr/bin/printf %s "$3" | /usr/bin/sed "s/'/'\\\\\\\\''/g")
-exec ${ssh} ${options.join(" ")} -- "$QA_DESTINATION" "${root}/dispatch ${profile} '$escaped'"
+exec ${ssh} ${shimOptions} -- "$QA_DESTINATION" "${root}/dispatch ${profile} '$escaped'"
 `, { mode: 0o700 });
 }
 
@@ -121,8 +134,9 @@ try {
   assert.equal(await remote("printf OK"), "OK");
   console.log("Fresh and independent control SSH connections verified.");
 
-  step("socket guard");
-  const probe = `import errno, socket
+  if (!installed) {
+    step("socket guard");
+    const probe = `import errno, socket
 with socket.socket(socket.AF_UNIX): pass
 for family in (socket.AF_INET, socket.AF_INET6):
     for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
@@ -132,16 +146,16 @@ for family in (socket.AF_INET, socket.AF_INET6):
         else: raise AssertionError("IP socket unexpectedly allowed")
 print("guarded")
 `;
-  assert.equal((await remote(`${systemd} ${guard} /usr/bin/python3 -`, probe)).trim(), "guarded");
-  const host = (await remote("uname -sm; tmux -V")).trim();
-  assert.match(host, /^Linux (x86_64|aarch64)\ntmux [\w.]+$/);
-  console.log(host);
-  console.log("Guard blocked IPv4 and IPv6 TCP and UDP socket creation.");
+    assert.equal((await remote(`${systemd} ${guard} /usr/bin/python3 -`, probe)).trim(), "guarded");
+    const host = (await remote("uname -sm; tmux -V")).trim();
+    assert.match(host, /^Linux (x86_64|aarch64)\ntmux [\w.]+$/);
+    console.log(host);
+    console.log("Guard blocked IPv4 and IPv6 TCP and UDP socket creation.");
 
-  step("host runtime inventory");
-  // Mirror the install locations in internal/readiness/path.go. This inventory
-  // checks executable files without running them or exposing their paths.
-  const inventory = (await remote(`for runtime in ${runtimes.join(" ")}; do
+    step("host runtime inventory");
+    // Mirror the install locations in internal/readiness/path.go. This inventory
+    // checks executable files without running them or exposing their paths.
+    const inventory = (await remote(`for runtime in ${runtimes.join(" ")}; do
     resolved=$(command -v "$runtime" || true)
     present=absent
     for path in "$resolved" "$HOME"/.local/bin/"$runtime" "$HOME"/bin/"$runtime" \\
@@ -157,10 +171,11 @@ print("guarded")
     done
     printf '%s %s\\n' "$runtime" "$present"
   done`)).trim().split("\n");
-  assert.equal(inventory.length, runtimes.length);
-  for (const [index, line] of inventory.entries()) {
-    assert.ok(["present", "absent"].some((state) => line === `${runtimes[index]} ${state}`));
-    console.log(`Host inventory: ${line}`);
+    assert.equal(inventory.length, runtimes.length);
+    for (const [index, line] of inventory.entries()) {
+      assert.ok(["present", "absent"].some((state) => line === `${runtimes[index]} ${state}`));
+      console.log(`Host inventory: ${line}`);
+    }
   }
 
   step("private workspace");
@@ -168,7 +183,10 @@ print("guarded")
   assert.match(path, /^\/tmp\/lunar-host\.[A-Za-z0-9]{8}$/);
   root = path;
   const directory = root + "/repo with spaces";
-  await remote(`set -eu; umask 077
+  if (installed) {
+    dispatch = await stageInstalled({ root, remote, shell, step, openLease });
+  } else {
+    await remote(`set -eu; umask 077
     mkdir -p ${root}/browser/.local/bin ${root}/mac/.local/bin ${root}/units ${shell(directory)}
     for profile in browser mac; do
       for runtime in claude codex opencode; do
@@ -188,6 +206,7 @@ unit=${unitPrefix()}"\${marker##*/}".service
 exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
   /usr/bin/env -i HOME="$home" TMPDIR=${root} PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/sh -c "$1"
 `);
+  }
 
   step("production CLI and relay build");
   const binary = join(local, "lunar");
@@ -205,7 +224,10 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
   })).trim(), "QA_OK");
   await client.start();
 
-  await checkTarget("Production browser CLI", client.ok.bind(client), directory);
+  const browserLabel = "Production browser CLI";
+  const macLabel = "Packaged Mac WKWebView";
+  const work = (profile) => installed ? root + "/" + profile + "/repo with spaces" : directory;
+  const browserTarget = await checkTarget(browserLabel, client.ok.bind(client), work("browser"));
   if (mac) {
     step("packaged Mac build and launch");
     desktop = new Desktop();
@@ -213,13 +235,16 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
     await desktop.build();
     const app = await desktop.launch({ env: sshEnv() });
     await app.wait("profile ready", () => document.documentElement.dataset.profileReady === "true", null, 30000);
-    const request = async (method, route, body, { timeoutMs } = {}) => {
+    const call = async (method, route, body, { timeoutMs } = {}) => {
       const { token } = (await app.request("GET", "/api/session")).body;
-      const reply = await app.request(method, route, { body, timeoutMs, headers: { "X-Lunar-Session": token, "Content-Type": "application/json" } });
+      return app.request(method, route, { body, timeoutMs, headers: { "X-Lunar-Session": token, "Content-Type": "application/json" } });
+    };
+    const request = async (...args) => {
+      const reply = await call(...args);
       assert.ok(reply.status < 300);
       return reply.body;
     };
-    await checkTarget("Packaged Mac WKWebView", request, directory);
+    const macTarget = await checkTarget(macLabel, request, work("mac"));
     step("local board isolation");
     const { id } = await request("POST", "/api/cards", { project: "", prompt: "Synthetic Mac card" });
     assert.equal((await client.call("GET", "/api/cards/" + id)).status, 404);
@@ -227,19 +252,36 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
     const reply = await app.request("GET", "/api/cards/" + other);
     assert.equal(reply.status, 404);
     console.log("Both local boards refused the other board's synthetic card.");
+    if (installed) {
+      const profiles = [
+        ["browser", browserLabel, browserTarget, client.call.bind(client)],
+        ["mac", macLabel, macTarget, call],
+      ];
+      const outcomes = await Promise.all(profiles.map(async ([profile, label, result, invoke]) => {
+        const ready = result.runtimes.every(({ id, state, version }) => state === "ready" && version === pins[id]);
+        if (!ready) {
+          console.error(label + ": installed turns withheld because isolated readiness or a version pin failed.");
+          return false;
+        }
+        return exerciseInstalled({ profile, label, call: invoke, target: result.target, dispatch, step });
+      }));
+      if (outcomes.includes(false)) process.exitCode = 1;
+    }
   }
 
-  step("private tmux socket");
-  const socket = root + "/qa.sock";
-  await remote(`env -i HOME=${root}/browser PATH=/usr/bin:/bin TERM=xterm ` +
-    `tmux -f /dev/null -S ${socket} new-session -d -s qa -c ${shell(directory)} 'sleep 120'`);
-  assert.equal((await remote(`tmux -S ${socket} list-panes -a -F '#{pane_current_path}'`)).trim(), directory);
-  await remote(`tmux -S ${socket} kill-server`);
-  await until("private tmux server exit", async () => await remote(
-    `if ! tmux -S ${socket} list-sessions >/dev/null 2>&1; then printf stopped; fi`), 10);
-  console.log("Real tmux opened and closed an owned pane in the synthetic repository.");
+  if (!installed) {
+    step("private tmux socket");
+    const socket = root + "/qa.sock";
+    await remote(`env -i HOME=${root}/browser PATH=/usr/bin:/bin TERM=xterm ` +
+      `tmux -f /dev/null -S ${socket} new-session -d -s qa -c ${shell(directory)} 'sleep 120'`);
+    assert.equal((await remote(`tmux -S ${socket} list-panes -a -F '#{pane_current_path}'`)).trim(), directory);
+    await remote(`tmux -S ${socket} kill-server`);
+    await until("private tmux server exit", async () => await remote(
+      `if ! tmux -S ${socket} list-sessions >/dev/null 2>&1; then printf stopped; fi`), 10);
+    console.log("Real tmux opened and closed an owned pane in the synthetic repository.");
+  }
 } catch (error) {
-  console.error(`Preflight failed during ${phase}.`);
+  console.error(`SSH QA failed during ${phase}.`);
   if (error !== stop) process.exitCode = 1;
 } finally {
   await desktop?.close((name, passed) => {
@@ -253,8 +295,20 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
     process.exitCode = 1;
   });
   try {
+    for (const { child } of leases) child.stdin.end();
+    for (const { child, closed } of leases) {
+      const timer = setTimeout(() => child.kill("SIGTERM"), 12_000);
+      await closed;
+      clearTimeout(timer);
+    }
     if (root) {
-      await remote(`set -eu
+      if (installed) {
+        await remote(`set -eu
+          test ! -e ${root}/browser/lease
+          test ! -e ${root}/mac/lease
+          rm -rf -- ${root}
+          test ! -e ${root}`);
+      } else await remote(`set -eu
         socket=${root}/qa.sock
         if tmux -S "$socket" list-sessions >/dev/null 2>&1; then
           tmux -S "$socket" kill-server
@@ -269,14 +323,17 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
         done
         rm -rf -- ${root}
         test ! -e ${root}`);
-      console.log("Owned remote services stopped and private tree removed.");
+      console.log("Owned remote processes stopped and private tree removed.");
     }
   } catch {
     console.error("Remote cleanup failed.");
     process.exitCode = 1;
   }
   try {
-    if (control) assert.equal(control.exitCode, null);
+    if (control) {
+      assert.equal(control.exitCode, null);
+      assert.equal(control.signalCode, null);
+    }
     assert.equal(await remote("printf OK"), "OK");
     console.log("Final fresh SSH verified.");
   } catch {

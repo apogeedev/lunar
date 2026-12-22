@@ -208,13 +208,45 @@ from the isolated home. It starts a separate private tmux pane running only `sle
 to check the directory and teardown. It stops the services it started and
 checks a fresh SSH login while the independent control connection is open.
 
-This preflight covers SSH onboarding, readiness, board isolation and tmux.
-The installed-runtime journey remains pending. It covers conversations,
-questions, permissions and recovery through a stream cut, and requires an
-enforced loopback-only sandbox and the deterministic model stand-in in
-`qa/smoke/runtimes.mjs`. Reviewers replay `make ssh-providers` and the desktop
-SSH journey in the disposable lab. The authorized-host check has no default
-destination and is invoked independently of smoke, CI and app startup.
+### Installed Linux runtime journey
+
+Use the same Mac prerequisites as the preflight, including a logged-in Mac
+desktop. The Linux destination needs distribution bubblewrap, tmux, Git,
+Python 3 and working unprivileged user and network namespaces. Supply the
+explicit, authorized destination in `LUNAR_QA_SSH_TARGET`. Set
+`LUNAR_QA_LINUX_BIN_DIR` to a local directory containing the verified native
+Linux executables for the destination architecture, named `claude`, `codex`,
+`opencode` and `node`. Use Codex 0.174.0, Claude Code 2.1.337, OpenCode 1.19.6 and a trusted Node 22 or
+newer Linux binary. Verify the artifacts through the
+[publisher channels](runtime-sandbox.md#pinned-linux-x86-64-candidates) for these
+versions. The runner uploads copies after
+the standalone host probe passes and removes the copies at teardown. For a
+disposable replay, `LUNAR_QA_SSH_CONFIG` can point to its generated SSH
+configuration and verified host key.
+
+```sh
+node qa/remote/host-readiness.mjs --installed
+```
+
+The runner uses the production browser CLI and packaged Mac WKWebView. Each
+client gets its own network and PID namespaces, clean runtime profiles, relay,
+tmux sockets, synthetic repository and local board. The runner requires the
+containment probe in each journey namespace and checks the shared deterministic
+smoke model over loopback before launch, trust, question answers, follow-up and
+release of a held reply. Missing containment, mismatched versions and unavailable
+stand-ins fail the run. Its stream-loss check closes only the selected test
+relay attachment, holds reconnects until the archived transcript is checked,
+and then verifies recovery, queued delivery and the original tmux pane.
+
+The runner holds independent system SSH control while it releases the temporary
+namespaces, checks that the leases ended, removes its own remote tree and checks
+a fresh login. Its output records sanitized version and client outcomes. Run it
+only by explicit invocation. Use a disposable offline Linux SSH lab for review
+replays. The lab image needs the Ubuntu probe prerequisites and namespace
+options in [the sandbox replay](runtime-sandbox.md#disposable-replay), together
+with the [SSH lab's outbound block](../ssh/entrypoint.sh). The standard fixture
+replay remains `make ssh-providers`. Keep separate manual live-provider
+acceptance pending explicit authorization on the assigned card.
 
 ## For further checks
 

@@ -6,7 +6,7 @@
 // onboarding.mjs, real.mjs and folders.mjs cover those.
 import { execFileSync } from "node:child_process";
 import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { configureStandIn, startStandIn } from "./runtime-stand-in.mjs";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -27,138 +27,8 @@ const [bin, home, data, tmp, codexHome, claudeHome] = ["bin", "home", "data", "t
   return join(work, d);
 });
 
-// ---- The stand-in model
-
-// What a turn asks for is the last of these words in the user's message.
-const WORDS = /\b(TOOL|ASK|FORM|SLOW|HOLD|FAIL|FINE)\b/g;
-let release; // lets the reply to HOLD go
-const received = []; // { runtime, text, output, body } of each turn
-let form; // the questions FORM asks
-let toolCommand = "";
-let calls = 0;
-const questions = [
-  { id: "q1", header: "Color", question: "Which color?", options: [{ label: "Red", description: "warm" }, { label: "Blue", description: "cool" }] },
-  { id: "q2", header: "Size", question: "Which size?", options: [{ label: "Small", description: "less" }, { label: "Large", description: "more" }] },
-];
-const textOf = (content) => typeof content === "string" ? content : (content ?? []).filter((c) => c.text).map((c) => c.text).join("\n");
-
-// Answers with what `say(piece)`, `call(name, input)` and `end()` send.
-// `output` is the tool result the turn follows, if any.
-async function turn(runtime, text, output, body, res, wire) {
-  const afterTool = output !== undefined;
-  const word = afterTool ? "" : [...text.matchAll(WORDS)].at(-1)?.[1];
-  received.push({ runtime, text, afterTool, output, body });
-  if (word === "TOOL") return wire.tool(toolCommand);
-  if (word === "ASK") return wire.ask(questions);
-  if (word === "FORM") return wire.ask(form);
-  if (word === "FAIL") {
-    return res.writeHead(400, { "content-type": "application/json" })
-      .end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "The stand-in refuses this turn." } }));
-  }
-  if (word === "SLOW") {
-    wire.open();
-    await new Promise((resolve) => { res.on("close", resolve); setTimeout(resolve, 90000).unref(); });
-    return undefined;
-  }
-  if (word === "HOLD") {
-    await new Promise((resolve) => { release = resolve; res.on("close", resolve); });
-    return wire.say(`Unseen reply from ${runtime}.`);
-  }
-  return wire.say(afterTool ? "The tool has answered." : `Stand-in reply ${++calls}.`);
-}
-
-function claudeWire(send, model) {
-  const events = (block, delta, stop) => {
-    open();
-    send("content_block_start", { index: 0, content_block: block });
-    send("content_block_delta", { index: 0, delta });
-    send("content_block_stop", { index: 0 });
-    send("message_delta", { delta: { stop_reason: stop }, usage: { output_tokens: 1 } });
-    send("message_stop", {});
-  };
-  const open = () => send("message_start", { message: { id: `msg_${++calls}`, type: "message", role: "assistant", model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
-  const use = (name, input) => events({ type: "tool_use", id: `toolu_${++calls}`, name, input: {} }, { type: "input_json_delta", partial_json: JSON.stringify(input) }, "tool_use");
-  return {
-    open,
-    say: (text) => events({ type: "text", text: "" }, { type: "text_delta", text }, "end_turn"),
-    tool: (command) => use("Bash", { command, description: "Read the card" }),
-    ask: (list) => use("AskUserQuestion", { questions: list.map(({ id, multi, ...q }) => ({ ...q, multiSelect: Boolean(multi) })) }),
-  };
-}
-
-function codexWire(send) {
-  const id = `call_${++calls}`;
-  const open = () => send("response.created", { response: { id } });
-  const item = (value) => {
-    open();
-    send("response.output_item.done", { item: value });
-    send("response.completed", { response: { id, usage: { input_tokens: 1, input_tokens_details: null, output_tokens: 1, output_tokens_details: null, total_tokens: 2 } } });
-  };
-  const use = (name, input) => item({ type: "function_call", call_id: id, name, arguments: JSON.stringify(input) });
-  return {
-    open,
-    say: (text) => item({ type: "message", role: "assistant", id: `msg_${id}`, content: [{ type: "output_text", text }] }),
-    tool: (cmd) => use("exec_command", { cmd, sandbox_permissions: "require_escalated", justification: "May I read the card?" }),
-    ask: (list) => use("request_user_input", { questions: list.map(({ multi, ...q }) => q) }),
-  };
-}
-
-function openaiWire(res) {
-  const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
-  const use = (name, input) => {
-    send({ role: "assistant", tool_calls: [{ index: 0, id: `call_${++calls}`, type: "function", function: { name, arguments: JSON.stringify(input) } }] });
-    send({}, "tool_calls");
-  };
-  return {
-    open: () => send({ role: "assistant", content: "Streaming so far" }),
-    say: (text) => {
-      for (const piece of text.match(/.{1,6}/gs)) send({ role: "assistant", content: piece });
-      send({}, "stop");
-    },
-    tool: (command) => use("bash", { command, description: "Read the card" }),
-    ask: (list) => use("question", { questions: list.map(({ id, multi, ...q }) => ({ ...q, multiple: Boolean(multi) })) }),
-  };
-}
-
-const model = createServer(async (req, res) => {
-  let raw = "";
-  for await (const chunk of req) raw += chunk;
-  if (req.method !== "POST" || req.url.includes("count_tokens")) {
-    return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ input_tokens: 1, models: [], data: [] }));
-  }
-  const body = JSON.parse(raw);
-  res.setHeader("content-type", "text/event-stream");
-  const send = (type, value) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...value })}\n\n`);
-  if (req.url.startsWith("/codex/")) {
-    const last = body.input.findLast((i) => i.role === "user" || i.type?.endsWith("_output"));
-    const text = textOf(last?.content);
-    const wire = codexWire(send);
-    // Codex asks for a session title with the message quoted.
-    if (text.startsWith("Generate a concise")) wire.say("Title");
-    else await turn("codex", text, last?.type?.endsWith("_output") ? textOf(last.output) : undefined, raw, res, wire);
-  } else if (req.url.startsWith("/openai/")) {
-    const last = body.messages.at(-1);
-    const wire = openaiWire(res);
-    if (!body.tools?.length) wire.say("Title");
-    else await turn("opencode", textOf(body.messages.findLast((m) => m.role === "user")?.content), last.role === "tool" ? textOf(last.content) : undefined, raw, res, wire);
-    if (!res.writableEnded) res.write("data: [DONE]\n\n");
-  } else {
-    const content = body.messages.findLast((m) => m.role === "user")?.content;
-    const wire = claudeWire(send, body.model);
-    if (!body.tools?.length) wire.say("Title");
-    else {
-      // A refused call's result and the next message can share an entry.
-      const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
-      const at = blocks.findLastIndex((b) => b.type === "tool_result");
-      const own = /^<system-reminder>[\s\S]*<\/system-reminder>\s*$/;
-      const text = textOf(blocks.slice(at + 1).filter((b) => b.text && !own.test(b.text)));
-      await turn("claude", text, at >= 0 && !text.trim() ? textOf(blocks[at].content) : undefined, raw, res, wire);
-    }
-  }
-  res.end();
-});
-await new Promise((ok) => model.listen(0, "127.0.0.1", ok));
-const modelURL = `http://127.0.0.1:${model.address().port}`;
+const standIn = await startStandIn();
+const { model, modelURL, received } = standIn;
 
 // ---- Profiles and environment
 
@@ -173,32 +43,10 @@ const answer = join(work, "answer"); // what the folder chooser returns
 writeFileSync(join(bin, "osascript"), `#!/bin/sh\nprintf '%s/\\n' "$(/bin/cat '${answer}')"\n`);
 chmodSync(join(bin, "osascript"), 0o755);
 
-const key = "sk-ant-fake-000000000000000000000000";
-writeFileSync(join(claudeHome, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, theme: "dark", customApiKeyResponses: { approved: [key.slice(-20)] } }));
-writeFileSync(join(codexHome, "config.toml"), `model_provider = "mock"
-cli_auth_credentials_store = "file"
-[model_providers.mock]
-name = "mock"
-base_url = "${modelURL}/codex/v1"
-wire_api = "responses"
-[analytics]
-enabled = false
-[features]
-default_mode_request_user_input = true
-`);
-mkdirSync(join(home, ".config/opencode"), { recursive: true });
-writeFileSync(join(home, ".config/opencode/opencode.json"), JSON.stringify({
-  model: "stub/m", small_model: "stub/m", permission: { bash: "ask" },
-  provider: { stub: { npm: "@ai-sdk/openai-compatible", options: { baseURL: `${modelURL}/openai/v1`, apiKey: "k" }, models: { m: {} } } },
-}));
 const dead = "http://127.0.0.1:9";
 const env = {
-  PATH: [bin, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter), HOME: home, TMPDIR: tmp, SHELL: "/bin/sh", TERM: "xterm-256color", LANG: "en_US.UTF-8",
-  CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: claudeHome,
-  ANTHROPIC_BASE_URL: modelURL, ANTHROPIC_API_KEY: key,
-  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1",
-  XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"),
-  XDG_CACHE_HOME: join(home, ".cache"), XDG_STATE_HOME: join(home, ".local/state"),
+  ...configureStandIn(modelURL, { home, codexHome, claudeHome }),
+  PATH: [bin, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter), TMPDIR: tmp, SHELL: "/bin/sh", TERM: "xterm-256color", LANG: "en_US.UTF-8",
   HTTP_PROXY: dead, HTTPS_PROXY: dead, http_proxy: dead, https_proxy: dead,
   NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost",
 };
@@ -383,7 +231,7 @@ try {
     writeFileSync(join(bin, "tmux"), `#!/bin/sh\nfor arg do\n  if [ "$arg" = source-file ]; then exit 1; fi\ndone\nexec '${originalTmux}' "$@"\n`);
     chmodSync(join(bin, "tmux"), 0o755);
     const earlyCard = await card("Codex early crash", "draft");
-    toolCommand = `bdd prime >/dev/null && bdd show ${earlyCard}`;
+    standIn.toolCommand = `bdd prime >/dev/null && bdd show ${earlyCard}`;
     const first = "Crash before observation TOOL";
     const early = await launch(earlyCard, "codex", earlyFolder, first);
     const waitingInPane = await until(() => pane(early.run).includes("Trust this folder"), 15000);
@@ -416,7 +264,7 @@ try {
     const name = NAMES[id];
     const title = `Card for ${name}`;
     const work = await card(title, columns[id]);
-    toolCommand = `bdd prime >/dev/null && bdd show ${work}`;
+    standIn.toolCommand = `bdd prime >/dev/null && bdd show ${work}`;
 
     step(`${name}: launch`);
     const first = `Look at ${id} -- "$HOME" \`x\`\n${id === "claude" ? "    " : "\t"}indented é漢\nTOOL`;
@@ -483,7 +331,7 @@ try {
 
     for (const { name: what, questions: list, entries } of formsOf(id)) {
       step(`${name}: ${what}`);
-      form = list;
+      standIn.form = list;
       const [earlier, before] = [(await answered()).length, received.length];
       await say("Next FORM");
       check("the form shows, with nothing filled in", await shows(decision.getByText(list[0].question)) && await isBlank(decision));
@@ -505,9 +353,9 @@ try {
     }
 
     step(`${name}: a tool that takes a while`);
-    const shown = toolCommand;
+    const shown = standIn.toolCommand;
     // Each CLI asks about bdd. Claude Code lets sleep, echo and touch pass.
-    toolCommand = "sleep 8 && bdd --version && echo waited-for";
+    standIn.toolCommand = "sleep 8 && bdd --version && echo waited-for";
     await say("Slow TOOL");
     check("it is asked about", await shows(choices), pane(run));
     await choices.first().click();
@@ -525,7 +373,7 @@ try {
 
     step(`${name}: a broader grant`);
     // One command: Codex grants the parts of a longer one separately.
-    toolCommand = "bdd --version";
+    standIn.toolCommand = "bdd --version";
     const version = execFileSync(join(bin, "bdd"), ["--version"], { env, encoding: "utf8" }).trim();
     await say("Grant TOOL");
     check("it is offered besides allowing once and denying", await shows(choices) && (await choices.count()) >= 3, `${await choices.allTextContents()}`);
@@ -547,7 +395,7 @@ try {
     check("and the same command is not asked about again", await until(() => received.length === turnsBefore + 2 && received.at(-1).output?.includes(version), 20000)
       && await until(turnOver, 20000) && await idle()
       && (await eventsOf(run)).filter((e) => e.kind === "request").length === asks, pane(run));
-    toolCommand = shown;
+    standIn.toolCommand = shown;
 
     step(`${name}: messages to the letter`);
     const samples = {
@@ -652,13 +500,13 @@ try {
     }
     check("in the same session", (await runOf(work)).id === run && (await viewOf(run)).run.state === "ready");
 
-    release = null;
+    standIn.release = null;
     await say("Meanwhile HOLD");
-    await until(() => release, 45000);
+    await until(() => standIn.release, 45000);
     await say("Sent with no page open");
     await conversation.locator(".queued").getByText("Sent with no page open").waitFor();
     await page.goto("about:blank");
-    release();
+    standIn.release();
     check("a queued message is delivered once with no page open", await until(() => turns(id, "Sent with no page open") === 1, 45000)
       && await stays(() => turns(id, "Sent with no page open") === 1));
     await page.goto(`${base}/#conversation=${work}`);
@@ -682,12 +530,12 @@ try {
     const { run } = await launch(gone, id, main, "Last words here");
     check("both are live", await shows(reading.getByText("Stand-in reply")) && (await api("/api/runs")).runs.length === 2);
     const unseen = `Unseen reply from ${id}.`;
-    release = null;
+    standIn.release = null;
     await say("Finish on your own HOLD");
-    check("a turn is under way", await until(() => release, 45000) && await shows(stop));
+    check("a turn is under way", await until(() => standIn.release, 45000) && await shows(stop));
     let finished = false;
     await restart(async () => {
-      release();
+      standIn.release();
       finished = await until(() => hasFinished(id, run, unseen), 20000);
       tmux("kill-session", "-t", `=lunar-${run}`);
     }, changed);

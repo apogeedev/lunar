@@ -131,20 +131,25 @@ def probe(outer_net):
             replies.result()
 
 
-def launch():
+def namespace(cwd="/tmp"):
     require(sys.platform == "linux", "Linux is required")
     bwrap = shutil.which("bwrap", path="/usr/bin:/bin")
     require(bwrap is not None, "distribution bubblewrap executable is unavailable")
-    outer_net = os.readlink("/proc/self/ns/net")
     command = [bwrap, "--unshare-user", "--disable-userns", "--unshare-pid",
                "--unshare-net", "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL",
                "--die-with-parent", "--new-session", "--clearenv",
                "--setenv", "PATH", "/usr/bin:/bin",
                "--setenv", "HOME", "/home/qa", "--dir", "/home/qa",
-               "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp"]
+               "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", cwd]
     for directory in ("/usr", "/bin", "/lib", "/lib64"):
         if Path(directory).is_dir():
             command.extend(("--ro-bind", directory, directory))
+    return command
+
+
+def launch():
+    command = namespace()
+    outer_net = os.readlink("/proc/self/ns/net")
     command.extend(("--ro-bind", str(Path(__file__).resolve()), "/probe.py",
                     "/usr/bin/python3", "-I", "/probe.py", "--probe", outer_net))
     result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
