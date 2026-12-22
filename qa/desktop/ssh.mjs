@@ -222,9 +222,9 @@ async function journey() {
   await app.fill("#remote-directory", directory);
   await app.click("dialog.remote-add button[type=submit]");
   await app.wait("relay approval", () => [...document.querySelectorAll("dialog.remote-add button")]
-    .some((button) => button.textContent === "Grant full board access and save"), null, 90000);
+    .some((button) => !button.hidden && !button.disabled && button.textContent === "Allow and add"), null, 90000);
   await app.evaluate(() => [...document.querySelectorAll("dialog.remote-add button")]
-    .find((button) => button.textContent === "Grant full board access and save").click());
+    .find((button) => !button.hidden && !button.disabled && button.textContent === "Allow and add").click());
   await showText(app, "dialog.remote-add", "Done");
   await app.evaluate(() => [...document.querySelectorAll("dialog.remote-add button")]
     .find((button) => button.textContent === "Done").click());
@@ -473,7 +473,7 @@ async function journey() {
   await page.locator("#remote-destination").fill(lab.alias);
   await page.locator("#remote-directory").fill(directory);
   await page.locator("dialog.remote-add button[type=submit]").click();
-  await page.getByRole("button", { name: "Grant full board access and save" }).click({ timeout: 90000 });
+  await page.getByRole("button", { name: "Allow and add" }).click({ timeout: 90000 });
   await page.getByRole("button", { name: "Done", exact: true }).click({ timeout: 90000 });
   await page.locator("#launch-prompt").fill("scen:stream");
   await page.locator(".launch-send").click({ timeout: 30000 });

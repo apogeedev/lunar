@@ -758,10 +758,10 @@ dialog.settings :focus-visible:where(:not(.text-field)) { outline: 2px solid var
 .switch-row > :first-child { flex: 1; min-width: 0; }
 .switch-row h3 { font-size: 13px; font-weight: 500; }
 .switch-row p { margin-top: 2px; color: var(--muted); font-size: 10.5px; }
-.settings-content button.switch, .settings-content button.switch:hover { position: relative; width: 32px; height: 18px; padding: 0; background: #E0DCD0; border: 1px solid #CBC6B8; border-radius: 999px; }
-.settings-content button.switch::before { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; background: var(--card); border-radius: 50%; box-shadow: 0 1px 2px rgb(48 57 49 / 0.25); }
-.settings-content button.switch[aria-checked="true"] { background: var(--work); border-color: var(--work); }
-.settings-content button.switch[aria-checked="true"]::before { left: 16px; }
+:is(.settings-content, .remote-add-target) button.switch, :is(.settings-content, .remote-add-target) button.switch:hover { position: relative; width: 32px; height: 18px; padding: 0; background: #E0DCD0; border: 1px solid #CBC6B8; border-radius: 999px; }
+:is(.settings-content, .remote-add-target) button.switch::before { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; background: var(--card); border-radius: 50%; box-shadow: 0 1px 2px rgb(48 57 49 / 0.25); }
+:is(.settings-content, .remote-add-target) button.switch[aria-checked="true"] { background: var(--work); border-color: var(--work); }
+:is(.settings-content, .remote-add-target) button.switch[aria-checked="true"]::before { left: 16px; }
 
 .button-link {
   padding: 6px 14px;
@@ -1218,15 +1218,31 @@ dialog.remote-add {
   padding: 0;
 }
 .remote-add[open] { display: flex; flex-direction: column; }
-.remote-add label { display: block; font-weight: 600; }
-.remote-add label + label { margin-top: 12px; }
+dialog.remote-add-target {
+  width: min(560px, calc(100vw - 32px));
+  box-shadow: 0 10px 28px rgb(48 57 49 / 0.18);
+}
+.remote-add-target .dialog-strip { min-height: 36px; padding: 0 8px 0 16px; }
+.remote-add-target .dialog-strip h2 { margin-right: auto; font-size: 13px; font-weight: 600; }
+.remote-add-target .dialog-strip .close {
+  display: grid; place-items: center; width: 22px; height: 22px;
+  padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted);
+}
+.remote-add-target .dialog-strip .close:hover, .remote-add-target .remote-cancel:hover { background: var(--board); color: var(--text); }
+.remote-add-target button:focus-visible { outline: 2px solid var(--work); outline-offset: 1px; }
+.remote-add-form { display: flex; flex-direction: column; min-height: 0; }
+.remote-add-form > .dialog-body { padding: 18px; }
+.remote-fields:not([hidden]), .remote-guide:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.remote-fields label { display: block; font-size: 12px; font-weight: 600; }
 .remote-input { position: relative; display: block; margin-top: 5px; background: var(--card); border-radius: 6px; }
 .remote-input:has(> input[readonly]) { background: var(--board); }
 .remote-input :is(input, .remote-ghost) {
   display: block;
   width: 100%;
-  padding: 8px 10px;
-  font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font: 12.5px/32px ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 /* The input sits over the suggestion. Match its border width on the ghost. */
 .remote-input input { position: relative; background: transparent; }
@@ -1240,16 +1256,65 @@ dialog.remote-add {
   pointer-events: none;
 }
 .remote-ghost > span { visibility: hidden; }
-.remote-guide { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
-.remote-guide p + p, .remote-guide ol + p { margin-top: 8px; }
-.remote-guide :is(.remote-machine, .remote-command) { overflow-wrap: anywhere; }
-.remote-guide .remote-command { display: block; margin-top: 6px; user-select: text; }
-.remote-steps, .remote-readiness ul { margin: 8px 0; padding: 0; list-style: none; }
-.remote-steps li { display: flex; justify-content: space-between; gap: 8px; }
-.remote-steps li span { text-align: right; color: var(--muted); }
+.remote-fields:not([hidden]) + .remote-guide:not([hidden]) { margin-top: 16px; }
+.remote-guide:focus { outline: none; }
+.remote-guide .remote-command { overflow-wrap: anywhere; user-select: text; }
+.remote-target-box {
+  display: flex; align-items: center; gap: 12px; padding: 10px 12px;
+  border: 1px solid var(--line-soft); border-radius: 9px; background: var(--board);
+}
+.remote-target-icon {
+  flex: none; display: grid; place-items: center; width: 32px; height: 32px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--work);
+}
+.remote-target-box > div { min-width: 0; }
+.remote-target-box .remote-machine { font-size: 12.5px; font-weight: 600; white-space: normal; }
+.remote-target-directory { color: var(--muted); font-size: 11.5px; }
+.remote-steps { list-style: none; }
+.remote-steps:not([hidden]) { display: grid; gap: 2px; }
+.remote-steps li { display: flex; align-items: center; gap: 10px; min-height: 26px; font-size: 12.5px; }
+.remote-check-detail { margin-left: auto; text-align: right; color: var(--muted); font-size: 11.5px; }
+.remote-check-detail:empty { display: none; }
+.remote-check-mark {
+  flex: none; display: grid; place-items: center; width: 16px; height: 16px;
+  border-radius: 50%; font-size: 12px; line-height: 1; font-weight: 600;
+}
+.remote-check-mark[data-status="ok"] { background: var(--work); color: var(--card); }
+.remote-check-mark[data-status="running"] { border: 2px solid var(--line); border-top-color: var(--work); }
+.remote-check-mark[data-status="pending"] { border: 1px dashed var(--muted); }
+.remote-check-mark[data-status="pending"] + span { color: var(--muted); }
+.remote-check-mark[data-status="failed"] { background: var(--danger); color: var(--card); }
+.remote-check-mark[data-status="skipped"] { background: var(--band); color: var(--muted); }
+@media (prefers-reduced-motion: no-preference) {
+  .remote-check-mark[data-status="running"] { animation: remote-check-spin 1s linear infinite; }
+}
+@keyframes remote-check-spin { to { transform: rotate(360deg); } }
+.remote-access { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--line-soft); border-radius: 9px; }
+.remote-guide :is(.remote-access, .remote-added) h3 { margin: 0; color: var(--text); font-size: 13px; font-weight: 600; }
+.remote-guide .remote-added h3 { font-size: 14px; }
+.remote-access p, .remote-added p { color: var(--muted); font-size: 12px; }
+.remote-board-choice { display: flex; justify-content: space-between; gap: 10px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
+.remote-board-choice .switch { flex: none; }
+.remote-board-choice #remote-board-label { color: var(--text); font-size: 12.5px; font-weight: 500; }
+.remote-added { display: flex; align-items: center; gap: 10px; }
+.remote-added .remote-check-mark { width: 22px; height: 22px; }
+.remote-check-summary {
+  display: inline-flex; align-items: center; gap: 6px; margin-top: -6px;
+  padding: 0; background: transparent; border: 0; color: var(--muted); font-size: 11.5px; text-align: left;
+}
+.remote-check-summary svg { flex: none; }
+.remote-check-summary[aria-expanded="true"] svg { transform: rotate(90deg); }
+.remote-check-summary + .remote-steps:not([hidden]) { margin-top: 6px; }
+.remote-readiness ul { margin: 8px 0; padding: 0; list-style: none; }
 .remote-readiness li { margin-bottom: 5px; }
-.remote-warning { padding: 8px 10px; background: var(--band); border-left: 2px solid var(--danger); }
 .remote-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.remote-add-form > .remote-actions {
+  flex: none; align-items: center; margin: 0; padding: 12px 18px; border-top: 1px solid var(--line-soft);
+}
+.remote-add-form > .remote-actions button { min-height: 30px; padding: 0 12px; border-radius: 7px; font-size: 12.5px; }
+.remote-add-form .remote-cancel { border-color: transparent; background: transparent; color: var(--muted); }
+.remote-add-form .primary { font-weight: 600; }
+.remote-footer-status { margin-right: auto; color: var(--muted); font-size: 11.5px; }
 
 .remote-machines > p:not(:empty) { margin-block: 8px; }
 .remote-machines .section-head h3 { font-size: 13px; font-weight: 600; }

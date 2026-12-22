@@ -28,6 +28,7 @@ try {
   });
   page.on("pageerror", (error) => errors.push(String(error)));
   page.setDefaultTimeout(5000);
+  const stepIDs = ["resolve", "connect", "relay", "directory", "install", "save"];
   const canonical = { user: "dev", host: "lab.example.invalid", port: 2222 };
   const problem = (code, remedy) => ({ code, remedy, detail: "RAW SSH OUTPUT" });
   let ready = false;
@@ -155,27 +156,30 @@ try {
         if (destination.startsWith("-")) return send({ error: "invalid_destination", reason: "option" }, 400);
         if (!directory) return send({ error: "invalid_directory", reason: "empty" }, 400);
         setup = { id: "s1", machine: "m1", destination, directory, canonical, state: "testing",
-          steps: [{ id: "resolve", status: "ok" }, { id: "connect", status: "running" }] };
+          steps: stepIDs.map((id, index) => ({ id, status: ["ok", "running"][index] ?? "pending" })) };
         return send(setup, 201);
       }
       case "/api/ssh/setups/s1":
-        if (setup.directory === third.original) {
-          assert.equal(setup.destination, "lab");
-          if (!folders.some((folder) => folder.id === third.id)) folders.push(third);
-          return send({ ...setup, state: "done", target: third });
-        }
         if (outcome === "gone") return send({ error: "setup_not_found" }, 404);
         if (outcome === "missing") return send({ ...setup, state: "failed", problem: problem("directory_absent", "edit_directory") });
         if (outcome === "mfa") return send({ ...setup, state: "failed", problem: problem("authentication", "open_terminal") });
+        setup.steps = stepIDs.map((id, index) => ({ id, status: index < 4 ? "ok" : "pending" }));
         return send({ ...setup, state: "confirm", confirm: { token: "fixture", relay: { arch: "amd64" }, board: true } });
       case "/api/ssh/setups/s1/cancel":
         cancels++;
         return send({ ...setup, state: "cancelled" });
       case "/api/ssh/setups/s1/confirm":
         confirms++;
-        assert.deepEqual(route.request().postDataJSON(), { token: "fixture", relay: true, board: true });
-        folders = [target, { id: "t2", machine: "m1", path: "/home/dev/code/second" }];
-        return send({ ...setup, state: "done", target });
+        if (setup.directory === third.original) {
+          assert.equal(setup.destination, "lab");
+          assert.deepEqual(body(), { token: "fixture", relay: true, board: false });
+          folders.push(third);
+        } else {
+          assert.deepEqual(body(), { token: "fixture", relay: true, board: true });
+          folders = [target, { id: "t2", machine: "m1", path: "/home/dev/code/second" }];
+        }
+        const steps = setup.steps.map((step) => ({ ...step, status: "ok" }));
+        return send({ ...setup, steps, state: "done", target: setup.directory === third.original ? third : target });
       case "/api/ssh/machines/m1/folders/t1/check":
         if (staleFolder) return send({ error: "stale_profile" }, 409);
         return absent ? send({ error: "remote_directory_unavailable" }, 422) : send(undefined, 204);
@@ -228,7 +232,7 @@ try {
   const dialog = page.locator("dialog.remote-add[open]");
   const ssh = dialog.getByRole("textbox", { name: "SSH target" });
   const dir = dialog.getByRole("textbox", { name: "Working directory" });
-  const test = dialog.getByRole("button", { name: /^Test/ });
+  const test = dialog.getByRole("button", { name: /^(Add|Try again)$/ });
   const focused = (locator) => locator.evaluate((node) => node === document.activeElement);
   const fill = (locator, value) => locator.fill(value);
   const text = (value) => dialog.getByText(value, { exact: false }).first().waitFor();
@@ -298,13 +302,14 @@ try {
   assert.equal(await dialog.getByRole("button", { name: /save|create directory|mkdir/i }).count(), 0);
   outcome = "mfa";
   await test.click();
-  await text("dev@lab.example.invalid → dev@lab.example.invalid:2222");
   await text("complete any sign-in or MFA prompts");
   await text("ssh dev@lab.example.invalid");
   assert.equal((await dialog.innerText()).includes("RAW SSH OUTPUT"), false);
   outcome = "confirm";
   await test.click();
-  await text("including deleting cards");
+  await text("dev@lab.example.invalid → dev@lab.example.invalid:2222");
+  await text("Agents can read, edit and delete any card in this profile.");
+  await text("needs your OK");
   const cancelled = page.waitForResponse((r) => r.url().endsWith("/cancel"));
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await cancelled;
@@ -384,10 +389,16 @@ try {
   await fill(ssh, "lab");
   await fill(dir, "~/code/app");
   await test.evaluate((node) => { node.click(); node.click(); });
-  const grant = dialog.getByRole("button", { name: "Grant full board access and save" });
+  const grant = dialog.getByRole("button", { name: "Allow and add" });
   await grant.waitFor();
   await grant.evaluate((node) => { node.click(); node.click(); });
-  await text("Registered /home/dev/code/app.");
+  await text("Agents can now work in /home/dev/code/app on lab");
+  const summary = dialog.getByRole("button", { name: "6 connection checks passed" });
+  assert.equal(await summary.getAttribute("aria-expanded"), "false");
+  await summary.press("Enter");
+  assert.equal(await summary.getAttribute("aria-expanded"), "true");
+  await text("x86_64");
+  await summary.press("Enter");
   await text("Not installed");
   await text("Signed out");
   const actionDialog = page.locator("dialog.remote-setup[open]");
@@ -624,14 +635,36 @@ try {
   await dir.fill("~/code/missing");
   await test.press("Enter");
   await text("Choose an existing directory before saving or launching.");
-  await dialog.getByRole("button", { name: "Test again", exact: true }).waitFor();
+  await dialog.getByRole("button", { name: "Try again", exact: true }).waitFor();
   assert.equal(await ssh.inputValue(), "lab");
   assert.equal(await ssh.evaluate((node) => node.readOnly), true, "a failed setup keeps the SSH target locked");
   await dir.fill(third.original);
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 360, height: 480 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  outcome = "confirm";
   await test.press("Enter");
+  const board = dialog.getByRole("switch", { name: "Let agents use the board" });
+  assert.equal(await board.getAttribute("aria-checked"), "true");
+  const bodyArea = dialog.locator(".dialog-body");
+  assert.equal(await bodyArea.evaluate((node) => node.scrollWidth <= node.clientWidth), true);
+  assert.equal(await dialog.locator(".remote-target-box .remote-machine").evaluate((node) =>
+    node.scrollWidth <= node.clientWidth), true);
+  assert.equal(await dialog.getByRole("img", { name: "Checking…" }).evaluate((node) =>
+    getComputedStyle(node).animationName), "none");
+  assert.equal(await grant.evaluate((node) => node.getBoundingClientRect().bottom <= innerHeight), true);
+  await board.press("Space");
+  assert.equal(await board.getAttribute("aria-checked"), "false");
+  await grant.evaluate((node) => { node.click(); node.click(); });
+  await text("Grant board access before launching agents here.");
+  assert.equal(await dialog.getByText("Agents can now work in", { exact: false }).count(), 0);
+  assert.equal(confirms, 2);
+  assert.equal(await bodyArea.evaluate((node) => node.scrollTop), 0);
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
   assert.equal(await focused(addFolder), true);
+  await page.setViewportSize(viewport);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await hostRow.getByText(third.path, { exact: true }).waitFor();
   assert.equal(await hostRow.getByRole("list", { name: "Directories on this machine" }).getByRole("listitem").count(), 3);
   assert.equal(await settings.locator(".remote-folder-row").count(), 2);

@@ -101,8 +101,14 @@ provider pages through `liveRemote.openSignIn`. The browser offers a link that
 stays available if its popup is blocked. A confirmed tool change can be
 followed again from its machine row after closing the action dialog.
 
-Setup follows the shared store's attempt. `canResume()` indicates whether a lost
-attempt can still be read. Directory completion calls
+Setup follows the shared store's attempt. After **Add**, the dialog replaces the
+fields with the resolved target and connection checks. **Allow and add** submits
+the requested permissions, with an optional board trust switch when both
+permissions are requested. Ready shows the saved directory and expandable
+checks above the readiness panel. Failed attempts restore the entered values for
+**Try again**. A resumable lost attempt offers **Check setup status**.
+
+Directory completion calls
 `liveRemote.suggestDirectories(machine, prefix, { signal })` only for a matching
 saved machine whose cached state shows a ready link.
 

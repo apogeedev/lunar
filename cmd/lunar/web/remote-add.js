@@ -1,5 +1,5 @@
 import { liveRemote } from "./adapter.js";
-import { button, dismissOutside, el } from "./dom.js";
+import { ARROW, button, dismissOutside, el, icon } from "./dom.js";
 import { holdBusy, switchActive } from "./platform.js";
 import { completion, directoryCompletion } from "./remote-add-model.js";
 import { createRemoteRuntimes, machineName } from "./remote-runtimes.js";
@@ -8,12 +8,14 @@ import { createRemoteTargets } from "./remote-targets.js";
 const STEPS = {
   resolve: "Resolve SSH target",
   connect: "Connect over SSH",
-  relay: "Check Linux and CPU compatibility",
+  relay: "Check Linux and CPU",
   directory: "Check working directory",
   install: "Connect Lunar relay",
   save: "Register directory",
 };
 const STATUS = { pending: "Waiting", running: "Checking…", ok: "Passed", failed: "Failed", skipped: "Skipped" };
+const CHECK = "M3.5 8.5l3 3 6-7";
+const SERVER = "M3 2.5h10a1 1 0 0 1 1 1V6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1ZM3 9h10a1 1 0 0 1 1 1v2.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V10a1 1 0 0 1 1-1ZM4 4.75h1M4 11.25h1";
 const TERMINAL = ["done", "failed", "cancelled", "expired"];
 const composing = (event) => event.isComposing || event.keyCode === 229;
 
@@ -42,6 +44,30 @@ function field(id, label, placeholder, value, onAccept) {
   return { node, input, show, atEnd };
 }
 
+function checkMark() {
+  return icon(CHECK, 10, 2.4, { "stroke-linecap": "round", "stroke-linejoin": "round" });
+}
+
+function connectionChecks(steps, arch, confirming) {
+  return el("ol", { class: "remote-steps", "aria-label": "Connection checks" }, ...steps.map(({ id, status }) => {
+    const needsApproval = confirming && id === "install" && status === "pending";
+    if (needsApproval) status = "running";
+    const mark = el("span", { class: "remote-check-mark", "data-status": status, role: "img", "aria-label": STATUS[status] ?? status });
+    if (status === "ok") mark.append(checkMark());
+    if (status === "failed") mark.textContent = "!";
+    if (status === "skipped") mark.textContent = "–";
+    const detail = needsApproval ? "needs your OK" : id === "relay" ? arch : "";
+    return el("li", {}, mark, el("span", {}, STEPS[id] ?? id), el("span", { class: "remote-check-detail" }, detail));
+  }));
+}
+
+function targetBox(view, destination, directory) {
+  return el("div", { class: "remote-target-box" },
+    el("span", { class: "remote-target-icon" }, icon(SERVER, 16, 1.4, { "stroke-linejoin": "round" })),
+    el("div", {}, el("p", { class: "mono remote-machine" }, machineName(view, view?.destination ?? destination)),
+      el("p", { class: "mono remote-target-directory" }, view?.target?.path ?? view?.directory ?? directory)));
+}
+
 // One controller per page. open() is shared by the launcher and Settings.
 // A caller can receive the persisted target once for its own selection.
 export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRuntimes({ client }), onSaved = () => {} } = {}) {
@@ -60,12 +86,24 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
     const guide = el("div", { class: "remote-guide", hidden: "", tabindex: "-1" });
     const runtimeSlot = el("div");
     const live = el("p", { class: "visually-hidden", role: "status" });
-    const test = el("button", { type: "submit", class: "primary" }, "Test connection");
-    const close = button("Cancel", {}, dismiss);
-    const form = el("form", { class: "dialog-body", novalidate: "" }, ssh.node, dir.node, guide, runtimeSlot, live,
-      el("div", { class: "remote-actions" }, close, test));
-    const dialog = el("dialog", { class: "remote-add", "aria-labelledby": "remote-add-title" },
-      el("div", { class: "dialog-strip" }, el("h2", { id: "remote-add-title" }, machine ? "Add folder on this machine" : "Add remote target")), form);
+    const test = el("button", { type: "submit", class: "primary" }, "Add");
+    const allow = button("Allow and add", { class: "primary", hidden: "" }, confirm);
+    const close = button("Cancel", { class: "remote-cancel" }, dismiss);
+    const closeIcon = button("", { class: "close", "aria-label": "Close" }, dismiss);
+    closeIcon.append(icon("M4.5 4.5l7 7m0-7-7 7", 12, 1.6, { "stroke-linecap": "round" }));
+    const footerStatus = el("p", { class: "remote-footer-status", hidden: "" });
+    const fields = el("div", { class: "remote-fields" }, ssh.node, dir.node);
+    const boardSwitch = button("", { class: "switch", role: "switch", "aria-labelledby": "remote-board-label",
+      "aria-describedby": "remote-board-help", "aria-checked": "true" }, () => {
+      boardAllowed = !boardAllowed;
+      boardSwitch.setAttribute("aria-checked", String(boardAllowed));
+    });
+    const body = el("div", { class: "dialog-body" }, fields, guide, runtimeSlot, live);
+    const form = el("form", { class: "remote-add-form", novalidate: "" }, body,
+      el("div", { class: "remote-actions" }, footerStatus, close, test, allow));
+    const dialog = el("dialog", { class: "remote-add remote-add-target", "aria-labelledby": "remote-add-title" },
+      el("div", { class: "dialog-strip" }, el("h2", { id: "remote-add-title" },
+        machine ? "Add folder on this machine" : "Add remote target"), closeIcon), form);
     const targets = createRemoteTargets({ client, onChange: paint });
     let aliases = [];
     let pending = null;
@@ -77,6 +115,9 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
     let ime = false;
     let rendered = "";
     let boardDeclined = false;
+    let boardAllowed = true;
+    let arch = "";
+    let checksExpanded = false;
     const unsubscribe = runtimes.subscribe(paintRuntimes);
 
     function paintRuntimes() {
@@ -136,22 +177,25 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
       return TERMINAL.includes(phase) || (phase === "lost" && error?.code === "setup_not_found");
     }
 
-    function confirmButtons(asked) {
-      const actions = [];
-      if (asked.board) {
-        actions.push(button("Grant full board access and save", { class: "primary" }, () => {
-          boardDeclined = false;
-          attempt.confirm({ relay: Boolean(asked.relay), board: true });
-        }));
+    function confirm() {
+      const { phase, view, busy } = attempt.state();
+      if (phase !== "confirm" || !view?.confirm || busy) return;
+      const { relay, board } = view.confirm;
+      boardDeclined = Boolean(relay && board && !boardAllowed);
+      attempt.confirm(board && !boardDeclined ? { relay: Boolean(relay), board: true } : { relay: true });
+    }
+
+    function accessCard({ relay, board }) {
+      const card = el("section", { class: "remote-access" });
+      if (relay) card.append(el("h3", {}, "Lunar needs to run a small relay on this machine"),
+        el("p", {}, "This allows relaying agent information (conversations, prompts) to and from Lunar."));
+      if (board) {
+        const label = el(relay ? "p" : "h3", { id: "remote-board-label" }, "Let agents use the board");
+        const help = el("p", { id: "remote-board-help" }, "Agents can read, edit and delete any card in this profile.");
+        if (relay) card.append(el("div", { class: "remote-board-choice" }, el("div", {}, label, help), boardSwitch));
+        else card.append(label, help);
       }
-      if (asked.relay) {
-        actions.push(button(asked.board ? "Allow relay and save without board access" : "Allow relay and save",
-          asked.board ? {} : { class: "primary" }, () => {
-            boardDeclined = asked.board === true;
-            attempt.confirm({ relay: true });
-          }));
-      }
-      return actions;
+      return card;
     }
 
     function paint() {
@@ -174,31 +218,61 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
       const focused = document.activeElement;
       const inGuide = guide.contains(focused);
       const editing = canTestAgain(state) && !saved;
-      dir.input.readOnly = !editing;
-      ssh.input.readOnly = Boolean(machine) || !editing;
-      test.hidden = saved;
-      test.disabled = !editing;
-      test.textContent = editing ? "Test again" : "Test connection";
+      const confirming = phase === "confirm" && Boolean(view?.confirm);
+      const checking = ["starting", "testing", "connecting"].includes(phase);
+      const relayArch = view?.confirm?.relay?.arch;
+      if (relayArch) arch = relayArch === "amd64" ? "x86_64" : relayArch;
+      fields.hidden = !editing;
+      test.hidden = !editing;
+      test.textContent = "Try again";
+      allow.hidden = !confirming;
+      allow.disabled = Boolean(busy);
+      boardSwitch.disabled = Boolean(busy);
+      close.className = saved ? "primary" : "remote-cancel";
       close.textContent = saved ? "Done" : "Cancel";
+      footerStatus.hidden = !checking && !busy;
+      footerStatus.textContent = busy === "confirm" ? "Applying your choice…" : "Checking the machine…";
       guide.hidden = false;
       const problem = view?.problem ?? view?.steps?.find((step) => step.problem)?.problem ?? error;
       ssh.input.setAttribute("aria-invalid", String(problem?.code === "invalid_destination"));
       dir.input.setAttribute("aria-invalid", String(problem?.code === "invalid_directory" || problem?.remedy === "edit_directory"));
       const status = saved ? `Registered ${view.target.path}.`
         : phase === "lost" ? "Lunar couldn’t read the setup result."
-        : phase === "expired" ? "This setup expired. Test again."
+        : phase === "expired" ? "This setup expired. Try again."
         : phase === "cancelled" ? "Setup cancelled."
-        : phase === "confirm" && !busy ? "Review access before saving."
-        : busy ? "Applying your choice…"
+        : busy === "confirm" ? "Applying your choice…"
+        : confirming ? "Review access before saving."
         : phase === "connecting" ? "Connecting the Lunar relay…"
         : phase === "failed" ? "Remote target couldn’t be saved."
-        : "Testing the connection…";
-      const name = machineName(view, ssh.input.value);
-      const nodes = [el("p", { class: "mono remote-machine" }, name), el("p", {}, status)];
-      if (view?.steps?.length) {
-        nodes.push(el("ol", { class: "remote-steps", "aria-label": "Connection checks" }, ...view.steps.map((step) =>
-          el("li", {}, STEPS[step.id] ?? step.id, el("span", {}, STATUS[step.status] ?? step.status)))));
+        : "Checking the machine…";
+      const nodes = [];
+      if (saved) {
+        nodes.push(el("div", { class: "remote-added" },
+          el("span", { class: "remote-check-mark", "data-status": "ok", "aria-hidden": "true" }, checkMark()),
+          el("div", {}, el("h3", {}, "Remote target added"), el("p", {},
+            boardDeclined ? "Saved " : "Agents can now work in ", el("span", { class: "mono" }, view.target.path),
+            boardDeclined ? ". Grant board access before launching agents here." : ` on ${view.destination}`))));
       }
+      if (!editing) nodes.push(targetBox(view, ssh.input.value, dir.input.value));
+      const steps = view?.steps ?? (checking ? Object.keys(STEPS).map((id) =>
+        ({ id, status: id === "resolve" ? "running" : "pending" })) : []);
+      if (steps.length || saved) {
+        const checks = connectionChecks(steps, arch, confirming);
+        if (saved) {
+          const passed = steps.filter(({ status }) => status === "ok").length;
+          checks.id = "remote-connection-checks";
+          checks.hidden = !checksExpanded;
+          const summary = button("", { class: "remote-check-summary", "aria-expanded": String(checksExpanded),
+            "aria-controls": checks.id }, () => {
+            checksExpanded = !checksExpanded;
+            checks.hidden = !checksExpanded;
+            summary.setAttribute("aria-expanded", String(checksExpanded));
+          });
+          summary.append(icon(ARROW, 9, 1.8), `${passed} connection ${passed === 1 ? "check" : "checks"} passed`);
+          nodes.push(el("div", {}, summary, checks));
+        } else nodes.push(checks);
+      }
+      if (editing || phase === "lost") nodes.push(el("p", {}, status));
       if (problem) {
         nodes.push(el("p", { class: "notice" }, problem.message));
         if (problem.remedy === "edit_directory") nodes.push(el("p", {}, "Choose an existing directory before saving or launching."));
@@ -209,18 +283,15 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
           nodes.push(el("p", {}, guidance), el("code", { class: "remote-command" }, problem.command));
         }
       }
-      if (phase === "confirm" && view.confirm) {
-        const { relay, board } = view.confirm;
-        if (relay) nodes.push(el("p", {}, `Allow Lunar to install, start and upgrade its ${relay.arch} relay on this machine for this profile.`));
-        if (board) nodes.push(el("p", { class: "remote-warning" }, el("strong", {}, "Full delegated bdd access."),
-          " Agents and other programs running under this account can read and change any card in this profile, including deleting cards."));
-        if (!busy) nodes.push(el("div", { class: "remote-actions" }, ...confirmButtons(view.confirm)));
-      }
+      if (confirming) nodes.push(accessCard(view.confirm));
       if (phase === "lost" && attempt.canResume()) nodes.push(button("Check setup status", {}, () => attempt.resume()));
-      if (saved && boardDeclined) nodes.push(el("p", {}, "Grant board access before launching agents here."));
       guide.replaceChildren(...nodes);
+      if (phase === "starting" || editing || saved) body.scrollTop = 0;
       report(problem?.message ?? status);
-      if (focusGuide || inGuide && focused !== guide) guide.focus({ preventScroll: true });
+      if (focused === boardSwitch && confirming && !busy) boardSwitch.focus({ preventScroll: true });
+      else if (focusGuide || (inGuide && focused !== guide) || (focused === allow && (busy || !confirming))) {
+        guide.focus({ preventScroll: true });
+      }
       focusGuide = false;
     }
 
@@ -228,7 +299,7 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
       if (attempt && canTestAgain(attempt.state()) && !saved) {
         attempt = null;
         guide.hidden = true;
-        test.textContent = "Test connection";
+        test.textContent = "Add";
         for (const { input } of [ssh, dir]) input.removeAttribute("aria-invalid");
         report("");
       }
@@ -274,6 +345,11 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
       ssh.show();
       focusGuide = true;
       boardDeclined = false;
+      boardAllowed = true;
+      boardSwitch.setAttribute("aria-checked", "true");
+      arch = "";
+      checksExpanded = false;
+      rendered = "";
       attempt = targets.add(ssh.input.value, dir.input.value);
       paint();
     });

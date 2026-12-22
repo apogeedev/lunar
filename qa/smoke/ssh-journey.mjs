@@ -205,8 +205,8 @@ try {
       assert.equal(await directory.evaluate((node) => node === document.activeElement), true);
       await directory.fill("~/project");
       assert.deepEqual(writes, [], "typing and accepting a fresh alias does not connect");
-      await setup.getByRole("button", { name: /^Test/ }).click();
-      await setup.getByRole("button", { name: "Grant full board access and save" }).click();
+      await setup.getByRole("button", { name: "Add", exact: true }).click();
+      await setup.getByRole("button", { name: "Allow and add" }).click();
       await setup.getByRole("button", { name: "Done", exact: true }).click();
       await setup.waitFor({ state: "hidden" });
       assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "remote:project");

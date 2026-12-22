@@ -38,11 +38,12 @@ opening a board. Lunar transfers the matching payload over SSH.
    relative to the remote account's home. Enter spaces directly. Lunar treats
    the field as a path, so shell variables and globs stay literal. The
    machine resolves links and checks access. `~otheruser` is unsupported.
-4. Choose **Test connection** and verify the destination. Review
+4. Choose **Add** and verify the resolved destination. Review
    [what board trust allows](#board-trust-and-privacy) before granting it.
-   When asked for relay permission and board trust, choose **Grant full board
-   access and save** to enable launches, or **Allow relay and save without board
-   access** to save the folder with launches blocked.
+   When asked for relay permission and board trust, leave **Let agents use the
+   board** on to enable launches, or turn it off to save the folder with
+   launches blocked. Choose **Allow and add** to save. The dialog shows the
+   saved directory and remote tool readiness. Choose **Done** to close it.
 
 Saved machines start collapsed in Settings. Opening Settings shows cached
 information. Use the machine's refresh icon to check the connection and tools.
