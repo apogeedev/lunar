@@ -1,5 +1,6 @@
 import { liveRemote } from "./adapter.js";
 import { button, el } from "./dom.js";
+import { remoteClose } from "./remote-dialog.js";
 import { holdBusy } from "./platform.js";
 import { describeError } from "./remote-model.js";
 
@@ -12,12 +13,12 @@ export function createRemoteMachines(runtimes, repaint, client = liveRemote) {
   function confirm(opener, label, message) {
     const owner = opener?.closest("dialog");
     const key = opener?.dataset.focus;
-    const dialog = el("dialog", { class: "remote-add", "aria-label": label });
-    const cancel = button("Cancel", {}, () => dialog.close());
+    const dialog = el("dialog", { class: "remote-add remote-setup", "aria-label": label });
+    const cancel = button("Cancel", { class: "remote-cancel" }, () => dialog.close());
     const accept = button(label, { class: "primary" }, () => dialog.close("confirmed"));
-    dialog.append(el("div", { class: "dialog-strip" }, el("h2", {}, label)),
-      el("div", { class: "dialog-body" }, el("p", {}, message),
-        el("div", { class: "remote-actions" }, cancel, accept)));
+    dialog.append(el("div", { class: "dialog-strip" }, el("h2", {}, label), remoteClose(() => dialog.close())),
+      el("div", { class: "dialog-body remote-setup-body" }, el("p", {}, message)),
+      el("div", { class: "remote-actions" }, cancel, accept));
     document.body.append(dialog);
     dialog.showModal();
     cancel.focus();

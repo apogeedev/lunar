@@ -2,7 +2,8 @@ import { liveRemote } from "./adapter.js";
 import { ARROW, button, dismissOutside, el, icon } from "./dom.js";
 import { holdBusy, switchActive } from "./platform.js";
 import { completion, directoryCompletion } from "./remote-add-model.js";
-import { createRemoteRuntimes, machineName } from "./remote-runtimes.js";
+import { checkMark, remoteClose, targetBox } from "./remote-dialog.js";
+import { createRemoteRuntimes } from "./remote-runtimes.js";
 import { createRemoteTargets } from "./remote-targets.js";
 
 const STEPS = {
@@ -14,8 +15,6 @@ const STEPS = {
   save: "Register directory",
 };
 const STATUS = { pending: "Waiting", running: "Checking…", ok: "Passed", failed: "Failed", skipped: "Skipped" };
-const CHECK = "M3.5 8.5l3 3 6-7";
-const SERVER = "M3 2.5h10a1 1 0 0 1 1 1V6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1ZM3 9h10a1 1 0 0 1 1 1v2.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V10a1 1 0 0 1 1-1ZM4 4.75h1M4 11.25h1";
 const TERMINAL = ["done", "failed", "cancelled", "expired"];
 const composing = (event) => event.isComposing || event.keyCode === 229;
 
@@ -44,10 +43,6 @@ function field(id, label, placeholder, value, onAccept) {
   return { node, input, show, atEnd };
 }
 
-function checkMark() {
-  return icon(CHECK, 10, 2.4, { "stroke-linecap": "round", "stroke-linejoin": "round" });
-}
-
 function connectionChecks(steps, arch, confirming) {
   return el("ol", { class: "remote-steps", "aria-label": "Connection checks" }, ...steps.map(({ id, status }) => {
     const needsApproval = confirming && id === "install" && status === "pending";
@@ -59,13 +54,6 @@ function connectionChecks(steps, arch, confirming) {
     const detail = needsApproval ? "needs your OK" : id === "relay" ? arch : "";
     return el("li", {}, mark, el("span", {}, STEPS[id] ?? id), el("span", { class: "remote-check-detail" }, detail));
   }));
-}
-
-function targetBox(view, destination, directory) {
-  return el("div", { class: "remote-target-box" },
-    el("span", { class: "remote-target-icon" }, icon(SERVER, 16, 1.4, { "stroke-linejoin": "round" })),
-    el("div", {}, el("p", { class: "mono remote-machine" }, machineName(view, view?.destination ?? destination)),
-      el("p", { class: "mono remote-target-directory" }, view?.target?.path ?? view?.directory ?? directory)));
 }
 
 // One controller per page. open() is shared by the launcher and Settings.
@@ -89,8 +77,7 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
     const test = el("button", { type: "submit", class: "primary" }, "Add");
     const allow = button("Allow and add", { class: "primary", hidden: "" }, confirm);
     const close = button("Cancel", { class: "remote-cancel" }, dismiss);
-    const closeIcon = button("", { class: "close", "aria-label": "Close" }, dismiss);
-    closeIcon.append(icon("M4.5 4.5l7 7m0-7-7 7", 12, 1.6, { "stroke-linecap": "round" }));
+    const closeIcon = remoteClose(dismiss);
     const footerStatus = el("p", { class: "remote-footer-status", hidden: "" });
     const fields = el("div", { class: "remote-fields" }, ssh.node, dir.node);
     const boardSwitch = button("", { class: "switch", role: "switch", "aria-labelledby": "remote-board-label",

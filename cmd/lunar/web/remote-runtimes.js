@@ -1,5 +1,6 @@
 import { liveRemote, pageSignal } from "./adapter.js";
-import { button, el } from "./dom.js";
+import { button, el, icon } from "./dom.js";
+import { checkMark, remoteClose, targetBox } from "./remote-dialog.js";
 import { host, profile, switchActive } from "./platform.js";
 import { describeError, describeReadiness } from "./remote-model.js";
 import { createAttempt, createRemoteTargets } from "./remote-targets.js";
@@ -13,11 +14,20 @@ const STATUS = {
   unverified: "The result needs a fresh check.", manual: "Continue in a terminal.",
 };
 
-export function machineName(view, destination = view?.destination) {
-  const { user, host, port } = view?.canonical ?? {};
-  if (!host) return destination;
-  const address = !port || port === 22 ? host : `${host.includes(":") ? `[${host}]` : host}:${port}`;
-  return `${destination} → ${user}@${address}`;
+function directUpdate(op, plan) {
+  return op.row.kind === "update" && plan?.action === "update"
+    && (plan.packages ?? []).every(({ name }) => name === plan.package);
+}
+
+function updateProgress(phase, busy, preparing) {
+  if (phase === "starting" || preparing) return "Checking";
+  if (phase === "running" || busy === "confirm") return "Updating";
+  return "";
+}
+
+function activityMark(status, size) {
+  return el("span", { class: "remote-check-mark", "data-status": status, "aria-hidden": "true" },
+    ...(status === "ok" ? [checkMark(size)] : []));
 }
 
 function commands(lines) {
@@ -56,6 +66,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
   const listeners = new Set();
   const operations = new Map();
   const needsCheck = new Set();
+  const updated = new Map();
   const refreshing = new Set();
   const notify = () => { for (const listener of listeners) listener(); };
   const targets = createRemoteTargets({ client, profile, onChange: notify });
@@ -71,6 +82,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
   }, { once: true });
 
   async function check(id) {
+    updated.delete(id);
     const result = await targets.check(id);
     if (result.status === "done" && machine(id)?.readiness.current && !machine(id)?.readiness.problem) {
       needsCheck.delete(id);
@@ -99,13 +111,24 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
       [...readiness.tools, ...readiness.runtimes].find((row) => row.id === base.id) ?? base);
     const op = operations.get(id);
     const checking = readiness.checking;
+    const { phase, busy, view } = op?.attempt?.state() ?? {};
+    const preparing = phase === "confirm" && !op.autoConfirmed && directUpdate(op, view?.plan);
+    const progress = op?.row.kind === "update" ? updateProgress(phase, busy, preparing) : "";
     const canChange = readiness.current && !checking && !readiness.problem && !needsCheck.has(id) && !op;
     const action = (kind, row) => button(TITLES[kind], {
       "aria-label": `${TITLES[kind]} ${row.name}`, "data-focus": `remote:${id}:${row.id}:${kind}`,
       "data-focus-fallback": `settings-remote-${id}`,
     }, (event) => open(entry, { ...row, kind }, event.currentTarget));
-    return el("div", { class: "remote-readiness" },
-      el("h3", {}, "tmux and runtimes"),
+    const heading = el("div", { class: "remote-readiness-heading" }, el("h3", {}, "Tools on this machine"));
+    if (showCheck) {
+      const again = button(icon("M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3", 12, 1.6,
+        { "stroke-linecap": "round", "stroke-linejoin": "round" }),
+        { class: "remote-check-again", "data-focus": `remote:${id}:check`, ...(checking ? { "aria-disabled": "true" } : {}) },
+        () => { if (!checking) check(id); });
+      again.append("Check again");
+      heading.append(again);
+    }
+    return el("div", { class: "remote-readiness" }, heading,
       el("p", { role: "status" }, checking ? "Checking the remote environment…"
         : needsCheck.has(id) ? "Check the machine to verify the last change."
         : readiness.problem?.message ?? (readiness.state === "known" && !readiness.current
@@ -114,28 +137,37 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
       el("ul", {}, ...rows.map((row) => {
         const actions = [];
         const guidance = [];
+        const ready = row.state === "ready" && !needsCheck.has(id);
+        const upToDate = ready && row.version && updated.get(id)?.get(row.id) === row.version;
+        if (op?.row.id === row.id && progress) {
+          actions.push(el("span", { class: "remote-tool-progress", role: "status" },
+            activityMark("running"), `${progress}…`));
+        } else if (upToDate) {
+          actions.push(el("button", { type: "button", disabled: "", class: "remote-up-to-date" }, checkMark(12), "Up to date"));
+        }
         if (canChange) {
           const kind = row.action?.kind;
           if (["install", "update", "sign_in"].includes(kind)) actions.push(action(kind, row));
-          if (row.version && ["ready", "signed_out"].includes(row.state)) actions.push(action("update", row));
-          if (row.reason === "interpreter_missing" || row.reason === "environment" || row.state === "missing") {
-            guidance.push(el("p", {}, "If it is already installed, check the executable and its interpreter on the remote account’s PATH, then check again."),
-              ...commands([`ssh ${entry.destination}`]));
-          }
+          if (!upToDate && row.version && ["ready", "signed_out"].includes(row.state)) actions.push(action("update", row));
         }
-        return el("li", { "data-id": row.id },
+        if (readiness.current && (row.reason === "interpreter_missing" || row.reason === "environment" || row.state === "missing")) {
+          const hint = row.state === "missing"
+            ? el("p", {}, "Already installed? Make sure ", el("code", {}, row.id),
+              " is on the remote PATH, then check again.")
+            : el("p", {}, "If it is already installed, check the executable and its interpreter on the remote account’s PATH, then check again.");
+          guidance.push(hint, ...commands([`ssh ${entry.destination}`]));
+        }
+        return el("li", { "data-id": row.id, class: ready ? "ready" : "" },
           el("div", { class: "runtime-line" }, el("strong", {}, row.name),
-            el("span", { class: "mono runtime-version" }, row.version || "—"),
+            el("span", { class: "mono runtime-version" }, row.version),
             el("span", { class: "runtime-status" }, needsCheck.has(id) && row.state === "ready" ? "Last known ready" : row.status),
-            ...actions),
+            el("div", { class: "remote-tool-actions" }, ...actions)),
           ...(row.message ? [el("p", {}, row.message)] : []),
           ...guidance);
       })),
-      el("div", { class: "remote-actions" },
-        ...(op ? [button(`View ${op.row.name} setup`, { "data-focus": `remote:${id}:operation` },
-          (event) => show(op, event.currentTarget))] : []),
-        ...(showCheck ? [button("Check readiness again", { "data-focus": `remote:${id}:check`, ...(checking ? { "aria-disabled": "true" } : {}) },
-          () => { if (!checking) check(id); })] : [])));
+      ...(op ? [el("div", { class: "remote-actions" },
+        button(`View ${op.row.name} setup`, { "data-focus": `remote:${id}:operation`, "data-focus-fallback": `settings-remote-${id}` },
+          (event) => show(op, event.currentTarget)))] : []));
   }
 
   function open(entry, row, trigger) {
@@ -143,8 +175,8 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
     if (switchActive() || signal.aborted || active || operations.has(id) || !machine(id)?.readiness.current) return;
     const op = { id, entry, row, signIn: row.kind === "sign_in", opened: new Set(), answered: new Set() };
     operations.set(id, op);
+    if (row.kind === "update") updated.get(id)?.delete(row.id);
     show(op, trigger);
-    notify();
     if (op.signIn) {
       op.loading = true;
       render(op);
@@ -156,6 +188,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
         render(op);
       });
     } else start(op);
+    notify();
   }
 
   function start(op, method) {
@@ -166,7 +199,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
     op.notice = "";
     op.opened.clear();
     op.answered.clear();
-    op.attempt = createAttempt({
+    const attempt = op.attempt = createAttempt({
       start: async () => {
         const view = signIn ? await client.startSignIn(id, row.id, method) : await client.planChange(id, row.id);
         if (view.machine !== id || (signIn ? view.runtime : view.plan?.tool) !== row.id) throw new Error("Unexpected machine or tool");
@@ -179,10 +212,22 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
       cancel: signIn ? (flow) => client.cancelSignIn(flow, nonce) : client.cancelChange,
       working: ["running"], every: signIn ? 1000 : 2000,
       explain: (error) => describeError(error, op.entry.destination),
-      onChange: () => render(op),
+      onChange: () => {
+        render(op);
+        if (row.kind === "update") notify();
+      },
       onEnd: (view) => {
         if (signal.aborted) return;
         if (!signIn && (op.attempt.state().phase === "lost" || ["change_unknown", "change_unverified"].includes(view?.problem?.code))) needsCheck.add(id);
+        if (row.kind === "update") {
+          const { phase } = attempt.state();
+          const version = phase === "done" ? view?.result?.after
+            : phase === "current" ? view?.result?.after || view?.plan?.version || row.version : "";
+          if (version) {
+            if (!updated.has(id)) updated.set(id, new Map());
+            updated.get(id).set(row.id, version);
+          }
+        }
         if (view) targets.reread(id);
         notify();
       },
@@ -190,7 +235,14 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
     op.sendAnswer = (flow, question, value) => client.answerSignIn(flow, nonce, question, value);
     op.openNative = (flow) => client.openSignIn(flow, nonce);
     render(op);
-    op.attempt.begin();
+    attempt.begin().then(() => {
+      const { phase, view } = attempt.state();
+      if (!signal.aborted && !switchActive() && op.attempt === attempt && operations.get(id) === op
+        && active?.op === op && active.dialog.open && phase === "confirm" && directUpdate(op, view.plan)) {
+        op.autoConfirmed = true;
+        attempt.confirm();
+      }
+    });
   }
 
   function remove(op) {
@@ -205,19 +257,21 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
     const key = trigger.dataset.focus;
     const content = el("div", { class: "dialog-body remote-setup-body" });
     const title = el("h2", { id: "remote-setup-title", tabindex: "-1" }, `${TITLES[op.row.kind]} ${op.row.name}`);
+    const footer = el("div", { class: "remote-actions" });
+    const closeIcon = remoteClose(() => dialog.close());
+    const live = el("p", { class: "visually-hidden", role: "status" });
     const dialog = el("dialog", { class: "remote-add remote-setup", "aria-labelledby": title.id },
-      el("div", { class: "dialog-strip" }, title), content);
+      el("div", { class: "dialog-strip" }, title, closeIcon), content, footer, live);
     op.lifetime = new AbortController();
-    active = { op, dialog, content, title, rendered: "" };
+    active = { op, dialog, content, footer, closeIcon, live, title, rendered: "" };
     dialog.addEventListener("close", async () => {
       active = null;
       op.lifetime.abort();
       content.replaceChildren(); // drop any codes and inputs immediately
       dialog.remove();
-      function restoreFocus() {
-        const fallback = parent?.querySelector(`[data-focus="remote:${CSS.escape(op.id)}:check"]`);
-        (parent?.querySelector(`[data-focus="${CSS.escape(key)}"]`) ?? fallback)?.focus({ preventScroll: true });
-      }
+      const find = (focus) => parent?.querySelector(`[data-focus="${CSS.escape(focus)}"]`);
+      const fallback = () => find(`remote:${op.id}:check`) ?? find(`settings-remote-${op.id}`);
+      const restoreFocus = () => (find(key) ?? find(`remote:${op.id}:operation`) ?? fallback())?.focus({ preventScroll: true });
       restoreFocus();
       const { phase, busy } = op.attempt?.state() ?? {};
       if (!op.signIn && (phase === "running" || phase === "lost" && op.attempt.canResume() || busy === "confirm")) return;
@@ -225,8 +279,9 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
       const after = op.attempt?.state();
       if (op.signIn && !signal.aborted && (["confirm", "running"].includes(after?.phase) || op.attempt?.canResume())) return;
       const focused = document.activeElement;
+      const restore = focused === fallback() || focused?.dataset.focus === `remote:${op.id}:operation`;
       remove(op);
-      if (!focused?.isConnected || focused?.dataset.focus === `remote:${op.id}:check`) restoreFocus();
+      if (restore || !focused?.isConnected) restoreFocus();
     });
     dialog.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && (event.isComposing || event.keyCode === 229)) event.preventDefault();
@@ -302,22 +357,49 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
 
   function render(op) {
     if (active?.op !== op || !active.dialog.open || signal.aborted) return;
-    const { content, dialog, title } = active;
+    const { content, footer, closeIcon, live, dialog, title } = active;
     const { phase, view, error, busy } = op.attempt?.state() ?? {};
     const signature = JSON.stringify([phase, view, error, busy, op.methods, op.loading, op.error, op.notice, [...op.answered]]);
     if (active.rendered === signature) return;
     active.rendered = signature;
-    const focus = content.contains(document.activeElement) && document.activeElement.dataset.focus;
+    const focused = document.activeElement;
+    const focus = dialog.contains(focused) && focused.dataset.focus;
     const identity = view ?? op.methods ?? op.entry;
-    const nodes = [el("p", { class: "mono remote-machine" }, machineName(identity, op.entry.destination))];
+    const update = op.row.kind === "update";
+    const preparing = phase === "confirm" && !op.autoConfirmed && directUpdate(op, view?.plan);
+    const progress = update ? updateProgress(phase, busy, preparing) : "";
+    const complete = update && ["done", "current"].includes(phase);
+    const compact = Boolean(progress || complete);
+    dialog.classList.toggle("remote-setup-compact", compact);
+    closeIcon.hidden = progress === "Updating";
+    const nodes = compact ? [] : [targetBox(identity, op.entry.destination)];
     const actions = [];
+    let announcement = "";
+    if (progress) {
+      announcement = `${progress} ${op.row.name}…`;
+      nodes.push(el("div", { class: "remote-setup-result" },
+        activityMark("running"), el("strong", {}, announcement)));
+    } else if (complete) {
+      const current = phase === "current" || view.result?.outcome === "current";
+      const version = view.result?.after;
+      const summary = current ? `${op.row.name} is already up to date.` : version ? `${op.row.name} is on ` : "Tool change verified on the machine.";
+      const detail = version && !current ? `Updated and checked on ${op.entry.destination}.` : "";
+      const versionLabel = !current && version ? el("span", { class: "mono" }, version) : "";
+      announcement = [summary + (versionLabel ? version : ""), detail].filter(Boolean).join(" ");
+      nodes.push(el("div", { class: "remote-setup-result" },
+        activityMark("ok", 18), el("strong", {}, summary, versionLabel),
+        ...(detail ? [el("p", {}, detail)] : [])));
+    }
+    if (live.textContent !== announcement) live.textContent = announcement;
     const problem = error ?? view?.problem ?? op.error;
     if (problem) nodes.push(el("p", { role: "status", class: "notice" }, problem.message), ...commands([problem.command]));
     if (op.notice) nodes.push(el("p", { role: "status", class: "notice" }, op.notice));
-    if (busy) nodes.push(el("p", { role: "status" }, busy === "cancel" ? "Cancelling…" : "Sending confirmation…"));
-    else if (phase === "done") nodes.push(el("p", { role: "status" }, op.signIn ? "Signed in on the machine."
-      : view?.result?.outcome === "current" ? STATUS.current : "Tool change verified on the machine."));
-    else if (STATUS[phase]) nodes.push(el("p", { role: "status" }, STATUS[phase]));
+    if (!compact) {
+      if (busy) nodes.push(el("p", { role: "status" }, busy === "cancel" ? "Cancelling…" : "Sending confirmation…"));
+      else if (phase === "done") nodes.push(el("p", { role: "status" }, op.signIn ? "Signed in on the machine."
+        : view?.result?.outcome === "current" ? STATUS.current : "Tool change verified on the machine."));
+      else if (STATUS[phase]) nodes.push(el("p", { role: "status" }, STATUS[phase]));
+    }
     if (op.loading) nodes.push(el("p", { role: "status" }, "Loading sign-in methods…"));
     if (view?.disclosure || op.methods?.disclosure) nodes.push(el("p", {}, view?.disclosure ?? op.methods.disclosure));
 
@@ -326,7 +408,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
       if (methods.length) nodes.push(el("div", { class: "actions" }, ...methods.map((method) =>
         button(method.label, { "data-focus": `method:${method.action}` }, () => start(op, method.action)))));
     }
-    if (phase === "confirm") {
+    if (phase === "confirm" && !progress) {
       if (!op.signIn && view.plan) nodes.push(...changeDetails(view.plan));
       const label = op.signIn ? "Confirm sign-in" : `Confirm ${view.plan.action === "install" ? "installation" : "update"}`;
       actions.push(button(label, { class: "primary", "data-focus": "confirm", ...(busy ? { disabled: "" } : {}) },
@@ -349,11 +431,13 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
       }));
     }
     const cancellable = ["starting", "confirm", "running", "lost"].includes(phase) && (op.signIn || phase === "confirm" && !busy);
-    actions.push(button(cancellable ? "Cancel" : "Close", { "data-focus": "close" }, () => dialog.close()));
-    content.replaceChildren(...nodes, el("div", { class: "remote-actions" }, ...actions));
-    if (focus) {
-      (content.querySelector(`[data-focus="${CSS.escape(focus)}"]:not(:disabled)`) ??
-        content.querySelector("[data-focus='answer'], [data-focus^='choice:'], [data-focus='confirm']:not(:disabled)") ??
+    actions.push(button(cancellable || progress === "Checking" ? "Cancel" : "Close",
+      { "data-focus": "close", class: complete ? "primary" : "remote-cancel" }, () => dialog.close()));
+    content.replaceChildren(...nodes);
+    footer.replaceChildren(...actions);
+    if (focus || focused === closeIcon && closeIcon.hidden) {
+      (dialog.querySelector(`[data-focus="${CSS.escape(focus || "close")}"]:not(:disabled)`) ??
+        dialog.querySelector("[data-focus='answer'], [data-focus^='choice:'], [data-focus='confirm']:not(:disabled)") ??
         title).focus({ preventScroll: true });
     }
   }

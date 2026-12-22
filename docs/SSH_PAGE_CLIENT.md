@@ -93,9 +93,14 @@ checks runtime readiness.
 The Add dialog and the expanded machine row under Settings → Targets use the
 same page-scoped `createRemoteRuntimes()` controller. Its `panel(machine)` shows
 tmux and the three runtimes, with readiness and actions keyed by machine ID.
-The action dialogs use the server's confirmation and poll the operation. When
-the attempt settles with a server response, the controller calls
-`store.reread(machine)` so all directories show the latest machine readiness.
+The action dialogs send the plan's token and poll the operation. After the user
+clicks **Update**, the controller confirms automatically if the action is
+`update` and every package listed, if any, is the tool's own package. Installs
+and other plans that require confirmation wait for the user. When the attempt
+settles with a server response, the controller calls `store.reread(machine)` so
+all directories show the latest machine readiness. A ready row displays
+**Up to date** for the version verified by a successful update or a plan with
+nothing newer. The next readiness check clears that state.
 Provider questions and codes stay in the active sign-in dialog. The Mac app opens
 provider pages through `liveRemote.openSignIn`. The browser offers a link that
 stays available if its popup is blocked. A confirmed tool change can be

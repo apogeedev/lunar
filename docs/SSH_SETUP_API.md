@@ -346,9 +346,12 @@ upgrade of the relay does.
 }
 ```
 
-- Before the user confirms, show the machine (`destination`, `canonical`,
-  `plan.system`), `package`, `method`, `scope`, `source`, `prefix` and `packages`.
-  `commands` do the same in a terminal.
+- When the user clicks **Update**, the page sends the plan's token automatically
+  if `plan.action` is `update` and every entry in `plan.packages` (if present)
+  names `plan.package`. Installs and other plans that require confirmation wait
+  for the user to confirm. Show the machine (`destination`, `canonical`,
+  `plan.system`), `package`, `method`, `scope`, `source`, `prefix`, `target` and
+  `packages` before asking. `commands` do the same in a terminal.
 - `state`: `confirm` → `running` → `done`, `unverified` or `failed`; `cancelled` or `expired`
   without a confirmation; or at once `manual` (for the user: show `guidance` and
   `plan.commands`, then check again) or `current` (nothing to do). Poll while

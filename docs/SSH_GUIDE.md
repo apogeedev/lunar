@@ -66,8 +66,10 @@ distribution. Lunar can propose a tmux package change when its SSH account
 already has the required privileges. The relay never invokes `sudo`.
 
 The remote runtime panel offers **Install**, **Update** or **Sign in** as
-applicable. Read the machine, package, scope and source before confirming a tool
-change. Supported Debian and Ubuntu setups can use the user-scoped runtime
+applicable. Clicking **Update** runs an update directly when its plan changes
+only that tool. Installs and updates that change other packages ask for
+confirmation. Read the machine, package, scope and source before confirming.
+Supported Debian and Ubuntu setups can use the user-scoped runtime
 installers. For a manual plan, use the displayed commands or the runtime's
 supported installer or package manager in your own SSH terminal. Refresh the
 machine afterward.

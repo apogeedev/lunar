@@ -48,6 +48,8 @@ try {
   const third = { id: "t3", machine: "m1", path: "/home/dev/code/third", original: "~/code/third" };
   let toolConfirmed = 0, toolPlans = 0, checks = 0, checkAfterFailure = false;
   let change, signIn, signInCancels = 0, signInConfirms = 0;
+  let updatePlan, updateFinished = false, releasePlan, updateCancels = 0;
+  let claudeVersion = "2.9.0";
   let stale = false;
   let remoteTmux = false;
   let absent = false;
@@ -60,7 +62,7 @@ try {
   const readiness = () => ({ ...identity, current: true, found: {
     tools: [!remoteTmux && refreshes < 2 ? { id: "tmux", state: "missing" } : { id: "tmux", state: "ready", version: "3.4" }],
     runtimes: ["claude", "codex", "opencode"].map((id) => ({
-      id, state: signedIn.has(id) ? "ready" : "signed_out", version: "2.9.0",
+      id, state: signedIn.has(id) ? "ready" : "signed_out", version: id === "claude" ? claudeVersion : "2.9.0",
       models: { state: "ready", items: [{ id: model, name: "Remote model", efforts: ["low", "high"], defaultEffort: "high" }] },
     })),
   } });
@@ -196,6 +198,25 @@ try {
         if (toolConfirmed) checkAfterFailure = true;
         return send(readiness());
       case "/api/ssh/machines/m1/changes":
+        if (body().tool === "claude") {
+          const packageName = "@anthropic-ai/claude-code";
+          change = { ...identity, id: "update-1", state: "confirm", confirm: { token: "update-fixture" }, plan: {
+            tool: "claude", action: "update", package: packageName, method: "npm", scope: "user",
+            source: "npm registry", prefix: "/home/dev/.local", version: claudeVersion, target: "2.9.1",
+            ...(updatePlan === "current" ? {} : { packages: [
+              { name: packageName, version: "2.9.1", arch: "all" },
+              ...(updatePlan === "extra" ? [{ name: "another-package", version: "1.0", arch: "all" }] : []),
+            ] }),
+          } };
+          if (updatePlan === "current") {
+            change = { ...change, state: "current", confirm: null, plan: { ...change.plan, action: "none" } };
+          }
+          if (updatePlan === "held") {
+            releasePlan = () => send(change, 201);
+            return;
+          }
+          return send(change, 201);
+        }
         assert.deepEqual(body(), { tool: "tmux" });
         toolPlans++;
         change = { ...identity, id: "change-1", state: "confirm", confirm: { token: "change-fixture" }, plan: {
@@ -206,6 +227,17 @@ try {
         if (toolPlans === 2) Object.assign(change, { state: "manual", confirm: null,
           guidance: "This needs administrator rights on the machine." });
         return send(change, 201);
+      case "/api/ssh/changes/update-1/confirm":
+        assert.deepEqual(body(), { token: "update-fixture" });
+        toolConfirmed++;
+        return send({ ...change, state: "running", confirm: null });
+      case "/api/ssh/changes/update-1/cancel":
+        updateCancels++;
+        return send({ ...change, state: "cancelled", confirm: null });
+      case "/api/ssh/changes/update-1":
+        if (!updateFinished) return send({ ...change, state: "running", confirm: null });
+        claudeVersion = change.plan.target;
+        return send({ ...change, state: "done", confirm: null, result: { outcome: "changed", after: claudeVersion } });
       case "/api/ssh/changes/change-1/confirm":
         assert.deepEqual(body(), { token: "change-fixture" });
         toolConfirmed++;
@@ -229,7 +261,7 @@ try {
   const entry = settings.getByRole("button", { name: "Add remote target…" });
   await entry.click();
 
-  const dialog = page.locator("dialog.remote-add[open]");
+  const dialog = page.locator("dialog.remote-add-target[open]");
   const ssh = dialog.getByRole("textbox", { name: "SSH target" });
   const dir = dialog.getByRole("textbox", { name: "Working directory" });
   const test = dialog.getByRole("button", { name: /^(Add|Try again)$/ });
@@ -403,7 +435,9 @@ try {
   await text("Signed out");
   const actionDialog = page.locator("dialog.remote-setup[open]");
   const actionText = (value) => actionDialog.getByText(value, { exact: false }).first().waitFor();
-  const actionButton = (name) => actionDialog.getByRole("button", { name, exact: true });
+  const actionButton = (name) => actionDialog.locator(":scope > .remote-actions")
+    .getByRole("button", { name, exact: true });
+  const signInButton = (name) => actionDialog.getByRole("button", { name, exact: true });
   const install = dialog.getByRole("button", { name: "Install tmux" });
   await install.press("Enter");
   await actionText("dev@lab.example.invalid:2222");
@@ -424,7 +458,7 @@ try {
 
   async function prepareSignIn(panel, name, method = "Use fixture sign-in") {
     await panel.getByRole("button", { name: `Sign in ${name}`, exact: true }).click();
-    await actionButton(method).click();
+    await signInButton(method).click();
     await actionText("Your code or key will be sent to dev@lab.example.invalid.");
   }
 
@@ -438,6 +472,81 @@ try {
   await actionText("Signed in on the machine.");
   await actionButton("Close").click();
   assert.equal(await dialog.getByRole("button", { name: "Sign in Claude Code" }).count(), 0);
+
+  const update = dialog.getByRole("button", { name: "Update Claude Code" });
+  const claudeRow = dialog.locator('.remote-readiness li[data-id="claude"]');
+  const upToDate = claudeRow.getByRole("button", { name: "Up to date" });
+  const checkAgain = dialog.getByRole("button", { name: "Check again", exact: true });
+  const viewSetup = dialog.getByRole("button", { name: "View Claude Code setup" });
+
+  const wideViewport = page.viewportSize();
+  const fitsWidth = (locator) => locator.evaluate((node) => node.scrollWidth <= node.clientWidth);
+  await page.setViewportSize({ width: 360, height: 700 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await dialog.getByRole("heading", { name: "Tools on this machine" }).waitFor();
+  assert.equal(await fitsWidth(dialog.locator(".remote-readiness")), true);
+  updatePlan = "held";
+  await update.press("Enter");
+  await actionText("Checking Claude Code…");
+  assert.equal(await actionDialog.locator('.remote-check-mark[data-status="running"]').evaluate((node) =>
+    getComputedStyle(node).animationName), "none");
+  assert.equal(await claudeRow.getByRole("status", { includeHidden: true }).textContent(), "Checking…");
+  assert.ok(await until(() => releasePlan), "the plan request is pending");
+  await actionButton("Cancel").press("Enter");
+  await actionDialog.waitFor({ state: "hidden" });
+  await releasePlan();
+  assert.ok(await until(() => updateCancels === 1), "closing during preparation cancels the plan");
+  await update.waitFor();
+  assert.equal(toolConfirmed, 1);
+
+  updatePlan = "extra";
+  await update.click();
+  const confirmUpdate = actionButton("Confirm update");
+  await confirmUpdate.waitFor();
+  await actionText("another-package (all) · 1.0");
+  await actionText("/home/dev/.local");
+  await actionText("npm registry");
+  assert.equal(await fitsWidth(actionDialog.locator(".remote-setup-body")), true);
+  assert.equal(toolConfirmed, 1);
+  await actionButton("Cancel").click();
+  assert.ok(await until(() => updateCancels === 2), "the plan with another package was cancelled");
+  await update.waitFor();
+
+  updatePlan = "direct";
+  await update.click();
+  await actionText("Updating Claude Code…");
+  assert.equal(await confirmUpdate.count(), 0);
+  assert.equal(await actionDialog.locator(".dialog-strip .close").isVisible(), false);
+  assert.equal(toolConfirmed, 2);
+  await actionButton("Close").click();
+  await actionDialog.waitFor({ state: "hidden" });
+  assert.ok(await until(() => focused(viewSetup)), "closing a running update focuses View setup");
+  assert.equal(await claudeRow.getByRole("status", { includeHidden: true }).textContent(), "Updating…");
+  await viewSetup.press("Enter");
+  await actionText("Updating Claude Code…");
+  updateFinished = true;
+  await actionText("Claude Code is on 2.9.1");
+  await actionText("Updated and checked on lab.");
+  assert.equal(await fitsWidth(actionDialog), true);
+  await actionDialog.locator(".dialog-strip").getByRole("button", { name: "Close" }).click();
+  await upToDate.waitFor();
+  assert.equal(await upToDate.isDisabled(), true);
+  assert.ok(await until(() => focused(checkAgain)), "closing a finished update focuses Check again");
+  assert.equal(toolConfirmed, 2);
+  await checkAgain.press("Enter");
+  await update.waitFor();
+  assert.equal(await upToDate.count(), 0);
+
+  updatePlan = "current";
+  await update.click();
+  await actionText("Claude Code is already up to date.");
+  await actionButton("Close").click();
+  await upToDate.waitFor();
+  assert.equal(toolConfirmed, 2);
+  await checkAgain.click();
+  await update.waitFor();
+  await page.setViewportSize(wideViewport);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
 
   assert.deepEqual([starts, confirms], [8, 1]);
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
@@ -454,6 +563,8 @@ try {
   await hostRow.getByRole("button", { name: "lab", exact: true }).press("Enter");
   await hostRow.getByText("/home/dev/code/second", { exact: true }).waitFor();
   await hostRow.getByRole("button", { name: "Update Claude Code" }).waitFor();
+  await hostRow.getByRole("heading", { name: "Tools on this machine" }).waitFor();
+  assert.equal(await hostRow.getByRole("button", { name: "Check again", exact: true }).count(), 0);
   assert.equal(await hostRow.getByRole("button", { name: "Sign in Claude Code" }).count(), 0);
   assert.equal(await settings.locator('.remote-folder-row[data-id="m2"] .remote-readiness').count(), 0);
 
@@ -474,7 +585,7 @@ try {
 
   await prepareSignIn(hostRow, "OpenCode");
   await actionButton("Confirm sign-in").click();
-  await actionButton("Fixture provider").press("Enter");
+  await signInButton("Fixture provider").press("Enter");
   await actionText("Sign-in timed out.");
   await actionButton("Close").click();
   assert.deepEqual(await page.evaluate(() => window.openedProviders),
@@ -485,7 +596,7 @@ try {
   await actionButton("Confirm sign-in").click();
   await actionDialog.waitFor({ state: "hidden" });
   assert.equal(await page.getByText("TEST-12345").count(), 0);
-  assert.deepEqual([toolPlans, toolConfirmed, signInConfirms], [2, 1, 4]);
+  assert.deepEqual([toolPlans, toolConfirmed, signInConfirms], [2, 2, 4]);
   assert.ok(checks >= 2);
 
   const start = launcher.getByRole("button", { name: "Start conversation" });
@@ -679,38 +790,39 @@ try {
     await menu.getByRole("button", { name: label, exact: true }).click();
   };
   await hostRow.getByRole("button", { name: `Forget ${target.path}…` }).press("Enter");
-  await dialog.getByRole("button", { name: "Forget folder", exact: true }).click();
+  assert.equal(await focused(actionButton("Cancel")), true);
+  await actionButton("Forget folder").click();
   await settings.getByText("Folder forgotten.", { exact: true }).waitFor();
   await hostRow.getByText(target.path, { exact: true }).waitFor({ state: "hidden" });
   assert.equal(await focused(toggle), true);
 
   await hostRow.getByRole("button", { name: "Forget /home/dev/code/second…" }).press("Enter");
-  await dialog.getByRole("button", { name: "Forget folder", exact: true }).click();
+  await actionButton("Forget folder").click();
   await hostRow.getByText("/home/dev/code/second", { exact: true }).waitFor({ state: "hidden" });
   await hostRow.getByRole("button", { name: `Forget ${third.path}…` }).press("Enter");
-  await dialog.getByRole("button", { name: "Forget folder", exact: true }).click();
+  await actionButton("Forget folder").click();
   await hostRow.getByText("No folders on this machine.", { exact: true }).waitFor();
 
   await manage("Forget machine…");
-  await dialog.getByRole("button", { name: "Forget machine", exact: true }).click();
-  await dialog.getByText("They may still be running", { exact: false }).waitFor();
-  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
-  await dialog.waitFor({ state: "hidden" });
+  await actionDialog.getByRole("button", { name: "Forget machine", exact: true }).click();
+  await actionDialog.getByText("They may still be running", { exact: false }).waitFor();
+  await actionButton("Cancel").click();
+  await actionDialog.waitFor({ state: "hidden" });
   assert.equal(abandons, 0);
   assert.equal(await actions.isVisible(), true);
 
   await manage("Uninstall Lunar relay…");
-  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
-  await dialog.waitFor({ state: "hidden" });
+  await actionButton("Cancel").click();
+  await actionDialog.waitFor({ state: "hidden" });
   assert.equal(uninstalls, 0);
   await manage("Uninstall Lunar relay…");
-  await dialog.getByRole("button", { name: "Uninstall Lunar relay", exact: true }).click();
+  await actionDialog.getByRole("button", { name: "Uninstall Lunar relay", exact: true }).click();
   await settings.getByText("The relay has active work", { exact: false }).waitFor();
   await manage("Uninstall Lunar relay…");
-  await dialog.getByRole("button", { name: "Uninstall Lunar relay", exact: true }).click();
+  await actionDialog.getByRole("button", { name: "Uninstall Lunar relay", exact: true }).click();
   await hostRow.getByText("The machine can’t be reached.", { exact: false }).waitFor();
   await manage("Uninstall Lunar relay…");
-  await dialog.getByRole("button", { name: "Uninstall Lunar relay", exact: true }).click();
+  await actionDialog.getByRole("button", { name: "Uninstall Lunar relay", exact: true }).click();
   await settings.getByText("Relay uninstalled", { exact: true }).waitFor();
   assert.equal(uninstalls, 3);
   assert.equal(await actions.isVisible(), true);

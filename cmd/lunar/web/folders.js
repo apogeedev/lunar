@@ -1,7 +1,7 @@
 import { ARROW, button, el, icon } from "./dom.js";
 import { createRemoteMachines } from "./remote-machines.js";
 import { holdBusy } from "./platform.js";
-import { machineName } from "./remote-runtimes.js";
+import { machineName } from "./remote-dialog.js";
 
 const MODES = [{ value: "auto", label: "Auto" }, { value: "yolo", label: "YOLO" }];
 
