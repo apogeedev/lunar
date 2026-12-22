@@ -10,6 +10,7 @@ profile starts without a local runtime. How remote runs work is in
 | `journey.mjs` | The first conversation over real SSH, on a host of the [SSH lab](../ssh/README.md) that it starts and removes. |
 | `providers.mjs` | Normal host API launches with the production relay and three offline provider fixtures. |
 | `agent-forwarding.mjs` | OpenSSH agent forwarding through a relay reconnect on a dedicated variant of the disposable lab. |
+| [Linux sandbox prerequisites](runtime-sandbox.md) | Loopback-only process probe and isolated CLI build plan. |
 | `host-readiness.mjs` | Explicit account-free preflight on an authorized Linux host with real tmux and the shipped relay. |
 | `harness.mjs` | What `journey.mjs` is made of, for further checks. |
 | `bundle` | Builds the fixture relays for both Linux targets. |
