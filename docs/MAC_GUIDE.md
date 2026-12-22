@@ -125,8 +125,10 @@ Settings has a Profiles section and a rail link to it in the Mac app only; a bro
 has neither and shows no profile button. The section lists every profile with its
 badge and marks the current one as Current. Each row offers Switch, Export to
 folder… and Delete, and the section offers Create new profile... and Import from
-folder…. An unavailable profile is listed with why it cannot be opened, exported
-or deleted now; the list follows profiles starting and stopping while it is open.
+folder…. Both open a form below the existing profiles. Switch, Export to folder…
+and Delete are disabled while that form is open. An unavailable profile is listed
+with why it cannot be opened, exported or deleted now. The list follows profiles
+starting and stopping while it is open.
 
 A profile with agents that have not ended, idle ones included, cannot be exported
 or deleted: those buttons are off with the reason until you switch to it and end
@@ -268,7 +270,7 @@ other. It works only from a stopped board with no live agents.
 
    Press Ctrl-C in its terminal after the sessions have ended.
 2. In Lunar.app, open Settings > Profiles and choose "Import from folder…".
-3. Enter the "Name of the new profile" and choose "Choose folder…". In the Mac
+3. Enter a name in the "Name" field and choose "Choose folder…". In the Mac
    panel, choose the board folder itself: the directory that holds `board/`,
    `runs/` and `.bdd/`, such as the `-data` path, the directory you launched
    `tools/build.sh --launch` in, or an exported folder.

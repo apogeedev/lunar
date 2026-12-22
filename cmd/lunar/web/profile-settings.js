@@ -4,15 +4,15 @@
 // The section is one node that lasts as long as the dialog is open. Unlike the
 // other sections, which are redrawn, it updates itself, so a repaint of Settings
 // never touches a form, a choice under way or what is being confirmed. Each of
-// those is a "flow": a panel shown in place of the list, never a dialog of its
-// own. Only one runs at a time.
+// those is a "flow": Create and Import appear below the list, and Export and
+// Delete replace it. Only one runs at a time, in the same dialog.
 //
 // Nothing here is confirmed by Escape, Enter in a field, a click outside or
 // closing Settings: they only ever cancel, and are ignored while the app works.
 import { deferSignIn, deleteProfileCommand, exportProfileCommand, importProfileCommand } from "./adapter.js";
 import { button, el, icon } from "./dom.js";
 import { holdBusy, profile, saveAll } from "./platform.js";
-import { CREATE_LABEL, NAME_ERRORS, MAX_NAME, checkName } from "./profile-model.js";
+import { CREATE_LABEL, NAME_ERRORS, checkName } from "./profile-model.js";
 import { forgetProfile, onProfiles, ownsFocus, profileBadge, profileForm, profileList, profilesShown, refreshProfiles } from "./profile-menu.js";
 import * as words from "./profile-settings-model.js";
 import { blocked, switchProfile } from "./profiles.js";
@@ -27,7 +27,7 @@ export function createProfileSettings({ repaint }) {
   let section, head, notice, body; // the node, built anew for each dialog
   let createButton, importButton;
   let rowList, rows; // the list and its rows by profile ID
-  let flow = null; // { node, focus(), held(), dispose(), valid?(list) }
+  let flow = null; // { node, inline?, focus(), held(), dispose(), valid?(list) }
   let loadFailed = false;
   let switching = false;
   let loads = 0;
@@ -82,7 +82,7 @@ export function createProfileSettings({ repaint }) {
     rowList = el("ul", { class: "profile-rows", "aria-label": "Profiles" });
     section = el("section", { id: "profiles", "aria-labelledby": "profiles-anchor" },
       head,
-      el("p", { class: "profile-intro settings-intro" }, "Each profile is a separate board. Folders that agents work in are set in Targets."),
+      el("p", { class: "profile-intro settings-intro" }, "Profiles maintain separate boards"),
       notice, body);
   }
 
@@ -135,7 +135,7 @@ export function createProfileSettings({ repaint }) {
         [remove, `Delete ${entry.name}`, state.delete],
       ]) {
         setAttr(control, "aria-label", label);
-        setAttr(control, "aria-disabled", off || switching ? "true" : "");
+        setAttr(control, "aria-disabled", off || switching || flow?.inline ? "true" : "");
         setAttr(control, "title", off);
         setAttr(control, "aria-describedby", off && state.hint ? why.id : "");
       }
@@ -181,10 +181,14 @@ export function createProfileSettings({ repaint }) {
       say("The profiles changed, so nothing was done.");
     }
     createButton.hidden = importButton.hidden = Boolean(flow);
-    const next = flow?.node ?? listing();
+    const inline = flow?.inline ? flow.node : null;
+    const next = flow && !inline ? flow.node : listing();
     const shown = body.firstChild;
-    // A panel and the list are their own nodes and are left in place.
-    if (shown !== next && (flow || !shown?.isEqualNode(next))) body.replaceChildren(next);
+    // Update the list independently of the form that follows it.
+    if (body.lastChild !== shown && body.lastChild !== inline) body.lastChild.remove();
+    if (!shown) body.append(next);
+    else if (shown !== next && (next === flow?.node || !shown.isEqualNode(next))) shown.replaceWith(next);
+    if (inline && body.lastChild !== inline) body.append(inline);
     if (key && !section.contains(document.activeElement)) focus(find(key) ?? find("profiles-anchor"));
   }
 
@@ -220,6 +224,7 @@ export function createProfileSettings({ repaint }) {
     if (flow || switching) return;
     say("");
     flow = make(...args);
+    if (flow.inline) flow.node.classList.add("profile-inline");
     repaint();
     flow.focus();
   }
@@ -254,6 +259,7 @@ export function createProfileSettings({ repaint }) {
     const mine = {};
     const shape = profileForm({ onCancel: () => { if (!shape.saving()) end(mine, "profile-new"); } });
     return Object.assign(mine, {
+      inline: true,
       node: frame("Create a new profile", shape.form),
       focus: () => shape.focus(),
       held: () => shape.saving(),
@@ -298,8 +304,7 @@ export function createProfileSettings({ repaint }) {
       });
       const submit = el("button", { type: "submit", class: "primary", "data-focus": "profile-import-choose" }, "Choose folder…");
       const form = el("form", { class: "profile-form", novalidate: "" },
-        el("label", { for: "profile-import-name" }, "Name of the new profile"), input,
-        el("p", { class: "profile-hint" }, `Up to ${MAX_NAME} characters.`), problem,
+        el("label", { for: "profile-import-name" }, "Name"), input, problem,
         el("p", { class: "notice profile-status", role: "status" }, message),
         actions(button("Cancel", { "data-focus": "profile-cancel" }, leave), submit));
       // Enter that ends an input method's composition does not submit.
@@ -321,10 +326,7 @@ export function createProfileSettings({ repaint }) {
         }
         choose();
       });
-      show(node, frame("Import from a folder",
-        ...paragraphs("Choose the folder of a Lunar board that is not running. It is copied into a new, independent profile.",
-          words.COPY_WARNING, words.COPY_LIMITS, words.COPY_SSH, words.NO_LIVE_AGENTS),
-        form), input);
+      show(node, frame("Import from a folder", form), input);
     }
 
     async function choose() {
@@ -435,6 +437,7 @@ export function createProfileSettings({ repaint }) {
     }
 
     Object.assign(mine, {
+      inline: true,
       node,
       focus: () => focus(node.querySelector("input")),
       held: () => step === "copying",

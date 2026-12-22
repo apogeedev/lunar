@@ -443,6 +443,42 @@ const sent = (command, action) => app.commands.filter((c) => c.command === comma
 const noticeHas = (text) => until(async () => (await section.locator(":scope > [role=status]").textContent()).includes(text), 3000);
 const shot = async (name) => { if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), `profiles-settings-${name}.png`) }); };
 const gone = () => until(async () => (await flow.count()) === 0, 3000);
+const inlineRows = () => flow.evaluate((panel, ids) => {
+  const list = panel.closest(".profile-inline")?.previousElementSibling;
+  const rows = [...(list?.querySelectorAll(".profile-row") ?? [])];
+  const top = panel.getBoundingClientRect().top;
+  return rows.length === ids.length && rows.every((row, i) => {
+    const box = row.getBoundingClientRect();
+    const buttons = [...row.querySelectorAll(".profile-actions button")];
+    return row.dataset.id === ids[i] && box.height > 0 && box.bottom <= top
+      && buttons.length === 3 && buttons.every((button) => button.getAttribute("aria-disabled") === "true");
+  });
+}, app.profiles.map((p) => p.id));
+const pressRowActions = async () => {
+  const before = app.switches.length + app.commands.length;
+  for (const label of ["Switch", "Export", "Delete"]) {
+    await act("work", label).click({ force: true });
+  }
+  return await flow.count() === 1 && app.switches.length + app.commands.length === before;
+};
+const profilesFit = () => section.evaluate((node) => {
+  const box = node.getBoundingClientRect();
+  return box.right <= innerWidth && node.scrollWidth <= node.clientWidth
+    && [...node.querySelectorAll("button, h3, input")].every((n) => {
+      if (!n.getClientRects().length) return true;
+      const control = n.getBoundingClientRect();
+      return control.left >= box.left - 0.5 && control.right <= box.right + 0.5;
+    });
+});
+const fitsAtBothWidths = async () => {
+  const wide = await profilesFit();
+  await page.setViewportSize({ width: 560, height: 600 });
+  try {
+    return await profilesFit() && wide;
+  } finally {
+    await page.setViewportSize({ width: 720, height: 600 });
+  }
+};
 // Resolves once the page has applied the list read under way, or one made now.
 const readProfiles = () => page.evaluate(async () => { await (await import("/profile-menu.js")).refreshProfiles(); });
 // Opens Settings and waits for the read that doing so starts, so that a later
@@ -460,6 +496,7 @@ await settle(check, [
     await settings.locator(".settings-rail [data-section=profiles]").click();
     await section.locator(".profile-row").first().waitFor();
     check("settings: the rail link jumps to Profiles and focuses its heading", await focused() === "profiles-anchor");
+    check("settings: the intro describes separate boards", await section.locator(".profile-intro").textContent() === "Profiles maintain separate boards");
     check("settings: every profile is listed", await section.locator(".profile-row").count() === app.profiles.length);
     check("settings: only the current one is marked", await section.locator(".profile-current").count() === 1 && await rowOf("Default").locator(".profile-current").count() === 1);
     const off = async (name, label) => (await act(name, label).getAttribute("aria-disabled")) === "true";
@@ -468,18 +505,8 @@ await settle(check, [
     check("settings: an unavailable one offers nothing and says why", await off("Old archive", "Switch") && await off("Old archive", "Export") && await off("Old archive", "Delete") && (await rowOf("Old archive").textContent()).includes("Its data is damaged"));
     await act("Default", "Delete").click({ force: true });
     check("settings: a disabled Delete does nothing", await flow.count() === 0 && sent("delete") === 0 && app.commands.length === 0);
-    const fits = await section.evaluate((node) => {
-      const box = node.getBoundingClientRect();
-      return [...node.querySelectorAll("button, h3")].every((n) => n.getBoundingClientRect().right <= box.right + 0.5);
-    });
-    check("settings: long names and buttons fit at 720px", fits);
+    check("settings: long names and buttons fit at 720px and 560px", await fitsAtBothWidths());
     await shot("list");
-    await page.setViewportSize({ width: 560, height: 600 });
-    check("settings: and in a narrower window", await section.evaluate((node) => {
-      const box = node.getBoundingClientRect();
-      return box.right <= innerWidth && [...node.querySelectorAll("button, h3")].every((n) => n.getBoundingClientRect().right <= box.right + 0.5);
-    }));
-    await page.setViewportSize({ width: 720, height: 600 });
   }],
   ["settings: create, its form kept across repaints, and cancel", async () => {
     await section.locator("[data-focus=profile-new]").click();
@@ -492,11 +519,16 @@ await settle(check, [
     await until(async () => (await settings.locator(".settings-rail [data-section=profiles] .badge").textContent()) === String(app.profiles.length), 3000);
     await page.waitForTimeout(300);
     check("create: a refresh keeps the field, its text and its focus", await input.evaluate((n) => n.marker === true && n === document.activeElement && n.value === "Half typ"));
+    check("create: all rows stay above the form with their actions off", await inlineRows());
+    check("create: row actions do nothing", await pressRowActions());
+    await input.focus();
+    check("create: the rows and form fit at 720px and 560px", await fitsAtBothWidths());
     const box = await settings.boundingBox();
     await page.mouse.click(Math.max(2, box.x / 2), 300);
     check("create: a click outside keeps what is typed", await flow.count() === 1);
     await page.keyboard.press("Escape");
     check("create: Escape cancels the form and keeps Settings open", await gone() && await settings.count() === 1 && await focused() === "profile-new");
+    check("create: Escape restores row actions", await rowOf("work").locator("button[aria-disabled=true]").count() === 0);
     await section.locator("[data-focus=profile-new]").click();
     await flow.locator("button", { hasText: "Cancel" }).click();
     check("create: Cancel returns to the list", await gone() && await focused() === "profile-new");
@@ -504,16 +536,32 @@ await settle(check, [
   ["settings: import, cancelled, failed, retried", async () => {
     const start = () => section.locator("[data-focus=profile-import]").click();
     await start();
-    const text = await flow.textContent();
-    check("import: says what is copied, what is not, and that no agent may be live", text.includes("private prompts") && text.includes("don’t transfer") && text.includes("idle ones included"));
+    check("import: the name step shows only the title, Name, Cancel and Choose folder", (await flow.innerText()).replace(/\s+/g, " ").trim() === "Import from a folder Name Cancel Choose folder…");
+    check("import: all rows stay above the form with their actions off", await inlineRows());
+    check("import: row actions do nothing", await pressRowActions());
+    check("import: the rows and name form fit at 720px and 560px", await fitsAtBothWidths());
+    const input = flow.getByRole("textbox", { name: "Name", exact: true });
+    await input.focus();
     await page.keyboard.press("Enter");
     check("import: a blank name is refused, nothing sent", (await flow.locator(".profile-error").textContent()).includes("Enter a name") && app.commands.length === 0);
+    await input.fill("work");
+    await page.keyboard.press("Enter");
+    check("import: a duplicate name is refused, nothing sent", (await flow.locator(".profile-error").textContent()).includes("already exists") && app.commands.length === 0);
     await page.keyboard.press("Escape");
     check("import: Escape at the name cancels", await gone() && await settings.count() === 1 && await focused() === "profile-import");
     await start();
     await flow.locator("input").fill("Imported");
     app.replies["import.choose"] = [200, { status: "cancelled" }];
-    await page.keyboard.press("Enter");
+    let finishChoosing;
+    app.delay["import.choose"] = new Promise((resolve) => { finishChoosing = resolve; });
+    try {
+      await page.keyboard.press("Enter");
+      await flow.getByRole("status").filter({ hasText: "Choose the folder in the Mac panel" }).waitFor();
+      check("import: all rows stay above the folder chooser step with their actions off", await inlineRows());
+    } finally {
+      finishChoosing();
+      delete app.delay["import.choose"];
+    }
     await until(async () => (await flow.textContent()).includes("No folder was chosen"), 3000);
     check("import: a cancelled panel keeps the name and says so", await flow.locator("input").inputValue() === "Imported");
     app.replies["import.choose"] = [422, { error: "source_not_lunar", message: "This is not a Lunar folder." }];
@@ -525,9 +573,12 @@ await settle(check, [
     const review = await flow.textContent();
     check("import: the review shows the source, YOLO and independence", review.includes("/fixtures/old-board") && review.includes("YOLO") && review.includes("without asking") && review.includes("independent copy") && review.includes("trust"));
     check("import: Cancel has the focus", await focused() === "profile-cancel");
+    check("import: all rows stay above the review with their actions off", await inlineRows());
+    check("import: the rows and review fit at 720px and 560px", await fitsAtBothWidths());
     await shot("import-review");
     await page.keyboard.press("Enter");
     check("import: cancelling the review gives up the selection", await gone() && await until(async () => sent("import", "cancel") === 1, 2000) && sent("import", "confirm") === 0);
+    check("import: Cancel restores row actions and focus", await rowOf("work").locator("button[aria-disabled=true]").count() === 0 && await focused() === "profile-import");
     await start();
     await flow.locator("input").fill("Imported");
     await page.keyboard.press("Enter");
@@ -541,6 +592,8 @@ await settle(check, [
     app.delay["import.confirm"] = 700;
     const before = sent("import", "confirm");
     await flow.locator("[data-focus=profile-confirm]").click();
+    check("import: all rows stay above the copying step with their actions off",
+      (await flow.locator(".profile-status").textContent()) === "Copying…" && await inlineRows());
     await flow.locator("[data-focus=profile-confirm]").click({ force: true });
     await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
