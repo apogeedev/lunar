@@ -10,6 +10,7 @@
 .DS_Store
 
 # Build output
+__pycache__/
 /bin/
 /lunar
 /qa/smoke/node_modules/
