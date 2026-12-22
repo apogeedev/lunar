@@ -1,7 +1,7 @@
 // Agents and their cards on the Overview: bin/lunar, a temporary data root, real
 // tmux sessions seeded with scripted events, and a real browser.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -179,7 +179,8 @@ try {
   step("The running build");
   const build = page.locator("#build-version");
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).slice(0, 7);
-  check("the left bar shows its version and commit", await until(async () => (await build.textContent()) === `v1.0.0 (${head})`), await build.textContent());
+  const [, version] = readFileSync(join(root, "cmd/lunar/version.go"), "utf8").match(/^var Version = "([^"]+)"$/m);
+  check("the left bar shows its version and commit", await until(async () => (await build.textContent()) === `v${version} (${head})`), await build.textContent());
   // Where the footer is, and whether the agents scroll above it.
   const footer = () => page.evaluate(() => {
     const nav = document.querySelector("nav");

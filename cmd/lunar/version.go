@@ -4,7 +4,7 @@ import "runtime/debug"
 
 // Version is Lunar's version, raised by hand. It is the only place that states
 // it.
-var Version = "1.0.0"
+var Version = "2.0.0"
 
 // buildCommit returns the abbreviated commit the running binary was built from,
 // or "unknown" if the build recorded none.
