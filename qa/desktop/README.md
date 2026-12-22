@@ -238,9 +238,12 @@ The journey starts the production CLI with the checkout's
 `tools/build.sh --launch -addr 127.0.0.1:0` from an independent board directory
 under `/tmp`. Settings imports that stopped board and checks its project, card,
 ended history, permission mode and available registered folder. An active export
-carries the latest launcher draft and folder choice. Its exact file inventory
-is checked before the script launches it again. Chromium edits the export as a
-single board, and Settings reimports it with the browser edit and desktop draft.
+carries the latest launcher draft and the second registered local folder, so
+falling back to the first folder would fail the round trip. The journey checks
+that Export opens its native chooser after the launcher edit. Its exact file
+inventory is checked before the script launches it again. Chromium edits the
+export as a single board, and Settings reimports it with the browser edit,
+desktop draft and selected folder. The saved SSH alias requires fresh consent.
 The original CLI board, desktop profile and exported copy are checked for
 independent edits.
 
@@ -310,14 +313,17 @@ So a check's request goes through the harness, never a bare `fetch`:
 
 ## Failures and cleanup
 
-Every wait has a limit, and each journey one of 8 minutes, `parity.mjs` 10. A failure prints
+Every wait has a limit, and each journey one of 8 minutes, `parity.mjs` 10 and
+`ssh.mjs` 12. A failure prints
 what the page showed, its errors and the app's output, without the run's paths, the
 home directory, the user name or tokens. Two failures can be asked for, to check
-this. Both must exit 1, with the cleanup passing:
+this. Both must exit 1, with the cleanup passing. The aggregate runner also
+requires proof that each injection reached its intended failure and that it was
+the only failed check:
 
 ```sh
 node qa/desktop/run.mjs --fail=agent   # the scripted agent never takes the prompt
-node qa/desktop/run.mjs --fail=page    # a script in the page never ends
+node qa/desktop/run.mjs --fail=page    # a script in the page exceeds its deadline
 ```
 
 Each run uses two directories of its own, `$TMPDIR/lunar desktop-*`
@@ -365,12 +371,17 @@ the desktop fixture driver. The [manual checklist](MANUAL.md) covers the OS and
 provider steps.
 
 The two desktop profiles share an alias and a card ID. The test checks consent
-and authority after import, idle startup, independent supervisors and panes,
-missing and signed-out tools, viewer contents, hidden queue delivery, notification
-routing, cold restart, and the explicit abandonment required to delete a profile
-with pending remote cleanup. Teardown stops the desktop and CLI, removes the
-owned lab containers, and checks for leftover local processes and files.
+and authority after import, independent supervisors and panes, missing and
+signed-out tools, viewer contents, hidden queue delivery, notification routing,
+cold transcript recovery, and the explicit abandonment required to delete a
+profile with pending remote cleanup.
 
-Selecting an SSH target in the launcher can bring up a save warning on Quit.
-When that warning appears, the journey reports it and uses **Quit Anyway** before
-checking the persisted target and transcript after restart.
+Normal Quit must finish without an alert. Cold restarts check the second
+registered local folder, the remote target, and the unsent draft without
+reselecting. The SSH connection log must stay unchanged during idle restore,
+including when the restored launcher is open. After an explicit **Check again**,
+the launcher must show the saved runtime and non-default model for that machine.
+Switching profiles checks the copy's own local selection and draft. The parity
+journey still exercises the deliberate save-error alert. Teardown stops the app
+and CLI, removes the owned lab containers, and checks for leftover processes and
+files.

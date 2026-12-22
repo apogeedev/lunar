@@ -394,10 +394,16 @@ async function retry(desktop, app) {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
   await sleep(1000);
-  await app.askToQuit();
-  let shown = null;
-  await until(async () => (shown = await app.alert()) !== null, 15000);
-  check("Quit says what could not be saved", shown?.includes("Some changes could not be saved") && shown.includes("too long to keep"), String(shown));
+  let refused = "";
+  try {
+    await app.quit();
+  } catch (error) {
+    refused = error.message;
+  }
+  const shown = await app.alert();
+  check("normal Quit fails and says what could not be saved",
+    refused === `unexpected alert on Quit: ${shown}` && shown?.includes("Some changes could not be saved") &&
+    shown.includes("too long to keep"), refused || String(shown));
   await app.alert(1);
   check("Cancel keeps the app and its page", await until(async () => (await app.alert()) === null, 5000) && alive(app.pid)
     && (await app.evaluate(() => document.querySelector("#card-prompt")?.value.length)) === (1 << 20) + 16);

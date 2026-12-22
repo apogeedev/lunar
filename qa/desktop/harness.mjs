@@ -519,8 +519,21 @@ class App {
 
   // Chooses Quit, and waits until the process has ended.
   async quit(ms = 20000) {
-    await this.askToQuit();
-    if (!(await until(() => !alive(this.pid), ms))) throw new Error(`the app did not quit within ${ms} ms`);
+    try {
+      await this.askToQuit();
+      if (await until(async () => {
+        if (!alive(this.pid)) return true;
+        const warning = await this.alert();
+        if (warning !== null) throw new Error(`unexpected alert on Quit: ${warning}`);
+        return false;
+      }, ms)) return;
+    } catch (error) {
+      // Normal termination can close the driver before it answers.
+      if (!["the app closed the connection", "the app is not connected"].includes(error.message)) throw error;
+      if (await until(() => !alive(this.pid), 5000)) return;
+      throw error;
+    }
+    throw new Error(`the app did not quit within ${ms} ms`);
   }
 
   disconnect() { this.#socket.destroy(); }

@@ -242,7 +242,7 @@ async function verifyRemoteHistory(app, orphan) {
     history.status === 200 && JSON.stringify(history.body).includes("Offline SSH transcript"));
   check("the saved SSH alias is inert and asks for fresh approval",
     machine?.targets.some((target) => target.path === "/srv/fixture") && !machine.connected &&
-    !machine.consent.relay.granted && !machine.consent.board.granted);
+    !machine.launch.allowed && !machine.consent.relay.granted && !machine.consent.board.granted);
 }
 
 async function roundTrip(desktop, app, source, sourceCard, run, orphan, repo, defaultID) {
@@ -293,14 +293,25 @@ async function roundTrip(desktop, app, source, sourceCard, run, orphan, repo, de
   await closeSettings(app);
 
   const draft = "Unsent text edited immediately before export";
+  const selected = join(desktop.work, "second repository");
+  mkdirSync(selected);
   await openLauncher(app, sourceCard);
   await app.click("#launch-folder");
-  const folder = (await app.request("GET", "/api/settings")).body.folders.find((entry) => entry.path === repo);
-  await app.click(`#launch-folder-menu [role=option][data-value="${folder.id}"]`);
+  await app.click('#launch-folder-menu [role=option][data-value="add"]');
+  await app.chooseFolder(selected);
+  await app.wait("the second repository to be selected", (path) =>
+    document.querySelector("#launch-folder")?.getAttribute("aria-label")?.endsWith(`, ${path}`), selected);
+  const folders = (await app.request("GET", "/api/settings")).body.folders;
+  for (const path of [repo, selected]) {
+    const folder = folders.find((entry) => entry.path === path);
+    await app.click("#launch-folder");
+    await app.click(`#launch-folder-menu [role=option][data-value="${folder.id}"]`);
+  }
   await app.fill("#launch-prompt", draft);
   await closeLauncher(app);
   await settings(app);
   await exportPicker(app, travel, desktop.work);
+  check("export opens the native chooser after a launcher selection", true);
   await text(app, "#profiles .profile-path", exported);
   await click(app, "profile-confirm");
   await text(app, "#profiles .profile-flow [role=status]", "Exported to:");
@@ -343,7 +354,7 @@ async function roundTrip(desktop, app, source, sourceCard, run, orphan, repo, de
   await app.wait("the browser card on the reimported board", () => [...document.querySelectorAll(".card-open")].some((card) => card.textContent.includes("Browser-only card")));
   await openLauncher(app, sourceCard);
   await app.wait("the exported draft and launcher folder choice", ([draft, path]) => document.querySelector("#launch-prompt")?.value === draft &&
-    document.querySelector("#launch-folder")?.getAttribute("aria-label")?.endsWith(path), [draft, repo]);
+    document.querySelector("#launch-folder")?.getAttribute("aria-label")?.endsWith(`, ${path}`), [draft, selected]);
   await closeLauncher(app);
   check("reimport shows the browser edit, the immediately edited draft, and its launcher choice", true);
   return { travel, round, exported };

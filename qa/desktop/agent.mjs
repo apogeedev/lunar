@@ -199,7 +199,11 @@ async function journey(desktop) {
   check("the route names the card", route.startsWith(`#conversation=${card}`), route);
   await front(desktop, app);
   await hide(app);
-  if (fail === "interrupt") { process.kill(process.pid, "SIGINT"); await sleep(60000); }
+  if (fail === "interrupt") {
+    injected = true;
+    process.kill(process.pid, "SIGINT");
+    await sleep(60000);
+  }
   // From here to the restore nothing runs in the page.
   await sleep(hiddenFor);
   check(`still hidden after ${hiddenFor / 1000} s`, (await app.window()).visible === 0);
@@ -207,8 +211,11 @@ async function journey(desktop) {
   const idleAt = Date.now();
   if (fail !== "hidden") report("idle");
   const sent = await until(() => turns().length > 1, 15000);
-  check("the queued message is delivered while hidden", sent && delivered(prompt, followUp), JSON.stringify(turns()));
-  if (!sent) throw new Error("waited 15000 ms for delivery while hidden");
+  if (!sent) {
+    injected = fail === "hidden";
+    throw new Error("waited 15000 ms for delivery while hidden");
+  }
+  check("the queued message is delivered while hidden", delivered(prompt, followUp), JSON.stringify(turns()));
   evidence(`delivered ${Date.now() - idleAt} ms after idle, window hidden`);
   await sleep(5000);
   check("exactly once", delivered(prompt, followUp), JSON.stringify(turns()));
@@ -308,12 +315,15 @@ async function hide(app) {
 
 const desktop = new Desktop();
 let stop;
+let injected = false;
 const stopped = new Promise((_, reject) => { stop = reject; });
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(new Error(`interrupted by ${signal}`)));
 const timer = setTimeout(() => stop(new Error(`not finished within ${limit} ms`)), limit);
 try {
   await Promise.race([journey(desktop), stopped]);
 } catch (error) {
+  const expected = fail === "interrupt" ? "interrupted by SIGINT" : "waited 15000 ms for delivery while hidden";
+  if (injected && error.message === expected) console.log(`injected --fail=${fail}`);
   check("the journey finishes", false, desktop.sanitized(error.stack ?? String(error)));
   console.log(await desktop.diagnose());
 }

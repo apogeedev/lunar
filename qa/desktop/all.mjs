@@ -21,8 +21,8 @@ if (obstacle) {
 // [script, arguments, the exit status it must have, a line it must print]
 const runs = [["run.mjs", [], 0], ["agent.mjs", [], 0], ["parity.mjs", [], 0], ["profiles.mjs", [], 0], ["transfers.mjs", [], 0], ["ssh.mjs", [], 0]];
 if (args[0] === "--failures") {
-  for (const fail of ["agent", "page"]) runs.push(["run.mjs", [`--fail=${fail}`], 1]);
-  for (const fail of ["hidden", "interrupt"]) runs.push(["agent.mjs", [`--fail=${fail}`], 1]);
+  for (const fail of ["agent", "page"]) runs.push(["run.mjs", [`--fail=${fail}`], 1, `injected --fail=${fail}`]);
+  for (const fail of ["hidden", "interrupt"]) runs.push(["agent.mjs", [`--fail=${fail}`], 1, `injected --fail=${fail}`]);
   for (const fail of ["timeout", "interrupt"]) {
     // Exit 1 and a clean end are also what a broken setup gives.
     runs.push(["profiles.mjs", [`--fail=${fail}`], 1, `injected --fail=${fail}, with two live agents and the window hidden`]);
@@ -49,9 +49,10 @@ while (runs.length) {
   // A run that is meant to fail must still have cleaned up after itself.
   const cleanup = output.slice(output.lastIndexOf("\nCleanup"));
   const clean = !/^ {2}FAIL /m.test(cleanup) && /no process of the run is left/.test(cleanup);
-  const proven = !proof || output.split("\n").includes(proof);
   const totals = output.match(/(\d+) checks passed, (\d+) failed/);
-  results.push({ name, ok: code === expected && clean && proven, proven, code, expected, totals: totals ? `${totals[1]} passed, ${totals[2]} failed` : "no totals", seconds: Math.round((Date.now() - began) / 1000) });
+  const proven = !proof || output.split("\n").includes(proof);
+  const checks = totals?.[2] === (proof ? "1" : "0");
+  results.push({ name, ok: code === expected && clean && proven && checks, proven, code, expected, totals: totals ? `${totals[1]} passed, ${totals[2]} failed` : "no totals", seconds: Math.round((Date.now() - began) / 1000) });
 }
 
 console.log("\n=== qa/desktop");

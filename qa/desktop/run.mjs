@@ -25,6 +25,7 @@ const { check, finish } = reporter();
 const step = (name) => console.log(`\n${name}`);
 const description = "Ship the “release” notes\nSecond line: é 漢 🚀\n\nFourth line after a blank";
 const prompt = "Look at the notes\nand say ünïcode ✓";
+let injected = false;
 
 async function ready(app) {
   await app.wait("the board", () => Boolean(document.querySelector('section.lane[aria-label="Unassigned"]')), null, 30000);
@@ -171,7 +172,10 @@ async function journey(desktop) {
   check("no refusal changed the setting", (await app.request("GET", "/api/settings")).body.permissionMode !== "default");
   check("the page's own binding is given the board", (await app.request("GET", "/api/board")).status === 200);
   // Told to, the scripted agent never accepts the prompt.
-  if (fail === "agent") writeFileSync(join(desktop.data, "fixture.claude"), "blocked");
+  if (fail === "agent") {
+    writeFileSync(join(desktop.data, "fixture.claude"), "blocked");
+    injected = true;
+  }
   await app.click(".card-open");
   await app.click("dialog.card-detail .card-action button.primary");
   await app.click("#launch-folder");
@@ -196,8 +200,11 @@ async function journey(desktop) {
   await app.wait("the conversation", (text) => document.querySelector(".conversation")?.textContent.includes(text), "ünïcode ✓");
   check("the conversation shows the prompt", true);
   silent(app.pid, "with an agent running");
-  // A script that never ends must not hold up the checks.
-  if (fail === "page") await app.evaluate(() => new Promise(() => {}), null, 3);
+  // A script that outlasts its deadline must not hold up the checks.
+  if (fail === "page") {
+    injected = true;
+    await app.evaluate(() => new Promise((resolve) => setTimeout(resolve, 30000)), null, 3);
+  }
   await app.click(".end-session");
   check("End session ends the run", await until(async () => (await readRun(app)).state === "ended", 20000));
   check("and its agent", await until(() => !agents.some(alive), 10000));
@@ -241,6 +248,8 @@ const timer = setTimeout(() => stop(new Error(`not finished within ${limit} ms`)
 try {
   await Promise.race([journey(desktop), stopped]);
 } catch (error) {
+  const expected = fail === "agent" ? "waited 15000 ms for the agent to get the prompt" : "the script did not finish in time";
+  if (injected && error.message === expected) console.log(`injected --fail=${fail}`);
   check("the journey finishes", false, desktop.sanitized(error.stack ?? String(error)));
   console.log(await desktop.diagnose());
 }
