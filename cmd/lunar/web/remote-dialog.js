@@ -7,7 +7,7 @@ export function machineName(view, destination = view?.destination) {
   const { user, host, port } = view?.canonical ?? {};
   if (!host) return destination;
   const address = !port || port === 22 ? host : `${host.includes(":") ? `[${host}]` : host}:${port}`;
-  return `${destination} → ${user}@${address}`;
+  return `${user}@${address}`;
 }
 
 export function checkMark(size = 10) {

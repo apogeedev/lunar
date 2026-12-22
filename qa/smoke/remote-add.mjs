@@ -269,6 +269,14 @@ try {
   const focused = (locator) => locator.evaluate((node) => node === document.activeElement);
   const fill = (locator, value) => locator.fill(value);
   const text = (value) => dialog.getByText(value, { exact: false }).first().waitFor();
+  const targetAddress = async (scope) => {
+    const machine = scope.locator(".remote-target-box .remote-machine");
+    await machine.waitFor();
+    assert.equal(await machine.textContent(), "dev@lab.example.invalid:2222");
+  };
+  const readyHeading = dialog.getByRole("heading", { name: "Remote target added", exact: true });
+  const readyCopy = dialog.locator(".remote-added p");
+  const announcement = dialog.locator('.visually-hidden[role="status"]');
   assert.equal(await dialog.locator("input").count(), 2);
   assert.equal(await focused(ssh), true);
   await test.focus();
@@ -340,7 +348,8 @@ try {
   assert.equal((await dialog.innerText()).includes("RAW SSH OUTPUT"), false);
   outcome = "confirm";
   await test.click();
-  await text("dev@lab.example.invalid → dev@lab.example.invalid:2222");
+  await dialog.getByRole("button", { name: "Allow and add" }).waitFor();
+  await targetAddress(dialog);
   await text("Agents can read, edit and delete any card in this profile.");
   await text("needs your OK");
   const cancelled = page.waitForResponse((r) => r.url().endsWith("/cancel"));
@@ -424,8 +433,16 @@ try {
   await test.evaluate((node) => { node.click(); node.click(); });
   const grant = dialog.getByRole("button", { name: "Allow and add" });
   await grant.waitFor();
+  await targetAddress(dialog);
   await grant.evaluate((node) => { node.click(); node.click(); });
-  await text("Agents can now work in /home/dev/code/app on lab");
+  await readyHeading.waitFor();
+  await targetAddress(dialog);
+  assert.equal(await readyCopy.count(), 0);
+  assert.equal(await dialog.getByText("Agents can now work in", { exact: false }).count(), 0);
+  assert.equal(await dialog.getByText("dev@lab.example.invalid:2222", { exact: true }).count(), 1);
+  assert.equal(await dialog.getByText(target.path, { exact: true }).count(), 1);
+  assert.equal(await dialog.locator(".remote-target-directory").textContent(), target.path);
+  assert.equal(await announcement.textContent(), `Registered ${target.path}.`);
   const summary = dialog.getByRole("button", { name: "6 connection checks passed" });
   assert.equal(await summary.getAttribute("aria-expanded"), "false");
   await summary.press("Enter");
@@ -441,7 +458,7 @@ try {
   const signInButton = (name) => actionDialog.getByRole("button", { name, exact: true });
   const install = dialog.getByRole("button", { name: "Install tmux" });
   await install.press("Enter");
-  await actionText("dev@lab.example.invalid:2222");
+  await targetAddress(actionDialog);
   await actionText("tmux (arm64) · 3.4-1");
   await actionText("System-wide");
   assert.equal(toolConfirmed, 0);
@@ -461,6 +478,7 @@ try {
     await panel.getByRole("button", { name: `Sign in ${name}`, exact: true }).click();
     await signInButton(method).click();
     await actionText("Your code or key will be sent to dev@lab.example.invalid.");
+    await targetAddress(actionDialog);
   }
 
   await prepareSignIn(dialog, "Claude Code");
@@ -504,6 +522,7 @@ try {
   await update.click();
   const confirmUpdate = actionButton("Confirm update");
   await confirmUpdate.waitFor();
+  await targetAddress(actionDialog);
   await actionText("another-package (all) · 1.0");
   await actionText("/home/dev/.local");
   await actionText("npm registry");
@@ -562,6 +581,8 @@ try {
   await settings.getByRole("link", { name: "Targets" }).click();
   const hostRow = settings.locator('.remote-folder-row[data-id="m1"]');
   await hostRow.getByRole("button", { name: "lab", exact: true }).press("Enter");
+  assert.equal(await hostRow.locator('dt:text-is("SSH destination") + dd').textContent(),
+    "dev@lab.example.invalid:2222");
   await hostRow.getByText("/home/dev/code/second", { exact: true }).waitFor();
   await hostRow.getByRole("button", { name: "Update Claude Code" }).waitFor();
   await hostRow.getByRole("heading", { name: "Tools on this machine" }).waitFor();
@@ -775,7 +796,11 @@ try {
   await board.press("Space");
   assert.equal(await board.getAttribute("aria-checked"), "false");
   await grant.evaluate((node) => { node.click(); node.click(); });
-  await text("Grant board access before launching agents here.");
+  await readyHeading.waitFor();
+  await targetAddress(dialog);
+  assert.equal(await readyCopy.textContent(), "Grant board access before launching agents here.");
+  assert.equal(await dialog.locator(".remote-target-directory").textContent(), third.path);
+  assert.equal(await announcement.textContent(), `Registered ${third.path}.`);
   assert.equal(await dialog.getByText("Agents can now work in", { exact: false }).count(), 0);
   assert.equal(confirms, 2);
   assert.equal(await bodyArea.evaluate((node) => node.scrollTop), 0);

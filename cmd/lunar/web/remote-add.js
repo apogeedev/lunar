@@ -236,9 +236,8 @@ export function createRemoteAdd({ client = liveRemote, runtimes = createRemoteRu
       if (saved) {
         nodes.push(el("div", { class: "remote-added" },
           el("span", { class: "remote-check-mark", "data-status": "ok", "aria-hidden": "true" }, checkMark()),
-          el("div", {}, el("h3", {}, "Remote target added"), el("p", {},
-            boardDeclined ? "Saved " : "Agents can now work in ", el("span", { class: "mono" }, view.target.path),
-            boardDeclined ? ". Grant board access before launching agents here." : ` on ${view.destination}`))));
+          el("div", {}, el("h3", {}, "Remote target added"),
+            ...(boardDeclined ? [el("p", {}, "Grant board access before launching agents here.")] : []))));
       }
       if (!editing) nodes.push(targetBox(view, ssh.input.value, dir.input.value));
       const steps = view?.steps ?? (checking ? Object.keys(STEPS).map((id) =>
