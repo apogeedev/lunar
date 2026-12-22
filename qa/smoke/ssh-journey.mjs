@@ -187,6 +187,7 @@ try {
   });
 
   const cardStart = async ({ id }, prompt, fresh = false) => {
+    const beforeOpen = writes.length;
     await page.locator(`.card-open[data-id="${id}"]`).click();
     await page.getByRole("button", { name: "Refine", exact: true }).click();
     const launcher = page.locator("dialog.launcher[open]");
@@ -210,7 +211,13 @@ try {
       await setup.waitFor({ state: "hidden" });
       assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "remote:project");
     } else {
-      await chooseOption(launcher, "#launch-folder", "remote:project");
+      const check = launcher.getByRole("button", { name: "Check again" });
+      await check.waitFor();
+      await launcher.locator(".launch-hint").filter({ hasText: "Check this machine and directory before starting." }).waitFor();
+      assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "remote:project");
+      assert.equal(await launcher.getByRole("button", { name: "Start conversation" }).isDisabled(), true);
+      assert.equal(writes.length, beforeOpen, "restoring an SSH choice leaves the machine alone");
+      await check.click();
     }
     await launcher.locator("#launch-runtime").click();
     const options = launcher.locator("#launch-runtime-menu [role=option]");

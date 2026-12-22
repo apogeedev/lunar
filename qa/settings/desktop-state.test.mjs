@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { desktopRecords, unsavedText } from "../../cmd/lunar/web/desktop-state.js";
-import { claim, edit, memoryOn } from "../../cmd/lunar/web/launch-model.js";
+import { claim, edit, launchDestination, launcherPrefs, memoryOn, remoteSelection } from "../../cmd/lunar/web/launch-model.js";
 
 console.warn = () => {};
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -44,6 +44,32 @@ test("what was typed right before saving is found by the next page", async () =>
   assert.deepEqual(next.prefs(), { folderId: 2, runtime: "codex", models: { codex: { model: "m", effort: "low" } } });
   assert.deepEqual(next.draft("c1"), { text: "prompt", rev: "1", pending: [{ key: "k", rev: "1" }] });
   assert.deepEqual(next.pending(), ["c1"]);
+});
+
+test("local and SSH destination edits save their own preferences across reopened pages", async () => {
+  const app = profile();
+  const local = { folderId: 2, runtime: "codex", models: { codex: { model: "local", effort: "low" } } };
+  const first = { runtime: "claude", models: { claude: { model: "first", effort: "high" } } };
+  const second = { runtime: "codex", models: { codex: { model: "second", effort: "medium" } } };
+  const remote1 = remoteSelection("m1", "t1");
+  const remote2 = remoteSelection("m2", "t2");
+  const save = async (change, machineChoice, expected) => {
+    const memory = app.memory();
+    const prefs = memory.prefs();
+    memory.savePrefs(launcherPrefs(prefs, { ...prefs, ...change }, machineChoice));
+    await memory.allSaved();
+    assert.deepEqual(JSON.parse(JSON.stringify(app.sent.at(-1))), { kind: "launch", id: "", value: expected });
+  };
+  await save({ folderId: 1, remote: null }, undefined, { folderId: 1, runtime: "", models: {}, remote: null });
+  await save({ ...local, remote: null }, undefined, { ...local, remote: null });
+  await save({ remote: remote1 }, first, { ...local, remote: remote1, machines: { m1: first } });
+  const machines = { m1: first, m2: second };
+  await save({ remote: remote2 }, second, { ...local, remote: remote2, machines });
+  assert.deepEqual(launchDestination(app.memory().prefs()), { targetId: "t2" });
+  await save({ remote: null }, undefined, { ...local, remote: null, machines });
+  assert.deepEqual(app.memory().prefs(), { ...local, machines });
+  assert.deepEqual(launchDestination(app.memory().prefs()), { folderId: 2 });
+  await save({ remote: remote1 }, app.memory().prefs().machines.m1, { ...local, remote: remote1, machines });
 });
 
 test("a cleared text does not come back, also if its last save is still under way", async () => {

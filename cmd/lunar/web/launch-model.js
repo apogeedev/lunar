@@ -77,7 +77,8 @@ export function memoryOn(records) {
     return isObject(value) ? value : null;
   }
 
-  // { folderId, runtime, models: { runtime: { model, effort } } }
+  // The local choice, the last remote destination, and agent preferences by
+  // machine ID. See internal/desktopstate for the Mac record schema.
   function prefs() {
     const saved = read("launch", "") ?? {};
     const remote = normalizeTarget(saved.remote);
@@ -124,6 +125,16 @@ export function memoryOn(records) {
     draftSaved: (card) => records.saved("draft", card),
     allSaved: () => records.saved(),
   };
+}
+
+export function launcherPrefs(prefs, { folderId, remote, runtime, models }, machineChoice) {
+  const next = { ...prefs, folderId, remote };
+  if (remote) next.machines = { ...prefs.machines, [remote.machine]: machineChoice };
+  else {
+    if (runtime) next.runtime = runtime;
+    next.models = { ...prefs.models, ...models };
+  }
+  return next;
 }
 
 // A draft's text and what was submitted from it are changed separately, so that

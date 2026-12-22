@@ -68,9 +68,24 @@ const (
 )
 
 type choices struct {
-	FolderID *int64            `json:"folderId"`
-	Runtime  string            `json:"runtime"`
-	Models   map[string]choice `json:"models"`
+	FolderID *int64                    `json:"folderId"`
+	Runtime  string                    `json:"runtime"`
+	Models   map[string]choice         `json:"models"`
+	Remote   *remoteChoice             `json:"remote,omitempty"`
+	Machines map[string]*machineChoice `json:"machines,omitempty"`
+}
+
+// These are profile-relative preferences. The launcher checks the current
+// machine, directory and runtime before using them.
+type remoteChoice struct {
+	Kind    string `json:"kind"`
+	Machine string `json:"machine"`
+	Target  string `json:"target"`
+}
+
+type machineChoice struct {
+	Runtime string            `json:"runtime,omitempty"`
+	Models  map[string]choice `json:"models,omitempty"`
 }
 
 type choice struct {
@@ -298,6 +313,15 @@ func normalize(r Record) ([]byte, error) {
 	}
 	var written string
 	switch v := value.(type) {
+	case *choices:
+		if at := v.Remote; at != nil && (at.Kind != "remote" || !validPreferenceID(at.Machine) || !validPreferenceID(at.Target)) {
+			return nil, fmt.Errorf("remote launcher choice: %w", ErrInvalid)
+		}
+		for id, prefs := range v.Machines {
+			if !validPreferenceID(id) || prefs == nil {
+				return nil, fmt.Errorf("machine launcher choices: %w", ErrInvalid)
+			}
+		}
 	case *text:
 		written = v.Text
 	case *draft:
@@ -322,6 +346,10 @@ func normalize(r Record) ([]byte, error) {
 		return nil, fmt.Errorf("launcher choices: %w", ErrTooLarge)
 	}
 	return out, nil
+}
+
+func validPreferenceID(id string) bool {
+	return id != "" && validName(id)
 }
 
 func validName(name string) bool {

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -219,6 +220,15 @@ func TestExportIsIndependentAndTheCLIServesIt(t *testing.T) {
 	must(t, err)
 	ctx := t.Context()
 	target, orphan := makeProfileOrphan(t, app, card.ID)
+	// The draft and launcher preferences travel with the board. Machine and
+	// directory IDs are still useful in the copy, whose access is independent.
+	page, _, err := app.State.OpenPage(ctx)
+	must(t, err)
+	prefs := fmt.Sprintf(`{"folderId":null,"runtime":"codex","models":{},"remote":{"kind":"remote","machine":%q,"target":%q},"machines":{%q:{"runtime":"claude","models":{"claude":{"model":"fixture","effort":"high"}}}}}`,
+		target.Machine, target.ID, target.Machine)
+	must(t, app.State.Save(ctx, desktopstate.Change{Record: desktopstate.Record{Kind: desktopstate.Choices, Value: json.RawMessage(prefs)}, Page: page, Seq: 1}))
+	draft := `{"text":"Unsent SSH prompt","rev":"test-revision"}`
+	must(t, app.State.Save(ctx, desktopstate.Change{Record: desktopstate.Record{Kind: desktopstate.Draft, ID: card.ID, Value: json.RawMessage(draft)}, Page: page, Seq: 2}))
 	oldInstance, err := app.Board.Settings(ctx)
 	must(t, err)
 	// Any attempt to consult SSH, including resolving a stale alias, is observable.
@@ -309,6 +319,15 @@ exit 1
 
 	_, imported := h.importOK("Imported SSH history", root)
 	copyApp := openedApp(t, h.c, imported.str("id"))
+	_, records, err := copyApp.State.OpenPage(ctx)
+	must(t, err)
+	saved := make(map[desktopstate.Kind]string)
+	for _, record := range records {
+		saved[record.Kind] = string(record.Value)
+	}
+	if saved[desktopstate.Choices] != prefs || saved[desktopstate.Draft] != draft {
+		t.Fatalf("transferred desktop records: %v", saved)
+	}
 	if imported.str("id") == b.ID {
 		t.Fatal("import reused the source profile ID")
 	}

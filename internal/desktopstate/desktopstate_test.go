@@ -20,6 +20,39 @@ func open(t *testing.T, root string) *Store {
 	return s
 }
 
+func TestLauncherRecordRoundTrip(t *testing.T) {
+	const local = `"folderId":2,"runtime":"codex","models":{"codex":{"model":"local","effort":"low"}}`
+	const first = `"m1":{"runtime":"claude","models":{"claude":{"model":"first","effort":"high"}}}`
+	const second = `"m2":{"runtime":"codex","models":{"codex":{"model":"second","effort":"medium"}}}`
+	for _, step := range []struct {
+		name, value string
+	}{
+		{"legacy", "{" + local + "}"},
+		{"add local", `{"folderId":1,"runtime":"","models":{},"remote":null}`},
+		{"select local", "{" + local + `,"remote":null}`},
+		{"select remote before readiness", "{" + local + `,"remote":{"kind":"remote","machine":"m1","target":"t1"},"machines":{"m1":{}}}`},
+		{"first remote", "{" + local + `,"remote":{"kind":"remote","machine":"m1","target":"t1"},"machines":{` + first + "}}"},
+		{"second remote", "{" + local + `,"remote":{"kind":"remote","machine":"m2","target":"t2"},"machines":{` + first + "," + second + "}}"},
+		{"return local", "{" + local + `,"remote":null,"machines":{` + first + "," + second + "}}"},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			ctx, root := context.Background(), t.TempDir()
+			s := open(t, root)
+			page, _ := openPage(t, s)
+			if err := s.Save(ctx, change(page, 1, Choices, "", step.value)); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, found := openPage(t, open(t, root))
+			if got, want := found["launch/"], strings.Replace(step.value, `,"remote":null`, "", 1); got != want {
+				t.Errorf("reopened %s, want %s", got, want)
+			}
+		})
+	}
+}
+
 func openPage(t *testing.T, s *Store) (int64, map[string]string) {
 	t.Helper()
 	page, records, err := s.OpenPage(context.Background())
@@ -122,6 +155,15 @@ func TestInvalidRecordsAreRefused(t *testing.T) {
 		{Draft, "a", `{"text":"x","pending":[{"rev":"r"}]}`, ErrInvalid},
 		{Draft, "a", `{"text":"x","pending":[` + many + `]}`, ErrInvalid},
 		{Choices, "", `{"folderId":"1"}`, ErrInvalid},
+		{Choices, "", `{"remote":[]}`, ErrInvalid},
+		{Choices, "", `{"remote":{"kind":"local","machine":"m1","target":"t1"}}`, ErrInvalid},
+		{Choices, "", `{"remote":{"kind":"remote","machine":"m1"}}`, ErrInvalid},
+		{Choices, "", `{"remote":{"kind":"remote","machine":"m1","target":"t1","trusted":true}}`, ErrInvalid},
+		{Choices, "", `{"machines":{"":{}}}`, ErrInvalid},
+		{Choices, "", `{"machines":{"m1":null}}`, ErrInvalid},
+		{Choices, "", `{"machines":{"m1":{"runtime":1}}}`, ErrInvalid},
+		{Choices, "", `{"machines":{"m1":{"models":{"codex":{"effort":"high","extra":true}}}}}`, ErrInvalid},
+		{Choices, "", `{"machines":{"m1":{"runtime":"` + strings.Repeat("a", maxChoices) + `"}}}`, ErrTooLarge},
 		{Choices, "", `{"runtime":"` + strings.Repeat("a", maxChoices) + `"}`, ErrTooLarge},
 		{CardText, "a", `{"text":"` + strings.Repeat("a", MaxText+1) + `"}`, ErrTooLarge},
 	} {

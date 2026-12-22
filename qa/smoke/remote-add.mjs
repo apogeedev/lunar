@@ -489,6 +489,7 @@ try {
   remoteTmux = true;
   await page.goto(app.url + "/?runtimes=noneInstalled");
   await openLauncher();
+  await launcher.getByRole("button", { name: "Check again" }).click();
   assert.ok(await until(() => start.isEnabled()));
   assert.equal(await prompt.inputValue(), "Keep this launch draft");
   assert.match(await launcher.locator("#launch-folder").innerText(), /SSH.*lab:\/home\/dev\/code\/app/s);
