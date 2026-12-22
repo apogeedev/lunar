@@ -315,6 +315,13 @@ function route(run) {
   return true;
 }
 
+// Overview is the page without a hash; following it must not reload.
+function openOverview() {
+  if (!location.hash) return;
+  history.pushState(null, "", location.pathname + location.search);
+  route();
+}
+
 // `onRuns` is given the live runs after each read of them, and `notice` shows a
 // message, as a failure if its second argument is true.
 export function initConversations({ details, launch, onRuns, notice }) {
@@ -328,12 +335,9 @@ export function initConversations({ details, launch, onRuns, notice }) {
     el("div", { class: "agents-head" }, el("h2", { id: "agents-title" }, "Agents"), railCount), railList);
   document.querySelector("nav .build").before(rail);
   watchLinks();
-  // Overview is the page without a hash; following it must not reload.
   document.querySelector("nav a").addEventListener("click", (event) => {
     event.preventDefault();
-    if (!location.hash) return;
-    history.pushState(null, "", location.pathname + location.search);
-    route();
+    openOverview();
   });
   window.addEventListener("hashchange", () => route());
   window.addEventListener("popstate", () => route());
@@ -1001,6 +1005,19 @@ function conversation(card, pinned, run) {
   let composing = null; // the composer, once the run is known
   let greeted = false; // a continuation's composer has had the keyboard
 
+  function returnToOverview() {
+    if (!composing?.endRequested) return;
+    // Let the composer finish processing the interaction that reported the end.
+    queueMicrotask(() => {
+      const { card, pinned } = address();
+      if (closed || card !== current.card || pinned !== current.pinned) return;
+      // Keep Back tied to this transcript even if the card gets another run.
+      if (pinned === null) history.replaceState(history.state, "", conversationHash(card, current.run.id));
+      openOverview();
+      if (!document.querySelector("dialog[open]")) document.querySelector("nav a").focus();
+    });
+  }
+
   // A live run gets a composer; an ended one only shows what was not delivered.
   function compose() {
     const { run, ended } = current;
@@ -1009,15 +1026,14 @@ function conversation(card, pinned, run) {
       composing = composer(run, {
         activity: () => activity(current.run),
         ended: (terminal) => {
-          if (!terminal) return pollRuns();
-          if (!closed && !current.ended && terminal.id === current.run.id) {
-            current.run = terminal;
-            current.ended = true;
-            header();
-            read();
-            banner.watch();
-          }
+          if (closed || current.ended || terminal.id !== current.run.id) return;
+          current.run = terminal;
+          current.ended = true;
+          header();
+          read();
+          banner.watch();
           refreshRuns();
+          returnToOverview();
         },
         record: () => record,
         show: showSent,
@@ -1483,6 +1499,7 @@ function conversation(card, pinned, run) {
       header();
       if (!was) read(); // the final output
       banner.watch();
+      if (!was) returnToOverview();
     } else if (!current.run && liveKnown && !finding) {
       finding = true;
       try {

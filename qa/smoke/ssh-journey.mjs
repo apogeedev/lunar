@@ -293,8 +293,10 @@ try {
   await page.getByRole("button", { name: "End session", exact: true }).click();
   assert.ok(await until(() => page.getByRole("button", { name: "Stop pending", exact: true }).isDisabled()));
   end(run, "stopped");
+  await page.waitForURL((url) => url.hash === "");
+  await page.goBack();
   await page.locator(".conversation.ended").waitFor();
-  assert.equal(await source.isVisible(), true);
+  await source.waitFor();
 
   const beforeReload = writes.length;
   await page.goto(app.url + "/?runtimes=noneInstalled");
@@ -311,7 +313,8 @@ try {
   assert.equal(orphan.run.state, "ready");
   await page.locator(".end-session").click();
   await offer.getByRole("button", { name: "Yes", exact: true }).click();
-  await page.locator(".conversation.ended").waitFor();
+  await page.waitForURL((url) => url.hash === "");
+  await page.locator(".content").waitFor();
   assert.deepEqual(orphan.orphanDecisions, ["no", "yes"]);
   assert.equal(cleaned, 0);
 

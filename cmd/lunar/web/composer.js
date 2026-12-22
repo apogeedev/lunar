@@ -206,8 +206,8 @@ const SEND_REFUSED = {
 };
 
 // The composer of one run. `activity()` is the run's state as the header shows
-// it, and `ended()` is called after the session was ended from here. `record()` is
-// what the transcript holds (see `place`), which draws the messages given to
+// it, and `ended(run)` is called when the composer confirms the session ended.
+// `record()` is what the transcript holds (see `place`), which draws the messages given to
 // `show` and leaves out the events from the one given with them on; `sent()` is
 // called just before it is given one sent from here.
 export function composer(first, { activity, ended, record, show, sent }) {
@@ -226,6 +226,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
   let dialog = null;
   let orphan = null;
   let ending = false;
+  let endRequested = false;
   let endState = "available";
   const orphanQuestion = "Target offline, orphan session ?";
 
@@ -720,6 +721,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
   async function endSession() {
     if (closed || over || end.disabled) return;
     const opener = clickSequence();
+    endRequested = true;
     if (endState === "offered") {
       confirmOrphan(opener);
       return;
@@ -733,7 +735,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
       if (run.remote) observeEnd(next);
       else {
         endState = "ended";
-        ended();
+        ended(next);
       }
     } catch (error) {
       if (closed || over) return;
@@ -741,6 +743,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
         observeEnd(error.run);
         confirmOrphan(opener);
       } else {
+        endRequested = false;
         console.warn(error);
         say("Couldn’t confirm the session ended. Try again.");
       }
@@ -781,6 +784,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
     root,
     end,
     get over() { return over; },
+    get endRequested() { return endRequested; },
     // The transcript has read events.
     refresh,
     // Puts the keyboard in the empty message box.

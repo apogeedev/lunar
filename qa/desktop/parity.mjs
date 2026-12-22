@@ -371,8 +371,7 @@ async function draftsAfterQuit(app, card, other, first) {
   step("End session, history and its link");
   await app.click(".end-session");
   check("End session ends the run", await until(async () => (await app.request("GET", `/api/cards/${card}/run`, { headers: await session(app) })).body.state === "ended", 20000));
-  await app.evaluate(() => { location.hash = ""; });
-  await app.wait("the board", () => location.hash === "" && !document.querySelector(".conversation:not([hidden]) .composer"));
+  await app.wait("Overview after End session", () => location.hash === "" && !document.querySelector(".content").hidden);
   await app.click(`.card-open[data-id="${card}"]`);
   await app.wait("the history entry", (id) => Boolean(document.querySelector(`dialog.card-detail .history a[href*="run=${id}"]`)), first.id);
   await app.click(`dialog.card-detail .history a[href*="run=${first.id}"]`);

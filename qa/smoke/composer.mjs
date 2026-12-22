@@ -690,6 +690,7 @@ journey: try {
   await page.unroute("**/inputs/lost*");
 
   step("End session");
+  const onOverview = (tab) => new URL(tab.url()).hash === "" && tab.locator(".content").isVisible();
   await queuedText("tab one again");
   await box.fill("never sent");
   const end = page.getByRole("button", { name: "End session" });
@@ -744,11 +745,15 @@ journey: try {
   check("another click tries again", await until(() => endings.length === 2) && endings[1] === endings[0]
     && (await end.isDisabled()) && (await failure.textContent()) === "" && (await page.locator("dialog[open]").count()) === 0);
   letEnd();
+  check("End returns to Overview", await until(() => onOverview(page)));
+  check("Overview receives keyboard focus", await page.getByRole("link", { name: "Overview" }).evaluate((link) => link === document.activeElement));
   check("only this run ends", await until(async () => (await page.locator(".rail-item").count()) === 1 && (await page.locator(".rail-item").textContent()).includes("Second card")));
+  await page.goBack();
+  await page.locator(".conversation.ended").waitFor();
   check("the view loses its controls", await until(async () => (await page.locator(".conversation :is(textarea, .send, .stop-turn, .end-session, .composer button)").count()) === 0));
   const left = page.locator(".conversation .composer");
   const undelivered = async (text) => (await left.locator(".input-slot").filter({ hasText: text }).allTextContents()).map((t) => t.includes("Not delivered")).join() === "true";
-  check("what was not delivered stays readable", await until(async () => await undelivered("never sent") && await undelivered("sent meanwhile")), (await left.locator(".input-slot").allTextContents()).join(" | "));
+  check("Back stays on the ended transcript with undelivered text", await until(async () => await undelivered("never sent") && await undelivered("sent meanwhile")), (await left.locator(".input-slot").allTextContents()).join(" | "));
   const refused = await page.evaluate(async (id) => {
     const { sendFollowUp } = await import("/adapter.js");
     return sendFollowUp(id, { id: "late", replaces: "", request: "", text: "late" }).then(() => "", (e) => e.code);
@@ -767,6 +772,7 @@ journey: try {
     await lose(tab, run);
     seed("end", run);
     await until(async () => (await tab.locator(".composer textarea").count()) === 0);
+    check("an end from outside this view stays on its transcript", await tab.locator(".conversation.ended").isVisible());
     return { tab, run };
   };
   const lostSend = (draft) => async (tab) => {
@@ -1163,7 +1169,7 @@ journey: try {
       seed("append", id, [working, ["message", { id: "partial", role: "assistant", text: "Already synchronized", partial: true }]]);
       const remote = await context.newPage();
       remote.on("pageerror", (error) => errors.push(String(error)));
-      const state = { offline: false, stop: undefined, stopCalls: 0, decisions: [], answers: 0, request: null, slow: false };
+      const state = { offline: false, stop: undefined, stopCalls: 0, decisions: [], answers: 0, request: null, slow: false, failEnd: false, listEndsFirst: false };
       const decorate = (run) => ({ ...run, disconnected: state.offline,
         remote: { machine: "machine-1", cwd: "/srv/project", stop: state.stop } });
       await remote.route("**/api/ssh/machines", (route) => route.fulfill({ json: { machines: [{
@@ -1180,7 +1186,10 @@ journey: try {
         const json = await response.json();
         if (!response.ok()) return route.fulfill({ response });
         const { request } = state;
-        return route.fulfill({ json: { ...json, run: decorate(json.run),
+        // hasEnded can still confirm exit, but the composer ignores a run
+        // without remote metadata when observing the remote stop.
+        const run = state.listEndsFirst && json.run.state === "ended" ? json.run : decorate(json.run);
+        return route.fulfill({ json: { ...json, run,
           activity: state.offline ? "disconnected" : json.activity,
           request: state.offline ? null : request, awaiting: state.offline ? request : null } });
       };
@@ -1192,6 +1201,7 @@ journey: try {
       });
       await remote.route(`**/api/runs/${id}/end`, async (route) => {
         state.stopCalls++;
+        if (state.failEnd) return route.abort();
         if (state.slow) {
           await new Promise((resolve) => setTimeout(resolve, 300));
           state.stop = { acknowledged: true };
@@ -1262,6 +1272,8 @@ journey: try {
     state.stop.acknowledged = true;
     await prompt.waitFor({ state: "hidden" });
     check("late acknowledgement withdraws the prompt", await offline.end.isDisabled() && state.decisions.join() === "no,dismiss");
+    seed("end", offline.id);
+    check("the stop still returns to Overview after No and dismissal", await until(() => onOverview(remote)));
     await remote.close();
 
     const slow = await remoteFixture("Slow remote acknowledgement");
@@ -1269,25 +1281,51 @@ journey: try {
     await slow.end.dblclick();
     check("a slow acknowledgement leaves the transcript live without offering to orphan", await until(async () => (await slow.end.textContent()) === "Stop pending")
       && slow.state.stopCalls === 1 && (await slow.prompt.count()) === 0 && await slow.remote.locator(".composer textarea").isVisible());
+    seed("end", slow.id);
+    check("exit after acknowledgement returns to Overview", await until(() => onOverview(slow.remote)));
     await slow.remote.close();
 
     const orphaned = await remoteFixture("Orphan this session");
     await orphaned.end.click();
     await orphaned.prompt.getByRole("button", { name: "Yes", exact: true }).click();
-    check("Yes releases the original run", await until(() => orphaned.remote.locator(".conversation.ended").isVisible())
+    check("Yes releases the original run and returns to Overview", await until(() => onOverview(orphaned.remote))
       && orphaned.state.decisions.join() === "yes");
     await orphaned.remote.close();
 
     const terminal = await remoteFixture("Terminal while offered");
+    terminal.state.listEndsFirst = true;
     await terminal.end.click();
     await terminal.prompt.waitFor();
     seed("end", terminal.id);
     const replacement = seed("start", terminal.card);
     started.push(replacement);
     await terminal.prompt.waitFor({ state: "hidden" });
-    check("terminal state closes the offer without affecting the replacement", await terminal.remote.locator(".conversation.ended").isVisible()
+    check("the run list can close the offer and return to Overview while keeping the replacement", await until(() => onOverview(terminal.remote))
       && terminal.state.decisions.length === 0 && await until(() => terminal.remote.locator(`.rail-item[data-run="${replacement}"]`).isVisible()));
+    await terminal.remote.goBack();
+    await terminal.remote.locator(".conversation.ended").waitFor();
+    check("Back opens the original run even when the card has a replacement", new URL(terminal.remote.url()).hash === `#conversation=${terminal.card}&run=${terminal.id}`);
     await terminal.remote.close();
+
+    const failed = await remoteFixture("Failed End request");
+    failed.state.failEnd = true;
+    await failed.end.click();
+    await failed.remote.getByText("Couldn’t confirm the session ended. Try again.").waitFor();
+    check("a failed End leaves the live controls usable", await failed.end.isEnabled());
+    seed("end", failed.id);
+    await failed.remote.locator(".conversation.ended").waitFor();
+    check("a later exit stays on the conversation after a failed End", new URL(failed.remote.url()).hash === `#conversation=${failed.card}`);
+    await failed.remote.close();
+
+    const moved = await remoteFixture("Leave before end");
+    moved.state.slow = true;
+    await moved.end.click();
+    await moved.remote.getByRole("button", { name: "Stop pending", exact: true }).waitFor();
+    await moved.remote.locator(`.rail-item[data-run="${replacement}"]`).click();
+    seed("end", moved.id);
+    await moved.remote.locator(`.rail-item[data-run="${moved.id}"]`).waitFor({ state: "hidden" });
+    check("a pending stop cannot navigate away from another conversation", new URL(moved.remote.url()).hash === `#conversation=${terminal.card}`);
+    await moved.remote.close();
   }
 
   if (process.env.SMOKE_SHOTS) {

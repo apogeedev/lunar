@@ -106,9 +106,11 @@ history to start another runtime on that same target while the relay still
 knows the source run. Both require the original account, machine and directory.
 
 **End session** asks the relay to stop the run. Acknowledgment can leave
-**Stop pending** until the exit is confirmed. If two attempts of up to 200 ms
-each get no acknowledgment because the relay is unreachable, Lunar offers to
-orphan the session after about 400 ms. **Yes** frees the local card and revokes
+**Stop pending** until the exit is confirmed. Lunar returns to Overview if you
+are still on the conversation when the session ends or you choose **Yes** to
+orphan it. If two attempts of up to 200 ms each get no acknowledgment because
+the relay is unreachable, Lunar offers to orphan the session after about 400 ms.
+**Yes** frees the local card and revokes
 the run's board access. The remote process may still be running. **No** or
 dismissal keeps the card occupied and the stop pending. Lunar retries against the
 original identity, once a minute for a live pending stop. After orphaning, it

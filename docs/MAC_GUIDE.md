@@ -257,7 +257,8 @@ independent: it registers no linked folder, and changes to one never reach the
 other. It works only from a stopped board with no live agents.
 
 1. In the Lunar that owns the source board, end every agent session. Open each live
-   conversation and choose "End session". An agent that has not ended counts as
+   conversation and choose "End session". Lunar returns to Overview once the
+   session has ended. An agent that has not ended counts as
    live even when it is only idle, and a disconnected or uncertain run also refuses
    the import. Then stop that Lunar:
 

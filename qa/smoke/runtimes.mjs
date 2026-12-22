@@ -210,6 +210,7 @@ try {
   };
   const end = async (run) => {
     await conversation.getByRole("button", { name: "End session" }).click();
+    await page.waitForURL((url) => url.hash === "");
     return until(async () => (await viewOf(run)).run.state === "ended", 15000);
   };
 
@@ -515,8 +516,8 @@ try {
     step(`${name}: end`);
     check("the session ends", await end(run));
     check("its pane and rail entry go", await until(async () => pane(run) === "(no pane)" && (await railItem(run).count()) === 0));
-    await overview();
-    await page.evaluate((card) => { location.hash = `conversation=${card}`; }, work);
+    await page.goBack();
+    await page.locator(".conversation.ended").waitFor();
     check("the transcript reads back", await shows(reading.getByText("The tool has answered.")) && await shows(reading.getByText("Queued after all")) && await shows(reading.getByText("Answered question")));
     check("read-only", (await box.count()) === 0 && await decision.count() === 0 && (await state.getAttribute("data-state")) === "ended");
     check("the card has not moved", (await column(work)) === columns[id]);
@@ -658,6 +659,7 @@ try {
     check("the header warns that the run is YOLO", await shows(conversation.getByRole("img", { name: /^Permission mode: YOLO\./ }), 5000));
     check("nothing is sent", turns("claude", "Only after consent") === 0 && (await viewOf(run)).kickoff.state === "queued");
     check("the session can be ended", await end(run));
+    await page.goto(`${base}/#conversation=${id}`);
     await banner.getByRole("button", { name: "Try again" }).click();
     await until(() => prompt.isEditable());
     check("the prompt is kept", (await prompt.inputValue()) === "Only after consent");
