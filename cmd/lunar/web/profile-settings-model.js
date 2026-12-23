@@ -33,11 +33,7 @@ export function rowState(profile, profiles, current) {
   return state;
 }
 
-export const COPY_WARNING = "The copy can include private prompts, conversations, drafts, settings and absolute folder paths.";
-export const COPY_LIMITS = "Repositories, provider sign-ins and running sessions don’t transfer. The source stays where it is.";
-export const COPY_SSH = "Saved SSH aliases, hostnames, usernames and remote paths may be included. SSH credentials, trust grants and pending remote cleanup stay with the source. The copy needs fresh approval to use SSH.";
 export const ORPHAN_WARNING = "Lunar is still trying to stop orphaned remote sessions. Deleting this profile ends those retries. The sessions may still be running on their machines.";
-export const NO_LIVE_AGENTS = "The profile being copied must have no live agents, idle ones included.";
 export const DELETE_WARNING = "Its cards, conversations, settings and unsent text are permanently deleted from this Mac. This can’t be undone.";
 export const DELETE_KEPT = "Folders outside Lunar that its agents worked in, a folder it was imported from and exported copies are kept.";
 

@@ -346,16 +346,16 @@ is independent and does not change the profile.
    profile's row turns Export off with the reason until they end. If the profile is
    not current you can export it from its row while it is idle; to end its sessions,
    switch to it first.
-2. Choose "Export to folder…" on its row. Read the warning: the copy can include
-   private prompts, conversations, drafts, settings and absolute folder paths;
-   repositories, provider sign-ins and running sessions do not transfer; the source
-   stays where it is. For the current profile Lunar first stores your unsent text
-   and "New conversation" choices; if it cannot, it says so and exports only after
-   you fix that.
+2. Choose "Export to folder…" on its row.
 3. Choose "Choose destination folder…" and pick the parent folder in the Mac panel.
    Lunar proposes a new child named `Lunar export - <name>` (characters other than
    letters, digits, spaces and `.-_()` become `-`; ` 2`, ` 3` and so on are added
-   if that name is taken) and shows the exact path. Choose "Export" to confirm;
+   if that name is taken) and shows the exact path. Read the warning at this
+   step. The copy can include private prompts, conversations, drafts, settings and
+   absolute folder paths. Repositories, provider sign-ins and running sessions do
+   not transfer. The source stays where it is. For the current profile Lunar stores
+   your unsent text and "New conversation" choices before copying. If it cannot,
+   it says so and exports only after you fix that. Choose "Export" to confirm;
    nothing is overwritten or merged. "Cancel", Escape or closing Settings before
    the copy starts changes nothing. While the copy runs Settings cannot be dismissed
    and the copy cannot be cancelled from the window; ending the request before

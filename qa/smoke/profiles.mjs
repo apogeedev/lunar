@@ -610,20 +610,38 @@ await settle(check, [
     await page.locator("#settings-open").click();
     await section.locator(".profile-row").first().waitFor();
     const start = () => act("Imported", "Export").click();
+    const choose = flow.locator("[data-focus=profile-choose]");
+    const status = flow.locator(".profile-status");
     await start();
-    const text = await flow.textContent();
-    check("export: warns before the panel", text.includes("private prompts") && text.includes("don’t transfer") && text.includes("idle ones included") && sent("export", "choose") === 0);
+    check("export: the first step shows only the title and buttons before choosing",
+      await flow.locator("h3").textContent() === "Export “Imported”"
+      && (await flow.locator("button").allTextContents()).join("|") === "Cancel|Choose destination folder…"
+      && await flow.locator("p:visible").count() === 0 && sent("export", "choose") === 0
+      && await focused() === "profile-choose");
+    await shot("export-intro");
     await flow.locator("button", { hasText: "Cancel" }).click();
     check("export: cancel before the panel sends nothing", await gone() && sent("export", "choose") === 0 && (await focused()).startsWith("profile-export:"));
     await start();
+    const commandsBeforeEscape = app.commands.length;
+    await page.keyboard.press("Escape");
+    check("export: Escape before the panel sends nothing", await gone() && app.commands.length === commandsBeforeEscape);
+    await start();
     app.replies["export.choose"] = [200, { status: "cancelled" }];
-    await flow.locator("[data-focus=profile-choose]").click();
-    await until(async () => (await flow.textContent()).includes("No folder was chosen"), 3000);
-    check("export: a cancelled panel says nothing was copied", (await flow.textContent()).includes("Nothing was copied"));
+    await choose.click();
+    await choose.waitFor();
+    check("export: a cancelled panel shows only the cancellation message below the title",
+      await status.textContent() === "No folder was chosen. Nothing was copied."
+      && await flow.locator("p:visible").count() === 1 && await focused() === "profile-choose");
+    await shot("export-intro-cancelled");
     check("export: the current profile is sent as saved", app.commands.findLast((c) => c.command === "export").saved === true);
-    await flow.locator("[data-focus=profile-choose]").click();
+    app.replies["export.choose"] = [500, { error: "export_failed", message: "The destination is unavailable." }];
+    await choose.click();
+    await choose.waitFor();
+    check("export: a chooser error is shown on the first step", (await status.textContent()).includes("The destination is unavailable."));
+    await choose.click();
     await flow.locator(".profile-path").waitFor();
     check("export: the new folder is previewed, Cancel focused", (await flow.locator(".profile-path").textContent()) === "/fixtures/out/Lunar export - X" && await focused() === "profile-cancel");
+    check("export: server notes appear before copying", (await flow.textContent()).includes("The copy holds private prompts.") && sent("export", "confirm") === 0);
     app.replies["export.confirm"] = [409, { error: "profile_live_runs", message: "Some agents are still running, idle ones included.", retry: true }];
     await flow.locator("[data-focus=profile-confirm]").click();
     await until(async () => (await flow.textContent()).includes("still running"), 3000);

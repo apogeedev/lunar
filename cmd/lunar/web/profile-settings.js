@@ -488,8 +488,6 @@ export function createProfileSettings({ repaint }) {
       step = "intro";
       const choose = button("Choose destination folder…", { class: "primary", "data-focus": "profile-choose" }, pick);
       show(node, frame(title,
-        ...paragraphs("Lunar makes a new folder, in one you choose, with an independent copy of this profile.",
-          words.COPY_WARNING, words.COPY_LIMITS, words.COPY_SSH, words.NO_LIVE_AGENTS),
         el("p", { class: "notice profile-status", role: "status" }, message),
         actions(button("Cancel", { "data-focus": "profile-cancel" }, leave), choose)), choose);
     }
