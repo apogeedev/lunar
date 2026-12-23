@@ -5,7 +5,8 @@
 // (cmd/lunar/desktop/platform.js) and a stand-in for the app's profiles API
 // (GET and POST /api/desktop/profiles, POST .../commands/switch), and drives the
 // real controls: badge, tooltip, menu, keyboard, creation, errors and switching,
-// in the Overview and in a conversation, at the app's narrowest window (720px).
+// on the Overview at the app's narrowest window (720px). It checks that a
+// conversation has no profile controls and that switching works on return.
 // The last part drives Settings > Profiles (web/profile-settings.js) against a
 // stand-in for the import, export and delete commands: rows and why an action is
 // off, creation, both transfers, deletion, cancelling at every prompt, failures
@@ -179,7 +180,7 @@ async function asMac(context) {
 const browser = await chromium.launch({ executablePath: findChrome() });
 const errors = [];
 const watch = (page) => page.on("pageerror", (error) => errors.push(String(error)));
-const button = (page, scope = ".content > header") => page.locator(`${scope} .profile-button`);
+const button = (page) => page.locator(".content > header .profile-button");
 const menuOf = (page) => page.locator(".profile-menu:popover-open");
 const focusedId = (page) => page.evaluate(() => document.activeElement?.id ?? "");
 
@@ -366,54 +367,49 @@ await settle(check, [
     check("mac: the new page shows the new profile", await button(page).getAttribute("title") === "Clients – 2027 profile" && (await button(page).textContent()) === "C");
     check("mac: and is on its Overview", new URL(page.url()).hash === "");
   }],
-  ["mac: switching from a conversation", async () => {
+  ["mac: returning from a conversation and switching from the Overview", async () => {
     // As the page's own links do: an entry of this page, which the Mac
     // platform stamps, so that it does not take it for one of another board.
     await page.evaluate(() => {
       history.pushState(null, "", "#conversation=card-1");
       dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
     });
-    const header = page.locator(".conversation > header");
+    const conversation = page.locator(".conversation");
+    const header = conversation.locator(":scope > header");
     await header.waitFor();
-    const trigger = button(page, ".conversation > header");
-    await trigger.waitFor();
-    check("mac: the conversation's header has the button too", await trigger.getAttribute("title") === "Clients – 2027 profile");
-    const placed = await page.evaluate(() => {
-      const head = document.querySelector(".conversation > header");
-      const box = head.getBoundingClientRect();
-      const kids = [...head.querySelectorAll(":scope > *, :scope > .profile-control > button")].filter((n) => n.getBoundingClientRect().width > 0);
-      const profile = head.querySelector(".profile-button").getBoundingClientRect();
-      const last = kids.every((n) => n.classList.contains("profile-button") || n.getBoundingClientRect().right <= profile.left + 0.5);
-      return { last, inside: profile.right <= box.right };
-    });
-    check("mac: at 720px it is the last thing in the conversation's header", placed.last && placed.inside, JSON.stringify(placed));
-    // A live run adds its facts and End session after the button is placed
-    // (conversation.js compose()); the button stays last, and nothing overlaps.
-    const crowded = await page.evaluate(() => {
-      const head = document.querySelector(".conversation > header");
+    check("mac: the conversation has no profile button or menu", await conversation.locator(".profile-control, .profile-button, .profile-menu").count() === 0);
+    // Add the facts and End session of a live run to exercise the narrow header.
+    const crowded = await header.evaluate((head) => {
       head.querySelector("h1").textContent = "A card whose title is long enough to need the room of the whole header";
       const facts = head.querySelector(".facts");
       for (const text of ["claude · model-01", "~/projects/some/long/folder/name"]) facts.append(Object.assign(document.createElement("span"), { className: "fact", textContent: text }));
       const end = Object.assign(document.createElement("button"), { type: "button", className: "end-session", textContent: "End session" });
       head.append(end);
       const box = (node) => node.getBoundingClientRect();
-      const profile = box(head.querySelector(".profile-button"));
-      const shown = [...head.children].filter((n) => !n.classList.contains("profile-control") && box(n).width > 0);
-      const overlaps = shown.filter((n) => box(n).right > profile.left + 0.5).map((n) => n.className || n.tagName);
+      const shown = [...head.children].filter((n) => box(n).width > 0);
       const pairs = shown.flatMap((a, i) => shown.slice(i + 1).filter((b) => box(a).right > box(b).left + 0.5 && box(b).right > box(a).left + 0.5).map((b) => `${a.className || a.tagName}/${b.className || b.tagName}`));
-      return { overlaps, pairs, inside: profile.right <= box(head).right, endBefore: box(end).right <= profile.left };
+      const bounds = box(head);
+      const inside = shown.every((n) => box(n).left >= bounds.left - 0.5 && box(n).right <= bounds.right + 0.5);
+      return { pairs, inside };
     });
-    check("mac: with a long title, facts and End session, the button stays last and nothing overlaps at 720px", crowded.overlaps.length === 0 && crowded.pairs.length === 0 && crowded.inside && crowded.endBefore, JSON.stringify(crowded));
+    check("mac: a long title, facts and End session fit without overlap at 720px", crowded.pairs.length === 0 && crowded.inside, JSON.stringify(crowded));
     if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "profiles-conversation-720.png") });
+    await page.goBack();
+    const trigger = button(page);
+    await trigger.waitFor();
+    check("mac: returning to the Overview restores the same badge", new URL(page.url()).hash === "" && await trigger.getAttribute("title") === "Clients – 2027 profile");
     // Rapid selections: the first commits, the rest change nothing more.
+    const before = app.switches.length;
     await trigger.click();
-    await menuOf(page).locator("[role=option]", { hasText: "Client 01" }).click();
-    await trigger.click({ timeout: 300 }).catch(() => {});
+    await menuOf(page).evaluate((menu) => {
+      menu.querySelector('[data-value="profile:p-extra-1"]').click();
+      menu.querySelector('[data-value="profile:p-default"]').click();
+    });
     await page.waitForEvent("load", { timeout: 5000 }).catch(() => {});
     await page.locator("#board .matrix").waitFor();
     await until(async () => (await button(page).getAttribute("title")) === "Client 01 profile", 5000);
-    check("mac: choosing a profile in a conversation shows that profile's Overview", app.active === "p-extra-1" && new URL(page.url()).hash === "" && await button(page).getAttribute("title") === "Client 01 profile");
-    check("mac: one switch was asked for", app.switches.filter((id) => id === "p-extra-1").length === 1, JSON.stringify(app.switches));
+    check("mac: choosing a profile from the Overview opens that profile's Overview", app.active === "p-extra-1" && new URL(page.url()).hash === "" && await button(page).getAttribute("title") === "Client 01 profile");
+    check("mac: one switch was asked for", app.switches.length === before + 1, JSON.stringify(app.switches.slice(before)));
   }],
   ["mac: a refused switch stays put and says why", async () => {
     app.switchReply = [409, { error: "profile_unavailable" }];

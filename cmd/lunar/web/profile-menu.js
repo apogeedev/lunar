@@ -1,5 +1,5 @@
-// The Mac app's profile button: a round badge at the far right of the Overview's
-// header and of every conversation's, whose menu lists the profiles and ends with
+// The Mac app's profile button appears only at the far right of the Overview
+// header. Its menu lists the profiles and ends with
 // "Create new profile...". Choosing one switches this window through profiles.js;
 // creating one opens the shared creation form. A browser has none of it:
 // profileButton() returns null there and nothing here asks the server.

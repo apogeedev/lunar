@@ -36,7 +36,7 @@ Applications first. It is signed only for the Mac that built it.
 
 The first time, Default is an empty board. Add a project with the + in the Project
 column header, and a card with "New card". To work on another board, use the round
-profile badge at the right end of the Overview and conversation headers, or
+profile badge at the right end of the Overview header, or
 Settings > Profiles.
 
 To run agents in existing Linux directories from the Mac app, see

@@ -1348,8 +1348,7 @@ async function showVersion() {
 showVersion().catch(console.warn);
 document.getElementById("report-bug").addEventListener("click", reportBug);
 startSettings().catch(console.error);
-// The Mac app's profile button, at the far right of the Overview's header; each
-// conversation's header gets its own (conversation.js).
+// The Mac app's profile button appears only at the far right of the Overview header.
 initProfileMenu({ notice: announce });
 const overviewProfile = profileButton();
 if (overviewProfile) document.querySelector(".content > header").append(overviewProfile);

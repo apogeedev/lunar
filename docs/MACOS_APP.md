@@ -412,9 +412,9 @@ generation, and a page loaded on an entry of another resets to the Overview.
 
 ### The profile button
 
-`cmd/lunar/web/profile-menu.js` puts a round badge at the far right of the
-Overview's header and of every conversation's (after End session), in the Mac
-app only: a browser gets no button and never asks for profiles. Its tooltip and
+`cmd/lunar/web/profile-menu.js` puts a round badge at the far right of the Mac
+app's Overview header. The Overview is the only page with the button. A browser
+never asks for profiles. The button's tooltip and
 accessible name are exactly `<name> profile`. The badge shows the first grapheme
 of the name (`Intl.Segmenter`), upper-cased where that stays one grapheme, on a
 colour of a fixed eight-colour palette chosen by the FNV-1a 32-bit hash of the

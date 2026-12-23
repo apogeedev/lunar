@@ -217,7 +217,8 @@ switch), with nothing changed in the binary. At the app's 720px minimum width it
 checks the badge, its colour and exact tooltip, the menu's order, check mark,
 unavailable entries, long names, scrolling and keyboard, the form's inline
 errors, IME Enter, Escape, Cancel and outside clicks, one creation for repeated
-submissions, switching from the Overview and from a conversation, and a refused
+submissions, the absence of profile controls in a conversation, and switching
+from the Overview after returning from a conversation, including a refused
 switch. It then checks Settings > Profiles (`profile-settings.js`), with the
 stand-in also answering import, export and delete: why an action is off,
 cancelling at every step, failures and retries, one copy for repeated clicks,

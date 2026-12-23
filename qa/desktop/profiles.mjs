@@ -62,7 +62,7 @@ async function shows(app, id, ms = 30000) {
   await watchErrors(app);
 }
 
-// The one profile button that is on screen: the Overview's or the conversation's.
+// The profile button in the Overview header, when it is on screen.
 const button = (app, fn = "click") => app.evaluate((what) => {
   const node = [...document.querySelectorAll("button.profile-button")].find((b) => b.checkVisibility());
   if (!node) return null;
@@ -470,8 +470,10 @@ async function background(desktop, app, ids, a, b, report) {
   await sleep(3000);
   await queue(app, "queued on Default");
   await app.fill(".composer textarea", "typed on Default, not sent");
-  await switchTo(app, ids.work); // from the conversation's header
-  check("a switch from a conversation opens the other Overview", (await hash(app)) === "" && (await app.evaluate(() => !document.querySelector(".conversation"))) && (await lanes(app)) === "Unassigned|Beta", `${await hash(app)} ${await lanes(app)}`);
+  check("the open conversation has no profile badge", await app.evaluate(() => !document.querySelector(".conversation .profile-control, .conversation .profile-button")));
+  await overview(app);
+  await switchTo(app, ids.work);
+  check("switching from the Overview opens Work's Overview", (await hash(app)) === "" && (await app.evaluate(() => !document.querySelector(".conversation"))) && (await lanes(app)) === "Unassigned|Beta", `${await hash(app)} ${await lanes(app)}`);
   await front(desktop, app);
   await app.key("[", ["cmd"]);
   await sleep(1500);
