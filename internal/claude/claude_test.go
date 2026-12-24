@@ -86,6 +86,7 @@ func TestScreens(t *testing.T) {
 		"new permission footer":        {strings.Replace(permissionScreen("rm x", 1, four...), "Esc to cancel · Tab to amend", "Tab to amend · Esc to cancel", 1), choiceScreen, 4},
 		"plan review":                  {planDialog, choiceScreen, 3},
 		"trust":                        {trust("/tmp/x", false), trustScreen, 2},
+		"compact trust with help URL":  {compactTrust(" /tmp/x", " Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions", false), trustScreen, 2},
 		"stale trust above a composer": {trust("/tmp/x", false) + composer("", "x"), composerScreen, 0},
 		"waiting for a dialog":         {"  Waiting for permission…\n" + rule + "\n❯ \n" + rule, pendingScreen, 0},
 		"shell prompt":                 {rule + "\n! ls\n" + rule + "\n  ! for shell mode", otherScreen, 0},
@@ -294,9 +295,47 @@ func TestCommand(t *testing.T) {
 		}
 	}
 	run.Mode = "yolo"
-	yolo, _ := r.a.Command(context.Background(), launch.Start{Run: run})
-	if !slices.Contains(yolo.Argv, "--dangerously-skip-permissions") || slices.Contains(yolo.Argv, "--permission-mode") {
-		t.Error("yolo:", yolo.Argv)
+	for _, tc := range []struct {
+		name  string
+		start launch.Start
+		yolo  bool
+	}{
+		{name: "auto", start: launch.Start{Run: r.run}},
+		{name: "yolo", start: launch.Start{Run: run}, yolo: true},
+		{name: "yolo fork", start: launch.Start{Run: run, Mode: runs.StartNative, Source: &runs.Run{RuntimeSession: source}}, yolo: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, err := r.a.Command(context.Background(), tc.start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.yolo && (!slices.Contains(cmd.Argv, "--dangerously-skip-permissions") || slices.Contains(cmd.Argv, "--permission-mode")) {
+				t.Errorf("YOLO flags: %q", cmd.Argv)
+			}
+			var config struct {
+				Hooks                             map[string]json.RawMessage
+				SkipDangerousModePermissionPrompt json.RawMessage
+			}
+			i := slices.Index(cmd.Argv, "--settings")
+			if i < 0 || i+1 >= len(cmd.Argv) {
+				t.Fatalf("missing settings: %q", cmd.Argv)
+			}
+			if err := json.Unmarshal([]byte(cmd.Argv[i+1]), &config); err != nil {
+				t.Fatal(err)
+			}
+			want := ""
+			if tc.yolo {
+				want = "true"
+			}
+			if got := string(config.SkipDangerousModePermissionPrompt); got != want {
+				t.Errorf("skipDangerousModePermissionPrompt = %q, want %q", got, want)
+			}
+			for _, event := range hookEvents {
+				if _, ok := config.Hooks[event]; !ok {
+					t.Errorf("missing hook %s", event)
+				}
+			}
+		})
 	}
 	run.Effort = "extreme"
 	if _, err := r.a.Command(context.Background(), launch.Start{Run: run}); !errors.Is(err, runs.ErrInvalid) {
@@ -537,16 +576,26 @@ func TestPlanAndInterrupt(t *testing.T) {
 	}
 }
 
-func TestBypassWarningIsLeftToTheUser(t *testing.T) {
+func TestBypassWarningFallback(t *testing.T) {
 	r := newRig(t)
 	frame := rule + "\n WARNING: Claude Code running in Bypass Permissions mode\n\n ❯ No, exit\n   Yes, I accept\n\n Enter to confirm · Esc to cancel"
 	for range 2 {
-		if seen := r.observe(frame); seen.Phase != launch.Booting || seen.Trust != nil || seen.Blocked == "" {
+		if seen := r.observe(frame); seen.Phase != launch.Booting || seen.Trust != nil || seen.Blocked != bypassWarning {
 			t.Fatalf("%+v", seen)
 		}
 	}
-	if len(r.of("notice")) != 1 {
-		t.Fatal(r.of("notice"))
+	if notices := r.of("notice"); len(notices) != 1 {
+		t.Fatal(notices)
+	} else {
+		var notice struct{ Text string }
+		if err := json.Unmarshal([]byte(notices[0]), &notice); err != nil || notice.Text != bypassWarning {
+			t.Fatalf("notice = %s, error = %v", notices[0], err)
+		}
+		for _, want := range []string{"Bypass Permissions warning", "despite Lunar's launch setting", "update Claude Code", "claude --dangerously-skip-permissions", "on the machine where the run is"} {
+			if !strings.Contains(notice.Text, want) {
+				t.Errorf("notice lacks %q", want)
+			}
+		}
 	}
 }
 

@@ -161,8 +161,12 @@ func parseTrust(all []string) (screen, bool) {
 
 func compactTrustDir(text string) (string, bool) {
 	parts := strings.Split(text, "\n\n")
-	if len(parts) != 5 || parts[0] != compactTrustTitle ||
-		strings.Join(strings.Fields(parts[2]), " ") != "Files here can run code without asking. Learn more" {
+	if len(parts) != 5 || parts[0] != compactTrustTitle {
+		return "", false
+	}
+	warning := strings.Join(strings.Fields(parts[2]), " ")
+	warning = strings.TrimSuffix(warning, ": https://code.claude.com/docs/en/permissions")
+	if warning != "Files here can run code without asking. Learn more" {
 		return "", false
 	}
 	switch parts[3] {

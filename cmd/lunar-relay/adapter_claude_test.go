@@ -272,5 +272,9 @@ func TestClaudeRelayConversation(t *testing.T) {
 		if err != nil || !strings.Contains(string(data), "--dangerously-skip-permissions") || strings.Contains(string(data), "--permission-mode") {
 			t.Fatalf("YOLO fixture command: %s, %v", data, err)
 		}
+		var command struct{ SkipDangerousModePermissionPrompt bool }
+		if err := json.Unmarshal(data, &command); err != nil || !command.SkipDangerousModePermissionPrompt {
+			t.Fatalf("YOLO fixture settings: %s, %v", data, err)
+		}
 	}
 }

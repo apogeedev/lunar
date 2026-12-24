@@ -169,6 +169,10 @@ type e2e struct {
 }
 
 func startE2E(t *testing.T, prompt string) *e2e {
+	return startE2EWithMode(t, prompt, board.ModeAuto)
+}
+
+func startE2EWithMode(t *testing.T, prompt string, mode board.PermissionMode) *e2e {
 	if os.Getenv("LUNAR_CLAUDE_E2E") == "" {
 		t.Skip("set LUNAR_CLAUDE_E2E=1 to drive the installed claude")
 	}
@@ -229,6 +233,9 @@ func startE2E(t *testing.T, prompt string) *e2e {
 		m.Close()
 		store.Close()
 	})
+	if err := store.SetPermissionMode(ctx, mode); err != nil {
+		t.Fatal(err)
+	}
 	added, err := store.AddFolder(ctx, folder)
 	if err != nil {
 		t.Fatal(err)
@@ -238,7 +245,7 @@ func startE2E(t *testing.T, prompt string) *e2e {
 		t.Fatal(err)
 	}
 	e.run, err = e.c.Launch(ctx, launch.Request{Key: "k", CardID: card.ID, FolderID: added.ID, Runtime: "claude",
-		Model: "sonnet", Effort: "low", Prompt: prompt})
+		Model: "sonnet", Effort: "low", Prompt: prompt, Mode: mode})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,6 +332,41 @@ func (e *e2e) respond(a launch.Answer) map[string]any {
 func compact(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func TestE2EYOLO(t *testing.T) {
+	const prompt = "Only after consent"
+	e := startE2EWithMode(t, prompt, board.ModeYOLO)
+	wait := func(what string, ok func(launch.View) bool) launch.View {
+		return e.until(what, func(v launch.View) bool {
+			if strings.Contains(v.Blocked, "Bypass Permissions warning") {
+				t.Fatal(v.Blocked)
+			}
+			return ok(v)
+		})
+	}
+	v := wait("asked for folder trust", func(v launch.View) bool { return v.Trust != nil })
+	e.mu.Lock()
+	before := len(e.got)
+	e.mu.Unlock()
+	if v.Kickoff.State != runs.Queued || before != 0 {
+		t.Fatalf("before trust: kickoff = %s, model requests = %d", v.Kickoff.State, before)
+	}
+	if err := e.c.Trust(context.Background(), e.run.ID, v.Trust.ID); err != nil {
+		t.Fatal(err)
+	}
+	wait("kicked off", func(v launch.View) bool { return v.Kickoff.State == runs.Delivered })
+	e.idle()
+	for _, notice := range e.events("notice") {
+		if msg, _ := notice["text"].(string); strings.Contains(msg, "Bypass Permissions warning") {
+			t.Fatal(msg)
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.got) != 1 || !strings.Contains(e.got[0], prompt) {
+		t.Fatalf("model requests: %q", e.got)
+	}
 }
 
 func TestE2EConversation(t *testing.T) {

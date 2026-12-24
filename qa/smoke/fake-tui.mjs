@@ -50,6 +50,7 @@ if (codexRelay) {
 }
 
 const claude = runtime === "claude";
+const claudeSettings = claudeRelay ? JSON.parse(option("--settings")) : null;
 const session = claude ? option("--session-id") : randomUUID();
 const record = claude
   ? join(claudeRelay ? process.env.CLAUDE_CONFIG_DIR : join(dir, ".claude"), "projects", "fake", `${session}.jsonl`)
@@ -57,6 +58,7 @@ const record = claude
 if (claudeRelay) {
   writeFileSync(join(dir, `${session}.launch`), JSON.stringify({
     args: args.filter((arg, i) => i !== args.indexOf("--settings") + 1),
+    skipDangerousModePermissionPrompt: claudeSettings.skipDangerousModePermissionPrompt,
     cwd: process.cwd(), bdd: process.env.LUNAR_BDD,
     path: process.env.PATH,
   }));
@@ -149,7 +151,7 @@ function claudeQuestion() {
 
 function hook(event, data = {}) {
   if (!claudeRelay) return;
-  const command = JSON.parse(option("--settings")).hooks[event][0].hooks[0].command;
+  const command = claudeSettings.hooks[event][0].hooks[0].command;
   execFileSync("/bin/sh", ["-c", command], {
     input: JSON.stringify({ session_id: session, hook_event_name: event, transcript_path: record, ...data }),
   });

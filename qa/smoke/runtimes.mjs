@@ -648,21 +648,13 @@ try {
     const id = await card("YOLO card", "in_progress");
     const { run } = await launch(id, "claude", fresh, "Only after consent");
     const trust = banner.getByRole("button", { name: "Trust", exact: true });
-    const warning = banner.getByText("Bypass Permissions warning");
-    check("Lunar waits for the user", await shows(trust.or(warning)), pane(run));
-    if (await trust.isVisible()) {
-      check("folder trust still needs consent", (await banner.textContent()).includes(fresh));
-      await trust.click();
-    }
-    check("the bypass warning is left to the user", await shows(warning), pane(run));
-    check("and shows as needing attention", await until(async () => (await railItem(run).textContent()).includes("Needs input")));
+    check("folder trust still needs consent", await shows(trust) && (await banner.textContent()).includes(fresh), pane(run));
     check("the header warns that the run is YOLO", await shows(conversation.getByRole("img", { name: /^Permission mode: YOLO\./ }), 5000));
     check("nothing is sent", turns("claude", "Only after consent") === 0 && (await viewOf(run)).kickoff.state === "queued");
+    await trust.click();
+    check("trust delivers the prompt once", await until(() => turns("claude", "Only after consent") === 1, 45000)
+      && await idle() && turns("claude", "Only after consent") === 1, pane(run));
     check("the session can be ended", await end(run));
-    await page.goto(`${base}/#conversation=${id}`);
-    await banner.getByRole("button", { name: "Try again" }).click();
-    await until(() => prompt.isEditable());
-    check("the prompt is kept", (await prompt.inputValue()) === "Only after consent");
   }
 
   check("no page errors", errors.length === 0, errors.join("; "));

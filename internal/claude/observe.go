@@ -185,7 +185,7 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 			seen.Trust = trustPrompt(s)
 		}
 	case bypassScreen:
-		// Accepting this is the user's own decision, made in Claude Code.
+		// Older Claude Code versions may still show this despite the launch setting.
 		seen.Blocked = bypassWarning
 		if !o.st.Bypass {
 			o.st.Bypass = true
@@ -211,8 +211,8 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	return seen, nil
 }
 
-const bypassWarning = "Claude Code is waiting for you to accept its Bypass Permissions warning. " +
-	"Lunar does not accept it: end this run, run \"claude --dangerously-skip-permissions\" once in a terminal, accept, and start again."
+const bypassWarning = "Claude Code still shows its Bypass Permissions warning despite Lunar's launch setting. " +
+	"End this run, then update Claude Code or accept the warning once by running \"claude --dangerously-skip-permissions\" in a terminal on the machine where the run is. Start the run again."
 
 // settled reports whether the run's trust dialog has been up long enough.
 func (a *Adapter) settled(run runs.Run) (bool, error) {

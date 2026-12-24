@@ -101,10 +101,7 @@ at a time and has no profiles. A board directory is used by either the app or
 
 ## Good to know
 
-- **YOLO mode** skips approval prompts. Set it in Settings > Runtimes. Before
-  your first YOLO run with Claude Code, run
-  `claude --dangerously-skip-permissions` once in a terminal and accept its
-  warning.
+- **YOLO mode** skips approval prompts. Set it in Settings > Runtimes.
 - **Run summaries** are made with your signed-in Codex account, for every board.
   They send run transcripts to OpenAI, whichever agent ran. Without Codex there
   are no summaries.

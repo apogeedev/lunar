@@ -109,13 +109,17 @@ func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) +
 
 // settings registers, for this launch, hooks that save what they are given. They
 // decide nothing: they print nothing and always succeed.
-func settings(dir string) (string, error) {
+func settings(dir string, yolo bool) (string, error) {
 	command := "d=" + quote(dir) + `; f=$(mktemp "$d/new.XXXXXXXX") && cat >"$f" && mv "$f" "$f.json"; exit 0`
 	hooks := map[string]any{}
 	for _, event := range hookEvents {
 		hooks[event] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command}}}}
 	}
-	b, err := json.Marshal(map[string]any{"hooks": hooks})
+	config := map[string]any{"hooks": hooks}
+	if yolo {
+		config["skipDangerousModePermissionPrompt"] = true
+	}
+	b, err := json.Marshal(config)
 	return string(b), err
 }
 
@@ -135,7 +139,7 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 	if err := os.MkdirAll(a.hooks(run), 0o700); err != nil {
 		return runs.Command{}, err
 	}
-	hooks, err := settings(a.hooks(run))
+	config, err := settings(a.hooks(run), run.Mode == "yolo")
 	if err != nil {
 		return runs.Command{}, err
 	}
@@ -154,7 +158,7 @@ func (a *Adapter) Command(_ context.Context, s launch.Start) (runs.Command, erro
 		}
 		argv = append(argv, "--resume", s.Source.RuntimeSession, "--fork-session")
 	}
-	argv = append(argv, "--session-id", session, "--settings", hooks, "--append-system-prompt", s.System)
+	argv = append(argv, "--session-id", session, "--settings", config, "--append-system-prompt", s.System)
 	if run.Model != "" {
 		argv = append(argv, "--model", run.Model)
 	}
