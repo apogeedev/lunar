@@ -61,6 +61,7 @@ func TestDecide(t *testing.T) {
 	}{
 		"the page":                    {navigation{url: page, toMain: true}, true, false},
 		"a link to a new window":      {click(func(*navigation) {}), false, true},
+		"mailto with an attachment":   {click(func(n *navigation) { n.url = "mailto:a@example.com?attach=/tmp/a" }), false, false},
 		"a script's new window":       {click(func(n *navigation) { n.clicked = false }), false, false},
 		"from a frame":                {click(func(n *navigation) { n.fromMain = false }), false, false},
 		"from another origin's frame": {click(func(n *navigation) { n.fromMain, n.origin = false, "https://evil.test" }), false, false},

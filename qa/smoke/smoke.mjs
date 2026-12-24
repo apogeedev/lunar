@@ -116,7 +116,10 @@ try {
   await page.getByRole("button", { name: "Add project" }).click();
   await page.getByLabel("New project").press("Enter");
   check("blank project name refused", await page.getByText("Enter a project name.").isVisible());
-  await page.getByLabel("New project").press("Escape");
+  const projectField = page.getByLabel("New project");
+  await projectField.fill("Cancelled project");
+  await projectField.press("Escape");
+  check("Escape discards the typed project", !(await projectField.isVisible()) && (await laneNames(page)) === "Unassigned|Alpha|Beta");
 
   step("Create a multiline card (keyboard)");
   const alphaDraft = await cell(page, "Alpha", "Draft");
@@ -141,14 +144,15 @@ try {
   check("focus returns to “New card”", await alphaDraft.getByRole("button", { name: "New card" }).evaluate((n) => n === document.activeElement));
   check("nothing stored by a cancelled draft", (await count(page.locator(".card"))) === 0);
   await alphaDraft.getByRole("button", { name: "New card" }).click();
-  await page.locator("#card-prompt").fill(description);
+  const prompt = description + "\n\n# Plan\n\n- first\n- second `code`";
+  await page.locator("#card-prompt").fill(prompt);
   await page.getByRole("button", { name: "create" }).click();
   await page.locator("dialog.new-card").waitFor({ state: "detached" });
   const card = page.locator(".card");
   await alphaDraft.locator(".card").waitFor();
   check("card appears in Alpha / Draft", (await count(alphaDraft.locator(".card"))) === 1);
   const cardTitle = (await card.locator(".card-open").textContent()).trim();
-  check("title is the prompt with whitespace collapsed", cardTitle === description.split(/\s+/).join(" "), cardTitle);
+  check("title is the prompt with whitespace collapsed", cardTitle === prompt.split(/\s+/).join(" ").slice(0, 71).trimEnd() + "…", cardTitle);
   const cardId = (await card.locator(".card-id").textContent()).trim();
   check("new card takes focus", await card.locator(".card-open").evaluate((n) => n === document.activeElement));
   check("totals read 1 card", (await page.locator("#totals").textContent()).endsWith("1 card"));
@@ -158,8 +162,12 @@ try {
   const detail = page.locator("dialog.card-detail");
   await detail.waitFor();
   check("breadcrumb is project / column / id", (await detail.locator(".breadcrumb").textContent()) === `Alpha / Draft / ${cardId}`);
-  check("description keeps its line breaks", (await detail.locator(".markdown p").allTextContents()).join("\n\n") === description);
+  check("description keeps its line breaks", (await detail.locator(".markdown > p").allTextContents()).join("\n\n") === description);
   check("description renders multiple lines", await detail.locator(".markdown p").first().evaluate((n) => getComputedStyle(n).whiteSpace.startsWith("pre")));
+  const markdown = detail.locator(".markdown");
+  check("the heading, list and inline code render", (await markdown.locator("h3").textContent()) === "Plan"
+    && (await markdown.locator("li").allTextContents()).join("|") === "first|second code"
+    && (await markdown.locator("li code").textContent()) === "code");
   if (shots) await page.screenshot({ path: join(shots, "details-desktop.png") });
 
   const toggle = detail.getByRole("button", { name: "Description" });
@@ -176,6 +184,11 @@ try {
   await page.keyboard.press("Escape");
   await detail.waitFor({ state: "detached" });
   check("Escape returns focus to the card", await card.locator(".card-open").evaluate((n) => n === document.activeElement));
+
+  await card.locator(".card-open").click();
+  await detail.locator(".card-close").click();
+  await detail.waitFor({ state: "detached" });
+  check("the close button closes details and returns focus", await card.locator(".card-open").evaluate((n) => n === document.activeElement));
 
   step("Click outside a modal");
   await card.locator(".card-open").click();

@@ -53,6 +53,11 @@ func TestOpenFileAPI(t *testing.T) {
 	if err := os.Symlink(file["elsewhere"], filepath.Join(filepath.Dir(file["run"]), "out.md")); err != nil {
 		t.Fatal(err)
 	}
+	registered := filepath.Dir(file["registered"])
+	escape := filepath.Join(registered, "escape.md")
+	if err := os.Symlink(file["elsewhere"], escape); err != nil {
+		t.Fatal(err)
+	}
 	// A run that cannot start needs no session.
 	if _, err := agents.Start(ctx, runs.Spec{CardID: "c", Cwd: filepath.Dir(file["run"]), Runtime: "claude"}, "",
 		func(runs.Run) (runs.Command, error) { return runs.Command{}, runs.ErrNoRuntime }); !errors.Is(err, runs.ErrNoRuntime) {
@@ -103,6 +108,10 @@ func TestOpenFileAPI(t *testing.T) {
 	check("registered folder from a run", "token", body(file["registered"], run.ID), http.StatusNoContent, "", file["registered"])
 	check("run folder without the run", "token", body(file["run"], ""), http.StatusForbidden, "file_not_allowed")
 	check("elsewhere", "token", body(file["elsewhere"], run.ID), http.StatusForbidden, "file_not_allowed")
+	check("absolute symlink leaves the registered folder", "token", body(escape, ""), http.StatusForbidden, "file_not_allowed")
+	dotdot := registered + string(filepath.Separator) + ".." + string(filepath.Separator) +
+		filepath.Base(filepath.Dir(file["elsewhere"])) + string(filepath.Separator) + filepath.Base(file["elsewhere"])
+	check("absolute traversal leaves the registered folder", "token", body(dotdot, ""), http.StatusForbidden, "file_not_allowed")
 	check("unavailable folder", "token", body(file["gone"], run.ID), http.StatusForbidden, "file_not_allowed")
 	check("unknown run", "token", body(file["registered"], "none"), http.StatusNotFound, "run_not_found")
 	check("missing file", "token", body(file["registered"]+"x", ""), http.StatusNotFound, "file_not_found")
