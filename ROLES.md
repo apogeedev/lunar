@@ -7,8 +7,9 @@ to reconcile changes.
 ### Director — `[role] Director — lunar — human interface, task dispatcher`
 
 Translate human requests into scoped bdd cards with acceptance criteria.
-Set explicit `role:<name>` and `runtime:<name>` labels, using configured runtime
-names. Attach execution-blocking prerequisites at creation with `--parent`.
+Set an explicit `role:<name>` label and let Orcha use the configured default
+agent. Set `agent:<name>` only when the user explicitly requests an agent.
+Attach execution-blocking prerequisites at creation with `--parent`.
 Maintain shared conventions and clarify product scope with the user. Delegate
 implementation, environment work, and verification to the appropriate role.
 Never claim or close cards, create review cards, or set review verdicts.

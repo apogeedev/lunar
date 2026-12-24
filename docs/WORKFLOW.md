@@ -1,10 +1,10 @@
 # lunar workflow
 
-The Director creates scoped work with explicit `role:<name>` and
-`runtime:<name>` labels. Available roles are director, programmer, it, and qa.
-The default worker runtime is `codex-luna`; `opencode-glm` and
-`opencode-glm-flash` are also configured, using GLM-5.3 and GLM-5.3 Flash
-through OpenRouter.
+The Director creates scoped work cards with an explicit `role:<name>` label.
+Available roles are director, programmer, it, and qa. Ordinary work cards omit
+`agent:` so Orcha uses the configured default agent. Set `agent:<name>` only
+when the user explicitly requests an agent. At launch, the daemon records the
+runtime and any configured model and effort.
 Use blocking parents for real prerequisites and `blocked` or `deferred` for
 intentional holds. Do not create placeholder work to test the dispatcher.
 
