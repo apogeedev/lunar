@@ -7,12 +7,13 @@ export LC_ALL=C
 
 usage() {
   cat >&2 <<'USAGE'
-usage: tools/app.sh [--variant app|dev|fixture] [--id-suffix <suffix>] [-o <path>.app]
+usage: tools/app.sh [--variant app|dev|fixture|fixture-hidden] [--id-suffix <suffix>] [-o <path>.app]
 
   --variant    app      the user's board (default)         bin/Lunar.app
                dev      a board of its own, web inspector, bin/Lunar Dev.app
                         and the page read from this checkout
                fixture  scripted agents, for checks        bin/Lunar Fixture.app
+               fixture-hidden  guarded WKWebView probe
   --id-suffix  added to the bundle identifier of a dev or fixture app, to tell
                copies apart: lowercase letters, digits and hyphens
   -o           where to put the app instead, in an existing directory
@@ -48,12 +49,17 @@ case $variant in
   app) name='Lunar' id=$base_id tags=desktop,production ;;
   dev) name='Lunar Dev' id=$base_id.dev tags=desktop,liveweb ;;
   fixture) name='Lunar Fixture' id=$base_id.fixture tags=desktop,production,fixture ;;
+  fixture-hidden) name='Lunar Fixture' id=$base_id.fixture tags=desktop,production,fixture,fixturehidden ;;
   *) usage ;;
 esac
 if [ -n "$suffix" ]; then
   [ "$variant" != app ] || fail "the app has one fixed identifier; --id-suffix is for dev and fixture"
   case $suffix in *[!a-z0-9-]*) usage ;; esac
   id=$id.$suffix
+fi
+
+if [ "$variant" = fixture-hidden ] && [ -z "$suffix" ]; then
+  fail "fixture-hidden needs a unique --id-suffix"
 fi
 
 [ "$(uname -s)" = Darwin ] || fail "the app can only be built on macOS; tools/build.sh builds the command"
@@ -159,6 +165,10 @@ cat >"$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+if [ "$variant" = fixture-hidden ]; then
+  plutil -insert LSUIElement -bool YES "$app/Contents/Info.plist"
+fi
 
 # The license files of Go and of every module that the executable was built from.
 print_license() { # title, file

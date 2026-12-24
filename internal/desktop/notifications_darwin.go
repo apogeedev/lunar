@@ -51,6 +51,9 @@ func ask(ctx context.Context, fn func(C.uintptr_t)) (notify.Permission, error) {
 }
 
 func (n notifier) Permission(ctx context.Context) (notify.Permission, error) {
+	if HiddenFixture {
+		return notify.Unsupported, nil
+	}
 	if !C.lunarNotificationsSupported() {
 		return notify.Unsupported, nil
 	}
@@ -58,6 +61,9 @@ func (n notifier) Permission(ctx context.Context) (notify.Permission, error) {
 }
 
 func (n notifier) Request(ctx context.Context) (notify.Permission, error) {
+	if HiddenFixture {
+		return "", fixtureDenied("request notification permission")
+	}
 	if !C.lunarNotificationsSupported() {
 		return notify.Unsupported, nil
 	}
@@ -65,6 +71,9 @@ func (n notifier) Request(ctx context.Context) (notify.Permission, error) {
 }
 
 func (n notifier) Deliver(ctx context.Context, notice notify.Notice) error {
+	if HiddenFixture {
+		return fixtureDenied("deliver notification")
+	}
 	if !C.lunarNotificationsSupported() {
 		return errors.New("notifications are unsupported")
 	}
@@ -85,7 +94,7 @@ func (n notifier) Deliver(ctx context.Context, notice notify.Notice) error {
 // pending, of the profile with the ID, and those of no other profile. A click on
 // one still shown somewhere finds no profile to open it in.
 func (h *Host) WithdrawNotifications(profile string) {
-	if profile == "" {
+	if HiddenFixture || profile == "" {
 		return
 	}
 	cs := C.CString(profile)
@@ -140,6 +149,10 @@ var hostClicks atomic.Pointer[clicks]
 //
 //export lunarProfileNotificationClicked
 func lunarProfileNotificationClicked(profile, card, run *C.char) {
+	if HiddenFixture {
+		fixtureDenied("notification click")
+		return
+	}
 	if c := hostClicks.Load(); c != nil {
 		c.click(C.GoString(profile), C.GoString(card), C.GoString(run))
 	}
@@ -151,6 +164,10 @@ func lunarProfileNotificationClicked(profile, card, run *C.char) {
 //
 //export lunarNotificationClicked
 func lunarNotificationClicked(card, run *C.char) {
+	if HiddenFixture {
+		fixtureDenied("notification click")
+		return
+	}
 	if c := hostClicks.Load(); c != nil {
 		c.click("", C.GoString(card), C.GoString(run))
 	}

@@ -94,11 +94,21 @@ func New(opts Options) (*Host, error) {
 	windowLinks.Store(h.links)
 	h.clicks = newClicks(h.Activate, h.openTarget, warn)
 	hostClicks.Store(h.clicks)
-	C.lunarInstallNotificationDelegate()
+	if !HiddenFixture {
+		C.lunarInstallNotificationDelegate()
+	} else {
+		h.links.run = func(context.Context, string) error { return fixtureDenied("open URL") }
+	}
 	h.quit.saves = []func(context.Context) error{func(ctx context.Context) error { return h.callPage(ctx, "save") }}
 	h.quit.drain = func() { h.gate.close(requestGrace) }
-	h.quit.report = func(err error) { fmt.Fprintln(os.Stderr, "lunar:", err) }
+	h.quit.report = func(err error) {
+		fmt.Fprintln(os.Stderr, "lunar:", err)
+		if HiddenFixture {
+			fixtureDenied("shutdown failed")
+		}
+	}
 	h.App = application.New(application.Options{
+		Mac:          application.MacOptions{ActivationPolicy: activationPolicy()},
 		Name:         opts.Name,
 		Description:  opts.Description,
 		Logger:       slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
@@ -118,9 +128,11 @@ func New(opts Options) (*Host, error) {
 		// still during the shutdown.
 		DisableDefaultSignalHandler: true,
 	})
-	h.App.Menu.SetApplicationMenu(h.menu(opts.Name))
+	if !HiddenFixture {
+		h.App.Menu.SetApplicationMenu(h.menu(opts.Name))
+	}
 	h.Window = h.App.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title: opts.Name, URL: "/", Width: 1280, Height: 820, MinWidth: 720, MinHeight: 480,
+		Hidden: HiddenFixture, Title: opts.Name, URL: "/", Width: 1280, Height: 820, MinWidth: 720, MinHeight: 480,
 	})
 	h.Window.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		e.Cancel() // or Wails destroys the window and its page
@@ -200,6 +212,10 @@ func (h *Host) menu(name string) *application.Menu {
 // command is a menu action that the page carries out, in view.
 func (h *Host) command(name string) func(*application.Context) {
 	return func(*application.Context) {
+		if HiddenFixture {
+			fixtureDenied("menu command")
+			return
+		}
 		h.Activate()
 		ctx, cancel := context.WithTimeout(context.Background(), saveTimeout)
 		defer cancel()
@@ -213,6 +229,10 @@ func (h *Host) command(name string) func(*application.Context) {
 // front. It works on any goroutine and whether the window is hidden, minimized or
 // in view already, but only once Run has started the app.
 func (h *Host) Activate() {
+	if HiddenFixture {
+		fixtureDenied("activate")
+		return
+	}
 	h.mu.Lock()
 	h.hideLater = false
 	h.mu.Unlock()
@@ -251,6 +271,9 @@ func (h *Host) OnQuit(fn func(context.Context) error) { h.quit.saves = append(h.
 // is a folderpick.Choose, for folderpick.NewWith, which lets no two panels open
 // at once. Call it off the main thread, after Run.
 func (h *Host) ChooseFolder(ctx context.Context) (string, error) {
+	if HiddenFixture {
+		return "", fixtureDenied("choose folder")
+	}
 	return folderPanel{show: h.showFolderPanel, dismiss: h.dismissFolderPanel}.choose(ctx)
 }
 
@@ -307,7 +330,9 @@ func (h *Host) shouldQuit() bool {
 	wait(saved)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "lunar: save before quitting:", err)
-		if !h.signaled.Load() && !h.quitAnyway(err) {
+		if HiddenFixture {
+			fixtureDenied("save before quitting failed")
+		} else if !h.signaled.Load() && !h.quitAnyway(err) {
 			h.Activate()
 			return false
 		}
@@ -403,6 +428,10 @@ func warn(err error) { fmt.Fprintln(os.Stderr, "lunar:", err) }
 // ShowError shows an error in a dialog and waits until it is dismissed. It works
 // before and without New.
 func ShowError(title, message string) {
+	if HiddenFixture {
+		fixtureDenied(title)
+		return
+	}
 	t, m := C.CString(title), C.CString(message)
 	defer C.free(unsafe.Pointer(t))
 	defer C.free(unsafe.Pointer(m))
@@ -423,4 +452,17 @@ func lunarDecideNavigation(address, origin *C.char, fromMain, toMain, toNew, cli
 		url: C.GoString(address), origin: C.GoString(origin),
 		fromMain: bool(fromMain), toMain: bool(toMain), toNew: bool(toNew), clicked: bool(clicked),
 	}))
+}
+
+func activationPolicy() application.ActivationPolicy {
+	if HiddenFixture {
+		return application.ActivationPolicyAccessory
+	}
+	return application.ActivationPolicyRegular
+}
+
+func fixtureDenied(action string) error {
+	err := fmt.Errorf("hidden fixture: %s", action)
+	fmt.Fprintln(os.Stderr, err)
+	return err
 }

@@ -9,6 +9,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { processesNaming, settle, stopTmux, until } from "../smoke/harness.mjs";
+import { buildMonitor, gradeHiddenExit, HiddenMonitor, spawnHidden } from "./hidden-monitor.mjs";
 import { requireInteractive } from "./mode.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -66,7 +67,16 @@ export function traces(id) {
 const protectedByMacOS = (path) => /^com\.apple\.WebKit\.\w+\+/.test(basename(path))
   && execFileSync("/usr/bin/stat", ["-f", "%Sf", path], { encoding: "utf8" }).includes("sunlnk");
 
+const hidden = Symbol("focused hidden fixture probe");
+const hiddenOps = new Set(["window", "quit", "probe", "panels"]);
+
 export class Desktop {
+  static forHiddenProbe() { return new Desktop({ mode: hidden }); }
+
+  #monitor;
+  #hiddenAttempt;
+  #hiddenBuild = false;
+  #launchCount = 0;
   #mode;
   #closed = false;
   #build = null;
@@ -191,6 +201,12 @@ export class Desktop {
     this.#open();
     const overlay = join(this.link, `overlay-${Date.now()}.json`);
     const replace = { [join(checkout, "cmd/lunar/qa_driver.go")]: join(here, "testdata/driver.go"), ...(doubles ? this.#doubles() : {}) };
+    const isHidden = this.#mode === hidden;
+    if (isHidden) {
+      this.#hiddenBuild = false;
+      if (doubles || version || to !== this.bundle || this.hardened || this.#hiddenAttempt || this.#monitor) throw new Error("unsupported hidden fixture build options");
+      Object.assign(replace, this.#doubles({ hidden: true }));
+    }
     if (version) {
       const file = join(checkout, "cmd/lunar/version.go");
       const copy = join(this.link, "version.go");
@@ -198,7 +214,7 @@ export class Desktop {
       replace[file] = copy;
     }
     writeFileSync(overlay, JSON.stringify({ Replace: replace }));
-    const child = this.#build = spawn(join(checkout, "tools/app.sh"), ["--variant", "fixture", "--id-suffix", this.suffix, "-o", to], {
+    const child = this.#build = spawn(join(checkout, "tools/app.sh"), ["--variant", isHidden ? "fixture-hidden" : "fixture", "--id-suffix", this.suffix, "-o", to], {
       // Its own process group, so that the compilers it starts end with it.
       detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GOFLAGS: `${process.env.GOFLAGS ?? ""} -overlay=${overlay}`.trim() },
     });
@@ -212,6 +228,15 @@ export class Desktop {
     // As docs/MACOS_RELEASE.md checks the hardened runtime: ad hoc, between
     // building and opening.
     if (this.hardened) await run("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", "--options", "runtime", to], { timeout: 60000 });
+    if (isHidden) {
+      const plist = join(to, "Contents", "Info.plist");
+      const readKey = (key) => execFileSync("/usr/bin/plutil", ["-extract", key, "raw", plist], { encoding: "utf8", timeout: 5000 }).trim();
+      if (readKey("CFBundleIdentifier") !== this.id || readKey("LSUIElement") !== "true") {
+        throw new Error("hidden fixture bundle identity or agent policy is missing");
+      }
+      await buildMonitor(join(here, "testdata", "watch-hidden.m"), join(this.link, "watch-hidden"));
+      this.#hiddenBuild = true;
+    }
     if (this.#server) return;
     this.#server = createServer((socket) => {
       const take = this.#waiting;
@@ -226,7 +251,7 @@ export class Desktop {
   // notification center, which would ask the user and show banners. Each is a
   // file of testdata, added beside the package's own, and one call in a copy of
   // a package file turned to it. Whether a window is in front stays the system's.
-  #doubles() {
+  #doubles({ hidden = false } = {}) {
     const files = {};
     const turn = (file, from, to) => {
       const source = readFileSync(join(checkout, file), "utf8");
@@ -235,6 +260,10 @@ export class Desktop {
       writeFileSync(copy, source.replace(from, to));
       files[join(checkout, file)] = copy;
     };
+    if (hidden) {
+      turn("internal/fileopen/fileopen.go", "Run: runner(systemOpen)}", 'Run: runner("/usr/bin/false")}');
+      return files;
+    }
     turn("internal/fileopen/fileopen.go", "Run: runner(systemOpen)}", "Run: runner(qaSystemOpen())}");
     files[join(checkout, "internal/fileopen/qa_open.go")] = join(here, "testdata/qa_open.go");
     turn("internal/desktop/notifications_darwin.go", "Notifier() notify.Notifier { return notifier{h} }", "Notifier() notify.Notifier { return qaNotifier(notifier{h}) }");
@@ -282,7 +311,12 @@ export class Desktop {
   // Opens the app through LaunchServices, as Finder does but behind the other
   // windows, and waits until its driver connects. With a `sandbox` profile the
   // executable is instead run under sandbox-exec, without LaunchServices.
-  async launch({ env: changes = {}, sandbox, ms = 30000 } = {}) {
+  async launch(options = {}) {
+    if (this.#mode === hidden) {
+      if (Object.keys(options).length) throw new Error("hidden launch takes no options");
+      return this.#launchHidden();
+    }
+    const { env: changes = {}, sandbox, ms = 30000 } = options;
     requireInteractive(this.#mode);
     this.#open();
     this.log = join(this.work, `app-${Date.now()}.log`);
@@ -307,6 +341,72 @@ export class Desktop {
       this.#waiting = null;
     }
     return this.#app;
+  }
+
+  // Deliberately fail desktopProfile without touching the user's profile.
+  async probeStartupFailure() {
+    if (this.#mode !== hidden) throw new Error("expected a hidden probe");
+    await this.#launchHidden(true);
+  }
+
+  async #launchHidden(startupFailure = false) {
+    this.#open();
+    if (!this.#hiddenBuild || !this.#server || this.#hiddenAttempt) throw new Error("hidden fixture needs a completed build and no pending launch");
+    if (!this.#monitor) {
+      this.#monitor = new HiddenMonitor(join(this.link, "watch-hidden"), this.id);
+    }
+    await this.#monitor.ready();
+    this.log = join(this.work, `hidden-${++this.#launchCount}.log`);
+    let timer;
+    const connected = new Promise((resolve, reject) => {
+      this.#waiting = resolve;
+      timer = setTimeout(() => reject(new Error("hidden fixture did not connect")), 10000);
+    });
+    connected.catch(() => {});
+    const env = this.#environment(startupFailure ? { LUNAR_DESKTOP_ROOT: undefined } : {});
+    try {
+      const attempt = this.#hiddenAttempt = spawnHidden(this.binary, env, this.log);
+      attempt.log = this.log;
+      attempt.startupFailure = startupFailure;
+      if (startupFailure) {
+        // The failing startup can connect the driver before validating its root.
+        connected.then((socket) => socket.destroy(), () => {});
+        await this.finishHidden();
+        return;
+      }
+      const socket = await Promise.race([
+        connected,
+        attempt.exited.then(() => { throw new Error("hidden fixture exited during startup"); }),
+      ]);
+      this.#app = new App(socket, hidden);
+      this.#apps.add(this.#app);
+      await this.#app.hello(5000);
+      if (this.#app.pid !== attempt.child.pid) throw new Error("unexpected hidden fixture driver PID");
+      if (!await until(() => {
+        const lines = readFileSync(attempt.log, "utf8").split("\n");
+        const failure = lines.find((line) => line.startsWith("hidden fixture: "));
+        if (failure) throw new Error(failure);
+        return lines.includes("hidden fixture armed") && lines.includes("hidden fixture accessory policy confirmed");
+      }, 5000)) {
+        throw new Error("hidden fixture did not confirm its native guards and accessory policy");
+      }
+      return this.#app;
+    } finally {
+      clearTimeout(timer);
+      this.#waiting = null;
+    }
+  }
+
+  async finishHidden() {
+    const attempt = this.#hiddenAttempt;
+    if (!attempt) throw new Error("no hidden fixture launch to verify");
+    const timer = setTimeout(() => attempt.child.kill("SIGKILL"), 22000);
+    try {
+      gradeHiddenExit(await attempt.exited, attempt.log, attempt.startupFailure);
+    } finally {
+      clearTimeout(timer);
+      this.#hiddenAttempt = null;
+    }
   }
 
   // Opens the running app again, as a click on it in Finder or the Dock does:
@@ -337,7 +437,9 @@ export class Desktop {
     const parts = [];
     if (this.#app && alive(this.#app.pid)) {
       try {
-        const page = await this.#app.evaluate(() => ({
+        const page = this.#mode === hidden ? {
+          window: await this.#app.window(), readiness: await this.#app.probe("ready"),
+        } : await this.#app.evaluate(() => ({
           url: location.href, visible: document.visibilityState, dialogs: [...document.querySelectorAll("dialog[open]")].map((node) => node.className),
           errors: window.qaErrors ?? [], text: document.body.innerText.slice(0, 1500),
         }), null, 3);
@@ -385,6 +487,15 @@ export class Desktop {
         for (const app of running) app.disconnect(); // it quits by itself then
         if (!(await until(() => !running.some((app) => alive(app.pid)), 15000))) throw new Error("it had to be killed");
       }, 20000],
+      ...(this.#mode === hidden ? [
+        ["the hidden fixture exit is verified", async () => {
+          if (!this.#hiddenAttempt) return;
+          // A failed handshake can leave an app that never had a driver.
+          this.#app?.disconnect();
+          await this.finishHidden();
+        }, 24000],
+        ["workspace monitoring completes without activation", () => this.#monitor?.finish(), 6000],
+      ] : []),
       // An app that never connected is stopped here, before its tmux server.
       ["no app is left", async () => {
         const left = this.processes().filter((pid) => commandOf(pid) === this.binary && !inAgent(pid));
@@ -469,9 +580,7 @@ export class App {
 
   // Sends one request; fails if it is not answered within `seconds` and a little.
   async #ask(request, seconds) {
-    // Requests such as notification clicks, keys and eval can show or focus
-    // native UI. Treat the driver as interactive until its operations are classified.
-    requireInteractive(this.#mode);
+    if (this.#mode !== hidden || !hiddenOps.has(request.op)) requireInteractive(this.#mode);
     const id = this.#next++;
     if (this.#socket.destroyed) throw new Error("the app is not connected");
     let timer;
@@ -491,6 +600,8 @@ export class App {
     const script = `const value = await (${fn})(${JSON.stringify(arg)}); return JSON.stringify(value ?? null);`;
     return this.#ask({ op: "eval", script, seconds }, seconds);
   }
+
+  probe(step) { return this.#ask({ op: "probe", step }, 4); }
 
   environment() { return this.#ask({ op: "environment" }, 5); }
 
@@ -542,6 +653,7 @@ export class App {
       await this.askToQuit();
       if (await until(async () => {
         if (!alive(this.pid)) return true;
+        if (this.#mode === hidden) return false;
         const warning = await this.alert();
         if (warning !== null) throw new Error(`unexpected alert on Quit: ${warning}`);
         return false;

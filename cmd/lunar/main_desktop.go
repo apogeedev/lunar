@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -24,11 +25,24 @@ import (
 //	-tags desktop,liveweb      the same, with the page read from the checkout
 //	-tags desktop,fixture      scripted agents, on a temporary root
 func main() {
-	if err := runDesktop(); err != nil {
+	if err := startDesktop(); err != nil {
 		fmt.Fprintln(os.Stderr, "lunar:", err)
 		desktop.ShowError("Lunar could not start", err.Error())
 		os.Exit(1)
 	}
+}
+
+// Set only by the packaged QA driver's overlay after connecting to its harness.
+var qaDriverConnected bool
+
+func startDesktop() error {
+	if desktop.HiddenFixture && !qaDriverConnected {
+		return errors.New("hidden fixture requires a connected QA driver")
+	}
+	if err := desktop.PrepareFixture(); err != nil {
+		return err
+	}
+	return runDesktop()
 }
 
 // runDesktop returns only if the app could not start. Quit exits the process.

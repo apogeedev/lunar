@@ -202,6 +202,8 @@ import (
 	"strings"
 	"time"
 	"unsafe"
+
+	"github.com/apogeedev/lunar/internal/desktop"
 )
 
 func init() {
@@ -215,6 +217,7 @@ func init() {
 		fmt.Fprintln(os.Stderr, "qa driver:", err)
 		os.Exit(1)
 	}
+	qaDriverConnected = true
 	go qaServe(conn)
 }
 
@@ -230,6 +233,7 @@ func qaServe(conn net.Conn) {
 		var request struct {
 			ID      int     `json:"id"`
 			Op      string  `json:"op"`
+			Step    string  `json:"step"`
 			Script  string  `json:"script"`
 			Seconds float64 `json:"seconds"`
 			Path    string  `json:"path"`
@@ -243,10 +247,34 @@ func qaServe(conn net.Conn) {
 		}
 		answer := map[string]any{}
 		if err := json.Unmarshal(line, &request); err != nil {
-			answer["error"] = err.Error()
+			if out.Encode(map[string]any{"error": err.Error()}) != nil {
+				break
+			}
+			continue
 		}
 		answer["id"] = request.ID
+		if desktop.HiddenFixture {
+			switch request.Op {
+			case "probe", "window", "panels", "quit":
+			default:
+				answer["error"] = "operation forbidden in a hidden fixture"
+				// Clear Op so no interactive operation can run.
+				request.Op = ""
+			}
+		}
 		switch request.Op {
+		case "probe":
+			script, ok := hiddenProbeScripts[request.Step]
+			if !desktop.HiddenFixture || !ok {
+				answer["error"] = "unknown hidden probe step"
+				break
+			}
+			value, failure := qaEval(script, 4)
+			if failure != "" {
+				answer["error"] = failure
+			} else {
+				answer["value"] = json.RawMessage(value)
+			}
 		case "eval":
 			value, failure := qaEval(request.Script, request.Seconds)
 			if failure != "" {
@@ -305,7 +333,9 @@ func qaServe(conn net.Conn) {
 			C.qaQuit()
 			answer["value"] = true
 		default:
-			answer["error"] = "unknown request"
+			if answer["error"] == nil {
+				answer["error"] = "unknown request"
+			}
 		}
 		if out.Encode(answer) != nil {
 			break
@@ -328,4 +358,34 @@ func qaEval(script string, seconds float64) (value, failure string) {
 	}
 	defer C.free(unsafe.Pointer(result))
 	return C.GoString(result), ""
+}
+
+// Fixed page scripts keep the hidden fixture away from navigation, external
+// processes and HTML controls that can open a native panel.
+var hiddenProbeScripts = map[string]string{
+	"ready": `return JSON.stringify({
+		ready: Boolean(window.lunarHost && document.querySelector('#totals')?.textContent.includes('0 projects')),
+		href: location.href, secure: isSecureContext, visibility: document.visibilityState,
+		webKit: Boolean(window.webkit?.messageHandlers),
+	});`,
+	"read": `const response = await fetch('/api/settings', {
+		headers: {'X-Lunar-Binding': document.querySelector('meta[name=lunar-binding]').content},
+	});
+	return JSON.stringify({status: response.status, mode: (await response.json()).permissionMode});`,
+	"write": `const response = await fetch('/api/settings/permission-mode', {
+		method: 'PUT', headers: {'X-Lunar-Binding': document.querySelector('meta[name=lunar-binding]').content},
+		body: JSON.stringify({mode: 'yolo'}),
+	});
+	localStorage.setItem('lunar.hidden-probe', 'stored');
+	return JSON.stringify(response.status);`,
+	"storage": `return JSON.stringify(localStorage.getItem('lunar.hidden-probe'));`,
+	"armTimer": `const started = performance.now();
+	performance.clearResourceTimings();
+	setTimeout(() => { window.qaTimer = Math.round(performance.now() - started); }, 100);
+	return JSON.stringify(true);`,
+	"timer": `return JSON.stringify({
+		delayMs: window.qaTimer ?? null,
+		boardReads: performance.getEntriesByType('resource').filter(({name}) => new URL(name).pathname === '/api/board').length,
+		visibility: document.visibilityState,
+	});`,
 }
