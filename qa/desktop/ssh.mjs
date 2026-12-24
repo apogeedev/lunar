@@ -1,12 +1,13 @@
-// Packaged WKWebView and browser CLI against a pinned, disposable SSH lab.
+// Native picker, bundle deployment and desktop profile routing on a disposable SSH lab.
+// Browser SSH UI lives in smoke/{remote-add,ssh-journey}.mjs. The real transport
+// recovery matrix lives in remote/{journey,providers}.mjs.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createRequire } from "node:module";
 import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Desktop, checkout, listeners, unsupported } from "./harness.mjs";
 import { Lab, run, settle, sleep, until } from "../remote/harness.mjs";
-import { findChrome, processesNaming, reporter, tmuxSocket } from "../smoke/harness.mjs";
+import { processesNaming, reporter, tmuxSocket } from "../smoke/harness.mjs";
 import { desktopInvocation } from "./mode.mjs";
 
 const { mode, option } = desktopInvocation(["--hardened"]);
@@ -16,16 +17,10 @@ if (obstacle) {
   console.error(`qa/desktop: not run: ${obstacle}`);
   process.exit(2);
 }
-let chromium, chrome;
-let dependency = "playwright-core from qa/smoke (run npm ci --prefix qa/smoke)";
 try {
-  ({ chromium } = createRequire(new URL("../smoke/package.json", import.meta.url))("playwright-core"));
-  dependency = "Chrome or Chromium (set CHROME_PATH if needed)";
-  chrome = findChrome();
-  dependency = "Docker with a reachable engine";
   execFileSync("docker", ["version"], { stdio: "ignore", timeout: 10000 });
 } catch {
-  console.error(`qa/desktop: not run: SSH journey needs ${dependency}. See qa/desktop/README.md.`);
+  console.error("qa/desktop: not run: SSH journey needs Docker with a reachable engine. See qa/desktop/README.md.");
   process.exit(2);
 }
 const desktop = new Desktop({ mode });
@@ -33,12 +28,10 @@ desktop.hardened = hardened;
 const lab = new Lab(join(desktop.link, "lab"));
 const fixture = "/home/lunar/desktop-fixture";
 const directory = "/home/lunar/work/alpha";
-const source = "# Desktop SSH fixture\nRead-only source\n";
+const labMarker = join(lab.dir, ".lunar-ssh-lab");
 const sshLog = join(desktop.link, "connections");
 const { check, finish } = reporter();
 const pass = (name) => check(name, true);
-let browserLaunch;
-let stopping = false;
 
 const lines = (file) => existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean) : [];
 const headers = async (app) => ({
@@ -89,15 +82,14 @@ async function installFixture() {
   assert.ok(["aarch64", "x86_64"].includes(arch), arch);
   const platform = arch === "aarch64" ? "linux/arm64" : "linux/amd64";
   console.log(`  Debian lab: ${platform}`);
-  await lab.ssh(`mkdir -p ${fixture} ~/.local/bin; cat > ${directory}/README.md`, source);
-  const cli = readFileSync(join(checkout, "qa/smoke/fixture-cli.mjs"));
-  const tui = readFileSync(join(checkout, "qa/smoke/fake-tui.mjs"), "utf8");
-  await lab.ssh(`cat > ${fixture}/fixture-cli.mjs`, cli);
-  assert.ok(tui.includes("First streamed message"));
-  await lab.ssh(`cat > ${fixture}/fake-tui.mjs`, tui.replace("First streamed message", "First streamed message. See [fixture source](./README.md#L2)."));
+  await lab.ssh(`mkdir -p ${fixture} ~/.local/bin`);
+  for (const name of ["fixture-cli.mjs", "fake-tui.mjs"]) {
+    await lab.ssh(`cat > ${fixture}/${name}`, readFileSync(join(checkout, "qa/smoke", name)));
+  }
+  const label = readFileSync(labMarker, "utf8").trim();
   await run("bash", ["-o", "pipefail", "-c",
-    'docker run --rm --pull never --network none --platform "$1" node:24-bookworm-slim cat /usr/local/bin/node | docker exec -i -u lunar "$2" sh -c "cat > $3/node"',
-    "copy-node", platform, lab.container, fixture], { seconds: 240 });
+    'docker run --rm --pull never --network none --label "lunar.ssh-lab=$1" --platform "$2" node:24-bookworm-slim cat /usr/local/bin/node | docker exec -i -u lunar "$3" sh -c "cat > $4/node"',
+    "copy-node", label, platform, lab.container, fixture], { seconds: 240 });
   await lab.ssh(`cat > ~/.local/bin/claude; chmod 700 ~/.local/bin/claude ${fixture}/node`, `#!/bin/sh
 case "\${1:-}" in
   auth|-p|--version) exec ${fixture}/node ${fixture}/fixture-cli.mjs ${fixture} claude "$@" ;;
@@ -117,6 +109,7 @@ done
 printf 'connect\\n' >> '${sshLog}'
 exec /usr/bin/ssh -F '${lab.config}' "$@"
 `, { mode: 0o700 });
+  return platform;
 }
 
 async function launcher(app, card) {
@@ -179,7 +172,7 @@ async function launch(app, card, machine, prompt, ui = false) {
 }
 
 async function journey() {
-  await installFixture();
+  const platform = await installFixture();
   await desktop.build({ doubles: true });
   const assets = join(desktop.bundle, "Contents", "Resources", "relay");
   await run(join(checkout, "tools/relay.sh"), ["--verify", assets]);
@@ -232,6 +225,10 @@ async function journey() {
     .find((button) => button.textContent === "Done").click());
   await app.wait("setup closed", () => !document.querySelector("dialog.remote-add[open]"));
   assert.ok(lines(sshLog).length > 0, "SSH wrapper recorded no connections during setup");
+  const installed = (await lab.look('find "$HOME/.local/share/lunar-relay" -type f -name lunar-relay -exec sha256sum {} +')).trim().split("\n");
+  assert.equal(installed.length, 1, "one relay executable deployed on the fresh host");
+  assert.equal(installed[0].split(/\s+/)[0], manifest.artifacts.find(({ target }) => target === platform).sha256);
+  pass("OpenSSH deployed the verified payload from the signed app bundle for the lab architecture");
   await app.quit();
   const copied = join(desktop.work, "source");
   cpSync(desktop.data, copied, { recursive: true });
@@ -251,6 +248,7 @@ async function journey() {
   const copy = await importBoard(app, copied);
   const imported = (await machines(app))[0];
   assert.equal(imported.destination, lab.alias);
+  assert.deepEqual(imported.targets.map((target) => target.path), [directory]);
   assert.equal(imported.launch.allowed, false);
   assert.equal(imported.consent.relay.granted, false);
   assert.equal(imported.consent.board.granted, false);
@@ -282,16 +280,7 @@ async function journey() {
   await ok(app, "POST", attempt + "/input", { nonce, question: auth.event.question, value: "fixture-code" });
   await until("fixture sign-in", async () => (await ok(app, "GET", attempt)).state === "done");
   assert.equal((await readiness(app, second)).find((row) => row.id === "claude").state, "ready");
-  pass("actual remote readiness distinguishes a signed-out fixture and missing CLIs, then confirms fixture sign-in");
-
-  await app.quit();
-  const beforeColdStart = lines(sshLog).length;
-  app = await launchApp();
-  await ready(app, copy);
-  assert.equal((await machines(app))[0].connected, false);
-  await sleep(1000);
-  assert.equal(lines(sshLog).length, beforeColdStart);
-  pass("cold start leaves both explicitly authorized idle profiles disconnected");
+  pass("the Mac opener receives the fixture sign-in URL and the remote Claude becomes ready");
 
   await launcher(app, card);
   const local = (await ok(app, "GET", "/api/settings")).folders.find((folder) => folder.path === preferredFolder);
@@ -308,12 +297,7 @@ async function journey() {
   await showText(app, "#launch-folder-menu", "my repo");
   await app.click("#launch-folder");
   await app.click(".launch-retry");
-  await app.click("#launch-runtime");
-  const options = await app.evaluate(() => [...document.querySelectorAll("#launch-runtime-menu [role=option]")]
-    .map((row) => [row.dataset.value, row.getAttribute("aria-disabled")]));
-  assert.equal(options.find(([name]) => name === "codex")?.[1], "true");
-  assert.equal(options.find(([name]) => name === "opencode")?.[1], "true");
-  await app.click('#launch-runtime-menu [data-value="claude"]');
+  await choose(app, "#launch-runtime", "claude");
   const model = "claude-fixture-2";
   await choose(app, "#launch-model", model);
   await choice(app, "#launch-model", model);
@@ -325,6 +309,18 @@ async function journey() {
   await launcher(app, card);
   await restoredRemote(app, first);
   await choice(app, "#launch-runtime", "claude");
+  assert.equal(await app.evaluate(() => document.querySelector("#launch-prompt").value), "Unsent local draft");
+  assert.equal((await machines(app))[0].connected, false);
+  await closeLauncher(app);
+  await switchTo(app, copy);
+  assert.equal((await machines(app))[0].connected, false);
+  await launcher(app, card);
+  await folderPath(app, preferredFolder);
+  assert.equal(await app.evaluate(() => document.querySelector("#launch-prompt").value), "Unsent copy draft");
+  await closeLauncher(app);
+  await switchTo(app, main);
+  await launcher(app, card);
+  await restoredRemote(app, first);
   await sleep(1000);
   assert.equal(lines(sshLog).length, beforePreferenceRestore);
   await app.click(".launch-retry");
@@ -332,10 +328,6 @@ async function journey() {
   await choice(app, "#launch-model", model);
   await closeLauncher(app);
   await switchTo(app, copy);
-  await launcher(app, card);
-  await folderPath(app, preferredFolder);
-  assert.equal(await app.evaluate(() => document.querySelector("#launch-prompt").value), "Unsent copy draft");
-  await closeLauncher(app);
   pass("normal Quit restores the SSH folder without connecting, then the explicit check restores the chosen model and runtime; the copy keeps its own local selection and draft");
 
   await readiness(app, second);
@@ -352,14 +344,7 @@ async function journey() {
   assert.notEqual(primary, sibling);
   assert.equal((await latest(app, card)).model, model);
   await showText(app, ".conversation", "First streamed message");
-  await app.click(".conversation button.file-link");
-  await showText(app, 'dialog[aria-labelledby="remote-file-title"] code', source);
-  assert.deepEqual(await app.evaluate(() => {
-    const viewer = document.querySelector("dialog.remote-file");
-    return [viewer.querySelector("code").textContent, viewer.querySelectorAll("textarea, [contenteditable=true]").length];
-  }), [source, 0]);
-  await app.click('dialog.remote-file header button');
-  pass("WKWebView launches from a picker with both folders, accepts trust and reads a Linux file in the viewer");
+  pass("WKWebView launches the saved Linux folder with the restored model and accepts trust");
 
   const topology = async () => {
     const supervisors = (await lab.look("ps -eo args= -ww")).split("\n").filter((line) => /lunar-relay: \S+ serve /.test(line));
@@ -408,22 +393,16 @@ async function journey() {
   await until("normal reopen", async () => (await app.window()).visible === 1, 10);
   pass("Command-W keeps the queue alive and the simulated notification click reopens its conversation");
 
-  await app.quit();
-  assert.deepEqual(await topology(), panes);
-  app = await launchApp();
-  await ready(app, main);
-  assert.equal((await latest(app, card)).id, primary);
-  await app.openConversation(card);
   await showText(app, ".conversation", "desktop queued once");
   assert.equal((await lab.look("cat ~/.claude/projects/fake/*.jsonl")).split("\n")
     .filter((line) => line.includes("desktop queued once")).length, 1);
   assert.deepEqual(await topology(), panes);
-  pass("cold restart restores the synced transcript and the original panes without repeating the queued turn");
 
   await switchTo(app, copy);
   assert.equal((await latest(app, card)).id, sibling);
   await app.notificationClick(notice.card, notice.run, notice.profile);
   await ready(app, main);
+  assert.equal((await latest(app, card)).id, primary);
   await showText(app, ".conversation", "desktop queued once");
   pass("notification for a matching card routes across profiles to the producing run");
 
@@ -453,43 +432,9 @@ async function journey() {
   await until("sibling ended", async () => (await latest(app, card)).state === "ended");
   pass("deletion refuses silent abandonment and explicit abandonment preserves the sibling's recoverable run");
 
-  await app.quit();
-
-  const cliRoot = join(desktop.work, "browser");
-  mkdirSync(cliRoot);
-  const cli = await desktop.launchCLI(cliRoot);
-  if (stopping) return;
-  browserLaunch = chromium.launch({ executablePath: chrome });
-  const browser = await browserLaunch;
-  const page = await browser.newPage();
-  // The browser can reach only the local CLI, including when exercising SSH setup.
-  await page.route("**/*", (route) => new URL(route.request().url()).origin === cli.url ? route.continue() : route.abort());
-  await page.goto(cli.url);
-  await page.locator(".new-card-button").first().click();
-  await page.locator("#card-prompt").fill("Browser SSH fixture");
-  await page.locator("dialog.new-card button[type=submit]").click();
-  await page.locator(".card-open").click();
-  await page.locator("dialog.card-detail .card-action button.primary").click();
-  await page.locator("#launch-folder").click();
-  await page.locator('#launch-folder-menu [data-value="add-remote"]').click();
-  await page.locator("#remote-destination").fill(lab.alias);
-  await page.locator("#remote-directory").fill(directory);
-  await page.locator("dialog.remote-add button[type=submit]").click();
-  await page.getByRole("button", { name: "Allow and add" }).click({ timeout: 90000 });
-  await page.getByRole("button", { name: "Done", exact: true }).click({ timeout: 90000 });
-  await page.locator("#launch-prompt").fill("scen:stream");
-  await page.locator(".launch-send").click({ timeout: 30000 });
-  await page.getByRole("button", { name: "Trust", exact: true }).click({ timeout: 30000 });
-  await page.getByRole("button", { name: "fixture source", exact: true }).click({ timeout: 30000 });
-  const viewer = page.getByRole("dialog", { name: "Remote file" });
-  assert.equal(await viewer.locator("code").textContent(), source);
-  assert.equal(await viewer.locator("textarea, [contenteditable=true]").count(), 0);
-  await viewer.getByRole("button", { name: "Close", exact: true }).click();
-  await page.locator(".decision-choices").getByRole("button", { name: "Yes", exact: true }).click({ timeout: 30000 });
-  await page.locator(".decision-choices").waitFor({ state: "hidden", timeout: 30000 });
   const authLog = await lab.look(`cat ${fixture}/log`);
   assert.equal(authLog.split("\n").filter((line) => /^claude \d+ auth login\b/.test(line)).length, 1);
-  pass("Chromium through the real CLI sets up and launches on the lab, reads the same file, and answers a remote decision");
+  await app.quit();
 }
 
 let rejectStop;
@@ -502,25 +447,22 @@ try {
   check("the journey finishes", false, desktop.sanitized(error.stack ?? String(error)));
   console.log(await desktop.diagnose());
 } finally {
-  stopping = true;
   clearTimeout(timer);
   console.log("\nCleanup");
-  try {
-    const browser = await browserLaunch?.catch(() => null);
-    await browser?.close();
-  } catch (error) {
-    check("the browser closes", false, desktop.sanitized(String(error)));
-  }
   await settle();
   const sockets = desktop.roots().map(tmuxSocket);
   await desktop.close((name, ok, detail) => check(name, ok, detail && desktop.sanitized(detail)), {
     beforeRemove: async () => {
-      if (!existsSync(join(lab.dir, ".lunar-ssh-lab"))) return;
-      const label = readFileSync(join(lab.dir, ".lunar-ssh-lab"), "utf8").trim();
+      if (!existsSync(labMarker)) return;
+      const label = readFileSync(labMarker, "utf8").trim();
       await lab.down();
-      const containers = await run("docker", ["ps", "-aq", "--filter", `label=lunar.ssh-lab=\${label}`], { cleanup: true });
-      assert.equal(containers.trim(), "");
-      pass("no container of the SSH lab is left");
+      const filter = `label=lunar.ssh-lab=${label}`;
+      const [containers, networks] = await Promise.all([
+        run("docker", ["ps", "-aq", "--filter", filter], { cleanup: true }),
+        run("docker", ["network", "ls", "-q", "--filter", filter], { cleanup: true }),
+      ]);
+      assert.deepEqual([containers.trim(), networks.trim()], ["", ""]);
+      pass("no container or network of the SSH lab is left");
     },
   });
   check("no process of the run is left", desktop.processes().length === 0);

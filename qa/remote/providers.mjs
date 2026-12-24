@@ -154,6 +154,12 @@ async function conversation(binary, relays) {
   assert.equal((await claude.replay()).id, claude.id);
   await claude.trust();
   await claude.event("message", "First streamed message");
+  // Exercise the viewer's file-read route on the already running SSH relay.
+  const text = "# SSH fixture\nRead-only source\n";
+  await lab.ssh(`cat > ${sh(work + "/README.md")}`, text);
+  assert.deepEqual(await one.ok("POST", "/api/files/read", { run: claude.id, target: "./README.md#L2" }),
+    { path: work + "/README.md", text });
+  step("the guarded remote file route reads the run's Linux file over OpenSSH");
   const launches = JSON.parse(await lab.look(`cat ${fixture}/claude/*.launch`));
   assert.equal(launches.cwd, work);
   for (const [flag, value] of [["--model", "claude-fixture-1"], ["--effort", "high"], ["--permission-mode", "acceptEdits"]]) {
