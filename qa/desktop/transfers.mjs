@@ -1,6 +1,6 @@
 // Settings and folder-based CLI round trips with real stores and disposable boards.
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { findChrome, processesNaming, reporter, tmuxSocket } from "../smoke/harness.mjs";
 import { checkout, Desktop, unsupported } from "./harness.mjs";
