@@ -257,7 +257,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   let settings = null;
   let rows = null;
   let wanted = { runtime: "", models: {} }; // the selections asked for, valid or not
-  let strictLocal = false; // returning from SSH keeps the selection until a runtime is picked
+  let strictLocal = false; // returning from SSH stays strict until the runtime changes
   let checkingRemote = false;
   let remoteChecked = false; // a directory check initiated from this dialog
   let remoteProblem = null;
@@ -586,7 +586,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   }
 
   function chooseRuntime(value) {
-    strictLocal = false;
+    if (value !== chosen?.runtime) strictLocal = false;
     choose({ runtime: value });
   }
 

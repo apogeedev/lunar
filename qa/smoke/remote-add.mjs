@@ -725,6 +725,7 @@ try {
   assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "remote:t4");
   await chooseOption(launcher, "#launch-folder", "42");
   await launcher.locator(".launch-hint").filter({ hasText: "Choose an available effort or another model." }).waitFor();
+  await chooseOption(launcher, "#launch-runtime", "claude");
   assert.deepEqual(await selection(), ["claude", "claude-01", ""]);
   assert.equal(await start.isDisabled(), true);
   await chooseOption(launcher, "#launch-effort", "high");
@@ -778,6 +779,7 @@ try {
   assert.equal(await start.isDisabled(), true);
   await chooseOption(launcher, "#launch-folder", "42");
   await launcher.locator(".launch-hint").filter({ hasText: "Choose an available model." }).waitFor();
+  await chooseOption(launcher, "#launch-runtime", "claude");
   assert.deepEqual(await selection(), ["claude", "", ""]);
   assert.equal(await start.isDisabled(), true);
   await chooseOption(launcher, "#launch-model", "claude-01");

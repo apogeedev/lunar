@@ -226,6 +226,7 @@ try {
       assert.equal(await options.filter({ hasText: name }).getAttribute("aria-disabled"), "true");
     }
     await options.filter({ hasText: "Claude Code" }).click();
+    await chooseOption(launcher, "#launch-model", "fixture-model");
     const start = launcher.getByRole("button", { name: "Start conversation" });
     await start.click();
     await launcher.waitFor({ state: "hidden" });
