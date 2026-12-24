@@ -273,7 +273,10 @@ func TestProfilesListAndCreate(t *testing.T) {
 	if rec := call(c, "POST", "/api/desktop/profiles", token, `{"name":"Nope"}`); rec.Code != 403 {
 		t.Errorf("create without a session: %d", rec.Code)
 	}
-	for body, want := range map[string]string{`{`: "invalid", `{}`: "invalid", `{"name":""}`: "invalid_name", `{"name":"  "}`: "invalid_name", `{"name":"second"}`: "name_exists"} {
+	for body, want := range map[string]string{
+		`{`: "invalid", `{}`: "invalid", `{"name":""}`: "invalid_name", `{"name":"  "}`: "invalid_name",
+		`{"name":"second"}`: "name_exists", `{"name":"` + strings.Repeat("x", 65) + `"}`: "invalid_name",
+	} {
 		if rec := sess(body); rec.Code < 400 || errorCode(t, rec) != want {
 			t.Errorf("%s: %d %s, want %s", body, rec.Code, rec.Body, want)
 		}

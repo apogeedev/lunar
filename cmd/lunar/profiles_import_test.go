@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -298,6 +299,7 @@ func TestImportWithoutDesktopStateGetsDefaultsAndKeepsMissingFolders(t *testing.
 func TestImportRefusals(t *testing.T) {
 	h := newImportHarness(t)
 	active, _ := h.cat.Active()
+	profileDirs := entries(t, h.layout.Profiles)
 	repo := t.TempDir()
 	must(t, os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main"), 0o600))
 	bddOnly := t.TempDir()
@@ -305,6 +307,13 @@ func TestImportRefusals(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(bddOnly, ".bdd", "bdd.sqlite"), []byte("SQLite format 3\x00"), 0o600))
 	corrupt := makeSource(t, sourceOpts{})
 	must(t, os.WriteFile(filepath.Join(corrupt, "board", "db.sqlite"), []byte("not a database at all, really not"), 0o600))
+	corruptRuns := makeSource(t, sourceOpts{})
+	must(t, os.WriteFile(filepath.Join(corruptRuns, "runs", "db.sqlite"), []byte("damaged SQLite fixture"), 0o600))
+	linked := makeSource(t, sourceOpts{})
+	external := makeSource(t, sourceOpts{})
+	externalBefore := tree(t, external)
+	must(t, os.Remove(filepath.Join(linked, "runs", "db.sqlite")))
+	must(t, os.Symlink(filepath.Join(external, "runs", "db.sqlite"), filepath.Join(linked, "runs", "db.sqlite")))
 	live := makeSource(t, sourceOpts{runs: []string{"running"}})
 	busyCLI := makeSource(t, sourceOpts{})
 	lock, err := profile.AcquireCLI(busyCLI)
@@ -321,6 +330,8 @@ func TestImportRefusals(t *testing.T) {
 		{"repo", repo, "source_not_lunar", 422},
 		{"bdd", bddOnly, "", 422},
 		{"corrupt", corrupt, "source_damaged", 422},
+		{"corrupt runs", corruptRuns, "source_damaged", 422},
+		{"linked database", linked, "source_unsafe", 422},
 		{"live", live, "source_live_runs", 409},
 		{"cli", busyCLI, "source_in_use", 409},
 		{"managed", active.Root, "source_managed", 422},
@@ -341,11 +352,12 @@ func TestImportRefusals(t *testing.T) {
 			sameTree(t, before, tree(t, tc.path))
 		}
 	}
-	if names := boardNames(h); len(names) != 1 {
+	sameTree(t, externalBefore, tree(t, external))
+	if names := boardNames(h); len(names) != 1 || h.c.Active() != active.ID {
 		t.Errorf("boards after refusals: %v", names)
 	}
-	if d := h.strayDirs(); len(d) != 0 {
-		t.Errorf("staging left behind: %v", d)
+	if after := entries(t, h.layout.Profiles); !slices.Equal(profileDirs, after) {
+		t.Errorf("profile folders changed: %v → %v", profileDirs, after)
 	}
 	// A link to a source resolves to it and works.
 	if got := h.choose("Through a link", link); got.Code != 200 || got.str("status") != "ready" {
@@ -356,6 +368,8 @@ func TestImportRefusals(t *testing.T) {
 func TestImportNamesAndCancellation(t *testing.T) {
 	h := newImportHarness(t)
 	src := makeSource(t, sourceOpts{})
+	active := h.c.Active()
+	profileDirs := entries(t, h.layout.Profiles)
 	var picks atomic.Int32
 	h.answer.Store(answerFunc(func(context.Context) (string, error) { picks.Add(1); return src, nil }))
 	existing := h.c.Profiles().Profiles[0].Name
@@ -387,6 +401,24 @@ func TestImportNamesAndCancellation(t *testing.T) {
 	}
 	if got := h.send(`{"action":"cancel","selection":"whatever"}`); got.Code != 204 {
 		t.Errorf("cancel unknown: %d", got.Code)
+	}
+	before := tree(t, src)
+	ready := h.choose("Cancelled review", src)
+	if ready.Code != 200 || ready.str("selection") == "" {
+		t.Fatalf("preview: %d %v", ready.Code, ready.Body)
+	}
+	if got := h.send(`{"action":"cancel","selection":"` + ready.str("selection") + `"}`); got.Code != 204 {
+		t.Errorf("cancel preview: %d", got.Code)
+	}
+	if got := h.send(`{"action":"confirm","selection":"` + ready.str("selection") + `"}`); got.Code != 409 || got.str("error") != "selection_expired" {
+		t.Errorf("confirm after cancel: %d %v", got.Code, got.Body)
+	}
+	sameTree(t, before, tree(t, src))
+	if names := boardNames(h); len(names) != 1 || h.c.Active() != active {
+		t.Errorf("refusals or cancellation changed the catalog: %v", names)
+	}
+	if after := entries(t, h.layout.Profiles); !slices.Equal(profileDirs, after) {
+		t.Errorf("profile folders changed: %v → %v", profileDirs, after)
 	}
 }
 

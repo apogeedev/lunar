@@ -563,13 +563,10 @@ func TestDeleteDefaultAfterSwitchingSurvivesARestart(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux is not installed")
 	}
-	cat, _ := openCatalog(t)
+	h := newExportHarness(t)
+	cat, c := h.cat, h.c
 	real := newRealBoards(t)
 	ctx := context.Background()
-	c, _ := testCoordinator(t, cat, real.factory())
-	if err := c.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
 	def, _ := cat.Get(c.Active())
 	if def.Name != "Default" {
 		t.Fatalf("active %q", def.Name)
@@ -610,6 +607,21 @@ func TestDeleteDefaultAfterSwitchingSurvivesARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	page, _ = c.Binding()
+	// Export an idle profile while the shown sibling has a real tmux agent.
+	// Deletion must also leave this independent copy in place.
+	h.refresh()
+	_, exported := h.exportOK(def.ID, t.TempDir())
+	copyRoot := exported.str("path")
+	copyBefore := tree(t, copyRoot)
+	if live, err := openedApp(t, c, sibling.ID).Runs.Live(ctx); err != nil || len(live) != 1 ||
+		live[0].Disconnected || live[0].ID != run.ID || live[0].Pane != run.Pane {
+		t.Fatalf("export disturbed the other profile's agent: %+v %v", live, err)
+	}
+	pane, err := exec.Command("tmux", "-S", run.Socket, "display-message", "-p", "-t", run.Pane.PaneID, "#{pane_dead}").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(pane)) != "0" {
+		t.Fatalf("agent pane after export: %q %v", pane, err)
+	}
+
 	token, _, err = c.ConfirmDelete(page, def.ID, def.Name)
 	if err != nil {
 		t.Fatal(err)
@@ -644,6 +656,7 @@ func TestDeleteDefaultAfterSwitchingSurvivesARestart(t *testing.T) {
 	if data, _ := os.ReadFile(externalMarker); string(data) != "outside" {
 		t.Errorf("external marker: %q", data)
 	}
+	sameTree(t, copyBefore, tree(t, copyRoot))
 	if live, _ := openedApp(t, again, sibling.ID).Runs.Live(ctx); len(live) != 1 {
 		t.Errorf("agent after restart: %+v", live)
 	}

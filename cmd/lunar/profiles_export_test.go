@@ -596,13 +596,14 @@ func TestExportNeverOverwritesOrFollowsLinks(t *testing.T) {
 	}
 	// Someone makes that name between the choice and the confirmation.
 	must(t, os.Mkdir(ready.str("destination"), 0o700))
+	collision := filepath.Join(ready.str("destination"), "keep")
+	must(t, os.WriteFile(collision, []byte("collision sentinel"), 0o600))
+	before := tree(t, ready.str("destination"))
 	got := h.confirmExport(ready, false)
 	if got.Code != 409 || got.str("error") != "destination_exists" {
 		t.Errorf("collision: %d %v", got.Code, got.Body)
 	}
-	if e := entries(t, ready.str("destination")); len(e) != 0 {
-		t.Errorf("the existing folder was changed: %v", e)
-	}
+	sameTree(t, before, tree(t, ready.str("destination")))
 	if _, err := os.Lstat(filepath.Join(parent, "nowhere")); err == nil {
 		t.Error("a link was followed")
 	}

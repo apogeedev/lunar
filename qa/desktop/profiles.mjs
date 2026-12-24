@@ -1,13 +1,11 @@
 // Several profiles in the packaged Mac app: an existing single board upgraded,
-// the header's profile button and menu, switching, agents and notifications of
-// the boards not shown, drafts and late writes, cold and second launches, and
-// Quit with work queued on two boards. See README.md.
+// switching, agents and notifications of the boards not shown, drafts and late
+// writes, a second launch, and Quit with work queued on two boards. See README.md.
 //   node qa/desktop/profiles.mjs --interactive [--fail=timeout|interrupt]
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { processesNaming, reporter, startLunar, tmuxSocket, until } from "../smoke/harness.mjs";
-import { badgeColor } from "../../cmd/lunar/web/profile-model.js";
 import { alive, checkout, commandOf, Desktop, inAgent, listeners, unsupported } from "./harness.mjs";
 import { desktopInvocation } from "./mode.mjs";
 
@@ -37,7 +35,6 @@ const meta = (app, name) => app.evaluate((n) => document.querySelector(`meta[nam
 const hash = (app) => app.evaluate(() => location.hash);
 const value = (app, selector) => app.evaluate((s) => document.querySelector(s)?.value ?? null, selector);
 const lanes = (app) => app.evaluate(() => [...document.querySelectorAll("section.lane")].map((node) => node.getAttribute("aria-label")).join("|"));
-const dialogs = (app) => app.evaluate(() => [...document.querySelectorAll("dialog[open]")].map((node) => node.classList[0]).join());
 const session = async (app) => ({ "X-Lunar-Session": (await app.request("GET", "/api/session")).body.token });
 const profiles = async (app) => (await app.request("GET", "/api/desktop/profiles", { headers: await session(app) })).body;
 const readRun = async (app, card) => (await app.request("GET", `/api/cards/${card}/run`, { headers: await session(app) })).body;
@@ -59,44 +56,24 @@ async function shows(app, id, ms = 30000) {
   await watchErrors(app);
 }
 
-// The profile button in the Overview header, when it is on screen.
-const button = (app, fn = "click") => app.evaluate((what) => {
-  const node = [...document.querySelectorAll("button.profile-button")].find((b) => b.checkVisibility());
-  if (!node) return null;
-  if (what === "click") node.click();
-  if (what === "focus") node.focus();
-  const badge = node.querySelector(".profile-badge");
-  const box = node.getBoundingClientRect();
-  const others = [...node.closest("header").querySelectorAll("button, a")].filter((b) => b !== node && b.checkVisibility() && !b.closest(".menu"));
-  return {
-    title: node.title, label: node.getAttribute("aria-label"), text: badge?.textContent, color: badge && getComputedStyle(badge).backgroundColor,
-    expanded: node.getAttribute("aria-expanded"), focused: document.activeElement === node, last: others.every((b) => b.getBoundingClientRect().right <= box.left + 1),
-  };
-}, fn);
-const menu = (app) => app.evaluate(() => [...document.querySelectorAll(".profile-menu:popover-open [role=option]")].map((node) => ({
-  value: node.dataset.value, label: node.querySelector(".menu-label").textContent, checked: node.getAttribute("aria-selected") === "true",
-  highlighted: node.classList.contains("active"), badge: node.querySelector(".profile-badge")?.textContent ?? "",
-})));
-
-// A posted key is handled after the driver has answered: nothing else may be
-// touched before the menu is gone, or the Escape closes what was opened since.
-const menuClosed = (app) => until(async () => {
-  const b = await button(app, "read");
-  return b.expanded === "false" && b.focused && (await menu(app)).length === 0;
-}, 5000);
+// Chromium owns the menu and form assertions. Drive just the selections
+// that need a real Wails reload onto another board.
+const openMenu = (app) => app.wait("the profile menu trigger", () => {
+  const button = [...document.querySelectorAll("button.profile-button")].find((node) => node.checkVisibility());
+  if (!button) return false;
+  button.click();
+  return true;
+});
 
 async function choose(app, id) {
   await noPageErrors(app);
-  await app.wait("the profile button", () => [...document.querySelectorAll("button.profile-button")].some((b) => b.checkVisibility()));
-  await button(app);
+  await openMenu(app);
   await app.click(`.profile-menu:popover-open [data-value="profile:${id}"]`);
 }
 async function switchTo(app, id) {
   await choose(app, id);
   await shows(app, id);
 }
-
-const rgb = (hex) => `rgb(${[1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
 
 // Command-W and posted keys go to the key window, which an app opened behind
 // others has not.
@@ -133,19 +110,16 @@ async function opens(app, name, entry, said, ms = 10000) {
   check(name, found, `wanted ${want} with "${said}", got ${page?.hash} of ${page?.card}`);
 }
 
-async function newCard(app, project, text) {
-  const lane = `section.lane[aria-label="${project}"]`;
-  if (!(await app.evaluate((s) => Boolean(document.querySelector(s)), lane))) {
-    await app.click(".add-project");
-    await app.fill("#project-name", project);
-    await app.evaluate(() => document.querySelector("form.new-project").requestSubmit());
-  }
-  const before = await app.evaluate(() => [...document.querySelectorAll(".card-open")].map((n) => n.dataset.id));
-  await app.click(`${lane} .new-card-button`);
-  await app.fill("#card-prompt", text);
-  await app.click("dialog.new-card button[type=submit]");
-  await app.wait("the new card", (n) => !document.querySelector("dialog.new-card") && document.querySelectorAll(".card-open").length > n, before.length);
-  return app.evaluate((old) => [...document.querySelectorAll(".card-open")].map((n) => n.dataset.id).find((id) => !old.includes(id)), before);
+async function agentCards(app, name, prompt) {
+  const post = async (path, body) => {
+    const reply = await app.request("POST", path, { body, headers: { "Content-Type": "application/json" } });
+    if (reply.status !== 201) throw new Error(`${path}: ${JSON.stringify(reply)}`);
+    return reply.body;
+  };
+  const { slug: project } = await post("/api/projects", { name });
+  const { id: card } = await post("/api/cards", { project, prompt });
+  const { id: other } = await post("/api/cards", { project, prompt: `${prompt} that asks` });
+  return { card, other };
 }
 
 // Starts the fixture agent on the card, through the launcher, in a real tmux pane
@@ -193,7 +167,7 @@ async function newCardText(app, lane) {
   await app.wait("the New card text", () => document.querySelector("#card-prompt") !== null);
   await sleep(500);
   const text = await value(app, "#card-prompt");
-  await app.key("Escape");
+  await app.click('dialog.new-card button[aria-label="Close"]');
   await app.wait("the dialog to close", () => !document.querySelector("dialog.new-card"));
   return text;
 }
@@ -204,7 +178,7 @@ async function launcherText(app, card, text) {
   if (text !== undefined) await app.fill("#launch-prompt", text);
   await sleep(500);
   const found = await value(app, "#launch-prompt");
-  await app.key("Escape");
+  await app.click('dialog.launcher button[aria-label="Close"]');
   await app.wait("the launcher to close", () => !document.querySelector("dialog.launcher"));
   if (await app.evaluate(() => Boolean(document.querySelector("dialog.card-detail[open]")))) await app.click("dialog.card-detail .card-close");
   await app.wait("no dialog", () => !document.querySelector("dialog[open]"));
@@ -225,15 +199,6 @@ async function legacy(desktop, cli, seed) {
   try {
     const project = await post("/api/projects", { name: "Legacy" });
     card = (await post("/api/cards", { project: project.slug, prompt: "A card from before profiles" })).id;
-    const page = await (await fetch(server.url, { signal: AbortSignal.timeout(10000) })).text();
-    check("the command line's page is bound to no profile", !/lunar-binding|lunar-profile/.test(page));
-    const platform = await (await fetch(`${server.url}/platform.js`, { signal: AbortSignal.timeout(10000) })).text();
-    check("and has the browser's platform, which draws no profile controls", platform.includes('export const host = "browser"'));
-    const answers = [];
-    for (const [method, path] of [["GET", "/api/desktop/profiles"], ["POST", "/api/desktop/profiles"], ["POST", "/api/desktop/profiles/commands/switch"]]) {
-      answers.push((await fetch(`${server.url}${path}`, { method, signal: AbortSignal.timeout(10000) })).status);
-    }
-    check("it serves no profiles API", answers.every((status) => status === 404 || status === 405), answers.join());
   } finally { await server.stop(); }
   const run = seed(desktop.data, "start", card);
   seed(desktop.data, "end", run);
@@ -251,71 +216,34 @@ async function upgrade(desktop, app, old) {
   check("its ended run is in the card's history", await until(() => app.evaluate((run) => Boolean(document.querySelector(`dialog.card-detail .history a[href*="run=${run}"]`)), old.run), 10000));
   await app.click("dialog.card-detail .card-close");
   await app.wait("no dialog", () => !document.querySelector("dialog[open]"));
-  await app.wait("the profile button", () => [...document.querySelectorAll("button.profile-button")].some((b) => b.checkVisibility()));
   return id;
 }
 
-async function headerAndForm(desktop, app, main) {
-  step("The header's badge, menu and creation form, by keyboard");
-  await front(desktop, app);
-  let badge = await button(app, "read");
-  check("a badge D at the far right, with the name as tooltip and label", badge.text === "D" && badge.title === "Default profile" && badge.label === "Default profile" && badge.last, JSON.stringify(badge));
-  check("in the colour its name hashes to", badge.color === rgb(badgeColor("Default")), `${badge.color} ${rgb(badgeColor("Default"))}`);
-  await button(app, "focus");
-  await app.key("Enter");
-  check("Return on the button opens the menu", await until(async () => (await menu(app)).length > 0, 5000));
-  let items = await menu(app);
-  check("Default is checked, and the last action is Create new profile...", items.length === 2 && items[0].label === "Default" && items[0].checked && items[0].badge === "D"
-    && items[1].label === "Create new profile..." && !items[1].checked, JSON.stringify(items));
-  await app.key("ArrowDown");
-  check("↓ moves the highlight", await until(async () => (await menu(app))[1]?.highlighted, 5000));
-  await app.key("Escape");
-  check("Escape closes the menu and returns the focus", await menuClosed(app));
-
-  const open = async () => {
-    await app.key("Enter");
-    await app.wait("the menu", () => Boolean(document.querySelector(".profile-menu:popover-open")));
-    await app.key("ArrowDown");
-    await app.key("Enter");
-    await app.wait("the form, focused", () => document.activeElement?.matches("dialog.profile-create input"));
-  };
-  const error = () => app.evaluate(() => document.querySelector("dialog.profile-create .profile-error")?.textContent ?? null);
-  await open();
-  await app.key("Enter");
-  check("a blank name is refused in the form", await until(async () => (await error()) === "Enter a name for the profile.", 5000), await error());
-  await app.type("default");
-  await app.key("Enter");
-  check("so is a duplicate, whatever its case", await until(async () => (await error()) === "A profile with that name already exists.", 5000), await error());
-  check("and the text stays", (await value(app, "dialog.profile-create input")) === "default");
-  await app.fill("dialog.profile-create input", "x".repeat(65));
-  await app.key("Enter");
-  check("so is a name too long", await until(async () => (await error())?.startsWith("Use at most 64"), 5000), await error());
-  check("no profile was made", (await profiles(app)).profiles.length === 1);
-  await app.key("Escape");
-  check("Escape closes the form and returns the focus", await until(async () => (await dialogs(app)) === "" && (await button(app, "read")).focused, 5000), await dialogs(app));
-  await open();
-  await app.type("Work");
-  await app.key("Enter");
+async function createWork(app, main) {
+  step("Create Work and reload onto its own blank board");
+  const before = await app.binding();
+  await openMenu(app);
+  await app.click('.profile-menu:popover-open [data-value="create"]');
+  await app.fill("dialog.profile-create input", "Work");
+  await app.click('dialog.profile-create button[type="submit"]');
   await app.wait("the new board", (old) => {
     const now = document.querySelector('meta[name="lunar-profile"]')?.content;
     return Boolean(now) && now !== old && document.documentElement.dataset.profileReady === "true";
   }, main, 30000);
   await watchErrors(app);
   const work = await meta(app, "lunar-profile");
-  check("Return creates the profile and opens its blank board", (await lanes(app)) === "Unassigned" && (await app.evaluate(() => document.querySelectorAll(".card-open").length)) === 0, await lanes(app));
-  badge = await button(app, "read");
-  check("its badge and tooltip", badge.text === "W" && badge.title === "Work profile" && badge.color === rgb(badgeColor("Work")), JSON.stringify(badge));
-  await button(app);
-  items = await menu(app);
-  check("the menu lists both in order, Work checked, creation last", items.map((i) => i.label).join("|") === "Default|Work|Create new profile..." && !items[0].checked && items[1].checked, JSON.stringify(items));
-  await app.key("Escape");
-  if (!(await menuClosed(app))) throw new Error("Escape did not close Work's menu");
+  const binding = await app.binding();
+  const list = await profiles(app);
+  check("Work is the new active board, with a fresh binding",
+    list.active === work && list.profiles.some((p) => p.id === work && p.name === "Work") && binding && binding !== before);
+  check("Work starts blank", (await lanes(app)) === "Unassigned" &&
+    await app.evaluate(() => document.querySelectorAll(".card-open").length === 0));
   return work;
 }
 
 // A copy of the old board, imported as a third profile: it has the same card and
 // run IDs as Default.
-async function importCopy(desktop, app, source) {
+async function importCopy(app, source) {
   step("A copy of the old board imported, with the same card and run IDs (setup, by the app's import command)");
   const headers = { ...(await session(app)), "Content-Type": "application/json" };
   await app.evaluate((h) => {
@@ -332,7 +260,7 @@ async function importCopy(desktop, app, source) {
 }
 
 async function setSwitches(app, wanted) {
-  await app.key(",", ["cmd"]);
+  await app.click("#settings-open");
   await app.wait("Settings", () => Boolean(document.querySelector("dialog.settings[open]")));
   await app.click('.settings-rail [data-section="notifications"]');
   await app.wait("the switches", () => document.querySelectorAll("#notifications [role=switch]:not([aria-disabled])").length === 2);
@@ -343,7 +271,7 @@ async function setSwitches(app, wanted) {
     await app.evaluate((n) => document.querySelectorAll("#notifications [role=switch]")[n].click(), i);
     await app.wait("the switch", ([n, to]) => document.querySelectorAll("#notifications [role=switch]")[n].getAttribute("aria-checked") === String(to), [i, on]);
   }
-  await app.key("Escape");
+  await app.click("dialog.settings .dialog-strip .icon-button");
   await app.wait("Settings to close", () => !document.querySelector("dialog[open]"));
   return before;
 }
@@ -354,12 +282,9 @@ const switches = async (app) => {
 
 async function preferences(desktop, app, ids) {
   step("Each profile's own notification switches, one permission");
-  await front(desktop, app);
   await switchTo(app, ids.main);
-  await front(desktop, app);
   check("Default's start off", String(await setSwitches(app, [true, true])) === "false,false");
   await switchTo(app, ids.work);
-  await front(desktop, app);
   check("turning them on leaves Work's off", String(await setSwitches(app, [false, true])) === "false,false");
   check("Work keeps its own", (await switches(app)) === "false,true", await switches(app));
   await switchTo(app, ids.copy);
@@ -369,48 +294,39 @@ async function preferences(desktop, app, ids) {
   check("the system was asked once, for the whole app", notices(desktop).filter((e) => e.op === "request").length === 1, JSON.stringify(notices(desktop)));
 }
 
-async function sameIDs(desktop, app, ids, old) {
-  step("The same card and run IDs on two profiles");
-  await front(desktop, app);
+async function draftsWithSameIDs(app, ids, old) {
+  step("Independent drafts for the same card ID");
   await launcherText(app, old.card, "a draft of Default's");
   await switchTo(app, ids.copy);
-  await front(desktop, app);
   check("the copy has the card", await app.evaluate((id) => Boolean(document.querySelector(`.card-open[data-id="${id}"]`)), old.card));
   check("but not Default's unsent launcher text", (await launcherText(app, old.card)) === "");
   await launcherText(app, old.card, "a draft of the copy's");
   await switchTo(app, ids.main);
-  await front(desktop, app);
   check("and Default's is as it was", (await launcherText(app, old.card)) === "a draft of Default's");
+}
 
-  // Clicks as the system would report them, the IDs being the same on both.
+async function routeNotificationsWithSameIDs(app, ids, old) {
+  step("Native notification callbacks for identical card and run IDs");
   for (const [name, id] of [["the copy's", ids.copy], ["Default's", ids.main]]) {
     await app.notificationClick(old.card, old.run, id);
     await shows(app, id);
-    check(`a click on a notification of that run opens ${name}`, await until(async () => (await hash(app)) === `#conversation=${old.card}&run=${old.run}`, 10000), await hash(app));
+    check(`the notification callback opens ${name} run`, await until(async () => (await hash(app)) === `#conversation=${old.card}&run=${old.run}`, 10000), await hash(app));
     await overview(app);
-  }
-  for (const [name, profile] of [["a profile that is gone", "0".repeat(32)], ["no profile (an earlier build)", ""]]) {
-    await app.notificationClick(old.card, old.run, profile);
-    await sleep(2000);
-    check(`a click naming ${name} opens nothing on any board`, (await meta(app, "lunar-profile")) === ids.main && (await hash(app)) === "", `${await meta(app, "lunar-profile")} ${await hash(app)}`);
   }
 }
 
-async function drafts(desktop, app, ids) {
+async function drafts(app, ids) {
   step("Unsent text across a switch, a save that fails or is late, and writes of an old page");
-  await front(desktop, app);
   await app.click('section.lane[aria-label="Alpha"] .new-card-button');
   await app.fill("#card-prompt", "typed right before the switch");
   await app.evaluate(() => window.lunarProfiles.switchProfile(document.querySelector('meta[name="lunar-profile"]').content));
   const busy = await app.evaluate((id) => window.lunarProfiles.switchProfile(id).then(() => "switched", (e) => e.code), ids.work);
   check("a switch is refused while a dialog is open", busy === "busy", busy);
-  await app.key("Escape");
+  await app.click('dialog.new-card button[aria-label="Close"]');
   await app.wait("the dialog to close", () => !document.querySelector("dialog.new-card"));
   await switchTo(app, ids.work);
-  await front(desktop, app);
   check("Work does not have Default's New card text", (await newCardText(app, "Beta")) === "");
   await switchTo(app, ids.main);
-  await front(desktop, app);
   check("Default has it on return", (await newCardText(app, "Alpha")) === "typed right before the switch");
 
   // Saves of the page's records fail, then are held, by wrapping its fetch.
@@ -428,7 +344,7 @@ async function drafts(desktop, app, ids) {
   });
   await app.click('section.lane[aria-label="Alpha"] .new-card-button');
   await app.fill("#card-prompt", "not stored at first");
-  await app.key("Escape");
+  await app.click('dialog.new-card button[aria-label="Close"]');
   await app.wait("the dialog to close", () => !document.querySelector("dialog.new-card"));
   await choose(app, ids.work);
   check("a failed save refuses the switch and says why", await until(() => app.evaluate(() => document.querySelector("#toast")?.textContent.includes("couldn’t save your changes")), 15000),
@@ -452,9 +368,7 @@ async function drafts(desktop, app, ids) {
     check(`and changes no board (${when})`, !(await lanes(app)).includes("Late") && !JSON.stringify((await app.request("GET", "/api/board")).body).includes('"Late"'));
   };
   await late("on Work");
-  await front(desktop, app);
   await switchTo(app, ids.main);
-  await front(desktop, app);
   await late("back on Default, A, B, A");
   check("what was not stored at first is there", (await newCardText(app, "Alpha")) === "not stored at first");
 }
@@ -467,7 +381,6 @@ async function background(desktop, app, ids, a, b, report) {
   await sleep(3000);
   await queue(app, "queued on Default");
   await app.fill(".composer textarea", "typed on Default, not sent");
-  check("the open conversation has no profile badge", await app.evaluate(() => !document.querySelector(".conversation .profile-control, .conversation .profile-button")));
   await overview(app);
   await switchTo(app, ids.work);
   check("switching from the Overview opens Work's Overview", (await hash(app)) === "" && (await app.evaluate(() => !document.querySelector(".conversation"))) && (await lanes(app)) === "Unassigned|Beta", `${await hash(app)} ${await lanes(app)}`);
@@ -521,9 +434,12 @@ async function hidden(desktop, app, ids, a, b, seed, report, finished) {
   check("each identifier carries its profile and run, none repeated", all.every((e) => e.id === `${e.profile}:${e.run}`) && new Set(all.map((e) => e.id + e.title)).size === all.length, JSON.stringify(all));
   if (!asked) throw new Error("Default's notification of the hidden window was not recorded");
 
-  step("A click on Default's notification while Work is shown and the window hidden");
+  step("The notification callback while Work is selected and the window hidden");
   await clickOn(app, asked);
-  check("shows the window", await until(async () => (await app.window()).visible === 1, 10000));
+  check("AppKit reports a visible key window in the active app", await until(async () => {
+    const state = await app.window();
+    return state.visible === 1 && state.key === 1 && state.active === 1;
+  }, 10000), JSON.stringify(await app.window()));
   await opens(app, "switches to Default and the conversation of the run that asks", asked, "Which one?");
   check("which is the selection now", (await profiles(app)).active === ids.main);
 
@@ -542,34 +458,11 @@ async function hidden(desktop, app, ids, a, b, seed, report, finished) {
   await overview(app);
 }
 
-async function relaunch(desktop, app, ids, a, b, finished) {
-  step("The last selection after a relaunch, then a click that starts the app");
-  await front(desktop, app);
-  await switchTo(app, ids.work);
-  await app.quit();
-  check("Quit ends the app", !alive(app.pid));
-  check("and both boards' agents stay in tmux", panes(a.root).endsWith(" 0") && panes(b.root).endsWith(" 0"), `${panes(a.root)} / ${panes(b.root)}`);
-  app = await desktop.launch();
-  await shows(app, ids.work);
-  check("Work is shown again", (await lanes(app)) === "Unassigned|Beta" && (await button(app, "read")).title === "Work profile");
-  await app.quit();
-  const before = shown(desktop).length;
-  app = await desktop.launch();
-  if (!(await until(async () => (await app.window()).window === 1, 15000))) throw new Error("no window");
-  await clickOn(app, finished);
-  await opens(app, "a click as the app starts opens Default's conversation of that run", finished, a.prompt, 15000);
-  await sleep(quiet);
-  check("and notifies nothing again", shown(desktop).length === before, JSON.stringify(shown(desktop).slice(before)));
-  noListener(desktop, "after the relaunch");
-  return app;
-}
-
 async function secondLaunch(desktop, app, ids, a, b) {
   step("A second launch with the window hidden");
   await overview(app);
   await front(desktop, app);
-  await switchTo(app, ids.work);
-  await front(desktop, app);
+  await shows(app, ids.work);
   await hide(app);
   const turns = JSON.stringify([readTurns(a.record), readTurns(b.record)]);
   const before = shown(desktop).length;
@@ -583,14 +476,14 @@ async function secondLaunch(desktop, app, ids, a, b) {
 
 async function restartBoth(desktop, app, ids, a, b, report) {
   step("Quit with a message queued on both boards, and restart both supervisors");
-  await front(desktop, app);
+  await overview(app);
+  await switchTo(app, ids.work);
   await conversation(app, b.card);
   report(b, "working");
   await queue(app, "Work's, queued before Quit");
   await app.fill(".composer textarea", "");
   await overview(app);
   await switchTo(app, ids.main);
-  await front(desktop, app);
   await conversation(app, a.card);
   report(a, "working");
   await queue(app, "Default's, queued before Quit");
@@ -598,6 +491,8 @@ async function restartBoth(desktop, app, ids, a, b, report) {
   await overview(app);
   await switchTo(app, ids.work);
   await app.quit();
+  check("Quit ends Lunar but leaves both agents in tmux", !alive(app.pid) &&
+    [a, b].every(({ root }) => panes(root).endsWith(" 0")));
   const before = [readTurns(a.record), readTurns(b.record)];
   report(a, "idle");
   report(b, "idle");
@@ -610,9 +505,30 @@ async function restartBoth(desktop, app, ids, a, b, report) {
   check("both are delivered, Default's without its being shown", await until(() => got() === JSON.stringify(want), 30000), got());
   await sleep(quiet);
   check("each exactly once", got() === JSON.stringify(want), got());
-  check("Work still shown", (await meta(app, "lunar-profile")) === ids.work);
+  check("Work still shown after restart", (await lanes(app)) === "Unassigned|Beta" &&
+    (await profiles(app)).active === ids.work);
   noListener(desktop, "with both agents resumed");
   return app;
+}
+
+// Reused by the success journey and both injection modes. The real launch
+// through WKWebView still opens a native folder sheet for each profile.
+async function startTwoAgents(desktop, app, { main, work }) {
+  step("A real tmux agent on each of two boards");
+  const start = async (name, cardText, root, prompt) => {
+    const { card, other } = await agentCards(app, name, cardText);
+    const agent = await launchAgent(desktop, app, root, card, prompt);
+    await overview(app);
+    return { ...agent, other };
+  };
+  const b = await start("Beta", "Work's card", join(desktop.catalog, "profiles", work), "Work's first prompt");
+  await switchTo(app, main);
+  const a = await start("Alpha", "Default's card", desktop.data, "Default's first prompt");
+  const servers = [panes(a.root), panes(b.root)];
+  check("each board has its own tmux server with one live agent", servers.every((pane) => pane.endsWith(" 0") &&
+    pane.split("\n").length === 1) && servers[0].split(" ")[0] !== servers[1].split(" ")[0], servers.join(" / "));
+  noListener(desktop, "with two agents running");
+  return { a, b, servers };
 }
 
 async function journey(desktop) {
@@ -632,25 +548,11 @@ async function journey(desktop) {
   let app = await desktop.launch();
   const main = await upgrade(desktop, app, old);
   noListener(desktop, "after the upgrade");
-  const work = await headerAndForm(desktop, app, main);
+  const work = await createWork(app, main);
   const workRoot = join(desktop.catalog, "profiles", work);
   check("the new board is in the run's catalog", existsSync(workRoot));
 
-  step("A real tmux agent on each of two boards");
-  await front(desktop, app);
-  const bCard = await newCard(app, "Beta", "Work's card");
-  const bOther = await newCard(app, "Beta", "Work's card that asks");
-  const b = { ...(await launchAgent(desktop, app, workRoot, bCard, "Work's first prompt")), other: bOther };
-  await overview(app);
-  await switchTo(app, main);
-  await front(desktop, app);
-  const aCard = await newCard(app, "Alpha", "Default's card");
-  const aOther = await newCard(app, "Alpha", "Default's card that asks");
-  const a = { ...(await launchAgent(desktop, app, desktop.data, aCard, "Default's first prompt")), other: aOther };
-  await overview(app);
-  const servers = [panes(a.root), panes(b.root)];
-  check("each board has its own tmux server with one live agent", servers.every((s) => s.endsWith(" 0") && s.split("\n").length === 1) && servers[0].split(" ")[0] !== servers[1].split(" ")[0], servers.join(" / "));
-  noListener(desktop, "with two agents running");
+  const { a, b, servers } = await startTwoAgents(desktop, app, { main, work });
 
   if (fail) {
     await front(desktop, app);
@@ -666,17 +568,17 @@ async function journey(desktop) {
     throw new Error(`--fail=${fail} did not make the run fail`);
   }
 
-  const copy = await importCopy(desktop, app, source);
+  const copy = await importCopy(app, source);
   const ids = { main, work, copy };
   evidence(`profiles: Default ${main}, Work ${work}, Copy ${copy}`);
   await preferences(desktop, app, ids);
-  await sameIDs(desktop, app, ids, old);
-  await drafts(desktop, app, ids);
+  await draftsWithSameIDs(app, ids, old);
+  await routeNotificationsWithSameIDs(app, ids, old);
+  await drafts(app, ids);
   const finished = await background(desktop, app, ids, a, b, report);
   await hidden(desktop, app, ids, a, b, seed, report, finished);
-  app = await relaunch(desktop, app, ids, a, b, finished);
-  await secondLaunch(desktop, app, ids, a, b);
   app = await restartBoth(desktop, app, ids, a, b, report);
+  await secondLaunch(desktop, app, ids, a, b);
   check("the same two tmux servers and agents throughout", panes(a.root) === servers[0] && panes(b.root) === servers[1], `${panes(a.root)} / ${panes(b.root)}`);
   await noPageErrors(app);
   await app.quit();

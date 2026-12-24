@@ -244,7 +244,8 @@ await settle(check, [
   }],
   ["mac: the menu", async () => {
     const trigger = button(page);
-    await trigger.click();
+    await trigger.focus();
+    await page.keyboard.press("Enter");
     const menu = menuOf(page);
     await menu.waitFor();
     const options = menu.locator("[role=option]");
@@ -269,6 +270,8 @@ await settle(check, [
     check("mac: a long list scrolls inside the window", box.scrolls && box.inside, JSON.stringify(box));
     check("mac: the menu has the keyboard on the current profile", await page.evaluate(() => document.activeElement?.classList.contains("profile-menu")
       && document.activeElement.querySelector(".menu-item.active .menu-label")?.textContent === "Default"));
+    await page.keyboard.press("ArrowDown");
+    check("mac: ArrowDown highlights the next profile", (await menu.locator(".menu-item.active .menu-label").textContent()) === "work");
     await page.keyboard.press("End");
     if (process.env.SMOKE_SHOTS) await page.screenshot({ path: join(resolve(process.env.SMOKE_SHOTS), "profiles-menu-720.png") });
     check("mac: End reaches the action", (await menu.locator(".menu-item.active .menu-label").textContent()) === "Create new profile...");
