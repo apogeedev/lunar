@@ -163,7 +163,7 @@ func TestClaudeRelayConversation(t *testing.T) {
 	waitEvent(run.ID, "tool_call", "Edit", "fixture.txt", "old line", "new line")
 	waitEvent(run.ID, "tool_result", "toolu_1")
 
-	respond := func(operation string, answer launch.Answer, outcome string) {
+	respond := func(operation string, answer launch.Answer, outcome string) remote.RunStatus {
 		t.Helper()
 		st := c.waitRun(run.ID, operation+" request", func(st remote.RunStatus) bool { return st.Prompts.Request != "" })
 		raw, err := json.Marshal(answer)
@@ -172,20 +172,31 @@ func TestClaudeRelayConversation(t *testing.T) {
 		}
 		perform(remote.OpRespond, operation, remote.RespondArgs{Request: st.Prompts.Request, Answer: raw})
 		waitEvent(run.ID, "resolved", st.Prompts.Request, outcome)
-		c.waitRun(run.ID, "composer", func(st remote.RunStatus) bool { return st.AcceptsInput })
+		return c.waitRun(run.ID, "composer", func(st remote.RunStatus) bool { return st.AcceptsInput })
 	}
 	respond("permission", launch.Answer{Outcome: "Yes"}, "allowed")
 	waitEvent(run.ID, "tool_result", "toolu_2", `"error":false`)
 	perform(remote.OpInput, "question-input", remote.InputArgs{Text: "scen:question"})
 	respond("question", launch.Answer{Answers: []launch.Reply{{Selected: []string{"Beta"}}}}, "Beta")
 	perform(remote.OpInput, "plan-input", remote.InputArgs{Text: "scen:plan"})
-	respond("plan", launch.Answer{Outcome: "approved"}, "approved")
+	idle := respond("plan", launch.Answer{Outcome: "approved"}, "approved")
+	perform(remote.OpInput, "interrupt-input", remote.InputArgs{Text: "scen:interrupt"})
+	waitEvent(run.ID, "message", "scen:interrupt")
+	// Claude writes the prompt to the transcript before UserPromptSubmit reports working.
+	after := int64(idle.LastSeq)
+	waitFor(t, "interrupt turn working", 20*time.Second, func() bool {
+		events, err := m.local.Events(t.Context(), run.ID, runs.Page{After: &after})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(events, func(ev runs.Event) bool {
+			return ev.Kind == runs.EventStatus && string(ev.Payload) == `{"state":"working"}`
+		})
+	})
 	turn, err := m.local.RemoteTurn(t.Context(), run.ID)
 	if err != nil || turn == "" {
 		t.Fatalf("interruption turn: %q, %v", turn, err)
 	}
-	perform(remote.OpInput, "interrupt-input", remote.InputArgs{Text: "scen:interrupt"})
-	waitEvent(run.ID, "message", "scen:interrupt")
 	perform(remote.OpInterrupt, "interrupt", remote.InterruptArgs{Turn: turn})
 	waitEvent(run.ID, "notice", "Interrupted")
 
