@@ -62,36 +62,44 @@ static bool watchFixtureEvents(void) {
 	return true;
 }
 
+static bool installFixtureInterceptors(void) {
+	orderWindow = (void *)guard(NSWindow.class, @selector(orderWindow:relativeTo:), (IMP)orderOutOnly);
+	setPolicy = (void *)guard(NSApplication.class, @selector(setActivationPolicy:), (IMP)accessoryOnly);
+	if (!orderWindow || !setPolicy) return false;
+
+	// Wails' explicit activation, focus and show paths. Never forward these.
+	if (!guard(NSApplication.class, @selector(activateIgnoringOtherApps:),
+		imp_implementationWithBlock(^(id app, BOOL ignore) { violation("application activation requested"); })) ||
+		!guard(NSWindow.class, @selector(makeKeyAndOrderFront:),
+		imp_implementationWithBlock(^(id window, id sender) { violation("key and order front requested"); })) ||
+		!guard(NSWindow.class, @selector(orderFront:),
+		imp_implementationWithBlock(^(id window, id sender) { violation("order front requested"); })) ||
+		!guard(NSAlert.class, @selector(runModal),
+		imp_implementationWithBlock(^NSModalResponse(id alert) {
+			violation("modal alert requested");
+			return NSModalResponseAbort;
+		})) ||
+		!guard(NSWindow.class, @selector(orderFrontRegardless),
+		imp_implementationWithBlock(^(id window) { violation("order front requested"); })) ||
+		!guard(NSWindow.class, @selector(makeKeyWindow),
+		imp_implementationWithBlock(^(id window) { violation("key window requested"); }))) {
+		return false;
+	}
+
+	return true;
+}
+
 bool lunarPrepareHiddenFixture(void) {
 	@autoreleasepool {
+		NSString *identity = NSBundle.mainBundle.bundleIdentifier;
+		NSString *prefix = @"io.github.apogeedev.lunar.fixture.qa-";
 		if (![NSThread isMainThread] || NSApp != nil ||
 			![[NSBundle.mainBundle objectForInfoDictionaryKey:@"LSUIElement"] boolValue] ||
-			![NSBundle.mainBundle.bundleIdentifier hasPrefix:@"io.github.apogeedev.lunar.fixture.qa-"]) {
+			![identity hasPrefix:prefix] || identity.length == prefix.length) {
 			return false;
 		}
 
-		orderWindow = (void *)guard(NSWindow.class, @selector(orderWindow:relativeTo:), (IMP)orderOutOnly);
-		setPolicy = (void *)guard(NSApplication.class, @selector(setActivationPolicy:), (IMP)accessoryOnly);
-		if (!orderWindow || !setPolicy) return false;
-
-		// Wails' explicit activation, focus and show paths. Never forward these.
-		if (!guard(NSApplication.class, @selector(activateIgnoringOtherApps:),
-			imp_implementationWithBlock(^(id app, BOOL ignore) { violation("application activation requested"); })) ||
-			!guard(NSWindow.class, @selector(makeKeyAndOrderFront:),
-			imp_implementationWithBlock(^(id window, id sender) { violation("key and order front requested"); })) ||
-			!guard(NSWindow.class, @selector(orderFront:),
-			imp_implementationWithBlock(^(id window, id sender) { violation("order front requested"); })) ||
-			!guard(NSAlert.class, @selector(runModal),
-			imp_implementationWithBlock(^NSModalResponse(id alert) {
-				violation("modal alert requested");
-				return NSModalResponseAbort;
-			})) ||
-			!guard(NSWindow.class, @selector(orderFrontRegardless),
-			imp_implementationWithBlock(^(id window) { violation("order front requested"); })) ||
-			!guard(NSWindow.class, @selector(makeKeyWindow),
-			imp_implementationWithBlock(^(id window) { violation("key window requested"); }))) {
-			return false;
-		}
+		if (!installFixtureInterceptors()) return false;
 
 		if (!watchFixtureEvents()) return false;
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -142,4 +142,60 @@ test("the harness refuses direct launch, sandbox, reopen, relaunch and driver re
   `], { QA_TEST_BOUNDARIES: "1" });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr, "");
+});
+
+test("hidden harness refuses unsafe options, requires a monitor, and grades an unfinished attempt", () => {
+  refused(node(["qa/desktop/hidden-probe.mjs", "--interactive"]), /takes no arguments/);
+  for (const missingMonitor of ["0", "1"]) {
+    const result = node(["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import { existsSync } from "node:fs";
+      import { Desktop } from "./qa/desktop/harness.mjs";
+      const desktop = Desktop.forHiddenProbe();
+      const failures = [];
+      try {
+        await assert.rejects(desktop.launch(), /completed build/);
+        for (const options of [{ doubles: true }, { version: "0.0.1" }, { to: "other.app" }]) {
+          await assert.rejects(desktop.build(options), /unsupported hidden fixture build options/);
+        }
+        assert.equal(desktop.notices, undefined);
+        desktop.hardened = true;
+        await assert.rejects(desktop.build(), /unsupported hidden fixture build options/);
+        desktop.hardened = false;
+        await desktop.build();
+        await assert.rejects(desktop.launch({ sandbox: "ignored" }), /hidden launch takes no options/);
+        await assert.rejects(desktop.reopen(), /explicit operator opt-in/);
+        await assert.rejects(desktop.secondLaunch(), /explicit operator opt-in/);
+        assert.equal(desktop.log, undefined);
+        const missingMonitor = process.env.QA_TEST_NO_MONITOR === "1";
+        await assert.rejects(desktop.launch(), missingMonitor ? /monitor failed to arm/ : /exited during startup/);
+        assert.equal(desktop.log === undefined, missingMonitor);
+      } finally {
+        await desktop.close((name, _ok, detail) => failures.push([name, detail]));
+      }
+      if (process.env.QA_TEST_NO_MONITOR === "1") {
+        assert.match(failures[0][1], /workspace monitor failed/);
+      } else {
+        assert.equal(failures[0][0], "the hidden fixture exit is verified");
+        assert.match(failures[0][1], /exited without proof/);
+      }
+      assert.equal(failures.length, 1);
+      assert.ok(!existsSync(desktop.work) && !existsSync(desktop.link));
+    `], { QA_TEST_HIDDEN: "1", QA_TEST_NO_MONITOR: missingMonitor });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "");
+  }
+});
+
+test("each probe interrupt stops the detached build group and removes the run directories", () => {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    const result = node(["qa/desktop/hidden-probe.mjs"], { QA_TEST_HIDDEN: "1", QA_TEST_BUILD_SIGNAL: signal });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, new RegExp(`interrupted by ${signal}`));
+    assert.doesNotMatch(result.stderr, /unexpected setup or launch/);
+    assert.match(result.stdout, /fake build group stopped/);
+    assert.match(result.stdout, /teardown: /);
+    const paths = JSON.parse(result.stdout.match(/^fake run paths (.*)$/m)[1]);
+    assert.ok(paths.every((path) => !existsSync(path)));
+  }
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,7 +50,7 @@ test("the observer must arm and finish, and a transient activation fails the run
   await assert.rejects(missing.finish(), /failed/);
 });
 
-test("AppKit activation and key-window notifications latch without a real window", {
+test("AppKit intercepts forbidden calls and latches transient events without a window", {
   skip: process.platform !== "darwin",
 }, (t) => {
   const dir = scratch(t);
@@ -65,9 +65,46 @@ test("AppKit activation and key-window notifications latch without a real window
 @end
 @implementation OcclusionSample
 @end
+static int orderOutCount = 0;
+static void fakeOrder(id receiver, SEL selector, NSWindowOrderingMode order, NSInteger relativeTo) {
+  if (order != NSWindowOut) abort();
+  ++orderOutCount;
+}
+static void unexpectedCall(id receiver, SEL selector, ...) { abort(); }
+
 int main(void) {
   @autoreleasepool {
-    if (!watchFixtureEvents() || NSApp != nil) return 2;
+    if (NSApp != nil || !watchFixtureEvents()) return 2;
+    // Originals are inert or abort. No real window, app or alert is created.
+    guard(NSWindow.class, @selector(orderWindow:relativeTo:), (IMP)fakeOrder);
+    guard(NSApplication.class, @selector(setActivationPolicy:), (IMP)unexpectedCall);
+    guard(NSApplication.class, @selector(activateIgnoringOtherApps:), (IMP)unexpectedCall);
+    guard(NSAlert.class, @selector(runModal), (IMP)unexpectedCall);
+    for (NSString *name in @[@"makeKeyAndOrderFront:", @"orderFront:", @"orderFrontRegardless", @"makeKeyWindow"]) {
+      guard(NSWindow.class, NSSelectorFromString(name), (IMP)unexpectedCall);
+    }
+    if (!installFixtureInterceptors()) return 3;
+    SEL selector = @selector(orderWindow:relativeTo:);
+    void (*order)(id, SEL, NSWindowOrderingMode, NSInteger) = (void *)[NSWindow instanceMethodForSelector:selector];
+    order(nil, selector, NSWindowAbove, 0);
+    order(nil, selector, NSWindowBelow, 0);
+    order(nil, selector, NSWindowOut, 0);
+    if (orderOutCount != 1) return 4;
+    selector = @selector(setActivationPolicy:);
+    BOOL (*policy)(id, SEL, NSApplicationActivationPolicy) = (void *)[NSApplication instanceMethodForSelector:selector];
+    if (policy(nil, selector, NSApplicationActivationPolicyRegular)) return 5;
+    selector = @selector(activateIgnoringOtherApps:);
+    ((void (*)(id, SEL, BOOL))[NSApplication instanceMethodForSelector:selector])(nil, selector, YES);
+    for (NSString *name in @[@"makeKeyAndOrderFront:", @"orderFront:"]) {
+      selector = NSSelectorFromString(name);
+      ((void (*)(id, SEL, id))[NSWindow instanceMethodForSelector:selector])(nil, selector, nil);
+    }
+    for (NSString *name in @[@"orderFrontRegardless", @"makeKeyWindow"]) {
+      selector = NSSelectorFromString(name);
+      ((void (*)(id, SEL))[NSWindow instanceMethodForSelector:selector])(nil, selector);
+    }
+    selector = @selector(runModal);
+    if (((NSModalResponse (*)(id, SEL))[NSAlert instanceMethodForSelector:selector])(nil, selector) != NSModalResponseAbort) return 6;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center postNotificationName:NSApplicationWillBecomeActiveNotification object:nil];
     [center postNotificationName:NSApplicationDidResignActiveNotification object:nil];
@@ -83,11 +120,46 @@ int main(void) {
 }`,
   });
   const result = spawnSync(binary, { encoding: "utf8", timeout: 5000 });
-  assert.equal(result.status, 0);
+  assert.equal(result.status, 0, result.stderr || result.signal);
+  const denials = result.stderr.split("\n").slice(0, 9);
+  assert.deepEqual(denials, [
+    "window order on screen requested", "window order on screen requested",
+    "non-accessory activation policy requested", "application activation requested",
+    "key and order front requested", "order front requested", "order front requested",
+    "key window requested", "modal alert requested",
+  ].map((action) => `hidden fixture: ${action}`));
   assert.match(result.stderr, /hidden fixture: NSApplicationWillBecomeActiveNotification/);
   assert.match(result.stderr, /hidden fixture: NSWindowDidBecomeKeyNotification/);
   assert.equal(result.stderr.match(/hidden fixture: NSWindowDidChangeOcclusionStateNotification/g)?.length, 1);
   const log = join(dir, "log");
   writeFileSync(log, armed + result.stderr + terminated);
   assert.throws(() => gradeHiddenExit({ code: 0 }, log, false), /hidden fixture failed/);
+});
+
+const root = fileURLToPath(new URL("../..", import.meta.url));
+
+test("the overlaid hidden driver denies raw interactive requests", { skip: process.platform !== "darwin" }, (t) => {
+  const overlay = join(scratch(t), "overlay.json");
+  writeFileSync(overlay, JSON.stringify({ Replace: {
+    [join(root, "cmd/lunar/qa_driver.go")]: join(root, "qa/desktop/testdata/driver.go"),
+    [join(root, "cmd/lunar/qa_driver_hidden_test.go")]: join(root, "qa/desktop/testdata/driver_hidden_test.go"),
+  } }));
+  const result = spawnSync("go", ["test", "-count=1", "-v", "-run", "^TestHiddenDriverRejectsInteractiveRequests$",
+    "-tags", "desktop,production,fixture,fixturehidden", "-overlay", overlay, "./cmd/lunar"], {
+    cwd: root, encoding: "utf8", timeout: 120000, env: { ...process.env, LUNAR_QA_SOCKET: "" },
+  });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr + result.stdout);
+  assert.match(result.stdout, /--- PASS: TestHiddenDriverRejectsInteractiveRequests/);
+});
+
+test("the hidden packager rejects absent, unprefixed and empty QA suffixes before setup", (t) => {
+  const output = join(scratch(t), "Lunar.app");
+  for (const suffix of [[], ["--id-suffix", "check1"], ["--id-suffix", "qa-"]]) {
+    const result = spawnSync("bash", ["tools/app.sh", "--variant", "fixture-hidden", ...suffix, "-o", output], {
+      cwd: root, encoding: "utf8", timeout: 5000,
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /needs a unique --id-suffix starting with qa-/);
+    assert.ok(!existsSync(output));
+  }
 });

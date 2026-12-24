@@ -14,11 +14,38 @@ if (problem) {
 const started = performance.now();
 const desktop = Desktop.forHiddenProbe();
 let failed = false;
+let interrupted = false;
 const fail = (name, _ok, detail) => {
   failed = true;
   console.error(desktop.sanitized(`${name}: ${detail}`));
 };
 const report = (name, since) => console.log(`${name}: ${Math.round(performance.now() - since)} ms`);
+
+let cleanup;
+function close() {
+  cleanup ??= (async () => {
+    const since = performance.now();
+    await desktop.close(fail);
+    const leftovers = desktop.leftovers();
+    if (leftovers.files.length || desktop.processes().length) fail("teardown", false, JSON.stringify(leftovers));
+    report("teardown", since);
+  })();
+  return cleanup;
+}
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(signal, async () => {
+    if (interrupted) return;
+    interrupted = true;
+    fail("hidden probe", false, `interrupted by ${signal}`);
+    try {
+      await close();
+    } catch (error) {
+      fail("teardown", false, error.stack);
+    }
+    process.exit(1);
+  });
+}
 
 async function ready(app) {
   let page, error;
@@ -34,6 +61,7 @@ async function ready(app) {
   assert.deepEqual(page, { ready: true, href: "wails://localhost/", secure: true, visibility: "hidden", webKit: true });
   assert.deepEqual(await app.window(), { window: 1, visible: 0, key: 0, miniaturized: 0, active: 0 });
   assert.equal(await app.panels(), 0);
+  assert.equal(await app.probe("menuItems"), 0);
 }
 
 try {
@@ -57,8 +85,8 @@ try {
   const timer = await app.probe("timer");
   assert.equal(timer.visibility, "hidden");
   assert.equal(timer.boardReads, 0);
-  // This is a measurement. Hidden WebKit may coalesce or suspend page timers.
-  console.log(`hidden timer and Overview polling sample: ${JSON.stringify(timer)}`);
+  // Hidden WebKit may coalesce or suspend page timers.
+  console.log(`hidden timer delay is measurement-only (null means no callback during the sample): ${JSON.stringify(timer)}`);
   since = performance.now();
   await app.quit();
   await desktop.finishHidden();
@@ -79,14 +107,12 @@ try {
   await desktop.probeStartupFailure();
   report("controlled startup failure", since);
 } catch (error) {
-  fail("hidden probe", false, error.stack);
-  console.error(await desktop.diagnose());
+  if (!interrupted) {
+    fail("hidden probe", false, error.stack);
+    console.error(await desktop.diagnose());
+  }
 } finally {
-  const since = performance.now();
-  await desktop.close(fail);
-  const leftovers = desktop.leftovers();
-  if (leftovers.files.length || desktop.processes().length) fail("teardown", false, JSON.stringify(leftovers));
-  report("teardown", since);
+  await close();
 }
 report(failed ? "hidden probe failed" : "hidden probe passed with three observed launches", started);
 process.exitCode = failed ? 1 : 0;

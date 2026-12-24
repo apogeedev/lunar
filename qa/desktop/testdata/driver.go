@@ -147,6 +147,15 @@ static int qaChooseFolder(const char *path) {
 	return chosen;
 }
 
+// Returns -1 if Wails has not installed an application menu.
+static int qaMenuItems(void) {
+	__block int count;
+	dispatch_sync(dispatch_get_main_queue(), ^{
+		count = NSApp.mainMenu ? (int)NSApp.mainMenu.numberOfItems : -1;
+	});
+	return count;
+}
+
 // How many folder panels are attached to the window.
 static int qaPanels(void) {
 	__block int count = 0;
@@ -222,6 +231,14 @@ func init() {
 }
 
 func qaServe(conn net.Conn) {
+	qaRequests(conn)
+	// The checks are gone. Quit as a user would, but not for ever.
+	C.qaQuit()
+	time.Sleep(15 * time.Second)
+	os.Exit(1)
+}
+
+func qaRequests(conn net.Conn) {
 	out := json.NewEncoder(conn)
 	_ = out.Encode(map[string]any{"pid": os.Getpid()})
 	in := bufio.NewReader(conn)
@@ -264,6 +281,10 @@ func qaServe(conn net.Conn) {
 		}
 		switch request.Op {
 		case "probe":
+			if desktop.HiddenFixture && request.Step == "menuItems" {
+				answer["value"] = int(C.qaMenuItems())
+				break
+			}
 			script, ok := hiddenProbeScripts[request.Step]
 			if !desktop.HiddenFixture || !ok {
 				answer["error"] = "unknown hidden probe step"
@@ -341,10 +362,6 @@ func qaServe(conn net.Conn) {
 			break
 		}
 	}
-	// The checks are gone. Quit as a user would, but not for ever.
-	C.qaQuit()
-	time.Sleep(15 * time.Second)
-	os.Exit(1)
 }
 
 func qaEval(script string, seconds float64) (value, failure string) {

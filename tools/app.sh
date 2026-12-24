@@ -16,6 +16,7 @@ usage: tools/app.sh [--variant app|dev|fixture|fixture-hidden] [--id-suffix <suf
                fixture-hidden  guarded WKWebView probe
   --id-suffix  added to the bundle identifier of a dev or fixture app, to tell
                copies apart: lowercase letters, digits and hyphens
+               fixture-hidden requires a unique suffix starting with qa-
   -o           where to put the app instead, in an existing directory
 USAGE
   exit 2
@@ -58,8 +59,11 @@ if [ -n "$suffix" ]; then
   id=$id.$suffix
 fi
 
-if [ "$variant" = fixture-hidden ] && [ -z "$suffix" ]; then
-  fail "fixture-hidden needs a unique --id-suffix"
+if [ "$variant" = fixture-hidden ]; then
+  case $suffix in
+    qa-?*) ;;
+    *) fail "fixture-hidden needs a unique --id-suffix starting with qa- and a nonempty identifier after it" ;;
+  esac
 fi
 
 [ "$(uname -s)" = Darwin ] || fail "the app can only be built on macOS; tools/build.sh builds the command"

@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { userInfo } from "node:os";
-import { basename } from "node:path";
+import { basename, dirname } from "node:path";
 import { PassThrough } from "node:stream";
 
 const realSpawn = childProcess.spawn;
@@ -95,10 +95,70 @@ childProcess.spawn = (file, args) => {
   return child;
 };
 
+if (process.env.QA_TEST_HIDDEN === "1") {
+  const realKill = process.kill.bind(process);
+  const buildPID = 987654321;
+  let build, id;
+
+  process.kill = (pid, signal) => {
+    if (pid !== -buildPID) return realKill(pid, signal);
+    if (signal !== "SIGKILL") return unexpected(signal);
+    console.log("fake build group stopped");
+    setImmediate(() => build.emit("close", null, signal));
+  };
+  childProcess.execFileSync = (file, args) => {
+    switch (file) {
+      case "/usr/sbin/sysctl": return "1";
+      case "/usr/bin/stat": return String(userInfo().uid);
+      case "/usr/bin/which": return "/fake/tool";
+      case "/usr/bin/plutil": return args[1] === "CFBundleIdentifier" ? id : "true";
+      case "/usr/bin/xcrun": return "/fake/clang";
+      case "go":
+      case "ps": return "";
+      case "/usr/bin/getconf": return "/nonexistent";
+      default: return unexpected(file);
+    }
+  };
+  childProcess.execFile = (file, _args, _options, callback) => {
+    if (file !== "/usr/bin/xcrun" && basename(file) !== "tmuxstop") return unexpected(file);
+    setImmediate(() => callback(null, "", ""));
+  };
+  childProcess.spawn = (file, args, options) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    if (basename(file) === "app.sh" && args[1] === "fixture-hidden" && options.detached) {
+      id = `io.github.apogeedev.lunar.fixture.${args[3]}`;
+      child.pid = buildPID;
+      build = child;
+      if (process.env.QA_TEST_BUILD_SIGNAL) {
+        const overlay = options.env.GOFLAGS.split("-overlay=").at(-1);
+        console.log("fake run paths " + JSON.stringify([dirname(args[5]), dirname(overlay)]));
+        setImmediate(() => realKill(process.pid, process.env.QA_TEST_BUILD_SIGNAL));
+      } else setImmediate(() => child.emit("close", 0, null));
+    } else if (basename(file) === "watch-hidden" && args[0] === id) {
+      child.stdin = new PassThrough();
+      child.stdin.once("data", () => {
+        child.stdout.write("finished\n");
+        child.emit("close", 0, null);
+      });
+      setImmediate(() => {
+        if (process.env.QA_TEST_NO_MONITOR === "1") child.emit("close", 2, null);
+        else child.stdout.write("ready\n");
+      });
+    } else if (basename(file) === "Lunar" && args.length === 0) {
+      if (process.env.QA_TEST_NO_MONITOR === "1") return unexpected(file);
+      setImmediate(() => child.emit("close", 0, null));
+    } else return unexpected(file);
+    return child;
+  };
+  Object.defineProperty(process, "platform", { value: "darwin" });
+}
+
 if (process.env.QA_TEST_AGGREGATE === "1") {
   Object.defineProperty(process, "platform", { value: "darwin" });
 } else if (process.env.QA_TEST_PREFLIGHT === "1") {
   Object.defineProperty(process, "platform", { value: "qa-test" });
 }
-if (process.env.QA_TEST_BOUNDARIES !== "1") fs.mkdtempSync = () => unexpected("mkdtempSync");
+if (process.env.QA_TEST_BOUNDARIES !== "1" && process.env.QA_TEST_HIDDEN !== "1") fs.mkdtempSync = () => unexpected("mkdtempSync");
 syncBuiltinESMExports();

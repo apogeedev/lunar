@@ -90,22 +90,11 @@ func New(opts Options) (*Host, error) {
 		return nil, errors.New("cannot restrict the window to Lunar's own page")
 	}
 	C.lunarInstallQuitGuard()
-	h := &Host{gate: newGate(), quit: newQuit(), links: &links{run: opts.OpenURL, warn: warn}}
+	h := newHost(opts)
 	windowLinks.Store(h.links)
-	h.clicks = newClicks(h.Activate, h.openTarget, warn)
 	hostClicks.Store(h.clicks)
 	if !HiddenFixture {
 		C.lunarInstallNotificationDelegate()
-	} else {
-		h.links.run = func(context.Context, string) error { return fixtureDenied("open URL") }
-	}
-	h.quit.saves = []func(context.Context) error{func(ctx context.Context) error { return h.callPage(ctx, "save") }}
-	h.quit.drain = func() { h.gate.close(requestGrace) }
-	h.quit.report = func(err error) {
-		fmt.Fprintln(os.Stderr, "lunar:", err)
-		if HiddenFixture {
-			fixtureDenied("shutdown failed")
-		}
 	}
 	h.App = application.New(application.Options{
 		Mac:          application.MacOptions{ActivationPolicy: activationPolicy()},
@@ -128,9 +117,7 @@ func New(opts Options) (*Host, error) {
 		// still during the shutdown.
 		DisableDefaultSignalHandler: true,
 	})
-	if !HiddenFixture {
-		h.App.Menu.SetApplicationMenu(h.menu(opts.Name))
-	}
+	h.App.Menu.SetApplicationMenu(h.menu(opts.Name))
 	h.Window = h.App.Window.NewWithOptions(application.WebviewWindowOptions{
 		Hidden: HiddenFixture, Title: opts.Name, URL: "/", Width: 1280, Height: 820, MinWidth: 720, MinHeight: 480,
 	})
@@ -160,11 +147,32 @@ func New(opts Options) (*Host, error) {
 	return h, nil
 }
 
+func newHost(opts Options) *Host {
+	h := &Host{gate: newGate(), quit: newQuit(), links: &links{run: opts.OpenURL, warn: warn}}
+	h.clicks = newClicks(h.Activate, h.openTarget, warn)
+	if HiddenFixture {
+		h.links.run = func(context.Context, string) error { return fixtureDenied("open URL") }
+	}
+	h.quit.saves = []func(context.Context) error{func(ctx context.Context) error { return h.callPage(ctx, "save") }}
+	h.quit.drain = func() { h.gate.close(requestGrace) }
+	h.quit.report = func(err error) {
+		fmt.Fprintln(os.Stderr, "lunar:", err)
+		if HiddenFixture {
+			fixtureDenied("shutdown failed")
+		}
+	}
+	return h
+}
+
 // menu is the menu bar. The menus of Wails have items that do nothing on macOS,
 // a Help that loads its own site in the window, and a Delete on the bare
 // Backspace key.
 func (h *Host) menu(name string) *application.Menu {
-	bar := h.App.NewMenu()
+	bar := application.NewMenu()
+	if HiddenFixture {
+		// Wails installs its default native commands when given a nil menu.
+		return bar
+	}
 
 	app := bar.AddSubmenu(name)
 	app.AddRole(application.About)

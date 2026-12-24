@@ -80,6 +80,8 @@ export class Desktop {
   #mode;
   #closed = false;
   #build = null;
+  #buildDone;
+  #monitorBuild;
   #server = null;
   #waiting = null; // takes the next app to connect
   #app = null;
@@ -199,14 +201,16 @@ export class Desktop {
   // checkout's. `to` is where the app goes, by default this.bundle.
   async build({ doubles = false, version, to = this.bundle, ms = 300000 } = {}) {
     this.#open();
-    const overlay = join(this.link, `overlay-${Date.now()}.json`);
-    const replace = { [join(checkout, "cmd/lunar/qa_driver.go")]: join(here, "testdata/driver.go"), ...(doubles ? this.#doubles() : {}) };
     const isHidden = this.#mode === hidden;
     if (isHidden) {
+      if (doubles || version || to !== this.bundle || this.hardened || this.#build || this.#monitorBuild || this.#hiddenAttempt || this.#monitor) {
+        throw new Error("unsupported hidden fixture build options");
+      }
       this.#hiddenBuild = false;
-      if (doubles || version || to !== this.bundle || this.hardened || this.#hiddenAttempt || this.#monitor) throw new Error("unsupported hidden fixture build options");
-      Object.assign(replace, this.#doubles({ hidden: true }));
     }
+    const overlay = join(this.link, `overlay-${Date.now()}.json`);
+    const replace = { [join(checkout, "cmd/lunar/qa_driver.go")]: join(here, "testdata/driver.go") };
+    if (isHidden || doubles) Object.assign(replace, this.#doubles({ hidden: isHidden }));
     if (version) {
       const file = join(checkout, "cmd/lunar/version.go");
       const copy = join(this.link, "version.go");
@@ -221,9 +225,19 @@ export class Desktop {
     let output = "";
     for (const stream of [child.stdout, child.stderr]) stream.on("data", (data) => { output += data; });
     const timer = setTimeout(() => this.#stopBuild(), ms);
-    const code = await new Promise((ok, fail) => { child.once("error", fail); child.once("close", ok); });
-    clearTimeout(timer);
-    this.#build = null;
+    let code;
+    let spawnError;
+    child.once("error", (error) => { spawnError = error; });
+    this.#buildDone = new Promise((resolve) => child.once("close", resolve));
+    try {
+      code = await this.#buildDone;
+    } finally {
+      clearTimeout(timer);
+      this.#build = null;
+      this.#buildDone = null;
+    }
+    if (spawnError) throw spawnError;
+    this.#open();
     if (code !== 0) throw new Error(`tools/app.sh failed (${code ?? `stopped, limit ${ms} ms`}):\n${output.slice(-3000)}`);
     // As docs/MACOS_RELEASE.md checks the hardened runtime: ad hoc, between
     // building and opening.
@@ -234,7 +248,13 @@ export class Desktop {
       if (readKey("CFBundleIdentifier") !== this.id || readKey("LSUIElement") !== "true") {
         throw new Error("hidden fixture bundle identity or agent policy is missing");
       }
-      await buildMonitor(join(here, "testdata", "watch-hidden.m"), join(this.link, "watch-hidden"));
+      this.#monitorBuild = buildMonitor(join(here, "testdata", "watch-hidden.m"), join(this.link, "watch-hidden"));
+      try {
+        await this.#monitorBuild;
+      } finally {
+        this.#monitorBuild = null;
+      }
+      this.#open();
       this.#hiddenBuild = true;
     }
     if (this.#server) return;
@@ -356,6 +376,8 @@ export class Desktop {
       this.#monitor = new HiddenMonitor(join(this.link, "watch-hidden"), this.id);
     }
     await this.#monitor.ready();
+    this.#open();
+    if (this.#hiddenAttempt) throw new Error("hidden fixture has a pending launch");
     this.log = join(this.work, `hidden-${++this.#launchCount}.log`);
     let timer;
     const connected = new Promise((resolve, reject) => {
@@ -400,13 +422,16 @@ export class Desktop {
   async finishHidden() {
     const attempt = this.#hiddenAttempt;
     if (!attempt) throw new Error("no hidden fixture launch to verify");
-    const timer = setTimeout(() => attempt.child.kill("SIGKILL"), 22000);
-    try {
-      gradeHiddenExit(await attempt.exited, attempt.log, attempt.startupFailure);
-    } finally {
-      clearTimeout(timer);
-      this.#hiddenAttempt = null;
-    }
+    attempt.grade ??= (async () => {
+      const timer = setTimeout(() => attempt.child.kill("SIGKILL"), 22000);
+      try {
+        gradeHiddenExit(await attempt.exited, attempt.log, attempt.startupFailure);
+      } finally {
+        clearTimeout(timer);
+        this.#hiddenAttempt = null;
+      }
+    })();
+    await attempt.grade;
   }
 
   // Opens the running app again, as a click on it in Finder or the Dock does:
@@ -476,11 +501,14 @@ export class Desktop {
   async close(check, { beforeRemove, failOnForced = false } = {}) {
     this.#closed = true;
     await settle(check, [
-      ["the build stops", () => {
+      ["the build stops", async () => {
         const building = this.#build?.pid;
         this.#stopBuild();
+        await this.#buildDone;
+        // The observer compiler already has a 30-second timeout.
+        await this.#monitorBuild?.catch(() => {});
         if (building && failOnForced) throw new Error("the fixture build had to be killed");
-      }],
+      }, 32000],
       ["the folder-based CLI stops", () => this.#stopCLI(), 12000],
       ["the app quits", async () => {
         const running = [...this.#apps].filter((app) => app.pid && alive(app.pid));
