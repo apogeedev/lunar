@@ -1,17 +1,14 @@
 // The complete check of the Mac app: each journey of qa/desktop in turn, then,
 // with --failures, the runs that must fail and clean up. See README.md.
-//   node qa/desktop/all.mjs [--failures]
+//   node qa/desktop/all.mjs --interactive [--failures]
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { unsupported } from "./harness.mjs";
+import { desktopInvocation, interactiveFlag } from "./mode.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const args = process.argv.slice(2);
-if (args.length > 1 || (args.length && args[0] !== "--failures")) {
-  console.error("usage: node qa/desktop/all.mjs [--failures]");
-  process.exit(2);
-}
+const { option } = desktopInvocation(["--failures"]);
 const obstacle = unsupported();
 if (obstacle) {
   console.error(`qa/desktop: not run: ${obstacle}`);
@@ -20,7 +17,7 @@ if (obstacle) {
 
 // [script, arguments, the exit status it must have, a line it must print]
 const runs = [["run.mjs", [], 0], ["agent.mjs", [], 0], ["parity.mjs", [], 0], ["profiles.mjs", [], 0], ["transfers.mjs", [], 0], ["ssh.mjs", [], 0]];
-if (args[0] === "--failures") {
+if (option === "--failures") {
   for (const fail of ["agent", "page"]) runs.push(["run.mjs", [`--fail=${fail}`], 1, `injected --fail=${fail}`]);
   for (const fail of ["hidden", "interrupt"]) runs.push(["agent.mjs", [`--fail=${fail}`], 1, `injected --fail=${fail}`]);
   for (const fail of ["timeout", "interrupt"]) {
@@ -42,7 +39,7 @@ while (runs.length) {
   console.log(`\n=== ${name}`);
   const began = Date.now();
   let output = "";
-  child = spawn(process.execPath, [join(here, script), ...rest], { stdio: ["ignore", "pipe", "inherit"] });
+  child = spawn(process.execPath, [join(here, script), interactiveFlag, ...rest], { stdio: ["ignore", "pipe", "inherit"] });
   child.stdout.on("data", (data) => { output += data; process.stdout.write(data); });
   const code = await new Promise((ok) => child.once("close", (status, signal) => ok(status ?? signal)));
   child = null;

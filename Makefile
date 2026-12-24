@@ -1,4 +1,4 @@
-.PHONY: build relay app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac ssh-lab ssh-journey ssh-providers
+.PHONY: build relay app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac qa-mac-interactive ssh-lab ssh-journey ssh-providers
 
 build:
 	tools/build.sh
@@ -55,11 +55,13 @@ integration: build
 	(cd qa/smoke && ./offline.sh node runtimes.mjs) || status=1; \
 	exit $$status
 
-# The packaged Mac app in its own window, on temporary data roots: every journey
-# of qa/desktop, then the runs that must fail and clean up. About 5 minutes; it
-# brings its windows to the front. On macOS only. See qa/desktop/README.md.
+# Background Mac QA is unavailable until verified hidden jobs exist.
 qa-mac:
 	node qa/desktop/all.mjs --failures
+
+# Explicit operator session. The fixture can show windows and take focus.
+qa-mac-interactive:
+	node qa/desktop/all.mjs --interactive --failures
 
 # Disposable Debian and Ubuntu SSH hosts on 127.0.0.1 (Docker), checked end to
 # end and removed, also on failure and interrupt. Not part of smoke. For the

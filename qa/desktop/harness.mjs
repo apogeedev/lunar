@@ -9,6 +9,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { processesNaming, settle, stopTmux, until } from "../smoke/harness.mjs";
+import { requireInteractive } from "./mode.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const checkout = resolve(here, "../..");
@@ -66,6 +67,7 @@ const protectedByMacOS = (path) => /^com\.apple\.WebKit\.\w+\+/.test(basename(pa
   && execFileSync("/usr/bin/stat", ["-f", "%Sf", path], { encoding: "utf8" }).includes("sunlnk");
 
 export class Desktop {
+  #mode;
   #closed = false;
   #build = null;
   #server = null;
@@ -75,7 +77,8 @@ export class Desktop {
   #cli = null;
   #externalRoots = new Set();
 
-  constructor({ temporaryDirectory = tmpdir() } = {}) {
+  constructor({ mode, temporaryDirectory = tmpdir() } = {}) {
+    this.#mode = mode;
     // The space is deliberate: users have them in paths.
     this.work = realpathSync(mkdtempSync(join(temporaryDirectory, "lunar desktop-")));
     this.name = basename(this.work);
@@ -280,6 +283,7 @@ export class Desktop {
   // windows, and waits until its driver connects. With a `sandbox` profile the
   // executable is instead run under sandbox-exec, without LaunchServices.
   async launch({ env: changes = {}, sandbox, ms = 30000 } = {}) {
+    requireInteractive(this.#mode);
     this.#open();
     this.log = join(this.work, `app-${Date.now()}.log`);
     let timer;
@@ -295,7 +299,7 @@ export class Desktop {
         spawn("/usr/bin/sandbox-exec", ["-p", sandbox, this.binary], { env, stdio: ["ignore", out, out] }).on("error", () => {});
         closeSync(out);
       } else await this.#launchServices(["-n", "-g"], env, ms);
-      this.#app = new App(await connected);
+      this.#app = new App(await connected, this.#mode);
       this.#apps.add(this.#app);
       await this.#app.hello(5000);
     } finally {
@@ -308,6 +312,7 @@ export class Desktop {
   // Opens the running app again, as a click on it in Finder or the Dock does:
   // LaunchServices asks it to reopen.
   async reopen() {
+    requireInteractive(this.#mode);
     this.#open();
     await run("/usr/bin/open", [this.bundle], { timeout: 15000, killSignal: "SIGKILL" });
   }
@@ -315,6 +320,7 @@ export class Desktop {
   // Starts a second process of the app on the same data root, which should make
   // the first show its window and exit. Waits for it to end.
   async secondLaunch() {
+    requireInteractive(this.#mode);
     this.#open();
     await this.#launchServices(["-n", "-W"], this.#environment({ LUNAR_QA_SOCKET: undefined }), 20000);
   }
@@ -422,14 +428,16 @@ export function inAgent(pid) {
 }
 
 // One running app, over its driver's socket.
-class App {
+export class App {
+  #mode;
   #socket;
   #answers = new Map();
   #next = 1;
   #greet;
   #greeting = new Promise((ok) => { this.#greet = ok; });
 
-  constructor(socket) {
+  constructor(socket, mode) {
+    this.#mode = mode;
     this.#socket = socket;
     let buffer = "";
     socket.setEncoding("utf8");
@@ -453,6 +461,9 @@ class App {
 
   // Sends one request; fails if it is not answered within `seconds` and a little.
   async #ask(request, seconds) {
+    // Requests such as notification clicks, keys and eval can show or focus
+    // native UI. Treat the driver as interactive until its operations are classified.
+    requireInteractive(this.#mode);
     const id = this.#next++;
     if (this.#socket.destroyed) throw new Error("the app is not connected");
     let timer;

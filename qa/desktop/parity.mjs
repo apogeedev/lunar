@@ -2,19 +2,16 @@
 // window and WebKit, with what only the app has: its menus, its folder panel,
 // links leaving the window, Quit with unsaved text, notifications while hidden,
 // and an update of the app. See README.md.
-//   node qa/desktop/parity.mjs [--hardened]
+//   node qa/desktop/parity.mjs --interactive [--hardened]
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { reporter, until } from "../smoke/harness.mjs";
 import { alive, checkout, Desktop, unsupported } from "./harness.mjs";
+import { desktopInvocation } from "./mode.mjs";
 
 const limit = 10 * 60 * 1000; // of everything before the cleanup
-const args = process.argv.slice(2);
-if (args.length > 1 || (args.length && args[0] !== "--hardened")) {
-  console.error("usage: node qa/desktop/parity.mjs [--hardened]");
-  process.exit(2);
-}
+const { mode, option } = desktopInvocation(["--hardened"]);
 const obstacle = unsupported();
 if (obstacle) {
   console.error(`qa/desktop: not run: ${obstacle}`);
@@ -573,8 +570,8 @@ async function journey(desktop) {
   await app.quit();
 }
 
-const desktop = new Desktop();
-desktop.hardened = args[0] === "--hardened";
+const desktop = new Desktop({ mode });
+desktop.hardened = option === "--hardened";
 let stop;
 const stopped = new Promise((_, reject) => { stop = reject; });
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(new Error(`interrupted by ${signal}`)));

@@ -4,7 +4,9 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rm
 import { basename, join } from "node:path";
 import { findChrome, processesNaming, reporter, tmuxSocket } from "../smoke/harness.mjs";
 import { alive, checkout, Desktop, unsupported } from "./harness.mjs";
+import { desktopInvocation } from "./mode.mjs";
 
+const { mode } = desktopInvocation();
 const obstacle = unsupported();
 if (obstacle) {
   console.error(`qa/desktop: not run: ${obstacle}`);
@@ -475,7 +477,7 @@ async function journey(desktop) {
   noStages(desktop);
 }
 
-const desktop = new Desktop({ temporaryDirectory: "/tmp" });
+const desktop = new Desktop({ mode, temporaryDirectory: "/tmp" });
 let stop;
 const interrupted = new Promise((_, reject) => { stop = reject; });
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(new Error(`interrupted by ${signal}`)));

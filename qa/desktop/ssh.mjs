@@ -7,11 +7,13 @@ import { join } from "node:path";
 import { Desktop, checkout, listeners, unsupported } from "./harness.mjs";
 import { Lab, run, settle, sleep, until } from "../remote/harness.mjs";
 import { findChrome, processesNaming, reporter, tmuxSocket } from "../smoke/harness.mjs";
+import { desktopInvocation } from "./mode.mjs";
 
-const hardened = process.argv[2] === "--hardened";
+const { mode, option } = desktopInvocation(["--hardened"]);
+const hardened = option === "--hardened";
 const obstacle = unsupported();
-if (obstacle || process.argv.length !== (hardened ? 3 : 2)) {
-  console.error(obstacle ? `qa/desktop: not run: ${obstacle}` : "usage: node qa/desktop/ssh.mjs [--hardened]");
+if (obstacle) {
+  console.error(`qa/desktop: not run: ${obstacle}`);
   process.exit(2);
 }
 let chromium, chrome;
@@ -26,7 +28,7 @@ try {
   console.error(`qa/desktop: not run: SSH journey needs ${dependency}. See qa/desktop/README.md.`);
   process.exit(2);
 }
-const desktop = new Desktop();
+const desktop = new Desktop({ mode });
 desktop.hardened = hardened;
 const lab = new Lab(join(desktop.link, "lab"));
 const fixture = "/home/lunar/desktop-fixture";

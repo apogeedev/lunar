@@ -2,21 +2,18 @@
 // the header's profile button and menu, switching, agents and notifications of
 // the boards not shown, drafts and late writes, cold and second launches, and
 // Quit with work queued on two boards. See README.md.
-//   node qa/desktop/profiles.mjs [--fail=timeout|interrupt]
+//   node qa/desktop/profiles.mjs --interactive [--fail=timeout|interrupt]
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { processesNaming, reporter, startLunar, tmuxSocket, until } from "../smoke/harness.mjs";
 import { badgeColor } from "../../cmd/lunar/web/profile-model.js";
 import { alive, checkout, commandOf, Desktop, inAgent, listeners, unsupported } from "./harness.mjs";
+import { desktopInvocation } from "./mode.mjs";
 
 const limit = 8 * 60 * 1000; // of everything before the cleanup
-const args = process.argv.slice(2);
-const fail = args[0]?.match(/^--fail=(timeout|interrupt)$/)?.[1];
-if (args.length > 1 || (args.length && !fail)) {
-  console.error("usage: node qa/desktop/profiles.mjs [--fail=timeout|interrupt]");
-  process.exit(2);
-}
+const { mode, option } = desktopInvocation(["--fail=timeout", "--fail=interrupt"]);
+const fail = option?.slice("--fail=".length);
 const obstacle = unsupported();
 if (obstacle) {
   console.error(`qa/desktop: not run: ${obstacle}`);
@@ -686,7 +683,7 @@ async function journey(desktop) {
   check("Quit ends the app", !alive(app.pid));
 }
 
-const desktop = new Desktop();
+const desktop = new Desktop({ mode });
 let stop;
 const stopped = new Promise((_, reject) => { stop = reject; });
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(new Error(`interrupted by ${signal}`)));

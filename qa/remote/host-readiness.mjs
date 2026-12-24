@@ -4,13 +4,20 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Desktop, unsupported } from "../desktop/harness.mjs";
+import { desktopInvocation } from "../desktop/mode.mjs";
 import { Lunar, repo, run, until } from "./harness.mjs";
 import { claudeVersions, exerciseInstalled, pins, stageInstalled } from "./installed-journey.mjs";
 
+const { mode, option } = desktopInvocation(["--mac", "--installed"], { browserOnly: true });
+const installed = option === "--installed";
+const mac = Boolean(option);
+const obstacle = mac && unsupported();
+if (obstacle) {
+  console.error(`qa/desktop: not run: ${obstacle}`);
+  process.exit(2);
+}
 const destination = process.env.LUNAR_QA_SSH_TARGET;
-const installed = process.argv[2] === "--installed";
-const mac = installed || process.argv[2] === "--mac";
-if (process.argv.length !== (mac ? 3 : 2) || (mac && unsupported()) || !/^(?:[\w.-]+@)?[\w.][\w.:-]*$/.test(destination ?? "")) {
+if (!/^(?:[\w.-]+@)?[\w.][\w.:-]*$/.test(destination ?? "")) {
   console.error("Set LUNAR_QA_SSH_TARGET to an explicitly authorized, trusted destination.");
   process.exit(2);
 }
@@ -242,7 +249,7 @@ exec ${systemd} ${guard} --unit="$unit" --working-directory="$home" \\
   const browserTarget = await checkTarget(browserLabel, client.ok.bind(client), work("browser"));
   if (mac) {
     step("packaged Mac build and launch");
-    desktop = new Desktop();
+    desktop = new Desktop({ mode });
     writeSSH(join(desktop.tools, "ssh"), "mac");
     await desktop.build();
     const app = await desktop.launch({ env: sshEnv() });

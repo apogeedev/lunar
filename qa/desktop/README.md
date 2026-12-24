@@ -1,42 +1,65 @@
 # Checks of the Mac app
 
-Drives the packaged app, in its own window and WebKit, against a temporary data
-root. The browser checks in [`qa/smoke`](../smoke/README.md) stay the reference for
-how the board behaves; these check what only the bundle can show. All of them, from
-the checkout:
+The desktop journeys drive the packaged Mac app in its own window and WebKit
+against temporary data roots. They can display windows and take focus, including
+when launched with `open -g`.
+
+`make qa-mac` currently reports that background Mac QA is unavailable. The Node
+runner exits 2 and Make returns a nonzero result before any fixture setup.
+Unavailability provides no native test evidence. For unattended verification,
+run the relevant headless checks and the launch gate tests:
+
+```sh
+node --test qa/desktop/mode.test.mjs
+```
+
+Dispatch, review, retry, a detected Mac, a TTY, and a release task alone never
+authorize foreground checks. Agents and reviewers should record native checks
+that require a separately agreed operator session as pending in the card.
+
+## Operator session
+
+When an operator explicitly chooses to run foreground release checks, use the
+following commands from the checkout:
 
 ```sh
 npm ci --prefix qa/smoke
-make qa-mac        # node qa/desktop/all.mjs --failures
+make qa-mac-interactive
+node qa/desktop/parity.mjs --interactive --hardened
 ```
 
-It runs `run.mjs`, `agent.mjs`, `parity.mjs`, `profiles.mjs`, `transfers.mjs` and
-`ssh.mjs`, then the six runs that must fail and clean up. The final summary shows
-each run's exit status, checks and elapsed time.
-It exits 0 only if every one did as it must. `node qa/desktop/all.mjs` leaves out
-the failing runs. **It brings its windows to the front** several times: leave the
-Mac alone until it ends. What it cannot check is in the
-[manual checklist](MANUAL.md); [TRACEABILITY.md](../TRACEABILITY.md#mac-app) maps the
-app's behaviour to both.
+The Make target runs `run.mjs`, `agent.mjs`, `parity.mjs`, `profiles.mjs`,
+`transfers.mjs` and `ssh.mjs`, then six injected failures. The summary reports
+each run's exit status, checks and elapsed time. To run just the six regular
+journeys, use `node qa/desktop/all.mjs --interactive`. Leave the Mac's keyboard
+and focus alone during the run. The [manual checklist](MANUAL.md) covers
+operator checks outside the automated journeys.
 
-One journey alone, from anywhere:
+Use the exact standalone `--interactive` flag once on any direct foreground
+invocation. It can go before or after the script's existing option, such as
+`--hardened` or `--fail=page`. The aggregate forwards it to each selected child.
+The flag applies only to that invocation, with no environment equivalent.
+Unknown options and conflicting modes exit 2.
 
-```sh
-node qa/desktop/run.mjs
-```
+For an independently authorized remote readiness check that includes the Mac
+fixture, use `node qa/remote/host-readiness.mjs --mac --interactive` or
+`node qa/remote/host-readiness.mjs --installed --interactive`, with the
+prerequisites in the [remote QA guide](../remote/README.md). Browser-only
+readiness uses neither flag.
 
-It is not part of `make smoke`. It builds its own app, which takes a few seconds
-once Go's build cache is warm, and runs for about 10 seconds more. An app window
-opens twice, behind the others. Leave it alone until it closes.
+A single journey can be run with `node qa/desktop/run.mjs --interactive`. The
+older documentation estimates a warm build at a few seconds and this journey
+at roughly 10 seconds more. The browser-only `make smoke` and `make smoke-full`
+have no packaged-app dependency.
 
 ## Requirements
 
 - What [tools/app.sh](../../docs/MACOS_APP.md#requirements) needs: a Mac with Apple
   silicon, Go, the Xcode command line tools and a Git checkout
-- `tmux` and Node 20+. The transfer and SSH journeys in `make qa-mac` also use
+- `tmux` and Node 20+. The transfer and SSH journeys in `make qa-mac-interactive` also use
   `playwright-core` (`npm ci --prefix qa/smoke`) and a local Chromium or Chrome
   (set `CHROME_PATH` if needed). The app and CLI use fixture tools.
-- The SSH journey in `make qa-mac` also needs a running Docker engine, the
+- The SSH journey in `make qa-mac-interactive` also needs a running Docker engine, the
   disposable [Debian lab image](../ssh/README.md) (built by the lab if missing),
   and a locally available `node:24-bookworm-slim` image for the lab architecture.
 - You are logged in at the Mac's screen. A shell in tmux will do.
@@ -69,10 +92,10 @@ from inside the app, so the driver replaces its answer.
 ## The agent journey
 
 ```sh
-node qa/desktop/agent.mjs
+node qa/desktop/agent.mjs --interactive
 ```
 
-It takes a little over a minute, 35 seconds of it with the window hidden. It needs
+Estimated at a little over a minute, with a 35-second hidden wait. It needs
 `/usr/bin/sandbox-exec` besides the requirements above. Unlike `run.mjs`, **it brings
 its window to the front** to close and restore it; do not type or switch apps while
 it runs. It covers, with the fixture agent in a real tmux pane:
@@ -105,17 +128,17 @@ What stands for what:
 To check that failures fail and clean up, both of these must exit 1:
 
 ```sh
-node qa/desktop/agent.mjs --fail=hidden     # never idle: the delivery wait times out
-node qa/desktop/agent.mjs --fail=interrupt  # SIGINT with the window hidden
+node qa/desktop/agent.mjs --interactive --fail=hidden     # never idle: the delivery wait times out
+node qa/desktop/agent.mjs --interactive --fail=interrupt  # SIGINT with the window hidden
 ```
 
 ## Parity with the browser
 
 ```sh
-node qa/desktop/parity.mjs
+node qa/desktop/parity.mjs --interactive
 ```
 
-About 75 seconds. It brings its window to the front and types into it: do not type
+Estimated at 75 seconds. It brings its window to the front and types into it: do not type
 or switch apps while it runs. With `--hardened` it signs its app ad hoc with the
 hardened runtime first, as [docs/MACOS_RELEASE.md](../../docs/MACOS_RELEASE.md#checking-the-hardened-runtime)
 asks after changes to native code. It goes through what `make smoke-full` checks in a
@@ -183,10 +206,10 @@ What stands for what, beyond the list under [the agent journey](#the-agent-journ
 ## Several profiles
 
 ```sh
-node qa/desktop/profiles.mjs
+node qa/desktop/profiles.mjs --interactive
 ```
 
-About a minute and a half. It brings its window to the front and posts keys to it: do not
+Estimated at a minute and a half. It brings its window to the front and posts keys to it: do not
 type or switch apps while it runs. It builds the fixture app with the doubles of
 `parity.mjs`, and starts from a board that a `-tags fixture` command line build
 made on the data root, with a project, a card and an ended run. It covers:
@@ -223,15 +246,15 @@ the setup before it passed and the failure was the one asked for; `all.mjs`
 rejects a run without it:
 
 ```sh
-node qa/desktop/profiles.mjs --fail=timeout     # a wait that never ends
-node qa/desktop/profiles.mjs --fail=interrupt   # SIGINT
+node qa/desktop/profiles.mjs --interactive --fail=timeout     # a wait that never ends
+node qa/desktop/profiles.mjs --interactive --fail=interrupt   # SIGINT
 ```
 
 ## Profile transfers and deletion
 
 ```sh
 npm ci --prefix qa/smoke
-node qa/desktop/transfers.mjs
+node qa/desktop/transfers.mjs --interactive
 ```
 
 The journey starts the production CLI with the checkout's
@@ -322,8 +345,8 @@ requires proof that each injection reached its intended failure and that it was
 the only failed check:
 
 ```sh
-node qa/desktop/run.mjs --fail=agent   # the scripted agent never takes the prompt
-node qa/desktop/run.mjs --fail=page    # a script in the page exceeds its deadline
+node qa/desktop/run.mjs --interactive --fail=agent   # the scripted agent never takes the prompt
+node qa/desktop/run.mjs --interactive --fail=page    # a script in the page exceeds its deadline
 ```
 
 Each run uses two directories of its own, `$TMPDIR/lunar desktop-*`
@@ -353,11 +376,11 @@ be killed is a failed check.
 
 ```sh
 npm ci --prefix qa/smoke --no-audit --no-fund
-node qa/desktop/ssh.mjs
-node qa/desktop/ssh.mjs --hardened
+node qa/desktop/ssh.mjs --interactive
+node qa/desktop/ssh.mjs --interactive --hardened
 ```
 
-The SSH journey also runs in `make qa-mac`. Leave the Mac's keyboard and window
+The SSH journey also runs in `make qa-mac-interactive`. Leave the Mac's keyboard and window
 focus alone while the journey is running.
 
 The fixture app uses LaunchServices, WKWebView, the native folder panel and

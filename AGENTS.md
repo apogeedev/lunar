@@ -20,3 +20,8 @@ Follow [docs/WORKFLOW.md](docs/WORKFLOW.md) for the task lifecycle and
 - Serialize mutating Git commands. Confirm an index lock is stale before
   removing it.
 - Use non-interactive command flags.
+- Agents and reviewers need a separately agreed operator session before using
+  `make qa-mac-interactive` or passing `--interactive` to a direct Mac fixture
+  script. Dispatch, review, retry, a detected Mac, a TTY, and a release task
+  alone grant no permission. `make qa-mac` currently exits nonzero because
+  background Mac QA is unavailable. See [Mac QA](qa/desktop/README.md).

@@ -1,5 +1,5 @@
 // Checks the packaged Mac app in its own window. See README.md.
-//   node qa/desktop/run.mjs [--fail=agent|page]
+//   node qa/desktop/run.mjs --interactive [--fail=agent|page]
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -7,14 +7,11 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { reporter, tmuxSocket, until } from "../smoke/harness.mjs";
 import { alive, checkout, commandOf, Desktop, inAgent, listeners, openFiles, unsupported } from "./harness.mjs";
+import { desktopInvocation } from "./mode.mjs";
 
 const limit = 8 * 60 * 1000; // of everything before the cleanup
-const args = process.argv.slice(2);
-const fail = args[0]?.match(/^--fail=(agent|page)$/)?.[1];
-if (args.length > 1 || (args.length && !fail)) {
-  console.error("usage: node qa/desktop/run.mjs [--fail=agent|page]");
-  process.exit(2);
-}
+const { mode, option } = desktopInvocation(["--fail=agent", "--fail=page"]);
+const fail = option?.slice("--fail=".length);
 const obstacle = unsupported();
 if (obstacle) {
   console.error(`qa/desktop: not run: ${obstacle}`);
@@ -240,7 +237,7 @@ async function journey(desktop) {
   if (fail) throw new Error(`--fail=${fail} did not make the run fail`);
 }
 
-const desktop = new Desktop();
+const desktop = new Desktop({ mode });
 let stop;
 const stopped = new Promise((_, reject) => { stop = reject; });
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(new Error(`interrupted by ${signal}`)));

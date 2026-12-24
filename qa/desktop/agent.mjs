@@ -1,22 +1,19 @@
 // An agent's journey through the packaged Mac app: found tools, a hidden
 // window, Quit and reopen. See README.md.
-//   node qa/desktop/agent.mjs [--fail=hidden|interrupt]
+//   node qa/desktop/agent.mjs --interactive [--fail=hidden|interrupt]
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { reporter, startLunar, tmuxSocket, until } from "../smoke/harness.mjs";
 import { alive, checkout, commandOf, Desktop, inAgent, unsupported } from "./harness.mjs";
+import { desktopInvocation } from "./mode.mjs";
 
 const limit = 8 * 60 * 1000; // of everything before the cleanup
 // Long enough for macOS to have slowed an app that let it.
 const hiddenFor = 35000;
-const args = process.argv.slice(2);
-const fail = args[0]?.match(/^--fail=(hidden|interrupt)$/)?.[1];
-if (args.length > 1 || (args.length && !fail)) {
-  console.error("usage: node qa/desktop/agent.mjs [--fail=hidden|interrupt]");
-  process.exit(2);
-}
+const { mode, option } = desktopInvocation(["--fail=hidden", "--fail=interrupt"]);
+const fail = option?.slice("--fail=".length);
 const obstacle = unsupported() || (existsSync("/usr/bin/sandbox-exec") ? "" : "needs /usr/bin/sandbox-exec");
 if (obstacle) {
   console.error(`qa/desktop: not run: ${obstacle}`);
@@ -313,7 +310,7 @@ async function hide(app) {
   check("Command-W hides the window", await until(async () => (await app.window()).visible === 0, 10000), JSON.stringify(await app.window()));
 }
 
-const desktop = new Desktop();
+const desktop = new Desktop({ mode });
 let stop;
 let injected = false;
 const stopped = new Promise((_, reject) => { stop = reject; });
