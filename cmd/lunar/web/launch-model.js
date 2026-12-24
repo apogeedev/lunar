@@ -77,8 +77,8 @@ export function memoryOn(records) {
     return isObject(value) ? value : null;
   }
 
-  // The local choice, the last remote destination, and agent preferences by
-  // machine ID. See internal/desktopstate for the Mac record schema.
+  // The last destination and shared agent preferences. Legacy machine choices
+  // are ignored. See internal/desktopstate for the Mac record schema.
   function prefs() {
     const saved = read("launch", "") ?? {};
     const remote = normalizeTarget(saved.remote);
@@ -87,7 +87,6 @@ export function memoryOn(records) {
       runtime: string(saved.runtime),
       models: isObject(saved.models) ? saved.models : {},
       ...(remote?.kind === "remote" ? { remote } : {}),
-      ...(isObject(saved.machines) ? { machines: saved.machines } : {}),
     };
   }
 
@@ -127,14 +126,8 @@ export function memoryOn(records) {
   };
 }
 
-export function launcherPrefs(prefs, { folderId, remote, runtime, models }, machineChoice) {
-  const next = { ...prefs, folderId, remote };
-  if (remote) next.machines = { ...prefs.machines, [remote.machine]: machineChoice };
-  else {
-    if (runtime) next.runtime = runtime;
-    next.models = { ...prefs.models, ...models };
-  }
-  return next;
+export function launcherPrefs(prefs, { folderId, remote, runtime, models }) {
+  return { folderId, remote, runtime: runtime || prefs.runtime, models: { ...prefs.models, ...models } };
 }
 
 // A draft's text and what was submitted from it are changed separately, so that
@@ -203,10 +196,14 @@ export function modelGroups(row) {
 }
 
 // Makes a valid selection from what was wanted and what the runtimes offer now.
-// Only an installed, supported and signed-in runtime can be chosen. `effort` is
-// empty for a model without an effort choice.
-export function select(rows, wanted, describe = launchRuntime) {
-  return selectAgent(rows.map(describe), rows, wanted);
+// Strict selection keeps an unavailable runtime selected and requires an
+// available model and effort. By default, selection falls back to ready choices.
+export function select(rows, wanted, describe = launchRuntime, strict = false) {
+  const runtimes = rows.map(describe);
+  if (strict && wanted.runtime && !runtimes.some((r) => r.id === wanted.runtime)) {
+    runtimes.push({ id: wanted.runtime, name: wanted.runtime, ready: false, status: "This runtime is unavailable locally." });
+  }
+  return selectAgent(runtimes, rows, wanted, strict);
 }
 
 const ACTION_TEXT = {

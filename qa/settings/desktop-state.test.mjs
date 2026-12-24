@@ -46,30 +46,29 @@ test("what was typed right before saving is found by the next page", async () =>
   assert.deepEqual(next.pending(), ["c1"]);
 });
 
-test("local and SSH destination edits save their own preferences across reopened pages", async () => {
-  const app = profile();
-  const local = { folderId: 2, runtime: "codex", models: { codex: { model: "local", effort: "low" } } };
-  const first = { runtime: "claude", models: { claude: { model: "first", effort: "high" } } };
-  const second = { runtime: "codex", models: { codex: { model: "second", effort: "medium" } } };
+test("local and SSH destinations share agent preferences across reopened pages", async () => {
   const remote1 = remoteSelection("m1", "t1");
   const remote2 = remoteSelection("m2", "t2");
-  const save = async (change, machineChoice, expected) => {
+  const initial = { folderId: 2, runtime: "codex", models: { codex: { model: "initial", effort: "low" } } };
+  const app = profile([{ kind: "launch", id: "", value: {
+    ...initial, machines: { m1: { runtime: "claude", models: { claude: { model: "old" } } } },
+  } }]);
+  assert.deepEqual(app.memory().prefs(), initial);
+  const save = async (change, expected) => {
     const memory = app.memory();
     const prefs = memory.prefs();
-    memory.savePrefs(launcherPrefs(prefs, { ...prefs, ...change }, machineChoice));
+    memory.savePrefs(launcherPrefs(prefs, { ...prefs, ...change }));
     await memory.allSaved();
     assert.deepEqual(JSON.parse(JSON.stringify(app.sent.at(-1))), { kind: "launch", id: "", value: expected });
   };
-  await save({ folderId: 1, remote: null }, undefined, { folderId: 1, runtime: "", models: {}, remote: null });
-  await save({ ...local, remote: null }, undefined, { ...local, remote: null });
-  await save({ remote: remote1 }, first, { ...local, remote: remote1, machines: { m1: first } });
-  const machines = { m1: first, m2: second };
-  await save({ remote: remote2 }, second, { ...local, remote: remote2, machines });
+  await save({ remote: remote1 }, { ...initial, remote: remote1 });
+  const claude = { claude: { model: "shared", effort: "high" } };
+  const shared = { ...initial, runtime: "claude", models: { ...initial.models, ...claude } };
+  await save({ runtime: "claude", models: claude }, { ...shared, remote: remote1 });
+  await save({ remote: remote2 }, { ...shared, remote: remote2 });
   assert.deepEqual(launchDestination(app.memory().prefs()), { targetId: "t2" });
-  await save({ remote: null }, undefined, { ...local, remote: null, machines });
-  assert.deepEqual(app.memory().prefs(), { ...local, machines });
-  assert.deepEqual(launchDestination(app.memory().prefs()), { folderId: 2 });
-  await save({ remote: remote1 }, app.memory().prefs().machines.m1, { ...local, remote: remote1, machines });
+  await save({ remote: null }, { ...shared, remote: null });
+  assert.deepEqual(app.memory().prefs(), shared);
 });
 
 test("a cleared text does not come back, also if its last save is still under way", async () => {

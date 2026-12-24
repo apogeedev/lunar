@@ -70,6 +70,22 @@ test("only a ready runtime can be chosen", () => {
   assert.deepEqual([none.runtime, none.model], ["", ""]);
 });
 
+test("strict local selection keeps an unavailable runtime, model or effort", () => {
+  const strict = (runtime, model, effort) => select(rows, { runtime, models: { [runtime]: { model, effort } } }, undefined, true);
+  const unready = strict("opencode", "e", "");
+  assert.deepEqual([unready.runtime, unready.model], ["opencode", ""]);
+  assert.equal(unready.runtimes.find((r) => r.id === "opencode").status, "Signed out");
+  const absent = strict("missing", "e", "");
+  assert.deepEqual([absent.runtime, absent.model], ["missing", ""]);
+  assert.equal(absent.runtimes.find((r) => r.id === "missing").ready, false);
+  const missingModel = strict("claude", "retired", "high");
+  assert.deepEqual([missingModel.runtime, missingModel.model], ["claude", ""]);
+  const badEffort = strict("claude", "a", "max");
+  assert.deepEqual([badEffort.model, badEffort.effort, badEffort.incompatibleEffort], ["a", "", true]);
+  const fixed = strict("claude", "a", "high");
+  assert.deepEqual([fixed.model, fixed.effort, fixed.incompatibleEffort], ["a", "high", false]);
+});
+
 test("every model is offered, past the nine Settings shows first", () => {
   const many = Array.from({ length: 12 }, (_, i) => ({ key: `m${i}`, name: `M${i}` }));
   const split = { models: { groups: [{ id: "p", provider: "P", models: many.slice(0, 9) }, { id: "p", provider: "P", models: many.slice(9) }] } };
@@ -274,16 +290,15 @@ test("remote choices require current machine tools and a confirmed model catalog
   assert.equal(selectRemote(target, machine, { runtime: "claude" }).runtime, "claude");
 });
 
-test("remote launcher preferences preserve the local choice and are scoped by instance", () => {
+test("legacy machine choices are ignored and shared launcher preferences are scoped by instance", () => {
   const storage = fakeStorage();
   const memory = createMemory(() => storage, "one");
   const remote = remoteSelection("m1", "t1");
-  const prefs = { folderId: 42, runtime: "claude", models: { claude: { model: "local" } },
-    remote, machines: { m1: { runtime: "codex", models: { codex: { model: "remote", effort: "high" } } } } };
-  memory.savePrefs(prefs);
+  const prefs = { folderId: 42, runtime: "claude", models: { claude: { model: "shared" } }, remote };
+  memory.savePrefs({ ...prefs, machines: { m1: { runtime: "codex", models: { codex: { model: "old", effort: "high" } } } } });
   assert.deepEqual(memory.prefs(), prefs);
   assert.deepEqual(launchDestination(memory.prefs()), { targetId: "t1" });
   memory.savePrefs({ ...prefs, remote: null });
   assert.deepEqual(launchDestination(memory.prefs()), { folderId: 42 });
-  assert.equal(createMemory(() => storage, "two").prefs().machines, undefined);
+  assert.deepEqual(createMemory(() => storage, "two").prefs(), { folderId: null, runtime: "", models: {} });
 });

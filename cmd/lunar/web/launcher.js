@@ -257,7 +257,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   let settings = null;
   let rows = null;
   let wanted = { runtime: "", models: {} }; // the selections asked for, valid or not
-  let remoteChoice = {};
+  let strictLocal = false; // returning from SSH keeps the selection until a runtime is picked
   let checkingRemote = false;
   let remoteChecked = false; // a directory check initiated from this dialog
   let remoteProblem = null;
@@ -317,8 +317,8 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     : launchBlock(wanted.remote, currentMachine(), null)
       ?? (remoteChecked ? null : { message: "Check this machine and directory before starting." }));
   const ready = () => Boolean(!saving && !picking && !pageSignal.aborted && memory && MODES[settings?.permissionMode]
-    && (wanted.remote ? !remoteBlock() && !chosen?.incompatibleEffort : currentFolder()?.available)
-    && chosen?.model && !isBlank(prompt.value));
+    && (wanted.remote ? !remoteBlock() : currentFolder()?.available)
+    && chosen?.model && !chosen.incompatibleEffort && !isBlank(prompt.value));
 
   function paintFolders() {
     const machine = currentMachine();
@@ -356,21 +356,25 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     let text = "";
     if (wanted.remote) {
       const block = remoteBlock();
-      chosen = selectRemote(wanted.remote, currentMachine(), remoteChoice, block);
+      chosen = selectRemote(wanted.remote, currentMachine(), wanted, block);
       const current = chosen.runtimes.find((r) => r.id === chosen.runtime);
       text = block?.message ?? (current && !current.ready ? [current.status, current.guidance].filter(Boolean).join(" ")
         : !chosen.runtime ? "No runtime is ready on this machine. Review Settings → Targets."
-        : !chosen.model ? "Choose an available model for this machine."
-        : chosen.incompatibleEffort ? "Choose an available effort or another model." : "");
-      if (chosen.model && !chosen.incompatibleEffort) keepRemoteChoice();
+        : !chosen.model ? "Choose an available model for this machine." : "");
+      if (chosen.model && !chosen.incompatibleEffort) {
+        wanted = { ...wanted, runtime: chosen.runtime, models: keepShown(wanted.models, chosen) };
+      }
     } else if (rows) {
-      chosen = select(rows, wanted);
-      if (!chosen.runtime) text = "No runtime is ready. Open Settings to install, update or log in to one.";
-      else if (!chosen.model) text = "Couldn’t list this runtime’s models.";
+      chosen = select(rows, wanted, undefined, strictLocal);
+      const current = chosen.runtimes.find((r) => r.id === chosen.runtime);
+      if (current && !current.ready) text = [current.status, current.guidance].filter(Boolean).join(" ");
+      else if (!chosen.runtime) text = "No runtime is ready. Open Settings to install, update or log in to one.";
+      else if (!chosen.model) text = chosen.groups.length ? "Choose an available model." : "Couldn’t list this runtime’s models.";
     } else {
       chosen = null;
       text = "Checking runtimes…";
     }
+    if (!text && chosen?.incompatibleEffort) text = "Choose an available effort or another model.";
     if (!wanted.remote && currentFolder() && !currentFolder().available) text = "This folder is missing or can’t be read. Choose another one.";
     paintFolders();
     paintMode(mode, settings?.permissionMode);
@@ -409,7 +413,6 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
         wanted = selectionEdited
           ? { ...prefs, ...wanted, models: { ...prefs.models, ...wanted.models }, folderId: wanted.folderId ?? prefs.folderId ?? next.folders.find((f) => f.available)?.id ?? null }
           : { ...prefs, folderId: prefs.folderId ?? next.folders.find((f) => f.available)?.id ?? null };
-        remoteChoice = wanted.machines?.[wanted.remote?.machine] ?? {};
         display(held.draft(card.id));
         error.textContent = "";
         memory = held;
@@ -471,7 +474,6 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     memory = memoryOf(instance);
     const prefs = memory.prefs();
     wanted = { ...prefs, folderId: prefs.folderId ?? null };
-    remoteChoice = prefs.machines?.[wanted.remote?.machine] ?? {};
     display(draft);
     error.textContent = "";
   }
@@ -502,7 +504,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
 
   function remember() {
     if (!memory) return;
-    memory.savePrefs(launcherPrefs(memory.prefs(), wanted, remoteChoice));
+    memory.savePrefs(launcherPrefs(memory.prefs(), wanted));
   }
 
   // Records a choice the person made.
@@ -511,10 +513,6 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     wanted = { ...wanted, ...change };
     paint();
     remember();
-  }
-
-  function keepRemoteChoice(change) {
-    remoteChoice = { runtime: chosen.runtime, models: keepShown(remoteChoice.models ?? {}, chosen, change) };
   }
 
   async function checkRemote(retryConnection = false) {
@@ -562,8 +560,11 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
 
   function chooseDestination(remote, folderId = wanted.folderId) {
     probe?.abort();
-    if (wanted.remote) remember();
-    remoteChoice = memory?.prefs().machines?.[remote?.machine] ?? {};
+    if (chosen?.model) {
+      const shown = chosen.incompatibleEffort ? {} : { effort: chosen.effort };
+      wanted = { ...wanted, runtime: chosen.runtime, models: keepShown(wanted.models, chosen, shown) };
+    }
+    if (wanted.remote && !remote) strictLocal = true;
     checkingRemote = Boolean(remote);
     remoteChecked = false;
     remoteProblem = null;
@@ -585,22 +586,17 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   }
 
   function chooseRuntime(value) {
-    if (!wanted.remote) return choose({ runtime: value });
-    remoteChoice = { ...remoteChoice, runtime: value };
-    paint();
-    remember();
+    strictLocal = false;
+    choose({ runtime: value });
   }
 
   // Also without a change, to record what is on screen.
   function chooseModel(change) {
-    if (!wanted.remote) return choose({ runtime: chosen.runtime, models: keepShown(wanted.models, chosen, change) });
-    if (change?.model) {
+    if ((wanted.remote || strictLocal) && change?.model) {
       const next = chosen.groups.flatMap((group) => group.models).find((m) => m.key === change.model);
       if (!next?.efforts.includes(chosen.effort)) change = { ...change, effort: "" };
     }
-    keepRemoteChoice(change);
-    paint();
-    remember();
+    choose({ runtime: chosen.runtime, models: keepShown(wanted.models, chosen, change) });
   }
 
   prompt.addEventListener("keydown", (event) => {

@@ -57,14 +57,18 @@ try {
   let staleFolder = false;
   let holdFolder = false;
   let releaseFolder;
-  let model = "ssh-model";
+  let model = "claude-01";
+  let secondMachineTarget = false;
+  let secondMachineClaudeReady = true;
+  let secondMachineEfforts = ["low", "high"];
   const signedIn = new Set();
   const identity = { machine: "m1", destination: "lab", canonical };
-  const readiness = () => ({ ...identity, current: true, found: {
+  const otherIdentity = { ...identity, machine: "m2", destination: "other" };
+  const readiness = (machine = identity, efforts = ["low", "high"], authorized = signedIn) => ({ ...machine, current: true, found: {
     tools: [!remoteTmux && refreshes < 2 ? { id: "tmux", state: "missing" } : { id: "tmux", state: "ready", version: "3.4" }],
     runtimes: ["claude", "codex", "opencode"].map((id) => ({
-      id, state: signedIn.has(id) ? "ready" : "signed_out", version: id === "claude" ? claudeVersion : "2.9.0",
-      models: { state: "ready", items: [{ id: model, name: "Remote model", efforts: ["low", "high"], defaultEffort: "high" }] },
+      id, state: authorized.has(id) ? "ready" : "signed_out", version: id === "claude" ? claudeVersion : "2.9.0",
+      models: { state: "ready", items: [{ id: model, name: "Remote model", efforts, defaultEffort: efforts.at(-1) }] },
     })),
   } });
   const provider = {
@@ -123,7 +127,14 @@ try {
       case "/api/ssh/aliases": return send({ aliases: ["lab", "lab-two"] });
       case "/api/ssh/machines":
         return send({ machines: ready ? [savedMachine(),
-          { id: "m2", destination: "other", state: "reachable", connected: true }] : [] });
+          { id: "m2", destination: "other", state: "reachable", connected: true,
+            ...(secondMachineTarget ? { canonical, launch: { allowed: true },
+              targets: [{ id: "t4", machine: "m2", path: "/home/dev/code/other" }] } : {}) }] : [] });
+      case "/api/ssh/machines/m2/runtimes":
+      case "/api/ssh/machines/m2/runtimes/check":
+        return send(readiness(otherIdentity, secondMachineEfforts, new Set(secondMachineClaudeReady ? ["claude", "codex"] : ["codex"])));
+      case "/api/ssh/machines/m2/folders/t4/check":
+        return send(undefined, 204);
       case "/api/ssh/machines/m1/refresh":
         offline = ++refreshes === 1;
         return send(savedMachine());
@@ -637,7 +648,10 @@ try {
     const response = await route.fetch();
     const data = await response.json();
     await route.fulfill({ json: { ...data, permissionMode: "yolo",
-      folders: [{ id: 42, name: "Local fixture", path: "/fixture/local", available: true }] } });
+      folders: [
+        { id: 42, name: "Local fixture", path: "/fixture/local", available: true },
+        { id: 43, name: "Other local fixture", path: "/fixture/other", available: true },
+      ] } });
   });
 
   remoteTmux = true;
@@ -653,6 +667,73 @@ try {
   assert.match(await runtimeOptions.filter({ hasText: "Codex" }).innerText(), /isn’t signed in.*Settings → Targets to sign in/s);
   await launcher.locator("#launch-runtime-menu").press("Escape");
 
+  const selection = () => Promise.all(["runtime", "model", "effort"].map((field) =>
+    launcher.locator("#launch-" + field).getAttribute("data-value")));
+  const shown = ["claude", "claude-01", "high"];
+  assert.deepEqual(await selection(), shown);
+  await chooseOption(launcher, "#launch-folder", "42");
+  await launcher.locator(".launch-hint").filter({ hasText: "Not installed" }).waitFor();
+  assert.deepEqual(await selection(), ["claude", "", ""]);
+  assert.equal(await start.isDisabled(), true);
+  await chooseOption(launcher, "#launch-folder", "remote:t1");
+  assert.ok(await until(() => start.isEnabled()));
+  assert.deepEqual(await selection(), shown);
+
+  // Offer the same selection on both local folders and both SSH machines.
+  secondMachineTarget = true;
+  await page.route("**/api/runtimes", (route) => route.fulfill({ json: { runtimes: [{
+    id: "claude", name: "Claude Code", install: { state: "installed" }, version: { state: "supported" },
+    auth: { state: "signed_in" }, models: { state: "listed", items: [{
+      value: "claude-01", displayName: "Claude", supportedEffortLevels: ["high"],
+    }] },
+  }] } }));
+  await page.goto(app.url);
+  await openLauncher();
+  await launcher.getByRole("button", { name: "Check again" }).click();
+  assert.ok(await until(() => start.isEnabled()));
+  for (const folder of ["42", "43", "remote:t1", "remote:t4", "remote:t1"]) {
+    await chooseOption(launcher, "#launch-folder", folder);
+    assert.ok(await until(() => start.isEnabled()));
+    assert.deepEqual(await selection(), shown);
+  }
+  secondMachineClaudeReady = false;
+  await chooseOption(launcher, "#launch-folder", "remote:t4");
+  await launcher.locator(".launch-hint").filter({ hasText: "isn’t signed in" }).waitFor();
+  assert.deepEqual(await selection(), ["claude", "", ""]);
+  assert.equal(await start.isDisabled(), true);
+  await launcher.locator("#launch-runtime").click();
+  assert.equal(await runtimeOptions.filter({ hasText: "Codex" }).getAttribute("aria-disabled"), null);
+  await launcher.locator("#launch-runtime-menu").press("Escape");
+  await chooseOption(launcher, "#launch-folder", "remote:t1");
+  assert.ok(await until(() => start.isEnabled()));
+  assert.deepEqual(await selection(), shown);
+
+  secondMachineClaudeReady = true;
+  secondMachineEfforts = ["low"];
+  await chooseOption(launcher, "#launch-folder", "remote:t4");
+  await launcher.locator(".launch-hint").filter({ hasText: "Choose an available effort or another model." }).waitFor();
+  assert.deepEqual(await selection(), ["claude", "claude-01", ""]);
+  assert.equal(await start.isDisabled(), true);
+  await chooseOption(launcher, "#launch-folder", "remote:t1");
+  assert.ok(await until(() => start.isEnabled()));
+  assert.deepEqual(await selection(), shown);
+
+  await chooseOption(launcher, "#launch-folder", "remote:t4");
+  await launcher.locator(".launch-hint").filter({ hasText: "Choose an available effort or another model." }).waitFor();
+  await chooseOption(launcher, "#launch-effort", "low");
+  assert.ok(await until(() => start.isEnabled()));
+  assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "remote:t4");
+  await chooseOption(launcher, "#launch-folder", "42");
+  await launcher.locator(".launch-hint").filter({ hasText: "Choose an available effort or another model." }).waitFor();
+  assert.deepEqual(await selection(), ["claude", "claude-01", ""]);
+  assert.equal(await start.isDisabled(), true);
+  await chooseOption(launcher, "#launch-effort", "high");
+  assert.ok(await until(() => start.isEnabled()));
+  assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "42");
+  await chooseOption(launcher, "#launch-folder", "remote:t1");
+  assert.ok(await until(() => start.isEnabled()));
+  assert.deepEqual(await selection(), shown);
+
   // A late check for the second folder must not block the first.
   holdFolder = true;
   await chooseOption(launcher, "#launch-folder", "remote:t2");
@@ -662,6 +743,7 @@ try {
   assert.ok(await until(() => start.isEnabled()));
   await releaseFolder();
   assert.equal(await start.isEnabled(), true);
+  assert.deepEqual(await selection(), shown);
 
   // A newly missing directory blocks before the launch POST and keeps the draft.
   absent = true;
@@ -695,13 +777,19 @@ try {
   await launcher.locator(".launch-hint").filter({ hasText: "The machine didn’t accept the sign-in." }).waitFor();
   assert.equal(await start.isDisabled(), true);
   await chooseOption(launcher, "#launch-folder", "42");
+  await launcher.locator(".launch-hint").filter({ hasText: "Choose an available model." }).waitFor();
+  assert.deepEqual(await selection(), ["claude", "", ""]);
+  assert.equal(await start.isDisabled(), true);
+  await chooseOption(launcher, "#launch-model", "claude-01");
   assert.ok(await until(() => start.isEnabled()));
   const beforeLocal = sshWrites.length;
   await start.click();
   await launcher.getByText("The permission mode has changed.", { exact: false }).waitFor();
   assert.equal(launches.length, 2);
-  assert.equal(launches.at(-1).folderId, 42);
-  assert.equal("targetId" in launches.at(-1), false);
+  const { key: localKey, ...localLaunch } = launches.at(-1);
+  assert.ok(localKey);
+  assert.deepEqual(localLaunch, { folderId: 42, runtime: "claude", model: "claude-01", effort: "",
+    prompt: "Keep this launch draft", mode: "yolo" });
   assert.equal(sshWrites.length, beforeLocal, "launching locally with an offline target makes no SSH request");
 
   // A retired profile's directory check cannot enable a launch.
