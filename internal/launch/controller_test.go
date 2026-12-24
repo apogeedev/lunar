@@ -26,6 +26,7 @@ type fixture struct {
 	t       *testing.T
 	root    string
 	sockets string
+	tmux    string
 	folder  board.Folder
 	card    board.Card
 	adapter *fakeAdapter
@@ -87,7 +88,7 @@ func (f *fixture) restart() {
 	if f.store, err = board.Open(ctx, f.root); err != nil {
 		f.t.Fatal(err)
 	}
-	if f.m, err = runs.Open(ctx, f.root, runs.Options{SocketDir: f.sockets}); err != nil {
+	if f.m, err = runs.Open(ctx, f.root, runs.Options{SocketDir: f.sockets, Tmux: f.tmux}); err != nil {
 		f.t.Fatal(err)
 	}
 	f.c = New(f.m, f.store, Options{Remote: noRemote{t: f.t}, Workspace: f.root, Adapters: map[string]Adapter{"fake": f.adapter}, AckTimeout: f.ack})
@@ -208,6 +209,52 @@ func (f *fixture) idle(id string) {
 }
 
 func delivered(v View) bool { return v.Kickoff.State == runs.Delivered }
+
+func TestIdleTicksOnlyPeek(t *testing.T) {
+	dir := t.TempDir()
+	f := newFixture(t, "")
+	run := f.launch()
+	f.until(run.ID, "delivered", delivered)
+	f.idle(run.ID)
+	f.until(run.ID, "idle", func(v View) bool { return v.Activity == runs.ActivityIdle })
+
+	bin, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(dir, "commands")
+	f.tmux = filepath.Join(dir, "tmux")
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }
+	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + quote(log) +
+		"\ntee -a " + quote(log) + " | " + quote(bin) + " \"$@\"\n"
+	if err := os.WriteFile(f.tmux, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.restart()
+	// Scope the log to Tick, excluding any tmux calls made on open.
+	if err := os.WriteFile(log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := f.c.Tick(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		f.c.Wait()
+	}
+	logged, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commands := string(logged)
+	if strings.Count(commands, "capture-pane\n") != 3 {
+		t.Fatalf("want one capture per tick, got:\n%s", commands)
+	}
+	for _, guarded := range []string{"if-shell", "copy-mode", "set-option"} {
+		if strings.Contains(commands, guarded) {
+			t.Errorf("idle ticks ran %s:\n%s", guarded, commands)
+		}
+	}
+}
 
 func (f *fixture) unchanged() {
 	f.t.Helper()
@@ -1418,6 +1465,9 @@ func kickoffMeetsAChangedScreen(t *testing.T, screen, shows string) {
 	if err := f.c.Step(ctx, run.ID); err != nil {
 		t.Fatal(err)
 	}
+	if len(f.adapter.submitted) != 0 {
+		t.Fatal("submission attempted after the composer changed to a dialog")
+	}
 	f.settle()
 	if got := f.inputs(); len(got) != 0 {
 		t.Fatalf("the selector received %q", got)
@@ -1429,6 +1479,24 @@ func kickoffMeetsAChangedScreen(t *testing.T, screen, shows string) {
 	f.until(run.ID, "delivered", delivered)
 	if got := f.pastes(); len(got) != 1 {
 		t.Fatalf("pastes %q", got)
+	}
+}
+
+func TestKickoffReachesAChangedComposer(t *testing.T) {
+	f := newFixture(t, "")
+	f.write("screen", "raw:COMPOSER\r\nTransient text")
+	run := f.launch()
+	f.shows(run.ID, "COMPOSER\nTransient text")
+	f.replaceDuringObserve(run.ID, "composer", "COMPOSER\n\n")
+	if err := f.c.Step(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if v := f.view(run.ID); v.Kickoff.State != runs.Sending {
+		t.Fatalf("kickoff after composer changed: %+v", v.Kickoff)
+	}
+	v := f.until(run.ID, "delivered", delivered)
+	if got := f.pastes(); !slices.Equal(got, []string{v.Kickoff.Wire}) {
+		t.Fatalf("pastes = %q", got)
 	}
 }
 

@@ -4,11 +4,136 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestPeek(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	term := f.startTerminal("printf 'static screen\\n'; read line")
+	f.eventually("static screen", func() bool {
+		peek, err := term.Peek(ctx)
+		return err == nil && strings.HasPrefix(peek, "static screen")
+	})
+	frame, err := term.Frame(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peek, err := term.Peek(ctx); err != nil || peek != frame {
+		t.Fatalf("Peek = %q, %v, want %q", peek, err, frame)
+	}
+
+	refused := func(term *Terminal, reason string) {
+		t.Helper()
+		if got, err := term.Peek(ctx); got != "" || !errors.Is(err, ErrNotSent) {
+			t.Fatalf("Peek on %s = %q, %v", reason, got, err)
+		}
+	}
+	other := *term
+	other.runID = "another-run"
+	refused(&other, "another run's pane")
+	f.tmux("copy-mode", "-t", term.pane.PaneID)
+	refused(term, "pane in copy mode")
+	f.tmux("send-keys", "-t", term.pane.PaneID, "-X", "cancel")
+	f.tmux("set-option", "-p", "-t", term.pane.PaneID, "remain-on-exit", "on")
+	f.tmux("send-keys", "-t", term.pane.PaneID, "Enter")
+	f.eventually("dead pane", func() bool {
+		return f.tmux("display-message", "-p", "-t", term.pane.PaneID, "#{pane_dead}") == "1"
+	})
+	refused(term, "dead pane")
+	f.start("other")
+	f.tmux("kill-pane", "-t", term.pane.PaneID)
+	refused(term, "missing pane")
+}
+
+func TestPeekDoesNotRebindWrites(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	term := f.startTerminal(`stty -echo; printf 'before\n'; read line;
+		printf 'after\n'; IFS= read -r line; printf 'received <%s>\n' "$line"; read hold`)
+	f.eventually("initial screen", func() bool {
+		frame, err := term.Frame(ctx)
+		return err == nil && strings.HasPrefix(frame, "before")
+	})
+	f.tmux("send-keys", "-t", term.pane.PaneID, "Enter")
+	f.eventually("changed screen", func() bool {
+		frame, err := term.Peek(ctx)
+		return err == nil && strings.Contains(frame, "after")
+	})
+	if err := term.Keys(ctx, "x"); !errors.Is(err, ErrNotSent) {
+		t.Fatalf("Keys after Peek = %v", err)
+	}
+	f.tmux("send-keys", "-t", term.pane.PaneID, "Enter")
+	f.eventually("empty input", func() bool {
+		frame, err := term.Peek(ctx)
+		return err == nil && strings.Contains(frame, "received <>")
+	})
+}
+
+func TestPeekTmuxRSS(t *testing.T) {
+	if os.Getenv("LUNAR_TMUX_LEAK") != "1" {
+		t.Skip("set LUNAR_TMUX_LEAK=1 to measure tmux RSS")
+	}
+	f := newFixture(t)
+	ctx := context.Background()
+	term := f.startTerminal("printf 'static screen\\n'; read line")
+	if size := f.tmux("display-message", "-p", "-t", term.pane.PaneID, "#{pane_width}x#{pane_height}"); size != "200x50" {
+		t.Fatalf("pane size = %q, want 200x50", size)
+	}
+	f.eventually("static screen", func() bool {
+		frame, err := term.Peek(ctx)
+		return err == nil && strings.HasPrefix(frame, "static screen")
+	})
+	rss := func() int {
+		t.Helper()
+		out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(term.pane.ServerPID)).Output()
+		if err != nil {
+			t.Fatalf("read tmux server RSS: %v", err)
+		}
+		kib, err := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err != nil || kib <= 0 {
+			t.Fatalf("tmux server RSS = %q, %v", out, err)
+		}
+		return kib
+	}
+	peek := func(n int) {
+		t.Helper()
+		for i := range n {
+			if _, err := term.Peek(ctx); err != nil {
+				t.Fatalf("Peek %d of %d: %v", i+1, n, err)
+			}
+		}
+	}
+	peek(500)
+	before := rss()
+	peek(5000)
+	after := rss()
+	t.Logf("tmux server RSS before: %d KiB, after: %d KiB", before, after)
+	if after-before >= 1024 {
+		t.Fatalf("tmux server RSS grew by %d KiB, want less than 1024 KiB", after-before)
+	}
+}
+
+func (f *fixture) startTerminal(script string) *Terminal {
+	f.t.Helper()
+	ctx := context.Background()
+	run, err := f.m.Start(ctx, f.spec("c"), "", func(Run) (Command, error) {
+		return Command{Argv: []string{"/bin/sh", "-c", script}}, nil
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	term, err := f.m.Terminal(ctx, run.ID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return term
+}
 
 func TestSolidBlanksFaintText(t *testing.T) {
 	for styled, want := range map[string]string{

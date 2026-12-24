@@ -133,6 +133,28 @@ func token() (string, error) {
 	return "lunar_" + hex.EncodeToString(raw), nil
 }
 
+// Peek returns the visible screen without binding later writes to it.
+// Polling avoids if-shell because tmux before 3.8 leaks its command list on
+// each use, fixed upstream in tmux commit 1459c90a.
+func (t *Terminal) Peek(ctx context.Context) (string, error) {
+	verdict := all([]string{t.owned(), equals("pane_in_mode", "0")})
+	// display-message applies strftime to formats. Take the percent prefix
+	// from pane_id during format expansion, and compare against our own digits.
+	verdict = strings.ReplaceAll(verdict, "%", "#{s|[0-9]+$||:pane_id}")
+	out, err := t.run(ctx, "",
+		"display-message", "-p", "-t", t.pane.PaneID, verdict, ";",
+		"capture-pane", "-p", "-J", "-t", t.pane.PaneID, ";",
+		"display-message", "-p", done)
+	if err != nil {
+		return "", err
+	}
+	frame, ok := strings.CutPrefix(out, "1\n")
+	if !ok {
+		return "", ErrNotSent
+	}
+	return frame, nil
+}
+
 // Frame returns the visible screen, without scrollback, with wrapped lines
 // joined. Later writes require it to be unchanged.
 func (t *Terminal) Frame(ctx context.Context) (string, error) {

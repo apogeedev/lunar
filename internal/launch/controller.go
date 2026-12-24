@@ -784,7 +784,7 @@ func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error
 	var frame string
 	term, err := c.runs.Terminal(ctx, runID)
 	if err == nil {
-		frame, err = term.Frame(ctx)
+		frame, err = term.Peek(ctx)
 	}
 	readable := err == nil
 	if err != nil && !errors.Is(err, runs.ErrNotSent) {
@@ -827,7 +827,7 @@ func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error
 	if !send || seen.Phase != Composer || run.State != runs.Ready {
 		return nil
 	}
-	return c.deliver(ctx, adapter, run, term)
+	return c.deliver(ctx, adapter, run, term, frame)
 }
 
 // observe records what the adapter reports. The cursor moves only after the
@@ -960,7 +960,7 @@ func (c *Controller) expire(ctx context.Context, runID string) error {
 // deliver sends the input that is due on a ready composer, if any. The kickoff
 // comes first, and holds the queue until it is delivered or dismissed. A run
 // without one is sent only what the user queues.
-func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run, term Terminal) error {
+func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run, term Terminal, peek string) error {
 	first, err := c.runs.Input(ctx, run.ID, runs.Kickoff)
 	if err != nil {
 		return err
@@ -995,6 +995,23 @@ func (c *Controller) deliver(ctx context.Context, adapter Adapter, run runs.Run,
 				return err
 			}
 			next.Wire = wire
+		}
+	}
+	frame, err := term.Frame(ctx)
+	if errors.Is(err, runs.ErrNotSent) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if frame != peek {
+		state, err := c.runs.Interaction(ctx, run.ID)
+		if err != nil {
+			return err
+		}
+		seen, err := adapter.Observe(ctx, run, frame, state.Cursor)
+		if err != nil || seen.Phase != Composer {
+			return err
 		}
 	}
 	if ok, err := c.runs.ClaimInput(ctx, run.ID, next.ID); err != nil || !ok {
