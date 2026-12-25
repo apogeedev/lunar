@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/apogeedev/lunar/internal/board"
@@ -187,5 +190,49 @@ func TestOpenFileRefusesRemoteRuns(t *testing.T) {
 		}
 		check("absolute path under a registered folder", file)
 		check("relative path", "a.md")
+	}
+}
+
+func TestPublishDownloadConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	name := "recording.wav"
+	original := filepath.Join(dir, name)
+	if err := os.WriteFile(original, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range 2 {
+		temp := filepath.Join(dir, fmt.Sprintf(".tmp-%d", i))
+		if err := os.WriteFile(temp, []byte(fmt.Sprint(i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wg.Go(func() {
+			if _, err := publishDownload(t.Context(), temp, dir, name); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	got, err := os.ReadFile(original)
+	if err != nil || string(got) != "original" {
+		t.Fatalf("original: %q %v", got, err)
+	}
+	a, errA := os.ReadFile(filepath.Join(dir, "recording 2.wav"))
+	b, errB := os.ReadFile(filepath.Join(dir, "recording 3.wav"))
+	if errA != nil || errB != nil || string(a)+string(b) != "01" && string(a)+string(b) != "10" {
+		t.Fatalf("concurrent publications: %q %q %v %v", a, b, errA, errB)
+	}
+}
+
+func TestDownloadDiskErrors(t *testing.T) {
+	for err, want := range map[error]string{
+		syscall.ENOSPC: "downloads_full", syscall.EDQUOT: "downloads_full",
+		syscall.EACCES: "downloads_denied", syscall.EROFS: "downloads_denied",
+		syscall.ENOENT: "downloads_unavailable",
+	} {
+		got := downloadDiskError(&os.PathError{Op: "write", Path: "fixture", Err: err})
+		if got != want {
+			t.Errorf("%v: %q, want %q", err, got, want)
+		}
 	}
 }

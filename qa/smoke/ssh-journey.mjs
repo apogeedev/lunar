@@ -137,6 +137,13 @@ try {
       if (action === "runs" && !arg) return send({ runs: state ? [snapshot(state)] : [] });
       if (action === "runs" && arg === state?.run.id && !extra) return send({ run: snapshot(state), ancestry: [] });
     }
+    if (path === "/api/files/inspect") {
+      const body = request.postDataJSON();
+      assert.deepEqual(body, { run: `remote-${cards[0].id}`, target: "./README.md#L2" });
+      assert.equal(request.headers()["x-lunar-session"], token);
+      return offline ? send({ error: "remote_unreachable" }, 503)
+        : send({ path: cwd + "/README.md", size: 27, outside: false });
+    }
     if (path === "/api/files/read") {
       const body = request.postDataJSON();
       assert.equal(body.run, `remote-${cards[0].id}`);

@@ -109,7 +109,13 @@ it for that session. A continuation uses the profile mode in effect when you
 launch it.
 
 Remote conversation file links open supported text in a read-only viewer within
-authorized Linux directories. The viewer needs the original target online.
+the machine’s registered folders. In **Remote file**, choose **Download** to
+save a copy in the Mac’s Downloads folder. Regular files up to 1 GiB can be
+downloaded, including files outside the machine’s registered folders. The
+dialog shows the resolved path and flags files outside those folders before
+you save. Downloads keep the filename and add a number if it’s already taken.
+Preview and download need the original target online. Older relays may need
+an update to download.
 Notifications include the machine and open the original conversation. On
 reconnect Lunar reconciles missed events and shows at most one current relevant
 notification per run.

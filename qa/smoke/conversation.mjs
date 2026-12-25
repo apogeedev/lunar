@@ -807,7 +807,7 @@ try {
     const text = "package main\n" + "// fixture\n".repeat(70) +
       'var html = "<img src=x onerror=window.filePwned=1>"\n// ' + "long".repeat(700) + "\n";
     seed("append", run, [
-      say("files", "See [source](" + target + "), [slow](./slow.go) and [unavailable](./unavailable.go)."),
+      say("files", "See [source](" + target + "), [slow](./slow.go) and [unavailable](./unavailable.go), [recording](/tmp/recording.wav) and [large text](./large.txt)."),
       ["plan", { id: "plan", text: "See [plan source](./main.go#L72C4).", status: "proposed" }],
       ...numbered(1, 50),
     ]);
@@ -833,6 +833,9 @@ try {
     let localOpens = 0;
     let release;
     let refusal;
+    let downloadReply;
+    let pendingDownload;
+    const downloads = [];
     const reads = [];
     remote.on("request", (request) => { if (request.url().endsWith("/api/files/open")) localOpens++; });
     await remote.route("**/api/files/read", async (route) => {
@@ -844,7 +847,30 @@ try {
         return route.fulfill({ json: { path: "/srv/project/slow.go", text: "Late contents" } }).catch(() => {});
       }
       if (body.target === "./unavailable.go") return route.fulfill(refusal);
+      if (body.target === "/tmp/recording.wav") return route.fulfill({ status: 403, json: { error: "file_not_allowed" } });
+      if (body.target === "./large.txt") return route.fulfill({ status: 413, json: { error: "file_too_large" } });
       return route.fulfill({ json: { path, text } });
+    });
+    const recording = "/tmp/recording.wav";
+    await remote.route("**/api/files/inspect", (route) => {
+      const { target } = route.request().postDataJSON();
+      if (target === "./unavailable.go") {
+        if (refusal.json.error === "file_not_text" || refusal.json.error === "file_too_large") {
+          return route.fulfill({ status: 501, json: { error: "file_download_unsupported" } });
+        }
+        return route.fulfill(refusal);
+      }
+      if (target === "./slow.go" || target === "./main.go#L72C4") return route.fulfill({ status: 501, json: { error: "file_download_unsupported" } });
+      return route.fulfill({ headers: { ETag: '"fixture"' }, json: {
+        path: target === recording ? recording : target === "./large.txt" ? "/srv/project/large.txt" : path,
+        size: target === "./large.txt" ? 262144 : 2048, outside: target === recording,
+      } });
+    });
+    await remote.route("**/api/files/download", async (route) => {
+      downloads.push({ body: route.request().postDataJSON(), headers: route.request().headers() });
+      if (!downloadReply) await new Promise((done) => { pendingDownload = done; });
+      if (!downloadReply) return route.abort().catch(() => {});
+      return route.fulfill({ contentType: "application/x-ndjson", body: downloadReply });
     });
     await remote.goto(server.url + "/#conversation=" + card + "&run=" + run);
     await remote.locator(".remote-machine").getByText("Fixture Linux").waitFor();
@@ -861,6 +887,7 @@ try {
     };
     const top = await startRead("source");
     await reader.getByText(path, { exact: true }).waitFor();
+    await source.waitFor();
     check("a remote link uses the guarded reader with the original target and run", reads[0].session &&
       JSON.stringify(reads[0].body) === JSON.stringify({ target, run }) && localOpens === 0);
     check("the modal identifies the machine and full path", await reader.getByText("Fixture Linux", { exact: true }).isVisible());
@@ -889,6 +916,8 @@ try {
     await source.waitFor();
     check("a plan link uses the same viewer and parses hash anchors", reads.at(-1).body.target === "./main.go#L72C4" &&
       await source.locator("pre[data-line='72']").count() === 1);
+    await reader.getByText("Update this machine’s relay to download files.").waitFor();
+    check("an older relay can preview text while download is disabled", await fileLink("Download").isDisabled());
     const bounds = await reader.boundingBox();
     check("a long line scrolls inside the narrow dialog", bounds.x >= 0 && bounds.x + bounds.width <= 400 &&
       await reader.evaluate((node) => node.scrollWidth <= node.clientWidth) &&
@@ -910,6 +939,40 @@ try {
       await remote.keyboard.press("Escape");
       await reader.waitFor({ state: "detached" });
     }
+
+    await startRead("recording");
+    await reader.getByText(recording, { exact: true }).waitFor();
+    await reader.getByText("No preview", { exact: true }).waitFor();
+    check("the outside file's size and warning appear before any download", await reader.getByText("2 KiB").isVisible() &&
+      await reader.getByText("Outside this machine's registered folders").isVisible() &&
+      await fileLink("Download").isEnabled() && downloads.length === 0);
+    downloadReply = '{"received":0,"size":2048}\n{"received":2048,"size":2048}\n{"path":"/Users/fixture/Downloads/recording.wav"}\n';
+    await fileLink("Download").click();
+    await reader.getByText("Saved to /Users/fixture/Downloads/recording.wav").waitFor();
+    check("download uses the app session, inspected version, original link and run",
+      downloads[0].headers["x-lunar-session"] && downloads[0].headers["if-match"] === '"fixture"' &&
+      JSON.stringify(downloads[0].body) === JSON.stringify({ target: recording, run }));
+    await fileLink("Close").click();
+
+    await startRead("large text");
+    await reader.getByText("No preview", { exact: true }).waitFor();
+    check("a text file too large to preview can be downloaded", await fileLink("Download").isEnabled());
+    downloadReply = '{"received":0,"size":262144}\n{"error":"downloads_full"}\n';
+    await fileLink("Download").click();
+    await reader.getByText("There isn’t enough space in Downloads.").waitFor();
+    downloadReply = null;
+    await fileLink("Download").click();
+    if (!await until(() => pendingDownload)) throw new Error("the download request did not arrive");
+    check("a pending download shows progress and disables Download",
+      await reader.getByRole("progressbar", { name: "Download progress" }).isVisible() &&
+      await fileLink("Download").isDisabled());
+    const failedDownload = remote.waitForEvent("requestfailed", {
+      predicate: (request) => request.url().endsWith("/api/files/download"),
+    });
+    await remote.keyboard.press("Escape");
+    check("closing the dialog aborts the download", (await failedDownload).failure()?.errorText.includes("ABORTED"));
+    pendingDownload();
+    await reader.waitFor({ state: "detached" });
 
     for (const retire of [false, true]) {
       release = null;

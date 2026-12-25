@@ -1,4 +1,4 @@
-import { pageSignal, readRemoteFile } from "./adapter.js";
+import { downloadRemoteFile, inspectRemoteFile, pageSignal, readRemoteFile } from "./adapter.js";
 import { button, dismissOutside, el } from "./dom.js";
 import { linkedLine } from "./transcript.js";
 
@@ -16,6 +16,25 @@ const READ_ERRORS = {
   file_too_large: "That file is too large to view.",
   run_not_found: "The conversation for this link is no longer available.",
 };
+
+const DOWNLOAD_ERRORS = {
+  ...READ_ERRORS,
+  file_download_unsupported: "Update this machine’s relay to download files.",
+  file_too_large: "Downloads are limited to 1 GiB.",
+  file_changed: "The remote file changed. Check its details before downloading again.",
+  downloads_full: "There isn’t enough space in Downloads.",
+  downloads_denied: "Lunar doesn’t have permission to save in Downloads.",
+  downloads_unavailable: "Lunar couldn’t save to the Downloads folder.",
+  download_interrupted: "The download was interrupted. Try again when the target is connected.",
+};
+
+const NO_PREVIEW = ["file_not_text", "file_too_large", "file_not_allowed"];
+const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+function fileSize(bytes) {
+  if (bytes < 1024) return `${bytes} ${bytes === 1 ? "byte" : "bytes"}`;
+  const unit = bytes < 1024 ** 2 ? 1 : bytes < 1024 ** 3 ? 2 : 3;
+  return number.format(bytes / 1024 ** unit) + " " + ["KiB", "MiB", "GiB"][unit - 1];
+}
 
 // Lightweight lexical highlighting for common source files. Every token goes
 // into a text node, including markup, and unknown formats stay plain text.
@@ -57,16 +76,81 @@ function sourceCode(path, text) {
 }
 
 export function showRemoteFile({ run, target, machine, restoreFocus, onClose }) {
-  const read = new AbortController();
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
   const closeButton = button("Close", { autofocus: "" }, () => dialog.close());
   const pathLabel = el("p", { class: "remote-file-path mono" }, target);
   const status = el("p", { class: "remote-file-status", role: "status" }, "Reading file…");
   const source = el("div", { class: "remote-file-source", role: "region", "aria-label": "File contents", tabindex: "0", hidden: "" });
-  let file;
+  const sizeLabel = el("p", { class: "remote-file-size" });
+  const outside = el("p", { class: "remote-file-outside", hidden: "" }, "Outside this machine's registered folders");
+  const downloadStatus = el("p", { class: "remote-file-status", role: "status" });
+  const progress = el("progress", { "aria-label": "Download progress", hidden: "" });
+  let file, details, previewError, inspectError;
+
+  function showPreviewError() {
+    if (!previewError) return;
+    status.textContent = details && NO_PREVIEW.includes(previewError.code)
+      ? "No preview"
+      : Object.hasOwn(READ_ERRORS, previewError.code) ? READ_ERRORS[previewError.code] : "Couldn’t read that file. Try again.";
+  }
+
+  function showInspectError() {
+    if (!inspectError) return;
+    const code = inspectError.code;
+    downloadStatus.textContent = code === previewError?.code && code !== "file_too_large" ? ""
+      : Object.hasOwn(DOWNLOAD_ERRORS, code) ? DOWNLOAD_ERRORS[code] : "Couldn’t check whether the file can be downloaded.";
+  }
+
+  async function inspect() {
+    try {
+      details = await inspectRemoteFile(target, run.id, signal);
+      if (!dialog.open || signal.aborted) return;
+      inspectError = null;
+      pathLabel.textContent = details.path;
+      sizeLabel.textContent = fileSize(details.size);
+      outside.hidden = !details.outside;
+      download.disabled = copyPath.disabled = false;
+      showPreviewError();
+    } catch (error) {
+      if (!dialog.open || signal.aborted) return;
+      inspectError = error;
+      showInspectError();
+    }
+  }
+
+  const download = button("Download", { disabled: "" }, async () => {
+    download.disabled = true;
+    progress.hidden = false;
+    progress.max = Math.max(1, details.size);
+    progress.value = 0;
+    downloadStatus.textContent = "Downloading…";
+    try {
+      const saved = await downloadRemoteFile(target, run.id, details.tag, signal, (received) => {
+        progress.value = received;
+        downloadStatus.textContent = `Downloading… ${fileSize(received)} of ${fileSize(details.size)}`;
+      });
+      if (dialog.open && !signal.aborted) downloadStatus.textContent = "Saved to " + saved;
+    } catch (error) {
+      if (!dialog.open || signal.aborted) return;
+      downloadStatus.textContent = Object.hasOwn(DOWNLOAD_ERRORS, error.code)
+        ? DOWNLOAD_ERRORS[error.code] : "The download was interrupted. Try again when the target is connected.";
+      if (error.code === "file_changed") {
+        details = null;
+        sizeLabel.textContent = "";
+        outside.hidden = true;
+        copyPath.disabled = !file;
+        await inspect();
+      }
+    } finally {
+      progress.hidden = true;
+      download.disabled = !details;
+    }
+  });
   async function copy(key, success, failure) {
     status.textContent = "";
     try {
-      await navigator.clipboard.writeText(file[key]);
+      await navigator.clipboard.writeText(key === "path" ? (details ?? file).path : file.text);
       if (dialog.open) status.textContent = success;
     } catch {
       if (dialog.open) status.textContent = failure;
@@ -76,12 +160,13 @@ export function showRemoteFile({ run, target, machine, restoreFocus, onClose }) 
   const copyPath = button("Copy path", { disabled: "" }, () => copy("path", "Path copied.", "Couldn’t copy the file path."));
   const dialog = el("dialog", { class: "remote-file", "aria-labelledby": "remote-file-title", "aria-describedby": "remote-file-location" },
     el("header", { class: "dialog-strip" }, el("h2", { id: "remote-file-title" }, "Remote file"), closeButton),
-    el("div", { id: "remote-file-location", class: "remote-file-location" }, el("p", {}, machine), pathLabel),
-    source, el("footer", { class: "remote-file-footer" }, status, el("div", {}, copyText, copyPath)));
+    el("div", { id: "remote-file-location", class: "remote-file-location" }, el("p", {}, machine), pathLabel, sizeLabel, outside),
+    source, el("footer", { class: "remote-file-footer" }, status,
+      el("div", { class: "remote-file-actions" }, copyText, copyPath, download), progress, downloadStatus));
 
   function dispose(restore) {
-    if (read.signal.aborted) return;
-    read.abort();
+    if (signal.aborted) return;
+    lifetime.abort();
     pageSignal.removeEventListener("abort", retire);
     window.removeEventListener("pagehide", retire);
     dialog.close();
@@ -97,13 +182,16 @@ export function showRemoteFile({ run, target, machine, restoreFocus, onClose }) 
   pageSignal.addEventListener("abort", retire, { once: true });
   window.addEventListener("pagehide", retire, { once: true });
   if (pageSignal.aborted) queueMicrotask(retire);
-  else load();
+  else {
+    load();
+    inspect();
+  }
 
   async function load() {
     try {
-      file = await readRemoteFile(target, run.id, read.signal);
-      if (!dialog.open || read.signal.aborted) return;
-      pathLabel.textContent = file.path;
+      file = await readRemoteFile(target, run.id, signal);
+      if (!dialog.open || signal.aborted) return;
+      if (!details) pathLabel.textContent = file.path;
       const text = file.text.replace(/\r\n/g, "\n");
       const count = text.split("\n").length - Number(text.endsWith("\n"));
       const gutter = el("pre", { class: "remote-file-lines", "aria-hidden": "true" },
@@ -124,8 +212,10 @@ export function showRemoteFile({ run, target, machine, restoreFocus, onClose }) 
         source.scrollTop = (line - 1) * lineHeight - source.clientHeight / 2 + lineHeight / 2;
       }
     } catch (error) {
-      if (dialog.open && !read.signal.aborted) {
-        status.textContent = Object.hasOwn(READ_ERRORS, error.code) ? READ_ERRORS[error.code] : "Couldn’t read that file. Try again.";
+      if (dialog.open && !signal.aborted) {
+        previewError = error;
+        showPreviewError();
+        showInspectError();
       }
     }
   }

@@ -79,7 +79,7 @@ func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) r
 	registerSettings(mux, store, picker)
 	registerSSH(mux, app, ssh, mac)
 	registerFiles(mux, app, store, agents, opener)
-	registerRemoteFiles(mux, app, agents, ssh)
+	registerRemoteFiles(mux, app, agents, ssh, homeDownloads)
 	registerDesktopState(mux, app, state, mac)
 	registerProfiles(mux, app, mac)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {

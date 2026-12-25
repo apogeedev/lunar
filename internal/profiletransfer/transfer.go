@@ -117,7 +117,7 @@ func (s *Staged) Publish() error {
 	if _, err := os.Lstat(s.dest); err == nil {
 		return fmt.Errorf("%q: %w", s.dest, ErrDestinationExists)
 	}
-	if err := renameNoReplace(s.stage, s.dest); err != nil {
+	if err := RenameNoReplace(s.stage, s.dest); err != nil {
 		if errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.ENOTEMPTY) {
 			return fmt.Errorf("%q: %w", s.dest, ErrDestinationExists)
 		}

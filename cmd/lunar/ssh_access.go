@@ -162,7 +162,9 @@ type sshAccess struct {
 	readiness map[board.MachineID]*sshReadiness
 	// signIns are those on the machines, by ID (ssh_signin.go).
 	signIns map[string]*sshSignIn
-	// left is the last activation generation whose pages may not sign in any more.
+	// downloads are cancelled when their profile leaves the window.
+	downloads map[context.Context]context.CancelFunc
+	// left is the last activation generation whose pages have been retired.
 	left uint64
 	// changes are those of the machines' tools, by ID.
 	changes map[string]*sshChange

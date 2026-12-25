@@ -1,15 +1,22 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/apogeedev/lunar/internal/remote"
+	"github.com/apogeedev/lunar/internal/runs"
 	"golang.org/x/sys/unix"
 )
 
@@ -150,4 +157,210 @@ func TestRemoteFileRead(t *testing.T) {
 	p.refused("POST", endpoint, body(doc), 403, remote.CodeFileNotAllowed)
 	check(c.Board.RemoveRemoteMachine(ctx, c.machine))
 	p.refused("POST", endpoint, body(doc), 403, remote.CodeFileNotAllowed)
+}
+
+func TestRemoteFileDownload(t *testing.T) {
+	l := newLab(t)
+	c := newClient(l)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := c.launch("remote-download", "fixture:stay")
+	dir := t.TempDir()
+	mux := http.NewServeMux()
+	registerRemoteFiles(mux, "fixture-session", c.Runs, c.ssh, func() (string, error) { return dir, nil })
+	body := func(target string) string {
+		raw, _ := json.Marshal(remoteFileLink{Target: target, Run: run.ID})
+		return string(raw)
+	}
+	request := func(endpoint, target string) *http.Request {
+		r := httptest.NewRequest("POST", "/api/files/"+endpoint, strings.NewReader(body(target)))
+		r.Header.Set(sessionHeader, "fixture-session")
+		return r
+	}
+	perform := func(r *http.Request) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, r)
+		return rec
+	}
+
+	data := bytes.Repeat([]byte{0, 255, 17, 131}, remote.MaxDownloadChunkBytes/2)
+	outside := filepath.Join(l.home, "audio.wav")
+	inside := filepath.Join(l.work, "inside.mp3")
+	check(os.WriteFile(outside, data, 0o644))
+	check(os.WriteFile(inside, data, 0o644))
+	check(os.WriteFile(filepath.Join(dir, "audio.wav"), []byte("existing"), 0o600))
+	for _, target := range []string{outside, inside} {
+		rec := perform(request("inspect", target))
+		var details remote.FileDownload
+		check(json.Unmarshal(rec.Body.Bytes(), &details))
+		if rec.Code != 200 || details.Outside != (target == outside) || details.Path != target || details.Size != int64(len(data)) {
+			t.Fatalf("inspect: %d %s", rec.Code, rec.Body)
+		}
+		r := request("download", target)
+		r.Header.Set("If-Match", rec.Header().Get("ETag"))
+		want := filepath.Join(dir, filepath.Base(target))
+		if details.Outside {
+			want = filepath.Join(dir, "audio 2.wav")
+		}
+		rec = perform(r)
+		wantFinal, _ := json.Marshal(map[string]string{"path": want})
+		if rec.Code != 200 || !rec.Flushed || rec.Header().Get("Content-Type") != "application/x-ndjson" ||
+			!strings.HasSuffix(rec.Body.String(), string(wantFinal)+"\n") {
+			t.Fatalf("download: %d %s", rec.Code, rec.Body)
+		}
+		got, err := os.ReadFile(want)
+		check(err)
+		info, err := os.Stat(want)
+		check(err)
+		if sha256.Sum256(got) != sha256.Sum256(data) || info.Mode().Perm() != 0o600 {
+			t.Fatal("saved bytes or permissions differ")
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "audio.wav"))
+	check(err)
+	if string(got) != "existing" {
+		t.Fatal("original file was overwritten")
+	}
+
+	for _, size := range []int{12, remote.MaxFileBytes + 1} {
+		text := strings.Repeat("x", size)
+		name := fmt.Sprintf("text-%d.txt", size)
+		check(os.WriteFile(filepath.Join(l.work, name), []byte(text), 0o644))
+		if size <= remote.MaxFileBytes {
+			rec := perform(request("read", name))
+			if rec.Code != 200 || !strings.Contains(rec.Body.String(), text) {
+				t.Fatalf("preview of %s: %d %s", name, rec.Code, rec.Body)
+			}
+		}
+		rec := perform(request("download", name))
+		if rec.Code != 200 {
+			t.Fatalf("download of %s: %d %s", name, rec.Code, rec.Body)
+		}
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		check(err)
+		if string(got) != text {
+			t.Fatalf("saved text of %s differs", name)
+		}
+	}
+	inspected := perform(request("inspect", inside))
+	check(os.WriteFile(inside, append(bytes.Clone(data), 1), 0o644))
+	stale := request("download", inside)
+	stale.Header.Set("If-Match", inspected.Header().Get("ETag"))
+	if rec := perform(stale); rec.Code != 409 || !strings.Contains(rec.Body.String(), remote.CodeFileChanged) {
+		t.Fatalf("file changed after inspection: %d %s", rec.Code, rec.Body)
+	}
+
+	large := filepath.Join(l.work, "large.txt")
+	f, err := os.Create(large)
+	check(err)
+	check(f.Truncate(remote.MaxDownloadBytes + 1))
+	check(f.Close())
+	for _, tc := range []struct {
+		action, target, code string
+		status               int
+	}{
+		{"read", outside, remote.CodeFileNotAllowed, 403},
+		{"read", inside, remote.CodeFileTooLarge, 413},
+		{"inspect", large, remote.CodeFileTooLarge, 413},
+		{"download", large, remote.CodeFileTooLarge, 413},
+		{"download", "missing", remote.CodeFileNotFound, 404},
+	} {
+		rec := perform(request(tc.action, tc.target))
+		if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.code) {
+			t.Fatalf("%s %s: %d %s", tc.action, tc.target, rec.Code, rec.Body)
+		}
+	}
+	for _, action := range []string{"inspect", "download"} {
+		r := request(action, inside)
+		r.Header.Del(sessionHeader)
+		if rec := perform(r); rec.Code != 403 {
+			t.Fatalf("unguarded %s: %d %s", action, rec.Code, rec.Body)
+		}
+		r = request(action, inside)
+		r.Body = io.NopCloser(strings.NewReader(body(inside) + "{}"))
+		if rec := perform(r); rec.Code != 400 {
+			t.Fatalf("trailing JSON in %s: %d %s", action, rec.Code, rec.Body)
+		}
+	}
+	another := newClient(l)
+	page := newSSHPage(t, another.Handler, "", another.application)
+	page.refused("POST", "/api/files/inspect", body(inside), 404, "run_not_found")
+	page.refused("POST", "/api/files/download", body(inside), 404, "run_not_found")
+
+	otherRun := another.launch("removed-download-target", "fixture:stay")
+	check(another.Board.RemoveRemoteTarget(t.Context(), another.target))
+	otherBody, _ := json.Marshal(remoteFileLink{Run: otherRun.ID, Target: inside})
+	otherPage := newSSHPage(t, another.Handler, "", another.application)
+	otherPage.refused("POST", "/api/files/download", string(otherBody), 403, remote.CodeFileNotAllowed)
+
+	_, err = c.Runs.Start(t.Context(), runs.Spec{CardID: "local-file", Cwd: dir, Runtime: "fixture"}, "",
+		func(runs.Run) (runs.Command, error) { return runs.Command{}, runs.ErrNoRuntime })
+	if !errors.Is(err, runs.ErrNoRuntime) {
+		t.Fatalf("record local run: %v", err)
+	}
+	local, err := c.Runs.Latest(t.Context(), "local-file")
+	check(err)
+	localBody, _ := json.Marshal(remoteFileLink{Run: local.ID, Target: inside})
+	localPage := newSSHPage(t, c.Handler, "", c.application)
+	localPage.refused("POST", "/api/files/download", string(localBody), 403, remote.CodeFileNotAllowed)
+
+	for _, tc := range []struct {
+		name      string
+		interrupt func(context.CancelFunc, string)
+		code      string
+	}{
+		{"close", func(cancel context.CancelFunc, _ string) { cancel() }, ""},
+		{"profile switch", func(_ context.CancelFunc, _ string) { c.ssh.LeavePage(1) }, ""},
+		{"changed", func(_ context.CancelFunc, target string) { check(os.WriteFile(target, make([]byte, len(data)), 0o644)) }, remote.CodeFileChanged},
+		{"disconnected", func(_ context.CancelFunc, _ string) { l.setDown(true) }, "remote_unreachable"},
+		{"revoked", func(_ context.CancelFunc, _ string) { _, err := c.ssh.RevokeTrust(t.Context(), c.machine); check(err) }, remote.CodeFileNotAllowed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := filepath.Join(l.work, "interrupted.wav")
+			check(os.WriteFile(target, data, 0o644))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r := request("download", target)
+			if tc.name == "profile switch" {
+				ctx = context.WithValue(ctx, pinKey{}, &pin{Binding: Binding{Generation: 1}})
+			}
+			rec := &fileProgressRecorder{ResponseRecorder: httptest.NewRecorder(), start: func() {
+				tc.interrupt(cancel, target)
+			}}
+			mux.ServeHTTP(rec, r.WithContext(ctx))
+			if !rec.Flushed || tc.code != "" && !strings.Contains(rec.Body.String(), tc.code) ||
+				strings.Contains(rec.Body.String(), `"path"`) {
+				t.Fatalf("interrupted response: %d %s", rec.Code, rec.Body)
+			}
+			files, err := os.ReadDir(dir)
+			check(err)
+			if len(files) != 5 {
+				t.Fatalf("partial file or temporary file remains: %v", files)
+			}
+			if tc.name == "disconnected" {
+				l.setDown(false)
+				c.wait("online after disconnect", c.connected)
+			}
+		})
+	}
+	check(c.Board.RemoveRemoteMachine(t.Context(), c.machine))
+	if rec := perform(request("download", inside)); rec.Code != 403 {
+		t.Fatalf("removed machine: %d %s", rec.Code, rec.Body)
+	}
+}
+
+type fileProgressRecorder struct {
+	*httptest.ResponseRecorder
+	start func()
+}
+
+func (r *fileProgressRecorder) Flush() {
+	if !r.Flushed {
+		r.start()
+	}
+	r.ResponseRecorder.Flush()
 }

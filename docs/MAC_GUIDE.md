@@ -207,6 +207,12 @@ your default text editor, which Finder's "Open With" sets for that kind of file;
 Lunar has no editor setting of its own and never runs a script. Anything else is
 shown in Finder. A line number in the link is ignored.
 
+Remote conversation links open **Remote file**. **Download** saves a copy in
+the Mac’s Downloads folder, with a number added if the filename is already
+taken. The limit is 1 GiB per file. The dialog shows the resolved path and warns
+when the file is outside the remote machine’s registered folders. You can
+download such files, while text previews are confined to registered folders.
+
 ## Notifications
 
 Settings > Notifications has two switches for the profile shown, both off at first:

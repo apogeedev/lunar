@@ -936,8 +936,10 @@ dialog.remote-file {
 
 .remote-file[open] { display: flex; flex-direction: column; }
 .remote-file .dialog-strip { justify-content: space-between; padding-inline: 12px; }
-.remote-file-location { padding: 8px 12px; max-height: 25vh; overflow: auto; }
-.remote-file-path { white-space: pre-wrap; color: var(--muted); }
+.remote-file-location { padding: 8px 12px; }
+.remote-file-path { max-height: 18vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
+.remote-file-size { color: var(--muted); }
+.remote-file-outside { font-weight: 600; }
 .remote-file-source {
   display: grid;
   grid-template-columns: max-content minmax(max-content, 1fr);
@@ -972,9 +974,11 @@ dialog.remote-file {
 .remote-file-code .source-keyword { color: #57428b; font-weight: 600; }
 .remote-file-code .source-string { color: var(--work-text); }
 .remote-file-code .source-number { color: var(--review-text); }
-.remote-file-footer, .remote-file-footer > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.remote-file-footer, .remote-file-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .remote-file-footer { justify-content: space-between; padding: 8px 12px; }
-.remote-file-status { color: var(--muted); }
+.remote-file-status { color: var(--muted); overflow-wrap: anywhere; }
+.remote-file-status:empty, .remote-file-size:empty { display: none; }
+.remote-file-footer progress { width: 100%; }
 .remote-file :focus-visible { outline: 2px solid var(--work); outline-offset: -2px; }
 .markdown blockquote { padding-left: 10px; border-left: 3px solid var(--line); color: var(--muted); }
 .markdown code, .conversation pre { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }

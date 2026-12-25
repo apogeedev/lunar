@@ -471,13 +471,16 @@ func (s *sshAccess) leftBy(ctx context.Context) bool {
 	return p != nil && p.Binding.Generation <= s.left
 }
 
-// LeaveSignIns cancels the sign-ins of the pages up to the activation generation,
+// LeavePage cancels downloads and sign-ins up to the activation generation,
 // which are all there are, and refuses later ones of those pages. It does not
 // wait: each tells its machine, and has it checked again, in the background.
-func (s *sshAccess) LeaveSignIns(generation uint64) {
+func (s *sshAccess) LeavePage(generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.left = max(s.left, generation)
+	for _, cancel := range s.downloads {
+		cancel()
+	}
 	for _, f := range s.signIns {
 		switch f.State {
 		case signInConfirm:

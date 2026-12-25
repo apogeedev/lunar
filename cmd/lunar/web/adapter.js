@@ -274,10 +274,45 @@ export async function openFile(target, run) {
   await session("/api/files/open", jsonAs("POST", { target, run }));
 }
 
-// The remote reader resolves the original link under the run's authorized roots.
+function remoteFileRequest(action, target, run, signal, headers = {}) {
+  const options = json({ target, run });
+  return session("/api/files/" + action, {
+    ...options, headers: { ...options.headers, ...headers }, signal,
+  }, () => signal.throwIfAborted());
+}
+
 export async function readRemoteFile(target, run, signal) {
-  const response = await session("/api/files/read", { ...json({ target, run }), signal }, () => signal.throwIfAborted());
-  return response.json();
+  return (await remoteFileRequest("read", target, run, signal)).json();
+}
+
+export async function inspectRemoteFile(target, run, signal) {
+  const response = await remoteFileRequest("inspect", target, run, signal);
+  return { ...await response.json(), tag: response.headers.get("ETag") };
+}
+
+export async function downloadRemoteFile(target, run, tag, signal, progress) {
+  const response = await remoteFileRequest("download", target, run, signal, tag ? { "If-Match": tag } : {});
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) throw failure("download_interrupted");
+      pending += decoder.decode(value, { stream: true });
+      let newline;
+      while ((newline = pending.indexOf("\n")) !== -1) {
+        const record = JSON.parse(pending.slice(0, newline));
+        pending = pending.slice(newline + 1);
+        if (record.error) throw failure(record.error);
+        if (typeof record.path === "string") return record.path;
+        progress(record.received, record.size);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 export async function endRun(run) {
