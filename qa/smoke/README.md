@@ -223,7 +223,9 @@ switch. It then checks Settings > Profiles (`profile-settings.js`), with the
 stand-in also answering import, export and delete: why an action is off,
 cancelling at every step, failures and retries, one copy for repeated clicks,
 repaints and focus, and that a browser has no such section. The packaged app
-itself is checked in `qa/desktop`.
+itself is checked in `qa/desktop`. Use `make qa-mac QA_MAC_JOB=run` for
+packaged custom-scheme transport or WebKit primitives, and the
+[Mac QA guide](../desktop/README.md) for operator-only checks.
 
 `settings.mjs` opens the packaged page with
 `?runtimes=<fixture>` (fixtures live in `cmd/lunar/web/fixtures.js`) to check

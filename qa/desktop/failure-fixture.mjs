@@ -4,11 +4,11 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { processesNaming, tmuxSocket, until } from "../smoke/harness.mjs";
-import { alive, checkout, commandOf, inAgent } from "./harness.mjs";
+import { alive, commandOf, inAgent } from "./harness.mjs";
 
 export function buildSeed(desktop) {
   const seed = join(desktop.work, "seed");
-  execFileSync("go", ["build", "-o", seed, "./qa/smoke/seed"], { cwd: checkout, timeout: 240000 });
+  desktop.buildHelper("seed build", ["-o", seed, "./qa/smoke/seed"], { timeout: 240000 });
   return seed;
 }
 
@@ -19,7 +19,11 @@ export function seedFolder(seed, data, folder) {
 }
 
 export async function startFixtureAgent(desktop, app, root, folderId, prompt) {
-  await app.wait("the bound board", () => document.documentElement.dataset.profileReady === "true"
+  if (app.hidden) {
+    if (!(await until(async () => {
+      try { return (await app.probe("overview")).bound; } catch { return false; }
+    }, 30000))) throw new Error("the hidden bound board did not become ready");
+  } else await app.wait("the bound board", () => document.documentElement.dataset.profileReady === "true"
     && document.querySelector('meta[name="lunar-binding"]')?.content, null, 30000);
   const created = await app.request("POST", "/api/cards", { body: { prompt } });
   if (created.status !== 201 || !created.body?.id) throw new Error(`creating the fixture card returned ${created.status}`);

@@ -6,14 +6,14 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSy
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { reporter, startLunar, tmuxSocket, until } from "../smoke/harness.mjs";
-import { alive, checkout, commandOf, Desktop, inAgent, listeners, unsupported } from "./harness.mjs";
+import { alive, commandOf, Desktop, inAgent, listeners, unsupported } from "./harness.mjs";
 import { buildSeed, checkBoardSockets, seedFolder, startFixtureAgent } from "./failure-fixture.mjs";
-import { desktopInvocation, requireInteractive } from "./mode.mjs";
+import { scenarioInvocation, requireInteractive } from "./mode.mjs";
 
 const limit = 8 * 60 * 1000; // of everything before the cleanup
 // Long enough for macOS to have slowed an app that let it.
 const hiddenFor = 35000;
-const { mode, option } = desktopInvocation(["--fail=hidden", "--fail=interrupt"]);
+const { mode, option } = scenarioInvocation("agent");
 const fail = option?.slice("--fail=".length);
 const obstacle = unsupported() || (!fail && !existsSync("/usr/bin/sandbox-exec") ? "needs /usr/bin/sandbox-exec" : "");
 if (obstacle) {
@@ -197,7 +197,7 @@ async function journey(desktop) {
 
   step("Other processes on the data root");
   const cli = join(desktop.work, "lunar-cli");
-  execFileSync("go", ["build", "-tags", "fixture", "-o", cli, "./cmd/lunar"], { cwd: checkout, timeout: 240000 });
+  desktop.buildHelper("CLI build", ["-tags", "fixture", "-o", cli, "./cmd/lunar"], { timeout: 240000 });
   const runCLI = promisify(execFile);
   const cliEnv = { PATH: `${bin}:/usr/bin:/bin`, HOME: desktop.home, TMPDIR: process.env.TMPDIR ?? "/tmp" };
   const refused = await runCLI(cli, ["-addr", "127.0.0.1:0", "-data", desktop.data], { env: cliEnv, timeout: 15000 }).then(() => null, (error) => error);
@@ -372,7 +372,10 @@ const desktop = new Desktop({ mode });
 let stop;
 let injected = false;
 const stopped = new Promise((_, reject) => { stop = reject; });
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(new Error(`interrupted by ${signal}`)));
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => {
+  process.exitCode = 1;
+  stop(new Error(`interrupted by ${signal}`));
+});
 const timer = setTimeout(() => stop(new Error(`not finished within ${limit} ms`)), limit);
 try {
   await Promise.race([journey(desktop), stopped]);

@@ -1,6 +1,6 @@
 # Manual checks of the Mac app
 
-What `make qa-mac` cannot show: a person's hands, Finder, macOS's own prompts and
+Human checks cover physical input, Finder, macOS prompts and
 apps, and a signed release. Do them before a release, on a Mac with Apple silicon,
 in a standard user account that has no Lunar data of value: they use the real
 profile, `~/Library/Application Support/Lunar/profiles/default`. Make a
@@ -114,5 +114,5 @@ Build the app with `make app`, or for items 7 and 8 use the signed release.
 
 ## Results
 
-The latest results of `make qa-mac` and of these items are on the card of the
-round that ran them, in the project's tracker, not here.
+Record the quiet suite, interactive suite, both hardened jobs and these items
+on the release or verification card.

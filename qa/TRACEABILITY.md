@@ -40,7 +40,7 @@ number of model turns, and the recap after a reload.
 | Fresh and saved target launches from the CLI's local board, guarded read-only file viewer, cached transcript, permission gating, queue replacement and delivery, Stop, orphan confirmation and cleanup | `ssh-journey.mjs`, `TestRemoteConversationSurvivesARestart`, `TestRemoteFollowUpsWhileAway`, `TestRemoteOrphanOfferThroughEndAPI`, `TestSSHForgetKeepsOrphanCleanupUntilExplicitAbandonment` |
 | Cached assigned card, offline bdd notes, ordered replay and refusal | `TestRemoteNotesWrittenWhileAway`, `TestStartContextIsReadOffline`, `TestOfflineNotesArriveOnceInOrder`, `TestQueuedNotesThatCannotBeAdded` |
 | Actual CLI, OpenSSH and Linux relay with no native picker or provider account, profile-local boards and isolation through disconnect and stop | `make ssh-journey` in the disposable Linux lab |
-| Packaged payload integrity, SSH setup, mixed picker, readiness, decisions and remote viewer in WKWebView and Chromium | `qa/desktop/ssh.mjs` via `make qa-mac`. Real OpenSSH, bundled relay, Linux tmux and local boards. Fixture provider, folder panel answers and system opener. |
+| Packaged payload integrity, SSH setup, mixed picker and cold selection in WKWebView | `make qa-mac-interactive QA_MAC_JOB=ssh` in an agreed operator session. Real OpenSSH, bundled relay, Linux tmux and local boards. Fixture provider, folder panel answers and system opener. Browser readiness and remote viewer UI use `qa/smoke/{remote-add,ssh-journey}.mjs`. |
 | Matching aliases and card IDs, imported targets without inherited authority, idle cold start, independent relay/tmux, hidden queue, profile notification routing, restart and explicit abandonment | `qa/desktop/ssh.mjs`. Actual transfer, lifecycle and transport, with fixture Notification Center and click callbacks. See [manual checks](desktop/MANUAL.md) for Finder, system banners, keyboard and provider pages. |
 
 ## Questions
@@ -220,55 +220,52 @@ model catalog, and bounded waits. None asserts model prose.
 
 ## Mac app
 
-The release matrix of the Mac app. `make qa-mac` runs the journeys of
-[desktop/](desktop/README.md) in the packaged fixture app, in its own window and
-WebKit, on temporary data roots: `run`, `agent`, `parity`, `profiles`, `transfers` and
-`ssh` (`.mjs`), then the runs that must fail. The [manual checklist](desktop/MANUAL.md)
-has what needs a person or a signed release. Its items are M1 to M12 below. The browser suites stay
-as they are: `make smoke` and `make smoke-full` still check the same page in a
-browser, and the third column names their scripts.
+The release evidence includes all rows below. `make qa-mac` runs the hidden
+jobs `run`, `run-agent` and `run-page`. In a separately agreed operator session
+run `make qa-mac-interactive`, `make qa-mac-interactive QA_MAC_JOB=parity-hardened`
+and `make qa-mac-interactive QA_MAC_JOB=ssh-hardened`. The manual checklist
+covers physical input, system UX and signed builds. Record results separately
+for each mode and for the manual items. [Mac QA commands](desktop/README.md) ·
+[Manual checklist M1–M12](desktop/MANUAL.md)
 
-Three kinds of evidence are kept apart. **Automated**: a check of `make qa-mac` in
-the real app. **Stand-in**: automated, but something of macOS is replaced, as the
-column says, so it is no evidence of that part of macOS. **Manual**: only a person
-can see it; until someone records a result on a card, it is pending.
+### Packaged evidence
 
-| Behaviour | Automated in the app | Stand-in | Browser | Manual |
-| --- | --- | --- | --- | --- |
-| Board, projects, version shown | `run` "Overview", "Projects and cards"; `parity` "Board" | | `smoke` | |
-| Card drag to another lane and column; project drag | `parity` "Board" | DOM drag events, not the system's drag session | `smoke`, `projects` | M5 |
-| Project reorder by keyboard; collapse | `parity` "Board" (↑ ↓ as key presses) | key presses posted by the app to itself | `projects`, `collapse` | |
-| Markdown in card details | `parity` "Card details" | | `smoke`, `conversation` | |
-| Modals: Escape, ×, click outside | `parity` "Card details", "Menus" | click outside is a DOM event | `smoke`, `settings`, `launcher` | M5 |
-| Typing, Backspace, Select All, Shift-Return, Return to send | `parity` "Editing", "Launcher and conversation" | posted key presses; no input method | `composer`, `launcher` | M5 (IME, dead keys, undo, clipboard) |
-| Settings (⌘,), Back and Forward (⌘[ ⌘]), history link | `parity` "Menus", "End session, history" | posted key presses | `history`, `settings` | |
-| Launcher, conversation, follow-up, End session | `run` "Guarded operations"; `agent`; `parity` "Launcher and conversation" | fixture agent in a real tmux pane | `launcher`, `composer`, `conversation` | M1 |
-| Decisions | `parity` "A decision on a run" (rendering, a failure kept in view); `agent` (folder trust) | seeded request, no adapter takes it | `decisions` | |
-| Sign-in | `parity` "Sign-in" (page opened by `open`, code, Ready) | fixture CLI, fake `open` | `onboarding`, `settings` | M7 |
-| Web and mail links leave the window; other navigation refused; frames | `parity` "Links and frames" | fake `open` on the search path | | M4 |
-| Linked files: default app, editor, Finder; escapes; missing session | `parity` "Linked files"; `run` (session) | recorder for `/usr/bin/open` | `conversation` | M4 |
-| Folder panel: attached, chosen, Cancel, one at a time | `run`, `agent`, `parity` "The folder panel" | the panel's answer replaced, its sheet ended | `folders` | M2, M3 |
-| Unsent text kept over Quit, cleared text gone, launcher choices kept | `parity` "Unsent text", "After reopening"; `agent` (hidden window) | | `launcher`, `smoke` | |
-| Unsent text in a conversation lasts until Quit, also hidden | `parity` "After reopening"; `agent` "Restore by activation" | | `composer` | |
-| Quit when something cannot be saved: alert, Cancel, Quit again | `parity` "Quit when unsent text cannot be saved" | the alert's button pressed by the driver | | |
-| Hide (⌘W), restore by Dock or second launch, delivery while hidden | `agent` | `open` on the running app for the Dock | `runtimes` (delivery with no page) | M1 |
-| Two notifications while hidden, once each; click opens the run; none in front | `parity` "Notifications while hidden" | recorder for the notification center and the click; in front or not is AppKit's | `notifications` | M6 |
-| Finder launch finds tools; missing tools | `agent` | `open` with a given `PATH` and `HOME`; `sandbox-exec` | | M1 |
-| Unrelated data roots; the command line refused on the app's root | `agent`, `parity` "An unrelated data root" | | | |
-| App replaced, data kept | `parity` "Replacing the app" | an unsigned rebuild with another version | | M8 |
-| No TCP port; nothing in the user's home; session token | `run` | | | |
-| Protected folders after relaunch | | | | M3 |
-| Hardened runtime | `parity --hardened`, `ssh --hardened` (standalone journeys) | ad hoc signature | | M8 |
-| SSH folder setup, remote file viewer, hidden delivery and profile notification click | `ssh` using the bundled Linux relay and real OpenSSH | folder panel answer, fixture agent and notification double | `ssh` through the real browser CLI | M11 |
-| Remote provider sign-in, runtime readiness and fresh approval after import | `ssh` in a disposable Linux account | fixture code exchange and system URL opener | `remote-add`, `ssh-journey` | M12 |
-| Upgrade of an existing board to the profile `Default`, history kept | `profiles` "The upgrade" | board made by a fixture build of the command line | | M8 |
-| Profile badge, tooltip, menu, creation form, keyboard, validation | `profiles` "The header's badge" | posted key presses; tooltip read from `title` | `profiles` | M9 |
-| Switching from Overview and conversation; Back stays on the profile; last selection kept | `profiles` | | `profiles` (stand-in API) | M9 |
-| Agents of boards not shown go on; queued message delivered once, also across Quit and second launch | `profiles` | fixture agents in real tmux panes | | |
-| Unsent text per profile; failed or slow save and a switch; late writes of an old page | `profiles` | the page's `fetch` wrapped | | |
-| Notifications per profile: front, hidden, own switches, click and cold start, same IDs | `profiles` (same run ID live on two boards: Go tests only) | recorder for the notification center and the click | | M6, M9 |
-| Command line serves one board, without profiles | `profiles` "An existing single board" | | `profiles` | |
-| Import and export across the Mac app and folder-based CLI; independent copies, drafts, choices, permission mode and ended history | `transfers` | native panel response supplied by the driver | Chromium edit of the script-launched export in `transfers` | M10 |
-| Transfer cancellation, unsafe sources and destinations, running CLI, live agents, failed copy cleanup and inactive export | `transfers` | panel response supplied by the driver; live fixture tmux panes | `profiles` (stand-in API) | M10 |
-| Delete guards, cancel, confirmed inactive Default removal and persistence across restart | `transfers` | live fixture tmux pane | `profiles` (stand-in API) | M10 |
-| Release ZIP | `make release-check` (dry run), `make release-test` | stand-ins for Apple's services | | M8 |
+| Job and mode | What requires the Mac fixture | Where the fixture uses doubles | Manual |
+| --- | --- | --- | --- |
+| `run` · hidden | Secure `wails://` WKWebView, compiled version and commit, private open files and catalog, no TCP listener, Web Locks and UUIDs. The actual scheme handler carries Unicode bodies, statuses and both credentials. Empty menu, inactive/hidden window, zero panels and Overview polling, observed Quit/restart, stored setting and WebKit localStorage, and guarded missing-root failure. | Local fixture tools, failed external file opener and disabled system notifications. AppKit and the workspace observer are real. | M8 for release package |
+| `agent` · interactive | Finder-like LaunchServices environment and sandboxed missing tools, exact delivered turns in a real tmux pane, Command-W and 35 s quiet delivery opportunity, activation and second launch on the same PID, unsent draft and route, distinct roots and app/CLI exclusion, cold restart adopting a live pane and delivering a queued turn once, old process binding/session and WebKit storage, no TCP and End cleanup. | Fixture agent, posted Command-W, `open` for Finder/Dock, injected busy/idle reports. | M1 |
+| `parity` · interactive | Real WebKit DataTransfer and persistent drag, native navigation delegate and file bridge, attached busy/cancel/choose panel, AppKit textarea/menu keys, sign-in opener and Cancel, foreground notification suppression and callback reopen, native Quit save/alert/Cancel/retry, drafts on restart and same-ID replacement. | Synthetic DOM drag, posted keys, chooser and alert answers, recorder for Notification Center and openers. Replacement varies the fixture version. | M2–M8 |
+| `profiles` · interactive | Legacy CLI migration, real native profile switch/reload and stale A/B/A page writes, retained drafts by profile with matching IDs, two live maps of stores and tmux panes, per-profile notification preferences and targeted callbacks including cold launch, Command-W/reopen, queued delivery across Quit and restart. | Fixture pane, notification recorder and callback, picker answer, failed/delayed saves via wrapped fetch. | M6, M8, M9 |
+| `transfers` · interactive | Real native pickers and the live WKWebView’s latest launcher draft and second folder survive export, independent CLI/Chromium edit, and reimport. Private inventory, ended and SSH history, fresh SSH consent and independent roots are checked. | Picker answers and fixture data. The CLI, browser, profile stores and transfer operations are real. | M10 |
+| `ssh` · interactive | Actual signed bundle’s two Linux relay payloads and the deployed digest, native chooser and opener, fresh consent with matching alias/card IDs after import, idle launch and no connections until explicit recheck, later cold restart with distinct draft/model/folder, Cmd-W queue through relay and notification activation routed to the source profile, pending orphan cleanup and sibling pane preserved on real reconnection. | Disposable OpenSSH lab, fixture provider and Notification Center, chooser answers and system URL opener. | M1, M6, M11, M12 |
+| `parity-hardened`, `ssh-hardened` · interactive | Same journeys with ad hoc hardened signing of bundle artifacts, including the parity replacement. | Ad hoc signature. Signed release ZIP, notarization and Gatekeeper use release and manual evidence. | M8 |
+
+### Six expected failures
+
+Each aggregate requires exit 1 from the individual probe, its exact marker and
+journey error, and successful process, socket, server and file cleanup. Each
+hidden probe additionally requires verified native exit and workspace monitoring.
+The full proof strings and direct invocations are in the [failure table](desktop/README.md#failures-and-cleanup).
+
+| Jobs | Real prerequisites |
+| --- | --- |
+| `run-agent` · hidden | The packaged pane stays live at the scripted blocked interaction and receives no kickoff for 15 s. |
+| `run-page` · hidden | A live pane receives the kickoff and the WKWebView driver hits its 3 s script deadline. |
+| `agent-hidden`, `agent-interrupt` · interactive | A delivered kickoff, original busy pane and queued follow-up, then confirmed hidden AppKit window after Command-W before deadline or SIGINT. |
+| `profiles-timeout`, `profiles-interrupt` · interactive | Two live packaged panes on separate profile sockets with delivered kickoffs, then confirmed hidden AppKit window after Command-W before deadline or SIGINT. |
+
+### Portable owners and targeted commands
+
+Start with the cheapest affected layer. Run browser changes in the implicated
+scripts, and shared page or smoke harness changes with `make smoke-full`. For
+runner and permission changes, start with `node --test qa/desktop/*.test.mjs`.
+Any targeted interactive command below needs the same operator permission.
+
+| Change | Primary checks for portable behavior | Packaged follow-through |
+| --- | --- | --- |
+| Board CRUD and UI, Markdown, modals, ordering and drag | `make smoke SMOKE_EXTRA=smoke,projects,collapse,refresh,conversation`. Includes multiline text, Escape, outside/inside click, keyboard reorder and bounds, cross-lane moves and persisted collapse. API checks include `TestProjectAPI`, `TestCardAPI`, `TestSettingsAPI`, `TestPageGetsABindingAndNothingElseDoes` and `TestMissingOrForgedBindingIsRefusedBeforeAnyHandler` in `./cmd/lunar`. | `make qa-mac QA_MAC_JOB=run` for custom-scheme transport. `make qa-mac-interactive QA_MAC_JOB=parity` for WebKit drag and native controls. |
+| Composer, launcher, decisions, drafts, runs and history | `make smoke SMOKE_EXTRA=launcher,composer,conversation,history,resume,decisions`. Covers trust/hold, Return and expansion, refusal/retry, isolated drafts, exact history and ended view. `go test ./internal/launch ./internal/desktopenv ./internal/profile ./internal/runs` covers queue, exact typed messages, restart, tool resolution and exclusion. | `make qa-mac-interactive QA_MAC_JOB=agent` for pane and window lifecycle. Use `parity` for Quit draft/alert or AppKit key changes. |
+| Picker, navigation, files, sign-in and notifications | `make smoke SMOKE_EXTRA=folders,conversation,onboarding,notifications`. `go test ./internal/desktop ./internal/fileopen ./cmd/lunar` includes `TestFolderPanelAnswers`, `TestFolderPanelDismissed`, `TestExternalURL`, `TestDecide`, `TestHowFilesOpen`, `TestOpenFileAPI`, `TestClickWaitsForTheAppAndThePage` and `TestClickOnStaleTargets`. | `make qa-mac-interactive QA_MAC_JOB=parity` and the affected hardened job for native code. |
+| Profiles, transfer and deletion | `make smoke SMOKE_EXTRA=profiles` covers the Mac page with API doubles, including the badge/menu, keyboard, validation, cancellation, repeat submissions, transfer and Settings errors. `go test ./cmd/lunar ./internal/profile ./internal/desktop` covers `TestSwitchRefusesOldPagesEvenWhenTheirBoardIsShownAgain`, `TestPendingRequestsStayOnTheirBoardAcrossASwitch`, `TestIdenticallyNumberedRunsOfTwoProfiles`, `TestImportRefusals`, `TestImportSelectionExpiresAndSourceIsRevalidated`, `TestImportFailureCleansUpAndKeepsTheCurrentBoard`, `TestExportIsIndependentAndTheCLIServesIt`, `TestExportRapidEditThenExportKeepsTheLastText`, `TestExportRefusesUnsafeDestinations`, `TestExportFailureHalfwayLeavesNothingAndTheBoardUsable`, `TestDeleteRefusesAnyLiveAgentAndNeverEndsOne`, `TestDeleteRacingASwitchOrAnotherDeleteChangesAtMostOneThing`, `TestDeleteDefaultAfterSwitchingSurvivesARestart` and `TestDeleteOrphanCleanupRequiresWarnedOptIn`. | `make qa-mac-interactive QA_MAC_JOB=profiles` or `make qa-mac-interactive QA_MAC_JOB=transfers`. |
+| SSH UI, transport and relay | `make smoke SMOKE_EXTRA=remote-add,ssh-journey` covers doubled consent/readiness/setup, remote viewer and selection. `make ssh-journey` covers cold restart, cut transport, exact resync, unchanged pane identities and failure/interrupt cleanup. `make ssh-providers` covers real file read, readiness, queued decisions and reconciliation over real OpenSSH in disposable local Docker. | `make qa-mac-interactive QA_MAC_JOB=ssh` and `make qa-mac-interactive QA_MAC_JOB=ssh-hardened`. Authorized remote host readiness is a separate operator operation. [Remote QA](remote/README.md#authorized-linux-host-readiness) |
+| Release ZIP and permissions | `make release-check` builds and inspects the release dry run. `make release-test` doubles Apple signing and notarization services. | Both hardened jobs and M8. |

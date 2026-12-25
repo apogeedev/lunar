@@ -1,62 +1,67 @@
 # Checks of the Mac app
 
-The desktop journeys drive the packaged Mac app in its own window and WebKit
-against temporary data roots. They can display windows and take focus, including
-when launched with `open -g`.
+## Unattended checks
 
-`make qa-mac` currently reports that background Mac QA is unavailable. The Node
-runner exits 2 and Make returns a nonzero result before any fixture setup.
-Unavailability provides no native test evidence. For unattended verification,
-run the relevant headless checks and the launch gate tests:
+`make qa-mac` runs the packaged, hidden WKWebView journey and its blocked-agent
+and page-deadline failures. The journey uses a signed fixture-only accessory app
+with a private bundle ID. AppKit guards arm before the app starts and an external
+workspace observer runs from before launch through cleanup. Unexpected activation,
+display, modal calls or missing observation fail the job. A build or preflight
+failure stops that job without a visible retry.
 
 ```sh
-node --test qa/desktop/mode.test.mjs
+node --test qa/desktop/*.test.mjs
+make qa-mac
+make qa-mac QA_MAC_JOB=run
+make qa-mac QA_MAC_JOB=run-agent
+make qa-mac QA_MAC_JOB=run-page
 ```
 
-Dispatch, review, retry, a detected Mac, a TTY, and a release task alone never
-authorize foreground checks. Agents and reviewers should record native checks
-that require a separately agreed operator session as pending in the card.
+Use the Node tests first for runner or guard changes. The direct hidden entry is
+`node qa/desktop/run.mjs`, with optional `--fail=agent` or `--fail=page`.
+`node qa/desktop/hidden-probe.mjs` is a diagnostic for the underlying hidden
+driver and observer. The normal run already checks its idle sample, persistent
+settings and localStorage, restart, and controlled missing-root startup failure
+using the same build. Browser smoke and Go and web unit tests stay unattended.
 
 ## Operator session
 
-When an operator explicitly chooses to run foreground release checks, use the
-following commands from the checkout:
+Agents and reviewers need explicit operator permission for the specific session
+before starting a foreground fixture. That includes a release task. Arrange
+the session separately, then run from the checkout:
 
 ```sh
-npm ci --prefix qa/smoke
+npm ci --prefix qa/smoke --no-audit --no-fund
 make qa-mac-interactive
-node qa/desktop/parity.mjs --interactive --hardened
+make qa-mac-interactive QA_MAC_JOB=parity-hardened
+make qa-mac-interactive QA_MAC_JOB=ssh-hardened
 ```
 
-The Make target runs `run.mjs`, `agent.mjs`, `parity.mjs`, `profiles.mjs`,
-`transfers.mjs` and `ssh.mjs`, then six injected failures. The summary reports
-each run's exit status, checks and elapsed time. To run just the six regular
-journeys, use `node qa/desktop/all.mjs --interactive`. Leave the Mac's keyboard
-and focus alone during the run. The [manual checklist](MANUAL.md) covers
-operator checks outside the automated journeys.
+The regular foreground jobs are `agent`, `parity`, `profiles`, `transfers` and
+`ssh`. The Make target also runs `agent-hidden`, `agent-interrupt`,
+`profiles-timeout` and `profiles-interrupt`. Select one with
+`make qa-mac-interactive QA_MAC_JOB=<job>`. The equivalent aggregate command is
+`node qa/desktop/all.mjs --interactive --job=<job>`. Omit both the selector and
+`--failures` from a direct aggregate invocation to run its regular jobs.
+Leave the Mac’s keyboard and focus alone during the session.
 
-Use the exact standalone `--interactive` flag once on any direct foreground
-invocation. It can go before or after the script's existing option, such as
-`--hardened` or `--fail=page`. The aggregate forwards it to each selected child.
-The flag applies only to that invocation, with no environment equivalent.
-Unknown options and conflicting modes exit 2.
+Pass `--interactive` exactly once to a direct foreground entry point. It can
+precede or follow its option, such as `--hardened`. Mode and option mismatches
+exit 2. The flag applies to the invocation, including explicitly selected
+aggregate children. The release evidence is the union of the quiet suite,
+foreground suite, both hardened checks and the [manual checklist](MANUAL.md).
+A quiet pass records only the hidden jobs.
 
-For an independently authorized remote readiness check that includes the Mac
-fixture, use `node qa/remote/host-readiness.mjs --mac --interactive` or
-`node qa/remote/host-readiness.mjs --installed --interactive`, with the
-prerequisites in the [remote QA guide](../remote/README.md). Browser-only
-readiness uses neither flag.
-
-A single journey can be run with `node qa/desktop/run.mjs --interactive`. The
-older documentation estimates a warm build at a few seconds and this journey
-at roughly 10 seconds more. The browser-only `make smoke` and `make smoke-full`
-have no packaged-app dependency.
+The separate [authorized host checks](../remote/README.md#authorized-linux-host-readiness)
+require an approved SSH destination. Their Mac variants also require an
+operator session and `--interactive`. The local `ssh` and `ssh-hardened` jobs
+use disposable Docker labs.
 
 ## Requirements
 
 - What [tools/app.sh](../../docs/MACOS_APP.md#requirements) needs: a Mac with Apple
   silicon, Go, the Xcode command line tools and a Git checkout
-- `tmux` and Node 20+. The transfer and SSH journeys in `make qa-mac-interactive` also use
+- `tmux` and Node 20+. The transfer journey also uses
   `playwright-core` (`npm ci --prefix qa/smoke`) and a local Chromium or Chrome
   (set `CHROME_PATH` if needed). The app and CLI use fixture tools.
 - The SSH journey in `make qa-mac-interactive` also needs a running Docker engine, the
@@ -68,26 +73,17 @@ If one is missing, or on another system, it prints `qa/desktop: not run:` with t
 reason and exits 2 before it makes anything. It exits 1 if a check failed, and 0
 only if all passed.
 
-## What it checks
+## Hidden packaged WebKit journey
 
-- Overview renders at `wails://localhost/`, with the version and commit built
-- A project and a card, made with the page's own controls, read back
-- PUT (the permission mode) and DELETE (archiving a project), and refusals of both
-- The profile binding: a request without it, with an altered or made-up one, or
-  with that of a page from before a restart is refused (403 `binding_required` or
-  `binding_invalid`) and changes nothing, a session token does not stand in for it,
-  and the page's own is accepted
-- The session token: refused without it, and a conversation started and ended
-  through the page. The agent is the app's own executable in its other role, in a
-  pane of the run's own tmux server, and gets the prompt unchanged.
-- `crypto.randomUUID` and Web Locks in this origin
-- Quit, then the board, setting, run and `localStorage` after opening the app again
-- The app listens on no TCP port, before, during and after the agent's run
-
-Clicks and typing are events made by a script, not the system's. It does not test
-the mouse, the keyboard, menus, focus or what the window looks like. Nor do they
-test browsing in the folder panel or pressing its button: a panel cannot be driven
-from inside the app, so the driver replaces its answer.
+`run` checks the secure `wails://localhost/` origin, build version and commit,
+private home and board catalog, fixture-only runtime discovery and absence of TCP
+listeners. It checks the page's Web Locks and UUIDs, custom-scheme Unicode
+POST/GET and PUT/DELETE, session and binding refusal, and page errors. It checks
+the installed empty AppKit menu, hidden window and zero attached folder panels.
+The idle sample asserts zero Overview polling and reports timer delay as a
+measurement. The same bundle verifies Quit, settings and localStorage on restart,
+and failure with no private root. The two injected runs use real fixture tmux
+panes through the same hidden launch and observer paths.
 
 ## The agent journey
 
@@ -95,10 +91,8 @@ from inside the app, so the driver replaces its answer.
 node qa/desktop/agent.mjs --interactive
 ```
 
-Estimated at a little over a minute, with a 35-second hidden wait. It needs
-`/usr/bin/sandbox-exec` besides the requirements above. Unlike `run.mjs`, **it brings
-its window to the front** to close and restore it; do not type or switch apps while
-it runs. It covers, with the fixture agent in a real tmux pane:
+The 35-second hidden interval gives App Nap an opportunity before delivery. The
+job needs `/usr/bin/sandbox-exec` and uses a key window for close and restore. It covers, with the fixture agent in a real tmux pane:
 
 - Without runtimes and tmux, what Settings, the launcher and Start say, and that no
   run is made
@@ -138,44 +132,28 @@ node qa/desktop/agent.mjs --interactive --fail=interrupt  # SIGINT with the wind
 node qa/desktop/parity.mjs --interactive
 ```
 
-Estimated at 75 seconds. It brings its window to the front and types into it: do not type
-or switch apps while it runs. With `--hardened` it signs its app ad hoc with the
-hardened runtime first, as [docs/MACOS_RELEASE.md](../../docs/MACOS_RELEASE.md#checking-the-hardened-runtime)
-asks after changes to native code. It goes through what `make smoke-full` checks in a
-browser, in the app's WebKit, and what the app adds:
+With `--hardened`, it signs the fixture ad hoc with hardened runtime before
+launch and also signs the replacement build. One seeded board feeds the
+WebKit and AppKit checks:
 
-- Projects typed in and entered, Escape to cancel; a card dragged to another lane
-  and column; a project dragged by its handle, then moved with ↓ and ↑; a lane
-  collapsed and expanded
-- Card details: Markdown (heading, list, code, a web link, a file link), closed by
-  Escape, × and a click outside
-- Editing: typing, Backspace, Command-A, Shift-Return
-- The menus: Command-, for Settings, Command-[ and Command-] for Back and Forward,
-  also from a run's history entry back to its card
-- Links: web and mail links that open a window go to `open`; a link in the same
-  window, credentials, other mail fields, `file:`, other schemes, `window.open`,
-  `location.href`, a frame from elsewhere and a link in a frame open nothing, and
-  the page stays
-- The folder panel: one at a time (`picker_busy`), Cancel adds nothing, a chosen
-  folder is registered
-- Linked files: a document in its app, a script in the editor (`-t`), other files
-  and folders in Finder (`-R`); a symlink or `..` out of the folder, a missing file,
-  a relative path without a run and a missing or stale session are refused
-- Launcher and conversation: Return sends, Shift-Return adds a line, a follow-up
-  from the composer, End session, the run's history entry and its link
+- A synthetic WebKit `DataTransfer` moves a real card through the packaged
+  page's handler and persists the change.
+- AppKit routes typing, Backspace, Command-A and Shift-Return to the WebKit
+  textarea, and Command-comma and Command-brackets through the menu.
+- The native navigation delegate handles new windows, same-window links,
+  frame origins and refused targets. The system opener recorder captures
+  permitted web, mail and file opens.
+- A real attached folder panel confirms Cancel and a selected path, and
+  rejects a second concurrent picker request.
 - Unsent text: New card text typed right before Quit is there after it, cleared
   text stays gone, a launcher prompt and folder are kept, a conversation's unsent
   text lasts only until Quit
 - Quit with text too long to keep: the app's alert says so, Cancel keeps the app
   and the text, and the next Quit saves the shortened text
-- A selection request on a run: its choices, and an answer that nobody takes kept
-  in view as a failure
-- Sign-in: a signed-out fixture CLI, Open sign-in handing its page to `open`, the
-  code, Ready
+- A signed-out Claude fixture hands its URL to the opener, then cancels.
 - Notifications: both switches, asked once, kept; with the window hidden by
   Command-W one "Needs your input" and one "Agent finished", each once and for its
   card; a click shows the window on that conversation; nothing while in front
-- A second app on an unrelated data root shows none of it
 - The app replaced by a new build that reports another version, as an update does:
   the board, unsent text and switches are still there
 
@@ -209,15 +187,14 @@ What stands for what, beyond the list under [the agent journey](#the-agent-journ
 node qa/desktop/profiles.mjs --interactive
 ```
 
-Estimated at a minute and a half. It brings its window to the front and posts keys to it: do not
-type or switch apps while it runs. It builds the fixture app with the doubles of
+The journey uses a key window and builds the fixture app with the doubles of
 `parity.mjs`, and starts from a board that a `-tags fixture` command line build
 made on the data root, with a project, a card and an ended run. It covers:
 
 - The upgrade: that board is `Default`, with its history
-- The header's badge (letter, colour, tooltip and label, far right), the menu
-  (order, check, "Create new profile...") and the creation form, by keyboard:
-  blank, duplicate and too long names, Escape, focus return, and the new board
+- The profile badge and new board after a real switch and reload. Chromium’s
+  Mac-profile doubles cover form validation, ordering, focus and keyboard
+  navigation.
 - A real tmux agent on each of two boards, each on its board's own server
 - A third profile imported from a copy of the old folder, so with the same card
   and run IDs: its own drafts and switches, and a notification click opens the
@@ -270,18 +247,11 @@ desktop draft and selected folder. The saved SSH alias requires fresh consent.
 The original CLI board, desktop profile and exported copy are checked for
 independent edits.
 
-Refusals cover duplicate names, empty and bdd-only folders, a running CLI, a
-stopped CLI with a live fixture agent, corrupt SQLite, links in database paths,
-managed path overlap through an alias, a changed source and a destination that
-appears after preview. The journey checks cancellation feedback, no partial
-profile or transfer directories, and preservation of the colliding output.
-It checks deletion guards for the current board, including when it is the only
-one, and for an inactive live board. It exports and deletes inactive Default,
-cancelling deletion once, then relaunches and verifies the remaining profiles
-and copies. After checking that deletion removed the legacy root, the journey
-recreates an empty directory for the fixture app's WebKit home. Relaunch checks
-that the directory has no board data and the catalog has no Default. The older
-journey checks upgrade of an existing Default.
+The Go transfer and deletion tests cover duplicate names, corrupt sources,
+running CLI and live agents, unsafe destinations, stale selection, cancellation,
+copy failure, and inactive Default deletion across restart. The traceability
+matrix names the exact owners. The packaged journey retains the native picker
+and the live page’s draft and folder selection through the CLI round trip.
 
 The driver answers the app's native folder panel. Real chooser interaction,
 macOS protected-path permissions and their persistence across launches are
@@ -291,10 +261,11 @@ checks the CLI and board sockets as well as the app and its files.
 
 ## How it works
 
-The app is the `fixture` variant of `tools/app.sh` with one file added by Go's
+Both the `fixture` and `fixture-hidden` variants of `tools/app.sh` use a file added by Go’s
 `-overlay`: [`testdata/driver.go`](testdata/driver.go). It connects to a Unix socket
-in a private directory and runs scripts in the page for `run.mjs`. No other build
-contains it, and Lunar itself has no such entry. The page is the one that ships.
+in a private directory. The hidden driver accepts named page probes and a narrow
+list of custom-scheme API requests. Native input, dialogs, arbitrary evaluation
+and LaunchServices reopen are gated to the interactive driver.
 
 `parity.mjs` and `profiles.mjs` build their app with two more files and two changed lines, made the
 same way from [`testdata/qa_open.go`](testdata/qa_open.go) and
@@ -302,11 +273,12 @@ same way from [`testdata/qa_open.go`](testdata/qa_open.go) and
 the lines they change are gone. They act only when the run sets
 `LUNAR_QA_SYSTEM_OPEN` and `LUNAR_QA_NOTIFY`.
 
-`open` starts the app, so LaunchServices does, but with a `PATH`, `HOME` and tool
-path given by the run. Finder gives an app none of these.
+Interactive jobs use LaunchServices with a fixture-provided `PATH`, `HOME` and
+tool path. Hidden jobs execute the uniquely identified bundle binary directly
+from the private run directory.
 
 Each run has a bundle identifier, home, data root, WebKit storage and tmux socket
-of its own, so several can run at once. Fake `claude`, `codex`, `opencode`,
+of its own. The aggregate runs jobs serially. Fake `claude`, `codex`, `opencode`,
 `osascript` and `open` come first on the search path: no provider is contacted, no
 script reaches macOS and no address leaves the app. "Add folder…" opens the app's native panel, which the driver
 answers with the run's folder. `harness.mjs` has all of this, for further scripts
@@ -331,25 +303,25 @@ So a check's request goes through the harness, never a bare `fetch`:
 - A script that must call `fetch` inside `app.evaluate` reads the meta itself, as
   `parity.mjs` does for `/api/folders/pick`.
 - A genuinely stale binding (409 `stale_profile`, after a board switch or A, B, A)
-  needs a switch, which `profiles.mjs` does. In `run.mjs` "stale" is the binding of a page from before a restart (403
-  `binding_invalid`, the signing secret being the process's).
+  needs a switch, which `profiles.mjs` does. `agent.mjs` checks the binding
+  from before a restart (403 `binding_invalid`).
 
 ## Failures and cleanup
 
 Every wait has a limit, and each journey one of 8 minutes, `parity.mjs` 10 and
 `ssh.mjs` 12. Unexpected failures print sanitized diagnostics from the page
-and the app. In a separately agreed operator session, run the six failure
-probes after the success journeys with `node qa/desktop/all.mjs --interactive --failures`,
-or run one script directly with `--interactive` and its option below.
+and the app. Run the two hidden failures with `make qa-mac`. Run the other
+four with `make qa-mac-interactive` in a separately agreed operator session.
+The table gives options for direct runs.
 
 | Script and option | Prerequisite | Exact error |
 | --- | --- | --- |
 | `run.mjs --fail=agent` | The packaged fixture pane reaches the scripted blocked screen and stays live without receiving its kickoff. | `waited 15000 ms for the agent to get the prompt` |
 | `run.mjs --fail=page` | The fixture pane receives its kickoff and WKWebView starts the deadline probe. | `the script did not finish in time` (the driver's 3 s evaluation deadline) |
-| `agent.mjs --fail=hidden` | AppKit reports a hidden window. The live pane has received its kickoff and stays busy with a follow-up queued. | `waited 15000 ms for delivery while hidden` |
-| `agent.mjs --fail=interrupt` | The same live pane, busy queue and hidden AppKit window are established before SIGINT. | `interrupted by SIGINT` |
-| `profiles.mjs --fail=timeout` | Two seeded profiles have a live packaged pane and a delivered kickoff each, on separate tmux servers. AppKit reports the window hidden before and after the wait. | `waited 3000 ms for something that never comes (--fail=timeout)` |
-| `profiles.mjs --fail=interrupt` | Both independent panes are live and AppKit reports the window hidden before SIGINT. | `interrupted by SIGINT` |
+| `agent.mjs --interactive --fail=hidden` | AppKit reports a hidden window. The live pane has received its kickoff and stays busy with a follow-up queued. | `waited 15000 ms for delivery while hidden` |
+| `agent.mjs --interactive --fail=interrupt` | The same live pane, busy queue and hidden AppKit window are established before SIGINT. | `interrupted by SIGINT` |
+| `profiles.mjs --interactive --fail=timeout` | Two seeded profiles have a live packaged pane and a delivered kickoff each, on separate tmux servers. AppKit reports the window hidden before and after the wait. | `waited 3000 ms for something that never comes (--fail=timeout)` |
+| `profiles.mjs --interactive --fail=interrupt` | Both independent panes are live and AppKit reports the window hidden before SIGINT. | `interrupted by SIGINT` |
 
 Each probe uses one fixture app build and initial launch, with an offline seed
 and bound API requests for setup. The agent probes skip the 35-second observation
@@ -386,37 +358,66 @@ and files under the run's directories and bundle identifier.
 
 ## Packaged SSH journey
 
+In a separately agreed operator session:
+
 ```sh
-npm ci --prefix qa/smoke --no-audit --no-fund
 node qa/desktop/ssh.mjs --interactive
 node qa/desktop/ssh.mjs --interactive --hardened
 ```
 
-The SSH journey also runs in `make qa-mac-interactive`. Leave the Mac's keyboard and window
-focus alone while the journey is running.
-
-The fixture app uses LaunchServices, WKWebView, the native folder panel and
-Command-W. It ships the production relay binaries and uses OpenSSH to deploy to
-a private loopback-published Linux container. The CLI leg opens a separate local
-board in Chromium and uses the same disposable SSH host. The journey's SSH
-wrapper selects only the lab's pinned config and records connection starts. A
-fixture CLI supplies the sign-in code exchange and agent turns. The panel
-selection, system URL opener, notification delivery and notification clicks use
-the desktop fixture driver. The [manual checklist](MANUAL.md) covers the OS and
+The fixture uses LaunchServices, WKWebView, the native folder panel and
+Command-W. It checks both production Linux relay payloads in the signed bundle
+and compares the deployed binary's digest in a private loopback-published
+OpenSSH container. The SSH wrapper selects the lab's pinned config and records
+connection starts. A fixture CLI supplies the sign-in exchange and agent turns.
+The driver supplies chooser answers, and recorders handle system URL opens and
+Notification Center. The [manual checklist](MANUAL.md) covers the system and
 provider steps.
 
-The two desktop profiles share an alias and a card ID. The test checks consent
-and authority after import, independent supervisors and panes, missing and
-signed-out tools, viewer contents, hidden queue delivery, notification routing,
-cold transcript recovery, and the explicit abandonment required to delete a
-profile with pending remote cleanup.
+The two profiles share an alias and card ID. A cold import requires fresh
+authorization. Idle startup, import, launcher and Targets keep the connection
+log unchanged until an explicit **Check again** restores the non-default model.
+The source and copy retain independent selections and drafts. A real queue
+crosses the relay while Command-W hides the window, and the notification
+callback routes to the source profile. A real partition raises an orphan cleanup
+warning and explicit abandonment leaves the sibling pane intact. Teardown
+checks owned processes, board sockets, containers, networks and files.
+Use `make smoke SMOKE_EXTRA=remote-add,ssh-journey` for browser UI and
+`make ssh-journey` or `make ssh-providers` for the broader real transport matrix.
 
-Normal Quit must finish without an alert. Cold restarts check the second
-registered local folder, the remote target, and the unsent draft without
-reselecting. The SSH connection log must stay unchanged during idle restore,
-including when the restored launcher is open. After an explicit **Check again**,
-the launcher must show the saved runtime and non-default model for that machine.
-Switching profiles checks the copy's own local selection and draft. The parity
-journey still exercises the deliberate save-error alert. Teardown stops the app
-and CLI, removes the owned lab containers, and checks for leftover processes and
-files.
+## Measuring suite costs
+
+The aggregate reports wall time per job and total. Each job records bundle, CLI
+and seed build attempts, app launches and relaunches, and cleanup time.
+Bundle setup includes compiling the observer in hidden mode. Cleanup includes
+the lazy tmux teardown helper build. Hidden jobs report whether the workspace
+observer completed and how many native launches were verified.
+
+The following source counts compare regular jobs against
+`24bc7a0ad6a501ce9393210f34116c5d434ec01e`. They count packaged launches and
+second-instance attempts, including the new controlled startup failure.
+
+| Job | Baseline starts | Current starts | Current mode |
+| --- | ---: | ---: | --- |
+| run | 2 | 3 | Hidden |
+| agent | 5 | 5 | Interactive |
+| parity | 5 | 3 | Interactive |
+| profiles | 5 | 3 | Interactive |
+| transfers | 2 | 1 | Interactive |
+| ssh | 6 | 4 | Interactive |
+| Total | 25 | 19 | 16 interactive, 3 hidden |
+
+The success-path count excludes the six injected jobs and the two hardened
+variants. Two injections move the 15 s blocked-agent and 3 s page deadlines
+off the foreground path. Transfers removed two CLI build/launch calls and
+sixteen chooser opens. SSH removed one separate CLI and Chromium launch and
+keeps one lab per run. Agent success keeps the 35 s quiet and 5 s closed
+observations and removes two 5 s settling sleeps by waiting for durable receipts.
+The hidden success run reuses one build for its restart and missing-root
+failure. The injections retain private builds, roots and bundle IDs. Hardened
+and replacement builds retain their own signing and identity requirements.
+
+Record actual elapsed time and build/launch counts with the test result.
+Foreground and full desktop savings need measurements from a separately agreed
+operator session. The source counts provide no wall-time estimate. Report the
+Go and browser times separately when measuring coverage moved to those layers.

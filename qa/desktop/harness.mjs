@@ -5,12 +5,13 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir, userInfo } from "node:os";
+import { performance } from "node:perf_hooks";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { processesNaming, settle, stopTmux, until } from "../smoke/harness.mjs";
 import { buildMonitor, gradeHiddenExit, HiddenMonitor, spawnHidden } from "./hidden-monitor.mjs";
-import { requireInteractive } from "./mode.mjs";
+import { isHidden, requireInteractive } from "./mode.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const checkout = resolve(here, "../..");
@@ -68,11 +69,13 @@ const protectedByMacOS = (path) => /^com\.apple\.WebKit\.\w+\+/.test(basename(pa
   && execFileSync("/usr/bin/stat", ["-f", "%Sf", path], { encoding: "utf8" }).includes("sunlnk");
 
 const hidden = Symbol("focused hidden fixture probe");
-const hiddenOps = new Set(["window", "quit", "probe", "panels"]);
+const hiddenOps = new Set(["window", "quit", "probe", "panels", "environment"]);
 
 export class Desktop {
   static forHiddenProbe() { return new Desktop({ mode: hidden }); }
 
+  #activities = [];
+  #observedExits = 0;
   #monitor;
   #hiddenAttempt;
   #hiddenBuild = false;
@@ -90,7 +93,7 @@ export class Desktop {
   #externalRoots = new Set();
 
   constructor({ mode, temporaryDirectory = tmpdir() } = {}) {
-    this.#mode = mode;
+    this.#mode = isHidden(mode) ? hidden : mode;
     // The space is deliberate: users have them in paths.
     this.work = realpathSync(mkdtempSync(join(temporaryDirectory, "lunar desktop-")));
     this.name = basename(this.work);
@@ -139,8 +142,38 @@ export class Desktop {
 
   #open() { if (this.#closed) throw new Error("the run is over"); }
 
+  async #measure(name, task) {
+    const start = performance.now();
+    let ok = false;
+    try {
+      const result = await task();
+      ok = true;
+      return result;
+    } finally {
+      this.#record(name, start, ok);
+    }
+  }
+
+  #record(name, start, ok) {
+    this.#activities.push({ name, ms: Math.round(performance.now() - start), ok });
+  }
+
+  buildHelper(name, args, options) {
+    const start = performance.now();
+    let ok = false;
+    try {
+      const result = execFileSync("go", ["build", ...args], { cwd: checkout, ...options });
+      ok = true;
+      return result;
+    } finally {
+      this.#record(name, start, ok);
+    }
+  }
+
   // Run the actual folder-based entry point and remember its board for teardown.
-  async launchCLI(root) {
+  launchCLI(root) { return this.#measure("CLI build and launch", () => this.#launchCLI(root)); }
+
+  async #launchCLI(root) {
     this.#open();
     if (this.#cli) throw new Error("stop the previous CLI first");
     if (dirname(root) !== this.work || realpathSync(root) !== root) throw new Error("expected a board directly under the private run directory");
@@ -199,7 +232,9 @@ export class Desktop {
   // and LUNAR_QA_NOTIFY switch on.
   // With `version`, the executable reports that version instead of the
   // checkout's. `to` is where the app goes, by default this.bundle.
-  async build({ doubles = false, version, to = this.bundle, ms = 300000 } = {}) {
+  build(options) { return this.#measure("bundle build and setup", () => this.#buildBundle(options)); }
+
+  async #buildBundle({ doubles = false, version, to = this.bundle, ms = 300000 } = {}) {
     this.#open();
     const isHidden = this.#mode === hidden;
     if (isHidden) {
@@ -331,7 +366,9 @@ export class Desktop {
   // Opens the app through LaunchServices, as Finder does but behind the other
   // windows, and waits until its driver connects. With a `sandbox` profile the
   // executable is instead run under sandbox-exec, without LaunchServices.
-  async launch(options = {}) {
+  launch(options) { return this.#measure("app launch", () => this.#launch(options)); }
+
+  async #launch(options = {}) {
     if (this.#mode === hidden) {
       if (Object.keys(options).length) throw new Error("hidden launch takes no options");
       return this.#launchHidden();
@@ -366,7 +403,7 @@ export class Desktop {
   // Deliberately fail desktopProfile without touching the user's profile.
   async probeStartupFailure() {
     if (this.#mode !== hidden) throw new Error("expected a hidden probe");
-    await this.#launchHidden(true);
+    await this.#measure("app startup failure launch", () => this.#launchHidden(true));
   }
 
   async #launchHidden(startupFailure = false) {
@@ -387,7 +424,7 @@ export class Desktop {
     connected.catch(() => {});
     const env = this.#environment(startupFailure ? { LUNAR_DESKTOP_ROOT: undefined } : {});
     try {
-      const attempt = this.#hiddenAttempt = spawnHidden(this.binary, env, this.log);
+      const attempt = this.#hiddenAttempt = spawnHidden(this.binary, env, this.log, this.work);
       attempt.log = this.log;
       attempt.startupFailure = startupFailure;
       if (startupFailure) {
@@ -426,6 +463,7 @@ export class Desktop {
       const timer = setTimeout(() => attempt.child.kill("SIGKILL"), 22000);
       try {
         gradeHiddenExit(await attempt.exited, attempt.log, attempt.startupFailure);
+        this.#observedExits++;
       } finally {
         clearTimeout(timer);
         this.#hiddenAttempt = null;
@@ -447,7 +485,7 @@ export class Desktop {
   async secondLaunch() {
     requireInteractive(this.#mode);
     this.#open();
-    await this.#launchServices(["-n", "-W"], this.#environment({ LUNAR_QA_SOCKET: undefined }), 20000);
+    await this.#measure("second app launch", () => this.#launchServices(["-n", "-W"], this.#environment({ LUNAR_QA_SOCKET: undefined }), 20000));
   }
 
   // Text fit for a log: no home directory, user name or run directory.
@@ -500,7 +538,14 @@ export class Desktop {
   // bounded. `check` gets one failure for each thing that had to be forced.
   async close(check, { beforeRemove, failOnForced = false } = {}) {
     this.#closed = true;
-    await settle(check, [
+    const start = performance.now();
+    let clean = true;
+    let monitored = false;
+    const checkFailure = (name, ok, detail) => {
+      if (!ok) clean = false;
+      check(name, ok, detail);
+    };
+    await settle(checkFailure, [
       ["the build stops", async () => {
         const building = this.#build?.pid;
         this.#stopBuild();
@@ -522,7 +567,11 @@ export class Desktop {
           this.#app?.disconnect();
           await this.finishHidden();
         }, 24000],
-        ["workspace monitoring completes without activation", () => this.#monitor?.finish(), 6000],
+        ["workspace monitoring completes without activation", async () => {
+          if (!this.#monitor) return;
+          await this.#monitor.finish();
+          monitored = true;
+        }, 6000],
       ] : []),
       // An app that never connected is stopped here, before its tmux server.
       ["no app is left", async () => {
@@ -546,7 +595,7 @@ export class Desktop {
       }],
       ["the socket closes", () => { this.#server?.close(); }],
       ["LaunchServices forgets the app", async () => {
-        if (existsSync(this.bundle)) await run(lsregister, ["-u", this.bundle], { timeout: 10000 }).catch(() => {});
+        if (this.#mode !== hidden && existsSync(this.bundle)) await run(lsregister, ["-u", this.bundle], { timeout: 10000 }).catch(() => {});
       }],
       ...(beforeRemove ? [["external resources are removed", beforeRemove, null]] : []),
       ["its files are removed", async () => {
@@ -556,6 +605,20 @@ export class Desktop {
         }
       }],
     ]);
+    this.#record("cleanup", start, clean);
+    if (this.#mode === hidden && monitored && this.#observedExits > 0 && this.#observedExits === this.#launchCount) {
+      check("all hidden exits and workspace observation are verified", true);
+    }
+    console.log(`  fixture costs ${JSON.stringify({
+      mode: this.#mode === hidden ? "hidden" : "interactive",
+      bundleBuilds: this.#activities.filter(({ name }) => name === "bundle build and setup").length,
+      cliBuilds: this.#activities.filter(({ name }) => name === "CLI build" || name === "CLI build and launch").length,
+      helperBuilds: this.#activities.filter(({ name }) => name === "seed build").length,
+      appLaunches: this.#activities.filter(({ name }) => name.endsWith(" launch")).length
+        - this.#activities.filter(({ name }) => name === "CLI build and launch").length,
+      activities: this.#activities,
+      ...(this.#mode === hidden ? { launches: this.#launchCount, observedExits: this.#observedExits, monitored } : {}),
+    })}`);
   }
 }
 
@@ -584,7 +647,7 @@ export class App {
   #greeting = new Promise((ok) => { this.#greet = ok; });
 
   constructor(socket, mode) {
-    this.#mode = mode;
+    this.#mode = isHidden(mode) ? hidden : mode;
     this.#socket = socket;
     let buffer = "";
     socket.setEncoding("utf8");
@@ -629,7 +692,9 @@ export class App {
     return this.#ask({ op: "eval", script, seconds }, seconds);
   }
 
-  probe(step) { return this.#ask({ op: "probe", step }, 4); }
+  probe(step, argument) { return this.#ask({ op: "probe", step, argument }, 10); }
+
+  get hidden() { return this.#mode === hidden; }
 
   environment() { return this.#ask({ op: "environment" }, 5); }
 
@@ -748,6 +813,7 @@ export class App {
   // binding needs. It never renews or retries anything: a refusal is returned
   // as it is, so a stale request cannot be replayed on another board.
   async request(method, path, { body, headers, binding, timeoutMs = 30_000 } = {}) {
+    if (this.#mode === hidden) return this.probe("request", { method, path, body, headers, binding });
     // Keep long fetches in the page. WebKit can drop a pending evaluation's
     // completion handler before the fetch returns.
     const id = timeoutMs > 30_000 ? this.#next++ : null;

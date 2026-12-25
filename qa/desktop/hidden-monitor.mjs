@@ -51,10 +51,10 @@ export class HiddenMonitor {
   }
 }
 
-export function spawnHidden(binary, env, log) {
+export function spawnHidden(binary, env, log, cwd) {
   const fd = openSync(log, "wx", 0o600);
   try {
-    const child = spawn(binary, [], { env, stdio: ["ignore", fd, fd] });
+    const child = spawn(binary, [], { cwd, env, stdio: ["ignore", fd, fd] });
     const exited = new Promise((resolve) => {
       let error;
       child.once("error", (problem) => { error = problem; });

@@ -8,9 +8,9 @@ import { join } from "node:path";
 import { Desktop, checkout, listeners, unsupported } from "./harness.mjs";
 import { Lab, run, settle, sleep, until } from "../remote/harness.mjs";
 import { processesNaming, reporter, tmuxSocket } from "../smoke/harness.mjs";
-import { desktopInvocation } from "./mode.mjs";
+import { scenarioInvocation } from "./mode.mjs";
 
-const { mode, option } = desktopInvocation(["--hardened"]);
+const { mode, option } = scenarioInvocation("ssh");
 const hardened = option === "--hardened";
 const obstacle = unsupported();
 if (obstacle) {
@@ -439,7 +439,10 @@ async function journey() {
 
 let rejectStop;
 const stopped = new Promise((_, reject) => { rejectStop = reject; });
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => rejectStop(new Error(signal)));
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => {
+  process.exitCode = 1;
+  rejectStop(new Error(signal));
+});
 const timer = setTimeout(() => rejectStop(new Error("desktop SSH journey exceeded 12 minutes")), 720000);
 try {
   await Promise.race([journey(), stopped]);

@@ -6,10 +6,10 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { reporter, until } from "../smoke/harness.mjs";
 import { alive, checkout, Desktop, unsupported } from "./harness.mjs";
-import { desktopInvocation } from "./mode.mjs";
+import { scenarioInvocation } from "./mode.mjs";
 
 const limit = 10 * 60 * 1000; // of everything before the cleanup
-const { mode, option } = desktopInvocation(["--hardened"]);
+const { mode, option } = scenarioInvocation("parity");
 const obstacle = unsupported();
 if (obstacle) {
   console.error(`qa/desktop: not run: ${obstacle}`);
@@ -357,7 +357,7 @@ async function buildFixture(desktop) {
     check("the app has the hardened runtime", /flags=0x10002\(adhoc,runtime\)/.test(shown), desktop.sanitized(shown));
   }
   const seedBin = join(desktop.work, "seed");
-  execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: checkout, timeout: 240000 });
+  desktop.buildHelper("seed build", ["-o", seedBin, "./qa/smoke/seed"], { timeout: 240000 });
   return (command, id, events) => execFileSync(seedBin, [desktop.data, command, id], {
     input: events && JSON.stringify(events), encoding: "utf8", timeout: 30000, killSignal: "SIGKILL",
   }).trim();
@@ -435,7 +435,10 @@ const desktop = new Desktop({ mode });
 desktop.hardened = option === "--hardened";
 let stop;
 const stopped = new Promise((_, reject) => { stop = reject; });
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(new Error(`interrupted by ${signal}`)));
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => {
+  process.exitCode = 1;
+  stop(new Error(`interrupted by ${signal}`));
+});
 const timer = setTimeout(() => stop(new Error(`not finished within ${limit} ms`)), limit);
 try {
   await Promise.race([journey(desktop), stopped]);

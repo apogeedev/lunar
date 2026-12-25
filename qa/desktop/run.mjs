@@ -1,5 +1,6 @@
-// Checks the packaged Mac app in its own window. See README.md.
-//   node qa/desktop/run.mjs --interactive [--fail=agent|page]
+// Background-only packaged WKWebView checks. See README.md.
+//   node qa/desktop/run.mjs [--fail=agent|--fail=page]
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -8,10 +9,10 @@ import { join } from "node:path";
 import { reporter, tmuxSocket, until } from "../smoke/harness.mjs";
 import { alive, checkout, Desktop, listeners, openFiles, unsupported } from "./harness.mjs";
 import { buildSeed, checkBoardSockets, seedFolder, startFixtureAgent } from "./failure-fixture.mjs";
-import { desktopInvocation } from "./mode.mjs";
+import { scenarioInvocation } from "./mode.mjs";
 
 const limit = 8 * 60 * 1000; // of everything before the cleanup
-const { mode, option } = desktopInvocation(["--fail=agent", "--fail=page"]);
+const { mode, option } = scenarioInvocation("run");
 const fail = option?.slice("--fail=".length);
 const obstacle = unsupported();
 if (obstacle) {
@@ -26,19 +27,24 @@ const prompt = "Look at the notes\nand say ünïcode ✓";
 let injected = false;
 
 async function ready(app) {
-  await app.wait("the board", () => Boolean(document.querySelector('section.lane[aria-label="Unassigned"]')), null, 30000);
-  await app.evaluate(() => {
-    const errors = window.qaErrors = [];
-    const report = console.error;
-    console.error = (...args) => { errors.push(args.map(String).join(" ")); report(...args); };
-    window.addEventListener("error", (event) => errors.push(String(event.message)));
-    window.addEventListener("unhandledrejection", (event) => errors.push(String(event.reason)));
-  });
+  let overview;
+  assert.ok(await until(async () => {
+    try {
+      overview = await app.probe("overview");
+      return overview.board && overview.bound && overview.version && !overview.version.includes("…");
+    } catch { return false; }
+  }, 30000), "the bound WKWebView Overview did not become ready");
+  assert.deepEqual(await app.probe("ready"),
+    { ready: true, href: "wails://localhost/", secure: true, visibility: "hidden", webKit: true });
+  await assertHidden(app);
+  return overview;
 }
-const noPageErrors = async (app) => {
-  const errors = await app.evaluate(() => window.qaErrors);
-  check("no page errors", errors.length === 0, errors.join("; "));
-};
+
+async function assertHidden(app) {
+  assert.deepEqual(await app.window(), { window: 1, visible: 0, key: 0, miniaturized: 0, active: 0 });
+  assert.equal(await app.panels(), 0);
+  assert.equal(await app.probe("menuItems"), 0);
+}
 async function create(app, path, body, field) {
   const result = await app.request("POST", path, { body });
   if (result.status !== 201 || !result.body?.[field]) throw new Error(`POST ${path} returned ${result.status}`);
@@ -56,14 +62,31 @@ async function journey(desktop) {
   step("Overview");
   // One process for the custom-scheme transport, WebKit capabilities and host isolation.
   const app = await desktop.launch();
-  await ready(app);
-  const origin = await app.evaluate(() => `${location.href} ${isSecureContext}`);
-  check("the page has the app's origin, a secure context", origin === "wails://localhost/ true", origin);
-  check("it is the Mac app's page in WebKit", await app.evaluate(async () => (await import("/platform.js")).host === "mac" && Boolean(window.webkit?.messageHandlers) && !window.chrome));
+  const overview = await ready(app);
+  await app.probe("captureErrors");
+  check("it is the Mac app's page in hidden WebKit", overview.platform === "mac" && !overview.chrome);
   const version = readFileSync(join(checkout, "cmd/lunar/version.go"), "utf8").match(/^var Version = "(.*)"$/m)[1];
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: checkout, encoding: "utf8" }).trim().slice(0, 7);
-  await app.wait("the version", () => !document.querySelector("#build-version").textContent.includes("…"));
-  check("the left bar shows the version and commit built", (await app.text("#build-version")) === `v${version} (${head})`, await app.text("#build-version"));
+  check("the left bar shows the version and commit built", overview.version === `v${version} (${head})`, overview.version);
+
+  step("Hidden fixture boundaries and idle polling");
+  await assert.rejects(app.probe("unknown"), /unknown hidden probe step/);
+  for (const path of ["/api/folders/pick", "//example.invalid/api/board", "/api/board?extra=true"]) {
+    await assert.rejects(app.request("GET", path), /request forbidden/);
+  }
+  await assert.rejects(app.request("POST", "/api/cards/test/run", {
+    body: { runtime: "codex" },
+  }), /only the local fixture agent/);
+  await assert.rejects(app.key("Enter"), /explicit operator opt-in/);
+  await assert.rejects(app.evaluate(() => alert("unexpected")), /explicit operator opt-in/);
+  await assert.rejects(desktop.reopen(), /explicit operator opt-in/);
+  await assert.rejects(desktop.secondLaunch(), /explicit operator opt-in/);
+  assert.deepEqual(await app.probe("read"), { status: 200, mode: "auto" });
+  await app.probe("armTimer");
+  await new Promise((resolve) => setTimeout(resolve, 6500));
+  const timer = await app.probe("timer");
+  check("the hidden Overview stays quiet", timer.visibility === "hidden" && timer.boardReads === 0, JSON.stringify(timer));
+  console.log(`  hidden page timer sample: ${timer.delayMs ?? "no callback"} ms`);
 
   step("Isolation");
   const environment = await app.environment();
@@ -89,25 +112,9 @@ async function journey(desktop) {
   check("the app listens on no TCP port with the board open", ports.length === 0, ports.join());
 
   step("WebKit features the page relies on");
-  const ids = await app.evaluate(() => Array.from({ length: 50 }, () => crypto.randomUUID()));
+  const ids = await app.probe("uuids");
   check("UUIDs are random and well formed", new Set(ids).size === 50 && ids.every((id) => /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)), ids[0]);
-  const locks = await app.evaluate(async () => {
-    const order = [];
-    let release;
-    const held = new Promise((ok) => { release = ok; });
-    let taken;
-    const granted = new Promise((ok) => { taken = ok; });
-    const first = navigator.locks.request("qa", async () => { order.push("first"); taken(); await held; order.push("released"); });
-    await granted;
-    const refused = await navigator.locks.request("qa", { ifAvailable: true }, (lock) => lock === null);
-    const second = navigator.locks.request("qa", () => { order.push("second"); });
-    const during = await navigator.locks.query();
-    release();
-    await Promise.all([first, second]);
-    const after = await navigator.locks.query();
-    const named = (list) => list.filter((lock) => lock.name === "qa").length;
-    return { refused, order: order.join(), during: [named(during.held), named(during.pending)].join(), after: named(after.held) };
-  });
+  const locks = await app.probe("locks");
   check("Web Locks exclude, queue and release", locks.refused && locks.order === "first,released,second" && locks.during === "1,1" && locks.after === 0, JSON.stringify(locks));
 
   step("Custom-scheme request bodies, statuses and credentials");
@@ -116,9 +123,9 @@ async function journey(desktop) {
   const stored = (await app.request("GET", `/api/cards/${card}`)).body;
   check("POST and GET round-trip multiline Unicode", stored.description === description && stored.column === "draft");
 
-  const put = await app.request("PUT", "/api/settings/permission-mode", { body: { mode: "yolo" } });
+  const put = await app.probe("write");
   const permission = async () => (await app.request("GET", "/api/settings")).body.permissionMode;
-  check("PUT stores its body", put.status === 204 && (await permission()) === "yolo", String(put.status));
+  check("PUT stores its body", put === 204 && (await permission()) === "yolo", String(put));
 
   const token = (await app.request("GET", "/api/session")).body.token;
   const headers = { "X-Lunar-Session": token };
@@ -137,9 +144,21 @@ async function journey(desktop) {
   const gone = await app.request("DELETE", "/api/projects/no-such-project");
   check("DELETE of an unknown project returns the API error", gone.status === 404 && gone.body.error === "project_not_found");
 
-  await noPageErrors(app);
+  const errors = await app.probe("errors");
+  check("no page errors", errors.length === 0, errors.join("; "));
   await app.quit();
+  await desktop.finishHidden();
   check("Quit ends the app", !alive(app.pid));
+
+  step("Hidden restart and guarded startup failure");
+  const restarted = await desktop.launch();
+  await ready(restarted);
+  assert.deepEqual(await restarted.probe("read"), { status: 200, mode: "yolo" });
+  assert.equal(await restarted.probe("storage"), "stored");
+  await restarted.quit();
+  await desktop.finishHidden();
+  await desktop.probeStartupFailure();
+  check("the missing-root startup failure was observed", true);
 }
 
 async function failureProbe(desktop) {
@@ -148,6 +167,7 @@ async function failureProbe(desktop) {
   if (fail === "agent") writeFileSync(join(desktop.data, "fixture.claude"), "blocked");
   const app = await desktop.launch();
   const agent = await startFixtureAgent(desktop, app, desktop.data, folderId, prompt);
+  await assertHidden(app);
   if (fail === "agent") {
     const blocked = "The fixture waits for a choice in its terminal.";
     if (!(await until(async () => (await agent.interaction()).blocked === blocked, 10000))) {
@@ -161,13 +181,10 @@ async function failureProbe(desktop) {
   } else {
     await agent.kickoff();
     try {
-      await app.evaluate(() => {
-        window.qaDeadlineStarted = location.protocol === "wails:" && Boolean(window.webkit?.messageHandlers);
-        return new Promise((resolve) => setTimeout(resolve, 30000));
-      }, null, 3);
+      await app.probe("deadline");
     } catch (error) {
       if (error.message === "the script did not finish in time" && agent.live()
-        && await app.evaluate(() => window.qaDeadlineStarted === true, null, 3)) injected = true;
+        && await app.probe("deadlineStarted")) injected = true;
       throw error;
     }
   }
@@ -177,7 +194,10 @@ async function failureProbe(desktop) {
 const desktop = new Desktop({ mode });
 let stop;
 const stopped = new Promise((_, reject) => { stop = reject; });
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(new Error(`interrupted by ${signal}`)));
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => {
+  process.exitCode = 1;
+  stop(new Error(`interrupted by ${signal}`));
+});
 const timer = setTimeout(() => stop(new Error(`not finished within ${limit} ms`)), limit);
 try {
   await Promise.race([journey(desktop), stopped]);
@@ -193,7 +213,7 @@ stopped.catch(() => {}); // a signal from here on does not stop the cleanup
 step("Cleanup");
 const began = Date.now();
 const sockets = fail ? desktop.roots().map(tmuxSocket) : [];
-await desktop.close((name, ok, detail) => check(name, ok, detail && desktop.sanitized(detail)), { failOnForced: Boolean(fail) });
+await desktop.close((name, ok, detail) => check(name, ok, detail && desktop.sanitized(detail)), { failOnForced: true });
 check("no process of the run is left", desktop.processes().length === 0);
 if (fail) checkBoardSockets(desktop, sockets, check);
 const { files, kept } = desktop.leftovers();

@@ -42,7 +42,7 @@ func TestHiddenDriverRejectsInteractiveRequests(t *testing.T) {
 			t.Fatalf("%q: response = %+v, %v", op, answer, err)
 		}
 	}
-	for id, op := range []string{"eval", "key", "chooseFolder", "cancelFolder", "alert", "notificationClick", "environment", "unknown"} {
+	for id, op := range []string{"eval", "key", "chooseFolder", "cancelFolder", "alert", "notificationClick", "unknown"} {
 		assertDenied(id+1, op, "operation forbidden in a hidden fixture")
 	}
 	assertDenied(20, "probe", "unknown hidden probe step")

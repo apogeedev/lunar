@@ -1,35 +1,28 @@
-// The complete check of the Mac app: each journey of qa/desktop in turn, then,
-// with --failures, the runs that must fail and clean up. See README.md.
-//   node qa/desktop/all.mjs --interactive [--failures]
+// Run packaged jobs from one mode in sequence. See README.md.
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { unsupported } from "./harness.mjs";
-import { desktopInvocation, interactiveFlag } from "./mode.mjs";
+import { interactiveFlag, invalidArguments } from "./mode.mjs";
+import { scenarios } from "./scenarios.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const { option } = desktopInvocation(["--failures"]);
+const args = process.argv.slice(2);
+const foreground = args.includes(interactiveFlag);
+const mode = foreground ? "interactive" : "hidden";
+const failures = args.includes("--failures");
+const target = args.find((arg) => arg.startsWith("--job="));
+if (new Set(args).size !== args.length || args.some((arg) => ![interactiveFlag, "--failures", target].includes(arg))
+    || (target && failures)) invalidArguments();
+const runs = scenarios.filter((job) => job.mode === mode &&
+  (target ? target === `--job=${job.name}` : !job.targeted && (failures || !job.proof)));
+if (!runs.length) invalidArguments("no matching job in the selected mode");
+
 const obstacle = unsupported();
-if (obstacle) {
-  console.error(`qa/desktop: not run: ${obstacle}`);
-  process.exit(2);
-}
+if (obstacle) invalidArguments(obstacle);
 
-// [script, arguments, exit status, standalone marker, exact journey error]
-const runs = [["run.mjs", [], 0], ["agent.mjs", [], 0], ["parity.mjs", [], 0], ["profiles.mjs", [], 0], ["transfers.mjs", [], 0], ["ssh.mjs", [], 0]];
-if (option === "--failures") {
-  const profiles = ", with two live agents and the window hidden";
-  runs.push(
-    ["run.mjs", ["--fail=agent"], 1, "injected --fail=agent", "waited 15000 ms for the agent to get the prompt"],
-    ["run.mjs", ["--fail=page"], 1, "injected --fail=page", "the script did not finish in time"],
-    ["agent.mjs", ["--fail=hidden"], 1, "injected --fail=hidden", "waited 15000 ms for delivery while hidden"],
-    ["agent.mjs", ["--fail=interrupt"], 1, "injected --fail=interrupt", "interrupted by SIGINT"],
-    ["profiles.mjs", ["--fail=timeout"], 1, `injected --fail=timeout${profiles}`, "waited 3000 ms for something that never comes (--fail=timeout)"],
-    ["profiles.mjs", ["--fail=interrupt"], 1, `injected --fail=interrupt${profiles}`, "interrupted by SIGINT"],
-  );
-}
-
-function verify(output, proof, error) {
+function verify(output, proof, error, mode) {
   const lines = output.split(/\r?\n/);
   const begin = lines.indexOf("Cleanup");
   const totalLines = lines.filter((line) => /^\d+ checks passed, \d+ failed$/.test(line));
@@ -39,9 +32,10 @@ function verify(output, proof, error) {
   const passed = (name) => cleanup.filter((line) => line === `  ok   ${name}`).length === 1;
   const clean = begin >= 0 && lines.lastIndexOf("Cleanup") === begin && end > begin
     && passed("no process of the run is left")
+    && (mode !== "hidden" || (passed("all hidden exits and workspace observation are verified") && passed("and no file")))
     && (!proof || (passed("no tmux server or socket of any board is left") && passed("and no file")));
   const markers = lines.filter((line) => line.startsWith("injected --fail="));
-  const proven = !proof || (markers.length === 1 && markers[0] === proof && lines.indexOf(proof) < begin);
+  const proven = !proof ? markers.length === 0 : (markers.length === 1 && markers[0] === proof && lines.indexOf(proof) < begin);
   const failures = lines.filter((line) => line.startsWith("  FAIL "));
   const intended = `  FAIL the journey finishes — Error: ${error}`;
   const checks = proof
@@ -57,13 +51,16 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 }
 
 const results = [];
+const start = performance.now();
 while (runs.length) {
-  const [script, rest, expected, proof, error] = runs.shift();
-  const name = [script, ...rest].join(" ");
+  const { script, option, proof, error } = runs.shift();
+  const rest = option ? [option] : [];
+  const name = [`${script}.mjs`, ...rest].join(" ");
+  const expected = proof ? 1 : 0;
   console.log(`\n=== ${name}`);
-  const began = Date.now();
+  const began = performance.now();
   let output = "";
-  child = spawn(process.execPath, [join(here, script), interactiveFlag, ...rest], { stdio: ["ignore", "pipe", "inherit"] });
+  child = spawn(process.execPath, [join(here, `${script}.mjs`), ...(foreground ? [interactiveFlag] : []), ...rest], { stdio: ["ignore", "pipe", "inherit"] });
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (data) => { output += data; process.stdout.write(data); });
   let spawnError;
@@ -72,10 +69,16 @@ while (runs.length) {
     child.once("close", (status, signal) => ok(spawnError ?? status ?? signal));
   });
   child = null;
-  const result = verify(output, proof, error);
-  results.push({ name, ...result, ok: code === expected && result.ok, code, expected, seconds: Math.round((Date.now() - began) / 1000) });
+  const result = verify(output, proof, error, mode);
+  const ok = code === expected && result.ok;
+  results.push({ name, ...result, ok, code, expected, seconds: ((performance.now() - began) / 1000).toFixed(2) });
+  if (!ok && mode === "hidden" && runs.length) {
+    console.log(`  Skipping remaining hidden jobs: ${runs.map((job) => job.name).join(", ")}`);
+    break;
+  }
 }
 
-console.log("\n=== qa/desktop");
+console.log(`\n=== qa/desktop (${mode}, ${((performance.now() - start) / 1000).toFixed(2)} s total)`);
 for (const r of results) console.log(`  ${r.ok ? "ok  " : "FAIL"} ${r.name}: exit ${r.code} (wanted ${r.expected})${r.proven ? "" : ", not the failure asked for"}, ${r.totals}, ${r.seconds} s`);
-if (results.some((r) => !r.ok) || process.exitCode) process.exitCode = 1;
+if (process.exitCode || results.some((r) => !r.ok && r.code !== 2)) process.exitCode = 1;
+else if (results.some((r) => r.code === 2)) process.exitCode = 2;

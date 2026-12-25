@@ -55,13 +55,16 @@ integration: build
 	(cd qa/smoke && ./offline.sh node runtimes.mjs) || status=1; \
 	exit $$status
 
-# Background Mac QA is unavailable until verified hidden jobs exist.
+# Treat the job selector as literal text and pass it as a single argument.
+override QA_MAC_JOB := $(value QA_MAC_JOB)
+
+# Observed background fixtures only. QA_MAC_JOB selects one scenario.
 qa-mac:
-	node qa/desktop/all.mjs --failures
+	node qa/desktop/all.mjs $(if $(QA_MAC_JOB),'--job=$(subst ','"'"',$(QA_MAC_JOB))',--failures)
 
 # Explicit operator session. The fixture can show windows and take focus.
 qa-mac-interactive:
-	node qa/desktop/all.mjs --interactive --failures
+	node qa/desktop/all.mjs --interactive $(if $(QA_MAC_JOB),'--job=$(subst ','"'"',$(QA_MAC_JOB))',--failures)
 
 # Disposable Debian and Ubuntu SSH hosts on 127.0.0.1 (Docker), checked end to
 # end and removed, also on failure and interrupt. Not part of smoke. For the

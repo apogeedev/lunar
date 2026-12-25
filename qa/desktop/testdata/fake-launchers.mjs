@@ -39,15 +39,16 @@ childProcess.spawn = (file, args) => {
       const file = join(process.env.QA_TEST_INTERRUPT_ROOT, "child-resource");
       writeFileSync(file, "live");
       const cleanup = setTimeout(() => { unlinkSync(file); process.exitCode = 99; }, 5000);
-      process.on("SIGINT", () => {
+      const signal = process.env.QA_TEST_INTERRUPT_SIGNAL ?? "SIGINT";
+      process.on(signal, () => {
         clearTimeout(cleanup);
         setTimeout(() => {
           unlinkSync(file);
-          console.log("stand-in cleaned up after SIGINT");
+          console.log("stand-in cleaned up after " + signal);
           process.exitCode = 1;
         }, 20);
       });
-      process.kill(process.ppid, "SIGINT");
+      process.kill(process.ppid, signal);
     `], { stdio: ["ignore", "pipe", "inherit"] });
   }
 
@@ -78,6 +79,7 @@ childProcess.spawn = (file, args) => {
     }
     if (variant === "extra failure") child.stdout.write("  FAIL an earlier check\n");
     if (variant !== "missing cleanup") child.stdout.write("\nCleanup\n");
+    if (name === "run.mjs" && variant !== "missing observer" && process.env.QA_TEST_NO_MONITOR !== "1") child.stdout.write("  ok   all hidden exits and workspace observation are verified\n");
     if (variant !== "missing process proof") child.stdout.write("  ok   no process of the run is left\n");
     if (variant !== "leaked socket") child.stdout.write("  ok   no tmux server or socket of any board is left\n");
     if (variant !== "missing file proof") child.stdout.write("  ok   and no file\n");

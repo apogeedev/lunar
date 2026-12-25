@@ -3,10 +3,10 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { findChrome, processesNaming, reporter, tmuxSocket } from "../smoke/harness.mjs";
-import { checkout, Desktop, unsupported } from "./harness.mjs";
-import { desktopInvocation } from "./mode.mjs";
+import { Desktop, unsupported } from "./harness.mjs";
+import { scenarioInvocation } from "./mode.mjs";
 
-const { mode } = desktopInvocation();
+const { mode } = scenarioInvocation("transfers");
 const obstacle = unsupported();
 if (obstacle) {
   console.error(`qa/desktop: not run: ${obstacle}`);
@@ -239,7 +239,7 @@ async function journey(desktop) {
   step("Build the packaged fixture app and start a separate folder-based CLI");
   await desktop.build({ doubles: true });
   const seedBin = join(desktop.work, "seed");
-  execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: checkout, timeout: 180000 });
+  desktop.buildHelper("seed build", ["-o", seedBin, "./qa/smoke/seed"], { timeout: 180000 });
   const seed = (root, command, id) => execFileSync(seedBin, [root, command, id], {
     env: { HOME: desktop.home, PATH: `${desktop.tools}:/usr/bin:/bin`, TMPDIR: desktop.work },
     encoding: "utf8", timeout: 20000,
@@ -281,7 +281,10 @@ async function journey(desktop) {
 const desktop = new Desktop({ mode, temporaryDirectory: "/tmp" });
 let stop;
 const interrupted = new Promise((_, reject) => { stop = reject; });
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(new Error(`interrupted by ${signal}`)));
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => {
+  process.exitCode = 1;
+  stop(new Error(`interrupted by ${signal}`));
+});
 const timeout = setTimeout(() => stop(new Error("the transfer journey timed out")), 8 * 60 * 1000);
 try {
   await Promise.race([journey(desktop), interrupted]);

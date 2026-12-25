@@ -74,7 +74,9 @@ For onboarding and bare-build setup, see [Run agents on SSH machines](SSH_GUIDE.
 
 Run the tests with `make test`, and the page's unit tests with `make webtest`.
 `make smoke` checks the page in a browser (`make smoke-full` runs every script in
-full) and `make qa-mac` the packaged app in its own window, on macOS; see
+full). `make qa-mac` runs observed hidden packaged checks on supported macOS.
+Native input, panels and activation require a separately agreed operator
+session and `make qa-mac-interactive`. See
 [qa/smoke/README.md](../qa/smoke/README.md) and
 [qa/desktop/README.md](../qa/desktop/README.md). `make integration` checks
 onboarding, and the OpenCode adapter, against the installed CLIs; see

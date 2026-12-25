@@ -190,10 +190,12 @@ On a Mac with Go, Node and system OpenSSH, set `LUNAR_QA_SSH_TARGET` privately
 to the authorized destination and run:
 
 ```sh
-node qa/remote/host-readiness.mjs --mac
+node qa/remote/host-readiness.mjs --mac --interactive
 ```
 
-Omit `--mac` to check only the browser CLI host API. With `--mac`, the
+Run with no flags to check the browser CLI host API. Both routes require
+an explicitly authorized destination. Mac fixture routes additionally require
+a separately agreed operator session. With `--mac`, the
 packaged app uses the desktop QA driver to call that app's own API from
 WKWebView. Both paths use the production relay, a strict system SSH route,
 separate temporary homes and a synthetic directory with spaces. The SSH shim
@@ -214,7 +216,7 @@ checks a fresh SSH login while the independent control connection is open.
 ### Installed Linux runtime journey
 
 Use the same Mac prerequisites as the preflight, including a logged-in Mac
-desktop. The Linux destination needs distribution bubblewrap, tmux, Git,
+desktop and an explicitly agreed interactive session. The Linux destination needs distribution bubblewrap, tmux, Git,
 Python 3 and working unprivileged user and network namespaces. Supply the
 explicit, authorized destination in `LUNAR_QA_SSH_TARGET`. Set
 `LUNAR_QA_LINUX_BIN_DIR` to a local directory containing the verified native
@@ -227,7 +229,7 @@ host probe passes and removes the copies at teardown. For a disposable replay,
 verified host key.
 
 ```sh
-node qa/remote/host-readiness.mjs --installed
+node qa/remote/host-readiness.mjs --installed --interactive
 ```
 
 The default replay uses Claude Code 2.1.354, Codex 0.174.0 and OpenCode 1.19.6.
@@ -237,7 +239,7 @@ binaries.
 
 ```sh
 LUNAR_QA_CLAUDE_VERSION=2.1.337 LUNAR_QA_LINUX_BIN_DIR="$legacy_bin_dir" \
-  node qa/remote/host-readiness.mjs --installed
+  node qa/remote/host-readiness.mjs --installed --interactive
 ```
 
 The runner uses the production browser CLI and packaged Mac WKWebView. Each

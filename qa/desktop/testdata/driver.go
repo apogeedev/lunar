@@ -248,19 +248,20 @@ func qaRequests(conn net.Conn) {
 			break
 		}
 		var request struct {
-			ID      int     `json:"id"`
-			Op      string  `json:"op"`
-			Step    string  `json:"step"`
-			Script  string  `json:"script"`
-			Seconds float64 `json:"seconds"`
-			Path    string  `json:"path"`
-			Key     string  `json:"key"`
-			Code    int     `json:"code"`
-			Mods    int     `json:"mods"`
-			Button  int     `json:"button"`
-			Card    string  `json:"card"`
-			Run     string  `json:"run"`
-			Profile string  `json:"profile"`
+			Argument json.RawMessage `json:"argument"`
+			ID       int             `json:"id"`
+			Op       string          `json:"op"`
+			Step     string          `json:"step"`
+			Script   string          `json:"script"`
+			Seconds  float64         `json:"seconds"`
+			Path     string          `json:"path"`
+			Key      string          `json:"key"`
+			Code     int             `json:"code"`
+			Mods     int             `json:"mods"`
+			Button   int             `json:"button"`
+			Card     string          `json:"card"`
+			Run      string          `json:"run"`
+			Profile  string          `json:"profile"`
 		}
 		answer := map[string]any{}
 		if err := json.Unmarshal(line, &request); err != nil {
@@ -272,7 +273,7 @@ func qaRequests(conn net.Conn) {
 		answer["id"] = request.ID
 		if desktop.HiddenFixture {
 			switch request.Op {
-			case "probe", "window", "panels", "quit":
+			case "probe", "window", "panels", "quit", "environment":
 			default:
 				answer["error"] = "operation forbidden in a hidden fixture"
 				// Clear Op so no interactive operation can run.
@@ -290,7 +291,16 @@ func qaRequests(conn net.Conn) {
 				answer["error"] = "unknown hidden probe step"
 				break
 			}
-			value, failure := qaEval(script, 4)
+			argument := request.Argument
+			if len(argument) == 0 {
+				argument = json.RawMessage("null")
+			}
+			seconds := 10.0
+			if request.Step == "deadline" {
+				seconds = 3
+			}
+			encoded, _ := json.Marshal(string(argument))
+			value, failure := qaEval("const arg = JSON.parse("+string(encoded)+");\n"+script, seconds)
 			if failure != "" {
 				answer["error"] = failure
 			} else {
@@ -385,6 +395,68 @@ var hiddenProbeScripts = map[string]string{
 		href: location.href, secure: isSecureContext, visibility: document.visibilityState,
 		webKit: Boolean(window.webkit?.messageHandlers),
 	});`,
+	"overview": `return JSON.stringify({
+		board: Boolean(document.querySelector('section.lane[aria-label="Unassigned"]')),
+		bound: document.documentElement.dataset.profileReady === "true" &&
+			Boolean(document.querySelector('meta[name="lunar-binding"]')?.content),
+		version: document.querySelector("#build-version")?.textContent,
+		platform: (await import("/platform.js")).host,
+		chrome: Boolean(window.chrome),
+	});`,
+	"captureErrors": `const errors = window.qaErrors = [];
+		const report = console.error;
+		console.error = (...args) => { errors.push(args.map(String).join(" ")); report(...args); };
+		window.addEventListener("error", (event) => errors.push(String(event.message)));
+		window.addEventListener("unhandledrejection", (event) => errors.push(String(event.reason)));
+		return JSON.stringify(true);`,
+	"errors": `return JSON.stringify(window.qaErrors);`,
+	"uuids":  `return JSON.stringify(Array.from({ length: 50 }, () => crypto.randomUUID()));`,
+	"locks": `let release, taken;
+		const order = [];
+		const held = new Promise((ok) => { release = ok; });
+		const granted = new Promise((ok) => { taken = ok; });
+		const first = navigator.locks.request("qa", async () => { order.push("first"); taken(); await held; order.push("released"); });
+		await granted;
+		const refused = await navigator.locks.request("qa", { ifAvailable: true }, (lock) => lock === null);
+		const second = navigator.locks.request("qa", () => { order.push("second"); });
+		const during = await navigator.locks.query();
+		release();
+		await Promise.all([first, second]);
+		const after = await navigator.locks.query();
+		const named = (list) => list.filter((lock) => lock.name === "qa").length;
+		return JSON.stringify({ refused, order: order.join(), during: [named(during.held), named(during.pending)].join(), after: named(after.held) });`,
+	"request": `const {method, path, body, headers, binding} = arg;
+		const allowed = {
+			GET: /^\/api\/(settings|runtimes|session|runs|board|cards\/[a-zA-Z0-9_-]+|runs\/[a-zA-Z0-9_-]+\/interaction)$/,
+			POST: /^\/api\/(projects|cards|cards\/[a-zA-Z0-9_-]+\/run)$/,
+			PUT: /^\/api\/settings\/permission-mode$/,
+			DELETE: /^\/api\/projects\/[a-zA-Z0-9_-]+$/,
+		};
+		if (!Object.hasOwn(allowed, method) || typeof path !== "string" || !allowed[method].test(path) || /\s/.test(path)) {
+			throw new Error("request forbidden in a hidden fixture");
+		}
+		if (method === "POST" && path.endsWith("/run") &&
+			(body?.runtime !== "claude" || body?.model !== "claude-fixture-1" || body?.key !== "failure-probe" ||
+				!Number.isSafeInteger(body?.folderId) || typeof body?.prompt !== "string" ||
+				Object.keys(body).length !== 5)) {
+			throw new Error("only the local fixture agent is allowed");
+		}
+		const own = document.querySelector('meta[name="lunar-binding"]')?.content;
+		const sent = binding === undefined ? own : binding;
+		const response = await fetch(path, {
+			method, redirect: "error",
+			headers: { ...(sent ? { "X-Lunar-Binding": sent } : {}), ...headers },
+			body: body === undefined ? undefined : JSON.stringify(body),
+		});
+		const text = await response.text();
+		let parsed = text;
+		try { parsed = JSON.parse(text); } catch {}
+		return JSON.stringify({status: response.status, body: parsed});`,
+	"deadline": `window.qaDeadlineStarted = location.protocol === "wails:" && Boolean(window.webkit?.messageHandlers);
+		await new Promise((resolve) => setTimeout(resolve, 30000));
+		return JSON.stringify(true);`,
+	"deadlineStarted": `return JSON.stringify(window.qaDeadlineStarted === true);`,
+
 	"read": `const response = await fetch('/api/settings', {
 		headers: {'X-Lunar-Binding': document.querySelector('meta[name=lunar-binding]').content},
 	});

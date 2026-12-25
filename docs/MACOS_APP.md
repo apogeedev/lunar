@@ -47,6 +47,9 @@ Every option can be combined with Go's own `GOFLAGS`, for example
 
 ### A disposable app for checks
 
+Use this visible fixture only in a separately agreed operator session. For
+unattended packaged checks, use `make qa-mac`.
+
 ```sh
 work=$(mktemp -d)          # for the app
 root=$(mktemp -d)          # for its data; must be in the temporary directory
@@ -505,3 +508,11 @@ QA seams (`qa/desktop`): the notification double `testdata/qa_notify.go` logs
 `run`. The driver's `notificationClick(card, run, profile)` calls
 `lunarProfileNotificationClicked`; without `profile` it calls
 `lunarNotificationClicked`, the path of a payload with no profile.
+
+
+The unattended `make qa-mac` path builds the fixture-only `LSUIElement`
+bundle, confirms accessory policy and runs a workspace observer alongside the
+early AppKit display and activation guards. Its private driver accepts named
+WKWebView probes and allowlisted same-origin fixture requests. Menu key routing,
+native panels and activation use the interactive fixture in a separately
+agreed operator session. See the [Mac QA guide](../qa/desktop/README.md).

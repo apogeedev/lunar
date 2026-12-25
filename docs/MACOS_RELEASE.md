@@ -72,8 +72,11 @@ up none of this itself. Keep certificates, keys and passwords out of the checkou
    | `notarization.json` | Apple's log of the notarization |
 
 4. Do the [checks on another Mac](#check-it-on-another-mac) before anyone gets it,
-   and the [manual checks](../qa/desktop/MANUAL.md) of the app. `make qa-mac` and
-   `node qa/desktop/parity.mjs --hardened` are the automated ones.
+   and record the [manual checks](../qa/desktop/MANUAL.md). Run `make qa-mac`
+   for the observed hidden evidence. In a separately agreed operator session,
+   run `make qa-mac-interactive`, `make qa-mac-interactive QA_MAC_JOB=parity-hardened`
+   and `make qa-mac-interactive QA_MAC_JOB=ssh-hardened`. Record the outcomes
+   separately. See the [release matrix](../qa/TRACEABILITY.md#mac-app).
 5. Keep the whole directory somewhere safe, for as long as someone may have to
    [go back to this version](#go-back-to-an-older-version).
 
@@ -262,14 +265,16 @@ a fix gets a new version.
 
 ## Checking the hardened runtime
 
-The hardened runtime can break what works in a local build, and the dry run does
-not open the app. After changes to native code, or to how Lunar starts programs,
-sign a [disposable fixture app](MACOS_APP.md#a-disposable-app-for-checks) the same
-way between building and opening it:
+After changes to native code or process launch, run both fixture checks in a
+separately agreed operator session:
 
 ```sh
-codesign --force --sign - --timestamp=none --options runtime "$work/Lunar Check.app"
+make qa-mac-interactive QA_MAC_JOB=parity-hardened
+make qa-mac-interactive QA_MAC_JOB=ssh-hardened
 ```
+
+The harness signs the bundles ad hoc with hardened runtime before launch. The
+signed release still needs the manual checks on another Mac.
 
 ## Tested with
 

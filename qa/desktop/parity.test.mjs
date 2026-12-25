@@ -27,9 +27,7 @@ registerHooks({
             console.log("fake signature inspection");
             return "flags=0x10002(adhoc,runtime)";
           }
-          assert.equal(file, "go");
-          assert.deepEqual(args, ["build", "-o", "/fake/seed", "./qa/smoke/seed"]);
-          console.log("fake seed build");
+          assert.fail("unexpected subprocess: " + file);
         }
       \`,
     };
@@ -50,6 +48,11 @@ registerHooks({
           async build(options) {
             assert.deepEqual(options, { doubles: true });
             console.log("fake bundle build: hardened=" + this.hardened);
+          }
+          buildHelper(name, args) {
+            assert.equal(name, "seed build");
+            assert.deepEqual(args, ["-o", "/fake/seed", "./qa/smoke/seed"]);
+            console.log("fake seed build");
           }
           async launch() {
             console.log("fake launch");
@@ -86,7 +89,7 @@ test("parity refuses both variants before fixture setup by default", () => {
   for (const args of [[], ["--hardened"]]) {
     const result = run(...args);
     assert.equal(result.status, 2, result.error ?? result.stderr);
-    assert.match(result.stderr, /background Mac QA is unavailable/);
+    assert.match(result.stderr, /explicit operator opt-in/);
     assert.equal(result.stdout, "");
   }
 });

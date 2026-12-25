@@ -6,12 +6,12 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { reporter, startLunar, tmuxSocket, until } from "../smoke/harness.mjs";
-import { alive, checkout, commandOf, Desktop, inAgent, listeners, unsupported } from "./harness.mjs";
+import { alive, commandOf, Desktop, inAgent, listeners, unsupported } from "./harness.mjs";
 import { buildSeed, checkBoardSockets, seedFolder, startFixtureAgent } from "./failure-fixture.mjs";
-import { desktopInvocation } from "./mode.mjs";
+import { scenarioInvocation } from "./mode.mjs";
 
 const limit = 8 * 60 * 1000; // of everything before the cleanup
-const { mode, option } = desktopInvocation(["--fail=timeout", "--fail=interrupt"]);
+const { mode, option } = scenarioInvocation("profiles");
 const fail = option?.slice("--fail=".length);
 const obstacle = unsupported();
 if (obstacle) {
@@ -586,9 +586,9 @@ async function journey(desktop) {
   step("Build (fixture app with the driver and the doubles)");
   await desktop.build({ doubles: true });
   const cli = join(desktop.work, "lunar-cli");
-  execFileSync("go", ["build", "-tags", "fixture", "-o", cli, "./cmd/lunar"], { cwd: checkout, timeout: 240000 });
+  desktop.buildHelper("CLI build", ["-tags", "fixture", "-o", cli, "./cmd/lunar"], { timeout: 240000 });
   const seedBin = join(desktop.work, "seed");
-  execFileSync("go", ["build", "-o", seedBin, "./qa/smoke/seed"], { cwd: checkout, timeout: 240000 });
+  desktop.buildHelper("seed build", ["-o", seedBin, "./qa/smoke/seed"], { timeout: 240000 });
   const seed = (root, command, id, events) => execFileSync(seedBin, [root, command, id], { input: events && JSON.stringify(events), encoding: "utf8", timeout: 30000, killSignal: "SIGKILL" }).trim();
   const report = (agent, state) => seed(agent.root, "append", agent.id, [["status", { state }]]);
 
@@ -625,7 +625,10 @@ async function journey(desktop) {
 const desktop = new Desktop({ mode });
 let stop;
 const stopped = new Promise((_, reject) => { stop = reject; });
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(new Error(`interrupted by ${signal}`)));
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => {
+  process.exitCode = 1;
+  stop(new Error(`interrupted by ${signal}`));
+});
 const timer = setTimeout(() => stop(new Error(`not finished within ${limit} ms`)), limit);
 try {
   await Promise.race([fail ? failureProbe(desktop) : journey(desktop), stopped]);

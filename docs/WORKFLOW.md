@@ -38,11 +38,10 @@ Keep communication and handoff context in bdd. Use `bdd human` only after
 exhausting recovery and recording the blocker. Publishing and remote setup
 require a separate operator decision.
 
-For changes to Mac QA, implementers and reviewers can run
-`node --test qa/desktop/mode.test.mjs` with stubbed launchers. While background
-Mac QA is unavailable, `make qa-mac` fails before fixture setup. Record that
-outcome as unavailable in the card and list any pending foreground checks with
-their exact commands. Use `make qa-mac-interactive` or a direct script with
-`--interactive` only in a separately agreed operator session. Dispatch, review,
-retry, platform detection, a TTY, and a release task alone grant no permission.
-The [Mac QA guide](../qa/desktop/README.md) lists the operator release commands.
+For changes to Mac QA, start with `node --test qa/desktop/*.test.mjs` and run
+`make qa-mac` or an affected hidden job on a supported Mac. Record unavailable
+preflight, guard failures and any unrun foreground checks with their exact
+commands. Use `make qa-mac-interactive` or a direct script with `--interactive`
+only in a separately agreed operator session. Dispatch, review, retry, platform
+detection, a TTY, and a release task alone grant no permission. The
+[Mac QA guide](../qa/desktop/README.md) lists targeted jobs and release commands.
