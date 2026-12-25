@@ -28,6 +28,8 @@ type replacementFixture struct {
 	Layout Layout
 	Key    remote.LiveHandoverKey
 	Build  string
+	Resume bool
+	Fault  string
 }
 
 func runLiveReplacement(raw string) int {
@@ -45,9 +47,30 @@ func runLiveReplacement(raw string) int {
 	opts.Build = func() string { return fixture.Build }
 	opts.Logf = func(message string, args ...any) { fmt.Fprintf(os.Stderr, message+"\n", args...) }
 	opts.Adapters = relayfixture.Adapters(opts.Layout.Runs)
-	opts.Adapters["fixture"] = replacementAdapter{opts.Adapters["fixture"]}
-	s, err := RecoverLive(limit, opts, fixture.Key, os.NewFile(4, "lock"))
-	ReportReady(ready, err)
+	if fixture.Build == fixture.Key.Target.Build {
+		opts.Adapters["fixture"] = replacementAdapter{opts.Adapters["fixture"]}
+	}
+	if fixture.Fault == "reconcile" {
+		opts.Adapters = map[string]launch.Adapter{"other": opts.Adapters["fixture"]}
+	}
+	opts.LiveHandover = &LiveHandoverOptions{
+		VerifyRecovery: verifyFixtureRecovery,
+		Verify: func(ctx context.Context, key remote.LiveHandoverKey) error {
+			return verifyFixtureRecovery(ctx, key.Target, key.Format)
+		},
+	}
+	var s *Supervisor
+	var err error
+	if fixture.Resume {
+		s, err = ResumeLive(limit, opts, fixture.Key)
+	} else {
+		s, err = RecoverLive(limit, opts, fixture.Key, os.NewFile(4, "lock"))
+	}
+	if err == nil && fixture.Fault == "lost-ready" {
+		ready.Close()
+	} else {
+		ReportReady(ready, err)
+	}
 	if err != nil || s.Run(ctx) != nil {
 		return 1
 	}
@@ -63,7 +86,20 @@ func (a replacementAdapter) Command(ctx context.Context, start launch.Start) (ru
 	return a.Adapter.Command(ctx, start)
 }
 
+func verifyFixtureRecovery(_ context.Context, artifact remote.RelayArtifact, format remote.LiveHandoverFormat) error {
+	if artifact.Software != liveTestVersion || !artifact.Valid() || format != remote.LiveHandoverFormatV1 {
+		return errors.New("unknown fixture artifact")
+	}
+	return nil
+}
+
 func TestLiveSupervisorReplacement(t *testing.T) {
+	for _, fault := range []string{"success", "gap", "reconcile", "lost-ready"} {
+		t.Run(fault, func(t *testing.T) { testLiveSupervisorReplacement(t, fault) })
+	}
+}
+
+func testLiveSupervisorReplacement(t *testing.T, fault string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	l, work := agentLayout(t)
@@ -84,6 +120,18 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 	targetStarted := make(chan error, 1)
 	opts := liveTestOptions(l)
 	opts.Logf, opts.Adapters = t.Logf, relayfixture.Adapters(l.Runs)
+	spawn := func(ctx context.Context, key remote.LiveHandoverKey, build, fault string, lock *os.File) error {
+		raw, err := json.Marshal(replacementFixture{Layout: l, Key: key, Build: build, Resume: lock == nil, Fault: fault})
+		if err != nil {
+			return err
+		}
+		p := Process{Path: exe, Args: []string{exe}, Log: childLog,
+			Env: append(os.Environ(), "LUNAR_RELAY_TEST_REPLACEMENT="+string(raw))}
+		if lock != nil {
+			p.Files = []*os.File{lock}
+		}
+		return SpawnProcess(p)(ctx)
+	}
 	opts.LiveHandover = &LiveHandoverOptions{
 		Verify: func(_ context.Context, key remote.LiveHandoverKey) error {
 			if key.Target.Build != strings.Repeat("b", 64) {
@@ -98,18 +146,15 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 			case <-runCtx.Done():
 				return runCtx.Err()
 			}
-			spawn := func(build string) error {
-				raw, err := json.Marshal(replacementFixture{l, key, build})
-				if err != nil {
-					return err
-				}
-				return SpawnProcess(Process{Path: exe, Args: []string{exe}, Files: []*os.File{lock}, Log: childLog,
-					Env: append(os.Environ(), "LUNAR_RELAY_TEST_REPLACEMENT="+string(raw))})(ctx)
-			}
-			if err := spawn(strings.Repeat("c", 64)); err == nil || !strings.Contains(err.Error(), "prepared target") {
+			if err := spawn(runCtx, key, strings.Repeat("c", 64), "", lock); err == nil || !strings.Contains(err.Error(), "prepared target") {
 				return fmt.Errorf("wrong-build startup gave %v", err)
 			}
-			err := spawn(key.Target.Build)
+			var err error
+			if fault == "gap" {
+				err = errors.New("launcher disappeared before target startup")
+			} else {
+				err = spawn(runCtx, key, key.Target.Build, fault, lock)
+			}
 			targetStarted <- err
 			return err
 		},
@@ -196,6 +241,13 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 		must(t, err)
 		return strings.TrimSpace(string(raw))
 	}
+	acceptedInput := inputCall("accepted-before-transfer", "idle", "before transfer")
+	reply, err := old.Call(ctx, acceptedInput)
+	taken(t, reply, err)
+	eventually(t, "input accepted by the source is recorded", func() bool {
+		st := runStatus(old, "idle")
+		return st.Input != nil && st.Input.State == string(runs.Delivered) && st.AcceptsInput
+	})
 	checkForwarding("old")
 	identities := map[string]string{"idle": pane("idle"), "writing": pane("writing"), "asking": pane("asking")}
 	tokenPath := filepath.Join(l.Bdd, "idle", sessionFile)
@@ -223,7 +275,7 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 		must(t, err)
 		return c.Call(ctx, remote.Call{Op: remote.OpLiveHandover, Args: raw})
 	}
-	reply, err := call(old, attempt)
+	reply, err = call(old, attempt)
 	liveTestPhase(t, attempt, reply, err, remote.LiveHandoverPrepared)
 	cut, err := j.Stream(ctx, ref)
 	must(t, err)
@@ -234,9 +286,25 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 	wrong.Key.Attempt = strings.Repeat("f", 32)
 	_, err = call(old, wrong)
 	refused(t, err, remote.CodeHandoverStale, remote.NotApplied)
-	reply, err = call(old, liveTestAction(attempt, remote.LiveHandoverRelease))
-	liveTestPhase(t, attempt, reply, err, remote.LiveHandoverReleased)
-	old.Close()
+	if fault == "gap" {
+		released := make(chan struct{})
+		go func() {
+			defer close(released)
+			// The disconnected controller will never use this receipt.
+			call(old, liveTestAction(attempt, remote.LiveHandoverRelease))
+		}()
+		eventually(t, "release committed before the old controller disappears", func() bool {
+			source.mu.Lock()
+			defer source.mu.Unlock()
+			return source.released != nil
+		})
+		old.Close()
+		<-released
+	} else {
+		reply, err = call(old, liveTestAction(attempt, remote.LiveHandoverRelease))
+		liveTestPhase(t, attempt, reply, err, remote.LiveHandoverReleased)
+		old.Close()
+	}
 	select {
 	case <-gap:
 	case <-ctx.Done():
@@ -244,6 +312,9 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 	}
 	if _, err := Start(Options{Layout: l}); !errors.Is(err, ErrLocked) {
 		t.Fatalf("competing startup during transfer: %v", err)
+	}
+	if _, err := InspectLiveRecovery(ctx, l); !errors.Is(err, ErrLocked) {
+		t.Fatalf("recovery inspection while the source holds the lock: %v", err)
 	}
 	if err := Uninstall(ctx, l); !errors.Is(err, ErrUninstallBusy) {
 		t.Fatalf("uninstall during transfer: %v", err)
@@ -264,19 +335,56 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 		return outputLines() > before+20 && strings.HasSuffix(pane("exiting"), ":1")
 	})
 	close(proceed)
+	checkStart := func(err error) {
+		t.Helper()
+		switch fault {
+		case "gap":
+			if err == nil || !strings.Contains(err.Error(), "launcher disappeared") {
+				t.Fatalf("ownership gap fault: %v", err)
+			}
+		case "reconcile":
+			if err == nil || !strings.Contains(err.Error(), "unsupported namespace or runtime") {
+				t.Fatalf("target reconciliation fault: %v", err)
+			}
+		case "lost-ready":
+			if err == nil || !strings.Contains(err.Error(), "did not report") {
+				t.Fatalf("lost target readiness: %v", err)
+			}
+		default:
+			must(t, err)
+		}
+	}
 	select {
 	case err := <-targetStarted:
-		must(t, err)
+		checkStart(err)
 	case <-ctx.Done():
 		t.Fatal("target did not report startup")
 	}
 	select {
 	case err := <-done:
-		must(t, err)
+		checkStart(err)
 	case <-ctx.Done():
 		raw, _ := os.ReadFile(l.Lock)
-		t.Fatalf("replacement did not report readiness (lock holder %s)", raw)
+		t.Fatalf("source did not relinquish its lock (recorded holder %s)", raw)
 	}
+	if fault == "reconcile" || fault == "gap" {
+		record, err := InspectLiveRecovery(ctx, l)
+		must(t, err)
+		wantPhase, wantArtifact := remote.LiveHandoverReleased, attempt.Key.Target
+		if fault == "reconcile" {
+			wantPhase, wantArtifact = remote.LiveHandoverStartingTarget, attempt.Key.Source.Artifact
+		}
+		if record.Key != attempt.Key || record.Phase != wantPhase {
+			t.Fatalf("unexpected failed attempt: %+v", record)
+		}
+		artifact, err := RecoveryArtifact(record)
+		must(t, err)
+		if artifact != wantArtifact {
+			t.Fatalf("expected artifact %+v, got %+v", wantArtifact, artifact)
+		}
+		must(t, spawn(ctx, record.Key, artifact.Build, "", nil))
+	}
+
 	raw, err := os.ReadFile(l.Lock)
 	must(t, err)
 	if strings.TrimSpace(string(raw)) == strconv.Itoa(os.Getpid()) {
@@ -294,15 +402,52 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 	st, peer := status(next), next.Peer()
 	checkForwarding("new")
 	reply, err = call(next, liveTestAction(attempt, remote.LiveHandoverStatus))
-	liveTestPhase(t, attempt, reply, err, remote.LiveHandoverRecovered)
+	phase := remote.LiveHandoverRecovered
+	if fault == "reconcile" {
+		phase = remote.LiveHandoverRolledBack
+	}
+	liveTestPhase(t, attempt, reply, err, phase)
 	var recovered remote.LiveHandoverResult
 	must(t, json.Unmarshal(reply.Result, &recovered))
 	holder := remote.LiveHandoverSupervisor{Identity: peer.Identity, Instance: st.Instance,
 		Artifact: remote.RelayArtifact{Software: peer.Software, Build: st.Build}}
 	if !peer.Has(remote.CapabilityLiveHandover) || peer.Instance != st.Instance || st.HandoverFormat != attempt.Key.Format ||
-		!recovered.ConfirmsRecovery(attempt.Key, holder) {
+		!(recovered.ConfirmsRecovery(attempt.Key, holder) || recovered.ConfirmsRollback(attempt.Key, holder)) {
 		t.Fatalf("replacement readiness: %+v, %+v", holder, recovered)
 	}
+	if st.LiveHandover == nil || st.LiveHandover.Key != attempt.Key || st.LiveHandover.Phase != phase {
+		t.Fatalf("fresh controller could not discover the durable reservation: %+v", st.LiveHandover)
+	}
+	if _, err := InspectLiveRecovery(ctx, l); !errors.Is(err, ErrLocked) {
+		t.Fatalf("inspection could not exclude the live holder: %v", err)
+	}
+	for range 2 {
+		reply, err = call(next, liveTestAction(attempt, remote.LiveHandoverConfirm))
+		liveTestPhase(t, attempt, reply, err, phase)
+		must(t, json.Unmarshal(reply.Result, &recovered))
+		if !recovered.Acknowledged {
+			t.Fatal("recovery acknowledgement was not durable")
+		}
+	}
+	if st := status(next); st.LiveHandover != nil {
+		t.Fatalf("confirmation did not retire the reservation: %+v", st.LiveHandover)
+	}
+	if fault == "reconcile" {
+		retry := attempt
+		retry.Key.Attempt = strings.Repeat("d", 32)
+		retry.Key.Source = holder
+		deadline := time.Now().Add(10 * time.Second)
+		retry.Deadline = &deadline
+		_, err := call(next, retry)
+		refused(t, err, remote.CodeHandoverRetry, remote.NotApplied)
+		retry.RetryFailed = true
+		reply, err := call(next, retry)
+		liveTestPhase(t, retry, reply, err, remote.LiveHandoverPrepared)
+		retry.RetryFailed = false
+		reply, err = call(next, liveTestAction(retry, remote.LiveHandoverCancel))
+		liveTestPhase(t, retry, reply, err, remote.LiveHandoverCancelled)
+	}
+
 	if _, err := Start(Options{Layout: l}); !errors.Is(err, ErrLocked) {
 		t.Fatalf("second writer after readiness: %v", err)
 	}
@@ -316,10 +461,17 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 	if string(afterToken) != string(token) || runStatus(next, "asking").Prompts.Request != request {
 		t.Fatal("replacement changed the board token or open permission ID")
 	}
-	reply, err = next.Call(ctx, stopExiting)
-	if st := ok(t, reply, err); st.State != remote.RunEnded || st.EndReason != string(runs.Exited) {
-		t.Fatalf("naturally exited run: %+v", st)
-	}
+	eventually(t, "the pending stop settles after the naturally exited worker is reaped", func() bool {
+		reply, err := next.Call(ctx, stopExiting)
+		must(t, err)
+		if reply.Pending {
+			return false
+		}
+		if st := ok(t, reply, nil); st.State != remote.RunEnded || st.EndReason != string(runs.Exited) {
+			t.Fatalf("naturally exited run: %+v", st)
+		}
+		return true
+	})
 	args, err := json.Marshal(remote.SubscribeArgs{After: page.Cursor})
 	must(t, err)
 	_, err = next.Call(ctx, remote.Call{Op: remote.OpSubscribe, Run: &ref, Args: args})
@@ -344,6 +496,8 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 		raw, _ := os.ReadFile(answer)
 		return strings.Contains(string(raw), "board from replacement")
 	})
+	reply, err = next.Call(ctx, acceptedInput)
+	taken(t, reply, err)
 	in := inputCall("follow-up", "idle", "after transfer")
 	for range 2 {
 		reply, err = next.Call(ctx, in)
@@ -358,7 +512,8 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 	})
 	raw, err = os.ReadFile(filepath.Join(l.Runs, "fixture", "idle.jsonl"))
 	must(t, err)
-	if strings.Count(string(raw), `"accepts":"after transfer"`) != 1 || strings.Count(string(raw), `"accepts":"first turn`) != 1 {
+	if strings.Count(string(raw), `"accepts":"before transfer"`) != 1 ||
+		strings.Count(string(raw), `"accepts":"after transfer"`) != 1 || strings.Count(string(raw), `"accepts":"first turn`) != 1 {
 		t.Fatalf("opening or follow-up replayed: %s", raw)
 	}
 	eventually(t, "targeted stop settles", func() bool {
@@ -373,7 +528,7 @@ func TestLiveSupervisorReplacement(t *testing.T) {
 	ok(t, reply, err)
 	env, err := exec.CommandContext(ctx, "tmux", "-S", l.TmuxSocket, "show-environment", "-t",
 		"=lunar-updated", "LUNAR_RELAY_FIXTURE_MODEL").CombinedOutput()
-	if err != nil || strings.TrimSpace(string(env)) != "LUNAR_RELAY_FIXTURE_MODEL=trust" {
+	if fault != "reconcile" && (err != nil || strings.TrimSpace(string(env)) != "LUNAR_RELAY_FIXTURE_MODEL=trust") {
 		t.Fatalf("new agent did not receive the replacement adapter settings: %s (%v)", env, err)
 	}
 }

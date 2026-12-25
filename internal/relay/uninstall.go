@@ -378,6 +378,18 @@ func uninstalledSupervisor(ctx context.Context, l Layout) (*lockFile, error) {
 }
 
 func (l Layout) settledOnDisk(ctx context.Context) error {
+	if _, err := os.Lstat(recoveryMarker(l)); err == nil {
+		j, err := openRecoveryJournal(ctx, l, journal.Options{})
+		if err != nil {
+			return errors.Join(ErrUninstallBusy, err)
+		}
+		err = errors.Join(settledJournal(ctx, j), j.Close())
+		if err != nil {
+			return errors.Join(ErrUninstallBusy, err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	if _, err := os.Lstat(filepath.Join(l.Runs, "db.sqlite")); err == nil {
 		m, err := runs.Open(ctx, l.Dir, runs.Options{Socket: l.TmuxSocket})
 		if err != nil {

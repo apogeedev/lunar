@@ -22,6 +22,7 @@ const (
 	CodeHandoverExpired   = "handover_expired"
 	CodeHandoverSameBuild = "handover_same_build"
 	CodeHandoverNewer     = "handover_newer"
+	CodeHandoverRetry     = "handover_retry_required"
 )
 
 // LiveHandoverFormat identifies the entire bidirectional state contract:
@@ -147,6 +148,7 @@ const (
 	LiveHandoverRelease LiveHandoverAction = "release"
 	LiveHandoverCancel  LiveHandoverAction = "cancel"
 	LiveHandoverStatus  LiveHandoverAction = "status"
+	LiveHandoverConfirm LiveHandoverAction = "confirm"
 
 	MaxLiveHandoverPreparation = 2 * time.Minute
 )
@@ -158,6 +160,8 @@ type LiveHandoverArgs struct {
 	Action   LiveHandoverAction `json:"action"`
 	Key      LiveHandoverKey    `json:"key"`
 	Deadline *time.Time         `json:"deadline,omitempty"`
+	// RetryFailed is set on prepare only for an explicit retry after rollback.
+	RetryFailed bool `json:"retryFailed,omitempty"`
 }
 
 // ParseLiveHandover checks the wire shape before a handler may examine or
@@ -184,8 +188,8 @@ func ParseLiveHandover(call Call) (LiveHandoverArgs, error) {
 		if args.Deadline != nil && !args.Deadline.IsZero() {
 			return args, nil
 		}
-	case LiveHandoverRelease, LiveHandoverCancel, LiveHandoverStatus:
-		if args.Deadline == nil {
+	case LiveHandoverRelease, LiveHandoverCancel, LiveHandoverStatus, LiveHandoverConfirm:
+		if args.Deadline == nil && !args.RetryFailed {
 			return args, nil
 		}
 	}
@@ -236,23 +240,31 @@ func (r LiveHandoverReservation) CheckMutation(a LiveHandoverArgs, owner bool, n
 type LiveHandoverPhase string
 
 const (
-	LiveHandoverPrepared   LiveHandoverPhase = "prepared"
-	LiveHandoverReleased   LiveHandoverPhase = "released"
-	LiveHandoverRecovered  LiveHandoverPhase = "recovered"
-	LiveHandoverCancelled  LiveHandoverPhase = "cancelled"
-	LiveHandoverExpired    LiveHandoverPhase = "expired"
-	LiveHandoverRolledBack LiveHandoverPhase = "rolled_back"
-	LiveHandoverBlocked    LiveHandoverPhase = "blocked"
+	LiveHandoverPrepared         LiveHandoverPhase = "prepared"
+	LiveHandoverReleased         LiveHandoverPhase = "released"
+	LiveHandoverRecovered        LiveHandoverPhase = "recovered"
+	LiveHandoverStartingTarget   LiveHandoverPhase = "starting_target"
+	LiveHandoverStartingSource   LiveHandoverPhase = "starting_source"
+	LiveHandoverRestarting       LiveHandoverPhase = "restarting"
+	LiveHandoverRecoveryRequired LiveHandoverPhase = "recovery_required"
+	LiveHandoverCancelled        LiveHandoverPhase = "cancelled"
+	LiveHandoverExpired          LiveHandoverPhase = "expired"
+	LiveHandoverRolledBack       LiveHandoverPhase = "rolled_back"
+	LiveHandoverBlocked          LiveHandoverPhase = "blocked"
 )
 
 // LiveHandoverResult is returned as Reply.Result. Holder names the confirmed
-// supervisor in recovered and rolled_back only. Deadline echoes prepare's
+// supervisor in recovered and rolled_back, and records the previous holder
+// during a restart of that build. Deadline echoes prepare's
 // accepted expiry in every result for the attempt.
 type LiveHandoverResult struct {
-	Key      LiveHandoverKey         `json:"key"`
-	Phase    LiveHandoverPhase       `json:"phase"`
-	Deadline time.Time               `json:"deadline"`
-	Holder   *LiveHandoverSupervisor `json:"holder,omitempty"`
+	Key          LiveHandoverKey         `json:"key"`
+	Phase        LiveHandoverPhase       `json:"phase"`
+	Deadline     time.Time               `json:"deadline"`
+	Holder       *LiveHandoverSupervisor `json:"holder,omitempty"`
+	State        string                  `json:"state,omitempty"`
+	Acknowledged bool                    `json:"acknowledged,omitempty"`
+	Restarted    bool                    `json:"restarted,omitempty"`
 }
 
 // ConfirmsRecovery requires the exact attempt and target on a fresh process

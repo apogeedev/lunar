@@ -222,6 +222,8 @@ type Status struct {
 	Storage *Storage `json:"storage,omitempty"`
 	// HandoverFormat is set only by relays that support the live contract.
 	HandoverFormat LiveHandoverFormat `json:"handoverFormat,omitempty"`
+	// LiveHandover locates an unresolved reservation after controller restart.
+	LiveHandover *LiveHandoverResult `json:"liveHandover,omitempty"`
 }
 
 // States of a relay's storage.

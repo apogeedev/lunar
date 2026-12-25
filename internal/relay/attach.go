@@ -105,7 +105,7 @@ func connect(ctx context.Context, l Layout, spawn Spawner, dial func() (*net.Uni
 			// Another supervisor is starting, or exiting after its socket
 			// was removed: wait for it, or for the lock to free.
 			last = err
-		case errors.Is(err, ErrUnsafe), errors.Is(err, ErrNamespace), errors.Is(err, ErrPathTooLong):
+		case errors.Is(err, ErrUnsafe), errors.Is(err, ErrNamespace), errors.Is(err, ErrPathTooLong), errors.Is(err, ErrRecoveryRequired):
 			return nil, err
 		default:
 			last = err
@@ -175,6 +175,8 @@ func ReportReady(w io.WriteCloser, err error) {
 		line = readyError + " namespace " + oneLine(err.Error())
 	case errors.Is(err, ErrPathTooLong):
 		line = readyError + " path " + oneLine(err.Error())
+	case errors.Is(err, ErrRecoveryRequired):
+		line = readyError + " recovery " + oneLine(err.Error())
 	case err != nil:
 		line = readyError + " other " + oneLine(err.Error())
 	}
@@ -263,6 +265,8 @@ func parseReady(line string) error {
 		return fmt.Errorf("%w: %s", ErrNamespace, msg)
 	case "path":
 		return fmt.Errorf("%w: %s", ErrPathTooLong, msg)
+	case "recovery":
+		return fmt.Errorf("%w: %s", ErrRecoveryRequired, msg)
 	}
 	return errors.New("relay supervisor: " + msg)
 }

@@ -377,11 +377,23 @@ func read(files fs.FS, source, name string, max int64) ([]byte, error) {
 }
 
 func checkELF(data []byte, arch string) error {
-	f, err := elf.NewFile(bytes.NewReader(data))
+	return CheckExecutable(bytes.NewReader(data), int64(len(data)), arch)
+}
+
+// CheckExecutable validates the format of an installed or bundled Linux relay.
+func CheckExecutable(executable io.ReaderAt, size int64, arch string) error {
+	machine, supported := machines[arch]
+	if !supported {
+		return fmt.Errorf("unsupported relay architecture %q", arch)
+	}
+	if size <= 0 || size > maxFile {
+		return errors.New("relay executable has an invalid size")
+	}
+	f, err := elf.NewFile(executable)
 	if err != nil {
 		return err
 	}
-	if f.Class != elf.ELFCLASS64 || f.Data != elf.ELFDATA2LSB || f.Machine != machines[arch] {
+	if f.Class != elf.ELFCLASS64 || f.Data != elf.ELFDATA2LSB || f.Machine != machine {
 		return fmt.Errorf("an executable for %v, %v, not for linux/%s", f.Machine, f.Class, arch)
 	}
 	if f.Type != elf.ET_EXEC {
@@ -394,7 +406,7 @@ func checkELF(data []byte, arch string) error {
 		case elf.PT_INTERP:
 			return errors.New("the executable needs a dynamic loader")
 		case elf.PT_LOAD:
-			if size := uint64(len(data)); p.Off > size || p.Filesz > size-p.Off || p.Filesz > p.Memsz {
+			if length := uint64(size); p.Off > length || p.Filesz > length-p.Off || p.Filesz > p.Memsz {
 				return errors.New("a segment of the executable is not within the file")
 			}
 			// The bytes at the entry point have to come from the file.

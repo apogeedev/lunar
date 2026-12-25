@@ -46,7 +46,8 @@ const (
 	// another identity, or is too long; retrying does not help.
 	exitRefused = 3
 	// exitStart means no supervisor could be reached in time.
-	exitStart = 4
+	exitStart    = 4
+	exitRecovery = 5
 )
 
 // tmpDir is where sockets go when the home directory is too long for them.
@@ -155,6 +156,8 @@ func statusOf(err error) int {
 		return exitOK
 	case errors.Is(err, relay.ErrUnsafe), errors.Is(err, relay.ErrNamespace), errors.Is(err, relay.ErrPathTooLong):
 		return exitRefused
+	case errors.Is(err, relay.ErrRecoveryRequired):
+		return exitRecovery
 	case errors.Is(err, relay.ErrStart):
 		return exitStart
 	}
@@ -310,12 +313,13 @@ type Info struct {
 		Min int `json:"min"`
 		Max int `json:"max"`
 	} `json:"protocol"`
-	OS   string `json:"os"`
-	Arch string `json:"arch"`
+	OS             string                    `json:"os"`
+	Arch           string                    `json:"arch"`
+	HandoverFormat remote.LiveHandoverFormat `json:"handoverFormat"`
 }
 
 func version(stdout io.Writer) int {
-	info := Info{Name: "lunar-relay", Version: Version, Commit: "unknown", OS: runtime.GOOS, Arch: runtime.GOARCH}
+	info := Info{Name: "lunar-relay", Version: Version, Commit: "unknown", OS: runtime.GOOS, Arch: runtime.GOARCH, HandoverFormat: remote.LiveHandoverFormatV1}
 	info.Protocol.Min, info.Protocol.Max = remote.MinProtocol, remote.MaxProtocol
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		for _, s := range bi.Settings {

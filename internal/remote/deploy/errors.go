@@ -37,24 +37,26 @@ var (
 	// with this Lunar and still has work, so it was left alone.
 	ErrIncompatible = errors.New("the running relay is not compatible with this version of Lunar")
 	// ErrStart means the relay is installed but could not be started or reached.
-	ErrStart = errors.New("the relay did not start")
+	ErrStart            = errors.New("the relay did not start")
+	ErrRecoveryRequired = errors.New("the relay upgrade requires recovery")
 	// ErrInstall is any other failure to install.
 	ErrInstall = errors.New("the relay could not be installed")
 )
 
 var codes = map[error]string{
-	ErrNotAuthorized: "not_authorized",
-	ErrIdentity:      "identity_changed",
-	ErrPlan:          "plan_invalid",
-	ErrAssets:        "assets",
-	ErrTransfer:      "transfer",
-	ErrDiskFull:      "disk_full",
-	ErrPermission:    "permission",
-	ErrNoExec:        "noexec",
-	ErrUnsafePath:    "unsafe_path",
-	ErrIncompatible:  "incompatible",
-	ErrStart:         "start",
-	ErrInstall:       "install",
+	ErrNotAuthorized:    "not_authorized",
+	ErrIdentity:         "identity_changed",
+	ErrPlan:             "plan_invalid",
+	ErrAssets:           "assets",
+	ErrTransfer:         "transfer",
+	ErrDiskFull:         "disk_full",
+	ErrPermission:       "permission",
+	ErrNoExec:           "noexec",
+	ErrUnsafePath:       "unsafe_path",
+	ErrIncompatible:     "incompatible",
+	ErrStart:            "start",
+	ErrRecoveryRequired: "recovery_required",
+	ErrInstall:          "install",
 }
 
 // Error is a categorized failure with guidance for the user.
@@ -114,8 +116,9 @@ var guidance = map[error]string{
 		"Ask the machine's administrator to allow programs in " + where + ", then refresh.",
 	ErrUnsafePath: "Lunar uses this path only if it is a real directory or file, belongs to you and is closed to other users. " +
 		"Check what it is, then move it away or correct its owner and mode. Then refresh.",
-	ErrStart:   "Refresh to try again. The relay's log is relay.log in ~/.local/state/lunar-relay on the machine.",
-	ErrInstall: "Run a command on the machine over ssh to see that the account works, then refresh.",
+	ErrRecoveryRequired: "Keep both installed relay builds and the existing stores. Inspect relay.log and the recorded handover on the machine before attempting recovery.",
+	ErrStart:            "Refresh to try again. The relay's log is relay.log in ~/.local/state/lunar-relay on the machine.",
+	ErrInstall:          "Run a command on the machine over ssh to see that the account works, then refresh.",
 }
 
 // incompatible explains a relay that is running and speaks other versions.

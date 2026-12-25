@@ -194,6 +194,7 @@ const (
 	UpgradeUnsupported UpgradeReason = "handover_unsupported"
 	UpgradeUnconfirmed UpgradeReason = "handover_unconfirmed"
 	UpgradeMismatch    UpgradeReason = "build_still_differs"
+	UpgradeRecovery    UpgradeReason = "handover_recovery"
 )
 
 // RelayVersion is the version of the supervisor that answered.
@@ -419,7 +420,10 @@ func (d *Deployer) Connect(ctx context.Context, t Target, g Grant, progress func
 	if err := d.attach(ctx, t, g.Remote, argv, s); err != nil {
 		return nil, err
 	}
-	if d.differs(s.Status, b) && !remote.NewerRelayRelease(s.Status.Software, d.Version) {
+	if s.Status.LiveHandover != nil {
+		s.UpgradePending = true
+		s.UpgradeReason = UpgradeRecovery
+	} else if d.differs(s.Status, b) && !remote.NewerRelayRelease(s.Status.Software, d.Version) {
 		s.UpgradePending = true
 		s.UpgradeReason = handOver(ctx, s.Conn)
 		if s.UpgradeReason == "" {
@@ -538,10 +542,11 @@ func (a *attached) Close() error {
 // Exit statuses of "lunar-relay attach", from docs/SSH_RELAY_SUPERVISOR.md, and
 // of the shell that starts it.
 const (
-	statusRefused = 3
-	statusStart   = 4
-	statusNoExec  = 126
-	statusSSH     = 255
+	statusRefused  = 3
+	statusStart    = 4
+	statusRecovery = 5
+	statusNoExec   = 126
+	statusSSH      = 255
 )
 
 func attachFailure(ctx context.Context, stream *openssh.Stream, err error) error {
@@ -566,6 +571,8 @@ func attachFailure(ctx context.Context, stream *openssh.Stream, err error) error
 		return newError(ErrUnsafePath, said, err)
 	case statusNoExec:
 		return newError(ErrNoExec, said, err)
+	case statusRecovery:
+		return newError(ErrRecoveryRequired, said, err)
 	case statusStart:
 		return newError(ErrStart, said, err)
 	}

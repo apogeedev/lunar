@@ -41,7 +41,7 @@ Without `-X main.Version`, the version is `dev`. `lunar-relay version` prints
 one JSON object:
 
 ```json
-{"name":"lunar-relay","version":"1.0.0","commit":"ae5f372276a5","protocol":{"min":1,"max":1},"os":"linux","arch":"arm64"}
+{"name":"lunar-relay","version":"1.0.0","commit":"ae5f372276a5","protocol":{"min":1,"max":1},"os":"linux","arch":"arm64","handoverFormat":"relay-state.v1"}
 ```
 
 The supervisor gives `lunar-relay/<version>` as `software` in its `welcome` and
@@ -166,6 +166,7 @@ session, err := d.Connect(ctx, target, grant, progress)
 | `disk_full`, `permission`, `noexec`, `unsafe_path` | The machine's home directory needs attention |
 | `incompatible` | The running supervisor shares no protocol version with this Lunar |
 | `start` | The supervisor could not be started or reached |
+| `recovery_required` | An unresolved live attempt fences ordinary startup. Inspect the attempt and relay log before recovery. |
 | `install` | Anything else |
 
 ### Upgrades
@@ -279,30 +280,60 @@ rewrites are outside the contract.
    explicit `LOCK_UN` cleanup on the shared descriptor. If exclusive startup
    cannot be enforced against ordinary attach, restart and uninstall paths,
    the live path must stay disabled.
-4. The authorized target validates the release record and both artifacts,
-   takes exclusive supervisor duties, and opens the existing stores. Restore
-   run/worker bindings, reconcile already-journaled operations, resume
-   recorders at durable cursors, and restore board and attach listeners before
-   recording `recovered` and accepting new side effects. Replays use existing
-   operation IDs and event cursors. A claimed delivery is never resent merely
+4. The authorized target validates the release record, then records
+   `starting_target` before opening the run store. It opens both stores without
+   initialization or migration. The attempt records the database inodes,
+   schema fingerprints and SQLite version fields captured during drain.
+   Both builds must also attest `relay-state.v1` for the runtime and local
+   client formats. Recovery checks the store fingerprints before reconciliation
+   and again before readiness. SQLite may recover its own interrupted
+   transactions. Recovery never restores a database snapshot.
+5. Restore run and worker bindings, reconcile journaled operations, resume
+   recorders at durable cursors, and restore listeners before recording
+   `recovered` or `rolled_back`. A claimed delivery is never resent merely
    because its acknowledgement was lost.
-5. If recovery fails, keep admission closed. The exact verified source
-   executable may recover as a fresh instance only after the target has
-   stopped accessing the state and the source can read and write everything
-   the target left. It uses the same recovery gates and records
-   `rolled_back` before reopening admission. If these conditions cannot be
-   proved, record `blocked` when possible and keep the state for recovery.
-   A timeout on either side provides no permission to start another writer.
 
-Persist transitions before reporting them. Retain the attempt binding and
-terminal result across reconnects and process exits while a controller may
-still reconcile. Reusing a terminal attempt ID cannot reserve again. A
-prepare response lost before release can be queried, or retried unchanged on
-its owning connection. After a release response is lost, query the exact
-attempt through an authenticated reconnection. Only the live holder matching
-the recorded `recovered` or `rolled_back` result can confirm readiness at
-that boundary. Resume operation retries against that holder using their
-original IDs. Missing or conflicting evidence leaves the attempt unresolved.
+#### Reconnect and recovery limits
+
+On a fresh authenticated connection, `relay.status` exposes an unresolved
+reservation and `relay.handover_live` can query its exact result. The controller
+compares the peer's identity and instance, status build and format, journal
+health, and the exact recorded holder. An unrelated peer, including a newer
+supervisor, gives no permission to start another process. A transport error or
+missing readiness reply leaves the outcome ambiguous. After verifying a
+healthy holder, use `confirm` on that connection to retire the reservation.
+The acknowledgement is durable and idempotent. Until it is recorded, idle
+handover, another live prepare and uninstall stay fenced. After rollback, a
+fresh automatic prepare for the same two digests returns
+`handover_retry_required`. An explicit retry may set `retryFailed` on a new
+prepare. A different target digest uses the normal eligibility checks.
+
+If no supervisor answers, `InspectLiveRecovery` checks the journal only after
+acquiring the namespace flock. `ErrLocked` means to leave the holder alone
+and reconnect within a bounded wait. The PID written to the lock file is
+diagnostic. A slow peer, an unlinked socket, and an expired controller
+deadline give no authority to replace the holder. Once the lock is free,
+`RecoveryArtifact` identifies the only eligible executable. `ResumeLive`
+rechecks the binding, phase and artifact after acquiring its own flock.
+
+| Durable phase with the flock free | Next action |
+| --- | --- |
+| `prepared` | Restore a fresh instance of the verified source. Release never committed. |
+| `released` | Start the verified target. Its startup has yet to begin. |
+| `starting_target` | Restore the verified source if it can read the existing shared state. |
+| `recovered` or `rolled_back`, awaiting confirmation | Restart the exact recorded build once if its process exited. |
+| `starting_source`, `restarting`, or `recovery_required` | Inspect the relay log, stores, and retained artifacts. Automatic startup is fenced. |
+
+The launcher has a bounded readiness wait. If it loses the result, its flock
+descriptor closes and any running child retains its own copy. A recovery
+attempt records its startup before reconciliation to prevent restart loops.
+If schema compatibility cannot be established, the reservation is marked
+`recovery_required` when the journal permits. An unreadable or missing journal
+also fences ordinary startup after live handover participation. Keep both
+artifacts and the namespace intact for diagnosis. Only an operator can resolve
+an unreadable journal, incompatible state, unavailable source artifact, or
+exhausted recovery attempt. Avoid resetting either store or removing the
+namespace lock.
 
 #### Local fixtures for the implementation
 
@@ -311,14 +342,27 @@ with tmux installed. The test starts a replacement process under the inherited
 namespace lock and uses a disposable relay home and synthetic agents. Add
 `-race` to exercise the same path with the race detector.
 
-The source's internal `LiveHandoverOptions` accepts the artifact verifier and
-a target launcher. The launcher passes the held lock descriptor to the
-verified target. That target calls `relay.RecoverLive` before reporting
-readiness. After reconnecting, compare the negotiated peer and `relay.status`
-with the attempt's `recovered` result using `ConfirmsRecovery`. A target
-startup error is reported on the readiness pipe. The source retains the lock
-while it is running if target startup fails, and leaves the release record
-available for recovery.
+The internal path accepts a verifier and a target launcher through
+`LiveHandoverOptions`. `VerifyLiveArtifacts` checks both versioned executables
+before a drain and `VerifyLiveArtifact` checks the selected recovery executable.
+The launcher passes the held flock descriptor to the target, which calls
+`relay.RecoverLive` before reporting readiness. The production deployer still
+uses idle handover. Automatic live rollout requires wiring the verified launcher
+and ensuring that a legacy attach cannot start a process during recovery.
+
+The replacement fixture covers success, launcher loss in the ownership gap,
+an unsupported target runtime during reconciliation, and a successful target
+whose readiness pipe closes without a reply. Fresh controllers discover and
+confirm the surviving build. The fixture checks one lock owner, unchanged
+pane identities and tokens, event replay from the original cursor, and a
+follow-up input sent once. `TestLiveRecoveryWithoutSource` covers an interrupted
+prepare, missing journal, incompatible store version, and exhausted source
+recovery. `TestLivePreflightAndReleaseRefusalKeepSource` covers both artifact
+verification gates and a failed release journal write. The deploy fixture `TestConfirmLiveRecoveryOnReconnect`
+covers a lost confirmation response and rejects a newer or unhealthy peer.
+On Linux, point `LUNAR_RELAY_VERIFIER_TEST_BINARY` at a `dev` build for that
+architecture and run `go test ./internal/relay -run ^TestVerifyLiveArtifact$`
+to exercise the executable and metadata checks.
 
 The protocol unit fixtures exercise compatibility, bindings, deadlines, and
 competing controllers. The existing `TestUpgrade`, `TestUpgradeFromBeforeHandover`,
@@ -372,7 +416,8 @@ supervisor is reached is a message on stderr and one of these exit statuses:
 | 1 | The stream failed after the supervisor was reached | Reconnect |
 | 2 | Malformed command line, such as an invalid ID or hint | Fix the controller; retrying does not help |
 | 3 | Refused: a relay path is not private to the user, records another identity, or is too long | Show stderr; the user fixes the path |
-| 4 | No supervisor could be reached in `--start-timeout` | Retry later; see `relay.log` |
+| 4 | No supervisor could be reached in `--start-timeout` | Retry later and check `relay.log` |
+| 5 | A live upgrade reservation requires recovery | Keep the namespace and both binaries and inspect the attempt |
 
 Once the handshake runs, failures are the protocol's own (for example
 `wrong_profile` from a supervisor of another identity).

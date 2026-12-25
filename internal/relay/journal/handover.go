@@ -21,7 +21,9 @@ func (j *Journal) PrepareHandover(ctx context.Context, result remote.LiveHandove
 		return err
 	}
 	return j.add(ctx, "record prepared handover", func(tx *sql.Tx) (bool, error) {
-		res, err := tx.ExecContext(ctx, `INSERT INTO live_handover VALUES (?, ?) ON CONFLICT DO NOTHING`, result.Key.Attempt, raw)
+		res, err := tx.ExecContext(ctx, `INSERT INTO live_handover
+			SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM live_handover WHERE `+activeHandoverPhase+`)
+			ON CONFLICT DO NOTHING`, result.Key.Attempt, raw)
 		if err != nil {
 			return false, err
 		}
@@ -38,19 +40,43 @@ func (j *Journal) ChangeHandover(ctx context.Context, from, to remote.LiveHandov
 	return j.saveHandover(ctx, to, &from)
 }
 
-const activeHandoverPhase = `json_extract(CAST(result AS TEXT), '$.phase') IN ('prepared', 'released')`
+const activeHandoverPhase = `(
+	json_extract(CAST(result AS TEXT), '$.phase') IN ('prepared', 'released', 'starting_target', 'starting_source', 'restarting', 'recovery_required')
+	OR (json_extract(CAST(result AS TEXT), '$.phase') IN ('recovered', 'rolled_back')
+	    AND COALESCE(json_extract(CAST(result AS TEXT), '$.acknowledged'), 0) = 0)
+)`
 
 // ActiveHandover looks up a reservation that still owns the namespace.
 func (j *Journal) ActiveHandover(ctx context.Context) (remote.LiveHandoverResult, error) {
 	var attempt string
-	err := j.db.QueryRowContext(ctx, `SELECT attempt FROM live_handover WHERE `+activeHandoverPhase).Scan(&attempt)
+	var count int
+	err := j.db.QueryRowContext(ctx, `SELECT MIN(attempt), COUNT(*) FROM live_handover WHERE `+activeHandoverPhase+` HAVING COUNT(*) > 0`).Scan(&attempt, &count)
 	if errors.Is(err, sql.ErrNoRows) {
 		return remote.LiveHandoverResult{}, ErrNotFound
 	}
 	if err != nil {
 		return remote.LiveHandoverResult{}, storage("read active handover", err)
 	}
+	if count != 1 {
+		return remote.LiveHandoverResult{}, storage("read active handover", errors.New("multiple live handover reservations"))
+	}
 	return j.Handover(ctx, attempt)
+}
+
+// RolledBack reports whether this build pair already needed restoration in
+// this namespace. Compare digests so a newer artifact can be tried normally.
+func (j *Journal) RolledBack(ctx context.Context, key remote.LiveHandoverKey) (bool, error) {
+	var found bool
+	err := j.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM live_handover
+		WHERE json_extract(CAST(result AS TEXT), '$.phase') = 'rolled_back'
+		AND json_extract(CAST(result AS TEXT), '$.key.source.artifact.build') = ?
+		AND json_extract(CAST(result AS TEXT), '$.key.target.build') = ?
+	)`, key.Source.Artifact.Build, key.Target.Build).Scan(&found)
+	if err != nil {
+		return false, storage("look up prior rollback", err)
+	}
+	return found, nil
 }
 
 // EndPreparation records cancellation or expiry before the source resumes.

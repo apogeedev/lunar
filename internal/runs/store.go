@@ -183,13 +183,23 @@ const columns = `id, card_id, cwd, runtime, model, effort, mode, state, end_reas
 // store is the run database. It is safe for concurrent use.
 type store struct{ db *sql.DB }
 
-func openStore(ctx context.Context, path string) (*store, error) {
+func openStore(ctx context.Context, path string, existing bool) (*store, error) {
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"}
+	if existing {
+		dsn.RawQuery += "&mode=rw"
+	}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, fmt.Errorf("open run store: %w", err)
 	}
 	db.SetMaxOpenConns(1)
+	if existing {
+		if err := db.PingContext(ctx); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("open existing run store: %w", err)
+		}
+		return &store{db}, nil
+	}
 	if _, err := db.ExecContext(ctx, schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("create run store: %w", err)

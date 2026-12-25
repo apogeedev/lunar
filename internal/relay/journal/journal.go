@@ -166,6 +166,15 @@ type failure struct {
 // sure that path is private and that no other process has it open. What a
 // process that died was writing is rolled back; all it had confirmed is kept.
 func Open(ctx context.Context, path string, opts Options) (*Journal, error) {
+	return openJournal(ctx, path, opts, false)
+}
+
+// OpenExisting opens without creating or initializing the recovery journal.
+func OpenExisting(ctx context.Context, path string, opts Options) (*Journal, error) {
+	return openJournal(ctx, path, opts, true)
+}
+
+func openJournal(ctx context.Context, path string, opts Options, existing bool) (*Journal, error) {
 	if opts.MinFree == 0 {
 		opts.MinFree = DefaultMinFree
 	}
@@ -174,13 +183,21 @@ func Open(ctx context.Context, path string, opts Options) (*Journal, error) {
 	}
 	// EXTRA also makes a commit survive a power loss just after it.
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_txlock=immediate&_pragma=busy_timeout(5000)" +
-		"&_pragma=auto_vacuum(INCREMENTAL)&_pragma=foreign_keys(1)&_pragma=synchronous(EXTRA)"}
+		"&_pragma=foreign_keys(1)&_pragma=synchronous(EXTRA)"}
+	if existing {
+		dsn.RawQuery += "&mode=rw"
+	} else {
+		dsn.RawQuery += "&_pragma=auto_vacuum(INCREMENTAL)"
+	}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, storage("open", err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, schema+";\n"+boardSchema+";\n"+handoverSchema); err != nil {
+	if !existing {
+		_, err = db.ExecContext(ctx, schema+";\n"+boardSchema+";\n"+handoverSchema)
+	}
+	if err != nil {
 		db.Close()
 		return nil, storage("open", err)
 	}

@@ -14,6 +14,7 @@ import (
 type liveDrain struct {
 	remote.LiveHandoverReservation
 	owner     *remote.Conn
+	state     string
 	rootGuard *os.File // held from release until the replacement takes ownership
 
 	ctx    context.Context
@@ -84,6 +85,8 @@ func (c *session) liveHandover(ctx context.Context, call remote.Call, verify fun
 	switch args.Action {
 	case remote.LiveHandoverPrepare:
 		return c.prepareLive(ctx, args, verify)
+	case remote.LiveHandoverConfirm:
+		return c.s.acknowledgeRecovery(ctx, args.Key)
 	case remote.LiveHandoverStatus:
 		return c.s.liveStatus(ctx, args.Key)
 	case remote.LiveHandoverRelease:
@@ -157,7 +160,7 @@ func (s *Supervisor) liveStatus(ctx context.Context, key remote.LiveHandoverKey)
 }
 
 func (d *liveDrain) result(phase remote.LiveHandoverPhase) remote.LiveHandoverResult {
-	return remote.LiveHandoverResult{Key: d.Key, Deadline: d.Deadline, Phase: phase}
+	return remote.LiveHandoverResult{Key: d.Key, Deadline: d.Deadline, Phase: phase, State: d.state}
 }
 
 func (c *session) prepareLive(ctx context.Context, args remote.LiveHandoverArgs, verify func(context.Context, remote.LiveHandoverKey) error) (remote.Reply, error) {
@@ -174,8 +177,9 @@ func (c *session) prepareLive(ctx context.Context, args remote.LiveHandoverArgs,
 		return remote.Reply{}, err
 	}
 	verification, stopVerification := context.WithDeadline(ctx, *args.Deadline)
+	defer stopVerification()
+
 	err := verify(verification, key)
-	stopVerification()
 	if deadlineErr := args.CheckPreparationDeadline(time.Now()); deadlineErr != nil {
 		return remote.Reply{}, deadlineErr
 	}
@@ -202,6 +206,10 @@ func (c *session) prepareLive(ctx context.Context, args remote.LiveHandoverArgs,
 		s.mu.Unlock()
 		return remote.Reply{}, remote.Errorf(remote.CodeBusy, remote.NotApplied, "live handover needs one attached controller")
 	}
+	if s.recoveryPending {
+		s.mu.Unlock()
+		return remote.Reply{}, errHandingOver
+	}
 	if s.drainStorageFailed {
 		s.mu.Unlock()
 		return remote.Reply{}, remote.Errorf(remote.CodeStorage, remote.NotApplied, "the previous prepared handover could not be closed")
@@ -219,7 +227,7 @@ func (c *session) prepareLive(ctx context.Context, args remote.LiveHandoverArgs,
 	s.mu.Unlock()
 
 	stop := context.AfterFunc(ctx, cancel)
-	go s.drainLive(ctx, d, stop)
+	go s.drainLive(ctx, d, stop, args.RetryFailed)
 	return d.answer(ctx)
 }
 
@@ -267,36 +275,67 @@ func (s *Supervisor) publishPrepared(request context.Context, d *liveDrain, stop
 
 // drainLive owns the reservation until its checkpoint and any cancellation
 // writes have finished. An attempt never cancels admitted work.
-func (s *Supervisor) drainLive(request context.Context, d *liveDrain, stop func() bool) {
+func (s *Supervisor) drainLive(request context.Context, d *liveDrain, stop func() bool, retryFailed bool) {
 	defer d.cancel()
 	defer stop()
 	ctx := d.ctx
 	j, err := s.Journal()
 	reusedAttempt := false
+	prepareUncertain := false
+	saved := false
 	if err == nil {
 		_, err = j.Handover(ctx, d.Key.Attempt)
 		switch {
 		case err == nil:
 			reusedAttempt, err = true, errStaleDrain
 		case errors.Is(err, journal.ErrNotFound):
-			err = s.checkpointLive(ctx, j)
+			err = nil
+			if !retryFailed {
+				var rolledBack bool
+				rolledBack, err = j.RolledBack(ctx, d.Key)
+				if err != nil {
+					err = failure(remote.CodeStorage, remote.NotApplied, err)
+				} else if rolledBack {
+					reusedAttempt = true
+					err = remote.Errorf(remote.CodeHandoverRetry, remote.NotApplied, "this build pair was rolled back; an explicit retry is required")
+				}
+			}
+			if err == nil {
+				err = s.checkpointLive(ctx, j)
+			}
 		default:
 			err = failure(remote.CodeStorage, remote.NotApplied, err)
 		}
 	} else {
 		err = failure(remote.CodeStorage, remote.NotApplied, err)
 	}
-	prepared := d.result(remote.LiveHandoverPrepared)
 	if err == nil {
+		d.state, err = liveState(ctx, s.opts.Layout, s.agents != nil)
+	}
+	if err == nil {
+		err = markLiveRecovery(s.opts.Layout)
+	}
+	if err == nil {
+		prepared := d.result(remote.LiveHandoverPrepared)
 		err = j.PrepareHandover(ctx, prepared)
-		if errors.Is(err, journal.ErrReused) {
+		switch {
+		case err == nil:
+			saved = true
+		case errors.Is(err, journal.ErrReused):
 			reusedAttempt, err = true, errStaleDrain
-		} else if err != nil {
+		default:
+			// A failed commit can still have persisted the reservation.
+			// Check independently of the request before reopening admission.
+			read, cancel := context.WithTimeout(context.Background(), handoverGrace)
+			actual, readErr := j.Handover(read, d.Key.Attempt)
+			cancel()
+			saved = readErr == nil && actual.Key == d.Key && actual.Phase == remote.LiveHandoverPrepared
+			prepareUncertain = !saved && !errors.Is(readErr, journal.ErrNotFound)
 			err = failure(remote.CodeStorage, remote.NotApplied, err)
 		}
 	}
-	saved := err == nil
-	if saved && s.publishPrepared(request, d, stop) {
+
+	if err == nil && saved && s.publishPrepared(request, d, stop) {
 		<-ctx.Done()
 	}
 
@@ -333,7 +372,7 @@ func (s *Supervisor) drainLive(request context.Context, d *liveDrain, stop func(
 	if !reusedAttempt {
 		s.lastDrain = terminal
 	}
-	if saved && recordErr != nil {
+	if prepareUncertain || saved && recordErr != nil {
 		s.drainStorageFailed = true
 	}
 	s.drain = nil
@@ -417,8 +456,10 @@ func recoverableRunCommand(call remote.Call) bool {
 // artifact with an inherited copy of lock at a known descriptor, and returns
 // only after it reports readiness from RecoverLive. The caller owns lock.
 type LiveHandoverOptions struct {
-	Verify      func(context.Context, remote.LiveHandoverKey) error
-	StartTarget func(context.Context, remote.LiveHandoverKey, *os.File) error
+	// Verify checks both installed binaries, architecture, protocol and format.
+	Verify         func(context.Context, remote.LiveHandoverKey) error
+	VerifyRecovery func(context.Context, remote.RelayArtifact, remote.LiveHandoverFormat) error
+	StartTarget    func(context.Context, remote.LiveHandoverKey, *os.File) error
 }
 
 // ErrRecoveryRequired means a plain startup would bypass an unresolved attempt.
@@ -503,9 +544,16 @@ func RecoverLive(ctx context.Context, opts Options, key remote.LiveHandoverKey, 
 	if lock == nil {
 		return nil, errors.New("live replacement requires the inherited relay lock")
 	}
+	return recoverLive(ctx, opts, key, lock)
+}
+
+func recoverLive(ctx context.Context, opts Options, key remote.LiveHandoverKey, lock *os.File) (*Supervisor, error) {
+	ctx, cancel := context.WithTimeout(ctx, DefaultStartTimeout)
+	defer cancel()
 	s, err := func() (*Supervisor, error) {
-		if opts.Layout.Identity != key.Source.Identity || artifactOf(opts) != key.Target {
-			return nil, errors.New("live replacement does not match the prepared target")
+		artifact := artifactOf(opts)
+		if opts.Layout.Identity != key.Source.Identity || (artifact != key.Target && (lock != nil || artifact != key.Source.Artifact)) {
+			return nil, errors.New("live replacement does not match the prepared target or recovery source")
 		}
 		if err := remote.CheckLiveHandoverCompatibility(true, key.Source.Artifact, key.Target, remote.LiveHandoverFormatV1, key.Format); err != nil {
 			return nil, err
@@ -518,7 +566,7 @@ func RecoverLive(ctx context.Context, opts Options, key remote.LiveHandoverKey, 
 		}
 		return start(ctx, opts, &key, lock)
 	}()
-	if err != nil {
+	if err != nil && lock != nil {
 		lock.Close()
 	}
 	return s, err
@@ -539,8 +587,43 @@ func (s *Supervisor) confirmRecovery(ctx context.Context, j *journal.Journal, re
 	holder := remote.LiveHandoverSupervisor{Identity: s.opts.Layout.Identity, Instance: s.instance, Artifact: artifactOf(s.opts)}
 	recovered := released
 	recovered.Phase, recovered.Holder = remote.LiveHandoverRecovered, &holder
-	if !recovered.ConfirmsRecovery(released.Key, holder) {
+	if holder.Artifact == released.Key.Source.Artifact {
+		recovered.Phase = remote.LiveHandoverRolledBack
+	}
+	if !recovered.ConfirmsRecovery(released.Key, holder) && !recovered.ConfirmsRollback(released.Key, holder) {
 		return errors.New("live replacement could not confirm its identity")
 	}
 	return j.ChangeHandover(ctx, released, recovered)
+}
+
+// acknowledgeRecovery retires the startup reservation only on the confirmed
+// serving instance. A lost response can safely be retried on that instance.
+func (s *Supervisor) acknowledgeRecovery(ctx context.Context, key remote.LiveHandoverKey) (remote.Reply, error) {
+	j, err := s.Journal()
+	if err != nil {
+		return remote.Reply{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result, err := j.Handover(ctx, key.Attempt)
+	if errors.Is(err, journal.ErrNotFound) {
+		return remote.Reply{}, errStaleDrain
+	}
+	if err != nil {
+		return remote.Reply{}, failure(remote.CodeStorage, remote.NotApplied, err)
+	}
+	holder := remote.LiveHandoverSupervisor{Identity: s.opts.Layout.Identity, Instance: s.instance, Artifact: artifactOf(s.opts)}
+	if !result.ConfirmsRecovery(key, holder) && !result.ConfirmsRollback(key, holder) {
+		return remote.Reply{}, errStaleDrain
+	}
+	if !result.Acknowledged {
+		ack := result
+		ack.Acknowledged = true
+		if err := j.ChangeHandover(ctx, result, ack); err != nil {
+			return remote.Reply{}, failure(remote.CodeStorage, remote.Unknown, err)
+		}
+		result = ack
+	}
+	s.recoveryPending = false
+	return marshalReply(result)
 }

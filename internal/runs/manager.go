@@ -32,6 +32,8 @@ type Options struct {
 	// place of one named after the data root in SocketDir. Its directory must be
 	// private to the user, and no other data root may use it.
 	Socket string
+	// Existing opens the current store without initializing or migrating it.
+	Existing bool
 }
 
 // Manager is the run store of one data root together with its tmux sessions.
@@ -60,7 +62,7 @@ func Open(ctx context.Context, root string, opts Options) (*Manager, error) {
 	if err := os.MkdirAll(claims, 0o700); err != nil {
 		return nil, fmt.Errorf("create run directory: %w", err)
 	}
-	st, err := openStore(ctx, filepath.Join(dir, "db.sqlite"))
+	st, err := openStore(ctx, filepath.Join(dir, "db.sqlite"), opts.Existing)
 	if err != nil {
 		return nil, err
 	}

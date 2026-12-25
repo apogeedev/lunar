@@ -147,6 +147,10 @@ func (a *agents) every(ctx context.Context, interval time.Duration, now <-chan s
 func (a *agents) ready() error { return a.readyContext(context.Background()) }
 
 func (a *agents) readyContext(ctx context.Context) error {
+	return a.openStores(ctx, false)
+}
+
+func (a *agents) openStores(ctx context.Context, existing bool) error {
 	a.opening.Lock()
 	defer a.opening.Unlock()
 	a.mu.Lock()
@@ -168,7 +172,7 @@ func (a *agents) readyContext(ctx context.Context) error {
 	if err := checkFile(filepath.Join(a.layout.Runs, "db.sqlite"), a.layout.UID); err != nil {
 		return err
 	}
-	m, err := runs.Open(ctx, a.layout.Dir, runs.Options{Socket: a.layout.TmuxSocket})
+	m, err := runs.Open(ctx, a.layout.Dir, runs.Options{Socket: a.layout.TmuxSocket, Existing: existing})
 	if err != nil {
 		return err
 	}
@@ -930,7 +934,7 @@ func (a *agents) recover(ctx context.Context) error {
 	if _, err := os.Lstat(filepath.Join(a.layout.Runs, "db.sqlite")); err != nil {
 		return err
 	}
-	if err := a.readyContext(ctx); err != nil {
+	if err := a.openStores(ctx, true); err != nil {
 		return err
 	}
 	all, err := a.runs.All(ctx)

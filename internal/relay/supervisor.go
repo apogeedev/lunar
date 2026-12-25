@@ -112,6 +112,7 @@ type Supervisor struct {
 	drainStorageFailed bool // this source could not retire its durable prepared record
 	lastDrain          remote.LiveHandoverResult
 	recovering         bool
+	recoveryPending    bool // confirmed holder awaits controller acknowledgement
 	released           *liveDrain
 
 	journalMu sync.Mutex
@@ -194,29 +195,52 @@ func start(ctx context.Context, opts Options, replacement *remote.LiveHandoverKe
 		// Runs of an earlier supervisor may be live, so a journal that cannot
 		// be opened, as on a full disk, does not keep the relay from starting.
 		// Its status says so, and each use tries again.
-		if replacement != nil {
-			if _, err := os.Lstat(l.Journal); err != nil {
-				return fmt.Errorf("recover relay journal: %w", err)
-			}
+		_, markerErr := os.Lstat(recoveryMarker(l))
+		if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
+			return recoveryRequired("inspect recovery marker", markerErr)
 		}
-		j, err := s.Journal()
+		var j *journal.Journal
+		if replacement != nil || markerErr == nil {
+			j, err = openRecoveryJournal(ctx, l, opts.Journal)
+			if err != nil {
+				return recoveryRequired("open existing journal", err)
+			}
+			s.journal = j
+		} else {
+			j, err = s.Journal()
+		}
 		var released remote.LiveHandoverResult
 		switch {
-		case errors.Is(err, ErrUnsafe) || replacement != nil && err != nil:
+		case errors.Is(err, ErrUnsafe):
 			return err
 		case err != nil:
 			opts.Logf("%v", err)
 		default:
 			released, err = j.ActiveHandover(ctx)
 			if err != nil && !errors.Is(err, journal.ErrNotFound) {
-				return err
+				return recoveryRequired("read active attempt", err)
 			}
 			if replacement != nil {
-				if err != nil || released.Key != *replacement || released.Phase != remote.LiveHandoverReleased {
-					return fmt.Errorf("recover relay: no matching released attempt")
+				if err != nil || released.Key != *replacement {
+					return fmt.Errorf("%w: no matching active attempt", ErrRecoveryRequired)
+				}
+				released, err = s.beginRecovery(ctx, j, released, inherited != nil)
+				if err != nil {
+					return err
 				}
 			} else if err == nil {
-				return ErrRecoveryRequired
+				return fmt.Errorf("%w: attempt %s is %s", ErrRecoveryRequired, released.Key.Attempt, released.Phase)
+			} else if markerErr == nil {
+				// Ordinary starts with no reservation can initialize or migrate
+				// the journal. Recovery never does this before compatibility.
+				closeErr := j.Close()
+				s.journal = nil
+				if closeErr != nil {
+					return recoveryRequired("close recovery journal before initialization", closeErr)
+				}
+				if j, err = s.Journal(); err != nil {
+					return recoveryRequired("initialize journal after checking recovery", err)
+				}
 			}
 			if err := s.settleSetups(ctx); err != nil {
 				if replacement != nil {
@@ -241,6 +265,11 @@ func start(ctx context.Context, opts Options, replacement *remote.LiveHandoverKe
 			}
 			s.agents.context = s.board.read
 		}
+		if replacement != nil {
+			if err := s.checkRecoveryState(ctx, released); err != nil {
+				return s.blockRecovery(j, released, err)
+			}
+		}
 		// Make the attach socket available before the compatibility socket.
 		s.listeners = [2]supervisorListener{
 			{path: l.AttachSocket, localAttach: true},
@@ -263,6 +292,7 @@ func start(ctx context.Context, opts Options, replacement *remote.LiveHandoverKe
 				s.closing = true
 				return err
 			}
+			s.recoveryPending = true
 			s.recovering = false
 		}
 		if s.agents != nil {
@@ -569,6 +599,17 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 			Runs: []remote.RunStatus{}, Storage: s.storage(ctx)}
 		if s.opts.LiveHandover != nil {
 			st.HandoverFormat = remote.LiveHandoverFormatV1
+			j, err := s.Journal()
+			if err != nil {
+				return remote.Reply{}, failure(remote.CodeStorage, remote.NotApplied, err)
+			}
+			record, err := j.ActiveHandover(ctx)
+			if err == nil {
+				st.LiveHandover = &record
+			} else if !errors.Is(err, journal.ErrNotFound) {
+				return remote.Reply{}, failure(remote.CodeStorage, remote.NotApplied, err)
+			}
+
 		}
 		if s.agents != nil {
 			list, err := s.agents.statuses(ctx)
@@ -685,6 +726,8 @@ func (s *Supervisor) grantHandover(ctx context.Context, uninstall bool) (remote.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
+	case s.recoveryPending:
+		why = "live recovery is awaiting confirmation"
 	case s.drainStorageFailed:
 		why = "a prepared live handover could not be closed"
 	case why != "":
@@ -777,11 +820,10 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		return nil
 	}
 	defer s.released.rootGuard.Close()
-	if err := s.opts.LiveHandover.StartTarget(ctx, s.released.Key, s.lock.f); err != nil {
+	limit, cancel := context.WithTimeout(ctx, DefaultStartTimeout)
+	defer cancel()
+	if err := s.opts.LiveHandover.StartTarget(limit, s.released.Key, s.lock.f); err != nil {
 		s.opts.Logf("live handover %s: replacement failed: %v", s.released.Key.Attempt, err)
-		// A legacy startup cannot read the reservation. Keep it excluded
-		// even on failure while this source process is available.
-		<-ctx.Done()
 		return err
 	}
 	return nil
@@ -872,7 +914,7 @@ func (s *Supervisor) liveWork() bool {
 // listens again and reports false.
 func (s *Supervisor) exitIfStillIdle() bool {
 	s.mu.Lock()
-	if s.drain != nil || s.drainStorageFailed || s.pending != 0 || len(s.conns) != 0 {
+	if s.drain != nil || s.recoveryPending || s.drainStorageFailed || s.pending != 0 || len(s.conns) != 0 {
 		s.mu.Unlock()
 		return false
 	}
