@@ -234,6 +234,7 @@ try {
   const openedBefore = openArgs().length;
   await page.evaluate(() => { location.hash = ""; });
   await page.locator(`.card-open[data-id="${linked}"]`).click({ timeout: 15000 });
+  await dialog.getByRole("button", { name: "Description" }).click();
   await file("the readme", dialog).waitFor();
   check("a relative link in a card's description stays text", (await dialog.locator(".markdown").first().textContent()).includes("See the readme and [the board](./Board.md).") && (await file("the board", dialog).count()) === 0);
   await file("the readme", dialog).click();

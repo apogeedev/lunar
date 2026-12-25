@@ -162,6 +162,12 @@ try {
   const detail = page.locator("dialog.card-detail");
   await detail.waitFor();
   check("breadcrumb is project / column / id", (await detail.locator(".breadcrumb").textContent()) === `Alpha / Draft / ${cardId}`);
+  const toggle = detail.getByRole("button", { name: "Description" });
+  const descriptionBody = detail.locator("#card-description");
+  check("description starts closed with an expand label", (await toggle.getAttribute("aria-expanded")) === "false"
+    && (await toggle.locator(".section-action").textContent()) === "expand" && !(await descriptionBody.isVisible()));
+  await toggle.press("Space");
+  check("Space expands it", (await toggle.getAttribute("aria-expanded")) === "true" && await descriptionBody.isVisible());
   check("description keeps its line breaks", (await detail.locator(".markdown > p").allTextContents()).join("\n\n") === description);
   check("description renders multiple lines", await detail.locator(".markdown p").first().evaluate((n) => getComputedStyle(n).whiteSpace.startsWith("pre")));
   const markdown = detail.locator(".markdown");
@@ -170,8 +176,6 @@ try {
     && (await markdown.locator("li code").textContent()) === "code");
   if (shots) await page.screenshot({ path: join(shots, "details-desktop.png") });
 
-  const toggle = detail.getByRole("button", { name: "Description" });
-  check("description starts open", (await toggle.getAttribute("aria-expanded")) === "true");
   const inset = await toggle.evaluate((n) => n.getBoundingClientRect().right - n.querySelector(".section-action").getBoundingClientRect().right);
   check("its collapse label sits at the right edge", inset >= 0 && inset <= 16, String(inset));
   await toggle.press("Enter");
@@ -186,6 +190,7 @@ try {
   check("Escape returns focus to the card", await card.locator(".card-open").evaluate((n) => n === document.activeElement));
 
   await card.locator(".card-open").click();
+  check("description starts closed again when the card reopens", (await toggle.getAttribute("aria-expanded")) === "false" && !(await descriptionBody.isVisible()));
   await detail.locator(".card-close").click();
   await detail.waitFor({ state: "detached" });
   check("the close button closes details and returns focus", await card.locator(".card-open").evaluate((n) => n === document.activeElement));

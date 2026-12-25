@@ -185,6 +185,7 @@ async function fileLink(desktop, app, card) {
   writeFileSync(notes, "# notes\n");
   const count = opened(desktop).length;
   await app.click(cardButton(card));
+  await app.click('dialog.card-detail button[aria-controls="card-description"]');
   await app.click("dialog.card-detail button.file-link");
   check("the linked file reaches the host opener", await until(() => opened(desktop).length === count + 1, 5000)
     && JSON.stringify(opened(desktop).at(-1)) === JSON.stringify([notes]));

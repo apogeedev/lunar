@@ -390,7 +390,7 @@ async function showCard(id, { focusRun, fromSearch = false } = {}) {
           title,
           cardDates(card),
         ),
-        cardSection("Description", true, [card.description.trim() ? rich(card.description) : el("p", { class: "empty" }, "No description")]),
+        cardSection("Description", false, [card.description.trim() ? rich(card.description) : el("p", { class: "empty" }, "No description")]),
         ...(card.notes.length ? [cardNotes(card.notes)] : []),
         ...(card.archived ? [] : [cardAction(card, live, () => {
           leaving = true;

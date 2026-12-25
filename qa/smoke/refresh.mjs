@@ -111,7 +111,8 @@ try {
   bdd("update", first, "--status", "in_progress");
   await sleep(WITHIN);
   check("board waits behind the dialog", (await inColumn(first, "In review").count()) === 1);
-  check("a collapsed section stays collapsed", (await description.getAttribute("aria-expanded")) === "false");
+  check("the expanded description stays open", (await description.getAttribute("aria-expanded")) === "true"
+    && await page.locator("dialog.card-detail #card-description").isVisible());
   await page.keyboard.press("Escape");
   check("board catches up after the dialog", await arrives(first, "In progress"));
   await page.getByRole("button", { name: "Add project" }).click();
@@ -201,6 +202,7 @@ try {
     && (await body.locator("a").allTextContents()).join() === "safe" && (await body.locator("img").count()) === 0
     && (await body.textContent()).includes("<img src=x");
   await card(first).click();
+  await opened.getByRole("button", { name: "Description" }).click();
   check("the description renders as Markdown, HTML as text", await rendered(opened.locator("#card-description")));
   check("Notes start closed", (await notes.getAttribute("aria-expanded")) === "false" && !(await opened.getByText("Older note").isVisible()));
   check("with a count and the newest first line", (await opened.locator(".badge").textContent()) === "2" && (await opened.locator(".preview").textContent()) === "Newest **note**");
