@@ -70,24 +70,40 @@ func (s *Supervisor) operation(ctx context.Context, call remote.Call) (remote.Re
 	if json.Unmarshal(call.Args, &args) != nil || remote.ValidID(args.Operation) != nil {
 		return remote.Reply{}, remote.Errorf(remote.CodeInvalidArgs, remote.Unknown, "%s needs an operation ID", call.Op)
 	}
+	admitted := s.admitLiveWork()
+	if admitted {
+		defer s.leaveLiveWork()
+		if err := s.settleSetups(ctx); err != nil {
+			s.opts.Logf("settle interrupted changes: %v", err)
+		}
+	}
+	s.mu.Lock()
+	starting := !admitted && s.starting[args.Operation] > 0
+	s.mu.Unlock()
+	missing := remote.Errorf(remote.CodeNotFound, remote.NotApplied, "that operation never arrived")
+	if !admitted && call.Op == remote.OpWithdraw {
+		missing = errHandingOver
+	}
+	reply, err := s.lookupOperation(ctx, args.Operation, missing, admitted && call.Op == remote.OpWithdraw)
+	return guardStarting(reply, err, starting)
+}
+
+func (s *Supervisor) lookupOperation(ctx context.Context, id string, missing *remote.Error, withdraw bool) (remote.Reply, error) {
 	j, err := s.Journal()
 	if err != nil {
 		return remote.Reply{}, remote.Errorf(remote.CodeStorage, remote.Unknown, "%v", err)
 	}
-	if err := s.settleSetups(ctx); err != nil {
-		s.opts.Logf("settle interrupted changes: %v", err)
-	}
 	read := j.Operation
-	if call.Op == remote.OpWithdraw {
+	if withdraw {
 		read = j.Withdraw
 	}
-	reply, err := read(ctx, args.Operation)
+	reply, err := read(ctx, id)
 	var own *remote.Error
 	switch {
 	case err == nil || errors.As(err, &own):
 		return reply, err
 	case errors.Is(err, journal.ErrNotFound):
-		return remote.Reply{}, remote.Errorf(remote.CodeNotFound, remote.NotApplied, "that operation never arrived")
+		return remote.Reply{}, missing
 	}
 	// Never "not found": the operation may well have been performed.
 	return remote.Reply{}, remote.Errorf(remote.CodeStorage, remote.Unknown, "%v", err)
@@ -159,10 +175,11 @@ func (c *session) subscribe(ctx context.Context, call remote.Call) (remote.Reply
 	if again {
 		return refuse(remote.CodeInvalidArgs, errors.New("already subscribed on this connection; connect again to resume elsewhere"))
 	}
-	if args.After != "" {
+	if args.After != "" && c.s.admitLiveWork() {
 		// The controller has stored everything up to its cursor, though the
 		// ack that said so may have been lost.
 		c.ack(j, ref, args.After)
+		c.s.leaveLiveWork()
 	}
 	return remote.Reply{Sent: func() { go c.stream(j, ref, args.After) }}, nil
 }
@@ -226,8 +243,36 @@ func (c *session) recordAcks() {
 		if err != nil {
 			return
 		}
+		if !c.waitToRecordAck() {
+			return
+		}
 		if j, err := c.s.Journal(); err == nil {
 			c.ack(j, a.Run, a.Cursor)
+		}
+		c.s.leaveLiveWork()
+	}
+}
+
+// Keep the ack across cancellation. Conn coalesces newer acks while this
+// recorder is parked. A disconnect leaves the durable floor where it was.
+func (c *session) waitToRecordAck() bool {
+	s := c.s
+	for {
+		s.mu.Lock()
+		d, closing := s.drain, s.closing
+		if !closing && d == nil {
+			s.drainingWork++
+			s.mu.Unlock()
+			return true
+		}
+		s.mu.Unlock()
+		if closing {
+			return false
+		}
+		select {
+		case <-c.conn.Done():
+			return false
+		case <-d.done:
 		}
 	}
 }

@@ -50,8 +50,10 @@ type agents struct {
 	journal  func() (*journal.Journal, error)
 	logf     func(format string, args ...any)
 	// environment is Options.Environment.
-	environment func()
-	agentEnv    func([]string) []string
+	admitBackground func() bool
+	leaveBackground func()
+	environment     func()
+	agentEnv        func([]string) []string
 	// context reads what a run may see of the board without a controller, or
 	// returns nil.
 	context func(context.Context, remote.RunRef) []byte
@@ -113,7 +115,13 @@ func (a *agents) every(ctx context.Context, interval time.Duration, now <-chan s
 	defer tick.Stop()
 	last := ""
 	for {
-		err := fn(ctx)
+		var err error
+		if a.admitBackground == nil || a.admitBackground() {
+			err = fn(ctx)
+			if a.leaveBackground != nil {
+				a.leaveBackground()
+			}
+		}
 		// A lasting failure is logged once.
 		if err != nil && ctx.Err() == nil && err.Error() != last {
 			a.logf("%s: %v", name, err)
@@ -133,7 +141,9 @@ func (a *agents) every(ctx context.Context, interval time.Duration, now <-chan s
 
 // ready opens the run store, once, and finds what an earlier supervisor left: the
 // runs whose record is not complete, and the commands it had begun.
-func (a *agents) ready() error {
+func (a *agents) ready() error { return a.readyContext(context.Background()) }
+
+func (a *agents) readyContext(ctx context.Context) error {
 	a.opening.Lock()
 	defer a.opening.Unlock()
 	a.mu.Lock()
@@ -145,7 +155,6 @@ func (a *agents) ready() error {
 	case opened:
 		return nil
 	}
-	ctx := context.Background()
 	j, err := a.journal()
 	if err != nil {
 		return err
@@ -309,13 +318,21 @@ func (a *agents) forward(ctx context.Context, runID string) error {
 	if err != nil {
 		return err
 	}
-	for after := int64(s.LastSeq); !s.Sealed; {
+	// Take a finite cut even when a runtime is continuously producing output.
+	last, err := a.runs.LastSeq(ctx, runID)
+	if err != nil {
+		return err
+	}
+	for after := int64(s.LastSeq); !s.Sealed && after < last; {
 		events, err := a.runs.Events(ctx, runID, runs.Page{After: &after, Limit: forwardPage})
 		if err != nil {
 			return err
 		}
+		for len(events) > 0 && events[len(events)-1].Seq > last {
+			events = events[:len(events)-1]
+		}
 		if len(events) == 0 {
-			break
+			return fmt.Errorf("record events of run %s: expected an event after %d through %d", runID, after, last)
 		}
 		if err := record(ctx, j, ref, events); err != nil {
 			return fmt.Errorf("record events of run %s: %w", runID, err)
@@ -865,4 +882,31 @@ func clip(s string) string {
 		s = strings.ToValidUTF8(s[:most], "") + "…"
 	}
 	return s
+}
+
+// working excludes live runs and journaled operations waiting for reconciliation.
+// With admission fenced, the remaining asynchronous writers can only finish.
+func (a *agents) working() bool {
+	a.mu.Lock()
+	active, control := a.active, a.control
+	a.mu.Unlock()
+	return active != 0 || control != nil && control.Settling()
+}
+
+func (a *agents) checkpoint(ctx context.Context) error {
+	if err := a.readyContext(ctx); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	ids := make([]string, 0, len(a.unsealed))
+	for id := range a.unsealed {
+		ids = append(ids, id)
+	}
+	a.mu.Unlock()
+	for _, id := range ids {
+		if err := a.forward(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }

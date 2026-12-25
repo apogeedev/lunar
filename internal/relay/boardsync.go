@@ -133,7 +133,7 @@ func (b *boardServer) serve(ctx context.Context, run remote.RunRef, args remote.
 			release()
 		}
 		cancel()
-		if a, lost := b.call(ctx, run, args, offlineWait, readTimeout); !lost {
+		if a, lost := b.call(ctx, run, args, offlineWait, readTimeout, false); !lost {
 			return a
 		}
 		return b.fromCopy(ctx, run, cmd, c)
@@ -171,7 +171,7 @@ func (b *boardServer) afterNotes(ctx context.Context, run remote.RunRef, args re
 	case left > 0:
 		return boardAnswer{Error: "notes that this session wrote before are not on the board yet, and no command may pass them" + nothingDone + ". Try again later"}
 	}
-	a, _ := b.call(ctx, run, args, boardWait, boardCallTimeout)
+	a, _ := b.call(ctx, run, args, boardWait, boardCallTimeout, true)
 	return a
 }
 
@@ -292,7 +292,12 @@ func (b *boardServer) note(ctx context.Context, run remote.RunRef, cmd ownComman
 	}
 	defer release()
 	in, operation, now := remote.BoardNote{Card: c.Card, Body: body, JSON: cmd.json}, "note-"+rand.Text(), time.Now().UTC()
-	sent := false
+	sent, kept := false, false
+	defer func() {
+		if sent && !kept {
+			b.s.unconfirmedBoardWrite()
+		}
+	}()
 	if left, err := b.deliver(ctx, run, boardWait); err != nil {
 		return boardAnswer{Error: "the relay cannot read its record of notes" + nothingDone}
 	} else if left == 0 {
@@ -302,7 +307,7 @@ func (b *boardServer) note(ctx context.Context, run remote.RunRef, cmd ownComman
 			if cmd.json {
 				args.Args = append(args.Args, "--json")
 			}
-			a, _ := b.call(ctx, run, args, 0, boardCallTimeout)
+			a, _ := b.call(ctx, run, args, 0, boardCallTimeout, true)
 			return a
 		}
 		raw, err := json.Marshal(in)
@@ -319,7 +324,9 @@ func (b *boardServer) note(ctx context.Context, run remote.RunRef, cmd ownComman
 		if why := b.refusal(run, err); why != "" {
 			return boardAnswer{Error: clip(why) + nothingDone}
 		}
-		sent = err == nil || errors.Is(err, remote.ErrOutcomeUnknown)
+		var outcome *remote.Error
+		sent = err == nil || errors.Is(err, remote.ErrOutcomeUnknown) ||
+			errors.As(err, &outcome) && outcome.Outcome != remote.NotApplied
 	}
 	end := nothingDone
 	if sent {
@@ -350,6 +357,7 @@ func (b *boardServer) note(ctx context.Context, run remote.RunRef, cmd ownComman
 		}
 		return boardAnswer{Error: "Lunar did not answer, and the note cannot be kept here: " + why + end}
 	}
+	kept = true
 	b.syncNow()
 	result := remote.BoardResult{Stdout: []byte(c.Card + "\n"),
 		Stderr: fmt.Appendf(nil, "bdd: Lunar is not connected now. The note is pending: it is kept here and added to card %s once Lunar is back. Do not write it again\n", c.Card)}
@@ -521,41 +529,47 @@ func (b *boardServer) sync() {
 		case <-tick.C:
 		case <-b.wake:
 		}
-		live, err := b.sweep()
-		if err != nil && b.ctx.Err() == nil && err.Error() != failed {
-			b.s.opts.Logf("deliver notes: %v", err) // a lasting failure once
-		}
-		failed = ""
-		if err != nil {
-			failed = err.Error()
-		}
-		for id := range last {
-			if !live[id] {
-				delete(last, id)
-			}
-		}
-		conn := b.s.controllerWith(remote.CapabilityBoardSync)
-		if conn == nil {
+		if !b.s.admitLiveWork() {
 			continue
 		}
-		for id := range live {
-			if b.ctx.Err() != nil {
+		func() {
+			defer b.s.leaveLiveWork()
+			live, err := b.sweep()
+			if err != nil && b.ctx.Err() == nil && err.Error() != failed {
+				b.s.opts.Logf("deliver notes: %v", err) // a lasting failure once
+			}
+			failed = ""
+			if err != nil {
+				failed = err.Error()
+			}
+			for id := range last {
+				if !live[id] {
+					delete(last, id)
+				}
+			}
+			conn := b.s.controllerWith(remote.CapabilityBoardSync)
+			if conn == nil {
 				return
 			}
-			b.mu.Lock()
-			stale := b.stale[id]
-			b.mu.Unlock()
-			r := last[id]
-			since := time.Since(r.at)
-			if r.from == conn && since < copyAge && !(stale && since >= syncEvery) {
-				continue
+			for id := range live {
+				if b.ctx.Err() != nil {
+					return
+				}
+				b.mu.Lock()
+				stale := b.stale[id]
+				b.mu.Unlock()
+				r := last[id]
+				since := time.Since(r.at)
+				if r.from == conn && since < copyAge && !(stale && since >= syncEvery) {
+					continue
+				}
+				b.mu.Lock()
+				delete(b.stale, id)
+				b.mu.Unlock()
+				last[id] = reading{conn, time.Now()}
+				b.renew(refOf(id))
 			}
-			b.mu.Lock()
-			delete(b.stale, id)
-			b.mu.Unlock()
-			last[id] = reading{conn, time.Now()}
-			b.renew(refOf(id))
-		}
+		}()
 	}
 }
 

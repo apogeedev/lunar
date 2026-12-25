@@ -691,6 +691,14 @@ func (c *Controller) Tick(ctx context.Context) error {
 // with Tick.
 func (c *Controller) Wait() { c.settlers.Wait() }
 
+// Settling reports whether an asynchronous reader started by Tick can still
+// change run state. Fence Tick before using this to quiesce a controller.
+func (c *Controller) Settling() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.settling) > 0
+}
+
 // settle starts settling an ended run, unless that is already under way.
 func (c *Controller) settle(ctx context.Context, runID string) {
 	c.mu.Lock()

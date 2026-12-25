@@ -101,6 +101,14 @@ type Supervisor struct {
 	commands uint64
 	serving  int
 
+	// Live preparation shares mu with admission and connection bookkeeping.
+	drain              *liveDrain
+	drainingWork       int
+	starting           map[string]int // admitted commands that may not have reached the journal
+	boardUnconfirmed   bool
+	drainStorageFailed bool
+	lastDrain          remote.LiveHandoverResult
+
 	journalMu sync.Mutex
 	journal   *journal.Journal // nil until it could be opened
 	stopped   bool             // the lock is being released: open it no more
@@ -178,6 +186,8 @@ func Start(opts Options) (*Supervisor, error) {
 		}
 		if len(opts.Adapters) > 0 {
 			s.agents = newAgents(l, opts.Adapters, s.Journal, opts.Logf)
+			s.agents.admitBackground = s.admitLiveWork
+			s.agents.leaveBackground = s.leaveLiveWork
 			s.agents.environment = opts.Environment
 			s.agents.agentEnv = s.agentEnv
 			if s.board, err = startBoard(s); err != nil {
@@ -337,6 +347,7 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}, loca
 			continue
 		}
 		s.served++
+		s.abortLiveDrainLocked(nil)
 		generation := s.served
 		s.mu.Unlock()
 		go s.handle(c, generation, localAttach)
@@ -428,6 +439,7 @@ func (s *Supervisor) handle(c *net.UnixConn, generation int, localAttach bool) {
 		s.clearAgent()
 	}
 	delete(s.conns, conn)
+	s.abortLiveDrainLocked(conn)
 	s.lastActive = time.Now()
 	left := s.handingOver
 	s.mu.Unlock()
@@ -503,11 +515,14 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 	case remote.OpPathComplete:
 		return s.pathComplete(ctx, call)
 	case remote.OpReadiness:
-		return c.readiness(ctx, call)
+		return s.withLiveAdmission(func() (remote.Reply, error) { return c.readiness(ctx, call) })
 	case remote.OpSignInStart, remote.OpSignInStatus, remote.OpSignInInput, remote.OpSignInCancel:
-		return c.signIn(ctx, call)
+		if call.Op == remote.OpSignInStatus {
+			return c.signIn(ctx, call)
+		}
+		return s.withLiveAdmission(func() (remote.Reply, error) { return c.signIn(ctx, call) })
 	case remote.OpSetupPlan:
-		return s.setupPlan(ctx, call)
+		return s.withLiveAdmission(func() (remote.Reply, error) { return s.setupPlan(ctx, call) })
 	}
 	return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "this relay does not serve that operation")
 }
@@ -518,21 +533,42 @@ var errHandingOver = remote.Errorf(remote.CodeBusy, remote.NotApplied, "this rel
 // it begins nothing, and still says what became of a command begun before.
 func (s *Supervisor) command(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	s.mu.Lock()
-	admitted := !s.handingOver
+	admitted := !s.handingOver && s.drain == nil && !s.closing
+	starting := s.starting[call.Operation] > 0
 	if admitted {
+		if s.starting == nil {
+			s.starting = make(map[string]int)
+		}
+		s.starting[call.Operation]++
 		s.commands++
 		s.serving++
 	}
 	s.mu.Unlock()
 	if !admitted {
-		if call.Op == remote.OpSetupApply {
-			return s.setupApply(ctx, call, false)
+		var reply remote.Reply
+		var err error
+		switch call.Op {
+		case remote.OpSetupApply:
+			reply, err = s.setupApply(ctx, call, false)
+		case remote.OpInputVoid:
+			// A void can address an input with the same operation ID.
+			if targetErr := checkTarget(call); targetErr != nil {
+				reply, err = s.agents.invalid(ctx, call, targetErr)
+			} else {
+				reply, err = s.lookupOperation(ctx, call.Operation, errHandingOver, false)
+			}
+		default:
+			reply, err = s.agents.refuse(ctx, call, remote.CodeBusy, errors.New(errHandingOver.Message))
 		}
-		return s.agents.refuse(ctx, call, remote.CodeBusy, errors.New(errHandingOver.Message))
+		return guardStarting(reply, err, starting)
 	}
 	defer func() {
 		s.mu.Lock()
 		s.serving--
+		s.starting[call.Operation]--
+		if s.starting[call.Operation] == 0 {
+			delete(s.starting, call.Operation)
+		}
 		s.mu.Unlock()
 	}()
 	switch call.Op {
@@ -556,7 +592,11 @@ func (s *Supervisor) command(ctx context.Context, call remote.Call) (remote.Repl
 func (s *Supervisor) grantHandover(ctx context.Context, uninstall bool) (remote.Reply, error) {
 	s.mu.Lock()
 	before, serving := s.commands, s.serving
+	liveDrain := s.drain != nil
 	s.mu.Unlock()
+	if liveDrain {
+		return remote.Reply{}, errHandingOver
+	}
 	why := "an operation is in progress"
 	if serving == 0 {
 		why = s.inUse(ctx)
@@ -576,7 +616,7 @@ func (s *Supervisor) grantHandover(ctx context.Context, uninstall bool) (remote.
 		why = "an operation has just begun"
 	case uninstall && (s.signIns.busy() || s.setups.busy()):
 		why = "an installation or sign-in is in progress"
-	case s.handingOver || s.pending > 0 || len(s.conns) != 1:
+	case s.handingOver || s.drain != nil || s.pending > 0 || len(s.conns) != 1:
 		why = "another controller is attached"
 	}
 	if why != "" {
@@ -708,7 +748,7 @@ func (s *Supervisor) keepSocket() {
 
 func (s *Supervisor) idle() bool {
 	s.mu.Lock()
-	quiet := s.pending == 0 && len(s.conns) == 0 && time.Since(s.lastActive) >= s.opts.Idle
+	quiet := s.drain == nil && s.pending == 0 && len(s.conns) == 0 && time.Since(s.lastActive) >= s.opts.Idle
 	s.mu.Unlock()
 	return quiet && !s.liveWork()
 }
@@ -724,6 +764,10 @@ func (s *Supervisor) liveWork() bool {
 // listens again and reports false.
 func (s *Supervisor) exitIfStillIdle() bool {
 	s.mu.Lock()
+	if s.drain != nil {
+		s.mu.Unlock()
+		return false
+	}
 	before := s.served
 	s.unlinkOwn()
 	listeners := s.listeners
@@ -750,6 +794,8 @@ func (s *Supervisor) exitIfStillIdle() bool {
 func (s *Supervisor) shutdown() {
 	s.mu.Lock()
 	s.closing = true
+	drain := s.drain
+	s.abortLiveDrainLocked(nil)
 	for _, l := range s.listeners {
 		if l.ln != nil {
 			l.ln.Close()
@@ -764,6 +810,9 @@ func (s *Supervisor) shutdown() {
 	s.mu.Unlock()
 	for _, c := range conns {
 		c.Close()
+	}
+	if drain != nil {
+		<-drain.done
 	}
 }
 

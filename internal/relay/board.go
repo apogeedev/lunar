@@ -352,7 +352,15 @@ func (b *boardServer) handle(c *net.UnixConn) {
 		r.Read()
 		cancel()
 	}()
-	run := refOf(hello.Run)
+	b.answerCommand(ctx, refOf(hello.Run), args, answer)
+}
+
+func (b *boardServer) answerCommand(ctx context.Context, run remote.RunRef, args remote.BoardArgs, answer func(boardAnswer) bool) {
+	if !b.s.admitLiveWork() {
+		answer(boardAnswer{Error: errHandingOver.Message + nothingDone + ". Try again later"})
+		return
+	}
+	defer b.s.leaveLiveWork()
 	a := b.serve(ctx, run, args)
 	var told []string
 	if !a.Input {
@@ -449,7 +457,7 @@ func (b *boardServer) ask(ctx context.Context, capability string, call remote.Ca
 
 // call has a controller run the command, once at most. lost means that the answer
 // says no more than that Lunar could not be asked, or did not answer.
-func (b *boardServer) call(ctx context.Context, run remote.RunRef, args remote.BoardArgs, wait, timeout time.Duration) (a boardAnswer, lost bool) {
+func (b *boardServer) call(ctx context.Context, run remote.RunRef, args remote.BoardArgs, wait, timeout time.Duration, writes bool) (a boardAnswer, lost bool) {
 	raw, err := json.Marshal(args)
 	if err != nil {
 		return boardAnswer{Error: err.Error() + nothingDone}, false
@@ -477,6 +485,9 @@ func (b *boardServer) call(ctx context.Context, run remote.RunRef, args remote.B
 		}
 		return boardAnswer{Error: clip(refused.Message) + end}, refused.Code == remote.CodeClosing
 	case errors.Is(err, remote.ErrOutcomeUnknown):
+		if writes {
+			b.s.unconfirmedBoardWrite()
+		}
 		return boardAnswer{Error: "the connection to Lunar was lost" + outcomeUnknown}, true
 	case errors.Is(err, remote.ErrFrameTooLarge):
 		return boardAnswer{Error: "the command is too large for this connection" + nothingDone}, false

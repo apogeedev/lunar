@@ -180,7 +180,7 @@ func Open(ctx context.Context, path string, opts Options) (*Journal, error) {
 		return nil, storage("open", err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, schema+";\n"+boardSchema); err != nil {
+	if _, err := db.ExecContext(ctx, schema+";\n"+boardSchema+";\n"+handoverSchema); err != nil {
 		db.Close()
 		return nil, storage("open", err)
 	}

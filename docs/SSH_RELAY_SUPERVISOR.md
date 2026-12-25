@@ -211,6 +211,25 @@ place. Unknown state compatibility prevents live takeover even if the
 versions match. An unresolved live attempt must be reconciled before using
 idle handover, attempting another upgrade or starting an arbitrary build.
 
+#### Source preparation
+
+The internal source handler accepts a verifier for the target and rollback
+artifacts. One attached controller owns the attempt. The deadline, owner
+disconnect, another same-UID attach, or explicit cancellation reopens
+admission after the checkpoint writer has stopped. A prepared attempt and its
+terminal phase are recorded in the journal's `live_handover` table. If the
+terminal write fails after preparation, the supervisor resumes serving and
+refuses further live attempts in that process. Release, startup fencing and
+recovery are still needed before enabling the wire handler.
+
+| Work | Effect on preparation |
+| --- | --- |
+| Launch, stop, input, input void and user decisions | Admitted calls and their detached workers finish their current writes. Supported journal-pending commands keep their original operation IDs and are settled by existing recovery logic. A possibly delivered input or decision is never sent again. Fresh calls are refused during the fence. Duplicates and operation status can still find accepted IDs, including one admitted just before its first journal write. Withdrawal looks up existing IDs during the fence. |
+| Agent bdd commands and board synchronization | Already accepted calls can finish. New agent bdd calls receive a retryable refusal before the relay forwards or queues them. Queued notes retain their original delivery IDs. An arbitrary board write lost in transit, or a possibly delivered note that could not be queued, prevents preparation because the source cannot prove the write has settled. |
+| Setup and sign-in | Active setup changes must settle by the deadline. A pending setup record that cannot be settled, or an active connection-owned sign-in, defers preparation. |
+| Run polling and streams | The source waits for an admitted poll and its asynchronous readers, then copies events through a captured run-store sequence for each unsealed stream. The runtime and tmux continue, so later output remains available from its original source. Event readers may consume the finite journal prefix. Acknowledgements park during the fence and resume on cancellation, or the controller can resume at its own durable cursor after reconnecting. |
+| Storage and unknown work | An unhealthy journal, a failed checkpoint, or an unsupported pending operation prevents preparation. Successful event pages retain their original sequence and source keys if a later page fails. The next poll continues from the last committed page. |
+
 #### State contract
 
 `relay-state.v1` denotes the entire bidirectional compatibility bundle
@@ -225,7 +244,7 @@ rewrites are outside the contract.
 | Surface | State that must survive |
 | --- | --- |
 | Run store, `runs/db.sqlite` (`internal/runs`) | `runs` and `events`, persisted interactions, input and send claims, opening sends, withdrawals, user answers and decisions, and lineage. Preserve run/card/request bindings, runtime session IDs, state, sequences, source keys, and any recovery-relevant cursor. |
-| Event and command journal, `journal.db` (`internal/relay/journal`) | SQLite database and rollback sidecar, `streams`, `events`, `source_keys`, `operations`, `operation_targets`, `board_copies` and `board_notes`. Preserve generation, cursor token, sequence and acknowledgement floor, source-key deduplication, sealing, exact command outcomes and launch-bound pending work. Preserve note IDs, delivery order and offline copy state. |
+| Event and command journal, `journal.db` (`internal/relay/journal`) | SQLite database and rollback sidecar, `streams`, `events`, `source_keys`, `operations`, `operation_targets`, `board_copies`, `board_notes` and `live_handover`. Preserve generation, cursor token, sequence and acknowledgement floor, source-key deduplication, sealing, exact command outcomes and launch-bound pending work. Preserve note IDs, delivery order and offline copy state. |
 | Worker and tmux identity | Same private socket, server PID and start time, session and pane IDs, pane PID, worker PID and start time, and per-run claim file (PID and start time or `fenced`). Reconcile against those identities without restarting, killing, reparenting or relaunching a run. |
 | Runtime adapters | Preserve Codex effective home and fork files in `runs/codex/<run>/`, rollout JSONL and serialized observation cursor, including session, dialogue/decision identity and event deduplication. Preserve OpenCode's `runs/opencode/<run>/` state, credential, authenticated loopback process and session/event API, including sent-decision evidence. Adapter hook or event producers and parsers must remain compatible with already-running workers. Unsupported runtime state prevents takeover. |
 | Agent-side bdd | Keep `bdd/<run>/bin/bdd`, the absolute executable embedded in its script, `LUNAR_BDD`, and the private no-board workspace. Keep the referenced executable installed until nothing uses it, even after rollback or another upgrade. Preserve `session.json` socket, run, generation and token, and the local bdd request/answer protocol. Keep token validation and board routing scoped to that live run. |
