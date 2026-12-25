@@ -5,7 +5,7 @@
 //
 //   fake-tui.mjs <claude|codex> <dir> [the CLI's own arguments]
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
@@ -59,6 +59,7 @@ if (claudeRelay) {
   writeFileSync(join(dir, `${session}.launch`), JSON.stringify({
     args: args.filter((arg, i) => i !== args.indexOf("--settings") + 1),
     skipDangerousModePermissionPrompt: claudeSettings.skipDangerousModePermissionPrompt,
+    hooks: Object.keys(claudeSettings.hooks).sort(),
     cwd: process.cwd(), bdd: process.env.LUNAR_BDD,
     path: process.env.PATH,
   }));
@@ -203,6 +204,36 @@ function relayPermission() {
     show();
   };
   show();
+}
+
+// Keep emitting real transcript records while the same approval is pending.
+// The disposable SSH lab controls the board probe and end of the stream.
+function claudeUpgradeTurn() {
+  relayPermission();
+  let tick = 0;
+  const board = new Set();
+  const timer = setInterval(() => {
+    if (existsSync(join(dir, "upgrade-stop"))) {
+      clearInterval(timer);
+      writeFileSync(join(dir, "upgrade-count"), String(tick));
+      return;
+    }
+    say([{ type: "text", text: `upgrade tick ${++tick}` }]);
+    for (const stage of ["during", "after"]) {
+      const probe = join(dir, `upgrade-board-${stage}`);
+      if (board.has(stage) || !existsSync(probe)) continue;
+      board.add(stage);
+      const card = readFileSync(probe, "utf8").trim();
+      if (!/^[a-z0-9]+-[a-z0-9]+$/.test(card)) throw new Error("invalid fixture card");
+      execFile(process.env.LUNAR_BDD, ["note", card, `live upgrade fixture note ${stage}`],
+        { timeout: 15000 }, (error, stdout, stderr) => {
+          writeFileSync(probe + "-result", JSON.stringify({
+            ok: !error, pending: /pending/i.test(stdout + stderr),
+          }));
+        });
+      writeFileSync(probe + "-started", "");
+    }
+  }, 75);
 }
 
 function claudeRelayInterrupt() {
@@ -386,7 +417,9 @@ const scenarios = {
   silent: () => codexQuestions(false, () => null),
   ...(codexRelay ? { relayturn: codexRelayTurn, relayinterrupt: codexRelayInterrupt } : {}),
 };
-if (claudeRelay) Object.assign(scenarios, { stream: claudeRelayTurn, interrupt: claudeRelayInterrupt, delegated: delegatedBoard });
+if (claudeRelay) Object.assign(scenarios, {
+  stream: claudeRelayTurn, interrupt: claudeRelayInterrupt, delegated: delegatedBoard, upgrade: claudeUpgradeTurn,
+});
 
 let turns = 0;
 function start(text) {
@@ -431,6 +464,11 @@ process.stdin.on("data", (chunk) => {
     }
   }
 });
-if (claudeRelay) claudeRelayTrust();
+if (claudeRelay && args.includes("--dangerously-skip-permissions")
+    && claudeSettings.skipDangerousModePermissionPrompt !== true && existsSync(join(dir, "upgrade-bypass"))) {
+  draw([rule, " WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ No, exit",
+    "   Yes, I accept", "", " Enter to confirm · Esc to cancel"]);
+  onKey = () => {};
+} else if (claudeRelay) claudeRelayTrust();
 else if (codexRelay) codexRelayTrust();
 else composer();

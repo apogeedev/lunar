@@ -366,6 +366,10 @@ test("relay diagnostics tolerate legacy responses and distinguish same-version b
     notice: "Relay upgrade pending. New sessions on this connection use the running relay build.",
   });
   assert.match(describeMachine({ ...pending, connected: false }).relay.notice, /at the last successful connection/);
+  const legacyBusy = describeMachine({ ...pending, upgradeReason: "handover_legacy_busy" });
+  assert.match(legacyBusy.relay.notice, /after its conversations finish\. Let them finish, then refresh\./);
+  assert.match(legacyBusy.relay.notice, /New sessions on this connection use the running relay build\./);
+  assert.equal(launchBlock(at("m1"), legacyBusy), null);
   assert.equal(describeMachine({ ...pending, upgradePending: false }).relay.notice, "");
 });
 

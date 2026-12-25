@@ -9,6 +9,7 @@ profile starts without a local runtime. How remote runs work is in
 | `check.mjs` | The flow in two directories, without SSH, or over it on a host you name. |
 | `journey.mjs` | The first conversation over real SSH, on a host of the [SSH lab](../ssh/README.md) that it starts and removes. |
 | `providers.mjs` | Normal host API launches with the production relay and three offline provider fixtures. |
+| `providers.mjs --live-upgrades` | Production host API through consecutive same-version supervisor replacements with live Claude and Codex fixtures. |
 | `agent-forwarding.mjs` | OpenSSH agent forwarding through a relay reconnect on a dedicated variant of the disposable lab. |
 | [Linux sandbox prerequisites](runtime-sandbox.md) | Loopback-only process probe and isolated CLI build plan. |
 | `host-readiness.mjs` | Explicit account-free preflight on an authorized Linux host with real tmux and the shipped relay. |
@@ -110,6 +111,86 @@ Host files supplied by the emulator, such as Rosetta's cache, are outside relay
 cleanup checks. The container restart exercises process loss with retained
 storage. A physical reboot and dropping an individual operation's reply are
 outside this journey's failure injection.
+
+## Live relay upgrade regression
+
+```sh
+node qa/remote/providers.mjs --live-upgrades
+node qa/remote/providers.mjs --live-upgrades --distro ubuntu --platform linux/amd64
+```
+
+Run from the repository root with Go, Node.js, Docker and OpenSSH. The lab
+supports Debian and Ubuntu on Linux arm64 and amd64. The host can be macOS or
+Linux. Prefer the native Docker architecture since the relay has bounded
+startup and reconnect deadlines. The first run can fetch the lab base image
+and the Node interpreter image. The disposable SSH host blocks outbound
+traffic. The journey supplies its own SSH identity and known hosts, loopback
+port, profiles, stores, provider stand-ins and private tmux sockets. It
+removes the lab and stops the local Lunar processes on success or failure.
+
+The journey uses the production Lunar API and Linux relay over OpenSSH. It
+builds several relays at the checkout's version and checks that their
+SHA-256 digests differ. A build overlay removes the new Claude YOLO setting
+from the first relay. The fixture emits the Bypass Permissions screen when
+that setting is absent from a YOLO launch. The fixed build is the regular
+bundle. Another build overlay adds a startup fault and readiness barrier to
+the second successor. These overlays and their controls belong to the lab.
+
+- Keep an idle Codex, a Claude emitting numbered transcript records with
+  a pending permission, and the old blocked YOLO process in the same
+  profile. Cut SSH and restart the local CLI pointing at the next bundle
+  while the conversations stay alive.
+- Replace the first supervisor and then inject failure after the second
+  successor records its startup attempt. Confirm that the previous build
+  takes over again. Retry in parallel through the normal machine refresh
+  API. While the successor is held before readiness, check the ownership
+  flock, submit a message against the original pending approval, and
+  request a delegated board write from the live pane.
+- At each confirmed upgrade, check the single serving supervisor PID,
+  executable digest, recorded lock owner, original run IDs and tmux session,
+  pane and process IDs. Recheck the same digest without replacing the owner.
+  Compare the saved event prefix across the SSH cut, then require the full
+  numbered sequence in order. Resolve the original approval and verify the
+  queued turn and both board notes appear once. Exercise input and interrupt
+  on the original Codex and write to the board from the original Claude
+  after takeover.
+- Verify the old YOLO process kept its launch settings and manual warning.
+  A fresh YOLO launch passes `skipDangerousModePermissionPrompt: true` in
+  `--settings` alongside hooks and reaches the fixture composer. A fresh
+  automatic-mode launch has the hooks and omits the override.
+- In a separate profile, start the idle-handover-only relay. The machine
+  reports `handover_legacy_busy` and keeps the original pane and digest
+  while the run is live. After it ends, refresh upgrades that profile
+  using the original consent. The web model tests verify the wording for
+  this pending reason.
+
+Run the focused fault checks for the compatibility and recovery branches.
+These cases use the Go relay and deployment harnesses. The real SSH
+scenario above exercises failed startup and restored-source retry. The
+incompatible stored state, newer-supervisor protection, lost confirmation
+reply and journal failure cases are exercised by the commands below.
+
+```sh
+go test ./internal/relay -run '^TestLive' -count=1 -parallel=1 -v
+go test ./internal/remote/deploy -run '^Test(Upgrade|ConfirmLiveRecoveryOnReconnect|LiveUpgrade)' -count=1 -v
+GOFLAGS="-count=1 -p=4 -parallel=4" make test
+make webtest
+make smoke SMOKE_EXTRA=remote-add,ssh-journey,decisions
+make ssh-journey
+```
+
+`TestVerifyLiveArtifact` is an additional Linux-only check. Run it on Linux
+with `LUNAR_RELAY_VERIFIER_TEST_BINARY` set to the absolute path of a native
+`go build -o <file> ./cmd/lunar-relay` build at its default `dev` version.
+In the Debian 12 arm64 container with tmux 3.3a, the separate Go
+`TestLiveSupervisorReplacement` timed out waiting for a naturally exited
+worker to be reaped. The worker remained a zombie child of tmux. The Go
+test passed on macOS and the production OpenSSH journey passed in the
+Debian lab.
+
+The browser checks use simulated SSH states. This regression uses synthetic
+CLI traffic throughout and leaves real-provider behavior, physical host
+reboots and other platform combinations to their own test runs.
 
 ## Agent forwarding after SSH reconnect
 

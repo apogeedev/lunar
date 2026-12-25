@@ -6,10 +6,12 @@ import { createServer } from "node:net";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { Lab, Lunar, repo, run, settle, until } from "./harness.mjs";
+import { liveUpgrades } from "./live-upgrades.mjs";
 
 const { values: args } = parseArgs({ options: {
   distro: { type: "string", default: "debian" },
   platform: { type: "string" },
+  "live-upgrades": { type: "boolean" },
 } });
 assert.ok(!args.platform || ["linux/amd64", "linux/arm64"].includes(args.platform));
 
@@ -96,6 +98,17 @@ function actions(lunar, id) {
   };
 }
 
+async function launch(lunar, target, runtime, model, prompt, card, key = "first", mode = "auto") {
+  card ??= await lunar.card(`SSH ${runtime} ${prompt}`);
+  const route = `/api/cards/${card}/run`;
+  const input = { key, targetId: target.id, runtime, model, effort: "high", mode, prompt };
+  const started = await lunar.ok("POST", route, input);
+  assert.equal(started.remote.cwd, work);
+  const replay = () => lunar.ok("POST", route, input);
+  assert.equal((await replay()).id, started.id);
+  return { id: started.id, card, replay, ...actions(lunar, started.id) };
+}
+
 async function cut(...lunars) {
   await lab.partition("on");
   // Close both ends so an offline bdd command cannot wait for a half-open
@@ -134,17 +147,6 @@ async function conversation(binary, relays) {
     assert.ok(row.models.items.some((entry) => entry.id === model), JSON.stringify(row.models));
   }
   step("production SSH readiness finds all three remote-only fixture catalogs");
-
-  async function launch(lunar, target, runtime, model, prompt, card, key = "first") {
-    card ??= await lunar.card(`SSH ${runtime} ${prompt}`);
-    const route = `/api/cards/${card}/run`;
-    const input = { key, targetId: target.id, runtime, model, effort: "high", mode: "auto", prompt };
-    const started = await lunar.ok("POST", route, input);
-    assert.equal(started.remote.cwd, work);
-    const replay = () => lunar.ok("POST", route, input);
-    assert.equal((await replay()).id, started.id);
-    return { id: started.id, card, replay, ...actions(lunar, started.id) };
-  }
 
   const claude = await launch(one, target, "claude", "claude-fixture-1", "scen:stream");
   await claude.wait("initial trust", (v) => v.trust);
@@ -367,7 +369,11 @@ try {
   console.log(`# ${release}, ${tmux}, linux/${arch} (${arch === ({ aarch64: "arm64", x86_64: "amd64" }[engine] ?? engine) ? "native to Docker engine" : `emulated on ${engine}`})`);
   await installProviders(arch);
   const [, assets] = await build;
-  await conversation(binary, assets.trim());
+  if (args["live-upgrades"]) {
+    await liveUpgrades({ base, lab, profiles, binary, relays: assets.trim(), arch, fixture, work, launch, cut, step });
+  } else {
+    await conversation(binary, assets.trim());
+  }
 } catch (error) {
   console.error(error);
   for (const profile of profiles) if (profile.log) console.error(profile.log);
@@ -381,7 +387,7 @@ try {
       const left = await run("docker", ["ps", "-aq", "--filter", `name=^/${lab.container}$`], { cleanup: true });
       assert.equal(left.trim(), "", "disposable SSH container survived cleanup");
     }
-    step("removed the disposable SSH container and stopped both host processes");
+    step("removed the disposable SSH container and stopped the local Lunar processes");
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
     if (interrupt) process.exitCode = interrupt;
