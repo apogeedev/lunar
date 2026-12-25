@@ -6,7 +6,8 @@
 // (GET and POST /api/desktop/profiles, POST .../commands/switch), and drives the
 // real controls: badge, tooltip, menu, keyboard, creation, errors and switching,
 // on the Overview at the app's narrowest window (720px). It checks that a
-// conversation has no profile controls and that switching works on return.
+// conversation has no profile controls, that switching works on return, and
+// that each profile remembers its own collapsed lanes.
 // The last part drives Settings > Profiles (web/profile-settings.js) against a
 // stand-in for the import, export and delete commands: rows and why an action is
 // off, creation, both transfers, deletion, cancelling at every prompt, failures
@@ -75,6 +76,8 @@ const runtimeSnapshot = () => ({
 });
 
 async function asMac(context) {
+  const profileState = new Map();
+  let nextPage = 0;
   await context.addInitScript(() => { window.webkit = { messageHandlers: { external: { postMessage() {} } } }; });
   await context.route((url) => url.origin === base && url.pathname === "/", async (route) => {
     const response = await route.fetch();
@@ -86,6 +89,26 @@ async function asMac(context) {
     await route.fulfill({ response, body: html });
   });
   await context.route(`${base}/platform.js`, (route) => route.fulfill({ contentType: "text/javascript", body: macPlatform }));
+  await context.route(`${base}/api/desktop/state/open`, (route) => {
+    if (route.request().method() !== "POST") return route.fulfill({ status: 405 });
+    const { records = new Map() } = profileState.get(app.active) ?? {};
+    const page = ++nextPage;
+    profileState.set(app.active, { page, records });
+    return route.fulfill({ json: { page, records: [...records.values()] } });
+  });
+  await context.route(`${base}/api/desktop/state`, async (route) => {
+    if (route.request().method() !== "PUT") return route.fulfill({ status: 405 });
+    const { page, kind, id, value } = route.request().postDataJSON();
+    // Let the menu selection overlap the lane write. A switch must wait for
+    // the save before the old page loses access to its profile.
+    if (kind === "lane") await new Promise((resolve) => setTimeout(resolve, 400));
+    const state = profileState.get(app.active);
+    if (state?.page !== page) return route.fulfill({ status: 409 });
+    const key = `${kind}/${id}`;
+    if (value === null) state.records.delete(key);
+    else state.records.set(key, { kind, id, value });
+    return route.fulfill({ status: 204 });
+  });
   await context.route(`${base}/api/desktop/profiles`, async (route) => {
     const request = route.request();
     if (request.method() === "GET") {
@@ -429,6 +452,26 @@ await settle(check, [
       await page.locator("#board .matrix").waitFor();
       return until(async () => (await button(page).getAttribute("title")) === "Default profile", 5000);
     })());
+  }],
+  ["mac: collapsed lanes are remembered per profile", async () => {
+    const created = await fetch(`${base}/api/projects`, {
+      method: "POST", body: JSON.stringify({ name: "Atlas" }),
+    });
+    if (!created.ok) throw new Error(`create Atlas: ${created.status}`);
+    await page.reload();
+    const lane = page.getByRole("region", { name: "Atlas", exact: true }).getByRole("button", { name: "Atlas", exact: true });
+    const switchTo = async (name) => {
+      await button(page).click();
+      await menuOf(page).getByRole("option", { name, exact: true }).click();
+      await page.locator(`.profile-button[title="${name} profile"]`).waitFor({ timeout: 5000 });
+    };
+    check("lanes: Atlas starts expanded in Default", await lane.getAttribute("aria-expanded") === "true");
+    await lane.click();
+    // Choose work immediately, without waiting for the collapse to be saved.
+    await switchTo("work");
+    check("lanes: Atlas is expanded in work", await lane.getAttribute("aria-expanded") === "true");
+    await switchTo("Default");
+    check("lanes: Atlas is still collapsed on return to Default", await lane.getAttribute("aria-expanded") === "false");
   }],
 ]);
 

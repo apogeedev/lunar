@@ -178,7 +178,9 @@ the card without scrolling the board.
 
 `collapse.mjs` collapses a project lane with the
 keyboard and checks focus order, layout, counts, and that redraws keep the lane
-closed. Collapsed lanes are remembered by the open page only.
+closed. Lane expansion and collapse survive a reload. A project archived while
+collapsed starts expanded when restored. In the Mac app, each profile remembers
+its own collapsed lanes, which `profiles.mjs` checks by switching profiles.
 
 `columns.mjs` needs `go`, `tmux` and the `bdd` CLI on PATH. It checks that a
 column shows 5 cards and the top of a sixth and scrolls to the rest, also with

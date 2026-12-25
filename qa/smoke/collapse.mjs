@@ -107,15 +107,28 @@ try {
   await lane("Estuary").getByText("Couldn’t archive project.").waitFor();
   check("× does not toggle", (await toggle("Estuary").getAttribute("aria-expanded")) === "true");
 
-  step("A restored project starts expanded");
+  step("Reload remembers the last lane toggle");
+  await toggle("Estuary").click();
+  await page.reload();
+  check("a collapsed lane stays collapsed after reload", (await toggle("Estuary").getAttribute("aria-expanded")) === "false");
+  await toggle("Estuary").click();
+  const expanded = (await toggle("Estuary").getAttribute("aria-expanded")) === "true";
+  await page.reload();
+  check("an expanded lane stays expanded after reload", expanded && (await toggle("Estuary").getAttribute("aria-expanded")) === "true");
+
+  step("Archiving clears the saved collapse");
   await api("/api/projects", { name: "Beacon" });
   await lane("Beacon").waitFor({ timeout: WITHIN });
   await toggle("Beacon").click();
+  await page.reload();
+  check("Beacon has a saved collapse before archiving", (await toggle("Beacon").getAttribute("aria-expanded")) === "false");
   await api("/api/projects/beacon", undefined, "DELETE");
   await lane("Beacon").waitFor({ state: "detached", timeout: WITHIN });
   await api("/api/projects", { name: "Beacon" });
   await lane("Beacon").waitFor({ timeout: WITHIN });
   check("restored lane is expanded", (await toggle("Beacon").getAttribute("aria-expanded")) === "true");
+  await page.reload();
+  check("restored lane stays expanded after reload", (await toggle("Beacon").getAttribute("aria-expanded")) === "true");
   check("no page errors", errors.length === 0, errors.join("; "));
 } finally {
   await browser?.close();
