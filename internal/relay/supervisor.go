@@ -70,6 +70,9 @@ type Options struct {
 	// it as it is.
 	Environment func()
 
+	// LiveHandover enables the explicit internal handover path.
+	LiveHandover *LiveHandoverOptions
+
 	osRelease string // toolsetup.Options.OSRelease, in tests
 	setupRoot bool   // toolsetup.Options.UID is 0, in tests
 }
@@ -108,6 +111,8 @@ type Supervisor struct {
 	boardUnconfirmed   bool
 	drainStorageFailed bool // this source could not retire its durable prepared record
 	lastDrain          remote.LiveHandoverResult
+	recovering         bool
+	released           *liveDrain
 
 	journalMu sync.Mutex
 	journal   *journal.Journal // nil until it could be opened
@@ -126,6 +131,10 @@ type Supervisor struct {
 // holds the lock, ErrUnsafe when a path is not private to the user, and
 // ErrNamespace when the state directory belongs to another identity.
 func Start(opts Options) (*Supervisor, error) {
+	return start(context.Background(), opts, nil, nil)
+}
+
+func start(ctx context.Context, opts Options, replacement *remote.LiveHandoverKey, inherited *os.File) (*Supervisor, error) {
 	if opts.Idle <= 0 {
 		opts.Idle = DefaultIdle
 	}
@@ -157,32 +166,64 @@ func Start(opts Options) (*Supervisor, error) {
 	if err := l.Prepare(); err != nil {
 		return nil, err
 	}
-	lock, err := acquireLock(l.Lock, l.UID)
+	var lock *lockFile
+	if inherited != nil {
+		lock, err = inheritLock(l.Lock, l.UID, inherited)
+	} else {
+		lock, err = acquireLock(l.Lock, l.UID)
+	}
 	if err != nil {
 		return nil, err
 	}
 	s := &Supervisor{opts: opts, lock: lock, conns: map[*remote.Conn]int{}, lastActive: time.Now(),
 		handover: make(chan struct{}, 1), checks: make(chan struct{}, maxChecks), setups: newSetups()}
 	s.signIns = newSignIns()
+	s.recovering = replacement != nil
 	if err := func() error {
-		if err := l.CheckIdentity(true); err != nil {
+		if err := l.checkIdentity(replacement == nil, replacement != nil); err != nil {
 			return err
 		}
 		if s.instance, err = newInstance(); err != nil {
 			return err
 		}
-		if err := lock.record(os.Getpid()); err != nil {
-			return fmt.Errorf("record relay lock holder: %w", err)
+		if replacement == nil {
+			if err := lock.record(os.Getpid()); err != nil {
+				return fmt.Errorf("record relay lock holder: %w", err)
+			}
 		}
 		// Runs of an earlier supervisor may be live, so a journal that cannot
 		// be opened, as on a full disk, does not keep the relay from starting.
 		// Its status says so, and each use tries again.
-		if _, err := s.Journal(); errors.Is(err, ErrUnsafe) {
+		if replacement != nil {
+			if _, err := os.Lstat(l.Journal); err != nil {
+				return fmt.Errorf("recover relay journal: %w", err)
+			}
+		}
+		j, err := s.Journal()
+		var released remote.LiveHandoverResult
+		switch {
+		case errors.Is(err, ErrUnsafe) || replacement != nil && err != nil:
 			return err
-		} else if err != nil {
+		case err != nil:
 			opts.Logf("%v", err)
-		} else if err := s.settleSetups(context.Background()); err != nil {
-			opts.Logf("settle interrupted changes: %v", err) // tried again before the next
+		default:
+			released, err = j.ActiveHandover(ctx)
+			if err != nil && !errors.Is(err, journal.ErrNotFound) {
+				return err
+			}
+			if replacement != nil {
+				if err != nil || released.Key != *replacement || released.Phase != remote.LiveHandoverReleased {
+					return fmt.Errorf("recover relay: no matching released attempt")
+				}
+			} else if err == nil {
+				return ErrRecoveryRequired
+			}
+			if err := s.settleSetups(ctx); err != nil {
+				if replacement != nil {
+					return err
+				}
+				opts.Logf("settle interrupted changes: %v", err)
+			}
 		}
 		if len(opts.Adapters) > 0 {
 			s.agents = newAgents(l, opts.Adapters, s.Journal, opts.Logf)
@@ -190,22 +231,42 @@ func Start(opts Options) (*Supervisor, error) {
 			s.agents.leaveBackground = s.leaveLiveWork
 			s.agents.environment = opts.Environment
 			s.agents.agentEnv = s.agentEnv
+			if replacement != nil {
+				if err := s.agents.recover(ctx); err != nil {
+					return fmt.Errorf("recover relay runs: %w", err)
+				}
+			}
 			if s.board, err = startBoard(s); err != nil {
-				s.agents.start() // for stop
 				return err
 			}
 			s.agents.context = s.board.read
-			s.agents.start()
 		}
 		// Make the attach socket available before the compatibility socket.
 		s.listeners = [2]supervisorListener{
 			{path: l.AttachSocket, localAttach: true},
 			{path: l.Socket},
 		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		for i := range s.listeners {
 			if err := s.listen(&s.listeners[i]); err != nil {
+				s.closing = true
 				return err
 			}
+		}
+		if replacement != nil {
+			if err := lock.record(os.Getpid()); err != nil {
+				s.closing = true
+				return fmt.Errorf("record replacement lock holder: %w", err)
+			}
+			if err := s.confirmRecovery(ctx, j, released); err != nil {
+				s.closing = true
+				return err
+			}
+			s.recovering = false
+		}
+		if s.agents != nil {
+			s.agents.start()
 		}
 		return nil
 	}(); err != nil {
@@ -335,6 +396,11 @@ func (s *Supervisor) acceptLoop(ln *net.UnixListener, done chan<- struct{}, loca
 			continue
 		}
 		s.mu.Lock()
+		if s.closing || s.released != nil {
+			s.mu.Unlock()
+			c.Close()
+			continue
+		}
 		s.pending++
 		s.mu.Unlock()
 		uid, err := peerUID(c)
@@ -380,6 +446,9 @@ func (s *Supervisor) handle(c *net.UnixConn, generation int, localAttach bool) {
 	sess := &session{s: s, ready: make(chan struct{}), staging: make(chan struct{}, 1), subscribed: map[remote.RunRef]bool{}}
 	capabilities := []string{remote.CapabilityPaths, remote.CapabilityHandover, remote.CapabilityReadiness, remote.CapabilitySetup}
 	capabilities = append(capabilities, remote.CapabilitySignIn)
+	if s.opts.LiveHandover != nil {
+		capabilities = append(capabilities, remote.CapabilityLiveHandover)
+	}
 	if s.agents != nil {
 		capabilities = append(capabilities, remote.CapabilityRuns, remote.CapabilityContinuation, remote.CapabilityBoard, remote.CapabilityInput, remote.CapabilityInteraction)
 		if runtime.GOOS == "linux" {
@@ -405,7 +474,7 @@ func (s *Supervisor) handle(c *net.UnixConn, generation int, localAttach bool) {
 		s.opts.Logf("handshake refused: %v", err)
 		return
 	}
-	if s.closing {
+	if s.closing || s.released != nil {
 		s.mu.Unlock()
 		conn.Close()
 		return
@@ -441,7 +510,7 @@ func (s *Supervisor) handle(c *net.UnixConn, generation int, localAttach bool) {
 	delete(s.conns, conn)
 	s.abortLiveDrainLocked(conn)
 	s.lastActive = time.Now()
-	left := s.handingOver
+	left := s.handingOver || s.released != nil
 	s.mu.Unlock()
 	s.signIns.drop(sess)
 	if left {
@@ -464,6 +533,9 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 	case <-c.ready:
 	case <-ctx.Done():
 		return remote.Reply{}, ctx.Err()
+	}
+	if call.Op == remote.OpLiveHandover && s.opts.LiveHandover != nil && c.conn.Peer().Has(remote.CapabilityLiveHandover) {
+		return c.liveHandover(ctx, call, s.opts.LiveHandover.Verify)
 	}
 	switch call.Op {
 	case remote.OpLaunch, remote.OpStop, remote.OpInput, remote.OpInputVoid, remote.OpTrust, remote.OpRespond, remote.OpInterrupt:
@@ -495,6 +567,9 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 		}
 		st := remote.Status{Instance: s.instance, Software: s.opts.Software, Build: build,
 			Runs: []remote.RunStatus{}, Storage: s.storage(ctx)}
+		if s.opts.LiveHandover != nil {
+			st.HandoverFormat = remote.LiveHandoverFormatV1
+		}
 		if s.agents != nil {
 			list, err := s.agents.statuses(ctx)
 			if err != nil {
@@ -695,6 +770,24 @@ func (s *Supervisor) finishHandover() bool {
 // attached connections are closed; an idle exit has none.
 func (s *Supervisor) Run(ctx context.Context) error {
 	defer s.lock.release()
+	if err := s.run(ctx); err != nil {
+		return err
+	}
+	if s.released == nil {
+		return nil
+	}
+	defer s.released.rootGuard.Close()
+	if err := s.opts.LiveHandover.StartTarget(ctx, s.released.Key, s.lock.f); err != nil {
+		s.opts.Logf("live handover %s: replacement failed: %v", s.released.Key.Attempt, err)
+		// A legacy startup cannot read the reservation. Keep it excluded
+		// even on failure while this source process is available.
+		<-ctx.Done()
+		return err
+	}
+	return nil
+}
+
+func (s *Supervisor) run(ctx context.Context) error {
 	defer s.closeJournal()
 	defer s.stopAgents()
 	defer s.signIns.stop()
@@ -709,6 +802,13 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			s.opts.Logf("stopped: %v", context.Cause(ctx))
 			return nil
 		case <-s.handover:
+			s.mu.Lock()
+			released := s.released != nil
+			s.mu.Unlock()
+			if released {
+				s.shutdown()
+				return nil
+			}
 			if s.finishHandover() {
 				s.opts.Logf("exited to hand over")
 				return nil
@@ -716,7 +816,10 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			continue
 		case <-t.C:
 		}
-		if s.isHandingOver() {
+		s.mu.Lock()
+		releasing := s.released != nil
+		s.mu.Unlock()
+		if releasing || s.isHandingOver() {
 			continue
 		}
 		s.keepSocket()
@@ -735,6 +838,9 @@ func (s *Supervisor) keepSocket() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closing || s.released != nil {
+		return
+	}
 	for i := range s.listeners {
 		l := &s.listeners[i]
 		if ino, err := inode(l.path); err == nil && ino == l.ino {
@@ -766,7 +872,7 @@ func (s *Supervisor) liveWork() bool {
 // listens again and reports false.
 func (s *Supervisor) exitIfStillIdle() bool {
 	s.mu.Lock()
-	if s.drain != nil || s.drainStorageFailed {
+	if s.drain != nil || s.drainStorageFailed || s.pending != 0 || len(s.conns) != 0 {
 		s.mu.Unlock()
 		return false
 	}
@@ -781,6 +887,9 @@ func (s *Supervisor) exitIfStillIdle() bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.released != nil {
+		return false // the live handover owns shutdown
+	}
 	if s.served == before && s.pending == 0 && len(s.conns) == 0 {
 		return true
 	}
@@ -809,7 +918,13 @@ func (s *Supervisor) shutdown() {
 	for c := range s.conns {
 		conns = append(conns, c)
 	}
+	listeners := s.listeners
 	s.mu.Unlock()
+	for _, l := range listeners {
+		if l.done != nil {
+			<-l.done
+		}
+	}
 	for _, c := range conns {
 		c.Close()
 	}

@@ -13,6 +13,7 @@
 //	fixture:count=N   stream N deltas (3 by default)
 //	fixture:every=D   one every D, a Go duration (20ms by default)
 //	fixture:exit=C    exit with status C after the turn
+//	fixture:exit-file=PATH  when exiting, wait for this file at the end of the turn
 //	fixture:stay      from then on ignore a hangup, so that the process
 //	                  outlives its pane until the turn is over
 //	fixture:ask=KIND  before the deltas ask a question, or for a permission, a
@@ -282,6 +283,7 @@ type turn struct {
 	exit, stays bool
 	status      int
 	ask         string // the kind of request to make first
+	exitFile    string
 }
 
 func (a *agent) run() int {
@@ -344,6 +346,11 @@ func (a *agent) run() int {
 				a.request()
 			}
 		case <-next:
+			if t := a.turn; t.exit && t.left == 0 && t.exitFile != "" {
+				if _, err := os.Stat(t.exitFile); errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+			}
 			if a.step() {
 				continue
 			}
@@ -446,6 +453,8 @@ func (a *agent) start(text string) {
 		case name == "exit":
 			t.exit = true
 			t.status, _ = strconv.Atoi(value)
+		case name == "exit-file":
+			t.exitFile = value
 		case name == "ask":
 			t.ask = value
 		case name == "sh":

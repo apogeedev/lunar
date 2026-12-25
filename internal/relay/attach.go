@@ -193,6 +193,8 @@ type Process struct {
 	// listing.
 	Args []string
 	Env  []string
+	// Files are inherited starting at descriptor 4, after the readiness pipe.
+	Files []*os.File
 	// Log receives the process's output; nil discards it.
 	Log *os.File
 }
@@ -203,16 +205,21 @@ type Process struct {
 // 3, on which it reports with ReportReady.
 func SpawnProcess(p Process) Spawner {
 	return func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		r, w, err := os.Pipe()
 		if err != nil {
 			return err
 		}
 		defer r.Close()
+		stop := context.AfterFunc(ctx, func() { r.Close() })
+		defer stop()
 		cmd := &exec.Cmd{
 			Path:        p.Path,
 			Args:        p.Args,
 			Env:         p.Env,
-			ExtraFiles:  []*os.File{w},
+			ExtraFiles:  append([]*os.File{w}, p.Files...),
 			SysProcAttr: &syscall.SysProcAttr{Setsid: true},
 		}
 		if p.Log != nil {

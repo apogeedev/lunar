@@ -259,7 +259,7 @@ func (c *session) waitToRecordAck() bool {
 	s := c.s
 	for {
 		s.mu.Lock()
-		d, closing := s.drain, s.closing
+		d, closing := s.drain, s.closing || s.released != nil
 		if !closing && d == nil {
 			s.drainingWork++
 			s.mu.Unlock()

@@ -347,6 +347,18 @@ func (m *Manager) observe(ctx context.Context, run Run, list func(string) ([]pan
 		return m.observeReserved(ctx, run, rows)
 	}
 	row, found := find(run, rows)
+	if found {
+		started, err := processStarted(ctx, row.ServerPID)
+		if err != nil || started != run.Pane.ServerStarted {
+			return unclear, Pane{}
+		}
+		if !row.dead {
+			pid, err := m.WorkerPID(ctx, run.ID)
+			if err != nil || pid != row.PanePID {
+				return unclear, Pane{}
+			}
+		}
+	}
 	switch {
 	case found && !row.dead:
 		return present, row.Pane

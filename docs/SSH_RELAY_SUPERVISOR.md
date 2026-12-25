@@ -220,8 +220,8 @@ admission after the checkpoint writer has stopped. A prepared attempt and its
 terminal phase are recorded in the journal's `live_handover` table. If the
 terminal write fails after preparation, the source resumes serving and blocks
 further live attempts, legacy handover, uninstall quiesce and idle exit.
-Release, startup fencing and recovery are still needed before enabling the
-wire handler.
+The live handler is available to explicitly configured internal callers.
+Production attach and deployment continue to use idle handover.
 
 | Work | Effect on preparation |
 | --- | --- |
@@ -306,9 +306,22 @@ original IDs. Missing or conflicting evidence leaves the attempt unresolved.
 
 #### Local fixtures for the implementation
 
-Use isolated temporary relay homes and synthetic runtimes. The protocol unit
-fixtures exercise compatibility, bindings, deadlines, and competing
-controllers. The existing `TestUpgrade`, `TestUpgradeFromBeforeHandover`,
+Run `go test ./internal/relay -run '^TestLiveSupervisorReplacement$' -v`
+with tmux installed. The test starts a replacement process under the inherited
+namespace lock and uses a disposable relay home and synthetic agents. Add
+`-race` to exercise the same path with the race detector.
+
+The source's internal `LiveHandoverOptions` accepts the artifact verifier and
+a target launcher. The launcher passes the held lock descriptor to the
+verified target. That target calls `relay.RecoverLive` before reporting
+readiness. After reconnecting, compare the negotiated peer and `relay.status`
+with the attempt's `recovered` result using `ConfirmsRecovery`. A target
+startup error is reported on the readiness pipe. The source retains the lock
+while it is running if target startup fails, and leaves the release record
+available for recovery.
+
+The protocol unit fixtures exercise compatibility, bindings, deadlines, and
+competing controllers. The existing `TestUpgrade`, `TestUpgradeFromBeforeHandover`,
 `TestHandover` and `TestHandoverAndLaunches` cover the legacy behavior.
 Downstream takeover fixtures should cover these transition points.
 

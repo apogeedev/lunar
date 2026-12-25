@@ -3,6 +3,8 @@ package relay
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"time"
 
 	"github.com/apogeedev/lunar/internal/relay/journal"
@@ -11,12 +13,13 @@ import (
 
 type liveDrain struct {
 	remote.LiveHandoverReservation
-	owner *remote.Conn
+	owner     *remote.Conn
+	rootGuard *os.File // held from release until the replacement takes ownership
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	ready  chan struct{} // closes once prepare can be answered
-	done   chan struct{} // closes once admission is restored
+	done   chan struct{} // closes once the drain goroutine has finished
 	// prepared and err are set before ready closes and remain immutable.
 	prepared bool
 	err      error
@@ -27,7 +30,7 @@ type liveDrain struct {
 func (s *Supervisor) admitLiveWork() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.drain != nil || s.closing {
+	if s.drain != nil || s.closing || s.recovering {
 		return false
 	}
 	s.drainingWork++
@@ -72,8 +75,7 @@ func (s *Supervisor) abortLiveDrainLocked(owner *remote.Conn) {
 
 // liveHandover is the internal source-side handler. The caller must supply an
 // installation verifier for the exact target and rollback artifacts and their
-// format. The production dispatcher does not route to it until replacement and
-// recovery can enforce the reservation across supervisors.
+// format. Only explicitly configured supervisors route the operation.
 func (c *session) liveHandover(ctx context.Context, call remote.Call, verify func(context.Context, remote.LiveHandoverKey) error) (remote.Reply, error) {
 	args, err := remote.ParseLiveHandover(call)
 	if err != nil {
@@ -84,11 +86,13 @@ func (c *session) liveHandover(ctx context.Context, call remote.Call, verify fun
 		return c.prepareLive(ctx, args, verify)
 	case remote.LiveHandoverStatus:
 		return c.s.liveStatus(ctx, args.Key)
+	case remote.LiveHandoverRelease:
+		return c.releaseLive(ctx, args, verify)
 	case remote.LiveHandoverCancel:
 		s := c.s
 		s.mu.Lock()
 		d := s.drain
-		if d == nil {
+		if d == nil || s.released != nil {
 			s.mu.Unlock()
 			return remote.Reply{}, errStaleDrain
 		}
@@ -107,7 +111,7 @@ func (c *session) liveHandover(ctx context.Context, call remote.Call, verify fun
 			return remote.Reply{}, ctx.Err()
 		}
 	default:
-		return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "live release is unavailable")
+		return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "unknown live handover action")
 	}
 }
 
@@ -120,7 +124,7 @@ var (
 func (s *Supervisor) liveStatus(ctx context.Context, key remote.LiveHandoverKey) (remote.Reply, error) {
 	s.mu.Lock()
 	d, last := s.drain, s.lastDrain
-	if d != nil && d.Key.Attempt == key.Attempt {
+	if s.released == nil && d != nil && d.Key.Attempt == key.Attempt {
 		s.mu.Unlock()
 		if d.Key != key {
 			return remote.Reply{}, remote.Errorf(remote.CodeHandoverIdentity, remote.NotApplied, "attempt binding changed")
@@ -162,12 +166,7 @@ func (c *session) prepareLive(ctx context.Context, args remote.LiveHandoverArgs,
 	}
 	s := c.s
 	key := args.Key
-	var build string
-	if s.opts.Build != nil {
-		build = s.opts.Build()
-	}
-	source := remote.LiveHandoverSupervisor{Identity: s.opts.Layout.Identity, Instance: s.instance,
-		Artifact: remote.RelayArtifact{Software: s.opts.Software, Build: build}}
+	source := remote.LiveHandoverSupervisor{Identity: s.opts.Layout.Identity, Instance: s.instance, Artifact: artifactOf(s.opts)}
 	if err := key.CheckSource(source); err != nil {
 		return remote.Reply{}, err
 	}
@@ -187,6 +186,10 @@ func (c *session) prepareLive(ctx context.Context, args remote.LiveHandoverArgs,
 		return remote.Reply{}, ctx.Err()
 	}
 	s.mu.Lock()
+	if s.released != nil {
+		s.mu.Unlock()
+		return remote.Reply{}, errStaleDrain
+	}
 	if d := s.drain; d != nil {
 		err := d.CheckMutation(args, d.owner == c.conn, time.Now())
 		s.mu.Unlock()
@@ -297,6 +300,14 @@ func (s *Supervisor) drainLive(request context.Context, d *liveDrain, stop func(
 		<-ctx.Done()
 	}
 
+	s.mu.Lock()
+	released := s.released == d
+	s.mu.Unlock()
+	if released {
+		close(d.done)
+		return
+	}
+
 	phase := remote.LiveHandoverBlocked
 	switch {
 	case reusedAttempt:
@@ -399,4 +410,137 @@ func recoverableRunCommand(call remote.Call) bool {
 		return true
 	}
 	return false
+}
+
+// LiveHandoverOptions wires the explicit source path. Verify must attest the
+// installed artifacts and state format. StartTarget launches the verified
+// artifact with an inherited copy of lock at a known descriptor, and returns
+// only after it reports readiness from RecoverLive. The caller owns lock.
+type LiveHandoverOptions struct {
+	Verify      func(context.Context, remote.LiveHandoverKey) error
+	StartTarget func(context.Context, remote.LiveHandoverKey, *os.File) error
+}
+
+// ErrRecoveryRequired means a plain startup would bypass an unresolved attempt.
+var ErrRecoveryRequired = errors.New("relay has an unresolved live handover")
+
+func (c *session) releaseLive(ctx context.Context, args remote.LiveHandoverArgs, verify func(context.Context, remote.LiveHandoverKey) error) (remote.Reply, error) {
+	s := c.s
+	if verify == nil || s.opts.LiveHandover == nil || s.opts.LiveHandover.StartTarget == nil {
+		return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "live release is unavailable")
+	}
+	s.mu.Lock()
+	d := s.drain
+	if d == nil || s.released != nil {
+		s.mu.Unlock()
+		return remote.Reply{}, errStaleDrain
+	}
+	if err := d.CheckMutation(args, d.owner == c.conn, time.Now()); err != nil {
+		s.mu.Unlock()
+		return remote.Reply{}, err
+	}
+	if !d.prepared || d.ctx.Err() != nil {
+		s.mu.Unlock()
+		return remote.Reply{}, errHandingOver
+	}
+	s.mu.Unlock()
+
+	check, cancel := context.WithDeadline(ctx, d.Deadline)
+	defer cancel()
+	if err := verify(check, d.Key); err != nil {
+		return remote.Reply{}, err
+	}
+	j, err := s.Journal()
+	if err != nil {
+		return remote.Reply{}, failure(remote.CodeStorage, remote.NotApplied, err)
+	}
+	guard, err := s.opts.Layout.lockRoot(false)
+	if err != nil {
+		return remote.Reply{}, failure(remote.CodeBusy, remote.NotApplied, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer func() {
+		if d.rootGuard != guard {
+			guard.Close()
+		}
+	}()
+	if err := d.CheckMutation(args, d.owner == c.conn, time.Now()); err != nil {
+		return remote.Reply{}, err
+	}
+	if s.drain != d || d.ctx.Err() != nil || c.conn.Err() != nil || s.pending != 0 || len(s.conns) != 1 || s.closing || check.Err() != nil {
+		return remote.Reply{}, errHandingOver
+	}
+	prepared := d.result(remote.LiveHandoverPrepared)
+	released := d.result(remote.LiveHandoverReleased)
+	err = j.ChangeHandover(check, prepared, released)
+	if err != nil {
+		// If the commit is ambiguous, only a confirmed prepared row permits
+		// the source to resume. The target itself requires a released row.
+		read, cancel := context.WithTimeout(context.Background(), handoverGrace)
+		actual, readErr := j.Handover(read, d.Key.Attempt)
+		cancel()
+		if readErr == nil && actual.Key == d.Key && actual.Phase == remote.LiveHandoverPrepared {
+			return remote.Reply{}, failure(remote.CodeStorage, remote.NotApplied, err)
+		}
+	}
+	d.rootGuard = guard
+	s.released = d
+	d.cancel()
+	s.unlinkOwn()
+	// Give the owner time to receive the release receipt and detach.
+	time.AfterFunc(handoverGrace, s.wakeHandover)
+	if err != nil {
+		return remote.Reply{}, failure(remote.CodeStorage, remote.Unknown, err)
+	}
+	return marshalReply(released)
+}
+
+// RecoverLive starts the target under the namespace flock inherited from its
+// source. It consumes lock even on failure. Callers report readiness only after
+// this returns a supervisor. Ordinary Start cannot recover a released attempt.
+func RecoverLive(ctx context.Context, opts Options, key remote.LiveHandoverKey, lock *os.File) (*Supervisor, error) {
+	if lock == nil {
+		return nil, errors.New("live replacement requires the inherited relay lock")
+	}
+	s, err := func() (*Supervisor, error) {
+		if opts.Layout.Identity != key.Source.Identity || artifactOf(opts) != key.Target {
+			return nil, errors.New("live replacement does not match the prepared target")
+		}
+		if err := remote.CheckLiveHandoverCompatibility(true, key.Source.Artifact, key.Target, remote.LiveHandoverFormatV1, key.Format); err != nil {
+			return nil, err
+		}
+		if len(opts.Adapters) == 0 {
+			return nil, errors.New("live replacement requires runtime adapters")
+		}
+		if opts.LiveHandover == nil {
+			opts.LiveHandover = &LiveHandoverOptions{} // serve attempt status
+		}
+		return start(ctx, opts, &key, lock)
+	}()
+	if err != nil {
+		lock.Close()
+	}
+	return s, err
+}
+
+func artifactOf(opts Options) remote.RelayArtifact {
+	var build string
+	if opts.Build != nil {
+		build = opts.Build()
+	}
+	return remote.RelayArtifact{Software: opts.Software, Build: build}
+}
+
+func (s *Supervisor) confirmRecovery(ctx context.Context, j *journal.Journal, released remote.LiveHandoverResult) error {
+	if health := j.Health(ctx); health.State != remote.StorageOK {
+		return fmt.Errorf("recover relay journal: %s", health.Message)
+	}
+	holder := remote.LiveHandoverSupervisor{Identity: s.opts.Layout.Identity, Instance: s.instance, Artifact: artifactOf(s.opts)}
+	recovered := released
+	recovered.Phase, recovered.Holder = remote.LiveHandoverRecovered, &holder
+	if !recovered.ConfirmsRecovery(released.Key, holder) {
+		return errors.New("live replacement could not confirm its identity")
+	}
+	return j.ChangeHandover(ctx, released, recovered)
 }

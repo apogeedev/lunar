@@ -27,6 +27,12 @@ import (
 // It is also the scripted agent of the runs started here.
 func TestMain(m *testing.M) {
 	relayfixture.RunIfAgent()
+	if len(os.Args) >= 3 && os.Args[1] == "bdd" {
+		os.Exit(Bdd(os.Args[2], os.Args[3:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	if raw := os.Getenv("LUNAR_RELAY_TEST_REPLACEMENT"); raw != "" {
+		os.Exit(runLiveReplacement(raw))
+	}
 	if path := os.Getenv("LUNAR_RELAY_TEST_LISTEN"); path != "" {
 		ln, err := net.Listen("unix", path)
 		if err != nil {

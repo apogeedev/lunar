@@ -52,8 +52,38 @@ func (l *lockFile) record(pid int) error {
 	return err
 }
 
-// release unlocks and closes.
+// inheritLock takes ownership of a descriptor passed by the drained source.
+func inheritLock(path string, uid int, f *os.File) (*lockFile, error) {
+	unix.CloseOnExec(int(f.Fd()))
+	check, err := openPrivateFile(path, os.O_RDWR, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer check.Close()
+	want, err := check.Stat()
+	if err != nil {
+		return nil, err
+	}
+	got, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(want, got) {
+		return nil, fmt.Errorf("inherited relay lock is for another namespace")
+	}
+	// A separately opened descriptor must be excluded, while this open
+	// description must already be the holder.
+	if err := unix.Flock(int(check.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+		return nil, fmt.Errorf("inherited relay lock was not held")
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return nil, fmt.Errorf("verify inherited relay lock: %w", err)
+	}
+	return &lockFile{f: f}, nil
+}
+
+// release closes this copy. The kernel releases the flock when its last
+// descriptor closes, including any copy inherited by a replacement.
 func (l *lockFile) release() error {
-	unix.Flock(int(l.f.Fd()), unix.LOCK_UN)
 	return l.f.Close()
 }

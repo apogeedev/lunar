@@ -741,6 +741,13 @@ func (c *Controller) Step(ctx context.Context, runID string) error {
 	return c.step(ctx, runID, true)
 }
 
+// Recover rebuilds the observation of a run without driving its runtime or
+// sending any command. The caller excludes concurrent ticks and commands.
+func (c *Controller) Recover(ctx context.Context, runID string) error {
+	defer c.lock(runID)()
+	return c.step(ctx, runID, false)
+}
+
 // step records and settles one run, whose lock is held. Nothing is written to
 // its pane or decided by its adapter unless send is set.
 func (c *Controller) step(ctx context.Context, runID string, send bool) error {
@@ -782,7 +789,7 @@ func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error
 		}
 		return c.runs.CloseInteraction(ctx, runID)
 	}
-	if driver, ok := adapter.(Driver); ok && send {
+	if driver, ok := adapter.(Driver); ok && send && !run.Disconnected {
 		if err := driver.Drive(ctx, run); err != nil {
 			return fmt.Errorf("drive run %s: %w", run.ID, err)
 		}

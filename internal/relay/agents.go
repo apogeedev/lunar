@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -99,7 +100,9 @@ func (a *agents) stop() {
 	a.mu.Lock()
 	a.stopped = true
 	a.mu.Unlock()
-	a.cancel()
+	if a.cancel != nil {
+		a.cancel()
+	}
 	a.wg.Wait()
 	// Not while opening: nothing opens the store once stopped.
 	a.opening.Lock()
@@ -238,29 +241,39 @@ func (a *agents) busy() bool {
 func refOf(runID string) remote.RunRef { return remote.RunRef{Run: runID, Generation: 1} }
 
 func (a *agents) supervise(ctx context.Context) error {
-	if err := a.ready(); err != nil {
+	if err := a.readyContext(ctx); err != nil {
 		return err
 	}
 	a.mu.Lock()
 	idle := len(a.unsealed) == 0 && len(a.unsettled) == 0
-	calls := make([]remote.Call, 0, len(a.unsettled))
-	for id, call := range a.unsettled {
-		calls = append(calls, call)
-		// Kept from the next round, and counted as active, until settled.
-		delete(a.unsettled, id)
-	}
-	a.active += len(calls)
 	a.mu.Unlock()
 	if idle {
 		return nil
 	}
-	errs := []error{a.runs.Reconcile(ctx)}
+	return errors.Join(a.runs.Reconcile(ctx), a.settlePending(context.WithoutCancel(ctx), nil))
+}
+
+// settlePending moves each eligible operation from pending to active for the
+// duration of settlement. Operations whose outcome is unclear stay pending.
+func (a *agents) settlePending(ctx context.Context, live map[string]bool) error {
+	a.mu.Lock()
+	calls := make([]remote.Call, 0, len(a.unsettled))
+	for id, call := range a.unsettled {
+		if call.Op == remote.OpStop && live[call.Run.Run] {
+			continue // resume this accepted effect only after recovery
+		}
+		calls = append(calls, call)
+		delete(a.unsettled, id)
+	}
+	a.active += len(calls)
+	a.mu.Unlock()
+	var errs []error
 	for _, call := range calls {
 		var cause error
 		if isDecision(call.Op) {
 			cause = errInterrupted
 		}
-		errs = append(errs, a.settle(context.Background(), call, cause))
+		errs = append(errs, a.settle(ctx, call, cause))
 	}
 	return errors.Join(errs...)
 }
@@ -909,4 +922,42 @@ func (a *agents) checkpoint(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// recover restores the existing stores and observations before any background
+// poll or controller can send input. Pending outcomes use restart settlement.
+func (a *agents) recover(ctx context.Context) error {
+	if _, err := os.Lstat(filepath.Join(a.layout.Runs, "db.sqlite")); err != nil {
+		return err
+	}
+	if err := a.readyContext(ctx); err != nil {
+		return err
+	}
+	all, err := a.runs.All(ctx)
+	if err != nil {
+		return err
+	}
+	for _, run := range all {
+		if run.Live() && (run.Remote != nil || run.Socket != a.layout.TmuxSocket || a.adapters[run.Runtime] == nil) {
+			return fmt.Errorf("run %s has an unsupported namespace or runtime", run.ID)
+		}
+	}
+	if err := a.runs.Reconcile(ctx); err != nil {
+		return err
+	}
+	live := make(map[string]bool)
+	for id := range a.unsealed {
+		run, err := a.runs.Run(ctx, id)
+		if err != nil {
+			return err
+		}
+		live[id] = run.Live()
+		if err := a.control.Recover(ctx, id); err != nil {
+			return err
+		}
+	}
+	if err := a.settlePending(ctx, live); err != nil {
+		return err
+	}
+	return a.checkpoint(ctx)
 }
