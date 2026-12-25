@@ -91,6 +91,25 @@ so the old orphan can be reconciled while the card gets a replacement. The
 journey also checks that uninstalling one profile leaves the sibling usable.
 The container, local processes and temporary profiles are removed on exit.
 
+The remote file checks read text over SSH and use the same inspect and NDJSON
+download endpoints as the Remote file dialog. They check that only the MP3
+outside the registered project is marked outside and that both audio files keep
+their names, sizes and SHA-256 digests in the profile's temporary Downloads
+folder. A generated 50 MiB file checks that fresh Codex conversation events
+arrive while a download is still in progress. The test also partitions SSH
+after positive progress and checks the error, removal of the temporary file
+and integrity of a retry after reconnection. The lab limits egress during the
+large-file checks to make the progress window observable. Linux calculates each
+source digest with `sha256sum`. Node calculates the saved-file digest locally.
+
+The WAV is generated as silent PCM. The embedded MP3 was generated from silence
+with the following command. FFmpeg is only needed to regenerate the fixture.
+
+```sh
+ffmpeg -v error -f lavfi -i anullsrc=r=8000:cl=mono -t 0.144 \
+  -c:a libmp3lame -b:a 8k -write_xing 0 -id3v2_version 0 -f mp3 -
+```
+
 The elapsed HTTP stop time is reported separately from the exact two 200 ms
 attempt budgets. The focused tests below check deadlines, 60 s retry and
 24-hour capped backoff using fake time. They also cover journal corruption,

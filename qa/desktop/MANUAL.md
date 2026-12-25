@@ -111,6 +111,19 @@ Build the app with `make app`, or for items 7 and 8 use the signed release.
     applicable, and verify that the remote runtime reaches Ready. Keep provider
     pages, credentials and returned codes out of the test record. The automated
     journey uses a fixture CLI and a substitute for the system URL opener.
+13. **Remote WAV download.** Use the disposable Linux target from item 11 and a
+    fresh standard Mac test account so Lunar can prompt for Downloads access.
+    Put a valid WAV in the remote folder, large enough for transfer progress to
+    be visible, and have the fixture conversation include a Markdown link to it.
+    Click the link, verify the Remote file dialog shows the Linux path and file
+    size, then click Download. If macOS asks for access to Downloads, choose
+    Allow and record the prompt and the app it names. Check that the progress
+    indicator advances and the dialog reports where it saved the WAV. Open
+    Downloads in Finder, confirm the WAV has its original name and size, and
+    play it. With Downloads access denied for Lunar, retry and verify that the
+    dialog reports the permission problem and no new file appears in Downloads.
+    Record whether the OS showed a prompt and which permission choices were
+    exercised. Remove the test WAV from Downloads when done.
 
 ## Results
 

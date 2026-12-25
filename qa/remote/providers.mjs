@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Production launch and recovery through a disposable OpenSSH server.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
@@ -128,6 +129,152 @@ async function reconnect(lunar, machine) {
   assert.equal(reply.connected, true, JSON.stringify(reply));
 }
 
+function silentWav() {
+  const wav = Buffer.alloc(44 + 1600);
+  wav.write("RIFF", 0);
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20); // PCM
+  wav.writeUInt16LE(1, 22); // mono
+  wav.writeUInt32LE(8000, 24);
+  wav.writeUInt32LE(16000, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(wav.length - 44, 40);
+  return wav;
+}
+
+// FFmpeg/libmp3lame encoding of synthetic 8 kHz mono silence. See README.
+const silentMp3 = Buffer.from([
+  "/+MYxAAAAANIAAAAAExBTUU0LjFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV",
+  "/+MYxDsAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV",
+  "/+MYxHYAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV",
+  "/+MYxLEAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV",
+].join(""), "base64");
+
+async function download(lunar, link, file, onPartial) {
+  const post = (action, headers = {}) => fetch(lunar.address + "/api/files/" + action, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Lunar-Session": lunar.token, ...headers },
+    body: JSON.stringify(link),
+    signal: AbortSignal.timeout(60_000),
+  });
+  const inspect = await post("inspect");
+  assert.deepEqual(await inspect.json(), { path: file.remote, size: file.size, outside: file.outside });
+  assert.equal(inspect.status, 200);
+  const tag = inspect.headers.get("ETag");
+  assert.ok(tag, "inspection must return a version tag");
+  const response = await post("download", { "If-Match": tag });
+  if (!response.ok) assert.fail(`download HTTP ${response.status}: ${await response.text()}`);
+  assert.equal(response.headers.get("Content-Type"), "application/x-ndjson");
+  let buffer = "", received = -1, terminal;
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      assert.equal(terminal, undefined, "records after the terminal download result");
+      const record = JSON.parse(line);
+      if (record.path || record.error) {
+        assert.ok(received >= 0, "download must stream progress before its result");
+        if (record.path) assert.equal(received, file.size);
+        terminal = record;
+        continue;
+      }
+      assert.equal(record.size, file.size);
+      assert.ok(Number.isInteger(record.received) && record.received >= received && record.received <= file.size);
+      if (received === -1) assert.equal(record.received, 0);
+      received = record.received;
+      if (onPartial && received > 0 && received < file.size) {
+        await onPartial(received);
+        onPartial = undefined;
+      }
+    }
+  }
+  assert.equal(buffer, "", "incomplete NDJSON record");
+  assert.ok(terminal, "missing terminal download result");
+  assert.equal(onPartial, undefined, "download never reported partial progress");
+  return terminal;
+}
+
+async function remoteDownloads(lunar, codex, machine, sibling) {
+  const downloads = path.join(lunar.env.HOME, "Downloads");
+  fs.mkdirSync(downloads);
+  const inProject = work + "/quiet sample.wav";
+  const outOfProject = fixture + "/quiet sample.mp3";
+  const large = work + "/large sample.bin";
+  await lab.ssh(`cat > ${sh(inProject)}`, silentWav());
+  await lab.ssh(`cat > ${sh(outOfProject)}`, silentMp3);
+  await lab.ssh(`dd if=/dev/urandom of=${sh(large)} bs=1M count=50 status=none`);
+
+  async function describe(remote, outside) {
+    const [size, digest] = (await lab.ssh(`stat -c %s ${sh(remote)} && sha256sum ${sh(remote)}`)).trim().split(/\s+/);
+    return { remote, outside, size: Number(size), digest };
+  }
+  const link = (target) => ({ run: codex.id, target });
+  async function checkSaved(file, result) {
+    const saved = path.join(downloads, path.posix.basename(file.remote));
+    assert.deepEqual(result, { path: saved });
+    assert.equal(fs.statSync(saved).size, file.size);
+    const hash = createHash("sha256");
+    for await (const chunk of fs.createReadStream(saved)) hash.update(chunk);
+    assert.equal(hash.digest("hex"), file.digest);
+    return saved;
+  }
+  for (const [remote, outside] of [[inProject, false], [outOfProject, true]]) {
+    const file = await describe(remote, outside);
+    await checkSaved(file, await download(lunar, link(outside ? remote : "./quiet sample.wav"), file));
+  }
+  step("remote WAV and outside-folder MP3 retained their names, sizes and SHA-256 digests");
+
+  const file = await describe(large, false);
+  assert.ok(file.size >= 50 * 1024 * 1024);
+  const request = link(large);
+  const entries = () => fs.readdirSync(downloads).sort();
+  const before = entries();
+  assert.deepEqual(before, [path.posix.basename(inProject), path.posix.basename(outOfProject)].sort());
+  const partialFile = () => {
+    const extra = entries().filter((name) => !before.includes(name));
+    assert.equal(extra.length, 1, "expected a single in-progress download");
+    assert.match(extra[0], /^\.lunar-download-/);
+    return path.join(downloads, extra[0]);
+  };
+  // Limit only this container's egress so both checks have a window after
+  // positive progress, even on a fast host.
+  const tc = ["exec", lab.container, "tc", "qdisc"];
+  await run("docker", [...tc, "add", "dev", "eth0", "root", "tbf", "rate", "80mbit", "burst", "128kb", "latency", "100ms"]);
+  try {
+    const lastSeq = (await lunar.events(codex.id)).at(-1).seq;
+    const completed = await download(lunar, request, file, async () => {
+      const partial = partialFile();
+      await lab.look(`touch ${fixture}/codex/continue`);
+      const tool = await codex.event("tool_result", "fixture output");
+      const late = await codex.event("message", "Codex continued while disconnected.");
+      assert.ok(lastSeq < tool.seq && tool.seq < late.seq, "expected fresh conversation events in order");
+      assert.ok(fs.statSync(partial).size < file.size, "conversation output must arrive before the transfer finishes");
+    });
+    fs.unlinkSync(await checkSaved(file, completed));
+    step("fresh conversation output arrived during the 50 MiB download with a matching SHA-256 digest");
+
+    const failed = await download(lunar, request, file, async () => {
+      partialFile();
+      await cut(lunar, sibling);
+    });
+    assert.deepEqual(failed, { error: "remote_unreachable" });
+    await until("the failed download's temporary file to be removed", () => entries().length === before.length);
+    assert.deepEqual(entries(), before, "the interrupted download must leave no file behind");
+    await codex.wait("download disconnected", (v) => v.run.disconnected);
+    await reconnect(lunar, machine);
+  } finally {
+    await run("docker", [...tc, "del", "dev", "eth0", "root"], { cleanup: true });
+  }
+  await checkSaved(file, await download(lunar, request, file));
+  assert.deepEqual(entries(), [...before, path.posix.basename(large)].sort());
+  step("SSH loss during download returned an error, left no partial file and allowed a verified retry");
+}
+
 async function conversation(binary, relays) {
   for (const name of ["primary", "sibling"]) {
     const profile = new Lunar({ name, binary, relays, dir: path.join(base, name), sshConfig: lab.config, production: true });
@@ -202,7 +349,9 @@ async function conversation(binary, relays) {
   const codex = await launch(two, other.target, "codex", "fixture-model", "scen:relayturn");
   await codex.trust();
   await codex.event("message", "Codex started its reply.");
-  await lab.look(`touch ${fixture}/codex/continue`);
+  await remoteDownloads(two, codex, other.target.machine, one);
+  // The lab partition drops both profiles' SSH sessions.
+  await reconnect(one, target.machine);
   const question = await codex.request(/Which color/);
   assert.equal((await codex.answer(question.id, { answers: [{ selected: ["Blue"] }, { selected: ["Large"] }] })).status, 200);
   await codex.wait("Codex ready", (v) => v.activity === "idle");
