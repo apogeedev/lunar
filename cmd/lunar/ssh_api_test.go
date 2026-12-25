@@ -330,7 +330,7 @@ func TestSSHMachineRelayDiagnosticsJSON(t *testing.T) {
 		return &labLink{lab: l, destination: t.Destination, home: l.home, done: make(chan struct{}),
 			details: connmgr.RelayDetails{
 				RelayVersion: "1.0.0", RelayBuild: running, ExpectedRelayVersion: "1.0.0", ExpectedRelayBuild: expected,
-				UpgradePending: true, UpgradeReason: deploy.UpgradeBusy,
+				UpgradePending: true, UpgradeReason: deploy.UpgradeBusy, UpgradeState: deploy.UpgradeDeferred,
 			}}, nil
 	}
 	p := browserPage(t, t.TempDir(), l)
@@ -345,7 +345,7 @@ func TestSSHMachineRelayDiagnosticsJSON(t *testing.T) {
 	for field, want := range map[string]any{
 		"connected": true, "relayVersion": "1.0.0", "relayBuild": running,
 		"expectedRelayVersion": "1.0.0", "expectedRelayBuild": expected,
-		"upgradePending": true, "upgradeReason": "handover_busy",
+		"upgradePending": true, "upgradeReason": "handover_busy", "upgradeState": "deferred",
 	} {
 		if got := out.Machines[0][field]; got != want {
 			t.Errorf("%s = %v, want %v", field, got, want)

@@ -117,6 +117,8 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
     const problem = machine.error ?? machine.problem;
     const status = machine.uninstall === "done" ? "Relay uninstalled"
       : machine.uninstall === "pending" ? "Relay cleanup unconfirmed"
+      : machine.relay.state === "updating" ? "Updating relay…"
+      : machine.relay.state === "recovery_required" ? "Relay recovery required"
       : waiting ? "Checking…"
       : problem ? (machine.error ? "Needs attention" : machine.status)
       : readiness.problem ? "Needs attention" : machine.status;
@@ -132,7 +134,8 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
       repaint();
     });
     toggle.append(el("span", {}, label));
-    const refreshLabel = `Refresh connection for ${label}`;
+    const retryUpgrade = ["restored", "recovery_required"].includes(machine.relay.state);
+    const refreshLabel = retryUpgrade ? `Retry relay upgrade for ${label}` : `Refresh connection for ${label}`;
     const canRefresh = machine.consent.relay && !remoteRuntimes.refreshing(id);
     const refresh = button(icon(REFRESH, 16, 1.6, { "stroke-linecap": "round", "stroke-linejoin": "round" }), {
       class: "icon-button remote-machine-refresh", "aria-label": refreshLabel, title: refreshLabel,
@@ -151,10 +154,10 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
     return el("li", { class: "remote-folder-row", "data-id": id },
       el("div", { class: "remote-machine-head" }, toggle,
         el("span", { class: "remote-machine-status", role: "status" }, status), refresh, machines.actions(machine)),
+      ...(machine.relay.notice ? [el("p", { class: "settings-intro", role: "status" }, machine.relay.notice)] : []),
       el("p", { class: "settings-notice", role: "status" }, managementError?.message ?? ""),
       el("div", { class: "remote-machine-details", id: detailsId, ...(open ? {} : { hidden: "" }) }, ...(open ? [
         el("dl", { class: "remote-plan" }, ...metadata.flatMap(([key, value]) => [el("dt", {}, key), el("dd", {}, value)])),
-        ...(machine.relay.notice ? [el("p", { class: "settings-intro", role: "status" }, machine.relay.notice)] : []),
         el("p", { class: "settings-notice", role: "status" }, problem?.message ?? ""),
         ...(problem?.command ? [el("code", { class: "remote-command" }, problem.command)] : []),
         el("h4", {}, "Working directories"),

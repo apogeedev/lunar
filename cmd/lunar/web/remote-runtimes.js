@@ -68,12 +68,24 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
   const needsCheck = new Set();
   const updated = new Map();
   const refreshing = new Set();
-  const notify = () => { for (const listener of listeners) listener(); };
+  let updatePoll = null;
+  function notify() {
+    for (const listener of listeners) listener();
+    if (signal.aborted || updatePoll !== null) return;
+    if (refreshing.size || targets.snapshot().machines.some((m) => m.relay.state === "updating" || m.nextRetry !== null)) {
+      updatePoll = setTimeout(async () => {
+        await targets.load();
+        updatePoll = null;
+        notify();
+      }, 1000);
+    }
+  }
   const targets = createRemoteTargets({ client, profile, onChange: notify });
   const machine = (id) => targets.snapshot().machines.find((entry) => entry.id === id);
   let active = null;
 
   signal.addEventListener("abort", () => {
+    clearTimeout(updatePoll);
     targets.dispose();
     for (const op of operations.values()) op.attempt?.stop();
     operations.clear();
@@ -94,9 +106,10 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
   async function refresh(id) {
     if (refreshing.has(id)) return;
     refreshing.add(id);
+    notify();
     try {
       const result = await targets.refresh(id, { watch: false });
-      if (result.status === "done" && machine(id)?.availability === "online") await check(id);
+      if (result.status === "done" && machine(id)?.availability === "online" && machine(id)?.launch.reason !== "recovery_required") await check(id);
     } finally {
       refreshing.delete(id);
       notify();

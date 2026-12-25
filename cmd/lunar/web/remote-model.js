@@ -97,6 +97,8 @@ const ERRORS = {
   remote_unreachable: ["The machine can’t be reached. Check the connection, then refresh.", "refresh"],
   remote_machine_changed: ["This SSH target now leads to another machine. Review it first.", "authorize"],
   remote_relay_unsupported: ["An older Lunar relay is still at work there. End its conversations, then refresh.", "finish_conversations"],
+  relay_updating: ["Lunar is updating the relay. New sessions and conversation controls resume after it reconnects.", "wait"],
+  recovery_required: ["Lunar couldn’t confirm the relay’s recovery. Refresh the connection to check again.", "refresh"],
   remote_directory_unavailable: ["That directory can’t be used on the machine. Choose another.", "choose_target"],
   remote_launch_unavailable: ["Agents can’t be started on this machine from here.", "choose_target"],
   shutting_down: ["Lunar is quitting.", "wait"],
@@ -179,8 +181,10 @@ const time = (text) => { const at = Date.parse(text ?? ""); return Number.isNaN(
 
 const UPGRADE_REASONS = {
   handover_busy: "The relay was busy when asked to switch builds.",
-  handover_unsupported: "The running relay cannot switch builds on request.",
+  handover_legacy_busy: "This older relay can switch after its conversations finish. Let them finish, then refresh.",
+  handover_unsupported: "This older relay must exit after its conversations finish and it becomes idle. Refresh after it exits.",
   handover_unconfirmed: "Lunar could not confirm that the relay agreed to switch builds.",
+  handover_incompatible: "The running relay’s state format can’t be safely transferred to this build.",
   build_still_differs: "The supervisor still reported a different build after handover.",
 };
 
@@ -193,6 +197,11 @@ function relayDiagnostics(machine) {
   }
   const identity = (version, build) => [version, build && build.slice(0, length)].filter(Boolean).join(" · ");
   const pending = machine.upgradePending === true;
+  const state = machine.upgradeState ?? (pending ? "deferred" : "");
+  const message = state === "updating" ? ERRORS.relay_updating[0]
+    : state === "recovery_required" ? ERRORS.recovery_required[0]
+    : state === "restored" && machine.connected ? "The previous relay was restored. New sessions use that build. Retry the upgrade when ready."
+    : "";
   const reason = Object.hasOwn(UPGRADE_REASONS, machine.upgradeReason) ? UPGRADE_REASONS[machine.upgradeReason] : "";
   const impact = machine.connected === true
     ? "New sessions on this connection use the running relay build."
@@ -200,10 +209,11 @@ function relayDiagnostics(machine) {
   return {
     running: identity(machine.relayVersion, running),
     expected: identity(machine.expectedRelayVersion, expected),
-    notice: pending ? [
+    state,
+    notice: message || (pending ? [
       machine.connected === true ? "Relay upgrade pending." : "A relay upgrade was pending at the last successful connection.",
       reason, impact,
-    ].filter(Boolean).join(" ") : "",
+    ].filter(Boolean).join(" ") : ""),
   };
 }
 

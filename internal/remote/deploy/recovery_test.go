@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"slices"
+
 	"strings"
 	"sync"
 	"testing"
@@ -98,6 +100,98 @@ func TestConfirmLiveRecoveryOnReconnect(t *testing.T) {
 				if err != nil || !got.Acknowledged || !got.ConfirmsRollback(key, holder) {
 					t.Fatalf("did not confirm the restored source: %+v, %v", got, err)
 				}
+			}
+			s := Session{Conn: connect()}
+			s.settleLive(t.Context(), key)
+			want := UpgradeReady
+			switch scenario {
+			case "unhealthy", "newer-peer":
+				want = UpgradeRecoveryRequired
+			case "rolled-back":
+				want = UpgradeRestored
+			}
+			if s.UpgradeState != want || s.UpgradePending != (want != UpgradeReady) {
+				t.Fatalf("upgrade diagnostics: %+v, want %s", s, want)
+			}
+		})
+	}
+}
+
+func TestLiveUpgradeRetriesOnlyOnExplicitRefresh(t *testing.T) {
+	id := remote.Identity{Installation: "install", Machine: "machine"}
+	const software = "lunar-relay/2.0.0"
+	source := remote.RelayArtifact{Software: software, Build: strings.Repeat("a", 64)}
+	target := remote.RelayArtifact{Software: software, Build: strings.Repeat("b", 64)}
+	for _, manual := range []bool{false, true} {
+		name := "automatic"
+		want := UpgradeRestored
+		if manual {
+			name, want = "explicit", UpgradeDeferred
+		}
+		t.Run(name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer server.Close()
+			accepted := make(chan error, 1)
+			var actions []remote.LiveHandoverAction
+			var mu sync.Mutex
+			go func() {
+				_, err := remote.Accept(t.Context(), server, remote.Config{Identity: id, Instance: "source", Software: software,
+					Capabilities: []string{remote.CapabilityLiveHandover}, Handler: remote.HandlerFunc(func(_ context.Context, call remote.Call) (remote.Reply, error) {
+						args, err := remote.ParseLiveHandover(call)
+						if err != nil {
+							return remote.Reply{}, err
+						}
+						mu.Lock()
+						defer mu.Unlock()
+						actions = append(actions, args.Action)
+						if args.Key.Source != (remote.LiveHandoverSupervisor{Identity: id, Instance: "source", Artifact: source}) || args.Key.Target != target {
+							return remote.Reply{}, errors.New("incorrect handover binding")
+						}
+						result := remote.LiveHandoverResult{Key: args.Key}
+						switch args.Action {
+						case remote.LiveHandoverPrepare:
+							if args.RetryFailed != manual {
+								return remote.Reply{}, errors.New("incorrect retry flag")
+							}
+							if !manual {
+								return remote.Reply{}, remote.Errorf(remote.CodeHandoverRetry, remote.NotApplied, "explicit retry required")
+							}
+							result.Phase = remote.LiveHandoverPrepared
+						case remote.LiveHandoverRelease:
+							return remote.Reply{}, remote.Errorf(remote.CodeBusy, remote.NotApplied, "controller attached")
+						case remote.LiveHandoverCancel:
+							result.Phase = remote.LiveHandoverCancelled
+						}
+						raw, err := json.Marshal(result)
+						return remote.Reply{Result: raw}, err
+					})})
+				accepted <- err
+			}()
+			conn, err := remote.Dial(t.Context(), client, remote.Config{Identity: id, Capabilities: []string{remote.CapabilityLiveHandover}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := <-accepted; err != nil {
+				t.Fatal(err)
+			}
+			s := &Session{Conn: conn, Version: "2.0.0", SHA256: target.Build, Status: remote.Status{
+				Instance: "source", Software: software, Build: source.Build, HandoverFormat: remote.LiveHandoverFormatV1,
+			}}
+			err = s.replaceLive(t.Context(), func(Stage) {}, func() error {
+				return errors.New("an explicit refusal should keep the source connection")
+			}, manual)
+			if err != nil || s.UpgradeState != want || s.Conn.Err() != nil {
+				t.Fatalf("upgrade state: %s, want %s, error: %v", s.UpgradeState, want, err)
+			}
+			wantActions := []remote.LiveHandoverAction{remote.LiveHandoverPrepare}
+			if manual {
+				wantActions = append(wantActions, remote.LiveHandoverRelease, remote.LiveHandoverCancel)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(actions, wantActions) {
+				t.Fatalf("actions: %v, want %v", actions, wantActions)
 			}
 		})
 	}

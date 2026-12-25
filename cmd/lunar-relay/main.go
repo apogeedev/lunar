@@ -27,6 +27,7 @@ import (
 
 	"github.com/apogeedev/lunar/internal/readiness"
 	"github.com/apogeedev/lunar/internal/relay"
+	"github.com/apogeedev/lunar/internal/relay/journal"
 	"github.com/apogeedev/lunar/internal/remote"
 )
 
@@ -99,6 +100,7 @@ const usage = `usage:
 // common are the flags attach and serve share.
 type common struct {
 	installation, machine, hint string
+	installHome                 string
 	idle                        time.Duration
 }
 
@@ -142,6 +144,7 @@ func parse(name string, args []string, c *common, stderr io.Writer, more func(*f
 		fmt.Fprintf(stderr, "lunar-relay %s: --idle must be positive\n", name)
 		return relay.Layout{}, exitUsage
 	}
+	c.installHome, _ = os.UserHomeDir()
 	l, err := c.layout()
 	if err != nil {
 		fmt.Fprintf(stderr, "lunar-relay %s: %v\n", name, err)
@@ -190,19 +193,11 @@ func attach(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	spawn := func(ctx context.Context) error {
-		logf, err := l.OpenLog()
-		if err != nil {
-			return err
+		err := spawnSupervisor(ctx, l, c, exe, nil, nil)
+		if liveSupported() && errors.Is(err, relay.ErrRecoveryRequired) {
+			return resumeSupervisor(ctx, l, c)
 		}
-		defer logf.Close()
-		serveArgs := []string{"lunar-relay: " + relay.Name(l.Key, c.hint), "serve",
-			"--installation", c.installation, "--machine", c.machine, "--idle", c.idle.String(), "--ready-fd", "3"}
-		if c.hint != "" {
-			serveArgs = append(serveArgs, "--hint", c.hint)
-		}
-		return relay.SpawnProcess(relay.Process{Path: exe, Args: serveArgs, Env: slices.DeleteFunc(os.Environ(), func(v string) bool {
-			return strings.HasPrefix(v, "SSH_AUTH_SOCK=")
-		}), Log: logf})(ctx)
+		return err
 	}
 	conn, err := relay.ConnectAttach(ctx, l, spawn, os.Getenv("SSH_AUTH_SOCK"))
 	if err != nil {
@@ -216,12 +211,81 @@ func attach(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+// spawnSupervisor passes recovery arguments directly to the verified local
+// executable. Only the releasing supervisor supplies an inherited namespace lock.
+func spawnSupervisor(ctx context.Context, l relay.Layout, c common, exe string, key *remote.LiveHandoverKey, lock *os.File) error {
+	logf, err := l.OpenLog()
+	if err != nil {
+		return err
+	}
+	defer logf.Close()
+	args := []string{"lunar-relay: " + relay.Name(l.Key, c.hint), "serve",
+		"--installation", c.installation, "--machine", c.machine, "--idle", c.idle.String(), "--ready-fd", "3"}
+	if c.hint != "" {
+		args = append(args, "--hint", c.hint)
+	}
+	var files []*os.File
+	if key != nil {
+		raw, err := json.Marshal(key)
+		if err != nil {
+			return err
+		}
+		args = append(args, "--recover", string(raw))
+		if lock != nil {
+			args = append(args, "--handover-lock")
+			files = append(files, lock)
+		}
+	}
+	env := slices.DeleteFunc(os.Environ(), func(v string) bool {
+		return strings.HasPrefix(v, "SSH_AUTH_SOCK=") || strings.HasPrefix(v, "HOME=")
+	})
+	env = append(env, "HOME="+c.installHome)
+	return relay.SpawnProcess(relay.Process{Path: exe, Args: args, Files: files, Env: env, Log: logf})(ctx)
+}
+
+func resumeSupervisor(ctx context.Context, l relay.Layout, c common) error {
+	// A failed target may have consumed its startup budget. Follow a changed
+	// phase once to give the verified source its own recovery attempt.
+	var previous remote.LiveHandoverResult
+	for range 2 {
+		record, err := relay.InspectLiveRecovery(ctx, l)
+		if errors.Is(err, relay.ErrLocked) || errors.Is(err, journal.ErrNotFound) {
+			return relay.ErrLocked
+		}
+		if err != nil {
+			return fmt.Errorf("%w: inspect active attempt: %v", relay.ErrRecoveryRequired, err)
+		}
+		if record.Key == previous.Key && record.Phase == previous.Phase {
+			break
+		}
+		previous = record
+		artifact, err := relay.RecoveryArtifact(record)
+		if err != nil {
+			return err
+		}
+		exe, err := relay.VerifyLiveArtifact(ctx, c.installHome, l.UID, artifact, record.Key.Format)
+		if err != nil {
+			return fmt.Errorf("%w: %v", relay.ErrRecoveryRequired, err)
+		}
+		if err := spawnSupervisor(ctx, l, c, exe, &record.Key, nil); err == nil || errors.Is(err, relay.ErrLocked) {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: attempt %s did not restore a serving relay", relay.ErrRecoveryRequired, previous.Key.Attempt)
+}
+
+func liveSupported() bool { return runtime.GOOS == "linux" }
+
 // serve runs the supervisor in the foreground until it is idle or signaled.
 func serve(args []string, stderr io.Writer) int {
 	var c common
 	readyFD := -1
+	var recovery string
+	var inherited bool
 	l, status := parse("serve", args, &c, stderr, func(fs *flag.FlagSet) {
 		fs.IntVar(&readyFD, "ready-fd", -1, "file descriptor to report readiness on")
+		fs.StringVar(&recovery, "recover", "", "internal live recovery binding")
+		fs.BoolVar(&inherited, "handover-lock", false, "inherit the supervisor lock on descriptor 4")
 	})
 	var ready *os.File
 	if readyFD >= 0 {
@@ -229,6 +293,7 @@ func serve(args []string, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "lunar-relay serve: --ready-fd must be at least 3")
 			return exitUsage
 		}
+		syscall.CloseOnExec(readyFD)
 		ready = os.NewFile(uintptr(readyFD), "ready")
 	}
 	report := func(err error) {
@@ -247,7 +312,7 @@ func serve(args []string, stderr io.Writer) int {
 	logger := log.New(stderr, "", log.LstdFlags|log.Lmicroseconds)
 	environment := readiness.Environment()
 	environment()
-	sup, err := relay.Start(relay.Options{
+	opts := relay.Options{
 		Layout:   l,
 		Hint:     c.hint,
 		Software: software(),
@@ -257,7 +322,47 @@ func serve(args []string, stderr io.Writer) int {
 		Adapters: adapters(l.Runs),
 
 		Environment: environment,
-	})
+	}
+	if liveSupported() && c.installHome != "" && len(opts.Adapters) != 0 && (remote.RelayArtifact{Software: opts.Software, Build: opts.Build()}).Valid() {
+		opts.LiveHandover = &relay.LiveHandoverOptions{
+			Verify: func(ctx context.Context, key remote.LiveHandoverKey) error {
+				if err := relay.VerifyLiveArtifacts(ctx, c.installHome, l.UID, key); err != nil {
+					return remote.Errorf(remote.CodeHandoverFormat, remote.NotApplied, "%v", err)
+				}
+				return nil
+			},
+			VerifyRecovery: func(ctx context.Context, artifact remote.RelayArtifact, format remote.LiveHandoverFormat) error {
+				_, err := relay.VerifyLiveArtifact(ctx, c.installHome, l.UID, artifact, format)
+				return err
+			},
+			StartTarget: func(ctx context.Context, key remote.LiveHandoverKey, lock *os.File) error {
+				exe, err := relay.VerifyLiveArtifact(ctx, c.installHome, l.UID, key.Target, key.Format)
+				if err != nil {
+					return err
+				}
+				return spawnSupervisor(ctx, l, c, exe, &key, lock)
+			},
+		}
+	}
+	var sup *relay.Supervisor
+	var err error
+	switch {
+	case recovery == "" && !inherited:
+		sup, err = relay.Start(opts)
+	case opts.LiveHandover == nil || inherited && readyFD != 3:
+		err = relay.ErrRecoveryRequired
+	default:
+		var key remote.LiveHandoverKey
+		if err = json.Unmarshal([]byte(recovery), &key); err == nil {
+			if inherited {
+				syscall.CloseOnExec(4)
+				sup, err = relay.RecoverLive(context.Background(), opts, key, os.NewFile(4, "handover-lock"))
+			} else {
+				sup, err = relay.ResumeLive(context.Background(), opts, key)
+			}
+		}
+	}
+
 	report(err)
 	if errors.Is(err, relay.ErrLocked) {
 		logger.Printf("relay %s: another supervisor is running", l.Key)
@@ -315,11 +420,15 @@ type Info struct {
 	} `json:"protocol"`
 	OS             string                    `json:"os"`
 	Arch           string                    `json:"arch"`
-	HandoverFormat remote.LiveHandoverFormat `json:"handoverFormat"`
+	HandoverFormat remote.LiveHandoverFormat `json:"handoverFormat,omitempty"`
+	LiveHandover   bool                      `json:"liveHandover,omitempty"`
 }
 
 func version(stdout io.Writer) int {
-	info := Info{Name: "lunar-relay", Version: Version, Commit: "unknown", OS: runtime.GOOS, Arch: runtime.GOARCH, HandoverFormat: remote.LiveHandoverFormatV1}
+	info := Info{Name: "lunar-relay", Version: Version, Commit: "unknown", OS: runtime.GOOS, Arch: runtime.GOARCH}
+	if liveSupported() {
+		info.HandoverFormat, info.LiveHandover = remote.LiveHandoverFormatV1, true
+	}
 	info.Protocol.Min, info.Protocol.Max = remote.MinProtocol, remote.MaxProtocol
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		for _, s := range bi.Settings {

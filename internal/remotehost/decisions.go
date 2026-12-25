@@ -25,7 +25,11 @@ func (h *Host) Act(ctx context.Context, run runs.Run, d runs.Decision) (runs.Run
 	ctx, cancel := context.WithTimeout(ctx, h.cfg.ActWithin)
 	defer cancel()
 	key := h.key(run.Remote.Machine)
-	if snap, _ := h.cfg.Conns.Snapshot(key); !snap.Connected && h.Demand(key) != (connmgr.Demand{}) {
+	snap, _ := h.cfg.Conns.Snapshot(key)
+	if snap.UpgradeBlocked() {
+		return run, connmgr.ErrRelayUpdating
+	}
+	if !snap.Connected && h.Demand(key) != (connmgr.Demand{}) {
 		return run, launch.ErrRemoteUnavailable
 	}
 	conn, release, err := h.connect(ctx, run.Remote.Machine, run.Remote.Target, run.Remote.Identity)

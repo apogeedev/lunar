@@ -137,6 +137,9 @@ func (s *session) run(ctx context.Context) error {
 // pass brings every live run of the machine up to date once. It reports false
 // when there is none. Its error means that the connection is of no more use.
 func (s *session) pass(ctx context.Context, client *runsync.Client) (more bool, err error) {
+	if snap, _ := s.h.cfg.Conns.Snapshot(s.h.key(s.machine)); snap.UpgradeBlocked() {
+		return true, nil // the transport watcher wakes this session on replacement
+	}
 	// Before the status: a run seen launched here is then one the relay knew.
 	all, err := s.h.work(ctx)
 	if err != nil {

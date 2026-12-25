@@ -230,7 +230,7 @@ func openSSHAccess(ctx context.Context, root, hint string, store *board.Store, a
 // checked is the connector that all connections go through. The agreement is
 // read again for each, as another process of this data root may have revoked it.
 func (s *sshAccess) checked(inner connmgr.Connector) connmgr.Connector {
-	return connmgr.ConnectorFunc(func(ctx context.Context, t deploy.Target, g deploy.Grant, _ func(deploy.Stage)) (connmgr.Link, error) {
+	return connmgr.ConnectorFunc(func(ctx context.Context, t deploy.Target, g deploy.Grant, progress func(deploy.Stage)) (connmgr.Link, error) {
 		machine := t.Identity.Machine
 		unlock, err := s.consent.LockManagement(machine, false)
 		if err != nil {
@@ -251,7 +251,12 @@ func (s *sshAccess) checked(inner connmgr.Connector) connmgr.Connector {
 		if !g.Covers(t) {
 			return nil, &deploy.Error{Kind: deploy.ErrNotAuthorized, Guidance: "Review what Lunar installs on this machine and agree to it."}
 		}
-		return inner.Connect(ctx, t, g, func(stage deploy.Stage) { s.progress(machine, stage) })
+		return inner.Connect(ctx, t, g, func(stage deploy.Stage) {
+			s.progress(machine, stage)
+			if progress != nil {
+				progress(stage)
+			}
+		})
 	})
 }
 
@@ -316,6 +321,9 @@ func (s *sshAccess) PrepareLaunch(ctx context.Context, id board.TargetID) (board
 			err = fmt.Errorf("%w: %w", launch.ErrRemoteChanged, err)
 		}
 		return board.RemoteLaunch{}, err
+	}
+	if snap, ok := s.manager.Snapshot(s.key(l.Machine)); ok && snap.UpgradeBlocked() {
+		return board.RemoteLaunch{}, connmgr.ErrRelayUpdating
 	}
 	return l, nil
 }

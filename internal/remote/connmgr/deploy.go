@@ -19,7 +19,8 @@ type deployer struct{ d *deploy.Deployer }
 func Deploy(d *deploy.Deployer) Connector { return deployer{d} }
 
 func (c deployer) Connect(ctx context.Context, t deploy.Target, g deploy.Grant, p func(deploy.Stage)) (Link, error) {
-	s, err := c.d.Connect(ctx, t, g, p)
+	probe, _ := ctx.Value(deployProbeKey{}).(deployProbe)
+	s, err := c.d.Refresh(ctx, t, g, p, probe.current, probe.manual)
 	if err != nil {
 		return nil, err
 	}
@@ -35,6 +36,15 @@ func (l *DeployLink) MachineDetails() (string, RelayDetails) {
 	return s.Platform.Arch, RelayDetails{
 		RelayVersion: s.RelayVersion(), RelayBuild: s.Status.Build,
 		ExpectedRelayVersion: s.Version, ExpectedRelayBuild: s.SHA256,
-		UpgradePending: s.UpgradePending, UpgradeReason: s.UpgradeReason,
+		UpgradePending: s.UpgradePending, UpgradeReason: s.UpgradeReason, UpgradeState: s.UpgradeState,
 	}
+}
+
+// The manager supplies the transport of this registration through connector
+// wrappers (including the wrapper that revalidates consent).
+type deployProbeKey struct{}
+
+type deployProbe struct {
+	current *deploy.Session
+	manual  bool
 }

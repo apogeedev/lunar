@@ -470,7 +470,7 @@ func TestUpgrade(t *testing.T) {
 
 	d := m.deployer("1.1.0", relays(t, "1.1.0"))
 	during := mustConnect(t, d, profileP)
-	if !during.Installed || !during.UpgradePending || during.UpgradeReason != UpgradeBusy || during.Status.Instance != first.Status.Instance ||
+	if !during.Installed || !during.UpgradePending || during.UpgradeReason != UpgradeLegacyBusy || during.Status.Instance != first.Status.Instance ||
 		during.Status.Software != "lunar-relay/1.0.0" {
 		t.Fatalf("the busy supervisor was not kept: %+v", during)
 	}
@@ -566,7 +566,7 @@ func TestRebuildOfSameVersion(t *testing.T) {
 	}
 	for _, installed := range []bool{true, false} {
 		pending := mustConnect(t, d, profileP)
-		if pending.Installed != installed || !pending.UpgradePending || pending.UpgradeReason != UpgradeBusy ||
+		if pending.Installed != installed || !pending.UpgradePending || pending.UpgradeReason != UpgradeLegacyBusy ||
 			pending.RelayVersion() != pending.Version || pending.Status.Build != s.Status.Build ||
 			pending.Status.Build == pending.SHA256 || pending.SHA256 != sum(two["amd64"]) {
 			t.Fatalf("pending: %+v", pending)

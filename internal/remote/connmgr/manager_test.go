@@ -851,6 +851,77 @@ func TestRefreshReplacesRelayDiagnosticsAfterOffline(t *testing.T) {
 	}
 }
 
+func TestDeferredRelayUpgradeRetriesWithLiveDemand(t *testing.T) {
+	clock := newClock()
+	old, next := newLink(), newLink()
+	entered, release := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	var calls atomic.Int32
+	m := New(Config{
+		Clock:     clock,
+		Inventory: InventoryFunc(func(Key) Demand { return live }),
+		Connectors: func(string) Connector {
+			return ConnectorFunc(func(ctx context.Context, _ deploy.Target, _ deploy.Grant, progress func(deploy.Stage)) (Link, error) {
+				switch calls.Add(1) {
+				case 1:
+					return describedLink{old, RelayDetails{UpgradeState: deploy.UpgradeDeferred, UpgradePending: true, UpgradeReason: deploy.UpgradeBusy}}, nil
+				case 2:
+					progress(deploy.StageUpdating)
+					old.lose()
+					close(entered)
+					select {
+					case <-release:
+						return describedLink{next, RelayDetails{UpgradeState: deploy.UpgradeReady}}, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				default:
+					return nil, errors.New("unexpected upgrade attempt")
+				}
+			})
+		},
+	})
+	t.Cleanup(m.Close)
+	t.Cleanup(finish)
+	target := deploy.Target{Identity: remote.Identity{Installation: "i1", Machine: "m"}, Destination: "lab"}
+	k := m.Register(target, deploy.Grant{})
+	m.Start()
+	eventually(t, "deferred upgrade", func() bool {
+		s, _ := m.Snapshot(k)
+		return s.UpgradeState == deploy.UpgradeDeferred && !s.NextRetry.IsZero()
+	})
+	clock.Advance(time.Minute)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("upgrade was not retried while a run had live demand")
+	}
+	eventually(t, "replacement transport gap", func() bool {
+		s, _ := m.Snapshot(k)
+		return !s.Connected
+	})
+	s, _ := m.Snapshot(k)
+	if s.UpgradeState != deploy.UpgradeUpdating || s.State == Disconnected || s.Problem != nil {
+		t.Fatalf("replacement was reported as transport failure: %+v", s)
+	}
+	if _, err := m.Acquire(t.Context(), k); !errors.Is(err, ErrRelayUpdating) {
+		t.Fatalf("a control caller could acquire a link during upgrade: %v", err)
+	}
+	finish()
+	eventually(t, "confirmed replacement", func() bool {
+		s, _ := m.Snapshot(k)
+		return s.UpgradeState == deploy.UpgradeReady && s.Connected && !s.UpgradePending && s.NextRetry.IsZero()
+	})
+	lease, err := m.Acquire(t.Context(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	if lease.Link().Done() != next.Done() {
+		t.Fatal("caller did not receive the confirmed transport")
+	}
+}
+
 func TestConcurrentRefreshesOverALinkShareOneCheck(t *testing.T) {
 	l := newLab(t, nil)
 	k := l.add("i1", "m")

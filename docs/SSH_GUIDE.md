@@ -48,9 +48,24 @@ opening a board. Lunar transfers the matching payload over SSH.
 Saved machines start collapsed in Settings. Opening Settings shows cached
 information. Use the machine's refresh icon to check the connection and tools.
 Expand its row for diagnostics, runtime setup and **Add folder on this machine…**.
-Relay permission covers automatic upgrades on connection. An older supervisor
-can keep serving live work until it can hand over to the new version. If Lunar
-asks you to finish conversations using an older build, do that before retrying.
+Existing relay permission covers automatic upgrades on connection and
+reconnect. Lunar can switch compatible relays while conversations are running,
+including when a fix changes the build but keeps the same version number.
+Running agents keep the flags and environment they started with. During the
+switch Lunar shows **Updating relay** and pauses new launches and conversation
+controls. It keeps drafts and pending decisions, then catches up from the last
+saved transcript position.
+
+If another controller is attached, Lunar may defer the update. Use the
+machine’s refresh button to check again. The first upgrade from a legacy
+supervisor may require letting its conversations finish naturally and then
+reconnecting. If that supervisor cannot hand over on request, it must also
+have time to exit after becoming idle.
+
+If Lunar restores the previous relay, existing work continues and **Retry relay
+upgrade** checks again. **Relay recovery required** means Lunar could not
+confirm which relay can safely serve the existing runs. Refresh to recheck
+recovery and keep both installed builds and the relay stores in place.
 
 ## Prepare the Linux account
 

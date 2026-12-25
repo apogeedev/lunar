@@ -49,6 +49,7 @@ try {
   };
   const runs = new Map();
   const answers = [], writes = [], launches = [];
+  let updating = false;
   let offline = false;
   let registered = false;
   let filesRead = 0, cleaned = 0;
@@ -79,7 +80,10 @@ try {
     if (url.origin !== app.url || path === "/api/files/open") return reject();
     if (path.startsWith("/api/ssh/")) {
       if (method !== "GET") writes.push(path);
-      const listing = { ...machine, connected: !offline, state: offline ? "disconnected" : "reachable" };
+      const listing = { ...machine, connected: !offline, state: offline ? "disconnected" : "reachable",
+        upgradeState: updating ? "updating" : "ready",
+        ...(updating ? { launch: { allowed: false, reason: "relay_updating" } } : {}),
+      };
       const setup = { id: "setup", machine: machine.id, canonical: machine.canonical,
         destination: "lab", directory: "~/project" };
       switch (path) {
@@ -257,6 +261,19 @@ try {
 
   const allow = page.locator(".decision-choices").getByRole("button", { name: "Allow once" });
   assert.ok(await until(() => allow.isEnabled()));
+  const input = page.locator(".composer textarea");
+  await input.fill("Draft during relay upgrade");
+  updating = true;
+  await page.locator(".remote-connection").getByText("Updating relay…", { exact: true }).waitFor();
+  assert.ok(await until(() => allow.isDisabled()));
+  assert.ok(await page.locator(".composer .send").isDisabled());
+  assert.ok(await page.getByRole("button", { name: "End session", exact: true }).isDisabled());
+  assert.equal(await input.inputValue(), "Draft during relay upgrade");
+  assert.deepEqual(answers, []);
+  updating = false;
+  await page.locator(".remote-connection").getByText("Connected", { exact: true }).waitFor();
+  assert.ok(await until(() => allow.isEnabled()));
+  assert.equal(await input.inputValue(), "Draft during relay upgrade");
   offline = true;
   await page.locator(".remote-connection").getByText("Target offline", { exact: true }).waitFor();
   assert.ok(await until(() => allow.isDisabled()));
@@ -269,7 +286,6 @@ try {
   await viewer.press("Escape");
   await viewer.waitFor({ state: "hidden" });
 
-  const input = page.locator(".composer textarea");
   const queue = page.locator('.input-slot[data-slot="queue"]');
   await input.fill("Original queued text");
   await page.getByRole("button", { name: "Queue", exact: true }).click();

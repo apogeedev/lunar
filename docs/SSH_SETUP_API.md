@@ -130,7 +130,7 @@ runs in the background. Read it until `state` settles, about every 300 ms.
   "state": "disconnected", "connected": false, "lastCheck": "…",
   "arch": "amd64", "relayVersion": "1.0.0", "relayBuild": "…",
   "expectedRelayVersion": "1.0.0", "expectedRelayBuild": "…",
-  "upgradePending": true, "upgradeReason": "handover_busy",
+  "upgradePending": true, "upgradeState": "deferred", "upgradeReason": "handover_busy",
   "problem": {"code": "unreachable", "detail": "…", "guidance": "…", "remedy": "check_network", "retry": true},
   "consent": {"relay": {"granted": true, "grantedAt": "…"}, "board": {"granted": false}},
   "launch": {"allowed": false, "reason": "board_trust_required"},
@@ -149,18 +149,18 @@ runs in the background. Read it until `state` settles, about every 300 ms.
 - `expectedRelayVersion` and `expectedRelayBuild` identify the bundled artifact
   selected for that connection. The artifact may already have been on the
   machine. Its digest does not identify the running supervisor.
-- `upgradePending: true` means the compatible supervisor remained on a different
-  build under the existing upgrade policy. New sessions through that connection
-  still use that supervisor. A newer supervisor is accepted without requesting a
-  downgrade. Clients must tolerate missing fields, including in older API
-  responses. If `connected` is false, these values describe the last successful
-  connection and may be stale. A successful reconnect replaces the observation.
-- `upgradeReason`, when present, is `handover_busy` (handover returned busy),
-  `handover_unsupported` (the capability was absent),
-  `handover_unconfirmed` (agreement could not be confirmed), or
-  `build_still_differs` (a different build reported after accepted handover).
-- `launch.reason`: `relay_consent_required`, `board_trust_required` or
-  `identity_changed`. For all of them offer `authorize`.
+- `upgradeState` reports `updating`, `ready`, `deferred`, `restored` or
+  `recovery_required`. It can be absent before the first check or in older API
+  responses. `upgradePending` stays true while an upgrade is incomplete.
+  `ready` can also mean Lunar accepted a newer supervisor.
+- `upgradeReason`, when present, distinguishes a busy supervisor
+  (`handover_busy`), a busy legacy supervisor (`handover_legacy_busy`), a legacy supervisor without handover
+  (`handover_unsupported`), an unconfirmed attempt (`handover_unconfirmed`),
+  incompatible state (`handover_incompatible`), a different reported build
+  (`build_still_differs`), or recovery (`handover_recovery`).
+- `launch.reason` reports whether authorization, board trust, or a fresh
+  identity check is needed. It reports `relay_updating` or
+  `recovery_required` while a relay cannot accept new launches.
 - A refresh installs the relay again, or upgrades it, if needed: the `relay`
   consent covers that. Without the consent it does nothing.
 - Suggestions borrow an existing ready connection for the saved identity. They

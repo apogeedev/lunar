@@ -10,6 +10,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
+import { gzipSync, gunzipSync } from "node:zlib";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -167,6 +169,19 @@ async function conversation(base, lab, lunars) {
   assert.deepEqual(await a.lunar.events(a.id), kept, "nothing arrives while SSH is cut");
   isPrefix(kept, a.want);
   await one.stop();
+  // Change a bundle's executable digest without changing its release or
+  // behavior. The appended fixture marker is outside the ELF load segments.
+  const upgraded = path.join(base, "upgraded-relays");
+  fs.cpSync(relays, upgraded, { recursive: true });
+  const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const artifactPath = path.join(upgraded, payload.compressed.file);
+  const updated = Buffer.concat([gunzipSync(fs.readFileSync(artifactPath)), Buffer.from("lunar journey replacement")]);
+  const compressed = gzipSync(updated);
+  Object.assign(payload, { size: updated.length, sha256: sha256(updated) });
+  Object.assign(payload.compressed, { size: compressed.length, sha256: sha256(compressed) });
+  fs.writeFileSync(artifactPath, compressed);
+  fs.writeFileSync(path.join(upgraded, "manifest.json"), JSON.stringify(manifest));
+  one.env.LUNAR_RELAY_ASSETS = upgraded;
   const atRestart = (await onlyLaunch())[a.id].length;
   await one.start(); // still cut: what is stored is there without the machine
   assert.deepEqual(await one.events(a.id), kept, "the transcript survives the restart");
@@ -177,6 +192,15 @@ async function conversation(base, lab, lunars) {
 
   await lab.partition("off");
   for (const r of all) await until("the connection to be back", async () => !(await r.lunar.latest(r.card)).disconnected, 90);
+  const machineURL = `/api/ssh/machines/${alpha.target.machine}`;
+  const upgradedMachine = await until("the new relay build to be ready", async () =>
+    (await one.ok("GET", "/api/ssh/machines")).machines.find((m) => m.relayBuild === payload.sha256 && m.upgradeState === "ready"));
+  assert.equal(upgradedMachine.relayVersion, manifest.version);
+  assert.equal(upgradedMachine.consent.relay.granted, true);
+  assert.equal(upgradedMachine.upgradePending, undefined);
+  const unchanged = await Promise.all([one.ok("POST", `${machineURL}/refresh`), one.ok("POST", `${machineURL}/refresh`)]);
+  assert.ok(unchanged.every((m) => m.upgradeState === "ready" && m.relayBuild === payload.sha256));
+  step("an offline restart automatically replaces the same-version relay; concurrent refreshes keep the confirmed build and existing consent");
   const behind = (await onlyLaunch())[a.id].length;
   assert.ok(behind < a.want.length, "the turn was over before the resync; make it longer");
   for (const r of all) await until("the whole turn", async () => (await r.lunar.events(r.id)).length >= r.want.length, 120);

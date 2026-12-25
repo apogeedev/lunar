@@ -26,6 +26,9 @@ type stopDelivery struct {
 // End waits only for acknowledgement. The follower confirms exit and syncs
 // the final events independently of the request.
 func (h *Host) End(ctx context.Context, run runs.Run) (runs.Run, error) {
+	if snap, _ := h.cfg.Conns.Snapshot(h.key(run.Remote.Machine)); snap.UpgradeBlocked() {
+		return run, connmgr.ErrRelayUpdating
+	}
 	h.mu.Lock()
 	if delivery := h.stopping[run.ID]; delivery != nil {
 		h.mu.Unlock()
@@ -128,7 +131,7 @@ func (h *Host) requestStop(ctx context.Context, run runs.Run) (ack, gone bool, c
 		switch {
 		case errors.Is(err, deploy.ErrIdentity):
 			err = launch.ErrRemoteChanged
-		case errors.Is(err, launch.ErrRemoteChanged), errors.Is(err, connmgr.ErrNeedsAction),
+		case errors.Is(err, launch.ErrRemoteChanged), errors.Is(err, connmgr.ErrNeedsAction), errors.Is(err, connmgr.ErrRelayUpdating),
 			errors.Is(err, openssh.ErrAuthentication), errors.Is(err, openssh.ErrChangedHostKey),
 			errors.Is(err, openssh.ErrUnknownHostKey), errors.Is(err, openssh.ErrUnsupportedPlatform),
 			errors.Is(err, openssh.ErrSSHMissing), errors.Is(err, openssh.ErrRemote):

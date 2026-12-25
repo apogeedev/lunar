@@ -217,6 +217,11 @@ func (s *sshAccess) view(_ context.Context, m board.RemoteMachine) (sshMachine, 
 		}
 	}
 	switch _, _, err := s.launchable(m.ID, m.Destination); {
+	case err == nil && v.UpgradeBlocked():
+		v.Launch.Reason = "relay_updating"
+		if v.UpgradeState == deploy.UpgradeRecoveryRequired {
+			v.Launch.Reason = "recovery_required"
+		}
 	case err == nil:
 		v.Launch.Allowed = true
 	default:
@@ -314,6 +319,8 @@ func sshErrorCode(err error) (int, string) {
 		return http.StatusConflict, code
 	}
 	switch {
+	case errors.Is(err, connmgr.ErrRelayUpdating):
+		return http.StatusConflict, "relay_updating"
 	case errors.Is(err, ErrRelayConsent):
 		return http.StatusConflict, "relay_consent_required"
 	case errors.Is(err, ErrBoardTrust):

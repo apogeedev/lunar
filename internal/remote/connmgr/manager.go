@@ -79,15 +79,16 @@ type entry struct {
 }
 
 type attempt struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	probe   bool // a fresh check of a machine that already has a link
-	keep    bool // wanted by the inventory, so no waiter leaving cancels it
-	wake    bool // a wake asked for an immediate check while this attempt was stopped
-	stopped bool // cancelled for good: new callers wait for it to end instead of joining
-	link    Link
-	err     error
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	updating bool
+	probe    bool // a fresh check of a machine that already has a link
+	keep     bool // wanted by the inventory, so no waiter leaving cancels it
+	wake     bool // a wake asked for an immediate check while this attempt was stopped
+	stopped  bool // cancelled for good: new callers wait for it to end instead of joining
+	link     Link
+	err      error
 }
 
 // New returns a Manager. It connects to nothing until Start, and then only to
@@ -371,7 +372,7 @@ func (m *Manager) reconcile(k Key) {
 	}
 	wants := e.settle(read, mark)
 	if !wants {
-		if e.attempt != nil {
+		if e.attempt != nil && !e.attempt.updating {
 			e.attempt.keep = false
 		}
 		m.armIdle(e)
@@ -383,8 +384,13 @@ func (m *Manager) reconcile(k Key) {
 		return
 	}
 	// A pending retry stays: it is the delay that prevents a storm.
-	if e.link == nil && e.retry == nil && (e.state == NeverChecked || e.retryable) {
-		m.begin(e, true)
+	if e.retry == nil {
+		if e.link == nil && (e.state == NeverChecked || e.retryable) {
+			m.begin(e, true)
+		} else if e.link != nil && e.relayDetails.retryUpgrade() {
+			m.armRetry(e)
+			m.changed(e)
+		}
 	}
 }
 
@@ -416,7 +422,7 @@ func (m *Manager) Wake() {
 			}
 		case e.link != nil:
 			// The link may be stale after sleep without having reported it: check it.
-			m.start(e, true, true)
+			m.start(e, true, true, false)
 		case e.state == NeverChecked || e.retryable:
 			m.begin(e, true)
 		}
@@ -426,11 +432,12 @@ func (m *Manager) Wake() {
 
 // begin starts the shared attempt of e. m.mu is held.
 func (m *Manager) begin(e *entry, keep bool) *attempt {
-	return m.start(e, keep, false)
+	return m.start(e, keep, false, false)
 }
 
-func (m *Manager) start(e *entry, keep, probe bool) *attempt {
+func (m *Manager) start(e *entry, keep, probe, manual bool) *attempt {
 	m.stopRetry(e)
+	m.stopIdle(e)
 	ctx, cancel := context.WithCancel(m.ctx)
 	a := &attempt{done: make(chan struct{}), cancel: cancel, keep: keep, probe: probe}
 	e.attempt = a
@@ -439,13 +446,17 @@ func (m *Manager) start(e *entry, keep, probe bool) *attempt {
 	m.changed(e)
 	c := m.connector(e.key.Installation)
 	t, g := e.target, e.grant
+	request := deployProbe{manual: manual}
+	if current, ok := e.link.(*DeployLink); ok {
+		request.current = current.Session
+	}
 	// The attempt counts as unfinished teardown for its profile until run has
 	// published or discarded whatever it connected, so StopProfile can wait.
 	inst := e.key.Installation
 	m.hold(inst)
 	go func() {
 		defer m.release(inst)
-		m.run(ctx, e, a, c, t, g)
+		m.run(context.WithValue(ctx, deployProbeKey{}, request), e, a, c, t, g)
 	}()
 	return a
 }
@@ -477,7 +488,20 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 			m.mu.Unlock()
 		}
 		if err == nil {
-			link, err = c.Connect(ctx, t, g, nil)
+			link, err = c.Connect(ctx, t, g, func(stage deploy.Stage) {
+				if stage != deploy.StageUpdating {
+					return
+				}
+				m.mu.Lock()
+				defer m.unlock()
+				if m.entries[e.key] == e && !m.closed {
+					a.updating, a.keep = true, true
+					e.relayDetails.UpgradeState = deploy.UpgradeUpdating
+					e.relayDetails.UpgradePending = true
+					e.relayDetails.UpgradeReason = ""
+					m.changed(e)
+				}
+			})
 		}
 		<-m.slots
 	case <-ctx.Done():
@@ -491,6 +515,16 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 	wants = e.settle(wants, mark)
 	now := m.clock.Now().UTC()
 	e.attempt = nil
+	var replacement bool
+	details, observed := link.(interface{ MachineDetails() (string, RelayDetails) })
+	if next, ok := link.(*DeployLink); ok {
+		if old, ok := e.link.(*DeployLink); ok {
+			replacement = old.Relay() != next.Relay()
+			if !replacement {
+				link = old // metadata comes from the fresh observation below
+			}
+		}
+	}
 	cancelled := ctx.Err() != nil
 	a.cancel()
 	switch {
@@ -505,8 +539,12 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 		}
 	case cancelled || err != nil && errors.Is(err, context.Canceled):
 		// A link that arrived after the cancel is discarded like one that never came.
-		if link != nil {
+		if link != nil && link != e.link {
 			m.discard(e.key.Installation, link)
+		}
+		if a.updating {
+			e.relayDetails.UpgradeState = deploy.UpgradeDeferred
+			e.relayDetails.UpgradeReason = deploy.UpgradeUnconfirmed
 		}
 		if e.state == Probing {
 			// Only an attempt that still owns the state restores it: a transport loss
@@ -515,12 +553,13 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 		}
 		if a.wake && wants && e.link != nil {
 			// A wake arrived while this attempt unwound: probe the link again at once.
-			m.start(e, true, true)
+			m.start(e, true, true, false)
 		} else if a.wake && wants && e.link == nil && (e.state == NeverChecked || e.retryable) {
 			// A wake arrived while this attempt unwound: check again at once.
 			m.begin(e, true)
 		} else {
 			m.restoreRetry(e, wants) // starting this attempt dropped the retry the live work relies on
+			m.idleIfUnused(e)
 		}
 		m.changed(e)
 		a.err = context.Canceled
@@ -532,6 +571,14 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 			m.discard(e.key.Installation, l)
 		}
 		st, p, retry := classify(err)
+		if errors.Is(err, deploy.ErrRecoveryRequired) {
+			e.relayDetails.UpgradePending = true
+			e.relayDetails.UpgradeState = deploy.UpgradeRecoveryRequired
+			e.relayDetails.UpgradeReason = deploy.UpgradeRecovery
+		} else if e.relayDetails.UpgradeState == deploy.UpgradeUpdating || e.relayDetails.UpgradeState == deploy.UpgradeRecoveryRequired {
+			e.relayDetails.UpgradeState = deploy.UpgradeDeferred
+			e.relayDetails.UpgradeReason = deploy.UpgradeUnconfirmed
+		}
 		e.state, e.problem, e.retryable = st, &p, retry
 		e.lastCheck, e.failedAt = now, now
 		e.everFailed = true
@@ -545,15 +592,17 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 		m.changed(e)
 	default:
 		e.arch, e.relayDetails = "", RelayDetails{}
-		if observed, ok := link.(interface{ MachineDetails() (string, RelayDetails) }); ok {
-			e.arch, e.relayDetails = observed.MachineDetails()
+		if observed {
+			e.arch, e.relayDetails = details.MachineDetails()
 		}
 		e.state, e.problem, e.retryable = Reachable, nil, true
 		e.lastCheck = now
 		m.stopRetry(e)
-		if old := e.link; old != nil && a.probe && !closedLink(old) {
+		if old := e.link; old != nil && a.probe && !replacement && !closedLink(old) {
 			// The check passed: keep the link in use, drop the probe's.
-			m.discard(e.key.Installation, link)
+			if link != old {
+				m.discard(e.key.Installation, link)
+			}
 			link = old
 		} else {
 			if old != nil {
@@ -564,6 +613,9 @@ func (m *Manager) run(ctx context.Context, e *entry, a *attempt, c Connector, t 
 			go m.watch(e, link)
 		}
 		a.link = link
+		if wants && e.relayDetails.retryUpgrade() {
+			m.armRetry(e)
+		}
 		if !wants && e.leases == 0 && a.waiters == 0 {
 			m.armIdle(e)
 		}
@@ -600,7 +652,7 @@ func (e *entry) settle(read bool, mark int) bool {
 
 // restoreRetry re-arms the live retry a cancelled attempt displaced. m.mu is held.
 func (m *Manager) restoreRetry(e *entry, wants bool) {
-	if wants && e.link == nil && e.retry == nil && (e.state == NeverChecked || e.retryable) {
+	if wants && e.retry == nil && (e.link != nil && e.relayDetails.retryUpgrade() || e.link == nil && (e.state == NeverChecked || e.retryable)) {
 		m.armRetry(e)
 	}
 }
@@ -633,6 +685,10 @@ func (m *Manager) watch(e *entry, l Link) {
 func (m *Manager) lost(e *entry, wants bool) {
 	e.link = nil
 	m.stopIdle(e)
+	if e.attempt != nil && e.attempt.updating {
+		m.changed(e)
+		return
+	}
 	now := m.clock.Now().UTC()
 	e.state, e.lastCheck, e.failedAt = Disconnected, now, now
 	e.everFailed = true // an observed loss starts the same cooldown as a failed attempt
@@ -679,9 +735,12 @@ func (m *Manager) retryDue(e *entry, gen int) {
 		return
 	}
 	e.retry, e.nextRetry = nil, time.Time{}
-	if wants && e.link == nil && e.attempt == nil && (e.state == NeverChecked || e.retryable) {
+	switch {
+	case wants && e.link == nil && e.attempt == nil && (e.state == NeverChecked || e.retryable):
 		m.begin(e, true)
-	} else {
+	case wants && e.link != nil && e.attempt == nil && e.relayDetails.retryUpgrade():
+		m.start(e, true, true, false)
+	default:
 		m.changed(e)
 	}
 }
@@ -774,7 +833,7 @@ func (m *Manager) AcquireReady(k Key, identity deploy.Remote) *Lease {
 	m.mu.Lock()
 	defer m.unlock()
 	e := m.entries[k]
-	if m.closed || e == nil || e.state != Reachable || e.grant.Remote != identity || e.link == nil || closedLink(e.link) {
+	if m.closed || e == nil || e.state != Reachable || e.relayDetails.UpgradeBlocked() || e.grant.Remote != identity || e.link == nil || closedLink(e.link) {
 		return nil
 	}
 	e.leases++
@@ -846,6 +905,9 @@ func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, erro
 		// Cancelled while the inventory was read: neither lease nor dial.
 		m.unlock()
 		return nil, ctx.Err(), false
+	case !manual && e.relayDetails.UpgradeBlocked():
+		m.unlock()
+		return nil, ErrRelayUpdating, false
 	case e.link != nil && !manual:
 		e.leases++
 		m.stopIdle(e)
@@ -875,7 +937,7 @@ func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, erro
 			return nil, ErrCoolingDown, false
 		}
 		// What live work wants is not given up because a caller leaves.
-		a = m.start(e, wants, manual && e.link != nil)
+		a = m.start(e, wants, manual && e.link != nil, manual)
 	}
 	a.waiters++
 	m.unlock()
@@ -916,6 +978,9 @@ func (m *Manager) acquireOnce(ctx context.Context, k Key, md mode) (*Lease, erro
 	}
 	if e.link != nil && e.link == a.link && closedLink(e.link) {
 		m.lost(e, e.demand)
+	}
+	if !manual && e.relayDetails.UpgradeBlocked() {
+		return nil, ErrRelayUpdating, false
 	}
 	if e.link == nil || e.link != a.link {
 		return nil, ErrClosed, false

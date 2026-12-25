@@ -775,13 +775,14 @@ const TRUST_ERRORS = {
   stale: "That prompt has changed. Check it and decide again.",
   unconfirmed: "Couldn’t confirm that your answer took effect. Check again below.",
   remote_unreachable: "The machine can’t be reached. Nothing was sent.",
+  relay_updating: "Lunar is updating the relay. Your answer can be sent after it reconnects.",
   remote_machine_changed: "The SSH destination leads to another machine now. Nothing was sent.",
   remote_relay_unsupported: "The relay on the machine is too old to take an answer. Nothing was sent.",
 };
 
 // The banner over a run's transcript. `shownRun` is the run of the view, and
 // `changed` follows a decision that may have changed it.
-function launchBanner(card, shownRun, changed, pinned) {
+function launchBanner(card, shownRun, changed, pinned, relayPaused) {
   const node = el("div", { class: "launch-banner", role: "status", hidden: "" });
   const message = el("p", { class: "notice" });
   let shown = ""; // what the banner says, so that polling keeps its controls
@@ -791,7 +792,7 @@ function launchBanner(card, shownRun, changed, pinned) {
   let timer;
   let last = null;
   let trustStale = false;
-  const stale = (run) => Boolean(run?.remote && (!observing || run.disconnected || run.remote.stop));
+  const stale = (run) => Boolean(run?.remote && (!observing || relayPaused() || run.disconnected || run.remote.stop));
 
   // An answer holds back others to the same prompt until it settles or times
   // out. It is never repeated here: each one sent is a click on the prompt shown.
@@ -963,6 +964,7 @@ function conversation(card, pinned, run) {
     dot(), connectionText, connectionDetails);
   const remoteLocation = el("div", { class: "remote-location", hidden: "" }, machine, directory, connection);
   let snapshot;
+  const relayPaused = () => ["updating", "recovery_required"].includes(snapshot?.upgradeState);
   let readingMachine = false;
   let machineReadAt = 0;
   const mode = el("span", { class: "run-mode", role: "img", hidden: "" });
@@ -992,7 +994,7 @@ function conversation(card, pinned, run) {
   let deciding = null; // the controls of a pending request, while the run is live
   let decidingId = null; // the request they show
   const jump = el("button", { type: "button", class: "jump", hidden: "" }, icon(DOWN, 11, 2, ROUND), "Jump to latest");
-  const banner = launchBanner(card, () => current.run, () => { current.update(); refreshRuns(); }, pinned !== null);
+  const banner = launchBanner(card, () => current.run, () => { current.update(); refreshRuns(); }, pinned !== null, relayPaused);
   const root = el("section", { class: "conversation", "aria-label": "Conversation" },
     el("header", {}, title, details, facts, mode, el("span", { class: "run-state" }, state, took)),
     remoteLocation,
@@ -1024,6 +1026,7 @@ function conversation(card, pinned, run) {
     if (!composing) {
       composing = composer(run, {
         activity: () => activity(current.run),
+        paused: relayPaused,
         ended: (terminal) => {
           if (closed || current.ended || terminal.id !== current.run.id) return;
           current.run = terminal;
@@ -1198,7 +1201,7 @@ function conversation(card, pinned, run) {
       });
       working.before(deciding.root);
     }
-    deciding?.update(current.run, observing);
+    deciding?.update(current.run, observing && !relayPaused());
   }
 
   // Puts what is sent but not recorded yet after the last recorded item.
@@ -1365,11 +1368,13 @@ function conversation(card, pinned, run) {
     setText(directory, remote.cwd);
     directory.title = remote.cwd;
     const label = ended ? "Session ended"
+      : snapshot?.upgradeState === "updating" ? "Updating relay…"
+      : snapshot?.upgradeState === "recovery_required" ? "Relay recovery required"
       : run.disconnected || snapshot?.state === "disconnected" ? "Target offline"
-        : !observing ? "Connection unknown"
-          : snapshot?.connected ? "Connected"
-            : snapshot?.state === "probing" || run.state === "reserved" ? "Connecting"
-              : snapshot ? "Target offline" : "Connection unknown";
+      : !observing ? "Connection unknown"
+      : snapshot?.connected ? "Connected"
+      : snapshot?.state === "probing" || run.state === "reserved" ? "Connecting"
+      : snapshot ? "Target offline" : "Connection unknown";
     connection.dataset.connected = String(label === "Connected");
     setText(connectionText, label);
     const date = (value) => Number.isFinite(Date.parse(value)) ? shortDate(value) : null;
@@ -1392,6 +1397,9 @@ function conversation(card, pinned, run) {
       machines = saved;
       snapshot = machines.find(({ id }) => id === run.remote.machine);
       paintRemote();
+      composing?.refresh();
+      deciding?.update(current.run, observing && !relayPaused());
+      banner.update();
     } catch (error) {
       if (!closed) console.warn(error);
     } finally {

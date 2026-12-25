@@ -166,6 +166,7 @@ const (
 	StageInstalling Stage = "installing"
 	StageStarting   Stage = "starting"
 	StageReady      Stage = "ready"
+	StageUpdating   Stage = "updating"
 )
 
 // Session is a connection to a profile's relay, ready for calls.
@@ -179,22 +180,34 @@ type Session struct {
 	SHA256  string
 	// Installed is set when it was sent now rather than found there.
 	Installed bool
-	// UpgradePending is set when the supervisor that runs is of another build
-	// than the one installed. It is compatible and keeps its conversations. A
-	// Connect after they ended replaces it.
+	// UpgradePending means the upgrade is deferred, underway, or still
+	// requires a confirmed recovery.
 	UpgradePending bool
 	UpgradeReason  UpgradeReason
+	UpgradeState   UpgradeState
 }
 
 // UpgradeReason describes why the requested build is still pending.
 type UpgradeReason string
 
 const (
-	UpgradeBusy        UpgradeReason = "handover_busy"
-	UpgradeUnsupported UpgradeReason = "handover_unsupported"
-	UpgradeUnconfirmed UpgradeReason = "handover_unconfirmed"
-	UpgradeMismatch    UpgradeReason = "build_still_differs"
-	UpgradeRecovery    UpgradeReason = "handover_recovery"
+	UpgradeBusy         UpgradeReason = "handover_busy"
+	UpgradeLegacyBusy   UpgradeReason = "handover_legacy_busy"
+	UpgradeUnsupported  UpgradeReason = "handover_unsupported"
+	UpgradeUnconfirmed  UpgradeReason = "handover_unconfirmed"
+	UpgradeMismatch     UpgradeReason = "build_still_differs"
+	UpgradeRecovery     UpgradeReason = "handover_recovery"
+	UpgradeIncompatible UpgradeReason = "handover_incompatible"
+)
+
+type UpgradeState string
+
+const (
+	UpgradeReady            UpgradeState = "ready"
+	UpgradeUpdating         UpgradeState = "updating"
+	UpgradeDeferred         UpgradeState = "deferred"
+	UpgradeRestored         UpgradeState = "restored"
+	UpgradeRecoveryRequired UpgradeState = "recovery_required"
 )
 
 // RelayVersion is the version of the supervisor that answered.
@@ -364,13 +377,18 @@ func (d *Deployer) Decline(id string) {
 // with ErrNotAuthorized and contacts nothing, and with ErrIdentity when the
 // machine is not the one the grant is for. progress may be nil.
 //
-// When the profile's supervisor is of another build, Connect asks it to make
-// way for the new one, which it does unless conversations are running. In that
-// case the connection is to the supervisor that runs them.
+// A compatible supervisor can transfer live work to the desired build. A
+// legacy supervisor keeps serving until its idle handover is safe.
 //
 // ctx bounds Connect, not the connection. A failure leaves nothing that has to
 // be cleaned up before trying again.
 func (d *Deployer) Connect(ctx context.Context, t Target, g Grant, progress func(Stage)) (*Session, error) {
+	return d.Refresh(ctx, t, g, progress, nil, false)
+}
+
+// Refresh rechecks the grant and artifact and can reuse a transport belonging
+// to this registration. Reuse preserves the remote single-controller guard.
+func (d *Deployer) Refresh(ctx context.Context, t Target, g Grant, progress func(Stage), current *Session, retryFailed bool) (*Session, error) {
 	if err := t.validate(); err != nil {
 		return nil, err
 	}
@@ -417,24 +435,46 @@ func (d *Deployer) Connect(ctx context.Context, t Target, g Grant, progress func
 	progress(StageStarting)
 	s := &Session{Platform: platform, Version: d.Version, SHA256: b.artifact.SHA256, Installed: installed}
 	argv := attachCommand(platform.Home, b, t)
-	if err := d.attach(ctx, t, g.Remote, argv, s); err != nil {
-		return nil, err
+	attach := func() error { return d.attach(ctx, t, g.Remote, argv, s) }
+	if current != nil && current.Conn.Peer().Identity == t.Identity {
+		if status, err := readStatus(ctx, current.Conn); err == nil {
+			s.Conn, s.Status = current.Conn, status
+		} else {
+			current.Conn.Close()
+		}
 	}
-	if s.Status.LiveHandover != nil {
-		s.UpgradePending = true
-		s.UpgradeReason = UpgradeRecovery
-	} else if d.differs(s.Status, b) && !remote.NewerRelayRelease(s.Status.Software, d.Version) {
-		s.UpgradePending = true
-		s.UpgradeReason = handOver(ctx, s.Conn)
-		if s.UpgradeReason == "" {
-			// The old supervisor exits once this connection has ended.
-			s.Conn.Close()
-			if err := d.attach(ctx, t, g.Remote, argv, s); err != nil {
+	if s.Conn == nil {
+		if err := attach(); err != nil {
+			return nil, err
+		}
+	}
+	s.UpgradeState = UpgradeReady
+	switch {
+	case s.Status.LiveHandover != nil:
+		progress(StageUpdating)
+		s.settleLive(ctx, s.Status.LiveHandover.Key)
+		if s.UpgradeState == UpgradeReady && d.differs(s.Status, b) && !remote.NewerRelayRelease(s.Status.Software, d.Version) {
+			s.upgrade(UpgradeDeferred, UpgradeUnconfirmed)
+		}
+	case d.differs(s.Status, b) && !remote.NewerRelayRelease(s.Status.Software, d.Version):
+		if s.Conn.Peer().Has(remote.CapabilityLiveHandover) {
+			if err := s.replaceLive(ctx, progress, attach, retryFailed); err != nil {
 				return nil, err
 			}
-			s.UpgradePending = d.differs(s.Status, b)
-			if s.UpgradePending {
-				s.UpgradeReason = UpgradeMismatch
+		} else {
+			progress(StageUpdating)
+			reason := handOver(ctx, s.Conn)
+			if reason == "" {
+				s.Conn.Close()
+				if err := attach(); err != nil {
+					return nil, err
+				}
+				if d.differs(s.Status, b) && !remote.NewerRelayRelease(s.Status.Software, d.Version) {
+					reason = UpgradeMismatch
+				}
+			}
+			if reason != "" {
+				s.upgrade(UpgradeDeferred, reason)
 			}
 		}
 	}
@@ -477,7 +517,7 @@ func handOver(ctx context.Context, c *remote.Conn) UpgradeReason {
 	}
 	var refusal *remote.Error
 	if errors.As(err, &refusal) && refusal.Code == remote.CodeBusy && refusal.Outcome == remote.NotApplied {
-		return UpgradeBusy
+		return UpgradeLegacyBusy
 	}
 	return UpgradeUnconfirmed
 }
@@ -493,6 +533,7 @@ func (d *Deployer) attach(ctx context.Context, t Target, r Remote, argv []string
 	}
 	cfg := d.Config
 	cfg.Identity = t.Identity
+	cfg.Capabilities = append(append([]string(nil), cfg.Capabilities...), remote.CapabilityLiveHandover)
 	if d.Serve != nil {
 		cfg.Handler = d.Serve(t, r)
 	}
@@ -500,17 +541,24 @@ func (d *Deployer) attach(ctx context.Context, t Target, r Remote, argv []string
 	if err != nil {
 		return attachFailure(ctx, stream, err)
 	}
-	reply, err := conn.Call(ctx, remote.Call{Op: remote.OpStatus})
-	var status remote.Status
-	if err == nil {
-		err = json.Unmarshal(reply.Result, &status)
-	}
+	status, err := readStatus(ctx, conn)
 	if err != nil {
 		conn.Close()
 		return newError(ErrStart, "it did not give its status: "+err.Error(), err)
 	}
 	s.Conn, s.Status = conn, status
 	return nil
+}
+
+func readStatus(ctx context.Context, conn *remote.Conn) (remote.Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	var status remote.Status
+	reply, err := conn.Call(ctx, remote.Call{Op: remote.OpStatus})
+	if err == nil {
+		err = json.Unmarshal(reply.Result, &status)
+	}
+	return status, err
 }
 
 // attached lets a relay that ended by itself be asked why. The protocol closes

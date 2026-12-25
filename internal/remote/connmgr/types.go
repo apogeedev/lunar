@@ -73,7 +73,17 @@ type RelayDetails struct {
 	ExpectedRelayVersion string               `json:"expectedRelayVersion,omitempty"`
 	ExpectedRelayBuild   string               `json:"expectedRelayBuild,omitempty"`
 	UpgradePending       bool                 `json:"upgradePending,omitempty"`
+	UpgradeState         deploy.UpgradeState  `json:"upgradeState,omitempty"`
 	UpgradeReason        deploy.UpgradeReason `json:"upgradeReason,omitempty"`
+}
+
+// UpgradeBlocked reports whether the relay's writable ownership is unsettled.
+func (r RelayDetails) UpgradeBlocked() bool {
+	return r.UpgradeState == deploy.UpgradeUpdating || r.UpgradeState == deploy.UpgradeRecoveryRequired
+}
+
+func (r RelayDetails) retryUpgrade() bool {
+	return r.UpgradeReason == deploy.UpgradeBusy || r.UpgradeReason == deploy.UpgradeLegacyBusy || r.UpgradeReason == deploy.UpgradeUnconfirmed
 }
 
 // Demand is what the profile has on a machine that needs a connection.
@@ -148,8 +158,9 @@ var (
 	// ErrNeedsAction is background work refused because the last failure needs
 	// the user; only a refresh tries again.
 	ErrNeedsAction = errors.New("connmgr: the machine needs the user's action")
-	// ErrCoolingDown is an on-demand request refused to avoid a storm of
-	// attempts after a failure; Refresh does not wait.
+	// ErrRelayUpdating means control calls must wait for relay ownership.
+	ErrRelayUpdating = errors.New("connmgr: relay ownership is unsettled")
+	// ErrCoolingDown is an on-demand request refused during a retry delay.
 	ErrCoolingDown = errors.New("connmgr: the last attempt failed a moment ago")
 )
 

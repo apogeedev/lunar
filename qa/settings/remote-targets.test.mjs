@@ -353,19 +353,37 @@ test("a read of before a change of a tool ended does not count", async () => {
 
 test("relay diagnostics tolerate legacy responses and distinguish same-version builds", () => {
   const legacy = machine("m1");
-  assert.deepEqual(describeMachine(legacy).relay, { running: "", expected: "", notice: "" });
+  assert.deepEqual(describeMachine(legacy).relay, { running: "", expected: "", state: "", notice: "" });
   assert.deepEqual(describeMachine({ ...legacy, relayVersion: "2.0.0" }).relay,
-    { running: "2.0.0", expected: "", notice: "" });
+    { running: "2.0.0", expected: "", state: "", notice: "" });
 
   const pending = { ...legacy, connected: true, relayVersion: "2.0.0", expectedRelayVersion: "2.0.0",
     relayBuild: "a".repeat(64), expectedRelayBuild: "a".repeat(12) + "b".repeat(52), upgradePending: true,
     upgradeReason: "future_reason" };
   assert.deepEqual(describeMachine(pending).relay, {
     running: "2.0.0 · aaaaaaaaaaaaa", expected: "2.0.0 · aaaaaaaaaaaab",
+    state: "deferred",
     notice: "Relay upgrade pending. New sessions on this connection use the running relay build.",
   });
   assert.match(describeMachine({ ...pending, connected: false }).relay.notice, /at the last successful connection/);
   assert.equal(describeMachine({ ...pending, upgradePending: false }).relay.notice, "");
+});
+
+test("relay progress blocks launch while ownership is unsettled and clears when ready", () => {
+  const base = machine("m1");
+  for (const [upgradeState, reason, notice] of [
+    ["updating", "relay_updating", /updating the relay/],
+    ["recovery_required", "recovery_required", /confirm the relay’s recovery/],
+  ]) {
+    const m = describeMachine({ ...base, upgradeState, launch: { allowed: false, reason } });
+    assert.match(m.relay.notice, notice);
+    assert.equal(launchBlock(at("m1"), m).code, reason);
+  }
+  const restored = describeMachine({ ...base, connected: true, upgradeState: "restored" });
+  assert.match(restored.relay.notice, /previous relay was restored/);
+  const ready = describeMachine({ ...base, upgradeState: "ready" });
+  assert.equal(ready.relay.notice, "");
+  assert.equal(launchBlock(at("m1"), ready), null);
 });
 
 test("partial readiness: each runtime stands by itself, signed out apart from missing", () => {

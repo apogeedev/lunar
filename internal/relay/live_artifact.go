@@ -86,6 +86,7 @@ func VerifyLiveArtifact(ctx context.Context, home string, uid int, artifact remo
 		Arch           string
 		Protocol       relayassets.Protocol
 		HandoverFormat remote.LiveHandoverFormat
+		LiveHandover   bool
 	}
 	if err := json.Unmarshal(raw, &info); err != nil {
 		return "", fmt.Errorf("read verified relay metadata: %w", err)
@@ -93,7 +94,7 @@ func VerifyLiveArtifact(ctx context.Context, home string, uid int, artifact remo
 	if info.Name != "lunar-relay" || info.Version != version || info.OS != "linux" || info.Arch != runtime.GOARCH ||
 		info.Protocol.Min < 1 || info.Protocol.Min > info.Protocol.Max ||
 		info.Protocol.Min > remote.MaxProtocol || info.Protocol.Max < remote.MinProtocol ||
-		!info.HandoverFormat.CompatibleWith(format) {
+		!info.LiveHandover || !info.HandoverFormat.CompatibleWith(format) {
 		return "", errors.New("installed relay version, architecture, protocol or state format is incompatible")
 	}
 	current, err := os.Lstat(path)

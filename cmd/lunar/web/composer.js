@@ -210,7 +210,7 @@ const SEND_REFUSED = {
 // `record()` is what the transcript holds (see `place`), which draws the messages given to
 // `show` and leaves out the events from the one given with them on; `sent()` is
 // called just before it is given one sent from here.
-export function composer(first, { activity, ended, record, show, sent }) {
+export function composer(first, { activity, ended, record, show, sent, paused }) {
   const id = first.id;
   let run = first;
   let view = null; // the interaction view last read
@@ -297,11 +297,13 @@ export function composer(first, { activity, ended, record, show, sent }) {
     const label = queued ? "Replace queued" : waits ? "Queue" : "Send";
     send.setAttribute("aria-label", label);
     send.title = `${label} (↵) · ⇧↵ new line`;
-    send.disabled = busy || settling() || !canQueue(view) || !input.value.trim() || !maySend(loadDraft(id), input.value);
-    retry.disabled = busy || !canQueue(view);
+    paintEnd();
+    const held = paused();
+    send.disabled = held || busy || settling() || !canQueue(view) || !input.value.trim() || !maySend(loadDraft(id), input.value);
+    retry.disabled = held || busy || !canQueue(view);
     stop.hidden = !turnActive(run, activity());
-    stop.disabled = busy || !view || offline();
-    for (const node of slots.querySelectorAll("button")) node.disabled = busy;
+    stop.disabled = held || busy || !view || offline();
+    for (const node of slots.querySelectorAll("button")) node.disabled = held || busy;
   }
 
   const offline = () => Boolean(run.remote && (run.disconnected || view?.run?.disconnected || activity() === "disconnected"));
@@ -411,7 +413,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
       try {
         for (const cancel of loadDraft(id).cancels) {
           if (!cancel.held) {
-            if (await own(cancel.op)) await settle(cancel);
+            if (!paused() && await own(cancel.op)) await settle(cancel);
           }
           else if (taken().includes(cancel.op)) change(id, (draft) => cancelled(draft, cancel.op));
         }
@@ -429,7 +431,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
   // Runs one change at a time, then reads what became of it. A task that returns
   // LOST is shown as unconfirmed before that, as the read can take long too.
   async function act(task) {
-    if (busy || over || closed) return;
+    if (busy || over || closed || paused()) return;
     busy = true;
     writes++;
     say("");
@@ -591,7 +593,7 @@ export function composer(first, { activity, ended, record, show, sent }) {
   // `act` does nothing there.
   async function takeOver(cancel) {
     const wanted = () => !closed && loadDraft(id).cancels.some(({ op }) => op === cancel.op);
-    if (!wanted()) return;
+    if (paused() || !wanted()) return;
     if (!(await own(cancel.op))) say(OWNED);
     else if (!over) act(() => claim(cancel)).then(() => { if (!closed && !over) input.focus(); });
     else {
@@ -659,11 +661,11 @@ export function composer(first, { activity, ended, record, show, sent }) {
   }
 
   function paintEnd() {
-    end.disabled = ending || ["acknowledged", "ended"].includes(endState);
+    end.disabled = paused() || ending || ["acknowledged", "ended"].includes(endState);
     const label = endState === "offered" ? orphanQuestion
       : endState === "acknowledged" ? "Stop pending" : "End session";
     if (end.textContent !== label) end.textContent = label;
-    for (const action of orphan?.querySelectorAll("button") ?? []) action.disabled = ending;
+    for (const action of orphan?.querySelectorAll("button") ?? []) action.disabled = paused() || ending;
   }
 
   function observeEnd(next) {
