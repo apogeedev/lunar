@@ -193,6 +193,122 @@ update Lunar or to finish the conversations with the older one. Refused
 handshakes do not count as activity, so an old supervisor still exits when idle
 while a new Lunar keeps trying.
 
+### Live handover
+
+This is a contract for downstream implementation. The current deployer still
+uses only idle handover. Live replacement needs the full negotiated protocol,
+exclusive startup and recovery gates, and state checks before advertisement.
+
+| Controller and running relay | Upgrade behavior |
+| --- | --- |
+| Old controller, live-capable relay | The old controller ignores the optional capability and format. `handover.v1` still refuses live work. |
+| Live-capable controller, `handover.v1` relay | Compare digest when available and use version equality for legacy status without a digest. Use idle-only handover when the builds differ and the running release is eligible. A busy relay keeps serving with `UpgradePending`. |
+| Live-capable controller, relay before `handover.v1` | Keep serving and let ordinary idle exit make way for the new build. |
+| Both live-capable | Consider live handover only for differing verified digests, eligible release order, and a known state contract for both builds. If live handover is ineligible before an attempt, the existing idle rules still apply. |
+
+An identical digest needs no replacement. A newer running release stays in
+place. Unknown state compatibility prevents live takeover even if the
+versions match. An unresolved live attempt must be reconciled before using
+idle handover, attempting another upgrade or starting an arbitrary build.
+
+#### State contract
+
+`relay-state.v1` denotes the entire bidirectional compatibility bundle
+below. Each participating artifact must explicitly attest the bundle it
+supports. Establish the attestation with the actual stored state and runtime
+mix. The SQLite tables have their own initialization and migration logic,
+so opening a database to guess compatibility can already change it. A live
+upgrade permits only changes both artifacts can read and write from the
+handover boundary through rollback. Destructive migrations or one-way
+rewrites are outside the contract.
+
+| Surface | State that must survive |
+| --- | --- |
+| Run store, `runs/db.sqlite` (`internal/runs`) | `runs` and `events`, persisted interactions, input and send claims, opening sends, withdrawals, user answers and decisions, and lineage. Preserve run/card/request bindings, runtime session IDs, state, sequences, source keys, and any recovery-relevant cursor. |
+| Event and command journal, `journal.db` (`internal/relay/journal`) | SQLite database and rollback sidecar, `streams`, `events`, `source_keys`, `operations`, `operation_targets`, `board_copies` and `board_notes`. Preserve generation, cursor token, sequence and acknowledgement floor, source-key deduplication, sealing, exact command outcomes and launch-bound pending work. Preserve note IDs, delivery order and offline copy state. |
+| Worker and tmux identity | Same private socket, server PID and start time, session and pane IDs, pane PID, worker PID and start time, and per-run claim file (PID and start time or `fenced`). Reconcile against those identities without restarting, killing, reparenting or relaunching a run. |
+| Runtime adapters | Preserve Codex effective home and fork files in `runs/codex/<run>/`, rollout JSONL and serialized observation cursor, including session, dialogue/decision identity and event deduplication. Preserve OpenCode's `runs/opencode/<run>/` state, credential, authenticated loopback process and session/event API, including sent-decision evidence. Adapter hook or event producers and parsers must remain compatible with already-running workers. Unsupported runtime state prevents takeover. |
+| Agent-side bdd | Keep `bdd/<run>/bin/bdd`, the absolute executable embedded in its script, `LUNAR_BDD`, and the private no-board workspace. Keep the referenced executable installed until nothing uses it, even after rollback or another upgrade. Preserve `session.json` socket, run, generation and token, and the local bdd request/answer protocol. Keep token validation and board routing scoped to that live run. |
+| Namespace and sockets | Preserve the private root, `identity.json`, UID and lock inode. Keep the established locations of `relay.sock`, `link.sock`, `bdd.sock`, and the tmux socket, including layouts redirected under the temporary root. The recovery holder recreates its listeners safely. |
+| SSH forwarding | Preserve the stable `lunar-auth` path in live processes' environments. Forwarding availability is re-established with a fresh validated attach using the same UID/profile checks. Existing proxy streams can close and forwarding can be unavailable until reconnect. The old attach's endpoint or credential is never copied into a handover record. |
+
+#### Admission and recovery
+
+1. The source checks identity, the installed target and rollback artifact,
+   state compatibility, and storage health. It reserves one attempt under the
+   command and connection admission gate. Refuse if another controller is
+   attached or handshaking, or if launch, input, stop, decisions, board
+   requests, setup, sign-in, or other side effects cannot safely drain.
+2. While preparing, the source fences new side effects, including background
+   work that writes or sends to a pane. Run processes continue independently.
+   Finish in-flight effects with durable certainty or refuse before release.
+   Park recorders, flush state, and persist the exact key, deadline and
+   `prepared` phase before replying. Read-only status remains available.
+   A cancel, expiry or owner disconnect before the commit point records a
+   terminal `cancelled` or `expired` phase once source-side resumption is
+   safe and reopens the gate. If the source dies before release commits, only
+   a fresh instance of that exact source artifact may recover a durable
+   prepared attempt. It records `rolled_back` on successful recovery.
+3. Under the gate, the source rechecks ownership, deadline, installation,
+   compatibility and drain, then durably records `released`. This is the
+   commit point. The source stops listeners, workers and writes before the
+   successor gets permission to use the state. The namespace flock excludes
+   unrelated starts throughout the transition. A private marker on its own
+   cannot fence a legacy binary that ignores it. A design that passes a held
+   flock descriptor must preserve the lock inode and avoid the existing
+   explicit `LOCK_UN` cleanup on the shared descriptor. If exclusive startup
+   cannot be enforced against ordinary attach, restart and uninstall paths,
+   the live path must stay disabled.
+4. The authorized target validates the release record and both artifacts,
+   takes exclusive supervisor duties, and opens the existing stores. Restore
+   run/worker bindings, reconcile already-journaled operations, resume
+   recorders at durable cursors, and restore board and attach listeners before
+   recording `recovered` and accepting new side effects. Replays use existing
+   operation IDs and event cursors. A claimed delivery is never resent merely
+   because its acknowledgement was lost.
+5. If recovery fails, keep admission closed. The exact verified source
+   executable may recover as a fresh instance only after the target has
+   stopped accessing the state and the source can read and write everything
+   the target left. It uses the same recovery gates and records
+   `rolled_back` before reopening admission. If these conditions cannot be
+   proved, record `blocked` when possible and keep the state for recovery.
+   A timeout on either side provides no permission to start another writer.
+
+Persist transitions before reporting them. Retain the attempt binding and
+terminal result across reconnects and process exits while a controller may
+still reconcile. Reusing a terminal attempt ID cannot reserve again. A
+prepare response lost before release can be queried, or retried unchanged on
+its owning connection. After a release response is lost, query the exact
+attempt through an authenticated reconnection. Only the live holder matching
+the recorded `recovered` or `rolled_back` result can confirm readiness at
+that boundary. Resume operation retries against that holder using their
+original IDs. Missing or conflicting evidence leaves the attempt unresolved.
+
+#### Local fixtures for the implementation
+
+Use isolated temporary relay homes and synthetic runtimes. The protocol unit
+fixtures exercise compatibility, bindings, deadlines, and competing
+controllers. The existing `TestUpgrade`, `TestUpgradeFromBeforeHandover`,
+`TestHandover` and `TestHandoverAndLaunches` cover the legacy behavior.
+Downstream takeover fixtures should cover these transition points.
+
+- Hold a worker live with an outstanding input, an unacknowledged journal
+  event and a queued board note. Compare run, worker and pane identity across
+  supervisors. Resume from the old cursor, settle the input once, and deliver
+  the queued note once under its original ID and order. Execute the existing
+  bdd shim and verify the stable auth path receives only a fresh valid binding.
+- Race two controllers and an ordinary attach with prepare and release.
+  Assert that a competing call cannot alter the reservation, and that no
+  unrelated starter takes ownership during release or recovery.
+- Drop replies after durable prepare, release and recovery. Kill each
+  participant immediately before and after the release record. Check expiry,
+  cancellation, exact-target recovery, exact-source rollback, and refusal
+  when storage or compatibility cannot be verified. Assert there is at most
+  one writer and that a legacy starter cannot bypass the fence.
+- Vary source instance, profile, machine, artifact digest, format, attempt
+  ID and executable lookup. Check that stale or malformed requests leave the
+  live session usable and that legacy peers still take the idle-only path.
+
 ## Attach contract
 
 The controller runs this fixed command over SSH, with no other input:

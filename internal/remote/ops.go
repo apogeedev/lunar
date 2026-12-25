@@ -220,6 +220,8 @@ type Status struct {
 	// Storage is the state of the relay's record of events. An older relay
 	// leaves it out.
 	Storage *Storage `json:"storage,omitempty"`
+	// HandoverFormat is set only by relays that support the live contract.
+	HandoverFormat LiveHandoverFormat `json:"handoverFormat,omitempty"`
 }
 
 // States of a relay's storage.

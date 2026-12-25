@@ -1154,7 +1154,7 @@ func TestNewer(t *testing.T) {
 		{"lunar-relay/1.10.0", "1.9.0", true}, {"lunar-relay/1.0.0", "1.0.0", false}, {"lunar-relay/1.0.0", "1.0.1", false},
 		{"lunar-relay/dev", "1.0.0", false}, {"lunar-relay/2.0.0", "dev", false}, {"", "1.0.0", false},
 	} {
-		if got := newer(tc.software, tc.version); got != tc.want {
+		if got := remote.NewerRelayRelease(tc.software, tc.version); got != tc.want {
 			t.Errorf("newer(%q, %q) = %v", tc.software, tc.version, got)
 		}
 	}

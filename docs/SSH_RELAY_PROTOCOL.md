@@ -221,6 +221,77 @@ of one version apart. A relay advertises capability `handover.v1` when it serves
 `operation.status` answers `storage_failed` with outcome `unknown`, never
 `not_found`, when the relay cannot read its record.
 
+### Live handover contract (reserved)
+
+The optional `handover.live.v1` capability and `relay.handover_live` operation
+are reserved. Current builds neither advertise the capability nor serve the
+operation. Both endpoints must advertise it in the handshake before using it.
+The relay supplies its state contract as optional `Status.handoverFormat`.
+Protocol version 1 and the existing `handover.v1` operation keep their meanings.
+
+The call takes `LiveHandoverArgs` and returns `LiveHandoverResult` in
+`Reply.Result`. Omit `Call.Run` and `Call.Operation`. Wire message IDs
+correlate replies on one connection. All four actions use the same
+`LiveHandoverKey` across connections and supervisor instances.
+
+| Field | Binding |
+| --- | --- |
+| `key.attempt` | Fresh random 128-bit ID encoded as 32 lowercase hex digits |
+| `key.source` | Profile installation and machine identity from the handshake, current supervisor instance, and its artifact |
+| `key.target` | Verified installed release label (`lunar-relay/<version>`) and executable SHA-256 in lowercase hex |
+| `key.format` | Known bidirectional state format verified for both artifacts |
+| `deadline` | UTC instant in RFC 3339 for `prepare` only, after the source's current time and at most two minutes ahead |
+
+The controller checks that the source identity, instance and software agree
+with the negotiated peer and that its status supplies a digest. The source
+checks the binding against its own namespace, instance and executable before
+admitting an attempt. It resolves the target through the trusted install
+store, checking architecture, release label, digest, format, and common
+protocol independently of the request. The request carries no path,
+arguments, environment, PID, lock descriptor, or credential. The verified
+artifact must be the one actually executed. A format attestation applies to
+that digest. Version equality and digest equality carry no state guarantee.
+
+| `action` | Handling |
+| --- | --- |
+| `prepare` | Reserves and drains the source for this attempt. An identical retry on the owning connection observes the same reservation and deadline. |
+| `release` | Commits exclusive release of supervisor duties for the prepared attempt. Only the owning connection may request it. |
+| `cancel` | Cancels a prepared reservation on the owning connection, before release is committed. |
+| `status` | Reads the exact attempt's recorded phase and accepted deadline. Available to authenticated controllers of the same namespace, including after reconnect. |
+
+Reservation ownership comes from the original validated connection. Knowing
+the attempt ID grants no mutation rights. Transport cancellation cancels the
+wait for a reply. An expired reservation or disconnect before release commits
+causes the source to abandon it. Once release commits, timeout, disconnect,
+and cancel cannot return ownership to that source instance. Status is
+independent of the ordinary run-command operation journal and carries no run
+credentials.
+
+Refusals before any effect on the attempt use `not_applied`. Use
+`invalid_args` for malformed bindings, actions and deadlines,
+`unsupported_op` when the capability is absent, `handover_identity` for a
+wrong binding or unverified artifact, `handover_format` for unsupported state,
+`handover_same_build` for identical executable bytes, and `handover_newer`
+for a newer running release. Use `busy` when another controller or admission
+owns the gate, an operation is in flight, or workers or local sockets cannot
+be drained safely. Use `handover_stale` for an unknown attempt or one outside
+the requested mutation's phase and `handover_expired` when its deadline has
+passed. If storage or transport failure prevents determining the outcome,
+return or treat it as `unknown` and reconcile with `status`.
+
+The result echoes the key and accepted deadline. `released` means release is
+committed. It may be observed before the source has closed its last handles.
+Only `recovered` confirms successful recovery, with `holder` naming the
+current holder of the same namespace, a new instance, and the exact target
+artifact. `rolled_back` supplies the same evidence for a fresh instance of
+the exact source artifact. A controller compares this evidence with the
+actual handshake and status on reconnection. A different attempt, unrelated
+instance, missing record, unknown phase or lost connection provides no
+positive recovery evidence. The [supervisor contract](SSH_RELAY_SUPERVISOR.md#live-handover)
+defines when admission resumes.
+
+### Runs
+
 A relay advertises capability `runs.v1` when it serves `run.launch` and
 `run.stop`. `LaunchArgs` needs `cwd`, `runtime` and `mode` (`auto` or `yolo`,
 fixed for the run). For a fresh launch, omit `start` or send `fresh`, put the

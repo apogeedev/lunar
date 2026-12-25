@@ -28,8 +28,6 @@ import (
 	"io"
 	"maps"
 	"path"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -188,7 +186,9 @@ type Session struct {
 }
 
 // RelayVersion is the version of the supervisor that answered.
-func (s *Session) RelayVersion() string { return strings.TrimPrefix(s.Status.Software, softwarePrefix) }
+func (s *Session) RelayVersion() string {
+	return strings.TrimPrefix(s.Status.Software, remote.RelaySoftwarePrefix)
+}
 
 // Deployer installs relays and connects to them. It is safe for concurrent use.
 type Deployer struct {
@@ -230,10 +230,8 @@ type build struct {
 	dir      string // its directory in installRoot
 }
 
-var versionPattern = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$`)
-
 func (d *Deployer) build(arch string) (build, error) {
-	if !versionPattern.MatchString(d.Version) {
+	if !remote.ValidRelayRelease(d.Version) {
 		return build{}, newError(ErrAssets, fmt.Sprintf("%q is not a version", d.Version), nil)
 	}
 	a, err := d.Assets.Artifact(arch)
@@ -410,7 +408,7 @@ func (d *Deployer) Connect(ctx context.Context, t Target, g Grant, progress func
 	if err := d.attach(ctx, t, g.Remote, argv, s); err != nil {
 		return nil, err
 	}
-	if d.differs(s.Status, b) && !newer(s.Status.Software, d.Version) {
+	if d.differs(s.Status, b) && !remote.NewerRelayRelease(s.Status.Software, d.Version) {
 		s.UpgradePending = true
 		if handOver(ctx, s.Conn) {
 			// The old supervisor exits once this connection has ended.
@@ -444,43 +442,7 @@ func (d *Deployer) differs(st remote.Status, b build) bool {
 	if st.Build != "" {
 		return st.Build != b.artifact.SHA256
 	}
-	return st.Software != softwarePrefix+d.Version
-}
-
-const softwarePrefix = "lunar-relay/"
-
-// newer reports whether software names a release after version, which this Lunar
-// must not replace: it does not know what that one records. Development
-// versions have no order.
-func newer(software, version string) bool {
-	a, ok := numbers(strings.TrimPrefix(software, softwarePrefix))
-	b, ok2 := numbers(version)
-	if !ok || !ok2 {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return a[i] > b[i]
-		}
-	}
-	return false
-}
-
-func numbers(version string) (n [3]int, ok bool) {
-	version, _, _ = strings.Cut(version, "+")
-	version, _, _ = strings.Cut(version, "-")
-	parts := strings.Split(version, ".")
-	if len(parts) != len(n) {
-		return n, false
-	}
-	for i, p := range parts {
-		v, err := strconv.Atoi(p)
-		if err != nil || v < 0 {
-			return n, false
-		}
-		n[i] = v
-	}
-	return n, true
+	return st.Software != remote.RelaySoftwarePrefix+d.Version
 }
 
 // handOver asks the relay to make way, and reports whether it agreed. When in

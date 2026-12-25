@@ -881,6 +881,17 @@ func TestHandover(t *testing.T) {
 	if !conn.Peer().Has(remote.CapabilityHandover) {
 		t.Fatal("the capability is not advertised")
 	}
+	if conn.Peer().Has(remote.CapabilityLiveHandover) {
+		t.Fatal("advertised live handover without a handler")
+	}
+	if _, err := conn.Call(ctx, remote.Call{Op: remote.OpLiveHandover}); err == nil {
+		t.Fatal("accepted live handover without a handler")
+	} else {
+		var e *remote.Error
+		if !errors.As(err, &e) || e.Code != remote.CodeUnsupportedOp || e.Outcome != remote.NotApplied {
+			t.Fatalf("unimplemented live handover: %v", err)
+		}
+	}
 	handover := func(what string, want bool) {
 		t.Helper()
 		_, err := conn.Call(ctx, remote.Call{Op: remote.OpHandover})
