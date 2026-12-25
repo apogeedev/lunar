@@ -56,6 +56,7 @@ var sshRemedies = map[string]string{
 	"permission":              "fix_machine",
 	"noexec":                  "fix_machine",
 	"unsafe_path":             "fix_machine",
+	"recovery_required":       "refresh",
 	"directory_absent":        "edit_directory",
 	"directory_not_directory": "edit_directory",
 	"directory_inaccessible":  "edit_directory",

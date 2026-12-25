@@ -379,6 +379,11 @@ test("relay progress blocks launch while ownership is unsettled and clears when 
     assert.match(m.relay.notice, notice);
     assert.equal(launchBlock(at("m1"), m).code, reason);
   }
+  const incompatible = describeMachine({ ...base, connected: true, upgradeState: "deferred",
+    upgradePending: true, upgradeReason: "handover_incompatible" });
+  assert.equal(incompatible.availability, "online");
+  assert.match(incompatible.relay.notice, /state format can’t be safely transferred/);
+  assert.equal(launchBlock(at("m1"), incompatible), null);
   const restored = describeMachine({ ...base, connected: true, upgradeState: "restored" });
   assert.match(restored.relay.notice, /previous relay was restored/);
   const ready = describeMachine({ ...base, upgradeState: "ready" });
@@ -615,6 +620,9 @@ test("an action cancelled during the check that follows ends as cancelled for al
 test("failures are short words, never the server's own", () => {
   const p = describeProblem({ code: "authentication", detail: "secret", guidance: "secret", remedy: "open_terminal", retry: false }, "lab");
   assert.deepEqual([p.command, JSON.stringify(p).includes("secret")], ["ssh lab", false]);
+  const recovery = describeProblem({ code: "recovery_required", remedy: "refresh", retry: false });
+  assert.deepEqual(recovery, { code: "recovery_required", remedy: "refresh", retry: false,
+    message: "Lunar couldn’t confirm the relay’s recovery. Refresh the connection to check again." });
   for (const code of ["constructor", "new_code"]) assert.equal(describeProblem({ code, detail: "secret" }).code, "unknown");
   assert.ok(!JSON.stringify(describeError(Object.assign(new Error("secret"), { code: "new_code", detail: "secret" }))).includes("secret"));
   assert.equal(describeError(new DOMException("x", "AbortError")), null);

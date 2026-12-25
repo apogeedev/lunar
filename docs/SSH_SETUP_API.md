@@ -441,6 +441,7 @@ first three. For `plan_changed` the package lists may have been refreshed:
 | `fix_machine` | What `guidance` says, on the machine | `disk_full`, `permission`, `noexec`, `unsafe_path` |
 | `reinstall_lunar`, `update_lunar` | | `assets`; `incompatible` with a newer relay |
 | `finish_conversations` | End them with the older Lunar | `incompatible` with an older relay |
+| `refresh` | Refresh the connection to check relay recovery. Automatic retries are paused. | `recovery_required` |
 | `retry` | Try again | `transfer`, `start`, `install`, `connection_lost`, `machine_changed`, `internal` |
 
 ## For the code that launches

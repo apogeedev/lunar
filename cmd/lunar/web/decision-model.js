@@ -102,6 +102,8 @@ const FAILURES = {
   invalid: "The runtime can’t take that answer. Nothing was sent, and your entries are kept.",
   unconfirmed: "Couldn’t confirm this answer. One may already have been sent, so check the conversation.",
   run_not_found: "That session no longer exists. Nothing was sent.",
+  relay_updating: "Lunar is checking relay ownership. Nothing was sent, and your entries are kept.",
+  recovery_required: "Lunar couldn’t confirm relay recovery. Nothing was sent, and your entries are kept.",
   remote_unreachable: "The machine can’t be reached. Nothing was sent, and your entries are kept.",
   remote_machine_changed: "The SSH destination leads to another machine now. Nothing was sent, and your entries are kept.",
   remote_relay_unsupported: "The relay on the machine is too old to take an answer. Nothing was sent, and your entries are kept.",

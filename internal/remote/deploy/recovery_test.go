@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"slices"
-
 	"strings"
 	"sync"
 	"testing"
@@ -114,6 +113,40 @@ func TestConfirmLiveRecoveryOnReconnect(t *testing.T) {
 				t.Fatalf("upgrade diagnostics: %+v, want %s", s, want)
 			}
 		})
+	}
+}
+
+func TestLiveUpgradeRejectsIncompatibleState(t *testing.T) {
+	id := remote.Identity{Installation: "install", Machine: "machine"}
+	const software = "lunar-relay/2.0.0"
+	client, server := net.Pipe()
+	defer server.Close()
+	accepted := make(chan error, 1)
+	go func() {
+		_, err := remote.Accept(t.Context(), server, remote.Config{Identity: id, Instance: "source", Software: software,
+			Capabilities: []string{remote.CapabilityLiveHandover}, Handler: remote.HandlerFunc(func(context.Context, remote.Call) (remote.Reply, error) {
+				t.Error("incompatible state sent a handover request")
+				return remote.Reply{}, errors.New("unexpected request")
+			})})
+		accepted <- err
+	}()
+	conn, err := remote.Dial(t.Context(), client, remote.Config{Identity: id, Capabilities: []string{remote.CapabilityLiveHandover}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := <-accepted; err != nil {
+		t.Fatal(err)
+	}
+	s := Session{Conn: conn, Version: "2.0.0", SHA256: strings.Repeat("b", 64), Status: remote.Status{
+		Instance: "source", Software: software, Build: strings.Repeat("a", 64), HandoverFormat: "relay-state.future",
+	}}
+	err = s.replaceLive(t.Context(), func(Stage) { t.Error("entered update progress") }, func() error {
+		return errors.New("attempted to reattach")
+	}, false)
+	if err != nil || s.UpgradeState != UpgradeDeferred || s.UpgradeReason != UpgradeIncompatible ||
+		!s.UpgradePending || s.Conn != conn || conn.Err() != nil {
+		t.Fatalf("incompatible relay was not preserved: %+v, %v", s, err)
 	}
 }
 

@@ -96,6 +96,10 @@ test("delivery and resolution never claim more than was confirmed", () => {
   assert.match(closedState("").text, /can’t be reached now/);
   assert.equal(closedState("unknown").text, deliveryState("unknown").text);
   assert.match(failureText("remote_unreachable"), /Nothing was sent/);
+  for (const code of ["relay_updating", "recovery_required"]) {
+    assert.match(failureText(code), /Nothing was sent, and your entries are kept/);
+  }
+  assert.notEqual(failureText("relay_updating"), failureText("recovery_required"));
   const heading = (type, resolved) => resolvedHeading("claude", { type, questions: type === "question" ? [{ options }] : undefined }, resolved);
   assert.equal(heading("question", { error: "x" }), "Question · not confirmed");
   assert.equal(heading("question", { outcome: "rejected" }), "Question · rejected");

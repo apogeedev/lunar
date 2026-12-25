@@ -775,7 +775,8 @@ const TRUST_ERRORS = {
   stale: "That prompt has changed. Check it and decide again.",
   unconfirmed: "Couldn’t confirm that your answer took effect. Check again below.",
   remote_unreachable: "The machine can’t be reached. Nothing was sent.",
-  relay_updating: "Lunar is updating the relay. Your answer can be sent after it reconnects.",
+  relay_updating: "Lunar is checking relay ownership. Nothing was sent.",
+  recovery_required: "Lunar couldn’t confirm relay recovery. Nothing was sent.",
   remote_machine_changed: "The SSH destination leads to another machine now. Nothing was sent.",
   remote_relay_unsupported: "The relay on the machine is too old to take an answer. Nothing was sent.",
 };

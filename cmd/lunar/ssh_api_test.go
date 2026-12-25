@@ -353,6 +353,80 @@ func TestSSHMachineRelayDiagnosticsJSON(t *testing.T) {
 	}
 }
 
+func TestSSHRelayRecoveryRefusesLaunchAndControlsUntilRefresh(t *testing.T) {
+	l := newSSHLab(t)
+	var phase atomic.Int32
+	l.relay = func(target deploy.Target) (connmgr.Link, error) {
+		details := connmgr.RelayDetails{UpgradeState: deploy.UpgradeReady}
+		switch phase.Load() {
+		case 1:
+			details.UpgradeState, details.UpgradePending = deploy.UpgradeUpdating, true
+		case 2:
+			return nil, &deploy.Error{Kind: deploy.ErrRecoveryRequired}
+		}
+		return &labLink{lab: l, destination: target.Destination, home: l.home, done: make(chan struct{}), details: details}, nil
+	}
+	p := browserPage(t, t.TempDir(), l)
+	v := p.confirm(p.until(p.add("~/work/app").ID, setupConfirm), `"relay":true,"board":true`)
+	machine := "/api/ssh/machines/" + string(v.Machine)
+	refresh := machine + "/refresh"
+	check := machine + "/folders/" + string(v.Target.ID) + "/check"
+	phase.Store(1)
+	p.do("POST", refresh, "", http.StatusOK, nil)
+
+	run, err := p.app.Runs.ReserveRemote(t.Context(), runs.Spec{CardID: "c1", Runtime: "claude"}, runs.RemoteTarget{
+		Installation: p.app.ssh.installation, Machine: string(v.Machine), Target: string(v.Target.ID), Label: "app", Cwd: v.Path,
+	}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.app.Runs.ObserveRemote(t.Context(), run.ID, "source", remote.RunStatus{
+		Run: run.Remote.Ref(run.ID), Operation: run.Remote.Operation, State: remote.RunReady,
+		Prompts: remote.Prompts{Request: "approval"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.app.Runs.Append(t.Context(), run.ID, "request-1", runs.EventRequest, json.RawMessage(`{"id":"approval","type":"approval"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []string{"relay_updating", "recovery_required"} {
+		if reason == "recovery_required" {
+			phase.Store(2)
+			p.do("POST", refresh, "", http.StatusOK, nil)
+		}
+		m := p.machines()[0]
+		if m.Launch.Allowed || m.Launch.Reason != reason || !m.UpgradePending {
+			t.Fatalf("launch during %s: %+v", reason, m)
+		}
+		if reason == "recovery_required" && (m.State != connmgr.ActionNeeded || m.Problem == nil ||
+			m.Problem.Code != reason || m.Problem.Remedy != "refresh" || m.Problem.Retry || !m.NextRetry.IsZero()) {
+			t.Fatalf("recovery problem: %+v", m)
+		}
+		p.refused("POST", check, "{}", http.StatusConflict, "relay_updating")
+		p.refused("POST", "/api/runs/"+run.ID+"/requests/approval", `{"decision":"approve"}`, http.StatusConflict, "relay_updating")
+		p.refused("POST", "/api/runs/"+run.ID+"/interrupt", `{"request":"approval"}`, http.StatusConflict, "relay_updating")
+		p.refused("POST", "/api/runs/"+run.ID+"/end", "", http.StatusConflict, "relay_updating")
+	}
+	decisions, err := p.app.Runs.Decisions(t.Context(), run.ID)
+	if err != nil || len(decisions) != 0 {
+		t.Fatalf("refused controls recorded decisions: %v, %v", decisions, err)
+	}
+	if pending, err := p.app.Runs.Pending(t.Context(), run.ID); err != nil || pending == nil {
+		t.Fatalf("refused controls lost the pending approval: %v, %v", pending, err)
+	}
+	if _, err := p.app.Runs.OrphanRemote(t.Context(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	phase.Store(0)
+	var m sshMachine
+	p.do("POST", refresh, "", http.StatusOK, &m)
+	if !m.Launch.Allowed || !m.Connected || m.UpgradeState != deploy.UpgradeReady || m.UpgradePending ||
+		m.UpgradeReason != "" || m.Problem != nil || !m.NextRetry.IsZero() {
+		t.Fatalf("progress remained after recovery: %+v", m)
+	}
+	p.do("POST", check, "{}", http.StatusNoContent, nil)
+}
+
 func (p *sshPage) launch(id board.TargetID) error {
 	_, err := p.app.ssh.PrepareLaunch(context.Background(), id)
 	return err

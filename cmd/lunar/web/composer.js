@@ -199,7 +199,14 @@ const OWNED = "Another open tab is still handling that cancel, so its text will 
 
 const LOST = "lost"; // a send whose request was not answered
 
+const RELAY_PAUSED = {
+  relay_updating: "Lunar is checking relay ownership.",
+  recovery_required: "Lunar couldn’t confirm relay recovery.",
+};
+
 const SEND_REFUSED = {
+  relay_updating: `${RELAY_PAUSED.relay_updating} Nothing was sent, and your text is kept.`,
+  recovery_required: `${RELAY_PAUSED.recovery_required} Nothing was sent, and your text is kept.`,
   stale: "The agent’s request changed before this arrived. Check it, then send again.",
   conflict: "The queued message changed elsewhere or was already sent. Check before sending again.",
   invalid: "This can’t be sent: it holds control characters or is too long.",
@@ -615,6 +622,7 @@ export function composer(first, { activity, ended, record, show, sent, paused })
       console.warn(error);
       if (error.code === "queued") return error.code;
       say(error.code === "stale" ? "Nothing was interrupted: the turn or its request changed."
+        : Object.hasOwn(RELAY_PAUSED, error.code) ? `${RELAY_PAUSED[error.code]} The interrupt wasn’t sent, and your text is kept.`
         : error.code === "not_sent" ? "The interrupt wasn’t sent. Try again."
         : error.code === "remote_unreachable" ? "The machine can’t be reached. Nothing was interrupted."
         : error.code === "remote_machine_changed" ? "The SSH destination leads to another machine now. Nothing was interrupted."

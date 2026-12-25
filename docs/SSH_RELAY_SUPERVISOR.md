@@ -41,7 +41,7 @@ Without `-X main.Version`, the version is `dev`. `lunar-relay version` prints
 one JSON object:
 
 ```json
-{"name":"lunar-relay","version":"1.0.0","commit":"ae5f372276a5","protocol":{"min":1,"max":1},"os":"linux","arch":"arm64","handoverFormat":"relay-state.v1"}
+{"name":"lunar-relay","version":"1.0.0","commit":"ae5f372276a5","protocol":{"min":1,"max":1},"os":"linux","arch":"arm64","handoverFormat":"relay-state.v1","liveHandover":true}
 ```
 
 The supervisor gives `lunar-relay/<version>` as `software` in its `welcome` and
@@ -171,11 +171,13 @@ session, err := d.Connect(ctx, target, grant, progress)
 
 ### Upgrades
 
-Installing another version does not touch the supervisor that runs. After
-connecting, `Connect` compares its `build` with the installed one. If they differ,
-and it is not of a newer release, `Connect` calls `relay.handover`. The supervisor
-agrees only with no live work, no run whose record is incomplete, no unsettled
-operation and no other controller. A `run.launch` or `run.stop` either was
+Installing another version leaves the running supervisor in place. On connection
+and refresh, Lunar compares its `build` with the installed one and keeps newer
+releases. Lunar requests live handover when both peers support it and the builds
+and state format are compatible. For an eligible older supervisor with only
+`handover.v1`, Lunar calls `relay.handover`. The supervisor agrees when all run
+records are complete and there is no live work, unsettled operation or other
+controller. A `run.launch` or `run.stop` either was
 admitted first, and then the handover is refused, or it comes after and is
 answered `busy`/`not_applied` (or with its outcome, if it is a repeated one). The
 supervisor then unlinks its socket at once and exits when the caller has
@@ -196,16 +198,17 @@ while a new Lunar keeps trying.
 
 ### Live handover
 
-This is a contract for downstream implementation. The current deployer still
-uses only idle handover. Live replacement needs the full negotiated protocol,
-exclusive startup and recovery gates, and state checks before advertisement.
+Production Linux attach enables live handover with the artifact verifier and
+inherited-lock launcher. Deployment negotiates the capability and verifies the
+running build, supervisor identity, and state format before requesting a live
+replacement.
 
 | Controller and running relay | Upgrade behavior |
 | --- | --- |
 | Old controller, live-capable relay | The old controller ignores the optional capability and format. `handover.v1` still refuses live work. |
 | Live-capable controller, `handover.v1` relay | Compare digest when available and use version equality for legacy status without a digest. Use idle-only handover when the builds differ and the running release is eligible. A busy relay keeps serving with `UpgradePending`. |
 | Live-capable controller, relay before `handover.v1` | Keep serving and let ordinary idle exit make way for the new build. |
-| Both live-capable | Consider live handover only for differing verified digests, eligible release order, and a known state contract for both builds. If live handover is ineligible before an attempt, the existing idle rules still apply. |
+| Both live-capable | Attempt live handover for differing verified digests, eligible release order, and a known state contract for both builds. Incompatible state leaves the current relay serving and defers the upgrade without an automatic retry. |
 
 An identical digest needs no replacement. A newer running release stays in
 place. Unknown state compatibility prevents live takeover even if the
@@ -221,8 +224,8 @@ admission after the checkpoint writer has stopped. A prepared attempt and its
 terminal phase are recorded in the journal's `live_handover` table. If the
 terminal write fails after preparation, the source resumes serving and blocks
 further live attempts, legacy handover, uninstall quiesce and idle exit.
-The live handler is available to explicitly configured internal callers.
-Production attach and deployment continue to use idle handover.
+Production attach configures the live handler. An attach during recovery can
+start only the artifact selected by the journal under the supervisor lock.
 
 | Work | Effect on preparation |
 | --- | --- |
@@ -346,9 +349,9 @@ The internal path accepts a verifier and a target launcher through
 `LiveHandoverOptions`. `VerifyLiveArtifacts` checks both versioned executables
 before a drain and `VerifyLiveArtifact` checks the selected recovery executable.
 The launcher passes the held flock descriptor to the target, which calls
-`relay.RecoverLive` before reporting readiness. The production deployer still
-uses idle handover. Automatic live rollout requires wiring the verified launcher
-and ensuring that a legacy attach cannot start a process during recovery.
+`relay.RecoverLive` before reporting readiness. The production deployer reconnects
+and checks the journal and serving supervisor to confirm replacement or rollback.
+An unresolved attempt fences ordinary startup.
 
 The replacement fixture covers success, launcher loss in the ownership gap,
 an unsupported target runtime during reconciliation, and a successful target

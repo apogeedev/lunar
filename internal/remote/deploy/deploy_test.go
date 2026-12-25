@@ -582,6 +582,24 @@ func TestRebuildOfSameVersion(t *testing.T) {
 	}
 }
 
+func TestRefreshWithSameDigestKeepsTransport(t *testing.T) {
+	m := newMachine(t, "x86_64")
+	d := m.deployer("1.0.0", relays(t, "1.0.0"))
+	current := mustConnect(t, d, profileP)
+	var stages []Stage
+	refreshed, err := d.Refresh(t.Context(), target(profileP), d.granted(profileP),
+		func(stage Stage) { stages = append(stages, stage) }, current, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { refreshed.Conn.Close() })
+	if refreshed.Conn != current.Conn || refreshed.Status.Instance != current.Status.Instance ||
+		refreshed.Conn.Err() != nil || refreshed.Installed || refreshed.Status.Build != refreshed.SHA256 ||
+		refreshed.UpgradeState != UpgradeReady || refreshed.UpgradePending || slices.Contains(stages, StageUpdating) {
+		t.Fatalf("unchanged digest caused churn: %+v, stages %v", refreshed, stages)
+	}
+}
+
 // TestSimultaneousInstalls has installers of several profiles arrive at once:
 // one sends the relay, and all get to use it.
 func TestSimultaneousInstalls(t *testing.T) {

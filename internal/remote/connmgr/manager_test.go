@@ -922,6 +922,27 @@ func TestDeferredRelayUpgradeRetriesWithLiveDemand(t *testing.T) {
 	}
 }
 
+func TestIncompatibleRelayUpgradeStaysDeferredWithoutRetry(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	link := newLink()
+	details := RelayDetails{UpgradeState: deploy.UpgradeDeferred, UpgradePending: true, UpgradeReason: deploy.UpgradeIncompatible}
+	l.results[k] = func(context.Context) (Link, error) {
+		return describedLink{link, details}, nil
+	}
+	l.set(k, live)
+	l.m.Start()
+	eventually(t, "incompatible relay", func() bool {
+		s, _ := l.m.Snapshot(k)
+		return s.RelayDetails == details
+	})
+	l.clock.Advance(2 * time.Minute)
+	s, _ := l.m.Snapshot(k)
+	if !s.Connected || s.State != Reachable || s.UpgradeBlocked() || !s.NextRetry.IsZero() || l.count(k) != 1 {
+		t.Fatalf("incompatible relay should keep serving without retry: %+v, calls %d", s, l.count(k))
+	}
+}
+
 func TestConcurrentRefreshesOverALinkShareOneCheck(t *testing.T) {
 	l := newLab(t, nil)
 	k := l.add("i1", "m")
