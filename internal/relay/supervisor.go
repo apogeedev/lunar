@@ -482,7 +482,7 @@ func (s *Supervisor) handle(c *net.UnixConn, generation int, localAttach bool) {
 	if s.agents != nil {
 		capabilities = append(capabilities, remote.CapabilityRuns, remote.CapabilityContinuation, remote.CapabilityBoard, remote.CapabilityInput, remote.CapabilityInteraction)
 		if runtime.GOOS == "linux" {
-			capabilities = append(capabilities, remote.CapabilityFileRead)
+			capabilities = append(capabilities, remote.CapabilityFileRead, remote.CapabilityFileDownload)
 		}
 	}
 	conn, err := remote.Accept(ctx, c, remote.Config{
@@ -625,6 +625,10 @@ func (c *session) serveCall(ctx context.Context, call remote.Call) (remote.Reply
 	case remote.OpFileRead:
 		if s.agents != nil {
 			return c.readFile(ctx, call)
+		}
+	case remote.OpFileDownload:
+		if s.agents != nil {
+			return c.downloadFile(ctx, call)
 		}
 	case remote.OpPathInspect:
 		return s.pathInspect(call)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -21,29 +22,13 @@ import (
 
 func (c *session) readFile(ctx context.Context, call remote.Call) (remote.Reply, error) {
 	var args remote.FileReadArgs
-	if call.Operation != "" || call.Run == nil || remote.ValidID(call.Run.Run) != nil ||
-		json.Unmarshal(call.Args, &args) != nil || remote.ValidID(args.Launch) != nil {
+	if json.Unmarshal(call.Args, &args) != nil {
 		return remote.Reply{}, fileError(remote.CodeInvalidArgs, "a run and its launch are required")
 	}
-	if *call.Run != refOf(call.Run.Run) {
-		return remote.Reply{}, fileError(remote.CodeStaleGeneration, "this relay does not have that run generation")
-	}
-	if err := c.s.agents.ready(); err != nil {
-		return remote.Reply{}, fileError(remote.CodeStorage, "the relay could not open its run store")
-	}
-	run, err := c.s.agents.runs.ByKey(ctx, call.Run.Run, args.Launch)
-	if errors.Is(err, runs.ErrNotFound) || err == nil && run.ID != call.Run.Run {
-		return remote.Reply{}, fileError(remote.CodeNotFound, "this relay does not have that launch")
-	}
+	run, err := c.fileRun(ctx, call, args.Launch)
 	if err != nil {
-		return remote.Reply{}, fileError(remote.CodeStorage, "the relay could not look up the run")
+		return remote.Reply{}, err
 	}
-	select {
-	case <-c.ready:
-	case <-ctx.Done():
-		return remote.Reply{}, ctx.Err()
-	}
-
 	result, err := readLinkedText(ctx, args.Target, run.Cwd, args.Roots)
 	if err != nil {
 		return remote.Reply{}, err
@@ -54,6 +39,175 @@ func (c *session) readFile(ctx context.Context, call remote.Call) (remote.Reply,
 		return remote.Reply{}, fileError(remote.CodeFileTooLarge, "text exceeds the connection's reply limit")
 	}
 	return reply, err
+}
+
+func (c *session) fileRun(ctx context.Context, call remote.Call, launch string) (runs.Run, error) {
+	if call.Operation != "" || call.Run == nil || remote.ValidID(call.Run.Run) != nil || remote.ValidID(launch) != nil {
+		return runs.Run{}, fileError(remote.CodeInvalidArgs, "a run and its launch are required")
+	}
+	if *call.Run != refOf(call.Run.Run) {
+		return runs.Run{}, fileError(remote.CodeStaleGeneration, "this relay does not have that run generation")
+	}
+	if err := c.s.agents.ready(); err != nil {
+		return runs.Run{}, fileError(remote.CodeStorage, "the relay could not open its run store")
+	}
+	run, err := c.s.agents.runs.ByKey(ctx, call.Run.Run, launch)
+	if errors.Is(err, runs.ErrNotFound) || err == nil && run.ID != call.Run.Run {
+		return runs.Run{}, fileError(remote.CodeNotFound, "this relay does not have that launch")
+	}
+	if err != nil {
+		return runs.Run{}, fileError(remote.CodeStorage, "the relay could not look up the run")
+	}
+	select {
+	case <-c.ready:
+	case <-ctx.Done():
+		return runs.Run{}, ctx.Err()
+	}
+	return run, nil
+}
+
+func (c *session) downloadFile(ctx context.Context, call remote.Call) (remote.Reply, error) {
+	var args remote.FileDownloadArgs
+	if json.Unmarshal(call.Args, &args) != nil || args.Offset < 0 || args.Offset > 0 && args.Version == "" {
+		return remote.Reply{}, fileError(remote.CodeInvalidArgs, "a valid offset and a version for nonzero offsets are required")
+	}
+	run, err := c.fileRun(ctx, call, args.Launch)
+	if err != nil {
+		return remote.Reply{}, err
+	}
+	paths, err := fileopen.LinkPaths(args.Target)
+	if err != nil || len(args.Target) > remote.MaxLinkBytes {
+		return remote.Reply{}, fileError(remote.CodeInvalidArgs, "invalid file link")
+	}
+	for _, candidate := range paths {
+		if err := ctx.Err(); err != nil {
+			return remote.Reply{}, err
+		}
+		if path.IsAbs(candidate) != path.IsAbs(args.Target) || strings.HasPrefix(candidate, "//") ||
+			strings.ContainsFunc(candidate, unicode.IsControl) {
+			return remote.Reply{}, fileError(remote.CodeFileNotAllowed, "unsafe file path")
+		}
+		if !path.IsAbs(candidate) {
+			if !path.IsAbs(run.Cwd) || strings.ContainsFunc(run.Cwd, unicode.IsControl) {
+				return remote.Reply{}, fileError(remote.CodeFileNotAllowed, "invalid run working directory")
+			}
+			// Let the kernel resolve symlinks and .. in order.
+			candidate = strings.TrimSuffix(run.Cwd, "/") + "/" + candidate
+		}
+		reply, err := downloadChunk(candidate, args, c.conn.Limits().MaxFrame)
+		var refusal *remote.Error
+		if !errors.As(err, &refusal) || refusal.Code != remote.CodeFileNotFound {
+			if err == nil {
+				err = ctx.Err()
+			}
+			return reply, err
+		}
+	}
+	return remote.Reply{}, fileError(remote.CodeFileNotFound, "the file does not exist")
+}
+
+func downloadChunk(candidate string, args remote.FileDownloadArgs, maxFrame int) (remote.Reply, error) {
+	fd, err := unix.Openat2(unix.AT_FDCWD, candidate, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, unix.ELOOP), errors.Is(err, unix.EXDEV), errors.Is(err, unix.EAGAIN):
+			return remote.Reply{}, fileError(remote.CodeFileNotAllowed, "the path could not be safely resolved")
+		case errors.Is(err, unix.ENOSYS):
+			return remote.Reply{}, fileError(remote.CodeFileUnsupported, "the Linux kernel does not support safe file downloads")
+		default:
+			return remote.Reply{}, fileOpenError(err)
+		}
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	var fs unix.Statfs_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return remote.Reply{}, fileOpenError(err)
+	}
+	if err := unix.Fstatfs(fd, &fs); err != nil {
+		return remote.Reply{}, fileOpenError(err)
+	}
+	if fs.Type == unix.PROC_SUPER_MAGIC || fs.Type == unix.SYSFS_MAGIC {
+		return remote.Reply{}, fileError(remote.CodeFileNotAllowed, "procfs and sysfs files cannot be downloaded")
+	}
+	version := downloadVersion(st)
+	if st.Nlink == 0 || args.Version != "" && args.Version != version {
+		return remote.Reply{}, fileError(remote.CodeFileChanged, "the file changed during download")
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return remote.Reply{}, fileError(remote.CodeFileNotRegular, "only regular files can be downloaded")
+	}
+	if st.Size > remote.MaxDownloadBytes {
+		return remote.Reply{}, fileError(remote.CodeFileTooLarge, "the file exceeds the download size limit")
+	}
+	if args.Offset > st.Size {
+		return remote.Reply{}, fileError(remote.CodeInvalidArgs, "the offset exceeds the file size")
+	}
+	procPath := "/proc/self/fd/" + strconv.Itoa(fd)
+	resolved, err := os.Readlink(procPath)
+	if err != nil {
+		return remote.Reply{}, fileError(remote.CodeFileInaccessible, "the resolved path could not be read")
+	}
+	if !path.IsAbs(resolved) || !utf8.ValidString(resolved) || strings.ContainsFunc(resolved, unicode.IsControl) {
+		return remote.Reply{}, fileError(remote.CodeFileNotAllowed, "unsafe resolved file path")
+	}
+	outside := true
+	for _, root := range args.Roots {
+		if path.IsAbs(root) && path.Clean(root) == root && !unsafePath(root) &&
+			(resolved == root || strings.HasPrefix(resolved, strings.TrimSuffix(root, "/")+"/")) {
+			outside = false
+			break
+		}
+	}
+
+	// Only open the pinned object for reading after checking its type and filesystem.
+	f, err := os.OpenFile(procPath, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return remote.Reply{}, fileError(remote.CodeFileInaccessible, "the file could not be opened for reading")
+	}
+	defer f.Close()
+
+	result := remote.FileDownload{Path: resolved, Size: st.Size, Version: version, Outside: outside}
+	metadata, err := marshalReply(result)
+	if err != nil {
+		return remote.Reply{}, err
+	}
+	// Reserve space for the envelope as in file.read. Each group of four
+	// base64 bytes encodes up to three raw bytes, including final padding.
+	budget := maxFrame - 512 - len(metadata.Result)
+	if budget < 0 {
+		return remote.Reply{}, fileError(remote.CodeFileTooLarge, "file metadata exceeds the connection's reply limit")
+	}
+	var readErr error
+	if !args.Inspect && args.Offset < st.Size {
+		rawBudget := (budget - len(`,"data":""`)) / 4 * 3
+		if rawBudget <= 0 {
+			return remote.Reply{}, fileError(remote.CodeFileTooLarge, "file data exceeds the connection's reply limit")
+		}
+		result.Data = make([]byte, min(int(st.Size-args.Offset), remote.MaxDownloadChunkBytes, rawBudget))
+		_, readErr = f.ReadAt(result.Data, args.Offset)
+	}
+	if err := unix.Fstat(fd, &st); err != nil {
+		return remote.Reply{}, fileOpenError(err)
+	}
+	if downloadVersion(st) != version {
+		return remote.Reply{}, fileError(remote.CodeFileChanged, "the file changed during download")
+	}
+	if readErr != nil {
+		return remote.Reply{}, fileError(remote.CodeFileInaccessible, "the file could not be read")
+	}
+	if len(result.Data) == 0 {
+		return metadata, nil
+	}
+	return marshalReply(result)
+}
+
+func downloadVersion(st unix.Stat_t) string {
+	return fmt.Sprintf("%x-%x-%x-%x-%x-%x-%x", st.Dev, st.Ino, st.Size,
+		st.Mtim.Sec, st.Mtim.Nsec, st.Ctim.Sec, st.Ctim.Nsec)
 }
 
 func readLinkedText(ctx context.Context, target, cwd string, roots []string) (remote.FileText, error) {

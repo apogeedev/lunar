@@ -201,6 +201,7 @@ are carried as they are, so runtime-specific fields pass through.
 | `path.inspect` | no | `PathArgs` (`base` `/` or `~`, `rel`) | `PathInfo`: `state` and, when `ok`, the canonical directory |
 | `path.complete` | no | `PathArgs`, optional `limit` | `PathSuggestions`: sorted directory names, `truncated` |
 | `file.read` | no | `FileReadArgs`: link `target`, authorized `roots`, original `launch` operation ID. `run` names the run generation | `FileText`: absolute display `path` and UTF-8 `text` |
+| `file.download` | no | `FileDownloadArgs`: link `target`, registered `roots`, original `launch`, byte `offset`, optional `version` and `inspect`. `run` names the run generation | `FileDownload`: resolved absolute `path`, byte `size`, opaque `version`, `outside`, and optional base64 `data` |
 | `runtime.readiness` | no | `ReadinessArgs`: `only`, runtime IDs | `Readiness`: tmux, `ps` and each runtime with version, sign-in and models |
 | `setup.plan` | no | `{"tool": ...}` | `SetupPlan`: what the relay would do to install or update it. Changes nothing |
 | `setup.apply` | yes | `{"tool": ..., "digest": ...}` of a plan | `SetupResult`, or pending while it is at work |
@@ -353,6 +354,38 @@ spellings in the same order as the local opener. The display path identifies
 the spelling that was opened. File refusals include `file_not_allowed`,
 `file_not_found`, `file_inaccessible`, `file_not_regular`, `file_not_text`,
 `file_too_large` and `file_read_unsupported`, all with outcome `not_applied`.
+
+Linux relays that serve runs also advertise `file-download.v1`. The
+`file.download` operation accepts binary files and uses the same run
+generation, launch and link spelling rules as `file.read`. Relative paths
+start at the run's recorded working directory. Ordinary symlinks and `..`
+can resolve anywhere the remote account can read. The returned `path` is
+the resolved absolute path. The registered `roots` only determine `outside`,
+which is true when the resolved path is outside all of them.
+
+Start with `offset: 0`. Use `inspect: true` to get metadata without
+`data`, or request data immediately. The first call may omit `version`.
+Pass the returned version on subsequent calls. Advance the offset by the
+number of decoded bytes received and finish at `size`. Each reply contains
+at most 512 KiB of raw data, reduced as needed to fit the negotiated frame
+after base64 encoding and metadata. Empty files are valid, and replies at
+end of file omit `data`.
+
+The relay reopens the file for each call and compares the version from
+device, inode, size, modification time and change time. A version mismatch
+or a change detected during the read returns `file_changed`. Invalid
+offsets and missing versions at nonzero offsets return `invalid_args`. The
+run lookup can return `stale_generation` or `not_found` for a stale
+generation or unknown launch, respectively.
+
+Downloads refuse paths with control characters, kernel magic links, and
+procfs or sysfs files with `file_not_allowed`. The relay uses a Linux
+`O_PATH` descriptor to check the pinned file before opening it for reading.
+Other file refusals include `file_not_found`, `file_inaccessible` for
+unreadable files, `file_not_regular` for directories and special files,
+`file_too_large` for files over 1 GiB or replies that cannot fit, and
+`file_read_unsupported` when the kernel lacks `openat2`. These errors have
+outcome `not_applied`.
 
 ### Continuation
 
