@@ -5,8 +5,9 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { userInfo } from "node:os";
 import { join } from "node:path";
-import { reporter, until } from "../smoke/harness.mjs";
-import { alive, checkout, commandOf, Desktop, inAgent, listeners, openFiles, unsupported } from "./harness.mjs";
+import { reporter, tmuxSocket, until } from "../smoke/harness.mjs";
+import { alive, checkout, Desktop, listeners, openFiles, unsupported } from "./harness.mjs";
+import { buildSeed, checkBoardSockets, seedFolder, startFixtureAgent } from "./failure-fixture.mjs";
 import { desktopInvocation } from "./mode.mjs";
 
 const limit = 8 * 60 * 1000; // of everything before the cleanup
@@ -47,14 +48,7 @@ async function create(app, path, body, field) {
 async function journey(desktop) {
   step("Build");
   await desktop.build();
-  // The failure probes need a live fixture run. Register its folder offline.
-  let folderId;
-  if (fail) {
-    const seed = join(desktop.work, "seed");
-    execFileSync("go", ["build", "-o", seed, "./qa/smoke/seed"], { cwd: checkout, timeout: 240000 });
-    folderId = Number(execFileSync(seed, [desktop.data, "folder", desktop.folder], { encoding: "utf8", timeout: 30000 }).trim());
-    if (!Number.isSafeInteger(folderId) || folderId < 1) throw new Error("seeding the folder returned no ID");
-  }
+  if (fail) return failureProbe(desktop);
 
   const plist = execFileSync("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", join(desktop.bundle, "Contents/Info.plist")], { encoding: "utf8" }).trim();
   check("the app has an identifier of its own", plist === desktop.id, plist);
@@ -63,7 +57,6 @@ async function journey(desktop) {
   // One process for the custom-scheme transport, WebKit capabilities and host isolation.
   const app = await desktop.launch();
   await ready(app);
-  if (fail) return failureProbe(desktop, app, folderId);
   const origin = await app.evaluate(() => `${location.href} ${isSecureContext}`);
   check("the page has the app's origin, a secure context", origin === "wails://localhost/ true", origin);
   check("it is the Mac app's page in WebKit", await app.evaluate(async () => (await import("/platform.js")).host === "mac" && Boolean(window.webkit?.messageHandlers) && !window.chrome));
@@ -149,39 +142,34 @@ async function journey(desktop) {
   check("Quit ends the app", !alive(app.pid));
 }
 
-async function failureProbe(desktop, app, folderId) {
-  const card = await create(app, "/api/cards", { prompt }, "id");
+async function failureProbe(desktop) {
+  step("Start the fixture agent for the failure probe");
+  const folderId = seedFolder(buildSeed(desktop), desktop.data, desktop.folder);
   if (fail === "agent") writeFileSync(join(desktop.data, "fixture.claude"), "blocked");
-  const { token } = (await app.request("GET", "/api/session")).body;
-  const headers = { "X-Lunar-Session": token };
-  const started = await app.request("POST", `/api/cards/${card}/run`, {
-    headers,
-    body: { key: "failure-probe", folderId, runtime: "claude", model: "claude-fixture-1", prompt },
-  });
-  if (started.status !== 200 || !started.body?.id) throw new Error(`starting the fixture agent returned ${started.status}`);
-  let agent;
-  if (!(await until(() => {
-    agent = desktop.processes().find((pid) => commandOf(pid) === desktop.binary && inAgent(pid));
-    return Boolean(agent);
-  }, 5000))) throw new Error("the packaged fixture agent did not start");
-  const record = join(desktop.data, "fixture-runs", `${started.body.id}.jsonl`);
+  const app = await desktop.launch();
+  const agent = await startFixtureAgent(desktop, app, desktop.data, folderId, prompt);
   if (fail === "agent") {
-    const blocked = await until(async () => {
-      const { body } = await app.request("GET", `/api/runs/${started.body.id}/interaction`, { headers });
-      return body?.blocked === "The fixture waits for a choice in its terminal.";
-    }, 10000);
-    if (!blocked) throw new Error("the fixture agent did not reach its blocked screen");
-    const received = await until(() => existsSync(record) && readFileSync(record, "utf8").trim().length > 0, 15000);
-    if (!received && alive(agent)) {
+    const blocked = "The fixture waits for a choice in its terminal.";
+    if (!(await until(async () => (await agent.interaction()).blocked === blocked, 10000))) {
+      throw new Error("the fixture agent did not reach its blocked screen");
+    }
+    const received = await until(() => agent.turns().length > 0, 15000);
+    if (!received && agent.live() && (await agent.interaction()).blocked === blocked) {
       injected = true;
       throw new Error("waited 15000 ms for the agent to get the prompt");
     }
   } else {
-    if (!(await until(() => existsSync(record) && readFileSync(record, "utf8").trim().length > 0, 15000))) {
-      throw new Error("the fixture agent did not receive its prompt before the page failure probe");
+    await agent.kickoff();
+    try {
+      await app.evaluate(() => {
+        window.qaDeadlineStarted = location.protocol === "wails:" && Boolean(window.webkit?.messageHandlers);
+        return new Promise((resolve) => setTimeout(resolve, 30000));
+      }, null, 3);
+    } catch (error) {
+      if (error.message === "the script did not finish in time" && agent.live()
+        && await app.evaluate(() => window.qaDeadlineStarted === true, null, 3)) injected = true;
+      throw error;
     }
-    injected = true;
-    await app.evaluate(() => new Promise((resolve) => setTimeout(resolve, 30000)), null, 3);
   }
   throw new Error(`--fail=${fail} did not make the run fail`);
 }
@@ -197,17 +185,21 @@ try {
   const expected = fail === "agent" ? "waited 15000 ms for the agent to get the prompt" : "the script did not finish in time";
   if (injected && error.message === expected) console.log(`injected --fail=${fail}`);
   check("the journey finishes", false, desktop.sanitized(error.stack ?? String(error)));
-  console.log(await desktop.diagnose());
+  if (!injected || error.message !== expected) console.log(await desktop.diagnose());
 }
 clearTimeout(timer);
 stopped.catch(() => {}); // a signal from here on does not stop the cleanup
 
 step("Cleanup");
 const began = Date.now();
-await desktop.close((name, ok, detail) => check(name, ok, detail && desktop.sanitized(detail)));
+const sockets = fail ? desktop.roots().map(tmuxSocket) : [];
+await desktop.close((name, ok, detail) => check(name, ok, detail && desktop.sanitized(detail)), { failOnForced: Boolean(fail) });
 check("no process of the run is left", desktop.processes().length === 0);
+if (fail) checkBoardSockets(desktop, sockets, check);
 const { files, kept } = desktop.leftovers();
 check("and no file", files.length === 0, desktop.sanitized(files.join()));
 console.log(`  cleaned up in ${((Date.now() - began) / 1000).toFixed(1)} s; macOS keeps ${kept} empty directories of WebKit's`);
 finish();
+// Flush the proof and cleanup report before ending an interrupted journey.
+await new Promise((resolve) => process.stdout.write("", resolve));
 process.exit();

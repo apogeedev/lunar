@@ -125,18 +125,19 @@ function tmuxStopper() {
 // server was not seen to end, and then keeps the socket. A socket file left by
 // a killed server is removed only if the directory holds it under exactly its
 // name, so that another spelling, which names another server's socket, is not.
-export async function stopTmux(data) {
+export async function stopTmux(data, { failOnForced = false } = {}) {
   const socket = tmuxSocket(data);
-  await new Promise((ok, fail) => {
+  const forced = await new Promise((ok, fail) => {
     execFile(tmuxStopper(), [socket], { encoding: "utf8", timeout: 20000, killSignal: "SIGKILL" }, (error, stdout, stderr) => {
-      if (error) fail(new Error(`stop tmux server of ${socket}: ${stderr.trim() || error.message}`));
-      else ok();
+      if (!error || error.code === 3) ok(error?.code === 3);
+      else fail(new Error(`stop tmux server of ${socket}: ${stderr.trim() || error.message}`));
     });
   });
   try {
     const entry = readdirSync(dirname(socket), { withFileTypes: true }).find((e) => e.name === basename(socket));
     if (entry?.isSocket()) rmSync(socket, { force: true });
   } catch { /* gone */ }
+  if (forced && failOnForced) throw new Error(`tmux server of ${socket} had to be killed`);
 }
 
 // The bound of one teardown step that gives none.

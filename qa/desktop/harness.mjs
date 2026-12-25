@@ -371,10 +371,14 @@ export class Desktop {
 
   // Ends and removes all that the run made, however far it got. Every step is
   // bounded. `check` gets one failure for each thing that had to be forced.
-  async close(check, { beforeRemove } = {}) {
+  async close(check, { beforeRemove, failOnForced = false } = {}) {
     this.#closed = true;
     await settle(check, [
-      ["the build stops", () => this.#stopBuild()],
+      ["the build stops", () => {
+        const building = this.#build?.pid;
+        this.#stopBuild();
+        if (building && failOnForced) throw new Error("the fixture build had to be killed");
+      }],
       ["the folder-based CLI stops", () => this.#stopCLI(), 12000],
       ["the app quits", async () => {
         const running = [...this.#apps].filter((app) => app.pid && alive(app.pid));
@@ -383,11 +387,15 @@ export class Desktop {
       }, 20000],
       // An app that never connected is stopped here, before its tmux server.
       ["no app is left", async () => {
-        for (const pid of this.processes()) if (commandOf(pid) === this.binary && !inAgent(pid)) process.kill(pid, "SIGKILL");
+        const left = this.processes().filter((pid) => commandOf(pid) === this.binary && !inAgent(pid));
+        for (const pid of left) {
+          try { process.kill(pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+        }
+        if (left.length && failOnForced) throw new Error("a remaining app had to be killed");
       }],
       ["the tmux servers of its boards stop", async () => {
         const failed = [];
-        for (const root of this.roots()) await Promise.resolve(stopTmux(root)).catch((error) => failed.push(error.message));
+        for (const root of this.roots()) await stopTmux(root, { failOnForced }).catch((error) => failed.push(error.message));
         if (failed.length) throw new Error(failed.join("; "));
       }, null],
       ["no process of the run is left", async () => {

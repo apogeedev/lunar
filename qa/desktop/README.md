@@ -337,17 +337,30 @@ So a check's request goes through the harness, never a bare `fetch`:
 ## Failures and cleanup
 
 Every wait has a limit, and each journey one of 8 minutes, `parity.mjs` 10 and
-`ssh.mjs` 12. A failure prints
-what the page showed, its errors and the app's output, without the run's paths, the
-home directory, the user name or tokens. Two failures can be asked for, to check
-this. Both must exit 1, with the cleanup passing. The aggregate runner also
-requires proof that each injection reached its intended failure and that it was
-the only failed check:
+`ssh.mjs` 12. Unexpected failures print sanitized diagnostics from the page
+and the app. In a separately agreed operator session, run the six failure
+probes after the success journeys with `node qa/desktop/all.mjs --interactive --failures`,
+or run one script directly with `--interactive` and its option below.
 
-```sh
-node qa/desktop/run.mjs --interactive --fail=agent   # the scripted agent never takes the prompt
-node qa/desktop/run.mjs --interactive --fail=page    # a script in the page exceeds its deadline
-```
+| Script and option | Prerequisite | Exact error |
+| --- | --- | --- |
+| `run.mjs --fail=agent` | The packaged fixture pane reaches the scripted blocked screen and stays live without receiving its kickoff. | `waited 15000 ms for the agent to get the prompt` |
+| `run.mjs --fail=page` | The fixture pane receives its kickoff and WKWebView starts the deadline probe. | `the script did not finish in time` (the driver's 3 s evaluation deadline) |
+| `agent.mjs --fail=hidden` | AppKit reports a hidden window. The live pane has received its kickoff and stays busy with a follow-up queued. | `waited 15000 ms for delivery while hidden` |
+| `agent.mjs --fail=interrupt` | The same live pane, busy queue and hidden AppKit window are established before SIGINT. | `interrupted by SIGINT` |
+| `profiles.mjs --fail=timeout` | Two seeded profiles have a live packaged pane and a delivered kickoff each, on separate tmux servers. AppKit reports the window hidden before and after the wait. | `waited 3000 ms for something that never comes (--fail=timeout)` |
+| `profiles.mjs --fail=interrupt` | Both independent panes are live and AppKit reports the window hidden before SIGINT. | `interrupted by SIGINT` |
+
+Each probe uses one fixture app build and initial launch, with an offline seed
+and bound API requests for setup. The agent probes skip the 35-second observation
+reserved for the success journey. The profile probes skip the legacy CLI build
+and upgrade, profile creation form and native folder sheets.
+
+Each must exit 1, report exactly one failed journey check with the exact error,
+and print the standalone `injected --fail=…` line. The profile markers end in
+`, with two live agents and the window hidden`. The aggregate also requires
+successful cleanup checks for the processes, tmux servers and sockets, and files.
+A refusal, extra failed check, or forced kill makes the aggregate fail.
 
 Each run uses two directories of its own, `$TMPDIR/lunar desktop-*`
 (`/tmp/lunar desktop-*` for the transfer journey)
@@ -361,8 +374,7 @@ success, on a timeout and when interrupted.
 
 The cleanup also runs after Ctrl-C, SIGTERM and SIGHUP. It touches only processes
 that carry the run's unique directory name, the tmux servers at the sockets of the run's boards,
-and files under the run's directories and bundle identifier. A process that had to
-be killed is a failed check.
+and files under the run's directories and bundle identifier.
 
 - After SIGKILL nothing can clean up. The app then quits by itself, but the
   directories `lunar desktop-*` in `$TMPDIR` and `/tmp/lunar-desktop-*` stay, and so

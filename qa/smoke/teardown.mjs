@@ -119,9 +119,10 @@ try {
   process.kill(suspended, "SIGSTOP");
   const began = Date.now();
   error = null;
-  try { await stopTmux(data); } catch (e) { error = e; }
+  try { await stopTmux(data, { failOnForced: true }); } catch (e) { error = e; }
   const took = Date.now() - began;
-  check("is stopped without error", error === null, String(error));
+  check("reports a forced stop", error?.message === `tmux server of ${socket} had to be killed`, String(error));
+  check("its socket is gone", !existsSync(socket));
   check("and is gone", !alive(suspended));
   check("within the bound", took < 20000, `${took} ms`);
   check("the other servers are still running", others.every(alive));

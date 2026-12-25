@@ -8,6 +8,7 @@
 //	seed <data> continue <run>          prints a new run handing off from that ended one
 //	seed <data> summary <run>           sets its summary to the text read from stdin
 //	seed <data> folder <path>           registers a folder and prints its ID
+//	seed <data> profile <name>          creates a disposable Mac profile and prints its ID
 //	seed <data> orphan <card>           records a disconnected SSH run and its pending stop
 package main
 
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/profile"
 	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/runs"
 )
@@ -45,6 +47,21 @@ func run(ctx context.Context, args []string) error {
 		folder, err := store.AddFolder(ctx, args[2])
 		if err == nil {
 			fmt.Println(folder.ID)
+		}
+		return err
+	}
+	if args[1] == "profile" {
+		layout, err := profile.FixtureLayout(args[0])
+		if err != nil {
+			return err
+		}
+		catalog, err := profile.Open(layout)
+		if err != nil {
+			return err
+		}
+		created, err := catalog.Create(args[2], nil)
+		if err == nil {
+			fmt.Println(created.ID)
 		}
 		return err
 	}

@@ -56,7 +56,7 @@ func Dir(t testing.TB, prefix string) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ended, err := stop(inDir(dir))
+		ended, _, err := stop(inDir(dir))
 		if err != nil {
 			t.Errorf("tmuxtest: %v", err)
 		}
@@ -78,15 +78,22 @@ func Dir(t testing.TB, prefix string) string {
 // test's, which is canceled by the time cleanups run. It returns an error,
 // naming them, if any server was not seen to end.
 func Stop(dir string) error {
-	_, err := stop(inDir(dir))
+	_, _, err := stop(inDir(dir))
 	return err
 }
 
 // StopSocket is Stop for the one socket socket, in a directory others share:
 // it ends only the servers started at exactly that socket, as spelled.
 func StopSocket(socket string) error {
-	_, err := stop(atSocket(socket))
+	_, err := StopSocketWithResult(socket)
 	return err
+}
+
+// StopSocketWithResult also reports whether teardown sent SIGKILL. A caller
+// can reject a forced stop even when the server and its panes are gone.
+func StopSocketWithResult(socket string) (forced bool, err error) {
+	_, forced, err = stop(atSocket(socket))
+	return forced, err
 }
 
 // owner says which tmux processes a teardown owns: those whose socket is one it
@@ -136,7 +143,7 @@ func atSocket(socket string) owner {
 // and exits, then SIGKILL, which ends even a suspended server, and looks at
 // the process table until none is left or Timeout passes; the last look has a
 // bound of its own. It never connects to a socket: see the package comment.
-func stop(o owner) (ended bool, err error) {
+func stop(o owner) (ended, forced bool, err error) {
 	deadline := time.Now().Add(timeout)
 	phase := timeout / 5
 	var errs, notes []error
@@ -146,10 +153,10 @@ func stop(o owner) (ended bool, err error) {
 		left, err = servers(o)
 		if err != nil {
 			// Nothing can be said of the servers: keep their directory.
-			return false, errors.Join(append(append(errs, err), notes...)...)
+			return false, forced, errors.Join(append(append(errs, err), notes...)...)
 		}
 		if len(left) == 0 {
-			return true, errors.Join(errs...)
+			return true, forced, errors.Join(errs...)
 		}
 		if time.Now().After(deadline) {
 			break
@@ -161,7 +168,9 @@ func stop(o owner) (ended bool, err error) {
 			signaled = time.Now()
 		}
 		for _, p := range left {
-			if err := signal(p.PID, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
+			if err := signal(p.PID, sig); err == nil {
+				forced = forced || sig == syscall.SIGKILL
+			} else if !errors.Is(err, syscall.ESRCH) {
 				notes = append(notes, fmt.Errorf("signal tmux process %d: %w", p.PID, err))
 			}
 		}
@@ -173,7 +182,7 @@ func stop(o owner) (ended bool, err error) {
 	}
 	errs = append(errs, fmt.Errorf("tmux servers of %s still running after %v, even after SIGKILL; end them with kill -9, then remove %s:\n%s",
 		o.name, timeout, o.name, strings.Join(lines, "\n")))
-	return false, errors.Join(append(errs, notes...)...)
+	return false, forced, errors.Join(append(errs, notes...)...)
 }
 
 // servers is processes with a bound of its own, which holds after Stop's.

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { reporter, startLunar, tmuxSocket, until } from "../smoke/harness.mjs";
 import { alive, checkout, commandOf, Desktop, inAgent, listeners, unsupported } from "./harness.mjs";
+import { buildSeed, checkBoardSockets, seedFolder, startFixtureAgent } from "./failure-fixture.mjs";
 import { desktopInvocation, requireInteractive } from "./mode.mjs";
 
 const limit = 8 * 60 * 1000; // of everything before the cleanup
@@ -120,10 +121,10 @@ async function missing(desktop, seed) {
 async function journey(desktop) {
   step("Build");
   await desktop.build();
-  const seed = join(desktop.work, "seed");
-  execFileSync("go", ["build", "-o", seed, "./qa/smoke/seed"], { cwd: checkout, timeout: 240000 });
+  const seed = buildSeed(desktop);
   const folderId = seedFolder(seed, desktop.data, desktop.folder);
-  if (!fail) await missing(desktop, seed);
+  if (fail) return failureProbe(desktop, seed, folderId);
+  await missing(desktop, seed);
 
   step("Launch as from Finder (LaunchServices, simulated PATH and HOME)");
   const bin = makeHome(desktop, desktop.home, [...runtimes, "osascript", "tmux"]);
@@ -266,10 +267,44 @@ async function journey(desktop) {
   check("Quit ends the app", !alive(app.pid));
 }
 
-function seedFolder(seed, data, folder) {
-  const id = Number(execFileSync(seed, [data, "folder", folder], { encoding: "utf8", timeout: 30000 }).trim());
-  if (!Number.isSafeInteger(id) || id < 1) throw new Error("seeding the folder returned no ID");
-  return id;
+async function failureProbe(desktop, seed, folderId) {
+  step("Queue a follow-up for a busy fixture agent and hide the window");
+  const app = await desktop.launch();
+  const agent = await startFixtureAgent(desktop, app, desktop.data, folderId, prompt);
+  await agent.kickoff();
+  execFileSync(seed, [desktop.data, "append", agent.id], {
+    input: JSON.stringify([["status", { state: "working" }]]), timeout: 30000,
+  });
+  const working = async () => {
+    const { status, body } = await app.request("GET", "/api/runs", { headers: agent.headers, timeoutMs: 3000 });
+    if (status !== 200) throw new Error(`reading the live runs returned ${status}`);
+    return body.runs.some((run) => run.id === agent.id && run.activity === "working");
+  };
+  if (!(await until(working, 10000))) throw new Error("the fixture agent did not become busy");
+  const id = "busy-before-hide";
+  const result = await app.request("PUT", `/api/runs/${agent.id}/queue`, {
+    headers: agent.headers, body: { id, text: followUp },
+  });
+  if (result.status !== 200) throw new Error(`queueing the follow-up returned ${result.status}`);
+  await front(desktop, app);
+  await hide(app);
+  const preconditions = async () => {
+    const { queue } = await agent.interaction();
+    const window = await app.window();
+    return queue?.id === id && queue.state === "queued" && queue.text === followUp
+      && await working() && agent.live() && agent.delivered() && window.window === 1 && window.visible === 0;
+  };
+  if (!(await preconditions())) throw new Error("the hidden window and busy queue were not established");
+  if (fail === "interrupt") {
+    injected = true;
+    process.kill(process.pid, "SIGINT");
+    return new Promise(() => {}); // The signal handler drives cleanup.
+  }
+  if (!(await until(() => agent.turns().length > 1, 15000)) && await preconditions()) {
+    injected = true;
+    throw new Error("waited 15000 ms for delivery while hidden");
+  }
+  throw new Error("the busy queue did not remain undelivered in the hidden window");
 }
 
 function checkNoListener(app, when) {
@@ -287,26 +322,15 @@ async function windowLifecycle(desktop, app, { card, run, original, pane, delive
   if (!route.startsWith(`#conversation=${card}`)) throw new Error("the conversation route did not name the card");
   await front(desktop, app);
   await hide(app);
-  if (fail === "interrupt") {
-    injected = true;
-    process.kill(process.pid, "SIGINT");
-    return new Promise(() => {}); // The shared signal handler drives cleanup.
-  }
 
   // Leave WebKit alone for the App Nap interval and the subsequent delivery.
   // The native window probe and the pane's receipt are the evidence here.
-  if (!fail) {
-    await sleep(hiddenFor);
-    check(`still hidden after ${hiddenFor / 1000} s`, (await app.window()).visible === 0);
-    check("and still busy, so nothing was sent", delivered(prompt), JSON.stringify(turns()));
-  }
+  await sleep(hiddenFor);
+  check(`still hidden after ${hiddenFor / 1000} s`, (await app.window()).visible === 0);
+  check("and still busy, so nothing was sent", delivered(prompt), JSON.stringify(turns()));
   const idleAt = Date.now();
-  if (fail !== "hidden") report("idle");
-  if (!(await until(() => turns().length > 1, 15000))) {
-    injected = fail === "hidden" && (await app.window()).visible === 0 && delivered(prompt);
-    throw new Error("waited 15000 ms for delivery while hidden");
-  }
-  if (fail) throw new Error(`--fail=${fail} did not make the run fail`);
+  report("idle");
+  if (!(await until(() => turns().length > 1, 15000))) throw new Error("waited 15000 ms for delivery while hidden");
   check("the queued message is delivered while hidden", (await app.window()).visible === 0 &&
     delivered(prompt, followUp), JSON.stringify(turns()));
   evidence(`delivered ${Date.now() - idleAt} ms after idle, window hidden`);
@@ -356,17 +380,21 @@ try {
   const expected = fail === "interrupt" ? "interrupted by SIGINT" : "waited 15000 ms for delivery while hidden";
   if (injected && error.message === expected) console.log(`injected --fail=${fail}`);
   check("the journey finishes", false, desktop.sanitized(error.stack ?? String(error)));
-  console.log(await desktop.diagnose());
+  if (!injected || error.message !== expected) console.log(await desktop.diagnose());
 }
 clearTimeout(timer);
 stopped.catch(() => {}); // a signal from here on does not stop the cleanup
 
 step("Cleanup");
 const began = Date.now();
-await desktop.close((name, ok, detail) => check(name, ok, detail && desktop.sanitized(detail)));
+const sockets = fail ? desktop.roots().map(tmuxSocket) : [];
+await desktop.close((name, ok, detail) => check(name, ok, detail && desktop.sanitized(detail)), { failOnForced: Boolean(fail) });
 check("no process of the run is left", desktop.processes().length === 0);
+if (fail) checkBoardSockets(desktop, sockets, check);
 const { files, kept } = desktop.leftovers();
 check("and no file", files.length === 0, desktop.sanitized(files.join()));
 console.log(`  cleaned up in ${((Date.now() - began) / 1000).toFixed(1)} s; macOS keeps ${kept} empty directories of WebKit's`);
 finish();
+// Flush the proof and cleanup report before ending an interrupted journey.
+await new Promise((resolve) => process.stdout.write("", resolve));
 process.exit();

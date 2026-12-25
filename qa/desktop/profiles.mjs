@@ -5,8 +5,9 @@
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { processesNaming, reporter, startLunar, tmuxSocket, until } from "../smoke/harness.mjs";
+import { reporter, startLunar, tmuxSocket, until } from "../smoke/harness.mjs";
 import { alive, checkout, commandOf, Desktop, inAgent, listeners, unsupported } from "./harness.mjs";
+import { buildSeed, checkBoardSockets, seedFolder, startFixtureAgent } from "./failure-fixture.mjs";
 import { desktopInvocation } from "./mode.mjs";
 
 const limit = 8 * 60 * 1000; // of everything before the cleanup
@@ -18,9 +19,7 @@ if (obstacle) {
   process.exit(2);
 }
 
-const { check: report, finish } = reporter();
-let failures = 0;
-const check = (name, ok, detail) => { if (!ok) failures++; report(name, ok, detail); };
+const { check, finish } = reporter();
 // Set once an asked-for failure is about to be made, after a setup without one.
 let injected = false;
 const step = (name) => console.log(`\n${name}`);
@@ -511,8 +510,7 @@ async function restartBoth(desktop, app, ids, a, b, report) {
   return app;
 }
 
-// Reused by the success journey and both injection modes. The real launch
-// through WKWebView still opens a native folder sheet for each profile.
+// The success journey opens a native folder sheet for each profile.
 async function startTwoAgents(desktop, app, { main, work }) {
   step("A real tmux agent on each of two boards");
   const start = async (name, cardText, root, prompt) => {
@@ -529,6 +527,59 @@ async function startTwoAgents(desktop, app, { main, work }) {
     pane.split("\n").length === 1) && servers[0].split(" ")[0] !== servers[1].split(" ")[0], servers.join(" / "));
   noListener(desktop, "with two agents running");
   return { a, b, servers };
+}
+
+async function failureProbe(desktop) {
+  step("Seed two profiles and start their independent fixture agents");
+  await desktop.build();
+  const seed = buildSeed(desktop);
+  const work = execFileSync(seed, [desktop.data, "profile", "Work"], { encoding: "utf8", timeout: 30000 }).trim();
+  if (!/^[a-z0-9-]+$/.test(work)) throw new Error("seeding Work returned no valid profile ID");
+  const workRoot = join(desktop.catalog, "profiles", work);
+  const mainFolder = seedFolder(seed, desktop.data, desktop.folder);
+  const workFolder = seedFolder(seed, workRoot, desktop.folder);
+
+  const app = await desktop.launch();
+  const a = await startFixtureAgent(desktop, app, desktop.data, mainFolder, "Default's first prompt");
+  await a.kickoff();
+  const list = await profiles(app);
+  if (list.active === work || !list.profiles.some((profile) => profile.id === work && profile.name === "Work")) {
+    throw new Error("the fixture did not start on Default with Work available");
+  }
+  await app.evaluate((id) => {
+    window.lunarProfiles.switchProfile(id).catch((error) => {
+      window.qaSwitchError = error.code ?? "failed";
+    });
+  }, work);
+  await app.wait("the seeded Work profile", (id) => {
+    if (window.qaSwitchError) return true;
+    const ready = document.documentElement.dataset.profileReady === "true";
+    return ready && document.querySelector('meta[name="lunar-profile"]')?.content === id;
+  }, work, 15000);
+  if ((await meta(app, "lunar-profile")) !== work) throw new Error("the app refused the switch to Work");
+  const b = await startFixtureAgent(desktop, app, workRoot, workFolder, "Work's first prompt");
+  await b.kickoff();
+
+  await front(desktop, app);
+  await hide(app);
+  const bothHidden = async () => {
+    const window = await app.window();
+    return a.socket !== b.socket && a.server !== b.server && a.live() && b.live()
+      && window.window === 1 && window.visible === 0;
+  };
+  if (!(await bothHidden())) throw new Error("two independent live agents and a hidden window were not established");
+  if (fail === "interrupt") {
+    injected = true;
+    process.kill(process.pid, "SIGINT");
+    return new Promise(() => {}); // The signal handler drives cleanup.
+  }
+  try {
+    await app.wait("something that never comes (--fail=timeout)", () => false, null, 3000);
+  } catch (error) {
+    if (error.message === "waited 3000 ms for something that never comes (--fail=timeout)" && await bothHidden()) injected = true;
+    throw error;
+  }
+  throw new Error("the profile wait unexpectedly completed");
 }
 
 async function journey(desktop) {
@@ -554,20 +605,6 @@ async function journey(desktop) {
 
   const { a, b, servers } = await startTwoAgents(desktop, app, { main, work });
 
-  if (fail) {
-    await front(desktop, app);
-    await hide(app);
-    const live = [panes(a.root), panes(b.root)].filter((s) => s.endsWith(" 0"));
-    const window = await app.window();
-    if (failures || live.length !== 2 || window.visible !== 0) {
-      throw new Error(`--fail=${fail} not made: the setup is not whole (${failures} failed checks, ${live.length} live agents, window ${JSON.stringify(window)})`);
-    }
-    injected = true;
-    if (fail === "interrupt") { process.kill(process.pid, "SIGINT"); await sleep(60000); }
-    await app.wait("something that never comes (--fail=timeout)", () => false, null, 3000);
-    throw new Error(`--fail=${fail} did not make the run fail`);
-  }
-
   const copy = await importCopy(app, source);
   const ids = { main, work, copy };
   evidence(`profiles: Default ${main}, Work ${work}, Copy ${copy}`);
@@ -591,13 +628,13 @@ const stopped = new Promise((_, reject) => { stop = reject; });
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => stop(new Error(`interrupted by ${signal}`)));
 const timer = setTimeout(() => stop(new Error(`not finished within ${limit} ms`)), limit);
 try {
-  await Promise.race([journey(desktop), stopped]);
+  await Promise.race([fail ? failureProbe(desktop) : journey(desktop), stopped]);
 } catch (error) {
   // all.mjs takes an expected-failure run only with this line.
-  const asked = fail === "interrupt" ? "interrupted by SIGINT" : "waited 3000 ms for something that never comes";
-  if (injected && !failures && error.message?.startsWith(asked)) console.log(`injected --fail=${fail}, with two live agents and the window hidden`);
+  const asked = fail === "interrupt" ? "interrupted by SIGINT" : "waited 3000 ms for something that never comes (--fail=timeout)";
+  if (injected && error.message === asked) console.log(`injected --fail=${fail}, with two live agents and the window hidden`);
   check("the journey finishes", false, desktop.sanitized(error.stack ?? String(error)));
-  console.log(await desktop.diagnose());
+  if (!injected || error.message !== asked) console.log(await desktop.diagnose());
 }
 clearTimeout(timer);
 stopped.catch(() => {}); // a signal from here on does not stop the cleanup
@@ -608,12 +645,13 @@ const began = Date.now();
 const roots = desktop.roots();
 const sockets = roots.map(tmuxSocket);
 evidence(`${roots.length} board roots, ${sockets.filter((socket) => existsSync(socket)).length} tmux sockets`);
-await desktop.close((name, ok, detail) => check(name, ok, detail && desktop.sanitized(detail)));
+await desktop.close((name, ok, detail) => check(name, ok, detail && desktop.sanitized(detail)), { failOnForced: Boolean(fail) });
 check("no process of the run is left", desktop.processes().length === 0);
-check("no tmux server or socket of any board is left", sockets.every((socket) => !existsSync(socket) && processesNaming(socket).length === 0),
-  sockets.filter((socket) => existsSync(socket) || processesNaming(socket).length).join());
+checkBoardSockets(desktop, sockets, check);
 const { files, kept } = desktop.leftovers();
 check("and no file", files.length === 0, desktop.sanitized(files.join()));
 console.log(`  cleaned up in ${((Date.now() - began) / 1000).toFixed(1)} s; macOS keeps ${kept} empty directories of WebKit's`);
 finish();
+// Flush the proof and cleanup report before ending an interrupted journey.
+await new Promise((resolve) => process.stdout.write("", resolve));
 process.exit();

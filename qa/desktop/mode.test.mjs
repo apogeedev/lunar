@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -61,7 +64,7 @@ test("direct variants accept the flag in either position and reach preflight", (
   }
 });
 
-test("interactive aggregate dispatches only requested fake jobs and requires failure proof", () => {
+test("interactive aggregate dispatches only requested jobs and accepts their complete proofs", () => {
   const script = "qa/desktop/all.mjs";
   const regular = ["run", "agent", "parity", "profiles", "transfers", "ssh"].map((name) => [`${name}.mjs`, "--interactive"]);
   const injections = [
@@ -79,10 +82,35 @@ test("interactive aggregate dispatches only requested fake jobs and requires fai
     const jobs = result.stdout.split("\n").filter((line) => line.startsWith(prefix));
     assert.deepEqual(jobs.map((line) => JSON.parse(line.slice(prefix.length))), expected);
   }
+});
 
-  const result = node([script, "--interactive", "--failures"], { ...env, QA_TEST_MISSING_PROOF: "--fail=page" });
+test("aggregate rejects an incomplete or wrong injection even with a clean-looking summary", () => {
+  for (const variant of [
+    "setup failure", "refusal", "missing marker", "wrong failure", "wrong exit code", "extra failure",
+    "missing cleanup", "missing process proof", "leaked socket", "leaked child",
+    "missing file proof", "forced kill", "failed cleanup", "wrong totals", "missing totals",
+  ]) {
+    const result = node(["qa/desktop/all.mjs", "--interactive", "--failures"], {
+      QA_TEST_AGGREGATE: "1", QA_TEST_BAD_RESULT: variant,
+    });
+    assert.equal(result.error, undefined, variant);
+    assert.equal(result.status, 1, variant + result.stderr);
+    assert.match(result.stdout, /^  FAIL run\.mjs --fail=page: exit /m, variant);
+  }
+});
+
+test("aggregate forwards SIGINT, waits for child cleanup and skips later jobs", (t) => {
+  const work = mkdtempSync(join(tmpdir(), "lunar-aggregate-test-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const result = node(["qa/desktop/all.mjs", "--interactive", "--failures"], {
+    QA_TEST_AGGREGATE: "1", QA_TEST_INTERRUPT_ROOT: work,
+  });
+  assert.equal(result.error, undefined);
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stdout, /FAIL run\.mjs --fail=page: exit 1 .*not the failure asked for/);
+  assert.match(result.stdout, /stand-in cleaned up after SIGINT[\s\S]*=== qa\/desktop/);
+  assert.deepEqual(result.stdout.split("\n").filter((line) => line.startsWith("fake job ")),
+    ['fake job ["run.mjs","--interactive"]']);
+  assert.deepEqual(readdirSync(work), []);
 });
 
 test("the harness refuses direct launch, sandbox, reopen, relaunch and driver requests", () => {
