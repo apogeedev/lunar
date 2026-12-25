@@ -421,3 +421,5 @@ Record actual elapsed time and build/launch counts with the test result.
 Foreground and full desktop savings need measurements from a separately agreed
 operator session. The source counts provide no wall-time estimate. Report the
 Go and browser times separately when measuring coverage moved to those layers.
+The [integration audit](AUDIT.md) records observed hidden timings, coverage
+gaps and the operator run sheet for the paired measurements.

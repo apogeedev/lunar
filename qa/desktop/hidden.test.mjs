@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { gradeHiddenExit, HiddenMonitor } from "./hidden-monitor.mjs";
+import { buildMonitor, gradeHiddenExit, HiddenMonitor } from "./hidden-monitor.mjs";
 
 function scratch(t) {
   const dir = mkdtempSync(join(tmpdir(), "lunar-hidden-test-"));
@@ -48,6 +48,22 @@ test("the observer must arm and finish, and a transient activation fails the run
   const missing = monitor("exit 2");
   await assert.rejects(missing.ready(), /failed to arm/);
   await assert.rejects(missing.finish(), /failed/);
+});
+
+test("workspace observation ignores other bundles and retains a fixture activation through shutdown", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  const dir = scratch(t);
+  const binary = join(dir, "watch");
+  const source = fileURLToPath(new URL("./testdata/watch-hidden-test.m", import.meta.url));
+  await buildMonitor(source, binary);
+  const id = `io.github.apogeedev.lunar.fixture.watch-test-${process.pid}`;
+  for (const [activated, expectedStatus] of [[`${id}-other`, 0], [id, 1]]) {
+    const result = spawnSync(binary, [id, activated], { input: "q", encoding: "utf8", timeout: 5000 });
+    assert.equal(result.status, expectedStatus, result.error?.message ?? result.stderr);
+    assert.equal(result.stdout, "ready\nfinished\n");
+    assert.equal(result.stderr, expectedStatus ? "workspace activation for fixture PID 123\n" : "");
+  }
 });
 
 test("AppKit intercepts forbidden calls and latches transient events without a window", {
