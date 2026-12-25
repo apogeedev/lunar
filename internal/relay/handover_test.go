@@ -786,6 +786,59 @@ func TestLiveDrainTerminalWriteFailureFencesReplacement(t *testing.T) {
 	controller(t, l)
 }
 
+func TestLiveDrainPrepareRetryDuringCancellation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	l := layout(t, idA, home(t))
+	s, _ := running(t, liveTestOptions(l))
+	j, err := s.Journal()
+	must(t, err)
+	controller(t, l)
+	owner := liveTestSession(t, s)
+	args := liveTestArgs(s, 12, 8*time.Second)
+	r, err := liveTestCall(owner, ctx, args)
+	liveTestPhase(t, args, r, err, remote.LiveHandoverPrepared)
+	d := liveTestDrain(t, s)
+
+	// Hold the SQLite writer lock without changing the prepared record so
+	// cancellation cannot finish its terminal write while the owner retries.
+	db, err := sql.Open("sqlite", l.Journal)
+	must(t, err)
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	must(t, err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `UPDATE live_handover SET result = result WHERE 0`)
+	must(t, err)
+
+	controller(t, l)
+	select {
+	case <-d.ctx.Done():
+	case <-ctx.Done():
+		t.Fatal("competing controller did not cancel the live handover")
+	}
+	status := liveTestAction(args, remote.LiveHandoverStatus)
+	_, err = liveTestCall(owner, ctx, status)
+	refused(t, err, remote.CodeBusy, remote.NotApplied)
+	_, err = liveTestCall(owner, ctx, args)
+	refused(t, err, remote.CodeBusy, remote.NotApplied)
+
+	must(t, tx.Rollback())
+	select {
+	case <-d.done:
+	case <-ctx.Done():
+		t.Fatal("live handover did not finish cancellation")
+	}
+	r, err = liveTestCall(owner, ctx, status)
+	liveTestPhase(t, args, r, err, remote.LiveHandoverCancelled)
+	record, err := j.Handover(ctx, args.Key.Attempt)
+	must(t, err)
+	if record.Phase != remote.LiveHandoverCancelled {
+		t.Fatalf("durable phase = %s, want cancelled", record.Phase)
+	}
+}
+
 func TestLiveDrainPreparedOwnerDisconnect(t *testing.T) {
 	l := layout(t, idA, home(t))
 	s, _ := running(t, liveTestOptions(l))

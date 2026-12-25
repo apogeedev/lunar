@@ -127,13 +127,7 @@ func (s *Supervisor) liveStatus(ctx context.Context, key remote.LiveHandoverKey)
 		}
 		select {
 		case <-d.ready:
-			if d.prepared {
-				if d.ctx.Err() != nil {
-					return remote.Reply{}, remote.Errorf(remote.CodeBusy, remote.NotApplied, "live handover is ending")
-				}
-				return marshalReply(d.result(remote.LiveHandoverPrepared))
-			}
-			return remote.Reply{}, d.err
+			return d.preparationReply()
 		default:
 			return remote.Reply{}, remote.Errorf(remote.CodeBusy, remote.NotApplied, "live handover is preparing")
 		}
@@ -231,11 +225,20 @@ func (d *liveDrain) answer(ctx context.Context) (remote.Reply, error) {
 	case <-ctx.Done():
 		return remote.Reply{}, ctx.Err()
 	case <-d.ready:
-		if d.err != nil {
-			return remote.Reply{}, d.err
-		}
-		return marshalReply(d.result(remote.LiveHandoverPrepared))
+		return d.preparationReply()
 	}
+}
+
+// preparationReply requires ready to be closed. Cancellation can invalidate
+// a prepared reservation before its terminal phase is recorded.
+func (d *liveDrain) preparationReply() (remote.Reply, error) {
+	if d.err != nil {
+		return remote.Reply{}, d.err
+	}
+	if d.ctx.Err() != nil {
+		return remote.Reply{}, remote.Errorf(remote.CodeBusy, remote.NotApplied, "live handover is ending")
+	}
+	return marshalReply(d.result(remote.LiveHandoverPrepared))
 }
 
 // publishPrepared checks connection ownership again after the disk write.
