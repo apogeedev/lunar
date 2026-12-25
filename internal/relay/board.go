@@ -467,13 +467,19 @@ func (b *boardServer) call(ctx context.Context, run remote.RunRef, args remote.B
 	var refused *remote.Error
 	switch {
 	case err == nil:
-		var result remote.BoardResult
-		if reply.Pending || json.Unmarshal(reply.Result, &result) != nil {
+		var result *remote.BoardResult
+		if reply.Pending || json.Unmarshal(reply.Result, &result) != nil || result == nil {
+			if writes {
+				b.s.unconfirmedBoardWrite()
+			}
 			return boardAnswer{Error: "Lunar gave no readable answer" + outcomeUnknown}, false
 		}
-		return boardAnswer{Result: &result}, false
+		return boardAnswer{Result: result}, false
 	case errors.As(err, &refused):
-		if refused.Code == remote.CodeInputNeeded && args.Stdin == nil {
+		if writes && refused.Outcome != remote.NotApplied {
+			b.s.unconfirmedBoardWrite()
+		}
+		if refused.Code == remote.CodeInputNeeded && refused.Outcome == remote.NotApplied && args.Stdin == nil {
 			return boardAnswer{Input: true}, false
 		}
 		if refused.Code == remote.CodeNotAuthorized {

@@ -45,9 +45,9 @@ func (j *Journal) EndPreparation(ctx context.Context, terminal remote.LiveHandov
 		if wasPrepared {
 			prepared := terminal
 			prepared.Phase = remote.LiveHandoverPrepared
-			before, err := json.Marshal(prepared)
-			if err != nil {
-				return err
+			before, marshalErr := json.Marshal(prepared)
+			if marshalErr != nil {
+				return marshalErr
 			}
 			res, err = tx.ExecContext(ctx, `UPDATE live_handover SET result = ? WHERE attempt = ? AND result = ?`, after, prepared.Key.Attempt, before)
 		} else {

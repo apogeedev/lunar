@@ -106,7 +106,7 @@ type Supervisor struct {
 	drainingWork       int
 	starting           map[string]int // admitted commands that may not have reached the journal
 	boardUnconfirmed   bool
-	drainStorageFailed bool
+	drainStorageFailed bool // this source could not retire its durable prepared record
 	lastDrain          remote.LiveHandoverResult
 
 	journalMu sync.Mutex
@@ -610,6 +610,8 @@ func (s *Supervisor) grantHandover(ctx context.Context, uninstall bool) (remote.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
+	case s.drainStorageFailed:
+		why = "a prepared live handover could not be closed"
 	case why != "":
 	case s.commands != before:
 		// It may have begun after inUse looked.
@@ -748,7 +750,7 @@ func (s *Supervisor) keepSocket() {
 
 func (s *Supervisor) idle() bool {
 	s.mu.Lock()
-	quiet := s.drain == nil && s.pending == 0 && len(s.conns) == 0 && time.Since(s.lastActive) >= s.opts.Idle
+	quiet := s.drain == nil && !s.drainStorageFailed && s.pending == 0 && len(s.conns) == 0 && time.Since(s.lastActive) >= s.opts.Idle
 	s.mu.Unlock()
 	return quiet && !s.liveWork()
 }
@@ -764,7 +766,7 @@ func (s *Supervisor) liveWork() bool {
 // listens again and reports false.
 func (s *Supervisor) exitIfStillIdle() bool {
 	s.mu.Lock()
-	if s.drain != nil {
+	if s.drain != nil || s.drainStorageFailed {
 		s.mu.Unlock()
 		return false
 	}

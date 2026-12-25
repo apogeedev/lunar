@@ -218,14 +218,15 @@ artifacts. One attached controller owns the attempt. The deadline, owner
 disconnect, another same-UID attach, or explicit cancellation reopens
 admission after the checkpoint writer has stopped. A prepared attempt and its
 terminal phase are recorded in the journal's `live_handover` table. If the
-terminal write fails after preparation, the supervisor resumes serving and
-refuses further live attempts in that process. Release, startup fencing and
-recovery are still needed before enabling the wire handler.
+terminal write fails after preparation, the source resumes serving and blocks
+further live attempts, legacy handover, uninstall quiesce and idle exit.
+Release, startup fencing and recovery are still needed before enabling the
+wire handler.
 
 | Work | Effect on preparation |
 | --- | --- |
 | Launch, stop, input, input void and user decisions | Admitted calls and their detached workers finish their current writes. Supported journal-pending commands keep their original operation IDs and are settled by existing recovery logic. A possibly delivered input or decision is never sent again. Fresh calls are refused during the fence. Duplicates and operation status can still find accepted IDs, including one admitted just before its first journal write. Withdrawal looks up existing IDs during the fence. |
-| Agent bdd commands and board synchronization | Already accepted calls can finish. New agent bdd calls receive a retryable refusal before the relay forwards or queues them. Queued notes retain their original delivery IDs. An arbitrary board write lost in transit, or a possibly delivered note that could not be queued, prevents preparation because the source cannot prove the write has settled. |
+| Agent bdd commands and board synchronization | Already accepted calls can finish. New agent bdd calls receive a retryable refusal before the relay forwards or queues them. Queued notes retain their original delivery IDs. An arbitrary board write with an uncertain outcome, or a possibly delivered note that could not be queued, prevents preparation because the source cannot prove the write has settled. |
 | Setup and sign-in | Active setup changes must settle by the deadline. A pending setup record that cannot be settled, or an active connection-owned sign-in, defers preparation. |
 | Run polling and streams | The source waits for an admitted poll and its asynchronous readers, then copies events through a captured run-store sequence for each unsealed stream. The runtime and tmux continue, so later output remains available from its original source. Event readers may consume the finite journal prefix. Acknowledgements park during the fence and resume on cancellation, or the controller can resume at its own durable cursor after reconnecting. |
 | Storage and unknown work | An unhealthy journal, a failed checkpoint, or an unsupported pending operation prevents preparation. Successful event pages retain their original sequence and source keys if a later page fails. The next poll continues from the last committed page. |

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -529,6 +530,126 @@ func TestLiveDrainTracksBoardCalls(t *testing.T) {
 	}
 	r, err = liveTestCall(owner, ctx, liveTestAction(args, remote.LiveHandoverCancel))
 	liveTestPhase(t, args, r, err, remote.LiveHandoverCancelled)
+}
+
+func TestLiveDrainBoardWriteOutcomes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		reply remote.Reply
+		err   error
+		safe  bool
+	}{
+		{name: "unknown", err: remote.Errorf(remote.CodeCancelled, remote.Unknown, "interrupted")},
+		{name: "still pending", err: remote.Errorf(remote.CodeBusy, remote.StillPending, "running")},
+		{name: "uncertain input request", err: remote.Errorf(remote.CodeInputNeeded, remote.Unknown, "input requested")},
+		{name: "failed", err: remote.Errorf(remote.CodeFailed, remote.Failed, "failed")},
+		{name: "pending reply", reply: remote.Reply{Pending: true}},
+		{name: "unreadable reply", reply: remote.Reply{Result: json.RawMessage(`"unreadable"`)}},
+		{name: "null reply", reply: remote.Reply{Result: json.RawMessage(`null`)}},
+		{name: "not applied", err: remote.Errorf(remote.CodeCancelled, remote.NotApplied, "refused"), safe: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			l := layout(t, idA, home(t))
+			s, _ := agentRelay(t, l, liveTestOptions(l))
+			socket, err := dialSupervisor(l.Socket, l.UID)
+			must(t, err)
+			var writes atomic.Int32
+			conn, err := remote.Dial(ctx, socket, remote.Config{Identity: l.Identity, Capabilities: []string{remote.CapabilityBoard},
+				Handler: remote.HandlerFunc(func(ctx context.Context, call remote.Call) (remote.Reply, error) {
+					if call.Op != remote.OpBoard {
+						return remote.Reply{}, remote.Errorf(remote.CodeUnsupportedOp, remote.NotApplied, "unexpected call")
+					}
+					writes.Add(1)
+					return tc.reply, tc.err
+				}),
+			})
+			must(t, err)
+			t.Cleanup(func() { conn.Close() })
+			owner := liveTestSession(t, s)
+			wantAnswer := outcomeUnknown
+			if tc.safe {
+				wantAnswer = nothingDone
+			}
+			boardArgs := remote.BoardArgs{Args: []string{"update", "fixture-card", "--title", "test"}}
+			s.board.answerCommand(ctx, refOf("run"), boardArgs, func(a boardAnswer) bool {
+				if !strings.Contains(a.Error, wantAnswer) {
+					t.Errorf("board answer %+v, want %q", a, wantAnswer)
+				}
+				return true
+			})
+
+			args := liveTestArgs(s, 9, 5*time.Second)
+			r, err := liveTestCall(owner, ctx, args)
+			if tc.safe {
+				liveTestPhase(t, args, r, err, remote.LiveHandoverPrepared)
+				r, err = liveTestCall(owner, ctx, liveTestAction(args, remote.LiveHandoverCancel))
+				liveTestPhase(t, args, r, err, remote.LiveHandoverCancelled)
+			} else {
+				refused(t, err, remote.CodeBusy, remote.NotApplied)
+				r, err = liveTestCall(owner, ctx, liveTestAction(args, remote.LiveHandoverStatus))
+				liveTestPhase(t, args, r, err, remote.LiveHandoverBlocked)
+			}
+			if writes.Load() != 1 {
+				t.Fatalf("got %d board writes", writes.Load())
+			}
+		})
+	}
+}
+
+func TestLiveDrainTerminalWriteFailureFencesReplacement(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	l := layout(t, idA, home(t))
+	s, _ := running(t, liveTestOptions(l))
+	j, err := s.Journal()
+	must(t, err)
+
+	// Reject only the terminal update. The prepared insert and journal reads
+	// still succeed, so neither ordinary storage nor live work keeps us here.
+	db, err := sql.Open("sqlite", l.Journal)
+	must(t, err)
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER fail_handover_update BEFORE UPDATE ON live_handover
+		BEGIN SELECT RAISE(ABORT, 'fixture terminal write failure'); END`)
+	closeErr := db.Close()
+	must(t, err)
+	must(t, closeErr)
+
+	client := controller(t, l)
+	owner := liveTestSession(t, s)
+	args := liveTestArgs(s, 10, 5*time.Second)
+	r, err := liveTestCall(owner, ctx, args)
+	liveTestPhase(t, args, r, err, remote.LiveHandoverPrepared)
+	r, err = liveTestCall(owner, ctx, liveTestAction(args, remote.LiveHandoverCancel))
+	liveTestPhase(t, args, r, err, remote.LiveHandoverBlocked)
+	record, err := j.Handover(ctx, args.Key.Attempt)
+	must(t, err)
+	if record.Phase != remote.LiveHandoverPrepared {
+		t.Fatalf("durable phase = %s, want prepared", record.Phase)
+	}
+	if !s.admitLiveWork() {
+		t.Fatal("admission stayed fenced")
+	}
+	s.leaveLiveWork()
+	_, err = liveTestCall(owner, ctx, liveTestArgs(s, 11, 5*time.Second))
+	refused(t, err, remote.CodeStorage, remote.NotApplied)
+	for _, op := range []string{remote.OpHandover, remote.OpQuiesceUninstall} {
+		_, err = client.Call(ctx, remote.Call{Op: op})
+		refused(t, err, remote.CodeBusy, remote.NotApplied)
+	}
+
+	client.Close()
+	eventually(t, "controller detached", func() bool { return s.attached() == 0 })
+	s.mu.Lock()
+	s.lastActive = time.Now().Add(-s.opts.Idle)
+	s.mu.Unlock()
+	if s.idle() || s.exitIfStillIdle() {
+		t.Fatal("supervisor allowed idle exit with an unresolved prepared attempt")
+	}
+	controller(t, l)
 }
 
 func TestLiveDrainPreparedOwnerDisconnect(t *testing.T) {
