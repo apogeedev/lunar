@@ -111,6 +111,13 @@ func (l *fakeLink) Close() error {
 }
 func (l *fakeLink) lose() { l.once.Do(func() { close(l.done) }) }
 
+type describedLink struct {
+	*fakeLink
+	details RelayDetails
+}
+
+func (l describedLink) MachineDetails() (string, RelayDetails) { return "amd64", l.details }
+
 // lab is a Manager over fakes.
 type lab struct {
 	t     *testing.T
@@ -806,6 +813,41 @@ func TestRefreshChecksAgainOverAnExistingLink(t *testing.T) {
 	}
 	if !s.LastCheck.After(first.LastCheck.Add(time.Minute)) {
 		t.Fatal("the failed check was not recorded")
+	}
+}
+
+func TestRefreshReplacesRelayDiagnosticsAfterOffline(t *testing.T) {
+	l := newLab(t, nil)
+	k := l.add("i1", "m")
+	pending := RelayDetails{
+		RelayVersion: "2.0.0", RelayBuild: "old", ExpectedRelayVersion: "2.0.0", ExpectedRelayBuild: "new",
+		UpgradePending: true, UpgradeReason: deploy.UpgradeBusy,
+	}
+	answer := func(details RelayDetails) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.results[k] = func(context.Context) (Link, error) {
+			return describedLink{newLink(), details}, nil
+		}
+	}
+	answer(pending)
+	s, err := l.m.Refresh(t.Context(), k)
+	if err != nil || !s.Connected || s.RelayDetails != pending {
+		t.Fatalf("connected: %+v, %v", s, err)
+	}
+
+	l.fail(k, errUnreach)
+	s, err = l.m.Refresh(t.Context(), k)
+	if err == nil || s.State != Disconnected || s.Connected || s.RelayDetails != pending {
+		t.Fatalf("disconnected: %+v, %v", s, err)
+	}
+
+	current := pending
+	current.RelayBuild, current.UpgradePending, current.UpgradeReason = current.ExpectedRelayBuild, false, ""
+	answer(current)
+	s, err = l.m.Refresh(t.Context(), k)
+	if err != nil || !s.Connected || s.RelayDetails != current {
+		t.Fatalf("reconnected: %+v, %v", s, err)
 	}
 }
 

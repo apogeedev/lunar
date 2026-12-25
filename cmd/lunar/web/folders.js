@@ -144,7 +144,8 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
     const metadata = [
       ["SSH destination", machineName(machine)],
       ["Linux architecture", machine.arch || "Unknown"],
-      ["Lunar relay", machine.relayVersion || "Unknown"],
+      [machine.connected ? "Running Lunar relay" : "Last observed Lunar relay", machine.relay.running || "Unknown"],
+      ...(machine.relay.expected ? [["Bundled Lunar relay", machine.relay.expected]] : []),
       ["Last check", lastCheck],
     ];
     return el("li", { class: "remote-folder-row", "data-id": id },
@@ -153,6 +154,7 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
       el("p", { class: "settings-notice", role: "status" }, managementError?.message ?? ""),
       el("div", { class: "remote-machine-details", id: detailsId, ...(open ? {} : { hidden: "" }) }, ...(open ? [
         el("dl", { class: "remote-plan" }, ...metadata.flatMap(([key, value]) => [el("dt", {}, key), el("dd", {}, value)])),
+        ...(machine.relay.notice ? [el("p", { class: "settings-intro", role: "status" }, machine.relay.notice)] : []),
         el("p", { class: "settings-notice", role: "status" }, problem?.message ?? ""),
         ...(problem?.command ? [el("code", { class: "remote-command" }, problem.command)] : []),
         el("h4", {}, "Working directories"),

@@ -351,6 +351,23 @@ test("a read of before a change of a tool ended does not count", async () => {
   assert.equal(code(s), null);
 });
 
+test("relay diagnostics tolerate legacy responses and distinguish same-version builds", () => {
+  const legacy = machine("m1");
+  assert.deepEqual(describeMachine(legacy).relay, { running: "", expected: "", notice: "" });
+  assert.deepEqual(describeMachine({ ...legacy, relayVersion: "2.0.0" }).relay,
+    { running: "2.0.0", expected: "", notice: "" });
+
+  const pending = { ...legacy, connected: true, relayVersion: "2.0.0", expectedRelayVersion: "2.0.0",
+    relayBuild: "a".repeat(64), expectedRelayBuild: "a".repeat(12) + "b".repeat(52), upgradePending: true,
+    upgradeReason: "future_reason" };
+  assert.deepEqual(describeMachine(pending).relay, {
+    running: "2.0.0 · aaaaaaaaaaaaa", expected: "2.0.0 · aaaaaaaaaaaab",
+    notice: "Relay upgrade pending. New sessions on this connection use the running relay build.",
+  });
+  assert.match(describeMachine({ ...pending, connected: false }).relay.notice, /at the last successful connection/);
+  assert.equal(describeMachine({ ...pending, upgradePending: false }).relay.notice, "");
+});
+
 test("partial readiness: each runtime stands by itself, signed out apart from missing", () => {
   const r = describeReadiness("m1", view("m1", { found: found(row("claude"), row("codex", "signed_out"), row("opencode", "missing"), row("x", "timeout")) }));
   assert.deepEqual(r.runtimes.map((x) => [x.state, x.action?.kind ?? null]), [["ready", null], ["signed_out", "sign_in"], ["missing", "install"], ["timeout", "check"]]);

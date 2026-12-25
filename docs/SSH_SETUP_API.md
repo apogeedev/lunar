@@ -128,7 +128,9 @@ runs in the background. Read it until `state` settles, about every 300 ms.
   "id": "m…", "destination": "lab", "label": "lab", "targets": [],
   "canonical": {"user": "dev", "host": "lab.example", "port": 22},
   "state": "disconnected", "connected": false, "lastCheck": "…",
-  "arch": "amd64", "relayVersion": "1.0.0",
+  "arch": "amd64", "relayVersion": "1.0.0", "relayBuild": "…",
+  "expectedRelayVersion": "1.0.0", "expectedRelayBuild": "…",
+  "upgradePending": true, "upgradeReason": "handover_busy",
   "problem": {"code": "unreachable", "detail": "…", "guidance": "…", "remedy": "check_network", "retry": true},
   "consent": {"relay": {"granted": true, "grantedAt": "…"}, "board": {"granted": false}},
   "launch": {"allowed": false, "reason": "board_trust_required"},
@@ -140,9 +142,23 @@ runs in the background. Read it until `state` settles, about every 300 ms.
   or `action_needed`. It is not kept across restarts yet.
 - `lastCheck`, `lastSync` and `nextRetry` are left out until there is one, and
   `canonical` is null until the machine has a saved relay agreement.
-- `arch` and `relayVersion` are optional cached values from the last successful
-  connection to this profile’s machine. The version is what the running
-  supervisor reports.
+- `arch`, `relayVersion` and `relayBuild` are optional cached values from the
+  last successful connection to this profile’s machine. The version and build
+  digest come from the supervisor. Older supervisors can omit the digest, in
+  which case deployment compares versions.
+- `expectedRelayVersion` and `expectedRelayBuild` identify the bundled artifact
+  selected for that connection. The artifact may already have been on the
+  machine. Its digest does not identify the running supervisor.
+- `upgradePending: true` means the compatible supervisor remained on a different
+  build under the existing upgrade policy. New sessions through that connection
+  still use that supervisor. A newer supervisor is accepted without requesting a
+  downgrade. Clients must tolerate missing fields, including in older API
+  responses. If `connected` is false, these values describe the last successful
+  connection and may be stale. A successful reconnect replaces the observation.
+- `upgradeReason`, when present, is `handover_busy` (handover returned busy),
+  `handover_unsupported` (the capability was absent),
+  `handover_unconfirmed` (agreement could not be confirmed), or
+  `build_still_differs` (a different build reported after accepted handover).
 - `launch.reason`: `relay_consent_required`, `board_trust_required` or
   `identity_changed`. For all of them offer `authorize`.
 - A refresh installs the relay again, or upgrades it, if needed: the `relay`

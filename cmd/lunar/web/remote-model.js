@@ -177,6 +177,36 @@ export const AVAILABILITY_LABELS = {
 // The time of an API date in milliseconds, or null.
 const time = (text) => { const at = Date.parse(text ?? ""); return Number.isNaN(at) ? null : at; };
 
+const UPGRADE_REASONS = {
+  handover_busy: "The relay was busy when asked to switch builds.",
+  handover_unsupported: "The running relay cannot switch builds on request.",
+  handover_unconfirmed: "Lunar could not confirm that the relay agreed to switch builds.",
+  build_still_differs: "The supervisor still reported a different build after handover.",
+};
+
+function relayDiagnostics(machine) {
+  const running = machine.relayBuild ?? "";
+  const expected = machine.expectedRelayBuild ?? "";
+  let length = 12;
+  if (running && expected && running !== expected) {
+    while (running.slice(0, length) === expected.slice(0, length)) length++;
+  }
+  const identity = (version, build) => [version, build && build.slice(0, length)].filter(Boolean).join(" · ");
+  const pending = machine.upgradePending === true;
+  const reason = Object.hasOwn(UPGRADE_REASONS, machine.upgradeReason) ? UPGRADE_REASONS[machine.upgradeReason] : "";
+  const impact = machine.connected === true
+    ? "New sessions on this connection use the running relay build."
+    : "Refresh to check which build will handle new sessions.";
+  return {
+    running: identity(machine.relayVersion, running),
+    expected: identity(machine.expectedRelayVersion, expected),
+    notice: pending ? [
+      machine.connected === true ? "Relay upgrade pending." : "A relay upgrade was pending at the last successful connection.",
+      reason, impact,
+    ].filter(Boolean).join(" ") : "",
+  };
+}
+
 // A machine of GET /api/ssh/machines as the page shows it. `refreshing` is
 // whether this page is asking it now, and `error` why the last request failed.
 export function describeMachine(machine, { refreshing = false, error = null } = {}) {
@@ -192,6 +222,7 @@ export function describeMachine(machine, { refreshing = false, error = null } = 
     lastCheck: time(machine.lastCheck),
     arch: machine.arch ?? "",
     relayVersion: machine.relayVersion ?? "",
+    relay: relayDiagnostics(machine),
     nextRetry: time(machine.nextRetry),
     problem: describeProblem(machine.problem, machine.destination),
     error,

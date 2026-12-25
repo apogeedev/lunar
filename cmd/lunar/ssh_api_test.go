@@ -149,15 +149,22 @@ type labLink struct {
 	lab         *sshLab
 	destination string
 
-	home string
-	done chan struct{}
-	once sync.Once
+	home    string
+	done    chan struct{}
+	once    sync.Once
+	details connmgr.RelayDetails
 }
 
 func (l *labLink) Done() <-chan struct{} { return l.done }
 func (l *labLink) Close() error          { l.once.Do(func() { close(l.done) }); return nil }
 
-func (*labLink) MachineDetails() (string, string) { return "amd64", "1.0.0" }
+func (l *labLink) MachineDetails() (string, connmgr.RelayDetails) {
+	details := l.details
+	if details.RelayVersion == "" {
+		details.RelayVersion = "1.0.0"
+	}
+	return "amd64", details
+}
 
 func (l *labLink) Call(ctx context.Context, c remote.Call) (remote.Reply, error) {
 	if c.Op == remote.OpReadiness {
@@ -314,6 +321,36 @@ func (p *sshPage) machines() []sshMachine {
 	var out struct{ Machines []sshMachine }
 	p.do("GET", "/api/ssh/machines", "", http.StatusOK, &out)
 	return out.Machines
+}
+
+func TestSSHMachineRelayDiagnosticsJSON(t *testing.T) {
+	l := newSSHLab(t)
+	running, expected := strings.Repeat("b", 64), strings.Repeat("a", 64)
+	l.relay = func(t deploy.Target) (connmgr.Link, error) {
+		return &labLink{lab: l, destination: t.Destination, home: l.home, done: make(chan struct{}),
+			details: connmgr.RelayDetails{
+				RelayVersion: "1.0.0", RelayBuild: running, ExpectedRelayVersion: "1.0.0", ExpectedRelayBuild: expected,
+				UpgradePending: true, UpgradeReason: deploy.UpgradeBusy,
+			}}, nil
+	}
+	p := browserPage(t, t.TempDir(), l)
+	v := p.until(p.add("~/work/app").ID, setupConfirm)
+	p.confirm(v, `"relay":true,"board":false`)
+
+	var out struct{ Machines []map[string]any }
+	p.do("GET", "/api/ssh/machines", "", http.StatusOK, &out)
+	if len(out.Machines) != 1 {
+		t.Fatalf("machines: %+v", out.Machines)
+	}
+	for field, want := range map[string]any{
+		"connected": true, "relayVersion": "1.0.0", "relayBuild": running,
+		"expectedRelayVersion": "1.0.0", "expectedRelayBuild": expected,
+		"upgradePending": true, "upgradeReason": "handover_busy",
+	} {
+		if got := out.Machines[0][field]; got != want {
+			t.Errorf("%s = %v, want %v", field, got, want)
+		}
+	}
 }
 
 func (p *sshPage) launch(id board.TargetID) error {

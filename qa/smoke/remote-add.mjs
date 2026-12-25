@@ -35,6 +35,7 @@ try {
   let folders = [];
   let uninstalls = 0;
   let refreshes = 0;
+  let showRelayBuilds = false;
   let offline = false;
   let cachedChecking = false;
   let cachedCurrent = true;
@@ -78,6 +79,11 @@ try {
   };
   const savedMachine = () => ({ id: "m1", destination: "lab", canonical,
     state: offline ? "disconnected" : "reachable", connected: !offline, arch: "amd64", relayVersion: "1.2.3",
+    ...(showRelayBuilds ? {
+      relayBuild: (refreshes < 2 ? "a" : "b").repeat(64),
+      expectedRelayVersion: "1.2.3", expectedRelayBuild: "b".repeat(64),
+      ...(refreshes < 2 ? { upgradePending: true, upgradeReason: "handover_busy" } : {}),
+    } : {}),
     lastCheck: "2026-01-02T03:04:05Z", ...(offline ? { problem: problem("authentication", "open_terminal") } : {}),
     targets: folders, launch: { allowed: true }, consent: { relay: { granted: !uninstalled } }, uninstallToken: "fixture-uninstall",
     ...(uninstalled ? { uninstall: "done" } : {}),
@@ -805,6 +811,7 @@ try {
 
   remoteTmux = false;
   cachedCurrent = false;
+  showRelayBuilds = true;
   const beforeOpen = sshWrites.length;
   await page.reload();
   await page.locator(".card-open").first().waitFor();
@@ -839,11 +846,14 @@ try {
   cachedCurrent = true;
   assert.equal(await hostRow.getByRole("list", { name: "Directories on this machine" }).getByRole("listitem").count(), 2);
   await hostRow.getByText("amd64", { exact: true }).waitFor();
-  await hostRow.getByText("1.2.3", { exact: true }).waitFor();
+  await hostRow.getByText("1.2.3 · aaaaaaaaaaaa", { exact: true }).waitFor();
+  await hostRow.getByText("1.2.3 · bbbbbbbbbbbb", { exact: true }).waitFor();
+  await hostRow.getByText("Relay upgrade pending. The relay was busy when asked to switch builds. New sessions on this connection use the running relay build.", { exact: true }).waitFor();
   assert.equal(await hostRow.locator("time").getAttribute("datetime"), "2026-01-02T03:04:05.000Z");
 
   await refresh.press("Enter");
   await hostRow.getByText("The machine didn’t accept the sign-in.", { exact: false }).waitFor();
+  await hostRow.getByText("A relay upgrade was pending at the last successful connection.", { exact: false }).waitFor();
   assert.equal(await status.textContent(), "Offline");
   assert.equal(await focused(refresh), true);
   await refresh.press("Enter");
@@ -852,6 +862,8 @@ try {
   assert.equal(await toggle.getAttribute("aria-expanded"), "true");
   assert.equal(await focused(refresh), true);
   await hostRow.getByText("3.4", { exact: true }).waitFor();
+  assert.equal(await hostRow.getByText(/upgrade.*pending/i).count(), 0);
+  assert.equal(await hostRow.getByText("1.2.3 · bbbbbbbbbbbb", { exact: true }).count(), 2);
   assert.deepEqual(sshWrites.slice(beforeOpen), Array(2).fill("/api/ssh/machines/m1/refresh")
     .concat("/api/ssh/machines/m1/runtimes/check"));
 

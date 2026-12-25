@@ -30,6 +30,11 @@ func (c deployer) Connect(ctx context.Context, t deploy.Target, g deploy.Grant, 
 func (l *DeployLink) Relay() *remote.Conn { return l.Session.Conn }
 
 // MachineDetails is cached metadata from the platform probe and relay handshake.
-func (l *DeployLink) MachineDetails() (arch, relayVersion string) {
-	return l.Session.Platform.Arch, l.Session.RelayVersion()
+func (l *DeployLink) MachineDetails() (string, RelayDetails) {
+	s := l.Session
+	return s.Platform.Arch, RelayDetails{
+		RelayVersion: s.RelayVersion(), RelayBuild: s.Status.Build,
+		ExpectedRelayVersion: s.Version, ExpectedRelayBuild: s.SHA256,
+		UpgradePending: s.UpgradePending, UpgradeReason: s.UpgradeReason,
+	}
 }

@@ -92,7 +92,9 @@ func relayMain(version string, args []string) int {
 		return fail(err)
 	}
 	var out io.Writer = os.Stdout
-	if legacy {
+	// The attach executable may be newer than the supervisor behind it.
+	_, legacyPeer := os.Stat(filepath.Join(home, "legacy-peer"))
+	if legacy || legacyPeer == nil {
 		out = withoutHandover{out}
 	}
 	if err := relay.Splice(conn, os.Stdin, out); err != nil {
@@ -468,7 +470,7 @@ func TestUpgrade(t *testing.T) {
 
 	d := m.deployer("1.1.0", relays(t, "1.1.0"))
 	during := mustConnect(t, d, profileP)
-	if !during.Installed || !during.UpgradePending || during.Status.Instance != first.Status.Instance ||
+	if !during.Installed || !during.UpgradePending || during.UpgradeReason != UpgradeBusy || during.Status.Instance != first.Status.Instance ||
 		during.Status.Software != "lunar-relay/1.0.0" {
 		t.Fatalf("the busy supervisor was not kept: %+v", during)
 	}
@@ -478,7 +480,7 @@ func TestUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := mustConnect(t, d, profileP)
-	if after.Installed || after.UpgradePending || after.Status.Software != "lunar-relay/1.1.0" || after.Status.Build != after.SHA256 {
+	if after.Installed || after.UpgradePending || after.UpgradeReason != "" || after.Status.Software != "lunar-relay/1.1.0" || after.Status.Build != after.SHA256 {
 		t.Fatalf("not handed over: %+v", after)
 	}
 	if now, err := os.Stat(oldFile); err != nil || !os.SameFile(before, now) || !now.ModTime().Equal(before.ModTime()) {
@@ -488,7 +490,7 @@ func TestUpgrade(t *testing.T) {
 	// An older Lunar uses the newer supervisor and does not replace it.
 	after.Conn.Close()
 	back := mustConnect(t, m.deployer("1.0.0", old), profileP)
-	if back.UpgradePending || back.Status.Instance != after.Status.Instance {
+	if back.UpgradePending || back.UpgradeReason != "" || back.Status.Instance != after.Status.Instance || back.Status.Build == back.SHA256 {
 		t.Fatalf("downgraded: %+v", back)
 	}
 }
@@ -499,8 +501,12 @@ func TestUpgradeFromBeforeHandover(t *testing.T) {
 	t.Parallel()
 	m := newMachine(t, "x86_64")
 	first := mustConnect(t, m.deployer("0.9.0", relays(t, "0.9.0")), profileP)
-	if first.Conn.Peer().Has(remote.CapabilityHandover) || first.Status.Build != "" {
+	if first.Conn.Peer().Has(remote.CapabilityHandover) || first.Status.Build != "" || first.UpgradePending || first.UpgradeReason != "" {
 		t.Fatalf("not a relay from before: %+v", first.Status)
+	}
+	legacy := filepath.Join(m.home, "legacy-peer")
+	if err := os.WriteFile(legacy, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	busy := filepath.Join(m.home, "busy")
 	if err := os.WriteFile(busy, nil, 0o600); err != nil {
@@ -511,7 +517,7 @@ func TestUpgradeFromBeforeHandover(t *testing.T) {
 	kept := func(what string) {
 		t.Helper()
 		s := mustConnect(t, d, profileP)
-		if !s.UpgradePending || s.Status.Instance != first.Status.Instance {
+		if !s.UpgradePending || s.UpgradeReason != UpgradeUnsupported || s.Status.Instance != first.Status.Instance || s.Status.Build != "" {
 			t.Fatalf("%s: %+v", what, s)
 		}
 		if _, err := s.Conn.Call(context.Background(), remote.Call{Op: remote.OpStatus}); err != nil {
@@ -537,6 +543,9 @@ func TestUpgradeFromBeforeHandover(t *testing.T) {
 			t.Fatal("no idle exit")
 		}
 	}
+	if err := os.Remove(legacy); err != nil {
+		t.Fatal(err)
+	}
 	if s := mustConnect(t, d, profileP); s.UpgradePending || s.Status.Build != s.SHA256 || s.Status.Instance == first.Status.Instance {
 		t.Fatalf("not replaced: %+v", s)
 	}
@@ -550,8 +559,25 @@ func TestRebuildOfSameVersion(t *testing.T) {
 	s.Conn.Close()
 	two := relays(t, "1.0.0")
 	two["amd64"] = append(two["amd64"], "# changed\n"...)
-	s2 := mustConnect(t, m.deployer("1.0.0", two), profileP)
-	if !s2.Installed || s2.UpgradePending || s2.Status.Build != sum(two["amd64"]) || s2.Status.Instance == s.Status.Instance {
+	d := m.deployer("1.0.0", two)
+	busy := filepath.Join(m.home, "busy")
+	if err := os.WriteFile(busy, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, installed := range []bool{true, false} {
+		pending := mustConnect(t, d, profileP)
+		if pending.Installed != installed || !pending.UpgradePending || pending.UpgradeReason != UpgradeBusy ||
+			pending.RelayVersion() != pending.Version || pending.Status.Build != s.Status.Build ||
+			pending.Status.Build == pending.SHA256 || pending.SHA256 != sum(two["amd64"]) {
+			t.Fatalf("pending: %+v", pending)
+		}
+		pending.Conn.Close()
+	}
+	if err := os.Remove(busy); err != nil {
+		t.Fatal(err)
+	}
+	s2 := mustConnect(t, d, profileP)
+	if s2.Installed || s2.UpgradePending || s2.UpgradeReason != "" || s2.Status.Build != s2.SHA256 || s2.Status.Instance == s.Status.Instance {
 		t.Fatalf("session %+v", s2)
 	}
 }

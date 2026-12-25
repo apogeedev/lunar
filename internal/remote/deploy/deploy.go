@@ -183,7 +183,18 @@ type Session struct {
 	// than the one installed. It is compatible and keeps its conversations. A
 	// Connect after they ended replaces it.
 	UpgradePending bool
+	UpgradeReason  UpgradeReason
 }
+
+// UpgradeReason describes why the requested build is still pending.
+type UpgradeReason string
+
+const (
+	UpgradeBusy        UpgradeReason = "handover_busy"
+	UpgradeUnsupported UpgradeReason = "handover_unsupported"
+	UpgradeUnconfirmed UpgradeReason = "handover_unconfirmed"
+	UpgradeMismatch    UpgradeReason = "build_still_differs"
+)
 
 // RelayVersion is the version of the supervisor that answered.
 func (s *Session) RelayVersion() string {
@@ -410,13 +421,17 @@ func (d *Deployer) Connect(ctx context.Context, t Target, g Grant, progress func
 	}
 	if d.differs(s.Status, b) && !remote.NewerRelayRelease(s.Status.Software, d.Version) {
 		s.UpgradePending = true
-		if handOver(ctx, s.Conn) {
+		s.UpgradeReason = handOver(ctx, s.Conn)
+		if s.UpgradeReason == "" {
 			// The old supervisor exits once this connection has ended.
 			s.Conn.Close()
 			if err := d.attach(ctx, t, g.Remote, argv, s); err != nil {
 				return nil, err
 			}
 			s.UpgradePending = d.differs(s.Status, b)
+			if s.UpgradePending {
+				s.UpgradeReason = UpgradeMismatch
+			}
 		}
 	}
 	progress(StageReady)
@@ -445,16 +460,22 @@ func (d *Deployer) differs(st remote.Status, b build) bool {
 	return st.Software != remote.RelaySoftwarePrefix+d.Version
 }
 
-// handOver asks the relay to make way, and reports whether it agreed. When in
-// doubt it did not: the next Connect finds out.
-func handOver(ctx context.Context, c *remote.Conn) bool {
+// handOver asks the relay to make way. An empty reason means it agreed.
+func handOver(ctx context.Context, c *remote.Conn) UpgradeReason {
 	if !c.Peer().Has(remote.CapabilityHandover) {
-		return false
+		return UpgradeUnsupported
 	}
 	ctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
 	_, err := c.Call(ctx, remote.Call{Op: remote.OpHandover})
-	return err == nil
+	if err == nil {
+		return ""
+	}
+	var refusal *remote.Error
+	if errors.As(err, &refusal) && refusal.Code == remote.CodeBusy && refusal.Outcome == remote.NotApplied {
+		return UpgradeBusy
+	}
+	return UpgradeUnconfirmed
 }
 
 // attach connects to the supervisor through the installed relay, which starts

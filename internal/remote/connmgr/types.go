@@ -43,14 +43,14 @@ type Problem struct {
 
 // Snapshot is the cached state of a machine, safe to show without any I/O.
 type Snapshot struct {
-	Key          Key       `json:"key"`
-	Destination  string    `json:"destination"`
-	State        State     `json:"state"`
-	Connected    bool      `json:"connected"`
-	LastCheck    time.Time `json:"lastCheck,omitzero"`
-	LastSync     time.Time `json:"lastSync,omitzero"`
-	Arch         string    `json:"arch,omitempty"`
-	RelayVersion string    `json:"relayVersion,omitempty"`
+	Key         Key       `json:"key"`
+	Destination string    `json:"destination"`
+	State       State     `json:"state"`
+	Connected   bool      `json:"connected"`
+	LastCheck   time.Time `json:"lastCheck,omitzero"`
+	LastSync    time.Time `json:"lastSync,omitzero"`
+	Arch        string    `json:"arch,omitempty"`
+	RelayDetails
 	// NextRetry is when the next automatic attempt is due, if one is.
 	NextRetry   time.Time `json:"nextRetry,omitzero"`
 	LastCleanup time.Time `json:"lastCleanup,omitzero"`
@@ -63,6 +63,17 @@ type Snapshot struct {
 	ConnectedAt time.Time `json:"-"`
 	// RemoteIdentity identifies the registered grant for this destination.
 	RemoteIdentity string `json:"-"`
+}
+
+// RelayDetails records the last successful observation of the supervisor
+// and the bundled artifact selected for that connection.
+type RelayDetails struct {
+	RelayVersion         string               `json:"relayVersion,omitempty"`
+	RelayBuild           string               `json:"relayBuild,omitempty"`
+	ExpectedRelayVersion string               `json:"expectedRelayVersion,omitempty"`
+	ExpectedRelayBuild   string               `json:"expectedRelayBuild,omitempty"`
+	UpgradePending       bool                 `json:"upgradePending,omitempty"`
+	UpgradeReason        deploy.UpgradeReason `json:"upgradeReason,omitempty"`
 }
 
 // Demand is what the profile has on a machine that needs a connection.
