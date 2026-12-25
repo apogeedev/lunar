@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { desktopRecords, unsavedText } from "../../cmd/lunar/web/desktop-state.js";
-import { claim, edit, launchDestination, launcherPrefs, memoryOn, remoteSelection } from "../../cmd/lunar/web/launch-model.js";
+import { claim, createMemory, edit, launchDestination, launcherPrefs, memoryOn, remoteSelection } from "../../cmd/lunar/web/launch-model.js";
 
 console.warn = () => {};
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -44,6 +44,42 @@ test("what was typed right before saving is found by the next page", async () =>
   assert.deepEqual(next.prefs(), { folderId: 2, runtime: "codex", models: { codex: { model: "m", effort: "low" } } });
   assert.deepEqual(next.draft("c1"), { text: "prompt", rev: "1", pending: [{ key: "k", rev: "1" }] });
   assert.deepEqual(next.pending(), ["c1"]);
+});
+
+test("collapsed lanes survive a profile page change and expanding deletes the record", async () => {
+  const app = profile();
+  const other = profile();
+  const memory = app.memory();
+  memory.saveLaneCollapsed("atlas", true);
+  memory.saveLaneCollapsed("", true);
+  await memory.allSaved();
+  assert.deepEqual(other.memory().collapsedLanes(), []);
+  const next = app.memory();
+  assert.deepEqual(next.collapsedLanes().sort(), ["", "atlas"]);
+  next.saveLaneCollapsed("atlas", false);
+  await next.allSaved();
+  assert.deepEqual(app.sent.at(-1), { kind: "lane", id: "atlas", value: null });
+  assert.deepEqual(app.memory().collapsedLanes(), [""]);
+});
+
+test("browser tabs save individual lanes under their board instance", () => {
+  const keys = new Map();
+  const storage = {
+    get length() { return keys.size; },
+    key: (i) => [...keys.keys()][i],
+    getItem: (key) => keys.get(key),
+    setItem: (key, value) => keys.set(key, value),
+    removeItem: (key) => keys.delete(key),
+  };
+  const page = (instance = "one") => createMemory(() => storage, instance);
+  const first = page(), second = page();
+  first.saveLaneCollapsed("atlas", true);
+  second.saveLaneCollapsed("", true);
+  assert.deepEqual(page().collapsedLanes().sort(), ["", "atlas"]);
+  assert.deepEqual(page("two").collapsedLanes(), []);
+  second.saveLaneCollapsed("atlas", false);
+  assert.deepEqual(page().collapsedLanes(), [""]);
+  assert.deepEqual([...keys], [["lunar.lane.one.", '{"collapsed":true}']]);
 });
 
 test("local and SSH destinations share agent preferences across reopened pages", async () => {

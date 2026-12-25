@@ -1,6 +1,6 @@
 // Package desktopstate keeps what the page of the Mac app must find again after
-// Quit: unsent text, launcher choices and the keys of launches in doubt, and,
-// apart from those, the notification preferences. A browser keeps the same in its
+// Quit: unsent text, launcher choices, the keys of launches in doubt, collapsed
+// project lanes, and notification preferences. A browser keeps the same in its
 // localStorage, which WebKit writes to disk only some time after a change.
 //
 // It is one SQLite file in the data root, desktop/db.sqlite, so every profile has
@@ -65,6 +65,7 @@ const (
 	Draft     Kind = "draft"      // a launch prompt, by card ID
 	CardText  Kind = "card"       // a New card text, by project slug; Unassigned has the empty one
 	BugReport Kind = "bug-report" // the bug report text; no ID
+	Lane      Kind = "lane"       // a collapsed lane, by project slug; Unassigned has the empty one
 )
 
 type choices struct {
@@ -95,6 +96,10 @@ type choice struct {
 
 type text struct {
 	Text string `json:"text"`
+}
+
+type lane struct {
+	Collapsed bool `json:"collapsed"`
 }
 
 type draft struct {
@@ -294,6 +299,8 @@ func normalize(r Record) ([]byte, error) {
 		value, named = &text{}, true
 	case BugReport:
 		value = &text{}
+	case Lane:
+		value, named = &lane{}, true
 	default:
 		return nil, fmt.Errorf("kind %q: %w", r.Kind, ErrInvalid)
 	}
@@ -324,6 +331,10 @@ func normalize(r Record) ([]byte, error) {
 		}
 	case *text:
 		written = v.Text
+	case *lane:
+		if !v.Collapsed {
+			return nil, fmt.Errorf("value of a %s: %w", r.Kind, ErrInvalid)
+		}
 	case *draft:
 		written = v.Text
 		if len(v.Pending) > maxPending || !validName(v.Rev) {

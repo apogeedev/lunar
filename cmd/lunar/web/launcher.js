@@ -175,11 +175,11 @@ export function paintAgent({ runtime, model, effort }, chosen, checked) {
 let remembers;
 const remembered = new Promise((resolve) => { remembers = resolve; });
 
-const holders = []; // say whether the page has text that waits for the memory
+const holders = []; // say whether the page has changes that wait for the memory
 const sends = new Set(); // under way, each clearing its text at the end
 
-// Where unsent New card and bug report texts are kept, once the sweep has read
-// the instance. `holds()` says whether the caller has text waiting for it.
+// Where unsent text and collapsed lanes are kept, once the sweep has read the
+// instance. `holds()` says whether the caller has changes waiting for it.
 export function unsentTexts(holds) {
   holders.push(holds);
   return remembered;
@@ -198,13 +198,12 @@ export function finishSend(send) {
 beforeQuit(async () => {
   await Promise.allSettled(sends);
   try {
-    if (!desktopMemory) {
-      if (!holders.some((holds) => holds())) return;
+    if (holders.some((holds) => holds())) {
       await openMemory();
       remembers(desktopMemory);
       await remembered; // after those who wait for it, who then write to it
     }
-    await desktopMemory.allSaved();
+    await desktopMemory?.allSaved();
   } catch (error) {
     console.error(error);
     throw new Error(unsavedText(error));

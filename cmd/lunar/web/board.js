@@ -23,6 +23,8 @@ const PROJECT_MOVE_FAILED = "Couldn’t move project. Try again.";
 const PROJECT_DRAG_TYPE = "application/x-lunar-project";
 // How long a visible board waits between reads that pick up outside changes.
 const REVALIDATE_MS = 5000;
+// How long the first render waits for the saved lane states.
+const LANE_MEMORY_MS = 1000;
 // A cell shows this many whole cards and the top of the next, and scrolls to the
 // rest.
 const CARDS_HIGH = 5;
@@ -38,9 +40,12 @@ let current;
 // one, and what follows each reload (focus, notices) happens in the same order.
 let refreshed = Promise.resolve();
 
-function refreshBoard() {
+function refreshBoard(beforeRender) {
   return local(() => {
-    const next = refreshed.then(async () => render(await freshBoard()));
+    const next = refreshed.then(async () => {
+      const [data] = await Promise.all([freshBoard(), beforeRender]);
+      render(data);
+    });
     refreshed = next.catch(() => {});
     return next;
   });
@@ -103,7 +108,7 @@ function columnHeaders(columns) {
 
 const cardButton = (id) => document.querySelector(`.card-open[data-id="${CSS.escape(id)}"]`);
 
-// Slugs of the collapsed lanes. Kept by the page, so redraws leave them closed.
+// Slugs of the collapsed lanes, including choices made before memory is ready.
 const collapsed = new Set();
 
 // A control inside a collapsed lane cannot take focus; its lane header can.
@@ -585,6 +590,8 @@ function dropTarget(node, to) {
 // page holds each edit and each clear, so that a reopened form starts from them.
 let texts = null;
 const unstored = new Map();
+// Toggles and project changes made before memory can supply the saved lanes.
+const touchedLanes = new Set();
 const cardText = (slug) => unstored.get(slug) ?? texts?.cardText(slug) ?? "";
 
 function keepCardText(slug, text) {
@@ -592,11 +599,43 @@ function keepCardText(slug, text) {
   else unstored.set(slug, text);
 }
 
-const textsKnown = unsentTexts(() => unstored.size > 0).then((memory) => {
+const textsKnown = unsentTexts(() => unstored.size > 0 || touchedLanes.size > 0).then((memory) => {
   texts = memory;
   for (const [slug, text] of unstored) texts.saveCardText(slug, text);
   unstored.clear();
+  restoreLanes(memory);
 });
+
+function restoreLanes(memory) {
+  const saved = new Set(memory.collapsedLanes());
+  const slugs = current && new Set(current.lanes.map((lane) => lane.slug));
+  for (const slug of saved) {
+    const missing = slugs && !slugs.has(slug);
+    const opened = touchedLanes.has(slug) && !collapsed.has(slug);
+    if (missing || opened) {
+      memory.saveLaneCollapsed(slug, false);
+    } else if (!collapsed.has(slug)) {
+      collapsed.add(slug);
+      const section = laneElement(slug);
+      if (!section) continue;
+      const name = section.querySelector(".disclosure");
+      const cells = section.querySelector(".cells");
+      const hadFocus = cells.contains(document.activeElement);
+      showDisclosure(name, cells, true);
+      if (hadFocus) name.focus({ preventScroll: true });
+    }
+  }
+  for (const slug of collapsed) {
+    if (!saved.has(slug)) memory.saveLaneCollapsed(slug, true);
+  }
+  touchedLanes.clear();
+}
+
+function forgetLane(slug) {
+  const wasCollapsed = collapsed.delete(slug);
+  if (!texts) touchedLanes.add(slug);
+  else if (wasCollapsed) texts.saveLaneCollapsed(slug, false);
+}
 
 function newCard(lane) {
   const input = el("textarea", { id: "card-prompt", class: "text-field", rows: "6", placeholder: "Describe the task…", autofocus: "" });
@@ -815,20 +854,24 @@ function cellGroup(lane, cell, column) {
   return cellNode;
 }
 
+function showDisclosure(name, cells, closed) {
+  cells.hidden = closed;
+  name.setAttribute("aria-expanded", String(!closed));
+}
+
 // The project name, as a button that shows and hides the lane's cells. The rest
 // of the lane header does the same for a pointer, so the header takes the click.
 function disclosure(lane, cells) {
   const name = button(icon(ARROW, 11, 1.8), { class: "disclosure", "aria-controls": cells.id, title: lane.name });
   name.append(el("span", {}, lane.name));
-  const show = () => {
-    cells.hidden = collapsed.has(lane.slug);
-    name.setAttribute("aria-expanded", String(!cells.hidden));
-  };
   const toggle = () => {
-    if (!collapsed.delete(lane.slug)) collapsed.add(lane.slug);
-    show();
+    const closed = !collapsed.delete(lane.slug);
+    if (closed) collapsed.add(lane.slug);
+    showDisclosure(name, cells, closed);
+    if (texts) texts.saveLaneCollapsed(lane.slug, closed);
+    else touchedLanes.add(lane.slug);
   };
-  show();
+  showDisclosure(name, cells, collapsed.has(lane.slug));
   return { name, toggle };
 }
 
@@ -1026,7 +1069,7 @@ function dropLane(slug) {
   current.lanes = current.lanes.filter((l) => l !== lane);
   lane.cells.forEach((cell, i) => { current.columns[i].count -= cell.count; });
   current.cardCount -= cardCount(lane);
-  collapsed.delete(slug);
+  forgetLane(slug);
   for (const cell of lane.cells) lists.delete(listKey(slug, cell.column));
   laneElement(slug)?.remove();
   renderCounts();
@@ -1183,13 +1226,25 @@ let loadFailed = false;
 
 function render(data) {
   loadFailed = false;
-  current = data;
-  renderTotals();
   const { columns, lanes } = data;
+  const slugs = new Set(lanes.map((lane) => lane.slug));
+  // While memory is late, a project that disappears or is added starts
+  // expanded even if there is a saved record we have yet to read.
+  if (current && !texts) {
+    const previous = new Set(current.lanes.map((lane) => lane.slug));
+    for (const slug of previous) {
+      if (!slugs.has(slug)) forgetLane(slug);
+    }
+    for (const slug of slugs) {
+      if (!previous.has(slug)) forgetLane(slug);
+    }
+  }
   // A removed project that is added again starts expanded.
   for (const slug of collapsed) {
-    if (!lanes.some((lane) => lane.slug === slug)) collapsed.delete(slug);
+    if (!slugs.has(slug)) forgetLane(slug);
   }
+  current = data;
+  renderTotals();
   // What is left in `lists` is the state the new lists start from.
   const filled = new Set(lanes.flatMap((lane) => lane.cells.filter((cell) => cell.cards.length).map((cell) => listKey(lane.slug, cell.column))));
   for (const [key, list] of lists) {
@@ -1524,12 +1579,18 @@ function initCardSearch() {
 initCardSearch();
 
 let failed = false;
+let laneMemoryTimer;
 try {
-  await refreshBoard();
+  await refreshBoard(Promise.race([
+    textsKnown.catch(console.warn),
+    new Promise((resolve) => { laneMemoryTimer = setTimeout(resolve, LANE_MEMORY_MS); }),
+  ]));
 } catch (error) {
   console.error(error);
   showLoadError();
   failed = true;
+} finally {
+  clearTimeout(laneMemoryTimer);
 }
 // A refused switch of the app's own command (menu, notification) has no control
 // of its own to show why; say it here.

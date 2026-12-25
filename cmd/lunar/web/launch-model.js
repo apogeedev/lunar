@@ -26,7 +26,11 @@ function normalize(saved) {
 // stored is kept for as long as the page lives, which is no failure here: the
 // browser has no better place. desktopRecords() is the Mac app's counterpart.
 function browserRecords(storage, instance) {
-  const prefixes = { draft: `lunar.draft.${instance}.`, card: `lunar.card.${instance}.` };
+  const prefixes = {
+    draft: `lunar.draft.${instance}.`,
+    card: `lunar.card.${instance}.`,
+    lane: `lunar.lane.${instance}.`,
+  };
   const keyOf = (kind, id) => kind in prefixes ? prefixes[kind] + id : `lunar.${kind}.${instance}`;
   const unsaved = new Map(); // key -> value that storage does not hold
 
@@ -50,7 +54,7 @@ function browserRecords(storage, instance) {
         unsaved.set(key, value);
       }
     },
-    // The IDs of "draft" or "card" records.
+    // The IDs of records of a kind with a per-ID prefix.
     ids(kind) {
       const keys = new Set(unsaved.keys());
       try {
@@ -68,8 +72,7 @@ function browserRecords(storage, instance) {
 // The memory of one Lunar instance in the browser.
 export const createMemory = (storage, instance) => memoryOn(browserRecords(storage, instance));
 
-// Selections, unsent prompts, unsent New card texts and the unsent bug report,
-// kept in `records`.
+// Selections, unsent text and collapsed project lanes, kept in `records`.
 export function memoryOn(records) {
   const { write } = records;
   function read(kind, id) {
@@ -116,9 +119,13 @@ export function memoryOn(records) {
   const bugReportText = () => string(read("bug-report", "")?.text);
   const saveBugReportText = (text) => write("bug-report", "", text ? { text } : null);
 
+  const collapsedLanes = () => records.ids("lane").filter((slug) => read("lane", slug)?.collapsed === true);
+  const saveLaneCollapsed = (slug, collapsed) => write("lane", slug, collapsed ? { collapsed: true } : null);
+
   return {
     prefs, savePrefs: (value) => write("launch", "", value), draft, saveDraft, update, pending,
     cardText, saveCardText, bugReportText, saveBugReportText,
+    collapsedLanes, saveLaneCollapsed,
     // Resolve once the card's draft, or everything, will outlast the page, and
     // reject if the Mac app could not store it.
     draftSaved: (card) => records.saved("draft", card),

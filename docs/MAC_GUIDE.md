@@ -60,7 +60,7 @@ own directory, whatever directory or environment the app was started from:
 | `.bdd/bdd.sqlite` | the cards, as a bdd workspace |
 | `board/db.sqlite` | projects, registered folders and the permission mode |
 | `runs/db.sqlite` | agent runs, their events and messages waiting to be delivered |
-| `desktop/db.sqlite` | the app's own state: unsent cards, prompts and bug reports, "New conversation" choices, notification switches |
+| `desktop/db.sqlite` | the app's own state: unsent cards, prompts and bug reports, "New conversation" choices, collapsed project lanes, notification switches |
 | `profile.lock` | marks the profile as in use |
 
 A profile directory is private to your user account, and a profile does not start
@@ -327,13 +327,12 @@ moved or renamed repository must be added again, and a profile cannot be used as
 way to move a workspace between paths.
 
 For a board served by `lunar` in a browser, what the browser keeps, such as unsent
-text, "New conversation" choices, notification switches and conversation drafts,
-stays in that browser for that address; it is not in the board folder and is not
-copied. A copied board gets a new instance identity, so browser storage of the
-source is never applied to it. In Lunar.app, unsent cards, prompts and bug reports,
-"New conversation" choices and notification switches are in the profile's
-`desktop/db.sqlite` and are copied; a message or decision draft held only in the
-page's WebKit storage is not in the profile and is not copied.
+text, "New conversation" choices, collapsed project lanes, notification switches
+and conversation drafts, stays in that browser for that address. A copied board
+gets a new instance identity. Lunar.app copies the profile's `desktop/db.sqlite`,
+which contains unsent cards, prompts and bug reports, "New conversation" choices,
+collapsed project lanes and notification switches. Message and decision drafts
+held in WebKit storage are excluded from the copy.
 
 ## Export a profile to a folder for the lunar command
 

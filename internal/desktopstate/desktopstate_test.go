@@ -83,6 +83,8 @@ func TestRecordsAreStoredWhenSaveReturns(t *testing.T) {
 		"card/":         `{"text":"for Unassigned"}`,
 		"card/atlas":    `{"text":"for Atlas"}`,
 		"bug-report/":   `{"text":"it broke"}`,
+		"lane/":         `{"collapsed":true}`,
+		"lane/atlas":    `{"collapsed":true}`,
 	}
 	seq := int64(0)
 	for key, value := range want {
@@ -96,6 +98,12 @@ func TestRecordsAreStoredWhenSaveReturns(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.Save(ctx, change(page, seq+2, CardText, "gone", `null`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(ctx, change(page, seq+3, Lane, "gone", `{"collapsed":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(ctx, change(page, seq+4, Lane, "gone", `null`)); err != nil {
 		t.Fatal(err)
 	}
 	// Read by another connection while the first is still open, as after a crash.
@@ -152,6 +160,9 @@ func TestInvalidRecordsAreRefused(t *testing.T) {
 		{CardText, "a", `{"text":3}`, ErrInvalid},
 		{CardText, "a", `{"text":"x","more":1}`, ErrInvalid},
 		{CardText, "a", `{"text":"x"}{}`, ErrInvalid},
+		{Lane, "a", `{"collapsed":true,"more":1}`, ErrInvalid},
+		{Lane, "a", `{"collapsed":false}`, ErrInvalid},
+		{Lane, "a", `{}`, ErrInvalid},
 		{Draft, "a", `{"text":"x","pending":[{"rev":"r"}]}`, ErrInvalid},
 		{Draft, "a", `{"text":"x","pending":[` + many + `]}`, ErrInvalid},
 		{Choices, "", `{"folderId":"1"}`, ErrInvalid},
