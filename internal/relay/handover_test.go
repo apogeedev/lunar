@@ -599,6 +599,140 @@ func TestLiveDrainBoardWriteOutcomes(t *testing.T) {
 	}
 }
 
+func TestLiveDrainBoardNoteOutcomes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		reply remote.Reply
+	}{
+		{name: "pending", reply: remote.Reply{Pending: true, Result: json.RawMessage(`{}`)}},
+		{name: "null", reply: remote.Reply{Result: json.RawMessage(`null`)}},
+		{name: "unreadable", reply: remote.Reply{Result: json.RawMessage(`"unreadable"`)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("durable retry", func(t *testing.T) { testLiveDrainBoardNote(t, tc.reply, false) })
+			t.Run("queue failure", func(t *testing.T) { testLiveDrainBoardNote(t, tc.reply, true) })
+		})
+	}
+}
+
+func testLiveDrainBoardNote(t *testing.T, uncertain remote.Reply, failQueue bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	l := layout(t, idA, home(t))
+	s, _ := running(t, liveTestOptions(l))
+	// Drive note delivery explicitly so a background retry cannot race the
+	// assertions about the durable queue.
+	b := &boardServer{s: s, noting: map[string]chan struct{}{}, stale: map[string]bool{}, wake: make(chan struct{}, 1)}
+	j, err := s.Journal()
+	must(t, err)
+	if failQueue {
+		db, err := sql.Open("sqlite", l.Journal)
+		must(t, err)
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER fail_note_insert BEFORE INSERT ON board_notes
+			BEGIN SELECT RAISE(ABORT, 'fixture note insert failure'); END`)
+		closeErr := db.Close()
+		must(t, err)
+		must(t, closeErr)
+	}
+
+	socket, err := dialSupervisor(l.Socket, l.UID)
+	must(t, err)
+	var mu sync.Mutex
+	var calls []string
+	// The controller applies each operation once, even when its acknowledgment
+	// is lost. The first two acknowledgments are ambiguous.
+	applied := map[string]remote.BoardNote{}
+	conn, err := remote.Dial(ctx, socket, remote.Config{Identity: l.Identity, Capabilities: []string{remote.CapabilityBoardSync},
+		Handler: remote.HandlerFunc(func(ctx context.Context, call remote.Call) (remote.Reply, error) {
+			var note remote.BoardNote
+			if call.Op != remote.OpBoardNote || json.Unmarshal(call.Args, &note) != nil {
+				return remote.Reply{}, remote.Errorf(remote.CodeInvalidArgs, remote.NotApplied, "unexpected call")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			calls = append(calls, call.Operation)
+			if _, exists := applied[call.Operation]; !exists {
+				applied[call.Operation] = note
+			}
+			if len(calls) <= 2 {
+				return uncertain, nil
+			}
+			return marshalReply(remote.BoardResult{})
+		}),
+	})
+	must(t, err)
+	t.Cleanup(func() { conn.Close() })
+	owner := liveTestSession(t, s)
+	run := refOf("run")
+	card := copied{BoardContext: remote.BoardContext{Card: "fixture-card"}}
+	cmd := ownCommand{body: "fixture note", json: true}
+	answer := b.note(ctx, run, cmd, card, nil)
+	args := liveTestArgs(s, 13, 5*time.Second)
+	if failQueue {
+		if !strings.Contains(answer.Error, "the note cannot be kept") || !strings.Contains(answer.Error, outcomeUnknown) {
+			t.Fatalf("expected an uncertain queue failure, got %+v", answer)
+		}
+		_, err := liveTestCall(owner, ctx, args)
+		refused(t, err, remote.CodeBusy, remote.NotApplied)
+		r, err := liveTestCall(owner, ctx, liveTestAction(args, remote.LiveHandoverStatus))
+		liveTestPhase(t, args, r, err, remote.LiveHandoverBlocked)
+		return
+	}
+
+	var pending struct {
+		Pending   bool   `json:"pending"`
+		Operation string `json:"operation"`
+	}
+	if answer.Result == nil || json.Unmarshal(answer.Result.Stdout, &pending) != nil || !pending.Pending || pending.Operation == "" {
+		t.Fatalf("expected a queued note, got %+v", answer)
+	}
+	assertQueued := func() {
+		t.Helper()
+		notes, err := j.Notes(ctx, run, false)
+		must(t, err)
+		if len(notes) != 1 || notes[0].Operation != pending.Operation {
+			t.Fatalf("expected queued operation %s, got %+v", pending.Operation, notes)
+		}
+	}
+	assertQueued()
+	deliver := func() int {
+		t.Helper()
+		release, err := b.noteTurn(ctx, run)
+		must(t, err)
+		defer release()
+		left, err := b.deliver(ctx, run, time.Second)
+		must(t, err)
+		return left
+	}
+	if left := deliver(); left != 1 {
+		t.Fatalf("expected one note after uncertain retry, got %d", left)
+	}
+	assertQueued()
+	r, err := liveTestCall(owner, ctx, args)
+	liveTestPhase(t, args, r, err, remote.LiveHandoverPrepared)
+	assertQueued()
+	r, err = liveTestCall(owner, ctx, liveTestAction(args, remote.LiveHandoverCancel))
+	liveTestPhase(t, args, r, err, remote.LiveHandoverCancelled)
+	if left := deliver(); left != 0 {
+		t.Fatalf("expected the confirmed note to be removed, got %d left", left)
+	}
+	notes, err := j.Notes(ctx, run, false)
+	must(t, err)
+	if len(notes) != 0 {
+		t.Fatalf("confirmed note is still queued: %+v", notes)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 3 || calls[0] != pending.Operation || calls[1] != pending.Operation || calls[2] != pending.Operation {
+		t.Fatalf("expected three calls for operation %s, got %v", pending.Operation, calls)
+	}
+	if note := applied[pending.Operation]; len(applied) != 1 || note.Card != card.Card || string(note.Body) != cmd.body {
+		t.Fatalf("expected one applied note, got %+v", applied)
+	}
+}
+
 func TestLiveDrainTerminalWriteFailureFencesReplacement(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

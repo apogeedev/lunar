@@ -316,10 +316,11 @@ func (b *boardServer) note(ctx context.Context, run remote.RunRef, cmd ownComman
 		}
 		reply, err := b.ask(ctx, remote.CapabilityBoardSync,
 			remote.Call{Op: remote.OpBoardNote, Operation: operation, Run: &run, Args: raw}, offlineWait, boardCallTimeout)
-		var result remote.BoardResult
-		if err == nil && json.Unmarshal(reply.Result, &result) == nil {
-			b.outdated(run)
-			return boardAnswer{Result: &result}
+		if err == nil {
+			if result := readBoardResult(reply); result != nil {
+				b.outdated(run)
+				return boardAnswer{Result: result}
+			}
 		}
 		if why := b.refusal(run, err); why != "" {
 			return boardAnswer{Error: clip(why) + nothingDone}
@@ -403,13 +404,15 @@ func (b *boardServer) deliver(ctx context.Context, run remote.RunRef, within tim
 	ctx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
 	for i, n := range notes {
-		_, err := b.ask(ctx, remote.CapabilityBoardSync,
+		reply, err := b.ask(ctx, remote.CapabilityBoardSync,
 			remote.Call{Op: remote.OpBoardNote, Operation: n.Operation, Run: &run, Args: n.Data}, 0, within)
 		why := ""
 		if err != nil {
 			if why = b.refusal(run, err); why == "" {
 				return len(notes) - i, nil
 			}
+		} else if readBoardResult(reply) == nil {
+			return len(notes) - i, nil
 		}
 		// Recorded although ctx may have ended. If it fails, the note is sent again
 		// and gets the same answer.

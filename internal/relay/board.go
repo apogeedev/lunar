@@ -467,8 +467,8 @@ func (b *boardServer) call(ctx context.Context, run remote.RunRef, args remote.B
 	var refused *remote.Error
 	switch {
 	case err == nil:
-		var result *remote.BoardResult
-		if reply.Pending || json.Unmarshal(reply.Result, &result) != nil || result == nil {
+		result := readBoardResult(reply)
+		if result == nil {
 			if writes {
 				b.s.unconfirmedBoardWrite()
 			}
@@ -501,6 +501,15 @@ func (b *boardServer) call(ctx context.Context, run remote.RunRef, args remote.B
 		return boardAnswer{Error: err.Error() + nothingDone + ". Try again later"}, true
 	}
 	return boardAnswer{Error: "Lunar did not take the command in time" + nothingDone}, true
+}
+
+// readBoardResult returns a command result only after the controller settles it.
+func readBoardResult(reply remote.Reply) *remote.BoardResult {
+	var result *remote.BoardResult
+	if reply.Pending || json.Unmarshal(reply.Result, &result) != nil {
+		return nil
+	}
+	return result
 }
 
 // controllerWith is the controller attached last that has a capability, or nil.
