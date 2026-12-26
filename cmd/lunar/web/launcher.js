@@ -359,15 +359,17 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       chosen = selectRemote(wanted.remote, machine, wanted);
       const block = remoteBlock();
       const current = chosen.runtimes.find((r) => r.id === chosen.runtime);
+      const readinessKnown = machine?.readiness.state === "known";
       const selection = block?.message ?? (chosen.incompatibleEffort ? "Choose an available effort or another model."
         : current && !current.ready ? [current.status, current.guidance].filter(Boolean).join(" ")
-        : !chosen.model && machine?.readiness.state === "known" ? "Choose an available model for this machine." : "");
+        : readinessKnown && !chosen.runtime ? "No runtime is ready on this machine. Review Settings → Targets."
+        : readinessKnown && !chosen.model ? "Choose an available model for this machine." : "");
       const status = saving ? "Lunar is connecting…"
         : checkingRemote ? "Checking connection…"
         : disconnected(machine) ? "Disconnected" : machine?.status;
       const problem = checkingRemote || saving ? null : remoteProblem ?? machine?.error ?? machine?.problem;
       remoteRetry = Boolean(problem || disconnected(machine) || block?.remedy === "refresh"
-        || machine?.readiness.state === "known" && current && !current.ready && !block
+        || readinessKnown && !current?.ready && !block
         || ["install", "update", "sign_in", "fix_machine"].includes(block?.remedy));
       text = [...new Set([status, problem?.message, selection].filter(Boolean))].join(" · ");
       if (chosen.model && !chosen.incompatibleEffort) {

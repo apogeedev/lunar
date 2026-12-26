@@ -61,6 +61,7 @@ try {
   let launcherRefreshes = 0, reconnectFromLauncher = false;
   let releaseFolder;
   let model = "claude-01";
+  let confirmModels = true;
   let secondMachineTarget = false;
   let secondMachineClaudeReady = true;
   let secondMachineEfforts = ["low", "high"];
@@ -71,7 +72,9 @@ try {
     tools: [!remoteTmux && refreshes < 2 ? { id: "tmux", state: "missing" } : { id: "tmux", state: "ready", version: "3.4" }],
     runtimes: ["claude", "codex", "opencode"].map((id) => ({
       id, state: authorized.has(id) ? "ready" : "signed_out", version: id === "claude" ? claudeVersion : "2.9.0",
-      models: { state: "ready", items: [{ id: model, name: "Remote model", efforts, defaultEffort: efforts.at(-1) }] },
+      models: confirmModels
+        ? { state: "ready", items: [{ id: model, name: "Remote model", efforts, defaultEffort: efforts.at(-1) }] }
+        : { state: "not_checked" },
     })),
   } });
   const provider = {
@@ -670,6 +673,33 @@ try {
   });
 
   remoteTmux = true;
+  // A saved SSH folder can have no remembered runtime when its catalogs haven't been confirmed.
+  const savedPrefs = await page.evaluate(() => {
+    const key = Object.keys(localStorage).find((name) => name.startsWith("lunar.launch."));
+    const saved = localStorage.getItem(key);
+    const { remote } = JSON.parse(saved);
+    localStorage.setItem(key, JSON.stringify({ remote }));
+    return { key, saved };
+  });
+  confirmModels = false;
+  await page.goto(app.url + "/?runtimes=noneInstalled");
+  await openLauncher();
+  const retryCheck = launcher.getByRole("button", { name: "Check again", exact: true });
+  await retryCheck.waitFor();
+  assert.match(await launcher.locator(".launch-hint").textContent(), /Online · No runtime is ready on this machine/);
+  assert.equal(await launcher.locator("#launch-runtime").getAttribute("data-value"), "");
+  assert.equal(await launcher.locator("#launch-model").isHidden(), true);
+  assert.equal(await start.isDisabled(), true);
+  assert.equal(await prompt.inputValue(), "Keep this launch draft");
+  const beforeRetry = checks;
+  confirmModels = true;
+  await retryCheck.click();
+  await launcher.getByText("Online", { exact: true }).waitFor();
+  assert.equal(checks, beforeRetry + 1);
+  assert.equal(await start.isEnabled(), true);
+  assert.equal(await retryCheck.count(), 0);
+  await page.evaluate(({ key, saved }) => localStorage.setItem(key, saved), savedPrefs);
+
   holdReadiness = true;
   await page.goto(app.url + "/?runtimes=noneInstalled");
   await openLauncher();
