@@ -1,6 +1,6 @@
 // The launcher's rules and what it keeps in the browser. No DOM, so it is unit
 // tested in node.
-import { describeReadiness, launchBlock, normalizeTarget } from "./remote-model.js";
+import { conversationLaunchBlock, describeReadiness, normalizeTarget } from "./remote-model.js";
 import { launchRuntime } from "./runtimes-model.js";
 
 // Blank as the server defines it. trim() differs: it keeps U+0085 and drops U+FEFF.
@@ -225,18 +225,24 @@ const ACTION_TEXT = {
 };
 
 // Every runtime is visible even when the machine or its catalog is unavailable.
-export function selectRemote(target, machine, wanted, problem) {
+export function selectRemote(target, machine, wanted = {}) {
   const readiness = machine?.readiness;
-  const rows = readiness?.runtimes ?? [];
+  const rows = readiness?.state === "known" ? readiness.runtimes : [];
+  const remembered = wanted.models?.[wanted.runtime];
+  const offered = rows.slice();
+  if (readiness?.state !== "known" && remembered?.model) {
+    offered.push({ id: wanted.runtime, models: { state: "ready", groups: [{ models: [{
+      key: remembered.model, name: remembered.model, efforts: remembered.effort ? [remembered.effort] : [],
+    }] }] } });
+  }
   const runtimes = describeReadiness(target.machine, null).runtimes.map(({ id, name }) => {
-    const row = rows.find((row) => row.id === id);
-    const block = problem ?? launchBlock(target, machine, readiness, { runtime: id })
-      ?? (!readiness.tools.some((tool) => tool.id === "tmux") ? { message: "tmux readiness is unknown.", remedy: "check" } : null)
-      ?? (row?.models.state !== "ready" || !modelGroups(row).length
+    const row = offered.find((row) => row.id === id);
+    const block = conversationLaunchBlock(target, machine, id)
+      ?? (row?.models?.state !== "ready" || !modelGroups(row).length
         ? { message: "No confirmed models are available.", remedy: "check" } : null);
     return { id, name, ready: !block, status: block?.message, guidance: ACTION_TEXT[block?.remedy] };
   });
-  return selectAgent(runtimes, rows, wanted ?? {}, true);
+  return selectAgent(runtimes, offered, wanted, true);
 }
 
 export const remoteSelection = (machine, folder) => normalizeTarget({ kind: "remote", machine, target: folder });

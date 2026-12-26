@@ -57,6 +57,8 @@ try {
   let absent = false;
   let staleFolder = false;
   let holdFolder = false;
+  let holdReadiness = false, releaseReadiness;
+  let launcherRefreshes = 0, reconnectFromLauncher = false;
   let releaseFolder;
   let model = "claude-01";
   let secondMachineTarget = false;
@@ -142,7 +144,7 @@ try {
       case "/api/ssh/machines/m2/folders/t4/check":
         return send(undefined, 204);
       case "/api/ssh/machines/m1/refresh":
-        offline = ++refreshes === 1;
+        offline = reconnectFromLauncher ? ++launcherRefreshes === 1 : ++refreshes === 1;
         return send(savedMachine());
       case "/api/ssh/machines/m1":
         assert.equal(route.request().method(), "DELETE");
@@ -214,6 +216,11 @@ try {
       case "/api/ssh/machines/m1/runtimes/check":
         checks++;
         if (toolConfirmed) checkAfterFailure = true;
+        if (offline && reconnectFromLauncher) return send({ error: "remote_unreachable" }, 503);
+        if (holdReadiness) {
+          releaseReadiness = () => send(readiness());
+          return;
+        }
         return send(readiness());
       case "/api/ssh/machines/m1/changes":
         if (body().tool === "claude") {
@@ -644,11 +651,13 @@ try {
     await page.getByRole("button", { name: "Refine", exact: true }).click();
     assert.ok(await until(() => prompt.isEditable()));
   };
-  let launches = [];
+  const launches = [];
   await page.route(`**/api/cards/${card.id}/run`, async (route) => {
     if (route.request().method() !== "POST") return route.fallback();
     launches.push(route.request().postDataJSON());
-    await route.fulfill({ status: 409, json: { error: "mode_changed" } });
+    await route.fulfill(absent
+      ? { status: 422, json: { error: "remote_directory_unavailable" } }
+      : { status: 409, json: { error: "mode_changed" } });
   });
   await page.route("**/api/settings", async (route) => {
     const response = await route.fetch();
@@ -661,10 +670,20 @@ try {
   });
 
   remoteTmux = true;
+  holdReadiness = true;
   await page.goto(app.url + "/?runtimes=noneInstalled");
   await openLauncher();
-  await launcher.getByRole("button", { name: "Check again" }).click();
-  assert.ok(await until(() => start.isEnabled()));
+  await launcher.getByText("Checking connection…", { exact: true }).waitFor();
+  assert.ok(await until(() => Boolean(releaseReadiness) && start.isEnabled()));
+  assert.equal(await launcher.getByRole("button", { name: "Check again" }).count(), 0);
+  assert.equal(await launcher.locator("#launch-model").isEnabled(), true);
+  await start.click();
+  await launcher.getByText("The permission mode has changed.", { exact: false }).waitFor();
+  assert.equal(launches.length, 1, "Start posted while the background runtime check was held");
+  assert.equal(await prompt.inputValue(), "Keep this launch draft");
+  holdReadiness = false;
+  await releaseReadiness();
+  await launcher.getByText("Online", { exact: true }).waitFor();
   assert.equal(await prompt.inputValue(), "Keep this launch draft");
   assert.match(await launcher.locator("#launch-folder").innerText(), /SSH.*lab:\/home\/dev\/code\/app/s);
   await launcher.locator("#launch-runtime").click();
@@ -695,7 +714,7 @@ try {
   }] } }));
   await page.goto(app.url);
   await openLauncher();
-  await launcher.getByRole("button", { name: "Check again" }).click();
+  await launcher.getByText("Online", { exact: true }).waitFor();
   assert.ok(await until(() => start.isEnabled()));
   for (const folder of ["42", "43", "remote:t1", "remote:t4", "remote:t1"]) {
     await chooseOption(launcher, "#launch-folder", folder);
@@ -745,44 +764,54 @@ try {
   holdFolder = true;
   await chooseOption(launcher, "#launch-folder", "remote:t2");
   assert.ok(await until(() => Boolean(releaseFolder)));
-  assert.equal(await start.isDisabled(), true);
+  assert.equal(await start.isEnabled(), true);
   await chooseOption(launcher, "#launch-folder", "remote:t1");
-  assert.ok(await until(() => start.isEnabled()));
+  await launcher.getByText("Online", { exact: true }).waitFor();
   await releaseFolder();
   assert.equal(await start.isEnabled(), true);
   assert.deepEqual(await selection(), shown);
 
-  // A newly missing directory blocks before the launch POST and keeps the draft.
+  // A directory refusal keeps the draft and can be retried without Check again.
   absent = true;
   await start.click();
+  await launcher.locator(".notice").filter({ hasText: "That directory can’t be used on the machine." }).waitFor();
   await launcher.locator(".launch-hint").filter({ hasText: "That directory can’t be used on the machine." }).waitFor();
-  assert.deepEqual(launches, []);
-  assert.equal(await start.isDisabled(), true);
+  assert.equal(await start.isEnabled(), true);
   assert.equal(await prompt.inputValue(), "Keep this launch draft");
   absent = false;
-  await launcher.getByRole("button", { name: "Check again" }).click();
-  assert.ok(await until(() => start.isEnabled()));
-
-  model = "replacement";
-  await start.click();
-  await launcher.getByText("Review the selection before starting.", { exact: false }).waitFor();
-  assert.equal(await start.isDisabled(), true);
-  assert.deepEqual(launches, []);
-  await chooseOption(launcher, "#launch-model", "replacement");
   await start.click();
   await launcher.getByText("The permission mode has changed.", { exact: false }).waitFor();
-  assert.equal(launches.length, 1);
-  const [{ key, ...launch }] = launches;
+  assert.deepEqual(launches.slice(1, 3).map((launch) => launch.key), [launches[0].key, launches[0].key]);
+  const { key, ...launch } = launches[2];
   assert.ok(key);
-  assert.deepEqual(launch, { targetId: "t1", runtime: "claude", model: "replacement", effort: "high",
+  assert.deepEqual(launch, { targetId: "t1", runtime: "claude", model: "claude-01", effort: "high",
     prompt: "Keep this launch draft", mode: "yolo" });
 
-  // Ready local tools do not make an offline remote directory launchable.
-  offline = true;
+  model = "replacement";
+  await launcher.getByRole("button", { name: "Close", exact: true }).click();
+  await openLauncher();
+  await launcher.getByText("Choose an available model for this machine.", { exact: false }).waitFor();
+  assert.equal(await start.isDisabled(), true);
+  await chooseOption(launcher, "#launch-model", "replacement");
+  assert.equal(await start.isEnabled(), true);
+  // Save the replacement as the remembered choice before checking reconnect.
+  await launcher.getByRole("button", { name: "Close", exact: true }).click();
+
+  offline = reconnectFromLauncher = true;
   await page.goto(app.url + "/?runtimes=allReady");
   await openLauncher();
-  await launcher.locator(".launch-hint").filter({ hasText: "The machine didn’t accept the sign-in." }).waitFor();
-  assert.equal(await start.isDisabled(), true);
+  await launcher.locator(".launch-hint").filter({ hasText: /Disconnected.*machine can’t be reached/ }).waitFor();
+  assert.equal(await start.isEnabled(), true);
+  assert.equal(await launcher.getByRole("button", { name: "Check again" }).isVisible(), true);
+  await start.click();
+  await launcher.locator(".notice").filter({ hasText: "The machine didn’t accept the sign-in." }).waitFor();
+  assert.deepEqual([launcherRefreshes, launches.length], [1, 3]);
+  await start.click();
+  await launcher.getByText("The permission mode has changed.", { exact: false }).waitFor();
+  assert.deepEqual([launcherRefreshes, launches.length], [2, 4]);
+  assert.equal(launches[3].model, "replacement");
+  assert.equal(launches[3].key, key);
+  reconnectFromLauncher = false;
   await chooseOption(launcher, "#launch-folder", "42");
   await launcher.locator(".launch-hint").filter({ hasText: "Choose an available model." }).waitFor();
   await chooseOption(launcher, "#launch-runtime", "claude");
@@ -793,7 +822,7 @@ try {
   const beforeLocal = sshWrites.length;
   await start.click();
   await launcher.getByText("The permission mode has changed.", { exact: false }).waitFor();
-  assert.equal(launches.length, 2);
+  assert.equal(launches.length, 5);
   const { key: localKey, ...localLaunch } = launches.at(-1);
   assert.ok(localKey);
   assert.deepEqual(localLaunch, { folderId: 42, runtime: "claude", model: "claude-01", effort: "",

@@ -67,7 +67,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
   const operations = new Map();
   const needsCheck = new Set();
   const updated = new Map();
-  const refreshing = new Set();
+  const refreshing = new Map();
   let updatePoll = null;
   function notify() {
     for (const listener of listeners) listener();
@@ -103,17 +103,26 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
     return result;
   }
 
-  async function refresh(id) {
-    if (refreshing.has(id)) return;
-    refreshing.add(id);
-    notify();
-    try {
-      const result = await targets.refresh(id, { watch: false });
-      if (result.status === "done" && machine(id)?.availability === "online" && machine(id)?.launch.reason !== "recovery_required") await check(id);
-    } finally {
+  function refresh(id, { checkRuntimes = true } = {}) {
+    const done = () => {
       refreshing.delete(id);
       notify();
+    };
+    let pending = refreshing.get(id);
+    if (!pending) {
+      pending = {};
+      pending.connection = Promise.resolve().then(() => targets.refresh(id, { watch: false })).finally(() => {
+        if (!pending.readiness) done();
+      });
+      refreshing.set(id, pending);
+      notify();
     }
+    if (!checkRuntimes) return pending.connection;
+    pending.readiness ??= pending.connection.then(async (result) => {
+      if (result.status === "done" && machine(id)?.availability === "online" && machine(id)?.launch.reason !== "recovery_required") await check(id);
+      return result;
+    }).finally(done);
+    return pending.readiness;
   }
 
   function panel(entry, { showCheck = true } = {}) {

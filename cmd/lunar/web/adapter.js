@@ -163,7 +163,7 @@ export async function loadRunByKey(card, key) {
 // answered in time throws with the code "timeout": Lunar may have made the run.
 export async function launchRun(card, body) {
   try {
-    const options = { ...json(body), signal: AbortSignal.timeout(10000) };
+    const options = { ...json(body), signal: AbortSignal.timeout(body.targetId ? SSH_CONTACT_MS : 10000) };
     return await (await session(`/api/cards/${encodeURIComponent(card)}/run`, options)).json();
   } catch (error) {
     if (error.name !== "TimeoutError") throw error;

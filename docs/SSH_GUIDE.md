@@ -102,9 +102,12 @@ expires or the connection drops, start a fresh attempt and refresh readiness.
 
 ## Work and reconnect
 
-Pick the saved remote folder in **New conversation**. Lunar checks that machine
-and shows why any runtime is unavailable. Choose a model and effort offered
-there. The conversation uses the profile's permission mode at launch and keeps
+Open **New conversation** with a saved SSH folder or choose one to check the
+machine in the background. A remembered model and effort can be used while
+Lunar checks. **Start** checks the connection, directory and agent selection
+before starting the conversation. If the machine is disconnected or needs
+attention, Lunar tries to reconnect first. If the launch is refused, Lunar
+keeps the prompt and shows the reason. The conversation uses the profile's permission mode at launch and keeps
 it for that session. A continuation uses the profile mode in effect when you
 launch it.
 

@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright-core";
 import { chooseOption, findChrome, startLunar, until } from "./harness.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "lunar-ssh-browser-"));
-const unchecked = "Check this machine and directory before starting.";
 
 async function checkRuntimeMenu(dialog, expected, wrappedNotes = []) {
   const menu = dialog.locator("#launch-runtime-menu");
@@ -95,6 +95,7 @@ try {
   const answers = [], writes = [], launches = [];
   let updating = false;
   let offline = false;
+  let reconnectOnStart = false;
   let registered = false;
   let filesRead = 0, cleaned = 0;
   const question = { id: "permission", type: "permission", title: "Read fixture source?",
@@ -143,9 +144,15 @@ try {
           registered = true;
           return send({ ...setup, state: "done", target });
         case "/api/ssh/machines/linux/runtimes":
-        case "/api/ssh/machines/linux/runtimes/check": return send(readiness);
+          return send(readiness);
+        case "/api/ssh/machines/linux/runtimes/check":
+          return reconnectOnStart && offline ? send({ error: "remote_unreachable" }, 503) : send(readiness);
         case "/api/ssh/machines/linux/folders/project/check": return send(undefined, 204);
         case "/api/ssh/machines/linux/refresh":
+          if (reconnectOnStart) {
+            offline = false;
+            return send({ ...listing, connected: true, state: "reachable" });
+          }
           for (const state of runs.values()) {
             if (state.run.endReason === "orphaned" && state.stop) {
               state.stop = undefined;
@@ -164,6 +171,8 @@ try {
     if (resource === "cards" && action === "run" && method === "POST") {
       const { key, ...launch } = request.postDataJSON();
       assert.ok(key);
+      assert.equal(offline, false, "the disconnected target refreshed before launch");
+      if (reconnectOnStart) await delay(10500);
       launches.push(launch);
       const run = { id: `remote-${id}`, cardId: id, runtime: launch.runtime, model: launch.model,
         state: "ready", createdAt: date, cwd: "" };
@@ -275,24 +284,26 @@ try {
       await setup.getByRole("button", { name: "Done", exact: true }).click();
       await setup.waitFor({ state: "hidden" });
       assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "remote:project");
-    } else {
-      const check = launcher.getByRole("button", { name: "Check again" });
-      await check.waitFor();
-      await launcher.locator(".launch-hint").filter({ hasText: unchecked }).waitFor();
-      assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "remote:project");
-      assert.equal(await launcher.getByRole("button", { name: "Start conversation" }).isDisabled(), true);
-      const viewport = page.viewportSize();
-      await launcher.locator("#launch-runtime").click();
-      for (const width of [viewport.width, 260]) {
-        await page.setViewportSize({ ...viewport, width });
-        await checkRuntimeMenu(launcher, ["Claude Code", "Codex", "OpenCode"].map((name) => [name, unchecked]), [unchecked]);
-      }
-      await page.keyboard.press("Escape");
-      await page.setViewportSize(viewport);
-      assert.equal(writes.length, beforeOpen, "restoring an SSH choice leaves the machine alone");
-      await check.click();
+    }
+    assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "remote:project");
+    const status = launcher.locator(".launch-hint");
+    await status.filter({ hasText: fresh ? "Online" : /Disconnected.*machine can’t be reached/ }).waitFor();
+    if (!fresh) {
+      assert.ok(writes.slice(beforeOpen).includes("/api/ssh/machines/linux/runtimes/check"),
+        "restoring an SSH choice checks the machine in the background");
     }
     await launcher.locator("#launch-runtime").click();
+    if (fresh) {
+      const viewport = page.viewportSize();
+      const signedOut = "Codex isn’t signed in on this machine. Open Settings → Targets to sign in.";
+      const missing = "OpenCode isn’t installed on this machine. Install in Settings → Targets.";
+      for (const width of [viewport.width, 260]) {
+        await page.setViewportSize({ ...viewport, width });
+        await checkRuntimeMenu(launcher, [["Claude Code", ""], ["Codex", signedOut], ["OpenCode", missing]],
+          [signedOut, missing]);
+      }
+      await page.setViewportSize(viewport);
+    }
     const options = launcher.locator("#launch-runtime-menu [role=option]");
     assert.equal(await options.count(), 3);
     for (const name of ["Codex", "OpenCode"]) {
@@ -302,7 +313,10 @@ try {
     await chooseOption(launcher, "#launch-model", "fixture-model");
     const start = launcher.getByRole("button", { name: "Start conversation" });
     await start.click();
-    await launcher.waitFor({ state: "hidden" });
+    if (!fresh) {
+      await launcher.getByText("Lunar is connecting…", { exact: true }).waitFor();
+    }
+    await launcher.waitFor({ state: "hidden", timeout: 20000 });
     await page.locator(".remote-machine").getByText("lab", { exact: true }).waitFor();
     await page.getByText(cwd, { exact: true }).waitFor();
     await page.getByRole("button", { name: "source", exact: true }).waitFor();
@@ -384,11 +398,14 @@ try {
   await page.locator(".conversation.ended").waitFor();
   await source.waitFor();
 
+  offline = reconnectOnStart = true;
   const beforeReload = writes.length;
   await page.goto(app.url + "/?runtimes=noneInstalled");
   await page.locator(".card-open").first().waitFor();
   assert.equal(writes.length, beforeReload, "startup leaves the idle saved target alone");
   const orphan = await cardStart(cards[1], "Keep a local record");
+  assert.equal(writes.slice(beforeReload).filter((path) => path.endsWith("/refresh")).length, 1);
+  reconnectOnStart = false;
   offline = true;
   await page.locator(".remote-connection").getByText("Target offline", { exact: true }).waitFor();
   await page.getByRole("button", { name: "End session", exact: true }).click();

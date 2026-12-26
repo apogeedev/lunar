@@ -83,8 +83,13 @@ Unrestricted setup shares a draft between entry points. Settings can pass a
 machine as the second argument to keep the SSH target fixed. Registration calls
 `onSaved(target, destination)` once before the readiness check finishes. The
 launcher supplies a callback as the third argument to select the new directory.
-It checks the shared machine readiness and the saved directory before enabling
-Start and again when Start is pressed.
+Opening the launcher on a saved SSH directory or choosing one checks the shared
+machine readiness and the directory in the background. The launcher uses the
+last known catalog or the remembered model and effort while the first check
+runs. **Check again** is available for a disconnected machine or a reported
+problem. Starting refreshes a connection known to be disconnected or needing
+attention, then the launch request checks the connection, directory and agent
+selection before reserving the card.
 
 Settings → Targets lists one collapsed row per saved destination in the profile.
 Opening Settings reads the saved list, and expanding a row reads cached readiness.

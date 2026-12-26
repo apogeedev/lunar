@@ -344,13 +344,7 @@ export function describeReadiness(machine, view, { checking = false, error = nul
 
 // ---- Launching ----
 
-// Why an agent cannot be started on `target`, as a failure to show, or null if
-// nothing known here is against it. The server decides again at the launch.
-// `machine` and `readiness` are those of the target's machine, or null.
-// `choice` is { runtime, model, effort }; without a runtime only the machine and
-// the directory are looked at. A local folder has rules of its own, in the
-// launcher, and a remote target is never answered with one.
-export function launchBlock(target, machine, readiness, choice = {}) {
+function launchTargetBlock(target, machine) {
   const at = normalizeTarget(target);
   if (!at) return failure("no_target", "Choose where the agent works.", "choose_target");
   if (at.kind === "local") return null;
@@ -359,6 +353,37 @@ export function launchBlock(target, machine, readiness, choice = {}) {
   if (!machine.launch.allowed) {
     return describeError({ code: machine.launch.reason || "relay_consent_required" }, machine.destination);
   }
+  return null;
+}
+
+const BLOCKING_TOOL_STATES = ["missing", "outdated", "signed_out", "unsupported"];
+
+// The new-conversation launch can check the connection and unknown tools
+// itself. Honor the last definite tool failures even when the catalog is stale.
+export function conversationLaunchBlock(target, machine, runtime) {
+  const block = launchTargetBlock(target, machine);
+  if (block || target.kind === "local") return block;
+  const relay = machine.relay?.state;
+  if (relay === "updating" || relay === "recovery_required") {
+    return describeError({ code: relay === "updating" ? "relay_updating" : relay }, machine.destination);
+  }
+  const readiness = machine.readiness;
+  if (runtime === undefined || readiness?.machine !== machine.id) return null;
+  const tmux = readiness.tools.find((tool) => tool.id === "tmux");
+  const agent = readiness.runtimes.find((row) => row.id === runtime);
+  const row = [tmux, agent].find((row) => BLOCKING_TOOL_STATES.includes(row?.state));
+  return row ? failure(row.state, row.message, row.action?.kind ?? "fix_machine") : null;
+}
+
+// Why an agent cannot be started on `target`, as a failure to show, or null if
+// nothing known here is against it. The server decides again at the launch.
+// `machine` and `readiness` are those of the target's machine, or null.
+// `choice` is { runtime, model, effort }; without a runtime only the machine and
+// the directory are looked at. A local folder has rules of its own, in the
+// launcher, and a remote target is never answered with one.
+export function launchBlock(target, machine, readiness, choice = {}) {
+  const block = launchTargetBlock(target, machine);
+  if (block || target.kind === "local") return block;
   switch (machine.availability) {
     case "checking": return failure("checking", "Lunar is checking this machine.", "wait");
     case "never_checked": return failure("never_checked", "This machine hasn’t been checked yet.", "check");

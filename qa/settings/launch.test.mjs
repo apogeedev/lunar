@@ -260,7 +260,7 @@ test("blankness matches the server", () => {
   assert.ok(!isBlank("﻿"));
 });
 
-test("remote choices require current machine tools and a confirmed model catalog", () => {
+test("remote choices use the last catalog and respect definite tool failures", () => {
   const target = remoteSelection("m1", "t1");
   const readiness = { machine: "m1", state: "known", current: true,
     tools: [{ id: "tmux", state: "ready" }],
@@ -278,8 +278,10 @@ test("remote choices require current machine tools and a confirmed model catalog
 
   const wanted = { runtime: "codex", models: { codex: { model: "c", effort: "xhigh" } } };
   const old = selectRemote(target, { ...machine, readiness: { ...readiness, current: false } }, wanted);
-  assert.equal(old.model, "");
-  assert.equal(old.runtimes.every((r) => !r.ready), true);
+  assert.equal(old.model, "c");
+  const offline = selectRemote(target, { ...machine, availability: "offline", readiness: { ...readiness, current: false } }, wanted);
+  assert.equal(offline.model, "c");
+  assert.equal(selectRemote(target, machine, { runtime: "claude", models: { claude: { model: "c" } } }).model, "");
 
   const incompatible = selectRemote(target, machine, { ...wanted, models: { codex: { model: "d", effort: "xhigh" } } });
   assert.equal(incompatible.incompatibleEffort, true);
@@ -288,6 +290,18 @@ test("remote choices require current machine tools and a confirmed model catalog
   assert.equal(removed.model, "");
   assert.equal(removed.groups[0].models.length, 2);
   assert.equal(selectRemote(target, machine, { runtime: "claude" }).runtime, "claude");
+});
+
+test("remote choices reuse a remembered model and effort before the first catalog", () => {
+  const target = remoteSelection("m1", "t1");
+  const machine = { id: "m1", folders: [{ id: "t1" }], availability: "never_checked", launch: { allowed: true } };
+  const wanted = { runtime: "codex", models: { codex: { model: "remembered", effort: "high" } } };
+  const selected = selectRemote(target, machine, wanted);
+  assert.deepEqual([selected.runtime, selected.model, selected.effort], ["codex", "remembered", "high"]);
+  assert.equal(selected.groups[0].models[0].name, "remembered");
+  assert.equal(selectRemote(target, machine, { runtime: "codex" }).model, "");
+  assert.equal(selectRemote(target, { ...machine, folders: [] }, wanted).model, "");
+  assert.equal(selectRemote(target, { ...machine, launch: { allowed: false, reason: "relay_consent_required" } }, wanted).model, "");
 });
 
 test("legacy machine choices are ignored and shared launcher preferences are scoped by instance", () => {

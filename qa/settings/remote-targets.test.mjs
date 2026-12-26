@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRemoteTargets } from "../../cmd/lunar/web/remote-targets.js";
-import { describeError, describeMachine, describeProblem, describeReadiness, launchBlock, normalizeTarget, sameTarget } from "../../cmd/lunar/web/remote-model.js";
+import { conversationLaunchBlock, describeError, describeMachine, describeProblem, describeReadiness, launchBlock, normalizeTarget, sameTarget } from "../../cmd/lunar/web/remote-model.js";
 
 console.error = () => {}; // the failures here are meant
 
@@ -393,6 +393,23 @@ test("relay progress blocks launch while ownership is unsettled and clears when 
   const ready = describeMachine({ ...base, upgradeState: "ready" });
   assert.equal(ready.relay.notice, "");
   assert.equal(launchBlock(at("m1"), ready), null);
+});
+
+test("new conversations block access, relay maintenance and definite tool failures", () => {
+  const target = at("m1");
+  const entry = describeMachine(machine("m1"));
+  const block = (m, id = "claude") => conversationLaunchBlock(target, m, id)?.code ?? null;
+  assert.equal(block({ ...entry, availability: "never_checked" }), null);
+  assert.equal(block({ ...entry, availability: "offline" }), null);
+  assert.equal(block({ ...entry, folders: [] }), "target_not_found");
+  for (const reason of ["relay_consent_required", "board_trust_required"]) {
+    assert.equal(block({ ...entry, launch: { allowed: false, reason } }), reason);
+  }
+  assert.equal(block({ ...entry, relay: { state: "updating" } }), "relay_updating");
+  assert.equal(block({ ...entry, relay: { state: "recovery_required" } }), "recovery_required");
+  const readiness = describeReadiness("m1", view("m1", { current: false }));
+  const missing = { ...readiness, tools: [{ id: "tmux", state: "missing", message: "tmux is missing" }] };
+  assert.equal(block({ ...entry, readiness: missing }), "missing");
 });
 
 test("partial readiness: each runtime stands by itself, signed out apart from missing", () => {

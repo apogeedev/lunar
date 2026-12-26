@@ -6,7 +6,7 @@ import { PICK_ERRORS } from "./folders.js";
 import { UNSUPPORTED } from "./followup.js";
 import { claim, createMemory, drop, edit, follow, isBlank, keepShown, launchDestination, launcherPrefs, memoryOn, outcome, remoteSelection, select, selectRemote, settle } from "./launch-model.js";
 import { createMenu, pathText } from "./menu.js";
-import { describeError, launchBlock } from "./remote-model.js";
+import { conversationLaunchBlock, describeError } from "./remote-model.js";
 import { beforeQuit, holdBusy, host, scoped } from "./platform.js";
 
 const SETTLE_MS = 2000;
@@ -259,7 +259,6 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   let wanted = { runtime: "", models: {} }; // the selections asked for, valid or not
   let strictLocal = false; // returning from SSH stays strict until the runtime changes
   let checkingRemote = false;
-  let remoteChecked = false; // a directory check initiated from this dialog
   let remoteProblem = null;
   let probe = null;
   let selectionEdited = false;
@@ -312,10 +311,10 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   const currentFolder = () => settings?.folders.find((f) => f.id === wanted.folderId);
   const machines = () => remoteRuntimes?.snapshot().machines ?? [];
   const currentMachine = () => machines().find((m) => m.id === wanted.remote?.machine);
-  const remoteBlock = () => remoteProblem ?? (checkingRemote
-    ? { message: "Checking the remote machine and directory…" }
-    : launchBlock(wanted.remote, currentMachine(), null)
-      ?? (remoteChecked ? null : { message: "Check this machine and directory before starting." }));
+  const remoteBlock = () => conversationLaunchBlock(wanted.remote, currentMachine(), chosen?.runtime);
+  const disconnected = (machine) => ["offline", "action_needed"].includes(machine?.availability);
+  const refreshProblem = (result, machine) => result.error ?? (result.status !== "done" || machine?.availability !== "online"
+    ? machine?.problem ?? { message: "Couldn’t connect to this machine. Try again." } : null);
   const ready = () => Boolean(!saving && !picking && !pageSignal.aborted && memory && MODES[settings?.permissionMode]
     && (wanted.remote ? !remoteBlock() : currentFolder()?.available)
     && chosen?.model && !chosen.incompatibleEffort && !isBlank(prompt.value));
@@ -354,13 +353,23 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       return;
     }
     let text = "";
+    let remoteRetry = false;
     if (wanted.remote) {
+      const machine = currentMachine();
+      chosen = selectRemote(wanted.remote, machine, wanted);
       const block = remoteBlock();
-      chosen = selectRemote(wanted.remote, currentMachine(), wanted, block);
       const current = chosen.runtimes.find((r) => r.id === chosen.runtime);
-      text = block?.message ?? (current && !current.ready ? [current.status, current.guidance].filter(Boolean).join(" ")
-        : !chosen.runtime ? "No runtime is ready on this machine. Review Settings → Targets."
-        : !chosen.model ? "Choose an available model for this machine." : "");
+      const selection = block?.message ?? (chosen.incompatibleEffort ? "Choose an available effort or another model."
+        : current && !current.ready ? [current.status, current.guidance].filter(Boolean).join(" ")
+        : !chosen.model && machine?.readiness.state === "known" ? "Choose an available model for this machine." : "");
+      const status = saving ? "Lunar is connecting…"
+        : checkingRemote ? "Checking connection…"
+        : disconnected(machine) ? "Disconnected" : machine?.status;
+      const problem = checkingRemote || saving ? null : remoteProblem ?? machine?.error ?? machine?.problem;
+      remoteRetry = Boolean(problem || disconnected(machine) || block?.remedy === "refresh"
+        || machine?.readiness.state === "known" && current && !current.ready && !block
+        || ["install", "update", "sign_in", "fix_machine"].includes(block?.remedy));
+      text = [...new Set([status, problem?.message, selection].filter(Boolean))].join(" · ");
       if (chosen.model && !chosen.incompatibleEffort) {
         wanted = { ...wanted, runtime: chosen.runtime, models: keepShown(wanted.models, chosen) };
       }
@@ -380,7 +389,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     paintMode(mode, settings?.permissionMode);
     paintAgent({ runtime, model, effort }, chosen, Boolean(rows || wanted.remote));
     hint.textContent = text;
-    const retryable = wanted.remote ? !saving && !checkingRemote && Boolean(text)
+    const retryable = wanted.remote ? !saving && !checkingRemote && remoteRetry
       : (chosen && !chosen.model) || (!settings && error.textContent);
     retry.textContent = wanted.remote ? "Check again" : "Retry";
     if (!retryable && document.activeElement === retry) prompt.focus();
@@ -494,8 +503,12 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     if (refresh) rows = null;
     rows ??= runtimes.peek?.() ?? null;
     paint();
+    const checkSaved = () => {
+      if (wanted.remote && !probe) checkRemote();
+    };
+    checkSaved();
     await Promise.all([
-      loadSettings().then(paint),
+      loadSettings().then(() => { checkSaved(); paint(); }),
       loadRows(refresh).then(paint),
       remoteRuntimes?.load(),
     ]);
@@ -523,29 +536,31 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     probe = mine;
     const current = () => probe === mine && !mine.signal.aborted && !pageSignal.aborted && dialog.open;
     checkingRemote = true;
-    remoteChecked = false;
     remoteProblem = null;
     paint();
     try {
       const loaded = await remoteRuntimes.load();
-      if (!current()) return false;
+      if (!current()) return;
       const machine = currentMachine();
-      const block = launchBlock(target, machine, null);
-      if (loaded.status !== "done") remoteProblem = loaded.error ?? { message: "Couldn’t check this machine. Check again." };
-      else if (block && (!machine?.launch.allowed || !machine.folders.some((f) => f.id === target.target)
-        || !["check", "wait", "refresh", "retry"].includes(block.remedy))) remoteProblem = block;
-      else {
-        if (retryConnection && machine.availability === "offline") await remoteRuntimes.refresh(target.machine);
-        if (!current()) return false;
-        const result = await remoteRuntimes.check(target.machine);
-        if (!current()) return false;
-        const checked = currentMachine();
-        remoteProblem = launchBlock(target, checked, null) ?? result?.error ?? checked?.readiness.problem
-          ?? (result?.status !== "done" ? { message: "Couldn’t check this machine. Check again." } : null);
-        if (!remoteProblem) {
-          await liveRemote.checkFolder(target.machine, target.target, { signal: mine.signal });
-          if (current()) remoteChecked = true;
-        }
+      const block = conversationLaunchBlock(target, machine);
+      if (loaded.status !== "done") {
+        remoteProblem = loaded.error ?? { message: "Couldn’t check this machine. Check again." };
+        return;
+      }
+      if (block && !(retryConnection && block.code === "recovery_required")) return;
+      if (retryConnection && (disconnected(machine) || block?.code === "recovery_required")) {
+        const result = await remoteRuntimes.refresh(target.machine, { checkRuntimes: false });
+        if (!current()) return;
+        remoteProblem = refreshProblem(result, currentMachine());
+        if (remoteProblem) return;
+      }
+      const result = await remoteRuntimes.check(target.machine);
+      if (!current()) return;
+      const checked = currentMachine();
+      remoteProblem = result.error ?? checked?.readiness.problem ?? checked?.problem
+        ?? (result.status !== "done" ? { message: "Couldn’t check this machine. Check again." } : null);
+      if (!remoteProblem && !conversationLaunchBlock(target, checked)) {
+        await liveRemote.checkFolder(target.machine, target.target, { signal: mine.signal });
       }
     } catch (failure) {
       if (current()) remoteProblem = describeError(failure, currentMachine()?.destination);
@@ -555,7 +570,6 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
         paint();
       }
     }
-    return current() && !remoteProblem;
   }
 
   function chooseDestination(remote, folderId = wanted.folderId) {
@@ -566,7 +580,6 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     }
     if (wanted.remote && !remote) strictLocal = true;
     checkingRemote = Boolean(remote);
-    remoteChecked = false;
     remoteProblem = null;
     error.textContent = "";
     choose({ remote, folderId });
@@ -640,13 +653,15 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   // Whether the runtime still offers what a request for a new run asks of it.
   // Returns the reason if not. Also brings the draft up to date before a claim.
   async function stale(request) {
-    let timer;
-    const late = new Promise((resolve) => { timer = setTimeout(resolve, CHECK_MS, false); });
-    const checked = await Promise.race([wanted.remote ? checkRemote() : loadRows(true), late]);
-    clearTimeout(timer);
-    if (!checked) return "unchecked";
-    if (chosen?.incompatibleEffort) return "selection";
-    if (["runtime", "model", "effort"].some((k) => chosen[k] !== request[k])) return "selection";
+    if (!request.targetId) {
+      let timer;
+      const late = new Promise((resolve) => { timer = setTimeout(resolve, CHECK_MS, false); });
+      const checked = await Promise.race([loadRows(true), late]);
+      clearTimeout(timer);
+      if (!checked) return "unchecked";
+      if (chosen?.incompatibleEffort) return "selection";
+      if (["runtime", "model", "effort"].some((k) => chosen[k] !== request[k])) return "selection";
+    }
     await settleDraft(memory, card.id);
     return null;
   }
@@ -709,7 +724,7 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
       uncertain = null;
     }
     const reason = await stale(request);
-    if (reason) return stay(remoteProblem?.message ?? CHANGED[reason]);
+    if (reason) return stay(CHANGED[reason]);
     // Checked and claimed in one step, so that two tabs cannot each make a key.
     const claimed = await navigator.locks.request(scoped(`lunar.launch.${card.id}`), () => {
       const next = claim(memory.draft(card.id), request.prompt, shown, () => crypto.randomUUID());
@@ -724,6 +739,16 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     } catch (failure) {
       console.error(failure);
       return stay(UNSAVED);
+    }
+
+    const machine = request.targetId && currentMachine();
+    if (machine && (disconnected(machine) || remoteRuntimes.refreshing(machine.id))) {
+      const result = await remoteRuntimes.refresh(machine.id, { checkRuntimes: false });
+      const problem = refreshProblem(result, currentMachine());
+      if (problem) {
+        remoteProblem = problem;
+        return stay(problem.message);
+      }
     }
 
     let run, failure;
@@ -756,10 +781,10 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
     }
     // The new mode is on screen before Start can be clicked again.
     if (failure?.code === "mode_changed") await loadSettings();
-    if (remoteRefusal) remoteProblem = remoteFailure;
     stay(unknown ? unconfirmed : (remoteRefusal ? remoteFailure.message : LAUNCH_ERRORS[failure?.code]) ?? failed);
     uncertain = unknown ? { key, rev } : null;
-    if (failure?.code?.startsWith("folder_")) loadSettings().then(paint);
+    if (request.targetId && failure && !unknown) checkRemote();
+    if (!request.targetId && failure?.code?.startsWith("folder_")) loadSettings().then(paint);
   });
 
   const dialog = openDialog({ class: "launcher", "aria-labelledby": "launch-title launch-card" }, form);
