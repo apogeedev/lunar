@@ -386,16 +386,23 @@ var shortcode = regexp.MustCompile(`(?:^|[\s\p{Z}]):[a-z0-9_+-]+$`)
 
 // typed is what to paste for text, in order. The emoji picker would take the
 // Enter; a space closes it, and is dropped again from the end of a paste that is
-// not folded. Where the space would make the paste fold, it goes in a second one,
-// with the last character to show that it has arrived.
+// not folded. At the fold boundary, split before the shortcode so the first
+// paste can be verified while the picker is closed.
 func typed(text string) []string {
-	switch {
-	case !shortcode.MatchString(text) || folds(text):
+	match := shortcode.FindStringIndex(text)
+	if match == nil || folds(text) {
 		return []string{text}
-	case folds(text + " "):
-		return []string{text[:len(text)-1], text[len(text)-1:] + " "}
 	}
-	return []string{text + " "}
+	if !folds(text + " ") {
+		return []string{text + " "}
+	}
+	split := match[0] + strings.IndexByte(text[match[0]:], ':')
+	if strings.TrimSpace(text[:split]) == "" {
+		// With no visible prefix, keep the colon in the first paste so it
+		// produces a visible draft without a shortcode to complete.
+		split++
+	}
+	return []string{text[:split], text[split:] + " "}
 }
 
 // CheckText implements launch.TextChecker: it refuses what Claude

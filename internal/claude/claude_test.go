@@ -691,20 +691,25 @@ func TestSubmitNeverSendsADraftAlong(t *testing.T) {
 
 // A space closes the emoji picker before Enter, without folding the paste.
 func TestFinalShortcodeIsClosed(t *testing.T) {
-	for n, want := range map[int][]string{
-		799: {"paste:" + emoji(799) + " ", "Enter"},
-		800: {"paste:" + strings.TrimSuffix(emoji(800), "e"), "paste:e ", "Enter"},
-		801: {"paste:" + emoji(801), "Enter"},
+	for text, want := range map[string][]string{
+		emoji(799):                          {"paste:" + emoji(799) + " ", "Enter"},
+		emoji(800):                          {"paste:" + strings.TrimSuffix(emoji(800), ":smile"), "paste::smile ", "Enter"},
+		emoji(801):                          {"paste:" + emoji(801), "Enter"},
+		emoji(793) + " :smile":              {"paste:" + emoji(793) + " ", "paste::smile ", "Enter"},
+		strings.Repeat(" ", 794) + ":smile": {"paste:" + strings.Repeat(" ", 794) + ":", "paste:smile ", "Enter"},
 	} {
 		r, shown := newRig(t), ""
 		p := &pane{frame: composer("", "x"), react: func(p *pane, in string) {
 			if text, ok := strings.CutPrefix(in, "paste:"); ok {
 				shown += text
 				p.frame = composer(shown, "x")
+				if shortcode.MatchString(shown) && !folds(shown) {
+					p.frame += "\n❯ :smile: 😄"
+				}
 			}
 		}}
-		if err := r.a.Submit(context.Background(), r.run, p, emoji(n)); err != nil || !slices.Equal(p.got, want) {
-			t.Errorf("%d: err %v, writes %q", n, err, p.got)
+		if err := r.a.Submit(context.Background(), r.run, p, text); err != nil || !slices.Equal(p.got, want) {
+			t.Errorf("%q: err %v, writes %q", text, err, p.got)
 		}
 	}
 	// Text that turns up between the two pastes is not sent along.
@@ -751,6 +756,7 @@ var (
 		strings.Repeat("x", 800) + " ", strings.Repeat("x", 849) + " ", strings.Repeat("😄", 400) + " ",
 		strings.Repeat("x", 799) + "e\u0301", strings.Repeat("e\u0301", 401), strings.Repeat(" ", 797) + "exit",
 		"exit now", "Exit", "exit\nnow", "/exit.", "\n\n\n\n\n/exit", "listen on :8080", "see :qa", ":smile", "vote :+1", "x\n:smi", emoji(799), emoji(800), ":" + strings.Repeat("a", 799), "a\n" + emoji(798), "😄" + emoji(798), emoji(801), "look :smile:", "fix a:b", "a :sm b", "x :smi.", "1\n2\n3\n4\n5 :smi",
+		emoji(793) + " :smile", strings.Repeat(" ", 794) + ":smile",
 		"\u00e9 漢 a\u00a0b", "👩\u200d👩\u200d👧 ❤\ufe0f ok", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
 		long + "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
 		// Joiners by letters of scripts that use them.
