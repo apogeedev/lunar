@@ -117,7 +117,60 @@ func TestClaudeRelayConversation(t *testing.T) {
 	if trust.Prompts.Trust.Dir != m.work || trust.Kickoff != string(runs.Queued) {
 		t.Fatalf("before trust: %+v", trust)
 	}
+	offer := filepath.Join(m.home, "fullscreen-offer")
+	if err := os.WriteFile(offer, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	perform(remote.OpTrust, "trust", remote.TrustArgs{Request: trust.Prompts.Trust.ID, Decision: remote.DecisionTrust})
+	blocked := c.waitRun(run.ID, "fullscreen renderer offer", func(st remote.RunStatus) bool { return st.Prompts.Blocked != "" })
+	if blocked.State != string(runs.Starting) || blocked.Kickoff != string(runs.Queued) ||
+		blocked.AcceptsInput || blocked.Prompts.Request != "" || blocked.Prompts.Slow {
+		t.Fatalf("fullscreen offer: %+v", blocked)
+	}
+	tmux := func(args ...string) string {
+		t.Helper()
+		data, err := exec.Command("tmux", append([]string{"-S", m.l.TmuxSocket}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux %v: %s, %v", args, data, err)
+		}
+		return strings.TrimSpace(string(data))
+	}
+	pane := tmux("list-panes", "-a", "-F", "#{pane_id}")
+	attach := (runs.Run{Socket: m.l.TmuxSocket, Pane: runs.Pane{PaneID: pane}}).Attach()
+	for _, want := range []string{"fullscreen renderer", "has not sent the kickoff yet", attach, `"Not now"`} {
+		if !strings.Contains(blocked.Prompts.Blocked, want) {
+			t.Errorf("blocked message %q lacks %q", blocked.Prompts.Blocked, want)
+		}
+	}
+	control := launch.New(m.local, nil, launch.Options{})
+	controllerView := func(st remote.RunStatus) launch.View {
+		t.Helper()
+		if _, err := m.local.ObserveRemote(t.Context(), run.ID, c.Peer().Instance, st); err != nil {
+			t.Fatal(err)
+		}
+		v, err := control.View(t.Context(), run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if v := controllerView(blocked); v.Blocked != "On lab: "+blocked.Prompts.Blocked || v.Slow {
+		t.Fatalf("controller fullscreen offer: %+v", v)
+	}
+	offerLog := offer + ".log"
+	if data, err := os.ReadFile(offerLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("input before dismissing offer: %s, %v", data, err)
+	}
+	if err := os.Remove(offer); err != nil {
+		t.Fatal(err)
+	}
+	tmux("send-keys", "-t", pane, "Down", "Enter")
+	dismissed := c.waitRun(run.ID, "fullscreen offer cleared", func(st remote.RunStatus) bool {
+		return st.Prompts.Blocked == "" && st.Kickoff == string(runs.Delivered)
+	})
+	if v := controllerView(dismissed); v.Blocked != "" || v.Slow || v.Run.State != runs.Ready {
+		t.Fatalf("controller after fullscreen offer: %+v", v)
+	}
 	waitEvent(run.ID, "message", "First streamed message")
 	launchData, err := os.ReadFile(filepath.Join(m.home, trust.RuntimeSession+".launch"))
 	var command struct {
@@ -202,6 +255,11 @@ func TestClaudeRelayConversation(t *testing.T) {
 
 	perform(remote.OpStop, "stop", nil)
 	ended := c.waitRun(run.ID, "sealed history", isEnded)
+	data, err := os.ReadFile(offerLog)
+	wantInput := "{\"key\":\"Down\"}\n{\"key\":\"Enter\"}\n{\"paste\":\"scen:stream\"}\n{\"key\":\"Enter\"}\n"
+	if err != nil || string(data) != wantInput {
+		t.Fatalf("fullscreen choice and kickoff log: %s, %v", data, err)
+	}
 	if ended.EndReason != string(runs.Stopped) || ended.Kickoff != string(runs.Delivered) || ended.RuntimeSession != trust.RuntimeSession {
 		t.Fatalf("ended run: %+v", ended)
 	}
@@ -259,17 +317,24 @@ func TestClaudeRelayConversation(t *testing.T) {
 		t.Fatalf("fixture launches: %v, %v", launches, err)
 	}
 	for _, path := range launches {
+		data, err := os.ReadFile(path)
+		var settings struct {
+			TUI   string
+			Hooks []string
+		}
+		if err != nil || json.Unmarshal(data, &settings) != nil || settings.TUI != "default" || len(settings.Hooks) == 0 {
+			t.Fatalf("Claude launch settings: %s, %v", data, err)
+		}
 		if filepath.Base(path) == ended.RuntimeSession+".launch" {
 			continue
 		}
-		data, err := os.ReadFile(path)
-		if err == nil && strings.Contains(string(data), "--fork-session") {
+		if strings.Contains(string(data), "--fork-session") {
 			if !strings.Contains(string(data), `"--resume","`+ended.RuntimeSession+`"`) {
 				t.Fatalf("Claude fork command: %s", data)
 			}
 			continue
 		}
-		if err != nil || !strings.Contains(string(data), "--dangerously-skip-permissions") || strings.Contains(string(data), "--permission-mode") {
+		if !strings.Contains(string(data), "--dangerously-skip-permissions") || strings.Contains(string(data), "--permission-mode") {
 			t.Fatalf("YOLO fixture command: %s, %v", data, err)
 		}
 		var command struct{ SkipDangerousModePermissionPrompt bool }

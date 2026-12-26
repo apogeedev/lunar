@@ -60,6 +60,7 @@ if (claudeRelay) {
     args: args.filter((arg, i) => i !== args.indexOf("--settings") + 1),
     skipDangerousModePermissionPrompt: claudeSettings.skipDangerousModePermissionPrompt,
     hooks: Object.keys(claudeSettings.hooks).sort(),
+    tui: claudeSettings.tui,
     cwd: process.cwd(), bdd: process.env.LUNAR_BDD,
     path: process.env.PATH,
   }));
@@ -169,7 +170,24 @@ function claudeRelayTrust() {
     " Claude Code'll be able to read, edit, and execute files here.", "", " Security guide", "",
     ...labels.map((label, i) => ` ${i === cursor ? "❯" : " "} ${label}`), "", " Enter to confirm · Esc to cancel"]);
   onKey = (key) => {
-    if (key === "Enter") return cursor === 1 ? composer() : process.exit(1);
+    if (key === "Enter") {
+      if (cursor !== 1) return process.exit(1);
+      return existsSync(join(dir, "fullscreen-offer")) ? claudeFullscreenOffer() : composer();
+    }
+    cursor = move(cursor, key, labels.length);
+    show();
+  };
+  show();
+}
+
+function claudeFullscreenOffer() {
+  name = "fullscreen-offer";
+  let cursor = 0;
+  const labels = ["Yes, try it", "Not now"];
+  const show = () => draw([rule, "  Try the new fullscreen renderer?", "", "  · Smoother scrolling", "",
+    ...numbered(labels, cursor, "❯", "  "), "", "  enter to confirm · esc to cancel"]);
+  onKey = (key) => {
+    if (key === "Enter" && cursor === 1) return composer();
     cursor = move(cursor, key, labels.length);
     show();
   };

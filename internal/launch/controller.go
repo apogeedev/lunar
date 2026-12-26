@@ -834,7 +834,8 @@ func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error
 		}
 		run.State = runs.Ready
 	}
-	c.setBooting(runID, run.State == runs.Starting && (seen.Phase == Booting || seen.Phase == Composer))
+	c.setBooting(runID, run.State == runs.Starting && (seen.Phase == Booting || seen.Phase == Composer ||
+		(seen.Phase == Selector && seen.SelectorRequestID == "")))
 	c.setComposer(runID, run.State == runs.Ready && seen.Phase == Composer)
 	if err := c.expire(ctx, runID); err != nil {
 		return err

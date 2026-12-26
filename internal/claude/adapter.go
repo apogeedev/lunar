@@ -115,7 +115,7 @@ func settings(dir string, yolo bool) (string, error) {
 	for _, event := range hookEvents {
 		hooks[event] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command}}}}
 	}
-	config := map[string]any{"hooks": hooks}
+	config := map[string]any{"hooks": hooks, "tui": "default"}
 	if yolo {
 		config["skipDangerousModePermissionPrompt"] = true
 	}

@@ -2002,9 +2002,17 @@ func TestUnconfirmedAnswerStaysInView(t *testing.T) {
 // A runtime stuck at a screen Lunar does not know is reported, not ended, and
 // gets its prompt once it is ready after all.
 func TestUnrecognizedStartIsReported(t *testing.T) {
+	for _, screen := range []string{"sign in first", "selector"} {
+		t.Run(screen, func(t *testing.T) {
+			checkUnrecognizedStart(t, screen)
+		})
+	}
+}
+
+func checkUnrecognizedStart(t *testing.T, screen string) {
 	f := newFixture(t, "none")
 	f.c.opts.StartTimeout = 200 * time.Millisecond
-	f.write("screen", "sign in first")
+	f.write("screen", screen)
 	run := f.launch()
 	v := f.until(run.ID, "reported", func(v View) bool { return v.Blocked != "" })
 	if !v.Slow || v.Run.State != runs.Starting || v.Kickoff.State != runs.Queued || !strings.Contains(v.Blocked, v.Run.Attach()) {
@@ -2017,5 +2025,31 @@ func TestUnrecognizedStartIsReported(t *testing.T) {
 	if v := f.until(run.ID, "delivered", delivered); v.Blocked != "" || v.Slow {
 		t.Fatalf("still reported: %+v", v)
 	}
+	if got := f.pastes(); len(got) != 1 || !strings.HasSuffix(got[0], "\n\nplease look") {
+		t.Fatalf("pasted %q", got)
+	}
 	f.unchanged()
+}
+
+func TestStartupSelectorWithRequestIsNotSlow(t *testing.T) {
+	f := newFixture(t, "none")
+	f.c.opts.StartTimeout = 200 * time.Millisecond
+	f.write("screen", "sign in first")
+	run := f.launch()
+	f.until(run.ID, "slow startup", func(v View) bool { return v.Slow })
+
+	record(f.adapter.dir, runs.EventRequest, map[string]string{"id": "r1"}, "")
+	f.write("screen", "selector:r1")
+	f.shows(run.ID, "SELECTOR\nr1")
+	f.until(run.ID, "recorded request", func(v View) bool { return v.Request != nil && v.Request.ID == "r1" })
+	deadline := time.Now().Add(2 * f.c.opts.StartTimeout)
+	f.until(run.ID, "selector beyond startup timeout", func(v View) bool {
+		if v.Slow || v.Blocked != "" || v.Run.State != runs.Starting || v.Kickoff.State != runs.Queued {
+			t.Fatalf("view = %+v", v)
+		}
+		return time.Now().After(deadline)
+	})
+	if got := f.inputs(); len(got) != 0 {
+		t.Fatalf("typed %q", got)
+	}
 }

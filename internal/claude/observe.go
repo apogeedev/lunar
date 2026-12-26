@@ -191,6 +191,9 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 			o.st.Bypass = true
 			o.emit("bypass", "notice", map[string]string{"text": bypassWarning})
 		}
+	case fullscreenOfferScreen:
+		seen.Blocked = fmt.Sprintf("Claude Code is offering its fullscreen renderer. Lunar has not sent the kickoff yet. "+
+			"Run %s in a terminal and choose \"Not now\". Lunar will send the kickoff automatically.", run.Attach())
 	case questionScreen, reviewScreen, choiceScreen:
 		seen.Phase = launch.Selector
 		seen.SelectorRequestID = o.owner(s)

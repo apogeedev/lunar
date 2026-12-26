@@ -68,6 +68,9 @@ const planDialog = `▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
 
    ctrl+g to edit in VS Code · plan.md`
 
+var fullscreenOffer = rule + "\n  Try the new fullscreen renderer?\n\n  · Smoother scrolling\n\n" +
+	"  ❯ 1. Yes, try it\n    2. Not now\n\n  enter to confirm · esc to cancel\n"
+
 func TestScreens(t *testing.T) {
 	two := []string{"Yes", "No"}
 	four := []string{"Yes", "Yes, and don’t ask again for: python3", "Yes, and switch to auto mode", "No"}
@@ -76,20 +79,27 @@ func TestScreens(t *testing.T) {
 		kind  screenKind
 		rows  int
 	}{
-		"idle composer":                {composer("Try \"fix the tests\"", "⏵⏵ accept edits on · ? for shortcuts"), composerScreen, 0},
-		"numbered text in composer":    {composer("1. one\n  2. two", "accept edits on"), composerScreen, 0},
-		"markdown list alone":          {scrollback, otherScreen, 0},
-		"list without a cursor":        {rule + "\n Pick\n   1. Yes\n   2. No\n", otherScreen, 0},
-		"two choices":                  {permissionScreen("rm x", 0, two...), choiceScreen, 2},
-		"three, cursor later":          {permissionScreen("rm x", 2, four[:3]...), choiceScreen, 3},
-		"four, with a footer":          {permissionScreen("rm x", 1, four...) + " ctrl+e to explain\n", choiceScreen, 4},
-		"new permission footer":        {strings.Replace(permissionScreen("rm x", 1, four...), "Esc to cancel · Tab to amend", "Tab to amend · Esc to cancel", 1), choiceScreen, 4},
-		"plan review":                  {planDialog, choiceScreen, 3},
-		"trust":                        {trust("/tmp/x", false), trustScreen, 2},
-		"compact trust with help URL":  {compactTrust(" /tmp/x", " Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions", false), trustScreen, 2},
-		"stale trust above a composer": {trust("/tmp/x", false) + composer("", "x"), composerScreen, 0},
-		"waiting for a dialog":         {"  Waiting for permission…\n" + rule + "\n❯ \n" + rule, pendingScreen, 0},
-		"shell prompt":                 {rule + "\n! ls\n" + rule + "\n  ! for shell mode", otherScreen, 0},
+		"idle composer":                  {composer("Try \"fix the tests\"", "⏵⏵ accept edits on · ? for shortcuts"), composerScreen, 0},
+		"numbered text in composer":      {composer("1. one\n  2. two", "accept edits on"), composerScreen, 0},
+		"markdown list alone":            {scrollback, otherScreen, 0},
+		"list without a cursor":          {rule + "\n Pick\n   1. Yes\n   2. No\n", otherScreen, 0},
+		"two choices":                    {permissionScreen("rm x", 0, two...), choiceScreen, 2},
+		"three, cursor later":            {permissionScreen("rm x", 2, four[:3]...), choiceScreen, 3},
+		"four, with a footer":            {permissionScreen("rm x", 1, four...) + " ctrl+e to explain\n", choiceScreen, 4},
+		"new permission footer":          {strings.Replace(permissionScreen("rm x", 1, four...), "Esc to cancel · Tab to amend", "Tab to amend · Esc to cancel", 1), choiceScreen, 4},
+		"fullscreen offer":               {fullscreenOffer, fullscreenOfferScreen, 2},
+		"fullscreen offer in mixed case": {strings.ToUpper(fullscreenOffer), fullscreenOfferScreen, 2},
+		"different title":                {strings.Replace(fullscreenOffer, "Try the new fullscreen renderer?", "Try a new feature?", 1), choiceScreen, 2},
+		"different option":               {strings.Replace(fullscreenOffer, "Not now", "No", 1), choiceScreen, 2},
+		"third option":                   {strings.Replace(fullscreenOffer, "2. Not now", "2. Not now\n    3. Never", 1), choiceScreen, 3},
+		"different footer":               {strings.Replace(fullscreenOffer, confirmFooter, "esc to cancel", 1), choiceScreen, 2},
+		"stale fullscreen offer":         {fullscreenOffer + composer("", "? for shortcuts"), composerScreen, 0},
+		"plan review":                    {planDialog, choiceScreen, 3},
+		"trust":                          {trust("/tmp/x", false), trustScreen, 2},
+		"compact trust with help URL":    {compactTrust(" /tmp/x", " Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions", false), trustScreen, 2},
+		"stale trust above a composer":   {trust("/tmp/x", false) + composer("", "x"), composerScreen, 0},
+		"waiting for a dialog":           {"  Waiting for permission…\n" + rule + "\n❯ \n" + rule, pendingScreen, 0},
+		"shell prompt":                   {rule + "\n! ls\n" + rule + "\n  ! for shell mode", otherScreen, 0},
 	} {
 		if s := parseScreen(tc.frame); s.kind != tc.kind || len(s.rows) != tc.rows {
 			t.Errorf("%s: kind %d with %d rows", name, s.kind, len(s.rows))
@@ -300,7 +310,8 @@ func TestCommand(t *testing.T) {
 		start launch.Start
 		yolo  bool
 	}{
-		{name: "auto", start: launch.Start{Run: r.run}},
+		{name: "auto", start: launch.Start{Run: r.run, Mode: runs.StartFresh}},
+		{name: "auto fork", start: launch.Start{Run: r.run, Mode: runs.StartNative, Source: &runs.Run{RuntimeSession: source}}},
 		{name: "yolo", start: launch.Start{Run: run}, yolo: true},
 		{name: "yolo fork", start: launch.Start{Run: run, Mode: runs.StartNative, Source: &runs.Run{RuntimeSession: source}}, yolo: true},
 	} {
@@ -314,6 +325,7 @@ func TestCommand(t *testing.T) {
 			}
 			var config struct {
 				Hooks                             map[string]json.RawMessage
+				TUI                               string
 				SkipDangerousModePermissionPrompt json.RawMessage
 			}
 			i := slices.Index(cmd.Argv, "--settings")
@@ -322,6 +334,9 @@ func TestCommand(t *testing.T) {
 			}
 			if err := json.Unmarshal([]byte(cmd.Argv[i+1]), &config); err != nil {
 				t.Fatal(err)
+			}
+			if config.TUI != "default" {
+				t.Errorf("tui = %q, want default", config.TUI)
 			}
 			want := ""
 			if tc.yolo {
@@ -596,6 +611,24 @@ func TestBypassWarningFallback(t *testing.T) {
 				t.Errorf("notice lacks %q", want)
 			}
 		}
+	}
+}
+
+func TestFullscreenOfferFallback(t *testing.T) {
+	r := newRig(t)
+	r.run.Socket, r.run.Pane.PaneID = "/tmp/lunar-test.sock", "%1"
+	seen := r.observe(fullscreenOffer)
+	if seen.Phase != launch.Booting || seen.Trust != nil || seen.SelectorRequestID != "" || len(seen.Records) != 0 {
+		t.Fatalf("offer observation: %+v", seen)
+	}
+	for _, want := range []string{"Claude Code is offering its fullscreen renderer", "has not sent the kickoff yet",
+		r.run.Attach(), `"Not now"`, "automatically"} {
+		if !strings.Contains(seen.Blocked, want) {
+			t.Errorf("blocked message %q lacks %q", seen.Blocked, want)
+		}
+	}
+	if seen := r.observe(composer("", "? for shortcuts")); seen.Phase != launch.Composer || seen.Blocked != "" {
+		t.Fatalf("composer observation: %+v", seen)
 	}
 }
 

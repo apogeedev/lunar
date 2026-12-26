@@ -22,6 +22,7 @@ const (
 	composerScreen
 	trustScreen
 	bypassScreen
+	fullscreenOfferScreen
 	questionScreen
 	reviewScreen
 	// choiceScreen is a numbered selector: a tool permission or plan review.
@@ -368,7 +369,28 @@ func parseChoice(all []string) (screen, bool) {
 		return screen{}, false
 	}
 	// A list without a cursor is not asking for anything.
-	return s, marked == 1 && len(s.rows) >= 2
+	if marked != 1 || len(s.rows) < 2 {
+		return s, false
+	}
+	if strings.EqualFold(strings.TrimSpace(all[len(all)-1]), confirmFooter) &&
+		len(s.rows) == 2 && strings.EqualFold(s.rows[0].label, "Yes, try it") &&
+		strings.EqualFold(s.rows[1].label, "Not now") {
+		header := all[top+1 : first]
+		title := slices.IndexFunc(header, func(line string) bool { return strings.TrimSpace(line) != "" })
+		if title >= 0 && strings.EqualFold(strings.TrimSpace(header[title]), "Try the new fullscreen renderer?") {
+			// Only the two option rows and footer may follow the header.
+			rows := 0
+			for _, line := range all[first : len(all)-1] {
+				if strings.TrimSpace(line) != "" {
+					rows++
+				}
+			}
+			if rows == 2 {
+				s.kind = fullscreenOfferScreen
+			}
+		}
+	}
+	return s, true
 }
 
 // marked is the index of the row the cursor is on, or -1.
