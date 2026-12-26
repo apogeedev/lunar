@@ -153,9 +153,10 @@ export function paintAgent({ runtime, model, effort }, chosen, checked) {
   const text = current?.name ?? (checked ? "None ready" : "Checking…");
   showChoice(runtime, "Runtime", current?.id ?? "", text, ...(current?.ready ? [el("span", { class: "launch-dot" })] : []), name(text));
   runtime.trigger.classList.toggle("ready", Boolean(current?.ready));
-  runtime.update([{ items: (chosen?.runtimes ?? []).map((r) => ({
-    value: r.id, label: r.name, note: r.ready ? "" : r.status, guidance: r.guidance, wrap: Boolean(r.guidance), disabled: !r.ready, selected: r === current,
-  })) }]);
+  runtime.update([{ items: (chosen?.runtimes ?? []).map((r) => {
+    const note = r.ready ? "" : r.status;
+    return { value: r.id, label: r.name, note, guidance: r.guidance, wrap: Boolean(note), disabled: !r.ready, selected: r === current };
+  }) }]);
 
   const groups = chosen?.groups ?? [];
   const shown = groups.flatMap((group) => group.models).find((m) => m.key === chosen.model)?.name ?? (groups.length ? "Choose a model" : "");

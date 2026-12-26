@@ -7,6 +7,50 @@ import { chromium } from "playwright-core";
 import { chooseOption, findChrome, startLunar, until } from "./harness.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "lunar-ssh-browser-"));
+const unchecked = "Check this machine and directory before starting.";
+
+async function checkRuntimeMenu(dialog, expected, wrappedNotes = []) {
+  const menu = dialog.locator("#launch-runtime-menu");
+  await menu.waitFor();
+  const rows = await menu.getByRole("option").evaluateAll((options) => {
+    const bounds = (node) => node.getBoundingClientRect().toJSON();
+    const text = (node) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      return { content: node.textContent, box: bounds(node), lines: [...range.getClientRects()].map((rect) => rect.toJSON()) };
+    };
+    return options.map((row) => {
+      const note = row.querySelector(".menu-note > span");
+      return {
+        label: text(row.querySelector(".menu-label")), note: note ? text(note) : null,
+        box: bounds(row), menu: bounds(row.closest(".menu")),
+      };
+    });
+  });
+  assert.deepEqual(rows.map(({ label, note }) => [label.content, note?.content ?? ""]), expected);
+  const inside = (rect, box) => rect.left >= box.left && rect.right <= box.right
+    && rect.top >= box.top && rect.bottom <= box.bottom;
+  for (const { label, note, box, menu: menuBox } of rows) {
+    for (const text of [label, note].filter(Boolean)) {
+      assert.ok(text.lines.length > 0, `Missing text bounds for ${text.content}`);
+      for (const line of text.lines) {
+        assert.ok(inside(line, box) && inside(line, menuBox), `${text.content} overflows the ${label.content} row or menu`);
+      }
+    }
+    assert.equal(label.lines.length, 1, `${label.content} stays on one line`);
+    assert.ok(inside(label.lines[0], label.box), `${label.content} is clipped`);
+    for (const line of note?.lines ?? []) {
+      assert.ok(label.lines[0].right < line.left, `${label.content} overlaps ${note.content}`);
+    }
+    if (wrappedNotes.includes(note?.content)) {
+      assert.ok(note.lines.length > 1 && box.height > 30, `${label.content} row grows for its long status`);
+    } else {
+      if (note) assert.equal(note.lines.length, 1, `${note.content} stays on one line`);
+      assert.equal(box.height, 30, `${label.content} keeps the single-line row height`);
+    }
+  }
+}
+
 let app, browser;
 try {
   app = await startLunar(join(root, "data"), { HOME: root, PATH: "/usr/bin:/bin" });
@@ -136,6 +180,16 @@ try {
       if (action === "run" && state) return send(snapshot(state));
       if (action === "runs" && !arg) return send({ runs: state ? [snapshot(state)] : [] });
       if (action === "runs" && arg === state?.run.id && !extra) return send({ run: snapshot(state), ancestry: [] });
+      if (action === "runs" && arg === state?.run.id && extra === "resume" && method === "GET") {
+        if (!path.endsWith("/catalog")) return send({ run: snapshot(state), native: false, nativeReason: "no_fork" });
+        return send({ permission: "auto", runtimes: [
+          { ...readiness.found.runtimes[0], id: "codex", served: true },
+          { id: "opencode", state: "unsupported" },
+        ] });
+      }
+      if (action === "runs" && arg === state?.run.id && extra === "briefing") {
+        return send({ segments: [{ runtime: state.run.runtime, items: state.events.length }] });
+      }
     }
     if (path === "/api/files/inspect") {
       const body = request.postDataJSON();
@@ -224,9 +278,17 @@ try {
     } else {
       const check = launcher.getByRole("button", { name: "Check again" });
       await check.waitFor();
-      await launcher.locator(".launch-hint").filter({ hasText: "Check this machine and directory before starting." }).waitFor();
+      await launcher.locator(".launch-hint").filter({ hasText: unchecked }).waitFor();
       assert.equal(await launcher.locator("#launch-folder").getAttribute("data-value"), "remote:project");
       assert.equal(await launcher.getByRole("button", { name: "Start conversation" }).isDisabled(), true);
+      const viewport = page.viewportSize();
+      await launcher.locator("#launch-runtime").click();
+      for (const width of [viewport.width, 260]) {
+        await page.setViewportSize({ ...viewport, width });
+        await checkRuntimeMenu(launcher, ["Claude Code", "Codex", "OpenCode"].map((name) => [name, unchecked]), [unchecked]);
+      }
+      await page.keyboard.press("Escape");
+      await page.setViewportSize(viewport);
       assert.equal(writes.length, beforeOpen, "restoring an SSH choice leaves the machine alone");
       await check.click();
     }
@@ -361,6 +423,26 @@ try {
   assert.equal(filesRead, 2);
   assert.equal(launches.length, 2);
   assert.deepEqual((await localCards()).results.map(({ id }) => id).sort(), initialBoard);
+  await page.goto(app.url + "/?runtimes=allReady");
+  await page.locator(`.card-open[data-id="${cards[0].id}"]`).click();
+  await page.getByRole("button", { name: /^Change agent for Claude Code/ }).click();
+  const picker = page.locator("dialog.launcher[open]");
+  const runtime = picker.locator("#launch-runtime");
+  await runtime.click();
+  const viewport = page.viewportSize();
+  const unsupported = "Unsupported on this relay";
+  for (const width of [viewport.width, 260]) {
+    await page.setViewportSize({ ...viewport, width });
+    await checkRuntimeMenu(picker, [["Codex", ""], ["OpenCode", unsupported]], width === 260 ? [unsupported] : []);
+  }
+  const runtimeMenu = picker.locator("#launch-runtime-menu");
+  const selected = runtimeMenu.getByRole("option", { selected: true });
+  assert.equal(await selected.locator(".menu-mark svg").count(), 1);
+  assert.equal(await runtimeMenu.getByRole("option", { name: /OpenCode/ }).getAttribute("aria-disabled"), "true");
+  await runtimeMenu.press("ArrowDown");
+  assert.equal(await runtimeMenu.getAttribute("aria-activedescendant"), await selected.getAttribute("id"));
+  await page.setViewportSize(viewport);
+
   assert.deepEqual(unexpected, []);
   assert.deepEqual(errors, []);
   console.log("SSH conversation browser journey passed: launch, file, decision, offline queue, stop and orphan cleanup");

@@ -106,7 +106,10 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
     const label = current?.name ?? (rows ? "None ready" : "Checking…");
     showChoice(runtime, "Runtime", current?.id ?? "", label, ...(current ? [el("span", { class: "launch-dot" })] : []), name(label));
     runtime.trigger.classList.toggle("ready", Boolean(current));
-    runtime.update([{ items: (chosen?.runtimes ?? []).map((r) => ({ value: r.id, label: r.name, note: r.ready ? "" : r.status, disabled: !r.ready, selected: r === current })) }]);
+    runtime.update([{ items: (chosen?.runtimes ?? []).map((r) => {
+      const note = r.ready ? "" : r.status;
+      return { value: r.id, label: r.name, note, wrap: Boolean(note), disabled: !r.ready, selected: r === current };
+    }) }]);
     const groups = chosen?.groups ?? [];
     const shown = groups.flatMap((g) => g.models).find((m) => m.key === chosen?.model)?.name ?? "";
     showChoice(model, "Model", chosen?.model ?? "", shown, name(shown));
