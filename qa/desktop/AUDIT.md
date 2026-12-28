@@ -249,7 +249,7 @@ and needs separate scheduling for provider and signed upgrade cases.
    `make qa-mac-interactive QA_MAC_JOB=parity-hardened` and
    `make qa-mac-interactive QA_MAC_JOB=ssh-hardened`. Keep signing flag,
    overlay, replacement and relay evidence with the respective results.
-   Run `make release-check` and `make release-test` for ZIP inspection and
+   Run `make release-check` and `make release-test` for DMG inspection and
    Apple-service stand-ins. These two package commands require no GUI
    launch. Use the [release procedure](../../docs/MACOS_RELEASE.md) and
    [M1–M12](MANUAL.md) for actual release, system and signed-upgrade evidence.

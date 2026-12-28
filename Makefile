@@ -1,4 +1,4 @@
-.PHONY: build relay app dev-web dev-mac release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac qa-mac-interactive ssh-lab ssh-journey ssh-providers
+.PHONY: build relay app dev-web dev-mac release release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac qa-mac-interactive ssh-lab ssh-journey ssh-providers
 
 build:
 	tools/build.sh
@@ -20,9 +20,11 @@ dev-web:
 dev-mac:
 	tools/dev.sh mac
 
-# The release ZIP of the app as far as it goes without an Apple account, and the
-# tests of tools/release.sh with stand-ins for signing and Apple's services. On
-# macOS only; neither uses credentials. See docs/MACOS_RELEASE.md.
+# macOS distribution. See docs/MACOS_RELEASE.md for keychain setup.
+release:
+	tools/release.sh
+
+# Local-only image inspection and release tests with stand-in Apple services.
 release-check:
 	tools/release.sh --dry-run
 

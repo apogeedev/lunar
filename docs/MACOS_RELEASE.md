@@ -1,34 +1,33 @@
 # Releasing the Mac app
 
-`tools/release.sh` turns a commit into a ZIP that other Macs accept: signed with a
-Developer ID, notarized by Apple and stapled. It is for distribution outside the
-Mac App Store. It uploads the app to Apple's notary service and nowhere else;
-publishing the ZIP is a separate decision. Nothing else in the repository needs
-any of this: `make app` and all other builds work without an Apple account.
+`make release` builds a signed, notarized disk image for Apple silicon Macs.
+It submits the DMG to Apple's notary service and stages the two GitHub Releases
+assets locally. Publishing is a separate operator action.
 
 ## Try it without credentials
 
 ```sh
-make release-check        # tools/release.sh --dry-run
-make release-test         # tests of the script, about two minutes
+make release-check
+make release-test
 ```
 
-The dry run builds the app, signs it ad hoc but otherwise as a release (hardened
-runtime, same identifier), and puts
-`Lunar-<version>-macos-arm64-local-check.zip` in `bin/release-check`. It then
-unpacks the ZIP with both `unzip` and `ditto` and checks each copy. It contacts no
-Apple service and reads no keychain. Changes that are not committed are allowed,
-and reported. Do not distribute this ZIP: Gatekeeper blocks it on other Macs. Do
-not open its app for a check either, as it uses your real Lunar data and profiles;
-use a [fixture app](#checking-the-hardened-runtime) for that.
+`make release-check` builds and signs the production app ad hoc with hardened
+runtime. It creates `bin/release-check/Lunar-<version>-macos-arm64-local-check.dmg`,
+mounts it read-only at a private path, and checks the app copied out of it.
+The local check allows uncommitted source changes and reports them. It uses no
+credentials or Apple services. Keep this DMG local and use a
+[fixture app](#checking-the-hardened-runtime) for launch checks, since the
+production app uses real Lunar data and profiles.
 
-`make release-test` runs the release itself with stand-ins for the certificate and
-Apple's services, and makes each step fail in turn. It says nothing about the real
-services.
+`make release-test` runs the Make entry points in a disposable checkout. It
+creates, mounts and ejects real disk images and checks the final checksum and
+failure cleanup. It uses stand-ins for Developer ID signing, notarization,
+stapling and Gatekeeper. Use the [clean Mac procedure](#check-it-on-another-mac)
+to verify those steps with the actual download.
 
 ## Set up once
 
-An operator needs:
+Prepare the following on the signing Mac.
 
 - What [building the app](MACOS_APP.md#requirements) needs. `notarytool` and
   `stapler` come with the command line tools.
@@ -39,7 +38,7 @@ An operator needs:
   for them, so that no secret ends up in the shell history:
 
   ```sh
-  xcrun notarytool store-credentials <profile>
+  xcrun notarytool store-credentials '<profile>'
   ```
 
   With an Apple ID, use an app-specific password, not that of the account.
@@ -51,25 +50,25 @@ up none of this itself. Keep certificates, keys and passwords out of the checkou
 
 1. Choose the commit. The version is the one in `cmd/lunar/version.go`; raising it
    is a change of its own. Run the checks the release calls for.
-2. In a checkout of that commit without changes:
+2. Build from a clean checkout of that commit.
 
    ```sh
-   tools/release.sh \
-     --identity 'Developer ID Application: <name> (<team>)' \
-     --keychain-profile <profile>
+   RELEASE_IDENTITY='Developer ID Application: <name> (<team>)' \
+     RELEASE_NOTARY_PROFILE='<profile>' make release
    ```
 
-   Both options are required, and nothing is picked for you. The identity is its
-   full name, or its SHA-1 if several have the same name. macOS may ask whether
-   `codesign` may use the key.
-3. Find the result in `bin/release/Lunar-<version>-macos-arm64/`:
+   Set both inputs explicitly. Use the exact certificate name or its SHA-1
+   from `security find-identity -v -p codesigning`. The profile is the
+   keychain item name you chose during setup. Unlock the keychain and
+   authorize access to the private key for signing.
+3. Find the result in `bin/release/Lunar-<version>-macos-arm64/`.
 
-   | File | |
+   | File | Use |
    | --- | --- |
-   | `Lunar-<version>-macos-arm64.zip` | the download |
-   | `….zip.sha256` | its checksum, for `shasum -a 256 -c` |
-   | `build.txt` | commit, Go and SDK versions, code hash, team, submission |
-   | `notarization.json` | Apple's log of the notarization |
+   | `Lunar-<version>-macos-arm64.dmg` | Public GitHub Releases download |
+   | `Lunar-<version>-macos-arm64.dmg.sha256` | Public checksum sidecar for the stapled DMG |
+   | `build.txt` | Operator record of commit, toolchain, code hash, team and submission ID |
+   | `notarization.json` | Operator copy of Apple's log, including the submitted DMG digest |
 
 4. Do the [checks on another Mac](#check-it-on-another-mac) before anyone gets it,
    and record the [manual checks](../qa/desktop/MANUAL.md). Run `make qa-mac`
@@ -85,23 +84,26 @@ up none of this itself. Keep certificates, keys and passwords out of the checkou
 - **Source:** no uncommitted or untracked files. The executable records this very
   commit and the production build tags. Go settings of the user are ignored.
 - **Metadata:** one version in `version.go`, both fields of `Info.plist` and the
-  name of the ZIP; the permanent bundle identifier; arm64 only; the same
+  name of the DMG; the permanent bundle identifier; arm64 only; the same
   deployment target in the executable and `Info.plist`.
 - **Linux relays:** both are in the app, match their manifest, and are the same
   bytes as the relays that `tools/relay.sh` gives for this source, which it builds
   only if `bin/relay` has none for it. The summary lists their digests.
-- **Signature:** valid and strict, from a Developer ID Application certificate of
-  the team in the identity's name, with hardened runtime, a secure timestamp and
-  no entitlements.
-- **Notarization:** status `Accepted`, for the SHA-256 of the archive that was
-  sent. `notarytool` also exits successfully for a rejected app, so its exit code
-  is not enough.
-- **Result:** the app is archived after stapling, then unpacked and checked again,
-  including by Gatekeeper on this Mac.
+- **Signature.** The app has hardened runtime and no entitlements. The app and
+  read-only DMG both have strict, timestamped Developer ID Application signatures
+  from the selected team.
+- **Notarization.** Apple's submission result and log must both say `Accepted`.
+  The log must identify the same submission and contain the SHA-256 of the DMG
+  before stapling. Stapler and Gatekeeper then check the stapled DMG.
+- **Result.** The script calculates the public checksum after stapling. It mounts
+  the finished DMG read-only, checks the Finder assets and Applications shortcut,
+  and verifies the app signature and bundled resources on a copy after ejecting.
 
-All work happens in a temporary directory under `bin/`. The release directory
-appears only after the last check, so a run that fails leaves none. An existing
-one is never replaced or reused: move it away to repeat a release.
+Staging and private mounts live under `bin/`. The script ejects the image and
+cleans staging on exit. If macOS refuses to eject even with a forced detach, the
+script reports the mount path and leaves staging available for manual cleanup.
+The final release directory appears only after the checks pass. Move an existing
+release directory aside to repeat a release of the same version.
 
 The app has no nested code: no frameworks, helpers or libraries of its own. The
 Linux relays in its resources are compressed files that macOS never runs, and the
@@ -115,56 +117,64 @@ the same options, innermost first and before the app. Do not use
 | --- | --- |
 | `no valid signing identity` | Compare with `security find-identity -v -p codesigning`. An expired certificate, or one without its key, is not listed. |
 | `signing failed` | Unlock the keychain and allow the use of the key. A secure timestamp needs access to Apple's server. |
-| `notarization did not finish` | With an error about the keychain item, check the profile. After a timeout (two hours) or a lost connection, Apple may still finish: look with `xcrun notarytool history --keychain-profile <profile>`. The script cannot resume, so run it again. |
-| `Apple did not notarize the app` | The log above the message lists the reasons. Fix them in a new commit; do not bypass them. |
+| `notarization did not finish` | With an error about the keychain item, check the profile. After a timeout (two hours) or a lost connection, Apple may still finish: look with `xcrun notarytool history --keychain-profile '<profile>'`. The script cannot resume, so run it again. |
+| `Apple did not notarize the disk image` | The log above the message lists the reasons. Fix them in a new commit; do not bypass them. |
 | `cannot staple the ticket` | It was tried three times. Run the script again later. |
-| `Gatekeeper …` | Do not distribute the app. `spctl --status` must say `assessments enabled`. |
+| `Gatekeeper …` | Check the disk image ticket and signature. `spctl --status` must say `assessments enabled`. |
 
 ### Reproducing a build
 
 Dry runs of one commit with the same Go and SDK versions give the same
-`code hash`, whatever the checkout's path. The ZIP itself differs, as it contains
-file times. A release also differs by its signature, timestamp and ticket, so
+`code hash`, whatever the checkout's path. The DMG itself contains filesystem timestamps. A release also differs by its signature, timestamp and ticket, so
 compare the dry runs, not the releases. `build.txt` has the versions to use.
 
 ## Check it on another Mac
 
-These checks need a person and the real ZIP. Use a Mac that has never run this
-build, or at least a new standard user account (System Settings → Users & Groups),
-which has no Lunar data, permissions or developer tools set up. Include the oldest
-macOS that the release is meant for.
+Use the actual signed and stapled DMG on a clean supported Apple silicon Mac
+that has never seen this build. Include the oldest supported macOS. Use a clean
+standard account with no Lunar data or permissions. Record the Mac, macOS
+version, account type and result for each step.
 
-1. Download the ZIP there with Safari from wherever it will be offered, or from a
-   private staging place. A copy made by `curl`, `scp` or a shared folder may carry
-   no quarantine mark, and then Gatekeeper is not tested.
-2. Compare the checksum: `shasum -a 256 ~/Downloads/Lunar-*.zip`. If Safari has
-   already unpacked the ZIP, turn off "Open safe files after downloading" and
-   download it again.
-3. Unpack it in Finder, and check that the mark is there and what Gatekeeper says:
+1. Download the DMG and matching `.dmg.sha256` with Safari from the release page
+   or an authorized staging URL. Disable Safari's “Open safe files after
+   downloading” setting before the download so the DMG stays unopened. Verify
+   the checksum and confirm the browser set quarantine.
 
    ```sh
    cd ~/Downloads
-   xattr -p com.apple.quarantine Lunar.app
-   spctl --assess --type execute -vv Lunar.app
-   codesign --verify --strict --deep --verbose=2 Lunar.app
+   dmg="Lunar-<version>-macos-arm64.dmg"  # Substitute the actual version
+   shasum -a 256 -c "$dmg.sha256"
+   xattr -p com.apple.quarantine "$dmg"
    ```
 
-   `spctl` must print `accepted` and `source=Notarized Developer ID`. If
-   `xcrun stapler validate Lunar.app` is available there, it must pass too.
-4. Move `Lunar.app` to Applications in Finder, disconnect the network and open it.
-   macOS must ask once whether to open an app downloaded from the Internet, name
-   Apple's check for malicious software, and offer **Open**. This shows that the
-   stapled ticket works offline. Any message that the app is damaged, or cannot be
-   checked or verified, fails the release. Do not work around it in Privacy &
-   Security or by removing the mark.
-5. Reconnect. Check the version and commit at the bottom of the sidebar against
-   `build.txt`, then create a project, quit, and open the app again. It must open
-   without a question and show the project in the Default profile. Create another
-   profile, switch to it and back, then quit and open again: it shows the last
-   profile selected.
-6. Use the folder chooser, a link, and an agent if one is installed there.
+2. Disconnect the network before first opening the DMG. Double-click it in
+   Finder. Open the **Lunar** volume from the Finder sidebar if no window
+   appears. Verify the window shows **Lunar.app**, an arrow pointing right, and
+   the **Applications** shortcut. Drag the app onto the shortcut, wait for the
+   copy, then eject the image.
+3. Still offline, launch the copied app from Applications. Approve the normal
+   first-open confirmation if prompted. Record any Gatekeeper failure and stop
+   if macOS says the app is damaged, unverified or cannot be checked. Keep
+   quarantine and Gatekeeper enabled.
+4. Reconnect and verify the DMG and installed app.
 
-Note the Mac, macOS version, account type and result of each step.
+   ```sh
+   spctl --assess --type open --context context:primary-signature -vv "$dmg"
+   codesign --verify --strict --deep --verbose=2 /Applications/Lunar.app
+   spctl --assess --type execute -vv /Applications/Lunar.app
+   ```
+
+   Both Gatekeeper assessments should report `accepted` and
+   `source=Notarized Developer ID`. If the Xcode tools are available, run
+   `xcrun stapler validate "$dmg"` to check the ticket on the image.
+5. Check the version and commit in the sidebar against `build.txt`. Create a
+   project in Default and a second profile, select it, quit and reopen. Verify
+   the selected profile and both boards persist. Exercise the folder chooser,
+   a link, and an agent if one is installed.
+6. For upgrade evidence, install the previous signed release in a separate clean
+   test account or snapshot. Create projects in Default and a second profile,
+   select the second profile, and follow the [upgrade steps](#replace-the-app-and-keep-the-board).
+   Verify both profiles, their projects, and the selected profile survive.
 
 ## Replace the app and keep the board
 
@@ -184,7 +194,7 @@ Default and every other profile on later upgrades.
    go on in tmux, and the new version finds them again at the same paths.
 2. [Back up the data](#back-up-the-data). A new version may change the databases
    and the catalog when it first opens them, and nothing changes them back.
-3. Keep the old app or its ZIP, for example as `Lunar 1.0.0.zip`.
+3. Keep the old release DMG and its matching checksum.
 4. Move the new `Lunar.app` to Applications in Finder and choose **Replace**.
    Do not merge the two by copying over the old one with `cp -R`: files left from
    the old version break the signature.
@@ -243,10 +253,8 @@ this data directory. Go back to the backup made before the update:
    newer="Lunar newer data $(date +%Y-%m-%d-%H%M%S)"
    pgrep -x Lunar || { mv Lunar "$newer" && ditto "<backup>" Lunar; }
    ```
-3. Take the older ZIP from where the release was kept, not from an unknown source.
-   Compare it with its `.sha256`, unpack it, and check it with `spctl` and
-   `codesign` as [above](#check-it-on-another-mac). Its signature and ticket stay
-   valid after the certificate expires, but not if it is revoked.
+3. Use the older DMG from your release archive. Check its `.sha256`, mount it,
+   and follow the [signature and Gatekeeper checks](#check-it-on-another-mac).
 4. Replace the app in Applications, open it, and check the version, the profiles
    and the boards.
 
@@ -260,8 +268,8 @@ format this build knows. Neither is a way to migrate between versions or to move
 data across versions. Back up before changing versions, and keep the matching app
 and data together.
 
-To withdraw a release, take its ZIP down. Never change what is in a published ZIP:
-a fix gets a new version.
+To withdraw a release, remove both public assets. Publish fixes under a new
+version so each published checksum continues to identify the same DMG.
 
 ## Checking the hardened runtime
 
@@ -284,8 +292,8 @@ signed release still needs the manual checks on another Mac.
 | Deployment target | macOS 13.0, set in the executable and `Info.plist` |
 | Built and run on | macOS 27.2.1 with its 27.2 SDK, Go 1.27.5. Older versions are untested. |
 | Dry run and tests | passed there |
-| Hardened runtime | a fixture app, signed ad hoc, ran there from an unpacked ZIP |
-| Developer ID signature, notarization, stapling, Gatekeeper, a quarantined download | **not yet done with the real services**; only with stand-ins in `make release-test` |
+| Developer ID signature, notarization, stapling and Gatekeeper | Simulated by `make release-test` |
+| Quarantined download, Finder install and offline launch on a clean Mac | Pending a real release and an operator session |
 
-Apple's own documentation:
-[Notarizing macOS software before distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
+See Apple's [packaging guide](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
+and [notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
