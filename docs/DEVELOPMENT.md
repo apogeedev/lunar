@@ -1,5 +1,12 @@
 # Developing Lunar
 
+## Build requirements
+
+Use a Git checkout and Go 1.26.5 or newer. Mac app builds also need the
+[Mac build requirements](MACOS_APP.md#requirements).
+
+## Development builds
+
 ```sh
 make dev-web      # http://127.0.0.1:7430/ in your browser
 make dev-mac      # the Lunar Dev app; needs what docs/MACOS_APP.md lists
@@ -51,6 +58,9 @@ Develop > Show Web Inspector (Option-Command-I), or Inspect Element in the page'
 context menu. The terminal shows what the app logs.
 
 ## Other builds
+
+For a regular browser build or CLI install, see the [CLI guide](CLI_GUIDE.md).
+See [Mac releases](MACOS_RELEASE.md) for signed distribution builds.
 
 The Go build tag `liveweb` selects the page in the checkout, and only these two
 commands set it. Every other build has the page inside the executable and needs no

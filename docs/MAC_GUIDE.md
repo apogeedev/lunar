@@ -17,27 +17,15 @@ profiles. A board it used stays where it is; the app can copy a stopped one into
 new profile; see [Import a stopped Lunar board](#import-a-stopped-lunar-board) and
 [Boards from the lunar command](#boards-from-the-lunar-command).
 
-This guide is about an app you build yourself. [MACOS_RELEASE.md](MACOS_RELEASE.md)
-describes how an operator makes a signed copy for other Macs; nothing here assumes
-that one has been published.
+## Install and open it
 
-## Build and open it
+Follow [Download for Mac](../README.md#download-for-mac) to install Lunar from
+GitHub Releases. To compile it yourself, see [Building the Mac app](MACOS_APP.md).
 
-You need a Mac with Apple silicon, Go and the Xcode command line tools, as
-[MACOS_APP.md](MACOS_APP.md#requirements) lists. In a clone of the repository:
-
-```sh
-make app          # builds bin/Lunar.app
-open bin/Lunar.app
-```
-
-The app needs nothing from the checkout afterwards, so you can move it to
-Applications first. It is signed only for the Mac that built it.
-
-The first time, Default is an empty board. Add a project with the + in the Project
-column header, and a card with "New card". To work on another board, use the round
-profile badge at the right end of the Overview header, or
-Settings > Profiles.
+On a fresh install, start with the empty Default board and
+[start your first conversation](../README.md#start-your-first-conversation).
+To work on another board, use the round profile badge at the right end of the
+Overview header, or Settings > Profiles.
 
 To run agents in existing Linux directories from the Mac app, see
 [Run agents on SSH machines](SSH_GUIDE.md).
@@ -396,8 +384,7 @@ the same destination; otherwise choose the destination again.
 
 ## Boards from the lunar command
 
-The `lunar` command serves one board to a browser and keeps working as before; the
-[README](../README.md#option-b-the-lunar-command-macos-and-linux) describes it. It
+The [`lunar` command](CLI_GUIDE.md) serves one board to a browser. It
 has no profiles, profile button or Profiles settings, and keeps ignoring the app's
 catalog. A board it used stays where it is. The app does not read, move or change
 it or show it automatically; you can copy a stopped one with
@@ -406,17 +393,9 @@ it or show it automatically; you can copy a stopped one with
 
 ### Find your board
 
-A board is a directory that holds `.bdd/bdd.sqlite` and `board/db.sqlite`. Which one
-the command used depends on how you started it:
-
-| Started as | Board |
-| --- | --- |
-| `lunar -data /some/path`, or with `LUNAR_DATA=/some/path` | that path |
-| `tools/build.sh --launch` without either | the directory you ran it from |
-| `bin/lunar` or an installed `lunar` without either | `~/.lunar` |
-
-`LUNAR_DATA` set in a shell startup file counts too. The app ignores `-data`,
-`LUNAR_DATA` and its current directory.
+A board is a directory that holds `.bdd/bdd.sqlite` and `board/db.sqlite`.
+See [CLI flags and data](CLI_GUIDE.md#flags-and-data) to find the directory
+your command used.
 
 ### Keep using it
 

@@ -2,6 +2,7 @@
 
 ```sh
 make app          # bin/Lunar.app
+open bin/Lunar.app
 ```
 
 This runs `tools/app.sh`, which works from any directory and takes the options
@@ -16,8 +17,8 @@ copying it. For checks and development, build one of the other variants.
 
 ## Requirements
 
-- A Mac with Apple silicon
-- Go, as in the [README](../README.md#requirements)
+- A Mac with Apple silicon and macOS 13 or later
+- Go, as listed under [build requirements](DEVELOPMENT.md#build-requirements)
 - The Xcode command line tools (`xcode-select --install`). Neither Xcode nor the
   Wails CLI nor an Apple account is needed.
 - A Git checkout, so that Go can record the commit that the sidebar shows
