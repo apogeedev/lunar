@@ -164,6 +164,8 @@ name=Lunar-1.2.3-macos-arm64
 sed -i '' 's/^var Version = .*/var Version = "1.2.3"/' "$src/cmd/lunar/version.go"
 git_src commit -qam "a version for the tests"
 release=$src/bin/release/$name
+unsigned_name=$name-unsigned
+unsigned_release=$src/bin/release/$unsigned_name
 failures=0 code=0
 
 run() { # case, command to run from the temporary checkout
@@ -176,6 +178,7 @@ run() { # case, command to run from the temporary checkout
   (cd "$src" && CASE=$case PATH=$doubles:$PATH "$@") >"$work/out" 2>&1 || code=$?
 }
 release() { run "$1" env RELEASE_IDENTITY="$title" RELEASE_NOTARY_PROFILE=test-profile make release; }
+unsigned() { run "$1" env RELEASE_IDENTITY="$title" RELEASE_NOTARY_PROFILE=test-profile make release-unsigned; }
 dry_run() { run none make release-check; }
 direct() { run none tools/release.sh "$@"; }
 unset RELEASE_IDENTITY RELEASE_NOTARY_PROFILE MAKEFLAGS MFLAGS
@@ -217,6 +220,14 @@ check "a second dry run gives the same code" same_hash
 check "a second dry run does not build the relays again" relay_builds 0
 direct --dry-run --identity "$title"
 check "dry run refuses an identity" refused_early "takes no identity"
+for conflict in --dry-run --identity --keychain-profile; do
+  args=("$conflict")
+  [ "$conflict" = --dry-run ] || args+=(unused)
+  direct --unsigned "${args[@]}"
+  check "unsigned refuses $conflict" refused_early "--unsigned cannot be combined with $conflict"
+  direct "${args[@]}" --unsigned
+  check "unsigned refuses preceding $conflict" refused_early "--unsigned cannot be combined with $conflict"
+done
 run none env RELEASE_NOTARY_PROFILE=test-profile make release
 check "a release without an identity" refused_early "set RELEASE_IDENTITY"
 run none env RELEASE_IDENTITY="$title" make release
@@ -238,10 +249,14 @@ check "identity of another kind" refused_early "not a Developer ID Application i
 echo >>"$src/README.md"
 release none
 check "uncommitted change" refused_early "not committed"
+unsigned none
+check "unsigned refuses an uncommitted change" refused_early "not committed"
 git_src checkout -q README.md
 touch "$src/cmd/lunar/new.go"
 release none
 check "untracked file" refused_early "not committed"
+unsigned none
+check "unsigned refuses an untracked file" refused_early "not committed"
 rm "$src/cmd/lunar/new.go"
 
 committed() { # a change to a file by sed, for one dry run
@@ -293,6 +308,8 @@ check "not a Developer ID certificate" refused_before_upload "not signed with a 
 # Image creation and verification.
 release convert-fails
 check "read-only image conversion fails" refused_before_upload "cannot create the read-only disk image"
+unsigned convert-fails
+check "failed unsigned image conversion leaves no release or staging" refused "cannot create the read-only disk image"
 release image-sign-fails
 check "disk image signing fails" refused_before_upload "disk image signing failed"
 release bad-layout
@@ -339,6 +356,31 @@ check "a release that exists is kept" kept
 rm -r -- "$release"
 direct --identity "$hash" --keychain-profile test-profile
 check "an identity given by its SHA-1" test "$code" = 0
+
+signed_before=$(shasum -a 256 "$release"/*)
+unsigned none
+unsigned_released() {
+  [ "$code" = 0 ] &&
+    [ "$(ls -A "$unsigned_release" | tr '\n' ' ')" = "$unsigned_name.dmg $unsigned_name.dmg.sha256 build.txt " ] &&
+    (cd "$unsigned_release" && shasum -a 256 -c "$unsigned_name.dmg.sha256" >/dev/null) &&
+    grep -qx "version:    1.2.3" "$unsigned_release/build.txt" &&
+    grep -qx "commit:     $(git_src rev-parse HEAD)" "$unsigned_release/build.txt" &&
+    grep -qx "signing:    app signed ad hoc and not notarized" "$unsigned_release/build.txt" &&
+    called '^codesign --force --sign - --timestamp=none --options runtime .*\.app$' &&
+    called '^hdiutil attach -readonly -nobrowse -noautoopen' &&
+    ! called '^security|notarytool|stapler|^spctl|--timestamp |--sign [^-]|--sign .*\.dmg$' &&
+    [ -z "$(find "$src/bin" -maxdepth 1 -name '.lunar-*')" ]
+}
+check "an unsigned release ignores credentials and verifies the app and DMG" unsigned_released
+check "signed and unsigned releases coexist" test "$signed_before" = "$(shasum -a 256 "$release"/*)"
+before=$(shasum -a 256 "$unsigned_release"/*)
+unsigned none
+unsigned_kept() {
+  [ "$code" -ne 0 ] && said "already exists" && [ ! -s "$LOG" ] &&
+    [ "$before" = "$(shasum -a 256 "$unsigned_release"/*)" ] &&
+    [ -z "$(find "$src/bin" -maxdepth 1 -name '.lunar-*')" ]
+}
+check "an unsigned release that exists is kept byte for byte" unsigned_kept
 
 [ "$failures" = 0 ] || { echo "$failures failed" >&2; exit 1; }
 echo "all passed"

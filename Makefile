@@ -1,4 +1,4 @@
-.PHONY: build relay app dev-web dev-mac release release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac qa-mac-interactive ssh-lab ssh-journey ssh-providers
+.PHONY: build relay app dev-web dev-mac release release-unsigned release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac qa-mac-interactive ssh-lab ssh-journey ssh-providers
 
 build:
 	tools/build.sh
@@ -23,6 +23,9 @@ dev-mac:
 # macOS distribution. See docs/MACOS_RELEASE.md for keychain setup.
 release:
 	tools/release.sh
+
+release-unsigned:
+	tools/release.sh --unsigned
 
 # Local-only image inspection and release tests with stand-in Apple services.
 release-check:

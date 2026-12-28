@@ -2,7 +2,47 @@
 
 `make release` builds a signed, notarized disk image for Apple silicon Macs.
 It submits the DMG to Apple's notary service and stages the two GitHub Releases
-assets locally. Publishing is a separate operator action.
+assets locally and remains the recommended release path. Publishing is a
+separate operator action.
+
+## Make an unsigned release
+
+Maintainers without Apple Developer credentials can run `make release-unsigned`
+on an Apple silicon Mac with the [app build tools](MACOS_APP.md#requirements).
+Start from a clean checkout, including untracked files. The build uses the
+version in `cmd/lunar/version.go` and records the current commit. It ignores
+`RELEASE_IDENTITY` and `RELEASE_NOTARY_PROFILE`.
+
+After the bundle, hardened runtime signature and disk image checks pass, the
+script stages these files in `bin/release/Lunar-<version>-macos-arm64-unsigned/`.
+
+| File | Use |
+| --- | --- |
+| `Lunar-<version>-macos-arm64-unsigned.dmg` | Public disk image containing the ad hoc signed app |
+| `Lunar-<version>-macos-arm64-unsigned.dmg.sha256` | Public checksum sidecar |
+| `build.txt` | Operator record of the commit, build details and signing status |
+
+The DMG has no signature and the app is signed ad hoc with hardened runtime.
+The ad hoc signature changes with each new build, so macOS may ask again for
+approval or permissions. Managed Macs may block the app.
+
+### Check and publish the unsigned DMG
+
+1. Before publishing, have an operator download the exact DMG and sidecar with a
+   browser from an authorized staging URL on another supported Apple silicon
+   Mac. Use a clean test account with no Lunar data. Confirm the browser set
+   quarantine with `xattr -p com.apple.quarantine "$dmg"`, where `dmg` is the
+   downloaded filename. Keep Gatekeeper enabled and quarantine intact.
+2. Follow the [unsigned download instructions](../README.md#first-launch-for-unsigned-downloads)
+   to verify the checksum, copy the app to Applications and approve first
+   launch. Check the Finder layout and Applications shortcut and compare the
+   version and commit in the app with `build.txt`. Record the macOS version,
+   warning, approval and launch result. The automated checks do not exercise
+   this first-launch flow.
+3. Publish the tested DMG and its matching checksum sidecar together on GitHub
+   Releases. Label the download **not notarized** in the release notes and link
+   to the first-launch instructions. Keep the whole output directory as the
+   build record.
 
 ## Try it without credentials
 
@@ -22,7 +62,8 @@ production app uses real Lunar data and profiles.
 `make release-test` runs the Make entry points in a disposable checkout. It
 creates, mounts and ejects real disk images and checks the final checksum and
 failure cleanup. It uses stand-ins for Developer ID signing, notarization,
-stapling and Gatekeeper. Use the [clean Mac procedure](#check-it-on-another-mac)
+stapling and Gatekeeper, and exercises unsigned releases with real ad hoc
+signing. Use the [clean Mac procedure](#check-it-on-another-mac)
 to verify those steps with the actual download.
 
 ## Set up once

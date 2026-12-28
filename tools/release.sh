@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
-# Makes the downloadable disk image of the Mac app: built by tools/app.sh, signed with a
-# Developer ID, notarized and stapled. --dry-run does all that needs no Apple
-# account. Publishes nothing. See docs/MACOS_RELEASE.md.
+# Builds the Mac app disk image with Developer ID signing and notarization by
+# default. --unsigned stages a release with an ad hoc signed app. --dry-run
+# makes a local check image. Publishes nothing. See docs/MACOS_RELEASE.md.
 set -euo pipefail
 export LC_ALL=C
 
 usage() {
   cat >&2 <<'USAGE'
 usage: make release (with RELEASE_IDENTITY and RELEASE_NOTARY_PROFILE set)
+       make release-unsigned (tools/release.sh --unsigned)
        tools/release.sh --dry-run
        tools/release.sh --identity <identity> --keychain-profile <profile>
 
   --dry-run           sign ad hoc, and make and check a DMG for this Mac only, in
                       bin/release-check. Uses no credentials and no Apple service.
+  --unsigned          stage a release with an ad hoc signed app and no
+                      notarization. Takes no identity or keychain profile.
   --identity          the signing identity in your keychain: the full name,
                       "Developer ID Application: <name> (<team>)", or its SHA-1
   --keychain-profile  the name under which "notarytool store-credentials" keeps
                       your notarization credentials
 
 A release goes to bin/release/Lunar-<version>-macos-arm64 once every step passed.
+An unsigned release has an -unsigned suffix on its directory and DMG basename.
 See docs/MACOS_RELEASE.md for Developer ID and notary keychain setup.
 USAGE
   exit 2
@@ -34,10 +38,21 @@ step() { echo "== $*" >&2; }
 readonly id=io.github.apogeedev.lunar
 readonly arch=arm64
 
-dry_run='' identity='' profile=''
+mode=signed identity='' profile=''
 while [ $# -gt 0 ]; do
   case $1 in
-    --dry-run) dry_run=1 && shift && continue ;;
+    --dry-run)
+      [ "$mode" != unsigned ] || fail "--unsigned cannot be combined with --dry-run"
+      mode=local-check
+      shift
+      continue
+      ;;
+    --unsigned)
+      [ "$mode" != local-check ] || fail "--unsigned cannot be combined with --dry-run"
+      mode=unsigned
+      shift
+      continue
+      ;;
   esac
   [ $# -ge 2 ] && [ -n "$2" ] || usage
   case $1 in
@@ -47,14 +62,21 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
-if [ -n "$dry_run" ]; then
-  [ -z "$identity$profile" ] || fail "--dry-run takes no identity and no credentials"
-else
-  identity=${identity:-${RELEASE_IDENTITY:-}}
-  profile=${profile:-${RELEASE_NOTARY_PROFILE:-}}
-  [ -n "$identity" ] || { echo "tools/release.sh: set RELEASE_IDENTITY or pass --identity" >&2; usage; }
-  [ -n "$profile" ] || { echo "tools/release.sh: set RELEASE_NOTARY_PROFILE or pass --keychain-profile" >&2; usage; }
-fi
+case $mode in
+  local-check)
+    [ -z "$identity$profile" ] || fail "--dry-run takes no identity and no credentials"
+    ;;
+  unsigned)
+    [ -z "$identity" ] || fail "--unsigned cannot be combined with --identity"
+    [ -z "$profile" ] || fail "--unsigned cannot be combined with --keychain-profile"
+    ;;
+  signed)
+    identity=${identity:-${RELEASE_IDENTITY:-}}
+    profile=${profile:-${RELEASE_NOTARY_PROFILE:-}}
+    [ -n "$identity" ] || { echo "tools/release.sh: set RELEASE_IDENTITY or pass --identity" >&2; usage; }
+    [ -n "$profile" ] || { echo "tools/release.sh: set RELEASE_NOTARY_PROFILE or pass --keychain-profile" >&2; usage; }
+    ;;
+esac
 
 [ "$(uname -s)" = Darwin ] || fail "a release can only be made on macOS"
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -67,18 +89,21 @@ name=Lunar-$version-macos-$arch
 export GOENV=off GOWORK=off GOFLAGS=
 unset GOEXPERIMENT GODEBUG GOARM64 CGO_CPPFLAGS CGO_CXXFLAGS
 
-if [ -n "$dry_run" ]; then
+if [ "$mode" = local-check ]; then
   name=$name-local-check
   mkdir -p bin/release-check
   # Clear this version’s stale local check before starting the build.
   rm -f -- bin/release-check/"$name.dmg"
 else
+  [ "$mode" != unsigned ] || name=$name-unsigned
   changes=$(git status --porcelain --untracked-files=all) || fail "cannot check for uncommitted changes"
   [ -z "$changes" ] || fail "the checkout has changes that are not committed; a release is built from a commit"
   release=bin/release/$name
   [ ! -e "$release" ] && [ ! -L "$release" ] || fail "$release already exists; move it away, or raise the version"
   mkdir -p bin/release
+fi
 
+if [ "$mode" = signed ]; then
   # codesign takes any part of a name, so the one certificate is settled here.
   found=$(security find-identity -v -p codesigning) || fail "cannot list the signing identities; see docs/MACOS_RELEASE.md"
   found=$(printf '%s\n' "$found" | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "\(.*\)"$/\1 \2/p' |
@@ -143,7 +168,7 @@ check_contents() {
   # Other tags are for the app's development and test variants.
   expect "the list of build tags" "$(setting -tags)" desktop,production
   expect "the commit of the executable" "$(setting vcs.revision)" "$commit"
-  [ -n "$dry_run" ] || expect "vcs.modified" "$(setting vcs.modified)" false
+  [ "$mode" = local-check ] || expect "vcs.modified" "$(setting vcs.modified)" false
 
   # Nested code has to be signed on its own, from the inside out, before the app.
   # Lunar has none, so any that appears needs a decision and a change here.
@@ -163,9 +188,10 @@ check_signature() {
   # Lunar needs none; get-task-allow would fail notarization.
   entitlements=$(codesign --display --entitlements - --xml "$app" 2>/dev/null) || fail "cannot read the entitlements"
   [ -z "$entitlements" ] || fail "the app is signed with entitlements, and should have none"
-  [ -z "$dry_run" ] || return 0
-
-  check_developer_signature "$app" "$shown"
+  case $mode in
+    unsigned) grep -qx 'Signature=adhoc' <<<"$shown" || fail "the app is not signed ad hoc" ;;
+    signed) check_developer_signature "$app" "$shown" ;;
+  esac
 }
 
 check_developer_signature() {
@@ -181,7 +207,7 @@ check_image_signature() {
   codesign --verify --strict "$image" || fail "the disk image signature is not valid"
   shown=$(codesign --display --verbose=4 "$image" 2>&1) || fail "cannot read the disk image signature"
   expect "the signed disk image identifier" "$(printf '%s\n' "$shown" | sed -n 's/^Identifier=//p')" "$id.installer"
-  [ -n "$dry_run" ] || check_developer_signature "$image" "$shown"
+  check_developer_signature "$image" "$shown"
 }
 
 check_notarized() {
@@ -272,7 +298,7 @@ tools/app.sh -o "$app" >&2
 check_contents "$app"
 
 step "Signing"
-if [ -n "$dry_run" ]; then
+if [ "$mode" != signed ]; then
   codesign --force --sign - --timestamp=none --options runtime --identifier "$id" "$app" || fail "signing failed"
 else
   codesign --force --sign "$hash" --timestamp --options runtime --identifier "$id" "$app" || fail "app signing failed; see Developer ID setup in docs/MACOS_RELEASE.md"
@@ -285,7 +311,7 @@ mkdir "$out"
 image=$out/$name.dmg
 build_image
 
-if [ -z "$dry_run" ]; then
+if [ "$mode" = signed ]; then
   codesign --sign "$hash" --timestamp --identifier "$id.installer" "$image" ||
     fail "disk image signing failed; see Developer ID setup in docs/MACOS_RELEASE.md"
   check_image_signature
@@ -315,7 +341,7 @@ built with: $go_version, macOS SDK $sdk
 code hash:  $code_hash
 relays:     ${relays/$'\n'/$'\n'            }"
 
-if [ -n "$dry_run" ]; then
+if [ "$mode" = local-check ]; then
   mv -f -- "$image" bin/release-check/
   echo "$summary"
   [ -z "$(git status --porcelain)" ] || echo "note:       includes changes that are not committed"
@@ -326,10 +352,16 @@ fi
 
 {
   echo "$summary"
-  echo "team:       $team"
-  echo "notarized:  submission $submission"
+  if [ "$mode" = signed ]; then
+    echo "team:       $team"
+    echo "notarized:  submission $submission"
+  else
+    echo "signing:    app signed ad hoc and not notarized"
+  fi
 } >"$out/build.txt"
-mv -- "$staging/notarization.json" "$out/"
+if [ "$mode" = signed ]; then
+  mv -- "$staging/notarization.json" "$out/"
+fi
 [ ! -e "$release" ] && [ ! -L "$release" ] || fail "$release appeared meanwhile"
 # Give mv the parent and the final basename so a competing release cannot
 # move this directory inside one that was already published.

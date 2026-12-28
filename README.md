@@ -10,6 +10,28 @@ Requires a Mac with **Apple silicon** and **macOS 13 or later**.
 Download the `.dmg`, open it, drag Lunar into Applications, then launch Lunar
 from Applications. This install requires no compilation tools.
 
+### First launch for unsigned downloads
+
+If your download ends in `-unsigned.dmg`, macOS may warn that it cannot verify
+the developer or check Lunar for malicious software. The app is signed ad hoc
+and has no Apple notarization.
+
+1. Download the matching `.dmg.sha256` from the official release page. In
+   Terminal, run the following with the actual filename. Continue only if the
+   check reports `OK` and you trust the source.
+
+   ```sh
+   cd ~/Downloads
+   shasum -a 256 -c "Lunar-<version>-macos-arm64-unsigned.dmg.sha256"
+   ```
+
+2. Open the DMG, drag Lunar into Applications, then try to open Lunar once from
+   Applications.
+3. If macOS blocks it, go to **System Settings > Privacy & Security**, scroll
+   to **Security**, click **Open Anyway**, and confirm with **Open**.
+
+Updates may need approval again. See [Apple's guide to opening apps safely](https://support.apple.com/en-us/102445).
+
 ![Lunar board](docs/images/board.png)
 
 ## Start your first conversation
