@@ -482,11 +482,23 @@ journey: try {
     step("Terminal Skip withdraws a question without ending the turn");
     const skipped = await asyncRun("asyncskip", "Accent?");
     const pane = skipped.log().find(({ rollout }) => rollout).pane;
-    execFileSync("tmux", ["-S", tmuxSocket(data), "send-keys", "-t", pane, "S-Left", "C-]"]);
+    const tmux = (args, input) => execFileSync("tmux", ["-S", tmuxSocket(data), ...args], { encoding: "utf8", input });
+    const capture = () => tmux(["capture-pane", "-p", "-t", pane]);
+    tmux(["send-keys", "-t", pane, "S-Left"]);
+    assert.ok(await until(() => {
+      const frame = capture();
+      if (!frame.includes("› 1. Amber")) return false;
+      assert.doesNotMatch(frame, /^\s*1 of 1\s*$/m);
+      return true;
+    }), "the single-question options frame opens");
+    tmux(["load-buffer", "-b", "async-skip", "-"], "Slate");
+    tmux(["paste-buffer", "-p", "-d", "-b", "async-skip", "-t", pane]);
+    assert.ok(await until(() => capture().includes("› 3. Slate")), "paste selects and fills Other");
+    tmux(["send-keys", "-t", pane, "C-]"]);
     await boxFor("Accent?").locator(".withdrawn").waitFor({ timeout: 20000 });
     await boxFor("Accent?").getByText(movedOn).waitFor();
     assert.equal((await skipped.view()).activity, "working");
-    assert.deepEqual(inputs(skipped), ["S-Left", "C-]"]);
+    assert.deepEqual(inputs(skipped), ["S-Left", { paste: "Slate" }, "C-]"]);
     assert.deepEqual(replies(skipped), []);
     signal("asyncskip", "finish");
 

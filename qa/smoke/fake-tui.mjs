@@ -405,8 +405,8 @@ function showAsync(page) {
   const other = q.draft ? q.draft.replaceAll("\n", "\n       ") : faint("Other");
   const rows = options.length
     ? numbered([...options, other], q.cursor, "›", "  ")
-    : [q.draft || faint("Type your answer")];
-  const position = options.length || asyncQueue.length > 1 ? [`  ${page + 1} of ${asyncQueue.length}`, ""] : [];
+    : [`  ${q.draft ? q.draft.replaceAll("\n", "\n  ") : faint("Type your answer")}`];
+  const position = asyncQueue.length > 1 ? [`  ${page + 1} of ${asyncQueue.length}`, ""] : [];
   draw([...position, `  ${title}`, "", ...rows, "",
     `  enter submit   ⌃] skip   ⇧→ ${page ? "prev question" : "main prompt"}${page + 1 < asyncQueue.length ? "   ⇧← next question" : ""}`]);
   onKey = (key, text) => {
@@ -421,8 +421,12 @@ function showAsync(page) {
       asyncQueue.splice(page, 1);
       return asyncQueue.length ? showAsync(page % asyncQueue.length) : composer();
     }
-    if (text !== undefined && q.cursor === options.length) q.draft = text;
-    if (options.length) q.cursor = move(q.cursor, key, options.length + 1);
+    if (key === null && text !== undefined) {
+      q.cursor = options.length;
+      q.draft = text;
+    } else if (options.length) {
+      q.cursor = move(q.cursor, key, options.length + 1);
+    }
     if (name === "asyncapproval" && key === "Down") return codexApproval(false, true);
     showAsync(page);
   };
