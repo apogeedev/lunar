@@ -4,9 +4,10 @@
 // How one question of a runtime is answered. custom is "other" for free text
 // that is a choice of its own, "notes" for text sent along with a choice, and
 // "none" where no text can be given, `limit` then saying why if that is unusual.
-export function questionSpec(runtime, question) {
+export function questionSpec(runtime, question, asyncQuestion = false) {
   const options = question.options ?? [];
   const spec = { options, multiple: Boolean(question.multiple ?? question.multiSelect), multiline: true, custom: "none", limit: "" };
+  if (runtime === "codex" && asyncQuestion) return { ...spec, multiple: false, custom: "other" };
   if (runtime === "codex") {
     spec.custom = options.length ? "notes" : "none";
     // Notes stand alone only where the form was seen to take them so.
@@ -114,9 +115,9 @@ export const failureText = (code) => FAILURES[code]
 
 // What the server knows of an answer to the pending request, and whether
 // another may be given.
-export function deliveryState(answer) {
+export function deliveryState(answer, asyncQuestion = false) {
   switch (answer) {
-    case "sending": return { locked: true, text: "Answer sent. Waiting for the runtime to confirm it." };
+    case "sending": return { locked: true, text: asyncQuestion ? "Sent. Codex will read it at its next step." : "Answer sent. Waiting for the runtime to confirm it." };
     case "unknown": return { locked: true, text: "Delivery is unconfirmed. Lunar will not send it again; check the runtime." };
     case "failed": return { locked: false, text: "Nothing was sent. You can try again." };
     default: return { locked: false, text: "" };
@@ -133,13 +134,13 @@ export function closedState(answer) {
 const OUTCOMES = { once: "allowed once", always: "always allowed", reject: "rejected" };
 
 // Whether a reply is one the question could have been given.
-function validReply(runtime, question, answer) {
-  const spec = questionSpec(runtime, question);
+function validReply(runtime, question, answer, asyncQuestion) {
+  const spec = questionSpec(runtime, question, asyncQuestion);
   const { selected, text = "" } = answer ?? {};
   if (!Array.isArray(selected) || typeof text !== "string") return false;
   // A question with no listed options takes whatever the runtime recorded.
   const labels = spec.options.map((option) => option.label);
-  if (labels.length && !selected.every((label) => labels.includes(label))) return false;
+  if ((labels.length || asyncQuestion) && !selected.every((label) => labels.includes(label))) return false;
   if (!selected.every((label) => typeof label === "string" && filled(label))) return false;
   if (new Set(selected).size !== selected.length) return false;
   if (runtime === "opencode" && !question.custom && text !== "") return false;
@@ -154,12 +155,25 @@ export function confirmedAnswers(runtime, request, resolved) {
   const answers = resolved?.answers;
   if (!questions?.length || resolved.error || (resolved.outcome ?? "answered") !== "answered") return null;
   if (!Array.isArray(answers) || answers.length !== questions.length) return null;
-  return questions.every((question, i) => validReply(runtime, question, answers[i])) ? answers : null;
+  return questions.every((question, i) => validReply(runtime, question, answers[i], request.async)) ? answers : null;
+}
+
+export const withdrawnQuestion = (request, resolved) => request.type === "question" && request.async && resolved?.outcome === "withdrawn";
+
+export function recapAnswers(runtime, request, resolved) {
+  if (withdrawnQuestion(request, resolved)) {
+    return request.questions.map((question, i) => {
+      const answer = resolved.answers?.[i];
+      return validReply(runtime, question, answer, true) ? answer : null;
+    });
+  }
+  return confirmedAnswers(runtime, request, resolved);
 }
 
 // Whether a resolution leaves it unknown what the runtime was told. A question
 // closed or rejected says so; any other must carry its answers.
 export function unconfirmed(runtime, request, resolved) {
+  if (withdrawnQuestion(request, resolved)) return false;
   if (resolved.error) return true;
   if (request.type !== "question" || confirmedAnswers(runtime, request, resolved)) return false;
   return Boolean(resolved.answers) || (resolved.outcome ?? "answered") === "answered";
@@ -180,6 +194,7 @@ export function recapChoices(runtime, request, resolved) {
 
 // The heading of a request that has been resolved.
 export function resolvedHeading(runtime, request, resolved) {
+  if (withdrawnQuestion(request, resolved)) return "Codex moved on without this answer";
   const heading = HEADINGS[request.type] ?? HEADINGS.selection;
   // A plan decided otherwise than was sent still shows what the runtime did.
   if (unconfirmed(runtime, request, resolved) && !resolved.differs) return `${heading} · not confirmed`;

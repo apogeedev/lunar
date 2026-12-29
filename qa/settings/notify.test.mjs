@@ -176,3 +176,26 @@ test("browser notices name the target and open the original card and run", async
   notices[2].onclick();
   assert.deepEqual(clicks[2], ["card-lab", "r1"]);
 });
+
+test("async requests notify once each while working, including after remote catch-up", () => {
+  for (const remote of [false, true]) {
+    const open = (questionIds, paused = false) => ({
+      ...run("working"), questionIds,
+      ...(remote && { notification: { machine: "m1", paused } }),
+    });
+    const was = [open(["old"])];
+    const now = [open(["old", "q1", "q2"])];
+    const ids = (found) => found.map(({ kind, questionId }) => [kind, questionId]);
+    assert.deepEqual(ids(between(was, now, both, false)), [["input", "q1"], ["input", "q2"]]);
+    assert.deepEqual(between(now, now), []);
+    assert.deepEqual(between(was, now, { input: false, finish: true }), []);
+    assert.deepEqual(transitions(null, now, both, true), []);
+    if (remote) {
+      const paused = [open([], true)];
+      assert.deepEqual(between(was, paused), []);
+      const held = baseline(baseline(null, was), paused);
+      assert.deepEqual(transitions(held, was, both, true), []);
+      assert.deepEqual(ids(transitions(held, now, both, true)), [["input", "q1"], ["input", "q2"]]);
+    }
+  }
+});

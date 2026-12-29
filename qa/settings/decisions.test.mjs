@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { answered, closedState, confirmedAnswers, decisions, deliveryState, emptyEntry, failureText, pendingHeading, questionSpec, recapChoices, reply, resolvedHeading } from "../../cmd/lunar/web/decision-model.js";
+import { answered, closedState, confirmedAnswers, decisions, deliveryState, emptyEntry, failureText, pendingHeading, questionSpec, recapAnswers, recapChoices, reply, resolvedHeading, unconfirmed } from "../../cmd/lunar/web/decision-model.js";
 
 const options = [{ label: "A" }, { label: "B" }, { label: "C" }];
 const entry = (more) => ({ ...emptyEntry(), ...more });
@@ -128,4 +128,31 @@ test("codex notes stand alone only where the form was seen to take them", () => 
   const without = questionSpec("codex", { options });
   assert.deepEqual([answered(without, note), Boolean(without.limit)], [false, true]);
   assert.equal(answered(without, entry({ selected: ["A"], text: "keep" })), true);
+});
+
+test("a Codex async form starts blank and takes a single choice or free text for each question", () => {
+  const spec = questionSpec("codex", { options }, true);
+  const textOnly = questionSpec("codex", {}, true);
+  assert.equal(spec.custom, "other");
+  assert.equal(answered(spec, emptyEntry()), false);
+  assert.equal(answered(textOnly, emptyEntry()), false);
+  assert.deepEqual(reply(spec, entry({ selected: ["A"], text: "unused" })), { selected: ["A"], text: "" });
+  assert.deepEqual(reply(spec, entry({ selected: ["A"], other: true, text: "custom" })), { selected: [], text: "custom" });
+  assert.deepEqual(reply(textOnly, entry({ other: true, text: "line 1\nline 2" })), { selected: [], text: "line 1\nline 2" });
+  assert.equal(deliveryState("sending", true).text, "Sent. Codex will read it at its next step.");
+  assert.deepEqual(deliveryState("unknown", true), deliveryState("unknown"));
+  assert.equal(deliveryState("failed", true).locked, false);
+});
+
+test("a withdrawn Codex async form recaps only the replies received", () => {
+  const request = { type: "question", async: true, questions: [{ options }, {}] };
+  const first = { selected: ["A"] };
+  const resolved = { outcome: "withdrawn", answers: [first, null] };
+  assert.equal(resolvedHeading("codex", request, resolved), "Codex moved on without this answer");
+  assert.equal(unconfirmed("codex", request, resolved), false);
+  assert.deepEqual(recapAnswers("codex", request, resolved), [first, null]);
+  assert.equal(confirmedAnswers("codex", request, resolved), null);
+  const answers = [first, { selected: [], text: "yes" }];
+  assert.deepEqual(confirmedAnswers("codex", request, { outcome: "answered", answers }), answers);
+  assert.equal(confirmedAnswers("codex", request, { outcome: "answered", answers: [{ ...first, text: "also" }, answers[1]] }), null);
 });

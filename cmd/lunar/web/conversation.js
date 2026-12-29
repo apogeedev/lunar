@@ -3,7 +3,7 @@
 // All recorded text goes through textContent.
 import { decideTrust, loadCard, loadCardRun, loadEvents, loadInteraction, loadLatestRun, loadRuns, liveRemote, openFile } from "./adapter.js";
 import { composer } from "./composer.js";
-import { HEADINGS, confirmedAnswers, recapChoices, resolvedHeading, unconfirmed } from "./decision-model.js";
+import { HEADINGS, recapAnswers, recapChoices, resolvedHeading, unconfirmed, withdrawnQuestion } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
 import { ARROW, clickSequence, icon, linkFocus } from "./dom.js";
 import { UNSUPPORTED } from "./followup.js";
@@ -120,7 +120,14 @@ export function decorate(shown = board) {
   for (const open of document.querySelectorAll(".card-open")) {
     const card = open.closest(".card");
     const run = liveRun(open.dataset.id);
-    let mark = card.querySelector(".state");
+    const mark = card.querySelector(".state");
+    const badge = card.querySelector(".question-badge");
+    if (!run?.questionIds?.length) badge?.remove();
+    else if (!badge) {
+      card.querySelector(".card-id").after(el("span", {
+        class: "question-badge", role: "img", "aria-label": "Open Codex question", title: "Open Codex question",
+      }, "?"));
+    }
     if (!run) {
       mark?.remove();
       delete card.dataset.state;
@@ -535,7 +542,7 @@ function requestBody({ request, resolved }, run, ended) {
   if (request.command) out.push(code(String(request.command)));
   if (request.plan) out.push(rich(request.plan, run));
   else if (request.type === "plan") out.push(el("p", {}, "The plan text is unavailable."));
-  if (request.questions) out.push(...answerRecap(request.questions, resolved && confirmedAnswers(runtime, request, resolved)));
+  if (request.questions) out.push(...answerRecap(request.questions, resolved && recapAnswers(runtime, request, resolved)));
   else if (given) out.push(el("button", { type: "button", class: "given", disabled: "" }, given));
   else if (offered) {
     out.push(el("ul", {}, ...offered.map((o) => {
@@ -571,7 +578,8 @@ function itemBody(item, run, ended) {
 const itemClass = (item) => item.type === "message" ? `message ${item.role}`
   : item.type === "notice" && item.failed ? "task-notice failed"
     : item.type === "notice" ? "task-notice"
-      : item.type === "request" && !item.resolved ? "request pending" : item.type;
+      : item.type === "request" && !item.resolved ? "request pending"
+        : item.type === "request" && withdrawnQuestion(item.request, item.resolved) ? "request withdrawn" : item.type;
 
 // --- Keeping focus and opened calls through a redraw ---
 
@@ -993,7 +1001,7 @@ function conversation(card, pinned, run) {
   });
   scroller.append(inherited, boundary, opening, empty, earlier.line, list, working);
   let deciding = null; // the controls of a pending request, while the run is live
-  let decidingId = null; // the request they show
+  let decidingIDs = []; // the requests they show
   const jump = el("button", { type: "button", class: "jump", hidden: "" }, icon(DOWN, 11, 2, ROUND), "Jump to latest");
   const banner = launchBanner(card, () => current.run, () => { current.update(); refreshRuns(); }, pinned !== null, relayPaused);
   const root = el("section", { class: "conversation", "aria-label": "Conversation" },
@@ -1106,13 +1114,15 @@ function conversation(card, pinned, run) {
     }
   }
 
+  const editingQuestion = () => scroller.querySelector(".async-questions :focus") !== null;
+
   // Runs a change, then follows the end or keeps put the first visible row that
   // is still shown afterwards: a merge or a closed group can take the first away.
   function keepingPlace(change) {
     // The event of a scroll up may still be on its way.
     if (scroller.scrollTop < lastTop && !atBottom()) follow = false;
     const top = scroller.getBoundingClientRect().top;
-    const following = follow && !viewer?.open;
+    const following = follow && !viewer?.open && !editingQuestion();
     const held = following ? [] : [...scroller.querySelectorAll("[data-anchor]")]
       .filter((node) => node.checkVisibility())
       .map((node) => ({ node, box: node.getBoundingClientRect() }))
@@ -1176,31 +1186,24 @@ function conversation(card, pinned, run) {
 
   // The request with controls is not shown a second time in the transcript.
   function hideDecided() {
-    for (const node of list.children) node.hidden = node.requestKeys?.includes(`request:${decidingId}`) ?? false;
+    for (const node of list.children) node.hidden = decidingIDs.some((id) => node.requestKeys?.includes(`request:${id}`));
   }
 
-  // Gives a live run its controls, and takes them from an ended one.
+  // Starts controls on a live run. An ended run can still show a withdrawn draft.
   function decide() {
-    if (current.ended) {
-      if (!deciding) return;
-      deciding.close();
-      deciding.root.remove();
-      deciding = null;
-      decidingId = null;
-      hideDecided();
-    } else if (!deciding && current.run) {
+    if (!current.ended && !deciding && current.run) {
       deciding = decisionPanel(current.run, {
         rich,
         code,
         place: keepingPlace,
         leave: () => scroller.focus({ preventScroll: true }),
-        showing: (id) => {
-          decidingId = id;
+        showing: (ids) => {
+          decidingIDs = ids;
           hideDecided();
-          if (id) empty.hidden = true;
+          if (ids.length) empty.hidden = true;
         },
       });
-      working.before(deciding.root);
+      working.before(deciding.questions, deciding.root);
     }
     deciding?.update(current.run, observing && !relayPaused());
   }
@@ -1210,7 +1213,7 @@ function conversation(card, pinned, run) {
     const cut = rounds.findIndex(({ user }) => user >= hidden);
     const visible = (cut < 0 ? rounds : rounds.slice(0, cut)).map(({ node }) => node);
     arrange(list, [...visible, ...sent.map(({ node }) => node)]);
-    empty.hidden = visible.length > 0 || decidingId !== null || (record.loaded && sent.length > 0) || lacksStart(events);
+    empty.hidden = visible.length > 0 || decidingIDs.length > 0 || (record.loaded && sent.length > 0) || lacksStart(events);
   }
 
   // Draws the messages `wanted`, [{ id, text }], just as their rounds will be, and
@@ -1259,8 +1262,13 @@ function conversation(card, pinned, run) {
       composing?.refresh();
       hideDecided();
       restoreFocus();
-      deciding?.confirmed(shown.filter((block) => block.resolved && !unconfirmed(current.run.runtime, block.request, block.resolved))
-        .flatMap((block) => block.keys.map((key) => key.slice("request:".length))));
+      const decided = shown.filter((block) => block.resolved);
+      deciding?.confirmed(
+        decided.filter((block) => !unconfirmed(current.run.runtime, block.request, block.resolved) &&
+          !withdrawnQuestion(block.request, block.resolved))
+          .flatMap((block) => block.keys.map((key) => key.slice("request:".length))),
+        decided.filter((block) => block.request.async).map((block) => [block.request.id, block.resolved.outcome ?? "answered"]),
+      );
       empty.textContent = "No messages recorded yet.";
       // A continued run has a divider of its own.
       opening.hidden = events[0]?.seq !== 1 || Boolean(current.run.lineage);
@@ -1442,7 +1450,7 @@ function conversation(card, pinned, run) {
       : busy ? `Working${time}${run.stalled ? " · the runtime reports no progress" : ""}` : "");
     // Only if it came, went or wrapped: every second would fight a reader who
     // opened a call.
-    if (follow && working.getBoundingClientRect().height !== height) toEnd();
+    if (follow && !editingQuestion() && working.getBoundingClientRect().height !== height) toEnd();
   }
   const clock = setInterval(tick, 1000);
 

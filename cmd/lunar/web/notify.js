@@ -88,7 +88,7 @@ export function createNotifications({ loadSettings, loadRuns, cardTitle, open })
     }
   }
 
-  async function notify({ kind, runId, cardId, key, remote, verifyEnd }) {
+  async function notify({ kind, runId, cardId, key, remote, verifyEnd, questionId }) {
     if (verifyEnd) {
       const { run } = await loadCardRun(cardId, runId);
       if (run.remote?.machine !== remote.machine || run.state !== "ended" ||
@@ -97,15 +97,19 @@ export function createNotifications({ loadSettings, loadRuns, cardTitle, open })
     const title = await cardTitle(cardId);
     let body = title;
     let tag = runId;
+    if (questionId && !enabled().input) return;
     if (remote) {
-      if (!inBackground() || !enabled()[kind]) return;
+      if ((!questionId && !inBackground()) || !enabled()[kind]) return;
       const current = live?.find((run) => run.id === runId && run.notification?.machine === remote.machine);
-      if (!verifyEnd && (current?.activity !== (kind === "input" ? "attention" : "idle") ||
+      if (questionId) {
+        if (current?.notification.paused || !current?.questionIds?.includes(questionId)) return;
+      } else if (!verifyEnd && (current?.activity !== (kind === "input" ? "attention" : "idle") ||
           current.notification.paused || current.notification.prompt !== remote.prompt)) return;
       if (remote.label) body += ` · ${remote.label}`;
       tag = `${instance}:${key}`;
     }
-    // A later one of the same run replaces it, and alerts again.
+    if (questionId) tag += `:question:${questionId}`;
+    // A later activity notice of the same run replaces it, and alerts again.
     show(TITLES[kind], { body, tag, renotify: true }, () => open(cardId, runId));
   }
 

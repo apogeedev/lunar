@@ -1,5 +1,5 @@
-// The controls for the one request a live run is waiting on. Success is never
-// claimed here: it is the runtime's resolved event, which the transcript recaps.
+// The controls for a live run’s blocking request and async questions.
+// The transcript recaps each resolution reported by the runtime.
 import { loadInteraction, respondRequest } from "./adapter.js";
 import {
   answered, closedState, decisions, deliveryState, emptyEntry, failureText, otherActive, pendingHeading, questionSpec, reply,
@@ -77,10 +77,159 @@ function dropDraft(key) {
   }
 }
 
-// `run` is the run shown. `rich` and `code` render recorded text, `place` runs a
-// change while keeping the reader's place, `leave` moves focus back to the
-// transcript, and `showing` is told the id of the request the controls show.
+// Share one poll across the blocking request and all async question boxes.
 export function decisionPanel(run, { rich, code, place, leave, showing }) {
+  const questions = el("div", { class: "async-questions" });
+  const boxes = new Map();
+  const resolved = new Map();
+  const blocking = decisionBox(run, { rich, code, leave, place, respond });
+  let remoteBlocked = Boolean(run.remote && (run.disconnected || run.remote.stop));
+  let revalidate = Boolean(run.remote);
+  let closed = false;
+  let ended = false;
+  let timer;
+  let reading = false;
+  let refresh = false;
+  let generation = 0;
+
+  const sized = new ResizeObserver(() => blocking.root.closest(".transcript")?.style.setProperty("--decision-height", `${blocking.root.offsetHeight}px`));
+  sized.observe(blocking.root);
+
+  function paint() {
+    const blocked = remoteBlocked || revalidate;
+    const ids = [blocking.paint(blocked)];
+    for (const box of boxes.values()) ids.push(box.paint(blocked));
+    showing(ids.filter(Boolean));
+  }
+
+  function apply(view) {
+    generation++;
+    revalidate = Boolean(view.run.remote && (view.run.disconnected || view.run.remote.stop));
+    ended ||= view.run.state === "ended";
+    const open = ended ? [] : view.questions ?? [];
+    place(() => {
+      if (ended) blocking.clearFailure();
+      blocking.state = ended ? null : view.request ?? (view.awaiting && { ...view.awaiting, closed: true });
+      const seen = new Set();
+      let next = null;
+      for (const state of open.toReversed()) {
+        if (resolved.has(state.id)) continue;
+        seen.add(state.id);
+        let box = boxes.get(state.id);
+        if (!box) {
+          box = decisionBox(run, { rich, code, leave, place, respond, asyncQuestion: true });
+          boxes.set(state.id, box);
+          questions.insertBefore(box.root, next);
+        }
+        box.state = state;
+        next = box.root;
+      }
+      for (const [id, box] of boxes) {
+        if (!seen.has(id) && !box.state.withdrawn) box.state = { ...box.state, inactive: true };
+      }
+      paint();
+      if (ended) {
+        blocking.root.remove();
+        sized.disconnect();
+      }
+    });
+  }
+
+  async function respond(box, payload, answer) {
+    const asked = generation;
+    const { id } = box.state;
+    try {
+      const view = await respondRequest(run.id, payload.id, answer);
+      if (closed) return;
+      // A POST response may precede a newer poll or another box's response.
+      if (asked === generation) apply(view);
+      else if (box.state?.id === id && !box.state.inactive && !box.state.withdrawn &&
+          !deliveryState(box.state.answer).locked) {
+        const answer = view.questions?.find((question) => question.id === id)?.answer;
+        box.state = deliveryState(answer).locked ? { ...box.state, answer } : { ...box.state, inactive: true };
+      }
+    } catch (error) {
+      if (closed) return;
+      console.warn(error);
+      box.fail(id, error.code);
+      if (run.remote) {
+        revalidate = true;
+        generation++;
+      }
+    } finally {
+      if (!closed) {
+        refresh = true;
+        read();
+      }
+    }
+  }
+
+  async function read() {
+    clearTimeout(timer);
+    if (closed || ended || reading) return;
+    reading = true;
+    refresh = false;
+    const asked = generation;
+    try {
+      const view = await loadInteraction(run.id);
+      if (!closed && asked === generation) apply(view);
+    } catch (error) {
+      console.warn(error);
+      if (!closed && run.remote && asked === generation) {
+        revalidate = true;
+        place(paint);
+      }
+    }
+    reading = false;
+    if (!closed && !ended) timer = setTimeout(read, refresh ? 0 : POLL_MS);
+  }
+
+  queueMicrotask(read);
+  return {
+    root: blocking.root,
+    questions,
+    update(next, observing) {
+      if (next.state === "ended" && !ended) {
+        apply({ run: next });
+        clearTimeout(timer);
+        return;
+      }
+      if (!next.remote) return;
+      const blocked = Boolean(!observing || next.disconnected || next.remote.stop);
+      if (blocked === remoteBlocked) return;
+      remoteBlocked = blocked;
+      revalidate = true;
+      generation++;
+      place(paint);
+    },
+    // Called while drawing the transcript, already inside keepingPlace.
+    confirmed(ids, outcomes) {
+      for (const id of ids) dropDraft(`${run.id}/${id}`);
+      blocking.confirmed(ids);
+      for (const [id, outcome] of outcomes) {
+        if (resolved.get(id) === outcome) continue;
+        resolved.set(id, outcome);
+        const box = boxes.get(id);
+        if (!box) continue;
+        if (outcome === "withdrawn") {
+          box.state = { ...box.state, withdrawn: true };
+        } else {
+          if (box.root.contains(document.activeElement)) leave();
+          box.root.remove();
+          boxes.delete(id);
+        }
+      }
+      paint();
+    },
+    close() {
+      closed = true;
+      sized.disconnect();
+      clearTimeout(timer);
+    },
+  };
+}
+
+function decisionBox(run, { rich, code, place, leave, respond, asyncQuestion = false }) {
   const heading = el("h3", { tabindex: "-1" });
   const body = el("div", { class: "decision-body" });
   const status = el("p", { class: "decision-status", role: "status" });
@@ -88,25 +237,18 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
   const dismiss = button("Dismiss message", { class: "dismiss" }, () => place(() => {
     failed = null;
     leave();
-    paint();
+    paint(blocked);
   }));
   const form = el("div", { class: "request pending", hidden: "" }, heading, body, status);
-  const message = el("div", { class: "decision-failure", hidden: "" }, notice, dismiss);
-  const root = el("section", { class: "decision", "aria-label": "Waiting for you" }, message, form);
+  const message = el("div", { class: "decision-failure", hidden: "" }, notice, ...(asyncQuestion ? [] : [dismiss]));
+  const root = el("section", {
+    class: "decision", "aria-label": asyncQuestion ? "Codex question" : "Waiting for you",
+    ...(asyncQuestion && { "data-anchor": "" }),
+  }, message, form);
 
   let shown = null; // { id, key, signature, controls, ready, since }
-  let remoteBlocked = Boolean(run.remote && (run.disconnected || run.remote.stop));
-  let revalidate = Boolean(run.remote);
-  let state = null; // the server's { id, answer, error, payload }
-  let failed = null; // { id, text } of the last answer that did not go through
-  let closed = false;
-  let timer;
-  let reading = false;
-  let generation = 0; // of what was last applied, so an older read cannot undo it
-
-  // What floats over the transcript has to stay clear of a pinned approval.
-  const sized = new ResizeObserver(() => root.closest(".transcript")?.style.setProperty("--decision-height", `${root.offsetHeight}px`));
-  sized.observe(root);
+  let failed = null;
+  let blocked = false;
 
   // Escape here only steps out, answering nothing.
   root.addEventListener("keydown", (event) => {
@@ -115,51 +257,24 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
     leave();
   });
 
-  const apply = (view) => {
-    generation++;
-    revalidate = Boolean(view.run.remote && (view.run.disconnected || view.run.remote.stop));
-    // One that can’t be answered now shows only why, or how its answer went.
-    state = view.run.state === "ended" ? null
-      : view.request ?? (view.awaiting && { ...view.awaiting, closed: true });
-    place(paint);
-  };
-
   async function send(answer) {
-    if (!shown || remoteBlocked || revalidate || state?.closed) return;
-    const { id, key, payload } = shown;
-    if (sending.has(key)) return;
+    const { state } = box;
+    if (!shown || blocked || state.closed || state.inactive || state.withdrawn || failed?.stale ||
+        deliveryState(state.answer).locked || sending.has(shown.key)) return;
+    const { key, payload } = shown;
     sending.add(key);
     failed = null;
-    // A disabled control would drop focus out of the conversation.
     heading.focus({ preventScroll: true });
-    place(paint);
-    const asked = generation;
-    let view;
-    try {
-      view = await respondRequest(run.id, payload.id, answer);
-    } catch (error) {
-      console.warn(error);
-      failed = { id, text: failureText(error.code) };
-      if (run.remote) {
-        revalidate = true;
-        generation++;
-      }
-    }
+    place(() => paint(blocked));
+    await respond(box, payload, answer);
     sending.delete(key);
-    if (closed) return;
-    // A response can arrive after polling has moved on to something newer,
-    // which it must not replace.
-    if (view && (asked === generation || state?.id === id)) apply(view);
-    else {
-      place(paint);
-      read();
-    }
+    if (root.isConnected) place(() => paint(blocked));
   }
 
   function questionForm(payload, key) {
     const questions = payload.questions;
     const entries = readDraft(key, questions, payload.replaces && `${run.id}/${payload.replaces}`);
-    const specs = questions.map((q) => questionSpec(run.runtime, q));
+    const specs = questions.map((q) => questionSpec(run.runtime, q, payload.async));
     const answerable = specs.every((spec) => spec.options.length || spec.custom !== "none");
     const progress = el("p", { class: "progress", "aria-live": "polite" });
     const controls = [];
@@ -171,7 +286,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
       const inputs = [];
       let other, text;
       const sync = () => {
-        const custom = otherActive(spec, entry);
+        const custom = payload.async ? entry.other : otherActive(spec, entry);
         for (const [input, label] of inputs) input.checked = entry.selected.includes(label) && (spec.multiple || !custom);
         if (other) other.checked = custom;
         saveDraft(key);
@@ -205,7 +320,7 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
       });
       if (spec.custom !== "none") {
         text = el(spec.multiline ? "textarea" : "input", {
-          class: "custom-text text-field", "aria-label": `${spec.custom === "notes" ? "Notes" : "Other answer"} for: ${q.question}`,
+          class: "custom-text text-field", "aria-label": `${spec.custom === "notes" ? "Notes" : spec.options.length ? "Other answer" : "Answer"} for: ${q.question}`,
           ...(spec.multiline ? { rows: "2" } : { type: "text" }),
         });
         text.value = entry.text;
@@ -213,23 +328,25 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
         text.addEventListener("input", () => {
           entry.text = text.value;
           if (spec.custom === "other") entry.other = true;
+          if (payload.async) entry.selected = [];
           sync();
         });
       }
-      if (spec.custom === "other") {
+      if (spec.custom === "other" && (!payload.async || spec.options.length)) {
         other = el("input", { type, name });
         other.addEventListener("change", () => {
           entry.other = spec.multiple ? other.checked : true;
+          if (payload.async) entry.selected = [];
           if (entry.other && !entry.text.trim()) text.focus();
           sync();
         });
         rows.push(choice(other, "Other", [text]));
       } else if (text) {
-        rows.push(el("label", { class: "notes" }, "Notes (optional)", text));
+        rows.push(el("label", { class: "notes" }, payload.async ? "Your answer" : "Notes (optional)", text));
       }
       const field = el("fieldset", { class: "question" },
         el("legend", {}, q.header ? el("span", { class: "question-header" }, q.header) : "", q.question ?? ""),
-        el("p", { class: "hint" }, spec.multiple ? "Choose one or more." : "Choose one."),
+        ...(payload.async && !spec.options.length ? [] : [el("p", { class: "hint" }, spec.multiple ? "Choose one or more." : "Choose one.")]),
         ...rows,
         ...(spec.limit ? [el("p", { class: "hint" }, spec.limit)] : []));
       queueMicrotask(sync);
@@ -254,8 +371,13 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
       answerable ? actions : el("p", {}, "Lunar can’t answer this form. Answer it in the runtime’s terminal."));
     return {
       controls,
-      lock(locked) {
-        for (const control of controls) control.disabled = locked;
+      lock(locked, withdrawn) {
+        for (const control of controls) {
+          if (control.matches("textarea, input[type=text]")) {
+            control.readOnly = withdrawn;
+            control.disabled = locked && !withdrawn;
+          } else control.disabled = locked;
+        }
         submit.dataset.locked = String(locked);
         count();
       },
@@ -284,7 +406,9 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
     return { controls, lock: (locked) => { for (const control of controls) control.disabled = locked; } };
   }
 
-  function paint() {
+  function paint(remoteBlocked) {
+    blocked = remoteBlocked;
+    const { state } = box;
     const payload = state?.payload;
     const focused = root.contains(document.activeElement);
     if (!payload) {
@@ -304,75 +428,45 @@ export function decisionPanel(run, { rich, code, place, leave, showing }) {
           ? questionForm(payload, key) : choiceForm(payload, text));
         if (another && focused) heading.focus({ preventScroll: true });
       }
-      const delivery = (state.closed ? closedState : deliveryState)(state.answer);
+      const delivery = (state.closed ? closedState : deliveryState)(state.answer, asyncQuestion);
       const busy = sending.has(shown.key);
-      shown.since = state.answer === "sending" ? shown.since ?? Date.now() : null;
-      const stale = remoteBlocked || revalidate;
-      shown.lock(busy || delivery.locked || stale);
+      shown.since = !asyncQuestion && state.answer === "sending" ? shown.since ?? Date.now() : null;
+      shown.lock(Boolean(busy || delivery.locked || blocked || state.inactive || state.withdrawn || failed?.stale), Boolean(state.withdrawn));
+      form.classList.toggle("withdrawn", Boolean(state.withdrawn));
       const slow = shown.since && Date.now() - shown.since > SLOW_MS;
-      const text = busy ? "Sending your answer…"
-        : slow ? "Still unconfirmed. Lunar will not send it again; check the runtime."
-          : stale && !delivery.locked ? "Waiting for Lunar to verify this request. Your entries are kept."
-          // The message above already says why it did not go through.
-          : failed?.id === state.id && !delivery.locked ? "" : delivery.text;
+      const text = state.withdrawn ? "Codex moved on without this answer"
+        : busy ? "Sending your answer…"
+          : state.inactive ? "Waiting for Lunar to verify this request. Your entries are kept."
+            : slow ? "Still unconfirmed. Lunar will not send it again; check the runtime."
+              : blocked && !delivery.locked ? "Waiting for Lunar to verify this request. Your entries are kept."
+              // The message above already says why it did not go through.
+                : failed?.id === state.id && !delivery.locked ? "" : delivery.text;
       if (status.textContent !== text) status.textContent = text;
     }
     form.hidden = !payload;
-    message.hidden = !failed;
+    message.hidden = !failed || Boolean(state?.withdrawn && !failed.stale);
     if (failed && notice.textContent !== failed.text) notice.textContent = failed.text;
     root.hidden = !payload && !failed;
     if (focused && (root.hidden || !root.contains(document.activeElement))) {
       if (root.hidden || form.hidden) leave();
       else heading.focus({ preventScroll: true });
     }
-    showing(shown?.id ?? null);
-  }
-
-  async function read() {
-    clearTimeout(timer);
-    if (closed || reading) return;
-    reading = true;
-    const asked = generation;
-    try {
-      const view = await loadInteraction(run.id);
-      if (!closed && asked === generation) apply(view);
-    } catch (error) {
-      console.warn(error);
-      if (!closed && run.remote && asked === generation) {
-        revalidate = true;
-        place(paint);
-      }
-    }
-    reading = false;
-    clearTimeout(timer);
-    if (!closed) timer = setTimeout(read, POLL_MS);
+    return state?.withdrawn ? null : shown?.id ?? null;
   }
 
   root.hidden = true;
-  queueMicrotask(read);
-  return {
+  const box = {
     root,
-    update(next, observing) {
-      if (!next.remote) return;
-      const blocked = Boolean(!observing || next.disconnected || next.remote.stop);
-      if (blocked === remoteBlocked) return;
-      remoteBlocked = blocked;
-      revalidate = true;
-      generation++;
-      place(paint);
+    state: null,
+    paint,
+    fail(id, code) {
+      const stale = asyncQuestion && code === "stale";
+      failed = { id, text: stale ? "That question is no longer available. Nothing was answered." : failureText(code), stale };
     },
-    // The transcript shows these requests as confirmed.
+    clearFailure() { failed = null; },
     confirmed(ids) {
-      for (const id of ids) dropDraft(`${run.id}/${id}`);
-      if (failed && ids.includes(failed.id)) {
-        failed = null;
-        place(paint);
-      }
-    },
-    close() {
-      closed = true;
-      sized.disconnect();
-      clearTimeout(timer);
+      if (failed && ids.includes(failed.id)) failed = null;
     },
   };
+  return box;
 }

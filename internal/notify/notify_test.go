@@ -347,3 +347,27 @@ func TestNoticeInAProfile(t *testing.T) {
 		t.Errorf("the original changed: %+v", n)
 	}
 }
+
+func TestAsyncQuestionTransitions(t *testing.T) {
+	active := run(Working)
+	active.QuestionIDs = []string{"old"}
+	active.Remote = &RemoteRun{Machine: "m1"}
+	before := Next(nil, []Run{active})
+
+	paused := active
+	paused.QuestionIDs = nil
+	paused.Remote = &RemoteRun{Machine: "m1", Paused: true}
+	same(t, Transitions(before, []Run{paused}, both, true), nil, "paused")
+	before = Next(before, []Run{paused})
+	same(t, Transitions(before, []Run{active}, both, true), nil, "same question after reconnect")
+
+	active.QuestionIDs = []string{"old", "q1", "q2"}
+	now := []Run{active}
+	same(t, Transitions(before, now, both, false), []Event{
+		{Kind: Input, RunID: active.ID, CardID: active.CardID, Machine: "m1", QuestionID: "q1"},
+		{Kind: Input, RunID: active.ID, CardID: active.CardID, Machine: "m1", QuestionID: "q2"},
+	}, "new questions in the foreground")
+	same(t, Transitions(Next(before, now), now, both, true), nil, "already seen")
+	same(t, Transitions(nil, now, both, true), nil, "first read")
+	same(t, Transitions(before, now, Prefs{Finish: true}, true), nil, "input off")
+}

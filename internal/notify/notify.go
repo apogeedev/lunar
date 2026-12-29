@@ -6,9 +6,9 @@
 // It follows the rules of cmd/lunar/web/notify-model.js: the first read only
 // sets the baseline, a failed read changes nothing, and a run notifies when it
 // comes to need input, when its turn ends (working to idle) and when it vanishes
-// while working. Reads made while Lunar is in front move the baseline but notify
-// nothing. Each switch is off until the person turns it on, and counts only while
-// the system allows notifications.
+// while working. Async questions notify even while Lunar is in front. Each
+// switch is off until the person turns it on, and counts only while the system
+// allows notifications.
 //
 // Nothing here is native: the Notifier is, which tests replace.
 package notify
@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
@@ -30,9 +31,10 @@ const (
 
 // Run is a live run as one read of them found it.
 type Run struct {
-	ID, CardID string
-	Activity   string
-	Remote     *RemoteRun
+	ID, CardID  string
+	Activity    string
+	QuestionIDs []string
+	Remote      *RemoteRun
 }
 
 // RemoteRun identifies the launch target and whether its activity is ready to
@@ -71,6 +73,7 @@ const (
 type Event struct {
 	Kind           Kind
 	RunID, CardID  string
+	QuestionID     string
 	Machine, Label string
 	VerifyEnd      bool
 }
@@ -153,16 +156,16 @@ func Next(prev Baseline, runs []Run) Baseline {
 }
 
 // Transitions is what happened between prev, a baseline or nil before the first
-// read, and next, a read or nil for a failed one, that prefs ask about. Nothing is
-// found in the foreground.
+// read, and next, a read or nil for a failed one, that prefs ask about. Only
+// async questions notify in the foreground.
 func Transitions(prev Baseline, next []Run, prefs Prefs, background bool) []Event {
-	if prev == nil || next == nil || !background {
+	if prev == nil || next == nil {
 		return nil
 	}
 	var found []Event
-	add := func(kind Kind, run Run, vanished bool) {
+	add := func(kind Kind, run Run, vanished bool, questionID string) {
 		if prefs.on(kind) {
-			event := Event{Kind: kind, RunID: run.ID, CardID: run.CardID}
+			event := Event{Kind: kind, RunID: run.ID, CardID: run.CardID, QuestionID: questionID}
 			if run.Remote != nil {
 				event.Machine, event.Label = run.Remote.Machine, run.Remote.Label
 				event.VerifyEnd = vanished
@@ -179,16 +182,21 @@ func Transitions(prev Baseline, next []Run, prefs Prefs, background bool) []Even
 		}
 		was, known := prev[key]
 		newPrompt := run.Remote != nil && was.Remote != nil && run.Remote.Prompt != was.Remote.Prompt
-		if run.Activity == Attention && (!known || was.Activity != Attention || newPrompt) {
-			add(Input, run, false)
+		if background && run.Activity == Attention && (!known || was.Activity != Attention || newPrompt) {
+			add(Input, run, false, "")
 		}
-		if run.Activity == Idle && known && was.Activity == Working {
-			add(Finish, run, false)
+		for _, id := range run.QuestionIDs {
+			if !slices.Contains(was.QuestionIDs, id) {
+				add(Input, run, false, id)
+			}
+		}
+		if background && run.Activity == Idle && known && was.Activity == Working {
+			add(Finish, run, false, "")
 		}
 	}
 	for key, run := range prev {
-		if run.Activity == Working && !listed[key] {
-			add(Finish, run, true)
+		if background && run.Activity == Working && !listed[key] {
+			add(Finish, run, true, "")
 		}
 	}
 	return found
@@ -281,8 +289,12 @@ func (w *Watcher) tick(ctx context.Context) error {
 		if event.Label != "" {
 			body += " · " + event.Label
 		}
+		id := runKey(event.RunID, event.Machine)
+		if event.QuestionID != "" {
+			id += ":question:" + event.QuestionID
+		}
 		if err := w.Notifier.Deliver(ctx, Notice{
-			ID: runKey(event.RunID, event.Machine), Title: Titles[event.Kind], Body: body,
+			ID: id, Title: Titles[event.Kind], Body: body,
 			CardID: event.CardID, RunID: event.RunID,
 		}); err != nil {
 			errs = append(errs, fmt.Errorf("deliver a notification: %w", err))

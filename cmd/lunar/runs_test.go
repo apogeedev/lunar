@@ -90,6 +90,25 @@ func TestRunAPI(t *testing.T) {
 		do(route[0], route[1], "wrong", http.StatusForbidden, "no_session")
 	}
 	do("GET", "/api/runs/"+run.ID+"/interaction", "token", http.StatusOK, `"kickoff":null`)
+	if err := agents.MarkReady(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []struct{ key, kind, data string }{
+		{"work", runs.EventStatus, `{"state":"working"}`},
+		{"first", runs.EventRequest, `{"id":"q1","type":"question","async":true,"questions":[{"question":"Format?"},{"question":"Detail?"}]}`},
+		{"second", runs.EventRequest, `{"id":"q2","type":"question","async":true,"questions":[{"question":"Name?"}]}`},
+	} {
+		if _, _, err := agents.Append(ctx, run.ID, event.key, event.kind, json.RawMessage(event.data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	do("GET", "/api/runs", "token", http.StatusOK, `"activity":"working"`)
+	do("GET", "/api/runs", "token", http.StatusOK, `"questionIds":["q1","q2"]`)
+	if _, _, err := agents.Append(ctx, run.ID, "withdraw", runs.EventResolved, json.RawMessage(`{"id":"q1","outcome":"withdrawn"}`)); err != nil {
+		t.Fatal(err)
+	}
+	do("GET", "/api/runs", "token", http.StatusOK, `"questionIds":["q2"]`)
+
 	do("GET", "/api/runs/other/interaction", "token", http.StatusNotFound, "run_not_found")
 	do("GET", "/api/runs/other/events", "token", http.StatusNotFound, "run_not_found")
 	do("POST", "/api/runs/other/end", "token", http.StatusNotFound, "run_not_found")

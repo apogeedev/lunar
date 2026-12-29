@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -116,6 +117,7 @@ func registerRuns(mux *http.ServeMux, app appSession, store *board.Store, agents
 type liveRun struct {
 	runs.Run
 	runs.Activity
+	QuestionIDs  []string          `json:"questionIds,omitempty"`
 	Notification *notify.RemoteRun `json:"notification,omitempty"`
 }
 
@@ -141,6 +143,7 @@ func liveRuns(ctx context.Context, store *board.Store, agents *runs.Manager, con
 			activity.State = runs.ActivityAttention
 		}
 		var notice *notify.RemoteRun
+		var questionIDs []string
 		if run.Remote != nil {
 			if machineNames == nil {
 				machineNames, err = notificationMachineNames(ctx, store)
@@ -152,8 +155,27 @@ func liveRuns(ctx context.Context, store *board.Store, agents *runs.Manager, con
 			if err != nil {
 				return nil, err
 			}
+			for _, question := range run.Remote.Prompts.AsyncQuestions() {
+				questionIDs = append(questionIDs, question.ID)
+			}
+		} else {
+			open, err := agents.Questions(ctx, run.ID)
+			if err != nil {
+				return nil, err
+			}
+			for _, question := range open {
+				var payload struct {
+					ID string `json:"id"`
+				}
+				if err := json.Unmarshal(question.Payload, &payload); err != nil {
+					return nil, err
+				}
+				if payload.ID != "" {
+					questionIDs = append(questionIDs, payload.ID)
+				}
+			}
 		}
-		out[i] = liveRun{Run: run, Activity: activity, Notification: notice}
+		out[i] = liveRun{Run: run, Activity: activity, QuestionIDs: questionIDs, Notification: notice}
 	}
 	return out, nil
 }

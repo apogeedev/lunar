@@ -31,7 +31,7 @@ func (a *application) notifications(mac *macApp) *notify.Watcher {
 			}
 			out := make([]notify.Run, len(live))
 			for i, run := range live {
-				out[i] = notify.Run{ID: run.ID, CardID: run.CardID, Activity: run.Activity.State, Remote: run.Notification}
+				out[i] = notify.Run{ID: run.ID, CardID: run.CardID, Activity: run.Activity.State, QuestionIDs: run.QuestionIDs, Remote: run.Notification}
 			}
 			return out, nil
 		},

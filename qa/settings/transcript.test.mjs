@@ -377,3 +377,19 @@ test("a text patch is named by its files, or else by its first line", () => {
   assert.deepEqual([unnamed.subject, unnamed.diff.map((l) => l.kind)], ["@@ -1 +1 @@", ["", "hunk", "del", "add"]]);
   assert.equal(toolInput({ patch: "@@ -1 +1 @@\n-x\n+y" }).subject, "");
 });
+
+test("async resolution recaps the original request and leaves other requests independent", () => {
+  const question = (id) => ({ id, type: "question", async: true, questions: [{ question: "Format?" }, { question: "Detail?" }] });
+  const partial = { id: "q1", outcome: "withdrawn", answers: [{ selected: [], text: "PDF" }, null] };
+  const log = events(
+    ["request", question("q1")],
+    ["request", question("q2")],
+    ["request", { id: "tool", type: "permission" }],
+    ["resolved", partial],
+  );
+  const requests = blocks(transcript(log));
+  assert.deepEqual(requests.map(({ request }) => request.id), ["q1", "q2", "tool"]);
+  assert.deepEqual(requests.map(({ resolved }) => resolved), [partial, undefined, undefined]);
+  const answered = { ...partial, outcome: "answered", answers: [partial.answers[0], { selected: [], text: "Brief" }] };
+  assert.deepEqual(transcript([...log, { seq: 5, kind: "resolved", payload: answered }])[0].resolved, answered);
+});

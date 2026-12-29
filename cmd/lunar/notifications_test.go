@@ -328,10 +328,12 @@ func TestNotificationTarget(t *testing.T) {
 func TestRemoteNotificationsUseReconciledActivity(t *testing.T) {
 	for _, tc := range []struct {
 		name, initial, finalKind, finalPayload, title string
+		async                                         bool
 	}{
-		{"resolved question", "idle", runs.EventResolved, `{"id":"q1"}`, ""},
-		{"outstanding question", "working", runs.EventStatus, `{"state":"working"}`, "Needs your input"},
-		{"completed turn", "working", runs.EventResolved, `{"id":"q1"}`, "Agent finished"},
+		{"resolved question", "idle", runs.EventResolved, `{"id":"q1"}`, "", false},
+		{"outstanding question", "working", runs.EventStatus, `{"state":"working"}`, "Needs your input", false},
+		{"completed turn", "working", runs.EventResolved, `{"id":"q1"}`, "Agent finished", false},
+		{"async question", "working", runs.EventStatus, `{"state":"working"}`, "Needs your input", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -389,8 +391,13 @@ func TestRemoteNotificationsUseReconciledActivity(t *testing.T) {
 			}
 			tick("")
 			pause(true)
+			payload := `{"id":"q1","type":"question","title":"Continue?"}`
+			if tc.async {
+				payload = `{"id":"q1","type":"question","async":true,"questions":[{"question":"Continue?"}]}`
+				status.Prompts.Questions = `[{"id":"q1"}]`
+			}
 			observe()
-			ingest(2, runs.EventRequest, `{"id":"q1","type":"question","title":"Continue?"}`)
+			ingest(2, runs.EventRequest, payload)
 			tick("")
 			ingest(3, runs.EventStatus, `{"state":"idle"}`)
 			tick("")
@@ -399,7 +406,16 @@ func TestRemoteNotificationsUseReconciledActivity(t *testing.T) {
 
 			want := ""
 			if tc.title != "" {
-				want = tc.title + "|Remote task · Research lab|remote:" + target.Machine + ":" + run.ID + "|" + card + "|" + run.ID
+				id := "remote:" + target.Machine + ":" + run.ID
+				if tc.async {
+					id += ":question:q1"
+					rec := ask(app, "GET", "/api/runs", token, "")
+					if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"questionIds":["q1"]`) ||
+						!strings.Contains(rec.Body.String(), `"activity":"working"`) {
+						t.Fatalf("async question in live runs: %d %s", rec.Code, rec.Body)
+					}
+				}
+				want = tc.title + "|Remote task · Research lab|" + id + "|" + card + "|" + run.ID
 			}
 			tick(want)
 			ingest(4, tc.finalKind, tc.finalPayload)

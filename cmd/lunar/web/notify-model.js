@@ -37,14 +37,15 @@ export function baseline(prev, runs) {
   }));
 }
 
-// Report one current change per run. A vanished remote run needs confirmation
+// Report current changes and each new async question. A vanished remote run needs confirmation
 // from its stored record before it can notify.
 export function transitions(prev, next, prefs, background) {
-  if (!prev || !next || !background) return [];
+  if (!prev || !next) return [];
   const found = [];
-  const add = (kind, run, vanished = false) => {
+  const add = (kind, run, vanished = false, questionId) => {
     if (!prefs[kind]) return;
     const event = { kind, runId: run.id, cardId: run.cardId };
+    if (questionId) event.questionId = questionId;
     if (run.notification) {
       Object.assign(event, { key: runKey(run), remote: run.notification, verifyEnd: vanished });
     }
@@ -56,11 +57,14 @@ export function transitions(prev, next, prefs, background) {
     listed.add(key);
     if (run.notification?.paused) continue;
     const was = prev.get(key);
-    if (run.activity === "attention" && (was?.activity !== "attention" || run.notification?.prompt !== was.notification?.prompt)) add("input", run);
-    if (run.activity === "idle" && was?.activity === "working") add("finish", run);
+    if (background && run.activity === "attention" && (was?.activity !== "attention" || run.notification?.prompt !== was.notification?.prompt)) add("input", run);
+    for (const id of run.questionIds ?? []) {
+      if (!was?.questionIds?.includes(id)) add("input", run, false, id);
+    }
+    if (background && run.activity === "idle" && was?.activity === "working") add("finish", run);
   }
   for (const [key, run] of prev) {
-    if (run.activity === "working" && !listed.has(key)) add("finish", run, true);
+    if (background && run.activity === "working" && !listed.has(key)) add("finish", run, true);
   }
   return found;
 }
