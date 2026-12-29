@@ -95,8 +95,18 @@ try {
   await healthy(context);
   const page = await context.newPage();
   const pageErrors = [];
+  let refusedUndoPath;
   page.on("pageerror", (e) => pageErrors.push(String(e)));
-  page.on("console", (m) => { if (m.type() === "error" && !/favicon/.test(m.location().url)) pageErrors.push(`${m.text()} (${m.location().url})`); });
+  page.on("console", (m) => {
+    const { url } = m.location();
+    if (m.type() !== "error" || /favicon/.test(url)) return;
+    // The injected 503 is logged by both Chromium and the Undo handler.
+    if (refusedUndoPath && (
+      (url.endsWith(refusedUndoPath) && m.text() === "Failed to load resource: the server responded with a status of 503 (Service Unavailable)") ||
+      (url.endsWith("/board.js") && m.text().split("\n", 1)[0] === `Error: ${refusedUndoPath}: 503`)
+    )) return;
+    pageErrors.push(`${m.text()} (${url})`);
+  });
   let base = await server.url;
 
   step("Empty start");
@@ -294,11 +304,72 @@ try {
 
   step("Archive");
   if (shots) await page.screenshot({ path: join(shots, "done-desktop.png") });
-  await betaDone.getByRole("button", { name: `Archive ${cardId}` }).click();
-  await page.locator("#toast", { hasText: "Archived" }).waitFor();
+  const archiveButton = betaDone.getByRole("button", { name: `Archive ${cardId}`, exact: true });
+  const archivedNotice = toast.filter({ hasText: "Archived" });
+  const undo = (notice) => notice.getByRole("button", { name: "Undo", exact: true });
+  const restoredId = betaDone.locator(".card-id", { hasText: cardId });
+  await archiveButton.click();
+  await archivedNotice.waitFor();
   check("“Archived” notice shown", !(await hidden()));
   check("card gone from board", (await count(page.locator(".card"))) === 0);
   check("totals read 0 cards", (await page.locator("#totals").textContent()).endsWith("0 cards"));
+
+  await undo(archivedNotice).click();
+  await restoredId.waitFor();
+  check("Undo restores the card to Beta / Done", (await restoredId.textContent()).trim() === cardId);
+  check("Undo restores the total to 1 card", (await page.locator("#totals").textContent()).endsWith("1 card"));
+  check("the restored card takes focus", await betaDone.locator(".card-open").evaluate((n) => n === document.activeElement));
+  check("Undo clears the archive notice", (await toast.textContent()).trim() === "");
+  await page.reload();
+  await restoredId.waitFor();
+  check("the restored card stays in Beta / Done after reload", (await restoredId.textContent()).trim() === cardId);
+
+  await archiveButton.click();
+  const unarchivePath = `/api/cards/${encodeURIComponent(cardId)}/unarchive`;
+  const unarchiveRoute = `**${unarchivePath}`;
+  await page.route(unarchiveRoute, (route) => route.fulfill({ status: 503, json: { error: "internal" } }), { times: 1 });
+  const failedNotice = toast.filter({ hasText: "Couldn’t undo archive. Try again." });
+  refusedUndoPath = unarchivePath;
+  try {
+    await undo(archivedNotice).click();
+    await failedNotice.waitFor();
+    check("a failed Undo shows “Couldn’t undo archive. Try again.”", await failedNotice.isVisible());
+    check("a failed Undo leaves the card off the board", (await count(page.locator(".card"))) === 0);
+  } finally {
+    refusedUndoPath = undefined;
+    await page.unroute(unarchiveRoute);
+  }
+  await undo(failedNotice).click();
+  await restoredId.waitFor();
+  check("Undo in the failure notice restores the card", (await restoredId.textContent()).trim() === cardId);
+
+  // Hold the server's archive response until the dialog has its own notice region.
+  let releaseArchive;
+  const archiveHeld = new Promise((resolve) => { releaseArchive = resolve; });
+  await page.route(`**/api/cards/${encodeURIComponent(cardId)}/archive`, async (route) => {
+    const response = await route.fetch();
+    await archiveHeld;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await archiveButton.click();
+    await alphaDraft.getByRole("button", { name: "New card" }).click();
+    await dlg.waitFor();
+  } finally {
+    releaseArchive();
+  }
+  const dialogNotice = dlg.locator(".toast", { hasText: "Archived" });
+  await undo(dialogNotice).waitFor();
+  check("the open dialog receives the archive notice and Undo", await dialogNotice.isVisible());
+  await page.keyboard.press("Escape");
+  await dlg.waitFor({ state: "detached" });
+  await undo(archivedNotice).click();
+  await restoredId.waitFor();
+  check("Undo from the page notice restores the card after the dialog closes", (await restoredId.textContent()).trim() === cardId);
+
+  await archiveButton.click();
+  await archivedNotice.waitFor();
+  check("the card finishes the step archived", (await count(page.locator(".card"))) === 0);
   check("archived card is no longer listed after reload", await (async () => {
     await page.reload(); await page.locator("section.lane").first().waitFor();
     return (await count(page.locator(".card"))) === 0;
