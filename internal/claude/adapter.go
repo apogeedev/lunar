@@ -405,10 +405,30 @@ func typed(text string) []string {
 	return []string{text[:split], text[split:] + " "}
 }
 
+// changesEnd reports when Claude drops trailing whitespace or interprets a
+// final backslash as a request for a new line.
+func changesEnd(text string) bool {
+	last, _ := utf8.DecodeLastRuneInString(text)
+	return last == '\n' || last == '\\' || unicode.IsSpace(last) && !folds(text)
+}
+
+// TrimEnd implements launch.EndTrimmer. A final tab needs trimming even in a
+// folded paste, where Claude would expand it into spaces.
+func (a *Adapter) TrimEnd(text string) string {
+	if !strings.HasSuffix(text, "\t") && !changesEnd(text) {
+		return text
+	}
+	if trimmed := strings.TrimRightFunc(text, func(r rune) bool {
+		return r == '\\' || unicode.IsSpace(r)
+	}); trimmed != "" {
+		return trimmed
+	}
+	return text
+}
+
 // CheckText implements launch.TextChecker: it refuses what Claude
 // Code 2.1.339 was seen to change between its composer and the model.
 func (a *Adapter) CheckText(text string) error {
-	last, _ := utf8.DecodeLastRuneInString(text)
 	var err error
 	switch {
 	case hasLiteralPasteTag(text):
@@ -423,9 +443,7 @@ func (a *Adapter) CheckText(text string) error {
 		err = launch.ErrUnsupportedExit
 	case commands(text):
 		err = launch.ErrUnsupportedCommand
-	// Space is dropped from the end, and a line break even from a folded paste.
-	// After a backslash, Enter starts a new line.
-	case last == '\n', last == '\\', unicode.IsSpace(last) && !folds(text):
+	case changesEnd(text):
 		err = launch.ErrUnsupportedEnd
 	case hidden(text), !folds(text) && !norm.NFC.IsNormalString(text):
 		err = launch.ErrUnsupportedCharacters

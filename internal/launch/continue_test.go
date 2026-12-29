@@ -132,13 +132,16 @@ func TestHandoffWaitsForTheUser(t *testing.T) {
 		}
 	}
 
-	f.send(run.ID, "m1", "where were we?")
+	f.adapter.trimEnding = true
+	text := "where were we? \\\n"
+	f.send(run.ID, "m1", text)
 	f.delivered(run.ID)
+	f.send(run.ID, "m1", text)
 	want := start.System + "\n\nwhere were we?"
 	if got := f.pastes(); len(got) != 1 || got[0] != want {
 		t.Fatalf("pasted %q", got)
 	}
-	if v := f.view(run.ID); v.Queue.Text != "where were we?" || v.Opening.ContextPending {
+	if v := f.view(run.ID); v.Queue.Text != text || v.Queue.Wire != want || v.Opening.ContextPending {
 		t.Fatalf("after the first send: %+v %+v", v.Queue, v.Opening)
 	}
 	f.restart()

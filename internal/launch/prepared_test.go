@@ -14,10 +14,11 @@ import (
 // A prepared launch needs no board, and a run ID is started once.
 func TestLaunchPreparedWithoutABoard(t *testing.T) {
 	f := newFixture(t, "")
+	f.adapter.trimEnding = true
 	ctx := context.Background()
 	c := New(f.m, nil, Options{Adapters: map[string]Adapter{"fake": f.adapter}})
 	p := Prepared{RunID: "run1", Key: "op1", Dir: f.folder.Path, Runtime: "fake", Model: "m", Mode: board.ModeYOLO,
-		System: "context", Prompt: "please look"}
+		System: "context", Prompt: "please look \\\n"}
 	for _, bad := range []func(*Prepared){
 		func(p *Prepared) { p.RunID = "" }, func(p *Prepared) { p.Key = "" }, func(p *Prepared) { p.Mode = "" },
 		func(p *Prepared) { p.Prompt = " " }, func(p *Prepared) { p.System = "a\x1bb" },
@@ -42,15 +43,16 @@ func TestLaunchPreparedWithoutABoard(t *testing.T) {
 	if s := f.adapter.starts[0]; s.System != "context\n"+RunMark("run1") || s.Mode != runs.StartFresh {
 		t.Fatalf("started with %+v", s)
 	}
-	for deadline := time.Now().Add(20 * time.Second); len(f.pastes()) == 0; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(20 * time.Second); !delivered(f.view(run.ID)); time.Sleep(20 * time.Millisecond) {
 		if err := c.Tick(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the first message was not sent")
+			t.Fatal("the first message was not marked delivered")
 		}
 	}
-	if got := f.pastes()[0]; !strings.HasSuffix(got, "\n\nplease look") {
-		t.Fatalf("sent %q", got)
+	k := f.view(run.ID).Kickoff
+	if got := f.pastes(); len(got) != 1 || !strings.HasSuffix(got[0], "\n\nplease look") || k.Text != p.Prompt || k.Wire != got[0] {
+		t.Fatalf("sent %q, kickoff %+v", got, k)
 	}
 }

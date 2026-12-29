@@ -213,6 +213,12 @@ type TextChecker interface {
 	CheckText(text string) error
 }
 
+// EndTrimmer is an Adapter that removes endings its runtime would change.
+// TrimEnd prepares the wire text without changing the stored input.
+type EndTrimmer interface {
+	TrimEnd(text string) string
+}
+
 // Driver is an Adapter that also acts on a run unprompted, as one that approves
 // requests under the run's permission mode does. Drive is called only on a live
 // run being driven forward, never while it is only being read or ended.

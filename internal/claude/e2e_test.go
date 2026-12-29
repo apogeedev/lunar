@@ -521,12 +521,20 @@ var envelope = regexp.MustCompile(`(?s)^\n\n<pasted_content id="(\w+)">\n(.*)\n<
 // What Lunar agrees to send reaches the model to the letter, inside the envelope
 // Claude Code gives a folded paste.
 func TestE2ETransport(t *testing.T) {
-	e := startE2E(t, "  "+unchanged[0])
+	first := "  " + unchanged[0]
+	e := startE2E(t, first+"\n")
 	e.trust()
 	e.until("kicked off", func(v launch.View) bool { return v.Kickoff.State == runs.Delivered })
 	e.idle()
-	for _, texts := range changed {
+	want := []string{first}
+	for reason, texts := range changed {
 		for _, text := range texts {
+			if reason == launch.ErrUnsupportedEnd || text == long+"\t" {
+				e.send(text)
+				e.idle()
+				want = append(want, strings.TrimRight(text, " \n\\\t\u00a0"))
+				continue
+			}
 			if err := e.c.Send(context.Background(), e.run.ID, launch.Input{ID: "refused", Text: text}); !errors.Is(err, launch.ErrUnsupportedInput) {
 				t.Errorf("%+q: %v", text, err)
 			}
@@ -538,7 +546,7 @@ func TestE2ETransport(t *testing.T) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	want := append([]string{"  " + unchanged[0]}, unchanged...)
+	want = append(want, unchanged...)
 	if len(e.got) != len(want) {
 		t.Fatalf("the model got %d texts, not %d: %+q", len(e.got), len(want), e.got)
 	}

@@ -664,6 +664,7 @@ func TestMessagesArriveAsTyped(t *testing.T) {
 		"- first line\n\tindented  twice\nünïcode 🌙\n$(rm -rf /) `x` ; | && 'q' \"q\" \\;",
 		strings.Repeat("a long folded paste line\n", 4000) + "end;",
 		"--help",
+		"keep the ending \\\n",
 	}
 	for i, text := range want {
 		f.idle(run.ID)
@@ -678,6 +679,54 @@ func TestMessagesArriveAsTyped(t *testing.T) {
 	}
 	if err := f.c.Send(ctx, run.ID, Input{ID: "esc", Text: "a\x1b[201~b"}); !errors.Is(err, runs.ErrInvalid) {
 		t.Fatalf("control characters: %v", err)
+	}
+}
+
+func TestTrimEndOnLaunchAndSend(t *testing.T) {
+	f := newFixture(t, "none")
+	f.adapter.trimEnding = true
+	ctx := context.Background()
+	req := f.request("k1")
+	const ending = " \\\n"
+	req.Prompt += ending
+	if prompt, err := f.c.Prompt(req.Runtime, req.Prompt); err != nil || prompt != "please look" {
+		t.Fatalf("prepared prompt: %q, %v", prompt, err)
+	}
+	run, err := f.c.Launch(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := f.until(run.ID, "kickoff delivered", delivered)
+	wire := f.adapter.starts[0].System + "\n\nplease look"
+	if v.Kickoff.Text != req.Prompt || v.Kickoff.Wire != wire {
+		t.Fatalf("kickoff: %+v", v.Kickoff)
+	}
+	if again, err := f.c.Launch(ctx, req); err != nil || again.ID != run.ID || len(f.adapter.starts) != 1 {
+		t.Fatalf("launch retry: %s, %v, %d starts", again.ID, err, len(f.adapter.starts))
+	}
+
+	want := []string{wire}
+	for _, message := range []string{"while busy", "while idle"} {
+		text := "  " + message + "\n    indented"
+		in := Input{ID: message, Text: text + ending}
+		f.send(run.ID, in.ID, in.Text)
+		if message == "while busy" {
+			if q := f.view(run.ID).Queue; q.State != runs.Queued || q.Text != in.Text {
+				t.Fatalf("queued while busy: %+v", q)
+			}
+			f.idle(run.ID)
+		}
+		f.delivered(run.ID)
+		if q := f.view(run.ID).Queue; q.Text != in.Text || q.Wire != text {
+			t.Fatalf("delivered input: %+v", q)
+		}
+		f.idle(run.ID)
+		f.send(run.ID, in.ID, in.Text)
+		want = append(want, text)
+	}
+	f.settle()
+	if got := f.pastes(); !slices.Equal(got, want) {
+		t.Fatalf("pasted %q, want %q", got, want)
 	}
 }
 

@@ -73,6 +73,13 @@ func check(adapter Adapter, wire string) error {
 	return nil
 }
 
+func trimEnd(adapter Adapter, text string) string {
+	if t, ok := adapter.(EndTrimmer); ok {
+		return t.TrimEnd(text)
+	}
+	return text
+}
+
 // Options configures a Controller.
 type Options struct {
 	// Workspace is the root of Lunar's product tracker, empty where there is
@@ -245,8 +252,8 @@ func clean(text string) (string, error) {
 	return text, nil
 }
 
-// Prompt returns text as a launch on the runtime would send it, without white
-// space at its end, or the error with which that launch would refuse it.
+// Prompt prepares the generated bug report prompt and checks whether the
+// runtime would accept it on launch.
 func (c *Controller) Prompt(runtime, text string) (string, error) {
 	adapter := c.opts.Adapters[runtime]
 	if adapter == nil {
@@ -256,7 +263,11 @@ func (c *Controller) Prompt(runtime, text string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	text = strings.TrimRightFunc(text, unicode.IsSpace)
+	if _, ok := adapter.(EndTrimmer); ok {
+		text = trimEnd(adapter, text)
+	} else {
+		text = strings.TrimRightFunc(text, unicode.IsSpace)
+	}
 	return text, check(adapter, adapter.FirstTurn("", text))
 }
 
@@ -307,7 +318,7 @@ func (c *Controller) Launch(ctx context.Context, req Request) (runs.Run, error) 
 		return runs.Run{}, err
 	}
 	system += "\n" + RunMark(runID)
-	wire := adapter.FirstTurn(system, prompt)
+	wire := trimEnd(adapter, adapter.FirstTurn(system, prompt))
 	if err := check(adapter, wire); err != nil {
 		return runs.Run{}, err
 	}
@@ -411,7 +422,7 @@ func (c *Controller) LaunchPrepared(ctx context.Context, p Prepared) (runs.Run, 
 	if adapter == nil {
 		return runs.Run{}, ErrUnsupported
 	}
-	wire := adapter.FirstTurn(system, prompt)
+	wire := trimEnd(adapter, adapter.FirstTurn(system, prompt))
 	if err := check(adapter, wire); err != nil {
 		return runs.Run{}, err
 	}
@@ -1062,9 +1073,9 @@ func (c *Controller) idle(ctx context.Context, run runs.Run) (bool, error) {
 func (c *Controller) wire(ctx context.Context, adapter Adapter, runID, text string) (wire, briefing string, err error) {
 	opening, err := c.runs.Opening(ctx, runID)
 	if err != nil || opening == nil || !opening.ContextPending {
-		return text, "", err
+		return trimEnd(adapter, text), "", err
 	}
-	return adapter.FirstTurn(opening.System, text), opening.System, nil
+	return trimEnd(adapter, adapter.FirstTurn(opening.System, text)), opening.System, nil
 }
 
 // TrustRequest is a folder trust dialog waiting for the user.

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/apogeedev/lunar/internal/runs"
 )
@@ -173,7 +174,8 @@ func fakeAgent(dir string) {
 
 // fakeAdapter drives fakeAgent.
 type fakeAdapter struct {
-	dir string
+	dir        string
+	trimEnding bool
 	// fail makes Command fail; respond is what Respond returns.
 	fail, respond error
 	// gate, if set, runs once, in the first call of the method gateAt names.
@@ -266,10 +268,21 @@ func (a *fakeAdapter) Observe(_ context.Context, _ runs.Run, frame, cursor strin
 	return seen, nil
 }
 
-// CheckText refuses what names the reason.
+func (a *fakeAdapter) TrimEnd(text string) string {
+	if !a.trimEnding {
+		return text
+	}
+	return strings.TrimRightFunc(text, func(r rune) bool {
+		return r == '\\' || unicode.IsSpace(r)
+	})
+}
+
 func (a *fakeAdapter) CheckText(text string) error {
 	if strings.Contains(text, "TABS") {
 		return ErrUnsupportedTabs
+	}
+	if a.TrimEnd(text) != text {
+		return ErrUnsupportedEnd
 	}
 	return nil
 }

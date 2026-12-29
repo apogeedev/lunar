@@ -68,7 +68,7 @@ func (c *Controller) SendNow(ctx context.Context, runID, id, text string) error 
 	if adapter == nil {
 		return ErrUnsupported
 	}
-	if err := check(adapter, text); err != nil {
+	if err := check(adapter, trimEnd(adapter, text)); err != nil {
 		return err
 	}
 	if err := c.refresh(ctx, runID); err != nil {

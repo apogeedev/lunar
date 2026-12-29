@@ -269,10 +269,11 @@ try {
 
     step(`${name}: launch`);
     const first = `Look at ${id} -- "$HOME" \`x\`\n${id === "claude" ? "    " : "\t"}indented é漢\nTOOL`;
-    const { run, blank } = await launch(work, id, main, first, id === "claude" && (async () => {
+    const launchText = id === "claude" ? first + "\n" : first;
+    const { run, blank } = await launch(work, id, main, launchText, id === "claude" && (async () => {
       const before = (await api("/api/runs")).runs.length;
-      for (const [text, why] of [["exit", "command to quit"], ["/foo", "its own commands"], [`${"x".repeat(1001)} \u05d0\u200c\u05d1`, "invisible"]]) {
-        const what = text.length > 9 ? "long Hebrew with a joiner" : text;
+      for (const [text, why] of [["exit\n\n\n", "command to quit"], ["/clear\n", "its own commands"], ["!ls\n", "shell command"], ["\\", "how it ends"], [`${"x".repeat(1001)} \u05d0\u200c\u05d1`, "invisible"]]) {
+        const what = text.length > 9 ? "long Hebrew with a joiner" : JSON.stringify(text);
         await prompt.fill(text);
         await until(() => launcher.getByRole("button", { name: "Start conversation", exact: true }).isEnabled());
         await launcher.getByRole("button", { name: "Start conversation", exact: true }).click();
@@ -292,7 +293,14 @@ try {
       await trust.click();
     }
     check("a tool permission is asked", await shows(decision.getByText(`bdd show ${work}`)), await banner.textContent());
-    check("the prompt arrived once, as typed", exactly(id, first, true) === 1, JSON.stringify(received.filter((t) => t.runtime === id).map((t) => t.text)));
+    check("the prompt arrived once", exactly(id, first, true) === 1, JSON.stringify(received.filter((t) => t.runtime === id).map((t) => t.text)));
+    if (id === "claude") {
+      const { kickoff } = await viewOf(run);
+      check("the kickoff was confirmed with the original prompt retained", kickoff.state === "delivered" && kickoff.text === launchText);
+      check("the launcher draft is cleared", await until(() => page.evaluate((card) =>
+        !Object.keys(localStorage).some((key) => key.startsWith("lunar.draft.") && key.endsWith(`.${card}`)
+          && JSON.parse(localStorage.getItem(key))?.text), work)));
+    }
     check("with Lunar's context for the card", received.some((t) => t.runtime === id && t.body.includes(`You were started from Lunar on card ${work}`)));
     check("an Auto run has no permission warning", await conversation.locator(".card-link").textContent() === work && await conversation.locator(".run-mode").isHidden());
     check("the rail asks for input", await until(async () => (await railItem(run).textContent()).includes("Needs input")));
@@ -413,7 +421,8 @@ try {
       "a joiner in long Hebrew": [`${"x".repeat(1001)} \u05d0\u200c\u05d1`, { claude: "invisible" }],
       "a joiner in long Persian": [`${"x".repeat(1001)} \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645`, {}],
       "a leading !": ["! literal bang probe", { claude: "shell command" }],
-      "trailing spaces": ["trailing spaces probe   ", { claude: "how it ends" }],
+      "trailing spaces": ["trailing spaces probe   ", {}, "trailing spaces probe"],
+      "trailing newline": ["trailing newline probe\n", {}, "trailing newline probe"],
       // One more character than that: folded, which keeps the space.
       "a trailing space at 801 characters": [`${"y".repeat(800)} `, {}],
       "leading spaces": ["  leading spaces probe\n    indented", {}],
@@ -421,10 +430,10 @@ try {
       "shell characters": ["-dash \"$HOME\" `x` $(y) \\ ; é漢\n\n  two  spaces", {}],
       "a long paste": [`${"  long line é漢\n".repeat(60)}end`.trimStart(), {}],
     };
-    for (const [what, [text, refusals]] of Object.entries(samples)) {
+    for (const [what, [text, refusals, claudeText]] of Object.entries(samples)) {
       if (!refusals[id]) {
         // Codex trims both ends, and the transcript has only what it recorded.
-        const want = id === "codex" ? text.trim() : text;
+        const want = id === "codex" ? text.trim() : id === "claude" ? claudeText ?? text : text;
         const sent = (await eventsOf(run)).at(-1).seq;
         // The model having the message does not end its turn, and until the page
         // shows that turn it still shows the Idle from before it.
@@ -439,6 +448,7 @@ try {
         check(`${what}: ${want === text ? "unchanged" : "trimmed"} at the model, once`, arrived && exactly(id, want) === 1, JSON.stringify(received.at(-1).text));
         check("  and confirmed", (await viewOf(run)).queue.state === "delivered");
         if (want !== text) {
+          check("  and the composer is empty", (await box.inputValue()) === "");
           const added = (await eventsOf(run)).filter((e) => e.seq > sent);
           check("  in the conversation once, with no notice", added.filter((e) => e.kind === "message" && e.payload.role === "user").length === 1
             && !added.some((e) => e.kind === "notice"), JSON.stringify(added));

@@ -797,6 +797,41 @@ func tagged(region string) string {
 // emoji is a text of n characters that ends in an emoji's name.
 func emoji(n int) string { return strings.Repeat("a", n-7) + " :smile" }
 
+func TestTrimEnd(t *testing.T) {
+	a := newRig(t).a
+	for _, tc := range []struct {
+		text, want string
+		err        error
+	}{
+		{"fix the bug\n", "fix the bug", nil},
+		{"fix the bug   ", "fix the bug", nil},
+		{"fix the bug\n\n\n\n", "fix the bug", nil},
+		{"fix the bug\t", "fix the bug", nil},
+		{"fix the bug\u00a0", "fix the bug", nil},
+		{"path\\", "path", nil},
+		{"  a  \n    b \\ \u00a0\t\\\n", "  a  \n    b", nil},
+		{long + "\n", strings.TrimSpace(long), nil},
+		{long + "\\", strings.TrimSpace(long), nil},
+		{long + "\t", strings.TrimSpace(long), nil},
+		{strings.Repeat("😄", 399) + "x ", strings.Repeat("😄", 399) + "x", nil},
+		{strings.Repeat("😄", 400) + " ", strings.Repeat("😄", 400) + " ", nil},
+		{"1\n2\n3\n4 ", "1\n2\n3\n4 ", nil},
+		{"\\", "\\", launch.ErrUnsupportedEnd},
+		{" \\ \n", " \\ \n", launch.ErrUnsupportedEnd},
+		{"exit\n", "exit", launch.ErrUnsupportedExit},
+		{"exit\n\n\n", "exit", launch.ErrUnsupportedExit},
+		{"/clear\n", "/clear", launch.ErrUnsupportedCommand},
+		{"!ls\n", "!ls", launch.ErrUnsupportedStart},
+		{"all:\n\tgo build\n", "all:\n\tgo build", launch.ErrUnsupportedTabs},
+	} {
+		if got := a.TrimEnd(tc.text); got != tc.want {
+			t.Errorf("TrimEnd(%+q) = %+q, want %+q", tc.text, got, tc.want)
+		} else if err := a.CheckText(got); !errors.Is(err, tc.err) {
+			t.Errorf("CheckText(%+q) = %v, want %v", got, err, tc.err)
+		}
+	}
+}
+
 func TestChangedTextFailsBeforeWriting(t *testing.T) {
 	for want, texts := range changed {
 		for _, text := range texts {

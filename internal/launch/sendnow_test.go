@@ -32,6 +32,7 @@ func (f *fixture) accepts(runID string) bool {
 func TestSendNowOnlyToAWaitingComposer(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, "")
+	f.adapter.trimEnding = true
 	ctx := context.Background()
 	run := f.launch()
 	refuse := func(id, when string) {
@@ -67,16 +68,20 @@ func TestSendNowOnlyToAWaitingComposer(t *testing.T) {
 	if err := f.c.SendNow(ctx, run.ID, "c1", "TABS"); !errors.Is(err, ErrUnsupportedTabs) {
 		t.Fatalf("a text the runtime would change: %v", err)
 	}
-	if err := f.c.SendNow(ctx, run.ID, "c2", "go on"); err != nil {
+	text := "go on \\\n"
+	if err := f.c.SendNow(ctx, run.ID, "c2", text); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.c.SendNow(ctx, run.ID, "c2", "go on"); err != nil {
+	if err := f.c.SendNow(ctx, run.ID, "c2", text); err != nil {
 		t.Fatalf("again: %v", err)
 	}
 	f.until(run.ID, "acknowledged", func(View) bool { return f.sent(run.ID, "c2").State == runs.Delivered })
+	if in := f.sent(run.ID, "c2"); in.Text != text || in.Wire != "go on" {
+		t.Fatalf("delivered input: %+v", in)
+	}
 	f.idle(run.ID)
 	f.until(run.ID, "waiting again", func(View) bool { return f.accepts(run.ID) })
-	if err := f.c.SendNow(ctx, run.ID, "c2", "go on"); err != nil {
+	if err := f.c.SendNow(ctx, run.ID, "c2", text); err != nil {
 		t.Fatalf("once more: %v", err)
 	}
 	f.settle()
