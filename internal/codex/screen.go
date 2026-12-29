@@ -20,6 +20,7 @@ const (
 	trustScreen
 	composerScreen
 	questionScreen
+	asyncScreen
 	approvalScreen
 	selectionScreen
 	// announcementScreen offers a new model before the session starts.
@@ -47,10 +48,15 @@ type screen struct {
 
 	dir string // trust
 
-	number, total int      // question
-	questionRows  []string // question: its rows, further indentation kept
-	notes         bool     // question: the notes box is open
-	input         string   // composer and notes: what has been typed
+	number, total              int      // question
+	questionRows               []string // question: its rows, further indentation kept
+	asyncCount                 int      // collapsed question count
+	openKey, nextKey, closeKey string
+	asyncInput, asyncSubmit    bool
+	asyncBody                  []string
+	inputRows                  []string
+	notes                      bool   // question: the notes box is open
+	input                      string // composer and notes: what has been typed
 
 	title, reason, command string   // approval and selection
 	shell                  bool     // approval: command is a shell command, all of it as shown
@@ -61,19 +67,23 @@ type screen struct {
 }
 
 const (
-	cursorMark  = "›"
-	editsTitle  = "Would you like to make the following edits?"
-	placeholder = "Ask Codex to do anything"
-	notesHint   = "Add notes"
+	asyncOther    = "Other"
+	asyncTextHint = "Type your answer"
+	cursorMark    = "›"
+	editsTitle    = "Would you like to make the following edits?"
+	placeholder   = "Ask Codex to do anything"
+	notesHint     = "Add notes"
 	// noneOfTheAbove labels the row a form adds to take notes alone.
 	noneOfTheAbove = "None of the above"
 )
 
 var (
-	optionRow   = regexp.MustCompile(`^\s*(›)?\s*(\d{1,2})\. (\S.*)$`)
-	questionRow = regexp.MustCompile(`^\s*Question (\d+)/(\d+)\b`)
-	selectKeys  = regexp.MustCompile(`(?i)^(press )?enter (to )?(confirm|select|continue)\b`)
-	shortcut    = regexp.MustCompile(`\s+\((y|a|p|n|esc)\)$`)
+	asyncSummary  = regexp.MustCompile(`^\? (\d+) questions?(?: · .*)?$`)
+	asyncPosition = regexp.MustCompile(`^(\d+) of (\d+)$`)
+	optionRow     = regexp.MustCompile(`^\s*(›)?\s*(\d{1,2})\. (\S.*)$`)
+	questionRow   = regexp.MustCompile(`^\s*Question (\d+)/(\d+)\b`)
+	selectKeys    = regexp.MustCompile(`(?i)^(press )?enter (to )?(confirm|select|continue)\b`)
+	shortcut      = regexp.MustCompile(`\s+\((y|a|p|n|esc)\)$`)
 )
 
 func isRule(row string) bool {
@@ -119,6 +129,9 @@ func parse(frame string) screen {
 			return s
 		}
 		return screen{rows: rows}
+	}
+	if s.asyncForm() {
+		return s
 	}
 	if selectKeys.MatchString(footer) {
 		s.selector()
@@ -342,6 +355,115 @@ func (s *screen) composer() {
 		return
 	}
 	s.kind, s.input = composerScreen, typed(s.rows[rules[1]+1:rules[0]])
+	s.inputRows = s.rows[rules[1]+1 : rules[0]]
+	end := rules[1] - 1
+	for end >= 0 && s.rows[end] == "" {
+		end--
+	}
+	if end > 0 {
+		key, hasHint := strings.CutSuffix(strings.TrimSpace(s.rows[end]), " to answer")
+		if count := asyncSummary.FindStringSubmatch(strings.TrimSpace(s.rows[end-1])); hasHint && count != nil {
+			s.asyncCount, _ = strconv.Atoi(count[1])
+			if key := asyncKey(key); key == "S-Left" || key == "M-Up" {
+				s.openKey = key
+			}
+		}
+	}
+}
+
+func asyncKey(label string) string {
+	switch label {
+	case "⇧←":
+		return "S-Left"
+	case "⌥↑":
+		return "M-Up"
+	case "⇧→":
+		return "S-Right"
+	case "⌥↓":
+		return "M-Down"
+	}
+	return ""
+}
+
+// asyncForm recognizes the question footer even when the visible body is
+// clipped. Only a fully parsed body can be used to enter an answer.
+func (s *screen) asyncForm() bool {
+	end := len(s.rows) - 1
+	start := end
+	for start >= 0 && s.rows[start] != "" {
+		start--
+	}
+	footer := strings.Fields(strings.Join(s.rows[start+1:], " "))
+	if len(footer) < 4 || footer[1] != "submit" ||
+		!slices.Contains(footer, "skip") {
+		return false
+	}
+	s.kind, s.asyncSubmit = asyncScreen, footer[0] == "enter"
+	for i, part := range footer {
+		switch {
+		case (part == "main" || part == "prev") && i > 0:
+			if key := asyncKey(footer[i-1]); key == "S-Right" || key == "M-Down" {
+				s.closeKey = key
+			}
+		case part == "next" && i > 0:
+			if key := asyncKey(footer[i-1]); key == "S-Left" || key == "M-Up" {
+				s.nextKey = key
+			}
+		}
+	}
+	body := start
+	for body > 0 && s.rows[body-1] == "" {
+		body--
+	}
+	end = body
+	if end == 0 {
+		return true
+	}
+	s.asyncBody = s.rows[:end]
+	// Other uses an inline editor in its numbered row. A pasted blank line
+	// can sit inside that option, so the option parser must see through it.
+	s.rows = slices.Clone(s.rows)
+	for i := end - 1; i > 0; i-- {
+		if s.rows[i] == "" && strings.HasPrefix(s.rows[i+1], "       ") {
+			s.rows[i] = "       "
+		}
+	}
+	first := s.numbered(end)
+	if first < 0 {
+		// Free text is inline, with no rule or leading cursor glyph.
+		return true
+	}
+	end = first
+	if s.cursor == len(s.options)-1 {
+		s.asyncInput = true
+		s.input = s.options[s.cursor].text
+	}
+	for end > 0 && s.rows[end-1] == "" {
+		end--
+	}
+	// The panel is separated from conversation rows by padding. Read its
+	// position marker before the title, which can span several paragraphs.
+	head := end
+	for head > 0 {
+		prev := head - 1
+		if m := asyncPosition.FindStringSubmatch(strings.TrimSpace(s.rows[prev])); m != nil {
+			s.number, _ = strconv.Atoi(m[1])
+			s.total, _ = strconv.Atoi(m[2])
+			break
+		}
+		if s.rows[prev] == "" && (prev == 0 || s.rows[prev-1] == "") {
+			break
+		}
+		head--
+	}
+	for head < end && s.rows[head] == "" {
+		head++
+	}
+	if s.number == 0 {
+		s.number, s.total = 1, 1
+	}
+	s.questionRows = s.rows[head:end]
+	return true
 }
 
 // typed is the text of an input box.

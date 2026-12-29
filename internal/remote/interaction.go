@@ -67,6 +67,8 @@ type Prompts struct {
 	// Request is the ID of the outstanding request that can be answered now. What
 	// it asks is in its event.
 	Request string `json:"request,omitempty"`
+	// Questions encodes the outstanding AsyncQuestion entries as JSON.
+	Questions string `json:"questions,omitempty"`
 	// Answered is the ID of the outstanding request that was answered, and Answer
 	// how far that got, as runs.Delivery.
 	Answered string `json:"answered,omitempty"`
@@ -75,6 +77,21 @@ type Prompts struct {
 	// is a guess.
 	Blocked string `json:"blocked,omitempty"`
 	Slow    bool   `json:"slow,omitempty"`
+}
+
+// AsyncQuestion identifies an outstanding request and its delivery state.
+type AsyncQuestion struct {
+	ID     string `json:"id"`
+	Answer string `json:"answer,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+func (p Prompts) AsyncQuestions() []AsyncQuestion {
+	var out []AsyncQuestion
+	if json.Unmarshal([]byte(p.Questions), &out) != nil {
+		return nil
+	}
+	return out
 }
 
 // TrustPrompt is a folder trust dialog of the runtime. ID names one appearance of

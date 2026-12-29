@@ -53,16 +53,17 @@ const (
 
 // Piece is one entry of the branch as a context document lists it.
 type piece struct {
-	run     string // the run it was said in
-	seq     int64
-	kind    string // user, assistant, plan, tool, request
-	text    string
-	quoted  string // tool output or the detail of a request: history, quoted
-	open    bool   // a request nothing ever resolved
-	failed  bool
-	done    bool // a tool call whose outcome was recorded
-	runtime string
-	files   []string
+	run        string // the run it was said in
+	seq        int64
+	kind       string // user, assistant, plan, tool, request
+	text       string
+	quoted     string // tool output or the detail of a request: history, quoted
+	resolution string // latest resolution of a request
+	open       bool   // a request nothing ever resolved
+	failed     bool
+	done       bool // a tool call whose outcome was recorded
+	runtime    string
+	files      []string
 }
 
 type segment struct {
@@ -261,7 +262,7 @@ type eventBody struct {
 	Plan     string          `json:"plan"`
 	Status   string          `json:"status"`
 	Outcome  string          `json:"outcome"`
-	Answers  []struct {
+	Answers  []*struct {
 		Selected []string `json:"selected"`
 		Text     string   `json:"text"`
 	} `json:"answers"`
@@ -374,9 +375,13 @@ func (n *normalizer) add(ev runs.Event) {
 			res = append(res, b.Outcome)
 		}
 		for _, a := range b.Answers {
+			if a == nil {
+				res = append(res, "(unanswered)")
+				continue
+			}
 			res = append(res, strings.TrimSpace(strings.Join(append(slices.Clone(a.Selected), a.Text), " ")))
 		}
-		p.quoted += "\n→ resolved: " + strings.Join(res, "; ")
+		p.resolution = "\n→ resolved: " + strings.Join(res, "; ")
 	}
 }
 
@@ -632,7 +637,7 @@ func (f flat) render(t, protected tier, rt string) string {
 		if f.open {
 			kind = "Unanswered question or approval (history only; ask again if still needed)"
 		}
-		body, cut := clip(f.quoted, t.quoted)
+		body, cut := clip(f.quoted+f.resolution, t.quoted)
 		if cut {
 			body += " […trimmed]"
 		}

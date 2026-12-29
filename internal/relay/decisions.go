@@ -162,6 +162,17 @@ func (a *agents) prompts(ctx context.Context, runID string) (p remote.Prompts, e
 	if state != nil && state.Answer != "" {
 		p.Answered, p.Answer = state.ID, string(state.Answer)
 	}
+	var questions []remote.AsyncQuestion
+	for _, q := range v.Questions {
+		questions = append(questions, remote.AsyncQuestion{ID: q.ID, Answer: string(q.Answer), Error: q.Error})
+	}
+	if len(questions) > 0 {
+		raw, err := json.Marshal(questions)
+		if err != nil {
+			return p, err
+		}
+		p.Questions = string(raw)
+	}
 	p.Blocked, p.Slow = clip(v.Blocked), v.Slow
 	return p, nil
 }

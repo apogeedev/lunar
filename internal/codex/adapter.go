@@ -14,9 +14,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/apogeedev/lunar/internal/launch"
@@ -54,7 +56,8 @@ type Adapter struct {
 	// left are the dialogs of each run that were seen to leave.
 	left map[string]map[string]bool
 	// presses are the last answer to an approval that Respond sent for each run.
-	presses map[string]press
+	presses   map[string]press
+	asyncSent map[string]map[asyncIndex]bool
 
 	now func() time.Time
 }
@@ -73,7 +76,7 @@ func New(opts Options) *Adapter {
 		opts.Timeout = 3 * time.Second
 	}
 	return &Adapter{opts: opts, places: map[string]state{}, left: map[string]map[string]bool{},
-		presses: map[string]press{}, now: time.Now}
+		presses: map[string]press{}, asyncSent: map[string]map[asyncIndex]bool{}, now: time.Now}
 }
 
 func (a *Adapter) home() (string, error) {
@@ -237,6 +240,14 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 	a.place(run, s)
 	a.mu.Lock()
 	s.pressed(a.presses[run.ID])
+	for key := range a.asyncSent[run.ID] {
+		if q := s.async(key.id); q != nil {
+			if q.Submitted[key.index] || q.Outcome != "" {
+				delete(a.asyncSent[run.ID], key)
+			}
+			q.Submitted[key.index] = true
+		}
+	}
 	a.mu.Unlock()
 	sc := parse(frame)
 	if r.waiting = true; frame != "" {
@@ -248,6 +259,10 @@ func (a *Adapter) Observe(_ context.Context, run runs.Run, frame, cursor string)
 		}
 	}
 	seen := launch.Observation{Phase: launch.Booting, RuntimeSession: s.Session}
+	r.lookAsync(sc, now)
+	if !run.Live() {
+		r.withdrawAsync()
+	}
 	if frame != "" {
 		view(r, sc, now, &seen)
 		if sc.kind == announcementScreen {
@@ -284,7 +299,8 @@ func (a *Adapter) place(run runs.Run, s state) {
 	}
 	// An older cursor, where the last one was not kept, can bring one back.
 	delete(a.left[run.ID], s.Dialog)
-	a.places[run.ID] = state{Home: s.Home, Path: s.Path, Dialog: s.Dialog, Scripted: slices.Clone(s.Scripted)}
+	a.places[run.ID] = state{Home: s.Home, Path: s.Path, Dialog: s.Dialog, Scripted: slices.Clone(s.Scripted),
+		Session: s.Session, Offset: s.Offset, Async: s.Async}
 }
 
 // locate looks for the run's rollout in the home the run was first observed
@@ -348,6 +364,9 @@ func view(r *recorder, sc screen, now int64, seen *launch.Observation) {
 		}
 	case composerScreen:
 		seen.Phase = launch.Composer
+		r.dismiss()
+	case asyncScreen:
+		seen.Phase = launch.QuestionQueue
 		r.dismiss()
 	case questionScreen:
 		seen.Phase = launch.Selector
@@ -696,15 +715,58 @@ func (a *Adapter) await(ctx context.Context, term launch.Terminal, ok func(scree
 	}
 }
 
+var errAsyncModal = errors.New("a dialog interrupted the question queue")
+
+func asyncModal(sc screen) bool {
+	return sc.kind == approvalScreen || sc.kind == selectionScreen || sc.kind == trustScreen
+}
+
+func (a *Adapter) awaitAsync(ctx context.Context, term launch.Terminal, ok func(screen) bool) (screen, error) {
+	sc, err := a.await(ctx, term, func(sc screen) bool { return asyncModal(sc) || ok(sc) })
+	if err == nil && asyncModal(sc) {
+		err = errors.Join(errAsyncModal, launch.ErrUnconfirmed)
+	}
+	return sc, err
+}
+
+// asyncWrite retries only an explicit prewrite rejection, and only while
+// the refreshed frame still takes the same key or paste. Codex's working
+// timer can redraw the pane while the question itself stays put.
+func (a *Adapter) asyncWrite(ctx context.Context, term launch.Terminal, same func(screen) bool, write func() error) error {
+	err := write()
+	for deadline := time.Now().Add(a.opts.Timeout); errors.Is(err, runs.ErrNotSent) && time.Now().Before(deadline); {
+		frame, readErr := term.Frame(ctx)
+		if readErr != nil {
+			return errors.Join(err, readErr)
+		}
+		sc := parse(frame)
+		if asyncModal(sc) {
+			return errors.Join(err, errAsyncModal)
+		}
+		if !same(sc) {
+			return err
+		}
+		err = write()
+	}
+	return err
+}
+
 // hinted reports whether the input box of the last frame of term holds only a
 // hint: Codex draws those faint, and what was typed it does not. Much else is
 // faint too, so only the box is read, the last row with the cursor mark.
-func hinted(ctx context.Context, term launch.Terminal) (bool, error) {
+func hinted(ctx context.Context, term launch.Terminal, sc screen) (bool, error) {
 	solid, err := term.Solid(ctx)
 	if err != nil {
 		return false, err
 	}
 	rows := strings.Split(solid, "\n")
+	if sc.kind == asyncScreen {
+		if sc.cursor == len(sc.options)-1 && len(sc.options) != 0 && sc.input == asyncOther {
+			return sc.row < len(rows) && strings.TrimSpace(rows[sc.row]) == fmt.Sprintf("› %d.", len(sc.options)), nil
+		}
+		line := len(sc.asyncBody) - 1
+		return sc.input == asyncTextHint && line >= 0 && line < len(rows) && strings.TrimSpace(rows[line]) == "", nil
+	}
 	for i := len(rows) - 2; i >= 0; i-- {
 		if row := strings.TrimSpace(rows[i]); strings.HasPrefix(row, cursorMark) {
 			return row == cursorMark && isRule(strings.TrimSpace(rows[i+1])), nil
@@ -740,7 +802,7 @@ func (a *Adapter) Submit(ctx context.Context, _ runs.Run, term launch.Terminal, 
 	sc := parse(frame)
 	empty := sc.kind == composerScreen && sc.input == placeholder
 	if empty {
-		if empty, err = hinted(ctx, term); err != nil {
+		if empty, err = hinted(ctx, term, screen{}); err != nil {
 			return err
 		}
 	}
@@ -774,7 +836,7 @@ func (a *Adapter) Submit(ctx context.Context, _ runs.Run, term launch.Terminal, 
 		// The message may read like the hint of a box still empty.
 		if ready && sc.input == placeholder {
 			var empty bool
-			empty, err = hinted(ctx, term)
+			empty, err = hinted(ctx, term, screen{})
 			if err != nil && !errors.Is(err, runs.ErrNotSent) {
 				return fmt.Errorf("read pasted text: %w", err)
 			}
@@ -817,6 +879,9 @@ func (a *Adapter) Respond(ctx context.Context, run runs.Run, term launch.Termina
 		return err
 	}
 	sc := parse(frame)
+	if req.Async && req.Type == "question" {
+		return a.answerAsync(ctx, run, term, sc, req, answer)
+	}
 	if req.Type == "question" {
 		return a.answer(ctx, run, term, sc, req, answer)
 	}
@@ -894,7 +959,7 @@ func (a *Adapter) live(run runs.Run, req request, sc screen) bool {
 	s := a.places[run.ID]
 	a.mu.Unlock()
 	seen := s.asked(req.ID) != nil
-	s.Scripted = nil
+	s.Scripted, s.Async, s.Offset = nil, nil, 0
 	if run.Lineage != nil && run.Lineage.Kind == runs.Native {
 		// A fork's rollout opens with a copy of the source's, so it is not
 		// recognized by its own kickoff: it is located again, as a fork, which
@@ -932,17 +997,30 @@ func sameDialog(sc screen, req request) bool {
 // each screen, and leaves term bound to the one that shows it there.
 func (a *Adapter) highlight(ctx context.Context, term launch.Terminal, sc screen, target int, wrote *bool,
 	same func(screen) bool) (screen, error) {
+	wait := a.await
+	if sc.kind == asyncScreen {
+		wait = a.awaitAsync
+	}
 	for sc.cursor != target {
 		key, next := "Down", sc.cursor+1
 		if target < sc.cursor {
 			key, next = "Up", sc.cursor-1
 		}
-		if err := term.Keys(ctx, key); err != nil {
+		write := func() error { return term.Keys(ctx, key) }
+		var err error
+		if sc.kind == asyncScreen {
+			err = a.asyncWrite(ctx, term, func(f screen) bool { return same(f) && f.cursor == sc.cursor }, write)
+		} else {
+			err = write()
+		}
+		if err != nil {
+			if errors.Is(err, errAsyncModal) {
+				return sc, errors.Join(errAsyncModal, after(*wrote, err))
+			}
 			return sc, after(*wrote, err)
 		}
 		*wrote = true
-		var err error
-		if sc, err = a.await(ctx, term, func(sc screen) bool { return same(sc) && sc.cursor == next }); err != nil {
+		if sc, err = wait(ctx, term, func(sc screen) bool { return same(sc) && sc.cursor == next }); err != nil {
 			return sc, written(err)
 		}
 	}
@@ -1006,7 +1084,7 @@ func (a *Adapter) answer(ctx context.Context, run runs.Run, term launch.Terminal
 			if err != nil {
 				return written(err)
 			}
-			if empty, err := hinted(ctx, term); err != nil || !empty {
+			if empty, err := hinted(ctx, term, screen{}); err != nil || !empty {
 				return fmt.Errorf("the notes box is not empty: %v: %w", err, launch.ErrUnconfirmed)
 			}
 			if err := term.Paste(ctx, note); err != nil {
@@ -1019,7 +1097,7 @@ func (a *Adapter) answer(ctx context.Context, run runs.Run, term launch.Terminal
 				if sc.input != notesHint {
 					return true
 				}
-				empty, err := hinted(ctx, term)
+				empty, err := hinted(ctx, term, screen{})
 				return err == nil && !empty
 			}); err != nil {
 				return written(err)
@@ -1033,6 +1111,394 @@ func (a *Adapter) answer(ctx context.Context, run runs.Run, term launch.Terminal
 	return nil
 }
 
+type asyncIndex struct {
+	id    string
+	index int
+}
+
+type queuedQuestion struct {
+	key      asyncIndex
+	question question
+}
+
+func asyncQueue(s state) (out []queuedQuestion) {
+	for _, batch := range s.Async {
+		if batch.Outcome != "" {
+			continue
+		}
+		for i, q := range batch.Request.Questions {
+			if batch.Answers[i] == nil && !batch.Submitted[i] {
+				out = append(out, queuedQuestion{asyncIndex{batch.Request.ID, i}, q})
+			}
+		}
+	}
+	return out
+}
+
+var (
+	asyncLinks = regexp.MustCompile(`!?\[([^]\n]+)\]\(([^)\n]+)\)`)
+	asyncSpans = []*regexp.Regexp{
+		regexp.MustCompile("`+`([^`\n]+)`+`"),
+		regexp.MustCompile(`\*\*(.+?)\*\*`),
+		regexp.MustCompile(`__(.+?)__`),
+		regexp.MustCompile(`~~(.+?)~~`),
+		regexp.MustCompile(`\*([^*\n]+)\*`),
+		regexp.MustCompile(`\b_([^_\n]+)_\b`),
+	}
+)
+
+func asyncText(text string) string {
+	text = asyncLinks.ReplaceAllString(text, "$1 ($2)")
+	for _, span := range asyncSpans {
+		text = span.ReplaceAllString(text, "$1")
+	}
+	return squash(text)
+}
+
+func asyncScreenPosition(sc screen, total int) int {
+	if total == 1 {
+		return 0
+	}
+	if sc.number > 0 {
+		return sc.number - 1
+	}
+	for i := len(sc.asyncBody) - 1; i >= 0; i-- {
+		if m := asyncPosition.FindStringSubmatch(strings.TrimSpace(sc.asyncBody[i])); m != nil && m[2] == fmt.Sprint(total) {
+			n, _ := strconv.Atoi(m[1])
+			return n - 1
+		}
+	}
+	return -1
+}
+
+func matchesAsync(sc screen, queue []queuedQuestion, pos int) bool {
+	if sc.kind != asyncScreen || pos < 0 || pos >= len(queue) {
+		return false
+	}
+	q := queue[pos].question
+	if len(q.Options) == 0 {
+		_, ok := asyncFree(sc, q.Question, pos, len(queue))
+		return ok
+	}
+	if sc.number != pos+1 || sc.total != len(queue) || asyncText(q.Question) != squash(strings.Join(sc.questionRows, "\n")) ||
+		len(sc.options) != len(q.Options)+1 {
+		return false
+	}
+	for i, o := range q.Options {
+		if asyncText(o.Label) != squash(sc.options[i].text) {
+			return false
+		}
+	}
+	return sc.cursor == len(q.Options) || sc.options[len(q.Options)].text == asyncOther
+}
+
+// asyncFree finds the verified title of a free-text question directly above
+// the input block. The position marker, when present, binds it to the queue.
+func asyncFree(sc screen, title string, pos, total int) (string, bool) {
+	want := asyncText(title)
+	marker := fmt.Sprintf("%d of %d", pos+1, total)
+	rows := sc.asyncBody
+	var input string
+	found := false
+	for i, row := range rows {
+		if !strings.HasPrefix(row, "  ") || i > 0 && rows[i-1] != "" && strings.TrimSpace(rows[i-1]) != marker {
+			continue
+		}
+		before := i - 1
+		for before >= 0 && rows[before] == "" {
+			before--
+		}
+		if total > 1 && (before < 0 || strings.TrimSpace(rows[before]) != marker) ||
+			total == 1 && before >= 0 && asyncPosition.MatchString(strings.TrimSpace(rows[before])) {
+			continue
+		}
+		for end := i + 1; end+1 < len(rows); end++ {
+			if rows[end] == "" && squash(strings.Join(rows[i:end], "\n")) == want {
+				if found {
+					return "", false
+				}
+				input, found = strings.TrimSpace(strings.Join(rows[end+1:], "\n")), true
+				break
+			}
+		}
+	}
+	return input, found
+}
+
+// clearRecovered clears a draft only if its complete visible text agrees
+// exactly with the question and the text just pasted by Lunar.
+func (a *Adapter) clearRecovered(ctx context.Context, term launch.Terminal, title, text string) {
+	want := "> " + title + "\n\n" + text
+	sc, err := a.await(ctx, term, func(sc screen) bool {
+		if asyncModal(sc) {
+			return true
+		}
+		if sc.kind != composerScreen || sc.asyncCount != 0 || len(sc.inputRows) == 0 {
+			return false
+		}
+		rows := slices.Clone(sc.inputRows)
+		rows[0] = strings.TrimPrefix(rows[0], "› ")
+		for i := 1; i < len(rows); i++ {
+			rows[i] = strings.TrimPrefix(rows[i], "  ")
+		}
+		return strings.Join(rows, "\n") == want
+	})
+	if err == nil && sc.kind == composerScreen {
+		if term.Keys(ctx, "C-c") == nil {
+			_, _ = term.Frame(ctx)
+		}
+	}
+}
+
+func (a *Adapter) asyncState(run runs.Run) (state, bool) {
+	a.mu.Lock()
+	s := a.places[run.ID]
+	s.Scripted = nil
+	s.Async = slices.Clone(s.Async)
+	for i := range s.Async {
+		q := &s.Async[i]
+		q.Answers = slices.Clone(q.Answers)
+		q.Submitted = slices.Clone(q.Submitted)
+		for j := range q.Submitted {
+			q.Submitted[j] = q.Submitted[j] || a.asyncSent[run.ID][asyncIndex{q.Request.ID, j}]
+		}
+	}
+	a.mu.Unlock()
+	if s.Session == "" || s.Path == "" {
+		return state{}, false
+	}
+	err := (&recorder{state: &s}).read()
+	return s, err == nil
+}
+
+func (a *Adapter) tookAsync(run runs.Run, key asyncIndex) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.asyncSent[run.ID] == nil {
+		a.asyncSent[run.ID] = make(map[asyncIndex]bool)
+	}
+	a.asyncSent[run.ID][key] = true
+}
+
+func asyncTargets(req request, a launch.Answer) ([]int, error) {
+	if len(a.Answers) != len(req.Questions) {
+		return nil, fmt.Errorf("each question needs an answer: %w", runs.ErrNotSent)
+	}
+	targets := make([]int, len(req.Questions))
+	for i, reply := range a.Answers {
+		q := req.Questions[i]
+		text := strings.TrimSpace(reply.Text)
+		target := -1
+		switch {
+		case strings.ContainsFunc(reply.Text, func(r rune) bool { return unicode.IsControl(r) && r != '\n' }):
+		case len(reply.Selected) == 0 && text != "":
+			target = len(q.Options)
+		case len(reply.Selected) == 1 && text == "":
+			target = slices.IndexFunc(q.Options, func(c choice) bool { return c.Label == reply.Selected[0] })
+		}
+		if target < 0 {
+			return nil, fmt.Errorf("question %d requires one option or free text: %w", i+1, runs.ErrNotSent)
+		}
+		targets[i] = target
+	}
+	return targets, nil
+}
+
+func (a *Adapter) answerAsync(ctx context.Context, run runs.Run, term launch.Terminal, sc screen, req request, answer launch.Answer) (err error) {
+	targets, err := asyncTargets(req, answer)
+	if err != nil {
+		return err
+	}
+	s, ok := a.asyncState(run)
+	queue := asyncQueue(s)
+	for i := range req.Questions {
+		if !ok || !slices.ContainsFunc(queue, func(q queuedQuestion) bool { return q.key == (asyncIndex{req.ID, i}) }) {
+			return fmt.Errorf("the question is no longer pending: %w", runs.ErrNotSent)
+		}
+	}
+	wrote := false
+	// Verify the whole queue after reading the frame. A new call or a removal
+	// in the rollout can invalidate the displayed position before a key.
+	match := func(current screen, position int) bool {
+		if !matchesAsync(current, queue, position) {
+			return false
+		}
+		fresh, ok := a.asyncState(run)
+		return ok && slices.EqualFunc(asyncQueue(fresh), queue, func(a, b queuedQuestion) bool { return a.key == b.key })
+	}
+	sameInput := func(f screen) bool {
+		if sc.kind == composerScreen {
+			return f.kind == composerScreen && f.asyncCount == sc.asyncCount && f.openKey == sc.openKey &&
+				slices.Equal(f.inputRows, sc.inputRows)
+		}
+		pos := asyncScreenPosition(sc, len(queue))
+		if !match(f, pos) || f.cursor != sc.cursor || f.asyncSubmit != sc.asyncSubmit ||
+			f.closeKey != sc.closeKey || f.nextKey != sc.nextKey {
+			return false
+		}
+		q := queue[pos].question
+		if len(q.Options) == 0 {
+			before, _ := asyncFree(sc, q.Question, pos, len(queue))
+			after, _ := asyncFree(f, q.Question, pos, len(queue))
+			return before == after
+		}
+		return f.input == sc.input
+	}
+	step := func(key string, check func(screen) bool) error {
+		if key == "" {
+			return fmt.Errorf("unsupported question key: %w", runs.ErrNotSent)
+		}
+		if err := a.asyncWrite(ctx, term, sameInput, func() error { return term.Keys(ctx, key) }); err != nil {
+			return err
+		}
+		wrote = true
+		var err error
+		sc, err = a.awaitAsync(ctx, term, check)
+		return err
+	}
+	closeQueue := func() error {
+		for sc.kind == asyncScreen {
+			pos := asyncScreenPosition(sc, len(queue))
+			if !match(sc, pos) {
+				return runs.ErrNotSent
+			}
+			if err := step(sc.closeKey, func(next screen) bool {
+				if pos == 0 {
+					return next.kind == composerScreen && next.asyncCount == len(queue)
+				}
+				return match(next, pos-1)
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	defer func() {
+		if err != nil {
+			// Read again after a failed wait. Close only a queue we can still
+			// identify. A different pane or approval receives no keys.
+			if wrote && !asyncModal(sc) && !errors.Is(err, errAsyncModal) {
+				if frame, frameErr := term.Frame(ctx); frameErr == nil {
+					sc = parse(frame)
+					_ = closeQueue()
+				}
+			}
+			err = after(wrote, err)
+		}
+	}()
+	switch sc.kind {
+	case composerScreen:
+		if sc.asyncCount != len(queue) || sc.openKey == "" {
+			return runs.ErrNotSent
+		}
+		if err := step(sc.openKey, func(next screen) bool { return match(next, 0) }); err != nil {
+			return err
+		}
+	case asyncScreen:
+		if !sc.asyncSubmit || !match(sc, asyncScreenPosition(sc, len(queue))) {
+			return runs.ErrNotSent
+		}
+	default:
+		return runs.ErrNotSent
+	}
+	for i, target := range targets {
+		key := asyncIndex{req.ID, i}
+		pos := slices.IndexFunc(queue, func(q queuedQuestion) bool { return q.key == key })
+		for current := asyncScreenPosition(sc, len(queue)); current != pos; current = asyncScreenPosition(sc, len(queue)) {
+			move, next := sc.nextKey, current+1
+			if current > pos {
+				move, next = sc.closeKey, current-1
+			}
+			if err := step(move, func(frame screen) bool { return match(frame, next) }); err != nil {
+				return err
+			}
+		}
+		on := func(f screen) bool { return f.asyncSubmit && match(f, pos) }
+		if !on(sc) {
+			return runs.ErrNotSent
+		}
+		q := req.Questions[i]
+		if len(q.Options) != 0 {
+			sc, err = a.highlight(ctx, term, sc, target, &wrote, on)
+			if err != nil {
+				return err
+			}
+		}
+		text := strings.TrimSpace(answer.Answers[i].Text)
+		if text != "" {
+			pasteScreen := sc
+			occupied := false
+			if err := a.asyncWrite(ctx, term, func(f screen) bool {
+				pasteScreen = f
+				return !occupied && sameInput(f)
+			}, func() error {
+				if len(q.Options) == 0 {
+					pasteScreen.input, pasteScreen.asyncInput = asyncFree(pasteScreen, q.Question, pos, len(queue))
+				}
+				empty, err := hinted(ctx, term, pasteScreen)
+				if err != nil {
+					return err
+				}
+				if !empty {
+					occupied = true
+					return fmt.Errorf("the answer box is not empty: %w", runs.ErrNotSent)
+				}
+				return term.Paste(ctx, text)
+			}); err != nil {
+				return err
+			}
+			wrote = true
+			sc, err = a.awaitAsync(ctx, term, func(f screen) bool {
+				if len(q.Options) == 0 {
+					f.input, f.asyncInput = asyncFree(f, q.Question, pos, len(queue))
+				}
+				if !on(f) || !f.asyncInput || !holds(f.input, text) {
+					return false
+				}
+				if f.input != asyncOther && f.input != asyncTextHint {
+					return true
+				}
+				empty, err := hinted(ctx, term, f)
+				return err == nil && !empty
+			})
+			if err != nil {
+				if !asyncModal(sc) {
+					a.clearRecovered(ctx, term, q.Question, text)
+				}
+				return err
+			}
+		}
+		remaining := slices.Delete(slices.Clone(queue), pos, pos+1)
+		if err := a.asyncWrite(ctx, term, sameInput, func() error { return term.Keys(ctx, "Enter") }); err != nil {
+			if text != "" && !errors.Is(err, errAsyncModal) {
+				a.clearRecovered(ctx, term, q.Question, text)
+			}
+			return err
+		}
+		wrote = true
+		sc, err = a.awaitAsync(ctx, term, func(f screen) bool {
+			if len(remaining) == 0 {
+				return f.kind == composerScreen && f.asyncCount == 0
+			}
+			return matchesAsync(f, remaining, pos%len(remaining))
+		})
+		if err != nil {
+			return err
+		}
+		fresh, ok := a.asyncState(run)
+		batch := fresh.async(key.id)
+		if !ok || batch == nil || batch.Outcome != "" && batch.Answers[i] == nil {
+			if text != "" {
+				a.clearRecovered(ctx, term, q.Question, text)
+			}
+			return launch.ErrUnconfirmed
+		}
+		a.tookAsync(run, key)
+		queue = remaining
+	}
+	return closeQueue()
+}
+
 // End implements launch.Adapter.
 func (a *Adapter) End(_ context.Context, run runs.Run) error {
 	a.mu.Lock()
@@ -1040,5 +1506,6 @@ func (a *Adapter) End(_ context.Context, run runs.Run) error {
 	delete(a.places, run.ID)
 	delete(a.left, run.ID)
 	delete(a.presses, run.ID)
+	delete(a.asyncSent, run.ID)
 	return nil
 }

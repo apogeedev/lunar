@@ -50,9 +50,10 @@ type payload struct {
 	Output    json.RawMessage `json:"output"`
 
 	// event_msg
-	TurnID  string `json:"turn_id"`
-	Message string `json:"message"`
-	Item    *item  `json:"item"`
+	TurnID    string `json:"turn_id"`
+	Message   string `json:"message"`
+	Item      *item  `json:"item"`
+	WillRetry *bool  `json:"will_retry"`
 	// Reason is why a turn was aborted.
 	Reason string `json:"reason"`
 	// Error is why a turn failed. It is decoded apart, as a shape not known here
@@ -73,8 +74,13 @@ func (p payload) failure() string {
 }
 
 type item struct {
-	Type    string `json:"type"`
-	ID      string `json:"id"`
+	Type      string `json:"type"`
+	ID        string `json:"id"`
+	Delivery  string `json:"delivery"`
+	Questions []struct {
+		Title   string   `json:"title"`
+		Options []string `json:"options"`
+	} `json:"questions"`
 	Content []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
@@ -154,6 +160,7 @@ type choice struct {
 type request struct {
 	ID        string     `json:"id"`
 	Type      string     `json:"type"`
+	Async     bool       `json:"async,omitempty"`
 	Title     string     `json:"title,omitempty"`
 	Command   string     `json:"command,omitempty"`
 	Questions []question `json:"questions,omitempty"`
@@ -362,6 +369,16 @@ func (d shown) ran(i *item) bool {
 }
 
 // state is the adapter's cursor.
+const asyncTool = "request_user_input_async"
+
+type asyncRequest struct {
+	Request   request         `json:"request"`
+	Answers   []*launch.Reply `json:"answers"`
+	Submitted []bool          `json:"submitted,omitempty"`
+	First     int64           `json:"first,omitempty"`
+	Outcome   string          `json:"outcome,omitempty"`
+}
+
 type state struct {
 	// Home is the Codex directory the rollout is looked for in.
 	Home string `json:"home,omitempty"`
@@ -379,8 +396,11 @@ type state struct {
 	// Shown are the open calls whose result an item already gave.
 	Shown []string `json:"shown,omitempty"`
 	// Asking is the open request_user_input, and Asked that it was published.
-	Asking *request `json:"asking,omitempty"`
-	Asked  bool     `json:"asked,omitempty"`
+	Asking           *request          `json:"asking,omitempty"`
+	Asked            bool              `json:"asked,omitempty"`
+	Async            []asyncRequest    `json:"async,omitempty"`
+	AsyncCalls       map[string]string `json:"asyncCalls,omitempty"`
+	MissingQuestions bool              `json:"missingQuestions,omitempty"`
 	// Dialog is the request of the approval or selection on screen, and
 	// Answered the one that left it, until its result says how it went. Bound
 	// and AnsweredCall are the calls they are about, and Fingerprint what the
@@ -492,6 +512,13 @@ func (r *recorder) response(p payload) {
 		}
 	case "function_call", "custom_tool_call":
 		r.goesOn()
+		if p.Name == asyncTool {
+			if s.AsyncCalls == nil {
+				s.AsyncCalls = make(map[string]string)
+			}
+			s.AsyncCalls[p.CallID] = p.Arguments
+			return
+		}
 		s.Calls = append(s.Calls, opened(p, s.Cwd))
 		if p.Name == "request_user_input" {
 			var args struct {
@@ -524,6 +551,17 @@ func (r *recorder) response(p payload) {
 		s.Scripted = slices.DeleteFunc(s.Scripted, func(d shown) bool { return d.Call == p.CallID && d.Found == "" })
 		var output any
 		_ = json.Unmarshal(p.Output, &output)
+		if args, ok := s.AsyncCalls[p.CallID]; ok {
+			delete(s.AsyncCalls, p.CallID)
+			if s.async(p.CallID) != nil {
+				return
+			}
+			var input any = args
+			_ = json.Unmarshal([]byte(args), &input)
+			r.add("tool_call", object{"id": p.CallID, "name": asyncTool, "input": input})
+			r.add("tool_result", object{"id": p.CallID, "output": output, "error": true})
+			return
+		}
 		if s.Asking != nil && s.Asking.ID == p.CallID {
 			r.answered(output)
 			return
@@ -642,11 +680,13 @@ func (r *recorder) answered(output any) {
 // nothing, however valid they are.
 func (a *Adapter) Check(sent launch.Answer, resolved json.RawMessage) json.RawMessage {
 	var got struct {
+		Async   bool
+		Outcome string
 		ID      string         `json:"id"`
 		Answers []launch.Reply `json:"answers"`
 	}
 	// An answer that names no choice leaves open which one was pressed for it.
-	if json.Unmarshal(resolved, &got) != nil || got.Answers == nil || sent.Answers == nil && sent.Outcome != "" {
+	if json.Unmarshal(resolved, &got) != nil || got.Async || got.Outcome == "withdrawn" || got.Answers == nil || sent.Answers == nil && sent.Outcome != "" {
 		return resolved
 	}
 	same := func(want, got launch.Reply) bool {
@@ -663,6 +703,7 @@ func (a *Adapter) Check(sent launch.Answer, resolved json.RawMessage) json.RawMe
 func (r *recorder) event(p payload) {
 	switch p.Type {
 	case "task_started":
+		r.withdrawAsync()
 		// The dialogs of the turn before are gone, whatever the last screen showed.
 		for _, p := range slices.Clone(r.state.Presses) {
 			if p.Aborted {
@@ -672,6 +713,8 @@ func (r *recorder) event(p payload) {
 		r.state.Presses = nil
 		r.add(runs.EventStatus, object{"state": "working"})
 	case "task_complete", "turn_aborted":
+		r.withdrawAsync()
+		r.state.AsyncCalls = nil
 		// No call or dialog outlives its turn.
 		if r.state.Asking != nil {
 			r.answered(nil)
@@ -692,6 +735,9 @@ func (r *recorder) event(p payload) {
 		}
 		r.add(runs.EventStatus, status)
 	case "error", "stream_error":
+		if p.Type == "error" && (p.WillRetry == nil || !*p.WillRetry) {
+			r.withdrawAsync()
+		}
 		if p.Message != "" {
 			r.state.Noticed = p.Message
 			r.add("notice", object{"text": p.Message})
@@ -710,6 +756,10 @@ func (r *recorder) item(i *item) {
 		r.user(i)
 	case "AgentMessage":
 		r.goesOn()
+		if i.Delivery == "async" && len(i.Questions) > 0 {
+			r.askAsync(i)
+			return
+		}
 		r.add("message", object{"id": i.ID, "role": "assistant", "text": i.text()})
 	case "CommandExecution":
 		command := shellless(i.Command)
@@ -1059,6 +1109,13 @@ const handoffReceipt = "The earlier conversation was sent along with this messag
 // user records a message Codex received, which is what acknowledges a send.
 func (r *recorder) user(i *item) {
 	text := i.text()
+	if readable, envelope := r.replyAsync(text); envelope {
+		if readable != "" {
+			r.add("message", object{"id": i.ID, "role": "user", "text": readable})
+		}
+		return
+	}
+	r.withdrawAsync()
 	shown := text
 	// The first turn also carries Lunar's context, which is not the user's.
 	// It is left out of the record; a handoff leaves a receipt in its place.
@@ -1072,6 +1129,130 @@ func (r *recorder) user(i *item) {
 	r.records = append(r.records, launch.Record{
 		SourceKey: fmt.Sprintf("codex:%s:%s:user", r.state.Session, r.key), Kind: "message", Payload: raw,
 		Accepts: text, Trimmed: true})
+}
+
+func (s *state) async(id string) *asyncRequest {
+	for i := range s.Async {
+		if s.Async[i].Request.ID == id {
+			return &s.Async[i]
+		}
+	}
+	return nil
+}
+
+func (r *recorder) askAsync(i *item) {
+	if i.ID == "" || r.state.async(i.ID) != nil {
+		return
+	}
+	req := request{ID: i.ID, Type: "question", Async: true}
+	for _, q := range i.Questions {
+		question := question{Question: q.Title}
+		// Match the choices Codex actually puts in its question queue.
+		for _, label := range q.Options[:min(len(q.Options), 32)] {
+			if len(label) <= 512 {
+				question.Options = append(question.Options, choice{Label: label})
+			}
+		}
+		req.Questions = append(req.Questions, question)
+	}
+	r.state.Async = append(r.state.Async, asyncRequest{
+		Request: req, Answers: make([]*launch.Reply, len(req.Questions)),
+		Submitted: make([]bool, len(req.Questions)),
+	})
+	r.add(runs.EventRequest, req)
+}
+
+func (r *recorder) resolveAsync(q *asyncRequest, outcome string) {
+	q.Outcome = outcome
+	r.addAs("codex:"+r.state.Session+":async:"+q.Request.ID+":"+outcome, runs.EventResolved,
+		object{"id": q.Request.ID, "outcome": outcome, "answers": q.Answers, "async": true})
+}
+
+// lookAsync needs two consecutive composer frames once the rollout has had
+// time to appear on screen. Answers visibly taken wait for the rollout.
+func (r *recorder) lookAsync(sc screen, now int64) {
+	s := r.state
+	missing := sc.kind == composerScreen && sc.asyncCount == 0
+	for i := range s.Async {
+		q := &s.Async[i]
+		if q.Outcome != "" {
+			continue
+		}
+		if q.First == 0 {
+			q.First = now
+		}
+		if missing && s.MissingQuestions && now-q.First >= 750 {
+			for j, a := range q.Answers {
+				if a == nil && !q.Submitted[j] {
+					r.resolveAsync(q, "withdrawn")
+					break
+				}
+			}
+		}
+	}
+	s.MissingQuestions = missing
+}
+
+func (r *recorder) withdrawAsync() {
+	for i := range r.state.Async {
+		if q := &r.state.Async[i]; q.Outcome == "" {
+			r.resolveAsync(q, "withdrawn")
+		}
+	}
+	r.state.MissingQuestions = false
+}
+
+func (r *recorder) replyAsync(text string) (readable string, envelope bool) {
+	body, ok := strings.CutPrefix(strings.TrimSpace(text), "<send_user_message_question_reply>")
+	if !ok {
+		return "", false
+	}
+	body, ok = strings.CutSuffix(body, "</send_user_message_question_reply>")
+	var replies []struct {
+		Answer   string
+		Question string
+		ItemID   string `json:"questionItemId"`
+	}
+	if !ok || json.Unmarshal([]byte(body), &replies) != nil || len(replies) == 0 {
+		return text, true
+	}
+	var unknown []string
+	for _, reply := range replies {
+		id, index := asyncReplyID(reply.ItemID)
+		q := r.state.async(id)
+		if q == nil || index < 0 || index >= len(q.Answers) {
+			unknown = append(unknown, "> "+reply.Question+"\n\n"+reply.Answer)
+			continue
+		}
+		r.recordAsyncReply(q, index, reply.Answer)
+	}
+	return strings.Join(unknown, "\n\n"), true
+}
+
+func (r *recorder) recordAsyncReply(q *asyncRequest, index int, text string) {
+	if q.Answers[index] != nil {
+		return
+	}
+	answer := launch.Reply{Selected: []string{}, Text: text}
+	if slices.ContainsFunc(q.Request.Questions[index].Options, func(o choice) bool { return o.Label == text }) {
+		answer.Selected, answer.Text = []string{text}, ""
+	}
+	q.Answers[index] = &answer
+	if !slices.Contains(q.Answers, nil) {
+		r.resolveAsync(q, "answered")
+	}
+}
+
+func asyncReplyID(text string) (string, int) {
+	var parts []json.RawMessage
+	var tool, id string
+	var index *int
+	if json.Unmarshal([]byte(text), &parts) != nil || len(parts) != 3 ||
+		json.Unmarshal(parts[0], &tool) != nil || tool != asyncTool ||
+		json.Unmarshal(parts[1], &id) != nil || json.Unmarshal(parts[2], &index) != nil || index == nil {
+		return "", -1
+	}
+	return id, *index
 }
 
 func patch(changes map[string]change) string {

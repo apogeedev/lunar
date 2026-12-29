@@ -282,7 +282,7 @@ func (c *Controller) respondRemote(ctx context.Context, run *runs.Run, requestID
 	if requestID == "" {
 		return ErrStale
 	}
-	if _, err := c.current(ctx, run.ID, requestID); err != nil {
+	if _, err := c.responseRequest(ctx, *run, requestID); err != nil {
 		return err
 	}
 	answer, err := json.Marshal(a)

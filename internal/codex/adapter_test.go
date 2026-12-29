@@ -237,7 +237,8 @@ func (p *pane) Frame(context.Context) (string, error) {
 func (p *pane) Solid(context.Context) (string, error) {
 	frame, typed := strings.CutSuffix(p.frames[0], real)
 	if !typed {
-		frame = strings.NewReplacer("› "+placeholder+"\n", "›\n", "› "+notesHint+"\n", "›\n").Replace(frame)
+		frame = strings.NewReplacer("› "+placeholder+"\n", "›\n", "› "+notesHint+"\n", "›\n",
+			". Other\n", ".\n", "  Type your answer\n", "\n").Replace(frame)
 	}
 	return frame, nil
 }
@@ -2283,5 +2284,226 @@ func TestSelectionIsStillClosed(t *testing.T) {
 	f.press(req, frame, "No", 500)
 	if _, _, resolved := f.see(composerFrame(placeholder), aborted); !slices.Equal(resolved, []string{req.ID + " closed"}) || f.named[req.ID] != "" {
 		t.Fatal(resolved, f.named)
+	}
+}
+
+// Codex 0.179.0 frames from the stand-in model, with transcript rows omitted.
+func asyncComposer(count int, key, draft string) string {
+	prefix := ""
+	if count > 0 {
+		noun := "questions"
+		if count == 1 {
+			noun = "question"
+		}
+		prefix = fmt.Sprintf("  ? %d %s\n    %s to answer\n\n", count, noun, key)
+	}
+	return prefix + rule + "\n› " + draft + "\n" + rule + "\n  GPT-5.5 low · /work/repo\n  ← for agents · ? for shortcuts\n"
+}
+
+const asyncFirst = `
+  1 of 3
+  Which format?
+
+  › 1. PDF
+    2. HTML
+    3. Other
+
+  enter submit   ⌃] skip   ⇧→ main prompt   ⇧← next question
+`
+
+const asyncSecond = `
+  1 of 2
+  Which detail?
+
+  › 1. Brief
+    2. Full
+    3. Other
+
+  enter submit   ⌃] skip   ⇧→ main prompt   ⇧← next question
+`
+
+const asyncFreeFrame = `
+  2 of 2
+
+  What else?
+
+  Type your answer
+
+  enter submit   ⌃] skip   ⇧→ prev question
+`
+
+const asyncCall = `{"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask","arguments":"{}"}}`
+const asyncItem = `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"ask","delivery":"async","questions":[{"title":"Which **format**?","options":["PDF","HTML"]},{"title":"Which detail?","options":["Brief","Full"]},{"title":"What else?"}],"content":[{"type":"Text","text":"Question copy"}]}}}`
+const asyncAccepted = `{"type":"response_item","payload":{"type":"function_call_output","call_id":"ask","output":"{\"accepted\":true}"}}`
+
+func asyncReply(t *testing.T, id string, index int, text string) string {
+	t.Helper()
+	key, _ := json.Marshal([]any{asyncTool, id, index})
+	replies, _ := json.Marshal([]object{{"answer": text, "question": "truncated title", "questionItemId": string(key)}})
+	envelope := "<send_user_message_question_reply>\n" + string(replies) + "\n</send_user_message_question_reply>"
+	line, _ := json.Marshal(object{"type": "event_msg", "payload": object{"type": "item_completed", "item": object{
+		"type": "UserMessage", "content": []object{{"type": "text", "text": envelope}},
+	}}})
+	return string(line)
+}
+
+func addRollout(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAsyncQuestionRollout(t *testing.T) {
+	home, now := t.TempDir(), time.Now()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: now}
+	path := rollout(t, home, "session", "/work/repo", "x-1", now, asyncCall)
+	a := New(Options{Home: home})
+	a.now = func() time.Time { return now }
+	seen := observe(t, a, run, "", "")
+	if len(seen.Records) != 2 {
+		t.Fatal(seen.Records)
+	}
+	addRollout(t, path, asyncItem, asyncAccepted, asyncReply(t, "ask", 0, "HTML"),
+		`{"type":"event_msg","payload":{"type":"stream_error","message":"retrying","will_retry":true}}`)
+	seen = observe(t, a, run, asyncComposer(2, "⇧←", placeholder), seen.Cursor)
+	if got := string(seen.Records[0].Payload); len(seen.Records) != 2 || seen.Records[0].Kind != runs.EventRequest ||
+		!strings.Contains(got, `"async":true`) || !strings.Contains(got, `"label":"HTML"`) {
+		t.Fatal(seen.Records)
+	}
+	// A restart between screen observations retains the recorded partial reply.
+	a = New(Options{Home: home})
+	a.now = func() time.Time { return now.Add(time.Second) }
+	seen = observe(t, a, run, asyncComposer(0, "", placeholder), seen.Cursor)
+	if len(seen.Records) != 0 {
+		t.Fatal("one missing summary withdrew the questions", seen.Records)
+	}
+	seen = observe(t, a, run, asyncComposer(0, "", placeholder), seen.Cursor)
+	if len(seen.Records) != 1 || !strings.Contains(string(seen.Records[0].Payload),
+		`"answers":[{"selected":["HTML"]},null,null],"async":true,"id":"ask","outcome":"withdrawn"`) {
+		t.Fatal("withdrawal lost its partial reply", seen.Records)
+	}
+	addRollout(t, path, asyncReply(t, "ask", 1, "Brief"), asyncReply(t, "ask", 2, "/custom\nanswer"),
+		asyncReply(t, "unknown", 0, "Readable"),
+		strings.ReplaceAll(asyncCall, "\"ask\"", "\"rejected\""),
+		`{"type":"response_item","payload":{"type":"function_call_output","call_id":"rejected","output":"rejected"}}`)
+	seen = observe(t, a, run, "", seen.Cursor)
+	if len(seen.Records) != 4 {
+		t.Fatal(seen.Records)
+	}
+	if got := string(seen.Records[0].Payload); !strings.Contains(got, `"outcome":"answered"`) ||
+		!strings.Contains(got, `{"selected":[],"text":"/custom\nanswer"}`) {
+		t.Fatal(got)
+	}
+	if r := seen.Records[1]; r.Kind != "message" || r.Accepts != "" ||
+		!strings.Contains(string(r.Payload), "Readable") || strings.Contains(string(r.Payload), "questionItemId") {
+		t.Fatal(r)
+	}
+	if seen.Records[2].Kind != "tool_call" || seen.Records[3].Kind != "tool_result" ||
+		!strings.Contains(string(seen.Records[3].Payload), `"error":true`) {
+		t.Fatal(seen.Records)
+	}
+}
+
+func TestAsyncQuestionKeys(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
+	rollout(t, home, "session", "/work/repo", "x-1", run.CreatedAt, asyncCall, asyncItem, asyncAccepted)
+	collapsed := asyncComposer(3, "⇧←", "my existing draft")
+	html := strings.NewReplacer("› 1. PDF", "  1. PDF", "  2. HTML", "› 2. HTML").Replace(asyncFirst)
+	other := strings.NewReplacer("› 1. Brief", "  1. Brief", "  3. Other", "› 3. Other").Replace(asyncSecond)
+	free := strings.ReplaceAll(asyncFreeFrame, "  2 of 2\n\n", "")
+	free = strings.ReplaceAll(free, "prev question", "main prompt")
+	answer := launch.Answer{Answers: []launch.Reply{{Selected: []string{"HTML"}}, {Text: "!other\nnext"}, {Text: "/free\nnext"}}}
+	a := New(Options{Home: home, Timeout: 40 * time.Millisecond})
+	seen := observe(t, a, run, collapsed, "")
+	req := seen.Records[len(seen.Records)-1].Payload
+	if sc := parse(asyncFreeFrame); sc.kind != asyncScreen || asyncScreenPosition(sc, 2) != 1 {
+		t.Fatalf("free text frame: %+v", sc)
+	}
+	for _, tc := range []struct {
+		name   string
+		frames []string
+		writes []string
+		ok     bool
+	}{
+		{"all",
+			[]string{collapsed, asyncFirst, html, asyncSecond,
+				strings.NewReplacer("› 1. Brief", "  1. Brief", "  2. Full", "› 2. Full").Replace(asyncSecond),
+				other, strings.Replace(other, "3. Other", "3. !other\n       next", 1),
+				free, strings.Replace(free, "Type your answer", "/free\n  next", 1), asyncComposer(0, "", "my existing draft")},
+			[]string{"S-Left", "Down", "Enter", "Down", "Down", "paste:!other\nnext", "Enter", "paste:/free\nnext", "Enter"}, true},
+		{"remapped", []string{asyncComposer(3, "f8", placeholder)}, nil, false},
+		{"changed", []string{strings.Replace(asyncFirst, "Which format?", "Different title?", 1)}, nil, false},
+		{"wrong position", []string{strings.Replace(asyncFirst, "1 of 3", "1 of 4", 1)}, nil, false},
+		{"approval midway", []string{collapsed, asyncFirst, approvalFrame(0)}, []string{"S-Left", "Down"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(Options{Home: home, Timeout: 40 * time.Millisecond})
+			observe(t, a, run, tc.frames[0], seen.Cursor)
+			p := &pane{frames: tc.frames}
+			err := a.Respond(ctx, run, p, req, answer)
+			if tc.ok != (err == nil) || !slices.Equal(p.writes, tc.writes) || err != nil &&
+				(errors.Is(err, runs.ErrNotSent) != (len(tc.writes) == 0)) {
+				t.Fatalf("writes %q, err %v", p.writes, err)
+			}
+		})
+	}
+}
+
+func TestClearRecoveredAsyncDraft(t *testing.T) {
+	ctx := context.Background()
+	a := New(Options{Timeout: time.Millisecond})
+	frame := func(text string) string { return asyncComposer(0, "", text) }
+	for _, tc := range []struct {
+		draft string
+		want  []string
+	}{
+		{"> What else?\n\n  /one\n    two", []string{"C-c"}},
+		{"Keep this draft\n\n  > What else?\n\n  /one\n    two", nil},
+		{"> What else?\n\n  /one\n  two", nil},
+	} {
+		p := &pane{frames: []string{frame(tc.draft), frame(placeholder)}}
+		a.clearRecovered(ctx, p, "What else?", "/one\n  two")
+		if !slices.Equal(p.writes, tc.want) {
+			t.Errorf("draft %q: got keys %q, want %q", tc.draft, p.writes, tc.want)
+		}
+	}
+}
+
+func TestAsyncQuestionWithdrawsOnTurnExit(t *testing.T) {
+	for name, exit := range map[string]string{
+		"complete":         `{"type":"event_msg","payload":{"type":"task_complete"}}`,
+		"interrupt":        `{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}`,
+		"error":            `{"type":"event_msg","payload":{"type":"error","message":"Failed","will_retry":false}}`,
+		"ordinary message": `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"next","content":[{"type":"text","text":"next prompt"}]}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, now := t.TempDir(), time.Now()
+			run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: now}
+			path := rollout(t, home, "session", "/work/repo", "x-1", now, asyncCall, asyncItem, asyncAccepted,
+				asyncReply(t, "ask", 0, "HTML"))
+			a := New(Options{Home: home})
+			before := observe(t, a, run, asyncComposer(2, "⇧←", placeholder), "")
+			addRollout(t, path, exit)
+			after := observe(t, a, run, asyncComposer(2, "⇧←", placeholder), before.Cursor)
+			if len(after.Records) == 0 || after.Records[0].Kind != runs.EventResolved ||
+				!strings.Contains(string(after.Records[0].Payload), `"answers":[{"selected":["HTML"]},null,null]`) ||
+				!strings.Contains(string(after.Records[0].Payload), `"outcome":"withdrawn"`) {
+				t.Fatal(after.Records)
+			}
+			p := &pane{frames: []string{asyncComposer(2, "⇧←", placeholder)}}
+			err := a.Respond(context.Background(), run, p, before.Records[len(before.Records)-1].Payload,
+				launch.Answer{Answers: []launch.Reply{{Text: "A"}, {Text: "B"}, {Text: "C"}}})
+			if !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+				t.Fatalf("stale answer: %v, keys %v", err, p.writes)
+			}
+		})
 	}
 }

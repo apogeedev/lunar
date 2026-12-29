@@ -581,12 +581,15 @@ func (m *Manager) SentAnswer(ctx context.Context, runID, requestID string) ([]by
 }
 
 // ExpireAnswers records as unknown the answers sent before t that still await
-// the runtime.
+// the runtime. Async question replies are recorded at the next model step,
+// which can be delayed by a long-running tool.
 func (m *Manager) ExpireAnswers(ctx context.Context, runID string, t time.Time) error {
 	_, err := m.store.change(ctx, `UPDATE answers SET state = ?, error = 'no_acknowledgment'
 		WHERE run_id = ? AND state = ? AND request_id IN
-			(SELECT request_id FROM sent_answers WHERE run_id = ? AND sent_at < ?)`,
-		Unknown, runID, Sending, runID, t.UnixMilli())
+			(SELECT request_id FROM sent_answers WHERE run_id = ? AND sent_at < ?)
+		AND NOT EXISTS (SELECT 1 FROM events WHERE run_id = answers.run_id AND kind = ?
+			AND json_extract(payload, '$.id') = answers.request_id AND json_extract(payload, '$.async') = 1)`,
+		Unknown, runID, Sending, runID, t.UnixMilli(), EventRequest)
 	return err
 }
 

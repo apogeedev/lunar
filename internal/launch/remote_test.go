@@ -2,6 +2,7 @@ package launch
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/apogeedev/lunar/internal/remote"
@@ -62,4 +63,64 @@ type noRemote struct {
 func (h noRemote) Act(context.Context, runs.Run, runs.Decision) (runs.Run, error) {
 	h.t.Error("a decision on a local run was sent to a machine")
 	return runs.Run{}, nil
+}
+
+type remoteAnswer struct {
+	RemoteHost
+	decisions []runs.Decision
+}
+
+func (h *remoteAnswer) Act(_ context.Context, run runs.Run, d runs.Decision) (runs.Run, error) {
+	h.decisions = append(h.decisions, d)
+	return run, nil
+}
+
+func TestRemoteAsyncQuestions(t *testing.T) {
+	f := newFixture(t, "")
+	ctx := context.Background()
+	host := &remoteAnswer{}
+	f.c.opts.Remote = host
+	where := runs.RemoteTarget{Installation: "i1", Machine: "m1", Target: "t1", Label: "lab", Cwd: f.folder.Path}
+	run, err := f.m.ReserveRemote(ctx, runs.Spec{CardID: f.card.ID, Runtime: "codex"}, where, "k", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := remote.RunStatus{Run: run.Remote.Ref(run.ID), State: remote.RunReady, Operation: run.Remote.Operation}
+	_, _, err = f.m.Append(ctx, run.ID, "request", runs.EventRequest,
+		[]byte(`{"id":"q","type":"question","async":true,"questions":[{"question":"Format?"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish := func(questions string) {
+		t.Helper()
+		st.Prompts.Questions = questions
+		if _, err := f.m.ObserveRemote(ctx, run.ID, "relay1", st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reply := Answer{Answers: []Reply{{Text: "HTML"}}}
+	publish("")
+	if v := f.view(run.ID); len(v.Questions) != 0 || v.Request != nil {
+		t.Fatalf("relay without async support: %+v", v)
+	}
+	if err := f.c.Respond(ctx, run.ID, "q", reply); !errors.Is(err, ErrStale) {
+		t.Fatal(err)
+	}
+	publish(`[{"id":"q"}]`)
+	if v := f.view(run.ID); len(v.Questions) != 1 || v.Questions[0].ID != "q" || v.Request != nil {
+		t.Fatalf("relay did not offer the question: %+v", v)
+	}
+	if err := f.c.Respond(ctx, run.ID, "q", reply); err != nil {
+		t.Fatal(err)
+	}
+	if len(host.decisions) != 1 || host.decisions[0].Op != remote.OpRespond || host.decisions[0].Request != "q" {
+		t.Fatal(host.decisions)
+	}
+	publish(`[{"id":"q","answer":"sending"}]`)
+	if v := f.view(run.ID); len(v.Questions) != 1 || v.Questions[0].Answer != runs.Sending {
+		t.Fatalf("relay delivery not reflected: %+v", v)
+	}
+	if err := f.c.Respond(ctx, run.ID, "q", reply); !errors.Is(err, ErrStale) || len(host.decisions) != 1 {
+		t.Fatalf("duplicate remote answer: %v, %v", err, host.decisions)
+	}
 }

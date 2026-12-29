@@ -1350,7 +1350,7 @@ func (c *Controller) bound(ctx context.Context, adapter Adapter, run runs.Run) (
 		return nil, Observation{}, err
 	}
 	c.setTrust(run, seen.Trust)
-	if seen.Phase != Composer && seen.Phase != Selector {
+	if seen.Phase != Composer && seen.Phase != Selector && seen.Phase != QuestionQueue {
 		return nil, Observation{}, ErrStale
 	}
 	return term, seen, nil
@@ -1392,6 +1392,28 @@ func (c *Controller) current(ctx context.Context, runID, requestID string) (*run
 		return nil, ErrStale
 	}
 	return pending, nil
+}
+
+// responseRequest also accepts open async questions. Interrupt uses current
+// directly so only blocking requests can affect its turn checks.
+func (c *Controller) responseRequest(ctx context.Context, run runs.Run, requestID string) (*runs.Event, error) {
+	if run.Remote != nil && run.Disconnected {
+		return nil, ErrStale
+	}
+	if run.Remote == nil || slices.ContainsFunc(run.Remote.Prompts.AsyncQuestions(), func(q remote.AsyncQuestion) bool {
+		return q.ID == requestID && (q.Answer == "" || q.Answer == string(runs.Failed))
+	}) {
+		questions, err := c.runs.Questions(ctx, run.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, q := range questions {
+			if requestIDs(q.Payload).ID == requestID {
+				return &q, nil
+			}
+		}
+	}
+	return c.current(ctx, run.ID, requestID)
 }
 
 type ids struct {
@@ -1620,7 +1642,7 @@ func (c *Controller) Respond(ctx context.Context, runID, requestID string, a Ans
 	if err != nil {
 		return err
 	}
-	pending, err := c.current(ctx, runID, requestID)
+	pending, err := c.responseRequest(ctx, run, requestID)
 	if err != nil {
 		return err
 	}
@@ -1638,15 +1660,23 @@ func (c *Controller) Respond(ctx context.Context, runID, requestID string, a Ans
 	if err != nil {
 		return errors.Join(err, c.runs.SettleAnswer(ctx, runID, requestID, runs.Failed, "not_sent"))
 	}
+	var req struct{ Async bool }
+	_ = json.Unmarshal(pending.Payload, &req)
 	err = adapter.Respond(ctx, run, term, pending.Payload, a)
-	if err == nil {
-		return nil
+	if err != nil {
+		state, reason := runs.Unknown, "send_failed"
+		if errors.Is(err, runs.ErrNotSent) {
+			state, reason = runs.Failed, "not_sent"
+		}
+		err = errors.Join(err, c.runs.SettleAnswer(ctx, runID, requestID, state, reason))
 	}
-	state, reason := runs.Unknown, "send_failed"
-	if errors.Is(err, runs.ErrNotSent) {
-		state, reason = runs.Failed, "not_sent"
+	if req.Async && !errors.Is(err, runs.ErrNotSent) {
+		// Persist the questions that visibly left the queue even if delivery
+		// failed after taking some of the answers. A later tick retries a
+		// failed flush. Delivery itself has already been claimed.
+		_ = c.refresh(ctx, runID)
 	}
-	return errors.Join(err, c.runs.SettleAnswer(ctx, runID, requestID, state, reason))
+	return err
 }
 
 // View is what the app shows of a run beside its transcript.
@@ -1656,11 +1686,12 @@ type View struct {
 	Activity string `json:"activity,omitempty"`
 	// LastSeq is an event from before the rest was read, 0 if there was none: no
 	// input shown as queued is recorded at or before it.
-	LastSeq int64         `json:"lastSeq"`
-	Trust   *TrustRequest `json:"trust"`
-	Kickoff *runs.Input   `json:"kickoff"`
-	Queue   *runs.Input   `json:"queue"`
-	Request *RequestState `json:"request"`
+	LastSeq   int64           `json:"lastSeq"`
+	Trust     *TrustRequest   `json:"trust"`
+	Kickoff   *runs.Input     `json:"kickoff"`
+	Queue     *runs.Input     `json:"queue"`
+	Request   *RequestState   `json:"request"`
+	Questions []*RequestState `json:"questions"`
 	// Opening is set for a continuation, which has no kickoff.
 	Opening *runs.Opening `json:"opening,omitempty"`
 	// Awaiting is an outstanding request that was answered and can no longer be
@@ -1685,7 +1716,7 @@ type RequestState struct {
 
 // View reads a run's interaction state.
 func (c *Controller) View(ctx context.Context, runID string) (View, error) {
-	var v View
+	v := View{Questions: []*RequestState{}}
 	var err error
 	if v.Run, err = c.runs.Run(ctx, runID); err != nil {
 		return v, err
@@ -1715,6 +1746,29 @@ func (c *Controller) View(ctx context.Context, runID string) (View, error) {
 	}
 	if !v.Run.Live() {
 		return v, nil
+	}
+	questions, err := c.runs.Questions(ctx, runID)
+	if err != nil {
+		return v, err
+	}
+	var offered []remote.AsyncQuestion
+	if v.Run.Remote != nil {
+		offered = v.Run.Remote.Prompts.AsyncQuestions()
+	}
+	for _, q := range questions {
+		id := requestIDs(q.Payload).ID
+		i := slices.IndexFunc(offered, func(item remote.AsyncQuestion) bool { return item.ID == id })
+		if v.Run.Remote != nil && i < 0 {
+			continue
+		}
+		state, err := c.requestState(ctx, runID, &q)
+		if err != nil {
+			return v, err
+		}
+		if i >= 0 && (state.Answer == "" || state.Answer == runs.Failed) && offered[i].Answer != "" {
+			state.Answer, state.Error = runs.Delivery(offered[i].Answer), offered[i].Error
+		}
+		v.Questions = append(v.Questions, state)
 	}
 	pending, err := c.actionable(ctx, runID)
 	if err != nil {

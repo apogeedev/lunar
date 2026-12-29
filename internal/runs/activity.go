@@ -18,13 +18,16 @@ import (
 //	tool_result {id, output: string | content, error?}
 //	notice      {text}
 //	plan        {id, text, status?: "approved"|"declined"}
-//	request     {id, type: "question"|"permission"|"selection"|"plan", title?, questions?, command?, options?, plan?}
-//	resolved    {id, outcome?, answers?: [{selected: [label], text}], error?}
+//	request     {id, type: "question"|"permission"|"selection"|"plan", title?, async?, questions?, command?, options?, plan?}
+//	resolved    {id, outcome?, async?, answers?: [{selected: [label], text?} | null], error?}
 //	status      {state: "working"|"idle", stalled?, error?}
 //
 // The answers are those to the questions of a request, in order, or the one choice
 // that Lunar is known to have made in a permission. A permission that was answered,
 // with no proof yet of how, has the outcome "answered" and no answers.
+//
+// An async question does not block the run. A withdrawn request can carry
+// partial answers, with null for unanswered questions.
 //
 // A request is outstanding until a resolved event names it, by its id or any
 // other linked to it through "replaces". "stalled" is only ever what the runtime
@@ -117,11 +120,9 @@ func (m *Manager) Turn(ctx context.Context, runID string) (int64, error) {
 	return seq, nil
 }
 
-// Pending returns the latest outstanding request of a run, or nil.
-func (m *Manager) Pending(ctx context.Context, runID string) (*Event, error) {
-	// "settled" is every id answered, spread along replacements in both
-	// directions, however long the chain.
-	ev, err := scanEvent(m.store.db.QueryRowContext(ctx, `WITH RECURSIVE
+// outstandingRequests excludes resolutions linked along replacements in either
+// direction, however long the chain.
+const outstandingRequests = `WITH RECURSIVE
 		pair(a, b) AS MATERIALIZED (
 			SELECT json_extract(payload, '$.id'), json_extract(payload, '$.replaces') FROM events
 			WHERE run_id = ?1 AND kind = ?2 AND json_extract(payload, '$.replaces') IS NOT NULL),
@@ -130,8 +131,12 @@ func (m *Manager) Pending(ctx context.Context, runID string) (*Event, error) {
 			SELECT json_extract(payload, '$.id') FROM events WHERE run_id = ?1 AND kind = ?3
 			UNION SELECT link.b FROM settled JOIN link ON link.a = settled.id)
 		SELECT q.seq, q.kind, q.payload, q.created_at FROM events q WHERE q.run_id = ?1 AND q.kind = ?2
-			AND NOT EXISTS(SELECT 1 FROM settled WHERE settled.id = json_extract(q.payload, '$.id'))
-		ORDER BY q.seq DESC LIMIT 1`,
+			AND NOT EXISTS(SELECT 1 FROM settled WHERE settled.id = json_extract(q.payload, '$.id'))`
+
+// Pending returns the latest outstanding blocking request of a run, or nil.
+func (m *Manager) Pending(ctx context.Context, runID string) (*Event, error) {
+	ev, err := scanEvent(m.store.db.QueryRowContext(ctx, outstandingRequests+`
+		AND json_extract(q.payload, '$.async') IS NOT 1 ORDER BY q.seq DESC LIMIT 1`,
 		runID, EventRequest, EventResolved))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -140,4 +145,24 @@ func (m *Manager) Pending(ctx context.Context, runID string) (*Event, error) {
 		return nil, fmt.Errorf("read pending request: %w", err)
 	}
 	return &ev, nil
+}
+
+// Questions returns the outstanding async requests in queue order.
+func (m *Manager) Questions(ctx context.Context, runID string) ([]Event, error) {
+	rows, err := m.store.db.QueryContext(ctx, outstandingRequests+`
+		AND json_extract(q.payload, '$.async') = 1 ORDER BY q.seq`,
+		runID, EventRequest, EventResolved)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		ev, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
 }

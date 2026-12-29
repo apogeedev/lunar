@@ -69,7 +69,7 @@ type payload struct {
 	Questions []struct {
 		Question string `json:"question"`
 	} `json:"questions"`
-	Answers []struct {
+	Answers []*struct {
 		Selected []string `json:"selected"`
 		Text     string   `json:"text"`
 	} `json:"answers"`
@@ -240,6 +240,10 @@ func (f *folder) add(ev runs.Event) {
 		i := f.at("answer", ev.Seq, p)
 		parts := []string{p.Outcome}
 		for _, a := range p.Answers {
+			if a == nil {
+				parts = append(parts, "(unanswered)")
+				continue
+			}
 			parts = append(parts, strings.Join(a.Selected, ", "), a.Text)
 		}
 		i.text, i.committed = join(parts...), true

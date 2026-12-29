@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestActivity(t *testing.T) {
@@ -48,6 +49,32 @@ func TestActivity(t *testing.T) {
 	want(ActivityIdle, false, false)
 	add("status", `{"state":"working"}`)
 	want(ActivityWorking, true, false)
+	add("request", `{"id":"async1","type":"question","async":true}`)
+	add("request", `{"id":"async2","type":"question","async":true}`)
+	want(ActivityWorking, true, false)
+	qs, err := m.Questions(ctx, run.ID)
+	if err != nil || len(qs) != 2 || qs[0].Seq >= qs[1].Seq {
+		t.Fatalf("async questions: %+v, %v", qs, err)
+	}
+	if ok, err := m.ClaimAnswer(ctx, run.ID, "async1"); err != nil || !ok {
+		t.Fatalf("claim async: %v, %v", ok, err)
+	}
+	if err := m.NoteAnswer(ctx, run.ID, "async1", []byte(`{"answers":[{"text":"text"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ExpireAnswers(ctx, run.ID, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if state, _, err := m.Answer(ctx, run.ID, "async1"); err != nil || state != Sending {
+		t.Fatalf("async answer expired: %q, %v", state, err)
+	}
+	if claimed, err := m.ClaimAnswer(ctx, run.ID, "async1"); err != nil || claimed {
+		t.Fatalf("repeated async answer claim: %v, %v", claimed, err)
+	}
+	add("resolved", `{"id":"async1","outcome":"withdrawn"}`)
+	if got, err := m.Questions(ctx, run.ID); err != nil || len(got) != 1 || got[0].Seq != qs[1].Seq {
+		t.Fatalf("withdrawn question remains open: %+v, %v", got, err)
+	}
 	// Attention wins over work, also across a temporary id being replaced.
 	add("request", `{"id":"tmp","type":"question"}`)
 	add("request", `{"id":"q","replaces":"tmp","type":"question"}`)

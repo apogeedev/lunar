@@ -39,6 +39,8 @@ const (
 	Composer Phase = "composer"
 	// Selector is a dialog that takes a decision and never free input.
 	Selector Phase = "selector"
+	// QuestionQueue is the open async question pane.
+	QuestionQueue Phase = "question_queue"
 )
 
 // TrustPrompt is a folder trust dialog as it currently looks.

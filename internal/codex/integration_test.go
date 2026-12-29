@@ -5,6 +5,7 @@ package codex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,7 +46,17 @@ func model(w http.ResponseWriter, r *http.Request) {
 		} `json:"input"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	last := ""
+	last, prompt := "", ""
+	replyCount := 0
+	for _, in := range body.Input {
+		if in.Role == "user" && len(in.Content) > 0 {
+			if strings.HasPrefix(in.Content[0].Text, "<send_user_message_question_reply>") {
+				replyCount++
+			} else {
+				prompt, replyCount = in.Content[0].Text, 0
+			}
+		}
+	}
 	for i := len(body.Input) - 1; i >= 0 && last == ""; i-- {
 		in := body.Input[i]
 		switch {
@@ -65,9 +76,24 @@ func model(w http.ResponseWriter, r *http.Request) {
 	}
 	item := map[string]any{"type": "message", "role": "assistant", "id": "msg_" + call,
 		"content": []any{map[string]any{"type": "output_text", "text": "Mock reply.\n\n1. one\n2. two"}}}
+	var second map[string]any
 	// Codex asks for a session title with the message quoted.
 	switch title := strings.HasPrefix(last, "Generate a concise"); {
 	case title:
+	case strings.HasSuffix(last, "ASYNC-TWO"):
+		item = function(asyncTool, map[string]any{"questions": []any{
+			map[string]any{"title": "Which shape?", "options": []string{"Circle", "Square"}},
+		}})
+		second = function(asyncTool, map[string]any{"questions": []any{
+			map[string]any{"title": "Which texture?", "options": []string{"Smooth", "Rough"}},
+		}})
+		second["call_id"] = call + "_second"
+	case strings.HasSuffix(last, "ASYNC"):
+		item = function(asyncTool, map[string]any{"questions": []any{
+			map[string]any{"title": "Which **format**?", "options": []string{"PDF", "HTML"}},
+			map[string]any{"title": "Which detail?", "options": []string{"Brief", "Full"}},
+			map[string]any{"title": "What else?"},
+		}})
 	case strings.HasSuffix(last, "ASK"):
 		options := func(a, b string) []any {
 			return []any{map[string]any{"label": a, "description": "first"}, map[string]any{"label": b, "description": "second"}}
@@ -117,6 +143,13 @@ text(JSON.stringify(await Promise.all([run(), run()])));`}
 		w.(http.Flusher).Flush()
 	}
 	send("response.created", map[string]any{"response": map[string]any{"id": call}})
+	if last != prompt && (strings.HasSuffix(prompt, "ASYNC") && replyCount < 3 || strings.HasSuffix(prompt, "ASYNC-TWO")) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(8 * time.Second):
+		}
+	}
 	if strings.HasSuffix(last, "SLOW") {
 		select {
 		case <-r.Context().Done():
@@ -124,6 +157,9 @@ text(JSON.stringify(await Promise.all([run(), run()])));`}
 		}
 	}
 	send("response.output_item.done", map[string]any{"item": item})
+	if second != nil {
+		send("response.output_item.done", map[string]any{"item": second})
+	}
 	send("response.completed", map[string]any{"response": map[string]any{"id": call, "usage": map[string]any{
 		"input_tokens": 1, "input_tokens_details": nil, "output_tokens": 1, "output_tokens_details": nil, "total_tokens": 2}}})
 }
@@ -255,7 +291,36 @@ func TestIntegrationCodexSession(t *testing.T) {
 	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
 		t.Fatal(err, string(out))
 	}
+	// The bundled gpt-5.5 entry takes blocking questions only. Enable the
+	// async tool in this disposable catalog so the stand-in can invoke both.
+	modelsCommand := exec.Command("codex", "debug", "models", "--bundled")
+	modelsCommand.Dir = dir
+	modelsCommand.Env = append(os.Environ(), "CODEX_HOME="+home)
+	catalog, err := modelsCommand.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var models struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(catalog, &models); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range models.Models {
+		if m["slug"] == "gpt-5.5" {
+			m["experimental_supported_tools"] = []string{"request_user_input_async"}
+		}
+	}
+	catalog, err = json.Marshal(models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalogPath := filepath.Join(home, "models.json")
+	if err := os.WriteFile(catalogPath, catalog, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	config := fmt.Sprintf(`model_provider = "mock"
+model_catalog_json = %q
 cli_auth_credentials_store = "file"
 [model_providers.mock]
 name = "mock"
@@ -266,7 +331,7 @@ enabled = false
 [features]
 default_mode_request_user_input = true
 code_mode = true
-`, server.URL+"/v1")
+`, catalogPath, server.URL+"/v1")
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -323,6 +388,97 @@ code_mode = true
 	if got := s.events(); strings.Count(got, strings.Repeat(`a long line to fold\n`, 79)+"a long line to fold") != 1 {
 		t.Fatal("trimmed kickoff not recorded once:\n", got)
 	}
+	s.send("ASYNC")
+	async := s.until("async question", func(v launch.View) bool {
+		return len(v.Questions) == 1 && strings.Contains(s.frame(), "⇧← to answer")
+	})
+	qid := async.Questions[0].ID
+	if async.Activity != runs.ActivityWorking || async.Request != nil {
+		t.Fatalf("async request blocked the turn: %+v", async)
+	}
+	if got := s.events(); strings.Contains(got, "request_user_input_async") || strings.Contains(got, "accepted") ||
+		strings.Count(got, "Which **format**?") != 1 {
+		t.Fatal("async question was recorded more than once:\n", got)
+	}
+	// Recreate the adapter and controller, with only the stored cursor.
+	options.Adapters = map[string]launch.Adapter{"codex": New(Options{Home: home})}
+	s.c = launch.New(m, store, options)
+	asyncAnswer := launch.Answer{Answers: []launch.Reply{
+		{Selected: []string{"HTML"}},
+		{Text: "  !custom detail\n\n  another line  "},
+		{Text: " /several lines\n  with indentation "},
+	}}
+	if err := s.c.Respond(ctx, s.run.ID, qid, asyncAnswer); err != nil {
+		t.Fatalf("async answer: %v\n%s", err, s.frame())
+	}
+	s.idle("async answers")
+	if got := s.events(); !strings.Contains(got, `"answers":[{"selected":["HTML"]},{"selected":[],"text":"!custom detail\n\n  another line"},{"selected":[],"text":"/several lines\n  with indentation"}]`) ||
+		strings.Contains(got, "send_user_message_question_reply") {
+		t.Fatal("async answers missing or duplicated:\n", got)
+	}
+	asyncPath, err := sourceRollout(home, async.Run.RuntimeSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asyncLog, err := os.ReadFile(asyncPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelopes := 0
+	for row := range strings.SplitSeq(string(asyncLog), "\n") {
+		if strings.Contains(row, `"type":"response_item"`) && strings.Contains(row, "<send_user_message_question_reply>") {
+			envelopes++
+		}
+	}
+	if envelopes != len(asyncAnswer.Answers) {
+		t.Fatalf("got %d reply envelopes, want %d", envelopes, len(asyncAnswer.Answers))
+	}
+
+	if err := s.c.Respond(ctx, s.run.ID, qid, asyncAnswer); err == nil {
+		t.Fatal("a repeated async answer was accepted")
+	}
+
+	s.send("ASYNC-TWO")
+	two := s.until("two async calls", func(v launch.View) bool {
+		return len(v.Questions) == 2 && strings.Contains(s.frame(), "? 2 questions")
+	})
+	// A user draft under the queue survives answering and closing it.
+	s.press("x")
+	s.until("draft under questions", func(launch.View) bool { return strings.Contains(s.frame(), "› x") })
+	asyncEarlier, asyncLater := two.Questions[0], two.Questions[1]
+	var asyncOffered request
+	if err := json.Unmarshal(asyncLater.Payload, &asyncOffered); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.c.Respond(ctx, s.run.ID, asyncLater.ID,
+		launch.Answer{Answers: []launch.Reply{{Selected: []string{asyncOffered.Questions[0].Options[0].Label}}}}); err != nil {
+		t.Fatalf("answer later question: %v\n%s", err, s.frame())
+	}
+	s.until("first question and draft kept", func(v launch.View) bool {
+		frame := s.frame()
+		return len(v.Questions) == 1 && v.Questions[0].ID == asyncEarlier.ID &&
+			v.Questions[0].Answer == "" && strings.Contains(frame, "? 1 question") && strings.Contains(frame, "› x")
+	})
+	s.press("S-Left")
+	s.until("open last question", func(launch.View) bool { return parse(s.frame()).kind == asyncScreen })
+	// This is the terminal user's Skip key, deliberately outside Lunar's
+	// interaction API and restricted to the disposable tmux server.
+	attached, err := s.m.Run(ctx, s.run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(ctx, "tmux", "-S", attached.Socket, "send-keys", "-t", attached.Pane.PaneID, "C-]").CombinedOutput(); err != nil {
+		t.Fatalf("terminal skip: %v, %s", err, out)
+	}
+	s.until("terminal skip withdrawn", func(v launch.View) bool {
+		return len(v.Questions) == 0 && strings.Contains(s.frame(), "› x")
+	})
+	if err := s.c.Respond(ctx, s.run.ID, asyncEarlier.ID, launch.Answer{Answers: []launch.Reply{{Text: "late"}}}); !errors.Is(err, launch.ErrStale) {
+		t.Fatalf("skipped question was not stale: %v", err)
+	}
+	s.press("C-c")
+	s.idle("skipped async turn")
+
 	s.send("REPEAT-MODEL")
 	s.idle("model check")
 	if got := asked.Load(); got != "gpt-5.5" {
