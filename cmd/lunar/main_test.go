@@ -315,6 +315,12 @@ func TestArchiveAPI(t *testing.T) {
 		t.Errorf("move archived: status %d, body %q", rec.Code, rec.Body.String())
 	}
 	do("GET", "/api/board", http.StatusOK, `"cardCount":0`)
+	unarchive := "/api/cards/" + card.ID + "/unarchive"
+	do("POST", unarchive, http.StatusNoContent)
+	do("POST", unarchive, http.StatusNoContent)
+	do("POST", "/api/cards/lunar-missing/unarchive", http.StatusNotFound, "card_not_found")
+	do("GET", "/api/board", http.StatusOK, `"cardCount":1`)
+	do("GET", "/api/cards/"+card.ID, http.StatusOK, `"archived":false`, `"column":"done"`)
 }
 
 func TestMoveAPI(t *testing.T) {

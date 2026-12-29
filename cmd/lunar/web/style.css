@@ -630,6 +630,16 @@ dialog.card-detail {
 }
 
 .toast.failed { background: var(--danger); }
+.toast .toast-action {
+  margin-inline-start: 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.toast .toast-action:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 /* Kept rendered while empty, as a hidden live region may not be announced. */
 .toast:empty { padding: 0; background: none; }
 /* Announced, not shown. */

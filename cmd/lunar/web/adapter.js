@@ -142,6 +142,10 @@ export async function archiveCard(id) {
   await request(`/api/cards/${encodeURIComponent(id)}/archive`, { method: "POST" });
 }
 
+export async function unarchiveCard(id) {
+  await request(`/api/cards/${encodeURIComponent(id)}/unarchive`, { method: "POST" });
+}
+
 // The live runs, each with its `activity` (see internal/runs).
 export async function loadRuns() {
   return (await (await session("/api/runs", { signal: AbortSignal.timeout(10000) })).json()).runs;

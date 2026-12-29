@@ -4,7 +4,7 @@ import { isBlank } from "./launch-model.js";
 import { initSettings } from "./settings.js";
 import { createRemoteAdd } from "./remote-add.js";
 import { createRemoteRuntimes } from "./remote-runtimes.js";
-import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadRuns, loadVersion, searchCards } from "./adapter.js";
+import { archiveCard, createCard, createProject, deleteProject, moveProject, loadBoard, loadCard, moveCard, liveFolders, liveRuntimes, loadHistory, loadLatestRun, loadRuns, loadVersion, searchCards, unarchiveCard } from "./adapter.js";
 import { cardTitle, conversationHash, conversationOpen, decorate, focusConversation, initConversations, liveRun, openConversation, openRun, refreshRuns, rich, showTitles } from "./conversation.js";
 import { openBugReport } from "./bug-report.js";
 import { openContinuation } from "./continuation.js";
@@ -226,7 +226,7 @@ function openDialog({ heldOpen, opener, ...attrs }, ...children) {
   dialog.addEventListener("close", () => {
     dialog.remove();
     // A notice still showing moves to the page, so closing does not cut it off.
-    if (toast.textContent) announce(toast.textContent, toast.classList.contains("failed"), toast.classList.contains("quiet"));
+    if (notice?.toast === toast) renderToast(notice);
   });
   dismissOutside(dialog, { heldOpen, opener });
   document.body.append(dialog);
@@ -236,16 +236,15 @@ function openDialog({ heldOpen, opener, ...attrs }, ...children) {
 
 const closeButton = (onClick) => button("×", { class: "close", "aria-label": "Close" }, onClick);
 
-// Archiving updates the board in place, so a read that overlaps an archive may
-// still hold the archived card. Such a read is repeated.
-let archives = 0;
+// Repeat a read that overlaps a change to a card's archive state.
+let archiveChanges = 0;
 
 async function freshBoard() {
   let seen, board;
   do {
-    seen = archives;
+    seen = archiveChanges;
     board = await loadBoard();
-  } while (seen !== archives);
+  } while (seen !== archiveChanges);
   return board;
 }
 
@@ -722,20 +721,98 @@ function newCard(lane) {
   });
 }
 
-let noticeTimer;
+let notice;
 
 // Notices go to a live region that exists before its text changes, so that they
 // are announced: the open dialog's if there is one, else the page's. A quiet one
 // is announced without being shown.
-function announce(text, failed = false, quiet = false) {
+function announce(text, failed = false, quiet = false, action) {
+  renderToast(text ? { text, failed, quiet, action } : null);
+}
+
+function renderToast(next, { retry = false, focusAction = false } = {}) {
+  notice?.stop();
+  notice = next;
+  if (!next) return;
+
   const toast = document.querySelector("dialog[open] .toast") ?? document.getElementById("toast");
-  clearTimeout(noticeTimer);
-  // A region left behind would keep its old message.
-  for (const other of document.querySelectorAll(".toast")) other.textContent = "";
-  toast.classList.toggle("failed", failed);
-  toast.classList.toggle("quiet", quiet);
-  toast.textContent = text;
-  noticeTimer = setTimeout(() => { toast.textContent = ""; }, 5000);
+  const { action } = next;
+  const listeners = new AbortController();
+  const { signal } = listeners;
+  let timer;
+  let deadline;
+  let hovered = false;
+  let focused = false;
+  if (retry || next.remaining === undefined) next.remaining = action ? 10000 : 5000;
+
+  const pause = () => {
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    timer = undefined;
+    next.remaining = Math.max(0, deadline - performance.now());
+  };
+  next.updateTimer = () => {
+    if (hovered || focused || action?.pending) {
+      pause();
+    } else if (timer === undefined) {
+      deadline = performance.now() + next.remaining;
+      timer = setTimeout(() => renderToast(null), next.remaining);
+    }
+  };
+  next.toast = toast;
+  next.stop = () => {
+    pause();
+    listeners.abort();
+    toast.textContent = "";
+  };
+  toast.classList.toggle("failed", next.failed);
+  toast.classList.toggle("quiet", next.quiet);
+  toast.textContent = next.text;
+  if (action) {
+    const control = button(action.label, { class: "toast-action" }, async () => {
+      if (notice !== next || action.pending) return;
+      action.pending = true;
+      next.updateTimer();
+      try {
+        await action.run(next);
+      } finally {
+        action.pending = false;
+        if (notice === next) next.updateTimer();
+      }
+    });
+    toast.append(" ", control);
+    hovered = toast.matches(":hover");
+    toast.addEventListener("pointerenter", () => { hovered = true; next.updateTimer(); }, { signal });
+    toast.addEventListener("pointerleave", () => { hovered = false; next.updateTimer(); }, { signal });
+    control.addEventListener("focus", () => { focused = true; next.updateTimer(); }, { signal });
+    control.addEventListener("blur", () => { focused = false; next.updateTimer(); }, { signal });
+    if (focusAction) control.focus();
+  }
+  next.updateTimer();
+}
+
+async function undoArchive(id, archivedNotice) {
+  try {
+    await local(() => unarchiveCard(id));
+  } catch (error) {
+    console.error(error);
+    if (notice === archivedNotice) {
+      const focusAction = notice.toast.contains(document.activeElement);
+      notice.text = "Couldn’t undo archive. Try again.";
+      notice.failed = true;
+      renderToast(notice, { retry: true, focusAction });
+    }
+    return;
+  }
+  archiveChanges++;
+  if (notice === archivedNotice) renderToast(null);
+  try {
+    await refreshBoard();
+  } catch (error) {
+    console.error(error);
+    return showLoadError();
+  }
+  if (!document.querySelector("dialog[open]")) focusCard(id);
 }
 
 const archiving = new Set();
@@ -755,8 +832,8 @@ async function archive(id) {
   } finally {
     archiving.delete(id);
   }
-  archives++;
-  announce("Archived");
+  archiveChanges++;
+  announce("Archived", false, false, { label: "Undo", run: (notice) => undoArchive(id, notice) });
   removeCard(id);
 }
 

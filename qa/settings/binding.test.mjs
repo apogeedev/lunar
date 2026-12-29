@@ -29,9 +29,11 @@ test("every request of the page carries its binding, whatever it sends", async (
   await adapter.deleteProject("p");
   await adapter.createCard("p", "Do it");
   await adapter.archiveCard("c1");
+  await adapter.unarchiveCard("c1");
   await adapter.loadRuns(); // a session call: the token request and the call
-  assert.ok(sent.length >= 7, `${sent.length} requests`);
+  assert.ok(sent.length >= 8, `${sent.length} requests`);
   for (const r of sent) assert.equal(r.headers["X-Lunar-Binding"], bound, `${r.method} ${r.path}`);
+  assert.ok(sent.some((r) => r.method === "POST" && r.path === "/api/cards/c1/unarchive"));
   assert.ok(sent.some((r) => r.path === "/api/session"));
   assert.ok(sent.some((r) => r.headers["X-Lunar-Session"] === "t"));
 });

@@ -638,6 +638,34 @@ func TestArchive(t *testing.T) {
 		!slices.Contains(kept.Labels, projectPrefix+"atlas") || !slices.Contains(kept.Labels, archivedLabel) {
 		t.Errorf("record = %+v", kept)
 	}
+
+	other := card(t, s, "atlas", "Other Done card", "")
+	must(t, s.Move(ctx, other.ID, "atlas", Done))
+	must(t, s.Unarchive(ctx, c.ID))
+	restored, err := s.cards.GetCard(ctx, c.ID)
+	must(t, err)
+	must(t, s.Unarchive(ctx, c.ID))
+	if err := s.Unarchive(ctx, "lunar-missing"); !errors.Is(err, ErrCardNotFound) {
+		t.Fatalf("unarchive missing = %v", err)
+	}
+	must(t, s.Close())
+
+	s = open(t, root)
+	b := read(t, s)
+	cell := b.Lanes[1].Cells[3]
+	if b.CardCount != 2 || b.Columns[3].Count != 2 || b.Lanes[1].Slug != "atlas" ||
+		cell.Column != Done || cell.Count != 2 || len(cell.Cards) != 2 || cell.Cards[0].ID != c.ID {
+		t.Fatalf("restored card should be first in atlas/Done: %+v", b)
+	}
+	kept, err = s.cards.GetCard(ctx, c.ID)
+	must(t, err)
+	if kept.Revision != restored.Revision {
+		t.Errorf("repeat unarchive changed the record: revision %d, then %d", restored.Revision, kept.Revision)
+	}
+	if kept.Title != before.Title || kept.Description != before.Description || kept.Status != before.Status ||
+		!slices.Contains(kept.Labels, projectPrefix+"atlas") || slices.Contains(kept.Labels, archivedLabel) {
+		t.Errorf("restored record = %+v", kept)
+	}
 }
 
 func TestMoveProject(t *testing.T) {

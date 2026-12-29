@@ -103,7 +103,7 @@ func TestMissingOrForgedBindingIsRefusedBeforeAnyHandler(t *testing.T) {
 		func() string { o := &coordinator{}; return o.token(Binding{Board: a.ID, Generation: 2}) }(),
 	}
 	for _, method := range []string{"GET", "POST", "PUT", "DELETE"} {
-		for _, path := range []string{"/api/board", "/api/projects", "/api/projects/x", "/api/cards", "/api/cards/c1/archive", "/api/session", "/api/desktop/state"} {
+		for _, path := range []string{"/api/board", "/api/projects", "/api/projects/x", "/api/cards", "/api/cards/c1/archive", "/api/cards/c1/unarchive", "/api/session", "/api/desktop/state"} {
 			if rec := call(c, method, path, "", `{"name":"x"}`); rec.Code != 403 || errorCode(t, rec) != "binding_required" {
 				t.Errorf("%s %s without binding: %d %s", method, path, rec.Code, rec.Body)
 			}

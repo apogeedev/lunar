@@ -546,3 +546,18 @@ func (s *Store) Archive(ctx context.Context, id string) error {
 		return err
 	})
 }
+
+// Unarchive restores an archived card to the board. A card that is already
+// unarchived is left untouched.
+func (s *Store) Unarchive(ctx context.Context, id string) error {
+	return s.locked(ctx, func(catalog) error {
+		card, err := s.cards.GetCard(ctx, id)
+		if err == nil && slices.Contains(card.Labels, archivedLabel) {
+			_, err = s.cards.RemoveLabel(ctx, id, archivedLabel, actor)
+		}
+		if errors.Is(err, bdd.ErrNotFound) {
+			return fmt.Errorf("card %q: %w", id, ErrCardNotFound)
+		}
+		return err
+	})
+}

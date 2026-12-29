@@ -176,6 +176,13 @@ func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) r
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("POST /api/cards/{id}/unarchive", func(w http.ResponseWriter, r *http.Request) {
+		if err := store.Unarchive(r.Context(), r.PathValue("id")); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	protected := http.NewCrossOriginProtection().Handler(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
