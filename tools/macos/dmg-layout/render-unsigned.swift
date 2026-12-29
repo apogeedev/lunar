@@ -60,7 +60,7 @@ func drawBackground() {
     let instructions = [
         "Open Lunar from Applications.",
         "Go to System Settings → Privacy & Security.",
-        "Click Open Anyway and confirm.",
+        "Scroll down and click \"Open Anyway\" next to Lunar.",
     ]
     for (index, instruction) in instructions.enumerated() {
         let y = CGFloat(395 + 30 * index)
