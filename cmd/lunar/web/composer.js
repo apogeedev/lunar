@@ -234,6 +234,8 @@ export function composer(first, { activity, ended, record, show, sent, paused })
   let orphan = null;
   let ending = false;
   let endRequested = false;
+  let recovering = false;
+  let recoveryBusy = false;
   let endState = "available";
   const orphanQuestion = "Target offline, orphan session ?";
 
@@ -243,6 +245,7 @@ export function composer(first, { activity, ended, record, show, sent, paused })
   const stop = button("", { class: "stop-turn", "aria-label": "Stop turn", title: "Stop turn (Esc)", hidden: "" }, () => interrupt());
   stop.append(icon(SQUARE, 10, 0, { fill: "currentColor" }));
   const end = button("End session", { class: "end-session" }, () => endSession());
+  const recoveryEnd = button("End", {}, () => endSession());
   const slots = el("div", { class: "inputs" });
   const notice = el("p", { class: "notice", role: "status" });
   const retry = button("Retry send", { class: "retry-send" }, () => resend());
@@ -669,9 +672,10 @@ export function composer(first, { activity, ended, record, show, sent, paused })
   }
 
   function paintEnd() {
-    end.disabled = paused() || ending || ["acknowledged", "ended"].includes(endState);
+    end.disabled = paused() || ending || recoveryBusy || ["acknowledged", "ended"].includes(endState);
+    recoveryEnd.disabled = end.disabled;
     const label = endState === "offered" ? orphanQuestion
-      : endState === "acknowledged" ? "Stop pending" : "End session";
+      : endState === "acknowledged" ? "Stop pending" : recovering ? "End Session" : "End session";
     if (end.textContent !== label) end.textContent = label;
     for (const action of orphan?.querySelectorAll("button") ?? []) action.disabled = paused() || ending;
   }
@@ -729,7 +733,7 @@ export function composer(first, { activity, ended, record, show, sent, paused })
   }
 
   async function endSession() {
-    if (closed || over || end.disabled) return;
+    if (closed || (over && !recovering) || end.disabled) return;
     const opener = clickSequence();
     endRequested = true;
     if (endState === "offered") {
@@ -741,14 +745,14 @@ export function composer(first, { activity, ended, record, show, sent, paused })
     say("");
     try {
       const next = await endRun(id);
-      if (closed || over) return;
+      if (closed) return;
       if (run.remote) observeEnd(next);
       else {
         endState = "ended";
         ended(next);
       }
     } catch (error) {
-      if (closed || over) return;
+      if (closed) return;
       if (run.remote && error.code === "remote_orphan_offer" && error.offer?.runId === id) {
         observeEnd(error.run);
         confirmOrphan(opener);
@@ -759,8 +763,7 @@ export function composer(first, { activity, ended, record, show, sent, paused })
       }
     } finally {
       ending = false;
-      if (!closed && !over && run.remote) paintEnd();
-      else if (!closed && !over && endState === "available") end.disabled = false;
+      if (!closed) paintEnd();
     }
   }
 
@@ -793,6 +796,13 @@ export function composer(first, { activity, ended, record, show, sent, paused })
   return {
     root,
     end,
+    recoveryEnd,
+    setRecovery(available, busy) {
+      recovering = available;
+      recoveryBusy = busy;
+      paintEnd();
+    },
+    get endConfirmed() { return endState === "ended"; },
     get over() { return over; },
     get endRequested() { return endRequested; },
     // The transcript has read events.
@@ -816,7 +826,6 @@ export function composer(first, { activity, ended, record, show, sent, paused })
       over = true;
       document.removeEventListener("keydown", onKey);
       dialog?.close();
-      end.remove();
       form.remove();
       unconfirmed.remove();
       say("");

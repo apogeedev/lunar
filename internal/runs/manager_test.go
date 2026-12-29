@@ -221,6 +221,10 @@ func TestRetryWithSameKeySpawnsNothing(t *testing.T) {
 func TestRestartAdoptsLiveSession(t *testing.T) {
 	f := newFixture(t)
 	run := f.start("card")
+	lost := []Run{f.start("one"), f.start("two")}
+	for _, run := range lost {
+		f.tmux("kill-session", "-t", run.Pane.PaneID)
+	}
 	if err := f.m.MarkReady(context.Background(), run.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -229,6 +233,17 @@ func TestRestartAdoptsLiveSession(t *testing.T) {
 	if got.Pane != run.Pane || got.Spec != run.Spec {
 		t.Fatalf("identity changed: %+v, was %+v", got, run)
 	}
+	for _, run := range lost {
+		f.settle(run.ID, Ended)
+	}
+	f.open()
+	f.wantInterrupted(lost...)
+	live, err := f.m.Live(t.Context())
+	if err != nil || len(live) != 1 || live[0].ID != run.ID {
+		t.Fatalf("live = %+v, %v", live, err)
+	}
+	other := newFixture(t)
+	other.wantInterrupted()
 }
 
 func TestCrashAroundSpawn(t *testing.T) {
@@ -380,6 +395,7 @@ func TestWorkerOutlivingItsPaneHoldsCard(t *testing.T) {
 	if !errors.Is(err, ErrCardBusy) || !got.Disconnected || !running(a.Pane.PanePID) {
 		t.Fatalf("second start = %+v, %v", got, err)
 	}
+	f.wantInterrupted()
 	if got, err = f.m.End(ctx, a.ID); err != nil || got.State != Ended {
 		t.Fatalf("end = %+v, %v", got, err)
 	}
@@ -396,6 +412,57 @@ func TestMissingPaneEndsOnlyItsRun(t *testing.T) {
 		t.Fatalf("a = %+v", got)
 	}
 	f.settle(b.ID, Starting)
+	f.wantInterrupted(a)
+	ctx := t.Context()
+
+	// A replacement that starts, but exits before it accepts input, must
+	// leave the original visible even though it is no longer Latest.
+	failed := f.start(a.CardID)
+	f.tmux("kill-session", "-t", failed.Pane.PaneID)
+	f.settle(failed.ID, Ended)
+	f.wantInterrupted(a)
+	next := f.start(a.CardID)
+	if err := f.m.MarkReady(ctx, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.wantInterrupted()
+	f.tmux("kill-session", "-t", next.Pane.PaneID)
+	f.settle(next.ID, Ended)
+	if _, err := f.m.End(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.wantInterrupted(next)
+	if _, err := f.m.End(ctx, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	f.wantInterrupted()
+}
+
+func (f *fixture) wantInterrupted(want ...Run) {
+	f.t.Helper()
+	got, err := f.m.Interrupted(context.Background())
+	if err != nil || len(got) != len(want) {
+		f.t.Fatalf("interrupted = %+v, want %+v: %v", got, want, err)
+	}
+	for i, run := range got {
+		if run.ID != want[i].ID || run.State != Ended || run.EndReason != Exited {
+			f.t.Fatalf("interrupted[%d] = %+v, want %s ended after exit", i, run, want[i].ID)
+		}
+	}
+}
+
+func TestEndChecksExitWithoutLeavingInterruption(t *testing.T) {
+	f := newFixture(t)
+	src, other := f.start("a"), f.start("b")
+	f.tmux("kill-session", "-t", src.Pane.PaneID)
+	f.eventually("the worker to exit", func() bool { return !running(src.Pane.PanePID) })
+	got, err := f.m.End(t.Context(), src.ID)
+	if err != nil || got.State != Ended || got.Interrupted {
+		t.Fatalf("end = %+v, %v", got, err)
+	}
+	f.wantInterrupted()
+	f.settle(other.ID, Starting)
 }
 
 func TestEndLeavesOtherPaneLive(t *testing.T) {
@@ -799,6 +866,7 @@ func TestUncertainConnectionKeepsRun(t *testing.T) {
 		if _, err := f.m.Start(ctx, f.spec("card"), "", sleeper); !errors.Is(err, ErrCardBusy) {
 			t.Fatalf("%s: second start: %v", why, err)
 		}
+		f.wantInterrupted()
 	}
 	for _, bin := range []string{broken, filepath.Join(t.TempDir(), "absent")} {
 		f.m.tmux.bin = bin

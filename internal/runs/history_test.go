@@ -388,6 +388,7 @@ func TestOlderStoreIsUpgraded(t *testing.T) {
 	old := records{t, m}.ended(spec("c", "claude"), 2, nil)
 	// Back to the table as it was before lineage and summaries.
 	records{t, m}.exec(`DROP INDEX runs_history`)
+	records{t, m}.exec(`DROP INDEX runs_one_interruption`)
 	for _, c := range added {
 		records{t, m}.exec(`ALTER TABLE runs DROP COLUMN ` + c.name)
 	}
@@ -411,6 +412,9 @@ func TestOlderStoreIsUpgraded(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
+	if got, err := m.Interrupted(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("old history backfilled interruptions: %+v, %v", got, err)
+	}
 	h, err := m.History(ctx, "c", "", 0)
 	if err != nil || len(h.Runs) != 1 || h.Runs[0].ID != old.ID || h.Runs[0].Lineage != nil || h.Runs[0].Summary != nil {
 		t.Fatalf("history = %+v, %v", h, err)

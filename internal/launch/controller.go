@@ -456,14 +456,22 @@ func (c *Controller) command(ctx context.Context, adapter Adapter, s Start) func
 	return func(run runs.Run) (runs.Command, error) {
 		s.Run = run
 		command, err := adapter.Command(context.WithoutCancel(ctx), s)
-		if c.opts.Workspace != "" {
-			command.Env = append(command.Env, "BDD_WORKSPACE="+c.opts.Workspace)
+		if err != nil {
+			return command, err
 		}
-		if err == nil && c.opts.Environment != nil {
-			command.Env, err = c.opts.Environment(run, command.Env)
-		}
-		return command, err
+		return c.commandEnvironment(run, command)
 	}
+}
+
+func (c *Controller) commandEnvironment(run runs.Run, command runs.Command) (runs.Command, error) {
+	if c.opts.Workspace != "" {
+		command.Env = append(command.Env, "BDD_WORKSPACE="+c.opts.Workspace)
+	}
+	var err error
+	if c.opts.Environment != nil {
+		command.Env, err = c.opts.Environment(run, command.Env)
+	}
+	return command, err
 }
 
 // Continuation asks for a run that continues an ended one of the same card, in
@@ -485,7 +493,8 @@ type Continuation struct {
 	// an empty conversation.
 	Context string
 	// Permission, if set, is the permission mode the user was shown.
-	Permission board.PermissionMode
+	Permission      board.PermissionMode
+	recoveryPeerKey string
 }
 
 // Continue starts a run that continues another and sends it nothing: it becomes
@@ -535,7 +544,7 @@ func (c *Controller) Continue(ctx context.Context, req Continuation) (runs.Run, 
 	if adapter == nil {
 		return runs.Run{}, ErrUnsupported
 	}
-	if req.Mode == runs.StartHandoff && c.opts.ValidateTarget != nil {
+	if (req.Mode == runs.StartHandoff || req.recoveryPeerKey != "") && c.opts.ValidateTarget != nil {
 		if err := c.opts.ValidateTarget(ctx, runtime, model, effort); err != nil {
 			return runs.Run{}, fmt.Errorf("%w: %w", err, runs.ErrInvalid)
 		}
@@ -587,8 +596,13 @@ func (c *Controller) Continue(ctx context.Context, req Continuation) (runs.Run, 
 	}
 	spec := runs.Spec{CardID: card.ID, Cwd: prepared.Dir, Runtime: runtime, Model: model,
 		Effort: effort, Mode: string(prepared.PermissionMode)}
+	build := c.command(ctx, adapter, start)
+	if req.recoveryPeerKey != "" && req.Mode == runs.StartNative {
+		build = c.recoveryCommand(ctx, adapter, source, start)
+	}
 	run, err := c.runs.StartWithKickoff(ctx, spec, req.Key,
-		runs.Kickstart{FolderID: from.FolderID, RunID: runID, Opening: &opening}, c.frozen(cutoff, c.command(ctx, adapter, start)))
+		runs.Kickstart{FolderID: from.FolderID, RunID: runID, Opening: &opening,
+			RecoveryPeerKey: req.recoveryPeerKey}, c.frozen(cutoff, build))
 	if run.ID == "" && errors.Is(err, runs.ErrConflict) {
 		if first, findErr := c.runs.ByKey(ctx, req.CardID, req.Key); findErr == nil {
 			return first, c.sameContinuation(ctx, first, req)
@@ -653,7 +667,7 @@ func (c *Controller) sameContinuation(ctx context.Context, run runs.Run, req Con
 	if req.TargetID != "" && (run.Remote == nil || run.Remote.Target != string(req.TargetID)) {
 		return ErrContinuationTarget
 	}
-	if opening == nil || opening.Mode != req.Mode || opening.SourceID != req.SourceID ||
+	if run.Recovery != (req.recoveryPeerKey != "") || opening == nil || opening.Mode != req.Mode || opening.SourceID != req.SourceID ||
 		run.Remote != nil && req.Permission != "" && string(req.Permission) != run.Mode ||
 		req.Mode == runs.StartHandoff && (run.Runtime != req.Runtime || run.Model != req.Model || run.Effort != req.Effort ||
 			req.Context != "" && opening.ContextDigest != contextDigest(req.Context)) {
@@ -792,8 +806,15 @@ func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error
 		if state.Closed {
 			return nil
 		}
-		if _, err := c.observe(ctx, adapter, run, "", state.Cursor); err != nil {
-			return err
+		if !run.ForkRefused {
+			if _, err := c.observe(ctx, adapter, run, "", state.Cursor); err != nil {
+				if !unreadyNativeRecovery(run) || run.EndReason != runs.Exited || !definitiveForkRefusal(err) {
+					return err
+				}
+				if _, err := c.runs.RefuseFork(ctx, run.ID); err != nil {
+					return err
+				}
+			}
 		}
 		if err := adapter.End(ctx, run); err != nil {
 			return err
@@ -819,6 +840,9 @@ func (c *Controller) advance(ctx context.Context, run runs.Run, send bool) error
 	}
 	seen, err := c.observe(ctx, adapter, run, frame, state.Cursor)
 	if err != nil {
+		if run.State == runs.Starting && unreadyNativeRecovery(run) && definitiveForkRefusal(err) {
+			_, err = c.runs.RefuseFork(ctx, run.ID)
+		}
 		return err
 	}
 	// observe stored it; a send on this same tick has to see it too.

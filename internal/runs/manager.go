@@ -32,18 +32,21 @@ type Options struct {
 	// place of one named after the data root in SocketDir. Its directory must be
 	// private to the user, and no other data root may use it.
 	Socket string
-	// Existing opens the current store without initializing or migrating it.
+	// Existing opens and migrates the current store without creating it.
 	Existing bool
+	// DisableRecovery keeps relay-side runs out of the local recovery flow.
+	DisableRecovery bool
 }
 
 // Manager is the run store of one data root together with its tmux sessions.
 // It is safe for concurrent use, also by several processes.
 type Manager struct {
-	store  *store
-	tmux   tmux
-	socket string
-	lock   string
-	claims string
+	store        *store
+	tmux         tmux
+	socket       string
+	lock         string
+	claims       string
+	recoverLocal bool
 }
 
 // Open opens the runs under the absolute data root.
@@ -71,11 +74,12 @@ func Open(ctx context.Context, root string, opts Options) (*Manager, error) {
 		opts.Socket = filepath.Join(opts.SocketDir, fmt.Sprintf("%x", sum[:8]))
 	}
 	return &Manager{
-		store:  st,
-		tmux:   tmux{opts.Tmux},
-		socket: opts.Socket,
-		lock:   filepath.Join(dir, "lock"),
-		claims: claims,
+		store:        st,
+		tmux:         tmux{opts.Tmux},
+		socket:       opts.Socket,
+		lock:         filepath.Join(dir, "lock"),
+		claims:       claims,
+		recoverLocal: !opts.DisableRecovery,
 	}, nil
 }
 
@@ -193,7 +197,7 @@ func (m *Manager) spawn(ctx context.Context, run Run, build func(Run) (Command, 
 	}
 	if err != nil {
 		m.notStarted(ctx, run, err)
-		return errors.Join(err, m.store.finish(ctx, run.ID, SpawnFailed))
+		return errors.Join(err, m.store.finishLocal(ctx, run.ID, SpawnFailed, false, run.Recovery && err == ErrForkRefused))
 	}
 	pane, err := m.launch(ctx, run, command, uint64(checked.Sys().(*syscall.Stat_t).Ino))
 	if err == nil {
@@ -448,6 +452,10 @@ func (m *Manager) observeReserved(ctx context.Context, run Run, rows []paneRow) 
 // check brings one live local run up to date. Only a store failure is an error.
 // A remote run has no pane or worker here to look for.
 func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneRow, error)) error {
+	return m.checkExit(ctx, run, list, Exited, m.recoverLocal, false)
+}
+
+func (m *Manager) checkExit(ctx context.Context, run Run, list func(string) ([]paneRow, error), reason EndReason, remember, refused bool) error {
 	if run.Remote != nil {
 		return nil
 	}
@@ -478,14 +486,14 @@ func (m *Manager) check(ctx context.Context, run Run, list func(string) ([]paneR
 	if run.State == Reserved {
 		return m.store.finish(ctx, run.ID, SpawnFailed)
 	}
-	return m.store.finish(ctx, run.ID, Exited)
+	return m.store.finishLocal(ctx, run.ID, reason, remember, refused)
 }
 
 // End terminates one run's pane and worker and no other. Ending an ended run
-// changes nothing. If either cannot be confirmed gone the run stays live and the
-// error is ErrUncertain. A remote run is ErrRemote, with the run.
+// dismisses its interruption, if any. If either cannot be confirmed gone, the
+// run stays live and the error is ErrUncertain. A remote run is ErrRemote.
 func (m *Manager) End(ctx context.Context, id string) (Run, error) {
-	return m.end(ctx, id, nil)
+	return m.end(ctx, id, nil, false)
 }
 
 // EndShowing is End, only while the pane still shows the last frame read from
@@ -495,21 +503,48 @@ func (m *Manager) EndShowing(ctx context.Context, id string, term *Terminal) (Ru
 	if term.runID != id || term.height == 0 {
 		return Run{}, ErrNotSent
 	}
-	return m.end(ctx, id, term)
+	return m.end(ctx, id, term, false)
 }
 
-func (m *Manager) end(ctx context.Context, id string, term *Terminal) (Run, error) {
+// RefuseFork stops an unready native recovery after a definitive adapter
+// refusal. The refusal is durable only once the pane and worker are fenced.
+func (m *Manager) RefuseFork(ctx context.Context, id string) (Run, error) {
+	return m.end(ctx, id, nil, true)
+}
+
+func (m *Manager) end(ctx context.Context, id string, term *Terminal, refused bool) (Run, error) {
 	ctx = context.WithoutCancel(ctx)
 	var run Run
 	err := m.exclusive(func() error {
 		var err error
-		if run, err = m.store.run(ctx, id); err != nil || !run.Live() {
+		if run, err = m.store.run(ctx, id); err != nil {
+			return err
+		}
+		if refused && (run.State == Reserved || !run.Recovery || run.RecoveryReady || run.Lineage == nil || run.Lineage.Kind != Native) {
+			return ErrConflict
+		}
+		if !run.Live() {
+			if refused {
+				_, err = m.store.change(ctx, `UPDATE runs SET recovery = 2
+					WHERE id = ? AND state = 'ended' AND end_reason = 'exited' AND recovery = 1`, id)
+				return err
+			}
+			if run.Interrupted && term == nil {
+				_, err = m.store.change(ctx, `UPDATE runs SET interrupted = NULL WHERE id = ? AND interrupted = 1`, id)
+				if err == nil {
+					run.Interrupted = false
+				}
+			}
 			return err
 		}
 		if run.Remote != nil {
 			return errRemoteRun(id)
 		}
-		if err := m.check(ctx, run, m.lister(ctx)); err != nil {
+		reason, observedReason := Stopped, Exited
+		if refused {
+			reason, observedReason = SpawnFailed, SpawnFailed
+		}
+		if err := m.checkExit(ctx, run, m.lister(ctx), observedReason, false, refused); err != nil {
 			return err
 		}
 		if run, err = m.store.run(ctx, id); err != nil || !run.Live() {
@@ -555,7 +590,7 @@ func (m *Manager) end(ctx context.Context, id string, term *Terminal) (Run, erro
 		if err := w.terminate(ctx); err != nil {
 			return errors.Join(err, m.store.setDisconnected(ctx, id, true))
 		}
-		if err := m.store.finish(ctx, id, Stopped); err != nil {
+		if err := m.store.finishLocal(ctx, id, reason, false, refused); err != nil {
 			return err
 		}
 		run, err = m.store.run(ctx, id)
@@ -570,6 +605,11 @@ func (m *Manager) Run(ctx context.Context, id string) (Run, error) { return m.st
 // Live returns the runs that hold their cards, oldest first.
 func (m *Manager) Live(ctx context.Context) ([]Run, error) {
 	return m.store.runs(ctx, `state <> ?`, Ended)
+}
+
+// Interrupted returns the exact runs still eligible for local recovery.
+func (m *Manager) Interrupted(ctx context.Context) ([]Run, error) {
+	return m.store.runs(ctx, `interrupted = 1`)
 }
 
 // All returns every run, live or ended, oldest first.
@@ -608,9 +648,29 @@ func (m *Manager) Latest(ctx context.Context, cardID string) (Run, error) {
 
 // MarkReady records that a starting run accepts input.
 func (m *Manager) MarkReady(ctx context.Context, id string) error {
-	ok, err := m.store.change(ctx, `UPDATE runs SET state = ? WHERE id = ? AND state IN (?, ?)`,
+	tx, err := m.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE runs SET state = ?, recovery = CASE WHEN recovery = 1 THEN 3 ELSE recovery END
+		WHERE id = ? AND state IN (?, ?)`,
 		Ready, id, Starting, Ready)
-	return m.allowed(ctx, id, ok, err)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		tx.Rollback()
+		return m.allowed(ctx, id, false, nil)
+	}
+	if err := retireInterruption(ctx, tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetRuntimeSession records the runtime's own session ID, which then stays.

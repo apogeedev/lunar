@@ -323,6 +323,27 @@ func finish(ctx context.Context, st *staging, snapshots map[string]string, deskt
 		if err := scrubRemoteRuns(ctx, db); err != nil {
 			return classify(ctx, runsDB.name, err)
 		}
+		// Older stores have no interruption column to scrub.
+		var hasInterrupted bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs')
+			WHERE name = 'interrupted')`).Scan(&hasInterrupted); err != nil {
+			return classify(ctx, runsDB.name, err)
+		}
+		if hasInterrupted {
+			if _, err := db.ExecContext(ctx, `UPDATE runs SET interrupted = NULL WHERE interrupted IS NOT NULL`); err != nil {
+				return classify(ctx, runsDB.name, err)
+			}
+		}
+		var hasRecovery bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs')
+			WHERE name = 'recovery')`).Scan(&hasRecovery); err != nil {
+			return classify(ctx, runsDB.name, err)
+		}
+		if hasRecovery {
+			if _, err := db.ExecContext(ctx, `UPDATE runs SET request_key = NULL WHERE recovery IS NOT NULL`); err != nil {
+				return classify(ctx, runsDB.name, err)
+			}
+		}
 		// What names the tmux of the source root is of no use, and a risk, in
 		// a copy: no ended run is attached to again.
 		if _, err := db.ExecContext(ctx, `UPDATE runs SET socket = '', server_pid = 0, server_started = '',

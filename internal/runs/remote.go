@@ -451,6 +451,9 @@ func (m *Manager) ObserveRemote(ctx context.Context, runID, instance string, st 
 			state = CASE WHEN state = ? THEN state ELSE ? END WHERE id = ?`, st.Disconnected, Ready, to, runID); err != nil {
 			return fmt.Errorf("bind remote run: %w", err)
 		}
+		if to == Ready {
+			return retireInterruption(ctx, tx, runID)
+		}
 		return nil
 	})
 }

@@ -32,7 +32,8 @@ type Lineage struct {
 	Kind     ResumeKind `json:"kind"`
 	// SourceSeq is the parent's last event at the reservation; 0 if it had
 	// none. Events the parent gains later are not inherited.
-	SourceSeq int64 `json:"sourceSeq"`
+	SourceSeq         int64 `json:"sourceSeq"`
+	AutomaticFallback bool  `json:"automaticFallback,omitempty"`
 }
 
 // ErrLineage means a run's recorded ancestry cannot be trusted.

@@ -248,9 +248,18 @@ starts again. The next start finds the running agents of every profile and picks
 them up.
 
 Each profile has its own tmux server, with a socket under `/tmp/lunar-<uid>/`
-derived from the profile's folder path. A restart of the Mac ends the servers and
-the agents with it. Opening the app a second time never starts a second Lunar on
-its data; it shows the window of the running one.
+derived from the profile's folder path. Restarting the Mac ends those agents.
+When Lunar confirms that a local agent has exited unexpectedly, its conversation
+stays under **Agents** as **Interrupted**. Select it to read the transcript and
+see any undelivered text.
+
+Choose **Resume** to continue with the same agent, model, effort and folder. If
+the original session is unavailable, Lunar uses the saved transcript and says so
+in the conversation. It waits for you to type the next message. Choose **End**
+or **End Session** to remove the interrupted entry and return to Overview. You
+can still read the transcript from the card's history.
+
+Opening the app again while it is running brings its window back.
 
 ## Import a stopped Lunar board
 

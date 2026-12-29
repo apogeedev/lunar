@@ -104,7 +104,11 @@ type Run struct {
 	Pane           Pane          `json:"-"`
 	// Remote is set for a run on a remote machine, which has no local
 	// directory, socket or pane: its Cwd is empty.
-	Remote *Remote `json:"remote,omitempty"`
+	Remote        *Remote `json:"remote,omitempty"`
+	Interrupted   bool    `json:"-"`
+	Recovery      bool    `json:"-"`
+	ForkRefused   bool    `json:"-"`
+	RecoveryReady bool    `json:"-"`
 }
 
 // Live reports whether the run still holds its card.
@@ -158,7 +162,9 @@ const schema = `CREATE TABLE IF NOT EXISTS runs(
 	summary_stage TEXT,
 	summary_status TEXT,
 	summary_tries INTEGER,
-	summary_retry_at INTEGER
+	summary_retry_at INTEGER,
+	interrupted INTEGER,
+	recovery INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS runs_one_live ON runs(card_id) WHERE state <> 'ended';
 CREATE UNIQUE INDEX IF NOT EXISTS runs_request ON runs(card_id, request_key);
@@ -178,7 +184,7 @@ const columns = `id, card_id, cwd, runtime, model, effort, mode, state, end_reas
 	socket, server_pid, server_started, session_id, pane_id, pane_pid, runtime_session, created_at, ended_at,
 	parent_run_id, source_seq, resume_kind, summary_text, summary_model, summary_seq,
 	COALESCE(summary_stage, ''), COALESCE(summary_status, ''), COALESCE(summary_tries, 0), COALESCE(summary_retry_at, 0),
-	` + remoteColumn
+	COALESCE(interrupted, 0), COALESCE(recovery, 0), ` + remoteColumn
 
 // store is the run database. It is safe for concurrent use.
 type store struct{ db *sql.DB }
@@ -198,9 +204,7 @@ func openStore(ctx context.Context, path string, existing bool) (*store, error) 
 			db.Close()
 			return nil, fmt.Errorf("open existing run store: %w", err)
 		}
-		return &store{db}, nil
-	}
-	if _, err := db.ExecContext(ctx, schema); err != nil {
+	} else if _, err := db.ExecContext(ctx, schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("create run store: %w", err)
 	}
@@ -214,6 +218,7 @@ func openStore(ctx context.Context, path string, existing bool) (*store, error) 
 // added are the columns of runs that a store made before them lacks. All are
 // nullable, so the runs already there stay valid.
 var added = []struct{ name, kind string }{
+	{"interrupted", "INTEGER"}, {"recovery", "INTEGER"},
 	{"parent_run_id", "TEXT"}, {"source_seq", "INTEGER"}, {"resume_kind", "TEXT"},
 	{"summary_text", "TEXT"}, {"summary_model", "TEXT"}, {"summary_seq", "INTEGER"},
 	{"summary_stage", "TEXT"}, {"summary_status", "TEXT"}, {"summary_tries", "INTEGER"}, {"summary_retry_at", "INTEGER"},
@@ -255,6 +260,10 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS runs_one_interruption
+		ON runs(card_id) WHERE interrupted = 1`); err != nil {
+		return err
+	}
 	// A card's history in order; the rowid that breaks ties is part of any index.
 	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS runs_history ON runs(card_id, created_at)`); err != nil {
 		return err
@@ -267,6 +276,7 @@ type row interface{ Scan(...any) error }
 func scanRun(r row) (Run, error) {
 	var run Run
 	var created, retryAt int64
+	var recovery int
 	var ended, sourceSeq, summarySeq sql.NullInt64
 	var parent, kind, summary, model, remote sql.NullString
 	err := r.Scan(&run.ID, &run.CardID, &run.Cwd, &run.Runtime, &run.Model, &run.Effort, &run.Mode,
@@ -274,13 +284,14 @@ func scanRun(r row) (Run, error) {
 		&run.Pane.ServerPID, &run.Pane.ServerStarted, &run.Pane.SessionID, &run.Pane.PaneID, &run.Pane.PanePID,
 		&run.RuntimeSession, &created, &ended,
 		&parent, &sourceSeq, &kind, &summary, &model, &summarySeq,
-		&run.SummaryWork.Stage, &run.SummaryStatus, &run.SummaryWork.Tries, &retryAt, &remote)
+		&run.SummaryWork.Stage, &run.SummaryStatus, &run.SummaryWork.Tries, &retryAt, &run.Interrupted, &recovery, &remote)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, ErrNotFound
 	}
 	if err != nil {
 		return Run{}, fmt.Errorf("read run: %w", err)
 	}
+	run.Recovery, run.ForkRefused, run.RecoveryReady = recovery != 0, recovery == 2, recovery == 3
 	run.CreatedAt = time.UnixMilli(created).UTC()
 	run.SummaryWork.RetryAt = time.UnixMilli(retryAt).UTC()
 	if ended.Valid {
@@ -288,7 +299,7 @@ func scanRun(r row) (Run, error) {
 		run.EndedAt = &t
 	}
 	if parent.Valid || sourceSeq.Valid || kind.Valid {
-		run.Lineage = &Lineage{ParentID: parent.String, Kind: ResumeKind(kind.String), SourceSeq: sourceSeq.Int64}
+		run.Lineage = &Lineage{ParentID: parent.String, Kind: ResumeKind(kind.String), SourceSeq: sourceSeq.Int64, AutomaticFallback: run.Recovery && ResumeKind(kind.String) == Handoff}
 		// A missing cutoff is damage, not an empty parent.
 		if !sourceSeq.Valid {
 			run.Lineage.SourceSeq = -1
@@ -347,6 +358,10 @@ func (s *store) reserveAt(ctx context.Context, spec Spec, where *RemoteTarget, k
 		return Run{}, false, fmt.Errorf("reserve run: %w", err)
 	}
 	defer tx.Rollback()
+	recovery := kickoff != nil && kickoff.RecoveryPeerKey != ""
+	if recovery && (from == nil || where != nil) {
+		return Run{}, false, ErrInvalid
+	}
 	if key != "" {
 		run, err = scanRun(tx.QueryRowContext(ctx,
 			`SELECT `+columns+` FROM runs WHERE card_id = ? AND request_key = ?`, spec.CardID, key))
@@ -355,7 +370,7 @@ func (s *store) reserveAt(ctx context.Context, spec Spec, where *RemoteTarget, k
 			if run.Lineage != nil {
 				made = Continuation{run.Lineage.ParentID, run.Lineage.Kind}
 			}
-			if run.Spec != spec || (from == nil) != (run.Lineage == nil) || from != nil && *from != made ||
+			if run.Recovery != recovery || run.Spec != spec || (from == nil) != (run.Lineage == nil) || from != nil && *from != made ||
 				!sameTarget(run.Remote, where) {
 				return Run{}, false, errKeyMismatch
 			}
@@ -383,6 +398,27 @@ func (s *store) reserveAt(ctx context.Context, spec Spec, where *RemoteTarget, k
 			return Run{}, false, fmt.Errorf("the source conversation changed while the context was built: %w", ErrConflict)
 		}
 		parent, kind, sourceSeq = lineage.ParentID, lineage.Kind, lineage.SourceSeq
+		if recovery {
+			var peerBlocks bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs
+				WHERE card_id = ? AND request_key = ? AND NOT (
+					? = 'handoff' AND state = 'ended' AND recovery = 2 AND parent_run_id = ?))`,
+				spec.CardID, kickoff.RecoveryPeerKey, from.Kind, from.ParentID).Scan(&peerBlocks); err != nil {
+				return Run{}, false, err
+			}
+			if peerBlocks {
+				return Run{}, false, ErrConflict
+			}
+			var eligible bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs
+				WHERE id = ? AND interrupted = 1)`, from.ParentID).Scan(&eligible); err != nil {
+				return Run{}, false, err
+			}
+			if !eligible {
+				return Run{}, false, ErrNotInterrupted
+			}
+			lineage.AutomaticFallback = from.Kind == Handoff
+		}
 	}
 	id := ""
 	if kickoff != nil {
@@ -393,14 +429,18 @@ func (s *store) reserveAt(ctx context.Context, spec Spec, where *RemoteTarget, k
 			return Run{}, false, err
 		}
 	}
+	// A zero in interrupted records that this run replaced an interruption.
+	// It stays ineligible if it exits before readiness, even if the user
+	// dismisses the earlier interruption during launch.
 	run = Run{ID: id, Spec: spec, State: Reserved, Socket: socket, Lineage: lineage,
-		CreatedAt: time.UnixMilli(time.Now().UnixMilli()).UTC()}
+		CreatedAt: time.UnixMilli(time.Now().UnixMilli()).UTC(), Recovery: recovery}
 	_, err = tx.ExecContext(ctx, `INSERT INTO runs
 		(id, card_id, request_key, cwd, runtime, model, effort, mode, state, socket, created_at,
-			parent_run_id, resume_kind, source_seq)
-		VALUES (?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			parent_run_id, resume_kind, source_seq, recovery, interrupted)
+		VALUES (?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, 0),
+			(SELECT 0 FROM runs WHERE card_id = ? AND interrupted = 1))`,
 		run.ID, spec.CardID, key, spec.Cwd, spec.Runtime, spec.Model, spec.Effort, spec.Mode,
-		run.State, socket, run.CreatedAt.UnixMilli(), parent, kind, sourceSeq)
+		run.State, socket, run.CreatedAt.UnixMilli(), parent, kind, sourceSeq, recovery, spec.CardID)
 	if err != nil {
 		return Run{}, false, fmt.Errorf("reserve run: %w", err)
 	}
@@ -455,9 +495,19 @@ func (s *store) attach(ctx context.Context, id string, p Pane) error {
 
 // finish ends a run. Its final summary does not wait for the retry of an earlier one.
 func (s *store) finish(ctx context.Context, id string, reason EndReason) error {
+	return s.finishLocal(ctx, id, reason, false, false)
+}
+
+// The end and its sidebar entry are a single transition. A replacement that
+// never became ready cannot take over the source's place in the sidebar.
+func (s *store) finishLocal(ctx context.Context, id string, reason EndReason, remember, refused bool) error {
 	_, err := s.change(ctx, `UPDATE runs SET state = ?, end_reason = ?, disconnected = 0, ended_at = ?,
-		summary_tries = NULL, summary_retry_at = NULL
-		WHERE id = ? AND state <> ?`, Ended, reason, time.Now().UnixMilli(), id, Ended)
+		summary_tries = NULL, summary_retry_at = NULL,
+		interrupted = CASE WHEN ? AND (state = 'ready' OR (interrupted IS NULL AND recovery IS NULL))
+			AND NOT EXISTS (SELECT 1 FROM runs older WHERE older.card_id = runs.card_id AND older.interrupted = 1)
+			THEN 1 END,
+		recovery = CASE WHEN ? AND recovery = 1 AND state <> 'ready' THEN 2 ELSE recovery END
+		WHERE id = ? AND state <> ?`, Ended, reason, time.Now().UnixMilli(), remember, refused, id, Ended)
 	return err
 }
 

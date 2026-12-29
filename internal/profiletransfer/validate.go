@@ -163,6 +163,7 @@ func readTable(ctx context.Context, db *sql.DB, name string, t *table) error {
 // optionalColumns are those that older run stores lack, which the run store
 // adds when it opens.
 var optionalColumns = map[string]bool{
+	"interrupted": true, "recovery": true,
 	"parent_run_id": true, "source_seq": true, "resume_kind": true,
 	"summary_text": true, "summary_model": true, "summary_seq": true,
 	"summary_stage": true, "summary_status": true, "summary_tries": true, "summary_retry_at": true,

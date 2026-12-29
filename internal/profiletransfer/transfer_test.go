@@ -250,3 +250,39 @@ func TestRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestRoundTripDropsSidebarRecoveryAndKeepsFallback(t *testing.T) {
+	ctx := t.Context()
+	source := (fixture{}).build(t)
+	db, err := rawDB(filepath.Join(source, "runs", "db.sqlite"))
+	must(t, err)
+	_, err = db.Exec(`UPDATE runs SET interrupted = 1 WHERE id = 'run-ended-1';
+		UPDATE runs SET recovery = 3, request_key = 'recovery-key', parent_run_id = 'run-ended-1',
+			resume_kind = 'handoff', source_seq = 3,
+			card_id = (SELECT card_id FROM runs WHERE id = 'run-ended-1')
+			WHERE id = 'run-ended-2'`)
+	must(t, err)
+	must(t, db.Close())
+	verify := unchanged(t, source)
+	staged, dest := stage(t, source)
+	must(t, staged.Publish())
+	verify()
+	copied, err := runs.Open(ctx, dest, runs.Options{})
+	must(t, err)
+	defer copied.Close()
+	entries, err := copied.Interrupted(ctx)
+	must(t, err)
+	if len(entries) != 0 {
+		t.Fatalf("copied interruptions: %+v", entries)
+	}
+	child, err := copied.Run(ctx, "run-ended-2")
+	must(t, err)
+	if child.Lineage == nil || !child.Lineage.AutomaticFallback || child.Lineage.ParentID != "run-ended-1" || child.Lineage.SourceSeq != 3 {
+		t.Fatalf("copied lineage: %+v", child.Lineage)
+	}
+	key, err := copied.RequestKey(ctx, child.ID)
+	must(t, err)
+	if key != "" {
+		t.Fatalf("copied recovery key %q", key)
+	}
+}

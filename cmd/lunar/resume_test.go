@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/runs"
 )
@@ -91,4 +94,116 @@ func TestResumeAPI(t *testing.T) {
 	if got, err := agents.Latest(ctx, "c"); err != nil || got.ID != live.ID {
 		t.Fatalf("a refused resume reserved a run: %+v, %v", got, err)
 	}
+}
+
+type recoveryHTTPAdapter struct{ launch.Adapter }
+
+func (recoveryHTTPAdapter) Command(context.Context, launch.Start) (runs.Command, error) {
+	return runs.Command{Argv: []string{"/bin/sleep", "60"}}, nil
+}
+
+func (recoveryHTTPAdapter) Observe(context.Context, runs.Run, string, string) (launch.Observation, error) {
+	return launch.Observation{}, nil
+}
+
+func (recoveryHTTPAdapter) End(context.Context, runs.Run) error { return nil }
+
+func TestRecoveryAPI(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux is not installed")
+	}
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := board.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	agents := testRunsIn(t, root)
+	adapter := recoveryHTTPAdapter{}
+	control := launch.New(agents, store, launch.Options{Adapters: map[string]launch.Adapter{"fixture": adapter}})
+	mux := http.NewServeMux()
+	registerResume(mux, "token", agents, control)
+	card, err := store.CreateCard(ctx, "", "Recover me", "Saved history")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := runs.Spec{CardID: card.ID, Cwd: root, Runtime: "fixture", Mode: "auto"}
+	start := func() runs.Run {
+		r, err := agents.StartWithKickoff(ctx, spec, "", runs.Kickstart{FolderID: board.DataFolder},
+			func(run runs.Run) (runs.Command, error) { return adapter.Command(ctx, launch.Start{Run: run}) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	source := start()
+	if _, _, err := agents.Append(ctx, source.ID, "message", "message",
+		json.RawMessage(`{"role":"user","text":"Last question"}`)); err != nil {
+		t.Fatal(err)
+	}
+	interruptTestRun(t, agents, source)
+	post := func(card, id, token, key, extra string, status int, code string) runs.Run {
+		t.Helper()
+		body := fmt.Sprintf(`{"mode":"recovery","key":%q%s}`, key, extra)
+		path := "/api/cards/" + card + "/runs/" + id + "/resume"
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, strings.NewReader(body))
+		req.Header.Set(sessionHeader, token)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != status || code != "" && !strings.Contains(rec.Body.String(), `"error":"`+code+`"`) {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		var run runs.Run
+		if status == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &run); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return run
+	}
+	post(card.ID, source.ID, "wrong", "click", "", http.StatusForbidden, "no_session")
+	post("other", source.ID, "token", "click", "", http.StatusNotFound, "run_not_found")
+	post(card.ID, source.ID, "token", "click", `,"runtime":"other"`, http.StatusBadRequest, "invalid")
+	holder := start()
+	post(card.ID, source.ID, "token", "click", "", http.StatusConflict, "card_busy")
+	if _, err := agents.End(ctx, holder.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Move(ctx, card.ID, "", board.Done); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Archive(ctx, card.ID); err != nil {
+		t.Fatal(err)
+	}
+	post(card.ID, source.ID, "token", "click", "", http.StatusNotFound, "card_not_found")
+	if err := store.Unarchive(ctx, card.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	remote, err := agents.ReserveRemote(ctx, runs.Spec{CardID: card.ID, Runtime: "fixture", Mode: "auto"},
+		runs.RemoteTarget{Installation: "installation", Machine: "machine", Target: "target", Cwd: "/remote"}, "ssh", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agents.FailRemoteLaunch(ctx, remote.ID, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	post(card.ID, remote.ID, "token", "click", "", http.StatusConflict, "not_interrupted")
+
+	child := post(card.ID, source.ID, "token", "click", "", http.StatusOK, "")
+	if child.Lineage == nil || child.Lineage.ParentID != source.ID || !child.Lineage.AutomaticFallback ||
+		child.Runtime != spec.Runtime || child.Model != "" || child.Effort != "" || child.Cwd != spec.Cwd {
+		t.Fatalf("fallback = %+v", child)
+	}
+	if err := agents.MarkReady(ctx, child.ID); err != nil {
+		t.Fatal(err)
+	}
+	if repeat := post(card.ID, source.ID, "token", "click", "", http.StatusOK, ""); repeat.ID != child.ID {
+		t.Fatalf("duplicate request returned %s, want %s", repeat.ID, child.ID)
+	}
+	post(card.ID, source.ID, "token", "another-click", "", http.StatusConflict, "not_interrupted")
 }

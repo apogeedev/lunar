@@ -553,3 +553,207 @@ func TestArchivedCardRefusesLaunchAndContinue(t *testing.T) {
 		}
 	}
 }
+
+type recoveryForker struct {
+	*fakeAdapter
+	probeErr, commandErr, observeErr error
+}
+
+func (a recoveryForker) CheckFork(context.Context, runs.Run, string) error { return a.probeErr }
+
+func (a recoveryForker) Command(ctx context.Context, s Start) (runs.Command, error) {
+	if s.Mode == runs.StartNative && a.commandErr != nil {
+		return runs.Command{}, a.commandErr
+	}
+	return a.fakeAdapter.Command(ctx, s)
+}
+
+func (a recoveryForker) Observe(ctx context.Context, run runs.Run, frame, cursor string) (Observation, error) {
+	if run.Recovery && run.Lineage.Kind == runs.Native && a.observeErr != nil {
+		return Observation{}, a.observeErr
+	}
+	return a.fakeAdapter.Observe(ctx, run, frame, cursor)
+}
+
+func (f *fixture) interruptRun(id string) runs.Run {
+	f.t.Helper()
+	ctx := context.Background()
+	pid, err := f.m.WorkerPID(ctx, id)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		f.t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := f.m.Reconcile(ctx); err != nil {
+			f.t.Fatal(err)
+		}
+		run, err := f.m.Run(ctx, id)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if !run.Live() {
+			return run
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("run remained live: %+v", run)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (f *fixture) interruptedSource(history bool) runs.Run {
+	f.t.Helper()
+	f.write("session", "parent")
+	req := f.request("recover-source")
+	req.Model, req.Effort = "saved-model", "high"
+	run, err := f.c.Launch(context.Background(), req)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if history {
+		f.until(run.ID, "the opening message", func(v View) bool { return v.Kickoff.State == runs.Delivered })
+	} else {
+		f.shows(run.ID, "COMPOSER")
+		if err := f.m.SetRuntimeSession(context.Background(), run.ID, "parent"); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	run = f.interruptRun(run.ID)
+	if !run.Interrupted {
+		f.t.Fatalf("source has no interruption: %+v", run)
+	}
+	if err := f.c.Step(context.Background(), run.ID); err != nil {
+		f.t.Fatal(err)
+	}
+	for _, name := range []string{"record", "input", "session"} {
+		os.Remove(filepath.Join(f.adapter.dir, name))
+	}
+	return run
+}
+
+func TestRecoverInterrupted(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		probe, launch, observe error
+		fallback               bool
+	}{
+		{name: "native"},
+		{name: "probe refusal", probe: ErrNativeUnavailable, fallback: true},
+		{name: "pre-spawn refusal", launch: ErrNativeUnavailable, fallback: true},
+		{name: "refusal after spawn", observe: ErrNativeUnavailable, fallback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newFixture(t, "")
+			source := f.interruptedSource(true)
+			if err := f.store.SetPermissionMode(ctx, board.ModeYOLO); err != nil {
+				t.Fatal(err)
+			}
+			f.c.opts.Adapters["fake"] = recoveryForker{f.adapter, tc.probe, tc.launch, tc.observe}
+			f.c.opts.ValidateTarget = func(_ context.Context, runtime, model, effort string) error {
+				if runtime != source.Runtime || model != source.Model || effort != source.Effort {
+					t.Fatalf("validating %q %q %q, source %+v", runtime, model, effort, source.Spec)
+				}
+				return nil
+			}
+			run, err := f.c.RecoverInterrupted(ctx, source.CardID, source.ID, "click")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.observe != nil {
+				f.until(run.ID, "the refused launch to end", func(v View) bool { return !v.Run.Live() })
+				f.restart() // refusal is durable before the second path is reserved
+				run, err = f.c.RecoverInterrupted(ctx, source.CardID, source.ID, "click")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if run.ID == source.ID || run.Cwd != source.Cwd || run.Runtime != source.Runtime ||
+				run.Model != source.Model || run.Effort != source.Effort || run.Mode != string(board.ModeYOLO) {
+				t.Fatalf("saved settings not applied: %+v", run)
+			}
+			kind := runs.Native
+			if tc.fallback {
+				kind = runs.Handoff
+			} else {
+				f.write("session", "child")
+			}
+			if l := run.Lineage; l == nil || l.ParentID != source.ID || l.Kind != kind || l.AutomaticFallback != tc.fallback {
+				t.Fatalf("lineage = %+v", l)
+			}
+			f.ready(run.ID)
+			f.restart()
+			if again, err := f.c.RecoverInterrupted(ctx, source.CardID, source.ID, "click"); err != nil || again.ID != run.ID {
+				t.Fatalf("retry after readiness and restart = %+v, %v", again, err)
+			}
+			if _, err := f.c.RecoverInterrupted(ctx, source.CardID, source.ID, "another click"); !errors.Is(err, runs.ErrNotInterrupted) {
+				t.Fatalf("stale source = %v", err)
+			}
+			if !tc.fallback {
+				return
+			}
+			v := f.ready(run.ID)
+			if v.Queue != nil || v.Kickoff != nil || v.Opening == nil || !v.Opening.ContextPending {
+				t.Fatalf("first turn after restart = %+v", v)
+			}
+			f.send(run.ID, "first", "continue here")
+			f.delivered(run.ID)
+			if got := f.pastes(); len(got) != 1 || !strings.Contains(got[0], "please look") ||
+				!strings.HasSuffix(got[0], "continue here") || strings.Contains(got[0], "couldn’t be resumed natively") {
+				t.Fatalf("first send = %q", got)
+			}
+		})
+	}
+}
+
+func TestRecoverInterruptedOnlyFallsBackOnDefinitiveRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		history             bool
+		probe, launch, want error
+		count               int
+	}{
+		{"no readable history", false, ErrNativeUnavailable, nil, ErrNoContext, 1},
+		{"probe timeout", true, context.DeadlineExceeded, nil, context.DeadlineExceeded, 1},
+		{"export command failed", true, errors.Join(ErrNativeUnavailable, context.DeadlineExceeded), nil, context.DeadlineExceeded, 1},
+		{"runtime disappeared", true, nil, runs.ErrNoRuntime, runs.ErrNoRuntime, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, "")
+			source := f.interruptedSource(tc.history)
+			f.c.opts.Adapters["fake"] = recoveryForker{fakeAdapter: f.adapter, probeErr: tc.probe, commandErr: tc.launch}
+			if _, err := f.c.RecoverInterrupted(t.Context(), source.CardID, source.ID, "click"); !errors.Is(err, tc.want) {
+				t.Fatalf("recovery = %v, want %v", err, tc.want)
+			}
+			all, err := f.m.All(t.Context())
+			if err != nil || len(all) != tc.count || !all[0].Interrupted {
+				t.Fatalf("runs after failure = %+v, %v", all, err)
+			}
+		})
+	}
+}
+
+func TestRecoverInterruptedWithPendingContext(t *testing.T) {
+	f := newFixture(t, "")
+	ctx := t.Context()
+	source := f.interruptedSource(true)
+	first, err := f.c.Continue(ctx, f.continuation("manual", source, runs.StartHandoff))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write("session", "pending")
+	f.ready(first.ID)
+	first = f.interruptRun(first.ID)
+	f.forking()
+	next, err := f.c.RecoverInterrupted(ctx, first.CardID, first.ID, "click")
+	if err != nil || next.Lineage == nil || !next.Lineage.AutomaticFallback || next.Lineage.ParentID != first.ID {
+		t.Fatalf("recover pending context = %+v, %v", next, err)
+	}
+	opening, err := f.m.Opening(ctx, next.ID)
+	if err != nil || opening == nil || !strings.Contains(opening.System, "please look") {
+		t.Fatalf("inherited context = %+v, %v", opening, err)
+	}
+}

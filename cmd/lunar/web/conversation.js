@@ -1,14 +1,16 @@
 // The live agents of the rail, their state on board cards, and the conversation
 // that replaces the board. The same reader shows a live run and an ended one.
 // All recorded text goes through textContent.
-import { decideTrust, loadCard, loadCardRun, loadEvents, loadInteraction, loadLatestRun, loadRuns, liveRemote, openFile } from "./adapter.js";
+import { decideTrust, loadCard, loadCardRun, loadEvents, loadInteraction, loadLatestRun, loadAgentRuns, liveRemote, openFile, resumeRun } from "./adapter.js";
 import { composer } from "./composer.js";
 import { HEADINGS, recapAnswers, recapChoices, resolvedHeading, unconfirmed, withdrawnQuestion } from "./decision-model.js";
 import { decisionPanel } from "./decisions.js";
-import { ARROW, clickSequence, icon, linkFocus } from "./dom.js";
+import { ARROW, button, clickSequence, icon, linkFocus } from "./dom.js";
 import { UNSUPPORTED } from "./followup.js";
 import { FOLDER, MODES, ROUND } from "./launcher.js";
 import { showRemoteFile } from "./remote-file.js";
+import { agentRows, fallbackNotice, isInterrupted, keepRecoveryKey } from "./recovery-model.js";
+import { RESUME_ERRORS } from "./resume-model.js";
 import { blocks, countChanges, diffLines, elapsed, looksLikeDiff, markdown, previewCall, shortDate, toolInput, transcript, withoutInstructions } from "./transcript.js";
 
 const RUNS_MS = 2000;
@@ -24,6 +26,7 @@ export const STATES = {
   attention: "Needs input",
   disconnected: "Disconnected",
   ended: "Ended",
+  interrupted: "Interrupted",
 };
 
 function el(tag, attrs = {}, ...children) {
@@ -61,6 +64,26 @@ function arrange(parent, wanted) {
 // --- Live runs: the rail and the board ---
 
 let live = [];
+let interrupted = [];
+const archived = new Set();
+const recoveringRuns = new Map();
+const recoveryFeedback = new Map();
+const recoveryKeyName = (id) => `lunar-recovery-${id}`;
+const recoveryKeys = new Map();
+
+function recoveryKey(id) {
+  let key = recoveryKeys.get(id);
+  try { key ??= sessionStorage.getItem(recoveryKeyName(id)); } catch {}
+  key ??= crypto.randomUUID();
+  recoveryKeys.set(id, key);
+  try { sessionStorage.setItem(recoveryKeyName(id), key); } catch {}
+  return key;
+}
+
+function clearRecoveryKey(id) {
+  recoveryKeys.delete(id);
+  try { sessionStorage.removeItem(recoveryKeyName(id)); } catch {}
+}
 let liveKnown = false;
 let observing = true; // false while the live runs cannot be read
 const titles = new Map(); // card id -> title
@@ -80,7 +103,10 @@ export function liveState(run) {
 
 async function readTitle(card) {
   try {
-    titles.set(card, (await loadCard(card)).title);
+    const detail = await loadCard(card);
+    titles.set(card, detail.title);
+    if (detail.archived) archived.add(card);
+    else archived.delete(card);
   } catch (error) {
     // An archived card keeps the title it was last seen with.
     if (!titles.has(card)) console.warn(error);
@@ -204,29 +230,38 @@ function watchLinks() {
 }
 
 function drawRail() {
-  rail.hidden = live.length === 0;
-  for (const id of railItems.keys()) if (!live.some((run) => run.id === id)) railItems.delete(id);
+  const rows = agentRows(live, interrupted);
+  rail.hidden = rows.length === 0;
+  for (const id of railItems.keys()) if (!rows.some((run) => run.id === id)) railItems.delete(id);
   setText(railCount, String(live.length));
   // Newest first; the server lists the oldest first.
-  arrange(railList, live.toReversed().map((run) => {
+  arrange(railList, rows.toReversed().map((run) => {
     let item = railItems.get(run.id);
     if (!item) {
       const button = el("button", { type: "button", class: "rail-item", "data-run": run.id, "data-card": run.cardId },
         dot(), el("span", { class: "agent-title" }),
-        el("span", { class: "visually-hidden" }, ", ", el("span", { class: "agent-state" })),
+        el("span", { class: "agent-state visually-hidden", "aria-hidden": "true" }),
         icon(ARROW, 12, 1.6));
-      button.addEventListener("click", () => openConversation(run.cardId, run));
+      button.addEventListener("click", () => {
+        const running = live.find((entry) => entry.id === run.id);
+        if (running) openConversation(run.cardId, running);
+        else openRun(run.cardId, run.id);
+      });
       item = el("li", {}, button);
       railItems.set(run.id, item);
     }
     const button = item.firstChild;
     const title = titles.get(run.cardId) ?? run.cardId;
-    const state = STATES[activity(run)] ?? activity(run);
+    const kind = run.state === "ended" ? "interrupted" : activity(run);
+    const state = STATES[kind] ?? kind;
     const tip = `${title} · ${state} · ${RUNTIMES[run.runtime] ?? run.runtime}`;
     setText(button.querySelector(".agent-title"), title);
-    setText(button.querySelector(".agent-state"), state);
+    const label = button.querySelector(".agent-state");
+    setText(label, state);
+    label.classList.toggle("visually-hidden", kind !== "interrupted");
     if (button.title !== tip) button.title = tip;
-    button.dataset.state = activity(run);
+    button.dataset.state = kind;
+    button.setAttribute("aria-label", `${title}, ${state}`);
     if (view?.run?.id === run.id) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
     return item;
@@ -249,10 +284,15 @@ async function pollRuns() {
   readRunsAgain = false;
   readingRuns = true;
   try {
-    const next = await loadRuns();
+    const { runs: next, interrupted: saved = [] } = await loadAgentRuns();
     observed(next);
-    await Promise.all(next.filter((run) => !titles.has(run.cardId) || !liveRun(run.cardId)).map((run) => readTitle(run.cardId)));
+    const titleReads = new Set(next.filter((run) => !titles.has(run.cardId) || !liveRun(run.cardId)).map((run) => run.cardId));
+    for (const run of saved) {
+      if (!titles.has(run.cardId) || !isInterrupted(run, interrupted)) titleReads.add(run.cardId);
+    }
+    await Promise.all([...titleReads].map(readTitle));
     live = next;
+    interrupted = saved;
     liveKnown = true;
     observing = true;
     drawRail();
@@ -336,7 +376,7 @@ export function initConversations({ details, launch, onRuns, notice }) {
   showDetails = details;
   startAgain = launch;
   railList = el("ul");
-  railCount = el("span", { class: "count mono" });
+  railCount = el("span", { class: "count mono", "aria-label": "Live agents" });
   rail = el("section", { class: "live-agents", "aria-labelledby": "agents-title", hidden: "" },
     el("div", { class: "agents-head" }, el("h2", { id: "agents-title" }, "Agents"), railCount), railList);
   document.querySelector("nav .build").before(rail);
@@ -671,6 +711,11 @@ function earlierPages({ scroller, list, run, held, add }) {
 // What a continued run inherited from one ancestor: its record up to `through`,
 // shown without any control over it. `place` keeps the reader's position in
 // `scroller` while the segment changes. It starts out hidden (see reveal()).
+function fallbackLine(run) {
+  const text = fallbackNotice(run);
+  return el("p", { class: "recovery-notice", ...(text ? {} : { hidden: "" }) }, text);
+}
+
 function segment({ run, through }, label, scroller, place) {
   let events = [];
   let closed = false;
@@ -689,7 +734,7 @@ function segment({ run, through }, label, scroller, place) {
   });
   const node = el("section", { class: "segment", "aria-label": label, hidden: "" },
     // No anchor: an earlier page goes in below it, above what is being read.
-    el("p", { class: "divider" }, label), note, earlier.line, list);
+    el("p", { class: "divider" }, label), fallbackLine(run), note, earlier.line, list);
   const nodes = new Map(); // every key of an item -> { node }, as last drawn
 
   function draw() {
@@ -855,7 +900,7 @@ function launchBanner(card, shownRun, changed, pinned, relayPaused) {
     // A withdrawn prompt was dismissed or moved to the composer.
     if (!kickoff || delivered || kickoff.state === "cancelled") return null;
     // A run read out of history offers nothing to act on once it has ended.
-    if (pinned && run.state === "ended") return null;
+    if (run.state === "ended" && (pinned() || isInterrupted(run, interrupted))) return null;
     const text = (key, title, detail) => [key, el("div", { class: "launch-text" }, el("strong", {}, title), el("p", {}, detail))];
     if (run.state === "ended") {
       // Its last records may still be on their way.
@@ -985,6 +1030,7 @@ function conversation(card, pinned, run) {
   const inherited = el("div", { class: "inherited" });
   const opening = el("p", { class: "divider opening", "data-anchor": "", hidden: "" });
   const boundary = el("p", { class: "divider boundary", "data-anchor": "", hidden: "" });
+  const fallback = el("p", { class: "recovery-notice", hidden: "" });
   // The last line. It takes no space while empty, so tick() keeps a reader at
   // the end there as turns start and stop.
   const working = el("p", { class: "working" }, dot(), el("span"));
@@ -999,11 +1045,11 @@ function conversation(card, pinned, run) {
       draw();
     },
   });
-  scroller.append(inherited, boundary, opening, empty, earlier.line, list, working);
+  scroller.append(inherited, boundary, fallback, opening, empty, earlier.line, list, working);
   let deciding = null; // the controls of a pending request, while the run is live
   let decidingIDs = []; // the requests they show
   const jump = el("button", { type: "button", class: "jump", hidden: "" }, icon(DOWN, 11, 2, ROUND), "Jump to latest");
-  const banner = launchBanner(card, () => current.run, () => { current.update(); refreshRuns(); }, pinned !== null, relayPaused);
+  const banner = launchBanner(card, () => current.run, () => { current.update(); refreshRuns(); }, () => pinned !== null, relayPaused);
   const root = el("section", { class: "conversation", "aria-label": "Conversation" },
     el("header", {}, title, details, facts, mode, el("span", { class: "run-state" }, state, took)),
     remoteLocation,
@@ -1014,9 +1060,85 @@ function conversation(card, pinned, run) {
 
   let composing = null; // the composer, once the run is known
   let greeted = false; // a continuation's composer has had the keyboard
+  let recoveryBusy = false;
+  let recoveryFailure = null;
+  const resume = button("Resume", {}, () => recover());
+  const recoveryNote = el("p", { class: "recovery-error", role: "status" });
+  const jumpLive = button("Jump to live conversation", { hidden: "" }, () => {
+    const holder = liveRun(card) ?? recoveryFailure?.run;
+    if (holder && holder.state !== "ended") openConversation(card, holder);
+  });
+  const recoveryActions = el("div", { class: "recovery-actions" }, resume, jumpLive, recoveryNote);
+  const interruptedHere = () => isInterrupted(current.run, interrupted);
+
+  function recoveryControls() {
+    const available = current.ended && interruptedHere();
+    composing.setRecovery(available, recoveryBusy);
+    if (available) {
+      if (!recoveryActions.isConnected) composing.root.append(recoveryActions);
+    } else {
+      recoveryActions.remove();
+    }
+    resume.hidden = archived.has(card);
+    resume.disabled = recoveryBusy;
+    jumpLive.hidden = recoveryFailure?.code !== "card_busy";
+    setText(recoveryNote, recoveryFailure ? ({
+      not_interrupted: "This conversation is no longer interrupted.",
+      card_not_found: "This card is unavailable for recovery.",
+      transcript_unsettled: "Lunar is still saving the transcript. Try again shortly.",
+      invalid: "The saved model or effort is unavailable for this runtime.",
+    }[recoveryFailure.code] ?? RESUME_ERRORS[recoveryFailure.code] ?? RESUME_ERRORS.launch_failed) : "");
+    const head = root.querySelector("header");
+    if (!current.ended || available) {
+      if (!composing.end.isConnected) head.append(composing.end);
+    } else {
+      composing.end.remove();
+    }
+  }
+
+  async function recover(action) {
+    if (recoveryBusy || !action && !interruptedHere()) return;
+    action ??= { source: current.run.id, key: recoveryKey(current.run.id) };
+    recoveryBusy = true;
+    recoveryFailure = null;
+    recoveryControls();
+    try {
+      const made = await resumeRun(card, action.source, { mode: "recovery", key: action.key });
+      if (made.state === "ready" || made.state === "ended") clearRecoveryKey(action.source);
+      else recoveringRuns.set(made.id, action);
+      if (!closed && made.id !== current.run.id) openConversation(card, made);
+      refreshRuns();
+    } catch (error) {
+      if (!keepRecoveryKey(error)) clearRecoveryKey(action.source);
+      if (closed) return;
+      if (action.source !== current.run.id && isInterrupted({ id: action.source, cardId: card }, interrupted)) {
+        recoveryFeedback.set(action.source, error);
+        openRun(card, action.source);
+      } else {
+        recoveryFailure = error;
+      }
+      refreshRuns();
+    } finally {
+      recoveryBusy = false;
+      if (!closed) recoveryControls();
+    }
+  }
+
+  function followRecovery() {
+    const action = recoveringRuns.get(current.run?.id);
+    if (!action) return;
+    if (current.ended) {
+      recoveringRuns.delete(current.run.id);
+      if (!composing.endRequested && !interruptedHere()) recover(action);
+      else clearRecoveryKey(action.source);
+    } else if (current.run.state === "ready") {
+      recoveringRuns.delete(current.run.id);
+      clearRecoveryKey(action.source);
+    }
+  }
 
   function returnToOverview() {
-    if (!composing?.endRequested) return;
+    if (!composing?.endRequested || (!composing.endConfirmed && !current.run?.remote)) return;
     // Let the composer finish processing the interaction that reported the end.
     queueMicrotask(() => {
       const { card, pinned } = address();
@@ -1037,7 +1159,7 @@ function conversation(card, pinned, run) {
         activity: () => activity(current.run),
         paused: relayPaused,
         ended: (terminal) => {
-          if (closed || current.ended || terminal.id !== current.run.id) return;
+          if (closed || terminal.id !== current.run.id) return;
           current.run = terminal;
           current.ended = true;
           header();
@@ -1051,11 +1173,19 @@ function conversation(card, pinned, run) {
         // Whoever sends a message wants to see it, wherever they were reading.
         sent: () => { follow = true; },
       });
+      recoveryActions.insertBefore(composing.recoveryEnd, jumpLive);
       root.append(composing.root);
-      if (!ended) root.querySelector("header").append(composing.end);
+      recoveryFailure = recoveryFeedback.get(run.id) ?? null;
+      recoveryFeedback.delete(run.id);
     }
+    const hadPromptFocus = ended && composing.root.querySelector(".composer-row :focus");
     if (ended) composing.finish();
     else composing.update(run);
+    recoveryControls();
+    if (hadPromptFocus && interruptedHere()) {
+      if (resume.hidden) composing.end.focus();
+      else resume.focus();
+    }
     // A continuation opens ready for the user's first words, which only they
     // write. Once, and only if the keyboard has not been taken elsewhere.
     if (!ended && run.lineage && !greeted) {
@@ -1330,6 +1460,8 @@ function conversation(card, pinned, run) {
       boundary.textContent = ancestryBroken ? "The earlier history of this conversation can’t be shown."
         : ancestry.length ? continued(run.runtime, ancestry.at(-1).run.runtime) : "";
       boundary.hidden = !boundary.textContent;
+      setText(fallback, fallbackNotice(run));
+      fallback.hidden = !fallback.textContent;
       reveal();
     });
   }
@@ -1429,10 +1561,11 @@ function conversation(card, pinned, run) {
       readMachine();
       banner.update();
     }
-    paintChip(state, ended ? "ended" : activity(run));
+    paintChip(state, ended ? interruptedHere() ? "interrupted" : "ended" : activity(run));
     const wasEnded = root.classList.contains("ended");
     root.classList.toggle("ended", ended);
     compose();
+    followRecovery();
     decide();
     readAncestry();
     if (ended !== wasEnded && loaded) draw();
@@ -1446,7 +1579,7 @@ function conversation(card, pinned, run) {
     setText(took, time);
     const { height } = working.getBoundingClientRect();
     working.classList.toggle("busy", busy);
-    setText(working.lastChild, ended ? "Session ended · Transcript is read-only"
+    setText(working.lastChild, ended ? interruptedHere() ? "Transcript is read-only" : "Session ended · Transcript is read-only"
       : busy ? `Working${time}${run.stalled ? " · the runtime reports no progress" : ""}` : "");
     // Only if it came, went or wrapped: every second would fight a reader who
     // opened a call.
@@ -1508,10 +1641,18 @@ function conversation(card, pinned, run) {
       banner.watch();
     } else if (current.run && liveKnown) {
       // The list may be older than a run that was only just started.
-      if (!current.ended && !(await hasEnded(current.run))) return;
+      const saved = interrupted.find((run) => run.id === current.run.id);
+      if (!current.ended && !saved && !(await hasEnded(current.run))) return;
       if (closed) return;
       const was = current.ended;
       current.ended = true;
+      if (saved) {
+        current.run = saved;
+        if (pinned === null) {
+          pinned = current.pinned = saved.id;
+          history.replaceState(history.state, "", conversationHash(card, saved.id));
+        }
+      }
       header();
       if (!was) read(); // the final output
       banner.watch();

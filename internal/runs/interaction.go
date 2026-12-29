@@ -171,6 +171,9 @@ type Kickstart struct {
 	Opening *Opening
 	// SourceSeq, if set, is the source boundary used to build the briefing.
 	SourceSeq *int64
+	// RecoveryPeerKey names the other path of a recovery request. When set,
+	// Opening must name the current local interruption.
+	RecoveryPeerKey string
 }
 
 // record stores a run's kickoff, or its opening. The kickoff's id is the slot's name, which no follow-up

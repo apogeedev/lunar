@@ -148,7 +148,11 @@ export async function unarchiveCard(id) {
 
 // The live runs, each with its `activity` (see internal/runs).
 export async function loadRuns() {
-  return (await (await session("/api/runs", { signal: AbortSignal.timeout(10000) })).json()).runs;
+  return (await loadAgentRuns()).runs;
+}
+
+export async function loadAgentRuns() {
+  return (await session("/api/runs", { signal: AbortSignal.timeout(10000) })).json();
 }
 
 // The card's latest run, live or ended, or null if it never had one.

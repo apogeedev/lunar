@@ -172,7 +172,7 @@ func (a *agents) openStores(ctx context.Context, existing bool) error {
 	if err := checkFile(filepath.Join(a.layout.Runs, "db.sqlite"), a.layout.UID); err != nil {
 		return err
 	}
-	m, err := runs.Open(ctx, a.layout.Dir, runs.Options{Socket: a.layout.TmuxSocket, Existing: existing})
+	m, err := runs.Open(ctx, a.layout.Dir, runs.Options{Socket: a.layout.TmuxSocket, Existing: existing, DisableRecovery: true})
 	if err != nil {
 		return err
 	}

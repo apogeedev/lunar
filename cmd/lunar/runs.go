@@ -24,7 +24,15 @@ func registerRuns(mux *http.ServeMux, app appSession, store *board.Store, agents
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"runs": out})
+		interrupted, err := agents.Interrupted(r.Context())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Runs        []liveRun  `json:"runs"`
+			Interrupted []runs.Run `json:"interrupted,omitempty"`
+		}{out, interrupted})
 	}))
 	// The card's latest run, for reading its record after it has ended; null if
 	// it never had one. With ?key=, the run that launch key made instead, so a

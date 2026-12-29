@@ -1418,3 +1418,11 @@ dialog:is(.remote-add-target, .remote-setup) { box-shadow: 0 10px 28px rgb(48 57
   color: var(--muted);
   font-size: 0.8em;
 }
+
+.rail-item[data-state="interrupted"] { background: #eeece8; color: #555550; }
+.rail-item[data-state="interrupted"] .agent-state { display: inline; flex: none; font-size: 10px; }
+.rail-item[data-state="interrupted"]:is(.linked, [aria-current="page"]) { background: #e5e3df; }
+.recovery-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-block: 4px 16px; }
+.recovery-error:empty { display: none; }
+.recovery-error { flex-basis: 100%; color: var(--danger); }
+.recovery-notice { color: var(--muted); font-size: 12px; margin-block: 8px 16px; }

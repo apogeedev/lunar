@@ -10,7 +10,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/runs"
@@ -115,6 +117,105 @@ func TestRunAPI(t *testing.T) {
 	do("POST", "/api/runs/"+run.ID+"/end", "token", http.StatusOK, `"endReason":"stopped"`)
 	do("GET", "/api/runs", "token", http.StatusOK, `{"runs":[]}`)
 	do("GET", "/api/cards/c/run", "token", http.StatusOK, `"state":"ended"`)
+}
+
+func interruptTestRun(t *testing.T, agents *runs.Manager, run runs.Run) {
+	t.Helper()
+	ctx := t.Context()
+	if err := agents.MarkReady(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pid, err := agents.WorkerPID(ctx, run.ID)
+		if err == nil {
+			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		if !errors.Is(err, runs.ErrNotFound) || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if err := agents.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got, err := agents.Run(ctx, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Interrupted {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run did not become interrupted: %+v", got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestInterruptedRunAPI(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux is not installed")
+	}
+	ctx := t.Context()
+	agents := testRuns(t)
+	control := launch.New(agents, nil, launch.Options{})
+	mux := http.NewServeMux()
+	registerRuns(mux, "token", nil, agents, control, func(string) {})
+	registerInteraction(mux, "token", control)
+	cwd, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(card string) runs.Run {
+		run, err := agents.Start(ctx, runs.Spec{CardID: card, Cwd: cwd, Runtime: "fixture"}, "",
+			func(runs.Run) (runs.Command, error) { return runs.Command{Argv: []string{"/bin/sleep", "60"}}, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	source, live := start("interrupted"), start("live")
+	interruptTestRun(t, agents, source)
+	request := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1"+path, nil)
+		req.Header.Set(sessionHeader, "token")
+		res := httptest.NewRecorder()
+		mux.ServeHTTP(res, req)
+		if res.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", method, path, res.Code, res.Body)
+		}
+		return res
+	}
+	poll := func() ([]runs.Run, []runs.Run) {
+		var result struct {
+			Runs, Interrupted []runs.Run
+		}
+		res := request("GET", "/api/runs")
+		if err := json.NewDecoder(res.Body).Decode(&result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Runs, result.Interrupted
+	}
+	running, interrupted := poll()
+	if len(running) != 1 || running[0].ID != live.ID || len(interrupted) != 1 || interrupted[0].ID != source.ID {
+		t.Fatalf("live = %+v, interrupted = %+v", running, interrupted)
+	}
+	for range 2 {
+		request("POST", "/api/runs/"+source.ID+"/end")
+	}
+	if running, interrupted = poll(); len(running) != 1 || running[0].ID != live.ID || len(interrupted) != 0 {
+		t.Fatalf("after End: live = %+v, interrupted = %+v", running, interrupted)
+	}
+	exact := request("GET", "/api/cards/"+source.CardID+"/runs/"+source.ID)
+	if !strings.Contains(exact.Body.String(), `"endReason":"exited"`) {
+		t.Fatalf("history lost: %s", exact.Body)
+	}
 }
 
 func TestCardHistoryAPI(t *testing.T) {

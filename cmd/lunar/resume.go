@@ -72,6 +72,18 @@ func registerResume(mux *http.ServeMux, app appSession, agents *runs.Manager, co
 		req := launch.Continuation{Key: in.Key, CardID: r.PathValue("id"), SourceID: r.PathValue("run"),
 			Runtime: in.Runtime, Model: in.Model, Effort: in.Effort, Permission: in.Permission, TargetID: in.TargetID}
 		switch in.Mode {
+		case "recovery":
+			if in.TargetID != "" || in.Runtime != "" || in.Model != "" || in.Effort != "" || in.Permission != "" {
+				writeError(w, runs.ErrInvalid)
+				return
+			}
+			run, err := control.RecoverInterrupted(r.Context(), req.CardID, req.SourceID, req.Key)
+			if err != nil {
+				writeResumeError(w, r, agents, req.CardID, run, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, run)
+			return
 		case "native":
 			req.Mode = runs.StartNative
 		case "handoff":
@@ -112,6 +124,12 @@ func writeResumeError(w http.ResponseWriter, r *http.Request, agents *runs.Manag
 			}
 		}
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "card_busy", "run": run})
+	case errors.Is(err, runs.ErrNotInterrupted):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "not_interrupted"})
+	case errors.Is(err, launch.ErrTranscriptUnsettled):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "transcript_unsettled"})
+	case errors.Is(err, launch.ErrRecoveryFailed):
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "launch_failed", "run": run})
 	case errors.Is(err, launch.ErrNativeUnavailable):
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "native_unavailable"})
 	case errors.Is(err, launch.ErrNoContext):
