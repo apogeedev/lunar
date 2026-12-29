@@ -101,8 +101,9 @@ function composer() {
   const rows = claude
     ? [rule, `❯ ${input}`, rule, "  ? for shortcuts"]
     : [edge, `› ${input || faint("Ask Codex to do anything")}`, edge, status, "  ← for agents · ? for shortcuts"];
-  draw(["Ready.", "", ...rows]);
+  draw(["Ready.", "", ...asyncSummary(), ...rows]);
   onKey = (key, text) => {
+    if (key === "S-Left" && asyncQueue.length) return showAsync(0);
     if (text !== undefined) {
       // Codex folds a long paste into a placeholder.
       composer.sent = text;
@@ -355,7 +356,8 @@ function codexSelection() {
 }
 
 // Asks to run `touch /x`. `broader` adds the row that grants more than that.
-function codexApproval(broader) {
+function codexApproval(broader, duringAsync = false) {
+  if (duringAsync) asyncFrame = false;
   const command = "touch /x";
   const options = ["Yes, proceed", ...(broader ? [`Yes, and don't ask again for commands that start with \`${command}\``] : []),
     "No, and tell Codex what to do differently"];
@@ -364,7 +366,8 @@ function codexApproval(broader) {
   let cursor = 0;
   const show = () => draw(["  Would you like to run the following command?", "", "  Reason: It marks the spot", "", `  $ ${command}`, "",
     ...numbered(options.map((label, i) => `${label} (${keys[i]})`), cursor, "›", ""), "", "  Press enter to confirm or esc to cancel"]);
-  onKey = (key) => {
+  onKey = (key, text) => {
+    if (duringAsync) log({ approvalInput: text === undefined ? { key } : { paste: text } });
     if (key === "Enter") {
       log({ result: options[cursor] });
       const denied = cursor === options.length - 1;
@@ -378,6 +381,82 @@ function codexApproval(broader) {
     show();
   };
   show();
+}
+
+const asyncTool = "request_user_input_async";
+const asyncQueue = [];
+let asyncFrame = false;
+const asyncQuestion = (title, ...options) => ({ title, options });
+const format = asyncQuestion("Format?", "PDF", "HTML");
+const detail = asyncQuestion("Detail?", "Brief", "Full");
+const color = asyncQuestion("Accent?", "Amber", "Teal");
+
+function asyncSummary() {
+  asyncFrame = false;
+  if (!asyncQueue.length) return [];
+  const count = asyncQueue.length;
+  return [`  ? ${count} ${count === 1 ? "question" : "questions"}`, "    ⇧← to answer", ""];
+}
+
+function showAsync(page) {
+  asyncFrame = true;
+  const q = asyncQueue[page];
+  const { title, options } = q;
+  const other = q.draft ? q.draft.replaceAll("\n", "\n       ") : faint("Other");
+  const rows = options.length
+    ? numbered([...options, other], q.cursor, "›", "  ")
+    : [q.draft || faint("Type your answer")];
+  const position = options.length || asyncQueue.length > 1 ? [`  ${page + 1} of ${asyncQueue.length}`, ""] : [];
+  draw([...position, `  ${title}`, "", ...rows, "",
+    `  enter submit   ⌃] skip   ⇧→ ${page ? "prev question" : "main prompt"}${page + 1 < asyncQueue.length ? "   ⇧← next question" : ""}`]);
+  onKey = (key, text) => {
+    if (key === "S-Right") return page ? showAsync(page - 1) : composer();
+    if (key === "S-Left" && page + 1 < asyncQueue.length) return showAsync(page + 1);
+    if (key === "Enter" || key === "C-]") {
+      if (key === "Enter") {
+        const answer = options[q.cursor] ?? q.draft;
+        if (!answer) return;
+        q.replies.push({ answer, question: title, questionItemId: JSON.stringify([asyncTool, q.id, q.index]) });
+      }
+      asyncQueue.splice(page, 1);
+      return asyncQueue.length ? showAsync(page % asyncQueue.length) : composer();
+    }
+    if (text !== undefined && q.cursor === options.length) q.draft = text;
+    if (options.length) q.cursor = move(q.cursor, key, options.length + 1);
+    if (name === "asyncapproval" && key === "Down") return codexApproval(false, true);
+    showAsync(page);
+  };
+}
+
+function codexAsync(calls) {
+  const replies = [];
+  log({ rollout: record, pane: process.env.TMUX_PANE });
+  calls.forEach((questions, call) => {
+    const id = `async-${call + 1}`;
+    item({ type: "function_call", name: asyncTool, call_id: id, arguments: JSON.stringify({ questions }) });
+    event({ type: "item_completed", item: { type: "AgentMessage", id, delivery: "async", questions,
+      content: [{ type: "Text", text: questions.map(({ title }) => title).join("\n") }] } });
+    item({ type: "function_call_output", call_id: id, output: '{"accepted":true}' });
+    asyncQueue.push(...questions.map((q, index) => ({ ...q, id, index, cursor: 0, draft: "", replies })));
+  });
+  composer();
+  event({ type: "item_completed", item: { type: "AgentMessage", id: "working",
+    content: [{ type: "Text", text: "Still preparing the report." }] } });
+  const control = (action) => join(dir, `${name}.${action}`);
+  const timer = setInterval(() => {
+    const ending = existsSync(control("finish"));
+    if (ending || !["asyncbatch", "asyncremote"].includes(name) || existsSync(control("confirm"))) {
+      for (const reply of replies.splice(0)) {
+        const text = `<send_user_message_question_reply>\n${JSON.stringify([reply])}\n</send_user_message_question_reply>`;
+        event({ type: "item_completed", item: { type: "UserMessage", id: randomUUID(), content: [{ type: "text", text }] } });
+        item({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+      }
+    }
+    if (!ending) return;
+    clearInterval(timer);
+    asyncQueue.length = 0;
+    done();
+  }, 40);
 }
 
 function codexRelayTrust() {
@@ -433,6 +512,13 @@ const scenarios = {
   conflict: () => codexQuestions(false, (answers) => ({ ...answers, q1: { answers: ["Red"] } })),
   extra: () => codexQuestions(false, (answers) => ({ ...answers, unasked: { answers: ["Unknown"] } })),
   silent: () => codexQuestions(false, () => null),
+  asyncbatch: () => codexAsync([[format, detail]]),
+  asynctext: () => codexAsync([[format, asyncQuestion("What footer?")]]),
+  asynctwo: () => codexAsync([[format], [detail]]),
+  asyncwithdraw: () => codexAsync([[color]]),
+  asyncskip: () => codexAsync([[color]]),
+  asyncapproval: () => codexAsync([[color]]),
+  asyncremote: () => codexAsync([[format], [detail]]),
   ...(codexRelay ? { relayturn: codexRelayTurn, relayinterrupt: codexRelayInterrupt } : {}),
 };
 if (claudeRelay) Object.assign(scenarios, {
@@ -447,17 +533,22 @@ function start(text) {
     hook("UserPromptSubmit");
   }
   else {
-    if (!codexRelay || (turns === 0 && !forkSource)) {
+    if (turns === 0 && !forkSource) {
       write({ type: "session_meta", payload: { id: session, cwd: process.cwd(), thread_source: "user", timestamp: new Date().toISOString() } });
     }
     event({ type: "task_started" });
-    const id = forkSource ? randomUUID() : codexRelay ? `u${++turns}` : "u1";
+    const id = forkSource ? randomUUID() : `u${++turns}`;
     event({ type: "item_completed", item: { type: "UserMessage", id, content: [{ type: "text", text }] } });
   }
   (scenarios[name] ?? composer)();
 }
 
-const KEYS = { "\r": "Enter", "\t": "Tab", "\x1b": "Escape", "\x1b[A": "Up", "\x1bOA": "Up", "\x1b[B": "Down", "\x1bOB": "Down" };
+const KEYS = {
+  "\x1b[1;2D": "S-Left", "\x1b[1;2C": "S-Right", "\x1d": "C-]",
+  "\r": "Enter", "\t": "Tab", "\x1b": "Escape",
+  "\x1b[A": "Up", "\x1bOA": "Up", "\x1b[B": "Down", "\x1bOB": "Down",
+};
+const sequences = Object.keys(KEYS).sort((a, b) => b.length - a.length);
 let buffer = "";
 process.stdin.setRawMode(true);
 process.stdin.setEncoding("utf8");
@@ -470,15 +561,19 @@ process.stdin.on("data", (chunk) => {
       if (end < 0) return;
       const text = buffer.slice(6, end).replaceAll("\r", "\n");
       buffer = buffer.slice(end + 6);
-      log({ paste: text });
+      log({ paste: text, ...(asyncFrame && { async: true }) });
       onKey(null, text);
       continue;
     }
-    const sequence = Object.keys(KEYS).sort((a, b) => b.length - a.length).find((s) => buffer.startsWith(s));
+    const sequence = sequences.find((s) => buffer.startsWith(s));
+    const raw = buffer[0];
     buffer = buffer.slice(sequence?.length ?? 1);
     if (sequence) {
-      log({ key: KEYS[sequence] });
+      log({ key: KEYS[sequence], ...(asyncFrame && { async: true }) });
       onKey(KEYS[sequence]);
+    } else if (name.startsWith("async")) {
+      log({ raw });
+      onKey("raw", raw);
     }
   }
 });

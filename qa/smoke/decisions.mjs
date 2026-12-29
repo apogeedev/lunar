@@ -3,13 +3,14 @@
 // Lunar against a fake server, and Claude Code and Codex runs against fake TUIs
 // that their native adapters read and press keys on. Edge cases of the controls
 // alone are seeded events.
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { findChrome, quickMode, reporter, startLunar, until, settle, stopTmux } from "./harness.mjs";
+import { findChrome, quickMode, reporter, startLunar, until, settle, stopTmux, tmuxSocket } from "./harness.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
@@ -32,17 +33,18 @@ for (const name of ["claude", "codex"]) {
   chmodSync(join(bin, name), 0o755);
 }
 
+const env = {
+  PATH: `${bin}:${process.env.PATH}`, HOME: data, CLAUDE_CONFIG_DIR: join(tui, ".claude"), CODEX_HOME: join(tui, ".codex"),
+};
 let server, browser;
 const started = [];
 journey: try {
-  server = await startLunar(data, {
-    PATH: `${bin}:${process.env.PATH}`, HOME: data, CLAUDE_CONFIG_DIR: join(tui, ".claude"), CODEX_HOME: join(tui, ".codex"),
-  });
+  server = await startLunar(data, env);
   const post = async (path, body) => (await fetch(server.url + path, { method: "POST", body: JSON.stringify(body) })).json();
   const project = (await post("/api/projects", { name: "Atlas" })).slug;
   const card = async (prompt) => (await post("/api/cards", { project, prompt })).id;
   const folder = Number(seed("folder", data));
-  const { token } = await (await fetch(`${server.url}/api/session`)).json();
+  let { token } = await (await fetch(`${server.url}/api/session`)).json();
   const api = async (path, body) => (await fetch(server.url + path, {
     method: body ? "POST" : "GET", headers: { "X-Lunar-Session": token }, body: body && JSON.stringify(body),
   })).json();
@@ -309,7 +311,7 @@ journey: try {
       }
     };
     return {
-      id: run.id, view: () => api(`/api/runs/${run.id}/interaction`),
+      id: run.id, card: id, log, view: () => api(`/api/runs/${run.id}/interaction`),
       results: () => log().filter((entry) => "result" in entry),
       keys: () => log().filter((entry) => entry.key || entry.paste).length,
     };
@@ -323,6 +325,181 @@ journey: try {
   };
   const addressed = (sentPost, run, id) => sentPost.status === 200 && sentPost.path === `/api/runs/${run.id}/requests/${id}`;
   const pending = async (run) => (await run.view()).request?.id;
+
+  {
+    const asyncBoxes = view.locator(".async-questions .decision");
+    const boxFor = (title) => asyncBoxes.filter({ has: page.getByText(title, { exact: true }) });
+    const recap = (text) => view.locator(".reading").getByText(text, { exact: true });
+    const answerButton = (box) => box.getByRole("button", { name: /^Submit answer/ });
+    const sentNotice = "Sent. Codex will read it at its next step.";
+    const movedOn = "Codex moved on without this answer";
+    const signal = (scenario, action) => writeFileSync(join(tui, `${scenario}.${action}`), "");
+    const replyBody = (...labels) => ({ answers: labels.map((label) => ({ selected: [label], text: "" })) });
+    const output = (run) => {
+      const marker = run.log().findIndex(({ rollout }) => rollout);
+      assert.ok(marker >= 0, "async rollout marker missing");
+      return run.log().slice(marker + 1);
+    };
+    const inputs = (run) => output(run).flatMap(({ key, paste, raw }) =>
+      key ? [key] : paste !== undefined ? [{ paste }] : raw !== undefined ? [{ raw }] : []);
+    const records = (run) => readFileSync(run.log().find(({ rollout }) => rollout).rollout, "utf8")
+      .trimEnd().split("\n").map(JSON.parse);
+    const replies = (run) => records(run)
+      .filter(({ type, payload }) => type === "response_item" && payload.role === "user")
+      .flatMap(({ payload }) => payload.content.map(({ text }) => text))
+      .filter((text) => text.startsWith("<send_user_message_question_reply>"))
+      .map((text) => JSON.parse(text.split("\n")[1]).map(({ questionItemId, answer }) => [JSON.parse(questionItemId), answer]));
+    const envelope = (call, index, answer) => [[["request_user_input_async", `async-${call}`, index], answer]];
+    const asyncRun = async (scenario, title) => {
+      const run = await native("codex", scenario);
+      await boxFor(title).waitFor({ timeout: 20000 });
+      return run;
+    };
+    const checkLate = async (run, id, body, expectedInputs) => {
+      const response = await fetch(`${server.url}/api/runs/${run.id}/requests/${id}`, {
+        method: "POST", headers: { "X-Lunar-Session": token }, body: JSON.stringify(body),
+      });
+      assert.deepEqual([response.status, (await response.json()).error], [409, "stale"]);
+      assert.deepEqual(inputs(run), expectedInputs, "a stale submit wrote terminal input");
+    };
+
+    step("One async box for two questions while Codex keeps working");
+    const batch = await asyncRun("asyncbatch", "Format?");
+    const formatBox = boxFor("Format?");
+    const submitBatch = answerButton(formatBox);
+    await view.getByText("Still preparing the report.", { exact: true }).waitFor();
+    assert.equal(await asyncBoxes.count(), 1);
+    assert.deepEqual(await formatBox.locator("legend").allTextContents(), ["Format?", "Detail?"]);
+    assert.equal(await formatBox.locator("input:checked").count(), 0);
+    assert.ok(await submitBatch.isDisabled());
+    const boardPage = await context.newPage();
+    try {
+      await boardPage.goto(server.url);
+      const boardCard = boardPage.locator(".card").filter({ has: boardPage.locator(`.card-open[data-id="${batch.card}"]`) });
+      await boardCard.getByRole("img", { name: "Open Codex question" }).waitFor();
+      assert.equal(await boardCard.locator(".state").textContent(), "Working");
+      await formatBox.getByRole("radio", { name: "HTML" }).check();
+      assert.ok(await submitBatch.isDisabled(), "both questions must be answered");
+      await formatBox.getByRole("radio", { name: "Brief" }).check();
+      const { activity, questions } = await batch.view();
+      assert.equal(activity, "working");
+      assert.equal(questions.length, 1);
+      const id = questions[0].id;
+      const path = `/api/runs/${batch.id}/requests/${id}`;
+      const posts = [];
+      page.on("request", (request) => {
+        if (request.method() === "POST" && new URL(request.url()).pathname === path) posts.push(request.postDataJSON());
+      });
+      // Withhold the model's acknowledgement across both reloads.
+      await submitBatch.dblclick({ force: true });
+      await formatBox.getByText(sentNotice).waitFor();
+      const expected = ["S-Left", "Down", "Enter", "Enter"];
+      assert.deepEqual(inputs(batch), expected);
+      assert.deepEqual(replies(batch), []);
+      await page.reload();
+      await formatBox.getByText(sentNotice).waitFor();
+      assert.ok(await submitBatch.isDisabled());
+      assert.deepEqual(inputs(batch), expected);
+      const addr = new URL(server.url).host;
+      await server.stop();
+      server = await startLunar(data, env, addr);
+      ({ token } = await (await fetch(server.url + "/api/session")).json());
+      await page.reload();
+      await formatBox.getByText(sentNotice).waitFor();
+      assert.ok(await submitBatch.isDisabled());
+      assert.deepEqual(inputs(batch), expected);
+      assert.deepEqual(posts, [replyBody("HTML", "Brief")]);
+      const retried = await fetch(server.url + path, {
+        method: "POST", headers: { "X-Lunar-Session": token }, body: JSON.stringify(posts[0]),
+      });
+      assert.equal(retried.status, 409, "the restarted server refuses a replay");
+      assert.deepEqual(inputs(batch), expected);
+      signal("asyncbatch", "confirm");
+      await recap("Answered question").waitFor();
+      assert.deepEqual(replies(batch), [envelope(1, 0, "HTML"), envelope(1, 1, "Brief")]);
+      const ordinaryMessages = records(batch).flatMap(({ payload }) => payload.item?.type === "UserMessage"
+        ? payload.item.content.map(({ text }) => text).filter((text) => !text.startsWith("<send_user_message_question_reply>")) : []);
+      assert.equal(ordinaryMessages.length, 1, "the replies add no ordinary user message");
+      assert.ok(ordinaryMessages[0].endsWith("Ask scen:asyncbatch"));
+      assert.deepEqual(inputs(batch), expected);
+      await boardCard.getByRole("img", { name: "Open Codex question" }).waitFor({ state: "hidden" });
+      signal("asyncbatch", "finish");
+    } finally {
+      await boardPage.close();
+    }
+
+    step("Async multiline Other and an answer with no choices");
+    const textRun = await asyncRun("asynctext", "Format?");
+    const textBox = boxFor("Format?");
+    const otherText = "/landscape\n\nUse a wide margin.";
+    const footer = "!Draft\nSecond line.";
+    await textBox.getByRole("textbox", { name: "Other answer for: Format?" }).fill(otherText);
+    await textBox.getByRole("textbox", { name: "Answer for: What footer?" }).fill(footer);
+    await answerButton(textBox).click();
+    await recap("Answered question").waitFor();
+    assert.deepEqual(inputs(textRun), ["S-Left", "Down", "Down", { paste: otherText }, "Enter", { paste: footer }, "Enter"]);
+    assert.deepEqual(replies(textRun), [envelope(1, 0, otherText), envelope(1, 1, footer)]);
+    signal("asynctext", "finish");
+
+    step("Answer the second call and send a follow-up");
+    const twoAsync = await asyncRun("asynctwo", "Detail?");
+    await boxFor("Format?").waitFor();
+    assert.equal(await asyncBoxes.count(), 2);
+    const [first, second] = (await twoAsync.view()).questions;
+    await boxFor("Detail?").getByRole("radio", { name: "Full" }).check();
+    assert.ok(addressed(await decide(answerButton(boxFor("Detail?"))), twoAsync, second.id));
+    await recap("Answered question").waitFor();
+    assert.deepEqual((await twoAsync.view()).questions.map(({ id }) => id), [first.id]);
+    assert.deepEqual(replies(twoAsync), [envelope(2, 0, "Full")]);
+    const secondKeys = ["S-Left", "S-Left", "Down", "Enter", "S-Right"];
+    assert.deepEqual(inputs(twoAsync), secondKeys);
+    const followup = "Keep the title short.";
+    await view.locator(".composer textarea").fill(followup);
+    await view.locator(".composer .send").click();
+    assert.ok(await until(async () => (await twoAsync.view()).queue?.text === followup));
+    assert.deepEqual(inputs(twoAsync), secondKeys, "the follow-up stays queued while Codex is working");
+    signal("asynctwo", "finish");
+    await view.getByText(followup, { exact: true }).first().waitFor();
+    assert.ok(await until(() => records(twoAsync).some(({ payload }) =>
+      payload.item?.type === "UserMessage" && payload.item.content[0].text === followup)));
+    assert.deepEqual(inputs(twoAsync), [...secondKeys, { paste: followup }, "Enter"]);
+    assert.deepEqual(replies(twoAsync), [envelope(2, 0, "Full")]);
+
+    step("Turn end withdraws a question and refuses a stale submit");
+    const withdrawal = await asyncRun("asyncwithdraw", "Accent?");
+    const withdrawnBox = boxFor("Accent?");
+    const withdrawnId = (await withdrawal.view()).questions[0].id;
+    const draftAnswer = withdrawnBox.getByRole("textbox", { name: "Other answer for: Accent?" });
+    await draftAnswer.fill("Slate");
+    signal("asyncwithdraw", "finish");
+    await withdrawnBox.locator(".withdrawn").waitFor();
+    await withdrawnBox.getByText(movedOn).waitFor();
+    assert.equal(await draftAnswer.inputValue(), "Slate");
+    assert.ok(await answerButton(withdrawnBox).isDisabled());
+    await checkLate(withdrawal, withdrawnId, replyBody("Amber"), []);
+    assert.deepEqual(replies(withdrawal), []);
+
+    step("Terminal Skip withdraws a question without ending the turn");
+    const skipped = await asyncRun("asyncskip", "Accent?");
+    const pane = skipped.log().find(({ rollout }) => rollout).pane;
+    execFileSync("tmux", ["-S", tmuxSocket(data), "send-keys", "-t", pane, "S-Left", "C-]"]);
+    await boxFor("Accent?").locator(".withdrawn").waitFor({ timeout: 20000 });
+    await boxFor("Accent?").getByText(movedOn).waitFor();
+    assert.equal((await skipped.view()).activity, "working");
+    assert.deepEqual(inputs(skipped), ["S-Left", "C-]"]);
+    assert.deepEqual(replies(skipped), []);
+    signal("asyncskip", "finish");
+
+    step("Approval appears between answer keys");
+    const approvalRace = await asyncRun("asyncapproval", "Accent?");
+    await boxFor("Accent?").getByRole("radio", { name: "Teal" }).check();
+    const raced = await decide(answerButton(boxFor("Accent?")));
+    await form.getByRole("heading", { name: "Codex wants to run a command" }).waitFor();
+    assert.equal(raced.status, 409);
+    assert.deepEqual(inputs(approvalRace), ["S-Left", "Down"]);
+    assert.deepEqual(output(approvalRace).filter(({ approvalInput }) => approvalInput), []);
+    assert.deepEqual(replies(approvalRace), []);
+  }
 
   step("Claude Code question through its adapter");
   const asks = await native("claude", "question");

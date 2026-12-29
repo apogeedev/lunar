@@ -52,6 +52,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | Transcript, its layout and paging | `SMOKE_EXTRA=conversation` |
 | Sending, queue, interrupt, End session | `SMOKE_EXTRA=composer` |
 | Questions, permissions and approvals, plans | `SMOKE_EXTRA=decisions` |
+| Codex async question delivery, including over OpenSSH | `SMOKE_EXTRA=decisions,remote-add,ssh-journey` and `node qa/smoke/ssh-journey.mjs --real-ssh` |
 | A card's history, summaries, navigation | `SMOKE_EXTRA=history` |
 | Continuing a conversation, its picker | `SMOKE_EXTRA=resume-actions` (`resume` is full) |
 | Reporting a bug from the left bar | `SMOKE_EXTRA=bug-report` |
@@ -75,6 +76,14 @@ The browser fixtures simulate transport and relay state. Run `make ssh-journey`
 and `node qa/remote/completion.mjs` separately for real OpenSSH, the Linux relay,
 and directory-completion timing in the disposable Docker lab. Prerequisites are
 in [Remote checks](../remote/README.md).
+
+For Codex async questions over the real link, run
+`node qa/smoke/ssh-journey.mjs --real-ssh` after `make smoke-setup`. This mode
+starts its own Docker lab, uses the production relay and opens the live run in
+Chromium. It answers one question and lets the next expire at turn end, then
+checks the remote pane's key log and rollout. It uses the
+`node:24-bookworm-slim` image for the fake Codex CLI and needs no provider
+account. The default SSH browser journey still uses its simulated connection.
 
 The `remote-add` fixture also covers the blocked browser popup. The Mac app's native
 `/open` failure path is outside this fixture's coverage.
@@ -365,7 +374,11 @@ covered by the `internal/launch` tests.
 `decisions.mjs` checks the question, permission, selection and plan controls. It
 launches OpenCode runs through Lunar against `fake-opencode.mjs`, and Claude Code
 and Codex runs against `fake-tui.mjs`, whose screens and records their adapters
-read. Some edge cases of the controls alone use seeded events.
+read. Some edge cases of the controls alone use seeded events. Full decisions
+also checks Codex async calls with multiple questions, multiline and text-only
+answers, two open calls and a follow-up, turn-end and terminal Skip, duplicate
+submit through page reload and Lunar restart, and an approval appearing between
+keys. These checks read both the terminal input log and the rollout envelopes.
 
 Left to a person: giving consent on a provider's page and returning from it with
 a real account.

@@ -40,6 +40,7 @@ number of model turns, and the recap after a reload.
 | Fresh and saved target launches from the CLI's local board, guarded read-only file viewer, cached transcript, permission gating, queue replacement and delivery, Stop, orphan confirmation and cleanup | `ssh-journey.mjs`, `TestRemoteConversationSurvivesARestart`, `TestRemoteFollowUpsWhileAway`, `TestRemoteOrphanOfferThroughEndAPI`, `TestSSHForgetKeepsOrphanCleanupUntilExplicitAbandonment` |
 | Cached assigned card, offline bdd notes, ordered replay and refusal | `TestRemoteNotesWrittenWhileAway`, `TestStartContextIsReadOffline`, `TestOfflineNotesArriveOnceInOrder`, `TestQueuedNotesThatCannotBeAdded` |
 | Actual CLI, OpenSSH and Linux relay with no native picker or provider account, profile-local boards and isolation through disconnect and stop | `make ssh-journey` in the disposable Linux lab |
+| Codex async answer and turn-end withdrawal through Chromium, production OpenSSH and the relay, including stale-submit refusal | `node qa/smoke/ssh-journey.mjs --real-ssh` checks the Linux tmux keys and rollout reply envelope |
 | Packaged payload integrity, SSH setup, mixed picker and cold selection in WKWebView | `make qa-mac-interactive QA_MAC_JOB=ssh` in an agreed operator session. Real OpenSSH, bundled relay, Linux tmux and local boards. Fixture provider, folder panel answers and system opener. Browser readiness and remote viewer UI use `qa/smoke/{remote-add,ssh-journey}.mjs`. |
 | Matching aliases and card IDs, imported targets without inherited authority, idle cold start, independent relay/tmux, hidden queue, profile notification routing, restart and explicit abandonment | `qa/desktop/ssh.mjs`. Actual transfer, lifecycle and transport, with fixture Notification Center and click callbacks. See [manual checks](desktop/MANUAL.md) for Finder, system banners, keyboard and provider pages. |
 
@@ -62,6 +63,18 @@ number of model turns, and the recap after a reload.
 | Q13 | `TestScreens` (Claude Code and Codex), `TestClaude339QuestionScreens`, `TestQuestionNeedsItsForm`, `TestCorrelation`; `decisions` "the request is not shown twice" |
 | Q14 | `decisions` "Question form on a launched run" to "Submit", "A run that ends while asked"; `runtimes` "a question across a restart", "end" |
 | Q15 | Forms and `runtimes` "a question across a restart" (all three); `TestE2EConversation`, `TestIntegrationCodexSession`, `TestIntegrationOpenCodeAdapter`; `TestQuestionReplies`, `TestQuestionSaysWhereNotesStandAlone` |
+
+### Codex async questions
+
+| Case | Full browser checks |
+| --- | --- |
+| One call with two questions, continued work, Working badge, exact option replies | `decisions` “One async box for two questions while Codex keeps working” |
+| Multiline Other and text-only answers | `decisions` “Async multiline Other and an answer with no choices” |
+| Answer the later call, preserve the earlier call and deliver a follow-up | `decisions` “Answer the second call and send a follow-up” |
+| Withdrawn draft and stale submit at turn end, or Skip while working | `decisions` “Turn end withdraws a question and refuses a stale submit”, “Terminal Skip withdraws a question without ending the turn” |
+| Double submit, reload and Lunar restart before reply acknowledgement | `decisions` “One async box for two questions while Codex keeps working” |
+| Approval appears during delivery and receives no keys | `decisions` “Approval appears between answer keys” |
+| Answer and withdrawal over real SSH | `ssh-journey --real-ssh` |
 
 ## Decisions
 

@@ -6,6 +6,10 @@ checks of Lunar's SSH targets. Each host is a container that listens only on
 agent is used, and the hosts cannot open outbound connections. Routine
 `make smoke` and `make integration` do not use the lab.
 
+The Codex async-question browser check uses this lab with a fake Codex provider
+and the production relay. Run `node qa/smoke/ssh-journey.mjs --real-ssh` after
+`make smoke-setup`. See [Browser smoke tests](../smoke/README.md) for coverage.
+
 ## Run it
 
 From the repository root:

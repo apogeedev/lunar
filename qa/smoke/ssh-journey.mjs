@@ -1,10 +1,12 @@
-// Browser-to-API SSH conversation fixture. Only the local board is real.
+// Browser SSH journeys. --real-ssh uses the disposable OpenSSH lab for Codex.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright-core";
+import { Lab, Lunar, run } from "../remote/harness.mjs";
 import { chooseOption, findChrome, startLunar, until } from "./harness.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "lunar-ssh-browser-"));
@@ -51,8 +53,101 @@ async function checkRuntimeMenu(dialog, expected, wrappedNotes = []) {
   }
 }
 
+async function realSSH() {
+  const lab = new Lab(join(root, "lab"));
+  const app = new Lunar({
+    name: "async-ssh", binary: fileURLToPath(new URL("../../bin/lunar", import.meta.url)),
+    dir: join(root, "profile"), sshConfig: lab.config, production: true,
+  });
+  let browser;
+  const fixture = "/home/lunar/async-fixture";
+  const work = "/home/lunar/work/alpha";
+  try {
+    await lab.up();
+    const arch = { x86_64: "amd64", aarch64: "arm64" }[(await lab.ssh("uname -m")).trim()];
+    assert.ok(arch);
+    await lab.ssh(`mkdir -p '${fixture}' ~/.local/bin; cat > '${fixture}/fake-tui.mjs'`,
+      readFileSync(new URL("./fake-tui.mjs", import.meta.url)));
+    // Use the same isolated Node image as the SSH provider journey.
+    await run("bash", ["-o", "pipefail", "-c",
+      'docker run --rm --network none --platform "$1" node:24-bookworm-slim cat /usr/local/bin/node | docker exec -i -u lunar "$2" sh -c "cat > $3/node"',
+      "copy-node", `linux/${arch}`, lab.container, fixture], { seconds: 240 });
+    await lab.ssh(`chmod 700 '${fixture}/node'; cat > ~/.local/bin/codex; chmod 700 ~/.local/bin/codex`,
+      `#!/bin/sh
+export LUNAR_TEST_CODEX_RELAY=1 CODEX_HOME="$HOME/.codex"
+exec '${fixture}/node' '${fixture}/fake-tui.mjs' codex '${fixture}' "$@"
+`);
+    await app.start();
+    const { target } = await app.addDirectory(lab.alias, work);
+    await app.ok("POST", `/api/ssh/machines/${target.machine}/runtimes/check`);
+    const card = await app.card("SSH async Codex questions");
+    const remote = await app.ok("POST", `/api/cards/${card}/run`, {
+      key: "async-ssh", targetId: target.id, runtime: "codex", model: "fixture-model", effort: "high", prompt: "scen:asyncremote",
+    });
+    assert.equal(remote.remote.cwd, work);
+    const interaction = () => app.ok("GET", `/api/runs/${remote.id}/interaction`);
+    assert.ok(await until(async () => (await interaction()).trust, 20000), "remote folder trust");
+    const { trust } = await interaction();
+    await app.ok("POST", `/api/runs/${remote.id}/trust`, { request: trust.id, decision: "trust" });
+
+    browser = await chromium.launch({ executablePath: findChrome() });
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(String(error)));
+    await page.goto(`${app.address}/#conversation=${card}`);
+    const boxes = page.locator(".async-questions .decision");
+    const box = (title) => boxes.filter({ has: page.getByText(title, { exact: true }) });
+    await box("Detail?").waitFor({ timeout: 20000 });
+    const open = await interaction();
+    assert.equal(open.activity, "working");
+    assert.equal(open.questions.length, 2);
+    await box("Format?").getByRole("radio", { name: "HTML" }).check();
+    await box("Format?").getByRole("button", { name: "Submit answer" }).click();
+    await box("Format?").getByText("Sent. Codex will read it at its next step.").waitFor();
+    await lab.look(`touch '${fixture}/asyncremote.confirm'`);
+    await page.getByText("Answered question", { exact: true }).waitFor();
+    const withdrawn = box("Detail?");
+    await withdrawn.getByRole("radio", { name: "Full" }).check();
+    await lab.look(`touch '${fixture}/asyncremote.finish'`);
+    await withdrawn.locator(".withdrawn").waitFor();
+    await withdrawn.getByText("Codex moved on without this answer").waitFor();
+    assert.ok(await withdrawn.getByRole("button", { name: "Submit answer" }).isDisabled());
+    const stale = await app.call("POST", `/api/runs/${remote.id}/requests/${open.questions[1].id}`, {
+      answers: [{ selected: ["Full"] }],
+    });
+    assert.deepEqual([stale.status, stale.body.error], [409, "stale"]);
+
+    const lines = (raw) => raw.trim().split("\n").map(JSON.parse);
+    const log = lines(await lab.look(`cat '${fixture}/asyncremote.log'`));
+    const marker = log.findIndex(({ rollout }) => rollout);
+    assert.ok(marker >= 0);
+    assert.deepEqual(log.slice(marker + 1), [
+      { key: "S-Left" }, { key: "Down", async: true }, { key: "Enter", async: true }, { key: "S-Right", async: true },
+    ]);
+    const rollout = lines(await lab.look('cat "$HOME"/.codex/sessions/*/*/*/rollout-*.jsonl'));
+    const replies = rollout.filter(({ type, payload }) => type === "response_item" && payload.role === "user")
+      .flatMap(({ payload }) => payload.content)
+      .filter(({ text }) => text.startsWith("<send_user_message_question_reply>"))
+      .map(({ text }) => JSON.parse(text.split("\n")[1]));
+    assert.deepEqual(replies, [[{ answer: "HTML", question: "Format?", questionItemId: '["request_user_input_async","async-1",0]' }]]);
+    assert.deepEqual(errors, []);
+    await app.end(remote.id);
+    console.log("Real SSH Codex journey passed: one async answer and one withdrawal");
+  } finally {
+    try {
+      await browser?.close();
+    } finally {
+      try { await app.stop(); } finally { await lab.down(); }
+    }
+  }
+}
+
 let app, browser;
-try {
+journey: try {
+  if (process.argv.includes("--real-ssh")) {
+    await realSSH();
+    break journey;
+  }
   app = await startLunar(join(root, "data"), { HOME: root, PATH: "/usr/bin:/bin" });
   const token = (await (await fetch(app.url + "/api/session")).json()).token;
   const board = async (path, body) => {
