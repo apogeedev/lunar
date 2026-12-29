@@ -23,6 +23,8 @@ script stages these files in `bin/release/Lunar-<version>-macos-arm64-unsigned/`
 | `build.txt` | Operator record of the commit, build details and signing status |
 
 The DMG has no signature and the app is signed ad hoc with hardened runtime.
+The Finder window shows how to copy Lunar into Applications and approve first
+launch if macOS blocks it.
 The ad hoc signature changes with each new build, so macOS may ask again for
 approval or permissions. Managed Macs may block the app.
 
@@ -35,10 +37,11 @@ approval or permissions. Managed Macs may block the app.
    downloaded filename. Keep Gatekeeper enabled and quarantine intact.
 2. Follow the [unsigned download instructions](../README.md#first-launch-for-unsigned-downloads)
    to verify the checksum, copy the app to Applications and approve first
-   launch. Check the Finder layout and Applications shortcut and compare the
-   version and commit in the app with `build.txt`. Record the macOS version,
-   warning, approval and launch result. The automated checks do not exercise
-   this first-launch flow.
+   launch. In both light and dark mode, check that the Finder window shows the
+   full first-launch instructions without clipping, that both icon labels are
+   readable, and that the Applications shortcut works. Compare the version and
+   commit in the app with `build.txt`. Record the macOS version, warning,
+   approval and launch result.
 3. Publish the tested DMG and its matching checksum sidecar together on GitHub
    Releases. Label the download **not notarized** in the release notes and link
    to the first-launch instructions. Keep the whole output directory as the
@@ -48,6 +51,7 @@ approval or permissions. Managed Macs may block the app.
 
 ```sh
 make release-check
+make release-check-unsigned
 make release-test
 ```
 
@@ -59,9 +63,14 @@ credentials or Apple services. Keep this DMG local and use a
 [fixture app](#checking-the-hardened-runtime) for launch checks, since the
 production app uses real Lunar data and profiles.
 
+`make release-check-unsigned` runs the same local checks with the unsigned
+Finder layout and writes
+`bin/release-check/Lunar-<version>-macos-arm64-unsigned-local-check.dmg`.
+
 `make release-test` runs the Make entry points in a disposable checkout. It
-creates, mounts and ejects real disk images and checks the final checksum and
-failure cleanup. It uses stand-ins for Developer ID signing, notarization,
+creates, mounts and ejects real disk images and checks the background and Finder
+layout in both releases and both local previews, along with the final checksum
+and failure cleanup. It uses stand-ins for Developer ID signing, notarization,
 stapling and Gatekeeper, and exercises unsigned releases with real ad hoc
 signing. Use the [clean Mac procedure](#check-it-on-another-mac)
 to verify those steps with the actual download.

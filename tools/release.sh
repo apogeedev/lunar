@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the Mac app disk image with Developer ID signing and notarization by
 # default. --unsigned stages a release with an ad hoc signed app. --dry-run
-# makes a local check image. Publishes nothing. See docs/MACOS_RELEASE.md.
+# makes a local check image, with first-launch instructions if --unsigned is
+# also given. Publishes nothing. See docs/MACOS_RELEASE.md.
 set -euo pipefail
 export LC_ALL=C
 
@@ -9,13 +10,15 @@ usage() {
   cat >&2 <<'USAGE'
 usage: make release (with RELEASE_IDENTITY and RELEASE_NOTARY_PROFILE set)
        make release-unsigned (tools/release.sh --unsigned)
-       tools/release.sh --dry-run
+       make release-check (tools/release.sh --dry-run)
+       make release-check-unsigned (tools/release.sh --dry-run --unsigned)
        tools/release.sh --identity <identity> --keychain-profile <profile>
 
   --dry-run           sign ad hoc, and make and check a DMG for this Mac only, in
                       bin/release-check. Uses no credentials and no Apple service.
   --unsigned          stage a release with an ad hoc signed app and no
-                      notarization. Takes no identity or keychain profile.
+                      notarization. With --dry-run, preview the layout with
+                      first-launch instructions. Takes no identity or keychain profile.
   --identity          the signing identity in your keychain: the full name,
                       "Developer ID Application: <name> (<team>)", or its SHA-1
   --keychain-profile  the name under which "notarytool store-credentials" keeps
@@ -38,18 +41,16 @@ step() { echo "== $*" >&2; }
 readonly id=io.github.apogeedev.lunar
 readonly arch=arm64
 
-mode=signed identity='' profile=''
+dry_run=false unsigned=false identity='' profile=''
 while [ $# -gt 0 ]; do
   case $1 in
     --dry-run)
-      [ "$mode" != unsigned ] || fail "--unsigned cannot be combined with --dry-run"
-      mode=local-check
+      dry_run=true
       shift
       continue
       ;;
     --unsigned)
-      [ "$mode" != local-check ] || fail "--unsigned cannot be combined with --dry-run"
-      mode=unsigned
+      unsigned=true
       shift
       continue
       ;;
@@ -62,13 +63,20 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
+if $dry_run; then
+  mode=local-check
+elif $unsigned; then
+  mode=unsigned
+else
+  mode=signed
+fi
+if $unsigned; then
+  [ -z "$identity" ] || fail "--unsigned cannot be combined with --identity"
+  [ -z "$profile" ] || fail "--unsigned cannot be combined with --keychain-profile"
+fi
 case $mode in
   local-check)
     [ -z "$identity$profile" ] || fail "--dry-run takes no identity and no credentials"
-    ;;
-  unsigned)
-    [ -z "$identity" ] || fail "--unsigned cannot be combined with --identity"
-    [ -z "$profile" ] || fail "--unsigned cannot be combined with --keychain-profile"
     ;;
   signed)
     identity=${identity:-${RELEASE_IDENTITY:-}}
@@ -84,6 +92,9 @@ commit=$(git rev-parse --verify HEAD) || fail "not a Git checkout"
 version=$(sed -n 's/^var Version = "\(.*\)"$/\1/p' cmd/lunar/version.go)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "cmd/lunar/version.go states no version of the form 1.2.3: '$version'"
 name=Lunar-$version-macos-$arch
+if $unsigned; then
+  name=$name-unsigned
+fi
 
 # So that the commit alone decides what is built, not this user's Go settings.
 export GOENV=off GOWORK=off GOFLAGS=
@@ -95,7 +106,6 @@ if [ "$mode" = local-check ]; then
   # Clear this version’s stale local check before starting the build.
   rm -f -- bin/release-check/"$name.dmg"
 else
-  [ "$mode" != unsigned ] || name=$name-unsigned
   changes=$(git status --porcelain --untracked-files=all) || fail "cannot check for uncommitted changes"
   [ -z "$changes" ] || fail "the checkout has changes that are not committed; a release is built from a commit"
   release=bin/release/$name
@@ -219,11 +229,16 @@ check_notarized() {
 }
 
 # Preserve the HFS+ catalog IDs used by the Finder background alias.
-layout=tools/macos/dmg-layout
+layout=tools/macos/dmg-layout/
+background=background.png
+if $unsigned; then
+  layout=${layout}unsigned-
+  background=background.tiff
+fi
 build_image() {
   local writable=$staging/writable.dmg size_kib
   size_kib=$(du -sk "$app" | awk '{print $1}')
-  hdiutil convert "$layout/template.dmg" -format UDRW -o "$writable" -quiet ||
+  hdiutil convert "${layout}template.dmg" -format UDRW -o "$writable" -quiet ||
     fail "cannot prepare the Finder layout image"
   hdiutil resize -size "$((size_kib + 32768))k" "$writable" ||
     fail "cannot resize the Finder layout image"
@@ -242,8 +257,10 @@ check_image() {
   expect "visible disk image contents" "$(ls "$mountpoint")" $'Applications\nLunar.app'
   [ -L "$mountpoint/Applications" ] || fail "Applications is not a shortcut"
   expect "Applications shortcut target" "$(readlink "$mountpoint/Applications")" /Applications
-  [ -s "$mountpoint/.DS_Store" ] && cmp -s "$layout/background.png" "$mountpoint/.background.png" ||
-    fail "the Finder layout or arrow background is missing or invalid"
+  cmp -s "$layout$background" "$mountpoint/.$background" ||
+    fail "the Finder background is missing or does not match the selected layout"
+  expect "the Finder layout (.DS_Store digest)" "$(sha256 "$mountpoint/.DS_Store")" \
+    "$(cat "${layout}finder.sha256")"
   mkdir "$staging/installed"
   ditto "$mountpoint/Lunar.app" "$installed" || fail "cannot copy the app out of the disk image"
   hdiutil detach "$mountpoint" >&2 || fail "cannot detach the finished image"

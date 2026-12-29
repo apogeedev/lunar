@@ -1,4 +1,4 @@
-.PHONY: build relay app dev-web dev-mac release release-unsigned release-check release-test test webtest integration smoke smoke-full smoke-setup qa-mac qa-mac-interactive ssh-lab ssh-journey ssh-providers
+.PHONY: build relay app dev-web dev-mac release release-unsigned release-check release-check-unsigned release-test test webtest integration smoke smoke-full smoke-setup qa-mac qa-mac-interactive ssh-lab ssh-journey ssh-providers
 
 build:
 	tools/build.sh
@@ -30,6 +30,9 @@ release-unsigned:
 # Local-only image inspection and release tests with stand-in Apple services.
 release-check:
 	tools/release.sh --dry-run
+
+release-check-unsigned:
+	tools/release.sh --dry-run --unsigned
 
 release-test:
 	tools/release_test.sh
