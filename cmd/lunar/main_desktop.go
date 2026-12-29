@@ -47,9 +47,12 @@ func startDesktop() error {
 
 // runDesktop returns only if the app could not start. Quit exits the process.
 func runDesktop() error {
-	ignored, err := desktopenv.Setup()
+	ignored, warning, err := desktopenv.Setup()
 	if err != nil {
 		return err
+	}
+	if warning != "" {
+		fmt.Fprintf(os.Stderr, "lunar: using inherited PATH: %s\n", warning)
 	}
 	if ignored > 0 {
 		fmt.Fprintf(os.Stderr, "lunar: ignored %d entries of %s that are not absolute paths\n", ignored, desktopenv.OverrideVar)

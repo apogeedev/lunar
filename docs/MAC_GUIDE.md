@@ -153,33 +153,42 @@ are shared by every profile, not kept per profile.
 
 ### When a tool shows as not installed
 
-An app opened from Finder or the Dock does not read your shell's startup files, so
-it does not get the `PATH` that a terminal has. Lunar looks for tools in, in order:
+When Lunar opens from Finder or the Dock, it runs your shell once as an interactive
+login shell to read its `PATH`. Lunar supports `zsh`, `bash` and `fish` when `SHELL`
+names an absolute path to one of them. If `SHELL` is empty or unset, Lunar uses
+`/bin/zsh`. Lunar falls back to its inherited `PATH` if the shell is unsupported,
+the lookup fails or it takes more than five seconds. When `TERM` is set and
+nonempty, Lunar uses the terminal's inherited `PATH` directly.
+
+Lunar searches these directories, keeping the first occurrence of each.
 
 1. the directories in `LUNAR_TOOL_PATH`
-2. the `PATH` it was started with
-3. `~/.local/bin`, `~/.opencode/bin`, `~/.bun/bin`, `/opt/homebrew/bin` and
+2. the login shell's `PATH`, when available
+3. the `PATH` Lunar was started with
+4. `~/.local/bin`, `~/.opencode/bin`, `~/.bun/bin`, `/opt/homebrew/bin` and
    `/usr/local/bin`
-4. `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`
+5. `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`
 
-A tool installed somewhere else, such as by a version manager for Node, is not
-found. Either link it, and its interpreter, into `~/.local/bin`, or name its
-directory for the app:
+Lunar inserts missing install directories before the first system directory in
+the combined `PATH`. Shell startup files can check for
+`LUNAR_RESOLVING_ENVIRONMENT=1` to skip slow work while still setting `PATH`.
+
+If a tool or its interpreter is outside the search path, link it into
+`~/.local/bin` or set `LUNAR_TOOL_PATH` to include its directory.
 
 ```sh
 command -v codex                       # in a terminal: where the tool is
 launchctl setenv LUNAR_TOOL_PATH "/path/to/node/bin"
 ```
 
-`LUNAR_TOOL_PATH` takes absolute directories separated by `:`, without `~`. It lasts
-until you log out. Quit Lunar and open it again, then choose "Check again" in
-Settings > Runtimes. A tool installed into one of the directories above needs only
-"Check again".
+`LUNAR_TOOL_PATH` takes absolute directories separated by `:`, without `~`. A
+value set with `launchctl setenv` lasts until you log out. After changing `PATH`
+or `LUNAR_TOOL_PATH`, quit and reopen Lunar. If you install a tool in a directory
+already on the search path, choose "Check again" in Settings > Runtimes.
 
-The same applies to other variables from your shell startup files, such as
-`CLAUDE_CONFIG_DIR` or `CODEX_HOME`: the app does not see them unless they are set
-with `launchctl setenv`, and its agents then use the tools' default settings. They
-apply to every profile.
+Lunar imports only `PATH` from the shell. For other variables from your startup
+files, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, use `launchctl setenv` and
+reopen Lunar to apply them to every profile.
 
 When tmux is missing, starting an agent says so in "New conversation".
 

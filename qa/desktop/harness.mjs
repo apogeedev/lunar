@@ -349,7 +349,7 @@ export class Desktop {
   // sets to undefined.
   #environment(changes) {
     const env = {
-      PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: this.home, TMPDIR: tmpdir(), LANG: "en_US.UTF-8",
+      PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: this.home, TMPDIR: tmpdir(), LANG: "en_US.UTF-8", TERM: "dumb",
       LUNAR_TOOL_PATH: this.tools, LUNAR_DESKTOP_ROOT: this.data, LUNAR_QA_SOCKET: join(this.link, "driver"),
       // Only for a build with the doubles, which reads them.
       ...(this.notices ? { LUNAR_QA_SYSTEM_OPEN: join(this.tools, "system-open"), LUNAR_QA_NOTIFY: this.notices } : {}),

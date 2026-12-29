@@ -7,7 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -81,7 +83,9 @@ func machine(t *testing.T) (home string) {
 	t.Setenv("HOME", home)
 	t.Setenv("PATH", finderPath)
 	t.Setenv(OverrideVar, "")
-	for _, name := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME"} {
+	t.Setenv("TERM", "dumb")
+	t.Setenv("SHELL", "/bin/sh")
+	for _, name := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "ZDOTDIR", "LUNAR_RESOLVING_ENVIRONMENT", "LUNAR_TEST_SHELL_ONLY"} {
 		t.Setenv(name, "") // restored afterwards
 		os.Unsetenv(name)
 	}
@@ -90,8 +94,165 @@ func machine(t *testing.T) (home string) {
 
 func setup(t *testing.T) {
 	t.Helper()
-	if ignored, err := Setup(); err != nil || ignored != 0 {
-		t.Fatalf("Setup() = %d, %v", ignored, err)
+	if ignored, warning, err := Setup(); err != nil || ignored != 0 || warning != "" {
+		t.Fatalf("Setup() = %d, %q, %v", ignored, warning, err)
+	}
+}
+
+func TestLoginShellStartupFiles(t *testing.T) {
+	fish, _ := exec.LookPath("fish")
+	for _, tc := range []struct {
+		name, shell, file, startup string
+	}{
+		{"zsh interactive", "", ".zshrc", `export PATH="$HOME/tool versions/bin:$PATH"`},
+		{"zsh login", "/bin/zsh", ".zprofile", `export PATH="$HOME/tool versions/bin:$PATH"`},
+		{"bash login", "/bin/bash", ".bash_profile", `export PATH="$HOME/tool versions/bin:$PATH"`},
+		{"fish", fish, ".config/fish/config.fish", `set -gx PATH "$HOME/tool versions/bin" $PATH`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "fish" && fish == "" {
+				t.Skip("fish is not installed")
+			}
+			requireShell(t, tc.shell)
+			home := machine(t)
+			t.Setenv("SHELL", tc.shell)
+			t.Setenv("TERM", "")
+			if tc.shell == "" {
+				os.Unsetenv("SHELL")
+			}
+			script(t, filepath.Join(home, tc.file), tc.startup+"\n")
+			tool := filepath.Join(home, "tool versions", "bin", "lunar-shell-tool")
+			script(t, tool, "#!/bin/sh\n")
+			setup(t)
+			if got, err := exec.LookPath(filepath.Base(tool)); got != tool || err != nil {
+				t.Fatalf("LookPath() = %q, %v, want %q", got, err, tool)
+			}
+		})
+	}
+}
+
+func requireShell(t *testing.T, shell string) {
+	t.Helper()
+	if shell == "" {
+		shell = "/bin/zsh"
+	}
+	if _, err := exec.LookPath(shell); err != nil {
+		t.Skipf("%s is not installed", shell)
+	}
+}
+
+func TestLoginShellPathOrder(t *testing.T) {
+	home := machine(t)
+	shell := filepath.Join(home, "zsh")
+	script(t, shell, `#!/bin/sh
+export PATH=relative:/shell-one::/shell-two:/shared
+exec /bin/sh -c "$4"
+`)
+	t.Setenv("SHELL", shell)
+	t.Setenv("TERM", "")
+	t.Setenv("PATH", "/inherited:/shared:"+finderPath)
+	t.Setenv(OverrideVar, "/override:/shell-one")
+	setup(t)
+	want := strings.Join([]string{"/override", "/shell-one", "/shell-two", "/shared", "/inherited",
+		filepath.Join(home, ".local/bin"), filepath.Join(home, ".opencode/bin"), filepath.Join(home, ".bun/bin"), sharedDirs[0], finderPath}, ":")
+	if got := os.Getenv("PATH"); got != want {
+		t.Fatalf("PATH = %q, want %q", got, want)
+	}
+	if again, _ := SearchPath(os.Getenv(OverrideVar), want, home); again != want {
+		t.Errorf("a second pass changed PATH to %q", again)
+	}
+}
+
+func TestLoginShellNoisyStartup(t *testing.T) {
+	requireShell(t, "/bin/zsh")
+	home := machine(t)
+	t.Setenv("SHELL", "/bin/zsh")
+	os.Unsetenv("TERM")
+	pidFile := filepath.Join(home, "background.pid")
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	script(t, filepath.Join(home, ".zshrc"), `
+/usr/bin/printf 'startup message without a line break'
+/usr/bin/printf 'private startup diagnostic\n' >&2
+if read -r answer; then exit 1; fi
+/bin/sleep 30 &
+echo $! > "$HOME/background.pid"
+if [ "$PWD" = "$HOME" ] && [ "$TERM" = dumb ] && [ "$LUNAR_RESOLVING_ENVIRONMENT" = 1 ]; then
+  export PATH="$HOME/tool versions/bin:$PATH"
+fi
+export LUNAR_TEST_SHELL_ONLY=private
+`)
+	setup(t)
+	if got := filepath.SplitList(os.Getenv("PATH"))[0]; got != filepath.Join(home, "tool versions/bin") {
+		t.Errorf("unexpected first PATH entry %q", got)
+	}
+	for _, name := range []string{"TERM", "LUNAR_RESOLVING_ENVIRONMENT", "LUNAR_TEST_SHELL_ONLY"} {
+		if _, exists := os.LookupEnv(name); exists {
+			t.Errorf("%s leaked from the lookup into Lunar", name)
+		}
+	}
+}
+
+func TestLoginShellFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, shell, startup, term, warning string
+	}{
+		{"terminal", "zsh", `echo ran > invoked; exit 1`, "xterm", ""},
+		{"unsupported", "sh", `echo ran > invoked; exit 1`, "", "unsupported login shell"},
+		{"relative", "", "", "", "unsupported login shell"},
+		{"missing", "zsh", "", "", "could not start login shell"},
+		{"early exit", "zsh", `echo private-output; exit 0`, "", "login shell did not return a complete PATH"},
+		{"output limit", "zsh", `exec /usr/bin/yes private-output`, "", "login shell did not return a complete PATH"},
+		{"hang", "zsh", `echo $$ > invoked; exec /bin/sleep 30`, "", "login shell timed out"},
+		{"hang after markers", "zsh", `echo $$ > invoked; /bin/sh -c "$4"; exec /bin/sleep 30`, "", "login shell timed out"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := machine(t)
+			shell := "zsh"
+			if tc.shell != "" {
+				shell = filepath.Join(home, tc.shell)
+			}
+			if tc.startup != "" {
+				script(t, shell, "#!/bin/sh\n"+tc.startup+"\n")
+			}
+			t.Setenv("SHELL", shell)
+			t.Setenv("TERM", tc.term)
+			timesOut := tc.warning == "login shell timed out"
+			if timesOut {
+				limit := shellTimeout
+				t.Cleanup(func() { shellTimeout = limit })
+				shellTimeout = 500 * time.Millisecond
+			}
+			want, _ := SearchPath("", finderPath, home)
+			if ignored, warning, err := Setup(); ignored != 0 || warning != tc.warning || err != nil {
+				t.Fatalf("Setup() = %d, %q, %v, want warning %q", ignored, warning, err, tc.warning)
+			}
+			if got := os.Getenv("PATH"); got != want {
+				t.Errorf("PATH = %q, want fallback %q", got, want)
+			}
+			data, err := os.ReadFile(filepath.Join(home, "invoked"))
+			if !timesOut {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("unexpected invocation marker: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil || pid <= 0 {
+				t.Fatalf("invalid shell PID %q", data)
+			}
+			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+				t.Errorf("shell still exists after timeout: %v", err)
+			}
+		})
 	}
 }
 
@@ -101,7 +262,7 @@ func cli(out string) string {
 	return `#!/usr/bin/env lunar-fake-node
 if [ "$1" = --version ]; then echo 99.0.0; exit; fi
 if [ "$1" = db ]; then exit; fi
-{ echo "$0"; echo "$LUNAR_FAKE_NODE"; command -v git; } >'` + out + `.new' && mv '` + out + `.new' '` + out + `'
+{ echo "$0"; echo "$LUNAR_FAKE_NODE"; command -v git; command -v lunar-shell-only || :; } >'` + out + `.new' && mv '` + out + `.new' '` + out + `'
 `
 }
 
@@ -128,6 +289,7 @@ func TestToolsResolveFromFinder(t *testing.T) {
 	script(t, filepath.Join(custom, "lunar-fake-node"), node("custom"))
 	script(t, filepath.Join(custom, "git"), "#!/bin/sh\n")
 	script(t, filepath.Join(custom, "codex"), cli(out))
+	script(t, filepath.Join(custom, "lunar-shell-only"), "#!/bin/sh\n")
 
 	detected := func() map[string]string {
 		paths := map[string]string{}
@@ -207,15 +369,21 @@ func TestToolsResolveFromFinder(t *testing.T) {
 		}
 	}
 
-	// Lunar restarts with an override while its tmux server lives on.
+	// Lunar restarts with a shell PATH while its tmux server lives on.
+	requireShell(t, "/bin/zsh")
 	t.Setenv("PATH", finderPath)
-	t.Setenv(OverrideVar, custom)
+	t.Setenv("SHELL", "/bin/zsh")
+	os.Unsetenv("TERM")
+	script(t, filepath.Join(home, ".zshrc"), `export PATH="$HOME/node versions/bin:$PATH"`+"\n")
 	setup(t)
+	if path, err := exec.LookPath("lunar-shell-only"); err != nil || path != filepath.Join(custom, "lunar-shell-only") {
+		t.Errorf("lunar-shell-only = %q, %v with a login shell PATH", path, err)
+	}
 	if path := detected()["codex"]; path != filepath.Join(custom, "codex") {
-		t.Errorf("codex = %q with an override", path)
+		t.Errorf("codex = %q with a login shell PATH", path)
 	}
 	tools, server := launched("codex", "again")
-	if want := []string{filepath.Join(custom, "codex"), "custom", filepath.Join(custom, "git")}; !slices.Equal(tools, want) {
+	if want := []string{filepath.Join(custom, "codex"), "custom", filepath.Join(custom, "git"), filepath.Join(custom, "lunar-shell-only")}; !slices.Equal(tools, want) {
 		t.Errorf("after a restart codex ran with %q, want %q", tools, want)
 	}
 	if server != stays.Pane.ServerPID {
