@@ -468,11 +468,23 @@ try {
   await settle(page);
   await page.getByRole("button", { name: "Settings" }).click();
   await page.evaluate(() => window.__runtimes.holdActions());
-  const update = dialog(page).getByRole("button", { name: "Update OpenCode" });
+  const update = dialog(page).getByRole("button", { name: "Update OpenCode", exact: true });
+  const upgrading = dialog(page).getByRole("button", { name: "Upgrading OpenCode", exact: true });
   await update.focus();
   await page.keyboard.press("Enter");
+  check("OpenCode shows Upgrading… while its update is pending", (await upgrading.allTextContents()).join() === "Upgrading…");
+  check("focus stays on the busy OpenCode update button", await upgrading.and(page.locator(':focus[aria-disabled="true"][aria-busy="true"]')).count() === 1);
+  const signInCodex = dialog(page).getByRole("button", { name: "Sign in Codex", exact: true });
+  check("Codex keeps its Sign in label during the OpenCode update", (await signInCodex.allTextContents()).join() === "Sign in");
+  await page.keyboard.press("Enter");
+  check("pressing Enter again starts no second update", JSON.stringify(await page.evaluate(() => window.__runtimeCalls)) === JSON.stringify([{ kind: "update", id: "opencode" }]));
+  await page.evaluate(() => window.__runtimes.failActions());
   await settle(page);
-  check("focus stays on a usable control while the action is pending", (await page.evaluate(() => document.activeElement?.getAttribute("aria-disabled"))) === "true");
+  check("failed OpenCode update restores the Update label", (await update.allTextContents()).join() === "Update");
+  check("failed OpenCode update shows the failure notice", await dialog(page).getByRole("status").getByText("Couldn’t finish. Try again.", { exact: true }).count() === 1);
+
+  await page.evaluate(() => window.__runtimes.holdActions());
+  await update.click();
   await page.keyboard.press("Escape");
   await settle(page);
   await page.evaluate(() => { window.__runtimes.set("zeroLoggedIn"); window.__runtimes.releaseActions(); });

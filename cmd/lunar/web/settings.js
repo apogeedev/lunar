@@ -321,9 +321,14 @@ export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, 
     if (a?.kind === "install") {
       head.append(el("a", { class: "button-link", href: a.href, target: "_blank", rel: "noopener noreferrer", "data-focus": `${row.id}:install` }, `${a.label} ${row.name}`));
     } else if (a) {
-      const node = button(a.label, { "aria-label": `${a.label} ${row.name}`, "data-focus": `${row.id}:${a.kind}` }, () => { if (!busy.has(row.id)) runAction(row, a.kind); });
+      const running = busy.has(row.id);
+      const upgrading = running && a.kind === "update";
+      const node = button(upgrading ? "Upgrading…" : a.label, {
+        "aria-label": `${upgrading ? "Upgrading" : a.label} ${row.name}`,
+        "data-focus": `${row.id}:${a.kind}`,
+      }, () => { if (!busy.has(row.id)) runAction(row, a.kind); });
       if (a.kind === "login") node.className = "primary";
-      if (busy.has(row.id)) { node.setAttribute("aria-disabled", "true"); node.setAttribute("aria-busy", "true"); }
+      if (running) { node.setAttribute("aria-disabled", "true"); node.setAttribute("aria-busy", "true"); }
       head.append(node);
     }
     li.append(head);
