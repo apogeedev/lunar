@@ -1138,7 +1138,7 @@ func asyncQueue(s state) (out []queuedQuestion) {
 var (
 	asyncLinks = regexp.MustCompile(`!?\[([^]\n]+)\]\(([^)\n]+)\)`)
 	asyncSpans = []*regexp.Regexp{
-		regexp.MustCompile("`+`([^`\n]+)`+`"),
+		regexp.MustCompile("`+([^`\n]+)`+"),
 		regexp.MustCompile(`\*\*(.+?)\*\*`),
 		regexp.MustCompile(`__(.+?)__`),
 		regexp.MustCompile(`~~(.+?)~~`),

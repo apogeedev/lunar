@@ -90,7 +90,9 @@ func model(w http.ResponseWriter, r *http.Request) {
 		second["call_id"] = call + "_second"
 	case strings.HasSuffix(last, "ASYNC"):
 		item = function(asyncTool, map[string]any{"questions": []any{
-			map[string]any{"title": "Which **format**?", "options": []string{"PDF", "HTML"}},
+			map[string]any{"title": "Which `format`?", "options": []string{
+				"`PDF`", "HTML", "Text", "Markdown", "CSV", "JSON", "XML", "YAML", "TOML", "EPUB",
+			}},
 			map[string]any{"title": "Which detail?", "options": []string{"Brief", "Full"}},
 			map[string]any{"title": "What else?"},
 		}})
@@ -397,7 +399,7 @@ code_mode = true
 		t.Fatalf("async request blocked the turn: %+v", async)
 	}
 	if got := s.events(); strings.Contains(got, "request_user_input_async") || strings.Contains(got, "accepted") ||
-		strings.Count(got, "Which **format**?") != 1 {
+		strings.Count(got, "Which `format`?") != 1 {
 		t.Fatal("async question was recorded more than once:\n", got)
 	}
 	// Recreate the adapter and controller, with only the stored cursor.
@@ -405,14 +407,14 @@ code_mode = true
 	s.c = launch.New(m, store, options)
 	asyncAnswer := launch.Answer{Answers: []launch.Reply{
 		{Selected: []string{"HTML"}},
-		{Text: "  !custom detail\n\n  another line  "},
+		{Text: "  !custom detail\n\n1. first\n2. second  "},
 		{Text: " /several lines\n  with indentation "},
 	}}
 	if err := s.c.Respond(ctx, s.run.ID, qid, asyncAnswer); err != nil {
 		t.Fatalf("async answer: %v\n%s", err, s.frame())
 	}
 	s.idle("async answers")
-	if got := s.events(); !strings.Contains(got, `"answers":[{"selected":["HTML"]},{"selected":[],"text":"!custom detail\n\n  another line"},{"selected":[],"text":"/several lines\n  with indentation"}]`) ||
+	if got := s.events(); !strings.Contains(got, `"answers":[{"selected":["HTML"]},{"selected":[],"text":"!custom detail\n\n1. first\n2. second"},{"selected":[],"text":"/several lines\n  with indentation"}]`) ||
 		strings.Contains(got, "send_user_message_question_reply") {
 		t.Fatal("async answers missing or duplicated:\n", got)
 	}

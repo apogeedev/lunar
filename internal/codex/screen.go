@@ -67,12 +67,13 @@ type screen struct {
 }
 
 const (
-	asyncOther    = "Other"
-	asyncTextHint = "Type your answer"
-	cursorMark    = "›"
-	editsTitle    = "Would you like to make the following edits?"
-	placeholder   = "Ask Codex to do anything"
-	notesHint     = "Add notes"
+	asyncOther        = "Other"
+	asyncTextHint     = "Type your answer"
+	asyncOptionIndent = "       " // text indentation for a single-digit option
+	cursorMark        = "›"
+	editsTitle        = "Would you like to make the following edits?"
+	placeholder       = "Ask Codex to do anything"
+	notesHint         = "Add notes"
 	// noneOfTheAbove labels the row a form adds to take notes alone.
 	noneOfTheAbove = "None of the above"
 )
@@ -153,7 +154,12 @@ func (s *screen) numbered(end int) int {
 	marked, last := 0, 0
 	for ; i >= 0 && s.rows[i] != ""; i-- {
 		m := optionRow.FindStringSubmatch(s.rows[i])
-		if m == nil {
+		column := 0
+		if m != nil {
+			column = utf8.RuneCountInString(s.rows[i][:len(s.rows[i])-len(m[3])])
+		}
+		// Wrapped async answer text can start with its own numbered list.
+		if m == nil || (s.kind == asyncScreen && column != len(asyncOptionIndent)+len(m[2])-1) {
 			wrapped = append([]string{strings.TrimSpace(s.rows[i])}, wrapped...)
 			raw = append([]string{s.rows[i]}, raw...)
 			continue
@@ -164,7 +170,7 @@ func (s *screen) numbered(end int) int {
 		}
 		last = n
 		o := option{text: strings.Join(append([]string{m[3]}, wrapped...), " "), highlighted: m[1] != "",
-			first: m[3], column: utf8.RuneCountInString(s.rows[i][:len(s.rows[i])-len(m[3])]), rest: raw}
+			first: m[3], column: column, rest: raw}
 		if o.highlighted {
 			marked, s.row = marked+1, i
 		}
@@ -416,7 +422,7 @@ func (s *screen) asyncForm() bool {
 		body--
 	}
 	end = body
-	if end == 0 {
+	if end <= 0 {
 		return true
 	}
 	s.asyncBody = s.rows[:end]
@@ -424,8 +430,8 @@ func (s *screen) asyncForm() bool {
 	// can sit inside that option, so the option parser must see through it.
 	s.rows = slices.Clone(s.rows)
 	for i := end - 1; i > 0; i-- {
-		if s.rows[i] == "" && strings.HasPrefix(s.rows[i+1], "       ") {
-			s.rows[i] = "       "
+		if s.rows[i] == "" && strings.HasPrefix(s.rows[i+1], asyncOptionIndent) {
+			s.rows[i] = asyncOptionIndent
 		}
 	}
 	first := s.numbered(end)

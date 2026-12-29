@@ -2414,13 +2414,15 @@ func TestAsyncQuestionKeys(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()
 	run := runs.Run{ID: "r", Spec: runs.Spec{CardID: "x-1", Cwd: "/work/repo"}, CreatedAt: time.Now()}
-	rollout(t, home, "session", "/work/repo", "x-1", run.CreatedAt, asyncCall, asyncItem, asyncAccepted)
+	item := strings.NewReplacer("**format**", "`format`", `"PDF"`, "\"`PDF`\"").Replace(asyncItem)
+	rollout(t, home, "session", "/work/repo", "x-1", run.CreatedAt, asyncCall, item, asyncAccepted)
 	collapsed := asyncComposer(3, "⇧←", "my existing draft")
 	html := strings.NewReplacer("› 1. PDF", "  1. PDF", "  2. HTML", "› 2. HTML").Replace(asyncFirst)
 	other := strings.NewReplacer("› 1. Brief", "  1. Brief", "  3. Other", "› 3. Other").Replace(asyncSecond)
 	free := strings.ReplaceAll(asyncFreeFrame, "  2 of 2\n\n", "")
 	free = strings.ReplaceAll(free, "prev question", "main prompt")
-	answer := launch.Answer{Answers: []launch.Reply{{Selected: []string{"HTML"}}, {Text: "!other\nnext"}, {Text: "/free\nnext"}}}
+	otherText := "1. first\n2. second"
+	answer := launch.Answer{Answers: []launch.Reply{{Selected: []string{"HTML"}}, {Text: otherText}, {Text: "/free\nnext"}}}
 	a := New(Options{Home: home, Timeout: 40 * time.Millisecond})
 	seen := observe(t, a, run, collapsed, "")
 	req := seen.Records[len(seen.Records)-1].Payload
@@ -2436,9 +2438,9 @@ func TestAsyncQuestionKeys(t *testing.T) {
 		{"all",
 			[]string{collapsed, asyncFirst, html, asyncSecond,
 				strings.NewReplacer("› 1. Brief", "  1. Brief", "  2. Full", "› 2. Full").Replace(asyncSecond),
-				other, strings.Replace(other, "3. Other", "3. !other\n       next", 1),
+				other, strings.Replace(other, "3. Other", "3. 1. first\n       2. second", 1),
 				free, strings.Replace(free, "Type your answer", "/free\n  next", 1), asyncComposer(0, "", "my existing draft")},
-			[]string{"S-Left", "Down", "Enter", "Down", "Down", "paste:!other\nnext", "Enter", "paste:/free\nnext", "Enter"}, true},
+			[]string{"S-Left", "Down", "Enter", "Down", "Down", "paste:" + otherText, "Enter", "paste:/free\nnext", "Enter"}, true},
 		{"remapped", []string{asyncComposer(3, "f8", placeholder)}, nil, false},
 		{"changed", []string{strings.Replace(asyncFirst, "Which format?", "Different title?", 1)}, nil, false},
 		{"wrong position", []string{strings.Replace(asyncFirst, "1 of 3", "1 of 4", 1)}, nil, false},
@@ -2454,6 +2456,13 @@ func TestAsyncQuestionKeys(t *testing.T) {
 				t.Fatalf("writes %q, err %v", p.writes, err)
 			}
 		})
+	}
+}
+
+func TestAsyncQuestionFooterOnly(t *testing.T) {
+	sc := parse("enter submit   ⌃] skip   ⇧→ main prompt   ⇧← next question")
+	if sc.kind != asyncScreen || len(sc.asyncBody) != 0 || len(sc.options) != 0 {
+		t.Fatalf("clipped async question: %+v", sc)
 	}
 }
 
