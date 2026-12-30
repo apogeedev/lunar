@@ -392,7 +392,8 @@ code_mode = true
 	}
 	s.send("ASYNC")
 	async := s.until("async question", func(v launch.View) bool {
-		return len(v.Questions) == 1 && strings.Contains(s.frame(), "⇧← to answer")
+		sc := parse(s.frame())
+		return len(v.Questions) == 1 && sc.kind == composerScreen && sc.asyncCount == 3 && sc.openKey != ""
 	})
 	qid := async.Questions[0].ID
 	if async.Activity != runs.ActivityWorking || async.Request != nil {

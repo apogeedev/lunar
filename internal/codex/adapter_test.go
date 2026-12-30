@@ -2466,6 +2466,17 @@ func TestAsyncQuestionFooterOnly(t *testing.T) {
 	}
 }
 
+func TestAsyncQuestionLinuxShortcuts(t *testing.T) {
+	if sc := parse(asyncComposer(3, "shift+←", placeholder)); sc.kind != composerScreen ||
+		sc.asyncCount != 3 || sc.openKey != "S-Left" {
+		t.Fatalf("collapsed queue: %+v", sc)
+	}
+	sc := parse("enter submit   ctrl+] skip   shift+→ main prompt   shift+← next question")
+	if sc.kind != asyncScreen || sc.closeKey != "S-Right" || sc.nextKey != "S-Left" {
+		t.Fatalf("open queue: %+v", sc)
+	}
+}
+
 func TestClearRecoveredAsyncDraft(t *testing.T) {
 	ctx := context.Background()
 	a := New(Options{Timeout: time.Millisecond})

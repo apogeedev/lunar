@@ -379,11 +379,11 @@ func (s *screen) composer() {
 
 func asyncKey(label string) string {
 	switch label {
-	case "⇧←":
+	case "⇧←", "shift+←":
 		return "S-Left"
 	case "⌥↑":
 		return "M-Up"
-	case "⇧→":
+	case "⇧→", "shift+→":
 		return "S-Right"
 	case "⌥↓":
 		return "M-Down"
