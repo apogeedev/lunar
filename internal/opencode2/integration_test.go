@@ -19,7 +19,8 @@ import (
 	"time"
 )
 
-func TestIntegrationRealOpenCode(t *testing.T) {
+func isolatedOpenCode(t *testing.T) (string, string, []string, context.Context) {
+	t.Helper()
 	path, err := exec.LookPath("opencode")
 	if err != nil {
 		t.Fatal(err)
@@ -38,13 +39,19 @@ func TestIntegrationRealOpenCode(t *testing.T) {
 		"CI=1", "NO_COLOR=1", "OPENCODE_DISABLE_AUTOUPDATE=1", "OPENCODE_DISABLE_MODELS_FETCH=1",
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	version := exec.CommandContext(ctx, path, "--version")
 	version.Dir, version.Env = home, env
 	if out, err := version.Output(); err != nil || strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(string(out)), "opencode "), "v") != "2.5.1" {
 		t.Fatalf("put a private OpenCode 2.5.1 on PATH, version output %q, error %v", out, err)
 	}
+
+	return path, home, env, ctx
+}
+
+func TestIntegrationRealOpenCode(t *testing.T) {
+	path, home, env, ctx := isolatedOpenCode(t)
 
 	wrapper := filepath.Join(home, "record-serve")
 	const script = `#!/bin/sh

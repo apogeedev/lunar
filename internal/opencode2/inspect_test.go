@@ -59,6 +59,28 @@ func fakeServe() {
 	}
 
 	mux := http.NewServeMux()
+	if strings.HasPrefix(mode, "login-") {
+		fakeLoginRoutes(mux, strings.TrimPrefix(mode, "login-"), os.Getenv("FAKE_OBSERVATION"))
+	} else {
+		fakeInspectRoutes(mux, mode)
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		os.Exit(2)
+	}
+	fmt.Printf("server listening on http://%s\n", listener.Addr())
+	http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, password, ok := r.BasicAuth()
+		if !ok || user != "opencode" || password != pass {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
+}
+
+func fakeInspectRoutes(mux *http.ServeMux, mode string) {
 	start := time.Now()
 	mux.HandleFunc("GET /api/plugin", func(w http.ResponseWriter, _ *http.Request) {
 		if mode == "no plugins" || (mode == "delayed" && time.Since(start) < 150*time.Millisecond) {
@@ -129,20 +151,6 @@ func fakeServe() {
 			{"id":"opencode","name":"OpenCode","connections":[]}
 		]}`)
 	})
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		os.Exit(2)
-	}
-	fmt.Printf("server listening on http://%s\n", listener.Addr())
-	http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, password, ok := r.BasicAuth()
-		if !ok || user != "opencode" || password != pass {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		mux.ServeHTTP(w, r)
-	}))
 }
 
 func TestInspect(t *testing.T) {

@@ -40,10 +40,11 @@ const (
 	ReasonNotConnected = "not_connected"
 )
 
-// Rejections remembers provider IDs and stable failure codes in memory.
+// Rejections remembers provider and integration failures in memory.
 type Rejections struct {
-	mu sync.Mutex
-	m  map[string]string
+	mu            sync.Mutex
+	m             map[string]string
+	byIntegration map[string]Rejection
 }
 
 // Set records a rejection. It is safe on a nil receiver.
@@ -69,9 +70,37 @@ func (r *Rejections) Clear(provider string) {
 	delete(r.m, provider)
 }
 
-func (r *Rejections) snapshot() map[string]string {
+func (r *Rejections) setIntegration(id, name, reason string) {
 	if r == nil {
-		return nil
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.byIntegration == nil {
+		r.byIntegration = map[string]Rejection{}
+	}
+	r.byIntegration[id] = Rejection{ID: id, Name: name, Reason: reason}
+}
+
+func (r *Rejections) clearIntegration(id string, providers []provider) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.byIntegration, id)
+	for _, p := range providers {
+		if p.integrationID() == id {
+			delete(r.m, p.ID)
+		}
+	}
+}
+
+// A rejected integration can have a different ID from its providers, or
+// expose no provider at all. Never apply its failure to an unrelated provider.
+func (r *Rejections) snapshot(providers []provider) (map[string]string, []Rejection) {
+	if r == nil {
+		return nil, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -79,33 +108,64 @@ func (r *Rejections) snapshot() map[string]string {
 	for id, reason := range r.m {
 		out[id] = reason
 	}
-	return out
+	matched := make(map[string]bool)
+	for _, p := range providers {
+		if rejection, found := r.byIntegration[p.integrationID()]; found {
+			out[p.ID] = rejection.Reason
+			matched[rejection.ID] = true
+		}
+	}
+	var unmatched []Rejection
+	for id, rejection := range r.byIntegration {
+		if !matched[id] {
+			unmatched = append(unmatched, rejection)
+		}
+	}
+	return out, unmatched
 }
 
 // Inspect reads the catalogs from a fresh private child and reaps it before
 // returning. A failed check returns an error instead of a sign-in result.
 func Inspect(ctx context.Context, env Env, rejections *Rejections) (Status, error) {
-	s, err := StartServer(ctx, env)
+	catalog, err := inspectCatalog(ctx, env)
 	if err != nil {
 		return Status{}, err
+	}
+	rejected, unmatched := rejections.snapshot(catalog.providers)
+	status := classify(catalog.providers, catalog.models, catalog.integrations, rejected)
+	status.Rejected = append(status.Rejected, unmatched...)
+	slices.SortFunc(status.Rejected, func(a, b Rejection) int { return cmp.Compare(a.ID, b.ID) })
+	return status, nil
+}
+
+type catalog struct {
+	providers    []provider
+	models       []model
+	integrations []integration
+}
+
+func inspectCatalog(ctx context.Context, env Env) (catalog, error) {
+	s, err := StartServer(ctx, env)
+	if err != nil {
+		return catalog{}, err
 	}
 	defer s.Close()
 	if err := s.waitForPlugins(ctx); err != nil {
-		return Status{}, err
+		return catalog{}, err
 	}
 	providers, err := list[provider](ctx, s, "/provider")
 	if err != nil {
-		return Status{}, err
+		return catalog{}, err
 	}
 	models, err := list[model](ctx, s, "/model")
 	if err != nil {
-		return Status{}, err
+		return catalog{}, err
 	}
 	integrations, err := list[integration](ctx, s, "/integration")
 	if err != nil {
-		return Status{}, err
+		return catalog{}, err
 	}
-	return classify(providers, models, integrations, rejections.snapshot()), nil
+	return catalog{providers: providers, models: models, integrations: integrations}, nil
 }
 
 func list[T any](ctx context.Context, s *Server, path string) ([]T, error) {
@@ -155,6 +215,8 @@ type provider struct {
 	IntegrationID string `json:"integrationID"`
 }
 
+func (p provider) integrationID() string { return cmp.Or(p.IntegrationID, p.ID) }
+
 type integration struct {
 	ID          string `json:"id"`
 	Connections []struct {
@@ -185,8 +247,7 @@ func classify(providers []provider, models []model, integrations []integration, 
 	for _, p := range providers {
 		name := cmp.Or(p.Name, p.ID)
 		names[p.ID] = name
-		integrationID := cmp.Or(p.IntegrationID, p.ID)
-		source := cmp.Or(sources[integrationID], "config")
+		source := cmp.Or(sources[p.integrationID()], "config")
 		if _, bad := rejected[p.ID]; bad || (p.ID == FreeProvider && source == "config") {
 			continue
 		}
