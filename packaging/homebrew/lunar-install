@@ -1,0 +1,263 @@
+#!/usr/bin/swift
+import Darwin
+import Foundation
+
+let appName = "Lunar.app"
+let bundleID = "io.github.apogeedev.lunar"
+let displayUtilityID = "fyi.lunar.Lunar"
+let usage = "Usage: lunar-install [--destination-dir DIR] (default: /Applications)"
+let collisionWarning = """
+Lunar (\(bundleID)) and the Lunar display utility (\(displayUtilityID)) use the same Lunar.app name.
+The display utility's optional Homebrew zap targets ~/Library/Application Support/Lunar, which holds this Lunar's profiles. Avoid that zap to keep your profiles.
+"""
+let files = FileManager.default
+
+struct InstallError: LocalizedError {
+    let message: String
+
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+func warn(_ message: String) {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+}
+
+func systemError() -> String {
+    String(cString: strerror(errno))
+}
+
+func realPath(_ path: String) throws -> String {
+    guard let resolved = realpath(path, nil) else {
+        throw InstallError("Cannot resolve \(path). \(systemError()).")
+    }
+    defer { free(resolved) }
+    return String(cString: resolved)
+}
+
+func entry(_ path: String, relativeTo directory: Int32 = AT_FDCWD) throws -> stat? {
+    var info = stat()
+    if fstatat(directory, path, &info, AT_SYMLINK_NOFOLLOW) == 0 { return info }
+    if errno == ENOENT { return nil }
+    throw InstallError("Cannot inspect \(path). \(systemError()).")
+}
+
+func isSameEntry(_ current: stat?, as expected: stat) -> Bool {
+    current?.st_dev == expected.st_dev && current?.st_ino == expected.st_ino
+}
+
+func run(_ tool: String, _ args: [String], quiet: Bool = false) throws -> Int32 {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/" + tool)
+    process.arguments = args
+    if quiet {
+        process.standardOutput = FileHandle.nullDevice
+    }
+    try process.run()
+    process.waitUntilExit()
+    guard process.terminationReason == .exit else {
+        throw InstallError("\(tool) was interrupted.")
+    }
+    return process.terminationStatus
+}
+
+func validate(_ app: URL) throws {
+    guard let info = try entry(app.path), info.st_mode & S_IFMT == S_IFDIR else {
+        throw InstallError("Expected a real app directory at \(app.path). Move any file or symlink aside first.")
+    }
+
+    // Production bundles are self-contained, with only ordinary files and directories.
+    var scanError: Error?
+    guard let tree = files.enumerator(at: app, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
+                                      errorHandler: { _, error in scanError = error; return false }) else {
+        throw InstallError("Cannot read bundle contents at \(app.path).")
+    }
+    for case let file as URL in tree {
+        let values = try file.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isSymbolicLink == false, values.isDirectory == true || values.isRegularFile == true else {
+            throw InstallError("Unsafe bundle entry at \(file.path). Expected a regular file or directory.")
+        }
+    }
+    if let scanError = scanError { throw scanError }
+
+    let plistURL = app.appendingPathComponent("Contents/Info.plist")
+    let data = try Data(contentsOf: plistURL)
+    let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+    let id = plist?["CFBundleIdentifier"] as? String
+    if id == displayUtilityID {
+        throw InstallError("\(app.path) is the Lunar display utility (\(displayUtilityID)). Move it or choose another destination directory.")
+    }
+    guard id == bundleID,
+          plist?["CFBundleName"] as? String == "Lunar",
+          plist?["CFBundleExecutable"] as? String == "Lunar",
+          plist?["CFBundlePackageType"] as? String == "APPL",
+          plist?["CFBundleSupportedPlatforms"] as? [String] == ["MacOSX"],
+          let version = plist?["CFBundleShortVersionString"] as? String,
+          version.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil,
+          plist?["CFBundleVersion"] as? String == version else {
+        throw InstallError("Unrecognized production Lunar bundle metadata at \(plistURL.path).")
+    }
+
+    let executable = app.appendingPathComponent("Contents/MacOS/Lunar").path
+    guard let binary = try entry(executable), binary.st_mode & S_IFMT == S_IFREG,
+          files.isExecutableFile(atPath: executable) else {
+        throw InstallError("Missing or non-executable Lunar binary at \(executable).")
+    }
+    let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: executable))
+    defer { try? handle.close() }
+    // A thin 64-bit Mach-O header with CPU_TYPE_ARM64, in little-endian order.
+    guard try handle.read(upToCount: 8) == Data([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 0x01]) else {
+        throw InstallError("Expected an Apple silicon executable at \(executable).")
+    }
+    guard try run("codesign", ["--verify", "--deep", "--strict",
+                               "-R=identifier \"\(bundleID)\"", app.path]) == 0 else {
+        throw InstallError("Invalid Lunar signature at \(app.path). Use an intact Lunar bundle.")
+    }
+}
+
+func sameContents(_ first: URL, _ second: URL) throws -> Bool {
+    switch try run("diff", ["-qr", first.path, second.path], quiet: true) {
+    case 0: return true
+    case 1: return false
+    default: throw InstallError("Could not compare \(first.path) with \(second.path).")
+    }
+}
+
+func ensureStopped(_ target: URL) throws {
+    let count = proc_listallpids(nil, 0)
+    guard count > 0 else { throw InstallError("Could not check whether Lunar is running.") }
+    var pids = [pid_t](repeating: 0, count: Int(count) + 128)
+    let found = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+    guard found > 0, found < pids.count else {
+        throw InstallError("Could not check the complete process list. Try again.")
+    }
+    var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    for pid in pids.prefix(Int(found)) where pid > 0 {
+        if proc_pidpath(pid, &path, UInt32(path.count)) > 0,
+           String(cString: path).range(of: target.path + "/", options: [.anchored, .caseInsensitive]) != nil {
+            throw InstallError("Lunar is running from \(target.path). Quit Lunar and rerun lunar-install.")
+        }
+    }
+}
+
+func install(in directory: String) throws {
+    var arm64: Int32 = 0
+    var size = MemoryLayout.size(ofValue: arm64)
+    guard sysctlbyname("hw.optional.arm64", &arm64, &size, nil, 0) == 0, arm64 == 1 else {
+        throw InstallError("Lunar requires a Mac with Apple silicon.")
+    }
+
+    let helper = URL(fileURLWithPath: try realPath(CommandLine.arguments[0]))
+    let source = helper.deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("libexec").appendingPathComponent(appName)
+    do {
+        guard try realPath(source.path) == source.path else {
+            throw InstallError("Expected the source bundle inside the same keg as lunar-install.")
+        }
+        try validate(source)
+    } catch {
+        throw InstallError("Cannot use the bundled source at \(source.path). Reinstall apogeedev/tap/lunar. \(error.localizedDescription)")
+    }
+
+    let parent = try realPath(directory)
+    let target = URL(fileURLWithPath: parent).appendingPathComponent(appName)
+    let sourcePath = source.path
+    guard sourcePath != target.path, !sourcePath.hasPrefix(target.path + "/"),
+          !parent.hasPrefix(sourcePath + "/"), parent != sourcePath else {
+        throw InstallError("Choose a destination separate from the Homebrew source bundle.")
+    }
+
+    // Serialize cooperating installers without leaving a lock file behind.
+    let fd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else {
+        throw InstallError("Cannot open destination directory \(parent). \(systemError()).")
+    }
+    defer { close(fd) }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+        throw InstallError("Cannot lock \(parent). \(systemError()). Check for another lunar-install and try again.")
+    }
+
+    let previous = try entry(appName, relativeTo: fd)
+    if previous != nil {
+        do {
+            try validate(target)
+        } catch {
+            throw InstallError("Refusing to replace \(target.path). \(error.localizedDescription)")
+        }
+        if try sameContents(source, target) {
+            print("Lunar is already installed at \(target.path)")
+            return
+        }
+        try ensureStopped(target)
+    }
+
+    var template = Array((parent + "/.lunar-install.XXXXXX").utf8CString)
+    guard mkdtemp(&template) != nil else {
+        throw InstallError("Cannot stage a copy in \(parent). \(systemError()). Use a writable destination directory.")
+    }
+    let staging = URL(fileURLWithPath: String(cString: template))
+    var preserveStaging = false
+    defer {
+        do {
+            if !preserveStaging { try files.removeItem(at: staging) }
+        } catch {
+            warn("lunar-install: Could not clean up \(staging.path). \(error.localizedDescription)")
+        }
+    }
+    let copy = staging.appendingPathComponent(appName)
+    guard try run("ditto", [source.path, copy.path]) == 0 else {
+        throw InstallError("Copying Lunar to \(staging.path) failed. Check available space and permissions.")
+    }
+    try validate(copy)
+    guard try sameContents(source, copy) else {
+        throw InstallError("The staged Lunar copy differs from \(source.path). Try reinstalling apogeedev/tap/lunar.")
+    }
+
+    if let previous = previous {
+        // Check again as close as possible to replacing the running executable's path.
+        try ensureStopped(target)
+        guard try isSameEntry(entry(appName, relativeTo: fd), as: previous) else {
+            throw InstallError("\(target.path) changed during installation. Inspect it and try again.")
+        }
+    }
+
+    // Both paths are on the destination volume. An unsupported or failed swap
+    // leaves the original name and app in place.
+    let flags = previous == nil ? RENAME_EXCL : RENAME_SWAP
+    let relativeCopy = staging.lastPathComponent + "/" + appName
+    guard renameatx_np(fd, relativeCopy, fd, appName, UInt32(flags)) == 0 else {
+        throw InstallError("Cannot place Lunar at \(target.path). \(systemError()). Check destination permissions and filesystem support.")
+    }
+    if let previous = previous,
+       !isSameEntry(try? entry(relativeCopy, relativeTo: fd), as: previous) {
+        // A separate filesystem operation won the race after our pre-swap check.
+        // Keep whatever it placed there available for recovery.
+        preserveStaging = true
+        throw InstallError("\(target.path) changed during the swap. The displaced entry was kept at \(copy.path). Inspect both paths before retrying.")
+    }
+    print("Installed Lunar at \(target.path)")
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+switch args {
+case ["--help"], ["-h"]:
+    print(usage)
+    print(collisionWarning)
+default:
+    let directory: String
+    if args.isEmpty {
+        directory = "/Applications"
+    } else if args.count == 2, args[0] == "--destination-dir", !args[1].isEmpty {
+        directory = args[1]
+    } else {
+        warn(usage)
+        exit(2)
+    }
+    warn(collisionWarning)
+    do {
+        try install(in: directory)
+    } catch {
+        warn("lunar-install: \(error.localizedDescription)")
+        exit(1)
+    }
+}
