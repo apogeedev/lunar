@@ -25,6 +25,9 @@ func (a *Adapter) Drive(ctx context.Context, run runs.Run) error {
 	defer cancel()
 	l := a.run(run.ID)
 	if !st.Created {
+		if st.Fork != "" {
+			return nil // Observe owns the fork and its inherited-message snapshot.
+		}
 		if err := srv.call(ctx, http.MethodGet, "/session/active", nil, nil); err != nil {
 			return nil // The pane may still be starting.
 		}

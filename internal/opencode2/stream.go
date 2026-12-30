@@ -20,7 +20,8 @@ type liveRun struct {
 	outcomes map[string]streamOutcome
 	retries  map[string]map[int]string
 	// Only the serialized adapter calls touch refused.
-	refused map[string]bool
+	refused         map[string]bool
+	storageFailures int
 }
 
 type streamText struct {

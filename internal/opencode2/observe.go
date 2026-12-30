@@ -44,6 +44,7 @@ type message struct {
 		Error   *sessionError
 	}
 	Time struct {
+		Created   int64
 		Streamed  int64
 		Completed int64
 	}
@@ -74,6 +75,12 @@ type cursor struct {
 	Forms   []string        `json:"forms,omitempty"`
 	Retries map[string]int  `json:"retries,omitempty"`
 	Working bool            `json:"working,omitempty"`
+	Archive *archivePoint   `json:"archive,omitempty"`
+}
+
+type archivePoint struct {
+	Message string `json:"message"`
+	Updated int64  `json:"updated"`
 }
 
 type batch struct {
@@ -140,33 +147,43 @@ func (s *Server) messages(ctx context.Context, session, after string) ([]message
 	}
 }
 
-func (a *Adapter) Observe(ctx context.Context, run runs.Run, _ string, mark string) (launch.Observation, error) {
+func (a *Adapter) Observe(ctx context.Context, run runs.Run, frame, mark string) (launch.Observation, error) {
 	seen := launch.Observation{Phase: launch.Booting, Cursor: mark, RuntimeSession: run.RuntimeSession}
+	if !run.Live() {
+		st, err := a.state(run.ID)
+		if err != nil || !st.Created {
+			return seen, nil
+		}
+		seen.RuntimeSession = st.Session
+		return a.final(ctx, run, st, seen)
+	}
 	st, srv, err := a.open(run.ID)
-	if err != nil || !st.Created {
+	if err != nil {
+		return seen, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, pollBound)
+	defer cancel()
+	if !st.Created && st.Fork != "" && (st.Session != "" || strings.Contains(frame, "listening on "+srv.base)) {
+		st, err = a.prepareFork(ctx, run.ID, st, srv)
+		if err != nil {
+			return seen, err
+		}
+	}
+	if !st.Created {
 		return seen, nil
 	}
 	seen.RuntimeSession = st.Session
-	ctx, cancel := context.WithTimeout(ctx, pollBound)
-	defer cancel()
 	l := a.run(run.ID)
-	if run.Live() {
-		l.listen(srv, st.Session)
-	}
+	l.listen(srv, st.Session)
 
-	var at cursor
-	if mark != "" {
-		if err := json.Unmarshal([]byte(mark), &at); err != nil {
-			return seen, fmt.Errorf("opencode2 cursor: %w", err)
-		}
+	at, err := readCursor(mark)
+	if err != nil {
+		return seen, err
 	}
 	// Status is read first. Once the session is idle, the history read after
 	// it can contain the terminal marker, even if the event stream was lost.
 	var active map[string]json.RawMessage
 	if err := dataCall(ctx, srv, http.MethodGet, "/session/active", nil, &active); err != nil {
-		if !run.Live() {
-			return endedDecisions(seen, st, l, at)
-		}
 		return seen, nil
 	}
 	messages, err := srv.messages(ctx, st.Session, at.After)
@@ -178,6 +195,7 @@ func (a *Adapter) Observe(ctx context.Context, run runs.Run, _ string, mark stri
 		return seen, nil
 	}
 
+	messages = st.own(messages)
 	if at.Seen == nil {
 		at.Seen = make(map[string]bool)
 	}
@@ -237,7 +255,7 @@ func (a *Adapter) Observe(ctx context.Context, run runs.Run, _ string, mark stri
 		at.Working = true
 	}
 	next := cursor{After: at.After, Seen: b.seen, Retries: at.Retries, Working: at.Working}
-	next.Open, next.Closing, next.Forms = b.requests(ctx, st, srv, l, at, pending, run.Live())
+	next.Open, next.Closing, next.Forms = b.requests(ctx, st, srv, l, at, pending)
 	if b.err != nil {
 		return seen, b.err
 	}
@@ -251,6 +269,15 @@ func (a *Adapter) Observe(ctx context.Context, run runs.Run, _ string, mark stri
 		seen.Phase, seen.SelectorRequestID = launch.Selector, next.Open[len(next.Open)-1].ID
 	}
 	return seen, nil
+}
+
+func readCursor(mark string) (at cursor, err error) {
+	if mark != "" {
+		if err = json.Unmarshal([]byte(mark), &at); err != nil {
+			err = fmt.Errorf("opencode2 cursor: %w", err)
+		}
+	}
+	return at, err
 }
 
 func (m message) terminal() bool {

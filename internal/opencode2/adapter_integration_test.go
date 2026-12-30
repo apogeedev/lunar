@@ -96,6 +96,9 @@ func (s *stubModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(map[string]any{}, "tool_calls")
 	}
 	switch {
+	case last == "user" && strings.Contains(user, "DURABLE-PAUSE"):
+		send(map[string]any{"role": "assistant", "content": "Stored before the kill."}, nil)
+		call("shell", map[string]string{"command": "echo should-not-run"})
 	case last == "user" && strings.Contains(user, "CHILD"):
 		call("subagent", map[string]string{"agent": "general", "prompt": "BASH from child", "description": "Run a child command", "model": "stub/m"})
 	case last != "tool" && strings.Contains(user, "BASH"):
@@ -175,7 +178,7 @@ func openCode2Profile(t *testing.T) (string, string) {
 	return home, path
 }
 
-func newWorld(t *testing.T) *world {
+func newWorld(t *testing.T, profile ...func(home string)) *world {
 	for _, bin := range []string{"opencode", "tmux"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			t.Fatalf("%s is not on PATH", bin)
@@ -186,6 +189,9 @@ func newWorld(t *testing.T) *world {
 	t.Cleanup(server.Close)
 
 	home, _ := openCode2Profile(t)
+	for _, configure := range profile {
+		configure(home)
+	}
 	config := `{"model":"stub/fallback","permissions":[
 		{"action":"shell","resource":"*","effect":"ask"},
 		{"action":"edit","resource":"*","effect":"deny"},

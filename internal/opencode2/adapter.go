@@ -22,9 +22,17 @@ import (
 )
 
 const (
-	pollBound     = 5 * time.Second
-	standingKey   = "lunar.standing"
+	pollBound   = 5 * time.Second
+	standingKey = "lunar.standing"
+	// Record the pane's storage, which can differ from Lunar's environment.
 	servePassword = `unset OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD
+lunar_data=${XDG_DATA_HOME:-${HOME:+$HOME/.local/share}}
+case $lunar_data in
+'' | /*) ;;
+*) lunar_data=$PWD/$lunar_data ;;
+esac
+(umask 077 && printf '%s\0' "$lunar_data" "$OPENCODE_DB" "$OPENCODE_DISABLE_CHANNEL_DB" > "${1%/*}/storage") || exit 1
+[ -n "$OPENCODE_DB" ] || unset OPENCODE_DB
 OPENCODE_PASSWORD=$(/bin/cat "$1") || exit 1
 export OPENCODE_PASSWORD
 shift
@@ -44,6 +52,7 @@ var (
 	_ launch.Adapter = (*Adapter)(nil)
 	_ launch.Driver  = (*Adapter)(nil)
 	_ launch.Briefer = (*Adapter)(nil)
+	_ launch.Forker  = (*Adapter)(nil)
 )
 
 func NewAdapter(dir string) *Adapter {
@@ -51,14 +60,18 @@ func NewAdapter(dir string) *Adapter {
 }
 
 type runState struct {
-	API      int                     `json:"api"`
-	Port     int                     `json:"port,omitempty"`
-	Session  string                  `json:"session"`
-	Created  bool                    `json:"created,omitempty"`
-	Standing string                  `json:"standing,omitempty"`
-	Auto     bool                    `json:"auto,omitempty"`
-	Prompt   *submittedPrompt        `json:"prompt,omitempty"`
-	Sent     map[string]sentDecision `json:"sent,omitempty"`
+	API           int                     `json:"api"`
+	Port          int                     `json:"port,omitempty"`
+	Session       string                  `json:"session"`
+	Fork          string                  `json:"fork,omitempty"`
+	ForkEndedAt   *time.Time              `json:"forkEndedAt,omitempty"`
+	ForkAttempted bool                    `json:"forkAttempted,omitempty"`
+	Inherited     []string                `json:"inherited,omitempty"`
+	Created       bool                    `json:"created,omitempty"`
+	Standing      string                  `json:"standing,omitempty"`
+	Auto          bool                    `json:"auto,omitempty"`
+	Prompt        *submittedPrompt        `json:"prompt,omitempty"`
+	Sent          map[string]sentDecision `json:"sent,omitempty"`
 }
 
 type submittedPrompt struct {
@@ -126,8 +139,17 @@ func (a *Adapter) open(id string) (runState, *Server, error) {
 
 func (a *Adapter) Command(ctx context.Context, start launch.Start) (runs.Command, error) {
 	run := start.Run
+	st := runState{API: 2, Standing: start.Standing, Auto: run.Mode == string(board.ModeYOLO)}
+	var storage []string
 	if start.Mode == runs.StartNative {
-		return runs.Command{}, launch.ErrNativeUnavailable
+		if start.Source == nil || start.Source.RuntimeSession == "" {
+			return runs.Command{}, launch.ErrNativeUnavailable
+		}
+		st.Fork = start.Source.RuntimeSession
+		st.ForkEndedAt = start.Source.EndedAt
+		storage = a.storage(start.Source.ID)
+	} else {
+		st.Session = newID("ses_")
 	}
 	if run.Model != "" {
 		provider, model, ok := strings.Cut(run.Model, "/")
@@ -135,27 +157,22 @@ func (a *Adapter) Command(ctx context.Context, start launch.Start) (runs.Command
 			return runs.Command{}, fmt.Errorf("model %q is not provider/model: %w", run.Model, runs.ErrInvalid)
 		}
 	}
-	path := a.Path
-	if path == "" {
-		found, err := exec.LookPath("opencode")
-		if err != nil {
-			return runs.Command{}, errors.Join(runs.ErrNoRuntime, err)
-		}
-		path = found
-	}
-	path, err := filepath.Abs(path)
+	path, err := a.executable()
 	if err != nil {
 		return runs.Command{}, err
 	}
-	env := os.Environ()
-	if run.Socket != "" {
-		env, err = runs.PaneEnv(ctx, run.Socket)
-		if err != nil {
+	if st.Fork == "" {
+		env := os.Environ()
+		if run.Socket != "" {
+			env, err = runs.PaneEnv(ctx, run.Socket)
+			if err != nil {
+				return runs.Command{}, err
+			}
+		}
+		// CheckFork already opened and migrated the archived profile.
+		if err := initializeProfile(ctx, Env{Path: path, Env: env}, run.Cwd); err != nil {
 			return runs.Command{}, err
 		}
-	}
-	if err := initializeProfile(ctx, Env{Path: path, Env: env}, run.Cwd); err != nil {
-		return runs.Command{}, err
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -175,12 +192,27 @@ func (a *Adapter) Command(ctx context.Context, start launch.Start) (runs.Command
 	if err := os.WriteFile(pass, []byte(newID("")), 0o600); err != nil {
 		return runs.Command{}, err
 	}
-	st := runState{API: 2, Port: port, Session: newID("ses_"), Standing: start.Standing, Auto: run.Mode == string(board.ModeYOLO)}
+	st.Port = port
 	if err := a.save(run.ID, st); err != nil {
 		return runs.Command{}, err
 	}
-	return runs.Command{Argv: []string{"/bin/sh", "-c", servePassword, "lunar", pass,
-		path, "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprint(port)}}, nil
+	return runs.Command{
+		Argv: []string{"/bin/sh", "-c", servePassword, "lunar", pass,
+			path, "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprint(port)},
+		Env: storage,
+	}, nil
+}
+
+func (a *Adapter) executable() (string, error) {
+	path := a.Path
+	if path == "" {
+		found, err := exec.LookPath("opencode")
+		if err != nil {
+			return "", errors.Join(runs.ErrNoRuntime, err)
+		}
+		path = found
+	}
+	return filepath.Abs(path)
 }
 
 func (a *Adapter) FirstTurn(_, prompt string) string { return prompt }
@@ -206,6 +238,9 @@ func (a *Adapter) End(_ context.Context, run runs.Run) error {
 		return err
 	}
 	// Keep a version marker for cutover, without retaining prompts or replies.
+	if st.Port == 0 {
+		return nil
+	}
 	if !st.Created {
 		st.Session = ""
 	}

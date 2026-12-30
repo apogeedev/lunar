@@ -158,6 +158,7 @@ func (s *Server) pending(ctx context.Context, root string) ([]pendingRequest, er
 			Resources []string
 			Save      []string
 			Metadata  map[string]json.RawMessage
+			Source    struct{ Type, MessageID, ID string }
 		}
 		if err := dataCall(ctx, s, http.MethodGet, path+"/permission", nil, &permissions); err != nil {
 			return nil, err
@@ -171,12 +172,16 @@ func (s *Server) pending(ctx context.Context, root string) ([]pendingRequest, er
 				choices = append(choices, option{ID: "always", Label: "Always allow", Description: strings.Join(p.Save, ", ")})
 			}
 			choices = append(choices, option{ID: "reject", Label: "Reject"})
+			source := openRequest{ID: p.ID, Session: id, Type: "permission"}
+			if p.Source.Type == "tool" {
+				source.MessageID, source.ToolID = p.Source.MessageID, p.Source.ID
+			}
 			result = append(result, pendingRequest{
 				payload: requestPayload{ID: p.ID, Session: id, Type: "permission", Title: p.Action,
 					Command: cmp.Or(asString(p.Metadata["command"]), asString(p.Metadata["filepath"]),
 						asString(p.Metadata["path"]), strings.Join(p.Resources, "\n")),
 					Options: choices, Always: p.Save},
-				source: openRequest{ID: p.ID, Session: id, Type: "permission"},
+				source: source,
 			})
 		}
 		var forms []form
@@ -224,15 +229,15 @@ func asString(raw json.RawMessage) string {
 // requests collects requests the user can act on and settles the ones that
 // disappeared. A form's detail or its tool result can recover an answer missed
 // while the event stream was disconnected.
-func (b *batch) requests(ctx context.Context, st runState, srv *Server, l *liveRun, at cursor, pending []pendingRequest, live bool) (open, closing []openRequest, forms []string) {
+func (b *batch) requests(ctx context.Context, st runState, srv *Server, l *liveRun, at cursor, pending []pendingRequest) (open, closing []openRequest, forms []string) {
 	byID := make(map[string]pendingRequest, len(pending))
 	for _, p := range pending {
 		byID[p.source.ID] = p
 	}
 	for _, req := range at.Closing {
-		if result, done := settle(ctx, st, srv, l, req); done {
+		if result, done := settle(ctx, st, srv, l, req, false); done {
 			b.add("resolved:"+req.ID, runs.EventResolved, result, "")
-		} else if live {
+		} else {
 			closing = append(closing, req)
 		}
 	}
@@ -242,17 +247,12 @@ func (b *batch) requests(ctx context.Context, st runState, srv *Server, l *liveR
 			open = append(open, req)
 			continue
 		}
-		if result, done := settle(ctx, st, srv, l, req); done {
+		if result, done := settle(ctx, st, srv, l, req, false); done {
 			b.add("resolved:"+req.ID, runs.EventResolved, result, "")
 		} else {
 			b.add("closed:"+req.ID, runs.EventResolved, resolvedPayload{ID: req.ID, Outcome: "closed"}, "")
-			if live {
-				closing = append(closing, req)
-			}
+			closing = append(closing, req)
 		}
-	}
-	if !live {
-		return open, closing, forms
 	}
 	for _, p := range pending {
 		req := p.source
@@ -275,7 +275,7 @@ func (b *batch) requests(ctx context.Context, st runState, srv *Server, l *liveR
 	return open, closing, forms
 }
 
-func settle(ctx context.Context, st runState, srv *Server, l *liveRun, req openRequest) (resolvedPayload, bool) {
+func settle(ctx context.Context, st runState, srv *Server, l *liveRun, req openRequest, ended bool) (resolvedPayload, bool) {
 	sent, attempted := st.Sent[req.ID]
 	event := l.outcome(req)
 	if req.Type == "permission" {
@@ -287,6 +287,12 @@ func settle(ctx context.Context, st runState, srv *Server, l *liveRun, req openR
 			return resolvedPayload{ID: req.ID, Outcome: event.outcome}, true
 		case sent.Confirmed:
 			return sent.resolvedPayload, true
+		case ended:
+			if tool := req.storedTool(ctx, srv); tool != nil && tool.State.Status == "error" &&
+				tool.State.Error.text() == "The user declined this tool call" {
+				return resolvedPayload{ID: req.ID, Outcome: "reject"}, true
+			}
+			return resolvedPayload{}, false
 		case attempted:
 			return resolvedPayload{ID: req.ID, Error: "Lunar sent a reply, but OpenCode has not confirmed it."}, true
 		default:
@@ -299,49 +305,68 @@ func settle(ctx context.Context, st runState, srv *Server, l *liveRun, req openR
 	case "rejected":
 		return resolvedPayload{ID: req.ID, Outcome: "rejected"}, true
 	}
-	var detail struct{ State formState }
-	err := dataCall(ctx, srv, http.MethodGet, req.path(), nil, &detail)
-	if err == nil {
-		switch detail.State.Status {
-		case "answered":
-			return recap(req, sent, detail.State.Answer), true
-		case "cancelled":
-			return resolvedPayload{ID: req.ID, Outcome: "rejected"}, true
-		}
-	}
-	if sent.Confirmed {
-		return sent.resolvedPayload, true
-	}
-	if req.MessageID != "" {
-		var message message
-		path := sessionPath(req.Session) + "/message/" + url.PathEscape(req.MessageID)
-		if dataCall(ctx, srv, http.MethodGet, path, nil, &message) == nil {
-			for _, part := range message.Content {
-				if part.Type != "tool" || part.ID != req.ToolID {
-					continue
-				}
-				switch part.State.Status {
-				case "completed":
-					wire := make(formAnswer)
-					answers := part.State.Metadata.Answers
-					for i, field := range req.Fields {
-						if i < len(answers) {
-							if field.Type == "multiselect" {
-								wire[field.Key], _ = json.Marshal(answers[i])
-							} else if len(answers[i]) == 1 {
-								wire[field.Key], _ = json.Marshal(answers[i][0])
-							}
-						}
-					}
-					return recap(req, sent, wire), true
-				case "error":
-					return resolvedPayload{ID: req.ID, Error: "OpenCode reported an error for this question."}, true
-				}
+	if !ended {
+		var detail struct{ State formState }
+		if dataCall(ctx, srv, http.MethodGet, req.path(), nil, &detail) == nil {
+			switch detail.State.Status {
+			case "answered":
+				return recap(req, sent, detail.State.Answer), true
+			case "cancelled":
+				return resolvedPayload{ID: req.ID, Outcome: "rejected"}, true
 			}
 		}
+		if sent.Confirmed {
+			return sent.resolvedPayload, true
+		}
+	}
+	if tool := req.storedTool(ctx, srv); tool != nil {
+		switch tool.State.Status {
+		case "completed":
+			wire := make(formAnswer)
+			answers := tool.State.Metadata.Answers
+			for i, field := range req.Fields {
+				if i < len(answers) {
+					if field.Type == "multiselect" {
+						wire[field.Key], _ = json.Marshal(answers[i])
+					} else if len(answers[i]) == 1 {
+						wire[field.Key], _ = json.Marshal(answers[i][0])
+					}
+				}
+			}
+			return recap(req, sent, wire), true
+		case "error":
+			if !ended {
+				return resolvedPayload{ID: req.ID, Error: "OpenCode reported an error for this question."}, true
+			}
+			if tool.State.Error.text() == "The user dismissed this question" {
+				return resolvedPayload{ID: req.ID, Outcome: "rejected"}, true
+			}
+			// An interrupted tool does not establish a decision.
+		}
+	}
+	if ended && sent.Confirmed {
+		return sent.resolvedPayload, true
+	}
+	if ended || req.MessageID != "" {
 		return resolvedPayload{}, false
 	}
 	return resolvedPayload{ID: req.ID, Outcome: "closed"}, true
+}
+
+func (req openRequest) storedTool(ctx context.Context, srv *Server) *contentBlock {
+	if srv == nil || req.MessageID == "" || req.ToolID == "" {
+		return nil
+	}
+	var m message
+	path := sessionPath(req.Session) + "/message/" + url.PathEscape(req.MessageID)
+	if dataCall(ctx, srv, http.MethodGet, path, nil, &m) == nil {
+		for i := range m.Content {
+			if p := &m.Content[i]; p.Type == "tool" && p.ID == req.ToolID {
+				return p
+			}
+		}
+	}
+	return nil
 }
 
 func recap(req openRequest, sent sentDecision, wire formAnswer) resolvedPayload {
@@ -391,30 +416,4 @@ func answerValues(field questionFormField, raw json.RawMessage) ([]string, bool)
 		return nil, false
 	}
 	return []string{*value}, true
-}
-
-// The private server can be gone by the controller's last observation.
-// Acknowledged decisions already saved locally can still settle UI requests.
-func endedDecisions(seen launch.Observation, st runState, l *liveRun, at cursor) (launch.Observation, error) {
-	b := &batch{seen: make(map[string]bool)}
-	for _, requests := range [][]openRequest{at.Open, at.Closing} {
-		for _, req := range requests {
-			sent := st.Sent[req.ID]
-			out := l.outcome(req)
-			var result resolvedPayload
-			switch {
-			case out.outcome == "answered":
-				result = recap(req, sent, out.answer)
-			case out.outcome != "":
-				result = resolvedPayload{ID: req.ID, Outcome: out.outcome}
-			case sent.Confirmed:
-				result = sent.resolvedPayload
-			default:
-				continue
-			}
-			b.add("resolved:"+req.ID, runs.EventResolved, result, "")
-		}
-	}
-	seen.Records = b.records
-	return seen, b.err
 }
