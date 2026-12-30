@@ -40,7 +40,7 @@ export function openContinuation({ card, source, runtimes, permission, openDialo
   let refused = ""; // the runtime whose briefing cannot be built
 
   const runtime = createMenu({ id: "launch-runtime", label: "Runtime", above: true, onChoose: (value) => choose({ runtime: value }) }, { class: "launch-pill" });
-  const model = createMenu({ id: "launch-model", label: "Model", above: true, onChoose: (value) => chooseModel({ model: value }) }, { class: "launch-pill" });
+  const model = createMenu({ id: "launch-model", label: "Model", above: true, search: "models", onChoose: (value) => chooseModel({ model: value }) }, { class: "launch-pill" });
   const effort = createMenu({ id: "launch-effort", label: "Effort", above: true, onChoose: (value) => chooseModel({ effort: value }) }, { class: "launch-pill" });
   const mode = el("p", { class: "launch-hint", hidden: "" });
   const hint = el("p", { class: "launch-hint", role: "status" });

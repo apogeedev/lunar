@@ -271,9 +271,9 @@ export function openLauncher({ card, runtimes, openDialog, onStarted, onDismisse
   let uncertain = null; // { key, rev } of a launch this dialog lost track of
 
   const repository = createMenu({ id: "launch-folder", label: "Repository", onChoose: chooseFolder }, { class: "launch-repository" });
-  const pill = (id, label, onChoose) => createMenu({ id, label, above: true, onChoose }, { class: "launch-pill" });
+  const pill = (id, label, onChoose, search) => createMenu({ id, label, above: true, onChoose, search }, { class: "launch-pill" });
   const runtime = pill("launch-runtime", "Runtime", chooseRuntime);
-  const model = pill("launch-model", "Model", (value) => chooseModel({ model: value }));
+  const model = pill("launch-model", "Model", (value) => chooseModel({ model: value }), "models");
   const effort = pill("launch-effort", "Effort", (value) => chooseModel({ effort: value }));
   const mode = el("span", { class: "launch-mode", role: "img", hidden: "" });
   const hint = el("p", { class: "launch-hint", role: "status" });

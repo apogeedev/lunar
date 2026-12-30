@@ -165,33 +165,105 @@ journey: try {
   await chooseOption(launcher, "#launch-model", "opus");
   check("and the effort comes back", (await value("#launch-effort")) === "high");
 
+  step("Search across model providers");
+  {
+    const groups = [
+      { provider: "gateway", name: "OpenRouter", models: [
+        { key: "gateway/openai/gpt-large", name: "GPT Large" },
+        { key: "gateway/another", name: "GPT Small" },
+        ...Array.from({ length: 8 }, (_, i) => ({ key: `gateway/${i}`, name: `Extra ${i}` })),
+      ] },
+      { provider: "other", name: "Other Provider", models: [{ key: "other/gpt", name: "GPT Other" }] },
+    ];
+    const signedIn = "**/api/runtimes/opencode/signin";
+    const serveCatalog = (route) => route.fulfill({ json: { signedIn: true, models: { groups } } });
+    await context.route(signedIn, serveCatalog);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    const opencode = launcher.locator('#launch-runtime-menu [data-value="opencode"]');
+    check("the provider catalog is ready", await until(async () => (await opencode.getAttribute("aria-disabled")) === null));
+    await chooseOption(launcher, "#launch-runtime", "opencode");
+    await launcher.locator("#launch-model").click();
+    const search = launcher.getByRole("combobox", { name: "Search models" });
+    const matches = () => options("#launch-model").evaluateAll((nodes) => nodes.map((node) => node.dataset.value));
+    await search.fill("small");
+    check("a substring of the display name matches", (await matches()).join() === "gateway/another");
+    await search.fill("ai/gp");
+    check("a substring of the model key matches", (await matches()).join() === "gateway/openai/gpt-large");
+    await search.fill("ROUTER");
+    check("the provider name matches regardless of case", (await matches()).length === 10
+      && (await launcher.locator("#launch-model-menu .menu-group").allTextContents()).join() === "OpenRouter");
+    for (const query of ["  router   GPT ", "gpt router"]) {
+      await search.fill(query);
+      check(`all words match in catalog order for ${JSON.stringify(query)}`, (await matches()).join() === "gateway/openai/gpt-large,gateway/another");
+    }
+    await options("#launch-model").last().click();
+    check("clicking a match chooses it and returns focus", (await value("#launch-model")) === "gateway/another"
+      && await search.isHidden() && await focused("#launch-model"));
+    await chooseOption(launcher, "#launch-runtime", "claude");
+    await context.unroute(signedIn, serveCatalog);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    check("the temporary provider catalog is withdrawn", await until(async () => (await opencode.getAttribute("aria-disabled")) === "true"));
+  }
+
   step("Menus by keyboard");
   {
     const trigger = launcher.locator("#launch-model");
     const menu = launcher.locator("#launch-model-menu");
-    const active = () => menu.evaluate((node) => document.getElementById(node.getAttribute("aria-activedescendant"))?.dataset.value);
+    const search = launcher.getByRole("combobox", { name: "Search models" });
+    const active = (control = search) => control.evaluate((node) => document.getElementById(node.getAttribute("aria-activedescendant"))?.dataset.value);
     const press = async (...keys) => { for (const key of keys) await page.keyboard.press(key); };
+    const refresh = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
     check("a button is named with its value", await launcher.getByRole("button", { name: "Model: Opus", exact: true }).isVisible());
+    const later = claudeModels.items.splice(-2);
+    await refresh();
+    check("the catalog shrinks to ten", await until(async () => (await options("#launch-model").count()) === 10));
     await trigger.focus();
     await press("Enter");
-    check("it opens on the current option", await menu.isVisible() && (await active()) === "opus");
+    check("ten models use the original list", await search.isHidden() && await focused("#launch-model-menu") && (await active(menu)) === "opus");
+    await press("End");
+    check("End goes last", (await active(menu)) === "extra-7");
+    await press("e", "x", "t", "r", "a", "Space", "3");
+    check("short lists keep prefix type-ahead", (await active(menu)) === "extra-3");
+    claudeModels.items.push(later[0]);
+    await refresh();
+    check("a short open menu keeps type-ahead as its catalog grows", await until(async () => (await options("#launch-model").count()) === 11)
+      && await search.isHidden() && await focused("#launch-model-menu") && (await active(menu)) === "extra-3");
+    await press("Escape");
+    await trigger.focus();
+    await press("Enter");
+    check("eleven models open a labelled combobox on the current option", await search.isVisible() && (await active()) === "opus"
+      && await search.evaluate((node) => node === document.activeElement && node.getAttribute("aria-expanded") === "true"
+        && document.getElementById(node.getAttribute("aria-controls"))?.getAttribute("role") === "listbox"));
+    claudeModels.items.push(later[1]);
+    await refresh();
+    check("the full catalog is back", await until(async () => (await options("#launch-model").count()) === 12));
     await press("ArrowDown");
     check("arrows move", (await active()) === "plain");
-    await press("End");
-    check("End goes last", (await active()) === "extra-9");
-    claudeModels.items.push({ value: "late", displayName: "Late" });
-    const before = await menu.evaluate((node) => node.scrollTop);
-    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-    check("a background repaint adds an option", await until(async () => (await options("#launch-model").count()) === 13));
-    check("and keeps the menu, highlight, scroll and focus", await menu.isVisible() && (await active()) === "extra-9"
-      && await focused("#launch-model-menu") && (await menu.evaluate((node) => node.scrollTop)) === before);
+    await search.fill("Claude");
+    check("a new query highlights the selected option when it matches", (await active()) === "opus");
+    await search.fill("tra");
+    check("search starts at the first match when the selection is hidden", (await active()) === "extra-0");
+    await press("Home", "ArrowRight", "Space", "ArrowLeft", "Backspace", "End", "Space");
+    check("caret keys and Space edit the query", (await search.inputValue()) === " ra " && (await active()) === "extra-0");
+    await search.fill("tra");
+    await press("ArrowDown", "ArrowDown", "ArrowUp");
+    check("arrows move among matches while the box retains focus", (await active()) === "extra-1"
+      && await search.evaluate((node) => node === document.activeElement));
+    claudeModels.items.push({ value: "late", displayName: "Extra Late" });
+    await refresh();
+    check("a background repaint adds a matching option", await until(async () => (await options("#launch-model").count()) === 11));
+    check("repaint keeps search text, focus, filter and highlight", (await search.inputValue()) === "tra"
+      && (await active()) === "extra-1" && await search.evaluate((node) => node === document.activeElement));
     claudeModels.items.pop();
-    await press("Home");
-    check("Home goes first", (await active()) === "opus");
-    await press("e", "x", "t", "r", "a", "Space", "3");
-    check("typing finds an option", (await active()) === "extra-3");
+    await search.fill("no such model");
+    await press("Enter");
+    check("no matches gives a message and Enter chooses nothing", await search.isVisible()
+      && await launcher.getByText("No models match", { exact: true }).isVisible()
+      && (await options("#launch-model").count()) === 0 && (await active()) === undefined && (await value("#launch-model")) === "opus");
     await press("Escape");
-    check("Escape closes only the menu", await menu.isHidden() && await launcher.isVisible() && await focused("#launch-model") && (await value("#launch-model")) === "opus");
+    check("the first Escape clears search and keeps the menu open", await search.isVisible() && (await search.inputValue()) === "" && (await active()) === "opus");
+    await press("Escape");
+    check("the second Escape closes only the menu", await menu.isHidden() && await launcher.isVisible() && await focused("#launch-model") && (await value("#launch-model")) === "opus");
     await press("Enter");
     const reopened = await menu.isVisible();
     for (let i = 0; i < 3; i++) await page.keyboard.down("Escape"); // all but the first are repeats
@@ -201,9 +273,20 @@ journey: try {
     check("a second press closes the launcher", await until(async () => (await launcher.count()) === 0));
     await launcherFor(draftCard, "Refine");
     await trigger.focus();
-    await press("ArrowDown", "ArrowDown", "Enter");
+    await press("ArrowDown");
+    await search.fill("plain");
+    const composing = (init) => search.evaluate((node, init) => node.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", bubbles: true, cancelable: true, ...init,
+    })), init);
+    check("Enter confirming IME composition leaves the choice alone", await composing({ isComposing: true })
+      && await composing({ keyCode: 229 }) && await search.isVisible() && (await value("#launch-model")) === "opus");
+    await press("Enter");
     check("Enter chooses and returns focus", (await value("#launch-model")) === "plain" && await menu.isHidden() && await focused("#launch-model"));
-    await press("Enter", "Home", "Enter");
+    await press("Enter");
+    check("reopening starts empty on the new selection", (await search.inputValue()) === "" && (await active()) === "plain");
+    await press("Tab");
+    check("Tab closes the model menu", await menu.isHidden() && await launcher.isVisible());
+    await chooseOption(launcher, "#launch-model", "opus");
     await launcher.locator("#launch-runtime").click();
     await press("End");
     check("a disabled option is passed over", (await launcher.locator("#launch-runtime-menu .active").getAttribute("data-value")) === "codex");
@@ -244,6 +327,14 @@ journey: try {
       await launcher.locator(id).click();
       fit.push(await fits());
       await shot(`narrow${id.slice("#launch".length)}`);
+      if (id === "#launch-model") {
+        const gap = () => trigger.evaluate((node) => node.getBoundingClientRect().top
+          - document.getElementById("launch-model-popup").getBoundingClientRect().bottom);
+        const before = await gap();
+        await search.fill("plain");
+        check("filtering keeps the narrow menu anchored above its button", before > 0 && Math.abs((await gap()) - before) < 1 && await fits());
+        await press("Escape");
+      }
       await press("Escape");
     }
     check("all of it fits a 400px window", fit.every(Boolean), fit.join());

@@ -1133,7 +1133,12 @@ dialog.launcher[open], .launcher form { display: flex; flex-direction: column; m
 /* Menus of the launcher, in the top layer so that the dialog does not clip them. */
 .menu { position: fixed; inset: auto; width: max-content; min-width: 160px; max-width: min(380px, calc(100vw - 16px)); max-height: 320px; margin: 0; overflow: hidden auto; padding: 4px; background: var(--card); border: 1px solid #CBC6B8; border-radius: 8px; box-shadow: 0 8px 24px rgb(48 57 49 / 0.16); color: var(--text); outline: none; }
 #launch-folder-menu { width: 380px; }
-#launch-model-menu { min-width: 220px; }
+#launch-model-popup { min-width: min(220px, calc(100vw - 16px)); }
+.menu-with-search:popover-open { display: flex; flex-direction: column; overflow: hidden; }
+.menu-options { overflow: hidden auto; outline: none; }
+.menu-search { flex: none; width: 100%; margin: 0 0 4px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--card); color: var(--text); font: inherit; font-size: 12.5px; }
+.menu-search:focus { outline: 1px solid var(--work); outline-offset: -1px; }
+.menu-status:not(:empty) { padding: 6px 8px; color: var(--muted); font-size: 12.5px; }
 .menu-item { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px 0 8px; border-radius: 5px; font-size: 12.5px; white-space: nowrap; cursor: pointer; scroll-margin-top: 24px; }
 .menu-remote { flex: none; color: var(--work-text); font: 600 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .menu-item-wrap { height: auto; min-height: 30px; padding-block: 5px; }

@@ -58,7 +58,7 @@ export function openBugReport({ runtimes, settings, openDialog, onStarted, onClo
   let report = null; // { card, prompt } once the card exists
   let attempt = null; // the last launch of it: { key, runtime, model, effort, mode }
 
-  const pill = (id, label, onChoose) => createMenu({ id, label, above: true, onChoose }, { class: "launch-pill" });
+  const pill = (id, label, onChoose, search) => createMenu({ id, label, above: true, onChoose, search }, { class: "launch-pill" });
   // Only for this report: the launcher keeps its own selection.
   const choose = (change) => {
     selectionEdited = true;
@@ -67,7 +67,7 @@ export function openBugReport({ runtimes, settings, openDialog, onStarted, onClo
   };
   const chooseModel = (change) => choose({ runtime: chosen.runtime, models: keepShown(wanted.models, chosen, change) });
   const runtime = pill("launch-runtime", "Runtime", (value) => choose({ runtime: value }));
-  const model = pill("launch-model", "Model", (value) => chooseModel({ model: value }));
+  const model = pill("launch-model", "Model", (value) => chooseModel({ model: value }), "models");
   const effort = pill("launch-effort", "Effort", (value) => chooseModel({ effort: value }));
   const mode = el("span", { class: "launch-mode", role: "img", hidden: "" });
   const hint = el("p", { class: "launch-hint", role: "status" });
