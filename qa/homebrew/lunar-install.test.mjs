@@ -350,6 +350,14 @@ for (const failure of ["replace", "changed keg", "receipt", "launch"]) {
     } finally {
       if (failure === "replace") command("/usr/bin/chflags", ["nouchg", f.target]);
     }
+    if (failure === "replace" || failure === "launch") {
+      const installed = lstatSync(f.target).ino;
+      f.succeeds(failure === "launch" ? "Lunar is already installed at " : "Installed Lunar at ");
+      assert.equal(lstatSync(f.target).ino === installed, failure === "launch");
+      assert.equal(readReceipt(f).build.version, "1.10.0");
+      assert.ok(!existsSync(f.base + ".error"));
+      assert.deepEqual(f.opened(), [f.target], "manual recovery must not relaunch");
+    }
   });
 }
 

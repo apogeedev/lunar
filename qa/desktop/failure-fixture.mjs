@@ -18,7 +18,7 @@ export function seedFolder(seed, data, folder) {
   return id;
 }
 
-export async function startFixtureAgent(desktop, app, root, folderId, prompt) {
+export async function startFixtureAgent(desktop, app, root, folderId, prompt, executable = desktop.binary) {
   if (app.hidden) {
     if (!(await until(async () => {
       try { return (await app.probe("overview")).bound; } catch { return false; }
@@ -55,7 +55,7 @@ export async function startFixtureAgent(desktop, app, root, folderId, prompt) {
     original = pane();
     const agentPid = Number(original.split(" ")[2]);
     return /^\d+ %\d+ \d+ 0$/.test(original) && alive(agentPid)
-      && commandOf(agentPid) === desktop.binary && inAgent(agentPid);
+      && commandOf(agentPid) === executable && inAgent(agentPid);
   }, 10000))) throw new Error("the packaged fixture agent did not start in its board's tmux pane");
 
   const interaction = async () => {

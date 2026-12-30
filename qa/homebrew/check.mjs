@@ -14,14 +14,18 @@ const formula = "apogeedev/tap/lunar";
 const tap = "apogeedev/tap";
 const tapURL = "https://github.com/apogeedev/homebrew-tap";
 const sourceURL = "https://github.com/apogeedev/lunar.git";
-const publicRevision = "1903da18db41d03d61bf682fd7784115c67b2c35";
-const publicVersion = "2.2.1";
-const upgradeVersion = "2.2.2";
+const publicPin = process.argv[2] === "--public-pin";
+const ruby = readFileSync(join(exportDir, files[0]), "utf8");
+const publicRevision = ruby.match(/^      revision: "([a-f0-9]{40})"$/m)[1];
+const publicVersion = ruby.match(/^  version "(\d+\.\d+\.\d+)"$/m)[1];
+const revision = publicPin ? publicRevision : "aa14ad7c8c60d200dbc77c9b843f83c31bae11eb";
+const version = publicPin ? publicVersion : "2.2.2";
+const upgradeVersion = version.replace(/\d+$/, patch => String(Number(patch) + 1));
 const brewTag = "7.0.23";
 const bundleID = "io.github.apogeedev.lunar";
 const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
 
-assert.equal(process.argv.length, 2, "Usage: node qa/homebrew/check.mjs");
+assert.equal(process.argv.length, publicPin ? 3 : 2, "Usage: node qa/homebrew/check.mjs [--public-pin]");
 assert.equal(process.platform, "darwin", "Apple silicon macOS is required");
 assert.equal(process.arch, "arm64", "Run native arm64 Node");
 assert.notEqual(process.getuid(), 0, "Run as a regular user");
@@ -91,10 +95,10 @@ const plistValue = (app, key) => output("/usr/bin/plutil", "-extract", key, "raw
 const inode = path => lstatSync(path).ino;
 const helper = join(prefix, "bin", "lunar-install");
 
-function verifyExport(repo) {
+function verifyExport(repo, expected = exportDir) {
   assert.deepEqual(gitOutput("-C", repo, "ls-files").split("\n"), files);
   for (const file of files) {
-    assert.equal(hash(join(repo, file)), hash(join(exportDir, file)), file);
+    assert.equal(hash(join(repo, file)), hash(join(expected, file)), file);
     const mode = file === "lunar-install" ? "100755" : "100644";
     assert.ok(gitOutput("-C", repo, "ls-files", "--stage", "--", file).startsWith(mode + " "), file);
   }
@@ -229,12 +233,26 @@ function check() {
   verifyExport(stagedTap);
 
   git("-C", source, "init", "-b", "main");
-  git("-C", source, "fetch", "--depth=1", sourceURL, publicRevision);
+  const checkout = fileURLToPath(new URL("../../", import.meta.url));
+  git("-C", source, "fetch", "--depth=1", publicPin ? sourceURL : checkout, revision);
   git("-C", source, "checkout", "-B", "main", "FETCH_HEAD");
-  assert.equal(gitOutput("-C", source, "rev-parse", "HEAD"), publicRevision);
+  assert.equal(gitOutput("-C", source, "rev-parse", "HEAD"), revision);
   const versionFile = join("cmd", "lunar", "version.go");
-  const originalVersion = `var Version = "${publicVersion}"`;
+  const originalVersion = `var Version = "${version}"`;
   assert.ok(readFileSync(join(source, versionFile), "utf8").split("\n").includes(originalVersion));
+
+  const stagedFormula = join(stagedTap, files[0]);
+  const initialURL = publicPin ? sourceURL : pathToFileURL(source).href;
+  function stage(url, sha, release) {
+    console.log("Staging", release, sha);
+    writeFileSync(stagedFormula, ruby
+      .replace(`url "${sourceURL}",`, `url "${url}",\n      using: :git,`)
+      .replace(publicRevision, sha)
+      .replace(`version "${publicVersion}"`, `version "${release}"`));
+    git("-C", stagedTap, "add", files[0]);
+    git("-C", stagedTap, "commit", "-m", "Stage disposable Lunar " + release);
+  }
+  if (!publicPin) stage(initialURL, revision, version);
 
   git("clone", "--depth=1", "--branch", brewTag, "https://github.com/Homebrew/brew.git", prefix);
   console.log("Homebrew revision:", gitOutput("-C", prefix, "rev-parse", "HEAD"));
@@ -243,15 +261,15 @@ function check() {
   assert.equal(brewOutput("tap"), "");
   brew("trust", "--formula", formula);
 
-  console.log("=== Public pin install ===");
+  console.log(publicPin ? "=== Public pin install ===" : "=== Local candidate install ===", version, revision);
   brew("install", formula);
   installInto(destination);
   const installedTap = brewOutput("--repository", tap);
   assert.equal(installedTap, join(prefix, "Library", "Taps", "apogeedev", "homebrew-tap"));
-  verifyExport(installedTap);
-  const initial = verifyKeg(publicVersion, publicRevision, sourceURL);
+  verifyExport(installedTap, stagedTap);
+  const initial = verifyKeg(version, revision, initialURL);
   command("go", ["version"]);
-  verifyCopy(target, initial, publicVersion);
+  verifyCopy(target, initial, version);
   verifyRelays(target, source);
   quarantine(initial);
   quarantine(target);
@@ -284,14 +302,8 @@ function check() {
   git("-C", fixtureSource, "commit", "-m", "Advance Lunar version for disposable QA upgrade");
   const upgradeRevision = gitOutput("-C", fixtureSource, "rev-parse", "HEAD");
 
-  const stagedFormula = join(stagedTap, files[0]);
   const fixtureURL = pathToFileURL(fixtureSource).href;
-  writeFileSync(stagedFormula, readFileSync(stagedFormula, "utf8")
-    .replace(`url "${sourceURL}",`, `url "${fixtureURL}",\n      using: :git,`)
-    .replace(publicRevision, upgradeRevision)
-    .replace(`version "${publicVersion}"`, `version "${upgradeVersion}"`));
-  git("-C", stagedTap, "add", files[0]);
-  git("-C", stagedTap, "commit", "-m", "Stage disposable Lunar upgrade");
+  stage(fixtureURL, upgradeRevision, upgradeVersion);
   updateTap(stagedTap, installedTap);
   brew("upgrade", formula);
   const upgraded = verifyKeg(upgradeVersion, upgradeRevision, fixtureURL);
@@ -334,11 +346,11 @@ function check() {
   assert.deepEqual(readdirSync(destination), []);
   git("-C", stagedTap, "revert", "--no-edit", "HEAD");
   updateTap(stagedTap, installedTap);
-  verifyExport(installedTap);
+  verifyExport(installedTap, stagedTap);
   brew("install", formula);
   installInto(destination);
-  const reinstalled = verifyKeg(publicVersion, publicRevision, sourceURL);
-  verifyCopy(target, reinstalled, publicVersion);
+  const reinstalled = verifyKeg(version, revision, initialURL);
+  verifyCopy(target, reinstalled, version);
   verifyRelays(target, source);
   brew("uninstall", formula);
   brew("untap", tap);

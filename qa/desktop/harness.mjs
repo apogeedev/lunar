@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { processesNaming, settle, stopTmux, until } from "../smoke/harness.mjs";
 import { buildMonitor, gradeHiddenExit, HiddenMonitor, spawnHidden } from "./hidden-monitor.mjs";
+import { updaterOverlay } from "./updater-fixture.mjs";
 import { isHidden, requireInteractive } from "./mode.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -77,6 +78,23 @@ export class Desktop {
   #activities = [];
   #observedExits = 0;
   #monitor;
+  #updaterVersion;
+
+  async buildUpdater() {
+    if (this.#mode !== hidden || this.#hiddenBuild || this.#monitor) throw new Error("expected a fresh hidden fixture");
+    this.bundle = join(this.work, "Lunar.app");
+    this.binary = join(this.bundle, "Contents/MacOS/Lunar");
+    for (const version of ["2.2.2", "2.2.3"]) {
+      this.#updaterVersion = version;
+      await this.build();
+      for (const [key, value] of Object.entries({ CFBundleName: "Lunar", CFBundleVersion: version, CFBundleShortVersionString: version })) {
+        execFileSync("/usr/bin/plutil", ["-replace", key, "-string", value, join(this.bundle, "Contents/Info.plist")], { timeout: 5000 });
+      }
+      execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", this.bundle], { timeout: 30000 });
+      renameSync(this.bundle, join(this.work, "brew/Cellar/lunar", version, "libexec/Lunar.app"));
+    }
+  }
+
   #hiddenAttempt;
   #hiddenBuild = false;
   #launchCount = 0;
@@ -246,6 +264,7 @@ export class Desktop {
     const overlay = join(this.link, `overlay-${Date.now()}.json`);
     const replace = { [join(checkout, "cmd/lunar/qa_driver.go")]: join(here, "testdata/driver.go") };
     if (isHidden || doubles) Object.assign(replace, this.#doubles({ hidden: isHidden }));
+    if (this.#updaterVersion) Object.assign(replace, updaterOverlay(this, checkout, this.#updaterVersion));
     if (version) {
       const file = join(checkout, "cmd/lunar/version.go");
       const copy = join(this.link, "version.go");
