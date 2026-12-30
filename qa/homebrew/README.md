@@ -29,8 +29,8 @@ use signed stand-ins for additional refusal cases. The unattended gate
 requires the complete `check.mjs` run with real source builds.
 
 1. The runner bootstraps Homebrew 7.0.23 into its scratch prefix and trusts
-   only `apogeedev/tap/lunar` in the disposable configuration. A Git URL
-   rewrite in that run's configuration maps the unpublished tap to a local
+   only `apogeedev/tap/lunar` in the disposable configuration. In the default
+   local run, a Git URL rewrite maps the tap to a scratch
    Git repository initialized with the four exact export files. Only the
    scratch formula changes to select the reviewed local 2.2.2 commit. The first
    `brew install apogeedev/tap/lunar` starts untapped and resolves the formula
@@ -38,23 +38,24 @@ requires the complete `check.mjs` run with real source builds.
 2. The linked `lunar-install` runs with `--destination-dir` pointing at a
    scratch directory named `Test Applications`. The runner checks
    `brew test`, provenance, installed helper link and bytes, app identity,
-   deployment target, signature, licenses, relay payloads and quarantine
-   attributes. It checks that rerunning the helper keeps the same bundle and
-   that a signed bundle with the display utility's identity is refused.
+   deployment target, signature, licenses, relay payloads, quarantine
+   attributes and the helper's install receipt. It checks that rerunning the
+   helper keeps the same bundle and that a signed bundle with the display
+   utility's identity is refused.
 3. For `brew upgrade apogeedev/tap/lunar`, the runner creates a disposable
-   Git commit from the initial source and increments its patch version. Only
-   the scratch tap points to this local Git source. Homebrew builds it using
-   the same formula install body. With the old copied bundle marked immutable,
-   the helper must report a failed swap and preserve the original. Clearing
-   the fixture flag and rerunning the helper must replace the copy with the
-   upgraded signed bundle. The fixture is solely for the upgrade check.
+   Git commit from the initial source and increments its patch version
+   from 2.2.2 to 2.2.3. Only the scratch tap points to this local Git source.
+   Homebrew builds it using the same formula install body. With the old copied
+   bundle marked immutable, the helper must report a failed swap and preserve
+   the original. Clear the fixture flag and rerun the helper to verify the
+   upgraded signed bundle replaces the copy.
 4. `brew uninstall apogeedev/tap/lunar` must remove the keg and helper link
    while the standalone copy remains valid and the synthetic profile file
    stays intact. The runner deletes that copy, restores the initial scratch
    formula, reinstalls from the same revision, verifies the fresh copy, then
    uninstalls and untaps before discarding the scratch directory.
 
-The public command uses the published tap on GitHub, the operator's existing
+The normal user install uses the published tap on GitHub, the user's existing
 Homebrew prefix, and the helper's default `/Applications` destination. The
 runner disables Homebrew auto-update and analytics, updates the scratch tap
 explicitly, and keeps Go installed after uninstall for the relay checks.
@@ -62,9 +63,12 @@ It records quarantine attributes as found on the keg and copied app.
 See [Evidence](EVIDENCE.md) for observed results.
 
 For a new reviewed export, regenerate the manifest from the four reviewed files.
-Run `node qa/homebrew/check.mjs --public-pin` to verify the exact exported
-formula against its public version and revision over anonymous HTTPS. The
-default local run cannot establish public availability.
+After publication, run `node qa/homebrew/check.mjs --public-pin`. It starts
+untapped and installs from public GitHub over anonymous HTTPS. It checks
+the cloned tap's paths, bytes and modes against the export and runs
+`brew style` and `brew audit --strict --online` on the published formula.
+The upgrade fetches a commit from the scratch tap directly. The reinstall
+fetches the original public tap commit again.
 
 ```sh
 (cd packaging/homebrew && shasum -a 256 Formula/lunar.rb LICENSE README.md lunar-install) > qa/homebrew/SHA256SUMS

@@ -46,6 +46,7 @@ const env = {
   XDG_CONFIG_HOME: join(root, "config"),
   XDG_CACHE_HOME: join(root, "xdg-cache"),
   XDG_DATA_HOME: join(root, "xdg-data"),
+  GIT_CEILING_DIRECTORIES: root,
   GIT_CONFIG_GLOBAL: join(home, ".gitconfig"),
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_TERMINAL_PROMPT: "0",
@@ -179,12 +180,30 @@ function verifyCopy(app, from, version) {
   assert.equal(plistValue(app, "CFBundleShortVersionString"), version);
   assert.equal(signature(app), signature(from), "copied code signature");
   assert.equal(hash(binary(app)), hash(binary(from)), "copied executable bytes");
+  verifyReceipt(app, version);
 }
 
-function updateTap(stagedTap, installedTap) {
-  git("-C", installedTap, "fetch", "origin", "main");
+function verifyReceipt(app, version) {
+  const directory = join(home, ".lunar-homebrew");
+  const key = createHash("sha256").update(app).digest("hex");
+  const path = join(directory, key + ".json");
+  assert.equal(lstatSync(directory).mode & 0o777, 0o700);
+  assert.ok(lstatSync(path).isFile(), "install receipt");
+  assert.equal(lstatSync(path).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), {
+    schema: 1,
+    formula,
+    prefix,
+    target: app,
+    build: { version, sha256: hash(binary(app)) },
+    inode: inode(app),
+  });
+  console.log("Verified install receipt for", version);
+}
+
+function updateTap(remote, installedTap) {
+  git("-C", installedTap, "fetch", remote, "main");
   git("-C", installedTap, "switch", "--detach", "FETCH_HEAD");
-  assert.equal(gitOutput("-C", installedTap, "rev-parse", "HEAD"), gitOutput("-C", stagedTap, "rev-parse", "HEAD"));
   assert.equal(gitOutput("-C", installedTap, "status", "--porcelain"), "");
 }
 
@@ -212,8 +231,9 @@ function check() {
   command("/usr/sbin/spctl", ["--status"]);
   for (const [key, value] of [
     ["credential.helper", ""], ["user.name", "Lunar QA"], ["user.email", "qa@example.invalid"],
-    [`url.${pathToFileURL(stagedTap).href}.insteadOf`, tapURL],
   ]) git("config", "--global", key, value);
+  const stagedURL = pathToFileURL(stagedTap).href;
+  if (!publicPin) git("config", "--global", `url.${stagedURL}.insteadOf`, tapURL);
 
   mkdirSync(join(stagedTap, "Formula"));
   git("-C", stagedTap, "init", "-b", "main");
@@ -263,12 +283,20 @@ function check() {
 
   console.log(publicPin ? "=== Public pin install ===" : "=== Local candidate install ===", version, revision);
   brew("install", formula);
-  installInto(destination);
   const installedTap = brewOutput("--repository", tap);
   assert.equal(installedTap, join(prefix, "Library", "Taps", "apogeedev", "homebrew-tap"));
   verifyExport(installedTap, stagedTap);
+  const initialTapRevision = gitOutput("-C", installedTap, "rev-parse", "HEAD");
+  if (publicPin) {
+    assert.equal(gitOutput("-C", installedTap, "branch", "--show-current"), "main");
+    assert.equal(gitOutput("-C", installedTap, "remote", "get-url", "origin").replace(/\.git$/, ""), tapURL);
+    console.log("Verified anonymous public tap main:", initialTapRevision);
+    brew("style", formula);
+    brew("audit", "--strict", "--online", formula);
+  }
   const initial = verifyKeg(version, revision, initialURL);
   command("go", ["version"]);
+  installInto(destination);
   verifyCopy(target, initial, version);
   verifyRelays(target, source);
   quarantine(initial);
@@ -280,6 +308,7 @@ function check() {
   assert.equal(inode(target), oldInode);
   assert.equal(signature(target), oldSignature);
   assert.equal(hash(binary(target)), oldBinary);
+  verifyReceipt(target, version);
 
   command("/usr/bin/ditto", [initial, foreign]);
   const foreignID = "fyi.lunar.Lunar";
@@ -304,7 +333,8 @@ function check() {
 
   const fixtureURL = pathToFileURL(fixtureSource).href;
   stage(fixtureURL, upgradeRevision, upgradeVersion);
-  updateTap(stagedTap, installedTap);
+  updateTap(stagedURL, installedTap);
+  verifyExport(installedTap, stagedTap);
   brew("upgrade", formula);
   const upgraded = verifyKeg(upgradeVersion, upgradeRevision, fixtureURL);
   verifyRelays(upgraded, fixtureSource);
@@ -317,6 +347,7 @@ function check() {
     assert.equal(inode(target), oldInode);
     assert.equal(signature(target), oldSignature);
     assert.equal(hash(binary(target)), oldBinary);
+    verifyReceipt(target, version);
   } finally {
     command("/usr/bin/chflags", ["nouchg", target]);
   }
@@ -344,9 +375,14 @@ function check() {
 
   rmSync(target, { recursive: true });
   assert.deepEqual(readdirSync(destination), []);
-  git("-C", stagedTap, "revert", "--no-edit", "HEAD");
-  updateTap(stagedTap, installedTap);
-  verifyExport(installedTap, stagedTap);
+  if (publicPin) {
+    updateTap("origin", installedTap);
+    assert.equal(gitOutput("-C", installedTap, "rev-parse", "HEAD"), initialTapRevision);
+  } else {
+    git("-C", stagedTap, "revert", "--no-edit", "HEAD");
+    updateTap(stagedURL, installedTap);
+  }
+  verifyExport(installedTap, publicPin ? exportDir : stagedTap);
   brew("install", formula);
   installInto(destination);
   const reinstalled = verifyKeg(version, revision, initialURL);

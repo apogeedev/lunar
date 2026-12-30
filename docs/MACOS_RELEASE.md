@@ -324,9 +324,9 @@ version so each published checksum continues to identify the same DMG.
 ## Homebrew source tap
 
 The tap targets `apogeedev/homebrew-tap`. The formula
-`apogeedev/tap/lunar` is version **2.2.1** and builds from public
+`apogeedev/tap/lunar` is version **2.2.2** and builds from public
 `apogeedev/lunar` Git commit
-`1903da18db41d03d61bf682fd7784115c67b2c35`. The product is Lunar, with bundle
+`ad9b942ecd8cd6fe547d536e40165a903bad7099`. The product is Lunar, with bundle
 identifier `io.github.apogeedev.lunar`.
 
 On Apple silicon, with Homebrew and Apple Command Line Tools, the formula uses
@@ -394,7 +394,7 @@ keg=$(brew --prefix apogeedev/tap/lunar)
 "$(brew --prefix)/bin/lunar-install" --destination-dir "$scratch/Lunar Apps"
 "$(brew --prefix)/bin/lunar-install" --destination-dir "$scratch/Lunar Apps"
 git clone --no-checkout https://github.com/apogeedev/lunar.git "$scratch/lunar-source"
-git -C "$scratch/lunar-source" checkout --detach 1903da18db41d03d61bf682fd7784115c67b2c35
+git -C "$scratch/lunar-source" checkout --detach ad9b942ecd8cd6fe547d536e40165a903bad7099
 PATH="$(brew --prefix go)/bin:$PATH" "$scratch/lunar-source/tools/relay.sh" --verify \
   "$scratch/Lunar Apps/Lunar.app/Contents/Resources/relay"
 brew uninstall apogeedev/tap/lunar
@@ -402,7 +402,7 @@ codesign --verify --strict --deep "$scratch/Lunar Apps/Lunar.app"
 brew untap apogeedev/tap
 ```
 
-Expect `vcs.revision=1903da18db41d03d61bf682fd7784115c67b2c35` and
+Expect `vcs.revision=ad9b942ecd8cd6fe547d536e40165a903bad7099` and
 `vcs.modified=false`. The relay verification uses the pinned checkout so it
 expects the matching relay version. Also run
 `node --test qa/homebrew/lunar-install.test.mjs` from the Lunar checkout for

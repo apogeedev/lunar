@@ -1,5 +1,66 @@
 # Homebrew verification evidence
 
+## Lunar 2.2.2 public tap
+
+On 2026-12-30 an anonymous HTTPS fetch resolved the
+[public v2.2.2 release](https://github.com/apogeedev/lunar/releases/tag/v2.2.2)
+to `ad9b942ecd8cd6fe547d536e40165a903bad7099`, the approved QA revision.
+GitHub lists it as a final release. The source reports version 2.2.2,
+and only QA files differ from the reviewed source candidate
+`aa14ad7c8c60d200dbc77c9b843f83c31bae11eb`.
+
+The [public tap](https://github.com/apogeedev/homebrew-tap) already had
+`e3028b2a6c5b84635f93ce11b6ac2cd34a441c23` on its default branch, `main`.
+Its parent is the prior tap commit
+`7da52965bd261e80e6684a07e0e20c2be9c84cf8`. The four files match
+[SHA256SUMS](SHA256SUMS). The installer retains mode `100755` and matches
+the digest expected by the released updater. The formula, license and
+README each have mode `100644`. Verification used read-only remote access.
+
+The checksum check and all 12 tests in
+`node --test qa/homebrew/lunar-install.test.mjs` passed.
+`node qa/homebrew/check.mjs --public-pin` used arm64 macOS 27.3.1,
+SDK 27.3, Node 26.15.1, Homebrew 7.0.23 and Go 1.27.5. It started with
+an untapped prefix and cloned public `main` directly. `brew style`
+reported zero offenses, and `brew audit --strict --online` and
+`brew test` passed on the public formula.
+
+The public install stamped the release SHA and `vcs.modified=false`
+in the arm64 production executable (minimum macOS 13). The keg and
+scratch copy had matching executable bytes and strict ad hoc signatures
+with CDHash `edb8296ee1704b09f21d052ac3ef36925674f5b3`. The linked
+helper matched the reviewed export. Its private receipt identified
+version 2.2.2 and matched the copied app's destination, inode and
+executable digest. Both relay payloads verified, and the keg and copy
+had zero quarantine attributes. A repeat copy preserved the app and its
+receipt. The helper refused to replace the display utility fixture.
+
+The scratch-only upgrade built 2.2.3 from
+`e43a5e386365e7abd508450863890bbea25f1c54` and passed `brew test`.
+The old copy and its receipt survived a refused swap against an immutable
+destination. Clearing the flag allowed the helper to replace the app and
+write the 2.2.3 receipt. The replacement matched the upgraded keg and its
+ad hoc CDHash `af1ef96279fc0dd3756488d975655805d07fe8f0`.
+
+The runner uninstalled 2.2.3, fetched the same public tap commit again,
+and reinstalled 2.2.2 with the same source stamp, signature and valid
+receipt. Final uninstall and untap preserved the synthetic profile
+sentinel. The runner removed the scratch prefix, caches, copies and
+synthetic home. A second anonymous check confirmed the tap still pointed
+to the same `main` commit.
+
+The default `node qa/homebrew/check.mjs` run also passed install,
+upgrade, reinstall and cleanup with local candidate
+`aa14ad7c8c60d200dbc77c9b843f83c31bae11eb` and scratch 2.2.3 commit
+`5e2d5894121e32ff8de259bbe094d51e33b86ea1`.
+
+The Homebrew run used static checks of the production bundles. The approved
+hidden updater QA exercised the in-app restart with signed fixtures.
+Finder and Spotlight discovery, LaunchServices, first-open Gatekeeper
+behavior and permission prompts remain outside this run.
+
+## Historical Lunar 2.2.1 run
+
 Run on 2026-12-30 for `lunar-aohwmg`. The reviewed tap export comes from
 `50de3120f36f024cbbd874123e0faa7fc29bd2d4` (`lunar-6fyogu`). The public
 Lunar source pin recorded on `lunar-azcrh2` is
@@ -7,7 +68,7 @@ Lunar source pin recorded on `lunar-azcrh2` is
 
 ## Export and environment
 
-[SHA256SUMS](SHA256SUMS) covers the four files at the tap root. The Git
+The 2.2.1 manifest covered the four files at the tap root. The Git
 mode is `100755` for `lunar-install` and `100644` for each other file.
 The initial tap and the restored tap are checked against the source export
 by file list, bytes and Git mode.
