@@ -206,7 +206,9 @@ func trustRows(block []string, dir string) (screen, bool) {
 	return s, true
 }
 
-// parseComposer finds the input box: a rule, the prompt, and a closing rule.
+var labelledComposerRule = regexp.MustCompile(`^─{20,} (.+) ─+$`)
+
+// parseComposer finds the input box: an opening rule, the prompt, and a plain closing rule.
 func parseComposer(all []string) (screen, bool) {
 	end := -1
 	for i := len(all) - 1; i >= 0; i-- {
@@ -223,6 +225,13 @@ func parseComposer(all []string) (screen, bool) {
 		if isRule(all[i], '─') {
 			start = i
 			break
+		}
+		// A labelled line can also occur in the draft. Require the prompt below it.
+		if i+1 < end && strings.HasPrefix(all[i+1], cursorMark) {
+			if match := labelledComposerRule.FindStringSubmatch(strings.TrimSpace(all[i])); match != nil && strings.TrimSpace(match[1]) != "" {
+				start = i
+				break
+			}
 		}
 	}
 	if start < 0 || start+1 >= end {

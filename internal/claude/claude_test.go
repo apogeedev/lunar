@@ -116,6 +116,37 @@ func TestScreens(t *testing.T) {
 	}
 }
 
+func TestLabelledComposer(t *testing.T) {
+	ultracode := strings.Repeat("─", 76) + " ultracode ─"
+	session := strings.Repeat("─", 20) + " my ─ session ──"
+	for name, tc := range map[string]struct {
+		frame   string
+		kind    screenKind
+		text    string
+		working bool
+	}{
+		"ultracode":         {ultracode + "\n❯ \n" + rule, composerScreen, "", false},
+		"session draft":     {session + "\n❯ draft é漢\n" + rule, composerScreen, "draft é漢", false},
+		"multiline working": {ultracode + "\n❯ first line\n  second line\n\n  fourth line\n" + rule + "\n  esc to interrupt", composerScreen, "first line\n  second line\n\n  fourth line", true},
+		"pending":           {"  Waiting for permission…\n" + session + "\n❯ \n" + rule, pendingScreen, "", false},
+		"selectable footer": {session + "\n❯ \n" + rule + "\n  Enter to select", otherScreen, "", false},
+		"no prompt":         {ultracode + "\nSome text\n❯ draft\n" + rule, otherScreen, "", false},
+		"no closing rule":   {session + "\n❯ draft", otherScreen, "", false},
+		"labelled closing":  {rule + "\n❯ draft\n" + session, otherScreen, "", false},
+		"short opening":     {strings.TrimPrefix(session, "─") + "\n❯ \n" + rule, otherScreen, "", false},
+		"blank label":       {rule + "   ─\n❯ \n" + rule, otherScreen, "", false},
+		"no trailing rule":  {rule + " ultracode\n❯ \n" + rule, otherScreen, "", false},
+		"rule in draft":     {composer("first\n"+session+"\nlast", ""), composerScreen, "first\n" + session + "\nlast", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if s := parseScreen(tc.frame); s.kind != tc.kind || s.text != tc.text || s.working != tc.working {
+				t.Errorf("got kind %d, text %q, working %t; want kind %d, text %q, working %t",
+					s.kind, s.text, s.working, tc.kind, tc.text, tc.working)
+			}
+		})
+	}
+}
+
 // lowerKeys is a frame as Claude Code 2.1.346 draws it.
 var lowerKeys = strings.NewReplacer("Enter to", "enter to", "Esc to", "esc to", "Tab to", "tab to", "Space to", "space to").Replace
 
