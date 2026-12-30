@@ -24,6 +24,9 @@ export const beginSwitch = () => ({ commit() {}, end() {} });
 // Runs the saves registered with beforeQuit, which a browser has none of.
 export const saveAll = async () => {};
 
+// Only the Mac host can authorize a local update.
+export async function installUpdate() { throw new Error("unavailable"); }
+
 // The Mac app's switch of board, which a browser has none of.
 export const registerSwitch = () => {};
 

@@ -7,6 +7,11 @@ globalThis.window = { webkit: { messageHandlers: { external: { postMessage: (m) 
 const platform = await import("../../cmd/lunar/desktop/platform.js");
 const { lunarHost } = globalThis;
 
+test("the browser rejects installation without posting", async () => {
+  const browser = await import("../../cmd/lunar/web/platform.js");
+  await assert.rejects(browser.installUpdate(null, "token", assert.fail), /^Error: unavailable$/);
+});
+
 test("the page reports that it takes scripts", () => {
   assert.deepEqual(posted, ["wails:runtime:ready"]);
 });
