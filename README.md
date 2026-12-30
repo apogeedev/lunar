@@ -32,6 +32,28 @@ and has no Apple notarization.
 
 Updates may need approval again. See [Apple's guide to opening apps safely](https://support.apple.com/en-us/102445).
 
+### Install with Homebrew
+
+On Apple silicon, you can also build Lunar locally with Homebrew and Apple
+Command Line Tools (`xcode-select --install`). The app requires macOS 13 or
+later. If Homebrew requires explicit trust, review the tap and run
+`brew trust --formula apogeedev/tap/lunar`.
+
+```sh
+brew install apogeedev/tap/lunar && lunar-install
+```
+
+Open Lunar from Applications in Finder or search for it in Spotlight. This
+build is signed ad hoc. macOS may ask again for permissions after an update,
+and managed Macs may block the app. Quit Lunar before upgrading, then run
+`brew upgrade apogeedev/tap/lunar && lunar-install`.
+
+The unrelated Lunar display utility also uses `Lunar.app`. Avoid its optional
+Homebrew zap, which deletes `~/Library/Application Support/Lunar` and your
+Lunar profiles. To uninstall, move the copied **Lunar.app** to the Trash and run
+`brew uninstall apogeedev/tap/lunar` to remove the Homebrew installation. Keep
+the Application Support directory to preserve your data.
+
 ![Lunar board](docs/images/board.png)
 
 ## Start your first conversation

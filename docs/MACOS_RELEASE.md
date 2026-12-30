@@ -321,6 +321,115 @@ and data together.
 To withdraw a release, remove both public assets. Publish fixes under a new
 version so each published checksum continues to identify the same DMG.
 
+## Homebrew source tap
+
+The tap targets `apogeedev/homebrew-tap`. The formula
+`apogeedev/tap/lunar` is version **2.2.1** and builds from public
+`apogeedev/lunar` Git commit
+`1903da18db41d03d61bf682fd7784115c67b2c35`. The product is Lunar, with bundle
+identifier `io.github.apogeedev.lunar`.
+
+On Apple silicon, with Homebrew and Apple Command Line Tools, the formula uses
+Homebrew's Go to run `make app`. The Make target invokes `tools/app.sh`, which
+builds the macOS 13+ app, bundles the amd64 and arm64 Linux relays with
+`tools/relay.sh`, collects notices, and signs the bundle ad hoc. Homebrew stages
+the Git checkout with its metadata so Go records the source commit. Go uses an
+isolated module and build cache under the ignored build output directory, with
+network access to fetch modules. Both caches stay available through notice
+collection. The cleaner skips the signed bundle. Verify the signature again
+after the keg is installed.
+
+### Prepare the tap export
+
+Export exactly these files from `packaging/homebrew/` to the tap root:
+
+- `Formula/lunar.rb`
+- `lunar-install` (keep its executable bit)
+- `README.md`
+- `LICENSE`
+
+The executable helper comes from the reviewed tap and goes into the keg's
+`bin/lunar-install`, which Homebrew links on PATH. The pinned source supplies
+the app at `libexec/Lunar.app`. `lunar-install` defaults to `/Applications`
+and accepts `--destination-dir DIR` for an existing writable directory. Quit
+the existing app before replacing it. Tests, including
+`qa/homebrew/lunar-install.test.mjs`, stay in the Lunar repository.
+
+### Verify the export locally
+
+Use a disposable Apple silicon macOS VM or a separate disposable Homebrew prefix
+with current Homebrew. Run the following from the Lunar repository with that
+prefix's `brew` first on PATH. The prefix must start without a Lunar tap or keg.
+Keep the app copy in the temporary destination and leave it unopened.
+
+```sh
+scratch=$(mktemp -d)
+mkdir -p "$scratch/tap/Formula" "$scratch/Lunar Apps"
+cp packaging/homebrew/Formula/lunar.rb "$scratch/tap/Formula/"
+cp -p packaging/homebrew/LICENSE packaging/homebrew/README.md \
+  packaging/homebrew/lunar-install "$scratch/tap/"
+git -C "$scratch/tap" init
+git -C "$scratch/tap" add Formula/lunar.rb LICENSE README.md lunar-install
+git -C "$scratch/tap" -c user.name='Lunar QA' -c user.email=qa@example.invalid \
+  commit -m 'Stage tap export'
+
+export HOMEBREW_NO_AUTO_UPDATE=1
+export XDG_CONFIG_HOME="$scratch/config"
+brew tap apogeedev/tap "$scratch/tap"
+brew trust --formula apogeedev/tap/lunar
+brew info apogeedev/tap/lunar
+brew style apogeedev/tap/lunar
+brew install apogeedev/tap/lunar
+brew audit --strict --online apogeedev/tap/lunar
+brew test apogeedev/tap/lunar
+```
+
+Check the installed executable's source revision and clean state, then exercise
+the linked helper. The strict signature check on the copy after uninstall checks
+that the app is independent of its keg.
+
+```sh
+keg=$(brew --prefix apogeedev/tap/lunar)
+"$(brew --prefix go)/bin/go" version -m "$keg/libexec/Lunar.app/Contents/MacOS/Lunar"
+"$(brew --prefix)/bin/lunar-install" --destination-dir "$scratch/Lunar Apps"
+"$(brew --prefix)/bin/lunar-install" --destination-dir "$scratch/Lunar Apps"
+git clone --no-checkout https://github.com/apogeedev/lunar.git "$scratch/lunar-source"
+git -C "$scratch/lunar-source" checkout --detach 1903da18db41d03d61bf682fd7784115c67b2c35
+PATH="$(brew --prefix go)/bin:$PATH" "$scratch/lunar-source/tools/relay.sh" --verify \
+  "$scratch/Lunar Apps/Lunar.app/Contents/Resources/relay"
+brew uninstall apogeedev/tap/lunar
+codesign --verify --strict --deep "$scratch/Lunar Apps/Lunar.app"
+brew untap apogeedev/tap
+```
+
+Expect `vcs.revision=1903da18db41d03d61bf682fd7784115c67b2c35` and
+`vcs.modified=false`. The relay verification uses the pinned checkout so it
+expects the matching relay version. Also run
+`node --test qa/homebrew/lunar-install.test.mjs` from the Lunar checkout for
+the installer's replacement and refusal cases. Discard the scratch directory
+and the disposable prefix after verification.
+
+### Advance or roll back the tap
+
+For each update, select a full commit reachable from the public Lunar repository.
+With no GitHub credentials, fetch the commit and read
+`cmd/lunar/version.go` at that commit. Update the formula's Git revision and
+version together. Use a Homebrew formula `revision` increment for tap packaging
+changes at the same app version and reset it when the app version advances.
+Keep the previous reviewed tap revision and its source pin available. Repeat the
+export verification and have the new export reviewed before publication.
+
+To restore an earlier tap build, recover its exact reviewed export into a local
+tap and verify the formula version and Git pin. In a prefix using that export,
+uninstall the current `apogeedev/tap/lunar` keg, install from the restored
+export, and run `lunar-install` after quitting Lunar. Restore the matching data
+backup before opening the older app. Follow
+[the app and data rollback procedure](#go-back-to-an-older-version) regardless
+of how the app was installed. The copy helper only replaces the bundle.
+
+See the [Homebrew Formula Cookbook](https://docs.brew.sh/Formula-Cookbook) and
+[tap guide](https://docs.brew.sh/How-to-Create-and-Maintain-a-Tap).
+
 ## Checking the hardened runtime
 
 After changes to native code or process launch, run both fixture checks in a
