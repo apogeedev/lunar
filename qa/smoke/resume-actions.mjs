@@ -64,6 +64,7 @@ try {
   const newContext = async (options = {}, native = false) => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ...options });
     await context.route("**/api/runtimes", (route) => route.fulfill({ json: runtimes }));
+    await context.route("**/api/runtimes/opencode/signin", (route) => route.fulfill({ json: { signedIn: false } }));
     await context.route("**/api/onboarding/runtimes/codex/models", (route) => route.fulfill({ json: { models: [{ id: "gpt", name: "GPT", efforts: ["low", "xhigh"], defaultEffort: "xhigh" }] } }));
     if (native) {
       await context.route(/\/api\/cards\/[^/]+\/runs\/[^/]+\/resume$/, async (route) => {

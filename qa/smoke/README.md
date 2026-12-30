@@ -17,7 +17,7 @@ first run only) and starts `run.mjs`, whose `registry` lists every script.
 | --- | --- | --- |
 | `smoke`, `overview`, `folders`, `notifications`, `live`, `teardown`, `resume` | full | full |
 | `launcher`, `composer`, `decisions` | opening journey (`--quick`, see [below](#quick-journeys)) | full |
-| `projects`, `refresh`, `collapse`, `settings`, `remote-add`, `ssh-journey`, `conversation`, `onboarding`, `history`, `resume-actions`, `bug-report`, `columns`, `profiles` | only if named in `SMOKE_EXTRA` | full |
+| `projects`, `refresh`, `collapse`, `settings`, `remote-add`, `ssh-journey`, `conversation`, `onboarding`, `history`, `resume-actions`, `recovery`, `bug-report`, `columns`, `profiles` | only if named in `SMOKE_EXTRA` | full |
 
 `SMOKE_EXTRA` takes names from this table, without `.mjs`, separated by commas
 only. A named script always runs in full, so `SMOKE_EXTRA=composer` replaces its
@@ -55,6 +55,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | Codex async question delivery, including over OpenSSH | `SMOKE_EXTRA=decisions,remote-add,ssh-journey` and `node qa/smoke/ssh-journey.mjs --real-ssh` |
 | A card's history, summaries, navigation | `SMOKE_EXTRA=history` |
 | Continuing a conversation, its picker | `SMOKE_EXTRA=resume-actions` (`resume` is full) |
+| Interrupted local sessions, both End controls, one-click Resume | `SMOKE_EXTRA=conversation,composer,history,resume-actions,recovery` |
 | Reporting a bug from the left bar | `SMOKE_EXTRA=bug-report` |
 | The Mac app's profile button, its menu, the creation form and Settings > Profiles | `SMOKE_EXTRA=profiles` |
 | A smoke script, changed or new | that script, in full |
@@ -348,6 +349,22 @@ touch, Resume pressed twice for a session that is gone, and two tabs playing
 continuations of different ancestors at once). They use `bin/lunar-fixture`
 and seeded runs; none can fork a provider session, so a Resume that succeeds is
 covered by the Go tests of `internal/launch` and the adapters.
+
+`recovery.mjs` uses a temporary data root and HOME under `/tmp`. It restarts
+`bin/lunar-fixture` with tmux alive, stops the fixture's private tmux server during
+downtime and again while a transcript is open, and checks that a failed browser
+poll leaves live rows alone. It exercises both End controls, preserved history,
+and recovery from the exact source after a failed replacement. Two tabs send
+real recovery requests, with one replacement using the source's saved settings.
+The script checks the fallback notice at the transcript boundary after reload
+and in history, then uses the fixture turn log to count delivered turns.
+After `make smoke-setup`, run it with `node qa/smoke/recovery.mjs`.
+
+The browser journey exercises automatic transcript fallback. In
+`internal/launch`, `TestRecoverInterrupted/native` and `TestNativeContinuation`
+exercise native success with a fake forking adapter. `TestRecoverInterrupted`
+and `TestHandoffKeepsContextUntilAcknowledged` check first-send context. The
+fixture turn log records the prompt only. These checks need no provider account.
 
 `bug-report.mjs` drives the Report bug dialog on
 `bin/lunar-fixture` with no folder registered: its keys and focus, the card and

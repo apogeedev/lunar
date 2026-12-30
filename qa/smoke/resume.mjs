@@ -183,6 +183,7 @@ try {
   await conversation.waitFor();
   check("the boundary names both agents", await until(async () => (await conversation.textContent()).includes("Continued with Codex · from Claude Code")));
   check("the earlier turns are shown", await inheritedShown());
+  check("manual Change agent has no recovery notice", (await conversation.locator(".recovery-notice:visible").count()) === 0);
   const input = conversation.locator("textarea");
   check("the composer asks what is next", await until(async () => (await input.getAttribute("placeholder")) === "What would you like to do next?"));
   check("and has the keyboard", await until(async () => input.evaluate((n) => n === document.activeElement)),
@@ -222,6 +223,7 @@ try {
   check("the exact continuation reopens", page.url().includes(`run=${newRun}`), page.url());
   check("with its inherited boundary", await until(async () => (await conversation.textContent()).includes("Continued with Codex · from Claude Code")));
   check("and the earlier turns", await inheritedShown());
+  check("manual lineage still has no recovery notice on reopening", (await conversation.locator(".recovery-notice:visible").count()) === 0);
   const input2 = conversation.locator("textarea");
   check("with a ready, empty composer", await until(async () => (await input2.count()) === 1 && (await input2.getAttribute("placeholder")) === "What would you like to do next?" && !(await input2.isDisabled())));
   check("still empty", (await input2.inputValue()) === "");

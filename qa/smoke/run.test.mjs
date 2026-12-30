@@ -13,16 +13,16 @@ import { dispatchOrder, fullOrder, parseExtra, plan, registry, runScripts, smoke
 const here = fileURLToPath(new URL(".", import.meta.url));
 const everything = [
   "smoke", "projects", "refresh", "collapse", "overview", "settings", "folders", "remote-add", "ssh-journey", "notifications", "live", "conversation", "composer",
-  "decisions", "onboarding", "launcher", "teardown", "history", "resume", "resume-actions", "bug-report", "columns", "profiles",
+  "decisions", "onboarding", "launcher", "teardown", "history", "resume", "resume-actions", "recovery", "bug-report", "columns", "profiles",
 ];
 const routine = [
   "smoke", "overview", "folders", "notifications", "live", "composer --quick", "decisions --quick", "launcher --quick", "teardown", "resume",
 ];
 
-// What a full run starts, first to last. columns, bug-report, notifications and
-// profiles are not in fullOrder: their durations place them.
+// What a full run starts, first to last. The remaining scripts are placed by
+// duration.
 const started = [
-  "launcher", "decisions", "composer", "refresh", "conversation", "onboarding", "history", "overview", "collapse",
+  "launcher", "decisions", "composer", "refresh", "conversation", "recovery", "onboarding", "history", "overview", "collapse",
   "settings", "projects", "resume", "columns", "live", "bug-report", "resume-actions", "notifications", "profiles", "ssh-journey", "smoke", "teardown", "remote-add", "folders",
 ];
 
@@ -142,7 +142,7 @@ test("dispatch order: the full run's own, longest first otherwise, and the plan 
 test("dispatch order places new entries by duration, and those without one last", () => {
   const entry = (name, seconds) => ({ script: `${name}.mjs`, args: [], variant: "full", seconds });
   const selected = [entry("unknown-b"), entry("longest", 900), entry("middling", 50), entry("unknown-a"), entry("same", 50), ...plan("full"), entry("brief", 1)];
-  const at = started.indexOf("onboarding");
+  const at = started.indexOf("recovery");
   assert.deepEqual(commands(dispatchOrder(selected, "full")), [
     "longest", ...started.slice(0, at), "middling", "same", ...started.slice(at), "brief", "unknown-b", "unknown-a",
   ]);
