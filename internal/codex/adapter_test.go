@@ -39,6 +39,11 @@ func composerFrame(input string) string {
 		"\n  GPT-6-Sol default · /work/repo\n  ← for agents · ? for shortcuts\n"
 }
 
+func ultraComposerFrame(input string) string {
+	return "› HELLO\n\n• Mock reply.\n\n" + rule + "\n» " + input + "\n" + rule +
+		"\n  GPT-6.2 Sol ultra · /work/repo · HELLO\n  ← for agents · ? for shortcuts\n"
+}
+
 func approvalFrame(cursor int) string {
 	options := []string{"Yes, proceed (y)",
 		"Yes, and don't ask again for commands that start with `touch /x` (p)",
@@ -85,6 +90,7 @@ func TestScreens(t *testing.T) {
 		"selection":        {"  Select a model\n\n› 1. one\n  2. two\n\n  Press enter to confirm or esc to go back\n", selectionScreen},
 		"markdown list":    {"  Pick:\n  1. one\n  2. two\n", unknown},
 		"no cursor":        {"  Select\n\n  1. one\n  2. two\n\n  Press enter to confirm or esc to go back\n", unknown},
+		"invalid cursor":   {"  Select\n\n» 1. one\n  2. two\n\n  Press enter to confirm or esc to go back\n", unknown},
 		"no footer":        {"  Select\n\n› 1. one\n  2. two\n", unknown},
 		"sign in":          {"  Sign in with ChatGPT\n\n› 1. Sign in\n  2. Provide an API key\n\n  enter to continue\n", selectionScreen},
 		"stale scrollback": {approvalFrame(0) + "\nsome later output\n", unknown},
@@ -95,6 +101,55 @@ func TestScreens(t *testing.T) {
 	} {
 		if got := parse(c.frame).kind; got != c.want {
 			t.Errorf("%s: kind %d, want %d", name, got, c.want)
+		}
+	}
+}
+
+func TestUltraComposer(t *testing.T) {
+	working := strings.Replace(ultraComposerFrame(placeholder), "• Mock reply.", "• Working (2s · esc to interrupt)", 1)
+	queued := strings.Replace(ultraComposerFrame(""), "• Mock reply.", "  ? 2 questions\n    ⇧← to answer", 1)
+	for _, tc := range []struct {
+		name, frame, input string
+		count              int
+		key                string
+	}{
+		{"idle", ultraComposerFrame(placeholder), placeholder, 0, ""},
+		{"one line", ultraComposerFrame("hello draft"), "hello draft", 0, ""},
+		{"multiple lines", ultraComposerFrame("one\n  two\n  three"), "one\ntwo\nthree", 0, ""},
+		{"working", working, placeholder, 0, ""},
+		{"queued", queued, "", 2, "S-Left"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := parse(tc.frame)
+			if sc.kind != composerScreen || sc.input != tc.input || sc.asyncCount != tc.count || sc.openKey != tc.key {
+				t.Fatalf("unexpected screen: %+v", sc)
+			}
+		})
+	}
+}
+
+func TestUltraMarkIsNotAPromptHead(t *testing.T) {
+	frame := "» Transcript text\n" + ultraComposerFrame("hello draft")
+	if got := heads(parse(frame)); !slices.Equal(got, []string{"› HELLO", "• Mock reply."}) {
+		t.Fatalf("unexpected heads: %q", got)
+	}
+}
+
+func TestInputKeepsLeadingGlyph(t *testing.T) {
+	form := formFrame(1, 0)
+	for _, input := range []string{"» quoted text", "› quoted text"} {
+		for _, frame := range []string{composerFrame(input), ultraComposerFrame(input)} {
+			sc := parse(frame)
+			if sc.kind != composerScreen || sc.input != input {
+				t.Fatalf("composer input %q, want %q (kind %d)", sc.input, input, sc.kind)
+			}
+		}
+		notes := strings.TrimRight(form, "\n")
+		notes = notes[:strings.LastIndex(notes, "\n")] +
+			"\n" + rule + "\n› " + input + "\n" + rule + "\n  tab or esc to clear notes\n"
+		sc := parse(notes)
+		if sc.kind != questionScreen || !sc.notes || sc.input != input {
+			t.Fatalf("notes input %q, want %q (kind %d)", sc.input, input, sc.kind)
 		}
 	}
 }
@@ -238,6 +293,7 @@ func (p *pane) Solid(context.Context) (string, error) {
 	frame, typed := strings.CutSuffix(p.frames[0], real)
 	if !typed {
 		frame = strings.NewReplacer("› "+placeholder+"\n", "›\n", "› "+notesHint+"\n", "›\n",
+			"» "+placeholder+"\n", "»\n",
 			". Other\n", ".\n", "  Type your answer\n", "\n").Replace(frame)
 	}
 	return frame, nil
@@ -348,6 +404,22 @@ func TestSubmitTellsTheHintFromTypedText(t *testing.T) {
 		p, err = send(text, empty, empty)
 		if !errors.Is(err, launch.ErrUnconfirmed) || len(p.writes) != 1 {
 			t.Fatal(text, err, p.writes)
+		}
+	}
+}
+
+func TestSubmitUltra(t *testing.T) {
+	a := New(Options{Timeout: 50 * time.Millisecond})
+	ctx := context.Background()
+	empty := ultraComposerFrame(placeholder)
+	p := &pane{frames: []string{empty, ultraComposerFrame("hello"), empty}}
+	if err := a.Submit(ctx, runs.Run{ID: "r"}, p, "hello"); err != nil || !slices.Equal(p.writes, []string{"paste:hello", "Enter"}) {
+		t.Fatal(err, p.writes)
+	}
+	for _, frame := range []string{ultraComposerFrame("a draft"), empty + real} {
+		p := &pane{frames: []string{frame}}
+		if err := a.Submit(ctx, runs.Run{ID: "r"}, p, "hello"); !errors.Is(err, runs.ErrNotSent) || len(p.writes) != 0 {
+			t.Fatal(err, p.writes)
 		}
 	}
 }
@@ -2480,20 +2552,26 @@ func TestAsyncQuestionLinuxShortcuts(t *testing.T) {
 func TestClearRecoveredAsyncDraft(t *testing.T) {
 	ctx := context.Background()
 	a := New(Options{Timeout: time.Millisecond})
-	frame := func(text string) string { return asyncComposer(0, "", text) }
-	for _, tc := range []struct {
-		draft string
-		want  []string
-	}{
-		{"> What else?\n\n  /one\n    two", []string{"C-c"}},
-		{"Keep this draft\n\n  > What else?\n\n  /one\n    two", nil},
-		{"> What else?\n\n  /one\n  two", nil},
+	for effort, frame := range map[string]func(string) string{
+		"low":   func(text string) string { return asyncComposer(0, "", text) },
+		"ultra": ultraComposerFrame,
 	} {
-		p := &pane{frames: []string{frame(tc.draft), frame(placeholder)}}
-		a.clearRecovered(ctx, p, "What else?", "/one\n  two")
-		if !slices.Equal(p.writes, tc.want) {
-			t.Errorf("draft %q: got keys %q, want %q", tc.draft, p.writes, tc.want)
-		}
+		t.Run(effort, func(t *testing.T) {
+			for _, tc := range []struct {
+				draft string
+				want  []string
+			}{
+				{"> What else?\n\n  /one\n    two", []string{"C-c"}},
+				{"Keep this draft\n\n  > What else?\n\n  /one\n    two", nil},
+				{"> What else?\n\n  /one\n  two", nil},
+			} {
+				p := &pane{frames: []string{frame(tc.draft), frame(placeholder)}}
+				a.clearRecovered(ctx, p, "What else?", "/one\n  two")
+				if !slices.Equal(p.writes, tc.want) {
+					t.Errorf("draft %q: got keys %q, want %q", tc.draft, p.writes, tc.want)
+				}
+			}
+		})
 	}
 }
 

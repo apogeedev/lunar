@@ -753,7 +753,7 @@ func (a *Adapter) asyncWrite(ctx context.Context, term launch.Terminal, same fun
 
 // hinted reports whether the input box of the last frame of term holds only a
 // hint: Codex draws those faint, and what was typed it does not. Much else is
-// faint too, so only the box is read, the last row with the cursor mark.
+// faint too, so only the box is read, the last row with a composer mark.
 func hinted(ctx context.Context, term launch.Terminal, sc screen) (bool, error) {
 	solid, err := term.Solid(ctx)
 	if err != nil {
@@ -768,8 +768,9 @@ func hinted(ctx context.Context, term launch.Terminal, sc screen) (bool, error) 
 		return sc.input == asyncTextHint && line >= 0 && line < len(rows) && strings.TrimSpace(rows[line]) == "", nil
 	}
 	for i := len(rows) - 2; i >= 0; i-- {
-		if row := strings.TrimSpace(rows[i]); strings.HasPrefix(row, cursorMark) {
-			return row == cursorMark && isRule(strings.TrimSpace(rows[i+1])), nil
+		row := strings.TrimSpace(rows[i])
+		if mark := composerMark(row); mark != "" {
+			return row == mark && isRule(strings.TrimSpace(rows[i+1])), nil
 		}
 	}
 	return false, nil
@@ -1237,7 +1238,7 @@ func (a *Adapter) clearRecovered(ctx context.Context, term launch.Terminal, titl
 			return false
 		}
 		rows := slices.Clone(sc.inputRows)
-		rows[0] = strings.TrimPrefix(rows[0], "› ")
+		rows[0] = strings.TrimPrefix(rows[0], composerMark(rows[0])+" ")
 		for i := 1; i < len(rows); i++ {
 			rows[i] = strings.TrimPrefix(rows[i], "  ")
 		}

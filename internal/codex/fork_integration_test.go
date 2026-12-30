@@ -34,6 +34,16 @@ func TestIntegrationCodexSiblingForks(t *testing.T) {
 		}
 	}
 	t.Setenv("NO_COLOR", "1")
+	t.Run("low", func(t *testing.T) {
+		testIntegrationCodexSiblingForks(t, "gpt-5.5", "low", "›")
+	})
+	t.Run("ultra", func(t *testing.T) {
+		testIntegrationCodexSiblingForks(t, "gpt-6.2-sol", "ultra", "»")
+	})
+}
+
+func testIntegrationCodexSiblingForks(t *testing.T, modelName, effort, mark string) {
+	t.Helper()
 	var mu sync.Mutex
 	var requests []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -125,7 +135,7 @@ enabled = false
 		}
 	}
 	s.run, err = s.c.Launch(ctx, launch.Request{Key: "k", CardID: card.ID, FolderID: folder.ID, Runtime: "codex",
-		Model: "gpt-5.5", Effort: "low", Prompt: "PARENT-TURN"})
+		Model: modelName, Effort: effort, Prompt: "PARENT-TURN"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,6 +176,11 @@ enabled = false
 		}
 		s.run, s.sent = run, 0
 		settle()
+		frame := s.frame()
+		sc := parse(frame)
+		if sc.kind != composerScreen || len(sc.inputRows) == 0 || !strings.HasPrefix(sc.inputRows[0], mark) {
+			t.Fatalf("expected a %s composer in %s fork:\n%s", mark, effort, frame)
+		}
 		ready, _ := calls()
 		if ready != before {
 			t.Fatalf("%d model turns before the user spoke", ready-before)

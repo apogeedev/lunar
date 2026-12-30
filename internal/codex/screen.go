@@ -91,6 +91,16 @@ func isRule(row string) bool {
 	return len(row) > 30 && strings.Trim(row, "─") == ""
 }
 
+func composerMark(row string) string {
+	switch {
+	case strings.HasPrefix(row, cursorMark):
+		return cursorMark
+	case strings.HasPrefix(row, "»"):
+		return "»"
+	}
+	return ""
+}
+
 // squash drops all white space, which wrapping and tab expansion change.
 func squash(s string) string {
 	return strings.Map(func(r rune) rune {
@@ -354,7 +364,7 @@ func (s *screen) composer() {
 			below++
 		}
 	}
-	if len(rules) != 2 || below > 4 || rules[0]-rules[1] < 2 || !strings.HasPrefix(s.rows[rules[1]+1], cursorMark) {
+	if len(rules) != 2 || below > 4 || rules[0]-rules[1] < 2 || composerMark(s.rows[rules[1]+1]) == "" {
 		return
 	}
 	if below == 1 && strings.TrimSpace(s.rows[len(s.rows)-1]) == "? for shortcuts" {
@@ -478,7 +488,7 @@ func typed(rows []string) string {
 	for i, r := range rows {
 		r = strings.TrimSpace(r)
 		if i == 0 {
-			r = strings.TrimPrefix(r, cursorMark)
+			r = strings.TrimPrefix(r, composerMark(r))
 		}
 		out = append(out, strings.TrimSpace(r))
 	}
