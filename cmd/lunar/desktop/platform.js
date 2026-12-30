@@ -156,11 +156,61 @@ export function beginSwitch() {
 let switcher = null;
 export function registerSwitch(fn) { switcher = fn; }
 
+// Call synchronously from the Install button's click listener. Native code
+// consumes this gesture once, then waits for the response before starting Quit.
+let update = null;
+export async function installUpdate(event, token, post) {
+  if (!(event instanceof Event) || !event.isTrusted || event.type !== "click" || !event.eventPhase) throw new Error("gesture_required");
+  if (update || transition || quitting) throw new Error("busy");
+  const action = { token, expires: performance.now() + 5000 };
+  update = action;
+  const cancelled = new Promise((resolve) => { action.cancel = resolve; });
+  const timer = setTimeout(action.cancel, 80000);
+  try {
+    action.response = post({ token });
+    await action.response;
+    await cancelled;
+    throw new Error("cancelled");
+  } finally {
+    clearTimeout(timer);
+    if (action.saving) quitting = false;
+    update = null;
+  }
+}
+
+function currentUpdate(token) {
+  if (!update || update.token !== token || transition || quitting) throw new Error("stale_update");
+  return update;
+}
+
 // What internal/desktop calls, by name.
 globalThis.lunarHost = {
+  consumeUpdateClick(token) {
+    const action = currentUpdate(token);
+    if (action.consumed || performance.now() > action.expires) throw new Error("gesture_required");
+    action.consumed = true;
+  },
+  async updateReceived(token) {
+    const action = currentUpdate(token);
+    if (!action.consumed) throw new Error("gesture_required");
+    await action.response;
+    if (currentUpdate(token) !== action) throw new Error("stale_update");
+    action.received = true;
+  },
+  async saveUpdate(token) {
+    const action = currentUpdate(token);
+    if (!action.received) throw new Error("stale_update");
+    action.saving = quitting = true;
+    await saveAll();
+    if (update !== action || transition) throw new Error("stale_update");
+  },
+  cancelUpdate(token) {
+    if (update?.token === token) update.cancel();
+  },
   // Quit's saves. During a switch they wait for it: a committed switch saved
   // everything and blocked edits since, and this page is going away.
   async save() {
+    update?.cancel();
     while (transition) {
       const t = transition;
       await t.done;

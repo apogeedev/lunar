@@ -125,6 +125,12 @@ static void onMainLoop(void (^block)(void)) {
 	CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 
+void lunarScheduleRestart(uintptr_t handle) {
+	onMainLoop(^{ lunarRestartOnMain(handle); });
+}
+
+void lunarTerminateNow(void) { [NSApp terminate:nil]; }
+
 void lunarQuit(void) {
 	onMainLoop(^{
 		if (quitAlert != nil) {
@@ -168,6 +174,7 @@ void lunarCallPageWith(const char *name, const char *args, bool required, uintpt
 			return;
 		}
 		[view callAsyncJavaScript:@"if (!globalThis.lunarHost) { if (required) throw new Error('lunar:not-ready'); return; }"
+		                           "if (required && typeof globalThis.lunarHost[name] !== 'function') throw new Error('lunar:not-ready');"
 		                           "await globalThis.lunarHost[name]?.(...JSON.parse(args))"
 			arguments:arguments
 			inFrame:nil

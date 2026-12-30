@@ -91,7 +91,9 @@ func TestGateCloseDrainsThenCancels(t *testing.T) {
 		}()
 		synctest.Wait()
 		start := time.Now()
-		g.close(2 * time.Second)
+		if g.close(2 * time.Second) {
+			t.Fatal("forced drain reported success")
+		}
 		if took := time.Since(start); took != 2*time.Second {
 			t.Errorf("close took %v", took)
 		}

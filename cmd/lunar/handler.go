@@ -82,6 +82,7 @@ func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) r
 	registerRemoteFiles(mux, app, agents, ssh, homeDownloads)
 	registerDesktopState(mux, app, state, mac)
 	registerProfiles(mux, app, mac)
+	registerUpdates(mux, app, mac)
 	mux.HandleFunc("POST /api/projects", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Name string `json:"name"`

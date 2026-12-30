@@ -49,3 +49,42 @@ test("a notification click before the page can take it waits for it, the latest 
   platform.onCommand("open", () => { opened.push("again"); });
   assert.equal(opened.length, 2, "a click is opened once");
 });
+
+test("restart consumes one click and waits for the POST before saving", async () => {
+  const platform = await import("../../cmd/lunar/desktop/platform.js?restart");
+  const { lunarHost } = globalThis;
+  // Stand in for WebKit's event only during the synchronous listener.
+  await assert.rejects(platform.installUpdate(new Event("click"), "offer", () => assert.fail()), /gesture_required/);
+  const NativeEvent = globalThis.Event;
+  let received;
+  const response = new Promise((resolve) => { received = resolve; });
+  let pending;
+  try {
+    globalThis.Event = class {
+      type = "click";
+      eventPhase = 2;
+      isTrusted = true;
+    };
+    pending = platform.installUpdate(new Event(), "offer", (body) => {
+      assert.deepEqual(body, { token: "offer" });
+      return response;
+    });
+    await assert.rejects(platform.installUpdate(new Event(), "offer", () => assert.fail()), /busy/);
+  } finally {
+    globalThis.Event = NativeEvent;
+  }
+  lunarHost.consumeUpdateClick("offer");
+  assert.throws(() => lunarHost.consumeUpdateClick("offer"), /gesture_required/);
+  const ack = lunarHost.updateReceived("offer");
+  await assert.rejects(lunarHost.saveUpdate("offer"), /stale_update/);
+  received();
+  await ack;
+  const undo = platform.beforeQuit(() => { throw new Error("disk full"); });
+  await assert.rejects(lunarHost.saveUpdate("offer"), /disk full/);
+  lunarHost.cancelUpdate("offer");
+  await assert.rejects(pending, /cancelled/);
+  assert.equal(platform.quitStarted(), false);
+  undo();
+  await assert.rejects(lunarHost.saveUpdate("offer"), /stale_update/);
+  await lunarHost.save();
+});

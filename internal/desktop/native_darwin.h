@@ -61,3 +61,6 @@ void lunarWithdrawNotifications(const char *profile);
 // Reports to lunarForegroundAnswered, on the main thread, whether Lunar is the
 // active app with its window on screen. Any thread, once the app runs.
 void lunarAskForeground(uintptr_t handle);
+
+void lunarScheduleRestart(uintptr_t handle);
+void lunarTerminateNow(void);

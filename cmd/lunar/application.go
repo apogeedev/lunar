@@ -47,6 +47,7 @@ type macApp struct {
 	Notifier notify.Notifier
 	// Profiles serves the profiles API of the page (profiles_api.go).
 	Profiles profilesService
+	Updates  *updates
 }
 
 // applicationOptions are what a host may replace. The zero value is the CLI's.

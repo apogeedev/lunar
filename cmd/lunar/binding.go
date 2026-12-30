@@ -111,6 +111,7 @@ func (c *coordinator) Token(b Binding) string { return c.token(b) }
 type pin struct {
 	Binding Binding
 	Lease   *Lease
+	current func() bool
 }
 
 type pinKey struct{}
@@ -192,7 +193,13 @@ func (c *coordinator) serveBound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer l.Release()
-	ctx := context.WithValue(r.Context(), pinKey{}, &pin{Binding: b, Lease: l})
+	ctx := context.WithValue(r.Context(), pinKey{}, &pin{Binding: b, Lease: l, current: func() bool {
+		// Stop removes services. Check the generation without selecting a
+		// replacement for the stopped board.
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.gen == b.Generation && c.shown == b.Board && !c.incomplete
+	}})
 	l.Service.Handler.ServeHTTP(w, r.WithContext(ctx))
 }
 

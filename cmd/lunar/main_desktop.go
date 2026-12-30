@@ -83,11 +83,12 @@ func runDesktop() error {
 	ctx := context.Background()
 	// One chooser for the app: two boards never open two panels.
 	picker := folderpick.NewWith(host.ChooseFolder)
+	updates := desktopUpdates(host)
 	var boards *coordinator
 	boards = newCoordinator(coordinatorOptions{Catalog: catalog, Factory: appFactory(func(b profile.Board) applicationOptions {
 		return applicationOptions{
 			Web: desktopWeb{web}, Picker: picker, Opener: system,
-			Mac: &macApp{Name: name, OpenURL: host.OpenURL, Profiles: boards,
+			Mac: &macApp{Name: name, OpenURL: host.OpenURL, Profiles: boards, Updates: updates,
 				// Each board has its own adapter, and its own watcher with its
 				// own switches; see profileNotifier.
 				Notifier: profileNotifier{host.Notifier(), boards, b.ID}}}

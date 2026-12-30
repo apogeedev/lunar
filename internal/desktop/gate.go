@@ -50,22 +50,23 @@ func (g *gate) open(next http.Handler) {
 }
 
 // close refuses further requests, gives those under way the grace period, then
-// cancels the rest and gives them as long again to return.
-func (g *gate) close(grace time.Duration) {
+// cancels the rest and gives them as long again to return. Only an unforced drain succeeds.
+func (g *gate) close(grace time.Duration) bool {
 	g.mu.Lock()
 	g.next = nil
 	g.mu.Unlock()
 	idle := make(chan struct{})
 	go func() { g.active.Wait(); close(idle) }()
 	defer g.cancel()
-	for range 2 {
+	for attempt := range 2 {
 		select {
 		case <-idle:
-			return
+			return attempt == 0
 		case <-time.After(grace):
 			g.cancel()
 		}
 	}
+	return false
 }
 
 func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {

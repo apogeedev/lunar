@@ -171,17 +171,18 @@ type coordinator struct {
 	// stored. Tests use it to meet the moment a maintenance could come.
 	beforeSelect func()
 
-	mu      sync.Mutex
-	slots   map[string]*slot
-	order   []string // by creation
-	active  string   // the selection, which may not run
-	shown   string   // the board the window showed at the last look, see viewLocked
-	gen     uint64   // activation generation: counts the changes of the board shown
-	secret  [32]byte // signs the bindings of pages
-	cmds    map[string]ProfileCommand
-	confirm map[string]confirmation // pending deletion confirmations, by token
-	closing bool
-	ops     sync.WaitGroup // maintenance in progress
+	mu         sync.Mutex
+	slots      map[string]*slot
+	order      []string // by creation
+	active     string   // the selection, which may not run
+	shown      string   // the board the window showed at the last look, see viewLocked
+	incomplete bool     // shutdown exceeded a grace period (under mu)
+	gen        uint64   // activation generation: counts the changes of the board shown
+	secret     [32]byte // signs the bindings of pages
+	cmds       map[string]ProfileCommand
+	confirm    map[string]confirmation // pending deletion confirmations, by token
+	closing    bool
+	ops        sync.WaitGroup // maintenance in progress
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -977,7 +978,11 @@ func (c *coordinator) Stop() error {
 		}
 		c.mu.Unlock()
 		for _, s := range slots {
-			c.waitDrained(deadline, s)
+			if c.waitDrained(deadline, s) != nil {
+				c.mu.Lock()
+				c.incomplete = true
+				c.mu.Unlock()
+			}
 		}
 		stop()
 		// A Retire in progress is let finish, so that no folder is half changed. No
@@ -988,6 +993,9 @@ func (c *coordinator) Stop() error {
 		select {
 		case <-opsDone:
 		case <-time.After(5 * time.Second):
+			c.mu.Lock()
+			c.incomplete = true
+			c.mu.Unlock()
 			fmt.Fprintln(c.log, "lunar: a board is still in maintenance; quitting anyway")
 		}
 

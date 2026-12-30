@@ -12,6 +12,7 @@ import "C"
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -23,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -62,6 +64,8 @@ type Host struct {
 	gate     *gate
 	links    *links
 	quit     *quit
+	restart  *restartAttempt // main thread, only inside the initiating terminate call
+	quitting bool
 	clicks   *clicks     // on notifications
 	signaled atomic.Bool // asked to quit by a signal, so nobody may be there to answer
 
@@ -154,7 +158,7 @@ func newHost(opts Options) *Host {
 		h.links.run = func(context.Context, string) error { return fixtureDenied("open URL") }
 	}
 	h.quit.saves = []func(context.Context) error{func(ctx context.Context) error { return h.callPage(ctx, "save") }}
-	h.quit.drain = func() { h.gate.close(requestGrace) }
+	h.quit.drain = func() bool { return h.gate.close(requestGrace) }
 	h.quit.report = func(err error) {
 		fmt.Fprintln(os.Stderr, "lunar:", err)
 		if HiddenFixture {
@@ -332,10 +336,28 @@ func (h *Host) Run(s Services) error {
 // shouldQuit answers macOS, on the main thread, and has shut down if it agrees.
 // terminateOnce keeps it from being asked twice at a time.
 func (h *Host) shouldQuit() bool {
+	h.quitting = true
+	defer func() { h.quitting = false }()
+	r := h.restart
+	if r != nil && (!r.Valid() || h.signaled.Load()) {
+		return false
+	}
 	var err error
 	saved := make(chan struct{})
-	go func() { defer close(saved); err = h.quit.save() }()
+	go func() {
+		defer close(saved)
+		if r == nil {
+			err = h.quit.save()
+			return
+		}
+		// Require the initiating page to still exist and own this action.
+		saves := []func(context.Context) error{r.save}
+		err = runSaves(append(saves, h.quit.saves[1:]...))
+	}()
 	wait(saved)
+	if r != nil && (err != nil || !r.Valid() || h.signaled.Load()) {
+		return false
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "lunar: save before quitting:", err)
 		if HiddenFixture {
@@ -346,6 +368,9 @@ func (h *Host) shouldQuit() bool {
 		}
 	}
 	wait(h.quit.shutDown())
+	if r != nil {
+		r.Finish(h.quit.authorized(r.Restart, h.signaled.Load))
+	}
 	return true
 }
 
@@ -426,6 +451,7 @@ func (h *Host) failed(err error) {
 	fmt.Fprintln(os.Stderr, "lunar:", err)
 	var fatal *application.FatalError
 	if errors.As(err, &fatal) {
+		h.signaled.Store(true)
 		wait(h.quit.shutDown())
 		ShowError("Lunar has to quit", fatal.Unwrap().Error())
 	}
@@ -473,4 +499,72 @@ func fixtureDenied(action string) error {
 	err := fmt.Errorf("hidden fixture: %s", action)
 	fmt.Fprintln(os.Stderr, err)
 	return err
+}
+
+func (h *Host) updatePage(ctx context.Context, name, token string) error {
+	args, _ := json.Marshal([]string{token})
+	return h.callPageWith(ctx, name, string(args), true)
+}
+
+func (h *Host) UpdateGesture(ctx context.Context, token string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return h.updatePage(ctx, "consumeUpdateClick", token) == nil
+}
+
+// Restart waits off the request stack for WebKit to acknowledge the POST.
+// A menu Quit can never take ownership of a pending installer.
+func (h *Host) Restart(r Restart) {
+	finish := r.Finish
+	var once sync.Once
+	r.Finish = func(ok bool) {
+		once.Do(func() {
+			finish(ok)
+			if !ok {
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					_ = h.updatePage(ctx, "cancelUpdate", r.Token)
+				}()
+			}
+		})
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if h.updatePage(ctx, "updateReceived", r.Token) != nil {
+			r.Finish(false)
+			return
+		}
+		run := func() {
+			h.terminateForRestart(&restartAttempt{r, func(ctx context.Context) error {
+				return h.updatePage(ctx, "saveUpdate", r.Token)
+			}}, func() { C.lunarTerminateNow() })
+		}
+		C.lunarScheduleRestart(C.uintptr_t(cgo.NewHandle(run)))
+	}()
+}
+
+//export lunarRestartOnMain
+func lunarRestartOnMain(handle C.uintptr_t) {
+	run := cgo.Handle(handle)
+	defer run.Delete()
+	run.Value().(func())()
+}
+
+type restartAttempt struct {
+	Restart
+	save func(context.Context) error
+}
+
+// AppKit asks shouldQuit synchronously. If it never asks, or refuses, no
+// part of the attempt may remain available to a later menu or signal Quit.
+func (h *Host) terminateForRestart(r *restartAttempt, terminate func()) {
+	defer r.Finish(false)
+	if h.quitting || h.signaled.Load() || !r.Valid() {
+		return
+	}
+	h.restart = r
+	defer func() { h.restart = nil }()
+	terminate()
 }

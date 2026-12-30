@@ -74,7 +74,7 @@ func TestShutDownOrder(t *testing.T) {
 		step := func(name string) { mu.Lock(); defer mu.Unlock(); ran = append(ran, name) }
 		dialog := make(chan struct{})
 		q.cancel = func() { step("cancel"); close(dialog); time.Sleep(time.Second) }
-		q.drain = func() { <-dialog; step("drain") }
+		q.drain = func() bool { <-dialog; step("drain"); return true }
 		q.stop = func() error { step("stop"); return errors.New("close board") }
 		var reported error
 		q.report = func(err error) { reported = err }
@@ -111,4 +111,35 @@ func TestShutDownGivesUpOnAStopThatHangs(t *testing.T) {
 		}
 		time.Sleep(time.Hour)
 	})
+}
+
+func TestRestartRequiresCleanShutdown(t *testing.T) {
+	for _, name := range []string{"success", "signal", "stale", "cancel timeout", "drain timeout", "stop timeout", "stop error"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q := newQuit()
+				q.cancel = func() {
+					if name == "cancel timeout" {
+						time.Sleep(time.Minute)
+					}
+				}
+				q.drain = func() bool { return name != "drain timeout" }
+				q.stop = func() error {
+					if name == "stop timeout" {
+						time.Sleep(time.Minute)
+					}
+					if name == "stop error" {
+						return errors.New("lock")
+					}
+					return nil
+				}
+				<-q.shutDown()
+				r := Restart{Valid: func() bool { return name != "stale" }}
+				if q.authorized(r, func() bool { return name == "signal" }) != (name == "success") {
+					t.Fatal(name)
+				}
+				time.Sleep(time.Minute)
+			})
+		})
+	}
 }
