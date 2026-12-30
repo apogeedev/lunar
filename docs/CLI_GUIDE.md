@@ -2,7 +2,8 @@
 
 The `lunar` command serves one local board in your browser. Building it requires
 Git and [Go](DEVELOPMENT.md#build-requirements). To start conversations, see the
-[agent requirements and first steps](../README.md#start-your-first-conversation).
+[agent requirements](MAC_GUIDE.md#agents-and-the-tools-they-need) and
+[first steps](MAC_GUIDE.md#start-your-first-conversation).
 The browser UI also has **Settings > Runtimes** to check tools and sign in.
 
 ## Build and run

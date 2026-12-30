@@ -35,7 +35,7 @@ approval or permissions. Managed Macs may block the app.
    Mac. Use a clean test account with no Lunar data. Confirm the browser set
    quarantine with `xattr -p com.apple.quarantine "$dmg"`, where `dmg` is the
    downloaded filename. Keep Gatekeeper enabled and quarantine intact.
-2. Follow the [unsigned download instructions](../README.md#first-launch-for-unsigned-downloads)
+2. Follow the [unsigned download instructions](MAC_GUIDE.md#first-launch-for-unsigned-downloads)
    to verify the checksum, copy the app to Applications and approve first
    launch. In both light and dark mode, check that the Finder window shows the
    full first-launch instructions without clipping, that both icon labels are

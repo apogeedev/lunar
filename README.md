@@ -1,94 +1,71 @@
 # Lunar
 
-Lunar gives you a local board for managing work with coding agents.
+### One place for all your agents and conversations.
 
-## Download for Mac
+Lunar is a free, open-source app that helps you organize your work with AI agents. It runs on your computer and works with Claude Code, Codex and OpenCode.
 
-**[Download for Mac on GitHub Releases](https://github.com/apogeedev/lunar/releases/latest)**
+[Website](https://apogeedev.github.io/lunar/) · [Documentation](docs/MAC_GUIDE.md) · [Releases](https://github.com/apogeedev/lunar/releases)
 
-Requires a Mac with **Apple silicon** and **macOS 13 or later**.
-Download the `.dmg`, open it, drag Lunar into Applications, then launch Lunar
-from Applications. This install requires no compilation tools.
+## Quick Start
 
-### First launch for unsigned downloads
+Install Lunar with [Homebrew](#homebrew-recommended), download the [Mac app](#prebuilt-binary), or [build it from source](#development).
 
-If your download ends in `-unsigned.dmg`, macOS may warn that it cannot verify
-the developer or check Lunar for malicious software. The app is signed ad hoc
-and has no Apple notarization.
+The Mac app requires Apple silicon and macOS 13 or later.
 
-1. Download the matching `.dmg.sha256` from the official release page. In
-   Terminal, run the following with the actual filename. Continue only if the
-   check reports `OK` and you trust the source.
-
-   ```sh
-   cd ~/Downloads
-   shasum -a 256 -c "Lunar-<version>-macos-arm64-unsigned.dmg.sha256"
-   ```
-
-2. Open the DMG, drag Lunar into Applications, then try to open Lunar once from
-   Applications.
-3. If macOS blocks it, go to **System Settings > Privacy & Security**, scroll
-   to **Security**, click **Open Anyway**, and confirm with **Open**.
-
-Updates may need approval again. See [Apple's guide to opening apps safely](https://support.apple.com/en-us/102445).
-
-### Install with Homebrew
-
-On Apple silicon, you can also build Lunar locally with Homebrew and Apple
-Command Line Tools (`xcode-select --install`). The app requires macOS 13 or
-later. If Homebrew requires explicit trust, review the tap and run
-`brew trust --formula apogeedev/tap/lunar`.
+### Homebrew (recommended)
 
 ```sh
 brew install apogeedev/tap/lunar && lunar-install
 ```
 
-Open Lunar from Applications in Finder or search for it in Spotlight. This
-build is signed ad hoc. macOS may ask again for permissions after an update,
-and managed Macs may block the app. Quit Lunar before upgrading, then run
-`brew upgrade apogeedev/tap/lunar && lunar-install`.
+Open Lunar from Applications or Spotlight.
 
-The unrelated Lunar display utility also uses `Lunar.app`. Avoid its optional
-Homebrew zap, which deletes `~/Library/Application Support/Lunar` and your
-Lunar profiles. To uninstall, move the copied **Lunar.app** to the Trash and run
-`brew uninstall apogeedev/tap/lunar` to remove the Homebrew installation. Keep
-the Application Support directory to preserve your data.
+Requires [Homebrew](https://brew.sh/) and Apple Command Line Tools (`xcode-select --install`).
 
-![Lunar board](docs/images/board.png)
+### Prebuilt binary
 
-## Start your first conversation
+[Download the latest release](https://github.com/apogeedev/lunar/releases/latest), open the `.dmg` and drag Lunar into Applications.
 
-On the machine where agents run, install **tmux 3.2 or newer** and at least one
-of **Claude Code**, **Codex**, or **OpenCode 2.5.1 or newer**. On your Mac, see
-[how to install and sign in to agent tools](docs/MAC_GUIDE.md#agents-and-the-tools-they-need).
-For a remote Linux machine, see the
-[SSH setup guide](docs/SSH_GUIDE.md#prepare-the-linux-account).
+> [!NOTE]
+> Lunar is currently not notarized by Apple. If macOS blocks the app on first launch, [verify your download](docs/MAC_GUIDE.md#first-launch-for-unsigned-downloads) and follow [Apple’s instructions for opening it safely](https://support.apple.com/en-us/102445).
 
-OpenCode 2 replaces OpenCode 1. To move an existing installation, run
-`opencode upgrade --major` in a terminal and choose **Check again** in Lunar.
-If your version lacks that flag, remove it with its installer or package manager
-and [install OpenCode 2](https://opencode.ai/docs/).
+## Usage
 
-1. Add a project with the **+** in the Project column header.
-2. In **Settings > Targets**, choose **Add folder…** and select the folder where
-   the agent should work.
-3. Choose **New card**, then open the card and select **Start conversation**
-   (or **Refine** for a Draft card).
-4. Pick the folder and agent, choose a model and effort, and send your prompt.
+![Creating a Friday team update card, starting a conversation with Claude Code and switching to a checkout fix in Lunar](docs/images/lunar-demo.gif)
+
+Create a project, add a card for something you want to work on, and start a conversation with your favorite agent.
+
+Each card keeps its conversations together, so you can come back later and pick up where you left off.
+
+To get started, you’ll need **tmux** and at least one supported agent installed and signed in.
+
+[Mac setup guide](docs/MAC_GUIDE.md) · [Browser setup](docs/CLI_GUIDE.md) · [Remote agents over SSH](docs/SSH_GUIDE.md)
+
+## Main features
+
+- **See what’s happening at a glance.** Know which agents are working, which are waiting for you and what’s done.
+- **Choose an agent for each task.** Pick the agent, model and effort that make sense for the job.
+- **Change agents without starting over.** Resume a conversation or pass its history to another agent.
+- **Step in when you’re needed.** Answer questions, approve actions and review plans directly in Lunar.
+- **Use your existing integrations.** Keep the tools, MCP servers and subscriptions you already use.
+- **Run agents remotely.** Connect to a Linux machine over SSH and let your agents work while your laptop is closed.
+- **Keep work and personal projects separate.** Switch between profiles in the Mac app.
 
 ## Privacy
 
-Lunar stores your boards on your machine. Agents send your prompts and the
-context they use, such as files they read, to their model providers. When Codex
-is signed in, Lunar uses that account to send run transcripts to OpenAI for
-summaries, even for runs by other agents.
+Lunar stores your projects and conversations on your computer. There’s no Lunar account to create.
 
-## Guides
+Agents communicate with their respective model providers using your existing accounts. This includes your prompts and any context they use, such as files they read.
 
-- [Use the Mac app](docs/MAC_GUIDE.md)
-- [Run Lunar in a browser on macOS or Linux](docs/CLI_GUIDE.md)
-- [Run agents on SSH machines](docs/SSH_GUIDE.md)
-- [Build the Mac app](docs/MACOS_APP.md) or [contribute to Lunar](docs/DEVELOPMENT.md)
+When Codex is signed in, Lunar also sends conversation transcripts to OpenAI to generate summaries, including conversations with other agents.
+
+## Development
+
+Lunar is built with Go and runs on macOS and Linux.
+
+- [Build and run from source](docs/CLI_GUIDE.md)
+- [Build the Mac app](docs/MACOS_APP.md)
+- [Development and contributing](docs/DEVELOPMENT.md)
 
 ## License
 

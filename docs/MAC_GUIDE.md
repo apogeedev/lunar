@@ -19,16 +19,79 @@ new profile; see [Import a stopped Lunar board](#import-a-stopped-lunar-board) a
 
 ## Install and open it
 
-Follow [Download for Mac](../README.md#download-for-mac) to install Lunar from
-GitHub Releases. To compile it yourself, see [Building the Mac app](MACOS_APP.md).
+Lunar requires an Apple silicon Mac with macOS 13 or later. To compile it
+yourself, see [Building the Mac app](MACOS_APP.md).
 
 On a fresh install, start with the empty Default board and
-[start your first conversation](../README.md#start-your-first-conversation).
+[start your first conversation](#start-your-first-conversation).
 To work on another board, use the round profile badge at the right end of the
 Overview header, or Settings > Profiles.
 
-To run agents in existing Linux directories from the Mac app, see
-[Run agents on SSH machines](SSH_GUIDE.md).
+### Install with Homebrew
+
+Install [Homebrew](https://brew.sh/) and Apple Command Line Tools
+(`xcode-select --install`). If Homebrew requires explicit trust, review
+[the tap](https://github.com/apogeedev/homebrew-tap) and run
+`brew trust --formula apogeedev/tap/lunar`.
+
+```sh
+brew install apogeedev/tap/lunar && lunar-install
+```
+
+Open Lunar from Applications in Finder or search for it in Spotlight. Homebrew
+builds Lunar locally, and the app is signed ad hoc. macOS may ask again for
+permissions after an update, and managed Macs may block the app.
+
+### Upgrade or uninstall a Homebrew installation
+
+Quit Lunar before upgrading, then run:
+
+```sh
+brew upgrade apogeedev/tap/lunar && lunar-install
+```
+
+To uninstall, quit Lunar and move the copied **Lunar.app** to the Trash. Then
+remove the Homebrew installation separately:
+
+```sh
+brew uninstall apogeedev/tap/lunar
+```
+
+Keep `~/Library/Application Support/Lunar` to preserve your profiles. The
+unrelated Lunar display utility also uses the name `Lunar.app`. Avoid its
+optional Homebrew zap, which deletes that Application Support directory and
+your Lunar profiles.
+
+### Download the Mac app
+
+[Download the latest release](https://github.com/apogeedev/lunar/releases/latest).
+The DMG requires no compilation tools. If the filename ends in
+`-unsigned.dmg`, follow the verification steps below first. Otherwise, open
+the DMG, drag Lunar into Applications, and launch it from Applications.
+
+### First launch for unsigned downloads
+
+If your download ends in `-unsigned.dmg`, macOS may warn that it cannot verify
+the developer or check Lunar for malicious software. The app is signed ad hoc
+and has no Apple notarization.
+
+1. Download the matching `.dmg.sha256` from the official release page. In
+   Terminal, run the following with the actual filename. Continue only if the
+   check reports `OK` and you trust the source.
+
+   ```sh
+   cd ~/Downloads
+   shasum -a 256 -c "Lunar-<version>-macos-arm64-unsigned.dmg.sha256"
+   ```
+
+2. Open the DMG, drag Lunar into Applications, then try to open Lunar once from
+   Applications.
+3. If macOS blocks it because it cannot verify the developer or check the app
+   for malicious software, go to **System Settings > Privacy & Security**,
+   scroll to **Security**, click **Open Anyway**, and confirm with **Open**.
+
+Updates may need approval again. See
+[Apple's guide to opening apps safely](https://support.apple.com/en-us/102445).
 
 ## Where the profiles are
 
@@ -199,6 +262,19 @@ files, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, use `launchctl setenv` and
 reopen Lunar to apply them to every profile.
 
 When tmux is missing, starting an agent says so in "New conversation".
+
+## Start your first conversation
+
+Install and sign in to [the agent tools](#agents-and-the-tools-they-need) on
+the machine where your agents will run. For a remote Linux machine, see
+[how to prepare the Linux account](SSH_GUIDE.md#prepare-the-linux-account).
+
+1. Add a project with the **+** in the Project column header.
+2. In **Settings > Targets**, choose **Add folder…** and select the folder where
+   the agent should work.
+3. Choose **New card**, then open the card and select **Start conversation**
+   (or **Refine** for a Draft card).
+4. Pick the folder and agent, choose a model and effort, and send your prompt.
 
 ## Links, files and the editor
 
