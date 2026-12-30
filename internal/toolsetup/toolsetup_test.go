@@ -322,7 +322,7 @@ func TestLeftToTheUser(t *testing.T) {
 		{"OpenCode of npm", "opencode", func(h *host) {
 			h.cli("n o/lib/node_modules/@opencode/cli/bin/opencode", "echo 2.5.0")
 			h.link("bin/opencode", "n o/lib/node_modules/@opencode/cli/bin/opencode")
-		}, remote.SetupOtherOwner, remote.MethodNPM, "npm install -g --prefix 'HOME/n o' @opencode/cli@2.5.1"},
+		}, remote.SetupOtherOwner, remote.MethodNPM, "npm install -g --prefix 'HOME/n o' --allow-scripts=@opencode/cli @opencode/cli@2.5.1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHost(t)

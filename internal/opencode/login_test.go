@@ -22,6 +22,39 @@ import (
 const fixtureKey = "fixture-secret-key"
 const fixtureCode = "fixture-secret-code"
 
+func TestInstallMethod(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, want string
+	}{
+		{"native", ".opencode/bin/opencode", "curl"},
+		{"pnpm", "share/pnpm/opencode", "pnpm"},
+		{"Bun", ".bun/bin/opencode", "bun"},
+		{"Homebrew core uses manual guidance", "Cellar/opencode/2.5.0/bin/opencode", ""},
+		{"Homebrew tap uses manual guidance", "Cellar/opencode-v2/2.5.0/bin/opencode", ""},
+		{"unknown", "custom/opencode", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, tc.path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, nil, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, "opencode")
+			if err := os.Symlink(path, link); err != nil {
+				t.Fatal(err)
+			}
+			for _, candidate := range []string{path, link} {
+				if got := InstallMethod(candidate); got != tc.want {
+					t.Errorf("InstallMethod(%q) = %q, want %q", candidate, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func fakeLoginRoutes(mux *http.ServeMux, mode, observation string) {
 	dir := filepath.Dir(observation)
 	marker := filepath.Join(dir, "stored")

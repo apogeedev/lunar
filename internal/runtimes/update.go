@@ -65,6 +65,9 @@ func Package(id string, ch Channel) string { return packages[id][ch] }
 // OpenCodeInstaller is the official OpenCode 2 native installer.
 const OpenCodeInstaller = "https://opencode.ai/v2/install"
 
+// OpenCodeNPMAllowScripts permits the postinstall that installs the binary.
+const OpenCodeNPMAllowScripts = "--allow-scripts=@opencode/cli"
+
 const OpenCodeMigrationGuidance = "OpenCode 2 replaces OpenCode 1. Run `opencode upgrade --major`, then choose Check again. If your version lacks --major, remove OpenCode 1 using its installer or package manager, then run `curl -fsSL " + OpenCodeInstaller + " | bash`."
 
 func OpenCodeLegacy(version string) bool {
@@ -159,8 +162,9 @@ func runtimeName(id string) string {
 func guidance(id string, path string, lead string, stillOutdated bool) string {
 	ch := ResolveChannel(path)
 	pkg := PackageFor(id, ch, path)
-	pnpm, bun := "pnpm add -g ", "bun add -g "
+	npm, pnpm, bun := "npm install -g ", "pnpm add -g ", "bun add -g "
 	if id == "opencode" {
+		npm += OpenCodeNPMAllowScripts + " "
 		pnpm += "--allow-build=@opencode/cli "
 		bun += "--trust "
 	}
@@ -168,7 +172,7 @@ func guidance(id string, path string, lead string, stillOutdated bool) string {
 	case ChannelBrew:
 		return lead + " It was installed with Homebrew: run `brew upgrade " + pkg + "`, then choose Check again."
 	case ChannelNPM:
-		return lead + " It was installed with npm: run `npm install -g " + pkg + "@latest`, then choose Check again."
+		return lead + " It was installed with npm: run `" + npm + pkg + "@latest`, then choose Check again."
 	case ChannelPNPM:
 		return lead + " It was installed with pnpm: run `" + pnpm + pkg + "@latest`, then choose Check again."
 	case ChannelBun:

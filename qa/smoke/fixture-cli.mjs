@@ -4,7 +4,7 @@
 //   <runtime>.version   installed version
 //   <runtime>.signed    present when a credential is stored
 //   callback-<loginId>  the provider's browser return for one Codex login
-//   log                 one line per invocation (never holds a secret)
+//   log                 invocations and fixture events (never holds a secret)
 import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -103,6 +103,7 @@ function opencode() {
 }
 
 function serve(port) {
+  let inspecting = false;
   const model = (id, providerID, cost) => ({
     id, providerID, name: id.toUpperCase(), enabled: true, cost: [{ input: cost, output: cost }],
   });
@@ -117,10 +118,13 @@ function serve(port) {
       case "/api/plugin":
         return data([{ id: "acme" }]);
       case "/api/provider":
+        inspecting = true;
         return data([{ id: "opencode", name: "OpenCode Zen" }, ...(signed() ? [{ id: "acme", name: "Acme" }] : [])]);
       case "/api/model":
         return data([model("free", "opencode", 0), model("a1", "acme", 1), model("a2", "acme", 1)]);
       case "/api/integration":
+        // Catalog checks read providers first. Sign-in loads integrations directly.
+        if (!inspecting) log(`${process.pid} sign-in server`);
         return data([{ id: "acme", name: "Acme", connections: signed() ? [{ type: "credential" }] : [],
           methods: [{ id: "key", type: "key", label: "Acme key", form: [{ type: "string", key: "tenant", title: "Tenant", required: true }] }] }]);
       case "/api/integration/acme/connect/key": {

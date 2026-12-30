@@ -124,9 +124,9 @@ hooks, logs, and agent sessions stay out of Git.
 
 The optional `opencode-glm` and `opencode-glm-flash` runtimes use
 `openrouter/z-ai/glm-5.3` and `openrouter/z-ai/glm-5.3-flash`, respectively.
-Configure OpenRouter credentials locally with `opencode auth login --provider
-openrouter`. `orcha doctor` checks the model and credential prerequisites;
-the default runtime is `codex-luna`.
+With OpenCode 2.5.1 or newer, configure OpenRouter credentials locally with
+`opencode auth login openrouter`. `orcha doctor` checks the model and credential
+prerequisites. The default runtime is `codex-luna`.
 
 See [AGENTS.md](../AGENTS.md), [ROLES.md](../ROLES.md), and
 [docs/WORKFLOW.md](WORKFLOW.md) for team agreements.

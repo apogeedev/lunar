@@ -1,5 +1,5 @@
 // End-to-end onboarding of the packaged binary: bin/lunar, its real API, child
-// processes and private terminal, driven from a real browser. Only the three
+// processes and private OpenCode server, driven from a real browser. Only the three
 // CLIs are fixtures (fixture-cli.mjs), found on a PATH that holds nothing else.
 // HOME, the data root and the profile are disposable; no request leaves loopback.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -118,7 +118,7 @@ try {
   await click("Sign in OpenCode");
   await click("Open sign-in");
   check("OpenCode asks for a provider", await shows(dialog().getByRole("button", { name: "Acme", exact: true })));
-  const helper = Number([...log().matchAll(/^opencode (\d+) serve /gm)].at(-1)?.[1]);
+  const helper = Number(log().match(/^opencode (\d+) sign-in server$/m)?.[1]);
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   check("a private helper is running", helper > 0 && alive(helper));
   check("the process scan used below can see it", processesNaming(work).includes(helper));

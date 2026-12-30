@@ -248,8 +248,8 @@ Settings > Runtimes: auto-open, banners, focus, login panel and model pills.
 API in the browser, from install guidance to ready. The three CLIs are
 fixtures (`fixture-cli.mjs`) on a PATH that holds nothing else. It covers
 update needed, partial setup, cancel and retry, a stale provider return, restart
-during a sign-in, the OpenCode private terminal, restarts under a Settings tab
-that stays open and a sign-in completed outside Lunar.
+during a sign-in, OpenCode sign-in through a private server, restarts under a
+Settings tab that stays open and a sign-in completed outside Lunar.
 
 [TRACEABILITY.md](../TRACEABILITY.md) lists the milestone's appendix cases with
 the tests that run them, and what only a real provider can show.

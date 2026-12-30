@@ -132,15 +132,22 @@ func TestUpdateEndpointOpenCode1RequiresManualMigration(t *testing.T) {
 	}
 }
 
-func TestUpdateEndpointOpenCodeBrewGuidance(t *testing.T) {
-	for formula, command := range map[string]string{
-		"opencode":    "brew upgrade homebrew/core/opencode",
-		"opencode-v2": "brew upgrade anomalyco/tap/opencode-v2",
+func TestUpdateEndpointOpenCodeGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		name, layout, command string
+	}{
+		{"Homebrew core", "Cellar/opencode/2.5.0/bin", "brew upgrade homebrew/core/opencode"},
+		{"Homebrew tap", "Cellar/opencode-v2/2.5.0/bin", "brew upgrade anomalyco/tap/opencode-v2"},
+		{"pnpm", "share/pnpm", "pnpm add -g --allow-build=@opencode/cli @opencode/cli@latest"},
+		{"Bun", ".bun/bin", "bun add -g --trust @opencode/cli@latest"},
+		{"installer", ".opencode/bin", "curl -fsSL https://opencode.ai/v2/install | bash"},
 	} {
-		t.Run(formula, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			h, bin := updateHandler(t, nil)
-			real := filepath.Join(t.TempDir(), "Cellar", formula, "2.5.0", "bin")
-			os.MkdirAll(real, 0o755)
+			real := filepath.Join(t.TempDir(), tc.layout)
+			if err := os.MkdirAll(real, 0o755); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(filepath.Join(real, "opencode"), []byte("#!/bin/sh\n[ \"$1\" = --version ] && echo 2.5.0"), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -150,7 +157,8 @@ func TestUpdateEndpointOpenCodeBrewGuidance(t *testing.T) {
 			rec := postUpdate(t, h, "opencode", true)
 			var res runtimes.UpdateResult
 			json.Unmarshal(rec.Body.Bytes(), &res)
-			if res.State != runtimes.UpdateManual || !strings.Contains(res.Guidance, command) || res.Row.Version.State != runtimes.VersionOutdated {
+			if rec.Code != http.StatusOK || res.State != runtimes.UpdateManual ||
+				!strings.Contains(res.Guidance, "`"+tc.command+"`") || res.Row.Version.State != runtimes.VersionOutdated {
 				t.Fatalf("%s", rec.Body)
 			}
 		})
@@ -193,7 +201,7 @@ func checkOpenCodeNPMUpdate(t *testing.T, layout string) {
 	if err != nil || !strings.Contains(string(args), "upgrade --method npm") {
 		t.Fatalf("upgrade command: %q %v", args, err)
 	}
-	if res.State != runtimes.UpdateManual || !strings.Contains(res.Guidance, "npm install -g @opencode/cli@latest") || strings.Contains(res.Guidance, "brew") {
+	if res.State != runtimes.UpdateManual || !strings.Contains(res.Guidance, "`npm install -g --allow-scripts=@opencode/cli @opencode/cli@latest`") || strings.Contains(res.Guidance, "brew") {
 		t.Fatalf("%s", rec.Body)
 	}
 }

@@ -443,7 +443,14 @@ func (o Options) planNPM(ctx context.Context, p *Plan, pkg string, automatic boo
 	if home, err := filepath.EvalSymlinks(o.Home); err != nil || !strings.HasPrefix(prefix, home+"/") {
 		p.Scope = remote.ScopeSystem // others may use it too
 	}
-	p.Commands = []string{"npm install -g --prefix " + quoted(prefix) + " " + pkg}
+	args := []string{"install", "-g", "--prefix", prefix}
+	if p.Tool == "opencode" {
+		args = append(args, runtimes.OpenCodeNPMAllowScripts)
+	}
+	args = append(args, pkg)
+	display := slices.Clone(args)
+	display[3] = quoted(prefix)
+	p.Commands = []string{"npm " + strings.Join(display, " ")}
 	if !automatic {
 		p.Reason = remote.SetupOtherOwner
 		return
@@ -464,7 +471,7 @@ func (o Options) planNPM(ctx context.Context, p *Plan, pkg string, automatic boo
 		p.Reason = remote.SetupOtherOwner
 		return
 	}
-	p.steps = []step{{argv: []string{o.look("npm"), "install", "-g", "--prefix", prefix, pkg}, env: env}}
+	p.steps = []step{{argv: append([]string{o.look("npm")}, args...), env: env}}
 }
 
 // quoted is s as one word of a shell.
