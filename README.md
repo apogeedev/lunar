@@ -37,10 +37,15 @@ Updates may need approval again. See [Apple's guide to opening apps safely](http
 ## Start your first conversation
 
 On the machine where agents run, install **tmux 3.2 or newer** and at least one
-of **Claude Code**, **Codex**, or **OpenCode**. On your Mac, see
+of **Claude Code**, **Codex**, or **OpenCode 2.5.1 or newer**. On your Mac, see
 [how to install and sign in to agent tools](docs/MAC_GUIDE.md#agents-and-the-tools-they-need).
 For a remote Linux machine, see the
 [SSH setup guide](docs/SSH_GUIDE.md#prepare-the-linux-account).
+
+OpenCode 2 replaces OpenCode 1. To move an existing installation, run
+`opencode upgrade --major` in a terminal and choose **Check again** in Lunar.
+If your version lacks that flag, remove it with its installer or package manager
+and [install OpenCode 2](https://opencode.ai/docs/).
 
 1. Add a project with the **+** in the Project column header.
 2. In **Settings > Targets**, choose **Add folder…** and select the folder where

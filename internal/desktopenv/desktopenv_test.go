@@ -261,7 +261,6 @@ func TestLoginShellFallback(t *testing.T) {
 func cli(out string) string {
 	return `#!/usr/bin/env lunar-fake-node
 if [ "$1" = --version ]; then echo 99.0.0; exit; fi
-if [ "$1" = db ]; then exit; fi
 { echo "$0"; echo "$LUNAR_FAKE_NODE"; command -v git; command -v lunar-shell-only || :; } >'` + out + `.new' && mv '` + out + `.new' '` + out + `'
 `
 }
@@ -276,6 +275,7 @@ func TestToolsResolveFromFinder(t *testing.T) {
 		t.Skip("tmux is not installed")
 	}
 	home := machine(t)
+	t.Setenv("OPENCODE_DB", ":memory:")
 	local, brew := filepath.Join(home, ".local", "bin"), sharedDirs[0]
 	custom := filepath.Join(home, "node versions", "bin")
 	out := filepath.Join(home, "out")

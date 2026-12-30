@@ -3,7 +3,7 @@
 // action in window.__runtimeCalls, and window.__runtimes.set(name) swaps the
 // snapshot the next check sees.
 
-const FLOORS = { claude: "2.1.337", codex: "0.174.0", opencode: "1.19.6" };
+const FLOORS = { claude: "2.1.337", codex: "0.174.0", opencode: "2.5.1" };
 const NAMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
 
 const models = (provider, count, prefix = "model") => ({

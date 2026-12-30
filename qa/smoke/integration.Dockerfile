@@ -8,7 +8,7 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && apt-get update && apt-get install -y --no-install-recommends chromium iproute2 procps tini tmux \
- && npm install -g --no-audit --no-fund @anthropic-ai/claude-code@2.1.337 @openai/codex@0.174.0 opencode-ai@1.19.6 \
+ && npm install -g --no-audit --no-fund @anthropic-ai/claude-code@2.1.337 @openai/codex@0.174.0 @opencode/cli@2.5.1 \
  && useradd --create-home runner
 ENV CHROME_PATH=/usr/bin/chromium GOTOOLCHAIN=local
 USER runner

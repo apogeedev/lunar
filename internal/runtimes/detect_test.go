@@ -75,7 +75,7 @@ func TestDetectVersionFloors(t *testing.T) {
 		{"garbage", VersionUnknown, ""},
 		{"2.1.337.9", VersionUnknown, ""},
 		{"2.1.337.9 (Claude Code)", VersionUnknown, ""},
-		{"01.19.6", VersionUnknown, ""},
+		{"02.5.1", VersionUnknown, ""},
 		{"2.01.337", VersionUnknown, ""},
 		{"2.1.337-01", VersionUnknown, ""},
 		{"2.1.337-rc..1", VersionUnknown, ""},
@@ -149,7 +149,7 @@ func TestDetectHangingProbeDoesNotBlock(t *testing.T) {
 	// The child spawns a grandchild that inherits stdout; both must be killed.
 	fake(t, dir, "claude", "echo $$ > "+state+"/child\n"+sleep+" 30 &\necho $! > "+state+"/grandchild\nwait")
 	fake(t, dir, "codex", versionScript("0.174.0"))
-	fake(t, dir, "opencode", versionScript("1.19.6"))
+	fake(t, dir, "opencode", `case "$1" in --version) echo 2.5.1;; *) : > "`+state+`/opencode-called";; esac`)
 	start := time.Now()
 	snap := Detect(context.Background(), Options{Path: dir, Timeout: 300 * time.Millisecond})
 	elapsed := time.Since(start)
@@ -160,10 +160,14 @@ func TestDetectHangingProbeDoesNotBlock(t *testing.T) {
 	if c.Install.State != Installed || c.Version.State != VersionUnknown || c.Auth.State != AuthTimeout {
 		t.Errorf("claude: %+v", c)
 	}
-	for _, id := range []string{"codex", "opencode"} {
-		if r := row(t, snap, id); r.Version.State != VersionSupported || r.Auth.State != AuthSignedIn {
-			t.Errorf("%s: %+v", id, r)
-		}
+	if r := row(t, snap, "codex"); r.Version.State != VersionSupported || r.Auth.State != AuthSignedIn {
+		t.Errorf("codex: %+v", r)
+	}
+	if r := row(t, snap, "opencode"); r.Version.State != VersionSupported || r.Auth.State != AuthUnknown {
+		t.Errorf("opencode: %+v", r)
+	}
+	if _, err := os.Stat(filepath.Join(state, "opencode-called")); !os.IsNotExist(err) {
+		t.Fatalf("OpenCode detection ran a command other than --version: %v", err)
 	}
 	for _, name := range []string{"child", "grandchild"} {
 		b, err := os.ReadFile(filepath.Join(state, name))
@@ -268,12 +272,6 @@ func TestAuthParsers(t *testing.T) {
 		{"codex api key", parseCodexAuth("API key configured - sk-***\nAuthentication is checked when you send a request.", true), AuthSignedIn},
 		{"codex out", parseCodexAuth("Not logged in", false), AuthSignedOut},
 		{"codex junk", parseCodexAuth("boom", false), AuthUnknown},
-		{"opencode none", parseOpenCodeAuth("└  0 credentials", true), AuthSignedOut},
-		{"opencode env only", parseOpenCodeAuth("└  0 credentials\n\n┌  Environment\n│\n●  OpenRouter OPENROUTER_API_KEY\n│\n└  1 environment variable", true), AuthSignedIn},
-		{"opencode one", parseOpenCodeAuth("└  1 credential", true), AuthSignedIn},
-		{"opencode path heading", parseOpenCodeAuth("┌  Credentials /tmp/1 credential/opencode/auth.json\n│\n└  0 credentials", true), AuthSignedOut},
-		{"opencode ansi", parseOpenCodeAuth("\x1b[90m└\x1b[39m  \x1b[0m1 credential\x1b[0m", true), AuthSignedIn},
-		{"opencode junk", parseOpenCodeAuth("???", true), AuthUnknown},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("%s: %s, want %s", tc.name, tc.got, tc.want)
@@ -282,7 +280,7 @@ func TestAuthParsers(t *testing.T) {
 }
 
 func TestRegistryFloors(t *testing.T) {
-	want := map[string]string{"claude": "2.1.337", "codex": "0.174.0", "opencode": "1.19.6"}
+	want := map[string]string{"claude": "2.1.337", "codex": "0.174.0", "opencode": "2.5.1"}
 	specs := Registry()
 	if len(specs) != len(want) {
 		t.Fatalf("registry has %d entries", len(specs))

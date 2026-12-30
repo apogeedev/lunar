@@ -21,7 +21,7 @@ const say = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const command = args.join(" ");
 log(`${process.pid} ${command}`);
 
-const LATEST = { claude: "2.1.337", codex: "0.174.0", opencode: "1.19.6" };
+const LATEST = { claude: "2.1.337", codex: "0.174.0", opencode: "2.5.1" };
 const lines = () => createInterface({ input: process.stdin });
 
 if (command === "--version") {
@@ -98,54 +98,44 @@ function codex() {
 }
 
 function opencode() {
-  if (command === "auth list") {
-    const entry = signed() ? "●  Acme api\n│\n" : "";
-    console.log(`┌  Credentials fixture/auth.json\n│\n${entry}└  ${signed() ? 1 : 0} credentials`);
-  } else if (args[0] === "serve") {
-    serve(Number(args[args.indexOf("--port") + 1]));
-  } else if (command === "auth login --provider acme --method Acme key") {
-    terminalLogin();
-  } else process.exit(2);
+  if (args[0] === "serve") serve(Number(args[args.indexOf("--port") + 1]));
+  else process.exit(2);
 }
 
 function serve(port) {
-  const model = (id, cost) => ({ id, name: id.toUpperCase(), status: "active", release_date: "2026-01-01", cost: { input: cost, output: cost } });
-  createServer((request, response) => {
-    const expected = Buffer.from(`${process.env.OPENCODE_SERVER_USERNAME}:${process.env.OPENCODE_SERVER_PASSWORD}`).toString("base64");
-    if (request.headers.authorization !== `Basic ${expected}`) { response.writeHead(401).end(); return; }
-    const answer = (value) => { response.writeHead(200, { "Content-Type": "application/json" }); response.end(JSON.stringify(value)); };
-    if (request.url === "/provider") {
-      answer({
-        all: [
-          { id: "opencode", name: "OpenCode Zen", source: "custom", env: [], models: { free: model("free", 0) } },
-          { id: "acme", name: "Acme", source: signed() ? "api" : "custom", env: ["ACME_KEY"], models: { a1: model("a1", 1), a2: model("a2", 1) } },
-        ],
-        connected: signed() ? ["opencode", "acme"] : ["opencode"],
-      });
-    } else if (request.url === "/provider/auth") {
-      answer({ acme: [{ type: "api", label: "Acme key", prompts: [{ type: "text", key: "tenant", message: "Tenant" }] }] });
-    } else response.writeHead(404).end();
-  }).listen(port, "127.0.0.1", () => console.log(`opencode server listening on http://127.0.0.1:${port}`));
-}
-
-// Clack-style prompts on the private terminal Lunar opens.
-function terminalLogin() {
-  if (!process.stdin.isTTY) { log("login without a terminal"); process.exit(1); }
-  process.stdin.setRawMode(true);
-  let typed = "";
-  let answered = 0;
-  process.stdin.on("data", (data) => {
-    typed += data;
-    if (!typed.includes("\r")) return;
-    const value = typed.slice(0, typed.indexOf("\r"));
-    typed = "";
-    if (answered++ === 0) {
-      log(`tenant ${value}`);
-      process.stdout.write("◇  Tenant\r\n│\r\n◆  Enter your API key\r\n│  _\r\n└\r\n");
-      return;
-    }
-    if (value === "fixture-key") signIn();
-    process.stdout.write("◇  Enter your API key\r\n└  Done\r\n", () => process.exit(value === "fixture-key" ? 0 : 1));
+  const model = (id, providerID, cost) => ({
+    id, providerID, name: id.toUpperCase(), enabled: true, cost: [{ input: cost, output: cost }],
   });
-  process.stdout.write("┌  Add credential\r\n│\r\n◆  Tenant\r\n│  _\r\n└\r\n");
+  const server = createServer(async (request, response) => {
+    const expected = Buffer.from(`opencode:${process.env.OPENCODE_PASSWORD}`).toString("base64");
+    if (request.headers.authorization !== `Basic ${expected}`) { response.writeHead(401).end(); return; }
+    const send = (value, status = 200) => response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(value));
+    const data = (value) => send({ data: value });
+    switch (request.url) {
+      case "/api/experimental/migration/v1":
+        return send({ status: "completed" });
+      case "/api/plugin":
+        return data([{ id: "acme" }]);
+      case "/api/provider":
+        return data([{ id: "opencode", name: "OpenCode Zen" }, ...(signed() ? [{ id: "acme", name: "Acme" }] : [])]);
+      case "/api/model":
+        return data([model("free", "opencode", 0), model("a1", "acme", 1), model("a2", "acme", 1)]);
+      case "/api/integration":
+        return data([{ id: "acme", name: "Acme", connections: signed() ? [{ type: "credential" }] : [],
+          methods: [{ id: "key", type: "key", label: "Acme key", form: [{ type: "string", key: "tenant", title: "Tenant", required: true }] }] }]);
+      case "/api/integration/acme/connect/key": {
+        if (request.method !== "POST") return send({}, 405);
+        let body = "";
+        for await (const chunk of request) body += chunk;
+        const { key, answer } = JSON.parse(body);
+        log(`tenant ${answer.tenant}`);
+        if (key !== "fixture-key") return send({}, 400);
+        signIn();
+        return data({});
+      }
+      default:
+        return send({}, 404);
+    }
+  });
+  server.listen(port, "127.0.0.1", () => console.log(`server listening on http://127.0.0.1:${server.address().port}`));
 }

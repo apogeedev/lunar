@@ -1,4 +1,4 @@
-package opencode2
+package opencode
 
 import (
 	"context"
@@ -71,7 +71,7 @@ func profileEnv(env Env, cwd string) (Env, string, error) {
 		}
 		dir = filepath.Dir(db)
 	}
-	return env, filepath.Join(dir, ".lunar-opencode2-start.lock"), nil
+	return env, filepath.Join(dir, ".lunar-opencode-start.lock"), nil
 }
 
 // OpenCode 2.5.1 races on schema creation and legacy import. Inspection and
@@ -125,7 +125,7 @@ func startProfileServer(ctx context.Context, env Env, lockPath string) (*Server,
 		case "required", "running":
 		default:
 			srv.Close()
-			return nil, errors.New("opencode2: profile migration failed")
+			return nil, errors.New("opencode: profile migration failed")
 		}
 		select {
 		case <-wait.Done():

@@ -21,7 +21,7 @@ while [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done
 cat > "$out" <<'END'
 #!/bin/sh
 mkdir -p "$HOME/.opencode/bin"
-printf '#!/bin/sh\necho 1.19.6\n' > "$HOME/.opencode/bin/opencode"
+printf '#!/bin/sh\necho 2.5.1\n' > "$HOME/.opencode/bin/opencode"
 chmod +x "$HOME/.opencode/bin/opencode"
 END
 `,
@@ -64,7 +64,7 @@ END
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o := found.Runtimes[0]; o.Path != filepath.Join(m.home, ".opencode/bin/opencode") || o.Version != "1.19.6" || o.State == remote.StateMissing {
+	if o := found.Runtimes[0]; o.Path != filepath.Join(m.home, ".opencode/bin/opencode") || o.Version != "2.5.1" || o.State == remote.StateMissing {
 		t.Errorf("agents would get %+v", o)
 	}
 	if st := l.of(run.ID); st == nil || st.EndReason != "" || st.State != remote.RunReady {

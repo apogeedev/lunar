@@ -170,7 +170,7 @@ func detectOne(ctx context.Context, spec Spec, opts Options) Row {
 		}
 		row.Version.State, row.Version.Value = judge(out, spec.Floor)
 	}()
-	if !opts.SkipAuth {
+	if !opts.SkipAuth && spec.parseAuth != nil {
 		out, err := run(ctx, path, spec.AuthArgs, env, opts.Timeout)
 		if isTimeout(err) {
 			row.Auth.State = AuthTimeout

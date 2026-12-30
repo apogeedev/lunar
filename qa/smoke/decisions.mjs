@@ -84,7 +84,7 @@ journey: try {
   };
 
   const option = (label, description) => ({ label, description });
-  const questions = (id) => ({ question: [{ id, sessionID: "ses_1", questions: [
+  const questions = (id) => ({ question: [{ id, questions: [
     { header: "Store", question: "Which store?", options: [option("Alpha", "the first"), option("Beta", "the second"), option("Gamma", "")] },
     { header: "Parts", question: "Which parts?", multiple: true, options: [option("One", ""), option("Two, too", ""), option("Three", "")] },
     { header: "Name", question: "What name?", options: [option("Short", "")] },
@@ -139,22 +139,22 @@ journey: try {
   await submit.dblclick();
   check("the recap shows the confirmed answers", await shows(view.getByText("Answered question")) && await gone(form));
   const sent = await one.log();
-  check("delivered once, in order, to this run's request", sent.length === 1 && sent[0].path === "/question/que_1/reply" &&
-    JSON.stringify(sent[0].body.answers) === JSON.stringify([["Beta"], ["One", "Three", "Two, too and One, more"], [long]]), JSON.stringify(sent));
+  check("delivered once, in order, to this run's request", sent.length === 1 && sent[0].path === "/form/que_1/reply" &&
+    JSON.stringify(sent[0].body.answer) === JSON.stringify({ 0: "Beta", 1: ["One", "Three", "Two, too and One, more"], 2: long }), JSON.stringify(sent));
   check("the other run was told nothing", (await two.log()).length === 0);
   await page.reload();
   check("the recap survives reload", await shows(view.getByText("✓ Beta")) && await shows(view.getByText(`Answer: ${long}`)) && await shows(view.getByText("Answer: Two, too and One, more")));
   check("with no choices invented from text", (await view.getByText("✓ Two, too").count()) === 0);
 
   step("Permission");
-  const permission = (id, command, always) => ({ permission: [{ id, sessionID: "ses_1", permission: "bash", patterns: [command], metadata: { command }, always }] });
+  const permission = (id, command, always) => ({ permission: [{ id, command, save: always }] });
   await one.ask(permission("per_1", "rm -rf build", ["rm *"]));
   check("tool permission shows its command", await shows(form.getByRole("heading", { name: "Tool permission" })) && await shows(form.getByText("rm -rf build")));
   check("pinned above the prompt box", (await panel.evaluate((n) => getComputedStyle(n).position)) === "sticky");
   check("with exactly the offered choices", (await form.locator("button").allTextContents()).join() === "Allow once,Always allow,Reject");
   await form.getByRole("button", { name: "Allow once" }).focus();
   await page.keyboard.press("Enter");
-  check("the keyboard answers it", await shows(view.getByText("Tool permission · allowed once")) && (await one.log()).at(-1).body.reply === "once");
+  check("the keyboard answers it", await shows(view.getByText("Tool permission · allowed once")) && (await one.log()).at(-1).body.decision === "once");
   await one.ask(permission("per_2", "git push", []));
   check("no broader grant unless offered", await shows(form.getByText("git push")) && (await form.locator("button").allTextContents()).join() === "Allow once,Reject");
 
@@ -182,8 +182,8 @@ journey: try {
   check("deny reaches it", await shows(view.getByText("Tool permission · rejected")));
 
   step("Results that confirm nothing");
-  const asked = (id) => ({ question: [{ id, sessionID: "ses_1", tool: { callID: id }, questions: [{ question: `Store ${id}?`, options: [option("Alpha", "")] }] }] });
-  const completed = (id, answers) => ({ parts: [{ id: `prt_${id}`, type: "tool", callID: id, tool: "question", state: { status: "completed", metadata: { answers } } }] });
+  const asked = (id) => ({ question: [{ id, tool: id, questions: [{ question: `Store ${id}?`, options: [option("Alpha", "")] }] }] });
+  const completed = (id, answers) => ({ parts: [{ id, state: { status: "completed", metadata: { answers } } }] });
   const last = view.locator("article.request").last();
   for (const [id, answers] of [["que_empty", []], ["que_other", [["Elsewhere", "and more"]]]]) {
     await one.ask(asked(id));
@@ -196,7 +196,7 @@ journey: try {
 
   step("A result that arrives after the acknowledgment");
   const answerAlpha = async (id, multiple) => {
-    await one.ask({ question: [{ id, sessionID: "ses_1", tool: { callID: id }, questions: [{ question: `Store ${id}?`, multiple, options: [option("Alpha", ""), option("Beta", "")] }] }] });
+    await one.ask({ question: [{ id, tool: id, questions: [{ question: `Store ${id}?`, multiple, options: [option("Alpha", ""), option("Beta", "")] }] }] });
     await shows(form.getByText(`Store ${id}?`));
     await form.getByRole(multiple ? "checkbox" : "radio", { name: "Alpha" }).check();
     if (multiple) await form.locator(".custom-text").fill("Alpha");
@@ -217,7 +217,7 @@ journey: try {
   step("A question tool that fails with no answer acknowledged");
   await one.ask(asked("que_fail"));
   await shows(form.getByText("Store que_fail?"));
-  await one.ask({ parts: [{ id: "prt_fail", type: "tool", callID: "que_fail", tool: "question", state: { status: "error", error: "boom" } }] });
+  await one.ask({ parts: [{ id: "que_fail", state: { status: "error", error: { message: "boom" } } }] });
   const failedTool = async () => await shows(last.getByText("Question · not confirmed")) && await shows(last.getByText("OpenCode reported an error for this question."));
   check("is recorded as unconfirmed", await shows(last.getByText("Store que_fail?")) && await failedTool());
   await page.reload();
@@ -234,13 +234,13 @@ journey: try {
   await page.reload();
   check("and still is after reload", await lost() && (await last.locator(".chosen").count()) === 0 && await gone(form));
   const repeat = await api(`/api/runs/${one.id}/requests/que_lost`, { answers: [{ selected: ["Alpha"] }] });
-  check("with nothing delivered twice", repeat.error === "stale" && (await one.log()).filter((entry) => entry.path === "/question/que_lost/reply").length === 1, JSON.stringify(repeat));
+  check("with nothing delivered twice", repeat.error === "stale" && (await one.log()).filter((entry) => entry.path === "/form/que_lost/reply").length === 1, JSON.stringify(repeat));
   await one.ask(completed("que_lost", [["Alpha"]]));
   check("a later result confirms it", await shows(last.getByText("Answered question")) && await shows(last.getByText("✓ Alpha")));
 
   step("Two tabs, and an older response still on its way");
-  const store1 = (id) => ({ question: [{ id, sessionID: "ses_1", questions: [{ question: `Store ${id}?`, options: [option("Alpha", "")] }] }] });
-  const deliveries = async (id) => (await one.log()).filter((entry) => entry.path === `/question/${id}/reply`).length;
+  const store1 = (id) => ({ question: [{ id, questions: [{ question: `Store ${id}?`, options: [option("Alpha", "")] }] }] });
+  const deliveries = async (id) => (await one.log()).filter((entry) => entry.path === `/form/${id}/reply`).length;
   // Lunar takes the first tab's older answer at once and only its response is
   // kept back; the newer answer is kept from reaching Lunar until released.
   const held = new Map();

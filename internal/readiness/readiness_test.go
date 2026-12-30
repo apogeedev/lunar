@@ -56,16 +56,31 @@ func fakeOpenCode() {
 	}
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		note(r.Method + " " + r.URL.Path)
-		fmt.Fprint(w, `{"all":[
-			{"id":"opencode","name":"OpenCode","source":"custom","models":{"free-a":{"name":"Free A","cost":{"input":0,"output":0}}}},
-			{"id":"openai","name":"OpenAI","source":"api","models":{"gpt":{"name":"GPT","variants":{"high":{},"low":{}}}}}],
-			"connected":["opencode"`+os.Getenv("OPENCODE_CONNECTED")+`]}`)
+		switch r.URL.Path {
+		case "/api/experimental/migration/v1":
+			fmt.Fprint(w, `{"status":"completed"}`)
+		case "/api/plugin", "/api/integration":
+			fmt.Fprint(w, `{"data":[{}]}`)
+		case "/api/provider":
+			providers := ""
+			if os.Getenv("OPENCODE_CONNECTED") != "" {
+				providers = `,{"id":"openai","name":"OpenAI"}`
+			}
+			fmt.Fprint(w, `{"data":[{"id":"opencode","name":"OpenCode"}`+providers+`]}`)
+		case "/api/model":
+			fmt.Fprint(w, `{"data":[
+              {"id":"free-a","providerID":"opencode","name":"Free A","enabled":true,"cost":[{"input":0,"output":0}]},
+              {"id":"gpt","providerID":"openai","name":"GPT","enabled":true,"variants":[{"id":"high"},{"id":"low"}]}
+            ]}`)
+		default:
+			http.NotFound(w, r)
+		}
 	})
 	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
 	if err != nil {
 		os.Exit(1)
 	}
-	fmt.Println("opencode server listening on http://127.0.0.1:" + port)
+	fmt.Println("server listening on http://" + ln.Addr().String())
 	http.Serve(ln, nil)
 }
 
@@ -112,8 +127,7 @@ login) echo "Logged in using ChatGPT";;
 app-server) LUNAR_FAKE=codex exec "$SELF";;
 esac`)
 	h.cli("opencode", `case "$1" in
---version) echo 1.20.0;;
-auth) printf '┌  Credentials ~/x\n│\n●  OpenAI api\n│\n└  1 credentials\n';;
+--version) echo 2.5.1;;
 serve) LUNAR_FAKE=opencode OPENCODE_CONNECTED="${CONNECTED-,\"openai\"}" exec "$SELF" "$@";;
 esac`)
 	h.file("claude-models", `{"value":"opus","displayName":"Opus","supportedEffortLevels":["low","high"]}`)
@@ -180,7 +194,7 @@ func TestReady(t *testing.T) {
 	asked, _ := os.ReadFile(filepath.Join(h.dir, "asked"))
 	for _, line := range strings.Fields(strings.ReplaceAll(string(asked), " ", "_")) {
 		switch line {
-		case "initialize", "initialized", "model/list", "GET_/provider":
+		case "initialize", "initialized", "model/list", "GET_/api/experimental/migration/v1", "GET_/api/plugin", "GET_/api/provider", "GET_/api/model", "GET_/api/integration":
 		default:
 			t.Errorf("a runtime was asked %q", line)
 		}
@@ -198,7 +212,7 @@ func TestStatesAreIndependent(t *testing.T) {
 		{"signed out", "claude", `[ "$1" = --version ] && echo 2.1.400 || { echo '{"loggedIn":false}'; exit 1; }`, remote.StateSignedOut, ""},
 		{"unreadable version", "codex", `echo nonsense`, remote.StateUnknown, remote.ReasonVersion},
 		{"unreadable sign-in", "codex", `[ "$1" = --version ] && echo 0.180.0 || echo nonsense`, remote.StateUnknown, remote.ReasonAuth},
-		{"crash", "opencode", `[ "$1" = --version ] && echo 1.20.0 || exit 3`, remote.StateUnknown, remote.ReasonAuth},
+		{"crash", "opencode", `[ "$1" = --version ] && echo 2.5.1 || exit 3`, remote.StateUnknown, remote.ReasonAuth},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -222,7 +236,7 @@ func TestTimeouts(t *testing.T) {
 	h := newHost(t)
 	h.cli("claude", `sleep 60`)
 	h.cli("codex", `[ "$1" = --version ] && { echo 0.180.0; exit; }; sleep 60`)
-	h.cli("opencode", `case "$1" in --version) echo 1.20.0;; auth) echo;; *) sleep 60;; esac`)
+	h.cli("opencode", `case "$1" in --version) echo 2.5.1;; *) sleep 60;; esac`)
 	h.cli("tmux", `sleep 60`)
 	began := time.Now()
 	r := Check(context.Background(), Options{Env: h.env, timeout: 2 * time.Second, slow: 2 * time.Second})
@@ -270,7 +284,7 @@ func TestMissingThings(t *testing.T) {
 // TestFreeAccessIsNoAccount and a relay that cannot run a runtime.
 func TestFreeAccessAndUnserved(t *testing.T) {
 	h := newHost(t)
-	h.cli("opencode", `case "$1" in --version) echo 1.20.0;; auth) echo "└  0 credentials";; serve) LUNAR_FAKE=opencode exec "$SELF" "$@";; esac`)
+	h.cli("opencode", `case "$1" in --version) echo 2.5.1;; serve) LUNAR_FAKE=opencode exec "$SELF" "$@";; esac`)
 	r := Check(context.Background(), Options{Env: h.env, Only: []string{"claude", "opencode"}})
 	if s := runtimeOf(t, r, "opencode"); s.State != remote.StateSignedOut || len(s.Models.Items) != 1 || !s.Models.Items[0].Free {
 		t.Errorf("free access: %+v", s)

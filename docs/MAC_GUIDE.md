@@ -142,7 +142,7 @@ Lunar does not include tmux or any agent. Install them yourself:
 
 - `tmux` 3.2 or newer, for every agent run (3.8 or newer is better for Codex)
 - one or more agent command line tools: Claude Code (`claude`), Codex (`codex`) or
-  OpenCode (`opencode`)
+  OpenCode 2.5.1 or newer (`opencode`)
 
 Settings > Runtimes lists each agent with its state: "Not installed", "Update
 required", "Signed out", "Ready" or a failed check. "Install" opens the tool's own
@@ -150,6 +150,14 @@ install instructions. "Sign in" shows "Open sign-in", which opens the tool's sig
 page in your default browser; finish there and come back, and Lunar checks again.
 The agents use their own sign-ins and settings, the same as in a terminal. These
 are shared by every profile, not kept per profile.
+
+### Moving to OpenCode 2
+
+OpenCode 2 replaces OpenCode 1. Run `opencode upgrade --major` in a terminal,
+then choose **Check again** in Settings. If your version lacks that flag,
+remove OpenCode 1 with its installer or package manager, then run
+`curl -fsSL https://opencode.ai/v2/install | bash`. End any live OpenCode 1
+run and start a new run. Completed transcripts remain available.
 
 ### When a tool shows as not installed
 

@@ -1,7 +1,7 @@
 # Run agents on SSH machines
 
 Lunar.app and the browser UI served by `lunar` can run Claude Code, Codex and
-OpenCode in an existing directory on a Linux machine. The board and synchronized
+OpenCode 2.5.1 or newer in an existing directory on a Linux machine. The board and synchronized
 conversation history stay on the computer running Lunar. Each profile has its
 own supervised relay and tmux namespace on each saved machine. Folders on that
 machine share the namespace. With the browser CLI, the board's data directory
@@ -94,6 +94,12 @@ machine afterward.
 | Claude Code | Claude subscription or Anthropic Console, with browser authorization | `claude auth login --claudeai` or `claude auth login --console` |
 | Codex | ChatGPT device code or OpenAI API key | `codex login --device-auth`, or the displayed terminal instructions for browser login |
 | OpenCode | Provider choice and supported API key and OAuth flows | `opencode auth login`, or the displayed provider-specific command |
+
+Lunar's SSH setup installs OpenCode 2.5.1 when OpenCode is missing. OpenCode 2
+replaces OpenCode 1. To move an existing installation, SSH into the machine,
+run `opencode upgrade --major`, then check readiness again in Lunar. If the
+installed version lacks that flag, remove it with its installer or package manager
+and run `curl -fsSL https://opencode.ai/v2/install | bash` on the machine.
 
 For a provider that redirects to a loopback callback, use Lunar's displayed
 terminal instructions, including the local port forward when shown. Lunar has

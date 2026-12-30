@@ -682,12 +682,12 @@ still work. All others fail as above, with nothing done, and none is put off.
 Both are in the relay's `journal.db`, by run, and so belong to one profile on one machine.
 The run's token is in neither.
 
-The ordinary relay registers OpenCode in `cmd/lunar-relay/adapters.go`.
+The ordinary relay supports OpenCode 2.5.1 or newer and registers it in `cmd/lunar-relay/adapters.go`.
 Each conversation runs its own authenticated loopback server in the target
 directory using the SSH account's OpenCode configuration. The relay keeps
 the server credential and adapter state under `runs/opencode/<run>/` in
-the profile's private state directory and removes them after final transcript
-collection.
+the profile's private state directory. Final transcript collection removes the
+credential and retains the API version marker and session ID.
 
 The ordinary relay also registers Codex in `cmd/lunar-relay/adapters.go`.
 
@@ -737,7 +737,7 @@ them. The methods were checked against the vendors' pages on 21 December 2026:
 | --- | --- | --- |
 | Claude Code | `https://claude.ai/install.sh` | `claude update`, or npm for a copy of npm |
 | Codex | `https://chatgpt.com/codex/install.sh` | The same, or npm for a copy of npm |
-| OpenCode | `https://opencode.ai/install --version <floor> --no-modify-path` | The same. Without a version it would install OpenCode 2, which Lunar has not been measured with |
+| OpenCode | `https://opencode.ai/v2/install --version 2.5.1 --no-modify-path` | The v2 installer or the owning package manager. For OpenCode 1 the relay gives manual migration steps |
 | tmux | `apt-get install tmux=<version>`, after `apt-get update` | The same, unless agents run in it |
 
 - The installers are for the user alone and need no privileges. They are downloaded

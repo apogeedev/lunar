@@ -356,7 +356,7 @@ func TestSSHSignInFailures(t *testing.T) {
 		s = p.begin("opencode", "opencode.login")
 		p.answer(s, p.reaches(s.ID, "providers", asks("choice")), "openai")
 		p.answer(s, p.reaches(s.ID, "methods", asks("choice")), "0")
-		fails(s, "unsupported_callback", &sshTerminal{"ssh -L 1455:localhost:1455 lab", "opencode auth login --provider openai"})
+		fails(s, "unsupported_callback", &sshTerminal{"ssh -L 1455:localhost:1455 lab", "opencode auth login --method browser -- openai"})
 	}
 	if strings.Contains(p.events.String(), "http://localhost") {
 		t.Error("a page on the machine's loopback was shown")
@@ -364,7 +364,7 @@ func TestSSHSignInFailures(t *testing.T) {
 	p.write("opencode.mode", "unknown")
 	s = p.begin("opencode", "opencode.login")
 	p.answer(s, p.reaches(s.ID, "providers", asks("choice")), "acme")
-	fails(s, "unsupported_step", &sshTerminal{"ssh lab", "opencode auth login"})
+	fails(s, "unsupported_step", &sshTerminal{"ssh lab", "opencode auth login --method acme-oauth -- acme"})
 
 	// The one method that needs a browser on the machine is for a terminal.
 	var m sshSignInMethods

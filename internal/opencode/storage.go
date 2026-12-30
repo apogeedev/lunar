@@ -1,4 +1,4 @@
-package opencode2
+package opencode
 
 import (
 	"context"
@@ -21,8 +21,7 @@ const (
 
 var storageKeys = [...]string{"XDG_DATA_HOME", "OPENCODE_DB", "OPENCODE_DISABLE_CHANNEL_DB"}
 
-// The pane records its storage at exec time. The record also matches the one
-// written by OpenCode 1 runs. Older runs without it use Lunar's environment.
+// The pane records its storage at exec time. Runs without that record use Lunar's environment.
 func (a *Adapter) storage(runID string) []string {
 	noted, err := os.ReadFile(filepath.Join(a.runDir(runID), "storage"))
 	values := strings.Split(string(noted), "\x00")
@@ -50,7 +49,7 @@ func (a *Adapter) readServer(ctx context.Context, run runs.Run) (*Server, func()
 		values[key] = value
 	}
 	if values["OPENCODE_DB"] == ":memory:" {
-		return nil, nil, errors.New("opencode2: session storage was in memory")
+		return nil, nil, errors.New("opencode: session storage was in memory")
 	}
 	data := values["XDG_DATA_HOME"]
 	if data == "" {
@@ -70,7 +69,7 @@ func (a *Adapter) readServer(ctx context.Context, run runs.Run) (*Server, func()
 	// Standalone serve has no managed-service restart continuity. Use a
 	// disposable config and home as 2.5.1 has no OPENCODE_PURE switch.
 	// Disable scheduled turns explicitly, including those in the stored DB.
-	profile, err := os.MkdirTemp("", "lunar-opencode2-read-")
+	profile, err := os.MkdirTemp("", "lunar-opencode-read-")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -107,7 +106,7 @@ func (s *Server) storedSession(ctx context.Context, id string) (sessionInfo, err
 	var info sessionInfo
 	err := dataCall(ctx, s, http.MethodGet, sessionPath(id), nil, &info)
 	if err == nil && info.ID != id {
-		err = errors.New("opencode2: server returned a different stored session")
+		err = errors.New("opencode: server returned a different stored session")
 	}
 	return info, err
 }

@@ -56,6 +56,8 @@ func updateRuntime(ctx context.Context, id string, opts runtimes.Options, flows 
 	switch {
 	case !installed:
 		res.State = runtimes.UpdateNotInstalled
+	case runtimes.OpenCodeLegacy(row.Version.Value) || st.Event.Reason == "major_upgrade_required":
+		res.State, res.Guidance = runtimes.UpdateManual, runtimes.OpenCodeMigrationGuidance
 	case completed && outdated:
 		res.State, res.Guidance = runtimes.UpdateStillOutdated, runtimes.GuidanceFor(id, row.Install.Path, true)
 	case st.Event.Kind == onboarding.EventSuccess:

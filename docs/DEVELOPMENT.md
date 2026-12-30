@@ -89,7 +89,10 @@ Native input, panels and activation require a separately agreed operator
 session and `make qa-mac-interactive`. See
 [qa/smoke/README.md](../qa/smoke/README.md) and
 [qa/desktop/README.md](../qa/desktop/README.md). `make integration` checks
-onboarding, and the OpenCode adapter, against the installed CLIs; see
+onboarding and the OpenCode adapter against the installed CLIs. Use a private
+`npm install --prefix <disposable-dir> @opencode/cli@2.5.1` for OpenCode checks,
+put its `node_modules/.bin` first on PATH and use a disposable HOME and XDG
+config, data, state and cache directories. See
 [qa/smoke/README.md](../qa/smoke/README.md).
 `LUNAR_CLAUDE_E2E=1 go test ./internal/claude` also drives the installed `claude`
 through a conversation, against a local stand-in for the model, in a disposable

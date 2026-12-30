@@ -310,8 +310,10 @@ function describeTool(row, machine) {
   const kind = ACTIONS[state];
   // A tool that Lunar cannot install, such as ps, can only be checked again.
   const offered = (kind === "install" || kind === "update") && !CHANGEABLE.includes(row.id) ? "check" : kind;
+  const authStatus = state === "timeout" ? "Sign-in check timed out" : "Sign-in check failed";
+  const status = row.reason === "auth" && (state === "timeout" || state === "unknown") ? authStatus : READINESS[state];
   return {
-    id: row.id, name, state, status: READINESS[state], reason: row.reason ?? "", message: rowMessage({ ...row, state }, name),
+    id: row.id, name, state, status, reason: row.reason ?? "", message: rowMessage({ ...row, state }, name),
     version: row.version ?? "", floor: row.floor ?? "", path: row.path ?? "",
     action: offered ? { kind: offered, machine, tool: row.id } : null,
   };

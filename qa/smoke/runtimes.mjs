@@ -204,9 +204,9 @@ try {
     }
     const dir = join(data, "runs/opencode", run);
     const { port, session } = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
-    const auth = Buffer.from(`lunar:${readFileSync(join(dir, "password"), "utf8")}`).toString("base64");
-    const messages = await (await fetch(`http://127.0.0.1:${port}/session/${session}/message`, { headers: { Authorization: `Basic ${auth}` } })).json();
-    return messages.some((m) => m.info.time.completed && m.parts.some((p) => p.text === text));
+    const auth = Buffer.from(`opencode:${readFileSync(join(dir, "password"), "utf8")}`).toString("base64");
+    const { data: messages } = await (await fetch(`http://127.0.0.1:${port}/api/session/${session}/message?order=desc&limit=200`, { headers: { Authorization: `Basic ${auth}` } })).json();
+    return messages.some((m) => m.time.completed && m.content?.some((p) => p.text === text));
   };
   const end = async (run) => {
     await conversation.getByRole("button", { name: "End session" }).click();
@@ -264,6 +264,7 @@ try {
   for (const id of ids) {
     const name = NAMES[id];
     const title = `Card for ${name}`;
+    const toolTimeout = id === "opencode" ? 45000 : 20000;
     const work = await card(title, columns[id]);
     standIn.toolCommand = `bdd prime >/dev/null && bdd show ${work}`;
 
@@ -377,7 +378,7 @@ try {
     check("until its result", await until(async () => {
       doubted ||= await decision.getByText("Couldn’t confirm this answer").isVisible();
       return received.at(-1).output?.includes("waited-for");
-    }, 20000) && await idle());
+    }, toolTimeout) && await idle());
     check("and the answer is not called unconfirmed", !doubted);
 
     step(`${name}: a broader grant`);
@@ -389,7 +390,7 @@ try {
     console.log(`       offered: ${(await choices.allTextContents()).join(" | ")}`);
     // Lunar puts Codex's own after Yes and No.
     await choices.nth(id === "codex" ? 2 : 1).click();
-    check("it runs the tool", await until(() => received.at(-1).output?.includes(version), 20000) && await idle(), pane(run));
+    check("it runs the tool", await until(() => received.at(-1).output?.includes(version), toolTimeout) && await idle(), pane(run));
     const asks = (await eventsOf(run)).filter((e) => e.kind === "request").length;
     const turnsBefore = received.length;
     const resultsBefore = (await eventsOf(run)).filter((e) => e.kind === "tool_result").length;
@@ -401,7 +402,7 @@ try {
       return results.length > resultsBefore && status.payload.state === "idle" && status.seq > results.at(-1).seq;
     };
     await say("Again TOOL");
-    check("and the same command is not asked about again", await until(() => received.length === turnsBefore + 2 && received.at(-1).output?.includes(version), 20000)
+    check("and the same command is not asked about again", await until(() => received.length === turnsBefore + 2 && received.at(-1).output?.includes(version), toolTimeout)
       && await until(turnOver, 20000) && await idle()
       && (await eventsOf(run)).filter((e) => e.kind === "request").length === asks, pane(run));
     standIn.toolCommand = shown;
@@ -552,11 +553,12 @@ try {
     }, changed);
     check("its reply is complete, with Lunar stopped, before the kill", finished);
     await page.reload();
-    check("the conversation becomes read-only", await until(async () => (await state.getAttribute("data-state")) === "ended", 15000) && await until(async () => (await box.count()) === 0));
+    check("the interrupted conversation becomes read-only", await until(async () => (await state.getAttribute("data-state")) === "interrupted", 15000) && await until(async () => (await box.count()) === 0));
     check("with its transcript", await shows(reading.getByText("Last words here")));
     check("and the reply Lunar had not read, once", await shows(reading.getByText(unseen), 20000)
       && (await reading.getByText(unseen).count()) === 1, await reading.textContent());
-    check("only its rail entry goes", (await railItem(run).count()) === 0 && (await railItem(other.run).count()) === 1);
+    check("only its rail entry shows Interrupted", await railItem(run).getAttribute("data-state") === "interrupted" &&
+      (await railItem(other.run).count()) === 1 && await railItem(other.run).getAttribute("data-state") !== "interrupted");
     check("the other session is live", pane(other.run) !== "(no pane)" && (await viewOf(other.run)).run.state === "ready");
     if (changed) await restart();
     const again = await launch(gone, id, main, "A fresh start");

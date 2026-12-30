@@ -69,7 +69,7 @@ const runtimeSnapshot = () => ({
     },
     {
       id: "opencode", name: "OpenCode", executable: "opencode",
-      install: { state: "missing" }, version: { state: "unavailable", floor: "1.19.6" },
+      install: { state: "missing" }, version: { state: "unavailable", floor: "2.5.1" },
       auth: { state: "unknown" }, models: { state: "not_probed", groups: [] },
     },
   ],

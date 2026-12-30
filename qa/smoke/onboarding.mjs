@@ -131,7 +131,7 @@ try {
   check("after a restart earlier sign-ins are Ready", await status("claude", "Ready") && await status("codex", "Ready"));
   check("the interrupted one is still signed out", await status("opencode", "Signed out"));
 
-  step("OpenCode through the private terminal");
+  step("OpenCode through the private server");
   await click("Sign in OpenCode");
   await click("Open sign-in");
   await click("Acme");
@@ -143,7 +143,7 @@ try {
   await click("Submit");
   check("OpenCode becomes Ready", await status("opencode", "Ready"));
   check("only the signed-in provider's models are listed", await row("opencode").locator("li.pill").count() === 2);
-  check("the declared field reached the terminal", log().includes("opencode tenant example-tenant"));
+  check("the declared field reached the integration", log().includes("opencode tenant example-tenant"));
   check("every banner is gone", await banner().isHidden());
 
   step("Restart under an open Settings tab");

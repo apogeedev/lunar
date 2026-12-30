@@ -1,4 +1,4 @@
-package opencode2
+package opencode
 
 import (
 	"context"
@@ -18,12 +18,15 @@ func (a *Adapter) CheckFork(ctx context.Context, source runs.Run, mark string) e
 	if source.RuntimeSession == "" {
 		return launch.ErrNativeUnavailable
 	}
+	if _, err := a.state(source.ID); err != nil {
+		return errors.Join(launch.ErrNativeUnavailable, err)
+	}
 	read, cancel := context.WithTimeout(ctx, storageBound)
 	defer cancel()
 	srv, closeServer, err := a.readServer(read, source)
 	if err == nil {
 		defer closeServer()
-		// Older OpenCode runs have no archive point in their cursor.
+		// An archive point may be absent if the pane was lost.
 		at, _ := readCursor(mark)
 		err = srv.checkSource(read, source.RuntimeSession, source.EndedAt, at.Archive)
 	}

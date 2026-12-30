@@ -1,6 +1,6 @@
 //go:build integration
 
-package opencode2
+package opencode
 
 import (
 	"context"

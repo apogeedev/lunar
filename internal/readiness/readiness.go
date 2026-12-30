@@ -128,8 +128,6 @@ func tool(id string, t runtimes.Tool, tooOld remote.ReadyState) remote.ToolStatu
 func check(ctx context.Context, id string, base runtimes.Options, opts Options) remote.RuntimeStatus {
 	base.Only = []string{id}
 	base.ProbeModels = true
-	// OpenCode's own list does not tell its free access from an account.
-	base.SkipAuth = id == "opencode"
 	row := runtimes.Detect(ctx, base).Runtimes[0]
 	st := remote.RuntimeStatus{ID: row.ID, Name: row.Name, Path: clipPath(row.Install.Path), Version: clip(row.Version.Value),
 		Floor: row.Version.Floor, Served: opts.Served != nil && opts.Served(id),

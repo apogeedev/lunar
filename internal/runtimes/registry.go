@@ -5,7 +5,6 @@ package runtimes
 
 import (
 	"encoding/json"
-	"regexp"
 	"strings"
 	"time"
 )
@@ -34,6 +33,8 @@ type Spec struct {
 	parseMethod func(out string) string
 }
 
+const openCodeFloor = "2.5.1"
+
 // Registry lists the supported CLIs in display order.
 func Registry() []Spec {
 	return []Spec{
@@ -55,10 +56,8 @@ func Registry() []Spec {
 			parseMethod: parseCodexMethod,
 		},
 		{
-			ID: "opencode", Name: "OpenCode", Executable: "opencode", Floor: "1.19.6",
+			ID: "opencode", Name: "OpenCode", Executable: "opencode", Floor: openCodeFloor,
 			VersionArgs: []string{"--version"},
-			AuthArgs:    []string{"auth", "list"},
-			parseAuth:   parseOpenCodeAuth,
 		},
 	}
 }
@@ -111,35 +110,4 @@ func parseCodexMethod(out string) string {
 		return "apikey"
 	}
 	return ""
-}
-
-var (
-	ansiEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	// The summary is a line holding only drawing characters and the count;
-	// headings that merely contain a path never match.
-	credentialCount = regexp.MustCompile(`(?m)^[^\p{L}\p{N}]*(\d+) credentials?\s*$`)
-	// Provider credentials supplied by environment variables are listed in a
-	// second section with its own summary line.
-	environmentCount = regexp.MustCompile(`(?m)^[^\p{L}\p{N}]*(\d+) environment variables?\s*$`)
-)
-
-func parseOpenCodeAuth(out string, exitOK bool) AuthState {
-	if !exitOK {
-		return AuthUnknown
-	}
-	all := credentialCount.FindAllStringSubmatch(ansiEscape.ReplaceAllString(out, ""), -1)
-	if len(all) == 0 {
-		return AuthUnknown
-	}
-	// An environment credential counts as signed in; the free built-in
-	// provider is never listed in either section.
-	for _, m := range environmentCount.FindAllStringSubmatch(ansiEscape.ReplaceAllString(out, ""), -1) {
-		if m[1] != "0" {
-			return AuthSignedIn
-		}
-	}
-	if m := all[len(all)-1]; m[1] == "0" {
-		return AuthSignedOut
-	}
-	return AuthSignedIn
 }

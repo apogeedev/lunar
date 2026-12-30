@@ -576,6 +576,8 @@ func manualGuidance(p remote.SetupPlan) string {
 		}
 	}
 	switch p.Reason {
+	case remote.SetupOpenCodeMajor:
+		return runtimes.OpenCodeMigrationGuidance
 	case remote.SetupUnsupportedSystem:
 		return "Lunar changes tools only on supported versions of Ubuntu and Debian." + run
 	case remote.SetupNeedsRoot:

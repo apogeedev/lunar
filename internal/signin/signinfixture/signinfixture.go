@@ -147,16 +147,10 @@ func appendTo(name, line string) {
 }
 
 func openCode(args []string) {
-	switch cmd := strings.Join(args[:min(2, len(args))], " "); {
-	case cmd == "--version":
-		fmt.Println("1.19.6")
-	case cmd == "auth list":
-		fmt.Print("┌  Credentials ~/auth.json\n│\n")
-		if provider, _, ok := strings.Cut(read("opencode.account"), " "); ok {
-			fmt.Printf("●  %s oauth\n│\n", names[provider])
-		}
-		fmt.Print("└  credentials\n")
-	case args[0] == "serve":
+	switch args[0] {
+	case "--version":
+		fmt.Println("2.5.1")
+	case "serve":
 		openCodeServer(args[len(args)-1])
 	default:
 		appendTo("turns", "opencode "+strings.Join(args, " "))
@@ -168,72 +162,95 @@ var names = map[string]string{"acme": "Acme", "openai": "OpenAI"}
 func openCodeServer(port string) {
 	mode := read("opencode.mode")
 	mux := http.NewServeMux()
-	write := func(w http.ResponseWriter, v any) { json.NewEncoder(w).Encode(v) }
+	type object = map[string]any
+	write := func(w http.ResponseWriter, v any) { json.NewEncoder(w).Encode(object{"data": v}) }
 	store := func(provider, secret string) {
 		os.WriteFile(file("opencode.account"), []byte(provider+" "+secret), 0o600)
 	}
-	mux.HandleFunc("GET /provider", func(w http.ResponseWriter, r *http.Request) {
-		connected := []string{}
+	mux.HandleFunc("GET /api/experimental/migration/v1", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"completed"}`)
+	})
+	mux.HandleFunc("GET /api/plugin", func(w http.ResponseWriter, r *http.Request) {
+		write(w, []object{{"id": "fixture"}})
+	})
+	mux.HandleFunc("GET /api/provider", func(w http.ResponseWriter, r *http.Request) {
+		all := []object{}
 		if provider, _, ok := strings.Cut(read("opencode.account"), " "); ok {
-			connected = append(connected, provider)
+			all = append(all, object{"id": provider, "name": names[provider]})
 		}
-		var all []map[string]any
-		for _, id := range []string{"acme", "openai"} {
-			all = append(all, map[string]any{"id": id, "name": names[id], "source": "custom", "env": []string{},
-				"models": map[string]any{"m": map[string]any{"id": "m", "name": "M", "status": "active"}}})
-		}
-		write(w, map[string]any{"all": all, "connected": connected, "default": map[string]string{}})
+		write(w, all)
 	})
-	mux.HandleFunc("GET /provider/auth", func(w http.ResponseWriter, r *http.Request) {
-		acme := map[string]any{"type": "oauth", "label": "Acme account"}
+	mux.HandleFunc("GET /api/model", func(w http.ResponseWriter, r *http.Request) {
+		write(w, []object{})
+	})
+	mux.HandleFunc("GET /api/integration", func(w http.ResponseWriter, r *http.Request) {
+		acme := object{"id": "acme-oauth", "type": "oauth", "label": "Acme account"}
 		if mode == "unknown" {
-			acme["prompts"] = []map[string]any{{"type": "captcha", "key": "k", "message": "Pick the traffic lights"}}
+			acme["form"] = []object{{"type": "captcha", "key": "k", "required": true}}
 		}
-		write(w, map[string]any{"acme": []map[string]any{acme},
-			"openai": []map[string]any{{"type": "oauth", "label": "Browser"}, {"type": "oauth", "label": "Headless"}, {"type": "api", "label": "Manually enter API Key"}}})
+		account, _, _ := strings.Cut(read("opencode.account"), " ")
+		methods := map[string][]object{
+			"acme":   {acme},
+			"openai": {{"id": "browser", "type": "oauth", "label": "Browser"}, {"id": "headless", "type": "oauth", "label": "Headless"}, {"id": "key", "type": "key", "label": "Manually enter API Key"}},
+		}
+		all := []object{}
+		for _, id := range []string{"acme", "openai"} {
+			item := object{"id": id, "name": names[id], "methods": methods[id]}
+			if account == id {
+				item["connections"] = []object{{"type": "credential"}}
+			}
+			all = append(all, item)
+		}
+		write(w, all)
 	})
-	mux.HandleFunc("POST /provider/{id}/oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
-		var in struct{ Method int }
+	mux.HandleFunc("POST /api/integration/{id}/connect/oauth", func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ MethodID string }
 		json.NewDecoder(r.Body).Decode(&in)
 		appendTo("started", fmt.Sprintf("opencode %d", os.Getpid()))
-		out := map[string]string{"url": OpenCodePage, "method": "code", "instructions": "Paste the code"}
+		out := object{"attemptID": "attempt", "time": object{"expires": time.Now().Add(time.Minute).UnixMilli()},
+			"url": OpenCodePage, "mode": "code", "instructions": "Paste the code"}
 		switch {
-		case r.PathValue("id") == "openai" && in.Method == 0 && mode == "loopback":
-			out = map[string]string{"url": "http://localhost:1455/authorize?state=mock-state", "method": "auto"}
-		case r.PathValue("id") == "openai" && in.Method == 0:
-			out = map[string]string{"url": "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback", "method": "auto"}
+		case r.PathValue("id") == "openai" && in.MethodID == "browser" && mode == "loopback":
+			out["url"], out["mode"] = "http://localhost:1455/authorize?state=mock-state", "auto"
+		case r.PathValue("id") == "openai" && in.MethodID == "browser":
+			out["url"], out["mode"] = "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback", "auto"
 		case r.PathValue("id") == "openai":
-			out = map[string]string{"url": CodexPage, "method": "auto", "instructions": "Enter code: " + CodexCode}
+			out["url"], out["mode"], out["instructions"] = CodexPage, "auto", "Enter code: "+CodexCode
 		case mode == "evil":
 			out["url"] = "https://127.0.0.1/authorize"
 		}
 		write(w, out)
 	})
-	mux.HandleFunc("POST /provider/{id}/oauth/callback", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/integration/{id}/connect/oauth/attempt/complete", func(w http.ResponseWriter, r *http.Request) {
 		var in struct{ Code string }
 		json.NewDecoder(r.Body).Decode(&in)
-		if r.PathValue("id") == "openai" {
-			for !exists("approved") && mode == "" {
-				select {
-				case <-time.After(50 * time.Millisecond):
-				case <-r.Context().Done():
-					return
-				}
-			}
-			in.Code = Code
-		}
 		if mode != "" || in.Code != Code {
-			write(w, false)
+			http.Error(w, "rejected", http.StatusBadRequest)
 			return
 		}
 		store(r.PathValue("id"), in.Code)
-		write(w, true)
+		write(w, object{"status": "complete"})
 	})
-	mux.HandleFunc("PUT /auth/{id}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/integration/{id}/connect/oauth/attempt", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if id == "openai" && exists("approved") && mode == "" {
+			store(id, Code)
+		}
+		account, _, _ := strings.Cut(read("opencode.account"), " ")
+		status := "pending"
+		if account == id {
+			status = "complete"
+		}
+		write(w, object{"status": status})
+	})
+	mux.HandleFunc("DELETE /api/integration/{id}/connect/oauth/attempt", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /api/integration/{id}/connect/key", func(w http.ResponseWriter, r *http.Request) {
 		var in struct{ Key string }
 		json.NewDecoder(r.Body).Decode(&in)
 		store(r.PathValue("id"), in.Key)
-		write(w, true)
+		write(w, object{})
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		appendTo("turns", "opencode "+r.Method+" "+r.URL.Path)
@@ -243,6 +260,6 @@ func openCodeServer(port string) {
 	if err != nil {
 		os.Exit(1)
 	}
-	fmt.Printf("opencode server listening on http://127.0.0.1:%s\n", port)
+	fmt.Printf("server listening on http://%s\n", ln.Addr())
 	http.Serve(ln, mux)
 }

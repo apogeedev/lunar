@@ -1,4 +1,4 @@
-package opencode2
+package opencode
 
 import (
 	"cmp"
@@ -212,7 +212,7 @@ func (s *Server) pending(ctx context.Context, root string) ([]pendingRequest, er
 				break
 			}
 			if page.Cursor.Next == query.Get("cursor") {
-				return nil, errors.New("opencode2: repeated child session cursor")
+				return nil, errors.New("opencode: repeated child session cursor")
 			}
 			query = url.Values{"cursor": {page.Cursor.Next}}
 		}
@@ -250,7 +250,13 @@ func (b *batch) requests(ctx context.Context, st runState, srv *Server, l *liveR
 		if result, done := settle(ctx, st, srv, l, req, false); done {
 			b.add("resolved:"+req.ID, runs.EventResolved, result, "")
 		} else {
-			b.add("closed:"+req.ID, runs.EventResolved, resolvedPayload{ID: req.ID, Outcome: "closed"}, "")
+			provisional := resolvedPayload{ID: req.ID, Outcome: "closed"}
+			if sent, attempted := st.Sent[req.ID]; sent.Confirmed {
+				provisional = sent.resolvedPayload
+			} else if attempted {
+				provisional = resolvedPayload{ID: req.ID, Error: "Lunar sent a reply, but OpenCode has not confirmed it."}
+			}
+			b.add("closed:"+req.ID, runs.EventResolved, provisional, "")
 			closing = append(closing, req)
 		}
 	}
@@ -315,9 +321,6 @@ func settle(ctx context.Context, st runState, srv *Server, l *liveRun, req openR
 				return resolvedPayload{ID: req.ID, Outcome: "rejected"}, true
 			}
 		}
-		if sent.Confirmed {
-			return sent.resolvedPayload, true
-		}
 	}
 	if tool := req.storedTool(ctx, srv); tool != nil {
 		switch tool.State.Status {
@@ -344,7 +347,7 @@ func settle(ctx context.Context, st runState, srv *Server, l *liveRun, req openR
 			// An interrupted tool does not establish a decision.
 		}
 	}
-	if ended && sent.Confirmed {
+	if sent.Confirmed && (ended || req.MessageID == "") {
 		return sent.resolvedPayload, true
 	}
 	if ended || req.MessageID != "" {

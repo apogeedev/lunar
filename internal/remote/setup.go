@@ -81,6 +81,8 @@ const (
 	SetupMissingProgram = "missing_program"
 	// SetupOtherOwner: something that the relay does not operate installed it.
 	SetupOtherOwner = "other_owner"
+	// SetupOpenCodeMajor requires the operator to replace OpenCode 1.
+	SetupOpenCodeMajor = "opencode_major_upgrade"
 	// SetupPathTaken: a file that no installer made is in the way.
 	SetupPathTaken = "path_taken"
 	// SetupReleaseTooOld: the system's packages have only a version below Floor.

@@ -94,7 +94,7 @@ export async function startStandIn(control) {
         for (const piece of text.match(/.{1,6}/gs)) send({ role: "assistant", content: piece });
         send({}, "stop");
       },
-      tool: (command) => use("bash", { command, description: "Read the card" }),
+      tool: (command) => use("shell", { command, description: "Read the card" }),
       ask: (list) => use("question", { questions: list.map(({ id, multi, ...q }) => ({ ...q, multiple: Boolean(multi) })) }),
     };
   }
@@ -175,8 +175,11 @@ export function configureStandIn(modelURL, { home, codexHome, claudeHome }) {
   `);
   mkdirSync(join(home, ".config/opencode"), { recursive: true });
   writeFileSync(join(home, ".config/opencode/opencode.json"), JSON.stringify({
-    model: "stub/m", small_model: "stub/m", permission: { bash: "ask" },
-    provider: { stub: { npm: "@ai-sdk/openai-compatible", options: { baseURL: `${modelURL}/openai/v1`, apiKey: "k" }, models: { m: {} } } },
+    model: "stub/m",
+    permissions: [{ action: "shell", resource: "*", effect: "ask" }],
+    providers: { stub: { package: "aisdk:@ai-sdk/openai-compatible",
+      settings: { baseURL: `${modelURL}/openai/v1`, apiKey: "k" },
+      models: { m: { capabilities: { tools: true }, limit: { context: 32000, output: 2048 } } } } },
   }));
   return {
     HOME: home, CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: claudeHome,
@@ -184,5 +187,6 @@ export function configureStandIn(modelURL, { home, codexHome, claudeHome }) {
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1", DISABLE_UPDATES: "1", DISABLE_TELEMETRY: "1",
     XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"),
     XDG_CACHE_HOME: join(home, ".cache"), XDG_STATE_HOME: join(home, ".local/state"),
+    OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_AUTOUPDATE: "1",
   };
 }

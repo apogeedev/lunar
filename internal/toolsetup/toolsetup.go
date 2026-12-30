@@ -59,11 +59,9 @@ var installers = map[string]installer{
 		command: "curl -fsSL https://claude.ai/install.sh | bash"},
 	"codex": {url: "https://chatgpt.com/codex/install.sh", shell: "sh", bin: ".local/bin/codex", needs: []string{"tar"},
 		command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh"},
-	// Without a version it installs OpenCode 2, which Lunar has not been measured
-	// with.
-	"opencode": {url: "https://opencode.ai/install", shell: "bash", bin: ".opencode/bin/opencode", needs: []string{"tar"},
+	"opencode": {url: runtimes.OpenCodeInstaller, shell: "bash", bin: ".opencode/bin/opencode", needs: []string{"tar"},
 		args:    []string{"--version", openCodeVersion(), "--no-modify-path"},
-		command: "curl -fsSL https://opencode.ai/install | bash -s -- --version " + openCodeVersion()},
+		command: "curl -fsSL " + runtimes.OpenCodeInstaller + " | bash -s -- --version " + openCodeVersion()},
 }
 
 func specOf(id string) (runtimes.Spec, bool) {
@@ -381,6 +379,14 @@ func planRuntime(ctx context.Context, p *Plan, o Options) {
 	}
 
 	p.Action = remote.SetupUpdate
+	if p.Tool == "opencode" && runtimes.OpenCodeLegacy(p.Version) {
+		p.Reason = remote.SetupOpenCodeMajor
+		return
+	}
+	if p.Tool == "opencode" && row.Version.State == runtimes.VersionUnknown {
+		p.Reason = remote.SetupOtherOwner
+		return
+	}
 	if p.Tool == "opencode" && row.Version.State == runtimes.VersionSupported {
 		p.Action = remote.SetupNone // Lunar installs no later one
 		return
@@ -396,10 +402,13 @@ func planRuntime(ctx context.Context, p *Plan, o Options) {
 		}
 		useInstaller()
 	case remote.MethodNPM, remote.MethodPNPM, remote.MethodBun, remote.MethodBrew:
-		p.Package = runtimes.Package(p.Tool, runtimes.Channel(p.Method))
+		p.Package = runtimes.PackageFor(p.Tool, runtimes.Channel(p.Method), p.Path)
 		version := "@latest"
+		pnpm, bun := "pnpm add -g ", "bun add -g "
 		if p.Tool == "opencode" {
 			version = "@" + openCodeVersion()
+			pnpm += "--allow-build=@opencode/cli "
+			bun += "--trust "
 		}
 		if p.Method == remote.MethodNPM {
 			o.planNPM(ctx, p, p.Package+version, len(spec.UpdateArgs) > 0)
@@ -407,8 +416,8 @@ func planRuntime(ctx context.Context, p *Plan, o Options) {
 		}
 		p.Reason = remote.SetupOtherOwner
 		p.Commands = []string{map[string]string{
-			remote.MethodPNPM: "pnpm add -g " + p.Package + version,
-			remote.MethodBun:  "bun add -g " + p.Package + version, remote.MethodBrew: "brew upgrade " + p.Package}[p.Method]}
+			remote.MethodPNPM: pnpm + p.Package + version,
+			remote.MethodBun:  bun + p.Package + version, remote.MethodBrew: "brew upgrade " + p.Package}[p.Method]}
 	default:
 		p.Reason = remote.SetupOtherOwner
 		if p.Method != remote.MethodUnknown {

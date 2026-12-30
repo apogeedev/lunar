@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,63 +109,49 @@ esac`,
 	}
 }
 
-// OpenCode installed somewhere Lunar cannot map to a channel gets guidance
-// instead of a guessed command, and no upgrade is claimed.
-func TestUpdateEndpointOpenCodeUnknownChannel(t *testing.T) {
-	h, _ := updateHandler(t, map[string]string{"opencode": "case \"$1\" in --version) echo 1.0.0;; esac"})
+func TestUpdateEndpointOpenCode1RequiresManualMigration(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	h, bin := updateHandler(t, nil)
+	real := filepath.Join(bin, ".opencode/bin")
+	os.MkdirAll(real, 0o755)
+	if err := os.WriteFile(filepath.Join(real, "opencode"), []byte("#!/bin/sh\ncase \"$1\" in --version) echo 1.19.6;; *) touch "+marker+";; esac"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(real, "opencode"), filepath.Join(bin, "opencode")); err != nil {
+		t.Fatal(err)
+	}
 	rec := postUpdate(t, h, "opencode", true)
 	var res runtimes.UpdateResult
 	json.Unmarshal(rec.Body.Bytes(), &res)
-	if rec.Code != 200 || res.State != runtimes.UpdateManual || res.Guidance == "" || res.Row.Install.State != runtimes.Installed ||
-		strings.Contains(res.Guidance, "was updated") {
+	if rec.Code != 200 || res.State != runtimes.UpdateManual || res.Row.Version.State != runtimes.VersionOutdated ||
+		!strings.Contains(res.Guidance, "opencode upgrade --major") || !strings.Contains(res.Guidance, runtimes.OpenCodeInstaller) {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("OpenCode 1 ran a command other than --version: %v", err)
 	}
 }
 
-// A failing managed upgrade is reported as a failure naming the owning
-// manager, not as a completed update, and another Ready runtime stays usable.
-// A command that exits cleanly but leaves the CLI old is still "outdated".
-func TestUpdateEndpointOpenCodeManagedUpgrade(t *testing.T) {
-	for name, tc := range map[string]struct {
-		upgrade string
-		state   runtimes.UpdateState
-	}{
-		"failed":    {"exit 1", runtimes.UpdateManual},
-		"unchanged": {"exit 0", runtimes.UpdateStillOutdated},
+func TestUpdateEndpointOpenCodeBrewGuidance(t *testing.T) {
+	for formula, command := range map[string]string{
+		"opencode":    "brew upgrade homebrew/core/opencode",
+		"opencode-v2": "brew upgrade anomalyco/tap/opencode-v2",
 	} {
-		t.Run(name, func(t *testing.T) {
-			real := filepath.Join(t.TempDir(), "Cellar/opencode/1.0.0/bin")
+		t.Run(formula, func(t *testing.T) {
+			h, bin := updateHandler(t, nil)
+			real := filepath.Join(t.TempDir(), "Cellar", formula, "2.5.0", "bin")
 			os.MkdirAll(real, 0o755)
-			marker := filepath.Join(t.TempDir(), "ran")
-			script := "#!/bin/sh\ncase \"$1\" in --version) echo 1.0.0;; upgrade) touch " + marker + "; " + tc.upgrade + ";; esac\n"
-			os.WriteFile(filepath.Join(real, "opencode"), []byte(script), 0o755)
-			h, bin := updateHandler(t, map[string]string{
-				"codex": `case "$1" in --version) echo "codex 0.200.0";; login) echo "Logged in using ChatGPT";; esac`,
-			})
+			if err := os.WriteFile(filepath.Join(real, "opencode"), []byte("#!/bin/sh\n[ \"$1\" = --version ] && echo 2.5.0"), 0o755); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.Symlink(filepath.Join(real, "opencode"), filepath.Join(bin, "opencode")); err != nil {
 				t.Fatal(err)
 			}
 			rec := postUpdate(t, h, "opencode", true)
 			var res runtimes.UpdateResult
 			json.Unmarshal(rec.Body.Bytes(), &res)
-			if res.State != tc.state || !strings.Contains(res.Guidance, "brew upgrade opencode") || res.Row.Install.State != runtimes.Installed {
+			if res.State != runtimes.UpdateManual || !strings.Contains(res.Guidance, command) || res.Row.Version.State != runtimes.VersionOutdated {
 				t.Fatalf("%s", rec.Body)
-			}
-			if _, err := os.Stat(marker); err != nil {
-				t.Fatalf("the managed upgrade command did not run: %v", err)
-			}
-			if tc.state == runtimes.UpdateManual && (strings.Contains(res.Guidance, "was updated") ||
-				strings.Contains(res.Guidance, "did not run") || !strings.Contains(res.Guidance, "did not complete")) {
-				t.Fatalf("failure not reported as an attempted, failed upgrade: %s", res.Guidance)
-			}
-			get := httptest.NewRecorder()
-			h.ServeHTTP(get, httptest.NewRequest("GET", "http://127.0.0.1:7420/api/runtimes", nil))
-			var snap runtimes.Snapshot
-			json.Unmarshal(get.Body.Bytes(), &snap)
-			for _, r := range snap.Runtimes {
-				if r.ID == "codex" && (r.Version.State != runtimes.VersionSupported || r.Auth.State != runtimes.AuthSignedIn) {
-					t.Fatalf("codex not usable: %+v", r)
-				}
 			}
 		})
 	}
@@ -176,7 +161,7 @@ func TestUpdateEndpointOpenCodeManagedUpgrade(t *testing.T) {
 // upgrade runs with --method npm and the guidance names npm, never brew.
 func TestUpdateEndpointOpenCodeNPMLayouts(t *testing.T) {
 	for name, layout := range map[string]string{
-		"homebrew prefix": "opt/homebrew/lib/node_modules/opencode-ai/bin",
+		"homebrew prefix": "opt/homebrew/lib/node_modules/@opencode/cli/bin",
 		"custom prefix":   "npm/bin",
 	} {
 		t.Run(name, func(t *testing.T) { checkOpenCodeNPMUpdate(t, layout) })
@@ -188,7 +173,7 @@ func checkOpenCodeNPMUpdate(t *testing.T, layout string) {
 	real := filepath.Join(root, layout)
 	os.MkdirAll(real, 0o755)
 	argsFile := filepath.Join(t.TempDir(), "args")
-	script := "#!/bin/sh\ncase \"$1\" in --version) echo 1.0.0;; upgrade) echo \"$@\" > " + argsFile + "; exit 1;; esac\n"
+	script := "#!/bin/sh\ncase \"$1\" in --version) echo 2.5.0;; upgrade) echo \"$@\" > " + argsFile + "; exit 1;; esac\n"
 	os.WriteFile(filepath.Join(real, "opencode"), []byte(script), 0o755)
 	h, bin := updateHandler(t, map[string]string{
 		"codex": `case "$1" in --version) echo "codex 0.200.0";; login) echo "Logged in using ChatGPT";; esac`,
@@ -208,7 +193,7 @@ func checkOpenCodeNPMUpdate(t *testing.T, layout string) {
 	if err != nil || !strings.Contains(string(args), "upgrade --method npm") {
 		t.Fatalf("upgrade command: %q %v", args, err)
 	}
-	if res.State != runtimes.UpdateManual || !strings.Contains(res.Guidance, "npm install -g opencode-ai@latest") || strings.Contains(res.Guidance, "brew") {
+	if res.State != runtimes.UpdateManual || !strings.Contains(res.Guidance, "npm install -g @opencode/cli@latest") || strings.Contains(res.Guidance, "brew") {
 		t.Fatalf("%s", rec.Body)
 	}
 }
@@ -315,54 +300,47 @@ func TestRuntimesEndpointAuthProbeOutcomes(t *testing.T) {
 
 // The provider-aware sign-in check answers a deadline with its own code.
 func TestSignInEndpointReportsTimeoutDistinctly(t *testing.T) {
-	// A listening loopback server whose /provider never sends headers, or
-	// never finishes its body, or refuses the request.
 	provider := func(h http.HandlerFunc) string {
-		srv := httptest.NewServer(h)
-		t.Cleanup(srv.Close)
-		return `echo "listening on ` + srv.URL + `"; exec /bin/sleep 30`
-	}
-	release := make(chan struct{})
-	stall := func(r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-release:
-		}
-	}
-	// The readiness probe asks /provider first; it is answered so that the
-	// stall hits the inspection whose error reaches the endpoint.
-	secondStalls := func(partial string) string {
-		var calls atomic.Int32
-		return provider(func(w http.ResponseWriter, r *http.Request) {
-			if calls.Add(1) == 1 {
-				w.Write([]byte(`{}`))
-				return
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/experimental/migration/v1":
+				w.Write([]byte(`{"status":"completed"}`))
+			case "/api/plugin":
+				w.Write([]byte(`{"data":[{}]}`))
+			case "/api/provider":
+				h(w, r)
+			default:
+				http.NotFound(w, r)
 			}
+		}))
+		t.Cleanup(srv.Close)
+		return `echo "server listening on ` + srv.URL + `"; exec /bin/sleep 30`
+	}
+	stalled := func(partial string) string {
+		return provider(func(w http.ResponseWriter, r *http.Request) {
 			if partial != "" {
 				w.Write([]byte(partial))
 				w.(http.Flusher).Flush()
 			}
-			stall(r)
+			<-r.Context().Done()
 		})
 	}
-	noHeaders, noBody := secondStalls(""), secondStalls(`{`)
+	noHeaders, noBody := stalled(""), stalled(`{`)
 	refused := provider(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
-	t.Cleanup(func() { close(release) }) // runs before the servers close
 	for name, tc := range map[string]struct {
-		authList, serve, code string
-		status                int
+		serve, code string
+		status      int
 	}{
-		"auth list timeout": {"exec /bin/sleep 30", "exit 1", "timeout", http.StatusGatewayTimeout},
-		"auth list failure": {"exit 2", "exit 1", "internal", http.StatusInternalServerError},
-		"stalled provider":  {"exit 0", noHeaders, "timeout", http.StatusGatewayTimeout},
-		"stalled body":      {"exit 0", noBody, "timeout", http.StatusGatewayTimeout},
-		"refused provider":  {"exit 0", refused, "internal", http.StatusInternalServerError},
+		"server startup failure": {"exit 1", "internal", http.StatusInternalServerError},
+		"stalled provider":       {noHeaders, "timeout", http.StatusGatewayTimeout},
+		"stalled body":           {noBody, "timeout", http.StatusGatewayTimeout},
+		"refused provider":       {refused, "internal", http.StatusInternalServerError},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, _ := updateHandler(t, map[string]string{
-				"opencode": `case "$1" in --version) echo 9.9.9;; auth) ` + tc.authList + `;; serve) ` + tc.serve + `;; esac`,
+				"opencode": `case "$1" in --version) echo 2.5.1;; serve) ` + tc.serve + `;; esac`,
 			})
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			req := httptest.NewRequest("GET", "http://127.0.0.1:7420/api/runtimes/opencode/signin", nil).WithContext(ctx)
 			req.Header.Set(sessionHeader, sessionToken(t, h))

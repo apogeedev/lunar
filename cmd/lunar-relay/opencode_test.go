@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
+
 	"strings"
 	"testing"
 	"time"
@@ -38,16 +38,16 @@ func TestOpenCodeRelayConversation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(`#!/bin/sh
+	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(fmt.Sprintf(`#!/bin/sh
 unset LUNAR_RELAY_TEST_MAIN
-exec "$LUNAR_OC_FIXTURE_EXE" -test.run='^TestOpenCodeFixtureProcess$' -- "$@"
-`), 0o700); err != nil {
+exec %q -test.run='^TestOpenCodeFixtureProcess$' -- "$@"
+`, exe)), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	m.env = []string{"LUNAR_RELAY_TEST_AGENTS=0", "LUNAR_TOOL_PATH=" + bin,
-		"LUNAR_OC_FIXTURE_EXE=" + exe, "LUNAR_OC_FIXTURE_CWD=" + m.work,
+		"LUNAR_OC_FIXTURE_CWD=" + m.work,
 		"XDG_CONFIG_HOME=" + filepath.Join(m.home, "config"), "XDG_DATA_HOME=" + data,
-		"OPENCODE_SERVER_PASSWORD=fixture-inherited-password"}
+		"OPENCODE_PASSWORD=fixture-inherited-password"}
 
 	first := m.connect()
 	for _, capability := range []string{remote.CapabilityRuns, remote.CapabilityBoard, remote.CapabilityInput, remote.CapabilityInteraction} {
@@ -136,11 +136,12 @@ exec "$LUNAR_OC_FIXTURE_EXE" -test.run='^TestOpenCodeFixtureProcess$' -- "$@"
 	if err != nil || len(password) != 48 {
 		t.Fatal("missing private fixture password")
 	}
-	port, ok := strings.CutPrefix(st.RuntimeSession, "ses_")
-	if _, err := strconv.Atoi(port); !ok || err != nil {
-		t.Fatalf("fixture session %q", st.RuntimeSession)
+	var state struct{ Port int }
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(path), "state.json"))
+	if err != nil || json.Unmarshal(raw, &state) != nil || state.Port == 0 {
+		t.Fatalf("fixture run state: %v", err)
 	}
-	httpReq, err := http.NewRequestWithContext(t.Context(), "GET", "http://127.0.0.1:"+port+"/session/status", nil)
+	httpReq, err := http.NewRequestWithContext(t.Context(), "GET", fmt.Sprintf("http://127.0.0.1:%d/api/session/active", state.Port), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +184,7 @@ exec "$LUNAR_OC_FIXTURE_EXE" -test.run='^TestOpenCodeFixtureProcess$' -- "$@"
 		return second.waitRun(run.ID, "sealed after stop", isEnded)
 	}
 	ended := stop(run, "stop")
-	waitEvent(run, "message", "recovered by export")
+	waitEvent(run, "message", "recovered from storage")
 	waitFor(t, "password cleanup", 5*time.Second, func() bool {
 		_, err := os.Stat(path)
 		return os.IsNotExist(err)
@@ -200,15 +201,15 @@ exec "$LUNAR_OC_FIXTURE_EXE" -test.run='^TestOpenCodeFixtureProcess$' -- "$@"
 	if err != nil || uint64(len(archived)) != ended.LastSeq {
 		t.Fatalf("durable history has %d events, want %d: %v", len(archived), ended.LastSeq, err)
 	}
-	exported := 0
+	recovered := 0
 	for _, event := range archived {
-		exported += strings.Count(string(event.Payload), "recovered by export")
+		recovered += strings.Count(string(event.Payload), "recovered from storage")
 		if strings.Contains(string(event.Payload), string(password)) {
 			t.Fatal("relay synced a private credential")
 		}
 	}
-	if exported != 1 {
-		t.Fatalf("exported message copies: %d", exported)
+	if recovered != 1 {
+		t.Fatalf("recovered message copies: %d", recovered)
 	}
 
 	second.fork(run, ended)

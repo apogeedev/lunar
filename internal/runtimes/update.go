@@ -56,11 +56,40 @@ const (
 var packages = map[string]map[Channel]string{
 	"claude":   {ChannelBrew: "claude-code", ChannelNPM: "@anthropic-ai/claude-code", ChannelPNPM: "@anthropic-ai/claude-code", ChannelBun: "@anthropic-ai/claude-code"},
 	"codex":    {ChannelBrew: "codex", ChannelNPM: "@openai/codex", ChannelPNPM: "@openai/codex", ChannelBun: "@openai/codex"},
-	"opencode": {ChannelBrew: "opencode", ChannelNPM: "opencode-ai", ChannelPNPM: "opencode-ai", ChannelBun: "opencode-ai"},
+	"opencode": {ChannelBrew: "homebrew/core/opencode", ChannelNPM: "@opencode/cli", ChannelPNPM: "@opencode/cli", ChannelBun: "@opencode/cli"},
 }
 
 // Package is the runtime's package name on a channel, or "".
 func Package(id string, ch Channel) string { return packages[id][ch] }
+
+// OpenCodeInstaller is the official OpenCode 2 native installer.
+const OpenCodeInstaller = "https://opencode.ai/v2/install"
+
+const OpenCodeMigrationGuidance = "OpenCode 2 replaces OpenCode 1. Run `opencode upgrade --major`, then choose Check again. If your version lacks --major, remove OpenCode 1 using its installer or package manager, then run `curl -fsSL " + OpenCodeInstaller + " | bash`."
+
+func OpenCodeLegacy(version string) bool {
+	return strings.HasPrefix(version, "1.")
+}
+
+// ProbeOpenCodeVersion checks the exact executable selected for an update.
+func ProbeOpenCodeVersion(ctx context.Context, path string, env []string) (VersionState, string) {
+	out, err := run(ctx, path, []string{"--version"}, env, defaultTimeout)
+	if err != nil {
+		return VersionUnknown, ""
+	}
+	return judge(out, openCodeFloor)
+}
+
+// PackageFor identifies the installed formula where OpenCode has two names.
+func PackageFor(id string, ch Channel, path string) string {
+	if id == "opencode" && ch == ChannelBrew {
+		real, err := filepath.EvalSymlinks(path)
+		if strings.Contains(filepath.ToSlash(path), "/Cellar/opencode-v2/") || err == nil && strings.Contains(filepath.ToSlash(real), "/Cellar/opencode-v2/") {
+			return "anomalyco/tap/opencode-v2"
+		}
+	}
+	return Package(id, ch)
+}
 
 // ResolveChannel inspects the executable's real location. It never runs it.
 func ResolveChannel(path string) Channel {
@@ -128,16 +157,25 @@ func runtimeName(id string) string {
 }
 
 func guidance(id string, path string, lead string, stillOutdated bool) string {
-	pkg := packages[id]
-	switch ch := ResolveChannel(path); ch {
+	ch := ResolveChannel(path)
+	pkg := PackageFor(id, ch, path)
+	pnpm, bun := "pnpm add -g ", "bun add -g "
+	if id == "opencode" {
+		pnpm += "--allow-build=@opencode/cli "
+		bun += "--trust "
+	}
+	switch ch {
 	case ChannelBrew:
-		return lead + " It was installed with Homebrew: run `brew upgrade " + pkg[ch] + "`, then choose Check again."
+		return lead + " It was installed with Homebrew: run `brew upgrade " + pkg + "`, then choose Check again."
 	case ChannelNPM:
-		return lead + " It was installed with npm: run `npm install -g " + pkg[ch] + "@latest`, then choose Check again."
+		return lead + " It was installed with npm: run `npm install -g " + pkg + "@latest`, then choose Check again."
 	case ChannelPNPM:
-		return lead + " It was installed with pnpm: run `pnpm add -g " + pkg[ch] + "@latest`, then choose Check again."
+		return lead + " It was installed with pnpm: run `" + pnpm + pkg + "@latest`, then choose Check again."
 	case ChannelBun:
-		return lead + " It was installed with Bun: run `bun add -g " + pkg[ch] + "@latest`, then choose Check again."
+		return lead + " It was installed with Bun: run `" + bun + pkg + "@latest`, then choose Check again."
+	}
+	if id == "opencode" {
+		return lead + " If you used the OpenCode installer, run `curl -fsSL " + OpenCodeInstaller + " | bash`, then choose Check again."
 	}
 	if stillOutdated {
 		return lead + " Another copy earlier on your PATH may be the one in use. Update the installation that `" + id + "` resolves to, then choose Check again."

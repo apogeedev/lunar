@@ -1,77 +1,27 @@
 package opencode
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"regexp"
-	"sort"
-	"strings"
+	"net/http"
+	"slices"
 	"sync"
-	"syscall"
 	"time"
 )
 
-var (
-	ansi       = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	sectionHdr = regexp.MustCompile(`^[^\p{L}\p{N}]*\s*(Credentials|Environment)\b`)
-)
-
-// Credential is one entry of `opencode auth list`: a provider display name
-// and where its credential comes from. Values are never printed by the CLI
-// and never parsed.
-type Credential struct {
-	Name        string // display name, e.g. "OpenAI"
-	Environment bool   // provided by an environment variable
-}
-
-// ParseAuthList reads the provider entries of `opencode auth list`, in both
-// the stored-credential and environment sections.
-func ParseAuthList(out string) []Credential {
-	var creds []Credential
-	section := ""
-	for _, raw := range strings.Split(ansi.ReplaceAllString(out, ""), "\n") {
-		line := strings.TrimRight(raw, " \r")
-		if m := sectionHdr.FindStringSubmatch(line); m != nil {
-			section = m[1]
-			continue
-		}
-		if !strings.HasPrefix(strings.TrimSpace(line), "●") || section == "" {
-			continue
-		}
-		body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "●"))
-		i := strings.LastIndex(body, " ")
-		if i <= 0 {
-			continue
-		}
-		creds = append(creds, Credential{Name: strings.TrimSpace(body[:i]), Environment: section == "Environment"})
-	}
-	return creds
-}
-
 // Status is the provider-aware sign-in result.
 type Status struct {
-	// SignedIn is true only with evidence of a configured credential or an
-	// authenticated supported provider. The free built-in provider never
-	// counts on its own, and a provider with a known rejection does not count.
-	SignedIn bool `json:"signedIn"`
-	// Providers are the IDs behind SignedIn, with display names. A stored key
-	// or environment variable is evidence of configuration only: OpenCode
-	// offers no way to prove a key's validity or entitlement without a model
-	// request, so this is never reported as verified.
+	SignedIn  bool          `json:"signedIn"`
 	Providers []ProviderRef `json:"providers"`
-	// Rejected lists providers whose last sign-in attempt or check failed, so
-	// the UI can offer "Log in again". Their stored credentials are untouched.
-	Rejected []Rejection `json:"rejected"`
-	// Free reports the built-in free access separately from sign-in.
-	Free   bool   `json:"free"`
-	Models Models `json:"models"`
+	Rejected  []Rejection   `json:"rejected"`
+	Free      bool          `json:"free"`
+	Models    Models        `json:"models"`
 }
 
-// ProviderRef names a signed-in provider; Source is "environment" or "stored".
+// ProviderRef names an available provider. Source is "stored", "environment",
+// or "config", according to the provider's integration connections.
 type ProviderRef struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
@@ -85,20 +35,19 @@ type Rejection struct {
 	Reason string `json:"reason"`
 }
 
-// Rejection reasons.
 const (
-	ReasonRejected     = "rejected"      // the provider or OpenCode refused the sign-in
-	ReasonNotConnected = "not_connected" // sign-in ended but the provider is not connected afterwards
+	ReasonRejected     = "rejected"
+	ReasonNotConnected = "not_connected"
 )
 
-// Rejections remembers, in memory only, which providers last failed to sign
-// in. It holds provider IDs and stable reason codes, never credentials.
+// Rejections remembers provider and integration failures in memory.
 type Rejections struct {
-	mu sync.Mutex
-	m  map[string]string
+	mu            sync.Mutex
+	m             map[string]string
+	byIntegration map[string]Rejection
 }
 
-// Set records a rejection; Clear removes it. Both are safe on a nil receiver.
+// Set records a rejection. It is safe on a nil receiver.
 func (r *Rejections) Set(provider, reason string) {
 	if r == nil {
 		return
@@ -111,6 +60,7 @@ func (r *Rejections) Set(provider, reason string) {
 	r.m[provider] = reason
 }
 
+// Clear removes a rejection. It is safe on a nil receiver.
 func (r *Rejections) Clear(provider string) {
 	if r == nil {
 		return
@@ -120,142 +70,204 @@ func (r *Rejections) Clear(provider string) {
 	delete(r.m, provider)
 }
 
-func (r *Rejections) snapshot() map[string]string {
+func (r *Rejections) setIntegration(id, name, reason string) {
 	if r == nil {
-		return nil
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.byIntegration == nil {
+		r.byIntegration = map[string]Rejection{}
+	}
+	r.byIntegration[id] = Rejection{ID: id, Name: name, Reason: reason}
+}
+
+func (r *Rejections) clearIntegration(id string, providers []provider) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.byIntegration, id)
+	for _, p := range providers {
+		if p.integrationID() == id {
+			delete(r.m, p.ID)
+		}
+	}
+}
+
+// A rejected integration can have a different ID from its providers, or
+// expose no provider at all. Never apply its failure to an unrelated provider.
+func (r *Rejections) snapshot(providers []provider) (map[string]string, []Rejection) {
+	if r == nil {
+		return nil, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make(map[string]string, len(r.m))
-	for k, v := range r.m {
-		out[k] = v
+	for id, reason := range r.m {
+		out[id] = reason
 	}
-	return out
+	matched := make(map[string]bool)
+	for _, p := range providers {
+		if rejection, found := r.byIntegration[p.integrationID()]; found {
+			out[p.ID] = rejection.Reason
+			matched[rejection.ID] = true
+		}
+	}
+	var unmatched []Rejection
+	for id, rejection := range r.byIntegration {
+		if !matched[id] {
+			unmatched = append(unmatched, rejection)
+		}
+	}
+	return out, unmatched
 }
 
-// Classify combines the credential list with the server's provider metadata.
-// A connected provider counts when the credential list names it, or the
-// server reports it from an environment variable or a stored API key. The
-// free provider is reported as Free, and counts as signed in only when an
-// explicit credential for it is configured. A provider in rejected is
-// reported there instead of as signed in.
-func Classify(creds []Credential, p Providers, rejected map[string]string) Status {
+// Inspect reads the catalogs from a fresh private child and reaps it before
+// returning. A failed check returns an error instead of a sign-in result.
+func Inspect(ctx context.Context, env Env, rejections *Rejections) (Status, error) {
+	catalog, err := inspectCatalog(ctx, env)
+	if err != nil {
+		return Status{}, err
+	}
+	rejected, unmatched := rejections.snapshot(catalog.providers)
+	status := classify(catalog.providers, catalog.models, catalog.integrations, rejected)
+	status.Rejected = append(status.Rejected, unmatched...)
+	slices.SortFunc(status.Rejected, func(a, b Rejection) int { return cmp.Compare(a.ID, b.ID) })
+	return status, nil
+}
+
+type catalog struct {
+	providers    []provider
+	models       []model
+	integrations []integration
+}
+
+func inspectCatalog(ctx context.Context, env Env) (catalog, error) {
+	s, err := StartServer(ctx, env)
+	if err != nil {
+		return catalog{}, err
+	}
+	defer s.Close()
+	if err := s.waitForPlugins(ctx); err != nil {
+		return catalog{}, err
+	}
+	providers, err := list[provider](ctx, s, "/provider")
+	if err != nil {
+		return catalog{}, err
+	}
+	models, err := list[model](ctx, s, "/model")
+	if err != nil {
+		return catalog{}, err
+	}
+	integrations, err := list[integration](ctx, s, "/integration")
+	if err != nil {
+		return catalog{}, err
+	}
+	return catalog{providers: providers, models: models, integrations: integrations}, nil
+}
+
+func list[T any](ctx context.Context, s *Server, path string) ([]T, error) {
+	var result struct {
+		Data []T `json:"data"`
+	}
+	if err := s.call(ctx, http.MethodGet, path, nil, &result); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if result.Data == nil {
+		return nil, fmt.Errorf("%s: opencode: missing catalog data", path)
+	}
+	return result.Data, nil
+}
+
+func (s *Server) waitForPlugins(ctx context.Context) error {
+	poll, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var empty bool
+	for {
+		// Only the size of the plugin inventory is needed.
+		plugins, err := list[struct{}](poll, s, "/plugin")
+		if empty && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return nil
+		}
+		if err != nil || len(plugins) > 0 {
+			return err
+		}
+		empty = true
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-poll.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if poll.Err() != nil {
+			return ctx.Err() // an empty inventory is valid after the polling window
+		}
+	}
+}
+
+// Keep this projection narrow. The API can include confidential provider
+// settings, headers, and request body overrides.
+type provider struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	IntegrationID string `json:"integrationID"`
+}
+
+func (p provider) integrationID() string { return cmp.Or(p.IntegrationID, p.ID) }
+
+type integration struct {
+	ID          string `json:"id"`
+	Connections []struct {
+		Type string `json:"type"`
+	} `json:"connections"`
+}
+
+func (i integration) source() string {
+	source := "config"
+	for _, c := range i.Connections {
+		switch c.Type {
+		case "credential":
+			return "stored"
+		case "env":
+			source = "environment"
+		}
+	}
+	return source
+}
+
+func classify(providers []provider, models []model, integrations []integration, rejected map[string]string) Status {
 	st := Status{Providers: []ProviderRef{}, Rejected: []Rejection{}}
-	byName := map[string]Credential{}
-	for _, c := range creds {
-		if prev, ok := byName[norm(c.Name)]; !ok || prev.Environment {
-			byName[norm(c.Name)] = c
-		}
+	sources := make(map[string]string, len(integrations))
+	for _, i := range integrations {
+		sources[i.ID] = i.source()
 	}
-	conn := map[string]bool{}
-	for _, id := range p.Connected {
-		conn[id] = true
-	}
-	names := map[string]string{}
-	for _, pr := range p.All {
-		names[pr.ID] = pr.Name
-		if !conn[pr.ID] {
+	names := make(map[string]string, len(providers))
+	for _, p := range providers {
+		name := cmp.Or(p.Name, p.ID)
+		names[p.ID] = name
+		source := cmp.Or(sources[p.integrationID()], "config")
+		if _, bad := rejected[p.ID]; bad || (p.ID == FreeProvider && source == "config") {
 			continue
 		}
-		c, listed := byName[norm(pr.Name)]
-		if pr.ID == FreeProvider {
-			st.Free = true
-			// The built-in fallback is connected on a fresh profile; only an
-			// explicit credential makes it a login.
-			if !listed && pr.Source != "api" {
-				continue
-			}
-		}
-		ref := ProviderRef{ID: pr.ID, Name: pr.Name, Source: "stored"}
-		switch {
-		case listed && c.Environment, !listed && pr.Source == "env" && pr.ID != FreeProvider:
-			ref.Source = "environment"
-		case listed, pr.Source == "api":
-		default:
-			continue // connected without evidence of a credential
-		}
-		if _, bad := rejected[pr.ID]; bad {
-			continue
-		}
-		st.Providers = append(st.Providers, ref)
+		st.Providers = append(st.Providers, ProviderRef{ID: p.ID, Name: name, Source: source})
 	}
-	var bad []string
-	for id := range rejected {
-		bad = append(bad, id)
+	for id, reason := range rejected {
+		st.Rejected = append(st.Rejected, Rejection{ID: id, Name: cmp.Or(names[id], id), Reason: reason})
 	}
-	sort.Strings(bad)
-	for _, id := range bad {
-		n := names[id]
-		if n == "" {
-			n = id
-		}
-		st.Rejected = append(st.Rejected, Rejection{ID: id, Name: n, Reason: rejected[id]})
-	}
-	sort.SliceStable(st.Providers, func(i, j int) bool { return st.Providers[i].Name < st.Providers[j].Name })
-	ordered := make([]string, 0, len(st.Providers))
-	for _, r := range st.Providers {
-		ordered = append(ordered, r.ID)
-	}
+	slices.SortFunc(st.Rejected, func(a, b Rejection) int { return cmp.Compare(a.ID, b.ID) })
+	slices.SortFunc(st.Providers, func(a, b ProviderRef) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
 	st.SignedIn = len(st.Providers) > 0
-	st.Models = BuildModels(p.All, ordered)
+	_, hasFreeProvider := names[FreeProvider]
+	st.Models = buildModels(models, st.Providers, hasFreeProvider)
+	st.Free = len(st.Models.Free) > 0
 	return st
 }
 
 // Has reports whether the provider counts as signed in.
 func (s Status) Has(provider string) bool {
-	for _, r := range s.Providers {
-		if r.ID == provider {
-			return true
-		}
-	}
-	return false
-}
-
-// authListTimeout bounds `opencode auth list`; tests shorten it.
-var authListTimeout = 15 * time.Second
-
-// AuthList runs `opencode auth list` in a fresh process. An expired deadline
-// is reported as context.DeadlineExceeded, not as the killed child's status.
-func AuthList(ctx context.Context, e Env) ([]Credential, error) {
-	ctx, cancel := context.WithTimeout(ctx, authListTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, e.Path, "auth", "list")
-	cmd.Env = e.base()
-	cmd.Dir = os.TempDir()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 500 * time.Millisecond
-	var buf bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &buf, &buf
-	err := cmd.Run()
-	if cmd.Process != nil {
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, fmt.Errorf("opencode: auth list: %w", context.DeadlineExceeded)
-		}
-		return nil, err
-	}
-	return ParseAuthList(buf.String()), nil
-}
-
-// Inspect runs a fresh credential check: the CLI's credential list plus the
-// metadata of a private loopback server, both reaped before it returns. A
-// failed check reports an error and changes nothing.
-func Inspect(ctx context.Context, e Env, rej *Rejections) (Status, error) {
-	creds, err := AuthList(ctx, e)
-	if err != nil {
-		return Status{}, err
-	}
-	srv, err := StartServer(ctx, e)
-	if err != nil {
-		return Status{}, err
-	}
-	defer srv.Close()
-	p, err := srv.Providers(ctx)
-	if err != nil {
-		return Status{}, err
-	}
-	return Classify(creds, p, rej.snapshot()), nil
+	return slices.ContainsFunc(s.Providers, func(p ProviderRef) bool { return p.ID == provider })
 }

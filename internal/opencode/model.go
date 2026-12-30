@@ -1,4 +1,4 @@
-package opencode2
+package opencode
 
 import (
 	"cmp"

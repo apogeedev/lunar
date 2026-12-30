@@ -113,7 +113,7 @@ d="$HOME/.codex/packages/standalone/releases/x/bin"; mkdir -p "$HOME/.local/bin"
 `+put("$d/codex", "0.180.0")+`
 ln -sf "$d/codex" "$HOME/.local/bin/codex"`)
 	h.script("opencode", `echo "opencode $*" >> "$HOME/log"; mkdir -p "$HOME/.opencode/bin"
-`+put("$HOME/.opencode/bin/opencode", "1.19.6"))
+`+put("$HOME/.opencode/bin/opencode", "2.5.1"))
 	h.opts = Options{Home: dir, UID: 1000, OSRelease: filepath.Join(dir, "os-release"), timeout: 10 * time.Second,
 		Env: []string{"HOME=" + dir, "PATH=" + dir + "/.local/bin:" + dir + "/.opencode/bin:" + dir + "/bin", "CODEX_INSTALL_DIR=/elsewhere"}}
 	return h
@@ -192,13 +192,13 @@ func TestInstallRuntimes(t *testing.T) {
 	for tool, want := range map[string]struct{ version, log string }{
 		"claude":   {"2.1.400", "https://claude.ai/install.sh"},
 		"codex":    {"0.180.0", "codex 1 \n"},
-		"opencode": {"1.19.6", "opencode --version 1.19.6 --no-modify-path\n"},
+		"opencode": {"2.5.1", "opencode --version 2.5.1 --no-modify-path\n"},
 	} {
 		t.Run(tool, func(t *testing.T) {
 			h := newHost(t)
 			p := h.plan(tool)
 			if p.Action != remote.SetupInstall || p.Method != remote.MethodInstaller || p.Scope != remote.ScopeUser ||
-				p.Source == "" || len(p.Commands) != 1 || p.System.Name != "Ubuntu 24.04 LTS" {
+				p.Source == "" || tool == "opencode" && p.Source != "https://opencode.ai/v2/install" || len(p.Commands) != 1 || p.System.Name != "Ubuntu 24.04 LTS" {
 				t.Errorf("plan %+v", p.SetupPlan)
 			}
 			if again := h.plan(tool); again.Digest != p.Digest {
@@ -245,7 +245,7 @@ func TestUpdateRuntimes(t *testing.T) {
 	os.Remove(filepath.Join(h.dir, "log"))
 
 	// OpenCode at the version that Lunar installs.
-	h.cli("bin/opencode", "echo 1.19.6")
+	h.cli("bin/opencode", "echo 2.5.1")
 	if p := h.plan("opencode"); p.Action != remote.SetupNone || p.Automatic {
 		t.Errorf("plan %+v", p.SetupPlan)
 	}
@@ -316,10 +316,13 @@ func TestLeftToTheUser(t *testing.T) {
 			os.Remove(h.dir + "/node/bin/codex")
 			h.link("node/bin/codex", "node/lib/node_modules/codex-fork/cli.js")
 		}, remote.SetupOtherOwner, remote.MethodNPM, ""},
+		{"OpenCode 1", "opencode", func(h *host) {
+			h.cli(".opencode/bin/opencode", "echo 1.19.6")
+		}, remote.SetupOpenCodeMajor, "", ""},
 		{"OpenCode of npm", "opencode", func(h *host) {
-			h.cli("n o/lib/node_modules/opencode-ai/bin/opencode", old)
-			h.link("bin/opencode", "n o/lib/node_modules/opencode-ai/bin/opencode")
-		}, remote.SetupOtherOwner, remote.MethodNPM, "npm install -g --prefix 'HOME/n o' opencode-ai@1.19.6"},
+			h.cli("n o/lib/node_modules/@opencode/cli/bin/opencode", "echo 2.5.0")
+			h.link("bin/opencode", "n o/lib/node_modules/@opencode/cli/bin/opencode")
+		}, remote.SetupOtherOwner, remote.MethodNPM, "npm install -g --prefix 'HOME/n o' @opencode/cli@2.5.1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHost(t)

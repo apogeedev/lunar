@@ -185,12 +185,12 @@ func TestSignInFailures(t *testing.T) {
 	l.start(c, "openai", "opencode", "opencode.login")
 	l.answer(c, "openai", l.until(c, "openai", "providers", kind("choice")).Event, "openai")
 	l.answer(c, "openai", l.until(c, "openai", "methods", func(st remote.SignIn) bool { return len(st.Event.Choices) == 3 }).Event, "0")
-	fail("openai", "unsupported_callback", "opencode auth login --provider openai", 1455)
+	fail("openai", "unsupported_callback", "opencode auth login --method browser -- openai", 1455)
 
 	l.write("opencode.mode", "unknown")
 	l.start(c, "acme", "opencode", "opencode.login")
 	l.answer(c, "acme", l.until(c, "acme", "providers", kind("choice")).Event, "acme")
-	fail("acme", "unsupported_step", "opencode auth login", 0)
+	fail("acme", "unsupported_step", "opencode auth login --method acme-oauth -- acme", 0)
 
 	for _, args := range []remote.SignInArgs{{Flow: "x", Runtime: "codex", Action: "codex.browser"}, {Flow: "x", Runtime: "opencode", Action: "opencode.upgrade"},
 		{Flow: "x", Runtime: "claude", Action: "codex.device"}, {Flow: "", Runtime: "codex", Action: "codex.device"}, {Flow: "x", Runtime: "sh", Action: "sh"}} {
