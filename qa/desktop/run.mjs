@@ -2,7 +2,7 @@
 //   node qa/desktop/run.mjs [--fail=agent|--fail=page]
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { userInfo } from "node:os";
 import { join } from "node:path";
@@ -59,9 +59,15 @@ async function journey(desktop) {
   const plist = execFileSync("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", join(desktop.bundle, "Contents/Info.plist")], { encoding: "utf8" }).trim();
   check("the app has an identifier of its own", plist === desktop.id, plist);
 
+  const loginBinName = `login-shell-bin-${desktop.suffix}`;
+  const loginBin = join(desktop.home, loginBinName);
+  mkdirSync(loginBin);
+  writeFileSync(join(desktop.home, ".zprofile"), `export PATH="$HOME/${loginBinName}:$PATH"\n`);
+  const shellEnv = { SHELL: "/bin/zsh" };
+
   step("Overview");
   // One process for the custom-scheme transport, WebKit capabilities and host isolation.
-  const app = await desktop.launch();
+  const app = await desktop.launch({ env: shellEnv });
   const overview = await ready(app);
   await app.probe("captureErrors");
   check("it is the Mac app's page in hidden WebKit", overview.platform === "mac" && !overview.chrome);
@@ -93,6 +99,8 @@ async function journey(desktop) {
   const inherited = environment.names.filter((name) => /^(ANTHROPIC|CLAUDE|CODEX|OPENAI|OPENCODE|XDG|TMUX|BDD|LUNAR)(_|$)/.test(name) && !["LUNAR_TOOL_PATH", "LUNAR_DESKTOP_ROOT", "LUNAR_QA_SOCKET"].includes(name));
   check("the app has the run's home and no setting of the user's tools", environment.home === desktop.home && inherited.length === 0, inherited.join());
   check("it searches the fake tools first", environment.path.startsWith(`${desktop.tools}:`));
+  check("with TERM set the app skips the login shell's PATH",
+    environment.names.includes("TERM") && !environment.path.split(":").includes(loginBin));
   const user = userInfo().homedir;
   const files = openFiles(app.pid);
   check("its board is open in the run's directory", files.some((path) => path.startsWith(`${desktop.data}/`)));
@@ -151,8 +159,14 @@ async function journey(desktop) {
   check("Quit ends the app", !alive(app.pid));
 
   step("Hidden restart and guarded startup failure");
-  const restarted = await desktop.launch();
+  const restarted = await desktop.launch({ env: { ...shellEnv, TERM: undefined } });
   await ready(restarted);
+  const loginEnvironment = await restarted.environment();
+  const pathEntries = loginEnvironment.path.split(":");
+  const loginIndex = pathEntries.indexOf(loginBin);
+  check("with TERM unset the app searches the login shell's PATH after the tool path and before /usr/bin",
+    !loginEnvironment.names.includes("TERM") && pathEntries[0] === desktop.tools &&
+    loginIndex > 0 && loginIndex < pathEntries.indexOf("/usr/bin"));
   assert.deepEqual(await restarted.probe("read"), { status: 200, mode: "yolo" });
   assert.equal(await restarted.probe("storage"), "stored");
   await restarted.quit();

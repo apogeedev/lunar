@@ -190,7 +190,9 @@ test("hidden harness refuses unsafe options, requires a monitor, and grades an u
         await assert.rejects(desktop.build(), /unsupported hidden fixture build options/);
         desktop.hardened = false;
         await desktop.build();
-        await assert.rejects(desktop.launch({ sandbox: "ignored" }), /hidden launch takes no options/);
+        await assert.rejects(desktop.launch({ sandbox: "ignored" }), /unsupported hidden launch options/);
+        await assert.rejects(desktop.launch({ env: { HOME: "/other" } }), /unsupported hidden launch environment/);
+        await assert.rejects(desktop.launch({ env: { SHELL: "/other/zsh" } }), /unsupported hidden launch environment/);
         await assert.rejects(desktop.reopen(), /explicit operator opt-in/);
         await assert.rejects(desktop.secondLaunch(), /explicit operator opt-in/);
         assert.equal(desktop.log, undefined);

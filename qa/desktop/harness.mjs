@@ -370,8 +370,14 @@ export class Desktop {
 
   async #launch(options = {}) {
     if (this.#mode === hidden) {
-      if (Object.keys(options).length) throw new Error("hidden launch takes no options");
-      return this.#launchHidden();
+      const { env = {}, ...other } = options;
+      if (Object.keys(other).length) throw new Error("unsupported hidden launch options");
+      for (const [name, value] of Object.entries(env)) {
+        if ((name === "TERM" && (value === undefined || typeof value === "string")) ||
+            (name === "SHELL" && value === "/bin/zsh")) continue;
+        throw new Error("unsupported hidden launch environment");
+      }
+      return this.#launchHidden({ env });
     }
     const { env: changes = {}, sandbox, ms = 30000 } = options;
     requireInteractive(this.#mode);
@@ -403,10 +409,10 @@ export class Desktop {
   // Deliberately fail desktopProfile without touching the user's profile.
   async probeStartupFailure() {
     if (this.#mode !== hidden) throw new Error("expected a hidden probe");
-    await this.#measure("app startup failure launch", () => this.#launchHidden(true));
+    await this.#measure("app startup failure launch", () => this.#launchHidden({ startupFailure: true }));
   }
 
-  async #launchHidden(startupFailure = false) {
+  async #launchHidden({ startupFailure = false, env: changes = {} }) {
     this.#open();
     if (!this.#hiddenBuild || !this.#server || this.#hiddenAttempt) throw new Error("hidden fixture needs a completed build and no pending launch");
     if (!this.#monitor) {
@@ -422,7 +428,7 @@ export class Desktop {
       timer = setTimeout(() => reject(new Error("hidden fixture did not connect")), 10000);
     });
     connected.catch(() => {});
-    const env = this.#environment(startupFailure ? { LUNAR_DESKTOP_ROOT: undefined } : {});
+    const env = this.#environment(startupFailure ? { LUNAR_DESKTOP_ROOT: undefined } : changes);
     try {
       const attempt = this.#hiddenAttempt = spawnHidden(this.binary, env, this.log, this.work);
       attempt.log = this.log;

@@ -20,9 +20,13 @@ make qa-mac QA_MAC_JOB=run-page
 Use the Node tests first for runner or guard changes. The direct hidden entry is
 `node qa/desktop/run.mjs`, with optional `--fail=agent` or `--fail=page`.
 `node qa/desktop/hidden-probe.mjs` is a diagnostic for the underlying hidden
-driver and observer. The normal run already checks its idle sample, persistent
-settings and localStorage, restart, and controlled missing-root startup failure
-using the same build. Browser smoke and Go and web unit tests stay unattended.
+driver and observer. The normal run checks its idle sample, persistent settings
+and localStorage, restart, and controlled missing-root startup failure using the
+same build. Both normal launches use the same temporary home and its `.zprofile`.
+With `TERM` set, the profile's directory is absent from the app's PATH. On restart
+with `TERM` unset and `SHELL=/bin/zsh`, the profile's directory appears after
+`LUNAR_TOOL_PATH` and before `/usr/bin`. Browser smoke and Go and web unit tests
+stay unattended.
 
 ## Operator session
 
