@@ -21,6 +21,11 @@ import (
 
 func isolatedOpenCode(t *testing.T) (string, string, []string, context.Context) {
 	t.Helper()
+	return isolatedOpenCodeVersion(t, "2.5.1")
+}
+
+func isolatedOpenCodeVersion(t *testing.T, want string) (string, string, []string, context.Context) {
+	t.Helper()
 	path, err := exec.LookPath("opencode")
 	if err != nil {
 		t.Fatal(err)
@@ -43,8 +48,8 @@ func isolatedOpenCode(t *testing.T) (string, string, []string, context.Context) 
 
 	version := exec.CommandContext(ctx, path, "--version")
 	version.Dir, version.Env = home, env
-	if out, err := version.Output(); err != nil || strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(string(out)), "opencode "), "v") != "2.5.1" {
-		t.Fatalf("put a private OpenCode 2.5.1 on PATH, version output %q, error %v", out, err)
+	if out, err := version.Output(); err != nil || strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(string(out)), "opencode "), "v") != want {
+		t.Fatalf("put a private OpenCode %s on PATH, version output %q, error %v", want, out, err)
 	}
 
 	return path, home, env, ctx
@@ -122,7 +127,9 @@ exec "$REAL_OPENCODE" "$@"
   }
 }`, plugin, stub.URL, stub.URL)
 		writeFixture(t, filepath.Join(home, "config", "opencode", "opencode.json"), config, 0o600)
+		start := time.Now()
 		st, err := Inspect(ctx, e, nil)
+		t.Logf("inspection took %s", time.Since(start))
 		assertChildCleanedUp(t, filepath.Join(home, "child"))
 		if err != nil {
 			t.Fatal(err)

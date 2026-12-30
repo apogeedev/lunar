@@ -69,7 +69,12 @@ func fakeLoginRoutes(mux *http.ServeMux, mode, observation string) {
 		fmt.Fprintln(os.Stdout, value)
 		fmt.Fprintln(os.Stderr, value)
 	}
-	var pluginChecks, polls atomic.Int32
+	var pluginChecks, providerReads, polls atomic.Int32
+	modelsAvailable := func() bool {
+		// The successful key flow publishes its provider after the first read
+		// by the fresh verification server.
+		return stored() && mode != "key-unavailable" && (mode != "key" || providerReads.Load() >= 2)
+	}
 	mux.HandleFunc("GET /api/plugin", func(w http.ResponseWriter, _ *http.Request) {
 		if pluginChecks.Add(1) == 1 {
 			fmt.Fprint(w, `{"data":[]}`)
@@ -82,14 +87,19 @@ func fakeLoginRoutes(mux *http.ServeMux, mode, observation string) {
 			http.Error(w, "verification must use a fresh server", http.StatusConflict)
 			return
 		}
+		providerReads.Add(1)
 		providers := []provider{{ID: "unrelated"}}
-		if stored() && mode != "key-unavailable" {
+		if modelsAvailable() {
 			providers = append(providers, provider{ID: "plugin-models", IntegrationID: "fixture-integration"})
 		}
 		json.NewEncoder(w).Encode(map[string]any{"data": providers})
 	})
 	mux.HandleFunc("GET /api/model", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{"data":[]}`)
+		models := []model{{ProviderID: "unrelated", ID: "existing", Enabled: true}}
+		if modelsAvailable() {
+			models = append(models, model{ProviderID: "plugin-models", ID: "discovered", Enabled: true})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": models})
 	})
 	mux.HandleFunc("GET /api/integration", func(w http.ResponseWriter, _ *http.Request) {
 		if pluginChecks.Load() < 2 {

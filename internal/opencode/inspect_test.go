@@ -12,6 +12,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -66,6 +68,8 @@ func fakeServe() {
 	})
 	if strings.HasPrefix(mode, "login-") {
 		fakeLoginRoutes(mux, strings.TrimPrefix(mode, "login-"), os.Getenv("FAKE_OBSERVATION"))
+	} else if strings.HasPrefix(mode, "discovery-") {
+		fakeDiscoveryRoutes(mux, strings.TrimPrefix(mode, "discovery-"))
 	} else {
 		fakeInspectRoutes(mux, mode)
 	}
@@ -156,6 +160,102 @@ func fakeInspectRoutes(mux *http.ServeMux, mode string) {
 			{"id":"opencode","name":"OpenCode","connections":[]}
 		]}`)
 	})
+}
+
+func fakeDiscoveryRoutes(mux *http.ServeMux, mode string) {
+	var firstRead sync.Once
+	var start time.Time
+	elapsed := func() time.Duration {
+		firstRead.Do(func() { start = time.Now() })
+		return time.Since(start)
+	}
+	var reads atomic.Int32
+	mux.HandleFunc("GET /api/plugin", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"data":[{}]}`)
+	})
+	mux.HandleFunc("GET /api/provider", func(w http.ResponseWriter, _ *http.Request) {
+		if reads.Add(1) > 1 && mode == "error" {
+			http.Error(w, "catalog unavailable", http.StatusBadGateway)
+			return
+		}
+		providers := []provider{{ID: FreeProvider}}
+		if mode == "mixed" || mode == "stalled" || mode == "static" {
+			providers = append(providers, provider{ID: "static"})
+		}
+		if age := elapsed(); mode == "empty" || mode == "stalled" ||
+			(mode == "hidden" && age >= time.Second) || (mode == "mixed" && age >= 350*time.Millisecond) {
+			providers = append(providers, provider{ID: "dynamic"})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": providers})
+	})
+	mux.HandleFunc("GET /api/model", func(w http.ResponseWriter, _ *http.Request) {
+		models := []model{{ProviderID: FreeProvider, ID: "built-in", Enabled: true}}
+		if mode == "mixed" || mode == "stalled" || mode == "static" {
+			models = append(models, model{ProviderID: "static", ID: "existing", Enabled: true})
+		}
+		if age := elapsed(); ((mode == "hidden" || mode == "empty") && age >= time.Second) ||
+			(mode == "mixed" && age >= 350*time.Millisecond) {
+			models = append(models, model{ProviderID: "dynamic", ID: "discovered", Enabled: true})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": models})
+	})
+	mux.HandleFunc("GET /api/integration", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"data":[]}`)
+	})
+}
+
+func TestInspectBackgroundModels(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want []string
+	}{
+		{mode: "hidden", want: []string{"dynamic/discovered"}},
+		{mode: "empty", want: []string{"dynamic/discovered"}},
+		{mode: "mixed", want: []string{"dynamic/discovered", "static/existing"}},
+		{mode: "stalled", want: []string{"static/existing"}},
+		{mode: "signed out"},
+		{mode: "static", want: []string{"static/existing"}},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
+			env, observation := fakeEnv(t, "discovery-"+tc.mode)
+			limit := 7 * time.Second
+			if tc.mode == "static" {
+				limit = 3 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
+			defer cancel()
+			start := time.Now()
+			st, err := Inspect(ctx, env, nil)
+			assertChildCleanedUp(t, observation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (tc.mode == "stalled" || tc.mode == "signed out") && time.Since(start) < 4*time.Second {
+				t.Fatal("inspection returned before the discovery window elapsed")
+			}
+			var keys []string
+			for _, group := range st.Models.Groups {
+				for _, pill := range group.Models {
+					keys = append(keys, pill.Key)
+				}
+			}
+			if !slices.Equal(keys, tc.want) || st.SignedIn != (len(tc.want) > 0) {
+				t.Fatalf("catalog: %+v, want model keys %v", st, tc.want)
+			}
+		})
+	}
+}
+
+func TestInspectBackgroundReadError(t *testing.T) {
+	t.Parallel()
+	env, observation := fakeEnv(t, "discovery-error")
+	_, err := Inspect(t.Context(), env, nil)
+	assertChildCleanedUp(t, observation)
+	var api *APIError
+	if !errors.As(err, &api) || api.Status != http.StatusBadGateway {
+		t.Fatalf("expected a catalog request error, got %v", err)
+	}
 }
 
 func TestInspect(t *testing.T) {

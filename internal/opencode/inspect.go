@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -153,6 +154,10 @@ func inspectCatalog(ctx context.Context, env Env) (catalog, error) {
 	if err := s.waitForPlugins(ctx); err != nil {
 		return catalog{}, err
 	}
+	return s.waitForCatalog(ctx)
+}
+
+func (s *Server) readCatalog(ctx context.Context) (catalog, error) {
 	providers, err := list[provider](ctx, s, "/provider")
 	if err != nil {
 		return catalog{}, err
@@ -166,6 +171,81 @@ func inspectCatalog(ctx context.Context, env Env) (catalog, error) {
 		return catalog{}, err
 	}
 	return catalog{providers: providers, models: models, integrations: integrations}, nil
+}
+
+func (s *Server) waitForCatalog(ctx context.Context) (catalog, error) {
+	const (
+		catalogPoll  = 200 * time.Millisecond
+		catalogQuiet = 800 * time.Millisecond
+		catalogLimit = 5 * time.Second
+	)
+	current, err := s.readCatalog(ctx)
+	if err != nil {
+		return catalog{}, err
+	}
+	// OpenCode publishes model lists in the background without a completion
+	// signal. Once every visible sign-in provider has models, we wait for
+	// 800 ms with no membership changes. A provider that is still invisible
+	// after that quiet window may be missed. An incomplete catalog can wait
+	// up to 5 seconds after the initial read.
+	poll, cancel := context.WithTimeout(ctx, catalogLimit)
+	defer cancel()
+	members, incomplete := current.inventory()
+	quietUntil := time.Now().Add(catalogQuiet)
+	for {
+		delay := catalogPoll
+		if !incomplete {
+			delay = min(delay, time.Until(quietUntil))
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-poll.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if err := ctx.Err(); err != nil {
+			return catalog{}, err
+		}
+		if poll.Err() != nil {
+			return current, nil
+		}
+		next, err := s.readCatalog(poll)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && poll.Err() != nil && ctx.Err() == nil {
+				return current, nil
+			}
+			return catalog{}, err
+		}
+		nextMembers, nextIncomplete := next.inventory()
+		now := time.Now()
+		if !maps.Equal(members, nextMembers) || incomplete != nextIncomplete {
+			quietUntil = now.Add(catalogQuiet)
+		} else if !nextIncomplete && !now.Before(quietUntil) {
+			return next, nil
+		}
+		current, members, incomplete = next, nextMembers, nextIncomplete
+	}
+}
+
+func (c catalog) inventory() (members map[[2]string]struct{}, incomplete bool) {
+	members = make(map[[2]string]struct{}, len(c.providers)+len(c.models))
+	missing := make(map[string]bool, len(c.providers))
+	for _, p := range c.providers {
+		// An empty model ID marks the provider itself in the inventory.
+		members[[2]string{p.ID, ""}] = struct{}{}
+		if p.ID == FreeProvider && !slices.ContainsFunc(c.integrations, func(i integration) bool {
+			return i.ID == p.integrationID() && i.source() != "config"
+		}) {
+			continue
+		}
+		missing[p.ID] = true
+	}
+	noProvider := len(missing) == 0
+	for _, m := range c.models {
+		members[[2]string{m.ProviderID, m.ID}] = struct{}{}
+		delete(missing, m.ProviderID)
+	}
+	return members, noProvider || len(missing) > 0
 }
 
 func list[T any](ctx context.Context, s *Server, path string) ([]T, error) {

@@ -258,13 +258,18 @@ func (w *world) restart() {
 
 func (w *world) launch(prompt string) runs.Run {
 	w.t.Helper()
+	return w.launchModel(prompt, "stub/m", "high")
+}
+
+func (w *world) launchModel(prompt, model, effort string) runs.Run {
+	w.t.Helper()
 	w.cards++
 	card, err := w.store.CreateCard(w.ctx, "demo", fmt.Sprint("card ", w.cards), "")
 	if err != nil {
 		w.t.Fatal(err)
 	}
 	run, err := w.control.Launch(w.ctx, launch.Request{Key: card.ID, CardID: card.ID, FolderID: w.folder,
-		Runtime: "opencode", Model: "stub/m", Effort: "high", Prompt: prompt})
+		Runtime: "opencode", Model: model, Effort: effort, Prompt: prompt})
 	if err != nil {
 		w.t.Fatal(err)
 	}
