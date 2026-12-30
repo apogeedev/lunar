@@ -1,4 +1,4 @@
-// Package opencode2 inspects an installed OpenCode 2 CLI via a private server.
+// Package opencode2 inspects and runs OpenCode 2 via private servers.
 package opencode2
 
 import (
@@ -56,9 +56,48 @@ type Server struct {
 
 var listening = regexp.MustCompile(`^server listening on (http://127\.0\.0\.1:[1-9][0-9]{0,4})$`)
 
-// StartServer runs OpenCode in a neutral directory and waits for it to listen
-// on an OS-assigned loopback port. The caller must Close a successful server.
+func serverClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{}, // direct loopback, including with proxy variables set
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func dataCall[T any](ctx context.Context, s *Server, method, path string, in any, out *T) error {
+	var result struct {
+		Data *T `json:"data"`
+	}
+	if err := s.call(ctx, method, path, in, &result); err != nil {
+		return err
+	}
+	if result.Data == nil {
+		return errors.New("opencode2: missing API response data")
+	}
+	*out = *result.Data
+	return nil
+}
+
+func statusCode(err error) int {
+	var api *APIError
+	if errors.As(err, &api) {
+		return api.Status
+	}
+	return 0
+}
+
+// StartServer runs OpenCode in a neutral directory on an OS-assigned loopback
+// port and waits for its profile migration. The caller must Close the server.
 func StartServer(ctx context.Context, e Env) (*Server, error) {
+	env, lock, err := profileEnv(e, "")
+	if err != nil {
+		return nil, err
+	}
+	return startProfileServer(ctx, env, lock)
+}
+
+func startPrivateServer(ctx context.Context, e Env) (*Server, error) {
 	dir, err := os.MkdirTemp("", "lunar-opencode2-")
 	if err != nil {
 		return nil, errors.New("opencode2: could not create server directory")
@@ -69,12 +108,7 @@ func StartServer(ctx context.Context, e Env) (*Server, error) {
 		password: hex.EncodeToString(token[:]),
 		dir:      dir,
 		done:     make(chan struct{}),
-		client: &http.Client{
-			Transport: &http.Transport{}, // direct loopback requests, including with proxy variables set
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		client:   serverClient(),
 	}
 
 	cmd := exec.CommandContext(ctx, e.Path, "serve", "--hostname", "127.0.0.1", "--port", "0")

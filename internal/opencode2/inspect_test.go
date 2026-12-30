@@ -33,8 +33,10 @@ func fakeEnv(t *testing.T, mode string) (Env, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	observation := filepath.Join(t.TempDir(), "child")
+	home := t.TempDir()
+	observation := filepath.Join(home, "child")
 	return Env{Path: executable, Env: []string{
+		"HOME=" + home, "XDG_DATA_HOME=" + filepath.Join(home, "data"),
 		"LUNAR_FAKE_OPENCODE2=1", "FAKE_MODE=" + mode, "FAKE_OBSERVATION=" + observation,
 		"OPENCODE_PASSWORD=inherited", "OPENCODE_SERVER_PASSWORD=legacy", "OPENCODE_SERVER_USERNAME=legacy",
 	}}, observation
@@ -59,6 +61,9 @@ func fakeServe() {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/experimental/migration/v1", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"status":"completed"}`)
+	})
 	if strings.HasPrefix(mode, "login-") {
 		fakeLoginRoutes(mux, strings.TrimPrefix(mode, "login-"), os.Getenv("FAKE_OBSERVATION"))
 	} else {
