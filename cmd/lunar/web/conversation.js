@@ -401,14 +401,17 @@ const OPEN_ERRORS = {
   open_unsupported: "Opening files is not supported on this system.",
 };
 
-async function openLinked(target, run) {
+async function openLinked(target, run, outside) {
   // Cleared so that a repeated message is announced again.
   announce("");
   try {
-    await openFile(target, run);
+    await openFile(target, run, outside);
   } catch (error) {
     console.warn(error);
-    announce(OPEN_ERRORS[error.code] ?? "Couldn’t open that file. Try again.", true);
+    const action = !outside && error.code === "file_not_allowed"
+      ? { label: "Open anyway", run: () => openLinked(target, run, true) }
+      : undefined;
+    announce(OPEN_ERRORS[error.code] ?? "Couldn’t open that file. Try again.", true, false, action);
   }
 }
 

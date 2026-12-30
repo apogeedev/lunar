@@ -27,15 +27,15 @@ import (
 )
 
 // registerFiles opens the local files that Markdown links to, for the app page
-// only. The page names the link's target and the run it is from, if any, never a
-// folder: the run's own and the registered ones are allowed, and a relative target
-// starts from the run's own. A remote run's links name files on its machine, so
-// none of them is opened here, not even one under a registered folder.
+// only. By default the run's own and registered folders are allowed. The page
+// can explicitly allow an outside file for one request. Relative targets still
+// start from the run's folder, and remote runs are refused.
 func registerFiles(mux *http.ServeMux, app appSession, store *board.Store, agents *runs.Manager, opener *fileopen.Opener) {
 	mux.HandleFunc("POST /api/files/open", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Target string `json:"target"`
-			Run    string `json:"run"`
+			Target  string `json:"target"`
+			Run     string `json:"run"`
+			Outside bool   `json:"outside"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(&in); err != nil {
 			writeError(w, board.ErrInvalid)
@@ -66,7 +66,7 @@ func registerFiles(mux *http.ServeMux, app appSession, store *board.Store, agent
 				roots = append(roots, folder.Path)
 			}
 		}
-		if err := opener.Open(r.Context(), in.Target, base, roots); err != nil {
+		if err := opener.Open(r.Context(), in.Target, base, roots, in.Outside); err != nil {
 			writeError(w, err)
 			return
 		}

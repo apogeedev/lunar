@@ -1,6 +1,6 @@
 // Package fileopen opens local files that agents link to with macOS `open`.
-// Agents choose the targets, so a file opens only inside the folders the caller
-// allows, and in a way that never runs it.
+// Agents choose the targets, so opening outside the caller's allowed folders
+// requires an explicit override. Files are always shown without running them.
 package fileopen
 
 import (
@@ -77,10 +77,10 @@ func run(ctx context.Context, program string, args ...string) error {
 	return nil
 }
 
-// Open opens the file that target, the path of a link, names within one of
-// roots. A relative target starts from base, an absolute path, and is invalid
-// without one. A line number in target is ignored.
-func (o *Opener) Open(ctx context.Context, target, base string, roots []string) error {
+// Open opens the file named by target within one of roots unless allowOutside
+// is true for this request. A relative target requires an absolute base. A line
+// number in target is ignored.
+func (o *Opener) Open(ctx context.Context, target, base string, roots []string, allowOutside bool) error {
 	// Elsewhere `open` can be another program.
 	if o.OS != "darwin" {
 		return ErrUnsupported
@@ -89,7 +89,7 @@ func (o *Opener) Open(ctx context.Context, target, base string, roots []string) 
 	if err != nil {
 		return err
 	}
-	if !within(path, roots) {
+	if !allowOutside && !within(path, roots) {
 		return ErrNotAllowed
 	}
 	how, err := flags(path)

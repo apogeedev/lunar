@@ -186,16 +186,19 @@ try {
   mkdirSync(join(data, "my repo"));
   writeFileSync(join(data, "my repo", "README.md"), "# Read me\n");
   writeFileSync(join(data, "run.command"), "#!/bin/sh\n");
-  writeFileSync(join(outside, "secret.md"), "secret\n");
+  const secret = join(outside, "secret.md");
+  writeFileSync(secret, "secret\n");
   writeFileSync(join(data, "Board.md"), "# Board\n"); // the run's folder is the data root
-  symlinkSync(join(outside, "secret.md"), join(data, "out.md"));
+  symlinkSync(secret, join(data, "out.md"));
   const readme = join(data, "my repo", "README.md");
   const mac = process.platform === "darwin";
   const toast = page.locator("#toast");
+  const outsideWarning = "Lunar only opens files in the conversation’s own folder and in folders added to Lunar. Open anyway";
+  const openAnyway = (inToast) => inToast.getByRole("button", { name: "Open anyway", exact: true });
   const sentOpens = [];
   page.on("request", (r) => { if (r.url().endsWith("/api/files/open")) sentOpens.push(r.postDataJSON()); });
   seed("append", one, [["message", { id: "files", partial: true, delta:
-    `Files: [the readme](<${readme}:12>), [the script](${data}/run.command), [the secret](${outside}/secret.md), [nothing](${data}/none.md), [View board](./Board.md), [the way out](out.md) and [an anchor](#a).` }]]);
+    `Files: [the readme](<${readme}:12>), [the script](${data}/run.command), [the secret](${secret}), [nothing](${data}/none.md), [View board](./Board.md), [the way out](out.md) and [an anchor](#a).` }]]);
   const file = (name, within = view) => within.getByRole("button", { name, exact: true });
   await file("the readme").waitFor();
   check("a file link shows only its label", (await view.locator(".message").filter({ hasText: "Files:" }).textContent()).includes("Files: the readme, the script, the secret, nothing, View board, the way out and [an anchor](#a)."));
@@ -210,27 +213,37 @@ try {
     check("a script opens as text", await until(() => openArgs().length > 1) && openArgs().slice(1).join("|") === `-t|${data}/run.command`, openArgs().join("|"));
     check("the page names the run, and no folder", JSON.stringify(sentOpens[0]) === JSON.stringify({ target: `${readme}:12`, run: one }), JSON.stringify(sentOpens[0]));
     await file("the secret").click();
-    check("a file outside the folders is refused", await until(async () => (await toast.textContent()).includes("only opens files in")));
+    check("an outside file warns and offers Open anyway", await until(async () => (await toast.textContent()) === outsideWarning));
+    check("the warning opens nothing", openArgs().length === 3, openArgs().join("|"));
+    await openAnyway(toast).click();
+    check("Open anyway opens the file once and clears the warning", await until(async () => openArgs().length === 4 && (await toast.textContent()) === "") && openArgs().at(-1) === secret, openArgs().join("|"));
+    check("only the retry asks to open outside", JSON.stringify(sentOpens.at(-1)) === JSON.stringify({ target: secret, run: one, outside: true }), JSON.stringify(sentOpens.at(-1)));
+    await file("the secret").click();
+    check("another click warns again and opens nothing", await until(async () => (await toast.textContent()) === outsideWarning) && openArgs().length === 4, openArgs().join("|"));
+    check("the ordinary request omits outside", JSON.stringify(sentOpens.at(-1)) === JSON.stringify({ target: secret, run: one }), JSON.stringify(sentOpens.at(-1)));
     await file("nothing").click();
     check("a missing file has a message of its own", await until(async () => (await toast.textContent()).includes("doesn’t exist")));
-    check("neither opens anything", openArgs().length === 3, openArgs().join("|"));
+    check("a missing file offers no override and opens nothing", (await openAnyway(toast).count()) === 0 && openArgs().length === 4, openArgs().join("|"));
     const address = page.url();
     await file("View board").click();
-    check("a relative link opens from the run's folder", await until(() => openArgs().length > 3) && openArgs().slice(3).join("|") === join(data, "Board.md"), openArgs().join("|"));
+    check("a relative link opens from the run's folder", await until(() => openArgs().length > 4) && openArgs().slice(4).join("|") === join(data, "Board.md"), openArgs().join("|"));
     check("the page sends it as written", JSON.stringify(sentOpens.at(-1)) === JSON.stringify({ target: "./Board.md", run: one }), JSON.stringify(sentOpens.at(-1)));
     check("and stays at its address", page.url() === address, page.url());
     const refused = page.waitForResponse((r) => r.url().endsWith("/api/files/open") && r.request().postDataJSON().target === "out.md");
     await file("the way out").click();
-    check("a relative link that leads outside is refused", (await refused).status() === 403 && await until(async () => (await toast.textContent()).includes("only opens files in")));
-    check("and opens nothing", openArgs().length === 4, openArgs().join("|"));
+    check("a relative link that leads outside is refused", (await refused).status() === 403 && await until(async () => (await toast.textContent()) === outsideWarning));
+    check("and opens nothing", openArgs().length === 5, openArgs().join("|"));
+    await openAnyway(toast).press("Enter");
+    check("Enter on Open anyway opens the symlink's destination once", await until(async () => openArgs().length === 6 && (await toast.textContent()) === "") && openArgs().at(-1) === secret, openArgs().join("|"));
   } else {
     console.log("  skip opening files: macOS only");
     await page.keyboard.press("Enter");
     check("a click says that opening is not supported", await until(async () => (await toast.textContent()).includes("not supported")));
+    check("unsupported opening offers no override", (await openAnyway(toast).count()) === 0);
     check("and runs nothing", openArgs().length === 0, openArgs().join("|"));
   }
   // A card's text comes from no run; the folder is registered.
-  const linked = (await api("/api/cards", { project, prompt: `Linked card\n\nSee [the readme](<${readme}>) and [the board](./Board.md).` })).id;
+  const linked = (await api("/api/cards", { project, prompt: `Linked card\n\nSee [the readme](<${readme}>) and [the board](./Board.md). Also see [the secret](${secret}).` })).id;
   const openedBefore = openArgs().length;
   await page.evaluate(() => { location.hash = ""; });
   await page.locator(`.card-open[data-id="${linked}"]`).click({ timeout: 15000 });
@@ -238,8 +251,15 @@ try {
   await file("the readme", dialog).waitFor();
   check("a relative link in a card's description stays text", (await dialog.locator(".markdown").first().textContent()).includes("See the readme and [the board](./Board.md).") && (await file("the board", dialog).count()) === 0);
   await file("the readme", dialog).click();
-  if (mac) check("a link in a card's description opens too", await until(() => openArgs().length > openedBefore) && openArgs().at(-1) === readme && !("run" in sentOpens.at(-1)), openArgs().join("|"));
-  else check("a link in a card's description says so too", await until(async () => (await dialog.locator(".toast").textContent()).includes("not supported")));
+  const dialogToast = dialog.locator(".toast");
+  if (mac) {
+    check("a link in a card's description opens too", await until(() => openArgs().length === openedBefore + 1) && openArgs().at(-1) === readme && !("run" in sentOpens.at(-1)), openArgs().join("|"));
+    await file("the secret", dialog).click();
+    check("the card's warning appears in its dialog", await until(async () => (await dialogToast.textContent()) === outsideWarning) && openArgs().length === openedBefore + 1);
+    await openAnyway(dialogToast).click();
+    check("the card's Open anyway opens the file once", await until(async () => openArgs().length === openedBefore + 2 && (await dialogToast.textContent()) === "") && openArgs().at(-1) === secret, openArgs().join("|"));
+    check("the card's retry needs no run", JSON.stringify(sentOpens.at(-1)) === JSON.stringify({ target: secret, outside: true }), JSON.stringify(sentOpens.at(-1)));
+  } else check("a link in a card's description says so too", await until(async () => (await dialogToast.textContent()).includes("not supported")));
   await page.keyboard.press("Escape");
   await rail.filter({ hasText: "First card" }).click();
   await shows("Files: ");

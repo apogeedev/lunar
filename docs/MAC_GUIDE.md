@@ -205,12 +205,16 @@ When tmux is missing, starting an agent says so in "New conversation".
 The window shows only Lunar's own page. Links to web sites and mail addresses, and
 the sign-in pages of agents, open in your default browser or mail app.
 
-A link to a local file in a conversation or a card opens it on the Mac, if the file
-is in a registered folder or in the conversation's folder. Markdown, plain text,
-CSV, PDF and images open in their default app. Other text files and scripts open in
-your default text editor, which Finder's "Open With" sets for that kind of file;
-Lunar has no editor setting of its own and never runs a script. Anything else is
-shown in Finder. A line number in the link is ignored.
+A link to a local file in a conversation or a card opens it on the Mac if the file
+is in a registered folder or in the conversation's folder. For a file outside those
+folders, Lunar shows a warning. Choose **Open anyway** to open that file once.
+The next click on the link shows the warning again.
+
+Markdown, plain text, CSV, PDF and images open in their default app. Other text
+files and scripts open in your default text editor. Use Finder's "Open With" to
+set the editor for that kind of file. Lunar has no editor setting of its own and
+never runs a script. Anything else is shown in Finder. A line number in the link is
+ignored.
 
 Remote conversation links open **Remote file**. **Download** saves a copy in
 the Mac’s Downloads folder, with a number added if the filename is already

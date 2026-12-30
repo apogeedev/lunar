@@ -278,8 +278,8 @@ export async function interruptRun(run, request, unlessQueued = false) {
 // Opens the local file a link names, in Lunar's own choice of app. `run` is the
 // run the link is from, if any: its folder then counts as allowed, and a relative
 // target starts from it.
-export async function openFile(target, run) {
-  await session("/api/files/open", jsonAs("POST", { target, run }));
+export async function openFile(target, run, outside) {
+  await session("/api/files/open", jsonAs("POST", { target, run, outside }));
 }
 
 function remoteFileRequest(action, target, run, signal, headers = {}) {

@@ -88,10 +88,15 @@ func TestOpenFileAPI(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return rec.Code, out.Error
 	}
-	body := func(target, run string) string {
-		raw, _ := json.Marshal(map[string]string{"target": target, "run": run})
+	openBody := func(target, run string, outside *bool) string {
+		raw, _ := json.Marshal(struct {
+			Target  string `json:"target"`
+			Run     string `json:"run"`
+			Outside *bool  `json:"outside,omitempty"`
+		}{target, run, outside})
 		return string(raw)
 	}
+	body := func(target, run string) string { return openBody(target, run, nil) }
 	check := func(name, token, body string, status int, code string, opened ...string) {
 		t.Helper()
 		ran = nil
@@ -122,14 +127,27 @@ func TestOpenFileAPI(t *testing.T) {
 	check("relative path that leads outside", "token", body("../"+filepath.Base(filepath.Dir(file["elsewhere"]))+"/a.md", run.ID), http.StatusForbidden, "file_not_allowed")
 	check("relative symlink that leads outside", "token", body("out.md", run.ID), http.StatusForbidden, "file_not_allowed")
 	check("relative path from an unknown run", "token", body("a.md", "none"), http.StatusNotFound, "run_not_found")
+	outside, inside := true, false
+	check("outside false", "token", openBody(file["elsewhere"], run.ID, &inside), http.StatusForbidden, "file_not_allowed")
+	check("outside with run", "token", openBody(file["elsewhere"], run.ID, &outside), http.StatusNoContent, "", file["elsewhere"])
+	check("outside without run", "token", openBody(file["elsewhere"], "", &outside), http.StatusNoContent, "", file["elsewhere"])
+	check("outside via relative path", "token", openBody("../"+filepath.Base(filepath.Dir(file["elsewhere"]))+"/a.md", run.ID, &outside), http.StatusNoContent, "", file["elsewhere"])
+	check("outside via symlink", "token", openBody("out.md", run.ID, &outside), http.StatusNoContent, "", file["elsewhere"])
+	check("ordinary open after override", "token", body(file["elsewhere"], run.ID), http.StatusForbidden, "file_not_allowed")
+	check("outside with no token", "", openBody(file["elsewhere"], run.ID, &outside), http.StatusForbidden, "no_session")
+	check("outside with wrong token", "other", openBody(file["elsewhere"], run.ID, &outside), http.StatusForbidden, "no_session")
+	check("outside with unknown run", "token", openBody(file["elsewhere"], "none", &outside), http.StatusNotFound, "run_not_found")
+	check("missing outside file", "token", openBody(file["elsewhere"]+"x", run.ID, &outside), http.StatusNotFound, "file_not_found")
 	// Neither the process's directory nor a registered folder stands in for the run's.
 	t.Chdir(filepath.Dir(file["registered"]))
 	check("relative path without a run", "token", body("a.md", ""), http.StatusBadRequest, "invalid")
+	check("outside relative path without a run", "token", openBody("a.md", "", &outside), http.StatusBadRequest, "invalid")
 	check("malformed", "token", "nonsense", http.StatusBadRequest, "invalid")
 	failure = errors.New("no app")
 	check("failing open", "token", body(file["registered"], ""), http.StatusInternalServerError, "internal", file["registered"])
 	opener.OS = "linux"
 	check("other system", "token", body(file["registered"], ""), http.StatusNotImplemented, "open_unsupported")
+	check("outside on other system", "token", openBody(file["elsewhere"], "", &outside), http.StatusNotImplemented, "open_unsupported")
 }
 
 // A remote run's links name files on its machine. None of them is opened here,
@@ -167,9 +185,13 @@ func TestOpenFileRefusesRemoteRuns(t *testing.T) {
 	}}
 	mux := http.NewServeMux()
 	registerFiles(mux, "token", store, agents, opener)
-	check := func(name, target string) {
+	check := func(name, target string, outside bool) {
 		t.Helper()
-		raw, _ := json.Marshal(map[string]string{"target": target, "run": run.ID})
+		body := map[string]any{"target": target, "run": run.ID}
+		if outside {
+			body["outside"] = true
+		}
+		raw, _ := json.Marshal(body)
 		req := httptest.NewRequest("POST", "http://127.0.0.1/api/files/open", strings.NewReader(string(raw)))
 		req.Header.Set(sessionHeader, "token")
 		rec := httptest.NewRecorder()
@@ -188,8 +210,9 @@ func TestOpenFileRefusesRemoteRuns(t *testing.T) {
 		if err := step(); err != nil {
 			t.Fatal(err)
 		}
-		check("absolute path under a registered folder", file)
-		check("relative path", "a.md")
+		check("absolute path under a registered folder", file, false)
+		check("relative path", "a.md", false)
+		check("outside override", file, true)
 	}
 }
 

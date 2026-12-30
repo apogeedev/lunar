@@ -46,6 +46,11 @@ func open(t *testing.T, target string, roots ...string) ([]string, error) {
 
 func openFrom(t *testing.T, base, target string, roots ...string) ([]string, error) {
 	t.Helper()
+	return openWithOutside(t, base, target, roots, false)
+}
+
+func openWithOutside(t *testing.T, base, target string, roots []string, outside bool) ([]string, error) {
+	t.Helper()
 	var got []string
 	o := Opener{OS: "darwin", Run: func(ctx context.Context, args ...string) error {
 		if _, bounded := ctx.Deadline(); !bounded {
@@ -57,8 +62,31 @@ func openFrom(t *testing.T, base, target string, roots ...string) ([]string, err
 		got = args
 		return nil
 	}}
-	err := o.Open(context.Background(), target, base, roots)
+	err := o.Open(context.Background(), target, base, roots, outside)
 	return got, err
+}
+
+func TestOpenOutside(t *testing.T) {
+	dir := tree(t, map[string]string{
+		"run/": "", "outside.md": "", "run.command": "#!/bin/sh", "tool": "\xcf\xfa\x00",
+		"App.app/": "", "folder/": "",
+	})
+	for name, want := range map[string][]string{
+		"outside.md":  {filepath.Join(dir, "outside.md")},
+		"run.command": {"-t", filepath.Join(dir, "run.command")},
+		"tool":        {"-R", filepath.Join(dir, "tool")},
+		"App.app":     {"-R", filepath.Join(dir, "App.app")},
+		"folder":      {"-R", filepath.Join(dir, "folder")},
+	} {
+		target := filepath.Join(dir, name)
+		roots := []string{filepath.Join(dir, "run")}
+		if got, err := openWithOutside(t, "", target, roots, true); err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: ran %q, %v; want %q", name, got, err, want)
+		}
+		if got, err := open(t, target, roots...); !errors.Is(err, ErrNotAllowed) || got != nil {
+			t.Errorf("%s without override: ran %q, %v", name, got, err)
+		}
+	}
 }
 
 func TestAllowedFolders(t *testing.T) {
@@ -222,7 +250,7 @@ func TestOtherSystemsRunNothing(t *testing.T) {
 		t.Error("ran open")
 		return nil
 	}}
-	if err := o.Open(context.Background(), filepath.Join(dir, "a.md"), "", []string{dir}); !errors.Is(err, ErrUnsupported) {
+	if err := o.Open(context.Background(), filepath.Join(dir, "a.md"), "", []string{dir}, false); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("linux: %v", err)
 	}
 }
