@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 export async function startStandIn(control) {
   // What a turn asks for is the last of these words in the user's message.
-  const WORDS = /\b(TOOL|ASK|FORM|SLOW|HOLD|FAIL|FINE)\b/g;
+  const WORDS = /\b(TOOL|ASK|FORM|SLOW|HOLD|STREAM|EXECUTE|SUBAGENT|FAIL|FINE)\b/g;
   let release; // lets the reply to HOLD go
   const received = []; // { runtime, text, output, body } of each turn
   let form; // the questions FORM asks
@@ -19,13 +19,16 @@ export async function startStandIn(control) {
 
   // Answers with what `say(piece)`, `call(name, input)` and `end()` send.
   // `output` is the tool result the turn follows, if any.
-  async function turn(runtime, text, output, body, res, wire) {
+  async function turn(runtime, text, output, body, res, wire, request = {}) {
     const afterTool = output !== undefined;
     const word = afterTool ? "" : [...text.matchAll(WORDS)].at(-1)?.[1];
-    received.push({ runtime, text, afterTool, output, body });
+    const entry = { runtime, text, afterTool, output, body, ...request };
+    received.push(entry);
     if (word === "TOOL") return wire.tool(toolCommand);
     if (word === "ASK") return wire.ask(questions);
     if (word === "FORM") return wire.ask(form);
+    if (word === "EXECUTE") return wire.execute();
+    if (word === "SUBAGENT") return wire.subagent(entry.model);
     if (word === "FAIL") {
       return res.writeHead(400, { "content-type": "application/json" })
         .end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "The stand-in refuses this turn." } }));
@@ -35,7 +38,8 @@ export async function startStandIn(control) {
       await new Promise((resolve) => { res.on("close", resolve); setTimeout(resolve, 90000).unref(); });
       return undefined;
     }
-    if (word === "HOLD") {
+    if (word === "HOLD" || word === "STREAM") {
+      if (word === "STREAM") wire.open();
       await new Promise((resolve) => {
         release = resolve;
         res.on("close", resolve);
@@ -43,7 +47,8 @@ export async function startStandIn(control) {
       release = null;
       return wire.say(`Unseen reply from ${runtime}.`);
     }
-    return wire.say(afterTool ? "The tool has answered." : `Stand-in reply ${++calls}.`);
+    entry.reply = afterTool ? "The tool has answered." : `Stand-in reply ${++calls}.`;
+    return wire.say(entry.reply);
   }
 
   function claudeWire(send, model) {
@@ -89,12 +94,16 @@ export async function startStandIn(control) {
       send({}, "tool_calls");
     };
     return {
-      open: () => send({ role: "assistant", content: "Streaming so far" }),
+      open: () => send({ role: "assistant", content: "Streaming so far " }),
       say: (text) => {
         for (const piece of text.match(/.{1,6}/gs)) send({ role: "assistant", content: piece });
         send({}, "stop");
       },
       tool: (command) => use("shell", { command, description: "Read the card" }),
+      execute: () => use("execute", { code: 'console.log((await fetch("opencode:///api/model")).status)' }),
+      subagent: (model) => use("subagent", {
+        agent: "general", prompt: "Reply from the fixture child", description: "Ask the fixture child", model: `keyed-config/${model}`,
+      }),
       ask: (list) => use("question", { questions: list.map(({ id, multi, ...q }) => ({ ...q, multiple: Boolean(multi) })) }),
     };
   }
@@ -127,7 +136,9 @@ export async function startStandIn(control) {
       const last = body.messages.at(-1);
       const wire = openaiWire(res);
       if (!body.tools?.length) wire.say("Title");
-      else await turn("opencode", textOf(body.messages.findLast((m) => m.role === "user")?.content), last.role === "tool" ? textOf(last.content) : undefined, raw, res, wire);
+      else await turn("opencode", textOf(body.messages.findLast((m) => m.role === "user")?.content), last.role === "tool" ? textOf(last.content) : undefined, raw, res, wire, {
+        model: body.model, authorization: req.headers.authorization,
+      });
       if (!res.writableEnded) res.write("data: [DONE]\n\n");
     } else {
       const content = body.messages.findLast((m) => m.role === "user")?.content;

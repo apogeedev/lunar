@@ -18,7 +18,7 @@ import (
 func TestIntegrationOpenCodeDiscovery(t *testing.T) {
 	version := os.Getenv("LUNAR_OPENCODE_DISCOVERY_VERSION")
 	if version == "" {
-		version = "2.5.1"
+		version = expectedOpenCodeVersion()
 	}
 	path, home, env, ctx := isolatedOpenCodeVersion(t, version)
 	var requests atomic.Int32
@@ -97,6 +97,7 @@ func TestIntegrationOpenCodeDiscovery(t *testing.T) {
 			}
 		})
 		t.Run("run", func(t *testing.T) {
+			t.Setenv("LUNAR_QA_OPENCODE_VERSION", version)
 			w := newWorld(t)
 			writeFixture(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode", "opencode.json"), config, 0o600)
 			run := w.launchModel("Hello", provider+"/fixture-model", "")

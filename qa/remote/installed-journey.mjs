@@ -8,7 +8,7 @@ export const claudeVersions = ["2.1.354", "2.1.337"];
 export const pins = {
   claude: process.env.LUNAR_QA_CLAUDE_VERSION ?? claudeVersions[0],
   codex: "0.174.0",
-  opencode: "1.19.6",
+  opencode: "2.5.1",
 };
 // Codex and OpenCode use their isolated configured defaults. The remote
 // launch API validates an explicit model against its discovered catalog.
@@ -141,7 +141,13 @@ export async function exerciseInstalled({ profile, label, call, target, dispatch
       const replied = (text) => until("assistant reply", async () => (await events()).some(
         ({ kind, payload }) => kind === "message" && payload.role === "assistant" && text.test(payload.text ?? "")), 90);
       const queue = (id, text) => ok("PUT", route + "/queue", { id, text, request: "" });
-      const turns = async (marker) => (await state()).turns.filter((entry) => entry.runtime === runtime && entry.marker === "LUNAR-QA-" + marker).length;
+      const turns = async (marker) => {
+        const seen = (await state()).turns.filter((entry) => entry.runtime === runtime && entry.marker === "LUNAR-QA-" + marker);
+        if (runtime === "opencode") {
+          for (const entry of seen) assert.equal(entry.model, "m");
+        }
+        return seen.length;
+      };
 
       if (runtime !== "opencode") {
         phase("folder trust");

@@ -262,8 +262,9 @@ make integration
 
 Runs the Go `integration` tests, the Claude Code conversation tests
 (`LUNAR_CLAUDE_E2E=1`), `onboarding.mjs`, and `real.mjs` and
-`runtimes.mjs` (the packaged binary against the installed CLIs). It needs `claude`, `codex` and `opencode` on
-PATH at supported versions; a missing or old one fails the target.
+`runtimes.mjs` and `opencode-providers.mjs` (the packaged binary against the
+installed CLIs). It needs `claude`, `codex` and `opencode` on PATH. The OpenCode
+checks default to the 2.5.1 pin.
 
 The OpenCode adapter test also needs `tmux`. It launches runs on the installed
 OpenCode with a disposable profile whose only model is a loopback stub, so it
@@ -284,7 +285,39 @@ server stands in for every model. Runtime detection and the folder chooser are
 stubbed. After `make build`, `./offline.sh node runtimes.mjs --only codex` in
 this directory runs one runtime.
 
-The installed-CLI stages (the Go tests, `real.mjs` and `runtimes.mjs`) run under `offline.sh`,
+`opencode-providers.mjs` uses real runtime detection in Settings and the
+launcher. Separate profiles exercise a local plugin with a stored synthetic
+key, a keyed config provider with a display name distinct from its ID, and a
+keyless config provider. The keyed provider has 12 models, including one
+selected by typing part of its display name. Each profile completes a first
+turn and a follow-up with the selected model ID recorded by the loopback stub.
+The plugin case verifies live text before releasing the stub response, then
+ends and resumes the run and checks that the next request retains its history.
+Separate free-only and failed-server profiles verify both Settings states.
+
+For a targeted replay, run `make build` and install the smoke npm dependencies.
+Put a private npm installation of `@opencode/cli@2.5.1` first on PATH and run
+`qa/smoke/offline.sh node qa/smoke/opencode-providers.mjs` from the repo root.
+To qualify a different OpenCode 2 release, set `LUNAR_QA_OPENCODE_VERSION` to its
+exact version and put that private binary first on PATH. The Go OpenCode
+integration tests and the provider browser journey both check the selected
+version. For a discovery-only replay, `LUNAR_OPENCODE_DISCOVERY_VERSION` can
+select a version independently. Run these OpenCode checks under the same
+loopback restriction:
+
+```sh
+qa/smoke/offline.sh go test -count=1 -tags integration -run Integration ./internal/opencode
+qa/smoke/offline.sh node qa/smoke/runtimes.mjs --only opencode
+qa/smoke/offline.sh node qa/smoke/opencode-providers.mjs
+qa/smoke/offline.sh node qa/smoke/opencode-providers.mjs latest-tools
+```
+
+The optional `latest-tools` case needs OpenCode 2.7.0 or a compatible later
+release. It approves an `opencode_api` request from `execute` and checks that
+a subagent turn returns to idle. Each check creates disposable HOME and XDG
+profiles. Keep the host's installed OpenCode and its profile out of these runs.
+
+The installed-CLI stages run under `offline.sh`,
 which allows loopback only and refuses to run if outbound connections are not
 blocked. The CLIs answer from their bundled catalogs. macOS uses
 `sandbox-exec`. Linux needs `ip`, and either loopback as the only interface up or

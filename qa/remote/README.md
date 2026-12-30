@@ -332,7 +332,7 @@ verified host key.
 node qa/remote/host-readiness.mjs --installed --interactive
 ```
 
-The default replay uses Claude Code 2.1.354, Codex 0.174.0 and OpenCode 1.19.6.
+The default replay uses Claude Code 2.1.354, Codex 0.174.0 and OpenCode 2.5.1.
 For the legacy Claude folder-trust regression, use a separate artifact
 directory with Claude Code 2.1.337 and the same Codex, OpenCode and Node
 binaries.
@@ -347,7 +347,8 @@ client gets its own network and PID namespaces, clean runtime profiles, relay,
 tmux sockets, synthetic repository and local board. The runner requires the
 containment probe in each journey namespace and checks the shared deterministic
 smoke model over loopback before launch, trust, question answers, follow-up and
-release of a held reply. Missing containment, mismatched versions and unavailable
+release of a held reply. The OpenCode turn checks also verify the configured
+model ID observed by the loopback stub. Missing containment, mismatched versions and unavailable
 stand-ins fail the run. Its stream-loss check closes only the selected test
 relay attachment, holds reconnects until the archived transcript is checked,
 and then verifies recovery, queued delivery and the original tmux pane.

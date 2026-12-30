@@ -61,6 +61,7 @@ integration: build
 	(cd qa/smoke && node onboarding.mjs) || status=1; \
 	(cd qa/smoke && ./offline.sh node real.mjs) || status=1; \
 	(cd qa/smoke && ./offline.sh node runtimes.mjs) || status=1; \
+	(cd qa/smoke && ./offline.sh node opencode-providers.mjs) || status=1; \
 	exit $$status
 
 # Treat the job selector as literal text and pass it as a single argument.

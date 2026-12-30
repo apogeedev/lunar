@@ -76,17 +76,17 @@ under its installed kernel and security policy.
 | Codex | 0.174.0 | 0.174.0 | `codex-x86_64-unknown-linux-musl.tar.gz` from [OpenAI](https://github.com/openai/codex/releases/tag/rust-v0.174.0) |
 | Claude Code (default) | 2.1.337 | 2.1.354 | [`2.1.354/linux-x64/claude`](https://downloads.claude.ai/claude-code-releases/2.1.354/linux-x64/claude) |
 | Claude Code (legacy regression) | 2.1.337 | 2.1.337 | [`2.1.337/linux-x64/claude`](https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude) |
-| OpenCode | 1.19.6 | 1.19.6 | `opencode-linux-x64-baseline.tar.gz` from [OpenCode v1](https://github.com/anomalyco/opencode/releases/tag/v1.19.6) |
+| OpenCode | 2.5.1 | 2.5.1 | `opencode-linux-x64-baseline.tar.gz` from [OpenCode v2.5.1](https://github.com/anomalyco/opencode/releases/tag/v2.5.1) |
 
-Pin OpenCode to the v1 line used by the shipped adapter and the smoke
-configuration. These versions meet the registry floors. Installed-runtime
-compatibility is checked in the downstream journey. The pinned artifacts
-passed publisher integrity checks and reported the expected versions
-with networking disabled in disposable Ubuntu x86-64.
+The installed journey pins OpenCode 2.5.1 to match the packaged adapter and
+the local integration suite. Use the native Linux artifact for the
+destination architecture. OpenCode 2 can migrate older state on startup, so
+keep its HOME and all four XDG directories inside the disposable namespace
+even for version checks.
 
 With operator authorization, retrieve each artifact before entering the
-sandbox. Compare the OpenCode and Codex archives to the SHA-256 digests in
-the respective GitHub release asset metadata. Follow the [Anthropic native
+sandbox. Compare the OpenCode archive to the publisher’s release SHA256SUMS and the
+Codex archive to the digest in GitHub release asset metadata. Follow the [Anthropic native
 release verification instructions](https://code.claude.com/docs/en/setup#binary-integrity-and-code-signing)
 with `VERSION=2.1.354` or `VERSION=2.1.337` for the selected replay. Verify the
 signed manifest against Anthropic's published signing key and fingerprint,

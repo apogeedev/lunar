@@ -171,10 +171,7 @@ func openCode2Profile(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := exec.Command(path, "--version").Output()
-	if err != nil || strings.TrimSpace(string(version)) != "opencode v2.5.1" {
-		t.Fatalf("put a private OpenCode 2.5.1 on PATH, got %q (%v)", version, err)
-	}
+	requireOpenCodeVersion(t, exec.Command(path, "--version"), expectedOpenCodeVersion())
 	return home, path
 }
 

@@ -8,7 +8,7 @@ tests contacts a provider or uses quota.
 | `make test` | Go tests, named `Test…` below. Those of `internal/runs` and `internal/launch` use real tmux panes |
 | `make webtest` | `qa/settings/*.test.mjs` |
 | `make smoke-full` | the packaged app in a browser, including `remote-add.mjs` and `ssh-journey.mjs` |
-| `make integration` | the installed CLIs: `TestE2E…`, `TestIntegration…`, `real.mjs`, and `runtimes.mjs`, which drives them through the packaged app |
+| `make integration` | the installed CLIs: `TestE2E…`, `TestIntegration…`, `real.mjs`, `runtimes.mjs`, and `opencode-providers.mjs`, which drive them through the packaged app |
 | `make ssh-lab` | the disposable SSH hosts of [ssh/README.md](ssh/README.md) for SSH-target checks; outside this milestone and outside smoke |
 | `make ssh-journey` | a whole remote conversation over real SSH on such a host ([remote/README.md](remote/README.md)); outside this milestone and outside smoke |
 
@@ -29,6 +29,16 @@ disposable user or VM; see [smoke/README.md](smoke/README.md).
 form is filled in on the page and answered by the installed CLI. The check
 compares the answers Lunar records, the tool result the model is given, the
 number of model turns, and the recap after a reload.
+
+## OpenCode 2 custom providers
+
+| Case | Tests |
+| --- | --- |
+| A delayed local plugin with a stored key, a keyed config provider with a distinct display name, and a keyless config provider | `opencode-providers.mjs` in `make integration`. Each profile has one custom provider. Settings shows Ready, the launcher selects its model, and the loopback stub verifies the model ID on both turns and the synthetic bearer key where configured. |
+| Model search, live text, and native resume | `opencode-providers.mjs` searches a 12-model catalog by a partial display name and launches the match. The plugin profile displays partial text while the reply is held, then resumes its ended run and checks that the new request includes the original turns. |
+| Built-in free models and server startup failure | `opencode-providers.mjs` checks the free-only catalog and Signed out state in a fresh profile, and Sign-in check failed when the server exits. |
+| OpenCode 2.7.0 tool changes | The optional `opencode-providers.mjs latest-tools` probe checks the `execute` transcript, approval and response for `opencode_api`, and parent idle after a subagent returns. |
+| Installed Linux SSH runtime | [Remote installed journey](remote/README.md#installed-linux-runtime-journey) checks OpenCode 2.5.1 with the same loopback wire fixture, including question delivery and transcript recovery after attachment loss. |
 
 ## SSH targets and conversations
 

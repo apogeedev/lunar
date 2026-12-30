@@ -5,9 +5,9 @@ import { configureStandIn, startStandIn } from "./runtime-stand-in.mjs";
 const standIn = await startStandIn((req, res) => {
   if (req.method === "GET" && req.url === "/qa/state") {
     // Return only the synthetic markers, not provider bodies or tool results.
-    const turns = standIn.received.flatMap(({ runtime, text, afterTool }) => {
+    const turns = standIn.received.flatMap(({ runtime, text, afterTool, model }) => {
       const marker = text.match(/\bLUNAR-QA-(FIRST|FOLLOW|HOLD|QUEUE)\b/g)?.at(-1);
-      return marker && !afterTool ? [{ runtime, marker }] : [];
+      return marker && !afterTool ? [{ runtime, marker, model }] : [];
     });
     res.end(JSON.stringify({ held: Boolean(standIn.release), turns }));
   } else if (req.method === "POST" && req.url === "/qa/release" && standIn.release) {

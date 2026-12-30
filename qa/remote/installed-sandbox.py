@@ -22,7 +22,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 probe = __import__("runtime-sandbox")
 CLAUDE_VERSIONS = ("2.1.354", "2.1.337")
-VERSIONS = {"codex": "0.174.0", "opencode": "1.19.6"}
+VERSIONS = {"codex": "0.174.0", "opencode": "2.5.1"}
 MODEL = Path("/tmp/model.json")
 HTTP = build_opener(ProxyHandler({}))
 ATTACH_LOCK = Lock()
@@ -47,6 +47,10 @@ def launch(root, profile, claude_version):
     base = root / profile
     command = probe.namespace("/home/qa")
     command += [
+        "--setenv", "XDG_CONFIG_HOME", "/home/qa/.config",
+        "--setenv", "XDG_DATA_HOME", "/home/qa/.local/share",
+        "--setenv", "XDG_STATE_HOME", "/home/qa/.local/state",
+        "--setenv", "XDG_CACHE_HOME", "/home/qa/.cache",
         "--tmpfs", "/usr/local",
         "--ro-bind", str(root / "qa"), "/qa",
         "--ro-bind", str(root / "qa/passwd"), "/etc/passwd",
@@ -154,8 +158,11 @@ def serve(outer, repo, claude_version):
             probe.require(file.read(4) == b"\x7fELF", f"{name} is not a native Linux executable")
         output = subprocess.check_output([executable, "--version"], stderr=subprocess.DEVNULL,
                                          text=True, timeout=15)
-        probe.require(re.search(rf"(?<![\w.]){re.escape(version)}(?![\w.-])", output),
-                      f"{name} version does not match the QA pin")
+        if name == "opencode":
+            matches = output.strip() == f"opencode v{version}"
+        else:
+            matches = re.search(rf"(?<![\w.]){re.escape(version)}(?![\w.-])", output)
+        probe.require(matches, f"{name} version does not match the QA pin")
     subprocess.run(["git", "init", "-q", repo], check=True, timeout=5)
     with subprocess.Popen(["/qa-bin/node", "/qa/installed-model.mjs"], stdin=subprocess.DEVNULL) as model:
         try:

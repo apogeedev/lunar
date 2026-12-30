@@ -19,9 +19,24 @@ import (
 	"time"
 )
 
+func expectedOpenCodeVersion() string {
+	if version := os.Getenv("LUNAR_QA_OPENCODE_VERSION"); version != "" {
+		return version
+	}
+	return "2.5.1"
+}
+
+func requireOpenCodeVersion(t *testing.T, version *exec.Cmd, want string) {
+	t.Helper()
+	out, err := version.Output()
+	if got := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(string(out)), "opencode "), "v"); err != nil || got != want {
+		t.Fatalf("put a private OpenCode %s on PATH, version output %q, error %v", want, out, err)
+	}
+}
+
 func isolatedOpenCode(t *testing.T) (string, string, []string, context.Context) {
 	t.Helper()
-	return isolatedOpenCodeVersion(t, "2.5.1")
+	return isolatedOpenCodeVersion(t, expectedOpenCodeVersion())
 }
 
 func isolatedOpenCodeVersion(t *testing.T, want string) (string, string, []string, context.Context) {
@@ -48,9 +63,7 @@ func isolatedOpenCodeVersion(t *testing.T, want string) (string, string, []strin
 
 	version := exec.CommandContext(ctx, path, "--version")
 	version.Dir, version.Env = home, env
-	if out, err := version.Output(); err != nil || strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(string(out)), "opencode "), "v") != want {
-		t.Fatalf("put a private OpenCode %s on PATH, version output %q, error %v", want, out, err)
-	}
+	requireOpenCodeVersion(t, version, want)
 
 	return path, home, env, ctx
 }
