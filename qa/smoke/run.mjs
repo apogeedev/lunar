@@ -35,6 +35,7 @@ export const registry = [
   { name: "bug-report", seconds: 20 },
   { name: "columns", seconds: 24 },
   { name: "profiles", seconds: 10 },
+  { name: "desktop-update", seconds: 5 },
 ];
 
 // The order in which the full run starts scripts. One missing here starts where

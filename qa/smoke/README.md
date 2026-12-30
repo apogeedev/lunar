@@ -17,7 +17,7 @@ first run only) and starts `run.mjs`, whose `registry` lists every script.
 | --- | --- | --- |
 | `smoke`, `overview`, `folders`, `notifications`, `live`, `teardown`, `resume` | full | full |
 | `launcher`, `composer`, `decisions` | opening journey (`--quick`, see [below](#quick-journeys)) | full |
-| `projects`, `refresh`, `collapse`, `settings`, `remote-add`, `ssh-journey`, `conversation`, `onboarding`, `history`, `resume-actions`, `recovery`, `bug-report`, `columns`, `profiles` | only if named in `SMOKE_EXTRA` | full |
+| `projects`, `refresh`, `collapse`, `settings`, `remote-add`, `ssh-journey`, `conversation`, `onboarding`, `history`, `resume-actions`, `recovery`, `bug-report`, `columns`, `profiles`, `desktop-update` | only if named in `SMOKE_EXTRA` | full |
 
 `SMOKE_EXTRA` takes names from this table, without `.mjs`, separated by commas
 only. A named script always runs in full, so `SMOKE_EXTRA=composer` replaces its
@@ -57,6 +57,7 @@ Otherwise add the scripts below, all in one `SMOKE_EXTRA`, leaving out repeats.
 | Continuing a conversation, its picker | `SMOKE_EXTRA=resume-actions` (`resume` is full) |
 | Interrupted local sessions, both End controls, one-click Resume | `SMOKE_EXTRA=conversation,composer,history,resume-actions,recovery` |
 | Reporting a bug from the left bar | `SMOKE_EXTRA=bug-report` |
+| The Mac update offer in the left bar | `SMOKE_EXTRA=desktop-update,bug-report` |
 | The Mac app's profile button, its menu, the creation form and Settings > Profiles | `SMOKE_EXTRA=profiles` |
 | A smoke script, changed or new | that script, in full |
 | The shared harness or seed, browser code used everywhere, broad or unrelated workflows | `make smoke-full` |

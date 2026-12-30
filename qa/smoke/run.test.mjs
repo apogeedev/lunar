@@ -13,7 +13,7 @@ import { dispatchOrder, fullOrder, parseExtra, plan, registry, runScripts, smoke
 const here = fileURLToPath(new URL(".", import.meta.url));
 const everything = [
   "smoke", "projects", "refresh", "collapse", "overview", "settings", "folders", "remote-add", "ssh-journey", "notifications", "live", "conversation", "composer",
-  "decisions", "onboarding", "launcher", "teardown", "history", "resume", "resume-actions", "recovery", "bug-report", "columns", "profiles",
+  "decisions", "onboarding", "launcher", "teardown", "history", "resume", "resume-actions", "recovery", "bug-report", "columns", "profiles", "desktop-update",
 ];
 const routine = [
   "smoke", "overview", "folders", "notifications", "live", "composer --quick", "decisions --quick", "launcher --quick", "teardown", "resume",
@@ -23,7 +23,7 @@ const routine = [
 // duration.
 const started = [
   "launcher", "decisions", "composer", "refresh", "conversation", "recovery", "onboarding", "history", "overview", "collapse",
-  "settings", "projects", "resume", "columns", "live", "bug-report", "resume-actions", "notifications", "profiles", "ssh-journey", "smoke", "teardown", "remote-add", "folders",
+  "settings", "projects", "resume", "columns", "live", "bug-report", "resume-actions", "notifications", "profiles", "ssh-journey", "smoke", "teardown", "desktop-update", "remote-add", "folders",
 ];
 
 const commands = (entries) => entries.map(({ script, args }) => [script.replace(/\.mjs$/, ""), ...args].join(" "));

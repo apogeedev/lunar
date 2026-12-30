@@ -13,6 +13,7 @@ import { createNotifications } from "./notify.js";
 import { host, onCommand, switchActive } from "./platform.js";
 import { onSwitch, pageFailed, pageReady } from "./profiles.js";
 import { initProfileMenu, profileButton } from "./profile-menu.js";
+import { initDesktopUpdate } from "./desktop-update.js";
 import { shortDate } from "./transcript.js";
 
 document.documentElement.dataset.host = host;
@@ -1474,10 +1475,12 @@ async function startSettings() {
 // Until this succeeds, the footer keeps the placeholder in index.html.
 async function showVersion() {
   const { version, commit } = await loadVersion();
-  document.getElementById("build-version").textContent = `v${version} (${commit})`;
+  const build = document.getElementById("build-version");
+  build.title = build.textContent = `v${version} (${commit})`;
 }
 
 showVersion().catch(console.warn);
+initDesktopUpdate({ openDialog });
 document.getElementById("report-bug").addEventListener("click", reportBug);
 startSettings().catch(console.error);
 // The Mac app's profile button appears only at the far right of the Overview header.

@@ -2,7 +2,7 @@
 //   { columns: [{ key, name, count }], lanes: [{ slug, name, cells }], cardCount }
 // where cells has one { column, count, cards: [{ id, title }] } per column and
 // the first lane, with an empty slug, is Unassigned.
-import { host, binding, holdBusy } from "./platform.js";
+import { host, binding, holdBusy, installUpdate } from "./platform.js";
 
 // Failed requests throw an Error with the HTTP status and, as its code, the
 // server's error code, if any.
@@ -43,6 +43,23 @@ export async function loadBoard() {
 // Resolves to the running build's { version, commit }.
 export async function loadVersion() {
   return (await request("/api/version", { signal: AbortSignal.timeout(10000) })).json();
+}
+
+const desktopUpdatePath = "/api/desktop/update";
+export const desktopUpdates = host === "mac" && Boolean(binding);
+
+export async function loadDesktopUpdate() {
+  if (!desktopUpdates) return { state: "idle" };
+  return (await session(desktopUpdatePath, { signal: AbortSignal.timeout(15000) })).json();
+}
+
+// Pass the click through synchronously so the host can grant it one request.
+export function installDesktopUpdate(event, token) {
+  return installUpdate(event, token, async ({ token }) => {
+    if (!desktopUpdates) throw new Error("unavailable");
+    const response = await session(desktopUpdatePath, { ...json({ token }), signal: AbortSignal.timeout(50000) });
+    return response.json();
+  });
 }
 
 // Adds a project, or restores the removed one of that name.

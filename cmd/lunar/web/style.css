@@ -130,7 +130,10 @@ nav a .count { flex: none; margin-left: auto; }
 
 .build { display: flex; flex: none; align-items: center; gap: 6px; height: 34px; margin-top: auto; padding: 0 14px; border-top: 1px solid var(--line); color: var(--muted); }
 .build .mono { min-width: 0; overflow: hidden; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.build .icon-button { margin-left: auto; }
+.build #report-bug { margin-left: auto; }
+.build #desktop-update { color: var(--work-text); }
+.build #desktop-update[hidden] { display: none; }
+.build:has(#desktop-update:not([hidden])) .mono { white-space: normal; }
 
 /* The state of an agent. Wording carries it; the dot only repeats it. */
 .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dot); }
@@ -453,6 +456,12 @@ button.danger { background: var(--danger); border-color: var(--danger); color: v
 
 button.primary { background: var(--work); border-color: var(--work); color: var(--card); }
 
+.desktop-update-dialog p:not(:empty) { margin-top: 8px; }
+.desktop-update-dialog .actions { flex-wrap: wrap; }
+.desktop-update-dialog .actions button { padding: 4px 10px; }
+.desktop-update-dialog button[aria-disabled="true"] { cursor: default; opacity: 0.6; }
+.desktop-update-dialog code { display: block; margin-top: 4px; overflow-wrap: anywhere; }
+
 /* Card dialogs: a fixed top strip over a body that scrolls. */
 dialog.new-card, dialog.card-detail {
   width: min(560px, calc(100vw - 32px));
@@ -648,6 +657,7 @@ dialog.card-detail {
 @media (max-width: 640px) {
   nav { flex-basis: 128px; }
   nav a { gap: 6px; padding: 0 6px; }
+  .build:has(#desktop-update:not([hidden])) { gap: 4px; padding-inline: 8px; }
 }
 
 /* Settings */
