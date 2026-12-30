@@ -60,7 +60,9 @@ const repo = (name) => {
   return dir;
 };
 const socket = tmuxSocket(data);
-const tmux = (...args) => execFileSync(join(bin, "tmux"), ["-S", socket, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+const tmuxBin = join(bin, "tmux");
+const originalTmux = realpathSync(tmuxBin);
+const tmux = (...args) => execFileSync(originalTmux, ["-S", socket, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
 const pane = (run) => { try { return tmux("capture-pane", "-p", "-t", `=lunar-${run}:`).trimEnd(); } catch { return "(no pane)"; } };
 
 let lunar, browser, page;
@@ -156,7 +158,7 @@ try {
     return held && back;
   };
   // Fills in the launcher from the board, and returns whether it was blank.
-  // `first` is done before the prompt.
+  // `first` is done before the prompt. Omit `text` to keep a saved draft.
   const openLauncher = async (id, runtime, folder, text, first) => {
     await overview();
     await page.locator(`.card-open[data-id="${id}"]`).click();
@@ -168,7 +170,7 @@ try {
     await launcher.locator("#launch-folder").click();
     await launcher.locator("#launch-folder-menu [role=option]").filter({ hasText: folder }).click();
     if (first) await first();
-    await prompt.fill(text);
+    if (text !== undefined) await prompt.fill(text);
     await until(() => launcher.getByRole("button", { name: "Start conversation", exact: true }).isEnabled());
     return blank;
   };
@@ -227,37 +229,78 @@ try {
     step("Codex: crash before its first observation");
     const earlyFolder = repo("early repo");
     check("the crash probe has its own folder", await addFolder(earlyFolder));
-    const originalTmux = realpathSync(join(bin, "tmux"));
-    rmSync(join(bin, "tmux"));
-    writeFileSync(join(bin, "tmux"), `#!/bin/sh\nfor arg do\n  if [ "$arg" = source-file ]; then exit 1; fi\ndone\nexec '${originalTmux}' "$@"\n`);
-    chmodSync(join(bin, "tmux"), 0o755);
+    // Hide both the polling capture and the scripted frame from Lunar. The
+    // fixture checks the trust screen directly with the original tmux.
+    const realTmuxLink = join(bin, "tmux-real");
+    renameSync(tmuxBin, realTmuxLink);
+    writeFileSync(tmuxBin, `#!/bin/sh
+for arg do
+  case "$arg" in capture-pane|source-file) exit 1 ;; esac
+done
+exec "\${0%/*}/tmux-real" "$@"
+`, { mode: 0o755 });
     const earlyCard = await card("Codex early crash", "draft");
     standIn.toolCommand = `bdd prime >/dev/null && bdd show ${earlyCard}`;
     const first = "Crash before observation TOOL";
     const early = await launch(earlyCard, "codex", earlyFolder, first);
     const waitingInPane = await until(() => pane(early.run).includes("Trust this folder"), 15000);
+    const workerPID = waitingInPane ? Number(tmux("display-message", "-p", "-t", `=lunar-${early.run}:`, "#{pane_pid}")) : 0;
     await lunar.crash();
-    // That tmux hides a pane's screen. Lunar also looks at a run whose pane is
-    // not there yet, and if its poll falls in that moment it saves the Codex
-    // home and nothing else. Taking that back leaves every crash the same one.
-    const db = new DatabaseSync(join(data, "runs/db.sqlite"));
+    // A poll before the pane exists can record the home alone.
+    const db = new DatabaseSync(join(data, "runs/db.sqlite"), { readOnly: true });
     const cursor = db.prepare("SELECT cursor FROM interactions WHERE run_id = ?").get(early.run)?.cursor;
     const unseen = cursor === "" || cursor === JSON.stringify({ home: codexHome });
-    if (unseen) db.prepare("UPDATE interactions SET cursor = '' WHERE run_id = ?").run(early.run);
     db.close();
-    check("the worker pane reaches trust with its screen never observed", waitingInPane && unseen, JSON.stringify({ cursor }));
-    rmSync(join(bin, "tmux"));
-    symlinkSync(originalTmux, join(bin, "tmux"));
+    check("the worker pane reaches trust with its screen never observed", waitingInPane && workerPID > 0 && unseen, JSON.stringify({ cursor, workerPID }));
+    renameSync(realTmuxLink, tmuxBin);
     lunar = await startLunar(data, { ...env, ...moved }, new URL(base).host);
     await page.reload();
-    check("the same run asks for trust after restart", await shows(banner.getByRole("button", { name: "Trust", exact: true })) && (await runOf(earlyCard)).id === early.run);
-    await banner.getByRole("button", { name: "Trust", exact: true }).click();
-    check("its original kickoff reaches the model once", await until(() => exactly("codex", first, true) === 1, 45000) && exactly("codex", first, true) === 1);
+    const trust = banner.getByRole("button", { name: "Trust", exact: true });
+    check("the same run asks for trust after restart", await shows(trust) && (await runOf(earlyCard)).id === early.run);
+    check("the kickoff is still queued until trust", (await viewOf(early.run)).kickoff.state === "queued" && exactly("codex", first, true) === 0);
+    await trust.click();
     check("the worker's permission is recovered", await shows(decision.getByText(`bdd show ${earlyCard}`)) && await decision.locator(".decision-choices button").count() > 0);
     await decision.locator(".decision-choices button").first().click();
     check("the recovered permission is answered and the run returns idle", await shows(reading.getByText("The tool has answered.")) && await idle() && (await runOf(earlyCard)).id === early.run);
-    await api(`/api/runs/${early.run}/end`, {});
+    check("the recovered session ends", await end(early.run));
+    check("ending reaps the original worker", workerPID > 0 && await until(() => {
+      try { process.kill(workerPID, 0); return false; } catch (error) { return error.code === "ESRCH"; }
+    }));
+    check("its original kickoff reached the model once", exactly("codex", first, true) === 1);
     await restart();
+
+    step("A runtime that fails to start");
+    const id = await card("Failing card", "in_progress");
+    const text = "Do not lose me";
+    // The recovery above has already saved trust for this folder.
+    const config = readFileSync(join(codexHome, "config.toml"));
+    writeFileSync(join(codexHome, "config.toml"), "this is not toml\n");
+    await openLauncher(id, "codex", earlyFolder, text);
+    await launcher.getByRole("button", { name: "Start conversation", exact: true }).click();
+    let failed;
+    await until(async () => (failed = await runOf(id))?.id, 15000);
+    const run = failed?.id;
+    if (!run) throw new Error("the broken Codex command never started a run");
+    focus = run;
+    check("the failed run ended without sending its prompt", await until(async () => {
+      const view = await viewOf(run);
+      return view.run.state === "ended" && view.kickoff.state === "failed";
+    }) && exactly("codex", text, true) === 0);
+    // A fast failure may leave the launcher open. Read the failed run's
+    // transcript directly in either case.
+    await page.goto(`${base}/#conversation=${id}&run=${run}`);
+    const failure = reading.getByText(/It last printed:/);
+    check("the failed run displays the Codex configuration error", await shows(failure) && /config\.toml/.test(await reading.textContent()), await reading.textContent());
+    writeFileSync(join(codexHome, "config.toml"), config);
+    await openLauncher(id, "codex", earlyFolder);
+    check("the card launcher still holds the saved prompt", (await prompt.inputValue()) === text);
+    await launcher.getByRole("button", { name: "Start conversation", exact: true }).click();
+    const replied = await shows(reading.getByText("Stand-in reply")) && await idle();
+    const next = await runOf(id);
+    focus = next.id;
+    check("trying again delivers it once, in a new run", replied && next.id !== run && exactly("codex", text, true) === 1);
+    check("the retried session ends", await end(next.id));
+    check("the card has not moved", (await column(id)) === "in_progress");
   }
 
   const columns = { claude: "draft", codex: "in_progress", opencode: "in_review" };
@@ -628,28 +671,6 @@ try {
     check("the card has not moved", (await column(lost)) === "draft");
   }
 
-  if (ids.includes("codex")) {
-    step("A runtime that fails to start");
-    const id = await card("Failing card", "in_progress");
-    // With the folder trust Codex has saved there by now.
-    const config = readFileSync(join(codexHome, "config.toml"));
-    writeFileSync(join(codexHome, "config.toml"), "this is not toml\n");
-    const { run } = await launch(id, "codex", main, "Do not lose me");
-    const retry = banner.getByRole("button", { name: "Try again" });
-    check("the failure shows", await shows(retry));
-    check("with what Codex said", await shows(reading.getByText("It last printed:")) && /config\.toml/.test(await reading.textContent()), await reading.textContent());
-    writeFileSync(join(codexHome, "config.toml"), config);
-    await retry.click();
-    await until(() => prompt.isEditable());
-    check("the prompt is kept, unsent", (await prompt.inputValue()) === "Do not lose me" && turns("codex", "Do not lose me") === 0);
-    await launcher.getByRole("button", { name: "Start conversation", exact: true }).click();
-    const sent = await until(() => turns("codex", "Do not lose me") === 1, 45000);
-    const next = await runOf(id);
-    focus = next.id;
-    check("trying again delivers it once, in a new run", sent && next.id !== run);
-    await api(`/api/runs/${next.id}/end`, {});
-    check("the card has not moved", (await column(id)) === "in_progress");
-  }
 
   if (ids.includes("claude")) {
     step("YOLO in a new folder");
