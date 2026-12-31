@@ -242,9 +242,11 @@ below. Each participating artifact must explicitly attest the bundle it
 supports. Establish the attestation with the actual stored state and runtime
 mix. The SQLite tables have their own initialization and migration logic,
 so opening a database to guess compatibility can already change it. A live
-upgrade permits only changes both artifacts can read and write from the
-handover boundary through rollback. Destructive migrations or one-way
-rewrites are outside the contract.
+upgrade under `relay-state.v1` permits only additive migrations that let the
+previous release continue to read and write both stores through rollback.
+For example, adding a column to `live_handover` would break older positional
+inserts. Changes that break this contract require a new state format, which
+defers the live upgrade.
 
 | Surface | State that must survive |
 | --- | --- |
@@ -284,13 +286,14 @@ rewrites are outside the contract.
    cannot be enforced against ordinary attach, restart and uninstall paths,
    the live path must stay disabled.
 4. The authorized target validates the release record, then records
-   `starting_target` before opening the run store. It opens both stores without
-   initialization or migration. The attempt records the database inodes,
-   schema fingerprints and SQLite version fields captured during drain.
-   Both builds must also attest `relay-state.v1` for the runtime and local
-   client formats. Recovery checks the store fingerprints before reconciliation
-   and again before readiness. SQLite may recover its own interrupted
-   transactions. Recovery never restores a database snapshot.
+   `starting_target` and verifies the database inodes, schemas and SQLite
+   version fields captured during drain. Both builds must also attest
+   `relay-state.v1` for the runtime and local client formats. After the first
+   fingerprint check, recovery applies the journal schema and opens and
+   migrates the existing run store. It records any changed fingerprint before
+   reconciliation and checks it again before readiness. SQLite may recover
+   its own interrupted transactions. Recovery never restores a database
+   snapshot.
 5. Restore run and worker bindings, reconcile journaled operations, resume
    recorders at durable cursors, and restore listeners before recording
    `recovered` or `rolled_back`. A claimed delivery is never resent merely
@@ -330,6 +333,10 @@ rechecks the binding, phase and artifact after acquiring its own flock.
 The launcher has a bounded readiness wait. If it loses the result, its flock
 descriptor closes and any running child retains its own copy. A recovery
 attempt records its startup before reconciliation to prevent restart loops.
+If the target fails after recording the migrated fingerprint, the source can
+verify the migrated stores and roll back. The two databases and the fingerprint
+update cannot commit together. A crash after a migration commits but before the
+new fingerprint is recorded leaves a mismatch and leads to `recovery_required`.
 If schema compatibility cannot be established, the reservation is marked
 `recovery_required` when the journal permits. An unreadable or missing journal
 also fences ordinary startup after live handover participation. Keep both

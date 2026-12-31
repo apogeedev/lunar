@@ -164,8 +164,8 @@ func ResumeLive(ctx context.Context, opts Options, key remote.LiveHandoverKey) (
 	return recoverLive(ctx, opts, key, nil)
 }
 
-// beginRecovery consumes the startup budget before run reconciliation can
-// write. A failed or dead target allows one verified source recovery. A
+// beginRecovery consumes the startup budget before migration or reconciliation
+// can write. A failed or dead target allows one verified source recovery. A
 // failed source recovery requires operator intervention.
 func (s *Supervisor) beginRecovery(ctx context.Context, j *journal.Journal, record remote.LiveHandoverResult, inherited bool) (remote.LiveHandoverResult, error) {
 	artifact, err := RecoveryArtifact(record)
@@ -203,6 +203,30 @@ func (s *Supervisor) beginRecovery(ctx context.Context, j *journal.Journal, reco
 		return record, s.blockRecovery(j, starting, err)
 	}
 	return starting, nil
+}
+
+// migrateRecoveryStores records the resulting state before reconciliation so
+// the source can verify the migrated stores if the target fails later.
+func (s *Supervisor) migrateRecoveryStores(ctx context.Context, j *journal.Journal, record remote.LiveHandoverResult) (remote.LiveHandoverResult, error) {
+	if err := j.Initialize(ctx); err != nil {
+		return record, err
+	}
+	if err := s.agents.openStores(ctx, true); err != nil {
+		return record, fmt.Errorf("open recovery run store: %w", err)
+	}
+	state, err := liveState(ctx, s.opts.Layout, true)
+	if err != nil {
+		return record, recoveryRequired("fingerprint migrated stores", err)
+	}
+	if state == record.State {
+		return record, nil
+	}
+	migrated := record
+	migrated.State = state
+	if err := j.ChangeHandover(ctx, record, migrated); err != nil {
+		return record, recoveryRequired("record migrated store state", err)
+	}
+	return migrated, nil
 }
 
 func (s *Supervisor) checkRecoveryState(ctx context.Context, record remote.LiveHandoverResult) error {

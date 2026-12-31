@@ -242,12 +242,6 @@ func start(ctx context.Context, opts Options, replacement *remote.LiveHandoverKe
 					return recoveryRequired("initialize journal after checking recovery", err)
 				}
 			}
-			if err := s.settleSetups(ctx); err != nil {
-				if replacement != nil {
-					return err
-				}
-				opts.Logf("settle interrupted changes: %v", err)
-			}
 		}
 		if len(opts.Adapters) > 0 {
 			s.agents = newAgents(l, opts.Adapters, s.Journal, opts.Logf)
@@ -255,6 +249,22 @@ func start(ctx context.Context, opts Options, replacement *remote.LiveHandoverKe
 			s.agents.leaveBackground = s.leaveLiveWork
 			s.agents.environment = opts.Environment
 			s.agents.agentEnv = s.agentEnv
+		}
+		if replacement != nil {
+			released, err = s.migrateRecoveryStores(ctx, j, released)
+			if err != nil {
+				return err
+			}
+		}
+		if j != nil {
+			if err := s.settleSetups(ctx); err != nil {
+				if replacement != nil {
+					return err
+				}
+				opts.Logf("settle interrupted changes: %v", err)
+			}
+		}
+		if s.agents != nil {
 			if replacement != nil {
 				if err := s.agents.recover(ctx); err != nil {
 					return fmt.Errorf("recover relay runs: %w", err)

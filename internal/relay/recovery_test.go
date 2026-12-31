@@ -111,6 +111,9 @@ func TestLiveRecoveryWithoutSource(t *testing.T) {
 				if ready.Holder == nil || ready.Holder.Instance != first || !ready.ConfirmsRecovery(record.Key, *ready.Holder) {
 					t.Fatalf("expected to find the original ready instance: %+v", ready)
 				}
+				if ready.State != record.State {
+					t.Fatalf("recovery without migration changed state: %q -> %q", record.State, ready.State)
+				}
 				second := runAndStop()
 				ready, err = InspectLiveRecovery(ctx, l)
 				must(t, err)
@@ -129,6 +132,9 @@ func TestLiveRecoveryWithoutSource(t *testing.T) {
 				}
 				observed, err = InspectLiveRecovery(ctx, l)
 				must(t, err)
+				if fault == "incompatible" && observed.Phase != remote.LiveHandoverRecoveryRequired {
+					t.Fatalf("incompatible store did not block recovery: %+v", observed)
+				}
 				if _, err := RecoveryArtifact(observed); !errors.Is(err, ErrRecoveryRequired) {
 					t.Fatalf("unsafe attempt offered another startup: %+v %v", observed, err)
 				}
@@ -149,6 +155,81 @@ func TestLiveRecoveryWithoutSource(t *testing.T) {
 			must(t, err)
 			if result.Holder == nil || !result.ConfirmsRollback(record.Key, *result.Holder) || replacement.Instance() == source.Instance() {
 				t.Fatalf("prepared attempt did not restore a fresh source: %+v", result)
+			}
+		})
+	}
+}
+
+func liveTestStore(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_pragma=busy_timeout(5000)"}
+	db, err := sql.Open("sqlite", dsn.String())
+	must(t, err)
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func TestLiveRecoveryMigratesStores(t *testing.T) {
+	for _, store := range []string{"runs-2.0.2", "journal"} {
+		t.Run(store, func(t *testing.T) {
+			ctx := t.Context()
+			l := layout(t, idA, home(t))
+			opts := liveTestOptions(l)
+			opts.Adapters = relayfixture.Adapters(l.Runs)
+			opts.LiveHandover = &LiveHandoverOptions{VerifyRecovery: verifyFixtureRecovery}
+			source, err := Start(opts)
+			must(t, err)
+			must(t, source.agents.ready())
+			args := liveTestArgs(source, 10, time.Second)
+			stop, cancel := context.WithCancel(ctx)
+			cancel()
+			must(t, source.Run(stop))
+
+			var db *sql.DB
+			var restored string
+			if store == "runs-2.0.2" {
+				db = liveTestStore(t, filepath.Join(l.Runs, "db.sqlite"))
+				_, err = db.ExecContext(ctx, `DROP INDEX runs_one_interruption;
+					ALTER TABLE runs DROP COLUMN interrupted;
+					ALTER TABLE runs DROP COLUMN recovery`)
+				restored = `SELECT (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('interrupted', 'recovery')) = 2
+					AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'runs_one_interruption')`
+			} else {
+				db = liveTestStore(t, l.Journal)
+				_, err = db.ExecContext(ctx, "DROP TABLE board_notes")
+				restored = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'board_notes')"
+			}
+			must(t, err)
+			state, err := liveState(ctx, l, true)
+			must(t, err)
+			must(t, markLiveRecovery(l))
+			j, err := openRecoveryJournal(ctx, l, opts.Journal)
+			must(t, err)
+			record := remote.LiveHandoverResult{Key: args.Key, Deadline: *args.Deadline, Phase: remote.LiveHandoverReleased, State: state}
+			err = j.PrepareHandover(ctx, record)
+			must(t, j.Close())
+			must(t, err)
+
+			opts.Build = func() string { return record.Key.Target.Build }
+			target, err := ResumeLive(ctx, opts, record.Key)
+			must(t, err)
+			stop, cancel = context.WithCancel(ctx)
+			cancel()
+			must(t, target.Run(stop))
+			result, err := InspectLiveRecovery(ctx, l)
+			must(t, err)
+			if result.Holder == nil || result.Holder.Instance != target.Instance() || !result.ConfirmsRecovery(record.Key, *result.Holder) {
+				t.Fatalf("expected recovered target: %+v", result)
+			}
+			var haveSchema bool
+			must(t, db.QueryRowContext(ctx, restored).Scan(&haveSchema))
+			if !haveSchema {
+				t.Fatal("target did not restore the missing schema")
+			}
+			current, err := liveState(ctx, l, true)
+			must(t, err)
+			if result.State != current || result.State == state {
+				t.Fatalf("recovered state %q, expected migrated state %q to replace %q", result.State, current, state)
 			}
 		})
 	}

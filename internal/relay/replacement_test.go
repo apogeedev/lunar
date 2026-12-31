@@ -269,6 +269,12 @@ func testLiveSupervisorReplacement(t *testing.T, fault string) {
 	if !begun {
 		t.Fatal("could not record the pending operation")
 	}
+	migrate := fault == "success" || fault == "reconcile"
+	if migrate {
+		db := liveTestStore(t, filepath.Join(l.Runs, "db.sqlite"))
+		_, err := db.ExecContext(ctx, "DROP INDEX runs_history")
+		must(t, err)
+	}
 	attempt := liveTestArgs(source, 99, 20*time.Second)
 	call := func(c *remote.Conn, args remote.LiveHandoverArgs) (remote.Reply, error) {
 		raw, err := json.Marshal(args)
@@ -277,6 +283,8 @@ func testLiveSupervisorReplacement(t *testing.T, fault string) {
 	}
 	reply, err = call(old, attempt)
 	liveTestPhase(t, attempt, reply, err, remote.LiveHandoverPrepared)
+	prepared, err := j.Handover(ctx, attempt.Key.Attempt)
+	must(t, err)
 	cut, err := j.Stream(ctx, ref)
 	must(t, err)
 	if cut.AckedSeq != ack || !strings.HasSuffix(pane("exiting"), ":0") {
@@ -377,6 +385,13 @@ func testLiveSupervisorReplacement(t *testing.T, fault string) {
 		if record.Key != attempt.Key || record.Phase != wantPhase {
 			t.Fatalf("unexpected failed attempt: %+v", record)
 		}
+		if migrate {
+			current, err := liveState(ctx, l, true)
+			must(t, err)
+			if record.State == prepared.State || record.State != current {
+				t.Fatalf("failed target did not record migrated state: %q -> %q, current %q", prepared.State, record.State, current)
+			}
+		}
 		artifact, err := RecoveryArtifact(record)
 		must(t, err)
 		if artifact != wantArtifact {
@@ -409,6 +424,11 @@ func testLiveSupervisorReplacement(t *testing.T, fault string) {
 	liveTestPhase(t, attempt, reply, err, phase)
 	var recovered remote.LiveHandoverResult
 	must(t, json.Unmarshal(reply.Result, &recovered))
+	current, err := liveState(ctx, l, true)
+	must(t, err)
+	if recovered.State != current || (recovered.State != prepared.State) != migrate {
+		t.Fatalf("unexpected recorded state after %s: %q -> %q, current %q", phase, prepared.State, recovered.State, current)
+	}
 	holder := remote.LiveHandoverSupervisor{Identity: peer.Identity, Instance: st.Instance,
 		Artifact: remote.RelayArtifact{Software: peer.Software, Build: st.Build}}
 	if !peer.Has(remote.CapabilityLiveHandover) || peer.Instance != st.Instance || st.HandoverFormat != attempt.Key.Format ||

@@ -194,15 +194,23 @@ func openJournal(ctx context.Context, path string, opts Options, existing bool) 
 		return nil, storage("open", err)
 	}
 	db.SetMaxOpenConns(1)
+	j := &Journal{db: db, dir: filepath.Dir(path), opts: opts,
+		changed: map[remote.RunRef]*watch{}, blocked: map[remote.RunRef]*failure{}}
 	if !existing {
-		_, err = db.ExecContext(ctx, schema+";\n"+boardSchema+";\n"+handoverSchema)
+		if err := j.Initialize(ctx); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
-	if err != nil {
-		db.Close()
-		return nil, storage("open", err)
+	return j, nil
+}
+
+// Initialize applies the journal schema to the open database.
+func (j *Journal) Initialize(ctx context.Context) error {
+	if _, err := j.db.ExecContext(ctx, schema+";\n"+boardSchema+";\n"+handoverSchema); err != nil {
+		return storage("initialize journal schema", err)
 	}
-	return &Journal{db: db, dir: filepath.Dir(path), opts: opts,
-		changed: map[remote.RunRef]*watch{}, blocked: map[remote.RunRef]*failure{}}, nil
+	return nil
 }
 
 // Close closes the journal. Everything recorded is already on disk.
