@@ -58,6 +58,39 @@ try {
   const poll = () => page.evaluate(() => window.__pollRuntimes.forEach((fn) => fn()));
   const defaults = { codex: "codex", claude: "claude", opencode: "disabled", openCodeModel: "" };
 
+  const checkLayout = async (width) => {
+    check(`OpenCode model label fits on one line at ${width}px`,
+      await section.locator("#summary-model-label").evaluate((node) => {
+        const text = document.createRange();
+        text.selectNodeContents(node);
+        return text.getClientRects().length === 1;
+      }));
+    const modelButton = await trigger.boundingBox();
+    const widths = [];
+    for (const [name, select] of [["Codex", codex], ["Claude", claude], ["OpenCode", opencode]]) {
+      const { x, width: rendered, natural } = await select.evaluate((node) => {
+        const { x, width } = node.getBoundingClientRect();
+        const copy = node.cloneNode(true);
+        copy.removeAttribute("id");
+        copy.style.cssText = "position: absolute; visibility: hidden; width: max-content";
+        node.after(copy);
+        const natural = copy.getBoundingClientRect().width;
+        copy.remove();
+        return { x, width, natural };
+      });
+      check(`${name} select fits its options at ${width}px`, rendered >= natural,
+        `rendered ${rendered}px, natural ${natural}px`);
+      check(`${name} select aligns with the model button at ${width}px`, x === modelButton.x);
+      widths.push(rendered);
+    }
+    check(`the selects have equal widths at ${width}px`, widths.every((size) => size === widths[0]));
+  };
+  const shot = async (width) => {
+    if (process.env.SMOKE_SHOTS) {
+      await page.screenshot({ path: join(process.env.SMOKE_SHOTS, `summarization-${width}.png`) });
+    }
+  };
+
   await page.goto(server.url + "/?runtimes=summaryModels4");
   await open();
   check("the rail marks the jump to Summarization", await until(async () => await jump.getAttribute("aria-current") === "true"));
@@ -112,6 +145,8 @@ try {
   await open();
   check("saved choices and model survive a page reload", (await values()).join(",") === "codex,claude,opencode" &&
     await trigger.getByText("Model 2", { exact: true }).isVisible());
+  await checkLayout(1000);
+  await shot(1000);
 
   await fixture("summaryModels11");
   await poll();
@@ -157,7 +192,8 @@ try {
 
   failSave = true;
   // Change the backing store directly to show that recovery uses a new GET.
-  const external = { ...firstSaved, claude: "disabled", openCodeModel: "example/model-11" };
+  const longModel = "example/very-long-open-code-model-identifier-from-a-removed-provider";
+  const external = { ...firstSaved, claude: "disabled", openCodeModel: longModel };
   const write = await fetch(server.url + "/api/settings/summarization", { method: "PUT", body: JSON.stringify({ summarization: external }) });
   assert.equal(write.status, 204);
   await codex.selectOption("disabled");
@@ -167,6 +203,17 @@ try {
   assert.deepEqual(await read(), external);
 
   await page.setViewportSize({ width: 375, height: 680 });
+  check("the narrow layout includes a long unavailable caption",
+    await section.getByText(`Model: ${longModel} (unavailable)`, { exact: true }).isVisible());
+  await checkLayout(375);
+  check("captions start below their selects at 375px", await section.evaluate((node) =>
+    [...node.querySelectorAll(".summary-choice > select + .settings-intro:not(:empty)")].every((caption) => {
+      const select = caption.previousElementSibling.getBoundingClientRect();
+      const text = caption.getBoundingClientRect();
+      return text.left === select.left && text.top >= select.bottom;
+    })));
+  check("an empty caption adds no row or gap at 375px", await claude.evaluate((node) =>
+    node.parentElement.getBoundingClientRect().height === node.getBoundingClientRect().height));
   for (const colorScheme of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme });
     await jump.press("Enter");
@@ -178,6 +225,7 @@ try {
     check(`no sideways overflow at 375px with ${colorScheme} preference`, await dialog.evaluate((node) =>
       [node, ...node.querySelectorAll(".settings-content, #summarization, .summary-choice")]
         .every((item) => item.scrollWidth <= item.clientWidth)));
+    if (colorScheme === "light") await shot(375);
   }
   check("no uncaught page errors", errors.length === 0, errors.join("\n"));
 } catch (error) {

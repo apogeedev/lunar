@@ -745,7 +745,7 @@ dialog.settings :focus-visible:where(:not(.text-field)) { outline: 2px solid var
 
 .summary-choice {
   display: grid;
-  grid-template-columns: 7em minmax(0, 7em) minmax(0, 1fr);
+  grid-template-columns: 9em max-content minmax(0, 1fr);
   align-items: center;
   gap: 8px;
 }
@@ -878,6 +878,8 @@ dialog.settings :focus-visible:where(:not(.text-field)) { outline: 2px solid var
 @media (max-width: 640px) {
   .settings-layout { flex-direction: column; }
   .settings-rail { flex: none; flex-flow: row wrap; padding: 8px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
+  .summary-choice > .settings-intro { grid-column: 2 / -1; }
+  .summary-choice > .settings-intro:empty { display: none; }
 }
 
 /* Agent states and the conversation */
