@@ -10,12 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/apogeedev/lunar/internal/runs"
 )
@@ -41,8 +38,8 @@ func backoff(tries int) time.Duration {
 	return min(time.Minute<<(2*min(tries-1, 5)), 6*time.Hour)
 }
 
-// ErrUnavailable means there is no model to summarize with: Codex is missing,
-// unsupported or signed out, or offers no suitable Luna.
+// ErrUnavailable means the CLI is missing, unsupported or signed out, or
+// there is no suitable model.
 var ErrUnavailable = errors.New("no summary model is available")
 
 // Request is one summary to make.
@@ -402,170 +399,4 @@ func (w *Worker) generate(ctx context.Context, run runs.Run, j *job, model Model
 		return err
 	}
 	return w.runs.FinishSummary(store, run.ID)
-}
-
-// The shape the prompt asks for: up to three lines, each under 25 words.
-const (
-	maxLines = 3
-	maxLine  = 240
-	maxWords = 24
-)
-
-var errMalformed = errors.New("the summary is not one to three short lines of plain text")
-
-// clean checks a model's answer and returns it with one sentence per line.
-func clean(text string) (string, error) {
-	if !utf8.ValidString(text) {
-		return "", errMalformed
-	}
-	var lines []string
-	for line := range strings.Lines(text) {
-		line = strings.TrimSpace(line)
-		for _, bullet := range []string{"- ", "* ", "• "} {
-			line = strings.TrimPrefix(line, bullet)
-		}
-		if line == "" {
-			continue
-		}
-		if utf8.RuneCountInString(line) > maxLine || len(strings.Fields(line)) > maxWords ||
-			strings.ContainsFunc(line, unicode.IsControl) || strings.HasSuffix(line, ":") ||
-			!strings.ContainsFunc(line, unicode.IsLetter) || wrapped(line) || sentences(line) > 1 {
-			return "", errMalformed
-		}
-		lines = append(lines, line)
-	}
-	if len(lines) == 0 || len(lines) > maxLines {
-		return "", errMalformed
-	}
-	return strings.Join(lines, "\n"), nil
-}
-
-// abbreviations end in a full stop without ending the sentence, because they
-// introduce or join what follows. Words that can also close a sentence, such as
-// "etc.", "a.m.", "U.S." or an initial, are left out: a stop after them is
-// treated as a sentence boundary, so a valid answer may be rejected and retried
-// rather than an answer with too many sentences accepted.
-var abbreviations = map[string]bool{
-	"approx": true, "cf": true, "dr": true, "e.g": true, "eg": true, "i.e": true, "ie": true,
-	"mr": true, "mrs": true, "ms": true, "vs": true, "viz": true,
-}
-
-// numbered abbreviations join only a number that follows, as in "no. 5".
-var numbered = map[string]bool{"no": true, "nos": true}
-
-// sentences counts the sentences in a line. Every run of . ! ? … (and any
-// closing quotes or brackets) followed by a space and more text ends one,
-// whatever case the next word starts in, since summaries name commands such as
-// "npm" or "git" at the start of a sentence. A ! ? or … directly followed by
-// a letter or digit ends one too (see exclaims). A full stop inside a word, as in
-// "v1.2.3" or "config.go", or at the end of a path such as "./...", ends
-// nothing, nor does a full stop after one of the abbreviations above.
-//
-// Scripts written without spaces between sentences, such as Chinese or
-// Japanese, end one at an ideographic or fullwidth stop like 。！？ whether or
-// not a space follows, and at any stop directly followed by such a script's
-// text, as in "完成了.测试通过". Other scripts' own terminators, such as । ؟ ။,
-// count the same way.
-func sentences(line string) int {
-	rs := []rune(line)
-	n := 1
-	for i := 0; i < len(rs); i++ {
-		wide := strings.ContainsRune(wideStops, rs[i])
-		if !wide && !strings.ContainsRune(stops, rs[i]) {
-			continue
-		}
-		stop := i
-		end := i
-		for end+1 < len(rs) && strings.ContainsRune(stops+wideStops+closers, rs[end+1]) {
-			end++
-			wide = wide || strings.ContainsRune(wideStops, rs[end])
-		}
-		i = end
-		next := end + 1
-		for next < len(rs) && unicode.IsSpace(rs[next]) {
-			next++
-		}
-		if next >= len(rs) {
-			continue
-		}
-		if !wide && next == end+1 && !unspaced(rs[next]) && !exclaims(rs, stop, next) {
-			continue // a stop inside a word
-		}
-		if stop > 0 && rs[stop-1] == '/' {
-			continue
-		}
-		if rs[stop] == '.' && stop == end && next > end+1 {
-			word := strings.ToLower(string(rs[wordStart(rs, stop):stop]))
-			if abbreviations[word] || numbered[word] && unicode.IsDigit(rs[next]) {
-				continue
-			}
-		}
-		n++
-	}
-	return n
-}
-
-const (
-	// stops end a sentence when a space follows.
-	stops = ".!?…"
-	// wideStops end a sentence even with no space after them.
-	wideStops = "。．！？｡︒﹒﹗﹖।॥؟۔።፧፨။།"
-	// closers may follow a stop within the same sentence end.
-	closers = ")]\"'’”」』）】》〉〕］｝＂＇"
-)
-
-// exclaims tells whether a ! ? or … at rs[stop], directly followed by
-// rs[next], ends a sentence, as in "Build fixed!Tests pass". Unlike a full
-// stop, these do not appear inside version numbers or filenames, so a letter or
-// digit straight after one starts the next sentence. A query string such as
-// "page?id=3", whose word goes on to carry = or &, is not a boundary.
-func exclaims(rs []rune, stop, next int) bool {
-	if rs[stop] == '.' || !unicode.IsLetter(rs[next]) && !unicode.IsDigit(rs[next]) {
-		return false
-	}
-	for _, r := range rs[next:] {
-		if unicode.IsSpace(r) {
-			break
-		}
-		if r == '=' || r == '&' {
-			return false
-		}
-	}
-	return true
-}
-
-// unspaced tells whether r belongs to a script that does not separate
-// sentences with spaces, so a stop directly before it ends a sentence.
-func unspaced(r rune) bool {
-	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana)
-}
-
-// wordStart finds where the word ending before rs[stop] begins, counting inner
-// full stops as part of it, as in "e.g".
-func wordStart(rs []rune, stop int) int {
-	start := stop
-	for start > 0 && (unicode.IsLetter(rs[start-1]) || rs[start-1] == '.') {
-		start--
-	}
-	return start
-}
-
-// wrapped tells whether a line carries structure or Markdown around its text,
-// such as a JSON array, a quoted string, a tag, a heading, a quote, a table row,
-// a code fence or emphasis. Such an answer did not follow the prompt, so what it
-// says is not trusted either.
-func wrapped(line string) bool {
-	// A bullet "* " is already gone, so a leading * or _ opens emphasis.
-	for _, start := range []string{"#", ">", "|", "`", "[", "{", "<", `"`, "*", "_"} {
-		if strings.HasPrefix(line, start) {
-			return true
-		}
-	}
-	// Emphasis may close before or after the sentence's last stop.
-	for _, end := range []string{"`", "]", "}", ">", "|", "*", "_"} {
-		if strings.HasSuffix(line, end) || strings.HasSuffix(strings.TrimRight(line, ".!?"), end) {
-			return true
-		}
-	}
-	return strings.Contains(line, "```") || strings.Contains(line, "**")
 }
