@@ -224,10 +224,18 @@ model catalog, and bounded waits. None asserts model prose.
 | What does not count | `TestWhatDoesNotCount`, `TestInheritedHistoryIsNotSummarized` |
 | Appended during generation; stale result | `TestContentAddedDuringGeneration`, `TestStaleResultIsDropped` |
 | End while pending; one-character end; unchanged or empty end | `TestEndDuringPeriodicSummary`, `TestEndIsSummarizedAtOnce`, `TestEndWaitsForTheWholeRecord` |
-| Disabled Codex, newly available or newer Luna, medium unsupported | `TestCodexUnavailable`, `TestNewestLuna`, `TestCodexSelectsWhatBothCatalogsKnow`, `TestWithoutModelNothingIsLost` |
+| Codex unavailable, newly available or newer Luna, medium unsupported | `TestCodexUnavailable`, `TestNewestLuna`, `TestCodexSelectsWhatBothCatalogsKnow`, `TestWithoutModelNothingIsLost` |
 | Timeout, malformed output, failures | `TestCodexFailures`, `TestMalformedFinalKeepsTheLastSummary`, `TestFailuresKeepTheLastSummaryAndBackOff`, `TestLiveFailureIsRetriedBeforeTheNextCheck` |
 | Interrupted worker, one job, backfill | `TestInterruptedWorker`, `TestOneProcessMakesSummaries`, `TestBackfillFollowsTheOpenedCard`, `TestEndClearsTheSummaryRetry`, `TestSummaryNeverMovesBack` |
-| Invocation, request shape | `TestCodexInvocation` (ephemeral, read-only, no tools, medium, transcript on stdin), `TestIntegrationSummaryHasNoTools` (`make integration`) |
+| Codex invocation and request shape | `TestCodexInvocation` (ephemeral, read-only, no tools, medium, transcript on stdin), `TestIntegrationSummaryHasNoTools` (`make integration`) |
+| Claude Haiku availability, invocation and titles | `TestClaudeUnavailable`, `TestClaudeSummaryAndTitle`, `TestClaudeFailures`, `TestIntegrationClaudeSummaryHasNoTools` |
+| OpenCode model availability and isolated invocation | `TestOpenCodeUnavailable`, `TestTurnConfig`, `TestOneShotConfigErrorIsPrivate`, `TestIntegrationOpenCodeSummary` |
+| Per-profile choices, defaults, validation and transfer | `TestSummarizationAPI`, `TestSummarizationReadingDamagedChoices`, `TestRoundTrip` (`internal/profiletransfer`) |
+| Per-runtime routing, discovery and bug-report titles | `TestSummaryRouting`, `TestNoticeSummarizers`, `TestSummariesKeepToTheGivenRuntimes`, `TestUnavailableDoesNotBlockOtherBackends`, `TestSlowDiscoveryDoesNotBlockOtherBackends`, `TestBugReportTitleRouting` |
+| Choice changes, cancellation, and retry with a new model | `TestChangeCancelsOnlyAffectedJobs`, `TestDisablingCancelsDiscoveryAndGeneration`, `TestOpenCodeModelChangeClearsBackoff` |
+| SSH routing, replay and older history | `TestSSHSummaryRouting`, `TestSSHWaitsForReplayEvenDuringDiscovery`, `TestSSHRefreshAfterOrphan`, `TestSSHDisabledStaysSkippedAfterSync`, `TestSSHUpgradeSkipsOnlyPreviouslyEndedRuns` |
+| Settings choices, captions, model catalog and saving | `qa/settings/summarization.test.mjs`, `summarization` browser smoke |
+| Disabled history and backfill on card open | `TestSummaryDisabledInHistory`, `TestDisabledWorkWaitsForANewOpen`, `history` "Summaries disabled for a runtime" |
 | Shown in the card | `history` "Summaries made while the card is open", "a summary shows three lines at most" (375 px), "summary HTML is text" |
 
 ### UI

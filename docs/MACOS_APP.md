@@ -206,10 +206,10 @@ ever carries a path.
   `200 {"status":"cancelled"}`. Otherwise `200 {"status":"ready","selection",
   "expiresIn":120,"name","source","settings":{permissionMode,yolo,folders,
   projects,cards,runs,events,desktopData},"notes"}`. Settings shows the name, source
-  and settings, YOLO above all, and says transcripts may be summarized with the
-  local account. The selection is held by the app for two minutes, for one
-  confirm, and only for the board and generation of the page that chose: a page
-  that came after a switch away and back cannot use it.
+  and settings, YOLO above all, and says imported conversations follow the
+  imported profile's Summarization choices. The selection is held by the app for
+  two minutes, for one confirm, and only for the board and generation of the page
+  that chose: a page that came after a switch away and back cannot use it.
 - `{"action":"confirm","selection"}` revalidates the source (same folder, nothing
   running), copies and validates it, and publishes the board only if the snapshot
   it validated is the one the person saw (same database state, change times
@@ -340,8 +340,9 @@ tools/relay.sh --verify bin/Lunar.app/Contents/Resources/relay
 - The identifier is permanent. macOS files permissions, notification settings and
   WebKit's storage under it, so changing it loses them. The boards, unsent text and
   remembered choices are in the profile data directories and are not affected.
-  Profiles share those permissions, WebKit storage, installed tools and accounts;
-  they separate board data only, not accounts, quotas or summaries.
+  Profiles share those permissions, WebKit storage, installed tools, accounts and
+  quotas. Each profile has its own board data, run summaries and Summarization
+  choices.
 
 ## Deleting a board
 

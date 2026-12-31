@@ -19,7 +19,7 @@ import (
 	"github.com/apogeedev/lunar/internal/runtimes"
 )
 
-// effort is the reasoning effort of every summary.
+// effort is the reasoning effort for Codex summaries.
 const effort = "medium"
 
 // luna is a stable Luna model, such as gpt-6-luna or gpt-5.6-luna.

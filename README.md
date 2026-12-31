@@ -51,14 +51,6 @@ To get started, you’ll need **tmux** and at least one supported agent installe
 - **Run agents remotely.** Connect to a Linux machine over SSH and let your agents work while your laptop is closed.
 - **Keep work and personal projects separate.** Switch between profiles in the Mac app.
 
-## Privacy
-
-Lunar stores your projects and conversations on your computer. There’s no Lunar account to create.
-
-Agents communicate with their respective model providers using your existing accounts. This includes your prompts and any context they use, such as files they read.
-
-When Codex is signed in, Lunar also sends conversation transcripts to OpenAI to generate summaries, including conversations with other agents.
-
 ## Development
 
 Lunar is built with Go and runs on macOS and Linux.

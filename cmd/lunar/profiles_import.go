@@ -63,7 +63,7 @@ import (
 const (
 	selectionTTL = 2 * time.Minute
 	// importNotes are shown with every selection.
-	noteTranscripts = "Conversation transcripts are copied. Lunar may summarize them with the local account when the board runs."
+	noteTranscripts = "Conversation transcripts are copied. Imported conversations follow the imported profile’s Summarization choices."
 	noteRemote      = "Saved SSH destinations, usernames, labels and remote paths can be included. A copy needs fresh approval to use SSH. SSH credentials, trust grants and pending remote cleanup stay with the source."
 	noteIndependent = "The copy is independent of the source: later changes to one never reach the other."
 )

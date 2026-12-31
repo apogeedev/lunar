@@ -133,23 +133,38 @@ folder's root path.
 ## Profiles and the window
 
 Each profile is a separate board. Its cards, projects, registered folders,
-permission mode (Auto or YOLO), conversations and ended runs, unsent text, "New
-conversation" choices and notification switches are its own. Each has its own
-profile lock and its own tmux server. Switching a profile changes only what the
-window shows: no agent stops, no queued message waits, and work on the other
-profiles goes on.
+permission mode (Auto or YOLO), conversations and ended runs, run summaries,
+unsent text, "New conversation" choices and notification switches are its own.
+Each has its own profile lock and its own tmux server. Switching a profile
+changes only what the window shows: no agent stops, no queued message waits,
+and work on the other profiles goes on.
 
-What stays shared on the Mac: the app and its single window; the installed `tmux`
-and agent CLIs, their sign-ins and their settings; your provider accounts and their
-usage or limits; run summaries; the working folders they point at; and the
-system's notification and folder access permissions and WebKit storage under the
-app's identifier. A profile is not a separate account, sandbox or set of quotas. A
-sign-in on one profile signs in the same tool for every profile.
+Profiles share the app and its single window, the installed `tmux` and agent
+CLIs, and the tools' sign-ins and settings. Provider accounts, usage and limits
+are shared, as are the working folders profiles point to. Notification and
+folder access permissions and WebKit storage belong to the app. A sign-in in
+one profile signs in the same tool for every profile.
 
-Run summaries are made in the background for every profile while Lunar runs. They
-use your signed-in Codex account and send run transcripts to OpenAI, whichever
-agent ran; without Codex there are no summaries. Provider usage and limits are
-shared by every profile.
+### Run summaries
+
+Lunar makes summaries for each profile in the background while it runs. Each
+profile stores its own choices in **Settings > Summarization**. For each runtime,
+choose Disabled, Codex, Claude or OpenCode. By default, Codex conversations use
+Codex (Luna), Claude conversations use Claude (Haiku), and OpenCode conversations
+have summarization Disabled.
+
+Choosing another summarizer sends that runtime's conversations to the selected
+summarizer. If you choose OpenCode, you must select a model from its local
+catalog. Lunar sends the transcript to that model's provider.
+
+Lunar uses the selected summarizer's CLI and account on this computer, including
+for conversations run over SSH. Bug-report titles follow the same choice for
+the runtime named in the report.
+
+When a conversation has no summary and its runtime is set to Disabled, its
+history entry shows “Summary disabled for this runtime, enable it in Settings”.
+A conversation that ends while Disabled is eligible for a summary only when you
+open its card after choosing a summarizer for that runtime.
 
 ### Choosing and creating a profile
 
