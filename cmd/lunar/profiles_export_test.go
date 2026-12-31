@@ -146,6 +146,21 @@ func draftOf(t *testing.T, root string) string {
 	return ""
 }
 
+func TestExportChooseNotes(t *testing.T) {
+	h := newExportHarness(t)
+	ready := h.chooseExport(h.c.Active(), t.TempDir(), true)
+	if ready.Code != http.StatusOK || ready.str("status") != "ready" {
+		t.Fatalf("choose: %d %v", ready.Code, ready.Body)
+	}
+	want := []any{
+		"Cards, conversations, settings, drafts and saved targets are exported, including private paths.",
+		"Sign-ins and SSH access are not exported.",
+	}
+	if got, ok := ready.Body["notes"].([]any); !ok || !slices.Equal(got, want) {
+		t.Errorf("choose notes = %q, want %q", ready.Body["notes"], want)
+	}
+}
+
 func TestExportInactiveAndActiveProfileMakeFreshFolders(t *testing.T) {
 	h := newExportHarness(t)
 	active := h.c.Active()

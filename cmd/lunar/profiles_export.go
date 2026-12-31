@@ -79,8 +79,6 @@ import (
 // destination, in the board and in the catalog.
 
 const (
-	exportNoteCopy     = "The copy holds this profile's cards, conversations, settings, saved folder paths and unsent text. It can include private prompts and absolute paths."
-	exportNoteLeft     = "Repositories, provider sign-ins and running sessions are not copied. This profile stays as it is."
 	exportNoteIdentity = "The folder is independent of this profile: later changes to one never reach the other."
 	// exportQuiesce bounds how long the board's own requests may take to end.
 	maxBaseName = 100
@@ -233,7 +231,10 @@ func (ex *exporter) choose(ctx context.Context, call ProfileCall, in exportReque
 	ex.mu.Unlock()
 	return http.StatusOK, map[string]any{"status": "ready", "selection": token, "expiresIn": int(selectionTTL.Seconds()),
 		"profile": map[string]string{"id": st.ID, "name": st.Name}, "parent": parent, "destination": dest,
-		"notes": []string{exportNoteCopy, exportNoteLeft, noteRemote, exportNoteIdentity}}, nil
+		"notes": []string{
+			"Cards, conversations, settings, drafts and saved targets are exported, including private paths.",
+			"Sign-ins and SSH access are not exported.",
+		}}, nil
 }
 
 // confirm is the second step.
