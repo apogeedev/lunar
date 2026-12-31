@@ -6,6 +6,8 @@ Lunar is a free, open-source app that helps you organize your work with AI agent
 
 [Website](https://apogeedev.github.io/lunar/) · [Documentation](docs/MAC_GUIDE.md) · [Releases](https://github.com/apogeedev/lunar/releases)
 
+![Creating a Friday team update card, starting a conversation with Claude Code and switching to a checkout fix in Lunar](docs/images/lunar-demo.gif)
+
 ## Quick Start
 
 Install Lunar with [Homebrew](#homebrew-recommended), download the [Mac app](#prebuilt-binary), or [build it from source](#development).
@@ -30,8 +32,6 @@ Requires [Homebrew](https://brew.sh/) and Apple Command Line Tools (`xcode-selec
 > Lunar is currently not notarized by Apple. If macOS blocks the app on first launch, [verify your download](docs/MAC_GUIDE.md#first-launch-for-unsigned-downloads) and follow [Apple’s instructions for opening it safely](https://support.apple.com/en-us/102445).
 
 ## Usage
-
-![Creating a Friday team update card, starting a conversation with Claude Code and switching to a checkout fix in Lunar](docs/images/lunar-demo.gif)
 
 Create a project, add a card for something you want to work on, and start a conversation with your favorite agent.
 
