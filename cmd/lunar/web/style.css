@@ -20,6 +20,17 @@
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
+/* Override surface-specific rings while preserving each surface's keyboard
+   outline, text-field styles, and menu and drag highlights. */
+:root:not([data-keyboard-navigation]) :focus:not(
+  textarea, [contenteditable]:read-write,
+  input:is(:not([type]), [type="text"], [type="search"], [type="password"], [type="email"], [type="tel"], [type="url"], [type="number"])
+),
+:root:not([data-keyboard-navigation]) .card-open:focus::after,
+[tabindex="-1"]:focus:not(:any-link, button, input, select, textarea, summary, [role="button"], [role="link"], [contenteditable]:read-write) {
+  outline: none !important;
+}
+
 body {
   display: flex;
   height: 100vh;

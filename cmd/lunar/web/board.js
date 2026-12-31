@@ -15,6 +15,7 @@ import { onSwitch, pageFailed, pageReady } from "./profiles.js";
 import { initProfileMenu, profileButton } from "./profile-menu.js";
 import { initDesktopUpdate } from "./desktop-update.js";
 import { shortDate } from "./transcript.js";
+import "./focus-ring.js";
 
 document.documentElement.dataset.host = host;
 

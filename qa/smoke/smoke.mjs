@@ -138,7 +138,8 @@ try {
   await dlg.waitFor();
   check("modal names the lane", (await dlg.locator(".dialog-strip").textContent()).includes("Alpha"));
   check("prompt placeholder is “Describe the task…”", (await page.getByPlaceholder("Describe the task…").count()) === 1);
-  check("prompt is focused on open", await page.locator("#card-prompt").evaluate((n) => n === document.activeElement));
+  check("prompt is focused and keeps the text-field outline on mouse open", await page.locator("#card-prompt").evaluate((node) =>
+    node === document.activeElement && getComputedStyle(node).outlineStyle === "solid" && getComputedStyle(node).outlineWidth === "2px"));
   check("create disabled while blank", await page.getByRole("button", { name: "create" }).isDisabled());
   await page.locator("#card-prompt").fill("   \n ");
   check("create stays disabled for whitespace", await page.getByRole("button", { name: "create" }).isDisabled());
@@ -168,9 +169,46 @@ try {
   check("totals read 1 card", (await page.locator("#totals").textContent()).endsWith("1 card"));
 
   step("Inspect details");
-  await card.locator(".card-open").press("Enter");
+  const cardOpen = card.locator(".card-open");
   const detail = page.locator("dialog.card-detail");
+  // Chromium can treat focus as keyboard-visible after typing, which Lunar
+  // ignores for navigation. Model a WebKit click that leaves no focused opener.
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press("a");
+  await cardOpen.evaluate((node) => node.click());
   await detail.waitFor();
+  const close = detail.locator(".card-close");
+  const closeFocus = await close.evaluate((node) => ({
+    focused: node === document.activeElement,
+    visible: node.matches(":focus-visible"),
+    outline: getComputedStyle(node).outlineStyle,
+  }));
+  check("the automatic Close focus matches :focus-visible but draws no ring after a pointer open",
+    closeFocus.focused && closeFocus.visible && closeFocus.outline === "none", JSON.stringify(closeFocus));
+  await page.keyboard.press("Escape");
+  await detail.waitFor({ state: "detached" });
+  const cardRing = (style) => cardOpen.evaluate((node, expected) =>
+    node === document.activeElement && getComputedStyle(node, "::after").outlineStyle === expected, style);
+  check("Escape restores the card without a ring after a pointer open", await cardRing("none"));
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  check("Tab draws the card's ring on its pseudo-element", await cardRing("solid"));
+  await cardOpen.press("Enter");
+  await detail.waitFor();
+  check("opening by keyboard draws the ring on Close", await close.evaluate((node) =>
+    node === document.activeElement && getComputedStyle(node).outlineStyle === "solid"));
+  await page.keyboard.press("Tab");
+  const body = detail.locator(".dialog-body");
+  const bodyRing = (style) => body.evaluate((node, expected) =>
+    node === document.activeElement && getComputedStyle(node).outlineStyle === expected, style);
+  check("Tab draws the ring on the scrollable details body", await bodyRing("solid"));
+  // Cancel the pointer default so focus stays on that same scroll area.
+  await body.evaluate((node) => node.addEventListener("mousedown", (event) => event.preventDefault(), { once: true }));
+  await body.click({ position: { x: 1, y: 1 } });
+  check("a pointer press clears the ring even when focus stays", await bodyRing("none"));
+  await page.keyboard.press("Shift+Tab");
+  check("the next Tab draws the ring again", await close.evaluate((node) =>
+    node === document.activeElement && getComputedStyle(node).outlineStyle === "solid"));
   check("breadcrumb is project / column / id", (await detail.locator(".breadcrumb").textContent()) === `Alpha / Draft / ${cardId}`);
   const toggle = detail.getByRole("button", { name: "Description" });
   const descriptionBody = detail.locator("#card-description");
@@ -201,9 +239,11 @@ try {
 
   await card.locator(".card-open").click();
   check("description starts closed again when the card reopens", (await toggle.getAttribute("aria-expanded")) === "false" && !(await descriptionBody.isVisible()));
+  check("a mouse click opens details with no ring on Close", await close.evaluate((node) =>
+    node === document.activeElement && getComputedStyle(node).outlineStyle === "none"));
   await detail.locator(".card-close").click();
   await detail.waitFor({ state: "detached" });
-  check("the close button closes details and returns focus", await card.locator(".card-open").evaluate((n) => n === document.activeElement));
+  check("clicking Close returns focus to the card without a ring", await cardRing("none"));
 
   step("Click outside a modal");
   await card.locator(".card-open").click();

@@ -52,6 +52,7 @@ try {
   };
   const dialog = (page) => page.locator("dialog.settings[open]");
   const focused = (page) => page.evaluate(() => document.activeElement?.id || document.activeElement?.className || document.activeElement?.tagName);
+  const focusedOutline = (page) => page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle);
   const settle = (page) => page.waitForTimeout(300);
 
   console.log("\nStill checking");
@@ -59,8 +60,21 @@ try {
   await settle(page);
   check("board renders immediately", await page.locator("#board .matrix").count() === 1);
   check("no auto-open while checking", await dialog(page).count() === 0);
-  await page.getByRole("button", { name: "Settings" }).click();
+  const settings = page.getByRole("button", { name: "Settings" });
+  await settings.click();
   check("Settings says Checking runtimes…", await dialog(page).getByText("Checking runtimes…").count() > 0);
+  check("opening with the mouse focuses Runtimes without a ring", await focused(page) === "runtimes-anchor" && await focusedOutline(page) === "none");
+  await page.keyboard.press("Escape");
+  await page.locator("dialog.settings").waitFor({ state: "detached" });
+  check("Escape restores the mouse opener without a ring", await focused(page) === "settings-open" && await focusedOutline(page) === "none");
+  await settings.press("Enter");
+  check("opening with the keyboard focuses Runtimes without a ring", await focused(page) === "runtimes-anchor" && await focusedOutline(page) === "none");
+  await page.keyboard.press("Tab");
+  check("Tab goes on to Check again and draws its ring", await dialog(page).getByRole("button", { name: "Check again" }).evaluate((node) =>
+    node === document.activeElement && getComputedStyle(node).outlineStyle === "solid"));
+  await page.keyboard.press("Escape");
+  await page.locator("dialog.settings").waitFor({ state: "detached" });
+  check("Escape restores the keyboard opener with a ring", await focused(page) === "settings-open" && await focusedOutline(page) === "solid");
   await page.close();
 
   console.log("\nNone installed");
@@ -70,6 +84,8 @@ try {
   check("three install links", await dialog(page).locator("a.button-link").count() === 3);
   check("Check again offered", await dialog(page).getByRole("button", { name: "Check again" }).count() === 1);
   check("with no affected row, the heading takes focus", (await focused(page)) === "runtimes-anchor");
+  check("the auto-opened heading matches :focus-visible but has no outline", await page.evaluate(() =>
+    document.activeElement.matches("#runtimes-anchor:focus-visible") && getComputedStyle(document.activeElement).outlineStyle === "none"));
   check("dialog has Settings heading and Runtimes rail", await dialog(page).getByRole("heading", { name: "Settings" }).count() === 1 && await dialog(page).getByRole("link", { name: "Runtimes" }).count() === 1);
   await page.keyboard.press("Escape");
   check("dismissing leaves a Review runtimes banner", await page.locator("#attention").getByRole("link", { name: "Review runtimes" }).isVisible());
@@ -104,11 +120,16 @@ try {
     check(`${reducedMotion}: all sections are on the page, Runtimes current`, await order() === "runtimes,targets,notifications" && await current() === "runtimes", await order());
     await page.evaluate(() => { for (const s of document.querySelectorAll(".settings-content > section")) s.__same = true; });
     await jump("Targets");
+    check(`${reducedMotion}: jumping to Targets focuses its heading without a ring`, await focused(page) === "targets-anchor" && await focusedOutline(page) === "none");
     const folders = await top("targets");
     check(`${reducedMotion}: the rail brings Targets to the top and marks it`, folders >= 0 && folders < 40 && await current() === "targets", `${folders} ${await current()}`);
     await jump("Runtimes");
     const runtimes = await top("runtimes");
     check(`${reducedMotion}: and Runtimes again`, runtimes >= 0 && runtimes < 40 && await current() === "runtimes", `${runtimes} ${await current()}`);
+    await rail.getByRole("link", { name: "Notifications" }).press("Enter");
+    check(`${reducedMotion}: a keyboard rail jump focuses Notifications without a ring`, await focused(page) === "notifications-anchor" && await focusedOutline(page) === "none");
+    await jump("Runtimes");
+    await top("runtimes");
     await dialog(page).locator(".settings-content").hover();
     await page.mouse.wheel(0, await top("targets") - 18);
     await top("targets");
@@ -191,6 +212,7 @@ try {
   await dialog(page).waitFor();
   await settle(page);
   check("opening by itself focuses the first affected row", await focusKey() === "row:claude", await focusKey());
+  check("the focused runtime row has no outline", await focusedOutline(page) === "none");
   check("and scrolls to it in a short window", await inView(".runtime-row") && await page.evaluate(() => document.querySelector(".settings-content").scrollTop) > 0);
   await page.close();
 
@@ -203,6 +225,7 @@ try {
     await dialog(page).getByRole("button", { name: "Sign in Codex" }).click();
     await settle(page);
     check(`the sign-in panel is in view (${leave})`, await focusKey() === "login-title" && await inView(".login"), await focusKey());
+    check(`the focused sign-in heading has no outline (${leave})`, await focusedOutline(page) === "none");
     await dialog(page).getByRole("button", { name: leave }).click();
     await settle(page);
     check(`${leave} shows the row it came from`, await focusKey() === "codex:login" && await inView(".runtime-row"), await focusKey());
@@ -598,7 +621,8 @@ try {
       await more.focus();
       await page.keyboard.press("Enter");
       check(`${total} models: all visible after keyboard activation`, await row.locator("li.pill").count() === total && await more.count() === 0);
-      check("focus lands on first revealed model", await page.evaluate(() => document.activeElement.textContent) === "model-10");
+      check("focus lands on first revealed model without a ring", await page.evaluate(() =>
+        document.activeElement.textContent === "model-10" && getComputedStyle(document.activeElement).outlineStyle === "none"));
     }
     await page.close();
   }

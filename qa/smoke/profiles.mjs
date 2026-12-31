@@ -257,13 +257,17 @@ await settle(check, [
       return { far: header.right - profile.right, after: profile.left >= settings.right, apart: totals.right <= settings.left, inside: profile.right <= innerWidth };
     });
     check("mac: at 720px the button is the last in the header, after Settings, without overlap", placed.after && placed.apart && placed.inside && placed.far <= 16, JSON.stringify(placed));
-    check("mac: Settings still opens", await (async () => {
-      await page.locator("#settings-open").click();
-      const open = await page.locator("dialog.settings[open]").isVisible();
-      await page.keyboard.press("Escape");
-      await until(async () => (await page.locator("dialog.settings[open]").count()) === 0, 3000);
-      return open;
-    })());
+    const settings = page.locator("dialog.settings");
+    await page.locator("#settings-open").click();
+    check("mac: Settings still opens", await settings.isVisible());
+    await page.keyboard.press("Escape");
+    await settings.waitFor({ state: "detached" });
+    await page.evaluate(() => window.lunarHost.settings());
+    await settings.waitFor();
+    check("mac: the Settings command focuses Runtimes without a ring", await settings.locator("#runtimes-anchor").evaluate((node) =>
+      node === document.activeElement && getComputedStyle(node).outlineStyle === "none"));
+    await page.keyboard.press("Escape");
+    await settings.waitFor({ state: "detached" });
   }],
   ["mac: the menu", async () => {
     const trigger = button(page);
@@ -537,7 +541,8 @@ await settle(check, [
     await settings.waitFor();
     await settings.locator(".settings-rail [data-section=profiles]").click();
     await section.locator(".profile-row").first().waitFor();
-    check("settings: the rail link jumps to Profiles and focuses its heading", await focused() === "profiles-anchor");
+    check("settings: the rail link focuses the Profiles heading without a ring", await section.locator("#profiles-anchor").evaluate((node) =>
+      node === document.activeElement && getComputedStyle(node).outlineStyle === "none"));
     check("settings: the intro describes separate boards", await section.locator(".profile-intro").textContent() === "Profiles maintain separate boards");
     check("settings: every profile is listed", await section.locator(".profile-row").count() === app.profiles.length);
     check("settings: only the current one is marked", await section.locator(".profile-current").count() === 1 && await rowOf("Default").locator(".profile-current").count() === 1);
