@@ -1,4 +1,5 @@
 import { desktopUpdates, installDesktopUpdate, loadDesktopUpdate, pageSignal } from "./adapter.js";
+import { updateDismissal } from "./desktop-update-model.js";
 import { button, el } from "./dom.js";
 import { quitStarted, switchActive } from "./platform.js";
 
@@ -8,6 +9,13 @@ export function initDesktopUpdate({ openDialog }) {
   if (!desktopUpdates) return;
 
   const opener = document.getElementById("desktop-update");
+  const notice = document.getElementById("desktop-update-notice");
+  const message = document.getElementById("desktop-update-message");
+  const announcement = document.getElementById("desktop-update-status");
+  const update = document.getElementById("desktop-update-action");
+  const dismiss = document.getElementById("desktop-update-dismiss");
+  const dismissal = updateDismissal(() => localStorage);
+  const announced = new Set();
   let offer = null;
   let checking = false;
   let installing = false;
@@ -16,8 +24,23 @@ export function initDesktopUpdate({ openDialog }) {
 
   function setOffer(next) {
     offer = next?.state === "ready" && next.version && next.token ? next : null;
-    if (!offer && document.activeElement === opener) focusFooter();
+    const showNotice = offer && !dismissal.isDismissed();
+    if ((!offer && document.activeElement === opener)
+      || (!showNotice && notice.contains(document.activeElement))) focusFooter();
     opener.hidden = !offer;
+    notice.hidden = !showNotice;
+    if (showNotice) {
+      const text = `v${offer.version} is ready to update`;
+      if (message.textContent !== text) message.textContent = text;
+      if (!announced.has(offer.version)) {
+        announcement.textContent = text;
+        announced.add(offer.version);
+      } else if (announcement.textContent !== text) {
+        announcement.textContent = "";
+      }
+    } else {
+      announcement.textContent = "";
+    }
   }
 
   function focusFooter() {
@@ -48,7 +71,16 @@ export function initDesktopUpdate({ openDialog }) {
     focusTimer = setTimeout(check, FOCUS_DELAY);
   }, { signal: pageSignal });
 
-  opener.addEventListener("click", () => {
+  opener.addEventListener("click", showDialog);
+  update.addEventListener("click", showDialog);
+  dismiss.addEventListener("click", () => {
+    if (notice.hidden) return;
+    dismissal.dismiss();
+    focusFooter();
+    setOffer(offer);
+  });
+
+  function showDialog() {
     if (!offer || inactive() || document.querySelector("dialog[open]")) return;
 
     let failure;
@@ -114,7 +146,7 @@ export function initDesktopUpdate({ openDialog }) {
       paintDialog = null;
       if (!inactive()) focusFooter();
     });
-  });
+  }
 
   check();
 }

@@ -139,7 +139,26 @@ nav a .count { flex: none; margin-left: auto; }
 .rail-item.rail-item[aria-current="page"] { background: #E6E1D4; font-weight: 600; }
 .rail-item[aria-current="page"] svg { color: var(--work); opacity: 1; }
 
+.desktop-update-notice {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px;
+  margin: auto 8px 8px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card);
+}
+.desktop-update-notice[hidden] { display: none; }
+.desktop-update-notice p { font-size: 12px; font-weight: 600; }
+.desktop-update-notice .icon-button { font-size: 16px; line-height: 1; }
+.desktop-update-notice .primary { justify-self: start; padding: 3px 8px; font-size: 12px; }
+.desktop-update-notice .primary:hover { background: var(--work-text); }
+
 .build { display: flex; flex: none; align-items: center; gap: 6px; height: 34px; margin-top: auto; padding: 0 14px; border-top: 1px solid var(--line); color: var(--muted); }
+.desktop-update-notice:not([hidden]) + .build { margin-top: 0; }
 .build .mono { min-width: 0; overflow: hidden; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .build #report-bug { margin-left: auto; }
 .build #desktop-update { color: var(--work-text); }
@@ -668,6 +687,7 @@ dialog.card-detail {
 @media (max-width: 640px) {
   nav { flex-basis: 128px; }
   nav a { gap: 6px; padding: 0 6px; }
+  .desktop-update-notice { margin-inline: 6px; padding: 6px; }
   .build:has(#desktop-update:not([hidden])) { gap: 4px; padding-inline: 8px; }
 }
 

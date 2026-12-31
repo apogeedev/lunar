@@ -379,7 +379,7 @@ export function initConversations({ details, launch, onRuns, notice }) {
   railCount = el("span", { class: "count mono", "aria-label": "Live agents" });
   rail = el("section", { class: "live-agents", "aria-labelledby": "agents-title", hidden: "" },
     el("div", { class: "agents-head" }, el("h2", { id: "agents-title" }, "Agents"), railCount), railList);
-  document.querySelector("nav .build").before(rail);
+  document.getElementById("desktop-update-notice").before(rail);
   watchLinks();
   document.querySelector("nav a").addEventListener("click", (event) => {
     event.preventDefault();
