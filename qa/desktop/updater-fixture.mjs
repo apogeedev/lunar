@@ -66,7 +66,10 @@ func requestHiddenLaunch(_ path: String) throws -> Int32 {
   replace("main_desktop.go", change(change(go("main_desktop.go"), '"io/fs"', '"io/fs"\n "testing/fstest"'),
     'return desktopFiles.Open("desktop/platform.js")',
     `return fstest.MapFS{"platform.js": {Data: []byte(${JSON.stringify(platform)})}}.Open("platform.js")`));
-  replace("version.go", change(go("version.go"), 'var Version = "2.2.2"', `var Version = "${version}"`));
+  const versionSource = go("version.go");
+  const versionLine = /^var Version = "(.*)"$/gm;
+  assert.equal(versionSource.match(versionLine)?.length ?? 0, 1, `fixture seam changed: ${versionLine}`);
+  replace("version.go", versionSource.replace(versionLine, () => `var Version = "${version}"`));
   // An external agent lives outside the bundle, even while it is replaced.
   replace("adapters_fixture.go", change(go("adapters_fixture.go"), "self, err := os.Executable()",
     `self := ${JSON.stringify(join(d.work, "agent"))}; var err error`));
