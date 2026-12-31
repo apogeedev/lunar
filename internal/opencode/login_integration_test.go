@@ -197,6 +197,11 @@ export default {
 				}) {
 					t.Fatal("OpenCode did not store the expected credential")
 				}
+				if tc.name == "key" {
+					if _, available, err := OneShot(ctx, env, "fixture-models/fixture/chat", "", ""); err != nil || !available {
+						t.Fatalf("one-shot server did not find the signed-in plugin model: %v", err)
+					}
+				}
 				st, err := Inspect(ctx, env, nil)
 				if err != nil || !slices.Contains(st.Providers, ProviderRef{ID: "fixture-models", Name: "Fixture Models", Source: "stored"}) {
 					t.Fatalf("fresh inspection did not find the signed-in plugin provider: %v", err)

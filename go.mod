@@ -5,6 +5,7 @@ go 1.26.5
 require (
 	github.com/apogeedev/bdd v1.3.0
 	github.com/clipperhouse/uax29/v2 v2.7.0
+	github.com/tidwall/jsonc v0.3.4
 	github.com/wailsapp/wails/v3 v3.1.0
 	golang.org/x/sys v0.48.0
 	golang.org/x/text v0.42.0
