@@ -476,7 +476,7 @@ func TestEndClearsTheSummaryRetry(t *testing.T) {
 	}
 	fail(true)
 	check(1, SummaryFailed)
-	if err := r.m.FinishSummary(ctx, run.ID); !errors.Is(err, ErrConflict) {
+	if err := r.m.FinishSummary(ctx, run.ID, 0); !errors.Is(err, ErrConflict) {
 		t.Errorf("finishing a live run's summary: %v", err)
 	}
 	r.end(run.ID)

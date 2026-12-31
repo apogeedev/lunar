@@ -64,6 +64,14 @@ func (m *Manager) SetSummary(ctx context.Context, id string, s Summary) error {
 	return m.allowed(ctx, id, ok, err)
 }
 
+// StartSummary checks for replay in the same write that starts generation.
+// A subscription can start while the worker is discovering a model.
+func (m *Manager) StartSummary(ctx context.Context, id string) (bool, error) {
+	return m.store.change(ctx, `UPDATE runs SET summary_status = ? WHERE id = ?
+		AND COALESCE(summary_stage, '') <> ?
+		AND NOT EXISTS (SELECT 1 FROM remote_replay WHERE run_id = runs.id)`, SummaryGenerating, id, SummarySkipped)
+}
+
 // SetSummaryStatus records what is happening to a run's summary; empty for nothing.
 func (m *Manager) SetSummaryStatus(ctx context.Context, id string, status SummaryStatus) error {
 	_, err := m.store.change(ctx, `UPDATE runs SET summary_status = NULLIF(?, '') WHERE id = ?`, status, id)
@@ -82,10 +90,14 @@ func (m *Manager) FailSummary(ctx context.Context, id string, live bool, retryAt
 	return m.SetSummaryStatus(ctx, id, "")
 }
 
-// FinishSummary records that an ended run needs no further summary.
-func (m *Manager) FinishSummary(ctx context.Context, id string) error {
-	ok, err := m.store.change(ctx, `UPDATE runs SET summary_stage = ?, summary_status = NULL,
-		summary_tries = NULL, summary_retry_at = NULL WHERE id = ? AND state = ?`, SummaryFinal, id, Ended)
+// FinishSummary settles an ended run unless more events arrived while its
+// record through seq was being summarized. In that case the next pass checks
+// for fresh content. Never undo a concurrent decision to skip the run.
+func (m *Manager) FinishSummary(ctx context.Context, id string, seq int64) error {
+	ok, err := m.store.change(ctx, `UPDATE runs SET summary_stage = CASE
+		WHEN summary_stage = ? OR EXISTS (SELECT 1 FROM events WHERE run_id = runs.id AND seq > ?)
+		THEN summary_stage ELSE ? END, summary_status = NULL,
+		summary_tries = NULL, summary_retry_at = NULL WHERE id = ? AND state = ?`, SummarySkipped, seq, SummaryFinal, id, Ended)
 	return m.allowed(ctx, id, ok, err)
 }
 
@@ -95,12 +107,12 @@ func (m *Manager) ResetSummaries(ctx context.Context) error {
 	return err
 }
 
-// SkipSummaries sets aside unfinished local runs of a disabled runtime,
+// SkipSummaries sets aside unfinished runs of a disabled runtime,
 // including backfill and runs still waiting for interactions to close.
 func (m *Manager) SkipSummaries(ctx context.Context, runtime string) error {
 	_, err := m.store.change(ctx, `UPDATE runs SET summary_stage = ?, summary_status = NULL,
 		summary_tries = NULL, summary_retry_at = NULL WHERE runtime = ? AND state = ?
-		AND COALESCE(summary_stage, '') NOT IN (?, ?) AND id NOT IN (SELECT run_id FROM remote_runs)`, SummarySkipped, runtime, Ended, SummaryFinal, SummarySkipped)
+		AND COALESCE(summary_stage, '') NOT IN (?, ?)`, SummarySkipped, runtime, Ended, SummaryFinal, SummarySkipped)
 	return err
 }
 
@@ -115,6 +127,6 @@ func (m *Manager) RequestSummaries(ctx context.Context, card, runtime string) er
 // ResetSummaryRetries lets a new backend try immediately.
 func (m *Manager) ResetSummaryRetries(ctx context.Context, runtime string) error {
 	_, err := m.store.change(ctx, `UPDATE runs SET summary_status = NULL, summary_tries = NULL, summary_retry_at = NULL
-		WHERE runtime = ? AND (summary_tries IS NOT NULL OR summary_status = ?) AND id NOT IN (SELECT run_id FROM remote_runs)`, runtime, SummaryFailed)
+		WHERE runtime = ? AND (summary_tries IS NOT NULL OR summary_status = ?)`, runtime, SummaryFailed)
 	return err
 }

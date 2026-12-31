@@ -17,6 +17,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/apogeedev/lunar/internal/board"
+	"github.com/apogeedev/lunar/internal/remote"
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
@@ -913,28 +914,188 @@ func TestClean(t *testing.T) {
 	}
 }
 
-func TestSyncedRemoteHistoryDoesNotRunALocalSummary(t *testing.T) {
-	b := newBench(t)
-	run, err := b.m.ReserveRemote(b.ctx, runs.Spec{CardID: "c1", Runtime: "claude"},
-		runs.RemoteTarget{Installation: "i1", Machine: "m1", Target: "t1", Cwd: "/work"}, "launch", nil)
+func (b *bench) ssh(card, runtime string) runs.Run {
+	b.t.Helper()
+	run, err := b.m.ReserveRemote(b.ctx, runs.Spec{CardID: card, Runtime: runtime},
+		runs.RemoteTarget{Installation: "i1", Machine: "m1", Target: "t1", Identity: "lab", Cwd: "/work"}, "", nil)
 	if err != nil {
-		t.Fatal(err)
+		b.t.Fatal(err)
 	}
-	b.say(run.ID, 500)
+	return run
+}
+
+func (b *bench) syncEvent(run runs.Run, seq uint64, kind, text string) {
+	b.t.Helper()
+	from := runs.Source{Relay: remote.Identity{Installation: "i1", Machine: "m1"}, Identity: "lab"}
+	key := fmt.Sprint(seq)
+	_, err := b.m.IngestRemote(b.ctx, from, remote.Batch{Run: run.Remote.Ref(run.ID), Cursor: key,
+		Events: []remote.Event{{Seq: seq, SourceKey: key, Kind: kind,
+			Payload: json.RawMessage(fmt.Sprintf(`{"role":"assistant","text":%q}`, text))}}})
+	if err != nil {
+		b.t.Fatal(err)
+	}
+}
+
+func (b *bench) orphan(run runs.Run) {
+	b.t.Helper()
+	if _, err := b.m.OrphanRemote(b.ctx, run.ID); err != nil {
+		b.t.Fatal(err)
+	}
+}
+
+func TestSSHSummaryRouting(t *testing.T) {
+	for _, runtime := range []string{"codex", "claude", "opencode", "fixture"} {
+		t.Run(runtime, func(t *testing.T) {
+			b := newBench(t)
+			b.configure(board.Summarization{Codex: "claude", Claude: "opencode", OpenCode: "codex", OpenCodeModel: "p/org/model"})
+			want := map[string]string{"codex": "claude", "claude": "opencodep/org/model", "opencode": "codex"}[runtime]
+			selectModel := b.w.opts.Select
+			b.w.opts.Select = func(ctx context.Context, target board.SummaryTarget) (Model, error) {
+				model, err := selectModel(ctx, target)
+				model.ID = target.Backend + target.Model
+				return model, err
+			}
+			run := b.ssh("card", runtime)
+			b.syncEvent(run, 1, "message", strings.Repeat("a", 201))
+			b.pass(interval)
+			b.tick()
+			b.syncEvent(run, 2, "message", "finished")
+			b.orphan(run)
+			b.tick()
+			if want == "" {
+				b.calls(0)
+				if b.selects != 0 {
+					t.Fatal("probed a CLI for fixture")
+				}
+				return
+			}
+			b.calls(2)
+			b.has(run.ID, "Done.", 2, runs.SummaryFinal)
+			if !b.requests[0].Live || b.requests[1].Live || b.run(run.ID).Summary.Model != want {
+				t.Fatalf("expected live and final summaries via %s", want)
+			}
+		})
+	}
+}
+
+func TestSSHWaitsForReplayEvenDuringDiscovery(t *testing.T) {
+	b := newBench(t)
+	run := b.ssh("card", "claude")
+	b.syncEvent(run, 1, "message", strings.Repeat("a", 201))
+	catchUp := func(wait bool) {
+		if err := b.m.SetRemoteCatchingUp(b.ctx, run.ID, wait); err != nil {
+			t.Fatal(err)
+		}
+	}
+	catchUp(true)
 	b.pass(interval)
 	b.tick()
-	if _, err := b.m.OrphanRemote(b.ctx, run.ID); err != nil {
-		t.Fatal(err)
+	if b.selects != 0 {
+		t.Fatal("started during replay")
 	}
-	b.restart()
-	b.w.Opened(run.CardID)
+	catchUp(false)
+	selectModel := b.w.opts.Select
+	b.w.opts.Select = func(ctx context.Context, target board.SummaryTarget) (Model, error) {
+		if err := b.m.SetRemoteCatchingUp(ctx, run.ID, true); err != nil {
+			return Model{}, err
+		}
+		return selectModel(ctx, target)
+	}
 	b.tick()
 	b.calls(0)
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.selects != 0 {
-		t.Errorf("selected a local model %d times", b.selects)
+	b.syncEvent(run, 2, "message", "caught up")
+	catchUp(false)
+	if _, err := b.m.RemoteDisconnected(b.ctx, run.ID); err != nil {
+		t.Fatal(err)
 	}
+	b.tick()
+	b.calls(1)
+	b.has(run.ID, "Done.", 2, "")
+}
+
+func TestSSHRefreshAfterOrphan(t *testing.T) {
+	b := newBench(t)
+	run := b.ssh("card", "claude")
+	b.syncEvent(run, 1, "message", "first")
+	b.orphan(run)
+	started, release := b.held("First.")
+	b.begin()
+	b.await(started)
+	b.syncEvent(run, 2, "message", "during generation")
+	close(release)
+	b.wait()
+	b.tick()
+	b.has(run.ID, "Final.", 2, runs.SummaryFinal)
+	b.syncEvent(run, 3, "notice", "notice")
+	b.syncEvent(run, 4, "status", "status")
+	b.tick()
+	b.calls(2)
+	b.syncEvent(run, 5, "message", "late content")
+	b.restart()
+	b.tick()
+	b.tick()
+	b.calls(3)
+	b.has(run.ID, "Final.", 5, runs.SummaryFinal)
+	if !strings.Contains(b.requests[2].Transcript, "late content") {
+		t.Fatal("missing late content")
+	}
+}
+
+func TestSSHDisabledStaysSkippedAfterSync(t *testing.T) {
+	b := newBench(t)
+	run := b.ssh("card", "opencode")
+	b.syncEvent(run, 1, "message", strings.Repeat("a", 201))
+	b.pass(interval)
+	b.tick()
+	b.orphan(run)
+	b.tick()
+	b.has(run.ID, "", 0, runs.SummarySkipped)
+	b.configure(board.Summarization{Codex: "codex", Claude: "claude", OpenCode: "claude"})
+	b.syncEvent(run, 2, "message", "late")
+	b.w.Opened("unrelated")
+	b.pass(interval)
+	b.tick()
+	if b.selects != 0 {
+		t.Fatal("probed a CLI for skipped work")
+	}
+	b.w.Opened(run.CardID)
+	b.tick()
+	b.has(run.ID, "Done.", 2, runs.SummaryFinal)
+}
+
+func TestSSHUpgradeSkipsOnlyPreviouslyEndedRuns(t *testing.T) {
+	b := newBench(t)
+	reopen := func() {
+		b.w.Close()
+		if err := b.m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		m, err := runs.Open(b.ctx, b.root, runs.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.m = m
+		b.w = b.worker()
+	}
+	old := b.ssh("old", "claude")
+	live := b.ssh("live", "claude")
+	b.syncEvent(old, 1, "message", "old")
+	b.syncEvent(live, 1, "message", "live")
+	b.orphan(old)
+	b.exec("DROP INDEX runs_runtime_summary")
+	reopen()
+	b.orphan(live)
+	reopen()
+	b.w.Opened("unrelated")
+	b.pass(interval)
+	b.tick()
+	b.tick()
+	b.calls(1)
+	b.has(live.ID, "Done.", 1, runs.SummaryFinal)
+	b.has(old.ID, "", 0, runs.SummarySkipped)
+	b.w.Opened(old.CardID)
+	b.tick()
+	b.has(old.ID, "Done.", 1, runs.SummaryFinal)
 }
 
 func (b *bench) configure(s board.Summarization) {

@@ -213,8 +213,12 @@ with `tool_not_ready`, `runtime_not_ready` or `model_not_offered`. An unavailabl
 directory returns `remote_directory_unavailable`. If a recheck after reservation
 refuses the launch, the run ends with a reason in its transcript. Retrying the
 same key and selections returns the original run. The existing interaction,
-events and history endpoints read the synced local record. Remote runs are
-excluded from local model summaries.
+events and history endpoints read the synced local record.
+
+SSH conversations follow the **Summarization** setting for the runtime that
+ran them. Lunar sends synced conversation content to the selected provider
+using the CLI and signed-in account on this computer. If summarization is
+disabled or that CLI is unavailable here, Lunar makes no summary.
 
 ## Continuing an ended run
 

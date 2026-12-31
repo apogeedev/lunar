@@ -447,6 +447,8 @@ func TestOlderRunStoreIsAccepted(t *testing.T) {
 	source := fixture{}.build(t)
 	db, err := rawDB(filepath.Join(source, "runs", "db.sqlite"))
 	must(t, err)
+	_, err = db.Exec(`DROP INDEX runs_runtime_summary`)
+	must(t, err)
 	for _, c := range []string{"summary_retry_at", "summary_tries", "summary_status", "summary_stage", "summary_seq", "summary_model", "summary_text"} {
 		_, err = db.Exec(`ALTER TABLE runs DROP COLUMN ` + c)
 		must(t, err)

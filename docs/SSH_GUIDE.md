@@ -183,7 +183,11 @@ alone while retaining relay consent, see the [setup API](SSH_SETUP_API.md#machin
 The remote account can access its own runtime data, relay records and cached
 card context. Synchronized conversation history is readable locally offline and
 may contain prompts, outputs, paths and secrets you or the agent included.
-Lunar's local model summaries exclude remote conversations.
+
+SSH conversations follow the **Summarization** setting for the runtime that
+ran them. Lunar sends synced conversation content to the selected provider
+using the CLI and signed-in account on this computer. If summarization is
+disabled or that CLI is unavailable here, Lunar makes no summary.
 
 ## Remove a target safely
 

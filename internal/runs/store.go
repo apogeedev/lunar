@@ -251,6 +251,22 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			}
 		}
 	}
+	// The index for runtime settings changes also marks the first open
+	// with SSH summaries. Older SSH history waits for an explicit card open.
+	var sshSummaries bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_index_list('runs')
+		WHERE name = 'runs_runtime_summary')`).Scan(&sshSummaries); err != nil {
+		return err
+	}
+	if !sshSummaries {
+		if _, err := tx.ExecContext(ctx, `UPDATE runs SET summary_stage = ?
+			WHERE state = ? AND id IN (SELECT run_id FROM remote_runs)`, SummarySkipped, Ended); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `CREATE INDEX runs_runtime_summary ON runs(runtime, state)`); err != nil {
+			return err
+		}
+	}
 	var bound bool
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('remote_runs') WHERE name = 'remote_identity'`).Scan(&bound); err != nil {
 		return err

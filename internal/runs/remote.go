@@ -564,8 +564,20 @@ func (m *Manager) IngestRemote(ctx context.Context, from Source, b remote.Batch)
 		if last <= r.SyncedSeq {
 			return nil
 		}
+		var changed bool
 		for _, ev := range b.Events[r.SyncedSeq+1-first:] {
-			if _, _, err := appendTx(ctx, tx, run.ID, ev.SourceKey, ev.Kind, ev.Payload); err != nil {
+			_, added, err := appendTx(ctx, tx, run.ID, ev.SourceKey, ev.Kind, ev.Payload)
+			if err != nil {
+				return err
+			}
+			if added && ev.Kind != "notice" && ev.Kind != "status" {
+				changed = true
+			}
+		}
+		// Recheck a settled transcript, leaving skipped runs for a card open.
+		// The worker folds the events to decide whether content actually grew.
+		if changed && run.SummaryWork.Stage == SummaryFinal {
+			if _, err := tx.ExecContext(ctx, `UPDATE runs SET summary_stage = NULL WHERE id = ?`, run.ID); err != nil {
 				return err
 			}
 		}

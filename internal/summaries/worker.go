@@ -248,9 +248,6 @@ func (w *Worker) schedule(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Synced conversations are read from history without starting a local model.
-	live = slices.DeleteFunc(live, func(run runs.Run) bool { return run.Remote != nil })
-	ended = slices.DeleteFunc(ended, func(run runs.Run) bool { return run.Remote != nil })
 	if !now.Before(w.nextCheck) {
 		w.nextCheck, w.spare = now.Add(interval), true
 		w.Recheck()
@@ -331,6 +328,9 @@ func (w *Worker) schedule(ctx context.Context) error {
 		}
 		if w.working() >= limit {
 			break
+		}
+		if run.Remote != nil && run.Remote.CatchingUp {
+			continue // Keep live work due until replay finishes.
 		}
 		if busy[run.ID] || now.Before(run.SummaryWork.RetryAt) {
 			continue
@@ -423,7 +423,7 @@ func (w *Worker) begin(ctx context.Context, run runs.Run, target board.SummaryTa
 	}
 	// An empty run has no summary, and one that is up to date keeps it.
 	if c.fresh == 0 {
-		return false, w.runs.FinishSummary(ctx, run.ID)
+		return false, w.runs.FinishSummary(ctx, run.ID, c.seq)
 	}
 	// What a live run adds meanwhile waits for the next check.
 	delete(w.due, run.ID)
@@ -496,7 +496,14 @@ func (w *Worker) generate(ctx context.Context, run runs.Run, j *job, model Model
 		if !current {
 			return nil
 		}
-		return w.runs.SetSummaryStatus(ctx, run.ID, runs.SummaryGenerating)
+		started, err := w.runs.StartSummary(ctx, run.ID)
+		if !started && j.live {
+			w.mu.Lock()
+			w.retryLive = append(w.retryLive, run.ID)
+			w.mu.Unlock()
+		}
+		current = started
+		return err
 	})
 	if ctx.Err() != nil {
 		return w.runs.SetSummaryStatus(context.WithoutCancel(ctx), run.ID, "")
@@ -534,5 +541,5 @@ func (w *Worker) record(store context.Context, run runs.Run, j *job, model Model
 	if err != nil || j.live {
 		return err
 	}
-	return w.runs.FinishSummary(store, run.ID)
+	return w.runs.FinishSummary(store, run.ID, j.seq)
 }
