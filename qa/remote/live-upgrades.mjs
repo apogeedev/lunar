@@ -10,10 +10,11 @@ import { Lunar, repo, run, until } from "./harness.mjs";
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const readJSON = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 
-function bundle(dir, source, arch, change) {
+function bundle(dir, source, arch, change, version) {
   fs.cpSync(source, dir, { recursive: true });
   const file = path.join(dir, "manifest.json");
   const manifest = readJSON(file);
+  if (version !== undefined) manifest.version = version;
   const payload = manifest.artifacts.find((a) => a.target === `linux/${arch}`);
   assert.ok(payload, "bundle contains a relay for the lab");
   const artifact = path.join(dir, payload.compressed.file);
@@ -24,6 +25,30 @@ function bundle(dir, source, arch, change) {
   fs.writeFileSync(artifact, compressed);
   fs.writeFileSync(file, JSON.stringify(manifest));
   return { dir, digest: payload.sha256 };
+}
+
+const releaseCommit = "2c292c7";
+const releaseVersion = "2.0.2";
+
+async function releaseBuilds(base, relays, arch) {
+  const source = path.join(base, "release-source");
+  fs.mkdirSync(source);
+  // Stream the archive so binary files never pass through run's text output.
+  await run("bash", ["-o", "pipefail", "-c", 'git archive "$1" | tar -xf - -C "$2"',
+    "release-source", releaseCommit, source]);
+  const binary = path.join(base, "release-lunar");
+  const relay = path.join(base, "release-relay");
+  const flags = ["-trimpath", "-buildvcs=false", "-ldflags", `-X main.Version=${releaseVersion}`];
+  await Promise.all([
+    run("go", ["build", "-C", source, ...flags, "-o", relay, "./cmd/lunar-relay"], {
+      env: { ...process.env, GOWORK: "off", GOOS: "linux", GOARCH: arch, CGO_ENABLED: "0" }, seconds: 300,
+    }),
+    // The production loader requires the Lunar and asset versions to agree.
+    // Both client binaries come from the current checkout.
+    run("go", ["build", ...flags, "-o", binary, "./cmd/lunar"], { seconds: 300 }),
+  ]);
+  return { binary, ...bundle(path.join(base, "release-assets"), relays, arch,
+    () => fs.readFileSync(relay), releaseVersion) };
 }
 
 async function overlayBundle(base, relays, arch, version, name, sourceFile, change) {
@@ -68,14 +93,118 @@ const recoveryProbe = `
 		}
 `;
 
+// At this check, recovery has opened and migrated the stores. The relay must
+// already have saved the migrated State so the original build can take over.
+const postMigrationProbe = `
+			if _, err := os.Stat(l.Dir + "/qa-fail-after-migration"); err == nil {
+				return fmt.Errorf("QA injected post-migration startup failure")
+			}
+`;
+
 const ticks = (events) => events.flatMap((event) => {
   const match = /^upgrade tick (\d+)$/.exec(event.payload?.text);
   return match ? [Number(match[1])] : [];
 });
 
+async function crossRelease({ base, lab, profiles, binary, release, migratedFailure, version,
+  fixture, work, launch, cut, step, state, owner, panes }) {
+  const lunar = new Lunar({ name: "cross-release", binary: release.binary, relays: release.dir,
+    dir: path.join(base, "cross-release"), sshConfig: lab.config, production: true });
+  profiles.push(lunar);
+  await lunar.start();
+  const { target, asked } = await lunar.addDirectory(lab.alias, work);
+  assert.deepEqual(asked, ["first_install", "board"]);
+  const machine = `/api/ssh/machines/${target.machine}`;
+  const refresh = () => lunar.ok("POST", machine + "/refresh", undefined, { timeoutMs: 30000 });
+  const store = async () => JSON.parse(await state(`
+    ${fixture}/node --no-warnings -e '
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync("runs/db.sqlite", { readOnly: true });
+      const column = db.prepare("SELECT name FROM pragma_table_info(?) WHERE name = ?").get("runs", "interrupted");
+      const sessions = db.prepare("SELECT runtime_session FROM runs ORDER BY id").all().map((row) => row.runtime_session);
+      console.log(JSON.stringify({ interrupted: Boolean(column), sessions }));
+    '
+  `));
+  const initial = await refresh();
+  assert.equal(initial.relayVersion, releaseVersion);
+  assert.equal(initial.relayBuild, release.digest);
+  const codex = await launch(lunar, target, "codex", "fixture-model", "scen:plain");
+  const events = () => lunar.events(codex.id);
+  await codex.trust();
+  const waitIdle = () => codex.wait("original Codex connected and idle", (v) =>
+    v.activity === "idle" && !v.request && !v.run.disconnected && !v.run.endedAt);
+  const question = await codex.request(/Which color/);
+  assert.equal((await codex.answer(question.id, { answers: [{ selected: ["Blue"] }, { selected: ["Large"] }] })).status, 200);
+  await waitIdle();
+  const originalPanes = await panes();
+  assert.equal(originalPanes.length, 1);
+  const originalStore = await store();
+  assert.equal(originalStore.interrupted, false, "the release store predates interrupted");
+  assert.equal(originalStore.sessions.length, 1);
+  assert.ok(originalStore.sessions[0], "the original Codex runtime session is recorded");
+  const originalPID = await owner(release.digest);
+  const prefix = await events();
+  assert.ok(prefix.some((event) => event.kind === "message" && event.payload.text === "scen:plain"));
+  step(`relay ${releaseVersion} from ${releaseCommit} owns an idle Codex with the original run schema`);
+
+  await state("touch qa-fail-after-migration");
+  await cut(lunar);
+  await codex.wait("release Codex disconnected", (v) => v.run.disconnected);
+  await lunar.stop();
+  lunar.binary = binary;
+  lunar.env.LUNAR_RELAY_ASSETS = migratedFailure.dir;
+  await lunar.start();
+  await lab.partition("off");
+
+  const continuity = async () => {
+    assert.deepEqual(await panes(), originalPanes, "tmux session, pane and process IDs survive");
+    assert.deepEqual(await store(), { ...originalStore, interrupted: true },
+      "the run store migrated and retained the Codex runtime session");
+    await waitIdle();
+    assert.deepEqual((await events()).slice(0, prefix.length), prefix);
+  };
+  const restored = await refresh();
+  assert.equal(restored.upgradeState, "restored", JSON.stringify(restored));
+  assert.equal(restored.relayVersion, releaseVersion);
+  assert.equal(restored.relayBuild, release.digest);
+  const restoredPID = await owner(release.digest);
+  assert.notEqual(restoredPID, originalPID, "rollback restarted the release supervisor");
+  await continuity();
+  step(`post-migration startup failure restored ${releaseVersion} with the migrated schema and original conversation`);
+
+  await state("rm qa-fail-after-migration");
+  const ready = await refresh();
+  assert.equal(ready.upgradeState, "ready", JSON.stringify(ready));
+  assert.equal(ready.relayVersion, version);
+  assert.equal(ready.relayBuild, migratedFailure.digest);
+  assert.notEqual(await owner(migratedFailure.digest), restoredPID);
+  await continuity();
+
+  const prompt = "scen:asyncremote";
+  const reply = "Still preparing the report.";
+  await codex.queue("after-release-upgrade", prompt);
+  await codex.event("message", reply);
+  await lab.look(`touch ${fixture}/codex/asyncremote.finish`);
+  await waitIdle();
+  const transcript = await events();
+  assert.deepEqual(transcript.slice(0, prefix.length), prefix);
+  assert.deepEqual(transcript.filter((e) => e.kind === "message" && e.payload.role === "user")
+    .map((e) => e.payload.text), ["scen:plain", prompt]);
+  assert.equal(transcript.filter((e) => e.kind === "message" && e.payload.role === "assistant" &&
+    e.payload.text === reply).length, 1);
+  await lab.look(`rm ${fixture}/codex/asyncremote.finish`);
+  step("explicit refresh upgraded the original conversation and Codex answered one follow-up");
+
+  await lunar.end(codex.id);
+  await codex.wait("cross-release Codex stopped", (v) => v.run.endedAt);
+  assert.equal((await lunar.ok("POST", machine + "/uninstall",
+    { confirmed: true, token: ready.uninstallToken })).uninstall, "done");
+  await lunar.stop();
+}
+
 export async function liveUpgrades({ base, lab, profiles, binary, relays, arch, fixture, work, launch, cut, step }) {
   const manifest = readJSON(path.join(relays, "manifest.json"));
-  const [old, next, legacy] = await Promise.all([
+  const [old, next, legacy, release, migratedFailure] = await Promise.all([
     overlayBundle(base, relays, arch, manifest.version, "old", "internal/claude/adapter.go",
       (source) => source.replace(/\n\tif yolo \{\n\t\tconfig\["skipDangerousModePermissionPrompt"\] = true\n\t\}/, "")),
     overlayBundle(base, relays, arch, manifest.version, "next", "internal/relay/supervisor.go",
@@ -83,20 +212,15 @@ export async function liveUpgrades({ base, lab, profiles, binary, relays, arch, 
     overlayBundle(base, relays, arch, manifest.version, "legacy", "cmd/lunar-relay/main.go",
       (source) => source.replace('func liveSupported() bool { return runtime.GOOS == "linux" }',
         "func liveSupported() bool { return false }")),
+    releaseBuilds(base, relays, arch),
+    overlayBundle(base, relays, arch, manifest.version, "post-migration", "internal/relay/supervisor.go",
+      (source) => source.replace("\t\t\tif err := s.checkRecoveryState(ctx, released); err != nil {",
+        postMigrationProbe + "\t\t\tif err := s.checkRecoveryState(ctx, released); err != nil {")),
   ]);
   const fixed = { dir: relays, digest: manifest.artifacts.find((a) => a.target === `linux/${arch}`).sha256 };
-  assert.equal(new Set([old.digest, fixed.digest, next.digest, legacy.digest]).size, 4);
+  assert.equal(new Set([old, fixed, next, legacy, release, migratedFailure].map((a) => a.digest)).size, 6);
 
-  const lunar = new Lunar({ name: "upgrade", binary, relays: old.dir, dir: path.join(base, "upgrade"),
-    sshConfig: lab.config, production: true });
-  profiles.push(lunar);
-  await lunar.start();
-  const { target, asked } = await lunar.addDirectory(lab.alias, work);
-  assert.deepEqual(asked, ["first_install", "board"]);
-  const machine = `/api/ssh/machines/${target.machine}`;
-  const refresh = () => lunar.ok("POST", machine + "/refresh", undefined, { timeoutMs: 30000 });
   const state = (command) => lab.look(`cd ~/.local/state/lunar-relay/* && ${command}`);
-  const machineView = async () => (await lunar.ok("GET", "/api/ssh/machines")).machines.find((m) => m.id === target.machine);
 
   async function owner(expected) {
     const rows = (await lab.look("ps -eo pid=,args= -ww")).trim().split("\n");
@@ -117,6 +241,19 @@ export async function liveUpgrades({ base, lab, profiles, binary, relays, arch, 
     socket=$(find ~/.local/state/lunar-relay /tmp -name tmux.sock -type s)
     tmux -S "$socket" list-panes -a -F '#{session_id} #{pane_id} #{pane_pid}'
   `)).trim().split("\n").sort();
+
+  await crossRelease({ base, lab, profiles, binary, release, migratedFailure, version: manifest.version,
+    fixture, work, launch, cut, step, state, owner, panes });
+
+  const lunar = new Lunar({ name: "upgrade", binary, relays: old.dir, dir: path.join(base, "upgrade"),
+    sshConfig: lab.config, production: true });
+  profiles.push(lunar);
+  await lunar.start();
+  const { target, asked } = await lunar.addDirectory(lab.alias, work);
+  assert.deepEqual(asked, ["first_install", "board"]);
+  const machine = `/api/ssh/machines/${target.machine}`;
+  const refresh = () => lunar.ok("POST", machine + "/refresh", undefined, { timeoutMs: 30000 });
+  const machineView = async () => (await lunar.ok("GET", "/api/ssh/machines")).machines.find((m) => m.id === target.machine);
   const settings = async () => (await lab.look(`for file in ${fixture}/claude/*.launch; do cat "$file"; echo; done`))
     .trim().split("\n").map((line) => JSON.parse(line));
   const session = (entry) => entry.args[entry.args.indexOf("--session-id") + 1];

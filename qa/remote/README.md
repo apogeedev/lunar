@@ -9,7 +9,7 @@ profile starts without a local runtime. How remote runs work is in
 | `check.mjs` | The flow in two directories, without SSH, or over it on a host you name. |
 | `journey.mjs` | The first conversation over real SSH, on a host of the [SSH lab](../ssh/README.md) that it starts and removes. |
 | `providers.mjs` | Normal host API launches with the production relay and three offline provider fixtures. |
-| `providers.mjs --live-upgrades` | Production host API through consecutive same-version supervisor replacements with live Claude and Codex fixtures. |
+| `providers.mjs --live-upgrades` | Production host API through a 2.0.2 migration and same-version supervisor replacements with live Claude and Codex fixtures. |
 | `agent-forwarding.mjs` | OpenSSH agent forwarding through a relay reconnect on a dedicated variant of the disposable lab. |
 | [Linux sandbox prerequisites](runtime-sandbox.md) | Loopback-only process probe and isolated CLI build plan. |
 | `host-readiness.mjs` | Explicit account-free preflight on an authorized Linux host with real tmux and the shipped relay. |
@@ -138,7 +138,9 @@ node qa/remote/providers.mjs --live-upgrades
 node qa/remote/providers.mjs --live-upgrades --distro ubuntu --platform linux/amd64
 ```
 
-Run from the repository root with Go, Node.js, Docker and OpenSSH. The lab
+Run from the repository root with Go, Node.js, Docker and OpenSSH. The checkout
+must include the 2.0.2 release commit `2c292c7` in its history. A shallow
+checkout needs enough history for `git archive 2c292c7` to resolve. The lab
 supports Debian and Ubuntu on Linux arm64 and amd64. The host can be macOS or
 Linux. Prefer the native Docker architecture since the relay has bounded
 startup and reconnect deadlines. The first run can fetch the lab base image
@@ -147,10 +149,21 @@ traffic. The journey supplies its own SSH identity and known hosts, loopback
 port, profiles, stores, provider stand-ins and private tmux sockets. It
 removes the lab and stops the local Lunar processes on success or failure.
 
-The journey uses the production Lunar API and Linux relay over OpenSSH. It
-builds several relays at the checkout's version and checks that their
-SHA-256 digests differ. A build overlay removes the new Claude YOLO setting
-from the first relay. The fixture emits the Bypass Permissions screen when
+The journey uses the production Lunar API and Linux relay over OpenSSH. In a
+separate profile it first installs a relay built from a temporary archive of
+`2c292c7` for the lab architecture. A build of the current Lunar source stamped
+as 2.0.2 loads the matching bundle. Once Codex is idle, the journey restarts
+that profile with the regular Lunar binary and a current relay bundle. The
+target fails after migrating the run store and before reporting readiness.
+The original 2.0.2 executable resumes serving, and a read-only SQLite check
+confirms the new `interrupted` column. Removing the fault and explicitly
+refreshing reaches `ready`. Across both takeovers the journey checks the
+original Codex session, tmux pane and process, and transcript prefix. It then
+sends one follow-up and verifies the original conversation answers it.
+
+The journey also builds several relays at the checkout's version and checks
+that their SHA-256 digests differ. A build overlay removes the new Claude YOLO
+setting from the first relay. The fixture emits the Bypass Permissions screen when
 that setting is absent from a YOLO launch. The fixed build is the regular
 bundle. Another build overlay adds a startup fault and readiness barrier to
 the second successor. These overlays and their controls belong to the lab.
