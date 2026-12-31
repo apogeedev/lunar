@@ -14,11 +14,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/runs"
 	"github.com/apogeedev/lunar/internal/runtimes"
 	"github.com/apogeedev/lunar/internal/tmuxtest"
 )
+
+func runBoard(t *testing.T) *board.Store {
+	t.Helper()
+	store, err := board.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	return store
+}
 
 func testRuns(t *testing.T) *runs.Manager {
 	t.Helper()
@@ -46,7 +57,8 @@ func TestRunAPI(t *testing.T) {
 	agents := testRuns(t)
 	mux := http.NewServeMux()
 	control := launch.New(agents, nil, launch.Options{})
-	registerRuns(mux, "token", nil, agents, control, func(string) {})
+	store := runBoard(t)
+	registerRuns(mux, "token", store, agents, control, func(string) {})
 	registerInteraction(mux, "token", control)
 	do := func(method, path, token string, status int, contains string) {
 		t.Helper()
@@ -166,7 +178,8 @@ func TestInterruptedRunAPI(t *testing.T) {
 	agents := testRuns(t)
 	control := launch.New(agents, nil, launch.Options{})
 	mux := http.NewServeMux()
-	registerRuns(mux, "token", nil, agents, control, func(string) {})
+	store := runBoard(t)
+	registerRuns(mux, "token", store, agents, control, func(string) {})
 	registerInteraction(mux, "token", control)
 	cwd, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -226,7 +239,8 @@ func TestCardHistoryAPI(t *testing.T) {
 	dir := t.TempDir()
 	agents := testRunsIn(t, dir)
 	mux := http.NewServeMux()
-	registerRuns(mux, "token", nil, agents, launch.New(agents, nil, launch.Options{}), func(string) {})
+	store := runBoard(t)
+	registerRuns(mux, "token", store, agents, launch.New(agents, nil, launch.Options{}), func(string) {})
 	get := func(path, token string, status int, contains ...string) {
 		t.Helper()
 		req := httptest.NewRequest("GET", "http://127.0.0.1"+path, nil)
@@ -326,7 +340,8 @@ func TestReadingHistoryReportsTheCard(t *testing.T) {
 	}
 	var opened []string
 	mux := http.NewServeMux()
-	registerRuns(mux, "token", nil, agents, nil, func(id string) { opened = append(opened, id) })
+	store := runBoard(t)
+	registerRuns(mux, "token", store, agents, nil, func(id string) { opened = append(opened, id) })
 	for _, card := range []string{"c", "none"} {
 		req := httptest.NewRequest("GET", "http://127.0.0.1/api/cards/"+card+"/runs", nil)
 		req.Header.Set(sessionHeader, "token")
@@ -341,13 +356,14 @@ func TestReadingHistoryReportsTheCard(t *testing.T) {
 	}
 }
 
-func TestNoticeCodex(t *testing.T) {
+func TestNoticeSummarizers(t *testing.T) {
 	var auth runtimes.AuthState
+	claude, opencode := runtimes.Row{ID: "claude"}, runtimes.Row{ID: "opencode"}
 	changes := 0
-	detect := noticeCodex(func(context.Context) runtimes.Snapshot {
-		claude, codex := runtimes.Row{ID: "claude"}, runtimes.Row{ID: "codex"}
+	detect := noticeSummarizers(func(context.Context) runtimes.Snapshot {
+		codex := runtimes.Row{ID: "codex"}
 		codex.Auth.State = auth
-		return runtimes.Snapshot{Runtimes: []runtimes.Row{claude, codex}}
+		return runtimes.Snapshot{Runtimes: []runtimes.Row{claude, codex, opencode}}
 	}, func() { changes++ })
 	for i, step := range []struct {
 		auth runtimes.AuthState
@@ -357,5 +373,61 @@ func TestNoticeCodex(t *testing.T) {
 		if detect(context.Background()); changes != step.want {
 			t.Errorf("step %d: %d changes, want %d", i, changes, step.want)
 		}
+	}
+	claude.Auth.State = runtimes.AuthSignedIn
+	detect(t.Context())
+	opencode.Version.Value = "2.5.1"
+	detect(t.Context())
+	if changes != 5 {
+		t.Errorf("got %d changes, want 5", changes)
+	}
+}
+
+func TestSummaryDisabledInHistory(t *testing.T) {
+	dir := t.TempDir()
+	agents := testRunsIn(t, dir)
+	store := runBoard(t)
+	mux := http.NewServeMux()
+	registerRuns(mux, "token", store, agents, nil, func(string) {})
+	registerSettings(mux, store, agents, nil)
+	db, err := sql.Open("sqlite", filepath.Join(dir, "runs", "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, runtime := range []string{"fixture", "codex", "claude", "opencode"} {
+		if _, err := db.Exec(`INSERT INTO runs(id,card_id,cwd,runtime,model,effort,mode,state,socket,created_at)
+			VALUES(?, 'c','/',?,'m','high','auto','ended','',1)`, runtime, runtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(disabled string) {
+		t.Helper()
+		rec := call(mux, "GET", "/api/cards/c/runs", "", "", sessionHeader, "token")
+		var out struct {
+			Runs []struct {
+				Runtime         string
+				SummaryDisabled *bool
+			}
+		}
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil || len(out.Runs) != 4 {
+			t.Fatal(rec.Body)
+		}
+		for _, run := range out.Runs {
+			if (run.SummaryDisabled != nil) != (run.Runtime == disabled) || run.SummaryDisabled != nil && !*run.SummaryDisabled {
+				t.Errorf("disabled %s: %s", disabled, rec.Body)
+			}
+		}
+	}
+	check("opencode")
+	// An unavailable model is still enabled. No worker tick has occurred.
+	rec := call(mux, "PUT", "/api/settings/summarization", "", `{"summarization":{"codex":"codex","claude":"disabled","opencode":"opencode","openCodeModel":"missing/model"}}`)
+	if rec.Code != 204 {
+		t.Fatal(rec.Body)
+	}
+	check("claude")
+	run, err := agents.Run(t.Context(), "opencode")
+	if err != nil || run.SummaryWork.Stage != runs.SummarySkipped {
+		t.Fatalf("missed disabled end: %+v %v", run, err)
 	}
 }

@@ -1,6 +1,5 @@
-// Package summaries keeps a short outcome summary of every run, made by the
-// newest Codex Luna model in the background. Nothing else waits for it: without
-// Codex there are only no new summaries.
+// Package summaries makes background summaries using the backend chosen for
+// each run's runtime. Disabled or unavailable backends have no fallback.
 package summaries
 
 import (
@@ -14,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
@@ -38,8 +38,7 @@ func backoff(tries int) time.Duration {
 	return min(time.Minute<<(2*min(tries-1, 5)), 6*time.Hour)
 }
 
-// ErrUnavailable means the CLI is missing, unsupported or signed out, or
-// there is no suitable model.
+// ErrUnavailable means the selected backend or model cannot be used.
 var ErrUnavailable = errors.New("no summary model is available")
 
 // Request is one summary to make.
@@ -59,7 +58,8 @@ type Model struct {
 // Options configures a Worker.
 type Options struct {
 	// Select finds the model to use, or fails with ErrUnavailable.
-	Select func(context.Context) (Model, error)
+	Select func(context.Context, board.SummaryTarget) (Model, error)
+	Store  *board.Store
 	// Lock is a file that lets one process per data root make summaries.
 	Lock string
 	// Now is the clock, time.Now by default.
@@ -68,9 +68,11 @@ type Options struct {
 
 // job is a summary being made of a run's record up to seq.
 type job struct {
-	live   bool
-	seq    int64
-	cancel context.CancelFunc
+	runtime string
+	target  board.SummaryTarget
+	live    bool
+	seq     int64
+	cancel  context.CancelFunc
 	// current means the run has since ended without adding anything.
 	current bool
 }
@@ -81,19 +83,25 @@ type Worker struct {
 	opts Options
 	jobs sync.WaitGroup
 
-	mu       sync.Mutex
-	active   map[string]*job
-	opened   []string // cards, the latest first
-	recheck  bool
-	failures []error
+	mu         sync.Mutex
+	active     map[string]*job
+	opened     []string // cards, the latest first
+	models     map[board.SummaryTarget]*discovery
+	retryLive  []string
+	retrySpare bool
+	failures   []error
 
 	// Only Tick uses these.
 	lock      *os.File
 	nextCheck time.Time
 	due       map[string]bool // live runs the last check has yet to look at
 	spare     bool            // one backfill of a card nobody opened may start
-	model     *Model          // nil while none is available
-	modelTill time.Time       // when to look for a model again
+	choices   board.Summarization
+}
+
+type discovery struct {
+	model Model
+	until time.Time
 }
 
 // New makes a Worker. It does nothing until Tick.
@@ -101,22 +109,36 @@ func New(agents *runs.Manager, opts Options) *Worker {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Worker{runs: agents, opts: opts, active: map[string]*job{}, due: map[string]bool{}}
+	return &Worker{runs: agents, opts: opts, active: map[string]*job{}, due: map[string]bool{}, models: map[board.SummaryTarget]*discovery{}}
 }
 
 // Opened says that the user is looking at a card, whose older runs then come
 // first among those to backfill.
 func (w *Worker) Opened(cardID string) {
+	ctx := context.Background()
+	err := w.opts.Store.WithSummarization(ctx, func(choices board.Summarization) error {
+		for _, runtime := range board.SummaryRuntimes() {
+			if choices.Target(runtime).Backend != "" {
+				if err := w.runs.RequestSummaries(ctx, cardID, runtime); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if err != nil {
+		w.failures = append(w.failures, err)
+	}
 	w.opened = append([]string{cardID}, slices.DeleteFunc(w.opened, func(id string) bool { return id == cardID })...)
 }
 
-// Recheck says that Codex may have become available, or stopped being so.
+// Recheck says that a backend may have become available, or stopped being so.
 func (w *Worker) Recheck() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.recheck = true
+	clear(w.models)
 }
 
 // Wait returns once no job is running. It must not overlap with Tick.
@@ -133,9 +155,12 @@ func (w *Worker) Tick(ctx context.Context) error {
 	w.mu.Lock()
 	failures := w.failures
 	w.failures = nil
-	if w.recheck {
-		w.recheck, w.modelTill = false, time.Time{}
+	for _, id := range w.retryLive {
+		w.due[id] = true
 	}
+	w.retryLive = nil
+	w.spare = w.spare || w.retrySpare
+	w.retrySpare = false
 	w.mu.Unlock()
 	return errors.Join(append(failures, w.schedule(ctx))...)
 }
@@ -175,6 +200,36 @@ func (w *Worker) acquire(ctx context.Context) (bool, error) {
 }
 
 func (w *Worker) schedule(ctx context.Context) error {
+	choices, err := w.opts.Store.Summarization(ctx)
+	if err != nil {
+		return err
+	}
+	changed := map[string]bool{}
+	if w.choices != choices {
+		w.mu.Lock()
+		for _, j := range w.active {
+			if choices.Target(j.runtime) != j.target {
+				j.cancel()
+			}
+		}
+		w.mu.Unlock()
+		if w.choices != (board.Summarization{}) {
+			for _, runtime := range board.SummaryRuntimes() {
+				target := choices.Target(runtime)
+				if target != w.choices.Target(runtime) {
+					changed[runtime] = true
+					w.mu.Lock()
+					delete(w.models, target)
+					delete(w.models, w.choices.Target(runtime))
+					w.mu.Unlock()
+					if err := w.runs.ResetSummaryRetries(ctx, runtime); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
 	now := w.opts.Now()
 	// Taken before the runs are read: a job that finishes meanwhile leaves what is
 	// read of its run out of date.
@@ -197,20 +252,43 @@ func (w *Worker) schedule(ctx context.Context) error {
 	live = slices.DeleteFunc(live, func(run runs.Run) bool { return run.Remote != nil })
 	ended = slices.DeleteFunc(ended, func(run runs.Run) bool { return run.Remote != nil })
 	if !now.Before(w.nextCheck) {
-		w.nextCheck, w.spare, w.modelTill = now.Add(interval), true, time.Time{}
+		w.nextCheck, w.spare = now.Add(interval), true
+		w.Recheck()
 		clear(w.due)
 		for _, run := range live {
 			w.due[run.ID] = true
 		}
 	}
 	for _, run := range ended {
+		if choices.Target(run.Runtime).Backend == "" {
+			continue
+		}
 		if err := w.supersede(ctx, run); err != nil {
 			return err
 		}
 	}
 
+	w.choices = choices
 	var queue, asked, rest []runs.Run
+	skipped := map[string]bool{}
 	for _, run := range ended {
+		if choices.Target(run.Runtime).Backend == "" {
+			if !skipped[run.Runtime] {
+				// An enabling PUT and card open may have happened since
+				// the queue was read. Never undo that request.
+				err := w.opts.Store.WithSummarization(ctx, func(current board.Summarization) error {
+					if current.Target(run.Runtime).Backend != "" {
+						return nil
+					}
+					return w.runs.SkipSummaries(ctx, run.Runtime)
+				})
+				if err != nil {
+					return err
+				}
+				skipped[run.Runtime] = true
+			}
+			continue
+		}
 		switch {
 		case run.SummaryWork.Stage == "" && run.SummaryWork.Tries < maxTries:
 			queue = append(queue, run)
@@ -222,6 +300,13 @@ func (w *Worker) schedule(ctx context.Context) error {
 	}
 	for _, run := range live {
 		retry := run.SummaryStatus == runs.SummaryFailed && run.SummaryWork.Tries < maxTries
+		if choices.Target(run.Runtime).Backend == "" {
+			delete(w.due, run.ID)
+			continue
+		}
+		if changed[run.Runtime] {
+			w.due[run.ID] = true
+		}
 		if w.due[run.ID] || retry {
 			queue = append(queue, run)
 		}
@@ -244,14 +329,27 @@ func (w *Worker) schedule(ctx context.Context) error {
 		if i >= urgent {
 			limit = 1
 		}
-		if w.working() >= limit || w.model == nil && now.Before(w.modelTill) {
+		if w.working() >= limit {
 			break
 		}
 		if busy[run.ID] || now.Before(run.SummaryWork.RetryAt) {
 			continue
 		}
-		started, err := w.begin(ctx, run)
-		if err != nil && !errors.Is(err, ErrUnavailable) {
+		target := choices.Target(run.Runtime)
+		// One pending lookup per target. A slow or missing CLI must
+		// leave room for work on another backend.
+		w.mu.Lock()
+		cached := w.models[target]
+		if cached != nil && !cached.until.IsZero() && !now.Before(cached.until) {
+			cached = nil
+		}
+		blocked := cached != nil && cached.model.Generate == nil
+		w.mu.Unlock()
+		if blocked {
+			continue
+		}
+		started, err := w.begin(ctx, run, target, cached, i >= wanted)
+		if err != nil {
 			errs = append(errs, err)
 		}
 		if started {
@@ -310,7 +408,7 @@ func (w *Worker) read(ctx context.Context, runID string, mark int64) (conversati
 }
 
 // begin starts a run's summary if it needs one, and otherwise settles it.
-func (w *Worker) begin(ctx context.Context, run runs.Run) (bool, error) {
+func (w *Worker) begin(ctx context.Context, run runs.Run, target board.SummaryTarget, cached *discovery, spare bool) (bool, error) {
 	var mark int64
 	if run.Summary != nil {
 		mark = run.Summary.Seq
@@ -327,23 +425,37 @@ func (w *Worker) begin(ctx context.Context, run runs.Run) (bool, error) {
 	if c.fresh == 0 {
 		return false, w.runs.FinishSummary(ctx, run.ID)
 	}
-	model, err := w.choose(ctx)
-	if err != nil {
-		return false, err
-	}
-	if err := w.runs.SetSummaryStatus(ctx, run.ID, runs.SummaryGenerating); err != nil {
-		return false, err
-	}
 	// What a live run adds meanwhile waits for the next check.
 	delete(w.due, run.ID)
 	jobCtx, cancel := context.WithCancel(ctx)
-	j := &job{live: run.Live(), seq: c.seq, cancel: cancel}
+	j := &job{runtime: run.Runtime, target: target, live: run.Live(), seq: c.seq, cancel: cancel}
 	w.mu.Lock()
 	w.active[run.ID] = j
+	lookup := cached == nil
+	if lookup {
+		cached = &discovery{}
+		w.models[target] = cached
+	}
 	w.mu.Unlock()
 	w.jobs.Go(func() {
 		defer cancel()
-		err := w.generate(jobCtx, run, j, model, c.transcript())
+		var err error
+		if lookup {
+			err = w.discover(jobCtx, target, cached)
+		}
+		if err == nil {
+			err = w.generate(jobCtx, run, j, cached.model, c.transcript())
+		} else {
+			w.mu.Lock()
+			if j.live {
+				w.retryLive = append(w.retryLive, run.ID)
+			}
+			w.retrySpare = w.retrySpare || spare
+			w.mu.Unlock()
+			if errors.Is(err, ErrUnavailable) || jobCtx.Err() != nil {
+				err = nil
+			}
+		}
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		delete(w.active, run.ID)
@@ -354,39 +466,63 @@ func (w *Worker) begin(ctx context.Context, run runs.Run) (bool, error) {
 	return true, nil
 }
 
-// choose returns the model in use, looking for the newest at each check, after a
-// failure and when Codex may have changed.
-func (w *Worker) choose(ctx context.Context) (Model, error) {
+// discover publishes a model or a negative result. An entry with no expiry
+// is still being looked up. A recheck can detach it while the CLI runs.
+func (w *Worker) discover(ctx context.Context, target board.SummaryTarget, entry *discovery) error {
+	model, err := w.opts.Select(ctx, target)
 	now := w.opts.Now()
-	if now.Before(w.modelTill) {
-		if w.model == nil {
-			return Model{}, ErrUnavailable
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ctx.Err() != nil {
+		if w.models[target] == entry {
+			delete(w.models, target)
 		}
-		return *w.model, nil
+		return ctx.Err()
 	}
-	model, err := w.opts.Select(ctx)
 	if err != nil {
-		w.model, w.modelTill = nil, now.Add(unavailableFor)
-		return Model{}, err
+		entry.until = now.Add(unavailableFor)
+		return err
 	}
-	w.model, w.modelTill = &model, now.Add(interval)
-	return model, nil
+	entry.model, entry.until = model, now.Add(interval)
+	return nil
 }
 
 // generate makes and stores one summary. A failure keeps the last good one.
 func (w *Worker) generate(ctx context.Context, run runs.Run, j *job, model Model, transcript string) error {
+	// Discovery may have outlasted the choice that requested it.
+	var current bool
+	err := w.opts.Store.WithSummarization(ctx, func(choices board.Summarization) error {
+		current = choices.Target(run.Runtime) == j.target
+		if !current {
+			return nil
+		}
+		return w.runs.SetSummaryStatus(ctx, run.ID, runs.SummaryGenerating)
+	})
+	if ctx.Err() != nil {
+		return w.runs.SetSummaryStatus(context.WithoutCancel(ctx), run.ID, "")
+	}
+	if err != nil || !current {
+		return err
+	}
 	text, err := model.Generate(ctx, Request{Live: j.live, Transcript: transcript})
 	// What is recorded now must outlast a shutdown.
 	store := context.WithoutCancel(ctx)
-	if ctx.Err() != nil {
-		// Superseded or shutting down, which is no failure of the run's.
-		return w.runs.SetSummaryStatus(store, run.ID, "")
-	}
+	return w.opts.Store.WithSummarization(store, func(choices board.Summarization) error {
+		if ctx.Err() != nil || choices.Target(j.runtime) != j.target {
+			return w.runs.SetSummaryStatus(store, run.ID, "")
+		}
+		return w.record(store, run, j, model, text, err)
+	})
+}
+
+func (w *Worker) record(store context.Context, run runs.Run, j *job, model Model, text string, err error) error {
 	if err == nil {
 		text, err = clean(text)
 	}
 	if err != nil {
-		w.Recheck()
+		w.mu.Lock()
+		delete(w.models, j.target)
+		w.mu.Unlock()
 		retry := w.opts.Now().Add(backoff(run.SummaryWork.Tries + 1))
 		return errors.Join(err, w.runs.FailSummary(store, run.ID, j.live, retry))
 	}

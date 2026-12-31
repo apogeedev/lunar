@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/apogeedev/lunar/internal/board"
@@ -89,7 +90,26 @@ func registerRuns(mux *http.ServeMux, app appSession, store *board.Store, agents
 		if history.Total > 0 {
 			opened(r.PathValue("id"))
 		}
-		writeJSON(w, http.StatusOK, history)
+		choices, err := store.Summarization(r.Context())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		type entry struct {
+			runs.Entry
+			SummaryDisabled bool `json:"summaryDisabled,omitempty"`
+		}
+		out := make([]entry, len(history.Runs))
+		for i, run := range history.Runs {
+			out[i].Entry = run
+			if slices.Contains(board.SummaryRuntimes(), run.Runtime) {
+				out[i].SummaryDisabled = choices.Target(run.Runtime).Backend == ""
+			}
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Runs []entry `json:"runs"`
+			runs.History
+		}{out, history})
 	}))
 	// One exact run of a card with the segments it descends from. An unknown run
 	// and another card's are both not found. A broken ancestry leaves the run

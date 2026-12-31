@@ -76,7 +76,7 @@ func newWebHandler(web fs.FS, store *board.Store, detect func(context.Context) r
 	registerInteraction(mux, app, control)
 	registerBugReports(mux, app, store, control, titles, mac)
 	registerResume(mux, app, agents, control)
-	registerSettings(mux, store, picker)
+	registerSettings(mux, store, agents, picker)
 	registerSSH(mux, app, ssh, mac)
 	registerFiles(mux, app, store, agents, opener)
 	registerRemoteFiles(mux, app, agents, ssh, homeDownloads)

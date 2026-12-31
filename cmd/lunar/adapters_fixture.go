@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/launch"
 	"github.com/apogeedev/lunar/internal/runs"
 )
@@ -42,8 +43,8 @@ func runtimeAdapters(root string) map[string]launch.Adapter {
 }
 
 // titleMaker waits for the scripted title.
-func titleMaker(root string) func(context.Context, string) (string, error) {
-	return func(ctx context.Context, _ string) (string, error) {
+func titleMaker(root string, _ backendFactory) makeTitle {
+	return func(ctx context.Context, _ board.SummaryTarget, _ string) (string, error) {
 		for {
 			if title, err := os.ReadFile(filepath.Join(root, "fixture.title")); err == nil {
 				return string(title), nil

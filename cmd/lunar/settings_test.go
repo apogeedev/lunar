@@ -91,3 +91,35 @@ func TestSSHAliasesAPI(t *testing.T) {
 		t.Errorf("config: %d %s", code, body)
 	}
 }
+
+func TestSummarizationAPI(t *testing.T) {
+	handler, _ := testHandler(t)
+	const path = "/api/settings/summarization"
+	const defaults = `"summarization":{"codex":"codex","claude":"claude","opencode":"disabled","openCodeModel":""}`
+	const valid = `"summarization":{"codex":"disabled","claude":"opencode","opencode":"codex","openCodeModel":"provider/org/model"}`
+	check := func(want string) {
+		t.Helper()
+		rec := call(handler, "GET", "/api/settings", "", "")
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("settings: %s", rec.Body)
+		}
+	}
+	check(defaults)
+	if rec := call(handler, "PUT", path, "", "{"+valid+"}"); rec.Code != 204 {
+		t.Fatalf("PUT: %d %s", rec.Code, rec.Body)
+	}
+	for _, bad := range []string{
+		strings.Replace(valid, "disabled", "other", 1),
+		strings.Replace(valid, "provider/org/model", "", 1),
+		strings.Replace(valid, "provider/org/model", "/model", 1),
+		strings.Replace(valid, "provider/org/model", "provider/", 1),
+		strings.Replace(valid, "provider/org/model", "provider/bad key", 1),
+		strings.Replace(defaults, `"codex":"codex"`, `"codex":"opencode"`, 1),
+		strings.Replace(defaults, "disabled", "opencode", 1),
+	} {
+		if rec := call(handler, "PUT", path, "", "{"+bad+"}"); rec.Code != 400 {
+			t.Errorf("PUT %s: %d %s", bad, rec.Code, rec.Body)
+		}
+		check(valid)
+	}
+}

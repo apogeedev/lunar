@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -62,7 +63,7 @@ type applicationOptions struct {
 	Web fs.FS
 	// Mac is set by the Mac app only.
 	Mac *macApp
-	// Runtimes and Runs configure runtime detection, that of the summaries' Codex
+	// Runtimes and Runs configure runtime detection, that of the summary backends
 	// included, and the tmux sessions. Tests set them to stay clear of the
 	// installed CLIs and of real sessions.
 	Runtimes runtimes.Options
@@ -147,7 +148,18 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 		a.closers = append(a.closers, a.State.Close)
 	}
 
-	titles := newTitler(a.Board, titleMaker(root))
+	backend := func(target board.SummaryTarget) summaries.Summarizer {
+		switch target.Backend {
+		case "codex":
+			return summaries.Codex{Runtimes: opts.Runtimes}
+		case "claude":
+			return summaries.Claude{Runtimes: opts.Runtimes}
+		case "opencode":
+			return summaries.OpenCode{Runtimes: opts.Runtimes, Model: target.Model}
+		}
+		return nil
+	}
+	titles := newTitler(a.Board, titleMaker(root, backend))
 	a.closers = append(a.closers, closer(titles.Close))
 	// Closing it releases every child.
 	flows := newOnboarding(opts.Runtimes)
@@ -180,9 +192,11 @@ func openApplication(ctx context.Context, root string, opts applicationOptions) 
 	a.control = launch.New(a.Runs, a.Board, launch.Options{Workspace: root, Adapters: runtimeAdapters(root),
 		ValidateTarget: validateTarget(detect, flows), Remote: a.remote, GuardRemoteReservation: a.ssh.guardReservation})
 	a.summarizer = summaries.New(a.Runs, summaries.Options{
-		Select: summaries.Codex{Runtimes: opts.Runtimes}.Select, Lock: filepath.Join(root, "runs", "summaries.lock")})
+		Store: a.Board, Select: func(ctx context.Context, target board.SummaryTarget) (summaries.Model, error) {
+			return backend(target).Select(ctx)
+		}, Lock: filepath.Join(root, "runs", "summaries.lock")})
 	a.notifier = a.notifications(opts.Mac)
-	a.Handler, err = newWebHandler(opts.Web, a.Board, noticeCodex(detect, a.summarizer.Recheck), flows, opts.Runtimes,
+	a.Handler, err = newWebHandler(opts.Web, a.Board, noticeSummarizers(detect, a.summarizer.Recheck), flows, opts.Runtimes,
 		a.Runs, opts.Picker, opts.Opener, a.control, a.summarizer.Opened, titles, opts.Mac, a.State, a.ssh)
 	if err != nil {
 		return nil, err
@@ -417,30 +431,35 @@ func appDetect(opts runtimes.Options) func(context.Context) runtimes.Snapshot {
 // its context.
 var probeSlots = make(chan struct{}, 2)
 
-// noticeCodex wraps detect to call changed whenever Codex is found in another
+type backendFactory func(board.SummaryTarget) summaries.Summarizer
+
+// noticeSummarizers calls changed whenever a summary runtime is found in another
 // state than the last time, as after signing in or an update.
-func noticeCodex(detect func(context.Context) runtimes.Snapshot, changed func()) func(context.Context) runtimes.Snapshot {
+func noticeSummarizers(detect func(context.Context) runtimes.Snapshot, changed func()) func(context.Context) runtimes.Snapshot {
 	type state struct {
-		path    string
-		version string
-		auth    runtimes.AuthState
+		path      string
+		installed runtimes.InstallState
+		supported runtimes.VersionState
+		version   string
+		auth      runtimes.AuthState
 	}
 	var mu sync.Mutex
-	var last state
+	var last [3]state
 	return func(ctx context.Context) runtimes.Snapshot {
 		snap := detect(ctx)
+		var now [3]state
 		for _, row := range snap.Runtimes {
-			if row.ID != "codex" {
-				continue
+			i := slices.Index(board.SummaryRuntimes(), row.ID)
+			if i >= 0 {
+				now[i] = state{row.Install.Path, row.Install.State, row.Version.State, row.Version.Value, row.Auth.State}
 			}
-			now := state{row.Install.Path, row.Version.Value, row.Auth.State}
-			mu.Lock()
-			if now != last {
-				last = now
-				changed()
-			}
-			mu.Unlock()
 		}
+		mu.Lock()
+		if now != last {
+			last = now
+			changed()
+		}
+		mu.Unlock()
 		return snap
 	}
 }

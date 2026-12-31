@@ -222,3 +222,24 @@ func TestDataFolder(t *testing.T) {
 		t.Errorf("settings list %+v, %v", got.Folders, err)
 	}
 }
+
+func TestSummarizationReadingDamagedChoices(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for value, want := range map[string]Summarization{
+		"broken": {"disabled", "disabled", "disabled", ""},
+		`{"codex":true,"claude":"claude","opencode":"elsewhere"}`:     {"disabled", "claude", "disabled", ""},
+		`{"codex":"opencode","claude":"codex","openCodeModel":"bad"}`: {"disabled", "codex", "disabled", ""},
+	} {
+		if _, err := store.catalog.Exec(`INSERT OR REPLACE INTO settings(key,value) VALUES('summarization',?)`, value); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := store.Summarization(ctx); err != nil || got != want {
+			t.Errorf("%s: %+v, %v", value, got, err)
+		}
+	}
+}

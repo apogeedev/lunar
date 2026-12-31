@@ -50,9 +50,11 @@ func newBugReportsIn(t *testing.T, title func(context.Context, string) (string, 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	b := &bugReports{t: t, store: store, titles: newTitler(store, title), mux: http.NewServeMux()}
+	b := &bugReports{t: t, store: store, titles: newTitler(store, func(ctx context.Context, _ board.SummaryTarget, report string) (string, error) {
+		return title(ctx, report)
+	}), mux: http.NewServeMux()}
 	t.Cleanup(b.titles.Close)
-	control := launch.New(testRuns(t), store, launch.Options{Workspace: root, Adapters: map[string]launch.Adapter{"plain": plainAdapter{}}})
+	control := launch.New(testRuns(t), store, launch.Options{Workspace: root, Adapters: map[string]launch.Adapter{"plain": plainAdapter{}, "claude": plainAdapter{}, "opencode": plainAdapter{}}})
 	registerInteraction(b.mux, "token", control)
 	registerBugReports(b.mux, "token", store, control, b.titles, mac)
 	return b
@@ -73,7 +75,7 @@ func (b *bugReports) post(path, token string, body any) *httptest.ResponseRecord
 
 func (b *bugReports) send(report, url string) (card board.Card, prompt string) {
 	b.t.Helper()
-	rec := b.post("/api/bug-reports", "token", map[string]string{"report": report, "url": url, "runtime": "plain"})
+	rec := b.post("/api/bug-reports", "token", map[string]string{"report": report, "url": url, "runtime": "claude"})
 	var out struct {
 		Card   board.Card
 		Prompt string
@@ -415,5 +417,33 @@ func TestClosedTitlerStopsItsWork(t *testing.T) {
 	b.titles.Close()
 	if ended {
 		t.Error("a title was begun after Close")
+	}
+}
+
+func TestBugReportTitleRouting(t *testing.T) {
+	b := newBugReports(t, noTitle)
+	var targets []board.SummaryTarget
+	b.titles.make = func(_ context.Context, target board.SummaryTarget, _ string) (string, error) {
+		targets = append(targets, target)
+		return "", summaries.ErrUnavailable
+	}
+	for _, runtime := range []string{"claude", "opencode", "plain"} {
+		rec := b.post("/api/bug-reports", "token", map[string]string{"runtime": runtime, "report": "It broke"})
+		var out struct{ Card board.Card }
+		if rec.Code != 201 || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatal(rec.Body)
+		}
+		b.titles.jobs.Wait()
+		if got := b.title(out.Card.ID); got != "[debug] It broke" {
+			t.Error(got)
+		}
+	}
+	if err := b.store.SetSummarization(t.Context(), board.Summarization{Codex: "disabled", Claude: "opencode", OpenCode: "disabled", OpenCodeModel: "p/m"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	b.send("It broke", "")
+	b.titles.jobs.Wait()
+	if len(targets) != 2 || targets[0] != (board.SummaryTarget{Backend: "claude"}) || targets[1] != (board.SummaryTarget{Backend: "opencode", Model: "p/m"}) {
+		t.Error(targets)
 	}
 }

@@ -29,6 +29,8 @@ type SummaryStage string
 const (
 	// SummaryBackfill is a run that ended before Lunar made summaries.
 	SummaryBackfill SummaryStage = "backfill"
+	// SummarySkipped ended while generation was disabled.
+	SummarySkipped SummaryStage = "skipped"
 	// SummaryFinal needs no further summary, and has none if it was empty.
 	SummaryFinal SummaryStage = "final"
 )
@@ -42,11 +44,11 @@ type SummaryWork struct {
 	RetryAt time.Time
 }
 
-// Unsummarized returns the ended runs whose summary is not final, once their
+// Unsummarized returns the ended runs eligible for a summary, once their
 // record is complete, oldest first.
 func (m *Manager) Unsummarized(ctx context.Context) ([]Run, error) {
-	return m.store.runs(ctx, `state = ? AND COALESCE(summary_stage, '') <> ?
-		AND id NOT IN (SELECT run_id FROM interactions WHERE closed = 0)`, Ended, SummaryFinal)
+	return m.store.runs(ctx, `state = ? AND COALESCE(summary_stage, '') NOT IN (?,?)
+		AND id NOT IN (SELECT run_id FROM interactions WHERE closed = 0)`, Ended, SummaryFinal, SummarySkipped)
 }
 
 // SetSummary records a run's summary. One covering less of the record than the
@@ -90,5 +92,29 @@ func (m *Manager) FinishSummary(ctx context.Context, id string) error {
 // ResetSummaries forgets the attempts that an earlier worker left unfinished.
 func (m *Manager) ResetSummaries(ctx context.Context) error {
 	_, err := m.store.change(ctx, `UPDATE runs SET summary_status = NULL WHERE summary_status = ?`, SummaryGenerating)
+	return err
+}
+
+// SkipSummaries sets aside unfinished local runs of a disabled runtime,
+// including backfill and runs still waiting for interactions to close.
+func (m *Manager) SkipSummaries(ctx context.Context, runtime string) error {
+	_, err := m.store.change(ctx, `UPDATE runs SET summary_stage = ?, summary_status = NULL,
+		summary_tries = NULL, summary_retry_at = NULL WHERE runtime = ? AND state = ?
+		AND COALESCE(summary_stage, '') NOT IN (?, ?) AND id NOT IN (SELECT run_id FROM remote_runs)`, SummarySkipped, runtime, Ended, SummaryFinal, SummarySkipped)
+	return err
+}
+
+// RequestSummaries admits skipped runs to backfill only on an explicit open
+// while their runtime is enabled.
+func (m *Manager) RequestSummaries(ctx context.Context, card, runtime string) error {
+	_, err := m.store.change(ctx, `UPDATE runs SET summary_stage = ?
+		WHERE card_id = ? AND runtime = ? AND summary_stage = ?`, SummaryBackfill, card, runtime, SummarySkipped)
+	return err
+}
+
+// ResetSummaryRetries lets a new backend try immediately.
+func (m *Manager) ResetSummaryRetries(ctx context.Context, runtime string) error {
+	_, err := m.store.change(ctx, `UPDATE runs SET summary_status = NULL, summary_tries = NULL, summary_retry_at = NULL
+		WHERE runtime = ? AND (summary_tries IS NOT NULL OR summary_status = ?) AND id NOT IN (SELECT run_id FROM remote_runs)`, runtime, SummaryFailed)
 	return err
 }

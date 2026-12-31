@@ -6,6 +6,7 @@ import (
 	"context"
 	"path/filepath"
 
+	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/claude"
 	"github.com/apogeedev/lunar/internal/codex"
 	"github.com/apogeedev/lunar/internal/launch"
@@ -24,6 +25,12 @@ func runtimeAdapters(root string) map[string]launch.Adapter {
 }
 
 // titleMaker makes a card title from a bug report.
-func titleMaker(string) func(context.Context, string) (string, error) {
-	return summaries.Codex{}.Title
+func titleMaker(_ string, backend backendFactory) makeTitle {
+	return func(ctx context.Context, target board.SummaryTarget, report string) (string, error) {
+		b := backend(target)
+		if b == nil {
+			return "", summaries.ErrUnavailable
+		}
+		return b.Title(ctx, report)
+	}
 }

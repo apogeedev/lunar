@@ -3,11 +3,14 @@ package board
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -47,6 +50,7 @@ type Settings struct {
 	Instance       string         `json:"instance"`
 	PermissionMode PermissionMode `json:"permissionMode"`
 	Folders        []Folder       `json:"folders"`
+	Summarization  Summarization  `json:"summarization"`
 }
 
 // Launch is what a new session starts with. It is a snapshot: later changes to
@@ -134,10 +138,13 @@ func (c catalog) permissionMode(ctx context.Context) (PermissionMode, error) {
 	return ModeAuto, nil
 }
 
-// Settings reads the permission mode and the registered folders, oldest first.
+// Settings reads the profile settings and registered folders, oldest first.
 func (s *Store) Settings(ctx context.Context) (Settings, error) {
 	var out Settings
 	err := s.locked(ctx, func(c catalog) (err error) {
+		if out.Summarization, err = c.summarization(ctx); err != nil {
+			return err
+		}
 		if out.PermissionMode, err = c.permissionMode(ctx); err != nil {
 			return err
 		}
@@ -235,4 +242,132 @@ func (s *Store) PrepareLaunch(ctx context.Context, folderID int64) (Launch, erro
 		return Launch{}, err
 	}
 	return launch, nil
+}
+
+// Summarization chooses a backend independently for each source runtime.
+type Summarization struct {
+	Codex         string `json:"codex"`
+	Claude        string `json:"claude"`
+	OpenCode      string `json:"opencode"`
+	OpenCodeModel string `json:"openCodeModel"`
+}
+
+// SummaryTarget is the effective choice. Its zero value disables generation.
+type SummaryTarget struct {
+	Backend string
+	Model   string
+}
+
+// SummaryRuntimes lists the source runtimes with a user-configurable choice.
+func SummaryRuntimes() []string { return []string{"codex", "claude", "opencode"} }
+
+func (s Summarization) Target(runtime string) SummaryTarget {
+	var choice string
+	switch runtime {
+	case "codex":
+		choice = s.Codex
+	case "claude":
+		choice = s.Claude
+	case "opencode":
+		choice = s.OpenCode
+	}
+	switch choice {
+	case "claude", "codex":
+		return SummaryTarget{Backend: choice}
+	case "opencode":
+		if validSummaryModel(s.OpenCodeModel) {
+			return SummaryTarget{choice, s.OpenCodeModel}
+		}
+	}
+	return SummaryTarget{}
+}
+
+// OpenCode model IDs can themselves contain slashes.
+func validSummaryModel(key string) bool {
+	provider, id, _ := strings.Cut(key, "/")
+	return provider != "" && id != "" && utf8.ValidString(key) && !strings.ContainsFunc(key, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
+}
+
+func (s Summarization) normalized() Summarization {
+	if !validSummaryModel(s.OpenCodeModel) {
+		s.OpenCodeModel = ""
+	}
+	for runtime, line := range map[string]*string{"codex": &s.Codex, "claude": &s.Claude, "opencode": &s.OpenCode} {
+		if s.Target(runtime).Backend == "" {
+			*line = "disabled"
+		}
+	}
+	return s
+}
+
+func (c catalog) summarization(ctx context.Context) (Summarization, error) {
+	var value string
+	err := c.tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'summarization'`).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Summarization{Codex: "codex", Claude: "claude", OpenCode: "disabled"}, nil
+	}
+	if err != nil {
+		return Summarization{}, err
+	}
+	// Only an absent row gets defaults. Decode fields independently so a bad
+	// field cannot enable a backend or change another runtime's choice.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(value), &fields) != nil {
+		fields = nil
+	}
+	field := func(name string) string {
+		var v string
+		if json.Unmarshal(fields[name], &v) != nil {
+			return ""
+		}
+		return v
+	}
+	return Summarization{field("codex"), field("claude"), field("opencode"), field("openCodeModel")}.normalized(), nil
+}
+
+// Summarization reads the choices without probing registered folders.
+func (s *Store) Summarization(ctx context.Context) (Summarization, error) {
+	var out Summarization
+	err := s.WithSummarization(ctx, func(choices Summarization) error {
+		out = choices
+		return nil
+	})
+	return out, err
+}
+
+// WithSummarization serializes a short run-store update with changes to the
+// profile's choices, including those made by another process.
+func (s *Store) WithSummarization(ctx context.Context, fn func(Summarization) error) error {
+	return s.locked(ctx, func(c catalog) error {
+		choices, err := c.summarization(ctx)
+		if err != nil {
+			return err
+		}
+		return fn(choices)
+	})
+}
+
+// SetSummarization replaces all choices together. If supplied, prepare
+// records pending run work under the previous settings before publishing.
+func (s *Store) SetSummarization(ctx context.Context, choices Summarization, prepare func(Summarization) error) error {
+	if choices.normalized() != choices {
+		return ErrInvalid
+	}
+	value, err := json.Marshal(choices)
+	if err != nil {
+		return err
+	}
+	return s.locked(ctx, func(c catalog) error {
+		if prepare != nil {
+			previous, err := c.summarization(ctx)
+			if err != nil {
+				return err
+			}
+			if err := prepare(previous); err != nil {
+				return err
+			}
+		}
+		_, err := c.tx.ExecContext(ctx, `INSERT INTO settings (key,value) VALUES ('summarization',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(value))
+		return err
+	})
 }

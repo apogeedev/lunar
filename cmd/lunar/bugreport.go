@@ -92,7 +92,7 @@ func registerBugReports(mux *http.ServeMux, app appSession, store *board.Store, 
 			writeError(w, err)
 			return
 		}
-		titles.start(card, in.Report)
+		titles.start(card, in.Runtime, in.Report)
 		writeJSON(w, http.StatusCreated, map[string]any{"card": card, "prompt": prompt})
 	}))
 }
@@ -107,11 +107,13 @@ func launchFits(prompt string) bool {
 	return err == nil && len(encoded)+maxRequestBytes <= maxCardBytes
 }
 
+type makeTitle func(context.Context, board.SummaryTarget, string) (string, error)
+
 // titler replaces the first titles of bug report cards with generated ones, in
 // the background. One that cannot be made is not tried again.
 type titler struct {
 	store *board.Store
-	make  func(ctx context.Context, report string) (string, error)
+	make  makeTitle
 
 	ctx  context.Context
 	stop context.CancelFunc
@@ -119,21 +121,30 @@ type titler struct {
 	jobs sync.WaitGroup
 }
 
-func newTitler(store *board.Store, make func(context.Context, string) (string, error)) *titler {
+func newTitler(store *board.Store, make makeTitle) *titler {
 	ctx, stop := context.WithCancel(context.Background())
 	return &titler{store: store, make: make, ctx: ctx, stop: stop}
 }
 
 // start makes a title from the report for its card, unless the card has been
 // given another one by then.
-func (t *titler) start(card board.Card, report string) {
+func (t *titler) start(card board.Card, runtime, report string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.ctx.Err() != nil {
 		return
 	}
+	choices, err := t.store.Summarization(t.ctx)
+	if err != nil {
+		log.Print("lunar: read title settings: ", err)
+		return
+	}
+	target := choices.Target(runtime)
+	if target.Backend == "" {
+		return
+	}
 	t.jobs.Go(func() {
-		title, err := t.make(t.ctx, report)
+		title, err := t.make(t.ctx, target, report)
 		if err == nil {
 			err = t.store.Retitle(t.ctx, card.ID, card.Title, debugTitle(title))
 		}

@@ -16,6 +16,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/apogeedev/lunar/internal/board"
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
@@ -25,6 +26,7 @@ type bench struct {
 	t      *testing.T
 	root   string
 	m      *runs.Manager
+	store  *board.Store
 	db     *sql.DB
 	w      *Worker
 	ctx    context.Context
@@ -46,6 +48,10 @@ func newBench(t *testing.T) *bench {
 		now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
 	b.ctx, b.stop = context.WithCancel(context.Background())
 	var err error
+	if b.store, err = board.Open(b.ctx, b.root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.store.Close() })
 	if b.m, err = runs.Open(b.ctx, b.root, runs.Options{}); err != nil {
 		t.Fatal(err)
 	}
@@ -67,8 +73,8 @@ func newBench(t *testing.T) *bench {
 
 func (b *bench) worker() *Worker {
 	return New(b.m, Options{Lock: filepath.Join(b.root, "runs", "summaries.lock"),
-		Now: func() time.Time { b.mu.Lock(); defer b.mu.Unlock(); return b.now },
-		Select: func(context.Context) (Model, error) {
+		Now:   func() time.Time { b.mu.Lock(); defer b.mu.Unlock(); return b.now },
+		Store: b.store, Select: func(context.Context, board.SummaryTarget) (Model, error) {
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			b.selects++
@@ -928,5 +934,242 @@ func TestSyncedRemoteHistoryDoesNotRunALocalSummary(t *testing.T) {
 	defer b.mu.Unlock()
 	if b.selects != 0 {
 		t.Errorf("selected a local model %d times", b.selects)
+	}
+}
+
+func (b *bench) configure(s board.Summarization) {
+	b.t.Helper()
+	if err := b.store.SetSummarization(b.ctx, s, nil); err != nil {
+		b.t.Fatal(err)
+	}
+}
+
+func (b *bench) runtimeRun(id, runtime string) {
+	b.start(id, id)
+	b.exec("UPDATE runs SET runtime=? WHERE id=?", runtime, id)
+	b.say(id, 201)
+}
+
+func TestSummaryRouting(t *testing.T) {
+	b := newBench(t)
+	b.w.opts.Select = func(_ context.Context, target board.SummaryTarget) (Model, error) {
+		return Model{ID: target.Backend + target.Model, Generate: func(context.Context, Request) (string, error) { return "Done.", nil }}, nil
+	}
+	for _, backend := range []string{"defaults", "codex", "claude", "opencode", "disabled"} {
+		if backend != "defaults" {
+			b.configure(board.Summarization{Codex: backend, Claude: backend, OpenCode: backend, OpenCodeModel: "p/org/model"})
+		}
+		for _, runtime := range []string{"codex", "claude", "opencode", "other"} {
+			id := backend + runtime
+			b.runtimeRun(id, runtime)
+			b.end(id)
+			b.tick()
+			run := b.run(id)
+			want := backend
+			if backend == "defaults" {
+				want = runtime
+				if runtime == "opencode" {
+					want = "disabled"
+				}
+			}
+			if runtime == "other" || want == "disabled" {
+				b.has(id, "", 0, runs.SummarySkipped)
+				continue
+			}
+			if want == "opencode" {
+				want += "p/org/model"
+			}
+			if run.Summary == nil || run.Summary.Model != want {
+				t.Fatalf("%s: %+v", id, run.Summary)
+			}
+		}
+	}
+}
+
+func TestDisabledWorkWaitsForANewOpen(t *testing.T) {
+	b := newBench(t)
+	for _, id := range []string{"ended", "old", "live"} {
+		b.runtimeRun(id, "opencode")
+		if id != "live" {
+			b.end(id)
+		}
+	}
+	b.exec("UPDATE runs SET summary_stage='backfill' WHERE id='old'")
+	b.w.Opened("old")
+	b.pass(interval)
+	b.tick()
+	b.w.Opened("ended")
+	b.tick()
+	if b.selects != 0 {
+		t.Fatal("probed a disabled backend")
+	}
+	b.configure(board.Summarization{Codex: "codex", Claude: "claude", OpenCode: "claude"})
+	b.tick()
+	b.calls(1)
+	if !strings.Contains(b.requests[0].Transcript, strings.Repeat("月", 201)) {
+		t.Error("missing earlier text")
+	}
+	b.restart()
+	b.w.Opened("unrelated")
+	for range 3 {
+		b.pass(interval)
+		b.tick()
+	}
+	b.calls(1)
+	for _, id := range []string{"ended", "old"} {
+		b.has(id, "", 0, runs.SummarySkipped)
+		b.w.Opened(id)
+		b.tick()
+		b.has(id, "Done.", 1, runs.SummaryFinal)
+	}
+}
+
+func TestUnavailableDoesNotBlockOtherBackends(t *testing.T) {
+	b := newBench(t)
+	probes := 0
+	selectModel := b.w.opts.Select
+	b.w.opts.Select = func(ctx context.Context, target board.SummaryTarget) (Model, error) {
+		if target.Backend == "codex" {
+			probes++
+			return Model{}, ErrUnavailable
+		}
+		return selectModel(ctx, target)
+	}
+	for _, runtime := range []string{"codex", "claude"} {
+		b.runtimeRun(runtime, runtime)
+		b.end(runtime)
+	}
+	b.tick()
+	b.tick()
+	if probes != 1 {
+		t.Fatal(probes)
+	}
+	b.has("codex", "", 0, "")
+	b.has("claude", "Done.", 1, runs.SummaryFinal)
+}
+
+func TestChangeCancelsOnlyAffectedJobs(t *testing.T) {
+	b := newBench(t)
+	held := make(chan struct{})
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	b.w.opts.Select = func(_ context.Context, target board.SummaryTarget) (Model, error) {
+		return Model{ID: target.Backend, Generate: func(ctx context.Context, _ Request) (string, error) {
+			if target.Backend == "claude" {
+				close(started)
+				<-ctx.Done()
+				close(cancelled)
+				return "Stale.", nil
+			}
+			select {
+			case <-held:
+				return "Kept.", nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}}, nil
+	}
+	for _, runtime := range []string{"codex", "claude"} {
+		b.runtimeRun(runtime, runtime)
+		b.end(runtime)
+	}
+	b.begin()
+	b.await(started)
+	b.configure(board.Summarization{Codex: "codex", Claude: "codex", OpenCode: "disabled"})
+	b.begin()
+	b.await(cancelled)
+	close(held)
+	b.wait()
+	b.has("claude", "", 0, "")
+	b.has("codex", "Kept.", 1, runs.SummaryFinal)
+	if r := b.run("claude"); r.SummaryWork.Tries != 0 || r.SummaryStatus != "" {
+		t.Fatal(r)
+	}
+	b.tick()
+	b.has("claude", "Kept.", 1, runs.SummaryFinal)
+}
+
+func TestOpenCodeModelChangeClearsBackoff(t *testing.T) {
+	b := newBench(t)
+	choices := board.Summarization{Codex: "codex", Claude: "opencode", OpenCode: "disabled", OpenCodeModel: "p/first"}
+	b.configure(choices)
+	b.runtimeRun("run", "claude")
+	b.end("run")
+	b.w.opts.Select = func(_ context.Context, target board.SummaryTarget) (Model, error) {
+		return Model{ID: target.Model, Generate: func(context.Context, Request) (string, error) {
+			if target.Model == "p/first" {
+				return "", errors.New("failed")
+			}
+			return "Done.", nil
+		}}, nil
+	}
+	b.fail()
+	choices.OpenCodeModel = "p/second"
+	b.configure(choices)
+	b.tick()
+	if got := b.run("run").Summary; got == nil || got.Model != "p/second" {
+		t.Fatal(got)
+	}
+}
+
+func TestSlowDiscoveryDoesNotBlockOtherBackends(t *testing.T) {
+	b := newBench(t)
+	ready := make(chan struct{})
+	b.w.opts.Select = func(ctx context.Context, target board.SummaryTarget) (Model, error) {
+		if target.Backend == "codex" {
+			select {
+			case <-ctx.Done():
+				return Model{}, ctx.Err()
+			case <-ready:
+				return Model{}, ErrUnavailable
+			case <-time.After(deadline):
+				return Model{}, errors.New("other backend blocked")
+			}
+		}
+		return Model{ID: "haiku", Generate: func(context.Context, Request) (string, error) { close(ready); return "Done.", nil }}, nil
+	}
+	for _, id := range []string{"first", "second", "claude"} {
+		runtime := "codex"
+		if id == "claude" {
+			runtime = id
+		}
+		b.runtimeRun(id, runtime)
+		b.end(id)
+	}
+	b.tick()
+	b.has("claude", "Done.", 1, runs.SummaryFinal)
+	b.tick()
+}
+
+func TestDisablingCancelsDiscoveryAndGeneration(t *testing.T) {
+	for _, during := range []string{"discovery", "generation"} {
+		t.Run(during, func(t *testing.T) {
+			b := newBench(t)
+			started := make(chan struct{})
+			b.w.opts.Select = func(ctx context.Context, target board.SummaryTarget) (Model, error) {
+				if during == "discovery" {
+					close(started)
+					<-ctx.Done()
+					return Model{}, ctx.Err()
+				}
+				return Model{ID: "haiku", Generate: func(ctx context.Context, _ Request) (string, error) {
+					close(started)
+					<-ctx.Done()
+					return "Late.", nil
+				}}, nil
+			}
+			b.runtimeRun("r", "claude")
+			b.end("r")
+			b.begin()
+			b.await(started)
+			b.configure(board.Summarization{Codex: "codex", Claude: "disabled", OpenCode: "disabled"})
+			b.tick()
+			b.pass(interval)
+			b.tick()
+			b.has("r", "", 0, runs.SummarySkipped)
+			if r := b.run("r"); r.SummaryStatus != "" || r.SummaryWork.Tries != 0 {
+				t.Fatal(r)
+			}
+		})
 	}
 }

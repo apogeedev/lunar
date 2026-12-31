@@ -136,6 +136,11 @@ func TestRoundTrip(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			source := fixture{desktop: desktop}.build(t)
+			choices := board.Summarization{Codex: "disabled", Claude: "opencode", OpenCode: "claude", OpenCodeModel: "p/org/m"}
+			src, err := board.Open(t.Context(), source)
+			must(t, err)
+			must(t, src.SetSummarization(t.Context(), choices, nil))
+			must(t, src.Close())
 			strewn := strew(t, source)
 			verify := unchanged(t, source)
 			staged, dest := stage(t, source)
@@ -173,7 +178,7 @@ func TestRoundTrip(t *testing.T) {
 			must(t, err)
 			settings, err := store.Settings(ctx)
 			must(t, err)
-			if settings.PermissionMode != board.ModeYOLO || len(settings.Folders) != 1 || !settings.Folders[0].Available {
+			if settings.Summarization != choices || settings.PermissionMode != board.ModeYOLO || len(settings.Folders) != 1 || !settings.Folders[0].Available {
 				t.Errorf("settings are %+v", settings)
 			}
 			original, err := board.Open(ctx, source)
