@@ -2,13 +2,13 @@ import { button, dismissOutside, el, icon } from "./dom.js";
 import { createFolders, CROSS, REFRESH } from "./folders.js";
 import { onCommand, switchActive } from "./platform.js";
 import { createProfileSettings } from "./profile-settings.js";
+import { createSummarizationSettings } from "./summarization-settings.js";
 import { autoOpens, bannerText, classify, introText, needsAttention } from "./runtimes-model.js";
 
 const JUMP_OFFSET = 18; // space kept above a section that was jumped to; --jump-offset in style.css
 
-// The Settings dialog, one scrolling page of sections: Runtimes here, Targets in
-// folders.js, Notifications in notify.js and, in the Mac app only, Profiles in
-// profile-settings.js. `source` is { load(): Promise<snapshot>,
+// The Settings dialog, one scrolling page with Runtimes, Summarization,
+// Targets, Notifications and (in the Mac app) Profiles. `source` is { load(): Promise<snapshot>,
 // actions } as in adapter.js. Checks run on landing, on return from the provider,
 // when an action completes and on "Check again". Only the landing check and explicit
 // ones (action completion, "Check again") may open the dialog, once per
@@ -17,12 +17,14 @@ const JUMP_OFFSET = 18; // space kept above a section that was jumped to; --jump
 // refresh what is on screen.
 export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, notifications, opener, banner, pollMs = 30000 }) {
   const folders = createFolders({ source: folderSource, remoteAdd, remoteRuntimes, repaint: () => paint() });
+  const summarization = createSummarizationSettings(folderSource);
   notifications.onChange(() => paint());
   const profiles = createProfileSettings({ repaint: () => paint() });
   // The page, in order. Each entry gets a rail link; `badge` returns what the link
   // shows after its label, or null, and `render` a <section> with the entry's id.
   const sections = [
     { id: "runtimes", label: "Runtimes", badge: attentionBadge, render: runtimesPanel },
+    { id: "summarization", label: "Summarization", badge: () => null, render: summarization.render },
     { id: "targets", label: "Targets", badge: () => folders.count() === null ? null : el("span", { class: "badge" }, String(folders.count())), render: folders.panel },
     { id: "notifications", label: "Notifications", badge: () => null, render: notifications.panel },
   ];
@@ -120,6 +122,7 @@ export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, 
     }
     if (!failed) {
       summary = classify(snapshot);
+      summarization.setRuntimes(snapshot);
       haveSnapshot = true;
     }
     paintBanner();
@@ -259,6 +262,7 @@ export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, 
   // matched by id; inside a row only the differing children change, so
   // a metadata update (such as a version) leaves its controls untouched.
   function patch(old, next) {
+    if (old === next) return true;
     if (!old || old.tagName !== next.tagName || old.id !== next.id) return false;
     if (old.outerHTML === next.outerHTML) return true;
     // Controls carry handlers bound to their own render, so they are replaced.
@@ -594,6 +598,7 @@ export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, 
     dialog.addEventListener("cancel", (event) => { if (profiles?.held()) event.preventDefault(); });
     dialog.addEventListener("close", () => {
       profiles?.closed();
+      summarization.closed();
       dialogEvents++;
       dialog.remove();
       dialog = content = null;
@@ -612,6 +617,7 @@ export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, 
     dialog.showModal();
     folders.reset();
     notifications.reset();
+    summarization.open();
     paint();
     folders.load();
     profiles?.load();

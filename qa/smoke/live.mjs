@@ -120,8 +120,8 @@ try {
     { where: "Targets by the rail", height: 240, go: "rail" },
     { where: "Targets by the rail, still scrolling", height: 240, go: "rail", settle: 0 },
     { where: "Targets by the wheel", height: 240, go: "wheel" },
-    // Targets' top stops 50px below the scroller's: in sight, but not yet the
-    // section the rail marks.
+    // Targets' top stops 50px below the scroller's. The rail still marks
+    // Summarization, the preceding section.
     { where: "partly into Targets by the wheel", height: 740, go: "partly" },
     { where: "back from Targets by the wheel", height: 240, go: "back" },
   ]) {
@@ -135,7 +135,12 @@ try {
     const page = await context.newPage();
     page.on("pageerror", (e) => errors.push(String(e)));
     await stub(page, state);
-    await page.route("**/api/settings", (route) => json(route, { instance: "i", permissionMode: "auto", folders: [{ id: 1, name: "repo", path: "/tmp/repo", available: true }] }));
+    await page.route("**/api/settings", (route) => json(route, {
+      instance: "i",
+      permissionMode: "auto",
+      summarization: { codex: "codex", claude: "claude", opencode: "disabled", openCodeModel: "" },
+      folders: [{ id: 1, name: "repo", path: "/tmp/repo", available: true }],
+    }));
     await page.goto(`${base}/`);
     await page.setViewportSize({ width: 1040, height });
     await dialog(page).waitFor();
@@ -173,7 +178,7 @@ try {
       else if (settle) check(`${where}: the folder row stays where it was`, before.rowSeen && Math.abs(after.row - before.row) <= 1, detail);
       else check(`${where}: the jump still ends at Targets`, Math.abs(after.folders - 18) <= 1 && after.rowSeen, detail);
       check(`${where}: the rail keeps its mark`, after.rail === (settle ? before.rail : "targets"), detail);
-      if (go === "partly") check(`${where}: Targets began 50px down`, Math.abs(before.folders - 50) <= 1 && before.rail === "runtimes", detail);
+      if (go === "partly") check(`${where}: Targets began 50px down`, Math.abs(before.folders - 50) <= 1 && before.rail === "summarization", detail);
     }
     await page.close();
   }

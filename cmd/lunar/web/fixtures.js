@@ -24,11 +24,19 @@ function row(id, { install = "installed", version = "supported", auth = "signed_
 }
 
 const snapshot = (claude, codex, opencode) => ({ runtimes: [row("claude", claude), row("codex", codex), row("opencode", opencode)] });
+const openCodeModels = (count) => ({
+  provider: "Example",
+  models: Array.from({ length: count }, (_, i) => ({ key: `example/model-${i + 1}`, name: `Model ${i + 1}` })),
+});
+
 const ready = (groups = [models("", 3, "claude")]) => ({ groups });
 const missing = { install: "missing" };
 
 export const FIXTURES = {
   allReady: () => snapshot(ready(), ready([models("", 2, "gpt")]), ready([models("", 4, "glm")])),
+  summaryModels4: () => snapshot(ready(), ready(), ready([openCodeModels(4)])),
+  summaryModels11: () => snapshot(ready(), ready(), ready([openCodeModels(11)])),
+  summaryModels12: () => snapshot(ready(), ready(), ready([openCodeModels(12)])),
   newerClaude: () => {
     const value = FIXTURES.allReady();
     value.runtimes[0].version.value = "2.9.2";

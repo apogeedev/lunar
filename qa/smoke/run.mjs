@@ -17,6 +17,7 @@ export const registry = [
   { name: "collapse", seconds: 31 },
   { name: "overview", routine: "full", seconds: 34 },
   { name: "settings", seconds: 29 },
+  { name: "summarization", seconds: 6 },
   { name: "folders", routine: "full", seconds: 3 },
   { name: "remote-add", seconds: 4 },
   { name: "ssh-journey", seconds: 9 },

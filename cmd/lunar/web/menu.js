@@ -131,7 +131,7 @@ export function createMenu({ id, label, above = false, onChoose, decorate, searc
   }
 
   function open() {
-    if (listeners || trigger.disabled) return;
+    if (listeners || trigger.disabled || trigger.getAttribute("aria-disabled") === "true") return;
     listeners = new AbortController();
     const { signal } = listeners;
     const dialog = trigger.closest("dialog");
@@ -258,7 +258,7 @@ export function createMenu({ id, label, above = false, onChoose, decorate, searc
   });
 
   return {
-    trigger, list: popup, update,
+    trigger, list: popup, update, close,
     // Takes the button away, handing any focus it or its menu has to `next`.
     hide(hidden, next) {
       const focused = trigger === document.activeElement || popup.contains(document.activeElement);

@@ -128,6 +128,35 @@ try {
   await page.unroute(`**/api/cards/${card}/runs`);
   check("the list keeps its order", (await ids()).join() === newest.slice(0, 21).join());
 
+  step("Summaries disabled for a runtime");
+  const disabledText = "Summary disabled for this runtime, enable it in Settings";
+  const summaryChoice = async (enabled) => {
+    const response = await fetch(server.url + "/api/settings/summarization", {
+      method: "PUT",
+      body: JSON.stringify({ summarization: {
+        codex: enabled ? "codex" : "disabled",
+        claude: enabled ? "claude" : "disabled",
+        opencode: "disabled",
+        openCodeModel: "",
+      } }),
+    });
+    if (response.status !== 204) throw new Error(`setting summarization returned ${response.status}`);
+  };
+  const noteFor = (run) => dialog.locator(`li[data-run="${run}"] .no-summary`);
+  await summaryChoice(false);
+  check("a live and an ended run without a summary say it is disabled", await until(async () =>
+    (await noteFor(live).allTextContents())[0] === disabledText && (await noteFor(ended[19]).allTextContents())[0] === disabledText));
+  check("an existing summary stays visible while its runtime is disabled",
+    await entries.nth(2).locator(".summary").textContent() === "↳Made just now");
+  await page.setViewportSize({ width: 375, height: 600 });
+  check("the disabled message fits at 375px", await noteFor(live).evaluate((node) =>
+    [node, node.closest("li"), node.closest(".history")].every((item) => item.scrollWidth <= item.clientWidth)));
+  await page.setViewportSize({ width: 1000, height: 700 });
+  await link(ended[19]).focus();
+  await summaryChoice(true);
+  check("enabling summaries updates the open list and keeps focus on its entry", await until(async () =>
+    await noteFor(live).count() === 0 && await noteFor(ended[19]).textContent() === "No summary" && await focused(link(ended[19]))));
+
   step("Older pages");
   const more = dialog.getByRole("button", { name: "Show older conversations" });
   const last = await hold(new RegExp(`/api/cards/${card}/runs\\?before=`));

@@ -18,6 +18,7 @@ function summary(run) {
       el("p", {}, el("span", { "aria-hidden": "true" }, "↳"), line)));
   }
   if (run.summaryStatus === "generating") return el("p", { class: "no-summary" }, "Summarizing…");
+  if (run.summaryDisabled) return el("p", { class: "no-summary" }, "Summary disabled for this runtime, enable it in Settings");
   // A live run is still being written.
   return run.state === "ended" ? el("p", { class: "no-summary" }, "No summary") : "";
 }

@@ -791,8 +791,8 @@ export const liveRuntimes = {
   actions: runtimeActions,
 };
 
-// Folders and the global permission mode.
-//   load() -> { instance, permissionMode: "auto" | "yolo", folders: [{ id, name, path, available }] }
+// Registered folders and profile-wide settings.
+//   load() -> { instance, permissionMode: "auto" | "yolo", summarization, folders: [{ id, name, path, available }] }
 //   pick() -> the registered folder, or null when the chooser was cancelled
 export const liveFolders = {
   load: async () => (await request("/api/settings", { signal: AbortSignal.timeout(10000) })).json(),
@@ -801,6 +801,9 @@ export const liveFolders = {
     return response.status === 204 ? null : response.json();
   },
   remove: async (id) => { await request(`/api/folders/${encodeURIComponent(id)}`, { method: "DELETE" }); },
+  setSummarization: async (summarization) => {
+    await request("/api/settings/summarization", jsonAs("PUT", { summarization }));
+  },
   setPermissionMode: async (mode) => {
     await request("/api/settings/permission-mode", {
       method: "PUT",
