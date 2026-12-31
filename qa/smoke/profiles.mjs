@@ -722,7 +722,7 @@ await settle(check, [
     await page.keyboard.press("Enter");
     await until(async () => (await confirm.getAttribute("aria-disabled")) === null, 3000);
     const text = await flow.textContent();
-    check("delete: names the profile, the permanent loss and what is kept", text.includes("“work”") && text.includes("can’t be undone") && text.includes("are kept"));
+    check("delete: names the profile, the permanent loss and what is kept", text.includes("“work”") && text.includes("can’t be undone") && text.includes("Folders and exports remain"));
     check("delete: Cancel has the focus", await focused() === "profile-cancel");
     await shot("delete");
     await page.keyboard.press("Enter");

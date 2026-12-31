@@ -34,8 +34,7 @@ export function rowState(profile, profiles, current) {
 }
 
 export const ORPHAN_WARNING = "Lunar is still trying to stop orphaned remote sessions. Deleting this profile ends those retries. The sessions may still be running on their machines.";
-export const DELETE_WARNING = "Its cards, conversations, settings and unsent text are permanently deleted from this Mac. This can’t be undone.";
-export const DELETE_KEPT = "Folders outside Lunar that its agents worked in, a folder it was imported from and exported copies are kept.";
+export const DELETE_WARNING = "Its cards, conversations, settings and unsent text are permanently deleted from this Mac. Folders and exports remain. This can’t be undone.";
 
 const DELETE_ERRORS = {
   profile_busy: (name) => `“${name}” has agents that haven’t ended, idle ones included. Switch to it, end them, then delete it.`,

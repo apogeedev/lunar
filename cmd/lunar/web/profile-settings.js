@@ -603,7 +603,6 @@ export function createProfileSettings({ repaint }) {
     const back = `profile-delete:${id}`;
     const node = frame(`Delete “${name}”?`,
       el("p", {}, el("strong", { class: "profile-name" }, name), " will be deleted. ", words.DELETE_WARNING),
-      el("p", {}, words.DELETE_KEPT),
       el("p", { class: "profile-status", role: "status" }, "Checking…"));
     const leave = () => { if (step !== "deleting") end(mine, back); };
     const cancel = button("Cancel", { "data-focus": "profile-cancel" }, leave);
