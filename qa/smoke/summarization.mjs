@@ -33,6 +33,8 @@ try {
   });
   const read = async () => (await (await fetch(server.url + "/api/settings")).json()).summarization;
   const section = page.getByRole("region", { name: "Summarization" });
+  const introText = "Lunar periodically summarizes conversations with the runtime you choose. By default, conversations never go to a different runtime.";
+  const intro = section.getByText(introText, { exact: true });
   const dialog = page.getByRole("dialog", { name: "Settings" });
   const rail = dialog.getByRole("navigation", { name: "Jump to section" });
   const jump = rail.getByRole("link", { name: "Summarization" });
@@ -58,9 +60,10 @@ try {
 
   await page.goto(server.url + "/?runtimes=summaryModels4");
   await open();
-  check("the rail places Summarization directly after Runtimes and marks the jump", await until(async () =>
-    await jump.getAttribute("aria-current") === "true" &&
-    (await rail.getByRole("link").evaluateAll((links) => links.slice(0, 3).map((link) => link.dataset.section))).join(",") === "runtimes,summarization,targets"));
+  check("the rail marks the jump to Summarization", await until(async () => await jump.getAttribute("aria-current") === "true"));
+  check("the Summarization intro appears once directly after the section head",
+    await intro.count() === 1 && await intro.isVisible() && await intro.evaluate((node) =>
+      node.matches("#summarization > .section-head + p.settings-intro")));
   check("defaults match a new profile", (await values()).join(",") === "codex,claude,disabled" &&
     await section.getByText("Model: Luna", { exact: true }).isVisible() &&
     await section.getByText("Model: Haiku", { exact: true }).isVisible() &&
@@ -125,10 +128,14 @@ try {
     await dialog.getByRole("button", { name: "+3 more", exact: true }).isVisible() && await keptSearch()));
 
   // Start a real Check again, then open the menu while the check is pending.
+  // The first Escape clears the search, and the second closes the menu.
   await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await rail.getByRole("link", { name: "Runtimes" }).press("Enter");
   await fixture("summaryModels11");
   await page.evaluate(() => window.__runtimes.hold());
   await again.click();
+  await jump.press("Enter");
   await trigger.press("Enter");
   await search.fill("model 11");
   await page.evaluate(() => window.__runtimes.release());
@@ -162,6 +169,12 @@ try {
   await page.setViewportSize({ width: 375, height: 680 });
   for (const colorScheme of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme });
+    await jump.press("Enter");
+    check(`intro in view at 375px with ${colorScheme} preference`, await intro.evaluate((node) => {
+      const text = node.getBoundingClientRect();
+      const view = node.closest(".settings-content").getBoundingClientRect();
+      return text.top >= view.top && text.bottom <= view.bottom && text.left >= view.left && text.right <= view.right;
+    }));
     check(`no sideways overflow at 375px with ${colorScheme} preference`, await dialog.evaluate((node) =>
       [node, ...node.querySelectorAll(".settings-content, #summarization, .summary-choice")]
         .every((item) => item.scrollWidth <= item.clientWidth)));

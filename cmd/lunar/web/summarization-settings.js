@@ -14,7 +14,9 @@ export function createSummarizationSettings(source) {
 
   const heading = el("h2", { id: "summarization-anchor", tabindex: "-1", "data-anchor": "" }, "Summarization");
   const section = el("section", { id: "summarization", "aria-labelledby": heading.id },
-    el("div", { class: "section-head" }, heading));
+    el("div", { class: "section-head" }, heading),
+    el("p", { class: "settings-intro" },
+      "Lunar periodically summarizes conversations with the runtime you choose. By default, conversations never go to a different runtime."));
   const rows = summaryRuntimes.map(([runtime, name]) => {
     const select = el("select", { id: `summary-${runtime}` },
       ...summaryChoices.map(([value, label]) => el("option", { value }, label)));

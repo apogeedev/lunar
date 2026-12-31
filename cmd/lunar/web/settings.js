@@ -7,8 +7,8 @@ import { autoOpens, bannerText, classify, introText, needsAttention } from "./ru
 
 const JUMP_OFFSET = 18; // space kept above a section that was jumped to; --jump-offset in style.css
 
-// The Settings dialog, one scrolling page with Runtimes, Summarization,
-// Targets, Notifications and (in the Mac app) Profiles. `source` is { load(): Promise<snapshot>,
+// The Settings dialog, one scrolling page with Runtimes, Targets,
+// Notifications, Summarization and (in the Mac app) Profiles. `source` is { load(): Promise<snapshot>,
 // actions } as in adapter.js. Checks run on landing, on return from the provider,
 // when an action completes and on "Check again". Only the landing check and explicit
 // ones (action completion, "Check again") may open the dialog, once per
@@ -24,9 +24,9 @@ export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, 
   // shows after its label, or null, and `render` a <section> with the entry's id.
   const sections = [
     { id: "runtimes", label: "Runtimes", badge: attentionBadge, render: runtimesPanel },
-    { id: "summarization", label: "Summarization", badge: () => null, render: summarization.render },
     { id: "targets", label: "Targets", badge: () => folders.count() === null ? null : el("span", { class: "badge" }, String(folders.count())), render: folders.panel },
     { id: "notifications", label: "Notifications", badge: () => null, render: notifications.panel },
+    { id: "summarization", label: "Summarization", badge: () => null, render: summarization.render },
   ];
   if (profiles) sections.push({ id: "profiles", label: "Profiles", badge: () => profiles.count() === null ? null : el("span", { class: "badge" }, String(profiles.count())), render: profiles.panel });
   let summary = classify(null);

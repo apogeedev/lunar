@@ -117,7 +117,10 @@ try {
       return now;
     };
     const order = () => dialog(page).locator(".settings-content > section").evaluateAll((all) => all.map((s) => s.id).join());
-    check(`${reducedMotion}: all sections are on the page, Runtimes current`, await order() === "runtimes,summarization,targets,notifications" && await current() === "runtimes", await order());
+    const expectedOrder = "runtimes,targets,notifications,summarization";
+    const railOrder = await rail.getByRole("link").evaluateAll((links) => links.map((link) => link.dataset.section).join());
+    check(`${reducedMotion}: all sections are in order on the page and rail, Runtimes current`,
+      await order() === expectedOrder && railOrder === expectedOrder && await current() === "runtimes", `page: ${await order()} rail: ${railOrder}`);
     await page.evaluate(() => { for (const s of document.querySelectorAll(".settings-content > section")) s.__same = true; });
     await jump("Targets");
     check(`${reducedMotion}: jumping to Targets focuses its heading without a ring`, await focused(page) === "targets-anchor" && await focusedOutline(page) === "none");
@@ -128,6 +131,13 @@ try {
     check(`${reducedMotion}: and Runtimes again`, runtimes >= 0 && runtimes < 40 && await current() === "runtimes", `${runtimes} ${await current()}`);
     await rail.getByRole("link", { name: "Notifications" }).press("Enter");
     check(`${reducedMotion}: a keyboard rail jump focuses Notifications without a ring`, await focused(page) === "notifications-anchor" && await focusedOutline(page) === "none");
+    const notifications = await top("notifications");
+    check(`${reducedMotion}: the rail brings Notifications to the top and marks it`, notifications >= 0 && notifications < 40 && await current() === "notifications", `${notifications} ${await current()}`);
+    await jump("Summarization");
+    const summarization = await top("summarization");
+    check(`${reducedMotion}: the rail brings Summarization to the top, focuses its heading and marks it`,
+      summarization >= 0 && summarization < 40 && await focused(page) === "summarization-anchor" && await current() === "summarization",
+      `${summarization} ${await current()}`);
     await jump("Runtimes");
     await top("runtimes");
     await dialog(page).locator(".settings-content").hover();
@@ -135,9 +145,9 @@ try {
     await top("targets");
     check(`${reducedMotion}: scrolling by hand moves the mark`, await current() === "targets");
     await page.mouse.wheel(0, 2000);
-    await top("notifications");
-    check(`${reducedMotion}: and on to the last section`, await current() === "notifications");
-    check(`${reducedMotion}: no jump replaced a section or touched the address`, await order() === "runtimes,summarization,targets,notifications"
+    await top("summarization");
+    check(`${reducedMotion}: and on to the last section`, await current() === "summarization");
+    check(`${reducedMotion}: no jump replaced a section or touched the address`, await order() === expectedOrder
       && await page.evaluate(() => [...document.querySelectorAll(".settings-content > section")].every((s) => s.__same) && location.hash === ""));
     const badge = (id) => rail.locator(`[data-section=${id}] .badge`);
     check(`${reducedMotion}: the rail counts what needs attention and the folders`, /^1\b/.test(await badge("runtimes").textContent()) && await badge("runtimes").locator(".dot").isVisible() && await badge("targets").textContent() === "0");
