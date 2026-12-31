@@ -29,6 +29,11 @@ const missing = { install: "missing" };
 
 export const FIXTURES = {
   allReady: () => snapshot(ready(), ready([models("", 2, "gpt")]), ready([models("", 4, "glm")])),
+  newerClaude: () => {
+    const value = FIXTURES.allReady();
+    value.runtimes[0].version.value = "2.9.2";
+    return value;
+  },
   noneInstalled: () => snapshot(missing, missing, missing),
   zeroLoggedIn: () => snapshot({ auth: "signed_out" }, { auth: "signed_out" }, missing),
   allOutdated: () => snapshot({ version: "outdated" }, { version: "outdated" }, missing),

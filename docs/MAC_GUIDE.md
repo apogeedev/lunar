@@ -301,8 +301,8 @@ download such files, while text previews are confined to registered folders.
 ## Notifications
 
 Settings > Notifications has two switches for the profile shown, both off at first:
-"When an agent needs input" and "When an agent finishes". They are kept per
-profile, so the switches change when you switch profiles. The macOS permission is
+"Notify me when an agent needs input" and "Notify me when an agent finishes".
+They are kept per profile, so the switches change when you switch profiles. The macOS permission is
 one for the whole app: the first switch you turn on makes macOS ask for it. If you
 refuse, the section says so, and System Settings > Notifications can allow Lunar
 later. Lunar never asks for the permission on its own, only from your click here.
@@ -440,11 +440,11 @@ Settings > Profiles > "Export to folder…" copies any idle profile, including t
 current one, into a new folder that `lunar -data` can serve and Import can take. It
 is independent and does not change the profile.
 
-1. Make sure every agent session in the profile has ended. Open each live
-   conversation and choose "End session"; idle agents count as live, and the
-   profile's row turns Export off with the reason until they end. If the profile is
-   not current you can export it from its row while it is idle; to end its sessions,
-   switch to it first.
+1. Make sure every agent session in the profile has ended. The current profile's
+   row says "End all agents before exporting" while it has live agents. Open
+   each live conversation and choose "End session". Idle agents count as live.
+   You can export another profile from its row while it is idle. To end its
+   sessions, switch to it first.
 2. Choose "Export to folder…" on its row.
 3. Choose "Choose destination folder…" and pick the parent folder in the Mac panel.
    Lunar proposes a new child named `Lunar export - <name>` (characters other than
@@ -574,9 +574,9 @@ lsof -t -- "$board"/profile.lock "$board"/.bdd/bdd.sqlite "$board"/board/db.sqli
 Settings > Profiles can delete any inactive profile that has no live agents,
 Default included. Lunar refuses to delete the current profile, a profile whose
 access is unavailable, a profile with an agent that has not ended (idle ones
-included), or the last remaining profile. To delete one, switch to another profile
-first, open the one to delete, end every session in its conversations, then choose
-Delete on its row.
+included), or the last remaining profile. End every agent session in the profile
+you want to delete. If it is the current profile, switch to another profile first.
+Then choose Delete on its row.
 
 Choose Delete on the row. Lunar checks first and says why if the profile cannot be
 deleted now. The confirmation names that exact profile and says its cards,

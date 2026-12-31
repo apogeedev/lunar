@@ -11,7 +11,7 @@ test("the current profile can be exported, not switched to or deleted", () => {
   assert.equal(state.export, "");
   assert.ok(state.switch);
   assert.match(state.delete, /Switch to another profile/);
-  assert.ok(state.hint);
+  assert.equal(state.hint, "To delete, switch to another profile first.");
 });
 
 test("another idle profile offers everything", () => {
@@ -29,7 +29,7 @@ test("live agents, idle ones included, turn off Delete and Export but not Switch
   const current = rowState(profiles[0], profiles, "a");
   assert.match(current.export, /idle ones included/);
   assert.match(current.delete, /Switch to another profile/);
-  assert.match(current.hint, /End them to export it/);
+  assert.equal(current.hint, "End all agents before exporting. To delete, switch to another profile first.");
 });
 
 test("maintenance turns the current profile's export off and says so", () => {

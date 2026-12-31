@@ -50,7 +50,8 @@ export function createRemoteMachines(runtimes, repaint, client = liveRemote) {
   }
 
   function forgetFolder(machine, folder) {
-    return button(`Forget ${folder.label}…`, {
+    return button("Forget…", {
+      "aria-label": `Forget… ${folder.path}`,
       class: "section-button", "data-focus": `remote:${machine.id}:forget:${folder.id}`,
       "data-focus-fallback": `settings-remote-${machine.id}`,
     }, (event) => act(machine, async () => {

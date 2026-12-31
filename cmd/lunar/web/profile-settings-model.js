@@ -24,8 +24,8 @@ export function rowState(profile, profiles, current) {
     // lag, except that maintenance is a state the app declares.
     const held = profile.reason === "maintenance" ? why : "";
     state.export = held || live;
-    const cannot = held ? `${held}. It can’t be exported now. ` : live ? `${live} End them to export it. ` : "";
-    state.hint = `${cannot}To delete it, switch to another profile first.`;
+    state.hint = held ? `${held}. It can’t be exported now. To delete it, switch to another profile first.`
+      : `${live ? "End all agents before exporting. " : ""}To delete, switch to another profile first.`;
   }
   else if (why) state.hint = `${why}. It can’t be opened, exported or deleted now.`;
   else if (live) state.hint = `${live} Switch to it and end them to export or delete it.`;

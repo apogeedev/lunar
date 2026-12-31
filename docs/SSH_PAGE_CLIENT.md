@@ -92,21 +92,31 @@ attention, then the launch request checks the connection, directory and agent
 selection before reserving the card.
 
 Settings → Targets lists one collapsed row per saved destination in the profile.
-Opening Settings reads the saved list, and expanding a row reads cached readiness.
+Opening Settings reads the saved list, and expanding a row shows diagnostics,
+working directories and cached tool readiness in one outline.
 The row’s refresh button explicitly checks the connection and, if reachable,
 checks runtime readiness.
 
 The Add dialog and the expanded machine row under Settings → Targets use the
 same page-scoped `createRemoteRuntimes()` controller. Its `panel(machine)` shows
 tmux and the three runtimes, with readiness and actions keyed by machine ID.
+Settings passes the versions from its accepted local runtime snapshot to the
+controller and keeps them if a later local refresh fails. A ready or signed-out
+remote runtime offers **Update** if it is older than the local version.
+Equal and newer versions have no update button. **Check and update** appears
+when the first local check has finished and the two versions cannot be compared.
+Tools below Lunar's minimum offer **Update**, and this is the only case where
+tmux offers it. Version comparisons follow the runtime probe's semantic version
+ordering.
+
 The action dialogs send the plan's token and poll the operation. After the user
-clicks **Update**, the controller confirms automatically if the action is
-`update` and every package listed, if any, is the tool's own package. Installs
+clicks **Update** or **Check and update**, the controller confirms automatically
+if the action is `update` and every package listed, if any, is the tool's own package. Installs
 and other plans that require confirmation wait for the user. When the attempt
 settles with a server response, the controller calls `store.reread(machine)` so
-all directories show the latest machine readiness. A ready row displays
-**Up to date** for the version verified by a successful update or a plan with
-nothing newer. The next readiness check clears that state.
+all directories show the latest machine readiness. A tool displays disabled
+**Up to date** after a successful update or a plan with nothing newer. The next
+readiness check clears that state.
 Provider questions and codes stay in the active sign-in dialog. The Mac app opens
 provider pages through `liveRemote.openSignIn`. The browser offers a link that
 stays available if its popup is blocked. A confirmed tool change can be

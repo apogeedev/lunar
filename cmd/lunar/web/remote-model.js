@@ -255,6 +255,60 @@ const KNOWN = {
 const TOOL_NAMES = Object.fromEntries([...KNOWN.tools, ...KNOWN.runtimes].map(({ id, name }) => [id, name]));
 const CHANGEABLE = ["tmux", "claude", "codex", "opencode"]; // what /changes accepts
 
+const VERSION_NUMBER = "(0|[1-9][0-9]*)";
+const PRERELEASE_ID = "(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)";
+const VERSION_TOKEN = new RegExp(
+  `^v?${VERSION_NUMBER}\\.${VERSION_NUMBER}\\.${VERSION_NUMBER}` +
+  `(?:-(${PRERELEASE_ID}(?:\\.${PRERELEASE_ID})*))?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`,
+);
+const MAX_UINT64 = (1n << 64n) - 1n;
+const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
+function versionNumber(value) {
+  if (!/^[0-9]+$/.test(value) || value.length > 20) return null;
+  const number = BigInt(value);
+  return number <= MAX_UINT64 ? number : null;
+}
+
+function parseVersion(value) {
+  // Match the first version-like token, as in internal/runtimes/version.go.
+  const token = typeof value === "string" && value.split(/\s+/).find((part) => /^v?[0-9]/.test(part));
+  const match = token && VERSION_TOKEN.exec(token);
+  if (!match) return null;
+  const core = match.slice(1, 4).map(versionNumber);
+  return core.includes(null) ? null : { core, pre: match[4]?.split(".") ?? [] };
+}
+
+export function compareVersions(left, right) {
+  const a = parseVersion(left);
+  const b = parseVersion(right);
+  if (!a || !b) return null;
+  for (let i = 0; i < a.core.length; i++) {
+    const compared = order(a.core[i], b.core[i]);
+    if (compared) return compared;
+  }
+  if (!a.pre.length || !b.pre.length) return order(!a.pre.length, !b.pre.length);
+  for (let i = 0; i < Math.min(a.pre.length, b.pre.length); i++) {
+    const an = versionNumber(a.pre[i]);
+    const bn = versionNumber(b.pre[i]);
+    const compared = an !== null && bn !== null ? order(an, bn)
+      : an !== null ? -1 : bn !== null ? 1 : order(a.pre[i], b.pre[i]);
+    if (compared) return compared;
+  }
+  return order(a.pre.length, b.pre.length);
+}
+
+// A null map means the first local check is still pending. An empty map means
+// it finished without any versions to compare.
+export function remoteUpdateLabel(row, localVersions) {
+  if (!CHANGEABLE.includes(row.id)) return "";
+  if (row.state === "outdated") return "Update";
+  if (row.id === "tmux" || !localVersions || !["ready", "signed_out"].includes(row.state)) return "";
+  const compared = compareVersions(row.version, localVersions.get(row.id));
+  if (compared === null) return "Check and update";
+  return compared < 0 ? "Update" : "";
+}
+
 const READINESS = {
   never_checked: "Not checked yet",
   checking: "Checking…",

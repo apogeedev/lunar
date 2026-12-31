@@ -148,6 +148,7 @@ export function initSettings({ source, folderSource, remoteAdd, remoteRuntimes, 
     } else {
       paint();
     }
+    if (!failed || !haveSnapshot) remoteRuntimes?.setLocalVersions(snapshot);
     if (mayOpen && events === dialogEvents && autoOpens(summary) && !autoOpened.has(summary.key) && !document.querySelector("dialog[open]")) {
       await remoteRuntimes?.load();
       if (mine !== checks || events !== dialogEvents || document.querySelector("dialog[open]")) return;

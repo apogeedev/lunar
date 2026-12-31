@@ -151,12 +151,16 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
       ...(machine.relay.expected ? [["Bundled Lunar relay", machine.relay.expected]] : []),
       ["Last check", lastCheck],
     ];
+    const notices = [
+      ...(machine.relay.notice ? [el("p", { class: "settings-intro", role: "status" }, machine.relay.notice)] : []),
+      el("p", { class: "settings-notice", role: "status" }, managementError?.message ?? ""),
+    ];
     return el("li", { class: "remote-folder-row", "data-id": id },
       el("div", { class: "remote-machine-head" }, toggle,
         el("span", { class: "remote-machine-status", role: "status" }, status), refresh, machines.actions(machine)),
-      ...(machine.relay.notice ? [el("p", { class: "settings-intro", role: "status" }, machine.relay.notice)] : []),
-      el("p", { class: "settings-notice", role: "status" }, managementError?.message ?? ""),
+      ...(open ? [] : notices),
       el("div", { class: "remote-machine-details", id: detailsId, ...(open ? {} : { hidden: "" }) }, ...(open ? [
+        ...notices,
         el("dl", { class: "remote-plan" }, ...metadata.flatMap(([key, value]) => [el("dt", {}, key), el("dd", {}, value)])),
         el("p", { class: "settings-notice", role: "status" }, problem?.message ?? ""),
         ...(problem?.command ? [el("code", { class: "remote-command" }, problem.command)] : []),
@@ -164,8 +168,8 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
         machine.folders.length ? el("ul", { class: "remote-directories", "aria-label": "Directories on this machine" },
           ...machine.folders.map((folder) => el("li", { "data-id": folder.id },
             el("span", { class: "mono" }, folder.path), machines.forgetFolder(machine, folder))))
-          : el("p", { class: "settings-intro" }, "No folders on this machine."),
-        button("Add folder on this machine…", { class: "section-button", "data-focus": `remote:${id}:add-folder` },
+          : el("p", { class: "settings-intro" }, "No folders yet."),
+        button("Add folder…", { class: "section-button", "data-focus": `remote:${id}:add-folder` },
           (event) => remoteAdd.open(event.currentTarget, machine)),
         ...(machine.consent.relay ? [remoteRuntimes.panel(machine, { showCheck: false })] : []),
       ] : [])));
@@ -205,9 +209,7 @@ export function createFolders({ source, remoteAdd, remoteRuntimes, repaint }) {
     });
     return el("div", { class: "mode" },
       el("div", { class: "mode-row" },
-        el("div", {},
-          el("h3", { id: "mode-title" }, "Permission mode"),
-          el("p", { class: "mono" }, "For agents started from now on")),
+        el("h3", { id: "mode-title" }, "Permission mode"),
         el("div", { class: "segments", role: "group", "aria-labelledby": "mode-title" }, ...options)),
       el("p", { class: "settings-notice", role: "status" },
         notices.mode || (loadFailed && !permissionMode ? "Couldn’t load the permission mode. Choose one to set it." : "")));

@@ -48,9 +48,10 @@ Build the app with `make app`, or for items 7 and 8 use the signed release.
    ⌃⌘Space). Undo and Redo (⌘Z, ⇧⌘Z), Cut, Copy and Paste from the Edit menu and
    the keyboard. Drag a card and a project with the trackpad or mouse; click outside
    a modal.
-6. **Notifications.** In Settings > Notifications turn on "When an agent needs
-   input": macOS asks once; allow. Turn on the other. Start an agent, close the
-   window, and let it finish its turn: a banner "Agent finished" names the card.
+6. **Notifications.** In Settings > Notifications turn on "Notify me when an
+   agent needs input" and allow the macOS prompt. Turn on "Notify me when an
+   agent finishes". Start an agent, close the window, and let it finish its
+   turn. An "Agent finished" banner names the card.
    Click it: the window shows that conversation. Quit Lunar with a banner still in
    Notification Center, then click the banner: Lunar opens on that conversation.
    With the window in front, a finish shows no banner. Turn notifications off for

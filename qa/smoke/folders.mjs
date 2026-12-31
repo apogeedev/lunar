@@ -102,8 +102,8 @@ try {
   check("the rail jumps to Targets", await page.waitForFunction(() => document.querySelector(".settings-rail [data-section=targets][aria-current=true]"), null, { timeout: 3000 }).then(() => true, () => false));
   check("starts empty", await dialog.getByText("No folders yet.").count() === 1);
   check("Auto is the default", await pressed("Auto") && !await pressed("YOLO"));
-  check("the mode comes first in Runtimes, and says what it covers", await dialog.locator("#runtimes > :nth-child(2)").getByRole("group", { name: "Permission mode" }).count() === 1
-    && await dialog.locator("#runtimes").getByText("For agents started from now on", { exact: true }).isVisible());
+  check("the mode comes first in Runtimes, without a description", await dialog.locator("#runtimes > :nth-child(2)").getByRole("group", { name: "Permission mode" }).count() === 1
+    && await dialog.locator("#runtimes").getByText("For agents started from now on", { exact: true }).count() === 0);
   const copy = await dialog.textContent();
   check("the long explanations are gone", !["Agents work in these folders", "Applies to agents started from now on", "Auto: The runtime asks", "YOLO: Permits runtime actions"].some((text) => copy.includes(text)));
 

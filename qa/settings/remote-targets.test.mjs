@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRemoteTargets } from "../../cmd/lunar/web/remote-targets.js";
-import { conversationLaunchBlock, describeError, describeMachine, describeProblem, describeReadiness, launchBlock, normalizeTarget, sameTarget } from "../../cmd/lunar/web/remote-model.js";
+import { compareVersions, conversationLaunchBlock, describeError, describeMachine, describeProblem, describeReadiness, launchBlock, normalizeTarget, remoteUpdateLabel, sameTarget } from "../../cmd/lunar/web/remote-model.js";
 
 console.error = () => {}; // the failures here are meant
 
@@ -21,6 +21,41 @@ const view = (id, extra = {}) => ({ machine: id, checking: false, current: true,
 const unread = (id) => view(id, { current: false, checkedAt: null, found: null });
 const at = (id, n = 1) => ({ kind: "remote", machine: id, target: `${id}-t${n}` });
 const httpError = (status, code, extra) => Object.assign(new Error(code), { status, code, ...extra });
+
+test("remote versions use the runtime version probe's ordering and token rules", () => {
+  assert.equal(compareVersions("2.10.0", "2.9.0"), 1);
+  assert.equal(compareVersions("2.9.0-beta.1", "2.9.0"), -1);
+  assert.equal(compareVersions("2.9.0-beta.2", "2.9.0-beta.10"), -1);
+  assert.equal(compareVersions("2.9.0-1", "2.9.0-beta"), -1);
+  assert.equal(compareVersions("2.9.0-beta", "2.9.0-beta.1"), -1);
+  assert.equal(compareVersions("codex-cli v2.9.0+linux", "2.9.0+mac"), 0);
+  assert.equal(compareVersions("2.9.0-rc", "2.9.0-beta"), 1);
+  assert.equal(compareVersions("2.9.0", "2.9.1"), -1);
+  assert.equal(compareVersions("3.0.0", "2.9.1"), 1);
+  assert.equal(compareVersions("18446744073709551615.0.0", "18446744073709551614.0.0"), 1);
+  for (const invalid of ["", "unknown", "2.9", "2.09.0", "2.9.0-beta.01", "2.9 2.9.0", "18446744073709551616.0.0"]) {
+    assert.equal(compareVersions(invalid, "2.9.0"), null, invalid);
+  }
+});
+
+test("remote updates depend on readiness and accepted local versions", () => {
+  const versions = new Map([["claude", "2.9.0"], ["tmux", "9.0.0"]]);
+  for (const state of ["ready", "signed_out"]) {
+    const tool = (version) => row("claude", state, { version });
+    assert.equal(remoteUpdateLabel(tool("2.8.0"), versions), "Update");
+    assert.equal(remoteUpdateLabel(tool("2.9.0"), versions), "");
+    assert.equal(remoteUpdateLabel(tool("2.10.0"), versions), "");
+    assert.equal(remoteUpdateLabel(tool("2.8.0"), null), "");
+    assert.equal(remoteUpdateLabel(tool("2.8.0"), new Map()), "Check and update");
+    assert.equal(remoteUpdateLabel(tool("2.8.0"), new Map([["claude", "unknown"]])), "Check and update");
+    assert.equal(remoteUpdateLabel(tool("unreadable"), versions), "Check and update");
+  }
+  assert.equal(remoteUpdateLabel(row("tmux", "ready", { version: "3.4" }), versions), "");
+  assert.equal(remoteUpdateLabel(row("tmux", "ready", { version: "3.4" }), new Map()), "");
+  assert.equal(remoteUpdateLabel(row("tmux", "outdated"), null), "Update");
+  assert.equal(remoteUpdateLabel(row("claude", "outdated"), versions), "Update");
+  assert.equal(remoteUpdateLabel(row("claude", "missing"), versions), "");
+});
 
 // Every call waits in `calls` until the test answers it. An aborted one is not
 // rejected, so that late answers are tried too.

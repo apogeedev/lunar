@@ -47,7 +47,7 @@ opening a board. Lunar transfers the matching payload over SSH.
 
 Saved machines start collapsed in Settings. Opening Settings shows cached
 information. Use the machine's refresh icon to check the connection and tools.
-Expand its row for diagnostics, runtime setup and **Add folder on this machine…**.
+Expand its row for diagnostics, runtime setup and **Add folder…**.
 Existing relay permission covers automatic upgrades on connection and
 reconnect. Lunar can switch compatible relays while conversations are running,
 including when a fix changes the build but keeps the same version number.
@@ -80,10 +80,19 @@ distribution's tmux is older than 3.2, use a supported package source or a newer
 distribution. Lunar can propose a tmux package change when its SSH account
 already has the required privileges. The relay never invokes `sudo`.
 
-The remote runtime panel offers **Install**, **Update** or **Sign in** as
-applicable. Clicking **Update** runs an update directly when its plan changes
-only that tool. Installs and updates that change other packages ask for
-confirmation. Read the machine, package, scope and source before confirming.
+The remote tools panel in Settings and the Add remote target dialog offers
+**Install** and **Sign in** as needed. A working remote runtime offers **Update**
+when its version is older than the version on this computer. An equal or newer
+remote version has no update button. If Lunar finishes checking this computer
+without a version it can compare, the remote runtime offers **Check and update**.
+Tools below Lunar's minimum always offer **Update**. tmux only offers **Update**
+when it is below that minimum.
+
+Both update buttons run the update directly when its plan changes only that
+tool. Installs and updates that change other packages ask for confirmation.
+Read the machine, package, scope and source before confirming. A finished
+update or a plan that finds nothing newer shows **Up to date** until the
+next readiness check.
 Supported Debian and Ubuntu setups can use the user-scoped runtime
 installers. For a manual plan, use the displayed commands or the runtime's
 supported installer or package manager in your own SSH terminal. Refresh the
@@ -158,7 +167,7 @@ delete board data. Other programs running as the same Linux user can act through
 an authorized run. The relay and tmux namespaces organize work by profile
 within that account.
 
-When the verified SSH identity is unchanged, **Add folder on this machine…**
+When the verified SSH identity is unchanged, **Add folder…**
 reuses existing relay permission and leaves board trust as it was. If you saved
 with relay permission alone, granting board trust later requires the
 saved-machine authorization flow in the [setup API](SSH_SETUP_API.md#setups).
@@ -178,7 +187,7 @@ Lunar's local model summaries exclude remote conversations.
 
 ## Remove a target safely
 
-- **Forget a folder** in its machine row removes the local association while
+- **Forget…** next to a folder in its machine row removes the local association while
   leaving the directory, its history and any pending cleanup under the machine.
 - **Uninstall Lunar relay…** in the machine's actions menu requires the original,
   verified SSH machine and account. End live work and let pending cleanup finish

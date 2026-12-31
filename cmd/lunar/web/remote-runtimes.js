@@ -2,7 +2,7 @@ import { liveRemote, pageSignal } from "./adapter.js";
 import { button, el, icon } from "./dom.js";
 import { checkMark, remoteClose, targetBox } from "./remote-dialog.js";
 import { host, profile, switchActive } from "./platform.js";
-import { describeError, describeReadiness } from "./remote-model.js";
+import { describeError, describeReadiness, remoteUpdateLabel } from "./remote-model.js";
 import { createAttempt, createRemoteTargets } from "./remote-targets.js";
 
 const TITLES = { install: "Install", update: "Update", sign_in: "Sign in", check: "Check again" };
@@ -68,6 +68,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
   const needsCheck = new Set();
   const updated = new Map();
   const refreshing = new Map();
+  let localVersions = null;
   let updatePoll = null;
   function notify() {
     for (const listener of listeners) listener();
@@ -83,6 +84,14 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
   const targets = createRemoteTargets({ client, profile, onChange: notify });
   const machine = (id) => targets.snapshot().machines.find((entry) => entry.id === id);
   let active = null;
+
+  function setLocalVersions(snapshot) {
+    const versions = new Map((snapshot?.runtimes ?? []).map((row) => [row.id, row.version?.value]));
+    if (localVersions?.size === versions.size && [...versions].every(([id, version]) =>
+      localVersions.has(id) && localVersions.get(id) === version)) return;
+    localVersions = versions;
+    notify();
+  }
 
   signal.addEventListener("abort", () => {
     clearTimeout(updatePoll);
@@ -137,20 +146,20 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
     const preparing = phase === "confirm" && !op.autoConfirmed && directUpdate(op, view?.plan);
     const progress = op?.row.kind === "update" ? updateProgress(phase, busy, preparing) : "";
     const canChange = readiness.current && !checking && !readiness.problem && !needsCheck.has(id) && !op;
-    const action = (kind, row) => button(TITLES[kind], {
-      "aria-label": `${TITLES[kind]} ${row.name}`, "data-focus": `remote:${id}:${row.id}:${kind}`,
+    const action = (kind, row, label = TITLES[kind]) => button(label, {
+      "aria-label": `${label} ${row.name}`, "data-focus": `remote:${id}:${row.id}:${kind}`,
       "data-focus-fallback": `settings-remote-${id}`,
     }, (event) => open(entry, { ...row, kind }, event.currentTarget));
-    const heading = el("div", { class: "remote-readiness-heading" }, el("h3", {}, "Tools on this machine"));
+    const header = [];
     if (showCheck) {
       const again = button(icon("M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3", 12, 1.6,
         { "stroke-linecap": "round", "stroke-linejoin": "round" }),
         { class: "remote-check-again", "data-focus": `remote:${id}:check`, ...(checking ? { "aria-disabled": "true" } : {}) },
         () => { if (!checking) check(id); });
       again.append("Check again");
-      heading.append(again);
+      header.push(el("div", { class: "remote-readiness-heading" }, el("h3", {}, "Tools on this machine"), again));
     }
-    return el("div", { class: "remote-readiness" }, heading,
+    return el("div", { class: "remote-readiness" }, ...header,
       el("p", { role: "status" }, checking ? "Checking the remote environment…"
         : needsCheck.has(id) ? "Check the machine to verify the last change."
         : readiness.problem?.message ?? (readiness.state === "known" && !readiness.current
@@ -160,7 +169,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
         const actions = [];
         const guidance = [];
         const ready = row.state === "ready" && !needsCheck.has(id);
-        const upToDate = ready && row.version && updated.get(id)?.get(row.id) === row.version;
+        const upToDate = updated.get(id)?.has(row.id);
         if (op?.row.id === row.id && progress) {
           actions.push(el("span", { class: "remote-tool-progress", role: "status" },
             activityMark("running"), `${progress}…`));
@@ -169,8 +178,9 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
         }
         if (canChange) {
           const kind = row.action?.kind;
-          if (["install", "update", "sign_in"].includes(kind)) actions.push(action(kind, row));
-          if (!upToDate && row.version && ["ready", "signed_out"].includes(row.state)) actions.push(action("update", row));
+          if (["install", "sign_in"].includes(kind)) actions.push(action(kind, row));
+          const update = !upToDate && remoteUpdateLabel(row, localVersions);
+          if (update) actions.push(action("update", row, update));
         }
         if (row.reason === "interpreter_missing" || row.reason === "environment" || row.state === "missing") {
           const hint = row.state === "missing"
@@ -197,7 +207,6 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
     if (switchActive() || signal.aborted || active || operations.has(id) || !machine(id)?.readiness.current) return;
     const op = { id, entry, row, signIn: row.kind === "sign_in", opened: new Set(), answered: new Set() };
     operations.set(id, op);
-    if (row.kind === "update") updated.get(id)?.delete(row.id);
     show(op, trigger);
     if (op.signIn) {
       op.loading = true;
@@ -241,14 +250,9 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
       onEnd: (view) => {
         if (signal.aborted) return;
         if (!signIn && (op.attempt.state().phase === "lost" || ["change_unknown", "change_unverified"].includes(view?.problem?.code))) needsCheck.add(id);
-        if (row.kind === "update") {
-          const { phase } = attempt.state();
-          const version = phase === "done" ? view?.result?.after
-            : phase === "current" ? view?.result?.after || view?.plan?.version || row.version : "";
-          if (version) {
-            if (!updated.has(id)) updated.set(id, new Map());
-            updated.get(id).set(row.id, version);
-          }
+        if (row.kind === "update" && ["done", "current"].includes(attempt.state().phase)) {
+          if (!updated.has(id)) updated.set(id, new Set());
+          updated.get(id).add(row.id);
         }
         if (view) targets.reread(id);
         notify();
@@ -465,7 +469,7 @@ export function createRemoteRuntimes({ client = liveRemote, signal = pageSignal,
   }
 
   return {
-    panel, check, load: targets.load, read: (id) => targets.read(id, { watch: false }), refresh, refreshing: (id) => refreshing.has(id), snapshot: targets.snapshot,
+    panel, check, setLocalVersions, load: targets.load, read: (id) => targets.read(id, { watch: false }), refresh, refreshing: (id) => refreshing.has(id), snapshot: targets.snapshot,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   };
 }

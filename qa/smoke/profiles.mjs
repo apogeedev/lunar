@@ -543,7 +543,7 @@ await settle(check, [
     check("settings: only the current one is marked", await section.locator(".profile-current").count() === 1 && await rowOf("Default").locator(".profile-current").count() === 1);
     const off = async (name, label) => (await act(name, label).getAttribute("aria-disabled")) === "true";
     check("settings: the current one can be exported, not switched to or deleted", await off("Default", "Switch") && await off("Default", "Delete") && !(await off("Default", "Export")));
-    check("settings: and says how to delete it", (await rowOf("Default").textContent()).includes("switch to another profile first"));
+    check("settings: and says how to delete it", await rowOf("Default").getByText("To delete, switch to another profile first.", { exact: true }).count() === 1);
     check("settings: an unavailable one offers nothing and says why", await off("Old archive", "Switch") && await off("Old archive", "Export") && await off("Old archive", "Delete") && (await rowOf("Old archive").textContent()).includes("Its data is damaged"));
     await act("Default", "Delete").click({ force: true });
     check("settings: a disabled Delete does nothing", await flow.count() === 0 && sent("delete") === 0 && app.commands.length === 0);
@@ -772,7 +772,8 @@ await settle(check, [
     await refresh();
     check("live: an inactive profile offers Switch only, and says why", await until(async () => await off("Client 03", "Delete"), 3000) && await off("Client 03", "Export")
       && !(await off("Client 03", "Switch")) && (await rowOf("Client 03").textContent()).includes("idle ones included"));
-    check("live: the current one cannot be exported", await off(current.name, "Export") && (await rowOf(current.name).textContent()).includes("End them to export"));
+    check("live: the current one cannot be exported", await off(current.name, "Export") &&
+      await rowOf(current.name).getByText("End all agents before exporting. To delete, switch to another profile first.", { exact: true }).count() === 1);
     const before = app.commands.length;
     await act("Client 03", "Delete").click({ force: true });
     await act(current.name, "Export").click({ force: true });

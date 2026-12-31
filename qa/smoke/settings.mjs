@@ -186,7 +186,7 @@ try {
   // Opening by itself goes to the first affected row, scrolling if it must.
   page = await context.newPage();
   page.on("pageerror", (e) => errors.push(String(e)));
-  await page.setViewportSize({ width: 1280, height: 260 });
+  await page.setViewportSize({ width: 1280, height: 235 });
   await page.goto(`${base}/?runtimes=zeroLoggedIn`);
   await dialog(page).waitFor();
   await settle(page);

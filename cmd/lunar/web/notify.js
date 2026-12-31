@@ -9,8 +9,8 @@ const TITLES = { input: "Needs your input", finish: "Agent finished" };
 // page only shows and stores the switches there. See internal/notify.
 const mac = host === "mac";
 const SWITCHES = [
-  { kind: "input", title: "When an agent needs input", text: mac ? "A notification; clicking it opens the conversation" : "A browser notification; clicking it opens the conversation" },
-  { kind: "finish", title: "When an agent finishes", text: "Only while Lunar is in the background" },
+  { kind: "input", title: "Notify me when an agent needs input" },
+  { kind: "finish", title: "Notify me when an agent finishes" },
 ];
 // Why notifications that were asked for cannot be shown, by permission.
 const PROBLEMS = mac ? {
@@ -241,14 +241,14 @@ export function createNotifications({ loadSettings, loadRuns, cardTitle, open })
       el("div", { class: "section-head" },
         el("h2", { id: "notifications-anchor", tabindex: "-1", "data-anchor": "", "data-focus": "notifications-anchor" }, "Notifications")),
       el("p", { class: "settings-notice", role: "status" }, notice()),
-      ...SWITCHES.map(({ kind, title, text }) => {
+      ...SWITCHES.map(({ kind, title }) => {
         const id = `notify-${kind}`;
         const node = button("", {
-          class: "switch", role: "switch", "aria-checked": String(on[kind]), "aria-labelledby": `${id}-title`, "aria-describedby": `${id}-text`, "data-focus": id,
+          class: "switch", role: "switch", "aria-checked": String(on[kind]), "aria-labelledby": `${id}-title`, "data-focus": id,
         }, () => toggle(kind));
         if (asking || saving || instance === null) node.setAttribute("aria-disabled", "true");
         return el("div", { class: "switch-row" },
-          el("div", {}, el("h3", { id: `${id}-title` }, title), el("p", { id: `${id}-text`, class: "mono" }, text)),
+          el("h3", { id: `${id}-title` }, title),
           node);
       }));
   }

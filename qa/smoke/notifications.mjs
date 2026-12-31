@@ -73,8 +73,8 @@ try {
     const section = page.locator("dialog.settings #notifications");
     const p = {
       context, page, state, section,
-      input: section.getByRole("switch", { name: "When an agent needs input" }),
-      finish: section.getByRole("switch", { name: "When an agent finishes" }),
+      input: section.getByRole("switch", { name: "Notify me when an agent needs input" }),
+      finish: section.getByRole("switch", { name: "Notify me when an agent finishes" }),
       notice: section.getByRole("status"),
       settings: async () => {
         if (!(await section.count())) await page.locator("#settings-open").click();
@@ -111,9 +111,8 @@ try {
   await p.settings();
   check("the rail leads to Notifications, without a badge", await until(() => p.page.evaluate(() => document.querySelector(".settings-rail [data-section=notifications]").getAttribute("aria-current") === "true"), 3000)
     && await p.page.locator(".settings-rail [data-section=notifications] .badge").count() === 0);
-  check("both switches start off, with their sublines", await p.on() === "false,false"
-    && await p.section.getByText("A browser notification; clicking it opens the conversation").isVisible()
-    && await p.section.getByText("Only while Lunar is in the background").isVisible());
+  check("both switches start off, without descriptions", await p.on() === "false,false"
+    && await p.section.locator(".switch-row p, [role=switch][aria-describedby]").count() === 0);
   check("nothing was asked or said yet", await p.asked() === "" && await p.notice.textContent() === "");
   if (process.env.SMOKE_SHOTS) await p.page.screenshot({ path: join(process.env.SMOKE_SHOTS, "settings-notifications.png") });
   await p.input.click();
@@ -277,8 +276,8 @@ try {
     const section = page.locator("dialog.settings #notifications");
     const m = {
       context, page, mac, section,
-      input: section.getByRole("switch", { name: "When an agent needs input" }),
-      finish: section.getByRole("switch", { name: "When an agent finishes" }),
+      input: section.getByRole("switch", { name: "Notify me when an agent needs input" }),
+      finish: section.getByRole("switch", { name: "Notify me when an agent finishes" }),
       notice: section.getByRole("status"),
       settings: async () => {
         if (!(await section.count())) await page.locator("#settings-open").click();
@@ -294,8 +293,8 @@ try {
 
   let m = await openMac({ permission: "default", answer: "granted" });
   await m.settings();
-  check("mac: both start off, and say what a click does", await m.on() === "false,false"
-    && await m.section.getByText("A notification; clicking it opens the conversation").isVisible() && m.mac.asked === 0);
+  check("mac: both switches start off, without descriptions", await m.on() === "false,false"
+    && await m.section.locator(".switch-row p, [role=switch][aria-describedby]").count() === 0 && m.mac.asked === 0);
   await m.input.click();
   check("mac: the first switch asks macOS once and is stored in the profile", await until(async () => await m.on() === "true,false", 3000)
     && m.mac.asked === 1 && m.mac.saved.join() === "true,false", `${m.mac.asked} ${m.mac.saved}`);

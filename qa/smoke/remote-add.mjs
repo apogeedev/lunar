@@ -47,7 +47,8 @@ try {
   let setup;
   const heldSuggestions = new Map();
   const target = { id: "t1", machine: "m1", path: "/home/dev/code/app", original: "~/code/app" };
-  const third = { id: "t3", machine: "m1", path: "/home/dev/code/third", original: "~/code/third" };
+  const longFolder = "third-" + "workspace".repeat(12);
+  const third = { id: "t3", machine: "m1", path: `/home/dev/code/${longFolder}`, original: `~/code/${longFolder}` };
   let toolConfirmed = 0, toolPlans = 0, checks = 0, checkAfterFailure = false;
   let change, signIn, signInCancels = 0, signInConfirms = 0;
   let updatePlan, updateFinished = false, releasePlan, updateCancels = 0;
@@ -71,7 +72,8 @@ try {
   const readiness = (machine = identity, efforts = ["low", "high"], authorized = signedIn) => ({ ...machine, current: true, found: {
     tools: [!remoteTmux && refreshes < 2 ? { id: "tmux", state: "missing" } : { id: "tmux", state: "ready", version: "3.4" }],
     runtimes: ["claude", "codex", "opencode"].map((id) => ({
-      id, state: authorized.has(id) ? "ready" : "signed_out", version: id === "claude" ? claudeVersion : "2.9.0",
+      id, state: authorized.has(id) ? "ready" : "signed_out",
+      version: { claude: claudeVersion, codex: "0.174.0", opencode: "2.9.0" }[id],
       models: confirmModels
         ? { state: "ready", items: [{ id: model, name: "Remote model", efforts, defaultEffort: efforts.at(-1) }] }
         : { state: "not_checked" },
@@ -282,7 +284,7 @@ try {
     headers: { "X-Lunar-Session": token, "Content-Type": "application/json" }, body: JSON.stringify(body) })).json();
   const project = await post("/api/projects", { name: "Fixture" });
   const card = await post("/api/cards", { project: project.slug, prompt: "Remote dialog fixture" });
-  await page.goto(app.url + "/?runtimes=allReady");
+  await page.goto(app.url + "/?runtimes=newerClaude&hold");
   const settings = page.locator("dialog.settings[open]");
   if (!await settings.isVisible()) await page.getByRole("button", { name: "Settings", exact: true }).click();
   await settings.getByRole("link", { name: "Targets" }).click();
@@ -519,7 +521,12 @@ try {
   await actionButton("Close").click();
   assert.equal(await dialog.getByRole("button", { name: "Sign in Claude Code" }).count(), 0);
 
-  const update = dialog.getByRole("button", { name: "Update Claude Code" });
+  const update = dialog.getByRole("button", { name: "Update Claude Code", exact: true });
+  const checkUpdate = (scope) => scope.getByRole("button", { name: "Check and update Claude Code", exact: true });
+  const setLocalRuntimes = (fixture) => page.evaluate((name) => {
+    window.__runtimes.set(name);
+    window.dispatchEvent(new Event("focus"));
+  }, fixture);
   const claudeRow = dialog.locator('.remote-readiness li[data-id="claude"]');
   const upToDate = claudeRow.getByRole("button", { name: "Up to date" });
   const checkAgain = dialog.getByRole("button", { name: "Check again", exact: true });
@@ -531,6 +538,11 @@ try {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await dialog.getByRole("heading", { name: "Tools on this machine" }).waitFor();
   assert.equal(await fitsWidth(dialog.locator(".remote-readiness")), true);
+  assert.equal(await claudeRow.getByRole("button").count(), 0, "no update before the first local check finishes");
+  await page.evaluate(() => window.__runtimes.release());
+  await update.waitFor();
+  assert.equal(await dialog.getByRole("button", { name: /update Codex$/i }).count(), 0, "equal local and remote versions");
+  assert.equal(await dialog.getByRole("button", { name: /update OpenCode$/i }).count(), 0, "newer remote version");
   updatePlan = "held";
   await update.press("Enter");
   await actionText("Checking Claude Code…");
@@ -590,8 +602,26 @@ try {
   await actionButton("Close").click();
   await upToDate.waitFor();
   assert.equal(toolConfirmed, 2);
+  await setLocalRuntimes("noneInstalled");
+  await dialog.getByRole("button", { name: "Check and update Codex", exact: true }).waitFor();
+  assert.equal(await upToDate.isVisible(), true, "a local version change keeps the completed state");
+  assert.equal(await checkUpdate(dialog).count(), 0);
   await checkAgain.click();
+  await checkUpdate(dialog).waitFor();
+  assert.equal(await upToDate.count(), 0);
+  await checkUpdate(dialog).press("Enter");
+  await actionText("Claude Code is already up to date.");
+  await actionButton("Close").press("Enter");
+  await upToDate.waitFor();
+  assert.equal(await upToDate.isDisabled(), true);
+  assert.equal(toolConfirmed, 2);
+  await checkAgain.press("Enter");
+  await checkUpdate(dialog).waitFor();
+  assert.equal(await upToDate.count(), 0);
+  await checkUpdate(dialog).focus();
+  await setLocalRuntimes("newerClaude");
   await update.waitFor();
+  assert.ok(await focused(update), "changing an update label keeps focus");
   await page.setViewportSize(wideViewport);
   await page.emulateMedia({ reducedMotion: "no-preference" });
 
@@ -607,12 +637,32 @@ try {
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await settings.getByRole("link", { name: "Targets" }).click();
   const hostRow = settings.locator('.remote-folder-row[data-id="m1"]');
-  await hostRow.getByRole("button", { name: "lab", exact: true }).press("Enter");
-  assert.equal(await hostRow.locator('dt:text-is("SSH destination") + dd').textContent(),
+  const hostToggle = hostRow.getByRole("button", { name: "lab", exact: true });
+  const details = hostRow.locator(".remote-machine-details");
+  assert.equal(await details.isVisible(), false);
+  await hostToggle.press("Enter");
+  assert.equal(await details.locator('dt:text-is("SSH destination") + dd').textContent(),
     "dev@lab.example.invalid:2222");
-  await hostRow.getByText("/home/dev/code/second", { exact: true }).waitFor();
-  await hostRow.getByRole("button", { name: "Update Claude Code" }).waitFor();
-  await hostRow.getByRole("heading", { name: "Tools on this machine" }).waitFor();
+  await details.getByText("/home/dev/code/second", { exact: true }).waitFor();
+  const settingsUpdate = details.getByRole("button", { name: "Update Claude Code", exact: true });
+  await settingsUpdate.waitFor();
+  assert.equal(await details.getByRole("heading", { name: "Tools on this machine" }).count(), 0);
+  assert.equal(await details.evaluate((node) => getComputedStyle(node).borderTopWidth), "1px");
+  await settingsUpdate.focus();
+  await setLocalRuntimes("noneInstalled");
+  await checkUpdate(details).waitFor();
+  assert.ok(await focused(checkUpdate(details)), "Settings keeps focus when the update label changes");
+  await setLocalRuntimes("allReady");
+  await checkUpdate(details).waitFor({ state: "detached" });
+  assert.ok(await focused(hostToggle), "Settings focuses the machine when the action disappears");
+  assert.equal(await settingsUpdate.count(), 0);
+  await setLocalRuntimes("newerClaude");
+  await settingsUpdate.waitFor();
+  await setLocalRuntimes("unavailableFixture");
+  await settings.getByText("Couldn’t check your runtimes. Check again to continue.", { exact: true }).waitFor();
+  assert.equal(await settingsUpdate.isVisible(), true, "a failed local refresh keeps the last local versions");
+  await setLocalRuntimes("newerClaude");
+  await settings.getByText("Couldn’t check your runtimes. Check again to continue.", { exact: true }).waitFor({ state: "hidden" });
   assert.equal(await hostRow.getByRole("button", { name: "Check again", exact: true }).count(), 0);
   assert.equal(await hostRow.getByRole("button", { name: "Sign in Claude Code" }).count(), 0);
   assert.equal(await settings.locator('.remote-folder-row[data-id="m2"] .remote-readiness').count(), 0);
@@ -674,12 +724,10 @@ try {
 
   remoteTmux = true;
   // A saved SSH folder can have no remembered runtime when its catalogs haven't been confirmed.
-  const savedPrefs = await page.evaluate(() => {
+  await page.evaluate(() => {
     const key = Object.keys(localStorage).find((name) => name.startsWith("lunar.launch."));
-    const saved = localStorage.getItem(key);
-    const { remote } = JSON.parse(saved);
+    const { remote } = JSON.parse(localStorage.getItem(key));
     localStorage.setItem(key, JSON.stringify({ remote }));
-    return { key, saved };
   });
   confirmModels = false;
   await page.goto(app.url + "/?runtimes=noneInstalled");
@@ -698,7 +746,8 @@ try {
   assert.equal(checks, beforeRetry + 1);
   assert.equal(await start.isEnabled(), true);
   assert.equal(await retryCheck.count(), 0);
-  await page.evaluate(({ key, saved }) => localStorage.setItem(key, saved), savedPrefs);
+  // Remember the confirmed model and effort before reloading with the next check held.
+  await chooseOption(launcher, "#launch-effort", "high");
 
   holdReadiness = true;
   await page.goto(app.url + "/?runtimes=noneInstalled");
@@ -926,7 +975,7 @@ try {
   assert.deepEqual(sshWrites.slice(beforeOpen), Array(2).fill("/api/ssh/machines/m1/refresh")
     .concat("/api/ssh/machines/m1/runtimes/check"));
 
-  const addFolder = hostRow.getByRole("button", { name: "Add folder on this machine…" });
+  const addFolder = hostRow.getByRole("button", { name: "Add folder…", exact: true });
   await addFolder.press("Enter");
   await dialog.getByRole("heading", { name: "Add folder on this machine" }).waitFor();
   assert.equal(await ssh.inputValue(), "lab");
@@ -968,9 +1017,15 @@ try {
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
   assert.equal(await focused(addFolder), true);
+  await hostRow.getByText(third.path, { exact: true }).waitFor();
+  assert.equal(await fitsWidth(details), true);
+  assert.equal(await fitsWidth(settings.locator(".settings-content")), true);
+  const forget = (path) => hostRow.getByRole("button", { name: `Forget… ${path}`, exact: true });
+  const edge = (locator) => locator.evaluate((node) => node.getBoundingClientRect().right);
+  assert.equal(await forget(third.path).textContent(), "Forget…");
+  assert.equal(await edge(forget(third.path)), await edge(forget(target.path)));
   await page.setViewportSize(viewport);
   await page.emulateMedia({ reducedMotion: "no-preference" });
-  await hostRow.getByText(third.path, { exact: true }).waitFor();
   assert.equal(await hostRow.getByRole("list", { name: "Directories on this machine" }).getByRole("listitem").count(), 3);
   assert.equal(await settings.locator(".remote-folder-row").count(), 2);
 
@@ -983,19 +1038,19 @@ try {
     if (await menu.getAttribute("open") === null) await actions.press("Enter");
     await menu.getByRole("button", { name: label, exact: true }).click();
   };
-  await hostRow.getByRole("button", { name: `Forget ${target.path}…` }).press("Enter");
+  await forget(target.path).press("Enter");
   assert.equal(await focused(actionButton("Cancel")), true);
   await actionButton("Forget folder").click();
   await settings.getByText("Folder forgotten.", { exact: true }).waitFor();
   await hostRow.getByText(target.path, { exact: true }).waitFor({ state: "hidden" });
   assert.equal(await focused(toggle), true);
 
-  await hostRow.getByRole("button", { name: "Forget /home/dev/code/second…" }).press("Enter");
+  await forget("/home/dev/code/second").press("Enter");
   await actionButton("Forget folder").click();
   await hostRow.getByText("/home/dev/code/second", { exact: true }).waitFor({ state: "hidden" });
-  await hostRow.getByRole("button", { name: `Forget ${third.path}…` }).press("Enter");
+  await forget(third.path).press("Enter");
   await actionButton("Forget folder").click();
-  await hostRow.getByText("No folders on this machine.", { exact: true }).waitFor();
+  await hostRow.getByText("No folders yet.", { exact: true }).waitFor();
 
   await manage("Forget machine…");
   await actionDialog.getByRole("button", { name: "Forget machine", exact: true }).click();
