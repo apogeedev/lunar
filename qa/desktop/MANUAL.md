@@ -119,12 +119,15 @@ Build the app with `make app`, or for items 7 and 8 use the signed release.
     Click the link, verify the Remote file dialog shows the Linux path and file
     size, then click Download. If macOS asks for access to Downloads, choose
     Allow and record the prompt and the app it names. Check that the progress
-    indicator advances and the dialog reports where it saved the WAV. Open
-    Downloads in Finder, confirm the WAV has its original name and size, and
-    play it. With Downloads access denied for Lunar, retry and verify that the
-    dialog reports the permission problem and no new file appears in Downloads.
+    indicator advances, the dialog reports where it saved the WAV, and
+    Download becomes Open. Click Open and verify Finder selects the saved WAV.
+    Confirm the WAV has its original name and size, and play it. Link to a PDF
+    outside the remote folder, download it, and click Open. Verify that the PDF
+    opens in its default app. With Downloads access denied for Lunar, retry and
+    verify that the dialog reports the permission problem and no new file
+    appears in Downloads.
     Record whether the OS showed a prompt and which permission choices were
-    exercised. Remove the test WAV from Downloads when done.
+    exercised. Remove the test WAV and PDF from Downloads when done.
 
 ## Results
 

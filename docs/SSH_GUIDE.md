@@ -128,7 +128,9 @@ launch it.
 
 Remote conversation file links open supported text in a read-only viewer within
 the machine’s registered folders. In **Remote file**, choose **Download** to
-save a copy in the Mac’s Downloads folder. Regular files up to 1 GiB can be
+save a copy in the Mac’s Downloads folder. Once the copy is saved, **Download**
+becomes **Open**. You can use **Open** to open the local copy until you close
+the dialog. Regular files up to 1 GiB can be
 downloaded, including files outside the machine’s registered folders. The
 dialog shows the resolved path and flags files outside those folders before
 you save. Downloads keep the filename and add a number if it’s already taken.

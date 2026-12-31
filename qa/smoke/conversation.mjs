@@ -850,14 +850,21 @@ try {
       const data = await (await route.fetch()).json();
       await route.fulfill({ json: { ...data, run: { ...data.run, remote: { machine: "machine-1", cwd: "/srv/project" } } } });
     });
-    let localOpens = 0;
+    const localOpens = [];
+    let openReply = { status: 204 };
+    let pendingOpen;
     let release;
     let refusal;
     let downloadReply;
     let pendingDownload;
     const downloads = [];
     const reads = [];
-    remote.on("request", (request) => { if (request.url().endsWith("/api/files/open")) localOpens++; });
+    await remote.route("**/api/files/open", async (route) => {
+      const request = route.request();
+      localOpens.push({ body: request.postDataJSON(), session: request.headers()["x-lunar-session"] });
+      if (!openReply) await new Promise((done) => { pendingOpen = done; });
+      return route.fulfill(openReply);
+    });
     await remote.route("**/api/files/read", async (route) => {
       const request = route.request();
       const body = request.postDataJSON();
@@ -909,7 +916,7 @@ try {
     await reader.getByText(path, { exact: true }).waitFor();
     await source.waitFor();
     check("a remote link uses the guarded reader with the original target and run", reads[0].session &&
-      JSON.stringify(reads[0].body) === JSON.stringify({ target, run }) && localOpens === 0);
+      JSON.stringify(reads[0].body) === JSON.stringify({ target, run }) && localOpens.length === 0);
     check("the modal identifies the machine and full path", await reader.getByText("Fixture Linux", { exact: true }).isVisible());
     check("the source stays inert and has lexical highlighting", await source.locator("code").textContent() === text &&
       await source.locator(".source-keyword").count() > 0 && await source.locator("img").count() === 0 &&
@@ -966,12 +973,59 @@ try {
     check("the outside file's size and warning appear before any download", await reader.getByText("2 KiB").isVisible() &&
       await reader.getByText("Outside this machine's registered folders").isVisible() &&
       await fileLink("Download").isEnabled() && downloads.length === 0);
-    downloadReply = '{"received":0,"size":2048}\n{"received":2048,"size":2048}\n{"path":"/Users/fixture/Downloads/recording.wav"}\n';
-    await fileLink("Download").click();
-    await reader.getByText("Saved to /Users/fixture/Downloads/recording.wav").waitFor();
+    const savedPath = "/Users/fixture/Downloads/recording 2.wav";
+    const recordingReply = '{"received":0,"size":2048}\n{"received":2048,"size":2048}\n' +
+      JSON.stringify({ path: savedPath }) + "\n";
+    downloadReply = recordingReply;
+    const downloadButton = await fileLink("Download").elementHandle();
+    await fileLink("Download").focus();
+    await remote.keyboard.press("Enter");
+    const savedMessage = reader.getByText("Saved to " + savedPath, { exact: true });
+    await savedMessage.waitFor();
     check("download uses the app session, inspected version, original link and run",
       downloads[0].headers["x-lunar-session"] && downloads[0].headers["if-match"] === '"fixture"' &&
       JSON.stringify(downloads[0].body) === JSON.stringify({ target: recording, run }));
+    const openButton = fileLink("Open");
+    check("Open replaces Download on the same focused button", await focused(openButton) &&
+      await openButton.evaluate((node, original) => node === original, downloadButton));
+    // Exercise the second click even when the download has already finished.
+    await openButton.dispatchEvent("click", { detail: 2 });
+    check("saving leaves the copy unopened even if the second click arrives after saving", localOpens.length === 0 && downloads.length === 1);
+
+    openReply = null;
+    await openButton.click();
+    if (!await until(() => pendingOpen)) throw new Error("the open request did not arrive");
+    check("Open is disabled while opening the exact saved copy", await openButton.isDisabled() &&
+      localOpens.length === 1 && localOpens[0].session &&
+      JSON.stringify(localOpens[0].body) === JSON.stringify({ target: savedPath, saved: true }) &&
+      downloads.length === 1);
+    openReply = { status: 204 };
+    pendingOpen();
+    check("Open is available again and the saved path stays visible",
+      await until(() => openButton.isEnabled()) && await savedMessage.isVisible());
+
+    openReply = { status: 500, json: { error: "internal" } };
+    await openButton.click();
+    await reader.getByText("Couldn’t open that file. Try again.").waitFor();
+    check("an open failure leaves Open available", await openButton.isEnabled() &&
+      localOpens.length === 2 && downloads.length === 1);
+
+    openReply = { status: 404, json: { error: "file_not_found" } };
+    await openButton.click();
+    await reader.getByText("The saved copy is no longer in Downloads. You can download it again.").waitFor();
+    check("a missing copy makes Download available again", await fileLink("Download").isEnabled() &&
+      localOpens.length === 3 && downloads.length === 1);
+    await fileLink("Download").dblclick();
+    await savedMessage.waitFor();
+    check("double-clicking Download saves the missing copy again without opening it",
+      await openButton.isEnabled() && downloads.length === 2 && localOpens.length === 3);
+    await fileLink("Close").click();
+    await reader.waitFor({ state: "detached" });
+
+    await startRead("recording");
+    await reader.getByText("No preview", { exact: true }).waitFor();
+    check("reopening the same remote file starts with Download", await until(() => fileLink("Download").isEnabled()) &&
+      await openButton.count() === 0 && downloads.length === 2);
     await fileLink("Close").click();
 
     await startRead("large text");

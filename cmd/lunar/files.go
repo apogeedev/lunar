@@ -26,19 +26,32 @@ import (
 	"github.com/apogeedev/lunar/internal/runs"
 )
 
-// registerFiles opens the local files that Markdown links to, for the app page
-// only. By default the run's own and registered folders are allowed. The page
-// can explicitly allow an outside file for one request. Relative targets still
-// start from the run's folder, and remote runs are refused.
+// registerFiles opens local Markdown links and saved copies for the app page
+// only. Links default to the run's own and registered folders. The page can
+// explicitly allow an outside file for one request. Relative targets start
+// from the run's folder, and remote runs are refused.
 func registerFiles(mux *http.ServeMux, app appSession, store *board.Store, agents *runs.Manager, opener *fileopen.Opener) {
 	mux.HandleFunc("POST /api/files/open", app.guarded(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Target  string `json:"target"`
 			Run     string `json:"run"`
 			Outside bool   `json:"outside"`
+			Saved   bool   `json:"saved"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(&in); err != nil {
 			writeError(w, board.ErrInvalid)
+			return
+		}
+		if in.Saved {
+			if in.Run != "" || in.Outside {
+				writeError(w, board.ErrInvalid)
+				return
+			}
+			if err := opener.OpenSaved(r.Context(), in.Target); err != nil {
+				writeError(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		var base string

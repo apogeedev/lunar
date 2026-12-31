@@ -134,6 +134,15 @@ func TestOpenFileAPI(t *testing.T) {
 	check("outside via relative path", "token", openBody("../"+filepath.Base(filepath.Dir(file["elsewhere"]))+"/a.md", run.ID, &outside), http.StatusNoContent, "", file["elsewhere"])
 	check("outside via symlink", "token", openBody("out.md", run.ID, &outside), http.StatusNoContent, "", file["elsewhere"])
 	check("ordinary open after override", "token", body(file["elsewhere"], run.ID), http.StatusForbidden, "file_not_allowed")
+	savedBody := fmt.Sprintf(`{"target":%q,"saved":true}`, file["elsewhere"])
+	check("saved file outside registered folders", "token", savedBody, http.StatusNoContent, "", file["elsewhere"])
+	check("saved file with no token", "", savedBody, http.StatusForbidden, "no_session")
+	check("missing saved file", "token", fmt.Sprintf(`{"target":%q,"saved":true}`, file["elsewhere"]+"x"), http.StatusNotFound, "file_not_found")
+	check("relative saved file", "token", `{"target":"a.md","saved":true}`, http.StatusBadRequest, "invalid")
+	check("saved file with a run", "token", fmt.Sprintf(`{"target":%q,"saved":true,"run":%q}`, file["elsewhere"], run.ID), http.StatusBadRequest, "invalid")
+	check("saved file with outside true", "token", fmt.Sprintf(`{"target":%q,"saved":true,"outside":true}`, file["elsewhere"]), http.StatusBadRequest, "invalid")
+	check("saved file with outside false", "token", fmt.Sprintf(`{"target":%q,"saved":true,"outside":false}`, file["elsewhere"]), http.StatusNoContent, "", file["elsewhere"])
+	check("ordinary open after saved file", "token", body(file["elsewhere"], ""), http.StatusForbidden, "file_not_allowed")
 	check("outside with no token", "", openBody(file["elsewhere"], run.ID, &outside), http.StatusForbidden, "no_session")
 	check("outside with wrong token", "other", openBody(file["elsewhere"], run.ID, &outside), http.StatusForbidden, "no_session")
 	check("outside with unknown run", "token", openBody(file["elsewhere"], "none", &outside), http.StatusNotFound, "run_not_found")
@@ -148,6 +157,7 @@ func TestOpenFileAPI(t *testing.T) {
 	opener.OS = "linux"
 	check("other system", "token", body(file["registered"], ""), http.StatusNotImplemented, "open_unsupported")
 	check("outside on other system", "token", openBody(file["elsewhere"], "", &outside), http.StatusNotImplemented, "open_unsupported")
+	check("saved file on other system", "token", savedBody, http.StatusNotImplemented, "open_unsupported")
 }
 
 // A remote run's links name files on its machine. None of them is opened here,

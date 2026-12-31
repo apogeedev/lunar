@@ -309,7 +309,9 @@ ignored.
 
 Remote conversation links open **Remote file**. **Download** saves a copy in
 the Mac’s Downloads folder, with a number added if the filename is already
-taken. The limit is 1 GiB per file. The dialog shows the resolved path and warns
+taken. Once the copy is saved, **Download** becomes **Open**. You can use
+**Open** to open the saved copy until you close the dialog. The limit is
+1 GiB per file. The dialog shows the resolved path and warns
 when the file is outside the remote machine’s registered folders. You can
 download such files, while text previews are confined to registered folders.
 

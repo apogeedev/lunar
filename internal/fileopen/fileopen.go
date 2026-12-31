@@ -81,18 +81,50 @@ func run(ctx context.Context, program string, args ...string) error {
 // is true for this request. A relative target requires an absolute base. A line
 // number in target is ignored.
 func (o *Opener) Open(ctx context.Context, target, base string, roots []string, allowOutside bool) error {
+	return o.open(ctx, target, base, roots, allowOutside, false)
+}
+
+// OpenSaved opens a regular file at its literal absolute path.
+func (o *Opener) OpenSaved(ctx context.Context, path string) error {
+	return o.open(ctx, path, "", nil, true, true)
+}
+
+func (o *Opener) open(ctx context.Context, target, base string, roots []string, allowOutside, saved bool) error {
 	// Elsewhere `open` can be another program.
 	if o.OS != "darwin" {
 		return ErrUnsupported
 	}
-	path, err := resolve(target, base)
+	path := target
+	stat := os.Stat
+	if saved {
+		if !filepath.IsAbs(path) || !valid(path) {
+			return ErrInvalid
+		}
+		stat = os.Lstat
+	} else {
+		var err error
+		path, err = resolve(target, base)
+		if err != nil {
+			return err
+		}
+		if !allowOutside && !within(path, roots) {
+			return ErrNotAllowed
+		}
+	}
+	info, err := stat(path)
+	if saved && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+		return ErrNotFound
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("check linked file: %w", err)
 	}
-	if !allowOutside && !within(path, roots) {
-		return ErrNotAllowed
+	if saved && !info.Mode().IsRegular() {
+		return ErrNotFound
 	}
-	how, err := flags(path)
+	how, err := flags(path, info)
+	if saved && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return err
 	}
@@ -169,11 +201,7 @@ func within(path string, roots []string) bool {
 
 // flags returns the options with which `open` shows path without running it:
 // none for the default app, -t for the text editor, -R to select it in Finder.
-func flags(path string) ([]string, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("check linked file: %w", err)
-	}
+func flags(path string, info fs.FileInfo) ([]string, error) {
 	// Checked before reading, which would block on a named pipe.
 	if !info.Mode().IsRegular() {
 		return []string{"-R"}, nil

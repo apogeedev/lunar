@@ -89,6 +89,54 @@ func TestOpenOutside(t *testing.T) {
 	}
 }
 
+func TestOpenSaved(t *testing.T) {
+	dir := tree(t, map[string]string{
+		"Downloads/a%20b.pdf": "", "Downloads/notes:12": "text",
+		"Downloads/missing copy.pdf": "", "Downloads/recording 2.wav": "WAVE\x00",
+	})
+	downloads := filepath.Join(dir, "Downloads")
+	if err := os.Symlink(downloads, filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(downloads, "a%20b.pdf"), filepath.Join(downloads, "link.pdf")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		want []string
+		err  error
+	}{
+		{downloads + "/a%20b.pdf", []string{downloads + "/a%20b.pdf"}, nil},
+		{downloads + "/notes:12", []string{"-t", downloads + "/notes:12"}, nil},
+		{downloads + "/recording 2.wav", []string{"-R", downloads + "/recording 2.wav"}, nil},
+		{dir + "/alias/a%20b.pdf", []string{dir + "/alias/a%20b.pdf"}, nil},
+		{downloads + "/missing%20copy.pdf", nil, ErrNotFound},
+		{downloads + "/a%20b.pdf:12", nil, ErrNotFound},
+		{downloads + "/link.pdf", nil, ErrNotFound},
+		{downloads, nil, ErrNotFound},
+		{"a%20b.pdf", nil, ErrInvalid},
+		{downloads + "/bad\x00.pdf", nil, ErrInvalid},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			var got []string
+			o := Opener{OS: "darwin", Run: func(ctx context.Context, args ...string) error {
+				if _, bounded := ctx.Deadline(); !bounded {
+					t.Error("open runs without a time limit")
+				}
+				if got != nil {
+					t.Error("open runs twice")
+				}
+				got = args
+				return nil
+			}}
+			err := o.OpenSaved(t.Context(), tc.path)
+			if !errors.Is(err, tc.err) || !slices.Equal(got, tc.want) {
+				t.Errorf("ran %q, %v; want %q, %v", got, err, tc.want, tc.err)
+			}
+		})
+	}
+}
+
 func TestAllowedFolders(t *testing.T) {
 	dir := tree(t, map[string]string{
 		"project/a.md": "", "project/..notes.md": "", "project-old/a.md": "", "outside.md": "", "other/b.md": "",

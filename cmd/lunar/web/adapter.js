@@ -299,6 +299,10 @@ export async function openFile(target, run, outside) {
   await session("/api/files/open", jsonAs("POST", { target, run, outside }));
 }
 
+export async function openSavedFile(path) {
+  await session("/api/files/open", jsonAs("POST", { target: path, saved: true }));
+}
+
 function remoteFileRequest(action, target, run, signal, headers = {}) {
   const options = json({ target, run });
   return session("/api/files/" + action, {

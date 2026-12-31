@@ -1,4 +1,4 @@
-import { downloadRemoteFile, inspectRemoteFile, pageSignal, readRemoteFile } from "./adapter.js";
+import { downloadRemoteFile, inspectRemoteFile, openSavedFile, pageSignal, readRemoteFile } from "./adapter.js";
 import { button, dismissOutside, el } from "./dom.js";
 import { linkedLine } from "./transcript.js";
 
@@ -86,7 +86,7 @@ export function showRemoteFile({ run, target, machine, restoreFocus, onClose }) 
   const outside = el("p", { class: "remote-file-outside", hidden: "" }, "Outside this machine's registered folders");
   const downloadStatus = el("p", { class: "remote-file-status", role: "status" });
   const progress = el("progress", { "aria-label": "Download progress", hidden: "" });
-  let file, details, previewError, inspectError;
+  let file, details, previewError, inspectError, savedPath;
 
   function showPreviewError() {
     if (!previewError) return;
@@ -119,7 +119,37 @@ export function showRemoteFile({ run, target, machine, restoreFocus, onClose }) 
     }
   }
 
-  const download = button("Download", { disabled: "" }, async () => {
+  async function openSaved() {
+    download.disabled = true;
+    downloadStatus.textContent = "Saved to " + savedPath;
+    try {
+      await openSavedFile(savedPath);
+    } catch (error) {
+      if (!dialog.open || signal.aborted) return;
+      if (error.code === "file_not_found") {
+        savedPath = null;
+        download.textContent = "Download";
+        downloadStatus.textContent = "The saved copy is no longer in Downloads. You can download it again.";
+      } else {
+        downloadStatus.textContent = error.code === "open_unsupported"
+          ? "Opening files is not supported on this system."
+          : "Couldn’t open that file. Try again.";
+      }
+    } finally {
+      if (dialog.open && !signal.aborted) download.disabled = false;
+    }
+  }
+
+  const download = button("Download", { disabled: "" }, async (event) => {
+    if (savedPath) {
+      if (event.detail <= 1) await openSaved();
+      return;
+    }
+    // Disabling Download can blur it. Restore focus only if it hasn't moved
+    // to another control during the transfer.
+    let restore = document.activeElement === download;
+    const focusMoved = (event) => { if (event.target !== download) restore = false; };
+    dialog.addEventListener("focusin", focusMoved);
     download.disabled = true;
     progress.hidden = false;
     progress.max = Math.max(1, details.size);
@@ -127,10 +157,14 @@ export function showRemoteFile({ run, target, machine, restoreFocus, onClose }) 
     downloadStatus.textContent = "Downloading…";
     try {
       const saved = await downloadRemoteFile(target, run.id, details.tag, signal, (received) => {
+        if (!dialog.open || signal.aborted) return;
         progress.value = received;
         downloadStatus.textContent = `Downloading… ${fileSize(received)} of ${fileSize(details.size)}`;
       });
-      if (dialog.open && !signal.aborted) downloadStatus.textContent = "Saved to " + saved;
+      if (!dialog.open || signal.aborted) return;
+      savedPath = saved;
+      download.textContent = "Open";
+      downloadStatus.textContent = "Saved to " + savedPath;
     } catch (error) {
       if (!dialog.open || signal.aborted) return;
       downloadStatus.textContent = Object.hasOwn(DOWNLOAD_ERRORS, error.code)
@@ -143,8 +177,12 @@ export function showRemoteFile({ run, target, machine, restoreFocus, onClose }) 
         await inspect();
       }
     } finally {
-      progress.hidden = true;
-      download.disabled = !details;
+      dialog.removeEventListener("focusin", focusMoved);
+      if (dialog.open && !signal.aborted) {
+        progress.hidden = true;
+        download.disabled = !details;
+        if (savedPath && restore) download.focus();
+      }
     }
   });
   async function copy(key, success, failure) {
