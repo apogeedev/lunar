@@ -31,6 +31,8 @@ try {
   await page.route("**/api/runtimes", (route) => route.fulfill({ json: FIXTURES.allReady() }));
   const indicator = page.locator("#desktop-update");
   const popup = page.locator("#desktop-update-notice");
+  const heading = popup.locator(".desktop-update-heading");
+  const message = popup.locator("#desktop-update-message");
   const update = popup.getByRole("button", { name: "Update", exact: true });
   const dismiss = popup.getByRole("button", { name: "Dismiss update notice" });
   const announcement = page.locator("#desktop-update-status");
@@ -137,7 +139,7 @@ try {
   check("focus bursts coalesce during debounce and an in-flight read", count("GET") === checksBeforeReady + 1);
   check("ready status shows both controls and announces the version without shifting focus or opening a modal",
     await dialog.isHidden() && await popup.isVisible()
-    && await popup.locator("p").textContent() === "v2.2.10 is ready to update"
+    && await heading.textContent() === "Update ready" && await message.textContent() === "v2.2.10"
     && await announcement.getAttribute("role") === "status"
     && await announcement.textContent() === "v2.2.10 is ready to update"
     && await search.evaluate((node) => node === document.activeElement));
@@ -150,54 +152,96 @@ try {
     return footer.bottom === nav.getBoundingClientRect().bottom && popup.bottom + 8 === footer.top;
   });
   check("the notice and footer sit at the bottom without any agents", await pinned());
-  const message = popup.locator("p");
-  const checkNoticeLayout = async (width, version) => {
-    const layout = await popup.evaluate((node) => {
+  const checkNoticeLayout = async (width, version, truncated = false) => {
+    const narrow = width <= 640;
+    const layout = await popup.evaluate((node, margin) => {
       const box = node.getBoundingClientRect();
       const nav = node.parentElement;
       const sidebar = nav.getBoundingClientRect();
-      const { marginLeft, marginRight } = getComputedStyle(node);
-      const range = document.createRange();
-      range.selectNodeContents(node.querySelector("p"));
-      const text = range.getBoundingClientRect();
-      const buttons = [...node.querySelectorAll("button")];
+      const textLayout = (selector) => {
+        const line = node.querySelector(selector);
+        const frame = line.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(line);
+        const text = range.getBoundingClientRect();
+        const { overflowX, textOverflow } = getComputedStyle(line);
+        const singleLine = line.scrollHeight <= line.clientHeight
+          && frame.top >= box.top && frame.bottom <= box.bottom;
+        return {
+          fits: singleLine && range.getClientRects().length === 1 && text.width > 0
+            && text.left >= frame.left && text.right <= frame.right && line.scrollWidth <= line.clientWidth,
+          ellipsis: singleLine && line.scrollWidth > line.clientWidth
+            && overflowX === "hidden" && textOverflow === "ellipsis",
+        };
+      };
+      const mark = node.querySelector(".desktop-update-mark").getBoundingClientRect();
+      const [dismiss, action] = node.querySelectorAll("button");
+      const actionBox = action.getBoundingClientRect();
+      const style = getComputedStyle(node);
+      const inset = parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth);
       return {
-        singleLine: range.getClientRects().length === 1 && text.width > 0
-          && text.left >= box.left && text.right <= box.right,
-        fitsViewport: box.left >= sidebar.left && box.right <= document.documentElement.clientWidth
+        heading: textLayout(".desktop-update-heading"),
+        version: textLayout("#desktop-update-message"),
+        markWidth: mark.width,
+        fillsSidebar: box.left === sidebar.left + margin && box.right === sidebar.left + nav.clientWidth - margin
           && box.top >= 0 && box.bottom <= document.documentElement.clientHeight
-          && document.documentElement.scrollWidth === document.documentElement.clientWidth
-          && box.width >= nav.clientWidth - parseFloat(marginLeft) - parseFloat(marginRight),
-        // A bounding box still extends past the edge when the sidebar clips it.
-        spills: box.right > sidebar.right && node.contains(document.elementFromPoint(
-          (box.right + sidebar.right) / 2, (box.top + box.bottom) / 2,
-        )),
-        buttonsHit: buttons.every((button) => {
+          && document.documentElement.scrollWidth === document.documentElement.clientWidth,
+        fullAction: actionBox.left === box.left + inset && actionBox.right === box.right - inset
+          && actionBox.height === 26,
+        buttonsHit: [dismiss, action].every((button) => {
           const rect = button.getBoundingClientRect();
           const y = (rect.top + rect.bottom) / 2;
           return [rect.left + 1, rect.right - 1].every((x) => button.contains(document.elementFromPoint(x, y)));
         }),
       };
-    });
-    const label = `at ${width}px, v${version}`;
-    check(`${label} shows the whole message on one line`, layout.singleLine);
-    check(`${label} fits the viewport and fills at least the sidebar between its margins`, layout.fitsViewport);
-    check(`${label} overlays the page with both buttons reachable`, layout.spills && layout.buttonsHit);
+    }, narrow ? 6 : 8);
+    const label = `at ${width}px with ${truncated ? "a long version" : `v${version}`}`;
+    check(`${label}, the title fits on one line and the version ${truncated ? "ends in an ellipsis" : "fits on one line"}`,
+      layout.heading.fits && (truncated ? layout.version.ellipsis : layout.version.fits));
+    check(`${label}, the notice fills the sidebar between its margins without horizontal scrolling`, layout.fillsSidebar);
+    check(`${label}, the mark is ${narrow ? "hidden" : "30px wide"} and both buttons are reachable`,
+      layout.markWidth === (narrow ? 0 : 30) && layout.fullAction && layout.buttonsHit);
   };
   if (shots) mkdirSync(shots, { recursive: true });
+  const background = (button) => button.evaluate((node) => getComputedStyle(node).backgroundColor);
+  const hasFocusRing = (button, color) => button.evaluate((node, expectedColor) => {
+    const { outlineColor, outlineOffset, outlineStyle, outlineWidth } = getComputedStyle(node);
+    const card = node.closest(".desktop-update-notice").getBoundingClientRect();
+    const rect = node.getBoundingClientRect();
+    return node.matches(":focus-visible") && outlineStyle === "solid" && outlineColor === expectedColor
+      && outlineOffset === "1px" && outlineWidth === "2px"
+      && rect.left - 3 >= card.left && rect.right + 3 <= card.right
+      && rect.top - 3 >= card.top && rect.bottom + 3 <= card.bottom;
+  }, color);
   for (const width of [720, 620]) {
     await page.setViewportSize({ width, height: 600 });
     await checkNoticeLayout(width, "2.2.10");
     if (shots) await page.screenshot({ path: join(shots, `desktop-update-${width}.png`) });
+    const work = await background(update);
+    await update.hover();
+    const updateHover = await background(update);
+    await dismiss.hover();
+    check(`at ${width}px, Update and dismiss use their hover fills`,
+      updateHover === "rgb(70, 102, 80)" && await background(dismiss) === "rgb(227, 221, 206)");
+    await page.mouse.move(width - 1, 0);
+    await update.focus();
+    await page.keyboard.press("Shift+Tab");
+    const dismissRing = await hasFocusRing(dismiss, work);
+    await page.keyboard.press("Tab");
+    check(`at ${width}px, both keyboard focus rings fit inside the notice`, dismissRing && await hasFocusRing(update, work));
+    await search.focus();
   }
-  await refresh(ready("first", undefined, "10.20.30"));
-  await until(async () => (await message.textContent()) === "v10.20.30 is ready to update");
-  for (const width of [720, 620]) {
-    await page.setViewportSize({ width, height: 600 });
-    await checkNoticeLayout(width, "10.20.30");
+  const longVersion = "10.20.30-prerelease.12345678901234567890";
+  for (const version of ["10.20.30", longVersion]) {
+    await refresh(ready("first", undefined, version));
+    await until(async () => (await message.textContent()) === `v${version}`);
+    for (const width of [720, 620]) {
+      await page.setViewportSize({ width, height: 600 });
+      await checkNoticeLayout(width, version, version === longVersion);
+    }
   }
   await refresh(ready("first"));
-  await until(async () => (await message.textContent()) === "v2.2.10 is ready to update");
+  await until(async () => (await message.textContent()) === "v2.2.10");
   const runs = Array.from({ length: 30 }, (_, i) => ({
     id: `run-${i}`, cardId: "fixture-card", runtime: "codex", state: "live", activity: "idle",
   }));
@@ -210,7 +254,7 @@ try {
     const sidebar = node.parentElement.getBoundingClientRect();
     const rail = node.parentElement.querySelector(".live-agents");
     rail.scrollTop = rail.scrollHeight;
-    return box.left >= sidebar.left && box.right <= document.documentElement.clientWidth
+    return box.left >= sidebar.left && box.right <= sidebar.right
       && node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight
       && rail.getBoundingClientRect().bottom <= box.top && rail.scrollTop > 0;
   });
@@ -333,7 +377,7 @@ try {
   await refresh(ready("fifth", undefined, "2.2.12"));
   await popup.waitFor();
   check("the next focus check after expiry shows the latest version",
-    await popup.locator("p").textContent() === "v2.2.12 is ready to update");
+    await message.textContent() === "v2.2.12");
   await update.focus();
   assert.equal(await update.evaluate((node) => node === document.activeElement), true);
   await refresh(null);

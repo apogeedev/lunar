@@ -63,7 +63,7 @@ nav {
   flex: 0 0 200px;
   flex-direction: column;
   min-width: 0;
-  overflow: visible clip;
+  overflow: hidden;
   background: var(--band);
   border-right: 1px solid var(--line);
 }
@@ -140,27 +140,25 @@ nav a .count { flex: none; margin-left: auto; }
 .rail-item[aria-current="page"] svg { color: var(--work); opacity: 1; }
 
 .desktop-update-notice {
-  --notice-inline-margin: 8px;
-  position: relative;
-  z-index: 2;
   display: grid;
   flex: none;
-  align-self: flex-start;
-  width: max-content;
-  min-width: calc(100% - 2 * var(--notice-inline-margin));
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: start;
-  gap: 6px;
-  margin: auto var(--notice-inline-margin) 8px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin: auto 8px 8px;
   padding: 8px;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 8px;
   background: var(--card);
+  box-shadow: 0 1px 1px rgb(48 57 49 / 0.04), 0 4px 12px rgb(48 57 49 / 0.08);
 }
 .desktop-update-notice[hidden] { display: none; }
-.desktop-update-notice p { font-size: 12px; font-weight: 600; white-space: nowrap; }
-.desktop-update-notice .icon-button { font-size: 16px; line-height: 1; }
-.desktop-update-notice .primary { justify-self: start; padding: 3px 8px; font-size: 12px; }
+.desktop-update-row { display: flex; align-items: flex-start; gap: 8px; }
+.desktop-update-mark { display: grid; flex: none; place-items: center; width: 30px; height: 30px; border-radius: 6px; background: var(--band); }
+.desktop-update-text { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: 1px; }
+.desktop-update-heading { font-size: 12px; line-height: 16px; font-weight: 600; white-space: nowrap; }
+.desktop-update-notice .mono { overflow: hidden; color: var(--muted); font-size: 10.5px; line-height: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.desktop-update-notice .icon-button { width: 20px; height: 20px; margin: -2px -2px 0 0; }
+.desktop-update-notice .primary { height: 26px; padding: 0; border: 0; border-radius: 5px; font-family: inherit; font-size: 12px; line-height: 26px; font-weight: 600; }
 .desktop-update-notice .primary:hover { background: var(--work-text); }
 
 .build { display: flex; flex: none; align-items: center; gap: 6px; height: 34px; margin-top: auto; padding: 0 14px; border-top: 1px solid var(--line); color: var(--muted); }
@@ -693,7 +691,10 @@ dialog.card-detail {
 @media (max-width: 640px) {
   nav { flex-basis: 128px; }
   nav a { gap: 6px; padding: 0 6px; }
-  .desktop-update-notice { --notice-inline-margin: 6px; padding: 6px; }
+  .desktop-update-notice { gap: 6px; margin-inline: 6px; padding: 6px; }
+  .desktop-update-row { gap: 0; }
+  .desktop-update-mark { display: none; }
+  .desktop-update-heading { font-size: 11.5px; }
   .build:has(#desktop-update:not([hidden])) { gap: 4px; padding-inline: 8px; }
 }
 

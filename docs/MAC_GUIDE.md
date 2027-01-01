@@ -51,9 +51,9 @@ brew upgrade apogeedev/tap/lunar && lunar-install
 ```
 
 When Homebrew has downloaded an update that Lunar can install, the sidebar
-shows the ready version. Select **Update** to review the installation. Select
-**×** to hide the notice for 72 hours. The download icon stays available while
-the update is ready.
+shows an **Update ready** card with the version. Select **Update** to review the
+installation. Select the X to hide the notice for 72 hours. The download icon
+stays available while the update is ready.
 
 To uninstall, quit Lunar and move the copied **Lunar.app** to the Trash. Then
 remove the Homebrew installation separately:

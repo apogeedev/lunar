@@ -21,8 +21,23 @@
     </a>
     <p id="desktop-update-status" class="visually-hidden" role="status"></p>
     <div id="desktop-update-notice" class="desktop-update-notice" hidden>
-      <p id="desktop-update-message"></p>
-      <button id="desktop-update-dismiss" type="button" class="icon-button" aria-label="Dismiss update notice">×</button>
+      <div class="desktop-update-row">
+        <div class="desktop-update-mark" aria-hidden="true">
+          <svg viewBox="0 0 48 48" width="20" height="20">
+            <path fill="var(--work)" d="M21.77 8.29A14.26 14.26 0 1 0 37.14 25.81A11.66 11.66 0 0 1 21.77 8.29Z"/>
+            <circle cx="37.5" cy="9" r="2.25" fill="var(--review)"/>
+            <rect x="4.5" y="39" width="39" height="3" rx="1.5" fill="var(--work)" fill-opacity=".75"/>
+            <rect x="10.6" y="44.6" width="26.8" height="2.7" rx="1.35" fill="var(--work)" fill-opacity=".4"/>
+          </svg>
+        </div>
+        <div class="desktop-update-text">
+          <p class="desktop-update-heading">Update ready</p>
+          <p id="desktop-update-message" class="mono"></p>
+        </div>
+        <button id="desktop-update-dismiss" type="button" class="icon-button" aria-label="Dismiss update notice">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
       <button id="desktop-update-action" type="button" class="primary" aria-haspopup="dialog">Update</button>
     </div>
     <footer class="build">

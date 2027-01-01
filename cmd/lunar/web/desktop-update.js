@@ -30,8 +30,9 @@ export function initDesktopUpdate({ openDialog }) {
     opener.hidden = !offer;
     notice.hidden = !showNotice;
     if (showNotice) {
-      const text = `v${offer.version} is ready to update`;
-      if (message.textContent !== text) message.textContent = text;
+      const version = `v${offer.version}`;
+      if (message.textContent !== version) message.textContent = version;
+      const text = `${version} is ready to update`;
       if (!announced.has(offer.version)) {
         announcement.textContent = text;
         announced.add(offer.version);
