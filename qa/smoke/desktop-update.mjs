@@ -150,10 +150,54 @@ try {
     return footer.bottom === nav.getBoundingClientRect().bottom && popup.bottom + 8 === footer.top;
   });
   check("the notice and footer sit at the bottom without any agents", await pinned());
-  if (shots) {
-    mkdirSync(shots, { recursive: true });
-    await page.screenshot({ path: join(shots, "desktop-update-720.png") });
+  const message = popup.locator("p");
+  const checkNoticeLayout = async (width, version) => {
+    const layout = await popup.evaluate((node) => {
+      const box = node.getBoundingClientRect();
+      const nav = node.parentElement;
+      const sidebar = nav.getBoundingClientRect();
+      const { marginLeft, marginRight } = getComputedStyle(node);
+      const range = document.createRange();
+      range.selectNodeContents(node.querySelector("p"));
+      const text = range.getBoundingClientRect();
+      const buttons = [...node.querySelectorAll("button")];
+      return {
+        singleLine: range.getClientRects().length === 1 && text.width > 0
+          && text.left >= box.left && text.right <= box.right,
+        fitsViewport: box.left >= sidebar.left && box.right <= document.documentElement.clientWidth
+          && box.top >= 0 && box.bottom <= document.documentElement.clientHeight
+          && document.documentElement.scrollWidth === document.documentElement.clientWidth
+          && box.width >= nav.clientWidth - parseFloat(marginLeft) - parseFloat(marginRight),
+        // A bounding box still extends past the edge when the sidebar clips it.
+        spills: box.right > sidebar.right && node.contains(document.elementFromPoint(
+          (box.right + sidebar.right) / 2, (box.top + box.bottom) / 2,
+        )),
+        buttonsHit: buttons.every((button) => {
+          const rect = button.getBoundingClientRect();
+          const y = (rect.top + rect.bottom) / 2;
+          return [rect.left + 1, rect.right - 1].every((x) => button.contains(document.elementFromPoint(x, y)));
+        }),
+      };
+    });
+    const label = `at ${width}px, v${version}`;
+    check(`${label} shows the whole message on one line`, layout.singleLine);
+    check(`${label} fits the viewport and fills at least the sidebar between its margins`, layout.fitsViewport);
+    check(`${label} overlays the page with both buttons reachable`, layout.spills && layout.buttonsHit);
+  };
+  if (shots) mkdirSync(shots, { recursive: true });
+  for (const width of [720, 620]) {
+    await page.setViewportSize({ width, height: 600 });
+    await checkNoticeLayout(width, "2.2.10");
+    if (shots) await page.screenshot({ path: join(shots, `desktop-update-${width}.png`) });
   }
+  await refresh(ready("first", undefined, "10.20.30"));
+  await until(async () => (await message.textContent()) === "v10.20.30 is ready to update");
+  for (const width of [720, 620]) {
+    await page.setViewportSize({ width, height: 600 });
+    await checkNoticeLayout(width, "10.20.30");
+  }
+  await refresh(ready("first"));
+  await until(async () => (await message.textContent()) === "v2.2.10 is ready to update");
   const runs = Array.from({ length: 30 }, (_, i) => ({
     id: `run-${i}`, cardId: "fixture-card", runtime: "codex", state: "live", activity: "idle",
   }));
@@ -161,13 +205,12 @@ try {
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   const rail = page.locator(".live-agents");
   await rail.waitFor();
-  await page.setViewportSize({ width: 620, height: 600 });
   const noticeFits = await popup.evaluate((node) => {
     const box = node.getBoundingClientRect();
     const sidebar = node.parentElement.getBoundingClientRect();
     const rail = node.parentElement.querySelector(".live-agents");
     rail.scrollTop = rail.scrollHeight;
-    return box.left >= sidebar.left && box.right <= sidebar.right
+    return box.left >= sidebar.left && box.right <= document.documentElement.clientWidth
       && node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight
       && rail.getBoundingClientRect().bottom <= box.top && rail.scrollTop > 0;
   });
@@ -180,7 +223,6 @@ try {
       && build.right <= icon.left && icon.right <= bug.left && bug.right <= frame.right;
   });
   check("build text and both buttons fit the narrow sidebar", fits && await build.getAttribute("title") === await build.textContent());
-  if (shots) await page.screenshot({ path: join(shots, "desktop-update-620.png") });
   await page.setViewportSize({ width: 720, height: 600 });
 
   await search.fill("update fixture draft");
